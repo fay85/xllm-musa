@@ -40,7 +40,8 @@ class MoEGateImpl : public torch::nn::Module {
   MoEGateImpl(const ModelArgs& model_args,
               const QuantArgs& quant_args,
               const torch::TensorOptions& options,
-              bool use_hash = false);
+              bool use_hash = false,
+              bool enable_mega_moe = false);
 
   // Forward: hidden_states -> (reduce_weight, expert_id).
   // Uses the prepared fused router, or the model-specific projection/scoring
@@ -70,6 +71,7 @@ class MoEGateImpl : public torch::nn::Module {
   double route_scale_;
   int64_t hidden_size_;
   int64_t renormalize_;
+  bool enable_mega_moe_ = false;
   std::string scoring_func_;
 
   ReplicatedLinear gate_{nullptr};

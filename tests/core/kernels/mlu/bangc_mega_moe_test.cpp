@@ -1365,5 +1365,343 @@ TEST(BangcMegaMoeTest, SingleRankHighELocAndZeroCopyWorkspace) {
   EXPECT_TRUE(torch::equal(r512.expert_id, ref_eid512));
 }
 
+torch::Tensor ref_expanded(const MegaMoeExpandedParams& p,
+                           const torch::Tensor& xr,
+                           const std::vector<int32_t>& eff,
+                           int64_t hits) {
+  const int64_t i_dim = p.w13.size(1) / 2;
+  auto out = torch::zeros({hits, xr.size(1)}, xr.options());
+  auto deq = [&](const torch::Tensor& w,
+                 const std::optional<torch::Tensor>& s,
+                 int64_t e) {
+    if (p.dtype == MegaMoeDtype::BF16) {
+      return w[e].to(torch::kFloat32);
+    }
+    if (p.dtype == MegaMoeDtype::W8A8) {
+      return w[e].to(torch::kFloat32) * (*s)[e].unsqueeze(1);
+    }
+    return dequant_w4(
+        w.narrow(0, e, 1), s->narrow(1, e, 1), p.w4_group_size)[0];
+  };
+  for (int64_t e = 0, r0 = 0; e < static_cast<int64_t>(eff.size()); ++e) {
+    const int64_t c = eff[e];
+    if (c <= 0) {
+      continue;
+    }
+    auto gu =
+        torch::matmul(xr.narrow(0, r0, c), deq(p.w13, p.w13_scale, e).t());
+    auto act = torch::silu(gu.narrow(1, 0, i_dim)) * gu.narrow(1, i_dim, i_dim);
+    if (p.act_smooth.has_value()) {
+      act = act * (*p.act_smooth)[e].unsqueeze(0);
+    }
+    out.narrow(0, r0, c).copy_(
+        torch::matmul(act, deq(p.w2, p.w2_scale, e).t()));
+    r0 += c;
+  }
+  return out.to(torch::kBFloat16);
+}
+
+TEST(BangcMegaMoeTest, MegaMoeExpandedA2A) {
+  const auto dev = mlu_device();
+  if (!detail::supports_mtp592_union8(dev)) {
+    GTEST_SKIP() << "Requires mtp_592 Union8";
+  }
+  torch::manual_seed(20261216);
+  const auto f32 = torch::TensorOptions().device(dev).dtype(torch::kFloat32);
+  const auto i32 = torch::TensorOptions().device(dev).dtype(torch::kInt32);
+  auto run = [&](MegaMoeDtype dt,
+                 int64_t d,
+                 int64_t i,
+                 int64_t g,
+                 const std::vector<int32_t>& cnt,
+                 const std::vector<int32_t>& eff,
+                 int64_t m_cap,
+                 int64_t hint,
+                 double tol,
+                 bool graph) {
+    const int64_t e_loc = static_cast<int64_t>(cnt.size());
+    int64_t hits = 0;
+    for (int32_t c : eff) {
+      hits += c;
+    }
+    MegaMoeExpandedParams p{{},
+                            std::nullopt,
+                            torch::tensor(cnt, torch::kInt32).to(dev),
+                            {},
+                            std::nullopt,
+                            std::nullopt,
+                            {},
+                            std::nullopt,
+                            dt,
+                            g,
+                            hint};
+    torch::Tensor xr;
+    if (dt == MegaMoeDtype::BF16) {
+      p.x = (torch::randn({m_cap, d}, f32) * 0.5f).to(torch::kBFloat16);
+      p.w13 =
+          (torch::randn({e_loc, 2 * i, d}, f32) * 0.04f).to(torch::kBFloat16);
+      p.w2 = (torch::randn({e_loc, d, i}, f32) * 0.04f).to(torch::kBFloat16);
+      xr = p.x.to(torch::kFloat32);
+    } else {
+      p.x = torch::randint(-120, 121, {m_cap, d}, i32).to(torch::kInt8);
+      p.x_scale = torch::rand({m_cap}, f32) * 0.01f + 0.002f;
+      p.act_smooth = torch::rand({e_loc, i}, f32) * 0.5f + 0.75f;
+      xr = p.x.to(torch::kFloat32) * p.x_scale->unsqueeze(1);
+      if (dt == MegaMoeDtype::W8A8) {
+        p.w13 =
+            torch::randint(-100, 101, {e_loc, 2 * i, d}, i32).to(torch::kInt8);
+        p.w2 = torch::randint(-100, 101, {e_loc, d, i}, i32).to(torch::kInt8);
+        p.w13_scale = torch::rand({e_loc, 2 * i}, f32) * 0.002f + 0.0005f;
+        p.w2_scale = torch::rand({e_loc, d}, f32) * 0.002f + 0.0005f;
+      } else {
+        p.w13 = pack_int4_pair(torch::randint(-7, 8, {e_loc, 2 * i, d}, i32));
+        p.w2 = pack_int4_pair(torch::randint(-7, 8, {e_loc, d, i}, i32));
+        p.w13_scale = torch::rand({d / g, e_loc, 2 * i}, f32) * 0.01f + 0.003f;
+        p.w2_scale = torch::rand({i / g, e_loc, d}, f32) * 0.01f + 0.003f;
+      }
+    }
+    auto got = mega_moe_expanded_forward(p);
+    ASSERT_EQ(got.sizes(), torch::IntArrayRef({m_cap, d}));
+    if (hits > 0) {
+      EXPECT_LT(
+          relative_rmse(got.narrow(0, 0, hits), ref_expanded(p, xr, eff, hits)),
+          tol);
+    }
+    if (graph && m_cap > 0) {
+      auto cs = torch_mlu::getStreamFromPool(false, dev.index());
+      torch_mlu::MLUGraph gcap;
+      torch::Tensor og;
+      {
+        torch_mlu::mlu::MLUStreamGuard sg(cs);
+        gcap.capture_begin();
+        og = mega_moe_expanded_forward(p);
+        gcap.capture_end();
+      }
+      gcap.replay();
+      cnrtQueueSync(cs);
+      EXPECT_TRUE(torch::equal(og.narrow(0, 0, hits).cpu(),
+                               got.narrow(0, 0, hits).cpu()));
+    }
+  };
+  const std::vector<int32_t> bf16(16, 12), w8(16, 40), w8_dec(24, 64);
+  const std::vector<int32_t> w4_24(20, 24), w4_3t(8, 64), w4_221(8, 221);
+  std::vector<int32_t> c17(32, 0);
+  std::fill_n(c17.begin(), 17, 1);
+  // BF16 dual-IO macro-batch + graph; malformed negative/overflow clamp
+  run(MegaMoeDtype::BF16, 2048, 512, 0, bf16, bf16, 256, 192, 0.015, true);
+  run(MegaMoeDtype::BF16,
+      2048,
+      512,
+      0,
+      {-2, 3, 3, 999},
+      {0, 3, 1, 0},
+      4,
+      4,
+      0.015,
+      false);
+  // W8A8 D=2176/I=640 m=40; unlocked 32-IPU m=64 + graph; empty M_cap=0
+  run(MegaMoeDtype::W8A8, 2176, 640, 0, w8, w8, 1024, 512, 0.025, false);
+  run(MegaMoeDtype::W8A8,
+      2048,
+      512,
+      0,
+      w8_dec,
+      w8_dec,
+      1536,
+      1536,
+      0.025,
+      true);
+  run(MegaMoeDtype::W8A8,
+      2048,
+      512,
+      0,
+      {0, 0, 0, 0},
+      {0, 0, 0, 0},
+      0,
+      0,
+      0.025,
+      false);
+  // W4A8 unlocked m=24 decode+graph; clean_q1 tail; 3-tile W2; m=221 preload
+  run(MegaMoeDtype::W4A8, 2048, 512, 256, w4_24, w4_24, 512, 480, 0.035, true);
+  run(MegaMoeDtype::W4A8, 2560, 256, 128, c17, c17, 64, 17, 0.035, false);
+  run(MegaMoeDtype::W4A8, 2304, 512, 128, w4_3t, w4_3t, 512, 512, 0.035, false);
+  run(MegaMoeDtype::W4A8,
+      2048,
+      768,
+      128,
+      w4_221,
+      w4_221,
+      1768,
+      221,
+      0.035,
+      false);
+}
+
+TEST(BangcMegaMoeTest, MegaGateDispatchA2A) {
+  const auto dev = mlu_device();
+  if (!supports_mega_gate(dev, 2048, 256, 8)) {
+    GTEST_SKIP() << "MegaGate requires mtp_592";
+  }
+  const auto f32 = torch::TensorOptions().device(dev).dtype(torch::kFloat32);
+  const auto i8 = torch::TensorOptions().device(dev).dtype(torch::kInt8);
+  auto check = [&](int64_t t,
+                   int64_t d,
+                   int64_t e,
+                   int64_t k,
+                   MegaGateScoring sc,
+                   bool hb,
+                   bool norm,
+                   bool q,
+                   bool graph,
+                   float scale,
+                   int32_t sm_mode) {
+    torch::manual_seed(20261217 + t * 13 + e);
+    auto x = (torch::randn({t, d}, f32) * 0.5f).to(torch::kBFloat16);
+    auto gw = (torch::randn({e, d}, f32) * 0.05f).to(torch::kBFloat16);
+    std::optional<torch::Tensor> bias, sm;
+    if (hb) {
+      bias = torch::randn({e}, f32) * 0.2f;
+    }
+    if (q && sm_mode > 0) {
+      sm = (sm_mode == 1 ? torch::rand({d}, f32) : torch::rand({e, d}, f32)) *
+               0.8f +
+           0.5f;
+    }
+    const int64_t db = q ? (d + 4) : (d * 2);
+    auto disp = torch::empty({t * k * db}, i8);
+    auto got = mega_gate_dispatch(x, gw, bias, sm, disp, k, sc, norm, scale, q);
+    auto [ref_rw, ref_eid] = ref_gate(x, gw, bias, k, sc, norm, scale);
+    EXPECT_LT(relative_rmse(got.reduce_weight, ref_rw), 0.02);
+    auto eid = ref_eid.cpu().contiguous();
+    const int32_t* ep = eid.data_ptr<int32_t>();
+    const int64_t s_tot = t * k;
+    std::vector<int32_t> cnt(e, 0), cur(e, 0), comb(s_tot, 0);
+    for (int64_t s = 0; s < s_tot; ++s) {
+      cnt[ep[s]]++;
+    }
+    for (int64_t j = 0, r = 0; j < e; ++j) {
+      cur[j] = r;
+      r += cnt[j];
+    }
+    for (int64_t s = 0; s < s_tot; ++s) {
+      comb[s] = cur[ep[s]]++;
+    }
+    EXPECT_TRUE(
+        torch::equal(got.token_count.cpu(), torch::tensor(cnt, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(got.combine_idx.cpu(),
+                             torch::tensor(comb, torch::kInt32)));
+    auto d2 = disp.view({s_tot, db}).cpu().contiguous();
+    auto xf = x.to(torch::kFloat32).cpu().contiguous();
+    auto xb = x.cpu().contiguous();
+    auto smc = sm ? sm->cpu().contiguous() : torch::Tensor();
+    for (int64_t s = 0; s < s_tot; ++s) {
+      const int32_t pos = comb[s];
+      if (!q) {
+        ASSERT_TRUE(torch::equal(d2[pos].view(torch::kBFloat16), xb[s / k]));
+      } else {
+        auto deq = d2[pos].narrow(0, 0, d).to(torch::kFloat32) *
+                   d2[pos].narrow(0, d, 4).view(torch::kFloat32).item<float>();
+        auto ref_x = sm_mode == 0 ? xf[s / k]
+                                  : (sm_mode == 1 ? (xf[s / k] * smc)
+                                                  : (xf[s / k] * smc[ep[s]]));
+        ASSERT_LT(relative_rmse(deq, ref_x), 0.025);
+      }
+    }
+    if (graph) {
+      auto dg = torch::empty_like(disp);
+      torch_mlu::MLUGraph gcap;
+      MegaGateDispatchOutput go;
+      auto cs = torch_mlu::getStreamFromPool(false, dev.index());
+      {
+        torch_mlu::mlu::MLUStreamGuard sg(cs);
+        gcap.capture_begin();
+        go = mega_gate_dispatch(x, gw, bias, sm, dg, k, sc, norm, scale, q);
+        gcap.capture_end();
+      }
+      gcap.replay();
+      cnrtQueueSync(cs);
+      EXPECT_TRUE(torch::equal(go.combine_idx.cpu(), got.combine_idx.cpu()));
+      EXPECT_TRUE(torch::equal(dg.cpu(), disp.cpu()));
+    }
+  };
+  check(17,
+        2048,
+        256,
+        8,
+        MegaGateScoring::SOFTMAX,
+        false,
+        true,
+        true,
+        true,
+        1.0f,
+        1);
+  check(8,
+        2048,
+        256,
+        8,
+        MegaGateScoring::SIGMOID,
+        true,
+        true,
+        true,
+        false,
+        2.5f,
+        2);
+  check(48,
+        2560,
+        256,
+        8,
+        MegaGateScoring::SOFTMAX,
+        false,
+        false,
+        true,
+        false,
+        1.5f,
+        1);
+  check(64,
+        2048,
+        64,
+        8,
+        MegaGateScoring::SOFTMAX,
+        false,
+        true,
+        false,
+        false,
+        1.0f,
+        0);
+  auto gw128 = torch::full({128, 2048}, -0.05f, f32).to(torch::kBFloat16);
+  gw128[0].fill_(-72.0f / 2048.0f);
+  gw128[1].fill_(-73.0f / 2048.0f);
+  for (int64_t t : {2, 65}) {
+    auto xt = torch::ones({t, 2048}, f32).to(torch::kBFloat16);
+    auto rt = mega_gate_direct(xt,
+                               gw128,
+                               std::nullopt,
+                               2,
+                               MegaGateScoring::SIGMOID,
+                               true,
+                               1.0f,
+                               false);
+    auto [ref_rw, _] = ref_gate(
+        xt, gw128, std::nullopt, 2, MegaGateScoring::SIGMOID, true, 1.0f);
+    EXPECT_LT(relative_rmse(rt.reduce_weight, ref_rw), 1e-2);
+  }
+  auto d1 = torch::empty({512}, i8);
+  auto g1 = mega_gate_dispatch(
+      torch::zeros({1, 128}, f32).to(torch::kBFloat16),
+      torch::zeros({64, 128}, f32).to(torch::kBFloat16),
+      torch::full({64}, -std::numeric_limits<float>::max(), f32),
+      std::nullopt,
+      d1,
+      2,
+      MegaGateScoring::SIGMOID,
+      true,
+      1.0f,
+      false);
+  EXPECT_TRUE(
+      torch::equal(g1.combine_idx.cpu(), torch::tensor({0, 1}, torch::kInt32)));
+  EXPECT_EQ(g1.token_count.sum().item<int64_t>(), 2);
+  EXPECT_EQ(g1.token_count.max().item<int64_t>(), 1);
+}
+
 }  // namespace
 }  // namespace xllm::kernel::mlu::bangc

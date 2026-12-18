@@ -140,7 +140,7 @@ __mlu_func__ void run_decode_global_tile_split(
   const int32_t t_end = static_cast<int32_t>((static_cast<uint32_t>(total_w2) * static_cast<uint32_t>(ipu_id + 1)) >> 5);
 
   int32_t* sram_tid = reinterpret_cast<int32_t*>(g_sram + kSramBytes + 4608);
-  if (!__is_ipu()) {
+  if (!__is_ipu() && tok_id != nullptr) {
     __memcpy(sram_tid, tok_id, total_hits * sizeof(int32_t), GDRAM2SRAM);
   }
   int32_t* act_le = reinterpret_cast<int32_t*>(g_nram + 454 * 1024);
@@ -190,6 +190,12 @@ __mlu_func__ void run_decode_global_tile_split(
     auto gather_x_nonblock = [&](int32_t ai) {
       const int32_t m_e = act_m[ai];
       const int32_t r0  = act_r0[ai];
+      if (tok_id == nullptr) {
+        sync_simd_to_io0();
+        __memcpy_async(x_buf, compact_x + static_cast<int64_t>(r0) * D,
+                       static_cast<size_t>(m_e) * row_b, GDRAM2NRAM);
+        return;
+      }
       sync_simd_to_mv();
       __memcpy_async(nr_tids, sram_tid + r0, m_e * sizeof(uint32_t), SRAM2NRAM);
       sync_mv_to_simd();
@@ -258,6 +264,7 @@ __mlu_func__ void run_decode_global_tile_split(
           load_wram_bf16_io0(g_wram, w13,
                              n_exp_base + static_cast<int64_t>(n_ct * 64) * D, 0, 64, D, D);
         }
+        if (p > p_beg) sync_mv_to_simd();
         __bang_conv(acc_u, x_buf, reinterpret_cast<bfloat16_t*>(g_wram + slot_stride), D, m_e, 1, 1, 1, 1, 1, 64);
         sync_simd_to_io0();
 
@@ -353,6 +360,7 @@ __mlu_func__ void run_decode_global_tile_split(
         bfloat16_t* w_ptr = reinterpret_cast<bfloat16_t*>(g_wram + cur_slot * slot_stride);
         float* acc_ptr = is_up ? acc_u : acc_g;
         if (q == 0) {
+          if (is_up && s >= 4) sync_mv_to_simd();
           __bang_conv(acc_ptr, a_ptr, w_ptr, k1, m_e, 1, 1, 1, 1, 1, 64);
           sync_simd_to_io1();
         } else {
@@ -612,15 +620,36 @@ __mlu_func__ void run_cluster_macro_batch(
     const int32_t row_bytes = D * 2;
     uint32_t* all_tids = reinterpret_cast<uint32_t*>(g_nram + 452 * 1024);
     uint32_t* nr_off   = reinterpret_cast<uint32_t*>(g_nram + 455 * 1024);
-    for (int32_t u = 0; u < my_cnt; ++u) {
-      __memcpy_async(all_tids + u_soff[u], tok_id + u_r0[u], u_m[u] * sizeof(uint32_t), GDRAM2NRAM);
+    if (tok_id != nullptr) {
+      for (int32_t u = 0; u < my_cnt; ++u) {
+        __memcpy_async(all_tids + u_soff[u], tok_id + u_r0[u], u_m[u] * sizeof(uint32_t), GDRAM2NRAM);
+      }
+      __sync_io();
     }
-    __sync_io();
 
     const int32_t r0 = static_cast<int32_t>((static_cast<uint32_t>(my_total_rows) * static_cast<uint32_t>(lid)) >> 2);
     const int32_t r1 = static_cast<int32_t>((static_cast<uint32_t>(my_total_rows) * static_cast<uint32_t>(lid + 1)) >> 2);
     const int32_t my_n = r1 - r0;
-    if (my_n > 0) {
+    if (my_n > 0 && tok_id == nullptr) {
+      constexpr int32_t kChk = 32;
+      bfloat16_t* buf0 = reinterpret_cast<bfloat16_t*>(g_nram);
+      for (int32_t u = 0; u < my_cnt; ++u) {
+        const int32_t u_s0 = u_soff[u];
+        const int32_t u_s1 = u_s0 + u_m[u];
+        const int32_t s_beg = (r0 > u_s0) ? r0 : u_s0;
+        const int32_t s_end = (r1 < u_s1) ? r1 : u_s1;
+        if (s_beg >= s_end) continue;
+        const int32_t src_base = u_r0[u] + (s_beg - u_s0);
+        const int32_t cnt = s_end - s_beg;
+        for (int32_t off = 0; off < cnt; off += kChk) {
+          const int32_t n = (off + kChk <= cnt) ? kChk : (cnt - off);
+          __memcpy(buf0, compact_x + static_cast<int64_t>(src_base + off) * D,
+                   static_cast<size_t>(n) * row_bytes, GDRAM2NRAM);
+          __memcpy(sram_x + static_cast<int64_t>(s_beg + off) * D, buf0,
+                   static_cast<size_t>(n) * row_bytes, NRAM2SRAM);
+        }
+      }
+    } else if (my_n > 0) {
       bool use_u32 = false;
       if (wire_stride_bytes > 0) {
         use_u32 = (static_cast<int64_t>(T_global) * wire_stride_bytes) < (1LL << 28);
@@ -732,6 +761,13 @@ __mlu_func__ void run_cluster_macro_batch(
   }
   __sync_cluster();  // Barrier #1
 
+  const int32_t a2_bytes_w2 = align_up(my_max_m * I * 2, 64);
+  const int32_t acc256_w2   = align_up(my_max_m * 256 * 4, 64);
+  const bool use_w2_nt256   = (I <= 512) && ((D & 1023) == 0) &&
+                              (2 * a2_bytes_w2 + 3 * acc256_w2 <= 458 * 1024);
+  const int32_t w2_nt_cfg   = use_w2_nt256 ? 256 : 128;
+  bool w2_j0_preloaded = false;
+
   // Step 2: Single Back-to-Back W13 + Exact FP32 SwiGLU across ALL my_cnt experts!
   if (__is_ipu()) {
     if (D == 2048 && (I & 255) == 0) {
@@ -752,11 +788,11 @@ __mlu_func__ void run_cluster_macro_batch(
       float* scratch = reinterpret_cast<float*>(g_nram + acc_base + 2 * acc_bytes);
 
       const int32_t tot_p = my_cnt * pairs_per_ipu;
-      // Prolog: load x_buf[0] (u=0) + W13_gate(u=0, p=0)
+      // Dual-IO Prolog: IO0 loads W13_gate(0) into slot 0 || IO1 loads W13_up(0) into slot 1 simultaneously!
+      const int64_t exp_base0 = static_cast<int64_t>(u_le[0]) * (2 * I) * D;
       __memcpy_async(x_buf[0], sram_x + static_cast<int64_t>(u_soff[0]) * D, u_m[0] * D * 2, SRAM2NRAM);
-      load_wram_bf16_io0(g_wram, w13,
-                         static_cast<int64_t>(u_le[0]) * (2 * I) * D + static_cast<int64_t>(col_base) * D,
-                         0, 64, D, D);
+      load_wram_bf16_io0(g_wram, w13, exp_base0 + static_cast<int64_t>(col_base) * D, 0, 64, D, D);
+      load_wram_bf16_io1(g_wram + slot_stride, w13, exp_base0 + static_cast<int64_t>(I + col_base) * D, 0, 64, D, D);
       bool x_dirty = true;
       int32_t x_sel = 0;
       int32_t cur_u = 0, cur_pi = 0;
@@ -764,7 +800,6 @@ __mlu_func__ void run_cluster_macro_batch(
       for (int32_t p = 0; p < tot_p; ++p) {
         const int32_t m_e = u_m[cur_u];
         const int32_t col = col_base + cur_pi * 64;
-        const int64_t exp_base = static_cast<int64_t>(u_le[cur_u]) * (2 * I) * D;
         const int32_t elems = m_e * 64;
 
         int32_t n_u = cur_u, n_pi = cur_pi + 1;
@@ -774,13 +809,20 @@ __mlu_func__ void run_cluster_macro_batch(
 
         sync_io0_to_simd();
         if (x_dirty) { sync_mv_to_simd(); x_dirty = false; }
-        // Prefetch W13_up(p) into slot 1 on io0 immediately!
-        load_wram_bf16_io0(g_wram + slot_stride, w13,
-                           exp_base + static_cast<int64_t>(I + col) * D, 0, 64, D, D);
         __bang_conv(acc_g, cur_x, reinterpret_cast<bfloat16_t*>(g_wram), D, m_e, 1, 1, 1, 1, 1, 64);
         sync_simd_to_io0();
+        // Immediately refill IO0 with W13_gate(p+1), OR on last tile pre-load W2[0] into slot 0!
+        if (p + 1 < tot_p) {
+          const int32_t n_col = col_base + n_pi * 64;
+          const int64_t n_exp_base = static_cast<int64_t>(u_le[n_u]) * (2 * I) * D;
+          load_wram_bf16_io0(g_wram, w13, n_exp_base + static_cast<int64_t>(n_col) * D, 0, 64, D, D);
+        } else if (rem_I == 0) {
+          load_wram_bf16_io0(g_wram, w2,
+                             static_cast<int64_t>(u_le[0]) * D * I + static_cast<int64_t>(lid * w2_nt_cfg) * I,
+                             0, w2_nt_cfg, I, I);
+          w2_j0_preloaded = true;
+        }
 
-        // In double-x mode, prefetch next expert's x_buf while W13_up(p) loads on io0!
         if (dbl_x && p + 1 < tot_p && n_u != cur_u) {
           sync_simd_to_mv();
           __memcpy_async(x_buf[x_sel ^ 1], sram_x + static_cast<int64_t>(u_soff[n_u]) * D,
@@ -791,18 +833,17 @@ __mlu_func__ void run_cluster_macro_batch(
         fast_exact_sigmoid_fp32(scratch, acc_g, elems);
         __bang_mul(acc_g, acc_g, scratch, elems);
 
-        sync_io0_to_simd();
-        // Prefetch W13_gate(p+1) into slot 0 on io0 immediately!
+        sync_io1_to_simd();
+        if (p > 0) sync_mv_to_simd();
+        __bang_conv(acc_u, cur_x, reinterpret_cast<bfloat16_t*>(g_wram + slot_stride), D, m_e, 1, 1, 1, 1, 1, 64);
+        sync_simd_to_io1();
+        // Immediately refill IO1 with W13_up(p+1) while IO0 is streaming W13_gate(p+1)!
         if (p + 1 < tot_p) {
           const int32_t n_col = col_base + n_pi * 64;
           const int64_t n_exp_base = static_cast<int64_t>(u_le[n_u]) * (2 * I) * D;
-          load_wram_bf16_io0(g_wram, w13, n_exp_base + static_cast<int64_t>(n_col) * D, 0, 64, D, D);
+          load_wram_bf16_io1(g_wram + slot_stride, w13, n_exp_base + static_cast<int64_t>(I + n_col) * D, 0, 64, D, D);
         }
-        if (p > 0) sync_mv_to_simd();
-        __bang_conv(acc_u, cur_x, reinterpret_cast<bfloat16_t*>(g_wram + slot_stride), D, m_e, 1, 1, 1, 1, 1, 64);
-        sync_simd_to_io0();
 
-        // In single-x mode, cur_x is free now -> prefetch next expert's x_buf overlapped with mul + gate(p+1)!
         if (!dbl_x && p + 1 < tot_p && n_u != cur_u) {
           sync_simd_to_mv();
           __memcpy_async(x_buf[0], sram_x + static_cast<int64_t>(u_soff[n_u]) * D,
@@ -820,7 +861,12 @@ __mlu_func__ void run_cluster_macro_batch(
         cur_u = n_u;
         cur_pi = n_pi;
       }
-      __sync();
+      if (w2_j0_preloaded) {
+        __sync_move();
+        sync_io1_to_simd();
+      } else {
+        __sync();
+      }
     } else {
       // D == 2560, I == 640 (k1 = 1280, q1 = 2, nt = 64, pure IO0 2-slot WRAM ring -> -34 us on pre_qwen38_tl512!)
       constexpr int32_t k1 = 1280;
@@ -973,13 +1019,14 @@ __mlu_func__ void run_cluster_macro_batch(
     __sync_cluster();
   }
 
-  // Step 3: Single Back-to-Back W2 across ALL my_cnt experts (Pure IO0 WRAM || IO1 Store, ZERO div!)
+  // Step 3: Single Back-to-Back W2 across ALL my_cnt experts (Cross-Phase Preload + Immediate-Refill Dual-IO!)
   if (__is_ipu()) {
-    const int32_t total_ntiles = D >> 7;
-    const int32_t w2_per_ipu = total_ntiles >> 2;  // 4 (D=2048) or 5 (D=2560)
-    const int32_t bank_slot = (128 / 16) * I * 2;
-    const int32_t a2_bytes  = align_up(my_max_m * I * 2, 64);
-    const int32_t acc_bytes = align_up(my_max_m * 128 * 4, 64);
+    const int32_t a2_bytes  = a2_bytes_w2;
+    const int32_t w2_nt     = w2_nt_cfg;
+    const int32_t total_ntiles = use_w2_nt256 ? (D >> 8) : (D >> 7);
+    const int32_t w2_per_ipu = total_ntiles >> 2;  // 2 (nt=256, D=2048) or 4 (nt=128)
+    const int32_t bank_slot = (w2_nt >> 4) * I * 2;
+    const int32_t acc_bytes = align_up(my_max_m * w2_nt * 4, 64);
     bfloat16_t* a2_buf[2];
     a2_buf[0] = reinterpret_cast<bfloat16_t*>(g_nram);
     a2_buf[1] = reinterpret_cast<bfloat16_t*>(g_nram + a2_bytes);
@@ -989,9 +1036,19 @@ __mlu_func__ void run_cluster_macro_batch(
     acc[2] = reinterpret_cast<float*>(g_nram + 2 * a2_bytes + 2 * acc_bytes);
 
     const int32_t tot_j = my_cnt * w2_per_ipu;
-    load_wram_bf16_io0(g_wram, w2,
-                       static_cast<int64_t>(u_le[0]) * D * I + static_cast<int64_t>(lid * 128) * I,
-                       0, 128, I, I);
+    if (!w2_j0_preloaded) {
+      load_wram_bf16_io0(g_wram, w2,
+                         static_cast<int64_t>(u_le[0]) * D * I + static_cast<int64_t>(lid * w2_nt) * I,
+                         0, w2_nt, I, I);
+    }
+    if (tot_j > 1) {
+      const int32_t u1 = (w2_per_ipu > 1) ? 0 : 1;
+      const int32_t t1 = (w2_per_ipu > 1) ? 1 : 0;
+      const int32_t tile1 = lid + t1 * 4;
+      load_wram_bf16_io1(g_wram + bank_slot, w2,
+                         static_cast<int64_t>(u_le[u1]) * D * I + static_cast<int64_t>(tile1 * w2_nt) * I,
+                         0, w2_nt, I, I);
+    }
     __memcpy_async(a2_buf[0], sram_act + static_cast<int64_t>(u_soff[0]) * I, u_m[0] * I * 2, SRAM2NRAM);
     bool in_dirty = true;
     int32_t in_sel = 0, acc_sel = 0;
@@ -1003,18 +1060,38 @@ __mlu_func__ void run_cluster_macro_batch(
       const int32_t cur_slot = j & 1;
       int32_t n_u = cur_u, n_t = cur_t + 1;
       if (n_t == w2_per_ipu) { n_t = 0; ++n_u; }
+      int32_t n2_u = n_u, n2_t = n_t + 1;
+      if (n2_t == w2_per_ipu) { n2_t = 0; ++n2_u; }
 
-      sync_io0_to_simd();
-      if (j >= 3) sync_io1_to_simd();
-      if (j + 1 < tot_j) {
-        const int32_t n_tile = lid + n_t * 4;
-        const int64_t n_off = static_cast<int64_t>(u_le[n_u]) * D * I + static_cast<int64_t>(n_tile * 128) * I;
-        load_wram_bf16_io0(g_wram + (cur_slot ^ 1) * bank_slot, w2, n_off, 0, 128, I, I);
+      if (cur_slot == 0) {
+        sync_io0_to_simd();
+      } else {
+        sync_io1_to_simd();
       }
       if (in_dirty) { sync_mv_to_simd(); in_dirty = false; }
 
-      const bool need_a2 = (j + 1 < tot_j) && (n_u != cur_u);
+      // Launch conv + immediately refill idle IO engine BEFORE move_cvt / store_2d_io1!
+      const int32_t m_e = u_m[cur_u];
+      __bang_conv(acc[acc_sel], a2_buf[in_sel],
+                  reinterpret_cast<bfloat16_t*>(g_wram + cur_slot * bank_slot),
+                  I, m_e, 1, 1, 1, 1, 1, w2_nt);
+      if (cur_slot == 0) {
+        sync_simd_to_io0();
+        if (j + 2 < tot_j) {
+          const int32_t tile2 = lid + n2_t * 4;
+          const int64_t off2 = static_cast<int64_t>(u_le[n2_u]) * D * I + static_cast<int64_t>(tile2 * w2_nt) * I;
+          load_wram_bf16_io0(g_wram, w2, off2, 0, w2_nt, I, I);
+        }
+      } else {
+        sync_simd_to_io1();
+        if (j + 2 < tot_j) {
+          const int32_t tile2 = lid + n2_t * 4;
+          const int64_t off2 = static_cast<int64_t>(u_le[n2_u]) * D * I + static_cast<int64_t>(tile2 * w2_nt) * I;
+          load_wram_bf16_io1(g_wram + bank_slot, w2, off2, 0, w2_nt, I, I);
+        }
+      }
 
+      const bool need_a2 = (j + 1 < tot_j) && (n_u != cur_u);
       if (need_a2 || pend) {
         if (j > 0) sync_simd_to_mv();
         if (need_a2) {
@@ -1024,19 +1101,14 @@ __mlu_func__ void run_cluster_macro_batch(
         }
         if (pend) {
           bfloat16_t* bf_ptr = reinterpret_cast<bfloat16_t*>(acc[p_acc]);
-          move_cvt_f32_bf16(bf_ptr, acc[p_acc], p_m * 128);
+          move_cvt_f32_bf16(bf_ptr, acc[p_acc], p_m * w2_nt);
           sync_mv_to_io1();
-          store_2d_io1(y_loc + static_cast<int64_t>(p_r0) * D + p_tile * 128,
-                       bf_ptr, 128 * 2, static_cast<uint32_t>(D * 2), 128 * 2, p_m);
+          store_2d_io1(y_loc + static_cast<int64_t>(p_r0) * D + p_tile * w2_nt,
+                       bf_ptr, static_cast<uint32_t>(w2_nt * 2), static_cast<uint32_t>(D * 2),
+                       static_cast<uint32_t>(w2_nt * 2), p_m);
           pend = false;
         }
       }
-
-      const int32_t m_e = u_m[cur_u];
-      __bang_conv(acc[acc_sel], a2_buf[in_sel],
-                  reinterpret_cast<bfloat16_t*>(g_wram + cur_slot * bank_slot),
-                  I, m_e, 1, 1, 1, 1, 1, 128);
-      sync_simd_to_io0();
 
       pend = true;
       p_acc  = acc_sel;
@@ -1052,10 +1124,11 @@ __mlu_func__ void run_cluster_macro_batch(
     if (pend) {
       sync_simd_to_mv();
       bfloat16_t* bf_ptr = reinterpret_cast<bfloat16_t*>(acc[p_acc]);
-      move_cvt_f32_bf16(bf_ptr, acc[p_acc], p_m * 128);
+      move_cvt_f32_bf16(bf_ptr, acc[p_acc], p_m * w2_nt);
       sync_mv_to_io1();
-      store_2d_io1(y_loc + static_cast<int64_t>(p_r0) * D + p_tile * 128,
-                   bf_ptr, 128 * 2, static_cast<uint32_t>(D * 2), 128 * 2, p_m);
+      store_2d_io1(y_loc + static_cast<int64_t>(p_r0) * D + p_tile * w2_nt,
+                   bf_ptr, static_cast<uint32_t>(w2_nt * 2), static_cast<uint32_t>(D * 2),
+                   static_cast<uint32_t>(w2_nt * 2), p_m);
     }
     __sync();
   }
@@ -1089,7 +1162,9 @@ __mlu_func__ void gather_x_to_sram(
 
   bool use_u32_gather = false;
   int32_t wire_loc_cnt = 0;  // 0 => all wire_bg, my_n => all wire_loc, else mixed
-  if (wire_stride_bytes > 0) {
+  if (tok_id == nullptr) {
+    // Pre-expanded contiguous input (DeepEP All2All): direct 1D burst DMA.
+  } else if (wire_stride_bytes > 0) {
     __memcpy(nr_tids, tok_id + csr_row0 + r0, my_n * sizeof(uint32_t), GDRAM2NRAM);
     use_u32_gather = (static_cast<int64_t>(T_global) * wire_stride_bytes) < (1LL << 28);
     int32_t* nr_tags = reinterpret_cast<int32_t*>(nr_tids);
@@ -1140,6 +1215,12 @@ __mlu_func__ void gather_x_to_sram(
   }
 
   auto issue_gather = [&](bfloat16_t* dst, int32_t local_off, int32_t cnt) {
+    if (tok_id == nullptr) {
+      __memcpy_async(dst,
+                     compact_x + static_cast<int64_t>(csr_row0 + r0 + local_off) * D,
+                     static_cast<size_t>(cnt) * row_bytes, GDRAM2NRAM);
+      return;
+    }
     if (wire_stride_bytes > 0) {
       if (use_u32_gather && (wire_loc_cnt == 0 || wire_loc_cnt == my_n)) {
         const void* src_base = (wire_loc_cnt == 0) ? static_cast<const void*>(wire_bg)
@@ -1989,9 +2070,14 @@ __mlu_global__ void mega_moe_bf16_routed_kernel(
   // MPU loads expert CSR headers once into Cluster SRAM
   if (!__is_ipu()) {
     __memcpy(sram_ecnt, e_cnt, E_loc * sizeof(int32_t), GDRAM2SRAM);
-    __memcpy(sram_eoff, e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
+    if (e_off != nullptr) {
+      __memcpy(sram_eoff, e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
+    }
   }
   __sync_cluster();
+  if (e_off == nullptr) {
+    build_clamped_eoff_sram(sram_eoff, sram_ecnt, sram_ecnt, g_nram, E_loc, T_global);
+  }
 
   // All 5 cores compute identical work-unit sizing from Cluster SRAM
   int32_t total_hits = 0;
@@ -2050,10 +2136,15 @@ __mlu_global__ void mega_moe_bf16_routed_kernel(
   }
 
   int32_t total_units = 0;
-  for (int32_t le = 0; le < E_loc; ++le) {
-    const int32_t m_e = __load_sram(sram_ecnt + le);
-    if (m_e > 0) {
-      total_units += (m_e + m_cap - 1) / m_cap;
+  if (max_me <= m_cap) {
+    total_units = active_experts;
+  } else {
+    const uint32_t u_mcap = static_cast<uint32_t>(m_cap);
+    for (int32_t le = 0; le < E_loc; ++le) {
+      const int32_t m_e = __load_sram(sram_ecnt + le);
+      if (m_e > 0) {
+        total_units += static_cast<int32_t>((static_cast<uint32_t>(m_e) + u_mcap - 1u) / u_mcap);
+      }
     }
   }
 
@@ -2071,6 +2162,29 @@ __mlu_global__ void mega_moe_bf16_routed_kernel(
   if (need_lpt) {
     int32_t* sram_u_raw = reinterpret_cast<int32_t*>(g_sram + kSramBytes + 4608);
     if (__is_ipu() && coreId == 0) {
+      int32_t* my_buf = reinterpret_cast<int32_t*>(g_nram + 8192);
+      if (max_me <= m_cap && (max_me - min_me) <= 16) {
+        // Balanced zero-division direct round-robin (< 0.5 us!)
+        int32_t my_cnt = 0;
+        int32_t work_idx = 0;
+        for (int32_t le = 0; le < E_loc; ++le) {
+          const int32_t m_e = __load_sram(sram_ecnt + le);
+          if (m_e <= 0) continue;
+          if ((work_idx++ & 7) == clusterId) {
+            int32_t* dst = my_buf + 4 + my_cnt * 4;
+            dst[0] = le;
+            dst[1] = __load_sram(sram_eoff + le);
+            dst[2] = m_e;
+            dst[3] = 0;
+            ++my_cnt;
+          }
+        }
+        my_buf[0] = my_cnt;
+        my_buf[1] = 0;
+        my_buf[2] = 0;
+        my_buf[3] = 0;
+        __memcpy(sram_u_raw, my_buf, (4 + my_cnt * 4) * sizeof(int32_t), NRAM2SRAM);
+      } else {
       // O(N) 4-bucket layout in g_nram (ZERO O(N^2) sort, ZERO GDRAM stack spill!)
       // D==2560 uses t2=82 to split pre_qwen38_tl512 [82..109] vs [55..81] -> +/- 3 rows balance!
       int32_t* u_le   = reinterpret_cast<int32_t*>(g_nram);
@@ -2080,7 +2194,6 @@ __mlu_global__ void mega_moe_bf16_routed_kernel(
       int32_t* b1_idx = reinterpret_cast<int32_t*>(g_nram + 4096);
       int32_t* b2_idx = reinterpret_cast<int32_t*>(g_nram + 5120);
       int32_t* b3_idx = reinterpret_cast<int32_t*>(g_nram + 6144);
-      int32_t* my_buf = reinterpret_cast<int32_t*>(g_nram + 8192);
       const int32_t t2 = (D == 2560) ? 82 : 56;
       int32_t nu = 0, nb0 = 0, nb1 = 0, nb2 = 0, nb3 = 0;
 
@@ -2165,6 +2278,7 @@ __mlu_global__ void mega_moe_bf16_routed_kernel(
       my_buf[2] = 0;
       my_buf[3] = 0;
       __memcpy(sram_u_raw, my_buf, (4 + my_cnt * 4) * sizeof(int32_t), NRAM2SRAM);
+      }
     }
     __sync_cluster();
 

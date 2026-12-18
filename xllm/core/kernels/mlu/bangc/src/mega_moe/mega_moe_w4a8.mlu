@@ -320,6 +320,14 @@ __mlu_func__ inline void mpu_gather_unit(
     const int8_t* __restrict__ wire_bg,
     const int8_t* __restrict__ wire_loc,
     int32_t wire_stride_bytes) {
+  if (tok_id == nullptr) {
+    __memcpy_async(dst_xq, compact_x + static_cast<int64_t>(r0) * D,
+                   static_cast<size_t>(m_unit) * D, GDRAM2SRAM);
+    __memcpy_async(dst_xs, compact_scale + r0,
+                   static_cast<size_t>(m_unit) * sizeof(float), GDRAM2SRAM);
+    __sync();
+    return;
+  }
   __memcpy(w4a8_sram_tok_id, tok_id + r0, m_unit * sizeof(int32_t), GDRAM2SRAM);
   if (wire_stride_bytes > 0) {
     for (int32_t m = 0; m < m_unit; ++m) {
@@ -1191,16 +1199,34 @@ __mlu_func__ inline void run_cluster_coop_engine(
           : 16;
       if (w2_sub_cap < 16) w2_sub_cap = 16;
 
-      const int32_t w2_n_subs = (m_unit <= w2_sub_cap)
+      int32_t w2_n_subs = (m_unit <= w2_sub_cap)
           ? 1
           : static_cast<int32_t>((static_cast<uint32_t>(m_unit + w2_sub_cap - 1)) /
                                  static_cast<uint32_t>(w2_sub_cap));
-      const int32_t w2_sub_base = (w2_n_subs == 1)
-          ? m_unit
-          : static_cast<int32_t>(static_cast<uint32_t>(m_unit) / static_cast<uint32_t>(w2_n_subs));
-      const int32_t w2_sub_rem = m_unit - w2_sub_base * w2_n_subs;
-      const int32_t w2_max_ms = w2_sub_base + (w2_sub_rem > 0 ? 1 : 0);
-      const int32_t sub_act_stride = align_up(w2_max_ms * I, 128);
+      int32_t w2_sub_base = 0;
+      int32_t w2_sub_rem = 0;
+      int32_t w2_max_ms = 0;
+      int32_t sub_act_stride = 0;
+      int32_t y_f32_bytes = 0;
+      int32_t y_bf_bytes = 0;
+      int32_t stg_off = 0;
+      for (;;) {
+        w2_sub_base = (w2_n_subs == 1)
+            ? m_unit
+            : static_cast<int32_t>(static_cast<uint32_t>(m_unit) / static_cast<uint32_t>(w2_n_subs));
+        w2_sub_rem = m_unit - w2_sub_base * w2_n_subs;
+        w2_max_ms = w2_sub_base + (w2_sub_rem > 0 ? 1 : 0);
+        sub_act_stride = align_up(w2_max_ms * I, 128);
+        y_f32_bytes = align_up(w2_max_ms * w2_max_nt * static_cast<int32_t>(sizeof(float)), 128);
+        y_bf_bytes = align_up(w2_max_ms * w2_max_nt * static_cast<int32_t>(sizeof(bfloat16_t)), 128);
+        stg_off = w2_n_subs * sub_act_stride + act_s_bytes +
+                  (preload_w2_sc ? 0 : w2_sc_work_bytes) +
+                  2 * y_f32_bytes + 2 * y_bf_bytes;
+        if (stg_off <= kNramWorkBytes - stg_min_need || w2_n_subs >= m_unit) {
+          break;
+        }
+        ++w2_n_subs;
+      }
 
       int32_t off = 0;
       int8_t* const n_act_base = w4a8_nram + off;
@@ -1215,14 +1241,10 @@ __mlu_func__ inline void run_cluster_coop_engine(
         off += w2_sc_work_bytes;
       }
 
-      const int32_t y_f32_bytes = align_up(w2_max_ms * w2_max_nt * static_cast<int32_t>(sizeof(float)), 128);
-      const int32_t y_bf_bytes  = align_up(w2_max_ms * w2_max_nt * static_cast<int32_t>(sizeof(bfloat16_t)), 128);
       float* const n_y_acc = reinterpret_cast<float*>(w4a8_nram + off); off += y_f32_bytes;
       float* const n_c0    = reinterpret_cast<float*>(w4a8_nram + off); off += y_f32_bytes;
       bfloat16_t* const n_y_bf0 = reinterpret_cast<bfloat16_t*>(w4a8_nram + off); off += y_bf_bytes;
       bfloat16_t* const n_y_bf1 = reinterpret_cast<bfloat16_t*>(w4a8_nram + off); off += y_bf_bytes;
-
-      const int32_t stg_off = off;
       int8_t* const n_w_stg0 = w4a8_nram + stg_off;
       const int32_t stg_bytes = kNramWorkBytes - stg_off;
       const bool w2_dbl_stg = (stg_bytes >= (w2_tile_bytes << 1));
@@ -1285,7 +1307,10 @@ __mlu_func__ inline void run_cluster_coop_engine(
           } else {
             int8_t* const stg_nxt = ((ti + 1) & 1) ? n_w_stg0 : n_w_stg1;
             if (ti >= 1) sync_simd_to_mv();
-            if ((!w2_dbl_stg && !(ti == 0 && w2_tile0_in_wram)) || ti >= 2) sync_mv_to_io0();
+            if ((!w2_dbl_stg && !(ti == 0 && w2_tile0_in_wram)) ||
+                (ti == 1 && w2_tile1_io0_launched) || ti >= 2) {
+              sync_mv_to_io0();
+            }
             load_wram_w4_async(w_nxt, w2_e + static_cast<int64_t>(w2_n0 + d_nxt_rel) * I_half,
                                stg_nxt, w2_stg_cap, nt_nxt, row_bytes, I_half, G_I);
           }
@@ -1366,6 +1391,7 @@ __mlu_global__ void mega_moe_w4a8_prefill_kernel(
     const float* __restrict__ act_smooth,
     const int8_t* __restrict__ w2,
     const float* __restrict__ w2_scale,
+    const int32_t* __restrict__ e_cnt,
     const int32_t* __restrict__ e_off,
     const int32_t* __restrict__ tok_id_all,
     const int8_t* __restrict__ compact_x,
@@ -1380,12 +1406,20 @@ __mlu_global__ void mega_moe_w4a8_prefill_kernel(
     int32_t g,
     int32_t G_D,
     int32_t G_I,
-    int32_t T_global) {
+    int32_t T_global,
+    int32_t compact_cap) {
   __nram__ int8_t w4a8_nram[kPreNramBytes];
   if (__is_mpu()) {
-    __memcpy(w4a8_sram_e_off, e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
+    if (e_off != nullptr) {
+      __memcpy(w4a8_sram_e_off, e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
+    } else {
+      __memcpy(w4a8_sram_e_off, e_cnt, E_loc * sizeof(int32_t), GDRAM2SRAM);
+    }
   }
   __sync_cluster();
+  if (e_off == nullptr) {
+    build_clamped_eoff_sram(w4a8_sram_e_off, nullptr, w4a8_sram_e_off, w4a8_nram, E_loc, compact_cap);
+  }
 
   int32_t total_hits = 0;
   int32_t active_e = 0;
@@ -1440,21 +1474,39 @@ void launch_mega_moe_w4a8_routed(
   const int32_t I_half = I >> 1;
 
   cnrtDim3_t dim = {32, 1, 1};
-  const int32_t dec_max_t = (E_loc * 2 > 384)
+  int32_t dec_max_t = (E_loc * 2 > 384)
       ? ((E_loc * 2 < w4a8_detail::kMaxAllXsTokens) ? (E_loc * 2) : w4a8_detail::kMaxAllXsTokens)
       : 384;
-  if (T_global <= dec_max_t && ws.wire_stride_bytes == 0) {
-    // Match Queue-2 dyn_m_cap of run_cluster_coop_engine so SRAM pool NEVER overflows!
-    const bool use_joyai_192 = (D <= 2048 && I == 768);
-    const int32_t base_I = use_joyai_192 ? 768 : ((I >= 512) ? 512 : 0);
-    const int32_t rem_I  = I - base_I;
-    const uint32_t bytes_per_row =
-        static_cast<uint32_t>(2 * D + base_I * 4 + 2 * rem_I * 4 + I);
-    int32_t m_unit_cap_dec = static_cast<int32_t>(
-        static_cast<uint32_t>(w4a8_detail::kSramPoolBytes) / bytes_per_row);
-    m_unit_cap_dec &= ~3;
-    if (m_unit_cap_dec > w4a8_detail::kMaxSramM) m_unit_cap_dec = w4a8_detail::kMaxSramM;
-    if (m_unit_cap_dec < 32) m_unit_cap_dec = 32;
+  if (ws.tok_id == nullptr) {
+    const int32_t mult = (D <= 2048 && I <= 512) ? 32 : 16;
+    const int32_t a2a_t = (E_loc * mult < w4a8_detail::kMaxAllXsTokens)
+        ? (E_loc * mult) : w4a8_detail::kMaxAllXsTokens;
+    if (a2a_t > dec_max_t) dec_max_t = a2a_t;
+  }
+  // Match Queue-2 dyn_m_cap of run_cluster_coop_engine so SRAM pool NEVER overflows!
+  const bool use_joyai_192 = (D <= 2048 && I == 768);
+  const int32_t base_I = use_joyai_192 ? 768 : ((I >= 512) ? 512 : 0);
+  const int32_t rem_I  = I - base_I;
+  const uint32_t bytes_per_row =
+      static_cast<uint32_t>(2 * D + base_I * 4 + 2 * rem_I * 4 + I);
+  int32_t m_unit_cap_dec = static_cast<int32_t>(
+      static_cast<uint32_t>(w4a8_detail::kSramPoolBytes) / bytes_per_row);
+  m_unit_cap_dec &= ~3;
+  if (m_unit_cap_dec > w4a8_detail::kMaxSramM) m_unit_cap_dec = w4a8_detail::kMaxSramM;
+  if (m_unit_cap_dec < 32) m_unit_cap_dec = 32;
+
+  // Correctness upper bound for decode queue capacity (independent of T_global perf hint):
+  // when expanded capacity could exceed 8 * kMaxClusterUnits work units, force the
+  // wave-based prefill kernel so no unit can ever be dropped on uneven All2All batches.
+  const int64_t worst_case_units =
+      static_cast<int64_t>(E_loc) +
+      (static_cast<int64_t>(ws.compact_cap) + m_unit_cap_dec - 1) / m_unit_cap_dec;
+  const bool decode_cap_safe =
+      (ws.tok_id != nullptr) ||
+      (ws.compact_cap > 0 &&
+       worst_case_units <= static_cast<int64_t>(w4a8_detail::kMaxClusterUnits) * 8);
+
+  if (T_global <= dec_max_t && ws.wire_stride_bytes == 0 && decode_cap_safe) {
 
     // Compute exact single-pass Decode NRAM m_cap (leaves >= max(64*D_half, m_cap*D) staging)
     int32_t dec_w13_nt = 128;
@@ -1472,26 +1524,30 @@ void launch_mega_moe_w4a8_routed(
     const int32_t dec_avail = w4a8_detail::kDecNramBytes - dec_fixed - (D_half << 6);
     int32_t dec_sp_cap = dec_avail > 0 ? (dec_avail / dec_row_b) : 4;
     if (dec_sp_cap < 4) dec_sp_cap = 4;
-    const int32_t dec_max_m = dec_sp_cap < 16 ? dec_sp_cap : 16;
-    const int32_t dec_1w_cap = dec_sp_cap < 24 ? dec_sp_cap : 24;
+    const bool compact_a2a = (ws.tok_id == nullptr && D <= 2048 && I <= 512);
+    const int32_t max_m_lim = compact_a2a ? 32 : 16;
+    const int32_t cap_1w_lim = compact_a2a ? 36 : 24;
+    const int32_t dec_max_m = dec_sp_cap < max_m_lim ? dec_sp_cap : max_m_lim;
+    const int32_t dec_1w_cap = dec_sp_cap < cap_1w_lim ? dec_sp_cap : cap_1w_lim;
 
     w4a8_detail::mega_moe_w4a8_decode_kernel<<<dim, cnrtFuncTypeUnion8, stream>>>(
         w13, w13_scale, act_smooth, w2, w2_scale,
-        ws.e_off, ws.tok_id,
+        ws.e_cnt, ws.e_off, ws.tok_id,
         static_cast<const int8_t*>(ws.compact_x), ws.compact_scale,
         ws.y_loc,
         E_loc, D, I, group_size, G_D, G_I, T_global,
-        m_unit_cap_dec, dec_max_m, dec_1w_cap, /*even_2i_split=*/0);
+        m_unit_cap_dec, dec_max_m, dec_1w_cap, /*even_2i_split=*/0,
+        ws.compact_cap);
   } else {
     w4a8_detail::mega_moe_w4a8_prefill_kernel<<<dim, cnrtFuncTypeUnion8, stream>>>(
         w13, w13_scale, act_smooth, w2, w2_scale,
-        ws.e_off, ws.tok_id,
+        ws.e_cnt, ws.e_off, ws.tok_id,
         static_cast<const int8_t*>(ws.compact_x), ws.compact_scale,
         static_cast<const int8_t*>(ws.wire_bg),
         static_cast<const int8_t*>(ws.wire_loc),
         ws.wire_stride_bytes,
         ws.y_loc,
-        E_loc, D, I, group_size, G_D, G_I, T_global);
+        E_loc, D, I, group_size, G_D, G_I, T_global, ws.compact_cap);
   }
 }
 

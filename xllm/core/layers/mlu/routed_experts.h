@@ -98,7 +98,8 @@ class RoutedExperts final {
   torch::Tensor forward_expanded(torch::Tensor expand_hidden_states,
                                  torch::ScalarType hidden_states_dtype,
                                  int64_t group_gemm_max_dim,
-                                 SelectedExpertInfo& selected_expert_info);
+                                 SelectedExpertInfo& selected_expert_info,
+                                 int64_t global_rows_bound = 0);
 
  private:
   void load_fused(const StateDict& state_dict,
@@ -113,6 +114,7 @@ class RoutedExperts final {
   int64_t num_total_experts_;
   int64_t hidden_size_;
   int64_t intermediate_size_;
+  bool enable_mega_moe_ = false;
   bool is_gated_;
   std::string hidden_act_;
   bool use_a8_quant_;

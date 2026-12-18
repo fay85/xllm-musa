@@ -123,6 +123,16 @@ __mlu_func__ inline void mpu_gather_unit(
     const int8_t* __restrict__ wire_loc,
     int32_t wire_stride_bytes) {
 #endif
+#if !XLLM66_W8A8_MACRO_MODE
+  if (tok_id == nullptr) {
+    __memcpy_async(dst_xq, compact_x + static_cast<int64_t>(r0) * D,
+                   static_cast<size_t>(m_unit) * D, GDRAM2SRAM);
+    __memcpy_async(dst_xs, compact_scale + r0,
+                   static_cast<size_t>(m_unit) * sizeof(float), GDRAM2SRAM);
+    __sync();
+    return;
+  }
+#endif
   __memcpy(w8a8_sram_tok_id, tok_id + r0, m_unit * sizeof(int32_t), GDRAM2SRAM);
 #if XLLM66_W8A8_MACRO_MODE
   for (int32_t m = 0; m < m_unit; ++m) {
@@ -230,6 +240,8 @@ __mlu_func__ void run_fast_decode_32ipu(
         my_m[n_my_e]  = m;
         ++n_my_e;
       }
+    }
+  }
 #else
   int32_t active_idx = 0;
   for (int32_t le = 0; le < E_loc; ++le) {
@@ -237,20 +249,30 @@ __mlu_func__ void run_fast_decode_32ipu(
     const int32_t r1 = w8a8_sram_e_off[le + 1];
     const int32_t m = r1 - r0;
     if (m <= 0) continue;
-    const int32_t e_idx = active_idx++;
-    if ((e_idx & 31) != my_rank) continue;
-    if (n_my_e < 64) {
-      my_le[n_my_e] = le;
-      my_r0[n_my_e] = r0;
-      my_m[n_my_e]  = m;
-      ++n_my_e;
-#endif
+    const int32_t max_chunk_m = (tok_id_all == nullptr && D <= 2048 && I <= 512) ? 64 : 32;
+    for (int32_t off_m = 0; off_m < m; off_m += max_chunk_m) {
+      const int32_t chunk_m = (m - off_m > max_chunk_m) ? max_chunk_m : (m - off_m);
+      const int32_t e_idx = active_idx++;
+      if ((e_idx & 31) != my_rank) continue;
+      if (n_my_e < 64) {
+        my_le[n_my_e] = le;
+        my_r0[n_my_e] = r0 + off_m;
+        my_m[n_my_e]  = chunk_m;
+        ++n_my_e;
+      }
     }
   }
+#endif
   if (n_my_e <= 0) return;
 
-  const int32_t n_w13_tiles = static_cast<uint32_t>(I) >> 6;
-  const int32_t w13_slot_stride = D << 2;  // 4 * D bytes/bank (3 slots <= 30 KB)
+  int32_t max_my_m = 0;
+  for (int32_t ei = 0; ei < n_my_e; ++ei) {
+    if (my_m[ei] > max_my_m) max_my_m = my_m[ei];
+  }
+  const bool use_w13_nt128 = (D <= 2048) && ((I & 127) == 0) && (max_my_m >= 16);
+  const int32_t w13_nt = use_w13_nt128 ? 128 : kDecW13Nt;
+  const int32_t n_w13_tiles = use_w13_nt128 ? (static_cast<uint32_t>(I) >> 7) : (static_cast<uint32_t>(I) >> 6);
+  const int32_t w13_slot_stride = use_w13_nt128 ? (D << 3) : (D << 2);  // 8*D (2 slots=32KB) or 4*D (3 slots<=30KB)
   const int32_t n_w2_tiles = (D + kW2MaxNt - 1) / kW2MaxNt;
   const bool use_u32_gather = (static_cast<int64_t>(T_global) * D) < (1LL << 31);
   // Cross-expert W13_gate[0] -> WRAM[0] is disjoint from last W2 tile (WRAM[+16KB]) when n_w2_tiles is even
@@ -287,7 +309,7 @@ __mlu_func__ void run_fast_decode_32ipu(
     int8_t* n_x_q = w8a8_nram + off;
     off += align_up(m * D, 128);
 
-    const int32_t acc_bytes = align_up(m * kDecW13Nt * static_cast<int32_t>(sizeof(float)), 128);
+    const int32_t acc_bytes = align_up(m * w13_nt * static_cast<int32_t>(sizeof(float)), 128);
     float* n_g_acc = reinterpret_cast<float*>(w8a8_nram + off);
     off += acc_bytes;
     float* n_u_acc = reinterpret_cast<float*>(w8a8_nram + off);
@@ -312,33 +334,40 @@ __mlu_func__ void run_fast_decode_32ipu(
 
 #if XLLM66_W8A8_MACRO_MODE
     if (!dec_w13_preloaded) {
-      load_wram_direct_io0(w8a8_wram, W_gate_base, kDecW13Nt, D);
+      load_wram_direct_io0(w8a8_wram, W_gate_base, w13_nt, D);
 #else
-    __memcpy(n_tok_id, tok_id_all + r0, m * sizeof(uint32_t), GDRAM2NRAM);
-    if (wire_stride_bytes > 0) {
-      const int32_t* n_tag = reinterpret_cast<const int32_t*>(n_tok_id);
-      for (int32_t r = 0; r < m; ++r) {
-        const int32_t tag = __load_nram(n_tag + r);
-        const int8_t* src_row = (tag < 0)
-            ? (wire_loc + static_cast<int64_t>(-1 - tag) * wire_stride_bytes)
-            : (wire_bg  + static_cast<int64_t>(tag) * wire_stride_bytes);
-        __memcpy_async(n_x_q + r * D, src_row, static_cast<uint32_t>(D), GDRAM2NRAM);
-        __memcpy_async(n_x_s + r, src_row + D, sizeof(float), GDRAM2NRAM);
-      }
-    } else if (use_u32_gather && m >= 4) {
-      __bang_mul_scalar(n_byte_off, n_tok_id, static_cast<uint32_t>(D), align_up(m, 16));
-      sync_simd_to_io0();
-      gather_nram_io0_u32(n_x_q, compact_x, n_byte_off,
-                          static_cast<uint32_t>(D), static_cast<uint32_t>(m));
-      for (int32_t r = 0; r < m; ++r) {
-        n_x_s[r] = compact_scale[n_tok_id[r]];
-      }
+    if (tok_id_all == nullptr) {
+      __memcpy_async(n_x_q, compact_x + static_cast<int64_t>(r0) * D,
+                     static_cast<size_t>(m) * D, GDRAM2NRAM);
+      __memcpy_async(n_x_s, compact_scale + r0,
+                     static_cast<size_t>(m) * sizeof(float), GDRAM2NRAM);
     } else {
-      for (int32_t r = 0; r < m; ++r) {
-        const uint32_t tid = n_tok_id[r];
-        __memcpy_async(n_x_q + r * D, compact_x + static_cast<int64_t>(tid) * D,
-                       static_cast<uint32_t>(D), GDRAM2NRAM);
-        n_x_s[r] = compact_scale[tid];
+      __memcpy(n_tok_id, tok_id_all + r0, m * sizeof(uint32_t), GDRAM2NRAM);
+      if (wire_stride_bytes > 0) {
+        const int32_t* n_tag = reinterpret_cast<const int32_t*>(n_tok_id);
+        for (int32_t r = 0; r < m; ++r) {
+          const int32_t tag = __load_nram(n_tag + r);
+          const int8_t* src_row = (tag < 0)
+              ? (wire_loc + static_cast<int64_t>(-1 - tag) * wire_stride_bytes)
+              : (wire_bg  + static_cast<int64_t>(tag) * wire_stride_bytes);
+          __memcpy_async(n_x_q + r * D, src_row, static_cast<uint32_t>(D), GDRAM2NRAM);
+          __memcpy_async(n_x_s + r, src_row + D, sizeof(float), GDRAM2NRAM);
+        }
+      } else if (use_u32_gather && m >= 4) {
+        __bang_mul_scalar(n_byte_off, n_tok_id, static_cast<uint32_t>(D), align_up(m, 16));
+        sync_simd_to_io0();
+        gather_nram_io0_u32(n_x_q, compact_x, n_byte_off,
+                            static_cast<uint32_t>(D), static_cast<uint32_t>(m));
+        for (int32_t r = 0; r < m; ++r) {
+          n_x_s[r] = compact_scale[n_tok_id[r]];
+        }
+      } else {
+        for (int32_t r = 0; r < m; ++r) {
+          const uint32_t tid = n_tok_id[r];
+          __memcpy_async(n_x_q + r * D, compact_x + static_cast<int64_t>(tid) * D,
+                         static_cast<uint32_t>(D), GDRAM2NRAM);
+          n_x_s[r] = compact_scale[tid];
+        }
       }
 #endif
     }
@@ -374,7 +403,7 @@ __mlu_func__ void run_fast_decode_32ipu(
       }
 #else
     if (!dec_w13_preloaded) {
-      load_wram_direct_io0(w8a8_wram, W_gate_base, kDecW13Nt, D);
+      load_wram_direct_io0(w8a8_wram, W_gate_base, w13_nt, D);
 #endif
     }
 #if !XLLM66_W8A8_MACRO_MODE
@@ -388,45 +417,45 @@ __mlu_func__ void run_fast_decode_32ipu(
       u_ef_ptr = n_u_ef;
     }
 
-    // Step 2: W13 Full-K Single-Shot GEMM (3-slot WRAM, 1-instruction direct GDRAM2WRAM!)
-    const uint32_t tile_elems = static_cast<uint32_t>(m * kDecW13Nt);
+    // Step 2: W13 Full-K Single-Shot GEMM (2-slot nt=128 or 3-slot nt=64 WRAM, direct GDRAM2WRAM!)
+    const uint32_t tile_elems = static_cast<uint32_t>(m * w13_nt);
     int32_t wg_idx = 0;
     for (int32_t t = 0; t < n_w13_tiles; ++t) {
-      const int32_t wu_idx = (wg_idx == 2) ? 0 : (wg_idx + 1);
-      const int32_t wn_idx = (wu_idx == 2) ? 0 : (wu_idx + 1);
-      const int32_t n_off = t << 6;
+      const int32_t wu_idx = use_w13_nt128 ? (wg_idx ^ 1) : ((wg_idx == 2) ? 0 : (wg_idx + 1));
+      const int32_t wn_idx = use_w13_nt128 ? wg_idx : ((wu_idx == 2) ? 0 : (wu_idx + 1));
+      const int32_t n_off = t * w13_nt;
       int8_t* w_g_ptr = w8a8_wram + wg_idx * w13_slot_stride;
       int8_t* w_u_ptr = w8a8_wram + wu_idx * w13_slot_stride;
       int8_t* w_n_ptr = w8a8_wram + wn_idx * w13_slot_stride;
 
       if (t > 0) sync_io0_to_simd();
 
-      load_wram_direct_io0(w_u_ptr, W_up_base + static_cast<int64_t>(n_off) * D, kDecW13Nt, D);
-      conv_i8_f32_first(n_g_acc, n_x_q, w_g_ptr, D, m, kDecW13Nt);
+      load_wram_direct_io0(w_u_ptr, W_up_base + static_cast<int64_t>(n_off) * D, w13_nt, D);
+      conv_i8_f32_first(n_g_acc, n_x_q, w_g_ptr, D, m, w13_nt);
       sync_simd_to_io0();
 
-      __bang_cycle_mul(n_g_acc, n_g_acc, n_g_sc + n_off, tile_elems, kDecW13Nt);
-      row_scale_mul_f32(n_g_acc, n_x_s, m, kDecW13Nt);
+      __bang_cycle_mul(n_g_acc, n_g_acc, n_g_sc + n_off, tile_elems, w13_nt);
+      row_scale_mul_f32(n_g_acc, n_x_s, m, w13_nt);
       fast_exact_sigmoid_fp32(n_sig, n_g_acc, static_cast<int32_t>(tile_elems));
       __bang_mul(n_g_acc, n_g_acc, n_sig, tile_elems);
 
       sync_io0_to_simd();
 
       if (t + 1 < n_w13_tiles) {
-        load_wram_direct_io0(w_n_ptr, W_gate_base + static_cast<int64_t>(n_off + kDecW13Nt) * D,
-                             kDecW13Nt, D);
+        load_wram_direct_io0(w_n_ptr, W_gate_base + static_cast<int64_t>(n_off + w13_nt) * D,
+                             w13_nt, D);
       }
-      conv_i8_f32_first(n_u_acc, n_x_q, w_u_ptr, D, m, kDecW13Nt);
+      conv_i8_f32_first(n_u_acc, n_x_q, w_u_ptr, D, m, w13_nt);
       sync_simd_to_io0();
 
-      __bang_cycle_mul(n_u_acc, n_u_acc, u_ef_ptr + n_off, tile_elems, kDecW13Nt);
-      row_scale_mul_f32(n_u_acc, n_x_s, m, kDecW13Nt);
+      __bang_cycle_mul(n_u_acc, n_u_acc, u_ef_ptr + n_off, tile_elems, w13_nt);
+      row_scale_mul_f32(n_u_acc, n_x_s, m, w13_nt);
       if (m == 1) {
-        __bang_mul(n_act_f32 + n_off, n_g_acc, n_u_acc, kDecW13Nt);
+        __bang_mul(n_act_f32 + n_off, n_g_acc, n_u_acc, w13_nt);
       } else {
         for (int32_t r = 0; r < m; ++r) {
           __bang_mul(n_act_f32 + r * I + n_off,
-                     n_g_acc + r * kDecW13Nt, n_u_acc + r * kDecW13Nt, kDecW13Nt);
+                     n_g_acc + r * w13_nt, n_u_acc + r * w13_nt, w13_nt);
         }
       }
       wg_idx = wn_idx;
@@ -498,7 +527,7 @@ __mlu_func__ void run_fast_decode_32ipu(
         } else if (can_dec_cross_prefetch && (ei + 1 < n_my_e)) {
           const int32_t nxt_le = my_le[ei + 1];
           const int64_t nxt_w13_row = static_cast<int64_t>(nxt_le) * (2 * I);
-          load_wram_direct_io0(w8a8_wram, w13 + nxt_w13_row * D, kDecW13Nt, D);
+          load_wram_direct_io0(w8a8_wram, w13 + nxt_w13_row * D, w13_nt, D);
           dec_w13_preloaded = true;
         }
 
@@ -584,15 +613,24 @@ __mlu_global__ void mega_moe_w8a8_routed_kernel(
   if (__is_mpu()) {
 #if XLLM66_W8A8_MACRO_MODE
     __memcpy_async(w8a8_sram_e_off, ws.e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
-    if (T_global > 0 && T_global <= kW8MaxAllXs) {
+    if (ws.tok_id != nullptr && T_global > 0 && T_global <= kW8MaxAllXs) {
       __memcpy_async(w8a8_sram_all_xs, compact_scale, T_global * sizeof(float), GDRAM2SRAM);
     }
     __sync_io();
 #else
-    __memcpy(w8a8_sram_e_off, ws.e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
+    if (ws.e_off != nullptr) {
+      __memcpy(w8a8_sram_e_off, ws.e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
+    } else {
+      __memcpy(w8a8_sram_e_off, ws.e_cnt, E_loc * sizeof(int32_t), GDRAM2SRAM);
+    }
 #endif
   }
   __sync_cluster();
+#if !XLLM66_W8A8_MACRO_MODE
+  if (ws.e_off == nullptr) {
+    build_clamped_eoff_sram(w8a8_sram_e_off, nullptr, w8a8_sram_e_off, w8a8_nram, E_loc, ws.compact_cap);
+  }
+#endif
 
   // All 5 cores inspect CSR offsets identically -> ZERO barrier divergence!
   int32_t total_hits = 0;
@@ -616,8 +654,21 @@ __mlu_global__ void mega_moe_w8a8_routed_kernel(
   // Fast 32-IPU Independent Decode Path when wave-balanced on 32 IPUs (24..32 or >= 52)
 #endif
   const int32_t dec_m_cap = 32;
+#if XLLM66_W8A8_MACRO_MODE
   const bool good_32ipu_balance = ((active_e >= 24 && active_e <= 32) || (active_e >= 52));
-  if (good_32ipu_balance && max_me <= dec_m_cap && total_hits <= 512 && D <= kMaxD && I <= kMaxI) {
+  const int32_t dec_max_me = dec_m_cap;
+#else
+  const bool good_32ipu_balance = ((active_e >= 24 && active_e <= 32) || (active_e >= 48));
+  const int32_t dec_max_me = 64;
+#endif
+#if !XLLM66_W8A8_MACRO_MODE
+  const int32_t max_dec_hits = (tok_id_all == nullptr)
+      ? (E_loc * ((D <= 2048 && I <= 512) ? 64 : 32))
+      : 512;
+#else
+  const int32_t max_dec_hits = 512;
+#endif
+  if (good_32ipu_balance && max_me <= dec_max_me && total_hits <= max_dec_hits && D <= kMaxD && I <= kMaxI) {
     run_fast_decode_32ipu(
         w13, w13_scale, act_smooth, w2, w2_scale,
 #if XLLM66_W8A8_MACRO_MODE
@@ -998,7 +1049,11 @@ __mlu_global__ void mega_moe_w8a8_routed_kernel(
 
   const int32_t sc_slot_f = max_w13_nt;
   const bool preload_w2_sc = (w2_nlen <= 768);
-  const bool enable_cross_unit_prefetch = (D == 2048 || use_2560_hybrid);
+  const int32_t n_w2_tiles_chk = (w2_nlen + kW2MaxNt - 1) / kW2MaxNt;
+  const bool last_w2_at_zero = use_2560_hybrid ? ((n_w2_tiles_chk & 1) == 0)
+                                               : ((n_w2_tiles_chk & 1) != 0);
+  const bool enable_cross_unit_prefetch =
+      (D == 2048 || use_2560_hybrid) && !last_w2_at_zero;
   bool w13_tile0_preloaded = false;
 
   for (int32_t u = 0; u < n_units; ++u) {

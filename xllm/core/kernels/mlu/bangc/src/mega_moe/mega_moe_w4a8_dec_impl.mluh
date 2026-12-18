@@ -37,18 +37,29 @@ __mlu_func__ inline void run_decode_queue_nram(
   const int64_t w13_exp_bytes = static_cast<int64_t>(two_I) * D_half;
   const int64_t w2_exp_bytes = static_cast<int64_t>(D) * I_half;
 
-  int32_t w13_nt_max = 128;
-  if (256 * D_half <= 16 * kWramSlotBytes && (I & 255) == 0) {
-    w13_nt_max = 256;
-  } else if (192 * D_half <= 16 * kWramSlotBytes && I >= 192 && ((I % 192) == 0 || ((I % 192) & 63) == 0)) {
-    w13_nt_max = 192;
+  int32_t m_cap = 1;
+  for (int32_t di = 0; di < dec_n; ++di) {
+    const int32_t dm = dec_m_sram[di];
+    if (dm > m_cap) m_cap = dm;
   }
 
-  int32_t w2_nt_max = 256;
-  if ((D % 320) == 0 && 320 * I_half <= 122880 && 320 * I_half <= 16 * kWramSlotBytes) {
-    w2_nt_max = 320;
-  } else if (256 * I_half > 122880) {
-    w2_nt_max = 128;
+  const bool compact_nt128 = (m_cap > 36 && D <= 2048 && I <= 512 && (D & 127) == 0 && (I & 127) == 0);
+  int32_t w13_nt_max = 128;
+  if (!compact_nt128) {
+    if (256 * D_half <= 16 * kWramSlotBytes && (I & 255) == 0) {
+      w13_nt_max = 256;
+    } else if (192 * D_half <= 16 * kWramSlotBytes && I >= 192 && ((I % 192) == 0 || ((I % 192) & 63) == 0)) {
+      w13_nt_max = 192;
+    }
+  }
+
+  int32_t w2_nt_max = compact_nt128 ? 128 : 256;
+  if (!compact_nt128) {
+    if ((D % 320) == 0 && 320 * I_half <= 122880 && 320 * I_half <= 16 * kWramSlotBytes) {
+      w2_nt_max = 320;
+    } else if (256 * I_half > 122880) {
+      w2_nt_max = 128;
+    }
   }
 
   const bool w13_bal_tail = (w13_nt_max == 192) && (I >= 256) && ((I % 192) == 64);
@@ -56,14 +67,9 @@ __mlu_func__ inline void run_decode_queue_nram(
   for (int32_t t_off = 0; t_off < I; t_off += w13_nt_max) ++n_w13_tiles;
   int32_t n_w2_tiles = 0;
   for (int32_t t_off = 0; t_off < D; t_off += w2_nt_max) ++n_w2_tiles;
-  const int32_t w13_nt0 = I > w13_nt_max ? w13_nt_max : I;
+  const int32_t w13_nt0 =
+      (w13_bal_tail && n_w13_tiles == 2) ? 128 : (I > w13_nt_max ? w13_nt_max : I);
   const int32_t w2_nt0 = D > w2_nt_max ? w2_nt_max : D;
-
-  int32_t m_cap = 1;
-  for (int32_t di = 0; di < dec_n; ++di) {
-    const int32_t dm = dec_m_sram[di];
-    if (dm > m_cap) m_cap = dm;
-  }
 
   int32_t off = 0;
   int8_t* const n_x_grp = w4a8_nram + off;
@@ -82,7 +88,7 @@ __mlu_func__ inline void run_decode_queue_nram(
   }
 
   int32_t nt_buf = w13_nt_max > w2_nt_max ? w13_nt_max : w2_nt_max;
-  if (nt_buf < 256) nt_buf = 256;
+  if (!compact_nt128 && nt_buf < 256) nt_buf = 256;
   const int32_t mat_f32_bytes = align_up(m_cap * nt_buf * static_cast<int32_t>(sizeof(float)), 64);
   float* const n_c0 = reinterpret_cast<float*>(w4a8_nram + off);
   off += mat_f32_bytes;
@@ -165,7 +171,7 @@ __mlu_func__ inline void run_decode_queue_nram(
     const int8_t* const w2_e = w2 + static_cast<int64_t>(le) * w2_exp_bytes;
     const float* const w2_s_e = w2_scale + static_cast<int64_t>(le) * D;
 
-    if (pref_w13_slot < 0) {
+    if (pref_w13_slot < 0 && tok_id != nullptr) {
       __memcpy_async(n_tok_id, tok_id + r0, m * sizeof(int32_t), GDRAM2NRAM);
     }
     if (act_sm_e != nullptr && pref_w13_slot < 0) {
@@ -179,7 +185,27 @@ __mlu_func__ inline void run_decode_queue_nram(
     }
     __sync_io();
 
-    if (m == 1) {
+    if (tok_id == nullptr) {
+      if (m == 1) {
+        __memcpy_async(n_x_grp, compact_x + static_cast<int64_t>(r0) * D, D, GDRAM2NRAM);
+        __memcpy_async(n_x_s, compact_scale + r0, sizeof(float), GDRAM2NRAM);
+        __sync_io();
+      } else {
+        int8_t* const x_raw_buf = (m * D <= stg_bytes)
+            ? n_w_stg
+            : reinterpret_cast<int8_t*>(n_act_f32);
+        __memcpy_async(x_raw_buf, compact_x + static_cast<int64_t>(r0) * D,
+                       static_cast<size_t>(m) * D, GDRAM2NRAM);
+        __memcpy_async(n_x_s, compact_scale + r0,
+                       static_cast<size_t>(m) * sizeof(float), GDRAM2NRAM);
+        __sync_io();
+        __memcpy_async(n_x_grp, x_raw_buf, g, NRAM2NRAM,
+                       g, m - 1, m * g, G_D - 1,
+                       D, m - 1, g, G_D - 1);
+        sync_mv_to_simd();
+        sync_mv_to_io0();
+      }
+    } else if (m == 1) {
       const int32_t tid = n_tok_id[0];
       __memcpy_async(n_x_grp, compact_x + static_cast<int64_t>(tid) * D, D, GDRAM2NRAM);
       if (T_global <= kMaxAllXsTokens) {
@@ -404,9 +430,21 @@ __mlu_func__ inline void run_decode_queue_nram(
     float* const n_rq_abs = n_c0;
     int8_t* const n_act_q_raw = reinterpret_cast<int8_t*>(n_up);
     const int32_t act_elems = m * I;
-    __bang_abs(n_rq_abs, n_act_f32, act_elems);
-    for (int32_t r = 0; r < m; ++r) {
-      __bang_argmax(n_max_tmp + (r << 4), n_rq_abs + r * I, I);
+    const int32_t rq_abs_cap_rows = (mat_f32_bytes << 1) / (I * static_cast<int32_t>(sizeof(float)));
+    if (m <= rq_abs_cap_rows) {
+      __bang_abs(n_rq_abs, n_act_f32, act_elems);
+      for (int32_t r = 0; r < m; ++r) {
+        __bang_argmax(n_max_tmp + (r << 4), n_rq_abs + r * I, I);
+      }
+    } else {
+      const int32_t blk = rq_abs_cap_rows > 0 ? rq_abs_cap_rows : 1;
+      for (int32_t r0 = 0; r0 < m; r0 += blk) {
+        const int32_t nr = (r0 + blk <= m) ? blk : (m - r0);
+        __bang_abs(n_rq_abs, n_act_f32 + r0 * I, nr * I);
+        for (int32_t j = 0; j < nr; ++j) {
+          __bang_argmax(n_max_tmp + ((r0 + j) << 4), n_rq_abs + j * I, I);
+        }
+      }
     }
     __sync_compute();
     for (int32_t r = 0; r < m; ++r) {
@@ -511,7 +549,9 @@ __mlu_func__ inline void run_decode_queue_nram(
         const int32_t nxt_m  = dec_m_sram[di + 1];
         const int8_t* const w13_nxt = w13 + static_cast<int64_t>(nxt_le) * w13_exp_bytes;
         const float* const w13_s_nxt = w13_scale + static_cast<int64_t>(nxt_le) * two_I;
-        __memcpy_async(n_tok_id, tok_id + nxt_r0, nxt_m * sizeof(int32_t), GDRAM2NRAM);
+        if (tok_id != nullptr) {
+          __memcpy_async(n_tok_id, tok_id + nxt_r0, nxt_m * sizeof(int32_t), GDRAM2NRAM);
+        }
         if (act_smooth != nullptr) {
           __memcpy_async(n_act_sm, act_smooth + static_cast<int64_t>(nxt_le) * I, I * sizeof(float), GDRAM2NRAM);
         }
@@ -593,6 +633,9 @@ __mlu_global__ void mega_moe_w4a8_decode_kernel(
     const float* __restrict__ act_smooth,
     const int8_t* __restrict__ w2,
     const float* __restrict__ w2_scale,
+#if !XLLM66_W4A8_MACRO_MODE
+    const int32_t* __restrict__ e_cnt,
+#endif
     const int32_t* __restrict__ e_off,
     const int32_t* __restrict__ tok_id,
     const int8_t* __restrict__ compact_x,
@@ -608,20 +651,40 @@ __mlu_global__ void mega_moe_w4a8_decode_kernel(
     int32_t m_unit_cap,
     int32_t dec_max_m,
     int32_t dec_1w_cap,
-    int32_t even_2i_split) {
+    int32_t even_2i_split
+#if !XLLM66_W4A8_MACRO_MODE
+    , int32_t compact_cap
+#endif
+    ) {
 #if XLLM66_W4A8_MACRO_MODE
   int8_t* w4a8_nram = g_dec_nram;
 #else
   __nram__ int8_t w4a8_nram[kDecNramBytes];
 #endif
   if (__is_mpu()) {
+#if !XLLM66_W4A8_MACRO_MODE
+    if (e_off != nullptr) {
+      __memcpy_async(w4a8_sram_e_off, e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
+    } else {
+      __memcpy_async(w4a8_sram_e_off, e_cnt, E_loc * sizeof(int32_t), GDRAM2SRAM);
+    }
+    if (tok_id != nullptr && T_global <= kMaxAllXsTokens) {
+      __memcpy_async(w4a8_sram_all_xs, compact_scale, T_global * sizeof(float), GDRAM2SRAM);
+    }
+#else
     __memcpy_async(w4a8_sram_e_off, e_off, (E_loc + 1) * sizeof(int32_t), GDRAM2SRAM);
     if (T_global <= kMaxAllXsTokens) {
       __memcpy_async(w4a8_sram_all_xs, compact_scale, T_global * sizeof(float), GDRAM2SRAM);
     }
+#endif
     __sync();
   }
   __sync_cluster();
+#if !XLLM66_W4A8_MACRO_MODE
+  if (e_off == nullptr) {
+    build_clamped_eoff_sram(w4a8_sram_e_off, nullptr, w4a8_sram_e_off, w4a8_nram, E_loc, compact_cap);
+  }
+#endif
 
   if (__is_ipu() && coreId == 0) {
     int32_t soff = 0;
@@ -788,8 +851,7 @@ __mlu_global__ void mega_moe_w4a8_decode_kernel(
 
       const int32_t n_full_waves = static_cast<uint32_t>(n_small) >> 5;
       const int32_t rem = n_small & 31;
-      const bool clean_q1 = (n_big <= 8) && (n_small >= 18) &&
-                            (n_full_waves == 0 || rem == 0 || rem >= 20 || rem <= 4);
+      const bool clean_q1 = (n_small >= 17);
 
       if (clean_q1) {
         for (int32_t b = 0; b < 16; ++b) n_bhead[b] = -1;
@@ -799,7 +861,7 @@ __mlu_global__ void mega_moe_w4a8_decode_kernel(
           n_next[i] = n_bhead[b];
           n_bhead[b] = i;
         }
-        q1_count = (n_full_waves == 0 || rem == 0 || rem >= 20) ? n_small : (n_full_waves << 5);
+        q1_count = (n_full_waves == 0 || rem == 0 || rem >= 17) ? n_small : (n_full_waves << 5);
 
         int32_t ord = 0;
         for (int32_t b = 0; b < 16; ++b) {
@@ -957,19 +1019,25 @@ __mlu_global__ void mega_moe_w4a8_decode_kernel(
           n_next[ui] = n_bhead[b];
           n_bhead[b] = ui;
         }
-        for (int32_t c = 0; c < 8; ++c) cl_load[c] = 0;
+        int32_t cl_cnt[8];
+        for (int32_t c = 0; c < 8; ++c) {
+          cl_load[c] = 0;
+          cl_cnt[c] = 0;
+        }
         for (int32_t b = 15; b >= 0; --b) {
           for (int32_t ui = n_bhead[b]; ui >= 0; ui = n_next[ui]) {
-            int32_t best_c = 0;
-            int32_t best_l = cl_load[0];
-            for (int32_t c = 1; c < 8; ++c) {
-              if (cl_load[c] < best_l) {
+            int32_t best_c = -1;
+            int32_t best_l = 0x7fffffff;
+            for (int32_t c = 0; c < 8; ++c) {
+              if (cl_cnt[c] < kMaxClusterUnits && cl_load[c] < best_l) {
                 best_l = cl_load[c];
                 best_c = c;
               }
             }
+            if (best_c < 0) continue;
             const int32_t m_u = n_all_m[ui];
             cl_load[best_c] += (48 + m_u);
+            ++cl_cnt[best_c];
             if (best_c == clusterId && my_n < kMaxClusterUnits) {
               n_u_le[my_n] = n_all_le[ui];
               n_u_r0[my_n] = n_all_r0[ui];

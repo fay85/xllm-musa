@@ -43,6 +43,8 @@ struct MegaMoePlan {
 };
 
 bool prefer_mega_moe(const MegaMoeConfig& config, int64_t rows);
+bool prefer_mega_moe_expanded(const MegaMoeConfig& config, int64_t rows);
+bool prefer_mega_gate_geom(int64_t hidden_size, int64_t total_experts);
 
 // All ranks derive the same collective sequence. Only local offsets vary.
 MegaMoePlan make_mega_moe_plan(const MegaMoeConfig& config,

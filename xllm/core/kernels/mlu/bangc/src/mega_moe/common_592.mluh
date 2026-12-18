@@ -20,6 +20,8 @@ limitations under the License.
 #include <mlu.h>
 #include <stdint.h>
 
+#include "common.h"
+
 namespace xllm66 {
 
 constexpr int kWramMap16Stride = 32768;  // 512KB / 16 LTs on mtp_592
@@ -184,6 +186,90 @@ __mlu_func__ inline void copy_2d_nram2sram(
                    static_cast<uint32_t>(row_bytes),
                    static_cast<uint32_t>(rows - 1));
   }
+}
+
+
+// On-device clamped exclusive prefix sum over E_loc counts in Cluster SRAM.
+// Clamps negative counts to 0 and caps cumulative sum at `cap` (when cap > 0),
+// optionally writing sanitized counts back to `sram_dst_cnt`.
+__mlu_func__ inline void build_clamped_eoff_sram(
+    int32_t* sram_dst_off,
+    int32_t* sram_dst_cnt,
+    const int32_t* sram_src_cnt,
+    int8_t* nram_scratch,
+    int32_t E_loc,
+    int32_t cap) {
+  if (__is_ipu() && coreId == 0) {
+    int32_t* n_cnt = reinterpret_cast<int32_t*>(nram_scratch);
+    int32_t* n_off = reinterpret_cast<int32_t*>(nram_scratch + align_up(E_loc * 4, 64));
+    __memcpy(n_cnt, sram_src_cnt, E_loc * sizeof(int32_t), SRAM2NRAM);
+    int32_t run = 0;
+    n_off[0] = 0;
+    for (int32_t le = 0; le < E_loc; ++le) {
+      int32_t c = n_cnt[le];
+      if (c < 0) {
+        c = 0;
+      }
+      if (cap > 0 && c > cap - run) {
+        c = cap - run;
+      }
+      n_cnt[le] = c;
+      run += c;
+      n_off[le + 1] = run;
+    }
+    if (sram_dst_cnt != nullptr) {
+      __memcpy(sram_dst_cnt, n_cnt, E_loc * sizeof(int32_t), NRAM2SRAM);
+    }
+    __memcpy(sram_dst_off, n_off, (E_loc + 1) * sizeof(int32_t), NRAM2SRAM);
+  }
+  __sync_cluster();
+}
+
+// Vectorized exclusive prefix sum over up to 512 int32 counts (zero scalar loops).
+// scratch needs at least 5120 floats (20 KB), 64-byte aligned.
+__mlu_func__ inline void vec_exclusive_prefix_sum_512(
+    int32_t* nr_off,
+    const int32_t* nr_cnt_i,
+    float* scratch) {
+  float* cnt_f = scratch;
+  float* A_buf = scratch + 512;
+  float* T_buf = scratch + 1536;
+  float* B     = scratch + 2560;
+  float* C     = scratch + 3072;
+  float* CT_buf = scratch + 3584;
+  float* off_f = scratch + 4608;
+
+  float* A  = A_buf + 512;
+  float* T  = T_buf + 512;
+  float* CT = CT_buf + 512;
+
+  __bang_write_value(A_buf, 512, 0.0f);
+  __bang_write_value(T_buf, 512, 0.0f);
+  __bang_write_value(CT_buf, 512, 0.0f);
+  __bang_int322float(cnt_f, const_cast<int32_t*>(nr_cnt_i), 512, 0);
+
+  __bang_transpose(A, cnt_f, 32, 16);
+  __bang_add(T, A, A - 32, 512);
+  __bang_add(A, T, T - 64, 512);
+  __bang_add(T, A, A - 128, 512);
+  __bang_add(A, T, T - 256, 512);
+
+  __bang_transpose(B, A, 16, 32);
+
+  for (int r = 0; r < 16; ++r) {
+    __bang_move(C + r * 32, A + 15 * 32, 32 * sizeof(float));
+  }
+  __bang_transpose(CT, C, 16, 32);
+
+  __bang_add(T, CT, CT - 16, 512);
+  __bang_add(CT, T, T - 32, 512);
+  __bang_add(T, CT, CT - 64, 512);
+  __bang_add(CT, T, T - 128, 512);
+  __bang_add(T, CT, CT - 256, 512);
+
+  __bang_add(B, B, T - 16, 512);
+  __bang_sub(off_f, B, cnt_f, 512);
+  __bang_float2int32(nr_off, off_f, 512, 0);
 }
 
 }  // namespace xllm66

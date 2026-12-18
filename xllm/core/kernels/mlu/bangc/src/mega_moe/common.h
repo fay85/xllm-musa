@@ -65,6 +65,8 @@ struct MoeWsPtrs {
   int32_t wire_stride_bytes;  // 0 = legacy compact_x; > 0 = direct wire-gather
   int32_t wire_ep_row0;  // ep_rank * T_pad (for O(1) monotonic wire_bg/wire_loc
                          // fastpath)
+  int32_t compact_cap;  // Row capacity of compact_x / y_loc (for e_off==nullptr
+                        // clamp)
 };
 
 #ifndef XLLM66_HOST_ONLY
@@ -160,6 +162,48 @@ void launch_mega_gate(const bfloat16_t* x_local,
                       float route_scale,
                       int32_t quantized,
                       cnrtQueue_t stream);
+
+bool try_launch_gate_dispatch_fast(const bfloat16_t* x_local,
+                                   const bfloat16_t* gate_w,
+                                   const float* score_bias,
+                                   const float* input_smooth,
+                                   int8_t* out_dispatch,
+                                   float* out_rw,
+                                   int32_t* out_combine_idx,
+                                   int32_t* out_token_count,
+                                   float* ws_logits_split,
+                                   int32_t* eid_scratch,
+                                   int32_t T_local,
+                                   int32_t D,
+                                   int32_t E,
+                                   int32_t K,
+                                   int32_t scoring_mode,
+                                   int32_t norm_topk,
+                                   float route_scale,
+                                   int32_t quantized,
+                                   int32_t smooth_per_expert,
+                                   cnrtQueue_t stream);
+
+void launch_mega_gate_dispatch(const bfloat16_t* x_local,
+                               const bfloat16_t* gate_w,
+                               const float* score_bias,
+                               const float* input_smooth,
+                               float* ws_scratch,
+                               int32_t* eid_scratch,
+                               int8_t* out_dispatch,
+                               float* out_rw,
+                               int32_t* out_combine_idx,
+                               int32_t* out_token_count,
+                               int32_t T_local,
+                               int32_t D,
+                               int32_t E,
+                               int32_t K,
+                               int32_t scoring_mode,
+                               int32_t norm_topk_prob,
+                               float route_scale,
+                               int32_t quantized,
+                               int32_t smooth_per_expert,
+                               cnrtQueue_t stream);
 
 void launch_moe_unpack_and_csr(const float* gathered_bg,
                                const float* packed_local,

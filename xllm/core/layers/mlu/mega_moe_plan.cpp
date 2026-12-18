@@ -46,6 +46,45 @@ bool prefer_mega_moe(const MegaMoeConfig& config, int64_t rows) {
          rows * config.topk <= config.total_experts * kMaxRowsPerExpert;
 }
 
+bool prefer_mega_moe_expanded(const MegaMoeConfig& config, int64_t rows) {
+  // Standalone expanded FFN (e.g. DeepEP All2All post-dispatch) replaces
+  // group_gemm1 + activation/quant + group_gemm2. Route to MegaMoE only where
+  // its on-chip 32-IPU decode / macro SRAM path strictly beats TMO.
+  const int64_t ep = std::max<int64_t>(1, config.ep_size);
+  const int64_t total_hits = rows * config.topk;
+  if (config.weight_bits == 4) {
+    // W4A8: compact shapes (D <= 2048, I <= 512) run unlocked 32-IPU decode up
+    // to avg_m_e <= 32 (hits <= 2048); wider shapes stay in proven avg_m_e
+    // <= 16.
+    const bool compact =
+        (config.hidden_size <= 2048 && config.intermediate_size <= 512);
+    const int64_t max_avg = compact ? 32 : 16;
+    const int64_t max_local_hits = compact ? 2048 : 512;
+    return total_hits <= config.total_experts * max_avg &&
+           total_hits <= ep * max_local_hits;
+  }
+  if (config.weight_bits == 8) {
+    // W8A8: unlocked 32-IPU decode with W13 nt=128 beats TMO up to avg_m_e <=
+    // 64 (hits <= 4096) for compact shapes (D <= 2048, I <= 512), else avg_m_e
+    // <= 32.
+    const bool compact =
+        (config.hidden_size <= 2048 && config.intermediate_size <= 512);
+    const int64_t max_avg = compact ? 64 : 32;
+    const int64_t max_local_hits = compact ? 4096 : 2048;
+    return total_hits <= config.total_experts * max_avg &&
+           total_hits <= ep * max_local_hits;
+  }
+  if (config.hidden_size >= 2560) {
+    // Wide BF16 (e.g. D=2560, I=640): on-chip SwiGLU + Macro SRAM beats TMO
+    // across Decode and Prefill up to avg_m_e <= 80.
+    return total_hits <= config.total_experts * 80;
+  }
+  // Standard BF16 (D < 2560): wins in low-batch Decode where launch and HBM
+  // intermediate savings outweigh TMO GEMM (per-rank hits <= 64 -> strict
+  // 0-reg).
+  return total_hits <= ep * 64;
+}
+
 MegaMoePlan make_mega_moe_plan(const MegaMoeConfig& config,
                                const std::vector<int32_t>& rows,
                                int64_t rank,
@@ -91,4 +130,9 @@ MegaMoePlan make_mega_moe_plan(const MegaMoeConfig& config,
   plan.chunks.emplace_back(make_chunk(config, rows, /*offset=*/0));
   return plan;
 }
+bool prefer_mega_gate_geom(int64_t hidden_size, int64_t total_experts) {
+  return hidden_size > 0 && (hidden_size & 255) == 0 && total_experts > 0 &&
+         (total_experts & (total_experts - 1)) == 0;
+}
+
 }  // namespace xllm::layer

@@ -195,7 +195,8 @@ class FusedMoEImpl : public torch::nn::Module {
       const torch::Tensor& hidden_states,
       const std::optional<RouteInfo>& route_info,
       const std::optional<torch::Tensor>& input_ids,
-      All2AllChannel& channel);
+      All2AllChannel& channel,
+      int64_t global_rows_bound = 0);
 
   // Result structure for combine_step
   struct CombineResult {
@@ -221,6 +222,7 @@ class FusedMoEImpl : public torch::nn::Module {
   int64_t n_shared_experts_;
   bool enable_result_reduction_;
   bool use_a8_quant_;
+  bool enable_mega_moe_ = false;
 
   // Deep EP related parameters
   All2AllChannel decode_channel_;

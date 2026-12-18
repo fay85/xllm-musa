@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <utility>
 
+#include "core/kernels/mlu/bangc/include/bangc_mega_moe.h"
+#include "core/layers/mlu/mega_moe_plan.h"
 #include "core/util/utils.h"
 #include "kernels/ops_api.h"
 
@@ -26,7 +28,8 @@ namespace layer {
 MoEGateImpl::MoEGateImpl(const ModelArgs& model_args,
                          const QuantArgs& quant_args,
                          const torch::TensorOptions& options,
-                         bool use_hash)
+                         bool use_hash,
+                         bool enable_mega_moe)
     : num_experts_(model_args.n_routed_experts()),
       topk_(model_args.num_experts_per_tok()),
       num_expert_group_(model_args.n_group()),
@@ -34,6 +37,7 @@ MoEGateImpl::MoEGateImpl(const ModelArgs& model_args,
       route_scale_(static_cast<double>(model_args.routed_scaling_factor())),
       hidden_size_(model_args.hidden_size()),
       renormalize_(model_args.norm_topk_prob() ? 1 : 0),
+      enable_mega_moe_(enable_mega_moe),
       scoring_func_(model_args.scoring_func()) {
   const std::string& topk_method = model_args.topk_method();
   if (topk_method == "noaux_tc") {
@@ -75,6 +79,30 @@ std::tuple<torch::Tensor, torch::Tensor> MoEGateImpl::forward(
         moe_softplus_topk_->forward_fused_router(hidden_states, input_ids);
     if (fused.has_value()) {
       return std::move(fused.value());
+    }
+  }
+  if (enable_mega_moe_ && hidden_states.scalar_type() == torch::kBFloat16 &&
+      hidden_states.is_contiguous()) {
+    const auto rows_2d = hidden_states.reshape({-1, hidden_states.size(-1)});
+    const int64_t num_rows = rows_2d.size(0);
+    const int64_t max_mega_gate_rows = (num_experts_ >= 128) ? 256 : 32;
+    if (num_rows > 0 && num_rows <= max_mega_gate_rows &&
+        prefer_mega_gate_geom(hidden_size_, num_experts_) &&
+        kernel::mlu::bangc::supports_mega_gate(
+            rows_2d.device(), hidden_size_, num_experts_, topk_)) {
+      if (auto routing = packed_routing()) {
+        auto routes = kernel::mlu::bangc::mega_gate_direct(
+            rows_2d,
+            routing->weight,
+            routing->bias,
+            topk_,
+            routing->sigmoid ? kernel::mlu::bangc::MegaGateScoring::SIGMOID
+                             : kernel::mlu::bangc::MegaGateScoring::SOFTMAX,
+            routing->normalize,
+            routing->scale,
+            /*quantized=*/false);
+        return {std::move(routes.reduce_weight), std::move(routes.expert_id)};
+      }
     }
   }
   torch::Tensor router_logits = gate_->forward(hidden_states);

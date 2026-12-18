@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "common.h"
+#include "common_592.mluh"
 
 namespace {
 
@@ -153,14 +153,14 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
             const uint32_t i1 = kb_u16[(r + 1) * 32 + 1];
             const uint32_t i2 = kb_u16[(r + 2) * 32 + 1];
             const uint32_t i3 = kb_u16[(r + 3) * 32 + 1];
-            sel_u16[(r + 0) * E + i0] = 0xFF7Fu;  // -FLT_MAX in BF16
-            sel_u16[(r + 1) * E + i1] = 0xFF7Fu;
-            sel_u16[(r + 2) * E + i2] = 0xFF7Fu;
-            sel_u16[(r + 3) * E + i3] = 0xFF7Fu;
+            sel_u16[(r + 0) * E + i0] = 0xFF80u;  // -FLT_MAX in BF16
+            sel_u16[(r + 1) * E + i1] = 0xFF80u;
+            sel_u16[(r + 2) * E + i2] = 0xFF80u;
+            sel_u16[(r + 3) * E + i3] = 0xFF80u;
           }
           for (; r < mp; ++r) {
             const uint32_t idx = kb_u16[r * 32 + 1];
-            sel_u16[r * E + idx] = 0xFF7Fu;
+            sel_u16[r * E + idx] = 0xFF80u;
           }
           __sync_compute();
         }
@@ -211,12 +211,17 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
         const float log2e = 1.4426950408889634f;
         __bang_mul_scalar(nr_scores, nr_scores, log2e, total_e);
         __bang_pow2(nr_scores, nr_scores, total_e);
+        const int32_t n_eblocks = static_cast<int32_t>(static_cast<uint32_t>(E) >> 6);
         for (int32_t r = 0; r < mp; ++r) {
-          __bang_reduce_sum(nr_maxbuf + r * 16, nr_scores + r * E, E);
+          __bang_sumpool(nr_sel, nr_scores + r * E, 64, 1, n_eblocks, 1, n_eblocks, 1, 1);
+          __bang_sumpool(nr_maxbuf + r * 16, nr_sel, 16, 1, 4, 1, 4, 1, 1);
         }
         __sync_compute();
         for (int32_t r = 0; r < mp; ++r) {
-          const float sum_exp = nr_maxbuf[r * 16];
+          float sum_exp = 0.0f;
+          for (int32_t j = 0; j < 16; ++j) {
+            sum_exp += nr_maxbuf[r * 16 + j];
+          }
           const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
           __bang_mul_scalar(nr_scores + r * E, nr_scores + r * E, inv_sum, E);
         }
@@ -237,7 +242,7 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
             const uint32_t idx = kb_u32[r * 16 + 1];
             kb[r * 16] = nr_scores[r * E + idx];
             if (k + 1 < K) {
-              sel_buf[r * E + idx] = -3.402823466e+38f;
+              sel_buf[r * E + idx] = -__builtin_inff();
             }
           }
           __sync_compute();
@@ -249,14 +254,14 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
             const uint32_t i1 = kb_u32[(r + 1) * 16 + 1];
             const uint32_t i2 = kb_u32[(r + 2) * 16 + 1];
             const uint32_t i3 = kb_u32[(r + 3) * 16 + 1];
-            sel_buf[(r + 0) * E + i0] = -3.402823466e+38f;
-            sel_buf[(r + 1) * E + i1] = -3.402823466e+38f;
-            sel_buf[(r + 2) * E + i2] = -3.402823466e+38f;
-            sel_buf[(r + 3) * E + i3] = -3.402823466e+38f;
+            sel_buf[(r + 0) * E + i0] = -__builtin_inff();
+            sel_buf[(r + 1) * E + i1] = -__builtin_inff();
+            sel_buf[(r + 2) * E + i2] = -__builtin_inff();
+            sel_buf[(r + 3) * E + i3] = -__builtin_inff();
           }
           for (; r < mp; ++r) {
             const uint32_t idx = kb_u32[r * 16 + 1];
-            sel_buf[r * E + idx] = -3.402823466e+38f;
+            sel_buf[r * E + idx] = -__builtin_inff();
           }
           __sync_compute();
         }
@@ -274,7 +279,7 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
       for (int32_t k = 2; k < K; ++k) {
         __bang_add(nr_sum64, nr_sum64, vals + k * 16, 16);
       }
-      __bang_maxeq_scalar(nr_sum64, nr_sum64, 1e-30f, 64);
+      __bang_add_scalar(nr_sum64, nr_sum64, 1e-20f, 64);
       __bang_recip(nr_inv64, nr_sum64, 64);
       __bang_mul_scalar(nr_inv64, nr_inv64, route_scale, 64);
       __bang_cycle_mul(vals, vals, nr_inv64, static_cast<uint32_t>(K * 16), 16u);
@@ -324,7 +329,7 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
           reinterpret_cast<uint16_t*>(top_bf)[r * 16 + k] = val_u16;
           reinterpret_cast<uint32_t*>(nr_pack_batch + r * wire_cols)[hidden_words + K + k] = idx;
           if (k + 1 < K) {
-            sel_u16[r * E + idx] = 0xFF7Fu;
+            sel_u16[r * E + idx] = 0xFF80u;
           }
         }
         if (k + 1 < K) {
@@ -371,12 +376,17 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
         const float log2e = 1.4426950408889634f;
         __bang_mul_scalar(nr_scores, nr_scores, log2e, total_e);
         __bang_pow2(nr_scores, nr_scores, total_e);
+        const int32_t n_eblocks = static_cast<int32_t>(static_cast<uint32_t>(E) >> 6);
         for (int32_t r = 0; r < mp; ++r) {
-          __bang_reduce_sum(nr_maxbuf + r * 16, nr_scores + r * E, E);
+          __bang_sumpool(nr_sel, nr_scores + r * E, 64, 1, n_eblocks, 1, n_eblocks, 1, 1);
+          __bang_sumpool(nr_maxbuf + r * 16, nr_sel, 16, 1, 4, 1, 4, 1, 1);
         }
         __sync_compute();
         for (int32_t r = 0; r < mp; ++r) {
-          const float sum_exp = nr_maxbuf[r * 16];
+          float sum_exp = 0.0f;
+          for (int32_t j = 0; j < 16; ++j) {
+            sum_exp += nr_maxbuf[r * 16 + j];
+          }
           const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
           __bang_mul_scalar(nr_scores + r * E, nr_scores + r * E, inv_sum, E);
         }
@@ -398,7 +408,7 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
           }
           reinterpret_cast<uint32_t*>(row_ptr)[hidden_words + K + k] = idx;
           if (k + 1 < K) {
-            sel_buf[r * E + idx] = -3.402823466e+38f;
+            sel_buf[r * E + idx] = -__builtin_inff();
           }
         }
         if (k + 1 < K) {
@@ -411,7 +421,7 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
           float* rw_dst = nr_pack_batch + r * wire_cols + hidden_words;
           float s = 0.0f;
           for (int32_t k = 0; k < K; ++k) s += rw_dst[k];
-          const float sf = (s > 0.0f) ? (route_scale / s) : 0.0f;
+          const float sf = route_scale / (s + 1e-20f);
           for (int32_t k = 0; k < K; ++k) rw_dst[k] *= sf;
         }
       } else if (route_scale != 1.0f) {
@@ -495,7 +505,7 @@ __mlu_func__ inline void score_topk_quant_and_store_batch(
   }
 }
 
-__mlu_global__ void mega_gate_kernel(
+__mlu_func__ inline void mega_gate_body(
     const bfloat16_t* __restrict__ x_local,
     const bfloat16_t* __restrict__ gate_w,
     const float* __restrict__ score_bias,
@@ -1111,6 +1121,236 @@ __mlu_global__ void mega_gate_kernel(
   }
 }
 
+__mlu_global__ void mega_gate_kernel(
+    const bfloat16_t* __restrict__ x_local,
+    const bfloat16_t* __restrict__ gate_w,
+    const float* __restrict__ score_bias,
+    const float* __restrict__ input_smooth,
+    float* __restrict__ packed,
+    float* __restrict__ direct_rw,
+    int32_t* __restrict__ direct_eid,
+    int32_t T_local,
+    int32_t T_pad,
+    int32_t D,
+    int32_t E,
+    int32_t K,
+    int32_t scoring_mode,
+    int32_t norm_topk_prob,
+    float route_scale,
+    int32_t quantized) {
+  mega_gate_body(x_local, gate_w, score_bias, input_smooth, packed, direct_rw,
+                 direct_eid, T_local, T_pad, D, E, K, scoring_mode,
+                 norm_topk_prob, route_scale, quantized);
+}
+
+
+
+__mlu_global__ void mega_gate_dispatch_kernel(
+    const bfloat16_t* __restrict__ x_local,
+    const bfloat16_t* __restrict__ gate_w,
+    const float* __restrict__ score_bias,
+    const float* __restrict__ input_smooth,
+    float* __restrict__ ws_scratch,
+    int32_t* __restrict__ eid_scratch,
+    int8_t* __restrict__ out_dispatch,
+    float* __restrict__ out_rw,
+    int32_t* __restrict__ out_combine_idx,
+    int32_t* __restrict__ out_token_count,
+    int32_t T_local,
+    int32_t D,
+    int32_t E,
+    int32_t K,
+    int32_t scoring_mode,
+    int32_t norm_topk_prob,
+    float route_scale,
+    int32_t quantized,
+    int32_t smooth_per_expert) {
+  if (!__is_ipu()) {
+    return;
+  }
+  if (T_local <= 0) {
+    return;
+  }
+  const int32_t cid = clusterId;
+  const int32_t lid = coreId;
+  const int32_t ipu_id = (cid << 2) | (lid & 3);
+
+  // Phase A: 100% shared gate frontend (writes out_rw and eid_scratch)
+  mega_gate_body(x_local, gate_w, score_bias, nullptr, ws_scratch, out_rw,
+                 eid_scratch, T_local, T_local, D, E, K, scoring_mode,
+                 norm_topk_prob, route_scale, /*quantized=*/0);
+  __sync_all_ipu();
+
+  // Phase B: Vectorized 32-IPU parallel gen_idx + prefix sum
+  const int32_t S = T_local * K;
+  const int32_t S_pad = (S + 63) & ~63;
+  const int32_t e_chunk = static_cast<int32_t>(static_cast<uint32_t>(E) >> 5);
+
+  // NRAM layout (g_gate_nram has 448 KB):
+  // 0..152 KB: x/smooth/pack scratch (disjoint pack slots at 132/140 KB)
+  // 160..280 KB: vectorized gen_idx buffers (S_pad <= 4096 -> 16 KB each)
+  bfloat16_t* nr_xbf   = reinterpret_cast<bfloat16_t*>(g_gate_nram + 64 * 1024);
+  float*      nr_xf32  = reinterpret_cast<float*>(g_gate_nram + 72 * 1024);
+  float*      nr_xbase = reinterpret_cast<float*>(g_gate_nram + 84 * 1024);
+  float*      nr_sm    = reinterpret_cast<float*>(g_gate_nram + 96 * 1024);
+  float*      nr_abs   = reinterpret_cast<float*>(g_gate_nram + 108 * 1024);
+  float*      nr_mb    = reinterpret_cast<float*>(g_gate_nram + 128 * 1024);
+
+  int32_t* nr_eid_i   = reinterpret_cast<int32_t*>(g_gate_nram + 160 * 1024);
+  float*   nr_eid_f   = reinterpret_cast<float*>(g_gate_nram + 176 * 1024);
+  int32_t* nr_pref_i  = reinterpret_cast<int32_t*>(g_gate_nram + 192 * 1024);
+  float*   nr_pref_f  = reinterpret_cast<float*>(g_gate_nram + 208 * 1024);
+  float*   nr_mask    = reinterpret_cast<float*>(g_gate_nram + 224 * 1024);
+  int32_t* nr_my_cnt  = reinterpret_cast<int32_t*>(g_gate_nram + 240 * 1024);
+  int32_t* nr_my_pos  = reinterpret_cast<int32_t*>(g_gate_nram + 242 * 1024);
+  int32_t* nr_cnt_i   = reinterpret_cast<int32_t*>(g_gate_nram + 244 * 1024);
+  int32_t* nr_off     = reinterpret_cast<int32_t*>(g_gate_nram + 248 * 1024);
+  float*   ps_scratch = reinterpret_cast<float*>(g_gate_nram + 252 * 1024);
+
+  __bang_write_value(nr_eid_i, S_pad, -1);
+  __sync_compute();
+  __memcpy(nr_eid_i, eid_scratch, static_cast<size_t>(S) * sizeof(int32_t), GDRAM2NRAM);
+  __bang_int322float(nr_eid_f, nr_eid_i, S_pad, 0);
+
+  const int32_t e_base = ipu_id * e_chunk;
+  for (int32_t j = 0; j < e_chunk; ++j) {
+    __bang_eq_scalar(nr_mask, nr_eid_f, static_cast<float>(e_base + j), S_pad);
+    const int32_t c = static_cast<int32_t>(__bang_count(nr_mask, S_pad));
+    __store_nram(nr_my_cnt + j, c);
+  }
+  __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+  __memcpy_async(out_token_count + e_base, nr_my_cnt,
+                 static_cast<size_t>(e_chunk) * sizeof(int32_t), NRAM2GDRAM);
+  __sync_io();
+  __sync_all_ipu();
+
+  __bang_write_value(nr_cnt_i, 512, 0);
+  __sync_compute();
+  __memcpy(nr_cnt_i, out_token_count, static_cast<size_t>(E) * sizeof(int32_t), GDRAM2NRAM);
+  xllm66::vec_exclusive_prefix_sum_512(nr_off, nr_cnt_i, ps_scratch);
+  __sync_compute();
+
+  // Phase C: All 32 IPUs interleaved over tokens (balanced prefix lengths!) to compute
+  // combine_idx + scatter-quantize/copy into out_dispatch.
+  const int64_t disp_bytes = quantized ? (D + 4) : (D * 2);
+  const int32_t scale_word = static_cast<int32_t>(static_cast<uint32_t>(D) >> 2);
+  if (quantized && !smooth_per_expert && input_smooth != nullptr) {
+    __memcpy(nr_sm, input_smooth, static_cast<size_t>(D) * sizeof(float), GDRAM2NRAM);
+  }
+  int32_t iter_idx = 0;
+  for (int32_t t = ipu_id; t < T_local; t += 32, ++iter_idx) {
+    if (iter_idx > 0) __sync_io();
+    const int32_t pref = t * K;
+    int32_t my_ek[16];
+    int32_t my_pos[16];
+    if (pref > 0) {
+      const int32_t pref_pad = (pref + 63) & ~63;
+      __bang_write_value(nr_pref_i, pref_pad, -1);
+      __sync_compute();
+      __memcpy(nr_pref_i, nr_eid_i, static_cast<size_t>(pref) * sizeof(int32_t), NRAM2NRAM);
+      __bang_int322float(nr_pref_f, nr_pref_i, pref_pad, 0);
+      for (int32_t k = 0; k < K; ++k) {
+        int32_t ek = __load_nram(nr_eid_i + pref + k);
+        if (ek < 0) {
+          ek = 0;
+        } else if (ek >= E) {
+          ek = E - 1;
+        }
+        my_ek[k] = ek;
+        __bang_eq_scalar(nr_mask, nr_pref_f, static_cast<float>(ek), pref_pad);
+        int32_t rk = static_cast<int32_t>(__bang_count(nr_mask, pref_pad));
+        for (int32_t k2 = 0; k2 < k; ++k2) {
+          if (my_ek[k2] == ek) {
+            ++rk;
+          }
+        }
+        my_pos[k] = __load_nram(nr_off + ek) + rk;
+        __store_nram(nr_my_pos + k, my_pos[k]);
+      }
+    } else {
+      for (int32_t k = 0; k < K; ++k) {
+        int32_t ek = __load_nram(nr_eid_i + k);
+        if (ek < 0) {
+          ek = 0;
+        } else if (ek >= E) {
+          ek = E - 1;
+        }
+        my_ek[k] = ek;
+        int32_t rk = 0;
+        for (int32_t k2 = 0; k2 < k; ++k2) {
+          if (my_ek[k2] == ek) {
+            ++rk;
+          }
+        }
+        my_pos[k] = __load_nram(nr_off + ek) + rk;
+        __store_nram(nr_my_pos + k, my_pos[k]);
+      }
+    }
+    __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+    __memcpy_async(out_combine_idx + pref, nr_my_pos,
+                   static_cast<size_t>(K) * sizeof(int32_t), NRAM2GDRAM);
+
+    float* cur_pack = reinterpret_cast<float*>(g_gate_nram + ((iter_idx & 1) ? 140 : 132) * 1024);
+    if (!quantized) {
+      __memcpy(cur_pack, x_local + static_cast<int64_t>(t) * D,
+               static_cast<size_t>(disp_bytes), GDRAM2NRAM);
+      for (int32_t k = 0; k < K; ++k) {
+        __memcpy_async(out_dispatch + static_cast<int64_t>(my_pos[k]) * disp_bytes,
+                       cur_pack, static_cast<size_t>(disp_bytes), NRAM2GDRAM);
+      }
+    } else if (!smooth_per_expert) {
+      __memcpy(nr_xbf, x_local + static_cast<int64_t>(t) * D,
+               static_cast<size_t>(D) * sizeof(bfloat16_t), GDRAM2NRAM);
+      __bang_bfloat162float(nr_xf32, nr_xbf, D);
+      if (input_smooth != nullptr) {
+        __bang_mul(nr_xf32, nr_xf32, nr_sm, D);
+      }
+      __bang_abs(nr_abs, nr_xf32, D);
+      __bang_argmax(nr_mb, nr_abs, D);
+      __sync_compute();
+      const float max_abs = __load_nram(nr_mb);
+      const float x_scale = (max_abs > 0.0f) ? (max_abs * (1.0f / 127.0f)) : 1.0f;
+      const float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+      __bang_mul_scalar(nr_xf32, nr_xf32, inv_scale, D);
+      __bang_float2int8_rn(reinterpret_cast<int8_t*>(cur_pack), nr_xf32, D, 0);
+      __store_nram(cur_pack + scale_word, x_scale);
+      __sync_compute();
+      __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+      for (int32_t k = 0; k < K; ++k) {
+        __memcpy_async(out_dispatch + static_cast<int64_t>(my_pos[k]) * disp_bytes,
+                       cur_pack, static_cast<size_t>(disp_bytes), NRAM2GDRAM);
+      }
+    } else {
+      __memcpy(nr_xbf, x_local + static_cast<int64_t>(t) * D,
+               static_cast<size_t>(D) * sizeof(bfloat16_t), GDRAM2NRAM);
+      __bang_bfloat162float(nr_xbase, nr_xbf, D);
+      __sync_compute();
+      for (int32_t k = 0; k < K; ++k) {
+        const int32_t e = my_ek[k];
+        if (k >= 2) __sync_io();
+        float* k_pack = reinterpret_cast<float*>(g_gate_nram + ((k & 1) ? 140 : 132) * 1024);
+        __memcpy(nr_sm, input_smooth + static_cast<int64_t>(e) * D,
+                 static_cast<size_t>(D) * sizeof(float), GDRAM2NRAM);
+        __bang_mul(nr_xf32, nr_xbase, nr_sm, D);
+        __bang_abs(nr_abs, nr_xf32, D);
+        __bang_argmax(nr_mb, nr_abs, D);
+        __sync_compute();
+        const float max_abs = __load_nram(nr_mb);
+        const float x_scale = (max_abs > 0.0f) ? (max_abs * (1.0f / 127.0f)) : 1.0f;
+        const float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+        __bang_mul_scalar(nr_xf32, nr_xf32, inv_scale, D);
+        __bang_float2int8_rn(reinterpret_cast<int8_t*>(k_pack), nr_xf32, D, 0);
+        __store_nram(k_pack + scale_word, x_scale);
+        __sync_compute();
+        __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+        __memcpy_async(out_dispatch + static_cast<int64_t>(my_pos[k]) * disp_bytes,
+                       k_pack, static_cast<size_t>(disp_bytes), NRAM2GDRAM);
+      }
+    }
+  }
+  __sync_io();
+}
+
 }  // namespace
 
 namespace xllm66 {
@@ -1139,6 +1379,40 @@ void launch_mega_gate(
       x_local, gate_w, score_bias, input_smooth, packed, direct_rw, direct_eid,
       T_local, T_pad, D, E, K,
       scoring_mode, norm_topk_prob, route_scale, quantized);
+}
+
+
+void launch_mega_gate_dispatch(
+    const bfloat16_t* x_local,
+    const bfloat16_t* gate_w,
+    const float* score_bias,
+    const float* input_smooth,
+    float* ws_scratch,
+    int32_t* eid_scratch,
+    int8_t* out_dispatch,
+    float* out_rw,
+    int32_t* out_combine_idx,
+    int32_t* out_token_count,
+    int32_t T_local,
+    int32_t D,
+    int32_t E,
+    int32_t K,
+    int32_t scoring_mode,
+    int32_t norm_topk_prob,
+    float route_scale,
+    int32_t quantized,
+    int32_t smooth_per_expert,
+    cnrtQueue_t stream) {
+  if (T_local <= 0) {
+    return;
+  }
+  cnrtDim3_t dim = {32, 1, 1};
+  cnrtFunctionType_t ktype = cnrtFuncTypeUnion8;
+  mega_gate_dispatch_kernel<<<dim, ktype, stream>>>(
+      x_local, gate_w, score_bias, input_smooth, ws_scratch, eid_scratch,
+      out_dispatch, out_rw, out_combine_idx, out_token_count,
+      T_local, D, E, K, scoring_mode, norm_topk_prob, route_scale,
+      quantized, smooth_per_expert);
 }
 
 }  // namespace xllm66

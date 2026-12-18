@@ -19,6 +19,8 @@ limitations under the License.
 
 #include "core/layers/common/moe_weight_loader_helper.h"
 #include "core/layers/common/quant_utils.h"
+#include "core/layers/mlu/mega_moe_plan.h"
+#include "kernels/mlu/bangc/include/bangc_mega_moe.h"
 #include "kernels/mlu/mlu_ops_api.h"
 #include "kernels/ops_api.h"
 #include "util/tensor_helper.h"
@@ -68,6 +70,7 @@ RoutedExperts::RoutedExperts(torch::nn::Module& parent,
     : num_total_experts_(model.n_routed_experts()),
       hidden_size_(model.hidden_size()),
       intermediate_size_(model.moe_intermediate_size()),
+      enable_mega_moe_(args.enable_mega_moe),
       is_gated_(args.is_gated),
       hidden_act_(model.hidden_act()),
       num_experts_per_rank_(num_total_experts_ / parallel.ep_size()),
@@ -271,7 +274,8 @@ torch::Tensor RoutedExperts::forward_expanded(
     torch::Tensor expand_hidden_states,
     torch::ScalarType hidden_states_dtype,
     int64_t group_gemm_max_dim,
-    SelectedExpertInfo& selected_expert_info) {
+    SelectedExpertInfo& selected_expert_info,
+    int64_t global_rows_bound) {
   if (fused_moe_ffn_) {
     CHECK_EQ(hidden_states_dtype, torch::kBFloat16);
     const auto input = view_as_dtype(expand_hidden_states, torch::kInt8);
@@ -281,6 +285,99 @@ torch::Tensor RoutedExperts::forward_expanded(
         input, scale, selected_expert_info.token_count_slice);
     selected_expert_info.input_scale.reset();
     return output;
+  }
+  if (enable_mega_moe_ && hidden_states_dtype == torch::kBFloat16 &&
+      !swiglu_limit_.has_value() && is_gated_ && hidden_act_ == "silu" &&
+      w13_is_loaded_ && w2_is_loaded_ &&
+      (!use_a8_quant_ || (w13_scale_is_loaded_ && w2_scale_is_loaded_ &&
+                          selected_expert_info.input_scale.has_value()))) {
+    const auto mega_dtype =
+        !use_a8_quant_
+            ? kernel::mlu::bangc::MegaMoeDtype::BF16
+            : (moe_weight_bits_ == 4 ? kernel::mlu::bangc::MegaMoeDtype::W4A8
+                                     : kernel::mlu::bangc::MegaMoeDtype::W8A8);
+    const int64_t group_size =
+        (mega_dtype == kernel::mlu::bangc::MegaMoeDtype::W4A8)
+            ? quant_args_.group_size()
+            : 0;
+    const bool scale_dim_ok =
+        !use_a8_quant_ ||
+        (w13_scale_.dim() ==
+             (mega_dtype == kernel::mlu::bangc::MegaMoeDtype::W4A8 ? 3 : 2) &&
+         w2_scale_.dim() ==
+             (mega_dtype == kernel::mlu::bangc::MegaMoeDtype::W4A8 ? 3 : 2));
+    const int64_t inter_dim = w13_.size(1) / 2;
+    const int64_t ep_size = num_experts_per_rank_ > 0
+                                ? (num_total_experts_ / num_experts_per_rank_)
+                                : 1;
+    const int64_t topk = selected_expert_info.reduce_weight.defined() &&
+                                 selected_expert_info.reduce_weight.dim() == 2
+                             ? selected_expert_info.reduce_weight.size(1)
+                             : 1;
+    const int64_t local_rows =
+        selected_expert_info.reduce_weight.defined() &&
+                selected_expert_info.reduce_weight.dim() == 2
+            ? selected_expert_info.reduce_weight.size(0)
+            : group_gemm_max_dim;
+    const int64_t global_rows_cap =
+        (global_rows_bound > 0 && group_gemm_max_dim > 0)
+            ? std::min(global_rows_bound, group_gemm_max_dim)
+            : (global_rows_bound > 0 ? global_rows_bound : group_gemm_max_dim);
+    // Performance routing uses the known cross-rank bound when provided (e.g.
+    // uneven prefill rounds where a rank may hold only 1 padded row), and falls
+    // back to local_rows * ep_size capped by channel capacity for decode.
+    // Device correctness capacity is enforced independently via compact_cap.
+    int64_t est_global_rows =
+        (global_rows_bound > 0)
+            ? global_rows_cap
+            : std::max<int64_t>(local_rows, 1) * std::max<int64_t>(ep_size, 1);
+    if (global_rows_cap > 0) {
+      est_global_rows = std::min(est_global_rows, global_rows_cap);
+    }
+    const MegaMoeConfig plan_cfg{
+        .hidden_size = hidden_size_,
+        .intermediate_size = inter_dim,
+        .total_experts = num_total_experts_,
+        .topk = topk,
+        .ep_size = ep_size,
+        .weight_bits = weight_bits(),
+        .shared_experts = 0,
+    };
+    if (scale_dim_ok && prefer_mega_moe_expanded(plan_cfg, est_global_rows) &&
+        kernel::mlu::bangc::supports_mega_moe_expanded(
+            expand_hidden_states.device(),
+            hidden_size_,
+            inter_dim,
+            num_experts_per_rank_,
+            mega_dtype,
+            group_size)) {
+      const torch::ScalarType a_dtype =
+          use_a8_quant_ ? torch::kInt8 : hidden_states_dtype;
+      kernel::mlu::bangc::MegaMoeExpandedParams params;
+      params.x =
+          view_as_dtype(expand_hidden_states, a_dtype).view({-1, hidden_size_});
+      if (use_a8_quant_) {
+        params.x_scale =
+            view_as_dtype(selected_expert_info.input_scale.value().flatten(),
+                          torch::kFloat32);
+      }
+      params.token_count = selected_expert_info.token_count_slice;
+      params.w13 = w13_;
+      if (use_a8_quant_) {
+        params.w13_scale = w13_scale_;
+        params.w2_scale = w2_scale_;
+        if (act_smooth_is_loaded_) {
+          params.act_smooth = act_smooth_;
+        }
+      }
+      params.w2 = w2_;
+      params.dtype = mega_dtype;
+      params.w4_group_size = group_size;
+      params.max_tokens_hint = est_global_rows;
+      auto output = kernel::mlu::bangc::mega_moe_expanded_forward(params);
+      selected_expert_info.input_scale.reset();
+      return output;
+    }
   }
   torch::Tensor gemm_workspace;
 

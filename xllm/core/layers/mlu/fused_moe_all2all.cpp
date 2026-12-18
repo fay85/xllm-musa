@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <vector>
 
+#include "core/kernels/mlu/bangc/include/bangc_mega_moe.h"
 #include "kernels/ops_api.h"
 #include "layers/mlu/fused_moe.h"
 #include "util/tensor_helper.h"
@@ -218,25 +219,79 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
     const torch::Tensor& hidden_states,
     const std::optional<RouteInfo>& route_info,
     const std::optional<torch::Tensor>& input_ids,
-    All2AllChannel& channel) {
+    All2AllChannel& channel,
+    int64_t global_rows_bound) {
   torch::IntArrayRef hidden_states_shape = hidden_states.sizes();
   torch::ScalarType hidden_states_dtype = hidden_states.dtype().toScalarType();
   torch::Tensor hidden_states_2d =
       hidden_states.reshape({-1, hidden_states.size(-1)});
 
-  RouteInfo route = get_route(hidden_states_2d,
-                              /*enable_all2all_communication=*/true,
-                              route_info,
-                              input_ids);
-
-  int64_t group_gemm_max_dim = channel.params.max_num_tokens_recv / topk_;
+  const int64_t group_gemm_max_dim = channel.params.max_num_tokens_recv / topk_;
+  const int64_t num_rows = hidden_states_2d.size(0);
+  const int64_t expected_dispatch_bytes =
+      use_a8_quant_ ? (hidden_size_ + static_cast<int64_t>(sizeof(float)))
+                    : (hidden_size_ * get_dtype_size(hidden_states_dtype));
+  const int64_t max_dispatch_rows =
+      (num_total_experts_ >= 128 && use_a8_quant_ && has_shared_input_smooth())
+          ? 48
+          : 32;
 
   SelectedExpertInfo selected_expert_info;
-  select_experts_all2all(hidden_states_2d,
-                         route.reduce_weight,
-                         route.expert_id,
-                         selected_expert_info,
-                         channel);
+  bool fused_dispatch_done = false;
+  if (enable_mega_moe_ && !route_info.has_value() && !input_ids.has_value() &&
+      hidden_states_dtype == torch::kBFloat16 &&
+      hidden_states_2d.is_contiguous() && num_rows > 0 &&
+      num_rows <= max_dispatch_rows &&
+      prefer_mega_gate_geom(hidden_size_, num_total_experts_) &&
+      num_rows * topk_ <= channel.params.max_num_tokens_per_rank &&
+      channel.params.dispatch_token_size == expected_dispatch_bytes &&
+      kernel::mlu::bangc::supports_mega_gate(
+          hidden_states_2d.device(), hidden_size_, num_total_experts_, topk_)) {
+    if (auto routing = gate_->packed_routing()) {
+      std::optional<torch::Tensor> smooth;
+      if (use_a8_quant_) {
+        torch::Tensor sm = experts_->input_smooth();
+        if (sm.defined() && sm.numel() > 0) {
+          smooth = (has_shared_input_smooth() && sm.dim() == 2)
+                       ? sm.select(0, 0).contiguous()
+                       : sm.contiguous();
+        }
+      }
+      const int64_t dispatch_bytes =
+          num_rows * topk_ * channel.params.dispatch_token_size;
+      torch::Tensor dispatch_send =
+          channel.buffer.dispatch_send_token_tensor.slice(0, 0, dispatch_bytes);
+      auto dispatched = kernel::mlu::bangc::mega_gate_dispatch(
+          hidden_states_2d,
+          routing->weight,
+          routing->bias,
+          smooth,
+          dispatch_send,
+          topk_,
+          routing->sigmoid ? kernel::mlu::bangc::MegaGateScoring::SIGMOID
+                           : kernel::mlu::bangc::MegaGateScoring::SOFTMAX,
+          routing->normalize,
+          routing->scale,
+          use_a8_quant_);
+      selected_expert_info.reduce_weight = std::move(dispatched.reduce_weight);
+      selected_expert_info.combine_idx = std::move(dispatched.combine_idx);
+      selected_expert_info.token_count_slice =
+          std::move(dispatched.token_count);
+      selected_expert_info.cusum_token_count = std::nullopt;
+      fused_dispatch_done = true;
+    }
+  }
+  if (!fused_dispatch_done) {
+    RouteInfo route = get_route(hidden_states_2d,
+                                /*enable_all2all_communication=*/true,
+                                route_info,
+                                input_ids);
+    select_experts_all2all(hidden_states_2d,
+                           route.reduce_weight,
+                           route.expert_id,
+                           selected_expert_info,
+                           channel);
+  }
 
   torch::Tensor shared_gate_up;
   if (n_shared_experts_ > 0) {
@@ -274,7 +329,8 @@ torch::Tensor FusedMoEImpl::forward_experts_all2all(
       experts_->forward_expanded(std::move(expand_hidden_states),
                                  hidden_states_dtype,
                                  group_gemm_max_dim,
-                                 selected_expert_info);
+                                 selected_expert_info,
+                                 global_rows_bound);
 
   // Communication Step 2: Combine
   int64_t num_token_expand = hidden_states_2d.size(0) * topk_;
@@ -342,6 +398,8 @@ torch::Tensor FusedMoEImpl::forward_prefill_all2all(
   CHECK_GT(capacity, 0);
   const int64_t rounds = (max_tokens_per_rank - 1) / capacity + 1;
   const int64_t round_rows = (std::max(local_tokens, rounds) - 1) / rounds + 1;
+  const int64_t round_max_rows = (max_tokens_per_rank - 1) / rounds + 1;
+  const int64_t round_global_bound = round_max_rows * parallel_args_.ep_size();
   const int64_t padded_rows = round_rows * rounds;
   torch::Tensor rows = hidden_states;
   RouteInfo route;
@@ -376,7 +434,8 @@ torch::Tensor FusedMoEImpl::forward_prefill_all2all(
         forward_experts_all2all(rows.narrow(0, start, round_rows),
                                 round_route,
                                 /*input_ids=*/std::nullopt,
-                                prefill_channel_));
+                                prefill_channel_,
+                                round_global_bound));
   }
   torch::Tensor output =
       outputs.size() == 1 ? outputs.front() : torch::cat(outputs);

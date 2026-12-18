@@ -142,6 +142,7 @@ FusedMoEImpl::FusedMoEImpl(const ModelArgs& model_args,
                                              options,
                                              swiglu_limit);
   use_a8_quant_ = experts_->weight_bits() != 16;
+  enable_mega_moe_ = moe_args.enable_mega_moe;
   const bool partitioned_ep = layout == InputLayout::PARTITIONABLE &&
                               ep_size > 1 &&
                               ep_size == parallel_args.world_size();
@@ -168,8 +169,12 @@ FusedMoEImpl::FusedMoEImpl(const ModelArgs& model_args,
         make_all2all_channel(std::min(rows, kMaxPrefillRowsPerRound));
   }
 
-  gate_ = register_module(
-      "gate", MoEGate(model_args, quant_args, options, moe_args.use_hash));
+  gate_ = register_module("gate",
+                          MoEGate(model_args,
+                                  quant_args,
+                                  options,
+                                  moe_args.use_hash,
+                                  moe_args.enable_mega_moe));
   if (n_shared_experts_ > 0) {
     CHECK(parallel_args.single_rank_group_ != nullptr)
         << "shared experts require single_rank_group_";
@@ -384,17 +389,25 @@ torch::Tensor FusedMoEImpl::dispatch_and_gather(
     const std::optional<torch::Tensor>& input_ids) {
   const auto [start, valid, width] = tp_token_shard(rows.size(0), replicas);
   torch::Tensor shard = pad_tokens(rows.narrow(0, start, valid), width).first;
-  FusedMoEImpl::RouteInfo route;
-  if (selected.has_value()) {
-    route = {selected->reduce_weight.narrow(0, start, valid),
-             selected->expert_id.narrow(0, start, valid)};
-  } else {
-    route = route_shard(rows, start, valid, input_ids);
-  }
-  if (valid < width) {
-    route.reduce_weight = pad_tokens(route.reduce_weight, width).first;
-    route.expert_id = pad_tokens(route.expert_id, width).first;
-    fill_padding_route(route, valid);
+  std::optional<FusedMoEImpl::RouteInfo> route;
+  // Defer routing into forward_experts_all2all when the shard is unpadded and
+  // has no caller-supplied route/input_ids so eligible batches can fuse
+  // gate + topk + gen_idx + quantize/expand in mega_gate_dispatch.
+  if (selected.has_value() || input_ids.has_value() || valid < width ||
+      width == 0) {
+    FusedMoEImpl::RouteInfo resolved;
+    if (selected.has_value()) {
+      resolved = {selected->reduce_weight.narrow(0, start, valid),
+                  selected->expert_id.narrow(0, start, valid)};
+    } else {
+      resolved = route_shard(rows, start, valid, input_ids);
+    }
+    if (valid < width) {
+      resolved.reduce_weight = pad_tokens(resolved.reduce_weight, width).first;
+      resolved.expert_id = pad_tokens(resolved.expert_id, width).first;
+      fill_padding_route(resolved, valid);
+    }
+    route = std::move(resolved);
   }
   torch::Tensor output =
       forward_experts(shard, /*enable_all2all_communication=*/true, route);

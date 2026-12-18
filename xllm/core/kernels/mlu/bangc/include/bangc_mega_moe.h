@@ -60,6 +60,12 @@ torch::Tensor mega_gate_forward(
     float route_scale,
     bool quantized);
 
+// Checks device capability and router geometry for mega_gate_direct.
+bool supports_mega_gate(torch::Device device,
+                        int64_t hidden_size,
+                        int64_t num_experts,
+                        int64_t topk);
+
 // Direct routing keeps the original input and needs no AllGather payload.
 struct MegaGateRoutes {
   torch::Tensor reduce_weight;  // [T, K] FP32
@@ -74,6 +80,31 @@ MegaGateRoutes mega_gate_direct(const torch::Tensor& x_local,
                                 bool norm_topk_prob,
                                 float route_scale,
                                 bool quantized);
+
+struct MegaGateDispatchOutput {
+  torch::Tensor reduce_weight;  // [T_local, K] FP32
+  torch::Tensor combine_idx;    // [T_local * K] INT32
+  torch::Tensor token_count;    // [E] INT32
+};
+
+// Fused All2All Pre-Dispatch kernel:
+//   gate_proj + TopK + moe_gen_idx + smooth_quant/expand -> DeepEP send buffer.
+// Writes directly into dispatch_out ([T_local * K, dispatch_bytes]) and returns
+// (reduce_weight, combine_idx, token_count) with zero D2H sync (MLU Graph
+// safe).
+// dispatch_out must not alias any input tensor; score_bias requires SIGMOID
+// with finite values.
+MegaGateDispatchOutput mega_gate_dispatch(
+    const torch::Tensor& x_local,
+    const torch::Tensor& gate_w,
+    const std::optional<torch::Tensor>& score_bias,
+    const std::optional<torch::Tensor>& input_smooth,
+    torch::Tensor& dispatch_out,
+    int64_t topk,
+    MegaGateScoring scoring,
+    bool norm_topk_prob,
+    float route_scale,
+    bool quantized);
 
 // Standalone fused Shared Expert MLP (BF16 or W8A8, optional sigmoid gate).
 torch::Tensor shared_expert_forward(
@@ -164,5 +195,38 @@ MegaWireUnpacked mega_wire_unpack(
 // Combine + Re-pad. Single Union8 macro-kernel on Decode (T_global <= 256,
 // T_local <= 64, gathered_rows <= 256), fused multi-kernel pipeline on Prefill.
 torch::Tensor mega_moe_forward(const MegaMoeForwardParams& params);
+
+// Pre-expanded expert-sorted routed FFN (e.g. DeepEP All2All post-dispatch).
+// Takes contiguous expert-grouped activations [M_cap, D] (BF16 or INT8 with
+// [M_cap] FP32 scale) and per-local-expert counts [E_loc] INT32 on MLU,
+// computes SwiGLU + W2 on-device with zero D2H sync (MLU-Graph safe), and
+// returns [M_cap, D] BF16 (first sum(token_count) rows populated).
+struct MegaMoeExpandedParams {
+  torch::Tensor x;                       // [M_cap, D] BF16 or INT8
+  std::optional<torch::Tensor> x_scale;  // [M_cap] FP32 (W8A8/W4A8)
+  torch::Tensor token_count;             // [E_loc] INT32 on MLU
+  torch::Tensor w13;                     // [E_loc, 2*I, D] or [E_loc, 2*I, D/2]
+  std::optional<torch::Tensor>
+      w13_scale;  // W8A8: [E_loc, 2*I], W4A8: [G_D, E_loc, 2*I]
+  std::optional<torch::Tensor> act_smooth;  // optional [E_loc, I] FP32
+  torch::Tensor w2;                         // [E_loc, D, I] or [E_loc, D, I/2]
+  std::optional<torch::Tensor>
+      w2_scale;  // W8A8: [E_loc, D], W4A8: [G_I, E_loc, D]
+  MegaMoeDtype dtype = MegaMoeDtype::BF16;
+  int64_t w4_group_size = 0;
+  // Optional upper-bound token hint (total tokens across EP ranks before topk
+  // expansion) used to pick W4A8 decode vs prefill without D2H sync; 0 uses
+  // M_cap.
+  int64_t max_tokens_hint = 0;
+};
+
+bool supports_mega_moe_expanded(torch::Device device,
+                                int64_t hidden_size,
+                                int64_t intermediate_size,
+                                int64_t num_experts_per_rank,
+                                MegaMoeDtype dtype,
+                                int64_t w4_group_size = 0);
+
+torch::Tensor mega_moe_expanded_forward(const MegaMoeExpandedParams& params);
 
 }  // namespace xllm::kernel::mlu::bangc

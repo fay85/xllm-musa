@@ -22,6 +22,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #include "framework/core/MLUStream.h"
 #include "kernels/mlu/bangc/torch_api/tensor_checks.h"
@@ -50,6 +51,29 @@ inline const void* opt_void_ptr(const std::optional<torch::Tensor>& t) {
   return t->data_ptr();
 }
 
+torch::Tensor alloc_gate_scratch(int64_t t_local,
+                                 int64_t d,
+                                 int64_t e,
+                                 int64_t wire_cols,
+                                 const torch::TensorOptions& fp32) {
+  const bool d_ok_q4 = ((d & 255) == 0) && ((d >> 2) <= 640);
+  const bool small_batch = t_local < xllm66::kGateSplitPrefillMinRows;
+  const bool p1_prefill_e = ((e & 127) == 0) && (e >= 128) && (e <= 512);
+  const bool use_p1_prefill = (!small_batch || (e == 128) || (e == 384)) &&
+                              (t_local <= xllm66::kGateSplitPrefillMaxRows) &&
+                              p1_prefill_e && d_ok_q4 && (wire_cols * 2 >= e);
+  const bool use_p1_decode_e512 =
+      small_batch && (e == 512) && d_ok_q4 && (wire_cols * 2 >= e);
+  const bool use_p1_decode_e256 = small_batch && !use_p1_decode_e512 &&
+                                  (e == 256) && ((d & 511) == 0) &&
+                                  ((d >> 3) <= 640) && (wire_cols >= 2 * e);
+  if (use_p1_prefill || use_p1_decode_e512 || use_p1_decode_e256) {
+    const int64_t cols = use_p1_prefill ? (e + 1) / 2 : wire_cols;
+    return torch::empty({t_local, cols}, fp32);
+  }
+  return torch::Tensor();
+}
+
 int64_t mega_gate_wire_cols(int64_t hidden_size, int64_t topk, bool quantized) {
   const int64_t payload_bytes =
       quantized ? (hidden_size + 4) : (hidden_size * 2);
@@ -59,15 +83,12 @@ int64_t mega_gate_wire_cols(int64_t hidden_size, int64_t topk, bool quantized) {
 
 }  // namespace
 
-bool supports_mega_moe(torch::Device device,
-                       int64_t hidden_size,
-                       int64_t intermediate_size,
-                       int64_t num_total_experts,
-                       int64_t num_experts_per_rank,
-                       int64_t topk,
-                       int64_t ep_size,
-                       MegaMoeDtype dtype,
-                       int64_t w4_group_size) {
+bool supports_mega_moe_expanded(torch::Device device,
+                                int64_t hidden_size,
+                                int64_t intermediate_size,
+                                int64_t num_experts_per_rank,
+                                MegaMoeDtype dtype,
+                                int64_t w4_group_size) {
   if (!detail::supports_mtp592_union8(device)) {
     return false;
   }
@@ -81,16 +102,11 @@ bool supports_mega_moe(torch::Device device,
       (intermediate_size % 128) != 0) {
     return false;
   }
-  if (num_total_experts <= 0 || num_total_experts > xllm66::kMaxE ||
-      (num_total_experts % 64) != 0) {
+  if (num_experts_per_rank <= 0 || num_experts_per_rank > xllm66::kMaxELoc) {
     return false;
   }
-  if (ep_size <= 0 || ep_size > 8 || num_experts_per_rank <= 0 ||
-      num_experts_per_rank > xllm66::kMaxELoc ||
-      num_experts_per_rank * ep_size != num_total_experts) {
-    return false;
-  }
-  if (topk <= 0 || topk > xllm66::kMaxK || topk > num_total_experts) {
+  if (dtype != MegaMoeDtype::BF16 && dtype != MegaMoeDtype::W8A8 &&
+      dtype != MegaMoeDtype::W4A8) {
     return false;
   }
   if (dtype == MegaMoeDtype::W8A8 || dtype == MegaMoeDtype::W4A8) {
@@ -115,6 +131,54 @@ bool supports_mega_moe(torch::Device device,
     if (2 * intermediate_size * (hidden_size / w4_group_size) > 25600) {
       return false;
     }
+  }
+  return true;
+}
+
+bool supports_mega_gate(torch::Device device,
+                        int64_t hidden_size,
+                        int64_t num_experts,
+                        int64_t topk) {
+  if (!detail::supports_mtp592_union8(device)) {
+    return false;
+  }
+  if (hidden_size <= 0 || hidden_size > xllm66::kMaxD ||
+      (hidden_size % 64) != 0) {
+    return false;
+  }
+  if (num_experts <= 0 || num_experts > xllm66::kMaxE ||
+      (num_experts % 64) != 0) {
+    return false;
+  }
+  if (topk <= 0 || topk > xllm66::kMaxK || topk > num_experts) {
+    return false;
+  }
+  return true;
+}
+
+bool supports_mega_moe(torch::Device device,
+                       int64_t hidden_size,
+                       int64_t intermediate_size,
+                       int64_t num_total_experts,
+                       int64_t num_experts_per_rank,
+                       int64_t topk,
+                       int64_t ep_size,
+                       MegaMoeDtype dtype,
+                       int64_t w4_group_size) {
+  if (!supports_mega_moe_expanded(device,
+                                  hidden_size,
+                                  intermediate_size,
+                                  num_experts_per_rank,
+                                  dtype,
+                                  w4_group_size)) {
+    return false;
+  }
+  if (!supports_mega_gate(device, hidden_size, num_total_experts, topk)) {
+    return false;
+  }
+  if (ep_size <= 0 || ep_size > 8 ||
+      num_experts_per_rank * ep_size != num_total_experts) {
+    return false;
   }
   return true;
 }
@@ -147,10 +211,7 @@ torch::Tensor mega_gate_impl(const torch::Tensor& x_local,
   const int64_t e = gate_w.size(0);
   CHECK_EQ(gate_w.size(1), d);
   CHECK_GE(t_pad, t_local);
-  CHECK_GT(topk, 0);
-  CHECK_LE(topk, xllm66::kMaxK);
-  CHECK_LE(e, xllm66::kMaxE);
-  CHECK_LE(d, xllm66::kMaxD);
+  CHECK(supports_mega_gate(device, d, e, topk));
 
   const torch::DeviceGuard guard(device);
   const int64_t wire_cols = mega_gate_wire_cols(d, topk, quantized);
@@ -175,6 +236,8 @@ torch::Tensor mega_gate_impl(const torch::Tensor& x_local,
   const float* bias_ptr = nullptr;
   if (score_bias.has_value() && score_bias->defined() &&
       score_bias->numel() > 0) {
+    CHECK(scoring == MegaGateScoring::SIGMOID)
+        << "mega_gate_forward: score_bias is only supported with SIGMOID";
     CHECK_EQ(score_bias->device(), device)
         << "mega_gate_forward: score_bias must be on the same MLU device";
     CHECK_EQ(score_bias->numel(), e);
@@ -226,25 +289,9 @@ torch::Tensor mega_gate_impl(const torch::Tensor& x_local,
         stream);
   }
   if (!launched) {
-    // Split GEMMs stage logits in wire rows for small batches or in
-    // contiguous BF16 tiles for prefill. The large-T path uses only NRAM.
-    torch::Tensor scratch;
-    const bool d_ok_q4 = ((d & 255) == 0) && ((d >> 2) <= 640);
-    const bool small_batch = t_local < xllm66::kGateSplitPrefillMinRows;
-    const bool p1_prefill_e = ((e & 127) == 0) && (e >= 128) && (e <= 512);
-    const bool use_p1_prefill = (!small_batch || (e == 128) || (e == 384)) &&
-                                (t_local <= xllm66::kGateSplitPrefillMaxRows) &&
-                                p1_prefill_e && d_ok_q4 && (wire_cols * 2 >= e);
-    const bool use_p1_decode_e512 =
-        small_batch && (e == 512) && d_ok_q4 && (wire_cols * 2 >= e);
-    const bool use_p1_decode_e256 = small_batch && !use_p1_decode_e512 &&
-                                    (e == 256) && ((d & 511) == 0) &&
-                                    ((d >> 3) <= 640) && (wire_cols >= 2 * e);
-    if (routes &&
-        (use_p1_prefill || use_p1_decode_e512 || use_p1_decode_e256)) {
-      const int64_t cols = use_p1_prefill ? (e + 1) / 2 : wire_cols;
-      scratch = torch::empty({t_local, cols}, fp32);
-    }
+    torch::Tensor scratch =
+        routes ? alloc_gate_scratch(t_local, d, e, wire_cols, fp32)
+               : torch::Tensor();
     xllm66::launch_mega_gate(
         t_local > 0 ? reinterpret_cast<const bfloat16_t*>(x_local.data_ptr())
                     : nullptr,
@@ -317,6 +364,166 @@ MegaGateRoutes mega_gate_direct(const torch::Tensor& x_local,
                  quantized,
                  &routes);
   return routes;
+}
+
+MegaGateDispatchOutput mega_gate_dispatch(
+    const torch::Tensor& x_local,
+    const torch::Tensor& gate_w,
+    const std::optional<torch::Tensor>& score_bias,
+    const std::optional<torch::Tensor>& input_smooth,
+    torch::Tensor& dispatch_out,
+    int64_t topk,
+    MegaGateScoring scoring,
+    bool norm_topk_prob,
+    float route_scale,
+    bool quantized) {
+  CHECK(detail::check_tensor(x_local, torch::kBFloat16));
+  const auto device = x_local.device();
+  CHECK(detail::check_tensor(gate_w, torch::kBFloat16, device));
+  CHECK_EQ(x_local.dim(), 2);
+  CHECK_EQ(gate_w.dim(), 2);
+
+  const int64_t t_local = x_local.size(0);
+  const int64_t d = x_local.size(1);
+  const int64_t e = gate_w.size(0);
+  CHECK_EQ(gate_w.size(1), d);
+  CHECK(supports_mega_gate(device, d, e, topk));
+  CHECK_LE(t_local, 256);
+
+  const int64_t disp_bytes = quantized ? (d + 4) : (d * 2);
+  CHECK(dispatch_out.defined() && dispatch_out.device() == device &&
+        dispatch_out.is_contiguous());
+  const int64_t req_bytes = t_local * topk * disp_bytes;
+  CHECK_GE(dispatch_out.numel() * dispatch_out.element_size(), req_bytes);
+  const auto check_no_overlap = [&](const torch::Tensor& in, const char* name) {
+    if (req_bytes <= 0 || !in.defined() || in.numel() == 0) {
+      return;
+    }
+    int64_t span = 0;
+    for (int64_t dim = 0; dim < in.dim(); ++dim) {
+      if (in.size(dim) > 1) {
+        span += (in.size(dim) - 1) * std::abs(in.stride(dim));
+      }
+    }
+    const auto in_beg = reinterpret_cast<uintptr_t>(in.data_ptr());
+    const auto in_end =
+        in_beg + static_cast<uintptr_t>((span + 1) * in.element_size());
+    const auto out_beg = reinterpret_cast<uintptr_t>(dispatch_out.data_ptr());
+    const auto out_end = out_beg + static_cast<uintptr_t>(req_bytes);
+    CHECK(out_end <= in_beg || in_end <= out_beg)
+        << "mega_gate_dispatch: dispatch_out must not overlap " << name;
+  };
+  check_no_overlap(x_local, "x_local");
+  check_no_overlap(gate_w, "gate_w");
+  if (score_bias.has_value()) {
+    check_no_overlap(*score_bias, "score_bias");
+  }
+
+  const torch::DeviceGuard guard(device);
+  const auto fp32 = x_local.options().dtype(torch::kFloat32);
+  const auto i32 = x_local.options().dtype(torch::kInt32);
+
+  MegaGateDispatchOutput out;
+  out.reduce_weight = torch::empty({t_local, topk}, fp32);
+  out.combine_idx = torch::empty({t_local * topk}, i32);
+  if (t_local == 0) {
+    out.token_count = torch::zeros({e}, i32);
+    return out;
+  }
+  out.token_count = torch::empty({e}, i32);
+
+  torch::Tensor bias_f32;
+  const float* bias_ptr = nullptr;
+  if (score_bias.has_value() && score_bias->defined() &&
+      score_bias->numel() > 0) {
+    CHECK(scoring == MegaGateScoring::SIGMOID)
+        << "mega_gate_dispatch: score_bias is only supported with SIGMOID";
+    CHECK_EQ(score_bias->device(), device);
+    CHECK_EQ(score_bias->numel(), e);
+    bias_f32 = (score_bias->scalar_type() == torch::kFloat32 &&
+                score_bias->is_contiguous())
+                   ? *score_bias
+                   : score_bias->to(torch::kFloat32).contiguous();
+    bias_ptr = bias_f32.data_ptr<float>();
+  }
+
+  const float* smooth_ptr = nullptr;
+  int32_t smooth_per_expert = 0;
+  if (quantized && input_smooth.has_value() && input_smooth->defined() &&
+      input_smooth->numel() > 0) {
+    CHECK(detail::check_tensor(*input_smooth, torch::kFloat32, device));
+    check_no_overlap(*input_smooth, "input_smooth");
+    if (input_smooth->dim() == 1 && input_smooth->size(0) == d) {
+      smooth_ptr = input_smooth->data_ptr<float>();
+      smooth_per_expert = 0;
+    } else {
+      CHECK_EQ(input_smooth->dim(), 2);
+      CHECK_EQ(input_smooth->size(0), e);
+      CHECK_EQ(input_smooth->size(1), d);
+      smooth_ptr = input_smooth->data_ptr<float>();
+      smooth_per_expert = 1;
+    }
+  }
+
+  auto eid_scratch = torch::empty({t_local * topk}, i32);
+  const cnrtQueue_t stream = torch_mlu::getCurMLUStream();
+
+  bool launched = false;
+  if (t_local <= 32) {
+    const int64_t n_eblocks = e >> 6;
+    const int64_t k_splits =
+        (n_eblocks > 0 && (32 % n_eblocks) == 0) ? (32 / n_eblocks) : 8;
+    auto ws_logits =
+        torch::empty({std::max<int64_t>(k_splits, 8) * t_local * e}, fp32);
+    launched = xllm66::try_launch_gate_dispatch_fast(
+        reinterpret_cast<const bfloat16_t*>(x_local.data_ptr()),
+        reinterpret_cast<const bfloat16_t*>(gate_w.data_ptr()),
+        bias_ptr,
+        smooth_ptr,
+        reinterpret_cast<int8_t*>(dispatch_out.data_ptr()),
+        out.reduce_weight.data_ptr<float>(),
+        out.combine_idx.data_ptr<int32_t>(),
+        out.token_count.data_ptr<int32_t>(),
+        ws_logits.data_ptr<float>(),
+        eid_scratch.data_ptr<int32_t>(),
+        static_cast<int32_t>(t_local),
+        static_cast<int32_t>(d),
+        static_cast<int32_t>(e),
+        static_cast<int32_t>(topk),
+        static_cast<int32_t>(scoring),
+        norm_topk_prob ? 1 : 0,
+        route_scale,
+        quantized ? 1 : 0,
+        smooth_per_expert,
+        stream);
+  }
+  if (!launched) {
+    const int64_t wire_cols = mega_gate_wire_cols(d, topk, /*quantized=*/false);
+    torch::Tensor scratch = alloc_gate_scratch(t_local, d, e, wire_cols, fp32);
+    xllm66::launch_mega_gate_dispatch(
+        reinterpret_cast<const bfloat16_t*>(x_local.data_ptr()),
+        reinterpret_cast<const bfloat16_t*>(gate_w.data_ptr()),
+        bias_ptr,
+        smooth_ptr,
+        scratch.defined() ? scratch.data_ptr<float>() : nullptr,
+        eid_scratch.data_ptr<int32_t>(),
+        reinterpret_cast<int8_t*>(dispatch_out.data_ptr()),
+        out.reduce_weight.data_ptr<float>(),
+        out.combine_idx.data_ptr<int32_t>(),
+        out.token_count.data_ptr<int32_t>(),
+        static_cast<int32_t>(t_local),
+        static_cast<int32_t>(d),
+        static_cast<int32_t>(e),
+        static_cast<int32_t>(topk),
+        static_cast<int32_t>(scoring),
+        norm_topk_prob ? 1 : 0,
+        route_scale,
+        quantized ? 1 : 0,
+        smooth_per_expert,
+        stream);
+  }
+  CHECK_EQ(cnrtGetLastError(), cnrtSuccess);
+  return out;
 }
 
 torch::Tensor shared_expert_forward(
@@ -938,6 +1145,139 @@ torch::Tensor mega_moe_forward(const MegaMoeForwardParams& p) {
       stream);
   CHECK_EQ(cnrtGetLastError(), cnrtSuccess);
   return moe_out;
+}
+
+torch::Tensor mega_moe_expanded_forward(const MegaMoeExpandedParams& p) {
+  const bool quantized = (p.dtype != MegaMoeDtype::BF16);
+  const auto a_dtype = quantized ? torch::kInt8 : torch::kBFloat16;
+  const auto w_dtype = quantized ? torch::kInt8 : torch::kBFloat16;
+
+  CHECK(detail::check_tensor(p.x, a_dtype));
+  const auto device = p.x.device();
+  const torch::DeviceGuard guard(device);
+  CHECK_EQ(p.x.dim(), 2);
+
+  CHECK(detail::check_tensor(p.token_count, torch::kInt32, device));
+  CHECK_EQ(p.token_count.dim(), 1);
+  CHECK(detail::check_tensor(p.w13, w_dtype, device));
+  CHECK(detail::check_tensor(p.w2, w_dtype, device));
+  CHECK_EQ(p.w13.dim(), 3);
+  CHECK_EQ(p.w2.dim(), 3);
+
+  const int64_t m_cap = p.x.size(0);
+  CHECK_GE(m_cap, 0);
+  CHECK_LE(m_cap, static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
+  const int64_t d = p.x.size(1);
+  const int64_t e_loc = p.w13.size(0);
+  const int64_t i_dim = p.w13.size(1) / 2;
+
+  CHECK_EQ(p.token_count.size(0), e_loc);
+  CHECK(supports_mega_moe_expanded(
+      device, d, i_dim, e_loc, p.dtype, p.w4_group_size))
+      << "Unsupported MegaMoE expanded shape/config";
+
+  const int64_t w13_k = (p.dtype == MegaMoeDtype::W4A8) ? (d / 2) : d;
+  const int64_t w2_k = (p.dtype == MegaMoeDtype::W4A8) ? (i_dim / 2) : i_dim;
+  CHECK_EQ(p.w13.size(1), 2 * i_dim);
+  CHECK_EQ(p.w13.size(2), w13_k);
+  CHECK_EQ(p.w2.size(0), e_loc);
+  CHECK_EQ(p.w2.size(1), d);
+  CHECK_EQ(p.w2.size(2), w2_k);
+
+  if (quantized) {
+    CHECK(p.x_scale.has_value() &&
+          detail::check_tensor(*p.x_scale, torch::kFloat32, device));
+    CHECK_EQ(p.x_scale->numel(), m_cap);
+    CHECK(p.w13_scale.has_value() &&
+          detail::check_tensor(*p.w13_scale, torch::kFloat32, device));
+    CHECK(p.w2_scale.has_value() &&
+          detail::check_tensor(*p.w2_scale, torch::kFloat32, device));
+    if (p.dtype == MegaMoeDtype::W4A8) {
+      CHECK_EQ(p.w13_scale->dim(), 3);
+      CHECK_EQ(p.w13_scale->size(0), d / p.w4_group_size);
+      CHECK_EQ(p.w13_scale->size(1), e_loc);
+      CHECK_EQ(p.w13_scale->size(2), 2 * i_dim);
+      CHECK_EQ(p.w2_scale->dim(), 3);
+      CHECK_EQ(p.w2_scale->size(0), i_dim / p.w4_group_size);
+      CHECK_EQ(p.w2_scale->size(1), e_loc);
+      CHECK_EQ(p.w2_scale->size(2), d);
+    } else {
+      CHECK_EQ(p.w13_scale->dim(), 2);
+      CHECK_EQ(p.w13_scale->size(0), e_loc);
+      CHECK_EQ(p.w13_scale->size(1), 2 * i_dim);
+      CHECK_EQ(p.w2_scale->dim(), 2);
+      CHECK_EQ(p.w2_scale->size(0), e_loc);
+      CHECK_EQ(p.w2_scale->size(1), d);
+    }
+    if (p.act_smooth.has_value() && p.act_smooth->defined() &&
+        p.act_smooth->numel() > 0) {
+      CHECK(detail::check_tensor(*p.act_smooth, torch::kFloat32, device));
+      CHECK_EQ(p.act_smooth->numel(), e_loc * i_dim);
+    }
+  }
+
+  auto out = torch::empty({m_cap, d}, p.x.options().dtype(torch::kBFloat16));
+  if (m_cap == 0) {
+    return out;
+  }
+
+  xllm66::MoeWsPtrs ws{};
+  ws.e_cnt = p.token_count.data_ptr<int32_t>();
+  ws.e_off = nullptr;   // computed on-device by MPU prefix sum
+  ws.tok_id = nullptr;  // contiguous pre-expanded input rows
+  ws.compact_x = p.x.data_ptr();
+  ws.compact_scale = quantized ? p.x_scale->data_ptr<float>() : nullptr;
+  ws.y_loc = reinterpret_cast<bfloat16_t*>(out.data_ptr());
+  ws.wire_stride_bytes = 0;
+  ws.compact_cap = static_cast<int32_t>(m_cap);
+
+  const cnrtQueue_t stream = torch_mlu::getCurMLUStream();
+  if (p.dtype == MegaMoeDtype::BF16) {
+    xllm66::launch_mega_moe_bf16_routed(
+        reinterpret_cast<const bfloat16_t*>(p.x.data_ptr()),
+        reinterpret_cast<const bfloat16_t*>(p.w13.data_ptr()),
+        reinterpret_cast<const bfloat16_t*>(p.w2.data_ptr()),
+        static_cast<int32_t>(e_loc),
+        static_cast<int32_t>(d),
+        static_cast<int32_t>(i_dim),
+        static_cast<int32_t>(m_cap),
+        ws,
+        stream);
+  } else if (p.dtype == MegaMoeDtype::W8A8) {
+    xllm66::launch_mega_moe_w8a8_routed(
+        reinterpret_cast<const int8_t*>(p.w13.data_ptr()),
+        opt_ptr<float>(p.w13_scale),
+        opt_ptr<float>(p.act_smooth),
+        reinterpret_cast<const int8_t*>(p.w2.data_ptr()),
+        opt_ptr<float>(p.w2_scale),
+        static_cast<int32_t>(e_loc),
+        static_cast<int32_t>(d),
+        static_cast<int32_t>(i_dim),
+        static_cast<int32_t>(m_cap),
+        ws,
+        stream);
+  } else if (p.dtype == MegaMoeDtype::W4A8) {
+    const int64_t t_hint = (p.max_tokens_hint > 0 && p.max_tokens_hint < m_cap)
+                               ? p.max_tokens_hint
+                               : m_cap;
+    xllm66::launch_mega_moe_w4a8_routed(
+        reinterpret_cast<const int8_t*>(p.w13.data_ptr()),
+        opt_ptr<float>(p.w13_scale),
+        opt_ptr<float>(p.act_smooth),
+        reinterpret_cast<const int8_t*>(p.w2.data_ptr()),
+        opt_ptr<float>(p.w2_scale),
+        static_cast<int32_t>(e_loc),
+        static_cast<int32_t>(d),
+        static_cast<int32_t>(i_dim),
+        static_cast<int32_t>(p.w4_group_size),
+        static_cast<int32_t>(t_hint),
+        ws,
+        stream);
+  } else {
+    LOG(FATAL) << "Unsupported MegaMoeDtype";
+  }
+  CHECK_EQ(cnrtGetLastError(), cnrtSuccess);
+  return out;
 }
 
 }  // namespace xllm::kernel::mlu::bangc
