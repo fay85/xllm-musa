@@ -126,10 +126,11 @@ DEFINE_MULTI_COUNTER_2_LABELS(encoder_cache_mm_tokens_total,
                               "source",
                               "modality",
                               "Full embedding rows per scheduled decision");
-DEFINE_COUNTER(encoder_compute_items_total,
-               "Successfully encoded inputs after deduplication");
-DEFINE_COUNTER(encoder_batch_dedup_items_total,
-               "Cold inputs merged within a batch");
+// Expose the scalar series only on processes running an encoder.
+bvar::Adder<double> COUNTER_encoder_compute_items_total;
+bvar::Adder<double> COUNTER_encoder_compute_mm_tokens_total;
+bvar::Adder<double> COUNTER_encoder_batch_dedup_items_total;
+bvar::Adder<double> COUNTER_encoder_batch_dedup_mm_tokens_total;
 DEFINE_MULTI_COUNTER(encoder_cache_bypass_total,
                      "reason",
                      "Items bypassing encoder cache");
@@ -143,6 +144,9 @@ DEFINE_MULTI_COUNTER_2_LABELS(encoder_cache_operations_total,
 DEFINE_MULTI_COUNTER(encoder_cache_evictions_total,
                      "tier",
                      "Evicted encoder entries");
+DEFINE_MULTI_COUNTER(encoder_cache_evicted_bytes_total,
+                     "tier",
+                     "HBM charges or Host pages released by eviction");
 DEFINE_MULTI_HISTOGRAM(encoder_cache_latency_microseconds,
                        "operation",
                        "Encoder host wall time per operation");
@@ -160,11 +164,34 @@ DEFINE_MULTI_GAUGE(encoder_store_io_enabled,
                    "rank",
                    "Usable encoder Store client");
 
+void xllm::record_encoder_token_hits(size_t eligible, size_t reused) {
+  static PrefixCacheHitWindow window;
+  static bvar::PassiveStatus<double> rate(
+      "encoder_cache_token_hit_rate_window_perc",
+      [](void*) { return window.hit_rate(); },
+      nullptr);
+  static bvar::PassiveStatus<int64_t> valid(
+      "encoder_cache_token_hit_rate_window_valid",
+      [](void*) -> int64_t { return window.has_samples(); },
+      nullptr);
+  window.record(eligible, reused);
+}
+
 void xllm::report_encoder_cache_init(int32_t rank,
                                      bool independent,
                                      size_t budget,
                                      bool host_requested,
                                      bool store_requested) {
+  static std::once_flag expose;
+  std::call_once(expose, [] {
+    COUNTER_encoder_compute_items_total.expose("encoder_compute_items_total");
+    COUNTER_encoder_compute_mm_tokens_total.expose(
+        "encoder_compute_mm_tokens_total");
+    COUNTER_encoder_batch_dedup_items_total.expose(
+        "encoder_batch_dedup_items_total");
+    COUNTER_encoder_batch_dedup_mm_tokens_total.expose(
+        "encoder_batch_dedup_mm_tokens_total");
+  });
   const std::string label = std::to_string(rank);
   MULTI_GAUGE_SET_2_LABELS(encoder_cache_capacity_bytes, "hbm", label, budget);
   MULTI_GAUGE_SET(encoder_cache_hbm_used_bytes, label, 0);

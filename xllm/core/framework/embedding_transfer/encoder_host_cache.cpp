@@ -570,10 +570,13 @@ bool EncoderHostCache::publish(const XXH3Key& hash,
   const auto start = EncoderClock::now();
   const char* result = "invalid";
   uint32_t evicted = 0;
+  size_t evicted_bytes = 0;
   ScopeGuard report([&] {
     record_encoder_operation("host_publish", result, start);
     if (evicted > 0) {
       MULTI_COUNTER_ADD(encoder_cache_evictions_total, "host", evicted);
+      MULTI_COUNTER_ADD(
+          encoder_cache_evicted_bytes_total, "host", evicted_bytes);
     }
   });
   if (!data.defined() || !data.is_cpu() || !data.is_contiguous() ||
@@ -592,8 +595,12 @@ bool EncoderHostCache::publish(const XXH3Key& hash,
     return false;
   }
   const uint32_t before = layout.header->entry_count;
+  const size_t free_before = layout.header->free_page_count;
   const uint32_t index = allocate_entry(layout, page_count);
   evicted = before - layout.header->entry_count;
+  const size_t allocated = index == kInvalid ? 0 : page_count;
+  evicted_bytes =
+      (layout.header->free_page_count + allocated - free_before) * kPageBytes;
   if (index == kInvalid) {
     result = "no_space";
     return false;
@@ -627,7 +634,7 @@ void EncoderHostCache::insert(const XXH3Key& hash,
         bytes > max_entry_bytes_ - sizeof(DataHeader) ? "oversized" : "invalid";
     MULTI_COUNTER_ADD_2_LABELS(
         encoder_cache_operations_total, "host_publish", reason, 1);
-    VLOG(1) << "[EncoderCache] op=host_publish result=" << reason
+    VLOG(2) << "[EncoderCache] op=host_publish result=" << reason
             << " size=" << readable_size(bytes);
     return;
   }

@@ -270,6 +270,7 @@ bool EncoderOutputScatterVisitor::visit(MMDataItem& item) {
   const auto& vec =
       std::get<std::vector<torch::Tensor>>(data_.at(embedding_key));
   auto embedding = vec[*idx];
+  computed_mm_tokens += item.state().mm_token_num();
   const bool has_ctc = item.type() == MMType::AUDIO &&
                        data_.contains("audio|ctc_ids") &&
                        data_.contains("audio|ctc_conf");

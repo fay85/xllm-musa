@@ -131,6 +131,7 @@ class EncoderOutputScatterVisitor : public MMDataItem::IVisitor {
   int32_t image_idx = 0;
   int32_t video_idx = 0;
   int32_t audio_idx = 0;
+  int64_t computed_mm_tokens = 0;
 
  private:
   EncoderCache* cache_;

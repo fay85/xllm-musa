@@ -91,6 +91,7 @@ void EncoderCache::evict_until_fit(int64_t size) {
       continue;
     }
     ++stats_.evicted;
+    stats_.evicted_bytes += bytes;
     current_size_ -= bytes;
     lru_keys_.erase(lru_it);
     entries_.erase(it);

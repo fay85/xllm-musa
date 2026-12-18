@@ -85,6 +85,7 @@ TEST(EncoderCacheTest, LruEvictsLeastRecentlyUsed) {
   cache.insert_read_only(hash_string("IMAGE_1"), make_embedding(2.0));
   cache.insert_read_only(hash_string("IMAGE_2"), make_embedding(3.0));
 
+  EXPECT_EQ(cache.stats().evicted_bytes, bytes);
   EXPECT_FALSE(cache.lookup(hash_string("IMAGE_0")).has_value());
   EXPECT_TRUE(cache.lookup(hash_string("IMAGE_1")).has_value());
   EXPECT_TRUE(cache.lookup(hash_string("IMAGE_2")).has_value());

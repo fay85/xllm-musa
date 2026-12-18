@@ -385,11 +385,14 @@ DECLARE_HISTOGRAM(encoder_cache_hit_rate);
 DECLARE_MULTI_COUNTER(encoder_cache_items_total);
 DECLARE_MULTI_COUNTER(encoder_cache_mm_tokens_total);
 DECLARE_COUNTER(encoder_compute_items_total);
+DECLARE_COUNTER(encoder_compute_mm_tokens_total);
 DECLARE_COUNTER(encoder_batch_dedup_items_total);
+DECLARE_COUNTER(encoder_batch_dedup_mm_tokens_total);
 DECLARE_MULTI_COUNTER(encoder_cache_bypass_total);
 DECLARE_MULTI_COUNTER(encoder_cache_fallback_total);
 DECLARE_MULTI_COUNTER(encoder_cache_operations_total);
 DECLARE_MULTI_COUNTER(encoder_cache_evictions_total);
+DECLARE_MULTI_COUNTER(encoder_cache_evicted_bytes_total);
 DECLARE_MULTI_HISTOGRAM(encoder_cache_latency_microseconds);
 extern bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_encoder_cache_io_bytes_total;
@@ -401,6 +404,7 @@ DECLARE_MULTI_GAUGE(encoder_store_io_enabled);
 namespace xllm {
 using EncoderClock = std::chrono::steady_clock;
 
+void record_encoder_token_hits(size_t eligible, size_t reused);
 void report_encoder_cache_init(int32_t rank,
                                bool independent,
                                size_t budget,

@@ -316,12 +316,16 @@ TEST(EncoderExecutorTest, SharesHostEmbeddingAcrossReplicas) {
 
   EXPECT_EQ(host_hits->get_value(), initial_hits + 1);
   // These keys map to different slots. Wrapping the payload alone evicts key.
+  auto* evicted =
+      MULTI_COUNTER_encoder_cache_evicted_bytes_total.get_stats({"host"});
+  const double released = evicted->get_value();
   const auto large = torch::ones({1, 60000}, torch::kFloat16);
   XXH3Key another = key;
   another.data[0] = 32;
   writer.insert(another, MMType::IMAGE, large);
   another.data[0] = 33;
   writer.insert(another, MMType::IMAGE, large);
+  EXPECT_EQ(evicted->get_value(), released + 3 * 64 * 1024);
   EXPECT_FALSE(reader.lookup(key, MMType::IMAGE).defined());
   EXPECT_TRUE(torch::equal(reader.lookup(another, MMType::IMAGE), large));
 
@@ -515,6 +519,13 @@ TEST(EncoderExecutorTest, EncodesDuplicateColdItemsOnceAcrossModalities) {
   for (bool with_ctc : {false, true}) {
     const double computed = COUNTER_VALUE(encoder_compute_items_total);
     const double dedup = COUNTER_VALUE(encoder_batch_dedup_items_total);
+    const double computed_tokens =
+        COUNTER_VALUE(encoder_compute_mm_tokens_total);
+    const double dedup_tokens =
+        COUNTER_VALUE(encoder_batch_dedup_mm_tokens_total);
+    auto* image_tokens =
+        MULTI_COUNTER_encoder_cache_mm_tokens_total.get_stats({"hbm", "image"});
+    const double initial_tokens = image_tokens->get_value();
     auto* hits =
         MULTI_COUNTER_encoder_cache_items_total.get_stats({"hbm", "image"});
     const double initial_hits = hits->get_value();
@@ -549,6 +560,14 @@ TEST(EncoderExecutorTest, EncodesDuplicateColdItemsOnceAcrossModalities) {
       EXPECT_EQ(COUNTER_VALUE(encoder_batch_dedup_items_total),
                 dedup + unique_cold);
       EXPECT_EQ(hits->get_value(), initial_hits + 2 * step);
+      EXPECT_EQ(image_tokens->get_value(), initial_tokens + 2 * step);
+      EXPECT_EQ(COUNTER_VALUE(encoder_compute_mm_tokens_total),
+                computed_tokens + unique_cold);
+      EXPECT_EQ(COUNTER_VALUE(encoder_batch_dedup_mm_tokens_total),
+                dedup_tokens + unique_cold);
+      EXPECT_EQ(bvar::Variable::describe_exposed(
+                    "encoder_cache_token_hit_rate_window_valid"),
+                "1");
       const auto& data = params.multimodal.mm_data;
       for (size_t i = 0; i < std::size(media); ++i) {
         EXPECT_TRUE(torch::equal(

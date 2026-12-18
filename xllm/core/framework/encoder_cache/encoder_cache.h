@@ -45,6 +45,7 @@ class EncoderCache final {
     uint64_t oversized = 0;
     uint64_t no_space = 0;
     uint64_t evicted = 0;
+    uint64_t evicted_bytes = 0;
   };
 
   const Stats& stats() const { return stats_; }
