@@ -20,6 +20,7 @@ import torch
 
 _SHARED_EXPERT_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 _GATE_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
+_VAE_VIDEO_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 _VAE_AUDIO_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 
 
@@ -62,3 +63,8 @@ def vae_audio_stream(device: torch.device) -> torch.npu.Stream:
     would retain a separate allocator pool for every decoded video.
     """
     return _cached_stream(_VAE_AUDIO_STREAMS, device)
+
+
+def vae_video_stream(device: torch.device) -> torch.npu.Stream:
+    """Run XVAE convolutions while the main stream prepares the next spatial tile."""
+    return _cached_stream(_VAE_VIDEO_STREAMS, device)

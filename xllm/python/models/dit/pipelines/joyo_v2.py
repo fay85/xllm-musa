@@ -343,6 +343,8 @@ class JoyOV2Pipeline(DiffusionPipeline):
 
         self._rolling_slots: int | None = config.get("rolling_load_slots")
         self._output_rank = config.get("global_rank", 0) == 0
+        self._device_media = config.get("media_backend", "cpu") == "device"
+        self._video_postprocess = None
         self._vae_dual_stream = bool(config.get("vae_dual_stream", True))
         self._vae_tail_slice = int(config.get("vae_tail_slice", _VAE_TAIL_SLICE_FRAMES))
         if self._vae_tail_slice <= 0:
@@ -660,6 +662,32 @@ class JoyOV2Pipeline(DiffusionPipeline):
 
         # ---- decode ----
         t_denoise1 = time.perf_counter()
+        dual_vae_stream = audio_hidden_states is not None and self._vae_dual_stream and device.type == "npu"
+        encoder = None
+        if (
+            self._device_media
+            and dual_vae_stream
+            and gp.num_videos_per_prompt == 1
+            and torch.distributed.is_initialized()
+        ):
+            import xllm_dit_runtime
+
+            from xllm.python.models.dit.autoencoders import xvae_streaming as streaming
+            from xllm.python.platform import Platform
+
+            if (
+                Platform.is_ascend_a3()
+                and hasattr(xllm_dit_runtime, "Nv12Mp4Encoder")
+                and streaming.supports_device_frames(self.vae, device, height, width, num_frames, fps)
+            ):
+                from xllm.python.models.dit.pipelines.joyo_v2_postprocess import VideoPostprocess
+
+                if self._video_postprocess is None:
+                    self._video_postprocess = VideoPostprocess(self, audio_latent_t)
+                encoder = self._video_postprocess
+                if not encoder.active:
+                    return xllm_dit_runtime.DiTForwardOutput()
+
         video_latents = (
             hidden_states.to(torch.float32)
             .view(batch_size, latent_t, latent_h, latent_w, self.latent_channels)
@@ -669,7 +697,6 @@ class JoyOV2Pipeline(DiffusionPipeline):
         video_latents = self.vae.denormalize_latents(video_latents)
 
         # Audio decode overlapping the video tail on a dedicated NPU stream.
-        dual_vae_stream = audio_hidden_states is not None and self._vae_dual_stream and device.type == "npu"
         audio_holder: dict[str, torch.Tensor] = {}
         audio_ready: list[torch.npu.Event] = []
 
@@ -687,6 +714,21 @@ class JoyOV2Pipeline(DiffusionPipeline):
             audio_ready.append(side.record_event())
 
         after_head_callback = _start_audio_decode if dual_vae_stream else None
+        if encoder is not None and (encoder.streaming or encoder.color is not None):
+            if encoder.streaming:
+                audio_latents = self._prepare_audio_latents(audio_hidden_states, batch_size, audio_latent_t)
+                result = encoder.encode(video_latents, audio_latents)
+            else:
+                result = encoder.encode_frames(video_latents, _start_audio_decode, audio_holder, sr)
+            logger.info(
+                "[joyo-dvpp] packed=%s vae_size=%d frames=%d time=%.3f s",
+                encoder.packed,
+                encoder.vae_size,
+                num_frames,
+                time.perf_counter() - t_denoise1,
+            )
+            return result
+
         video = self.vae.decode(video_latents, self._vae_tail_slice, after_head_callback)
         audio = None
         video_ready: torch.npu.Event | None = None

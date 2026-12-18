@@ -247,3 +247,233 @@ def test_xdac_manual_convolution_matches_native(transpose):
         actual = _conv1d_manual(x, weight, bias, 2, 1, 1)
         expected = torch.nn.functional.conv1d(x, weight, bias, 2, 1)
     torch.testing.assert_close(actual, expected)
+
+
+def test_xvae_whole_frames_remove_uneven_tile_padding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.models.dit.autoencoders import xvae_streaming as streaming
+    from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import AutoencoderKLXVAE
+
+    # A miniature 4x4 grid with two short rows, like the 34x60 latent.
+    vae = AutoencoderKLXVAE.__new__(AutoencoderKLXVAE)
+    vae.vae_group = "dit_vae"
+    vae.scale_factor_spatial = 2
+    monkeypatch.setattr(vae, "_size", lambda device: 16)
+    monkeypatch.setattr(vae, "_rank", lambda device: 0)
+    latent = torch.empty(1, 4, 1, 6, 8)
+    frames = torch.arange(3 * 12 * 16 * 3).reshape(3, 12, 16, 3).byte()
+    tiles = [tile.contiguous() for row in frames.split([4, 4, 2, 2], dim=1) for tile in row.chunk(4, dim=2)]
+    received = torch.cat([torch.nn.functional.pad(tile, (0, 0, 0, 0, 0, 4 - tile.size(1))) for tile in tiles])
+    monkeypatch.setattr(collectives, "all_to_all", lambda *args: received)
+    local = tiles[0].repeat(16, 1, 1, 1)
+    assert torch.equal(streaming.assemble_frames(vae, local, latent), frames)
+    monkeypatch.setattr(collectives, "recv", lambda buf, peer, group: tiles[peer][:1])
+    assert torch.equal(streaming.assemble_frames(vae, local[:1], latent), frames[:1])
+
+    # A world of two 4x4 VAE replicas must not enter the 4x8 exchange.
+    vae.scale_factor_spatial = 32
+    vae.scale_factor_temporal = 4
+    vae.decoder = SimpleNamespace(tail_start=1)
+    for size in (1, 2, 4, 8, 12, 16, 32, 48, 64):
+        monkeypatch.setattr(vae, "_size", lambda device, n=size: n)
+        assert streaming.supports_device_frames(vae, latent.device, 1088, 1920, 241, 24)
+        assert not streaming.supports_device_frames(vae, latent.device, 1088, 1920, 128, 24)
+
+    from xllm.python.models.dit.pipelines.joyo_v2_postprocess import _stripe_heights
+
+    assert _stripe_heights(8, 2, True) == (288, 288, 256, 256)
+    assert _stripe_heights(4, 2, True) == (544, 544)
+    assert _stripe_heights(6, 2, True) == (384, 352, 352)
+
+
+def test_xvae_cfg2_uses_only_the_output_vae_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import AutoencoderKLXVAE
+    from xllm.python.models.dit.pipelines import joyo_v2_postprocess as a3
+
+    with torch.device("meta"):
+        vae = AutoencoderKLXVAE({}, "dit_vae", torch.bfloat16)
+    vae._rank = lambda device: 0
+    audio = SimpleNamespace(
+        sampling_rate=44100, hop_length=2048, compute_dtype=torch.float32, decoder_rates=[8, 8], out_channels=2
+    )
+    model = SimpleNamespace(
+        device=torch.device("cpu"),
+        vae=vae,
+        audio_vae=audio,
+        latent_channels=128,
+        _cfg_world_size=2,
+        transformer=SimpleNamespace(sp_size=16),
+        _output_rank=False,
+    )
+    monkeypatch.setitem(sys.modules, "xllm_dit_runtime", SimpleNamespace(DvppVideoColorConverter=object))
+    monkeypatch.setattr(a3.dist, "get_world_size", lambda: 32)
+    monkeypatch.setattr(collectives, "named_group_ranks", lambda *_: tuple(range(16, 32)))
+    assert not a3.VideoPostprocess(model, 217).active
+
+    model._output_rank = True
+    vae._coords = lambda device: (0, 0, 4, 4)
+    monkeypatch.setattr(collectives, "world_topology", lambda: [{"hostname": "one"}] * 16)
+    group = object()
+    monkeypatch.setattr(collectives, "named_group_ranks", lambda *_: tuple(range(16)))
+    monkeypatch.setattr(collectives, "named_group", lambda *_: group)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Stream=lambda **kwargs: None), raising=False)
+    monkeypatch.setitem(sys.modules, "xllm_xvae_a3", SimpleNamespace(supports_tile=lambda h, w: (h, w) == (17, 30)))
+    monkeypatch.setitem(
+        sys.modules,
+        "xllm.python.models.dit.autoencoders.xvae_a3",
+        SimpleNamespace(TAIL=(1,), VideoDecoder=lambda vae, device, local: SimpleNamespace(local_group=local)),
+    )
+    monkeypatch.setattr(a3, "_Frames", lambda device, rank, chunks, pg: SimpleNamespace(frames=pg))
+    monkeypatch.setattr(a3, "_AudioDecoder", lambda vae, rank, pg: pg)
+    monkeypatch.setattr(
+        a3.dist, "new_group", lambda ranks, *, use_local_synchronization: (ranks, use_local_synchronization)
+    )
+    reductions = []
+    monkeypatch.setattr(a3.dist, "all_reduce", lambda ok, op, group: reductions.append(group))
+    encoder = a3.VideoPostprocess(model, 217)
+    assert encoder.active and encoder.packed and not encoder.multi_host
+    assert encoder.buffer.frames is group and reductions == [group]
+    assert encoder.video.local_group is None  # no multi-host stripe exchange
+    assert encoder.audio == (tuple(range(16)), True)
+
+    # Neither the streaming decoder nor the 4x4 color fallback may encode
+    # mono as stereo or reinterpret a different decoder layout.
+    for obj, attr, value in (
+        (audio, "out_channels", 1),
+        (vae, "num_res_blocks", 1),
+        (vae, "patch_size", 1),
+        (vae, "out_channels", 1),
+        (vae, "latent_channels", 64),
+        (vae.decoder, "block_in_channels", [640, 640, 320, 160, 80]),
+        (vae.decoder, "temporal_upsample", [True, True, False, False, False]),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, attr, value)
+            encoder = a3.VideoPostprocess(model, 217)
+            assert encoder.active and not encoder.streaming and encoder.color is None
+
+    vae._coords = lambda device: (0, 0, 2, 4)
+    monkeypatch.setattr(collectives, "named_group_ranks", lambda *_: tuple(range(8)))
+    encoder = a3.VideoPostprocess(model, 217)
+    assert encoder.streaming and not encoder.packed and encoder.audio == (tuple(range(8)), True)
+
+    # Use the shapes supported by the A3 operator for each spatial grid.
+    from xllm.python.parallel.vae_parallel import vae_hw_grid
+
+    monkeypatch.setattr(sys.modules["xllm_xvae_a3"], "supports_tile", lambda h, w: 8 <= h <= 34 and w in (15, 30))
+    monkeypatch.setattr(a3.dist, "broadcast", lambda ok, src, group: None)
+    for size in (8, 16, 32, 48, 64):
+        ranks = tuple(range(size))
+        vae._coords = lambda device, n=size: (0, 0, *vae_hw_grid(n))
+        monkeypatch.setattr(collectives, "named_group_ranks", lambda *_, r=ranks: r)
+        monkeypatch.setattr(
+            collectives, "world_topology", lambda n=size: [{"hostname": str(i // 16)} for i in range(n)]
+        )
+        encoder = a3.VideoPostprocess(model, 217)
+        assert encoder.streaming and encoder.packed
+        assert encoder.multi_host == (size > 16)
+        assert encoder.audio == (ranks[:16], True)
+        if size > 16:
+            assert sum(encoder.heights) == 1088
+
+
+def test_xvae_batches_wait_only_for_new_frame_ranges() -> None:
+    from xllm.python.models.dit.pipelines.joyo_v2_postprocess import _Frames
+
+    # Eight ranks publish 24 frames in groups of three. x264 consumes four at a time.
+    buf = _Frames.__new__(_Frames)
+    buf.frames = torch.arange(24)
+    buf.ready = set(range(0, 24, 3))
+    batches = []
+    buf.consume(batches, 0, 24, 3)
+    assert not buf.ready
+    assert torch.equal(torch.cat(batches), buf.frames)
+
+
+def test_xvae_video_tile_preserves_upsample_order() -> None:
+    from xllm.python.models.dit.autoencoders import xvae_streaming as streaming
+    from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import UpsampleBlock
+
+    # Run the temporal then the spatial stage, as in the video decoder.
+    temporal = UpsampleBlock(32, 16, True, vae_group=None)
+    spatial = UpsampleBlock(16, 8, False, vae_group=None)
+    x = torch.randn(1, 32, 3, 4, 5)
+    with torch.inference_mode():
+        tiled = streaming.upsample(temporal, x)
+        reference = temporal(x)
+        torch.testing.assert_close(tiled, reference, rtol=0, atol=0)
+        torch.testing.assert_close(streaming.upsample(spatial, tiled), spatial(reference), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "cols,before,after",
+    [(4, [18, 18, 16, 16], [17] * 4), (8, [12, 12, 12, 12, 10, 10], [12, 12, 11, 11, 11, 11])],
+)
+def test_xvae_balance_preserves_image_rows(
+    monkeypatch: pytest.MonkeyPatch, cols: int, before: list[int], after: list[int]
+) -> None:
+    from xllm.python.models.dit.autoencoders import xvae_streaming as streaming
+    from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import UpsampleBlock
+
+    block = UpsampleBlock(16, 8, False, vae_group="dit_vae")
+    rows = torch.arange(68).view(1, 1, 1, 68, 1)
+    sent = {}
+
+    def send(x: torch.Tensor, peer: int, group: str) -> None:
+        sent[peer] = x
+
+    monkeypatch.setattr(collectives, "send", send)
+    monkeypatch.setattr(collectives, "recv", lambda buf, peer, group: sent.pop(peer + cols))
+    for row, (tile, expected) in enumerate(zip(rows.split(before, dim=3), rows.split(after, dim=3), strict=True)):
+        monkeypatch.setattr(block, "_rank", lambda device, r=row: r * cols)
+        monkeypatch.setattr(block, "_coords", lambda device, r=row: (r, 0, len(before), cols))
+        result = streaming.balance_rows(tile, block)
+        assert torch.equal(result, expected)
+    assert not sent
+
+
+def test_xvae_unloadable_encoder_uses_native_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.models.dit.pipelines import joyo_v2_postprocess as postprocess
+
+    (tmp_path / "xllm_xvae_encoder.py").write_text('raise ImportError("undefined symbol")')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "xllm_xvae_encoder", raising=False)
+    monkeypatch.setitem(sys.modules, "xllm_dit_runtime", SimpleNamespace(Nv12Mp4Encoder=tuple))
+    assert postprocess._encoder_type.__wrapped__() is tuple
+
+
+def test_xvae_failed_request_does_not_reuse_old_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import select
+
+    from xllm.python.models.dit.pipelines.joyo_v2_postprocess import _Frames
+
+    buf = _Frames.__new__(_Frames)
+    buf.frames = torch.arange(2)
+    buf.generation = 1
+    buf.ready = {0}
+    read_fd, write_fd = os.pipe()
+    poll = select.select
+    monkeypatch.setattr(select, "select", lambda r, w, e, timeout: poll(r, w, e, 0))
+    with os.fdopen(read_fd, "rb") as buf.pipe, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        writer.write(buf._notice.pack(1, 0))
+        buf.begin()
+        writer.write(buf._notice.pack(2, 1))
+        batches = []
+        with pytest.raises(TimeoutError, match="Missing NV12 frame 0"):
+            buf.consume(batches, 0, 2, 1)
+        assert not batches
+        writer.write(buf._notice.pack(2, 0))
+        buf.consume(batches, 0, 2, 1)
+        assert torch.equal(torch.cat(batches), buf.frames)
+
+
+def test_xvae_streaming_conv_preserves_history() -> None:
+    from xllm.python.models.dit.autoencoders import xvae_streaming as streaming
+    from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import CausalConv3d
+
+    conv = CausalConv3d(4, 4, (3, 3, 3), (1, 1, 1), (1, 1, 1), None)
+    x = torch.randn(1, 4, 8, 5, 6)
+    history = {}
+    with torch.inference_mode():
+        parts = [streaming.conv(conv, part, history) for part in x.split([3, 1, 4], dim=2)]
+        torch.testing.assert_close(torch.cat(parts, dim=2), conv(x))

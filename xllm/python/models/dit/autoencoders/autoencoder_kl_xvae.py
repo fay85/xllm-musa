@@ -390,7 +390,7 @@ class UpsampleBlock(nn.Module, VaeParallelMixin):
         dummy = dummy[:, :, 0:1]
         return x0 + 0.0 * dummy
 
-    def _forward_spatial_sliced(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_spatial_sliced(self, x: torch.Tensor, slice_frames: int = SPATIAL_SLICE_FRAMES) -> torch.Tensor:
         # Spatial-only upsample (temporal_upsample=False): every op here is
         # frame-local — interpolate (1,2,2), conv (1,3,3), shortcut repeat/
         # reshape — so slice over T to cap the fp32 transients. The
@@ -399,8 +399,8 @@ class UpsampleBlock(nn.Module, VaeParallelMixin):
         b, _, t, h, w = x.shape
         out_channels = self.spatial[1].out_channels
         out = torch.empty(b, out_channels, t, h * 2, w * 2, dtype=x.dtype, device=x.device)
-        for s0 in range(0, t, SPATIAL_SLICE_FRAMES):
-            s1 = min(s0 + SPATIAL_SLICE_FRAMES, t)
+        for s0 in range(0, t, slice_frames):
+            s1 = min(s0 + slice_frames, t)
             seg = x[:, :, s0:s1]
             sc = self.shortcut(seg, first_chunk=True)
             hid = self.exchange(seg, pad=False)

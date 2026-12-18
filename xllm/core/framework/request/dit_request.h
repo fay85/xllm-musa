@@ -67,7 +67,7 @@ class DiTRequest : public RequestBase {
 
  private:
   std::vector<DiTGenerationOutput> generate_image_outputs() const;
-  std::vector<DiTGenerationOutput> generate_video_outputs() const;
+  void generate_video_outputs(DiTRequestOutput& result) const;
   std::vector<DiTGenerationOutput> generate_audio_outputs() const;
   std::vector<DiTGenerationOutput> generate_text_outputs() const;
 

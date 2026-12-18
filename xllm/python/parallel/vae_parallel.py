@@ -134,7 +134,7 @@ class VaeParallelMixin:
             rows.append(torch.cat(cols, dim=-1))
         return torch.cat(rows, dim=-2)
 
-    def exchange(self, local_patch: torch.Tensor, pad: bool) -> torch.Tensor:
+    def exchange(self, local_patch: torch.Tensor, pad: bool, *, halo: int = 1) -> torch.Tensor:
         """Halo exchange. 1D exchanges W; 2D exchanges W then H (corners ride H).
 
         If ``pad`` is true, missing neighbours are zero-padded; otherwise the
@@ -143,10 +143,10 @@ class VaeParallelMixin:
         """
         if not self.vae_parallel_enabled(local_patch.device):
             return local_patch
-        x = self._exchange_axis(local_patch, pad, axis="w")
+        x = self._exchange_axis(local_patch, pad, axis="w", halo=halo)
         _, _, grid_h, _ = self._coords(local_patch.device)
         if grid_h > 1:
-            x = self._exchange_axis(x, pad, axis="h")
+            x = self._exchange_axis(x, pad, axis="h", halo=halo)
         return x
 
     def trim_halo(self, x: torch.Tensor, per_side: int) -> torch.Tensor:
@@ -235,11 +235,11 @@ class VaeParallelMixin:
         has_lo, has_hi = h_rank > 0, h_rank < grid_h - 1
         return has_lo, has_hi, rank - grid_w, rank + grid_w
 
-    def _exchange_axis(self, local_patch: torch.Tensor, pad: bool, axis: str) -> torch.Tensor:
+    def _exchange_axis(self, local_patch: torch.Tensor, pad: bool, axis: str, halo: int) -> torch.Tensor:
         dim = -1 if axis == "w" else -2
         length = local_patch.size(dim)
-        lo_halo = local_patch.narrow(dim, 0, 1).contiguous()
-        hi_halo = local_patch.narrow(dim, length - 1, 1).contiguous()
+        lo_halo = local_patch.narrow(dim, 0, halo).contiguous()
+        hi_halo = local_patch.narrow(dim, length - halo, halo).contiguous()
         device = local_patch.device
         has_lo, has_hi, lo_rank, hi_rank = self._neighbors(device, axis)
         h_rank, w_rank, _, _ = self._coords(device)

@@ -28,6 +28,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/load_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/runtime/py_dit_types.h"
 #include "core/runtime/py_runtime_module.h"
 #include "models/py_model_helper.h"
@@ -134,6 +135,7 @@ void PyDiTExecutor::load_model(std::unique_ptr<DiTModelLoader> loader) {
   config["device"] = c10::str(device_);
   config["dtype"] = dtype_;
   config["global_rank"] = py::int_(parallel_args_.rank());
+  config["media_backend"] = MultimodalConfig::get_instance().media_backend();
 #if defined(USE_NPU)
   const auto& load_config = LoadConfig::get_instance();
   // -1 selects auto; the native DiT pipelines floor the slot count at two.

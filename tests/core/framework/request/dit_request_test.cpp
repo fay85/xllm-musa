@@ -18,10 +18,16 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "core/common/metrics.h"
+#ifdef USE_NPU
+#include "core/framework/multimodal/ffmpeg/nv12_mp4_encoder.h"
+#include "core/framework/multimodal/mm_codec.h"
+#endif
 
 namespace xllm {
 namespace {
@@ -39,6 +45,20 @@ DiTRequest create_request(DiTRequestKind request_kind,
   return DiTRequest("request", "x-request", "time", std::move(state));
 }
 
+#ifdef USE_NPU
+TEST(DiTRequestTest, ConvertsRgbIntoSharedNv12Frames) {
+  auto rgb = torch::zeros({2, 1088, 1920, 3}, torch::kUInt8);
+  rgb[1].fill_(255);
+  auto frames = torch::empty({2, 1632, 1920}, torch::kUInt8);
+  Nv12Mp4Encoder::convert_rgb(rgb, frames);
+  EXPECT_TRUE(frames[0].narrow(0, 0, 1088).eq(16).all().item<bool>());
+  EXPECT_TRUE(frames[1].narrow(0, 0, 1088).eq(235).all().item<bool>());
+  EXPECT_TRUE(frames.narrow(1, 1088, 544).eq(128).all().item<bool>());
+  EXPECT_THROW(Nv12Mp4Encoder::convert_rgb(rgb, frames[0]), std::runtime_error);
+}
+
+#endif
+
 TEST(DiTRequestTest, GeneratesVideoOutputByRequestKind) {
   DiTGenerationParams params;
   params.num_videos_per_prompt = 1;
@@ -55,6 +75,53 @@ TEST(DiTRequestTest, GeneratesVideoOutputByRequestKind) {
   EXPECT_EQ(output.outputs[0].num_frames, 1);
   EXPECT_DOUBLE_EQ(output.outputs[0].video_fps, 8.0);
 }
+
+#ifdef USE_NPU
+TEST(DiTRequestTest, PassesThroughMuxedMp4) {
+  DiTGenerationParams params;
+  params.num_videos_per_prompt = 1;
+  Nv12Mp4Encoder encoder(
+      /*width=*/64, /*height=*/32, /*fps=*/24, /*audio_rate=*/44100);
+  const torch::Tensor nv12 = torch::full({2, 48, 64}, 128, torch::kUInt8);
+  encoder.append(nv12);
+  encoder.write_audio(torch::zeros({2, 4410}, torch::kFloat32));
+  encoder.append(nv12.narrow(0, 0, 1));
+  auto bytes = encoder.finish();
+  const std::string mp4(
+      reinterpret_cast<const char*>(bytes.data_ptr<uint8_t>()), bytes.numel());
+  params.width = 64;
+  params.height = 32;
+  params.num_frames = 3;
+  params.video_fps = 24.0;
+  auto encoded = create_request(DiTRequestKind::kVideo, params);
+  encoded.handle_forward_output(bytes);
+  const auto result = encoded.generate_output();
+  ASSERT_EQ(result.outputs.size(), 1u);
+  ASSERT_EQ(result.outputs[0].video, mp4);
+  EXPECT_EQ(result.outputs[0].num_frames, 3);
+  EXPECT_DOUBLE_EQ(result.outputs[0].video_fps, 24.0);
+  FFmpegVideoDecoder video;
+  torch::Tensor frames;
+  VideoMetadata meta;
+  ASSERT_TRUE(video.decode(mp4, frames, meta));
+  EXPECT_EQ(frames.sizes(), (std::vector<int64_t>{3, 3, 32, 64}));
+  FFmpegAudioDecoder audio;
+  torch::Tensor samples;
+  AudioMetadata info;
+  ASSERT_TRUE(audio.decode(
+      mp4, samples, info, /*target_sr=*/44100, /*target_channels=*/2));
+  EXPECT_EQ(samples.size(0), 2);
+  EXPECT_GE(samples.size(1), 4410);
+
+  auto malformed = create_request(DiTRequestKind::kVideo, params);
+  malformed.handle_forward_output(torch::zeros_like(bytes));
+  const auto invalid = malformed.generate_output();
+  ASSERT_TRUE(invalid.status.has_value());
+  EXPECT_EQ(invalid.status->code(), StatusCode::UNKNOWN);
+  EXPECT_TRUE(invalid.outputs.empty());
+}
+
+#endif
 
 TEST(DiTRequestTest, GeneratesAudioOutputByRequestKind) {
   DiTGenerationParams params;

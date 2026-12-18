@@ -182,13 +182,38 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
   return outputs;
 }
 
-std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
-  const DiTGenerationParams& params = state_.generation_params();
+void DiTRequest::generate_video_outputs(DiTRequestOutput& result) const {
+  const auto& params = state_.generation_params();
+  // A pre-encoded MP4 arrives as one CPU uint8 [1, bytes] tensor.
+  // Raw video arrives as [B, T, C, H, W] with optional separate audio.
+  if (!output_.tensors.empty() && output_.tensors.front().dim() == 2) {
+    const auto& bytes = output_.tensors.front();
+    if (output_.tensors.size() != 1 || params.num_videos_per_prompt != 1 ||
+        !output_.audio_tensors.empty() || !bytes.is_cpu() ||
+        bytes.scalar_type() != torch::kUInt8 || bytes.size(0) != 1 ||
+        bytes.size(1) < 12 || !bytes.is_contiguous() ||
+        std::memcmp(bytes.data_ptr<uint8_t>() + 4, "ftyp", 4) != 0) {
+      result.status = Status(StatusCode::UNKNOWN, "Invalid encoded video");
+      return;
+    }
+    auto& clip = result.outputs.emplace_back();
+    clip.index = 0;
+    clip.seed = params.seed;
+    clip.seed_is_set = params.seed_is_set;
+    clip.height = params.height;
+    clip.width = params.width;
+    clip.num_frames = params.num_frames;
+    clip.video_fps = params.video_fps;
+    clip.video.assign(reinterpret_cast<const char*>(bytes.data_ptr<uint8_t>()),
+                      bytes.numel());
+    return;
+  }
+
   CHECK_EQ(output_.tensors.size(), params.num_videos_per_prompt);
   CHECK(output_.audio_tensors.empty() ||
         output_.audio_tensors.size() == output_.tensors.size());
 
-  std::vector<DiTGenerationOutput> outputs;
+  auto& outputs = result.outputs;
   outputs.reserve(output_.tensors.size());
   for (size_t index = 0; index < output_.tensors.size(); ++index) {
     torch::Tensor tensor = output_.tensors[index].squeeze(0).cpu();
@@ -223,7 +248,6 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
     }
     outputs.emplace_back(std::move(output));
   }
-  return outputs;
 }
 
 std::vector<DiTGenerationOutput> DiTRequest::generate_audio_outputs() const {
@@ -272,7 +296,7 @@ const DiTRequestOutput DiTRequest::generate_output() {
       output.outputs = generate_image_outputs();
       break;
     case DiTRequestKind::kVideo:
-      output.outputs = generate_video_outputs();
+      generate_video_outputs(output);
       break;
     case DiTRequestKind::kAudio:
       output.outputs = generate_audio_outputs();
