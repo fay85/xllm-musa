@@ -16,7 +16,7 @@
 
 The output VAE group exchanges RGB tiles within each host and joins stripes
 on the first host before chroma subsampling. Its ranks share about 721 MiB
-of /dev/shm. The packed decoder is optional and specific to A3.
+of /dev/shm. The packed decoder is optional.
 
 Optional encoder build, with the same environment as the main NPU build:
 
@@ -38,10 +38,10 @@ import select
 import struct
 import time
 from collections import deque
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import torch
@@ -50,6 +50,7 @@ import torch.distributed as dist
 from scripts.logger import logger
 from xllm.python.distributed import collectives
 from xllm.python.models.dit.autoencoders import xvae_streaming as streaming
+from xllm.python.models.dit.pipelines.joyo_v2_media import AudioDecode
 from xllm.python.npu_streams import vae_audio_stream
 from xllm.python.parallel.vae_parallel import vae_extent
 
@@ -61,7 +62,7 @@ _SIZE = 241 * _FRAME_BYTES
 
 
 @cache
-def _encoder_type() -> type:
+def _encoder_type(default: type) -> type:
     if importlib.util.find_spec("xllm_xvae_encoder") is not None:
         try:
             from xllm_xvae_encoder import Encoder
@@ -69,12 +70,10 @@ def _encoder_type() -> type:
             logger.warning("Cannot load xllm_xvae_encoder, using the native x264 pool (%s)", exc)
         else:
             return Encoder
-    from xllm_dit_runtime import Nv12Mp4Encoder
-
-    return Nv12Mp4Encoder
+    return default
 
 
-def _open_encoder():
+def _open_encoder(default: type):
     # This dedicated thread exits with the request. Never change the CPU mask
     # or memory policy of a model worker or a shared executor.
     cpus = os.environ.get("XLLM_XVAE_ENCODER_CPUS")
@@ -83,7 +82,7 @@ def _open_encoder():
         if not selected.issubset(os.sched_getaffinity(0)):
             raise ValueError("Video encoder CPU list exceeds the allowed CPU set")
         os.sched_setaffinity(0, selected)
-    return _encoder_type()(1920, 1088, 24, 44100)
+    return _encoder_type(default)(1920, 1088, 24, 44100)
 
 
 class _Frames:
@@ -91,7 +90,8 @@ class _Frames:
 
     _notice = struct.Struct("<QB")
 
-    def __init__(self, device, rank, chunks, group):
+    def __init__(self, device, rank, chunks, group, convert_rgb):
+        self.convert_rgb = convert_rgb
         self.generation = 0
         self.rank = rank
         self.ready = set()
@@ -156,9 +156,7 @@ class _Frames:
         self.ready.clear()
 
     def publish(self, rgb: torch.Tensor, start: int) -> None:
-        from xllm_dit_runtime import Nv12Mp4Encoder
-
-        Nv12Mp4Encoder.convert_rgb(rgb, self.frames[start : start + len(rgb)])
+        self.convert_rgb(rgb, self.frames[start : start + len(rgb)])
         # One atomic write below PIPE_BUF, even with multiple publishers.
         os.write(self.pipe.fileno(), self._notice.pack(self.generation, start))
 
@@ -276,19 +274,19 @@ def _stripe_heights(rows, local_rows, balanced):
     )
 
 
-def _supports_packed(rows, cols):
-    if cols not in (4, 8):
-        return False
-    try:
-        import xllm_xvae_a3
-    except (ImportError, OSError):
-        return False
-    supports = getattr(xllm_xvae_a3, "supports_tile", None)
-    return supports is not None and all(supports(vae_extent(68, i, rows)[1], 120 // cols) for i in range(rows))
-
-
 class VideoPostprocess:
-    def __init__(self, model, audio_length: int) -> None:
+    """Frame streaming or device color conversion with host MP4 encoding."""
+
+    @staticmethod
+    def supports_request(model, height: int, width: int, frames: int, fps: float) -> bool:
+        return streaming.supports_device_frames(model.vae, model.device, height, width, frames, fps)
+
+    @property
+    def enabled(self) -> bool:
+        # Non-owner groups must skip decoding even if the owner uses raw frames.
+        return not self.active or self.streaming or self.color is not None
+
+    def __init__(self, model, audio_length: int, backend: ModuleType) -> None:
         device = model.device
         self.vae = model.vae
         ranks = collectives.named_group_ranks(self.vae.vae_group, device)
@@ -300,18 +298,19 @@ class VideoPostprocess:
         self.color = None
         if not self.active or not ranks:
             return
-        # Both MP4 paths expect stereo. The A3 decoder also uses fixed block
+        # Both MP4 paths expect stereo. The packed decoder also uses fixed block
         # indices and a fixed RGB patch layout. Leave other models to vae.decode().
-        if not (
-            model.audio_vae.out_channels == 2
+        self.encoder = backend.Encoder
+        supported = (
+            self.encoder is not None
+            and model.audio_vae.out_channels == 2
             and self.vae.latent_channels == 128
             and self.vae.out_channels == 3
             and self.vae.patch_size == 2
             and self.vae.num_res_blocks == 2
             and self.vae.decoder.block_in_channels == [1280, 1280, 640, 320, 160]
             and self.vae.decoder.temporal_upsample == [False, True, True, False, False]
-        ):
-            return
+        )
         group = collectives.named_group(self.vae.vae_group, device)
         self.rank = self.vae._rank(device)
         self._output_rank = model._output_rank
@@ -322,7 +321,8 @@ class VideoPostprocess:
         self.remote = self.rank >= self.local_size
         self.root_only = self.multi_host and self.local_size == 1
         eligible = (
-            model.audio_vae.sampling_rate == 44100
+            supported
+            and model.audio_vae.sampling_rate == 44100
             and audio_length == 217
             and model.audio_vae.hop_length == 2048
             and model.latent_channels == 128
@@ -331,22 +331,27 @@ class VideoPostprocess:
             and tuple(model.audio_vae.decoder_rates[:2]) == (8, 8)
         )
         # Decide once for the entire VAE group before starting any decoder.
-        packed = eligible and not self.root_only and _supports_packed(rows, cols)
-        ok = torch.tensor([int(eligible), int(packed)], device=device, dtype=torch.int32)
+        packed = False
+        if eligible and not self.root_only:
+            from xllm.python.models.dit.autoencoders.xvae_packed_kernels import supports_grid
+
+            packed = supports_grid(rows, cols)
+        color = supported and not self.multi_host and (rows, cols) == (4, 4) and backend.ColorConverter is not None
+        ok = torch.tensor([eligible, packed, color], device=device, dtype=torch.int32)
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-        eligible, packed = ok.tolist()
+        eligible, packed, color = ok.tolist()
+        if not (eligible or color):
+            return
         self.transfer = torch.npu.Stream(device=device)
         if eligible:
             self._setup(model, device, ranks, group, rows, cols, bool(packed))
-        if self.buffer is None and not self.multi_host and (rows, cols) == (4, 4):
-            import xllm_dit_runtime
-
-            if hasattr(xllm_dit_runtime, "DvppVideoColorConverter"):
-                self.color = xllm_dit_runtime.DvppVideoColorConverter()
+        if self.buffer is None and color:
+            self.color = backend.ColorConverter()
+            self.audio_vae = model.audio_vae
 
     def _setup(self, model, device, ranks, group, rows, cols, packed):
         if packed:
-            from xllm.python.models.dit.autoencoders.xvae_a3 import TAIL, VideoDecoder
+            from xllm.python.models.dit.autoencoders.xvae_packed import TAIL, PackedXVAEDecoder
 
             self.chunks = TAIL
         else:
@@ -359,7 +364,7 @@ class VideoPostprocess:
         local_ranks = ranks[start : start + size]
         local = dist.new_group(local_ranks, use_local_synchronization=True) if self.multi_host else group
         if not self.remote:
-            self.buffer = _Frames(device, self.rank, self.chunks, local)
+            self.buffer = _Frames(device, self.rank, self.chunks, local, self.encoder.convert_rgb)
         ok = torch.tensor([int(self.remote or self.buffer.frames is not None)], device=device, dtype=torch.int32)
         if self.multi_host:
             dist.broadcast(ok, 0, group=group)
@@ -373,26 +378,33 @@ class VideoPostprocess:
             self.cross = dist.new_group(ranks[self.rank % size :: size], use_local_synchronization=True)
         self.packed = packed
         if packed:
-            self.video = VideoDecoder(self.vae, device, self.local_group)
+            self.video = PackedXVAEDecoder(self.vae, device, self.local_group)
         # c10d hashes the local group count into new group names. Keep that
         # count aligned across hosts when a decoder is constructed again.
         audio_group = dist.new_group(local_ranks, use_local_synchronization=True)
         self.audio = None if self.remote else _AudioDecoder(model.audio_vae, self.rank, audio_group)
         self.streaming = True
 
-    def encode_frames(
-        self,
-        latent: torch.Tensor,
-        start_audio: Callable[[], None],
-        audio_holder: dict[str, torch.Tensor],
-        sample_rate: int,
-    ) -> DiTForwardOutput:
+    def run(self, latent: torch.Tensor, audio_latents: torch.Tensor, start: float) -> DiTForwardOutput:
+        if self.streaming:
+            result = self.encode(latent, audio_latents)
+        else:
+            result = self.encode_frames(latent, audio_latents)
+        logger.info(
+            "[joyo-dvpp] packed=%s vae_size=%d frames=241 time=%.3f s",
+            self.packed,
+            self.vae_size,
+            time.perf_counter() - start,
+        )
+        return result
+
+    def encode_frames(self, latent: torch.Tensor, audio_latents: torch.Tensor) -> DiTForwardOutput:
         """Convert whole frames on each device and overlap host encoding with the next XVAE chunk."""
-        from xllm_dit_runtime import DiTForwardOutput, Nv12Mp4Encoder
+        from xllm_dit_runtime import DiTForwardOutput
 
         result = DiTForwardOutput()
         group = self.vae.vae_group
-        writer = Nv12Mp4Encoder(1920, 1088, 24, sample_rate) if self._output_rank else None
+        writer = self.encoder(1920, 1088, 24, self.audio_vae.sampling_rate) if self._output_rank else None
         pending = deque()
         frames = 0
         device = latent.device
@@ -406,17 +418,18 @@ class VideoPostprocess:
                 frames_cpu = chunk.cpu()
             writer.append(frames_cpu)
 
-        def encode_audio() -> None:
+        def encode_audio(samples: torch.Tensor) -> None:
             torch.npu.set_device(device)
             with torch.inference_mode(), torch.npu.stream(vae_audio_stream(device)):
-                samples = audio_holder["tensor"].squeeze(0).float().contiguous().cpu()
+                samples = samples.squeeze(0).float().contiguous().cpu()
             writer.write_audio(samples)
 
         with ThreadPoolExecutor(max_workers=1) as video, ThreadPoolExecutor(max_workers=1) as audio:
             # XDAC is local. Only the output rank needs a waveform for the AAC stream.
             if writer is not None:
-                start_audio()
-                encoded_audio = audio.submit(encode_audio)
+                waveform = AudioDecode(self.audio_vae, lambda: audio_latents)
+                waveform.start()
+                encoded_audio = audio.submit(encode_audio, waveform.samples)
             for rgb in streaming.decode_rgb_frames(self.vae, latent):
                 if rgb is None:
                     continue
@@ -439,6 +452,7 @@ class VideoPostprocess:
                     raise RuntimeError(f"Expected 241 frames, got {frames}")
                 encoded_audio.result()
                 result.tensors = [writer.finish()]
+                result.encoded_video = True
         return result
 
     def _gather_rgb(self, rgb: torch.Tensor) -> torch.Tensor | None:
@@ -499,7 +513,7 @@ class VideoPostprocess:
                 pending.append(video.submit(self.buffer.consume, created.result(), base, n, width))
 
         with ThreadPoolExecutor(1) as video, ThreadPoolExecutor(1) as audio, ThreadPoolExecutor(1) as io:
-            created = video.submit(_open_encoder) if driver else None
+            created = video.submit(_open_encoder, self.encoder) if driver else None
             aac = None
 
             def launch():
@@ -534,4 +548,5 @@ class VideoPostprocess:
             result = DiTForwardOutput()
             if driver:
                 result.tensors = [video.submit(created.result().finish).result()]
+                result.encoded_video = True
             return result

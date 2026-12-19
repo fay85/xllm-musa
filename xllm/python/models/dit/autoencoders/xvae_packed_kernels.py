@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Optional BF16 XVAE kernels for spatial tiles supported by the A3 extension.
+"""Optional BF16 XVAE kernels for spatial tiles supported by the packed decoder.
 
 The logical shape stays NCTHW. Physical storage is NDC1HWC0, so a
 whole time plane can be copied without unpacking the channel tiles.
@@ -23,10 +23,25 @@ from __future__ import annotations
 from functools import lru_cache
 
 import torch
-import torch_npu
-import xllm_xvae_a3 as ops
 
 from xllm.python.distributed import collectives
+from xllm.python.parallel.vae_parallel import vae_extent
+
+# Keep the native module name from the pinned xllm-ops package at the binding boundary.
+try:
+    import torch_npu
+    import xllm_xvae_a3 as ops
+except (ImportError, OSError):
+    ops = None
+
+
+def supports_grid(rows: int, cols: int) -> bool:
+    supports = getattr(ops, "supports_tile", None)
+    return (
+        cols in (4, 8)
+        and supports is not None
+        and all(supports(vae_extent(68, i, rows)[1], 120 // cols) for i in range(rows))
+    )
 
 
 @lru_cache(maxsize=6)
@@ -43,6 +58,10 @@ def get_maps(device, w, r):
 
 def alloc(shape, x):
     return torch_npu.empty_with_format(list(shape), device=x.device, dtype=x.dtype, acl_format=32)
+
+
+def pack_weight(weight: torch.Tensor) -> torch.Tensor:
+    return torch_npu.npu_format_cast(weight, 33)
 
 
 def is_packed(x):

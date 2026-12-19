@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Chunked XVAE decoding for the A3 video postprocessor."""
+"""Chunked XVAE decoding and distributed RGB frame assembly."""
 
 from __future__ import annotations
 

@@ -207,9 +207,7 @@ void forward_output_to_proto(
     const torch::Tensor& src_seq_idxes,
     const torch::Tensor& out_tokens,
     const torch::Tensor& out_logprobs,
-    const std::vector<torch::Tensor>& dit_images,
-    const std::vector<std::string>& dit_text_output,
-    const std::vector<torch::Tensor>& dit_audio,
+    const DiTForwardOutput& dit_output,
     const std::vector<JsonObjectOutputError>& json_object_errors,
     const std::vector<std::string>& failed_request_ids,
     const std::vector<std::string>& unsafe_request_ids,
@@ -230,7 +228,7 @@ void forward_output_to_proto(
       query_layout_valid ? raw_queried_token_logprobs : torch::Tensor();
   Timer timer;
   // LLM decode fills next_tokens; DiT text diffusion (e.g. Cola-DLM) may leave
-  // it undefined and only populate dit_text_output. Guard before
+  // it undefined and only populate dit_output.text_output. Guard before
   // .size()/.dim().
   int32_t num_seqs =
       next_tokens.defined() ? static_cast<int32_t>(next_tokens.size(0)) : 0;
@@ -426,23 +424,24 @@ void forward_output_to_proto(
     ADD_VECTOR_TO_PROTO(pb_forward_output->mutable_out_logprobs(),
                         out_logprobs_slice);
   }
-  if (!dit_images.empty()) {
-    TORCH_TENSOR_VEC_TO_PROTO_TENSOR_LIST(
-        pb_forward_output->mutable_dit_forward_output()->mutable_tensors(),
-        dit_images);
+  if (!dit_output.tensors.empty()) {
+    auto* pb_dit_output = pb_forward_output->mutable_dit_forward_output();
+    pb_dit_output->set_encoded_video(dit_output.encoded_video);
+    TORCH_TENSOR_VEC_TO_PROTO_TENSOR_LIST(pb_dit_output->mutable_tensors(),
+                                          dit_output.tensors);
   }
-  if (!dit_text_output.empty()) {
+  if (!dit_output.text_output.empty()) {
     // DiT text-only path: serialized even when next_tokens is undefined above.
     auto* pb_dit_output = pb_forward_output->mutable_dit_forward_output();
-    for (const auto& text : dit_text_output) {
+    for (const auto& text : dit_output.text_output) {
       pb_dit_output->add_text_output(text);
     }
   }
-  if (!dit_audio.empty()) {
+  if (!dit_output.audio_tensors.empty()) {
     TORCH_TENSOR_VEC_TO_PROTO_TENSOR_LIST(
         pb_forward_output->mutable_dit_forward_output()
             ->mutable_audio_tensors(),
-        dit_audio);
+        dit_output.audio_tensors);
   }
   for (const JsonObjectOutputError& error : json_object_errors) {
     proto::JsonObjectOutputError* pb_error =
@@ -727,6 +726,7 @@ bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
                                  pb_dit_outputs.text_output().end());
 
   const auto& pb_audio_tensor_list = pb_dit_outputs.audio_tensors();
+  dit_outputs.audio_tensors.clear();
   dit_outputs.audio_tensors.reserve(pb_audio_tensor_list.tensors_size());
   for (const proto::Tensor& pb_tensor : pb_audio_tensor_list.tensors()) {
     torch::Tensor tensor = util::proto_to_torch(pb_tensor);
@@ -737,6 +737,9 @@ bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
     dit_outputs.audio_tensors.emplace_back(std::move(tensor));
   }
 
+  dit_outputs.encoded_video = pb_dit_outputs.has_encoded_video()
+                                  ? pb_dit_outputs.encoded_video()
+                                  : dit_outputs.has_mp4_payload();
   return true;
 }
 

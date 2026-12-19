@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Overlap spatial XVAE convolutions with preparation of later time slices on A3."""
+"""Overlap spatial XVAE convolutions with preparation of later time slices in packed layout."""
 
 from __future__ import annotations
 
@@ -22,10 +22,9 @@ from itertools import accumulate
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-import torch_npu
 
 from xllm.python.distributed import collectives
-from xllm.python.models.dit.autoencoders import xvae_a3_kernels as kernels
+from xllm.python.models.dit.autoencoders import xvae_packed_kernels as kernels
 from xllm.python.models.dit.autoencoders import xvae_streaming as streaming
 from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import ResidualBlock
 from xllm.python.npu_streams import vae_video_stream
@@ -182,7 +181,7 @@ def _balance_columns(x, block):
     return x.contiguous()
 
 
-class VideoDecoder:
+class PackedXVAEDecoder:
     def __init__(self, vae, device, local_group=None):
         self.vae = vae
         self.cube = vae_video_stream(device)
@@ -206,13 +205,13 @@ class VideoDecoder:
         self.masks = {}
         for i in (7, 11, 15):
             up = dec.up_blocks[i]
-            self.zoom[i] = torch_npu.npu_format_cast(up.spatial[1].weight, 33)
+            self.zoom[i] = kernels.pack_weight(up.spatial[1].weight)
             if i != 15:
-                self.zoom["time", i] = torch_npu.npu_format_cast(up.temporal.conv.weight, 33)
+                self.zoom["time", i] = kernels.pack_weight(up.temporal.conv.weight)
         for _, norm, op in self.lead_ops + self.stages:
             if norm is None:
                 continue
-            w = torch_npu.npu_format_cast(op.conv.weight, 33)
+            w = kernels.pack_weight(op.conv.weight)
             self.weights[op] = w
             self.scales[op] = scale_for(norm)
         for kind, _, op in self.stages:

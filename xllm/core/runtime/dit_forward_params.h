@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstring>
 #include <nlohmann/json.hpp>
 #include <optional>
 
@@ -145,6 +146,20 @@ struct DiTForwardOutput {
   std::vector<torch::Tensor> audio_tensors;
   // generated text (for text diffusion models like Cola-DLM)
   std::vector<std::string> text_output;
+  // A muxed clip uses one CPU uint8 [1, bytes] tensor per request.
+  bool encoded_video = false;
+
+  // Also used to recognize workers predating the explicit output flag.
+  bool has_mp4_payload() const {
+    if (tensors.size() != 1 || !audio_tensors.empty() || !text_output.empty()) {
+      return false;
+    }
+    const auto& bytes = tensors.front();
+    return bytes.defined() && bytes.is_cpu() &&
+           bytes.scalar_type() == torch::kUInt8 && bytes.dim() == 2 &&
+           bytes.size(0) == 1 && bytes.size(1) >= 12 && bytes.is_contiguous() &&
+           std::memcmp(bytes.data_ptr<uint8_t>() + 4, "ftyp", 4) == 0;
+  }
 };
 
 }  // namespace xllm

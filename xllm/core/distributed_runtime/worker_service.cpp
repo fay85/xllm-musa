@@ -204,9 +204,7 @@ void WorkerService::step(
     torch::Tensor& embeddings,
     std::vector<std::vector<torch::Tensor>>& mm_embeddings,
     std::vector<SpeculativeTokenStats>& speculative_token_stats,
-    std::vector<torch::Tensor>& dit_images,
-    std::vector<std::string>& dit_text_output,
-    std::vector<torch::Tensor>& dit_audio,
+    DiTForwardOutput& dit_output,
     torch::Tensor& expert_load_data,
     int64_t& prepared_token,
     torch::Tensor& src_seq_idxes,
@@ -278,18 +276,12 @@ void WorkerService::step(
             mm_embeddings.emplace_back(std::move(seq_out));
           }
 
-          dit_images.clear();
-          dit_images.reserve(dit_forward_output.tensors.size());
-          for (auto dit_image : dit_forward_output.tensors) {
-            dit_images.emplace_back(
-                safe_to(dit_image, torch::kCPU, /*non_blocking=*/true));
+          dit_output = dit_forward_output;
+          for (auto& tensor : dit_output.tensors) {
+            tensor = safe_to(tensor, torch::kCPU, /*non_blocking=*/true);
           }
-          dit_text_output = dit_forward_output.text_output;
-          dit_audio.clear();
-          dit_audio.reserve(dit_forward_output.audio_tensors.size());
-          for (auto audio : dit_forward_output.audio_tensors) {
-            dit_audio.emplace_back(
-                safe_to(audio, torch::kCPU, /*non_blocking=*/true));
+          for (auto& tensor : dit_output.audio_tensors) {
+            tensor = safe_to(tensor, torch::kCPU, /*non_blocking=*/true);
           }
 
           // [num_seq]
@@ -400,9 +392,7 @@ void WorkerService::create_polling_shm_thread(
           torch::Tensor embeddings;
           std::vector<std::vector<torch::Tensor>> mm_embeddings;
           std::vector<SpeculativeTokenStats> speculative_token_stats;
-          std::vector<torch::Tensor> dit_images;
-          std::vector<std::string> dit_text_output;
-          std::vector<torch::Tensor> dit_audio;
+          DiTForwardOutput dit_output;
           torch::Tensor expert_load_data;
           int64_t prepared_token = -1;
 
@@ -424,9 +414,7 @@ void WorkerService::create_polling_shm_thread(
                embeddings,
                mm_embeddings,
                speculative_token_stats,
-               dit_images,
-               dit_text_output,
-               dit_audio,
+               dit_output,
                expert_load_data,
                prepared_token,
                src_seq_idxes,
@@ -448,9 +436,7 @@ void WorkerService::create_polling_shm_thread(
                                                    embeddings,
                                                    mm_embeddings,
                                                    speculative_token_stats,
-                                                   dit_images,
-                                                   dit_text_output,
-                                                   dit_audio,
+                                                   dit_output,
                                                    expert_load_data,
                                                    prepared_token,
                                                    src_seq_idxes,
@@ -897,9 +883,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
         torch::Tensor embeddings;
         std::vector<std::vector<torch::Tensor>> mm_embeddings;
         std::vector<SpeculativeTokenStats> speculative_token_stats;
-        std::vector<torch::Tensor> dit_images;
-        std::vector<std::string> dit_text_output;
-        std::vector<torch::Tensor> dit_audio;
+        DiTForwardOutput dit_output;
         torch::Tensor expert_load_data;
         int64_t prepared_token = -1;
         // beam search kernel output
@@ -921,9 +905,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                embeddings,
                mm_embeddings,
                speculative_token_stats,
-               dit_images,
-               dit_text_output,
-               dit_audio,
+               dit_output,
                expert_load_data,
                prepared_token,
                src_seq_idxes,
@@ -956,9 +938,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                                 src_seq_idxes,
                                 out_tokens,
                                 out_logprobs,
-                                dit_images,
-                                dit_text_output,
-                                dit_audio,
+                                dit_output,
                                 json_object_errors,
                                 failed_request_ids,
                                 unsafe_request_ids,
@@ -1005,9 +985,6 @@ void WorkerService::GetLastStepResult(
       torch::Tensor out_tokens;
       torch::Tensor out_logprobs;
       std::vector<SpeculativeTokenStats> speculative_token_stats;
-      std::vector<torch::Tensor> dit_images;
-      std::vector<std::string> dit_text_output;
-      std::vector<torch::Tensor> dit_audio;
 
       auto retire_async_side_channels = [&]() {
         auto append_unique_ids = [](std::vector<std::string>& dst,
@@ -1105,9 +1082,7 @@ void WorkerService::GetLastStepResult(
                                   src_seq_idxes,
                                   out_tokens,
                                   out_logprobs,
-                                  dit_images,
-                                  dit_text_output,
-                                  dit_audio,
+                                  /*dit_output=*/{},
                                   forward_output.json_object_errors,
                                   forward_output.failed_request_ids,
                                   forward_output.unsafe_request_ids,
@@ -1131,18 +1106,6 @@ void WorkerService::GetLastStepResult(
           queried_token_logprobs = safe_to(sample_output.queried_token_logprobs,
                                            torch::kCPU,
                                            /*non_blocking=*/true);
-
-          dit_images.reserve(forward_output.dit_forward_output.tensors.size());
-          for (auto image : forward_output.dit_forward_output.tensors) {
-            dit_images.emplace_back(image);
-          }
-          dit_text_output =
-              forward_outputs.value().dit_forward_output.text_output;
-          dit_audio.reserve(
-              forward_output.dit_forward_output.audio_tensors.size());
-          for (auto audio : forward_output.dit_forward_output.audio_tensors) {
-            dit_audio.emplace_back(audio);
-          }
 
           // [num_seq]
           next_tokens = forward_output.next_tokens_host.defined()
@@ -1206,8 +1169,10 @@ void WorkerService::GetLastStepResult(
         speculative_token_stats =
             record_speculative_metrics_from_output(forward_output, next_tokens);
 
-        if (next_tokens.defined() || !dit_images.empty() ||
-            !dit_text_output.empty() || !dit_audio.empty() || enable_eplb ||
+        const auto& dit_output = forward_output.dit_forward_output;
+        if (next_tokens.defined() || !dit_output.tensors.empty() ||
+            !dit_output.text_output.empty() ||
+            !dit_output.audio_tensors.empty() || enable_eplb ||
             !forward_output.json_object_errors.empty() ||
             !forward_output.failed_request_ids.empty() ||
             !forward_output.unsafe_request_ids.empty() ||
@@ -1225,9 +1190,7 @@ void WorkerService::GetLastStepResult(
                                   src_seq_idxes,
                                   out_tokens,
                                   out_logprobs,
-                                  dit_images,
-                                  dit_text_output,
-                                  dit_audio,
+                                  dit_output,
                                   forward_output.json_object_errors,
                                   forward_output.failed_request_ids,
                                   forward_output.unsafe_request_ids,

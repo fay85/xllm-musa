@@ -24,12 +24,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#ifdef USE_NPU
-#ifdef XLLM_HAS_DVPP_MPI
-#include "core/framework/multimodal/dvpp/video_color_converter.h"
-#endif
-#include "core/framework/multimodal/ffmpeg/nv12_mp4_encoder.h"
-#endif
+#include "core/framework/multimodal/py_video_backend.h"
 #include "core/framework/tokenizer/tokenizer.h"
 #include "core/runtime/dit_forward_params.h"
 
@@ -115,22 +110,10 @@ void ensure_xllm_dit_runtime_module() {
       .def_property_readonly("latents", [](const DiTForwardInput& input) {
         return input.tensor_sources.get("latent");
       });
-#ifdef USE_NPU
-  using Release = py::call_guard<py::gil_scoped_release>;
-#ifdef XLLM_HAS_DVPP_MPI
-  py::class_<VideoFrameConverter>(module, "DvppVideoColorConverter")
-      .def(py::init(&VideoFrameConverter::create))
-      .def("convert", &VideoFrameConverter::convert, Release());
-#endif
-  py::class_<Nv12Mp4Encoder>(module, "Nv12Mp4Encoder")
-      .def(py::init<int32_t, int32_t, int32_t, int32_t>())
-      .def_static("convert_rgb", &Nv12Mp4Encoder::convert_rgb, Release())
-      .def("append", &Nv12Mp4Encoder::append, Release())
-      .def("write_audio", &Nv12Mp4Encoder::write_audio, Release())
-      .def("finish", &Nv12Mp4Encoder::finish, Release());
-#endif
+  bind_video_backend(module);
   py::class_<DiTForwardOutput>(module, "DiTForwardOutput")
       .def(py::init<>())
+      .def_readwrite("encoded_video", &DiTForwardOutput::encoded_video)
       .def_readwrite("tensors", &DiTForwardOutput::tensors)
       .def_readwrite("audio_tensors", &DiTForwardOutput::audio_tensors);
   // Reuse the already resolved tokenizer; no second tokenizer/config download.

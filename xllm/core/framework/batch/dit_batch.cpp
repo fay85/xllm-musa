@@ -170,7 +170,8 @@ void DiTBatch::process_forward_output(const DiTForwardOutput& output) {
     torch::Tensor audio_output = output.audio_tensors.empty()
                                      ? torch::Tensor()
                                      : output.audio_tensors[idx];
-    request->handle_forward_output(output.tensors[idx], audio_output);
+    request->handle_forward_output(
+        output.tensors[idx], audio_output, output.encoded_video);
   }
 }
 

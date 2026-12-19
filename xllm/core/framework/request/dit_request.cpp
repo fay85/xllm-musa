@@ -21,7 +21,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <cstdint>
-#include <cstring>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <utility>
@@ -131,7 +130,9 @@ void DiTRequest::update_connection_status() {
 }
 
 void DiTRequest::handle_forward_output(torch::Tensor output,
-                                       torch::Tensor audio_output) {
+                                       torch::Tensor audio_output,
+                                       bool encoded_video) {
+  output_.encoded_video = encoded_video;
   int32_t output_count = 1;
   switch (state_.request_kind()) {
     case DiTRequestKind::kImage:
@@ -184,18 +185,12 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
 
 void DiTRequest::generate_video_outputs(DiTRequestOutput& result) const {
   const auto& params = state_.generation_params();
-  // A pre-encoded MP4 arrives as one CPU uint8 [1, bytes] tensor.
-  // Raw video arrives as [B, T, C, H, W] with optional separate audio.
-  if (!output_.tensors.empty() && output_.tensors.front().dim() == 2) {
-    const auto& bytes = output_.tensors.front();
-    if (output_.tensors.size() != 1 || params.num_videos_per_prompt != 1 ||
-        !output_.audio_tensors.empty() || !bytes.is_cpu() ||
-        bytes.scalar_type() != torch::kUInt8 || bytes.size(0) != 1 ||
-        bytes.size(1) < 12 || !bytes.is_contiguous() ||
-        std::memcmp(bytes.data_ptr<uint8_t>() + 4, "ftyp", 4) != 0) {
+  if (output_.encoded_video) {
+    if (params.num_videos_per_prompt != 1 || !output_.has_mp4_payload()) {
       result.status = Status(StatusCode::UNKNOWN, "Invalid encoded video");
       return;
     }
+    const auto& bytes = output_.tensors.front();
     auto& clip = result.outputs.emplace_back();
     clip.index = 0;
     clip.seed = params.seed;
@@ -209,10 +204,12 @@ void DiTRequest::generate_video_outputs(DiTRequestOutput& result) const {
     return;
   }
 
-  CHECK_EQ(output_.tensors.size(), params.num_videos_per_prompt);
-  CHECK(output_.audio_tensors.empty() ||
-        output_.audio_tensors.size() == output_.tensors.size());
-
+  if (output_.tensors.size() != params.num_videos_per_prompt ||
+      (!output_.audio_tensors.empty() &&
+       output_.audio_tensors.size() != output_.tensors.size())) {
+    result.status = Status(StatusCode::UNKNOWN, "Invalid video batch");
+    return;
+  }
   auto& outputs = result.outputs;
   outputs.reserve(output_.tensors.size());
   for (size_t index = 0; index < output_.tensors.size(); ++index) {
@@ -221,7 +218,10 @@ void DiTRequest::generate_video_outputs(DiTRequestOutput& result) const {
       tensor = tensor.to(torch::kFloat32);
     }
     tensor = tensor.contiguous();
-    CHECK_EQ(tensor.dim(), 4);
+    if (tensor.dim() != 4) {
+      result.status = Status(StatusCode::UNKNOWN, "Invalid video frames");
+      return;
+    }
     DiTGenerationOutput output;
     output.index = index;
     output.seed = params.seed;

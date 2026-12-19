@@ -158,6 +158,8 @@ constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000017ULL;
 // v3: each sample carries an optional encoder result.
 // v4: each raw token also carries ordered query IDs and log probabilities.
 constexpr uint64_t kRawOutputFormatTag = 0x584C4C4F00000004ULL;
+// v5: an explicit video flag follows the DiT payload.
+constexpr uint64_t kTaggedDiTOutputFormat = 0x584C4C4F00000005ULL;
 
 struct RawOutputLayoutHeader final {
   uint64_t format_tag = kRawOutputFormatTag;
@@ -2452,7 +2454,8 @@ size_t calculate_json_object_errors_size(
   return size;
 }
 
-size_t calculate_raw_forward_output_size(const RawForwardOutput& output) {
+size_t calculate_raw_forward_output_size(const RawForwardOutput& output,
+                                         bool tagged_dit) {
   size_t size = 0;
 
   size += type_size<uint64_t>;
@@ -2474,6 +2477,9 @@ size_t calculate_raw_forward_output_size(const RawForwardOutput& output) {
   size += type_size<bool>;
   if (has_dit_forward_output) {
     size += get_dit_forward_output_size(output.dit_forward_output);
+    if (tagged_dit) {
+      size += type_size<bool>;
+    }
   }
 
   size += type_size<uint64_t>;  // mm_dict_vec count
@@ -2638,6 +2644,7 @@ void read_json_object_errors(const char*& buffer,
 }
 
 void deserialize_raw_forward_output(const char*& buffer,
+                                    bool tagged_dit,
                                     RawForwardOutput& output) {
   uint64_t outputs_count;
   read_data(buffer, outputs_count);
@@ -2660,7 +2667,13 @@ void deserialize_raw_forward_output(const char*& buffer,
   bool has_dit_forward_output = false;
   read_data(buffer, has_dit_forward_output);
   if (has_dit_forward_output) {
-    read_dit_forward_output(buffer, output.dit_forward_output);
+    auto& dit = output.dit_forward_output;
+    read_dit_forward_output(buffer, dit);
+    if (tagged_dit) {
+      read_data(buffer, dit.encoded_video);
+    } else {
+      dit.encoded_video = dit.has_mp4_payload();
+    }
   }
 
   uint64_t mm_dict_count = 0;
@@ -2672,6 +2685,7 @@ void deserialize_raw_forward_output(const char*& buffer,
 }
 
 void serialize_raw_forward_output(const RawForwardOutput& output,
+                                  bool tagged_dit,
                                   char*& buffer) {
   write_data(buffer, static_cast<uint64_t>(output.outputs.size()));
   for (const auto& sample : output.outputs) {
@@ -2694,6 +2708,9 @@ void serialize_raw_forward_output(const RawForwardOutput& output,
   write_data(buffer, has_dit_forward_output);
   if (has_dit_forward_output) {
     write_dit_forward_output(buffer, output.dit_forward_output);
+    if (tagged_dit) {
+      write_data(buffer, output.dit_forward_output.encoded_video);
+    }
   }
 
   write_data(buffer, static_cast<uint64_t>(output.mm_dict_vec.size()));
@@ -2957,9 +2974,7 @@ void convert_tensor_to_raw_output(
     const torch::Tensor& top_logprobs,
     const torch::Tensor& embeddings,
     const std::vector<std::vector<torch::Tensor>>& mm_embeddings,
-    const std::vector<torch::Tensor>& dit_images,
-    const std::vector<std::string>& dit_text_output,
-    const std::vector<torch::Tensor>& dit_audio,
+    const DiTForwardOutput& dit_output,
     const torch::Tensor& expert_load_data,
     int64_t prepared_token,
     const torch::Tensor& src_seq_idxes,
@@ -3019,9 +3034,7 @@ void convert_tensor_to_raw_output(
   }
 
   raw_output.outputs.reserve(num_seqs);
-  raw_output.dit_forward_output.tensors = dit_images;
-  raw_output.dit_forward_output.audio_tensors = dit_audio;
-  raw_output.dit_forward_output.text_output = dit_text_output;
+  raw_output.dit_forward_output = dit_output;
   for (int32_t output_idx = 0; output_idx < num_seqs; ++output_idx) {
     RawSampleOutput raw_sample_output;
 
@@ -3361,9 +3374,7 @@ bool ForwardSharedMemoryManager::raw_output_write(
     const torch::Tensor& embeddings,
     const std::vector<std::vector<torch::Tensor>>& mm_embeddings,
     const std::vector<SpeculativeTokenStats>& speculative_token_stats,
-    const std::vector<torch::Tensor>& dit_images,
-    const std::vector<std::string>& dit_text_output,
-    const std::vector<torch::Tensor>& dit_audio,
+    const DiTForwardOutput& dit_output,
     const torch::Tensor& expert_load_data,
     int64_t prepared_token,
     const torch::Tensor& src_seq_idxes,
@@ -3383,9 +3394,7 @@ bool ForwardSharedMemoryManager::raw_output_write(
                                top_logprobs,
                                embeddings,
                                mm_embeddings,
-                               dit_images,
-                               dit_text_output,
-                               dit_audio,
+                               dit_output,
                                expert_load_data,
                                prepared_token,
                                src_seq_idxes,
@@ -3410,7 +3419,12 @@ bool ForwardSharedMemoryManager::raw_output_write(
   output.failed_request_ids = failed_request_ids;
   output.unsafe_request_ids = unsafe_request_ids;
   output.mm_dict_vec = mm_dict_vec;
-  const uint64_t payload_size = calculate_raw_forward_output_size(output);
+  // Preserve v4 for ordinary tensors. A raw tensor that looks like an MP4
+  // needs an explicit false flag to override the legacy reader's inference.
+  const bool tagged_dit =
+      dit_output.encoded_video || dit_output.has_mp4_payload();
+  const uint64_t payload_size =
+      calculate_raw_forward_output_size(output, tagged_dit);
   const uint64_t total_size =
       sizeof(ControlMetadata) + sizeof(RawOutputLayoutHeader) + payload_size;
   if (unlikely(total_size > size())) {
@@ -3420,10 +3434,11 @@ bool ForwardSharedMemoryManager::raw_output_write(
   }
 
   char* data_ptr = static_cast<char*>(base_address()) + sizeof(ControlMetadata);
-  write_data(data_ptr, kRawOutputFormatTag);
+  write_data(data_ptr,
+             tagged_dit ? kTaggedDiTOutputFormat : kRawOutputFormatTag);
   write_data(data_ptr, payload_size);
   char* payload_begin = data_ptr;
-  serialize_raw_forward_output(output, data_ptr);
+  serialize_raw_forward_output(output, tagged_dit, data_ptr);
   CHECK_EQ(data_ptr, payload_begin + payload_size)
       << "packed raw forward output payload size mismatch";
   const uint64_t real_size =
@@ -3464,13 +3479,14 @@ bool ForwardSharedMemoryManager::raw_output_read(
   RawOutputLayoutHeader layout;
   read_data(cursor, layout.format_tag);
   read_data(cursor, layout.payload_bytes);
-  CHECK_EQ(layout.format_tag, kRawOutputFormatTag)
+  const bool tagged_dit = layout.format_tag == kTaggedDiTOutputFormat;
+  CHECK(tagged_dit || layout.format_tag == kRawOutputFormatTag)
       << "incompatible raw output format; engine and workers must run the same "
          "packed output schema";
   CHECK_LE(layout.payload_bytes, available - sizeof(RawOutputLayoutHeader))
       << "raw output payload overflow";
   const char* payload_begin = cursor;
-  deserialize_raw_forward_output(cursor, output);
+  deserialize_raw_forward_output(cursor, tagged_dit, output);
   CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), layout.payload_bytes)
       << "raw output payload size mismatch";
 

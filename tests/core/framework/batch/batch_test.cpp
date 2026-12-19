@@ -25,6 +25,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -2424,9 +2425,7 @@ TEST(BatchTest, ReorderedMtpAcceptedRowsCommitToOwningSequences) {
                           undefined,
                           undefined,
                           undefined,
-                          /*dit_images=*/{},
-                          /*dit_text_output=*/{},
-                          /*dit_audio=*/{},
+                          /*dit_output=*/{},
                           /*json_object_errors=*/{},
                           /*failed_request_ids=*/{},
                           /*unsafe_request_ids=*/{},
@@ -2803,9 +2802,7 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
                           undefined,
                           undefined,
                           undefined,
-                          /*dit_images=*/{},
-                          /*dit_text_output=*/{},
-                          /*dit_audio=*/{},
+                          /*dit_output=*/{},
                           errors,
                           /*failed_request_ids=*/{"request-a", "request-b"},
                           /*unsafe_request_ids=*/{"request-a"},
@@ -2839,6 +2836,66 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
   EXPECT_EQ(round_trip.failed_request_ids[1], "request-b");
   ASSERT_EQ(round_trip.unsafe_request_ids.size(), 1u);
   EXPECT_EQ(round_trip.unsafe_request_ids[0], "request-a");
+}
+
+TEST(BatchTest, DiTVideoFormatSurvivesWorkerTransport) {
+  // Raw output transport is host-only and needs no device stream.
+  auto& execution = ExecutionConfig::get_instance();
+  const bool contiguous_input = execution.use_contiguous_input_buffer();
+  absl::Cleanup restore = [&execution, contiguous_input] {
+    execution.use_contiguous_input_buffer(contiguous_input);
+  };
+  execution.use_contiguous_input_buffer(false);
+  const auto name = ForwardSharedMemoryManager::create_unique_name(
+      "dit_video", 0, ForwardType::RAW_OUTPUT, 0);
+  bool created = false;
+  ForwardSharedMemoryManager writer(
+      name, 1 << 20, created, ForwardType::RAW_OUTPUT);
+  bool reader_created = false;
+  ForwardSharedMemoryManager reader(
+      name, 1 << 20, reader_created, ForwardType::RAW_OUTPUT);
+  DiTForwardOutput dit;
+  dit.tensors = {torch::tensor({{0, 0, 0, 12, 102, 116, 121, 112, 0, 0, 0, 0}},
+                               torch::kUInt8)};
+  // Same bytes, different declared output. Only legacy messages infer MP4.
+  for (bool encoded : {true, false}) {
+    dit.encoded_video = encoded;
+    proto::ForwardOutput pb;
+    forward_output_to_proto(
+        {}, {}, {}, {}, {}, {}, {}, {}, -1, {}, {}, {}, dit, {}, {}, {}, &pb);
+    RawForwardOutput result;
+    proto_to_forward_output(pb, result);
+    EXPECT_EQ(result.dit_forward_output.encoded_video, encoded);
+    EXPECT_TRUE(result.dit_forward_output.has_mp4_payload());
+    pb.mutable_dit_forward_output()->clear_encoded_video();
+    proto_to_forward_output(pb, result);
+    EXPECT_TRUE(result.dit_forward_output.encoded_video);
+
+    ASSERT_TRUE(writer.raw_output_write(
+        {}, {}, {}, {}, {}, {}, {}, dit, {}, -1, {}, {}, {}, {}, {}, {}));
+    RawForwardOutput shared;
+    ASSERT_TRUE(reader.raw_output_read(shared, std::chrono::seconds(3)));
+    EXPECT_EQ(shared.dit_forward_output.encoded_video, encoded);
+    EXPECT_TRUE(shared.dit_forward_output.has_mp4_payload());
+  }
+
+  // Ordinary image tensors must remain readable by v4 readers.
+  dit.encoded_video = false;
+  dit.tensors = {torch::zeros({1, 3, 4, 4}, torch::kUInt8)};
+  ASSERT_TRUE(writer.raw_output_write(
+      {}, {}, {}, {}, {}, {}, {}, dit, {}, -1, {}, {}, {}, {}, {}, {}));
+  uint64_t tag;
+  std::memcpy(
+      &tag,
+      static_cast<const char*>(writer.base_address()) + sizeof(ControlMetadata),
+      sizeof(tag));
+  EXPECT_EQ(tag, 0x584C4C4F00000004ULL);
+  RawForwardOutput image;
+  ASSERT_TRUE(reader.raw_output_read(image, std::chrono::seconds(3)));
+  EXPECT_FALSE(image.dit_forward_output.encoded_video);
+  ASSERT_EQ(image.dit_forward_output.tensors.size(), 1u);
+  EXPECT_TRUE(torch::equal(image.dit_forward_output.tensors.front(),
+                           dit.tensors.front()));
 }
 
 TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
@@ -2904,9 +2961,7 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
                                            undefined,
                                            /*mm_embeddings=*/{},
                                            speculative_token_stats,
-                                           /*dit_images=*/{},
-                                           /*dit_text_output=*/{},
-                                           /*dit_audio=*/{},
+                                           /*dit_output=*/{},
                                            undefined,
                                            /*prepared_layer_id=*/-1,
                                            undefined,

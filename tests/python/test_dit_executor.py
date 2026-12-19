@@ -286,8 +286,11 @@ def test_xvae_whole_frames_remove_uneven_tile_padding(monkeypatch: pytest.Monkey
 
 
 def test_xvae_cfg2_uses_only_the_output_vae_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.models.dit.autoencoders import xvae_packed_kernels as kernels
     from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import AutoencoderKLXVAE
-    from xllm.python.models.dit.pipelines import joyo_v2_postprocess as a3
+    from xllm.python.models.dit.pipelines import joyo_v2_postprocess as postprocess
+    from xllm.python.models.dit.pipelines.joyo_v2_media import create_media_runtime
+    from xllm.python.platform import Platform
 
     with torch.device("meta"):
         vae = AutoencoderKLXVAE({}, "dit_vae", torch.bfloat16)
@@ -304,10 +307,12 @@ def test_xvae_cfg2_uses_only_the_output_vae_group(monkeypatch: pytest.MonkeyPatc
         transformer=SimpleNamespace(sp_size=16),
         _output_rank=False,
     )
-    monkeypatch.setitem(sys.modules, "xllm_dit_runtime", SimpleNamespace(DvppVideoColorConverter=object))
-    monkeypatch.setattr(a3.dist, "get_world_size", lambda: 32)
+    monkeypatch.setattr(Platform, "is_ascend_a3", lambda: True)
+    backend = SimpleNamespace(Encoder=SimpleNamespace(convert_rgb=object()), ColorConverter=object)
+    monkeypatch.setitem(sys.modules, "xllm_dit_runtime", SimpleNamespace(video_backend=backend))
+    monkeypatch.setattr(postprocess.dist, "get_world_size", lambda: 32)
     monkeypatch.setattr(collectives, "named_group_ranks", lambda *_: tuple(range(16, 32)))
-    assert not a3.VideoPostprocess(model, 217).active
+    assert not postprocess.VideoPostprocess(model, 217, backend).active
 
     model._output_rank = True
     vae._coords = lambda device: (0, 0, 4, 4)
@@ -316,24 +321,60 @@ def test_xvae_cfg2_uses_only_the_output_vae_group(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(collectives, "named_group_ranks", lambda *_: tuple(range(16)))
     monkeypatch.setattr(collectives, "named_group", lambda *_: group)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Stream=lambda **kwargs: None), raising=False)
-    monkeypatch.setitem(sys.modules, "xllm_xvae_a3", SimpleNamespace(supports_tile=lambda h, w: (h, w) == (17, 30)))
+    monkeypatch.setattr(kernels, "ops", SimpleNamespace(supports_tile=lambda h, w: (h, w) == (17, 30)))
     monkeypatch.setitem(
         sys.modules,
-        "xllm.python.models.dit.autoencoders.xvae_a3",
-        SimpleNamespace(TAIL=(1,), VideoDecoder=lambda vae, device, local: SimpleNamespace(local_group=local)),
+        "xllm.python.models.dit.autoencoders.xvae_packed",
+        SimpleNamespace(TAIL=(1,), PackedXVAEDecoder=lambda vae, device, local: SimpleNamespace(local_group=local)),
     )
-    monkeypatch.setattr(a3, "_Frames", lambda device, rank, chunks, pg: SimpleNamespace(frames=pg))
-    monkeypatch.setattr(a3, "_AudioDecoder", lambda vae, rank, pg: pg)
     monkeypatch.setattr(
-        a3.dist, "new_group", lambda ranks, *, use_local_synchronization: (ranks, use_local_synchronization)
+        postprocess, "_Frames", lambda device, rank, chunks, pg, convert_rgb: SimpleNamespace(frames=pg)
+    )
+    monkeypatch.setattr(postprocess, "_AudioDecoder", lambda vae, rank, pg: pg)
+    monkeypatch.setattr(
+        postprocess.dist, "new_group", lambda ranks, *, use_local_synchronization: (ranks, use_local_synchronization)
     )
     reductions = []
-    monkeypatch.setattr(a3.dist, "all_reduce", lambda ok, op, group: reductions.append(group))
-    encoder = a3.VideoPostprocess(model, 217)
+    monkeypatch.setattr(postprocess.dist, "all_reduce", lambda ok, op, group: reductions.append(group))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    params = SimpleNamespace(num_videos_per_prompt=1)
+    spec = dict(height=1088, width=1920, frames=241, fps=24, audio_length=217)
+    cpu = create_media_runtime({"media_backend": "device"}, model.device)
+    assert cpu.plan(model, params, **spec) is None
+    device = SimpleNamespace(type="npu")
+    host = create_media_runtime({"media_backend": "cpu"}, device)
+    assert host.dual_stream and host.plan(model, params, **spec) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(Platform, "is_ascend_a3", lambda: False)
+        assert create_media_runtime({"media_backend": "device"}, device).plan(model, params, **spec) is None
+    runtime = create_media_runtime({"media_backend": "device"}, device)
+    encoder = runtime.plan(model, params, **spec)
+    # A cached encoder must not capture subsequent multi-clip or short requests.
+    assert runtime.plan(model, params, **{**spec, "frames": 128}) is None
+    params.num_videos_per_prompt = 2
+    assert runtime.plan(model, params, **spec) is None
+    params.num_videos_per_prompt = 1
+    assert runtime.plan(model, params, **spec) is encoder
     assert encoder.active and encoder.packed and not encoder.multi_host
     assert encoder.buffer.frames is group and reductions == [group]
     assert encoder.video.local_group is None  # no multi-host stripe exchange
     assert encoder.audio == (tuple(range(16)), True)
+
+    # One missing encoder must disable both device routes for the whole group.
+    with monkeypatch.context() as patch:
+        patch.setattr(postprocess.dist, "all_reduce", lambda ok, op, group: ok.zero_())
+        assert not postprocess.VideoPostprocess(model, 217, backend).enabled
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "Encoder", None)
+        assert not postprocess.VideoPostprocess(model, 217, backend).enabled
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "ColorConverter", None)
+        assert postprocess.VideoPostprocess(model, 217, backend).streaming
+    with monkeypatch.context() as patch:
+        patch.setattr(kernels, "ops", None)
+        fallback = postprocess.VideoPostprocess(model, 217, backend)
+        assert fallback.streaming and not fallback.packed
 
     # Neither the streaming decoder nor the 4x4 color fallback may encode
     # mono as stereo or reinterpret a different decoder layout.
@@ -348,19 +389,19 @@ def test_xvae_cfg2_uses_only_the_output_vae_group(monkeypatch: pytest.MonkeyPatc
     ):
         with monkeypatch.context() as patch:
             patch.setattr(obj, attr, value)
-            encoder = a3.VideoPostprocess(model, 217)
+            encoder = postprocess.VideoPostprocess(model, 217, backend)
             assert encoder.active and not encoder.streaming and encoder.color is None
 
     vae._coords = lambda device: (0, 0, 2, 4)
     monkeypatch.setattr(collectives, "named_group_ranks", lambda *_: tuple(range(8)))
-    encoder = a3.VideoPostprocess(model, 217)
+    encoder = postprocess.VideoPostprocess(model, 217, backend)
     assert encoder.streaming and not encoder.packed and encoder.audio == (tuple(range(8)), True)
 
     # Use the shapes supported by the A3 operator for each spatial grid.
     from xllm.python.parallel.vae_parallel import vae_hw_grid
 
-    monkeypatch.setattr(sys.modules["xllm_xvae_a3"], "supports_tile", lambda h, w: 8 <= h <= 34 and w in (15, 30))
-    monkeypatch.setattr(a3.dist, "broadcast", lambda ok, src, group: None)
+    monkeypatch.setattr(kernels.ops, "supports_tile", lambda h, w: 8 <= h <= 34 and w in (15, 30))
+    monkeypatch.setattr(postprocess.dist, "broadcast", lambda ok, src, group: None)
     for size in (8, 16, 32, 48, 64):
         ranks = tuple(range(size))
         vae._coords = lambda device, n=size: (0, 0, *vae_hw_grid(n))
@@ -368,7 +409,7 @@ def test_xvae_cfg2_uses_only_the_output_vae_group(monkeypatch: pytest.MonkeyPatc
         monkeypatch.setattr(
             collectives, "world_topology", lambda n=size: [{"hostname": str(i // 16)} for i in range(n)]
         )
-        encoder = a3.VideoPostprocess(model, 217)
+        encoder = postprocess.VideoPostprocess(model, 217, backend)
         assert encoder.streaming and encoder.packed
         assert encoder.multi_host == (size > 16)
         assert encoder.audio == (ranks[:16], True)
@@ -437,8 +478,7 @@ def test_xvae_unloadable_encoder_uses_native_pool(tmp_path: Path, monkeypatch: p
     (tmp_path / "xllm_xvae_encoder.py").write_text('raise ImportError("undefined symbol")')
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(sys.modules, "xllm_xvae_encoder", raising=False)
-    monkeypatch.setitem(sys.modules, "xllm_dit_runtime", SimpleNamespace(Nv12Mp4Encoder=tuple))
-    assert postprocess._encoder_type.__wrapped__() is tuple
+    assert postprocess._encoder_type.__wrapped__(tuple) is tuple
 
 
 def test_xvae_failed_request_does_not_reuse_old_frames(monkeypatch: pytest.MonkeyPatch) -> None:

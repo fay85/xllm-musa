@@ -94,7 +94,13 @@ TEST(DiTRequestTest, PassesThroughMuxedMp4) {
   params.num_frames = 3;
   params.video_fps = 24.0;
   auto encoded = create_request(DiTRequestKind::kVideo, params);
-  encoded.handle_forward_output(bytes);
+  encoded.handle_forward_output(bytes, {}, /*encoded_video=*/true);
+  auto raw = create_request(DiTRequestKind::kVideo, params);
+  raw.handle_forward_output(bytes);
+  const auto rejected = raw.generate_output();
+  ASSERT_TRUE(rejected.status.has_value());
+  EXPECT_EQ(rejected.status->code(), StatusCode::UNKNOWN);
+  EXPECT_TRUE(rejected.outputs.empty());
   const auto result = encoded.generate_output();
   ASSERT_EQ(result.outputs.size(), 1u);
   ASSERT_EQ(result.outputs[0].video, mp4);
@@ -114,7 +120,8 @@ TEST(DiTRequestTest, PassesThroughMuxedMp4) {
   EXPECT_GE(samples.size(1), 4410);
 
   auto malformed = create_request(DiTRequestKind::kVideo, params);
-  malformed.handle_forward_output(torch::zeros_like(bytes));
+  malformed.handle_forward_output(
+      torch::zeros_like(bytes), {}, /*encoded_video=*/true);
   const auto invalid = malformed.generate_output();
   ASSERT_TRUE(invalid.status.has_value());
   EXPECT_EQ(invalid.status->code(), StatusCode::UNKNOWN);

@@ -45,7 +45,8 @@ class DiTRequest : public RequestBase {
   bool finished() const;
 
   void handle_forward_output(torch::Tensor output,
-                             torch::Tensor audio_output = torch::Tensor());
+                             torch::Tensor audio_output = torch::Tensor(),
+                             bool encoded_video = false);
 
   void handle_forward_text_output(const std::string& text);
 
