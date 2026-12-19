@@ -44,6 +44,7 @@ cc_library(
     $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.h>
     $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.h>
     musa/gdn_singlepass_runtime.h
+    musa_mtp_helpers.h
     py_executor_impl.h
     py_runtime_module.h
     py_multimodal_executor.h
@@ -90,6 +91,7 @@ cc_library(
     $<$<BOOL:${USE_CUDA}>:cuda_graph_executor_impl.cpp>
     $<$<BOOL:${USE_MUSA}>:musa_graph_executor_impl.cpp>
     musa/gdn_singlepass_runtime.cpp
+    musa_mtp_helpers.cpp
     py_executor_impl.cpp
     py_runtime_module.cpp
     py_multimodal_executor.cpp

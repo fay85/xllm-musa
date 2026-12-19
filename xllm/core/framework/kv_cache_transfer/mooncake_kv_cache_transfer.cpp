@@ -32,6 +32,7 @@ limitations under the License.
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/kv_cache_transfer/musa/musa_mooncake_staged_pull.h"
 #include "framework/kv_cache_transfer/push_route.h"
 #include "framework/parallel_state/linear_attention_parallel.h"
 #include "platform/platform.h"
@@ -242,6 +243,13 @@ void MooncakeKVCacheTransferBase::configure_cache_layout(
   context.coordinates.cp_size = parallel_args.cp_size();
   context.coordinates.kv_split_rank = parallel_args.kv_split_rank();
   context.coordinates.kv_split_size = parallel_args.kv_split_size_effective();
+  // Context parallelism leaves the full KV cache and recurrent state on the
+  // last CP rank, which alone serves transfer as a CP1 worker.
+  if (Platform::is_musa() && context.coordinates.cp_size > 1 &&
+      context.coordinates.kv_split_size == 1) {
+    context.coordinates.cp_rank = 0;
+    context.coordinates.cp_size = 1;
+  }
 
   context.tensor_layout = make_cache_tensor_layout_context(
       parallel_args, model_args, block_token_capacity, linear_policy);
@@ -954,6 +962,20 @@ bool MooncakeKVCacheTransferDefault::pull_kv_blocks(
                    success);
     }
   });
+  if (Platform::is_musa()) {
+    return musa::pull_kv_blocks_musa(
+        mooncake_te_.get(),
+        device_id_,
+        main_layout_.registered,
+        main_layout_.num_layers > 0,
+        spec_layout_.registered && spec_layout_.num_layers > 0,
+        src_cluster_id,
+        src_addr,
+        mappings,
+        &observation,
+        &success);
+  }
+
   std::vector<int64_t> layer_ids;
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   if (!append_buffer_mappings(

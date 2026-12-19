@@ -31,6 +31,7 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_context import scoped_pcp_sharded_input_embedding
 from xllm.python_v2.platforms.musa.registrations import DFLASH2_REGISTRATION, QWEN3_5_MTP_REGISTRATION
 from xllm.python_v2.platforms.musa.runners.musa_graph import decode_graph_capture_sizes
 from xllm.python_v2.utils.utils import merge_text_config
@@ -195,8 +196,11 @@ class MusaExecutor:
         is_dflash2 = str(config.get("model_type")) in DFLASH2_REGISTRATION.model_types
         if is_draft and not is_dflash2 and str(config.get("model_type")) not in QWEN3_5_MTP_REGISTRATION.model_types:
             raise NotImplementedError("python_v2 MUSA supports Qwen3.5 MTP and DFlash2 drafts only")
-        if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
-            raise NotImplementedError("python_v2 MUSA base supports TP with replicated KV caches only")
+        cp_size = int(config.get("cp_size", 1))
+        if cp_size not in (1, 2):
+            raise NotImplementedError("python_v2 MUSA supports cp_size 1 or 2 only")
+        if any(int(config.get(name, 1)) > 1 for name in ("kv_split_size", "layerwise_split_size")):
+            raise NotImplementedError("python_v2 MUSA base supports replicated KV caches only")
         default_width = model.draft_query_width if is_dflash2 else (1 if is_draft else speculative_tokens + 1)
         query_width = int(
             config.get(
@@ -223,6 +227,10 @@ class MusaExecutor:
             group = distributed.tp_group(str(config["device"]))
             if group.size() != tp_size or group.rank() != int(config.get("tp_rank", 0)):
                 raise ValueError("MUSA TP process group does not match the model configuration")
+        if cp_size > 1:
+            cp_group = distributed.cp_group(str(config["device"]))
+            if cp_group.size() != cp_size or cp_group.rank() != int(config.get("cp_rank", 0)):
+                raise ValueError("MUSA CP process group does not match the model configuration")
         self.model = model
         self._is_draft = is_draft
         if is_draft:
@@ -418,6 +426,12 @@ class MusaExecutor:
             else:
                 load_context.synchronize_event(request.draft_load_event_index)
             load_context = None
+        sharded_pcp_embedding = None
+        if input_embedding is not None and input_embedding.shape[0] != request.input_ids.numel():
+            pcp_cfg_op = getattr(torch.ops.xllm_ops, "musa_pcp_step_config", None)
+            if pcp_cfg_op is not None and bool(pcp_cfg_op()[1]):
+                sharded_pcp_embedding = input_embedding
+                input_embedding = None
         model_input = ModelInput(
             input_ids=request.input_ids,
             positions=request.positions,
@@ -436,6 +450,13 @@ class MusaExecutor:
         if self._graph_warmup_pending:
             self.executor.validate_graph_capture()
             self._graph_warmup_pending = False
+        if hasattr(self.model, "set_identity_select_rows"):
+            self.model.set_identity_select_rows(
+                batch.num_tokens if (model_input.metadata.is_spec_verify and not batch.is_dummy) else 0
+            )
+        if sharded_pcp_embedding is not None:
+            with scoped_pcp_sharded_input_embedding(sharded_pcp_embedding):
+                return self.executor.execute_model(model_input)
         return self.executor.execute_model(model_input)
 
 

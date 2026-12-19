@@ -29,6 +29,8 @@ limitations under the License.
 #include <tuple>
 
 #include "core/framework/parallel_state/musa_process_group.h"
+#include "core/kernels/musa/all_reduce_norm.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/util/env_var.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
 
@@ -227,6 +229,20 @@ std::optional<torch::Tensor> musa_allreduce_custom(
   return musa_process_group->allreduce_custom(input, output);
 }
 
+bool musa_tp2_ipc_argmax_reduce(ProcessGroup* process_group,
+                                const torch::Tensor& local_values,
+                                const torch::Tensor& local_indices,
+                                torch::Tensor& global_indices,
+                                int64_t id_offset) {
+  ProcessGroupImpl* musa_process_group =
+      dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (musa_process_group == nullptr) {
+    return false;
+  }
+  return musa_process_group->tp2_ipc_argmax_reduce(
+      local_values, local_indices, global_indices, id_offset);
+}
+
 std::optional<torch::Tensor> musa_allreduce_tp_custom(
     ProcessGroup* process_group,
     const torch::Tensor& input) {
@@ -406,6 +422,8 @@ MusaCustomAllReduce::~MusaCustomAllReduce() {
   // all peer IPC mappings.
   release_shared_buffers(meta_ptrs_, rank_);
   release_shared_buffers(buffer_ptrs_, rank_);
+  release_shared_buffers(bcast_signal_ptrs_, rank_);
+  release_shared_buffers(bcast_buf_ptrs_, rank_);
 }
 
 void MusaCustomAllReduce::init() {
@@ -441,6 +459,8 @@ void MusaCustomAllReduce::init() {
     enabled_ = false;
     release_shared_buffers(meta_ptrs_, rank_);
     release_shared_buffers(buffer_ptrs_, rank_);
+    release_shared_buffers(bcast_signal_ptrs_, rank_);
+    release_shared_buffers(bcast_buf_ptrs_, rank_);
     rank_data_ = torch::Tensor();
   };
   try {
@@ -452,6 +472,23 @@ void MusaCustomAllReduce::init() {
     custom_ar_handle_ = op_init_custom_ar(meta_ptrs_, rank_data_, rank_);
     op_set_algorithm(custom_ar_handle_, algorithm);
     op_register_buffer(custom_ar_handle_, buffer_ptrs_);
+    if (group_name_ == "tp_group" && world_size_ == 2) {
+      auto make_cpu_ptr_tensor = [&](const std::vector<int64_t>& ptrs) {
+        torch::Tensor t = torch::zeros(
+            {8},
+            torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+        int64_t* data = t.data_ptr<int64_t>();
+        for (size_t i = 0; i < ptrs.size() && i < 8; ++i) {
+          data[i] = ptrs[i];
+        }
+        return t;
+      };
+      bcast_signal_ptrs_ = create_shared_buffer(
+          xllm::kernel::musa::tp_norm_signal_size(), "tp_bcast_signal");
+      bcast_buf_ptrs_ = create_shared_buffer(4096, "tp_bcast_buf");
+      bcast_signal_ptrs_cpu_ = make_cpu_ptr_tensor(bcast_signal_ptrs_);
+      bcast_buf_ptrs_cpu_ = make_cpu_ptr_tensor(bcast_buf_ptrs_);
+    }
     enabled_ = true;
   } catch (const std::exception& e) {
     LOG(ERROR) << "Custom all-reduce init failed for group=" << group_name_
@@ -657,6 +694,45 @@ std::optional<torch::Tensor> MusaCustomAllReduce::allreduce_tp(
         << ", bytes=" << input.nbytes();
   }
   return output;
+}
+
+bool MusaCustomAllReduce::tp2_ipc_argmax_reduce(
+    const torch::Tensor& local_values,
+    const torch::Tensor& local_indices,
+    torch::Tensor& global_indices,
+    int64_t id_offset) {
+  if (!enable_tp_allreduce_ || !enabled_ || group_name_ != "tp_group" ||
+      world_size_ != 2 || bcast_buf_ptrs_.empty() ||
+      !bcast_buf_ptrs_cpu_.defined() || !bcast_signal_ptrs_cpu_.defined()) {
+    return false;
+  }
+  if (!local_values.defined() || !local_indices.defined() ||
+      local_values.dim() != 1 || local_indices.dim() != 1 ||
+      local_values.size(0) != local_indices.size(0) ||
+      local_values.size(0) <= 0 || local_values.size(0) > 256 ||
+      local_values.device() != device_ || local_indices.device() != device_ ||
+      local_values.scalar_type() != torch::kFloat ||
+      local_indices.scalar_type() != torch::kLong) {
+    return false;
+  }
+  if (xllm::kernel::musa::is_stream_capturing()) {
+    return false;
+  }
+  torch::Tensor vals =
+      local_values.is_contiguous() ? local_values : local_values.contiguous();
+  torch::Tensor ids = local_indices.is_contiguous()
+                          ? local_indices
+                          : local_indices.contiguous();
+  global_indices = torch::empty_like(ids);
+  xllm::kernel::musa::tp_ipc_argmax_reduce(bcast_buf_ptrs_cpu_,
+                                           bcast_signal_ptrs_cpu_,
+                                           vals,
+                                           ids,
+                                           global_indices,
+                                           id_offset,
+                                           rank_,
+                                           world_size_);
+  return true;
 }
 
 }  // namespace xllm

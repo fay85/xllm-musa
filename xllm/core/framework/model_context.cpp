@@ -146,6 +146,10 @@ void ModelContext::derive_optimization_config() {
     // Unify speculative sampling results across TP ranks to guard against
     // per-rank RNG divergence.
     optimization_config_.enable_spec_token_broadcast = true;
+  } else if (Platform::is_musa()) {
+    // Unify speculative sampling results across TP ranks to prevent
+    // accepted-token and draft-row-count divergence across TP ranks.
+    optimization_config_.enable_spec_token_broadcast = true;
   }
 }
 

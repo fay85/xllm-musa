@@ -19,16 +19,21 @@ limitations under the License.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <glog/logging.h>
+#include <musa_runtime_api.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "core/common/macros.h"
@@ -1332,6 +1337,8 @@ __global__ void gdn_gating_kernel(const input_t* __restrict__ a,
                                   output_t* __restrict__ beta_out,
                                   int64_t n_elem,
                                   int32_t num_heads,
+                                  int64_t a_row_stride,
+                                  int64_t b_row_stride,
                                   float sp_beta,
                                   float threshold) {
   const int64_t idx =
@@ -1339,13 +1346,16 @@ __global__ void gdn_gating_kernel(const input_t* __restrict__ a,
   if (idx >= n_elem) {
     return;
   }
-  const int32_t head_idx = static_cast<int32_t>(idx % num_heads);
+  const int64_t row_idx = idx / num_heads;
+  const int32_t head_idx = static_cast<int32_t>(idx - row_idx * num_heads);
 
-  const float pre = static_cast<float>(a[idx]) + dt_bias[head_idx];
+  const float a_val = static_cast<float>(a[row_idx * a_row_stride + head_idx]);
+  const float b_val = static_cast<float>(b[row_idx * b_row_stride + head_idx]);
+  const float pre = a_val + dt_bias[head_idx];
   const float bx = sp_beta * pre;
   const float sp = (bx > threshold) ? pre : (log1pf(expf(bx)) / sp_beta);
   const float g = -expf(A_log[head_idx]) * sp;
-  const float beta = 1.f / (1.f + expf(-static_cast<float>(b[idx])));
+  const float beta = 1.f / (1.f + expf(-b_val));
 
   g_out[idx] = static_cast<output_t>(g);
   beta_out[idx] = static_cast<output_t>(beta);
@@ -1360,6 +1370,8 @@ void launch(const torch::Tensor& a,
             torch::Tensor& beta,
             int64_t n_elem,
             int32_t num_heads,
+            int64_t a_row_stride,
+            int64_t b_row_stride,
             float sp_beta,
             float threshold,
             cudaStream_t stream) {
@@ -1375,6 +1387,8 @@ void launch(const torch::Tensor& a,
                                         beta.data_ptr<output_t>(),
                                         n_elem,
                                         num_heads,
+                                        a_row_stride,
+                                        b_row_stride,
                                         sp_beta,
                                         threshold);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1475,13 +1489,17 @@ std::pair<torch::Tensor, torch::Tensor> gdn_gating(const torch::Tensor& a,
                                                    double softplus_threshold) {
   const int64_t num_heads = a.size(-1);
   const int64_t n_elem = a.numel();
-  auto a_c = a.contiguous();
-  auto b_c = b.contiguous();
+  const bool strided_2d =
+      a.dim() == 2 && b.dim() == 2 && a.stride(1) == 1 && b.stride(1) == 1;
+  auto a_in = strided_2d ? a : a.contiguous();
+  auto b_in = strided_2d ? b : b.contiguous();
+  const int64_t a_row_stride = strided_2d ? a_in.stride(0) : num_heads;
+  const int64_t b_row_stride = strided_2d ? b_in.stride(0) : num_heads;
   auto a_log_f32 = a_log.to(torch::kFloat32).contiguous();
   auto dt_bias_f32 = dt_bias.to(torch::kFloat32).contiguous();
-  const auto output_options = a_c.options().dtype(torch::kFloat32);
-  auto g = torch::empty(a_c.sizes(), output_options);
-  auto beta = torch::empty(a_c.sizes(), output_options);
+  const auto output_options = a_in.options().dtype(torch::kFloat32);
+  auto g = torch::empty(a_in.sizes(), output_options);
+  auto beta = torch::empty(a_in.sizes(), output_options);
   if (n_elem == 0) {
     return {g, beta};
   }
@@ -1489,32 +1507,36 @@ std::pair<torch::Tensor, torch::Tensor> gdn_gating(const torch::Tensor& a,
   const at::cuda::OptionalCUDAGuard guard(device_of(a));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-  if (a_c.scalar_type() == torch::kFloat32) {
-    launch<float, float>(a_c,
-                         b_c,
+  if (a_in.scalar_type() == torch::kFloat32) {
+    launch<float, float>(a_in,
+                         b_in,
                          a_log_f32,
                          dt_bias_f32,
                          g,
                          beta,
                          n_elem,
                          static_cast<int32_t>(num_heads),
+                         a_row_stride,
+                         b_row_stride,
                          static_cast<float>(softplus_beta),
                          static_cast<float>(softplus_threshold),
                          stream);
-  } else if (a_c.scalar_type() == torch::kBFloat16) {
-    launch<at::BFloat16, float>(a_c,
-                                b_c,
+  } else if (a_in.scalar_type() == torch::kBFloat16) {
+    launch<at::BFloat16, float>(a_in,
+                                b_in,
                                 a_log_f32,
                                 dt_bias_f32,
                                 g,
                                 beta,
                                 n_elem,
                                 static_cast<int32_t>(num_heads),
+                                a_row_stride,
+                                b_row_stride,
                                 static_cast<float>(softplus_beta),
                                 static_cast<float>(softplus_threshold),
                                 stream);
   } else {
-    LOG(FATAL) << "gdn_gating: unsupported dtype " << a_c.scalar_type();
+    LOG(FATAL) << "gdn_gating: unsupported dtype " << a_in.scalar_type();
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {g, beta};
@@ -2579,6 +2601,130 @@ void launch(const torch::Tensor& mixed_qkv,
 
 }  // namespace
 
+std::string get_mate_gdn_mtp_uri(int64_t num_q_heads,
+                                 int64_t num_v_heads,
+                                 torch::ScalarType dtype,
+                                 int64_t seq_len) {
+  CHECK_GT(seq_len, 0);
+  CHECK(dtype == torch::kBFloat16 || dtype == torch::kFloat16);
+  const char* suffix = dtype == torch::kBFloat16 ? "bf16" : "f16";
+  std::ostringstream uri;
+  uri << "mate_gdn_mtp_hq" << num_q_heads << "_hv" << num_v_heads << "_"
+      << suffix;
+  if (seq_len != 2) uri << "_t" << seq_len;
+  return uri.str();
+}
+
+namespace {
+std::string get_mate_gdn_mtp_checkpoint_uri(int64_t num_q_heads,
+                                            int64_t num_v_heads,
+                                            torch::ScalarType dtype,
+                                            int64_t seq_len) {
+  CHECK_GT(seq_len, 0);
+  const char* suffix = dtype == torch::kBFloat16 ? "bf16" : "f16";
+  std::ostringstream uri;
+  uri << "mate_gdn_mtp_checkpoint_hq" << num_q_heads << "_hv" << num_v_heads
+      << "_" << suffix << "_t" << seq_len;
+  return uri.str();
+}
+
+// Optional "_b2" / "_b4" artifacts carry tile configs tuned for verify
+// batches of 2-3 and >= 4 sequences; the base artifact covers the rest.
+std::string select_mate_gdn_mtp_checkpoint_uri(int64_t num_q_heads,
+                                               int64_t num_v_heads,
+                                               torch::ScalarType dtype,
+                                               int64_t seq_len,
+                                               int64_t batch_size) {
+  const std::string base_uri =
+      get_mate_gdn_mtp_checkpoint_uri(num_q_heads, num_v_heads, dtype, seq_len);
+  if (batch_size < 2) {
+    return base_uri;
+  }
+  const std::string bucket_uri = base_uri + (batch_size >= 4 ? "_b4" : "_b2");
+  static thread_local std::unordered_map<std::string, bool> availability;
+  auto it = availability.find(bucket_uri);
+  if (it == availability.end()) {
+    it = availability.emplace(bucket_uri, mate_module_available(bucket_uri))
+             .first;
+  }
+  return it->second ? bucket_uri : base_uri;
+}
+}  // namespace
+
+bool mate_gdn_mtp_module_available(int64_t num_q_heads,
+                                   int64_t num_v_heads,
+                                   torch::ScalarType dtype,
+                                   int64_t seq_len) {
+  return mate_module_available(
+      get_mate_gdn_mtp_uri(num_q_heads, num_v_heads, dtype, seq_len));
+}
+
+bool mate_gdn_mtp_checkpoint_module_available(int64_t num_q_heads,
+                                              int64_t num_v_heads,
+                                              torch::ScalarType dtype,
+                                              int64_t seq_len) {
+  return mate_module_available(get_mate_gdn_mtp_checkpoint_uri(
+      num_q_heads, num_v_heads, dtype, seq_len));
+}
+
+torch::Tensor mate_gated_delta_rule_mtp(
+    musa::MateGatedDeltaRuleMtpParams& params) {
+  const bool write_checkpoints = params.checkpoint_state_indices.defined();
+  auto q = write_checkpoints ? params.q : params.q.contiguous();
+  auto k = write_checkpoints ? params.k : params.k.contiguous();
+  auto v = write_checkpoints ? params.v : params.v.contiguous();
+  CHECK(q.dim() == 4 && k.sizes() == q.sizes());
+  CHECK(v.dim() == 4 && q.size(0) == v.size(0) && q.size(1) == v.size(1));
+  CHECK_EQ(q.size(2), params.num_k_heads);
+  CHECK_EQ(v.size(2), params.num_v_heads);
+  CHECK_EQ(q.size(3), params.head_k_dim);
+  CHECK_EQ(v.size(3), params.head_v_dim);
+  auto a =
+      write_checkpoints ? params.a : params.a.to(q.scalar_type()).contiguous();
+  auto b =
+      write_checkpoints ? params.b : params.b.to(q.scalar_type()).contiguous();
+  auto A_log = write_checkpoints
+                   ? params.A_log
+                   : params.A_log.to(torch::kFloat32).contiguous();
+  auto dt_bias = write_checkpoints
+                     ? params.dt_bias
+                     : params.dt_bias.to(torch::kFloat32).contiguous();
+  auto state = write_checkpoints
+                   ? params.state
+                   : params.state.to(torch::kFloat32).contiguous();
+  auto state_indices =
+      write_checkpoints ? params.state_indices
+                        : params.state_indices.to(torch::kInt32).contiguous();
+  torch::Tensor intermediate = params.intermediate;
+  torch::Tensor checkpoint_indices = params.checkpoint_state_indices;
+  CHECK(params.output.defined());
+  const std::string uri =
+      write_checkpoints ? select_mate_gdn_mtp_checkpoint_uri(params.num_k_heads,
+                                                             params.num_v_heads,
+                                                             q.scalar_type(),
+                                                             q.size(1),
+                                                             q.size(0))
+                        : get_mate_gdn_mtp_uri(params.num_k_heads,
+                                               params.num_v_heads,
+                                               q.scalar_type(),
+                                               q.size(1));
+  auto run = get_function(uri, "main");
+  TvmffiStreamGuard stream_guard(q.device());
+  run(to_ffi_tensor(q),
+      to_ffi_tensor(k),
+      to_ffi_tensor(v),
+      to_ffi_tensor(A_log),
+      to_ffi_tensor(a),
+      to_ffi_tensor(dt_bias),
+      to_ffi_tensor(b),
+      static_cast<float>(params.scale),
+      to_ffi_tensor(state),
+      to_ffi_tensor(state_indices),
+      to_ffi_tensor(write_checkpoints ? checkpoint_indices : intermediate),
+      to_ffi_tensor(params.output));
+  return params.output;
+}
+
 torch::Tensor fused_gated_delta_rule_decode(
     musa::MateGatedDeltaRuleDecodeParams& params) {
   CHECK(params.use_qk_l2norm)
@@ -3363,6 +3509,537 @@ torch::Tensor gated_delta_rule_spec_verify(
           /*softplus_threshold=*/20.0f);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output;
+}
+
+namespace {
+
+struct LinearStateCopyRing {
+  static constexpr size_t kNumSlots = 16;
+  struct Slot {
+    void* host_ptrs = nullptr;
+    void* dev_ptrs = nullptr;
+    size_t cap_bytes = 0;
+    musaEvent_t event = nullptr;
+    bool event_created = false;
+    bool event_recorded = false;
+  };
+  std::mutex mutex;
+  std::array<Slot, kNumSlots> slots;
+  size_t next_slot = 0;
+};
+
+LinearStateCopyRing& linear_state_copy_ring(c10::DeviceIndex device_idx) {
+  static std::mutex map_mutex;
+  static std::unordered_map<int, std::unique_ptr<LinearStateCopyRing>> rings;
+  std::lock_guard<std::mutex> lock(map_mutex);
+  auto& entry = rings[static_cast<int>(device_idx)];
+  if (!entry) {
+    entry = std::make_unique<LinearStateCopyRing>();
+  }
+  return *entry;
+}
+
+template <typename T>
+__global__ void batch_copy_linear_state_slots_kernel(
+    const void* const* __restrict__ ptr_pairs,
+    size_t count_per_pair,
+    int32_t pair_offset,
+    int32_t chunk_pairs) {
+  const int32_t local_pair = static_cast<int32_t>(blockIdx.y);
+  if (local_pair >= chunk_pairs) {
+    return;
+  }
+  const int32_t pair_idx = pair_offset + local_pair;
+  const T* __restrict__ src = static_cast<const T*>(ptr_pairs[2 * pair_idx]);
+  T* __restrict__ dst =
+      static_cast<T*>(const_cast<void*>(ptr_pairs[2 * pair_idx + 1]));
+  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = tid; idx < count_per_pair; idx += stride) {
+    dst[idx] = src[idx];
+  }
+}
+
+template <typename T>
+void launch_batch_copy_linear_state_slots_kernel(const void* const* dev_pairs,
+                                                 size_t count_per_pair,
+                                                 size_t num_pairs,
+                                                 cudaStream_t stream) {
+  constexpr size_t kThreads = 256;
+  constexpr size_t kMaxChunkPairs = 32768;
+  const size_t blocks_per_pair = std::min<size_t>(
+      32, std::max<size_t>(1, (count_per_pair + kThreads - 1) / kThreads));
+  for (size_t offset = 0; offset < num_pairs; offset += kMaxChunkPairs) {
+    const size_t chunk = std::min(kMaxChunkPairs, num_pairs - offset);
+    const dim3 block(static_cast<unsigned int>(kThreads));
+    const dim3 grid(static_cast<unsigned int>(blocks_per_pair),
+                    static_cast<unsigned int>(chunk));
+    batch_copy_linear_state_slots_kernel<T>
+        <<<grid, block, 0, stream>>>(dev_pairs,
+                                     count_per_pair,
+                                     static_cast<int32_t>(offset),
+                                     static_cast<int32_t>(chunk));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
+}  // namespace
+
+void batch_copy_linear_state_slots(const torch::Tensor& anchor,
+                                   const std::vector<const void*>& src_ptrs,
+                                   const std::vector<void*>& dst_ptrs,
+                                   size_t copy_bytes) {
+  TORCH_CHECK(src_ptrs.size() == dst_ptrs.size(),
+              "src_ptrs and dst_ptrs must have matching sizes");
+  if (src_ptrs.empty() || copy_bytes == 0) {
+    return;
+  }
+  const at::cuda::OptionalCUDAGuard guard(device_of(anchor));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const musaStream_t musa_stream = static_cast<musaStream_t>(stream);
+  const size_t num_pairs = src_ptrs.size();
+  const size_t table_bytes = num_pairs * 2 * sizeof(void*);
+
+  LinearStateCopyRing& ring = linear_state_copy_ring(anchor.device().index());
+  void* dev_pairs_raw = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(ring.mutex);
+    LinearStateCopyRing::Slot& slot = ring.slots[ring.next_slot];
+    ring.next_slot = (ring.next_slot + 1) % LinearStateCopyRing::kNumSlots;
+    if (!slot.event_created) {
+      TORCH_CHECK(
+          musaEventCreateWithFlags(&slot.event, musaEventDisableTiming) ==
+              musaSuccess,
+          "Failed to create MUSA event for batch_copy_linear_state_slots");
+      slot.event_created = true;
+    }
+    if (slot.event_recorded) {
+      const musaError_t q = musaEventQuery(slot.event);
+      if (q == musaErrorNotReady) {
+        TORCH_CHECK(musaEventSynchronize(slot.event) == musaSuccess,
+                    "Failed to wait for recycled linear-state copy slot");
+      } else {
+        TORCH_CHECK(q == musaSuccess,
+                    "Failed to query linear-state copy slot event");
+      }
+      slot.event_recorded = false;
+    }
+    if (slot.cap_bytes < table_bytes) {
+      if (slot.host_ptrs != nullptr) {
+        TORCH_CHECK(musaFreeHost(slot.host_ptrs) == musaSuccess,
+                    "Failed to free old host linear-state pointer buffer");
+        slot.host_ptrs = nullptr;
+      }
+      if (slot.dev_ptrs != nullptr) {
+        TORCH_CHECK(musaFree(slot.dev_ptrs) == musaSuccess,
+                    "Failed to free old device linear-state pointer buffer");
+        slot.dev_ptrs = nullptr;
+      }
+      const size_t alloc_bytes = std::max(table_bytes, size_t{64 * 1024});
+      TORCH_CHECK(
+          musaHostAlloc(&slot.host_ptrs, alloc_bytes, musaHostAllocDefault) ==
+              musaSuccess,
+          "Failed to allocate pinned host buffer for linear-state copy");
+      TORCH_CHECK(musaMalloc(&slot.dev_ptrs, alloc_bytes) == musaSuccess,
+                  "Failed to allocate device buffer for linear-state copy");
+      slot.cap_bytes = alloc_bytes;
+    }
+
+    auto* host_table = static_cast<const void**>(slot.host_ptrs);
+    for (size_t i = 0; i < num_pairs; ++i) {
+      host_table[2 * i] = src_ptrs[i];
+      host_table[2 * i + 1] = dst_ptrs[i];
+    }
+    TORCH_CHECK(musaMemcpyAsync(slot.dev_ptrs,
+                                slot.host_ptrs,
+                                table_bytes,
+                                musaMemcpyHostToDevice,
+                                musa_stream) == musaSuccess,
+                "Failed async H2D copy of linear-state pointer table");
+    dev_pairs_raw = slot.dev_ptrs;
+
+    uintptr_t align_mask = static_cast<uintptr_t>(copy_bytes);
+    for (size_t i = 0; i < num_pairs; ++i) {
+      align_mask |= reinterpret_cast<uintptr_t>(src_ptrs[i]);
+      align_mask |= reinterpret_cast<uintptr_t>(dst_ptrs[i]);
+    }
+    const auto* dev_pairs = static_cast<const void* const*>(dev_pairs_raw);
+    if ((align_mask & 15) == 0) {
+      launch_batch_copy_linear_state_slots_kernel<uint4>(
+          dev_pairs, copy_bytes / sizeof(uint4), num_pairs, stream);
+    } else if ((align_mask & 3) == 0) {
+      launch_batch_copy_linear_state_slots_kernel<uint32_t>(
+          dev_pairs, copy_bytes / sizeof(uint32_t), num_pairs, stream);
+    } else {
+      launch_batch_copy_linear_state_slots_kernel<uint8_t>(
+          dev_pairs, copy_bytes, num_pairs, stream);
+    }
+    TORCH_CHECK(musaEventRecord(slot.event, musa_stream) == musaSuccess,
+                "Failed to record linear-state copy slot event");
+    slot.event_recorded = true;
+  }
+}
+
+namespace {
+
+__device__ __forceinline__ int32_t read_gdn_meta_int(const void* ptr,
+                                                     bool is_i64,
+                                                     int64_t idx) {
+  return is_i64 ? static_cast<int32_t>(static_cast<const int64_t*>(ptr)[idx])
+                : static_cast<const int32_t*>(ptr)[idx];
+}
+
+__global__ void update_gdn_verify_metadata_kernel(
+    const void* __restrict__ read_src,
+    const void* __restrict__ write_src,
+    const void* __restrict__ accepted_src,
+    bool read_is_i64,
+    bool write_is_i64,
+    bool accepted_is_i64,
+    int32_t* __restrict__ read_dst,
+    int32_t* __restrict__ write_dst,
+    bool* __restrict__ has_initial_dst,
+    int32_t* __restrict__ ckpt_read_dst,
+    int32_t* __restrict__ ckpt_write_dst,
+    int64_t* __restrict__ conv_idx_dst,
+    int32_t* __restrict__ conv_idx_i32_dst,
+    int64_t* __restrict__ conv_acc_dst,
+    int32_t width,
+    int32_t requests,
+    int32_t capacity,
+    bool shared_rw) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= capacity) {
+    return;
+  }
+  const int32_t base = i * width;
+  if (i < requests) {
+    const int32_t w = read_gdn_meta_int(write_src, write_is_i64, i);
+    const int32_t r =
+        shared_rw ? w : read_gdn_meta_int(read_src, read_is_i64, i);
+    const int32_t acc = read_gdn_meta_int(accepted_src, accepted_is_i64, i);
+    write_dst[i] = w;
+    if (!shared_rw) {
+      read_dst[i] = r;
+    }
+    const bool init = r > 0;
+    const bool active = w > 0;
+    has_initial_dst[i] = init;
+    ckpt_read_dst[i] = active ? (init ? (r * width + acc - 1) : 0) : -1;
+    for (int32_t j = 0; j < width; ++j) {
+      ckpt_write_dst[base + j] = active ? (w * width + j) : -1;
+    }
+    const int32_t ci = active ? w : -1;
+    conv_idx_dst[i] = static_cast<int64_t>(ci);
+    if (conv_idx_i32_dst != nullptr) {
+      conv_idx_i32_dst[i] = ci;
+    }
+    conv_acc_dst[i] = static_cast<int64_t>(acc);
+  } else {
+    write_dst[i] = 0;
+    if (!shared_rw) {
+      read_dst[i] = 0;
+    }
+    has_initial_dst[i] = false;
+    ckpt_read_dst[i] = -1;
+    for (int32_t j = 0; j < width; ++j) {
+      ckpt_write_dst[base + j] = -1;
+    }
+    conv_idx_dst[i] = -1;
+    if (conv_idx_i32_dst != nullptr) {
+      conv_idx_i32_dst[i] = -1;
+    }
+    conv_acc_dst[i] = 1;
+  }
+}
+
+}  // namespace
+
+void update_gdn_verify_metadata(
+    const torch::Tensor& read_src,
+    const torch::Tensor& write_src,
+    const torch::Tensor& accepted_src,
+    torch::Tensor& read_dst,
+    torch::Tensor& write_dst,
+    torch::Tensor& has_initial_dst,
+    torch::Tensor& ckpt_read_dst,
+    torch::Tensor& ckpt_write_dst,
+    torch::Tensor& conv_idx_dst,
+    const std::optional<torch::Tensor>& conv_idx_i32_dst,
+    torch::Tensor& conv_acc_dst,
+    int64_t width,
+    int64_t requests,
+    int64_t capacity,
+    bool shared_rw) {
+  TORCH_CHECK(width > 0 && requests > 0 && requests <= capacity);
+  const auto check_src_int = [&](const torch::Tensor& t, const char* name) {
+    TORCH_CHECK(t.device() == write_dst.device() && t.is_contiguous() &&
+                    t.dim() == 1 && t.size(0) == requests &&
+                    (t.scalar_type() == torch::kInt32 ||
+                     t.scalar_type() == torch::kInt64),
+                "Invalid GDN verify metadata source tensor: ",
+                name);
+  };
+  check_src_int(read_src, "read_src");
+  check_src_int(write_src, "write_src");
+  check_src_int(accepted_src, "accepted_src");
+  TORCH_CHECK(write_dst.is_contiguous() && write_dst.size(0) == capacity &&
+              write_dst.scalar_type() == torch::kInt32);
+  TORCH_CHECK(read_dst.is_contiguous() && read_dst.size(0) == capacity &&
+              read_dst.scalar_type() == torch::kInt32);
+  TORCH_CHECK(has_initial_dst.is_contiguous() &&
+              has_initial_dst.size(0) == capacity &&
+              has_initial_dst.scalar_type() == torch::kBool);
+  TORCH_CHECK(ckpt_read_dst.is_contiguous() &&
+              ckpt_read_dst.size(0) == capacity &&
+              ckpt_read_dst.scalar_type() == torch::kInt32);
+  TORCH_CHECK(ckpt_write_dst.is_contiguous() && ckpt_write_dst.dim() == 2 &&
+              ckpt_write_dst.size(0) == capacity &&
+              ckpt_write_dst.size(1) == width &&
+              ckpt_write_dst.scalar_type() == torch::kInt32);
+  TORCH_CHECK(conv_idx_dst.is_contiguous() &&
+              conv_idx_dst.size(0) == capacity &&
+              conv_idx_dst.scalar_type() == torch::kInt64);
+  TORCH_CHECK(conv_acc_dst.is_contiguous() &&
+              conv_acc_dst.size(0) == capacity &&
+              conv_acc_dst.scalar_type() == torch::kInt64);
+  int32_t* conv_idx_i32_ptr = nullptr;
+  if (conv_idx_i32_dst.has_value() && conv_idx_i32_dst->defined()) {
+    TORCH_CHECK(conv_idx_i32_dst->device() == write_dst.device() &&
+                conv_idx_i32_dst->is_contiguous() &&
+                conv_idx_i32_dst->size(0) == capacity &&
+                conv_idx_i32_dst->scalar_type() == torch::kInt32);
+    conv_idx_i32_ptr = conv_idx_i32_dst->data_ptr<int32_t>();
+  }
+
+  const c10::cuda::CUDAGuard guard(write_dst.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  constexpr int32_t kThreads = 128;
+  const int32_t blocks =
+      static_cast<int32_t>((capacity + kThreads - 1) / kThreads);
+  update_gdn_verify_metadata_kernel<<<blocks, kThreads, 0, stream>>>(
+      read_src.data_ptr(),
+      write_src.data_ptr(),
+      accepted_src.data_ptr(),
+      read_src.scalar_type() == torch::kInt64,
+      write_src.scalar_type() == torch::kInt64,
+      accepted_src.scalar_type() == torch::kInt64,
+      read_dst.data_ptr<int32_t>(),
+      write_dst.data_ptr<int32_t>(),
+      has_initial_dst.data_ptr<bool>(),
+      ckpt_read_dst.data_ptr<int32_t>(),
+      ckpt_write_dst.data_ptr<int32_t>(),
+      conv_idx_dst.data_ptr<int64_t>(),
+      conv_idx_i32_ptr,
+      conv_acc_dst.data_ptr<int64_t>(),
+      static_cast<int32_t>(width),
+      static_cast<int32_t>(requests),
+      static_cast<int32_t>(capacity),
+      shared_rw);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename IndexType>
+__global__ void build_mtp_draft_step_lengths_kernel(
+    const int32_t* __restrict__ kv_seq_lens,
+    int64_t kv_len,
+    const IndexType* __restrict__ selected_rows,
+    int64_t num_selected,
+    int32_t* __restrict__ out_step1,
+    int32_t* __restrict__ out_step2,
+    int64_t capacity) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= capacity) {
+    return;
+  }
+  int32_t step1 = 1;
+  int32_t step2 = 1;
+  if (idx < num_selected) {
+    const int64_t row = static_cast<int64_t>(selected_rows[idx]);
+    if (row >= 0 && row < kv_len) {
+      const int32_t base = kv_seq_lens[row];
+      step1 = base + 1;
+      step2 = base + 2;
+    }
+  }
+  out_step1[idx] = step1;
+  out_step2[idx] = step2;
+}
+
+void build_mtp_draft_step_lengths(const torch::Tensor& kv_seq_lens,
+                                  const torch::Tensor& selected_rows,
+                                  torch::Tensor& out_step1,
+                                  torch::Tensor& out_step2) {
+  TORCH_CHECK(kv_seq_lens.dim() == 1 && kv_seq_lens.is_contiguous() &&
+                  kv_seq_lens.scalar_type() == torch::kInt32,
+              "kv_seq_lens must be contiguous 1D int32");
+  TORCH_CHECK(selected_rows.dim() == 1 && selected_rows.is_contiguous() &&
+                  (selected_rows.scalar_type() == torch::kInt32 ||
+                   selected_rows.scalar_type() == torch::kInt64),
+              "selected_rows must be contiguous 1D int32/int64");
+  TORCH_CHECK(out_step1.dim() == 1 && out_step1.is_contiguous() &&
+                  out_step1.scalar_type() == torch::kInt32 &&
+                  out_step2.dim() == 1 && out_step2.is_contiguous() &&
+                  out_step2.scalar_type() == torch::kInt32 &&
+                  out_step1.numel() == out_step2.numel(),
+              "out_step1/out_step2 must be contiguous 1D int32 of same size");
+  const int64_t capacity = out_step1.numel();
+  if (capacity == 0) {
+    return;
+  }
+  const c10::cuda::CUDAGuard device_guard(kv_seq_lens.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  constexpr int32_t kThreads = 128;
+  const int32_t blocks =
+      static_cast<int32_t>((capacity + kThreads - 1) / kThreads);
+  if (selected_rows.scalar_type() == torch::kInt64) {
+    build_mtp_draft_step_lengths_kernel<int64_t>
+        <<<blocks, kThreads, 0, stream>>>(kv_seq_lens.data_ptr<int32_t>(),
+                                          kv_seq_lens.numel(),
+                                          selected_rows.data_ptr<int64_t>(),
+                                          selected_rows.numel(),
+                                          out_step1.data_ptr<int32_t>(),
+                                          out_step2.data_ptr<int32_t>(),
+                                          capacity);
+  } else {
+    build_mtp_draft_step_lengths_kernel<int32_t>
+        <<<blocks, kThreads, 0, stream>>>(kv_seq_lens.data_ptr<int32_t>(),
+                                          kv_seq_lens.numel(),
+                                          selected_rows.data_ptr<int32_t>(),
+                                          selected_rows.numel(),
+                                          out_step1.data_ptr<int32_t>(),
+                                          out_step2.data_ptr<int32_t>(),
+                                          capacity);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename IndexType>
+__global__ void build_mtp_draft_step_metadata_kernel(
+    const int32_t* __restrict__ kv_seq_lens,
+    int64_t kv_len,
+    const int32_t* __restrict__ block_table,
+    int64_t max_blocks,
+    const IndexType* __restrict__ selected_rows,
+    int64_t num_selected,
+    int64_t page_size,
+    int32_t* __restrict__ out_step1_lens,
+    int32_t* __restrict__ out_step2_lens,
+    int32_t* __restrict__ out_step1_slots,
+    int32_t* __restrict__ out_step2_slots,
+    int64_t capacity) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= capacity) {
+    return;
+  }
+  int32_t step1 = 1;
+  int32_t step2 = 1;
+  int32_t slot1 = -1;
+  int32_t slot2 = -1;
+  if (idx < num_selected) {
+    const int64_t row = static_cast<int64_t>(selected_rows[idx]);
+    if (row >= 0 && row < kv_len) {
+      const int32_t base = kv_seq_lens[row];
+      step1 = base + 1;
+      step2 = base + 2;
+      const int64_t pos1 = static_cast<int64_t>(base);
+      const int64_t pos2 = static_cast<int64_t>(base) + 1;
+      const int64_t bidx1 = pos1 / page_size;
+      const int64_t bidx2 = pos2 / page_size;
+      const int32_t* row_blocks = block_table + row * max_blocks;
+      if (pos1 >= 0 && bidx1 >= 0 && bidx1 < max_blocks) {
+        slot1 = static_cast<int32_t>(static_cast<int64_t>(row_blocks[bidx1]) *
+                                         page_size +
+                                     (pos1 % page_size));
+      }
+      if (pos2 >= 0 && bidx2 >= 0 && bidx2 < max_blocks) {
+        slot2 = static_cast<int32_t>(static_cast<int64_t>(row_blocks[bidx2]) *
+                                         page_size +
+                                     (pos2 % page_size));
+      }
+    }
+  }
+  out_step1_lens[idx] = step1;
+  out_step2_lens[idx] = step2;
+  out_step1_slots[idx] = slot1;
+  out_step2_slots[idx] = slot2;
+}
+
+void build_mtp_draft_step_metadata(const torch::Tensor& kv_seq_lens,
+                                   const torch::Tensor& block_table,
+                                   const torch::Tensor& selected_rows,
+                                   int64_t page_size,
+                                   torch::Tensor& out_step1_lens,
+                                   torch::Tensor& out_step2_lens,
+                                   torch::Tensor& out_step1_slots,
+                                   torch::Tensor& out_step2_slots) {
+  TORCH_CHECK(kv_seq_lens.dim() == 1 && kv_seq_lens.is_contiguous() &&
+                  kv_seq_lens.scalar_type() == torch::kInt32,
+              "kv_seq_lens must be contiguous 1D int32");
+  TORCH_CHECK(block_table.dim() == 2 && block_table.is_contiguous() &&
+                  block_table.scalar_type() == torch::kInt32 &&
+                  block_table.size(0) == kv_seq_lens.numel() &&
+                  block_table.size(1) > 0,
+              "block_table must be contiguous 2D int32 matching kv_seq_lens");
+  TORCH_CHECK(selected_rows.dim() == 1 && selected_rows.is_contiguous() &&
+                  (selected_rows.scalar_type() == torch::kInt32 ||
+                   selected_rows.scalar_type() == torch::kInt64),
+              "selected_rows must be contiguous 1D int32/int64");
+  TORCH_CHECK(page_size > 0, "page_size must be positive");
+  TORCH_CHECK(
+      out_step1_lens.dim() == 1 && out_step1_lens.is_contiguous() &&
+          out_step1_lens.scalar_type() == torch::kInt32 &&
+          out_step2_lens.dim() == 1 && out_step2_lens.is_contiguous() &&
+          out_step2_lens.scalar_type() == torch::kInt32 &&
+          out_step1_slots.dim() == 1 && out_step1_slots.is_contiguous() &&
+          out_step1_slots.scalar_type() == torch::kInt32 &&
+          out_step2_slots.dim() == 1 && out_step2_slots.is_contiguous() &&
+          out_step2_slots.scalar_type() == torch::kInt32 &&
+          out_step1_lens.numel() == out_step2_lens.numel() &&
+          out_step1_lens.numel() == out_step1_slots.numel() &&
+          out_step1_lens.numel() == out_step2_slots.numel(),
+      "draft step outputs must be contiguous 1D int32 of same size");
+  const int64_t capacity = out_step1_lens.numel();
+  if (capacity == 0) {
+    return;
+  }
+  const c10::cuda::CUDAGuard device_guard(kv_seq_lens.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  constexpr int32_t kThreads = 128;
+  const int32_t blocks =
+      static_cast<int32_t>((capacity + kThreads - 1) / kThreads);
+  if (selected_rows.scalar_type() == torch::kInt64) {
+    build_mtp_draft_step_metadata_kernel<int64_t>
+        <<<blocks, kThreads, 0, stream>>>(kv_seq_lens.data_ptr<int32_t>(),
+                                          kv_seq_lens.numel(),
+                                          block_table.data_ptr<int32_t>(),
+                                          block_table.size(1),
+                                          selected_rows.data_ptr<int64_t>(),
+                                          selected_rows.numel(),
+                                          page_size,
+                                          out_step1_lens.data_ptr<int32_t>(),
+                                          out_step2_lens.data_ptr<int32_t>(),
+                                          out_step1_slots.data_ptr<int32_t>(),
+                                          out_step2_slots.data_ptr<int32_t>(),
+                                          capacity);
+  } else {
+    build_mtp_draft_step_metadata_kernel<int32_t>
+        <<<blocks, kThreads, 0, stream>>>(kv_seq_lens.data_ptr<int32_t>(),
+                                          kv_seq_lens.numel(),
+                                          block_table.data_ptr<int32_t>(),
+                                          block_table.size(1),
+                                          selected_rows.data_ptr<int32_t>(),
+                                          selected_rows.numel(),
+                                          page_size,
+                                          out_step1_lens.data_ptr<int32_t>(),
+                                          out_step2_lens.data_ptr<int32_t>(),
+                                          out_step1_slots.data_ptr<int32_t>(),
+                                          out_step2_slots.data_ptr<int32_t>(),
+                                          capacity);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace musa

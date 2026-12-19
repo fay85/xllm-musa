@@ -46,6 +46,7 @@ limitations under the License.
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/request.h"
+#include "core/platform/platform.h"
 #include "core/runtime/forward_shared_memory_manager.h"
 #include "distributed_runtime/embedding_receive_coordinator.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
@@ -64,6 +65,29 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+namespace {
+
+bool mark_mtp_prefill_target_only(const runtime::Options& options,
+                                  std::vector<ForwardInput>& inputs) {
+  if (!Platform::is_musa() || options.num_speculative_tokens() <= 0 ||
+      (options.speculative_algorithm() != "mtp" &&
+       options.speculative_algorithm() != "MTP") ||
+      options.instance_role() != InstanceRole::PREFILL ||
+      options.enable_schedule_overlap() || inputs.size() != 1) {
+    return false;
+  }
+  ForwardInput& input = inputs.front();
+  if (input.input_params.meta.is_graph_warmup ||
+      !input.sampling_params.selected_token_idxes.defined()) {
+    return false;
+  }
+  input.mtp_prefill_phase = 1;
+  LOG_FIRST_N(INFO, 1)
+      << "MTP prefill sends the first token before draft prefill";
+  return true;
+}
+
+}  // namespace
 
 VLMEngine::VLMEngine(const runtime::Options& options,
                      std::shared_ptr<DistManager> dist_manager)
@@ -305,6 +329,7 @@ bool VLMEngine::initialize_kv_cache() {
 }
 
 ForwardOutput VLMEngine::step(std::vector<Batch>& batch) {
+  mtp_prefill_draft_pending_ = false;
   if (worker_clients_.empty()) {
     // empty worker, return
     return {};
@@ -457,6 +482,8 @@ void VLMEngine::execute_batch(
     forward_inputs.emplace_back(batch[dp_rank].commit_forward_input(
         std::move(prepared_inputs[dp_rank])));
   }
+  mtp_prefill_draft_pending_ =
+      mark_mtp_prefill_target_only(options_, forward_inputs);
 
   // Last guard before any rank can observe an input. A mismatch with the
   // preview is an invariant failure, not a reason to switch transports.
@@ -537,6 +564,36 @@ void VLMEngine::execute_batch(
       dp_batch.update_hbm_token_progress();
     }
   }
+}
+
+void VLMEngine::finish_mtp_prefill_draft() {
+  if (worker_clients_.empty()) {
+    return;
+  }
+  ForwardInput trigger;
+  trigger.mtp_prefill_phase = 2;
+  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
+  futures.reserve(worker_clients_num_);
+  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    futures.emplace_back(
+        worker_clients_[worker_rank]->step_remote_async(trigger));
+  }
+  auto results = folly::collectAll(futures).get();
+  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    if (!results[worker_rank].hasValue() || !results[worker_rank].value()) {
+      LOG(ERROR) << "MTP prefill draft continuation failed on worker "
+                 << worker_rank;
+      throw ForwardInterruptedException();
+    }
+  }
+}
+
+bool VLMEngine::take_mtp_prefill_draft_pending() {
+  const bool pending = mtp_prefill_draft_pending_;
+  mtp_prefill_draft_pending_ = false;
+  return pending;
 }
 
 void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
@@ -787,8 +844,8 @@ bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,
                               dp_size_,
                               dp_local_size_,
                               worker_clients_.size());
-  std::vector<bool> results;
-  results.reserve(dst_workers.size());
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(dst_workers.size());
   // CP workers also own a shard of the cache and must participate in P/D
   // transfer. Use the complete DP group stride, not the TP-only subrange.
   for (const uint32_t dst_worker_rank : dst_workers) {
@@ -798,15 +855,16 @@ bool VLMEngine::pull_kv_blocks(const int32_t src_dp_size,
     const size_t src_worker_rank =
         static_cast<size_t>(src_dp_rank) * src_tp_size +
         dst_worker_rank % src_tp_size;
-    results.push_back(worker_clients_[dst_worker_rank]->pull_kv_blocks(
+    futures.emplace_back(worker_clients_[dst_worker_rank]->pull_kv_blocks_async(
         src_cluster_ids[src_worker_rank],
         src_addrs[src_worker_rank],
         mappings,
         rpc_attempt_id));
   }
 
-  for (bool result : results) {
-    if (!result) {
+  auto pull_results = folly::collectAll(futures).get();
+  for (const auto& r : pull_results) {
+    if (!r.hasValue() || !r.value()) {
       return false;
     }
   }
@@ -853,6 +911,34 @@ folly::SemiFuture<std::vector<uint8_t>> VLMEngine::probe_from_storage(
 void VLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,
                                std::vector<std::string>& addrs,
                                std::vector<uint16_t>& ports) {
+  // Prefill context parallelism leaves the complete KV cache (and the final
+  // recurrent state) on the last CP rank of each DP replica; publish one worker
+  // per DP x (last CP rank x TP) so peers PULL from a full-KV owner.
+  const bool kv_complete_on_last_cp_rank =
+      Platform::is_musa() && cp_size_ > 1 &&
+      ::xllm::ParallelConfig::get_instance().kv_split_size_effective() == 1;
+  if (kv_complete_on_last_cp_rank) {
+    const uint32_t dp_local_tp_size = dp_local_size_ / cp_size_;
+    const size_t published_workers = worker_clients_num_ / cp_size_;
+    cluster_ids.reserve(published_workers);
+    addrs.reserve(published_workers);
+    ports.reserve(published_workers);
+    for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+      const uint32_t base_worker =
+          dp_rank * dp_local_size_ + (cp_size_ - 1) * dp_local_tp_size;
+      for (uint32_t tp_rank = 0; tp_rank < dp_local_tp_size; ++tp_rank) {
+        const size_t worker_rank = base_worker + tp_rank;
+        uint64_t cluster_id = 0;
+        std::string addr;
+        uint16_t port = 0;
+        worker_clients_[worker_rank]->get_cache_info(cluster_id, addr, port);
+        cluster_ids.emplace_back(cluster_id);
+        addrs.emplace_back(std::move(addr));
+        ports.emplace_back(port);
+      }
+    }
+    return;
+  }
   cluster_ids.reserve(worker_clients_num_);
   addrs.reserve(worker_clients_num_);
   ports.reserve(worker_clients_num_);

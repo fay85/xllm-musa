@@ -107,6 +107,26 @@ struct MateGatedDeltaRuleDecodeParams {
   std::optional<torch::Tensor> decode_output = std::nullopt;
 };
 
+struct MateGatedDeltaRuleMtpParams {
+  torch::Tensor q;
+  torch::Tensor k;
+  torch::Tensor v;
+  torch::Tensor A_log;
+  torch::Tensor a;
+  torch::Tensor dt_bias;
+  torch::Tensor b;
+  torch::Tensor state;
+  torch::Tensor state_indices;
+  torch::Tensor checkpoint_state_indices;
+  torch::Tensor intermediate;
+  torch::Tensor output;
+  int64_t num_k_heads = 0;
+  int64_t num_v_heads = 0;
+  int64_t head_k_dim = 0;
+  int64_t head_v_dim = 0;
+  double scale = 0.0;
+};
+
 // MUSA-only extensions for graph-capture-safe persistent output buffers and
 // contiguous QKVZ/BA layout. Kept out of core/kernels/param.h so common
 // backend params stay unchanged.
@@ -188,6 +208,21 @@ bool mate_gdn_prefill_supported(const MateGatedDeltaRulePrefillParams& params);
 
 torch::Tensor mate_gated_delta_rule_decode(
     MateGatedDeltaRuleDecodeParams& params);
+
+torch::Tensor mate_gated_delta_rule_mtp(MateGatedDeltaRuleMtpParams& params);
+
+std::string get_mate_gdn_mtp_uri(int64_t num_q_heads,
+                                 int64_t num_v_heads,
+                                 torch::ScalarType dtype,
+                                 int64_t seq_len = 2);
+bool mate_gdn_mtp_module_available(int64_t num_q_heads,
+                                   int64_t num_v_heads,
+                                   torch::ScalarType dtype,
+                                   int64_t seq_len);
+bool mate_gdn_mtp_checkpoint_module_available(int64_t num_q_heads,
+                                              int64_t num_v_heads,
+                                              torch::ScalarType dtype,
+                                              int64_t seq_len);
 
 // True when the Mate decode module that this batch would load is in the build
 // and its shared library is readable. Batches above 2 accept only the direct
@@ -273,6 +308,44 @@ torch::Tensor causal_conv1d_prefill(const torch::Tensor& x,
 
 torch::Tensor fused_sigmoid_gating_delta_rule_update(
     FusedSigmoidGatingDeltaRuleUpdateParams& params);
+
+// Copies `copy_bytes` bytes for each (src_ptrs[i], dst_ptrs[i]) span on the
+// device and current stream of `anchor` in one batched launch.
+void update_gdn_verify_metadata(
+    const torch::Tensor& read_src,
+    const torch::Tensor& write_src,
+    const torch::Tensor& accepted_src,
+    torch::Tensor& read_dst,
+    torch::Tensor& write_dst,
+    torch::Tensor& has_initial_dst,
+    torch::Tensor& ckpt_read_dst,
+    torch::Tensor& ckpt_write_dst,
+    torch::Tensor& conv_idx_dst,
+    const std::optional<torch::Tensor>& conv_idx_i32_dst,
+    torch::Tensor& conv_acc_dst,
+    int64_t width,
+    int64_t requests,
+    int64_t capacity,
+    bool shared_rw);
+
+void build_mtp_draft_step_lengths(const torch::Tensor& kv_seq_lens,
+                                  const torch::Tensor& selected_rows,
+                                  torch::Tensor& out_step1,
+                                  torch::Tensor& out_step2);
+
+void build_mtp_draft_step_metadata(const torch::Tensor& kv_seq_lens,
+                                   const torch::Tensor& block_table,
+                                   const torch::Tensor& selected_rows,
+                                   int64_t page_size,
+                                   torch::Tensor& out_step1_lens,
+                                   torch::Tensor& out_step2_lens,
+                                   torch::Tensor& out_step1_slots,
+                                   torch::Tensor& out_step2_slots);
+
+void batch_copy_linear_state_slots(const torch::Tensor& anchor,
+                                   const std::vector<const void*>& src_ptrs,
+                                   const std::vector<void*>& dst_ptrs,
+                                   size_t copy_bytes);
 
 }  // namespace musa
 }  // namespace kernel

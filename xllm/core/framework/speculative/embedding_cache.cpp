@@ -181,6 +181,12 @@ void EmbeddingCache::write_target_context(
   const int32_t num_ids = static_cast<int32_t>(ids.size());
   const int32_t token_width =
       static_cast<int32_t>(accepted_tokens_cpu.size(/*dim=*/1));
+  // Clone accepted_embeddings once before slicing per-row views so the GPU
+  // work runs in one contiguous copy instead of ~2*B separate
+  // allocations/launches.
+  const torch::Tensor detached_embeddings =
+      num_ids > 0 ? clone_contiguous_detached_tensor(accepted_embeddings)
+                  : torch::Tensor();
   for (int32_t i = 0; i < num_ids; ++i) {
     int32_t accepted_len = 0;
     int32_t last_token_id = -1;
@@ -213,26 +219,24 @@ void EmbeddingCache::write_target_context(
     state.position_offset = last_idx;
     state.correction_token_id = correction_token;
     state.correction_position_offset = correction_offset;
+    const torch::Tensor row_embeddings =
+        detached_embeddings.select(/*dim=*/0, i);
     if (retain_replay_span_) {
       state.replay_token_ids.assign(
           accepted_tokens_data + row_offset,
           accepted_tokens_data + row_offset + accepted_len);
-      state.replay_embeddings = clone_contiguous_detached_tensor(
-          accepted_embeddings.select(/*dim=*/0, i).narrow(0, 0, accepted_len));
+      state.replay_embeddings = row_embeddings.narrow(0, 0, accepted_len);
       state.embedding = state.replay_embeddings.select(0, last_idx);
     } else {
-      state.embedding = clone_contiguous_detached_tensor(
-          accepted_embeddings.select(/*dim=*/0, i).select(/*dim=*/0, last_idx));
+      state.embedding = row_embeddings.select(/*dim=*/0, last_idx);
     }
     if (last_idx > 0) {
       const int64_t prev_token =
           accepted_tokens_data[row_offset + last_idx - 1];
       state.prev_token_id = static_cast<int32_t>(prev_token);
       state.prev_embedding =
-          retain_replay_span_
-              ? state.replay_embeddings.select(0, last_idx - 1)
-              : clone_contiguous_detached_tensor(
-                    accepted_embeddings.select(0, i).select(0, last_idx - 1));
+          retain_replay_span_ ? state.replay_embeddings.select(0, last_idx - 1)
+                              : row_embeddings.select(/*dim=*/0, last_idx - 1);
     }
 
     DecodeState& tail = mutable_tail(ids[i]);

@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/layers/common/attention_metadata_builder.h"
 #include "layers/common/attention_metadata.h"
 #endif
+#include "core/platform/platform.h"
 #include "platform/stream.h"
 #if defined(USE_MUSA)
 #include <musa_runtime.h>
@@ -45,7 +46,7 @@ limitations under the License.
 #endif
 #if defined(USE_NPU)
 #include "platform/npu/device_capture_lock.h"
-#elif defined(USE_CUDA) || defined(USE_MUSA)
+#else
 #include "platform/cuda/device_capture_lock.h"
 #endif
 #include "core/util/net.h"
@@ -2728,6 +2729,7 @@ inline void deserialize_forward_input_payload(
     read_dit_forward_input(
         context, dit_forward_input, stabilize_dit_host_tensors);
   }
+  read_data(context, forward_input.mtp_prefill_phase);
 
   finalize_device_buffer_session(device_session, stream);
   forward_input.input_host_buffer_has_layout = true;
@@ -2747,11 +2749,20 @@ void packed_proto_to_forward_input_impl(
     ForwardInput& forward_input,
     const torch::Device& device,
     Stream* stream) {
-  (void)device;
   (void)stream;
   const std::string& payload = packed_forward_input.payload();
   if (payload.empty()) {
     return;
+  }
+
+  std::optional<std::shared_lock<std::shared_mutex>> capture_lock_guard;
+  if (Platform::is_musa() &&
+      ::xllm::ExecutionConfig::get_instance().enable_graph() &&
+      device.index() >= 0) {
+    auto& replay_lock =
+        ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
+            device.index());
+    capture_lock_guard.emplace(replay_lock);
   }
 
   forward_input.input_host_buffer =
@@ -3281,6 +3292,7 @@ inline void serialize_forward_input_sections(
   if (has_dit_forward_input) {
     write_dit_forward_input(context, *input_params.dit_forward_input);
   }
+  write_data(context.descriptor, input.mtp_prefill_phase);
 }
 
 inline RawInputLayoutHeader calculate_forward_input_layout(

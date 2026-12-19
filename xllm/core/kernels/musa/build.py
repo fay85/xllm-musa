@@ -214,6 +214,7 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
                     )
                 },
                 "build_mate_gdn_prefill_ckpt.py": Path(__file__).parent / "aot_builders/build_mate_gdn_prefill_ckpt.py",
+                "build_mate_gdn_mtp_ckpt.py": Path(__file__).parent / "aot_builders/build_mate_gdn_mtp_ckpt.py",
                 "build_mate_gemma_rmsnorm_fp8.py": Path(__file__).parent
                 / "aot_builders/build_mate_gemma_rmsnorm_fp8.py",
             }
@@ -335,6 +336,7 @@ def _moe_gemm_spec(recipe: dict[str, Any]) -> tuple[Any, Path]:
 def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]:
     import tilelang
     import torch
+    from mate.gdn_kernels.tilelang import gdn_mtp
     from mate.gdn_kernels.tilelang.gdn_kkt_solve import tilelang_kkt_solve
     from mate.gdn_kernels.tilelang.gdn_prefill import tilelang_fused_chunk_gdn_prefill
 
@@ -392,6 +394,24 @@ def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]
             target="musa",
             pass_configs=CKPT_PASS_CONFIGS,
             compile_flags=CKPT_COMPILE_FLAGS,
+        )
+    elif kind == "gdn_mtp_ckpt":
+        tile_v, _, ilp_rows = gdn_mtp._get_mtp_config(
+            batch_size=cfg["rep_batch"],
+            seq_len=cfg["seq_len"],
+            num_v_heads=cfg["H"],
+            v_dim=128,
+            cache_intermediate_states=True,
+            state_dtype="float32",
+        )
+        from xllm.core.kernels.musa.aot_builders.build_mate_gdn_mtp_ckpt import build_gdn_mtp_ckpt_kernel
+
+        kernel = build_gdn_mtp_ckpt_kernel(
+            seq_len=cfg["seq_len"],
+            qk_head=cfg["Hg"],
+            head=cfg["H"],
+            tile_v=tile_v,
+            ilp_rows=ilp_rows,
         )
     elif kind == "gemma_rmsnorm_fp8":
         from xllm.core.kernels.musa.aot_builders.build_mate_gemma_rmsnorm_fp8 import build_gemma_rmsnorm_fp8_kernel

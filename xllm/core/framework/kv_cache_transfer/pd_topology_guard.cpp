@@ -20,6 +20,8 @@ limitations under the License.
 #include <cstddef>
 #include <limits>
 
+#include "platform/platform.h"
+
 namespace xllm {
 
 namespace {
@@ -32,6 +34,9 @@ bool fail_topo(const std::string& msg, std::string* reason) {
 }
 
 PdTopoResult check_hetero_pd_req(const std::string& kv_mode) {
+  if (Platform::is_musa() && kv_mode == "PULL") {
+    return PdTopoResult{PdTopoStatus::ALLOW_HETERO, ""};
+  }
   if (kv_mode != "PUSH") {
     return PdTopoResult{PdTopoStatus::DENY_HETERO,
                         "hetero pd requires kv_mode=PUSH"};

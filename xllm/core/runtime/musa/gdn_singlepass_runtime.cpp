@@ -15,11 +15,13 @@ limitations under the License.
 
 #include "core/runtime/musa/gdn_singlepass_runtime.h"
 
-#include <algorithm>
-#include <memory>
+#include <pybind11/pybind11.h>
+#include <torch/python.h>
+
+#include <functional>
+#include <mutex>
 #include <optional>
-#include <utility>
-#include <vector>
+#include <string>
 
 #include "core/framework/block/musa/gdn_prefix_transfer.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -28,9 +30,89 @@ limitations under the License.
 #include "framework/kv_cache/musa/gdn_ckpt_estimation.h"
 #if defined(USE_MUSA)
 #include "core/kernels/musa/gdn_int8_checkpoint.h"
+#include "core/kernels/musa/musa_ops_api.h"
 #endif
 
+namespace py = pybind11;
+
 namespace xllm::gdn_singlepass {
+namespace {
+
+struct PendingGdnCheckpointWork {
+  c10::intrusive_ptr<c10d::Work> work;
+  torch::Tensor packet;
+  std::function<void()> post_wait;
+};
+
+std::mutex& pending_gdn_ckpt_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::vector<PendingGdnCheckpointWork>& pending_gdn_ckpt_works() {
+  static std::vector<PendingGdnCheckpointWork> works;
+  return works;
+}
+
+py::module_ import_python_pcp_module() {
+  return py::module_::import(
+      "xllm.python_v2.platforms.musa.ops.distributed.pcp_context");
+}
+
+#if defined(USE_MUSA)
+void broadcast_gdn_checkpoint_packet(const std::vector<KVCache>& kv_caches,
+                                     ProcessGroup* cp_group,
+                                     py::module_* py_pcp_mod,
+                                     int32_t owner_rank,
+                                     int32_t my_rank,
+                                     int32_t ckpt_id,
+                                     bool defer_sync) {
+  torch::Tensor packet =
+      (my_rank == owner_rank)
+          ? xllm::kernel::musa::pack_gdn_int8_checkpoint_slot(kv_caches,
+                                                              ckpt_id)
+          : xllm::kernel::musa::allocate_gdn_int8_checkpoint_packet(kv_caches);
+  if (py_pcp_mod != nullptr) {
+    py::object post_wait = py::none();
+    if (my_rank != owner_rank) {
+      const std::vector<KVCache>* kv_caches_ptr = &kv_caches;
+      post_wait = py::cpp_function([kv_caches_ptr, ckpt_id, packet]() {
+        xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+            *kv_caches_ptr, ckpt_id, packet);
+      });
+    }
+    py_pcp_mod->attr("cp_broadcast_and_defer")(
+        packet,
+        owner_rank,
+        py::arg("defer_sync") = defer_sync,
+        py::arg("post_wait") = post_wait);
+    return;
+  }
+  py::gil_scoped_release release_gil;
+  if (defer_sync) {
+    auto work = cp_group->broadcast_async(packet, owner_rank);
+    std::function<void()> post_wait;
+    if (my_rank != owner_rank) {
+      const std::vector<KVCache>* kv_caches_ptr = &kv_caches;
+      post_wait = [kv_caches_ptr, ckpt_id, packet]() {
+        xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+            *kv_caches_ptr, ckpt_id, packet);
+      };
+    }
+    std::lock_guard<std::mutex> lock(pending_gdn_ckpt_mutex());
+    pending_gdn_ckpt_works().push_back(
+        {std::move(work), packet, std::move(post_wait)});
+  } else {
+    cp_group->broadcast(packet, owner_rank);
+    if (my_rank != owner_rank) {
+      xllm::kernel::musa::unpack_gdn_int8_checkpoint_slot(
+          kv_caches, ckpt_id, packet);
+    }
+  }
+}
+#endif
+
+}  // namespace
 
 struct ScopedCheckpointPlan::Impl {
 #if defined(USE_MUSA)
@@ -108,6 +190,29 @@ void parse_checkpoints(const ModelInputParams& params,
   }
 }
 
+void drain_python_pcp_deferred_sync() {
+  import_python_pcp_module().attr("drain_pending_deferred_sync")();
+}
+
+void drain_pending_gdn_checkpoint_works() {
+  std::vector<PendingGdnCheckpointWork> works;
+  {
+    std::lock_guard<std::mutex> lock(pending_gdn_ckpt_mutex());
+    if (pending_gdn_ckpt_works().empty()) {
+      return;
+    }
+    works.swap(pending_gdn_ckpt_works());
+  }
+  for (auto& item : works) {
+    if (item.work.defined()) {
+      item.work->wait();
+    }
+    if (item.post_wait) {
+      item.post_wait();
+    }
+  }
+}
+
 void finalize_checkpoints(
     const std::vector<KVCache>& kv_caches,
     ProcessGroup* cp_group,
@@ -115,21 +220,114 @@ void finalize_checkpoints(
     const ScopedCheckpointPlan* interior_plan,
     const std::vector<std::pair<int32_t, int32_t>>& end_of_step,
     bool defer_sync) {
-  (void)cp_group;
-  (void)device;
-  (void)interior_plan;
-  (void)defer_sync;
 #if defined(USE_MUSA)
   if (xllm::kernel::musa::get_gdn_int8_checkpoint_slots(kv_caches) <= 0) {
     return;
   }
+  std::optional<py::module_> py_pcp_mod;
+  bool use_py_cp = false;
+  if (cp_group != nullptr && cp_group->world_size() == 2) {
+    py_pcp_mod.emplace(import_python_pcp_module());
+    use_py_cp =
+        py_pcp_mod->attr("has_python_cp_group")(c10::str(device)).cast<bool>();
+  }
+  py::module_* active_py_pcp = use_py_cp ? &*py_pcp_mod : nullptr;
+  if (interior_plan != nullptr && !interior_plan->targets().empty() &&
+      cp_group != nullptr && cp_group->world_size() == 2) {
+    const auto& targets = interior_plan->targets();
+    const int64_t m = static_cast<int64_t>(targets.size());
+    const int32_t my_rank = cp_group->rank();
+    std::vector<int32_t> w0_vec(static_cast<size_t>(m), 0);
+    std::vector<int32_t> w1_vec(static_cast<size_t>(m), 0);
+    bool have_cpu_ownership = true;
+    for (int64_t i = 0; i < m; ++i) {
+      const int32_t ckpt_id = targets[static_cast<size_t>(i)].ckpt_logical_id;
+      const int32_t local_w =
+          interior_plan->was_written_locally(ckpt_id) ? 1 : 0;
+      if (!interior_plan->try_get_cp2_ownership(
+              ckpt_id,
+              &w0_vec[static_cast<size_t>(i)],
+              &w1_vec[static_cast<size_t>(i)]) ||
+          (my_rank == 0 ? w0_vec[static_cast<size_t>(i)]
+                        : w1_vec[static_cast<size_t>(i)]) != local_w) {
+        have_cpu_ownership = false;
+        break;
+      }
+    }
+    if (!have_cpu_ownership) {
+      std::vector<int32_t> wrote_host(static_cast<size_t>(m), 0);
+      for (int64_t i = 0; i < m; ++i) {
+        wrote_host[static_cast<size_t>(i)] =
+            interior_plan->was_written_locally(
+                targets[static_cast<size_t>(i)].ckpt_logical_id)
+                ? 1
+                : 0;
+      }
+      torch::Tensor local_flags =
+          torch::tensor(wrote_host, torch::TensorOptions().dtype(torch::kInt32))
+              .to(device);
+      torch::Tensor gathered;
+      if (active_py_pcp != nullptr) {
+        gathered = active_py_pcp->attr("cp_all_gather_tensor")(local_flags)
+                       .cast<torch::Tensor>()
+                       .to(torch::kCPU)
+                       .contiguous();
+      } else {
+        py::gil_scoped_release release_gil;
+        gathered = cp_group->allgather_base_sync(local_flags)
+                       .to(torch::kCPU)
+                       .contiguous();
+      }
+      const int32_t* gptr = gathered.data_ptr<int32_t>();
+      for (int64_t i = 0; i < m; ++i) {
+        w0_vec[static_cast<size_t>(i)] = gptr[i];
+        w1_vec[static_cast<size_t>(i)] = gptr[m + i];
+      }
+    }
+    for (int64_t i = 0; i < m; ++i) {
+      const int32_t w0 = w0_vec[static_cast<size_t>(i)];
+      const int32_t w1 = w1_vec[static_cast<size_t>(i)];
+      if (w0 == w1) {
+        continue;
+      }
+      const int32_t owner_rank = (w0 != 0) ? 0 : 1;
+      const int32_t ckpt_id = targets[static_cast<size_t>(i)].ckpt_logical_id;
+      broadcast_gdn_checkpoint_packet(kv_caches,
+                                      cp_group,
+                                      active_py_pcp,
+                                      owner_rank,
+                                      my_rank,
+                                      ckpt_id,
+                                      defer_sync);
+    }
+  }
   for (const auto& [live_slot_id, ckpt_id] : end_of_step) {
-    xllm::kernel::musa::store_gdn_int8_checkpoint(
-        kv_caches, live_slot_id, ckpt_id);
+    if (cp_group != nullptr && cp_group->world_size() == 2) {
+      const int32_t owner_rank = cp_group->world_size() - 1;
+      const int32_t my_rank = cp_group->rank();
+      if (my_rank == owner_rank) {
+        xllm::kernel::musa::store_gdn_int8_checkpoint(
+            kv_caches, live_slot_id, ckpt_id);
+      }
+      broadcast_gdn_checkpoint_packet(kv_caches,
+                                      cp_group,
+                                      active_py_pcp,
+                                      owner_rank,
+                                      my_rank,
+                                      ckpt_id,
+                                      defer_sync);
+    } else {
+      xllm::kernel::musa::store_gdn_int8_checkpoint(
+          kv_caches, live_slot_id, ckpt_id);
+    }
   }
 #else
   (void)kv_caches;
+  (void)cp_group;
+  (void)device;
+  (void)interior_plan;
   (void)end_of_step;
+  (void)defer_sync;
 #endif
 }
 
@@ -138,7 +336,13 @@ struct ScopedMusaPyExecuteGuard::Impl {
        const std::vector<KVCache>& kv_caches,
        ProcessGroup* cp_group,
        const torch::Device& device)
-      : kv_caches(&kv_caches), cp_group(cp_group), device(device) {
+      : kv_caches(&kv_caches),
+        cp_group(cp_group),
+        device(device),
+        defer_pcp_state_sync(params.defer_pcp_state_sync),
+        is_prefill_or_chunked(
+            params.meta.batch_forward_type.is_prefill() ||
+            params.meta.batch_forward_type.is_chunked_prefill()) {
     if (!Platform::is_musa()) {
       return;
     }
@@ -149,12 +353,24 @@ struct ScopedMusaPyExecuteGuard::Impl {
           !params.is_spec_verify)) &&
         xllm::kernel::musa::get_gdn_int8_checkpoint_slots(kv_caches) > 0;
     if (is_prefill_ckpt_step) {
+      drain_python_pcp_deferred_sync();
+      {
+        py::gil_scoped_release release_gil;
+        drain_pending_gdn_checkpoint_works();
+      }
       std::vector<InteriorTarget> interior_ckpts;
       parse_checkpoints(params, &interior_ckpts, &end_of_step_ckpts);
       if (!interior_ckpts.empty()) {
         ckpt_scope.emplace(std::move(interior_ckpts));
       }
     }
+    xllm::kernel::musa::MusaPcpStepConfig pcp_cfg;
+    pcp_cfg.skip_pcp_gather = params.skip_pcp_gather;
+    pcp_cfg.pcp_input_is_sharded = params.pcp_input_is_sharded;
+    pcp_cfg.defer_pcp_state_sync = params.defer_pcp_state_sync;
+    pcp_cfg.is_final_prefill_chunk = params.is_final_prefill_chunk;
+    pcp_cfg.selected_token_idxes = params.pcp_selected_token_idxes_host;
+    pcp_scope.emplace(std::move(pcp_cfg));
 #else
     (void)params;
 #endif
@@ -163,9 +379,14 @@ struct ScopedMusaPyExecuteGuard::Impl {
   const std::vector<KVCache>* kv_caches = nullptr;
   ProcessGroup* cp_group = nullptr;
   torch::Device device = torch::kCPU;
+  bool defer_pcp_state_sync = false;
+  bool is_prefill_or_chunked = false;
   bool finalized = false;
   std::vector<std::pair<int32_t, int32_t>> end_of_step_ckpts;
   std::optional<ScopedCheckpointPlan> ckpt_scope;
+#if defined(USE_MUSA)
+  std::optional<xllm::kernel::musa::ScopedMusaPcpStepConfig> pcp_scope;
+#endif
 };
 
 ScopedMusaPyExecuteGuard::ScopedMusaPyExecuteGuard(
@@ -182,14 +403,24 @@ void ScopedMusaPyExecuteGuard::finalize() {
     return;
   }
   impl_->finalized = true;
-  if (impl_->ckpt_scope.has_value() || !impl_->end_of_step_ckpts.empty()) {
-    finalize_checkpoints(
-        *impl_->kv_caches,
-        impl_->cp_group,
-        impl_->device,
-        impl_->ckpt_scope.has_value() ? &*impl_->ckpt_scope : nullptr,
-        impl_->end_of_step_ckpts,
-        /*defer_sync=*/false);
+  if (impl_->ckpt_scope.has_value() || !impl_->end_of_step_ckpts.empty() ||
+      (!impl_->defer_pcp_state_sync && impl_->is_prefill_or_chunked)) {
+    if (impl_->ckpt_scope.has_value() || !impl_->end_of_step_ckpts.empty()) {
+      finalize_checkpoints(
+          *impl_->kv_caches,
+          impl_->cp_group,
+          impl_->device,
+          impl_->ckpt_scope.has_value() ? &*impl_->ckpt_scope : nullptr,
+          impl_->end_of_step_ckpts,
+          impl_->defer_pcp_state_sync);
+    }
+    if (!impl_->defer_pcp_state_sync && impl_->is_prefill_or_chunked) {
+      drain_python_pcp_deferred_sync();
+      {
+        py::gil_scoped_release release_gil;
+        drain_pending_gdn_checkpoint_works();
+      }
+    }
   }
 }
 
