@@ -228,6 +228,112 @@ TEST(HFModelLoaderTest, Qwen35MoeBackendAwareModelTypeSelection) {
   EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_moe_text"), "llm");
 }
 
+TEST(HFModelLoaderTest, Qwen36Bf16MoeUsesQwen35HybridCompatibilityPath) {
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+      "model_type": "qwen3_5_moe",
+      "text_config": {
+        "model_type": "qwen3_5_moe_text",
+        "num_hidden_layers": 40,
+        "hidden_size": 2048,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "full_attention_interval": 4,
+        "layer_types": ["linear_attention", "linear_attention",
+                         "linear_attention", "full_attention"]
+      }
+    }
+  )json"));
+
+  auto& layer_types = reader.mutable_data()["text_config"]["layer_types"];
+  layer_types = nlohmann::json::array();
+  for (int i = 0; i < 40; ++i) {
+    layer_types.push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
+  }
+
+  const std::filesystem::path fake_model_path("/tmp/Qwen3.6-35B-A3B");
+  EXPECT_EQ(get_model_type(reader, fake_model_path, "llm"), "qwen3_5_moe_text");
+
+  auto loader = ModelRegistry::get_model_args_loader("qwen3_5_moe_text");
+  ASSERT_NE(loader, nullptr);
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.model_type(), "qwen3_5_moe_text");
+  EXPECT_EQ(args.n_layers(), 40);
+  EXPECT_EQ(args.num_experts(), 256);
+  EXPECT_EQ(args.num_experts_per_tok(), 8);
+  EXPECT_EQ(args.full_attention_interval(), 4);
+  EXPECT_EQ(args.layer_types().size(), 40);
+  EXPECT_EQ(args.layer_types()[3], "full_attention");
+  EXPECT_EQ(args.layer_types()[4], "linear_attention");
+
+  QuantArgs quant_args;
+  ASSERT_TRUE(load_quant_cfg(reader, quant_args));
+  EXPECT_TRUE(quant_args.quant_method().empty());
+}
+
+TEST(HFModelLoaderTest, Qwen36Fp8MoeLoadsE4m3BlockwiseQuantization) {
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json(
+    {
+      "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+      "model_type": "qwen3_5_moe",
+      "quantization_config": {
+        "quant_method": "fp8",
+        "fmt": "e4m3",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128]
+      },
+      "text_config": {
+        "model_type": "qwen3_5_moe_text",
+        "num_hidden_layers": 40,
+        "hidden_size": 2048,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "full_attention_interval": 4,
+        "layer_types": ["linear_attention", "linear_attention",
+                         "linear_attention", "full_attention"]
+      }
+    }
+  )json"));
+
+  auto& layer_types = reader.mutable_data()["text_config"]["layer_types"];
+  layer_types = nlohmann::json::array();
+  for (int i = 0; i < 40; ++i) {
+    layer_types.push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
+  }
+
+  const std::filesystem::path fake_model_path("/tmp/Qwen3.6-35B-A3B-FP8");
+  EXPECT_EQ(get_model_type(reader, fake_model_path, "llm"), "qwen3_5_moe_text");
+
+  auto loader = ModelRegistry::get_model_args_loader("qwen3_5_moe_text");
+  ASSERT_NE(loader, nullptr);
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.n_layers(), 40);
+  EXPECT_EQ(args.num_experts(), 256);
+  EXPECT_EQ(args.num_experts_per_tok(), 8);
+  EXPECT_EQ(args.full_attention_interval(), 4);
+  EXPECT_EQ(args.layer_types().size(), 40);
+
+  QuantArgs quant_args;
+  ASSERT_TRUE(load_quant_cfg(reader, quant_args));
+  EXPECT_EQ(quant_args.quant_method(), kQuantMethodFp8);
+  EXPECT_TRUE(quant_args.activation_dynamic());
+  EXPECT_EQ(quant_args.fmt(), "e4m3");
+  EXPECT_EQ(quant_args.weight_block_size(), (std::vector<int64_t>{128, 128}));
+}
+
 #if defined(USE_MLU)
 TEST(HFModelLoaderTest, Glm5NextRootArgsLoadNativeMluFields) {
   ModelArgsLoader loader = ModelRegistry::get_model_args_loader("glm5_next");
