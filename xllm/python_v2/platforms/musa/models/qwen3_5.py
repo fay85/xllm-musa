@@ -139,6 +139,8 @@ class Qwen3_5Config:
     tp_rank: int = 0
     dp_size: int = 1
     dp_rank: int = 0
+    enable_prefix_cache: bool = False
+    max_tokens_per_chunk_for_prefill: int = 0
     layers_to_capture: tuple[int, ...] = ()
     jev_prompt_attention: str = "causal"
     weight_quant_method: str = ""
@@ -206,6 +208,8 @@ class Qwen3_5Config:
             tp_rank=int(d.get("tp_rank", 0)),
             dp_size=dp,
             dp_rank=int(d.get("dp_rank", 0)),
+            enable_prefix_cache=bool(d.get("enable_prefix_cache", False)),
+            max_tokens_per_chunk_for_prefill=int(d.get("max_tokens_per_chunk_for_prefill", 0)),
             layers_to_capture=tuple(d.get("layers_to_capture", ())),
             jev_prompt_attention=str(d.get("jev_prompt_attention", "causal")),
             weight_quant_method=quant_method,
@@ -680,6 +684,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         *,
         input_is_unreduced: bool = False,
         defer_mlp_reduce: bool = False,
+        capture_input_residual_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, bool]:
         wait_for_layer_load(self.layer_id)
         projection = self.self_attn.qkv_proj if self.layer_type == "full_attention" else self.linear_attn.in_proj
@@ -715,6 +720,8 @@ class Qwen3_5DecoderLayer(nn.Module):
             else:
                 distributed.tp_all_reduce(hidden)
                 hidden, residual = norm_in(hidden, residual)
+            if capture_input_residual_out is not None:
+                capture_input_residual_out.copy_(residual)
         elif fused_input:
             quantized, scales, normalized_hidden, residual = self.input_layernorm.forward_quantized(
                 hidden, residual, keep_hidden=self.layer_type == "linear_attention"
@@ -759,6 +766,23 @@ class Qwen3_5DecoderLayer(nn.Module):
             else:
                 distributed.tp_all_reduce(hidden)
                 hidden, residual = norm(hidden, residual)
+        elif (
+            hidden.ndim == 2
+            and hidden.shape[0] > 0
+            and 0 < hidden.shape[1] <= 8192
+            and hidden.shape[1] % 128 == 0
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+            and (
+                residual is None
+                or (residual.shape == hidden.shape and residual.dtype == hidden.dtype and residual.is_contiguous())
+            )
+            and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
+        ):
+            quantized, scales, _, residual = self.post_attention_layernorm.forward_quantized(
+                hidden, residual, keep_hidden=False
+            )
+            mlp_quantized = True
         else:
             hidden, residual = self.post_attention_layernorm(hidden, residual)
 
@@ -805,36 +829,59 @@ class Qwen3_5Model(nn.Module):
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         if hidden.ndim != 2 or positions.shape[-1] != hidden.shape[0]:
             raise ValueError("Qwen3.5 positions and embeddings must share token rows")
+        hidden, auxiliary = self._run_layers(hidden, positions)
+        return hidden if auxiliary is None else (hidden, auxiliary)
+
+    def _run_layers(
+        self,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         residual = None
         captures = {layer: slot for slot, layer in enumerate(self.cfg.layers_to_capture)}
         auxiliary = hidden.new_empty(hidden.shape[0], hidden.shape[1] * len(captures)) if captures else None
         is_unreduced = False
-        defer_mlp = not captures
+        pending_capture_slot: int | None = None
         for layer_id, layer in enumerate(self.layers):
+            capture_dest = None
+            if auxiliary is not None and pending_capture_slot is not None:
+                h_dim = hidden.shape[1]
+                capture_dest = auxiliary[:, pending_capture_slot * h_dim : (pending_capture_slot + 1) * h_dim]
+                pending_capture_slot = None
             hidden, residual, is_unreduced = layer(
                 hidden,
                 residual,
                 positions,
                 input_is_unreduced=is_unreduced,
-                defer_mlp_reduce=defer_mlp,
+                defer_mlp_reduce=True,
+                capture_input_residual_out=capture_dest,
             )
             record_layer_event(layer_id)
             if auxiliary is not None and layer_id in captures:
-                torch.add(
-                    hidden,
-                    residual,
-                    out=auxiliary[:, captures[layer_id] * hidden.shape[1] : (captures[layer_id] + 1) * hidden.shape[1]],
-                )
+                if is_unreduced:
+                    pending_capture_slot = captures[layer_id]
+                else:
+                    h_dim = hidden.shape[1]
+                    torch.add(
+                        hidden,
+                        residual,
+                        out=auxiliary[:, captures[layer_id] * h_dim : (captures[layer_id] + 1) * h_dim],
+                    )
         if is_unreduced:
             tp_norm = self.layers[-1]._tp_norm if self.layers else None
             if tp_norm is not None and tp_norm.can_fuse(hidden):
-                hidden, _ = tp_norm.forward(hidden, residual, self.norm.weight, self.norm.eps, skip_end_barrier=False)
+                hidden, final_residual = tp_norm.forward(
+                    hidden, residual, self.norm.weight, self.norm.eps, skip_end_barrier=False
+                )
             else:
                 distributed.tp_all_reduce(hidden)
-                hidden, _ = self.norm(hidden, residual)
+                hidden, final_residual = self.norm(hidden, residual)
+            if auxiliary is not None and pending_capture_slot is not None:
+                h_dim = hidden.shape[1]
+                auxiliary[:, pending_capture_slot * h_dim : (pending_capture_slot + 1) * h_dim].copy_(final_residual)
         else:
             hidden, _ = self.norm(hidden, residual)
-        return hidden if auxiliary is None else (hidden, auxiliary)
+        return hidden, auxiliary
 
     @torch.no_grad()
     def load_weights(
@@ -1131,8 +1178,10 @@ class Qwen3_5ForCausalLM(PyModelBase):
             layer._tp_norm = communicator
             projection = layer.self_attn.o_proj if layer.layer_type == "full_attention" else layer.linear_attn.out_proj
             projection.reduce_results = False
-            if layer.mlp.down_proj.bias is None:
-                layer.mlp.down_proj.reduce_results = False
+            mlp = getattr(layer, "mlp", None)
+            down_proj = getattr(mlp, "down_proj", None)
+            if down_proj is not None and getattr(down_proj, "bias", None) is None:
+                down_proj.reduce_results = False
 
     def supports_unscaled_fp8_kv_cache(self) -> bool:
         return self.dtype == torch.bfloat16 and "full_attention" in self.cfg.layer_types
@@ -1176,6 +1225,8 @@ class Qwen3_5ForCausalLM(PyModelBase):
             from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import initialize_attention_cache
 
             initialize_attention_cache()
+            if self.cfg.weight_quant_method == "fp8":
+                import mate.jit.gemm_ops  # noqa: F401
             with ThreadPoolExecutor(max_workers=4) as pool:
                 jobs = [
                     pool.submit(self._precompile_attention),

@@ -120,13 +120,13 @@ def _gated_norm_quant_values(
 ) -> None:
     values = T.alloc_local((4,), "float32")
     maximum = T.alloc_local((1,), "float32")
-    maximum[0] = 1e-10
+    maximum[0] = 0.0
     _gated_norm_values(xf, z, weight, token, head, lane, eps, values)
     for index in range(4):
         maximum[0] = T.max(maximum[0], T.abs(values[index]))
     for shift in T.unroll(5):
         maximum[0] = T.max(maximum[0], T.shfl_xor(maximum[0], 16 >> shift))
-    scale[0] = maximum[0] / 448.0
+    scale[0] = T.max(maximum[0] / 448.0, 1e-10)
     for index in T.vectorized(4):
         quantized_values[index] = T.min(448.0, T.max(-448.0, values[index] / scale[0]))
 

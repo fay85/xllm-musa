@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/platform/platform.h"
 #include "framework/batch/batch_factory.h"
 #include "framework/lora/lora_config.h"
 #include "framework/lora/lora_metrics.h"
@@ -185,6 +186,12 @@ size_t maybe_cap_linear_state_prefill_chunk(size_t current_tokens,
   // on the normal token budget.
   if (state.options.instance_role().has_value() &&
       state.options.instance_role().value() == InstanceRole::DECODE) {
+    return candidate_tokens;
+  }
+  if (Platform::is_musa()) {
+    // Single-pass GDN checkpointing exports interior and end-of-step
+    // checkpoints inside a full prefill forward without splitting chunks at
+    // checkpoint or tail-block boundaries.
     return candidate_tokens;
   }
 

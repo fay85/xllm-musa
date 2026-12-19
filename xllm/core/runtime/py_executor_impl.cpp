@@ -44,6 +44,7 @@ limitations under the License.
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/kv_shard_batch_metadata.h"
 #include "core/runtime/decode_graph_bucket.h"
+#include "core/runtime/musa/gdn_singlepass_runtime.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/runtime/py_input_batch.h"
 #include "core/util/pybind_helper.h"
@@ -417,6 +418,8 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   if (decode_host_kv_blocks_ > 0 && !sequence_ids.empty()) {
     execution_kwargs["dsa_offload_sequence_ids"] = py::cast(sequence_ids);
   }
+  xllm::gdn_singlepass::ScopedMusaPyExecuteGuard musa_guard(
+      params, kv_caches, py_causal_lm_->cp_group(), device_);
   py::object py_output = py_executor_.attr("execute")(
       execution_tokens,
       positions_arg,
@@ -440,6 +443,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     local_weight_forward->finish(true);
   }
   retire_weight_forward.dismiss();
+  musa_guard.finalize();
   if (py::isinstance(py_output, py_model_output_type_)) {
     ModelOutput output;
     auto tensor = [&](const char* name) {

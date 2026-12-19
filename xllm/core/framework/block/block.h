@@ -29,6 +29,10 @@ limitations under the License.
 
 namespace xllm {
 
+namespace musa {
+class MusaLinearStateBlockManager;
+}
+
 class BlockManager;
 
 // Identity of a KV block's cache role inside a sequence's KVCacheState. Used as
@@ -171,6 +175,7 @@ class Block final {
   void release();
 
   friend class BlockManagerImpl;
+  friend class musa::MusaLinearStateBlockManager;
 
   // block id
   int32_t id_ = -1;

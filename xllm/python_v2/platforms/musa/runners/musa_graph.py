@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from threading import Lock
@@ -65,7 +65,7 @@ def decode_graph_capture_sizes(config: dict[str, object], query_width: int) -> t
             raise ValueError("graph_capture_sizes exceeds MUSA decode capacity")
     else:
         ranges = (
-            ((1, 8, 1), (10, 32, 2), (40, 64, 4), (72, 256, 8), (272, request_capacity, 16))
+            ((1, 16, 1), (18, 32, 2), (40, 64, 4), (72, 256, 8), (272, request_capacity, 16))
             if target_width > 1
             else ((1, 2, 1), (4, 12, 4), (16, 256, 8), (272, 496, 16), (512, request_capacity, 32))
         )
@@ -84,6 +84,7 @@ class _GraphEntry:
     contexts: dict[type[object], object]
     graph: CapturedGraph
     output: StageOutput
+    last_num_tokens: int = -1
 
 
 def _trim_tensor(value: torch.Tensor | None, rows: int) -> torch.Tensor | None:
@@ -161,6 +162,19 @@ def _shared_musa_graph_stream(device: torch.device) -> object:
         return stream
 
 
+def _requires_dp_sync(model_config: Mapping[str, object]) -> bool:
+    """Return True only when DP ranks share cross-DP collectives in forward."""
+    if int(model_config.get("dp_size") or 1) <= 1:
+        return False
+    return (
+        int(model_config.get("ep_size") or 1) > 1
+        or int(model_config.get("n_routed_experts") or 0) > 0
+        or bool(model_config.get("enable_eplb", False))
+        or bool(model_config.get("has_mapping_data", False))
+        or bool(model_config.get("mapping_data", False))
+    )
+
+
 class MusaGraphRunner:
     def __init__(
         self,
@@ -183,6 +197,7 @@ class MusaGraphRunner:
         # The worker may skip idle dense replicas entirely, so even a negative
         # graph decision must not wait for those ranks.
         self._independent_dp = self._dp_size > 1 and bool(config.model_config.get("independent_dp", False))
+        self._sync_dp = _requires_dp_sync(config.model_config) and not self._independent_dp
         self._warmup_rows: set[int] = set()
         self.last_graph_rows: int | None = None
 
@@ -199,13 +214,13 @@ class MusaGraphRunner:
     def _agree(self, value: bool) -> bool:
         return (
             value
-            if self._dp_size == 1 or self._independent_dp
+            if not self._sync_dp
             else distributed.dp_all_true(value, device=self.config.device, world_size=self._dp_size)
         )
 
     def _dp_rows(self, inputs: ModelInput) -> int | None:
         rows = inputs.input_batch.num_tokens
-        if self._dp_size == 1:
+        if not self._sync_dp:
             return rows
         context = inputs.dp_context
         if context is None or len(context.token_counts) != self._dp_size or len(context.is_decode) != self._dp_size:
@@ -259,7 +274,7 @@ class MusaGraphRunner:
         rows = self._dp_rows(inputs)
         if rows is not None and inputs.dp_context is not None:
             decode = inputs.dp_context.is_decode
-            eligible = eligible and (decode[self._dp_rank] if self._independent_dp else all(decode))
+            eligible = eligible and (all(decode) if self._sync_dp else decode[self._dp_rank])
         capacity = self._bucket(rows) if rows is not None else None
         return eligible and capacity is not None and batch.num_tokens <= capacity
 
@@ -308,7 +323,7 @@ class MusaGraphRunner:
                 finally:
                     caller.wait_stream(self._stream)
 
-    def _update(self, entry: _GraphEntry, inputs: ModelInput) -> None:
+    def _update(self, entry: _GraphEntry, inputs: ModelInput, *, cross_stream: bool = True) -> None:
         # Entry keys fix tensor presence and non-token dimensions; DP counts
         # alone do not bound a materialized dummy's tensor length.
         for destination, source, axis in (
@@ -321,14 +336,24 @@ class MusaGraphRunner:
             assert destination is not None
             if source.shape[axis] > destination.shape[axis]:
                 raise ValueError("MUSA graph input exceeds its captured shape")
-            if self.config.device.type == "musa":
+            if cross_stream and self.config.device.type == "musa" and self._stream is not None:
                 source.record_stream(self._stream)
             count = source.shape[axis]
-            destination.narrow(axis, 0, count).copy_(source)
-            destination.narrow(axis, count, destination.shape[axis] - count).zero_()
+            tail = destination.shape[axis] - count
+            if tail == 0:
+                destination.copy_(source)
+            else:
+                destination.narrow(axis, 0, count).copy_(source)
+                destination.narrow(axis, count, tail).zero_()
         padding = entry.inputs.input_batch.is_padding
-        padding.fill_(True)
-        padding[: inputs.input_batch.num_tokens].fill_(False)
+        num_tokens = inputs.input_batch.num_tokens
+        if num_tokens != entry.last_num_tokens:
+            if num_tokens == padding.numel():
+                padding.zero_()
+            else:
+                padding.fill_(True)
+                padding[:num_tokens].fill_(False)
+            entry.last_num_tokens = num_tokens
         batch = replace(
             inputs.input_batch,
             input_ids=entry.inputs.input_ids,
@@ -478,12 +503,12 @@ class MusaGraphRunner:
 
     def execute(self, inputs: ModelInput) -> StageOutput:
         key, rows = self._entry_spec(inputs)
-        with self._lane():
+        with self._lock:
             if key not in self._entries:
                 raise RuntimeError("MUSA graph must be warmed up before replay")
             self._wait_for_host_load(inputs)
             entry = self._entries[key]
-            self._update(entry, inputs)
+            self._update(entry, inputs, cross_stream=False)
             entry.graph.replay()
             self.last_graph_rows = rows
             return self._trim(entry.output, inputs)

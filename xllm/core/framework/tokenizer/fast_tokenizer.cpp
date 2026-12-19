@@ -156,15 +156,21 @@ std::string decode_byte_level_piece(std::string_view token) {
 }  // namespace
 
 FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args)
+    : FastTokenizer(tokenizer_args, /*cached_vocab_size=*/0) {}
+
+FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args,
+                             size_t cached_vocab_size)
     : tokenizer_args_(tokenizer_args),
-      byte_level_decoder_(has_byte_level_decoder(tokenizer_args.vocab_file())) {
+      byte_level_decoder_(has_byte_level_decoder(tokenizer_args.vocab_file())),
+      vocab_size_(cached_vocab_size) {
   handle_ = tokenizers_new_from_path(tokenizer_args.vocab_file().c_str());
   CHECK(handle_ != nullptr)
       << "Failed to load tokenizer from file: " << tokenizer_args.vocab_file();
 }
 
 std::unique_ptr<Tokenizer> FastTokenizer::clone() const {
-  return std::make_unique<FastTokenizer>(tokenizer_args_);
+  return std::unique_ptr<Tokenizer>(new FastTokenizer(
+      tokenizer_args_, vocab_size_.load(std::memory_order_acquire)));
 }
 
 FastTokenizer::~FastTokenizer() { tokenizers_free(handle_); }
@@ -324,9 +330,12 @@ std::string FastTokenizer::id_to_token(int32_t id) const {
 }
 
 size_t FastTokenizer::vocab_size() const {
-  size_t size;
-  tokenizers_get_vocab_size(handle_, &size);
-  CHECK(size > 0) << "vocab_size must be greater than 0.";
+  size_t size = vocab_size_.load(std::memory_order_acquire);
+  if (size == 0) {
+    tokenizers_get_vocab_size(handle_, &size);
+    CHECK(size > 0) << "vocab_size must be greater than 0.";
+    vocab_size_.store(size, std::memory_order_release);
+  }
   return size;
 }
 

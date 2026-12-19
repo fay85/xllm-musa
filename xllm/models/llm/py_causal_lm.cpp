@@ -110,6 +110,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
 
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;
+  cp_group_ = parallel_args.cp_group_;
   cp_size_ = parallel_args.cp_size();
   cp_rank_ = parallel_args.cp_rank();
   layerwise_split_size_ = parallel_args.layerwise_split_size();
@@ -628,6 +629,10 @@ py::dict PyCausalLM::build_config_dict(
 #endif
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
   d["instance_role"] = DisaggPDConfig::get_instance().instance_role();
+  d["enable_prefix_cache"] =
+      KVCacheConfig::get_instance().enable_prefix_cache();
+  d["max_tokens_per_chunk_for_prefill"] =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
   d["enable_eplb"] = EPLBConfig::get_instance().enable_eplb();
   d["use_ctc"] = MultimodalConfig::get_instance().use_ctc();
   d["enable_mm_encoder_dp"] =
@@ -655,6 +660,7 @@ py::dict PyCausalLM::build_config_dict(
   d["moe_tp_rank"] = moe_tp_rank_;
   d["ep_size"] = ep_size_;
   d["ep_rank"] = ep_rank_;
+  d["has_mapping_data"] = !parallel_args.mapping_data().empty();
   d["requires_framework_kpool_tail"] =
       uses_npu_compressed_kpool_tail(model_args_);
   d["is_draft_engine"] = speculative_runtime_config.is_draft_engine;

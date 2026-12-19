@@ -40,6 +40,8 @@ limitations under the License.
 
 namespace xllm {
 
+struct BlockTransferInfo;
+
 // Abstract interface for a single-BlockType physical block pool (leaf).
 // Implemented by BlockManagerImpl (and its specialized leaf subclasses) and
 // wrapped by ConcurrentBlockManagerImpl when off-thread mutations occur.
@@ -80,6 +82,10 @@ class BlockManager {
                      const MMData& mm_data = MMData(),
                      const Slice<XXH3Key>& block_hashes = {}) = 0;
   virtual void cache(const std::vector<Block>& blocks) = 0;
+  virtual void publish_linear_checkpoint(
+      Sequence* /*seq*/,
+      KVCacheState& /*kv_state*/,
+      std::vector<BlockTransferInfo>* /*swap_transfers*/) {}
 
   virtual size_t num_blocks_in_prefix_cache() const = 0;
   virtual size_t num_free_blocks() const = 0;
@@ -94,6 +100,10 @@ class BlockManager {
   // pool). Used by RL sleep/wakeup: after deep sleep the KV physical memory is
   // discarded, so any cached prefix would point to garbage and must be dropped.
   virtual void reset_prefix_cache() = 0;
+
+  // Flush any deferred linear-state checkpoints buffered during prefill
+  // scheduling before prefix-cache matching or eviction observes them.
+  virtual void flush_pending_linear_checkpoints() {}
 
   const Options& options() const { return options_; }
 

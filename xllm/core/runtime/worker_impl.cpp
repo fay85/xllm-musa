@@ -87,6 +87,7 @@ limitations under the License.
 #if defined(USE_CUDA) || defined(USE_DCU) || defined(USE_MUSA)
 #include "platform/torch_profiler.h"
 #endif
+#include "core/runtime/musa/gdn_singlepass_runtime.h"
 #if defined(USE_MUSA)
 #include "kernels/musa/musa_ops_api.h"
 #elif defined(USE_CUDA) || defined(USE_DCU)
@@ -541,7 +542,9 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
 
 CausalLM* WorkerImpl::get_causal_lm() const { return model_.get(); }
 
-WorkerImpl::~WorkerImpl() = default;
+WorkerImpl::~WorkerImpl() {
+  xllm::gdn_singlepass::maybe_unregister_gdn_checkpoint_pool(kv_caches_);
+}
 
 folly::SemiFuture<EmbeddingDeliveryAcceptance>
 WorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan /*plan*/) {
@@ -789,6 +792,13 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     }
   } else {
     allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
+    xllm::gdn_singlepass::maybe_init_gdn_checkpoint_pool(
+        kv_caches_,
+        options_,
+        is_spec_draft_,
+        enable_linear_attention,
+        kv_cache_shape,
+        create_options.device().is_cpu());
     const auto state_specs = model_request_state_specs(
         args, dtype_, options_.num_speculative_tokens());
     if (!state_specs.empty()) {
@@ -1431,6 +1441,11 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
   if (is_prefill && params.parallel.layer_wise_load_synchronizer != nullptr) {
     CHECK(params.synchronize_all_layers())
         << "failed to wait for Host cache load before LINEAR state restore";
+  }
+  if (Platform::is_musa() &&
+      xllm::gdn_singlepass::maybe_prepare_musa_gdn_checkpoint_cache(
+          kv_caches_, params, reads_distinct_state)) {
+    return;
   }
   const std::vector<int32_t>& write_ids = params.embedding.linear_state_ids;
   const std::vector<int32_t>& read_ids = params.embedding.linear_state_read_ids;
@@ -2372,8 +2387,19 @@ std::shared_ptr<const JsonObjectGrammar> WorkerImpl::ensure_json_object_grammar(
 }
 
 void WorkerImpl::apply_kv_block_swaps(const ModelInputParams& input_params) {
+  std::vector<BlockTransferInfo> regular_swaps;
+  bool has_private_transfers = false;
+  if (Platform::is_musa() && !xllm::gdn_singlepass::filter_musa_private_swaps(
+                                 input_params.block_copy.swap_blocks,
+                                 &regular_swaps,
+                                 &has_private_transfers)) {
+    return;
+  }
+  const auto& swaps_to_apply =
+      Platform::is_musa() ? regular_swaps : input_params.block_copy.swap_blocks;
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
-  if (::xllm::BeamSearchConfig::get_instance().enable_block_copy_kernel() &&
+  if (!has_private_transfers &&
+      ::xllm::BeamSearchConfig::get_instance().enable_block_copy_kernel() &&
       can_use_cuda_block_copy_kernel(input_params)) {
     execute_cuda_block_copy_kernel(input_params);
     return;
@@ -2404,7 +2430,7 @@ void WorkerImpl::apply_kv_block_swaps(const ModelInputParams& input_params) {
   src_indices.reserve(input_params.block_copy.swap_blocks.size());
   dst_indices.reserve(input_params.block_copy.swap_blocks.size());
 
-  for (const auto& block : input_params.block_copy.swap_blocks) {
+  for (const auto& block : swaps_to_apply) {
     src_indices.push_back(block.src_block_id);
     dst_indices.push_back(block.dst_block_id);
   }

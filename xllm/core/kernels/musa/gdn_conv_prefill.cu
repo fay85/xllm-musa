@@ -150,28 +150,21 @@ __global__ void _gdn_conv_prefill_kernel(GdnConvPrefillParams params) {
           _unpack_bf16(history1[element]) * _unpack_bf16(taps[element][1]) +
           _unpack_bf16(history2[element]) * _unpack_bf16(taps[element][2]) +
           _unpack_bf16(row[element]) * _unpack_bf16(taps[element][3]);
-      value = value / (1.0f + expf(-value));
+      constexpr float kLog2e = 1.4426950408889634f;
+      value = value / (1.0f + exp2f(-value * kLog2e));
       rounded[element] = _pack_bf16(value);
     }
     if (normalize_head) {
-      // One warp owns a 128-wide head. Each eight-lane group reconstructs
-      // the same 32 serial products as local packing, then XOR 2/1 across
-      // its four partial sums (XOR 16/8 in this pack4 lane layout).
-      const int32_t chunk_base = (static_cast<int32_t>(threadIdx.x) & 31) & ~7;
       float sum = 0.0f;
 #pragma unroll
-      for (int32_t source = 0; source < 8; ++source) {
-#pragma unroll
-        for (int32_t element = 0; element < 4; ++element) {
-          const float value = __shfl_sync(0xffffffffu,
-                                          _unpack_bf16(rounded[element]),
-                                          chunk_base + source,
-                                          32);
-          sum += value * value;
-        }
+      for (int32_t element = 0; element < 4; ++element) {
+        const float value = _unpack_bf16(rounded[element]);
+        sum += value * value;
       }
-      sum += __shfl_xor_sync(0xffffffffu, sum, 16, 32);
-      sum += __shfl_xor_sync(0xffffffffu, sum, 8, 32);
+#pragma unroll
+      for (int32_t shift = 16; shift > 0; shift >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, shift, 32);
+      }
       const float inverse_norm = rsqrtf(sum + 1e-6f);
 #pragma unroll
       for (int32_t element = 0; element < 4; ++element) {

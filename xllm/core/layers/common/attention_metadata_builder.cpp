@@ -181,21 +181,28 @@ void populate_fa3_attention_metadata(
   }
   attn_metadata.kv_cu_seq_lens = to_int32_contiguous(kv_cu_seq_lens);
 
-  if (!attn_metadata.fa3_metadata.paged_kv_indptr_host.defined()) {
-    attn_metadata.fa3_metadata.paged_kv_indptr_host = to_host_int32_contiguous(
-        resolve_paged_kv_source(params.attention.host.paged_kv_indptr,
-                                params.attention.device.paged_kv_indptr));
-  }
-  if (!attn_metadata.fa3_metadata.paged_kv_indices_host.defined()) {
-    attn_metadata.fa3_metadata.paged_kv_indices_host = to_host_int32_contiguous(
-        resolve_paged_kv_source(params.attention.host.paged_kv_indices,
-                                params.attention.device.paged_kv_indices));
-  }
-  if (!attn_metadata.fa3_metadata.paged_kv_last_page_len_host.defined()) {
-    attn_metadata.fa3_metadata.paged_kv_last_page_len_host =
-        to_host_int32_contiguous(resolve_paged_kv_source(
-            params.attention.host.paged_kv_last_page_len,
-            params.attention.device.paged_kv_last_page_len));
+  const bool is_eager_prefill =
+      (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
+      !attn_metadata.enable_cuda_graph;
+  if (!is_eager_prefill) {
+    if (!attn_metadata.fa3_metadata.paged_kv_indptr_host.defined()) {
+      attn_metadata.fa3_metadata.paged_kv_indptr_host =
+          to_host_int32_contiguous(
+              resolve_paged_kv_source(params.attention.host.paged_kv_indptr,
+                                      params.attention.device.paged_kv_indptr));
+    }
+    if (!attn_metadata.fa3_metadata.paged_kv_indices_host.defined()) {
+      attn_metadata.fa3_metadata.paged_kv_indices_host =
+          to_host_int32_contiguous(resolve_paged_kv_source(
+              params.attention.host.paged_kv_indices,
+              params.attention.device.paged_kv_indices));
+    }
+    if (!attn_metadata.fa3_metadata.paged_kv_last_page_len_host.defined()) {
+      attn_metadata.fa3_metadata.paged_kv_last_page_len_host =
+          to_host_int32_contiguous(resolve_paged_kv_source(
+              params.attention.host.paged_kv_last_page_len,
+              params.attention.device.paged_kv_last_page_len));
+    }
   }
 
   if (attn_mask.has_value() && attn_mask->dim() == 1) {
@@ -206,19 +213,32 @@ void populate_fa3_attention_metadata(
     attn_metadata.block_table =
         to_int32_contiguous(params.attention.device.block_tables);
   }
-  if (params.attention.device.q_seq_lens.defined()) {
-    attn_metadata.q_seq_lens =
-        q_device_lengths_are_cumulative
-            ? to_int32_contiguous(
-                  torch::diff(params.attention.device.q_seq_lens))
-            : to_int32_contiguous(params.attention.device.q_seq_lens);
+  if ((attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
+      params.attention.device.q_seq_lens.defined()) {
+    if (q_device_lengths_are_cumulative &&
+        params.attention.device.q_seq_lens.numel() == 2) {
+      attn_metadata.q_seq_lens = to_int32_contiguous(
+          params.attention.device.q_seq_lens.narrow(0, 1, 1));
+    } else {
+      attn_metadata.q_seq_lens =
+          q_device_lengths_are_cumulative
+              ? to_int32_contiguous(
+                    torch::diff(params.attention.device.q_seq_lens))
+              : to_int32_contiguous(params.attention.device.q_seq_lens);
+    }
   }
   if (params.attention.device.kv_seq_lens.defined()) {
-    attn_metadata.kv_seq_lens =
-        kv_device_lengths_are_cumulative
-            ? to_int32_contiguous(
-                  torch::diff(params.attention.device.kv_seq_lens))
-            : to_int32_contiguous(params.attention.device.kv_seq_lens);
+    if (kv_device_lengths_are_cumulative &&
+        params.attention.device.kv_seq_lens.numel() == 2) {
+      attn_metadata.kv_seq_lens = to_int32_contiguous(
+          params.attention.device.kv_seq_lens.narrow(0, 1, 1));
+    } else {
+      attn_metadata.kv_seq_lens =
+          kv_device_lengths_are_cumulative
+              ? to_int32_contiguous(
+                    torch::diff(params.attention.device.kv_seq_lens))
+              : to_int32_contiguous(params.attention.device.kv_seq_lens);
+    }
   }
 }
 #endif

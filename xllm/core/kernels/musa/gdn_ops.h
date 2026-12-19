@@ -75,7 +75,9 @@ struct MateGatedDeltaRulePrefillParams {
   torch::Tensor v;
   torch::Tensor g;
   torch::Tensor beta;
+  std::optional<float> scale = std::nullopt;
   std::optional<torch::Tensor> initial_state = std::nullopt;
+  std::optional<torch::Tensor> has_initial_state = std::nullopt;
   std::optional<torch::Tensor> cu_seqlens = std::nullopt;
   std::optional<std::vector<int32_t>> cu_seqlens_host = std::nullopt;
   std::optional<torch::Tensor> output = std::nullopt;
@@ -83,6 +85,9 @@ struct MateGatedDeltaRulePrefillParams {
   std::optional<torch::Tensor> kkt_output = std::nullopt;
   bool use_qk_l2norm_in_kernel = true;
   bool allow_inplace_qk_l2norm = false;
+  bool use_fixed_token_capacity = false;
+  int32_t interior_ckpt_chunk_idx = -1;
+  std::optional<torch::Tensor> interior_ckpt_state = std::nullopt;
 };
 
 struct MateGatedDeltaRuleDecodeParams {
@@ -167,6 +172,11 @@ torch::Tensor recurrent_gated_delta_rule(
     const std::optional<torch::Tensor>& num_accepted_tokens,
     const std::optional<torch::Tensor>& g,
     const std::optional<torch::Tensor>& gk);
+
+bool mate_gdn_prefill_inline_ckpt_available(int64_t num_q_heads,
+                                            int64_t num_v_heads,
+                                            torch::ScalarType dtype,
+                                            bool need_initial_state_mask);
 
 std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     MateGatedDeltaRulePrefillParams& params);

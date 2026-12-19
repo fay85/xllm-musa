@@ -91,6 +91,7 @@ BlockManagerOptions make_device_leaf_options(
                                  : default_stride;
       opts.num_blocks(num_blocks)
           .linear_checkpoint_stride(stride)
+          .num_linear_ckpt_slots(pool_options.num_linear_ckpt_slots())
           .hash_block_size(pool_options.physical_kv_block_size());
       return opts;
     }

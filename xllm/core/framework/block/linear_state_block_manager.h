@@ -35,7 +35,7 @@ bool last_decode_step_crosses_checkpoint(const Sequence& sequence,
 std::optional<size_t> last_decode_step_checkpoint_row(const Sequence& sequence,
                                                       size_t checkpoint_stride);
 
-class LinearStateBlockManager final : public BlockManagerImpl {
+class LinearStateBlockManager : public BlockManagerImpl {
  public:
   explicit LinearStateBlockManager(const Options& options);
   ~LinearStateBlockManager() override = default;

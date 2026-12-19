@@ -94,6 +94,9 @@ class PrefixCache {
   size_t insert(Slice<Block> blocks);
 
   // Evict up to `n_blocks` LRU-oldest entries. Returns the number evicted.
+  Block find(const XXH3Key& hash);
+  bool contains(const XXH3Key& hash) const;
+
   virtual size_t evict(size_t n_blocks);
 
   virtual size_t num_blocks() const {

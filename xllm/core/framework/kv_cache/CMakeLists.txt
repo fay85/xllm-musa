@@ -32,8 +32,10 @@ cc_library(
     cache_layout_types.h
     kv_cache_capacity.h
     kv_cache_estimation.h
+    musa/gdn_ckpt_estimation.h
   SRCS
     kv_cache_estimation.cpp
+    musa/gdn_ckpt_estimation.cpp
   DEPS
     :common
     :deepseek_v4_cache_layout

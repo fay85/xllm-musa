@@ -93,6 +93,7 @@ class BlockManagerOptions final {
   // LINEAR leaf / speculative decode configuration
   // Token stride between LINEAR prefix-cache / offload checkpoints.
   PROPERTY(int32_t, linear_checkpoint_stride) = 0;
+  PROPERTY(uint32_t, num_linear_ckpt_slots) = 0;
   // Number of speculative tokens for MTP/DSpark/DFlash decode.
   PROPERTY(uint32_t, num_speculative_tokens) = 0;
 

@@ -50,6 +50,7 @@ limitations under the License.
 #include "framework/kv_cache/host_cache_plan.h"
 #include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/kv_cache/musa/gdn_ckpt_estimation.h"
 #include "runtime/worker_client.h"
 
 namespace xllm {
@@ -312,6 +313,22 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
         LOG(FATAL) << "Unsupported HBM BlockType "
                    << static_cast<int32_t>(type);
     }
+  }
+
+  if (Platform::is_musa() && pools.contains(BlockType::LINEAR)) {
+    const int64_t max_linear_slots =
+        runtime_options.max_linear_state_cache_slots() > 0
+            ? runtime_options.max_linear_state_cache_slots()
+            : ::xllm::KVCacheConfig::get_instance()
+                  .max_linear_state_cache_slots();
+    block_options.num_linear_ckpt_slots(
+        musa::resolve_gdn_int8_ckpt_slots_for_pool(
+            block_options.enable_prefix_cache(),
+            runtime_options.instance_role(),
+            runtime_options.is_draft_engine(),
+            max_linear_slots,
+            pools.at(BlockType::LINEAR),
+            runtime_options.kv_cache_dtype()));
   }
 
   const auto kv = hbm.find(BlockType::KV);

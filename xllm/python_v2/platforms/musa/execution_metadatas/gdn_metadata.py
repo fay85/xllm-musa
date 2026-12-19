@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -40,12 +40,43 @@ class GdnMetadata:
     has_initial_state: torch.Tensor
     cu_seqlens: torch.Tensor
     is_prefill: bool
+    read_state_ids_host_values: tuple[int, ...] | None = field(default=None, kw_only=True)
+    write_state_ids_host_values: tuple[int, ...] | None = field(default=None, kw_only=True)
+    cu_seqlens_host: tuple[int, ...] | None = field(default=None, kw_only=True)
+    validity_host_values: tuple[bool, ...] | None = field(default=None, kw_only=True)
+    prefill_slots: torch.Tensor | None = field(default=None, kw_only=True)
+    prefill_valid: torch.Tensor | None = field(default=None, kw_only=True)
+    pcp_recv_valid: torch.Tensor | None = field(default=None, kw_only=True)
+
+    def get_prefill_slots(self) -> torch.Tensor:
+        if self.prefill_slots is None:
+            object.__setattr__(
+                self,
+                "prefill_slots",
+                torch.where(self.write_state_indices > 0, self.write_state_indices, -1),
+            )
+        return self.prefill_slots
+
+    def get_prefill_valid(self) -> torch.Tensor:
+        if self.prefill_valid is None:
+            object.__setattr__(
+                self,
+                "prefill_valid",
+                self.has_initial_state & (self.read_state_indices > 0),
+            )
+        return self.prefill_valid
+
+    def get_pcp_recv_valid(self) -> torch.Tensor:
+        if self.pcp_recv_valid is None:
+            object.__setattr__(self, "pcp_recv_valid", self.write_state_indices > 0)
+        return self.pcp_recv_valid
 
 
 @dataclass(frozen=True, slots=True)
 class GdnSpecVerifyMetadata(GdnMetadata):
     query_width: int
     checkpoint_read_indices: torch.Tensor  # int32 physical rows for MATE recurrence.
+    checkpoint_write_indices: torch.Tensor  # int32 [requests, width] checkpoint slots.
     conv_state_indices: torch.Tensor  # int64 slot IDs for native Conv.
     conv_num_accepted_tokens: torch.Tensor  # int64 counts for native Conv.
     conv_state_indices_i32: torch.Tensor | None = None
@@ -62,6 +93,8 @@ def _spec_verify_metadata(
     has_initial = read > 0
     active = write > 0
     checkpoint_read = torch.where(active, torch.where(has_initial, read * width + accepted - 1, 0), -1)
+    offsets = torch.arange(width, device=read.device, dtype=torch.int32).unsqueeze(0)
+    checkpoint_write = torch.where(active.unsqueeze(1), write.unsqueeze(1) * width + offsets, -1)
     return GdnSpecVerifyMetadata(
         state_caches=caches,
         read_state_indices=read,
@@ -71,6 +104,7 @@ def _spec_verify_metadata(
         is_prefill=False,
         query_width=width,
         checkpoint_read_indices=checkpoint_read,
+        checkpoint_write_indices=checkpoint_write,
         conv_state_indices=torch.where(active, write, -1).to(torch.int64),
         conv_num_accepted_tokens=accepted.to(torch.int64),
         conv_state_indices_i32=torch.where(active, write, -1).to(torch.int32),
@@ -101,6 +135,25 @@ class GdnMetadataBuilder:
         self._conv_kernel_size = conv_kernel_size
         self._ssm_shape = (value_heads, value_dim, key_dim)
         self._caches: dict[int, GdnStateCache] = {}
+        self._cache_device: torch.device | None = None
+        self._verify_offsets_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._int32_scalar_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+    def _verify_offsets(self, device: torch.device, width: int) -> torch.Tensor:
+        key = (device, width)
+        offsets = self._verify_offsets_cache.get(key)
+        if offsets is None:
+            offsets = torch.arange(width, device=device, dtype=torch.int32).unsqueeze(0)
+            self._verify_offsets_cache[key] = offsets
+        return offsets
+
+    def _int32_scalar(self, device: torch.device, value: int) -> torch.Tensor:
+        key = (device, value)
+        tensor = self._int32_scalar_cache.get(key)
+        if tensor is None:
+            tensor = torch.tensor(value, device=device, dtype=torch.int32)
+            self._int32_scalar_cache[key] = tensor
+        return tensor
 
     @classmethod
     def from_config(cls, config: Mapping[str, object]) -> GdnMetadataBuilder | None:
@@ -150,13 +203,14 @@ class GdnMetadataBuilder:
                 raise ValueError("MUSA GDN state pools must use contiguous storage")
             bound[layer] = GdnStateCache(conv, ssm, stride)
         self._caches = bound
+        self._cache_device = next(iter(bound.values())).conv_state.device if bound else None
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
         if not isinstance(metadata, AttentionMetadataView):
             raise TypeError("GDN requires MUSA attention metadata")
         if not self._caches:
             raise RuntimeError("GDN state caches must be bound before execution")
-        if any(cache.conv_state.device != input_batch.input_ids.device for cache in self._caches.values()):
+        if self._cache_device != input_batch.input_ids.device:
             raise ValueError("GDN state cache device disagrees with the input")
         if metadata.is_spec_verify and not input_batch.is_dummy:
             return self._build_spec_verify(input_batch, metadata)
@@ -193,8 +247,25 @@ class GdnMetadataBuilder:
             cu = torch.tensor(boundaries, dtype=torch.int32, device=device)
         if cu.shape != (rows + 1,):
             raise ValueError(f"GDN cumulative query boundaries require shape {(rows + 1,)}, got {tuple(cu.shape)}")
+        read_ids_host = None if dummy_query else metadata.linear_state_read_ids_host_values
+        write_ids_host = None if dummy_query else metadata.linear_state_write_ids_host_values
+        cu_seqlens_host = (
+            ((0, input_batch.num_tokens) if dummy_query else tuple(int(x) for x in input_batch.query_start_loc))
+            if prefill
+            else None
+        )
+        validity_host = None if dummy_query else metadata.linear_state_validity_host_values
         return GdnMetadata(
-            self._caches, read, write, initial.to(device=device, dtype=torch.bool), cu.contiguous(), prefill
+            self._caches,
+            read,
+            write,
+            initial.to(device=device, dtype=torch.bool),
+            cu.contiguous(),
+            prefill,
+            read_state_ids_host_values=read_ids_host,
+            write_state_ids_host_values=write_ids_host,
+            cu_seqlens_host=cu_seqlens_host,
+            validity_host_values=validity_host,
         )
 
     def _build_spec_verify(self, batch: InputBatch, metadata: AttentionMetadataView) -> GdnSpecVerifyMetadata:
@@ -234,8 +305,23 @@ class GdnMetadataBuilder:
                 raise ValueError("GDN verify graph capacities must contain complete queries")
             requests = rows // current.query_width
             indices = torch.zeros(requests, dtype=torch.int32, device=device)
+            read_src = (
+                metadata.linear_state_read_indices
+                if metadata.linear_state_read_indices is not None
+                else metadata.linear_state_indices
+            )
+            write_src = (
+                metadata.linear_state_write_indices
+                if metadata.linear_state_write_indices is not None
+                else metadata.linear_state_indices
+            )
+            separate_rw = read_src is not None and write_src is not None and read_src.data_ptr() != write_src.data_ptr()
             return _spec_verify_metadata(
-                self._caches, indices, indices.clone(), torch.ones_like(indices), current.query_width
+                self._caches,
+                indices,
+                indices.clone() if separate_rw else indices,
+                torch.ones_like(indices),
+                current.query_width,
             )
         return GdnMetadata(
             self._caches,
@@ -249,34 +335,137 @@ class GdnMetadataBuilder:
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
         if not isinstance(persistent_metadata, GdnMetadata):
             raise TypeError("GDN received invalid persistent metadata")
-        current = (
-            self._build_spec_verify(input_batch, metadata)
-            if isinstance(persistent_metadata, GdnSpecVerifyMetadata) and getattr(metadata, "is_spec_verify", False)
-            else self.build(input_batch, metadata)
-        )
+        if not isinstance(metadata, AttentionMetadataView):
+            raise TypeError("GDN requires MUSA attention metadata")
+        if not self._caches:
+            raise RuntimeError("GDN state caches must be bound before execution")
+        if isinstance(persistent_metadata, GdnSpecVerifyMetadata):
+            if not metadata.is_spec_verify and not input_batch.is_dummy:
+                raise ValueError("GDN graph phase changed")
+            width = persistent_metadata.query_width
+            capacity = persistent_metadata.read_state_indices.numel()
+            if input_batch.num_tokens_after_padding != capacity * width:
+                raise ValueError("GDN graph capacity changed")
+            dummy = input_batch.is_dummy and input_batch.num_reqs == 0
+            requests = 1 if dummy else input_batch.num_reqs
+            if (
+                requests <= 0
+                or requests > capacity
+                or (not dummy and input_batch.num_scheduled_tokens != (width,) * requests)
+            ):
+                raise ValueError("GDN verify requires one equal-width token block per request")
+            device = input_batch.input_ids.device
+            shared_rw = (
+                persistent_metadata.read_state_indices.data_ptr() == persistent_metadata.write_state_indices.data_ptr()
+            )
+            if dummy:
+                persistent_metadata.write_state_indices.zero_()
+                if not shared_rw:
+                    persistent_metadata.read_state_indices.zero_()
+                persistent_metadata.has_initial_state.zero_()
+                persistent_metadata.checkpoint_read_indices.fill_(-1)
+                persistent_metadata.checkpoint_write_indices.fill_(-1)
+                persistent_metadata.conv_state_indices.fill_(-1)
+                if persistent_metadata.conv_state_indices_i32 is not None:
+                    persistent_metadata.conv_state_indices_i32.fill_(-1)
+                persistent_metadata.conv_num_accepted_tokens.fill_(1)
+                return
+            common = metadata.linear_state_indices
+            read = metadata.linear_state_read_indices if metadata.linear_state_read_indices is not None else common
+            write = metadata.linear_state_write_indices if metadata.linear_state_write_indices is not None else common
+            accepted = metadata.num_accepted_tokens
+            if read is None or write is None or accepted is None:
+                raise ValueError("GDN verify requires state indices and accepted-token counts")
+            if read.shape != (requests,) or write.shape != (requests,) or accepted.shape != (requests,):
+                raise ValueError("GDN verify state indices and acceptance must be request-scoped")
+            if shared_rw and read.data_ptr() != write.data_ptr():
+                raise ValueError("GDN verify graph requires matching read/write state indices")
+            if (
+                device.type == "musa"
+                and read.device == device
+                and write.device == device
+                and accepted.device == device
+                and read.dtype in (torch.int32, torch.int64)
+                and write.dtype in (torch.int32, torch.int64)
+                and accepted.dtype in (torch.int32, torch.int64)
+                and hasattr(torch.ops.xllm_ops, "update_gdn_verify_metadata")
+            ):
+                torch.ops.xllm_ops.update_gdn_verify_metadata(
+                    read if read.is_contiguous() else read.contiguous(),
+                    write if write.is_contiguous() else write.contiguous(),
+                    accepted if accepted.is_contiguous() else accepted.contiguous(),
+                    persistent_metadata.read_state_indices,
+                    persistent_metadata.write_state_indices,
+                    persistent_metadata.has_initial_state,
+                    persistent_metadata.checkpoint_read_indices,
+                    persistent_metadata.checkpoint_write_indices,
+                    persistent_metadata.conv_state_indices,
+                    persistent_metadata.conv_state_indices_i32,
+                    persistent_metadata.conv_num_accepted_tokens,
+                    width,
+                    requests,
+                    capacity,
+                    shared_rw,
+                )
+                return
+            r_dst = persistent_metadata.read_state_indices[:requests]
+            w_dst = persistent_metadata.write_state_indices[:requests]
+            init_dst = persistent_metadata.has_initial_state[:requests]
+            w_dst.copy_(write)
+            if not shared_rw:
+                r_dst.copy_(read)
+            torch.gt(r_dst, 0, out=init_dst)
+            active = w_dst > 0
+            accepted_i32 = accepted if accepted.dtype == torch.int32 else accepted.to(dtype=torch.int32)
+            zero = self._int32_scalar(device, 0)
+            minus_one = self._int32_scalar(device, -1)
+            ckpt_read_src = torch.where(init_dst, r_dst * width + accepted_i32 - 1, zero)
+            torch.where(active, ckpt_read_src, minus_one, out=persistent_metadata.checkpoint_read_indices[:requests])
+            offsets = self._verify_offsets(device, width)
+            torch.where(
+                active.unsqueeze(1),
+                w_dst.unsqueeze(1) * width + offsets,
+                minus_one,
+                out=persistent_metadata.checkpoint_write_indices[:requests],
+            )
+            conv_i32_dst = (
+                persistent_metadata.conv_state_indices_i32[:requests]
+                if persistent_metadata.conv_state_indices_i32 is not None
+                else None
+            )
+            if conv_i32_dst is not None:
+                torch.where(active, w_dst, minus_one, out=conv_i32_dst)
+                persistent_metadata.conv_state_indices[:requests].copy_(conv_i32_dst)
+            else:
+                persistent_metadata.conv_state_indices[:requests].copy_(torch.where(active, w_dst, minus_one))
+            persistent_metadata.conv_num_accepted_tokens[:requests].copy_(accepted)
+            if requests < capacity:
+                persistent_metadata.write_state_indices[requests:].zero_()
+                if not shared_rw:
+                    persistent_metadata.read_state_indices[requests:].zero_()
+                persistent_metadata.has_initial_state[requests:].zero_()
+                persistent_metadata.checkpoint_read_indices[requests:].fill_(-1)
+                persistent_metadata.checkpoint_write_indices[requests:].fill_(-1)
+                persistent_metadata.conv_state_indices[requests:].fill_(-1)
+                if persistent_metadata.conv_state_indices_i32 is not None:
+                    persistent_metadata.conv_state_indices_i32[requests:].fill_(-1)
+                persistent_metadata.conv_num_accepted_tokens[requests:].fill_(1)
+            return
+
+        current = self.build(input_batch, metadata)
         if current.is_prefill and not input_batch.is_dummy:
             raise ValueError("Prefill cannot update decode graph metadata")
         capacity = persistent_metadata.read_state_indices.numel()
-        width = persistent_metadata.query_width if isinstance(persistent_metadata, GdnSpecVerifyMetadata) else 1
-        if isinstance(current, GdnSpecVerifyMetadata) != isinstance(persistent_metadata, GdnSpecVerifyMetadata):
+        if isinstance(current, GdnSpecVerifyMetadata):
             raise ValueError("GDN graph phase changed")
-        if input_batch.num_tokens_after_padding != capacity * width:
+        if input_batch.num_tokens_after_padding != capacity:
             raise ValueError("GDN graph capacity changed")
+        source_n = current.read_state_indices.numel()
         for destination, source in (
             (persistent_metadata.read_state_indices, current.read_state_indices),
             (persistent_metadata.write_state_indices, current.write_state_indices),
             (persistent_metadata.has_initial_state, current.has_initial_state),
         ):
-            destination.zero_()
-            destination[: source.numel()].copy_(source)
-        if isinstance(persistent_metadata, GdnSpecVerifyMetadata):
-            pairs = [
-                (persistent_metadata.checkpoint_read_indices, current.checkpoint_read_indices, -1),
-                (persistent_metadata.conv_state_indices, current.conv_state_indices, -1),
-                (persistent_metadata.conv_num_accepted_tokens, current.conv_num_accepted_tokens, 1),
-            ]
-            if persistent_metadata.conv_state_indices_i32 is not None and current.conv_state_indices_i32 is not None:
-                pairs.append((persistent_metadata.conv_state_indices_i32, current.conv_state_indices_i32, -1))
-            for destination, source, padding in pairs:
-                destination.fill_(padding)
-                destination[: source.numel()].copy_(source)
+            if source_n < capacity:
+                destination[source_n:].zero_()
+            destination[:source_n].copy_(source)
