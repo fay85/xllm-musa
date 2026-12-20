@@ -15,7 +15,10 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 
 #include "core/common/instance_role_util.h"
@@ -24,6 +27,57 @@ limitations under the License.
 #include "scheduler/scheduler_policy.h"
 
 namespace xllm {
+
+namespace {
+
+struct PrefillDeferConfig {
+  int64_t max_wait_ms = 0;
+  int64_t min_batch = 0;
+  int64_t min_decode_steps = 0;
+  int64_t max_decode_steps = 0;
+  size_t min_decode_reqs = 1;
+
+  bool enabled() const { return max_wait_ms > 0 || min_decode_steps > 0; }
+};
+
+int64_t read_nonneg_env_i64(const char* name, int64_t default_val) {
+  const char* raw = std::getenv(name);
+  if (raw == nullptr || raw[0] == '\0') {
+    return default_val;
+  }
+  char* end = nullptr;
+  const long long parsed = std::strtoll(raw, &end, 10);
+  if (end == raw || parsed < 0) {
+    return default_val;
+  }
+  return static_cast<int64_t>(parsed);
+}
+
+const PrefillDeferConfig& get_prefill_defer_config() {
+  static const PrefillDeferConfig kConfig = []() {
+    PrefillDeferConfig cfg;
+    cfg.max_wait_ms = read_nonneg_env_i64("XLLM_PREFILL_DEFER_MAX_WAIT_MS", 0);
+    cfg.min_batch = read_nonneg_env_i64("XLLM_PREFILL_DEFER_MIN_BATCH", 0);
+    cfg.min_decode_steps =
+        read_nonneg_env_i64("XLLM_PREFILL_DEFER_MIN_DECODE_STEPS", 0);
+    cfg.max_decode_steps =
+        read_nonneg_env_i64("XLLM_PREFILL_DEFER_MAX_DECODE_STEPS", 0);
+    cfg.min_decode_reqs = static_cast<size_t>(std::max<int64_t>(
+        1, read_nonneg_env_i64("XLLM_PREFILL_DEFER_MIN_DECODE_REQS", 1)));
+    if (cfg.enabled()) {
+      LOG(INFO) << "PrefillFirstPolicy decode-protected prefill coalescing "
+                   "enabled: max_wait_ms="
+                << cfg.max_wait_ms << ", min_batch=" << cfg.min_batch
+                << ", min_decode_steps=" << cfg.min_decode_steps
+                << ", max_decode_steps=" << cfg.max_decode_steps
+                << ", min_decode_reqs=" << cfg.min_decode_reqs;
+    }
+    return cfg;
+  }();
+  return kConfig;
+}
+
+}  // namespace
 
 // =============================================================================
 // PrefillFirstPolicy::schedule
@@ -111,32 +165,82 @@ void PrefillFirstPolicy::schedule(
   }
 
   // === Schedule phase ===
-  budget.latency_budget = options_.max_global_ttft_ms();
+  auto run_prefill_phase = [&]() {
+    budget.latency_budget = options_.max_global_ttft_ms();
 
-  // Compute urgency + reorder for both prefill queues together.
-  adjust_latency_budget_and_reorder(&state.chunk_queue,
-                                    &state.prefill_queue,
-                                    budget.latency_budget,
-                                    /*for_prefill=*/true,
-                                    state);
+    // Compute urgency + reorder for both prefill queues together.
+    adjust_latency_budget_and_reorder(&state.chunk_queue,
+                                      &state.prefill_queue,
+                                      budget.latency_budget,
+                                      /*for_prefill=*/true,
+                                      state);
 
-  // Schedule chunked prefill continuations first (they already have partial
-  // KV).
-  std::vector<size_t> reserved_full_footprint(
-      static_cast<size_t>(state.options.dp_size()), 0);
-  schedule_prefill_from_queue(
-      &state.chunk_queue, state, budget, finished, reserved_full_footprint);
-  // Then host restores, after in-flight restores in chunk_queue progressed.
-  schedule_decode_restore(state, budget);
-  // Then new prefill requests.
-  schedule_prefill_from_queue(
-      &state.prefill_queue, state, budget, finished, reserved_full_footprint);
+    // Schedule chunked prefill continuations first (they already have partial
+    // KV).
+    std::vector<size_t> reserved_full_footprint(
+        static_cast<size_t>(state.options.dp_size()), 0);
+    schedule_prefill_from_queue(
+        &state.chunk_queue, state, budget, finished, reserved_full_footprint);
+    // Then host restores, after in-flight restores in chunk_queue progressed.
+    schedule_decode_restore(state, budget);
+    // Then new prefill requests.
+    schedule_prefill_from_queue(
+        &state.prefill_queue, state, budget, finished, reserved_full_footprint);
 
-  if (!state.running_sequences.empty()) {
-    state.last_step_prefill = true;
+    if (!state.running_sequences.empty()) {
+      state.last_step_prefill = true;
+      decode_steps_since_prefill_ = 0;
+      prefill_defer_active_ = false;
+      deferred_decode_steps_ = 0;
+    }
+  };
+
+  const auto& defer_cfg = get_prefill_defer_config();
+  bool defer_prefill = false;
+  const size_t waiting_prefills =
+      state.prefill_queue.size() + state.chunk_queue.size();
+  const bool has_waiting_prefill = waiting_prefills > 0;
+  const bool has_enough_decode =
+      state.decode_queue.size() >= defer_cfg.min_decode_reqs;
+
+  if (defer_cfg.enabled() && has_waiting_prefill && has_enough_decode &&
+      !is_pd_prefill_role(state.options)) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!prefill_defer_active_) {
+      prefill_defer_active_ = true;
+      prefill_defer_start_ = now;
+      deferred_decode_steps_ = 0;
+    }
+    const int64_t waited_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - prefill_defer_start_)
+            .count();
+    const bool hit_min_decode =
+        decode_steps_since_prefill_ >= defer_cfg.min_decode_steps;
+    const bool hit_batch_target =
+        defer_cfg.min_batch > 0 &&
+        static_cast<int64_t>(waiting_prefills) >= defer_cfg.min_batch;
+    const bool hit_max_wait =
+        defer_cfg.max_wait_ms > 0 && waited_ms >= defer_cfg.max_wait_ms;
+    const bool hit_max_steps =
+        defer_cfg.max_decode_steps > 0 &&
+        deferred_decode_steps_ >= defer_cfg.max_decode_steps;
+    if (!hit_min_decode) {
+      defer_prefill = true;
+    } else if (defer_cfg.max_wait_ms > 0 && !hit_batch_target &&
+               !hit_max_wait && !hit_max_steps) {
+      defer_prefill = true;
+    }
+  } else if (!has_waiting_prefill) {
+    prefill_defer_active_ = false;
+    deferred_decode_steps_ = 0;
   }
 
-  // If no prefill sequences were scheduled, try decode.
+  if (!defer_prefill) {
+    run_prefill_phase();
+  }
+
+  // If prefill was deferred or no prefill sequences were scheduled, try decode.
   if (state.running_sequences.empty()) {
     budget.latency_budget = options_.max_global_tpot_ms();
     adjust_latency_budget_and_reorder(&state.decode_queue,
@@ -145,6 +249,15 @@ void PrefillFirstPolicy::schedule(
                                       /*for_prefill=*/false,
                                       state);
     schedule_decode_from_queue(&state.decode_queue, state, budget, finished);
+    if (!state.running_sequences.empty()) {
+      ++decode_steps_since_prefill_;
+      if (defer_prefill) {
+        ++deferred_decode_steps_;
+      }
+    } else if (defer_prefill) {
+      // Fallback: if no decode sequences could be scheduled, run prefill now.
+      run_prefill_phase();
+    }
   }
 }
 

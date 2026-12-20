@@ -18,6 +18,7 @@ limitations under the License.
 #include <absl/container/flat_hash_set.h>
 #include <folly/MPMCQueue.h>
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -420,6 +421,12 @@ class PrefillFirstPolicy : public SchedulerPolicy {
                                          double& latency_budget,
                                          bool for_prefill,
                                          const SchedulerState& state) override;
+
+ private:
+  int64_t decode_steps_since_prefill_ = 0;
+  int64_t deferred_decode_steps_ = 0;
+  bool prefill_defer_active_ = false;
+  std::chrono::steady_clock::time_point prefill_defer_start_{};
 };
 
 // DecodeFirstPolicy: mixed batch mode with fcfs/priority/deadline.
