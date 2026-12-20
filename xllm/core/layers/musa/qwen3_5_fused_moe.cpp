@@ -603,7 +603,7 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
         token_counts_i32,
         hidden_states.scalar_type());
 
-    if (num_tokens >= kFusedCombineMinTokens) {
+    if (num_tokens >= kFusedCombineMinTokens || !original_indices.defined()) {
       return xllm::kernel::musa::moe_combine_result_indexed(
           down,
           src_to_dst,

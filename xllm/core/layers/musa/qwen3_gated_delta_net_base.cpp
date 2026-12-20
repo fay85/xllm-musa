@@ -865,9 +865,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   torch::Tensor core_attn_out;
   torch::Tensor last_recurrent_state;
   // Context-parallel prefill must use the single-sequence Mate kernel.
-  // Without PCP, use Mate when a fixed or varlen module is installed.
-  const bool use_mate_gdn_chunked_prefill =
-      attn_metadata.is_chunked_prefill && batch_size == 1;
+  // Without PCP, use Mate for both single- and multi-sequence chunked prefill.
+  const bool use_mate_gdn_chunked_prefill = attn_metadata.is_chunked_prefill;
   const bool mate_prefill_requested =
       !use_spec_verify &&
       (pcp_context != nullptr
