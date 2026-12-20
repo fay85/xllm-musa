@@ -49,7 +49,9 @@ from xllm.python_v2.platforms.musa.ops.linear import (
     RowParallelLinear,
     prepare_column_parallel_weight,
 )
+from xllm.python_v2.platforms.musa.ops.lm_head_opt import env_flag, maybe_build_target_fp8_lm_head
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
+from xllm.python_v2.platforms.musa.ops.qwen4_moe import Qwen4MoE
 from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
 from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
@@ -141,12 +143,22 @@ class Qwen3_5Config:
     layers_to_capture: tuple[int, ...] = ()
     jev_prompt_attention: str = "causal"
     weight_quant_method: str = ""
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    shared_expert_intermediate_size: int = 0
+
+    @property
+    def is_moe(self) -> bool:
+        return self.num_experts > 0
+
+    @property
+    def fp8(self) -> bool:
+        return self.weight_quant_method == "fp8"
 
     @classmethod
     def from_dict(cls, config: Mapping[str, object]) -> Qwen3_5Config:
         d = merge_text_config(config)
-        if int(d.get("num_experts", d.get("n_routed_experts", 0))) > 0:
-            raise NotImplementedError("This migration supports dense Qwen3.5 models only")
         if any(int(d.get(name, 1)) != 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size", "pp_size")):
             raise NotImplementedError("MUSA python_v2 Qwen3.5 requires replicated KV and no CP or PP")
         quantization = d.get("quantization_config") or {}
@@ -208,6 +220,10 @@ class Qwen3_5Config:
             layers_to_capture=tuple(d.get("layers_to_capture", ())),
             jev_prompt_attention=str(d.get("jev_prompt_attention", "causal")),
             weight_quant_method=quant_method,
+            num_experts=int(d.get("num_experts") or d.get("n_routed_experts") or 0),
+            num_experts_per_tok=int(d.get("num_experts_per_tok") or 0),
+            moe_intermediate_size=int(d.get("moe_intermediate_size") or 0),
+            shared_expert_intermediate_size=int(d.get("shared_expert_intermediate_size") or 0),
         )
         cfg.validate()
         return cfg
@@ -267,7 +283,20 @@ class Qwen3_5Config:
             i < 0 or i >= self.n_layers for i in self.layers_to_capture
         ):
             raise ValueError("Invalid auxiliary hidden capture layer")
-        if self.intermediate_size <= 0 or self.intermediate_size % self.tp_size:
+        if self.is_moe:
+            if (
+                min(
+                    self.num_experts,
+                    self.num_experts_per_tok,
+                    self.moe_intermediate_size,
+                    self.shared_expert_intermediate_size,
+                )
+                <= 0
+                or self.num_experts_per_tok > self.num_experts
+                or self.moe_intermediate_size % self.tp_size
+            ):
+                raise ValueError("Invalid MoE MLP intermediate geometry")
+        elif self.intermediate_size <= 0 or self.intermediate_size % self.tp_size:
             raise ValueError("Invalid dense MLP intermediate geometry")
 
     def head_split(self) -> tuple[int, int]:
@@ -668,8 +697,9 @@ class Qwen3_5DecoderLayer(nn.Module):
             self.self_attn = Qwen3_5Attention(cfg, layer_id, dtype, device, rotary)
         else:
             self.linear_attn = Qwen3_5GatedDeltaNet(cfg, layer_id, dtype, device)
-        self.mlp = Qwen3_5MLP(cfg, dtype, device)
+        self.mlp: Qwen3_5MLP | Qwen4MoE = Qwen4MoE(cfg, dtype, device) if cfg.is_moe else Qwen3_5MLP(cfg, dtype, device)
         self._tp_norm: MusaAllReduceNorm | None = None
+        self._defer_moe_tp_reduce = env_flag("XLLM_PYV2_MOE_DEFER_TP_REDUCE", False)
 
     def forward(
         self,
@@ -736,10 +766,11 @@ class Qwen3_5DecoderLayer(nn.Module):
             else self.linear_attn(hidden, quantized_input=quantized_input, projection_output=output)
         )
 
+        is_moe = isinstance(self.mlp, Qwen4MoE)
         can_defer_mlp = (
             defer_mlp_reduce
             and self._tp_norm is not None
-            and not self.mlp.down_proj.reduce_results
+            and ((is_moe and self._defer_moe_tp_reduce) or (not is_moe and not self.mlp.down_proj.reduce_results))
             and 0 < hidden.shape[0] <= self._tp_norm.max_rows
         )
         mlp_quantized = False
@@ -748,6 +779,7 @@ class Qwen3_5DecoderLayer(nn.Module):
             if (
                 self._tp_norm.can_fuse(hidden)
                 and hidden.shape[-1] % 128 == 0
+                and not is_moe
                 and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
             ):
                 quantized, scales, residual, _ = self._tp_norm.forward_quantized(
@@ -782,11 +814,13 @@ class Qwen3_5DecoderLayer(nn.Module):
             hidden, residual = self.post_attention_layernorm(hidden, residual)
 
         mlp_output = self._tp_norm.projection_output(hidden.shape[0]) if can_defer_mlp else None
-        if mlp_quantized:
+        if is_moe:
+            out = self.mlp(hidden, defer_tp_reduce=can_defer_mlp, output=mlp_output)
+        elif mlp_quantized:
             out = self.mlp.forward_quantized(quantized, scales, output=mlp_output)
         else:
             out = self.mlp(hidden, output=mlp_output)
-        if not can_defer_mlp and self._tp_norm is not None and not self.mlp.down_proj.reduce_results:
+        if not is_moe and not can_defer_mlp and self._tp_norm is not None and not self.mlp.down_proj.reduce_results:
             distributed.tp_all_reduce(out)
         return out, residual, can_defer_mlp
 
@@ -965,7 +999,10 @@ class Qwen3_5Model(nn.Module):
                 )
             else:
                 self._load_gdn(layer, prefix + "linear_attn.", tensor, copy, shard, fp8)
-            self._load_mlp(layer.mlp, prefix + "mlp.", tensor, copy, shard, fp8)
+            if isinstance(layer.mlp, Qwen4MoE):
+                self._load_moe(layer.mlp, prefix + "mlp.", state_dicts, root, copy, shard)
+            else:
+                self._load_mlp(layer.mlp, prefix + "mlp.", tensor, copy, shard, fp8)
         copy(self.norm.weight, tensor("norm.weight", (hidden,)), "norm.weight")
 
     def _load_full_attention(
@@ -1113,6 +1150,48 @@ class Qwen3_5Model(nn.Module):
             module.gate_up_proj.weight.data = prepare_column_parallel_weight(module.gate_up_proj.weight.data)
         module.down_proj.process_weights_after_loading()
 
+    def _load_moe(
+        self,
+        module: Qwen4MoE,
+        prefix: str,
+        state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
+        root: str,
+        copy: Any,
+        shard: Any,
+    ) -> None:
+        hidden = self.cfg.hidden_size
+        shared = self.cfg.shared_expert_intermediate_size
+
+        def require(rel_name: str, shape: tuple[int, ...] | None = None) -> torch.Tensor:
+            full = root + prefix + rel_name
+            value = lookup_state_tensor(state_dicts, full)
+            if value is None:
+                raise KeyError(f"checkpoint tensor not found: {full}")
+            if shape is not None and tuple(value.shape) != shape:
+                raise ValueError(f"checkpoint tensor {full} has shape {tuple(value.shape)}, expected {shape}")
+            return value
+
+        copy(module.gate.weight, require("gate.weight", (self.cfg.num_experts, hidden)), prefix + "gate.weight")
+        copy(
+            module.shared_expert_gate.weight,
+            require("shared_expert_gate.weight", (1, hidden)),
+            prefix + "shared_expert_gate.weight",
+        )
+        for proj, shape in (
+            ("gate_proj", (shared, hidden)),
+            ("up_proj", (shared, hidden)),
+            ("down_proj", (hidden, shared)),
+        ):
+            w = require(f"shared_expert.{proj}.weight", shape)
+            if w.dtype == torch.float8_e4m3fn:
+                s = require(f"shared_expert.{proj}.weight_scale_inv", (shape[0] // 128, shape[1] // 128))
+                w = (w.to(torch.float32) * s.to(torch.float32).repeat_interleave(128, 0).repeat_interleave(128, 1)).to(
+                    self.dtype
+                )
+            copy(getattr(module.shared_expert, proj).weight, w, prefix + f"shared_expert.{proj}.weight")
+
+        module.load_experts(lambda key: require("experts." + key), shard)
+
 
 class Qwen3_5ForCausalLM(PyModelBase):
     model_class: type[Qwen3_5Model] = Qwen3_5Model
@@ -1200,6 +1279,11 @@ class Qwen3_5ForCausalLM(PyModelBase):
         rows = self.cfg.vocab_size // world
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
 
+        if not self._warmup_config.get("is_draft_engine"):
+            fast_head = maybe_build_target_fp8_lm_head(self.lm_head)
+            if fast_head is not self.lm_head:
+                self.lm_head = fast_head
+                return
         self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
 
     def _precompile_fp8_gemm(self) -> None:
@@ -1249,10 +1333,11 @@ class Qwen3_5ForCausalLM(PyModelBase):
         if cfg.weight_quant_method == "fp8":
             from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import _quantize_kernel
 
+            mlp_inter = cfg.moe_intermediate_size if cfg.is_moe else cfg.intermediate_size
             for vector_width in (4, 8) if max_tokens >= 128 else (4,):
                 _quantize_kernel(cfg.hidden_size, vector_width=vector_width)
                 _quantize_kernel(heads * cfg.head_dim, vector_width=vector_width)
-                _quantize_kernel(cfg.intermediate_size // cfg.tp_size, True, vector_width)
+                _quantize_kernel(mlp_inter // cfg.tp_size, True, vector_width)
 
     def _precompile_attention(self) -> None:
         from xllm.python_v2.platforms.musa.ops.attention.fa3_warmup import AttentionWarmupConfig, warmup_attention

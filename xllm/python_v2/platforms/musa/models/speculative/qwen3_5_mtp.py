@@ -23,7 +23,13 @@ import torch
 import torch.nn as nn
 
 from xllm.python_v2.platforms.musa.models.base import lookup_state_tensor
-from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
+from xllm.python_v2.platforms.musa.models.qwen3_5 import (
+    Qwen3_5Config,
+    Qwen3_5ForCausalLM,
+    Qwen3_5Model,
+    _resolve_language_model_root,
+)
+from xllm.python_v2.platforms.musa.ops.lm_head_opt import MusaCompactDraftLMHead, maybe_build_draft_lm_head
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
 from xllm.python_v2.utils.utils import merge_text_config
 
@@ -101,7 +107,7 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
     model_class = Qwen3_5MtpModel
 
     def precompile_draft_kernels(self) -> None:
-        head = self.lm_head
+        head = self.draft_lm_head if self.draft_lm_head is not None else self.lm_head
         if head.tp_size == 1:
             return
         from xllm.python_v2.platforms.musa.ops.tilelang.distributed_argmax import (
@@ -109,8 +115,10 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
             select_candidate_kernel,
         )
 
-        pack_candidates_kernel(str(head.weight.dtype).removeprefix("torch."), head.weight.shape[0])
-        select_candidate_kernel(head.tp_size, head.weight.shape[0])
+        rows = head.local_vocab_size if isinstance(head, MusaCompactDraftLMHead) else head.weight.shape[0]
+        dtype_name = str(self.dtype).removeprefix("torch.")
+        pack_candidates_kernel(dtype_name, rows)
+        select_candidate_kernel(head.tp_size, rows)
 
     def __init__(
         self,
@@ -118,12 +126,35 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
         *,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict] | None = None,
     ) -> None:
+        self.draft_lm_head: MusaCompactDraftLMHead | None = None
         config = merge_text_config(config)
         layers = max(int(config.get("num_nextn_predict_layers", config.get("mtp_num_hidden_layers", 1))), 1)
         config.update(
             n_layers=layers, num_hidden_layers=layers, layer_types=("full_attention",) * layers, layers_to_capture=()
         )
         super().__init__(config, state_dicts=state_dicts)
+
+    def _load_weights(
+        self,
+        state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
+        tp_rank: int | None,
+        tp_size: int | None,
+    ) -> None:
+        super()._load_weights(state_dicts, tp_rank, tp_size)
+        rank = self.cfg.tp_rank if tp_rank is None else tp_rank
+        world = self.cfg.tp_size if tp_size is None else tp_size
+        root = _resolve_language_model_root(state_dicts) or ""
+        head = lookup_state_tensor(state_dicts, "lm_head.weight")
+        if head is None and self.cfg.tie_word_embeddings:
+            head = lookup_state_tensor(state_dicts, root + "embed_tokens.weight")
+        if head is not None:
+            self.draft_lm_head = maybe_build_draft_lm_head(
+                head,
+                device=self.device,
+                dtype=self.dtype,
+                tp_rank=rank,
+                tp_size=world,
+            )
 
 
 __all__ = ["Qwen3_5MtpForCausalLM", "Qwen3_5MtpModel"]

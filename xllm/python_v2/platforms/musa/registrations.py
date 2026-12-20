@@ -30,7 +30,7 @@ from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFacto
 from xllm.python_v2.registry import ModelResource, PipelineRegistration
 
 QWEN3_5_REGISTRATION = PipelineRegistration(
-    model_types=("qwen3_5_text", "Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM"),
+    model_types=("qwen3_5_text", "qwen3_5_moe_text", "Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM"),
     models=(
         ModelResource(
             name="main",
@@ -43,7 +43,7 @@ QWEN3_5_REGISTRATION = PipelineRegistration(
     pipeline_factory=create_single_model_pipeline,
 )
 QWEN3_5_VL_REGISTRATION = PipelineRegistration(
-    model_types=("qwen3_5", "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"),
+    model_types=("qwen3_5", "qwen3_5_moe", "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"),
     models=(
         ModelResource(
             name="main",
@@ -56,7 +56,7 @@ QWEN3_5_VL_REGISTRATION = PipelineRegistration(
     pipeline_factory=create_single_model_pipeline,
 )
 QWEN3_5_MTP_REGISTRATION = PipelineRegistration(
-    model_types=("qwen3_5_mtp", "Qwen3_5MtpForCausalLM"),
+    model_types=("qwen3_5_mtp", "qwen3_5_moe_mtp", "Qwen3_5MtpForCausalLM", "Qwen3_5MoeMtpForCausalLM"),
     models=(
         ModelResource(
             name="draft",

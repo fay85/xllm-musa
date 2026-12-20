@@ -51,7 +51,10 @@ class MtpDraftStage(nn.Module):
         return inputs.input_embedding is not None and self._model().can_execute_graph(inputs)
 
     def _greedy(self, hidden: torch.Tensor) -> torch.Tensor:
-        head = self._model().lm_head
+        model = self._model()
+        if model.draft_lm_head is not None:
+            return model.draft_lm_head.greedy(hidden)
+        head = model.lm_head
         logits = torch.nn.functional.linear(hidden, head.weight, head.bias)
         return tp_argmax(logits, head.tp_size)
 
