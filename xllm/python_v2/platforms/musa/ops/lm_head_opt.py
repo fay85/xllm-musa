@@ -78,7 +78,7 @@ class MusaBlockFP8LMHead(nn.Module):
         *,
         tp_size: int,
         gather_output: bool,
-        rescore_top_k: int = 16,
+        rescore_top_k: int = 8,
     ) -> None:
         super().__init__()
         self.tp_size = tp_size
@@ -166,7 +166,7 @@ def maybe_build_target_fp8_lm_head(lm_head: ColumnParallelLinear) -> nn.Module:
         return lm_head
     if weight.shape[0] % 128 or weight.shape[1] % 128:
         return lm_head
-    rescore_k = int(os.environ.get("XLLM_PYV2_LM_HEAD_RESCORE_TOPK", "16"))
+    rescore_k = int(os.environ.get("XLLM_PYV2_LM_HEAD_RESCORE_TOPK", "8"))
     return MusaBlockFP8LMHead(
         weight,
         tp_size=lm_head.tp_size,
