@@ -330,6 +330,8 @@ class WorkerImpl {
 
   virtual layer::LmHead get_lm_head() { return model_->get_lm_head(); }
 
+  virtual void set_lm_head(layer::LmHead& head) { model_->set_lm_head(head); }
+
   virtual layer::WordEmbedding get_word_embedding() {
     return model_->get_word_embedding();
   }

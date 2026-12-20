@@ -184,6 +184,8 @@ class CausalLM : public torch::nn::Module {
     NOT_IMPLEMENTED();
     return nullptr;
   }
+
+  virtual void set_lm_head(layer::LmHead& /*head*/) { NOT_IMPLEMENTED(); }
   virtual layer::WordEmbedding get_word_embedding() {
     NOT_IMPLEMENTED();
     return nullptr;
@@ -516,6 +518,14 @@ class CausalLMImpl : public CausalLM {
       return model_->get_lm_head();
     } else {
       return CausalLM::get_lm_head();
+    }
+  }
+
+  void set_lm_head(layer::LmHead& head) override {
+    if constexpr (detail::has_set_lm_head<Model>::value) {
+      model_->set_lm_head(head);
+    } else {
+      CausalLM::set_lm_head(head);
     }
   }
 
