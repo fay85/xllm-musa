@@ -29,6 +29,8 @@ namespace xllm::layer::musa {
 namespace {
 
 constexpr int64_t kMatmulOutputBufMaxRows = 256;
+constexpr int64_t kQuantizeRowsPerChunk = 16384;
+constexpr float kFp8E4m3Max = 448.0f;
 
 void check_block_fp8_weight_dtype(const torch::Tensor& weight) {
   if (!weight.defined() || !c10::isFloat8Type(weight.scalar_type())) {
@@ -96,6 +98,48 @@ torch::Tensor block_fp8_linear_forward(const torch::Tensor& input,
 }
 
 }  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor> quantize_weight_to_block_fp8(
+    const torch::Tensor& weight) {
+  CHECK_EQ(weight.dim(), 2) << "block-fp8 quantization expects a 2-D weight";
+  CHECK(weight.scalar_type() == torch::kBFloat16 ||
+        weight.scalar_type() == torch::kFloat16)
+      << "block-fp8 quantization expects a 16-bit weight, got "
+      << weight.scalar_type();
+  const int64_t rows = weight.size(0);
+  const int64_t cols = weight.size(1);
+  CHECK_EQ(rows % kBlockFp8Size, 0)
+      << "block-fp8 quantization needs rows divisible by " << kBlockFp8Size
+      << ", got " << rows;
+  CHECK_EQ(cols % kBlockFp8Size, 0)
+      << "block-fp8 quantization needs columns divisible by " << kBlockFp8Size
+      << ", got " << cols;
+
+  const int64_t col_blocks = cols / kBlockFp8Size;
+  torch::Tensor quantized =
+      torch::empty({rows, cols}, weight.options().dtype(torch::kFloat8_e4m3fn));
+  torch::Tensor scales = torch::empty({rows / kBlockFp8Size, col_blocks},
+                                      weight.options().dtype(torch::kFloat32));
+  for (int64_t start = 0; start < rows; start += kQuantizeRowsPerChunk) {
+    const int64_t length = std::min(kQuantizeRowsPerChunk, rows - start);
+    const int64_t row_blocks = length / kBlockFp8Size;
+    torch::Tensor blocks =
+        weight.narrow(/*dim=*/0, start, length)
+            .to(torch::kFloat32)
+            .view({row_blocks, kBlockFp8Size, col_blocks, kBlockFp8Size});
+    torch::Tensor block_scales =
+        blocks.abs().amax({1, 3}, /*keepdim=*/true).clamp_min(1e-12) /
+        kFp8E4m3Max;
+    quantized.narrow(/*dim=*/0, start, length)
+        .copy_((blocks / block_scales)
+                   .clamp(-kFp8E4m3Max, kFp8E4m3Max)
+                   .view({length, cols})
+                   .to(torch::kFloat8_e4m3fn));
+    scales.narrow(/*dim=*/0, start / kBlockFp8Size, row_blocks)
+        .copy_(block_scales.view({row_blocks, col_blocks}));
+  }
+  return {quantized, scales};
+}
 
 torch::Tensor matmul_forward(const torch::Tensor& input,
                              const torch::Tensor& weight,

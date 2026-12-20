@@ -89,7 +89,11 @@ constexpr int64_t kContiguousBf16PrefillMinTokens = 4096;
 bool use_fused_moe_preprocess(int64_t num_tokens) {
   static const bool enabled =
       util::get_bool_env("XLLM_MUSA_FUSED_MOE_PREPROCESS", true);
-  return enabled && num_tokens >= kFusedCombineMinTokens;
+  static const int64_t min_tokens = std::max<int64_t>(
+      1,
+      util::get_int_env("XLLM_MUSA_FUSED_MOE_PREPROCESS_MIN_TOKENS",
+                        kFusedCombineMinTokens));
+  return enabled && num_tokens >= min_tokens;
 }
 
 bool use_contiguous_bf16_prefill_gemm(int64_t num_tokens) {
@@ -577,11 +581,20 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
         token_counts_i32,
         hidden_states.scalar_type());
 
-    torch::Tensor activated;
-    activation_->forward(gate_up, activated);
-    auto [activated_fp8, activated_scale] =
-        xllm::kernel::musa::per_token_group_quant_fp8(activated,
-                                                      /*group_size=*/128);
+    torch::Tensor activated_fp8;
+    torch::Tensor activated_scale;
+    if (gate_up.scalar_type() == torch::kBFloat16 && gate_up.dim() == 2 &&
+        gate_up.is_contiguous() && (gate_up.size(1) % 256) == 0) {
+      std::tie(activated_fp8, activated_scale) =
+          xllm::kernel::musa::fused_swiglu_quant_fp8(gate_up,
+                                                     /*group_size=*/128);
+    } else {
+      torch::Tensor activated;
+      activation_->forward(gate_up, activated);
+      std::tie(activated_fp8, activated_scale) =
+          xllm::kernel::musa::per_token_group_quant_fp8(activated,
+                                                        /*group_size=*/128);
+    }
     auto down = xllm::kernel::musa::contiguous_moe_gemm_fp8(
         activated_fp8,
         activated_scale,

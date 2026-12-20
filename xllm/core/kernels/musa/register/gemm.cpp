@@ -26,11 +26,16 @@ void register_gemm_schemas(torch::Library& m) {
   m.def(
       "fp8_skinny_gemm(Tensor a, Tensor b, Tensor a_scale, Tensor b_scale, "
       "Tensor(a!) out) -> ()");
+  m.def(
+      "rescore_top_logits(Tensor input, Tensor weight, Tensor(a!) logits, "
+      "int top_k) -> ()");
 }
 
 void register_gemm_musa(torch::Library& m) {
   m.impl("skinny_bf16_gemm", TORCH_FN(xllm::kernel::musa::skinny_bf16_gemm));
   m.impl("fp8_skinny_gemm", TORCH_FN(xllm::kernel::musa::fp8_skinny_gemm));
+  m.impl("rescore_top_logits",
+         TORCH_FN(xllm::kernel::musa::rescore_top_logits));
 }
 
 }  // namespace xllm

@@ -138,10 +138,10 @@ class SpeculativeConfig final {
   // Structured output requires one grammar state per target verify position.
   static bool drives_constraint_channel(std::string_view algorithm);
 
-  // Qwen3.8-27B reports qwen3_5 as its target model_type.
+  // Qwen3.8-27B / Qwen3.6-35B-A3B report qwen3_5 / qwen3_5_moe as target type.
   static bool is_qwen3_5_mtp_or_dflash2(std::string_view model_type,
                                         std::string_view algorithm) {
-    return model_type == "qwen3_5" &&
+    return is_qwen3_5_target_model_type(model_type) &&
            (is_mtp_algorithm(algorithm) || is_dflash2_algorithm(algorithm));
   }
 
@@ -259,6 +259,11 @@ class SpeculativeConfig final {
   PROPERTY(double, acceptance_length) = -1.0;
 
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
+#if defined(USE_MUSA)
+  PROPERTY(bool, enable_mtp_draft_fp8_lm_head) = false;
+  PROPERTY(std::string, mtp_draft_vocab_path);
+  PROPERTY(bool, enable_mtp_target_fp8_lm_head) = false;
+#endif
 };
 
 }  // namespace xllm

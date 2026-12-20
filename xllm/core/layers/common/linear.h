@@ -66,6 +66,14 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
 
   torch::Tensor forward_quantized(const W8A8DynamicInput& input);
 
+#if defined(USE_MUSA)
+  void load_block_fp8_from(const torch::Tensor& source_weight);
+  void load_block_fp8_with_exact_top_k_from(const torch::Tensor& source_weight,
+                                            int64_t exact_top_k);
+  void load_block_fp8_rows_from(const torch::Tensor& source_weight,
+                                const torch::Tensor& row_ids);
+#endif
+
   // load the weight from the checkpoint
   void load_state_dict(const StateDict& state_dict);
 
@@ -171,6 +179,10 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
 #if defined(USE_MUSA)
   bool block_fp8_resolved_unquantized_ = false;
   mutable torch::Tensor matmul_output_buffer_;
+  torch::Tensor output_column_ids_;
+  int64_t full_out_features_ = 0;
+  torch::Tensor exact_weight_;
+  int64_t exact_top_k_ = 0;
 #endif
 };
 TORCH_MODULE(ColumnParallelLinear);

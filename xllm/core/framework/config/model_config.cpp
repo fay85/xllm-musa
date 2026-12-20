@@ -201,7 +201,8 @@ std::optional<std::string> ModelConfig::validate_python_speculative_decode(
 #else
 #if defined(USE_MUSA)
   if (is_python_v2_model_impl(model_impl) &&
-      (model_type == "qwen3_5" || model_type == "qwen3_5_text") &&
+      (model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
+       model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text") &&
       (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm) ||
        SpeculativeConfig::is_dflash2_algorithm(speculative_algorithm))) {
     return std::nullopt;

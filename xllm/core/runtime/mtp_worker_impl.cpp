@@ -29,6 +29,7 @@ limitations under the License.
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -803,6 +804,71 @@ bool MTPWorkerImpl::requires_full_target_replay() const {
 }
 
 void MTPWorkerImpl::on_draft_model_loaded(const std::string&) {
+#if defined(USE_MUSA)
+  if (!ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
+      impl_ != nullptr && draft_impl_ != nullptr) {
+    const auto& speculative_config = SpeculativeConfig::get_instance();
+    const std::string& draft_vocab_path =
+        speculative_config.mtp_draft_vocab_path();
+    constexpr int64_t kTargetLmHeadExactTopK = 8;
+    constexpr int64_t kBlockFp8Rows = 128;
+    if (speculative_config.enable_mtp_draft_fp8_lm_head() ||
+        !draft_vocab_path.empty()) {
+      auto target_head = impl_->get_lm_head();
+      layer::LmHead draft_head(draft_impl_->context_);
+      if (draft_vocab_path.empty()) {
+        draft_head->load_block_fp8_from(target_head->weight());
+      } else {
+        const ParallelArgs& parallel =
+            draft_impl_->context_.get_parallel_args();
+        const int64_t local_rows = target_head->weight().size(0);
+        ProcessGroup* pg = parallel.lm_head_group_ != nullptr
+                               ? parallel.lm_head_group_
+                               : parallel.tp_group_;
+        CHECK(pg != nullptr) << "MTP draft vocab requires a process group";
+        const int64_t world_size = static_cast<int64_t>(pg->world_size());
+        const int64_t rank = static_cast<int64_t>(pg->rank());
+        const int64_t global_vocab_size = local_rows * world_size;
+        const int64_t rank_start = rank * local_rows;
+        const int64_t rank_end = rank_start + local_rows;
+        std::ifstream file(draft_vocab_path);
+        CHECK(file.is_open())
+            << "failed to open MTP draft vocab file " << draft_vocab_path;
+        std::vector<int64_t> ids;
+        int64_t id = 0;
+        while (file >> id) {
+          CHECK(id >= 0 && id < global_vocab_size);
+          if (id >= rank_start && id < rank_end) {
+            ids.emplace_back(id - rank_start);
+          }
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        const int64_t kept =
+            (static_cast<int64_t>(ids.size()) / kBlockFp8Rows) * kBlockFp8Rows;
+        CHECK_GT(kept, 0);
+        ids.resize(static_cast<size_t>(kept));
+        draft_head->load_block_fp8_rows_from(target_head->weight(),
+                                             torch::tensor(ids, torch::kLong));
+      }
+      draft_impl_->set_lm_head(draft_head);
+      LOG(INFO) << "MTP draft proposes with a block-FP8 LM head"
+                << (draft_vocab_path.empty()
+                        ? std::string()
+                        : " over the token ids in " + draft_vocab_path)
+                << ".";
+    }
+    if (speculative_config.enable_mtp_target_fp8_lm_head()) {
+      layer::LmHead target_head(impl_->context_);
+      target_head->load_block_fp8_with_exact_top_k_from(
+          impl_->get_lm_head()->weight(), kTargetLmHeadExactTopK);
+      impl_->set_lm_head(target_head);
+      LOG(INFO) << "MTP target verifies with a block-FP8 LM head whose "
+                << kTargetLmHeadExactTopK
+                << " best logits per token are recomputed exactly.";
+    }
+  }
+#endif
   std::string resolved_draft_model_name;
   std::string error_message;
   CHECK(resolve_model_registration_name(

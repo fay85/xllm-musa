@@ -644,6 +644,11 @@ void fp8_skinny_gemm(const torch::Tensor& a,
                      const torch::Tensor& b_scale,
                      torch::Tensor& out);
 
+void rescore_top_logits(const torch::Tensor& input,
+                        const torch::Tensor& weight,
+                        torch::Tensor& logits,
+                        int64_t top_k);
+
 // Returns {fp8_rows, scales, src_to_dst, expert_counts}.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 fused_moe_preprocess_fp8(const torch::Tensor& input,

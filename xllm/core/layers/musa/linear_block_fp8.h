@@ -64,6 +64,9 @@ void register_block_fp8_parameters(torch::nn::Module& module,
                                    torch::Tensor& weight,
                                    torch::Tensor& weight_scale_inv);
 
+std::tuple<torch::Tensor, torch::Tensor> quantize_weight_to_block_fp8(
+    const torch::Tensor& weight);
+
 torch::Tensor matmul_forward(const torch::Tensor& input,
                              const torch::Tensor& weight,
                              const std::optional<torch::Tensor>& bias,

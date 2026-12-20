@@ -225,6 +225,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   rejection_sample.cu
   skinny_gemm.cu
   fp8_skinny_gemm.cu
+  logits_rescore.cu
 )
 
 # Enable fast-math for fp8_act_quant.cu only, without changing
