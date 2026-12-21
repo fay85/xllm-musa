@@ -376,23 +376,22 @@ TEST(DFlash2MluParallelTest, ValidationTokensAgreeAcrossFormerCpRanks) {
     ASSERT_TRUE(public_worker.step_async(make_input(/*prefill=*/true))
                     .get()
                     .has_value());
-    if (public_worker.is_driver()) {
-      public_worker.get_last_step_result();
+    ForwardOutput prefill_result = public_worker.get_last_step_result();
+    if (prefill_result.ready_event != nullptr) {
+      ASSERT_TRUE(prefill_result.ready_event->synchronize());
     }
     for (int32_t round = 0; round < 3; ++round) {
       torch::manual_seed(1234 + 31 * rank + round);
-      auto output =
-          public_worker.step_async(make_input(/*prefill=*/false)).get();
-      ASSERT_TRUE(output.has_value());
-      ASSERT_TRUE(output->failed_request_ids.empty());
-      if (output->ready_event != nullptr) {
-        ASSERT_TRUE(output->ready_event->synchronize());
-      }
-      if (public_worker.is_driver()) {
-        public_worker.get_last_step_result();
+      ASSERT_TRUE(public_worker.step_async(make_input(/*prefill=*/false))
+                      .get()
+                      .has_value());
+      ForwardOutput output = public_worker.get_last_step_result();
+      ASSERT_TRUE(output.failed_request_ids.empty());
+      if (output.ready_event != nullptr) {
+        ASSERT_TRUE(output.ready_event->synchronize());
       }
       const torch::Tensor accepted =
-          output->sample_output.next_tokens.to(device.unwrap(), torch::kInt64);
+          output.sample_output.next_tokens.to(device.unwrap(), torch::kInt64);
       ASSERT_EQ(accepted.sizes(), torch::IntArrayRef({2, 4}));
       std::vector<torch::Tensor> all_ranks;
       all_ranks.reserve(8);

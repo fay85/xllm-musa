@@ -426,7 +426,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     ForwardSyncPolicy sync_policy,
     bool record_ready_event) {
   Timer timer;
-  KVTransferCompletion kv_transfers;
+  auto kv_transfers = std::make_shared<KVTransferCompletion>();
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
     defined(USE_MUSA)
   std::shared_ptr<KVPushSynchronizerImpl> layer_synchronizer;
@@ -460,9 +460,9 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       KVTransferTaskResult result;
       result.request_ids = canonical_request_ids;
       result.error_code = KVTransferErrorCode::FAILED;
-      kv_transfers.add(folly::makeSemiFuture(std::vector<KVTransferTaskResult>{
-                           std::move(result)}),
-                       canonical_request_ids);
+      kv_transfers->add(folly::makeSemiFuture(std::vector<KVTransferTaskResult>{
+                            std::move(result)}),
+                        canonical_request_ids);
     }
   };
   ScopeGuard push_guard([&]() {
@@ -470,7 +470,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       abort_push();
       // Drain real writes before input/block ownership can leave this frame.
       // Do not enter cross-rank collectives while propagating an exception.
-      kv_transfers.wait();
+      kv_transfers->wait();
     }
   });
   if (options_.kv_cache_transfer_mode() == "PUSH" &&
@@ -493,7 +493,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     CHECK(kv_cache_transfer_ != nullptr);
     const_cast<ModelInputParams&>(input.input_params)
         .parallel.layer_synchronizer = layer_synchronizer;
-    kv_transfers.add(
+    kv_transfers->add(
         kv_cache_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                                  context_.get_parallel_args(),
                                                  layer_synchronizer,
@@ -505,12 +505,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   }
   auto finish_push = [&]() {
     KvPushFailureIds failures =
-        finalize_kv_push_failures(kv_transfers,
-                                  input.transfer_kv_infos,
-                                  options_.kv_cache_transfer_mode(),
-                                  options_.instance_role(),
-                                  context_.get_parallel_args(),
-                                  device_);
+        finalize_local_kv_push_failures(*kv_transfers,
+                                        canonical_request_ids,
+                                        options_.kv_cache_transfer_mode(),
+                                        options_.instance_role());
     push_finished = true;
     return failures;
   };
@@ -677,16 +675,34 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     }
   }
 
-  KvPushFailureIds push_failures = finish_push();
-  output.failed_request_ids = std::move(push_failures.failed_request_ids);
-  output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
   if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
+    if (enable_schedule_overlap()) {
+      if (kv_transfers->has_pending() ||
+          (options_.kv_cache_transfer_mode() == "PUSH" &&
+           !canonical_request_ids.empty())) {
+        output.pending_kv_transfers.push_back(PendingKVTransfer{
+            std::move(kv_transfers),
+            canonical_request_ids,
+            options_.kv_cache_transfer_mode(),
+            options_.instance_role(),
+        });
+        push_finished = true;
+      }
+    } else {
+      KvPushFailureIds push_failures = finish_push();
+      output.failed_request_ids = std::move(push_failures.failed_request_ids);
+      output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
+    }
     output.retained_inputs.emplace_back(std::make_shared<ForwardInput>(input));
     if (record_ready_event && enable_schedule_overlap()) {
       output.ready_event = record_current_stream_event(device_);
     }
     return output;
   }
+
+  KvPushFailureIds push_failures = finish_push();
+  output.failed_request_ids = std::move(push_failures.failed_request_ids);
+  output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
 
   int32_t ret = device_.synchronize_default_stream();
   CHECK_EQ(ret, 0) << "synchronize_default_stream failed";

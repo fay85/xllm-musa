@@ -42,6 +42,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/platform/platform.h"
 #include "core/runtime/decode_graph_bucket.h"
+#include "core/runtime/forward_params.h"
 #include "core/runtime/options.h"
 #include "core/util/threadpool.h"
 #include "core/util/utils.h"
@@ -880,6 +881,49 @@ int32_t fold_kv_cache_block_size(int32_t block_size, int32_t kv_split_size) {
   CHECK_LE(block_size, std::numeric_limits<int32_t>::max() / kv_split_size)
       << "Effective KV block size exceeds int32_t range";
   return block_size * kv_split_size;
+}
+
+void merge_non_driver_failure_metadata(RawForwardOutput& driver_output,
+                                       const RawForwardOutput& peer_output) {
+  if (peer_output.failed_request_ids.empty() &&
+      peer_output.unsafe_request_ids.empty() &&
+      peer_output.json_object_errors.empty()) {
+    return;
+  }
+
+  auto merge_unique_ids = [](std::vector<std::string>& dst,
+                             const std::vector<std::string>& src) {
+    if (src.empty()) {
+      return;
+    }
+    std::unordered_set<std::string> seen(dst.begin(), dst.end());
+    dst.reserve(dst.size() + src.size());
+    for (const std::string& id : src) {
+      if (seen.insert(id).second) {
+        dst.push_back(id);
+      }
+    }
+  };
+
+  merge_unique_ids(driver_output.failed_request_ids,
+                   peer_output.failed_request_ids);
+  merge_unique_ids(driver_output.unsafe_request_ids,
+                   peer_output.unsafe_request_ids);
+
+  if (!peer_output.json_object_errors.empty()) {
+    std::unordered_set<std::string> seen_seq_ids;
+    seen_seq_ids.reserve(driver_output.json_object_errors.size() +
+                         peer_output.json_object_errors.size());
+    for (const JsonObjectOutputError& error :
+         driver_output.json_object_errors) {
+      seen_seq_ids.insert(error.sample_sequence_id);
+    }
+    for (const JsonObjectOutputError& error : peer_output.json_object_errors) {
+      if (seen_seq_ids.insert(error.sample_sequence_id).second) {
+        driver_output.json_object_errors.push_back(error);
+      }
+    }
+  }
 }
 
 }  // namespace xllm

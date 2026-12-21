@@ -35,6 +35,7 @@ namespace xllm {
 
 class DistManager;
 struct HostTransferDispatch;
+struct RawForwardOutput;
 class WorkerClient;
 
 namespace runtime {
@@ -184,5 +185,10 @@ folly::SemiFuture<std::vector<uint8_t>> dispatch_storage_probe(
 // Logical block-manager width for kv-split caches; tensor allocation keeps
 // its physical width. Shared by text and multimodal engine setup.
 int32_t fold_kv_cache_block_size(int32_t block_size, int32_t kv_split_size);
+
+// Folds per-rank failure and constrained-output errors from a non-driver peer
+// into the DP group driver's RawForwardOutput without allocating when empty.
+void merge_non_driver_failure_metadata(RawForwardOutput& driver_output,
+                                       const RawForwardOutput& peer_output);
 
 }  // namespace xllm

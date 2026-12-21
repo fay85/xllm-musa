@@ -502,29 +502,36 @@ void VLMEngine::execute_batch(
     }
   }
 
+  size_t group_offset = 0;
   for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
-    const int32_t worker_rank = dp_worker_ranks_[dp_rank].front();
-    auto result = results[worker_rank].value();
+    const auto& worker_ranks = dp_worker_ranks_[dp_rank];
+    const size_t group_begin = group_offset;
+    group_offset += worker_ranks.size();
     const bool empty_shard = batch[dp_rank].size() == 0 &&
                              (!forward_inputs[dp_rank].token_ids.defined() ||
                               forward_inputs[dp_rank].token_ids.numel() == 0);
     if (empty_shard) {
       continue;
     }
-    if (result.value().outputs.empty() && layer_forward_interrupted_) {
+    RawForwardOutput merged = std::move(results[group_begin].value().value());
+    for (size_t offset = 1; offset < worker_ranks.size(); ++offset) {
+      merge_non_driver_failure_metadata(
+          merged, results[group_begin + offset].value().value());
+    }
+    if (merged.outputs.empty() && layer_forward_interrupted_) {
       throw ForwardInterruptedException();
     }
     // if src_seq_idxes is not empty, skip sample output processing and
     // process beam search output instead
-    if (result.value().src_seq_idxes.size() == 0) {
+    if (merged.src_seq_idxes.empty()) {
       // set second input param enable_schedule_overlap to false,
       // if it's not enabled, process_sample_output will append the real
       // token, if it's enabled, this false here will append the fake token in
       // process_sample_output
       batch[dp_rank].process_sample_output(
-          result.value(), /*replace_fake_token=*/false, std::cref(args_));
+          merged, /*replace_fake_token=*/false, std::cref(args_));
     } else {
-      batch[dp_rank].process_beam_search_output(result.value(), false);
+      batch[dp_rank].process_beam_search_output(merged, false);
     }
     // Keep Batch::sequences_ aligned with SequencesGroup after beam updates.
     batch[dp_rank].refresh_sequences_from_groups();
@@ -542,12 +549,14 @@ void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
-  // NOTE: We only need to get the output from the driver worker,
-  // cause the output on other workers is the same as that on driver.
-  // Under data parallelism (DP), we need to get dp_size outputs.
+  // Wait for every worker in every DP group to retire the overlapped step.
+  // Sampled outputs come from each group's driver rank (front); non-driver
+  // ranks provide retirement synchronization and per-rank failure metadata.
   for (const auto& worker_ranks : dp_worker_ranks_) {
-    futures.emplace_back(
-        worker_clients_[worker_ranks.front()]->get_last_step_result_async());
+    for (const int32_t worker_rank : worker_ranks) {
+      futures.emplace_back(
+          worker_clients_[worker_rank]->get_last_step_result_async());
+    }
   }
   // wait for the all future to complete
   auto completion =
@@ -565,9 +574,16 @@ void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
     }
   }
 
-  for (const auto& last_step_result : last_step_results) {
-    auto result = last_step_result.value();
-    raw_forward_outputs.emplace_back(std::move(result.value()));
+  size_t group_offset = 0;
+  for (const auto& worker_ranks : dp_worker_ranks_) {
+    RawForwardOutput merged =
+        std::move(last_step_results[group_offset].value().value());
+    for (size_t offset = 1; offset < worker_ranks.size(); ++offset) {
+      merge_non_driver_failure_metadata(
+          merged, last_step_results[group_offset + offset].value().value());
+    }
+    raw_forward_outputs.emplace_back(std::move(merged));
+    group_offset += worker_ranks.size();
   }
 
   for (size_t i = 0; i < last_batch.size(); ++i) {

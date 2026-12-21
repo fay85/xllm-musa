@@ -201,7 +201,8 @@ TEST(KVTransferFailureReductionTest, NonSendingRolesSkipEmptyCollectives) {
   }
 }
 
-TEST(KVTransferFailureReductionTest, SendingRolesValidateEmptyTransferSets) {
+TEST(KVTransferFailureReductionTest,
+     SendingRolesFinalizeLocallyWithoutCollectives) {
   for (const InstanceRole role : {InstanceRole::PREFILL, InstanceRole::MIX}) {
     SimulatedAllGatherProcessGroup tp_group;
     ParallelArgs parallel_args = make_parallel_args(&tp_group);
@@ -212,7 +213,7 @@ TEST(KVTransferFailureReductionTest, SendingRolesValidateEmptyTransferSets) {
         completion, {}, "PUSH", role, parallel_args, device);
     EXPECT_TRUE(failures.failed_request_ids.empty());
     EXPECT_TRUE(failures.unsafe_request_ids.empty());
-    EXPECT_EQ(tp_group.allgather_count(), 1u);
+    EXPECT_EQ(tp_group.allgather_count(), 0u);
   }
 }
 

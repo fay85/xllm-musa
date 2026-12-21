@@ -584,7 +584,9 @@ class OverlapResultWorker final : public WorkerImpl {
     tokens.fill_(step_id);
     host_tokens.copy_(tokens, true);
     ForwardOutput output;
-    output.sample_output.next_tokens = std::move(tokens);
+    if (input.input_params.meta.batch_forward_type.is_prefill()) {
+      output.sample_output.next_tokens = std::move(tokens);
+    }
     output.retained_inputs.push_back(std::move(retained));
     output.ready_event = compute_stream_->record_event();
     output.requires_host_retirement = true;
@@ -641,9 +643,11 @@ TEST_P(WorkerOverlapResultSlotTest, LogsOnlySampledWorkerTasks) {
     input.input_params.meta.batch_id = 41;
     input.input_params.meta.batch_log_producer_id = 18446744073709551615ULL;
     EXPECT_FALSE(std::move(worker.step_async(input)).get().has_value());
+    (void)worker.get_last_step_result();
     input.input_params.meta.batch_id = 42;
     input.input_params.meta.batch_log_producer_id = 0;
     EXPECT_FALSE(std::move(worker.step_async(input)).get().has_value());
+    (void)worker.get_last_step_result();
   }
   logger.shutdown();
   std::ifstream log(path);
@@ -751,7 +755,7 @@ TEST_P(WorkerOverlapResultSlotTest,
 }
 
 TEST_P(WorkerOverlapResultSlotTest,
-       NonDriverOverwritesAndClearsAfterOwnDeviceTail) {
+       NonDriverPublishesToResultSlotAndRetiresOnDequeue) {
   Device device(GetParam());
   device.set_device();
   device.init_device_context();
@@ -761,150 +765,96 @@ TEST_P(WorkerOverlapResultSlotTest,
       .enable_speculative_decode(true)
       .num_speculative_tokens(15);
   OverlapResultWorker worker(parallel_args, device.unwrap(), options);
-  auto gate = worker.hold_next_tail();
-  auto previous =
-      std::move(worker.step_async(make_overlap_producer_input(0))).get();
-  ASSERT_TRUE(previous.has_value());
-  int32_t overwrite_not_ready_windows = 0;
-  int32_t clear_not_ready_windows = 0;
-  for (int64_t step_id = 0; step_id < 8; ++step_id) {
+  int32_t full_slot_windows = 0;
+  for (int64_t iteration = 0; iteration < 4; ++iteration) {
+    const int64_t step_id = iteration * 2;
+    auto gate = worker.hold_next_tail();
+    auto current = worker.step_async(make_overlap_producer_input(step_id));
+    ASSERT_TRUE(std::move(current).get().has_value());
+    EXPECT_TRUE(worker.has_recorded_output());
     ASSERT_TRUE(gate->wait_until_entered());
-    const StreamEventPtr previous_ready = previous->ready_event;
-    const std::weak_ptr<ForwardInput> previous_owner =
-        previous->retained_inputs.front();
-    const torch::Tensor previous_host =
-        previous->retained_inputs.front()->token_ids_host;
-    previous.reset();
-    EXPECT_FALSE(previous_owner.expired());
-    aclrtEventRecordedStatus status;
-    ASSERT_EQ(aclrtQueryEventStatus(previous_ready->npu_event(), &status),
-              ACL_SUCCESS);
-    if (status == ACL_EVENT_RECORDED_STATUS_NOT_READY) {
-      ++overwrite_not_ready_windows;
-    }
-    EXPECT_EQ(status, ACL_EVENT_RECORDED_STATUS_NOT_READY);
-    auto next_gate = worker.hold_next_tail();
+
+    // A second step on the non-driver rank must wait until the first step is
+    // dequeued through get_last_step_result(), matching the driver contract.
     auto next = worker.step_async(make_overlap_producer_input(step_id + 1))
                     .via(&folly::InlineExecutor::instance());
     EXPECT_TRUE(worker.wait_for_submission(step_id + 1));
     next.wait(std::chrono::milliseconds(1));
+    if (!next.isReady()) {
+      ++full_slot_windows;
+    }
     EXPECT_FALSE(next.isReady());
-    EXPECT_FALSE(previous_owner.expired());
-    gate->release();
-    previous = std::move(next).get();
-    gate = std::move(next_gate);
-    ASSERT_TRUE(previous.has_value());
-    ASSERT_EQ(aclrtQueryEventStatus(previous_ready->npu_event(), &status),
-              ACL_SUCCESS);
-    EXPECT_EQ(status, ACL_EVENT_RECORDED_STATUS_COMPLETE);
-    EXPECT_TRUE(previous_owner.expired());
-    EXPECT_EQ(previous_host.item<int64_t>(), step_id);
-    EXPECT_FALSE(worker.has_recorded_output());
-  }
-  for (int64_t step_id = 8; step_id < 16; ++step_id) {
-    ASSERT_TRUE(gate->wait_until_entered());
-    const StreamEventPtr previous_ready = previous->ready_event;
-    const std::weak_ptr<ForwardInput> previous_owner =
-        previous->retained_inputs.front();
-    const torch::Tensor previous_host =
-        previous->retained_inputs.front()->token_ids_host;
-    previous.reset();
-    EXPECT_FALSE(previous_owner.expired());
-    aclrtEventRecordedStatus status;
-    ASSERT_EQ(aclrtQueryEventStatus(previous_ready->npu_event(), &status),
-              ACL_SUCCESS);
-    if (status == ACL_EVENT_RECORDED_STATUS_NOT_READY) {
-      ++clear_not_ready_windows;
+
+    std::weak_ptr<ForwardInput> owner;
+    torch::Tensor host;
+    {
+      ForwardOutput result = worker.get_last_step_result();
+      ASSERT_NE(result.ready_event, nullptr);
+      ASSERT_EQ(result.retained_inputs.size(), 1u);
+      owner = result.retained_inputs.front();
+      host = result.retained_inputs.front()->token_ids_host;
+      aclrtEventRecordedStatus status;
+      ASSERT_EQ(aclrtQueryEventStatus(result.ready_event->npu_event(), &status),
+                ACL_SUCCESS);
+      EXPECT_EQ(status, ACL_EVENT_RECORDED_STATUS_NOT_READY);
+      gate->release();
+      EXPECT_TRUE(result.ready_event->synchronize());
+      EXPECT_EQ(host.item<int64_t>(), step_id);
     }
-    EXPECT_EQ(status, ACL_EVENT_RECORDED_STATUS_NOT_READY);
-    auto clearing = worker.step_async(make_overlap_empty_input())
-                        .via(&folly::InlineExecutor::instance());
-    EXPECT_TRUE(worker.wait_for_submission(-1));
-    clearing.wait(std::chrono::milliseconds(1));
-    EXPECT_FALSE(clearing.isReady());
-    EXPECT_FALSE(previous_owner.expired());
-    gate->release();
-    const auto cleared = std::move(clearing).get();
-    EXPECT_FALSE(cleared.has_value());
-    ASSERT_EQ(aclrtQueryEventStatus(previous_ready->npu_event(), &status),
-              ACL_SUCCESS);
-    EXPECT_EQ(status, ACL_EVENT_RECORDED_STATUS_COMPLETE);
-    EXPECT_TRUE(previous_owner.expired());
-    EXPECT_EQ(previous_host.item<int64_t>(), step_id);
-    EXPECT_FALSE(worker.has_stored_output());
-    EXPECT_FALSE(worker.has_recorded_output());
-    if (step_id < 15) {
-      gate = worker.hold_next_tail();
-      previous =
-          std::move(worker.step_async(make_overlap_producer_input(step_id + 1)))
-              .get();
-      ASSERT_TRUE(previous.has_value());
-    }
+    // Retirement ownership moved out of WorkerImpl on dequeue; dropping result
+    // releases retained_inputs even while last_step_output_ keeps next_tokens.
+    EXPECT_TRUE(owner.expired());
+
+    ASSERT_TRUE(std::move(next).get().has_value());
+    ForwardOutput next_result = worker.get_last_step_result();
+    ASSERT_NE(next_result.ready_event, nullptr);
+    EXPECT_TRUE(next_result.ready_event->synchronize());
+    EXPECT_EQ(
+        next_result.retained_inputs.front()->token_ids_host.item<int64_t>(),
+        step_id + 1);
   }
-  EXPECT_EQ(overwrite_not_ready_windows, 8);
-  EXPECT_EQ(clear_not_ready_windows, 8);
-  ::testing::Test::RecordProperty("overwrite_not_ready_windows",
-                                  overwrite_not_ready_windows);
-  ::testing::Test::RecordProperty("clear_not_ready_windows",
-                                  clear_not_ready_windows);
-  ::testing::Test::RecordProperty("logical_rank", 1);
-  ::testing::Test::RecordProperty("local_device_index", GetParam());
-  ::testing::Test::RecordProperty(
-      "scope",
-      "real WorkerImpl non-driver replacement/empty retirement; no HCCL or "
-      "model");
+  EXPECT_EQ(full_slot_windows, 4);
 }
 
 TEST_P(WorkerOverlapResultSlotTest,
-       NonDriverIdleTailKeepsOwnershipWithoutAnotherModelStep) {
+       TokenlessOverlapOutputRetainsReadyEventAndInputsUntilDequeue) {
   Device device(GetParam());
   device.set_device();
   device.init_device_context();
   const ParallelArgs parallel_args(1, 2, nullptr);
   runtime::Options options;
-  options.enable_schedule_overlap(true)
-      .enable_speculative_decode(true)
-      .num_speculative_tokens(15);
+  options.enable_schedule_overlap(true);
   OverlapResultWorker worker(parallel_args, device.unwrap(), options);
-  int32_t idle_not_ready_windows = 0;
-  for (int64_t step_id = 0; step_id < 8; ++step_id) {
+  for (int64_t step_id = 0; step_id < 4; ++step_id) {
+    ForwardInput tokenless_input = make_overlap_producer_input(step_id);
+    tokenless_input.input_params.meta.batch_forward_type =
+        BatchForwardType::CHUNKED_PREFILL;
     auto gate = worker.hold_next_tail();
-    auto output =
-        std::move(worker.step_async(make_overlap_producer_input(step_id)))
-            .get();
-    ASSERT_TRUE(output.has_value());
-    ASSERT_TRUE(gate->wait_until_entered());
-    const StreamEventPtr ready = output->ready_event;
-    const std::weak_ptr<ForwardInput> owner = output->retained_inputs.front();
-    const torch::Tensor host = output->retained_inputs.front()->token_ids_host;
-    output.reset();
-    EXPECT_FALSE(owner.expired());
-    EXPECT_TRUE(worker.has_stored_output());
-    aclrtEventRecordedStatus status;
-    ASSERT_EQ(aclrtQueryEventStatus(ready->npu_event(), &status), ACL_SUCCESS);
-    if (status == ACL_EVENT_RECORDED_STATUS_NOT_READY) {
-      ++idle_not_ready_windows;
-    }
-    EXPECT_EQ(status, ACL_EVENT_RECORDED_STATUS_NOT_READY);
-    gate->release();
-    EXPECT_TRUE(ready->synchronize());
-    EXPECT_EQ(host.item<int64_t>(), step_id);
-    EXPECT_FALSE(owner.expired());
-    const auto cleared =
-        std::move(worker.step_async(make_overlap_empty_input())).get();
-    EXPECT_FALSE(cleared.has_value());
-    EXPECT_TRUE(owner.expired());
+    auto submitted = std::move(worker.step_async(tokenless_input)).get();
+    ASSERT_TRUE(submitted.has_value());
     EXPECT_FALSE(worker.has_stored_output());
+    EXPECT_TRUE(worker.has_recorded_output());
+    ASSERT_TRUE(gate->wait_until_entered());
+
+    std::weak_ptr<ForwardInput> owner;
+    {
+      ForwardOutput result = worker.get_last_step_result();
+      EXPECT_FALSE(result.sample_output.next_tokens.defined());
+      ASSERT_NE(result.ready_event, nullptr);
+      ASSERT_EQ(result.retained_inputs.size(), 1u);
+      owner = result.retained_inputs.front();
+      aclrtEventRecordedStatus status;
+      ASSERT_EQ(aclrtQueryEventStatus(result.ready_event->npu_event(), &status),
+                ACL_SUCCESS);
+      EXPECT_EQ(status, ACL_EVENT_RECORDED_STATUS_NOT_READY);
+      gate->release();
+      EXPECT_TRUE(result.ready_event->synchronize());
+      EXPECT_EQ(result.retained_inputs.front()->token_ids_host.item<int64_t>(),
+                step_id);
+    }
+    EXPECT_TRUE(owner.expired());
+    EXPECT_FALSE(worker.has_recorded_output());
   }
-  EXPECT_EQ(idle_not_ready_windows, 8);
-  ::testing::Test::RecordProperty("idle_not_ready_windows",
-                                  idle_not_ready_windows);
-  ::testing::Test::RecordProperty("logical_rank", 1);
-  ::testing::Test::RecordProperty("local_device_index", GetParam());
-  ::testing::Test::RecordProperty(
-      "scope",
-      "idle tail completes without a next model step; retirement uses real "
-      "empty control call");
 }
 
 INSTANTIATE_TEST_SUITE_P(BothLocalDevices,

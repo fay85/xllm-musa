@@ -825,24 +825,26 @@ ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
     process_eplb_data(results, dispatched_activation_token);
   }
 
-  size_t dp_rank = 0;
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_size_) {
-    auto result = results[worker_rank].value();
+  for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+    const uint32_t driver_rank = dp_rank * dp_local_size_;
+    RawForwardOutput merged = std::move(results[driver_rank].value().value());
+    for (uint32_t offset = 1; offset < dp_local_size_; ++offset) {
+      merge_non_driver_failure_metadata(
+          merged, results[driver_rank + offset].value().value());
+    }
     // if src_seq_idxes is not empty, skip sample output processing and
     // process beam search output instead
-    if (result.value().src_seq_idxes.size() == 0) {
+    if (merged.src_seq_idxes.empty()) {
       // set second input param enable_schedule_overlap to false,
       // if it's not enabled, process_sample_output will append the real
       // token, if it's enabled, this false here will append the fake token in
       // process_sample_output
-      batch[dp_rank].process_sample_output(result.value(), false);
+      batch[dp_rank].process_sample_output(merged, false);
     } else {
-      batch[dp_rank].process_beam_search_output(result.value(), false);
+      batch[dp_rank].process_beam_search_output(merged, false);
     }
     // Keep Batch::sequences_ aligned with SequencesGroup after beam updates.
     batch[dp_rank].refresh_sequences_from_groups();
-    ++dp_rank;
   }
   if (!options_.enable_schedule_overlap() && !layer_forward_interrupted_) {
     for (Batch& dp_batch : batch) {
@@ -868,44 +870,41 @@ void LLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
   std::vector<RawForwardOutput> raw_forward_outputs;
   raw_forward_outputs.reserve(dp_size_);
 
-  // NOTE: We only need to get the output from the driver worker,
-  // cause the output on other workers is the same as that on driver.
-  // Under data parallelism (DP), we need to get dp_size outputs.
-  // The `stride` means the workers num we can skip.
-  // One retrievable result per DP group lives on its driver worker
-  // (dp_driver_: rank % (tp_size*cp_size) == 0), spaced dp_local_size_
-  // (= tp_size*cp_size) apart. dp_local_tp_size_ divides by cp_size, so
-  // under cp_size>1 it lands on cp_rank=1 non-driver workers whose
-  // get_last_step_result() blocks forever on cv_.wait(is_recorded_).
-  uint32_t stride = dp_local_size_;
-  // If EPLB is enabled, we need to get results from all workers,
-  // because the experts on each worker are different,
-  // and the tokens load of all experts needs to be returned to engine.
-  // so we can not skip any worker.
-  if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
-    stride = 1;
-  }
-
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += stride) {
+  // Wait for every worker to retire the overlapped step before the scheduler
+  // can release last_batch resources. Sampled tokens still come from each DP
+  // group's driver rank; non-driver ranks return lightweight acks plus any
+  // local failure or EPLB metadata.
+  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
     futures.emplace_back(
         worker_clients_[worker_rank]->get_last_step_result_async());
   }
   // wait for the all future to complete
   auto last_step_results = folly::collectAll(futures).get();
 
+  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
+       ++worker_rank) {
+    if (!last_step_results[worker_rank].hasValue() ||
+        !last_step_results[worker_rank].value().has_value()) {
+      LOG(FATAL) << "Failed to get last step results from worker "
+                 << worker_rank << ", result has no value";
+    }
+  }
+
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
     process_eplb_data(last_step_results, completed_activation_token);
   }
 
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_size_) {
-    auto result = last_step_results[worker_rank / stride].value();
-    if (result.has_value()) {
-      raw_forward_outputs.emplace_back(std::move(result.value()));
-    } else {
-      LOG(FATAL) << "Failed to get last step results, result has no value";
+  DCHECK_EQ(dp_size_, worker_clients_num_ / dp_local_size_);
+  for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+    const uint32_t driver_rank = dp_rank * dp_local_size_;
+    RawForwardOutput merged =
+        std::move(last_step_results[driver_rank].value().value());
+    for (uint32_t offset = 1; offset < dp_local_size_; ++offset) {
+      merge_non_driver_failure_metadata(
+          merged, last_step_results[driver_rank + offset].value().value());
     }
+    raw_forward_outputs.emplace_back(std::move(merged));
   }
 
   for (auto i = 0; i < last_batch.size(); i++) {

@@ -241,7 +241,8 @@ class WorkerService : public proto::DistributeWorker {
 
   Device device_;
 
-  std::unique_ptr<Stream> stream_;
+  std::unique_ptr<Stream> input_stream_;
+  std::unique_ptr<Stream> output_stream_;
 
   std::unique_ptr<Worker> worker_;
 

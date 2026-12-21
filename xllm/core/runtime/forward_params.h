@@ -44,6 +44,17 @@ limitations under the License.
 
 namespace xllm {
 
+class HostKVLoadTask;
+class KVTransferCompletion;
+class PrefillLayerwiseForwardContext;
+
+struct PendingKVTransfer {
+  std::shared_ptr<KVTransferCompletion> completion;
+  std::vector<std::string> canonical_request_ids;
+  std::string kv_cache_transfer_mode;
+  InstanceRole instance_role = InstanceRole::DEFAULT;
+};
+
 enum class KvSlotLayout : int8_t {
   LOGICAL_REAL = 0,  // Builder slots; input to prepare_cache_slots.
   NPU_CP_RECOVERED_PHYSICAL = 1,  // Already CP-expanded; skip re-prepare.
@@ -236,6 +247,13 @@ struct ForwardOutput {
   // handle is intentionally not included in proto or shared-memory transport.
   StreamEventPtr ready_event;
   bool requires_host_retirement = false;
+  // Worker-local async side-channel retirement handles (Host KV H2D, RDMA
+  // PUSH, and layerwise Prefill KV writeback/PUSH). Never serialized into
+  // proto or shared memory; retired by WorkerService::GetLastStepResult.
+  std::shared_ptr<HostKVLoadTask> pending_host_kv_load;
+  std::vector<PendingKVTransfer> pending_kv_transfers;
+  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>>
+      pending_prefill_kv_contexts;
   // Local marker consumed after verified tokens are available on the host.
   bool is_speculative_verify = false;
   std::vector<char> speculative_constrained_mask;
@@ -304,6 +322,16 @@ inline void transfer_retained_inputs(ForwardOutput& destination,
       std::make_move_iterator(source.retained_inputs.begin()),
       std::make_move_iterator(source.retained_inputs.end()));
   source.retained_inputs.clear();
+  destination.pending_kv_transfers.insert(
+      destination.pending_kv_transfers.end(),
+      std::make_move_iterator(source.pending_kv_transfers.begin()),
+      std::make_move_iterator(source.pending_kv_transfers.end()));
+  source.pending_kv_transfers.clear();
+  destination.pending_prefill_kv_contexts.insert(
+      destination.pending_prefill_kv_contexts.end(),
+      std::make_move_iterator(source.pending_prefill_kv_contexts.begin()),
+      std::make_move_iterator(source.pending_prefill_kv_contexts.end()));
+  source.pending_prefill_kv_contexts.clear();
 }
 
 struct RawSampleOutput {

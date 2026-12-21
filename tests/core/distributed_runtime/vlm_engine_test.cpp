@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/platform/platform.h"
+#include "core/runtime/forward_params.h"
 #include "core/runtime/options.h"
 #include "core/runtime/params_utils.h"
 #include "framework/block/block_utils.h"
@@ -639,6 +640,35 @@ TEST(EngineUtilsTest, BuildsCrossNodeHostCacheTopologyAndClampsCapacity) {
   host_by_rank[1] = {{BlockType::KV, 500}};
   EXPECT_DEATH(make_cache_manager(block_options, topo, host_by_rank),
                "Inconsistent Host cache capacity at rank 1");
+}
+
+TEST(EngineUtilsTest, MergeNonDriverFailureMetadataUnionsWithoutDuplicates) {
+  RawForwardOutput driver;
+  driver.failed_request_ids = {"req-a"};
+  driver.unsafe_request_ids = {"req-a"};
+  driver.json_object_errors = {{"seq-1", "driver error"}};
+
+  RawForwardOutput empty_peer;
+  merge_non_driver_failure_metadata(driver, empty_peer);
+  EXPECT_EQ(driver.failed_request_ids, (std::vector<std::string>{"req-a"}));
+  EXPECT_EQ(driver.unsafe_request_ids, (std::vector<std::string>{"req-a"}));
+  ASSERT_EQ(driver.json_object_errors.size(), 1u);
+
+  RawForwardOutput peer;
+  peer.failed_request_ids = {"req-a", "req-b", "req-c"};
+  peer.unsafe_request_ids = {"req-b"};
+  peer.json_object_errors = {{"seq-1", "duplicate"}, {"seq-2", "peer error"}};
+  merge_non_driver_failure_metadata(driver, peer);
+
+  EXPECT_EQ(driver.failed_request_ids,
+            (std::vector<std::string>{"req-a", "req-b", "req-c"}));
+  EXPECT_EQ(driver.unsafe_request_ids,
+            (std::vector<std::string>{"req-a", "req-b"}));
+  ASSERT_EQ(driver.json_object_errors.size(), 2u);
+  EXPECT_EQ(driver.json_object_errors[0].sample_sequence_id, "seq-1");
+  EXPECT_EQ(driver.json_object_errors[0].message, "driver error");
+  EXPECT_EQ(driver.json_object_errors[1].sample_sequence_id, "seq-2");
+  EXPECT_EQ(driver.json_object_errors[1].message, "peer error");
 }
 
 TEST(EngineUtilsTest, RejectsInvalidCrossNodeHostCacheTopologies) {

@@ -2549,7 +2549,7 @@ bool PrefillLayerwiseForwardContext::drain() {
   return copied;
 }
 
-bool PrefillLayerwiseForwardContext::finish() {
+bool PrefillLayerwiseForwardContext::submit_final_save() {
   if (!active_ || owner_->failed_ ||
       current_layer_ + 1 != static_cast<int64_t>(size())) {
     abort();
@@ -2559,13 +2559,22 @@ bool PrefillLayerwiseForwardContext::finish() {
     abort();
     return false;
   }
+  compute_stream_ = nullptr;
+  return true;
+}
+
+bool PrefillLayerwiseForwardContext::complete_and_retire() {
   if (!drain()) {
     abort();
     return false;
   }
   const bool pushed = wait_push_completion(std::nullopt);
   if (!pushed) {
-    owner_->failed_ = true;
+    {
+      std::lock_guard<std::mutex> lock(owner_->sync_mutex_);
+      owner_->failed_ = true;
+    }
+    owner_->sync_cv_.notify_all();
     if (owner_->host_pool_.shared()) {
       owner_->host_pool_.fail();
     }
@@ -2582,6 +2591,10 @@ bool PrefillLayerwiseForwardContext::finish() {
   retired_.store(true, std::memory_order_release);
   release_restore_wait();
   return pushed;
+}
+
+bool PrefillLayerwiseForwardContext::finish() {
+  return submit_final_save() && complete_and_retire();
 }
 
 void PrefillLayerwiseForwardContext::abort() {

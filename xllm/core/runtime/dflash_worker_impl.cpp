@@ -637,10 +637,12 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
       context_cache_slots = context_cache_slots.index_select(0, rows);
     }
     Timer draft_timer;
-    KvPushFailureIds failures = write_context_kv(processed_target_input,
-                                                 context_hidden,
-                                                 context_positions,
-                                                 context_cache_slots);
+    KvPushFailureIds failures = write_context_kv(
+        processed_target_input,
+        context_hidden,
+        context_positions,
+        context_cache_slots,
+        enable_schedule_overlap() ? &output.pending_kv_transfers : nullptr);
     output.failed_request_ids.insert(
         output.failed_request_ids.end(),
         std::make_move_iterator(failures.failed_request_ids.begin()),
@@ -1610,7 +1612,8 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
     const ForwardInput& input,
     const torch::Tensor& context_hidden,
     const torch::Tensor& positions_device,
-    const torch::Tensor& new_cache_slots_device) {
+    const torch::Tensor& new_cache_slots_device,
+    std::vector<PendingKVTransfer>* pending_kv_transfers) {
   CHECK(context_hidden.defined()) << "DFlash context hidden is undefined.";
   CHECK_EQ(context_hidden.dim(), 2) << "DFlash context hidden must be 2D.";
   CHECK_EQ(context_hidden.size(1), expected_context_hidden_size_)
@@ -1639,7 +1642,9 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
   // Draft context KV uses one completion event per draft layer, independently
   // of the target's KV push.
-  KVTransferCompletion kv_transfers;
+  auto kv_transfers = std::make_shared<KVTransferCompletion>();
+  const std::vector<std::string> canonical_request_ids =
+      canonical_transfer_request_ids(input.transfer_kv_infos);
   if (options_.kv_cache_transfer_mode() == "PUSH" &&
       !input.transfer_kv_infos.empty()) {
 #if defined(USE_NPU)
@@ -1662,13 +1667,13 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
     // Cancel hook: aborting the layer synchronizer unblocks a push thread
     // spinning in synchronize_layer, so it stops reading source KV blocks,
     // reports its keys as failed, and completes.
-    kv_transfers.add(kv_cache_transfer_->push_kv_blocks_async(
-                         input.transfer_kv_infos,
-                         draft_impl_->context_.get_parallel_args(),
-                         layer_synchronizer,
-                         /*is_spec_draft=*/true),
-                     unique_transfer_request_ids(input.transfer_kv_infos),
-                     [layer_synchronizer] { layer_synchronizer->abort(); });
+    kv_transfers->add(kv_cache_transfer_->push_kv_blocks_async(
+                          input.transfer_kv_infos,
+                          draft_impl_->context_.get_parallel_args(),
+                          layer_synchronizer,
+                          /*is_spec_draft=*/true),
+                      canonical_request_ids,
+                      [layer_synchronizer] { layer_synchronizer->abort(); });
   }
 #endif
 
@@ -1689,16 +1694,24 @@ KvPushFailureIds DFlashWorkerImpl::write_context_kv(
   compute_stream_->synchronize();
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
-  // Wait for the draft KV push (if any) so the source draft cache is not
-  // overwritten by the next step while the transfer is still reading it
-  // (mirrors step_internal's wait_kv_push()). No-op when no push was issued.
-  return finalize_kv_push_failures(kv_transfers,
-                                   input.transfer_kv_infos,
-                                   options_.kv_cache_transfer_mode(),
-                                   options_.instance_role(),
-                                   draft_impl_->context_.get_parallel_args(),
-                                   device_);
+  if (pending_kv_transfers != nullptr &&
+      (kv_transfers->has_pending() ||
+       (options_.kv_cache_transfer_mode() == "PUSH" &&
+        !canonical_request_ids.empty()))) {
+    pending_kv_transfers->push_back(PendingKVTransfer{
+        std::move(kv_transfers),
+        canonical_request_ids,
+        options_.kv_cache_transfer_mode(),
+        options_.instance_role(),
+    });
+    return {};
+  }
+  return finalize_local_kv_push_failures(*kv_transfers,
+                                         canonical_request_ids,
+                                         options_.kv_cache_transfer_mode(),
+                                         options_.instance_role());
 #else
+  (void)pending_kv_transfers;
   return {};
 #endif
 }

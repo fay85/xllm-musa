@@ -2876,4 +2876,82 @@ TEST(CacheLayoutBuilderTest,
   ASSERT_TRUE(fin0.get());
 }
 
+TEST(CacheLayoutBuilderTest,
+     PrefillLayerwiseSubmitFinalSaveOverlapsNextBatchBeforeCompleteAndRetire) {
+  constexpr int64_t kLayers = 4;
+  constexpr int32_t kBuffers = 2;
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {4, 2, 1, 4};
+  const KVCacheShape shape(std::move(dimensions));
+  KVCacheCreateOptions options;
+  options.device(torch::Device(torch::kCPU))
+      .dtype(torch::kFloat32)
+      .num_layers(kLayers);
+  auto state = std::make_shared<InstrumentedCpuBatchMemcpy::State>();
+  std::vector<KVCache> caches;
+  PrefillLayerwiseKVCache offload(
+      shape,
+      options,
+      kBuffers,
+      /*host_memory_bytes=*/0,
+      caches,
+      /*host_group=*/nullptr,
+      /*kv_split_size=*/1,
+      /*kv_split_rank=*/0,
+      /*enable_host_restore=*/false,
+      std::make_unique<InstrumentedCpuBatchMemcpy>(state));
+
+  auto ctx1 = offload.submit_async(std::vector<int64_t>{},
+                                   std::vector<int64_t>{0},
+                                   /*expect_push=*/true,
+                                   /*batch_id=*/1);
+  auto ctx2 = offload.submit_async(std::vector<int64_t>{0},
+                                   std::vector<int64_t>{1},
+                                   /*expect_push=*/false,
+                                   /*batch_id=*/2);
+  ASSERT_NE(ctx1, nullptr);
+  ASSERT_NE(ctx2, nullptr);
+  ASSERT_TRUE(offload.activate(ctx1, /*compute_stream=*/nullptr));
+
+  for (int64_t l = 0; l < kLayers; ++l) {
+    ASSERT_TRUE(ctx1->synchronize_layer(l));
+    offload.layer_cache(*ctx1, l).get_k_cache()[0].fill_(
+        static_cast<float>(10 + l));
+    if (l < kLayers - 1) {
+      ctx1->notify_push_completion(l, /*safe_to_reuse=*/true);
+    }
+  }
+  // Submit the last layer save on the worker thread without waiting for its
+  // PUSH completion, then hand retirement to a background reclaim thread.
+  ASSERT_TRUE(ctx1->submit_final_save());
+  auto retire1 = std::async(std::launch::async,
+                            [&] { return ctx1->complete_and_retire(); });
+
+  // Batch 2 must be able to activate and compute layer 0 while batch 1's last
+  // layer PUSH is still pending, reading batch 1's saved layer 0 KV cleanly.
+  ASSERT_TRUE(offload.activate(ctx2, /*compute_stream=*/nullptr));
+  ASSERT_TRUE(ctx2->synchronize_layer(0));
+  EXPECT_TRUE(offload.layer_cache(*ctx2, 0)
+                  .get_k_cache()[0]
+                  .eq(10.0f)
+                  .all()
+                  .item<bool>());
+  EXPECT_EQ(retire1.wait_for(std::chrono::milliseconds(20)),
+            std::future_status::timeout);
+
+  // Finish batch 1's last layer PUSH and confirm both batches retire cleanly.
+  ctx1->notify_push_completion(kLayers - 1, /*safe_to_reuse=*/true);
+  ctx1->notify_push_completion(std::nullopt, /*safe_to_reuse=*/true);
+  ASSERT_TRUE(retire1.get());
+  for (int64_t l = 1; l < kLayers; ++l) {
+    ASSERT_TRUE(ctx2->synchronize_layer(l));
+    EXPECT_TRUE(offload.layer_cache(*ctx2, l)
+                    .get_k_cache()[0]
+                    .eq(static_cast<float>(10 + l))
+                    .all()
+                    .item<bool>());
+  }
+  ASSERT_TRUE(ctx2->finish());
+}
+
 }  // namespace xllm

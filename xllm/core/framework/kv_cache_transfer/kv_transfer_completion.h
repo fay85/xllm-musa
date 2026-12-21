@@ -69,6 +69,10 @@ class KVTransferCompletion final {
            std::vector<std::string> fallback_request_ids,
            std::function<void()> cancel = {});
 
+  [[nodiscard]] bool has_pending() const {
+    return !waited_ && !futures_.empty();
+  }
+
   // Waits until all owned transfers finish and returns the failed request IDs.
   std::unordered_set<std::string> wait();
 
@@ -109,6 +113,15 @@ class KVTransferCompletion final {
 // local transfer list is not a safe gate. The caller forwards the unsafe subset
 // through ForwardOutput; the scheduler then carries it on the release RPC, so
 // Decode leases those reservations instead of reusing their blocks immediately.
+// Waits for local PUSH transfers and validates/collects this rank's failed
+// and unsafe request IDs without running cross-rank device collectives.
+// Engine merges all ranks per DP group on step/reclaim completion.
+KvPushFailureIds finalize_local_kv_push_failures(
+    KVTransferCompletion& kv_transfers,
+    const std::vector<std::string>& canonical_request_ids,
+    const std::string& kv_cache_transfer_mode,
+    InstanceRole instance_role);
+
 KvPushFailureIds finalize_kv_push_failures(
     KVTransferCompletion& kv_transfers,
     const std::vector<TransferKVInfo>& transfer_kv_infos,

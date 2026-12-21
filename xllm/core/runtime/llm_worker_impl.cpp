@@ -239,7 +239,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   Timer timer;
   auto& sampling_params = input.sampling_params;
 
-  KVTransferCompletion kv_transfers;
+  auto kv_transfers = std::make_shared<KVTransferCompletion>();
   const std::vector<std::string> canonical_request_ids =
       canonical_transfer_request_ids(input.transfer_kv_infos);
   std::vector<std::string> failed_request_ids;
@@ -277,16 +277,16 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       KVTransferTaskResult result;
       result.request_ids = canonical_request_ids;
       result.error_code = KVTransferErrorCode::FAILED;
-      kv_transfers.add(folly::makeSemiFuture(std::vector<KVTransferTaskResult>{
-                           std::move(result)}),
-                       canonical_request_ids);
+      kv_transfers->add(folly::makeSemiFuture(std::vector<KVTransferTaskResult>{
+                            std::move(result)}),
+                        canonical_request_ids);
     }
   };
   ScopeGuard push_guard([&]() {
     if (!kv_push_waited) {
       abort_push();
       // Drain real writes without entering collectives during unwinding.
-      kv_transfers.wait();
+      kv_transfers->wait();
     }
   });
 
@@ -397,7 +397,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
     // Preserve the cancellation hook that releases senders waiting for a
     // layer event when the completion object drains after an exception.
-    kv_transfers.add(
+    kv_transfers->add(
         kv_cache_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                                  context_.get_parallel_args(),
                                                  layer_synchronizer,
@@ -407,7 +407,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
         canonical_request_ids,
         [layer_synchronizer] { layer_synchronizer->abort(); });
 #else
-    kv_transfers.add(
+    kv_transfers->add(
         kv_cache_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                                  context_.get_parallel_args(),
                                                  layer_synchronizer,
@@ -425,12 +425,10 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     }
     Timer push_timer;
     KvPushFailureIds failures =
-        finalize_kv_push_failures(kv_transfers,
-                                  input.transfer_kv_infos,
-                                  options_.kv_cache_transfer_mode(),
-                                  options_.instance_role(),
-                                  context_.get_parallel_args(),
-                                  device_);
+        finalize_local_kv_push_failures(*kv_transfers,
+                                        canonical_request_ids,
+                                        options_.kv_cache_transfer_mode(),
+                                        options_.instance_role());
     failed_request_ids = std::move(failures.failed_request_ids);
     unsafe_request_ids = std::move(failures.unsafe_request_ids);
     kv_push_wait_ms = push_timer.elapsed_milliseconds();
@@ -484,20 +482,37 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, *forward_params);
   const double forward_return_ms = forward_timer.elapsed_milliseconds();
-  if (prefill_context != nullptr) {
-#if defined(USE_NPU) || defined(USE_MLU)
-    if (!model_output.hidden_states.defined() &&
-        !model_output.draft_token_ids.defined() &&
-        layer_synchronizer != nullptr) {
-      layer_synchronizer->abort();
+  auto retire_prefill_context_sync = [&]() {
+    if (prefill_context == nullptr) {
+      return;
     }
-#endif
-    CHECK(prefill_context->finish())
+    CHECK(prefill_context->complete_and_retire())
         << "Prefill layerwise KV execution/save/PUSH failed; shared cache "
            "buffers cannot be reused, batch_id="
         << input.input_params.meta.batch_id;
+    prefill_context.reset();
+    abort_prefill.dismiss();
+  };
+  if (prefill_context != nullptr) {
+    if (!model_output.hidden_states.defined() &&
+        !model_output.draft_token_ids.defined()) {
+#if defined(USE_NPU) || defined(USE_MLU)
+      if (layer_synchronizer != nullptr) {
+        layer_synchronizer->abort();
+      }
+#endif
+      CHECK(prefill_context->finish())
+          << "Prefill layerwise KV execution/save/PUSH failed; shared cache "
+             "buffers cannot be reused, batch_id="
+          << input.input_params.meta.batch_id;
+      prefill_context.reset();
+      abort_prefill.dismiss();
+    } else {
+      CHECK(prefill_context->submit_final_save())
+          << "Prefill layerwise KV final save submission failed, batch_id="
+          << input.input_params.meta.batch_id;
+    }
   }
-  abort_prefill.dismiss();
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
@@ -579,6 +594,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
         !options_.enable_speculative_decode()) {
       if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
         wait_kv_push();
+        retire_prefill_context_sync();
         return make_non_driver_forward_output(ForwardOutput{},
                                               std::move(failed_request_ids),
                                               std::move(unsafe_request_ids),
@@ -586,6 +602,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       }
       synchronize_eager_step(device_, *forward_params);
       wait_kv_push();
+      retire_prefill_context_sync();
       return make_non_driver_forward_output(std::move(output),
                                             std::move(failed_request_ids),
                                             std::move(unsafe_request_ids),
@@ -667,10 +684,30 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       !can_skip_npu_graph_decode_sync(input.input_params);
 #endif
   if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
-    wait_kv_push();
+    if (enable_schedule_overlap()) {
+      if (kv_transfers->has_pending() ||
+          (options_.kv_cache_transfer_mode() == "PUSH" &&
+           !canonical_request_ids.empty())) {
+        output.pending_kv_transfers.push_back(PendingKVTransfer{
+            std::move(kv_transfers),
+            canonical_request_ids,
+            options_.kv_cache_transfer_mode(),
+            options_.instance_role(),
+        });
+        kv_push_waited = true;
+      }
+      if (prefill_context != nullptr) {
+        output.pending_prefill_kv_contexts.emplace_back(
+            std::move(prefill_context));
+        abort_prefill.dismiss();
+      }
+    } else {
+      wait_kv_push();
+      retire_prefill_context_sync();
+      output.failed_request_ids = std::move(failed_request_ids);
+      output.unsafe_request_ids = std::move(unsafe_request_ids);
+    }
     log_prefill_timing(forward_return_ms, 0);
-    output.failed_request_ids = std::move(failed_request_ids);
-    output.unsafe_request_ids = std::move(unsafe_request_ids);
     output.retained_inputs.emplace_back(std::make_shared<ForwardInput>(input));
     if (enable_schedule_overlap() && record_ready_event) {
       output.ready_event = record_current_stream_event(device_);
@@ -684,6 +721,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 
   const double sync_ms = sync_timer.elapsed_milliseconds();
   wait_kv_push();
+  retire_prefill_context_sync();
   log_prefill_timing(forward_return_ms, sync_ms);
   output.failed_request_ids = std::move(failed_request_ids);
   output.unsafe_request_ids = std::move(unsafe_request_ids);

@@ -139,6 +139,13 @@ class PrefillLayerwiseForwardContext final
   void notify_push_completion(std::optional<int64_t> layer, bool safe_to_reuse);
   bool synchronize_layer(int64_t layer_index) override;
   bool record_stream(int64_t layer_index, Stream* stream) override;
+  // Non-blocking half of finish(): submits the last layer's D2H writeback on
+  // the compute stream and clears the borrowed compute_stream_ pointer.
+  bool submit_final_save();
+  // Blocking half of finish(): drains all H2D/D2H copies and PUSH callbacks,
+  // drops predecessor fences, and marks this context retired. Safe to run on
+  // the reclaim thread while the next batch launches its forward pass.
+  bool complete_and_retire();
   bool finish();
   void abort() override;
   void cancel_preparation();

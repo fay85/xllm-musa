@@ -228,24 +228,16 @@ KvPushFailureIds reduce_failed_request_ids(
   return failures;
 }
 
-KvPushFailureIds finalize_kv_push_failures(
+KvPushFailureIds finalize_local_kv_push_failures(
     KVTransferCompletion& kv_transfers,
-    const std::vector<TransferKVInfo>& transfer_kv_infos,
+    const std::vector<std::string>& canonical_request_ids,
     const std::string& kv_cache_transfer_mode,
-    InstanceRole instance_role,
-    const ParallelArgs& parallel_args,
-    const Device& device) {
+    InstanceRole instance_role) {
   const std::unordered_set<std::string> local_failed_request_ids =
       kv_transfers.wait();
-  const std::vector<std::string> canonical_request_ids =
-      canonical_transfer_request_ids(transfer_kv_infos);
   if (kv_cache_transfer_mode != "PUSH") {
     return {};
   }
-  // These roles never send PD KV. In particular, decode's speculative body
-  // may be captured in a graph, where the metadata collective's synchronous
-  // host/device copies are forbidden. Use rank-uniform configuration here;
-  // PUSH senders must still validate even an empty local request set.
   if (instance_role == InstanceRole::DEFAULT ||
       instance_role == InstanceRole::DECODE) {
     CHECK(canonical_request_ids.empty())
@@ -254,11 +246,46 @@ KvPushFailureIds finalize_kv_push_failures(
     CHECK(kv_transfers.unsafe_request_ids().empty());
     return {};
   }
-  return reduce_failed_request_ids(local_failed_request_ids,
-                                   kv_transfers.unsafe_request_ids(),
-                                   canonical_request_ids,
-                                   parallel_args,
-                                   device);
+  const std::unordered_set<std::string>& local_unsafe_request_ids =
+      kv_transfers.unsafe_request_ids();
+  const std::unordered_set<std::string> canonical_set(
+      canonical_request_ids.begin(), canonical_request_ids.end());
+  for (const std::string& request_id : local_failed_request_ids) {
+    CHECK(canonical_set.find(request_id) != canonical_set.end())
+        << "unexpected failed KV transfer request_id=" << request_id;
+  }
+  for (const std::string& request_id : local_unsafe_request_ids) {
+    CHECK(local_failed_request_ids.find(request_id) !=
+          local_failed_request_ids.end())
+        << "unsafe KV transfer request is not marked failed, request_id="
+        << request_id;
+  }
+  KvPushFailureIds failures;
+  for (const std::string& request_id : canonical_request_ids) {
+    if (local_failed_request_ids.find(request_id) !=
+        local_failed_request_ids.end()) {
+      failures.failed_request_ids.emplace_back(request_id);
+      if (local_unsafe_request_ids.find(request_id) !=
+          local_unsafe_request_ids.end()) {
+        failures.unsafe_request_ids.emplace_back(request_id);
+      }
+    }
+  }
+  return failures;
+}
+
+KvPushFailureIds finalize_kv_push_failures(
+    KVTransferCompletion& kv_transfers,
+    const std::vector<TransferKVInfo>& transfer_kv_infos,
+    const std::string& kv_cache_transfer_mode,
+    InstanceRole instance_role,
+    const ParallelArgs& /*parallel_args*/,
+    const Device& /*device*/) {
+  return finalize_local_kv_push_failures(
+      kv_transfers,
+      canonical_transfer_request_ids(transfer_kv_infos),
+      kv_cache_transfer_mode,
+      instance_role);
 }
 
 }  // namespace xllm

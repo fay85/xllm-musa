@@ -199,7 +199,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
       const ForwardInput& input,
       const torch::Tensor& context_hidden,
       const torch::Tensor& positions_device,
-      const torch::Tensor& new_cache_slots_device);
+      const torch::Tensor& new_cache_slots_device,
+      std::vector<PendingKVTransfer>* pending_kv_transfers = nullptr);
 
   KvPushFailureIds write_target_context_to_cache(
       const ForwardInput& input,

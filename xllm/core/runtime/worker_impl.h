@@ -553,12 +553,16 @@ class WorkerImpl {
 
   std::unique_ptr<EplbExecutor> eplb_executor_;
 
-  // params for enable_schedule_overlap case
-  // an output to store the result of last step
+  // Schedule-overlap state split by ownership:
+  // - last_step_output_ is worker-thread-only and keeps only the lightweight
+  //   sampled-token view needed by the next step's replace_token.
+  // - pending_step_result_ transfers full step output and local retirement
+  //   handles (ready_event, retained_inputs, etc.) to get_last_step_result().
   ForwardOutput last_step_output_;
   std::vector<std::string> last_step_request_ids_;
   std::vector<std::string> last_step_sample_sequence_ids_;
   bool last_step_output_valid_ = false;
+  ForwardOutput pending_step_result_;
   std::mutex mtx_;
   std::condition_variable cv_;
   bool is_recorded_ = false;

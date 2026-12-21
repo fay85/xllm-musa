@@ -1317,20 +1317,20 @@ void WorkerImpl::update_last_step_output(
     const std::optional<ForwardOutput>& output,
     const std::vector<std::string>& request_ids,
     const std::vector<std::string>& sample_sequence_ids) {
-  const bool has_tokens = output.value().sample_output.next_tokens.defined();
-  last_step_output_ = std::move(output.value());
-  last_step_request_ids_ = request_ids;
-  last_step_sample_sequence_ids_ = sample_sequence_ids;
-  if (has_tokens) {
+  last_step_output_ = ForwardOutput();
+  if (output.has_value() && output->sample_output.next_tokens.defined()) {
+    last_step_output_.sample_output.next_tokens =
+        output->sample_output.next_tokens;
+    last_step_output_.next_tokens_host = output->next_tokens_host;
+    last_step_output_.ready_event = output->ready_event;
+    last_step_output_.requires_host_retirement =
+        output->requires_host_retirement;
+    last_step_request_ids_ = request_ids;
+    last_step_sample_sequence_ids_ = sample_sequence_ids;
     last_step_output_valid_ = true;
   } else {
-    if (!::xllm::EPLBConfig::get_instance().enable_eplb() &&
-        last_step_output_.json_object_errors.empty() &&
-        last_step_output_.failed_request_ids.empty() &&
-        last_step_output_.unsafe_request_ids.empty()) {
-      last_step_request_ids_.clear();
-      last_step_sample_sequence_ids_.clear();
-    }
+    last_step_request_ids_.clear();
+    last_step_sample_sequence_ids_.clear();
     last_step_output_valid_ = false;
   }
 }
@@ -2673,15 +2673,18 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
       }
       return output;
     });
-    if (!host_kv_load_completed_normally && host_kv_load_task.active()) {
-      // Drain before resolving the step promise so Master cannot release
-      // Batch::inflight_blocks_ while Host restore reads are still in flight.
-      host_kv_load_task.drain(device_);
-    }
     if (!schedule_overlap) {
+      if (!host_kv_load_completed_normally && host_kv_load_task.active()) {
+        // Drain before resolving the step promise so Master cannot release
+        // Batch::inflight_blocks_ while Host restore reads are still in flight.
+        host_kv_load_task.drain(device_);
+      }
       promise.setTry(std::move(result));
     } else {
       if (result.hasException()) {
+        if (host_kv_load_task.active()) {
+          host_kv_load_task.drain(device_);
+        }
         if (weight_forward) {
           weight_forward->cancel_pending_copies();
         }
@@ -2693,85 +2696,42 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
                    << result.exception().what();
       }
       auto output = std::move(result).value();
-#if defined(USE_NPU)
-      if (output.has_value() && !output->sample_output.next_tokens.defined() &&
-          output->ready_event != nullptr && !output->retained_inputs.empty()) {
-        CHECK(output->ready_event->synchronize())
-            << "failed to retire asynchronous output without tokens";
-      }
-#endif
-      if (output.has_value()) {
+      const bool had_output = output.has_value();
+      if (had_output) {
         output->json_object_errors.insert(output->json_object_errors.end(),
                                           input.json_object_errors.begin(),
                                           input.json_object_errors.end());
-        if (is_driver() || ::xllm::EPLBConfig::get_instance().enable_eplb()) {
-          std::unique_lock<std::mutex> lock(mtx_);
-          cv_.wait(lock, [this] { return !is_recorded_; });
-          update_last_step_output(output,
-                                  input.input_params.embedding.request_ids,
-                                  input.sample_sequence_ids);
-          is_recorded_ = true;
-          cv_.notify_one();
-        } else {
-#if defined(USE_NPU)
-          // Driver outputs are copied by GetLastStepResult, which waits for the
-          // ready event before the retained no-sync inputs can be released.
-          // Non-driver ranks are not queried by LLMEngine. Retire the previous
-          // output after its ready event before releasing retained inputs,
-          // regardless of model execution mode.
-          const bool wait_for_previous_spec_input_lifetime =
-              last_step_output_valid_ && options_.enable_speculative_decode() &&
-              (parallel_args_.dp_size() > 1 ||
-               last_step_output_.requires_host_retirement) &&
-              last_step_output_.ready_event != nullptr;
-          if (wait_for_previous_spec_input_lifetime) {
-            CHECK(last_step_output_.ready_event->synchronize())
-                << "failed to retire previous speculative input";
-          }
-#endif
-          update_last_step_output(output,
-                                  input.input_params.embedding.request_ids,
-                                  input.sample_sequence_ids);
+        if (host_kv_load_task.active()) {
+          output->pending_host_kv_load =
+              std::make_shared<HostKVLoadTask>(std::move(host_kv_load_task));
         }
-      } else {
-        if (last_step_output_.requires_host_retirement &&
-            last_step_output_.ready_event != nullptr) {
-          CHECK(last_step_output_.ready_event->synchronize())
-              << "failed to retire asynchronous output before clearing it";
-        }
-        if (is_driver() || ::xllm::EPLBConfig::get_instance().enable_eplb()) {
-          std::unique_lock<std::mutex> lock(mtx_);
-          cv_.wait(lock, [this] { return !is_recorded_; });
-          last_step_output_valid_ = false;
-          last_step_output_ = ForwardOutput();
-          last_step_request_ids_.clear();
-          last_step_sample_sequence_ids_.clear();
-          is_recorded_ = true;
-          cv_.notify_one();
-        } else {
-          last_step_output_valid_ = false;
-          last_step_output_ = ForwardOutput();
-          last_step_request_ids_.clear();
-          last_step_sample_sequence_ids_.clear();
-        }
+      } else if (host_kv_load_task.active()) {
+        host_kv_load_task.drain(device_);
       }
-      promise.setValue(output);
+      {
+        std::unique_lock<std::mutex> lock(mtx_);
+        cv_.wait(lock, [this] { return !is_recorded_; });
+        update_last_step_output(output,
+                                input.input_params.embedding.request_ids,
+                                input.sample_sequence_ids);
+        pending_step_result_ =
+            had_output ? std::move(output.value()) : ForwardOutput();
+        is_recorded_ = true;
+        cv_.notify_one();
+      }
+      promise.setValue(had_output
+                           ? std::optional<ForwardOutput>(ForwardOutput{})
+                           : std::nullopt);
     }
   });
   return future;
 }
 
 ForwardOutput WorkerImpl::get_last_step_result() {
-  ForwardOutput output;
   std::unique_lock<std::mutex> lock(mtx_);
   cv_.wait(lock, [this] { return is_recorded_; });
-  if (last_step_output_valid_ ||
-      ::xllm::EPLBConfig::get_instance().enable_eplb() ||
-      !last_step_output_.json_object_errors.empty() ||
-      !last_step_output_.failed_request_ids.empty() ||
-      !last_step_output_.unsafe_request_ids.empty()) {
-    output = last_step_output_;
-  }
+  ForwardOutput output = std::move(pending_step_result_);
+  pending_step_result_ = ForwardOutput();
   is_recorded_ = false;
   cv_.notify_one();
   return output;
