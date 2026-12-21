@@ -218,6 +218,17 @@ bool request_output_to_proto(const RequestOutput& output,
     for (int32_t token_id : sequence_output.token_ids) {
       proto_output->add_token_ids(token_id);
     }
+    // Query results are independent of top-k. Preserve order and duplicates,
+    // and reject unpaired IDs and probabilities.
+    if (sequence_output.queried_token_ids.size() !=
+        sequence_output.queried_token_logprobs.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < sequence_output.queried_token_ids.size(); ++i) {
+      proto_output->add_queried_token_ids(sequence_output.queried_token_ids[i]);
+      proto_output->add_queried_token_logprobs(
+          sequence_output.queried_token_logprobs[i]);
+    }
     if (!sequence_output.logprobs.has_value()) {
       continue;
     }
@@ -729,7 +740,8 @@ void XServiceClient::prefill_watch_resync_loop() {
       }
       resync_state->resync_requested = false;
     }
-    LOG(WARNING) << "Resyncing etcd Prefill/Mix watch after stream interruption";
+    LOG(WARNING)
+        << "Resyncing etcd Prefill/Mix watch after stream interruption";
     if (!sync_and_watch_prefill_instances(/*is_resync=*/true) &&
         !exited_.load()) {
       std::unique_lock<std::mutex> state_lock(resync_state->mutex);
@@ -898,8 +910,8 @@ PrefillLookupResult XServiceClient::lookup_prefill_registration(
   bool saw_error = false;
   bool found = false;
   PrefillRegistration best;
-  for (const char* prefix : {etcd_schema::kPrefillInstancePrefix,
-                             etcd_schema::kMixInstancePrefix}) {
+  for (const char* prefix :
+       {etcd_schema::kPrefillInstancePrefix, etcd_schema::kMixInstancePrefix}) {
     EtcdEntry entry;
     const EtcdLookupStatus status =
         etcd->get_entry(std::string(prefix) + instance_name, &entry);
@@ -908,9 +920,8 @@ PrefillLookupResult XServiceClient::lookup_prefill_registration(
       std::string incarnation_id;
       parse_prefill_registration_json(
           entry.value, &parsed_name, &incarnation_id);
-      const int64_t revision = entry.create_revision > 0
-                                   ? entry.create_revision
-                                   : entry.mod_revision;
+      const int64_t revision = entry.create_revision > 0 ? entry.create_revision
+                                                         : entry.mod_revision;
       if (!found || revision >= best.revision) {
         best = PrefillRegistration{std::move(incarnation_id), revision};
         found = true;

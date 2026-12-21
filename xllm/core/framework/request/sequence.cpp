@@ -284,7 +284,49 @@ void Sequence::record_first_token(const Token& token) {
   }
   t.token_top_tokens = token.top_tokens;
   t.token_top_logprobs = token.top_logprobs;
+  t.queried_token_ids = token.queried_token_ids;
+  t.queried_token_logprobs = token.queried_token_logprobs;
   first_token_ = std::move(t);
+}
+
+void Sequence::update_query_logprobs(size_t index, const Token& token) {
+  if (sequence_params_.sampling_param->logprob_token_ids.empty() ||
+      token.id < 0) {
+    return;
+  }
+  queried_token_index_ = index;
+  queried_token_ids_ = token.queried_token_ids;
+  queried_token_logprobs_ = token.queried_token_logprobs;
+}
+
+void Sequence::generate_query_logprobs(SequenceOutput& output) const {
+  const auto& query_ids = sequence_params_.sampling_param->logprob_token_ids;
+  if (query_ids.empty()) {
+    return;
+  }
+  if (num_committed_generated_tokens() != 1 ||
+      queried_token_index_ != std::optional<size_t>(num_prompt_tokens_)) {
+    output.error_status = Status(
+        StatusCode::UNKNOWN,
+        "logprob_token_ids requires one generated token with query logprobs");
+    return;
+  }
+  if (queried_token_ids_.size() != query_ids.size() ||
+      queried_token_logprobs_.size() != query_ids.size()) {
+    output.error_status =
+        Status(StatusCode::UNKNOWN,
+               "logprob_token_ids result count does not match the request");
+    return;
+  }
+  if (!std::equal(
+          query_ids.begin(), query_ids.end(), queried_token_ids_.begin())) {
+    output.error_status =
+        Status(StatusCode::UNKNOWN,
+               "logprob_token_ids result order does not match the request");
+    return;
+  }
+  output.queried_token_ids.assign(query_ids.begin(), query_ids.end());
+  output.queried_token_logprobs = queried_token_logprobs_;
 }
 
 bool Sequence::try_commit_json_object_token(int32_t token_id,
@@ -459,6 +501,7 @@ void Sequence::append_token(const Token& token) {
   if (need_unique_tokens_) {
     token_to_count_map_[token_id]++;
   }
+  update_query_logprobs(cur_idx, token);
   // update logprobs if needed
   if (sequence_params_.sampling_param->logprobs) {
     logprob_state_.update_logprob(
@@ -531,6 +574,7 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
   if (need_unique_tokens_) {
     token_to_count_map_[token_id]++;
   }
+  update_query_logprobs(cur_generated_token_idx_, token);
   // update logprobs if needed
   if (sequence_params_.sampling_param->logprobs) {
     logprob_state_.update_logprob(
@@ -558,6 +602,7 @@ void Sequence::update_token(size_t index, const Token& token) {
     --token_to_count_map_[origin_token_id];
     ++token_to_count_map_[token_id];
   }
+  update_query_logprobs(index, token);
   // update logprobs if needed
   if (sequence_params_.sampling_param->logprobs) {
     logprob_state_.update_logprob(
@@ -805,6 +850,10 @@ void Sequence::generate_mm_embeddings_output(SequenceOutput& output) {
 SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
   SequenceOutput output;
   output.index = index_;
+  generate_query_logprobs(output);
+  if (output.error_status.has_value()) {
+    return output;
+  }
   switch (output_type()) {
     case SequenceOutputType::MM_EMBEDDINGS:
       generate_mm_embeddings_output(output);

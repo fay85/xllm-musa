@@ -698,6 +698,8 @@ class Sequence final {
 
  private:
   void record_first_token(const Token& token);
+  void update_query_logprobs(size_t index, const Token& token);
+  void generate_query_logprobs(SequenceOutput& output) const;
   // Sample-slot results and their positive-id placeholders are not generation.
   bool counts_as_generated_event(int32_t token_id) const {
     return token_id >= 0 && !cancelled() && sample_slots().empty() &&
@@ -744,6 +746,11 @@ class Sequence final {
   // only added a heap allocation per sequence and an indirection on the
   // per-token update_logprob() path.
   LogprobState logprob_state_;
+
+  // Query ownership is independent of top-k storage and tokenizer decoding.
+  std::optional<size_t> queried_token_index_;
+  std::vector<int64_t> queried_token_ids_;
+  std::vector<float> queried_token_logprobs_;
 
   // latest token generate time
   absl::Time latest_generate_time_;

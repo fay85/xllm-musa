@@ -795,4 +795,45 @@ TEST_F(PreprocessChatJsonTest, VlmJsonPreservesReasoningContentAndTools) {
   EXPECT_FALSE(no_tools_params.skip_special_tokens);
 }
 
+TEST_F(PreprocessChatJsonTest, QueriedTokenIdsSurviveLlmPreprocessing) {
+  const std::string input = R"({
+    "model": "test", "max_tokens": 1, "stream": false,
+    "logprob_token_ids": [17, 0, 9],
+    "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]
+  })";
+  LlmChatJsonParser parser;
+  auto [status, processed_json] = parser.preprocess(input);
+  ASSERT_TRUE(status.ok()) << status.message();
+  proto::ChatRequest request;
+  ASSERT_TRUE(
+      google::protobuf::util::JsonStringToMessage(processed_json, &request)
+          .ok());
+  ASSERT_EQ(request.logprob_token_ids_size(), 3);
+  EXPECT_EQ(request.logprob_token_ids(0), 17);
+  EXPECT_EQ(request.logprob_token_ids(1), 0);
+  EXPECT_EQ(request.logprob_token_ids(2), 9);
+  EXPECT_EQ(request.messages(0).content(), "Hi");
+}
+
+TEST_F(PreprocessChatJsonTest, QueriedTokenIdsSurviveVlmPreprocessing) {
+  const std::string input = R"({
+    "model": "test", "max_tokens": 1, "stream": false,
+    "logprob_token_ids": [17, 0, 9],
+    "messages": [{"role": "user", "content": "Hi"}]
+  })";
+  VlmChatJsonParser parser;
+  auto [status, processed_json] = parser.preprocess(input);
+  ASSERT_TRUE(status.ok()) << status.message();
+  proto::MMChatRequest request;
+  ASSERT_TRUE(
+      google::protobuf::util::JsonStringToMessage(processed_json, &request)
+          .ok());
+  ASSERT_EQ(request.logprob_token_ids_size(), 3);
+  EXPECT_EQ(request.logprob_token_ids(0), 17);
+  EXPECT_EQ(request.logprob_token_ids(1), 0);
+  EXPECT_EQ(request.logprob_token_ids(2), 9);
+  ASSERT_EQ(request.messages(0).content_size(), 1);
+  EXPECT_EQ(request.messages(0).content(0).text(), "Hi");
+}
+
 }  // namespace xllm

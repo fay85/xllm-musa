@@ -133,6 +133,7 @@ message DisaggRequest {
   // Absence is reserved for older Prefill instances. Decode preserves that
   // absence so Service can fall back to the original client stream_options.
   optional bool publish_usage = 48;
+  repeated int32 logprob_token_ids = 57;
 
   // Tensor-free media identity and prompt-relative spans. Absence means text.
   optional MMDataEntry mm_data = 51;
@@ -252,6 +253,9 @@ message SequenceOutput {
   // reasoning delta/full text under SPLIT_REASONING_BODY; must stay empty
   // under LEGACY. Never written by legacy paths.
   string reasoning_text = 6;
+  // Service reuses this schema; preserve query order and duplicate token IDs.
+  repeated int32 queried_token_ids = 7;
+  repeated float queried_token_logprobs = 8;
 }
 
 message PublicError {
@@ -339,6 +343,8 @@ message RemoteToken {
   // Metadata is emitted by P even when stop suppression withholds the text.
   // D must decode that text rather than infer delivery from token decoding.
   bool prefill_text_withheld = 7;
+  repeated int64 queried_token_ids = 9;
+  repeated float queried_token_logprobs = 10;
 }
 
 // Only stage durations cross hosts; no clock timestamps are transported.

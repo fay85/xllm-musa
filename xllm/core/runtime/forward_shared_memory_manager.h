@@ -152,7 +152,9 @@ class ForwardSharedMemoryManager : public SharedMemoryManager {
       const std::vector<std::string>& failed_request_ids,
       const std::vector<std::string>& unsafe_request_ids,
       const std::vector<MMDict>& mm_dict_vec = {},
-      std::vector<std::optional<EncoderResult>> encoder_results = {});
+      std::vector<std::optional<EncoderResult>> encoder_results = {},
+      const torch::Tensor& queried_token_ids = {},
+      const torch::Tensor& queried_token_logprobs = {});
   bool raw_output_read(
       RawForwardOutput& outputs,
       std::chrono::milliseconds timeout,

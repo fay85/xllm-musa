@@ -1437,6 +1437,18 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   }
   output.status = Status(StatusCode::OK);
   sequences_group_->generate_outputs(output.outputs, tokenizer, thread_pool);
+  for (const auto& sequence_output : output.outputs) {
+    if (sequence_output.error_status.has_value()) {
+      // Publish failure so scheduler terminal collection agrees with the reply.
+      // Usage and request identity remain intact; partial outputs are
+      // discarded.
+      failure_state_->status = sequence_output.error_status.value();
+      output.status = failure_state_->status.value();
+      output.finished = finished();
+      output.outputs.clear();
+      return output;
+    }
+  }
   prepare_stream_output_candidate(&output);
   return output;
 }

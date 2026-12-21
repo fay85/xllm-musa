@@ -15,10 +15,13 @@ limitations under the License.
 
 #include "core/layers/mlu/attention.h"
 
+#include <glog/logging.h>
+
 #include <string>
 
 #include "kernels/mlu/mlu_ops_api.h"
 #include "kernels/ops_api.h"
+#include "layers/common/jev_attention_utils.h"
 
 namespace xllm {
 namespace layer {
@@ -32,7 +35,8 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
                              float scale,
                              int64_t num_kv_heads,
                              int64_t sliding_window,
-                             bool use_half_softmax)
+                             bool use_half_softmax,
+                             bool bidirectional_prompt)
     : num_heads_(num_heads),
       head_size_(head_size),
       scale_(scale),
@@ -42,6 +46,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       enable_lighting_indexer_(false),
       enable_mla_(false),
       use_half_softmax_(use_half_softmax),
+      bidirectional_prompt_(bidirectional_prompt),
       sliding_window_(sliding_window) {
   if (sliding_window_ > -1) {
     sliding_window_ = sliding_window_ - 1;
@@ -65,6 +70,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       use_fused_mla_qkv_(use_fused_mla_qkv),
       enable_lighting_indexer_(enable_lighting_indexer),
       enable_mla_(enable_mla),
+      bidirectional_prompt_(false),
       sliding_window_(sliding_window) {
   if (sliding_window_ > -1) {
     sliding_window_ = sliding_window_ - 1;
@@ -89,6 +95,17 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   }
   if (attn_metadata.is_dummy) {
     return std::make_tuple(output, output_lse);
+  }
+
+  if (bidirectional_prompt_ &&
+      (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill ||
+       attn_metadata.is_mixed)) {
+    const std::optional<std::string> error =
+        detail::validate_jev_full_prefill(attn_metadata,
+                                          query.size(0),
+                                          attn_metadata.q_seq_lens_vec,
+                                          attn_metadata.kv_seq_lens_vec);
+    CHECK(!error.has_value()) << error.value_or("");
   }
 
   bool only_prefill =
@@ -238,6 +255,10 @@ void AttentionImpl::prefill_forward(
     }
   }
 
+  const bool bidirectional = bidirectional_prompt_;
+  const int64_t window_size_left = bidirectional ? -1 : sliding_window_;
+  const int64_t window_size_right =
+      bidirectional ? -1 : attn_metadata.non_causal_window_right.value_or(-1);
   xllm::kernel::mlu::batch_prefill(
       query,
       key,
@@ -256,9 +277,10 @@ void AttentionImpl::prefill_forward(
       attn_metadata.max_query_len,
       attn_metadata.max_seq_len,
       scale_,
-      !attn_metadata.non_causal_window_right.has_value(),
-      sliding_window_,
-      attn_metadata.non_causal_window_right.value_or(-1),
+      /*is_causal=*/
+      !bidirectional && !attn_metadata.non_causal_window_right.has_value(),
+      window_size_left,
+      window_size_right,
       /*compute_dtype=*/use_half_softmax_ ? kHalf : kFloat,
       return_lse);
 }

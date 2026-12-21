@@ -181,8 +181,12 @@ struct RequestParams {
   int64_t top_logprobs = 0;
 
   std::vector<int32_t> logprob_token_ids;
-  bool completion_stream_requested = false;
-  bool completion_logprobs_requested = false;
+  // Preserve stream intent and explicit probability fields before
+  // normalization. Automatically enabled internal logprobs do not count as
+  // explicit requests.
+  bool stream_requested = false;
+  bool logprobs_requested = false;
+  bool top_logprobs_requested = false;
 
   // whether to skip special tokens in the output text. default = true.
   bool skip_special_tokens = true;

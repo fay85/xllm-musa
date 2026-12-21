@@ -46,8 +46,9 @@ limitations under the License.
 namespace xllm {
 
 inline constexpr int32_t kDecodeAddNewPromptTooLongStatusCode = 413;
-// An unsupported/malformed forwarded constraint cannot succeed on retry.
+// Both failures are permanent. Keep the existing constraint code on the wire.
 inline constexpr int32_t kDecodeConstraintRejectedStatusCode = 422;
+inline constexpr int32_t kDecodeInvalidRequestStatusCode = 400;
 
 bool is_permanent_rejection(int32_t status_code);
 
@@ -142,7 +143,9 @@ class DisaggPDScheduler : public ContinuousScheduler {
       std::optional<uint64_t> confirmed_upstream_output_tokens = std::nullopt,
       const proto::EngineRequestTrace* prefill_engine_trace = nullptr,
       const std::string& rpc_attempt_id = {},
-      const proto::RequestObservationContext* rpc_observation = nullptr);
+      const proto::RequestObservationContext* rpc_observation = nullptr,
+      std::vector<int64_t> queried_token_ids = {},
+      std::vector<float> queried_token_logprobs = {});
 
   // Only consumes a matching waiting reservation, never a running request.
   // `unsafe` comes from the Prefill transfer result: when set, the
@@ -166,6 +169,10 @@ class DisaggPDScheduler : public ContinuousScheduler {
   DecodeAdmissionResult try_admit(const std::shared_ptr<Request>& request);
 
   bool enable_schedule_overlap() { return options_.enable_schedule_overlap(); };
+
+  int64_t num_speculative_tokens() const {
+    return options_.num_speculative_tokens();
+  }
 
   void get_latency_metrics(std::vector<int64_t>& ttft,
                            std::vector<int64_t>& tbt) override;
@@ -281,10 +288,9 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // atomic with respect to release_reservation.
   bool is_cancelled_reservation(const Request& request);
   bool is_cancelled_reservation_locked(const Request& request) const;
-  bool is_retired_prefill_incarnation_locked(
-      const std::string& instance_name,
-      const std::string& incarnation_id,
-      absl::Time now) const;
+  bool is_retired_prefill_incarnation_locked(const std::string& instance_name,
+                                             const std::string& incarnation_id,
+                                             absl::Time now) const;
   bool has_identified_waiting_reservations_locked(
       const std::string& instance_name) const;
   // Reclaims a single waiting reservation under received_request_map_mutex_.
@@ -314,7 +320,9 @@ class DisaggPDScheduler : public ContinuousScheduler {
       std::vector<std::shared_ptr<Request>>* to_reset,
       std::vector<std::shared_ptr<Request>>* to_release_admission);
 
-  void do_permanent_rejection(const std::shared_ptr<Request>& request);
+  void do_permanent_rejection(
+      const std::shared_ptr<Request>& request,
+      int32_t status_code = kDecodeAddNewPromptTooLongStatusCode);
 
   void enqueue_ready_request(std::shared_ptr<Request> request) override;
   bool overlaps_decode_admission(const Request& request) const override;

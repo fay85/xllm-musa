@@ -183,8 +183,14 @@ TEST(SequenceCoreOutputTimeTest, DelayedDeltaUsesEarliestBatchBoundary) {
 
 std::unique_ptr<Request> make_usage_request(size_t max_tokens,
                                             bool overlap,
-                                            size_t best_of = 1) {
+                                            size_t best_of = 1,
+                                            bool query_logprobs = false,
+                                            std::vector<int32_t> query_ids = {
+                                                65}) {
   RequestSamplingParam sampling_param;
+  if (query_logprobs) {
+    sampling_param.logprob_token_ids = std::move(query_ids);
+  }
   StoppingChecker stopping_checker;
   stopping_checker.set_max_generated_tokens(max_tokens);
   const std::vector<int32_t> prompt_tokens = {1};
@@ -208,6 +214,130 @@ std::unique_ptr<Request> make_usage_request(size_t max_tokens,
       std::make_unique<Request>("usage-test", "", "", std::move(state));
   request->sequences().front()->kv_state().set_kv_cache_tokens_num(1);
   return request;
+}
+
+TEST(RequestQueryOutputTest, MissingLogprobsReturnsErrorWithoutAborting) {
+  auto request = make_usage_request(1,
+                                    /*overlap=*/false,
+                                    /*best_of=*/1,
+                                    /*query_logprobs=*/true);
+  Sequence& sequence = *request->sequences().front();
+  sequence.append_token(Token(65));
+  UsageTokenizer tokenizer;
+  const SequenceOutput sequence_output = sequence.generate_output(tokenizer);
+  ASSERT_TRUE(sequence_output.error_status.has_value());
+  EXPECT_EQ(sequence_output.error_status->code(), StatusCode::UNKNOWN);
+  EXPECT_TRUE(sequence_output.queried_token_ids.empty());
+  EXPECT_TRUE(sequence_output.queried_token_logprobs.empty());
+  // Output decoding is stateful; exercise Request propagation on a fresh
+  // request.
+  auto request_level = make_usage_request(1,
+                                          /*overlap=*/false,
+                                          /*best_of=*/1,
+                                          /*query_logprobs=*/true);
+  request_level->sequences().front()->append_token(Token(65));
+  const RequestOutput output = request_level->generate_output(tokenizer);
+  ASSERT_TRUE(output.status.has_value());
+  EXPECT_EQ(output.status->code(), StatusCode::UNKNOWN);
+  EXPECT_TRUE(output.finished);
+  EXPECT_TRUE(output.outputs.empty());
+  EXPECT_TRUE(request_level->finished());
+  ASSERT_TRUE(request_level->error_status().has_value());
+  EXPECT_EQ(request_level->error_status()->code(), StatusCode::UNKNOWN);
+  ASSERT_TRUE(output.usage.has_value());
+  EXPECT_EQ(output.usage->num_prompt_tokens, 1);
+  EXPECT_EQ(output.usage->num_generated_tokens, 1);
+  EXPECT_EQ(output.usage->num_total_tokens, 2);
+}
+
+TEST(RequestQueryOutputTest, QueryFailurePublishesTerminalStateWithoutTokens) {
+  auto request = make_usage_request(1,
+                                    /*overlap=*/false,
+                                    /*best_of=*/1,
+                                    /*query_logprobs=*/true);
+  ASSERT_FALSE(request->finished());
+  UsageTokenizer tokenizer;
+  const RequestOutput output = request->generate_output(tokenizer);
+  ASSERT_TRUE(output.status.has_value());
+  EXPECT_EQ(output.status->code(), StatusCode::UNKNOWN);
+  EXPECT_TRUE(output.finished);
+  EXPECT_TRUE(output.outputs.empty());
+  EXPECT_TRUE(request->finished());
+  ASSERT_TRUE(request->error_status().has_value());
+  EXPECT_EQ(request->error_status()->code(), StatusCode::UNKNOWN);
+  EXPECT_EQ(output.request_id, "usage-test");
+  ASSERT_TRUE(output.usage.has_value());
+  EXPECT_EQ(output.usage->num_prompt_tokens, 1);
+  EXPECT_EQ(output.usage->num_generated_tokens, 0);
+  EXPECT_EQ(output.usage->num_total_tokens, 1);
+  // Repeated delivery reads terminal status without advancing the decoder
+  // again.
+  const RequestOutput repeated = request->generate_output(tokenizer);
+  ASSERT_TRUE(repeated.status.has_value());
+  EXPECT_EQ(repeated.status->code(), StatusCode::UNKNOWN);
+  EXPECT_TRUE(repeated.finished);
+  EXPECT_TRUE(repeated.outputs.empty());
+  ASSERT_TRUE(repeated.usage.has_value());
+  EXPECT_EQ(repeated.usage->num_total_tokens, 1);
+}
+
+TEST(RequestQueryOutputTest, IndependentQueriesSurviveAllTokenUpdatePaths) {
+  for (int32_t mode : {0, 1, 2}) {
+    auto request = make_usage_request(1,
+                                      /*overlap=*/mode == 1,
+                                      /*best_of=*/1,
+                                      /*query_logprobs=*/true,
+                                      {65, 66});
+    Sequence& sequence = *request->sequences().front();
+    const std::vector<int64_t> ids = {65, 66};
+    const std::vector<float> values = {-0.25F, -4.5F};
+    Token token(65);
+    token.queried_token_ids = ids;
+    token.queried_token_logprobs = values;
+    if (mode == 1) {
+      sequence.append_token(Token(-1));
+      sequence.update_last_step_token(token);
+    } else if (mode == 2) {
+      sequence.append_token(Token(65));
+      sequence.update_token(/*index=*/1, token);
+    } else {
+      sequence.append_token(token);
+    }
+    UsageTokenizer tokenizer;
+    const SequenceOutput output = sequence.generate_output(tokenizer);
+    EXPECT_FALSE(output.error_status.has_value());
+    EXPECT_FALSE(output.logprobs.has_value());
+    EXPECT_EQ(output.queried_token_ids, (std::vector<int32_t>{65, 66}));
+    EXPECT_EQ(output.queried_token_logprobs, values);
+  }
+}
+
+TEST(RequestQueryOutputTest, InvalidQueryOrderOrCountReturnsUnknown) {
+  const std::vector<std::vector<int64_t>> ids = {
+      {66, 65}, {65}, {65, 66}, {65, 66}};
+  const std::vector<std::vector<float>> values = {
+      {-1.F, -2.F}, {-1.F}, {-1.F}, {-1.F, -2.F}};
+  for (size_t i = 0; i < ids.size(); ++i) {
+    auto request = make_usage_request(2,
+                                      /*overlap=*/false,
+                                      /*best_of=*/1,
+                                      /*query_logprobs=*/true,
+                                      {65, 66});
+    Sequence& sequence = *request->sequences().front();
+    Token token(65);
+    token.queried_token_ids = ids[i];
+    token.queried_token_logprobs = values[i];
+    sequence.append_token(token);
+    if (i == 3) {
+      sequence.append_token(token);
+    }
+    UsageTokenizer tokenizer;
+    const SequenceOutput output = sequence.generate_output(tokenizer);
+    ASSERT_TRUE(output.error_status.has_value());
+    EXPECT_EQ(output.error_status->code(), StatusCode::UNKNOWN);
+    EXPECT_TRUE(output.queried_token_ids.empty());
+    EXPECT_TRUE(output.queried_token_logprobs.empty());
+  }
 }
 
 class RequestCommittedUsageTest

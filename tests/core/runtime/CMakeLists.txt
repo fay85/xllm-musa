@@ -153,6 +153,7 @@ cc_test(
   SRCS
     forward_output_test.cpp
   DEPS
+    :runtime
     torch
     proto::xllm_proto
     GTest::gtest_main

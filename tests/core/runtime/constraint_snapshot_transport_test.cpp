@@ -504,6 +504,7 @@ TEST_F(ConstraintSnapshotTransportTest,
 TEST_F(ConstraintSnapshotTransportTest,
        PermanentConstraintRejectionIsTerminal) {
   EXPECT_TRUE(is_permanent_rejection(kDecodeConstraintRejectedStatusCode));
+  EXPECT_TRUE(is_permanent_rejection(kDecodeInvalidRequestStatusCode));
   EXPECT_TRUE(is_permanent_rejection(kDecodeAddNewPromptTooLongStatusCode));
   EXPECT_FALSE(is_permanent_rejection(404));
   EXPECT_FALSE(is_permanent_rejection(500));

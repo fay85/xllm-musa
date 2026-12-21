@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <chrono>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 #include "common/global_flags.h"
@@ -59,6 +60,8 @@ std::pair<const char*, const char*> reservation_observation_result(
       return {"rejected", "decode_capacity"};
     case kDecodeAddNewPromptTooLongStatusCode:
       return {"rejected", "prompt_capacity"};
+    case kDecodeInvalidRequestStatusCode:
+      return {"rejected", "invalid_request"};
     case kDecodeConstraintRejectedStatusCode:
       return {"rejected", "constraint"};
     default:
@@ -107,18 +110,8 @@ DisaggPDServiceImpl::get_json_object_grammar(bool reasoning_enabled,
   return grammar;
 }
 
-std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
-    const proto::DisaggRequest& req,
-    bool* constraint_rejected) {
-  // Only a structured-output constraint rebuild failure is unreconcilable
-  // for this migration; mark it so the caller can pick the permanent
-  // status instead of a retryable one. Nullptr-safe for callers that do
-  // not care about the failure class.
-  const auto note_constraint_rejection = [constraint_rejected]() {
-    if (constraint_rejected != nullptr) {
-      *constraint_rejected = true;
-    }
-  };
+DisaggPDServiceImpl::RequestBuildResult DisaggPDServiceImpl::generate_request(
+    const proto::DisaggRequest& req) {
   // best_of > 1 in disaggregated PD requires prefix cache on the decode
   // instance: only the first sequence's KV is pulled from prefill, and
   // the remaining best_of-1 sequences are expanded locally and reuse the
@@ -129,7 +122,46 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
                << "prefix caching enabled on the decode instance, "
                << "request_id=" << req.req_id()
                << ", best_of=" << req.best_of();
-    return nullptr;
+    // Ordinary configuration failures retain main's retryable status. Query
+    // admission is a permanent contract violation, even with a grammar present.
+    if (!req.logprob_token_ids().empty()) {
+      return {nullptr,
+              Status::invalid_parameter("logprob_token_ids requires best_of<=1",
+                                        "best_of")};
+    }
+    return {nullptr,
+            {StatusCode::UNKNOWN,
+             "best_of > 1 requires prefix caching on the decode instance"}};
+  }
+
+  if (!req.logprob_token_ids().empty()) {
+    // Validate before copying or allocating query tensors on the decode side.
+    // Prefill validation cannot establish the local vocabulary or MTP settings.
+    if (const auto error = query_token_ids_error(req.logprob_token_ids())) {
+      LOG(ERROR) << "Invalid decode-side query request, request_id="
+                 << req.req_id() << ": " << *error;
+      return {nullptr, Status::invalid_parameter(*error, "logprob_token_ids")};
+    }
+    if (const auto error = query_request_error(
+            req.stream(), req.max_tokens(), req.n(), req.best_of())) {
+      LOG(ERROR) << "Invalid decode-side query request, request_id="
+                 << req.req_id() << ", param=" << error->first << ": "
+                 << error->second;
+      return {nullptr, Status::invalid_parameter(error->second, error->first)};
+    }
+    if (const auto error = query_vocab_error(
+            req.logprob_token_ids(), engine_->model_args().vocab_size())) {
+      LOG(ERROR) << "Invalid decode-side query request, request_id="
+                 << req.req_id() << ": " << *error;
+      return {nullptr, Status::invalid_parameter(*error, "logprob_token_ids")};
+    }
+    if (const auto error = query_capability_error(
+            req.logprob_token_ids(), scheduler_->num_speculative_tokens())) {
+      // Reject permanently to avoid retrying the same incompatible instance.
+      LOG(ERROR) << "Invalid decode-side query request, request_id="
+                 << req.req_id() << ": " << *error;
+      return {nullptr, Status::invalid_parameter(*error, "logprob_token_ids")};
+    }
   }
 
   std::string prompt = req.prompt();
@@ -145,6 +177,8 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
   sampling_param.top_k = req.top_k();
   sampling_param.logprobs = req.logprobs();
   sampling_param.top_logprobs = req.top_logprobs();
+  sampling_param.logprob_token_ids.assign(req.logprob_token_ids().begin(),
+                                          req.logprob_token_ids().end());
   sampling_param.is_embeddings = req.is_embeddings();
   sampling_param.json_object = req.json_object();
   const bool json_object = sampling_param.json_object;
@@ -221,7 +255,7 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
     auto metadata = proto_to_mmdata_entry(req.mm_data());
     if (!metadata) {
       LOG(ERROR) << "Invalid VLM PD metadata, request_id=" << req.req_id();
-      return nullptr;
+      return {nullptr, {StatusCode::UNKNOWN, "Invalid VLM PD metadata"}};
     }
     req_state.mm_data = std::move(*metadata);
     req_state.multimodal_metadata_only = true;
@@ -250,8 +284,10 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
       LOG(ERROR) << "Migrated builtin json_object constraint requires "
                     "enable_json_object_output=true on the decode instance"
                  << ", request_id=" << req.req_id();
-      note_constraint_rejection();
-      return nullptr;
+      return {nullptr,
+              Status::invalid_parameter(
+                  "Cannot restore the forwarded json_object constraint",
+                  "grammar_source")};
     } else {
       std::string grammar_error;
       req_state.json_object_grammar = get_json_object_grammar(
@@ -266,8 +302,10 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
         // Deterministic for a given tokenizer: retrying the same decode
         // instance cannot succeed, so this is a permanent rejection rather
         // than a retryable failure.
-        note_constraint_rejection();
-        return nullptr;
+        return {nullptr,
+                Status::invalid_parameter(
+                    "Cannot restore the forwarded json_object constraint",
+                    "grammar_source")};
       }
       req_state.json_reasoning_enabled = req.json_reasoning_enabled();
       req_state.constraint_machine =
@@ -289,8 +327,10 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
                          ? "structured_output_backend=builtin"
                          : service_config.xgrammar_unavailable_reason())
                  << ", request_id=" << req.req_id();
-      note_constraint_rejection();
-      return nullptr;
+      return {nullptr,
+              Status::invalid_parameter(
+                  "Cannot restore the forwarded xgrammar constraint",
+                  "grammar_source")};
     }
     XGrammarMachineCache* cache = nullptr;
     {
@@ -312,8 +352,10 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
     if (machine == nullptr) {
       LOG(ERROR) << "Failed to rebuild xgrammar constraint: " << grammar_error
                  << ", request_id=" << req.req_id();
-      note_constraint_rejection();
-      return nullptr;
+      return {nullptr,
+              Status::invalid_parameter(
+                  "Cannot restore the forwarded xgrammar constraint",
+                  "grammar_source")};
     }
     req_state.xgrammar_spec = std::move(spec);
     req_state.constraint_machine = machine;
@@ -324,8 +366,10 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
     // A build without xgrammar must not silently discard the incoming spec.
     LOG(ERROR) << "Migrated constraint requires a build with USE_XGRAMMAR"
                << ", request_id=" << req.req_id();
-    note_constraint_rejection();
-    return nullptr;
+    return {nullptr,
+            Status::invalid_parameter(
+                "Migrated constraint requires a build with USE_XGRAMMAR",
+                "grammar_source")};
 #endif
   }
 
@@ -378,7 +422,7 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
   if (req.request_token_accounting()) {
     new_request->enable_forwarded_token_output();
   }
-  return new_request;
+  return {std::move(new_request), Status{StatusCode::OK}};
 }
 
 void DisaggPDServiceImpl::cancel_request(
@@ -448,16 +492,21 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
       resp->set_status_code(500);
       continue;
     }
-    bool constraint_rejected = false;
-    auto new_request = generate_request(req, &constraint_rejected);
-    if (new_request == nullptr) {
-      // Only a constraint-rebuild failure is unreconcilable for the
-      // migrated request (the prefill side releases its blocks instead of
-      // retrying); unrelated nullptr failures are generic decode errors.
-      resp->set_status_code(
-          constraint_rejected ? kDecodeConstraintRejectedStatusCode : 500);
+
+    auto result = generate_request(req);
+    if (!result.status.ok()) {
+      // Invalid arguments are not retryable; other construction failures
+      // retain the existing 500 semantics.
+      int code = 500;
+      if (result.status.code() == StatusCode::INVALID_ARGUMENT) {
+        code = result.status.param() == "grammar_source"
+                   ? kDecodeConstraintRejectedStatusCode
+                   : kDecodeInvalidRequestStatusCode;
+      }
+      resp->set_status_code(code);
       continue;
     }
+    auto new_request = std::move(result.request);
 
     auto& sequences = new_request->sequences();
     Sequence* sequence = sequences[0].get();
@@ -627,7 +676,11 @@ void DisaggPDServiceImpl::decode_recv_first_generation(
             : std::nullopt,
         &gen.prefill_engine_trace(),
         request->rpc_context().rpc_attempt_id(),
-        gen.has_observation_context() ? &gen.observation_context() : nullptr);
+        gen.has_observation_context() ? &gen.observation_context() : nullptr,
+        std::vector<int64_t>(first_token.queried_token_ids().begin(),
+                             first_token.queried_token_ids().end()),
+        std::vector<float>(first_token.queried_token_logprobs().begin(),
+                           first_token.queried_token_logprobs().end()));
     if (!success) {
       response->set_ok(false);
       return;

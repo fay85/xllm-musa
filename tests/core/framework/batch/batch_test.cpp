@@ -196,14 +196,16 @@ void release_linear_source_for_test(Sequence& sequence) {
 Sequence make_basic_sequence(const std::vector<int32_t>& prompt_token_ids,
                              size_t index = 0,
                              std::shared_ptr<RequestTiming> timing = nullptr,
-                             std::string request_id = "") {
+                             std::string request_id = "",
+                             RequestSamplingParam* custom_sampling = nullptr) {
   static RequestSamplingParam sampling_param;
   static StoppingChecker stopping_checker;
 
   SequenceParams seq_params;
   seq_params.seq_capacity = prompt_token_ids.size() + 8;
   seq_params.stopping_checker = &stopping_checker;
-  seq_params.sampling_param = &sampling_param;
+  seq_params.sampling_param =
+      custom_sampling ? custom_sampling : &sampling_param;
   seq_params.skip_special_tokens = true;
   seq_params.echo = false;
   seq_params.logprobs = false;
@@ -1031,6 +1033,69 @@ TEST_P(HostRestoreInputTest,
 INSTANTIATE_TEST_SUITE_P(Builders, HostRestoreInputTest, ::testing::Bool());
 
 }  // namespace
+
+TEST(BatchTest, InvalidQueryLayoutDoesNotFailOrdinaryOrCancelledRequests) {
+  // Exercise the real Batch boundary with missing, scalar and short query rows.
+  for (int layout = 0; layout < 3; ++layout) {
+    SCOPED_TRACE(layout);
+    BlockManager::Options options;
+    options.num_blocks(8).kv_block_size(4);
+    BlockManagerImpl manager(options);
+    RequestSamplingParam query_sampling;
+    query_sampling.logprob_token_ids = {65};
+    Sequence ordinary = make_basic_sequence({1}, 0);
+    Sequence query = make_basic_sequence({2}, 1, nullptr, "", &query_sampling);
+    Sequence cancelled = make_basic_sequence({3}, 2);
+    for (auto* sequence : {&ordinary, &query, &cancelled}) {
+      sequence->kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+    }
+    Batch batch({&ordinary, &query, &cancelled});
+    (void)batch.prepare_forward_input(1, 0, ModelArgs());
+    cancelled.set_cancel();
+    const std::vector<int32_t> cancelled_tokens(cancelled.tokens());
+    const auto cancelled_reason = cancelled.finish_reason();
+    const auto cancelled_error = cancelled.error_status();
+    SampleOutput output;
+    output.next_tokens = torch::tensor({42, 43, 44}, torch::kInt64);
+    output.embeddings = torch::tensor({{1.F, 2.F}, {3.F, 4.F}, {5.F, 6.F}});
+    if (layout == 0) {
+      output.queried_token_ids =
+          torch::tensor({{65}, {65}, {65}}, torch::kInt64);
+    } else if (layout == 1) {
+      output.queried_token_ids = torch::tensor(65, torch::kInt64);
+      output.queried_token_logprobs = torch::tensor(-0.3F);
+    } else {
+      output.queried_token_ids = torch::tensor({{65}}, torch::kInt64);
+      output.queried_token_logprobs = torch::tensor({{-0.3F}});
+    }
+    batch.process_sample_output(output, /*replace_fake_token=*/false);
+    EXPECT_EQ(ordinary.tokens().back(), 42);
+    EXPECT_FALSE(ordinary.error_status().has_value());
+    EXPECT_EQ(query.tokens().back(), 43);
+    EXPECT_TRUE(torch::equal(ordinary.get_mtp_bootstrap_embedding(),
+                             torch::tensor({1.F, 2.F})));
+    EXPECT_EQ(std::vector<int32_t>(cancelled.tokens()), cancelled_tokens);
+    EXPECT_EQ(cancelled.finish_reason(), cancelled_reason);
+    EXPECT_EQ(cancelled.error_status().has_value(),
+              cancelled_error.has_value());
+    if (cancelled_error.has_value()) {
+      ASSERT_TRUE(cancelled.error_status().has_value());
+      EXPECT_EQ(cancelled.error_status()->code(), cancelled_error->code());
+      EXPECT_EQ(cancelled.error_status()->message(),
+                cancelled_error->message());
+    }
+    EXPECT_TRUE(cancelled.cancelled());
+    EXPECT_FALSE(cancelled.get_mtp_bootstrap_embedding().defined());
+    // Missing query results become an error only when the owner emits output.
+    Tokenizer tokenizer;
+    const SequenceOutput query_output = query.generate_output(tokenizer);
+    ASSERT_TRUE(query_output.error_status.has_value());
+    EXPECT_EQ(query_output.error_status->code(), StatusCode::UNKNOWN);
+    EXPECT_TRUE(query_output.queried_token_ids.empty());
+    EXPECT_TRUE(query_output.queried_token_logprobs.empty());
+    EXPECT_FALSE(ordinary.error_status().has_value());
+  }
+}
 
 TEST(BatchTest, ProcessSampleOutputStoresMtpBootstrapEmbedding) {
   BlockManager::Options options;

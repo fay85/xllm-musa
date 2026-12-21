@@ -427,6 +427,43 @@ TEST_F(LLMRequestFactoryTest,
   EXPECT_FALSE(mtp_capture.called);
 }
 
+TEST_F(LLMRequestFactoryTest, DirectTokenLookupValidatesIdsAndSingleStep) {
+  auto factory = make_factory();
+  for (int32_t mode : {0, 1, 2, 3, 4}) {
+    RequestParams sp;
+    sp.max_tokens = mode == 3 ? 2 : 1;
+    sp.logprob_token_ids = mode == 0   ? std::vector<int32_t>{-1}
+                           : mode == 1 ? std::vector<int32_t>{1, 1}
+                                       : std::vector<int32_t>{1000};
+    if (mode == 3 || mode == 4) {
+      sp.logprob_token_ids = {1};
+    }
+    sp.streaming = mode == 4;
+    CallbackCapture capture;
+    EXPECT_EQ(make_request(*factory, sp, capture), nullptr);
+    ASSERT_TRUE(capture.status.has_value());
+    EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+    if (mode < 4) {
+      rate_limiter_.is_limited();
+    }
+  }
+}
+
+TEST_F(LLMRequestFactoryTest, TokenLookupRejectsUnsupportedSpeculativeDecoder) {
+  auto factory = make_factory();
+  options_.num_speculative_tokens(1);
+  RequestParams sp;
+  sp.max_tokens = 1;
+  sp.logprob_token_ids = {1};
+  CallbackCapture capture;
+  EXPECT_EQ(make_request(*factory, sp, capture), nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_NE(capture.status->message().find("speculative decoding"),
+            std::string::npos);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
 TEST_F(LLMRequestFactoryTest, RerankerRejectsLogprobTokenIdsBeforeEncoding) {
   auto factory = make_factory();
   ModelConfig::get_instance().enable_qwen3_reranker(true);
@@ -515,7 +552,7 @@ TEST_F(LLMRequestFactoryTest, JevRejectsStreamingEvenWhenBestOfDisablesIt) {
   RequestParams sp;
   sp.max_tokens = 1;
   sp.best_of = 2;
-  sp.completion_stream_requested = true;
+  sp.stream_requested = true;
   sp.logprob_token_ids = {1};
   CallbackCapture capture;
 
@@ -573,6 +610,10 @@ TEST_F(LLMRequestFactoryTest, JevAcceptsEncodedCompletionSuffix) {
 
   ASSERT_NE(request, nullptr);
   EXPECT_FALSE(capture.called);
+  EXPECT_FALSE(request->state().sampling_param.logprobs);
+  EXPECT_EQ(request->state().sampling_param.top_logprobs, 0);
+  EXPECT_EQ(request->state().sampling_param.logprob_token_ids,
+            (std::vector<int32_t>{1}));
 }
 
 TEST_F(LLMRequestFactoryTest, JevRejectsChatBeforeRendering) {
@@ -976,6 +1017,8 @@ TEST_F(LLMRequestFactoryTest, XGrammarCompilerFailureRejectsStructuredRequest) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
+// These cases require the optional XGrammar machine and its RTTI.
+#if defined(USE_XGRAMMAR)
 TEST_F(LLMRequestFactoryTest, AutoFactoryMixesBuiltinXGrammarAndPlainRequests) {
   ServiceConfig::get_instance().structured_output_backend("auto");
   ScopedConfigValue<std::string> parser_guard(
@@ -1072,6 +1115,7 @@ TEST_F(LLMRequestFactoryTest, XGrammarCompilesWhenGenerationModeIsUnknown) {
   // No thinking wrapper: the transported source is the bare response grammar.
   EXPECT_EQ(request->state().xgrammar_spec.source, "yes");
 }
+#endif  // defined(USE_XGRAMMAR)
 
 TEST_F(LLMRequestFactoryTest,
        BuiltinJsonObjectStillRequiresKnownGenerationMode) {

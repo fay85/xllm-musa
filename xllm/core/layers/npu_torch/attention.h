@@ -29,6 +29,7 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
 #include "layers/common/attention_metadata.h"
+#include "layers/common/jev_attention_utils.h"
 
 namespace xllm::npu {
 class AclGraphTaskUpdateContext;
@@ -80,32 +81,10 @@ inline int64_t resolve_fia_sparse_mode(const AttentionMetadata& metadata) {
 inline std::optional<std::string> validate_jev_full_prefill(
     const AttentionMetadata& metadata,
     int64_t num_tokens) {
-  if (!metadata.is_prefill || metadata.is_chunked_prefill ||
-      metadata.is_mixed || metadata.is_dummy ||
-      metadata.expanded_decode.block_table.defined() ||
-      metadata.prefill_without_cache) {
-    return "JEV native attention requires a pure full prefill with KV caching";
-  }
-  const std::vector<int64_t>& query_lengths = metadata.q_cu_seq_lens_host_vec;
-  const std::vector<int64_t>& kv_lengths = metadata.kv_cu_seq_lens_host_vec;
-  const size_t offset = query_lengths.size() == kv_lengths.size() + 1 ? 1 : 0;
-  if (kv_lengths.empty() ||
-      query_lengths.size() != kv_lengths.size() + offset ||
-      (offset == 1 && query_lengths.front() != 0)) {
-    return "JEV native attention requires host cumulative query and KV lengths";
-  }
-  int64_t previous = 0;
-  for (size_t index = 0; index < kv_lengths.size(); ++index) {
-    const int64_t query_end = query_lengths[index + offset];
-    if (query_end <= previous || query_end != kv_lengths[index]) {
-      return "JEV native attention requires q_len == kv_len from position zero";
-    }
-    previous = query_end;
-  }
-  if (previous != num_tokens) {
-    return "JEV native attention requires the complete prompt tokens";
-  }
-  return std::nullopt;
+  return validate_jev_full_prefill(metadata,
+                                   num_tokens,
+                                   metadata.q_cu_seq_lens_host_vec,
+                                   metadata.kv_cu_seq_lens_host_vec);
 }
 
 }  // namespace detail

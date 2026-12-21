@@ -210,7 +210,9 @@ void WorkerService::step(
     std::vector<std::string>& failed_request_ids,
     std::vector<std::string>& unsafe_request_ids,
     std::vector<MMDict>& mm_dict_vec,
-    std::vector<std::optional<EncoderResult>>& encoder_results) {
+    std::vector<std::optional<EncoderResult>>& encoder_results,
+    torch::Tensor& queried_token_ids,
+    torch::Tensor& queried_token_logprobs) {
   speculative_token_stats.clear();
   mm_dict_vec.clear();
   const bool use_default_stream =
@@ -252,6 +254,12 @@ void WorkerService::step(
                                torch::kCPU,
                                /*non_blocking=*/true);
 
+          queried_token_ids = safe_to(sample_output.queried_token_ids,
+                                      torch::kCPU,
+                                      /*non_blocking=*/true);
+          queried_token_logprobs = safe_to(sample_output.queried_token_logprobs,
+                                           torch::kCPU,
+                                           /*non_blocking=*/true);
           mm_embeddings.clear();
           mm_embeddings.reserve(sample_output.mm_embeddings.size());
           for (const auto& seq_mm_embeddings : sample_output.mm_embeddings) {
@@ -381,6 +389,8 @@ void WorkerService::create_polling_shm_thread(
           torch::Tensor logprobs;
           torch::Tensor top_tokens;
           torch::Tensor top_logprobs;
+          torch::Tensor queried_token_ids;
+          torch::Tensor queried_token_logprobs;
           torch::Tensor embeddings;
           std::vector<std::vector<torch::Tensor>> mm_embeddings;
           std::vector<SpeculativeTokenStats> speculative_token_stats;
@@ -420,7 +430,9 @@ void WorkerService::create_polling_shm_thread(
                failed_request_ids,
                unsafe_request_ids,
                mm_dict_vec,
-               encoder_results);
+               encoder_results,
+               queried_token_ids,
+               queried_token_logprobs);
 
           const bool shm_write_ok =
               output_shm_manager->raw_output_write(next_tokens,
@@ -442,7 +454,9 @@ void WorkerService::create_polling_shm_thread(
                                                    failed_request_ids,
                                                    unsafe_request_ids,
                                                    mm_dict_vec,
-                                                   std::move(encoder_results));
+                                                   std::move(encoder_results),
+                                                   queried_token_ids,
+                                                   queried_token_logprobs);
           CHECK(shm_write_ok) << "Worker output shared memory write failed.";
           COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
         }
@@ -872,6 +886,8 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
         torch::Tensor logprobs;
         torch::Tensor top_tokens;
         torch::Tensor top_logprobs;
+        torch::Tensor queried_token_ids;
+        torch::Tensor queried_token_logprobs;
         torch::Tensor embeddings;
         std::vector<std::vector<torch::Tensor>> mm_embeddings;
         std::vector<SpeculativeTokenStats> speculative_token_stats;
@@ -911,7 +927,9 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                failed_request_ids,
                unsafe_request_ids,
                mm_dict_vec,
-               encoder_results);
+               encoder_results,
+               queried_token_ids,
+               queried_token_logprobs);
         } catch (const std::exception& error) {
           static_cast<brpc::Controller*>(controller)
               ->SetFailed(brpc::EINTERNAL,
@@ -940,7 +958,9 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                                 unsafe_request_ids,
                                 pb_forward_output,
                                 mm_dict_vec,
-                                encoder_results);
+                                encoder_results,
+                                queried_token_ids,
+                                queried_token_logprobs);
         COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
       });
 }
@@ -950,151 +970,164 @@ void WorkerService::GetLastStepResult(
     const proto::Empty* req,
     proto::ForwardOutput* pb_forward_output,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule(
-      [this, controller, req, pb_forward_output, done]() mutable {
-        brpc::ClosureGuard done_guard(done);
-        const bool use_default_stream =
-            !options_.enable_schedule_overlap() && options_.backend() == "llm";
+  threadpool_->schedule([this,
+                         controller,
+                         req,
+                         pb_forward_output,
+                         done]() mutable {
+    brpc::ClosureGuard done_guard(done);
+    const bool use_default_stream =
+        !options_.enable_schedule_overlap() && options_.backend() == "llm";
 
-        auto future = worker_->get_last_step_result_async();
-        auto forward_outputs = std::move(future).get();
-        if (forward_outputs) {
-          const ForwardOutput& forward_output = forward_outputs.value();
-          const auto& sample_output = forward_output.sample_output;
-          int64_t prepared_token = forward_output.prepared_token;
-          const auto& beam_search_output = forward_output.beam_search_output;
-          torch::Tensor expert_load_data;
-          torch::Tensor embeddings;
-          torch::Tensor next_tokens;
-          torch::Tensor logprobs;
-          torch::Tensor top_tokens;
-          torch::Tensor top_logprobs;
-          torch::Tensor src_seq_idxes;
-          torch::Tensor out_tokens;
-          torch::Tensor out_logprobs;
-          std::vector<SpeculativeTokenStats> speculative_token_stats;
-          std::vector<torch::Tensor> dit_images;
-          std::vector<std::string> dit_text_output;
-          std::vector<torch::Tensor> dit_audio;
-          auto copy_output_to_host = [&]() {
-            if (options_.enable_schedule_overlap() &&
-                forward_output.ready_event) {
-              CHECK(stream_->wait_event(forward_output.ready_event))
-                  << "failed to wait forward output ready event";
-            }
-            expert_load_data = safe_to(forward_output.expert_load_data,
-                                       torch::kCPU,
-                                       /*non_blocking=*/true);
-
-            // [num_seq, ..., embed_dim]
-            embeddings = safe_to(sample_output.embeddings,
-                                 torch::kCPU,
-                                 /*non_blocking=*/true);
-
-            dit_images.reserve(
-                forward_output.dit_forward_output.tensors.size());
-            for (auto image : forward_output.dit_forward_output.tensors) {
-              dit_images.emplace_back(image);
-            }
-            dit_text_output =
-                forward_outputs.value().dit_forward_output.text_output;
-            dit_audio.reserve(
-                forward_output.dit_forward_output.audio_tensors.size());
-            for (auto audio : forward_output.dit_forward_output.audio_tensors) {
-              dit_audio.emplace_back(audio);
-            }
-
-            // [num_seq]
-            next_tokens = forward_output.next_tokens_host.defined()
-                              ? forward_output.next_tokens_host
-                              : safe_to(sample_output.next_tokens,
-                                        /*device=*/torch::kCPU,
-                                        /*non_blocking=*/true);
-            if (next_tokens.defined() ||
-                ::xllm::EPLBConfig::get_instance().enable_eplb()) {
-              // [num_seq] FloatTensor
-              logprobs = safe_to(sample_output.logprobs,
-                                 torch::kCPU,
-                                 /*non_blocking=*/true);
-              // [num_seq, topk]
-              top_tokens = safe_to(sample_output.top_tokens,
-                                   torch::kCPU,
-                                   /*non_blocking=*/true);
-              // [num_seq, topk]
-              top_logprobs = safe_to(sample_output.top_logprobs,
-                                     torch::kCPU,
-                                     /*non_blocking=*/true);
-              // [num_seq]
-              src_seq_idxes = safe_to(beam_search_output.src_seq_idxes,
-                                      torch::kCPU,
-                                      /*non_blocking=*/true);
-              // [num_seq]
-              out_tokens = safe_to(beam_search_output.out_tokens,
-                                   torch::kCPU,
-                                   /*non_blocking=*/true);
-              // [num_seq]
-              out_logprobs = safe_to(beam_search_output.out_logprobs,
-                                     torch::kCPU,
-                                     /*non_blocking=*/true);
-            }
-          };
-
-          if (use_default_stream) {
-            copy_output_to_host();
-          } else {
-            c10::StreamGuard stream_guard = stream_->set_stream_guard();
-            CHECK(stream_->wait_event(forward_outputs.value().ready_event))
-                << "wait forward output ready event failed.";
-            copy_output_to_host();
-          }
-          const int sync_status = use_default_stream
-                                      ? device_.synchronize_default_stream()
-                                      : stream_->synchronize();
-          CHECK_EQ(sync_status, 0)
-              << "Failed to synchronize the last step result stream";
-          // Cast to float32 only after D2H DMA completes on host buffers.
-          embeddings = safe_to(embeddings, torch::kFloat32);
-          out_logprobs = safe_to(out_logprobs, torch::kFloat32);
-#if defined(USE_NPU)
-          if (!use_default_stream) {
-            DeviceMonitor::get_instance().update_active_activation_memory(
-                device_.index());
-          }
-#endif
-          speculative_token_stats = record_speculative_metrics_from_output(
-              forward_output, next_tokens);
-
-          if (next_tokens.defined() || !dit_images.empty() ||
-              !dit_text_output.empty() || !dit_audio.empty() ||
-              ::xllm::EPLBConfig::get_instance().enable_eplb() ||
-              !forward_output.json_object_errors.empty() ||
-              !forward_output.failed_request_ids.empty() ||
-              !forward_output.unsafe_request_ids.empty() ||
-              !sample_output.mm_dict_vec.empty()) {
-            const std::vector<std::vector<torch::Tensor>> mm_embeddings;
-            forward_output_to_proto(next_tokens,
-                                    logprobs,
-                                    top_tokens,
-                                    top_logprobs,
-                                    embeddings,
-                                    mm_embeddings,
-                                    speculative_token_stats,
-                                    expert_load_data,
-                                    prepared_token,
-                                    src_seq_idxes,
-                                    out_tokens,
-                                    out_logprobs,
-                                    dit_images,
-                                    dit_text_output,
-                                    dit_audio,
-                                    forward_output.json_object_errors,
-                                    forward_output.failed_request_ids,
-                                    forward_output.unsafe_request_ids,
-                                    pb_forward_output,
-                                    sample_output.mm_dict_vec);
-          }
+    auto future = worker_->get_last_step_result_async();
+    auto forward_outputs = std::move(future).get();
+    if (forward_outputs) {
+      const ForwardOutput& forward_output = forward_outputs.value();
+      const auto& sample_output = forward_output.sample_output;
+      int64_t prepared_token = forward_output.prepared_token;
+      const auto& beam_search_output = forward_output.beam_search_output;
+      torch::Tensor expert_load_data;
+      torch::Tensor embeddings;
+      torch::Tensor next_tokens;
+      torch::Tensor logprobs;
+      torch::Tensor top_tokens;
+      torch::Tensor top_logprobs;
+      torch::Tensor queried_token_ids;
+      torch::Tensor queried_token_logprobs;
+      torch::Tensor src_seq_idxes;
+      torch::Tensor out_tokens;
+      torch::Tensor out_logprobs;
+      std::vector<SpeculativeTokenStats> speculative_token_stats;
+      std::vector<torch::Tensor> dit_images;
+      std::vector<std::string> dit_text_output;
+      std::vector<torch::Tensor> dit_audio;
+      auto copy_output_to_host = [&]() {
+        if (options_.enable_schedule_overlap() && forward_output.ready_event) {
+          CHECK(stream_->wait_event(forward_output.ready_event))
+              << "failed to wait forward output ready event";
         }
-      });
+        expert_load_data = safe_to(forward_output.expert_load_data,
+                                   torch::kCPU,
+                                   /*non_blocking=*/true);
+
+        // [num_seq, ..., embed_dim]
+        embeddings = safe_to(sample_output.embeddings,
+                             torch::kCPU,
+                             /*non_blocking=*/true);
+
+        queried_token_ids = safe_to(sample_output.queried_token_ids,
+                                    torch::kCPU,
+                                    /*non_blocking=*/true);
+        queried_token_logprobs = safe_to(sample_output.queried_token_logprobs,
+                                         torch::kCPU,
+                                         /*non_blocking=*/true);
+
+        dit_images.reserve(forward_output.dit_forward_output.tensors.size());
+        for (auto image : forward_output.dit_forward_output.tensors) {
+          dit_images.emplace_back(image);
+        }
+        dit_text_output =
+            forward_outputs.value().dit_forward_output.text_output;
+        dit_audio.reserve(
+            forward_output.dit_forward_output.audio_tensors.size());
+        for (auto audio : forward_output.dit_forward_output.audio_tensors) {
+          dit_audio.emplace_back(audio);
+        }
+
+        // [num_seq]
+        next_tokens = forward_output.next_tokens_host.defined()
+                          ? forward_output.next_tokens_host
+                          : safe_to(sample_output.next_tokens,
+                                    /*device=*/torch::kCPU,
+                                    /*non_blocking=*/true);
+        if (next_tokens.defined() ||
+            ::xllm::EPLBConfig::get_instance().enable_eplb()) {
+          // [num_seq] FloatTensor
+          logprobs = safe_to(sample_output.logprobs,
+                             torch::kCPU,
+                             /*non_blocking=*/true);
+          // [num_seq, topk]
+          top_tokens = safe_to(sample_output.top_tokens,
+                               torch::kCPU,
+                               /*non_blocking=*/true);
+          // [num_seq, topk]
+          top_logprobs = safe_to(sample_output.top_logprobs,
+                                 torch::kCPU,
+                                 /*non_blocking=*/true);
+          // [num_seq]
+          src_seq_idxes = safe_to(beam_search_output.src_seq_idxes,
+                                  torch::kCPU,
+                                  /*non_blocking=*/true);
+          // [num_seq]
+          out_tokens = safe_to(beam_search_output.out_tokens,
+                               torch::kCPU,
+                               /*non_blocking=*/true);
+          // [num_seq]
+          out_logprobs = safe_to(beam_search_output.out_logprobs,
+                                 torch::kCPU,
+                                 /*non_blocking=*/true);
+        }
+      };
+
+      if (use_default_stream) {
+        copy_output_to_host();
+      } else {
+        c10::StreamGuard stream_guard = stream_->set_stream_guard();
+        CHECK(stream_->wait_event(forward_outputs.value().ready_event))
+            << "wait forward output ready event failed.";
+        copy_output_to_host();
+      }
+      const int sync_status = use_default_stream
+                                  ? device_.synchronize_default_stream()
+                                  : stream_->synchronize();
+      CHECK_EQ(sync_status, 0)
+          << "Failed to synchronize the last step result stream";
+      // Cast to float32 only after D2H DMA completes on host buffers.
+      embeddings = safe_to(embeddings, torch::kFloat32);
+      out_logprobs = safe_to(out_logprobs, torch::kFloat32);
+#if defined(USE_NPU)
+      if (!use_default_stream) {
+        DeviceMonitor::get_instance().update_active_activation_memory(
+            device_.index());
+      }
+#endif
+      speculative_token_stats =
+          record_speculative_metrics_from_output(forward_output, next_tokens);
+
+      if (next_tokens.defined() || !dit_images.empty() ||
+          !dit_text_output.empty() || !dit_audio.empty() ||
+          ::xllm::EPLBConfig::get_instance().enable_eplb() ||
+          !forward_output.json_object_errors.empty() ||
+          !forward_output.failed_request_ids.empty() ||
+          !forward_output.unsafe_request_ids.empty() ||
+          !sample_output.mm_dict_vec.empty()) {
+        const std::vector<std::vector<torch::Tensor>> mm_embeddings;
+        forward_output_to_proto(next_tokens,
+                                logprobs,
+                                top_tokens,
+                                top_logprobs,
+                                embeddings,
+                                mm_embeddings,
+                                speculative_token_stats,
+                                expert_load_data,
+                                prepared_token,
+                                src_seq_idxes,
+                                out_tokens,
+                                out_logprobs,
+                                dit_images,
+                                dit_text_output,
+                                dit_audio,
+                                forward_output.json_object_errors,
+                                forward_output.failed_request_ids,
+                                forward_output.unsafe_request_ids,
+                                pb_forward_output,
+                                sample_output.mm_dict_vec,
+                                forward_output.encoder_results,
+                                queried_token_ids,
+                                queried_token_logprobs);
+      }
+    }
+  });
   return;
 }
 

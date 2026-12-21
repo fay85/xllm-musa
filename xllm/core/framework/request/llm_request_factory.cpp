@@ -300,6 +300,28 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     return nullptr;
   }
 
+  // Direct RequestParams callers must pass the same query admission checks.
+  if (!sp.logprob_token_ids.empty() && !sp.verify_params(callback)) {
+    return nullptr;
+  }
+  if (const auto error =
+          query_vocab_error(sp.logprob_token_ids, model_args_->vocab_size())) {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        *error,
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return nullptr;
+  }
+  // Reject queries unsupported by this instance's speculative configuration.
+  if (const auto error = query_capability_error(
+          sp.logprob_token_ids, options_->num_speculative_tokens())) {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        *error,
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return nullptr;
+  }
+
   // Resolve the thinking phase before compiling: the XGrammar thought-free
   // wrapper is part of the grammar itself, so it must be chosen here rather
   // than after the grammar has already been built.
@@ -368,7 +390,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   }
 
   if (model_args_->jev_prompt_attention() == "bidirectional") {
-    if (sp.streaming || sp.completion_stream_requested || sp.max_tokens != 1 ||
+    if (sp.streaming || sp.stream_requested || sp.max_tokens != 1 ||
         sp.n != 1 || sp.best_of.value_or(1) != 1 || sp.is_sample_request ||
         sp.add_special_tokens || sp.logprob_token_ids.empty()) {
       CALLBACK_WITH_ERROR(
@@ -417,21 +439,6 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                     options_->num_speculative_tokens() + /*bouns_token*/ 1;
   if (options_->enable_schedule_overlap()) {
     capacity += options_->num_speculative_tokens() + 1;
-  }
-
-  if (!sp.logprob_token_ids.empty()) {
-    const int64_t vocab_size = model_args_->vocab_size();
-    for (int32_t token_id : sp.logprob_token_ids) {
-      if (vocab_size <= 0 || token_id < 0 || token_id >= vocab_size) {
-        CALLBACK_WITH_ERROR(
-            StatusCode::INVALID_ARGUMENT,
-            "logprob_token_ids contains an out-of-vocabulary ID: " +
-                std::to_string(token_id),
-            sp.service_request_id,
-            sp.source_xservice_addr);
-        return nullptr;
-      }
-    }
   }
 
   const size_t best_of = sp.best_of.value_or(sp.n);

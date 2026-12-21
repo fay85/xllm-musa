@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/framework/batch/batch_forward_type.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/layers/common/attention_metadata.h"
+#include "core/layers/common/jev_attention_utils.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #if defined(USE_NPU)
@@ -390,6 +391,41 @@ TEST(AttentionMetadataBuilderTest, PreservesMaterializedDummyQueryGeometry) {
   }
 }
 #endif
+
+TEST(AttentionMetadataBuilderTest, JevFullPrefillCumulativeLengths) {
+  AttentionMetadata metadata;
+  metadata.is_prefill = true;
+  metadata.is_chunked_prefill = false;
+  metadata.is_dummy = false;
+  metadata.prefill_without_cache = false;
+  // MLU and similar backends use cumulative lengths with a leading zero.
+  const std::vector<int32_t> cumulative_lengths = {0, 2, 5};
+  EXPECT_FALSE(detail::validate_jev_full_prefill(
+                   metadata, 5, cumulative_lengths, cumulative_lengths)
+                   .has_value());
+  // NPU uses cumulative lengths without a leading zero; query may still carry
+  // one.
+  const std::vector<int64_t> npu_lengths = {2, 5};
+  const std::vector<int64_t> npu_query_lengths = {0, 2, 5};
+  EXPECT_FALSE(
+      detail::validate_jev_full_prefill(metadata, 5, npu_lengths, npu_lengths)
+          .has_value());
+  EXPECT_FALSE(detail::validate_jev_full_prefill(
+                   metadata, 5, npu_query_lengths, npu_lengths)
+                   .has_value());
+  // Reject q_len != kv_len or an incomplete token total.
+  const std::vector<int32_t> mismatched_kv = {0, 2, 6};
+  EXPECT_TRUE(detail::validate_jev_full_prefill(
+                  metadata, 5, cumulative_lengths, mismatched_kv)
+                  .has_value());
+  EXPECT_TRUE(detail::validate_jev_full_prefill(
+                  metadata, 6, cumulative_lengths, cumulative_lengths)
+                  .has_value());
+  metadata.is_chunked_prefill = true;
+  EXPECT_TRUE(detail::validate_jev_full_prefill(
+                  metadata, 5, cumulative_lengths, cumulative_lengths)
+                  .has_value());
+}
 
 #if defined(USE_MUSA)
 TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {

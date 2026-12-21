@@ -26,10 +26,19 @@ limitations under the License.
 namespace xllm::kernel::mlu::bangc {
 namespace {
 
+// On mtp_592 the shared buffers and the largest kernel-local tile must
+// fit together in 480 KiB of NRAM. Budget 192 KiB for each set of tiles.
+#if defined(__BANG_ARCH__) && __BANG_ARCH__ == 592
+constexpr int32_t kChunkV = 8192;
+constexpr int32_t kChunkGreedy = 24576;
+constexpr int32_t kChunkGreedyCluster = 8192;
+constexpr int32_t kChunkRandomIds = 16384;
+#else
 constexpr int32_t kChunkV = 16384;
 constexpr int32_t kChunkGreedy = 57344;
 constexpr int32_t kChunkGreedyCluster = 16384;
 constexpr int32_t kChunkRandomIds = 36864;
+#endif
 constexpr float kLog2E = 1.4426950408889634074f;
 constexpr float kLn2 = 0.6931471805599453094f;
 constexpr float kExpClampMin = -100.0f;
@@ -38,8 +47,6 @@ constexpr uint32_t kPurposeAccept = 0u;
 constexpr uint32_t kPurposeSample = 1u;
 constexpr uint32_t kPurposeBonus = 2u;
 
-// Total NRAM usage: 6 * 64 KiB + small buffers ~= 392 KiB (well within 480 KiB
-// on mtp_592).
 __nram__ float nram_target[kChunkV];
 __nram__ float nram_target2[kChunkV];
 __nram__ float nram_draft[kChunkV];

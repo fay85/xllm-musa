@@ -29,6 +29,9 @@ namespace util {
 
 void load_qwen3_5_vision_token_ids(const JsonReader& reader, ModelArgs* args);
 
+// Prefer the checkpoint root and fall back to text_config for nested models.
+void load_qwen3_5_jev_prompt_attention(const JsonReader& json, ModelArgs* args);
+
 std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
                            std::optional<std::string> backend = std::nullopt);

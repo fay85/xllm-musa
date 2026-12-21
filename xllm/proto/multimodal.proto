@@ -109,7 +109,7 @@ message MMChatMessage {
   optional string reasoning_content = 5;
 }
 
-// Next Id: 43
+// Next Id: 45
 message MMChatRequest {
 
   // ID of the model to use. You can use the ListModels endpoint to list available models.
@@ -239,4 +239,6 @@ message MMChatRequest {
 
   // structured output constraint applied to the generated text.
   optional ResponseFormat response_format = 44;
+  // Query token log probabilities in request order; requires non-streaming, single-step generation.
+  repeated int32 logprob_token_ids = 45 [json_name="logprob_token_ids"];
 }

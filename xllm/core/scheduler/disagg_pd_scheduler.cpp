@@ -292,6 +292,8 @@ bool fill_decode_allocation_request(Request& request,
   }
   RequestState& state = request.state();
   req->set_req_id(request.request_id());
+  ADD_VECTOR_TO_PROTO(req->mutable_logprob_token_ids(),
+                      state.sampling_param.logprob_token_ids);
   req->set_request_token_accounting(request.token_accounting_enabled());
   req->set_reservation_id(state.pd_reservation_id);
   req->set_service_req_id(request.service_request_id());
@@ -362,6 +364,10 @@ void fill_first_generation_token(Sequence& sequence,
   }
   auto* token = gen->add_tokens();
   token->set_token_id(first_token->token_id);
+  ADD_VECTOR_TO_PROTO(token->mutable_queried_token_ids(),
+                      first_token->queried_token_ids);
+  ADD_VECTOR_TO_PROTO(token->mutable_queried_token_logprobs(),
+                      first_token->queried_token_logprobs);
   token->set_time_to_first_token_latency_seconds(
       sequence.time_to_first_token_latency_seconds());
   token->set_prefill_text_withheld(sequence.prefill_text_withheld());
@@ -518,7 +524,8 @@ void send_reservation_release(const std::string& req_id,
 
 bool is_permanent_rejection(int32_t status_code) {
   return status_code == kDecodeAddNewPromptTooLongStatusCode ||
-         status_code == kDecodeConstraintRejectedStatusCode;
+         status_code == kDecodeConstraintRejectedStatusCode ||
+         status_code == kDecodeInvalidRequestStatusCode;
 }
 
 bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response) {
@@ -1431,12 +1438,18 @@ void DisaggPDScheduler::dispatch_requests() {
           continue;
         }
         if (is_permanent_rejection(resps.resps()[i].status_code())) {
-          attempt.finish("rejected", "prompt_capacity");
-          LOG(ERROR) << "Decode rejected an oversized prompt, request_id="
-                     << requests[i]->request_id() << ", prompt_tokens="
+          attempt.finish(
+              "rejected",
+              resps.resps()[i].status_code() == kDecodeInvalidRequestStatusCode
+                  ? "invalid_request"
+                  : "prompt_capacity");
+          LOG(ERROR) << "Decode permanently rejected request, status_code="
+                     << resps.resps()[i].status_code()
+                     << ", request_id=" << requests[i]->request_id()
+                     << ", prompt_tokens="
                      << requests[i]->state().prompt_tokens.size()
                      << ", selected_instance=" << selected_instance;
-          do_permanent_rejection(requests[i]);
+          do_permanent_rejection(requests[i], resps.resps()[i].status_code());
           continue;
         }
         if (admission_timeout_or_fail(requests[i]) == 0) {
@@ -2101,10 +2114,9 @@ bool DisaggPDScheduler::observe_prefill_instance_up_internal(
         active_it->second.revision = registration_revision;
       }
       accepted = true;
-    } else if (seed_only && !(registration_revision > 0 &&
-                              active_it->second.revision > 0 &&
-                              registration_revision >
-                                  active_it->second.revision)) {
+    } else if (seed_only &&
+               !(registration_revision > 0 && active_it->second.revision > 0 &&
+                 registration_revision > active_it->second.revision)) {
       // An initial snapshot without a strictly higher etcd revision must never
       // supersede an incarnation already observed through live traffic.
       accepted = false;
@@ -2738,7 +2750,9 @@ bool DisaggPDScheduler::decode_recv_first_generation(
     std::optional<uint64_t> confirmed_upstream_output_tokens,
     const proto::EngineRequestTrace* prefill_engine_trace,
     const std::string& rpc_attempt_id,
-    const proto::RequestObservationContext* rpc_observation) {
+    const proto::RequestObservationContext* rpc_observation,
+    std::vector<int64_t> queried_token_ids,
+    std::vector<float> queried_token_logprobs) {
   Timer receive_timer;
   const auto receive_started = RequestTiming::Clock::now();
   std::optional<int64_t> prepare_us;
@@ -2957,6 +2971,8 @@ bool DisaggPDScheduler::decode_recv_first_generation(
     sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
   }
   Token first_token(token_id);
+  first_token.queried_token_ids = queried_token_ids;
+  first_token.queried_token_logprobs = queried_token_logprobs;
   if (has_logprob) {
     first_token.logprob = logprob;
     if (!top_tokens.empty() && !top_logprobs.empty()) {
@@ -3068,13 +3084,21 @@ DecodeAdmissionResult DisaggPDScheduler::try_admit(
 }
 
 void DisaggPDScheduler::do_permanent_rejection(
-    const std::shared_ptr<Request>& request) {
+    const std::shared_ptr<Request>& request,
+    int32_t status_code) {
   CHECK(request != nullptr);
-  response_processor_->process_failed_request(
-      request,
-      {StatusCode::RESOURCE_EXHAUSTED,
-       "Request prompt exceeds decode KV cache capacity",
-       FailureReason::PROMPT_TOO_LONG});
+  if (status_code == kDecodeInvalidRequestStatusCode) {
+    response_processor_->process_failed_request(
+        request,
+        {StatusCode::INVALID_ARGUMENT,
+         "Request parameters are incompatible with the decode instance"});
+  } else {
+    response_processor_->process_failed_request(
+        request,
+        {StatusCode::RESOURCE_EXHAUSTED,
+         "Request prompt exceeds decode KV cache capacity",
+         FailureReason::PROMPT_TOO_LONG});
+  }
   kv_cache_manager_->deallocate(request.get());
   std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
   req_to_channel_map_.erase(request->request_id());
@@ -3211,15 +3235,14 @@ void DisaggPDScheduler::get_latency_metrics(std::vector<int64_t>& ttft,
   tbt = std::move(recent_tbt_);
 }
 
-bool DisaggPDScheduler::link_instance(
-    const std::string& instance_name,
-    const std::vector<uint64_t>& cluster_ids,
-    const std::vector<std::string>& addrs,
-    const std::vector<uint16_t>& ports,
-    const int32_t dp_size,
-    const int32_t src_kv_split_size,
-    const std::string& prefill_incarnation_id,
-    int64_t prefill_registration_revision) {
+bool DisaggPDScheduler::link_instance(const std::string& instance_name,
+                                      const std::vector<uint64_t>& cluster_ids,
+                                      const std::vector<std::string>& addrs,
+                                      const std::vector<uint16_t>& ports,
+                                      const int32_t dp_size,
+                                      const int32_t src_kv_split_size,
+                                      const std::string& prefill_incarnation_id,
+                                      int64_t prefill_registration_revision) {
   if (!prefill_incarnation_id.empty() &&
       (options_.instance_role() == InstanceRole::DECODE ||
        options_.instance_role() == InstanceRole::MIX)) {

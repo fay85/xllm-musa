@@ -22,6 +22,39 @@ limitations under the License.
 
 namespace xllm {
 
+TEST(QueryAdmissionTest, BoundsAndLocalModelAreValidatedSeparately) {
+  EXPECT_FALSE(query_token_ids_error(std::vector<int32_t>{}).has_value());
+  EXPECT_FALSE(query_token_ids_error(std::vector<int32_t>{0, 1}).has_value());
+  EXPECT_TRUE(query_token_ids_error(std::vector<int32_t>{-1}).has_value());
+  EXPECT_TRUE(query_token_ids_error(std::vector<int32_t>{1, 1}).has_value());
+  std::vector<int32_t> ids;
+  for (int32_t id = 0; id < 256; ++id) {
+    ids.push_back(id);
+  }
+  EXPECT_FALSE(query_token_ids_error(ids).has_value());
+  ids.push_back(256);
+  EXPECT_TRUE(query_token_ids_error(ids).has_value());
+  EXPECT_FALSE(query_vocab_error(std::vector<int32_t>{1}, 2).has_value());
+  EXPECT_TRUE(query_vocab_error(std::vector<int32_t>{2}, 2).has_value());
+  EXPECT_TRUE(query_vocab_error(std::vector<int32_t>{1}, 0).has_value());
+  EXPECT_FALSE(query_vocab_error(std::vector<int32_t>{}, 0).has_value());
+  EXPECT_FALSE(query_capability_error(std::vector<int32_t>{1}, 0).has_value());
+  EXPECT_TRUE(query_capability_error(std::vector<int32_t>{1}, 1).has_value());
+  EXPECT_FALSE(query_capability_error(std::vector<int32_t>{}, 1).has_value());
+}
+
+TEST(QueryAdmissionTest, RequestConstraintsReturnTheOffendingParameter) {
+  EXPECT_FALSE(query_request_error(false, 1, 1, 0).has_value());
+  EXPECT_FALSE(query_request_error(false, 1, 1, 1).has_value());
+  EXPECT_EQ(query_request_error(true, 1, 1, 1)->first, "stream");
+  EXPECT_EQ(query_request_error(false, 2, 1, 1)->first, "max_tokens");
+  EXPECT_EQ(query_request_error(false, 1, 2, 1)->first, "n");
+  EXPECT_EQ(query_request_error(false, 1, 1, 2)->first, "best_of");
+  EXPECT_EQ(query_request_error(false, 1, 1, -1)->first, "best_of");
+  EXPECT_EQ(query_request_error(false, 1, 1, 1, 2)->first, "beam_width");
+  EXPECT_EQ(query_request_error(false, 1, 1, 1, 0, 2)->first, "beam_width");
+}
+
 TEST(SamplingParamsTest, NormalConcat) {
   // construct sampling_parameters_1
   RequestSamplingParam request_1, request_2;

@@ -97,22 +97,29 @@ void validate_jev_config(const ModelArgs& model_args) {
         << "Bidirectional Jev prompt attention requires "
            "--enable_qwen3_reranker=false; current value="
         << model_config.enable_qwen3_reranker();
-#if !defined(USE_CUDA) && !defined(USE_NPU)
+#if !defined(USE_CUDA) && !defined(USE_NPU) && !defined(USE_MLU)
     LOG(FATAL)
-        << "Bidirectional Jev prompt attention requires a CUDA or NPU build.";
+        << "Bidirectional Jev prompt attention requires a CUDA, NPU or MLU "
+           "build.";
 #endif
     bool supported_impl =
         ModelConfig::is_python_model_impl(model_config.model_impl());
-#if defined(USE_NPU) && !defined(USE_CUDA)
+#if defined(USE_MLU) && !defined(USE_CUDA) && !defined(USE_NPU)
+    // MLU uses the native C++ model implementation and rejects python
+    // model_impl.
+    supported_impl = model_config.model_impl().empty() ||
+                     model_config.model_impl() == "native";
+#elif defined(USE_NPU) && !defined(USE_CUDA)
     supported_impl = supported_impl || model_config.model_impl().empty() ||
                      model_config.model_impl() == "native";
 #endif
     CHECK_EQ(model_config.backend(), "llm")
         << "Bidirectional Jev prompt attention requires --backend=llm.";
-    CHECK(supported_impl) << "Bidirectional Jev prompt attention requires "
-                             "--model_impl=python or python_v2 "
-                             "(or native/default on NPU); current model_impl='"
-                          << model_config.model_impl() << "'.";
+    CHECK(supported_impl)
+        << "Bidirectional Jev prompt attention requires "
+           "--model_impl=python or python_v2 "
+           "(or native/default on NPU and MLU); current model_impl='"
+        << model_config.model_impl() << "'.";
     CHECK(!kv_cache_config.enable_prefix_cache())
         << "Bidirectional Jev prompt attention requires "
            "--enable_prefix_cache=false; current value="

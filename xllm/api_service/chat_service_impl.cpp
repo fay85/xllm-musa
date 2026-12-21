@@ -63,7 +63,19 @@ namespace xllm {
 namespace {
 
 void set_logprobs(proto::ChatChoice* choice,
-                  const std::optional<std::vector<LogProb>>& logprobs) {
+                  const std::optional<std::vector<LogProb>>& logprobs,
+                  const std::vector<int32_t>& query_ids = {},
+                  const std::vector<float>& query_values = {}) {
+  // Query results are independent of generated-token logprobs.
+  // The caller has already validated their lengths and order.
+  if (!query_ids.empty()) {
+    auto* proto_logprobs = choice->mutable_logprobs();
+    for (size_t index = 0; index < query_ids.size(); ++index) {
+      proto_logprobs->add_queried_token_ids(query_ids[index]);
+      proto_logprobs->add_queried_token_logprobs(query_values[index]);
+    }
+    return;
+  }
   if (!logprobs.has_value() || logprobs.value().empty()) {
     return;
   }
@@ -437,17 +449,21 @@ bool send_delta_to_client_brpc(
   return true;
 }
 
-template <typename ChatCall>
-bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
-                                const std::string& request_id,
-                                int64_t created_time,
-                                const std::string& model,
-                                const RequestOutput& req_output,
-                                const std::string& tool_call_parser_format = "",
-                                const std::string& reasoning_parser_format = "",
-                                bool is_force_reasoning = false,
-                                const std::vector<xllm::JsonTool>& tools = {}) {
-  auto& response = call->response();
+}  // namespace
+
+namespace api_service {
+
+Status build_chat_response(proto::ChatResponse& response,
+                           const std::string& request_id,
+                           int64_t created_time,
+                           const std::string& model,
+                           const RequestOutput& req_output,
+                           const std::vector<int32_t>& query_ids,
+                           const std::string& tool_call_parser_format,
+                           const std::string& reasoning_parser_format,
+                           bool is_force_reasoning,
+                           const std::vector<JsonTool>& tools) {
+  response.Clear();
   response.set_object("chat.completion");
   response.set_id(request_id);
   response.set_created(created_time);
@@ -457,12 +473,13 @@ bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
   const bool split_contract =
       req_output.response_contract == ResponseContract::SPLIT_REASONING_BODY;
   for (const auto& output : req_output.outputs) {
+    // Sequence validates query completeness and order; Request publishes
+    // errors.
     auto* choice = response.add_choices();
     choice->set_index(output.index);
-    if (!split_contract) {
-      // Public logprobs cover reasoning and body tokens under the split
-      // contract; omit them instead of misaligning them with body-only text.
-      set_logprobs(choice, output.logprobs);
+    if (!split_contract || !query_ids.empty()) {
+      set_logprobs(
+          choice, output.logprobs, query_ids, output.queried_token_logprobs);
     }
     auto* message = choice->mutable_message();
     message->set_role("assistant");
@@ -547,6 +564,39 @@ bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
 
   if (req_output.engine_trace.has_value()) {
     api_service::set_response_trace(response.mutable_x_trace(), req_output);
+  }
+  return Status();
+}
+
+}  // namespace api_service
+
+namespace {
+
+template <typename ChatCall>
+bool send_result_to_client_brpc(std::shared_ptr<ChatCall> call,
+                                const std::string& request_id,
+                                int64_t created_time,
+                                const std::string& model,
+                                const RequestOutput& req_output,
+                                const std::vector<int32_t>& query_ids = {},
+                                const std::string& tool_call_parser_format = "",
+                                const std::string& reasoning_parser_format = "",
+                                bool is_force_reasoning = false,
+                                const std::vector<JsonTool>& tools = {}) {
+  auto& response = call->response();
+  const Status status =
+      api_service::build_chat_response(response,
+                                       request_id,
+                                       created_time,
+                                       model,
+                                       req_output,
+                                       query_ids,
+                                       tool_call_parser_format,
+                                       reasoning_parser_format,
+                                       is_force_reasoning,
+                                       tools);
+  if (!status.ok()) {
+    return call->finish_with_error(status);
   }
   return call->write_and_finish(response);
 }
@@ -734,6 +784,14 @@ void ChatServiceImpl::process_async_rpc_impl(
   CHECK(master_ != nullptr);
   const auto& rpc_request = *request;
   const auto& model = rpc_request.model();
+  if (rpc_request.logprob_token_ids_size() > 0) {
+    callback({Status::invalid_parameter(
+                  "logprob_token_ids is not supported for Chat RPC",
+                  "logprob_token_ids"),
+              service_request_id,
+              target_xservice_addr});
+    return;
+  }
   Status admission_status = api_service_internal::admit_rpc_request(
       model,
       models_,
@@ -876,6 +934,8 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     CHECK(stream_parser != nullptr) << "create StreamOutputParser failed!";
   }
 
+  std::vector<int32_t> query_ids(rpc_request.logprob_token_ids().begin(),
+                                 rpc_request.logprob_token_ids().end());
   auto saved_tools = request_params.tools;
   auto saved_streaming = request_params.streaming;
   auto saved_request_id = request_params.request_id;
@@ -895,6 +955,7 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
        request_id = std::move(saved_request_id),
        created_time = absl::ToUnixSeconds(absl::Now()),
        json_tools = std::move(saved_tools),
+       query_ids = std::move(query_ids),
        tool_call_parser_format = tool_call_parser_format_,
        reasoning_parser_format = reasoning_parser_format_,
        is_force_reasoning = is_force_reasoning,
@@ -923,6 +984,7 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
                                           created_time,
                                           model,
                                           req_output,
+                                          query_ids,
                                           tool_call_parser_format,
                                           reasoning_parser_format,
                                           is_force_reasoning,
@@ -1109,6 +1171,8 @@ void MMChatServiceImpl::process_chat_request(
     CHECK(stream_parser != nullptr) << "create StreamOutputParser failed!";
   }
 
+  std::vector<int32_t> query_ids(rpc_request.logprob_token_ids().begin(),
+                                 rpc_request.logprob_token_ids().end());
   auto saved_streaming = request_params.streaming;
   auto saved_request_id = request_params.request_id;
   auto saved_tools = request_params.tools;
@@ -1123,6 +1187,7 @@ void MMChatServiceImpl::process_chat_request(
        request_id = std::move(saved_request_id),
        created_time = absl::ToUnixSeconds(absl::Now()),
        json_tools = std::move(saved_tools),
+       query_ids = std::move(query_ids),
        tool_call_parser_format = tool_call_parser_format_,
        reasoning_parser_format = reasoning_parser_format_,
        is_force_reasoning = is_force_reasoning,
@@ -1150,6 +1215,7 @@ void MMChatServiceImpl::process_chat_request(
                                       created_time,
                                       model,
                                       req_output,
+                                      query_ids,
                                       tool_call_parser_format,
                                       reasoning_parser_format,
                                       is_force_reasoning,

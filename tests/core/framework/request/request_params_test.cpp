@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "anthropic.pb.h"
 #include "chat.pb.h"
@@ -653,6 +654,256 @@ TEST(RequestParamsTest, AnthropicToolSchemaUsesPlainJson) {
   EXPECT_EQ(nlohmann::json::parse(params.tool_choice), expected_tool_choice);
 }
 
+template <typename ChatRequest>
+class ChatTokenLookupTest : public ::testing::Test {};
+
+using ChatTokenLookupTypes =
+    ::testing::Types<proto::ChatRequest, proto::MMChatRequest>;
+TYPED_TEST_SUITE(ChatTokenLookupTest, ChatTokenLookupTypes);
+
+TYPED_TEST(ChatTokenLookupTest, ProjectsQueryIdsAndSamplingParams) {
+  TypeParam request;
+  request.set_max_tokens(1);
+  request.set_stream(false);
+  request.add_logprob_token_ids(7);
+  request.add_logprob_token_ids(2);
+  const RequestParams params(request, "", "");
+
+  EXPECT_FALSE(verify(params).has_value());
+  EXPECT_EQ(params.logprob_token_ids, (std::vector<int32_t>{7, 2}));
+  EXPECT_FALSE(params.logprobs);
+  EXPECT_EQ(params.top_logprobs, 0);
+  EXPECT_FALSE(params.streaming);
+  EXPECT_FALSE(params.stream_requested);
+  EXPECT_FALSE(params.logprobs_requested);
+  EXPECT_FALSE(params.top_logprobs_requested);
+  const RequestSamplingParam sampling = params.to_sampling_param(/*best_of=*/1);
+  EXPECT_EQ(sampling.logprob_token_ids, params.logprob_token_ids);
+  EXPECT_FALSE(sampling.logprobs);
+  EXPECT_EQ(sampling.top_logprobs, 0);
+}
+
+TYPED_TEST(ChatTokenLookupTest, ParsesQueryIdsFromJson) {
+  TypeParam request;
+  const auto status = google::protobuf::util::JsonStringToMessage(
+      R"({"max_tokens":1,"logprob_token_ids":[7,2]})", &request);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  const RequestParams params(request, "", "");
+
+  EXPECT_FALSE(verify(params).has_value());
+  EXPECT_EQ(params.logprob_token_ids, (std::vector<int32_t>{7, 2}));
+}
+
+TYPED_TEST(ChatTokenLookupTest, RejectsExplicitProbabilityFieldsIncludingZero) {
+  TypeParam request;
+  request.set_max_tokens(1);
+  request.add_logprob_token_ids(4);
+  for (bool logprobs : {false, true}) {
+    request.set_logprobs(logprobs);
+    const RequestParams params(request, "", "");
+    EXPECT_TRUE(params.logprobs_requested);
+    const std::optional<Status> error = verify(params);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->param(), "logprobs");
+  }
+  request.clear_logprobs();
+  for (int32_t top_logprobs : {-1, 0, 2}) {
+    request.set_top_logprobs(top_logprobs);
+    const RequestParams params(request, "", "");
+    EXPECT_TRUE(params.top_logprobs_requested);
+    const std::optional<Status> error = verify(params);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->param(), "top_logprobs");
+  }
+  request.clear_top_logprobs();
+  EXPECT_FALSE(verify(RequestParams(request, "", "")).has_value());
+}
+
+TYPED_TEST(ChatTokenLookupTest, RejectsRawStreamBeforeBestOfNormalization) {
+  TypeParam request;
+  request.set_max_tokens(1);
+  request.add_logprob_token_ids(4);
+  request.set_stream(true);
+  request.set_best_of(2);
+  const RequestParams params(request, "", "");
+
+  EXPECT_FALSE(params.streaming);
+  EXPECT_TRUE(params.stream_requested);
+  const std::optional<Status> error = verify(params);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->param(), "stream");
+}
+
+TYPED_TEST(ChatTokenLookupTest, RejectsInvalidGenerationContracts) {
+  const auto check = [](const TypeParam& request,
+                        const std::string& parameter) {
+    const std::optional<Status> error = verify(RequestParams(request, "", ""));
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->param(), parameter);
+  };
+  TypeParam request;
+  request.add_logprob_token_ids(4);
+  check(request, "max_tokens");
+  request.set_max_tokens(0);
+  check(request, "max_tokens");
+  request.set_max_tokens(2);
+  check(request, "max_tokens");
+  request.set_max_tokens(1);
+  request.set_stream(true);
+  check(request, "stream");
+  request.set_stream(false);
+  request.set_n(0);
+  check(request, "n");
+  request.set_n(2);
+  check(request, "n");
+  request.set_n(1);
+  request.set_best_of(2);
+  check(request, "best_of");
+  request.clear_best_of();
+  request.set_beam_width(2);
+  const RequestParams beam_params(request, "", "");
+  EXPECT_FALSE(beam_params.logprobs);
+  EXPECT_EQ(beam_params.top_logprobs, 0);
+  EXPECT_EQ(beam_params.logprob_token_ids, (std::vector<int32_t>{4}));
+  EXPECT_FALSE(beam_params.logprobs_requested);
+  EXPECT_FALSE(beam_params.top_logprobs_requested);
+  check(request, "beam_width");
+  request.set_beam_width(1);
+  request.set_num_return_sequences(2);
+  check(request, "beam_width");
+  request.set_num_return_sequences(1);
+  request.set_best_of(1);
+  EXPECT_FALSE(verify(RequestParams(request, "", "")).has_value());
+}
+
+TYPED_TEST(ChatTokenLookupTest, RejectsDuplicateNegativeAndOversizedQueries) {
+  TypeParam request;
+  request.set_max_tokens(1);
+  request.add_logprob_token_ids(4);
+  request.add_logprob_token_ids(4);
+  const auto check = [&request]() {
+    const std::optional<Status> error = verify(RequestParams(request, "", ""));
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->param(), "logprob_token_ids");
+  };
+  check();
+  request.set_logprob_token_ids(1, -1);
+  check();
+  request.clear_logprob_token_ids();
+  for (int32_t id = 0; id < 256; ++id) {
+    request.add_logprob_token_ids(id);
+  }
+  const RequestParams params(request, "", "");
+  EXPECT_FALSE(verify(params).has_value());
+  EXPECT_FALSE(params.logprobs);
+  EXPECT_EQ(params.top_logprobs, 0);
+  EXPECT_EQ(params.logprob_token_ids.size(), 256);
+  EXPECT_EQ(params.logprob_token_ids.front(), 0);
+  EXPECT_EQ(params.logprob_token_ids.back(), 255);
+  request.add_logprob_token_ids(256);
+  check();
+}
+
+TYPED_TEST(ChatTokenLookupTest, PreservesOrdinaryRequestBehavior) {
+  TypeParam request;
+  request.set_stream(true);
+  request.set_best_of(2);
+  request.set_logprobs(false);
+  request.set_top_logprobs(5000);
+  const RequestParams params(request, "", "");
+
+  EXPECT_FALSE(params.streaming);
+  EXPECT_TRUE(params.stream_requested);
+  EXPECT_FALSE(params.logprobs);
+  EXPECT_EQ(params.top_logprobs, 5000);
+  EXPECT_TRUE(params.logprobs_requested);
+  EXPECT_TRUE(params.top_logprobs_requested);
+  EXPECT_TRUE(params.logprob_token_ids.empty());
+  EXPECT_FALSE(verify(params).has_value());
+}
+
+TEST(RequestParamsTest, TokenLookupMixedConstructorsKeepIntentIsolated) {
+  proto::ChatRequest chat_request;
+  chat_request.set_max_tokens(1);
+  chat_request.add_logprob_token_ids(7);
+  chat_request.set_logprobs(false);
+  RequestParams params(chat_request, "", "");
+  EXPECT_TRUE(params.logprobs_requested);
+
+  proto::MMChatRequest mm_request;
+  mm_request.set_max_tokens(1);
+  mm_request.add_logprob_token_ids(2);
+  params = RequestParams(mm_request, "", "");
+  EXPECT_FALSE(params.logprobs_requested);
+  EXPECT_FALSE(params.top_logprobs_requested);
+  EXPECT_EQ(params.logprob_token_ids, (std::vector<int32_t>{2}));
+  EXPECT_FALSE(verify(params).has_value());
+
+  proto::CompletionRequest completion_request;
+  completion_request.set_max_tokens(1);
+  completion_request.add_logprob_token_ids(3);
+  completion_request.set_stream(true);
+  params = RequestParams(completion_request, "", "");
+  EXPECT_TRUE(params.stream_requested);
+  const std::optional<Status> error = verify(params);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->param(), "stream");
+
+  chat_request.clear_logprobs();
+  params = RequestParams(chat_request, "", "");
+  EXPECT_FALSE(params.stream_requested);
+  EXPECT_FALSE(params.logprobs_requested);
+  EXPECT_FALSE(params.top_logprobs_requested);
+  EXPECT_EQ(params.logprob_token_ids, (std::vector<int32_t>{7}));
+  EXPECT_FALSE(verify(params).has_value());
+}
+
+TEST(RequestParamsTest, CompletionTokenLookupPreservesExplicitIntent) {
+  proto::CompletionRequest request;
+  request.set_max_tokens(1);
+  request.add_logprob_token_ids(4);
+  request.set_logprobs(0);
+  const RequestParams explicit_params(request, "", "");
+  EXPECT_TRUE(explicit_params.logprobs_requested);
+  EXPECT_FALSE(explicit_params.top_logprobs_requested);
+  const std::optional<Status> probability_error = verify(explicit_params);
+  ASSERT_TRUE(probability_error.has_value());
+  EXPECT_EQ(probability_error->param(), "logprobs");
+
+  request.clear_logprobs();
+  request.set_stream(true);
+  request.set_best_of(2);
+  const RequestParams normalized_params(request, "", "");
+  EXPECT_FALSE(normalized_params.streaming);
+  EXPECT_TRUE(normalized_params.stream_requested);
+  const std::optional<Status> stream_error = verify(normalized_params);
+  ASSERT_TRUE(stream_error.has_value());
+  EXPECT_EQ(stream_error->param(), "stream");
+}
+
+TEST(RequestParamsTest, CompletionTokenLookupAcceptsQueryLimitAndSingleBeam) {
+  proto::CompletionRequest request;
+  request.set_max_tokens(1);
+  request.set_stream(false);
+  request.set_n(1);
+  request.set_best_of(1);
+  request.set_beam_width(1);
+  request.set_num_return_sequences(1);
+  for (int32_t id = 0; id < 256; ++id) {
+    request.add_logprob_token_ids(id);
+  }
+  const RequestParams params(request, "", "");
+
+  EXPECT_FALSE(verify(params).has_value());
+  EXPECT_FALSE(params.logprobs);
+  EXPECT_EQ(params.top_logprobs, 0);
+  EXPECT_EQ(params.logprob_token_ids.size(), 256);
+  const RequestSamplingParam sampling = params.to_sampling_param(/*best_of=*/1);
+  EXPECT_EQ(sampling.logprob_token_ids, params.logprob_token_ids);
+  EXPECT_FALSE(sampling.logprobs);
+  EXPECT_EQ(sampling.top_logprobs, 0);
+}
+
 TEST(RequestParamsTest, CompletionTokenLookupProjectsSamplingParams) {
   proto::CompletionRequest request;
   request.set_max_tokens(1);
@@ -661,11 +912,13 @@ TEST(RequestParamsTest, CompletionTokenLookupProjectsSamplingParams) {
   RequestParams params(request, "", "");
 
   EXPECT_FALSE(verify(params).has_value());
-  EXPECT_TRUE(params.logprobs);
-  EXPECT_EQ(params.top_logprobs, 2);
+  EXPECT_FALSE(params.logprobs);
+  EXPECT_EQ(params.top_logprobs, 0);
   EXPECT_EQ(params.logprob_token_ids, (std::vector<int32_t>{7, 2}));
   const RequestSamplingParam sampling = params.to_sampling_param(/*best_of=*/1);
   EXPECT_EQ(sampling.logprob_token_ids, params.logprob_token_ids);
+  EXPECT_FALSE(sampling.logprobs);
+  EXPECT_EQ(sampling.top_logprobs, 0);
 }
 
 TEST(RequestParamsTest, CompletionTokenLookupRejectsInvalidContracts) {

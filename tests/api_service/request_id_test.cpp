@@ -174,6 +174,109 @@ TEST(PublicErrorWireTest, SenderUsesSamePublicErrorAsDirectHttp) {
   server.Join();
 }
 
+TEST(QueriedTokenWireTest, KeepsMainFieldNumbersAndIndependentQueryArrays) {
+  const auto* descriptor = proto::RemoteToken::descriptor();
+  EXPECT_EQ(descriptor->FindFieldByName("prefill_text_withheld")->number(), 7);
+  EXPECT_EQ(descriptor->FindFieldByNumber(8), nullptr);
+  EXPECT_EQ(descriptor->FindFieldByName("queried_token_ids")->number(), 9);
+  EXPECT_EQ(descriptor->FindFieldByName("queried_token_logprobs")->number(),
+            10);
+  proto::RemoteToken original;
+  original.set_prefill_text_withheld(true);
+  original.add_queried_token_ids(17);
+  original.add_queried_token_ids(0);
+  original.add_queried_token_logprobs(-2.0f);
+  original.add_queried_token_logprobs(-4.0f);
+  proto::RemoteToken restored;
+  ASSERT_TRUE(restored.ParseFromString(original.SerializeAsString()));
+  EXPECT_TRUE(restored.prefill_text_withheld());
+  ASSERT_EQ(restored.queried_token_ids_size(), 2);
+  ASSERT_EQ(restored.queried_token_logprobs_size(), 2);
+  EXPECT_EQ(restored.queried_token_ids(0), 17);
+  EXPECT_EQ(restored.queried_token_ids(1), 0);
+  EXPECT_FLOAT_EQ(restored.queried_token_logprobs(0), -2.0f);
+  EXPECT_FLOAT_EQ(restored.queried_token_logprobs(1), -4.0f);
+}
+
+TEST(QueriedTokenWireTest, GrammarAndQueriesUseIndependentPdFields) {
+  const auto* descriptor = proto::DisaggRequest::descriptor();
+  EXPECT_EQ(descriptor->FindFieldByName("grammar_type")->number(), 44);
+  EXPECT_EQ(descriptor->FindFieldByName("grammar_source")->number(), 45);
+  EXPECT_EQ(descriptor->FindFieldByName("grammar_strict")->number(), 46);
+  EXPECT_EQ(descriptor->FindFieldByName("observation_context")->number(), 47);
+  EXPECT_EQ(descriptor->FindFieldByName("logprob_token_ids")->number(), 57);
+  const auto* output = proto::SequenceOutput::descriptor();
+  EXPECT_EQ(output->FindFieldByName("reasoning_text")->number(), 6);
+  EXPECT_EQ(output->FindFieldByName("queried_token_ids")->number(), 7);
+  EXPECT_EQ(output->FindFieldByName("queried_token_logprobs")->number(), 8);
+  proto::DisaggRequest original;
+  original.set_grammar_type(1);
+  original.set_grammar_source("[a-z]+");
+  original.set_grammar_strict(true);
+  original.add_logprob_token_ids(17);
+  original.add_logprob_token_ids(0);
+  proto::DisaggRequest restored;
+  ASSERT_TRUE(restored.ParseFromString(original.SerializeAsString()));
+  EXPECT_EQ(restored.grammar_type(), 1);
+  EXPECT_EQ(restored.grammar_source(), "[a-z]+");
+  EXPECT_TRUE(restored.grammar_strict());
+  ASSERT_EQ(restored.logprob_token_ids_size(), 2);
+  EXPECT_EQ(restored.logprob_token_ids(0), 17);
+  EXPECT_EQ(restored.logprob_token_ids(1), 0);
+}
+
+TEST(QueriedTokenWireTest, PreservesEmptySingleAndOrderedDuplicateQueries) {
+  // Exercise the current serializer through a real loopback RPC, not the
+  // removed adapter.
+  GenerationReceiver receiver;
+  brpc::Server server;
+  ASSERT_EQ(server.AddService(&receiver, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+  const std::string address =
+      "127.0.0.1:" + std::to_string(server.listen_address().port);
+  std::vector<RequestOutput> outputs;
+  outputs.reserve(3);
+  for (int32_t count : {0, 1, 3}) {
+    RequestOutput output;
+    output.target_xservice_addr = address;
+    SequenceOutput sequence;
+    sequence.index = 0;
+    if (count == 1) {
+      sequence.queried_token_ids = {3721};
+      sequence.queried_token_logprobs = {-3.0f};
+    } else if (count == 3) {
+      sequence.queried_token_ids = {3721, 1802, 3721};
+      sequence.queried_token_logprobs = {-3.0f, -0.2f, -3.0f};
+    }
+    output.outputs.emplace_back(std::move(sequence));
+    outputs.emplace_back(std::move(output));
+  }
+  EXPECT_EQ(XServiceClient::get_instance()->generations(outputs),
+            std::vector<bool>(3, true));
+  ASSERT_EQ(receiver.received.gens_size(), 3);
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    ASSERT_EQ(receiver.received.gens(i).outputs_size(), 1);
+    const auto& encoded = receiver.received.gens(i).outputs(0);
+    const auto& source = outputs[i].outputs[0];
+    ASSERT_EQ(encoded.queried_token_ids_size(),
+              source.queried_token_ids.size());
+    ASSERT_EQ(encoded.queried_token_logprobs_size(),
+              source.queried_token_logprobs.size());
+    EXPECT_EQ(encoded.logprobs_size(), 0);
+    for (size_t j = 0; j < source.queried_token_ids.size(); ++j) {
+      EXPECT_EQ(encoded.queried_token_ids(j), source.queried_token_ids[j]);
+      EXPECT_FLOAT_EQ(encoded.queried_token_logprobs(j),
+                      source.queried_token_logprobs[j]);
+    }
+  }
+  outputs[1].outputs[0].queried_token_logprobs.clear();
+  outputs[2].outputs[0].queried_token_ids.clear();
+  EXPECT_EQ(XServiceClient::get_instance()->generations(outputs),
+            (std::vector<bool>{true, false, false}));
+  server.Stop(0);
+  server.Join();
+}
+
 template <typename CallType>
 class PayloadService final : public APIServiceImpl<CallType> {
  public:

@@ -16,15 +16,38 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "api_service/api_service_impl.h"
 #include "api_service/stream_call.h"
 #include "chat.pb.h"
+#include "core/common/types.h"
+#include "core/framework/request/request_output.h"
 #include "multimodal.pb.h"
 
 namespace xllm {
+namespace api_service {
+
+// Build a non-streaming response. Query arrays must be complete and in request
+// order; otherwise, return an error and leave response unchanged.
+// Query results neither depend on regular token/top-k logprobs nor enable
+// additional sampling outputs.
+Status build_chat_response(proto::ChatResponse& response,
+                           const std::string& request_id,
+                           int64_t created_time,
+                           const std::string& model,
+                           const RequestOutput& req_output,
+                           const std::vector<int32_t>& query_ids = {},
+                           const std::string& tool_call_parser_format = "",
+                           const std::string& reasoning_parser_format = "",
+                           bool is_force_reasoning = false,
+                           const std::vector<JsonTool>& tools = {});
+
+}  // namespace api_service
 
 class VLMMaster;
 

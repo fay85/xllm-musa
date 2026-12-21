@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <unordered_map>
 
+#include "common/types.h"
 #include "core/framework/constraint/json_object_grammar.h"
 #include "disagg_pd.pb.h"
 #include "framework/constraint/xgrammar_support.h"
@@ -58,15 +59,16 @@ class DisaggPDServiceImpl {
                       proto::CancelRequestResponse* response);
 
  protected:
-  // Rebuilds the request for the decode instance. On a nullptr return,
-  // `constraint_rejected` (optional) reports whether the failure was a
-  // structured-output constraint rebuild failure: the migration cannot be
-  // retried into a valid decode, so the caller reports a permanent 422 for
-  // it while every other nullptr path (config, multimodal metadata, ...)
-  // stays a generic decode error.
-  std::shared_ptr<Request> generate_request(
-      const proto::DisaggRequest& req,
-      bool* constraint_rejected = nullptr);
+  // Success returns a non-null request with OK status; failure returns only
+  // the error status. Construction does not reserve KV resources; the RPC
+  // entry point maps the status to a response code.
+  struct RequestBuildResult {
+    std::shared_ptr<Request> request;
+    Status status;
+  };
+
+  [[nodiscard]] RequestBuildResult generate_request(
+      const proto::DisaggRequest& req);
 
   std::shared_ptr<const JsonObjectGrammar> get_json_object_grammar(
       bool reasoning_enabled,

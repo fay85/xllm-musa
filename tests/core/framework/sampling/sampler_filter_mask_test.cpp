@@ -28,6 +28,11 @@ limitations under the License.
 #include "core/framework/sampling/xgrammar_constraint.h"
 #include "platform/platform.h"
 
+#if defined(USE_NPU)
+#include "platform/device.h"
+#include "util/tensor_helper.h"
+#endif
+
 namespace xllm {
 namespace {
 SamplingParameters make_greedy_params(int64_t batch_size) {
@@ -61,7 +66,7 @@ TEST(SamplerFilterMaskTest, TokenLookupUsesOriginalLogitsInMixedBatch) {
 
   SamplingParameters params = make_greedy_params(/*batch_size=*/3);
   params.logprobs = true;
-  params.max_top_logprobs = 3;
+  params.max_top_logprobs = 1;
   params.top_k = torch::ones({3}, torch::kLong);
   params.logprob_token_ids =
       torch::tensor({{2, 0}, {-1, -1}, {1, -1}}, torch::kInt);
@@ -75,14 +80,14 @@ TEST(SamplerFilterMaskTest, TokenLookupUsesOriginalLogitsInMixedBatch) {
   const SampleOutput output = sample(logits, params);
   const torch::Tensor expected = original.log_softmax(/*dim=*/-1);
   const torch::Tensor next_tokens = output.next_tokens.to(torch::kCPU);
-  const torch::Tensor top_tokens = output.top_tokens.to(torch::kCPU);
-  const torch::Tensor top_logprobs = output.top_logprobs.to(torch::kCPU);
+  const torch::Tensor top_tokens = output.queried_token_ids.to(torch::kCPU);
+  const torch::Tensor top_logprobs =
+      output.queried_token_logprobs.to(torch::kCPU);
   EXPECT_TRUE(
       torch::equal(next_tokens, torch::tensor({0, 1, 0}, torch::kLong)));
+  EXPECT_TRUE(torch::equal(top_tokens[0], torch::tensor({2, 0}, torch::kLong)));
   EXPECT_TRUE(
-      torch::equal(top_tokens[0], torch::tensor({2, 0, -1}, torch::kLong)));
-  EXPECT_TRUE(
-      torch::equal(top_tokens[2], torch::tensor({1, -1, -1}, torch::kLong)));
+      torch::equal(top_tokens[2], torch::tensor({1, -1}, torch::kLong)));
   EXPECT_NEAR(top_logprobs.index({0, 0}).item<float>(),
               expected.index({0, 2}).item<float>(),
               1e-6F);
@@ -93,8 +98,14 @@ TEST(SamplerFilterMaskTest, TokenLookupUsesOriginalLogitsInMixedBatch) {
               expected.index({2, 1}).item<float>(),
               1e-6F);
   EXPECT_TRUE(torch::isneginf(top_logprobs.index({2, 1})).item<bool>());
-  EXPECT_EQ(top_tokens.index({1, 0}).item<int64_t>(), 1);
+  EXPECT_EQ(top_tokens.index({1, 0}).item<int64_t>(), -1);
   EXPECT_TRUE(torch::isneginf(top_logprobs.index({1, 1})).item<bool>());
+  SamplingParameters ordinary = params;
+  ordinary.logprob_token_ids = torch::Tensor();
+  torch::Tensor ordinary_logits = original.to(device);
+  const SampleOutput ordinary_output = sample(ordinary_logits, ordinary);
+  EXPECT_TRUE(torch::equal(output.top_tokens, ordinary_output.top_tokens));
+  EXPECT_TRUE(torch::equal(output.top_logprobs, ordinary_output.top_logprobs));
 }
 
 TEST(SamplerFilterMaskTest, TokenLookupUsesSampleIndicesBeforeMaskMutation) {
@@ -113,12 +124,12 @@ TEST(SamplerFilterMaskTest, TokenLookupUsesSampleIndicesBeforeMaskMutation) {
   const SampleOutput output = sample(logits, params);
   EXPECT_TRUE(
       torch::equal(output.next_tokens, torch::tensor({1, 0}, torch::kLong)));
-  EXPECT_TRUE(torch::equal(output.top_tokens,
+  EXPECT_TRUE(torch::equal(output.queried_token_ids,
                            torch::tensor({{0, -1}, {1, 2}}, torch::kLong)));
-  EXPECT_NEAR(output.top_logprobs.index({0, 0}).item<float>(),
+  EXPECT_NEAR(output.queried_token_logprobs.index({0, 0}).item<float>(),
               expected.index({0, 0}).item<float>(),
               1e-6F);
-  EXPECT_NEAR(output.top_logprobs.index({1, 1}).item<float>(),
+  EXPECT_NEAR(output.queried_token_logprobs.index({1, 1}).item<float>(),
               expected.index({1, 2}).item<float>(),
               1e-6F);
 }
@@ -138,7 +149,7 @@ TEST(SamplerFilterMaskTest,
     const torch::Tensor original = logits.clone();
     const torch::Tensor original_logprobs =
         torch::log_softmax(original, /*dim=*/-1, /*dtype=*/torch::kFloat32);
-    torch::Tensor expected = torch::full({2, 4}, neg_inf);
+    torch::Tensor expected = torch::full({2, 3}, neg_inf);
     expected.index_put_({0, 0}, original_logprobs[0][2]);
     expected.index_put_({0, 1}, original_logprobs[0][0]);
     expected.index_put_({0, 2}, original_logprobs[0][2]);
@@ -147,11 +158,11 @@ TEST(SamplerFilterMaskTest,
 
     const SampleOutput output = sample(logits, params);
 
-    EXPECT_EQ(output.top_logprobs.scalar_type(), torch::kFloat32);
-    EXPECT_TRUE(torch::allclose(output.top_logprobs, expected));
-    EXPECT_TRUE(torch::equal(
-        output.top_tokens,
-        torch::tensor({{2, 0, 2, -1}, {-1, 3, 1, -1}}, torch::kLong)));
+    EXPECT_EQ(output.queried_token_logprobs.scalar_type(), torch::kFloat32);
+    EXPECT_TRUE(torch::allclose(output.queried_token_logprobs, expected));
+    EXPECT_TRUE(
+        torch::equal(output.queried_token_ids,
+                     torch::tensor({{2, 0, 2}, {-1, 3, 1}}, torch::kLong)));
     EXPECT_TRUE(
         torch::equal(output.next_tokens, torch::tensor({0, 1}, torch::kLong)));
     EXPECT_TRUE(torch::equal(logits, original));
@@ -207,16 +218,16 @@ TEST(SamplerFilterMaskTest,
 
   const SampleOutput output = sample(logits, params);
 
-  torch::Tensor expected_values = torch::full({3, 3}, neg_inf);
-  expected_values[0].copy_(normal_output.top_logprobs[0]);
+  torch::Tensor expected_values = torch::full({3, 2}, neg_inf);
   expected_values.index_put_({1, 0}, original_logprobs.index({1, 2}));
   expected_values.index_put_({1, 1}, original_logprobs.index({1, 0}));
   expected_values.index_put_({2, 0}, original_logprobs.index({3, 1}));
   torch::Tensor expected_tokens =
-      torch::tensor({{-1, -1, -1}, {2, 0, -1}, {1, -1, -1}}, torch::kLong);
-  expected_tokens[0].copy_(normal_output.top_tokens[0]);
-  EXPECT_TRUE(torch::allclose(output.top_logprobs, expected_values));
-  EXPECT_TRUE(torch::equal(output.top_tokens, expected_tokens));
+      torch::tensor({{-1, -1}, {2, 0}, {1, -1}}, torch::kLong);
+  EXPECT_TRUE(torch::allclose(output.queried_token_logprobs, expected_values));
+  EXPECT_TRUE(torch::equal(output.queried_token_ids, expected_tokens));
+  EXPECT_TRUE(torch::equal(output.top_tokens, normal_output.top_tokens));
+  EXPECT_TRUE(torch::equal(output.top_logprobs, normal_output.top_logprobs));
   EXPECT_TRUE(torch::equal(output.next_tokens, normal_output.next_tokens));
   EXPECT_TRUE(torch::equal(output.logprobs, normal_output.logprobs));
   const torch::Tensor expected_logits = torch::tensor({{4.F, 3.F, 1.F},
@@ -227,6 +238,33 @@ TEST(SamplerFilterMaskTest,
   EXPECT_TRUE(torch::equal(logits, expected_logits));
   EXPECT_TRUE(torch::equal(logits_alias, expected_logits));
   EXPECT_TRUE(torch::equal(logits, normal_logits));
+}
+
+TEST(SamplerFilterMaskTest, TokenLookupWithoutLogprobsOrTopKStorage) {
+  for (bool logprobs : {false, true}) {
+    for (int64_t top_k : {1, 3}) {
+      SamplingParameters params = make_greedy_params(/*batch_size=*/2);
+      params.logprobs = logprobs;
+      params.max_top_logprobs = 0;
+      params.top_k = torch::full({2}, top_k, torch::kLong);
+      params.logprob_token_ids = torch::tensor({{2, 0}, {1, -1}}, torch::kInt);
+      torch::Tensor logits = torch::tensor({{5.F, 4.F, 1.F}, {1.F, 5.F, 2.F}});
+      const torch::Tensor expected = logits.log_softmax(/*dim=*/-1);
+      const SampleOutput output = sample(logits, params);
+      ASSERT_TRUE(output.queried_token_logprobs.defined());
+      EXPECT_FALSE(output.top_tokens.defined());
+      EXPECT_FALSE(output.top_logprobs.defined());
+      EXPECT_NEAR(output.queried_token_logprobs.index({0, 0}).item<float>(),
+                  expected.index({0, 2}).item<float>(),
+                  1e-6F);
+      EXPECT_NEAR(output.queried_token_logprobs.index({0, 1}).item<float>(),
+                  expected.index({0, 0}).item<float>(),
+                  1e-6F);
+      EXPECT_NEAR(output.queried_token_logprobs.index({1, 0}).item<float>(),
+                  expected.index({1, 1}).item<float>(),
+                  1e-6F);
+    }
+  }
 }
 
 TEST(SamplerFilterMaskTest, GreedySamplingHonorsMixedRows) {
@@ -241,6 +279,60 @@ TEST(SamplerFilterMaskTest, GreedySamplingHonorsMixedRows) {
   EXPECT_EQ(output.next_tokens.index({0}).item<int64_t>(), 2);
   EXPECT_EQ(output.next_tokens.index({1}).item<int64_t>(), 1);
 }
+
+#if defined(USE_NPU)
+TEST(SamplerFilterMaskTest, QueryOnlyNpuHostTransfer) {
+  ASSERT_GT(Platform::device_count(), 0);
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  const torch::Tensor query_ids =
+      torch::tensor({{2, 0, 2}, {1, -1, -1}, {-1, -1, -1}}, torch::kLong);
+  const torch::Tensor host_logits =
+      torch::tensor({{5.F, 4.F, 1.F}, {1.F, 5.F, 2.F}, {4.F, 2.F, 1.F}});
+  const torch::Tensor expected =
+      host_logits.log_softmax(-1)
+          .gather(/*dim=*/1, query_ids.clamp_min(0))
+          .masked_fill(query_ids.lt(0),
+                       -std::numeric_limits<float>::infinity());
+
+  for (torch::ScalarType dtype : {torch::kFloat32, torch::kBFloat16}) {
+    SCOPED_TRACE(dtype);
+    SamplingParameters params = make_greedy_params(/*batch_size=*/3);
+    params.logprobs = false;
+    params.max_top_logprobs = 0;
+    params.logprob_token_ids = query_ids.to(torch::kInt);
+    params = params.to(device, dtype);
+    torch::Tensor logits = host_logits.to(device, dtype);
+    SampleOutput output = sample(logits, params);
+    EXPECT_FALSE(output.logprobs.defined());
+    EXPECT_FALSE(output.top_tokens.defined());
+    EXPECT_FALSE(output.top_logprobs.defined());
+    ASSERT_TRUE(output.queried_token_ids.defined());
+    ASSERT_TRUE(output.queried_token_logprobs.defined());
+    ASSERT_EQ(output.queried_token_ids.device(), device);
+    ASSERT_EQ(output.queried_token_logprobs.device(), device);
+
+    // Exercise the asynchronous D2H boundary; keep the host tensors owned by
+    // SampleOutput until CPU consumers finish reading them.
+    output.queried_token_ids =
+        safe_to(output.queried_token_ids, torch::kCPU, true);
+    output.queried_token_logprobs =
+        safe_to(output.queried_token_logprobs, torch::kCPU, true);
+    Device(device).synchronize_default_stream();
+
+    EXPECT_TRUE(output.queried_token_ids.device().is_cpu());
+    EXPECT_TRUE(output.queried_token_logprobs.device().is_cpu());
+    EXPECT_EQ(output.queried_token_ids.scalar_type(), torch::kLong);
+    EXPECT_EQ(output.queried_token_logprobs.scalar_type(), torch::kFloat32);
+    EXPECT_TRUE(output.queried_token_ids.is_contiguous());
+    EXPECT_TRUE(output.queried_token_logprobs.is_contiguous());
+    EXPECT_TRUE(torch::equal(output.queried_token_ids, query_ids));
+    EXPECT_TRUE(torch::allclose(output.queried_token_logprobs,
+                                expected,
+                                /*rtol=*/1e-4,
+                                /*atol=*/1e-4));
+  }
+}
+#endif
 
 #if defined(USE_NPU) && defined(USE_XGRAMMAR)
 TEST(SamplerFilterMaskTest, XGrammarMasksConstrainNpuSampling) {

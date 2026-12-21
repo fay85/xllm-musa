@@ -225,6 +225,8 @@ struct Token {
   std::optional<float> logprob;
   Slice<int64_t> top_tokens;
   Slice<float> top_logprobs;
+  Slice<int64_t> queried_token_ids;
+  Slice<float> queried_token_logprobs;
 };
 
 struct RemoteToken {
@@ -232,6 +234,8 @@ struct RemoteToken {
   std::optional<float> token_logprob;
   std::vector<int64_t> token_top_tokens;
   std::vector<float> token_top_logprobs;
+  std::vector<int64_t> queried_token_ids;
+  std::vector<float> queried_token_logprobs;
 };
 
 struct RawToken {
@@ -239,6 +243,8 @@ struct RawToken {
   std::optional<float> logprob;
   std::vector<int64_t> top_tokens;
   std::vector<float> top_logprobs;
+  std::vector<int64_t> queried_token_ids;
+  std::vector<float> queried_token_logprobs;
   std::vector<float> embeddings;  // hidden states
 };
 

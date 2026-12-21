@@ -38,6 +38,7 @@ limitations under the License.
 #include "layers/common/attention_metadata.h"
 #endif
 #include "platform/stream.h"
+#include "runtime/params_utils.h"
 #if defined(USE_MUSA)
 #include <musa_runtime.h>
 #endif
@@ -155,7 +156,8 @@ constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000017ULL;
 // v1: tagged output payload (format tag + payload length).
 // v2: unsafe_request_ids follows failed_request_ids.
 // v3: each sample carries an optional encoder result.
-constexpr uint64_t kRawOutputFormatTag = 0x584C4C4F00000003ULL;
+// v4: each raw token also carries ordered query IDs and log probabilities.
+constexpr uint64_t kRawOutputFormatTag = 0x584C4C4F00000004ULL;
 
 struct RawOutputLayoutHeader final {
   uint64_t format_tag = kRawOutputFormatTag;
@@ -2403,6 +2405,10 @@ size_t calculate_raw_token_size(const RawToken& token) {
   size += type_size<uint64_t> + token.top_tokens.size() * type_size<int64_t>;
   size += type_size<uint64_t> + token.top_logprobs.size() * type_size<float>;
   size += type_size<uint64_t> + token.embeddings.size() * type_size<float>;
+  size +=
+      type_size<uint64_t> + token.queried_token_ids.size() * type_size<int64_t>;
+  size += type_size<uint64_t> +
+          token.queried_token_logprobs.size() * type_size<float>;
 
   return size;
 }
@@ -2489,6 +2495,8 @@ void write_raw_token(char*& buffer, const RawToken& token) {
   write_vector(buffer, token.top_tokens);
   write_vector(buffer, token.top_logprobs);
   write_vector(buffer, token.embeddings);
+  write_vector(buffer, token.queried_token_ids);
+  write_vector(buffer, token.queried_token_logprobs);
 }
 
 void write_raw_encoder_result(char*& buffer,
@@ -2538,6 +2546,8 @@ void read_raw_token(const char*& buffer, RawToken& token) {
   read_vector(buffer, token.top_tokens);
   read_vector(buffer, token.top_logprobs);
   read_vector(buffer, token.embeddings);
+  read_vector(buffer, token.queried_token_ids);
+  read_vector(buffer, token.queried_token_logprobs);
 }
 
 void read_raw_encoder_result(const char*& buffer,
@@ -2955,7 +2965,20 @@ void convert_tensor_to_raw_output(
     const torch::Tensor& src_seq_idxes,
     const torch::Tensor& out_tokens,
     const torch::Tensor& out_logprobs,
-    RawForwardOutput& raw_output) {
+    RawForwardOutput& raw_output,
+    const torch::Tensor& raw_queried_token_ids,
+    const torch::Tensor& raw_queried_token_logprobs) {
+  const bool query_layout_valid = valid_query_output_shape(
+      next_tokens, raw_queried_token_ids, raw_queried_token_logprobs);
+  if (!query_layout_valid) {
+    LOG(ERROR)
+        << "Invalid query tensor layout before shared-memory serialization";
+  }
+  // Preserve generated tokens; the owning Sequence rejects missing query data.
+  const auto queried_token_ids =
+      query_layout_valid ? raw_queried_token_ids : torch::Tensor();
+  const auto queried_token_logprobs =
+      query_layout_valid ? raw_queried_token_logprobs : torch::Tensor();
   raw_output.prepared_token = prepared_token;
 
   if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
@@ -3018,11 +3041,14 @@ void convert_tensor_to_raw_output(
       raw_sample_output.tokens.reserve(num_tokens);
 
       for (int32_t i = 0; i < num_tokens; ++i) {
-        const Token token = build_token(i,
-                                        curr_next_tokens,
-                                        curr_logprobs,
-                                        curr_top_tokens,
-                                        curr_top_logprobs);
+        const Token token =
+            build_token(i,
+                        curr_next_tokens,
+                        curr_logprobs,
+                        curr_top_tokens,
+                        curr_top_logprobs,
+                        query_output_row(queried_token_ids, curr_idx),
+                        query_output_row(queried_token_logprobs, curr_idx));
         if (token.id == -1) {
           break;
         }
@@ -3030,6 +3056,8 @@ void convert_tensor_to_raw_output(
         RawToken raw_token;
         raw_token.id = token.id;
         raw_token.logprob = token.logprob;
+        raw_token.queried_token_ids = token.queried_token_ids;
+        raw_token.queried_token_logprobs = token.queried_token_logprobs;
         raw_token.top_tokens = token.top_tokens;
         raw_token.top_logprobs = token.top_logprobs;
 
@@ -3048,10 +3076,17 @@ void convert_tensor_to_raw_output(
       RawToken raw_token;
 
       if (next_tokens.defined() && next_tokens.numel() > 0) {
-        const Token token = build_token(
-            output_idx, next_tokens, logprobs, top_tokens, top_logprobs);
+        const Token token = build_token(output_idx,
+                                        next_tokens,
+                                        logprobs,
+                                        top_tokens,
+                                        top_logprobs,
+                                        queried_token_ids,
+                                        queried_token_logprobs);
         raw_token.id = token.id;
         raw_token.logprob = token.logprob;
+        raw_token.queried_token_ids = token.queried_token_ids;
+        raw_token.queried_token_logprobs = token.queried_token_logprobs;
         raw_token.top_tokens = std::move(token.top_tokens);
         raw_token.top_logprobs = std::move(token.top_logprobs);
       } else {
@@ -3338,7 +3373,9 @@ bool ForwardSharedMemoryManager::raw_output_write(
     const std::vector<std::string>& failed_request_ids,
     const std::vector<std::string>& unsafe_request_ids,
     const std::vector<MMDict>& mm_dict_vec,
-    std::vector<std::optional<EncoderResult>> encoder_results) {
+    std::vector<std::optional<EncoderResult>> encoder_results,
+    const torch::Tensor& queried_token_ids,
+    const torch::Tensor& queried_token_logprobs) {
   RawForwardOutput output;
   convert_tensor_to_raw_output(next_tokens,
                                logprobs,
@@ -3354,7 +3391,9 @@ bool ForwardSharedMemoryManager::raw_output_write(
                                src_seq_idxes,
                                out_tokens,
                                out_logprobs,
-                               output);
+                               output,
+                               queried_token_ids,
+                               queried_token_logprobs);
   output.outputs.resize(
       std::max(output.outputs.size(), encoder_results.size()));
   for (size_t row = 0; row < encoder_results.size(); ++row) {

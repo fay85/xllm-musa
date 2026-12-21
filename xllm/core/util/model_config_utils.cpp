@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <filesystem>
+#include <nlohmann/json.hpp>
 #include <utility>
 
 #include "core/framework/model/model_args.h"
@@ -37,6 +38,22 @@ void load_qwen3_5_vision_token_ids(const JsonReader& reader, ModelArgs* args) {
       reader.value_or<int32_t>("vision_start_token_id", 248053));
   args->vision_end_token_id(
       reader.value_or<int32_t>("vision_end_token_id", 248054));
+}
+
+void load_qwen3_5_jev_prompt_attention(const JsonReader& json,
+                                       ModelArgs* args) {
+  const nlohmann::json* jev_mode = json.resolve("jev_prompt_attention");
+  if (jev_mode == nullptr) {
+    jev_mode = json.resolve("text_config.jev_prompt_attention");
+  }
+  if (jev_mode != nullptr) {
+    CHECK(jev_mode->is_string())
+        << "jev_prompt_attention must be causal or bidirectional";
+    args->jev_prompt_attention() = jev_mode->get<std::string>();
+  }
+  const std::string& mode = args->jev_prompt_attention();
+  CHECK(mode == "causal" || mode == "bidirectional")
+      << "Unsupported jev_prompt_attention: " << mode;
 }
 
 std::string get_model_type(const JsonReader& reader,

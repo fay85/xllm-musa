@@ -177,6 +177,10 @@ message ChatRequest {
   optional bool include_stop_str_in_output = 46;
   optional ResponseFormat response_format = 47;
 
+  // Query token logprobs in request order; only non-streaming, single-step
+  // generation is supported.
+  repeated int32 logprob_token_ids = 48 [json_name="logprob_token_ids"];
+
   // Prepared text and ordered media sources, independent of ExecutionPlan.
   MultimodalPrompt multimodal_prompt = 50;
 
@@ -213,8 +217,15 @@ message ChatLogProb {
   repeated ChatLogProbData top_logprobs = 5 [json_name="top_logprobs"];
 }
 
+// Next Id: 4
 message ChatLogProbs {
   repeated ChatLogProb content = 1;
+
+  // Queried token IDs in request order, separate from generated tokens and top_logprobs.
+  repeated int32 queried_token_ids = 2 [json_name="queried_token_ids"];
+
+  // Token log probabilities aligned with queried_token_ids.
+  repeated float queried_token_logprobs = 3 [json_name="queried_token_logprobs"];
 }
 
 message ChatChoice {

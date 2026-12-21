@@ -495,7 +495,7 @@ TEST_F(DisaggPDServiceImplTest, AutoReceivesBuiltinAndXGrammarConstraints) {
   builtin.set_eos_token_id(4);
   builtin.set_offline(true);
   builtin.set_json_object(true);
-  auto builtin_request = impl.generate_request(builtin);
+  auto builtin_request = impl.generate_request(builtin).request;
   ASSERT_NE(builtin_request, nullptr);
   EXPECT_NE(dynamic_cast<const BuiltinJsonConstraintMachine*>(
                 builtin_request->state().constraint_machine.get()),
@@ -520,7 +520,7 @@ TEST_F(DisaggPDServiceImplTest, AutoReceivesBuiltinAndXGrammarConstraints) {
   xgrammar.set_json_object(false);
   xgrammar.set_grammar_type(static_cast<int32_t>(effective_spec.type));
   xgrammar.set_grammar_source(effective_spec.source);
-  auto xgrammar_request = impl.generate_request(xgrammar);
+  auto xgrammar_request = impl.generate_request(xgrammar).request;
   ASSERT_NE(xgrammar_request, nullptr);
   auto machine = std::dynamic_pointer_cast<XGrammarConstraintMachine>(
       xgrammar_request->state().constraint_machine);
@@ -573,9 +573,9 @@ TEST_F(DisaggPDServiceImplTest, AutoRejectsXGrammarWhenCapabilityUnavailable) {
   request.set_offline(true);
   request.set_grammar_type(static_cast<int32_t>(GrammarSpec::Type::REGEX));
   request.set_grammar_source("A");
-  bool constraint_rejected = false;
-  EXPECT_EQ(impl.generate_request(request, &constraint_rejected), nullptr);
-  EXPECT_TRUE(constraint_rejected);
+  const auto result = impl.generate_request(request);
+  EXPECT_EQ(result.request, nullptr);
+  EXPECT_EQ(result.status.param(), "grammar_source");
 }
 
 TEST_F(DisaggPDServiceImplTest,
@@ -622,17 +622,14 @@ TEST_F(DisaggPDServiceImplTest,
   proto::DisaggRequest originally_disabled = migrated;
   originally_disabled.set_req_id("originally-disabled");
   originally_disabled.set_json_object(false);
-  bool constraint_rejected = false;
-  auto accepted =
-      impl.generate_request(originally_disabled, &constraint_rejected);
+  auto accepted = impl.generate_request(originally_disabled).request;
   ASSERT_NE(accepted, nullptr);
-  EXPECT_FALSE(constraint_rejected);
   EXPECT_EQ(accepted->state().constraint_machine, nullptr);
   EXPECT_FALSE(accepted->state().sampling_param.json_object);
 }
 
 TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
-  // 422 (kDecodeConstraintRejectedStatusCode) makes the prefill scheduler
+  // 400 (kDecodeInvalidRequestStatusCode) makes the prefill scheduler
   // release the request's KV blocks as unreconcilable; before the fix every
   // nullptr from generate_request with a grammar_source present was reported
   // as 422, so unrelated failures (best_of without prefix cache, invalid VLM
@@ -644,6 +641,7 @@ TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
     bool with_grammar_source;
     bool xgrammar_backend;
     int32_t expected_status;
+    bool with_invalid_query = false;
   };
   const std::vector<Case> cases = {
       {"best_of>1 without prefix cache and a grammar stays a generic error",
@@ -661,6 +659,18 @@ TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
        /*with_grammar_source=*/false,
        /*xgrammar_backend=*/false,
        /*expected_status=*/500},
+      {"invalid query remains permanent with a forwarded grammar",
+       false,
+       true,
+       false,
+       kDecodeInvalidRequestStatusCode,
+       true},
+      {"invalid query is not reclassified as a generic best_of failure",
+       true,
+       true,
+       false,
+       kDecodeInvalidRequestStatusCode,
+       true},
   };
 
   for (const Case& c : cases) {
@@ -697,6 +707,9 @@ TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
     req->set_max_context_len(64);
     req->set_seq_capacity(64);
     req->set_offline(true);
+    if (c.with_invalid_query) {
+      req->add_logprob_token_ids(-1);
+    }
     if (c.with_grammar_source) {
       req->set_grammar_type(
           static_cast<int32_t>(GrammarSpec::Type::JSON_SCHEMA));
@@ -744,7 +757,9 @@ TEST_F(DisaggPDServiceImplTest, RequestOutputCallbacksOutliveService) {
   wire_request.set_max_tokens(16);
   wire_request.set_max_context_len(64);
   wire_request.set_seq_capacity(64);
-  auto request = service->generate_request(wire_request);
+  auto result = service->generate_request(wire_request);
+  ASSERT_TRUE(result.status.ok());
+  const auto& request = result.request;
   ASSERT_NE(request, nullptr);
 
   // Registry teardown retires the RPC service before queued responses drain.
@@ -793,7 +808,7 @@ TEST_F(DisaggPDServiceImplTest, DecodeRecreatesSpeculativeMetricsCollector) {
   wire_request.set_max_tokens(16);
   wire_request.set_max_context_len(64);
   wire_request.set_seq_capacity(64);
-  const auto request = impl.generate_request(wire_request);
+  const auto request = impl.generate_request(wire_request).request;
   ASSERT_NE(request, nullptr);
   ASSERT_NE(request->state().speculative_metrics, nullptr);
 
@@ -833,7 +848,7 @@ TEST_F(DisaggPDServiceImplTest, DecodePreservesEngineUsagePublishDecision) {
   wire_request.set_seq_capacity(64);
   wire_request.set_publish_usage(true);
 
-  const auto request = impl.generate_request(wire_request);
+  const auto request = impl.generate_request(wire_request).request;
   ASSERT_NE(request, nullptr);
   ASSERT_TRUE(request->state().publish_usage.has_value());
   EXPECT_TRUE(*request->state().publish_usage);
@@ -864,7 +879,7 @@ TEST_F(DisaggPDServiceImplTest,
   wire_request.set_seq_capacity(64);
   wire_request.set_publish_usage(false);
 
-  const auto request = impl.generate_request(wire_request);
+  const auto request = impl.generate_request(wire_request).request;
   ASSERT_NE(request, nullptr);
   ASSERT_TRUE(request->state().publish_usage.has_value());
   EXPECT_FALSE(*request->state().publish_usage);
@@ -894,9 +909,43 @@ TEST_F(DisaggPDServiceImplTest,
   wire_request.set_max_context_len(64);
   wire_request.set_seq_capacity(64);
 
-  const auto request = impl.generate_request(wire_request);
+  const auto request = impl.generate_request(wire_request).request;
   ASSERT_NE(request, nullptr);
   EXPECT_FALSE(request->state().publish_usage.has_value());
+}
+
+TEST_F(DisaggPDServiceImplTest, CapabilityMismatchIsPermanentNotRetryable) {
+  // A retry on the same decode instance cannot change its capabilities.
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::PREFILL)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1)
+      .num_speculative_tokens(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  DisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequests requests;
+  proto::DisaggRequest* req = requests.add_reqs();
+  req->set_req_id("capability-mismatch");
+  req->set_prompt("prompt");
+  req->set_n(1);
+  req->set_best_of(1);
+  req->set_max_tokens(1);
+  req->set_max_context_len(64);
+  req->set_seq_capacity(64);
+  req->set_offline(true);
+  req->add_logprob_token_ids(1);
+
+  proto::DisaggResponses responses;
+  impl.decode_recv_new_requests(&requests, &responses);
+  ASSERT_EQ(responses.resps_size(), 1);
+  EXPECT_EQ(responses.resps(0).status_code(), kDecodeInvalidRequestStatusCode);
+  EXPECT_TRUE(is_permanent_rejection(responses.resps(0).status_code()));
 }
 
 }  // namespace
@@ -977,11 +1026,11 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
                          const std::string& prefill_instance_name,
                          const std::string& prefill_incarnation_id = {},
                          int64_t prefill_registration_revision = 0) override {
-      const bool scheduled = DisaggPDScheduler::decode_schedule(
-          request,
-          prefill_instance_name,
-          prefill_incarnation_id,
-          prefill_registration_revision);
+      const bool scheduled =
+          DisaggPDScheduler::decode_schedule(request,
+                                             prefill_instance_name,
+                                             prefill_incarnation_id,
+                                             prefill_registration_revision);
       if (scheduled && reclaim_immediately) {
         // Simulate an etcd DELETE callback reclaiming and resetting the
         // request immediately after decode_schedule() publishes it.
@@ -1024,9 +1073,12 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   // Fill all usable KV blocks (4 blocks of size 2 = 8 tokens; leave room for
   // single-token reserve on idle rank -> 6 tokens uses 3 blocks + 1 reserve
   // block, so a second request from inc-1 gets 404).
-  proto::DisaggRequests fill_req = make_add_req(
-      "req-fill", "resv-fill", "prefill-1", "inc-1", /*revision=*/10,
-      /*num_tokens=*/6);
+  proto::DisaggRequests fill_req = make_add_req("req-fill",
+                                                "resv-fill",
+                                                "prefill-1",
+                                                "inc-1",
+                                                /*revision=*/10,
+                                                /*num_tokens=*/6);
   proto::DisaggResponses fill_resp;
   impl.decode_recv_new_requests(&fill_req, &fill_resp);
   ASSERT_EQ(fill_resp.resps_size(), 1);
@@ -1034,9 +1086,12 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 3u);
 
   // Another request from the same inc-1 hits KV capacity (404 RETRY_LATER).
-  proto::DisaggRequests over_req = make_add_req(
-      "req-over", "resv-over", "prefill-1", "inc-1", /*revision=*/10,
-      /*num_tokens=*/4);
+  proto::DisaggRequests over_req = make_add_req("req-over",
+                                                "resv-over",
+                                                "prefill-1",
+                                                "inc-1",
+                                                /*revision=*/10,
+                                                /*num_tokens=*/4);
   proto::DisaggResponses over_resp;
   impl.decode_recv_new_requests(&over_req, &over_resp);
   ASSERT_EQ(over_resp.resps_size(), 1);
@@ -1045,9 +1100,12 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   // Full-KV restart: inc-2 (higher revision=20) arrives directly on
   // AddNewRequests before any watch/LinkInstance notification. Decode must
   // reclaim inc-1's full KV BEFORE try_admit and return 200 immediately.
-  proto::DisaggRequests restart_req = make_add_req(
-      "req-restart", "resv-restart", "prefill-1", "inc-2", /*revision=*/20,
-      /*num_tokens=*/6);
+  proto::DisaggRequests restart_req = make_add_req("req-restart",
+                                                   "resv-restart",
+                                                   "prefill-1",
+                                                   "inc-2",
+                                                   /*revision=*/20,
+                                                   /*num_tokens=*/6);
   proto::DisaggResponses restart_resp;
   impl.decode_recv_new_requests(&restart_req, &restart_resp);
   ASSERT_EQ(restart_resp.resps_size(), 1);
@@ -1082,9 +1140,12 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   // decode_schedule(), AddNewRequests returns 200 with intact block IDs and
   // zero data race on kv_state().blocks().
   scheduler.reclaim_immediately = true;
-  proto::DisaggRequests race_req = make_add_req(
-      "req-race", "resv-race", "prefill-1", "inc-3", /*revision=*/30,
-      /*num_tokens=*/4);
+  proto::DisaggRequests race_req = make_add_req("req-race",
+                                                "resv-race",
+                                                "prefill-1",
+                                                "inc-3",
+                                                /*revision=*/30,
+                                                /*num_tokens=*/4);
   proto::DisaggResponses race_resp;
   impl.decode_recv_new_requests(&race_req, &race_resp);
   scheduler.reclaim_immediately = false;
@@ -1096,8 +1157,8 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
 
   // Fresh AddNewRequests carrying inc-4 (rev=40) succeeds, and UnlinkInstance
   // carrying inc-4 releases its waiting KV.
-  proto::DisaggRequests fresh_req = make_add_req(
-      "req-4", "resv-4", "prefill-1", "inc-4", /*revision=*/40);
+  proto::DisaggRequests fresh_req =
+      make_add_req("req-4", "resv-4", "prefill-1", "inc-4", /*revision=*/40);
   proto::DisaggResponses fresh_resp;
   impl.decode_recv_new_requests(&fresh_req, &fresh_resp);
   ASSERT_EQ(fresh_resp.resps_size(), 1);

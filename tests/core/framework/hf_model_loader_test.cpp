@@ -193,15 +193,33 @@ TEST(HFModelLoaderTest, Qwen35TextLoadsVisionMarkersFromCheckpoint) {
   }
 }
 
+TEST(HFModelLoaderTest, Qwen35TextLoadsNestedJevPromptAttention) {
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"({
+    "text_config": {"jev_prompt_attention": "bidirectional"}
+  })"));
+  for (const char* name : {"qwen3_5_text", "qwen3_5_moe_text"}) {
+    SCOPED_TRACE(name);
+    const auto loader = ModelRegistry::get_model_args_loader(name);
+    ASSERT_TRUE(loader);
+    ModelArgs args;
+    ASSERT_TRUE(loader(reader, &args));
+    EXPECT_EQ(args.jev_prompt_attention(), "bidirectional");
+  }
+}
+
 TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
   JsonReader reader;
   ASSERT_TRUE(reader.parse_text(R"json(
     {
       "architectures": ["Qwen3_5ForConditionalGeneration"],
       "image_token_id": 248056,
+      "jev_prompt_attention": "bidirectional",
       "model_type": "qwen3_5",
       "text_config": {
-        "model_type": "qwen3_5_text"
+        "jev_prompt_attention": "causal",
+        "model_type": "qwen3_5_text",
+        "num_nextn_predict_layers": 2
       },
       "video_token_id": 248057,
       "vision_config": {
@@ -216,6 +234,47 @@ TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
             "qwen3_5_text");
   EXPECT_EQ(util::get_model_type(reader, fake_model_path, "vlm"), "qwen3_5");
   EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_text"), "llm");
+
+#if defined(USE_MLU) || defined(USE_DCU)
+  // JEV-27B wraps its text model in a VLM config. Startup and attention
+  // consume the loaded type, so checking registry selection alone is not
+  // enough.
+  const auto text_loader = ModelRegistry::get_model_args_loader(
+      util::get_model_type(reader, fake_model_path, "llm"));
+  ASSERT_NE(text_loader, nullptr);
+  ModelArgs text_args;
+  ASSERT_TRUE(text_loader(reader, &text_args));
+  EXPECT_EQ(text_args.model_type(), "qwen3_5_text");
+  EXPECT_EQ(text_args.jev_prompt_attention(), "bidirectional");
+  EXPECT_EQ(text_args.num_nextn_predict_layers(), 2);
+
+  const auto vision_loader = ModelRegistry::get_model_args_loader(
+      util::get_model_type(reader, fake_model_path, "vlm"));
+  ASSERT_NE(vision_loader, nullptr);
+  ModelArgs vision_args;
+  EXPECT_DEATH_IF_SUPPORTED(vision_loader(reader, &vision_args), "backend=llm");
+  JsonReader causal;
+  ASSERT_TRUE(causal.parse_text(R"json({
+    "model_type": "qwen3_5",
+    "hidden_size": 1024,
+    "num_key_value_heads": 8,
+    "rope_parameters": {"rope_theta": 500000},
+    "text_config": {
+      "hidden_size": 2048,
+      "num_key_value_heads": 4,
+      "rope_parameters": {"rope_theta": 2000000},
+      "num_nextn_predict_layers": 2
+    },
+    "vision_config": {}
+  })json"));
+  ASSERT_TRUE(vision_loader(causal, &vision_args));
+  EXPECT_EQ(vision_args.hidden_size(), 2048);
+  EXPECT_EQ(vision_args.n_kv_heads(), 4);
+  EXPECT_EQ(vision_args.rope_theta(), 2000000);
+  EXPECT_EQ(vision_args.model_type(), "qwen3_5");
+  EXPECT_EQ(vision_args.jev_prompt_attention(), "causal");
+  EXPECT_EQ(vision_args.num_nextn_predict_layers(), 2);
+#endif
 }
 
 TEST(HFModelLoaderTest, Qwen35MoeBackendAwareModelTypeSelection) {
@@ -244,7 +303,47 @@ TEST(HFModelLoaderTest, Qwen35MoeBackendAwareModelTypeSelection) {
   EXPECT_EQ(util::get_model_type(reader, fake_model_path, "vlm"),
             "qwen3_5_moe");
   EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_moe_text"), "llm");
+
+#if defined(USE_MLU) || defined(USE_DCU)
+  const auto loader = ModelRegistry::get_model_args_loader(
+      util::get_model_type(reader, fake_model_path, "llm"));
+  ASSERT_NE(loader, nullptr);
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.model_type(), "qwen3_5_moe_text");
+  EXPECT_EQ(args.num_experts(), 256);
+  EXPECT_EQ(args.jev_prompt_attention(), "causal");
+#endif
 }
+
+#if defined(USE_MLU) || defined(USE_DCU)
+TEST(HFModelLoaderTest, Qwen35FlatTextConfigKeepsCausalAttention) {
+  // JEV-9B stores dimensions at the root and has no attention override.
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json({
+    "model_type": "qwen3_5_text",
+    "hidden_size": 4096,
+    "rope_scaling": {"rope_theta": 500000},
+    "num_hidden_layers": 32,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 4,
+    "mtp_num_hidden_layers": 1
+  })json"));
+  const auto loader = ModelRegistry::get_model_args_loader("qwen3_5_text");
+  ASSERT_NE(loader, nullptr);
+  ModelArgs args;
+  ASSERT_TRUE(loader(reader, &args));
+  EXPECT_EQ(args.model_type(), "qwen3_5_text");
+  EXPECT_EQ(args.jev_prompt_attention(), "causal");
+  EXPECT_EQ(args.hidden_size(), 4096);
+  EXPECT_EQ(args.rope_theta(), 500000);
+  EXPECT_FALSE(reader.contains("text_config"));
+  EXPECT_EQ(args.n_layers(), 32);
+  EXPECT_EQ(args.n_heads(), 16);
+  EXPECT_EQ(args.n_kv_heads(), 4);
+  EXPECT_EQ(args.num_nextn_predict_layers(), 1);
+}
+#endif
 
 #if defined(USE_MLU)
 TEST(HFModelLoaderTest, Glm5NextRootArgsLoadNativeMluFields) {

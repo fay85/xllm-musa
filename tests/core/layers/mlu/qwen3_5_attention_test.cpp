@@ -70,9 +70,10 @@ class Qwen3_5AttentionTest : public ::testing::Test {
 
   // Configure model args for either the gated (attn_output_gate=true) or the
   // plain attention variant.
-  ModelArgs MakeModelArgs(bool attn_output_gate) {
+  ModelArgs MakeModelArgs(bool attn_output_gate, bool bidirectional = false) {
     ModelArgs args;
-    args.model_type() = "qwen3_5";
+    args.model_type() = bidirectional ? "qwen3_5_text" : "qwen3_5";
+    args.jev_prompt_attention() = bidirectional ? "bidirectional" : "causal";
     args.hidden_size() = kHiddenSize;
     args.head_dim() = kHeadDim;
     args.n_heads() = kNumHeads;
@@ -111,7 +112,8 @@ class Qwen3_5AttentionTest : public ::testing::Test {
   torch::Tensor reference_output(bool gated,
                                  const torch::Tensor& hidden,
                                  const torch::Tensor& positions,
-                                 const AttentionMetadata& metadata) {
+                                 const AttentionMetadata& metadata,
+                                 bool bidirectional = false) {
     const auto weights = WeightsFor(gated);
     const auto h = hidden.cpu().to(torch::kFloat32);
     auto project = [&](const std::string& name) {
@@ -200,7 +202,8 @@ class Qwen3_5AttentionTest : public ::testing::Test {
                           .to(torch::kFloat32)
                           .repeat_interleave(kNumHeads / kNumKvHeads, 1);
       for (int64_t row = begin; row < end; ++row) {
-        const int64_t visible = length - (end - begin) + row - begin + 1;
+        const int64_t visible =
+            bidirectional ? length : length - (end - begin) + row - begin + 1;
         const auto score = (kh.narrow(0, 0, visible) * q[row]).sum(-1) /
                            std::sqrt(static_cast<double>(kHeadDim));
         output[row].copy_(
@@ -231,8 +234,9 @@ class Qwen3_5AttentionTest : public ::testing::Test {
               0.02);
   }
 
-  Qwen3_5Attention MakeLayer(bool attn_output_gate) {
-    auto args = MakeModelArgs(attn_output_gate);
+  Qwen3_5Attention MakeLayer(bool attn_output_gate,
+                             bool bidirectional = false) {
+    auto args = MakeModelArgs(attn_output_gate, bidirectional);
     // Precompute the concat cos/sin table used by apply_mrope.
     int64_t rotary_dim =
         static_cast<int64_t>(args.head_dim() * args.partial_rotary_factor());
@@ -342,6 +346,12 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.is_prefill = true;
     metadata.is_chunked_prefill = false;
     metadata.is_dummy = false;
+    metadata.q_seq_lens_vec.resize(batch_size + 1);
+    metadata.kv_seq_lens_vec.resize(batch_size + 1);
+    for (int64_t b = 0; b <= batch_size; ++b) {
+      metadata.q_seq_lens_vec[b] = static_cast<int32_t>(b * seq_len);
+      metadata.kv_seq_lens_vec[b] = static_cast<int32_t>(b * seq_len);
+    }
     return metadata;
   }
 
@@ -422,6 +432,32 @@ TEST_F(Qwen3_5AttentionTest, PrefillWithGate) {
                   .all()
                   .item<bool>())
       << "Prefill (gate) output must be finite";
+}
+
+// Bidirectional prompt attention for JEV: prompt tokens attend to all tokens.
+TEST_F(Qwen3_5AttentionTest, PrefillBidirectionalWithGate) {
+  auto layer = MakeLayer(/*attn_output_gate=*/true, /*bidirectional=*/true);
+  const int64_t batch_size = 2;
+  const int64_t seq_len = 64;
+  const int64_t num_tokens = batch_size * seq_len;
+
+  auto hidden = MakeHidden(num_tokens);
+  auto positions = MakePositions(batch_size, seq_len, /*prefill=*/true);
+  auto metadata = MakePrefillMetadata(batch_size, seq_len);
+  std::tie(metadata.mrope_cos, metadata.mrope_sin) = ApplyMrope(positions);
+
+  const auto expected = reference_output(
+      true, hidden, positions, metadata, /*bidirectional=*/true);
+  auto output = layer->forward(positions, hidden, metadata, kv_cache_);
+  expect_close(output, expected);
+  Device xllm_device(device_);
+  xllm_device.synchronize_default_stream();
+
+  ASSERT_EQ(output.sizes(), torch::IntArrayRef({num_tokens, kHiddenSize}));
+  ASSERT_TRUE(torch::isfinite(output.flatten().to(torch::kFloat32).cpu())
+                  .all()
+                  .item<bool>())
+      << "Prefill (bidirectional) output must be finite";
 }
 
 // Prefill with attn_output_gate=false (plain q/k/v path).

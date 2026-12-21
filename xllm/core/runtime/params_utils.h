@@ -32,6 +32,38 @@ namespace xllm {
 
 class Stream;
 
+// Query tensors append one candidate dimension to the generated token layout.
+inline bool valid_query_output_shape(const torch::Tensor& tokens,
+                                     const torch::Tensor& ids,
+                                     const torch::Tensor& values) {
+  if (!ids.defined() && !values.defined()) {
+    return true;
+  }
+  if (!tokens.defined() || tokens.dim() < 1 || tokens.dim() > 2 ||
+      !ids.defined() || !values.defined() || ids.dim() != tokens.dim() + 1 ||
+      ids.sizes() != values.sizes() || ids.scalar_type() != torch::kLong ||
+      values.scalar_type() != torch::kFloat32 || !ids.is_contiguous() ||
+      !values.is_contiguous()) {
+    return false;
+  }
+  for (int64_t dim = 0; dim < tokens.dim(); ++dim) {
+    if (ids.size(dim) != tokens.size(dim)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Invalid query rows remain absent so Sequence reports a query-output error.
+inline torch::Tensor query_output_row(const torch::Tensor& tensor,
+                                      int64_t index) {
+  if (!tensor.defined() || tensor.dim() < 2 || index < 0 ||
+      index >= tensor.size(0)) {
+    return {};
+  }
+  return tensor[index];
+}
+
 torch::Tensor choose_lm_head_selected_token_idxes(
     const torch::Tensor& selected_token_idxes,
     const ModelInputParams& input_params,
@@ -73,13 +105,17 @@ void forward_output_to_proto(
     const std::vector<std::string>& unsafe_request_ids,
     proto::ForwardOutput* pb_forward_output,
     const std::vector<MMDict>& mm_dict_vec = {},
-    const std::vector<std::optional<EncoderResult>>& encoder_results = {});
+    const std::vector<std::optional<EncoderResult>>& encoder_results = {},
+    const torch::Tensor& queried_token_ids = {},
+    const torch::Tensor& queried_token_logprobs = {});
 
 Token build_token(int64_t index,
                   torch::Tensor token_ids,
                   torch::Tensor logprobs,
                   torch::Tensor top_tokens,
-                  torch::Tensor top_logprobs);
+                  torch::Tensor top_logprobs,
+                  torch::Tensor queried_token_ids = {},
+                  torch::Tensor queried_token_logprobs = {});
 
 uint64_t proto_to_block_transfer_info(
     const proto::BlockTransferInfos& pb_block_transfer_info,

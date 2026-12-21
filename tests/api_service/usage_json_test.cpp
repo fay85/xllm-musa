@@ -24,6 +24,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "api_service/chat_service_impl.h"
 #include "api_service/per_request_metrics.h"
 #include "api_service/stream_call.h"
 #include "api_service/stream_output_parser.h"
@@ -869,6 +870,153 @@ TEST(ChatResponseJsonTest, KeepsNonEmptyToolCalls) {
   ASSERT_TRUE(tool_calls.is_array());
   ASSERT_EQ(tool_calls.size(), 1);
   EXPECT_EQ(tool_calls[0]["function"]["name"], "get_weather");
+}
+
+RequestOutput make_queried_chat_output() {
+  RequestOutput output;
+  output.finished = true;
+  output.outputs.resize(1);
+  auto& sequence = output.outputs.front();
+  sequence.index = 0;
+  sequence.text = "The weather is sunny.";
+  sequence.finish_reason = "stop";
+  sequence.queried_token_ids = {17, 0};
+  sequence.queried_token_logprobs = {-2.0f, -4.0f};
+  sequence.logprobs = std::vector<LogProb>(1);
+  auto& logprob = sequence.logprobs->front();
+  logprob.token = "The";
+  logprob.token_id = 99;
+  logprob.logprob = -0.5f;
+  logprob.top_logprobs =
+      std::vector<LogProbData>{{"seventeen", 17, -2.0f}, {"zero", 0, -4.0f}};
+  return output;
+}
+
+TEST(ChatResponseJsonTest, QueriedLogprobsUseIndependentOrderedArrays) {
+  RequestOutput output = make_queried_chat_output();
+  output.outputs.front().logprobs.reset();
+  proto::ChatResponse response;
+  ASSERT_TRUE(api_service::build_chat_response(response,
+                                               "chatcmpl_query",
+                                               /*created_time=*/123,
+                                               "test_model",
+                                               output,
+                                               {17, 0})
+                  .ok());
+
+  proto::ChatRequest request;
+  brpc::Controller controller;
+  {
+    ChatCall call(&controller,
+                  brpc::DoNothing(),
+                  &request,
+                  &response,
+                  /*use_arena=*/true);
+    ASSERT_TRUE(call.write_and_finish(response));
+  }
+  const nlohmann::json json =
+      nlohmann::json::parse(controller.response_attachment().to_string());
+  const auto& choice = json["choices"][0];
+  EXPECT_EQ(choice["message"]["content"], "The weather is sunny.");
+  EXPECT_FALSE(choice["message"].contains("tool_calls"));
+  EXPECT_EQ(choice["finish_reason"], "stop");
+  EXPECT_EQ(choice["logprobs"]["queried_token_ids"],
+            nlohmann::json::array({17, 0}));
+  EXPECT_EQ(choice["logprobs"]["queried_token_logprobs"],
+            nlohmann::json::array({-2.0, -4.0}));
+  EXPECT_EQ(response.choices(0).logprobs().content_size(), 0);
+}
+
+TEST(ChatResponseJsonTest, MmChatSerializesTheSameQueriedArrays) {
+  const RequestOutput output = make_queried_chat_output();
+  proto::ChatResponse response;
+  ASSERT_TRUE(api_service::build_chat_response(response,
+                                               "chatcmpl_mm_query",
+                                               /*created_time=*/123,
+                                               "test_model",
+                                               output,
+                                               {17, 0})
+                  .ok());
+  proto::MMChatRequest request;
+  brpc::Controller controller;
+  {
+    MMChatCall call(&controller,
+                    brpc::DoNothing(),
+                    &request,
+                    &response,
+                    /*use_arena=*/true);
+    ASSERT_TRUE(call.write_and_finish(response));
+  }
+  const nlohmann::json json =
+      nlohmann::json::parse(controller.response_attachment().to_string());
+  EXPECT_EQ(json["choices"][0]["logprobs"]["queried_token_ids"],
+            nlohmann::json::array({17, 0}));
+  EXPECT_EQ(json["choices"][0]["logprobs"]["queried_token_logprobs"],
+            nlohmann::json::array({-2.0, -4.0}));
+}
+
+TEST(ChatResponseJsonTest, OrdinaryLogprobsKeepTopLogprobsWithoutQueries) {
+  const RequestOutput output = make_queried_chat_output();
+  proto::ChatResponse response;
+  ASSERT_TRUE(api_service::build_chat_response(response,
+                                               "chatcmpl_normal",
+                                               /*created_time=*/123,
+                                               "test_model",
+                                               output)
+                  .ok());
+  const auto& choice = response.choices(0);
+  EXPECT_EQ(choice.message().content(), output.outputs.front().text);
+  EXPECT_EQ(choice.finish_reason(), "stop");
+  ASSERT_EQ(choice.logprobs().content_size(), 1);
+  EXPECT_EQ(choice.logprobs().content(0).top_logprobs_size(), 2);
+  EXPECT_EQ(choice.logprobs().queried_token_ids_size(), 0);
+  EXPECT_EQ(choice.logprobs().queried_token_logprobs_size(), 0);
+}
+
+TEST(ChatResponseJsonTest, QueriedLogprobsPreserveParsedToolCalls) {
+  RequestOutput output = make_queried_chat_output();
+  output.outputs.front().text =
+      "I will check. <tool_call>get_weather\n"
+      "<arg_key>location</arg_key>\n"
+      "<arg_value>Beijing</arg_value>\n"
+      "</tool_call>";
+  proto::ChatResponse response;
+  ASSERT_TRUE(api_service::build_chat_response(response,
+                                               "chatcmpl_tool",
+                                               /*created_time=*/123,
+                                               "test_model",
+                                               output,
+                                               {17, 0},
+                                               "glm45",
+                                               /*reasoning_parser_format=*/"",
+                                               /*is_force_reasoning=*/false,
+                                               make_test_tools())
+                  .ok());
+  const auto& choice = response.choices(0);
+  ASSERT_EQ(choice.message().tool_calls_size(), 1);
+  EXPECT_EQ(choice.message().tool_calls(0).function().name(), "get_weather");
+  EXPECT_EQ(choice.finish_reason(), "tool_calls");
+  EXPECT_EQ(choice.logprobs().queried_token_ids_size(), 2);
+}
+
+TEST(ChatResponseJsonTest, QueriedLogprobsPreserveReasoningContent) {
+  RequestOutput output = make_queried_chat_output();
+  output.outputs.front().text = "<think>Let me think.</think>The answer.";
+  proto::ChatResponse response;
+  ASSERT_TRUE(api_service::build_chat_response(response,
+                                               "chatcmpl_reasoning",
+                                               /*created_time=*/123,
+                                               "test_model",
+                                               output,
+                                               {17, 0},
+                                               /*tool_call_parser_format=*/"",
+                                               "qwen3")
+                  .ok());
+  const auto& choice = response.choices(0);
+  EXPECT_EQ(choice.message().reasoning_content(), "Let me think.");
+  EXPECT_EQ(choice.message().content(), "The answer.");
+  EXPECT_EQ(choice.finish_reason(), "stop");
+  EXPECT_EQ(choice.logprobs().queried_token_ids_size(), 2);
 }
 
 TEST(AnthropicCallJsonTest, KeepsEmptyContentArray) {

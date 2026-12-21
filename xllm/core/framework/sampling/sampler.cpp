@@ -102,6 +102,18 @@ SampleOutput sample(torch::Tensor& logits,
           logits.index_select(/*dim=*/0, query_sample_idxes);
       queried_logprobs = torch::log_softmax(
           original_rows, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+      const torch::Tensor requested = queried_logprobs.gather(
+          /*dim=*/1, query_ids.clamp_min(0).to(torch::kLong));
+      output.queried_token_ids = params.logprob_token_ids.to(torch::kLong);
+      output.queried_token_logprobs =
+          torch::full(output.queried_token_ids.sizes(),
+                      -std::numeric_limits<float>::infinity(),
+                      queried_logprobs.options());
+      output.queried_token_logprobs.index_copy_(
+          /*dim=*/0,
+          query_rows,
+          requested.masked_fill(query_valid.logical_not(),
+                                -std::numeric_limits<float>::infinity()));
     }
   }
   torch::Tensor sample_logits = process_logits(logits, params, filter_mask);
@@ -208,27 +220,6 @@ SampleOutput sample(torch::Tensor& logits,
       const int64_t k =
           std::min<int64_t>(params.max_top_logprobs, logprobs.size(-1));
       auto [values, indices] = logprobs.topk(k, /*dim=*/-1);
-      if (params.logprob_token_ids.defined()) {
-        CHECK_LE(params.logprob_token_ids.size(1), k);
-      }
-      if (queried_logprobs.defined()) {
-        torch::Tensor requested = queried_logprobs.gather(
-            /*dim=*/1, query_ids.clamp_min(0).to(torch::kLong));
-        torch::Tensor query_values =
-            torch::full({query_rows.numel(), k},
-                        -std::numeric_limits<float>::infinity(),
-                        values.options());
-        torch::Tensor query_tokens =
-            torch::full({query_rows.numel(), k}, -1, indices.options());
-        query_values.slice(/*dim=*/1, /*start=*/0, /*end=*/query_ids.size(1))
-            .copy_(
-                requested.masked_fill(query_valid.logical_not(),
-                                      -std::numeric_limits<float>::infinity()));
-        query_tokens.slice(/*dim=*/1, /*start=*/0, /*end=*/query_ids.size(1))
-            .copy_(query_ids.to(torch::kLong));
-        values.index_copy_(/*dim=*/0, query_rows, query_values);
-        indices.index_copy_(/*dim=*/0, query_rows, query_tokens);
-      }
       output.top_logprobs = values;
       output.top_tokens = indices;
     }

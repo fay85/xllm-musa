@@ -70,6 +70,8 @@ Token make_token(const RawToken& raw_token) {
   }
   token.top_tokens = raw_token.top_tokens;
   token.top_logprobs = raw_token.top_logprobs;
+  token.queried_token_ids = raw_token.queried_token_ids;
+  token.queried_token_logprobs = raw_token.queried_token_logprobs;
   return token;
 }
 
@@ -779,6 +781,21 @@ void Batch::process_sample_output(const RawForwardOutput& raw_output,
 void Batch::process_sample_output(const SampleOutput& sample_output,
                                   bool replace_fake_token) {
   ScopeGuard output_guard([this] { record_core_output(); });
+  const bool query_layout_valid =
+      valid_query_output_shape(sample_output.next_tokens,
+                               sample_output.queried_token_ids,
+                               sample_output.queried_token_logprobs);
+  if (!query_layout_valid) {
+    LOG(ERROR) << "Invalid query tensor layout in sampled batch output; "
+               << "discarding query data while preserving ordinary output";
+  }
+  // Only query owners reject missing values; ordinary and cancelled requests
+  // retain their existing processing and termination behavior.
+  const auto queried_token_ids =
+      query_layout_valid ? sample_output.queried_token_ids : torch::Tensor();
+  const auto queried_token_logprobs = query_layout_valid
+                                          ? sample_output.queried_token_logprobs
+                                          : torch::Tensor();
   const bool has_next_tokens = sample_output.next_tokens.defined() &&
                                sample_output.next_tokens.numel() > 0;
   const bool next_tokens_are_spec_width =
@@ -886,11 +903,14 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
       const int64_t num_tokens = curr_next_tokens.size(0);
       bool appended_token = false;
       for (int64_t token_idx = 0; token_idx < num_tokens; ++token_idx) {
-        const auto token = build_token(token_idx,
-                                       curr_next_tokens,
-                                       curr_logprobs,
-                                       curr_top_tokens,
-                                       curr_top_logprobs);
+        const auto token =
+            build_token(token_idx,
+                        curr_next_tokens,
+                        curr_logprobs,
+                        curr_top_tokens,
+                        curr_top_logprobs,
+                        query_output_row(queried_token_ids, output_idx),
+                        query_output_row(queried_token_logprobs, output_idx));
         if (token.id < 0) {
           break;
         }
@@ -914,7 +934,9 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
                                    sample_output.next_tokens,
                                    sample_output.logprobs,
                                    sample_output.top_tokens,
-                                   sample_output.top_logprobs);
+                                   sample_output.top_logprobs,
+                                   queried_token_ids,
+                                   queried_token_logprobs);
 
     // always append a token, maybe true or fake token
     append_token_for_sequence(seq, token, 0, replace_fake_token);

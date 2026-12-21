@@ -764,6 +764,86 @@ TEST_F(VLMRequestFactoryTest, RejectsConstraintWithUnsupportedSpeculative) {
   EXPECT_FALSE(mtp_capture.called);
 }
 
+TEST_F(VLMRequestFactoryTest, RejectsOutOfVocabularyQueryAndReleasesSlot) {
+  auto factory = make_factory(/*vocab_size=*/1000);
+  CallbackCapture capture;
+  RequestParams sp;
+  sp.max_tokens = 1;
+  sp.logprob_token_ids = {1000};
+
+  auto request = factory->create_request(/*prompt=*/"describe this",
+                                         /*mm_data=*/MMData{},
+                                         sp,
+                                         /*call=*/std::nullopt,
+                                         make_capture_callback(&capture));
+
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(capture.status->message(),
+            "logprob_token_ids contains an out-of-vocabulary ID: 1000");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMRequestFactoryTest, PreservesQueryOrderForValidTokenIds) {
+  auto factory = make_factory(/*vocab_size=*/1000);
+  CallbackCapture capture;
+  RequestParams sp;
+  sp.max_tokens = 1;
+  sp.logprob_token_ids = {999, 0};
+
+  auto request = factory->create_request(/*prompt=*/"describe this",
+                                         /*mm_data=*/MMData{},
+                                         sp,
+                                         /*call=*/std::nullopt,
+                                         make_capture_callback(&capture));
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_EQ(request->state().sampling_param.logprob_token_ids,
+            (std::vector<int32_t>{999, 0}));
+  EXPECT_FALSE(request->state().sampling_param.logprobs);
+  EXPECT_EQ(request->state().sampling_param.top_logprobs, 0);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+}
+
+TEST_F(VLMRequestFactoryTest, RejectsInvalidDirectQueryAndReleasesSlot) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  RequestParams sp;
+  sp.max_tokens = 1;
+  sp.streaming = true;
+  sp.logprob_token_ids = {3};
+  auto request = factory->create_request("describe this",
+                                         MMData{},
+                                         sp,
+                                         std::nullopt,
+                                         make_capture_callback(&capture));
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMRequestFactoryTest, RejectsSpeculativeQueryAndReleasesSlot) {
+  auto factory = make_factory();
+  options_.num_speculative_tokens(1);
+  CallbackCapture capture;
+  RequestParams sp;
+  sp.max_tokens = 1;
+  sp.logprob_token_ids = {3};
+  auto request = factory->create_request("describe this",
+                                         MMData{},
+                                         sp,
+                                         std::nullopt,
+                                         make_capture_callback(&capture));
+  EXPECT_EQ(request, nullptr);
+  ASSERT_TRUE(capture.status.has_value());
+  EXPECT_EQ(capture.status->message(),
+            "logprob_token_ids is not supported with speculative decoding");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
 TEST_F(VLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
   auto factory = make_factory();
   chat_template_->set_succeed(false);

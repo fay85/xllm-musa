@@ -273,10 +273,32 @@ inline void load_qwen3_5_rope_scaling(const JsonReader& json, ModelArgs* args) {
   }
 }
 
+// Only text loaders accept flat checkpoints. Keep the original root for
+// vision token IDs and JEV metadata, and never override a nested text config.
+inline void normalize_qwen3_5_text_config(JsonReader& json) {
+  if (!json.contains("text_config")) {
+    json.mutable_data()["text_config"] = json.data();
+  }
+  auto& text = json.mutable_data()["text_config"];
+  if (!text.contains("dtype") && json.contains("torch_dtype")) {
+    text["dtype"] = json.mutable_data().at("torch_dtype");
+  }
+  if (json.contains("text_config.rope_parameters.rope_theta")) {
+    return;
+  }
+  for (const char* key :
+       {"text_config.rope_scaling.rope_theta", "text_config.rope_theta"}) {
+    if (auto theta = json.value<float>(key)) {
+      text["rope_parameters"]["rope_theta"] = *theta;
+      break;
+    }
+  }
+}
+
 }  // namespace detail
 
-#define LOAD_QWEN3_5_COMMON_ARGS()                                             \
-  LOAD_ARG_OR(model_type, "model_type", "qwen3_5");                            \
+#define LOAD_QWEN3_5_COMMON_ARGS(registered_type)                              \
+  SET_ARG(model_type, registered_type);                                        \
   LOAD_ARG_OR(dtype, "text_config.dtype", "bfloat16");                         \
   util::load_qwen3_5_vision_token_ids(json, args);                             \
   LOAD_ARG_OR(vocab_size, "text_config.vocab_size", 248320);                   \
@@ -370,7 +392,10 @@ using Qwen35MultimodalProcessor = MultimodalProcessor<Qwen3VLPromptProcessor,
                                                       Qwen3VLVideoProcessor>;
 REGISTER_MULTIMODAL_PROCESSOR(qwen3_5, Qwen35MultimodalProcessor);
 REGISTER_MODEL_ARGS(qwen3_5, [&] {
-  LOAD_QWEN3_5_COMMON_ARGS();
+  LOAD_QWEN3_5_COMMON_ARGS("qwen3_5");
+  util::load_qwen3_5_jev_prompt_attention(json, args);
+  CHECK_EQ(args->jev_prompt_attention(), "causal")
+      << "Bidirectional Jev prompt attention requires --backend=llm";
   LOAD_QWEN3_5_VISION_ARGS();
 
   SET_ARG(num_experts, 0);
@@ -385,7 +410,10 @@ REGISTER_CAUSAL_VLM_MODEL(qwen3_5_moe, Qwen3_5ForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen3_5_moe, Qwen3VLMPositionGenerator);
 REGISTER_MULTIMODAL_PROCESSOR(qwen3_5_moe, Qwen35MultimodalProcessor);
 REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
-  LOAD_QWEN3_5_COMMON_ARGS();
+  LOAD_QWEN3_5_COMMON_ARGS("qwen3_5_moe");
+  util::load_qwen3_5_jev_prompt_attention(json, args);
+  CHECK_EQ(args->jev_prompt_attention(), "causal")
+      << "Bidirectional Jev prompt attention requires --backend=llm";
   LOAD_QWEN3_5_VISION_ARGS();
   LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);
   LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 512);
@@ -419,39 +447,53 @@ REGISTER_CAUSAL_MODEL_WITH_VARNAME(qwen3_5_moe_lm,
                                    Qwen3_5ForCausalLM);
 
 REGISTER_CAUSAL_MODEL(qwen3_5_text, Qwen3_5ForCausalLM);
-REGISTER_MODEL_ARGS(qwen3_5_text, [&] {
-  LOAD_QWEN3_5_COMMON_ARGS();
+// The MLU/DCU text-only loader maps rope_type to mrope, so text requests also
+// need a position generator; with no multimodal data it yields plain arange.
+REGISTER_MPOSITION_GENERATOR(qwen3_5_text, Qwen3VLMPositionGenerator);
+REGISTER_MODEL_ARGS_LOADER(qwen3_5_text, [](JsonReader json, ModelArgs* args) {
+  detail::normalize_qwen3_5_text_config(json);
+  LOAD_QWEN3_5_COMMON_ARGS("qwen3_5_text");
+  util::load_qwen3_5_jev_prompt_attention(json, args);
   SET_ARG(num_experts, 0);
   SET_ARG(n_routed_experts, 0);
   SET_ARG(n_shared_experts, 0);
   SET_ARG(decoder_sparse_step, 1);
   SET_ARG(stop_token_ids,
           std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
+  return true;
 });
 
 REGISTER_CAUSAL_MODEL(qwen3_5_moe_text, Qwen3_5ForCausalLM);
-REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
-  LOAD_QWEN3_5_COMMON_ARGS();
-  LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);
-  LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 512);
-  LOAD_ARG_OR(num_experts, "text_config.num_experts", 512);
-  LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 10);
-  LOAD_ARG_OR(shared_expert_intermediate_size,
-              "text_config.shared_expert_intermediate_size",
-              512);
-  LOAD_ARG_OR(norm_topk_prob, "text_config.norm_topk_prob", true);
-  LOAD_ARG_OR(
-      n_routed_experts, "text_config.n_routed_experts", args->num_experts());
-  SET_ARG(n_shared_experts,
-          args->shared_expert_intermediate_size() > 0 ? 1 : 0);
-  SET_ARG(scoring_func, "softmax");
-  SET_ARG(topk_method, "");
-  SET_ARG(n_group, -1);
-  SET_ARG(topk_group, 0);
-  SET_ARG(routed_scaling_factor, 1.0f);
-  SET_ARG(stop_token_ids,
-          std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
-});
+REGISTER_MPOSITION_GENERATOR(qwen3_5_moe_text, Qwen3VLMPositionGenerator);
+REGISTER_MODEL_ARGS_LOADER(
+    qwen3_5_moe_text,
+    [](JsonReader json, ModelArgs* args) {
+      detail::normalize_qwen3_5_text_config(json);
+      LOAD_QWEN3_5_COMMON_ARGS("qwen3_5_moe_text");
+      util::load_qwen3_5_jev_prompt_attention(json, args);
+      LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);
+      LOAD_ARG_OR(
+          moe_intermediate_size, "text_config.moe_intermediate_size", 512);
+      LOAD_ARG_OR(num_experts, "text_config.num_experts", 512);
+      LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 10);
+      LOAD_ARG_OR(shared_expert_intermediate_size,
+                  "text_config.shared_expert_intermediate_size",
+                  512);
+      LOAD_ARG_OR(norm_topk_prob, "text_config.norm_topk_prob", true);
+      LOAD_ARG_OR(n_routed_experts,
+                  "text_config.n_routed_experts",
+                  args->num_experts());
+      SET_ARG(n_shared_experts,
+              args->shared_expert_intermediate_size() > 0 ? 1 : 0);
+      SET_ARG(scoring_func, "softmax");
+      SET_ARG(topk_method, "");
+      SET_ARG(n_group, -1);
+      SET_ARG(topk_group, 0);
+      SET_ARG(routed_scaling_factor, 1.0f);
+      SET_ARG(stop_token_ids,
+              std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
+      return true;
+    });
 #endif  // !defined(USE_NPU) && !defined(USE_MUSA)
 
 #undef LOAD_QWEN3_5_VISION_ARGS

@@ -152,6 +152,12 @@ void proto_to_forward_output(const proto::ForwardOutput& pb_output,
                           pb_seq_out.tokens()[j].top_tokens().end());
       t.top_logprobs.assign(pb_seq_out.tokens()[j].top_logprobs().begin(),
                             pb_seq_out.tokens()[j].top_logprobs().end());
+      t.queried_token_ids.assign(
+          pb_seq_out.tokens()[j].queried_token_ids().begin(),
+          pb_seq_out.tokens()[j].queried_token_ids().end());
+      t.queried_token_logprobs.assign(
+          pb_seq_out.tokens()[j].queried_token_logprobs().begin(),
+          pb_seq_out.tokens()[j].queried_token_logprobs().end());
       t.embeddings.assign(pb_seq_out.tokens()[j].embeddings().vals().begin(),
                           pb_seq_out.tokens()[j].embeddings().vals().end());
       s.tokens.emplace_back(t);
@@ -209,7 +215,19 @@ void forward_output_to_proto(
     const std::vector<std::string>& unsafe_request_ids,
     proto::ForwardOutput* pb_forward_output,
     const std::vector<MMDict>& mm_dict_vec,
-    const std::vector<std::optional<EncoderResult>>& encoder_results) {
+    const std::vector<std::optional<EncoderResult>>& encoder_results,
+    const torch::Tensor& raw_queried_token_ids,
+    const torch::Tensor& raw_queried_token_logprobs) {
+  const bool query_layout_valid = valid_query_output_shape(
+      next_tokens, raw_queried_token_ids, raw_queried_token_logprobs);
+  if (!query_layout_valid) {
+    LOG(ERROR) << "Invalid query tensor layout before Worker RPC serialization";
+  }
+  // Missing query data is reported as an error by the owning query Sequence.
+  const auto queried_token_ids =
+      query_layout_valid ? raw_queried_token_ids : torch::Tensor();
+  const auto queried_token_logprobs =
+      query_layout_valid ? raw_queried_token_logprobs : torch::Tensor();
   Timer timer;
   // LLM decode fills next_tokens; DiT text diffusion (e.g. Cola-DLM) may leave
   // it undefined and only populate dit_text_output. Guard before
@@ -244,11 +262,14 @@ void forward_output_to_proto(
       std::vector<Token> tokens;
       tokens.reserve(num_tokens);
       for (int32_t i = 0; i < num_tokens; ++i) {
-        const auto token = build_token(i,
-                                       curr_next_tokens,
-                                       curr_logprobs,
-                                       curr_top_tokens,
-                                       curr_top_logprobs);
+        const auto token =
+            build_token(i,
+                        curr_next_tokens,
+                        curr_logprobs,
+                        curr_top_tokens,
+                        curr_top_logprobs,
+                        query_output_row(queried_token_ids, curr_idx),
+                        query_output_row(queried_token_logprobs, curr_idx));
         if (token.id == -1) {
           break;
         }
@@ -277,6 +298,10 @@ void forward_output_to_proto(
              ++it) {
           pb_token.add_top_logprobs(*it);
         }
+        ADD_VECTOR_TO_PROTO(pb_token.mutable_queried_token_ids(),
+                            token.queried_token_ids);
+        ADD_VECTOR_TO_PROTO(pb_token.mutable_queried_token_logprobs(),
+                            token.queried_token_logprobs);
         const auto token_embeddings =
             curr_embeddings.defined() ? curr_embeddings[i] : curr_embeddings;
         if (token_embeddings.defined()) {
@@ -294,8 +319,13 @@ void forward_output_to_proto(
 
       // Handle case where next_tokens might be empty but embeddings have data
       if (next_tokens.defined() && next_tokens.numel() > 0) {
-        const auto token = build_token(
-            output_idx, next_tokens, logprobs, top_tokens, top_logprobs);
+        const auto token = build_token(output_idx,
+                                       next_tokens,
+                                       logprobs,
+                                       top_tokens,
+                                       top_logprobs,
+                                       queried_token_ids,
+                                       queried_token_logprobs);
         pb_token.set_id(token.id);
         if (token.logprob.has_value()) {
           pb_token.set_logprob(token.logprob.value());
@@ -313,6 +343,10 @@ void forward_output_to_proto(
              ++it) {
           pb_token.add_top_logprobs(*it);
         }
+        ADD_VECTOR_TO_PROTO(pb_token.mutable_queried_token_ids(),
+                            token.queried_token_ids);
+        ADD_VECTOR_TO_PROTO(pb_token.mutable_queried_token_logprobs(),
+                            token.queried_token_logprobs);
       } else {
         // For embedding-only requests, set a placeholder token ID
         pb_token.set_id(-1);
@@ -430,8 +464,42 @@ Token build_token(int64_t index,
                   torch::Tensor token_ids,
                   torch::Tensor logprobs,
                   torch::Tensor top_tokens,
-                  torch::Tensor top_logprobs) {
+                  torch::Tensor top_logprobs,
+                  torch::Tensor queried_token_ids,
+                  torch::Tensor queried_token_logprobs) {
   Token token(token_ids[index].item<int64_t>());
+  // Remove batch padding without coupling query transport to sampled logprobs.
+  size_t query_size = 0;
+  size_t query_width = 0;
+  if (queried_token_ids.defined()) {
+    const torch::Tensor ids = query_output_row(queried_token_ids, index);
+    if (!ids.defined() || ids.dim() != 1 || ids.scalar_type() != torch::kLong ||
+        !ids.device().is_cpu() || !ids.is_contiguous()) {
+      LOG(ERROR) << "Invalid query ID row in build_token: index=" << index;
+      return token;
+    }
+    query_width = ids.numel();
+    query_size = query_width;
+    const int64_t* data = ids.const_data_ptr<int64_t>();
+    while (query_size > 0 && data[query_size - 1] == -1) {
+      --query_size;
+    }
+    token.queried_token_ids = {data, query_size};
+  }
+  if (queried_token_logprobs.defined()) {
+    const torch::Tensor values =
+        query_output_row(queried_token_logprobs, index);
+    if (!values.defined() || values.dim() != 1 ||
+        values.scalar_type() != torch::kFloat32 || !values.device().is_cpu() ||
+        !values.is_contiguous()) {
+      LOG(ERROR) << "Invalid query probability row in build_token: index="
+                 << index;
+      return token;
+    }
+    const size_t size =
+        values.numel() == query_width ? query_size : values.numel();
+    token.queried_token_logprobs = {values.const_data_ptr<float>(), size};
+  }
   if (logprobs.defined()) {
     token.logprob = logprobs[index].item<float>();
     if (top_tokens.defined() && top_logprobs.defined()) {

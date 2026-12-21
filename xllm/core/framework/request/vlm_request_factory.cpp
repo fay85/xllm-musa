@@ -435,6 +435,29 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   xllm::ScopeGuard rate_limit_guard(
       [this] { rate_limiter_->decrease_one_request(); });
 
+  // Callers constructing RequestParams directly must obey the same query
+  // admission contract.
+  if (!sp.logprob_token_ids.empty() && !sp.verify_params(callback)) {
+    return nullptr;
+  }
+  if (const auto error =
+          query_vocab_error(sp.logprob_token_ids, model_args_->vocab_size())) {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        *error,
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return nullptr;
+  }
+  // Reject queries unsupported by this instance's speculative configuration.
+  if (const auto error = query_capability_error(
+          sp.logprob_token_ids, options_->num_speculative_tokens())) {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        *error,
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return nullptr;
+  }
+
   // Only a template that explicitly rendered the reasoning phase may leave the
   // thinking region unconstrained. A multimodal template without a mode marker
   // keeps the previous plain-grammar compilation: guessing the phase from the

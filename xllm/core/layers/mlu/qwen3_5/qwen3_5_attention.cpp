@@ -125,13 +125,18 @@ Qwen3_5AttentionImpl::Qwen3_5AttentionImpl(const ModelArgs& args,
   // MTP verification uses chunked prefill, while drafts use cached decode.
   const bool use_half_softmax =
       options.dtype().toScalarType() == torch::kBFloat16;
+  const bool bidirectional_prompt =
+      (args.model_type() == "qwen3_5_text" ||
+       args.model_type() == "qwen3_5_moe_text") &&
+      args.jev_prompt_attention() == "bidirectional";
   attn_ = register_module("attn",
                           Attention(num_heads_,
                                     head_dim_,
                                     scaling_,
                                     num_kv_heads_,
                                     args.sliding_window(),
-                                    use_half_softmax));
+                                    use_half_softmax,
+                                    bidirectional_prompt));
 }
 
 void Qwen3_5AttentionImpl::rotary_emb_forward(

@@ -81,6 +81,14 @@ struct SequenceOutput {
   // log probabilities of the generated tokens.
   std::optional<std::vector<LogProb>> logprobs;
 
+  // Single-step query results retain request order for both HTTP and RPC.
+  std::vector<int32_t> queried_token_ids;
+  std::vector<float> queried_token_logprobs;
+
+  // Internal output errors are promoted to RequestOutput status before
+  // delivery.
+  std::optional<Status> error_status;
+
   // the embeddings of the prompt token
   std::optional<std::vector<float>> embeddings;
 

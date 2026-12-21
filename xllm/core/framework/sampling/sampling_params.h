@@ -21,6 +21,8 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "core/framework/multimodal/mm_data_item.h"
@@ -28,6 +30,79 @@ limitations under the License.
 namespace xllm {
 
 enum class SamplingMode : int8_t { GREEDY, RANDOM, MIXED };
+// Validate vector and protobuf ranges before copying or allocating query data.
+template <typename TokenIds>
+std::optional<std::string> query_token_ids_error(const TokenIds& ids) {
+  if (ids.size() > 256) {
+    return "logprob_token_ids must contain at most 256 IDs";
+  }
+  std::unordered_set<int32_t> unique_ids;
+  for (int32_t id : ids) {
+    if (id < 0 || !unique_ids.insert(id).second) {
+      return "logprob_token_ids must be nonnegative and unique";
+    }
+  }
+  return std::nullopt;
+}
+
+// Keep request constraints separate from local model compatibility checks.
+inline std::optional<std::pair<std::string, std::string>> query_request_error(
+    bool stream,
+    int64_t max_tokens,
+    int64_t n,
+    int64_t best_of,
+    int64_t beam_width = 0,
+    int64_t return_sequences = 0) {
+  if (stream) {
+    return std::make_pair("stream", "logprob_token_ids requires stream=false");
+  }
+  if (max_tokens != 1) {
+    return std::make_pair("max_tokens",
+                          "logprob_token_ids requires max_tokens=1");
+  }
+  if (beam_width > 1 || return_sequences > 1) {
+    return std::make_pair("beam_width",
+                          "logprob_token_ids does not support beam search");
+  }
+  if (n != 1) {
+    return std::make_pair("n", "logprob_token_ids requires n=1");
+  }
+  if (best_of < 0 || best_of > 1) {
+    return std::make_pair("best_of", "logprob_token_ids requires best_of<=1");
+  }
+  return std::nullopt;
+}
+
+// Vocabulary bounds are a property of the request itself: no retry against a
+// different engine instance can turn an out-of-range ID into a valid one.
+template <typename TokenIds>
+std::optional<std::string> query_vocab_error(const TokenIds& ids,
+                                             int64_t vocab_size) {
+  if (ids.empty()) {
+    return std::nullopt;
+  }
+  for (int32_t id : ids) {
+    if (vocab_size <= 0 || id < 0 || id >= vocab_size) {
+      return "logprob_token_ids contains an out-of-vocabulary ID: " +
+             std::to_string(id);
+    }
+  }
+  return std::nullopt;
+}
+
+// Token logprob queries do not support speculative decoding.
+// Reject unsupported requests permanently to avoid repeated retries.
+template <typename TokenIds>
+std::optional<std::string> query_capability_error(const TokenIds& ids,
+                                                  int64_t speculative_tokens) {
+  if (ids.empty()) {
+    return std::nullopt;
+  }
+  if (speculative_tokens > 0) {
+    return "logprob_token_ids is not supported with speculative decoding";
+  }
+  return std::nullopt;
+}
 
 struct RequestSamplingParam {
   float frequency_penalty = 0.0;
@@ -174,6 +249,10 @@ struct SampleOutput {
   torch::Tensor top_logprobs;
   // [num_seq, ..., top_k] LongTensor
   torch::Tensor top_tokens;
+
+  // Independent raw-model queries, padded with -1 IDs by sampling row.
+  torch::Tensor queried_token_ids;
+  torch::Tensor queried_token_logprobs;
 
   // [num_seq, ..., embed_dim] FloatTensor
   torch::Tensor embeddings;

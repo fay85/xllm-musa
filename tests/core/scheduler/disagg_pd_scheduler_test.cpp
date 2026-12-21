@@ -334,6 +334,11 @@ class TestDisaggPDScheduler final
     return req_to_channel_map_.contains(req_id);
   }
 
+  void track_channel_for_test(const std::string& req_id) {
+    std::lock_guard<std::mutex> lock(req_to_channel_map_mutex_);
+    req_to_channel_map_[req_id] = nullptr;
+  }
+
   bool reservations_empty() {
     std::lock_guard<std::mutex> lock(received_request_map_mutex_);
     return received_request_map_.empty() &&
@@ -1847,10 +1852,11 @@ TEST(DisaggPDSchedulerTest, ReportsPrefillAndDecodeCachedTokensSeparately) {
   }
 }
 
-TEST(DisaggPDSchedulerTest, PermanentConstraintRejectionDoesNotRetry) {
+TEST(DisaggPDSchedulerTest, InvalidAndOversizedDecodeResponsesAreTerminal) {
   EXPECT_FALSE(is_permanent_rejection(/*status_code=*/404));
   EXPECT_TRUE(is_permanent_rejection(/*status_code=*/413));
   EXPECT_TRUE(is_permanent_rejection(kDecodeConstraintRejectedStatusCode));
+  EXPECT_TRUE(is_permanent_rejection(kDecodeInvalidRequestStatusCode));
   EXPECT_FALSE(is_permanent_rejection(/*status_code=*/500));
 }
 
@@ -2147,6 +2153,40 @@ TEST(DisaggPDSchedulerTest, PermanentDecodeRejectionIsPublicContextError) {
   const PublicHttpError error = public_error_from_status(status);
   EXPECT_EQ(error.status_code, 400);
   EXPECT_EQ(error.code, "context_length_exceeded");
+  EXPECT_FALSE(scheduler.has_channel(request->request_id()));
+}
+
+TEST(DisaggPDSchedulerTest, InvalidDecodeRequestIsTerminalWithoutContextError) {
+  FakeEngine engine(/*num_blocks=*/4, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, make_options());
+  auto request = make_request({1, 2});
+  BlockManagerPool* pool = engine.block_manager_pool();
+  const auto free_before = pool->num_free_blocks();
+  ASSERT_TRUE(pool->try_allocate(request->sequences()[0].get()));
+  ASSERT_LT(pool->num_free_blocks(), free_before);
+  scheduler.track_channel_for_test(request->request_id());
+  ASSERT_TRUE(scheduler.has_channel(request->request_id()));
+  // Keep the promise alive if a delayed callback outlives a failed wait.
+  auto result = std::make_shared<std::promise<Status>>();
+  auto future = result->get_future();
+  request->state().output_func = [result](const RequestOutput& output) {
+    result->set_value(output.status.value());
+    return true;
+  };
+  scheduler.do_permanent_rejection(request, kDecodeInvalidRequestStatusCode);
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  const Status status = future.get();
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_NE(status.reason(), FailureReason::PROMPT_TOO_LONG);
+  const PublicHttpError error = public_error_from_status(status);
+  EXPECT_EQ(error.status_code, 400);
+  EXPECT_NE(error.code, "context_length_exceeded");
+  scheduler.wait_responses();
+  EXPECT_EQ(request->sequences()[0]->kv_state().num_blocks(BlockType::KV), 0u);
+  // Prefix caching can retain freed blocks; eviction makes capacity observable.
+  pool->reset_prefix_cache();
+  EXPECT_EQ(pool->num_free_blocks(), free_before);
   EXPECT_FALSE(scheduler.has_channel(request->request_id()));
 }
 
