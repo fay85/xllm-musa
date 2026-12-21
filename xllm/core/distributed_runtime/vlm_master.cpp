@@ -278,17 +278,26 @@ void VLMMaster::initialize_request_handling() {
   // (deepseek_v32/v4/v41) and fall back to Jinja otherwise. DeepSeek-V4.1
   // ships no Jinja chat_template, so the hardcoded Jinja path could not even
   // render a text-only prompt.
-  chat_template_ =
-      ChatTemplate::create(engine_->tokenizer_args(), model_args_.model_type());
   tokenizer_ = engine_->tokenizer()->clone();
   if (util::is_deepseek_v41_family_model_type(model_args_.model_type())) {
     CHECK(validate_deepseek_v41_tokenizer_binding(*tokenizer_,
                                                   model_args_.image_token_id()))
         << "DeepSeek-V4.1 tokenizer does not bind "
         << kDeepseekV41ImagePlaceholder
-        << " to image_token_id=" << model_args_.image_token_id() << " / "
-        << kDeepseekV41ImagePadPlaceholder << " to id+1";
+        << " to image_token_id=" << model_args_.image_token_id()
+        << " with compress-pad " << kDeepseekV41ImagePlaceholder << " / "
+        << kDeepseekV41ImagePadPlaceholder << " or 1017 reading-order "
+        << kDeepseekV41ReadingOrderImagePlaceholder;
   }
+  bool deepseek_v41_compress_pad_layout = true;
+  if (util::is_deepseek_v41_family_model_type(model_args_.model_type()) &&
+      model_args_.image_token_id() >= 0) {
+    deepseek_v41_compress_pad_layout = uses_deepseek_v41_compress_pad_layout(
+        *tokenizer_, model_args_.image_token_id());
+  }
+  chat_template_ = ChatTemplate::create(engine_->tokenizer_args(),
+                                        model_args_.model_type(),
+                                        deepseek_v41_compress_pad_layout);
   processor_ = create_multimodal_processor(model_args_,
                                            tokenizer_,
                                            options_.max_processor_cache_items(),

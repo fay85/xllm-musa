@@ -80,7 +80,8 @@ Dsv4LayerCacheLayout build_dsv4_layer_cache_layout(
            options.head_dim,
            options.dtype);
     if (options.is_v41 || ratio == 4) {
-      const DeepSeekV4CachePolicy policy = get_dsv4_cache_policy(options.dtype);
+      const DeepSeekV4CachePolicy policy =
+          get_dsv4_cache_policy(options.dtype, options.is_v41);
       add_kv(BlockType::KV,
              KVCacheTensorRole::INDEX,
              rows,

@@ -16,6 +16,8 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <string_view>
+#include <vector>
 
 namespace xllm {
 
@@ -50,11 +52,24 @@ inline constexpr char kDeepseekV41ImagePlaceholder[] =
     "<\xEF\xBD\x9C"
     "deepseek_image\xEF\xBD\x9C>";
 
+inline constexpr char kDeepseekV41ReadingOrderImagePlaceholder[] =
+    "<｜image2｜>";
+
 // Generic image marker (`<image>`) many vision harnesses put in the request
 // text. The chat template treats it as an existing placeholder and then must
 // avoid injecting a second native placeholder per `image_url`; the prompt
 // processor expands it into the image's sentinel block.
 inline constexpr char kDeepseekV41ImageAlias[] = "<image>";
+
+inline std::vector<std::string_view> deepseek_v41_image_placeholders(
+    bool use_compress_pad_layout) {
+  if (use_compress_pad_layout) {
+    return {kDeepseekV41ImagePlaceholder, kDeepseekV41ImageAlias};
+  }
+  return {kDeepseekV41ImagePlaceholder,
+          kDeepseekV41ImageAlias,
+          kDeepseekV41ReadingOrderImagePlaceholder};
+}
 
 // Backslash-escaped form of the generic marker. The chat template protects it
 // with kDeepseekV41ImageLiteralSentinel so it is not counted as a placeholder,

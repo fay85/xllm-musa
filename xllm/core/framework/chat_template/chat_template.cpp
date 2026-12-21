@@ -29,7 +29,8 @@ namespace xllm {
 
 std::unique_ptr<ChatTemplate> ChatTemplate::create(
     const TokenizerArgs& tokenizer_args,
-    const std::string& model_type) {
+    const std::string& model_type,
+    bool deepseek_v41_compress_pad_layout) {
   if (::xllm::ModelConfig::get_instance().use_cpp_chat_template()) {
     if (model_type == "deepseek_v32") {
       LOG(INFO) << "Using native C++ chat template for "
@@ -46,7 +47,8 @@ std::unique_ptr<ChatTemplate> ChatTemplate::create(
     } else if (model_type == util::kDeepseekV41ModelType) {
       LOG(INFO) << "Using native C++ chat template for "
                 << "model_type: " << model_type;
-      return std::make_unique<DeepseekV41CppTemplate>(tokenizer_args);
+      return std::make_unique<DeepseekV41CppTemplate>(
+          tokenizer_args, deepseek_v41_compress_pad_layout);
     } else {
       LOG(FATAL)
           << "cpp_chat_template only supports deepseek_v32, deepseek_v4, "

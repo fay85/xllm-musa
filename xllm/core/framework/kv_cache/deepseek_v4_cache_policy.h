@@ -26,8 +26,8 @@ namespace xllm {
 // INT8 plane + FP16 per-token scale: the only encoding on NPU, so the INT8-only
 // fused ``quant_lightning_indexer_v2_va`` op is always usable. All dtype
 // resolution is centralized in ``get_dsv4_cache_policy`` so the allocator, the
-// estimator and the Python write/read paths agree. MLU is the one exception:
-// it keeps the index plane in the model dtype with no per-token scale.
+// estimator and the Python write/read paths agree. MLU and MUSA V4.1 are the
+// exceptions: they keep the index plane in the model dtype with no scale.
 
 // DeepSeek V4.1 compressor state ring length (V4.1-only).
 //
@@ -47,12 +47,20 @@ struct DeepSeekV4CachePolicy {
 };
 
 inline DeepSeekV4CachePolicy get_dsv4_cache_policy(
-    [[maybe_unused]] torch::ScalarType model_dtype) {
+    [[maybe_unused]] torch::ScalarType model_dtype,
+    [[maybe_unused]] bool is_v41 = false) {
   DeepSeekV4CachePolicy policy;
 #if defined(USE_MLU)
   // MLU keeps the index plane in the model dtype with no per-token scale.
   policy.index_dtype = model_dtype;
   policy.has_indexer_cache_scale = false;
+#elif defined(USE_MUSA)
+  // MUSA keeps the V4.1 index plane in the model dtype with no per-token scale,
+  // while V4 keeps the default INT8 + FP16 scale layout.
+  if (is_v41) {
+    policy.index_dtype = model_dtype;
+    policy.has_indexer_cache_scale = false;
+  }
 #endif
   policy.index_dtype_size =
       static_cast<int64_t>(torch::elementSize(policy.index_dtype));

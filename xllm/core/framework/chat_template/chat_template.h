@@ -88,7 +88,8 @@ class ChatTemplate {
 
   static std::unique_ptr<ChatTemplate> create(
       const TokenizerArgs& tokenizer_args,
-      const std::string& model_type);
+      const std::string& model_type,
+      bool deepseek_v41_compress_pad_layout = true);
 };
 
 }  // namespace xllm

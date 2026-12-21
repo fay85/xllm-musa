@@ -20,7 +20,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/framework/tokenizer/tokenizer.h"
@@ -47,6 +49,14 @@ void restore_image_literals(std::string& prompt) {
       prompt, {{kDeepseekV41ImageLiteralSentinel, kDeepseekV41ImageAlias}});
 }
 
+int64_t reading_order_token_count(int64_t n_vit_h,
+                                  int64_t n_vit_w,
+                                  int64_t downsample_ratio) {
+  const int64_t n_llm_h = util::ceil_div(n_vit_h, downsample_ratio);
+  const int64_t n_llm_w = util::ceil_div(n_vit_w, downsample_ratio);
+  return 2 + n_llm_h * (n_llm_w + 1);
+}
+
 }  // namespace
 
 // `process` locates both placeholders with `std::string::find`. An empty needle
@@ -57,28 +67,115 @@ void restore_image_literals(std::string& prompt) {
 // rather than relying on the find loop to detect it at request time.
 static_assert(sizeof(kDeepseekV41ImagePlaceholder) > 1,
               "DeepSeek-V4.1 image placeholder must be non-empty");
+static_assert(
+    sizeof(kDeepseekV41ReadingOrderImagePlaceholder) > 1,
+    "DeepSeek-V4.1 reading-order image placeholder must be non-empty");
 static_assert(sizeof(kDeepseekV41ImageAlias) > 1,
               "DeepSeek-V4.1 image alias must be non-empty");
 static_assert(sizeof(kDeepseekV41ImageLiteralSentinel) > 1,
               "DeepSeek-V4.1 image literal sentinel must be non-empty");
+
+std::string resolve_deepseek_v41_image_token(const Tokenizer& tokenizer,
+                                             int32_t image_token_id) {
+  if (image_token_id < 0) {
+    return "";
+  }
+  const std::string by_id = tokenizer.id_to_token(image_token_id);
+  if (!by_id.empty()) {
+    const std::optional<int32_t> roundtrip = tokenizer.token_to_id(by_id);
+    if (roundtrip.has_value() && *roundtrip == image_token_id) {
+      return by_id;
+    }
+  }
+  const std::string decoded = tokenizer.decode_token(image_token_id);
+  if (!decoded.empty()) {
+    const std::optional<int32_t> roundtrip = tokenizer.token_to_id(decoded);
+    if (roundtrip.has_value() && *roundtrip == image_token_id) {
+      return decoded;
+    }
+  }
+  const std::optional<int32_t> legacy_id =
+      tokenizer.token_to_id(kDeepseekV41ImagePlaceholder);
+  if (legacy_id.has_value() && *legacy_id == image_token_id) {
+    return kDeepseekV41ImagePlaceholder;
+  }
+  const std::optional<int32_t> reading_order_id =
+      tokenizer.token_to_id(kDeepseekV41ReadingOrderImagePlaceholder);
+  if (reading_order_id.has_value() && *reading_order_id == image_token_id) {
+    return kDeepseekV41ReadingOrderImagePlaceholder;
+  }
+  return "";
+}
+
+bool uses_deepseek_v41_compress_pad_layout(const Tokenizer& tokenizer,
+                                           int32_t image_token_id) {
+  if (image_token_id < 0) {
+    return false;
+  }
+  const std::optional<int32_t> pad_id =
+      tokenizer.token_to_id(kDeepseekV41ImagePadPlaceholder);
+  return pad_id.has_value() && *pad_id == image_token_id + 1;
+}
+
+bool uses_deepseek_v41_reading_order_layout(const Tokenizer& tokenizer,
+                                            int32_t image_token_id) {
+#if defined(USE_MUSA)
+  if (image_token_id < 0 ||
+      uses_deepseek_v41_compress_pad_layout(tokenizer, image_token_id)) {
+    return false;
+  }
+  const std::optional<int32_t> reading_order_id =
+      tokenizer.token_to_id(kDeepseekV41ReadingOrderImagePlaceholder);
+  return reading_order_id.has_value() && *reading_order_id == image_token_id &&
+         resolve_deepseek_v41_image_token(tokenizer, image_token_id) ==
+             kDeepseekV41ReadingOrderImagePlaceholder;
+#else
+  (void)tokenizer;
+  (void)image_token_id;
+  return false;
+#endif
+}
 
 bool validate_deepseek_v41_tokenizer_binding(const Tokenizer& tokenizer,
                                              int32_t image_token_id) {
   if (image_token_id < 0) {
     return true;
   }
-  const auto native_id = tokenizer.token_to_id(kDeepseekV41ImagePlaceholder);
-  const auto pad_id = tokenizer.token_to_id(kDeepseekV41ImagePadPlaceholder);
-  return native_id.has_value() && pad_id.has_value() &&
-         *native_id == image_token_id && *pad_id == image_token_id + 1;
+  const std::optional<int32_t> native_id =
+      tokenizer.token_to_id(kDeepseekV41ImagePlaceholder);
+  if (native_id.has_value() && *native_id == image_token_id &&
+      uses_deepseek_v41_compress_pad_layout(tokenizer, image_token_id)) {
+    return true;
+  }
+#if defined(USE_MUSA)
+  return uses_deepseek_v41_reading_order_layout(tokenizer, image_token_id);
+#else
+  return false;
+#endif
 }
 
-DeepseekV41PromptProcessor::DeepseekV41PromptProcessor(const ModelArgs& args) {
+DeepseekV41PromptProcessor::DeepseekV41PromptProcessor(const ModelArgs& args)
+    : DeepseekV41PromptProcessor(args, /*tokenizer=*/nullptr) {}
+
+DeepseekV41PromptProcessor::DeepseekV41PromptProcessor(
+    const ModelArgs& args,
+    [[maybe_unused]] const Tokenizer* tokenizer) {
   image_token_id_ = args.image_token_id();
   image_pad_id_ = image_token_id_ >= 0 ? image_token_id_ + 1 : -1;
   if (args.mm_downsample_ratio() > 0) {
     downsample_ratio_ = args.mm_downsample_ratio();
   }
+#if defined(USE_MUSA)
+  if (tokenizer != nullptr &&
+      uses_deepseek_v41_reading_order_layout(*tokenizer, image_token_id_)) {
+    emit_image_token_ = kDeepseekV41ReadingOrderImagePlaceholder;
+    use_compress_pad_layout_ = false;
+    image_pad_id_ = -1;
+    LOG(INFO) << "DeepseekV41PromptProcessor: image_token_id="
+              << image_token_id_ << ", emit_token='" << emit_image_token_
+              << "', layout=reading_order";
+  }
+#endif
 }
 
 std::vector<char> DeepseekV41PromptProcessor::image_block_roles(
@@ -139,6 +236,10 @@ int32_t DeepseekV41PromptProcessor::block_sentinel_count(
   const int64_t* g = grid.data_ptr<int64_t>();
   const int64_t n_vit_h = g[grid.numel() - 2];
   const int64_t n_vit_w = g[grid.numel() - 1];
+  if (!use_compress_pad_layout_) {
+    return static_cast<int32_t>(
+        reading_order_token_count(n_vit_h, n_vit_w, downsample_ratio_));
+  }
   int32_t cnt = 0;
   for (char role : image_block_roles(n_vit_h, n_vit_w)) {
     if (role != static_cast<char>(ImageBlockRole::PAD)) {
@@ -171,36 +272,55 @@ bool DeepseekV41PromptProcessor::process(std::string& prompt,
   }
 
   const int64_t num_images = grid.size(0);
+  const std::vector<std::string_view> placeholders =
+      deepseek_v41_image_placeholders(use_compress_pad_layout_);
+  auto find_next_placeholder = [&](size_t from, size_t& matched_len) -> size_t {
+    size_t best_pos = std::string::npos;
+    matched_len = 0;
+    for (const std::string_view placeholder : placeholders) {
+      const size_t candidate = prompt.find(placeholder, from);
+      if (candidate < best_pos) {
+        best_pos = candidate;
+        matched_len = placeholder.size();
+      }
+    }
+    return best_pos;
+  };
   std::string data;
   data.reserve(prompt.size() * 2);
   int64_t image_index = 0;
   size_t begin = 0;
   while (image_index < num_images) {
-    size_t img_pos = prompt.find(image_token_, begin);
-    size_t alias_pos = prompt.find(image_alias_, begin);
-    size_t pos = std::min(img_pos, alias_pos);
+    size_t matched_len = 0;
+    const size_t pos = find_next_placeholder(begin, matched_len);
     if (pos == std::string::npos) {
       break;
     }
-    const size_t matched_len =
-        (pos == img_pos) ? image_token_.size() : image_alias_.size();
     data.append(prompt, begin, pos - begin);
     // Read the trailing two columns (n_vit_h, n_vit_w) so the layout stays
     // consistent with block_sentinel_count and the Python `encode` side even
     // if the grid later grows a leading THW column.
     const int64_t n_vit_h = grid[image_index][grid_cols - 2].item<int64_t>();
     const int64_t n_vit_w = grid[image_index][grid_cols - 1].item<int64_t>();
-    for (char role : image_block_roles(n_vit_h, n_vit_w)) {
-      data.append(role == static_cast<char>(ImageBlockRole::PAD)
-                      ? image_pad_token_
-                      : image_token_);
+    if (use_compress_pad_layout_) {
+      for (char role : image_block_roles(n_vit_h, n_vit_w)) {
+        data.append(role == static_cast<char>(ImageBlockRole::PAD)
+                        ? image_pad_token_
+                        : emit_image_token_);
+      }
+    } else {
+      const int64_t n_tokens =
+          reading_order_token_count(n_vit_h, n_vit_w, downsample_ratio_);
+      for (int64_t token_idx = 0; token_idx < n_tokens; ++token_idx) {
+        data.append(emit_image_token_);
+      }
     }
     ++image_index;
     begin = pos + matched_len;
   }
   if (begin < prompt.size()) {
-    size_t leftover = std::min(prompt.find(image_token_, begin),
-                               prompt.find(image_alias_, begin));
+    size_t dummy_len = 0;
+    const size_t leftover = find_next_placeholder(begin, dummy_len);
     if (leftover == std::string::npos) {
       data.append(prompt, begin, std::string::npos);
     } else {
@@ -212,15 +332,16 @@ bool DeepseekV41PromptProcessor::process(std::string& prompt,
       std::string tail = prompt.substr(begin);
       size_t stripped_native = 0;
       size_t stripped_alias = 0;
-      for (size_t pos = 0;
-           (pos = tail.find(image_token_, pos)) != std::string::npos;) {
-        tail.erase(pos, image_token_.size());
-        ++stripped_native;
-      }
-      for (size_t pos = 0;
-           (pos = tail.find(image_alias_, pos)) != std::string::npos;) {
-        tail.erase(pos, image_alias_.size());
-        ++stripped_alias;
+      for (const std::string_view placeholder : placeholders) {
+        for (size_t pos = 0;
+             (pos = tail.find(placeholder, pos)) != std::string::npos;) {
+          tail.erase(pos, placeholder.size());
+          if (placeholder == kDeepseekV41ImageAlias) {
+            ++stripped_alias;
+          } else {
+            ++stripped_native;
+          }
+        }
       }
       LOG(WARNING) << "DeepSeek-V4.1 prompt carries more image placeholders "
                       "than the "
@@ -240,9 +361,10 @@ bool DeepseekV41PromptProcessor::process(std::string& prompt,
   if (image_index != num_images) {
     LOG(ERROR) << "DeepSeek-V4.1 prompt carries " << num_images
                << " image(s) but only " << image_index
-               << " image placeholder(s); each image needs one '<image>' or "
-                  "'<｜deepseek_image｜>' placeholder. Rejecting the request "
-                  "instead of silently dropping images.";
+               << " image placeholder(s); each image needs one '"
+               << image_alias_ << "' or '" << emit_image_token_
+               << "' placeholder. Rejecting the request instead of silently "
+                  "dropping images.";
     return false;
   }
   prompt = std::move(data);
@@ -253,7 +375,7 @@ bool DeepseekV41PromptProcessor::process(std::string& prompt,
 bool DeepseekV41PromptProcessor::adjust_token_layout(
     std::vector<int32_t>& token_ids,
     const MMData& mm_data) {
-  if (image_token_id_ < 0) {
+  if (image_token_id_ < 0 || !use_compress_pad_layout_) {
     return true;
   }
   const int32_t image_id = image_token_id_;
@@ -280,7 +402,7 @@ bool DeepseekV41PromptProcessor::adjust_token_layout(
                         "no usable image_grid_thw; adjacent image blocks may "
                         "collapse onto one run during layout adjustment.";
       }
-      expected.push_back(cnt);
+      expected.emplace_back(cnt);
     }
   }
 
@@ -439,6 +561,12 @@ bool DeepseekV41PromptProcessor::find_mm_spans(
         ++i;
       }
     }
+    if (expected > 0 && sentinel_count != expected) {
+      LOG(ERROR) << "DeepSeek-V4.1 image block #" << global_mm_index
+                 << " expected " << expected << " image sentinel(s), got "
+                 << sentinel_count;
+      return false;
+    }
     const int32_t length = static_cast<int32_t>(i - start);
     item.mutable_state().mutable_token_pos() = {static_cast<int32_t>(start),
                                                 length};
@@ -464,6 +592,15 @@ bool DeepseekV41PromptProcessor::find_mm_spans(
                << " image item(s); refusing to continue with unassigned image "
                   "embeddings.";
     return false;
+  }
+  if (num_image_items > 0 && image_token_id_ >= 0) {
+    for (size_t trailing = i; trailing < n; ++trailing) {
+      if (token_ids[trailing] == image_token_id_) {
+        LOG(ERROR) << "DeepSeek-V4.1 found trailing image token at index "
+                   << trailing << " for image_token_id=" << image_token_id_;
+        return false;
+      }
+    }
   }
   return true;
 }

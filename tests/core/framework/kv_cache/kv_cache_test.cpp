@@ -284,10 +284,10 @@ class HostKVCacheConfigTest : public ::testing::Test {
 };
 
 TEST(KVCacheTest, DeepSeekV4CacheGeometryUsesFixedSpans) {
-#if defined(USE_MLU)
-  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
-#else
+#if defined(USE_NPU)
   constexpr int64_t kKvBlockSize = kDsv4NpuBlockSize;
+#else
+  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
 #endif
   EXPECT_EQ(dsv4_kv_block_size(/*npu_dsv4=*/false), kDsv4FixedBlockSize);
   EXPECT_EQ(dsv4_kv_block_size(/*npu_dsv4=*/true), kDsv4NpuBlockSize);
@@ -308,10 +308,10 @@ TEST(KVCacheTest, DeepSeekV4FourDimCachesUseDeviceLayout) {
   constexpr int64_t kConfiguredBlockSize = 256;
   constexpr int64_t kHeadDim = 16;
   constexpr int64_t kIndexHeadDim = 8;
-#if defined(USE_MLU)
-  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
-#else
+#if defined(USE_NPU)
   constexpr int64_t kKvBlockSize = kDsv4NpuBlockSize;
+#else
+  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
 #endif
   const int64_t c4_physical_dim =
       dsv4_physical_dim(kKvBlockSize, kDsv4C4CompressRatio);
@@ -520,18 +520,19 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
       caches[2].get_compress_score_state()[2].eq(11.0F).all().item<bool>());
 #endif
   // The V4.1 index plane follows the platform policy: int8 + fp16 per-token
-  // scale on NPU, model dtype with no scale on MLU. The key plane stays in the
-  // model dtype on every platform.
-  EXPECT_EQ(caches[2].get_index_cache().dtype(),
-            get_dsv4_cache_policy(options.dtype()).index_dtype);
+  // scale on NPU, model dtype with no scale on MLU and MUSA. The key plane
+  // stays in the model dtype on every platform.
+  const DeepSeekV4CachePolicy policy =
+      get_dsv4_cache_policy(options.dtype(), /*is_v41=*/true);
+  EXPECT_EQ(caches[2].get_index_cache().dtype(), policy.index_dtype);
   EXPECT_EQ(caches[2].get_k_cache().dtype(), torch::kBFloat16);
   const std::optional<torch::Tensor> c2_indexer_scale =
       caches[2].get_indexer_cache_scale();
+  EXPECT_EQ(c2_indexer_scale.has_value(), policy.has_indexer_cache_scale);
   if (c2_indexer_scale.has_value()) {
     EXPECT_EQ(shape_vec(c2_indexer_scale.value()),
               (std::vector<int64_t>{kC2Count, kBlockSize / 2, 1}));
-    EXPECT_EQ(c2_indexer_scale->dtype(),
-              get_dsv4_cache_policy(options.dtype()).scale_dtype);
+    EXPECT_EQ(c2_indexer_scale->dtype(), policy.scale_dtype);
   }
 
   // Ratio-1 kv-source layer (4): TOKEN(1) tensors, no states.
@@ -543,15 +544,14 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
             dsv4_block_shape(kSwaCount, kBlockSize, 1, kHeadDim));
   EXPECT_FALSE(caches[4].get_compress_kv_state().defined());
   EXPECT_FALSE(caches[4].get_compress_score_state().defined());
-  EXPECT_EQ(caches[4].get_index_cache().dtype(),
-            get_dsv4_cache_policy(options.dtype()).index_dtype);
+  EXPECT_EQ(caches[4].get_index_cache().dtype(), policy.index_dtype);
   const std::optional<torch::Tensor> c1_indexer_scale =
       caches[4].get_indexer_cache_scale();
+  EXPECT_EQ(c1_indexer_scale.has_value(), policy.has_indexer_cache_scale);
   if (c1_indexer_scale.has_value()) {
     EXPECT_EQ(shape_vec(c1_indexer_scale.value()),
               (std::vector<int64_t>{kC1Count, kBlockSize, 1}));
-    EXPECT_EQ(c1_indexer_scale->dtype(),
-              get_dsv4_cache_policy(options.dtype()).scale_dtype);
+    EXPECT_EQ(c1_indexer_scale->dtype(), policy.scale_dtype);
   }
 
   ExpectTensorGroup(caches[2], KVCacheTensorRole::SWA, BlockType::SWA);

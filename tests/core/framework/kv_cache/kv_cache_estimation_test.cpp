@@ -990,10 +990,10 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV4Pools) {
   KVCacheCapacity capacity = estimate_kv_cache_capacity(model_args, options);
 
   EXPECT_EQ(capacity.swa_count(), 35);
-#if defined(USE_MLU)
-  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
-#else
+#if defined(USE_NPU)
   constexpr int64_t kKvBlockSize = kDsv4NpuBlockSize;
+#else
+  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
 #endif
   EXPECT_EQ(capacity.block_size(), kKvBlockSize);
   constexpr int64_t kSwaBytesPerBlock =
@@ -1003,10 +1003,14 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV4Pools) {
   constexpr int64_t kIndexBytes = 4;
   constexpr int64_t kScaleBytes = 0;
   constexpr int64_t kExpectedUnits = 352;
-#else
+#elif defined(USE_NPU)
   constexpr int64_t kIndexBytes = 1;
   constexpr int64_t kScaleBytes = 2;
   constexpr int64_t kExpectedUnits = 28;
+#else
+  constexpr int64_t kIndexBytes = 1;
+  constexpr int64_t kScaleBytes = 2;
+  constexpr int64_t kExpectedUnits = 454;
 #endif
   const int64_t token_unit_bytes =
       dsv4_physical_dim(kKvBlockSize, kDsv4C4CompressRatio) *
@@ -1457,10 +1461,10 @@ TEST(KVCacheEstimationTest,
       get_dsv4_cache_policy(target_options.dtype);
   const int64_t scale_bytes =
       cache_policy.has_indexer_cache_scale ? cache_policy.scale_dtype_size : 0;
-#if defined(USE_MLU)
-  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
-#else
+#if defined(USE_NPU)
   constexpr int64_t kKvBlockSize = kDsv4NpuBlockSize;
+#else
+  constexpr int64_t kKvBlockSize = kDsv4FixedBlockSize;
 #endif
   const int64_t c4_physical_dim =
       dsv4_physical_dim(kKvBlockSize, kDsv4C4CompressRatio);
@@ -1555,14 +1559,15 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV41Pools) {
   options.kv_cache_dtype = "auto";
 
   const DeepSeekV4CachePolicy cache_policy =
-      get_dsv4_cache_policy(options.dtype);
+      get_dsv4_cache_policy(options.dtype, /*is_v41=*/true);
   const int64_t index_scale_bytes =
       cache_policy.has_indexer_cache_scale ? cache_policy.scale_dtype_size : 0;
   const int64_t token_unit_bytes =
       (64 + 128) *
       (16 * 4 + 8 * cache_policy.index_dtype_size + index_scale_bytes);
-#if defined(USE_MLU)
+#if defined(USE_MLU) || defined(USE_MUSA)
   EXPECT_FALSE(cache_policy.has_indexer_cache_scale);
+  EXPECT_EQ(cache_policy.index_dtype, options.dtype);
   EXPECT_EQ(token_unit_bytes, 18432);
 #else
   EXPECT_TRUE(cache_policy.has_indexer_cache_scale);
@@ -1650,7 +1655,8 @@ TEST(KVCacheEstimationTest, DeepSeekV41CountsOnlyKvSourceLayersForTokenGroups) {
 
   // Only layer 2 owns history and compressor state. Reuse layers still own
   // windows, but neither a ratio-1 nor a second ratio-2 history allocation.
-  const DeepSeekV4CachePolicy policy = get_dsv4_cache_policy(options.dtype);
+  const DeepSeekV4CachePolicy policy =
+      get_dsv4_cache_policy(options.dtype, /*is_v41=*/true);
   const int64_t scale_bytes =
       policy.has_indexer_cache_scale ? policy.scale_dtype_size : 0;
   const int64_t history_block_bytes =

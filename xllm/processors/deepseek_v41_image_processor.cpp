@@ -18,30 +18,154 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/util/threadpool.h"
 #include "core/util/utils.h"
+#include "processors/deepseek_v41_prompt_processor.h"
 #include "processors/transforms.h"
 
 namespace xllm {
 
 namespace {
 
-// An image block never shrinks below a 1x1 ViT grid, which is 6 LLM tokens.
-constexpr int64_t kMinImageTokens = 6;
+// An image block never shrinks below a 1x1 ViT grid: 4 tokens in reading order
+// (`[START, IMG, NEWLINE, END]`), or 6 tokens in compress-pad layout.
+constexpr int64_t kMinImageTokensReadingOrder = 4;
+constexpr int64_t kMinImageTokensCompressPad = 6;
 // Splice-time pads reserved by the prompt processor before the image block.
 constexpr int64_t kPadSlots = kDeepseekV41CompressPadTo - 1;
+constexpr size_t kMaxImageProcessThreads = 8;
 
-// vllm mm_preprocess.py:grid_tokens (LLM grid + block length).
+const std::array<torch::BFloat16, 256>& u8_norm_lut() {
+  static const std::array<torch::BFloat16, 256> kNormLut = []() {
+    std::array<torch::BFloat16, 256> lut{};
+    torch::Tensor vals = torch::arange(/*end=*/256, torch::kFloat32);
+    vals = ((vals / 255.0) - 0.5) / 0.5;
+    vals = vals.to(torch::kBFloat16).contiguous();
+    const torch::BFloat16* ptr = vals.data_ptr<torch::BFloat16>();
+    for (int32_t i = 0; i < 256; ++i) {
+      lut[static_cast<size_t>(i)] = ptr[i];
+    }
+    return lut;
+  }();
+  return kNormLut;
+}
+
+void copy_u8_patch_channel_to_bf16(const uint8_t* src_c,
+                                   torch::BFloat16* dst_c,
+                                   int64_t fit_h,
+                                   int64_t fit_w,
+                                   int64_t y0,
+                                   int64_t x0,
+                                   int64_t top,
+                                   int64_t left,
+                                   int64_t patch_size,
+                                   const std::array<torch::BFloat16, 256>& lut,
+                                   torch::BFloat16 pad_val) {
+  const int64_t dy_begin = std::clamp<int64_t>(top - y0, 0, patch_size);
+  const int64_t dy_end =
+      std::clamp<int64_t>(top + fit_h - y0, dy_begin, patch_size);
+  const int64_t dx_begin = std::clamp<int64_t>(left - x0, 0, patch_size);
+  const int64_t dx_end =
+      std::clamp<int64_t>(left + fit_w - x0, dx_begin, patch_size);
+
+  for (int64_t dy = 0; dy < dy_begin; ++dy) {
+    std::fill_n(dst_c + dy * patch_size, patch_size, pad_val);
+  }
+  for (int64_t dy = dy_begin; dy < dy_end; ++dy) {
+    const int64_t sy = y0 + dy - top;
+    const uint8_t* src_row = src_c + sy * fit_w;
+    torch::BFloat16* dst_row = dst_c + dy * patch_size;
+    std::fill_n(dst_row, dx_begin, pad_val);
+    for (int64_t dx = dx_begin; dx < dx_end; ++dx) {
+      dst_row[dx] = lut[src_row[x0 + dx - left]];
+    }
+    std::fill_n(dst_row + dx_end, patch_size - dx_end, pad_val);
+  }
+  for (int64_t dy = dy_end; dy < patch_size; ++dy) {
+    std::fill_n(dst_c + dy * patch_size, patch_size, pad_val);
+  }
+}
+
+torch::Tensor normalize_u8_patches_to_bf16(const torch::Tensor& resized,
+                                           int64_t channels,
+                                           int64_t n_vit_h,
+                                           int64_t n_vit_w,
+                                           int64_t patch_size,
+                                           int64_t fit_h,
+                                           int64_t fit_w,
+                                           int64_t top,
+                                           int64_t left) {
+  CHECK_EQ(resized.dim(), 3);
+  CHECK_EQ(resized.size(0), channels);
+  CHECK_EQ(resized.size(1), fit_h);
+  CHECK_EQ(resized.size(2), fit_w);
+  CHECK_EQ(resized.scalar_type(), torch::kUInt8);
+  CHECK(resized.device().is_cpu());
+  const std::array<torch::BFloat16, 256>& lut = u8_norm_lut();
+  const torch::Tensor resized_contig = resized.contiguous();
+  const uint8_t* src = resized_contig.data_ptr<uint8_t>();
+  torch::Tensor pixel_values = torch::empty(
+      {n_vit_h * n_vit_w, channels, patch_size, patch_size},
+      torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCPU));
+  torch::BFloat16* dst = pixel_values.data_ptr<torch::BFloat16>();
+  const torch::BFloat16 pad_val = lut[127];
+  const int64_t c_stride_dst = patch_size * patch_size;
+  const int64_t patch_elems = channels * c_stride_dst;
+  const int64_t src_hw = fit_h * fit_w;
+  for (int64_t py = 0; py < n_vit_h; ++py) {
+    const int64_t y0 = py * patch_size;
+    for (int64_t px = 0; px < n_vit_w; ++px) {
+      const int64_t x0 = px * patch_size;
+      torch::BFloat16* patch_dst = dst + (py * n_vit_w + px) * patch_elems;
+      for (int64_t c = 0; c < channels; ++c) {
+        copy_u8_patch_channel_to_bf16(src + c * src_hw,
+                                      patch_dst + c * c_stride_dst,
+                                      fit_h,
+                                      fit_w,
+                                      y0,
+                                      x0,
+                                      top,
+                                      left,
+                                      patch_size,
+                                      lut,
+                                      pad_val);
+      }
+    }
+  }
+  return pixel_values;
+}
+
+MPMCThreadPool& image_process_pool() {
+  static const size_t num_threads =
+      std::min<size_t>(std::max<size_t>(std::thread::hardware_concurrency(), 1),
+                       kMaxImageProcessThreads);
+  static MPMCThreadPool pool(num_threads,
+                             /*cpu_binding=*/false,
+                             /*fn=*/nullptr,
+                             /*ln=*/0,
+                             /*pool_name=*/"DeepseekV41ImageProcessor");
+  return pool;
+}
+
+// Reference inference/image_processor.py:num_image_tokens (reading order) or
+// vllm mm_preprocess.py:grid_tokens (compress-pad layout).
 int64_t grid_tokens(int64_t n_vit_h,
                     int64_t n_vit_w,
-                    int64_t downsample_ratio) {
+                    int64_t downsample_ratio,
+                    bool use_compress_pad_layout) {
   const int64_t n_llm_h = util::ceil_div(n_vit_h, downsample_ratio);
   const int64_t n_llm_w = util::ceil_div(n_vit_w, downsample_ratio);
   int64_t num_tokens = n_llm_h * (n_llm_w + 1) + 2;
+  if (!use_compress_pad_layout) {
+    return num_tokens;
+  }
   if (n_llm_h % 2 == 1) {
     num_tokens += n_llm_w + 1;
   }
@@ -49,46 +173,49 @@ int64_t grid_tokens(int64_t n_vit_h,
   return num_tokens;
 }
 
-// vllm mm_preprocess.py:solve_resize_ratio.
+// Mirrors inference/image_processor.py:solve_resize_ratio (reading order) or
+// vllm mm_preprocess.py:solve_resize_ratio (compress-pad layout).
 void solve_resize_ratio(double height,
                         double width,
                         int64_t patch_size,
                         int64_t downsample_ratio,
                         int64_t max_n_token,
+                        bool use_compress_pad_layout,
                         int64_t& best_height,
                         int64_t& best_width,
                         int64_t& num_tokens) {
   CHECK_GT(height, 0.0);
   CHECK_GT(width, 0.0);
-  double ratio = height / width;
-  // A shrunken token budget can make the radicand negative (`max_n_token <= 2`
-  // against a near-square image); std::sqrt would yield NaN and the floor/cast
-  // below would turn it into garbage canvas sizes. Clamp the radicand so the
-  // budget degrades to the smallest valid canvas instead.
+  const double ratio = height / width;
+  const int64_t cell = patch_size * downsample_ratio;
   const double radicand = (max_n_token - 2) / ratio + 0.25;
-  double max_w_float = radicand > 0.0 ? std::sqrt(radicand) - 0.5 : 0.0;
-  double max_h_float = max_w_float * ratio;
+  const double max_w_float = radicand > 0.0 ? std::sqrt(radicand) - 0.5 : 0.0;
+  const double max_h_float = max_w_float * ratio;
+  const double min_h_float = use_compress_pad_layout ? 2.0 : 1.0;
   if (max_w_float < 1.0) {
-    int64_t max_w = 1;
-    int64_t max_h = (max_n_token - 2) / (max_w + 1);
-    if (max_h % 2 == 1) {
+    int64_t max_h = (max_n_token - 2) / 2;
+    if (use_compress_pad_layout && max_h % 2 == 1) {
       max_h -= 1;
+    } else if (!use_compress_pad_layout) {
+      max_h = std::max<int64_t>(1, max_h);
     }
-    best_width = max_w * patch_size * downsample_ratio;
-    best_height = max_h * patch_size * downsample_ratio;
-  } else if (max_h_float < 2.0) {
-    int64_t max_h = 2;
+    best_width = cell;
+    best_height = max_h * cell;
+  } else if (max_h_float < min_h_float) {
+    const int64_t max_h = use_compress_pad_layout ? 2 : 1;
     int64_t max_w = ((max_n_token - 2) / max_h) - 1;
-    best_width = max_w * patch_size * downsample_ratio;
-    best_height = max_h * patch_size * downsample_ratio;
+    if (!use_compress_pad_layout) {
+      max_w = std::max<int64_t>(1, max_w);
+    }
+    best_width = max_w * cell;
+    best_height = max_h * cell;
   } else {
-    int64_t max_w = static_cast<int64_t>(std::floor(max_w_float));
+    const int64_t max_w = static_cast<int64_t>(std::floor(max_w_float));
     int64_t max_h = static_cast<int64_t>(std::floor(max_h_float));
-    if (max_h % 2 == 1) {
+    if (use_compress_pad_layout && max_h % 2 == 1) {
       max_h -= 1;
     }
-    double beta = std::min(max_w * patch_size * downsample_ratio / width,
-                           max_h * patch_size * downsample_ratio / height);
+    const double beta = std::min(max_w * cell / width, max_h * cell / height);
     best_width = static_cast<int64_t>(std::floor(width * beta / patch_size)) *
                  patch_size;
     best_height = static_cast<int64_t>(std::floor(height * beta / patch_size)) *
@@ -98,13 +225,20 @@ void solve_resize_ratio(double height,
   // downstream pad/resize always sees positive dimensions.
   best_width = std::max<int64_t>(best_width, patch_size);
   best_height = std::max<int64_t>(best_height, patch_size);
-  num_tokens = grid_tokens(
-      best_height / patch_size, best_width / patch_size, downsample_ratio);
+  num_tokens = grid_tokens(best_height / patch_size,
+                           best_width / patch_size,
+                           downsample_ratio,
+                           use_compress_pad_layout);
 }
 
 }  // namespace
 
-DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(const ModelArgs& args) {
+DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(const ModelArgs& args)
+    : DeepseekV41ImageProcessor(args, /*tokenizer=*/nullptr) {}
+
+DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(
+    const ModelArgs& args,
+    [[maybe_unused]] const Tokenizer* tokenizer) {
   if (args.mm_image_patch_size() > 0) {
     patch_size_ = args.mm_image_patch_size();
   } else if (args.mm_patch_size() > 0) {
@@ -116,15 +250,19 @@ DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(const ModelArgs& args) {
   if (args.mm_num_channels() > 0) {
     channels_ = args.mm_num_channels();
   }
+#if defined(USE_MUSA)
+  if (tokenizer != nullptr && uses_deepseek_v41_reading_order_layout(
+                                  *tokenizer, args.image_token_id())) {
+    use_compress_pad_layout_ = false;
+  }
+#endif
   max_n_token_ = args.mm_image_max_tokens();
-  // The smallest possible image block is 6 LLM tokens, and the prompt
-  // processor may splice in up to kPadSlots pads before it. A smaller budget
-  // cannot be satisfied by any grid, so reject it at construction instead of
-  // letting the clamp emit an over-budget block.
-  constexpr int64_t kMinMaxTokens = kMinImageTokens + kPadSlots;
-  CHECK(max_n_token_ == 0 || max_n_token_ >= kMinMaxTokens)
-      << "max_image_tokens must be 0 (disabled) or at least " << kMinMaxTokens
-      << " (minimum image block plus pads), got " << max_n_token_;
+  const int64_t min_max_tokens = use_compress_pad_layout_
+                                     ? (kMinImageTokensCompressPad + kPadSlots)
+                                     : kMinImageTokensReadingOrder;
+  CHECK(max_n_token_ == 0 || max_n_token_ >= min_max_tokens)
+      << "max_image_tokens must be 0 (disabled) or at least " << min_max_tokens
+      << ", got " << max_n_token_;
   min_pixels_ = args.mm_image_min_pixels();
 }
 
@@ -133,10 +271,9 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
                                               torch::Tensor& grid) const {
   const int64_t p = patch_size_;
   const int64_t r = downsample_ratio_;
-  const auto& img = image;  // [C, H, W], 8-bit in [0, 255]
   const int64_t channels = channels_;
-  const int64_t src_h = img.size(1);
-  const int64_t src_w = img.size(2);
+  const int64_t src_h = image.size(1);
+  const int64_t src_w = image.size(2);
   double width = static_cast<double>(src_w);
   double height = static_cast<double>(src_h);
 
@@ -151,19 +288,22 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
   int64_t best_width = static_cast<int64_t>(std::ceil(width / p)) * p;
   int64_t best_height = static_cast<int64_t>(std::ceil(height / p)) * p;
 
-  // safe_resize: shrink until the block plus its reserved pads fits. Budgets
-  // below kMinImageTokens cannot produce a smaller block, so the constructor
-  // rejects them; the loop stops at the minimum to avoid pointless shrink calls
-  // and the final check keeps the invariant explicit.
-  const int64_t token_limit = max_n_token_ > 0 ? max_n_token_ - kPadSlots : 0;
+  // safe_resize: shrink until the block fits within token_limit.
+  const int64_t pad_reserve = use_compress_pad_layout_ ? kPadSlots : 0;
+  const int64_t min_block_tokens = use_compress_pad_layout_
+                                       ? kMinImageTokensCompressPad
+                                       : kMinImageTokensReadingOrder;
+  const int64_t token_limit = max_n_token_ > 0 ? max_n_token_ - pad_reserve : 0;
   int64_t budget = token_limit;
-  int64_t num_tokens = grid_tokens(best_height / p, best_width / p, r);
-  while (budget >= kMinImageTokens && num_tokens > budget) {
+  int64_t num_tokens =
+      grid_tokens(best_height / p, best_width / p, r, use_compress_pad_layout_);
+  while (budget >= min_block_tokens && num_tokens > budget) {
     solve_resize_ratio(static_cast<double>(src_h),
                        static_cast<double>(src_w),
                        p,
                        r,
                        budget,
+                       use_compress_pad_layout_,
                        best_height,
                        best_width,
                        num_tokens);
@@ -178,37 +318,19 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
   const int64_t n_vit_w = best_width / p;
 
   // Resize preserving aspect, then grey-pad to (best_height, best_width).
-  double scale = std::min(best_width / width, best_height / height);
-  int64_t fit_w =
+  const double scale = std::min(best_width / width, best_height / height);
+  const int64_t fit_w =
       std::max<int64_t>(1, static_cast<int64_t>(std::llround(width * scale)));
-  int64_t fit_h =
+  const int64_t fit_h =
       std::max<int64_t>(1, static_cast<int64_t>(std::llround(height * scale)));
   // The image already carries 8-bit data in [0, 255]; resize_pil_bicubic
   // mirrors Pillow's 8bpc resampler and passes a uint8 input through without
   // quantization, so there is no float round-trip here.
-  auto resized = transforms::resize_pil_bicubic(img, fit_h, fit_w);
-  // Grey-pad canvas, explicitly 8-bit in [0, 255] like `resized` (which
-  // resize_pil_bicubic always returns as uint8); pinning the dtype keeps the
-  // uint8 block from being implicitly promoted if a caller ever passes a
-  // non-uint8 `img`.
-  auto canvas = torch::full(
-      {channels, best_height, best_width},
-      127.0,
-      torch::TensorOptions().dtype(torch::kUInt8).device(img.device()));
+  torch::Tensor resized = transforms::resize_pil_bicubic(image, fit_h, fit_w);
   const int64_t top = (best_height - fit_h) / 2;
   const int64_t left = (best_width - fit_w) / 2;
-  canvas.index_put_({torch::indexing::Slice(),
-                     torch::indexing::Slice(top, top + fit_h),
-                     torch::indexing::Slice(left, left + fit_w)},
-                    resized);
-
-  auto x = canvas / 255.0;
-  x = (x - 0.5) / 0.5;
-  x = x.to(torch::kBFloat16);
-  pixel_values = x.reshape({channels, n_vit_h, p, n_vit_w, p})
-                     .permute({1, 3, 0, 2, 4})
-                     .reshape({n_vit_h * n_vit_w, channels, p, p})
-                     .contiguous();
+  pixel_values = normalize_u8_patches_to_bf16(
+      resized, channels, n_vit_h, n_vit_w, p, fit_h, fit_w, top, left);
   grid = torch::tensor({n_vit_h, n_vit_w}, torch::dtype(torch::kInt64))
              .reshape({1, 2});
 }
@@ -217,8 +339,8 @@ bool DeepseekV41ImageProcessor::process(
     const std::vector<torch::Tensor>& images,
     std::vector<MMDataItem>& output_items) const {
   output_items.clear();
-  output_items.reserve(images.size());
-  for (const auto& image : images) {
+  const size_t num_images = images.size();
+  for (const torch::Tensor& image : images) {
     if (image.dim() != 3 || image.size(0) != channels_) {
       const int64_t got_channels = image.dim() == 3 ? image.size(0) : -1;
       LOG(ERROR) << "DeepSeek-V4.1 image must be [C, H, W] with C=" << channels_
@@ -230,9 +352,22 @@ bool DeepseekV41ImageProcessor::process(
                  << "got " << image.size(1) << "x" << image.size(2);
       return false;
     }
-    torch::Tensor pixel_values;
-    torch::Tensor grid;
-    process_image(image, pixel_values, grid);
+  }
+  std::vector<torch::Tensor> pixel_values_list(num_images);
+  std::vector<torch::Tensor> grids(num_images);
+  if (num_images == 1) {
+    process_image(images[0], pixel_values_list[0], grids[0]);
+  } else if (num_images > 1) {
+    image_process_pool().parallel_for(
+        num_images, /*grain=*/1, [&](size_t begin, size_t end) {
+          for (size_t i = begin; i < end; ++i) {
+            process_image(images[i], pixel_values_list[i], grids[i]);
+          }
+        });
+  }
+  output_items.reserve(num_images);
+  for (size_t i = 0; i < num_images; ++i) {
+    const torch::Tensor& grid = grids[i];
     const int64_t n_vit_h = grid[0][0].item<int64_t>();
     const int64_t n_vit_w = grid[0][1].item<int64_t>();
     const int64_t n_llm_h =
@@ -241,7 +376,8 @@ bool DeepseekV41ImageProcessor::process(
         (n_vit_w + downsample_ratio_ - 1) / downsample_ratio_;
     MMDataItem& item = output_items.emplace_back(
         MMType::IMAGE,
-        MMDict{{"pixel_values", pixel_values}, {"image_grid_thw", grid}});
+        MMDict{{"pixel_values", std::move(pixel_values_list[i])},
+               {"image_grid_thw", std::move(grids[i])}});
     item.mutable_state().mutable_mm_token_num() =
         static_cast<int32_t>(n_llm_h * (n_llm_w + 1) + 2);
   }

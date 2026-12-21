@@ -59,6 +59,7 @@ cc_test(
     deepseek_v41_prompt_processor_test.cpp
   DEPS
     :processors
+    :deepseek_v41_cpp_template
     GTest::gtest_main
 )
 

@@ -19,12 +19,20 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "core/common/constants.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/tokenizer/tokenizer.h"
+#include "core/framework/tokenizer/tokenizer_args.h"
+#include "processors/deepseek_v41_prompt_processor.h"
+#include "processors/multimodal_processor.h"
 
 namespace xllm {
 namespace {
@@ -359,6 +367,99 @@ TEST(DeepseekV41ImageProcessorTest, MinimumTokenBudgetStaysWithinLimit) {
         << h << "x" << w;
   }
 }
+
+TEST(DeepseekV41ImageProcessorTest,
+     ProcessMultimodalMatchesSingleImageForSameAndMixedSizes) {
+  ModelArgs args;
+  using Processor = MultimodalProcessor<DeepseekV41PromptProcessor,
+                                        DeepseekV41ImageProcessor>;
+  const std::shared_ptr<Tokenizer> tokenizer = std::make_shared<Tokenizer>();
+  const Processor processor(
+      args, tokenizer, /*tokenizer_args=*/TokenizerArgs{});
+  const std::vector<std::vector<torch::Tensor>> image_batches = {
+      {filled(3, 336, 336, 10.0),
+       filled(3, 336, 336, 20.0),
+       filled(3, 336, 336, 30.0),
+       filled(3, 336, 336, 40.0)},
+      {filled(3, 240, 320, 10.0),
+       filled(3, 480, 360, 20.0),
+       filled(3, 300, 500, 30.0),
+       filled(3, 420, 420, 40.0)}};
+
+  for (const std::vector<torch::Tensor>& images : image_batches) {
+    MMInput inputs;
+    inputs.reserve(images.size());
+    for (const torch::Tensor& image : images) {
+      MMInputItem input;
+      input.type = MMType::IMAGE;
+      input.decode_image = image;
+      inputs.insert(std::move(input));
+    }
+    MMData actual;
+    ASSERT_TRUE(processor.process_multimodal(inputs, actual));
+    ASSERT_TRUE(actual.hold<MMItemVec>());
+    const auto& actual_items = actual.items<MMItemVec>();
+    ASSERT_EQ(actual_items.size(), images.size());
+
+    const DeepseekV41ImageProcessor single_processor(args);
+    for (size_t index = 0; index < images.size(); ++index) {
+      std::vector<MMDataItem> expected_items;
+      ASSERT_TRUE(single_processor.process({images[index]}, expected_items));
+      ASSERT_EQ(expected_items.size(), 1u);
+      const auto& expected = expected_items[0];
+      const auto& actual_item = actual_items[index];
+      EXPECT_TRUE(
+          torch::equal(actual_item.get<torch::Tensor>("pixel_values").value(),
+                       expected.get<torch::Tensor>("pixel_values").value()));
+      EXPECT_TRUE(
+          torch::equal(actual_item.get<torch::Tensor>("image_grid_thw").value(),
+                       expected.get<torch::Tensor>("image_grid_thw").value()));
+      EXPECT_EQ(actual_item.state().mm_token_num(),
+                expected.state().mm_token_num());
+    }
+  }
+}
+
+#if defined(USE_MUSA)
+class ReadingOrderStubTokenizer final : public Tokenizer {
+ public:
+  explicit ReadingOrderStubTokenizer(int32_t image_id) : image_id_(image_id) {}
+
+  std::optional<int32_t> token_to_id(
+      const std::string_view& token) const override {
+    if (token == "<｜image2｜>") {
+      return image_id_;
+    }
+    return std::nullopt;
+  }
+
+  std::string id_to_token(int32_t id) const override {
+    return id == image_id_ ? "<｜image2｜>" : "";
+  }
+
+ private:
+  int32_t image_id_;
+};
+
+TEST(DeepseekV41ImageProcessorTest, ReadingOrderTokenBudgetUsesFourTokenMin) {
+  const ReadingOrderStubTokenizer tokenizer(/*image_id=*/129264);
+  EXPECT_TRUE(uses_deepseek_v41_reading_order_layout(tokenizer, 129264));
+  ModelArgs bad_args;
+  bad_args.image_token_id(129264).mm_image_max_tokens(3);
+  EXPECT_DEATH(
+      { DeepseekV41ImageProcessor invalid(bad_args, &tokenizer); },
+      "max_image_tokens");
+
+  ModelArgs args;
+  args.image_token_id(129264).mm_image_max_tokens(4);
+  const DeepseekV41ImageProcessor processor(args, &tokenizer);
+  const ImageOut out = process_one(processor, filled(3, 224, 224, 128.0));
+  ASSERT_TRUE(out.grid.defined());
+  const int64_t n_llm_h = (n_vit_h(out) + 2) / 3;
+  const int64_t n_llm_w = (n_vit_w(out) + 2) / 3;
+  EXPECT_EQ(2 + n_llm_h * (n_llm_w + 1), 4);
+}
+#endif
 
 }  // namespace
 }  // namespace xllm

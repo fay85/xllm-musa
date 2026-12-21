@@ -97,6 +97,8 @@ class MultimodalProcessorBase {
 
   void record_processor_metrics(const Timer& timer, bool ok) const;
 
+  const Tokenizer* tokenizer() const { return tokenizer_.get(); }
+
  private:
   mutable std::once_flag transfer_once_;
   mutable std::unique_ptr<MMInputTransfer> transfer_;
@@ -111,11 +113,22 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
     const TokenizerArgs& tokenizer_args);
 
 template <typename Processor>
-std::unique_ptr<Processor> create_processor(const ModelArgs& args,
-                                            const ProcessorConfig& config) {
+std::unique_ptr<Processor> create_processor(
+    const ModelArgs& args,
+    const ProcessorConfig& config,
+    const Tokenizer* tokenizer = nullptr) {
   if constexpr (std::is_constructible_v<Processor,
                                         const ModelArgs&,
-                                        const ProcessorConfig&>) {
+                                        const ProcessorConfig&,
+                                        const Tokenizer*>) {
+    return std::make_unique<Processor>(args, config, tokenizer);
+  } else if constexpr (std::is_constructible_v<Processor,
+                                               const ModelArgs&,
+                                               const Tokenizer*>) {
+    return std::make_unique<Processor>(args, tokenizer);
+  } else if constexpr (std::is_constructible_v<Processor,
+                                               const ModelArgs&,
+                                               const ProcessorConfig&>) {
     return std::make_unique<Processor>(args, config);
   } else {
     return std::make_unique<Processor>(args);
@@ -134,11 +147,12 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
       : MultimodalProcessorBase(std::move(tokenizer), tokenizer_args) {
     const MultimodalConfig& config = MultimodalConfig::get_instance();
     const ProcessorConfig overrides(config.processor_args(), "mm_args");
-    image_processor_ = create_processor<ImageProcessor>(model_args, overrides);
+    image_processor_ = create_processor<ImageProcessor>(
+        model_args, overrides, this->tokenizer());
     video_processor_ = create_processor<VideoProcessor>(model_args, overrides);
     audio_processor_ = create_processor<AudioProcessor>(model_args, overrides);
-    prompt_processor_ =
-        create_processor<PromptProcessor>(model_args, overrides);
+    prompt_processor_ = create_processor<PromptProcessor>(
+        model_args, overrides, this->tokenizer());
     overrides.validate("image");
     overrides.validate("video");
     overrides.validate("audio");
@@ -213,6 +227,16 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
   bool process_images(const std::vector<torch::Tensor>& images,
                       std::vector<MMDataItem>& output_items) const {
     output_items.clear();
+    if (!image_processor_->requires_uniform_image_shapes()) {
+      if (!image_processor_->process(images, output_items)) {
+        LOG(ERROR) << "Failed to process image batch of " << images.size()
+                   << " image(s).";
+        return false;
+      }
+      CHECK(output_items.size() == images.size())
+          << "image processor returned mismatched batch result count.";
+      return true;
+    }
     output_items.assign(images.size(), MMDataItem(MMType::NONE));
     const auto image_buckets = group_images_by_shape(images);
     for (const auto& image_bucket : image_buckets) {

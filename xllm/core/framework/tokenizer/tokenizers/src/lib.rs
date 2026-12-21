@@ -9,6 +9,7 @@ use tokenizers::tokenizer::{Tokenizer, NormalizedString, Normalizer};
 
 pub struct TokenizerWrapper {
     tokenizer: Tokenizer,
+    segment_cache: Option<segment_cache::SegmentCache>,
     decode_str: String,
     id_to_token_result: String,
 }
@@ -48,28 +49,14 @@ impl TokenizerWrapper {
         //   should apply truncation/padding explicitly outside xllm.
         tokenizer.with_padding(None);
         tokenizer.with_truncation(None).unwrap();
+        let segment_cache = segment_cache::SegmentCache::supports(&tokenizer)
+            .then(segment_cache::SegmentCache::default);
         TokenizerWrapper {
             tokenizer,
+            segment_cache,
             decode_str: String::new(),
             id_to_token_result: String::new(),
         }
-    }
-
-    pub fn encode(&mut self, text: &str, add_special_tokens: bool) -> Vec<u32> {
-        let encoded = self.tokenizer.encode(text, add_special_tokens).unwrap();
-        return encoded.get_ids().to_vec();
-    }
-
-    pub fn encode_batch(&mut self, texts: Vec<&str>, add_special_tokens: bool) -> Vec<Vec<u32>> {
-        let results = self.tokenizer.encode_batch(texts, add_special_tokens).unwrap()
-            .into_iter()
-            .map(|encoded| encoded.get_ids().to_vec())
-            .collect::<Vec<Vec<u32>>>();
-        return results;
-    }
-
-    pub fn decode(&mut self, ids: &[u32], skip_special_tokens: bool) {
-        self.decode_str = self.tokenizer.decode(ids, skip_special_tokens).unwrap();
     }
 }
 
@@ -109,7 +96,19 @@ extern "C" fn tokenizers_encode(
 ) {
     unsafe {
         let input_data = std::str::from_utf8(std::slice::from_raw_parts(input_cstr, len)).unwrap();
-        let encoded = (*handle).encode(input_data, add_special_tokens != 0);
+        let tokenizer = &(*handle).tokenizer;
+        let add_special_tokens = add_special_tokens != 0;
+        let encoded = if let Some(cache) = &(*handle).segment_cache {
+            cache
+                .encode(tokenizer, input_data, add_special_tokens)
+                .unwrap()
+        } else {
+            tokenizer
+                .encode(input_data, add_special_tokens)
+                .unwrap()
+                .get_ids()
+                .to_vec()
+        };
         let len = encoded.len();
         *out_result = TokenizerEncodeResult {
             token_ids: Box::into_raw(encoded.into_boxed_slice()) as *mut u32,
@@ -130,14 +129,22 @@ extern "C" fn tokenizers_encode_batch(
     unsafe {
         let input_data = (0..num_seqs)
             .map(|i| {
-                std::str::from_utf8(std::slice::from_raw_parts(*input_cstr.offset(i as isize), *input_len.offset(i as isize))).unwrap()
+                std::str::from_utf8(std::slice::from_raw_parts(
+                    *input_cstr.offset(i as isize),
+                    *input_len.offset(i as isize),
+                ))
+                .unwrap()
             })
             .collect::<Vec<&str>>();
-        let encoded_batch = (*handle).encode_batch(input_data, add_special_tokens != 0);
+        let encoded_batch = (*handle)
+            .tokenizer
+            .encode_batch(input_data, add_special_tokens != 0)
+            .unwrap();
         for (i, encoded) in encoded_batch.into_iter().enumerate() {
-            let len = encoded.len();
+            let ids = encoded.get_ids().to_vec();
+            let len = ids.len();
             let result = TokenizerEncodeResult {
-                token_ids: Box::into_raw(encoded.into_boxed_slice()) as *mut u32,
+                token_ids: Box::into_raw(ids.into_boxed_slice()) as *mut u32,
                 len: len,
             };
             *out_result.offset(i as isize) = result;
@@ -166,10 +173,14 @@ extern "C" fn tokenizers_decode(
 ) {
     unsafe {
         let input_data = std::slice::from_raw_parts(input_ids, len);
-        (*handle).decode(input_data, skip_special_tokens != 0);
-
-        *out_cstr = (*handle).decode_str.as_mut_ptr();
-        *out_len = (&(*handle).decode_str).len();
+        let decoded = (*handle)
+            .tokenizer
+            .decode(input_data, skip_special_tokens != 0)
+            .unwrap();
+        let buffer = &mut (*handle).decode_str;
+        *buffer = decoded;
+        *out_cstr = buffer.as_mut_ptr();
+        *out_len = buffer.len();
     }
 }
 
@@ -235,22 +246,22 @@ extern "C" fn tokenizers_normalize(
     unsafe {
         *out_data = std::ptr::null();
         *out_len = 0;
-        let wrapper = &mut *handle;
-        wrapper.decode_str.clear();
+        let buffer = &mut (*handle).decode_str;
+        buffer.clear();
         let text = match std::str::from_utf8(std::slice::from_raw_parts(data, len)) {
             Ok(text) => text,
             Err(_) => return 1,
         };
         let mut normalized = NormalizedString::from(text);
-        if let Some(normalizer) = wrapper.tokenizer.get_normalizer() {
+        if let Some(normalizer) = (*handle).tokenizer.get_normalizer() {
             match normalizer.normalize(&mut normalized) {
                 Ok(()) => {}
                 Err(_) => return 2,
             }
         }
-        wrapper.decode_str = normalized.get().to_owned();
-        *out_data = wrapper.decode_str.as_ptr();
-        *out_len = wrapper.decode_str.len();
+        *buffer = normalized.get().to_owned();
+        *out_data = buffer.as_ptr();
+        *out_len = buffer.len();
         0
     }
 }
@@ -335,5 +346,550 @@ mod normalize_tests {
         assert!(data.is_null());
         assert_eq!(len, 0);
         assert!(wrapper.decode_str.is_empty());
+    }
+}
+
+mod segment_cache {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokenizers::models::ModelWrapper;
+    use tokenizers::pre_tokenizers::PreTokenizerWrapper;
+    use tokenizers::processors::PostProcessorWrapper;
+    use tokenizers::{
+        Model, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer,
+    };
+
+    const MIN_REUSABLE_BYTES: usize = 1024;
+    const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+    pub struct SegmentCache {
+        max_bytes: usize,
+        state: Mutex<CacheState>,
+    }
+
+    impl Default for SegmentCache {
+        fn default() -> Self {
+            Self {
+                max_bytes: MAX_CACHE_BYTES,
+                state: Mutex::new(CacheState::default()),
+            }
+        }
+    }
+
+    struct LruNode {
+        key: Arc<str>,
+        value: Arc<[u32]>,
+        bytes: usize,
+        prev: Option<usize>,
+        next: Option<usize>,
+    }
+
+    #[derive(Default)]
+    struct CacheState {
+        entries: HashMap<Arc<str>, usize>,
+        nodes: Vec<Option<LruNode>>,
+        free: Vec<usize>,
+        head: Option<usize>,
+        tail: Option<usize>,
+        bytes: usize,
+        #[cfg(test)]
+        hits: usize,
+        #[cfg(test)]
+        misses: usize,
+        #[cfg(test)]
+        inserted_bytes: usize,
+    }
+
+    impl CacheState {
+        fn move_to_tail(&mut self, idx: usize) {
+            if self.tail == Some(idx) {
+                return;
+            }
+            let (prev, next) = {
+                let node = self.nodes[idx].as_ref().expect("valid LRU node");
+                (node.prev, node.next)
+            };
+            if let Some(prev_idx) = prev {
+                self.nodes[prev_idx]
+                    .as_mut()
+                    .expect("valid previous LRU node")
+                    .next = next;
+            } else {
+                self.head = next;
+            }
+            if let Some(next_idx) = next {
+                self.nodes[next_idx]
+                    .as_mut()
+                    .expect("valid next LRU node")
+                    .prev = prev;
+            }
+            let old_tail = self.tail;
+            if let Some(tail_idx) = old_tail {
+                self.nodes[tail_idx]
+                    .as_mut()
+                    .expect("valid tail LRU node")
+                    .next = Some(idx);
+            } else {
+                self.head = Some(idx);
+            }
+            let node = self.nodes[idx].as_mut().expect("valid LRU node");
+            node.prev = old_tail;
+            node.next = None;
+            self.tail = Some(idx);
+        }
+
+        fn pop_head(&mut self) -> Option<LruNode> {
+            let idx = self.head?;
+            let node = self.nodes[idx].take().expect("valid head LRU node");
+            self.head = node.next;
+            if let Some(head_idx) = self.head {
+                self.nodes[head_idx]
+                    .as_mut()
+                    .expect("valid new head LRU node")
+                    .prev = None;
+            } else {
+                self.tail = None;
+            }
+            self.entries.remove(&node.key);
+            self.bytes -= node.bytes;
+            self.free.push(idx);
+            Some(node)
+        }
+
+        fn insert_at_tail(&mut self, key: Arc<str>, value: Arc<[u32]>, bytes: usize) {
+            let idx = match self.free.pop() {
+                Some(free_idx) => free_idx,
+                None => {
+                    let new_idx = self.nodes.len();
+                    self.nodes.push(None);
+                    new_idx
+                }
+            };
+            let old_tail = self.tail;
+            if let Some(tail_idx) = old_tail {
+                self.nodes[tail_idx]
+                    .as_mut()
+                    .expect("valid tail LRU node")
+                    .next = Some(idx);
+            } else {
+                self.head = Some(idx);
+            }
+            self.nodes[idx] = Some(LruNode {
+                key: key.clone(),
+                value,
+                bytes,
+                prev: old_tail,
+                next: None,
+            });
+            self.entries.insert(key, idx);
+            self.tail = Some(idx);
+            self.bytes += bytes;
+            #[cfg(test)]
+            {
+                self.inserted_bytes += bytes;
+            }
+        }
+    }
+
+    fn entry_bytes(text: &str, ids: &[u32]) -> usize {
+        text.len() + std::mem::size_of_val(ids)
+    }
+
+    impl SegmentCache {
+        #[cfg(test)]
+        fn with_max_bytes(max_bytes: usize) -> Self {
+            Self {
+                max_bytes,
+                state: Mutex::new(CacheState::default()),
+            }
+        }
+
+        pub fn supports(tokenizer: &Tokenizer) -> bool {
+            let ModelWrapper::BPE(model) = tokenizer.get_model() else {
+                return false;
+            };
+            let Some(PreTokenizerWrapper::Sequence(sequence)) = tokenizer.get_pre_tokenizer()
+            else {
+                return false;
+            };
+            // For these pre-tokenizers every transformation is local to one normalized split.
+            // ByteLevel postprocessing only adjusts offsets and sequence labels.
+            model.dropout.unwrap_or(0.0) == 0.0
+                && tokenizer.get_padding().is_none()
+                && tokenizer.get_truncation().is_none()
+                && matches!(
+                    tokenizer.get_post_processor(),
+                    Some(PostProcessorWrapper::ByteLevel(_))
+                )
+                && matches!(
+                    sequence.as_ref(),
+                    [
+                        PreTokenizerWrapper::Split(_),
+                        PreTokenizerWrapper::Split(_),
+                        PreTokenizerWrapper::Split(_),
+                        PreTokenizerWrapper::ByteLevel(_)
+                    ]
+                )
+        }
+
+        pub fn encode(
+            &self,
+            tokenizer: &Tokenizer,
+            input: &str,
+            add_special_tokens: bool,
+        ) -> tokenizers::Result<Vec<u32>> {
+            if input.len() < MIN_REUSABLE_BYTES || !Self::supports(tokenizer) {
+                return Ok(tokenizer
+                    .encode(input, add_special_tokens)?
+                    .get_ids()
+                    .to_vec());
+            }
+            let pre_tokenizer = tokenizer
+                .get_pre_tokenizer()
+                .expect("checked pre-tokenizer");
+            let extracted = tokenizer
+                .get_added_vocabulary()
+                .extract_and_normalize(tokenizer.get_normalizer(), input);
+            let mut ids = Vec::new();
+            for (text, _, added_tokens) in
+                extracted.get_splits(OffsetReferential::Normalized, OffsetType::None)
+            {
+                if let Some(tokens) = added_tokens {
+                    ids.extend(tokens.iter().map(|token| token.id));
+                    continue;
+                }
+                if text.len() >= MIN_REUSABLE_BYTES {
+                    let known = {
+                        let mut state = self.state.lock().unwrap();
+                        if let Some(&idx) = state.entries.get::<str>(text) {
+                            #[cfg(test)]
+                            {
+                                state.hits += 1;
+                            }
+                            state.move_to_tail(idx);
+                            Some(
+                                state.nodes[idx]
+                                    .as_ref()
+                                    .expect("entry points to valid LRU node")
+                                    .value
+                                    .clone(),
+                            )
+                        } else {
+                            #[cfg(test)]
+                            {
+                                state.misses += 1;
+                            }
+                            None
+                        }
+                    };
+                    if let Some(known) = known {
+                        ids.extend_from_slice(known.as_ref());
+                        continue;
+                    }
+                }
+                let mut split = PreTokenizedString::from(text);
+                pre_tokenizer.pre_tokenize(&mut split)?;
+                split.tokenize(|normalized| tokenizer.get_model().tokenize(normalized.get()))?;
+                let encoding = split.into_encoding(None, 0, OffsetType::None)?;
+                let tokens = encoding.get_ids();
+                ids.extend_from_slice(tokens);
+                let bytes = entry_bytes(text, tokens);
+                if text.len() >= MIN_REUSABLE_BYTES && bytes <= self.max_bytes {
+                    // Encode outside the lock. Recheck for another encoder's insert
+                    // before adding an entry or accounting its bytes.
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(&idx) = state.entries.get::<str>(text) {
+                        state.move_to_tail(idx);
+                        continue;
+                    }
+                    while state.bytes + bytes > self.max_bytes {
+                        state.pop_head().expect("cache bytes tracked by entries");
+                    }
+                    let key: Arc<str> = Arc::from(text);
+                    state.insert_at_tail(key, Arc::from(tokens), bytes);
+                }
+            }
+            Ok(ids)
+        }
+
+        #[cfg(test)]
+        fn cached_entry_count(&self) -> usize {
+            self.state.lock().unwrap().entries.len()
+        }
+
+        #[cfg(test)]
+        fn stats(&self) -> (usize, usize) {
+            let state = self.state.lock().unwrap();
+            (state.hits, state.misses)
+        }
+
+        #[cfg(test)]
+        fn cached_bytes(&self) -> usize {
+            self.state.lock().unwrap().bytes
+        }
+
+        #[cfg(test)]
+        fn inserted_bytes(&self) -> usize {
+            self.state.lock().unwrap().inserted_bytes
+        }
+
+        #[cfg(test)]
+        fn seed_bytes(&self, bytes: usize) {
+            let mut state = self.state.lock().unwrap();
+            let key: Arc<str> = Arc::from(format!(
+                "__segment_cache_seed_{}",
+                state.nodes.len()
+            ));
+            state.insert_at_tail(key, Arc::from(Vec::<u32>::new()), bytes);
+        }
+
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::str::FromStr;
+        use std::time::Instant;
+
+        fn build_dsv41_like_tokenizer(add_prefix_space: bool, normalizer_json: &str) -> Tokenizer {
+            let json = format!(
+                r#"{{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {{"id": 0, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+    {{"id": 1, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}}
+  ],
+  "normalizer": {normalizer_json},
+  "pre_tokenizer": {{
+    "type": "Sequence",
+    "pretokenizers": [
+      {{"type": "Split", "pattern": {{"Regex": "[0-9]{{1,3}}"}}, "behavior": "Isolated", "invert": false}},
+      {{"type": "Split", "pattern": {{"Regex": "[!?.]+"}}, "behavior": "Isolated", "invert": false}},
+      {{"type": "Split", "pattern": {{"Regex": "\\s+"}}, "behavior": "Isolated", "invert": false}},
+      {{"type": "ByteLevel", "add_prefix_space": {add_prefix_space}, "trim_offsets": true, "use_regex": true}}
+    ]
+  }},
+  "post_processor": {{
+    "type": "ByteLevel",
+    "add_prefix_space": {add_prefix_space},
+    "trim_offsets": true,
+    "use_regex": true
+  }},
+  "decoder": {{
+    "type": "ByteLevel",
+    "add_prefix_space": {add_prefix_space},
+    "trim_offsets": true,
+    "use_regex": true
+  }},
+  "model": {{
+    "type": "BPE",
+    "dropout": null,
+    "unk_token": null,
+    "continuing_subword_prefix": null,
+    "end_of_word_suffix": null,
+    "fuse_unk": false,
+    "byte_fallback": false,
+    "vocab": {{
+      "<｜User｜>": 0,
+      "<｜Assistant｜>": 1,
+      "Ġ": 2,
+      "h": 3,
+      "e": 4,
+      "l": 5,
+      "o": 6,
+      "w": 7,
+      "r": 8,
+      "d": 9,
+      "1": 10,
+      "2": 11,
+      "!": 12,
+      "he": 13,
+      "ll": 14,
+      "wo": 15,
+      "rl": 16,
+      "Ġwo": 17,
+      "Ġhe": 18,
+      "E": 19,
+      "3": 20,
+      "s": 21,
+      "t": 22
+    }},
+    "merges": ["h e", "l l", "w o", "r l", "Ġ wo", "Ġ he"]
+  }}
+}}"#
+            );
+            Tokenizer::from_str(&json).unwrap().into()
+        }
+
+        #[test]
+        fn supports_matches_dsv41_pipeline_only() {
+            let supported = build_dsv41_like_tokenizer(false, "null");
+            assert!(SegmentCache::supports(&supported));
+
+            let with_normalizer = build_dsv41_like_tokenizer(
+                true,
+                r#"{"type":"Sequence","normalizers":[{"type":"NFC"},{"type":"Lowercase"}]}"#,
+            );
+            assert!(SegmentCache::supports(&with_normalizer));
+
+            let unsupported_json = r#"{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "Whitespace"},
+  "post_processor": null,
+  "decoder": null,
+  "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}
+}"#;
+            let unsupported: Tokenizer = Tokenizer::from_str(unsupported_json).unwrap().into();
+            assert!(!SegmentCache::supports(&unsupported));
+        }
+
+        #[test]
+        fn segment_cache_matches_native_encode_and_reuses_entries() {
+            for (add_prefix_space, normalizer_json) in [
+                (false, "null"),
+                (
+                    true,
+                    r#"{"type":"Sequence","normalizers":[{"type":"NFC"},{"type":"Lowercase"}]}"#,
+                ),
+            ] {
+                let tokenizer = build_dsv41_like_tokenizer(add_prefix_space, normalizer_json);
+                let cache = SegmentCache::default();
+
+                let short = "<｜User｜>hello 123 world!<｜Assistant｜>";
+                let long_seg_a = "hello world 12! ".repeat(80);
+                let long_seg_b = "world hello 21! ".repeat(80);
+                let long_prompt = format!(
+                    "<｜User｜>{long_seg_a}<｜Assistant｜>short<｜User｜>{long_seg_b}<｜Assistant｜>"
+                );
+                let repeat_prompt = format!(
+                    "<｜User｜>{long_seg_b}<｜Assistant｜>{long_seg_a}<｜User｜>short"
+                );
+
+                for add_special in [false, true] {
+                    for prompt in [short, long_prompt.as_str(), repeat_prompt.as_str()] {
+                        let expected = tokenizer
+                            .encode(prompt, add_special)
+                            .unwrap()
+                            .get_ids()
+                            .to_vec();
+                        let actual = cache.encode(&tokenizer, prompt, add_special).unwrap();
+                        assert_eq!(actual, expected);
+                    }
+                }
+
+                // Only the two >=1024-byte segments are cached; "short" stays uncached.
+                assert_eq!(cache.cached_entry_count(), 2);
+
+                let empty_after_tokens =
+                    format!("<｜User｜><｜Assistant｜>{}", "hello ".repeat(200));
+                assert_eq!(
+                    cache.encode(&tokenizer, &empty_after_tokens, false).unwrap(),
+                    tokenizer
+                        .encode(empty_after_tokens.as_str(), false)
+                        .unwrap()
+                        .get_ids()
+                        .to_vec()
+                );
+            }
+        }
+
+        #[test]
+        fn hot_prefix_survives_lru_eviction_past_capacity() {
+            let tokenizer = build_dsv41_like_tokenizer(false, "null");
+            let hot_prefix = "hello world 12! ".repeat(80);
+            assert!(hot_prefix.len() >= MIN_REUSABLE_BYTES);
+            let small_cache = SegmentCache::with_max_bytes(16 * 1024);
+            let small_warm_prompt = format!(
+                "<｜User｜>{hot_prefix}<｜Assistant｜>{}",
+                "world hello 21! ".repeat(128)
+            );
+            let small_expected = tokenizer
+                .encode(small_warm_prompt.as_str(), false)
+                .unwrap()
+                .get_ids()
+                .to_vec();
+            assert_eq!(
+                small_cache
+                    .encode(&tokenizer, small_warm_prompt.as_str(), false)
+                    .unwrap(),
+                small_expected
+            );
+            let (small_warm_hits, small_warm_misses) = small_cache.stats();
+            for round in 0..20 {
+                let suffix = "world hello 21! ".repeat(129 + round);
+                let prompt = format!("<｜User｜>{hot_prefix}<｜Assistant｜>{suffix}");
+                let expected = tokenizer
+                    .encode(prompt.as_str(), false)
+                    .unwrap()
+                    .get_ids()
+                    .to_vec();
+                assert_eq!(
+                    small_cache.encode(&tokenizer, prompt.as_str(), false).unwrap(),
+                    expected
+                );
+            }
+            let (small_hits, small_misses) = small_cache.stats();
+            assert_eq!(small_hits - small_warm_hits, 20);
+            assert!(small_misses > small_warm_misses);
+            assert!(small_cache.inserted_bytes() > 16 * 1024);
+            assert!(small_cache.cached_bytes() <= 16 * 1024);
+
+            let cache = SegmentCache::default();
+            let start = Instant::now();
+            let warm_prompt = format!(
+                "<｜User｜>{hot_prefix}<｜Assistant｜>{}",
+                "world hello 21! ".repeat(64)
+            );
+            let warm_expected = tokenizer
+                .encode(warm_prompt.as_str(), false)
+                .unwrap()
+                .get_ids()
+                .to_vec();
+            assert_eq!(
+                cache.encode(&tokenizer, warm_prompt.as_str(), false).unwrap(),
+                warm_expected
+            );
+            let (warm_hits, warm_misses) = cache.stats();
+            // Fill the real 16 MiB accounting budget with a test-only slab node
+            // so debug tests can exercise capacity eviction without allocating
+            // and tokenizing another 16 MiB of input. The varying long suffixes
+            // below still go through the real encoder and cache insertion path.
+            cache.seed_bytes(MAX_CACHE_BYTES - cache.cached_bytes() - 1);
+            let rounds = 3;
+            for round in 0..rounds {
+                let suffix = "world hello 21! ".repeat(128 + round);
+                let prompt = format!("<｜User｜>{hot_prefix}<｜Assistant｜>{suffix}");
+                let expected = tokenizer
+                    .encode(prompt.as_str(), false)
+                    .unwrap()
+                    .get_ids()
+                    .to_vec();
+                assert_eq!(
+                    cache.encode(&tokenizer, prompt.as_str(), false).unwrap(),
+                    expected
+                );
+            }
+            let (hits, misses) = cache.stats();
+            assert_eq!(hits - warm_hits, rounds);
+            assert!(misses > warm_misses);
+            assert!(cache.inserted_bytes() > MAX_CACHE_BYTES);
+            assert!(cache.cached_bytes() <= MAX_CACHE_BYTES);
+            println!(
+                concat!(
+                    "segment cache LRU max_bytes={} rounds={} ",
+                    "hot_prefix_hit_rate={:.2}% encode_time={:?}"
+                ),
+                MAX_CACHE_BYTES,
+                rounds,
+                (hits - warm_hits) as f64 / rounds as f64 * 100.0,
+                start.elapsed()
+            );
+        }
     }
 }

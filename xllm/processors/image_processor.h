@@ -30,6 +30,12 @@ class ImageProcessor {
  public:
   virtual ~ImageProcessor() = default;
 
+  // Returns true when `process()` requires all input images in a single call
+  // to share the same [C, H, W] shape. Processors that handle each image
+  // independently can override this to false so mixed-size requests stay in
+  // one parallel batch instead of splitting into serial 1-image buckets.
+  virtual bool requires_uniform_image_shapes() const { return true; }
+
   virtual bool process(const std::vector<torch::Tensor>& images,
                        std::vector<MMDataItem>& output_items) const = 0;
 

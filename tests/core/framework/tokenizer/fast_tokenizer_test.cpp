@@ -402,4 +402,130 @@ TEST_F(FastTokenizerTest, IgnoreTokenizerJsonPaddingAndTruncation) {
       << "FastTokenizer should ignore tokenizer.json padding/truncation.";
 }
 
+TEST_F(FastTokenizerTest, SegmentCacheMatchesUncachedEncodeAcrossCalls) {
+  const std::filesystem::path seg_tokenizer_path =
+      test_dir_ / "segment_cache_tokenizer.json";
+  const std::string tokenizer_json = R"({
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {"id": 0, "content": "<|User|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 1, "content": "<|Assistant|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
+  "normalizer": null,
+  "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+      {"type": "Split", "pattern": {"Regex": "[0-9]{1,3}"}, "behavior": "Isolated", "invert": false},
+      {"type": "Split", "pattern": {"Regex": "[!?.]+"}, "behavior": "Isolated", "invert": false},
+      {"type": "Split", "pattern": {"Regex": "\\s+"}, "behavior": "Isolated", "invert": false},
+      {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+    ]
+  },
+  "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": true,
+    "use_regex": true
+  },
+  "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": true,
+    "use_regex": true
+  },
+  "model": {
+    "type": "BPE",
+    "dropout": null,
+    "unk_token": null,
+    "continuing_subword_prefix": null,
+    "end_of_word_suffix": null,
+    "fuse_unk": false,
+    "byte_fallback": false,
+    "vocab": {
+      "<|User|>": 0, "<|Assistant|>": 1, "Ġ": 2,
+      "h": 3, "e": 4, "l": 5, "o": 6, "w": 7, "r": 8, "d": 9, "1": 10, "!": 11
+    },
+    "merges": []
+  }
+})";
+  {
+    std::ofstream output(seg_tokenizer_path);
+    ASSERT_TRUE(output.is_open());
+    output << tokenizer_json;
+  }
+
+  TokenizerArgs args;
+  args.tokenizer_type() = "fast";
+  args.vocab_file() = seg_tokenizer_path.string();
+  FastTokenizer tokenizer(args);
+
+  const std::string unit = "hello world! ";
+  std::vector<int32_t> unit_ids;
+  ASSERT_TRUE(tokenizer.encode(unit, &unit_ids));
+
+  std::string segment;
+  segment.reserve(unit.size() * 100);
+  std::vector<int32_t> expected_ids = {0};
+  expected_ids.reserve(3 + unit_ids.size() * 200);
+  for (int32_t idx = 0; idx < 100; ++idx) {
+    segment.append(unit);
+    expected_ids.insert(expected_ids.end(), unit_ids.begin(), unit_ids.end());
+  }
+  expected_ids.emplace_back(1);
+  expected_ids.emplace_back(10);
+  expected_ids.emplace_back(0);
+  for (int32_t idx = 0; idx < 100; ++idx) {
+    expected_ids.insert(expected_ids.end(), unit_ids.begin(), unit_ids.end());
+  }
+  const std::string prompt =
+      "<|User|>" + segment + "<|Assistant|>1<|User|>" + segment;
+
+  std::vector<int32_t> first_ids;
+  std::vector<int32_t> second_ids;
+  ASSERT_TRUE(tokenizer.encode(prompt, &first_ids));
+  ASSERT_TRUE(tokenizer.encode(prompt, &second_ids));
+  EXPECT_EQ(first_ids, expected_ids);
+  EXPECT_EQ(second_ids, expected_ids);
+
+  // Keep one fixed reusable segment hot while unique suffix segments push the
+  // cache past its real 16 MiB capacity. Build the expected ids from the short
+  // uncached unit so every round checks the full prompt result independently.
+  const int32_t hot_repeats = 100;
+  std::string repeated_hot_prefix;
+  repeated_hot_prefix.reserve(unit.size() * hot_repeats);
+  for (int32_t repeat = 0; repeat < hot_repeats; ++repeat) {
+    repeated_hot_prefix += unit;
+  }
+  std::vector<int32_t> long_expected;
+  std::vector<int32_t> long_actual;
+  for (int32_t round = 0; round < 260; ++round) {
+    const int32_t suffix_repeats = 5000 + round;
+    std::string long_prompt =
+        "<|User|>" + repeated_hot_prefix + "<|Assistant|>";
+    long_prompt.reserve(long_prompt.size() + unit.size() * suffix_repeats);
+    for (int32_t repeat = 0; repeat < suffix_repeats; ++repeat) {
+      long_prompt += unit;
+    }
+
+    long_expected.clear();
+    long_expected.reserve(
+        3 +
+        unit_ids.size() * static_cast<size_t>(hot_repeats + suffix_repeats));
+    long_expected.emplace_back(0);
+    for (int32_t repeat = 0; repeat < hot_repeats; ++repeat) {
+      long_expected.insert(
+          long_expected.end(), unit_ids.begin(), unit_ids.end());
+    }
+    long_expected.emplace_back(1);
+    for (int32_t repeat = 0; repeat < suffix_repeats; ++repeat) {
+      long_expected.insert(
+          long_expected.end(), unit_ids.begin(), unit_ids.end());
+    }
+    ASSERT_TRUE(tokenizer.encode(long_prompt, &long_actual));
+    EXPECT_EQ(long_actual, long_expected) << "round=" << round;
+  }
+}
+
 }  // namespace xllm

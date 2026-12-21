@@ -24,6 +24,7 @@ limitations under the License.
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -346,26 +347,36 @@ bool has_image_content(const ChatMessages& messages) {
   return false;
 }
 
-// Number of image placeholders the text already provides, counting both the
-// "<image>" alias and the native placeholder. The prompt processor expands both
-// forms, so a single text run may cover several images.
-size_t count_image_placeholders(const std::string& text) {
+// Number of image placeholders the text already provides. The prompt processor
+// expands the same layout-aware set, so a single text run may cover several
+// forms without double-counting overlapping substrings.
+size_t count_image_placeholders(const std::string& text,
+                                bool use_compress_pad_layout) {
+  const std::vector<std::string_view> placeholders =
+      deepseek_v41_image_placeholders(use_compress_pad_layout);
   size_t count = 0;
-  for (size_t pos = text.find(kDeepseekV41ImageAlias); pos != std::string::npos;
-       pos = text.find(kDeepseekV41ImageAlias,
-                       pos + sizeof(kDeepseekV41ImageAlias) - 1)) {
+  size_t from = 0;
+  while (from < text.size()) {
+    size_t best_pos = std::string::npos;
+    size_t best_len = 0;
+    for (const std::string_view placeholder : placeholders) {
+      const size_t candidate = text.find(placeholder, from);
+      if (candidate < best_pos) {
+        best_pos = candidate;
+        best_len = placeholder.size();
+      }
+    }
+    if (best_pos == std::string::npos) {
+      break;
+    }
     ++count;
-  }
-  for (size_t pos = text.find(kDeepseekV41ImagePlaceholder);
-       pos != std::string::npos;
-       pos = text.find(kDeepseekV41ImagePlaceholder,
-                       pos + sizeof(kDeepseekV41ImagePlaceholder) - 1)) {
-    ++count;
+    from = best_pos + best_len;
   }
   return count;
 }
 
-std::string get_text_content(const Message::Content& content) {
+std::string get_text_content(const Message::Content& content,
+                             bool use_compress_pad_layout) {
   if (std::holds_alternative<std::string>(content)) {
     // A different message may still carry the image that expands this alias, so
     // keep the escape protected until the prompt processor has run.
@@ -394,8 +405,8 @@ std::string get_text_content(const Message::Content& content) {
   size_t marker_count = 0;
   for (const auto& item : items) {
     if (item.type == "text") {
-      marker_count +=
-          count_image_placeholders(protect_image_literals(item.text));
+      marker_count += count_image_placeholders(
+          protect_image_literals(item.text), use_compress_pad_layout);
     }
   }
   std::string text;
@@ -407,7 +418,9 @@ std::string get_text_content(const Message::Content& content) {
       // Text markers cover the first `marker_count` images in document order;
       // inject a native placeholder only for the remaining ones.
       if (image_index >= marker_count) {
-        text += kDeepseekV41ImagePlaceholder;
+        text += use_compress_pad_layout
+                    ? kDeepseekV41ImagePlaceholder
+                    : kDeepseekV41ReadingOrderImagePlaceholder;
       }
       ++image_index;
     }
@@ -626,12 +639,14 @@ nlohmann::ordered_json drop_thinking_messages(
 
 nlohmann::ordered_json normalize_messages(
     const ChatMessages& messages,
-    const std::vector<xllm::JsonTool>& tools) {
+    const std::vector<xllm::JsonTool>& tools,
+    bool use_compress_pad_layout) {
   nlohmann::ordered_json out = nlohmann::json::array();
   for (const Message& message : messages) {
     nlohmann::ordered_json item;
     item["role"] = message.role;
-    item["content"] = get_text_content(message.content);
+    item["content"] =
+        get_text_content(message.content, use_compress_pad_layout);
     if (message.reasoning_content.has_value()) {
       item["reasoning"] = message.reasoning_content.value();
     }
@@ -857,8 +872,9 @@ std::string render_message(const nlohmann::ordered_json& messages,
 // Public Interface
 // ============================================================
 
-DeepseekV41CppTemplate::DeepseekV41CppTemplate(const TokenizerArgs& args)
-    : args_(args) {}
+DeepseekV41CppTemplate::DeepseekV41CppTemplate(const TokenizerArgs& args,
+                                               bool use_compress_pad_layout)
+    : args_(args), use_compress_pad_layout_(use_compress_pad_layout) {}
 
 std::optional<std::string> DeepseekV41CppTemplate::apply(
     const ChatMessages& messages) const {
@@ -881,7 +897,7 @@ std::optional<std::string> DeepseekV41CppTemplate::apply(
   try {
     const bool has_images = has_image_content(messages);
     nlohmann::ordered_json normalized =
-        normalize_messages(messages, json_tools);
+        normalize_messages(messages, json_tools, use_compress_pad_layout_);
     std::string thinking_mode =
         deepseek_v4::resolve_thinking_mode(chat_template_kwargs);
     std::string reasoning_effort =

@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/tokenizer/tokenizer.h"
+#include "framework/chat_template/deepseek_v41_cpp_template.h"
 
 namespace xllm {
 namespace {
@@ -361,33 +362,236 @@ TEST(DeepseekV41PromptProcessorTest, ProcessReadsTrailingGridColumns) {
 
 class StubTokenizer final : public Tokenizer {
  public:
-  StubTokenizer(int32_t image_id, int32_t pad_id)
-      : image_id_(image_id), pad_id_(pad_id) {}
+  StubTokenizer(int32_t image_id,
+                std::optional<int32_t> pad_id,
+                std::string_view image_token = kImageToken)
+      : image_id_(image_id), pad_id_(pad_id), image_token_(image_token) {}
+
   std::optional<int32_t> token_to_id(
       const std::string_view& token) const override {
-    if (token == kImageToken) {
+    if (token == image_token_) {
       return image_id_;
     }
-    if (token == kImagePadToken) {
-      return pad_id_;
+    if (token == kImagePadToken && pad_id_.has_value()) {
+      return pad_id_.value();
     }
     return std::nullopt;
   }
 
+  bool encode(const std::string_view& text,
+              std::vector<int32_t>* ids,
+              bool /*add_special_tokens*/ = true) const override {
+    ids->clear();
+    ids->reserve(text.size());
+    size_t from = 0;
+    while (from < text.size()) {
+      const size_t marker = text.find(image_token_, from);
+      const size_t end = marker == std::string::npos ? text.size() : marker;
+      for (size_t index = from; index < end; ++index) {
+        ids->emplace_back(1);
+      }
+      if (marker == std::string::npos) {
+        break;
+      }
+      ids->emplace_back(image_id_);
+      from = marker + image_token_.size();
+    }
+    return true;
+  }
+
+  std::string id_to_token(int32_t id) const override {
+    return id == image_id_ ? std::string(image_token_) : "";
+  }
+
  private:
   int32_t image_id_;
-  int32_t pad_id_;
+  std::optional<int32_t> pad_id_;
+  std::string_view image_token_;
 };
 
-TEST(DeepseekV41PromptProcessorTest, TokenizerBindingMatchesConfiguredIds) {
-  EXPECT_TRUE(validate_deepseek_v41_tokenizer_binding(
-      StubTokenizer(kImageTokenId, kImagePadId), kImageTokenId));
+TEST(DeepseekV41PromptProcessorTest, TokenizerBindingSelectsImageLayout) {
+  const StubTokenizer compress_pad(kImageTokenId, kImagePadId);
+  EXPECT_TRUE(
+      validate_deepseek_v41_tokenizer_binding(compress_pad, kImageTokenId));
+  EXPECT_TRUE(
+      uses_deepseek_v41_compress_pad_layout(compress_pad, kImageTokenId));
   EXPECT_FALSE(validate_deepseek_v41_tokenizer_binding(
       StubTokenizer(kImageTokenId + 1, kImagePadId), kImageTokenId));
-  EXPECT_FALSE(validate_deepseek_v41_tokenizer_binding(
-      StubTokenizer(kImageTokenId, kImagePadId + 1), kImageTokenId));
   EXPECT_TRUE(validate_deepseek_v41_tokenizer_binding(StubTokenizer(0, 1), -1));
+
+  const StubTokenizer missing_pad(kImageTokenId, std::nullopt);
+  EXPECT_FALSE(
+      validate_deepseek_v41_tokenizer_binding(missing_pad, kImageTokenId));
+
+  const StubTokenizer ordinary_a(kImageTokenId, kImagePadId, "a");
+  EXPECT_FALSE(
+      validate_deepseek_v41_tokenizer_binding(ordinary_a, kImageTokenId));
+  EXPECT_FALSE(
+      uses_deepseek_v41_reading_order_layout(ordinary_a, kImageTokenId));
+  ModelArgs ordinary_args;
+  ordinary_args.image_token_id(kImageTokenId);
+  DeepseekV41PromptProcessor ordinary_processor(ordinary_args, &ordinary_a);
+  MMData ordinary_mm = make_grid_mm_data({{6, 6}});
+  std::string ordinary_prompt = "cat <image>";
+  ASSERT_TRUE(ordinary_processor.process(ordinary_prompt, ordinary_mm));
+  EXPECT_NE(ordinary_prompt.find("cat "), std::string::npos);
+  EXPECT_EQ(ordinary_prompt.find("a"), 1u);
+  EXPECT_EQ(ordinary_prompt.find("<｜image2｜>"), std::string::npos);
+
+  constexpr std::string_view kReadingOrderImageToken = "<｜image2｜>";
+  const StubTokenizer nonadjacent_pad(kImageTokenId, kImagePadId + 1);
+  const StubTokenizer reading_order(
+      kImageTokenId, kImagePadId + 1, kReadingOrderImageToken);
+  EXPECT_FALSE(
+      validate_deepseek_v41_tokenizer_binding(nonadjacent_pad, kImageTokenId));
+#if defined(USE_MUSA)
+  ASSERT_TRUE(
+      validate_deepseek_v41_tokenizer_binding(reading_order, kImageTokenId));
+  EXPECT_FALSE(
+      uses_deepseek_v41_compress_pad_layout(reading_order, kImageTokenId));
+  EXPECT_TRUE(
+      uses_deepseek_v41_reading_order_layout(reading_order, kImageTokenId));
+  ModelArgs args;
+  args.image_token_id(kImageTokenId);
+  DeepseekV41PromptProcessor processor(args, &reading_order);
+  // Two adjacent images (including odd-height 9x3) expand without pad tokens,
+  // skip compress-pad alignment, and segment cleanly by reading-order count.
+  MMData mm_data = make_grid_mm_data({{6, 6}, {9, 3}});
+  std::string prompt = "look <image><image> here";
+  ASSERT_TRUE(processor.process(prompt, mm_data));
+  std::string expected = "look ";
+  for (int32_t i = 0; i < 16; ++i) {
+    expected.append(kReadingOrderImageToken);
+  }
+  expected.append(" here");
+  EXPECT_EQ(prompt, expected);
+
+  std::vector<int32_t> token_ids = {7};
+  token_ids.insert(token_ids.end(), 16, kImageTokenId);
+  token_ids.emplace_back(8);
+  const std::vector<int32_t> unpadded_tokens = token_ids;
+  ASSERT_TRUE(processor.adjust_token_layout(token_ids, mm_data));
+  EXPECT_EQ(token_ids, unpadded_tokens);
+  ASSERT_TRUE(processor.find_mm_spans(token_ids, mm_data));
+  const auto& items = mm_data.items<MMItemVec>();
+  ASSERT_EQ(items.size(), 2u);
+  EXPECT_EQ(items[0].state().token_pos().offset, 1);
+  EXPECT_EQ(items[0].state().token_pos().length, 8);
+  EXPECT_EQ(items[0].state().mm_token_num(), 8);
+  EXPECT_TRUE(items[0].state().mm_token_mask().all().item<bool>());
+  EXPECT_EQ(items[1].state().token_pos().offset, 9);
+  EXPECT_EQ(items[1].state().token_pos().length, 8);
+  EXPECT_EQ(items[1].state().mm_token_num(), 8);
+  EXPECT_TRUE(items[1].state().mm_token_mask().all().item<bool>());
+
+  std::vector<int32_t> seven_tokens(7, kImageTokenId);
+  MMData seven_mm = make_grid_mm_data({{6, 6}});
+  EXPECT_FALSE(processor.find_mm_spans(seven_tokens, seven_mm));
+
+  std::vector<int32_t> eight_tokens(8, kImageTokenId);
+  MMData eight_mm = make_grid_mm_data({{6, 6}});
+  ASSERT_TRUE(processor.find_mm_spans(eight_tokens, eight_mm));
+  EXPECT_EQ(eight_mm.items<MMItemVec>()[0].state().mm_token_num(), 8);
+
+  std::vector<int32_t> nine_tokens(9, kImageTokenId);
+  MMData nine_mm = make_grid_mm_data({{6, 6}});
+  EXPECT_FALSE(processor.find_mm_spans(nine_tokens, nine_mm));
+
+  std::vector<int32_t> trailing_tokens(8, kImageTokenId);
+  trailing_tokens.emplace_back(7);
+  trailing_tokens.emplace_back(kImageTokenId);
+  MMData trailing_mm = make_grid_mm_data({{6, 6}});
+  EXPECT_FALSE(processor.find_mm_spans(trailing_tokens, trailing_mm));
+
+  // Minimal tokenizers that omit id_to_token/token_to_id keep compress_pad.
+  const Tokenizer unresolvable_stub;
+  DeepseekV41PromptProcessor fallback_processor(args, &unresolvable_stub);
+  MMData fallback_mm = make_grid_mm_data({{6, 6}});
+  std::string fallback_prompt = "look <image>";
+  ASSERT_TRUE(fallback_processor.process(fallback_prompt, fallback_mm));
+  EXPECT_EQ(extract_role_mask(fallback_prompt),
+            std::string(kLayoutCases[0].mask));
+#else
+  EXPECT_FALSE(
+      validate_deepseek_v41_tokenizer_binding(reading_order, kImageTokenId));
+#endif
 }
+
+#if defined(USE_MUSA)
+TEST(DeepseekV41PromptProcessorTest,
+     ReadingOrderTemplateToSpanPreservesMidTextImagePosition) {
+  constexpr std::string_view kReadingOrderImageToken = "<｜image2｜>";
+  const StubTokenizer tokenizer(
+      kImageTokenId, std::nullopt, kReadingOrderImageToken);
+  TokenizerArgs tokenizer_args;
+  DeepseekV41CppTemplate encoder(tokenizer_args,
+                                 /*use_compress_pad_layout=*/false);
+  ChatMessages messages;
+  messages.emplace_back(
+      "user",
+      MMContentVec{MMContent("image_url", ImageURL{"image.png", {}}),
+                   MMContent("text", "前文<｜image2｜>后文")});
+  const nlohmann::ordered_json kwargs = nlohmann::json::object();
+  const std::optional<std::string> prompt =
+      encoder.apply(messages, /*json_tools=*/{}, kwargs);
+  ASSERT_TRUE(prompt.has_value());
+  std::string rendered = prompt.value();
+  const size_t before_text = rendered.find("前文");
+  const size_t marker = rendered.find(kReadingOrderImageToken);
+  const size_t after_text = rendered.find("后文");
+  ASSERT_NE(before_text, std::string::npos);
+  ASSERT_NE(marker, std::string::npos);
+  ASSERT_NE(after_text, std::string::npos);
+  EXPECT_LT(before_text, marker);
+  EXPECT_LT(marker, after_text);
+  EXPECT_EQ(rendered.substr(0, before_text).find(kReadingOrderImageToken),
+            std::string::npos);
+  EXPECT_EQ(rendered.find(kReadingOrderImageToken,
+                          marker + kReadingOrderImageToken.size()),
+            std::string::npos);
+
+  DeepseekV41CppTemplate compress_encoder(tokenizer_args);
+  const std::optional<std::string> compress_prompt =
+      compress_encoder.apply(messages, /*json_tools=*/{}, kwargs);
+  ASSERT_TRUE(compress_prompt.has_value());
+  const size_t compress_native =
+      compress_prompt->find(kDeepseekV41ImagePlaceholder);
+  const size_t compress_reading_order =
+      compress_prompt->find(kReadingOrderImageToken);
+  ASSERT_NE(compress_native, std::string::npos);
+  ASSERT_NE(compress_reading_order, std::string::npos);
+  EXPECT_LT(compress_native, compress_reading_order);
+
+  ModelArgs args;
+  args.image_token_id(kImageTokenId);
+  DeepseekV41PromptProcessor processor(args, &tokenizer);
+  MMData mm_data = make_grid_mm_data({{6, 6}});
+  ASSERT_TRUE(processor.process(rendered, mm_data));
+  const size_t expanded_marker = rendered.find(kReadingOrderImageToken);
+  const size_t expanded_after_text = rendered.find("后文", expanded_marker);
+  ASSERT_NE(expanded_marker, std::string::npos);
+  ASSERT_NE(expanded_after_text, std::string::npos);
+
+  std::vector<int32_t> token_ids;
+  ASSERT_TRUE(tokenizer.encode(rendered, &token_ids));
+  std::vector<int32_t> before_text_tokens;
+  ASSERT_TRUE(
+      tokenizer.encode(rendered.substr(0, before_text), &before_text_tokens));
+  std::vector<int32_t> after_image_tokens;
+  ASSERT_TRUE(tokenizer.encode(rendered.substr(0, expanded_after_text),
+                               &after_image_tokens));
+  ASSERT_TRUE(processor.adjust_token_layout(token_ids, mm_data));
+  ASSERT_TRUE(processor.find_mm_spans(token_ids, mm_data));
+
+  const auto& state = mm_data.items<MMItemVec>()[0].state();
+  const int32_t span_start = state.token_pos().offset;
+  const int32_t span_end = span_start + state.token_pos().length;
+  EXPECT_GT(span_start, static_cast<int32_t>(before_text_tokens.size()));
+  EXPECT_EQ(state.token_pos().length, 8);
+  EXPECT_EQ(state.mm_token_num(), 8);
+  EXPECT_EQ(span_end, static_cast<int32_t>(after_image_tokens.size()));
+}
+#endif
 
 }  // namespace
 }  // namespace xllm

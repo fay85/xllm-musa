@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/common/constants.h"
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "framework/chat_template/chat_template.h"
@@ -29,7 +30,8 @@ namespace xllm {
 
 class DeepseekV41CppTemplate final : public ChatTemplate {
  public:
-  explicit DeepseekV41CppTemplate(const TokenizerArgs& args);
+  explicit DeepseekV41CppTemplate(const TokenizerArgs& args,
+                                  bool use_compress_pad_layout = true);
 
   std::optional<std::string> apply(const ChatMessages& messages) const override;
 
@@ -40,6 +42,7 @@ class DeepseekV41CppTemplate final : public ChatTemplate {
 
  private:
   TokenizerArgs args_;
+  bool use_compress_pad_layout_ = true;
 };
 
 }  // namespace xllm
