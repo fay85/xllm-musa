@@ -52,6 +52,10 @@ limitations under the License.
 #include "core/kernels/npu/utils.h"
 #include "platform/npu/device_capture_lock.h"
 #include "platform/npu/npu_layer_synchronizer.h"
+
+namespace xllm::kernel::npu {
+void bind_mega_moe_ec_window(pybind11::module_& module);
+}
 #endif
 
 namespace py = pybind11;
@@ -274,6 +278,7 @@ void register_xllm_runtime_module(py::module_& m) {
               const py::object&) { guard.release(); });
 #endif
 #if defined(USE_NPU)
+  kernel::npu::bind_mega_moe_ec_window(m);
   m.def("is_ascend_a3", &kernel::npu::is_ascend_a3);
   m.def("supports_expert_bmm_nz", [] {
     using kernel::npu::aclnn::detail::get_op_api_func_addr;

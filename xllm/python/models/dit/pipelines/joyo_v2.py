@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 import json
 import math
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import torch
@@ -422,6 +423,14 @@ class JoyOV2Pipeline(DiffusionPipeline):
     # ---- entry point ---------------------------------------------------------
 
     def __call__(self, request: DiTForwardInput, cache_hooks: object | None = None) -> DiTForwardOutput:
+        if not self.transformer.use_mega_moe_ec:
+            return self._run_request(request, cache_hooks)
+        with ExitStack() as denoise_resources:
+            return self._run_request(request, cache_hooks, denoise_resources)
+
+    def _run_request(
+        self, request: DiTForwardInput, cache_hooks: object | None, denoise_resources: ExitStack | None = None
+    ) -> DiTForwardOutput:
         gp = request.generation_params
         height = int(gp.height or 0) or 288
         width = int(gp.width or 0) or 512
@@ -560,6 +569,8 @@ class JoyOV2Pipeline(DiffusionPipeline):
 
         # ---- denoise ----
         t_denoise0 = time.perf_counter()
+        if denoise_resources is not None:
+            attn_meta = self.transformer.prepare_mega_moe_ec(attn_meta, denoise_resources)
         for step_idx in range(num_steps):
             timestep = sigmas[step_idx].reshape(1).expand(num_samples)
             audio_timestep = None
@@ -654,6 +665,8 @@ class JoyOV2Pipeline(DiffusionPipeline):
                     preserve_fp32=dmd_schedule is not None,
                 )
 
+        if denoise_resources is not None:
+            denoise_resources.close()  # Free the window before decoder workspace allocation.
         if do_cfg and not cfg_parallel:
             s_per = latent_t * latent_h * latent_w
             hidden_states = hidden_states[0 : batch_size * s_per]

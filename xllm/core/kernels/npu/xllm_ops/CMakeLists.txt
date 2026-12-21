@@ -11,6 +11,7 @@ cc_library(
     dsa_kv_offloading.cpp
     kda_replayssm.cpp
     laser_attention.cpp
+    mega_moe_ec.cpp
     mtp_prepare_next_draft.cpp
     top_k_top_p.cpp
     quant_matmul.cpp
@@ -62,3 +63,37 @@ cc_library(
     ${NPU_RUNTIME_SO}
     spdlog::spdlog
 )
+
+# Use the SHMEM SDK installed alongside the three EC kernels by xllm-ops.
+cmake_path(CONVERT "$ENV{ASCEND_CUSTOM_OPP_PATH}" TO_CMAKE_PATH_LIST ec_vendors)
+find_path(ec_headers mega_moe_ec_world.h
+  PATHS ${ec_vendors} "$ENV{ASCEND_OPP_PATH}/vendors/custom_xllm_math"
+  PATH_SUFFIXES op_api/include/aclnnop NO_DEFAULT_PATH NO_CACHE)
+if(ec_headers)
+  get_filename_component(ec_api "${ec_headers}/../.." ABSOLUTE)
+  set(ec_shmem "${ec_headers}/shmem")
+  set(ec_lib "${ec_api}/lib")
+  set(ec_runtime libshmem.so libshmem_utils.so aclshmem_bootstrap_uid.so aclshmem_bootstrap_config_store.so)
+  if(NOT EXISTS "${ec_shmem}/shmem.h")
+    message(FATAL_ERROR "Missing SHMEM headers in ${ec_shmem}")
+  endif()
+  # Both the wheel and xLLM server resolve these plugins relative to $ORIGIN.
+  foreach(lib IN LISTS ec_runtime)
+    if(NOT EXISTS "${ec_lib}/${lib}")
+      message(FATAL_ERROR "Incomplete SHMEM runtime: missing ${ec_lib}/${lib}")
+    endif()
+    if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+      configure_file("${ec_lib}/${lib}" "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/${lib}" COPYONLY)
+    endif()
+  endforeach()
+  if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+    foreach(notice LICENSE Third_Party_Open_Source_Software_Notice)
+      if(EXISTS "${ec_shmem}/${notice}")
+        configure_file("${ec_shmem}/${notice}" "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/shmem_${notice}" COPYONLY)
+      endif()
+    endforeach()
+  endif()
+  set_source_files_properties(mega_moe_ec.cpp PROPERTIES
+    COMPILE_DEFINITIONS XLLM_ENABLE_MEGA_MOE_EC
+    COMPILE_OPTIONS "-isystem;${ec_shmem};-isystem;${ec_headers}")
+endif()

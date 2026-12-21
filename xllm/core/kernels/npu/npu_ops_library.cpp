@@ -791,6 +791,9 @@ void ensure_xllm_ops_registered() {
 // Schema declarations (device-agnostic). Identical to cuda_ops_library.cpp —
 // compiled only under USE_NPU (mutually exclusive with USE_CUDA).
 TORCH_LIBRARY(xllm_ops, m) {
+  m.def(
+      "mega_moe_ec(Tensor x, Tensor router, Tensor offsets, Tensor columns, "
+      "Tensor w1, Tensor w2, Tensor sw1, Tensor sw2, Tensor gate) -> Tensor");
   // NPU-only: the stable resident KV offloading schemas below have no CUDA
   // counterpart, so they are exempt from the "identical to CUDA" rule.
   m.def(
@@ -1247,6 +1250,7 @@ TORCH_LIBRARY(xllm_ops, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
+  m.impl("mega_moe_ec", TORCH_FN(xllm::kernel::npu::mega_moe_ec));
   m.impl("dsa_kv_offloading_update_nope_out",
          TORCH_FN(xllm::kernel::npu::dsa_kv_offloading_update_nope_out));
   m.impl(

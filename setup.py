@@ -779,6 +779,10 @@ class ExtBuild(build_ext):
         )
         _stage_mlu_bangc_runtime(self.base_dir, extdir, self.device)
         _stage_musa_runtime(extdir, server_output_dir, self.device)
+        if self.device == "npu":
+            for filename in os.listdir(extdir):
+                if filename.startswith(("libshmem", "aclshmem_bootstrap_")) and filename.endswith(".so"):
+                    shutil.copy2(os.path.join(extdir, filename), server_output_dir)
         if self.device == "mlu":
             shutil.copy2(os.path.join(extdir, "libxllm_mlu_ops.so"), server_output_dir)
         etcd_wrapper = os.path.join(extdir, "libetcd_wrapper.so")

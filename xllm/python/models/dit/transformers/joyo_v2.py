@@ -28,11 +28,14 @@ stream from pinned host storage into reusable slots.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
+import socket
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from importlib.util import find_spec
 from itertools import pairwise
 from typing import Literal, NamedTuple
@@ -61,6 +64,7 @@ _LASER_MIN_SEQ_LEN = 8192
 _LASER_MAX_BSND_TAIL_ROWS = 15
 _SHARED_EXPERT_STREAMS = threading.local()
 _MOE_PREP_STREAMS = threading.local()
+_EC_BF16_BLOCK = 16
 
 
 def _moe_side_stream(device: torch.device, pool: threading.local) -> torch.Stream:
@@ -115,12 +119,26 @@ class ECFusedMeta(NamedTuple):
     sqrt_count: torch.Tensor
 
 
+@dataclass
+class _MegaMoEECRequest:
+    """Per-request routing state, invalidated when the native window closes."""
+
+    lengths: tuple[int, ...]
+    world_size: int
+    rank: int
+    top_p: float
+    scale: float
+    nz: bool
+    active: bool = True
+
+
 class ECRoutingMeta(NamedTuple):
     """Request-level columns and sample offsets shared by the EC layers."""
 
     sample_offsets: torch.Tensor
     kept_columns: torch.Tensor
     fused: ECFusedMeta | None
+    mega_moe_ec: _MegaMoEECRequest | None = None
 
 
 @dataclass(frozen=True)
@@ -601,6 +619,15 @@ class JoyOV2DenseFFN(nn.Module):
         require_loaded(loaded, type(self).__name__)
 
 
+def _mega_moe_ec_weight(weight: torch.Tensor, nz: bool) -> torch.Tensor:
+    """Reuse loader-packed expert weights. Pack only the current rolling slot."""
+    if not nz or weight.ndim == 5:
+        return weight
+    *batch, n, k = weight.shape
+    block = _EC_BF16_BLOCK
+    return weight.view(*batch, n // block, block, k // block, block).movedim(-3, -1).contiguous()
+
+
 class JoyOV2MoEFeedForward(nn.Module):
     """Expert-Chosen MoE + sigmoid-gated shared expert.
 
@@ -626,10 +653,14 @@ class JoyOV2MoEFeedForward(nn.Module):
         moe_tp_group: torch.distributed.ProcessGroup | None = None,
         expert_weight_nz: bool = False,
         overlap_dispatch: bool = False,
+        mega_moe_ec_ep: int = 0,
     ) -> None:
         super().__init__()
         ep_size, ep_rank = _group_size_rank(ep_group)
         moe_tp_size, moe_tp_rank = _group_size_rank(moe_tp_group)
+        if mega_moe_ec_ep:
+            # Each contiguous EDP replica loads the same expert shards.
+            ep_size, ep_rank = mega_moe_ec_ep, ep_rank % mega_moe_ec_ep
         if num_experts % ep_size:
             raise ValueError(f"num_experts {num_experts} not divisible by ep_size {ep_size}")
         if moe_hidden_size % moe_tp_size:
@@ -650,6 +681,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         self.routed_scaling_factor = routed_scaling_factor
         self._expert_weight_nz = expert_weight_nz
         self._overlap_dispatch = overlap_dispatch
+        self.use_mega_moe_ec = bool(mega_moe_ec_ep)
 
         self.gate = nn.Linear(hidden_size, num_experts, bias=False)
         # Diffusers layout: experts.w1 [E, 2*H_moe, H] / experts.w2 [E, H, H_moe].
@@ -691,6 +723,39 @@ class JoyOV2MoEFeedForward(nn.Module):
         routing_meta: ECRoutingMeta | None = None,
     ) -> torch.Tensor:
         b, s, d = hidden_states.shape
+        request = routing_meta.mega_moe_ec if self.use_mega_moe_ec and routing_meta is not None else None
+        if self.use_mega_moe_ec and sp_size != self.ep_size and request is None:
+            raise RuntimeError("Replicated experts require an active MegaMoE EC request")
+        if request is not None:
+            if self.training or torch.is_grad_enabled():
+                raise ValueError("MegaMoE EC requires inference")
+            if not request.active:
+                raise RuntimeError("MegaMoE EC request has closed")
+            if not (
+                sp_size == request.world_size
+                and self.ep_rank == request.rank % self.ep_size
+                and tp_size == self.moe_tp_size == 1
+            ):
+                raise ValueError("MegaMoE EC request does not match this SP shard")
+            if (lengths, self.top_p, self.routed_scaling_factor) != (request.lengths, request.top_p, request.scale):
+                raise ValueError("MegaMoE EC routing parameters changed after request planning")
+
+            x = hidden_states.contiguous().flatten(0, 1)
+            nz = request.nz
+            gate = F.pad(self.shared_gate.weight, (0, 0, 0, _EC_BF16_BLOCK - 1))
+            output = torch.ops.xllm_ops.mega_moe_ec(
+                x,
+                _mega_moe_ec_weight(self.gate.weight, nz),
+                routing_meta.sample_offsets,
+                routing_meta.kept_columns,
+                _mega_moe_ec_weight(self.experts_w1, nz),
+                _mega_moe_ec_weight(self.experts_w2, nz),
+                _mega_moe_ec_weight(self.shared_w1.linear.weight, nz),
+                _mega_moe_ec_weight(self.shared_w2.linear.weight, nz),
+                _mega_moe_ec_weight(gate, nz),
+            )
+            return output.view_as(hidden_states)
+
         # tp=1 keeps expert matrices whole: ep==sp reduce-scatters the routed
         # partials back onto the SP shard, and ep==1 keeps the replicated
         # full-sequence result. JoyOV2Transformer3DModel validated this
@@ -1755,6 +1820,7 @@ class JoyOV2TransformerBlock(nn.Module):
         enable_split_qkv_rope: bool = False,
         ada_rms_norm: Callable[..., torch.Tensor] | None = None,
         interleave_laser_a2a: bool = False,
+        mega_moe_ec_ep: int = 0,
     ) -> None:
         super().__init__()
         self.sandwich_norm = sandwich_norm
@@ -1797,6 +1863,7 @@ class JoyOV2TransformerBlock(nn.Module):
                 moe_tp_group,
                 expert_weight_nz=expert_weight_nz,
                 overlap_dispatch=overlap_dispatch,
+                mega_moe_ec_ep=mega_moe_ec_ep,
             )
         else:
             self.ff = JoyOV2DenseFFN(hidden_size, ffn_hidden_size, tp_size)
@@ -1941,7 +2008,11 @@ class JoyOV2TransformerBlock(nn.Module):
 
 
 class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
-    """T2VA triple-stream DiT: 3 refiner streams + packed mix MoE layers."""
+    """T2VA triple-stream DiT with three refiner streams and packed mix MoE layers.
+
+    Set use_mega_moe_ec in the transformer config to enable the A3 MoE path.
+    For replicated experts, host_local_ep_size is the EP width of each replica.
+    """
 
     def __init__(
         self,
@@ -2037,6 +2108,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 raise ValueError("Ulysses requires attention and KV heads divisible by TP size times SP size")
         self.sp_size = sp_size
 
+        self.use_mega_moe_ec = False
         a3_attention = expert_weight_nz = overlap_dispatch = self.routing_pack = False
         if use_npu_ops:
             import xllm_runtime
@@ -2048,6 +2120,11 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 and (self.moe_hidden_size // moe_tp_size) % 16 == 0
                 and xllm_runtime.supports_expert_bmm_nz()
             )
+            if config.get("use_mega_moe_ec", False) is True:
+                host_ep = int(config.get("host_local_ep_size", ep_size))
+                if host_ep <= 0 or sp_size % host_ep or sp_size // host_ep not in (1, 2, 3):
+                    raise ValueError("host_local_ep_size must divide SP into one, two or three replicas")
+                self._configure_mega_moe_ec(ep_size, moe_tp_size, expert_weight_nz, host_ep)
             if (
                 _HAS_TRITON
                 and ep_size == sp_size > 1
@@ -2102,6 +2179,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 moe_tp_group=moe_tp_group,
                 expert_weight_nz=expert_weight_nz,
                 overlap_dispatch=overlap_dispatch,
+                mega_moe_ec_ep=self._mega_moe_ec_shape[0] if self.use_mega_moe_ec else 0,
                 a3_attention=a3_attention,
                 enable_qkv_frontend=self._native_qkv_enabled,
                 enable_split_qkv_rope=fused_split_qkv,
@@ -2126,6 +2204,93 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         )
 
         self.to(self._dtype)
+
+    def _configure_mega_moe_ec(self, ep_size: int, moe_tp_size: int, expert_weight_nz: bool, host_ep: int) -> None:
+        """Use the same weight layout as the JoyOV2 expert loader."""
+        import xllm_runtime
+
+        if not (
+            xllm_runtime.is_ascend_a3()
+            and ep_size == self.sp_size
+            and self.tp_size == moe_tp_size == 1
+            and self._dtype == torch.bfloat16
+        ):
+            return
+        if not hasattr(xllm_runtime, "MegaMoEECWindow"):
+            raise RuntimeError("Build xLLM with the MegaMoE EC operator package and SHMEM headers")
+        shape = (host_ep, self.num_experts, self.hidden_size, self.moe_hidden_size, self.share_expert_dim)
+        if not (
+            all(0 < size < 1 << 32 for size in shape)
+            and 0 < self.top_p <= 1
+            and xllm_runtime.MegaMoEECWindow.supports(shape)
+        ):
+            return
+
+        self.use_mega_moe_ec = True
+        self._mega_moe_ec_shape = shape
+        self._mega_moe_ec_nz = expert_weight_nz
+
+    def prepare_mega_moe_ec(self, meta: PackedAttentionMeta, resources: ExitStack) -> PackedAttentionMeta:
+        """Open one native SHMEM window for all mix blocks and denoising steps."""
+        if not self.use_mega_moe_ec:
+            return meta
+        import xllm_runtime
+
+        mix = meta.mix
+        lengths = mix.lengths
+        tokens = sum(lengths)
+        if self.training or torch.is_grad_enabled() or mix.sp_size != self.sp_size:
+            return meta
+        if not lengths or min(lengths) <= 0 or tokens >= 1 << 31:
+            return meta
+        group = collectives.named_group(EP_GROUP, mix.sample_ids.device)
+        if group is None:
+            if self.sp_size == 1:
+                return meta
+            raise RuntimeError("MegaMoE EC requires an initialized expert group")
+        size, rank = _group_size_rank(group)
+        if size != self.sp_size or not 0 <= rank < size:
+            raise ValueError("MegaMoE EC group does not match the request")
+
+        # Single-sample and distilled requests may have no cached routing metadata.
+        routing = mix.ec_routing or _build_ec_routing_meta(lengths, mix.sample_ids, self.top_p)
+        selected = routing.kept_columns.numel()
+        if selected != sum(math.ceil(length * self.top_p) for length in lengths):
+            raise ValueError("JoyOV2 expert-choice metadata differs from the sample capacities")
+        shape, nz = self._mega_moe_ec_shape, self._mega_moe_ec_nz
+        scale = self.routed_scaling_factor
+        ep = shape[0]
+        edp = size // ep
+
+        def exchange(uid: bytes, layout: tuple[int, int, int, int]) -> bytes:
+            # Layout is global. Host identity must match only inside each replica.
+            host = hashlib.sha256(socket.gethostname().encode()).digest()
+            key = (edp, shape, self.top_p, scale, nz, lengths, layout)
+            digest = hashlib.sha256(repr(key).encode()).digest()
+            local = torch.frombuffer(bytearray(digest + host + uid), dtype=torch.uint8).to(mix.sample_ids.device)
+            peers = local.new_empty(size * local.numel())
+            torch.distributed.all_gather_into_tensor(peers, local, group=group)
+            packets = peers.view(size, -1).cpu()
+            if not packets[:, : len(digest)].eq(packets[0, : len(digest)]).all():
+                raise RuntimeError("MegaMoE EC requires the same model and request layout on all ranks")
+            start = len(digest)
+            end = start + len(host)
+            teams = packets[:, start:end].reshape(edp, ep, len(host))
+            if not teams.eq(teams[:, :1]).all():
+                raise RuntimeError("Each contiguous MegaMoE EC replica must be host-local")
+            return bytes(packets[0, end:].tolist())
+
+        window = xllm_runtime.MegaMoEECWindow.open(shape, tokens, selected, scale, nz, rank, edp, exchange)
+        if window is None:
+            return meta
+        request = _MegaMoEECRequest(lengths, size, rank, self.top_p, scale, nz)
+
+        def close_window() -> None:
+            request.active = False
+            window.close()
+
+        resources.callback(close_window)
+        return meta._replace(mix=replace(mix, ec_routing=routing._replace(mega_moe_ec=request)))
 
     def prepare_rolling_load(self, device: torch.device, dtype: torch.dtype | None, num_slots: int) -> None:
         if device.type != "npu":

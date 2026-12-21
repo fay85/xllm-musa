@@ -33,6 +33,16 @@ limitations under the License.
 
 namespace xllm::kernel::npu {
 
+torch::Tensor mega_moe_ec(const torch::Tensor& x,
+                          const torch::Tensor& router,
+                          const torch::Tensor& offsets,
+                          const torch::Tensor& columns,
+                          const torch::Tensor& w1,
+                          const torch::Tensor& w2,
+                          const torch::Tensor& sw1,
+                          const torch::Tensor& sw2,
+                          const torch::Tensor& gate);
+
 // Verify eight tokens per request on Ascend 910_93, with eight heads of
 // dimension 128. This writes the record banks and reads the committed state.
 // Each live state index must be unique. Use -1 for padded rows.
