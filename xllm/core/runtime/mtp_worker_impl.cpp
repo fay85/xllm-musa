@@ -714,8 +714,12 @@ bool MTPWorkerImpl::positions_are_decoupled_from_kv_length() const {
 }
 
 bool MTPWorkerImpl::supports_explicit_spec_verify_replay_update() const {
+#if defined(USE_NPU)
   return KernelConfig::get_instance().npu_kernel_backend() == "TORCH" &&
          !ModelConfig::is_python_model_impl(context_.get_model_impl());
+#else
+  return false;
+#endif
 }
 
 bool MTPWorkerImpl::should_use_explicit_spec_verify_replay_update(

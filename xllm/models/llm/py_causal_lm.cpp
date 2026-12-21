@@ -621,7 +621,7 @@ py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
 #if defined(USE_MUSA)
   d["platform"] = Platform::type_str();
   d["independent_dp"] = parallel_state::supports_independent_dense_dp(
-      parallel_args,
+      context.get_parallel_args(),
       model_args_.n_routed_experts(),
       EPLBConfig::get_instance().enable_eplb());
   d["kv_page_size"] = KVCacheConfig::get_instance().block_size();

@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/layers/common/attention_metadata.h"
+#include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/kv_shard_batch_metadata.h"
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
@@ -49,7 +50,6 @@ limitations under the License.
 #endif
 #if defined(USE_NPU)
 #include "core/kernels/npu/utils.h"
-#include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/npu_torch/deepseek_sparse_attention.h"
 #endif
 #include "core/framework/batch/decode_input_builder.h"
