@@ -1,7 +1,7 @@
 # Wave 9P4 External Custom MP31 Kernels (Sources, Generators & Prebuilts)
 
 本目录收录 Wave 9P4 运行所依赖的全部外部 MP31 算子的**完整源码、纯 CPU 端到端生成器与预编产物**：
-- **100% 源码自包含**：涵盖 12 个 Wave 8/9P 自定义 `.mu`/`.hpp` 算子、补丁版 TileLang `sparse_mla_model1_safe`、`libmusa_backend_init.cpp`，以及 **全部 13 个 `v41_assets` 纯 CPU 独立源码构建脚本与统一编排入口 `build_v41_assets_from_source.py`**（覆盖全部 MATE/TileLang `.so` 与 Triton 3.2.0 `.mubin`）；
+- **100% 源码自包含**：涵盖全部 20 个 Wave 8/9P/10 56-MP 自定义 `.mu`/`.hpp` 算子（含 3 个 BF16 SQMMA 融合核与 5 个 W9W/W10D 动态行 Ragged W4A8 MoE 核）及 FP4/MegaMHC/Idx 算子、补丁版 TileLang `sparse_mla_model1_safe`、`libmusa_backend_init.cpp`，以及 **全部 13 个 `v41_assets` 纯 CPU 独立源码构建脚本与统一编排入口 `build_v41_assets_from_source.py`**（覆盖全部 MATE/TileLang `.so` 与 Triton 3.2.0 `.mubin`）；
 - **紧凑预编产物包（`prebuilt/`，含 `v41_assets` ~4.8 MB）**：支持**脱离外部 NFS / `v41_assets.tar.gz`** 在新环境开箱运行，也可按目标运行容器的 MUSA/PyTorch/Python ABI 一键纯 CPU 全量重编。
 
 ## 目录结构
@@ -15,6 +15,7 @@ custom_kernels/
 │   ├── gen_wave8_s45.py                    # 4/5 级流水线 + 16x128/16x256/32x256 变体生成
 │   ├── gen_wave8_sB4.py                    # 非对称流水 sB4A2 / 6 级流水 s6 变体生成
 │   ├── build_w9p_w4a8.py                   # Wave 9P 融合 GateUp+SwiGLU+FP8 及 live_m 守卫 Down 生成脚本
+│   ├── gen_w10d_ragged_dynm.py             # W9W/W10D 动态行 (live_m/dynm) Ragged W4A8 MoE 5 个变体源码生成脚本
 │   ├── bench_w9p_w4a8.py                   # W4A8 算子 BIT0 精度校验与微基准脚本
 │   ├── export_dense_prequant_fused.py      # Triton 3.2.0 shape-generic dense_prequant_fused (5 个 .mubin) 导出源码
 │   ├── verify_fused_mubin.py               # dense_prequant_fused GPU 加载与数值精度校验脚本
@@ -33,7 +34,9 @@ custom_kernels/
 │   ├── build_dense_prequant_aot.py         # Triton 3.2.0 静态 shape 预量化 Decode GEMM 导出脚本
 │   └── build_dense_decode_specialized.py   # Triton 3.2.0 精确 M=1 Decode GEMM 导出脚本
 ├── src/                           # 全部 xLLM 自定义算子源码
-│   ├── w4a8_wave9p/               # 5 个 fused GU+SwiGLU+FP8 + 3 个 live_m-guarded Down GEMM (.mu/.hpp)
+│   ├── w4a8_wave9p/               # 9 个 masked Wave 9P fused GU+SwiGLU+FP8 / live_m-guarded Down GEMM (.mu/.hpp)
+│   ├── bf16_sqmma/                # 3 个 BF16 SQMMA 融合算子源码 (w9q_gate_bf16_sk10 / w9w_qb_rope_bf16 / w9t_dense_bf16)
+│   ├── w4a8_ragged_dynm/          # 5 个 W9W/W10D 动态行 Ragged W4A8 MoE 算子源码及配套补丁 .hpp
 │   ├── w4a8_wave8/                # 5 个 Wave 8 基础 lookup 源码（供直接编译或再次生成 w9p）
 │   ├── idx_sqmma_wave8k/          # MP31 SQMMA BF16 Paged MQA Indexer (N1/N2 + mp31_bf16_paged_mqa_logits.hpp)
 │   ├── sparse_mla_028/            # 越界清零安全补丁版 sparse_mla_model1_safe.py + H8/H64 device_source.mu

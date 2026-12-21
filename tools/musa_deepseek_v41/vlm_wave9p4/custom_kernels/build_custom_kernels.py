@@ -7,7 +7,10 @@ Run inside the runtime container (same PyTorch / MATE / MUSA ABI as execution):
       python3 tools/musa_deepseek_v41/vlm_wave9p4/custom_kernels/build_custom_kernels.py
 
 All shared libraries are compiled in parallel on CPU (no GPU required):
-  - w4a8_wave9p/ (9 .so): fused GateUp+SwiGLU+FP8 + live_m-guarded Down GEMMs
+  - w4a8_wave9p/ (17 .so):
+      * 9 masked Wave 9P kernels (fused GateUp+SwiGLU+FP8 + live_m-guarded Down)
+      * 3 BF16 SQMMA fused kernels (w9q_gate_bf16_sk10, w9w_qb_rope_bf16, w9t_dense_bf16)
+      * 5 dynamic-M (live_m/dynm) ragged W4A8 MoE kernels (w10d_rag_* / w9w_rag_*)
   - w4a8_wave8/  (2 .so): O(1) tile-lookup masked W4A8 fallback kernels
   - idx_sqmma_wave8k/ (2 .so): MP31 SQMMA BF16 paged MQA indexer kernels (N1/N2)
   - fp4_v4/ (1 .so): FP4-v4 2P+1C warp-specialized masked GU+SwiGLU & DN kernels
@@ -26,6 +29,7 @@ import tempfile
 import time
 
 os.environ.setdefault("MATE_MUSA_ARCH_LIST", "3.1")
+os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
 import mate
 from mate.jit import env as jit_env
@@ -77,6 +81,36 @@ def collect_jobs(
             out_root / "w4a8_wave9p" / f"w9p_{v}.so",
             "default",
         ))
+
+    bf16_sqmma_dir = src_root / "bf16_sqmma"
+    for name in ["w9q_gate_bf16_sk10", "w9w_qb_rope_bf16", "w9t_dense_bf16"]:
+        mu_p = bf16_sqmma_dir / f"{name}.mu"
+        if mu_p.is_file():
+            jobs.append((
+                f"w4a8_wave9p/{name}.so",
+                mu_p,
+                bf16_sqmma_dir,
+                out_root / "w4a8_wave9p" / f"{name}.so",
+                "sqmma_bf16",
+            ))
+
+    ragged_dynm_variants = [
+        "w10d_rag_gu_16x128_s5_live",
+        "w10d_rag_gu_16x256_sB4A2_live",
+        "w10d_rag_dn_16x256_sB4A2_g1_live",
+        "w9w_rag_gu_32x256_s3_live",
+        "w9w_rag_dn_32x256_s3_dynm",
+    ]
+    for v in ragged_dynm_variants:
+        vdir = src_root / "w4a8_ragged_dynm" / v
+        if (vdir / "kernel.mu").is_file():
+            jobs.append((
+                f"w4a8_wave9p/{v}.so",
+                vdir / "kernel.mu",
+                vdir,
+                out_root / "w4a8_wave9p" / f"{v}.so",
+                "default",
+            ))
 
     for v in ["16x128_s5_lookup", "16x256_s3_lookup"]:
         vdir = src_root / "w4a8_wave8" / v
@@ -185,6 +219,8 @@ def compile_one(
             "-std=c++17",
             "-Wno-deprecated-declarations",
         ]
+    elif mode == "sqmma_bf16":
+        extra_flags = ["-O3", "-std=c++17"]
     else:
         extra_flags = ["-Od3", "-O3", "-std=c++17"]
     cflags = build_cuda_cflags(extra_flags, [local_inc] + base_inc)
