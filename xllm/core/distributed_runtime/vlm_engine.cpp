@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
@@ -175,6 +176,14 @@ bool VLMEngine::init_model(MasterStatus master_status) {
           linear_policy,
           ParallelConfig::get_instance().kv_split_size_effective());
   CHECK(!linear_kv_split_error.has_value()) << linear_kv_split_error.value();
+  if (worker_clients_num_ > 0 && cp_size_ > 0) {
+    const int32_t tp_size = static_cast<int32_t>(dp_local_size_ / cp_size_);
+    MultimodalConfig::get_instance().validate_vision_parallel(
+        args_,
+        ModelConfig::get_instance().model_impl(),
+        tp_size,
+        static_cast<int32_t>(cp_size_));
+  }
   configure_prefix_cache(options_);
 
   quant_args_ = model_loader->quant_args();

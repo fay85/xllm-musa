@@ -452,3 +452,69 @@ def test_load_weights_uses_the_config_driven_parallel_context(monkeypatch: pytes
     # An untied checkpoint without lm_head.weight falls back to embed_tokens,
     # matching the qwen3_5 text host; without this the load raises KeyError.
     assert captured["kwargs"]["embed_fallback"] is True
+
+
+def test_qwen3_vl_dynamic_sp_dp_matches_single_rank_and_switches_by_imbalance(
+    vision_parallel_lockstep_harness: object,
+) -> None:
+    """Verify Qwen3-VL / Qwen3.5-VL startup latency profiling, TP4/SP4/DP4 parity, and dynamic switching."""
+    import copy
+    from dataclasses import replace
+
+    from xllm.python.model_loader import ScopedWeightLoader
+    from xllm.python.models import qwen3_vl as qvl
+
+    h: Any = vision_parallel_lockstep_harness  # type: ignore[name-defined]
+    cpu = torch.device("cpu")
+    vdict = _vision_config(mm_hidden_size=288, mm_intermediate_size=128, mm_projection_dim=32)
+    vcfg = qvl.Qwen3VLVisionConfig.from_dict({**vdict, "mm_deepstack_visual_indexes": [0]})
+    bad_vcfg = qvl.Qwen3VLVisionConfig.from_dict({**vdict, "mm_num_heads": 4, "mm_deepstack_visual_indexes": []})
+
+    def _mk(mode: str, vc: Any, r: int, ws: int, *, sp_min: int = 0) -> Any:
+        cfg = {"mm_encoder_parallel_mode": mode, "mm_encoder_sp_min_patches": sp_min}
+        return qvl.build_qwen3_vl_vision_runner(cfg, vc, tp_rank=r, tp_size=ws, dtype=torch.float32, device=cpu)
+
+    with pytest.raises(ValueError, match="divisible by world_size"):
+        _mk("sp", copy.copy(bad_vcfg), 0, 3)
+    assert _mk("auto", copy.copy(bad_vcfg), 0, 3).parallel_cfg.mode == "dp"
+
+    torch.manual_seed(7)
+    ref_tower = qvl.Qwen3VLVisionTransformer(vcfg, dtype=torch.float32, device=cpu)
+    for param in ref_tower.parameters():
+        param.data.uniform_(-0.1, 0.1)
+    towers = [qvl.Qwen3VLVisionTransformer(vcfg, dtype=torch.float32, device=cpu) for _ in range(4)]
+    for tower in towers:
+        tower.load_state_dict(ref_tower.state_dict())
+
+    probes = ([[1, 2, 2]], [[1, 4, 4]], [[4, 2, 4]], [[1, 6, 6]], [[1, 8, 8]])
+    runners = [_mk("auto", copy.copy(vcfg), r, 4).bind(towers[r].forward_context, module=towers[r]) for r in range(4)]
+    h.run(lambda r: runners[r].profile(probe_grids=probes, clock_fn=h.clock_fn, force=True))
+    cm = runners[0].parallel_cfg.cost_model
+    assert cm is not None and cm.dp_c2_ms > 0 and cm.sp_c1_ms >= cm.dp_c1_ms / 4 and cm.sp_c2_ms >= cm.dp_c2_ms / 4
+    assert all(rn.parallel_cfg.cost_model == runners[0].parallel_cfg.cost_model for rn in runners[1:])
+
+    ckpt = {k.replace("patch_embed.", "patch_embed.proj."): v.clone() for k, v in ref_tower.state_dict().items()}
+    loader = ScopedWeightLoader([type("_SD", (), {"has": ckpt.__contains__, "get_tensor": ckpt.__getitem__})()])
+    tp_towers, tp_runners = [], []
+    for r in range(4):
+        tcfg = copy.copy(vcfg)
+        tp_rn = _mk("tp", tcfg, r, 4)
+        tp_towers.append(qvl.Qwen3VLVisionTransformer(tcfg, dtype=torch.float32, device=cpu))
+        qvl.load_qwen3_vl_vision_weights(tp_towers[r], loader, depth=2, deepstack_levels=1, tp_rank=r, tp_size=4)
+        tp_runners.append(tp_rn.bind(tp_towers[r].forward_context, module=tp_towers[r]))
+
+    ref_runner = _mk("replicated", copy.copy(vcfg), 0, 1).bind(ref_tower.forward_context, module=ref_tower)
+    workloads = (([[1, 2, 2]], 0, False), ([[1, 6, 6]], 0, True), ([[1, 6, 6]], 256, False))
+    workloads += (([[1, 8, 8]] + [[4, 4, 4]] * 3, 0, True), ([[1, 4, 4]] * 3 + [[1, 2, 4]] * 2, 0, False))
+    for grids_list, sp_min, expect_sp in workloads:
+        for rn in runners:
+            rn.parallel_cfg = replace(rn.parallel_cfg, sp_min_patches=sp_min)
+        h.counters["all_gather"] = h.counters["all_to_all"] = 0
+        grid = torch.tensor(grids_list, dtype=torch.int32)
+        pixels = torch.randn(int(grid.prod(dim=-1).sum().item()), 12)
+        expected = ref_runner.encode(pixels, grid)
+        res = h.run(lambda r, px=pixels, g=grid: (runners[r].encode(px, g), tp_runners[r].encode(px, g)))
+        for auto_out, tp_out in res:
+            torch.testing.assert_close(auto_out, expected, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(tp_out, expected, rtol=1e-5, atol=1e-5)
+        assert h.counters["all_gather"] == 1 and (h.counters["all_to_all"] > 0) is expect_sp

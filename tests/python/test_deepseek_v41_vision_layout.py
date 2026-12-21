@@ -24,6 +24,7 @@ from xllm.python.models.deepseek_v41 import (
     DeepseekV41ForCausalLM,
     DeepseekV41VisionConfig,
     DeepseekV41VisionTower,
+    _build_deepseek_v41_vision_runner,
 )
 
 
@@ -120,6 +121,7 @@ def test_vision_numerics_match_native_golden(monkeypatch: pytest.MonkeyPatch) ->
         if "norm" in name:
             assert parameter.dtype == torch.float32
             torch.testing.assert_close(parameter, value, rtol=0, atol=0)
+    holder.vision_runner = _build_deepseek_v41_vision_runner(holder)
     pixels = torch.arange(24 * 12).remainder(31).reshape(24, 12).float() / 31 - 0.5
     output = DeepseekV41ForCausalLM.encode(holder, pixels, torch.tensor([1, 6, 4]))
     assert output.shape == (11, 8)

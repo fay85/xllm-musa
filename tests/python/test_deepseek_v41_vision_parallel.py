@@ -40,6 +40,7 @@ from xllm.python.models.deepseek_v41 import (
     DeepseekV41ForCausalLM,
     DeepseekV41VisionConfig,
     DeepseekV41VisionTower,
+    _build_deepseek_v41_vision_runner,
     _shard_vision_checkpoint_tensor,
 )
 from xllm.python.models.weight_utils import WeightLoader
@@ -116,6 +117,7 @@ def _make_holder(cfg: DeepseekV41VisionConfig) -> DeepseekV41ForCausalLM:
             torch.nn.Parameter(torch.zeros(cfg.out_hidden_size, dtype=torch.float32), requires_grad=False),
         )
     holder.requires_grad_(False)
+    holder.vision_runner = _build_deepseek_v41_vision_runner(holder)
     return holder
 
 
@@ -338,7 +340,23 @@ def test_encoder_tp_checkpoint_slicing_matches_rank_shards() -> None:
     )
 
 
-def test_encoder_tp_matches_replicated(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_encoder_tp_matches_replicated(
+    monkeypatch: pytest.MonkeyPatch, vision_parallel_lockstep_harness: object
+) -> None:
+    sp_full = _make_holder(_config(hidden_size=16, num_heads=4, head_dim=4))
+    for parameter in sp_full.parameters():
+        parameter.data.normal_(0.0, 0.05)
+    sp_pixels, sp_grid = torch.randn(21, 3, 2, 2), torch.tensor([[5, 3], [2, 3]])
+    sp_expected = DeepseekV41ForCausalLM.encode(sp_full, sp_pixels, sp_grid)
+    for mode in ("sp", "auto"):
+        sp_cfgs = [replace(sp_full.vision_cfg, encoder_parallel=mode, tp_size=4, tp_rank=r) for r in range(4)]
+        sp_holders = [_make_holder(c) for c in sp_cfgs]
+        for holder in sp_holders:
+            _copy_state(sp_full, holder)
+        run_fn = vision_parallel_lockstep_harness.run  # type: ignore[attr-defined]
+        for out in run_fn(lambda r, hs=sp_holders: DeepseekV41ForCausalLM.encode(hs[r], sp_pixels, sp_grid)):
+            torch.testing.assert_close(out, sp_expected, rtol=1e-4, atol=1e-5)
+
     torch.manual_seed(7)
     full = _make_holder(_config())
     for parameter in full.parameters():

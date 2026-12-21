@@ -32,6 +32,7 @@ from .scoped_weight_loader import (
 from .sharding import (
     gqa_head_split,
     gqa_qkv_shards,
+    shard_packed_tensor,
     shard_tensor,
 )
 
@@ -47,5 +48,6 @@ __all__ = [
     "load_gqa_fused_attention",
     "load_lm_head",
     "load_missing_draft_vocab_from_quarot_target",
+    "shard_packed_tensor",
     "shard_tensor",
 ]

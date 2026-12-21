@@ -141,6 +141,10 @@ DECLARE_int64(vae_size);
 DECLARE_int64(text_encoder_tp_size);
 
 DECLARE_bool(enable_mm_encoder_dp);
+DECLARE_bool(enable_mm_encoder_profile);
+DECLARE_string(mm_encoder_parallel_mode);
+DECLARE_double(mm_encoder_imbalance_threshold);
+DECLARE_int32(mm_encoder_sp_min_patches);
 
 DECLARE_bool(enable_multi_stream_parallel);
 

@@ -58,6 +58,7 @@ import json
 import os
 import socket
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
@@ -65,6 +66,7 @@ from contextlib import nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from functools import lru_cache
 from itertools import accumulate
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Optional, Sequence, Union
@@ -103,6 +105,7 @@ from xllm.python.model_executor.prefill_cp import (
     prepare_prefill_cp_runtime,
 )
 from xllm.python.model_executor.runners.base import GraphInputPreparation
+from xllm.python.model_loader import shard_packed_tensor
 from xllm.python.model_loader.module_loaders import (
     load_w8a8_dynamic_projection,
     quant_description_weight_is_quantized,
@@ -147,7 +150,16 @@ from xllm.python.models.swa_bounded_replay import (
     should_run_swa_bounded_replay,
     validate_swa_bounded_replay,
 )
-from xllm.python.models.vision_parallel import data_parallel_encode
+from xllm.python.models.vision_parallel import (
+    EncoderParallelConfig,
+    EncoderParallelMode,
+    SequenceParallelLayout,
+    VisionBatchContext,
+    VisionParallelRunner,
+    VisionParallelSpec,
+    resolve_encoder_parallel_mode,
+    vision_varlen_attention,
+)
 from xllm.python.models.weight_utils import W8A8WeightLoader, WeightLoader
 from xllm.python.npu_streams import shared_expert_stream
 
@@ -4459,12 +4471,17 @@ class DeepseekV41VisionConfig:
 
     def validate(self) -> None:
         """Reject parallel layouts the tower cannot shard exactly."""
-        if self.encoder_parallel not in ("replicated", "dp", "tp"):
+        if self.encoder_parallel not in ("replicated", "dp", "sp", "auto", "tp"):
             raise ValueError(
-                f"DeepSeek-V4.1 vision encoder_parallel must be replicated, dp or tp, got {self.encoder_parallel}"
+                "DeepSeek-V4.1 vision encoder_parallel must be replicated, dp, sp, auto or tp, "
+                f"got {self.encoder_parallel}"
             )
         if self.tp_size < 1 or not 0 <= self.tp_rank < self.tp_size:
             raise ValueError(f"DeepSeek-V4.1 vision TP rank/size is invalid: {self.tp_rank}/{self.tp_size}")
+        if self.encoder_parallel == "sp" and self.tp_size > 1 and self.num_heads % self.tp_size:
+            raise ValueError(
+                f"DeepSeek-V4.1 vision heads {self.num_heads} are not divisible by world_size {self.tp_size} for SP"
+            )
         if self.encoder_parallel != "tp" or self.tp_size == 1:
             return
         if self.hidden_size != self.num_heads * self.head_dim:
@@ -4501,7 +4518,20 @@ class DeepseekV41VisionConfig:
         hidden = int(pick("mm_hidden_size", "hidden_size", 1024))
         heads = int(pick("mm_num_attention_heads", "num_attention_heads", 16))
         head_dim = int(pick("mm_head_dim", "head_dim", 0)) or (hidden // heads if heads else 0)
-        encoder_dp = bool(config.get("enable_mm_encoder_dp", False))
+        tp_size = int(topology.get("tp_size", 1))
+        tp_rank = int(topology.get("tp_rank", 0))
+        cp_size = int(topology.get("cp_size", 1))
+        cp_rank = int(topology.get("cp_rank", 0))
+        resolved = resolve_encoder_parallel_mode(
+            config,
+            default_mode="tp",
+            supported_modes=("replicated", "tp", "dp", "sp", "auto"),
+            rank=tp_rank,
+            world_size=tp_size,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            num_heads=max(heads, 1),
+        )
         return cls(
             n_layers=int(pick("mm_num_hidden_layers", "num_hidden_layers", 0)),
             hidden_size=hidden,
@@ -4513,9 +4543,9 @@ class DeepseekV41VisionConfig:
             rope_theta=float(pick("mm_rope_theta", "rope_theta", 10000.0)),
             downsample_ratio=int(pick("mm_downsample_ratio", "downsample_ratio", 3)),
             head_dim=head_dim,
-            tp_size=int(topology.get("tp_size", 1)),
-            tp_rank=int(topology.get("tp_rank", 0)),
-            encoder_parallel="dp" if encoder_dp else "tp",
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            encoder_parallel=resolved.mode,
         )
 
 
@@ -4576,29 +4606,29 @@ class DeepseekV41VisionAttention(nn.Module):
         )
         self.wo = nn.Linear(self.num_heads * self.head_dim, cfg.hidden_size, bias=True, dtype=dtype, device=device)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, actual_seq: list[int]) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        actual_seq: list[int],
+        sp_layout: SequenceParallelLayout | None = None,
+    ) -> torch.Tensor:
         n = x.size(0)
         q, k, v = (t.view(n, self.num_heads, self.head_dim) for t in self.wqkv(x).chunk(3, -1))
         q = kernels.vision_rotary_mul(q.float(), cos, sin).to(q.dtype)
         k = kernels.vision_rotary_mul(k.float(), cos, sin).to(k.dtype)
-        # Packed bidirectional attention: images are independent sequences, so
-        # ``actual_seq`` (cumulative per-image lengths) keeps them separate in a
-        # single TND call.
-        o = kernels.vision_fusion_attention(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
-            actual_seq_qlen=actual_seq,
-            actual_seq_kvlen=actual_seq,
-            num_heads=self.num_heads,
+        o = vision_varlen_attention(
+            q,
+            k,
+            v,
+            cu_seqlens_end=actual_seq,
             scale=self.head_dim**-0.5,
-            input_layout="TND",
+            backend="fusion",
+            sp_layout=sp_layout,
         )
-        o = o.reshape(n, -1)
         if self.tp_size == 1:
             return self.wo(o)
-        # Row-parallel projection: sum the per-head partials, then add the
-        # replicated bias once (mirrors RowParallelLinear::forward_reduce).
         out = F.linear(o, self.wo.weight)
         distributed.tp_all_reduce(out)
         return out + self.wo.bias
@@ -4630,8 +4660,15 @@ class DeepseekV41VisionBlock(nn.Module):
         self.norm2 = DeepseekV41VisionNorm(cfg.hidden_size, cfg.norm_eps, device)
         self.mlp = DeepseekV41VisionMLP(cfg, dtype, device)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, actual_seq: list[int]) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, actual_seq)
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        actual_seq: list[int],
+        sp_layout: SequenceParallelLayout | None = None,
+    ) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), cos, sin, actual_seq, sp_layout=sp_layout)
         return x + self.mlp(self.norm2(x))
 
 
@@ -4654,24 +4691,23 @@ class DeepseekV41VisionTower(nn.Module):
         self.blocks = nn.ModuleList(DeepseekV41VisionBlock(cfg, dtype, device) for _ in range(cfg.n_layers))
         self.norm = DeepseekV41VisionNorm(cfg.hidden_size, cfg.norm_eps, device)
 
-    def forward_batch(self, patches: torch.Tensor, grids: list[tuple[int, int]]) -> torch.Tensor:
-        """Run the ViT over several images in one pass.
-
-        ``patches`` is ``(sum(n_h*n_w), C, p, p)`` (concatenated per image, in
-        ``grids`` order); images stay independent via a packed TND attention
-        call, so the per-block attention launches collapse from one-per-image to
-        one-per-batch.
-        """
+    def forward_batch(
+        self,
+        patches: torch.Tensor,
+        grids: list[tuple[int, int]],
+        ctx: VisionBatchContext | None = None,
+    ) -> torch.Tensor:
+        """Run the ViT over several images in one pass (optionally sequence-parallel via ``ctx``)."""
         x = self.patch_embed(patches.flatten(1))
         cos, sin = _vision_cos_sin_batch(grids, self.rope_dim, self.cfg.rope_theta, x.device)
-        # Expand the half-width tables to the full-width neox layout ONCE; every
-        # block's q/k rotary reuses them without a per-layer cat (qwen3_vl does
-        # the same).
+        if ctx is not None:
+            cos, sin = ctx.shard(cos), ctx.shard(sin)
         cos = torch.cat([cos, cos], dim=-1).unsqueeze(0)
         sin = torch.cat([sin, sin], dim=-1).unsqueeze(0)
-        actual_seq = list(accumulate(n_h * n_w for n_h, n_w in grids))
+        actual_seq = ctx.cu_seqlens_end if ctx is not None else list(accumulate(n_h * n_w for n_h, n_w in grids))
+        sp_layout = ctx.sp_layout if ctx is not None else None
         for block in self.blocks:
-            x = block(x, cos, sin, actual_seq)
+            x = block(x, cos, sin, actual_seq, sp_layout=sp_layout)
         return self.norm(x)
 
 
@@ -4715,23 +4751,6 @@ class DeepseekV41Aligner(nn.Module):
         merged = source.index_select(0, merge_index).view(-1, r * r, x.size(-1))
         merged = merged.transpose(1, 2).reshape(-1, self.in_dim)
         return self.w2(F.gelu(self.w1(merged)))
-
-
-def _run_vision_tower(
-    vision_model: DeepseekV41VisionTower,
-    patches: torch.Tensor,
-    grids: list[tuple[int, int]],
-) -> Iterator[tuple[torch.Tensor, list[tuple[int, int]]]]:
-    """Yield the tower output and grids for each bounded attention batch."""
-    sizes = [height * width for height, width in grids]
-    if len(grids) >= 2 and sum(sizes) <= _VISION_BATCH_MAX_TOTAL_PATCHES:
-        yield vision_model.forward_batch(patches, grids), grids
-        return
-    offset = 0
-    for grid, size in zip(grids, sizes, strict=True):
-        group = [grid]
-        yield vision_model.forward_batch(patches[offset : offset + size], group), group
-        offset += size
 
 
 def _vision_pair_interleave(rows: torch.Tensor) -> torch.Tensor:
@@ -4793,27 +4812,79 @@ def _shard_vision_checkpoint_tensor(
         expected_shape = (2 * cfg.intermediate_size, hidden)
     if expected_shape is not None and tuple(tensor.shape) != expected_shape:
         raise ValueError(f"checkpoint {name} has shape {tuple(tensor.shape)}, expected {expected_shape}")
-    head_width = cfg.num_heads // cfg.tp_size * cfg.head_dim
-    head_offset = cfg.tp_rank * head_width
-    local_inter = cfg.intermediate_size // cfg.tp_size
-    inter_offset = cfg.tp_rank * local_inter
-    if name.endswith("attn.wqkv.weight") or name.endswith("attn.wqkv.bias"):
-        return torch.cat(
-            [
-                tensor[segment * hidden + head_offset : segment * hidden + head_offset + head_width]
-                for segment in range(3)
-            ],
-            dim=0,
-        )
+    if name.endswith(("attn.wqkv.weight", "attn.wqkv.bias")):
+        return shard_packed_tensor(tensor, 3, 0, cfg.tp_rank, cfg.tp_size, name=name)
     if name.endswith("mlp.w1.weight"):
-        return torch.cat(
-            [
-                tensor[inter_offset : inter_offset + local_inter],
-                tensor[cfg.intermediate_size + inter_offset : cfg.intermediate_size + inter_offset + local_inter],
-            ],
-            dim=0,
-        )
+        return shard_packed_tensor(tensor, 2, 0, cfg.tp_rank, cfg.tp_size, name=name)
     return tensor
+
+
+def _deepseek_v41_slot_count(_t: int, n_vit_h: int, n_vit_w: int, *, r: int) -> int:
+    n_llm_h = -(-n_vit_h // r)
+    n_llm_w = -(-n_vit_w // r)
+    return n_llm_h * (n_llm_w + 1) + 2
+
+
+def _build_deepseek_v41_vision_runner(
+    holder: Any,
+    raw_config: Mapping[str, Any] | None = None,
+    parallel_config: Mapping[str, Any] | None = None,
+) -> VisionParallelRunner:
+    """Create a unified VisionParallelRunner for DeepSeek-V4.1 vision tower + aligner."""
+    vcfg: DeepseekV41VisionConfig = holder.vision_cfg
+    ref = next(holder.vision_model.parameters())
+    r = vcfg.downsample_ratio
+    cfg_map: Mapping[str, Any] = (
+        raw_config if raw_config is not None else {"mm_encoder_parallel_mode": vcfg.encoder_parallel}
+    )
+    topology: Mapping[str, Any] = cfg_map if parallel_config is None else parallel_config
+    spec = VisionParallelSpec(
+        model_name="DeepSeek-V4.1",
+        num_heads=vcfg.num_heads,
+        out_hidden_size=vcfg.out_hidden_size,
+        patch_shape=(vcfg.num_channels, vcfg.patch_size, vcfg.patch_size),
+        default_mode="tp",
+        spatial_align=1,
+        sp_merge_unit=1,
+        attention_scope="frame",
+        allow_2d_grid=True,
+        allow_flat_pixels=True,
+        max_temporal_frames=1,
+        max_packed_patches=lambda: _VISION_BATCH_MAX_TOTAL_PATCHES,
+        tp_divisible_dims=(("intermediate_size", vcfg.intermediate_size),),
+        output_tokens_fn=lambda t, h, w, ratio=r: _deepseek_v41_slot_count(t, h, w, r=ratio),
+    )
+    runner = VisionParallelRunner.from_config(
+        cfg_map,
+        spec,
+        tp_rank=vcfg.tp_rank,
+        tp_size=vcfg.tp_size,
+        cp_rank=int(topology.get("cp_rank", 0)),
+        cp_size=int(topology.get("cp_size", 1)),
+        dtype=ref.dtype,
+        device=ref.device,
+    )
+
+    holder_ref = weakref.ref(holder)
+    vision_module = holder.vision_model
+
+    def _forward_chunk(local_patches: torch.Tensor, ctx: VisionBatchContext) -> torch.Tensor:
+        owner = holder_ref()
+        if owner is None:
+            raise RuntimeError("DeepSeek-V4.1 VisionParallelRunner owner has been garbage-collected")
+        hw_grids = [(h, w) for _t, h, w in ctx.grids]
+        extra = (ctx,) if ctx.sp_layout is not None else ()
+        tower_all = ctx.gather(owner.vision_model.forward_batch(local_patches, hw_grids, *extra))
+        feats = (
+            owner.aligner(tower_all, *hw_grids[0])
+            if len(hw_grids) == 1
+            else owner.aligner.forward_packed(tower_all, hw_grids)
+        )
+        del tower_all
+        special_tokens = torch.stack((owner.image_start, owner.image_newline, owner.image_end))
+        return _pack_vision_embeddings(feats, hw_grids, r, special_tokens)
+
+    return runner.bind(_forward_chunk, module=vision_module)
 
 
 class DeepseekV41ForCausalLM(PyModelBase):
@@ -4851,6 +4922,10 @@ class DeepseekV41ForCausalLM(PyModelBase):
         topology = config if parallel_config is None else parallel_config
         super().__init__()
         self.cfg = DeepseekV41Config.from_dict(config, topology)
+        # Validate vision config BEFORE constructing the full LLM graph (fail-fast).
+        self.vision_cfg = DeepseekV41VisionConfig.from_dict(config, topology)
+        if self.vision_cfg.enabled:
+            self.vision_cfg.validate()
         self.quant_mode = _detect_v41_quant_mode(config)
         dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
@@ -4868,9 +4943,9 @@ class DeepseekV41ForCausalLM(PyModelBase):
         # Vision tower (multimodal Phase 4). Built only when the checkpoint
         # carries a vision_config; text-only runs keep these as None and load
         # no vision tensors.
-        self.vision_cfg = DeepseekV41VisionConfig.from_dict(config, topology)
         self.vision_model: Optional[DeepseekV41VisionTower] = None
         self.aligner: Optional[DeepseekV41Aligner] = None
+        self.vision_runner: VisionParallelRunner | None = None
         if self.vision_cfg.enabled:
             self.vision_model = DeepseekV41VisionTower(self.vision_cfg, dtype, device)
             self.aligner = DeepseekV41Aligner(self.vision_cfg, dtype, device)
@@ -4880,101 +4955,43 @@ class DeepseekV41ForCausalLM(PyModelBase):
                     name,
                     nn.Parameter(torch.zeros(out_dim, dtype=dtype, device=device), requires_grad=False),
                 )
+            self.vision_runner = _build_deepseek_v41_vision_runner(self, config, topology)
             logger.info(
-                "DeepSeek-V4.1 vision tower enabled: layers=%d hidden=%d heads=%d patch=%d downsample=%d out=%d",
+                "DeepSeek-V4.1 vision tower enabled: layers=%d hidden=%d heads=%d patch=%d ratio=%d out=%d mode=%s",
                 self.vision_cfg.n_layers,
                 self.vision_cfg.hidden_size,
                 self.vision_cfg.num_heads,
                 self.vision_cfg.patch_size,
                 self.vision_cfg.downsample_ratio,
                 out_dim,
+                self.vision_runner.parallel_cfg.mode,
             )
+
+    @property
+    def encoder_parallel_cfg(self) -> EncoderParallelConfig | None:
+        return self.vision_runner.parallel_cfg if self.vision_runner is not None else None
 
     # -- multimodal encode ------------------------------------------------------
 
     def encode(self, pixel_values: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
-        """Encode images into the concatenated image-block embeddings.
-
-        Emits one row per **sentinel (129264)** position of every image block,
-        in prompt order: ``image_start`` → the aligner feature rows (row-pair
-        interleaved, N order) each followed by ``image_newline`` → ``image_end``.
-        Compressor-alignment pads (129265) are not emitted here;
-        ``prepare_multimodal_inputs`` scatters these rows at the matching
-        id-129264 positions (``merge_multimodal_embeddings``) and the C++ bridge
-        slices them per chunk.
-
-        ``pixel_values`` is the flattened patch batch (``(N, C, p, p)`` or
-        ``(N, C*p*p)``); ``grid`` is ``(num_images, 2)`` ``[n_vit_h, n_vit_w]``,
-        or a single flat row that is promoted to ``(1, -1)``. A row may carry a
-        leading THW column; only its last two entries (``n_vit_h, n_vit_w``) are
-        used.
-        """
-        if self.vision_model is None or self.aligner is None:
+        """Encode images into concatenated sentinel-129264 image-block embeddings via VisionParallelRunner."""
+        if self.vision_model is None or self.aligner is None or self.vision_runner is None:
             return torch.empty(0)
-        ref = next(self.vision_model.parameters())
-        patches = pixel_values.to(device=ref.device, dtype=ref.dtype)
-        if patches.dim() == 2:
-            patches = patches.reshape(
-                -1, self.vision_cfg.num_channels, self.vision_cfg.patch_size, self.vision_cfg.patch_size
-            )
         grid = torch.as_tensor(grid, dtype=torch.int64)
         if grid.dim() == 1:
-            # A single flat [n_vit_h, n_vit_w] (or THW) row: promote it to
-            # (1, -1) so the per-image loop below can index it.
             grid = grid.reshape(1, -1)
         if grid.dim() != 2:
             raise ValueError(
                 f"DeepSeek-V4.1 image_grid_thw must be 1D or 2D, got {grid.dim()}D with shape {tuple(grid.shape)}",
             )
-        # Each row is read from its trailing [n_vit_h, n_vit_w]; a leading THW
-        # column is tolerated and ignored. Reject short rows here instead of
-        # letting `row[-2]` silently read across rows below.
+        if grid.size(0) == 0:
+            return torch.empty(0)
         if grid.size(1) < 2:
             raise ValueError(
                 "DeepSeek-V4.1 image_grid_thw rows need at least 2 columns "
                 f"[n_vit_h, n_vit_w], got shape {tuple(grid.shape)}"
             )
-        r = self.vision_cfg.downsample_ratio
-        grids = [(int(row[-2]), int(row[-1])) for row in grid.tolist()]
-        if not grids:
-            return torch.empty(0)
-        patch_counts = [height * width for height, width in grids]
-        if any(min(shape) <= 0 for shape in grids) or sum(patch_counts) != patches.size(0):
-            raise ValueError("DeepSeek-V4.1 image grids must match the flattened patch batch")
-
-        cfg = self.vision_cfg
-        vision_model, aligner = self.vision_model, self.aligner
-        special_tokens = torch.stack((self.image_start, self.image_newline, self.image_end))
-
-        def _encode_local(local_patches: torch.Tensor, local_grids: list[tuple[int, int]]) -> torch.Tensor:
-            embeds = []
-            for tower_out, group in _run_vision_tower(vision_model, local_patches, local_grids):
-                if len(group) == 1:
-                    feats = aligner(tower_out, *group[0])
-                else:
-                    feats = aligner.forward_packed(tower_out, group)
-                del tower_out
-                embeds.append(_pack_vision_embeddings(feats, group, r, special_tokens))
-            return embeds[0] if len(embeds) == 1 else torch.cat(embeds)
-
-        if cfg.encoder_parallel == "dp" and cfg.tp_size > 1:
-            output_counts = [-(-height // r) * (-(-width // r) + 1) + 2 for height, width in grids]
-
-            def _run_local(local_patches: torch.Tensor, indices: list[int]) -> torch.Tensor:
-                return _encode_local(local_patches, [grids[i] for i in indices])
-
-            embeds = data_parallel_encode(
-                patches,
-                patch_counts,
-                output_counts,
-                run_local=_run_local,
-                output_shape=(aligner.out_dim,),
-                rank=cfg.tp_rank,
-                world_size=cfg.tp_size,
-            )
-            return embeds[0] if len(embeds) == 1 else torch.cat(embeds)
-
-        return _encode_local(patches, grids)
+        return self.vision_runner.encode(pixel_values, grid)
 
     # -- SupportsMultimodal protocol (xllm.python.models.multimodal) -------------
 

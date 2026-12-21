@@ -57,16 +57,17 @@ class KimiK3ForConditionalGeneration(PyModelBase):
     ) -> None:
         super().__init__()
         if language_model is None:
-            from xllm.python.models.kimi_k3_text import KimiK3ForCausalLM
-
-            # C++ publishes flat runtime/topology fields. Keep checkpoint-only
-            # nested configuration within this model's config-only factory.
             model_path = config.get("model_path")
             if model_path is not None:
                 with (Path(model_path) / "config.json").open() as source:
                     config = {**json.load(source), **config}
-            language_model = KimiK3ForCausalLM(config, parallel_config=parallel_config)
+        # Construct and validate vision parallelism BEFORE the full MoE language model (fail-fast).
         self.vision_model = KimiK3VisionModel(config, parallel_config=parallel_config)
+        self.vision_runner = self.vision_model.vision_runner
+        if language_model is None:
+            from xllm.python.models.kimi_k3_text import KimiK3ForCausalLM
+
+            language_model = KimiK3ForCausalLM(config, parallel_config=parallel_config)
         self.language_model = language_model
 
     @property
@@ -82,11 +83,7 @@ class KimiK3ForConditionalGeneration(PyModelBase):
 
     def encode(self, pixel_values: torch.Tensor, grid_thws: torch.Tensor) -> torch.Tensor:
         """Return full encoder rows in media order for executor chunk slicing."""
-        outputs = self.vision_model(pixel_values, grid_thws)
-        if not outputs:
-            reference = next(self.vision_model.parameters())
-            return reference.new_empty((0, self.vision_model.config.text_hidden_size))
-        return torch.cat(outputs, dim=0)
+        return self.vision_model.encode_packed(pixel_values, grid_thws)
 
     def encode_multimodal(self, data: MultimodalData, token_counts: EncoderTokenCounts) -> EncoderOutputs:
         """Split encoder rows by scheduled item counts, including video chunks."""

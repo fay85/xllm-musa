@@ -27,6 +27,8 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/distributed_runtime/engine_utils.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/model_loader.h"
 #include "core/runtime/forward_shared_memory_manager.h"
 #include "core/util/timer.h"
@@ -80,6 +82,17 @@ bool EncoderEngine::init_model() {
   tokenizer_args_ = model_loader->tokenizer_args();
   if (args_.vocab_size() <= 0) {
     args_.vocab_size(static_cast<int64_t>(tokenizer_->vocab_size()));
+  }
+  if (!worker_clients_.empty() && options_.dp_size() > 0 &&
+      options_.cp_size() > 0) {
+    const int32_t world_size = static_cast<int32_t>(worker_clients_.size());
+    const int32_t dp_local_size = world_size / options_.dp_size();
+    const int32_t tp_size = dp_local_size / options_.cp_size();
+    MultimodalConfig::get_instance().validate_vision_parallel(
+        args_,
+        ModelConfig::get_instance().model_impl(),
+        tp_size,
+        options_.cp_size());
   }
 
   std::vector<folly::SemiFuture<bool>> futures;

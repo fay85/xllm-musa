@@ -21,7 +21,7 @@ from typing import Protocol
 
 import torch
 
-from .sharding import shard_tensor
+from .sharding import shard_packed_tensor, shard_tensor
 
 
 class StateDictLike(Protocol):
@@ -175,6 +175,33 @@ class ScopedWeightLoader:
             self._shard(local_name, dim, rank, world_size, contiguous=False)
             if dim is not None
             else self.get_tensor(local_name)
+        )
+        _copy_parameter(param, value, self._prefix + local_name)
+
+    def load_packed_tensor(
+        self,
+        param: torch.Tensor,
+        local_name: str,
+        num_segments: int,
+        *,
+        dim: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+    ) -> None:
+        """Copy an equally segmented packed checkpoint tensor (e.g. Q|K|V) into ``param``."""
+        raw = self.get_tensor(local_name)
+        value = (
+            shard_packed_tensor(
+                raw,
+                num_segments,
+                dim,
+                rank,
+                world_size,
+                name=self._prefix + local_name,
+                contiguous=False,
+            )
+            if world_size > 1
+            else raw
         )
         _copy_parameter(param, value, self._prefix + local_name)
 

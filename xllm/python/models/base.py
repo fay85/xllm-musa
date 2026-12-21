@@ -24,16 +24,15 @@ PyCausalLM no longer calls model.forward() directly.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from xllm.python.model_loader import StateDictLike
+    from xllm.python.models.vision_parallel import VisionParallelRunner
 
 
 def pick_config_value(config: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
@@ -48,10 +47,10 @@ def vision_spatial_position_ids(
     patch_height: int, patch_width: int, merge_size: int, device: torch.device
 ) -> torch.Tensor:
     """Return row and column IDs in spatial merge order."""
-    vertical = torch.arange(patch_height, device=device).unsqueeze(1).expand(-1, patch_width)
-    horizontal = torch.arange(patch_width, device=device).unsqueeze(0).expand(patch_height, -1)
+    vertical = torch.arange(patch_height, device=device).unsqueeze(1).expand(-1, w := patch_width)
+    horizontal = torch.arange(w, device=device).unsqueeze(0).expand(patch_height, -1)
     ids = torch.stack((vertical, horizontal), dim=-1)
-    merged_shape = (patch_height // merge_size, merge_size, patch_width // merge_size, merge_size, 2)
+    merged_shape = (patch_height // merge_size, merge_size, w // merge_size, merge_size, 2)
     return ids.reshape(merged_shape).transpose(1, 2).reshape(-1, 2)
 
 
@@ -66,6 +65,7 @@ class PyModelBase(nn.Module):
 
     model: nn.Module
     lm_head: nn.Module | None
+    vision_runner: VisionParallelRunner | None = None
 
     @classmethod
     def supports_rolling_weight(cls, config: dict) -> bool:
@@ -134,3 +134,18 @@ class PyModelBase(nn.Module):
     ) -> None:
         """Adapt loaded draft weights to the reference model's runtime basis."""
         del reference_model_path
+
+    def profile_vision_encoder(
+        self,
+        *,
+        probe_grids: Sequence[Sequence[Sequence[int]]] | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        force: bool = False,
+    ) -> None:
+        """Calibrate dynamic vision encoder cost model when a VisionParallelRunner is attached."""
+        if self.vision_runner is not None:
+            self.vision_runner.profile(
+                probe_grids=probe_grids,
+                clock_fn=clock_fn,
+                force=force,
+            )

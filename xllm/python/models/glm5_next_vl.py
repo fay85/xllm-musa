@@ -53,9 +53,8 @@ from safetensors import safe_open
 
 from xllm.python import distributed, kernels
 from xllm.python.layers import ColumnParallelLinear, RowParallelLinear
-from xllm.python.model_loader import StateDictLike
+from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.model_loader.module_loaders import quant_description_weight_is_quantized, read_quant_description
-from xllm.python.models.base import vision_spatial_position_ids
 from xllm.python.models.glm5_next import (
     Glm5NextConfig,
     Glm5NextForCausalLM,
@@ -70,7 +69,16 @@ from xllm.python.models.multimodal import (
     encode_batched_vision,
     merge_multimodal_embeddings,
 )
-from xllm.python.models.vision_parallel import data_parallel_encode
+from xllm.python.models.vision_parallel import (
+    EncoderParallelConfig,
+    EncoderParallelMode,
+    SequenceParallelLayout,
+    VisionBatchContext,
+    VisionParallelRunner,
+    VisionParallelSpec,
+    build_spatial_merge_pos_ids,
+    vision_varlen_attention,
+)
 
 # ---------------------------------------------------------------------------
 # Position helpers (mirror transformers.vision_utils, pure-tensor, no dep)
@@ -100,20 +108,10 @@ def _validated_vision_grids(grid_thw: torch.Tensor, spatial_merge_size: int) -> 
 
 
 def get_vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int) -> torch.Tensor:
-    """(row, col) position ids for the vision RoPE.
-
-    Returns ``(total_tokens, 2)`` long. Each image contributes
-    ``T * H * W`` tokens (before spatial merge); the rotary embedding is
-    applied per-patch, and the spatial merge happens later via the Conv2d
-    downsample + merger.
-    """
-    device = grid_thw.device
-    position_ids: list[torch.Tensor] = []
-    for t, h, w in _validated_vision_grids(grid_thw, spatial_merge_size):
-        t, h, w = int(t), int(h), int(w)
-        ids = vision_spatial_position_ids(h, w, spatial_merge_size, device)
-        position_ids.append(ids.repeat(t, 1))
-    return torch.cat(position_ids, dim=0)
+    """(row, col) position ids for the vision RoPE (``(total_tokens, 2)`` long)."""
+    return build_spatial_merge_pos_ids(
+        _validated_vision_grids(grid_thw, spatial_merge_size), spatial_merge_size, grid_thw.device
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +447,7 @@ class VisionAttention(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: list[int],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        sp_layout: SequenceParallelLayout | None = None,
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
         # Reshape over the LOCAL heads (num_heads_local); the qkv
@@ -462,7 +461,7 @@ class VisionAttention(nn.Module):
         cos, sin = position_embeddings
         query_states, key_states = _apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
 
-        if self.reference_math:
+        if self.reference_math and sp_layout is None:
             attention_chunks = []
             start = 0
             for end in cu_seqlens:
@@ -471,18 +470,18 @@ class VisionAttention(nn.Module):
                 probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
                 attention_chunks.append(torch.matmul(probs, v).transpose(0, 1))
                 start = end
-            attn_output = torch.cat(attention_chunks)
+            attn_output = torch.cat(attention_chunks).reshape(seq_length, -1).contiguous()
         else:
-            attn_output = kernels.packed_infer_attention(
-                query_states.contiguous(),
-                key_states.contiguous(),
-                value_states.contiguous(),
-                actual_seq_lengths=cu_seqlens,
-                num_heads=self.num_heads_local,
-                num_key_value_heads=self.num_heads_local,
+            attn_output = vision_varlen_attention(
+                query_states,
+                key_states,
+                value_states,
+                cu_seqlens_end=cu_seqlens,
                 scale=self.scaling,
+                backend="packed_infer",
+                sp_layout=sp_layout,
             )
-        return self.proj(attn_output.reshape(seq_length, -1).contiguous())
+        return self.proj(attn_output)
 
 
 class VisionMLP(nn.Module):
@@ -555,11 +554,13 @@ class VisionBlock(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: list[int],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        sp_layout: SequenceParallelLayout | None = None,
     ) -> torch.Tensor:
         attn_output = self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
             position_embeddings=position_embeddings,
+            sp_layout=sp_layout,
         )
         normalized, residual = self.norm2(hidden_states, residual=attn_output)
         return residual + self.mlp(normalized)
@@ -694,23 +695,15 @@ class Glm5NextVisionModel(nn.Module):
 
     # -- forward -----------------------------------------------------------
 
-    def forward(
+    def _forward_tokens(
         self,
-        hidden_states: torch.Tensor,
-        grid_thw: torch.Tensor,
-    ) -> VisionModelOutput:
-        """Run the vision tower.
-
-        Args:
-            hidden_states: ``pixel_values`` reshaped to
-                ``(total_patches, in_channels * temporal_patch_size *
-                patch_size * patch_size)``.
-            grid_thw: ``(num_images, 3)`` T/H/W per image.
-        """
-        position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size)
-        cu_seqlens = get_vision_cu_seqlens(grid_thw)[1:].tolist()
-
-        hidden_states = self.patch_embed(hidden_states)
+        pixel_values: torch.Tensor,
+        position_ids: torch.Tensor,
+        cu_seqlens: list[int],
+        *,
+        sp_layout: SequenceParallelLayout | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_states = self.patch_embed(pixel_values)
         rotary_emb = self.rotary_pos_emb(position_ids)
         emb = torch.cat((rotary_emb, rotary_emb), dim=-1)
         rotary_dtype = torch.float32 if self.cfg.fp32_rotary else hidden_states.dtype
@@ -721,157 +714,106 @@ class Glm5NextVisionModel(nn.Module):
                 hidden_states,
                 cu_seqlens=cu_seqlens,
                 position_embeddings=position_embeddings,
+                sp_layout=sp_layout,
             )
 
         hidden_states = self.post_layernorm(hidden_states)
-
-        # Spatial merge via Conv2d downsample.
         hidden_states = hidden_states.view(
-            -1, self.spatial_merge_size, self.spatial_merge_size, hidden_states.shape[-1]
+            -1,
+            self.spatial_merge_size,
+            self.spatial_merge_size,
+            hidden_states.shape[-1],
+        ).permute(0, 3, 1, 2)
+        downsampled = self.downsample(hidden_states).view(-1, self.cfg.out_hidden_size)
+        return downsampled, self.merger(downsampled)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        grid_thw: torch.Tensor | VisionBatchContext,
+    ) -> VisionModelOutput:
+        """Run the vision tower on either a raw ``grid_thw`` tensor or a pre-parsed ``VisionBatchContext``."""
+        if isinstance(grid_thw, VisionBatchContext):
+            position_ids = grid_thw.shard(
+                build_spatial_merge_pos_ids(
+                    grid_thw.grids, self.spatial_merge_size, self.rotary_pos_emb.inv_freq.device
+                )
+            )
+            cu_seqlens, sp_layout = grid_thw.cu_seqlens_end, grid_thw.sp_layout
+        else:
+            position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size)
+            cu_seqlens, sp_layout = get_vision_cu_seqlens(grid_thw)[1:].tolist(), None
+        downsampled, merged_hidden_states = self._forward_tokens(
+            hidden_states, position_ids, cu_seqlens, sp_layout=sp_layout
         )
-        hidden_states = hidden_states.permute(0, 3, 1, 2)
-        hidden_states = self.downsample(hidden_states).view(-1, self.cfg.out_hidden_size)
-
-        merged_hidden_states = self.merger(hidden_states)
-
         return VisionModelOutput(
-            last_hidden_state=hidden_states,
+            last_hidden_state=downsampled,
             pooler_output=merged_hidden_states,
         )
 
     # -- weight loading ----------------------------------------------------
 
     def load_weights(self, state_dicts: Sequence[StateDictLike], prefix: str = "model.visual.") -> None:
-        """Load HF checkpoint weights into this vision tower.
-
-        ``state_dicts`` is the list of ``StateDict`` objects from the xLLM weight
-        loader. ``prefix`` is the key prefix in the checkpoint (``model.visual.``
-        for a full GLM-5.3-Flash-VL checkpoint).
-        """
-
-        def find(name: str):
-            full = prefix + name
-            for sd in state_dicts:
-                if sd.has(full):
-                    return sd
-            return None
-
-        def load_tensor(name: str) -> torch.Tensor:
-            sd = find(name)
-            assert sd is not None, f"checkpoint tensor not found: {prefix + name}"
-            return sd.get_tensor(prefix + name)
-
-        def copy_in(param_name: str, tensor: torch.Tensor) -> None:
-            param = self.get_parameter(param_name)
-            param.data.copy_(tensor.to(dtype=param.dtype, device=param.device))
-
+        """Load HF checkpoint weights into this vision tower via ``ScopedWeightLoader``."""
+        weights = ScopedWeightLoader(state_dicts, prefix=prefix)
+        params: dict[str, torch.Tensor] = dict(self.named_parameters())
         tp = self.cfg.tp_size
         rank = self.cfg.tp_rank
 
-        def shard(t: torch.Tensor, dim: int) -> torch.Tensor:
-            """Narrow ``t`` to this rank's contiguous slice along ``dim``.
+        def copy(name: str, *, dim: int | None = None) -> None:
+            weights.load_tensor(
+                params[name],
+                name,
+                dim=dim if tp > 1 else None,
+                rank=rank,
+                world_size=tp,
+            )
 
-            Mirrors ``W8A8WeightLoader.shard`` / the LLM loader. At ``tp==1`` it
-            is a no-op so the byte-identical replicated load is preserved.
-            """
-            if tp <= 1:
-                return t
-            cs = t.size(dim) // tp
-            return t.narrow(dim, rank * cs, cs).contiguous()
+        def copy_qkv(name: str) -> None:
+            weights.load_packed_tensor(params[name], name, 3, rank=rank, world_size=tp)
 
-        def shard_qkv(t: torch.Tensor) -> torch.Tensor:
-            """Shard the merged qkv weight/bias per-head across TP ranks.
+        def copy_gate_up(scope: str, suffix: str = "weight") -> None:
+            target = f"{scope}gate_up_proj.{suffix}"
+            weights.load_fused(
+                params[target],
+                (f"{scope}gate_proj.{suffix}", f"{scope}up_proj.{suffix}"),
+                target,
+                rank=rank,
+                world_size=tp,
+            )
 
-            The checkpoint layout is ``[q(num_heads*hd) | k(...) | v(...)]``
-            along dim 0 (the output dim of the ``nn.Linear(dim, 3*dim)``). A
-            contiguous ``shard(t, dim=0)`` would split across the q/k boundary
-            (rank 0 of a tp=3 run would own all of q and nothing of k/v), so
-            each third is narrowed to this rank's head block SEPARATELY and
-            re-cat'd, giving the local layout ``[q_local | k_local | v_local]``
-            that matches the ``reshape(seq, 3, num_heads_local, head_dim)`` in
-            :meth:`VisionAttention.forward`. Mirrors the KDA conv1d / MoE
-            gate_up shard-then-cat fix in ``glm5_next.py``. At ``tp==1`` the
-            shard is a no-op, leaving the merged tensor byte-identical.
-            """
-            if tp <= 1:
-                return t
-            third = t.size(0) // 3
-            parts = [shard(t.narrow(0, j * third, third), dim=0) for j in range(3)]
-            return torch.cat(parts, dim=0).contiguous()
+        # patch_embed (Conv3d, replicated).
+        copy("patch_embed.proj.weight")
+        copy("patch_embed.proj.bias")
 
-        # patch_embed (Conv3d, REPLICATED — Conv TP-sharding is non-standard).
-        copy_in("patch_embed.proj.weight", load_tensor("patch_embed.proj.weight"))
-        copy_in("patch_embed.proj.bias", load_tensor("patch_embed.proj.bias"))
-
-        # blocks
         for i in range(self.cfg.depth):
             p = f"blocks.{i}."
-            # norms (RMSNorm, replicated).
-            copy_in(p + "norm1.weight", load_tensor(p + "norm1.weight"))
-            copy_in(p + "norm2.weight", load_tensor(p + "norm2.weight"))
-            copy_in(p + "attn.q_norm.weight", load_tensor(p + "attn.q_norm.weight"))
-            copy_in(p + "attn.k_norm.weight", load_tensor(p + "attn.k_norm.weight"))
-            # attn.qkv: ColumnParallelLinear — shard the merged qkv per-head.
-            copy_in(p + "attn.qkv.weight", shard_qkv(load_tensor(p + "attn.qkv.weight")))
-            # attn.proj: RowParallelLinear — shard the INPUT dim (dim 1); the
-            # The replicated output bias is included in rank zero's GEMM.
-            copy_in(p + "attn.proj.weight", shard(load_tensor(p + "attn.proj.weight"), dim=1))
-            # mlp.gate/up: ColumnParallelLinear — shard the intermediate (dim 0).
-            copy_in(
-                p + "mlp.gate_up_proj.weight",
-                torch.cat(
-                    (
-                        shard(load_tensor(p + "mlp.gate_proj.weight"), dim=0),
-                        shard(load_tensor(p + "mlp.up_proj.weight"), dim=0),
-                    ),
-                    dim=0,
-                ),
-            )
-            # mlp.down_proj: RowParallelLinear — shard the input dim (dim 1);
-            # bias replicated.
-            copy_in(p + "mlp.down_proj.weight", shard(load_tensor(p + "mlp.down_proj.weight"), dim=1))
+            copy(p + "norm1.weight")
+            copy(p + "norm2.weight")
+            copy(p + "attn.q_norm.weight")
+            copy(p + "attn.k_norm.weight")
+            copy_qkv(p + "attn.qkv.weight")
+            copy(p + "attn.proj.weight", dim=1)
+            copy_gate_up(p + "mlp.")
+            copy(p + "mlp.down_proj.weight", dim=1)
             if self.cfg.attention_bias:
-                # qkv bias follows the same per-head shard as the weight; the
-                # gate/up ColumnParallel biases also shard on dim 0; the
-                # RowParallel (proj, down_proj) biases are replicated.
-                copy_in(p + "attn.qkv.bias", shard_qkv(load_tensor(p + "attn.qkv.bias")))
-                copy_in(p + "attn.proj.bias", load_tensor(p + "attn.proj.bias"))
-                copy_in(
-                    p + "mlp.gate_up_proj.bias",
-                    torch.cat(
-                        (
-                            shard(load_tensor(p + "mlp.gate_proj.bias"), dim=0),
-                            shard(load_tensor(p + "mlp.up_proj.bias"), dim=0),
-                        ),
-                        dim=0,
-                    ),
-                )
-                copy_in(p + "mlp.down_proj.bias", load_tensor(p + "mlp.down_proj.bias"))
+                copy_qkv(p + "attn.qkv.bias")
+                copy(p + "attn.proj.bias")
+                copy_gate_up(p + "mlp.", "bias")
+                copy(p + "mlp.down_proj.bias")
 
-        # post_layernorm (RMSNorm, replicated).
-        copy_in("post_layernorm.weight", load_tensor("post_layernorm.weight"))
-
-        # downsample (Conv2d, REPLICATED).
-        copy_in("downsample.weight", load_tensor("downsample.weight"))
-        copy_in("downsample.bias", load_tensor("downsample.bias"))
+        copy("post_layernorm.weight")
+        copy("downsample.weight")
+        copy("downsample.bias")
 
         # Merger proj is column-sharded and gathered before LayerNorm; gate/up
         # are packed from separately sharded checkpoint tensors. Down projection
         # shards dim 1. The GLM merger has no projection biases.
-        copy_in("merger.proj.weight", shard(load_tensor("merger.proj.weight"), dim=0))
-        copy_in("merger.post_projection_norm.weight", load_tensor("merger.post_projection_norm.weight"))
-        copy_in("merger.post_projection_norm.bias", load_tensor("merger.post_projection_norm.bias"))
-        copy_in(
-            "merger.gate_up_proj.weight",
-            torch.cat(
-                (
-                    shard(load_tensor("merger.gate_proj.weight"), dim=0),
-                    shard(load_tensor("merger.up_proj.weight"), dim=0),
-                ),
-                dim=0,
-            ),
-        )
-        copy_in("merger.down_proj.weight", shard(load_tensor("merger.down_proj.weight"), dim=1))
+        copy("merger.proj.weight", dim=0)
+        copy("merger.post_projection_norm.weight")
+        copy("merger.post_projection_norm.bias")
+        copy_gate_up("merger.")
+        copy("merger.down_proj.weight", dim=1)
 
         # ViT RowParallelLinear: do NOT call ``process_weights_after_loading``
         # (which would transpose + Fractal-NZ-cast the weight and route forward
@@ -959,22 +901,52 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
 
     def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         nn.Module.__init__(self)
+        topology = config if parallel_config is None else parallel_config
         tcfg = Glm5NextConfig.from_dict(config, parallel_config)
         vcfg = Glm5NextVisionConfig.from_dict(config.get("vision_config", config))
-        if config.get("enable_mm_encoder_dp", False):
-            vcfg.encoder_dp_size, vcfg.encoder_dp_rank = tcfg.tp_size, tcfg.tp_rank
-            vcfg.tp_size, vcfg.tp_rank = 1, 0
-        else:
-            vcfg.tp_size, vcfg.tp_rank = tcfg.tp_size, tcfg.tp_rank
-
         dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
         self.dtype = dtype
         self.device = device
 
+        patch_dim = vcfg.in_channels * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size
+        supported_modes: tuple[EncoderParallelMode, ...] = ("replicated", "tp", "dp", "sp", "auto")
+        spec = VisionParallelSpec(
+            model_name="GLM-5.3-VL",
+            num_heads=vcfg.num_heads,
+            out_hidden_size=vcfg.out_hidden_size,
+            patch_shape=(patch_dim,),
+            default_mode="tp",
+            supported_modes=supported_modes,
+            spatial_align=vcfg.spatial_merge_size,
+            sp_merge_unit=vcfg.spatial_merge_size * vcfg.spatial_merge_size,
+            attention_scope="frame",
+            tp_divisible_dims=(
+                ("intermediate_size", vcfg.intermediate_size),
+                ("merger_context_dim", vcfg.merger_context_dim()),
+                ("out_hidden_size", vcfg.out_hidden_size),
+            ),
+        )
+        self.vision_runner = VisionParallelRunner.from_config(
+            config,
+            spec,
+            tp_rank=tcfg.tp_rank,
+            tp_size=tcfg.tp_size,
+            cp_rank=int(topology.get("cp_rank", 0)),
+            cp_size=int(topology.get("cp_size", 1)),
+            dtype=dtype,
+            device=device,
+        )
+        parallel_cfg = self.vision_runner.parallel_cfg
+        vcfg.encoder_dp_size = parallel_cfg.world_size if parallel_cfg.mode in ("dp", "auto") else 1
+        vcfg.encoder_dp_rank = parallel_cfg.rank if parallel_cfg.mode in ("dp", "auto") else 0
+        vcfg.tp_size = self.vision_runner.tower_tp_size
+        vcfg.tp_rank = self.vision_runner.tower_tp_rank
+
         # --- Vision tower ---
         self.vision_cfg = vcfg
         self.vision_model = Glm5NextVisionModel(vcfg, dtype=dtype, device=device)
+        self.vision_runner.bind(self._forward_vision_context, module=self.vision_model)
 
         # --- Language model ---
         self.text_cfg = tcfg
@@ -1015,73 +987,32 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
     # Connection logic: ViT → LLM
     # ------------------------------------------------------------------
 
+    @property
+    def encoder_parallel_cfg(self) -> EncoderParallelConfig:
+        return self.vision_runner.parallel_cfg
+
+    def _apply_output_rotation(self, features: torch.Tensor) -> torch.Tensor:
+        if self._vision_output_rotation is None:
+            return features
+        if features.shape[-1] != self._vision_output_rotation.shape[0]:
+            raise ValueError("GLM vision feature width does not match global_rotation")
+        return (features.float() @ self._vision_output_rotation).to(dtype=features.dtype)
+
+    def _forward_vision_context(self, local_pixels: torch.Tensor, ctx: VisionBatchContext) -> torch.Tensor:
+        return ctx.gather(self._apply_output_rotation(self.vision_model(local_pixels, ctx).pooler_output))
+
     def encode(
         self,
         pixel_values: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        """Stage 1: vision encode → image_embeds.
-
-        Args:
-            pixel_values: ``(total_patches, C*t*p*p)`` flattened patches.
-            grid_thw: ``(num_images, 3)`` T/H/W per image.
-
-        Returns:
-            ``image_embeds`` of shape ``(total_image_tokens, out_hidden_size)``
-            where ``total_image_tokens = sum(grid_thw.prod(-1) // merge**2)``.
-        """
-        if grid_thw.ndim != 2 or grid_thw.shape[1] != 3:
-            raise ValueError("GLM vision expects [items, 3] grids")
-        pixel_values = pixel_values.type(self.vision_model.dtype)
-        if self.vision_cfg.encoder_dp_size > 1:
-            features = self._encode_data_parallel(pixel_values, grid_thw)
-        else:
-            features = self.vision_model(pixel_values, grid_thw).pooler_output
-        if self._vision_output_rotation is not None:
-            if features.shape[-1] != self._vision_output_rotation.shape[0]:
-                raise ValueError("GLM vision feature width does not match global_rotation")
-            features = (features.float() @ self._vision_output_rotation).to(dtype=features.dtype)
-        return features
-
-    def _encode_data_parallel(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
-        """Validate grids and encode whole media items on text TP ranks.
-
-        Like vLLM's mRoPE vision DP, assign largest items first by patch count.
-        Images and video grids stay whole so RoPE and spatial merging retain
-        their existing semantics. Idle ranks skip the tower but join AllGather.
-
-        All ranks in the text TP group must call this method in the same order
-        with identical global pixels, grids and item order. VLMEngine's
-        execute_batch sends the same ForwardInput to every TP/CP worker in a
-        model replica; the encoder input gather preserves that media order.
-        Local shape checks below do not verify agreement across ranks. Any
-        other caller must preserve this replicated-input contract so that
-        every rank derives the same assignments and gather row counts.
-
-        This path shards tower computation, not pixel transport or storage:
-        each rank retains the full pixel input, and may concatenate its local
-        slices. Sending only local pixels would require an upstream transport
-        protocol carrying the global grids and assignment metadata; passing
-        pre-sharded inputs to this method is not supported.
-        """
-        merge_size = self.vision_cfg.spatial_merge_size
-        grids = _validated_vision_grids(grid_thw, merge_size)
-        patch_counts = [math.prod(grid) for grid in grids]
-        output_counts = [count // (merge_size * merge_size) for count in patch_counts]
-
-        def _run_local(local_pixels: torch.Tensor, indices: list[int]) -> torch.Tensor:
-            return self.vision_model(local_pixels, grid_thw[indices]).pooler_output
-
-        outputs = data_parallel_encode(
-            pixel_values,
-            patch_counts,
-            output_counts,
-            run_local=_run_local,
-            output_shape=(self.vision_cfg.out_hidden_size,),
-            rank=self.vision_cfg.encoder_dp_rank,
-            world_size=self.vision_cfg.encoder_dp_size,
-        )
-        return torch.cat(outputs, dim=0) if outputs else pixel_values.new_empty((0, self.vision_cfg.out_hidden_size))
+        """Stage 1: vision encode → image_embeds via VisionParallelRunner."""
+        # Keep zero-host-sync passthrough for replicated/tp so default TP encode never calls
+        # grid_thw.cpu().tolist() before the tower (contract pinned by test_glm5_next_vision_precision).
+        if self.vision_runner.parallel_cfg.mode in ("replicated", "tp"):
+            features = self.vision_model(pixel_values.type(self.vision_model.dtype), grid_thw).pooler_output
+            return self._apply_output_rotation(features)
+        return self.vision_runner.encode(pixel_values, grid_thw)
 
     def encode_multimodal(self, data: MultimodalData, token_counts: EncoderTokenCounts) -> EncoderOutputs:
         return encode_batched_vision(self.encode, data, token_counts)

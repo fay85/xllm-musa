@@ -1125,9 +1125,7 @@ def _(x: torch.Tensor, group_name: str = "tp") -> None:
     return None
 
 
-def _gather_contiguous(
-    x: torch.Tensor, dim: int, world_size: int, group: ProcessGroup
-) -> torch.Tensor:
+def _gather_contiguous(x: torch.Tensor, dim: int, world_size: int, group: ProcessGroup) -> torch.Tensor:
     """Gather rows directly, including batch-one sequences without a final cat."""
     normalized_dim = dim if dim >= 0 else x.dim() + dim
     if not 0 <= normalized_dim < x.dim():
@@ -1224,32 +1222,31 @@ def all_gather_variable(
     rank: int,
     group_name: str,
 ) -> torch.Tensor:
-    group = _require_group(x, group_name)
-    if group.size() != len(token_counts):
-        raise RuntimeError(
-            f"{group_name} size mismatch: group has {group.size()} ranks, "
-            f"but token_counts has {len(token_counts)} entries"
-        )
-    if not 0 <= rank < len(token_counts):
-        raise RuntimeError(f"invalid {group_name} rank {rank}")
+    world_size = len(token_counts)
+    if world_size == 0 or not 0 <= rank < world_size:
+        raise RuntimeError(f"invalid {group_name} rank {rank} for {world_size} ranks")
 
     local_tokens = token_counts[rank]
     if local_tokens < 0 or local_tokens > x.shape[0]:
         raise RuntimeError(f"invalid local token count {local_tokens} for input with {x.shape[0]} rows")
+    if world_size == 1:
+        return x[:local_tokens].clone()
+
     padded_tokens = max(max(token_counts, default=0), 1)
-    padded_shape = list(x.shape)
-    padded_shape[0] = padded_tokens
-    padded = x.new_zeros(padded_shape)
+    padded = x.new_zeros((padded_tokens, *x.shape[1:]))
     if local_tokens:
         padded[:local_tokens].copy_(x[:local_tokens])
 
-    chunks = [torch.empty_like(padded) for _ in token_counts]
-    dist.all_gather(chunks, padded, group=group)
-    valid_chunks = [chunk[:count] for chunk, count in zip(chunks, token_counts) if count]
+    gathered = (
+        tp_all_gather(padded, dim=0, world_size=world_size)
+        if group_name == "tp"
+        else all_gather(padded, dim=0, world_size=world_size, group_name=group_name)
+    )
+    valid_chunks = [
+        gathered[src * padded_tokens : src * padded_tokens + count] for src, count in enumerate(token_counts) if count
+    ]
     if not valid_chunks:
-        empty_shape = list(x.shape)
-        empty_shape[0] = 0
-        return x.new_empty(empty_shape)
+        return x.new_empty((0, *x.shape[1:]))
     return torch.cat(valid_chunks, dim=0)
 
 
@@ -1419,6 +1416,8 @@ def _prepare_all_to_all_4d(x: torch.Tensor, scatter_idx: int, gather_idx: int, w
     bs, seqlen, heads, width = x.shape
     if scatter_idx == 2:
         return x.reshape(bs, seqlen, world_size, heads // world_size, width).transpose(0, 2).contiguous()
+    if bs == 1:
+        return x.reshape(world_size, seqlen // world_size, heads, width).contiguous()
     return x.reshape(bs, world_size, seqlen // world_size, heads, width).transpose(0, 3).transpose(0, 1).contiguous()
 
 
@@ -1433,6 +1432,13 @@ def _finish_all_to_all_4d(
             .transpose(0, 1)
             .contiguous()
             .reshape(bs, seqlen * world_size, heads // world_size, width)
+        )
+    if bs == 1:
+        return (
+            output.reshape(world_size, seqlen // world_size, heads, width)
+            .transpose(0, 1)
+            .contiguous()
+            .reshape(1, seqlen // world_size, heads * world_size, width)
         )
     return (
         output.reshape(heads * world_size, seqlen // world_size, bs, width)
@@ -1449,12 +1455,8 @@ def _all_to_all_4D(
     _all_to_all_4D_shape(x, scatter_idx, gather_idx, world_size)
     if world_size == 1:
         return x.clone()
-    group = _require_group(x, group_name)
-    if group.size() != world_size:
-        raise RuntimeError(f"{group_name} world-size mismatch: expected {world_size}, got {group.size()}")
     input_t = _prepare_all_to_all_4d(x, scatter_idx, gather_idx, world_size)
-    output = torch.empty_like(input_t)
-    dist.all_to_all_single(output, input_t, group=group)
+    output = all_to_all(input_t, world_size, group_name)
     return _finish_all_to_all_4d(output, tuple(x.shape), scatter_idx, world_size)
 
 
@@ -1466,18 +1468,26 @@ def _all_to_all_4D_fake(
     return x.new_empty(_all_to_all_4D_shape(x, scatter_idx, gather_idx, world_size))
 
 
-def all_to_all_4D(x: torch.Tensor, scatter_idx: int, gather_idx: int, group_name: str) -> torch.Tensor:
+def all_to_all_4D(
+    x: torch.Tensor,
+    scatter_idx: int,
+    gather_idx: int,
+    group_name: str,
+    world_size: int | None = None,
+) -> torch.Tensor:
     """Reshard [B, S, H, D], preserving the public four-argument API.
 
     Resolve SP size before the graph operator. Missing or single-rank groups
-    keep the original identity fast path; the fake kernel needs no group state.
+    keep the original identity fast path; explicit ``world_size`` allows callers
+    such as ``tp`` to use native runtime groups without Python rendezvous state.
     """
-    group = named_group(group_name, x.device)
-    if group is None:
-        return x
     if x.dim() != 4:
         raise RuntimeError(f"all_to_all_4D: input must be 4D, got dim={x.dim()}")
-    world_size = group.size()
+    if world_size is None:
+        group = named_group(group_name, x.device)
+        if group is None:
+            return x
+        world_size = group.size()
     if world_size == 1:
         return x
     return _all_to_all_4D(x, scatter_idx, gather_idx, group_name, world_size)

@@ -20,10 +20,7 @@ model's ``load_weights``, independent of how the weights are copied in.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    import torch
+import torch
 
 
 def _validate_gqa_kv_split(n_kv_heads: int, tp_size: int) -> None:
@@ -101,3 +98,42 @@ def shard_tensor(
     chunk_size = t.size(dim) // world_size
     shard = t.narrow(dim, rank * chunk_size, chunk_size)
     return shard.contiguous() if contiguous else shard
+
+
+def shard_packed_tensor(
+    t: torch.Tensor,
+    num_segments: int,
+    dim: int,
+    rank: int,
+    world_size: int,
+    *,
+    name: str = "packed tensor",
+    contiguous: bool = True,
+) -> torch.Tensor:
+    """Shard an equally segmented packed tensor (e.g. Q|K|V or Gate|Up) per segment along ``dim``."""
+    if num_segments <= 0:
+        raise ValueError(f"cannot shard {name}: num_segments must be positive, got {num_segments}")
+    if world_size <= 0:
+        raise ValueError(f"cannot shard {name}: world_size must be positive, got {world_size}")
+    if not 0 <= rank < world_size:
+        raise ValueError(f"cannot shard {name}: rank {rank} out of range for world_size {world_size}")
+    if world_size == 1:
+        return t
+    if t.size(dim) % (num_segments * world_size):
+        raise ValueError(
+            f"cannot shard {name} (dim {dim}, size {t.size(dim)}) across {num_segments} segments * {world_size} ranks"
+        )
+    seg_size = t.size(dim) // num_segments
+    parts = [
+        shard_tensor(
+            t.narrow(dim, idx * seg_size, seg_size),
+            dim,
+            rank,
+            world_size,
+            name=name,
+            contiguous=False,
+        )
+        for idx in range(num_segments)
+    ]
+    packed = torch.cat(parts, dim=dim)
+    return packed.contiguous() if contiguous else packed

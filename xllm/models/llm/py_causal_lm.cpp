@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "models/llm/py_causal_lm.h"
 
+#include <c10/core/DeviceGuard.h>
 #include <glog/logging.h>
 #include <pybind11/stl.h>
 #include <torch/python.h>
@@ -40,6 +41,7 @@ limitations under the License.
 #include "core/framework/weight_streaming/weight_stream_runtime.h"
 #include "core/platform/platform.h"
 #include "core/util/pybind_helper.h"
+#include "core/util/scope_guard.h"
 #include "core/util/utils.h"
 #include "models/llm/lora_bootstrap.h"
 #include "models/py_model_helper.h"
@@ -634,9 +636,16 @@ py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
   d["instance_role"] = DisaggPDConfig::get_instance().instance_role();
   d["enable_eplb"] = EPLBConfig::get_instance().enable_eplb();
-  d["use_ctc"] = MultimodalConfig::get_instance().use_ctc();
-  d["enable_mm_encoder_dp"] =
-      MultimodalConfig::get_instance().enable_mm_encoder_dp();
+  const auto& multimodal_config = MultimodalConfig::get_instance();
+  d["use_ctc"] = multimodal_config.use_ctc();
+  d["enable_mm_encoder_dp"] = multimodal_config.enable_mm_encoder_dp();
+  d["enable_mm_encoder_profile"] =
+      multimodal_config.enable_mm_encoder_profile();
+  d["mm_encoder_parallel_mode"] = multimodal_config.mm_encoder_parallel_mode();
+  d["mm_encoder_imbalance_threshold"] =
+      multimodal_config.mm_encoder_imbalance_threshold();
+  d["mm_encoder_sp_min_patches"] =
+      multimodal_config.mm_encoder_sp_min_patches();
   d["redundant_experts_num"] =
       EPLBConfig::get_instance().redundant_experts_num();
   d["eplb_use_decode_only_load"] =
@@ -812,6 +821,15 @@ void PyCausalLM::load_model(std::unique_ptr<ModelLoader> loader) {
     // draft trained against; fuse that transform into the draft's weights.
     py_model_.attr("adapt_weights_for_reference_model")(
         py::str(reference_model_path));
+  }
+  if (py::hasattr(py_model_, "profile_vision_encoder")) {
+    PyCausalLM* previous_instance = active_instance();
+    set_active_instance(this);
+    ScopeGuard restore_active(
+        [previous_instance]() { set_active_instance(previous_instance); });
+    torch::DeviceGuard device_guard(device_);
+    torch::NoGradGuard no_grad;
+    py_model_.attr("profile_vision_encoder")();
   }
 }
 

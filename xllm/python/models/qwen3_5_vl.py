@@ -51,8 +51,10 @@ from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5Model
 from xllm.python.models.qwen3_vl import (
     Qwen3VLVisionConfig,
     Qwen3VLVisionTransformer,
+    build_qwen3_vl_vision_runner,
     load_qwen3_vl_vision_weights,
 )
+from xllm.python.models.vision_parallel import EncoderParallelConfig, VisionBatchContext
 
 
 def _vision_config_from_dict(config: dict) -> Qwen3VLVisionConfig:
@@ -86,6 +88,7 @@ class Qwen3_5ForConditionalGeneration(PyModelBase):
     accepts_parallel_config = True
 
     def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
+        topology = config if parallel_config is None else parallel_config
         super().__init__()
         dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
@@ -109,8 +112,19 @@ class Qwen3_5ForConditionalGeneration(PyModelBase):
 
         self.vision_cfg = vision_cfg
         self.text_cfg = text_cfg
+        self.vision_runner = build_qwen3_vl_vision_runner(
+            config,
+            vision_cfg,
+            tp_rank=text_cfg.tp_rank,
+            tp_size=text_cfg.tp_size,
+            cp_rank=int(topology.get("cp_rank", 0)),
+            cp_size=int(topology.get("cp_size", 1)),
+            dtype=dtype,
+            device=device,
+        )
 
         self.vision_model = Qwen3VLVisionTransformer(vision_cfg, dtype=dtype, device=device)
+        self.vision_runner.bind(self._forward_vision_context, module=self.vision_model)
 
         self.model = Qwen3_5Model(text_cfg, dtype, device)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.lm_head = ColumnParallelLinear(  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -126,11 +140,16 @@ class Qwen3_5ForConditionalGeneration(PyModelBase):
     # ViT -> LLM connection
     # ------------------------------------------------------------------
 
+    @property
+    def encoder_parallel_cfg(self) -> EncoderParallelConfig:
+        return self.vision_runner.parallel_cfg
+
+    def _forward_vision_context(self, local_pixels: torch.Tensor, ctx: VisionBatchContext) -> torch.Tensor:
+        return self.vision_model.forward_context(local_pixels, ctx)
+
     def encode(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         """Vision encode: flattened patches -> ``[total_tokens, projection_dim]``."""
-        pixel_values = pixel_values.to(dtype=self.vision_model.dtype, device=self.vision_model.device)
-        grid_thw = grid_thw.to(dtype=torch.int32, device=self.vision_model.device)
-        return self.vision_model(pixel_values, grid_thw)
+        return self.vision_runner.encode(pixel_values, grid_thw)
 
     def encode_multimodal(self, data: MultimodalData, token_counts: EncoderTokenCounts) -> EncoderOutputs:
         return encode_batched_vision(self.encode, data, token_counts)
@@ -173,10 +192,12 @@ class Qwen3_5ForConditionalGeneration(PyModelBase):
         )
 
     def _load_vision_weights(self, weights: ScopedWeightLoader) -> None:
-        """Load the vision tower; replicated across ranks like the native path."""
+        """Load the vision tower (replicated or TP-sharded across ranks)."""
         load_qwen3_vl_vision_weights(
             self.vision_model,
             weights,
             depth=self.vision_cfg.depth,
             deepstack_levels=0,  # qwen3_5 checkpoints carry no DeepStack mergers
+            tp_rank=self.vision_cfg.tp_rank,
+            tp_size=self.vision_cfg.tp_size,
         )

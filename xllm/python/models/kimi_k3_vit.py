@@ -25,11 +25,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from xllm.python import kernels
 from xllm.python.layers import ColumnParallelLinear, RowParallelLinear
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import PyModelBase
-from xllm.python.models.vision_parallel import data_parallel_encode
+from xllm.python.models.vision_parallel import (
+    EncoderParallelConfig,
+    SequenceParallelLayout,
+    VisionBatchContext,
+    VisionParallelRunner,
+    VisionParallelSpec,
+    vision_varlen_attention,
+)
 
 
 def _encoder_attention(
@@ -37,53 +43,32 @@ def _encoder_attention(
     key: torch.Tensor,
     value: torch.Tensor,
     cu_seqlens: Sequence[int],
+    sp_layout: SequenceParallelLayout | None = None,
 ) -> torch.Tensor:
-    """Run Kimi packed attention for independent media items.
-
-    Kimi uses fused infer attention, distinct from the mainline
-    vision_fusion_attention API's fusion attention operator.
-    NPU uses packed attention. The CPU/reference path processes each item
-    separately for small-scale validation, avoiding quadratic cross-item masks.
-    """
+    """Run Kimi packed attention for independent media items."""
     if query.ndim != 3 or key.shape != query.shape or value.shape != query.shape:
         raise ValueError("vision attention expects equal [tokens, heads, dim] tensors")
     if not cu_seqlens or cu_seqlens[0] != 0:
         raise ValueError("vision cu_seqlens must start with zero")
-    if cu_seqlens[-1] != query.shape[0]:
-        raise ValueError(f"vision cu_seqlens cover {cu_seqlens[-1]} tokens, got {query.shape[0]}")
+    expected_tokens = sp_layout.local_patches if sp_layout is not None else cu_seqlens[-1]
+    if query.shape[0] != expected_tokens:
+        raise ValueError(f"vision cu_seqlens cover {expected_tokens} tokens, got {query.shape[0]}")
     for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:]):
         if end <= start:
             raise ValueError(f"vision cu_seqlens must increase, got boundary {start}, {end}")
 
-    actual_seq_lengths = list(cu_seqlens[1:])
-    if query.device.type in ("npu", "privateuseone"):
-        return kernels.packed_infer_attention(
-            query=query,
-            key=key,
-            value=value,
-            actual_seq_lengths=actual_seq_lengths,
-            num_heads=query.shape[1],
-            num_key_value_heads=key.shape[1],
-            scale=query.shape[2] ** -0.5,
-            input_layout="TND",
-        )
-
-    outputs: list[torch.Tensor] = []
-    for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:]):
-        q = query[start:end].transpose(0, 1).unsqueeze(0).contiguous()
-        k = key[start:end].transpose(0, 1).unsqueeze(0).contiguous()
-        v = value[start:end].transpose(0, 1).unsqueeze(0).contiguous()
-        attended = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            dropout_p=0.0,
-            is_causal=False,
-        )
-        outputs.append(attended.squeeze(0).transpose(0, 1))
-    if not outputs:
+    if query.shape[0] == 0 and sp_layout is None:
         return torch.empty_like(query)
-    return torch.cat(outputs, dim=0)
+    attended = vision_varlen_attention(
+        query,
+        key,
+        value,
+        cu_seqlens_end=list(cu_seqlens[1:]),
+        scale=query.shape[2] ** -0.5,
+        backend="packed_infer",
+        sp_layout=sp_layout,
+    )
+    return attended if sp_layout is not None else attended.reshape(query.shape)
 
 
 def _grid_thw_list(
@@ -324,10 +309,12 @@ class KimiK3VisionPosEmbDivided(nn.Module):
             persistent=False,
         )
 
-    def forward(
+    def compute_positions(
         self,
-        hidden_states: torch.Tensor,
         grid_thws: torch.Tensor | Sequence[Sequence[int]],
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
     ) -> torch.Tensor:
         position_embeddings: list[torch.Tensor] = []
         for time, height, width in _grid_thw_list(grid_thws):
@@ -336,8 +323,6 @@ class KimiK3VisionPosEmbDivided(nn.Module):
             if height == self.height and width == self.width:
                 spatial = self.weight.flatten(0, 1)
             else:
-                # [H0, W0, D] -> [1, D, H0, W0] for spatial interpolation,
-                # then [H, W, D] -> [H*W, D] in patch row-major order.
                 spatial = (
                     F.interpolate(
                         self.weight.permute(2, 0, 1).unsqueeze(0),
@@ -350,17 +335,22 @@ class KimiK3VisionPosEmbDivided(nn.Module):
                     .flatten(0, 1)
                 )
             if time > 1:
-                # [H*W, D] -> [T, H*W, D]; [T, 1, D] broadcasts the
-                # temporal encoding over patches. Single images retain only
-                # spatial positions, matching the checkpoint's convention.
                 spatial = spatial.unsqueeze(0).repeat(time, 1, 1)
                 spatial = spatial + self.time_weight[:time]
-            # Flatten frames before patches to match packed pixel/grid order.
             position_embeddings.append(spatial.reshape(-1, self.dim))
 
         if not position_embeddings:
+            return torch.empty((0, self.dim), dtype=dtype, device=device)
+        return torch.cat(position_embeddings, dim=0).to(dtype=dtype, device=device)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        grid_thws: torch.Tensor | Sequence[Sequence[int]],
+    ) -> torch.Tensor:
+        positions = self.compute_positions(grid_thws, dtype=hidden_states.dtype, device=hidden_states.device)
+        if positions.shape[0] == 0:
             return hidden_states
-        positions = torch.cat(position_embeddings, dim=0).to(hidden_states)
         if positions.shape != hidden_states.shape:
             raise ValueError(f"Kimi K3 positions {positions.shape} do not match patches {hidden_states.shape}")
         return hidden_states + positions
@@ -548,6 +538,7 @@ class KimiK3VisionEncoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: Sequence[int],
         frequencies: torch.Tensor,
+        sp_layout: SequenceParallelLayout | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
         normalized = self.norm0(hidden_states)
@@ -559,13 +550,9 @@ class KimiK3VisionEncoderLayer(nn.Module):
         )
         query, key, value = qkv.unbind(dim=1)
         query, key = _apply_rope(query, key, frequencies)
-        attended = _encoder_attention(
-            query,
-            key,
-            value,
-            cu_seqlens,
-        )
-        hidden_states = residual + self.wo(attended.flatten(1))
+        extra = (sp_layout,) if sp_layout is not None else ()
+        attended_flat = _encoder_attention(query, key, value, cu_seqlens, *extra).flatten(1)
+        hidden_states = residual + self.wo(attended_flat)
         return hidden_states + self.mlp(self.norm1(hidden_states))
 
 
@@ -678,37 +665,6 @@ class KimiK3VisionTower(nn.Module):
         )
 
 
-def _run_data_parallel_vision_tower(
-    vision_tower: KimiK3VisionTower,
-    pixel_values: torch.Tensor,
-    grid_thws: torch.Tensor | Sequence[Sequence[int]],
-    rank: int,
-    world_size: int,
-) -> list[torch.Tensor]:
-    grids = _grid_thw_list(grid_thws)
-    if not grids:
-        return []
-    if world_size == 1:
-        return vision_tower(pixel_values, grids)
-
-    patches_per_image = [math.prod(grid) for grid in grids]
-    output_lengths = _merged_rows_per_item(grids, vision_tower.merge_kernel_size)
-    merge_size = math.prod(vision_tower.merge_kernel_size)
-
-    def _run_local(local_pixels: torch.Tensor, indices: list[int]) -> torch.Tensor:
-        return torch.cat(vision_tower(local_pixels, [grids[i] for i in indices]))
-
-    return data_parallel_encode(
-        pixel_values,
-        patches_per_image,
-        output_lengths,
-        run_local=_run_local,
-        output_shape=(merge_size, vision_tower.config.hidden_size),
-        rank=rank,
-        world_size=world_size,
-    )
-
-
 class KimiK3MultiModalProjector(nn.Module):
     def __init__(
         self,
@@ -767,39 +723,91 @@ class KimiK3VisionModel(nn.Module):
 
     def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
-        self.config = KimiK3VisionConfig.from_dict(config, parallel_config)
-        self.config.validate()
+        topology = config if parallel_config is None else parallel_config
+        vcfg = KimiK3VisionConfig.from_dict(config, parallel_config)
         dtype = PyModelBase.resolve_dtype(config)
         device = torch.device(config.get("device", "cuda"))
+        mh, mw = vcfg.merge_kernel_size
+        spec = VisionParallelSpec(
+            model_name="Kimi K3",
+            num_heads=vcfg.num_attention_heads,
+            out_hidden_size=vcfg.text_hidden_size,
+            patch_shape=(vcfg.in_channels, vcfg.patch_size, vcfg.patch_size),
+            default_mode="auto",
+            spatial_align=(mh, mw),
+            sp_merge_unit=1,
+            attention_scope="item",
+            max_temporal_frames=vcfg.init_pos_emb_time,
+            allow_head_padding=True,
+            tp_divisible_dims=(("intermediate_size", vcfg.intermediate_size),),
+            output_tokens_fn=lambda _t, h, w: (h // mh) * (w // mw),
+        )
+        self.vision_runner = VisionParallelRunner.from_config(
+            config,
+            spec,
+            tp_rank=vcfg.encoder_dp_rank,
+            tp_size=vcfg.encoder_dp_size,
+            cp_rank=int(topology.get("cp_rank", 0)),
+            cp_size=int(topology.get("cp_size", 1)),
+            dtype=dtype,
+            device=device,
+        )
+        vcfg.tp_size = self.vision_runner.tower_tp_size
+        vcfg.tp_rank = self.vision_runner.tower_tp_rank
+        if not self.vision_runner.parallel_cfg.uses_replicated_weights:
+            vcfg.encoder_dp_size = 1
+            vcfg.encoder_dp_rank = 0
+        vcfg.validate()
+        self.config = vcfg
         self.vision_tower = KimiK3VisionTower(self.config, dtype, device)
         self.mm_projector = KimiK3MultiModalProjector(self.config, dtype, device)
+        self.vision_runner.bind(self._forward_context, module=self.vision_tower)
+
+    @property
+    def encoder_parallel_cfg(self) -> EncoderParallelConfig:
+        return self.vision_runner.parallel_cfg
+
+    def _forward_context(self, local_pixels: torch.Tensor, ctx: VisionBatchContext) -> torch.Tensor:
+        expected_shape = (
+            self.vision_tower.patch_embed.proj.in_channels,
+            self.vision_tower.patch_embed.proj.kernel_size[0],
+            self.vision_tower.patch_embed.proj.kernel_size[1],
+        )
+        if local_pixels.ndim != 4 or tuple(local_pixels.shape[1:]) != expected_shape:
+            raise ValueError(f"Kimi K3 pixels must be pre-patched [tokens, {expected_shape}], got {local_pixels.shape}")
+        hidden_states = self.vision_tower.patch_embed.proj(local_pixels).flatten(1)
+        full_pos = self.vision_tower.patch_embed.pos_emb.compute_positions(
+            ctx.grids,
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        hidden_states = hidden_states + ctx.shard(full_pos)
+        frequencies = ctx.shard(self.vision_tower.encoder.rope_2d(ctx.grids, hidden_states.device))
+        cu_seqlens = [0, *ctx.cu_seqlens_end]
+        for block in self.vision_tower.encoder.blocks:
+            hidden_states = block(hidden_states, cu_seqlens, frequencies, sp_layout=ctx.sp_layout)
+        # Kimi-K3 uses raster (H, W) patch order (mh*mw windows stride across rows) and T-frame mean(dim=0)
+        # temporal pooling, so gather full ViT tokens across SP ranks before tpool_patch_merger.
+        gathered_vit = ctx.gather(self.vision_tower.encoder.final_layernorm(hidden_states))
+        merged = torch.cat(
+            tpool_patch_merger(gathered_vit, ctx.grids, self.vision_tower.merge_kernel_size),
+            dim=0,
+        )
+        return self.mm_projector(merged)
+
+    def encode_packed(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thws: torch.Tensor | Sequence[Sequence[int]],
+    ) -> torch.Tensor:
+        return self.vision_runner.encode(pixel_values, grid_thws)
 
     def forward(
         self,
         pixel_values: torch.Tensor,
         grid_thws: torch.Tensor | Sequence[Sequence[int]],
     ) -> list[torch.Tensor]:
-        reference = next(self.parameters())
-        # Convert device grids to host once; submodules receive host tuples.
-        grids = _grid_thw_list(grid_thws)
-        pixel_values = pixel_values.to(
-            device=reference.device,
-            dtype=reference.dtype,
-        )
-        tower_outputs = _run_data_parallel_vision_tower(
-            self.vision_tower,
-            pixel_values,
-            grids,
-            self.config.encoder_dp_rank,
-            self.config.encoder_dp_size,
-        )
-        if not tower_outputs:
-            return []
-        lengths = [output.shape[0] for output in tower_outputs]
-        gathered_tower_output = torch.cat(tower_outputs, dim=0)
-        projected = self.mm_projector(gathered_tower_output)
-        outputs = list(projected.split(lengths, dim=0))
-        return outputs
+        return self.vision_runner.encode_items(pixel_values, grid_thws)
 
     def load_weights(
         self,
@@ -820,12 +828,19 @@ class KimiK3VisionModel(nn.Module):
         if weights.has("mm_projector.rot_proj.weight"):
             self.mm_projector.add_rot_proj()
 
+        v_tp = self.config.tp_size
+        v_rank = self.config.tp_rank
         for name, parameter in self.named_parameters():
             try:
-                weights.load_tensor(parameter, name)
+                if v_tp > 1 and name.endswith((".wqkv.weight", ".wqkv.bias")):
+                    weights.load_packed_tensor(parameter, name, 3, rank=v_rank, world_size=v_tp)
+                elif v_tp > 1 and name.endswith((".mlp.fc0.weight", ".mlp.fc0.bias")):
+                    weights.load_tensor(parameter, name, dim=0, rank=v_rank, world_size=v_tp)
+                elif v_tp > 1 and name.endswith((".wo.weight", ".mlp.fc1.weight")):
+                    weights.load_tensor(parameter, name, dim=1, rank=v_rank, world_size=v_tp)
+                else:
+                    weights.load_tensor(parameter, name)
             except (KeyError, ValueError) as error:
-                # Keep the shared loader's failure and identify the replica
-                # whose checkpoint loading failed; do not continue loading.
                 raise type(error)(f"{error} ({rank_context})") from error
 
 

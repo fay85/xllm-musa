@@ -29,6 +29,7 @@ namespace xllm {
 enum class MediaBackend { CPU, DEVICE };
 
 class JsonReader;
+class ModelArgs;
 
 class MultimodalConfig final {
  public:
@@ -46,6 +47,10 @@ class MultimodalConfig final {
   static void validate_embedding_pool_sizes(int64_t receive_mib,
                                             int64_t send_mib,
                                             int64_t encoder_cache_mib);
+  void validate_vision_parallel(const ModelArgs& model_args,
+                                const std::string& model_impl,
+                                int32_t tp_size,
+                                int32_t cp_size = 1) const;
   const nlohmann::json& processor_args() const { return processor_args_; }
   const nlohmann::json& processor_args(const std::string& modality) const;
 
@@ -73,7 +78,11 @@ class MultimodalConfig final {
          "embedding_control_port",
          "embedding_delivery_max_inflight_deliveries",
          "embedding_receive_timeout_ms",
-         "enable_mm_encoder_dp"}};
+         "enable_mm_encoder_dp",
+         "enable_mm_encoder_profile",
+         "mm_encoder_parallel_mode",
+         "mm_encoder_imbalance_threshold",
+         "mm_encoder_sp_min_patches"}};
     return kOptionCategory;
   }
 
@@ -139,6 +148,10 @@ class MultimodalConfig final {
   PROPERTY(int32_t, embedding_control_port) = 7778;
 
   PROPERTY(bool, enable_mm_encoder_dp) = false;
+  PROPERTY(bool, enable_mm_encoder_profile) = true;
+  PROPERTY(std::string, mm_encoder_parallel_mode) = "";
+  PROPERTY(double, mm_encoder_imbalance_threshold) = 1.25;
+  PROPERTY(int32_t, mm_encoder_sp_min_patches) = 256;
 
   PROPERTY(int64_t, embedding_receive_pool_size) = 0;
 

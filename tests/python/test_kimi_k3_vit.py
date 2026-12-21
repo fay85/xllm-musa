@@ -32,7 +32,6 @@ from xllm.python.models.kimi_k3_vit import (
     KimiK3VisionModel,
     KimiK3VisionRotaryEmbedding,
     _encoder_attention,
-    _run_data_parallel_vision_tower,
     tpool_patch_merger,
 )
 
@@ -185,13 +184,6 @@ def test_encoder_data_mode_matches_va_greedy_assignment() -> None:
 
 
 def test_encoder_data_parallel_reuses_mainline_tp_group(monkeypatch) -> None:
-    class _VisionTower:
-        merge_kernel_size = (1, 1)
-        config = MagicMock(hidden_size=2)
-
-        def __call__(self, pixel_values, _grids):
-            return [pixel_values]
-
     gathered = torch.tensor([[10.0, 11.0], [20.0, 21.0]], dtype=torch.float32).unsqueeze(1)
 
     def all_gather(tensor, *, dim, world_size):
@@ -200,10 +192,12 @@ def test_encoder_data_parallel_reuses_mainline_tp_group(monkeypatch) -> None:
         return gathered
 
     monkeypatch.setattr(_vision_parallel.distributed, "tp_all_gather", all_gather)
-    outputs = _run_data_parallel_vision_tower(
-        _VisionTower(),
+    outputs = _vision_parallel.data_parallel_encode(
         torch.tensor([[10.0, 11.0], [20.0, 21.0]]).unsqueeze(1),
-        [[1, 1, 1], [1, 1, 1]],
+        [1, 1],
+        [1, 1],
+        run_local=lambda local_px, _idx: local_px,
+        output_shape=(1, 2),
         rank=0,
         world_size=2,
     )
@@ -383,13 +377,6 @@ def test_encoder_dp_tracks_pooled_video_rows_and_empty_ranks(monkeypatch: pytest
     grids = [[2, 2, 2], [1, 2, 2], [1, 2, 4]]
     pixels = torch.cat([torch.full((8, 1), 10.0), torch.full((4, 1), 20.0), torch.full((8, 1), 30.0)])
 
-    class Tower:
-        merge_kernel_size = (2, 2)
-        config = MagicMock(hidden_size=1)
-
-        def __call__(self, x: torch.Tensor, local_grids: Sequence[Sequence[int]]) -> list[torch.Tensor]:
-            return tpool_patch_merger(x, local_grids, self.merge_kernel_size)
-
     # Patch-load assignment: rank0=item0, rank1=item2, rank2=item1, rank3=empty.
     # Pooled rows: [1, 2, 1, 0], independent of each item's frame count.
     gathered = torch.full((8, 4, 1), float("nan"))
@@ -405,7 +392,15 @@ def test_encoder_dp_tracks_pooled_video_rows_and_empty_ranks(monkeypatch: pytest
         return gathered
 
     monkeypatch.setattr(_vision_parallel.distributed, "tp_all_gather", all_gather)
-    result = _run_data_parallel_vision_tower(Tower(), pixels, grids, rank, 4)
+    result = _vision_parallel.data_parallel_encode(
+        pixels,
+        [8, 4, 8],
+        [1, 1, 2],
+        run_local=lambda local_px, idx: torch.cat(tpool_patch_merger(local_px, [grids[i] for i in idx], (2, 2))),
+        output_shape=(4, 1),
+        rank=rank,
+        world_size=4,
+    )
     assert [x.shape[0] for x in result] == [1, 1, 2]
     for x, label in zip(result, [10, 20, 30]):
         torch.testing.assert_close(x, torch.full_like(x, label))
@@ -413,15 +408,17 @@ def test_encoder_dp_tracks_pooled_video_rows_and_empty_ranks(monkeypatch: pytest
 
 
 def test_single_encoder_rank_keeps_original_pixels_and_media_order() -> None:
+    model = KimiK3VisionModel(_tiny_config())
     grids = [[1, 2, 2], [2, 2, 2]]
-    pixels = torch.cat([torch.full((4, 1), 10.0), torch.full((8, 1), 20.0)])
+    pixels = torch.cat([torch.full((4, 3, 2, 2), 10.0), torch.full((8, 3, 2, 2), 20.0)])
 
-    class Tower:
-        def __call__(self, x: torch.Tensor, host_grids: Sequence[Sequence[int]]) -> list[torch.Tensor]:
-            assert x is pixels and host_grids == [(1, 2, 2), (2, 2, 2)]
-            return tpool_patch_merger(x, host_grids, (2, 2))
+    def _check_forward(px: torch.Tensor, ctx: _vision_parallel.VisionBatchContext) -> torch.Tensor:
+        assert torch.equal(px, pixels) and ctx.grids == ((1, 2, 2), (2, 2, 2))
+        merged = torch.cat(tpool_patch_merger(px.mean(dim=(1, 2, 3)).unsqueeze(-1), ctx.grids, (2, 2)))
+        return merged.mean(dim=1).expand(-1, model.config.text_hidden_size)
 
-    result = _run_data_parallel_vision_tower(Tower(), pixels, grids, 0, 1)
+    model.vision_runner.bind(_check_forward, module=model.vision_tower)
+    result = model(pixels, grids)
     assert [x.shape[0] for x in result] == [1, 1]
     torch.testing.assert_close(result[0], torch.full_like(result[0], 10))
     torch.testing.assert_close(result[1], torch.full_like(result[1], 20))
@@ -474,17 +471,12 @@ def test_encoder_dp_matches_replicated_vision_and_projector(monkeypatch: pytest.
 
 
 def test_encoder_dp_rejects_wrong_tower_row_count_before_gather(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Tower:
-        merge_kernel_size = (2, 2)
-        config = MagicMock(hidden_size=1)
-
-        def __call__(self, x: torch.Tensor, grids: Sequence[Sequence[int]]) -> list[torch.Tensor]:
-            return [torch.ones(2, 4, 1)]
-
+    model = KimiK3VisionModel({**_tiny_config(), "tp_size": 2, "tp_rank": 0, "mm_encoder_parallel_mode": "dp"})
+    model.vision_runner.bind(lambda _px, _ctx: torch.ones(3, model.config.text_hidden_size), module=model.vision_tower)
     gather = MagicMock()
     monkeypatch.setattr(_vision_parallel.distributed, "tp_all_gather", gather)
     with pytest.raises(ValueError, match="output shape"):
-        _run_data_parallel_vision_tower(Tower(), torch.ones(8, 1), [[2, 2, 2]], 0, 2)
+        model(torch.ones(8, 3, 2, 2), [[2, 2, 2]])
     gather.assert_not_called()
 
 
@@ -503,3 +495,39 @@ def test_vision_forward_converts_grid_tensor_to_host_once(monkeypatch: pytest.Mo
     monkeypatch.setattr(torch.Tensor, "cpu", record_cpu)
     model(torch.ones(4, 3, 2, 2), grids)
     assert calls == [torch.Size([1, 3])]
+
+
+def test_encoder_head_padded_sp_and_auto_match_single_rank(vision_parallel_lockstep_harness: object) -> None:
+    """Verify Kimi-K3 3-head -> 4-rank Head-Padded Ulysses SP, post-init dtype cast, tuple validation, and zero GC cycle."""
+    import sys
+    import weakref
+
+    torch.manual_seed(31)
+    base, h = _tiny_config(), vision_parallel_lockstep_harness
+    base["vision_config"].update(
+        vt_hidden_size=12, mm_hidden_size=12, vt_num_attention_heads=3, qkv_hidden_size=12, merge_kernel_size=[1, 2]
+    )
+    reference = KimiK3VisionModel(base)
+    for parameter in reference.parameters():
+        torch.nn.init.uniform_(parameter, -0.1, 0.1)
+    with pytest.raises(ValueError, match="positive"):
+        reference.encode_packed(torch.empty((0, 3, 2, 2)), ((0, 2, 2),))
+    bf16_model = KimiK3VisionModel(base).bfloat16()
+    assert bf16_model(torch.randn(4, 3, 2, 2, dtype=torch.bfloat16), ((1, 2, 2),))[0].dtype == torch.bfloat16
+    assert sys.getrefcount(bf16_model) == 2
+    model_ref = weakref.ref(bf16_model)
+    del bf16_model
+    assert model_ref() is None
+    grids, pixels = [[2, 3, 2], [1, 1, 2]], torch.randn(14, 3, 2, 2)
+    with torch.inference_mode():
+        expected = reference(pixels, grids)
+    for mode, sp_min, expect_sp in (("sp", 512, True), ("auto", 0, True), ("auto", 64, False)):
+        h.counters["all_to_all"] = 0  # type: ignore[attr-defined]
+        extra = {"tp_size": 4, "mm_encoder_parallel_mode": mode, "mm_encoder_sp_min_patches": sp_min}
+        models = [KimiK3VisionModel({**base, **extra, "tp_rank": r}) for r in range(4)]
+        for model in models:
+            model.load_state_dict(reference.state_dict())
+        for outputs in h.run(lambda r, ms=models: ms[r](pixels, grids)):  # type: ignore[attr-defined]
+            for output, ref_out in zip(outputs, expected):
+                torch.testing.assert_close(output, ref_out, rtol=1e-5, atol=1e-6)
+        assert (h.counters["all_to_all"] > 0) is expect_sp  # type: ignore[attr-defined]

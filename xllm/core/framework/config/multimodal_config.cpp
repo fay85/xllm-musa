@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 
@@ -26,7 +27,9 @@ limitations under the License.
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/model/model_args.h"
 
 DEFINE_bool(use_ctc,
             false,
@@ -118,6 +121,29 @@ DEFINE_bool(enable_mm_encoder_dp,
             false,
             "Enable encoder data parallelism for multi-modal models.");
 
+DEFINE_bool(enable_mm_encoder_profile,
+            true,
+            "Profile vision encoder DP and SP latencies at model startup to "
+            "calibrate dynamic SP/DP switching.");
+
+DEFINE_string(mm_encoder_parallel_mode,
+              "",
+              "Vision encoder parallelism mode: auto (dynamic SP/DP switch by "
+              "LPT load imbalance), dp, sp, tp, or replicated. Empty uses the "
+              "model default or --enable_mm_encoder_dp.");
+
+DEFINE_double(mm_encoder_imbalance_threshold,
+              1.25,
+              "Fallback LPT load imbalance ratio threshold (max_rank_load / "
+              "avg_load) above which uncalibrated auto encoder parallelism "
+              "(--enable_mm_encoder_profile=false) switches from DP to SP.");
+
+DEFINE_int32(mm_encoder_sp_min_patches,
+             256,
+             "Minimum total patch count required for auto encoder parallelism "
+             "to switch from DP to SP across both profiled and heuristic "
+             "selection (0 disables the small-batch guard).");
+
 DEFINE_int64(embedding_receive_pool_size,
              0,
              "Prefill receive pool capacity in MiB (1 MiB = 1048576 bytes); "
@@ -177,6 +203,10 @@ void MultimodalConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_delivery_max_inflight_deliveries);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(embedding_receive_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mm_encoder_dp);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_mm_encoder_profile);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_encoder_parallel_mode);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_encoder_imbalance_threshold);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_encoder_sp_min_patches);
 }
 
 void MultimodalConfig::from_json(const JsonReader& json) {
@@ -231,6 +261,10 @@ void MultimodalConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_delivery_max_inflight_deliveries);
   XLLM_CONFIG_ASSIGN_FROM_JSON(embedding_receive_timeout_ms);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mm_encoder_dp);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_mm_encoder_profile);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(mm_encoder_parallel_mode);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(mm_encoder_imbalance_threshold);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(mm_encoder_sp_min_patches);
 }
 
 void MultimodalConfig::append_config_json(
@@ -300,6 +334,14 @@ void MultimodalConfig::append_config_json(
       config_json, default_config, video_decode_total_mib);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_mm_encoder_dp);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_mm_encoder_profile);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, mm_encoder_parallel_mode);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, mm_encoder_imbalance_threshold);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, mm_encoder_sp_min_patches);
 }
 
 MultimodalConfig& MultimodalConfig::get_instance() {
@@ -401,6 +443,24 @@ void MultimodalConfig::initialize() {
   }
   CHECK_GT(video_decode_max_mib(), 0);
   CHECK_GE(video_decode_total_mib(), video_decode_max_mib());
+  const std::string& encoder_mode = mm_encoder_parallel_mode();
+  CHECK(encoder_mode.empty() || encoder_mode == "auto" ||
+        encoder_mode == "dp" || encoder_mode == "sp" || encoder_mode == "tp" ||
+        encoder_mode == "replicated")
+      << "Unsupported mm_encoder_parallel_mode: " << encoder_mode
+      << " (expected auto, dp, sp, tp, or replicated)";
+  if (enable_mm_encoder_dp()) {
+    CHECK(encoder_mode.empty() || encoder_mode == "dp" ||
+          encoder_mode == "auto")
+        << "enable_mm_encoder_dp=true conflicts with mm_encoder_parallel_mode="
+        << encoder_mode;
+  }
+  CHECK(std::isfinite(mm_encoder_imbalance_threshold()) &&
+        mm_encoder_imbalance_threshold() >= 1.0)
+      << "mm_encoder_imbalance_threshold must be finite and >= 1.0, got "
+      << mm_encoder_imbalance_threshold();
+  CHECK_GE(mm_encoder_sp_min_patches(), 0)
+      << "mm_encoder_sp_min_patches must be >= 0";
   processor_args_ = nlohmann::json::object();
   if (mm_args().empty()) {
     return;
@@ -430,6 +490,43 @@ void MultimodalConfig::validate_embedding_pool_sizes(
   validate_capacity(send_mib, "embedding_send_pool_size");
   if (encoder_cache_mib != -1) {
     validate_capacity(encoder_cache_mib, "max_encoder_cache_size");
+  }
+}
+
+void MultimodalConfig::validate_vision_parallel(const ModelArgs& model_args,
+                                                const std::string& model_impl,
+                                                int32_t tp_size,
+                                                int32_t cp_size) const {
+  if (!ModelConfig::is_python_model_impl(model_impl) ||
+      model_args.mm_num_hidden_layers() <= 0 ||
+      (tp_size <= 1 && cp_size <= 1)) {
+    return;
+  }
+  std::string mode = mm_encoder_parallel_mode();
+  if (mode.empty() && enable_mm_encoder_dp()) {
+    mode = "dp";
+  }
+  const int64_t heads = model_args.mm_num_attention_heads();
+  const int64_t inter = model_args.mm_intermediate_size();
+  if (mode == "tp" && tp_size > 1) {
+    if (heads > 0) {
+      CHECK_EQ(heads % tp_size, 0)
+          << "mm_encoder_parallel_mode=tp requires mm_num_attention_heads ("
+          << heads << ") divisible by tp_size (" << tp_size << ")";
+    }
+    if (inter > 0) {
+      CHECK_EQ(inter % tp_size, 0)
+          << "mm_encoder_parallel_mode=tp requires mm_intermediate_size ("
+          << inter << ") divisible by tp_size (" << tp_size << ")";
+    }
+  } else if (mode == "sp" && model_args.model_type() != "kimi_k3") {
+    const int32_t sp_world_size = (tp_size > 1) ? tp_size : cp_size;
+    if (sp_world_size > 1 && heads > 0) {
+      CHECK_EQ(heads % sp_world_size, 0)
+          << "mm_encoder_parallel_mode=sp requires mm_num_attention_heads ("
+          << heads << ") divisible by encoder sp world_size (" << sp_world_size
+          << ")";
+    }
   }
 }
 

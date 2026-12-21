@@ -531,9 +531,7 @@ def test_encoder_dp_preserves_media_order_and_features(
         local.rank = rank
         with torch.inference_mode():
             if world_size == 1:
-                features = models[rank]._encode_data_parallel(pixels, grid)
-                rotated = features @ models[rank]._vision_output_rotation
-                torch.testing.assert_close(rotated, torch.cat(expected), rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(models[rank].encode(pixels, grid), torch.cat(expected), rtol=1e-5, atol=1e-6)
             return models[rank].encode_multimodal(data, {"image": counts})["image|embedding"]
 
     with ThreadPoolExecutor(max_workers=world_size) as executor:
@@ -573,3 +571,46 @@ def test_encoder_dp_rejects_wrong_local_output_before_gather(monkeypatch: pytest
     monkeypatch.setattr(model.vision_model, "forward", lambda *args: SimpleNamespace(pooler_output=torch.empty((4, 7))))
     with pytest.raises(ValueError, match="output shape"):
         model.encode(torch.empty((16, 24)), torch.tensor([[1, 4, 4]]))
+
+
+def test_glm5_encoder_dynamic_sp_dp_matches_reference_and_validates_config(
+    vision_parallel_lockstep_harness: SimpleNamespace,
+) -> None:
+    base = _encoder_dp_config(world_size=4, rank=0)
+    base["vision_config"] = {**base["vision_config"], "hidden_size": 24, "num_heads": 6}
+    with pytest.raises(ValueError, match="conflicts"):
+        Glm5NextVLModel({**base, "enable_mm_encoder_dp": True, "mm_encoder_parallel_mode": "tp"})
+    with pytest.raises(ValueError, match="divisible by world_size"):
+        Glm5NextVLModel({**base, "mm_encoder_parallel_mode": "sp"})
+    assert not Glm5NextVLModel({**base, "tp_size": 2, "instance_role": "DECODE"}).encoder_parallel_cfg.profile_enabled
+
+    def _auto_cfg(ws: int, rank: int, mode: str) -> dict:
+        cfg = _encoder_dp_config(world_size=ws, rank=rank)
+        vcfg = {**cfg["vision_config"], "hidden_size": 16, "num_heads": 4}
+        return {**cfg, "vision_config": vcfg, "mm_encoder_parallel_mode": mode, "mm_encoder_sp_min_patches": 0}
+
+    torch.manual_seed(19)
+    reference = Glm5NextVLModel(_auto_cfg(1, 0, "replicated"))
+    for param in reference.vision_model.parameters():
+        param.data.uniform_(-0.2, 0.2)
+    reference._vision_output_rotation = torch.randn(8, 8)
+    models = [Glm5NextVLModel(_auto_cfg(4, r, "auto")) for r in range(4)]
+    for m in models:
+        m.vision_model.load_state_dict(reference.vision_model.state_dict())
+        m._vision_output_rotation = reference._vision_output_rotation.clone()
+    h = vision_parallel_lockstep_harness
+    probes = ([[1, 2, 2]], [[1, 4, 4]], [[3, 2, 4]], [[1, 6, 6]], [[1, 8, 8]])
+    h.run(lambda r: models[r].profile_vision_encoder(probe_grids=probes, clock_fn=h.clock_fn, force=True))
+    assert all(m.encoder_parallel_cfg.cost_model == models[0].encoder_parallel_cfg.cost_model for m in models)
+
+    for grids_list, expect_sp in (([[1, 6, 6], [1, 2, 2]], True), ([[1, 4, 4]] * 3 + [[1, 2, 4]] * 2, False)):
+        h.counters["all_to_all"] = 0
+        grid = torch.tensor(grids_list)
+        pixels, counts = torch.randn(int(grid.prod(-1).sum()), 24), (grid.prod(-1) // 4).tolist()
+        data = {"pixel_values": pixels, "image_grid_thw": grid}
+        expected = reference.encode_multimodal(data, {"image": counts})["image|embedding"]
+        results = h.run(lambda r, d=data, c=counts: models[r].encode_multimodal(d, {"image": c})["image|embedding"])
+        for actual in results:
+            for out_item, exp_item in zip(actual, expected):
+                torch.testing.assert_close(out_item, exp_item, rtol=1e-5, atol=1e-6)
+        assert (h.counters["all_to_all"] > 0) is expect_sp
