@@ -44,6 +44,10 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
 
  private:
+  bool can_recycle_scheduled_blocks() const;
+  std::vector<size_t> collect_recyclable_scheduled_blocks(
+      Sequence* seq,
+      uint32_t* max_ref_count) const;
   size_t num_out_of_window_blocks(const KVCacheState& kv_state,
                                   size_t cached_tokens) const;
   void release_out_of_window(Sequence* seq, KVCacheState& kv_state);

@@ -420,6 +420,13 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
       std::max(options.max_seqs_per_batch, static_cast<int64_t>(1));
   int64_t burst_budget =
       std::max(options.max_tokens_per_batch, static_cast<int64_t>(0));
+  if (options.instance_role == InstanceRole::PREFILL &&
+      options.enable_schedule_overlap) {
+    // Schedule overlap keeps two prefill batches holding SWA blocks
+    // concurrently until the previous step confirms HBM writes and releases
+    // slid-out blocks.
+    burst_budget *= 2;
+  }
   bool shrunk_to_per_group_share = false;
   if (options.enable_dp_fair_token_budget && options.dp_size > 1 &&
       options.instance_role == InstanceRole::PREFILL) {

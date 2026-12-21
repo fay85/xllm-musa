@@ -325,6 +325,139 @@ TEST_F(DecodeAdmissionConcurrencyTest,
   probe->sequences()[0]->reset();
 }
 
+TEST(DecodeAdmissionBalanceTest, BalancesByRequestCountOverFreeBlocks) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16).kv_block_size(2).enable_prefix_cache(false);
+  options.dp_size(4);
+  BlockManagerPool pool(options);
+  DecodeAdmission admission(
+      &pool,
+      DecodeAdmission::Options{.dp_size = 4, .reserved_tokens_per_request = 2});
+
+  // Rank 0 holds 1 long request (10 tokens -> 5 blocks).
+  // Ranks 1..3 hold 2 short requests each (2 tokens -> 1 block each, 2 blocks total).
+  // Ranks 1..3 therefore have MORE free blocks than rank 0, yet rank 0 has
+  // fewer active requests and must receive the next admitted request.
+  auto long_req = make_request({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+  long_req->sequences()[0]->set_dp_rank(0);
+  ASSERT_EQ(admission.admit(long_req), DecodeAdmissionResult::ADMITTED);
+
+  std::vector<std::shared_ptr<Request>> short_reqs;
+  for (int32_t rank = 1; rank < 4; ++rank) {
+    for (int k = 0; k < 2; ++k) {
+      auto req = make_request({100 + rank * 10 + k, 200 + rank * 10 + k});
+      req->sequences()[0]->set_dp_rank(rank);
+      ASSERT_EQ(admission.admit(req), DecodeAdmissionResult::ADMITTED);
+      short_reqs.push_back(std::move(req));
+    }
+  }
+  ASSERT_GT(pool.num_used_blocks()[0], pool.num_used_blocks()[1]);
+
+  auto incoming = make_request({501, 502});
+  ASSERT_EQ(admission.admit(incoming), DecodeAdmissionResult::ADMITTED);
+  EXPECT_EQ(incoming->sequences()[0]->dp_rank(), 0);
+
+  incoming->sequences()[0]->reset();
+  long_req->sequences()[0]->reset();
+  for (auto& req : short_reqs) {
+    req->sequences()[0]->reset();
+  }
+}
+
+TEST(DecodeAdmissionBalanceTest, TieBreaksEqualRequestCountByActiveTokens) {
+  BlockManagerPool::Options options;
+  options.num_blocks(20).kv_block_size(4).enable_prefix_cache(false);
+  options.dp_size(3);
+  BlockManagerPool pool(options);
+  DecodeAdmission admission(
+      &pool,
+      DecodeAdmission::Options{.dp_size = 3, .reserved_tokens_per_request = 4});
+
+  // Publish equal request counts (1 each) with different active token lengths:
+  // rank 0 = 64 tokens, rank 1 = 8 tokens, rank 2 = 32 tokens.
+  DecodeRankLoad load{.reserved_blocks = {1, 1, 1},
+                      .num_requests = {1, 1, 1},
+                      .active_tokens = {64, 8, 32}};
+  admission.publish(load);
+
+  auto incoming = make_request({1, 2, 3, 4});
+  ASSERT_EQ(admission.admit(incoming), DecodeAdmissionResult::ADMITTED);
+  EXPECT_EQ(incoming->sequences()[0]->dp_rank(), 1);
+  incoming->sequences()[0]->reset();
+}
+
+TEST(DecodeAdmissionBalanceTest, FallsBackWhenLeastLoadedRankLacksHeadroom) {
+  BlockManagerPool::Options options;
+  options.num_blocks(7).kv_block_size(2).enable_prefix_cache(false);
+  options.dp_size(2);
+  BlockManagerPool pool(options);
+  DecodeAdmission admission(
+      &pool,
+      DecodeAdmission::Options{.dp_size = 2, .reserved_tokens_per_request = 2});
+
+  // Rank 0 holds 1 large request consuming 5 of 6 usable blocks (1 free block
+  // left, which equals its own 1-block reserve -> 0 headroom for new requests).
+  // Rank 1 holds 2 small requests consuming 2 of 6 usable blocks (4 free
+  // blocks left, 2 reserved -> 2 blocks of headroom).
+  auto huge = make_request({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+  huge->sequences()[0]->set_dp_rank(0);
+  ASSERT_EQ(admission.admit(huge), DecodeAdmissionResult::ADMITTED);
+
+  auto r1_a = make_request({11, 12});
+  r1_a->sequences()[0]->set_dp_rank(1);
+  ASSERT_EQ(admission.admit(r1_a), DecodeAdmissionResult::ADMITTED);
+  auto r1_b = make_request({13, 14});
+  r1_b->sequences()[0]->set_dp_rank(1);
+  ASSERT_EQ(admission.admit(r1_b), DecodeAdmissionResult::ADMITTED);
+
+  // Incoming 2-token request (1 prompt block + 1 reserve block) cannot fit on
+  // rank 0 despite rank 0 having fewer requests; admission must cleanly fall
+  // back to rank 1 without leaking blocks on rank 0.
+  auto fit = make_request({31, 32});
+  ASSERT_EQ(admission.admit(fit), DecodeAdmissionResult::ADMITTED);
+  EXPECT_EQ(fit->sequences()[0]->dp_rank(), 1);
+  EXPECT_EQ(pool.num_used_blocks()[0], 5u);
+
+  fit->sequences()[0]->reset();
+  huge->sequences()[0]->reset();
+  r1_a->sequences()[0]->reset();
+  r1_b->sequences()[0]->reset();
+}
+
+TEST(DecodeAdmissionBalanceTest, WorksWithZeroReservedTokensAndTracksRelease) {
+  BlockManagerPool::Options options;
+  options.num_blocks(16).kv_block_size(2).enable_prefix_cache(false);
+  options.dp_size(4);
+  BlockManagerPool pool(options);
+  DecodeAdmission admission(
+      &pool,
+      DecodeAdmission::Options{.dp_size = 4, .reserved_tokens_per_request = 0});
+
+  std::vector<std::shared_ptr<Request>> reqs;
+  std::vector<int32_t> ranks;
+  for (int i = 0; i < 4; ++i) {
+    auto req = make_request({i * 10 + 1, i * 10 + 2});
+    ASSERT_EQ(admission.admit(req), DecodeAdmissionResult::ADMITTED);
+    ranks.push_back(req->sequences()[0]->dp_rank());
+    reqs.push_back(std::move(req));
+  }
+  EXPECT_EQ(ranks, (std::vector<int32_t>{0, 1, 2, 3}));
+
+  // Releasing rank 1's pending request frees a slot on rank 1, so the next
+  // unpinned request must be routed straight to rank 1.
+  reqs[1]->sequences()[0]->reset();
+  admission.release(reqs[1].get());
+
+  auto refill = make_request({991, 992});
+  ASSERT_EQ(admission.admit(refill), DecodeAdmissionResult::ADMITTED);
+  EXPECT_EQ(refill->sequences()[0]->dp_rank(), 1);
+
+  refill->sequences()[0]->reset();
+  for (auto& req : reqs) {
+    req->sequences()[0]->reset();
+  }
+}
+
 template <typename T>
 class RestoreConfigGuard final {
  public:

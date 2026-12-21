@@ -5915,5 +5915,47 @@ TEST(HierarchyBlockManagerPoolTest, OverlapPublishWaitsForWrittenTokens) {
   HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
 }
 
+TEST(HierarchyBlockManagerPoolTest,
+     SwaRecycleNeverOverwritesWhenHostSwaOffloadEnabled) {
+  constexpr int32_t kBlockSize = 128;
+  constexpr size_t kChunkTokens = 512;  // 4 blocks
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.kv_block_size(kBlockSize)
+      .swa_block_size(kBlockSize)
+      .sliding_window_size(kBlockSize)
+      .swa_blocks_per_seq(1)
+      .enable_prefix_cache(false)
+      .enable_swa_prefix_replay(false)
+      .enable_schedule_overlap(true)
+      .host_num_blocks_by_type({{BlockType::KV, 64}, {BlockType::SWA, 64}});
+  options.block_pools()[BlockType::KV] = 64;
+  options.block_pools()[BlockType::SWA] = 16;
+
+  HierarchyBlockManagerPool pool(options);
+  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
+  const BlockManager* swa_leaf =
+      device->leaf_entries().at(BlockType::SWA).leaf.get();
+  const size_t initial_free = swa_leaf->num_free_blocks();
+
+  Sequence sequence = make_test_sequence(
+      /*index=*/0,
+      std::vector<int32_t>(kChunkTokens * 2, 91),
+      /*enable_schedule_overlap=*/true);
+  auto cleanup = folly::makeGuard([&pool, &sequence] {
+    pool.deallocate(&sequence);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+  });
+
+  ASSERT_TRUE(pool.allocate(&sequence, kChunkTokens));
+  sequence.kv_state().set_kv_cache_tokens_num(kChunkTokens);
+  // Host SWA is configured without replay: scheduled-only SWA blocks must NOT
+  // be overwritten before HBM writes confirm and offload collects them.
+  ASSERT_TRUE(pool.allocate(&sequence, kChunkTokens * 2));
+  EXPECT_EQ(swa_leaf->num_free_blocks(), initial_free - 8u);
+  for (const Block& b : sequence.kv_state().blocks(BlockType::SWA)) {
+    EXPECT_TRUE(b.is_valid());
+  }
+}
+
 }  // namespace
 }  // namespace xllm

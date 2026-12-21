@@ -49,6 +49,8 @@ struct DecodeRankLoad {
   std::vector<size_t> reserved_blocks;
   // Requests holding or about to hold device blocks.
   std::vector<size_t> num_requests;
+  // Total live tokens per rank across scheduled/waiting decode requests.
+  std::vector<size_t> active_tokens;
   // Every request the scheduler owns, including restore waiters.
   std::unordered_set<const Request*> requests;
 };
@@ -118,11 +120,17 @@ class DecodeAdmission final {
     std::weak_ptr<Request> request;
     int32_t dp_rank = 0;
     size_t reserve_blocks = 0;
+    size_t active_tokens = 0;
   };
 
+  // Orders candidate DP ranks for an unpinned Decode request: prefers ranks
+  // whose KV headroom fits the prompt + reserve, ranked by fewest active
+  // requests, then fewest active tokens, then most headroom, with a
+  // round-robin tie-break cursor.
+  std::vector<int32_t> rank_candidates_locked(const Sequence& sequence) const;
   // Drops pending admissions that ended or that `load` now owns.
   void prune_pending_locked(const DecodeRankLoad& load);
-  // Drops expired pending admissions and subtracts their reserve accounting.
+  // Drops expired pending admissions and subtracts their load accounting.
   void prune_expired_pending_locked();
   // Releases a single entry by pointer under `mutex_`.
   void release_one_locked(const Request* request);
@@ -135,6 +143,8 @@ class DecodeAdmission final {
   absl::Time paused_at_;
   std::vector<size_t> reserved_blocks_;
   std::vector<size_t> num_requests_;
+  std::vector<size_t> active_tokens_;
+  size_t dp_selection_cursor_ = 0;
   std::unordered_map<const Request*, PendingAdmission> pending_;
 };
 

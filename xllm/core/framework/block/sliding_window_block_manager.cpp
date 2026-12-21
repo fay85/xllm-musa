@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <iterator>
+#include <unordered_set>
 
 #include "core/framework/block/block_utils.h"
 #include "framework/prefix_cache/prefix_cache.h"
@@ -101,13 +102,67 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
 
   const size_t pad_blocks = align_len > held ? align_len - held : 0;
   const size_t missing = needed - align_len;
-  std::vector<Block> allocated;
-  if (missing > 0) {
-    allocated = block_allocator()->allocate(missing);
-    if (allocated.size() != missing) {
+  uint32_t max_recycled_ref_count = 0;
+  std::vector<size_t> recyclable_indices;
+  if (pad_blocks == 0 && missing > 0 && can_recycle_scheduled_blocks()) {
+    recyclable_indices =
+        collect_recyclable_scheduled_blocks(seq, &max_recycled_ref_count);
+  }
+  const size_t reuse_count = std::min(missing, recyclable_indices.size());
+  const size_t alloc_count = missing - reuse_count;
+
+  // Allocate any remaining fresh blocks BEFORE mutating kv_state so an
+  // allocation shortage leaves the sequence's SWA blocks completely intact.
+  std::vector<Block> fresh;
+  if (alloc_count > 0) {
+    fresh = block_allocator()->allocate(alloc_count);
+    if (fresh.size() != alloc_count) {
       return std::nullopt;
     }
   }
+
+  std::vector<Block> allocated;
+  if (reuse_count > 0) {
+    CHECK(!options_.enable_prefix_cache() && prefix_cache_ == nullptr)
+        << "[SwaRecycle] Refusing to overwrite SWA blocks when prefix cache "
+           "is enabled";
+    // Copy (do NOT move or clear) the scheduled-but-unwritten block handles
+    // into `allocated`. Keeping the original slots intact guarantees that:
+    //  1) If CompositeBlockManager::allocate_sequence rolls back on another
+    //     leaf (e.g., KV/LINEAR shortage), no in-flight SWA block is ever
+    //     released back to the free pool while NPU compute is still using it
+    //     (preventing concurrent H2D dirty writes).
+    //  2) Old slots are cleared strictly by release_out_of_window() once
+    //     kv_written_tokens_num() confirms the previous step finished.
+    const Slice<Block> swa_blocks = kv_state.blocks(block_type());
+    allocated.reserve(missing);
+    for (size_t i = 0; i < reuse_count; ++i) {
+      allocated.emplace_back(swa_blocks[recyclable_indices[i]]);
+    }
+    allocated.insert(allocated.end(),
+                     std::make_move_iterator(fresh.begin()),
+                     std::make_move_iterator(fresh.end()));
+    VLOG(1) << "[SwaRecycle] request_id=" << seq->request_id()
+            << " dp_rank=" << seq->dp_rank()
+            << " target_tokens=" << num_tokens
+            << " scheduled_tokens=" << kv_state.kv_cache_tokens_num()
+            << " written_tokens=" << kv_state.kv_written_tokens_num()
+            << " recycled=" << reuse_count << " fresh_alloc=" << alloc_count
+            << " swa_prefix_cache=" << options_.enable_prefix_cache()
+            << " swa_prefix_replay=" << options_.enable_swa_prefix_replay()
+            << " prefix_cache_null=" << (prefix_cache_ == nullptr)
+            << " swa_cached_blocks=" << kv_state.num_cached_blocks(block_type())
+            << " swa_prefix_cached_blocks="
+            << kv_state.prefix_cached_blocks(block_type())
+            << " host_swa_blocks="
+            << seq->host_kv_state().blocks(block_type()).size()
+            << " kv_prefix_cached_tokens=" << kv_state.prefix_cached_tokens()
+            << " max_ref_count=" << max_recycled_ref_count
+            << " free_blocks_after=" << num_free_blocks();
+  } else {
+    allocated = std::move(fresh);
+  }
+
   if (pad_blocks == 0) {
     return allocated;
   }
@@ -213,6 +268,99 @@ void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence* seq,
   BlockManagerImpl::cache(published);
   host_state.replace_composite_blocks(
       BlockType::SWA, std::move(retained), keep);
+}
+
+bool SlidingWindowBlockManager::can_recycle_scheduled_blocks() const {
+  if (options_.enable_prefix_cache() || prefix_cache_ != nullptr) {
+    return false;
+  }
+  // Under SWA prefix replay, neither HBM nor Host/Store caches SWA blocks;
+  // they are purely private scratch buffers on the compute stream.
+  if (options_.enable_swa_prefix_replay()) {
+    return true;
+  }
+  if (options_.host_num_blocks_by_type().contains(BlockType::SWA)) {
+    return false;
+  }
+  for (const auto& counts : options_.host_counts_by_owner()) {
+    if (counts.contains(BlockType::SWA)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<size_t>
+SlidingWindowBlockManager::collect_recyclable_scheduled_blocks(
+    Sequence* seq,
+    uint32_t* max_ref_count) const {
+  std::vector<size_t> indices;
+  if (seq == nullptr || !seq->is_prefill_stage() || seq->check_beam_search()) {
+    return indices;
+  }
+  const KVCacheState& kv_state = seq->kv_state();
+  const size_t scheduled_tokens = kv_state.kv_cache_tokens_num();
+  const size_t written_tokens = kv_state.kv_written_tokens_num();
+  if (scheduled_tokens <= written_tokens) {
+    return indices;
+  }
+  // Never overwrite any SWA blocks associated with prefix cache or Host state.
+  if (kv_state.num_cached_blocks(block_type()) > 0 ||
+      kv_state.prefix_cached_blocks(block_type()) > 0 ||
+      !seq->host_kv_state().blocks(block_type()).empty()) {
+    LOG_FIRST_N(WARNING, 32)
+        << "[SwaRecycle] skip_cached_swa request_id=" << seq->request_id()
+        << " swa_cached_blocks=" << kv_state.num_cached_blocks(block_type())
+        << " swa_prefix_cached_blocks="
+        << kv_state.prefix_cached_blocks(block_type())
+        << " host_swa_blocks="
+        << seq->host_kv_state().blocks(block_type()).size();
+    return indices;
+  }
+  // Same-sequence chunks execute serially on the same compute stream, so any
+  // block that will slide out after the already-scheduled step completes is
+  // safe to overwrite in-place for this sequence's next chunk.
+  const size_t release_end =
+      num_out_of_window_blocks(kv_state, scheduled_tokens);
+  if (release_end == 0) {
+    return indices;
+  }
+  const Slice<Block> swa_blocks = kv_state.blocks(block_type());
+  std::unordered_set<int32_t> live_ids;
+  for (size_t j = release_end; j < swa_blocks.size(); ++j) {
+    if (swa_blocks[j].is_valid()) {
+      live_ids.insert(swa_blocks[j].id());
+    }
+  }
+  std::unordered_set<int32_t> seen_ids;
+  indices.reserve(release_end);
+  uint32_t observed_max_ref = 0;
+  for (size_t j = 0; j < release_end; ++j) {
+    const Block& block = swa_blocks[j];
+    if (!block.is_valid() || block.manager() == nullptr) {
+      continue;
+    }
+    if (live_ids.contains(block.id()) || !seen_ids.insert(block.id()).second) {
+      continue;
+    }
+    const uint32_t refs = block.ref_count();
+    // At most 2 refs are expected after release_out_of_window(): this sequence
+    // plus the in-flight Batch keepalive. Skip any block with extra references
+    // so we never overwrite a shared block.
+    if (refs > 2) {
+      LOG_FIRST_N(WARNING, 32)
+          << "[SwaRecycle] skip_shared_block request_id=" << seq->request_id()
+          << " index=" << j << " block_id=" << block.id()
+          << " ref_count=" << refs;
+      continue;
+    }
+    observed_max_ref = std::max(observed_max_ref, refs);
+    indices.push_back(j);
+  }
+  if (max_ref_count != nullptr) {
+    *max_ref_count = observed_max_ref;
+  }
+  return indices;
 }
 
 void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,

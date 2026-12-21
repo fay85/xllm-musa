@@ -316,9 +316,13 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
   const ModelArgs& target_args = impl_->context_.get_model_args();
   const ModelArgs& draft_args = draft_impl_->context_.get_model_args();
   KVCacheEstimateOptions target_options = impl_->cache_estimate_options(budget);
+  // Inner target/draft workers disable overlap because the outer speculative
+  // worker drives schedule overlap itself; propagate the outer flag for sizing.
+  target_options.enable_schedule_overlap = options_.enable_schedule_overlap();
   // The draft budget is part of the same device allocation.
   KVCacheEstimateOptions draft_options =
       draft_impl_->cache_estimate_options(budget);
+  draft_options.enable_schedule_overlap = options_.enable_schedule_overlap();
   draft_options.is_draft_engine = true;
   draft_options.layerwise_split_size = 1;
   draft_options.prefill_layerwise_num_buffers = 0;
@@ -446,12 +450,16 @@ DraftModelSpecWorkerImpl::estimate_kv_cache_capacity() {
                                      parallel_args_,
                                      dtype_,
                                      cache_size_in_bytes);
-  const KVCacheEstimateOptions draft_estimate_options =
+  target_estimate_options.enable_schedule_overlap =
+      options_.enable_schedule_overlap();
+  KVCacheEstimateOptions draft_estimate_options =
       make_kv_cache_estimate_options(draft_model_args,
                                      draft_impl_->get_options(),
                                      draft_impl_->get_parallel_args(),
                                      dtype_,
                                      cache_size_in_bytes);
+  draft_estimate_options.enable_schedule_overlap =
+      options_.enable_schedule_overlap();
   target_estimate_options.draft_model_args = &draft_model_args;
   target_estimate_options.draft_options = &draft_estimate_options;
 

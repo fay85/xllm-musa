@@ -67,4 +67,36 @@ git diff --check -- tests/<area>
 python3 .agents/skills/code-review/scripts/check_test_budget.py
 ```
 
+### Fast Parallel C++ Test Execution (Inside Build Container)
+
+- Always run builds and C++ tests **inside the build container** with `MAX_JOBS=128 CTEST_PARALLEL=64`.
+- Note: `python setup.py test --test-name <target> --device npu` re-runs CMake configure on every invocation and runs CTest **serially** (ignoring `CTEST_PARALLEL`), which is slow when targets spawn many `torch_npu`-loading shards (e.g., `scheduler_test` takes ~138s serial vs ~17s parallel).
+- After the CMake build directory (`build/cmake.<arch>-cpython-<pyver>`) has been configured once by `setup.py`, iterate on one or multiple C++ targets in a single incremental build + parallel CTest invocation:
+
+```bash
+CMAKE_DIR="build/cmake.linux-aarch64-cpython-312"  # match active Python version
+cmake --build "$CMAKE_DIR" -j 128 --target <target1> <target2>
+
+python - << EOF
+import os, subprocess, sys
+from scripts.build_support.testing import prepare_test_environment
+
+cmake_dir = os.path.abspath("build/cmake.linux-aarch64-cpython-312")
+env = prepare_test_environment(os.environ.copy(), cmake_dir)
+spec = os.path.join(cmake_dir, "ctest_resource_spec.json")
+cmd = [
+    "ctest",
+    "-L", "^target:(<target1>|<target2>)$",
+    "--parallel", os.environ.get("CTEST_PARALLEL", "16"),
+    "--output-on-failure",
+    "--no-tests=error",
+]
+if os.path.isfile(spec):
+    cmd += ["--resource-spec-file", spec]
+sys.exit(subprocess.call(cmd, cwd=cmake_dir, env=env))
+EOF
+```
+
+- Never invoke raw `cmake`/`ninja` on the host outside the container (missing `TORCH_NPU_PATH` / `CMAKE_PREFIX_PATH` will corrupt `build.ninja`). If CMake cache was invalidated, run `setup.py` once inside the container to restore it.
+
 For full remote validation on the development machine, use the repository AGENTS instructions for SSH, container, build, and test commands.

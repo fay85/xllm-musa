@@ -3978,4 +3978,201 @@ TEST(CompositeBlockManagerTest, V4DefaultPrefixCacheKeepsRolePolicy) {
   }
 }
 
+TEST(CompositeBlockManagerTest,
+     SwaRecycleReusesScheduledChunkBlocksInPlaceUnderOverlap) {
+  constexpr int32_t kBlockSize = 128;
+  constexpr int32_t kChunkTokens = 4096;  // 32 blocks per chunk
+  constexpr size_t kChunkBlocks = kChunkTokens / kBlockSize;
+  // Pool only has 40 usable blocks: impossible to hold two 32-block chunks
+  // simultaneously without in-place recycling.
+  constexpr uint32_t kSwaPoolBlocks = 41;
+
+  BlockManagerPool::Options options;
+  options.kv_block_size(kBlockSize)
+      .swa_block_size(kBlockSize)
+      .sliding_window_size(kBlockSize)
+      .swa_blocks_per_seq(1)
+      .enable_prefix_cache(true)
+      .enable_swa_prefix_replay(true)
+      .enable_schedule_overlap(true)
+      .dp_size(1)
+      .block_pools({{BlockType::KV, 256}, {BlockType::SWA, kSwaPoolBlocks}});
+  block_test::TestBlockManagerPool pool(options);
+  const BlockManager* swa_leaf = pool.leaf_of(0, BlockType::SWA);
+  ASSERT_NE(swa_leaf, nullptr);
+  ASSERT_FALSE(swa_leaf->options().enable_prefix_cache());
+  const size_t initial_free = swa_leaf->num_free_blocks();
+  ASSERT_EQ(initial_free, kSwaPoolBlocks - 1);
+
+  Sequence seq =
+      MakeTestSequence(0, std::vector<int32_t>(kChunkTokens * 2 + 256, 1));
+  ASSERT_TRUE(pool.allocate(&seq, kChunkTokens));
+  EXPECT_EQ(swa_leaf->num_free_blocks(), initial_free - kChunkBlocks);
+
+  std::vector<int32_t> chunk1_ids;
+  chunk1_ids.reserve(kChunkBlocks);
+  for (const Block& b : seq.kv_state().blocks(BlockType::SWA)) {
+    ASSERT_TRUE(b.is_valid());
+    chunk1_ids.push_back(b.id());
+  }
+
+  // Simulate Step 1 dispatched on NPU: Batch::inflight_blocks_ pins Chunk 1
+  // blocks (ref_count == 2), kv_cache_tokens_num == 4096, kv_written == 0.
+  std::vector<Block> step1_inflight = seq.get_inflight_blocks();
+  seq.kv_state().set_kv_cache_tokens_num(kChunkTokens);
+  ASSERT_EQ(seq.kv_state().kv_written_tokens_num(), 0u);
+
+  // Schedule Chunk 2 (4K..8K) before Step 1 confirms: copies blocks [0..30]
+  // into [32..62] (leaving [0..30] intact until Step 1 confirms) and allocates
+  // only 1 fresh block (total physical blocks held = 33).
+  ASSERT_TRUE(pool.allocate(&seq, kChunkTokens * 2));
+  EXPECT_EQ(swa_leaf->num_free_blocks(), initial_free - (kChunkBlocks + 1));
+
+  const Slice<Block> after_chunk2 = seq.kv_state().blocks(BlockType::SWA);
+  ASSERT_EQ(after_chunk2.size(), kChunkBlocks * 2);
+  for (size_t i = 0; i < kChunkBlocks; ++i) {
+    EXPECT_TRUE(after_chunk2[i].is_valid()) << "index=" << i;
+    EXPECT_EQ(after_chunk2[i].id(), chunk1_ids[i]);
+  }
+  for (size_t i = 0; i < kChunkBlocks - 1; ++i) {
+    EXPECT_TRUE(after_chunk2[kChunkBlocks + i].is_valid());
+    EXPECT_EQ(after_chunk2[kChunkBlocks + i].id(), chunk1_ids[i]);
+  }
+  EXPECT_TRUE(after_chunk2[kChunkBlocks * 2 - 1].is_valid());
+
+  // Step 1 finishes; Step 2 is now dispatched with 256-token tail chunk 3 next.
+  step1_inflight.clear();
+  seq.kv_state().set_kv_written_tokens_num(kChunkTokens);
+  std::vector<Block> step2_inflight = seq.get_inflight_blocks();
+  seq.kv_state().set_kv_cache_tokens_num(kChunkTokens * 2);
+
+  // Tail chunk 3 needs only 2 blocks: release_out_of_window clears confirmed
+  // [0..30] (dropping old aliases while keeping Chunk 2 blocks live), and
+  // recycle copies 2 blocks from [31..62] (0 fresh alloc) without releasing
+  // Step 2's in-flight blocks prematurely.
+  ASSERT_TRUE(pool.allocate(&seq, kChunkTokens * 2 + 256));
+  EXPECT_EQ(swa_leaf->num_free_blocks(), initial_free - (kChunkBlocks + 1));
+  const Slice<Block> after_chunk3 = seq.kv_state().blocks(BlockType::SWA);
+  ASSERT_EQ(after_chunk3.size(), kChunkBlocks * 2 + 2);
+  for (size_t i = 0; i < kChunkBlocks - 1; ++i) {
+    EXPECT_FALSE(after_chunk3[i].is_valid()) << "index=" << i;
+  }
+  for (size_t i = kChunkBlocks - 1; i < kChunkBlocks * 2 + 2; ++i) {
+    EXPECT_TRUE(after_chunk3[i].is_valid()) << "index=" << i;
+  }
+
+  // Once Step 2 confirms (kv_written = 8192), the un-reused Step 2 blocks are
+  // reclaimed cleanly on the next allocate() (or deallocate()).
+  step2_inflight.clear();
+  seq.kv_state().set_kv_written_tokens_num(kChunkTokens * 2);
+  ASSERT_TRUE(pool.allocate(&seq, kChunkTokens * 2 + 256));
+  EXPECT_EQ(swa_leaf->num_free_blocks(), initial_free - 3u);
+
+  pool.deallocate(&seq);
+  EXPECT_EQ(swa_leaf->num_free_blocks(), initial_free);
+}
+
+TEST(CompositeBlockManagerTest,
+     SwaRecycleNeverOverwritesCachedOrSharedBlocksAndRollsBackOnShortage) {
+  constexpr int32_t kBlockSize = 128;
+  constexpr int32_t kChunkTokens = 512;  // 4 blocks
+  constexpr size_t kChunkBlocks = kChunkTokens / kBlockSize;
+
+  // Case 1: HBM SWA prefix cache enabled -> must NEVER recycle scheduled-only
+  // blocks before kv_written_tokens_num confirms.
+  {
+    BlockManagerPool::Options options;
+    options.kv_block_size(kBlockSize)
+        .swa_block_size(kBlockSize)
+        .sliding_window_size(kBlockSize)
+        .swa_blocks_per_seq(1)
+        .enable_prefix_cache(true)
+        .enable_swa_prefix_replay(false)
+        .enable_schedule_overlap(true)
+        .dp_size(1)
+        .block_pools({{BlockType::KV, 64}, {BlockType::SWA, 16}});
+    block_test::TestBlockManagerPool pool(options);
+    const BlockManager* swa_leaf = pool.leaf_of(0, BlockType::SWA);
+    ASSERT_TRUE(swa_leaf->options().enable_prefix_cache());
+    const size_t initial_free = swa_leaf->num_free_blocks();
+
+    Sequence seq = MakeTestSequence(0, std::vector<int32_t>(kChunkTokens * 2, 3));
+    ASSERT_TRUE(pool.allocate(&seq, kChunkTokens));
+    seq.kv_state().set_kv_cache_tokens_num(kChunkTokens);
+    ASSERT_TRUE(pool.allocate(&seq, kChunkTokens * 2));
+    // All 8 blocks must be distinct and valid (0 recycled).
+    EXPECT_EQ(swa_leaf->num_free_blocks(), initial_free - kChunkBlocks * 2);
+    for (const Block& b : seq.kv_state().blocks(BlockType::SWA)) {
+      EXPECT_TRUE(b.is_valid());
+    }
+    pool.deallocate(&seq);
+  }
+
+  // Case 2: Extra external reference (ref_count == 3) prevents overwriting,
+  // and allocation shortage leaves existing SWA blocks intact.
+  {
+    BlockManagerPool::Options options;
+    options.kv_block_size(kBlockSize)
+        .swa_block_size(kBlockSize)
+        .sliding_window_size(kBlockSize)
+        .swa_blocks_per_seq(1)
+        .enable_prefix_cache(true)
+        .enable_swa_prefix_replay(true)
+        .enable_schedule_overlap(true)
+        .dp_size(1)
+        .block_pools({{BlockType::KV, 64}, {BlockType::SWA, 5}});  // 4 usable
+    block_test::TestBlockManagerPool pool(options);
+    const BlockManager* swa_leaf = pool.leaf_of(0, BlockType::SWA);
+    ASSERT_EQ(swa_leaf->num_free_blocks(), 4u);
+
+    Sequence seq = MakeTestSequence(1, std::vector<int32_t>(kChunkTokens * 2, 4));
+    ASSERT_TRUE(pool.allocate(&seq, kChunkTokens));
+    ASSERT_EQ(swa_leaf->num_free_blocks(), 0u);
+    seq.kv_state().set_kv_cache_tokens_num(kChunkTokens);
+
+    // Needs 1 fresh block beyond the 3 recyclable blocks, but 0 free -> must
+    // fail cleanly without mutating any existing SWA block.
+    EXPECT_FALSE(pool.allocate(&seq, kChunkTokens * 2));
+    ASSERT_EQ(seq.kv_state().blocks(BlockType::SWA).size(), kChunkBlocks);
+    for (const Block& b : seq.kv_state().blocks(BlockType::SWA)) {
+      EXPECT_TRUE(b.is_valid());
+    }
+    pool.deallocate(&seq);
+  }
+
+  // Case 3: Composite rollback (LINEAR or KV shortage after SWA recycle) must
+  // NEVER free any in-flight SWA block back to the free pool.
+  {
+    BlockManagerPool::Options options;
+    options.kv_block_size(kBlockSize)
+        .swa_block_size(kBlockSize)
+        .sliding_window_size(kBlockSize)
+        .swa_blocks_per_seq(1)
+        .enable_prefix_cache(true)
+        .enable_swa_prefix_replay(true)
+        .enable_schedule_overlap(true)
+        .dp_size(1)
+        .block_pools({{BlockType::KV, 5}, {BlockType::SWA, 16}});  // 4 usable KV
+    block_test::TestBlockManagerPool pool(options);
+    const BlockManager* swa_leaf = pool.leaf_of(0, BlockType::SWA);
+    const size_t initial_free = swa_leaf->num_free_blocks();
+
+    Sequence seq = MakeTestSequence(2, std::vector<int32_t>(kChunkTokens * 2, 5));
+    ASSERT_TRUE(pool.allocate(&seq, kChunkTokens));
+    ASSERT_EQ(swa_leaf->num_free_blocks(), initial_free - kChunkBlocks);
+    seq.kv_state().set_kv_cache_tokens_num(kChunkTokens);
+
+    // KV pool is full (0 free), so Composite fails; SWA must NOT release any
+    // of the 4 in-flight blocks to the free pool.
+    EXPECT_FALSE(pool.allocate(&seq, kChunkTokens * 2));
+    EXPECT_EQ(swa_leaf->num_free_blocks(), initial_free - kChunkBlocks);
+    ASSERT_EQ(seq.kv_state().blocks(BlockType::SWA).size(), kChunkBlocks);
+    for (const Block& b : seq.kv_state().blocks(BlockType::SWA)) {
+      EXPECT_TRUE(b.is_valid());
+      EXPECT_EQ(b.ref_count(), 1u);
+    }
+    pool.deallocate(&seq);
+  }
+}
+
 }  // namespace xllm

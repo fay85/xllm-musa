@@ -19,7 +19,10 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <limits>
+#include <numeric>
 #include <string>
+#include <tuple>
 #include <utility>
 
 #include "core/util/log_field.h"
@@ -86,7 +89,8 @@ DecodeAdmission::DecodeAdmission(BlockManagerPool* block_manager_pool,
     : block_manager_pool_(block_manager_pool),
       options_(std::move(options)),
       reserved_blocks_(static_cast<size_t>(std::max(options_.dp_size, 1)), 0),
-      num_requests_(static_cast<size_t>(std::max(options_.dp_size, 1)), 0) {
+      num_requests_(static_cast<size_t>(std::max(options_.dp_size, 1)), 0),
+      active_tokens_(static_cast<size_t>(std::max(options_.dp_size, 1)), 0) {
   CHECK(block_manager_pool_ != nullptr);
 }
 
@@ -136,7 +140,77 @@ DecodeAdmissionResult DecodeAdmission::admit(
     observe_decode_retry(*request, "kv_watermark");
     return DecodeAdmissionResult::RETRY_LATER;
   }
-  if (!block_manager_pool_->try_allocate(sequence)) {
+  // Drop any stale entry at the same address and expired pending entries
+  // before ranking DP groups so request/token counts stay accurate.
+  if (auto existing = pending_.find(request.get()); existing != pending_.end()) {
+    if (existing->second.request.expired()) {
+      release_one_locked(request.get());
+    }
+  }
+  if (!pending_.empty()) {
+    prune_expired_pending_locked();
+  }
+
+  const bool reserve_enabled = options_.reserved_tokens_per_request > 0;
+  const bool caller_pinned = sequence->dp_rank() >= 0;
+  std::vector<int32_t> candidates;
+  if (caller_pinned) {
+    candidates.push_back(sequence->dp_rank());
+  } else if (num_requests_.size() <= 1) {
+    candidates.push_back(0);
+  } else {
+    candidates = rank_candidates_locked(*sequence);
+  }
+
+  bool any_allocated = false;
+  for (const int32_t dp_rank : candidates) {
+    CHECK(dp_rank >= 0 && static_cast<size_t>(dp_rank) < num_requests_.size())
+        << "admitted dp_rank=" << dp_rank << " out of range";
+    if (!caller_pinned) {
+      sequence->set_dp_rank(dp_rank);
+    }
+    if (!block_manager_pool_->try_allocate(sequence)) {
+      if (!caller_pinned) {
+        sequence->set_dp_rank(-1);
+      }
+      continue;
+    }
+    any_allocated = true;
+    const size_t reserve_blocks =
+        reserve_enabled
+            ? own_reserve_blocks(*sequence,
+                                 /*idle_rank=*/num_requests_[dp_rank] == 0)
+            : 0;
+    if (reserve_enabled) {
+      const size_t headroom =
+          decode_headroom_blocks(*block_manager_pool_, dp_rank);
+      if (headroom < reserved_blocks_[dp_rank] + reserve_blocks) {
+        // The blocks hold no KV yet, so they must not enter the prefix cache.
+        sequence->reset();
+        if (!caller_pinned) {
+          sequence->set_dp_rank(-1);
+        }
+        continue;
+      }
+    }
+    if (!caller_pinned && num_requests_.size() > 1) {
+      dp_selection_cursor_ =
+          (static_cast<size_t>(dp_rank) + 1) % num_requests_.size();
+    }
+    const size_t seq_tokens = sequence->num_tokens();
+    reserved_blocks_[dp_rank] += reserve_blocks;
+    ++num_requests_[dp_rank];
+    active_tokens_[dp_rank] += seq_tokens;
+    pending_.insert_or_assign(
+        request.get(),
+        PendingAdmission{.request = request,
+                         .dp_rank = dp_rank,
+                         .reserve_blocks = reserve_blocks,
+                         .active_tokens = seq_tokens});
+    return DecodeAdmissionResult::ADMITTED;
+  }
+
+  if (!any_allocated) {
     LOG_EVERY_N(INFO, 100)
         << "event=pd_decode_admission result=retry reason=kv_allocation_failed"
         << " request_id=" << encode_log_field(request->request_id())
@@ -145,59 +219,66 @@ DecodeAdmissionResult DecodeAdmission::admit(
         << " prompt_tokens=" << sequence->num_prompt_tokens()
         << " utilization_before_allocation=" << utilization;
     observe_decode_retry(*request, "kv_allocation_failed");
-    return DecodeAdmissionResult::RETRY_LATER;
+  } else {
+    LOG_EVERY_N(INFO, 100)
+        << "event=pd_decode_admission result=retry reason=reserved_headroom"
+        << " request_id=" << encode_log_field(request->request_id())
+        << " service_request_id="
+        << encode_log_field(request->service_request_id());
+    observe_decode_retry(*request, "reserved_headroom");
   }
-  if (options_.reserved_tokens_per_request <= 0) {
-    return DecodeAdmissionResult::ADMITTED;
+  return DecodeAdmissionResult::RETRY_LATER;
+}
+
+std::vector<int32_t> DecodeAdmission::rank_candidates_locked(
+    const Sequence& sequence) const {
+  const size_t dp_size = num_requests_.size();
+  std::vector<int32_t> candidates(dp_size);
+  std::iota(candidates.begin(), candidates.end(), 0);
+
+  const std::vector<size_t> used_blocks =
+      block_manager_pool_->num_used_blocks();
+  const size_t num_blocks = block_manager_pool_->num_blocks();
+  const size_t usable_blocks =
+      num_blocks > kNumPaddingBlocks ? num_blocks - kNumPaddingBlocks : 0;
+  const size_t block_size =
+      static_cast<size_t>(block_manager_pool_->block_size());
+  const size_t prompt_blocks =
+      block_size > 0 ? util::ceil_div(sequence.num_tokens(), block_size) : 0;
+  const bool reserve_enabled = options_.reserved_tokens_per_request > 0;
+
+  std::vector<size_t> headrooms(dp_size, 0);
+  std::vector<uint8_t> tiers(dp_size, 1);
+  for (size_t rank = 0; rank < dp_size; ++rank) {
+    const size_t used = rank < used_blocks.size() ? used_blocks[rank] : 0;
+    const size_t headroom = usable_blocks - std::min(used, usable_blocks);
+    headrooms[rank] = headroom;
+    const size_t own_reserve =
+        reserve_enabled
+            ? own_reserve_blocks(sequence,
+                                 /*idle_rank=*/num_requests_[rank] == 0)
+            : 0;
+    const size_t required =
+        prompt_blocks + reserved_blocks_[rank] + own_reserve;
+    tiers[rank] = headroom >= required ? 0 : 1;
   }
 
-  // Keep room for admitted decodes to grow, so new arrivals do not force
-  // them into preemption. Drop any stale entry at the same address first.
-  if (auto existing = pending_.find(request.get()); existing != pending_.end()) {
-    if (existing->second.request.expired()) {
-      reserved_blocks_[existing->second.dp_rank] -= std::min(
-          reserved_blocks_[existing->second.dp_rank],
-          existing->second.reserve_blocks);
-      if (num_requests_[existing->second.dp_rank] > 0) {
-        --num_requests_[existing->second.dp_rank];
-      }
-      pending_.erase(existing);
-    }
-  }
-  const int32_t dp_rank = sequence->dp_rank();
-  CHECK(dp_rank >= 0 && static_cast<size_t>(dp_rank) < reserved_blocks_.size())
-      << "admitted dp_rank=" << dp_rank << " out of range";
-  size_t reserve_blocks =
-      own_reserve_blocks(*sequence,
-                         /*idle_rank=*/num_requests_[dp_rank] == 0);
-  const size_t headroom = decode_headroom_blocks(*block_manager_pool_, dp_rank);
-  if (headroom < reserved_blocks_[dp_rank] + reserve_blocks) {
-    // Only scan pending admissions on the tight-headroom slow path to recover
-    // reserve from any entry that expired before reaching publish().
-    prune_expired_pending_locked();
-    reserve_blocks =
-        own_reserve_blocks(*sequence,
-                           /*idle_rank=*/num_requests_[dp_rank] == 0);
-    if (headroom < reserved_blocks_[dp_rank] + reserve_blocks) {
-      // The blocks hold no KV yet, so they must not enter the prefix cache.
-      sequence->reset();
-      LOG_EVERY_N(INFO, 100)
-          << "event=pd_decode_admission result=retry reason=reserved_headroom"
-          << " request_id=" << encode_log_field(request->request_id())
-          << " service_request_id="
-          << encode_log_field(request->service_request_id());
-      observe_decode_retry(*request, "reserved_headroom");
-      return DecodeAdmissionResult::RETRY_LATER;
-    }
-  }
-  reserved_blocks_[dp_rank] += reserve_blocks;
-  ++num_requests_[dp_rank];
-  pending_.insert_or_assign(
-      request.get(),
-      PendingAdmission{.request = request,
-                       .dp_rank = dp_rank,
-                       .reserve_blocks = reserve_blocks});
-  return DecodeAdmissionResult::ADMITTED;
+  const size_t cursor = dp_selection_cursor_ % dp_size;
+  auto rank_key = [&](int32_t rank) {
+    const size_t r = static_cast<size_t>(rank);
+    const size_t rr_offset = (r + dp_size - cursor) % dp_size;
+    return std::make_tuple(tiers[r],
+                           num_requests_[r],
+                           active_tokens_[r],
+                           std::numeric_limits<size_t>::max() - headrooms[r],
+                           rr_offset);
+  };
+  std::sort(candidates.begin(),
+            candidates.end(),
+            [&](int32_t lhs, int32_t rhs) {
+              return rank_key(lhs) < rank_key(rhs);
+            });
+  return candidates;
 }
 
 void DecodeAdmission::release_one_locked(const Request* request) {
@@ -208,16 +289,19 @@ void DecodeAdmission::release_one_locked(const Request* request) {
   if (it == pending_.end()) {
     return;
   }
-  reserved_blocks_[it->second.dp_rank] -=
-      std::min(reserved_blocks_[it->second.dp_rank], it->second.reserve_blocks);
-  if (num_requests_[it->second.dp_rank] > 0) {
-    --num_requests_[it->second.dp_rank];
+  const int32_t dp_rank = it->second.dp_rank;
+  reserved_blocks_[dp_rank] -=
+      std::min(reserved_blocks_[dp_rank], it->second.reserve_blocks);
+  if (num_requests_[dp_rank] > 0) {
+    --num_requests_[dp_rank];
   }
+  active_tokens_[dp_rank] -=
+      std::min(active_tokens_[dp_rank], it->second.active_tokens);
   pending_.erase(it);
 }
 
 void DecodeAdmission::release(const Request* request) {
-  if (request == nullptr || options_.reserved_tokens_per_request <= 0) {
+  if (request == nullptr) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -226,7 +310,7 @@ void DecodeAdmission::release(const Request* request) {
 
 void DecodeAdmission::release(
     std::span<const std::shared_ptr<Request>> requests) {
-  if (requests.empty() || options_.reserved_tokens_per_request <= 0) {
+  if (requests.empty()) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -240,11 +324,14 @@ void DecodeAdmission::release(
 void DecodeAdmission::prune_expired_pending_locked() {
   for (auto it = pending_.begin(); it != pending_.end();) {
     if (it->second.request.expired()) {
-      reserved_blocks_[it->second.dp_rank] -= std::min(
-          reserved_blocks_[it->second.dp_rank], it->second.reserve_blocks);
-      if (num_requests_[it->second.dp_rank] > 0) {
-        --num_requests_[it->second.dp_rank];
+      const int32_t dp_rank = it->second.dp_rank;
+      reserved_blocks_[dp_rank] -= std::min(
+          reserved_blocks_[dp_rank], it->second.reserve_blocks);
+      if (num_requests_[dp_rank] > 0) {
+        --num_requests_[dp_rank];
       }
+      active_tokens_[dp_rank] -= std::min(
+          active_tokens_[dp_rank], it->second.active_tokens);
       it = pending_.erase(it);
     } else {
       ++it;
@@ -290,9 +377,15 @@ void DecodeAdmission::publish(const DecodeRankLoad& load) {
   prune_pending_locked(load);
   reserved_blocks_ = load.reserved_blocks;
   num_requests_ = load.num_requests;
+  if (load.active_tokens.size() == active_tokens_.size()) {
+    active_tokens_ = load.active_tokens;
+  } else {
+    active_tokens_.assign(active_tokens_.size(), 0);
+  }
   for (const auto& [req_ptr, pending] : pending_) {
     reserved_blocks_[pending.dp_rank] += pending.reserve_blocks;
     ++num_requests_[pending.dp_rank];
+    active_tokens_[pending.dp_rank] += pending.active_tokens;
   }
 }
 

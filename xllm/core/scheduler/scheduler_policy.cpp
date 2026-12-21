@@ -1354,7 +1354,8 @@ DecodeRankLoad compute_decode_rank_load(const SchedulerState& state,
   const size_t dp_size =
       static_cast<size_t>(std::max(state.options.dp_size(), 1));
   DecodeRankLoad load{.reserved_blocks = std::vector<size_t>(dp_size, 0),
-                      .num_requests = std::vector<size_t>(dp_size, 0)};
+                      .num_requests = std::vector<size_t>(dp_size, 0),
+                      .active_tokens = std::vector<size_t>(dp_size, 0)};
   const size_t block_size =
       static_cast<size_t>(state.kv_cache_manager->block_size());
   auto add_request = [&](const std::shared_ptr<Request>& request) {
@@ -1372,6 +1373,7 @@ DecodeRankLoad compute_decode_rank_load(const SchedulerState& state,
       if (sequence->finished()) {
         continue;
       }
+      load.active_tokens[dp_rank] += sequence->num_tokens();
       load.reserved_blocks[dp_rank] +=
           decode_reserve_blocks(*sequence, reserved_tokens, block_size) +
           missing_footprint_blocks(*sequence, block_size);
@@ -1397,7 +1399,9 @@ DecodeRankLoad compute_decode_rank_load(const SchedulerState& state,
 
 void SchedulerPolicy::publish_decode_load(const SchedulerState& state) {
   DecodeAdmission* admission = state.decode_admission;
-  if (admission == nullptr || admission->reserved_tokens_per_request() <= 0) {
+  if (admission == nullptr ||
+      (admission->reserved_tokens_per_request() <= 0 &&
+       state.options.instance_role() != InstanceRole::DECODE)) {
     return;
   }
   admission->publish(compute_decode_rank_load(

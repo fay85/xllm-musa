@@ -1070,6 +1070,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4PdPrefillUsesBatchTokenCapacity) {
   options.max_tokens_per_batch = 385;
   options.max_tokens_per_chunk_for_prefill = 385;
   options.enable_disagg_pd = true;
+  options.enable_schedule_overlap = false;
   options.instance_role = InstanceRole::PREFILL;
 
   const KVCacheCapacity capacity =
@@ -1125,6 +1126,7 @@ TEST(KVCacheEstimationTest,
   options.max_tokens_per_chunk_for_prefill = 129;
   options.enable_chunked_prefill = false;
   options.enable_disagg_pd = true;
+  options.enable_schedule_overlap = false;
   options.instance_role = InstanceRole::PREFILL;
 
   const KVCacheCapacity capacity =
@@ -1161,6 +1163,7 @@ TEST(KVCacheEstimationTest,
   options.enable_dp_fair_token_budget = true;
   options.dp_size = 4;
   options.enable_disagg_pd = true;
+  options.enable_schedule_overlap = false;
   options.instance_role = InstanceRole::PREFILL;
 
   const KVCacheCapacity capacity =
@@ -1225,6 +1228,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4FlashPrefillSwaRingMatchesShippedShape) {
   options.enable_dp_fair_token_budget = true;
   options.dp_size = 4;
   options.enable_disagg_pd = true;
+  options.enable_schedule_overlap = false;
   options.instance_role = InstanceRole::PREFILL;
 
   const KVCacheCapacity capacity =
@@ -1310,6 +1314,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4PrefixCacheKeepsOperationalSwaPool) {
   options.max_tokens_per_batch = 385;
   options.max_tokens_per_chunk_for_prefill = 385;
   options.enable_disagg_pd = true;
+  options.enable_schedule_overlap = false;
   options.instance_role = InstanceRole::PREFILL;
   options.enable_prefix_cache = true;
 
@@ -1401,6 +1406,7 @@ TEST(KVCacheEstimationTest, DeepSeekV4SwaOnlyPrefixKeepsOperationalSwaPool) {
   options.max_tokens_per_batch = 385;
   options.max_tokens_per_chunk_for_prefill = 385;
   options.enable_disagg_pd = true;
+  options.enable_schedule_overlap = false;
   options.instance_role = InstanceRole::PREFILL;
   options.enable_prefix_cache = true;
 
@@ -1615,6 +1621,14 @@ TEST(KVCacheEstimationTest, DeepSeekV41PdPrefillFairBudgetFitsSameTwoGiBLimit) {
   options.dp_size = 4;
   options.enable_dp_fair_token_budget = true;
 
+  // With schedule overlap enabled, Prefill doubles max_tokens_per_batch for
+  // SWA burst sizing: 64 window + 128 burst + 64 tails + 2 guards = 258.
+  const KVCacheCapacity overlap_capacity =
+      estimate_kv_cache_capacity(model_args, options);
+  EXPECT_EQ(overlap_capacity.swa_count(), 258);
+  EXPECT_GT(overlap_capacity.n_blocks(), 0);
+
+  options.enable_schedule_overlap = false;
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
   // 64 window blocks + 64 per-DP burst blocks + 64 tails + 2 guards.
@@ -1628,6 +1642,52 @@ TEST(KVCacheEstimationTest, DeepSeekV41PdPrefillFairBudgetFitsSameTwoGiBLimit) {
   // fixture needs 2,175,533,056 bytes, exceeding the unchanged 2 GiB limit.
   EXPECT_DEATH(estimate_kv_cache_capacity(model_args, missing_dp_fields),
                "minimum DSV4 SWA cache");
+}
+
+TEST(KVCacheEstimationTest, DeepSeekV41PdPrefillOverlapDoublesSwaBurstBudget) {
+  ModelArgs model_args;
+  model_args.model_type("deepseek_v41")
+      .n_layers(40)
+      .head_dim(512)
+      .index_head_dim(128)
+      .window_size(128)
+      .compress_ratios(std::vector<int32_t>(/*count=*/40, /*value=*/1))
+      .kv_source_layer_ids({2});
+
+  KVCacheEstimateOptions prefill_opts;
+  prefill_opts.dtype = torch::kBFloat16;
+  prefill_opts.cache_size_in_bytes = 16LL * 1024 * 1024 * 1024;
+  prefill_opts.block_size = 128;
+  prefill_opts.max_seqs_per_batch = 9;
+  prefill_opts.max_tokens_per_batch = 32768;
+  prefill_opts.max_tokens_per_chunk_for_prefill = 4096;
+  prefill_opts.enable_chunked_prefill = true;
+  prefill_opts.enable_prefix_cache = true;
+  prefill_opts.enable_disagg_pd = true;
+  prefill_opts.instance_role = InstanceRole::PREFILL;
+  prefill_opts.dp_size = 4;
+  prefill_opts.enable_dp_fair_token_budget = true;
+
+  prefill_opts.enable_schedule_overlap = false;
+  // 9 window + 64 burst (32768 / 4 / 128) + 9 tails + 2 guards = 84.
+  EXPECT_EQ(estimate_kv_cache_capacity(model_args, prefill_opts).swa_count(),
+            84);
+
+  prefill_opts.enable_schedule_overlap = true;
+  // 9 window + 128 burst (32768 * 2 / 4 / 128) + 9 tails + 2 guards = 148.
+  EXPECT_EQ(estimate_kv_cache_capacity(model_args, prefill_opts).swa_count(),
+            148);
+
+  // Decode SWA sizing is unaffected by enable_schedule_overlap.
+  KVCacheEstimateOptions decode_opts = prefill_opts;
+  decode_opts.instance_role = InstanceRole::DECODE;
+  decode_opts.max_seqs_per_batch = 64;
+  decode_opts.max_tokens_per_batch = 4096;
+  decode_opts.dp_size = 16;
+  decode_opts.enable_schedule_overlap = true;
+  // 64 window + 32 burst (4096 / 128) + 64 tails + 2 guards = 162.
+  EXPECT_EQ(estimate_kv_cache_capacity(model_args, decode_opts).swa_count(),
+            162);
 }
 
 TEST(KVCacheEstimationTest, DeepSeekV41CountsOnlyKvSourceLayersForTokenGroups) {
