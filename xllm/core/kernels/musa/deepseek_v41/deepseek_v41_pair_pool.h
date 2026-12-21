@@ -23,4 +23,20 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_pair_pool(
     int64_t start,
     int64_t block_size);
 
+// Unified Q6 tree/linear C2 pair pool + exact BF16-rounded RMSNorm + parked
+// history staging in a single float4-vectorized MUSA kernel.
+std::tuple<torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor,
+           torch::Tensor>
+deepseek_v41_pair_pool_unified_q6_norm(const torch::Tensor& projected,
+                                       const torch::Tensor& positions,
+                                       const torch::Tensor& tables,
+                                       const torch::Tensor& value_state,
+                                       const torch::Tensor& score_state,
+                                       const torch::Tensor& norm_weight,
+                                       double norm_eps,
+                                       int64_t page_size);
+
 }  // namespace xllm::kernel::musa

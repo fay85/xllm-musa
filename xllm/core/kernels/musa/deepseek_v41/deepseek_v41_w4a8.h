@@ -6,6 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -71,6 +72,56 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
 torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
                                            double input_scale);
 
+struct DeepseekV41RaggedMetadata {
+  torch::Tensor counts;   // [local_experts] i32 route counts (zeroed)
+  torch::Tensor offsets;  // [local_experts + 1] i32 aligned segment offsets
+  torch::Tensor links;    // [rows, topk] i32 route -> segment row links
+  // Opaque guard owning a pooled pinned host slot + MUSA event; released
+  // back to the pool when the last owner drops the metadata.
+  std::shared_ptr<void> readback;
+};
+
+DeepseekV41RaggedMetadata deepseek_v41_prefill_ragged_metadata_begin(
+    const torch::Tensor& ids,
+    int64_t first,
+    int64_t local_experts,
+    int64_t width,
+    int64_t inner);
+
+// Host blocks on the readback event (counts/offsets/D2H chain only), then
+// reads the pinned slot. Requires a metadata produced by begin().
+int32_t deepseek_v41_ragged_metadata_total(DeepseekV41RaggedMetadata& metadata);
+
+// Handle-based wrappers exposing asynchronous ragged metadata overlap to
+// Python callers. The caller must always pair begin_handle with finish_handle.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t>
+deepseek_v41_prefill_ragged_metadata_begin_handle(const torch::Tensor& ids,
+                                                  int64_t first,
+                                                  int64_t local_experts,
+                                                  int64_t width,
+                                                  int64_t inner);
+
+int64_t deepseek_v41_prefill_ragged_metadata_finish_handle(int64_t handle);
+
+torch::Tensor deepseek_v41_prefill_ragged_experts_prepared(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    bool output_bf16,
+    const torch::Tensor& counts,
+    const torch::Tensor& offsets,
+    const torch::Tensor& links,
+    int64_t precomputed_total);
+
 torch::Tensor deepseek_v41_prefill_ragged_experts(
     const torch::Tensor& input,
     const torch::Tensor& ids,
@@ -84,7 +135,8 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     double activation_scale,
     double limit,
     const std::string& directory,
-    bool output_bf16 = false);
+    bool output_bf16 = false,
+    DeepseekV41RaggedMetadata* metadata = nullptr);
 
 // Bitwise-exact in-place BF16 + BF16 -> BF16 with FP32 register accumulation:
 // dst[i] = bf16(float(dst[i]) + float(addend[i])).

@@ -82,13 +82,17 @@ deepseek_v41_swa_verify_read_tree(
 // Refresh the window and Q6 keys of a previous tree read in place. The caller
 // must retain the same request positions, window and compressed selections.
 // Returns fresh commit slots. Compressed rows and sparse picks stay valid.
+// When fuse_branch_a_scatter is true and the SWA ring has room for window + 6
+// slots, Branch-A rows (0..3 for trees, 0..5 for linear steps) are scattered
+// into cache in the same warp copy.
 torch::Tensor deepseek_v41_swa_verify_refresh_tree(
     const torch::Tensor& cache,
     const torch::Tensor& current_kv,
     const torch::Tensor& table,
     const torch::Tensor& positions,
     int64_t window,
-    torch::Tensor& packed_rows);
+    torch::Tensor& packed_rows,
+    bool fuse_branch_a_scatter = false);
 
 // Native O(1) bitmap-dedup paged tree SWA + compressed key reader for unified
 // Q6 verify graphs. Supports pure-SWA (comp_cache=nullopt) and ratio 1/2
@@ -106,7 +110,8 @@ deepseek_v41_swa_verify_read_tree_paged(
     const std::optional<torch::Tensor>& side_slots,
     const std::optional<torch::Tensor>& extra_picks,
     int64_t ratio,
-    int64_t committed);
+    int64_t committed,
+    bool fuse_branch_a_scatter = false);
 
 // Single-launch batched noncausal draft reader across B requests (1..64).
 // Produces packed rows [B * (window + q), width] and prepared int32 picks

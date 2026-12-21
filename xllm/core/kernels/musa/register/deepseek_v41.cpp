@@ -109,6 +109,45 @@ std::tuple<torch::Tensor, torch::Tensor> ds_v41_qkv_norm_rope(
       qkv, q_weight, kv_weight, positions, table, q_weight.numel(), eps);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> ds_v41_qkv_norm_rope_split(
+    const torch::Tensor& raw_q,
+    const torch::Tensor& raw_kv,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& kv_weight,
+    const torch::Tensor& positions,
+    const torch::Tensor& table,
+    double eps) {
+  CHECK(raw_q.dim() == 2 && raw_kv.dim() == 2 && raw_q.size(0) > 0 &&
+        raw_q.size(0) <= 512 && raw_kv.size(0) == raw_q.size(0) &&
+        q_weight.dim() == 1 && kv_weight.dim() == 1 &&
+        q_weight.numel() == raw_q.size(1) &&
+        kv_weight.numel() == raw_kv.size(1))
+      << "DSV4.1 split Q and KV projections must match their norm weights";
+  CHECK(positions.sizes() == torch::IntArrayRef({raw_q.size(0)}) &&
+        table.dim() == 2 && table.size(0) > 0 && table.size(1) > 0 &&
+        table.size(1) <= 64 && table.size(1) % 2 == 0 &&
+        table.size(1) <= kv_weight.numel())
+      << "DSV4.1 needs one position per row and a valid rotary tail";
+  CHECK(raw_q.device().type() == torch::kPrivateUse1 &&
+        raw_kv.device() == raw_q.device() &&
+        raw_q.device() == q_weight.device() &&
+        raw_q.device() == kv_weight.device() &&
+        raw_q.device() == positions.device() &&
+        raw_q.device() == table.device())
+      << "DSV4.1 split Q and KV normalization inputs must share a MUSA device";
+  CHECK(raw_q.scalar_type() == torch::kBFloat16 &&
+        raw_kv.scalar_type() == torch::kBFloat16 &&
+        q_weight.scalar_type() == torch::kBFloat16 &&
+        kv_weight.scalar_type() == torch::kBFloat16 &&
+        (positions.scalar_type() == torch::kInt32 ||
+         positions.scalar_type() == torch::kInt64) &&
+        table.scalar_type() == torch::kFloat32)
+      << "Expected BF16 projections and weights, integer positions and FP32 "
+         "rotation table";
+  return v13_rmsnorm_dual_rope_key(
+      raw_q, raw_kv, q_weight, kv_weight, positions, table, eps);
+}
+
 torch::Tensor ds_v41_rope_tail64_inplace(torch::Tensor data,
                                          const torch::Tensor& positions,
                                          const torch::Tensor& table,
@@ -214,6 +253,34 @@ torch::Tensor ds_v41_mhc_post_fast(const torch::Tensor& value,
 std::tuple<torch::Tensor, torch::Tensor> ds_v41_draft_init_mhc_hidden_pre(
     const torch::Tensor& hidden_2d) {
   return v13_draft_init_mhc_hidden_pre(hidden_2d);
+}
+
+torch::Tensor ds_v41_prefill_ragged_experts(const torch::Tensor& input,
+                                            const torch::Tensor& ids,
+                                            const torch::Tensor& weights,
+                                            const torch::Tensor& gate_up,
+                                            const torch::Tensor& gate_scale,
+                                            const torch::Tensor& down,
+                                            const torch::Tensor& down_scale,
+                                            int64_t first_expert,
+                                            double input_scale,
+                                            double activation_scale,
+                                            double limit,
+                                            const std::string& directory,
+                                            bool output_bf16) {
+  return deepseek_v41_prefill_ragged_experts(input,
+                                             ids,
+                                             weights,
+                                             gate_up,
+                                             gate_scale,
+                                             down,
+                                             down_scale,
+                                             first_expert,
+                                             input_scale,
+                                             activation_scale,
+                                             limit,
+                                             directory,
+                                             output_bf16);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> ds_v41_swiglu_quant(
@@ -483,8 +550,8 @@ std::tuple<torch::Tensor, torch::Tensor> ds_v41_paged_engram_hash_native(
 void register_deepseek_v41_def(torch::Library& registry) {
   registry.def(
       "deepseek_v41_swa_verify_refresh_tree(Tensor cache, Tensor current_kv, "
-      "Tensor table, Tensor positions, int window, Tensor(a!) packed_rows) -> "
-      "Tensor");
+      "Tensor table, Tensor positions, int window, Tensor(a!) packed_rows, "
+      "bool fuse_branch_a_scatter=False) -> Tensor");
   registry.def(
       "deepseek_v41_swa_packed_late_read(Tensor cache, Tensor current_kv, "
       "Tensor swa_table, int[] t_starts, int[] t_lens, int[] kv_lens, "
@@ -493,10 +560,25 @@ void register_deepseek_v41_def(torch::Library& registry) {
       "deepseek_v41_swa_packed_late_commit(Tensor(a!) cache, "
       "Tensor current_kv, Tensor swa_table, int[] t_starts, int[] t_lens, "
       "int[] kv_lens) -> ()");
+  registry.def(
+      "deepseek_v41_indexer_candidates_native(Tensor scores, Tensor visible, "
+      "int topk_blocks, int block_size, int pos_ratio=0) -> Tensor");
+  registry.def(
+      "deepseek_v41_indexer_select_native(Tensor scores, Tensor visible, "
+      "int topk, Tensor? candidates=None, int pos_ratio=0) -> Tensor");
+  registry.def(
+      "deepseek_v41_indexer_select_bf16_native(Tensor scores, Tensor visible, "
+      "int topk, Tensor? candidates=None, int pos_ratio=0) -> Tensor");
 
   registry.def("deepseek_v41_w4a8_dispatch", &deepseek_v41_w4a8_dispatch);
   registry.def("deepseek_v41_prefill_ragged_experts",
-               &deepseek_v41_prefill_ragged_experts);
+               &ds_v41_prefill_ragged_experts);
+  registry.def("deepseek_v41_prefill_ragged_metadata_begin",
+               &deepseek_v41_prefill_ragged_metadata_begin_handle);
+  registry.def("deepseek_v41_prefill_ragged_metadata_finish",
+               &deepseek_v41_prefill_ragged_metadata_finish_handle);
+  registry.def("deepseek_v41_prefill_ragged_experts_prepared",
+               &deepseek_v41_prefill_ragged_experts_prepared);
   registry.def("deepseek_v41_w4a8_swiglu_quant", &ds_v41_swiglu_quant);
   registry.def("deepseek_v41_w4a8_prewarm_const_scale",
                &ds_v41_w4a8_prewarm_const_scale);
@@ -505,17 +587,27 @@ void register_deepseek_v41_def(torch::Library& registry) {
   registry.def("deepseek_v41_bf16_add_fp32_inplace",
                &deepseek_v41_bf16_add_fp32_inplace);
   registry.def("deepseek_v41_block32_qdq", &deepseek_v41_block32_qdq);
+  registry.def("deepseek_v41_transpose_block32_qdq",
+               &deepseek_v41_transpose_block32_qdq);
   registry.def("deepseek_v41_engram_projection", &ds_v41_engram_projection);
   registry.def("deepseek_v41_engram_gate", &deepseek_v41_engram_gate);
   registry.def("deepseek_v41_engram_cpu_lut_gather_2layers",
                &deepseek_v41_engram_cpu_lut_gather_2layers);
+  registry.def("deepseek_v41_engram_cpu_lut_gather_2layers_start",
+               &deepseek_v41_engram_cpu_lut_gather_2layers_start);
+  registry.def("deepseek_v41_engram_cpu_lut_gather_layer_finish",
+               &deepseek_v41_engram_cpu_lut_gather_layer_finish);
+  registry.def("deepseek_v41_engram_cpu_lut_gather_cancel",
+               &deepseek_v41_engram_cpu_lut_gather_cancel);
+  registry.def("deepseek_v41_w6r_engram_tree_q6_refresh",
+               &deepseek_v41_w6r_engram_tree_q6_refresh);
+  registry.def("deepseek_v41_w6r_q6_replay_prepare",
+               &deepseek_v41_w6r_q6_replay_prepare);
   registry.def("deepseek_v41_gate_topk", &deepseek_v41_gate_topk);
   registry.def("deepseek_v41_gate_topk3_wmma",
                &v13_w6l_wmma_gate_topk3_vbias_bf16);
   registry.def("deepseek_v41_gate_topk6_wmma",
                &v13_w6k_wmma_gate_topk6_vbias_bf16);
-  registry.def("deepseek_v41_indexer_candidates_native",
-               &deepseek_v41_indexer_candidates_native);
   registry.def("deepseek_v41_indexer_score", &deepseek_v41_indexer_score);
   registry.def("deepseek_v41_sqmma_indexer_score_paged",
                &ds_v41_sqmma_indexer_score_paged);
@@ -553,6 +645,8 @@ void register_deepseek_v41_def(torch::Library& registry) {
                &v13_w6j_batched_compressed_commit_multi_layer);
   registry.def("deepseek_v41_w6j_batched_park_commit_multi_layer",
                &v13_w6j_batched_park_commit_multi_layer);
+  registry.def("deepseek_v41_w6j_unified_graph_commit",
+               &v13_w6j_unified_graph_commit);
   registry.def("deepseek_v41_w6s_draft_kv_norm_rope_qdq_scatter_3L",
                &v13_w6s_draft_kv_norm_rope_qdq_scatter_3L);
   registry.def("deepseek_v41_w6t_wctx_stage_inputs",
@@ -573,10 +667,6 @@ void register_deepseek_v41_def(torch::Library& registry) {
                });
   registry.def("deepseek_v41_w5u_wmma_bf16_gemm", &v13_w5u_wmma_bf16_gemm);
   registry.def("deepseek_v41_index_projection", &ds_v41_index_projection);
-  registry.def("deepseek_v41_indexer_select_native",
-               &deepseek_v41_indexer_select_native);
-  registry.def("deepseek_v41_indexer_select_bf16_native",
-               &deepseek_v41_indexer_select_bf16_native);
   registry.def("deepseek_v41_draft_init_mhc_hidden_pre",
                &ds_v41_draft_init_mhc_hidden_pre);
   registry.def("deepseek_v41_mate_sparse_attention",
@@ -590,6 +680,7 @@ void register_deepseek_v41_def(torch::Library& registry) {
   registry.def("deepseek_v41_mhc_prenorm_native",
                &v13_w5v_wmma_mhc_prenorm_meta);
   registry.def("deepseek_v41_qkv_norm_rope", &ds_v41_qkv_norm_rope);
+  registry.def("deepseek_v41_qkv_norm_rope_split", &ds_v41_qkv_norm_rope_split);
   registry.def("deepseek_v41_mhc_pre_norm", &ds_v41_mhc_pre_norm);
   registry.def("deepseek_v41_mhc_post_norm", &ds_v41_mhc_post_norm);
   registry.def("deepseek_v41_mhc_post_fast", &ds_v41_mhc_post_fast);
@@ -601,11 +692,17 @@ void register_deepseek_v41_def(torch::Library& registry) {
   registry.def("deepseek_v41_paged_scatter_commit",
                &deepseek_v41_paged_scatter_commit);
   registry.def("deepseek_v41_pair_pool", &deepseek_v41_pair_pool);
+  registry.def("deepseek_v41_pair_pool_unified_q6_norm",
+               &deepseek_v41_pair_pool_unified_q6_norm);
   registry.def("deepseek_v41_query_tail_inplace",
                &deepseek_v41_query_tail_inplace);
   registry.def("deepseek_v41_rope_fp4_quant", &deepseek_v41_rope_fp4_quant);
   registry.def("deepseek_v41_rope_table", &deepseek_v41_rope_table);
   registry.def("deepseek_v41_rope_table_qdq", &deepseek_v41_rope_table_qdq);
+  registry.def("deepseek_v41_rope_table_qdq_inplace",
+               &deepseek_v41_rope_table_qdq_inplace);
+  registry.def("deepseek_v41_output_rope_qdq_transpose_bf16",
+               &deepseek_v41_output_rope_qdq_transpose_bf16);
   registry.def("deepseek_v41_rope_tail64_inplace", &ds_v41_rope_tail64_inplace);
   registry.def("deepseek_v41_scatter_prefill_cache_native",
                &deepseek_v41_scatter_prefill_cache_native);
@@ -652,6 +749,12 @@ void register_deepseek_v41_impl(torch::Library& registry) {
                 TORCH_FN(deepseek_v41_swa_packed_late_read));
   registry.impl("deepseek_v41_swa_packed_late_commit",
                 TORCH_FN(deepseek_v41_swa_packed_late_commit));
+  registry.impl("deepseek_v41_indexer_candidates_native",
+                TORCH_FN(deepseek_v41_indexer_candidates_native));
+  registry.impl("deepseek_v41_indexer_select_native",
+                TORCH_FN(deepseek_v41_indexer_select_native));
+  registry.impl("deepseek_v41_indexer_select_bf16_native",
+                TORCH_FN(deepseek_v41_indexer_select_bf16_native));
 }
 
 }  // namespace xllm::kernel::musa

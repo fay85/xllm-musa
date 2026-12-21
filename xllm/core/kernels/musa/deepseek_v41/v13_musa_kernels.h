@@ -256,6 +256,67 @@ void v13_w6j_batched_compressed_commit_multi_layer(
 void v13_w6j_batched_park_commit_multi_layer(const torch::Tensor& layer_meta,
                                              const torch::Tensor& park_indices);
 
+// Wave 6J-7: Single-dispatch unified Q6 graph commit across SWA, Engram,
+// compressed (C1/C2), and parked C2 caches without host positions D2H sync.
+void v13_w6j_unified_graph_commit(
+    const torch::Tensor& accepted,
+    const torch::Tensor& winners,
+    torch::IntArrayRef starts,
+    const std::optional<torch::Tensor>& swa_layer_meta,
+    int64_t swa_head_dim,
+    const std::optional<torch::Tensor>& engram_history,
+    const std::optional<torch::Tensor>& engram_slots,
+    const std::optional<torch::Tensor>& engram_mapped,
+    const std::optional<torch::Tensor>& c1_layer_meta,
+    const std::optional<torch::Tensor>& c1_table,
+    int64_t c1_stride,
+    const std::optional<torch::Tensor>& c2_layer_meta,
+    const std::optional<torch::Tensor>& c2_table,
+    int64_t c2_stride,
+    const std::optional<torch::Tensor>& park_layer_meta,
+    int64_t park_stride,
+    bool swa_branch_a_fused = false,
+    bool compressed_branch_a_fused = false,
+    bool engram_branch_a_fused = false);
+
+// Wave 6R-2: Single-launch zero-alloc Q6 Engram tree hash writing directly
+// into preallocated graph replay buffers with inline lookback validation.
+void v13_w6r_engram_tree_q6_hash(
+    const torch::Tensor& ids,
+    const torch::Tensor& positions,
+    const torch::Tensor& table,
+    const torch::Tensor& history,
+    const torch::Tensor& token_map,
+    const torch::Tensor& multipliers,
+    const torch::Tensor& primes,
+    const torch::Tensor& offsets,
+    const std::optional<torch::Tensor>& lookback,
+    const std::optional<torch::Tensor>& lookback_positions,
+    int64_t pad_id,
+    int64_t head_start,
+    int64_t page_size,
+    torch::Tensor hashes,
+    torch::Tensor active,
+    torch::Tensor mapped,
+    torch::Tensor slots,
+    bool fuse_branch_a_history = false);
+
+// Wave 6R-3: Single-kernel refresh of static Q6 graph replay buffers
+// (tokens, positions, SWA/C1/C2 page tables with tail -1 clear).
+void v13_w6r_q6_refresh_inputs(const torch::Tensor& src_tokens,
+                               torch::Tensor dst_tokens,
+                               const torch::Tensor& src_positions,
+                               torch::Tensor dst_positions,
+                               const torch::Tensor& src_swa_table,
+                               torch::Tensor dst_swa_table,
+                               int64_t prev_swa_cols,
+                               const std::optional<torch::Tensor>& src_c1_table,
+                               const std::optional<torch::Tensor>& dst_c1_table,
+                               int64_t prev_c1_cols,
+                               const std::optional<torch::Tensor>& src_c2_table,
+                               const std::optional<torch::Tensor>& dst_c2_table,
+                               int64_t prev_c2_cols);
+
 void v13_w6s_draft_kv_norm_rope_qdq_scatter_3L(
     const torch::Tensor& kv_all,
     const torch::Tensor& norm_weights_3l,
@@ -299,6 +360,15 @@ std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_split2_rope_key(
     const torch::Tensor& positions,
     const torch::Tensor& rope_table,
     int64_t q_dim,
+    double eps);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_dual_rope_key(
+    const torch::Tensor& raw_q,
+    const torch::Tensor& raw_kv,
+    const torch::Tensor& w_q,
+    const torch::Tensor& w_kv,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
     double eps);
 
 void v13_rope_tail64_inplace(torch::Tensor& data,

@@ -63,6 +63,29 @@ __global__ void block32_qdq_kernel(const c10::BFloat16* input,
   }
 }
 
+__global__ void transpose_block32_qdq_kernel(const c10::BFloat16* input,
+                                             c10::BFloat16* output,
+                                             int64_t groups_dim,
+                                             int64_t rows,
+                                             int64_t inner,
+                                             int64_t blocks_per_inner,
+                                             int64_t total_blocks) {
+  const int32_t lane = threadIdx.x;
+  const int64_t block = static_cast<int64_t>(blockIdx.x) * 4 + threadIdx.y;
+  if (block >= total_blocks) {
+    return;
+  }
+  const int64_t b = block % blocks_per_inner;
+  const int64_t gn = block / blocks_per_inner;
+  const int64_t row = gn % rows;
+  const int64_t grp = gn / rows;
+  const int64_t in_index = ((grp * rows + row) * inner) + b * 32 + lane;
+  const int64_t out_index = ((row * groups_dim + grp) * inner) + b * 32 + lane;
+  const float value = static_cast<float>(input[in_index]);
+  float scale = 0.0f;
+  output[out_index] = qdq_group32(value, scale);
+}
+
 void check_input(const torch::Tensor& input) {
   CHECK(input.defined());
   CHECK(input.device().type() == torch::kPrivateUse1);
@@ -96,6 +119,41 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_block32_qdq(
       groups);
   check_musa_kernel_launch("V4.1 block32 activation QDQ");
   return {output, scales};
+}
+
+torch::Tensor deepseek_v41_transpose_block32_qdq(const torch::Tensor& input) {
+  CHECK(input.defined());
+  CHECK(input.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(input.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(input.dim(), 3);
+  CHECK(input.is_contiguous());
+  const int64_t groups_dim = input.size(0);
+  const int64_t rows = input.size(1);
+  const int64_t inner = input.size(2);
+  CHECK_GT(groups_dim, 0);
+  CHECK_GT(inner, 0);
+  CHECK_EQ(inner % 32, 0);
+  torch::DeviceGuard guard(input.device());
+  torch::Tensor output =
+      torch::empty({rows, groups_dim * inner}, input.options());
+  if (rows == 0) {
+    return output;
+  }
+  const int64_t blocks_per_inner = inner / 32;
+  const int64_t total_blocks = groups_dim * rows * blocks_per_inner;
+  transpose_block32_qdq_kernel<<<static_cast<uint32_t>((total_blocks + 3) / 4),
+                                 dim3(32, 4),
+                                 0,
+                                 current_musa_stream(input.device())>>>(
+      input.data_ptr<c10::BFloat16>(),
+      output.data_ptr<c10::BFloat16>(),
+      groups_dim,
+      rows,
+      inner,
+      blocks_per_inner,
+      total_blocks);
+  check_musa_kernel_launch("V4.1 fused transpose block32 activation QDQ");
+  return output;
 }
 
 }  // namespace xllm::kernel::musa

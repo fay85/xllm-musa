@@ -14,7 +14,6 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <type_traits>
 
@@ -144,6 +143,40 @@ __device__ __forceinline__ void copy_bf16_row_warp(
   }
 }
 
+__device__ __forceinline__ void copy_bf16_row_warp_dual(
+    const c10::BFloat16* source,
+    c10::BFloat16* dst_row,
+    c10::BFloat16* scatter_dst,
+    int64_t width,
+    int32_t lane) {
+  if (scatter_dst == nullptr) {
+    copy_bf16_row_warp(source, dst_row, width, lane);
+    return;
+  }
+  if ((width & 7) == 0 && ((reinterpret_cast<uintptr_t>(dst_row) |
+                            reinterpret_cast<uintptr_t>(source) |
+                            reinterpret_cast<uintptr_t>(scatter_dst)) &
+                           15u) == 0u) {
+    const int64_t vec_width = width >> 3;
+    uint4* const dst_vec = reinterpret_cast<uint4*>(dst_row);
+    uint4* const sc_vec = reinterpret_cast<uint4*>(scatter_dst);
+    const uint4* const src_vec = reinterpret_cast<const uint4*>(source);
+    const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+    for (int64_t v = lane; v < vec_width; v += 32) {
+      const uint4 val = (src_vec == nullptr) ? zero_vec : src_vec[v];
+      dst_vec[v] = val;
+      sc_vec[v] = val;
+    }
+  } else {
+    for (int64_t col = lane; col < width; col += 32) {
+      const c10::BFloat16 val =
+          (source == nullptr) ? static_cast<c10::BFloat16>(0.0f) : source[col];
+      dst_row[col] = val;
+      scatter_dst[col] = val;
+    }
+  }
+}
+
 __device__ __forceinline__ int32_t map_tree_comp_source_id(int64_t sel,
                                                            int64_t q_local,
                                                            int64_t start,
@@ -183,7 +216,7 @@ __device__ __forceinline__ int32_t map_tree_comp_source_id(int64_t sel,
 // 4 rows/CTA (1 warp/row) SWA-only tree refresh and slot computation.
 template <typename TableT, typename PosT>
 __global__ void __launch_bounds__(128) swa_verify_refresh_tree_fast_kernel(
-    const c10::BFloat16* __restrict__ cache,
+    c10::BFloat16* cache,
     const c10::BFloat16* __restrict__ current,
     const TableT* __restrict__ table,
     const PosT* __restrict__ positions,
@@ -195,7 +228,8 @@ __global__ void __launch_bounds__(128) swa_verify_refresh_tree_fast_kernel(
     int64_t width,
     int64_t window,
     int64_t queries,
-    int64_t rows_per_req) {
+    int64_t rows_per_req,
+    bool fuse_branch_a_scatter) {
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
@@ -210,6 +244,7 @@ __global__ void __launch_bounds__(128) swa_verify_refresh_tree_fast_kernel(
   CUDA_KERNEL_ASSERT(position >= 0);
 
   const c10::BFloat16* source = nullptr;
+  c10::BFloat16* scatter_dst = nullptr;
   if (row < window) {
     const int64_t history_position = position - window + row;
     if (history_position >= 0) {
@@ -222,16 +257,27 @@ __global__ void __launch_bounds__(128) swa_verify_refresh_tree_fast_kernel(
       source = cache + physical * width;
     }
   } else {
-    const int64_t q_idx = q_base + (row - window);
+    const int64_t q_local = row - window;
+    const int64_t q_idx = q_base + q_local;
     source = current + q_idx * width;
+    const int64_t cur_pos = static_cast<int64_t>(positions[q_idx]);
+    const int64_t slot = verify_write_slot_t(
+        req_table, cur_pos, physical_blocks, block_size, table_columns);
     if (lane == 0 && slots_out != nullptr) {
-      const int64_t cur_pos = static_cast<int64_t>(positions[q_idx]);
-      slots_out[q_idx] = verify_write_slot_t(
-          req_table, cur_pos, physical_blocks, block_size, table_columns);
+      slots_out[q_idx] = slot;
+    }
+    if (fuse_branch_a_scatter) {
+      const bool is_linear =
+          (queries <= 4) ||
+          (static_cast<int64_t>(positions[q_base + 4]) == position + 4);
+      if ((q_local < 4 || is_linear) && slot >= 0 &&
+          slot < physical_blocks * block_size) {
+        scatter_dst = cache + slot * width;
+      }
     }
   }
   c10::BFloat16* const dst_row = rows_inout + (row_base + row) * width;
-  copy_bf16_row_warp(source, dst_row, width, lane);
+  copy_bf16_row_warp_dual(source, dst_row, scatter_dst, width, lane);
 }
 
 template <typename TableT, typename PosT>
@@ -439,11 +485,136 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// 2-barrier shared-memory hash-table deduplication for unified Q6 trees when
+// max_extra <= 3072. Every pick resolves to the same source KV vector.
+template <typename ExtraT, typename TableT, typename PosT, typename SideT>
+__global__ void __launch_bounds__(256)
+    swa_tree_paged_dedup_hash_kernel(const TableT* __restrict__ swa_table,
+                                     const PosT* __restrict__ positions,
+                                     const SideT* __restrict__ side_slots,
+                                     const ExtraT* __restrict__ extra_picks,
+                                     int32_t* __restrict__ unique_ids_out,
+                                     int32_t* __restrict__ num_uniq_out,
+                                     int32_t* __restrict__ picks_out,
+                                     int64_t* __restrict__ slots_out,
+                                     int64_t swa_blocks,
+                                     int64_t swa_page,
+                                     int64_t swa_cols,
+                                     int64_t committed,
+                                     int64_t ratio,
+                                     int64_t window,
+                                     int64_t extra_cols,
+                                     int64_t rows_per_req,
+                                     int64_t padded_stride) {
+  constexpr int32_t kHtSize = 4096;
+  constexpr uint32_t kHtMask = static_cast<uint32_t>(kHtSize - 1);
+  constexpr int64_t kQueries = 6;
+  __shared__ int32_t ht_key[kHtSize];
+  __shared__ int16_t ht_slot[kHtSize];
+  __shared__ int32_t s_num_uniq;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  for (int32_t i = tid; i < kHtSize; i += 256) {
+    ht_key[i] = -1;
+  }
+  if (tid == 0) {
+    s_num_uniq = 0;
+  }
+  __syncthreads();
+
+  const int64_t req = static_cast<int64_t>(blockIdx.x);
+  const int64_t q_base = req * kQueries;
+  const int64_t row_base = req * rows_per_req;
+  const int64_t max_extra = kQueries * extra_cols;
+  const int64_t compressed_start = window + kQueries;
+  const ExtraT* const req_extra = extra_picks + q_base * extra_cols;
+  int32_t* const req_u = unique_ids_out + req * max_extra;
+
+  const int64_t start = static_cast<int64_t>(positions[q_base]);
+  const int64_t pos4 = static_cast<int64_t>(positions[q_base + 4]);
+  const int64_t pos5 = static_cast<int64_t>(positions[q_base + 5]);
+  const int64_t s_slot = static_cast<int64_t>(side_slots[req]);
+  const int64_t tail_start = pos4 - start;
+
+  for (int64_t idx = tid; idx < max_extra; idx += 256) {
+    const int64_t q_local = idx / extra_cols;
+    const int64_t sel = static_cast<int64_t>(req_extra[idx]);
+    const int32_t src_id = map_tree_comp_source_id(
+        sel, q_local, start, pos4, pos5, s_slot, ratio, committed);
+    if (src_id >= 0) {
+      uint32_t h = (static_cast<uint32_t>(src_id) * 2654435761u) & kHtMask;
+      while (true) {
+        const int32_t cur = ht_key[h];
+        if (cur == src_id) {
+          break;
+        }
+        if (cur == -1) {
+          const int32_t prev = atomicCAS(&ht_key[h], -1, src_id);
+          if (prev == -1) {
+            const int32_t u = atomicAdd(&s_num_uniq, 1);
+            ht_slot[h] = static_cast<int16_t>(u);
+            req_u[u] = src_id;
+            break;
+          }
+          if (prev == src_id) {
+            break;
+          }
+        }
+        h = (h + 1u) & kHtMask;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    num_uniq_out[req] = s_num_uniq;
+  }
+
+  const int64_t stride = window + extra_cols;
+  const int64_t total_picks = kQueries * padded_stride;
+  for (int64_t p = tid; p < total_picks; p += 256) {
+    const int64_t q = p / padded_stride;
+    const int64_t col = p - q * padded_stride;
+    int32_t pick = -1;
+    if (col < window) {
+      const bool is_tail = q >= 4;
+      const int64_t logical_row = is_tail ? (tail_start + q - 4) : q;
+      const int64_t off = logical_row - window + 1 + col;
+      if (start + off >= 0) {
+        const int64_t packed =
+            (is_tail && off >= tail_start) ? (off + 4 - tail_start) : off;
+        pick = static_cast<int32_t>(row_base + window + packed);
+      }
+    } else if (col < stride) {
+      const int64_t sel =
+          static_cast<int64_t>(req_extra[q * extra_cols + (col - window)]);
+      const int32_t src_id = map_tree_comp_source_id(
+          sel, q, start, pos4, pos5, s_slot, ratio, committed);
+      if (src_id >= 0) {
+        uint32_t h = (static_cast<uint32_t>(src_id) * 2654435761u) & kHtMask;
+        while (ht_key[h] != src_id) {
+          h = (h + 1u) & kHtMask;
+        }
+        pick = static_cast<int32_t>(row_base + compressed_start +
+                                    static_cast<int32_t>(ht_slot[h]));
+      }
+    }
+    picks_out[(q_base + q) * padded_stride + col] = pick;
+  }
+
+  if (tid < kQueries) {
+    const TableT* const req_table = swa_table + req * swa_cols;
+    const int64_t cur_pos = static_cast<int64_t>(positions[q_base + tid]);
+    slots_out[q_base + tid] =
+        verify_write_slot_t(req_table, cur_pos, swa_blocks, swa_page, swa_cols);
+  }
+}
+
 // 4 rows/CTA (1 warp/row) bounded grid-stride copy with early exit above
 // active deduplicated rows.
 template <typename TableT, typename CompTableT, typename PosT>
 __global__ void __launch_bounds__(128) swa_tree_paged_copy_dedup_kernel(
-    const c10::BFloat16* __restrict__ swa_cache,
+    c10::BFloat16* swa_cache,
     const c10::BFloat16* __restrict__ current,
     const TableT* __restrict__ swa_table,
     const PosT* __restrict__ positions,
@@ -464,7 +635,8 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_dedup_kernel(
     int64_t width,
     int64_t window,
     int64_t max_extra,
-    int64_t rows_per_req) {
+    int64_t rows_per_req,
+    bool fuse_branch_a_scatter) {
   constexpr int64_t kQueries = 6;
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
@@ -476,6 +648,8 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_dedup_kernel(
   const int64_t q_base = req * kQueries;
   const int64_t row_base = req * rows_per_req;
   const int64_t start = static_cast<int64_t>(positions[q_base]);
+  const bool is_linear =
+      static_cast<int64_t>(positions[q_base + 4]) == start + 4;
   const TableT* const req_swa_table = swa_table + req * swa_cols;
   const CompTableT* const req_comp_table = comp_table + req * comp_cols;
   const int32_t* const req_unique = unique_ids + req * max_extra;
@@ -484,6 +658,7 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_dedup_kernel(
        row < active_rows;
        row += row_step) {
     const c10::BFloat16* source = nullptr;
+    c10::BFloat16* scatter_dst = nullptr;
     if (row < window) {
       const int64_t history_pos = start - window + row;
       if (history_pos >= 0) {
@@ -495,7 +670,17 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_dedup_kernel(
                  (read_block * swa_page + history_pos % swa_page) * width;
       }
     } else if (row < compressed_start) {
-      source = current + (q_base + (row - window)) * width;
+      const int64_t q_local = row - window;
+      const int64_t q_idx = q_base + q_local;
+      source = current + q_idx * width;
+      if (fuse_branch_a_scatter && (q_local < 4 || is_linear)) {
+        const int64_t cur_pos = static_cast<int64_t>(positions[q_idx]);
+        const int64_t slot = verify_write_slot_t(
+            req_swa_table, cur_pos, swa_blocks, swa_page, swa_cols);
+        if (slot >= 0 && slot < swa_blocks * swa_page) {
+          scatter_dst = swa_cache + slot * width;
+        }
+      }
     } else {
       const int64_t src_id =
           static_cast<int64_t>(req_unique[row - compressed_start]);
@@ -514,7 +699,7 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_dedup_kernel(
       }
     }
     c10::BFloat16* const dst_row = rows_out + (row_base + row) * width;
-    copy_bf16_row_warp(source, dst_row, width, lane);
+    copy_bf16_row_warp_dual(source, dst_row, scatter_dst, width, lane);
   }
 }
 
@@ -581,7 +766,7 @@ template <typename ExtraT,
           typename PosT,
           typename SideT>
 __global__ void __launch_bounds__(128) swa_tree_paged_copy_nodup_kernel(
-    const c10::BFloat16* __restrict__ swa_cache,
+    c10::BFloat16* swa_cache,
     const c10::BFloat16* __restrict__ current,
     const TableT* __restrict__ swa_table,
     const PosT* __restrict__ positions,
@@ -603,7 +788,8 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_nodup_kernel(
     int64_t width,
     int64_t window,
     int64_t extra_cols,
-    int64_t rows_per_req) {
+    int64_t rows_per_req,
+    bool fuse_branch_a_scatter) {
   constexpr int64_t kQueries = 6;
   const int64_t req = static_cast<int64_t>(blockIdx.y);
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
@@ -615,6 +801,7 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_nodup_kernel(
   const int64_t start = static_cast<int64_t>(positions[q_base]);
   const int64_t pos4 = static_cast<int64_t>(positions[q_base + 4]);
   const int64_t pos5 = static_cast<int64_t>(positions[q_base + 5]);
+  const bool is_linear = (pos4 == start + 4);
   const int64_t s_slot = static_cast<int64_t>(side_slots[req]);
   const TableT* const req_swa_table = swa_table + req * swa_cols;
   const CompTableT* const req_comp_table = comp_table + req * comp_cols;
@@ -624,6 +811,7 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_nodup_kernel(
        row < rows_per_req;
        row += row_step) {
     const c10::BFloat16* source = nullptr;
+    c10::BFloat16* scatter_dst = nullptr;
     if (row < window) {
       const int64_t history_pos = start - window + row;
       if (history_pos >= 0) {
@@ -635,7 +823,17 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_nodup_kernel(
                  (read_block * swa_page + history_pos % swa_page) * width;
       }
     } else if (row < compressed_start) {
-      source = current + (q_base + (row - window)) * width;
+      const int64_t q_local = row - window;
+      const int64_t q_idx = q_base + q_local;
+      source = current + q_idx * width;
+      if (fuse_branch_a_scatter && (q_local < 4 || is_linear)) {
+        const int64_t cur_pos = static_cast<int64_t>(positions[q_idx]);
+        const int64_t slot = verify_write_slot_t(
+            req_swa_table, cur_pos, swa_blocks, swa_page, swa_cols);
+        if (slot >= 0 && slot < swa_blocks * swa_page) {
+          scatter_dst = swa_cache + slot * width;
+        }
+      }
     } else {
       const int64_t offset = row - compressed_start;
       const int64_t q_local = offset / extra_cols;
@@ -657,7 +855,7 @@ __global__ void __launch_bounds__(128) swa_tree_paged_copy_nodup_kernel(
       }
     }
     c10::BFloat16* const dst_row = rows_out + (row_base + row) * width;
-    copy_bf16_row_warp(source, dst_row, width, lane);
+    copy_bf16_row_warp_dual(source, dst_row, scatter_dst, width, lane);
   }
 }
 
@@ -1175,12 +1373,10 @@ deepseek_v41_swa_verify_read(const torch::Tensor& cache,
     extra_columns = extra->size(1);
   }
   const int64_t queries = current_kv.size(0);
-  const char* packing = std::getenv("XLLM_DSV41_VERIFY_PACKED_COMPRESSED_READ");
   // Keep the sparse pick order unchanged. Each query gets a private copy of
   // its selected compressed rows, so no device-wide deduplication is needed.
   const int64_t selected_rows = queries * extra_columns;
   const bool pack_selected =
-      packing != nullptr && packing[0] == '1' && packing[1] == '\0' &&
       queries > 1 && selected_rows > 0 && selected_rows < compressed_rows;
   const int64_t rows_count =
       window + queries + (pack_selected ? selected_rows : compressed_rows);
@@ -1190,11 +1386,8 @@ deepseek_v41_swa_verify_read(const torch::Tensor& cache,
         << compressed_rows << ", packed=" << selected_rows
         << ", queries=" << queries;
   }
-  const char* normalized = std::getenv("XLLM_DSV41_VERIFY_NORMALIZED_PICKS");
   const int64_t stride = window + extra_columns;
-  const bool prepare_picks = pack_selected && normalized != nullptr &&
-                             normalized[0] == '1' && normalized[1] == '\0' &&
-                             stride % 64 == 0 &&
+  const bool prepare_picks = pack_selected && stride % 64 == 0 &&
                              rows_count <= std::numeric_limits<int32_t>::max();
   if (prepare_picks) {
     LOG_FIRST_N(INFO, 1)
@@ -1502,7 +1695,8 @@ torch::Tensor deepseek_v41_swa_verify_refresh_tree(
     const torch::Tensor& table,
     const torch::Tensor& positions,
     int64_t window,
-    torch::Tensor& packed_rows) {
+    torch::Tensor& packed_rows,
+    bool fuse_branch_a_scatter) {
   CHECK(cache.defined() && current_kv.defined() && table.defined() &&
         positions.defined() && packed_rows.defined());
   CHECK(cache.device().type() == torch::kPrivateUse1);
@@ -1550,6 +1744,8 @@ torch::Tensor deepseek_v41_swa_verify_refresh_tree(
   const torch::Tensor pos = positions.contiguous();
   torch::Tensor slots =
       torch::empty({cur.size(0)}, pages.options().dtype(torch::kInt64));
+  const bool do_scatter = fuse_branch_a_scatter &&
+                          (pages.size(1) * cache.size(1) >= window + kQueries);
   const dim3 grid(static_cast<uint32_t>((window + kQueries + 3) / 4),
                   static_cast<uint32_t>(num_reqs),
                   1);
@@ -1570,7 +1766,8 @@ torch::Tensor deepseek_v41_swa_verify_refresh_tree(
                                    cache.size(2),
                                    window,
                                    kQueries,
-                                   rows_per_req);
+                                   rows_per_req,
+                                   do_scatter);
   };
   if (pages.scalar_type() == torch::kInt32) {
     if (pos.scalar_type() == torch::kInt32) {
@@ -1602,7 +1799,8 @@ deepseek_v41_swa_verify_read_tree_paged(
     const std::optional<torch::Tensor>& side_slots,
     const std::optional<torch::Tensor>& extra_picks,
     int64_t ratio,
-    int64_t committed) {
+    int64_t committed,
+    bool fuse_branch_a_scatter) {
   constexpr int64_t kQueries = 6;
   CHECK(swa_cache.defined() && current_kv.defined() && swa_table.defined() &&
         positions.defined());
@@ -1668,10 +1866,16 @@ deepseek_v41_swa_verify_read_tree_paged(
   }
 
   torch::DeviceGuard guard(swa_cache.device());
+  if (fuse_branch_a_scatter) {
+    CHECK(swa_cache.is_contiguous())
+        << "Fused Branch-A SWA scatter requires contiguous swa_cache";
+  }
   const torch::Tensor swa_c = swa_cache.contiguous();
   const torch::Tensor cur_c = current_kv.contiguous();
   const torch::Tensor swa_t = swa_table.contiguous();
   const torch::Tensor pos_c = positions.contiguous();
+  const bool do_scatter = fuse_branch_a_scatter &&
+                          (swa_t.size(1) * swa_c.size(1) >= window + kQueries);
   const int64_t rows_per_req =
       window + kQueries + (has_compressed ? kQueries * extra_cols : 0);
   const int64_t total_rows = num_reqs * rows_per_req;
@@ -1717,7 +1921,8 @@ deepseek_v41_swa_verify_read_tree_paged(
                                           width,
                                           window,
                                           kQueries,
-                                          rows_per_req);
+                                          rows_per_req,
+                                          do_scatter);
     };
     if (swa_t.scalar_type() == torch::kInt32) {
       if (pos_c.scalar_type() == torch::kInt32) {
@@ -1749,8 +1954,9 @@ deepseek_v41_swa_verify_read_tree_paged(
   const dim3 copy_grid(static_cast<uint32_t>(std::min<int64_t>(raw_gx, cap_gx)),
                        static_cast<uint32_t>(num_reqs),
                        1);
+  const bool use_hash_dedup = max_extra > 0 && max_extra <= 3072;
   const bool use_bitmap_dedup =
-      (committed + tail_rows) <= 65536 && max_extra <= 65535;
+      !use_hash_dedup && (committed + tail_rows) <= 65536 && max_extra <= 65535;
 
   const auto launch_comp = [&](auto extra_tag,
                                auto swa_t_tag,
@@ -1762,31 +1968,53 @@ deepseek_v41_swa_verify_read_tree_paged(
     using CompTableT = decltype(comp_t_tag);
     using PosT = decltype(pos_tag);
     using SideT = decltype(side_tag);
-    if (use_bitmap_dedup) {
+    if (use_hash_dedup || use_bitmap_dedup) {
       torch::Tensor unique_ids = torch::empty(
           {num_reqs, max_extra}, swa_t.options().dtype(torch::kInt32));
       torch::Tensor num_uniq =
           torch::empty({num_reqs}, swa_t.options().dtype(torch::kInt32));
-      swa_tree_paged_dedup_bitmap_kernel<ExtraT, TableT, PosT, SideT>
-          <<<static_cast<uint32_t>(num_reqs), 256, 0, stream>>>(
-              swa_t.data_ptr<TableT>(),
-              pos_c.data_ptr<PosT>(),
-              side_c.data_ptr<SideT>(),
-              extra_c.data_ptr<ExtraT>(),
-              unique_ids.data_ptr<int32_t>(),
-              num_uniq.data_ptr<int32_t>(),
-              picks.data_ptr<int32_t>(),
-              slots.data_ptr<int64_t>(),
-              swa_c.size(0),
-              swa_c.size(1),
-              swa_t.size(1),
-              committed,
-              tail_rows,
-              ratio,
-              window,
-              extra_cols,
-              rows_per_req,
-              padded_stride);
+      if (use_hash_dedup) {
+        swa_tree_paged_dedup_hash_kernel<ExtraT, TableT, PosT, SideT>
+            <<<static_cast<uint32_t>(num_reqs), 256, 0, stream>>>(
+                swa_t.data_ptr<TableT>(),
+                pos_c.data_ptr<PosT>(),
+                side_c.data_ptr<SideT>(),
+                extra_c.data_ptr<ExtraT>(),
+                unique_ids.data_ptr<int32_t>(),
+                num_uniq.data_ptr<int32_t>(),
+                picks.data_ptr<int32_t>(),
+                slots.data_ptr<int64_t>(),
+                swa_c.size(0),
+                swa_c.size(1),
+                swa_t.size(1),
+                committed,
+                ratio,
+                window,
+                extra_cols,
+                rows_per_req,
+                padded_stride);
+      } else {
+        swa_tree_paged_dedup_bitmap_kernel<ExtraT, TableT, PosT, SideT>
+            <<<static_cast<uint32_t>(num_reqs), 256, 0, stream>>>(
+                swa_t.data_ptr<TableT>(),
+                pos_c.data_ptr<PosT>(),
+                side_c.data_ptr<SideT>(),
+                extra_c.data_ptr<ExtraT>(),
+                unique_ids.data_ptr<int32_t>(),
+                num_uniq.data_ptr<int32_t>(),
+                picks.data_ptr<int32_t>(),
+                slots.data_ptr<int64_t>(),
+                swa_c.size(0),
+                swa_c.size(1),
+                swa_t.size(1),
+                committed,
+                tail_rows,
+                ratio,
+                window,
+                extra_cols,
+                rows_per_req,
+                padded_stride);
+      }
       swa_tree_paged_copy_dedup_kernel<TableT, CompTableT, PosT>
           <<<copy_grid, 128, 0, stream>>>(swa_c.data_ptr<c10::BFloat16>(),
                                           cur_c.data_ptr<c10::BFloat16>(),
@@ -1809,11 +2037,21 @@ deepseek_v41_swa_verify_read_tree_paged(
                                           width,
                                           window,
                                           max_extra,
-                                          rows_per_req);
-      LOG_FIRST_N(INFO, 2) << "V41_P1I_BITMAP_DEDUP_SWA_TREE_ACTIVE reqs="
-                           << num_reqs << " ratio=" << ratio
-                           << " committed=" << committed
-                           << " copy_gx=" << copy_grid.x;
+                                          rows_per_req,
+                                          do_scatter);
+      if (use_hash_dedup) {
+        LOG_FIRST_N(INFO, 2)
+            << "V41_P1S_HASH_DEDUP_SWA_TREE_ACTIVE reqs=" << num_reqs
+            << " ratio=" << ratio << " committed=" << committed
+            << " copy_gx=" << copy_grid.x
+            << " fuse_scatter=" << (do_scatter ? 1 : 0);
+      } else {
+        LOG_FIRST_N(INFO, 2)
+            << "V41_P1I_BITMAP_DEDUP_SWA_TREE_ACTIVE reqs=" << num_reqs
+            << " ratio=" << ratio << " committed=" << committed
+            << " copy_gx=" << copy_grid.x
+            << " fuse_scatter=" << (do_scatter ? 1 : 0);
+      }
     } else {
       swa_tree_paged_nodup_picks_kernel<ExtraT, TableT, PosT>
           <<<static_cast<uint32_t>(num_reqs), 256, 0, stream>>>(
@@ -1853,7 +2091,8 @@ deepseek_v41_swa_verify_read_tree_paged(
                                           width,
                                           window,
                                           extra_cols,
-                                          rows_per_req);
+                                          rows_per_req,
+                                          do_scatter);
     }
   };
 

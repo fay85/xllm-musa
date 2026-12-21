@@ -20,17 +20,23 @@ limitations under the License.
 #include <torch/torch.h>
 #include <torch_musa/csrc/core/MUSAGuard.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gather.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_topk.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_paged_index.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_pair_pool.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_swa_decode_read.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
 #include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/deepseek_v4_dsa_rope.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
@@ -655,7 +661,7 @@ TEST(MusaOpsApiTest, Dsv41CandidateMaskKeepsFirstTiesAcrossChunksAndLatest) {
 
 TEST(MusaOpsApiTest, Dsv41IndexerCompactsInColumnOrderAcrossStreams) {
   if (!util::get_bool_env("XLLM_DSV41_W5Q_MULTIBLOCK_SELECT", true) ||
-      !util::get_bool_env("XLLM_DSV41_W9G_SELECT_NOSORT", false)) {
+      !util::get_bool_env("XLLM_DSV41_W9G_SELECT_NOSORT", true)) {
     GTEST_SKIP()
         << "Enable W5Q multi-block selection and W9G stable compaction";
   }
@@ -1187,6 +1193,1270 @@ TEST(MusaOpsApiTest, Dsv41CustomArOpenMemHandleRejectsInvalidHandleTensor) {
       torch::zeros({64, 2}, torch::kByte).select(1, 0);
   ASSERT_FALSE(strided_handle.is_contiguous());
   EXPECT_DEATH(op.call(strided_handle), "must be contiguous");
+}
+
+TEST(MusaOpsApiTest, Dsv41Q6UnifiedPrepAndCommitOpsMatchReference) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  torch::manual_seed(42);
+  const auto bf16_opts =
+      torch::TensorOptions().device(device.unwrap()).dtype(torch::kBFloat16);
+  const auto i64_opts =
+      torch::TensorOptions().device(device.unwrap()).dtype(torch::kInt64);
+
+  {
+    SCOPED_TRACE("pair_pool_unified_q6_norm");
+    constexpr int64_t kBatch = 3;
+    constexpr int64_t kPageSize = 64;
+    constexpr double kEps = 1e-6;
+    const torch::Tensor projected_cpu = torch::randn({kBatch * 6, 1024});
+    const torch::Tensor positions_cpu = torch::tensor({10,
+                                                       11,
+                                                       12,
+                                                       13,
+                                                       14,
+                                                       15,
+                                                       11,
+                                                       12,
+                                                       13,
+                                                       14,
+                                                       12,
+                                                       13,
+                                                       12,
+                                                       13,
+                                                       14,
+                                                       15,
+                                                       14,
+                                                       15},
+                                                      torch::kInt64);
+    const torch::Tensor tables_cpu =
+        torch::tensor({{0, 1}, {1, 0}, {0, 1}}, torch::kInt32);
+    const torch::Tensor value_state_cpu = torch::randn({2, 32, 512});
+    const torch::Tensor score_state_cpu = torch::randn({2, 32, 512});
+    const torch::Tensor norm_weight_cpu =
+        torch::randn({512}).to(torch::kBFloat16);
+
+    const auto [latent, rope_starts, side_slots, park_staged, park_slots] =
+        musa::deepseek_v41_pair_pool_unified_q6_norm(
+            projected_cpu.to(device.unwrap()),
+            positions_cpu.to(device.unwrap()),
+            tables_cpu.to(device.unwrap()),
+            value_state_cpu.to(device.unwrap()),
+            score_state_cpu.to(device.unwrap()),
+            norm_weight_cpu.to(device.unwrap()),
+            kEps,
+            kPageSize);
+
+    EXPECT_TRUE(
+        torch::equal(rope_starts.cpu(),
+                     torch::tensor({{10, 12, 14}, {10, 12, 12}, {12, 14, 14}},
+                                   torch::kInt64)));
+    EXPECT_TRUE(torch::equal(side_slots.cpu(),
+                             torch::tensor({7, 6, 7}, torch::kInt64)));
+    EXPECT_EQ(latent.sizes(), (torch::IntArrayRef{kBatch * 3, 512}));
+    EXPECT_EQ(park_staged.sizes(), (torch::IntArrayRef{2, kBatch, 3, 512}));
+    EXPECT_EQ(park_slots.sizes(), (torch::IntArrayRef{kBatch, 3}));
+
+    const torch::Tensor v0 = value_state_cpu.index({1, 10});
+    const torch::Tensor s0 = score_state_cpu.index({1, 10});
+    const torch::Tensor v1 =
+        projected_cpu.index({6, torch::indexing::Slice(0, 512)});
+    const torch::Tensor s1 =
+        projected_cpu.index({6, torch::indexing::Slice(512, 1024)});
+    const torch::Tensor mx = torch::maximum(s0, s1);
+    const torch::Tensor e0 = torch::exp(s0 - mx);
+    const torch::Tensor e1 = torch::exp(s1 - mx);
+    const torch::Tensor pooled_bf16 = ((v0 * e0 + v1 * e1) / (e0 + e1))
+                                          .to(torch::kBFloat16)
+                                          .to(torch::kFloat32);
+    const torch::Tensor inv_rms =
+        torch::rsqrt(pooled_bf16.square().mean() + kEps);
+    const torch::Tensor ref_row =
+        (pooled_bf16 * inv_rms * norm_weight_cpu.to(torch::kFloat32))
+            .to(torch::kBFloat16);
+    EXPECT_TRUE(torch::allclose(latent.cpu().index({3}).to(torch::kFloat32),
+                                ref_row.to(torch::kFloat32),
+                                /*rtol=*/1e-2,
+                                /*atol=*/2e-2));
+    EXPECT_EQ(park_slots.cpu().index({1, 0}).item<int64_t>(), 1 * 32 + 12);
+    EXPECT_TRUE(
+        torch::equal(park_staged.cpu().index({0, 1, 0}),
+                     projected_cpu.index({7, torch::indexing::Slice(0, 512)})));
+    EXPECT_TRUE(torch::equal(
+        park_staged.cpu().index({1, 1, 0}),
+        projected_cpu.index({7, torch::indexing::Slice(512, 1024)})));
+  }
+
+  {
+    SCOPED_TRACE("swa_fused_branch_a_and_unified_commit_all_caches");
+    constexpr int64_t kBatch = 2;
+    constexpr int64_t kPage = 16;
+    constexpr int64_t kBlocks = 5;
+    constexpr int64_t kWidth = 64;
+    constexpr int64_t kWindow = 16;
+    const torch::Tensor swa_table =
+        torch::tensor({{1, 2}, {3, 4}}, torch::kInt32).to(device.unwrap());
+    const torch::Tensor positions = torch::tensor(
+        {16, 17, 18, 19, 17, 18, 16, 17, 18, 19, 20, 21}, i64_opts);
+    const torch::Tensor init_cache = torch::arange(kBlocks * kPage, bf16_opts)
+                                         .view({kBlocks, kPage, 1})
+                                         .expand({kBlocks, kPage, kWidth})
+                                         .contiguous();
+    const torch::Tensor current = torch::arange(100, 112, bf16_opts)
+                                      .view({kBatch * 6, 1})
+                                      .expand({kBatch * 6, kWidth})
+                                      .contiguous();
+
+    torch::Tensor cache_ref = init_cache.clone();
+    torch::Tensor cache_fused = init_cache.clone();
+    const auto [rows_ref, picks_ref, slots_ref] =
+        musa::deepseek_v41_swa_verify_read_tree_paged(
+            cache_ref,
+            current,
+            swa_table,
+            positions,
+            kWindow,
+            /*comp_cache=*/std::nullopt,
+            /*comp_table=*/std::nullopt,
+            /*tail_keys=*/std::nullopt,
+            /*side_slots=*/std::nullopt,
+            /*extra_picks=*/std::nullopt,
+            /*ratio=*/0,
+            /*committed=*/0,
+            /*fuse_branch_a_scatter=*/false);
+    const auto [rows_fused, picks_fused, slots_fused] =
+        musa::deepseek_v41_swa_verify_read_tree_paged(
+            cache_fused,
+            current,
+            swa_table,
+            positions,
+            kWindow,
+            /*comp_cache=*/std::nullopt,
+            /*comp_table=*/std::nullopt,
+            /*tail_keys=*/std::nullopt,
+            /*side_slots=*/std::nullopt,
+            /*extra_picks=*/std::nullopt,
+            /*ratio=*/0,
+            /*committed=*/0,
+            /*fuse_branch_a_scatter=*/true);
+    EXPECT_TRUE(torch::equal(rows_fused.cpu(), rows_ref.cpu()));
+    EXPECT_TRUE(torch::equal(picks_fused.cpu(), picks_ref.cpu()));
+    EXPECT_TRUE(torch::equal(slots_fused.cpu(), slots_ref.cpu()));
+    EXPECT_TRUE(torch::equal(cache_fused[1].cpu(), init_cache[1].cpu()));
+    EXPECT_TRUE(torch::equal(cache_fused[3].cpu(), init_cache[3].cpu()));
+    EXPECT_TRUE(torch::equal(cache_fused[2].narrow(0, 0, 4).cpu(),
+                             current.narrow(0, 0, 4).cpu()));
+    EXPECT_TRUE(torch::equal(cache_fused[4].narrow(0, 0, 6).cpu(),
+                             current.narrow(0, 6, 6).cpu()));
+
+    const torch::Tensor accepted = torch::tensor(
+        {{1, 2, 3, -1, -1, -1}, {1, 2, 3, 4, 5, 6}}, torch::kInt64);
+    const torch::Tensor winners = torch::tensor({3, 0}, torch::kInt64);
+    const auto make_swa_meta = [&](torch::Tensor& cache,
+                                   const torch::Tensor& slots) {
+      return torch::tensor({{static_cast<int64_t>(
+                                 reinterpret_cast<uintptr_t>(cache.data_ptr())),
+                             static_cast<int64_t>(
+                                 reinterpret_cast<uintptr_t>(slots.data_ptr())),
+                             static_cast<int64_t>(reinterpret_cast<uintptr_t>(
+                                 current.data_ptr())),
+                             kBlocks * kPage}},
+                           torch::kInt64)
+          .to(device.unwrap());
+    };
+    const torch::Tensor c1_table =
+        torch::tensor({{1, 2}, {3, 4}}, torch::kInt32).to(device.unwrap());
+    const torch::Tensor c2_table = c1_table;
+    torch::Tensor c1_idx_ref = torch::zeros({kBlocks, kPage, 16}, bf16_opts);
+    torch::Tensor c1_key_ref = torch::zeros({kBlocks, kPage, 16}, bf16_opts);
+    torch::Tensor c1_idx_fused = c1_idx_ref.clone();
+    torch::Tensor c1_key_fused = c1_key_ref.clone();
+    const torch::Tensor c1_vals_idx = torch::arange(10, 22, bf16_opts)
+                                          .view({12, 1})
+                                          .expand({12, 16})
+                                          .contiguous();
+    const torch::Tensor c1_vals_key = torch::arange(30, 42, bf16_opts)
+                                          .view({12, 1})
+                                          .expand({12, 16})
+                                          .contiguous();
+    const torch::Tensor c1_starts = positions;
+    torch::Tensor c2_idx_ref = torch::zeros({kBlocks, kPage, 16}, bf16_opts);
+    torch::Tensor c2_key_ref = torch::zeros({kBlocks, kPage, 16}, bf16_opts);
+    torch::Tensor c2_idx_fused = c2_idx_ref.clone();
+    torch::Tensor c2_key_fused = c2_key_ref.clone();
+    const torch::Tensor c2_vals_idx = torch::arange(50, 56, bf16_opts)
+                                          .view({6, 1})
+                                          .expand({6, 16})
+                                          .contiguous();
+    const torch::Tensor c2_vals_key = torch::arange(70, 76, bf16_opts)
+                                          .view({6, 1})
+                                          .expand({6, 16})
+                                          .contiguous();
+    const torch::Tensor c2_starts =
+        torch::tensor({32, 34, 32, 32, 34, 36}, i64_opts);
+    const auto make_comp_meta = [&](const torch::Tensor& ca,
+                                    const torch::Tensor& cb,
+                                    const torch::Tensor& va,
+                                    const torch::Tensor& vb,
+                                    const torch::Tensor& starts_t) {
+      return torch::tensor({{static_cast<int64_t>(
+                                 reinterpret_cast<uintptr_t>(ca.data_ptr())),
+                             static_cast<int64_t>(
+                                 reinterpret_cast<uintptr_t>(cb.data_ptr())),
+                             static_cast<int64_t>(
+                                 reinterpret_cast<uintptr_t>(va.data_ptr())),
+                             static_cast<int64_t>(
+                                 reinterpret_cast<uintptr_t>(vb.data_ptr())),
+                             static_cast<int64_t>(reinterpret_cast<uintptr_t>(
+                                 starts_t.data_ptr())),
+                             kPage,
+                             kBlocks * kPage,
+                             int64_t{16},
+                             kPage,
+                             kBlocks * kPage,
+                             int64_t{16}}},
+                           torch::kInt64)
+          .to(device.unwrap());
+    };
+    const auto f32_opts =
+        torch::TensorOptions().device(device.unwrap()).dtype(torch::kFloat32);
+    torch::Tensor park_kv = torch::zeros({40, 8}, f32_opts);
+    torch::Tensor park_sc = torch::zeros({40, 8}, f32_opts);
+    const torch::Tensor park_slots =
+        torch::tensor({2, 3, -1, 5, 6, 7}, i64_opts);
+    const torch::Tensor park_kv_src =
+        torch::arange(1, 7, f32_opts).view({6, 1}).expand({6, 8}).contiguous();
+    const torch::Tensor park_sc_src = torch::arange(11, 17, f32_opts)
+                                          .view({6, 1})
+                                          .expand({6, 8})
+                                          .contiguous();
+    const torch::Tensor park_meta =
+        torch::tensor({{static_cast<int64_t>(
+                            reinterpret_cast<uintptr_t>(park_kv.data_ptr())),
+                        static_cast<int64_t>(
+                            reinterpret_cast<uintptr_t>(park_sc.data_ptr())),
+                        static_cast<int64_t>(
+                            reinterpret_cast<uintptr_t>(park_slots.data_ptr())),
+                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(
+                            park_kv_src.data_ptr())),
+                        static_cast<int64_t>(reinterpret_cast<uintptr_t>(
+                            park_sc_src.data_ptr())),
+                        int64_t{40},
+                        int64_t{8},
+                        int64_t{40},
+                        int64_t{8}}},
+                      torch::kInt64)
+            .to(device.unwrap());
+    torch::Tensor eng_hist =
+        torch::zeros({kBlocks * kPage}, torch::kInt32).to(device.unwrap());
+    const torch::Tensor eng_slots = positions.to(torch::kInt64);
+    const torch::Tensor eng_mapped =
+        torch::arange(200, 212, torch::kInt32).to(device.unwrap());
+
+    musa::v13_w6j_unified_graph_commit(
+        accepted,
+        winners,
+        /*starts=*/{16, 16},
+        make_swa_meta(cache_ref, slots_ref),
+        kWidth,
+        eng_hist,
+        eng_slots,
+        eng_mapped,
+        make_comp_meta(
+            c1_idx_ref, c1_key_ref, c1_vals_idx, c1_vals_key, c1_starts),
+        c1_table,
+        /*c1_stride=*/6,
+        make_comp_meta(
+            c2_idx_ref, c2_key_ref, c2_vals_idx, c2_vals_key, c2_starts),
+        c2_table,
+        /*c2_stride=*/3,
+        park_meta,
+        /*park_stride=*/3,
+        /*swa_branch_a_fused=*/false,
+        /*compressed_branch_a_fused=*/false,
+        /*engram_branch_a_fused=*/false);
+    // Simulate fused Branch A pre-fill for C1/C2 before fused commit.
+    c1_idx_fused[2][0].copy_(c1_vals_idx[0]);
+    c1_idx_fused[4].narrow(0, 0, 6).copy_(c1_vals_idx.narrow(0, 6, 6));
+    c2_idx_fused[2][0].copy_(c2_vals_idx[2]);
+    c2_idx_fused[4].narrow(0, 0, 3).copy_(c2_vals_idx.narrow(0, 3, 3));
+    musa::v13_w6j_unified_graph_commit(
+        accepted,
+        winners,
+        /*starts=*/{16, 16},
+        make_swa_meta(cache_fused, slots_fused),
+        kWidth,
+        eng_hist,
+        eng_slots,
+        eng_mapped,
+        make_comp_meta(
+            c1_idx_fused, c1_key_fused, c1_vals_idx, c1_vals_key, c1_starts),
+        c1_table,
+        /*c1_stride=*/6,
+        make_comp_meta(
+            c2_idx_fused, c2_key_fused, c2_vals_idx, c2_vals_key, c2_starts),
+        c2_table,
+        /*c2_stride=*/3,
+        /*park_layer_meta=*/std::nullopt,
+        /*park_stride=*/0,
+        /*swa_branch_a_fused=*/true,
+        /*compressed_branch_a_fused=*/true,
+        /*engram_branch_a_fused=*/true);
+    EXPECT_TRUE(torch::equal(cache_fused[2].narrow(0, 0, 3).cpu(),
+                             cache_ref[2].narrow(0, 0, 3).cpu()));
+    EXPECT_TRUE(torch::equal(cache_fused[4].narrow(0, 0, 6).cpu(),
+                             cache_ref[4].narrow(0, 0, 6).cpu()));
+    EXPECT_TRUE(torch::equal(c1_idx_fused[2].narrow(0, 0, 3).cpu(),
+                             c1_idx_ref[2].narrow(0, 0, 3).cpu()));
+    EXPECT_TRUE(torch::equal(c2_idx_fused[2][0].cpu(), c2_idx_ref[2][0].cpu()));
+    EXPECT_TRUE(torch::equal(c2_idx_fused[4].narrow(0, 0, 3).cpu(),
+                             c2_idx_ref[4].narrow(0, 0, 3).cpu()));
+    EXPECT_TRUE(torch::equal(park_kv[2].cpu(), park_kv_src[0].cpu()));
+    EXPECT_TRUE(torch::equal(eng_hist[18].cpu(), eng_mapped[5].cpu()));
+    EXPECT_TRUE(torch::equal(eng_hist[21].cpu(), eng_mapped[11].cpu()));
+
+    torch::Tensor cache_refresh = init_cache.clone();
+    torch::Tensor packed_refresh = rows_ref.clone();
+    const torch::Tensor slots_refresh =
+        musa::deepseek_v41_swa_verify_refresh_tree(
+            cache_refresh,
+            current,
+            swa_table,
+            positions,
+            kWindow,
+            packed_refresh,
+            /*fuse_branch_a_scatter=*/true);
+    EXPECT_TRUE(torch::equal(packed_refresh.cpu(), rows_ref.cpu()));
+    EXPECT_TRUE(torch::equal(slots_refresh.cpu(), slots_ref.cpu()));
+    EXPECT_TRUE(torch::equal(cache_refresh[2].narrow(0, 0, 4).cpu(),
+                             current.narrow(0, 0, 4).cpu()));
+    EXPECT_TRUE(torch::equal(cache_refresh[4].narrow(0, 0, 6).cpu(),
+                             current.narrow(0, 6, 6).cpu()));
+  }
+
+  {
+    SCOPED_TRACE("w6r_q6_replay_prepare_and_tail_clear");
+    const torch::Tensor src_tokens =
+        torch::tensor({11, 22, 33, 44, 55, 66}, torch::kInt32)
+            .to(device.unwrap());
+    torch::Tensor dst_tokens =
+        torch::zeros({6}, torch::kInt64).to(device.unwrap());
+    const torch::Tensor src_pos =
+        torch::tensor({16, 17, 18, 19, 17, 18}, torch::kInt64)
+            .to(device.unwrap());
+    torch::Tensor dst_pos =
+        torch::zeros({6}, torch::kInt64).to(device.unwrap());
+    const torch::Tensor src_swa =
+        torch::tensor({{5, 6}}, torch::kInt32).to(device.unwrap());
+    torch::Tensor dst_swa =
+        torch::tensor({{9, 9, 9, 9, 77}}, torch::kInt32).to(device.unwrap());
+    const torch::Tensor src_c1 =
+        torch::tensor({{1, 2}}, torch::kInt32).to(device.unwrap());
+    torch::Tensor dst_c1 =
+        torch::tensor({{8, 8, 8, 66}}, torch::kInt64).to(device.unwrap());
+
+    musa::v13_w6r_q6_refresh_inputs(src_tokens,
+                                    dst_tokens,
+                                    src_pos,
+                                    dst_pos,
+                                    src_swa,
+                                    dst_swa,
+                                    /*prev_swa_cols=*/4,
+                                    src_c1,
+                                    dst_c1,
+                                    /*prev_c1_cols=*/3,
+                                    /*src_c2_table=*/std::nullopt,
+                                    /*dst_c2_table=*/std::nullopt,
+                                    /*prev_c2_cols=*/0);
+    EXPECT_TRUE(
+        torch::equal(dst_tokens.cpu(),
+                     torch::tensor({11, 22, 33, 44, 55, 66}, torch::kInt64)));
+    EXPECT_TRUE(torch::equal(
+        dst_pos.cpu(), torch::tensor({16, 17, 18, 19, 17, 18}, torch::kInt64)));
+    EXPECT_TRUE(torch::equal(
+        dst_swa.cpu(), torch::tensor({{5, 6, -1, -1, 77}}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(dst_c1.cpu(),
+                             torch::tensor({{1, 2, -1, 66}}, torch::kInt64)));
+
+    constexpr int64_t kVocab = 32;
+    constexpr int64_t kCols = 32;
+    torch::Tensor eng_history =
+        torch::zeros({16}, torch::kInt32).to(device.unwrap());
+    const torch::Tensor token_map =
+        torch::arange(64, torch::kInt64).to(device.unwrap());
+    const torch::Tensor mults =
+        torch::tensor({{3, 5, 7, 11}, {13, 17, 19, 23}}, torch::kInt64)
+            .to(device.unwrap());
+    const torch::Tensor primes =
+        torch::full({2, 3, 8}, kVocab, torch::kInt64).to(device.unwrap());
+    const torch::Tensor eng_offsets =
+        torch::zeros({2, 24}, torch::kInt64).to(device.unwrap());
+    const torch::Tensor w0 =
+        torch::randint(0, 255, {kVocab, kCols}, torch::kUInt8);
+    const torch::Tensor s0 =
+        torch::randint(100, 140, {kVocab, 1}, torch::kUInt8);
+    torch::Tensor hashes =
+        torch::zeros({6, 2, 3}, torch::kInt32).to(device.unwrap());
+    torch::Tensor active = torch::zeros({6}, torch::kBool).to(device.unwrap());
+    torch::Tensor mapped = torch::zeros({6}, torch::kInt32).to(device.unwrap());
+    torch::Tensor slots = torch::zeros({6}, torch::kInt64).to(device.unwrap());
+    torch::Tensor out0 = torch::empty({6, 3 * kCols}, bf16_opts);
+    torch::Tensor out1 = torch::empty({6, 3 * kCols}, bf16_opts);
+    torch::Tensor dst_tokens2 =
+        torch::zeros({6}, torch::kInt64).to(device.unwrap());
+    torch::Tensor dst_pos2 =
+        torch::zeros({6}, torch::kInt64).to(device.unwrap());
+    torch::Tensor dst_swa2 =
+        torch::tensor({{9, 9, 9, 9, 77}}, torch::kInt32).to(device.unwrap());
+    musa::deepseek_v41_w6r_q6_replay_prepare(
+        src_tokens,
+        dst_tokens2,
+        src_pos,
+        dst_pos2,
+        src_swa,
+        dst_swa2,
+        /*prev_swa_cols=*/4,
+        /*src_c1_table=*/std::nullopt,
+        /*dst_c1_table=*/std::nullopt,
+        /*prev_c1_cols=*/0,
+        /*src_c2_table=*/std::nullopt,
+        /*dst_c2_table=*/std::nullopt,
+        /*prev_c2_cols=*/0,
+        eng_history,
+        token_map,
+        mults,
+        primes,
+        eng_offsets,
+        /*lookback=*/std::nullopt,
+        /*lookback_positions=*/std::nullopt,
+        /*pad_id=*/0,
+        /*head_start=*/0,
+        /*page_size=*/16,
+        w0,
+        s0,
+        /*row_start0=*/0,
+        w0,
+        s0,
+        /*row_start1=*/0,
+        hashes,
+        active,
+        mapped,
+        slots,
+        out0,
+        out1,
+        /*fuse_branch_a_history=*/true);
+    EXPECT_TRUE(torch::equal(dst_tokens2.cpu(), dst_tokens.cpu()));
+    EXPECT_TRUE(torch::equal(dst_swa2.cpu(), dst_swa.cpu()));
+    EXPECT_TRUE(
+        torch::equal(mapped.cpu().narrow(0, 0, 4),
+                     src_tokens.cpu().narrow(0, 0, 4).to(torch::kInt32)));
+  }
+}
+
+TEST(MusaOpsApiTest, Dsv41IndexerMultiblockStableAndPosRatioMatchReference) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  torch::manual_seed(2026);
+
+  {
+    SCOPED_TRACE("fused_stable_multiblock_select_all_modes");
+    constexpr int64_t kWidth = 8192;
+    constexpr int64_t kTopK = 64;
+    constexpr int64_t kRows = 4;
+    torch::Tensor scores = torch::full({kRows, kWidth}, -4.0f, torch::kFloat32);
+    torch::Tensor cand = torch::ones({kRows, kWidth}, torch::kBool);
+    const torch::Tensor visible =
+        torch::tensor({int64_t{20}, kWidth, kWidth, kWidth}, torch::kInt32);
+    scores[0][3] = std::numeric_limits<float>::quiet_NaN();
+    scores[0][11] = std::numeric_limits<float>::infinity();
+    scores[0][15] = 2.0f;
+    for (int64_t i = 0; i < kTopK; ++i) {
+      scores[1][i * 127 + 5] = (i % 2 == 0) ? 3.0f : 2.5f;
+    }
+    for (int64_t i = 0; i < 20; ++i) {
+      scores[2][i * 397 + 19] = 6.0f;
+    }
+    for (int64_t i = 0; i < 120; ++i) {
+      const int64_t col = i * 67 + 3;
+      if (scores[2][col].item<float>() < 5.0f) {
+        scores[2][col] = 2.0f;
+      }
+    }
+    for (int64_t i = 0; i < 40; ++i) {
+      scores[3][i * 199 + 7] = 5.0f;
+      cand[3][i * 199 + 7] = (i % 2 == 0);
+    }
+    for (int64_t i = 0; i < 160; ++i) {
+      const int64_t col = i * 49 + 2;
+      if (scores[3][col].item<float>() < 4.0f) {
+        scores[3][col] = 1.5f;
+        cand[3][col] = (i % 2 == 1);
+      }
+    }
+
+    const auto ref_row = [&](int64_t r, bool use_cand) {
+      const int64_t vis = visible[r].item<int64_t>();
+      std::vector<std::pair<float, int32_t>> items;
+      items.reserve(static_cast<size_t>(vis));
+      const float* s_ptr = scores[r].data_ptr<float>();
+      const bool* c_ptr = cand[r].data_ptr<bool>();
+      for (int64_t c = 0; c < vis; ++c) {
+        if (use_cand && !c_ptr[c]) {
+          continue;
+        }
+        if (!std::isfinite(s_ptr[c])) {
+          continue;
+        }
+        items.emplace_back(s_ptr[c], static_cast<int32_t>(c));
+      }
+      std::stable_sort(
+          items.begin(), items.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) {
+              return a.first > b.first;
+            }
+            return a.second < b.second;
+          });
+      const size_t keep = std::min<size_t>(items.size(), kTopK);
+      std::vector<int32_t> cols;
+      cols.reserve(static_cast<size_t>(kTopK));
+      for (size_t i = 0; i < keep; ++i) {
+        cols.emplace_back(items[i].second);
+      }
+      std::sort(cols.begin(), cols.end());
+      while (cols.size() < static_cast<size_t>(kTopK)) {
+        cols.emplace_back(-1);
+      }
+      return torch::tensor(cols, torch::kInt32);
+    };
+
+    const torch::Tensor scores_dev = scores.to(device.unwrap());
+    const torch::Tensor vis_dev = visible.to(device.unwrap());
+    const torch::Tensor cand_dev = cand.to(device.unwrap());
+    const torch::Tensor out_no_cand =
+        musa::deepseek_v41_indexer_select_bf16_native(
+            scores_dev, vis_dev, kTopK, std::nullopt)
+            .cpu();
+    const torch::Tensor out_with_cand =
+        musa::deepseek_v41_indexer_select_bf16_native(
+            scores_dev, vis_dev, kTopK, cand_dev)
+            .cpu();
+    for (int64_t r = 0; r < kRows; ++r) {
+      EXPECT_TRUE(torch::equal(out_no_cand[r], ref_row(r, /*use_cand=*/false)));
+      EXPECT_TRUE(
+          torch::equal(out_with_cand[r], ref_row(r, /*use_cand=*/true)));
+    }
+  }
+
+  {
+    SCOPED_TRACE("vectorized_candidates_and_pos_ratio");
+    constexpr int64_t kRows = 6;
+    constexpr int64_t kWidth = 24576;
+    constexpr int64_t kBlockSize = 8;
+    constexpr int64_t kTopKBlocks = 2048;
+    constexpr int64_t kTopK = 512;
+    torch::Tensor scores_bf16 = torch::randn({kRows, kWidth}, torch::kFloat32)
+                                    .to(torch::kBFloat16)
+                                    .to(torch::kFloat32);
+    scores_bf16[0].slice(0, 1000, 1700).fill_(3.5f);
+    scores_bf16[0][16] = -std::numeric_limits<float>::infinity();
+    scores_bf16[0][24] = std::numeric_limits<float>::quiet_NaN();
+    scores_bf16[1].slice(0, 0, 8).fill_(
+        -std::numeric_limits<float>::infinity());
+    scores_bf16[2].slice(0, 12000, 13200).fill_(2.25f);
+    scores_bf16[5].slice(0, 4088, 4600).fill_(4.0f);
+    scores_bf16[5][4096] = std::numeric_limits<float>::quiet_NaN();
+
+    const torch::Tensor positions =
+        torch::tensor({-2, 0, 8197, 24575, 30001, 60000}, torch::kInt64);
+    const torch::Tensor scores_dev = scores_bf16.to(device.unwrap());
+    const torch::Tensor pos_dev = positions.to(device.unwrap());
+
+    for (const int64_t ratio : {int64_t{1}, int64_t{2}}) {
+      const torch::Tensor expected_vis =
+          torch::div(positions + 1, ratio, "floor")
+              .clamp(0, kWidth)
+              .to(torch::kInt32);
+      const torch::Tensor vis_dev = expected_vis.to(device.unwrap());
+      const torch::Tensor cands_pos =
+          musa::deepseek_v41_indexer_candidates_native(
+              scores_dev, pos_dev, kTopKBlocks, kBlockSize, ratio);
+      const torch::Tensor cands_vis =
+          musa::deepseek_v41_indexer_candidates_native(
+              scores_dev, vis_dev, kTopKBlocks, kBlockSize);
+      EXPECT_TRUE(torch::equal(cands_pos.cpu(), cands_vis.cpu()));
+      const torch::Tensor sel_no_cand_pos =
+          musa::deepseek_v41_indexer_select_bf16_native(
+              scores_dev, pos_dev, kTopK, std::nullopt, ratio);
+      const torch::Tensor sel_no_cand_vis =
+          musa::deepseek_v41_indexer_select_bf16_native(
+              scores_dev, vis_dev, kTopK, std::nullopt);
+      EXPECT_TRUE(torch::equal(sel_no_cand_pos.cpu(), sel_no_cand_vis.cpu()));
+      const torch::Tensor sel_cand_pos =
+          musa::deepseek_v41_indexer_select_bf16_native(
+              scores_dev, pos_dev, kTopK, cands_pos, ratio);
+      const torch::Tensor sel_cand_vis =
+          musa::deepseek_v41_indexer_select_bf16_native(
+              scores_dev, vis_dev, kTopK, cands_vis);
+      EXPECT_TRUE(torch::equal(sel_cand_pos.cpu(), sel_cand_vis.cpu()));
+
+      for (const int64_t r : {int64_t{2}, int64_t{5}}) {
+        const int64_t vis_r = expected_vis[r].item<int64_t>();
+        const int64_t active_blocks = (vis_r + kBlockSize - 1) / kBlockSize;
+        const int64_t latest_blk = (vis_r - 1) / kBlockSize;
+        std::vector<std::pair<float, int64_t>> blk_items;
+        blk_items.reserve(static_cast<size_t>(active_blocks));
+        const float* row_ptr = scores_bf16[r].const_data_ptr<float>();
+        for (int64_t b = 0; b < active_blocks; ++b) {
+          bool any_valid = false;
+          float m = -std::numeric_limits<float>::infinity();
+          for (int64_t c = b * kBlockSize;
+               c < std::min((b + 1) * kBlockSize, kWidth);
+               ++c) {
+            const float v = row_ptr[c];
+            if (!(std::isinf(v) && v < 0.0f)) {
+              if (!any_valid || v > m || std::isnan(v)) {
+                m = v;
+              }
+              any_valid = true;
+            }
+          }
+          if (b == latest_blk) {
+            m = std::numeric_limits<float>::infinity();
+          }
+          if (!std::isnan(m) && !(std::isinf(m) && m < 0.0f)) {
+            blk_items.emplace_back(m == 0.0f ? 0.0f : m, b);
+          }
+        }
+        std::stable_sort(blk_items.begin(),
+                         blk_items.end(),
+                         [](const auto& a, const auto& b) {
+                           if (a.first != b.first) {
+                             return a.first > b.first;
+                           }
+                           return a.second < b.second;
+                         });
+        torch::Tensor cands_ref = torch::zeros({kWidth}, torch::kBool);
+        const size_t keep_b = std::min<size_t>(blk_items.size(), kTopKBlocks);
+        for (size_t i = 0; i < keep_b; ++i) {
+          const int64_t start = blk_items[i].second * kBlockSize;
+          cands_ref.slice(0, start, std::min(start + kBlockSize, kWidth))
+              .fill_(true);
+        }
+        EXPECT_TRUE(torch::equal(cands_pos[r].cpu(), cands_ref));
+
+        std::vector<std::pair<float, int32_t>> items;
+        items.reserve(static_cast<size_t>(vis_r));
+        const bool* cand_ptr = cands_ref.const_data_ptr<bool>();
+        for (int64_t c = 0; c < vis_r; ++c) {
+          if (cand_ptr[c] && std::isfinite(row_ptr[c])) {
+            items.emplace_back(row_ptr[c] == 0.0f ? 0.0f : row_ptr[c],
+                               static_cast<int32_t>(c));
+          }
+        }
+        std::stable_sort(
+            items.begin(), items.end(), [](const auto& a, const auto& b) {
+              if (a.first != b.first) {
+                return a.first > b.first;
+              }
+              return a.second < b.second;
+            });
+        const size_t keep_k = std::min<size_t>(items.size(), kTopK);
+        std::vector<int32_t> expected_cols;
+        expected_cols.reserve(kTopK);
+        for (size_t i = 0; i < keep_k; ++i) {
+          expected_cols.emplace_back(items[i].second);
+        }
+        std::sort(expected_cols.begin(), expected_cols.end());
+        while (expected_cols.size() < kTopK) {
+          expected_cols.emplace_back(-1);
+        }
+        EXPECT_TRUE(torch::equal(sel_cand_pos[r].cpu(),
+                                 torch::tensor(expected_cols, torch::kInt32)));
+      }
+
+      torch::Tensor scores_fp32 = scores_bf16.clone();
+      scores_fp32[2][12500] = 2.25f + std::numeric_limits<float>::epsilon();
+      const torch::Tensor fp32_pos = musa::deepseek_v41_indexer_select_native(
+          scores_fp32.to(device.unwrap()), pos_dev, kTopK, cands_pos, ratio);
+      const torch::Tensor fp32_vis = musa::deepseek_v41_indexer_select_native(
+          scores_fp32.to(device.unwrap()), vis_dev, kTopK, cands_vis);
+      EXPECT_TRUE(torch::equal(fp32_pos.cpu(), fp32_vis.cpu()));
+    }
+  }
+
+  {
+    SCOPED_TRACE("pos_ratio_extreme_visible_values");
+    constexpr int64_t kRows = 5;
+    constexpr int64_t kWidth = 64;
+    constexpr int64_t kBlockSize = 8;
+    constexpr int64_t kTopKBlocks = 4;
+    constexpr int64_t kTopK = 8;
+    const std::array<int64_t, 5> raw_values{
+        std::numeric_limits<int64_t>::min(),
+        -1,
+        0,
+        1,
+        std::numeric_limits<int64_t>::max()};
+    const auto resolve_visible =
+        [](int64_t raw, int32_t pos_ratio, int64_t width) -> int64_t {
+      if (width <= 0) {
+        return 0;
+      }
+      const int64_t max_vis = width;
+      if (pos_ratio > 0) {
+        if (raw < 0) {
+          return 0;
+        }
+        const uint64_t num = static_cast<uint64_t>(raw) + 1ULL;
+        const uint64_t denom = static_cast<uint64_t>(pos_ratio);
+        const uint64_t vis = num / denom;
+        return vis >= static_cast<uint64_t>(max_vis)
+                   ? max_vis
+                   : static_cast<int64_t>(vis);
+      }
+      if (raw <= 0) {
+        return 0;
+      }
+      return raw > max_vis ? max_vis : raw;
+    };
+    const std::vector<int64_t> raw_values_vec(raw_values.begin(),
+                                              raw_values.end());
+    const torch::Tensor scores =
+        torch::arange(kWidth, torch::kFloat32).repeat({kRows, 1});
+    const torch::Tensor positions =
+        torch::tensor(raw_values_vec, torch::kInt64);
+    const torch::Tensor scores_dev = scores.to(device.unwrap());
+    const torch::Tensor positions_dev = positions.to(device.unwrap());
+
+    for (const int64_t ratio :
+         {int64_t{0}, int64_t{1}, int64_t{2}, int64_t{4}}) {
+      const int32_t ratio_i32 = static_cast<int32_t>(ratio);
+      const torch::Tensor actual_mask =
+          musa::deepseek_v41_indexer_candidates_native(
+              scores_dev, positions_dev, kTopKBlocks, kBlockSize, ratio);
+      torch::Tensor expected_mask = torch::zeros({kRows, kWidth}, torch::kBool);
+      torch::Tensor expected_indices =
+          torch::full({kRows, kTopK}, -1, torch::kInt32);
+      for (int64_t row = 0; row < kRows; ++row) {
+        const int64_t visible =
+            resolve_visible(raw_values[row], ratio_i32, kWidth);
+        const int64_t active_blocks = (visible + kBlockSize - 1) / kBlockSize;
+        const int64_t first_kept_block =
+            std::max<int64_t>(0, active_blocks - kTopKBlocks);
+        for (int64_t block = first_kept_block; block < active_blocks; ++block) {
+          const int64_t start = block * kBlockSize;
+          expected_mask[row]
+              .slice(0, start, std::min(start + kBlockSize, kWidth))
+              .fill_(true);
+        }
+
+        std::vector<int32_t> candidate_indices;
+        candidate_indices.reserve(static_cast<size_t>(visible));
+        for (int64_t column = 0; column < visible; ++column) {
+          if (expected_mask[row][column].item<bool>()) {
+            candidate_indices.emplace_back(static_cast<int32_t>(column));
+          }
+        }
+        const size_t first_index =
+            candidate_indices.size() > static_cast<size_t>(kTopK)
+                ? candidate_indices.size() - static_cast<size_t>(kTopK)
+                : 0;
+        for (size_t i = first_index; i < candidate_indices.size(); ++i) {
+          expected_indices.index_put_(
+              {row, static_cast<int64_t>(i - first_index)},
+              candidate_indices[i]);
+        }
+      }
+
+      const torch::Tensor actual_bf16 =
+          musa::deepseek_v41_indexer_select_bf16_native(
+              scores_dev, positions_dev, kTopK, actual_mask, ratio);
+      const torch::Tensor actual_fp32 =
+          musa::deepseek_v41_indexer_select_native(
+              scores_dev, positions_dev, kTopK, actual_mask, ratio);
+      EXPECT_TRUE(torch::equal(actual_mask.cpu(), expected_mask));
+      EXPECT_TRUE(torch::equal(actual_bf16.cpu(), expected_indices));
+      EXPECT_TRUE(torch::equal(actual_fp32.cpu(), expected_indices));
+    }
+  }
+}
+
+TEST(MusaOpsApiTest,
+     Dsv41AsyncEngramSplitRopeQdqAndRaggedCombineMatchReference) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+
+  {
+    SCOPED_TRACE("split_qkv_norm_rope");
+    torch::manual_seed(17);
+    constexpr int64_t kRows = 24;
+    constexpr int64_t kQuery = 1536;
+    constexpr int64_t kKey = 512;
+    constexpr double kEps = 1e-6;
+    const torch::Tensor raw_q =
+        torch::randn({kRows, kQuery}, torch::kBFloat16).to(device.unwrap());
+    const torch::Tensor raw_kv =
+        torch::randn({kRows, kKey}, torch::kBFloat16).to(device.unwrap());
+    const torch::Tensor q_weight =
+        torch::randn({kQuery}, torch::kBFloat16).to(device.unwrap());
+    const torch::Tensor kv_weight =
+        torch::randn({kKey}, torch::kBFloat16).to(device.unwrap());
+    const torch::Tensor positions =
+        torch::arange(kRows, torch::kInt64).to(device.unwrap());
+    const torch::Tensor table =
+        torch::randn({kRows + 4, 64}, torch::kFloat32).to(device.unwrap());
+    ensure_xllm_ops_registered();
+    const auto packed_op = c10::Dispatcher::singleton().findSchemaOrThrow(
+        "xllm_ops::deepseek_v41_qkv_norm_rope", "");
+    const auto split_op = c10::Dispatcher::singleton().findSchemaOrThrow(
+        "xllm_ops::deepseek_v41_qkv_norm_rope_split", "");
+    std::vector<torch::IValue> packed_stack{torch::cat({raw_q, raw_kv}, 1),
+                                            q_weight,
+                                            kv_weight,
+                                            positions,
+                                            table,
+                                            kEps};
+    packed_op.callBoxed(&packed_stack);
+    std::vector<torch::IValue> split_stack{
+        raw_q, raw_kv, q_weight, kv_weight, positions, table, kEps};
+    split_op.callBoxed(&split_stack);
+    ASSERT_EQ(packed_stack.size(), 2);
+    ASSERT_EQ(split_stack.size(), 2);
+    EXPECT_TRUE(torch::equal(split_stack[0].toTensor().cpu(),
+                             packed_stack[0].toTensor().cpu()));
+    EXPECT_TRUE(torch::equal(split_stack[1].toTensor().cpu(),
+                             packed_stack[1].toTensor().cpu()));
+  }
+
+  {
+    SCOPED_TRACE("async_engram_cpu_lut_and_avx2_dequant");
+    torch::manual_seed(23);
+    constexpr int64_t kRows = 512;
+    constexpr int64_t kHeads = 3;
+    constexpr int64_t kVocab = 128;
+    constexpr int64_t kCols = 256;
+    const torch::Tensor hashes_dev =
+        torch::randint(10, 10 + kVocab, {kRows, 2, kHeads}, torch::kInt32)
+            .to(device.unwrap());
+    const torch::Tensor w0 =
+        torch::randint(0, 255, {kVocab, kCols}, torch::kUInt8);
+    const torch::Tensor s0 =
+        torch::randint(100, 140, {kVocab, kCols / 32}, torch::kUInt8);
+    const torch::Tensor w1 =
+        torch::randint(0, 255, {kVocab, kCols}, torch::kUInt8);
+    const torch::Tensor s1 =
+        torch::randint(100, 140, {kVocab, kCols / 32}, torch::kUInt8);
+    const auto out_opts =
+        torch::TensorOptions().device(device.unwrap()).dtype(torch::kBFloat16);
+    torch::Tensor sync0 = torch::empty({kRows, kHeads * kCols}, out_opts);
+    torch::Tensor sync1 = torch::empty({kRows, kHeads * kCols}, out_opts);
+    musa::deepseek_v41_engram_cpu_lut_gather_2layers(hashes_dev,
+                                                     w0,
+                                                     s0,
+                                                     /*row_start0=*/10,
+                                                     w1,
+                                                     s1,
+                                                     /*row_start1=*/10,
+                                                     sync0,
+                                                     sync1);
+
+    const int64_t cancel_handle =
+        musa::deepseek_v41_engram_cpu_lut_gather_2layers_start(
+            hashes_dev, w0, s0, /*row_start0=*/10, w1, s1, /*row_start1=*/10);
+    torch::Tensor cancel0 = torch::empty({kRows, kHeads * kCols}, out_opts);
+    musa::deepseek_v41_engram_cpu_lut_gather_layer_finish(
+        cancel_handle, /*layer_idx=*/0, cancel0);
+    musa::deepseek_v41_engram_cpu_lut_gather_cancel(cancel_handle);
+    EXPECT_TRUE(torch::equal(cancel0.cpu().view(torch::kInt16),
+                             sync0.cpu().view(torch::kInt16)));
+
+    const int64_t handle =
+        musa::deepseek_v41_engram_cpu_lut_gather_2layers_start(
+            hashes_dev, w0, s0, /*row_start0=*/10, w1, s1, /*row_start1=*/10);
+    torch::Tensor async0 = torch::empty({kRows, kHeads * kCols}, out_opts);
+    torch::Tensor async1 = torch::empty({kRows, kHeads * kCols}, out_opts);
+    musa::deepseek_v41_engram_cpu_lut_gather_layer_finish(
+        handle, /*layer_idx=*/0, async0);
+    musa::deepseek_v41_engram_cpu_lut_gather_layer_finish(
+        handle, /*layer_idx=*/1, async1);
+    EXPECT_TRUE(torch::equal(async0.cpu().view(torch::kInt16),
+                             sync0.cpu().view(torch::kInt16)));
+    EXPECT_TRUE(torch::equal(async1.cpu().view(torch::kInt16),
+                             sync1.cpu().view(torch::kInt16)));
+
+    constexpr int64_t kFullVocab = 256;
+    constexpr int64_t kScaleCols = kCols / 32;
+    torch::Tensor fw0 = torch::empty({kFullVocab, kCols}, torch::kUInt8);
+    torch::Tensor fs0 = torch::empty({kFullVocab, kScaleCols}, torch::kUInt8);
+    uint8_t* w_ptr = fw0.data_ptr<uint8_t>();
+    uint8_t* s_ptr = fs0.data_ptr<uint8_t>();
+    for (int64_t sc = 0; sc < kFullVocab; ++sc) {
+      for (int64_t c = 0; c < kCols; ++c) {
+        w_ptr[sc * kCols + c] = static_cast<uint8_t>(c);
+      }
+      for (int64_t g = 0; g < kScaleCols; ++g) {
+        s_ptr[sc * kScaleCols + g] = static_cast<uint8_t>(sc);
+      }
+    }
+    torch::Tensor hashes_cpu = torch::zeros({kFullVocab, 2, 1}, torch::kInt32);
+    int32_t* h_ptr = hashes_cpu.data_ptr<int32_t>();
+    for (int64_t r = 0; r < kFullVocab; ++r) {
+      h_ptr[r * 2] = static_cast<int32_t>(r);
+      h_ptr[r * 2 + 1] = static_cast<int32_t>(255 - r);
+    }
+    torch::Tensor fout0 = torch::empty({kFullVocab, kCols}, out_opts);
+    torch::Tensor fout1 = torch::empty({kFullVocab, kCols}, out_opts);
+    musa::deepseek_v41_engram_cpu_lut_gather_2layers(
+        hashes_cpu.to(device.unwrap()),
+        fw0,
+        fs0,
+        /*row_start0=*/0,
+        fw0,
+        fs0,
+        /*row_start1=*/0,
+        fout0,
+        fout1);
+    std::array<float, 256> fp8_lut{};
+    std::array<float, 256> scale_lut{};
+    for (int32_t b = 0; b < 256; ++b) {
+      const int32_t mag = b & 127;
+      const int32_t exp = (mag >> 3) & 15;
+      const float mant = static_cast<float>(mag & 7);
+      float value = (exp > 0)
+                        ? ((1.0f + mant * 0.125f) * std::ldexp(1.0f, exp - 7))
+                        : (mant * (1.0f / 512.0f));
+      if (mag == 127) {
+        value = std::numeric_limits<float>::quiet_NaN();
+      }
+      if (b >= 128) {
+        value = -value;
+      }
+      fp8_lut[static_cast<size_t>(b)] = value;
+    }
+    for (int32_t sc = 0; sc < 256; ++sc) {
+      const uint32_t bits =
+          (sc == 0)
+              ? 0x00400000u
+              : ((sc == 255) ? 0x7FC00000u : (static_cast<uint32_t>(sc) << 23));
+      float factor = 0.0f;
+      std::memcpy(&factor, &bits, sizeof(factor));
+      scale_lut[static_cast<size_t>(sc)] = factor;
+    }
+    torch::Tensor expected0 = torch::empty({kFullVocab, kCols}, torch::kInt16);
+    torch::Tensor expected1 = torch::empty({kFullVocab, kCols}, torch::kInt16);
+    int16_t* e0_ptr = expected0.data_ptr<int16_t>();
+    int16_t* e1_ptr = expected1.data_ptr<int16_t>();
+    const auto pack_bf16 = [](float vf) -> int16_t {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &vf, sizeof(bits));
+      const uint16_t bf =
+          ((bits & 0x7FFFFFFFu) > 0x7F800000u)
+              ? static_cast<uint16_t>((bits >> 16) | 0x0040u)
+              : static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >>
+                                      16);
+      return static_cast<int16_t>(bf);
+    };
+    for (int64_t r = 0; r < kFullVocab; ++r) {
+      for (int64_t c = 0; c < kCols; ++c) {
+        e0_ptr[r * kCols + c] = pack_bf16(fp8_lut[static_cast<size_t>(c)] *
+                                          scale_lut[static_cast<size_t>(r)]);
+        e1_ptr[r * kCols + c] =
+            pack_bf16(fp8_lut[static_cast<size_t>(c)] *
+                      scale_lut[static_cast<size_t>(255 - r)]);
+      }
+    }
+    const auto expect_bf16_exact_modulo_nan_sign =
+        [](const torch::Tensor& actual_bf16, const torch::Tensor& exp_i16) {
+          const torch::Tensor act_i32 =
+              actual_bf16.cpu().view(torch::kInt16).to(torch::kInt32) & 0xFFFF;
+          const torch::Tensor exp_i32 = exp_i16.to(torch::kInt32) & 0xFFFF;
+          const torch::Tensor exp_nan = (exp_i32 & 0x7FFF) > 0x7F80;
+          const torch::Tensor act_nan = (act_i32 & 0x7FFF) > 0x7F80;
+          EXPECT_TRUE(torch::equal(act_i32.masked_fill(exp_nan, 0),
+                                   exp_i32.masked_fill(exp_nan, 0)));
+          EXPECT_TRUE(torch::equal(act_nan, exp_nan));
+        };
+    expect_bf16_exact_modulo_nan_sign(fout0, expected0);
+    expect_bf16_exact_modulo_nan_sign(fout1, expected1);
+  }
+
+  {
+    SCOPED_TRACE("inplace_rope_transpose_qdq_ragged_meta_and_combine");
+    torch::manual_seed(20261218);
+    constexpr int64_t kRows = 73;
+    const torch::Tensor inp =
+        torch::randn({kRows, 64, 512}, torch::kBFloat16).to(device.unwrap());
+    const torch::Tensor table =
+        torch::randn({kRows + 16, 64}, torch::kFloat32).to(device.unwrap());
+    for (const torch::ScalarType pos_dtype : {torch::kInt32, torch::kInt64}) {
+      const torch::Tensor pos =
+          torch::arange(kRows, pos_dtype).to(device.unwrap());
+      const torch::Tensor ref =
+          musa::deepseek_v41_rope_table_qdq(inp, pos, table, /*inverse=*/true);
+      torch::Tensor inplace_buf = inp.clone();
+      const torch::Tensor got = musa::deepseek_v41_rope_table_qdq_inplace(
+          inplace_buf, pos, table, /*inverse=*/true);
+      EXPECT_EQ(got.data_ptr(), inplace_buf.data_ptr());
+      EXPECT_TRUE(torch::equal(got.cpu().view(torch::kInt16),
+                               ref.cpu().view(torch::kInt16)));
+    }
+
+    constexpr int64_t kWideRows = 576;
+    const torch::Tensor winp =
+        torch::randn({kWideRows, 64, 512}, torch::kBFloat16)
+            .to(device.unwrap());
+    const torch::Tensor wtable =
+        torch::randn({kWideRows + 16, 64}, torch::kFloat32).to(device.unwrap());
+    for (const torch::ScalarType pos_dtype : {torch::kInt32, torch::kInt64}) {
+      const torch::Tensor pos =
+          torch::arange(kWideRows, pos_dtype).to(device.unwrap());
+      const torch::Tensor rotated =
+          musa::deepseek_v41_rope_table(winp, pos, wtable, /*inverse=*/true);
+      const torch::Tensor expected =
+          std::get<0>(
+              musa::deepseek_v41_block32_qdq(rotated.reshape({-1, 512})))
+              .view({kWideRows, 8, 4096})
+              .transpose(0, 1)
+              .contiguous();
+      const torch::Tensor actual =
+          musa::deepseek_v41_output_rope_qdq_transpose_bf16(winp, pos, wtable);
+      EXPECT_EQ(actual.sizes(), expected.sizes());
+      EXPECT_TRUE(torch::equal(actual.cpu().view(torch::kInt16),
+                               expected.cpu().view(torch::kInt16)));
+    }
+
+    constexpr int64_t kGroups = 8;
+    constexpr int64_t kTRows = 137;
+    constexpr int64_t kInner = 1024;
+    const torch::Tensor grouped =
+        torch::randn({kGroups, kTRows, kInner}, torch::kBFloat16)
+            .to(device.unwrap());
+    const torch::Tensor t_expected = std::get<0>(
+        musa::deepseek_v41_block32_qdq(grouped.transpose(0, 1)
+                                           .reshape({kTRows, kGroups * kInner})
+                                           .contiguous()));
+    const torch::Tensor t_actual =
+        musa::deepseek_v41_transpose_block32_qdq(grouped);
+    EXPECT_EQ(t_actual.sizes(), t_expected.sizes());
+    EXPECT_TRUE(torch::equal(t_actual.cpu().view(torch::kInt16),
+                             t_expected.cpu().view(torch::kInt16)));
+
+    constexpr int64_t kMetaRows = 300;
+    constexpr int64_t kTopK = 6;
+    constexpr int64_t kFirst = 48;
+    constexpr int64_t kLocalExperts = 48;
+    constexpr int64_t kWidth = 5120;
+    constexpr int64_t kMInner = 2304;
+    const torch::Tensor ids_cpu =
+        torch::randint(0, 384, {kMetaRows, kTopK}, torch::kInt64);
+    const torch::Tensor ids_dev = ids_cpu.to(device.unwrap());
+    auto [counts, offsets, links, handle] =
+        musa::deepseek_v41_prefill_ragged_metadata_begin_handle(
+            ids_dev, kFirst, kLocalExperts, kWidth, kMInner);
+    const int64_t total =
+        musa::deepseek_v41_prefill_ragged_metadata_finish_handle(handle);
+    const torch::Tensor counts_cpu = counts.cpu();
+    const torch::Tensor offsets_cpu = offsets.cpu();
+    std::vector<int32_t> expected_counts(kLocalExperts, 0);
+    const int64_t* ids_ptr = ids_cpu.const_data_ptr<int64_t>();
+    for (int64_t i = 0; i < ids_cpu.numel(); ++i) {
+      const int64_t e = ids_ptr[i] - kFirst;
+      if (e >= 0 && e < kLocalExperts) {
+        ++expected_counts[static_cast<size_t>(e)];
+      }
+    }
+    int32_t running = 0;
+    constexpr int32_t kAlign = 128;
+    for (int64_t e = 0; e < kLocalExperts; ++e) {
+      EXPECT_EQ(counts_cpu[e].item<int32_t>(),
+                expected_counts[static_cast<size_t>(e)]);
+      EXPECT_EQ(offsets_cpu[e].item<int32_t>(), running);
+      running +=
+          ((expected_counts[static_cast<size_t>(e)] + kAlign - 1) / kAlign) *
+          kAlign;
+    }
+    EXPECT_EQ(offsets_cpu[kLocalExperts].item<int32_t>(), running);
+    EXPECT_EQ(total, static_cast<int64_t>(running));
+    const char* ragged_dir = std::getenv("XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR");
+    if (ragged_dir != nullptr && ragged_dir[0] != '\0') {
+      const torch::Tensor x_dev =
+          torch::randn({kMetaRows, kWidth}, torch::kBFloat16)
+              .to(device.unwrap());
+      const torch::Tensor w_dev =
+          torch::rand({kMetaRows, kTopK}, torch::kFloat32).to(device.unwrap());
+      const torch::Tensor gu_dev =
+          torch::randint(
+              -8, 8, {kLocalExperts, 2 * kMInner, kWidth / 2}, torch::kInt8)
+              .to(device.unwrap());
+      const torch::Tensor gs_dev =
+          torch::full({kLocalExperts, 2 * kMInner, kWidth / 128},
+                      0.01f,
+                      torch::kBFloat16)
+              .to(device.unwrap());
+      const torch::Tensor dn_dev =
+          torch::randint(
+              -8, 8, {kLocalExperts, kWidth, kMInner / 2}, torch::kInt8)
+              .to(device.unwrap());
+      const torch::Tensor ds_dev =
+          torch::full(
+              {kLocalExperts, kWidth, kMInner / 128}, 0.01f, torch::kBFloat16)
+              .to(device.unwrap());
+      const torch::Tensor ref_out =
+          musa::deepseek_v41_prefill_ragged_experts(x_dev,
+                                                    ids_dev,
+                                                    w_dev,
+                                                    gu_dev,
+                                                    gs_dev,
+                                                    dn_dev,
+                                                    ds_dev,
+                                                    kFirst,
+                                                    /*a_scale=*/0.05,
+                                                    /*b_scale=*/0.05,
+                                                    /*scale=*/10.0,
+                                                    ragged_dir,
+                                                    /*output_bf16=*/true);
+      const torch::Tensor prep_out =
+          musa::deepseek_v41_prefill_ragged_experts_prepared(
+              x_dev,
+              ids_dev,
+              w_dev,
+              gu_dev,
+              gs_dev,
+              dn_dev,
+              ds_dev,
+              kFirst,
+              /*a_scale=*/0.05,
+              /*b_scale=*/0.05,
+              /*scale=*/10.0,
+              ragged_dir,
+              /*output_bf16=*/true,
+              counts,
+              offsets,
+              links,
+              total);
+      EXPECT_TRUE(torch::equal(prep_out.cpu().view(torch::kInt16),
+                               ref_out.cpu().view(torch::kInt16)));
+
+      {
+        SCOPED_TRACE("const_scale_cross_stream_isolation");
+        constexpr double kInputScale = 0.07;
+        constexpr double kActivationScale = 0.09;
+        const c10::musa::MUSAStream current_stream =
+            c10::musa::getCurrentMUSAStream(device.unwrap().index());
+        current_stream.synchronize();
+        const std::array<c10::musa::MUSAStream, 2> streams{
+            c10::musa::getStreamFromPool(), c10::musa::getStreamFromPool()};
+        ASSERT_NE(streams[0].stream(), streams[1].stream());
+        const auto run_on_stream =
+            [&](const c10::musa::MUSAStream& stream) -> torch::Tensor {
+          const c10::musa::MUSAStreamGuard stream_guard(stream);
+          return musa::deepseek_v41_prefill_ragged_experts(
+              x_dev,
+              ids_dev,
+              w_dev,
+              gu_dev,
+              gs_dev,
+              dn_dev,
+              ds_dev,
+              kFirst,
+              kInputScale,
+              kActivationScale,
+              /*scale=*/10.0,
+              ragged_dir,
+              /*output_bf16=*/true);
+        };
+        std::array<torch::Tensor, 2> stream_outputs;
+        for (std::size_t i = 0; i < streams.size(); ++i) {
+          stream_outputs[i] = run_on_stream(streams[i]);
+        }
+        streams[0].synchronize();
+        streams[1].synchronize();
+
+        const c10::musa::MUSAStream default_stream =
+            c10::musa::getDefaultMUSAStream(device.unwrap().index());
+        const torch::Tensor default_out = run_on_stream(default_stream);
+        default_stream.synchronize();
+        const torch::Tensor default_bits =
+            default_out.cpu().view(torch::kInt16);
+        for (const torch::Tensor& stream_output : stream_outputs) {
+          EXPECT_TRUE(torch::equal(stream_output.cpu().view(torch::kInt16),
+                                   default_bits));
+        }
+      }
+    }
+
+    constexpr int64_t kTokens = 17;
+    constexpr int64_t kExperts = 4;
+    constexpr int64_t kFirstExpert = 8;
+    constexpr int64_t kCapacity = 12;
+    for (const int64_t hidden :
+         {static_cast<int64_t>(5120), static_cast<int64_t>(5124)}) {
+      torch::manual_seed(20261218 + hidden);
+      const torch::Tensor expert_out_cpu =
+          torch::randn({kExperts, kCapacity, hidden}, torch::kBFloat16);
+      const torch::Tensor expert_ids_cpu =
+          torch::randint(kFirstExpert - 2,
+                         kFirstExpert + kExperts + 2,
+                         {kTokens, kTopK},
+                         torch::kInt64);
+      torch::Tensor route_rows_cpu =
+          torch::full({kTokens, kTopK}, /*fill_value=*/-1, torch::kInt32);
+      for (int64_t t = 0; t < kTokens; ++t) {
+        for (int64_t s = 0; s < kTopK; ++s) {
+          const int64_t eid = expert_ids_cpu[t][s].item<int64_t>();
+          if (eid >= kFirstExpert && eid < kFirstExpert + kExperts) {
+            route_rows_cpu[t][s] = static_cast<int32_t>((t + s) % kCapacity);
+          }
+        }
+      }
+      const torch::Tensor route_weights_cpu =
+          torch::rand({kTokens, kTopK}, torch::kFloat32);
+      const torch::Tensor actual =
+          musa::deepseek_v41_w4a8_combine(expert_out_cpu.to(device.unwrap()),
+                                          expert_ids_cpu.to(device.unwrap()),
+                                          route_rows_cpu.to(device.unwrap()),
+                                          route_weights_cpu.to(device.unwrap()),
+                                          kFirstExpert,
+                                          /*output_bf16=*/true)
+              .cpu();
+      torch::Tensor expected =
+          torch::zeros({kTokens, hidden}, torch::kBFloat16);
+      const auto eo_acc = expert_out_cpu.accessor<c10::BFloat16, 3>();
+      const auto id_acc = expert_ids_cpu.accessor<int64_t, 2>();
+      const auto rr_acc = route_rows_cpu.accessor<int32_t, 2>();
+      const auto rw_acc = route_weights_cpu.accessor<float, 2>();
+      auto ex_acc = expected.accessor<c10::BFloat16, 2>();
+      for (int64_t t = 0; t < kTokens; ++t) {
+        for (int64_t c = 0; c < hidden; ++c) {
+          float acc = 0.0f;
+          for (int64_t s = 0; s < kTopK; ++s) {
+            const int32_t row = rr_acc[t][s];
+            if (row >= 0) {
+              const int64_t local_e = id_acc[t][s] - kFirstExpert;
+              acc = std::fmaf(static_cast<float>(eo_acc[local_e][row][c]),
+                              rw_acc[t][s],
+                              acc);
+            }
+          }
+          ex_acc[t][c] = static_cast<c10::BFloat16>(acc);
+        }
+      }
+      EXPECT_TRUE(torch::equal(actual.view(torch::kInt16),
+                               expected.view(torch::kInt16)));
+    }
+  }
 }
 
 }  // namespace

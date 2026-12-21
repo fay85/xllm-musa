@@ -26,6 +26,8 @@ namespace xllm::kernel::musa {
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_block32_qdq(
     const torch::Tensor& input);
 
+torch::Tensor deepseek_v41_transpose_block32_qdq(const torch::Tensor& input);
+
 std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
     const torch::Tensor& logits,
     const torch::Tensor& bias,

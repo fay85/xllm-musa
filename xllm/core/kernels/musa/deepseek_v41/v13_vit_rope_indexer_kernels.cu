@@ -142,13 +142,16 @@ __global__ void w5_vit_swiglu_bf16_kernel(
 
 template <typename PosT>
 __global__ void w5f_rmsnorm_split2_rope_key_kernel(
-    const c10::BFloat16* __restrict__ qkv_a,
+    const c10::BFloat16* __restrict__ q_src,
+    const c10::BFloat16* __restrict__ kv_src,
     const c10::BFloat16* __restrict__ w_q,
     const c10::BFloat16* __restrict__ w_kv,
     const PosT* __restrict__ positions,
     const float* __restrict__ table,
     c10::BFloat16* __restrict__ out_q,
     c10::BFloat16* __restrict__ out_kv,
+    int64_t q_stride,
+    int64_t kv_stride,
     int64_t q_dim,
     int64_t kv_dim,
     int64_t rotary,
@@ -158,10 +161,9 @@ __global__ void w5f_rmsnorm_split2_rope_key_kernel(
   __shared__ float kv_rot[128];  // holds rotated tail dims (rotary <= 128)
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   const int32_t branch = static_cast<int32_t>(blockIdx.y);
-  const int64_t total_dim = q_dim + kv_dim;
   const int64_t dim = (branch == 0) ? q_dim : kv_dim;
   const c10::BFloat16* src =
-      qkv_a + row * total_dim + ((branch == 0) ? 0 : q_dim);
+      (branch == 0) ? (q_src + row * q_stride) : (kv_src + row * kv_stride);
   const c10::BFloat16* w = (branch == 0) ? w_q : w_kv;
   c10::BFloat16* dst =
       (branch == 0) ? (out_q + row * q_dim) : (out_kv + row * kv_dim);
@@ -1356,6 +1358,83 @@ torch::Tensor v13_vit_swiglu(const torch::Tensor& projected) {
   return out;
 }
 
+namespace {
+
+std::tuple<torch::Tensor, torch::Tensor> launch_rmsnorm_split2_rope_key(
+    const torch::Tensor& q_src_contig,
+    const torch::Tensor& kv_src_contig,
+    int64_t q_stride,
+    int64_t kv_stride,
+    int64_t rows,
+    int64_t q_dim,
+    int64_t kv_dim,
+    const torch::Tensor& w_q,
+    const torch::Tensor& w_kv,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    double eps,
+    const char* label) {
+  const torch::Tensor wqc = w_q.contiguous();
+  const torch::Tensor wkvc = w_kv.contiguous();
+  const torch::Tensor posc = positions.contiguous();
+  const torch::Tensor tblc = rope_table.contiguous();
+  const int64_t rotary = tblc.size(1);
+  CHECK_LE(rotary, 128);
+  CHECK_EQ(rotary % 2, 0);
+  torch::DeviceGuard guard(q_src_contig.device());
+  torch::Tensor out_q = torch::empty({rows, q_dim}, q_src_contig.options());
+  torch::Tensor out_kv = torch::empty({rows, kv_dim}, kv_src_contig.options());
+  if (rows == 0) {
+    return {std::move(out_q), std::move(out_kv)};
+  }
+  const dim3 grid(static_cast<uint32_t>(rows), 2u);
+  const musaStream_t stream = v13_current_musa_stream(q_src_contig.device());
+  const c10::BFloat16* const q_ptr = q_src_contig.data_ptr<c10::BFloat16>();
+  const c10::BFloat16* const kv_ptr =
+      (q_src_contig.data_ptr() == kv_src_contig.data_ptr())
+          ? (q_ptr + q_dim)
+          : kv_src_contig.data_ptr<c10::BFloat16>();
+  if (posc.scalar_type() == torch::kInt64) {
+    w5f_rmsnorm_split2_rope_key_kernel<int64_t>
+        <<<grid, 256, 0, stream>>>(q_ptr,
+                                   kv_ptr,
+                                   wqc.data_ptr<c10::BFloat16>(),
+                                   wkvc.data_ptr<c10::BFloat16>(),
+                                   posc.data_ptr<int64_t>(),
+                                   tblc.data_ptr<float>(),
+                                   out_q.data_ptr<c10::BFloat16>(),
+                                   out_kv.data_ptr<c10::BFloat16>(),
+                                   q_stride,
+                                   kv_stride,
+                                   q_dim,
+                                   kv_dim,
+                                   rotary,
+                                   tblc.size(0),
+                                   w5l_to_f32(eps));
+  } else {
+    w5f_rmsnorm_split2_rope_key_kernel<int32_t>
+        <<<grid, 256, 0, stream>>>(q_ptr,
+                                   kv_ptr,
+                                   wqc.data_ptr<c10::BFloat16>(),
+                                   wkvc.data_ptr<c10::BFloat16>(),
+                                   posc.data_ptr<int32_t>(),
+                                   tblc.data_ptr<float>(),
+                                   out_q.data_ptr<c10::BFloat16>(),
+                                   out_kv.data_ptr<c10::BFloat16>(),
+                                   q_stride,
+                                   kv_stride,
+                                   q_dim,
+                                   kv_dim,
+                                   rotary,
+                                   tblc.size(0),
+                                   w5l_to_f32(eps));
+  }
+  v13_check_musa_kernel_launch(label);
+  return {std::move(out_q), std::move(out_kv)};
+}
+
+}  // namespace
+
 std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_split2_rope_key(
     const torch::Tensor& qkv_a,
     const torch::Tensor& w_q,
@@ -1365,52 +1444,51 @@ std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_split2_rope_key(
     int64_t q_dim,
     double eps) {
   const torch::Tensor xc = qkv_a.contiguous();
-  const torch::Tensor wqc = w_q.contiguous();
-  const torch::Tensor wkvc = w_kv.contiguous();
-  const torch::Tensor posc = positions.contiguous();
-  const torch::Tensor tblc = rope_table.contiguous();
   const int64_t rows = xc.size(0);
   const int64_t kv_dim = xc.size(1) - q_dim;
-  const int64_t rotary = tblc.size(1);
-  CHECK_LE(rotary, 128);
-  CHECK_EQ(rotary % 2, 0);
-  torch::DeviceGuard guard(xc.device());
-  torch::Tensor out_q = torch::empty({rows, q_dim}, xc.options());
-  torch::Tensor out_kv = torch::empty({rows, kv_dim}, xc.options());
-  if (rows == 0) return {std::move(out_q), std::move(out_kv)};
-  const dim3 grid(static_cast<uint32_t>(rows), 2u);
-  const auto stream = v13_current_musa_stream(xc.device());
-  if (posc.scalar_type() == torch::kInt64) {
-    w5f_rmsnorm_split2_rope_key_kernel<int64_t>
-        <<<grid, 256, 0, stream>>>(xc.data_ptr<c10::BFloat16>(),
-                                   wqc.data_ptr<c10::BFloat16>(),
-                                   wkvc.data_ptr<c10::BFloat16>(),
-                                   posc.data_ptr<int64_t>(),
-                                   tblc.data_ptr<float>(),
-                                   out_q.data_ptr<c10::BFloat16>(),
-                                   out_kv.data_ptr<c10::BFloat16>(),
-                                   q_dim,
-                                   kv_dim,
-                                   rotary,
-                                   tblc.size(0),
-                                   w5l_to_f32(eps));
-  } else {
-    w5f_rmsnorm_split2_rope_key_kernel<int32_t>
-        <<<grid, 256, 0, stream>>>(xc.data_ptr<c10::BFloat16>(),
-                                   wqc.data_ptr<c10::BFloat16>(),
-                                   wkvc.data_ptr<c10::BFloat16>(),
-                                   posc.data_ptr<int32_t>(),
-                                   tblc.data_ptr<float>(),
-                                   out_q.data_ptr<c10::BFloat16>(),
-                                   out_kv.data_ptr<c10::BFloat16>(),
-                                   q_dim,
-                                   kv_dim,
-                                   rotary,
-                                   tblc.size(0),
-                                   w5l_to_f32(eps));
-  }
-  v13_check_musa_kernel_launch("v13_rmsnorm_split2_rope_key");
-  return {std::move(out_q), std::move(out_kv)};
+  const int64_t total_dim = q_dim + kv_dim;
+  return launch_rmsnorm_split2_rope_key(xc,
+                                        xc,
+                                        total_dim,
+                                        total_dim,
+                                        rows,
+                                        q_dim,
+                                        kv_dim,
+                                        w_q,
+                                        w_kv,
+                                        positions,
+                                        rope_table,
+                                        eps,
+                                        "v13_rmsnorm_split2_rope_key");
+}
+
+std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_dual_rope_key(
+    const torch::Tensor& raw_q,
+    const torch::Tensor& raw_kv,
+    const torch::Tensor& w_q,
+    const torch::Tensor& w_kv,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    double eps) {
+  const torch::Tensor qc = raw_q.contiguous();
+  const torch::Tensor kvc = raw_kv.contiguous();
+  const int64_t rows = qc.size(0);
+  const int64_t q_dim = qc.size(1);
+  const int64_t kv_dim = kvc.size(1);
+  CHECK_EQ(kvc.size(0), rows);
+  return launch_rmsnorm_split2_rope_key(qc,
+                                        kvc,
+                                        q_dim,
+                                        kv_dim,
+                                        rows,
+                                        q_dim,
+                                        kv_dim,
+                                        w_q,
+                                        w_kv,
+                                        positions,
+                                        rope_table,
+                                        eps,
+                                        "v13_rmsnorm_dual_rope_key");
 }
 
 void v13_rope_tail64_inplace(torch::Tensor& data,
