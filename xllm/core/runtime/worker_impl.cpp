@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
+#include "core/framework/constraint/constraint_state_transport.h"
 #include "core/framework/constraint/deny_machine.h"
 #include "core/framework/constraint/output_rows.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
@@ -1925,7 +1926,40 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
     bool wait_for_compute,
     bool restore_request_state) {
   const bool is_draft_worker = options_.is_draft_engine() || is_spec_draft_;
-  if (!is_draft_worker && !input.json_object_state_snapshots.empty()) {
+  // A batch without any constraint-state consumer (no schedule overlap, no
+  // speculative/draft/expanded validation, no builtin or fail-closed row) does
+  // not need the restore round-trip: sampling consumes the Master's
+  // filter_bitmask, and live states (when present) stay untouched. The shared
+  // policy in constraint_state_transport.h is applied twice:
+  //   1. on the entry snapshots (same-process and SHM arrivals already carry
+  //      them), so an early skip avoids the recursive restore copy;
+  //   2. after ForwardInput::to()/packed unpack materializes processed_input
+  //      (brpc packed arrivals only expose their snapshots here: packed proto
+  //      conversion stores the payload in input_host_buffer and leaves
+  //      json_object_state_snapshots empty, see
+  //      batch_packed_input_test), so packed batches take the same skip/clear
+  //      decision instead of the old restore path.
+  constraint_state_transport::ConstraintStateConsumerSignals consumer_signals;
+  consumer_signals.enable_schedule_overlap = enable_schedule_overlap();
+  consumer_signals.enable_speculative_decode =
+      options_.enable_speculative_decode();
+  consumer_signals.num_speculative_tokens = options_.num_speculative_tokens();
+  consumer_signals.is_draft_engine = options_.is_draft_engine();
+  consumer_signals.block_diffusion_algorithm =
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm());
+  const auto should_skip_constraint_restore =
+      [&](const ForwardInput& candidate) {
+        auto candidate_signals = consumer_signals;
+        candidate_signals.expanded_speculative_validation =
+            expanded_speculative_validation(candidate);
+        return constraint_state_transport::can_skip_worker_constraint_restore(
+            candidate.json_object_state_snapshots, candidate_signals);
+      };
+  const bool skip_entry_constraint_restore =
+      !is_draft_worker && should_skip_constraint_restore(input);
+  if (!is_draft_worker && !skip_entry_constraint_restore &&
+      !input.json_object_state_snapshots.empty()) {
     // Only enabled snapshots (restorable to fresh machines) need the copy +
     // restore round-trip. Pure non-builtin batches carry only disabled
     // entries because their rows ride the live channel, so skip the per-step
@@ -2023,9 +2057,23 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
         draft_sampling_params.filter_mask = torch::Tensor();
         draft_sampling_params.filter_bitmask = torch::Tensor();
       }
-    } else if (processed_input.json_object_states.empty() &&
-               !processed_input.json_object_state_snapshots.empty()) {
-      restore_json_object_states(processed_input);
+    } else {
+      // Packed RPC/SHM inputs deserialize JSON snapshots inside
+      // ForwardInput::to()/unpack. Re-evaluate the shared skip policy on the
+      // materialized snapshots: brpc packed arrivals have empty entry
+      // snapshots, so the entry decision could not see them. If either
+      // decision says skip, clear the snapshots and do not restore (live
+      // json_object_states are preserved); otherwise preserve the original
+      // restore trigger.
+      const bool skip_materialized_restore =
+          skip_entry_constraint_restore ||
+          should_skip_constraint_restore(processed_input);
+      if (skip_materialized_restore) {
+        processed_input.json_object_state_snapshots.clear();
+      } else if (processed_input.json_object_states.empty() &&
+                 !processed_input.json_object_state_snapshots.empty()) {
+        restore_json_object_states(processed_input);
+      }
     }
     ensure_forward_input_device_tensors(processed_input, device_);
 
@@ -2269,14 +2317,23 @@ void WorkerImpl::restore_json_object_states(ForwardInput& input) {
       // snapshots, xgrammar's per-request grammar_spec restored below)
       // never take this branch with a live constraint. For a backend
       // without spec-snapshot support, keep the builder's live state: the
-      // row arrives with the machine already installed.
+      // row arrives with the machine already installed. This also applies to
+      // an XGrammar row trimmed by a new Master: a same-process ForwardInput
+      // can still carry its live state beside the disabled placeholder, so
+      // keep any initialized state instead of replacing it with an empty one
+      // (mixed batches and any future consumer mismatch then retain the
+      // constraint). Only a row with neither a live state nor a serializable
+      // snapshot uses the fail-closed constrained_without_snapshot error.
       // initialized() implies a machine (the ConstraintState constructor
       // rejects a payload without one), so the dereference below is safe.
-      const bool non_builtin_initialized =
+      const bool has_live_state =
           row < input.json_object_states.size() &&
-          input.json_object_states[row].initialized() &&
-          !input.json_object_states[row].machine()->supports_spec_snapshot();
-      if (!non_builtin_initialized && snapshot.constrained_without_snapshot) {
+          input.json_object_states[row].initialized();
+      const auto disabled_action =
+          constraint_state_transport::disabled_snapshot_row_action(
+              has_live_state, snapshot.constrained_without_snapshot);
+      if (disabled_action ==
+          constraint_state_transport::DisabledSnapshotRowAction::kFailClosed) {
         // The builder marked this row as carrying a live constraint it could
         // not serialize. With no live state to preserve (a cross-process
         // arrival, where states do not transport), decoding the row
@@ -2289,7 +2346,8 @@ void WorkerImpl::restore_json_object_states(ForwardInput& input) {
             "live state (the backend does not support spec snapshots)");
         continue;
       }
-      if (non_builtin_initialized) {
+      if (disabled_action == constraint_state_transport::
+                                  DisabledSnapshotRowAction::kPreserveLiveState) {
         states.push_back(input.json_object_states[row]);
       } else {
         states.emplace_back();

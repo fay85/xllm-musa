@@ -40,6 +40,9 @@ limitations under the License.
 namespace xllm {
 
 struct ModelArgs;
+namespace runtime {
+class Options;
+}  // namespace runtime
 class PreparedForwardInput;
 
 constexpr uint64_t UNINITIALIZED_BATCH_ID = 0x0;
@@ -100,19 +103,25 @@ class Batch {
   Sequence* operator[](size_t i) { return sequences_[i]; }
 
   // prepare forward inputs
+  // `options` is the engine runtime::Options that actually drives the Worker;
+  // when supplied, the Master's constraint consumer check treats it as
+  // authoritative (merged with conservative legacy signals). Null keeps
+  // constraint snapshots conservatively for callers that cannot provide it.
   ForwardInput prepare_forward_input(
       uint32_t num_decoding_tokens,
       uint32_t min_decoding_batch_size,
       const ModelArgs& args,
       int32_t cp_size = 1,
-      std::string_view speculative_algorithm = {});
+      std::string_view speculative_algorithm = {},
+      const runtime::Options* options = nullptr);
 
   // Prepare ForwardInput for distributed transport.
   ForwardInput prepare_forward_input(
       const ModelArgs& args,
       ThreadPool* thread_pool,
       int32_t cp_size = 1,
-      std::string_view speculative_algorithm = {});
+      std::string_view speculative_algorithm = {},
+      const runtime::Options* options = nullptr);
 
   // Prepare on a candidate Batch; commit only after all ranks pass capacity.
   // This updates the candidate's ordering/output targets. Its input may contain
@@ -121,7 +130,8 @@ class Batch {
       const ModelArgs& args,
       ThreadPool* thread_pool,
       int32_t cp_size = 1,
-      std::string_view speculative_algorithm = {});
+      std::string_view speculative_algorithm = {},
+      const runtime::Options* options = nullptr);
   ForwardInput commit_forward_input(PreparedForwardInput prepared);
 
   // Record the exact scheduled token ranges in the committed ForwardInput. The

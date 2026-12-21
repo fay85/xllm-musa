@@ -57,7 +57,9 @@ limitations under the License.
 #include "framework/block/sliding_window_block_manager.h"
 #include "framework/config/beam_search_config.h"
 #include "framework/config/service_config.h"
+#include "framework/config/speculative_config.h"
 #include "framework/constraint/builtin_json_machine.h"
+#include "framework/constraint/constraint_state_transport.h"
 #include "framework/constraint/xgrammar_machine.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_args.h"
@@ -68,6 +70,7 @@ limitations under the License.
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "runtime/forward_shared_memory_manager.h"
+#include "runtime/options.h"
 #include "util/tensor_helper.h"
 #include "util/threadpool.h"
 #include "worker.pb.h"
@@ -382,6 +385,36 @@ class ScopedStructuredBackend final {
 
  private:
   std::string previous_;
+};
+
+// Pin the process-wide speculative singleton to its defaults (MTP, 0 tokens,
+// empty draft model) so tests can prove that runtime::Options alone drives the
+// Master consumer decision.
+class ScopedSpeculativeDefaults final {
+ public:
+  ScopedSpeculativeDefaults()
+      : num_speculative_tokens_(
+            SpeculativeConfig::get_instance().num_speculative_tokens()),
+        speculative_algorithm_(
+            SpeculativeConfig::get_instance().speculative_algorithm()),
+        draft_model_(SpeculativeConfig::get_instance().draft_model()) {
+    auto& config = SpeculativeConfig::get_instance();
+    config.num_speculative_tokens(0);
+    config.speculative_algorithm("MTP");
+    config.draft_model("");
+  }
+
+  ~ScopedSpeculativeDefaults() {
+    auto& config = SpeculativeConfig::get_instance();
+    config.num_speculative_tokens(num_speculative_tokens_);
+    config.speculative_algorithm(speculative_algorithm_);
+    config.draft_model(draft_model_);
+  }
+
+ private:
+  int32_t num_speculative_tokens_;
+  std::string speculative_algorithm_;
+  std::string draft_model_;
 };
 
 }  // namespace
@@ -2076,6 +2109,186 @@ TEST(BatchTest, AutoKeepsMixedConstraintRowsAligned) {
       << "builtin JSON must permit '{' and reject the XGrammar-only 'A'";
   EXPECT_EQ(bitmask.index({2, 0}).item<int32_t>(), 1 << 2)
       << "XGrammar must permit 'A' and reject the builtin-only JSON tokens";
+}
+
+TEST(BatchTest, OptionsOnlyMtpKeepsXgrammarSnapshotAcrossProcesses) {
+  // Reviewer regression: LLMMaster(Options) can configure MTP through
+  // runtime::Options alone (draft_model_path / num_speculative_tokens /
+  // speculative flags) while the process-wide SpeculativeConfig singleton is
+  // still default (MTP, 0 tokens, empty draft) and overlap is off. The Master
+  // must compare against the same Options the Worker uses and keep the
+  // XGrammar snapshot; a cross-process Worker has no live state to fall back
+  // on, so trimming the row there would hand MTP an uninitialized constraint.
+  ScopedStructuredBackend auto_backend("auto");
+  ScopedJsonObjectOutput enabled(/*enabled=*/true);
+  ScopedScheduleOverlap scheduler_overlap(/*enabled=*/false);
+  ScopedSpeculativeDefaults speculative_defaults;
+
+  BlockManager::Options block_options;
+  block_options.num_blocks(8).kv_block_size(16);
+  BlockManagerImpl manager(block_options);
+  const std::vector<std::string> vocab = {"{", "}", "A", "stop"};
+  XGrammarCompiler compiler(vocab,
+                            /*model_vocab_size=*/4,
+                            /*stop_token_ids=*/{3},
+                            /*cache_max_memory_bytes=*/0);
+  std::string error;
+  auto xgrammar = compiler.compile_regex("A", error);
+  ASSERT_NE(xgrammar, nullptr) << error;
+  GrammarSpec spec;
+  spec.type = GrammarSpec::Type::REGEX;
+  spec.source = "A";
+  auto xgrammar_machine = wrap_xgrammar_machine(xgrammar, spec);
+  ASSERT_NE(xgrammar_machine, nullptr);
+
+  RequestSamplingParam sampling_param;
+  StoppingChecker stopping_checker;
+  stopping_checker.set_max_generated_tokens(16);
+  const auto make_params = [&](const std::string& request_id) {
+    SequenceParams params;
+    params.seq_capacity = 16;
+    params.stopping_checker = &stopping_checker;
+    params.sampling_param = &sampling_param;
+    params.request_id = request_id;
+    // Only the engine Options may signal a consumer in this test.
+    params.enable_schedule_overlap = false;
+    params.constraint_machine = xgrammar_machine;
+    params.xgrammar_constraint = xgrammar;
+    return params;
+  };
+
+  const SequenceParams mtp_params = make_params("xgrammar-options-mtp");
+  Sequence mtp_sequence(/*index=*/0,
+                        /*token_ids=*/{10, 11},
+                        torch::Tensor(),
+                        MMData(),
+                        IncrementalDecoder("", 2, false, false),
+                        mtp_params);
+  mtp_sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+
+  runtime::Options mtp_options;
+  mtp_options.enable_schedule_overlap(false)
+      .enable_speculative_decode(true)
+      .num_speculative_tokens(1)
+      .speculative_algorithm("MTP")
+      .draft_model_path(std::string("draft-model"))
+      .is_draft_engine(false);
+
+  Batch mtp_batch({&mtp_sequence});
+  const ForwardInput mtp_input = mtp_batch.prepare_forward_input(
+      /*num_decoding_tokens=*/1,
+      /*min_decoding_batch_size=*/0,
+      ModelArgs(),
+      /*cp_size=*/1,
+      mtp_options.speculative_algorithm(),
+      &mtp_options);
+  ASSERT_EQ(mtp_input.json_object_state_snapshots.size(), 1u);
+  const JsonObjectGrammarSnapshot& mtp_snapshot =
+      mtp_input.json_object_state_snapshots[0];
+  EXPECT_TRUE(mtp_snapshot.enabled)
+      << "Options-only MTP must keep the XGrammar snapshot";
+  EXPECT_FALSE(mtp_snapshot.constrained_without_snapshot);
+  ASSERT_NE(mtp_snapshot.grammar_spec, nullptr);
+  EXPECT_EQ(mtp_snapshot.grammar_spec->source, "A");
+
+  // Cross-process Worker view: states are not transported. The MTP Worker
+  // evaluates the same Options, so it must not take the skip path, and the
+  // snapshot must rebuild a valid XGrammar state (not an uninitialized row).
+  constraint_state_transport::ConstraintStateConsumerSignals mtp_worker_signals;
+  mtp_worker_signals.enable_schedule_overlap =
+      mtp_options.enable_schedule_overlap();
+  mtp_worker_signals.enable_speculative_decode =
+      mtp_options.enable_speculative_decode();
+  mtp_worker_signals.num_speculative_tokens =
+      mtp_options.num_speculative_tokens();
+  mtp_worker_signals.is_draft_engine = mtp_options.is_draft_engine();
+  mtp_worker_signals.block_diffusion_algorithm =
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          mtp_options.speculative_algorithm());
+  EXPECT_FALSE(constraint_state_transport::can_skip_worker_constraint_restore(
+      {mtp_snapshot}, mtp_worker_signals));
+  ConstraintState restored =
+      xgrammar_machine->restore(to_constraint_snapshot(mtp_snapshot));
+  ASSERT_TRUE(restored.initialized());
+  EXPECT_TRUE(xgrammar_machine->is_valid(restored));
+  EXPECT_FALSE(xgrammar_machine->is_complete(restored));
+
+  // Target path control: same schema/batch with engine Options that switch
+  // overlap and speculation completely off (and no draft model) must keep the
+  // disabled-placeholder optimization.
+  const SequenceParams target_params = make_params("xgrammar-target-path");
+  Sequence target_sequence(/*index=*/0,
+                           /*token_ids=*/{10, 11},
+                           torch::Tensor(),
+                           MMData(),
+                           IncrementalDecoder("", 2, false, false),
+                           target_params);
+  target_sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  runtime::Options target_options;
+  target_options.enable_schedule_overlap(false)
+      .enable_speculative_decode(false)
+      .num_speculative_tokens(0)
+      .speculative_algorithm("MTP")
+      .draft_model_path(std::optional<std::string>())
+      .is_draft_engine(false);
+  Batch target_batch({&target_sequence});
+  const ForwardInput target_input = target_batch.prepare_forward_input(
+      /*num_decoding_tokens=*/1,
+      /*min_decoding_batch_size=*/0,
+      ModelArgs(),
+      /*cp_size=*/1,
+      target_options.speculative_algorithm(),
+      &target_options);
+  ASSERT_EQ(target_input.json_object_state_snapshots.size(), 1u);
+  EXPECT_FALSE(target_input.json_object_state_snapshots[0].enabled);
+  EXPECT_FALSE(
+      target_input.json_object_state_snapshots[0].constrained_without_snapshot);
+  const constraint_state_transport::ConstraintStateConsumerSignals
+      target_worker_signals;
+  EXPECT_TRUE(constraint_state_transport::can_skip_worker_constraint_restore(
+      {target_input.json_object_state_snapshots[0]}, target_worker_signals));
+
+  // Safety fallback: a caller that cannot supply engine Options must keep the
+  // snapshot (conservative), never trim as if there were no consumer.
+  const SequenceParams fallback_params = make_params("xgrammar-no-options");
+  Sequence fallback_sequence(/*index=*/0,
+                             /*token_ids=*/{10, 11},
+                             torch::Tensor(),
+                             MMData(),
+                             IncrementalDecoder("", 2, false, false),
+                             fallback_params);
+  fallback_sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  Batch fallback_batch({&fallback_sequence});
+  const ForwardInput fallback_input = fallback_batch.prepare_forward_input(
+      /*num_decoding_tokens=*/1,
+      /*min_decoding_batch_size=*/0,
+      ModelArgs());
+  ASSERT_EQ(fallback_input.json_object_state_snapshots.size(), 1u);
+  EXPECT_TRUE(fallback_input.json_object_state_snapshots[0].enabled)
+      << "missing engine Options must conservatively keep snapshots";
+
+  // The explicit speculative_algorithm parameter is also a conservative
+  // legacy signal: a non-MTP algorithm must keep the snapshot even when the
+  // Options snapshot itself has every boolean/token/draft field off.
+  const SequenceParams algorithm_params = make_params("xgrammar-non-mtp-algo");
+  Sequence algorithm_sequence(/*index=*/0,
+                              /*token_ids=*/{10, 11},
+                              torch::Tensor(),
+                              MMData(),
+                              IncrementalDecoder("", 2, false, false),
+                              algorithm_params);
+  algorithm_sequence.kv_state().add_blocks(BlockType::KV, manager.allocate(1));
+  Batch algorithm_batch({&algorithm_sequence});
+  const ForwardInput algorithm_input = algorithm_batch.prepare_forward_input(
+      /*num_decoding_tokens=*/1,
+      /*min_decoding_batch_size=*/0,
+      ModelArgs(),
+      /*cp_size=*/1,
+      "Eagle3",
+      &target_options);
+  ASSERT_EQ(algorithm_input.json_object_state_snapshots.size(), 1u);
+  EXPECT_TRUE(algorithm_input.json_object_state_snapshots[0].enabled)
+      << "non-MTP speculative_algorithm must conservatively keep snapshots";
 }
 #endif
 

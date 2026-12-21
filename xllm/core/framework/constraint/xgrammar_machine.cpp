@@ -35,6 +35,32 @@ ConstraintState wrap(const XGrammarConstraintMachine& machine,
                          machine.shared_from_this());
 }
 
+// Content identity of a per-request grammar: source + type + strict. Same spec
+// => same id across machines/processes (apart from an FNV-1a collision); the
+// previous fnv1a(CompiledGrammar::SerializeJSON()) also hashed the mutable
+// adaptive_token_mask_cache, so it depended on compile/runtime state and cost
+// a full serialization per machine construction.
+uint64_t grammar_id_from_spec(const GrammarSpec& spec) {
+  uint64_t hash = fnv1a(spec.source);
+  hash = fnv1a_byte(hash, static_cast<uint8_t>(spec.type));
+  hash = fnv1a_byte(hash, spec.strict ? 1U : 0U);
+  // 0 is the "not cached" sentinel; map a theoretical zero hash to 1 so the
+  // machine never makes XGrammarState recompute SerializeJSON.
+  return hash == 0 ? 1 : hash;
+}
+
+uint64_t grammar_id_for(const GrammarSpec& spec,
+                        const CompiledXGrammar& grammar) {
+  if (!spec.empty()) {
+    return grammar_id_from_spec(spec);
+  }
+  // Empty spec keeps the legacy fallback for callers that wrap a compiled
+  // grammar without a transported identity; normal request wiring always
+  // fills the spec (thinking compilation rewrites it to the effective EBNF).
+  const uint64_t hash = fnv1a(grammar.SerializeJSON());
+  return hash == 0 ? 1 : hash;
+}
+
 }  // namespace
 
 XGrammarConstraintMachine::XGrammarConstraintMachine(
@@ -43,9 +69,11 @@ XGrammarConstraintMachine::XGrammarConstraintMachine(
     : grammar_(std::move(grammar)),
       spec_(std::make_shared<const GrammarSpec>(std::move(spec))) {
   CHECK(grammar_ != nullptr) << "xgrammar constraint machine needs a grammar";
-  // Serialize once per grammar: initial/restore/replay construct states on the
-  // draft hot path and reuse this cached id instead of re-serializing.
-  grammar_id_ = fnv1a(grammar_->SerializeJSON());
+  // Identity comes from the GrammarSpec content, not the compiled artifact:
+  // computing it is O(source) instead of serializing the full compiled grammar
+  // (including the adaptive mask cache) once per machine. initial/restore/
+  // replay states reuse this cached id instead of re-serializing.
+  grammar_id_ = grammar_id_for(*spec_, *grammar_);
 }
 
 const XGrammarState& XGrammarConstraintMachine::cast(
@@ -125,8 +153,8 @@ ConstraintState XGrammarConstraintMachine::fork(
 ConstraintState XGrammarConstraintMachine::replay(
     const std::vector<int32_t>& committed_tokens,
     bool /*reasoning_phase*/) const {
-  // Reuse the cached grammar id, like initial_state, so replaying each draft
-  // position does not re-serialize the grammar.
+  // Reuse the cached spec identity, like initial_state, so replaying each
+  // draft position does not re-serialize the grammar.
   XGrammarState state(*grammar_, grammar_id_);
   for (const int32_t token_id : committed_tokens) {
     if (!state.accept_token(token_id)) {
@@ -168,11 +196,11 @@ ConstraintSnapshot XGrammarConstraintMachine::snapshot(
   out.reasoning_enabled = false;
   out.token_ids = cast(state).accepted_tokens();
   out.invalid = !cast(state).is_valid();
-  // Carry the grammar identity so a cross-process receiver can rebuild the
-  // exact grammar (the upstream cache makes recompiling the same source
-  // cheap) before replaying the history. The retained spec is shared by
-  // pointer: snapshots are copied per decode step and must not duplicate
-  // the (up to kMaxSourceBytes) source.
+  // Carry the grammar spec so a cross-process receiver can rebuild the exact
+  // grammar (the upstream cache makes recompiling the same source cheap)
+  // before replaying the history. The retained spec is shared by pointer:
+  // snapshots are copied per decode step and must not duplicate the (up to
+  // kMaxSourceBytes) source.
   out.grammar_spec = spec_;
   return out;
 }

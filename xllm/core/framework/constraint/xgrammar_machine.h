@@ -70,14 +70,23 @@ class XGrammarConstraintMachine final
   // rebuild the exact grammar from it and replay the committed history.
   bool supports_spec_snapshot() const override { return true; }
 
+  // Every XGrammar row carries its own compiled schema / regex / EBNF grammar
+  // (or the effective thinking EBNF), so it is the per-request-grammar backend
+  // the batch builder is allowed to trim when the Worker has no consumer.
+  bool has_per_request_grammar() const override { return true; }
+
   // Vocabulary row width from the compiled grammar's tokenizer info.
   bool fill_allowed_bitmask(const ConstraintState& state,
                             int32_t* row,
                             size_t num_words) const override;
   size_t bitmask_num_words() const override;
 
-  // Cached grammar identity, so Sequence can construct its XGrammarState with
-  // the precomputed id instead of re-serializing the grammar per sequence.
+  // Cached content identity of the per-request GrammarSpec (source + type +
+  // strict), so Sequence can construct its XGrammarState with the precomputed
+  // id instead of re-serializing the compiled grammar per sequence. This feeds
+  // fingerprints and diagnostics only; the numeric value intentionally changed
+  // from the legacy SerializeJSON-based hash and is not persisted or sent on
+  // the wire.
   uint64_t grammar_id() const override { return grammar_id_; }
 
  private:

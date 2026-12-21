@@ -466,6 +466,15 @@ class Sequence final {
   size_t sample_sequence_slot() const { return index_; }
 
   bool is_graph_warmup() const { return sequence_params_.is_graph_warmup; }
+  // Request-level schedule-overlap flag recorded from the Master Options by
+  // the request factory (the same value the Worker receives). The batch
+  // builder checks it alongside SchedulerConfig::enable_schedule_overlap() so
+  // a Master that omits constraint snapshots never does so while its Worker
+  // may actually overlap (embedded/C-API callers can set Options without the
+  // global config).
+  bool enable_schedule_overlap() const {
+    return sequence_params_.enable_schedule_overlap;
+  }
   // get input embedding
   torch::Tensor get_input_embedding() const { return input_embedding_; }
 

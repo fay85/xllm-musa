@@ -17,9 +17,11 @@ limitations under the License.
 
 #include <memory>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "core/framework/constraint/builtin_json_machine.h"
+#include "core/framework/constraint/constraint_state_transport.h"
 #include "core/framework/constraint/deny_machine.h"
 #include "core/framework/constraint/json_object_grammar.h"
 
@@ -35,6 +37,40 @@ std::shared_ptr<const JsonObjectGrammar> make_grammar() {
 
 std::shared_ptr<BuiltinJsonConstraintMachine> make_machine() {
   return wrap_builtin_machine(make_grammar());
+}
+
+using constraint_state_transport::can_skip_worker_constraint_restore;
+using constraint_state_transport::ConstraintSnapshotRowAction;
+using constraint_state_transport::ConstraintStateConsumerSignals;
+using constraint_state_transport::disabled_snapshot_row_action;
+using constraint_state_transport::DisabledSnapshotRowAction;
+using constraint_state_transport::EngineConstraintConsumerOptions;
+using constraint_state_transport::master_consumer_signals;
+using constraint_state_transport::master_consumer_signals_from_engine_options;
+using constraint_state_transport::master_snapshot_row_action;
+using constraint_state_transport::merge_consumer_signals;
+using constraint_state_transport::worker_consumes_constraint_state;
+
+JsonObjectGrammarSnapshot disabled_snapshot() {
+  return JsonObjectGrammarSnapshot{};
+}
+
+JsonObjectGrammarSnapshot xgrammar_snapshot() {
+  JsonObjectGrammarSnapshot snapshot;
+  snapshot.enabled = true;
+  snapshot.token_ids = {0, 1};
+  GrammarSpec spec;
+  spec.type = GrammarSpec::Type::JSON_SCHEMA;
+  spec.source = R"({"type":"object"})";
+  snapshot.grammar_spec = std::make_shared<const GrammarSpec>(std::move(spec));
+  return snapshot;
+}
+
+JsonObjectGrammarSnapshot builtin_snapshot() {
+  JsonObjectGrammarSnapshot snapshot;
+  snapshot.enabled = true;
+  snapshot.token_ids = {0, 1};
+  return snapshot;
 }
 
 const std::vector<int32_t> kDocTokens = {0, 2, 3, 2, 5, 12, 1};  // {"a":1}
@@ -291,6 +327,294 @@ TEST(ConstraintStateMachineTest, BuiltinAdvertisesSpecSnapshotSupport) {
   // snapshot) through this flag, so the builtin override must stay true.
   std::shared_ptr<BuiltinJsonConstraintMachine> machine = make_machine();
   EXPECT_TRUE(machine->supports_spec_snapshot());
+}
+
+TEST(ConstraintStateMachineTest, BuiltinAndDenyAreNotPerRequestGrammarBackends) {
+  // Only XGrammar has a per-request grammar that can be rebuilt from a
+  // transported spec; the batch builder must never trim the others' snapshots.
+  std::shared_ptr<BuiltinJsonConstraintMachine> builtin = make_machine();
+  EXPECT_FALSE(builtin->has_per_request_grammar());
+  std::shared_ptr<DenyConstraintMachine> deny = wrap_deny_machine(2);
+  EXPECT_FALSE(deny->has_per_request_grammar());
+}
+
+TEST(ConstraintStateTransportTest, WorkerConsumesStateForEveryExplicitConsumer) {
+  EXPECT_FALSE(
+      worker_consumes_constraint_state(ConstraintStateConsumerSignals{}));
+  ConstraintStateConsumerSignals signals;
+  signals.enable_schedule_overlap = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(signals));
+  signals = {};
+  signals.enable_speculative_decode = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(signals));
+  signals = {};
+  signals.num_speculative_tokens = 1;
+  EXPECT_TRUE(worker_consumes_constraint_state(signals));
+  signals = {};
+  signals.is_draft_engine = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(signals));
+  signals = {};
+  signals.block_diffusion_algorithm = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(signals));
+  signals = {};
+  signals.expanded_speculative_validation = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(signals));
+}
+
+TEST(ConstraintStateTransportTest, MasterSignalsAreTheConservativeUnion) {
+  // The Master must treat every signal it can observe as a Worker consumer and
+  // keep sending snapshots (over-send is safe; under-send loses state).
+  EXPECT_FALSE(worker_consumes_constraint_state(
+      master_consumer_signals(/*scheduler_overlap=*/false,
+                              /*any_sequence_overlap=*/false,
+                              /*speculative_configured=*/false,
+                              /*num_speculative_tokens=*/0,
+                              /*block_diffusion_algorithm=*/false)));
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals(true, false, false, 0, false)));
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals(false, true, false, 0, false)));
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals(false, false, true, 0, false)));
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals(false, false, false, 3, false)));
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals(false, false, false, 0, true)));
+}
+
+TEST(ConstraintStateTransportTest, EngineOptionsSignalsAreAuthoritativeUnion) {
+  // The Master's engine Options snapshot (runtime::Options) must cover every
+  // signal the Worker actually reads, even when the process-wide singletons
+  // are still default. An embedded LLMMaster(Options) with MTP configured only
+  // through Options must therefore be treated as having a consumer.
+  EngineConstraintConsumerOptions options;
+  EXPECT_FALSE(worker_consumes_constraint_state(
+      master_consumer_signals_from_engine_options(options)));
+  options.num_speculative_tokens = 1;
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals_from_engine_options(options)));
+  options = {};
+  options.enable_speculative_decode = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals_from_engine_options(options)));
+  options = {};
+  options.has_draft_model = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals_from_engine_options(options)));
+  options = {};
+  options.non_mtp_algorithm = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals_from_engine_options(options)));
+  options = {};
+  options.block_diffusion_algorithm = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals_from_engine_options(options)));
+  options = {};
+  options.enable_schedule_overlap = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals_from_engine_options(options)));
+  options = {};
+  options.is_draft_engine = true;
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      master_consumer_signals_from_engine_options(options)));
+
+  // Merging with legacy singleton / per-request signals is a union: a
+  // non-default legacy signal can only make the Master more conservative.
+  const auto engine_off = master_consumer_signals_from_engine_options({});
+  const auto legacy_on = master_consumer_signals(
+      /*scheduler_overlap=*/true,
+      /*any_sequence_overlap=*/false,
+      /*speculative_configured=*/false,
+      /*num_speculative_tokens=*/0,
+      /*block_diffusion_algorithm=*/false);
+  EXPECT_FALSE(worker_consumes_constraint_state(engine_off));
+  EXPECT_TRUE(worker_consumes_constraint_state(
+      merge_consumer_signals(engine_off, legacy_on)));
+}
+
+TEST(ConstraintStateTransportTest, MasterOmitsOnlyConsumerlessXgrammarRows) {
+  using Action = ConstraintSnapshotRowAction;
+  // XGrammar row with no consumer -> disabled placeholder, same row count.
+  EXPECT_EQ(master_snapshot_row_action(/*has_worker_consumer=*/false,
+                                       /*state_initialized=*/true,
+                                       /*supports_spec_snapshot=*/true,
+                                       /*has_per_request_grammar=*/true),
+            Action::kDisabledPlaceholder);
+  // XGrammar row with any consumer -> serialized as before.
+  EXPECT_EQ(master_snapshot_row_action(true, true, true, true),
+            Action::kSerializeSnapshot);
+  // Builtin row keeps its matcher snapshot even with no consumer.
+  EXPECT_EQ(master_snapshot_row_action(false, true, true, false),
+            Action::kSerializeSnapshot);
+  // Unconstrained rows stay disabled placeholders either way.
+  EXPECT_EQ(master_snapshot_row_action(false, false, false, false),
+            Action::kDisabledPlaceholder);
+  EXPECT_EQ(master_snapshot_row_action(true, false, false, false),
+            Action::kDisabledPlaceholder);
+  // A backend without spec snapshot support keeps the fail-closed marker.
+  EXPECT_EQ(master_snapshot_row_action(false, true, false, false),
+            Action::kConstrainedWithoutSnapshot);
+  EXPECT_EQ(master_snapshot_row_action(true, true, false, false),
+            Action::kConstrainedWithoutSnapshot);
+}
+
+TEST(ConstraintStateTransportTest,
+     MasterRowAlignsMixedBatchAndWorkerSkipsOnlyXgrammarOnlyBatches) {
+  // Mixed batch: XGrammar row, builtin row, unconstrained row. Every row must
+  // keep its position in the snapshot vector; only the XGrammar row is
+  // trimmed, and the enabled builtin row keeps the Worker on the restore path.
+  struct Row {
+    bool initialized;
+    bool supports_spec_snapshot;
+    bool has_per_request_grammar;
+  };
+  const std::vector<Row> rows = {
+      {true, true, true},    // xgrammar
+      {true, true, false},   // builtin
+      {false, false, false}, // unconstrained
+  };
+  const ConstraintStateConsumerSignals no_consumer;
+  std::vector<JsonObjectGrammarSnapshot> snapshots;
+  for (const Row& row : rows) {
+    const auto action = master_snapshot_row_action(
+        worker_consumes_constraint_state(no_consumer),
+        row.initialized,
+        row.supports_spec_snapshot,
+        row.has_per_request_grammar);
+    JsonObjectGrammarSnapshot entry;
+    if (action == ConstraintSnapshotRowAction::kSerializeSnapshot) {
+      entry = row.has_per_request_grammar ? xgrammar_snapshot()
+                                          : builtin_snapshot();
+    } else if (action ==
+               ConstraintSnapshotRowAction::kConstrainedWithoutSnapshot) {
+      entry.constrained_without_snapshot = true;
+    }
+    snapshots.push_back(std::move(entry));
+  }
+  ASSERT_EQ(snapshots.size(), rows.size());
+  EXPECT_FALSE(snapshots[0].enabled);
+  EXPECT_FALSE(snapshots[0].constrained_without_snapshot);
+  EXPECT_TRUE(snapshots[1].enabled);
+  EXPECT_EQ(snapshots[1].grammar_spec, nullptr);
+  EXPECT_FALSE(snapshots[2].enabled);
+  EXPECT_FALSE(can_skip_worker_constraint_restore(snapshots, no_consumer));
+
+  // Pure XGrammar batch: new Master emits only disabled placeholders; an old
+  // Master emits enabled XGrammar snapshots. Both take the skip path when
+  // there is no consumer.
+  const std::vector<JsonObjectGrammarSnapshot> new_master_batch = {
+      disabled_snapshot(), disabled_snapshot()};
+  EXPECT_TRUE(
+      can_skip_worker_constraint_restore(new_master_batch, no_consumer));
+  const std::vector<JsonObjectGrammarSnapshot> old_master_batch = {
+      xgrammar_snapshot(), disabled_snapshot()};
+  EXPECT_TRUE(
+      can_skip_worker_constraint_restore(old_master_batch, no_consumer));
+  // Kill switch off keeps the old restore path.
+  EXPECT_FALSE(can_skip_worker_constraint_restore(
+      old_master_batch, no_consumer, /*skip_enabled=*/false));
+}
+
+TEST(ConstraintStateTransportTest,
+     WorkerSkipRejectsBuiltinFailClosedConsumerAndEmptyBatches) {
+  const ConstraintStateConsumerSignals no_consumer;
+  // Empty snapshot vectors are not a skip decision; other prepare paths own
+  // them (and restore_json_object_states returns early on empty).
+  EXPECT_FALSE(can_skip_worker_constraint_restore({}, no_consumer));
+  // Builtin-only and mixed batches must restore through the old path.
+  EXPECT_FALSE(can_skip_worker_constraint_restore({builtin_snapshot()},
+                                                  no_consumer));
+  EXPECT_FALSE(can_skip_worker_constraint_restore(
+      {xgrammar_snapshot(), builtin_snapshot(), disabled_snapshot()},
+      no_consumer));
+  // The fail-closed marker always keeps restore, even beside XGrammar rows.
+  JsonObjectGrammarSnapshot fail_closed = disabled_snapshot();
+  fail_closed.constrained_without_snapshot = true;
+  EXPECT_FALSE(can_skip_worker_constraint_restore(
+      {xgrammar_snapshot(), fail_closed}, no_consumer));
+  // Any consumer signal forces the restore path even for a pure XGrammar
+  // batch (overlap, MTP, draft engine, expanded validation).
+  const std::vector<JsonObjectGrammarSnapshot> xgrammar_batch = {
+      xgrammar_snapshot()};
+  ConstraintStateConsumerSignals signals;
+  signals.enable_schedule_overlap = true;
+  EXPECT_FALSE(
+      can_skip_worker_constraint_restore(xgrammar_batch, signals));
+  signals = {};
+  signals.enable_speculative_decode = true;
+  EXPECT_FALSE(
+      can_skip_worker_constraint_restore(xgrammar_batch, signals));
+  signals = {};
+  signals.num_speculative_tokens = 2;
+  EXPECT_FALSE(
+      can_skip_worker_constraint_restore(xgrammar_batch, signals));
+  signals = {};
+  signals.is_draft_engine = true;
+  EXPECT_FALSE(
+      can_skip_worker_constraint_restore(xgrammar_batch, signals));
+  signals = {};
+  signals.expanded_speculative_validation = true;
+  EXPECT_FALSE(
+      can_skip_worker_constraint_restore(xgrammar_batch, signals));
+}
+
+TEST(ConstraintStateTransportTest, DisabledRowKeepsLiveStateAndFailClosed) {
+  // M3: a disabled row must preserve any initialized live state (new Master
+  // trims XGrammar snapshots to disabled placeholders while a same-process
+  // ForwardInput may still carry the live state). The fail-closed marker only
+  // fires when there is no live state and no serializable snapshot.
+  using Action = DisabledSnapshotRowAction;
+  EXPECT_EQ(disabled_snapshot_row_action(/*has_live_state=*/true,
+                                         /*constrained_without_snapshot=*/false),
+            Action::kPreserveLiveState);
+  EXPECT_EQ(disabled_snapshot_row_action(/*has_live_state=*/true,
+                                         /*constrained_without_snapshot=*/true),
+            Action::kPreserveLiveState);
+  EXPECT_EQ(disabled_snapshot_row_action(/*has_live_state=*/false,
+                                         /*constrained_without_snapshot=*/true),
+            Action::kFailClosed);
+  EXPECT_EQ(disabled_snapshot_row_action(/*has_live_state=*/false,
+                                         /*constrained_without_snapshot=*/false),
+            Action::kEmptyUnconstrained);
+}
+
+TEST(ConstraintStateTransportTest,
+     PackedArrivalMaterializationDrivesTheSecondSkipDecision) {
+  // brpc packed arrivals (enable_shm=false; the target topology) only fill
+  // input_host_buffer in packed_proto_to_forward_input, so the entry snapshot
+  // vector is empty (asserted in tests/core/framework/batch/
+  // batch_packed_input_test.cpp around ForwardInputPackedRoundTrip). The
+  // Worker therefore evaluates the same policy again on the snapshots
+  // materialized by ForwardInput::to()/unpack.
+  const ConstraintStateConsumerSignals no_consumer;
+  EXPECT_FALSE(can_skip_worker_constraint_restore({}, no_consumer));
+
+  // Materialized old-Master (enabled XGrammar) and new-Master (disabled
+  // placeholders) batches are skip-safe with no consumer.
+  const std::vector<JsonObjectGrammarSnapshot> old_master = {
+      xgrammar_snapshot(), disabled_snapshot()};
+  EXPECT_TRUE(can_skip_worker_constraint_restore(old_master, no_consumer));
+  const std::vector<JsonObjectGrammarSnapshot> new_master = {
+      disabled_snapshot(), disabled_snapshot()};
+  EXPECT_TRUE(can_skip_worker_constraint_restore(new_master, no_consumer));
+
+  // Materialized batches that must keep the restore path: builtin rows, the
+  // fail-closed marker, and any consumer signal (overlap/spec/draft/expanded).
+  EXPECT_FALSE(can_skip_worker_constraint_restore(
+      {xgrammar_snapshot(), builtin_snapshot()}, no_consumer));
+  JsonObjectGrammarSnapshot fail_closed = disabled_snapshot();
+  fail_closed.constrained_without_snapshot = true;
+  EXPECT_FALSE(can_skip_worker_constraint_restore(
+      {xgrammar_snapshot(), fail_closed}, no_consumer));
+  ConstraintStateConsumerSignals overlap;
+  overlap.enable_schedule_overlap = true;
+  EXPECT_FALSE(can_skip_worker_constraint_restore(old_master, overlap));
+  ConstraintStateConsumerSignals spec;
+  spec.enable_speculative_decode = true;
+  EXPECT_FALSE(can_skip_worker_constraint_restore(old_master, spec));
+  ConstraintStateConsumerSignals expanded;
+  expanded.expanded_speculative_validation = true;
+  EXPECT_FALSE(can_skip_worker_constraint_restore(old_master, expanded));
 }
 
 }  // namespace

@@ -40,6 +40,7 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
+#include "core/framework/constraint/constraint_state_transport.h"
 #include "core/framework/constraint/output_rows.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/request/sample_slot.h"
@@ -50,6 +51,7 @@ limitations under the License.
 #include "framework/sampling/sampling_params.h"
 #include "models/vlm/mposition/mposition.h"
 #include "platform/platform.h"
+#include "runtime/options.h"
 #include "runtime/params_utils.h"
 #include "util/blocking_counter.h"
 #include "util/tensor_helper.h"
@@ -177,7 +179,8 @@ BatchInputBuilder::BatchInputBuilder(
     int32_t cp_size,
     ThreadPool* thread_pool,
     bool commit_sequence_state,
-    std::string_view speculative_algorithm)
+    std::string_view speculative_algorithm,
+    const runtime::Options* runtime_options)
     : commit_sequence_state_(commit_sequence_state),
       block_table_padding_(
           SpeculativeConfig::is_dflash2_algorithm(speculative_algorithm) ? -1
@@ -187,6 +190,8 @@ BatchInputBuilder::BatchInputBuilder(
       input_embeddings_vec_(input_embeddings_vec),
       mm_data_vec_(mm_data_vec),
       args_(args),
+      runtime_options_(runtime_options),
+      speculative_algorithm_(speculative_algorithm),
       enable_xgrammar_output_(
           ServiceConfig::get_instance().use_xgrammar() ||
           ServiceConfig::get_instance().use_auto_structured_output()),
@@ -1504,20 +1509,109 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
       forward_input.sample_sequence_ids = std::move(sample_sequence_ids);
       forward_input.sample_prior_output_rows =
           std::move(sample_prior_output_rows);
+      // The Master must never send less than the Worker may consume. The
+      // authoritative source is the engine runtime::Options that actually
+      // drives the Worker (overlap, speculative decode, token count, draft
+      // model, draft role and algorithm); an embedded caller can construct
+      // LLMMaster(Options) without initializing the process-wide singletons.
+      // The SchedulerConfig / SpeculativeConfig singletons, the per-request
+      // overlap flag and the explicit speculative_algorithm parameter remain
+      // as conservative legacy signals, and their union is merged with the
+      // engine Options snapshot. If Options are unavailable, keep snapshots
+      // (conservative) instead of assuming there is no consumer.
+      const SpeculativeConfig& speculative_config =
+          SpeculativeConfig::get_instance();
+      const int32_t config_num_speculative_tokens =
+          speculative_config.num_speculative_tokens();
+      const bool config_block_diffusion_algorithm =
+          SpeculativeConfig::is_block_diffusion_algorithm(
+              speculative_config.speculative_algorithm());
+      const bool builder_non_mtp_algorithm =
+          !speculative_algorithm_.empty() &&
+          !SpeculativeConfig::is_mtp_algorithm(speculative_algorithm_);
+      const bool builder_block_diffusion_algorithm =
+          SpeculativeConfig::is_block_diffusion_algorithm(
+              speculative_algorithm_);
+      const bool speculative_configured =
+          config_num_speculative_tokens > 0 ||
+          !speculative_config.draft_model().empty() ||
+          config_block_diffusion_algorithm ||
+          !SpeculativeConfig::is_mtp_algorithm(
+              speculative_config.speculative_algorithm()) ||
+          builder_non_mtp_algorithm || builder_block_diffusion_algorithm;
+      const bool any_sequence_overlap = std::any_of(
+          sequences_.begin(), sequences_.end(), [](const Sequence* sequence) {
+            return sequence != nullptr && sequence->enable_schedule_overlap();
+          });
+      constraint_state_transport::ConstraintStateConsumerSignals
+          consumer_signals =
+          constraint_state_transport::master_consumer_signals(
+              SchedulerConfig::get_instance().enable_schedule_overlap(),
+              any_sequence_overlap,
+              speculative_configured,
+              config_num_speculative_tokens,
+              config_block_diffusion_algorithm ||
+                  builder_block_diffusion_algorithm);
+      if (runtime_options_ != nullptr) {
+        const runtime::Options& options = *runtime_options_;
+        constraint_state_transport::EngineConstraintConsumerOptions
+            engine_options;
+        engine_options.enable_schedule_overlap =
+            options.enable_schedule_overlap();
+        engine_options.enable_speculative_decode =
+            options.enable_speculative_decode();
+        engine_options.num_speculative_tokens =
+            options.num_speculative_tokens();
+        engine_options.is_draft_engine = options.is_draft_engine();
+        const auto draft_model = options.draft_model_path();
+        engine_options.has_draft_model =
+            draft_model.has_value() && !draft_model->empty();
+        engine_options.block_diffusion_algorithm =
+            SpeculativeConfig::is_block_diffusion_algorithm(
+                options.speculative_algorithm());
+        engine_options.non_mtp_algorithm =
+            !SpeculativeConfig::is_mtp_algorithm(
+                options.speculative_algorithm());
+        consumer_signals = constraint_state_transport::merge_consumer_signals(
+            consumer_signals,
+            constraint_state_transport::
+                master_consumer_signals_from_engine_options(engine_options));
+      }
+      const bool worker_needs_constraint_state =
+          runtime_options_ == nullptr ||
+          constraint_state_transport::worker_consumes_constraint_state(
+              consumer_signals) ||
+          !constraint_state_transport::kSkipUnneededWorkerState;
       forward_input.json_object_state_snapshots.reserve(
           forward_input.json_object_states.size());
       for (const auto& json_state : forward_input.json_object_states) {
-        // Builtin rows serialize their matcher snapshot; other backends
-        // ride the live channel until their spec transport lands (G9).
-        // supports_spec_snapshot() is the same predicate the worker uses to
-        // tell the two apart; the snapshot format is
-        // JsonObjectGrammarSnapshot, so a backend advertising support must
+        // Row-level policy lives in constraint_state_transport.h: a
+        // per-request-grammar (XGrammar) row with no Worker consumer is
+        // replaced by a disabled placeholder to keep rows aligned with
+        // json_object_states / sample_sequence_ids; builtin rows keep their
+        // matcher snapshot; a row whose backend has no spec snapshot keeps the
+        // fail-closed constrained_without_snapshot marker. The snapshot format
+        // is JsonObjectGrammarSnapshot, so a backend advertising support must
         // produce that payload.
+        const bool state_initialized = json_state.initialized();
+        const bool supports_spec_snapshot =
+            state_initialized && json_state.machine()->supports_spec_snapshot();
+        const bool has_per_request_grammar =
+            state_initialized &&
+            json_state.machine()->has_per_request_grammar();
+        const auto action =
+            constraint_state_transport::master_snapshot_row_action(
+                worker_needs_constraint_state,
+                state_initialized,
+                supports_spec_snapshot,
+                has_per_request_grammar);
         JsonObjectGrammarSnapshot entry;
-        if (json_state.initialized() &&
-            json_state.machine()->supports_spec_snapshot()) {
+        if (action == constraint_state_transport::
+                          ConstraintSnapshotRowAction::kSerializeSnapshot) {
           entry = to_grammar_snapshot(json_state.snapshot());
-        } else if (json_state.initialized()) {
+        } else if (action ==
+                   constraint_state_transport::ConstraintSnapshotRowAction::
+                       kConstrainedWithoutSnapshot) {
           // A non-builtin row keeps its live constraint on the live channel.
           // Mark the empty entry so a cross-process arrival (which has no
           // live state to keep) refuses on the worker instead of silently

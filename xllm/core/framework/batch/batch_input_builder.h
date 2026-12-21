@@ -36,6 +36,9 @@ limitations under the License.
 namespace xllm {
 
 struct ModelArgs;
+namespace runtime {
+class Options;
+}  // namespace runtime
 
 TransferKVInfo build_step_transfer_info(
     const TransferKVInfo& full_info,
@@ -82,7 +85,8 @@ class BatchInputBuilder {
       int32_t cp_size = 1,
       ThreadPool* thread_pool = nullptr,
       bool commit_sequence_state = true,
-      std::string_view speculative_algorithm = {});
+      std::string_view speculative_algorithm = {},
+      const runtime::Options* runtime_options = nullptr);
 
   ForwardInput build_forward_input(uint32_t num_decoding_tokens,
                                    uint32_t min_decoding_batch_size);
@@ -214,6 +218,12 @@ class BatchInputBuilder {
   const std::vector<torch::Tensor>& input_embeddings_vec_;
   std::vector<MMData> mm_data_vec_;
   const ModelArgs* args_;
+  // Engine Options that actually drives the Worker; null means "unknown" and
+  // keeps constraint snapshots conservatively.
+  const runtime::Options* runtime_options_ = nullptr;
+  // Explicit algorithm passed by the engine (empty means unspecified). It is
+  // kept as a conservative legacy signal in addition to the Options snapshot.
+  std::string speculative_algorithm_;
 
   // Builder state
   BuilderState state_;

@@ -25,6 +25,7 @@ set(CONSTRAINT_HDRS draft_validation.h
                     output_rows.h
                     snapshot.h
                     state_machine.h
+                    constraint_state_transport.h
                     builtin_json_machine.h
                     deny_machine.h
                     xgrammar_machine.h

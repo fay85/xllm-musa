@@ -289,7 +289,8 @@ ForwardInput Batch::prepare_forward_input(
     uint32_t min_decoding_batch_size,
     const ModelArgs& args,
     int32_t cp_size,
-    std::string_view speculative_algorithm) {
+    std::string_view speculative_algorithm,
+    const runtime::Options* options) {
   refresh_output_targets();
   BatchInputBuilder builder(sequences_,
                             allowed_max_tokens_,
@@ -302,7 +303,8 @@ ForwardInput Batch::prepare_forward_input(
                             cp_size,
                             /*thread_pool=*/nullptr,
                             /*commit_sequence_state=*/true,
-                            speculative_algorithm);
+                            speculative_algorithm,
+                            options);
   ForwardInput forward_input =
       builder.build_forward_input(num_decoding_tokens, min_decoding_batch_size);
   stamp_host_restore(forward_input);
@@ -473,7 +475,8 @@ ForwardInput Batch::prepare_forward_input(
     const ModelArgs& args,
     ThreadPool* thread_pool,
     int32_t cp_size,
-    std::string_view speculative_algorithm) {
+    std::string_view speculative_algorithm,
+    const runtime::Options* options) {
   dp_balance_shuffle_seqs();
   refresh_output_targets();
   BatchInputBuilder builder(sequences_,
@@ -487,7 +490,8 @@ ForwardInput Batch::prepare_forward_input(
                             cp_size,
                             thread_pool,
                             /*commit_sequence_state=*/true,
-                            speculative_algorithm);
+                            speculative_algorithm,
+                            options);
   ForwardInput forward_input =
       builder.build_forward_input(/*num_decoding_tokens=*/0,
                                   /*min_decoding_batch_size=*/0);
@@ -504,7 +508,8 @@ PreparedForwardInput Batch::prepare_forward_input_candidate(
     const ModelArgs& args,
     ThreadPool* thread_pool,
     int32_t cp_size,
-    std::string_view speculative_algorithm) {
+    std::string_view speculative_algorithm,
+    const runtime::Options* options) {
   dp_balance_shuffle_seqs();
   refresh_output_targets();
   BatchInputBuilder builder(sequences_,
@@ -518,7 +523,8 @@ PreparedForwardInput Batch::prepare_forward_input_candidate(
                             cp_size,
                             thread_pool,
                             /*commit_sequence_state=*/false,
-                            speculative_algorithm);
+                            speculative_algorithm,
+                            options);
   auto prepared = builder.build_prepared_forward_input();
   prepared.input().input_params.block_copy.host_restore_blocks =
       host_restore_blocks_;

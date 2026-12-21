@@ -632,7 +632,8 @@ std::vector<PreparedForwardInput> VLMEngine::prepare_inputs(
               args_,
               threadpool_.get(),
               static_cast<int32_t>(cp_size_),
-              options_.speculative_algorithm()));
+              options_.speculative_algorithm(),
+              &options_));
     }
     dp_global_token_nums[dp_rank] = static_cast<int32_t>(
         batched_inputs[dp_rank].input().host_token_ids().numel());

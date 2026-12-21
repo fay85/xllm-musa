@@ -233,6 +233,17 @@ TEST(XGrammarMachineTest, SnapshotAdvertisesSpecSupportAndCarriesIt) {
   EXPECT_EQ(snap.grammar_spec->source, "[A-Z]{2}-[0-9]{4}");
 }
 
+TEST(XGrammarMachineTest, MachineAdvertisesPerRequestGrammar) {
+  // Per-request grammar rows are the only ones the batch builder may trim to a
+  // disabled placeholder when the Worker has no consumer. This test lives in
+  // commit-1 (alongside the override) so commit-2 (grammar_id) stays
+  // independently applicable without referencing commit-1 symbols.
+  std::shared_ptr<XGrammarConstraintMachine> machine = make_machine();
+  ASSERT_NE(machine, nullptr);
+  EXPECT_TRUE(machine->supports_spec_snapshot());
+  EXPECT_TRUE(machine->has_per_request_grammar());
+}
+
 TEST(XGrammarMachineTest, SnapshotRebuildAcrossMachinesRoundTrips) {
   // G9 core semantics: a snapshot from machine A (built with a spec)
   // carries the grammar identity, so machine B - compiled independently
@@ -395,6 +406,103 @@ TEST(XGrammarMachineTest, ErrorDetailNamesTheRejectedState) {
   const std::string detail = machine->error_detail(state);
   EXPECT_NE(detail.find("state_fingerprint"), std::string::npos);
   EXPECT_NE(detail.find("committed_tokens"), std::string::npos);
+}
+
+TEST(XGrammarMachineTest, GrammarIdIsSpecContentHashAcrossMachines) {
+  // The machine identity is the GrammarSpec content (source + type + strict)
+  // rather than fnv1a(CompiledGrammar::SerializeJSON()): two independently
+  // compiled machines for the same spec share the id and fingerprint even
+  // though their compiled artifacts were built separately.
+  auto compiler_one = std::make_unique<XGrammarCompiler>(
+      std::vector<std::string>{"A", "B", "-", "1", "x", "", "{", "}"},
+      /*model_vocab_size=*/32,
+      std::vector<int32_t>{kStopTokenId},
+      /*cache_max_memory_bytes=*/0);
+  auto compiler_two = std::make_unique<XGrammarCompiler>(
+      std::vector<std::string>{"A", "B", "-", "1", "x", "", "{", "}"},
+      /*model_vocab_size=*/32,
+      std::vector<int32_t>{kStopTokenId},
+      /*cache_max_memory_bytes=*/0);
+  std::string error;
+  auto grammar_one = compiler_one->compile_regex("[A-Z]{2}-[0-9]{4}", error);
+  ASSERT_NE(grammar_one, nullptr) << error;
+  auto grammar_two = compiler_two->compile_regex("[A-Z]{2}-[0-9]{4}", error);
+  ASSERT_NE(grammar_two, nullptr) << error;
+
+  GrammarSpec spec;
+  spec.type = GrammarSpec::Type::REGEX;
+  spec.source = "[A-Z]{2}-[0-9]{4}";
+  auto first = wrap_xgrammar_machine(grammar_one, spec);
+  auto second = wrap_xgrammar_machine(grammar_two, spec);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(first->grammar_id(), 0u);
+  EXPECT_EQ(first->grammar_id(), second->grammar_id());
+
+  ConstraintState first_state = first->initial_state(false);
+  ConstraintState second_state = second->initial_state(false);
+  EXPECT_EQ(first->fingerprint(first_state), second->fingerprint(second_state));
+}
+
+TEST(XGrammarMachineTest, GrammarIdChangesWithSourceTypeAndStrictness) {
+  auto compiler = std::make_unique<XGrammarCompiler>(
+      std::vector<std::string>{"A", "B", "-", "1", "x", "", "{", "}"},
+      /*model_vocab_size=*/32,
+      std::vector<int32_t>{kStopTokenId},
+      /*cache_max_memory_bytes=*/0);
+  std::string error;
+  auto grammar = compiler->compile_regex("[A-Z]{2}-[0-9]{4}", error);
+  ASSERT_NE(grammar, nullptr) << error;
+
+  GrammarSpec base;
+  base.type = GrammarSpec::Type::REGEX;
+  base.source = "[A-Z]{2}-[0-9]{4}";
+  auto base_machine = wrap_xgrammar_machine(grammar, base);
+  ASSERT_NE(base_machine, nullptr);
+
+  // Every spec field participates in the hash. Deliberately reuse the same
+  // compiled grammar so only the spec (not the artifact) differs.
+  GrammarSpec different_source = base;
+  different_source.source = "[A-Z]{3}-[0-9]{4}";
+  auto source_machine = wrap_xgrammar_machine(grammar, different_source);
+  ASSERT_NE(source_machine, nullptr);
+  EXPECT_NE(source_machine->grammar_id(), base_machine->grammar_id());
+
+  GrammarSpec different_type = base;
+  different_type.type = GrammarSpec::Type::EBNF;
+  auto type_machine = wrap_xgrammar_machine(grammar, different_type);
+  ASSERT_NE(type_machine, nullptr);
+  EXPECT_NE(type_machine->grammar_id(), base_machine->grammar_id());
+
+  GrammarSpec different_strict = base;
+  different_strict.strict = true;
+  auto strict_machine = wrap_xgrammar_machine(grammar, different_strict);
+  ASSERT_NE(strict_machine, nullptr);
+  EXPECT_NE(strict_machine->grammar_id(), base_machine->grammar_id());
+}
+
+TEST(XGrammarMachineTest,
+     GrammarIdFallsBackToSerializedGrammarWhenSpecIsEmpty) {
+  // Callers that wrap a grammar without a transported spec keep the legacy
+  // fnv1a(SerializeJSON()) identity; a direct XGrammarState(grammar) computes
+  // that same fallback, so the two initial-state fingerprints match (compare
+  // the non-zero machine id separately in case the raw hash is 0).
+  auto compiler = std::make_unique<XGrammarCompiler>(
+      std::vector<std::string>{"A", "B", "-", "1", "x", "", "{", "}"},
+      /*model_vocab_size=*/32,
+      std::vector<int32_t>{kStopTokenId},
+      /*cache_max_memory_bytes=*/0);
+  std::string error;
+  auto grammar = compiler->compile_regex("[A-Z]{2}-[0-9]{4}", error);
+  ASSERT_NE(grammar, nullptr) << error;
+
+  auto machine = wrap_xgrammar_machine(grammar);  // empty spec
+  ASSERT_NE(machine, nullptr);
+  EXPECT_NE(machine->grammar_id(), 0u);
+
+  XGrammarState direct(*grammar);
+  ConstraintState machine_state = machine->initial_state(false);
+  EXPECT_EQ(machine->fingerprint(machine_state), direct.fingerprint());
 }
 
 }  // namespace

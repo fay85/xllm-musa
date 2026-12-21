@@ -637,7 +637,11 @@ void LLMEngine::fill_dp_group_metadata(ParallelInput& parallel,
 ForwardInput LLMEngine::prepare_dp_group_input(uint32_t dp_rank, Batch& batch) {
   CHECK_LT(dp_rank, dp_size_);
   ForwardInput input = batch.prepare_forward_input(
-      args_, threadpool_.get(), cp_size_, options_.speculative_algorithm());
+      args_,
+      threadpool_.get(),
+      cp_size_,
+      options_.speculative_algorithm(),
+      &options_);
   CHECK(!input.runtime_.input_host_buffer_has_layout);
   const int32_t local_tokens =
       static_cast<int32_t>(input.host_token_ids().numel());
@@ -991,7 +995,11 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
     // LINEAR leaf inside allocate_for_sequence (scheduler-side), so the builder
     // below already sees the rotated live slot -- no apply step is needed here.
     batched_inputs.emplace_back(std::move(batch[dp_rank].prepare_forward_input(
-        args_, threadpool_.get(), cp_size_, options_.speculative_algorithm())));
+        args_,
+        threadpool_.get(),
+        cp_size_,
+        options_.speculative_algorithm(),
+        &options_)));
     const BatchForwardType& current_batch_forward_type =
         batched_inputs[dp_rank].input_params.meta.batch_forward_type;
     dp_global_token_nums[dp_rank] =

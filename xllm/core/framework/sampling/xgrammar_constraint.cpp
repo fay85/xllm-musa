@@ -219,12 +219,14 @@ XGrammarState::XGrammarState(const CompiledXGrammar& grammar,
                              uint64_t grammar_id)
     : matcher_(std::make_unique<xgrammar::GrammarMatcher>(grammar)),
       vocab_size_(grammar.GetTokenizerInfo().GetVocabSize()),
-      // Content hash, not the object address: a grammar freed and recompiled
-      // at the same address must not collide, and a hash of the serialized
-      // grammar stays stable across the grammar's lifetime (and across
-      // processes once the fingerprint is persisted for PD spec transfer).
-      // The caller (machine/compiler) passes a cached id so the per-state
-      // construction on the draft hot path does not re-serialize the grammar.
+      // Fallback identity for states constructed outside a machine (tests and
+      // direct XGrammarState construction): a hash of the serialized compiled
+      // grammar, not the object address. The machine/compiler passes a cached
+      // id so the per-state construction on the draft hot path does not
+      // re-serialize the grammar; that cached id is a GrammarSpec content hash
+      // (source + type + strict), so the two values can differ numerically for
+      // a machine with a non-empty spec. Both are diagnostic identifiers used
+      // by fingerprints/logs only, not by the snapshot wire or persisted state.
       grammar_id_(grammar_id != 0 ? grammar_id
                                   : fnv1a(grammar.SerializeJSON())) {}
 

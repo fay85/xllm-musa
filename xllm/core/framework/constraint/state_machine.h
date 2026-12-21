@@ -51,8 +51,11 @@ class ConstraintStateMachine {
   virtual ConstraintState restore(const ConstraintSnapshot& snapshot) const = 0;
 
   // Cached grammar identity for backends that precompute it; 0 means "not
-  // cached". Sequence passes it to XGrammarState construction so a new
-  // sequence does not re-serialize the compiled grammar.
+  // cached". XGrammar derives it from the GrammarSpec content (falling back to
+  // the compiled grammar's serialized form when the spec is empty); Sequence
+  // passes it to XGrammarState construction so a new sequence does not
+  // re-serialize the compiled grammar. Fingerprints/logs only: the value is not
+  // part of the snapshot wire format or any persisted protocol.
   virtual uint64_t grammar_id() const { return 0; }
 
   virtual bool can_accept(const ConstraintState& state,
@@ -123,6 +126,13 @@ class ConstraintStateMachine {
   // not produce spec snapshots must keep its live constraint state on an empty
   // snapshot instead of being reset to unconstrained.
   virtual bool supports_spec_snapshot() const { return false; }
+  // Whether this backend compiles a per-request grammar (xgrammar) instead of a
+  // fixed grammar constructed at init (builtin). The batch builder uses this to
+  // trim the snapshot of a backend row that has no Worker consumer: only a
+  // per-request-grammar row can later be rebuilt from a transported spec, so
+  // only it may be replaced with a disabled placeholder while keeping row
+  // alignment. The default keeps every other backend's snapshot on the wire.
+  virtual bool has_per_request_grammar() const { return false; }
   // Fingerprint of the matcher FSM only (no token history); identical FSMs
   // share mask cache entries.
   virtual uint64_t fingerprint(const ConstraintState& state) const = 0;
