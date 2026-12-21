@@ -16,6 +16,7 @@ limitations under the License.
 #include "scheduler/scheduler_policy.h"
 
 #include <absl/time/clock.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -29,6 +30,7 @@ limitations under the License.
 #include <limits>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -52,6 +54,7 @@ limitations under the License.
 #include "framework/model/model_args.h"
 #include "runtime/forward_params.h"
 #include "scheduler/linear_prefix_admission_policy.h"
+#include "util/log_field.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -2809,6 +2812,43 @@ std::unique_ptr<AsyncResponseProcessor> make_decode_responses(
 
 }  // namespace
 
+namespace {
+class PreemptionSink final : public google::LogSink {
+ public:
+  explicit PreemptionSink(
+      std::string_view prefix = "event=pd_decode_preemption ")
+      : prefix_(prefix) {
+    google::AddLogSink(this);
+  }
+  ~PreemptionSink() override { google::RemoveLogSink(this); }
+
+  void send(google::LogSeverity,
+            const char*,
+            const char*,
+            int,
+            const google::LogMessageTime&,
+            const char* message,
+            size_t length) override {
+    const std::string_view line(message, length);
+    if (line.substr(0, prefix_.size()) == prefix_) {
+      std::lock_guard<std::mutex> guard(mutex_);
+      lines_.emplace_back(line);
+    }
+  }
+
+  std::vector<std::string> lines() const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return lines_;
+  }
+
+ private:
+  const std::string prefix_;
+  mutable std::mutex mutex_;
+  std::vector<std::string> lines_;
+};
+
+}  // namespace
+
 TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
   ContinuousScheduler::Options options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
@@ -2882,7 +2922,21 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
   };
   std::vector<std::shared_ptr<Request>> finished;
 
+  PreemptionSink sink;
   policy.schedule(state, budget, finished);
+
+  const auto entries = sink.lines();
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_NE(
+      entries.front().find(
+          " request_id=" + encode_log_field(requests[2]->request_id()) + " "),
+      std::string::npos);
+  EXPECT_NE(
+      entries.front().find(" requester_request_id=" +
+                           encode_log_field(requests[0]->request_id()) + " "),
+      std::string::npos);
+  EXPECT_NE(entries.front().find(" trigger=decode_allocate "),
+            std::string::npos);
 
   EXPECT_TRUE(decode_restore_waiting.empty());
   EXPECT_TRUE(requests[2]->pd_decode_preempted());

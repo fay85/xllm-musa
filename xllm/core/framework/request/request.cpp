@@ -1052,6 +1052,44 @@ void Request::handle_last_token() {
   }
 }
 
+namespace {
+
+void fill_frontend_timing(const RequestState& state,
+                          proto::EngineRequestTrace& trace) {
+  if (state.chat_template_wait_ms) {
+    trace.mutable_timing_summary()->set_chat_template_wait_ms(
+        *state.chat_template_wait_ms);
+  }
+  if (state.chat_template_render_ms) {
+    trace.mutable_timing_summary()->set_chat_template_render_ms(
+        *state.chat_template_render_ms);
+  }
+  if (state.tokenizer_encode_ms) {
+    trace.mutable_timing_summary()->set_tokenizer_encode_ms(
+        *state.tokenizer_encode_ms);
+  }
+}
+
+// Decode recomputes all other summary fields from local and Prefill events.
+void import_frontend_timing(const proto::EngineTimingSummary& summary,
+                            RequestState& state) {
+  auto valid_ms = [](double ms) { return std::isfinite(ms) && ms >= 0; };
+  if (summary.has_chat_template_wait_ms() &&
+      valid_ms(summary.chat_template_wait_ms())) {
+    state.chat_template_wait_ms = summary.chat_template_wait_ms();
+  }
+  if (summary.has_chat_template_render_ms() &&
+      valid_ms(summary.chat_template_render_ms())) {
+    state.chat_template_render_ms = summary.chat_template_render_ms();
+  }
+  if (summary.has_tokenizer_encode_ms() &&
+      valid_ms(summary.tokenizer_encode_ms())) {
+    state.tokenizer_encode_ms = summary.tokenizer_encode_ms();
+  }
+}
+
+}  // namespace
+
 bool Request::can_return_engine_trace() const {
   const auto& context = observation_context();
   return context.has_value() && context->trace_level() > 0 &&
@@ -1076,6 +1114,7 @@ void Request::fill_engine_trace_timing(InstanceRole role,
                                        proto::EngineRequestTrace& trace) const {
   const RequestTimingSnapshot timing = state_.timing->snapshot();
   const auto ttft = state_.timing->first_token_ready_ms();
+  fill_frontend_timing(state_, trace);
   if (role == InstanceRole::PREFILL) {
     auto* visit = trace.mutable_prefill()->mutable_timing();
     if (ttft) {
@@ -1376,6 +1415,7 @@ void Request::import_prefill_engine_trace(
             << request_id_;
     return;
   }
+  import_frontend_timing(trace->timing_summary(), state_);
   // P and D can enforce different caps. Keep the imported visit within D's
   // effective level before attaching it to a client response.
   const uint32_t level = observation_context()->trace_level();

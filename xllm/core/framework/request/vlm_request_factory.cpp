@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/observability/request_phase_timer.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "parser/detector_registry.h"
 #include "util/hash_util.h"
@@ -373,6 +374,7 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_prompt(
       [this] { rate_limiter_->decrease_one_request(); });
 
   std::vector<int32_t> prompt_tokens;
+  std::optional<double> encode_ms;
   if (sp.prompt_tokens) {
     // Tokens are authoritative only for text. Media must carry typed spans or
     // pass through the processor so its mRoPE and embedding metadata agree.
@@ -401,7 +403,11 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_prompt(
                           sp.source_xservice_addr);
       return nullptr;
     }
-    if (!processor_->process_prompt(prompt, mm_data, prompt_tokens)) {
+    if (!processor_->process_prompt(
+            prompt,
+            mm_data,
+            prompt_tokens,
+            sp.trace_frontend() ? &encode_ms : nullptr)) {
       CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                           "Failed to process prompt.",
                           sp.service_request_id,
@@ -410,14 +416,18 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_prompt(
     }
   }
   rate_limit_guard.dismiss();
-  return build_request(std::move(prompt),
-                       std::move(prompt_tokens),
-                       std::move(mm_data),
-                       EmbeddingReceiveRequest{},
-                       sp,
-                       call,
-                       std::move(callback),
-                       generation_mode);
+  auto request = build_request(std::move(prompt),
+                               std::move(prompt_tokens),
+                               std::move(mm_data),
+                               EmbeddingReceiveRequest{},
+                               sp,
+                               call,
+                               std::move(callback),
+                               generation_mode);
+  if (request) {
+    request->state().tokenizer_encode_ms = encode_ms;
+  }
+  return request;
 }
 
 std::shared_ptr<Request> VLMRequestFactory::build_request(
@@ -751,6 +761,7 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
 
   std::optional<std::string> prompt;
   std::optional<ChatTemplateGenerationMode> generation_mode;
+  std::optional<double> render_ms;
   if (use_prompt_as_is) {
     // The request hands in a final prompt that is already assembled with
     // the chat template; reuse it as-is to avoid double assembly.
@@ -775,9 +786,13 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
     }
     // Render with the generation mode so structured-output constraints can
     // pick the reasoning or plain grammar variant, mirroring the LLM path.
+    RequestPhaseTimer render(sp.trace_frontend());
     const std::optional<ChatTemplateRenderResult> render_result =
         chat_template_->apply_with_generation_mode(
             messages, sp.tools, chat_template_kwargs);
+    if (render.enabled()) {
+      render_ms = render.mark_us() / 1000.0;
+    }
     if (render_result.has_value()) {
       prompt = render_result->prompt;
       generation_mode = render_result->generation_mode;
@@ -794,12 +809,16 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
   }
 
   rate_limit_guard.dismiss();
-  return create_request_from_prompt(std::move(*prompt),
-                                    std::move(mm_data),
-                                    sp,
-                                    call,
-                                    std::move(callback),
-                                    generation_mode);
+  auto request = create_request_from_prompt(std::move(*prompt),
+                                            std::move(mm_data),
+                                            sp,
+                                            call,
+                                            std::move(callback),
+                                            generation_mode);
+  if (request && render_ms) {
+    request->state().record_template_render(*render_ms);
+  }
+  return request;
 }
 
 }  // namespace xllm

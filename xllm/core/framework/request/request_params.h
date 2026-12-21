@@ -112,6 +112,11 @@ struct RequestParams {
   // defaults when `offline` is set.
   SchedulerParam to_scheduler_param() const;
 
+  bool trace_frontend() const {
+    return observation && observation->context().return_trace() &&
+           observation->context().trace_level() > 0;
+  }
+
   // request id
   std::string request_id;
   std::string service_request_id = "";

@@ -218,8 +218,11 @@ class SchedulerPolicy {
  protected:
   // ===== Common phases (internal) =====
   // A pure PD Decode instance cannot replay an evicted request locally.
+  // The caller retains both requests. The requester may be absent.
   bool fail_preempted_pd_decode(const std::shared_ptr<Request>& request,
-                                SchedulerState& state);
+                                SchedulerState& state,
+                                Request* requester,
+                                const char* trigger);
 
   // ===== Common phases (internal) =====
   // Called after policy requeue; reset batch state and append new FCFS decode
@@ -336,7 +339,9 @@ class SchedulerPolicy {
   // Preempts `request` to the restore queue. An in-flight restore goes back
   // to the head so restores stay FIFO.
   void requeue_preempted(const std::shared_ptr<Request>& request,
-                         SchedulerState& state);
+                         SchedulerState& state,
+                         Request* requester,
+                         const char* trigger);
   void maybe_reopen_decode_admission(SchedulerState& state);
   void prune_inflight_restores();
   bool is_inflight_restore(const Request* request) const;

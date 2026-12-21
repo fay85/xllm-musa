@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -50,9 +51,11 @@ class MultimodalProcessorBase {
  public:
   virtual ~MultimodalProcessorBase();
 
+  // Report only tokenizer encoding, excluding media expansion and padding.
   virtual bool process_prompt(std::string& prompt,
                               MMData& mm_data,
-                              std::vector<int32_t>& token_ids) = 0;
+                              std::vector<int32_t>& token_ids,
+                              std::optional<double>* encode_ms = nullptr) = 0;
 
   virtual bool process_multimodal(const MMInput& inputs,
                                   MMData& data) const = 0;
@@ -81,7 +84,8 @@ class MultimodalProcessorBase {
       const TokenizerArgs& tokenizer_args = TokenizerArgs{});
 
   bool tokenize(const std::string& prompt,
-                std::vector<int32_t>& token_ids) const;
+                std::vector<int32_t>& token_ids,
+                std::optional<double>* encode_ms) const;
 
   void assign_mm_hash_keys(const MMInput& mm_input, MMData& mm_data) const;
 
@@ -166,11 +170,12 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
 
   bool process_prompt(std::string& prompt,
                       MMData& mm_data,
-                      std::vector<int32_t>& token_ids) override {
+                      std::vector<int32_t>& token_ids,
+                      std::optional<double>* encode_ms = nullptr) override {
     if (!prompt_processor_->process(prompt, mm_data)) {
       return false;
     }
-    if (!tokenize(prompt, token_ids)) {
+    if (!tokenize(prompt, token_ids, encode_ms)) {
       return false;
     }
     if (!prompt_processor_->adjust_token_layout(token_ids, mm_data)) {

@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <unordered_set>
 #include <utility>
@@ -29,7 +30,10 @@ limitations under the License.
 #include "core/framework/chat_template/tool_call_arguments.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/kv_cache/host_cache_plan.h"
+#include "core/framework/observability/request_observation_collector.h"
+#include "core/framework/observability/request_phase_timer.h"
 #include "core/framework/request/sample_slot.h"
+#include "core/util/log_field.h"
 #include "framework/request/request_state.h"
 #include "framework/request/stopping_checker.h"
 #include "framework/tokenizer/tokenizer.h"
@@ -40,6 +44,42 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+// Classify the input before transferring ownership to the encoder.
+const char* prompt_phase_name(const std::optional<std::vector<int>>& ids) {
+  return ids && !ids->empty() ? "routed_prompt" : "prompt_encode";
+}
+
+// Time adjacent, synchronous factory phases on the same request thread.
+class PrefillFactoryTimer final {
+ public:
+  PrefillFactoryTimer(const Options& options, const RequestParams& request)
+      : request_(request),
+        enabled_(options.instance_role() == InstanceRole::PREFILL &&
+                 request.observation &&
+                 request.observation->context().trace_level() >= 3),
+        started_(enabled_ ? Clock::now() : Clock::time_point{}) {}
+
+  void finish(const char* phase) {
+    if (!enabled_) {
+      return;
+    }
+    const auto now = Clock::now();
+    LOG(INFO) << "event=prefill_factory_phase request_id="
+              << encode_log_field(request_.request_id) << " phase=" << phase
+              << " elapsed_us="
+              << std::chrono::duration_cast<std::chrono::microseconds>(now -
+                                                                       started_)
+                     .count();
+    started_ = Clock::now();
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  const RequestParams& request_;
+  const bool enabled_;
+  Clock::time_point started_;
+};
+
 constexpr char kJevPromptSuffix[] = "<think>\n\n</think>\n\n";
 }  // namespace
 
@@ -71,7 +111,8 @@ std::optional<std::vector<int>> LLMRequestFactory::encode_and_validate_prompt(
     std::optional<std::vector<int>> prompt_tokens,
     int32_t max_context_len,
     const RequestParams& sp,
-    const OutputCallback& callback) {
+    const OutputCallback& callback,
+    std::optional<double>& encode_ms) {
   // A request is valid as long as it carries either text or pre-tokenized
   // prompt tokens; pure-token input (no text) is a first-class input.
   // A present-but-empty token vector counts as absent: routed requests carry
@@ -95,6 +136,7 @@ std::optional<std::vector<int>> LLMRequestFactory::encode_and_validate_prompt(
   if (has_prompt_tokens) {
     local_prompt_tokens = std::move(prompt_tokens.value());
   } else {
+    RequestPhaseTimer encode(sp.trace_frontend());
     if (!tokenizer_->encode(
             prompt, &local_prompt_tokens, sp.add_special_tokens)) {
       LOG(ERROR) << "Failed to encode prompt: " << prompt;
@@ -103,6 +145,9 @@ std::optional<std::vector<int>> LLMRequestFactory::encode_and_validate_prompt(
                           sp.service_request_id,
                           sp.source_xservice_addr);
       return std::nullopt;
+    }
+    if (encode.enabled()) {
+      encode_ms = encode.mark_us() / 1000.0;
     }
   }
   COUNTER_ADD(tokenization_latency_seconds, timer.elapsed_seconds());
@@ -350,21 +395,33 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     reasoning_enabled = resolved_reasoning.value();
   }
 
+  PrefillFactoryTimer timing(*options_, sp);
   std::shared_ptr<const CompiledXGrammar> xgrammar_constraint;
   GrammarSpec response_format_spec;
-  if (!structured_output_->build_response_format_constraint(
+  const bool format_valid =
+      structured_output_->build_response_format_constraint(
           sp,
           reasoning_enabled,
           callback,
           xgrammar_constraint,
-          response_format_spec)) {
+          response_format_spec);
+  timing.finish("constraint");
+  if (!format_valid) {
     return nullptr;
   }
 
   const int32_t max_context_len = model_args_->max_position_embeddings();
 
-  std::optional<std::vector<int>> encoded = encode_and_validate_prompt(
-      prompt, std::move(prompt_tokens), max_context_len, sp, callback);
+  std::optional<double> encode_ms;
+  const auto* prompt_phase = prompt_phase_name(prompt_tokens);
+  std::optional<std::vector<int>> encoded =
+      encode_and_validate_prompt(prompt,
+                                 std::move(prompt_tokens),
+                                 max_context_len,
+                                 sp,
+                                 callback,
+                                 encode_ms);
+  timing.finish(prompt_phase);
   if (!encoded.has_value()) {
     return nullptr;
   }
@@ -453,8 +510,10 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   const bool json_object = sampling_param.json_object;
   SchedulerParam scheduler_param = sp.to_scheduler_param();
 
+  timing.finish("sampling");
   std::optional<StoppingChecker> stopping_checker = build_stopping_checker(
       sp, effective_max_tokens, max_context_len, callback);
+  timing.finish("stop");
   if (!stopping_checker.has_value()) {
     return nullptr;
   }
@@ -513,6 +572,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
       std::move(response_format_spec));
   req_state.sample_slots = sp.sample_slots;
   req_state.timing = sp.timing;
+  req_state.tokenizer_encode_ms = encode_ms;
   req_state.prefill_attempt_seq = sp.prefill_attempt_seq;
   req_state.speculative_metrics = sp.speculative_metrics;
   if (sp.adapter_id.has_value()) {
@@ -554,14 +614,16 @@ std::shared_ptr<Request> LLMRequestFactory::create(
 
   rate_limit_guard.dismiss();
   // add one sequence, rest will be added by scheduler
-  return std::make_shared<Request>(sp.request_id,
-                                   sp.x_request_id,
-                                   sp.x_request_time,
-                                   std::move(req_state),
-                                   sp.service_request_id,
-                                   sp.source_xservice_addr,
-                                   rate_limiter_,
-                                   sp.observation);
+  auto request = std::make_shared<Request>(sp.request_id,
+                                           sp.x_request_id,
+                                           sp.x_request_time,
+                                           std::move(req_state),
+                                           sp.service_request_id,
+                                           sp.source_xservice_addr,
+                                           rate_limiter_,
+                                           sp.observation);
+  timing.finish("request_state");
+  return request;
 }
 
 std::shared_ptr<Request> LLMRequestFactory::create(
@@ -595,9 +657,13 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     return nullptr;
   }
 
+  PrefillFactoryTimer timing(*options_, sp);
+  RequestPhaseTimer render(sp.trace_frontend());
   const std::optional<ChatTemplateRenderResult> render_result =
       chat_template_->apply_with_generation_mode(
           messages, sp.tools, sp.chat_template_kwargs);
+  const auto render_us = render.mark_us();
+  timing.finish("chat_template");
   if (!render_result.has_value()) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                         "Failed to construct prompt from messages",
@@ -610,12 +676,16 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   COUNTER_ADD(chat_template_latency_seconds, timer.elapsed_seconds());
 
   rate_limit_guard.dismiss();
-  return create(std::move(render_result->prompt),
-                std::move(prompt_tokens),
-                sp,
-                call,
-                callback,
-                render_result->generation_mode);
+  auto request = create(std::move(render_result->prompt),
+                        std::move(prompt_tokens),
+                        sp,
+                        call,
+                        callback,
+                        render_result->generation_mode);
+  if (request && render.enabled()) {
+    request->state().record_template_render(render_us / 1000.0);
+  }
+  return request;
 }
 
 }  // namespace xllm

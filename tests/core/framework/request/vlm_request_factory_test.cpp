@@ -186,9 +186,13 @@ class FakeProcessor final : public MultimodalProcessorBase {
 
   bool process_prompt(std::string& /*prompt*/,
                       MMData& /*mm_data*/,
-                      std::vector<int32_t>& token_ids) override {
+                      std::vector<int32_t>& token_ids,
+                      std::optional<double>* encode_ms) override {
     if (!process_prompt_succeed_) {
       return false;
+    }
+    if (encode_ms) {
+      *encode_ms = 1.25;
     }
     token_ids = prompt_tokens_;
     return true;
@@ -889,9 +893,15 @@ TEST_F(VLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
 }
 
 TEST_F(VLMRequestFactoryTest, MessageOverloadCreatesRequestOnSuccess) {
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.set_trace_level(1);
+  context.set_return_trace(true);
+  context.mutable_correlation()->set_request_uid("vlm-frontend");
   auto factory = make_factory();
   CallbackCapture capture;
   RequestParams sp;
+  sp.observation = RequestObservationCollector::resolve(context, nullptr);
   sp.timing = std::make_shared<RequestTiming>();
   sp.request_id = "req-chat";
   sp.max_tokens = 16;
@@ -909,6 +919,11 @@ TEST_F(VLMRequestFactoryTest, MessageOverloadCreatesRequestOnSuccess) {
                                          make_capture_callback(&capture));
 
   ASSERT_NE(request, nullptr);
+  const auto trace = request->snapshot_engine_trace();
+  ASSERT_TRUE(trace);
+  EXPECT_TRUE(trace->timing_summary().has_chat_template_wait_ms());
+  EXPECT_TRUE(trace->timing_summary().has_chat_template_render_ms());
+  EXPECT_DOUBLE_EQ(trace->timing_summary().tokenizer_encode_ms(), 1.25);
   EXPECT_EQ(request->state().timing, sp.timing);
   EXPECT_EQ(request->sequences().front()->request_timing(), sp.timing);
   EXPECT_FALSE(capture.called);
@@ -1216,7 +1231,10 @@ class MediaTestProcessor final : public MultimodalProcessorBase {
  public:
   explicit MediaTestProcessor(const ModelArgs& args)
       : MultimodalProcessorBase(nullptr), real_(args, nullptr, {}) {}
-  bool process_prompt(std::string&, MMData&, std::vector<int32_t>&) override {
+  bool process_prompt(std::string&,
+                      MMData&,
+                      std::vector<int32_t>&,
+                      std::optional<double>*) override {
     ++render_calls;
     return false;
   }
@@ -1599,7 +1617,11 @@ TEST_F(TypedImageRequestTest,
     ASSERT_EQ(transfer.trans(messages, inputs), MMErrCode::SUCCESS);
     ASSERT_TRUE(processor->process_multimodal(inputs, authoritative));
     std::string rendered = text;
-    ASSERT_TRUE(processor->process_prompt(rendered, authoritative, tokens));
+    std::optional<double> encode_ms;
+    ASSERT_TRUE(
+        processor->process_prompt(rendered, authoritative, tokens, &encode_ms));
+    ASSERT_TRUE(encode_ms);
+    EXPECT_GE(*encode_ms, 0.0);
     proto::MultimodalPrompt prepared;
     prepared.set_model_revision("revision");
     prepared.set_prompt_text(text);

@@ -385,7 +385,10 @@ void UnifiedPolicy::schedule_from_unified_queue(
           auto prev = preempt_iterator;
           preempt_iterator--;
           unified.erase(prev);
-          if (!fail_preempted_pd_decode(request_to_preempt, state)) {
+          if (!fail_preempted_pd_decode(request_to_preempt,
+                                        state,
+                                        request.get(),
+                                        "unified_allocate")) {
             clear_mtp_bootstrap(request_to_preempt.get(), state);
             state.kv_cache_manager->deallocate(request_to_preempt.get());
             request_to_preempt->set_preempted(PreemptionReason::KV_CAPACITY);

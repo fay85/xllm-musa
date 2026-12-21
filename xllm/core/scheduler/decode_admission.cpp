@@ -19,6 +19,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <string>
 #include <utility>
 
 #include "core/util/log_field.h"
@@ -31,6 +32,22 @@ namespace {
 
 // Block 0 is reserved as padding and never holds a sequence.
 constexpr size_t kNumPaddingBlocks = 1;
+
+// Log per-attempt retries at L2 and above. An absent attempt differs from zero.
+void observe_decode_retry(const Request& request, const char* reason) {
+  const auto& context = request.observation_context();
+  if (!context || context->trace_level() < 2) {
+    return;
+  }
+  const auto& ids = context->correlation();
+  const auto& uid = ids.request_uid().empty() ? request.service_request_id()
+                                              : ids.request_uid();
+  LOG(INFO) << "event=pd_decode_retry reason=" << reason
+            << " request_id=" << encode_log_field(request.request_id())
+            << " request_uid=" << encode_log_field(uid) << " attempt_seq="
+            << (ids.has_attempt_seq() ? std::to_string(ids.attempt_seq())
+                                      : "unknown");
+}
 
 }  // namespace
 
@@ -97,6 +114,12 @@ DecodeAdmissionResult DecodeAdmission::admit(
   Sequence* sequence = request->sequences()[0].get();
   std::lock_guard<std::mutex> lock(mutex_);
   if (paused_) {
+    LOG_EVERY_N(INFO, 100)
+        << "event=pd_decode_admission result=retry reason=paused"
+        << " request_id=" << encode_log_field(request->request_id())
+        << " service_request_id="
+        << encode_log_field(request->service_request_id());
+    observe_decode_retry(*request, "paused");
     return DecodeAdmissionResult::RETRY_LATER;
   }
   // When the KV Cache usage reaches the threshold, prefill requests will no
@@ -110,6 +133,7 @@ DecodeAdmissionResult DecodeAdmission::admit(
         << encode_log_field(request->service_request_id())
         << " utilization=" << utilization
         << " threshold=" << options_.max_kv_cache_utilization;
+    observe_decode_retry(*request, "kv_watermark");
     return DecodeAdmissionResult::RETRY_LATER;
   }
   if (!block_manager_pool_->try_allocate(sequence)) {
@@ -120,6 +144,7 @@ DecodeAdmissionResult DecodeAdmission::admit(
         << encode_log_field(request->service_request_id())
         << " prompt_tokens=" << sequence->num_prompt_tokens()
         << " utilization_before_allocation=" << utilization;
+    observe_decode_retry(*request, "kv_allocation_failed");
     return DecodeAdmissionResult::RETRY_LATER;
   }
   if (options_.reserved_tokens_per_request <= 0) {
@@ -156,6 +181,12 @@ DecodeAdmissionResult DecodeAdmission::admit(
     if (headroom < reserved_blocks_[dp_rank] + reserve_blocks) {
       // The blocks hold no KV yet, so they must not enter the prefix cache.
       sequence->reset();
+      LOG_EVERY_N(INFO, 100)
+          << "event=pd_decode_admission result=retry reason=reserved_headroom"
+          << " request_id=" << encode_log_field(request->request_id())
+          << " service_request_id="
+          << encode_log_field(request->service_request_id());
+      observe_decode_retry(*request, "reserved_headroom");
       return DecodeAdmissionResult::RETRY_LATER;
     }
   }

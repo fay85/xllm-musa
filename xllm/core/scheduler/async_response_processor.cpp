@@ -26,6 +26,8 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "common/metrics.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/observability/request_phase_timer.h"
+#include "core/util/log_field.h"
 #include "core/util/scope_guard.h"
 #include "framework/request/finish_reason.h"
 #include "framework/request/request.h"
@@ -34,6 +36,33 @@ limitations under the License.
 #include "util/env_var.h"
 
 namespace xllm {
+
+namespace {
+
+// The response worker continues timing from the Prefill handoff.
+RequestPhaseTimer prefill_response_timer(InstanceRole role,
+                                         const Request& request) {
+  const auto& context = request.observation_context();
+  return RequestPhaseTimer(role == InstanceRole::PREFILL && context &&
+                           context->trace_level() >= 3);
+}
+
+void log_prefill_response(RequestPhaseTimer& timer,
+                          const RequestOutput& output,
+                          int64_t queue_us,
+                          int64_t output_us) {
+  if (!timer.enabled() || !output.finished_on_prefill_instance) {
+    return;
+  }
+  const auto candidate_us = timer.mark_us();
+  LOG(INFO) << "event=prefill_response_build request_id="
+            << encode_log_field(output.request_id)
+            << " response_queue_us=" << queue_us
+            << " stream_output_us=" << output_us
+            << " candidate_us=" << candidate_us;
+}
+
+}  // namespace
 
 AsyncResponseProcessor::AsyncResponseProcessor(
     const Tokenizer* tokenizer,
@@ -423,7 +452,9 @@ void AsyncResponseProcessor::batch_process_stream_requests(
       }
     }
 
+    auto response = prefill_response_timer(role_, *request);
     auto runnable = [this,
+                     response,
                      counter,
                      request,
                      indexes = std::move(indexes),
@@ -434,6 +465,7 @@ void AsyncResponseProcessor::batch_process_stream_requests(
       }
       AUTO_COUNTER(responsing_latency_seconds_stream);
       const absl::Time response_start_time = absl::Now();
+      const auto queue_us = response.mark_us();
 
       req_output->request_id = request->request_id();
       req_output->service_request_id = request->service_request_id();
@@ -461,7 +493,9 @@ void AsyncResponseProcessor::batch_process_stream_requests(
           req_output->finished_on_prefill_instance = true;
         }
       }
+      const auto output_us = response.mark_us();
       request->prepare_stream_output_candidate(req_output);
+      log_prefill_response(response, *req_output, queue_us, output_us);
       if (req_output->finished_on_prefill_instance) {
         VLOG(1) << "Prefill response generation request_id="
                 << request->request_id() << ", response_thread_id="

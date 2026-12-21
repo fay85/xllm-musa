@@ -306,6 +306,11 @@ message ServiceRouteSelection {
   ServiceRouteCandidate selected = 7;
   ServiceRouteCandidate alternative = 8;
   string router = 9;
+  // Prefix predictions for this adopted selection. Zero is a measured miss.
+  optional uint64 predicted_prefill_cached_tokens = 10
+      [json_name = "predicted_prefill_cached_tokens"];
+  optional uint64 predicted_decode_cached_tokens = 11
+      [json_name = "predicted_decode_cached_tokens"];
 }
 
 message ServiceRouteCandidate {
@@ -331,6 +336,8 @@ message ServicePdReselection {
   ServicePdRoute old_route = 4 [json_name = "old_route"];
   ServicePdRoute new_route = 5 [json_name = "new_route"];
   ExecutionMode new_execution_mode = 6 [json_name = "new_execution_mode"];
+  // First retry trigger to the actual submission of this replacement.
+  optional double replacement_wait_ms = 7 [json_name = "replacement_wait_ms"];
 }
 
 // Service monotonic clock. Offsets are relative to request ingress. Absent
@@ -356,6 +363,20 @@ message ServiceTraceTiming {
   optional double dispatch_to_first_token_ms = 9 [json_name = "dispatch_to_first_token_ms"];
   // Ingress to terminal trace preparation, before the final write.
   optional double response_ready_ms = 10 [json_name = "response_ready_ms"];
+  // Time in queue before the first pick.
+  optional double enqueue_to_first_pick_ms = 11
+      [json_name = "enqueue_to_first_pick_ms"];
+  // First queue pick to first wallet hold attempt.
+  optional double first_pick_to_first_credit_try_ms = 12
+      [json_name = "first_pick_to_first_credit_try_ms"];
+  // Remaining client budget at trace preparation. Expired budgets report zero.
+  optional double deadline_remaining_ms = 13
+      [json_name = "deadline_remaining_ms"];
+  // Native text preparation durations, not offsets from ingress. Plain
+  // Completions skip both template stages. Encoding excludes tokenizer lookup.
+  optional double chat_template_wait_ms = 14 [json_name = "chat_template_wait_ms"];
+  optional double chat_template_render_ms = 15 [json_name = "chat_template_render_ms"];
+  optional double tokenizer_encode_ms = 16 [json_name = "tokenizer_encode_ms"];
 }
 
 message ServicePdRoute {
@@ -410,6 +431,11 @@ message EngineTimingSummary {
   // existing upstream elapsed offset and local time; HTTP delivery is later.
   optional double total_ms = 4 [json_name = "total_ms"];
   optional double decode_queue_ms = 5 [json_name = "decode_queue_ms"];
+  // Ingress Engine only. Omit bypassed stages. Direct rendering has no
+  // template lock, so its wait is zero regardless of worker queue latency.
+  optional double chat_template_wait_ms = 6 [json_name = "chat_template_wait_ms"];
+  optional double chat_template_render_ms = 7 [json_name = "chat_template_render_ms"];
+  optional double tokenizer_encode_ms = 8 [json_name = "tokenizer_encode_ms"];
 }
 
 // All samples belong to one Engine visit and use its local monotonic clock.

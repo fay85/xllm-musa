@@ -234,6 +234,16 @@ class RequestState final {
   // Non-owning; the online output callback retains the Call's shared owner.
   std::optional<Call*> call_;
   std::shared_ptr<RequestTiming> timing;
+  // Written by the ingress factory or imported before Decode admission.
+  std::optional<double> chat_template_wait_ms;
+  std::optional<double> chat_template_render_ms;
+  std::optional<double> tokenizer_encode_ms;
+
+  void record_template_render(double elapsed_ms) {
+    chat_template_wait_ms = 0.0;  // Engine calls the template without a lock.
+    chat_template_render_ms = elapsed_ms;
+  }
+
   // Router attempt identity used by Prefill cancellation.
   std::optional<uint64_t> prefill_attempt_seq;
   // Remote encoder outputs this request receives, with the Service-owned

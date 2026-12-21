@@ -43,10 +43,13 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/observability/request_phase_timer.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/tokenizer/tokenizer.h"
+#include "core/util/log_field.h"
 #include "core/util/slice.h"
 #include "core/util/tensor_helper.h"
+#include "core/util/verbose_trace_logger.h"
 
 namespace xllm {
 
@@ -689,6 +692,34 @@ void Sequence::update_mtp_bootstrap_embedding(const torch::Tensor& embedding) {
   }
 }
 
+namespace {
+
+// The first callback can span multiple tokens without emitting text.
+bool trace_first_decode(size_t begin, size_t end, size_t prompt) {
+  return begin <= prompt && end > prompt &&
+         VerboseTraceLogger::get_instance().enabled();
+}
+
+void log_first_decode(RequestPhaseTimer& timer,
+                      const Sequence& sequence,
+                      std::optional<int64_t> lock_us,
+                      int64_t lookup_us,
+                      bool empty_delta) {
+  if (!timer.enabled()) {
+    return;
+  }
+  const auto decode_us = timer.mark_us();
+  XLLM_VERBOSE_TRACE() << "event=stream_first_detokenize request_id="
+                       << encode_log_field(sequence.request_id())
+                       << " sequence=" << sequence.sample_sequence_slot()
+                       << " marks_lock_us=" << lock_us.value_or(-1)
+                       << " marks_lookup_us=" << (lock_us ? lookup_us : -1)
+                       << " detokenize_us=" << decode_us
+                       << " empty_delta=" << empty_delta;
+}
+
+}  // namespace
+
 std::optional<SequenceOutput> Sequence::generate_streaming_output(
     const Tokenizer& tokenizer) {
   // Delayed callbacks can drain tokens accumulated across multiple steps.
@@ -709,8 +740,13 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
 
   const size_t token_start = stream_output_token_offset_;
   std::optional<RequestTiming::TimePoint> core_output_time;
+  RequestPhaseTimer first_decode(
+      trace_first_decode(token_start, size, num_prompt_tokens()));
+  // A negative duration in the verbose log denotes an uncollected mark.
+  std::optional<int64_t> lock_us;
   if (should_collect_core_output_times()) {
     std::lock_guard<std::mutex> lock(core_output_marks_mutex_);
+    lock_us = first_decode.mark_us();
     while (!core_output_marks_.empty() &&
            core_output_marks_.front().token_end <= token_start) {
       core_output_marks_.pop_front();
@@ -719,7 +755,9 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
       core_output_time = core_output_marks_.front().time;
     }
   }
+  const auto lookup_us = first_decode.mark_us();
   auto delta = decoder_.decode(decodable_ids, tokenizer);
+  log_first_decode(first_decode, *this, lock_us, lookup_us, delta.empty());
   const size_t token_end = size;
   if (delta.empty() && token_start == token_end) {
     return std::nullopt;

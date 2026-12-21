@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/constraint/xgrammar_machine.h"
+#include "core/framework/observability/request_observation_collector.h"
 #include "core/platform/platform.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
@@ -674,6 +675,32 @@ TEST_F(LLMRequestFactoryTest, FailsWhenPromptEncodingFails) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
+TEST_F(LLMRequestFactoryTest, PrefillPhaseTimingPreservesRoutedTokens) {
+  options_.instance_role(InstanceRole::PREFILL);
+  auto factory = make_factory();
+  CallbackCapture capture;
+  RequestParams sp;
+  sp.request_id = "prefill-phases";
+  sp.max_tokens = 16;
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.set_trace_level(3);
+  context.mutable_correlation()->set_request_uid("phase-uid");
+  sp.observation = RequestObservationCollector::resolve(context, nullptr);
+  const std::vector<int32_t> tokens{1, 2};
+  auto request = factory->create(
+      "hello", tokens, sp, std::nullopt, make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  ASSERT_TRUE(request->observation_context());
+  EXPECT_EQ(request->observation_context()->correlation().request_uid(),
+            "phase-uid");
+  EXPECT_FALSE(request->observation_context()->return_trace());
+  EXPECT_FALSE(request->snapshot_engine_trace());
+  ASSERT_FALSE(request->sequences().empty());
+  EXPECT_EQ(request->sequences().front()->num_prompt_tokens(), tokens.size());
+  EXPECT_FALSE(capture.called);
+}
+
 TEST_F(LLMRequestFactoryTest, TokenizesTextWhenRoutedTokensAreEmpty) {
   auto factory = make_factory();
   CallbackCapture capture;
@@ -887,6 +914,75 @@ TEST_F(LLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {
   EXPECT_EQ(capture.status->message(),
             "Failed to construct prompt from messages");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+RequestParams traced_params() {
+  RequestParams sp;
+  sp.request_id = "frontend-timing";
+  sp.max_tokens = 16;
+  proto::RequestObservationContext context;
+  context.set_schema_version(1);
+  context.set_trace_level(1);
+  context.set_return_trace(true);
+  context.mutable_correlation()->set_request_uid("frontend-uid");
+  sp.observation = RequestObservationCollector::resolve(context, nullptr);
+  return sp;
+}
+
+TEST_F(LLMRequestFactoryTest, ChatTraceIncludesLocalFrontendStages) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  ChatMessages messages;
+  messages.emplace_back("user", std::string("hi"));
+  auto request = factory->create(messages,
+                                 std::nullopt,
+                                 traced_params(),
+                                 std::nullopt,
+                                 make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  const auto trace = request->snapshot_engine_trace();
+  ASSERT_TRUE(trace);
+  const auto& timing = trace->timing_summary();
+  ASSERT_TRUE(timing.has_chat_template_wait_ms());
+  EXPECT_DOUBLE_EQ(timing.chat_template_wait_ms(), 0.0);
+  ASSERT_TRUE(timing.has_chat_template_render_ms());
+  EXPECT_GE(timing.chat_template_render_ms(), 0.0);
+  ASSERT_TRUE(timing.has_tokenizer_encode_ms());
+  EXPECT_GE(timing.tokenizer_encode_ms(), 0.0);
+}
+
+TEST_F(LLMRequestFactoryTest, TextTraceIncludesOnlyEncoding) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  auto request = factory->create("hello",
+                                 std::vector<int>{},
+                                 traced_params(),
+                                 std::nullopt,
+                                 make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  const auto trace = request->snapshot_engine_trace();
+  ASSERT_TRUE(trace);
+  const auto& timing = trace->timing_summary();
+  EXPECT_FALSE(timing.has_chat_template_wait_ms());
+  EXPECT_FALSE(timing.has_chat_template_render_ms());
+  EXPECT_TRUE(timing.has_tokenizer_encode_ms());
+}
+
+TEST_F(LLMRequestFactoryTest, RoutedTokensSkipFrontendTiming) {
+  auto factory = make_factory();
+  CallbackCapture capture;
+  auto request = factory->create("hello",
+                                 std::vector<int>{1, 2},
+                                 traced_params(),
+                                 std::nullopt,
+                                 make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  const auto trace = request->snapshot_engine_trace();
+  ASSERT_TRUE(trace);
+  const auto& timing = trace->timing_summary();
+  EXPECT_FALSE(timing.has_chat_template_wait_ms());
+  EXPECT_FALSE(timing.has_chat_template_render_ms());
+  EXPECT_FALSE(timing.has_tokenizer_encode_ms());
 }
 
 TEST_F(LLMRequestFactoryTest, MessageOverloadCreatesRequestOnSuccess) {

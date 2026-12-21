@@ -536,7 +536,8 @@ TEST(MultimodalProcessorTest,
     StubProcessor() : MultimodalProcessorBase(/*tokenizer=*/nullptr) {}
     bool process_prompt(std::string& /*prompt*/,
                         MMData& /*mm_data*/,
-                        std::vector<int32_t>& /*token_ids*/) override {
+                        std::vector<int32_t>& /*token_ids*/,
+                        std::optional<double>* /*encode_ms*/) override {
       return true;
     }
     VideoFrameSelector video_frame_selector() const override {

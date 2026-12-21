@@ -156,6 +156,26 @@ class UsageTokenizer final : public Tokenizer {
   }
 };
 
+// The decoder can buffer the first token across callbacks.
+TEST(SequenceCoreOutputTimeTest, EmptyFirstTextStillAdvancesTokenCursor) {
+  class EmptyTokenizer final : public Tokenizer {
+   public:
+    std::string decode(const Slice<int32_t>&, bool) const override {
+      return {};
+    }
+  } tokenizer;
+  Sequence sequence = make_decode_ready_sequence(false);
+  sequence.append_token(Token(65));
+  const RequestTiming::TimePoint first_time(std::chrono::milliseconds(30));
+  sequence.record_core_output_time(first_time);
+  const auto first = sequence.generate_streaming_output(tokenizer);
+  ASSERT_TRUE(first.has_value());
+  EXPECT_TRUE(first->text.empty());
+  EXPECT_EQ(first->token_ids.size(), 1u);
+  EXPECT_EQ(first->core_output_time, first_time);
+  EXPECT_FALSE(sequence.generate_streaming_output(tokenizer).has_value());
+}
+
 TEST(SequenceCoreOutputTimeTest, DelayedDeltaUsesEarliestBatchBoundary) {
   Sequence sequence =
       make_decode_ready_sequence(/*enable_schedule_overlap=*/false);

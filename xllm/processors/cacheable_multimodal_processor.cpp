@@ -43,8 +43,9 @@ CacheableMultimodalProcessor::CacheableMultimodalProcessor(
 bool CacheableMultimodalProcessor::process_prompt(
     std::string& prompt,
     MMData& mm_data,
-    std::vector<int32_t>& token_ids) {
-  return inner_->process_prompt(prompt, mm_data, token_ids);
+    std::vector<int32_t>& token_ids,
+    std::optional<double>* encode_ms) {
+  return inner_->process_prompt(prompt, mm_data, token_ids, encode_ms);
 }
 
 bool CacheableMultimodalProcessor::bind_prompt_tokens(

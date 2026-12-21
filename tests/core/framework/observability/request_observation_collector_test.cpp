@@ -13,15 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/observability/batch_observation.h"
 #include "core/framework/observability/request_observation_collector.h"
 
 #include <brpc/controller.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
+#include "core/framework/observability/batch_observation.h"
 #include "core/framework/request/request_timing.h"
 
 namespace xllm {
@@ -35,6 +36,62 @@ proto::RequestObservationContext make_wire_context() {
   context.mutable_correlation()->set_global_request_id("wire-global-id");
   context.set_trace_level(3);
   return context;
+}
+
+TEST(RequestObservationCollectorTest, ServiceTuningFieldsPreserveWirePresence) {
+  proto::ServiceRequestTrace trace;
+  auto* route = trace.add_routing();
+  auto* retry = trace.add_pd_reselections();
+  auto* timing = trace.mutable_timing();
+  // Reuse the consumer to catch stale fields after a second parse.
+  proto::ServiceRequestTrace decoded;
+  const auto round_trip = [&](bool present) {
+    ASSERT_TRUE(decoded.ParseFromString(trace.SerializeAsString()));
+    ASSERT_EQ(decoded.routing_size(), 1);
+    ASSERT_EQ(decoded.pd_reselections_size(), 1);
+    const auto& path = decoded.routing(0);
+    const auto& replacement = decoded.pd_reselections(0);
+    const auto& stages = decoded.timing();
+    EXPECT_EQ(path.has_predicted_prefill_cached_tokens(), present);
+    EXPECT_EQ(path.has_predicted_decode_cached_tokens(), present);
+    EXPECT_EQ(replacement.has_replacement_wait_ms(), present);
+    EXPECT_EQ(stages.has_enqueue_to_first_pick_ms(), present);
+    EXPECT_EQ(stages.has_first_pick_to_first_credit_try_ms(), present);
+    EXPECT_EQ(stages.has_deadline_remaining_ms(), present);
+    EXPECT_EQ(stages.has_chat_template_wait_ms(), present);
+    EXPECT_EQ(stages.has_chat_template_render_ms(), present);
+    EXPECT_EQ(stages.has_tokenizer_encode_ms(), present);
+    EXPECT_EQ(path.predicted_prefill_cached_tokens(),
+              route->predicted_prefill_cached_tokens());
+    EXPECT_EQ(path.predicted_decode_cached_tokens(),
+              route->predicted_decode_cached_tokens());
+    EXPECT_EQ(replacement.replacement_wait_ms(), retry->replacement_wait_ms());
+    EXPECT_EQ(stages.enqueue_to_first_pick_ms(),
+              timing->enqueue_to_first_pick_ms());
+    EXPECT_EQ(stages.first_pick_to_first_credit_try_ms(),
+              timing->first_pick_to_first_credit_try_ms());
+    EXPECT_EQ(stages.deadline_remaining_ms(), timing->deadline_remaining_ms());
+    EXPECT_EQ(stages.chat_template_wait_ms(), timing->chat_template_wait_ms());
+    EXPECT_EQ(stages.chat_template_render_ms(),
+              timing->chat_template_render_ms());
+    EXPECT_EQ(stages.tokenizer_encode_ms(), timing->tokenizer_encode_ms());
+  };
+  for (const uint64_t value : {0u, 4096u}) {
+    route->set_predicted_prefill_cached_tokens(value);
+    route->set_predicted_decode_cached_tokens(value * 2);
+    retry->set_replacement_wait_ms(value / 4.0);
+    timing->set_enqueue_to_first_pick_ms(value / 3.0);
+    timing->set_first_pick_to_first_credit_try_ms(value / 5.0);
+    timing->set_deadline_remaining_ms(value);
+    timing->set_chat_template_wait_ms(value);
+    timing->set_chat_template_render_ms(value);
+    timing->set_tokenizer_encode_ms(value);
+    round_trip(/*present=*/true);
+  }
+  route->Clear();
+  retry->Clear();
+  timing->Clear();
+  round_trip(/*present=*/false);
 }
 
 TEST(RequestObservationCollectorTest, NativeWireContextIsPassedThroughVerbatim) {

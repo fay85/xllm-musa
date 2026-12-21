@@ -90,7 +90,8 @@ class LLMRequestFactory final {
       std::optional<std::vector<int>> prompt_tokens,
       int32_t max_context_len,
       const RequestParams& sp,
-      const OutputCallback& callback);
+      const OutputCallback& callback,
+      std::optional<double>& encode_ms);
 
   RequestSamplingParam build_sampling_param(const RequestParams& sp,
                                             size_t best_of) const;

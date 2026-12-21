@@ -346,6 +346,33 @@ TEST(RequestPhaseOutputTest, CompactRequestCountTracksBatchMembership) {
   EXPECT_FALSE(steps[2].has_request_count());
 }
 
+TEST(RequestPhaseOutputTest, DecodePreservesOnlyValidIngressDurations) {
+  auto prefill = make_request(2, false, false, "", returned_trace_context());
+  prefill->state().record_template_render(1.25);
+  prefill->state().tokenizer_encode_ms = 2.5;
+  auto upstream = prefill->snapshot_engine_trace(InstanceRole::PREFILL);
+  ASSERT_TRUE(upstream);
+  upstream->mutable_timing_summary()->set_total_ms(99.0);
+
+  auto decode = make_request(2, false, false, "", returned_trace_context(1));
+  decode->import_prefill_engine_trace(&*upstream);
+  const auto trace = decode->snapshot_engine_trace(InstanceRole::DECODE);
+  ASSERT_TRUE(trace);
+  const auto& timing = trace->timing_summary();
+  EXPECT_TRUE(timing.has_chat_template_wait_ms());
+  EXPECT_DOUBLE_EQ(timing.chat_template_wait_ms(), 0.0);
+  EXPECT_DOUBLE_EQ(timing.chat_template_render_ms(), 1.25);
+  EXPECT_DOUBLE_EQ(timing.tokenizer_encode_ms(), 2.5);
+  EXPECT_FALSE(timing.has_total_ms());
+
+  upstream->mutable_timing_summary()->set_tokenizer_encode_ms(-1.0);
+  auto other = make_request(2, false, false, "", returned_trace_context());
+  other->import_prefill_engine_trace(&*upstream);
+  const auto filtered = other->snapshot_engine_trace(InstanceRole::DECODE);
+  ASSERT_TRUE(filtered);
+  EXPECT_FALSE(filtered->timing_summary().has_tokenizer_encode_ms());
+}
+
 TEST(RequestPhaseOutputTest, ClientTraceKeepsPdTimingBoundaries) {
   auto prefill = make_request(2, false, false, "", returned_trace_context());
   prefill->state().timing->mark_pd_local();

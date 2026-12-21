@@ -20,8 +20,10 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
+#include <sstream>
 #include <tuple>
 #include <vector>
 
@@ -33,6 +35,8 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/observability/batch_observation.h"
+#include "core/util/log_field.h"
 #include "framework/batch/batch_factory.h"
 #include "framework/lora/lora_config.h"
 #include "framework/lora/lora_metrics.h"
@@ -1437,9 +1441,114 @@ void SchedulerPolicy::forget_inflight_restore(const Request* request) {
       inflight_restores_.end());
 }
 
+namespace {
+
+// The Service ID links PD handoffs even without an observation context.
+void append_pd_identity(std::ostringstream& out,
+                        const char* prefix,
+                        Request& request) {
+  const auto& context = request.observation_context();
+  const auto& uid = context && !context->correlation().request_uid().empty()
+                        ? context->correlation().request_uid()
+                        : request.service_request_id();
+  out << " " << prefix << "request_uid=" << encode_log_field(uid) << " "
+      << prefix << "request_id=" << encode_log_field(request.request_id())
+      << " " << prefix << "reservation_id="
+      << encode_log_field(request.state().pd_reservation_id);
+  if (context && context->correlation().has_attempt_seq()) {
+    out << " " << prefix
+        << "attempt_seq=" << context->correlation().attempt_seq();
+  }
+}
+
+// Capture assigned ranks before deallocation. A composite failure does not
+// identify which allocation failed.
+void log_pd_decode_preemption(Request& victim,
+                              Request* requester,
+                              const SchedulerState& state,
+                              const char* trigger) {
+  std::ostringstream out;
+  out << "event=pd_decode_preemption producer_id=" << batch_log_producer_id()
+      << " trigger=" << trigger
+      << " speculative_tokens=" << state.min_speculative_tokens_required;
+  append_pd_identity(out, "", victim);
+  if (requester) {
+    append_pd_identity(out, "requester_", *requester);
+  }
+  if (!victim.sequences().empty()) {
+    const auto& sequence = victim.sequences().front();
+    out << " dp_rank=" << sequence->dp_rank()
+        << " first_sequence_generated_tokens="
+        << sequence->num_generated_tokens();
+  }
+  if (requester && !requester->sequences().empty()) {
+    const int32_t rank = requester->sequences().front()->dp_rank();
+    out << " requester_dp_rank=" << rank;
+  }
+  LOG(WARNING) << out.str();
+}
+
+// Measure queue age on the Decode clock before restoring deferred adapters.
+void observe_full_decode_round(const RequestPriorityQueue& queue,
+                               const SchedulerState& state,
+                               const ScheduleBudget& budget) {
+  constexpr auto kInterval = std::chrono::milliseconds(100);
+  static thread_local RequestTiming::TimePoint next_sample{};
+  const auto now = state.scheduled_timestamp;
+  if (now < next_sample) {
+    return;
+  }
+  const auto head = queue.top();
+  const auto& timing = head->state().timing;
+  if (!timing || !timing->needs_pd_scheduling()) {
+    return;
+  }
+  const auto age = timing->local_elapsed_since_queued_seconds(now);
+  if (!age || *age < std::chrono::duration<double>(kInterval).count()) {
+    return;
+  }
+  next_sample = now + kInterval;
+  std::ostringstream out;
+  out << "event=pd_decode_sequence_budget_exhausted producer_id="
+      << batch_log_producer_id() << " queue_ms=" << *age * 1000
+      << " queue_depth=" << queue.size()
+      << " running_sequences=" << state.running_sequences.size()
+      << " max_sequences=" << state.options.max_seqs_per_batch()
+      << " remaining_sequences=" << budget.remaining_seq_budget
+      << " remaining_tokens=" << budget.remaining_token_budget
+      << " candidate_lacked_blocks=" << budget.candidate_lacked_blocks
+      << " preempted_requests=" << budget.num_preempted_requests;
+  append_pd_identity(out, "", *head);
+  LOG(INFO) << out.str();
+}
+
+// Budget exhaustion alone does not imply a KV allocation failure.
+void log_decode_budget(const SchedulerState& state,
+                       const ScheduleBudget& budget,
+                       const RequestPriorityQueue& queue) {
+  if (!budget_exhausted(budget) || queue.empty() ||
+      !state.options.enable_disagg_pd() ||
+      state.options.instance_role() != InstanceRole::DECODE) {
+    return;
+  }
+  if (budget.remaining_seq_budget == 0) {
+    observe_full_decode_round(queue, state, budget);
+  }
+  VLOG(1) << "event=pd_decode_budget_exhausted producer_id="
+          << batch_log_producer_id()
+          << " remaining_sequences=" << budget.remaining_seq_budget
+          << " remaining_tokens=" << budget.remaining_token_budget
+          << " latency_budget=" << budget.latency_budget
+          << " estimated_latency=" << budget.estimate_latency;
+}
+
+}  // namespace
+
 bool SchedulerPolicy::fail_preempted_pd_decode(
     const std::shared_ptr<Request>& request,
-    SchedulerState& state) {
+    SchedulerState& state,
+    Request* requester,
+    const char* trigger) {
   if (!state.options.enable_disagg_pd() ||
       state.options.instance_role() != InstanceRole::DECODE) {
     return false;
@@ -1449,6 +1558,7 @@ bool SchedulerPolicy::fail_preempted_pd_decode(
   if (!request->mark_pd_decode_preempted()) {
     return true;
   }
+  log_pd_decode_preemption(*request, requester, state, trigger);
   forget_inflight_restore(request.get());
   remove_dp_request(request, state);
   clear_mtp_bootstrap(request.get(), state);
@@ -1459,8 +1569,10 @@ bool SchedulerPolicy::fail_preempted_pd_decode(
 }
 
 void SchedulerPolicy::requeue_preempted(const std::shared_ptr<Request>& request,
-                                        SchedulerState& state) {
-  if (fail_preempted_pd_decode(request, state)) {
+                                        SchedulerState& state,
+                                        Request* requester,
+                                        const char* trigger) {
+  if (fail_preempted_pd_decode(request, state, requester, trigger)) {
     return;
   }
   const bool inflight = is_inflight_restore(request.get());
@@ -1698,6 +1810,7 @@ void SchedulerPolicy::schedule_decode_from_queue(
 
     bool has_enough_budget = true;
     bool has_enough_blocks = true;
+    const char* allocation_trigger = "beam_headroom";
     bool terminal = false;
     size_t allocated_tokens = 0;
     size_t allocated_seqs = 0;
@@ -1782,7 +1895,8 @@ void SchedulerPolicy::schedule_decode_from_queue(
                      << "request_id=" << request->request_id()
                      << ", beam=" << request->check_beam_search();
           queue->pop_top();
-          if (fail_preempted_pd_decode(request, state)) {
+          if (fail_preempted_pd_decode(
+                  request, state, /*requester=*/nullptr, "beam_allocate")) {
             ++budget.num_preempted_requests;
             continue;
           }
@@ -1870,6 +1984,8 @@ void SchedulerPolicy::schedule_decode_from_queue(
           break;
         }
         if (allocation == PrefillAllocation::NO_BLOCKS) {
+          allocation_trigger =
+              is_prefill ? "prefill_allocate" : "decode_allocate";
           if (started_empty && sequence->has_any_blocks()) {
             sequence->reset();
           }
@@ -1962,7 +2078,8 @@ void SchedulerPolicy::schedule_decode_from_queue(
       std::shared_ptr<Request> request_to_preempt = state.chunk_queue.back();
       ++budget.num_preempted_requests;
       state.chunk_queue.pop_back();
-      requeue_preempted(request_to_preempt, state);
+      requeue_preempted(
+          request_to_preempt, state, request.get(), allocation_trigger);
       if (state.pending_async_block_release()) {
         return;
       }
@@ -1973,7 +2090,8 @@ void SchedulerPolicy::schedule_decode_from_queue(
       if (request_to_preempt.get() != request.get()) {
         ++budget.num_preempted_requests;
         queue->pop_back();
-        requeue_preempted(request_to_preempt, state);
+        requeue_preempted(
+            request_to_preempt, state, request.get(), allocation_trigger);
         if (state.pending_async_block_release()) {
           return;
         }
@@ -2002,6 +2120,8 @@ void SchedulerPolicy::schedule_decode_from_queue(
                                    /*budget_exhausted=*/false);
     break;
   }
+
+  log_decode_budget(state, budget, *queue);
 
   // gate.size() is the number of distinct adapters admitted in this batch.
   if (gate.enabled) {
@@ -2175,7 +2295,7 @@ void SchedulerPolicy::handle_unschedulable_head(
       // Blocks held elsewhere (e.g. PD reservations) will be released, so a
       // blocked restore waits at the head of the restore queue. It fails
       // there only if its rank turns idle and it still cannot fit.
-      requeue_preempted(request, state);
+      requeue_preempted(request, state, /*requester=*/nullptr, "restore_head");
       return;
     }
     forget_inflight_restore(request.get());

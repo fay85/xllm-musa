@@ -22,6 +22,7 @@ limitations under the License.
 #include "core/framework/config/dit_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/framework/observability/request_phase_timer.h"
 #include "core/framework/tokenizer/tokenizer.h"
 #include "models/model_registry.h"
 #include "processors/cacheable_multimodal_processor.h"
@@ -107,13 +108,18 @@ Status MultimodalProcessorBase::process_mm_input(
 }
 
 bool MultimodalProcessorBase::tokenize(const std::string& prompt,
-                                       std::vector<int32_t>& token_ids) const {
+                                       std::vector<int32_t>& token_ids,
+                                       std::optional<double>* encode_ms) const {
   Timer timer;
+  RequestPhaseTimer encode(encode_ms != nullptr);
   if (!tokenizer_->encode(prompt, &token_ids)) {
     LOG(ERROR) << "Failed to encode prompt: " + prompt;
     return false;
   }
 
+  if (encode_ms) {
+    *encode_ms = encode.mark_us() / 1000.0;
+  }
   pad_to_max_length(token_ids);
   COUNTER_ADD(tokenization_latency_seconds, timer.elapsed_seconds());
   return true;

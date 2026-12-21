@@ -6,6 +6,7 @@ cc_library(
   HDRS
     batch_observation.h
     request_observation_collector.h
+    request_phase_timer.h
   SRCS
     batch_observation.cpp
     request_observation_collector.cpp

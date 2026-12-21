@@ -31,10 +31,13 @@ limitations under the License.
 #include "core/distributed_runtime/speculative_engine.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/observability/request_observation_collector.h"
+#include "core/framework/observability/request_phase_timer.h"
 #include "core/framework/request/request.h"
 #include "core/platform/device_name_utils.h"
 #include "core/runtime/xservice_client.h"
 #include "core/scheduler/scheduler_factory.h"
+#include "core/util/log_field.h"
 #include "core/util/net.h"
 #include "core/util/scope_guard.h"
 #include "core/util/timer.h"
@@ -400,6 +403,13 @@ void LLMMaster::handle_request(std::string prompt,
   });
 }
 
+// Both scheduler paths use the same Prefill ingress boundary.
+static RequestPhaseTimer chat_ingress_timer(bool prefill,
+                                            const RequestParams& params) {
+  return RequestPhaseTimer(prefill && params.observation &&
+                           params.observation->context().trace_level() >= 3);
+}
+
 void LLMMaster::handle_request(std::vector<Message> messages,
                                std::optional<std::vector<int>> prompt_tokens,
                                RequestParams sp,
@@ -409,14 +419,18 @@ void LLMMaster::handle_request(std::vector<Message> messages,
     sp.timing = (*call)->request_timing();
   }
   sp.timing = RequestTiming::start_ingress(std::move(sp.timing));
+  auto ingress =
+      chat_ingress_timer(options_.instance_role() == InstanceRole::PREFILL, sp);
   scheduler_->incr_pending_requests(1);
   // add into the queue
   threadpool_->schedule([this,
+                         ingress,
                          messages = std::move(messages),
                          prompt_token = std::move(prompt_tokens),
                          sp = std::move(sp),
                          callback = std::move(callback),
                          call]() mutable {
+    const auto queue_us = ingress.mark_us();
     AUTO_COUNTER(request_handling_latency_seconds_chat);
     // Cover validation/factory failures and unwinding before scheduler
     // ownership transfers; only successful admission dismisses this guard.
@@ -443,9 +457,19 @@ void LLMMaster::handle_request(std::vector<Message> messages,
       return;
     }
 
+    const auto prepare_us = ingress.mark_us();
     const bool admitted = hierarchy_cache_coordinator_ != nullptr
                               ? hierarchy_cache_coordinator_->submit(request)
                               : scheduler_->add_request(request);
+    if (ingress.enabled()) {
+      // After submission, read the ID from the original parameters.
+      const auto enqueue_us = ingress.mark_us();
+      LOG(INFO) << "event=prefill_chat_ingress request_id="
+                << encode_log_field(sp.request_id)
+                << " master_queue_us=" << queue_us
+                << " prepare_request_us=" << prepare_us
+                << " enqueue_us=" << enqueue_us << " admitted=" << admitted;
+    }
     if (!admitted) {
       // Set the terminal outcome before the callback. The scope guard repeats
       // this idempotent update on exit intentionally.
