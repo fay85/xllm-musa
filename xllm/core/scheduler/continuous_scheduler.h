@@ -502,9 +502,8 @@ class ContinuousScheduler : public Scheduler {
   void step_async_prefill_dp(const absl::Duration& timeout);
   bool harvest_completed_dp_groups();
   void fail_requests_on_disabled_ranks();
-  // Fair per-DP-group token cap (max_tokens_per_batch / dp_size, floored at one
-  // chunk when chunked, degenerating to the full budget when not chunked),
-  // clamped to [1, token_budget]. Shared by the idle-only and busy-round paths.
+  // Clamp the fixed DP share (full batch for unchunked prefill) to this
+  // round's token budget on both synchronous and asynchronous paths.
   int64_t fair_dp_group_token_cap(int64_t token_budget) const;
 
   void drain_decode_restore_waiting(

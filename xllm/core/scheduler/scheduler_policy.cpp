@@ -723,7 +723,7 @@ std::vector<std::shared_ptr<Request>> SchedulerPolicy::collect_finished(
     }
     size_t num_polled_waiters = 0;
     // Decode polls sockets even without an RPC signal. Prefill can cheaply
-    // check dequeues before rebuilding; HeapQueue has no iterator.
+    // check deque contents before rebuilding; HeapQueue has no iterator.
     if (poll_connections || queue.supports_sort()) {
       bool has_terminal_waiter = false;
       for (const auto& request : queue) {
@@ -1037,21 +1037,23 @@ void SchedulerPolicy::schedule_prefill_from_queue(
         prefill_sequence->set_dp_rank(state.kv_cache_manager->select_dp_rank());
       }
 
-      size_t num_tokens = compute_prefill_tokens(
-          prefill_sequence.get(),
-          budget.remaining_token_budget - allocated_tokens,
-          state);
+      size_t remaining = budget.remaining_token_budget - allocated_tokens;
+      size_t group_remaining = std::numeric_limits<size_t>::max();
       if (!budget.dp_group_token_caps.empty()) {
         const int32_t dp_rank = prefill_sequence->dp_rank();
         CHECK(dp_rank >= 0 &&
               dp_rank < static_cast<int32_t>(budget.dp_group_token_caps.size()))
             << "seq dp_rank=" << dp_rank << " out of range [0,"
             << budget.dp_group_token_caps.size() << ")";
-        const size_t group_remaining = budget.dp_group_token_caps[dp_rank] -
-                                       budget.dp_group_token_used[dp_rank];
-        if (!state.busy_dp_ranks.empty() &&
-            !batch_mode_.enable_chunked_prefill &&
-            num_tokens > group_remaining) {
+        group_remaining = budget.dp_group_token_caps[dp_rank] -
+                          budget.dp_group_token_used[dp_rank];
+        // Apply the rank limit before CP and checkpoint alignment.
+        remaining = std::min(remaining, group_remaining);
+      }
+      size_t num_tokens =
+          compute_prefill_tokens(prefill_sequence.get(), remaining, state);
+      if (!batch_mode_.enable_chunked_prefill && num_tokens > group_remaining) {
+        if (!state.busy_dp_ranks.empty()) {
           can_schedule = false;
           if (prefill_sequences.empty()) {
             // Nothing allocated for this request yet: skip only this request

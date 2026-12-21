@@ -44,6 +44,7 @@ cc_test(
     ContinuousSchedulerTest.AsyncDpPlacesFullPromptInGroupWithEnoughBudget
     ContinuousSchedulerTest.AsyncDpRetiredRankFailsOverBudgetHeadRequest
     ContinuousSchedulerTest.AsyncDpFailsStaticOverBudgetHeadWithInflightGroups
+    ContinuousSchedulerTest.FullBatchChunkLeavesRoomForPeerDpRank
     ContinuousSchedulerTest.AsyncDpFairTokenBudgetCapsIdleGroupOnBusyRound
     ContinuousSchedulerTest.AsyncDpResamplesMemoryMetricsAtIdleHarvest
     ContinuousSchedulerTest.AsyncDpRecordsStepObservations

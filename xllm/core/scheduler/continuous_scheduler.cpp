@@ -850,21 +850,10 @@ int64_t ContinuousScheduler::fair_dp_group_token_cap(
   // which may exceed it) so it matches the KV cache estimation burst.
   const int64_t dp_size = std::max<int64_t>(options_.dp_size(), 1);
   const int64_t max_batch_tokens = options_.max_tokens_per_batch();
-  int64_t per_group_cap = (max_batch_tokens + dp_size - 1) / dp_size;
-  if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
-    // Floor the share at one prefill chunk so a single long sequence still
-    // advances at full chunk speed even when the budget is below
-    // dp_size * chunk.
-    per_group_cap =
-        std::max(per_group_cap,
-                 std::min<int64_t>(options_.max_tokens_per_chunk_for_prefill(),
-                                   max_batch_tokens));
-  } else {
-    // Non-chunked prefill computes a whole sequence in one round; a share
-    // below the sequence length could never accumulate, so fall back to the
-    // full budget (fair sharing requires chunked prefill).
-    per_group_cap = max_batch_tokens;
-  }
+  // A chunk may span several rounds. Only unchunked prompts must fit whole.
+  const int64_t per_group_cap = batch_mode_.enable_chunked_prefill
+                                    ? util::ceil_div(max_batch_tokens, dp_size)
+                                    : max_batch_tokens;
   return std::min<int64_t>(std::max<int64_t>(1, per_group_cap),
                            std::max<int64_t>(token_budget, 1));
 }

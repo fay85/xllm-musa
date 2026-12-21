@@ -423,11 +423,8 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
   bool shrunk_to_per_group_share = false;
   if (options.enable_dp_fair_token_budget && options.dp_size > 1 &&
       options.instance_role == InstanceRole::PREFILL) {
-    // The scheduler caps each DP group at max_tokens_per_batch / dp_size
-    // tokens per scheduling round, floored at one prefill chunk, so the
-    // prefill burst landing on any single rank is bounded by the same
-    // expression. Keep this identical to the scheduler-side cap or the ring
-    // under-reserves.
+    // Keep the existing one-chunk reserve for profiling paths that can
+    // submit a prompt directly, outside the scheduler's fair group cap.
     int64_t per_group_cap =
         (burst_budget + options.dp_size - 1) / options.dp_size;
     if (options.enable_chunked_prefill) {

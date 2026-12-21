@@ -815,7 +815,7 @@ TEST(ContinuousSchedulerTest, AsyncDpReusesFastGroupAndDefersCancellation) {
 #endif
   LatchedDpEngine engine;
   ContinuousScheduler::Options options =
-      create_scheduler_options(/*max_tokens_per_batch=*/4,
+      create_scheduler_options(/*max_tokens_per_batch=*/8,
                                /*max_seqs_per_batch=*/2,
                                /*num_speculative_tokens=*/0,
                                /*max_tokens_per_chunk_for_prefill=*/4,
@@ -888,7 +888,7 @@ TEST(ContinuousSchedulerTest,
 #endif
   LatchedDpEngine engine;
   ContinuousScheduler::Options options =
-      create_scheduler_options(/*max_tokens_per_batch=*/4,
+      create_scheduler_options(/*max_tokens_per_batch=*/8,
                                /*max_seqs_per_batch=*/2,
                                /*num_speculative_tokens=*/0,
                                /*max_tokens_per_chunk_for_prefill=*/4,
@@ -1133,6 +1133,45 @@ TEST(ContinuousSchedulerTest,
   scheduler.drain_dp_groups();
   scheduler.wait_for_responses();
 }
+
+TEST(ContinuousSchedulerTest, FullBatchChunkLeavesRoomForPeerDpRank) {
+  ScopedConfigValue<bool> chunked(
+      SchedulerConfig::get_instance().enable_chunked_prefill(), true);
+  ScopedConfigValue<bool> fair(
+      SchedulerConfig::get_instance().enable_dp_fair_token_budget(), true);
+  FakeEngine engine(/*num_blocks=*/32,
+                    /*block_size=*/4,
+                    /*enable_prefix_cache=*/false,
+                    /*enable_linear_attention=*/false,
+                    InstanceRole::PREFILL,
+                    /*linear_state_num_slots=*/std::nullopt,
+                    /*dp_size=*/2);
+  auto options =
+      create_scheduler_options(/*max_tokens_per_batch=*/8,
+                               /*max_seqs_per_batch=*/8,
+                               /*num_speculative_tokens=*/0,
+                               /*max_tokens_per_chunk_for_prefill=*/8,
+                               /*dp_size=*/2);
+  options.enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .enable_chunked_prefill(true)
+      .enable_schedule_overlap(false);
+  TestContinuousScheduler scheduler(&engine, options);
+  auto first = generate_request_with_prompt_tokens(
+      {1, 2, 3, 4, 5, 6, 7, 8}, /*max_tokens=*/1, /*max_context_len=*/32);
+  auto peer = generate_request_with_prompt_tokens(
+      {9, 10}, /*max_tokens=*/1, /*max_context_len=*/32);
+  first->sequences()[0]->pin_dp_rank(0);
+  peer->sequences()[0]->pin_dp_rank(1);
+  ASSERT_TRUE(scheduler.add_request(first));
+  ASSERT_TRUE(scheduler.add_request(peer));
+
+  const auto batches = scheduler.prepare();
+  ASSERT_EQ(batches.size(), 2u);
+  EXPECT_EQ(batches[0].get_allowed_max_tokens(), (std::vector<uint32_t>{4}));
+  EXPECT_EQ(batches[1].get_allowed_max_tokens(), (std::vector<uint32_t>{2}));
+}
+
 TEST(ContinuousSchedulerTest, AsyncDpFairTokenBudgetCapsIdleGroupOnBusyRound) {
 #if defined(USE_MUSA)
   Device device(/*device_index=*/0);
