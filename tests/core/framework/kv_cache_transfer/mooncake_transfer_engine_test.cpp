@@ -44,6 +44,7 @@ limitations under the License.
 #include <unordered_set>
 #include <vector>
 
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
@@ -735,6 +736,57 @@ TEST(MooncakeTransferEngineTest, LinksAllPcpSourcesWithOneActiveOwner) {
   }
   ASSERT_EQ(transfer.local_peer_calls.size(), 16U);
   EXPECT_EQ(transfer.local_peer_calls[8].mode, CachePeerMode::ABSENT);
+}
+
+TEST(MooncakeTransferEngineTest, PushReplicatedTpSpreadUsesSingleOwner) {
+  DisaggPDConfig& config = DisaggPDConfig::get_instance();
+  const std::string previous_mode = config.kv_cache_transfer_mode();
+  ScopeGuard restore_mode([&config, previous_mode] {
+    config.kv_cache_transfer_mode(previous_mode);
+  });
+  config.kv_cache_transfer_mode("PUSH");
+
+  MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
+  WorkerCacheLayoutManifest destination = make_pcp_manifest(
+      /*tp_rank=*/1,
+      /*tp_size=*/2,
+      /*cp_rank=*/0,
+      /*cp_size=*/1,
+      "push-spread-destination",
+      /*cluster_id=*/2);
+  destination.coordinates.dp_rank = 1;
+  destination.coordinates.dp_size = 2;
+  ASSERT_TRUE(core.set_local_cache_layout(destination).ok());
+
+  RecordingMooncakeTransferEngine transfer(/*listen_port=*/0,
+                                           torch::Device(torch::kCPU, 0));
+  std::vector<uint64_t> cluster_ids;
+  std::vector<std::string> remote_addrs;
+  for (int32_t tp_rank = 0; tp_rank < 4; ++tp_rank) {
+    const std::string addr = "push-spread-source_" + std::to_string(tp_rank);
+    const uint64_t cluster_id = static_cast<uint64_t>(10 + tp_rank);
+    WorkerCacheLayoutManifest source = make_pcp_manifest(
+        tp_rank, /*tp_size=*/4, /*cp_rank=*/0, /*cp_size=*/1, addr, cluster_id);
+    source.tensors[0].mooncake_buffer_id = 0;
+    transfer.remote_layouts.emplace(addr, std::move(source));
+    cluster_ids.emplace_back(cluster_id);
+    remote_addrs.emplace_back(addr);
+  }
+
+  ASSERT_TRUE(transfer.link_sessions(cluster_ids, remote_addrs));
+  ASSERT_EQ(transfer.peer_calls.size(), 4U);
+  ASSERT_EQ(transfer.local_peer_calls.size(), 4U);
+  for (size_t index = 0; index < 4; ++index) {
+    const CachePeerMode expected =
+        index == 3 ? CachePeerMode::ACTIVE : CachePeerMode::PLAN_ONLY;
+    EXPECT_EQ(transfer.peer_calls[index].mode, expected);
+    EXPECT_EQ(transfer.local_peer_calls[index].mode, expected);
+  }
+
+  for (size_t index = 0; index < remote_addrs.size(); ++index) {
+    EXPECT_TRUE(
+        transfer.close_session(cluster_ids[index], remote_addrs[index]));
+  }
 }
 
 TEST(MooncakeTransferEngineTest, LinkFailureRollsBackEveryPcpSource) {

@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <nlohmann/json.hpp>
+#include <string_view>
 
 #include "core/framework/chat_template/tool_call_arguments.h"
 
@@ -79,6 +80,70 @@ Status normalize_tool_choice(nlohmann::json* json, bool* modified) {
 
 }  // namespace
 
+namespace {
+size_t skip_ascii_whitespace(std::string_view s, size_t pos) {
+  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' ||
+                            s[pos] == '\n')) {
+    ++pos;
+  }
+  return pos;
+}
+
+bool vlm_json_needs_preprocess(std::string_view s) {
+  constexpr std::string_view kAsciiWhitespace = " \t\r\n";
+  const size_t first = s.find_first_not_of(kAsciiWhitespace);
+  if (first == std::string_view::npos) {
+    return true;
+  }
+  s.remove_prefix(first);
+  const size_t last = s.find_last_not_of(kAsciiWhitespace);
+  s.remove_suffix(s.size() - last - 1);
+  if (s.front() != '{' || s.back() != '}') {
+    return true;
+  }
+
+  if (s.find("\"tool_calls\"") != std::string_view::npos ||
+      s.find("\"tool_choice\"") != std::string_view::npos ||
+      s.find("<img>") != std::string_view::npos ||
+      s.find("\\u") != std::string_view::npos) {
+    return true;
+  }
+
+  constexpr std::string_view kMessagesKey = "\"messages\"";
+  size_t pos = 0;
+  while ((pos = s.find(kMessagesKey, pos)) != std::string_view::npos) {
+    pos += kMessagesKey.size();
+    size_t value_pos = skip_ascii_whitespace(s, pos);
+    if (value_pos >= s.size() || s[value_pos] != ':') {
+      continue;
+    }
+    value_pos = skip_ascii_whitespace(s, value_pos + 1);
+    if (value_pos >= s.size() || s[value_pos] != '[') {
+      return true;
+    }
+    value_pos = skip_ascii_whitespace(s, value_pos + 1);
+    if (value_pos >= s.size() || (s[value_pos] != ']' && s[value_pos] != '{')) {
+      return true;
+    }
+  }
+
+  constexpr std::string_view kContentKey = "\"content\"";
+  pos = 0;
+  while ((pos = s.find(kContentKey, pos)) != std::string_view::npos) {
+    pos += kContentKey.size();
+    size_t value_pos = skip_ascii_whitespace(s, pos);
+    if (value_pos >= s.size() || s[value_pos] != ':') {
+      continue;
+    }
+    value_pos = skip_ascii_whitespace(s, value_pos + 1);
+    if (value_pos >= s.size() || s[value_pos] != '[') {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
 const ChatJsonParser& ChatJsonParser::get(ServingMode mode) {
   if (mode == ServingMode::VLM) {
     static const VlmChatJsonParser k_vlm_parser;
@@ -95,6 +160,9 @@ const ChatJsonParser& ChatJsonParser::anthropic() {
 
 std::pair<Status, std::string> VlmChatJsonParser::preprocess(
     std::string json_str) const {
+  if (!vlm_json_needs_preprocess(json_str)) {
+    return {Status(), std::move(json_str)};
+  }
   try {
     auto json = nlohmann::json::parse(json_str);
     bool modified = false;

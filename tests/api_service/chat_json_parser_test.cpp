@@ -491,6 +491,52 @@ TEST_F(PreprocessChatJsonTest, InvalidMessageObjectNamesMessages) {
   expect_parameter_error(R"({"messages":[42]})", vlm_parser, "messages");
 }
 
+TEST_F(PreprocessChatJsonTest, VlmArrayContentFastPathPreservesWireJson) {
+  const std::string input =
+      R"({"model" : "test-vlm", "messages" : [ {"role" : "user", "content" : [ {"type" : "text", "text" : "hello"} ] } ] })";
+  VlmChatJsonParser parser;
+  auto [status, result] = parser.preprocess(input);
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(result, input);
+
+  proto::MMChatRequest request;
+  const auto parse_status =
+      google::protobuf::util::JsonStringToMessage(result, &request);
+  ASSERT_TRUE(parse_status.ok()) << parse_status.ToString();
+  ASSERT_EQ(request.messages_size(), 1);
+}
+
+TEST_F(PreprocessChatJsonTest, VlmFallbackNormalizesAndRejectsInvalidInput) {
+  VlmChatJsonParser parser;
+  const std::string input = R"({
+    "messages": [{"role": "user", "content": "Hello"}],
+    "tool_choice": {
+      "type": "function",
+      "function": {"name": "submit", "description": "ignored"}
+    }
+  })";
+  auto [status, result] = parser.preprocess(input);
+  ASSERT_TRUE(status.ok()) << status.message();
+
+  const nlohmann::json processed = nlohmann::json::parse(result);
+  ASSERT_TRUE(processed["messages"][0]["content"].is_array());
+  ASSERT_EQ(processed["messages"][0]["content"].size(), 1);
+  EXPECT_EQ(processed["messages"][0]["content"][0]["type"], "text");
+  EXPECT_EQ(processed["messages"][0]["content"][0]["text"], "Hello");
+  const nlohmann::json expected_tool_choice = {
+      {"type", "function"}, {"function", {{"name", "submit"}}}};
+  ASSERT_TRUE(processed["tool_choice"].is_string());
+  EXPECT_EQ(nlohmann::json::parse(processed["tool_choice"].get<std::string>()),
+            expected_tool_choice);
+
+  auto [malformed_status, malformed_result] =
+      parser.preprocess("not valid json");
+  EXPECT_EQ(malformed_status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_TRUE(malformed_result.empty());
+
+  expect_parameter_error(R"({"messages": [123]})", parser, "messages");
+}
+
 TEST_F(PreprocessChatJsonTest, UnknownContentTypeErrorsOnTextOnly) {
   // Unknown content types should error on text-only with helpful message
   std::string input = R"({

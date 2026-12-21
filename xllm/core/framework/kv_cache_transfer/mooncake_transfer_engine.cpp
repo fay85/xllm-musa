@@ -19,10 +19,10 @@ limitations under the License.
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "common/metrics.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
+#include "util/env_var.h"
 #include "util/net.h"
 
 namespace xllm {
@@ -38,15 +39,18 @@ namespace {
 
 bool refresh_remote_segment(TransferEngine& engine,
                             const std::string& remote_addr) {
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA)
   // closeSegment() leaves cached metadata behind, and a restarted peer can
-  // reuse its data address with a different ADXL endpoint.
+  // reuse its data address with a different transport endpoint/rkey.
   const auto metadata = engine.getMetadata();
   if (!metadata ||
       !metadata->getSegmentDescByName(remote_addr, /*force_update=*/true)) {
     LOG(ERROR) << "Failed to refresh Mooncake PD segment for " << remote_addr;
     return false;
   }
+#else
+  (void)engine;
+  (void)remote_addr;
 #endif
   return true;
 }
@@ -383,8 +387,9 @@ bool MooncakeTransferEngineCore::initialize(uint16_t listen_port,
   listen_port_ = listen_port;
   host_ip_ = net::get_local_ip_addr();
 
-  const char* tcp_protocol = std::getenv("MC_TCP_PROTO");
-  if (tcp_protocol != nullptr && std::string(tcp_protocol) == "1") {
+  const std::optional<std::string> tcp_protocol =
+      util::get_optional_string_env("MC_TCP_PROTO");
+  if (tcp_protocol.has_value() && *tcp_protocol == "1") {
     LOG(ERROR) << "MC_TCP_PROTO=1 does not provide the remote visibility "
                   "semantics required by KV cache transfer.";
     return false;
@@ -486,13 +491,13 @@ bool MooncakeTransferEngineCore::acquire_session_locked(
     LOG(ERROR) << "Mooncake engine is not initialized.";
     return false;
   }
-  if (!refresh_remote_segment(*engine_, remote_addr)) {
-    return false;
-  }
   auto it = handles_.find(remote_addr);
   if (it != handles_.end()) {
     ++it->second.ref_count;
     return true;
+  }
+  if (!refresh_remote_segment(*engine_, remote_addr)) {
+    return false;
   }
   const Transport::SegmentHandle handle = engine_->openSegment(remote_addr);
   if (handle == static_cast<Transport::SegmentHandle>(-1)) {
@@ -1115,8 +1120,85 @@ bool MooncakeTransferEngine::link_sessions(
     return false;
   }
 
-  const std::unordered_set<size_t> selected_set(selected_indices.begin(),
-                                                selected_indices.end());
+  std::unordered_set<size_t> selected_set(selected_indices.begin(),
+                                          selected_indices.end());
+  if (selected_set.size() == 1) {
+    // Spread purely-replicated KV across source TP ranks so all NICs transfer
+    // in parallel. Replace the selected source to keep one active writer per
+    // destination rank.
+    const ParallelCoordinates& local_coords = local_manifest->coordinates;
+    const size_t cur_idx = *selected_set.begin();
+    const ParallelCoordinates& cur_coords =
+        remote_manifests[cur_idx].coordinates;
+    if (local_coords.dp_rank >= 0 && local_coords.tp_size > 0 &&
+        local_coords.tp_rank >= 0 && cur_coords.tp_size > 1) {
+      const int64_t dst_worker_rank =
+          static_cast<int64_t>(local_coords.dp_rank) * local_coords.tp_size +
+          local_coords.tp_rank;
+      const int32_t target_tp =
+          static_cast<int32_t>(dst_worker_rank % cur_coords.tp_size);
+      for (size_t index = 0; index < remote_manifests.size(); ++index) {
+        const ParallelCoordinates& remote_coords =
+            remote_manifests[index].coordinates;
+        if (remote_coords.dp_rank == cur_coords.dp_rank &&
+            remote_coords.cp_rank == cur_coords.cp_rank &&
+            remote_coords.kv_split_rank == cur_coords.kv_split_rank &&
+            remote_coords.tp_rank == target_tp && index != cur_idx) {
+          ReshardPlanTemplate cur_plan;
+          ReshardPlanTemplate target_plan;
+          const auto same_dest_coverage = [](const ReshardPlanTemplate& lhs,
+                                             const ReshardPlanTemplate& rhs) {
+            if (lhs.regions.empty() ||
+                lhs.regions.size() != rhs.regions.size()) {
+              return false;
+            }
+            for (size_t region_index = 0; region_index < lhs.regions.size();
+                 ++region_index) {
+              const auto& lhs_region = lhs.regions[region_index];
+              const auto& rhs_region = rhs.regions[region_index];
+              if (lhs_region.cache_namespace != rhs_region.cache_namespace ||
+                  lhs_region.layer_id != rhs_region.layer_id ||
+                  lhs_region.role != rhs_region.role ||
+                  lhs_region.group_id != rhs_region.group_id ||
+                  lhs_region.logical_tensor != rhs_region.logical_tensor ||
+                  lhs_region.remote_buffer_id != rhs_region.remote_buffer_id ||
+                  lhs_region.remote_offset_in_resource !=
+                      rhs_region.remote_offset_in_resource ||
+                  lhs_region.bytes_per_region != rhs_region.bytes_per_region ||
+                  lhs_region.repeat_count != rhs_region.repeat_count ||
+                  lhs_region.remote_stride != rhs_region.remote_stride) {
+                return false;
+              }
+            }
+            return true;
+          };
+          if (planner
+                  .build_outgoing_plan(remote_manifests[cur_idx],
+                                       *local_manifest,
+                                       &cur_plan,
+                                       /*include_replicas=*/true)
+                  .ok() &&
+              planner
+                  .build_outgoing_plan(remote_manifests[index],
+                                       *local_manifest,
+                                       &target_plan,
+                                       /*include_replicas=*/true)
+                  .ok() &&
+              same_dest_coverage(cur_plan, target_plan)) {
+            LOG(INFO) << "[Mooncake][PDTransferEngine] PUSH 1:1 replicated "
+                         "spread: local_tp="
+                      << local_coords.tp_rank
+                      << " src_tp=" << cur_coords.tp_rank << "->"
+                      << remote_coords.tp_rank
+                      << " regions=" << target_plan.regions.size();
+            selected_set.clear();
+            selected_set.insert(index);
+          }
+          break;
+        }
+      }
+    }
+  }
   bool linked = true;
   for (size_t index = 0; index < remote_manifests.size(); ++index) {
     const bool active = selected_set.find(index) != selected_set.end();
