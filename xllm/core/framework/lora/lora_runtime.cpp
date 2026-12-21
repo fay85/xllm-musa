@@ -17,8 +17,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <mutex>
+#include <set>
+#include <string>
 
 #include "core/util/utils.h"
 #include "lora_metrics.h"
@@ -31,9 +35,51 @@ limitations under the License.
 
 namespace xllm {
 
+namespace {
+
+// Projections that the current build has a LoRA consumer for. An adapter may
+// legally target a subset of them (including only one half of fused gate_up),
+// but a projection outside this set has no wrapper to apply its delta and
+// would otherwise load successfully and run the base model silently.
+bool is_known_lora_proj(const std::string& proj) {
+  return proj_id_from_name(proj) != ProjId::kCount;
+}
+
+// Guard against an adapter whose canonical key carries an absurd layer index
+// (e.g. a malformed tensor name) before resizing the per-layer slot vector.
+constexpr int32_t kMaxLoraLayerIndex = 4096;
+
+}  // namespace
+
+ProjId proj_id_from_name(std::string_view name) {
+  if (name == "q_proj") return ProjId::kQ;
+  if (name == "k_proj") return ProjId::kK;
+  if (name == "v_proj") return ProjId::kV;
+  if (name == "o_proj") return ProjId::kO;
+  if (name == "gate_proj") return ProjId::kGate;
+  if (name == "up_proj") return ProjId::kUp;
+  if (name == "down_proj") return ProjId::kDown;
+  return ProjId::kCount;
+}
+
 LoRARuntime& LoRARuntime::instance() {
   static LoRARuntime g;
   return g;
+}
+
+bool LoRARuntime::exceeds_install_budget(const std::set<uint64_t>& dense_ids,
+                                         const std::set<uint64_t>& expert_ids,
+                                         int32_t max_loras) {
+  if (max_loras <= 0) return false;
+  std::set<uint64_t> installed = dense_ids;
+  installed.insert(expert_ids.begin(), expert_ids.end());
+  return static_cast<int32_t>(installed.size()) >= max_loras;
+}
+
+bool LoRARuntime::moe_expert_load_rejected_for_dp(
+    int32_t dp_size,
+    int64_t total_expert_tensors) {
+  return dp_size > 1 && total_expert_tensors > 0;
 }
 
 LoRARuntime::~LoRARuntime() {
@@ -56,11 +102,25 @@ LoRARuntime::~LoRARuntime() {
 void LoRARuntime::init(const LoRAConfig& config) {
   {
     std::lock_guard g(materialise_mu_);
+    if (std::atomic_load_explicit(&snapshot_, std::memory_order_acquire) !=
+        nullptr) {
+      LOG(WARNING) << "[LoRARuntime] init called more than once; keeping the "
+                      "existing snapshot and registry state.";
+      return;
+    }
     config_ = config;
     loader_ = std::make_unique<LoRAAdapterLoader>(config_);
+    std::shared_ptr<const StoreSnapshot> empty =
+        std::make_shared<StoreSnapshot>();
+    std::atomic_store_explicit(
+        &snapshot_, std::move(empty), std::memory_order_release);
+    std::shared_ptr<const MoePoolMap> empty_moe =
+        std::make_shared<MoePoolMap>();
+    std::atomic_store_explicit(
+        &moe_snapshot_, std::move(empty_moe), std::memory_order_release);
   }
-  // Bind the final-removal callback so per_proj_device_pool_ frees
-  // its per-adapter tensors at the exact moment the registry drops the last
+  // Bind the final-removal callback so the per-proj snapshot frees its
+  // per-adapter tensors at the exact moment the registry drops the last
   // reference (either synchronous unregister with pin=0, or the deferred
   // unpin after a drain).
   registry_.set_on_register([](uint64_t int_id, const std::string& lora_name) {
@@ -72,13 +132,7 @@ void LoRARuntime::init(const LoRAConfig& config) {
   registry_.set_on_final_removal([this](uint64_t int_id) {
     {
       std::lock_guard g(materialise_mu_);
-      auto it = per_proj_device_pool_.find(int_id);
-      if (it != per_proj_device_pool_.end()) {
-        const size_t slot_count = it->second.size();
-        per_proj_device_pool_.erase(it);
-        LOG(INFO) << "[LoRARuntime] freed per_proj device pool for id="
-                  << int_id << " slots=" << slot_count;
-      }
+      remove_from_snapshot_locked(int_id);
       // Also drop the whole-block dummy pool entry if the same int_id sits
       // there.
       auto dp = device_pool_.find(int_id);
@@ -93,6 +147,7 @@ void LoRARuntime::init(const LoRAConfig& config) {
       if (mp != moe_expert_lora_pool_.end()) {
         const size_t layers = mp->second.size();
         moe_expert_lora_pool_.erase(mp);
+        publish_moe_snapshot_locked();
         LOG(INFO) << "[LoRARuntime] freed MoE expert pool for id=" << int_id
                   << " layers=" << layers;
       }
@@ -111,7 +166,105 @@ void LoRARuntime::init(const LoRAConfig& config) {
   LOG(INFO) << "[LoRARuntime] initialised, enable=" << config_.enable_lora;
 }
 
+void LoRARuntime::remove_from_snapshot_locked(uint64_t int_id) {
+  const auto current =
+      std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+  if (current == nullptr) {
+    return;
+  }
+  const auto& int_id_to_slot = current->int_id_to_slot;
+  if (int_id >= int_id_to_slot.size() ||
+      int_id_to_slot[int_id] == StoreSnapshot::kInvalidSlot) {
+    return;
+  }
+  auto next = std::make_shared<StoreSnapshot>(*current);
+  const uint32_t slot_index = int_id_to_slot[int_id];
+  next->slots.erase(next->slots.begin() + slot_index);
+  next->int_id_to_slot.clear();
+  uint64_t max_id = 0;
+  for (const auto& slot : next->slots) {
+    max_id = std::max(max_id, slot.int_id);
+  }
+  next->int_id_to_slot.assign(static_cast<size_t>(max_id + 1),
+                              StoreSnapshot::kInvalidSlot);
+  for (size_t i = 0; i < next->slots.size(); ++i) {
+    next->int_id_to_slot[next->slots[i].int_id] = static_cast<uint32_t>(i);
+  }
+  const size_t remaining = next->slots.size();
+  std::shared_ptr<const StoreSnapshot> published = std::move(next);
+  std::atomic_store_explicit(
+      &snapshot_, std::move(published), std::memory_order_release);
+  LOG(INFO) << "[LoRARuntime] freed per_proj snapshot for id=" << int_id
+            << " remaining_adapters=" << remaining;
+}
+
 bool LoRARuntime::enabled() const { return config_.enable_lora; }
+
+std::shared_ptr<const LoRARuntime::StoreSnapshot> LoRARuntime::snapshot()
+    const {
+  return std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+}
+
+void LoRARuntime::register_consumer(int32_t layer_index, ProjId proj) {
+  const int32_t proj_index = static_cast<int32_t>(proj);
+  if (layer_index < 0 || proj_index < 0 || proj_index >= kProjIdCount) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(consumer_mu_);
+  const size_t idx = static_cast<size_t>(layer_index);
+  if (consumer_mask_.size() <= idx) {
+    consumer_mask_.resize(idx + 1, 0);
+  }
+  consumer_mask_[idx] |= 1u << static_cast<uint32_t>(proj_index);
+  consumer_plan_set_ = true;
+}
+
+bool LoRARuntime::has_consumer(int32_t layer_index, ProjId proj) const {
+  const int32_t proj_index = static_cast<int32_t>(proj);
+  if (layer_index < 0 || proj_index < 0 || proj_index >= kProjIdCount) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(consumer_mu_);
+  const size_t idx = static_cast<size_t>(layer_index);
+  return idx < consumer_mask_.size() &&
+         (consumer_mask_[idx] & (1u << static_cast<uint32_t>(proj_index))) != 0;
+}
+
+bool LoRARuntime::has_consumer_plan() const {
+  std::lock_guard<std::mutex> lk(consumer_mu_);
+  return consumer_plan_set_;
+}
+
+void LoRARuntime::register_expert_consumer(int32_t layer_index, ProjId proj) {
+  const int32_t proj_index = static_cast<int32_t>(proj);
+  if (layer_index < 0 || proj_index < 0 || proj_index >= kProjIdCount) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(consumer_mu_);
+  const size_t idx = static_cast<size_t>(layer_index);
+  if (expert_consumer_mask_.size() <= idx) {
+    expert_consumer_mask_.resize(idx + 1, 0);
+  }
+  expert_consumer_mask_[idx] |= 1u << static_cast<uint32_t>(proj_index);
+  expert_consumer_plan_set_ = true;
+}
+
+bool LoRARuntime::has_expert_consumer(int32_t layer_index, ProjId proj) const {
+  const int32_t proj_index = static_cast<int32_t>(proj);
+  if (layer_index < 0 || proj_index < 0 || proj_index >= kProjIdCount) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(consumer_mu_);
+  const size_t idx = static_cast<size_t>(layer_index);
+  return idx < expert_consumer_mask_.size() &&
+         (expert_consumer_mask_[idx] &
+          (1u << static_cast<uint32_t>(proj_index))) != 0;
+}
+
+bool LoRARuntime::has_expert_consumer_plan() const {
+  std::lock_guard<std::mutex> lk(consumer_mu_);
+  return expert_consumer_plan_set_;
+}
 
 void LoRARuntime::set_model_device_dtype(torch::Device device,
                                          torch::ScalarType dtype) {
@@ -206,15 +359,35 @@ void LoRARuntime::executor_loop(int32_t device_index, torch::ScalarType dtype) {
         have_cfg = hotswap_config_set_;
       }
 
+      // Whether this task is about to create the registry entry. A failed MoE
+      // half must not leave a registry/snapshot entry behind, but an
+      // idempotent reload of an already-loaded adapter must not roll back the
+      // valid existing one.
+      const bool adapter_was_registered =
+          registry_.lookup(task.name).has_value();
+
       std::optional<uint64_t> id_opt;
       if (have_cfg && cfg.install_per_proj) {
-        id_opt = install_static_adapter_on_device_per_proj(task.name,
-                                                           task.path,
-                                                           task.base_model_name,
-                                                           dev,
-                                                           dtype,
-                                                           cfg.tp,
-                                                           task.forced_int_id);
+        bool rejected_by_consumer = false;
+        id_opt =
+            install_static_adapter_on_device_per_proj(task.name,
+                                                      task.path,
+                                                      task.base_model_name,
+                                                      dev,
+                                                      dtype,
+                                                      cfg.tp,
+                                                      task.forced_int_id,
+                                                      &rejected_by_consumer);
+        if (rejected_by_consumer) {
+          // A reachability refusal is final: do not let the (possibly empty)
+          // MoE-expert install turn it into a successful load. The registry
+          // entry is only created after this point, so nothing to roll back.
+          LOG(ERROR) << "[LoRARuntime] adapter '" << task.name
+                     << "' rejected: its targets have no LoRA consumer in "
+                        "this model";
+          task.result.set_value(std::nullopt);
+          continue;
+        }
         if (id_opt.has_value()) {
           LOG(INFO) << "[LoRARuntime] hot-swap per-proj installed '"
                     << task.name << "' id=" << *id_opt;
@@ -228,18 +401,49 @@ void LoRARuntime::executor_loop(int32_t device_index, torch::ScalarType dtype) {
         // idempotency. Real MoE fine-tuned adapters have both attn (per-proj)
         // and experts tensors; attn-only adapters are handled by per-proj only.
         if (cfg.install_moe_experts) {
+          // Expert weights are sliced by the MoE TP group, not the attention
+          // TP group (they differ under EP).
+          const TPInfo moe_tp_cfg =
+              cfg.moe_tp.tp_size > 0 ? cfg.moe_tp : cfg.tp;
+          bool moe_rejected = false;
+          bool had_expert_tensors = false;
           auto moe_id =
               install_static_adapter_on_moe_experts(task.name,
                                                     task.path,
                                                     task.base_model_name,
                                                     dev,
                                                     dtype,
-                                                    cfg.tp,
+                                                    moe_tp_cfg,
+                                                    cfg.dp_size,
                                                     cfg.num_experts_total,
                                                     cfg.num_experts_per_rank,
                                                     cfg.start_expert_id,
                                                     cfg.moe_intermediate_size,
-                                                    task.forced_int_id);
+                                                    task.forced_int_id,
+                                                    &moe_rejected,
+                                                    &had_expert_tensors);
+          // Expert tensors that failed to install (reachability refusal,
+          // partial coverage, admission ceiling, device copy) must fail the
+          // whole load: keeping the per-proj half would register an adapter
+          // whose routed experts silently run base.
+          if (moe_rejected || (had_expert_tensors && !moe_id.has_value())) {
+            LOG(ERROR) << "[LoRARuntime] adapter '" << task.name
+                       << "' failed its MoE expert install; refusing the "
+                          "whole load";
+            // The per-proj installer may already have published the dense
+            // half, and an expert-only adapter may have registered a name
+            // before its H2D copy failed. If this task created the registry
+            // entry, drop it even when id_opt is empty: a stale name->id
+            // binding makes every retry reuse the old id on the worker while
+            // the API allocates a fresh one. The final-removal callback
+            // clears the snapshot slot, MoE pool and metrics. Installs run on
+            // the serialised executor thread and are not pinned yet.
+            if (!adapter_was_registered) {
+              registry_.unregister(task.name);
+            }
+            task.result.set_value(std::nullopt);
+            continue;
+          }
           if (moe_id.has_value()) {
             LOG(INFO) << "[LoRARuntime] hot-swap MoE-experts installed '"
                       << task.name << "' id=" << *moe_id;
@@ -626,7 +830,8 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
     torch::Device device,
     torch::ScalarType dtype,
     TPInfo tp,
-    uint64_t forced_int_id) {
+    uint64_t forced_int_id,
+    bool* rejected_by_consumer) {
   if (!enabled()) {
     LOG(ERROR) << "[LoRARuntime] not enabled; refuse per-proj install '"
                << lora_name << "'";
@@ -652,12 +857,60 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
   const auto existing = registry_.lookup(lora_name);
   if (existing.has_value()) {
     std::lock_guard g(materialise_mu_);
-    if (per_proj_device_pool_.count(existing->lora_int_id) > 0) {
+    const auto snapshot =
+        std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+    if (snapshot != nullptr &&
+        existing->lora_int_id < snapshot->int_id_to_slot.size() &&
+        snapshot->int_id_to_slot[existing->lora_int_id] !=
+            StoreSnapshot::kInvalidSlot) {
       LOG(INFO) << "[LoRARuntime] per-proj install: idempotent skip '"
                 << lora_name << "' id=" << existing->lora_int_id
                 << " (already installed)";
       return existing->lora_int_id;
     }
+  }
+
+  // Enforce the configured device slot budget before paying the disk-load and
+  // H2D cost. Installs are serialised by the pinned executor, and only unload
+  // can shrink the pool, so this check cannot race with another install.
+  // Eviction is intentionally not implicit: a full pool is a deployment
+  // decision, not something the forward path should guess at.
+  //
+  // Count distinct adapter ids across both stores. Dense adapters occupy a
+  // snapshot slot, but expert-only adapters live solely in
+  // moe_expert_lora_pool_; counting only snapshot slots would let them bypass
+  // max_loras entirely and exhaust HBM.
+  if (config_.max_loras > 0) {
+    std::lock_guard g(materialise_mu_);
+    const auto snapshot =
+        std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+    std::set<uint64_t> dense_ids;
+    if (snapshot != nullptr) {
+      for (const auto& slot : snapshot->slots) {
+        dense_ids.insert(slot.int_id);
+      }
+    }
+    std::set<uint64_t> expert_ids;
+    for (const auto& entry : moe_expert_lora_pool_) {
+      expert_ids.insert(entry.first);
+    }
+    if (exceeds_install_budget(dense_ids, expert_ids, config_.max_loras)) {
+      LOG(ERROR) << "[LoRARuntime] device LoRA pool is full (max_loras="
+                 << config_.max_loras << ", dense=" << dense_ids.size()
+                 << ", expert=" << expert_ids.size()
+                 << "); refusing to load '" << lora_name
+                 << "' until an adapter is unloaded.";
+      return std::nullopt;
+    }
+  }
+
+  // Snapshot the install-time shard plan. The model ctor publishes it before
+  // any adapter load, and installs are serialised by the pinned executor, so
+  // a copy is enough and avoids holding materialise_mu_ during the disk read.
+  HotswapConfig shard_cfg;
+  {
+    std::lock_guard g(materialise_mu_);
+    shard_cfg = hotswap_config_;
   }
 
   LoRARequest req{
@@ -722,36 +975,18 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
     return std::make_tuple(layer_index, proj, is_a);
   };
 
-  // fix #5: experts LoRA keys must NOT go through the per-proj installer.
-  // xllm's per_proj_device_pool_ is keyed by (layer, proj_name) and stores
-  // dense-MLP wrapper deltas. If we let an "layers.N.mlp.experts.M.gate_proj"
-  // key parse to proj_name="gate_proj", 128 experts would all collide on the
-  // same key and get silently overwritten, and the FusedMoE forward path
-  // has no wrapper to consume them anyway --- classic silent no-op.
-  // Refuse loud so callers know to either drop experts from target_modules
-  // or route the adapter through install_static_adapter_on_moe_experts.
-  {
-    int32_t experts_keys = 0;
-    std::string first_bad_key;
-    for (const auto& [key, unused_tensor] : adapter_opt->tensors) {
-      if (key.find(".experts.") != std::string::npos) {
-        ++experts_keys;
-        if (first_bad_key.empty()) first_bad_key = key;
-      }
-    }
-    if (experts_keys > 0) {
-      LOG(ERROR) << "[LoRARuntime] per-proj installer refuses adapter '"
-                 << lora_name << "': contains " << experts_keys
-                 << " MoE-expert key(s), e.g. '" << first_bad_key << "'. "
-                 << "Per-proj installer only handles dense attention/MLP LoRA. "
-                 << "Either drop experts from adapter target_modules "
-                 << "(attention-only: q/k/v/o_proj) or use "
-                 << "install_static_adapter_on_moe_experts (Phase D).";
-      return std::nullopt;
-    }
-  }
+  // Routed-expert keys ("layers.N.mlp.experts.M.{gate,up,down}_proj") must
+  // not go through the per-proj installer: its store is keyed by (layer,
+  // proj), so 128 experts would collide on one key. They are installed by
+  // install_static_adapter_on_moe_experts instead, which the executor runs
+  // right after this installer. Skip them here so an adapter that carries
+  // both attention and expert tensors still installs its dense deltas.
 
   for (const auto& [key, tensor] : adapter_opt->tensors) {
+    if (key.find(".experts.") != std::string::npos ||
+        key.find(".experts_") != std::string::npos) {
+      continue;
+    }
     auto parsed = parse_key(key);
     if (!parsed) continue;
     auto [layer_index, proj_name, is_a] = *parsed;
@@ -763,9 +998,67 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
       slot.second = tensor;
   }
 
+  // Reachability: every (layer, proj) the adapter targets must have a real
+  // consumer registered by the model ctor. Without this check an unsupported
+  // architecture (or a layer outside the LoRA-wrapped set) loads fine and
+  // silently runs base. A model family that has not registered a plan yet is
+  // reported loudly instead of rejected, so existing deployments keep working
+  // while they migrate to registering their consumers.
+  if (!has_consumer_plan()) {
+    if (!FLAGS_lora_allow_partial_consumers) {
+      LOG(ERROR) << "[LoRARuntime] refusing adapter '" << lora_name
+                 << "': model registered no LoRA consumers, so every target "
+                    "would silently run base (pass "
+                    "--lora_allow_partial_consumers=true to override)";
+      if (rejected_by_consumer != nullptr) {
+        *rejected_by_consumer = true;
+      }
+      return std::nullopt;
+    }
+    LOG(WARNING) << "[LoRARuntime] model registered no LoRA consumers; "
+                    "loading adapter '"
+                 << lora_name << "' anyway (override)";
+  } else {
+    std::vector<std::string> missing;
+    for (const auto& [pk, ab] : pairs) {
+      const ProjId proj = proj_id_from_name(pk.proj_name);
+      if (proj == ProjId::kCount || !has_consumer(pk.layer_index, proj)) {
+        missing.push_back("layers." + std::to_string(pk.layer_index) + "." +
+                          pk.proj_name);
+      }
+    }
+    if (!missing.empty()) {
+      constexpr size_t kMaxListed = 8;
+      std::string listed;
+      for (size_t i = 0; i < missing.size() && i < kMaxListed; ++i) {
+        if (!listed.empty()) listed += ",";
+        listed += missing[i];
+      }
+      if (missing.size() > kMaxListed) listed += ",...";
+      if (!FLAGS_lora_allow_partial_consumers) {
+        LOG(ERROR) << "[LoRARuntime] refusing adapter '" << lora_name
+                   << "': " << missing.size()
+                   << " target(s) have no LoRA consumer in this model: "
+                   << listed
+                   << " (pass --lora_allow_partial_consumers=true to load "
+                      "anyway; those deltas would never be applied)";
+        if (rejected_by_consumer != nullptr) {
+          *rejected_by_consumer = true;
+        }
+        return std::nullopt;
+      }
+      LOG(WARNING) << "[LoRARuntime] adapter '" << lora_name << "' has "
+                   << missing.size()
+                   << " target(s) with no LoRA consumer: " << listed
+                   << "; loading anyway (lora_allow_partial_consumers=true)";
+    }
+  }
+
   // Materialize each (A, B) pair on device.
   int32_t installed = 0;
   std::unordered_map<ProjKey, ProjDelta, ProjKeyHash> per_proj;
+  std::set<std::string> sharded_projs;
+  std::set<std::string> logged_shapes;
   for (auto& [pk, ab] : pairs) {
     if (!ab.first.defined() || !ab.second.defined()) {
       LOG(ERROR) << "[LoRARuntime] incomplete A/B pair for '" << lora_name
@@ -775,10 +1068,49 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
     torch::Tensor A_cpu = ab.first;
     torch::Tensor B_cpu = ab.second;
 
-    // TP-shard skeleton: for now we keep A/B replicated (whole hidden).
-    // Per-proj Column/Row sharding is not implemented yet; the current
-    // ATB backend doesn't run per-proj anyway.
-    (void)tp;
+    // Store only this rank's local TP shard when the model supplied a shard
+    // plan. The wrappers' forward-time slicers are guarded by
+    // `full_size > local_size`, so a pre-sharded tensor is left untouched.
+    const auto shard_it = shard_cfg.proj_shards.find(pk.proj_name);
+    if (shard_it != shard_cfg.proj_shards.end()) {
+      const auto& shard = shard_it->second;
+      if (shard.shard_a) {
+        if (shard.in_local > 0 && shard.in_full == A_cpu.size(1) &&
+            tp.tp_size > 0 && shard.in_local * tp.tp_size == shard.in_full) {
+          A_cpu = A_cpu
+                      .narrow(1,
+                              static_cast<int64_t>(tp.tp_rank) * shard.in_local,
+                              shard.in_local)
+                      .contiguous();
+          sharded_projs.insert(pk.proj_name);
+        } else {
+          LOG(WARNING) << "[LoRARuntime] per-proj A shard skipped for '"
+                       << lora_name << "' proj=" << pk.proj_name
+                       << " (adapter in_dim=" << A_cpu.size(1)
+                       << " plan in_full=" << shard.in_full
+                       << " in_local=" << shard.in_local << ")";
+        }
+      }
+      if (shard.shard_b) {
+        if (shard.out_local > 0 && shard.out_full == B_cpu.size(0) &&
+            shard.b_num_shards > 0 && shard.b_shard_index >= 0 &&
+            shard.b_shard_index < shard.b_num_shards) {
+          B_cpu = B_cpu
+                      .narrow(0,
+                              static_cast<int64_t>(shard.b_shard_index) *
+                                  shard.out_local,
+                              shard.out_local)
+                      .contiguous();
+          sharded_projs.insert(pk.proj_name);
+        } else {
+          LOG(WARNING) << "[LoRARuntime] per-proj B shard skipped for '"
+                       << lora_name << "' proj=" << pk.proj_name
+                       << " (adapter out_dim=" << B_cpu.size(0)
+                       << " plan out_full=" << shard.out_full
+                       << " out_local=" << shard.out_local << ")";
+        }
+      }
+    }
 
     // .to(device, dtype)
     torch::Tensor A_dev, B_dev;
@@ -790,6 +1122,11 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
                  << lora_name << "' key=layers." << pk.layer_index << "."
                  << pk.proj_name << ": " << e.what();
       return std::nullopt;
+    }
+
+    if (logged_shapes.insert(pk.proj_name).second) {
+      LOG(INFO) << "[LoRARuntime] per-proj shape proj=" << pk.proj_name
+                << " A=" << A_dev.sizes() << " B=" << B_dev.sizes();
     }
 
     ProjDelta pd;
@@ -806,14 +1143,93 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
                << "'";
     return std::nullopt;
   }
+
+  // Coverage summary: make it obvious which (layer, proj) slots the adapter
+  // actually installed. An adapter can legitimately target only a subset
+  // (e.g. attention-only, or only the gate half of a fused gate_up), so this
+  // is informational rather than fatal. A projection outside the known set is
+  // fatal-free but loud: no wrapper in this build can consume it.
+  std::map<std::string, int32_t> proj_counts;
+  std::set<int32_t> coverage_layers;
+  for (const auto& [pk, pd] : per_proj) {
+    ++proj_counts[pk.proj_name];
+    coverage_layers.insert(pk.layer_index);
+  }
+  std::string coverage;
+  for (const auto& [proj, count] : proj_counts) {
+    coverage += " ";
+    coverage += proj;
+    coverage += "=";
+    coverage += std::to_string(count);
+    if (!is_known_lora_proj(proj)) {
+      LOG(WARNING) << "[LoRARuntime] adapter '" << lora_name
+                   << "' targets projection '" << proj
+                   << "' which has no LoRA consumer in this build; its "
+                      "delta will never be applied.";
+    }
+  }
+  std::string sharded;
+  for (const auto& proj : sharded_projs) {
+    sharded += " ";
+    sharded += proj;
+  }
+  LOG(INFO) << "[LoRARuntime] coverage adapter='" << lora_name
+            << "' layers=" << coverage_layers.size() << coverage
+            << " tp=" << tp.tp_size << "/" << tp.tp_rank
+            << " sharded=" << (sharded.empty() ? "none" : sharded);
+
+  // Validate the layer range before publishing the name. Registering first and
+  // bailing out afterwards would leave a registry entry with no snapshot slot
+  // (a name that can never resolve), which is exactly the leak this install
+  // must avoid.
+  int32_t max_layer = -1;
+  for (const auto& [pk, pd] : per_proj) {
+    max_layer = std::max(max_layer, pk.layer_index);
+  }
+  if (max_layer > kMaxLoraLayerIndex) {
+    LOG(ERROR) << "[LoRARuntime] adapter '" << lora_name
+               << "' has layer_index=" << max_layer
+               << " above the supported maximum " << kMaxLoraLayerIndex;
+    return std::nullopt;
+  }
+
   // Publish the name only after every requested projection is materialized.
   const auto id_opt = registry_.register_adapter(req);
   if (!id_opt) return std::nullopt;
   const uint64_t int_id = *id_opt;
 
+  // Build the immutable per-adapter slot and publish it atomically. Copying
+  // the ProjDelta handles is cheap (refcount bump) and keeps `per_proj`
+  // available for the AscendC registration below.
+  AdapterSlot adapter_slot;
+  adapter_slot.int_id = int_id;
+  adapter_slot.layers.resize(static_cast<size_t>(max_layer + 1));
+  for (const auto& [pk, pd] : per_proj) {
+    const ProjId proj = proj_id_from_name(pk.proj_name);
+    if (proj == ProjId::kCount) {
+      continue;
+    }
+    adapter_slot.layers[static_cast<size_t>(pk.layer_index)]
+                       [static_cast<size_t>(proj)] = pd;
+  }
   {
     std::lock_guard g(materialise_mu_);
-    per_proj_device_pool_[int_id] = std::move(per_proj);
+    auto current =
+        std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+    if (current == nullptr) {
+      current = std::make_shared<StoreSnapshot>();
+    }
+    auto next = std::make_shared<StoreSnapshot>(*current);
+    const uint32_t slot_index = static_cast<uint32_t>(next->slots.size());
+    next->slots.push_back(std::move(adapter_slot));
+    if (next->int_id_to_slot.size() <= int_id) {
+      next->int_id_to_slot.resize(static_cast<size_t>(int_id + 1),
+                                  StoreSnapshot::kInvalidSlot);
+    }
+    next->int_id_to_slot[int_id] = slot_index;
+    std::shared_ptr<const StoreSnapshot> published = std::move(next);
+    std::atomic_store_explicit(
+        &snapshot_, std::move(published), std::memory_order_release);
   }
 #if defined(USE_NPU)
   // Publish the adapter into the kernel-side slab so the AscendC slow path can
@@ -825,21 +1241,12 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
       std::getenv("DISABLE_ASCENDC_SPRINT_GAMMA") == nullptr) {
     auto& storage = AscendCLoRAStorage::instance();
     bool registered_all = true;
-    {
-      std::lock_guard g(materialise_mu_);
-      auto it = per_proj_device_pool_.find(int_id);
-      if (it != per_proj_device_pool_.end()) {
-        for (const auto& [key, pd] : it->second) {
-          if (storage.register_adapter(int_id,
-                                       key.layer_index,
-                                       key.proj_name,
-                                       pd.A,
-                                       pd.B,
-                                       pd.scaling) < 0) {
-            registered_all = false;
-            break;
-          }
-        }
+    for (const auto& [key, pd] : per_proj) {
+      if (storage.register_adapter(
+              int_id, key.layer_index, key.proj_name, pd.A, pd.B, pd.scaling) <
+          0) {
+        registered_all = false;
+        break;
       }
     }
     if (!registered_all) {
@@ -858,20 +1265,45 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_device_per_proj(
   return int_id;
 }
 
+const LoRARuntime::ProjDelta* LoRARuntime::find_per_proj_delta(
+    const StoreSnapshot& snapshot,
+    uint64_t int_id,
+    int32_t layer_index,
+    ProjId proj) {
+  if (int_id == 0 || layer_index < 0 || proj == ProjId::kCount) {
+    return nullptr;
+  }
+  if (int_id >= snapshot.int_id_to_slot.size()) {
+    return nullptr;
+  }
+  const uint32_t slot_index = snapshot.int_id_to_slot[int_id];
+  if (slot_index == StoreSnapshot::kInvalidSlot ||
+      slot_index >= snapshot.slots.size()) {
+    return nullptr;
+  }
+  const AdapterSlot& slot = snapshot.slots[slot_index];
+  if (static_cast<size_t>(layer_index) >= slot.layers.size()) {
+    return nullptr;
+  }
+  const auto& delta =
+      slot.layers[static_cast<size_t>(layer_index)][static_cast<size_t>(proj)];
+  return delta.has_value() ? &*delta : nullptr;
+}
+
 std::optional<LoRARuntime::ProjDelta> LoRARuntime::get_per_proj_delta(
     uint64_t int_id,
     int32_t layer_index,
-    const std::string& proj_name) {
-  if (int_id == 0) return std::nullopt;
-  std::lock_guard g(materialise_mu_);
-  auto it = per_proj_device_pool_.find(int_id);
-  if (it == per_proj_device_pool_.end()) return std::nullopt;
-  auto pit = it->second.find(ProjKey{layer_index, proj_name});
-  if (pit == it->second.end()) return std::nullopt;
-  // Copy under the lock: the tensors are refcounted handles, so the returned
-  // value keeps the device storage alive even if unload erases the pool entry
-  // right after we release materialise_mu_.
-  return pit->second;
+    ProjId proj) {
+  const auto snapshot = LoRARuntime::snapshot();
+  if (snapshot == nullptr) {
+    return std::nullopt;
+  }
+  const ProjDelta* delta =
+      find_per_proj_delta(*snapshot, int_id, layer_index, proj);
+  if (delta == nullptr) {
+    return std::nullopt;
+  }
+  return *delta;
 }
 
 // ---------------------------------------------------------------------
@@ -959,11 +1391,14 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
     torch::Device device,
     torch::ScalarType dtype,
     TPInfo tp,
+    int32_t dp_size,
     int32_t num_experts_total,
     int32_t num_experts_per_rank,
     int32_t start_expert_id,
     int32_t intermediate_size,
-    uint64_t forced_int_id) {
+    uint64_t forced_int_id,
+    bool* rejected,
+    bool* had_expert_tensors) {
   if (!enabled()) {
     LOG(ERROR) << "[LoRARuntime] not enabled; refuse MoE install '" << lora_name
                << "'";
@@ -979,27 +1414,18 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
   auto adapter_opt = loader_->load(req);
   if (!adapter_opt) return std::nullopt;
 
-  // Register (or reuse) the adapter name so per_proj + moe paths share
-  // the same int_id.
-  // register_adapter is idempotent when name+path match.
-  const auto id_opt = registry_.register_adapter(req);
-  if (!id_opt) {
-    LOG(ERROR) << "[LoRARuntime] MoE install: register failed for '"
-               << lora_name << "'";
-    return std::nullopt;
-  }
-  const uint64_t int_id = *id_opt;
-
-  // Idempotent guard. If this int_id already has MoE experts installed, skip
-  // the expensive re-load. The same name+path caller (via register_adapter
-  // idempotency) sees the pool intact; a genuine re-load requires an unload
-  // first.
-  {
+  // Resolve an existing binding outside materialise_mu_ (the registry's
+  // final-removal callback takes the opposite lock order). A name that already
+  // has experts is an idempotent re-install; a name registered only by the
+  // dense half continues below and reuses the same id.
+  const auto existing = registry_.lookup(lora_name);
+  if (existing.has_value()) {
     std::lock_guard g(materialise_mu_);
-    if (moe_expert_lora_pool_.count(int_id) > 0) {
+    if (moe_expert_lora_pool_.count(existing->lora_int_id) > 0) {
       LOG(INFO) << "[LoRARuntime] MoE install: idempotent skip '" << lora_name
-                << "' id=" << int_id << " (already installed)";
-      return int_id;
+                << "' id=" << existing->lora_int_id << " (already installed)";
+      if (had_expert_tensors != nullptr) *had_expert_tensors = true;
+      return existing->lora_int_id;
     }
   }
 
@@ -1015,6 +1441,7 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
       by_layer_proj;
 
   int32_t total_expert_tensors = 0;
+  int64_t local_bytes = 0;
   for (const auto& [key, tensor] : adapter_opt->tensors) {
     auto parsed = parse_moe_expert_key(key);
     if (!parsed) continue;
@@ -1024,8 +1451,27 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
         parsed->expert_index >= start_expert_id + num_experts_per_rank) {
       continue;
     }
+    local_bytes += tensor.numel() * tensor.element_size();
     Slot slot{parsed->expert_index, parsed->is_a, tensor};
     by_layer_proj[parsed->layer_index][parsed->proj].push_back(std::move(slot));
+  }
+  if (had_expert_tensors != nullptr) {
+    *had_expert_tensors = total_expert_tensors > 0;
+  }
+
+  // FusedMoE gathers hidden states across the data-parallel group before the
+  // routed-expert path, but the LoRA frame only carries this rank's per-token
+  // adapter ids. Applying a rank-local adapter to the gathered tokens would
+  // adapt other ranks' requests, so refuse expert adapters outright on DP>1
+  // deployments instead of producing silently wrong outputs.
+  if (moe_expert_load_rejected_for_dp(dp_size, total_expert_tensors)) {
+    LOG(ERROR) << "[LoRARuntime] refusing MoE expert adapter '" << lora_name
+               << "': routed-expert LoRA is not supported with dp_size="
+               << dp_size
+               << " (FusedMoE gathers DP tokens but adapter ids are rank-"
+                  "local); use dp_size=1 or an attention-only adapter";
+    if (rejected != nullptr) *rejected = true;
+    return std::nullopt;
   }
 
   if (by_layer_proj.empty()) {
@@ -1045,11 +1491,111 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
                  << "); refusing to report success for an unloaded rank";
       return std::nullopt;
     }
+    // No expert tensors at all: this is not an expert install. Return
+    // nullopt without registering anything so a dense install that failed
+    // earlier (e.g. a full device pool) cannot be masked by a phantom
+    // success here.
     LOG(INFO) << "[LoRARuntime] MoE install '" << lora_name
               << "': no experts.* tensors matched this rank (start_expert_id="
               << start_expert_id << " num_per_rank=" << num_experts_per_rank
               << " total_expert_tensors_seen=" << total_expert_tensors << ")";
-    return int_id;
+    return std::nullopt;
+  }
+
+  // Reachability: every (layer, proj) with local expert tensors must have a
+  // routed-expert consumer registered by the model ctor. A model that has not
+  // registered an expert plan is reported loudly but not rejected, matching
+  // the dense/shared path.
+  if (!has_expert_consumer_plan()) {
+    if (!FLAGS_lora_allow_partial_consumers) {
+      LOG(ERROR) << "[LoRARuntime] refusing MoE expert adapter '" << lora_name
+                 << "': model registered no routed-expert consumers, so its "
+                    "expert deltas would never apply (pass "
+                    "--lora_allow_partial_consumers=true to override)";
+      if (rejected != nullptr) *rejected = true;
+      return std::nullopt;
+    }
+    LOG(WARNING) << "[LoRARuntime] model registered no routed-expert "
+                    "consumers; loading MoE expert adapter '"
+                 << lora_name << "' anyway (override)";
+  } else {
+    std::vector<std::string> missing;
+    for (const auto& [layer, projs] : by_layer_proj) {
+      for (const auto& [proj, slots] : projs) {
+        const ProjId pid = proj_id_from_name(proj);
+        if (pid == ProjId::kCount || !has_expert_consumer(layer, pid)) {
+          missing.push_back("layers." + std::to_string(layer) +
+                            ".mlp.experts." + proj);
+        }
+      }
+    }
+    if (!missing.empty()) {
+      constexpr size_t kMaxListed = 8;
+      std::string listed;
+      for (size_t i = 0; i < missing.size() && i < kMaxListed; ++i) {
+        if (!listed.empty()) listed += ",";
+        listed += missing[i];
+      }
+      if (missing.size() > kMaxListed) listed += ",...";
+      if (!FLAGS_lora_allow_partial_consumers) {
+        LOG(ERROR) << "[LoRARuntime] refusing MoE expert adapter '" << lora_name
+                   << "': " << missing.size()
+                   << " (layer, proj) pair(s) have no routed-expert consumer: "
+                   << listed;
+        if (rejected != nullptr) *rejected = true;
+        return std::nullopt;
+      }
+      LOG(WARNING) << "[LoRARuntime] MoE expert adapter '" << lora_name
+                   << "' has " << missing.size()
+                   << " (layer, proj) pair(s) without a routed-expert "
+                      "consumer: "
+                   << listed
+                   << "; loading anyway (lora_allow_partial_consumers=true)";
+    }
+  }
+
+  // Admission ceiling: sum this rank's kept expert tensors before any device
+  // copy. M0 sizing:
+  //   layers x experts_per_rank x 3 x (hidden + intermediate/tp) x r x 2B.
+  if (local_bytes > FLAGS_lora_moe_expert_max_bytes_per_rank) {
+    LOG(ERROR)
+        << "[LoRARuntime] refusing MoE expert adapter '" << lora_name
+        << "': " << local_bytes
+        << " bytes per rank exceeds --lora_moe_expert_max_bytes_per_rank="
+        << FLAGS_lora_moe_expert_max_bytes_per_rank
+        << "; shard with EP or reduce rank/coverage";
+    if (rejected != nullptr) *rejected = true;
+    return std::nullopt;
+  }
+
+  // Distinct-adapter quota. Expert-only adapters live only in
+  // moe_expert_lora_pool_, so this installer must enforce max_loras too;
+  // otherwise an expert-only load bypasses the dense pool's budget. A name
+  // that already has a registry entry is the same adapter (dense half or a
+  // retry), not a new distinct adapter, so it is exempt.
+  if (!existing.has_value() && config_.max_loras > 0) {
+    std::lock_guard g(materialise_mu_);
+    const auto snapshot =
+        std::atomic_load_explicit(&snapshot_, std::memory_order_acquire);
+    std::set<uint64_t> dense_ids;
+    if (snapshot != nullptr) {
+      for (const auto& slot : snapshot->slots) {
+        dense_ids.insert(slot.int_id);
+      }
+    }
+    std::set<uint64_t> expert_ids;
+    for (const auto& entry : moe_expert_lora_pool_) {
+      expert_ids.insert(entry.first);
+    }
+    if (exceeds_install_budget(dense_ids, expert_ids, config_.max_loras)) {
+      LOG(ERROR) << "[LoRARuntime] device LoRA pool is full (max_loras="
+                 << config_.max_loras << ", dense=" << dense_ids.size()
+                 << ", expert=" << expert_ids.size()
+                 << "); refusing MoE expert load '" << lora_name
+                 << "' until an adapter is unloaded.";
+      if (rejected != nullptr) *rejected = true;
+      return std::nullopt;
+    }
   }
 
   const int32_t r = adapter_opt->r;
@@ -1064,6 +1610,11 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
   // the caller rolls back instead of registering an adapter whose MoE experts
   // are half-materialised.
   bool slot_count_mismatch = false;
+  // Set when any projection's H2D copy throws. The per-projection catch below
+  // clears that projection, but a layer whose other projections succeeded
+  // must still abort the whole install: publishing it would report success
+  // while part of the expert delta is silently missing.
+  bool device_copy_failed = false;
 
   auto stack_experts = [&](const std::vector<Slot>& slots,
                            bool is_a) -> torch::Tensor {
@@ -1109,18 +1660,13 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
       auto A_stacked = stack_experts(it->second, /*is_a=*/true);
       auto B_stacked = stack_experts(it->second, /*is_a=*/false);
       if (A_stacked.defined() && B_stacked.defined()) {
-        // PEFT stored A as [r, hidden]; base group_gemm wants
-        // A_gate: [E_per_rank, hidden, r]. Transpose(1,2).
-        // PEFT stored B as [out_full, r]; we need [E_per_rank, r, out_local].
-        // Shard on dim=1 (out) then transpose to put r first.
-        A_stacked = A_stacked.transpose(1, 2).contiguous();
-        // B_stacked: [E, out_full, r] -> slice on out -> [E, out_local, r]
-        //   -> transpose to [E, r, out_local]
+        // PEFT layout kept end to end: A [E, r, hidden], B [E, out_local, r].
+        // The grouped consumer gathers A/B per expanded token and treats them
+        // as [r, in] and [out, r] respectively.
         auto B_shard = B_stacked
                            .slice(1,
                                   tp_rank * local_intermediate,
                                   (tp_rank + 1) * local_intermediate)
-                           .transpose(1, 2)
                            .contiguous();
         try {
           med.A_gate = A_stacked.to(device, dtype).contiguous();
@@ -1128,6 +1674,7 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
         } catch (const std::exception& e) {
           LOG(ERROR) << "[LoRARuntime] MoE .to(device) gate_proj L=" << layer
                      << ": " << e.what();
+          device_copy_failed = true;
           med.A_gate = torch::Tensor();
           med.B_gate = torch::Tensor();
         }
@@ -1139,12 +1686,11 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
       auto A_stacked = stack_experts(it->second, /*is_a=*/true);
       auto B_stacked = stack_experts(it->second, /*is_a=*/false);
       if (A_stacked.defined() && B_stacked.defined()) {
-        A_stacked = A_stacked.transpose(1, 2).contiguous();
+        // PEFT layout: A [E, r, hidden], B [E, out_local, r].
         auto B_shard = B_stacked
                            .slice(1,
                                   tp_rank * local_intermediate,
                                   (tp_rank + 1) * local_intermediate)
-                           .transpose(1, 2)
                            .contiguous();
         try {
           med.A_up = A_stacked.to(device, dtype).contiguous();
@@ -1152,6 +1698,7 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
         } catch (const std::exception& e) {
           LOG(ERROR) << "[LoRARuntime] MoE .to(device) up_proj L=" << layer
                      << ": " << e.what();
+          device_copy_failed = true;
           med.A_up = torch::Tensor();
           med.B_up = torch::Tensor();
         }
@@ -1163,21 +1710,20 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
       auto A_stacked = stack_experts(it->second, /*is_a=*/true);
       auto B_stacked = stack_experts(it->second, /*is_a=*/false);
       if (A_stacked.defined() && B_stacked.defined()) {
-        // A: [r, in_full] -> shard on in -> [r, in_local] -> [E, in_local, r]
+        // PEFT layout: A [E, r, inter_full] sliced on the in-dim to
+        // [E, r, inter_local]; B stays [E, hidden, r].
         auto A_shard = A_stacked
                            .slice(2,
                                   tp_rank * local_intermediate,
                                   (tp_rank + 1) * local_intermediate)
-                           .transpose(1, 2)
                            .contiguous();
-        // B: [hidden, r] -> [E, r, hidden]
-        B_stacked = B_stacked.transpose(1, 2).contiguous();
         try {
           med.A_down = A_shard.to(device, dtype).contiguous();
           med.B_down = B_stacked.to(device, dtype).contiguous();
         } catch (const std::exception& e) {
           LOG(ERROR) << "[LoRARuntime] MoE .to(device) down_proj L=" << layer
                      << ": " << e.what();
+          device_copy_failed = true;
           med.A_down = torch::Tensor();
           med.B_down = torch::Tensor();
         }
@@ -1193,26 +1739,41 @@ std::optional<uint64_t> LoRARuntime::install_static_adapter_on_moe_experts(
     }
   }
 
-  // A partial expert load (a slot with the wrong tensor count) must not
-  // register as a successful adapter. Refuse before touching the pool so the
-  // caller's rollback path runs instead of silently serving half-materialised
-  // MoE experts on base weights.
-  if (slot_count_mismatch) {
+  // A partial expert load (a slot with the wrong tensor count, or a failed
+  // H2D copy on any projection) must not register as a successful adapter.
+  // Refuse before touching the pool so the caller's rollback path runs instead
+  // of silently serving half-materialised MoE experts on base weights.
+  if (slot_count_mismatch || device_copy_failed) {
     LOG(ERROR) << "[LoRARuntime] MoE install '" << lora_name
-               << "' id=" << int_id
-               << " aborted: expert tensor count mismatch on at least one "
-                  "slot (see earlier ERROR)";
+               << "' aborted: "
+               << (slot_count_mismatch ? "expert tensor count mismatch"
+                                       : "device copy failed")
+               << " on at least one slot (see earlier ERROR)";
     return std::nullopt;
   }
+
+  // Register only after every admission, coverage and device check passed: a
+  // failed install must not leave a name->id binding behind. A retry would
+  // otherwise reuse the worker's stale id while the API allocates a fresh one.
+  const auto id_opt = registry_.register_adapter(req);
+  if (!id_opt) {
+    LOG(ERROR) << "[LoRARuntime] MoE install: register failed for '"
+               << lora_name << "'";
+    return std::nullopt;
+  }
+  const uint64_t int_id = *id_opt;
 
   {
     std::lock_guard g(materialise_mu_);
     moe_expert_lora_pool_[int_id] = std::move(pool_layers);
+    publish_moe_snapshot_locked();
   }
   LOG(INFO) << "[LoRARuntime] installed MoE expert adapter '" << lora_name
             << "' id=" << int_id << " layers=" << layers_installed
             << " skipped=" << layers_skipped << " r=" << r
             << " scaling=" << scaling << " E_per_rank=" << num_experts_per_rank
+            << " tensors=" << total_expert_tensors
+            << " bytes_per_rank=" << local_bytes
             << " start_expert=" << start_expert_id
             << " intermediate_local=" << local_intermediate
             << " tp=" << tp_world;
@@ -1223,13 +1784,28 @@ std::optional<LoRARuntime::MoeExpertDelta> LoRARuntime::get_moe_expert_delta(
     uint64_t int_id,
     int32_t layer_index) {
   if (int_id == 0) return std::nullopt;
-  std::lock_guard g(materialise_mu_);
-  auto it = moe_expert_lora_pool_.find(int_id);
-  if (it == moe_expert_lora_pool_.end()) return std::nullopt;
+  const auto snapshot =
+      std::atomic_load_explicit(&moe_snapshot_, std::memory_order_acquire);
+  if (snapshot == nullptr) return std::nullopt;
+  auto it = snapshot->find(int_id);
+  if (it == snapshot->end()) return std::nullopt;
   auto lit = it->second.find(layer_index);
   if (lit == it->second.end()) return std::nullopt;
-  // Copy under the lock (see get_per_proj_delta).
+  // Value copy, no lock: the refcounted tensor handles keep this layer's
+  // weights alive even if an unload publishes a snapshot without them.
   return lit->second;
+}
+
+std::shared_ptr<const LoRARuntime::MoePoolMap> LoRARuntime::moe_snapshot()
+    const {
+  return std::atomic_load_explicit(&moe_snapshot_, std::memory_order_acquire);
+}
+
+void LoRARuntime::publish_moe_snapshot_locked() {
+  std::shared_ptr<const MoePoolMap> next =
+      std::make_shared<MoePoolMap>(moe_expert_lora_pool_);
+  std::atomic_store_explicit(
+      &moe_snapshot_, std::move(next), std::memory_order_release);
 }
 
 }  // namespace xllm

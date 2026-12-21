@@ -99,19 +99,18 @@ torch::Tensor LoRAColumnParallelLinearImpl::forward(torch::Tensor input) {
       }
     }
     if (single_adapter && sole_aid != 0) {
-      auto& runtime = LoRARuntime::instance();
       if (is_fused_gate_up_) {
-        const std::optional<LoRARuntime::ProjDelta> gate_pd =
-            runtime.get_per_proj_delta(sole_aid, ctx->layer_index, "gate_proj");
-        const std::optional<LoRARuntime::ProjDelta> up_pd =
-            runtime.get_per_proj_delta(sole_aid, ctx->layer_index, "up_proj");
-        if (!gate_pd.has_value() && !up_pd.has_value()) return y;
-        auto shrink_expand =
-            [&](const LoRARuntime::ProjDelta* pd) -> torch::Tensor {
-          if (pd == nullptr) {
-            return torch::zeros({input.size(0), inter_size_local_},
-                                input.options());
-          }
+        const LoRARuntime::ProjDelta* gate_pd =
+            find_lora_delta(ctx, sole_aid, ProjId::kGate);
+        const LoRARuntime::ProjDelta* up_pd =
+            find_lora_delta(ctx, sole_aid, ProjId::kUp);
+        if (gate_pd == nullptr && up_pd == nullptr) return y;
+        // The fused base output is [gate | up] on the last dim, so each
+        // present projection's delta goes straight into its slice. No zero
+        // filler or concat.
+        auto add_delta = [&](const LoRARuntime::ProjDelta* pd,
+                             int64_t y_offset) {
+          if (pd == nullptr) return;
           auto tmp = torch::matmul(input, pd->A.transpose(0, 1));
           torch::Tensor B_local = pd->B;
           if (tp_world_size_ > 1 && pd->B.size(0) > inter_size_local_) {
@@ -119,20 +118,18 @@ torch::Tensor LoRAColumnParallelLinearImpl::forward(torch::Tensor input) {
             B_local = pd->B.slice(0, start, start + inter_size_local_);
           }
           auto d = torch::matmul(tmp, B_local.transpose(0, 1));
-          return (d * pd->scaling).to(input.dtype());
+          d = (d * pd->scaling).to(input.dtype());
+          y.slice(1, y_offset, y_offset + inter_size_local_).add_(d);
         };
-        auto gate_delta =
-            shrink_expand(gate_pd.has_value() ? &*gate_pd : nullptr);
-        auto up_delta = shrink_expand(up_pd.has_value() ? &*up_pd : nullptr);
-        auto fused_delta = torch::cat({gate_delta, up_delta}, /*dim=*/-1);
-        y = y + fused_delta;
+        add_delta(gate_pd, /*y_offset=*/0);
+        add_delta(up_pd, inter_size_local_);
         return y;
       } else {
         // Single-proj branch (reserved). Not exercised in Qwen family
         // currently, but mirror the fast path for symmetry.
-        const std::optional<LoRARuntime::ProjDelta> pd =
-            runtime.get_per_proj_delta(sole_aid, ctx->layer_index, proj_name_);
-        if (!pd.has_value()) return y;
+        const LoRARuntime::ProjDelta* pd =
+            find_lora_delta(ctx, sole_aid, proj_id_from_name(proj_name_));
+        if (pd == nullptr) return y;
         auto tmp = torch::matmul(input, pd->A.transpose(0, 1));
         torch::Tensor B_local = pd->B;
         if (tp_world_size_ > 1 && pd->B.size(0) > out_size_local_) {
@@ -141,7 +138,7 @@ torch::Tensor LoRAColumnParallelLinearImpl::forward(torch::Tensor input) {
         }
         auto delta = torch::matmul(tmp, B_local.transpose(0, 1));
         delta = (delta * pd->scaling).to(y.dtype());
-        y = y + delta;
+        y.add_(delta);
         return y;
       }
     }
@@ -305,7 +302,45 @@ torch::Tensor LoRAColumnParallelLinearImpl::forward(torch::Tensor input) {
   } while (false);
 #endif  // USE_NPU
 
-  auto& runtime = LoRARuntime::instance();
+  // Grouped ATen path: one shrink/expand per adapter over its gathered
+  // tokens instead of one pair of matmuls per sequence. Grouping is built
+  // once per forward by the model and shared across layers.
+  if (ctx->group_plan != nullptr &&
+      ctx->group_plan->total_tokens == input.size(0)) {
+    for (const auto& group : ctx->group_plan->groups) {
+      const torch::Tensor& token_ids = group.token_ids;
+      auto x_group = input.index_select(0, token_ids);
+      auto add_delta = [&](const LoRARuntime::ProjDelta* pd,
+                           int64_t out_size,
+                           int64_t y_offset) {
+        if (pd == nullptr) return;
+        auto tmp = torch::matmul(x_group, pd->A.transpose(0, 1));
+        torch::Tensor B_local = pd->B;
+        if (tp_world_size_ > 1 && pd->B.size(0) > out_size) {
+          const int64_t start = tp_rank_ * out_size;
+          B_local = pd->B.slice(0, start, start + out_size);
+        }
+        auto d = torch::matmul(tmp, B_local.transpose(0, 1));
+        d = (d * pd->scaling).to(input.dtype());
+        y.slice(1, y_offset, y_offset + out_size).index_add_(0, token_ids, d);
+      };
+      if (is_fused_gate_up_) {
+        add_delta(find_lora_delta(ctx, group.adapter_id, ProjId::kGate),
+                  inter_size_local_,
+                  /*y_offset=*/0);
+        add_delta(find_lora_delta(ctx, group.adapter_id, ProjId::kUp),
+                  inter_size_local_,
+                  inter_size_local_);
+      } else {
+        add_delta(find_lora_delta(
+                      ctx, group.adapter_id, proj_id_from_name(proj_name_)),
+                  out_size_local_,
+                  /*y_offset=*/0);
+      }
+    }
+    return y;
+  }
+
   int64_t tok_off = 0;
 
   for (size_t seq_idx = 0; seq_idx < adapter_ids.size(); ++seq_idx) {
@@ -321,19 +356,18 @@ torch::Tensor LoRAColumnParallelLinearImpl::forward(torch::Tensor input) {
 
     if (is_fused_gate_up_) {
       // Fused gate_up: lookup gate_proj + up_proj deltas, concat.
-      const std::optional<LoRARuntime::ProjDelta> gate_pd =
-          runtime.get_per_proj_delta(aid, ctx->layer_index, "gate_proj");
-      const std::optional<LoRARuntime::ProjDelta> up_pd =
-          runtime.get_per_proj_delta(aid, ctx->layer_index, "up_proj");
-      if (!gate_pd.has_value() && !up_pd.has_value()) {
+      const LoRARuntime::ProjDelta* gate_pd =
+          find_lora_delta(ctx, aid, ProjId::kGate);
+      const LoRARuntime::ProjDelta* up_pd =
+          find_lora_delta(ctx, aid, ProjId::kUp);
+      if (gate_pd == nullptr && up_pd == nullptr) {
         tok_off += seq_len;
         continue;
       }
-      auto make_delta = [&](const LoRARuntime::ProjDelta* pd) -> torch::Tensor {
-        if (pd == nullptr) {
-          return torch::zeros({x_seq.size(0), inter_size_local_},
-                              x_seq.options());
-        }
+      // Direct slice adds into [gate | up]; no zero filler or concat.
+      auto y_view = y.slice(0, tok_off, tok_off + seq_len);
+      auto add_delta = [&](const LoRARuntime::ProjDelta* pd, int64_t y_offset) {
+        if (pd == nullptr) return;
         auto tmp = torch::matmul(x_seq, pd->A.transpose(0, 1));
         // TP shard: adapter's B is [inter_full, rank]. This rank owns
         // rows [tp_rank * inter_size_local_, +inter_size_local_).
@@ -343,18 +377,16 @@ torch::Tensor LoRAColumnParallelLinearImpl::forward(torch::Tensor input) {
           B_local = pd->B.slice(0, start, start + inter_size_local_);
         }
         auto d = torch::matmul(tmp, B_local.transpose(0, 1));
-        return (d * pd->scaling).to(x_seq.dtype());
+        d = (d * pd->scaling).to(x_seq.dtype());
+        y_view.slice(1, y_offset, y_offset + inter_size_local_).add_(d);
       };
-      auto gate_delta = make_delta(gate_pd.has_value() ? &*gate_pd : nullptr);
-      auto up_delta = make_delta(up_pd.has_value() ? &*up_pd : nullptr);
-      auto fused_delta = torch::cat({gate_delta, up_delta}, /*dim=*/-1);
-      auto y_view = y.slice(0, tok_off, tok_off + seq_len);
-      y_view.copy_(y_view + fused_delta);
+      add_delta(gate_pd, /*y_offset=*/0);
+      add_delta(up_pd, inter_size_local_);
     } else {
       // Single proj (future use — reserved). Not applicable to Qwen for now.
-      const std::optional<LoRARuntime::ProjDelta> pd =
-          runtime.get_per_proj_delta(aid, ctx->layer_index, proj_name_);
-      if (!pd.has_value()) {
+      const LoRARuntime::ProjDelta* pd =
+          find_lora_delta(ctx, aid, proj_id_from_name(proj_name_));
+      if (pd == nullptr) {
         tok_off += seq_len;
         continue;
       }
@@ -369,7 +401,7 @@ torch::Tensor LoRAColumnParallelLinearImpl::forward(torch::Tensor input) {
       auto delta = torch::matmul(tmp, B_local.transpose(0, 1));
       delta = (delta * pd->scaling).to(y.dtype());
       auto y_view = y.slice(0, tok_off, tok_off + seq_len);
-      y_view.copy_(y_view + delta);
+      y_view.add_(delta);
     }
     tok_off += seq_len;
   }

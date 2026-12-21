@@ -46,6 +46,9 @@ limitations under the License.
 #include "framework/config/eplb_config.h"
 #include "framework/config/kernel_config.h"
 #include "framework/config/scheduler_config.h"
+#include "framework/lora/ascendc/xllm_lora_ascendc_binding.h"
+#include "framework/lora/lora_context.h"
+#include "framework/lora/lora_runtime.h"
 #include "framework/parallel_state/mega_moe_comm_resource.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "kernels/ops_api.h"
@@ -75,6 +78,180 @@ class PreselectedExpertsGuard {
  private:
   MemberType& member_;
 };
+
+// ---- Routed-expert LoRA (M2) --------------------------------------------
+//
+// Expert deltas are applied in two stages, matching PEFT semantics (and
+// vLLM's apply_w13 / apply_w2):
+//   gemm1_out (gate|up) += scaling * (x @ A_e^T) @ B_e^T     (before SwiGLU)
+//   gemm2_out (down)    += scaling * (act @ A_e^T) @ B_e^T   (act = SwiGLU out)
+// Expanded rows are grouped by local expert, so the per-row expert id is
+// repeat_interleave(arange(E_local), group_list). Gathering each row's A/B
+// and batching the matmuls keeps this free of a per-expert loop; rows are
+// chunked to bound the gather's temporary memory.
+// Distinct, non-zero adapters present in this batch. The per-token mapping
+// (adapter_ids_per_token -> combine_idx) decides which expanded rows each
+// adapter owns, so a batch can mix adapters and base/padding rows without
+// assuming one adapter for the whole gathered input.
+std::vector<uint64_t> active_expert_adapters() {
+  const auto* ctx = current_lora_context();
+  if (ctx == nullptr || ctx->adapter_ids == nullptr) {
+    return {};
+  }
+  std::vector<uint64_t> out;
+  for (uint64_t id : *ctx->adapter_ids) {
+    if (id != 0 && std::find(out.begin(), out.end(), id) == out.end()) {
+      out.push_back(id);
+    }
+  }
+  return out;
+}
+
+constexpr int64_t kMoeLoraChunk = 1024;
+
+// tmp[r] = scaling * (x[row_ids[r]] @ A[e_ids[r]]^T), per chunk of rows.
+// row_ids selects the expanded rows this rank actually owns; with EP the
+// routing buffer is padded to tokens*topk and the tail must be skipped.
+torch::Tensor grouped_shrink(const torch::Tensor& x,        // [rows, H]
+                             const torch::Tensor& row_ids,  // [R] int64
+                             const torch::Tensor& a,        // [E, r, H]
+                             const torch::Tensor& e_ids,    // [R] int64
+                             double scaling) {
+  auto tmp = torch::empty({row_ids.size(0), a.size(1)}, x.options());
+  for (int64_t start = 0; start < row_ids.size(0); start += kMoeLoraChunk) {
+    const int64_t len = std::min(kMoeLoraChunk, row_ids.size(0) - start);
+    auto ids = e_ids.slice(0, start, start + len);
+    auto rows = row_ids.slice(0, start, start + len);
+    auto xs = x.index_select(0, rows).contiguous();       // [L, H]
+    auto ws = a.index_select(0, ids).contiguous();        // [L, r, H]
+    auto t = torch::bmm(ws, xs.unsqueeze(2)).squeeze(2);  // [L, r]
+    tmp.slice(0, start, start + len).copy_(t * scaling);
+  }
+  return tmp;
+}
+
+// y[row_ids[r], offset:offset+out] += tmp[r] @ B[e_ids[r]]^T, per chunk.
+void grouped_expand_add(const torch::Tensor& tmp,      // [R, r]
+                        const torch::Tensor& b,        // [E, out, r]
+                        const torch::Tensor& row_ids,  // [R] int64
+                        const torch::Tensor& e_ids,    // [R] int64
+                        torch::Tensor& y,              // [rows, full]
+                        int64_t slice_offset) {
+  const int64_t out_size = b.size(1);
+  auto y_slice = y.slice(1, slice_offset, slice_offset + out_size);
+  for (int64_t start = 0; start < tmp.size(0); start += kMoeLoraChunk) {
+    const int64_t len = std::min(kMoeLoraChunk, tmp.size(0) - start);
+    auto ids = e_ids.slice(0, start, start + len);
+    auto rows = row_ids.slice(0, start, start + len);
+    auto ws = b.index_select(0, ids).contiguous();            // [L, out, r]
+    auto ts = tmp.slice(0, start, start + len).contiguous();  // [L, r]
+    auto d = torch::bmm(ws, ts.unsqueeze(2)).squeeze(2);      // [L, out]
+    y_slice.index_add_(0, rows, d.to(y.dtype()));
+  }
+}
+
+// AscendC bgmv path: one shrink + one expand kernel per projection. The
+// kernel indexes the stacked per-expert weights internally, so there is no
+// weight gather and no chunk loop.
+bool use_bgmv_for_moe_lora(int64_t rank) {
+  if (rank <= 0 || rank > 64) return false;  // kernel rank ceiling
+  // Opt-in: measured slower than the ATen path for MoE (the per-call kernel
+  // overhead dominates the tiny per-layer workloads). Kept for evaluation
+  // with future kernel versions.
+  if (std::getenv("ENABLE_MOE_LORA_BGMV") == nullptr) return false;
+  static const bool available = [] {
+    const bool ok = xllm::bgmv_kernels_available();
+    LOG_FIRST_N(INFO, 1) << "[MoE LoRA] AscendC bgmv kernels "
+                         << (ok ? "available" : "unavailable")
+                         << "; expert deltas use "
+                         << (ok ? "bgmv" : "the ATen fallback");
+    return ok;
+  }();
+  return available;
+}
+
+void bgmv_apply_proj(const torch::Tensor& x,
+                     const torch::Tensor& row_ids,
+                     const torch::Tensor& e_ids,
+                     const torch::Tensor& a,  // [E, r, H]
+                     const torch::Tensor& b,  // [E, out, r]
+                     float scaling,
+                     torch::Tensor& y,
+                     int64_t slice_offset) {
+  const int64_t rows = row_ids.size(0);
+  auto xg = x.index_select(0, row_ids).contiguous();  // [S, H]
+  auto tmp =
+      torch::zeros({rows, a.size(1)}, xg.options().dtype(torch::kFloat32));
+  xllm::bgmv_shrink(xg, a, e_ids, tmp, static_cast<double>(scaling));
+  auto d = torch::zeros({rows, b.size(1)}, xg.options());
+  xllm::bgmv_expand(tmp, b, e_ids, d, /*slice_offset=*/0, b.size(1));
+  y.slice(1, slice_offset, slice_offset + b.size(1))
+      .index_add_(0, row_ids, d.to(y.dtype()));
+}
+
+void apply_w13_lora(const torch::Tensor& x,
+                    torch::Tensor& gemm1_out,
+                    const torch::Tensor& row_ids,
+                    const torch::Tensor& e_ids,
+                    const LoRARuntime::MoeExpertDelta& d,
+                    int64_t inter_local) {
+  const double scaling = static_cast<double>(d.scaling);
+  const bool bgmv = use_bgmv_for_moe_lora(d.r);
+  if (d.A_gate.defined() && d.B_gate.defined()) {
+    if (bgmv) {
+      bgmv_apply_proj(x,
+                      row_ids,
+                      e_ids,
+                      d.A_gate,
+                      d.B_gate,
+                      static_cast<float>(d.scaling),
+                      gemm1_out,
+                      /*slice_offset=*/0);
+    } else {
+      auto tmp = grouped_shrink(x, row_ids, d.A_gate, e_ids, scaling);
+      grouped_expand_add(
+          tmp, d.B_gate, row_ids, e_ids, gemm1_out, /*slice_offset=*/0);
+    }
+  }
+  if (d.A_up.defined() && d.B_up.defined()) {
+    if (bgmv) {
+      bgmv_apply_proj(x,
+                      row_ids,
+                      e_ids,
+                      d.A_up,
+                      d.B_up,
+                      static_cast<float>(d.scaling),
+                      gemm1_out,
+                      inter_local);
+    } else {
+      auto tmp = grouped_shrink(x, row_ids, d.A_up, e_ids, scaling);
+      grouped_expand_add(tmp, d.B_up, row_ids, e_ids, gemm1_out, inter_local);
+    }
+  }
+}
+
+void apply_w2_lora(const torch::Tensor& act,
+                   torch::Tensor& gemm2_out,
+                   const torch::Tensor& row_ids,
+                   const torch::Tensor& e_ids,
+                   const LoRARuntime::MoeExpertDelta& d) {
+  if (d.A_down.defined() && d.B_down.defined()) {
+    if (use_bgmv_for_moe_lora(d.r)) {
+      bgmv_apply_proj(act,
+                      row_ids,
+                      e_ids,
+                      d.A_down,
+                      d.B_down,
+                      static_cast<float>(d.scaling),
+                      gemm2_out,
+                      /*slice_offset=*/0);
+    } else {
+      auto tmp = grouped_shrink(act, row_ids, d.A_down, e_ids, d.scaling);
+      grouped_expand_add(
+          tmp, d.B_down, row_ids, e_ids, gemm2_out, /*slice_offset=*/0);
+    }
+  }
+}
 
 }  // namespace
 
@@ -2100,6 +2277,51 @@ torch::Tensor FusedMoEImpl::forward_expert(
     bool use_mega_moe,
     const std::optional<torch::Tensor>& prequantized_scale,
     std::optional<torch::ScalarType> output_dtype) {
+  // Routed-expert LoRA. The unquantized grouped-GEMM path applies deltas per
+  // token: adapter ids come from the frame, expanded rows map back to tokens
+  // through combine_idx, and each adapter owns only its rows. v0 does not
+  // support mega_moe / quantized / EPLB remap; those paths log a bounded
+  // warning instead of silently dropping deltas.
+  const auto* lora_ctx = current_lora_context();
+  const std::vector<uint64_t> expert_adapters = active_expert_adapters();
+  // Only adapters that actually carry an expert delta for this layer take the
+  // expert path. Attention-only adapters are common on MoE models and must not
+  // build row masks / call nonzero here.
+  std::vector<std::pair<uint64_t, LoRARuntime::MoeExpertDelta>> expert_deltas;
+  if (lora_ctx != nullptr && lora_ctx->layer_index >= 0) {
+    for (uint64_t aid : expert_adapters) {
+      auto delta = LoRARuntime::instance().get_moe_expert_delta(
+          aid, lora_ctx->layer_index);
+      if (delta.has_value()) {
+        expert_deltas.emplace_back(aid, std::move(*delta));
+      }
+    }
+  }
+  const bool expert_lora_path_supported =
+      !use_mega_moe &&
+      !is_w8a8_dynamic_quant_method(resolved_moe_quant_method_) &&
+      !is_w4a8_dynamic_quant_method(resolved_moe_quant_method_) &&
+      !enable_eplb_;
+  bool apply_expert_lora =
+      !expert_deltas.empty() && expert_lora_path_supported;
+  if (!expert_deltas.empty() && !expert_lora_path_supported) {
+    LOG_FIRST_N(WARNING, 5)
+        << "[MoE LoRA] expert deltas are not applied on this MoE path "
+           "(mega_moe / quantized / EPLB); layer="
+        << (lora_ctx != nullptr ? lora_ctx->layer_index : -1);
+  }
+  if (apply_expert_lora && parallel_args_.dp_size() > 1) {
+    // FusedMoE gathered hidden states from the other DP ranks, but the LoRA
+    // frame only carries this rank's adapter ids. Expert adapters are refused
+    // at load time for dp_size>1; this guard keeps a stale install from
+    // adapting remote tokens with the local adapter.
+    LOG_FIRST_N(ERROR, 5)
+        << "[MoE LoRA] expert deltas are not applied when FusedMoE gathers "
+           "DP inputs (dp_size="
+        << parallel_args_.dp_size()
+        << "); expert adapters must be loaded with dp_size=1";
+    apply_expert_lora = false;
+  }
   if (use_mega_moe) {
     auto output = forward_mega_moe(hidden_states, router_logits, input_params);
     if (shared_output.has_value()) {
@@ -2134,6 +2356,106 @@ torch::Tensor FusedMoEImpl::forward_expert(
                                                       selected_expert_info,
                                                       input_params,
                                                       prequantized_scale);
+
+  struct ExpertLoraPlan {
+    uint64_t adapter_id = 0;
+    LoRARuntime::MoeExpertDelta delta;
+    torch::Tensor row_ids;     // expanded rows this adapter owns
+    torch::Tensor expert_ids;  // local expert id per owned row
+  };
+  std::vector<ExpertLoraPlan> expert_lora_plans;
+  if (apply_expert_lora) {
+    const auto& counts = selected_expert_info.token_count_slice;
+    CHECK_EQ(counts.size(0), local_physical_experts_num())
+        << "group_list length must equal local physical experts";
+    // Per-row expert id from the group sizes. cumsum + searchsorted avoids
+    // repeat_interleave's output_size contract (the NPU kernel left
+    // uninitialised rows when the hint did not match counts.sum(), which
+    // produced out-of-range gather indices and killed the process).
+    const int64_t rows = expand_hidden_states.size(0);
+    auto cusum = counts.cumsum(/*dim=*/0);
+    torch::Tensor owned_row_ids;
+    if (parallel_args_.ep_size() > 1) {
+      // EP routing pads the expanded buffer to tokens*topk; this rank owns
+      // only the prefix covering its local expert matches. Processing just
+      // that prefix skips padding rows entirely.
+      auto owned = torch::arange(0, rows, counts.options())
+                       .lt(cusum.select(0, counts.size(0) - 1));
+      owned_row_ids = torch::nonzero(owned).squeeze(1);
+    } else {
+      // EP=1: every routed row is local, so there is no padding to skip.
+      owned_row_ids = torch::arange(0, rows, counts.options());
+    }
+    auto owned_expert_ids = torch::searchsorted(cusum,
+                                                owned_row_ids,
+                                                /*out_int32=*/false,
+                                                /*right=*/true)
+                                .clamp(0, counts.size(0) - 1);
+    CHECK_EQ(owned_expert_ids.numel(), owned_row_ids.size(0))
+        << "expert LoRA row routing mismatch: ids="
+        << owned_expert_ids.numel()
+        << " owned_rows=" << owned_row_ids.size(0);
+
+    const torch::Tensor* per_token =
+        (lora_ctx != nullptr) ? lora_ctx->adapter_ids_per_token : nullptr;
+    const int64_t num_tokens = hidden_states_2d.size(0);
+    CHECK(per_token != nullptr && per_token->defined() &&
+          per_token->numel() == num_tokens)
+        << "per-token adapter ids missing or mismatched: numel="
+        << ((per_token != nullptr && per_token->defined())
+                ? per_token->numel()
+                : -1)
+        << " tokens=" << num_tokens
+        << " layer=" << (lora_ctx != nullptr ? lora_ctx->layer_index : -1);
+    if (owned_row_ids.numel() > 0) {
+      // combine_idx maps each expanded row back to its source token; the
+      // per-token adapter id then selects which rows each adapter owns.
+      // combine_idx is the expanded row id (token * topk + slot), not the
+      // token id. Divide by topk before indexing the per-token adapter table;
+      // passing row ids directly made GatherV3 assert index 87 out of range
+      // [0, 11) for an 11-token batch.
+      auto row_tokens =
+          torch::floor_divide(
+              selected_expert_info.combine_idx.index_select(0, owned_row_ids)
+                  .to(torch::kInt64),
+              topk_);
+      auto row_adapters = per_token->index_select(0, row_tokens);
+      for (auto& [aid, delta] : expert_deltas) {
+        const int64_t weight_experts =
+            delta.A_gate.defined()
+                ? delta.A_gate.size(0)
+                : (delta.A_down.defined() ? delta.A_down.size(0) : -1);
+        if (weight_experts >= 0 && weight_experts != counts.size(0)) {
+          LOG_FIRST_N(WARNING, 5)
+              << "[MoE LoRA] expert weight count " << weight_experts
+              << " != local routed experts " << counts.size(0)
+              << "; skipping adapter " << aid << " at layer "
+              << lora_ctx->layer_index;
+          continue;
+        }
+        // Production fast path: EP=1 and every sequence in the batch is this
+        // adapter, so every owned row belongs to it. Skip the device-side
+        // nonzero entirely.
+        const bool whole_batch =
+            parallel_args_.ep_size() == 1 && lora_ctx->adapter_ids != nullptr &&
+            std::all_of(lora_ctx->adapter_ids->begin(),
+                        lora_ctx->adapter_ids->end(),
+                        [aid](uint64_t id) { return id == aid; });
+        if (whole_batch) {
+          expert_lora_plans.push_back(
+              {aid, std::move(delta), owned_row_ids, owned_expert_ids});
+          continue;
+        }
+        auto idx =
+            torch::nonzero(row_adapters == static_cast<int64_t>(aid)).squeeze(1);
+        if (idx.numel() == 0) continue;
+        expert_lora_plans.push_back({aid,
+                                     std::move(delta),
+                                     owned_row_ids.index_select(0, idx),
+                                     owned_expert_ids.index_select(0, idx)});
+      }
+    }
+  }
 
   torch::Tensor gemm1_out;
   torch::Tensor gemm2_out;
@@ -2325,6 +2647,24 @@ torch::Tensor FusedMoEImpl::forward_expert(
       gemm1_out = xllm::kernel::group_gemm(group_gemm_params);
     }
 
+    // Gate/up LoRA deltas must land before SwiGLU so the activation sees the
+    // adapted projections, matching PEFT. Each adapter owns only the rows
+    // whose per-token adapter id matches, so a mixed batch applies every
+    // adapter exactly once per owned row.
+    for (const auto& plan : expert_lora_plans) {
+      LOG_FIRST_N(INFO, 10) << "[MoE LoRA] applying expert deltas layer="
+                            << (lora_ctx != nullptr ? lora_ctx->layer_index : -1)
+                            << " owned_rows=" << plan.row_ids.size(0) << "/"
+                            << expand_hidden_states.size(0)
+                            << " adapter=" << plan.adapter_id;
+      apply_w13_lora(expand_hidden_states,
+                     gemm1_out,
+                     plan.row_ids,
+                     plan.expert_ids,
+                     plan.delta,
+                     local_intermediate_size_);
+    }
+
     // Step 5: activation
     torch::Tensor act_out;
     act_->forward(gemm1_out, act_out);
@@ -2344,6 +2684,16 @@ torch::Tensor FusedMoEImpl::forward_expert(
       group_gemm_params.group_type = 0;
       group_gemm_params.group_list_type = 1;
       gemm2_out = xllm::kernel::group_gemm(group_gemm_params);
+    }
+
+    // Down LoRA operates on the (already gate/up-adapted) activation, so it is
+    // applied to the second GEMM output before the combine.
+    for (const auto& plan : expert_lora_plans) {
+      apply_w2_lora(act_out,
+                    gemm2_out,
+                    plan.row_ids,
+                    plan.expert_ids,
+                    plan.delta);
     }
   }
 

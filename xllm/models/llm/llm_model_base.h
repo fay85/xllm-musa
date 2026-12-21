@@ -99,6 +99,7 @@ class LlmModelImplBase : public torch::nn::Module {
     lora_frame.adapter_ids = &modified_input_params.adapter_ids;
     lora_frame.adapter_ids_per_token =
         &modified_input_params.adapter_ids_per_token;
+    lora_frame.snapshot = LoRARuntime::instance().snapshot();
     // The QKV / column / row wrappers slice the [num_tokens, hidden] hidden
     // state into per-seq chunks with q_seq_lens_vec; without it the first
     // guard in every wrapper rejects the batch and the delta silently
@@ -112,6 +113,10 @@ class LlmModelImplBase : public torch::nn::Module {
       lora_q_seq_lens.emplace_back(length);
     }
     lora_frame.q_seq_lens_vec = &lora_q_seq_lens;
+    // Mixed-adapter / base+adapter batches: group tokens by adapter once so
+    // every wrapper runs one shrink/expand per adapter, not per sequence.
+    lora_frame.group_plan = build_lora_group_plan(
+        modified_input_params.adapter_ids, lora_q_seq_lens, h.size(0), h);
     LoRAScope _lora_scope(lora_frame);
 
     std::optional<torch::Tensor> residual;

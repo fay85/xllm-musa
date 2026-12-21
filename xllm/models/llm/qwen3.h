@@ -152,11 +152,32 @@ class QWen3ModelImplBase : public LlmModelImplBase<DecoderLayer> {
           apply_mrope(positions);
     }
 
+    // Multi-tenant LoRA: this model has its own forward loop, so push the
+    // routing frame here (mirrors LlmModelImplBase::forward). Without it every
+    // LoRA wrapper sees an empty context and silently runs base.
+    LoRAContextFrame lora_frame;
+    lora_frame.adapter_ids = &input_params_new.adapter_ids;
+    lora_frame.adapter_ids_per_token = &input_params_new.adapter_ids_per_token;
+    lora_frame.snapshot = LoRARuntime::instance().snapshot();
+    std::vector<int32_t> lora_q_seq_lens;
+    lora_q_seq_lens.reserve(input_params_new.adapter_ids.size());
+    for (size_t i = 0; i < input_params_new.adapter_ids.size(); ++i) {
+      const int32_t length =
+          input_params_new.get_q_seq_len(static_cast<int32_t>(i));
+      CHECK_GE(length, 0);
+      lora_q_seq_lens.emplace_back(length);
+    }
+    lora_frame.q_seq_lens_vec = &lora_q_seq_lens;
+    lora_frame.group_plan = build_lora_group_plan(
+        input_params_new.adapter_ids, lora_q_seq_lens, h.size(0), h);
+    LoRAScope _lora_scope(lora_frame);
+
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
       if (!input_params_new.synchronize_layer(static_cast<uint32_t>(i))) {
         return ModelOutput();
       }
+      set_lora_context_layer(static_cast<int32_t>(i));
 #if defined(USE_CUDA)
       attn_metadata.plan_info->layer_id = i;
 #endif

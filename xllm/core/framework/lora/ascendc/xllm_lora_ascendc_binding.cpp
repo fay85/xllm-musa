@@ -191,6 +191,17 @@ void* current_stream() { return c10_npu::getCurrentNPUStream().stream(); }
 
 }  // namespace
 
+bool bgmv_kernels_available() {
+  try {
+    ensure_loaded();
+    return syms().bgmv_shrink != nullptr && syms().bgmv_expand != nullptr;
+  } catch (...) {
+    // Missing .so / symbols are a normal fallback condition for callers that
+    // can use an ATen path instead.
+    return false;
+  }
+}
+
 // -- Op wrappers ---------------------------------------------------------
 
 void bgmv_shrink(torch::Tensor x,

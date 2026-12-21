@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <utility>
 
+#include "core/framework/lora/lora_runtime.h"
+
 namespace xllm {
 namespace layer {
 
@@ -61,6 +63,21 @@ Qwen2DecoderLayerImpl::Qwen2DecoderLayerImpl(
                                   parallel_args_.tp_group_,
                                   options,
                                   mlp_module_prefix));
+
+  // Qwen2Attention and DenseMLP are LoRA-wrapped drop-ins in this build, so
+  // every layer of this model family really consumes q/k/v/o and
+  // gate/up/down deltas. Register the plan so an adapter targeting anything
+  // else is rejected at load time instead of silently running base.
+  if (layer_id >= 0) {
+    LoRARuntime& lora_runtime = LoRARuntime::instance();
+    lora_runtime.register_consumer(layer_id, ProjId::kQ);
+    lora_runtime.register_consumer(layer_id, ProjId::kK);
+    lora_runtime.register_consumer(layer_id, ProjId::kV);
+    lora_runtime.register_consumer(layer_id, ProjId::kO);
+    lora_runtime.register_consumer(layer_id, ProjId::kGate);
+    lora_runtime.register_consumer(layer_id, ProjId::kUp);
+    lora_runtime.register_consumer(layer_id, ProjId::kDown);
+  }
 
   use_dflash2_conv_ = is_dflash2_draft_model_type(model_args.model_type());
   if (use_dflash2_conv_) {

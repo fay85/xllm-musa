@@ -79,7 +79,7 @@ namespace {
 // (no context, all-base ids, or adapters that simply have no weights for
 // this proj, e.g. qkv-only adapters hitting down_proj) can take the base's
 // full 2-arg sharded path safely.
-bool lora_delta_would_apply(const std::string& proj_name) {
+bool lora_delta_would_apply(ProjId proj_id) {
   const auto* ctx = current_lora_context();
   if (ctx == nullptr || ctx->adapter_ids == nullptr ||
       ctx->q_seq_lens_vec == nullptr || ctx->layer_index < 0) {
@@ -90,10 +90,8 @@ bool lora_delta_would_apply(const std::string& proj_name) {
       adapter_ids.size() != ctx->q_seq_lens_vec->size()) {
     return false;
   }
-  auto& runtime = LoRARuntime::instance();
   for (auto id : adapter_ids) {
-    if (id != 0 && runtime.get_per_proj_delta(
-                       id, ctx->layer_index, proj_name) != std::nullopt) {
+    if (id != 0 && find_lora_delta(ctx, id, proj_id) != nullptr) {
       return true;
     }
   }
@@ -124,7 +122,7 @@ torch::Tensor LoRARowParallelLinearImpl::forward(
   // apply no delta take the base's 2-arg overload unchanged - the
   // flash_comm1 fc1 semantics (MMRS fusion attempt, pad + reduce-scatter)
   // are exactly the base's.
-  if (!lora_delta_would_apply(proj_name_)) {
+  if (!lora_delta_would_apply(proj_id_from_name(proj_name_))) {
     torch::Tensor y = base_->forward(input, reduce_mode);
     // Fused-AR bookkeeping from the 1-arg path: the base was constructed
     // with enable_result_reduction=false, so ALL_REDUCE/NONE return an
@@ -247,10 +245,9 @@ torch::Tensor LoRARowParallelLinearImpl::forward(torch::Tensor input) {
       }
     }
     if (single_adapter && sole_aid != 0) {
-      auto& runtime = LoRARuntime::instance();
-      const std::optional<LoRARuntime::ProjDelta> pd =
-          runtime.get_per_proj_delta(sole_aid, ctx->layer_index, proj_name_);
-      if (!pd.has_value()) {
+      const LoRARuntime::ProjDelta* pd =
+          find_lora_delta(ctx, sole_aid, proj_id_from_name(proj_name_));
+      if (pd == nullptr) {
         if (wrapper_owns_reduction_ && pg != nullptr) {
           y = xllm::parallel_state::reduce(y, pg);
         }
@@ -277,7 +274,7 @@ torch::Tensor LoRARowParallelLinearImpl::forward(torch::Tensor input) {
         delta = torch::matmul(tmp, pd->B.transpose(0, 1));
       }
       delta = (delta * pd->scaling).to(y.dtype());
-      y = y + delta;
+      y.add_(delta);
       if (wrapper_owns_reduction_ && pg != nullptr) {
         y = xllm::parallel_state::reduce(y, pg);
       }
@@ -436,12 +433,47 @@ torch::Tensor LoRARowParallelLinearImpl::forward(torch::Tensor input) {
   } while (false);
 #endif  // USE_NPU
 
+  // Grouped ATen path: one shrink/expand per adapter over its gathered
+  // tokens instead of one pair of matmuls (and, in legacy mode, one
+  // all-reduce) per sequence. Grouping is built once per forward by the
+  // model and shared across layers.
+  if (ctx->group_plan != nullptr &&
+      ctx->group_plan->total_tokens == input.size(0)) {
+    for (const auto& group : ctx->group_plan->groups) {
+      const LoRARuntime::ProjDelta* pd =
+          find_lora_delta(ctx, group.adapter_id, proj_id_from_name(proj_name_));
+      if (pd == nullptr) continue;
+      const torch::Tensor& token_ids = group.token_ids;
+      auto x_group = input.index_select(0, token_ids);
+      torch::Tensor A_local = pd->A;
+      if (tp_world_size_ > 1 && pd->A.size(1) > in_features_local_) {
+        const int64_t start = tp_rank_ * in_features_local_;
+        A_local = pd->A.slice(1, start, start + in_features_local_);
+      }
+      auto tmp = torch::matmul(x_group, A_local.transpose(0, 1));
+      torch::Tensor delta;
+      if (wrapper_owns_reduction_) {
+        delta = torch::matmul(tmp, pd->B.transpose(0, 1));
+      } else {
+        if (tp_world_size_ > 1 && pg != nullptr) {
+          tmp = xllm::parallel_state::reduce(tmp, pg);
+        }
+        delta = torch::matmul(tmp, pd->B.transpose(0, 1));
+      }
+      delta = (delta * pd->scaling).to(y.dtype());
+      y.index_add_(0, token_ids, delta);
+    }
+    if (wrapper_owns_reduction_ && pg != nullptr) {
+      y = xllm::parallel_state::reduce(y, pg);
+    }
+    return y;
+  }
+
   // Slow path: per-seq, one all-reduce per adapter-bearing seq in fallback
   // mode, or deferred to a single reduction at the end in fused mode. Fused
   // mode issues 1 collective per proj per layer for an N-seq batch; fallback
   // issues N. Interleaved base + adapter seqs are still the main cost driver;
   // adapter-affinity batching at the gateway helps.
-  auto& runtime = LoRARuntime::instance();
   int64_t tok_off = 0;
   for (size_t seq_idx = 0; seq_idx < adapter_ids.size(); ++seq_idx) {
     const int32_t seq_len = q_seq_lens[seq_idx];
@@ -452,9 +484,9 @@ torch::Tensor LoRARowParallelLinearImpl::forward(torch::Tensor input) {
       continue;
     }
 
-    const std::optional<LoRARuntime::ProjDelta> pd =
-        runtime.get_per_proj_delta(aid, ctx->layer_index, proj_name_);
-    if (!pd.has_value()) {
+    const LoRARuntime::ProjDelta* pd =
+        find_lora_delta(ctx, aid, proj_id_from_name(proj_name_));
+    if (pd == nullptr) {
       tok_off += seq_len;
       continue;
     }
@@ -480,7 +512,7 @@ torch::Tensor LoRARowParallelLinearImpl::forward(torch::Tensor input) {
     delta = (delta * pd->scaling).to(y.dtype());
 
     auto y_view = y.slice(0, tok_off, tok_off + seq_len);
-    y_view.copy_(y_view + delta);
+    y_view.add_(delta);
     tok_off += seq_len;
   }
   if (wrapper_owns_reduction_ && pg != nullptr) {

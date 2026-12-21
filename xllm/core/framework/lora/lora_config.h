@@ -88,6 +88,13 @@ class LoRAConfig {
   // false, only the static --lora-modules set is served.
   bool allow_runtime_lora_updating = true;
 
+  // Opt-in: store only this rank's local TP shard of the attention LoRA
+  // weights at install time. Disabled by default because the contiguous local
+  // shard can change BF16 matmul reduction order versus the non-contiguous
+  // full-tensor slice, so it is not guaranteed to be bit-identical to the
+  // forward-time slicing path.
+  bool enable_lora_tp_shard = false;
+
   // Adapter-affinity batching. The scheduler keeps the number of distinct
   // adapter ids in a decode batch at or below max_loras_per_batch, so
   // requests that would push the batch onto the mixed-adapter slow path are
@@ -123,5 +130,8 @@ DECLARE_int32(max_lora_rank);
 DECLARE_string(lora_target_modules);
 DECLARE_string(lora_modules);
 DECLARE_bool(allow_runtime_lora_updating);
+DECLARE_bool(enable_lora_tp_shard);
+DECLARE_bool(lora_allow_partial_consumers);
+DECLARE_int64(lora_moe_expert_max_bytes_per_rank);
 DECLARE_bool(enable_lora_row_parallel_all_reduce);
 DECLARE_bool(enable_lora_row_parallel_fused_ar);

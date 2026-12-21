@@ -71,14 +71,9 @@ std::optional<LoRAAdapter> LoRAAdapterLoader::load(const LoRARequest& req) {
   if (!load_weights(weights_path.string(), &adapter)) {
     return std::nullopt;
   }
-  for (const auto& [key, tensor] : adapter.tensors) {
-    if (key.find(".experts.") != std::string::npos) {
-      LOG(ERROR) << "[LoRAAdapterLoader] '" << req.lora_name
-                 << "': MoE expert LoRA forward is not implemented; "
-                    "refusing an adapter that would silently ignore weights";
-      return std::nullopt;
-    }
-  }
+  // MoE expert tensors are kept: the per-proj installer skips them and
+  // install_static_adapter_on_moe_experts stores this rank's experts after
+  // its reachability/admission checks.
 
   LOG(INFO) << "[LoRAAdapterLoader] loaded '" << req.lora_name
             << "' r=" << adapter.r << " scaling=" << adapter.scaling

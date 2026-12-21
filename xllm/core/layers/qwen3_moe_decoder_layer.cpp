@@ -21,6 +21,8 @@ limitations under the License.
 
 #include "common/global_flags.h"
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/lora/lora_runtime.h"
+#include "layers/common/dp_utils.h"
 
 namespace xllm {
 namespace layer {
@@ -75,6 +77,13 @@ Qwen3MoeDecoderLayerImpl::Qwen3MoeDecoderLayerImpl(const ModelContext& context,
 
   // Initialize attention layers
   attention_ = register_module(/*name=*/"self_attn", Qwen3Attention(context));
+  // Qwen3Attention inherits Qwen2AttentionImpl, so qkv_proj/o_proj keep the
+  // LoRA wrappers; register the attention consumers for this layer.
+  LoRARuntime& lora_runtime = LoRARuntime::instance();
+  lora_runtime.register_consumer(layer_id, ProjId::kQ);
+  lora_runtime.register_consumer(layer_id, ProjId::kK);
+  lora_runtime.register_consumer(layer_id, ProjId::kV);
+  lora_runtime.register_consumer(layer_id, ProjId::kO);
 
   // Initialize norm layers
   input_norm_ = register_module(
@@ -91,6 +100,11 @@ Qwen3MoeDecoderLayerImpl::Qwen3MoeDecoderLayerImpl(const ModelContext& context,
         register_module("mlp",
                         create_fused_moe_from_context<FusedMoE, FusedMoEImpl>(
                             context, FusedMoEArgs{.is_gated = true}));
+    // Routed-expert LoRA consumers (separate from the shared-expert dense
+    // consumers registered after the if/else).
+    lora_runtime.register_expert_consumer(layer_id, ProjId::kGate);
+    lora_runtime.register_expert_consumer(layer_id, ProjId::kUp);
+    lora_runtime.register_expert_consumer(layer_id, ProjId::kDown);
   } else {
     const std::string mlp_module_prefix =
         "model.layers." + std::to_string(layer_id) + ".mlp";
@@ -106,6 +120,13 @@ Qwen3MoeDecoderLayerImpl::Qwen3MoeDecoderLayerImpl(const ModelContext& context,
                                     options,
                                     mlp_module_prefix));
   }
+  // Both MLP flavours consume gate/up/down deltas: the dense branch through
+  // DenseMLP, and MoE layers through the shared expert inside FusedMoE.
+  // Routed experts have no LoRA consumer yet (the per-proj installer refuses
+  // ".experts." keys), so these registrations cover the shared-expert path.
+  lora_runtime.register_consumer(layer_id, ProjId::kGate);
+  lora_runtime.register_consumer(layer_id, ProjId::kUp);
+  lora_runtime.register_consumer(layer_id, ProjId::kDown);
 }
 
 void Qwen3MoeDecoderLayerImpl::load_state_dict(const StateDict& state_dict) {

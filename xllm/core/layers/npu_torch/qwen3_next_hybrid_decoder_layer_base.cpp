@@ -20,6 +20,7 @@ limitations under the License.
 #include <tuple>
 
 #include "common/flash_comm1_context.h"
+#include "core/framework/lora/lora_runtime.h"
 
 namespace xllm {
 namespace layer {
@@ -41,6 +42,14 @@ Qwen3HybridDecoderLayerImplBase::Qwen3HybridDecoderLayerImplBase(
         "self_attn",
         Qwen3NextAttention(
             model_args, quant_args, parallel_args, options, layer_id));
+    // Qwen3NextAttention uses LoRA-wrapped qkv/o_proj drop-ins. Register the
+    // plan so adapters targeting projections this layer cannot consume are
+    // rejected at load time instead of silently running base.
+    LoRARuntime& lora_runtime = LoRARuntime::instance();
+    lora_runtime.register_consumer(layer_id, ProjId::kQ);
+    lora_runtime.register_consumer(layer_id, ProjId::kK);
+    lora_runtime.register_consumer(layer_id, ProjId::kV);
+    lora_runtime.register_consumer(layer_id, ProjId::kO);
   } else {
     linear_attention_ =
         register_module("linear_attn", std::move(linear_attention_module));
@@ -69,6 +78,13 @@ Qwen3HybridDecoderLayerImplBase::Qwen3HybridDecoderLayerImplBase(
                                         quant_args,
                                         parallel_args,
                                         options));
+    // Routed-expert LoRA consumers: FusedMoE applies per-expert gate/up/down
+    // deltas. Register them separately from the shared-expert (dense)
+    // consumers below so ".experts." keys have a reachability target.
+    LoRARuntime& lora_runtime = LoRARuntime::instance();
+    lora_runtime.register_expert_consumer(layer_id, ProjId::kGate);
+    lora_runtime.register_expert_consumer(layer_id, ProjId::kUp);
+    lora_runtime.register_expert_consumer(layer_id, ProjId::kDown);
   } else {
     mlp_ = register_module("mlp",
                            DenseMLP(model_args.hidden_size(),
@@ -81,6 +97,14 @@ Qwen3HybridDecoderLayerImplBase::Qwen3HybridDecoderLayerImplBase(
                                     parallel_args.tp_group_,
                                     options));
   }
+  // Both MLP flavours consume gate/up/down deltas: the dense branch through
+  // DenseMLP, and MoE layers through the shared expert inside FusedMoE.
+  // Routed experts have no LoRA consumer yet (the per-proj installer refuses
+  // ".experts." keys), so these registrations cover the shared-expert path.
+  LoRARuntime& lora_runtime = LoRARuntime::instance();
+  lora_runtime.register_consumer(layer_id, ProjId::kGate);
+  lora_runtime.register_consumer(layer_id, ProjId::kUp);
+  lora_runtime.register_consumer(layer_id, ProjId::kDown);
 }
 
 void Qwen3HybridDecoderLayerImplBase::load_state_dict(
@@ -171,7 +195,9 @@ torch::Tensor Qwen3HybridDecoderLayerImplBase::forward(
       // one-shot intent explicit and race-free.
       bool expected = false;
       if (flashcomm_moe_validated_.compare_exchange_strong(
-              expected, true, std::memory_order_acq_rel,
+              expected,
+              true,
+              std::memory_order_acq_rel,
               std::memory_order_acquire)) {
         CHECK(tp_group_ != nullptr)
             << "FlashComm MoE bridge requires a TP process group";

@@ -28,6 +28,10 @@
 
 namespace xllm {
 
+// Non-throwing probe for the AscendC kernel library. Returns false when the
+// .so or the bgmv symbols are unavailable so callers can fall back to ATen.
+bool bgmv_kernels_available();
+
 // x:       [batch_tokens, hidden_in]  fp16 / bf16
 // w:       [num_adapters, R, hidden_in]  fp16 / bf16    (or 4D with layers)
 // indices: [batch_tokens]  int64  (per-token adapter slot in the stacked slab)

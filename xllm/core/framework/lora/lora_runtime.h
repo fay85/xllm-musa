@@ -17,22 +17,47 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "adapter_loader.h"
 #include "lora_config.h"
 #include "lora_registry.h"
 
 namespace xllm {
+
+// Stable identifiers for the projections the LoRA wrappers consume. The
+// forward path indexes a fixed-size array instead of hashing the PEFT string
+// name once per layer per projection.
+enum class ProjId : int32_t {
+  kQ = 0,
+  kK,
+  kV,
+  kO,
+  kGate,
+  kUp,
+  kDown,
+  kCount,
+};
+
+constexpr int32_t kProjIdCount = static_cast<int32_t>(ProjId::kCount);
+
+// PEFT target module name -> ProjId. Unknown names map to kCount.
+ProjId proj_id_from_name(std::string_view name);
 
 // LoRARuntime is the process-global singleton that ties the LoRA modules
 // together for the model forward path: the adapter registry, the per-layer
@@ -69,6 +94,21 @@ struct TPInfo {
   int32_t tp_rank = 0;
 };
 
+// How one PEFT projection maps onto this rank's base Linear. The installer
+// uses it to store only the local TP shard instead of the full tensor; the
+// wrappers already skip their forward-time slicing when the stored shape is
+// already local.
+struct ProjShard {
+  int64_t in_full = 0;
+  int64_t in_local = 0;
+  int64_t out_full = 0;
+  int64_t out_local = 0;
+  bool shard_a = false;  // row-parallel: slice A on its input dim
+  bool shard_b = false;  // column-parallel: slice B on its output dim
+  int32_t b_shard_index = 0;
+  int32_t b_num_shards = 1;
+};
+
 class LoRARuntime {
  public:
   static LoRARuntime& instance();
@@ -91,10 +131,27 @@ class LoRARuntime {
   // load_and_activate_hotswap knows whether to run per-proj + moe-experts
   // installers (and with what TP + MoE args) or only per-proj (dense).
   // Idempotent; last caller wins (single model per engine today).
+  //
+  // ProjShard describes how one PEFT projection maps onto this rank's base
+  // Linear. The installer uses it to store only the local TP shard instead of
+  // the full tensor; the wrappers already skip their forward-time slicing when
+  // the stored shape is already local.
   struct HotswapConfig {
-    TPInfo tp;                         // TP {world_size, rank}
+    TPInfo tp;  // TP {world_size, rank}
+    // Expert MLP shard: FusedMoE uses moe_tp_group_ when present, else the
+    // attention TP group. Under EP these differ (e.g. tp=8, ep=8 -> moe_tp=1),
+    // which changes how the expert intermediate dim is sliced.
+    TPInfo moe_tp;
+    // Data-parallel size. FusedMoE gathers hidden states across DP before the
+    // routed-expert path, while the LoRA frame only carries this rank's
+    // per-token adapter ids. Expert adapters are refused when dp_size > 1 so a
+    // rank never applies its local adapter to another rank's tokens.
+    int32_t dp_size = 1;
     bool install_per_proj = true;      // always install per-proj attn/MLP
     bool install_moe_experts = false;  // set true for qwen3_moe
+    // Per-projection local-shard plan. Empty means "store the full tensor"
+    // and let the wrapper slice at forward time (legacy behaviour).
+    std::unordered_map<std::string, ProjShard> proj_shards;
     // MoE args (ignored when install_moe_experts=false)
     int32_t num_experts_total = 0;
     int32_t num_experts_per_rank = 0;
@@ -173,6 +230,22 @@ class LoRARuntime {
   const LoRARegistry& registry() const { return registry_; }
   const LoRAConfig& config() const { return config_; }
 
+  // Distinct-adapter budget check shared by the dense snapshot and the
+  // routed-expert pool. Expert-only adapters do not occupy a dense slot, so
+  // both id sets must be unioned before comparing against max_loras; counting
+  // dense slots alone lets them bypass the cap. Returns false when
+  // max_loras <= 0 (unlimited).
+  static bool exceeds_install_budget(const std::set<uint64_t>& dense_ids,
+                                     const std::set<uint64_t>& expert_ids,
+                                     int32_t max_loras);
+
+  // Routed-expert LoRA is only safe without FusedMoE's DP gather: the gather
+  // brings other ranks' tokens into this forward while the LoRA frame only
+  // carries local adapter ids. Attention-only adapters are unaffected because
+  // they carry no expert tensors.
+  static bool moe_expert_load_rejected_for_dp(int32_t dp_size,
+                                              int64_t total_expert_tensors);
+
   // The active whole-block delta tensors. std::nullopt = no adapter, the
   // forward path should just skip its delta step.
   //
@@ -228,6 +301,58 @@ class LoRARuntime {
     int32_t r = 0;
   };
 
+  // One adapter's per-layer deltas. `layers[layer][ProjId]` is the installed
+  // A/B for that projection, or nullopt when the adapter did not target it.
+  struct AdapterSlot {
+    uint64_t int_id = 0;
+    std::vector<
+        std::array<std::optional<ProjDelta>, static_cast<size_t>(kProjIdCount)>>
+        layers;
+  };
+
+  // Immutable read-side view. Writers build a new snapshot and publish it
+  // atomically; in-flight forwards keep the old shared_ptr (and therefore its
+  // refcounted tensors) alive, so unload cannot free a tensor mid-forward.
+  struct StoreSnapshot {
+    static constexpr uint32_t kInvalidSlot =
+        std::numeric_limits<uint32_t>::max();
+    std::vector<AdapterSlot> slots;
+    // int_id is a small monotonic id assigned by the registry, so a direct
+    // vector index is cheaper than a hash lookup on the forward path.
+    std::vector<uint32_t> int_id_to_slot;
+  };
+
+  // Atomically load the current immutable snapshot. Callers that need more
+  // than one projection per forward should hold this shared_ptr once and use
+  // find_per_proj_delta() for each lookup, so the snapshot (and its refcounted
+  // tensors) stays alive for the whole forward.
+  std::shared_ptr<const StoreSnapshot> snapshot() const;
+
+  // Pointer lookup into an already-loaded snapshot. The returned pointer is
+  // valid for as long as the caller holds the shared_ptr. Returns nullptr when
+  // the adapter/layer/proj has no delta.
+  static const ProjDelta* find_per_proj_delta(const StoreSnapshot& snapshot,
+                                              uint64_t int_id,
+                                              int32_t layer_index,
+                                              ProjId proj);
+
+  // ---- Consumer registration (load-time reachability check) ----
+  // The model ctor registers every (layer, proj) that this build actually
+  // consumes. install_static_adapter_on_device_per_proj then compares the
+  // adapter's targets against that plan and refuses adapters whose deltas
+  // would never be applied, instead of loading them and silently running
+  // base. Registration is idempotent and may run before init().
+  void register_consumer(int32_t layer_index, ProjId proj);
+  bool has_consumer(int32_t layer_index, ProjId proj) const;
+  bool has_consumer_plan() const;
+
+  // Routed-expert consumers are tracked separately from the dense/shared
+  // consumers above: an adapter may target experts.{gate,up,down}_proj only
+  // for layers whose FusedMoE actually routes tokens through them.
+  void register_expert_consumer(int32_t layer_index, ProjId proj);
+  bool has_expert_consumer(int32_t layer_index, ProjId proj) const;
+  bool has_expert_consumer_plan() const;
+
   // Materialize every (layer, proj) tensor of the adapter onto device and
   // register in the per-proj pool. Callable only from a thread that owns the
   // NPU context (in practice the model ctor).
@@ -238,20 +363,32 @@ class LoRARuntime {
       torch::Device device,
       torch::ScalarType dtype,
       TPInfo tp,
-      uint64_t forced_int_id = 0);
+      uint64_t forced_int_id = 0,
+      bool* rejected_by_consumer = nullptr);
 
-  // Look up a single per-proj delta. Called from the Linear wrapper
-  // forward path once per (batch, layer, proj). Returns nullptr if the
-  // adapter doesn't have anything at that slot (e.g. adapter only
-  // targets q_proj/k_proj/v_proj but not gate_proj).
+  // Look up a single per-proj delta by the stable projection id. This is the
+  // forward hot path: it reads an immutable snapshot without taking
+  // materialise_mu_ and without hashing the projection name.
   //
-  // Returns a VALUE copy, not a pointer into the pool. The ProjDelta's A/B are
-  // refcounted torch::Tensors, so the copy taken under materialise_mu_ keeps
-  // the device storage alive even if a concurrent unload erases the pool entry
-  // while the forward thread is still using it.
+  // Returns a VALUE copy, not a pointer into the snapshot. The ProjDelta's A/B
+  // are refcounted torch::Tensors, so the copy keeps the device storage alive
+  // even if a concurrent unload publishes a snapshot that no longer has this
+  // adapter.
   std::optional<ProjDelta> get_per_proj_delta(uint64_t int_id,
                                               int32_t layer_index,
-                                              const std::string& proj_name);
+                                              ProjId proj);
+
+  // PEFT-name convenience overload for tests and non-hot callers. Unknown
+  // names return nullopt; the wrapper hot path uses the ProjId overload.
+  std::optional<ProjDelta> get_per_proj_delta(uint64_t int_id,
+                                              int32_t layer_index,
+                                              const std::string& proj_name) {
+    const ProjId proj = proj_id_from_name(proj_name);
+    if (proj == ProjId::kCount) {
+      return std::nullopt;
+    }
+    return get_per_proj_delta(int_id, layer_index, proj);
+  }
 
   // ---- MoE expert LoRA ----
   //
@@ -262,11 +399,12 @@ class LoRARuntime {
   // over the E dim so FusedMoEImpl::forward_expert can consume them via one
   // grouped-gemm call per proj.
   //
-  // MoeExpertDelta holds device-resident 3D tensors:
-  //   A_gate/A_up: [E_per_rank, hidden, r]
-  //   B_gate/B_up: [E_per_rank, r, out_local]     (out_local = intermediate/tp)
-  //   A_down:      [E_per_rank, in_local, r]      (in_local  = intermediate/tp)
-  //   B_down:      [E_per_rank, r, hidden]
+  // MoeExpertDelta holds device-resident 3D tensors in PEFT layout, one
+  // entry per local expert (sorted by expert index):
+  //   A_gate/A_up: [E_per_rank, r, hidden]
+  //   B_gate/B_up: [E_per_rank, out_local, r]   (out_local = intermediate/tp)
+  //   A_down:      [E_per_rank, r, in_local]    (in_local  = intermediate/tp)
+  //   B_down:      [E_per_rank, hidden, r]
   // Empty (undefined) tensor means "adapter did not target that proj".
   struct MoeExpertDelta {
     torch::Tensor A_gate;
@@ -308,11 +446,14 @@ class LoRARuntime {
       torch::Device device,
       torch::ScalarType dtype,
       TPInfo tp,
+      int32_t dp_size,
       int32_t num_experts_total,
       int32_t num_experts_per_rank,
       int32_t start_expert_id,
       int32_t intermediate_size,
-      uint64_t forced_int_id = 0);
+      uint64_t forced_int_id = 0,
+      bool* rejected = nullptr,
+      bool* had_expert_tensors = nullptr);
 
   // Look up the MoE expert delta for a decoder layer. Called from
   // FusedMoEImpl::forward_expert once per forward per layer. Returns
@@ -322,8 +463,15 @@ class LoRARuntime {
   // Returns a VALUE copy for the same lifetime reason as get_per_proj_delta:
   // the refcounted tensor handles keep the storage alive across a concurrent
   // unload that erases the pool entry.
+  using MoePoolMap =
+      std::unordered_map<uint64_t, std::unordered_map<int32_t, MoeExpertDelta>>;
   std::optional<MoeExpertDelta> get_moe_expert_delta(uint64_t int_id,
                                                      int32_t layer_index);
+
+  // Lock-free read view of the routed-expert pool. Writers publish a fresh
+  // map under materialise_mu_; readers atomic_load without taking that mutex,
+  // matching the per-proj StoreSnapshot contract.
+  std::shared_ptr<const MoePoolMap> moe_snapshot() const;
 
  private:
   LoRARuntime() = default;
@@ -393,26 +541,49 @@ class LoRARuntime {
 
   void executor_loop(int32_t device_index, torch::ScalarType dtype);
 
+  // Remove an adapter from the published snapshot. Caller must hold
+  // materialise_mu_. Builds a new snapshot (copying the remaining slots) and
+  // atomically publishes it, so readers never observe a partially removed
+  // adapter.
+  void remove_from_snapshot_locked(uint64_t int_id);
+
   // int_id -> device-resident A/B/scaling.
   // Written by install_static_adapter_on_device from ctor thread.
   // Read by get_delta_by_int_id from forward thread. Guarded by
   // materialise_mu_.
   std::unordered_map<uint64_t, ActiveDelta> device_pool_;
 
-  // Per-proj device pool: int_id -> ((layer, proj) -> ProjDelta).
-  // Populated by install_static_adapter_on_device_per_proj at ctor time.
-  // Read by get_per_proj_delta from Linear wrappers.
-  // Guarded by materialise_mu_.
-  std::unordered_map<uint64_t,
-                     std::unordered_map<ProjKey, ProjDelta, ProjKeyHash>>
-      per_proj_device_pool_;
+  // Per-proj device weights, published as an immutable snapshot. Writers hold
+  // materialise_mu_; readers use atomic_load on the shared_ptr and never take
+  // that mutex.
+  std::shared_ptr<const StoreSnapshot> snapshot_;
 
   // MoE expert LoRA pool. int_id -> (layer_index -> MoeExpertDelta).
   // Populated by install_static_adapter_on_moe_experts at ctor time. Read by
   // get_moe_expert_delta from FusedMoEImpl::forward. Guarded by
   // materialise_mu_.
-  std::unordered_map<uint64_t, std::unordered_map<int32_t, MoeExpertDelta>>
-      moe_expert_lora_pool_;
+  MoePoolMap moe_expert_lora_pool_;
+
+  // Immutable copy of the pool, published after every write (install /
+  // unload). The inline forward path atomic_loads this instead of taking
+  // materialise_mu_. In-flight forwards keep the old snapshot (and its
+  // refcounted tensors) alive across a concurrent unload.
+  std::shared_ptr<const MoePoolMap> moe_snapshot_;
+
+  // Rebuild and publish moe_snapshot_ from moe_expert_lora_pool_. Caller must
+  // hold materialise_mu_.
+  void publish_moe_snapshot_locked();
+
+  // Per-layer bitmask of ProjId values with a real consumer in this build.
+  // Written by the model ctor (register_consumer) and read by the installer;
+  // consumer_mu_ guards all three fields. Kept separate from materialise_mu_
+  // so registration never participates in the install/unload lock order.
+  mutable std::mutex consumer_mu_;
+  std::vector<uint32_t> consumer_mask_;
+  bool consumer_plan_set_ = false;
+  // Same layout for routed-expert consumers. Guarded by consumer_mu_.
+  std::vector<uint32_t> expert_consumer_mask_;
+  bool expert_consumer_plan_set_ = false;
 };
 
 }  // namespace xllm

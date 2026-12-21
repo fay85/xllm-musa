@@ -100,6 +100,13 @@ DEFINE_bool(
 // as pre-fix). Default true because most PEFT adapters do include o_proj /
 // down_proj and precision improvement of ~9pp compliance typically outweighs
 // the throughput cost.
+DEFINE_bool(enable_lora_tp_shard,
+            false,
+            "Store only this rank's local TP shard of attention LoRA weights "
+            "at install time. Off by default because the contiguous local "
+            "shard can change BF16 matmul reduction order versus the "
+            "non-contiguous full-tensor slice used by forward-time slicing.");
+
 DEFINE_bool(
     enable_lora_row_parallel_all_reduce,
     true,
@@ -129,6 +136,22 @@ DEFINE_bool(
     "Fuse LoRA row-parallel delta into the base's all-reduce (S-LoRA / vLLM "
     "RowParallelLinearWithShardedLoRA pattern). Cuts per-layer AR count "
     "from 2 to 1. Supersedes enable_lora_row_parallel_all_reduce when true.");
+
+DEFINE_bool(
+    lora_allow_partial_consumers,
+    false,
+    "Load an adapter even when some of its (layer, proj) targets have no "
+    "registered LoRA consumer in the current model. Default false: such an "
+    "adapter would load successfully and silently run the base model on the "
+    "unconsumed targets, so the load is rejected with a detailed error.");
+
+DEFINE_int64(
+    lora_moe_expert_max_bytes_per_rank,
+    static_cast<int64_t>(4) << 30,
+    "Admission ceiling for routed-expert LoRA weights on one rank, in bytes. "
+    "The MoE installer sums the BF16 size of this rank's expert tensors and "
+    "rejects the load above this limit, before any device copy. Raise it only "
+    "after checking the rank's remaining HBM headroom.");
 
 namespace xllm {
 
@@ -200,6 +223,7 @@ void LoRAConfig::load_from_flags() {
   enable_lora = FLAGS_enable_lora;
   max_loras = FLAGS_max_loras;
   max_cpu_loras = FLAGS_max_cpu_loras;
+  enable_lora_tp_shard = FLAGS_enable_lora_tp_shard;
   max_lora_rank = FLAGS_max_lora_rank;
   lora_target_modules = split_comma(FLAGS_lora_target_modules);
   lora_modules = parse_modules(FLAGS_lora_modules);
@@ -216,7 +240,8 @@ void LoRAConfig::load_from_flags() {
               << " target_modules=" << lora_target_modules.size()
               << " static_modules=" << lora_modules.size()
               << " runtime_updates="
-              << (allow_runtime_lora_updating ? "on" : "off");
+              << (allow_runtime_lora_updating ? "on" : "off")
+              << " tp_shard=" << (enable_lora_tp_shard ? "on" : "off");
   }
 }
 

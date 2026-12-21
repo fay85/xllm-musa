@@ -131,11 +131,35 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
           apply_mrope(positions);
     }
 
+    // Multi-tenant LoRA: push a frame so LoRA-wrapped Linear layers
+    // (QKV/o_proj, shared-expert MLP) and FusedMoE expert deltas can read the
+    // per-batch adapter routing. This model has its own forward loop instead
+    // of LlmModelImplBase::forward, so without this frame every wrapper sees
+    // an empty context and silently runs base.
+    LoRAContextFrame lora_frame;
+    lora_frame.adapter_ids = &modified_input_params.adapter_ids;
+    lora_frame.adapter_ids_per_token =
+        &modified_input_params.adapter_ids_per_token;
+    lora_frame.snapshot = LoRARuntime::instance().snapshot();
+    std::vector<int32_t> lora_q_seq_lens;
+    lora_q_seq_lens.reserve(modified_input_params.adapter_ids.size());
+    for (size_t i = 0; i < modified_input_params.adapter_ids.size(); ++i) {
+      const int32_t length =
+          modified_input_params.get_q_seq_len(static_cast<int32_t>(i));
+      CHECK_GE(length, 0);
+      lora_q_seq_lens.emplace_back(length);
+    }
+    lora_frame.q_seq_lens_vec = &lora_q_seq_lens;
+    lora_frame.group_plan = build_lora_group_plan(
+        modified_input_params.adapter_ids, lora_q_seq_lens, h.size(0), h);
+    LoRAScope _lora_scope(lora_frame);
+
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
       if (!modified_input_params.synchronize_layer(static_cast<uint32_t>(i))) {
         return ModelOutput();
       }
+      set_lora_context_layer(static_cast<int32_t>(i));
 #if defined(USE_CUDA)
       attn_metadata.plan_info->layer_id = i;
 #endif
