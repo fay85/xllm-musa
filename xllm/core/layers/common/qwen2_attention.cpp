@@ -121,8 +121,8 @@ torch::Tensor Qwen2AttentionImpl::forward_attention(
     const torch::Tensor& key,
     torch::Tensor& value,
     KVCache& kv_cache) {
-  const auto num_tokens = query.size(/*dim=*/0);
-  auto q = query.view({num_tokens, q_size_});
+  torch::Tensor q = query.view({-1, q_size_});
+  const int64_t num_tokens = q.size(/*dim=*/0);
   auto k = key.view({num_tokens, kv_size_});
   auto out = std::get<0>(attn_->forward(attn_metadata, q, k, value, kv_cache));
   return o_proj_->forward(out);
