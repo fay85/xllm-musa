@@ -1,0 +1,246 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang_math_decls.h>
+#include <mlu.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/launchers.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/gating.h"
+constexpr int32_t kSlotTile = 32;
+constexpr int32_t kMaxDim = 256;
+
+__mlu_func__ void load_vector(bfloat16_t* output,
+                              const QsaView& input,
+                              int64_t offset,
+                              int64_t stride,
+                              int32_t count) {
+  const auto* source = static_cast<const bfloat16_t*>(input.data) + offset;
+  if (stride == 1) {
+    __memcpy(output, source, count * sizeof(bfloat16_t), GDRAM2NRAM);
+  } else if (stride <= INT32_MAX / sizeof(bfloat16_t)) {
+    __memcpy(output,
+             source,
+             sizeof(bfloat16_t),
+             GDRAM2NRAM,
+             sizeof(bfloat16_t),
+             stride * sizeof(bfloat16_t),
+             count - 1);
+  } else {
+    // Wide strides stay in pointer arithmetic, outside DMA fields.
+    for (int32_t i = 0; i < count; ++i) {
+      __memcpy(output + i,
+               source + static_cast<int64_t>(i) * stride,
+               sizeof(bfloat16_t),
+               GDRAM2NRAM);
+    }
+  }
+}
+
+struct GenericState {
+  bfloat16_t* raw;
+  float* q;
+  float* matrix;
+  float* product;
+  float* transposed;
+  float* accum;
+  float* partial;
+  float* scores;
+  float* probabilities;
+  int64_t* key_rows;
+  int64_t* value_rows;
+  float running_max;
+  float denominator;
+  int32_t count;
+};
+
+// Online softmax over one tile of selected tokens; element offsets are 64-bit.
+__mlu_func__ void flush_tile(const QsaFusedArgs& a, GenericState& s) {
+  const int32_t count = s.count;
+  if (count == 0) {
+    return;
+  }
+  const int32_t dpad = (a.dim + 31) / 32 * 32;
+  __bang_write_value(s.raw, kSlotTile * dpad, static_cast<bfloat16_t>(0));
+  for (int32_t i = 0; i < count; ++i) {
+    load_vector(s.raw + i * dpad, a.key, s.key_rows[i], a.key.stride[3], a.dim);
+  }
+  __bang_bfloat162float(s.matrix, s.raw, kSlotTile * dpad);
+  __bang_cycle_mul(s.product, s.matrix, s.q, kSlotTile * dpad, dpad);
+  __bang_transpose(s.transposed, s.product, kSlotTile, dpad);
+  __bang_sumpool(s.scores, s.transposed, kSlotTile, dpad, 1, dpad, 1, 1, 1);
+  __bang_mul_scalar(s.scores, s.scores, a.scale_log2, kSlotTile);
+  __sync_compute();
+  float block_max = -INFINITY;
+  for (int32_t i = 0; i < kSlotTile; ++i) {
+    if (i >= count) {
+      s.scores[i] = -INFINITY;
+    } else {
+      block_max = std::max(block_max, s.scores[i]);
+    }
+  }
+  const float next_max = std::max(s.running_max, block_max);
+  const float correction =
+      s.denominator == 0.0f ? 0.0f : exp2f(s.running_max - next_max);
+  __bang_add_scalar(s.probabilities, s.scores, -next_max, kSlotTile);
+  __bang_pow2(s.probabilities, s.probabilities, kSlotTile);
+  const float block_sum = __bang_sum(s.probabilities, kSlotTile);
+  s.denominator = s.denominator * correction + block_sum;
+  s.running_max = next_max;
+  __bang_mul_scalar(s.accum, s.accum, correction, dpad);
+  __bang_write_value(s.raw, kSlotTile * dpad, static_cast<bfloat16_t>(0));
+  for (int32_t i = 0; i < count; ++i) {
+    load_vector(
+        s.raw + i * dpad, a.value, s.value_rows[i], a.value.stride[3], a.dim);
+  }
+  __bang_bfloat162float(s.matrix, s.raw, kSlotTile * dpad);
+  __bang_transpose(s.transposed, s.matrix, kSlotTile, dpad);
+  __bang_cycle_mul(
+      s.product, s.transposed, s.probabilities, kSlotTile * dpad, kSlotTile);
+  __bang_transpose(s.matrix, s.product, dpad, kSlotTile);
+  __bang_sumpool(s.partial, s.matrix, dpad, kSlotTile, 1, kSlotTile, 1, 1, 1);
+  __bang_add(s.accum, s.accum, s.partial, dpad);
+  s.count = 0;
+}
+
+__mlu_func__ void push_token(const QsaFusedArgs& a,
+                             GenericState& s,
+                             int32_t kv_head,
+                             int64_t page,
+                             int64_t token) {
+  s.key_rows[s.count] = page * a.key.stride[0] + kv_head * a.key.stride[1] +
+                        token * a.key.stride[2];
+  s.value_rows[s.count] = page * a.value.stride[0] +
+                          kv_head * a.value.stride[1] +
+                          token * a.value.stride[2];
+  if (++s.count == kSlotTile) {
+    flush_tile(a, s);
+  }
+}
+
+// Fallback for strided feature axes and wide cache spans. One task is one
+// (row, query head); selection follows the same pool expansion as the fast
+// kernel, one token at a time.
+__mlu_global__ void qsa_fused_generic(QsaFusedArgs a, bfloat16_t* output) {
+  __nram__ bfloat16_t raw[kSlotTile * kMaxDim];
+  __nram__ bfloat16_t q_raw[kMaxDim];
+  __nram__ float matrix[kSlotTile * kMaxDim];
+  __nram__ float product[kSlotTile * kMaxDim];
+  __nram__ float transposed[kSlotTile * kMaxDim];
+  __nram__ float q[kMaxDim];
+  __nram__ float accum[kMaxDim];
+  __nram__ float partial[kMaxDim];
+  __nram__ float scores[kSlotTile];
+  __nram__ float probabilities[kSlotTile];
+  __nram__ int64_t key_rows[kSlotTile];
+  __nram__ int64_t value_rows[kSlotTile];
+  const int32_t dpad = (a.dim + 31) / 32 * 32;
+  const int32_t group = a.heads / a.kv_heads;
+  const int32_t pool = 1 << a.pool_shift;
+  const int32_t page_mask = (1 << a.page_shift) - 1;
+  const auto* table = static_cast<const int32_t*>(a.table.data);
+  const auto* ids = static_cast<const int32_t*>(a.ids.data);
+  for (int64_t task = taskId; task < a.rows * a.heads; task += taskDim) {
+    const int64_t row = task / a.heads;
+    const int32_t head = task % a.heads;
+    const int32_t kv_head = head / group;
+    GenericState s{raw,
+                   q,
+                   matrix,
+                   product,
+                   transposed,
+                   accum,
+                   partial,
+                   scores,
+                   probabilities,
+                   key_rows,
+                   value_rows,
+                   -INFINITY,
+                   0.0f,
+                   0};
+    __bang_write_value(accum, dpad, 0.0f);
+    const int32_t visible =
+        static_cast<const int32_t*>(a.visible.data)[row * a.visible.stride[0]];
+    if (visible > 0) {
+      __bang_write_value(q_raw, dpad, static_cast<bfloat16_t>(0));
+      load_vector(q_raw,
+                  a.query,
+                  row * a.query.stride[0] + head * a.query.stride[1],
+                  a.query.stride[2],
+                  a.dim);
+      __bang_bfloat162float(q, q_raw, dpad);
+      const int64_t table_row = (row / a.span) * a.table.stride[0];
+      const int32_t complete = visible >> a.pool_shift;
+      const bool dense = complete <= a.candidates;
+      const int64_t total = a.table_columns == 0 ? 0
+                            : dense              ? complete
+                                                 : a.id_columns;
+      const int32_t limit =
+          dense ? complete - 1 : (visible - 1) >> a.pool_shift;
+      for (int64_t j = 0; j < total; ++j) {
+        const int32_t selected =
+            dense ? static_cast<int32_t>(j)
+                  : ids[row * a.ids.stride[0] + j * a.ids.stride[1]];
+        if (selected < 0 || selected > limit) {
+          continue;
+        }
+        const int64_t block =
+            static_cast<int64_t>(selected) >> (a.page_shift - a.pool_shift);
+        if (block >= a.table_columns) {
+          continue;
+        }
+        const int32_t page = table[table_row + block * a.table.stride[1]];
+        if (page < 0) {
+          continue;
+        }
+        const int32_t members =
+            std::min(pool, visible - (selected << a.pool_shift));
+        const int32_t token = (selected << a.pool_shift) & page_mask;
+        for (int32_t m = 0; m < members; ++m) {
+          push_token(a, s, kv_head, page, token + m);
+        }
+      }
+      const int32_t tail = visible & (pool - 1);
+      const int64_t tail_block = visible >> a.page_shift;
+      if (tail > 0 && tail_block < a.table_columns) {
+        const int32_t page = table[table_row + tail_block * a.table.stride[1]];
+        if (page >= 0) {
+          const int32_t token = (visible & page_mask) - tail;
+          for (int32_t m = 0; m < tail; ++m) {
+            push_token(a, s, kv_head, page, token + m);
+          }
+        }
+      }
+      flush_tile(a, s);
+    }
+    if (s.denominator > 0.0f) {
+      __bang_mul_scalar(accum, accum, 1.0f / s.denominator, dpad);
+    }
+    __bang_float2bfloat16_rn(q_raw, accum, dpad);
+    apply_gate_values(a, row, head, 0, dpad, 1, q_raw, raw, matrix);
+    __sync_compute();
+    __memcpy(
+        output + task * a.dim, q_raw, a.dim * sizeof(bfloat16_t), NRAM2GDRAM);
+  }
+}
+}  // namespace
+
+void launch_generic(cnrtQueue_t queue, const QsaFusedArgs& args, void* output) {
+  cnrtDim3_t launch = {static_cast<uint32_t>(args.launch_cores), 1, 1};
+  qsa_fused_generic<<<launch, cnrtFuncTypeBlock, queue>>>(
+      args, static_cast<bfloat16_t*>(output));
+}
+}  // namespace xllm::kernel::mlu::bangc

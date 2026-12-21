@@ -1,0 +1,913 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang_math_decls.h>
+#include <mlu.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/launchers.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+constexpr int32_t kPoolTile = 32;
+constexpr int32_t kMaxDim = 256;
+constexpr int32_t kQueryColumns = 64;
+constexpr int32_t kQueryRows = 16;
+constexpr int32_t kVectorVisibilityRows = 8;
+
+__mlu_func__ int64_t integer_at(View v, int64_t offset) {
+  return v.int64 ? static_cast<const int64_t*>(v.data)[offset]
+                 : static_cast<const int32_t*>(v.data)[offset];
+}
+
+// Namespace fragment depends on the integer_at definition above.
+// clang-format off
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/request_metadata.h"
+// clang-format on
+
+__mlu_func__ void load_bf16(bfloat16_t* dst,
+                            View src,
+                            int64_t offset,
+                            int64_t stride,
+                            int32_t count) {
+  const auto* input = static_cast<const bfloat16_t*>(src.data) + offset;
+  if (stride == 1) {
+    __memcpy(dst, input, count * sizeof(bfloat16_t), GDRAM2NRAM);
+  } else {
+    for (int32_t d = 0; d < count; ++d) {
+      __memcpy(dst + d, input + d * stride, sizeof(bfloat16_t), GDRAM2NRAM);
+    }
+  }
+}
+
+__mlu_func__ int64_t cache_offset(const PoolScoreParams& p,
+                                  int64_t request,
+                                  int64_t logical) {
+  const int64_t page = std::max<int64_t>(
+      0,
+      integer_at(p.table,
+                 request * p.table.stride[0] +
+                     (logical / p.page_size) * p.table.stride[1]));
+  return page * p.cache.stride[0] + (logical % p.page_size) * p.cache.stride[2];
+}
+
+// Consecutive groups share a physical page until the next page boundary.
+// Merge that run into one strided DMA, without assuming adjacent logical
+// pages are physically contiguous. Wide or strided features retain vector IO.
+__mlu_func__ void load_cache_groups(bfloat16_t* output,
+                                    const PoolScoreParams& p,
+                                    int64_t request,
+                                    int64_t first_logical,
+                                    int32_t feature_begin,
+                                    int32_t features,
+                                    int32_t output_stride,
+                                    int32_t count) {
+  for (int32_t first = 0; first < count;) {
+    const int64_t logical = first_logical + int64_t{first} * p.pool_size;
+    const int32_t within_page = logical % p.page_size;
+    const int32_t run = std::min(
+        count - first, (p.page_size - 1 - within_page) / p.pool_size + 1);
+    const int64_t offset =
+        cache_offset(p, request, logical) + feature_begin * p.cache.stride[3];
+    if (p.cache.stride[3] == 1 &&
+        p.cache.stride[2] <=
+            INT32_MAX / (sizeof(bfloat16_t) * int64_t{p.pool_size})) {
+      __memcpy(output + first * output_stride,
+               static_cast<const bfloat16_t*>(p.cache.data) + offset,
+               features * sizeof(bfloat16_t),
+               GDRAM2NRAM,
+               output_stride * sizeof(bfloat16_t),
+               p.pool_size * p.cache.stride[2] * sizeof(bfloat16_t),
+               run - 1);
+    } else {
+      for (int32_t row = 0; row < run; ++row) {
+        load_bf16(output + (first + row) * output_stride,
+                  p.cache,
+                  offset + int64_t{row} * p.pool_size * p.cache.stride[2],
+                  p.cache.stride[3],
+                  features);
+      }
+    }
+    first += run;
+  }
+}
+
+__mlu_func__ void store_scores(const PoolScoreParams& p,
+                               const float* results,
+                               int64_t row_start,
+                               int32_t row_count,
+                               int64_t group_start,
+                               int32_t group_count,
+                               int32_t result_stride) {
+  if (p.groups <= UINT32_MAX / sizeof(float)) {
+    __memcpy(p.scores + row_start * p.groups + group_start,
+             results,
+             group_count * sizeof(float),
+             NRAM2GDRAM,
+             p.groups * sizeof(float),
+             result_stride * sizeof(float),
+             row_count - 1);
+  } else {
+    for (int32_t row = 0; row < row_count; ++row) {
+      __memcpy(p.scores + (row_start + row) * p.groups + group_start,
+               results + row * result_stride,
+               group_count * sizeof(float),
+               NRAM2GDRAM);
+    }
+  }
+}
+
+// These namespace-fragment headers have an explicit definition dependency.
+// clang-format off
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/pool_io.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/pool_rope.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/pool_history_io.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/pool_history.h"
+// Keep compact preparation confined to the measured short-Query kernel.
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/pool_history_compact.h"
+// clang-format on
+
+// Each task retains one pool tile for its complete query loop.
+// No persistent scratch cache or cross-task read-after-write dependency.
+// The unique pool owner commits newly closed summaries. All keys come from
+// raw first-half cache values and first-token MRoPE metadata.
+template <bool QueryLeft,
+          int32_t PoolTile = kPoolTile,
+          int32_t MaxDim = kMaxDim,
+          bool Historical = false>
+__mlu_global__ void pool_score_device(PoolScoreParams p, int64_t tasks) {
+  constexpr int32_t kPoolTile = PoolTile;
+  constexpr int32_t kMaxDim = MaxDim;
+  constexpr int32_t kPoolElements = kPoolTile * kMaxDim;
+  constexpr int32_t kRawBytes = kPoolElements * sizeof(bfloat16_t);
+  constexpr int32_t kRopeBytes = 2 * kRawBytes;
+  constexpr int32_t kFloatBytes = kPoolElements * sizeof(float);
+  constexpr int32_t kPrepBytes = 2 * kRawBytes + kRopeBytes + 4 * kFloatBytes;
+  constexpr int32_t kQueryBytes = kQueryColumns * kMaxDim * sizeof(bfloat16_t);
+  constexpr int32_t kDotBytes = kPoolTile * kQueryColumns * sizeof(float);
+  constexpr int32_t kResultBytes = kQueryRows * kPoolTile * sizeof(float);
+  constexpr int32_t kScoringBytes =
+      kRawBytes + 2 * kQueryBytes + 2 * kDotBytes + kResultBytes;
+  constexpr int32_t kWorkspaceBytes =
+      kPrepBytes > kScoringBytes ? kPrepBytes : kScoringBytes;
+  constexpr int32_t kFilterColumns =
+      kPoolTile > kQueryColumns ? kPoolTile : kQueryColumns;
+  __nram__ uint8_t workspace[kWorkspaceBytes] __attribute__((aligned(128)));
+  // Prepared K remains live even for the Query-right fallback. All remaining
+  // preparation storage is dead before the query/scoring views become live.
+  auto* pooled_bf = reinterpret_cast<bfloat16_t*>(workspace);
+  auto* raw_bf = reinterpret_cast<bfloat16_t*>(workspace + kRawBytes);
+  auto* rope_bf = reinterpret_cast<bfloat16_t*>(workspace + 2 * kRawBytes);
+  auto* raw = reinterpret_cast<float*>(workspace + 2 * kRawBytes + kRopeBytes);
+  auto* even = raw + kPoolElements;
+  auto* odd = even + kPoolElements;
+  auto* squares = odd + kPoolElements;
+  auto* queries = reinterpret_cast<bfloat16_t*>(workspace + kRawBytes);
+  auto* packed_queries =
+      reinterpret_cast<bfloat16_t*>(workspace + kRawBytes + kQueryBytes);
+  auto* dots =
+      reinterpret_cast<float*>(workspace + kRawBytes + 2 * kQueryBytes);
+  auto* transposed = reinterpret_cast<float*>(workspace + kRawBytes +
+                                              2 * kQueryBytes + kDotBytes);
+  auto* results = reinterpret_cast<float*>(workspace + kRawBytes +
+                                           2 * kQueryBytes + 2 * kDotBytes);
+  __wram__ bfloat16_t filters[kFilterColumns * kMaxDim];
+  __nram__ int32_t visible32[kQueryRows];
+  __nram__ int64_t visible64[kQueryRows];
+  __nram__ uint8_t request_offsets[(RequestMetadataGeometry::kCapacity + 1) *
+                                   sizeof(int64_t)]
+      __attribute__((aligned(RequestMetadataGeometry::kAlignmentBytes)));
+  __nram__ uint8_t
+      request_bounds[2 * RequestMetadataGeometry::kCapacity * sizeof(int64_t)]
+      __attribute__((aligned(RequestMetadataGeometry::kAlignmentBytes)));
+  __nram__ float gamma[kMaxDim];
+  static_assert(kMaxDim >= 3 * kQueryRows,
+                "Auxiliary metadata scratch must fit");
+  __nram__ float auxiliary[kMaxDim];
+  __nram__ float product[kMaxDim];
+
+  constexpr bool kExpandPreparation = false;
+  const int32_t dpad = (p.dim + 31) / 32 * 32;
+  const int32_t elements = kPoolTile * dpad;
+  const int64_t pool_tiles = (p.groups + kPoolTile - 1) / kPoolTile;
+  const float score_scale = 1.0f / sqrtf(static_cast<float>(p.dim));
+  __bang_write_value(gamma, kMaxDim, 1.0f);
+  __memcpy(gamma, p.norm_weight, p.dim * sizeof(float), GDRAM2NRAM);
+  __bang_add_scalar(gamma, gamma, 1.0f, p.dim);
+  const bool request_metadata_ready =
+      cache_request_metadata(p, request_offsets, request_bounds);
+
+  for (int64_t task = taskId; task < tasks; task += taskDim) {
+    const int64_t request = task / pool_tiles;
+    const int64_t group_start = (task % pool_tiles) * kPoolTile;
+    const int64_t row_begin = request_integer_at(p.offsets,
+                                                 request_offsets,
+                                                 request,
+                                                 request * p.offsets.stride[0],
+                                                 request_metadata_ready);
+    const int64_t row_end =
+        request_integer_at(p.offsets,
+                           request_offsets,
+                           request + 1,
+                           (request + 1) * p.offsets.stride[0],
+                           request_metadata_ready);
+    if (row_begin >= row_end) {
+      continue;
+    }
+    const int32_t group_count =
+        std::min<int64_t>(kPoolTile, p.groups - group_start);
+    const int64_t commit_begin =
+        request_integer_at(p.commit_bounds,
+                           request_bounds,
+                           2 * request,
+                           request * p.commit_bounds.stride[0],
+                           request_metadata_ready);
+    const int64_t complete_end = request_integer_at(
+        p.commit_bounds,
+        request_bounds,
+        2 * request + 1,
+        request * p.commit_bounds.stride[0] + p.commit_bounds.stride[1],
+        request_metadata_ready);
+    const int32_t valid_groups = static_cast<int32_t>(std::min<int64_t>(
+        group_count, std::max<int64_t>(0, complete_end - group_start)));
+
+    if constexpr (Historical) {
+      prepare_historical_cache_groups_compact<kPoolTile,
+                                              kMaxDim,
+                                              kExpandPreparation>(
+          reinterpret_cast<bfloat16_t*>(workspace),
+          pooled_bf,
+          raw_bf,
+          rope_bf,
+          raw,
+          even,
+          odd,
+          squares,
+          gamma,
+          auxiliary,
+          product,
+          p,
+          request,
+          group_start,
+          valid_groups,
+          commit_begin,
+          complete_end,
+          dpad,
+          true);
+    } else {
+      __bang_write_value(even, elements, 0.0f);
+      __bang_write_value(odd, elements, 0.0f);
+      const bool rope_ready =
+          prepare_cache_groups_joint<kPoolTile, kMaxDim, kExpandPreparation>(
+              kExpandPreparation ? reinterpret_cast<bfloat16_t*>(workspace)
+                                 : raw_bf,
+              rope_bf,
+              kExpandPreparation ? squares : raw,
+              even,
+              odd,
+              p,
+              request,
+              group_start,
+              dpad,
+              valid_groups);
+      if (!rope_ready) {
+        accumulate_cache_groups<kPoolTile, kMaxDim>(raw_bf,
+                                                    rope_bf,
+                                                    raw,
+                                                    even,
+                                                    odd,
+                                                    p,
+                                                    request,
+                                                    group_start,
+                                                    dpad,
+                                                    valid_groups);
+      }
+      __bang_add(even, even, odd, elements);
+      __bang_mul_scalar(even, even, 1.0f / p.pool_size, elements);
+      // BF16 mean and BF16 normalized keys are real MR !78 boundaries.
+      __bang_float2bfloat16_rn(pooled_bf, even, elements);
+      __bang_bfloat162float(even, pooled_bf, elements);
+      // Raw-token staging reused this storage. Invalid rows must be defined
+      // before applying the whole-tile rotary transform.
+      if (!rope_ready) {
+        __bang_write_value(
+            rope_bf, kPoolTile * 2 * p.rotary_dim, static_cast<bfloat16_t>(0));
+        load_cache_groups(rope_bf,
+                          p,
+                          request,
+                          group_start * p.pool_size,
+                          p.dim,
+                          2 * p.rotary_dim,
+                          2 * p.rotary_dim,
+                          valid_groups);
+      }
+      // Padded feature columns are zero; reduce complete rows without scalar
+      // NRAM-to-GPR round trips. Keep the real feature count as the divisor.
+      // Feature-major layout makes pools independent SIMD channels. Reducing
+      // dpad windows with channel=1 serializes short rows in the pooling unit.
+      __bang_transpose(raw, even, kPoolTile, dpad);
+      __bang_mul(squares, raw, raw, elements);
+      __bang_sumpool(product, squares, kPoolTile, 1, dpad, 1, dpad, dpad, 1);
+      __bang_mul_scalar(product, product, 1.0f / p.dim, kPoolTile);
+      __bang_add_scalar(product, product, p.eps, kPoolTile);
+      __bang_rsqrt(product, product, kPoolTile);
+      __bang_cycle_mul(raw, raw, product, elements, kPoolTile);
+      __bang_transpose(even, raw, dpad, kPoolTile);
+      __bang_cycle_mul(even, even, gamma, elements, dpad);
+      __bang_float2bfloat16_rn(pooled_bf, even, elements);
+      // The normalized BF16 boundary is retained in place. Transform only the
+      // rotary prefix; nonrotary features need no FP32 round trip.
+      apply_pool_rope_bf16<kPoolTile>(pooled_bf,
+                                      raw_bf,
+                                      rope_bf,
+                                      raw,
+                                      even,
+                                      odd,
+                                      squares,
+                                      auxiliary,
+                                      dpad,
+                                      p.rotary_dim);
+
+      if (p.commit_summaries) {
+        commit_cache_summaries(p,
+                               pooled_bf,
+                               request,
+                               group_start,
+                               group_count,
+                               commit_begin,
+                               complete_end,
+                               dpad);
+      }
+    }
+
+    if constexpr (QueryLeft) {
+      // Small Query batches are the NRAM matrix rows. The prepared pool is
+      // the WRAM right operand, and stays there for all Query rows of a task.
+      __bang_load_matrix(filters,
+                         pooled_bf,
+                         NRAM2WRAM,
+                         kPoolTile,
+                         dpad,
+                         dpad * sizeof(bfloat16_t));
+    }
+    for (int64_t row_start = row_begin; row_start < row_end;
+         row_start += p.query_tile) {
+      const int32_t row_count =
+          std::min<int64_t>(p.query_tile, row_end - row_start);
+      // Keep live visibility on chip for the entire output tile. Both widths
+      // retain their exact integer representation before division and masking.
+      const int32_t visible_bytes =
+          p.visible.int64 ? sizeof(int64_t) : sizeof(int32_t);
+      const auto* visible_source =
+          static_cast<const char*>(p.visible.data) +
+          row_start * p.visible.stride[0] * visible_bytes;
+      void* visible_tile = p.visible.int64 ? static_cast<void*>(visible64)
+                                           : static_cast<void*>(visible32);
+      const bool tiled_visibility =
+          p.visible.stride[0] <= INT32_MAX / visible_bytes;
+      if (tiled_visibility) {
+        if (p.visible.stride[0] == 1) {
+          __memcpy(visible_tile,
+                   visible_source,
+                   row_count * visible_bytes,
+                   GDRAM2NRAM);
+        } else {
+          __memcpy(visible_tile,
+                   visible_source,
+                   visible_bytes,
+                   GDRAM2NRAM,
+                   visible_bytes,
+                   p.visible.stride[0] * visible_bytes,
+                   row_count - 1);
+        }
+      }
+      // Scalar metadata is resolved before the matrix work. This avoids
+      // repeatedly draining the Compute stream to inspect one mask row.
+      int64_t min_visibility = INT64_MAX;
+      int64_t max_visibility = INT64_MIN;
+      if (tiled_visibility && !p.visible.int64 &&
+          row_count >= kVectorVisibilityRows) {
+        // Pool preparation is complete, so its RoPE scratch is no longer
+        // live. Use disjoint regions for conversion and reduction outputs.
+        __bang_int322float(auxiliary, visible32, row_count, 0);
+        __bang_minpool(auxiliary + kQueryRows,
+                       auxiliary,
+                       1,
+                       1,
+                       row_count,
+                       1,
+                       row_count,
+                       1,
+                       1);
+        __bang_maxpool(auxiliary + 2 * kQueryRows,
+                       auxiliary,
+                       1,
+                       1,
+                       row_count,
+                       1,
+                       row_count,
+                       1,
+                       1);
+        const float minimum = auxiliary[kQueryRows];
+        const float maximum = auxiliary[2 * kQueryRows];
+        constexpr float exact_limit = static_cast<float>(
+            int64_t{1} << std::numeric_limits<float>::digits);
+        constexpr int64_t conversion_bound =
+            int64_t{1} << (std::numeric_limits<int32_t>::digits -
+                           std::numeric_limits<float>::digits);
+        const bool exact = minimum > -exact_limit && maximum < exact_limit;
+        const int64_t margin = exact ? 0 : conversion_bound;
+        // Outward bounds only classify whole tiles. A rounded value can
+        // never incorrectly remove a valid score or expose an invalid one.
+        min_visibility = static_cast<int64_t>(minimum) - margin;
+        max_visibility = static_cast<int64_t>(maximum) + margin;
+      } else {
+        for (int32_t row = 0; row < row_count; ++row) {
+          const int64_t visibility =
+              tiled_visibility
+                  ? (p.visible.int64 ? visible64[row] : visible32[row])
+                  : integer_at(p.visible,
+                               (row_start + row) * p.visible.stride[0]);
+          min_visibility = std::min(min_visibility, visibility);
+          max_visibility = std::max(max_visibility, visibility);
+        }
+      }
+      // Every score is still written. Only contractions proven invisible to
+      // all rows are skipped; pool preparation and cache commits remain.
+      if (max_visibility < (group_start + 1) * p.pool_size) {
+        __bang_write_value(results, row_count * kPoolTile, -INFINITY);
+        store_scores(p,
+                     results,
+                     row_start,
+                     row_count,
+                     group_start,
+                     group_count,
+                     kPoolTile);
+        continue;
+      }
+      const bool all_visible =
+          min_visibility >= (group_start + group_count) * p.pool_size;
+      __bang_write_value(
+          queries, kQueryColumns * dpad, static_cast<bfloat16_t>(0));
+      // Preserve the row/head layout consumed by the contraction. A dense
+      // query tile is one payload instead of one synchronous DMA per head.
+      if (p.dim == dpad && p.query.stride[2] == 1 &&
+          p.query.stride[1] == p.dim && p.query.stride[0] == p.heads * p.dim) {
+        const auto* source = static_cast<const bfloat16_t*>(p.query.data) +
+                             row_start * p.query.stride[0];
+        __memcpy(queries,
+                 source,
+                 row_count * p.heads * dpad * sizeof(bfloat16_t),
+                 GDRAM2NRAM);
+      } else {
+        for (int32_t row = 0; row < row_count; ++row) {
+          for (int32_t head = 0; head < p.heads; ++head) {
+            load_bf16(queries + (row * p.heads + head) * dpad,
+                      p.query,
+                      (row_start + row) * p.query.stride[0] +
+                          head * p.query.stride[1],
+                      p.query.stride[2],
+                      p.dim);
+          }
+        }
+      }
+      // Head-major columns make every head's [query,pool] output contiguous.
+      // Pool preparation has finished. Query permutation has a disjoint view
+      // in the reused workspace; the prepared BF16 K prefix remains intact.
+      const bool head_major = row_count > 1;
+      const int32_t query_span = QueryLeft ? row_count : p.query_tile;
+      auto* packed_query = packed_queries;
+      const bfloat16_t* filter_source = queries;
+      if (head_major) {
+        const int32_t live_columns = p.heads * query_span;
+        if (live_columns < kQueryColumns) {
+          __bang_write_value(packed_query + live_columns * dpad,
+                             (kQueryColumns - live_columns) * dpad,
+                             static_cast<bfloat16_t>(0));
+        }
+        __memcpy(packed_query,
+                 queries,
+                 dpad * sizeof(bfloat16_t),
+                 NRAM2NRAM,
+                 dpad * sizeof(bfloat16_t),
+                 query_span - 1,
+                 query_span * dpad * sizeof(bfloat16_t),
+                 p.heads - 1,
+                 p.heads * dpad * sizeof(bfloat16_t),
+                 query_span - 1,
+                 dpad * sizeof(bfloat16_t),
+                 p.heads - 1);
+        filter_source = packed_query;
+      }
+      const float* head_values;
+      if constexpr (QueryLeft) {
+        __bang_conv(dots,
+                    filter_source,
+                    filters,
+                    dpad,
+                    row_count * p.heads,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    kPoolTile);
+        __bang_maximum_scalar(
+            dots, dots, 0.0f, row_count * p.heads * kPoolTile);
+        // [head,query,pool] is already contiguous for the head reduction.
+        head_values = dots;
+      } else {
+        __bang_reshape_filter(
+            filters, filter_source, kQueryColumns, 1, 1, dpad, NRAM2WRAM);
+        __bang_conv(dots,
+                    pooled_bf,
+                    filters,
+                    dpad,
+                    kPoolTile,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    kQueryColumns);
+        __bang_maximum_scalar(dots, dots, 0.0f, kPoolTile * kQueryColumns);
+        __bang_transpose(transposed, dots, kPoolTile, kQueryColumns);
+        head_values = transposed;
+      }
+      const int32_t head_stride = (head_major ? query_span : 1) * kPoolTile;
+      const int32_t result_count = row_count * kPoolTile;
+      __memcpy(results, head_values, result_count * sizeof(float), NRAM2NRAM);
+      // This is the same sequential head sum as before, now applied to a
+      // complete [query,pool] tile instead of issuing a short vector per row.
+      for (int32_t head = 1; head < p.heads; ++head) {
+        __bang_add(
+            results, results, head_values + head * head_stride, result_count);
+      }
+      __bang_mul_scalar(results, results, score_scale, result_count);
+      if (!all_visible) {
+        for (int32_t row = 0; row < row_count; ++row) {
+          float* result = results + row * kPoolTile;
+          const int64_t visibility =
+              tiled_visibility
+                  ? (p.visible.int64 ? visible64[row] : visible32[row])
+                  : integer_at(p.visible,
+                               (row_start + row) * p.visible.stride[0]);
+          // Metadata division is repeated for every Query/pool tile. For an
+          // exact power-of-two divisor use its host-derived shift. Preserve
+          // truncating division for negative metadata and general pool sizes.
+          const int64_t complete = p.pool_shift >= 0 && visibility >= 0
+                                       ? visibility >> p.pool_shift
+                                       : visibility / p.pool_size;
+          // Causal visibility is a prefix of this contiguous pool tile.
+          const int32_t valid_groups = static_cast<int32_t>(std::min<int64_t>(
+              group_count, std::max<int64_t>(0, complete - group_start)));
+          if (valid_groups < group_count) {
+            __bang_write_value(
+                result + valid_groups, group_count - valid_groups, -INFINITY);
+          }
+        }
+      }
+      // The reduced/masked tile is already row-major. Scatter its rows with
+      // one 2-D DMA; do not impose a global score-size or history limit.
+      store_scores(p,
+                   results,
+                   row_start,
+                   row_count,
+                   group_start,
+                   group_count,
+                   kPoolTile);
+    }
+  }
+}
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/causal_mask.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/short_history_device.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/wide_device.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/wide_shared_device.h"
+
+template <typename Geometry, bool Historical>
+void launch_wide_pool_score(cnrtQueue_t queue,
+                            const PoolScoreParams& params,
+                            int32_t hardware_cores,
+                            int32_t cores_per_cluster,
+                            int32_t sram_bytes) {
+  const int64_t pool_tasks =
+      params.batch *
+      ((params.groups + Geometry::kPools - 1) / Geometry::kPools);
+  int32_t shards = static_cast<int32_t>(std::max<int64_t>(
+      1,
+      std::min<int64_t>(params.max_queries,
+                        (hardware_cores + pool_tasks - 1) / pool_tasks)));
+  // Refine an uneven owner distribution only when the longest request
+  // retains two Query tiles per shard to amortize pool preparation. Minimize
+  // the largest dense Query-row load; ties keep fewer K preparations.
+  const auto maximum_rows = [&](int32_t count) {
+    const int64_t waves =
+        (pool_tasks * count + hardware_cores - 1) / hardware_cores;
+    return waves * ((params.max_queries + int64_t{count} - 1) / count);
+  };
+  int64_t best_rows = maximum_rows(shards);
+  for (int32_t candidate = shards + 1; candidate <= hardware_cores;
+       ++candidate) {
+    if (hardware_cores % candidate != 0 ||
+        params.max_queries / candidate < 2 * Geometry::kRows) {
+      continue;
+    }
+    const int64_t work = maximum_rows(candidate);
+    if (work < best_rows) {
+      best_rows = work;
+      shards = candidate;
+    }
+  }
+  WideTaskPlan plan = {0, shards, 0};
+  int64_t tasks = pool_tasks * shards;
+  const int64_t tail_owners = pool_tasks % hardware_cores;
+  // When history is at least as long as this Query chunk, much of K has
+  // uniform full visibility. Split only the unfinished owner wave instead
+  // of paying repeated pool preparation on every owner. Full Prefill keeps
+  // the finer causal rotation selected above. Visibility is still checked
+  // from the actual metadata in Device code; this is only a scheduling rule.
+  const bool history_dominates =
+      2 * int64_t{params.max_queries} <= params.groups * params.pool_size;
+  if (history_dominates && tail_owners > 0) {
+    plan.whole_owners = pool_tasks - tail_owners;
+    plan.query_shards = 1;
+    plan.tail_shards = static_cast<int32_t>(
+        std::min<int64_t>(params.max_queries, hardware_cores / tail_owners));
+    tasks = plan.whole_owners + tail_owners * plan.tail_shards;
+  }
+  PoolScoreParams shared = params;
+  shared.query_tile = Geometry::kRows;
+  const int64_t pool_tiles =
+      (params.groups + Geometry::kPools - 1) / Geometry::kPools;
+  const bool dense_query =
+      params.dim % 32 == 0 && params.query.stride[2] == 1 &&
+      params.query.stride[1] == params.dim &&
+      params.query.stride[0] == int64_t{params.heads} * params.dim;
+  if constexpr (Geometry::kPools == WideScoreGeometry::kPools &&
+                Geometry::kRows == WideScoreGeometry::kRows) {
+    // Full causal Prefill exposes staging for invisible cohorts and loses
+    // private cross-tile Query carry. Paired timings retain shared delivery
+    // only in this existing continuous history-dominates scheduling domain.
+    // Visibility still comes from actual metadata inside either Device path.
+    if (history_dominates && cores_per_cluster > 0 &&
+        hardware_cores % cores_per_cluster == 0 &&
+        pool_tiles % cores_per_cluster == 0 && dense_query &&
+        params.heads <= SharedQueryGeometry::kMaxHeads &&
+        sram_bytes >= SharedQueryGeometry::kBytes) {
+      const int64_t cohort_jobs = tasks / cores_per_cluster;
+      const int32_t clusters = hardware_cores / cores_per_cluster;
+      cnrtDim3_t shared_grid = {
+          static_cast<uint32_t>(cores_per_cluster),
+          static_cast<uint32_t>(std::min<int64_t>(cohort_jobs, clusters)),
+          1};
+      pool_score_device_wide_shared<Geometry::kPools,
+                                    Geometry::kRows,
+                                    Historical>
+          <<<shared_grid, cnrtFuncTypeUnion1, queue>>>(
+              shared, cohort_jobs, plan);
+      return;
+    }
+  }
+  cnrtDim3_t grid = {
+      static_cast<uint32_t>(std::min<int64_t>(tasks, hardware_cores)), 1, 1};
+  PoolScoreParams wide = params;
+  wide.query_tile = Geometry::kRows;
+  pool_score_device_wide<Geometry::kPools, Geometry::kRows, Historical>
+      <<<grid, cnrtFuncTypeBlock, queue>>>(wide, tasks, plan);
+}
+
+// Runtime cost proxy limits padded K work while reducing serial owner waves.
+// The additional64 rows are one tensor output-channel block, not theory work.
+int32_t choose_short_history_pools(const PoolScoreParams& p,
+                                   int32_t cores,
+                                   int32_t nram_bytes,
+                                   int32_t wram_bytes) {
+  int64_t minimum_rows = INT64_MAX;
+  int32_t selected = 0;
+  int64_t best_waves = INT64_MAX;
+  int64_t best_rows = INT64_MAX;
+  const auto admissible = [&](int32_t pools) {
+    const int64_t key =
+        int64_t{pools} * ShortHistoricalGeometry::kDim * sizeof(bfloat16_t);
+    const int64_t preparation = key + ShortHistoricalGeometry::kFreshPools *
+                                          ShortHistoricalGeometry::kDim * 24;
+    const int64_t scoring = 2 * ShortHistoricalGeometry::kQueryColumns *
+                                ShortHistoricalGeometry::kDim *
+                                sizeof(bfloat16_t) +
+                            int64_t{pools} *
+                                (ShortHistoricalGeometry::kQueryColumns +
+                                 ShortHistoricalGeometry::kQueryRows) *
+                                sizeof(float);
+    return std::max(preparation, scoring) +
+                   ShortHistoricalGeometry::kAuxiliaryReserve +
+                   ShortHistoricalGeometry::kStackReserve <=
+               nram_bytes &&
+           key <= wram_bytes;
+  };
+  constexpr int32_t kMaxShortPools = 1344;
+  // Include the original32-column baseline in the work floor, but retain its
+  // original implementation if it wins. New leaves are64-column aligned.
+  for (int32_t pools = 32; pools <= kMaxShortPools;
+       pools = pools == 32 ? 64 : pools + 64) {
+    if (!admissible(pools)) continue;
+    const int64_t owners = p.batch * ((p.groups + pools - 1) / pools);
+    const int64_t waves = (owners + cores - 1) / cores;
+    minimum_rows = std::min(minimum_rows, waves * pools);
+  }
+  for (int32_t pools = 32; pools <= kMaxShortPools;
+       pools = pools == 32 ? 64 : pools + 64) {
+    if (!admissible(pools)) continue;
+    const int64_t owners = p.batch * ((p.groups + pools - 1) / pools);
+    const int64_t waves = (owners + cores - 1) / cores;
+    const int64_t rows = waves * pools;
+    if (rows > minimum_rows + ShortHistoricalGeometry::kTensorColumns) continue;
+    if (waves < best_waves || (waves == best_waves && rows < best_rows)) {
+      selected = pools;
+      best_waves = waves;
+      best_rows = rows;
+    }
+  }
+  return selected;
+}
+
+template <int32_t Pools>
+void launch_short_history_leaf(cnrtQueue_t queue,
+                               const PoolScoreParams& params,
+                               int32_t cores) {
+  PoolScoreParams p = params;
+  p.query_tile =
+      std::min<int32_t>(ShortHistoricalGeometry::kQueryRows,
+                        ShortHistoricalGeometry::kQueryColumns / p.heads);
+  const int64_t tasks = p.batch * ((p.groups + Pools - 1) / Pools);
+  cnrtDim3_t grid = {
+      static_cast<uint32_t>(std::min<int64_t>(tasks, cores)), 1, 1};
+  const int64_t pool_tiles = (p.groups + Pools - 1) / Pools;
+  // Every request's full set of tiles lies in one task wave. This makes
+  // rotating its tile indices a bijection, including a partial final wave.
+  if (pool_tiles > 1 && (pool_tiles & (pool_tiles - 1)) == 0 &&
+      cores % pool_tiles == 0 && tasks > cores) {
+    pool_score_device_short_history<Pools, true>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(p, tasks);
+    return;
+  }
+  pool_score_device_short_history<Pools, false>
+      <<<grid, cnrtFuncTypeBlock, queue>>>(p, tasks);
+}
+
+bool launch_short_history_score(cnrtQueue_t queue,
+                                const PoolScoreParams& p,
+                                int32_t cores,
+                                int32_t nram_bytes,
+                                int32_t wram_bytes) {
+  if (p.heads > ShortHistoricalGeometry::kQueryColumns || cores <= 0 ||
+      nram_bytes <= 0 || wram_bytes <= 0)
+    return false;
+  const int32_t pools =
+      choose_short_history_pools(p, cores, nram_bytes, wram_bytes);
+#define QSA_SHORT_POOL_CASE(P)                     \
+  case P:                                          \
+    launch_short_history_leaf<P>(queue, p, cores); \
+    return true;
+  switch (pools) {
+    QSA_SHORT_POOL_CASE(64)
+    QSA_SHORT_POOL_CASE(128)
+    QSA_SHORT_POOL_CASE(192)
+    QSA_SHORT_POOL_CASE(256)
+    QSA_SHORT_POOL_CASE(320)
+    QSA_SHORT_POOL_CASE(384)
+    QSA_SHORT_POOL_CASE(448)
+    QSA_SHORT_POOL_CASE(512)
+    QSA_SHORT_POOL_CASE(576)
+    QSA_SHORT_POOL_CASE(640)
+    QSA_SHORT_POOL_CASE(704)
+    QSA_SHORT_POOL_CASE(768)
+    QSA_SHORT_POOL_CASE(832)
+    QSA_SHORT_POOL_CASE(896)
+    QSA_SHORT_POOL_CASE(960)
+    QSA_SHORT_POOL_CASE(1024)
+    QSA_SHORT_POOL_CASE(1088)
+    QSA_SHORT_POOL_CASE(1152)
+    QSA_SHORT_POOL_CASE(1216)
+    QSA_SHORT_POOL_CASE(1280)
+    QSA_SHORT_POOL_CASE(1344)
+    default:
+      return false;
+  }
+#undef QSA_SHORT_POOL_CASE
+}
+}  // namespace
+
+template <bool Historical>
+void launch_pool_score_impl(cnrtQueue_t queue,
+                            const PoolScoreParams& params,
+                            int32_t hardware_cores,
+                            int32_t cores_per_cluster,
+                            int32_t sram_bytes,
+                            int32_t nram_bytes,
+                            int32_t wram_bytes) {
+  if (nram_bytes <= 0 || wram_bytes <= 0) {
+    int32_t ordinal = 0;
+    if (cnrtGetDevice(&ordinal) == cnrtSuccess) {
+      if (nram_bytes <= 0 &&
+          cnrtDeviceGetAttribute(
+              &nram_bytes, cnrtAttrNramSizePerMcore, ordinal) != cnrtSuccess) {
+        nram_bytes = 0;
+      }
+      if (wram_bytes <= 0 &&
+          cnrtDeviceGetAttribute(
+              &wram_bytes, cnrtAttrWramSizePerMcore, ordinal) != cnrtSuccess) {
+        wram_bytes = 0;
+      }
+    }
+  }
+  if constexpr (Historical) {
+    if (try_launch_fast_short_history(queue,
+                                      params,
+                                      hardware_cores,
+                                      cores_per_cluster,
+                                      nram_bytes,
+                                      wram_bytes)) {
+      return;
+    }
+    if (params.dim <= ShortHistoricalGeometry::kDim &&
+        params.max_queries < 64 &&
+        launch_short_history_score(
+            queue, params, hardware_cores, nram_bytes, wram_bytes)) {
+      return;
+    }
+  }
+  constexpr int32_t kSmallPoolTile = 128;
+  if (params.dim <= WideScoreGeometry::kDim &&
+      params.max_queries < WideScoreGeometry::kMinimumQueries) {
+    const int64_t pool_tasks =
+        params.batch * ((params.groups + kSmallPoolTile - 1) / kSmallPoolTile);
+    if (pool_tasks >= hardware_cores) {
+      cnrtDim3_t grid = {static_cast<uint32_t>(hardware_cores), 1, 1};
+      // Retain the existing flattened-head Query-left contraction. Actual
+      // rows*heads never exceed kQueryColumns, so K stays in WRAM and no
+      // per-head tensor/IO loop is introduced by the larger pool tile.
+      pool_score_device<true,
+                        kSmallPoolTile,
+                        WideScoreGeometry::kDim,
+                        Historical>
+          <<<grid, cnrtFuncTypeBlock, queue>>>(params, pool_tasks);
+      return;
+    }
+  }
+  if (params.dim <= WideScoreGeometry::kDim &&
+      params.max_queries >= WideScoreGeometry::kMinimumQueries) {
+    launch_wide_pool_score<WideScoreGeometry, Historical>(
+        queue, params, hardware_cores, cores_per_cluster, sram_bytes);
+    return;
+  }
+  const int64_t tasks =
+      params.batch * ((params.groups + kPoolTile - 1) / kPoolTile);
+  cnrtDim3_t grid = {
+      static_cast<uint32_t>(std::min<int64_t>(tasks, hardware_cores)), 1, 1};
+  // Select by matrix geometry, including verify and short Prefill chunks.
+  // No phase label or environment switch changes the numerical contract.
+  if (params.max_queries <= kPoolTile / params.heads) {
+    pool_score_device<true, kPoolTile, kMaxDim, Historical>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(params, tasks);
+  } else {
+    pool_score_device<false, kPoolTile, kMaxDim, Historical>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(params, tasks);
+  }
+}
+void launch_pool_score(cnrtQueue_t queue,
+                       const PoolScoreParams& params,
+                       int32_t hardware_cores,
+                       int32_t cores_per_cluster,
+                       int32_t sram_bytes,
+                       int32_t nram_bytes,
+                       int32_t wram_bytes) {
+  if (params.historical_summaries) {
+    launch_pool_score_impl<true>(queue,
+                                 params,
+                                 hardware_cores,
+                                 cores_per_cluster,
+                                 sram_bytes,
+                                 nram_bytes,
+                                 wram_bytes);
+  } else {
+    launch_pool_score_impl<false>(queue,
+                                  params,
+                                  hardware_cores,
+                                  cores_per_cluster,
+                                  sram_bytes,
+                                  nram_bytes,
+                                  wram_bytes);
+  }
+}
+}  // namespace xllm::kernel::mlu::bangc

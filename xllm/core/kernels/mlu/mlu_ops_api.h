@@ -614,7 +614,8 @@ torch::Tensor causal_conv1d_update_decode(
     const std::optional<torch::Tensor>& num_accepted_tokens_opt = std::nullopt,
     const std::optional<torch::Tensor>& block_idx_last_scheduled_token_opt =
         std::nullopt,
-    const std::optional<torch::Tensor>& initial_state_idx_opt = std::nullopt);
+    const std::optional<torch::Tensor>& initial_state_idx_opt = std::nullopt,
+    const std::optional<torch::Tensor>& read_indices = std::nullopt);
 
 // BF16 scores[4,Q,2048], topk=2048; INT32 slots/mapping and contiguous outputs.
 // Global TopK: score descending; tied candidates follow device torch::topk.

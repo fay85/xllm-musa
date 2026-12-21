@@ -1,0 +1,618 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang.h>
+#include <cnrt.h>
+#include <math.h>
+
+#include <climits>
+#include <cstdint>
+
+#include "kernels/mlu/bangc/src/qwen_flash_next/device_topology.h"
+#include "kernels/mlu/bangc/src/qwen_flash_next/launchers.h"
+
+namespace xllm::kernel::mlu::bangc {
+
+namespace {
+
+constexpr int kHeads = 4;
+constexpr int kHeadDim = 128;
+constexpr int kRopeDim = 64;
+constexpr int kHalfRope = 32;
+constexpr int kRowElems = kHeads * kHeadDim;  // 512
+constexpr int kTileRows = 32;
+constexpr int kCorePerCluster = 4;
+constexpr float kInvHeadDim = 1.0f / static_cast<float>(kHeadDim);
+
+__mlu_func__ void load_query_tile_io0(bfloat16_t* dst,
+                                      const bfloat16_t* query,
+                                      int64_t row_start,
+                                      int n_rows,
+                                      int64_t query_row_stride) {
+  const bfloat16_t* src = query + row_start * query_row_stride;
+  constexpr uint32_t kRowBytes =
+      static_cast<uint32_t>(kRowElems * sizeof(bfloat16_t));
+  if (query_row_stride == kRowElems || n_rows == 1) {
+    __memcpy_io0_async(
+        dst, src, static_cast<uint32_t>(n_rows) * kRowBytes, GDRAM2NRAM);
+    return;
+  }
+  const int64_t src_stride_bytes =
+      query_row_stride * static_cast<int64_t>(sizeof(bfloat16_t));
+  if (src_stride_bytes <= INT32_MAX) {
+    __memcpy_io0_async(dst,
+                       src,
+                       kRowBytes,
+                       GDRAM2NRAM,
+                       kRowBytes,
+                       static_cast<int32_t>(src_stride_bytes),
+                       static_cast<uint32_t>(n_rows - 1));
+  } else {
+    for (int r = 0; r < n_rows; ++r) {
+      __memcpy_io0_async(dst + r * kRowElems,
+                         src + r * query_row_stride,
+                         kRowBytes,
+                         GDRAM2NRAM);
+    }
+  }
+}
+
+__mlu_func__ void load_tile_io0(bfloat16_t* q_dst,
+                                bfloat16_t* cos_dst,
+                                bfloat16_t* sin_dst,
+                                const bfloat16_t* query,
+                                const bfloat16_t* cos,
+                                const bfloat16_t* sin,
+                                int64_t row_start,
+                                int n_rows,
+                                int64_t query_row_stride) {
+  load_query_tile_io0(q_dst, query, row_start, n_rows, query_row_stride);
+  const uint32_t trig_bytes =
+      static_cast<uint32_t>(n_rows * kRopeDim * sizeof(bfloat16_t));
+  __memcpy_io0_async(
+      cos_dst, cos + row_start * kRopeDim, trig_bytes, GDRAM2NRAM);
+  __memcpy_io0_async(
+      sin_dst, sin + row_start * kRopeDim, trig_bytes, GDRAM2NRAM);
+}
+
+__mlu_func__ void mlisa_mul_cycle_bf16(bfloat16_t* dst,
+                                       const float* src0,
+                                       const float* src1,
+                                       uint32_t size0,
+                                       uint32_t size1) {
+  asm volatile(
+      "mult.cycle.nram.crn.bf16.f32 [%[dst]], [%[src0]], [%[src1]], "
+      "%[size0], %[size1];\n\t"
+      :
+      : [dst] "r"(dst),
+        [src0] "r"(src0),
+        [src1] "r"(src1),
+        [size0] "r"(size0),
+        [size1] "r"(size1)
+      : "memory");
+}
+
+__mlu_func__ void mlisa_mul_scalar_bf16(bfloat16_t* dst,
+                                        const float* src0,
+                                        float scalar,
+                                        uint32_t size) {
+  asm volatile(
+      "mult.scalar.nram.crn.bf16.f32 [%[dst]], [%[src0]], %[scalar], "
+      "%[size];\n\t"
+      :
+      : [dst] "r"(dst), [src0] "r"(src0), [scalar] "r"(scalar), [size] "r"(size)
+      : "memory");
+}
+
+__mlu_func__ void mlisa_muladd_bf16(bfloat16_t* dst,
+                                    const float* src0,
+                                    const float* src1,
+                                    const float* src2,
+                                    uint32_t size) {
+  asm volatile(
+      "muladd.nram.crn.bf16.f32 [%[dst]], [%[src0]], [%[src1]], [%[src2]], "
+      "%[size];\n\t"
+      :
+      : [dst] "r"(dst),
+        [src0] "r"(src0),
+        [src1] "r"(src1),
+        [src2] "r"(src2),
+        [size] "r"(size)
+      : "memory");
+}
+
+__mlu_func__ void mlisa_mulsub_bf16(bfloat16_t* dst,
+                                    const float* src0,
+                                    const float* src1,
+                                    const float* src2,
+                                    uint32_t size) {
+  asm volatile(
+      "mulsub.nram.crn.bf16.f32 [%[dst]], [%[src0]], [%[src1]], [%[src2]], "
+      "%[size];\n\t"
+      :
+      : [dst] "r"(dst),
+        [src0] "r"(src0),
+        [src1] "r"(src1),
+        [src2] "r"(src2),
+        [size] "r"(size)
+      : "memory");
+}
+
+// Move-pipe transpose + BF16->FP32 convert: [H, W] bf16 -> [W, H] float.
+// Requires 1 <= H <= 32 and W % 32 == 0.
+__mlu_func__ void mlisa_trans_cvt_bf16_to_f32_async(float* dst,
+                                                    const bfloat16_t* src,
+                                                    uint32_t H,
+                                                    uint32_t W) {
+  const uint32_t src_s1 = W * 2u;
+  const uint32_t blocks_w = W >> 5;
+  const uint32_t dst_n0 = H * 2u;
+  const uint32_t dst_s1 = H * 4u;
+  const uint32_t dst_s4 = 32u * dst_s1;
+  asm volatile(
+      "trans.tiling.async.nram.nram.b16 [%[dst]], [%[src]], "
+      "64, %[h], %[src_s1], 1, 0, 1, 0, %[bw], 64, 1, 0, "
+      "%[dst_n0], 32, %[dst_s1], 1, 0, 1, 0, %[bw], %[dst_s4], 1, 0, "
+      ".cvt.f32.bf16();\n\t"
+      :
+      : [dst] "r"(dst),
+        [src] "r"(src),
+        [h] "r"(H),
+        [src_s1] "r"(src_s1),
+        [bw] "r"(blocks_w),
+        [dst_n0] "r"(dst_n0),
+        [dst_s1] "r"(dst_s1),
+        [dst_s4] "r"(dst_s4)
+      : "memory");
+}
+
+// Move-pipe transpose: [W, H] bf16 -> [H, W] bf16.
+// Requires 1 <= H <= 32 and W % 32 == 0.
+__mlu_func__ void mlisa_trans_bf16_async(bfloat16_t* dst,
+                                         const bfloat16_t* src,
+                                         uint32_t W,
+                                         uint32_t H) {
+  const uint32_t src_n0 = H * 2u;
+  const uint32_t src_s3 = 32u * src_n0;
+  const uint32_t blocks_w = W >> 5;
+  const uint32_t dst_s1 = W * 2u;
+  asm volatile(
+      "trans.tiling.async.nram.nram.b16 [%[dst]], [%[src]], "
+      "%[src_n0], 32, %[src_n0], 1, 0, %[bw], %[src_s3], 1, 0, 1, 0, "
+      "64, %[h], %[dst_s1], 1, 0, %[bw], 64, 1, 0, 1, 0;\n\t"
+      :
+      : [dst] "r"(dst),
+        [src] "r"(src),
+        [src_n0] "r"(src_n0),
+        [bw] "r"(blocks_w),
+        [src_s3] "r"(src_s3),
+        [h] "r"(H),
+        [dst_s1] "r"(dst_s1)
+      : "memory");
+}
+
+__mlu_func__ void move_in_tile_async(float* dst_q_T,
+                                     float* dst_cos_T,
+                                     float* dst_sin_T,
+                                     const bfloat16_t* src_q_bf,
+                                     const bfloat16_t* src_cos_bf,
+                                     const bfloat16_t* src_sin_bf,
+                                     uint32_t n_rows) {
+  mlisa_trans_cvt_bf16_to_f32_async(dst_q_T, src_q_bf, n_rows, kRowElems);
+  mlisa_trans_cvt_bf16_to_f32_async(dst_cos_T, src_cos_bf, n_rows, kRopeDim);
+  mlisa_trans_cvt_bf16_to_f32_async(dst_sin_T, src_sin_bf, n_rows, kRopeDim);
+}
+
+__mlu_global__ void qsaIndexQueryRmsNormRopeKernel(int64_t rows,
+                                                   int64_t query_row_stride,
+                                                   const bfloat16_t* query,
+                                                   const float* scale,
+                                                   const bfloat16_t* cos,
+                                                   const bfloat16_t* sin,
+                                                   float eps,
+                                                   bfloat16_t* out) {
+  if (__is_mpu()) {
+    return;
+  }
+
+  const int64_t total_tasks = static_cast<int64_t>(taskDim);
+  const int64_t tid = static_cast<int64_t>(taskId);
+
+  // Full 4-stage ping-pong buffers at kTileRows=32 (~457.5 KiB total < 480
+  // KiB).
+  __nram__ bfloat16_t q_bf[2 * kTileRows * kRowElems];    // 64 KiB
+  __nram__ bfloat16_t cos_bf[2 * kTileRows * kRopeDim];   // 8 KiB
+  __nram__ bfloat16_t sin_bf[2 * kTileRows * kRopeDim];   // 8 KiB
+  __nram__ bfloat16_t out_bf[2 * kTileRows * kRowElems];  // 64 KiB
+
+  __nram__ float q_T[2 * kTileRows * kRowElems];          // 128 KiB
+  __nram__ float cos_T[2 * kTileRows * kRopeDim];         // 16 KiB
+  __nram__ float sin_T[2 * kTileRows * kRopeDim];         // 16 KiB
+  __nram__ bfloat16_t q_bf_T[2 * kTileRows * kRowElems];  // 64 KiB
+
+  __nram__ float
+      q_sq_T[kTileRows * kRowElems];  // 64 KiB (reused for scale_rep)
+  __nram__ float scale_T[kHeadDim * kTileRows];  // 16 KiB
+  __nram__ float tmp0[kHalfRope * kTileRows];    // 4 KiB
+  __nram__ float tmp1[kHalfRope * kTileRows];    // 4 KiB
+  __nram__ float scale_f[kHeadDim];              // 512 B
+  __nram__ float sum_sq_T[kHeads * kTileRows];   // 512 B
+  __nram__ float inv_rms_T[kHeads * kTileRows];  // 512 B
+
+  // 1-cluster head-balanced fast path for tiny T (1 <= rows <= 3, taskDim ==
+  // 4): utilizes all 4 IPUs of cluster 0 with 1/2/3 heads per core and zero
+  // idle cores!
+  if (rows <= 3 && total_tasks == kCorePerCluster) {
+    const uint32_t my_heads = static_cast<uint32_t>(rows);
+    const uint32_t h_start = static_cast<uint32_t>(tid) * my_heads;
+    const uint32_t row_first = h_start >> 2;
+    const uint32_t row_last = (h_start + my_heads - 1u) >> 2;
+    const uint32_t num_trig = row_last - row_first + 1u;
+
+    __memcpy_io0_async(scale_f, scale, kHeadDim * sizeof(float), GDRAM2NRAM);
+    __memcpy_io0_async(cos_bf,
+                       cos + static_cast<int64_t>(row_first) * kRopeDim,
+                       num_trig * kRopeDim * sizeof(bfloat16_t),
+                       GDRAM2NRAM);
+    __memcpy_io0_async(sin_bf,
+                       sin + static_cast<int64_t>(row_first) * kRopeDim,
+                       num_trig * kRopeDim * sizeof(bfloat16_t),
+                       GDRAM2NRAM);
+    for (uint32_t k = 0; k < my_heads; ++k) {
+      const uint32_t g = h_start + k;
+      const uint32_t r = g >> 2;
+      const uint32_t h = g & 3u;
+      __memcpy_io0_async(
+          q_bf + k * kHeadDim,
+          query + static_cast<int64_t>(r) * query_row_stride + h * kHeadDim,
+          kHeadDim * sizeof(bfloat16_t),
+          GDRAM2NRAM);
+    }
+    asm volatile("sync.pio0.csimd;");
+
+    const uint32_t elems = my_heads * kHeadDim;
+    __bang_bfloat162float(q_T, q_bf, elems);
+    __bang_bfloat162float(cos_T, cos_bf, num_trig * kRopeDim);
+    __bang_bfloat162float(sin_T, sin_bf, num_trig * kRopeDim);
+    __bang_mul(q_sq_T, q_T, q_T, elems);
+    __bang_cycle_mul(q_T, q_T, scale_f, elems, kHeadDim);
+
+    for (uint32_t k = 0; k < my_heads; ++k) {
+      const uint32_t g = h_start + k;
+      const uint32_t local_r = (g >> 2) - row_first;
+      const float* cos_r = cos_T + local_r * kRopeDim;
+      const float* sin_r = sin_T + local_r * kRopeDim;
+      float* row = q_T + k * kHeadDim;
+      bfloat16_t* out_head = out_bf + k * kHeadDim;
+      const float sum_h = __bang_sum(q_sq_T + k * kHeadDim, kHeadDim);
+      const float rstd = 1.0f / sqrtf(sum_h * kInvHeadDim + eps);
+      mlisa_mul_scalar_bf16(out_head, row, rstd, kHeadDim);
+      __bang_bfloat162float(row, out_head, kRopeDim);
+      __bang_mul(tmp1, row + kHalfRope, sin_r, kHalfRope);
+      __bang_mul(tmp0, row, sin_r + kHalfRope, kHalfRope);
+      mlisa_muladd_bf16(out_head + kHalfRope,
+                        row + kHalfRope,
+                        cos_r + kHalfRope,
+                        tmp0,
+                        kHalfRope);
+      mlisa_mulsub_bf16(out_head, row, cos_r, tmp1, kHalfRope);
+    }
+    asm volatile("sync.psimd.cio1;");
+    __memcpy_io1_async(out + static_cast<int64_t>(h_start) * kHeadDim,
+                       out_bf,
+                       elems * sizeof(bfloat16_t),
+                       NRAM2GDRAM);
+    __sync_io();
+    return;
+  }
+
+  const int64_t base = rows / total_tasks;
+  const int64_t extra = rows % total_tasks;
+  const int64_t my_rows = base + (tid < extra ? 1 : 0);
+  if (my_rows == 0) {
+    return;
+  }
+  const int64_t row_start = tid < extra
+                                ? tid * (base + 1)
+                                : extra * (base + 1) + (tid - extra) * base;
+  const int64_t row_end = row_start + my_rows;
+
+  // Single-token fast path (my_rows == 1).
+  if (my_rows == 1) {
+    __memcpy_io0_async(scale_f, scale, kHeadDim * sizeof(float), GDRAM2NRAM);
+    load_tile_io0(
+        q_bf, cos_bf, sin_bf, query, cos, sin, row_start, 1, query_row_stride);
+    asm volatile("sync.pio0.csimd;");
+
+    __bang_bfloat162float(q_T, q_bf, kRowElems);
+    __bang_bfloat162float(cos_T, cos_bf, kRopeDim);
+    __bang_bfloat162float(sin_T, sin_bf, kRopeDim);
+    __bang_mul(q_sq_T, q_T, q_T, kRowElems);
+    __bang_cycle_mul(q_T, q_T, scale_f, kRowElems, kHeadDim);
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+      const int head_offset = h * kHeadDim;
+      float* row = q_T + head_offset;
+      bfloat16_t* out_head = out_bf + head_offset;
+      const float sum_h = __bang_sum(q_sq_T + head_offset, kHeadDim);
+      const float rstd = 1.0f / sqrtf(sum_h * kInvHeadDim + eps);
+      mlisa_mul_scalar_bf16(out_head, row, rstd, kHeadDim);
+      __bang_bfloat162float(row, out_head, kRopeDim);
+      __bang_mul(tmp1, row + kHalfRope, sin_T, kHalfRope);
+      __bang_mul(tmp0, row, sin_T + kHalfRope, kHalfRope);
+      mlisa_muladd_bf16(out_head + kHalfRope,
+                        row + kHalfRope,
+                        cos_T + kHalfRope,
+                        tmp0,
+                        kHalfRope);
+      mlisa_mulsub_bf16(out_head, row, cos_T, tmp1, kHalfRope);
+    }
+    asm volatile("sync.psimd.cio1;");
+    __memcpy_io1_async(out + row_start * kRowElems,
+                       out_bf,
+                       kRowElems * sizeof(bfloat16_t),
+                       NRAM2GDRAM);
+    __sync_io();
+    return;
+  }
+
+  // Prologue: load scale_f (512 B) FIRST so scale_T builds concurrently with
+  // tile-0 IO0 load!
+  __memcpy_io0_async(scale_f, scale, kHeadDim * sizeof(float), GDRAM2NRAM);
+  asm volatile("sync.pio0.cmv;");
+
+  const int rows0 = static_cast<int>(my_rows < kTileRows ? my_rows : kTileRows);
+  load_tile_io0(q_bf,
+                cos_bf,
+                sin_bf,
+                query,
+                cos,
+                sin,
+                row_start,
+                rows0,
+                query_row_stride);
+
+  // Build scale_T[128, rows0] completely hidden behind tile-0 IO0 load!
+  __memcpy_async(q_sq_T,
+                 scale_f,
+                 kHeadDim * sizeof(float),
+                 NRAM2NRAM,
+                 kHeadDim * sizeof(float),
+                 0,
+                 static_cast<uint32_t>(rows0 - 1));
+  asm volatile("sync.pmv.csimd;");
+  __bang_transpose(scale_T, q_sq_T, static_cast<uint32_t>(rows0), kHeadDim);
+
+  // Wait for tile-0 load on IO0, immediately start tile-1 load + MoveIn(tile 0:
+  // q_T first!).
+  asm volatile("sync.pio0.cmv;");
+  const int64_t row1 = row_start + kTileRows;
+  if (row1 < row_end) {
+    const int rows1 = static_cast<int>(
+        (row_end - row1) < kTileRows ? (row_end - row1) : kTileRows);
+    load_tile_io0(q_bf + kTileRows * kRowElems,
+                  cos_bf + kTileRows * kRopeDim,
+                  sin_bf + kTileRows * kRopeDim,
+                  query,
+                  cos,
+                  sin,
+                  row1,
+                  rows1,
+                  query_row_stride);
+  }
+  mlisa_trans_cvt_bf16_to_f32_async(
+      q_T, q_bf, static_cast<uint32_t>(rows0), kRowElems);
+  // Let SIMD(0) start RMSNorm as soon as q_T[0] is ready while
+  // cos_T[0]/sin_T[0] transpose!
+  asm volatile("sync.pmv.csimd;");
+  mlisa_trans_cvt_bf16_to_f32_async(
+      cos_T, cos_bf, static_cast<uint32_t>(rows0), kRopeDim);
+  mlisa_trans_cvt_bf16_to_f32_async(
+      sin_T, sin_bf, static_cast<uint32_t>(rows0), kRopeDim);
+
+  int iter = 0;
+  for (int64_t tile_row = row_start; tile_row < row_end;
+       tile_row += kTileRows, ++iter) {
+    const int s = iter & 1;
+    const int ns = s ^ 1;
+    const uint32_t cur_rows = static_cast<uint32_t>(
+        (row_end - tile_row) < kTileRows ? (row_end - tile_row) : kTileRows);
+    const int64_t next1_row = tile_row + kTileRows;
+    const int64_t next2_row = tile_row + 2 * kTileRows;
+
+    // 1. Kick off IO0 Load(iter+2 -> in[s]) after Move finished reading in[s].
+    if (next2_row < row_end) {
+      asm volatile("sync.pmv.cio0;");
+      const int rows2 = static_cast<int>((row_end - next2_row) < kTileRows
+                                             ? (row_end - next2_row)
+                                             : kTileRows);
+      load_tile_io0(q_bf + s * kTileRows * kRowElems,
+                    cos_bf + s * kTileRows * kRopeDim,
+                    sin_bf + s * kTileRows * kRopeDim,
+                    query,
+                    cos,
+                    sin,
+                    next2_row,
+                    rows2,
+                    query_row_stride);
+    }
+
+    // 2. Kick off MoveIn(iter+1: in[ns] -> T[ns]) BEFORE SIMD(iter).
+    if (next1_row < row_end) {
+      const uint32_t rows1 = static_cast<uint32_t>(
+          (row_end - next1_row) < kTileRows ? (row_end - next1_row)
+                                            : kTileRows);
+      asm volatile("sync.pio0.cmv;");
+      move_in_tile_async(q_T + ns * kTileRows * kRowElems,
+                         cos_T + ns * kTileRows * kRopeDim,
+                         sin_T + ns * kTileRows * kRopeDim,
+                         q_bf + ns * kTileRows * kRowElems,
+                         cos_bf + ns * kTileRows * kRopeDim,
+                         sin_bf + ns * kTileRows * kRopeDim,
+                         rows1);
+    }
+
+    float* cur_q_T = q_T + s * kTileRows * kRowElems;
+    const float* cur_cos_T = cos_T + s * kTileRows * kRopeDim;
+    const float* cur_sin_T = sin_T + s * kTileRows * kRopeDim;
+    bfloat16_t* cur_q_bf_T = q_bf_T + s * kTileRows * kRowElems;
+    bfloat16_t* cur_out_bf = out_bf + s * kTileRows * kRowElems;
+    const uint32_t cur_q_elems = cur_rows * kRowElems;
+
+    if (cur_rows == 1u) {
+      __bang_mul(q_sq_T, cur_q_T, cur_q_T, kRowElems);
+      __bang_cycle_mul(cur_q_T, cur_q_T, scale_f, kRowElems, kHeadDim);
+      if (iter >= 2) {
+        asm volatile("sync.pio1.csimd;");
+      }
+#pragma unroll
+      for (int h = 0; h < kHeads; ++h) {
+        const int head_offset = h * kHeadDim;
+        float* row = cur_q_T + head_offset;
+        bfloat16_t* out_head = cur_out_bf + head_offset;
+        const float sum_h = __bang_sum(q_sq_T + head_offset, kHeadDim);
+        const float rstd = 1.0f / sqrtf(sum_h * kInvHeadDim + eps);
+        mlisa_mul_scalar_bf16(out_head, row, rstd, kHeadDim);
+        __bang_bfloat162float(row, out_head, kRopeDim);
+        __bang_mul(tmp1, row + kHalfRope, cur_sin_T, kHalfRope);
+        __bang_mul(tmp0, row, cur_sin_T + kHalfRope, kHalfRope);
+        mlisa_muladd_bf16(out_head + kHalfRope,
+                          row + kHalfRope,
+                          cur_cos_T + kHalfRope,
+                          tmp0,
+                          kHalfRope);
+        mlisa_mulsub_bf16(out_head, row, cur_cos_T, tmp1, kHalfRope);
+      }
+      if (next1_row < row_end) {
+        asm volatile("sync.pmv.csimd;");
+      }
+      asm volatile("sync.psimd.cio1;");
+    } else {
+      const uint32_t cur_heads = kHeads * cur_rows;
+      const uint32_t head_elems = kHeadDim * cur_rows;
+      const uint32_t rope_elems = kRopeDim * cur_rows;
+      const uint32_t half_elems = kHalfRope * cur_rows;
+
+      __bang_mul(q_sq_T, cur_q_T, cur_q_T, cur_q_elems);
+      __bang_sumpool(sum_sq_T,
+                     q_sq_T,
+                     cur_rows,
+                     kHeads,
+                     kHeadDim,
+                     1,
+                     kHeadDim,
+                     kHeadDim,
+                     1);
+      __bang_fusion(
+          FUSION_FMA, sum_sq_T, sum_sq_T, kInvHeadDim, eps, cur_heads);
+      __bang_rsqrt(inv_rms_T, sum_sq_T, cur_heads);
+
+      // Trailing partial tile (iter > 0 && cur_rows < kTileRows): build
+      // scale_T[128, cur_rows] with only `cur_rows` Move segments (vs 128)!
+      if (iter > 0 && cur_rows < kTileRows) {
+        asm volatile("sync.psimd.cmv;");
+        __memcpy_async(q_sq_T,
+                       scale_f,
+                       kHeadDim * sizeof(float),
+                       NRAM2NRAM,
+                       kHeadDim * sizeof(float),
+                       0,
+                       cur_rows - 1);
+        asm volatile("sync.pmv.csimd;");
+        __bang_transpose(scale_T, q_sq_T, cur_rows, kHeadDim);
+      }
+      __bang_cycle_mul(cur_q_T, cur_q_T, scale_T, cur_q_elems, head_elems);
+
+#pragma unroll
+      for (int h = 0; h < kHeads; ++h) {
+        mlisa_mul_cycle_bf16(cur_q_bf_T + h * head_elems,
+                             cur_q_T + h * head_elems,
+                             inv_rms_T + h * cur_rows,
+                             head_elems,
+                             cur_rows);
+      }
+
+      // On iter == 0, ensure prologue cos_T[0]/sin_T[0] finished on Move before
+      // RoPE.
+      if (iter == 0) {
+        asm volatile("sync.pmv.csimd;");
+      }
+
+      const float* cos0 = cur_cos_T;
+      const float* cos1 = cur_cos_T + half_elems;
+      const float* sin0 = cur_sin_T;
+      const float* sin1 = cur_sin_T + half_elems;
+#pragma unroll
+      for (int h = 0; h < kHeads; ++h) {
+        bfloat16_t* n_bf_h = cur_q_bf_T + h * head_elems;
+        float* a = cur_q_T;
+        float* b = cur_q_T + half_elems;
+        __bang_bfloat162float(a, n_bf_h, rope_elems);
+        __bang_mul(tmp1, b, sin0, half_elems);
+        __bang_mul(tmp0, a, sin1, half_elems);
+        mlisa_muladd_bf16(n_bf_h + half_elems, b, cos1, tmp0, half_elems);
+        mlisa_mulsub_bf16(n_bf_h, a, cos0, tmp1, half_elems);
+      }
+
+      if (iter > 0 && next1_row < row_end) {
+        asm volatile("sync.pmv.csimd;");
+      }
+      asm volatile("sync.psimd.cmv;");
+      if (iter >= 2) {
+        asm volatile("sync.pio1.cmv;");
+      }
+      mlisa_trans_bf16_async(cur_out_bf, cur_q_bf_T, kRowElems, cur_rows);
+      asm volatile("sync.pmv.cio1;");
+    }
+
+    __memcpy_io1_async(out + tile_row * kRowElems,
+                       cur_out_bf,
+                       cur_q_elems * sizeof(bfloat16_t),
+                       NRAM2GDRAM);
+  }
+  __sync_io();
+}
+
+}  // namespace
+
+void launch_qsa_index_query(cnrtQueue_t queue,
+                            int64_t rows,
+                            int64_t query_row_stride,
+                            const void* query,
+                            const float* scale,
+                            const void* cos,
+                            const void* sin,
+                            float eps,
+                            void* out) {
+  if (rows <= 0) {
+    return;
+  }
+  int64_t clusters = (rows + kCorePerCluster - 1) / kCorePerCluster;
+  const int32_t max_clusters = device_topology().clusters;
+  if (clusters > max_clusters) {
+    clusters = max_clusters;
+  }
+  cnrtDim3_t k_dim;
+  k_dim.x = static_cast<uint32_t>(kCorePerCluster * clusters);
+  k_dim.y = 1;
+  k_dim.z = 1;
+  qsaIndexQueryRmsNormRopeKernel<<<k_dim, cnrtFuncTypeUnion1, queue>>>(
+      rows,
+      query_row_stride,
+      static_cast<const bfloat16_t*>(query),
+      scale,
+      static_cast<const bfloat16_t*>(cos),
+      static_cast<const bfloat16_t*>(sin),
+      eps,
+      static_cast<bfloat16_t*>(out));
+}
+
+}  // namespace xllm::kernel::mlu::bangc

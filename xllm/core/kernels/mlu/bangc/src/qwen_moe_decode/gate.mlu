@@ -1,0 +1,224 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+
+#include "kernels/mlu/bangc/include/qwen_moe_decode.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+template <int32_t E, int32_t K>
+__mlu_global__ void qwen_moe_route_topk(const bfloat16_t* x,
+                                        float* weights,
+                                        int32_t* ids,
+                                        int32_t batch) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ uint16_t storage[2 * E];
+  bfloat16_t* raw = reinterpret_cast<bfloat16_t*>(storage);
+  __nram__ float row[2 * E], scale[64], pair[128], values[64];
+  __nram__ int32_t indices[64];
+  // One IPU processes two consecutive rows. Both reductions are
+  // issued before reading the pair of winners at each TopK step.
+  const int32_t t = taskId * 2;
+  if (t < batch) {
+    // B1 duplicates the only loaded row locally and writes one result.
+    if (batch == 1) {
+      __memcpy(raw, x, E * 2, GDRAM2NRAM);
+      __bang_move(raw + E, raw, E * 2);
+    } else {
+      __memcpy(raw, x + t * E, E * 4, GDRAM2NRAM);
+    }
+    __bang_bfloat162float(row, raw, E * 2);
+    __bang_argmax(pair, row, E);
+    __bang_argmax(pair + 4, row + E, E);
+    __sync_compute();
+    __bang_sub_scalar(row, row, __load_nram(pair), E);
+    __bang_sub_scalar(row + E, row + E, __load_nram(pair + 4), E);
+    __bang_mul_scalar(row, row, 1.4426950408889634f, 2 * E);
+    __bang_pow2(row, row, 2 * E);
+    // Preserve both FP32 normalizations, including the full expert sum.
+    __bang_sumpool(scale, row, 1, 2, E, 1, E);
+    __bang_recip(scale, scale, 2);
+    __sync_compute();
+    __bang_mul_scalar(row, row, __load_nram(scale), E);
+    __bang_mul_scalar(row + E, row + E, __load_nram(scale + 1), E);
+// Reserve four words per argmax result. The value and index
+// occupy the first two, but adjacent two-word records alias.
+#pragma unroll
+    for (int32_t i = 0; i < K; i++) {
+      __bang_argmax(pair + 4 * i, row, E);
+      __bang_argmax(pair + 4 * (i + K), row + E, E);
+      __sync_compute();
+      if (i + 1 < K) {
+        const float val0 = __load_nram(pair + 4 * i);
+        const int32_t idx0 =
+            __load_nram(reinterpret_cast<int32_t*>(pair) + 4 * i + 1);
+        if (val0 == val0 && idx0 >= 0 && idx0 < E) {
+          __store_nram(row + idx0, -1.0f);
+        }
+        const float val1 = __load_nram(pair + 4 * (i + K));
+        const int32_t idx1 =
+            __load_nram(reinterpret_cast<int32_t*>(pair) + 4 * (i + K) + 1);
+        if (val1 == val1 && idx1 >= 0 && idx1 < E) {
+          __store_nram(row + E + idx1, -1.0f);
+        }
+      }
+    }
+    __memcpy(values, pair, 4, NRAM2NRAM, 4, 16, 2 * K - 1);
+    __memcpy(indices, pair + 1, 4, NRAM2NRAM, 4, 16, 2 * K - 1);
+    __bang_sumpool(scale, values, 1, 2, K, 1, K);
+    __bang_recip(scale, scale, 2);
+    __sync_compute();
+    __bang_mul_scalar(values, values, __load_nram(scale), K);
+    __bang_mul_scalar(values + K, values + K, __load_nram(scale + 1), K);
+    __sync_compute();
+    // TMO returns the final expert ID in every slot of a NaN row.
+    const float v0 = __load_nram(values), v1 = __load_nram(values + K);
+    if (v0 != v0) {
+      __bang_write_value(indices, K, E - 1);
+    }
+    if (v1 != v1) {
+      __bang_write_value(indices + K, K, E - 1);
+    }
+    __sync_compute();
+    __memcpy_async(
+        weights + t * K, values, batch == 1 ? K * 4 : K * 8, NRAM2GDRAM);
+    __memcpy_async(
+        ids + t * K, indices, batch == 1 ? K * 4 : K * 8, NRAM2GDRAM);
+    __sync_io();
+  }
+}
+
+template <int32_t E, int32_t K>
+__mlu_global__ void qwen_moe_route_topk96(const bfloat16_t* x,
+                                          float* weights,
+                                          int32_t* ids) {
+  if (__is_mpu()) {
+    return;
+  }
+  // Split 96 tokens uniformly across 32 IPUs, without a second partial wave.
+  constexpr int32_t kRows = 3;
+  constexpr int32_t kCount = kRows * K;
+  const uint32_t t = taskId * kRows;
+  __nram__ uint16_t storage[kRows * E];
+  auto* raw = reinterpret_cast<bfloat16_t*>(storage);
+  __nram__ float row[kRows * E], scale[64], winners[128], values[64];
+  __nram__ int32_t indices[64];
+  __memcpy(raw, x + t * E, kRows * E * 2, GDRAM2NRAM);
+  __bang_bfloat162float(row, raw, E * kRows);
+#pragma unroll
+  for (int32_t j = 0; j < kRows; ++j) {
+    __bang_argmax(winners + 4 * j, row + j * E, E);
+  }
+  __sync_compute();
+#pragma unroll
+  for (int32_t j = 0; j < kRows; ++j) {
+    __bang_sub_scalar(
+        row + j * E, row + j * E, __load_nram(winners + 4 * j), E);
+  }
+  __bang_mul_scalar(row, row, 1.4426950408889634f, kRows * E);
+  __bang_pow2(row, row, kRows * E);
+  __bang_sumpool(scale, row, 1, kRows, E, 1, E);
+  __bang_recip(scale, scale, kRows);
+  __sync_compute();
+#pragma unroll
+  for (int32_t j = 0; j < kRows; ++j) {
+    __bang_mul_scalar(row + j * E, row + j * E, __load_nram(scale + j), E);
+  }
+// Each row uses original FP32 normalization and first-winner tie order.
+#pragma unroll
+  for (int32_t i = 0; i < K; ++i) {
+#pragma unroll
+    for (int32_t j = 0; j < kRows; ++j) {
+      __bang_argmax(winners + 4 * (i + j * K), row + j * E, E);
+    }
+    __sync_compute();
+    if (i + 1 < K) {
+#pragma unroll
+      for (int32_t j = 0; j < kRows; ++j) {
+        const float val = __load_nram(winners + 4 * (i + j * K));
+        const int32_t idx = __load_nram(reinterpret_cast<int32_t*>(winners) +
+                                        4 * (i + j * K) + 1);
+        if (val == val && idx >= 0 && idx < E) {
+          __store_nram(row + j * E + idx, -1.0f);
+        }
+      }
+    }
+  }
+  __memcpy(values, winners, 4, NRAM2NRAM, 4, 16, kCount - 1);
+  __memcpy(indices, winners + 1, 4, NRAM2NRAM, 4, 16, kCount - 1);
+  __bang_sumpool(scale, values, 1, kRows, K, 1, K);
+  __bang_recip(scale, scale, kRows);
+  __sync_compute();
+#pragma unroll
+  for (int32_t j = 0; j < kRows; ++j) {
+    __bang_mul_scalar(
+        values + j * K, values + j * K, __load_nram(scale + j), K);
+  }
+  __sync_compute();
+#pragma unroll
+  for (int32_t j = 0; j < kRows; ++j) {
+    const float v = __load_nram(values + j * K);
+    if (v != v) {
+      __bang_write_value(indices + j * K, K, E - 1);
+    }
+  }
+  __sync_compute();
+  __memcpy_async(weights + t * K, values, kCount * 4, NRAM2GDRAM);
+  __memcpy_async(ids + t * K, indices, kCount * 4, NRAM2GDRAM);
+  __sync_io();
+}
+}  // namespace
+bool try_qwen_moe_topk(cnrtQueue_t q,
+                       const void* x,
+                       float* w,
+                       int32_t* ids,
+                       int32_t b,
+                       int32_t e) {
+  if (b == 96 && (e == 512 || e == 256)) {
+    cnrtDim3_t grid = {4, 8, 1};
+    if (e == 512) {
+      qwen_moe_route_topk96<512, 10><<<grid, cnrtFuncTypeUnion1, q>>>(
+          static_cast<const bfloat16_t*>(x), w, ids);
+    } else {
+      qwen_moe_route_topk96<256, 8><<<grid, cnrtFuncTypeUnion1, q>>>(
+          static_cast<const bfloat16_t*>(x), w, ids);
+    }
+    return true;
+  }
+  const bool small = b == 1 || b == 2 || b == 4;
+  const bool q38 =
+      e == 512 && (small || b == 8 || b == 16 || b == 32 || b == 48 || b == 64);
+  const bool q4 = e == 256 && small;
+  if (!q38 && !q4) {
+    return false;
+  }
+  cnrtDim3_t dim = {4, (static_cast<uint32_t>(b) + 7) / 8, 1};
+  if (q38) {
+    qwen_moe_route_topk<512, 10><<<dim, cnrtFuncTypeUnion1, q>>>(
+        static_cast<const bfloat16_t*>(x), w, ids, b);
+  } else {
+    qwen_moe_route_topk<256, 8><<<dim, cnrtFuncTypeUnion1, q>>>(
+        static_cast<const bfloat16_t*>(x), w, ids, b);
+  }
+  return true;
+}
+
+}  // namespace xllm::kernel::mlu::bangc

@@ -1,0 +1,2584 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+#include <type_traits>
+
+#include "kernels/mlu/bangc/src/qwen_gdn/causal_conv1d.h"
+
+namespace xllm::kernel::mlu::gdn_conv_decode {
+namespace {
+
+constexpr uint32_t kNramBufBytes = 384u * 1024u;
+constexpr uint32_t kFastNramBytes = 256u * 1024u;
+constexpr uint32_t kDecode1NramBytes = 256u * 1024u;
+constexpr uint32_t kRowAlignElems = 64u;
+constexpr uint32_t kByteAlign = 128u;
+constexpr float kNegLog2E = -1.44269504088896340736f;
+
+__mlu_func__ uint32_t alignUpU32(uint32_t v, uint32_t a) {
+  return ((v + a - 1u) / a) * a;
+}
+
+__mlu_func__ int32_t alignUp64(int32_t v) {
+  return static_cast<int32_t>((static_cast<uint32_t>(v) + 63u) & ~63u);
+}
+
+__mlu_func__ int32_t minI32(int32_t a, int32_t b) { return a < b ? a : b; }
+__mlu_func__ int32_t maxI32(int32_t a, int32_t b) { return a > b ? a : b; }
+
+template <typename Params>
+__mlu_func__ int32_t source_slot(const Params& p, int32_t batch, int32_t fallback) {
+  return p.read_indices ? __load_gdram(p.read_indices + batch) : fallback;
+}
+
+template <typename Params>
+__mlu_func__ bool skip_slots(const Params& p, bool has_pad, int32_t src, int32_t dst) {
+  return (has_pad && src == p.pad_slot_id) ||
+         (p.read_indices && ((has_pad && dst == p.pad_slot_id) ||
+                             src < 0 || src >= p.num_cache_lines ||
+                             dst < 0 || dst >= p.num_cache_lines));
+}
+
+__mlu_func__ void syncIoToCompute() {
+  __sync_io_move_compute(true, false, false, false, false, true);
+}
+
+__mlu_func__ void syncIo0ToCompute() {
+  __asm__ __volatile__("sync.pio0.csimd;" ::: "memory");
+}
+
+__mlu_func__ void syncIo0ToMoveCompute() {
+  __asm__ __volatile__("sync.pio0.csimd.cmv;" ::: "memory");
+}
+
+__mlu_func__ void syncIo1ToCompute() {
+  __asm__ __volatile__("sync.pio1.csimd;" ::: "memory");
+}
+
+__mlu_func__ void syncMoveToCompute() {
+  __asm__ __volatile__("sync.pmv.csimd;" ::: "memory");
+}
+
+__mlu_func__ void syncComputeToIo0() {
+  __asm__ __volatile__("sync.psimd.cio0;" ::: "memory");
+}
+
+__mlu_func__ void syncComputeToIo1() {
+  __asm__ __volatile__("sync.psimd.cio1;" ::: "memory");
+}
+
+__mlu_func__ void syncIo1ToIo0() {
+  __asm__ __volatile__("sync.pio1.cio0;" ::: "memory");
+}
+
+__mlu_func__ void syncIo0ToComputeIo1() {
+  __asm__ __volatile__("sync.pio0.csimd;" ::: "memory");
+  __asm__ __volatile__("sync.pio0.cio1;" ::: "memory");
+}
+
+__mlu_func__ void syncIoToIoCompute() {
+  __sync_io_move_compute(true, false, false, true, false, true);
+}
+
+__mlu_func__ void syncMoveComputeToIoCompute() {
+  __sync_io_move_compute(false, true, true, true, false, true);
+}
+
+__mlu_func__ void syncMoveToIoCompute();
+
+// Fast SIMD transpose for weight [cur_c, 4] -> [4, cur_c] via 4x
+// __bang_filter_bitindex. dst must have space for at least 7 * cur_c elements
+// (each filter output starts at dst + k * cur_c and requires >= 4 * cur_c
+// reserved space per API spec). mask_buf must hold 4 * (cur_c / 8) uint32s
+// (aligned to 128B per mask), where cur_c % 64 == 0.
+template <typename T>
+__mlu_func__ void initFilterMasks4(uint32_t* mask_buf,
+                                   uint32_t mask_stride_u32,
+                                   uint32_t mask_u32s) {
+  __bang_write_value(mask_buf, mask_u32s, 0x11111111u);
+  __bang_write_value(mask_buf + mask_stride_u32, mask_u32s, 0x22222222u);
+  __bang_write_value(mask_buf + 2u * mask_stride_u32, mask_u32s, 0x44444444u);
+  __bang_write_value(mask_buf + 3u * mask_stride_u32, mask_u32s, 0x88888888u);
+}
+
+template <typename T>
+__mlu_func__ void transposeWeight4Filter(T* dst,
+                                         const T* src,
+                                         const uint32_t* mask_buf,
+                                         uint32_t mask_stride_u32,
+                                         uint32_t cur_c) {
+  const uint32_t total = cur_c << 2;
+  __bang_filter_bitindex(dst, const_cast<T*>(src), mask_buf, total);
+  __bang_filter_bitindex(
+      dst + cur_c, const_cast<T*>(src), mask_buf + mask_stride_u32, total);
+  __bang_filter_bitindex(dst + 2u * cur_c,
+                         const_cast<T*>(src),
+                         mask_buf + 2u * mask_stride_u32,
+                         total);
+  __bang_filter_bitindex(dst + 3u * cur_c,
+                         const_cast<T*>(src),
+                         mask_buf + 3u * mask_stride_u32,
+                         total);
+}
+
+__mlu_func__ void syncComputeToIo() {
+  __sync_io_move_compute(false, false, true, true, false, false);
+}
+
+__mlu_func__ void syncIoToIo() {
+  __sync_io_move_compute(true, false, false, true, false, false);
+}
+
+__mlu_func__ void mulAddF32(float* dst,
+                            const float* src0,
+                            const float* src1,
+                            const float* src2,
+                            uint32_t n) {
+  __asm__ __volatile__(
+      "muladd.nram.f32 [%[d]], [%[s0]], [%[s1]], [%[s2]], %[n];" ::[d] "r"(dst),
+      [s0] "r"(src0),
+      [s1] "r"(src1),
+      [s2] "r"(src2),
+      [n] "r"(n)
+      : "memory");
+}
+
+__mlu_func__ void mulAddCycleF32(float* dst,
+                                 const float* src0,
+                                 const float* src1_cyc,
+                                 const float* src2_cyc,
+                                 uint32_t n0,
+                                 uint32_t n1) {
+  __asm__ __volatile__(
+      "muladd.nram.f32 [%[d]], [%[s0]], [%[s1]], [%[s2]], %[n0], %[n1];" ::
+          [d] "r"(dst),
+      [s0] "r"(src0),
+      [s1] "r"(src1_cyc),
+      [s2] "r"(src2_cyc),
+      [n0] "r"(n0),
+      [n1] "r"(n1)
+      : "memory");
+}
+
+template <typename DstT>
+__mlu_func__ void mulToState(DstT* dst,
+                             const float* src0,
+                             const float* src1,
+                             uint32_t n);
+
+template <>
+__mlu_func__ void mulToState<bfloat16_t>(bfloat16_t* dst,
+                                         const float* src0,
+                                         const float* src1,
+                                         uint32_t n) {
+  __asm__ __volatile__(
+      "fuse.nram.bf16.f32 [%[d]], %[n], [%[s0]], .mul([%[s1]]);" ::[d] "r"(dst),
+      [n] "r"(n),
+      [s0] "r"(src0),
+      [s1] "r"(src1)
+      : "memory");
+}
+
+template <>
+__mlu_func__ void mulToState<half>(half* dst,
+                                   const float* src0,
+                                   const float* src1,
+                                   uint32_t n) {
+  __asm__ __volatile__(
+      "fuse.nram.f16.f32 [%[d]], %[n], [%[s0]], .mul([%[s1]]);" ::[d] "r"(dst),
+      [n] "r"(n),
+      [s0] "r"(src0),
+      [s1] "r"(src1)
+      : "memory");
+}
+
+template <>
+__mlu_func__ void mulToState<float>(float* dst,
+                                    const float* src0,
+                                    const float* src1,
+                                    uint32_t n) {
+  __bang_mul(dst, const_cast<float*>(src0), const_cast<float*>(src1), n);
+}
+
+// SiLU + fused cast to StateT.
+// Uses single-op hardware LUT __bang_active_sigmoid for BF16-only hot paths
+// (error <= 1 BF16 ULP, within BF16 tolerance) and exact pow2+recip for
+// FP16/FP32/mixed dtypes (0.0 error vs PyTorch/Triton).
+template <typename StateT, typename XT>
+__mlu_func__ void siluToState(StateT* out_state,
+                              const float* acc_f32,
+                              float* tmp_f32,
+                              uint32_t n) {
+  if constexpr (std::is_same_v<StateT, bfloat16_t> &&
+                std::is_same_v<XT, bfloat16_t>) {
+    __bang_active_sigmoid(tmp_f32, const_cast<float*>(acc_f32), n);
+    mulToState<StateT>(out_state, acc_f32, tmp_f32, n);
+  } else {
+    __bang_mul_scalar(tmp_f32, const_cast<float*>(acc_f32), kNegLog2E, n);
+    __bang_pow2(tmp_f32, tmp_f32, n);
+    __bang_add_scalar(tmp_f32, tmp_f32, 1.0f, n);
+    __bang_recip(tmp_f32, tmp_f32, n);
+    mulToState<StateT>(out_state, acc_f32, tmp_f32, n);
+  }
+}
+
+template <typename T>
+__mlu_func__ void toFloat(float* dst, const T* src, uint32_t n);
+
+template <>
+__mlu_func__ void toFloat<float>(float* dst, const float* src, uint32_t n) {
+  if (dst != src) {
+    __memcpy(dst, src, n * sizeof(float), NRAM2NRAM);
+  }
+}
+
+template <>
+__mlu_func__ void toFloat<half>(float* dst, const half* src, uint32_t n) {
+  __bang_half2float(dst, const_cast<half*>(src), n);
+}
+
+template <>
+__mlu_func__ void toFloat<bfloat16_t>(float* dst,
+                                      const bfloat16_t* src,
+                                      uint32_t n) {
+  __bang_bfloat162float(dst, const_cast<bfloat16_t*>(src), n);
+}
+
+template <typename T>
+__mlu_func__ void fromFloat(T* dst, const float* src, uint32_t n);
+
+template <>
+__mlu_func__ void fromFloat<float>(float* dst, const float* src, uint32_t n) {
+  if (dst != src) {
+    __memcpy(dst, src, n * sizeof(float), NRAM2NRAM);
+  }
+}
+
+template <>
+__mlu_func__ void fromFloat<half>(half* dst, const float* src, uint32_t n) {
+  __bang_float2half_rn(dst, const_cast<float*>(src), n);
+}
+
+template <>
+__mlu_func__ void fromFloat<bfloat16_t>(bfloat16_t* dst,
+                                        const float* src,
+                                        uint32_t n) {
+  __bang_float2bfloat16_rn(dst, const_cast<float*>(src), n);
+}
+
+template <typename DstT, typename SrcT>
+__mlu_func__ void convertVec(DstT* dst,
+                             const SrcT* src,
+                             float* scratch,
+                             uint32_t n) {
+  if constexpr (std::is_same_v<DstT, SrcT>) {
+    if (reinterpret_cast<const void*>(dst) !=
+        reinterpret_cast<const void*>(src)) {
+      __memcpy(dst, src, n * sizeof(DstT), NRAM2NRAM);
+    }
+  } else if constexpr (std::is_same_v<SrcT, float>) {
+    fromFloat<DstT>(dst, src, n);
+  } else if constexpr (std::is_same_v<DstT, float>) {
+    toFloat<SrcT>(dst, src, n);
+  } else {
+    toFloat<SrcT>(scratch, src, n);
+    fromFloat<DstT>(dst, scratch, n);
+  }
+}
+
+// ============================================================================
+// Kernel 1: Ultra-compact single-step decode fast kernel
+// Conditions: !is_varlen, !is_spec, !is_apc, !has_bias, activation==true,
+//             seqlen==1, width==4, stride_dim==1 for x/state/out,
+//             weight contiguous [dim, 4], dim <= 2048, dim % 64 == 0.
+// ============================================================================
+template <typename StateT, typename XT, bool kUseFilterW>
+__mlu_global__ void causalConv1dDecode1StepKernel(Decode1StepParams p) {
+  if (coreId == 0x80) {
+    return;
+  }
+
+  const uint32_t total_tasks = static_cast<uint32_t>(p.batch)
+                               << static_cast<uint32_t>(p.ch_shift);
+  if (static_cast<uint32_t>(taskId) >= total_tasks) {
+    return;
+  }
+
+  __nram__ int8_t nram_buf[kDecode1NramBytes];
+
+  const int32_t ch_id = static_cast<int32_t>(taskId & p.ch_mask);
+  const int32_t c0 = ch_id * p.split_base;
+  if (c0 >= p.dim) {
+    return;
+  }
+  const int32_t cur_c = minI32(p.split_base, p.dim - c0);
+  const uint32_t cur_cu = static_cast<uint32_t>(cur_c);
+  const uint32_t st_row_bytes = cur_cu * static_cast<uint32_t>(sizeof(StateT));
+  const uint32_t x_row_bytes = cur_cu * static_cast<uint32_t>(sizeof(XT));
+
+  // Static NRAM layout (aligned to 128B because cur_c is multiple of 64).
+  // Reserve 7 * cur_c floats at nram_buf for w_f32 (or StateT filter dst) so
+  // __bang_filter_bitindex's >= 4*cur_c dst reservation always holds safely!
+  float* w_f32 =
+      reinterpret_cast<float*>(nram_buf);  // 4 * cur_c (7*cur_c tail)
+  float* seq_f32 = w_f32 + 4 * cur_c;      // 4 * cur_c
+  float* acc_f32 = seq_f32 + 4 * cur_c;    // cur_c
+  float* tmp_f32 = acc_f32 + cur_c;        // cur_c
+  StateT* seq_state =
+      std::is_same_v<StateT, float>
+          ? reinterpret_cast<StateT*>(seq_f32)
+          : reinterpret_cast<StateT*>(tmp_f32 + cur_c);  // 4 * cur_c
+  StateT* w_raw = std::is_same_v<StateT, float>
+                      ? reinterpret_cast<StateT*>(tmp_f32 + cur_c)
+                      : (seq_state + 4 * cur_c);  // 4 * cur_c
+  StateT* out_state = std::is_same_v<StateT, float>
+                          ? reinterpret_cast<StateT*>(acc_f32)
+                          : (w_raw + 4 * cur_c);  // cur_c
+  XT* x_raw = std::is_same_v<StateT, XT>
+                  ? reinterpret_cast<XT*>(seq_state + 3 * cur_c)
+                  : reinterpret_cast<XT*>(out_state + cur_c);  // cur_c
+  XT* out_x = std::is_same_v<StateT, XT>
+                  ? reinterpret_cast<XT*>(out_state)
+                  : (std::is_same_v<XT, float> ? reinterpret_cast<XT*>(tmp_f32)
+                                               : (x_raw + cur_c));
+  // 4 bitmasks for filter_bitindex (each mask_u32s = (4*cur_c)/32 = cur_c/8,
+  // stride aligned to 32 u32s = 128B). Placed at the end of nram_buf.
+  const uint32_t mask_u32s = cur_cu >> 3;
+  const uint32_t mask_stride_u32 = alignUpU32(mask_u32s, 32u);
+  uint32_t* mask_buf = reinterpret_cast<uint32_t*>(
+      nram_buf + kDecode1NramBytes - 4u * mask_stride_u32 * sizeof(uint32_t));
+  // Scratch for StateT filter output (needs 7*cur_c StateT elements; for
+  // bf16/f16 seq_f32..tmp_f32 is 6*cur_c floats = 12*cur_c StateT >= 7*cur_c,
+  // and for float w_f32..acc_f32 is 9*cur_c floats >= 7*cur_c — both free
+  // before IO1 sync!).
+
+  const StateT* w_gdram =
+      reinterpret_cast<const StateT*>(p.weight) + static_cast<int64_t>(c0) * 4;
+  StateT* state_gdram =
+      reinterpret_cast<StateT*>(p.conv_state) + static_cast<int64_t>(c0);
+  const XT* x_gdram =
+      reinterpret_cast<const XT*>(p.x) + static_cast<int64_t>(c0);
+  XT* out_gdram = reinterpret_cast<XT*>(p.out) + static_cast<int64_t>(c0);
+
+  // Load weight once on IO0 so IO1 is free for x and old_state in parallel!
+  __memcpy_io0_async(w_raw, w_gdram, 4u * st_row_bytes, GDRAM2NRAM);
+  if constexpr (kUseFilterW && !std::is_same_v<StateT, float>) {
+    initFilterMasks4<StateT>(mask_buf, mask_stride_u32, mask_u32s);
+  }
+  bool w_ready = false;
+
+  const uint32_t st_tok_bytes = static_cast<uint32_t>(p.stride_istate_tok) *
+                                static_cast<uint32_t>(sizeof(StateT));
+  const bool st_contiguous = (p.stride_istate_tok == cur_c);
+
+  // Multi-wave (B > 32) 3-way double-buffered pipeline: IO0(Load) || SIMD ||
+  // IO1(Store)
+  if (total_tasks > static_cast<uint32_t>(taskDim)) {
+    constexpr int32_t kMaxIdxPrefetch = 1024;
+    const bool prefetch_idx = (p.conv_state_indices != nullptr) &&
+                              (p.stride_state_indices == 1) &&
+                              (p.batch <= kMaxIdxPrefetch);
+    const uint32_t idx_bytes = alignUpU32(
+        static_cast<uint32_t>(kMaxIdxPrefetch) * sizeof(int32_t), kByteAlign);
+    const uint32_t mask_bytes = 4u * mask_stride_u32 * sizeof(uint32_t);
+    int32_t* idx_nram = reinterpret_cast<int32_t*>(
+        nram_buf + kDecode1NramBytes - mask_bytes - idx_bytes);
+
+    // Separate ping-pong buffers [2] for multi-wave overlap (safe <= 256 KiB).
+    uint32_t off =
+        alignUpU32(4u * cur_cu * sizeof(float), kByteAlign);  // w_f32
+    float* seq_f32_mw = reinterpret_cast<float*>(nram_buf + off);
+    off += alignUpU32(4u * cur_cu * sizeof(float), kByteAlign);
+    float* acc_f32_mw = reinterpret_cast<float*>(nram_buf + off);
+    off += alignUpU32(cur_cu * sizeof(float), kByteAlign);
+    float* tmp_f32_mw = reinterpret_cast<float*>(nram_buf + off);
+    off += alignUpU32(cur_cu * sizeof(float), kByteAlign);
+    StateT* seq_st_pp[2];
+    seq_st_pp[0] = reinterpret_cast<StateT*>(nram_buf + off);
+    off += alignUpU32(4u * st_row_bytes, kByteAlign);
+    seq_st_pp[1] = reinterpret_cast<StateT*>(nram_buf + off);
+    off += alignUpU32(4u * st_row_bytes, kByteAlign);
+    StateT* out_st_pp[2];
+    out_st_pp[0] = reinterpret_cast<StateT*>(nram_buf + off);
+    off += alignUpU32(st_row_bytes, kByteAlign);
+    out_st_pp[1] = reinterpret_cast<StateT*>(nram_buf + off);
+    off += alignUpU32(st_row_bytes, kByteAlign);
+    XT* x_raw_pp[2];
+    XT* out_x_pp[2];
+    if constexpr (std::is_same_v<StateT, XT>) {
+      x_raw_pp[0] = reinterpret_cast<XT*>(seq_st_pp[0] + 3 * cur_c);
+      x_raw_pp[1] = reinterpret_cast<XT*>(seq_st_pp[1] + 3 * cur_c);
+      out_x_pp[0] = reinterpret_cast<XT*>(out_st_pp[0]);
+      out_x_pp[1] = reinterpret_cast<XT*>(out_st_pp[1]);
+    } else {
+      x_raw_pp[0] = reinterpret_cast<XT*>(nram_buf + off);
+      off += alignUpU32(x_row_bytes, kByteAlign);
+      x_raw_pp[1] = reinterpret_cast<XT*>(nram_buf + off);
+      off += alignUpU32(x_row_bytes, kByteAlign);
+      out_x_pp[0] = reinterpret_cast<XT*>(nram_buf + off);
+      off += alignUpU32(x_row_bytes, kByteAlign);
+      out_x_pp[1] = reinterpret_cast<XT*>(nram_buf + off);
+      off += alignUpU32(x_row_bytes, kByteAlign);
+    }
+
+    if (prefetch_idx) {
+      __memcpy_io1_async(idx_nram,
+                         p.conv_state_indices,
+                         static_cast<uint32_t>(p.batch) * sizeof(int32_t),
+                         GDRAM2NRAM);
+    }
+
+    // Finish weight transpose while indices load on IO1.
+    if constexpr (std::is_same_v<StateT, float>) {
+      syncIo0ToMoveCompute();
+      __bang_transpose(w_f32, reinterpret_cast<float*>(w_raw), cur_cu, 4u);
+      syncMoveToIoCompute();
+    } else if constexpr (kUseFilterW) {
+      syncIo0ToCompute();
+      StateT* w_t = reinterpret_cast<StateT*>(seq_f32_mw);
+      transposeWeight4Filter<StateT>(
+          w_t, w_raw, mask_buf, mask_stride_u32, cur_cu);
+      toFloat<StateT>(w_f32, w_t, 4u * cur_cu);
+    } else {
+      syncIo0ToMoveCompute();
+      StateT* w_t = reinterpret_cast<StateT*>(seq_f32_mw);
+      __bang_transpose(w_t, w_raw, cur_cu, 4u);
+      syncMoveToIoCompute();
+      toFloat<StateT>(w_f32, w_t, 4u * cur_cu);
+    }
+    if (prefetch_idx) {
+      syncIo1ToCompute();
+    }
+    syncComputeToIo0();
+
+    auto read_slot = [&](int32_t b) -> int32_t {
+      if (prefetch_idx) {
+        return __load_nram(idx_nram + b);
+      }
+      if (p.conv_state_indices != nullptr) {
+        return __load_gdram(p.conv_state_indices +
+                            static_cast<int64_t>(b) * p.stride_state_indices);
+      }
+      return b;
+    };
+
+    auto issue_load_io0 = [&](int32_t buf, int32_t b, int32_t slot) {
+      const XT* x_ptr = x_gdram + static_cast<int64_t>(b) * p.stride_x_seq;
+      StateT* st_ptr =
+          state_gdram + static_cast<int64_t>(slot) * p.stride_istate_seq;
+      if (st_contiguous) {
+        __memcpy_io0_async(
+            seq_st_pp[buf], st_ptr, 3u * st_row_bytes, GDRAM2NRAM);
+      } else {
+        __memcpy_io0_async(seq_st_pp[buf],
+                           st_ptr,
+                           st_row_bytes,
+                           GDRAM2NRAM,
+                           st_row_bytes,
+                           static_cast<int32_t>(st_tok_bytes),
+                           2u);
+      }
+      __memcpy_io0_async(x_raw_pp[buf], x_ptr, x_row_bytes, GDRAM2NRAM);
+    };
+
+    // Prime item 0 into buf 0 on IO0!
+    uint32_t cur_flat = static_cast<uint32_t>(taskId);
+    int32_t cur_b =
+        static_cast<int32_t>(cur_flat >> static_cast<uint32_t>(p.ch_shift));
+    int32_t cur_slot = read_slot(cur_b);
+    const int32_t cur_src = source_slot(p, cur_b, cur_slot);
+    bool cur_pad = skip_slots(p, p.has_pad, cur_src, cur_slot);
+    if (!cur_pad) {
+      issue_load_io0(0, cur_b, cur_src);
+    }
+
+    for (uint32_t local_i = 0u; cur_flat < total_tasks; ++local_i) {
+      const int32_t cur = static_cast<int32_t>(local_i & 1u);
+      const int32_t nxt = cur ^ 1;
+
+      if (!cur_pad) {
+        if constexpr (std::is_same_v<StateT, XT>) {
+          syncIo0ToComputeIo1();
+        } else {
+          syncIo0ToCompute();
+        }
+      }
+
+      const uint32_t nxt_flat = cur_flat + static_cast<uint32_t>(taskDim);
+      int32_t nxt_b = 0;
+      int32_t nxt_slot = 0;
+      bool nxt_pad = false;
+      if (nxt_flat < total_tasks) {
+        nxt_b =
+            static_cast<int32_t>(nxt_flat >> static_cast<uint32_t>(p.ch_shift));
+        nxt_slot = read_slot(nxt_b);
+        const int32_t nxt_src = source_slot(p, nxt_b, nxt_slot);
+        nxt_pad = skip_slots(p, p.has_pad, nxt_src, nxt_slot);
+        if (!nxt_pad) {
+          if (local_i >= 1u) {
+            syncIo1ToIo0();
+          }
+          issue_load_io0(nxt, nxt_b, nxt_src);
+        }
+      }
+
+      if (local_i >= 2u) {
+        syncIo1ToCompute();
+      }
+
+      if (cur_pad) {
+        __bang_write_value(out_x_pp[cur], cur_cu, static_cast<XT>(0.0f));
+        syncComputeToIo1();
+        __memcpy_io1_async(
+            out_gdram + static_cast<int64_t>(cur_b) * p.stride_o_seq,
+            out_x_pp[cur],
+            x_row_bytes,
+            NRAM2GDRAM);
+      } else {
+        StateT* st_ptr =
+            state_gdram + static_cast<int64_t>(cur_slot) * p.stride_istate_seq;
+        if constexpr (!std::is_same_v<StateT, XT>) {
+          convertVec<StateT, XT>(
+              seq_st_pp[cur] + 3 * cur_c, x_raw_pp[cur], tmp_f32_mw, cur_cu);
+          syncComputeToIo1();
+        }
+        // Store updated state on IO1 immediately in parallel with conv + SiLU!
+        if (st_contiguous) {
+          __memcpy_io1_async(
+              st_ptr, seq_st_pp[cur] + cur_c, 3u * st_row_bytes, NRAM2GDRAM);
+        } else {
+          __memcpy_io1_async(st_ptr,
+                             seq_st_pp[cur] + cur_c,
+                             st_row_bytes,
+                             NRAM2GDRAM,
+                             st_tok_bytes,
+                             static_cast<int32_t>(st_row_bytes),
+                             2u);
+        }
+
+        const float* sf = nullptr;
+        if constexpr (std::is_same_v<StateT, float>) {
+          sf = reinterpret_cast<const float*>(seq_st_pp[cur]);
+        } else {
+          toFloat<StateT>(seq_f32_mw, seq_st_pp[cur], 4u * cur_cu);
+          sf = seq_f32_mw;
+        }
+
+        __bang_mul(acc_f32_mw, sf, w_f32, cur_cu);
+        mulAddF32(acc_f32_mw, sf + cur_c, w_f32 + cur_c, acc_f32_mw, cur_cu);
+        mulAddF32(
+            acc_f32_mw, sf + 2 * cur_c, w_f32 + 2 * cur_c, acc_f32_mw, cur_cu);
+        mulAddF32(
+            acc_f32_mw, sf + 3 * cur_c, w_f32 + 3 * cur_c, acc_f32_mw, cur_cu);
+
+        siluToState<StateT, XT>(out_st_pp[cur], acc_f32_mw, tmp_f32_mw, cur_cu);
+        if constexpr (!std::is_same_v<StateT, XT>) {
+          convertVec<XT, StateT>(
+              out_x_pp[cur], out_st_pp[cur], tmp_f32_mw, cur_cu);
+        }
+        syncComputeToIo1();
+        __memcpy_io1_async(
+            out_gdram + static_cast<int64_t>(cur_b) * p.stride_o_seq,
+            out_x_pp[cur],
+            x_row_bytes,
+            NRAM2GDRAM);
+      }
+
+      cur_flat = nxt_flat;
+      cur_b = nxt_b;
+      cur_slot = nxt_slot;
+      cur_pad = nxt_pad;
+    }
+    __sync_io();
+    return;
+  }
+
+  for (uint32_t flat_id = static_cast<uint32_t>(taskId); flat_id < total_tasks;
+       flat_id += static_cast<uint32_t>(taskDim)) {
+    const int32_t b =
+        static_cast<int32_t>(flat_id >> static_cast<uint32_t>(p.ch_shift));
+
+    // Speculatively issue x load on IO1 BEFORE blocking scalar slot load!
+    const XT* x_ptr = x_gdram + static_cast<int64_t>(b) * p.stride_x_seq;
+    __memcpy_io1_async(x_raw, x_ptr, x_row_bytes, GDRAM2NRAM);
+
+    int32_t slot = b;
+    if (p.conv_state_indices != nullptr) {
+      slot = __load_gdram(p.conv_state_indices +
+                          static_cast<int64_t>(b) * p.stride_state_indices);
+    }
+
+    const int32_t src_slot = source_slot(p, b, slot);
+    if (skip_slots(p, p.has_pad, src_slot, slot)) {
+      __bang_write_value(out_x, cur_cu, static_cast<XT>(0.0f));
+      syncComputeToIo0();
+      __memcpy_io0_async(out_gdram + static_cast<int64_t>(b) * p.stride_o_seq,
+                         out_x,
+                         x_row_bytes,
+                         NRAM2GDRAM);
+      if (flat_id + static_cast<uint32_t>(taskDim) < total_tasks) {
+        syncIoToCompute();
+        syncIoToIo();
+      }
+      continue;
+    }
+
+    StateT* st_ptr =
+        state_gdram + static_cast<int64_t>(slot) * p.stride_istate_seq;
+
+    const StateT* source =
+        state_gdram + static_cast<int64_t>(src_slot) * p.stride_istate_seq;
+    // Issue old_state load on IO1 (overlaps with weight transpose below!).
+    if (st_contiguous) {
+      __memcpy_io1_async(seq_state, source, 3u * st_row_bytes, GDRAM2NRAM);
+    } else {
+      __memcpy_io1_async(seq_state,
+                         source,
+                         st_row_bytes,
+                         GDRAM2NRAM,
+                         st_row_bytes,
+                         static_cast<int32_t>(st_tok_bytes),
+                         2u);
+    }
+
+    // Wait ONLY for IO0 (weight), then transpose & convert weight WHILE IO1
+    // finishes loading old_state & x!
+    if (!w_ready) {
+      if constexpr (std::is_same_v<StateT, float>) {
+        syncIo0ToMoveCompute();
+        __bang_transpose(w_f32, reinterpret_cast<float*>(w_raw), cur_cu, 4u);
+        syncMoveToCompute();
+      } else if constexpr (kUseFilterW) {
+        syncIo0ToCompute();
+        StateT* w_t = reinterpret_cast<StateT*>(seq_f32);
+        transposeWeight4Filter<StateT>(
+            w_t, w_raw, mask_buf, mask_stride_u32, cur_cu);
+        toFloat<StateT>(w_f32, w_t, 4u * cur_cu);
+      } else {
+        syncIo0ToMoveCompute();
+        StateT* w_t = reinterpret_cast<StateT*>(seq_f32);
+        __bang_transpose(w_t, w_raw, cur_cu, 4u);
+        syncMoveToCompute();
+        toFloat<StateT>(w_f32, w_t, 4u * cur_cu);
+      }
+      w_ready = true;
+    }
+
+    // Now wait for IO1 (x + old_state).
+    syncIo1ToCompute();
+
+    if constexpr (!std::is_same_v<StateT, XT>) {
+      convertVec<StateT, XT>(seq_state + 3 * cur_c, x_raw, tmp_f32, cur_cu);
+      syncComputeToIo1();
+    }
+
+    // Write back updated state on IO1 (overlaps with conv + SiLU + IO0 out
+    // store!).
+    if (st_contiguous) {
+      __memcpy_io1_async(
+          st_ptr, seq_state + cur_c, 3u * st_row_bytes, NRAM2GDRAM);
+    } else {
+      __memcpy_io1_async(st_ptr,
+                         seq_state + cur_c,
+                         st_row_bytes,
+                         NRAM2GDRAM,
+                         st_tok_bytes,
+                         static_cast<int32_t>(st_row_bytes),
+                         2u);
+    }
+
+    if constexpr (!std::is_same_v<StateT, float>) {
+      toFloat<StateT>(seq_f32, seq_state, 4u * cur_cu);
+    }
+
+    // Fused 4-tap convolution via MLISA muladd.nram.f32 (4 instructions total!)
+    __bang_mul(acc_f32, seq_f32, w_f32, cur_cu);
+    mulAddF32(acc_f32, seq_f32 + cur_c, w_f32 + cur_c, acc_f32, cur_cu);
+    mulAddF32(acc_f32, seq_f32 + 2 * cur_c, w_f32 + 2 * cur_c, acc_f32, cur_cu);
+    mulAddF32(acc_f32, seq_f32 + 3 * cur_c, w_f32 + 3 * cur_c, acc_f32, cur_cu);
+
+    // SiLU + fused output cast to StateT
+    siluToState<StateT, XT>(out_state, acc_f32, tmp_f32, cur_cu);
+    if constexpr (!std::is_same_v<StateT, XT>) {
+      convertVec<XT, StateT>(out_x, out_state, tmp_f32, cur_cu);
+    }
+
+    // Store out on IO0 in parallel with new_state store on IO1!
+    syncComputeToIo0();
+    __memcpy_io0_async(out_gdram + static_cast<int64_t>(b) * p.stride_o_seq,
+                       out_x,
+                       x_row_bytes,
+                       NRAM2GDRAM);
+
+    if (flat_id + static_cast<uint32_t>(taskDim) < total_tasks) {
+      syncIoToCompute();
+      syncIoToIo();
+    }
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// Kernel 1b: Ultra-compact varlen + MTP speculative verify W=4 fast kernel
+// Conditions: is_varlen, is_spec, !is_apc, !has_bias, activation==true,
+//             width==4, stride_w_dim==4, stride_dim==1, dim%64==0,
+//             split_base<=1280, max_seq<=6, batch>0.
+// ============================================================================
+template <typename StateT, typename XT, bool kUseFilterW>
+__mlu_global__ void causalConv1dVerifySpec4Kernel(VerifySpec4Params p) {
+  if (coreId == 0x80) {
+    return;
+  }
+
+  const uint32_t total_tasks = static_cast<uint32_t>(p.batch)
+                               << static_cast<uint32_t>(p.ch_shift);
+  if (static_cast<uint32_t>(taskId) >= total_tasks) {
+    return;
+  }
+
+  __nram__ int8_t nram_buf[kFastNramBytes];
+
+  const int32_t ch_id = static_cast<int32_t>(taskId & p.ch_mask);
+  const int32_t c0 = ch_id * p.split_base;
+  if (c0 >= p.dim) {
+    return;
+  }
+  const int32_t cur_c = minI32(p.split_base, p.dim - c0);
+  const uint32_t cur_cu = static_cast<uint32_t>(cur_c);
+  const int32_t max_seq = p.max_seq;
+  const int32_t max_full = 3 + max_seq;
+  const uint32_t st_sz = static_cast<uint32_t>(sizeof(StateT));
+  const uint32_t x_sz = static_cast<uint32_t>(sizeof(XT));
+  const uint32_t st_row_bytes = cur_cu * st_sz;
+  const uint32_t x_row_bytes = cur_cu * x_sz;
+
+  // Static NRAM layout (all offsets 128B-aligned because cur_c % 64 == 0).
+  float* w_f32 = reinterpret_cast<float*>(nram_buf);
+  float* seq_f32 = w_f32 + 4 * cur_c;
+  float* acc_f32 = seq_f32 + max_full * cur_c;
+  float* tmp_f32 = acc_f32 + max_seq * cur_c;
+  StateT* seq_state =
+      std::is_same_v<StateT, float>
+          ? reinterpret_cast<StateT*>(seq_f32)
+          : reinterpret_cast<StateT*>(tmp_f32 + max_seq * cur_c);
+  StateT* w_raw = std::is_same_v<StateT, float>
+                      ? reinterpret_cast<StateT*>(tmp_f32 + max_seq * cur_c)
+                      : (seq_state + max_full * cur_c);
+  StateT* out_state = std::is_same_v<StateT, float>
+                          ? reinterpret_cast<StateT*>(acc_f32)
+                          : (w_raw + 4 * cur_c);
+  XT* zero_row = std::is_same_v<StateT, float>
+                     ? reinterpret_cast<XT*>(w_raw + 4 * cur_c)
+                     : reinterpret_cast<XT*>(out_state + max_seq * cur_c);
+  XT* x_raw = std::is_same_v<StateT, XT>
+                  ? reinterpret_cast<XT*>(seq_state + 3 * cur_c)
+                  : (zero_row + cur_c);
+  XT* out_x = std::is_same_v<StateT, XT>
+                  ? reinterpret_cast<XT*>(out_state)
+                  : (std::is_same_v<XT, float> ? reinterpret_cast<XT*>(tmp_f32)
+                                               : (x_raw + max_seq * cur_c));
+
+  const uint32_t mask_u32s = cur_cu >> 3;
+  const uint32_t mask_stride_u32 = alignUpU32(mask_u32s, 32u);
+  // Place small metadata prefetch buffers (qsl, num_accepted, indices) right
+  // before mask_buf at the top of nram_buf when batch <= 256.
+  constexpr int32_t kMaxPrefetchBatch = 256;
+  const uint32_t meta_bytes =
+      alignUpU32(static_cast<uint32_t>(kMaxPrefetchBatch + 1) * sizeof(int32_t),
+                 kByteAlign);
+  const uint32_t mask_bytes = 4u * mask_stride_u32 * sizeof(uint32_t);
+  uint32_t* mask_buf =
+      reinterpret_cast<uint32_t*>(nram_buf + kFastNramBytes - mask_bytes);
+  int32_t* qsl_nram = reinterpret_cast<int32_t*>(nram_buf + kFastNramBytes -
+                                                 mask_bytes - 3u * meta_bytes);
+  int32_t* acc_nram = reinterpret_cast<int32_t*>(nram_buf + kFastNramBytes -
+                                                 mask_bytes - 2u * meta_bytes);
+  int32_t* idx_nram = reinterpret_cast<int32_t*>(nram_buf + kFastNramBytes -
+                                                 mask_bytes - meta_bytes);
+
+  const bool prefetch_meta = (p.batch <= kMaxPrefetchBatch);
+  const bool prefetch_idx = prefetch_meta &&
+                            (p.conv_state_indices != nullptr) &&
+                            (p.stride_state_indices == 1);
+
+  const StateT* w_gdram =
+      reinterpret_cast<const StateT*>(p.weight) + static_cast<int64_t>(c0) * 4;
+  StateT* state_gdram =
+      reinterpret_cast<StateT*>(p.conv_state) + static_cast<int64_t>(c0);
+  const XT* x_gdram =
+      reinterpret_cast<const XT*>(p.x) + static_cast<int64_t>(c0);
+  XT* out_gdram = reinterpret_cast<XT*>(p.out) + static_cast<int64_t>(c0);
+
+  // Load weight on IO0 AND prefetch all 3 metadata arrays in parallel on IO1!
+  __memcpy_io0_async(w_raw, w_gdram, 4u * st_row_bytes, GDRAM2NRAM);
+  if (prefetch_meta) {
+    __memcpy_io1_async(qsl_nram,
+                       p.query_start_loc,
+                       static_cast<uint32_t>(p.batch + 1) * sizeof(int32_t),
+                       GDRAM2NRAM);
+    __memcpy_io1_async(acc_nram,
+                       p.num_accepted_tokens,
+                       static_cast<uint32_t>(p.batch) * sizeof(int32_t),
+                       GDRAM2NRAM);
+    if (prefetch_idx) {
+      __memcpy_io1_async(idx_nram,
+                         p.conv_state_indices,
+                         static_cast<uint32_t>(p.batch) * sizeof(int32_t),
+                         GDRAM2NRAM);
+    }
+  }
+  if constexpr (kUseFilterW && !std::is_same_v<StateT, float>) {
+    initFilterMasks4<StateT>(mask_buf, mask_stride_u32, mask_u32s);
+  }
+  // Transpose & convert weight WHILE the 3 metadata DMAs are in flight on IO1!
+  if constexpr (std::is_same_v<StateT, float>) {
+    syncIo0ToMoveCompute();
+    __bang_transpose(w_f32, reinterpret_cast<float*>(w_raw), cur_cu, 4u);
+    syncMoveToCompute();
+  } else if constexpr (kUseFilterW) {
+    syncIo0ToCompute();
+    StateT* w_t = reinterpret_cast<StateT*>(seq_f32);
+    transposeWeight4Filter<StateT>(
+        w_t, w_raw, mask_buf, mask_stride_u32, cur_cu);
+    toFloat<StateT>(w_f32, w_t, 4u * cur_cu);
+  } else {
+    syncIo0ToMoveCompute();
+    StateT* w_t = reinterpret_cast<StateT*>(seq_f32);
+    __bang_transpose(w_t, w_raw, cur_cu, 4u);
+    syncMoveToCompute();
+    toFloat<StateT>(w_f32, w_t, 4u * cur_cu);
+  }
+  if (prefetch_meta) {
+    // Ensure IO1 metadata DMAs have landed in NRAM before scalar reads.
+    __sync_io();
+  }
+  bool zero_ready = false;
+
+  const uint32_t st_tok_bytes =
+      static_cast<uint32_t>(p.stride_istate_tok) * st_sz;
+  const uint32_t x_tok_bytes = static_cast<uint32_t>(p.stride_x_token) * x_sz;
+  const uint32_t o_tok_bytes = static_cast<uint32_t>(p.stride_o_token) * x_sz;
+  const bool st_contiguous = (p.stride_istate_tok == cur_c);
+  const bool x_contiguous = (p.stride_x_token == cur_c);
+  const bool o_contiguous = (p.stride_o_token == cur_c);
+
+  for (uint32_t flat_id = static_cast<uint32_t>(taskId); flat_id < total_tasks;
+       flat_id += static_cast<uint32_t>(taskDim)) {
+    const int32_t b =
+        static_cast<int32_t>(flat_id >> static_cast<uint32_t>(p.ch_shift));
+
+    int32_t slot = b;
+    if (prefetch_idx) {
+      slot = __load_nram(idx_nram + b);
+    } else if (p.conv_state_indices != nullptr) {
+      slot = __load_gdram(p.conv_state_indices +
+                          static_cast<int64_t>(b) * p.stride_state_indices);
+    }
+    const int32_t q_start = prefetch_meta ? __load_nram(qsl_nram + b)
+                                          : __load_gdram(p.query_start_loc + b);
+    const int32_t q_end = prefetch_meta
+                              ? __load_nram(qsl_nram + b + 1)
+                              : __load_gdram(p.query_start_loc + b + 1);
+    const int32_t n = q_end - q_start;
+    const int32_t src_slot = source_slot(p, b, slot);
+    const bool is_padded = skip_slots(p, p.has_pad, src_slot, slot);
+
+    int32_t tail_start = p.total_tokens;
+    int32_t tail_rows = 0;
+    if (b == 0) {
+      tail_start = prefetch_meta ? __load_nram(qsl_nram + p.batch)
+                                 : __load_gdram(p.query_start_loc + p.batch);
+      if (tail_start < p.total_tokens) {
+        tail_rows = p.total_tokens - tail_start;
+      }
+    }
+
+    const int64_t o_req_off = static_cast<int64_t>(q_start) * p.stride_o_token;
+
+    if (is_padded || n <= 0) {
+      if ((is_padded && n > 0) || tail_rows > 0) {
+        if (!zero_ready) {
+          __bang_write_value(zero_row, cur_cu, static_cast<XT>(0.0f));
+          syncComputeToIo0();
+          zero_ready = true;
+        }
+        if (is_padded && n > 0) {
+          if (n == 1) {
+            __memcpy_io0_async(
+                out_gdram + o_req_off, zero_row, x_row_bytes, NRAM2GDRAM);
+          } else {
+            __memcpy_io0_async(out_gdram + o_req_off,
+                               zero_row,
+                               x_row_bytes,
+                               NRAM2GDRAM,
+                               o_tok_bytes,
+                               0,
+                               static_cast<uint32_t>(n - 1));
+          }
+        }
+        if (tail_rows > 0) {
+          XT* tail_dst =
+              out_gdram + static_cast<int64_t>(tail_start) * p.stride_o_token;
+          if (tail_rows == 1) {
+            __memcpy_io0_async(tail_dst, zero_row, x_row_bytes, NRAM2GDRAM);
+          } else {
+            __memcpy_io0_async(tail_dst,
+                               zero_row,
+                               x_row_bytes,
+                               NRAM2GDRAM,
+                               o_tok_bytes,
+                               0,
+                               static_cast<uint32_t>(tail_rows - 1));
+          }
+        }
+        if (flat_id + static_cast<uint32_t>(taskDim) < total_tasks) {
+          syncIoToIo();
+        }
+      }
+      continue;
+    }
+
+    const int32_t skip =
+        (prefetch_meta ? __load_nram(acc_nram + b)
+                       : __load_gdram(p.num_accepted_tokens + b)) -
+        1;
+    StateT* st_base =
+        state_gdram + static_cast<int64_t>(slot) * p.stride_istate_seq;
+    const StateT* source =
+        state_gdram + static_cast<int64_t>(src_slot) * p.stride_istate_seq;
+    const StateT* st_src =
+        source + static_cast<int64_t>(skip) * p.stride_istate_tok;
+    const XT* x_src =
+        x_gdram + static_cast<int64_t>(q_start) * p.stride_x_token;
+
+    // Issue old_state [3, cur_c] on IO0 and x [n, cur_c] on IO1 IN PARALLEL!
+    if (st_contiguous) {
+      __memcpy_io0_async(seq_state, st_src, 3u * st_row_bytes, GDRAM2NRAM);
+    } else {
+      __memcpy_io0_async(seq_state,
+                         st_src,
+                         st_row_bytes,
+                         GDRAM2NRAM,
+                         st_row_bytes,
+                         static_cast<int32_t>(st_tok_bytes),
+                         2u);
+    }
+    if (n == 1) {
+      __memcpy_io1_async(x_raw, x_src, x_row_bytes, GDRAM2NRAM);
+    } else if (x_contiguous) {
+      __memcpy_io1_async(
+          x_raw, x_src, static_cast<uint32_t>(n) * x_row_bytes, GDRAM2NRAM);
+    } else {
+      __memcpy_io1_async(x_raw,
+                         x_src,
+                         x_row_bytes,
+                         GDRAM2NRAM,
+                         x_row_bytes,
+                         static_cast<int32_t>(x_tok_bytes),
+                         static_cast<uint32_t>(n - 1));
+    }
+
+    if constexpr (std::is_same_v<StateT, XT>) {
+      syncIoToIoCompute();
+    } else {
+      syncIoToCompute();
+    }
+
+    if constexpr (!std::is_same_v<StateT, XT>) {
+      convertVec<StateT, XT>(seq_state + 3 * cur_c,
+                             x_raw,
+                             tmp_f32,
+                             static_cast<uint32_t>(n) * cur_cu);
+      syncComputeToIo1();
+    }
+
+    // Spec verify W=4 state writeback is ALWAYS one contiguous block:
+    // seq_state[1 .. n+2] (n + 2 rows) -> st_base[0 .. n+1]!
+    const uint32_t write_rows = static_cast<uint32_t>(n + 2);
+    if (st_contiguous) {
+      __memcpy_io1_async(
+          st_base, seq_state + cur_c, write_rows * st_row_bytes, NRAM2GDRAM);
+    } else {
+      __memcpy_io1_async(st_base,
+                         seq_state + cur_c,
+                         st_row_bytes,
+                         NRAM2GDRAM,
+                         st_tok_bytes,
+                         static_cast<int32_t>(st_row_bytes),
+                         write_rows - 1u);
+    }
+
+    if constexpr (!std::is_same_v<StateT, float>) {
+      toFloat<StateT>(
+          seq_f32, seq_state, static_cast<uint32_t>(3 + n) * cur_cu);
+    }
+
+    const uint32_t out_elems = static_cast<uint32_t>(n) * cur_cu;
+    if (n == 1) {
+      __bang_mul(acc_f32, seq_f32, w_f32, cur_cu);
+      mulAddF32(acc_f32, seq_f32 + cur_c, w_f32 + cur_c, acc_f32, cur_cu);
+      mulAddF32(
+          acc_f32, seq_f32 + 2 * cur_c, w_f32 + 2 * cur_c, acc_f32, cur_cu);
+      mulAddF32(
+          acc_f32, seq_f32 + 3 * cur_c, w_f32 + 3 * cur_c, acc_f32, cur_cu);
+    } else {
+      // Long-vector cycle_mul + add avoids short-vector RAW stalls on n > 1.
+      __bang_cycle_mul(acc_f32, seq_f32, w_f32, out_elems, cur_cu);
+      __bang_cycle_mul(
+          tmp_f32, seq_f32 + cur_c, w_f32 + cur_c, out_elems, cur_cu);
+      __bang_add(acc_f32, acc_f32, tmp_f32, out_elems);
+      __bang_cycle_mul(
+          tmp_f32, seq_f32 + 2 * cur_c, w_f32 + 2 * cur_c, out_elems, cur_cu);
+      __bang_add(acc_f32, acc_f32, tmp_f32, out_elems);
+      __bang_cycle_mul(
+          tmp_f32, seq_f32 + 3 * cur_c, w_f32 + 3 * cur_c, out_elems, cur_cu);
+      __bang_add(acc_f32, acc_f32, tmp_f32, out_elems);
+    }
+
+    siluToState<StateT, XT>(out_state, acc_f32, tmp_f32, out_elems);
+    if constexpr (!std::is_same_v<StateT, XT>) {
+      convertVec<XT, StateT>(out_x, out_state, tmp_f32, out_elems);
+    }
+
+    syncComputeToIo0();
+    XT* o_dst = out_gdram + o_req_off;
+    if (n == 1) {
+      __memcpy_io0_async(o_dst, out_x, x_row_bytes, NRAM2GDRAM);
+    } else if (o_contiguous) {
+      __memcpy_io0_async(
+          o_dst, out_x, static_cast<uint32_t>(n) * x_row_bytes, NRAM2GDRAM);
+    } else {
+      __memcpy_io0_async(o_dst,
+                         out_x,
+                         x_row_bytes,
+                         NRAM2GDRAM,
+                         o_tok_bytes,
+                         static_cast<int32_t>(x_row_bytes),
+                         static_cast<uint32_t>(n - 1));
+    }
+
+    if (tail_rows > 0) {
+      if (!zero_ready) {
+        __bang_write_value(zero_row, cur_cu, static_cast<XT>(0.0f));
+        syncComputeToIo0();
+        zero_ready = true;
+      }
+      XT* tail_dst =
+          out_gdram + static_cast<int64_t>(tail_start) * p.stride_o_token;
+      if (tail_rows == 1) {
+        __memcpy_io0_async(tail_dst, zero_row, x_row_bytes, NRAM2GDRAM);
+      } else {
+        __memcpy_io0_async(tail_dst,
+                           zero_row,
+                           x_row_bytes,
+                           NRAM2GDRAM,
+                           o_tok_bytes,
+                           0,
+                           static_cast<uint32_t>(tail_rows - 1));
+      }
+    }
+
+    if (flat_id + static_cast<uint32_t>(taskDim) < total_tasks) {
+      syncIoToCompute();
+      syncIoToIo();
+    }
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// Kernel 2: Compact unit-stride multi-step / varlen / spec / APC / bias kernel
+// Conditions: stride_dim == 1 for x/state/out, stride_w_width == 1,
+//             dim <= 2048, width <= 5, seqlen <= 8, batch > 0.
+// ZERO non-unit-stride fallback code and ZERO scalar zero-padding loops!
+// ============================================================================
+template <typename StateT, typename XT>
+__mlu_global__ void causalConv1dFastMultiKernel(ConvDecodeParams p) {
+  if (coreId == 0x80) {
+    return;
+  }
+
+  const uint32_t total_tasks = static_cast<uint32_t>(p.batch)
+                               << static_cast<uint32_t>(p.ch_shift);
+  if (static_cast<uint32_t>(taskId) >= total_tasks) {
+    return;
+  }
+
+  __nram__ int8_t nram_buf[kFastNramBytes];
+
+  const int32_t ch_mask = p.ch_splits - 1;
+  const int32_t ch_id = static_cast<int32_t>(taskId & ch_mask);
+  const int32_t c0 = ch_id * p.split_base;
+  if (c0 >= p.dim) {
+    return;
+  }
+  const int32_t cur_c = minI32(p.split_base, p.dim - c0);
+  const int32_t row_c = alignUp64(cur_c);
+  const uint32_t cur_cu = static_cast<uint32_t>(cur_c);
+  const uint32_t row_cu = static_cast<uint32_t>(row_c);
+
+  const bool activation = (p.flags & kFlagActivation) != 0u;
+  const bool is_varlen = (p.flags & kFlagVarlen) != 0u;
+  const bool is_spec = (p.flags & kFlagSpec) != 0u;
+  const bool is_apc = (p.flags & kFlagApc) != 0u;
+  const bool has_bias = (p.flags & kFlagHasBias) != 0u;
+  const bool has_pad = (p.flags & kFlagHasPad) != 0u;
+
+  const int32_t W = p.width;
+  const int32_t h = W - 1;
+  const int32_t max_seq = p.seqlen;
+  const int32_t max_full = h + max_seq;
+
+  const uint32_t st_sz = static_cast<uint32_t>(sizeof(StateT));
+  const uint32_t x_sz = static_cast<uint32_t>(sizeof(XT));
+  const uint32_t st_row_bytes = cur_cu * st_sz;
+  const uint32_t st_stride_bytes = row_cu * st_sz;
+  const uint32_t x_row_bytes = cur_cu * x_sz;
+  const uint32_t x_stride_bytes = row_cu * x_sz;
+
+  uint32_t off = 0u;
+  auto alloc = [&](uint32_t bytes) -> int8_t* {
+    int8_t* ptr = nram_buf + off;
+    off += alignUpU32(bytes, kByteAlign);
+    return ptr;
+  };
+
+  float* w_f32 = reinterpret_cast<float*>(
+      alloc(static_cast<uint32_t>(W * row_c) * sizeof(float)));
+  float* bias_f32 =
+      has_bias ? reinterpret_cast<float*>(alloc(row_cu * sizeof(float)))
+               : nullptr;
+  XT* zero_row = reinterpret_cast<XT*>(alloc(row_cu * x_sz));
+  StateT* seq_state = reinterpret_cast<StateT*>(
+      alloc(static_cast<uint32_t>(max_full * row_c) * st_sz));
+  float* seq_f32 =
+      std::is_same_v<StateT, float>
+          ? reinterpret_cast<float*>(seq_state)
+          : reinterpret_cast<float*>(
+                alloc(static_cast<uint32_t>(max_full * row_c) * sizeof(float)));
+  XT* x_raw = std::is_same_v<StateT, XT>
+                  ? reinterpret_cast<XT*>(seq_state + h * row_c)
+                  : reinterpret_cast<XT*>(
+                        alloc(static_cast<uint32_t>(max_seq * row_c) * x_sz));
+  float* acc_f32 = reinterpret_cast<float*>(
+      alloc(static_cast<uint32_t>(max_seq * row_c) * sizeof(float)));
+  float* tmp_f32 = reinterpret_cast<float*>(
+      alloc(static_cast<uint32_t>(max_seq * row_c) * sizeof(float)));
+  StateT* out_state =
+      std::is_same_v<StateT, float>
+          ? reinterpret_cast<StateT*>(acc_f32)
+          : reinterpret_cast<StateT*>(
+                alloc(static_cast<uint32_t>(max_seq * row_c) * st_sz));
+  XT* out_x = std::is_same_v<StateT, XT>
+                  ? reinterpret_cast<XT*>(out_state)
+                  : (std::is_same_v<XT, float>
+                         ? reinterpret_cast<XT*>(tmp_f32)
+                         : reinterpret_cast<XT*>(alloc(
+                               static_cast<uint32_t>(max_seq * row_c) * x_sz)));
+  StateT* w_raw = reinterpret_cast<StateT*>(
+      alloc(static_cast<uint32_t>(W * row_c) * st_sz));
+  const bool use_filter_w = (!std::is_same_v<StateT, float> && W == 4 &&
+                             cur_c == row_c && cur_cu > 640u);
+  const uint32_t mask_u32s = cur_cu >> 3;
+  const uint32_t mask_stride_u32 = alignUpU32(mask_u32s, 32u);
+  uint32_t* mask_buf = use_filter_w
+                           ? reinterpret_cast<uint32_t*>(
+                                 alloc(4u * mask_stride_u32 * sizeof(uint32_t)))
+                           : nullptr;
+  StateT* w_filter_dst =
+      use_filter_w ? reinterpret_cast<StateT*>(alloc(7u * cur_cu * st_sz))
+                   : nullptr;
+
+  constexpr int32_t kFastMaxPrefetchBatch = 256;
+  const bool prefetch_batch = (p.batch <= kFastMaxPrefetchBatch);
+  const bool prefetch_qsl = prefetch_batch && is_varlen;
+  const bool prefetch_acc = prefetch_batch && is_spec;
+  const bool prefetch_idx = prefetch_batch && !is_apc &&
+                            (p.conv_state_indices != nullptr) &&
+                            (p.stride_state_indices == 1);
+  const bool prefetch_apc = prefetch_batch && is_apc;
+  const uint32_t meta_bytes =
+      static_cast<uint32_t>(p.batch + 1) * sizeof(int32_t);
+  int32_t* qsl_nram =
+      prefetch_qsl ? reinterpret_cast<int32_t*>(alloc(meta_bytes)) : nullptr;
+  int32_t* acc_nram =
+      prefetch_acc ? reinterpret_cast<int32_t*>(alloc(meta_bytes)) : nullptr;
+  int32_t* idx_nram =
+      prefetch_idx ? reinterpret_cast<int32_t*>(alloc(meta_bytes)) : nullptr;
+  int32_t* src_idx_nram =
+      prefetch_apc ? reinterpret_cast<int32_t*>(alloc(meta_bytes)) : nullptr;
+  int32_t* dst_idx_nram =
+      prefetch_apc ? reinterpret_cast<int32_t*>(alloc(meta_bytes)) : nullptr;
+
+  const StateT* w_gdram = reinterpret_cast<const StateT*>(p.weight) +
+                          static_cast<int64_t>(c0) * p.stride_w_dim;
+  const StateT* bias_gdram =
+      reinterpret_cast<const StateT*>(p.bias) + static_cast<int64_t>(c0);
+  StateT* state_gdram =
+      reinterpret_cast<StateT*>(p.conv_state) + static_cast<int64_t>(c0);
+  const XT* x_gdram =
+      reinterpret_cast<const XT*>(p.x) + static_cast<int64_t>(c0);
+  XT* out_gdram = reinterpret_cast<XT*>(p.out) + static_cast<int64_t>(c0);
+
+  StateT* bias_load_buf = std::is_same_v<StateT, float>
+                              ? reinterpret_cast<StateT*>(bias_f32)
+                              : reinterpret_cast<StateT*>(acc_f32);
+
+  // Pre-zero w_f32 / bias_f32 BEFORE IO0 load if cur_c != row_c.
+  if (row_c != cur_c) {
+    __bang_write_value(w_f32, static_cast<uint32_t>(W * row_c), 0.0f);
+    if (has_bias) {
+      __bang_write_value(bias_f32, row_cu, 0.0f);
+    }
+    syncComputeToIo();
+  }
+
+  // Load weight & bias on IO0 AND prefetch metadata arrays in parallel on IO1!
+  if (p.stride_w_dim == W) {
+    __memcpy_io0_async(
+        w_raw, w_gdram, static_cast<uint32_t>(cur_c * W) * st_sz, GDRAM2NRAM);
+  } else {
+    __memcpy_io0_async(w_raw,
+                       w_gdram,
+                       static_cast<uint32_t>(W) * st_sz,
+                       GDRAM2NRAM,
+                       static_cast<uint32_t>(W) * st_sz,
+                       static_cast<int32_t>(p.stride_w_dim * st_sz),
+                       cur_cu - 1u);
+  }
+  if (has_bias) {
+    __memcpy_io0_async(bias_load_buf, bias_gdram, st_row_bytes, GDRAM2NRAM);
+  }
+  if (prefetch_qsl) {
+    __memcpy_io1_async(qsl_nram,
+                       p.query_start_loc,
+                       static_cast<uint32_t>(p.batch + 1) * sizeof(int32_t),
+                       GDRAM2NRAM);
+  }
+  if (prefetch_acc) {
+    __memcpy_io1_async(acc_nram,
+                       p.num_accepted_tokens,
+                       static_cast<uint32_t>(p.batch) * sizeof(int32_t),
+                       GDRAM2NRAM);
+  }
+  if (prefetch_idx) {
+    __memcpy_io1_async(idx_nram,
+                       p.conv_state_indices,
+                       static_cast<uint32_t>(p.batch) * sizeof(int32_t),
+                       GDRAM2NRAM);
+  }
+  if (prefetch_apc) {
+    __memcpy_io1_async(src_idx_nram,
+                       p.src_state_idx,
+                       static_cast<uint32_t>(p.batch) * sizeof(int32_t),
+                       GDRAM2NRAM);
+    __memcpy_io1_async(dst_idx_nram,
+                       p.dst_state_idx,
+                       static_cast<uint32_t>(p.batch) * sizeof(int32_t),
+                       GDRAM2NRAM);
+  }
+  if (use_filter_w) {
+    initFilterMasks4<StateT>(mask_buf, mask_stride_u32, mask_u32s);
+  }
+
+  // Transpose & convert weight/bias WHILE IO1 metadata DMAs are in flight!
+  if (use_filter_w) {
+    syncIo0ToCompute();
+    transposeWeight4Filter<StateT>(
+        w_filter_dst, w_raw, mask_buf, mask_stride_u32, cur_cu);
+    toFloat<StateT>(w_f32, w_filter_dst, 4u * cur_cu);
+  } else {
+    syncIo0ToMoveCompute();
+    if (W == 1) {
+      toFloat<StateT>(w_f32, w_raw, cur_cu);
+    } else if (std::is_same_v<StateT, float> && row_c == cur_c) {
+      __bang_transpose(w_f32,
+                       reinterpret_cast<float*>(w_raw),
+                       cur_cu,
+                       static_cast<uint32_t>(W));
+      syncMoveToCompute();
+    } else {
+      StateT* w_t = reinterpret_cast<StateT*>(seq_f32);
+      __bang_transpose(w_t, w_raw, cur_cu, static_cast<uint32_t>(W));
+      syncMoveToCompute();
+      if (row_c == cur_c) {
+        toFloat<StateT>(w_f32, w_t, static_cast<uint32_t>(W * row_c));
+      } else {
+        for (int32_t k = 0; k < W; ++k) {
+          toFloat<StateT>(w_f32 + k * row_c, w_t + k * cur_c, cur_cu);
+        }
+      }
+    }
+  }
+  if (has_bias && !std::is_same_v<StateT, float>) {
+    toFloat<StateT>(bias_f32, bias_load_buf, cur_cu);
+  }
+  // Pre-zero seq_state / x_raw AFTER weight transpose (since w_t reuses
+  // seq_f32, which aliases seq_state when StateT == float).
+  if (row_c != cur_c) {
+    __bang_write_value(seq_state,
+                       static_cast<uint32_t>(max_full * row_c),
+                       static_cast<StateT>(0.0f));
+    if constexpr (!std::is_same_v<StateT, XT>) {
+      __bang_write_value(
+          x_raw, static_cast<uint32_t>(max_seq * row_c), static_cast<XT>(0.0f));
+    }
+    syncComputeToIo();
+  }
+  if (prefetch_qsl || prefetch_acc || prefetch_idx || prefetch_apc) {
+    __sync_io();
+  }
+
+  bool zero_ready = false;
+
+  const uint32_t st_tok_bytes =
+      static_cast<uint32_t>(p.stride_istate_tok) * st_sz;
+  const uint32_t x_tok_bytes = static_cast<uint32_t>(p.stride_x_token) * x_sz;
+  const uint32_t o_tok_bytes = static_cast<uint32_t>(p.stride_o_token) * x_sz;
+
+  for (uint32_t flat_id = static_cast<uint32_t>(taskId); flat_id < total_tasks;
+       flat_id += static_cast<uint32_t>(taskDim)) {
+    const int32_t b =
+        static_cast<int32_t>(flat_id >> static_cast<uint32_t>(p.ch_shift));
+
+    int32_t src_slot = b;
+    int32_t dst_slot = b;
+    if (p.conv_state_indices != nullptr) {
+      if (is_apc) {
+        const int32_t init_col = prefetch_apc
+                                     ? __load_nram(src_idx_nram + b)
+                                     : __load_gdram(p.src_state_idx + b);
+        const int32_t last_col = prefetch_apc
+                                     ? __load_nram(dst_idx_nram + b)
+                                     : __load_gdram(p.dst_state_idx + b);
+        const int64_t row_off =
+            static_cast<int64_t>(b) * p.stride_state_indices;
+        src_slot = __load_gdram(p.conv_state_indices + row_off +
+                                static_cast<int64_t>(init_col) *
+                                    p.stride_state_indices_col);
+        dst_slot = __load_gdram(p.conv_state_indices + row_off +
+                                static_cast<int64_t>(last_col) *
+                                    p.stride_state_indices_col);
+      } else if (prefetch_idx) {
+        src_slot = __load_nram(idx_nram + b);
+        dst_slot = src_slot;
+      } else {
+        src_slot =
+            __load_gdram(p.conv_state_indices +
+                         static_cast<int64_t>(b) * p.stride_state_indices);
+        dst_slot = src_slot;
+      }
+    }
+
+    src_slot = source_slot(p, b, src_slot);
+    const bool is_padded = skip_slots(p, has_pad, src_slot, dst_slot);
+
+    int32_t n = max_seq;
+    int64_t x_req_off = static_cast<int64_t>(b) * p.stride_x_seq;
+    int64_t o_req_off = static_cast<int64_t>(b) * p.stride_o_seq;
+    if (is_varlen) {
+      const int32_t q_start = prefetch_qsl
+                                  ? __load_nram(qsl_nram + b)
+                                  : __load_gdram(p.query_start_loc + b);
+      const int32_t q_end = prefetch_qsl
+                                ? __load_nram(qsl_nram + b + 1)
+                                : __load_gdram(p.query_start_loc + b + 1);
+      n = q_end - q_start;
+      x_req_off = static_cast<int64_t>(q_start) * p.stride_x_token;
+      o_req_off = static_cast<int64_t>(q_start) * p.stride_o_token;
+    }
+
+    int32_t tail_start = p.total_tokens;
+    int32_t tail_rows = 0;
+    if (is_varlen && b == 0) {
+      tail_start = prefetch_qsl ? __load_nram(qsl_nram + p.batch)
+                                : __load_gdram(p.query_start_loc + p.batch);
+      if (tail_start < p.total_tokens) {
+        tail_rows = p.total_tokens - tail_start;
+      }
+    }
+
+    if (is_padded || n <= 0) {
+      if ((is_padded && n > 0) || tail_rows > 0) {
+        if (!zero_ready) {
+          __bang_write_value(zero_row, cur_cu, static_cast<XT>(0.0f));
+          syncComputeToIo();
+          zero_ready = true;
+        }
+        if (is_padded && n > 0) {
+          if (n == 1) {
+            __memcpy_async(
+                out_gdram + o_req_off, zero_row, x_row_bytes, NRAM2GDRAM);
+          } else {
+            __memcpy_async(out_gdram + o_req_off,
+                           zero_row,
+                           x_row_bytes,
+                           NRAM2GDRAM,
+                           o_tok_bytes,
+                           0,
+                           static_cast<uint32_t>(n - 1));
+          }
+        }
+        if (tail_rows > 0) {
+          XT* tail_dst =
+              out_gdram + static_cast<int64_t>(tail_start) * p.stride_o_token;
+          if (tail_rows == 1) {
+            __memcpy_async(tail_dst, zero_row, x_row_bytes, NRAM2GDRAM);
+          } else {
+            __memcpy_async(tail_dst,
+                           zero_row,
+                           x_row_bytes,
+                           NRAM2GDRAM,
+                           o_tok_bytes,
+                           0,
+                           static_cast<uint32_t>(tail_rows - 1));
+          }
+        }
+        syncIoToIo();
+      }
+      continue;
+    }
+
+    int32_t skip = 0;
+    if (is_spec) {
+      skip = (prefetch_acc ? __load_nram(acc_nram + b)
+                           : __load_gdram(p.num_accepted_tokens + b)) -
+             1;
+    }
+
+    const StateT* st_src =
+        state_gdram + static_cast<int64_t>(src_slot) * p.stride_istate_seq +
+        static_cast<int64_t>(skip) * p.stride_istate_tok;
+    const XT* x_src = x_gdram + x_req_off;
+
+    // Load old_state [h, cur_c] on IO0 and x [n, cur_c] on IO1 IN PARALLEL!
+    if (h > 0) {
+      if (h == 1) {
+        __memcpy_io0_async(seq_state, st_src, st_row_bytes, GDRAM2NRAM);
+      } else if (cur_c == row_c && p.stride_istate_tok == cur_c) {
+        __memcpy_io0_async(seq_state,
+                           st_src,
+                           static_cast<uint32_t>(h) * st_row_bytes,
+                           GDRAM2NRAM);
+      } else {
+        __memcpy_io0_async(seq_state,
+                           st_src,
+                           st_row_bytes,
+                           GDRAM2NRAM,
+                           st_stride_bytes,
+                           static_cast<int32_t>(st_tok_bytes),
+                           static_cast<uint32_t>(h - 1));
+      }
+    }
+
+    if (n == 1) {
+      __memcpy_io1_async(x_raw, x_src, x_row_bytes, GDRAM2NRAM);
+    } else if (cur_c == row_c && p.stride_x_token == cur_c) {
+      __memcpy_io1_async(
+          x_raw, x_src, static_cast<uint32_t>(n) * x_row_bytes, GDRAM2NRAM);
+    } else {
+      __memcpy_io1_async(x_raw,
+                         x_src,
+                         x_row_bytes,
+                         GDRAM2NRAM,
+                         x_stride_bytes,
+                         static_cast<int32_t>(x_tok_bytes),
+                         static_cast<uint32_t>(n - 1));
+    }
+
+    if constexpr (std::is_same_v<StateT, XT>) {
+      syncIoToIoCompute();
+    } else {
+      syncIoToCompute();
+    }
+
+    if constexpr (!std::is_same_v<StateT, XT>) {
+      convertVec<StateT, XT>(seq_state + h * row_c,
+                             x_raw,
+                             tmp_f32,
+                             static_cast<uint32_t>(n * row_c));
+      syncComputeToIo1();
+    }
+
+    // Store updated conv_state asynchronously on IO1.
+    const int32_t used =
+        is_spec ? (h + n - 1) : (is_varlen ? (h + n - max_seq) : h);
+    if (used > 0) {
+      StateT* st_dst =
+          state_gdram + static_cast<int64_t>(dst_slot) * p.stride_istate_seq;
+      const int32_t keep = maxI32(0, used - n);
+      const int32_t first_old = is_spec ? 1 : n;
+      const int32_t new_cnt = used - keep;
+      const int32_t tok_start = n - new_cnt;
+
+      auto storeStateChunk = [&](StateT* dst, const StateT* src, int32_t rows) {
+        if (rows == 1) {
+          __memcpy_io1_async(dst, src, st_row_bytes, NRAM2GDRAM);
+        } else if (cur_c == row_c && p.stride_istate_tok == cur_c) {
+          __memcpy_io1_async(
+              dst, src, static_cast<uint32_t>(rows) * st_row_bytes, NRAM2GDRAM);
+        } else {
+          __memcpy_io1_async(dst,
+                             src,
+                             st_row_bytes,
+                             NRAM2GDRAM,
+                             st_tok_bytes,
+                             static_cast<int32_t>(st_stride_bytes),
+                             static_cast<uint32_t>(rows - 1));
+        }
+      };
+
+      if (keep == 0) {
+        storeStateChunk(st_dst, seq_state + (h + tok_start) * row_c, new_cnt);
+      } else if (first_old + keep == h + tok_start) {
+        storeStateChunk(st_dst, seq_state + first_old * row_c, used);
+      } else {
+        storeStateChunk(st_dst, seq_state + first_old * row_c, keep);
+        storeStateChunk(
+            st_dst + static_cast<int64_t>(keep) * p.stride_istate_tok,
+            seq_state + (h + tok_start) * row_c,
+            new_cnt);
+      }
+    }
+
+    const int32_t full_rows = h + n;
+    if constexpr (!std::is_same_v<StateT, float>) {
+      toFloat<StateT>(
+          seq_f32, seq_state, static_cast<uint32_t>(full_rows * row_c));
+    }
+
+    const uint32_t out_elems = static_cast<uint32_t>(n * row_c);
+    if (n == 1) {
+      if (has_bias) {
+        mulAddF32(acc_f32, seq_f32, w_f32, bias_f32, row_cu);
+      } else {
+        __bang_mul(acc_f32, seq_f32, w_f32, row_cu);
+      }
+      for (int32_t k = 1; k < W; ++k) {
+        mulAddF32(
+            acc_f32, seq_f32 + k * row_c, w_f32 + k * row_c, acc_f32, row_cu);
+      }
+    } else {
+      if (has_bias) {
+        mulAddCycleF32(acc_f32, seq_f32, w_f32, bias_f32, out_elems, row_cu);
+      } else {
+        __bang_cycle_mul(acc_f32, seq_f32, w_f32, out_elems, row_cu);
+      }
+      for (int32_t k = 1; k < W; ++k) {
+        __bang_cycle_mul(
+            tmp_f32, seq_f32 + k * row_c, w_f32 + k * row_c, out_elems, row_cu);
+        __bang_add(acc_f32, acc_f32, tmp_f32, out_elems);
+      }
+    }
+
+    if (activation) {
+      siluToState<StateT, XT>(out_state, acc_f32, tmp_f32, out_elems);
+    } else if constexpr (!std::is_same_v<StateT, float>) {
+      fromFloat<StateT>(out_state, acc_f32, out_elems);
+    }
+    if constexpr (!std::is_same_v<StateT, XT>) {
+      convertVec<XT, StateT>(out_x, out_state, tmp_f32, out_elems);
+    }
+
+    syncComputeToIo0();
+    XT* o_dst = out_gdram + o_req_off;
+    if (n == 1) {
+      __memcpy_io0_async(o_dst, out_x, x_row_bytes, NRAM2GDRAM);
+    } else if (cur_c == row_c && p.stride_o_token == cur_c) {
+      __memcpy_io0_async(
+          o_dst, out_x, static_cast<uint32_t>(n) * x_row_bytes, NRAM2GDRAM);
+    } else {
+      __memcpy_io0_async(o_dst,
+                         out_x,
+                         x_row_bytes,
+                         NRAM2GDRAM,
+                         o_tok_bytes,
+                         static_cast<int32_t>(x_stride_bytes),
+                         static_cast<uint32_t>(n - 1));
+    }
+
+    if (tail_rows > 0) {
+      if (!zero_ready) {
+        __bang_write_value(zero_row, cur_cu, static_cast<XT>(0.0f));
+        syncComputeToIo0();
+        zero_ready = true;
+      }
+      XT* tail_dst =
+          out_gdram + static_cast<int64_t>(tail_start) * p.stride_o_token;
+      if (tail_rows == 1) {
+        __memcpy_io0_async(tail_dst, zero_row, x_row_bytes, NRAM2GDRAM);
+      } else {
+        __memcpy_io0_async(tail_dst,
+                           zero_row,
+                           x_row_bytes,
+                           NRAM2GDRAM,
+                           o_tok_bytes,
+                           0,
+                           static_cast<uint32_t>(tail_rows - 1));
+      }
+    }
+
+    if (flat_id + static_cast<uint32_t>(taskDim) < total_tasks) {
+      syncIoToCompute();
+      syncIoToIo();
+    }
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// Kernel 3: Full general fallback kernel (arbitrary strides, huge dim/W/S, B=0)
+// ============================================================================
+__mlu_func__ void syncIoToMoveCompute() {
+  __sync_io_move_compute(true, false, false, false, true, true);
+}
+
+__mlu_func__ void syncMoveToIoCompute() {
+  __sync_io_move_compute(false, true, false, true, false, true);
+}
+
+__mlu_func__ void syncIoComputeToMove() {
+  __sync_io_move_compute(true, false, true, false, true, false);
+}
+
+template <typename T>
+__mlu_func__ bool loadRowsGeneral(T* dst,
+                                  int32_t row_c,
+                                  const T* src_base,
+                                  int32_t num_rows,
+                                  int32_t cur_c,
+                                  int64_t stride_dim,
+                                  int64_t stride_tok,
+                                  T* scratch_trans) {
+  if (num_rows <= 0 || cur_c <= 0) {
+    return false;
+  }
+  const uint32_t elem_bytes = static_cast<uint32_t>(sizeof(T));
+  const uint32_t row_bytes = static_cast<uint32_t>(cur_c) * elem_bytes;
+  const uint32_t dst_stride_bytes = static_cast<uint32_t>(row_c) * elem_bytes;
+
+  if (stride_dim == 1) {
+    if (num_rows == 1) {
+      __memcpy_async(dst, src_base, row_bytes, GDRAM2NRAM);
+    } else if (cur_c == row_c && stride_tok == cur_c) {
+      __memcpy_async(dst,
+                     src_base,
+                     static_cast<uint32_t>(num_rows) * row_bytes,
+                     GDRAM2NRAM);
+    } else {
+      __memcpy_async(dst,
+                     src_base,
+                     row_bytes,
+                     GDRAM2NRAM,
+                     dst_stride_bytes,
+                     static_cast<int32_t>(stride_tok * elem_bytes),
+                     static_cast<uint32_t>(num_rows - 1));
+    }
+    return true;
+  }
+
+  if (stride_tok == 1 && stride_dim >= num_rows && cur_c > 1 && num_rows > 1) {
+    const uint32_t seg_bytes = static_cast<uint32_t>(num_rows) * elem_bytes;
+    if (stride_dim == num_rows) {
+      __memcpy_async(scratch_trans,
+                     src_base,
+                     static_cast<uint32_t>(cur_c) * seg_bytes,
+                     GDRAM2NRAM);
+    } else {
+      __memcpy_async(scratch_trans,
+                     src_base,
+                     seg_bytes,
+                     GDRAM2NRAM,
+                     seg_bytes,
+                     static_cast<int32_t>(stride_dim * elem_bytes),
+                     static_cast<uint32_t>(cur_c - 1));
+    }
+    syncIoToMoveCompute();
+    if (row_c == cur_c) {
+      __bang_transpose(dst,
+                       scratch_trans,
+                       static_cast<uint32_t>(cur_c),
+                       static_cast<uint32_t>(num_rows));
+      syncMoveComputeToIoCompute();
+    } else {
+      __bang_transpose(dst,
+                       scratch_trans,
+                       static_cast<uint32_t>(cur_c),
+                       static_cast<uint32_t>(num_rows));
+      syncMoveComputeToIoCompute();
+      __memcpy(scratch_trans,
+               dst,
+               static_cast<uint32_t>(num_rows) * row_bytes,
+               NRAM2NRAM);
+      for (int32_t r = 0; r < num_rows; ++r) {
+        __memcpy(
+            dst + r * row_c, scratch_trans + r * cur_c, row_bytes, NRAM2NRAM);
+      }
+      syncMoveComputeToIoCompute();
+    }
+    return false;
+  }
+
+  for (int32_t r = 0; r < num_rows; ++r) {
+    const T* row_ptr = src_base + static_cast<int64_t>(r) * stride_tok;
+    T* dst_row = dst + r * row_c;
+    for (int32_t c = 0; c < cur_c; ++c) {
+      __store_nram(
+          dst_row + c,
+          __load_gdram(row_ptr + static_cast<int64_t>(c) * stride_dim));
+    }
+  }
+  return false;
+}
+
+template <typename T>
+__mlu_func__ void storeRowsGeneral(T* dst_base,
+                                   const T* src,
+                                   int32_t row_c,
+                                   int32_t num_rows,
+                                   int32_t cur_c,
+                                   int64_t stride_dim,
+                                   int64_t stride_tok,
+                                   T* scratch_trans) {
+  if (num_rows <= 0 || cur_c <= 0) {
+    return;
+  }
+  const uint32_t elem_bytes = static_cast<uint32_t>(sizeof(T));
+  const uint32_t row_bytes = static_cast<uint32_t>(cur_c) * elem_bytes;
+  const uint32_t src_stride_bytes = static_cast<uint32_t>(row_c) * elem_bytes;
+
+  if (stride_dim == 1) {
+    if (num_rows == 1) {
+      __memcpy_async(dst_base, src, row_bytes, NRAM2GDRAM);
+    } else if (cur_c == row_c && stride_tok == cur_c) {
+      __memcpy_async(dst_base,
+                     src,
+                     static_cast<uint32_t>(num_rows) * row_bytes,
+                     NRAM2GDRAM);
+    } else if (stride_tok >= cur_c) {
+      __memcpy_async(dst_base,
+                     src,
+                     row_bytes,
+                     NRAM2GDRAM,
+                     static_cast<uint32_t>(stride_tok * elem_bytes),
+                     static_cast<int32_t>(src_stride_bytes),
+                     static_cast<uint32_t>(num_rows - 1));
+    } else {
+      for (int32_t r = 0; r < num_rows; ++r) {
+        __memcpy_async(dst_base + static_cast<int64_t>(r) * stride_tok,
+                       src + r * row_c,
+                       row_bytes,
+                       NRAM2GDRAM);
+      }
+    }
+    return;
+  }
+
+  if (stride_tok == 1 && stride_dim >= num_rows && cur_c > 1 && num_rows > 1) {
+    syncIoToCompute();
+    if (row_c != cur_c) {
+      for (int32_t c = 0; c < cur_c; ++c) {
+        for (int32_t r = 0; r < num_rows; ++r) {
+          __store_nram(scratch_trans + c * num_rows + r,
+                       __load_nram(src + r * row_c + c));
+        }
+      }
+      syncComputeToIo();
+    } else {
+      __bang_transpose(scratch_trans,
+                       const_cast<T*>(src),
+                       static_cast<uint32_t>(num_rows),
+                       static_cast<uint32_t>(cur_c));
+      syncMoveComputeToIoCompute();
+    }
+    const uint32_t seg_bytes = static_cast<uint32_t>(num_rows) * elem_bytes;
+    if (stride_dim == num_rows) {
+      __memcpy_async(dst_base,
+                     scratch_trans,
+                     static_cast<uint32_t>(cur_c) * seg_bytes,
+                     NRAM2GDRAM);
+    } else {
+      __memcpy_async(dst_base,
+                     scratch_trans,
+                     seg_bytes,
+                     NRAM2GDRAM,
+                     static_cast<uint32_t>(stride_dim * elem_bytes),
+                     static_cast<int32_t>(seg_bytes),
+                     static_cast<uint32_t>(cur_c - 1));
+    }
+    return;
+  }
+
+  syncComputeToIo();
+  for (int32_t r = 0; r < num_rows; ++r) {
+    T* row_ptr = dst_base + static_cast<int64_t>(r) * stride_tok;
+    const T* src_row = src + r * row_c;
+    for (int32_t c = 0; c < cur_c; ++c) {
+      __store_gdram(row_ptr + static_cast<int64_t>(c) * stride_dim,
+                    __load_nram(src_row + c));
+    }
+  }
+}
+
+template <typename T>
+__mlu_func__ void zeroRowsGeneral(T* dst_base,
+                                  const T* zero_row,
+                                  int32_t num_rows,
+                                  int32_t cur_c,
+                                  int64_t stride_dim,
+                                  int64_t stride_tok) {
+  if (num_rows <= 0 || cur_c <= 0) {
+    return;
+  }
+  const uint32_t elem_bytes = static_cast<uint32_t>(sizeof(T));
+  const uint32_t row_bytes = static_cast<uint32_t>(cur_c) * elem_bytes;
+  if (stride_dim == 1) {
+    if (num_rows == 1) {
+      __memcpy_async(dst_base, zero_row, row_bytes, NRAM2GDRAM);
+    } else if (stride_tok >= cur_c) {
+      __memcpy_async(dst_base,
+                     zero_row,
+                     row_bytes,
+                     NRAM2GDRAM,
+                     static_cast<uint32_t>(stride_tok * elem_bytes),
+                     0,
+                     static_cast<uint32_t>(num_rows - 1));
+    } else {
+      for (int32_t r = 0; r < num_rows; ++r) {
+        __memcpy_async(dst_base + static_cast<int64_t>(r) * stride_tok,
+                       zero_row,
+                       row_bytes,
+                       NRAM2GDRAM);
+      }
+    }
+    return;
+  }
+  const T zero_val = static_cast<T>(0.0f);
+  for (int32_t r = 0; r < num_rows; ++r) {
+    T* row_ptr = dst_base + static_cast<int64_t>(r) * stride_tok;
+    for (int32_t c = 0; c < cur_c; ++c) {
+      __store_gdram(row_ptr + static_cast<int64_t>(c) * stride_dim, zero_val);
+    }
+  }
+}
+
+template <typename StateT, typename XT>
+__mlu_global__ void causalConv1dGeneralKernel(ConvDecodeParams p) {
+  if (coreId == 0x80) {
+    return;
+  }
+
+  __nram__ int8_t nram_buf[kNramBufBytes];
+
+  const bool activation = (p.flags & kFlagActivation) != 0u;
+  const bool is_varlen = (p.flags & kFlagVarlen) != 0u;
+  const bool is_spec = (p.flags & kFlagSpec) != 0u;
+  const bool is_apc = (p.flags & kFlagApc) != 0u;
+  const bool has_bias = (p.flags & kFlagHasBias) != 0u;
+  const bool has_pad = (p.flags & kFlagHasPad) != 0u;
+
+  const int32_t W = p.width;
+  const int32_t h = W - 1;
+  const int32_t batch = p.batch;
+  const int32_t dim = p.dim;
+  const int32_t max_seq = p.seqlen > 0 ? p.seqlen : 1;
+
+  if (dim <= 0 || W <= 0) {
+    return;
+  }
+
+  const StateT* w_gdram = reinterpret_cast<const StateT*>(p.weight);
+  const StateT* bias_gdram = reinterpret_cast<const StateT*>(p.bias);
+  StateT* state_gdram = reinterpret_cast<StateT*>(p.conv_state);
+  const XT* x_gdram = reinterpret_cast<const XT*>(p.x);
+  XT* out_gdram = reinterpret_cast<XT*>(p.out);
+
+  if (batch == 0) {
+    if (is_varlen && p.total_tokens > 0 && taskId == 0) {
+      XT* zero_row = reinterpret_cast<XT*>(nram_buf);
+      const int32_t chunk = minI32(dim, 4096);
+      __bang_write_value(
+          zero_row, static_cast<uint32_t>(chunk), static_cast<XT>(0.0f));
+      syncComputeToIo();
+      for (int32_t c0 = 0; c0 < dim; c0 += chunk) {
+        int32_t cur_c = minI32(chunk, dim - c0);
+        zeroRowsGeneral<XT>(
+            out_gdram + static_cast<int64_t>(c0) * p.stride_o_dim,
+            zero_row,
+            p.total_tokens,
+            cur_c,
+            p.stride_o_dim,
+            p.stride_o_token);
+      }
+      __sync_io();
+    }
+    return;
+  }
+
+  const uint32_t total_tasks = static_cast<uint32_t>(batch)
+                               << static_cast<uint32_t>(p.ch_shift);
+  const int32_t ch_mask = p.ch_splits - 1;
+
+  const int32_t max_full_rows = h + max_seq;
+  const uint32_t st_sz = static_cast<uint32_t>(sizeof(StateT));
+  const uint32_t x_sz = static_cast<uint32_t>(sizeof(XT));
+  const uint32_t per_c_bytes =
+      static_cast<uint32_t>(W) * (2u * st_sz + 4u) +
+      static_cast<uint32_t>(max_full_rows) * (st_sz + 4u) +
+      static_cast<uint32_t>(max_seq) * (2u * 4u + st_sz + 2u * x_sz) +
+      static_cast<uint32_t>(maxI32(W, max_full_rows)) *
+          static_cast<uint32_t>(maxI32(st_sz, x_sz)) +
+      (st_sz + 4u + x_sz) + 32u;
+  uint32_t max_tile_c = (kNramBufBytes - 4096u) / per_c_bytes;
+  if (max_tile_c >= kRowAlignElems) {
+    max_tile_c = max_tile_c & ~(kRowAlignElems - 1u);
+  } else {
+    // row_c = alignUp64(cur_c) always requires at least kRowAlignElems slots;
+    // host binding validates that 64 * per_c_bytes + 4096 <= kNramBufBytes.
+    return;
+  }
+
+  int32_t cached_c0 = -1;
+  int32_t cached_cur_c = -1;
+  int32_t zero_cur_c = -1;
+
+  for (uint32_t flat_id = static_cast<uint32_t>(taskId); flat_id < total_tasks;
+       flat_id += static_cast<uint32_t>(taskDim)) {
+    const int32_t ch_id = static_cast<int32_t>(flat_id & ch_mask);
+    const int32_t b =
+        static_cast<int32_t>(flat_id >> static_cast<uint32_t>(p.ch_shift));
+
+    const int32_t slice_c0 = ch_id * p.split_base;
+    if (slice_c0 >= dim) {
+      continue;
+    }
+    const int32_t slice_c1 = minI32(dim, slice_c0 + p.split_base);
+
+    int32_t src_slot = b;
+    int32_t dst_slot = b;
+    if (p.conv_state_indices != nullptr) {
+      if (is_apc) {
+        const int32_t init_col = __load_gdram(p.src_state_idx + b);
+        const int32_t last_col = __load_gdram(p.dst_state_idx + b);
+        const int64_t row_off =
+            static_cast<int64_t>(b) * p.stride_state_indices;
+        src_slot = __load_gdram(p.conv_state_indices + row_off +
+                                static_cast<int64_t>(init_col) *
+                                    p.stride_state_indices_col);
+        dst_slot = __load_gdram(p.conv_state_indices + row_off +
+                                static_cast<int64_t>(last_col) *
+                                    p.stride_state_indices_col);
+      } else {
+        src_slot =
+            __load_gdram(p.conv_state_indices +
+                         static_cast<int64_t>(b) * p.stride_state_indices);
+        dst_slot = src_slot;
+      }
+    }
+
+    src_slot = source_slot(p, b, src_slot);
+    const bool is_padded = skip_slots(p, has_pad, src_slot, dst_slot);
+
+    int32_t n = max_seq;
+    int64_t x_req_off = static_cast<int64_t>(b) * p.stride_x_seq;
+    int64_t o_req_off = static_cast<int64_t>(b) * p.stride_o_seq;
+    if (is_varlen) {
+      const int32_t q_start = __load_gdram(p.query_start_loc + b);
+      const int32_t q_end = __load_gdram(p.query_start_loc + b + 1);
+      n = q_end - q_start;
+      x_req_off = static_cast<int64_t>(q_start) * p.stride_x_token;
+      o_req_off = static_cast<int64_t>(q_start) * p.stride_o_token;
+    }
+
+    int32_t skip = 0;
+    if (!is_padded && n > 0 && is_spec) {
+      skip = __load_gdram(p.num_accepted_tokens + b) - 1;
+    }
+
+    int32_t tail_start = p.total_tokens;
+    int32_t tail_rows = 0;
+    if (is_varlen && b == 0) {
+      tail_start = __load_gdram(p.query_start_loc + batch);
+      if (tail_start < p.total_tokens) {
+        tail_rows = p.total_tokens - tail_start;
+      }
+    }
+
+    for (int32_t c0 = slice_c0; c0 < slice_c1;
+         c0 += static_cast<int32_t>(max_tile_c)) {
+      const int32_t cur_c =
+          minI32(static_cast<int32_t>(max_tile_c), slice_c1 - c0);
+      const int32_t row_c = alignUp64(cur_c);
+
+      uint32_t off = 0u;
+      auto allocBytes = [&](uint32_t bytes) -> int8_t* {
+        int8_t* ptr = nram_buf + off;
+        off += alignUpU32(bytes, kByteAlign);
+        return ptr;
+      };
+
+      float* w_f32 = reinterpret_cast<float*>(
+          allocBytes(static_cast<uint32_t>(W * row_c) * sizeof(float)));
+      float* bias_f32 = has_bias
+                            ? reinterpret_cast<float*>(allocBytes(
+                                  static_cast<uint32_t>(row_c) * sizeof(float)))
+                            : nullptr;
+      XT* zero_row = reinterpret_cast<XT*>(
+          allocBytes(static_cast<uint32_t>(row_c) * sizeof(XT)));
+      StateT* seq_state = reinterpret_cast<StateT*>(allocBytes(
+          static_cast<uint32_t>(max_full_rows * row_c) * sizeof(StateT)));
+      float* seq_f32 = std::is_same_v<StateT, float>
+                           ? reinterpret_cast<float*>(seq_state)
+                           : reinterpret_cast<float*>(allocBytes(
+                                 static_cast<uint32_t>(max_full_rows * row_c) *
+                                 sizeof(float)));
+      XT* x_raw =
+          std::is_same_v<StateT, XT>
+              ? reinterpret_cast<XT*>(seq_state + h * row_c)
+              : reinterpret_cast<XT*>(allocBytes(
+                    static_cast<uint32_t>(max_seq * row_c) * sizeof(XT)));
+      float* acc_f32 = reinterpret_cast<float*>(
+          allocBytes(static_cast<uint32_t>(max_seq * row_c) * sizeof(float)));
+      float* tmp_f32 = reinterpret_cast<float*>(
+          allocBytes(static_cast<uint32_t>(max_seq * row_c) * sizeof(float)));
+      StateT* out_state =
+          std::is_same_v<StateT, float>
+              ? reinterpret_cast<StateT*>(acc_f32)
+              : reinterpret_cast<StateT*>(allocBytes(
+                    static_cast<uint32_t>(max_seq * row_c) * sizeof(StateT)));
+      XT* out_x = std::is_same_v<StateT, XT>
+                      ? reinterpret_cast<XT*>(out_state)
+                      : (std::is_same_v<XT, float>
+                             ? reinterpret_cast<XT*>(tmp_f32)
+                             : reinterpret_cast<XT*>(allocBytes(
+                                   static_cast<uint32_t>(max_seq * row_c) *
+                                   sizeof(XT))));
+      uint32_t scratch_bytes =
+          static_cast<uint32_t>(maxI32(W, max_full_rows) * row_c) *
+          static_cast<uint32_t>(maxI32(sizeof(StateT), sizeof(XT)));
+      int8_t* scratch_raw = allocBytes(scratch_bytes);
+      StateT* scratch_state = reinterpret_cast<StateT*>(scratch_raw);
+      XT* scratch_x = reinterpret_cast<XT*>(scratch_raw);
+
+      if (is_padded || n <= 0) {
+        if ((is_padded && n > 0) || tail_rows > 0) {
+          if (zero_cur_c != cur_c) {
+            __bang_write_value(
+                zero_row, static_cast<uint32_t>(cur_c), static_cast<XT>(0.0f));
+            syncComputeToIo();
+            zero_cur_c = cur_c;
+          }
+          if (is_padded && n > 0) {
+            zeroRowsGeneral<XT>(out_gdram + o_req_off +
+                                    static_cast<int64_t>(c0) * p.stride_o_dim,
+                                zero_row,
+                                n,
+                                cur_c,
+                                p.stride_o_dim,
+                                p.stride_o_token);
+          }
+          if (tail_rows > 0) {
+            zeroRowsGeneral<XT>(
+                out_gdram +
+                    static_cast<int64_t>(tail_start) * p.stride_o_token +
+                    static_cast<int64_t>(c0) * p.stride_o_dim,
+                zero_row,
+                tail_rows,
+                cur_c,
+                p.stride_o_dim,
+                p.stride_o_token);
+          }
+          syncIoToIo();
+        }
+        continue;
+      }
+
+      const bool need_load_wb = (cached_c0 != c0 || cached_cur_c != cur_c);
+      if (need_load_wb) {
+        const StateT* w_src =
+            w_gdram + static_cast<int64_t>(c0) * p.stride_w_dim;
+        if (p.stride_w_width == 1 && p.stride_w_dim == W) {
+          __memcpy_async(scratch_state,
+                         w_src,
+                         static_cast<uint32_t>(cur_c * W) * sizeof(StateT),
+                         GDRAM2NRAM);
+        } else if (p.stride_w_width == 1 && p.stride_w_dim >= W) {
+          __memcpy_async(scratch_state,
+                         w_src,
+                         static_cast<uint32_t>(W) * sizeof(StateT),
+                         GDRAM2NRAM,
+                         static_cast<uint32_t>(W) * sizeof(StateT),
+                         static_cast<int32_t>(p.stride_w_dim * sizeof(StateT)),
+                         static_cast<uint32_t>(cur_c - 1));
+        } else {
+          for (int32_t c = 0; c < cur_c; ++c) {
+            for (int32_t k = 0; k < W; ++k) {
+              __store_nram(
+                  scratch_state + c * W + k,
+                  __load_gdram(w_src +
+                               static_cast<int64_t>(c) * p.stride_w_dim +
+                               static_cast<int64_t>(k) * p.stride_w_width));
+            }
+          }
+        }
+        StateT* bias_load_buf = std::is_same_v<StateT, float>
+                                    ? reinterpret_cast<StateT*>(bias_f32)
+                                    : reinterpret_cast<StateT*>(acc_f32);
+        if (row_c != cur_c) {
+          __bang_write_value(w_f32, static_cast<uint32_t>(W * row_c), 0.0f);
+          if (has_bias) {
+            __bang_write_value(bias_f32, static_cast<uint32_t>(row_c), 0.0f);
+          }
+          syncComputeToIo();
+        }
+        if (has_bias) {
+          __memcpy_async(bias_load_buf,
+                         bias_gdram + c0,
+                         static_cast<uint32_t>(cur_c) * sizeof(StateT),
+                         GDRAM2NRAM);
+        }
+        syncIoToMoveCompute();
+
+        if (W == 1) {
+          toFloat<StateT>(w_f32, scratch_state, static_cast<uint32_t>(cur_c));
+        } else if (std::is_same_v<StateT, float> && row_c == cur_c) {
+          __bang_transpose(w_f32,
+                           reinterpret_cast<float*>(scratch_state),
+                           static_cast<uint32_t>(cur_c),
+                           static_cast<uint32_t>(W));
+          syncMoveComputeToIoCompute();
+        } else {
+          StateT* w_t = reinterpret_cast<StateT*>(seq_f32);
+          __bang_transpose(w_t,
+                           scratch_state,
+                           static_cast<uint32_t>(cur_c),
+                           static_cast<uint32_t>(W));
+          syncMoveComputeToIoCompute();
+          if (row_c == cur_c) {
+            toFloat<StateT>(w_f32, w_t, static_cast<uint32_t>(W * row_c));
+          } else {
+            for (int32_t k = 0; k < W; ++k) {
+              toFloat<StateT>(w_f32 + k * row_c,
+                              w_t + k * cur_c,
+                              static_cast<uint32_t>(cur_c));
+            }
+          }
+        }
+        if (has_bias && !std::is_same_v<StateT, float>) {
+          toFloat<StateT>(
+              bias_f32, bias_load_buf, static_cast<uint32_t>(cur_c));
+        }
+        cached_c0 = c0;
+        cached_cur_c = cur_c;
+      }
+
+      if (row_c != cur_c) {
+        __bang_write_value(seq_state,
+                           static_cast<uint32_t>((h + n) * row_c),
+                           static_cast<StateT>(0.0f));
+        if constexpr (!std::is_same_v<StateT, XT>) {
+          __bang_write_value(
+              x_raw, static_cast<uint32_t>(n * row_c), static_cast<XT>(0.0f));
+        }
+        syncComputeToIo();
+      }
+
+      const StateT* st_src =
+          state_gdram + static_cast<int64_t>(src_slot) * p.stride_istate_seq +
+          static_cast<int64_t>(c0) * p.stride_istate_dim +
+          static_cast<int64_t>(skip) * p.stride_istate_tok;
+      const XT* x_src =
+          x_gdram + x_req_off + static_cast<int64_t>(c0) * p.stride_x_dim;
+
+      bool pending_st = loadRowsGeneral<StateT>(seq_state,
+                                                row_c,
+                                                st_src,
+                                                h,
+                                                cur_c,
+                                                p.stride_istate_dim,
+                                                p.stride_istate_tok,
+                                                scratch_state);
+      bool pending_x = loadRowsGeneral<XT>(x_raw,
+                                           row_c,
+                                           x_src,
+                                           n,
+                                           cur_c,
+                                           p.stride_x_dim,
+                                           p.stride_x_token,
+                                           scratch_x);
+      if (pending_st || pending_x) {
+        syncIoToCompute();
+      }
+
+      if constexpr (!std::is_same_v<StateT, XT>) {
+        convertVec<StateT, XT>(seq_state + h * row_c,
+                               x_raw,
+                               tmp_f32,
+                               static_cast<uint32_t>(n * row_c));
+        syncComputeToIo();
+      }
+
+      const int32_t used =
+          is_spec ? (h + n - 1) : (is_varlen ? (h + n - max_seq) : h);
+      if (used > 0) {
+        StateT* st_dst = state_gdram +
+                         static_cast<int64_t>(dst_slot) * p.stride_istate_seq +
+                         static_cast<int64_t>(c0) * p.stride_istate_dim;
+        const int32_t keep = maxI32(0, used - n);
+        const int32_t first_old = is_spec ? 1 : n;
+        const int32_t new_cnt = used - keep;
+        const int32_t tok_start = n - new_cnt;
+        if (keep == 0) {
+          storeRowsGeneral<StateT>(st_dst,
+                                   seq_state + (h + tok_start) * row_c,
+                                   row_c,
+                                   new_cnt,
+                                   cur_c,
+                                   p.stride_istate_dim,
+                                   p.stride_istate_tok,
+                                   scratch_state);
+        } else if (first_old + keep == h + tok_start) {
+          storeRowsGeneral<StateT>(st_dst,
+                                   seq_state + first_old * row_c,
+                                   row_c,
+                                   used,
+                                   cur_c,
+                                   p.stride_istate_dim,
+                                   p.stride_istate_tok,
+                                   scratch_state);
+        } else {
+          storeRowsGeneral<StateT>(st_dst,
+                                   seq_state + first_old * row_c,
+                                   row_c,
+                                   keep,
+                                   cur_c,
+                                   p.stride_istate_dim,
+                                   p.stride_istate_tok,
+                                   scratch_state);
+          storeRowsGeneral<StateT>(
+              st_dst + static_cast<int64_t>(keep) * p.stride_istate_tok,
+              seq_state + (h + tok_start) * row_c,
+              row_c,
+              new_cnt,
+              cur_c,
+              p.stride_istate_dim,
+              p.stride_istate_tok,
+              scratch_state);
+        }
+      }
+
+      if constexpr (!std::is_same_v<StateT, float>) {
+        toFloat<StateT>(
+            seq_f32, seq_state, static_cast<uint32_t>((h + n) * row_c));
+      }
+
+      const uint32_t out_elems = static_cast<uint32_t>(n * row_c);
+      if (n == 1) {
+        __bang_mul(acc_f32, seq_f32, w_f32, static_cast<uint32_t>(row_c));
+        for (int32_t k = 1; k < W; ++k) {
+          __bang_mul(tmp_f32,
+                     seq_f32 + k * row_c,
+                     w_f32 + k * row_c,
+                     static_cast<uint32_t>(row_c));
+          __bang_add(acc_f32, acc_f32, tmp_f32, static_cast<uint32_t>(row_c));
+        }
+        if (has_bias) {
+          __bang_add(acc_f32, acc_f32, bias_f32, static_cast<uint32_t>(row_c));
+        }
+      } else {
+        __bang_cycle_mul(
+            acc_f32, seq_f32, w_f32, out_elems, static_cast<uint32_t>(row_c));
+        for (int32_t k = 1; k < W; ++k) {
+          __bang_cycle_mul(tmp_f32,
+                           seq_f32 + k * row_c,
+                           w_f32 + k * row_c,
+                           out_elems,
+                           static_cast<uint32_t>(row_c));
+          __bang_add(acc_f32, acc_f32, tmp_f32, out_elems);
+        }
+        if (has_bias) {
+          __bang_cycle_add(acc_f32,
+                           acc_f32,
+                           bias_f32,
+                           out_elems,
+                           static_cast<uint32_t>(row_c));
+        }
+      }
+
+      if (activation) {
+        __bang_mul_scalar(tmp_f32, acc_f32, kNegLog2E, out_elems);
+        __bang_pow2(tmp_f32, tmp_f32, out_elems);
+        __bang_add_scalar(tmp_f32, tmp_f32, 1.0f, out_elems);
+        __bang_recip(tmp_f32, tmp_f32, out_elems);
+        __bang_mul(acc_f32, acc_f32, tmp_f32, out_elems);
+      }
+
+      if constexpr (!std::is_same_v<StateT, float>) {
+        fromFloat<StateT>(out_state, acc_f32, out_elems);
+      }
+      if constexpr (!std::is_same_v<StateT, XT>) {
+        convertVec<XT, StateT>(out_x, out_state, tmp_f32, out_elems);
+      }
+
+      syncComputeToIo();
+      storeRowsGeneral<XT>(
+          out_gdram + o_req_off + static_cast<int64_t>(c0) * p.stride_o_dim,
+          out_x,
+          row_c,
+          n,
+          cur_c,
+          p.stride_o_dim,
+          p.stride_o_token,
+          scratch_x);
+
+      if (tail_rows > 0) {
+        if (zero_cur_c != cur_c) {
+          __bang_write_value(
+              zero_row, static_cast<uint32_t>(cur_c), static_cast<XT>(0.0f));
+          syncComputeToIo();
+          zero_cur_c = cur_c;
+        }
+        zeroRowsGeneral<XT>(
+            out_gdram + static_cast<int64_t>(tail_start) * p.stride_o_token +
+                static_cast<int64_t>(c0) * p.stride_o_dim,
+            zero_row,
+            tail_rows,
+            cur_c,
+            p.stride_o_dim,
+            p.stride_o_token);
+      }
+
+      syncIoToCompute();
+      syncIoToIo();
+    }
+  }
+  __sync_io();
+}
+
+template <typename StateT, typename XT>
+void launchDispatch(const ConvDecodeParams& params,
+                    cnrtDim3_t k_dim,
+                    cnrtFunctionType_t k_type,
+                    cnrtQueue_t queue) {
+  const bool unit_dim_strides =
+      (params.stride_x_dim == 1 && params.stride_istate_dim == 1 &&
+       params.stride_o_dim == 1 && params.stride_w_width == 1);
+
+  const bool is_decode1_fast =
+      unit_dim_strides && params.batch > 0 && params.seqlen == 1 &&
+      params.width == 4 && params.stride_w_dim == 4 && params.dim > 0 &&
+      params.dim <= 2048 && (params.dim % 64 == 0) &&
+      (params.flags & (kFlagVarlen | kFlagSpec | kFlagApc | kFlagHasBias)) ==
+          0u &&
+      (params.flags & kFlagActivation) != 0u;
+
+  if (is_decode1_fast) {
+    Decode1StepParams dp{};
+    dp.x = params.x;
+    dp.read_indices = params.read_indices;
+    dp.conv_state = params.conv_state;
+    dp.weight = params.weight;
+    dp.conv_state_indices = params.conv_state_indices;
+    dp.out = params.out;
+    dp.batch = params.batch;
+    dp.dim = params.dim;
+    dp.num_cache_lines = params.num_cache_lines;
+    dp.pad_slot_id = params.pad_slot_id;
+    dp.ch_shift = params.ch_shift;
+    dp.ch_mask = params.ch_splits - 1;
+    dp.split_base = params.split_base;
+    dp.has_pad = (params.flags & kFlagHasPad) != 0u ? 1u : 0u;
+    dp.stride_x_seq = params.stride_x_seq;
+    dp.stride_istate_seq = params.stride_istate_seq;
+    dp.stride_istate_tok = params.stride_istate_tok;
+    dp.stride_state_indices = params.stride_state_indices;
+    dp.stride_o_seq = params.stride_o_seq;
+    if (dp.split_base > 640 && !std::is_same_v<StateT, float>) {
+      causalConv1dDecode1StepKernel<StateT, XT, true>
+          <<<k_dim, k_type, queue>>>(dp);
+    } else {
+      causalConv1dDecode1StepKernel<StateT, XT, false>
+          <<<k_dim, k_type, queue>>>(dp);
+    }
+    return;
+  }
+
+  const bool is_verify_spec4 =
+      unit_dim_strides && params.batch > 0 && params.width == 4 &&
+      params.stride_w_dim == 4 && params.dim > 0 && params.split_base <= 1280 &&
+      (params.dim % 64 == 0) && params.seqlen > 0 && params.seqlen <= 6 &&
+      params.stride_x_token >= params.dim &&
+      params.stride_o_token >= params.dim &&
+      params.stride_istate_tok >= params.dim &&
+      (params.flags & (kFlagVarlen | kFlagSpec | kFlagActivation)) ==
+          (kFlagVarlen | kFlagSpec | kFlagActivation) &&
+      (params.flags & (kFlagApc | kFlagHasBias)) == 0u;
+
+  if (is_verify_spec4) {
+    VerifySpec4Params vp{};
+    vp.x = params.x;
+    vp.read_indices = params.read_indices;
+    vp.conv_state = params.conv_state;
+    vp.weight = params.weight;
+    vp.conv_state_indices = params.conv_state_indices;
+    vp.query_start_loc = params.query_start_loc;
+    vp.num_accepted_tokens = params.num_accepted_tokens;
+    vp.out = params.out;
+    vp.batch = params.batch;
+    vp.dim = params.dim;
+    vp.max_seq = params.seqlen;
+    vp.total_tokens = params.total_tokens;
+    vp.num_cache_lines = params.num_cache_lines;
+    vp.pad_slot_id = params.pad_slot_id;
+    vp.ch_shift = params.ch_shift;
+    vp.ch_mask = params.ch_splits - 1;
+    vp.split_base = params.split_base;
+    vp.has_pad = (params.flags & kFlagHasPad) != 0u ? 1u : 0u;
+    vp.stride_x_token = params.stride_x_token;
+    vp.stride_istate_seq = params.stride_istate_seq;
+    vp.stride_istate_tok = params.stride_istate_tok;
+    vp.stride_state_indices = params.stride_state_indices;
+    vp.stride_o_token = params.stride_o_token;
+    if (vp.split_base > 640 && !std::is_same_v<StateT, float>) {
+      causalConv1dVerifySpec4Kernel<StateT, XT, true>
+          <<<k_dim, k_type, queue>>>(vp);
+    } else {
+      causalConv1dVerifySpec4Kernel<StateT, XT, false>
+          <<<k_dim, k_type, queue>>>(vp);
+    }
+    return;
+  }
+
+  const int32_t row_c = ((params.split_base + 63) / 64) * 64;
+  const int32_t max_full = (params.width - 1) + params.seqlen;
+  const uint64_t st_b = sizeof(StateT);
+  const uint64_t x_b = sizeof(XT);
+  const uint64_t fast_need =
+      static_cast<uint64_t>(row_c) *
+          (static_cast<uint64_t>(params.width) * (4u + st_b) +
+           static_cast<uint64_t>(max_full) * (4u + st_b) +
+           static_cast<uint64_t>(params.seqlen) * (8u + st_b + 2u * x_b) + 4u +
+           x_b + 7u * st_b) +
+      12288u;
+
+  const bool is_fast_multi =
+      unit_dim_strides && params.batch > 0 && params.dim > 0 &&
+      params.width > 0 && params.width <= 5 && params.seqlen > 0 &&
+      params.seqlen <= 8 && fast_need <= kFastNramBytes &&
+      (params.stride_x_token >= params.dim || params.seqlen == 1) &&
+      (params.stride_o_token >= params.dim || params.seqlen == 1) &&
+      (params.stride_istate_tok >= params.dim || params.width <= 2);
+
+  if (is_fast_multi) {
+    causalConv1dFastMultiKernel<StateT, XT><<<k_dim, k_type, queue>>>(params);
+    return;
+  }
+
+  causalConv1dGeneralKernel<StateT, XT><<<k_dim, k_type, queue>>>(params);
+}
+
+template <typename StateT>
+void dispatchXType(const ConvDecodeParams& params,
+                   DataType x_dtype,
+                   cnrtDim3_t k_dim,
+                   cnrtFunctionType_t k_type,
+                   cnrtQueue_t queue) {
+  switch (x_dtype) {
+    case DataType::kBFloat16:
+      launchDispatch<StateT, bfloat16_t>(params, k_dim, k_type, queue);
+      break;
+    case DataType::kFloat16:
+      launchDispatch<StateT, half>(params, k_dim, k_type, queue);
+      break;
+    case DataType::kFloat32:
+      launchDispatch<StateT, float>(params, k_dim, k_type, queue);
+      break;
+  }
+}
+
+}  // namespace
+
+void launch_causal_conv1d_update_decode(const ConvDecodeParams& params_in,
+                                        DataType state_dtype,
+                                        DataType x_dtype,
+                                        int32_t cluster_count,
+                                        int32_t core_per_cluster,
+                                        cnrtQueue_t queue) {
+  ConvDecodeParams params = params_in;
+  const int32_t max_cores = cluster_count * core_per_cluster;
+
+  // Utilize all available MLU cores by splitting channels for small/medium
+  // batch: B <= 4 && seqlen >= 4 && spec -> ch_splits = 8 (192/128 ch/core, up
+  // to 28 active cores) B <= 8                        -> ch_splits = 4 (320
+  // ch/core for C=1280, uses 4..32 cores) B <= 16                       ->
+  // ch_splits = 2 (640 ch/core for C=1280, uses 18..32 cores) B > 16 ->
+  // ch_splits = 1 (1280 ch/core, uses 17..32 cores)
+  int32_t ch_splits = 1;
+  int32_t ch_shift = 0;
+  if (params.batch > 0 && params.dim >= 512) {
+    if (params.batch <= 4 && params.seqlen >= 4 &&
+        (params.flags & kFlagSpec) != 0u) {
+      ch_splits = 8;
+      ch_shift = 3;
+    } else if (params.batch <= 8) {
+      ch_splits = 4;
+      ch_shift = 2;
+    } else if (params.batch <= 16) {
+      ch_splits = 2;
+      ch_shift = 1;
+    }
+  }
+  const int32_t raw_split = (params.dim + ch_splits - 1) / ch_splits;
+  const int32_t split_base = ((raw_split + 63) / 64) * 64;
+
+  params.ch_splits = ch_splits;
+  params.ch_shift = ch_shift;
+  params.split_base = split_base;
+
+  int32_t total_tasks = params.batch > 0 ? (params.batch * ch_splits) : 1;
+  int32_t active_cores = total_tasks < max_cores ? total_tasks : max_cores;
+  int32_t num_clusters =
+      (active_cores + core_per_cluster - 1) / core_per_cluster;
+  if (num_clusters < 1) {
+    num_clusters = 1;
+  }
+  if (num_clusters > cluster_count) {
+    num_clusters = cluster_count;
+  }
+
+  cnrtDim3_t k_dim;
+  k_dim.x = static_cast<uint32_t>(core_per_cluster);
+  k_dim.y = static_cast<uint32_t>(num_clusters);
+  k_dim.z = 1;
+  cnrtFunctionType_t k_type = cnrtFuncTypeUnion1;
+
+  switch (state_dtype) {
+    case DataType::kBFloat16:
+      dispatchXType<bfloat16_t>(params, x_dtype, k_dim, k_type, queue);
+      break;
+    case DataType::kFloat16:
+      dispatchXType<half>(params, x_dtype, k_dim, k_type, queue);
+      break;
+    case DataType::kFloat32:
+      dispatchXType<float>(params, x_dtype, k_dim, k_type, queue);
+      break;
+  }
+}
+
+}  // namespace xllm::kernel::mlu::gdn_conv_decode

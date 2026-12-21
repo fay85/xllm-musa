@@ -120,6 +120,8 @@ TEST_F(CausalConv1dUpdateDecodeJitTest, AcceptsUncompiledDim) {
   int32_t batch = 2;
   torch::Tensor x = bf16_randn({batch, dim, 1}, device());
   torch::Tensor conv_state = bf16_randn({batch, dim, width - 1}, device());
+  auto split_state = torch::cat({conv_state, torch::zeros_like(conv_state)}, 0);
+  auto initial = conv_state.clone();
   torch::Tensor weight = bf16_randn({dim, width}, device());
   torch::Tensor conv_state_indices = torch::arange(
       0, batch, torch::TensorOptions().dtype(torch::kInt32).device(device()));
@@ -131,6 +133,22 @@ TEST_F(CausalConv1dUpdateDecodeJitTest, AcceptsUncompiledDim) {
                                                   conv_state_indices,
                                                   /*activation=*/true,
                                                   /*pad_slot_id=*/-1);
+  auto split_out = causal_conv1d_update_decode(x,
+                                               split_state,
+                                               weight,
+                                               std::nullopt,
+                                               conv_state_indices + batch,
+                                               /*activation=*/true,
+                                               /*pad_slot_id=*/-1,
+                                               std::nullopt,
+                                               /*max_query_len=*/1,
+                                               std::nullopt,
+                                               std::nullopt,
+                                               std::nullopt,
+                                               conv_state_indices);
+  EXPECT_TRUE(torch::equal(split_out, out));
+  EXPECT_TRUE(torch::equal(split_state.narrow(0, 0, batch), initial));
+  EXPECT_TRUE(torch::equal(split_state.narrow(0, batch, batch), conv_state));
   torch_mlu::synchronize();
   EXPECT_EQ(out.sizes(), torch::IntArrayRef({batch, dim, 1}));
   EXPECT_TRUE(torch::isfinite(out.to(torch::kFloat32)).all().item<bool>());

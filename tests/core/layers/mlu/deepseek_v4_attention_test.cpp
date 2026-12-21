@@ -662,8 +662,6 @@ class DeepseekV4AttentionTest : public ::testing::Test {
     dsa->actual_seq_lengths_query = dsa->q_cu_seq_lens;
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;
     dsa->index_c4_seq_lens = torch::tensor(c4_seq, int_options);
-    dsa->max_seqlen_q = torch::max(dsa->q_seq_lens);
-    dsa->max_seqlen_kv = torch::max(dsa->kv_seq_lens);
 
     const int64_t window_left = std::max<int64_t>(config.window_size - 1, 0);
     std::vector<int32_t> swa_history_lens;

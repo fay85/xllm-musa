@@ -1,0 +1,1297 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include "kernels/mlu/bangc/src/qwen4_hc_bw/hc_dispatch.h"
+#include "kernels/mlu/bangc/src/qwen4_hc_bw/hc_primitives.h"
+
+namespace {
+
+using namespace hc;
+
+__nram__ int8_t nram_buf[496 * 1024];
+__mlu_shared__ int8_t sram_buf[1984 * 1024];
+__wram__ int8_t wram_buf[512 * 1024];
+
+__mlu_func__ inline void ld_nram_1d_io0_trans(void *dst, const void *src, int bytes) {
+  __asm__ volatile(
+      "ld.async.nram.gdram.io0.scmtransient [%[d]], [%[s]], %[sz];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(bytes));
+}
+
+__mlu_func__ inline void st_nram_1d_io1_trans(void *dst, const void *src, int bytes) {
+  __asm__ volatile(
+      "st.async.gdram.nram.io1.dcmtransient [%[d]], [%[s]], %[sz];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(bytes));
+}
+
+__mlu_func__ inline void ld_sram_1d_io0_trans(void *dst, const void *src, int bytes) {
+  __asm__ volatile(
+      "ld.async.sram.gdram.io0.scmtransient [%[d]], [%[s]], %[sz];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(bytes));
+}
+
+__mlu_func__ inline void st_sram_1d_io1_trans(void *dst, const void *src, int bytes) {
+  __asm__ volatile(
+      "st.async.gdram.sram.io1.dcmtransient [%[d]], [%[s]], %[sz];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(bytes));
+}
+
+__mlu_func__ inline void ld_nram_2d_io1(
+    void *dst, const void *src, int size_b, int dst_stride, int src_stride, int segnum) {
+  __asm__ volatile(
+      "ld.stride.async.nram.gdram.io1.scmnormal [%[d]], [%[s]], %[sz], %[ds], %[ss], %[sn];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(size_b),
+         [ds] "r"(dst_stride), [ss] "r"(src_stride), [sn] "r"(segnum));
+}
+
+template <int H>
+__mlu_func__ inline void gemma_norm_dual_rows(
+    bfloat16_t *outS,
+    bfloat16_t *outE,
+    const bfloat16_t *inS,
+    const bfloat16_t *in_e,
+    const float *n_nh,
+    const float *n_ne,
+    float *x_f32,
+    float *sq_f32,
+    float *red,
+    float *xe_f32,
+    float *ss,
+    int md) {
+  constexpr int H4 = 4 * H;
+  constexpr float kInv4H = 1.0f / (float)H4;
+  constexpr float kInvH = 1.0f / (float)H;
+  for (int r = 0; r < md; ++r) {
+    // 1-sync batched rsqrt for S + E (halves __sync_compute() drains on odd tail rows like M=96!)
+    __bang_bfloat162float(x_f32, inS + r * H4, H4);
+    __bang_mul(sq_f32, x_f32, x_f32, H4);
+    __bang_sumpool(red, sq_f32, 32, 1, H4 / 32, 1, H4 / 32, H4 / 32, 1);
+    __bang_sumpool(ss, red, 1, 1, 32, 1, 32, 32, 1);
+    fuse_fma_scalar_f32(ss, ss, kInv4H, 1e-6f, 16);
+
+    __bang_bfloat162float(xe_f32, in_e + r * H, H);
+    __bang_mul(sq_f32, xe_f32, xe_f32, H);
+    __bang_sumpool(red, sq_f32, 32, 1, H / 32, 1, H / 32, H / 32, 1);
+    __bang_sumpool(ss + 16, red, 1, 1, 32, 1, 32, 32, 1);
+    fuse_fma_scalar_f32(ss + 16, ss + 16, kInvH, 1e-6f, 16);
+
+    __bang_rsqrt(ss, ss, 32);
+    __sync_compute();
+    float rs = __load_nram(ss);
+    float re = __load_nram(ss + 16);
+    __bang_mul_scalar(x_f32, x_f32, rs, H4);
+    mult_nram_bf16_f32(outS + r * H4, x_f32, n_nh, H4);
+    __bang_mul_scalar(xe_f32, xe_f32, re, H);
+    mult_nram_bf16_f32(outE + r * H, xe_f32, n_ne, H);
+  }
+}
+
+// 2-row batched Gemma RMSNorm for S (4H) + E (H): ONE single __sync_compute() for 2xS + 2xE (4x fewer drains!)
+// Supports in-place outS == inS and outE == in_e!
+template <int H>
+__mlu_func__ inline void gemma_norm_dual_rows2(
+    bfloat16_t *outS,
+    bfloat16_t *outE,
+    const bfloat16_t *inS,
+    const bfloat16_t *in_e,
+    const float *n_nh,
+    const float *n_ne,
+    float *x_f32,
+    float *sq_f32,
+    float *xe_f32,
+    float *red,
+    float *red2,
+    float *ss) {
+  constexpr int H4 = 4 * H;
+  constexpr int H8 = 8 * H;
+  constexpr float kInv4H = 1.0f / (float)H4;
+  constexpr float kInvH = 1.0f / (float)H;
+
+  // Widen 2 rows of S (2*4H) and 2 rows of E (2*H)
+  __bang_bfloat162float(x_f32, inS, H8);
+  __bang_mul(sq_f32, x_f32, x_f32, H8);
+  __bang_sumpool(red, sq_f32, 32, 2, H4 / 32, 1, H4 / 32, H4 / 32, 1);
+  __bang_sumpool(ss, red, 1, 2, 32, 1, 32, 32, 1);
+  fuse_fma_scalar_f32(ss, ss, kInv4H, 1e-6f, 16);
+
+  __bang_bfloat162float(xe_f32, in_e, 2 * H);
+  __bang_mul(sq_f32, xe_f32, xe_f32, 2 * H);
+  __bang_sumpool(red, sq_f32, 32, 2, H / 32, 1, H / 32, H / 32, 1);
+  __bang_sumpool(ss + 16, red, 1, 2, 32, 1, 32, 32, 1);
+  fuse_fma_scalar_f32(ss + 16, ss + 16, kInvH, 1e-6f, 16);
+
+  __bang_rsqrt(ss, ss, 32);
+  __sync_compute();
+
+  float rs0 = __load_nram(ss + 0);
+  float rs1 = __load_nram(ss + 1);
+  float re0 = __load_nram(ss + 16);
+  float re1 = __load_nram(ss + 17);
+  __bang_mul_scalar(x_f32, x_f32, rs0, H4);
+  __bang_mul_scalar(x_f32 + H4, x_f32 + H4, rs1, H4);
+  mult_nram_bf16_f32(outS, x_f32, n_nh, H4);
+  mult_nram_bf16_f32(outS + H4, x_f32 + H4, n_nh, H4);
+  __bang_mul_scalar(xe_f32, xe_f32, re0, H);
+  __bang_mul_scalar(xe_f32 + H, xe_f32 + H, re1, H);
+  mult_nram_bf16_f32(outE, xe_f32, n_ne, H);
+  mult_nram_bf16_f32(outE + H, xe_f32 + H, n_ne, H);
+}
+
+// ============================================================================
+// KERNEL 1a: Pure-IPU 2-Row Batched In-Place Dual Pre-FC Gemma RMSNorm!
+//   - Uses gemma_norm_dual_rows2 (ONE single __sync_compute() for 2xS + 2xE!)
+//   - In-place Sd/Ed halves NRAM buffers -> full-duplex IO0 ld || IO1 st!
+// ============================================================================
+template <int H>
+__mlu_global__ void hc_bw_draft_prefc_norm_dual_pureipu2_kernel(
+    const bfloat16_t *__restrict__ S,
+    const bfloat16_t *__restrict__ E,
+    const float *__restrict__ nh_scale_f32,
+    const float *__restrict__ ne_scale_f32,
+    bfloat16_t *__restrict__ S_norm,
+    bfloat16_t *__restrict__ E_norm,
+    int M) {
+  if (__is_mpu()) return;
+  constexpr int H4 = 4 * H;
+  constexpr int TM = 2;
+  const int gcore = clusterId * 4 + coreId;
+  const int base = (M * gcore) >> 5;
+  const int end = (M * (gcore + 1)) >> 5;
+  const int count = end - base;
+  if (count <= 0) return;
+
+  constexpr int kNhBytes = H4 * 4;
+  constexpr int kNeBytes = H * 4;
+  constexpr int kSdBytes = TM * H4 * 2;
+  constexpr int kEdBytes = TM * H * 2;
+
+  constexpr int kOffNh = 0;
+  constexpr int kOffNe = kOffNh + kNhBytes;
+  constexpr int kOffSd0 = (kOffNe + kNeBytes + 63) & ~63;
+  constexpr int kOffSd1 = kOffSd0 + kSdBytes;
+  constexpr int kOffEd0 = (kOffSd1 + kSdBytes + 63) & ~63;
+  constexpr int kOffEd1 = kOffEd0 + kEdBytes;
+  constexpr int kOffXf32 = (kOffEd1 + kEdBytes + 63) & ~63;
+  constexpr int kOffSqf32 = kOffXf32 + TM * H4 * 4;
+  constexpr int kOffXef32 = kOffSqf32 + TM * H4 * 4;
+  constexpr int kOffRed = kOffXef32 + TM * H * 4;
+  constexpr int kOffRed2 = kOffRed + 2048;
+  constexpr int kOffSs = kOffRed2 + 1024;
+  static_assert(kOffSs + 256 <= 496 * 1024, "draft prefc pureipu2 NRAM overflow");
+
+  float *n_nh = reinterpret_cast<float *>(nram_buf + kOffNh);
+  float *n_ne = reinterpret_cast<float *>(nram_buf + kOffNe);
+  auto get_Sd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffSd1 : kOffSd0)); };
+  auto get_Ed = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffEd1 : kOffEd0)); };
+  float *x_f32 = reinterpret_cast<float *>(nram_buf + kOffXf32);
+  float *sq_f32 = reinterpret_cast<float *>(nram_buf + kOffSqf32);
+  float *xe_f32 = reinterpret_cast<float *>(nram_buf + kOffXef32);
+  float *red = reinterpret_cast<float *>(nram_buf + kOffRed);
+  float *red2 = reinterpret_cast<float *>(nram_buf + kOffRed2);
+  float *ss = reinterpret_cast<float *>(nram_buf + kOffSs);
+
+  ld_nram_1d_io1(n_nh, nh_scale_f32, kNhBytes);
+  ld_nram_1d_io1(n_ne, ne_scale_f32, kNeBytes);
+
+  const int steps = (count + TM - 1) / TM;
+  auto issue_load = [&](int slot, int step) {
+    const int m0 = base + step * TM;
+    const int md = (end - m0 < TM) ? (end - m0) : TM;
+    ld_nram_1d_io0_trans(get_Sd(slot), S + (int64_t)m0 * H4, md * H4 * 2);
+    ld_nram_1d_io0_trans(get_Ed(slot), E + (int64_t)m0 * H, md * H * 2);
+  };
+  auto issue_store = [&](int slot, int step) {
+    const int m0 = base + step * TM;
+    const int md = (end - m0 < TM) ? (end - m0) : TM;
+    st_nram_1d_io1_trans(S_norm + (int64_t)m0 * H4, get_Sd(slot), md * H4 * 2);
+    st_nram_1d_io1_trans(E_norm + (int64_t)m0 * H, get_Ed(slot), md * H * 2);
+  };
+
+  issue_load(0, 0);
+  sync_pio1_csimd();
+
+  for (int it = 0; it < steps; ++it) {
+    const int cur = it & 1;
+    const int nxt = cur ^ 1;
+    const int m0 = base + it * TM;
+    const int md = (end - m0 < TM) ? (end - m0) : TM;
+    sync_pio0_csimd();
+    if (it + 1 < steps) {
+      if (it >= 1) {
+        sync_pio1_csimd();
+        sync_psimd_cio0();
+      }
+      issue_load(nxt, it + 1);
+    }
+    if (md == 2) {
+      gemma_norm_dual_rows2<H>(get_Sd(cur), get_Ed(cur), get_Sd(cur), get_Ed(cur),
+                               n_nh, n_ne, x_f32, sq_f32, xe_f32, red, red2, ss);
+    } else {
+      gemma_norm_dual_rows<H>(get_Sd(cur), get_Ed(cur), get_Sd(cur), get_Ed(cur),
+                              n_nh, n_ne, x_f32, sq_f32, red, xe_f32, ss, md);
+    }
+    sync_psimd_cio1();
+    issue_store(cur, it);
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// KERNEL 1a_old: Pure-IPU Dual Pre-FC Gemma RMSNorm (for small/mid M < 192)
+// ============================================================================
+template <int H, int TM>
+__mlu_global__ void hc_bw_draft_prefc_norm_dual_kernel(
+    const bfloat16_t *__restrict__ S,
+    const bfloat16_t *__restrict__ E,
+    const float *__restrict__ nh_scale_f32,
+    const float *__restrict__ ne_scale_f32,
+    bfloat16_t *__restrict__ S_norm,
+    bfloat16_t *__restrict__ E_norm,
+    int M) {
+  if (__is_mpu()) return;
+  constexpr int H4 = 4 * H;
+  const int gcore = clusterId * 4 + coreId;
+  const int base = (M * gcore) >> 5;
+  const int end = (M * (gcore + 1)) >> 5;
+  const int count = end - base;
+  if (count <= 0) return;
+
+  constexpr int kNhBytes = H4 * 4;
+  constexpr int kNeBytes = H * 4;
+  constexpr int kSBufBytes = TM * H4 * 2;
+  constexpr int kEBufBytes = TM * H * 2;
+
+  constexpr int kOffNh = 0;
+  constexpr int kOffNe = kOffNh + kNhBytes;
+  constexpr int kOffInS0 = (kOffNe + kNeBytes + 63) & ~63;
+  constexpr int kOffInS1 = kOffInS0 + kSBufBytes;
+  constexpr int kOffOutS0 = kOffInS1 + kSBufBytes;
+  constexpr int kOffOutS1 = kOffOutS0 + kSBufBytes;
+  constexpr int kOffInE0 = kOffOutS1 + kSBufBytes;
+  constexpr int kOffInE1 = kOffInE0 + kEBufBytes;
+  constexpr int kOffOutE0 = kOffInE1 + kEBufBytes;
+  constexpr int kOffOutE1 = kOffOutE0 + kEBufBytes;
+  constexpr int kOffXf32 = (kOffOutE1 + kEBufBytes + 63) & ~63;
+  constexpr int kOffSqf32 = kOffXf32 + H4 * 4;
+  constexpr int kOffRed = kOffSqf32 + H4 * 4;
+  constexpr int kOffRed2 = kOffRed + 2048;
+  constexpr int kOffSs = kOffRed2 + H * 4;
+  static_assert(kOffSs + 256 <= 496 * 1024, "draft prefc norm dual NRAM overflow");
+
+  float *n_nh = reinterpret_cast<float *>(nram_buf + kOffNh);
+  float *n_ne = reinterpret_cast<float *>(nram_buf + kOffNe);
+  auto get_inS = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffInS1 : kOffInS0)); };
+  auto get_outS = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffOutS1 : kOffOutS0)); };
+  auto get_inE = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffInE1 : kOffInE0)); };
+  auto get_outE = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffOutE1 : kOffOutE0)); };
+  float *x_f32 = reinterpret_cast<float *>(nram_buf + kOffXf32);
+  float *sq_f32 = reinterpret_cast<float *>(nram_buf + kOffSqf32);
+  float *red = reinterpret_cast<float *>(nram_buf + kOffRed);
+  float *red2 = reinterpret_cast<float *>(nram_buf + kOffRed2);
+  float *ss = reinterpret_cast<float *>(nram_buf + kOffSs);
+
+  ld_nram_1d_io1(n_nh, nh_scale_f32, kNhBytes);
+  ld_nram_1d_io1(n_ne, ne_scale_f32, kNeBytes);
+
+  const int steps = (count + TM - 1) / TM;
+  auto issue_load = [&](int slot, int step) {
+    const int m0 = base + step * TM;
+    const int md = (end - m0 < TM) ? (end - m0) : TM;
+    ld_nram_1d_io0_trans(get_inS(slot), S + (int64_t)m0 * H4, md * H4 * 2);
+    ld_nram_1d_io0_trans(get_inE(slot), E + (int64_t)m0 * H, md * H * 2);
+  };
+  auto issue_store = [&](int slot, int step) {
+    const int m0 = base + step * TM;
+    const int md = (end - m0 < TM) ? (end - m0) : TM;
+    st_nram_1d_io1_trans(S_norm + (int64_t)m0 * H4, get_outS(slot), md * H4 * 2);
+    st_nram_1d_io1_trans(E_norm + (int64_t)m0 * H, get_outE(slot), md * H * 2);
+  };
+
+  issue_load(0, 0);
+  sync_pio1_csimd();
+
+  for (int it = 0; it < steps; ++it) {
+    const int cur = it & 1;
+    const int nxt = cur ^ 1;
+    const int m0 = base + it * TM;
+    const int md = (end - m0 < TM) ? (end - m0) : TM;
+    sync_pio0_csimd();
+    if (it + 1 < steps) {
+      if (it >= 1) sync_psimd_cio0();
+      issue_load(nxt, it + 1);
+    }
+    if (it >= 2) sync_pio1_csimd();
+    gemma_norm_dual_rows<H>(get_outS(cur), get_outE(cur), get_inS(cur), get_inE(cur),
+                            n_nh, n_ne, x_f32, sq_f32, red, red2, ss, md);
+    sync_psimd_cio1();
+    issue_store(cur, it);
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// KERNEL 1b: Hybrid MPU+IPU Full-Duplex Dual Pre-FC Gemma RMSNorm (Prefill M >= 192)
+//   - MPU streams BM_MPU tokens (16) full-duplex (IO0 load || IO1 store) via double-buffered SRAM
+//   - Each of the 4 IPUs simultaneously streams TM_IPU direct-HBM tokens (IO0 load || IO1 store)
+//   - Tail rows processed cleanly by the 32 IPUs
+// ============================================================================
+template <int H, int BM_MPU, int TM_IPU>
+__mlu_global__ void hc_bw_draft_prefc_norm_dual_hybrid_kernel(
+    const bfloat16_t *__restrict__ S,
+    const bfloat16_t *__restrict__ E,
+    const float *__restrict__ nh_scale_f32,
+    const float *__restrict__ ne_scale_f32,
+    bfloat16_t *__restrict__ S_norm,
+    bfloat16_t *__restrict__ E_norm,
+    int M) {
+  constexpr int H4 = 4 * H;
+  constexpr int kBlkRows = BM_MPU + 4 * TM_IPU;
+  constexpr int kTokPerIpu = BM_MPU / 4;
+  static_assert(BM_MPU % 4 == 0, "BM_MPU must be divisible by 4");
+
+  const int cl = clusterId;
+  const int total_blks = M / kBlkRows;
+  const int my_waves = (total_blks > cl) ? ((total_blks - 1 - cl) / 8 + 1) : 0;
+  const int m_done = total_blks * kBlkRows;
+
+  // SRAM Layout (2 x (S_in + E_in + S_out + E_out)):
+  //   Flash BM_MPU=16: 2 * (320K + 80K + 320K + 80K) = 1600 KiB <= 1984 KiB
+  //   Qwen4 BM_MPU=16: 2 * (256K + 64K + 256K + 64K) = 1280 KiB <= 1984 KiB
+  constexpr int kSramSBytes = BM_MPU * H4 * 2;
+  constexpr int kSramEBytes = BM_MPU * H * 2;
+  constexpr int kSramInStride = kSramSBytes + kSramEBytes;
+  constexpr int kSramInBase = 0;
+  constexpr int kSramOutBase = 2 * kSramInStride;
+  static_assert(kSramOutBase + 2 * kSramInStride <= 1984 * 1024, "Hybrid draft norm SRAM overflow");
+
+  auto get_sram_Sin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramInBase + s * kSramInStride); };
+  auto get_sram_Ein = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramInBase + s * kSramInStride + kSramSBytes); };
+  auto get_sram_Sout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramOutBase + s * kSramInStride); };
+  auto get_sram_Eout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramOutBase + s * kSramInStride + kSramSBytes); };
+
+  if (__is_mpu()) {
+    if (my_waves <= 0) return;
+    auto mpu_load = [&](int slot, int blk_id) {
+      const int m0 = blk_id * kBlkRows;
+      ld_sram_1d_io0_trans(get_sram_Sin(slot), S + (int64_t)m0 * H4, kSramSBytes);
+      ld_sram_1d_io0_trans(get_sram_Ein(slot), E + (int64_t)m0 * H, kSramEBytes);
+      barrier_arrive_local_pio0_5(20 + slot);
+    };
+    auto mpu_store = [&](int slot, int blk_id) {
+      const int m0 = blk_id * kBlkRows;
+      st_sram_1d_io1_trans(S_norm + (int64_t)m0 * H4, get_sram_Sout(slot), kSramSBytes);
+      st_sram_1d_io1_trans(E_norm + (int64_t)m0 * H, get_sram_Eout(slot), kSramEBytes);
+    };
+
+    mpu_load(0, cl);
+    if (my_waves > 1) {
+      mpu_load(1, cl + 8);
+    }
+    for (int w = 0; w < my_waves; ++w) {
+      const int cur = w & 1;
+      const int blk_id = cl + w * 8;
+      // Wait for IPUs to finish writing Sout[cur]/Eout[cur] (also finished reading Sin[cur]/Ein[cur]!)
+      barrier_sync_local_cio0_cio1_5(22 + cur);
+      // Full-duplex: store wave w on IO1 || load wave w+2 on IO0!
+      mpu_store(cur, blk_id);
+      if (w + 2 < my_waves) {
+        barrier_arrive_local_pio1_5(24 + cur);
+        mpu_load(cur, cl + (w + 2) * 8);
+      }
+    }
+    __sync_io();
+    return;
+  }
+
+  // ---- IPU path (2-row batched, in-place Sd/Ed/Sm/Em -> peak 383 KiB << 496 KiB!) ----
+  static_assert(TM_IPU == 2 && kTokPerIpu == 2, "2-row batched hybrid draft norm requires BM_MPU==8, TM_IPU==2");
+  const int cid = coreId;
+  const int gcore = cl * 4 + cid;
+
+  constexpr int kNhBytes = H4 * 4;
+  constexpr int kNeBytes = H * 4;
+  constexpr int kSdBytes = 2 * H4 * 2;
+  constexpr int kEdBytes = 2 * H * 2;
+
+  constexpr int kOffNh = 0;
+  constexpr int kOffNe = kOffNh + kNhBytes;
+  constexpr int kOffSd0 = (kOffNe + kNeBytes + 63) & ~63;
+  constexpr int kOffSd1 = kOffSd0 + kSdBytes;
+  constexpr int kOffEd0 = (kOffSd1 + kSdBytes + 63) & ~63;
+  constexpr int kOffEd1 = kOffEd0 + kEdBytes;
+  constexpr int kOffSm = (kOffEd1 + kEdBytes + 63) & ~63;
+  constexpr int kOffEm = (kOffSm + kSdBytes + 63) & ~63;
+  constexpr int kOffXf32 = (kOffEm + kEdBytes + 63) & ~63;
+  constexpr int kOffSqf32 = kOffXf32 + 2 * H4 * 4;
+  constexpr int kOffXef32 = kOffSqf32 + 2 * H4 * 4;
+  constexpr int kOffRed = kOffXef32 + 2 * H * 4;
+  constexpr int kOffRed2 = kOffRed + 2048;
+  constexpr int kOffSs = kOffRed2 + 1024;
+  static_assert(kOffSs + 256 <= 496 * 1024, "Hybrid draft norm2 IPU NRAM overflow");
+
+  float *n_nh = reinterpret_cast<float *>(nram_buf + kOffNh);
+  float *n_ne = reinterpret_cast<float *>(nram_buf + kOffNe);
+  auto get_Sd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffSd1 : kOffSd0)); };
+  auto get_Ed = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffEd1 : kOffEd0)); };
+  bfloat16_t *n_Sm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffSm);
+  bfloat16_t *n_Em = reinterpret_cast<bfloat16_t *>(nram_buf + kOffEm);
+  float *x_f32 = reinterpret_cast<float *>(nram_buf + kOffXf32);
+  float *sq_f32 = reinterpret_cast<float *>(nram_buf + kOffSqf32);
+  float *xe_f32 = reinterpret_cast<float *>(nram_buf + kOffXef32);
+  float *red = reinterpret_cast<float *>(nram_buf + kOffRed);
+  float *red2 = reinterpret_cast<float *>(nram_buf + kOffRed2);
+  float *ss = reinterpret_cast<float *>(nram_buf + kOffSs);
+
+  ld_nram_1d_io1(n_nh, nh_scale_f32, kNhBytes);
+  ld_nram_1d_io1(n_ne, ne_scale_f32, kNeBytes);
+
+  auto issue_ipu_load = [&](int slot, int m_ipu) {
+    ld_nram_1d_io0_trans(get_Sd(slot), S + (int64_t)m_ipu * H4, kSdBytes);
+    ld_nram_1d_io0_trans(get_Ed(slot), E + (int64_t)m_ipu * H, kEdBytes);
+  };
+  auto issue_ipu_store = [&](int slot, int m_ipu) {
+    st_nram_1d_io1_trans(S_norm + (int64_t)m_ipu * H4, get_Sd(slot), kSdBytes);
+    st_nram_1d_io1_trans(E_norm + (int64_t)m_ipu * H, get_Ed(slot), kEdBytes);
+  };
+
+  if (my_waves > 0) {
+    issue_ipu_load(0, cl * kBlkRows + BM_MPU + cid * TM_IPU);
+  }
+  sync_pio1_csimd();
+
+  for (int w = 0; w < my_waves; ++w) {
+    const int cur = w & 1;
+    const int nxt = cur ^ 1;
+    const int m_ipu = (cl + w * 8) * kBlkRows + BM_MPU + cid * TM_IPU;
+
+    // 0. Prefetch BOTH MPU-SRAM rows on MV IN PARALLEL with direct-HBM 2-row SIMD compute!
+    barrier_sync_local_cmv_5(20 + cur);
+    if (w >= 2) {
+      barrier_sync_local_cmv_5(24 + cur);
+    }
+    bfloat16_t *sSin = get_sram_Sin(cur) + cid * 2 * H4;
+    bfloat16_t *sEin = get_sram_Ein(cur) + cid * 2 * H;
+    bfloat16_t *sSout = get_sram_Sout(cur) + cid * 2 * H4;
+    bfloat16_t *sEout = get_sram_Eout(cur) + cid * 2 * H;
+    __memcpy_async(n_Sm, sSin, kSdBytes, SRAM2NRAM);
+    __memcpy_async(n_Em, sEin, kEdBytes, SRAM2NRAM);
+
+    // 1. Direct-HBM 2 rows batched (hoisted IO0 prefetch of nxt overlaps BOTH direct-HBM AND MPU compute!)
+    sync_pio0_csimd();
+    if (w + 1 < my_waves) {
+      if (w >= 1) {
+        sync_pio1_csimd();
+        sync_psimd_cio0();
+      }
+      issue_ipu_load(nxt, (cl + (w + 1) * 8) * kBlkRows + BM_MPU + cid * TM_IPU);
+    }
+    gemma_norm_dual_rows2<H>(get_Sd(cur), get_Ed(cur), get_Sd(cur), get_Ed(cur),
+                             n_nh, n_ne, x_f32, sq_f32, xe_f32, red, red2, ss);
+    sync_psimd_cio1();
+    issue_ipu_store(cur, m_ipu);
+
+    // 2. MPU-SRAM 2 rows batched (1-shot, ALREADY in NRAM -> zero MV wait!)
+    sync_pmv_csimd();
+    gemma_norm_dual_rows2<H>(n_Sm, n_Em, n_Sm, n_Em,
+                             n_nh, n_ne, x_f32, sq_f32, xe_f32, red, red2, ss);
+    sync_psimd_cmv();
+    __memcpy_async(sSout, n_Sm, kSdBytes, NRAM2SRAM);
+    __memcpy_async(sEout, n_Em, kEdBytes, NRAM2SRAM);
+    barrier_arrive_local_pmv_5(22 + cur);
+  }
+
+  // Tail rows [m_done .. M-1] handled cleanly across the 32 IPUs!
+  const int rem = M - m_done;
+  if (rem > 0) {
+    __sync_move();
+    __sync_io();
+    const int base = m_done + ((rem * gcore) >> 5);
+    const int end = m_done + ((rem * (gcore + 1)) >> 5);
+    for (int m = base; m < end; ++m) {
+      ld_nram_1d_io0_trans(get_Sd(0), S + (int64_t)m * H4, H4 * 2);
+      ld_nram_1d_io0_trans(get_Ed(0), E + (int64_t)m * H, H * 2);
+      sync_pio0_csimd();
+      gemma_norm_dual_rows<H>(get_Sd(0), get_Ed(0), get_Sd(0), get_Ed(0),
+                              n_nh, n_ne, x_f32, sq_f32, red, xe_f32, ss, 1);
+      sync_psimd_cio1();
+      st_nram_1d_io1_trans(S_norm + (int64_t)m * H4, get_Sd(0), H4 * 2);
+      st_nram_1d_io1_trans(E_norm + (int64_t)m * H, get_Ed(0), H * 2);
+      sync_pio1_csimd();
+    }
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// KERNEL 2: Pure BF16+FP32 Single-Kernel Mega-Fused draft_full Decode (1 <= M <= 32)
+//   Phase A: Local 4-core Gemma RMSNorm -> exact BF16 S_norm [4M, K_core] & E_norm [M, K_core]
+//            (ZERO global barrier, ZERO GDRAM roundtrip, ZERO ne fold!)
+//   Phase B: Split-K=4 BF16 wh & we GEMMs (NB blocks of 64 cols) -> local 4-core FP32 reduce
+//            -> exact BF16 S_fc into sram_X [M, 4, H_cl] & E_fc into sram_B [M, H_cl]
+//   Phase C: Drop-in draft_post Stage 1..5 reading sram_X & sram_B -> exact Y, U, J_new!
+// ============================================================================
+template <int H, int R, bool kEarlyDownBf16, bool kIsM1, bool kFastPhaseA>
+__mlu_global__ void hc_bw_draft_full_mega_decode_kernel(
+    const bfloat16_t *__restrict__ S,
+    const bfloat16_t *__restrict__ E,
+    const float *__restrict__ nh_scale_f32,
+    const float *__restrict__ ne_scale_f32,
+    const bfloat16_t *__restrict__ wh_packed,
+    const bfloat16_t *__restrict__ we_packed,
+    const float *__restrict__ norm_w_f32,
+    const bfloat16_t *__restrict__ W_down_packed,
+    const bfloat16_t *__restrict__ W_inj_core,
+    const bfloat16_t *__restrict__ W_up_packed,
+    bfloat16_t *__restrict__ Y,
+    bfloat16_t *__restrict__ U,
+    bfloat16_t *__restrict__ J_new,
+    float *__restrict__ ws_sumsq,
+    float *__restrict__ ws_down,
+    float *__restrict__ ws_j,
+    int M) {
+  constexpr int H_c = H / 32;
+  constexpr int H_cl = H / 8;
+  constexpr int K_c = 4 * H_c;
+  constexpr int K_core = H / 4;     // 640 (Flash) / 512 (Qwen4)
+  constexpr int NB = H_cl / 64;     // 5 (Flash) / 4 (Qwen4)
+  constexpr int R_sub = R / 4;
+  constexpr int WH_BLOCK_CHUNK = 4 * K_core * (int)sizeof(bfloat16_t);  // 5120 B / 4096 B per LT
+  constexpr int WH_BLOCK_ELEMS = 16 * 4 * K_core;
+  constexpr int WDOWN_CHUNK = (R / 16) * K_c * (int)sizeof(bfloat16_t);
+  constexpr int WINJ_BYTES = 4 * K_c * (int)sizeof(bfloat16_t);
+  constexpr int WUP_CHUNK = (K_c / 16) * R * (int)sizeof(bfloat16_t);
+  constexpr float kInv4H = 1.0f / (float)(4 * H);
+  constexpr float kInvH = 1.0f / (float)H;
+
+  const int cl = clusterId;
+  const int m_deal = kIsM1 ? 1 : M;
+  const int ms = kIsM1 ? 16 : ((m_deal + 15) & ~15);
+  const int rows4 = 4 * m_deal;
+  const int rows4_pad = (rows4 + 15) & ~15;
+  const int sumsq_rows = 4 * ms;
+
+  // SRAM Layout (M <= 32, double-buffered sram_S/E_part eliminates NB-1 local barriers! total <= 544 KiB << 1984 KiB):
+  float *sram_norm_w = reinterpret_cast<float *>(sram_buf + 0);             // 8K
+  bfloat16_t *sram_X = reinterpret_cast<bfloat16_t *>(sram_buf + 8192);     // 80K (S_fc [M, 4, H_cl])
+  bfloat16_t *sram_B = reinterpret_cast<bfloat16_t *>(sram_buf + 90112);    // 20K (E_fc [M, H_cl])
+  bfloat16_t *sram_Y = reinterpret_cast<bfloat16_t *>(sram_buf + 110592);   // 80K
+  auto get_sram_S_part = [&](int s) {
+    return reinterpret_cast<float *>(sram_buf + 192512 + s * 163840);       // 128K per slot
+  };
+  auto get_sram_E_part = [&](int s) {
+    return reinterpret_cast<float *>(sram_buf + 192512 + s * 163840 + 131072); // 32K per slot
+  };
+  float *sram_P = reinterpret_cast<float *>(sram_buf + 192512);             // 160K (aliases dead S/E_part!)
+  bfloat16_t *sram_A = reinterpret_cast<bfloat16_t *>(sram_buf + 520192);   // 20K
+  float *sram_sumsq_local = reinterpret_cast<float *>(sram_buf + 540672);   // 8K
+  float *sram_J = reinterpret_cast<float *>(sram_buf + 548864);             // 8K
+
+  if (__is_mpu()) {
+    mpu_ld_sram_1d_io1(sram_norm_w, norm_w_f32 + (cl * 4) * K_c, 4 * K_c * (int)sizeof(float));
+    barrier_arrive_local_pio1_5(20);
+    barrier_sync_local_cio0_cio1_5(25);
+    const int r0 = rows4 >> 1;
+    const int r1 = rows4 - r0;
+    mpu_st_sram_2d_io0<false>(Y + cl * H_cl, sram_Y, H_cl * 2, H * 2, H_cl * 2, r0 - 1);
+    mpu_st_sram_2d_io1<false>(Y + (int64_t)r0 * H + cl * H_cl, sram_Y + r0 * H_cl,
+                              H_cl * 2, H * 2, H_cl * 2, r1 - 1);
+    __sync_io();
+    return;
+  }
+
+  const int cid = coreId;
+  const int gcore = cl * 4 + cid;
+
+  // ==========================================================================
+  // PHASE A + PHASE B NRAM Layout (peak ~288 KiB << 496 KiB)
+  // ==========================================================================
+  constexpr int kSqChunkM = (H == 2560) ? 8 : 12;
+  bfloat16_t *nram_S_norm = reinterpret_cast<bfloat16_t *>(nram_buf + 0);
+  bfloat16_t *nram_E_norm = reinterpret_cast<bfloat16_t *>(
+      nram_buf + (kFastPhaseA ? ((H == 2560) ? 102400 : 98304) : 163840));
+  // Phase A temp
+  float *nram_nh = reinterpret_cast<float *>(
+      nram_buf + (kFastPhaseA ? ((H == 2560) ? 128000 : 122880) : 204800));
+  float *nram_ne = reinterpret_cast<float *>(
+      nram_buf + (kFastPhaseA ? ((H == 2560) ? 138240 : 131072) : 217088));
+  float *nram_x_f32 = reinterpret_cast<float *>(nram_buf + 221184);            // 160K [216K..376K) for 16-row S
+  float *nram_sq_f32 = reinterpret_cast<float *>(nram_buf + 385024);           // 80K  [376K..456K) for 8-row sq
+  float *nram_red_S = reinterpret_cast<float *>(nram_buf + (kFastPhaseA ? ((H == 2560) ? 481280 : 479232) : 466944));
+  float *nram_red_E = reinterpret_cast<float *>(nram_buf + (kFastPhaseA ? ((H == 2560) ? 486400 : 485376) : 475136));
+  float *nram_local_ss = reinterpret_cast<float *>(nram_buf + (kFastPhaseA ? 491520 : 483328));
+  float *nram_ss_4 = reinterpret_cast<float *>(nram_buf + (kFastPhaseA ? 492032 : 484352));
+  float *nram_rstd_SE = reinterpret_cast<float *>(nram_buf + (kFastPhaseA ? 493056 : 485888));
+  // Phase A fast (zero-re-widen) FP32 buffers
+  float *nram_S_f32_all = reinterpret_cast<float *>(nram_buf + ((H == 2560) ? 143360 : 135168));
+  float *nram_E_f32_all = reinterpret_cast<float *>(nram_buf + ((H == 2560) ? 348160 : 331776));
+  float *nram_sq_all = reinterpret_cast<float *>(nram_buf + ((H == 2560) ? 399360 : 380928));
+  // Phase B temp [204K .. 292K) (aliases dead Phase A temps!)
+  float *nram_S_fc_part = reinterpret_cast<float *>(nram_buf + 204800);         // <=32K [4M, 64]
+  float *nram_E_fc_part = reinterpret_cast<float *>(nram_buf + 237568);         // <=8K  [M, 64]
+  float *nram_red_fc_S = reinterpret_cast<float *>(nram_buf + 245760);          // <=32K 4*[4M, 16]
+  float *nram_red_fc_E = reinterpret_cast<float *>(nram_buf + 278528);          // <=8K  4*[M, 16]
+  bfloat16_t *nram_S_bf16 = reinterpret_cast<bfloat16_t *>(nram_buf + 286720);  // <=4K  [4M, 16]
+  bfloat16_t *nram_E_bf16 = reinterpret_cast<bfloat16_t *>(nram_buf + 290816);  // <=1K  [M, 16]
+
+  // WRAM double-buffered block slots for Phase B (4 * 5K = 20K <= 32K/LT)
+  auto get_wram_wh = [&](int s) -> bfloat16_t * {
+    return reinterpret_cast<bfloat16_t *>(wram_buf + (s ? (2 * WH_BLOCK_CHUNK) : 0));
+  };
+  auto get_wram_we = [&](int s) -> bfloat16_t * {
+    return reinterpret_cast<bfloat16_t *>(wram_buf + (s ? (3 * WH_BLOCK_CHUNK) : WH_BLOCK_CHUNK));
+  };
+  const bfloat16_t *wh_core = wh_packed + (int64_t)gcore * NB * WH_BLOCK_ELEMS;
+  const bfloat16_t *we_core = we_packed + (int64_t)gcore * NB * WH_BLOCK_ELEMS;
+
+  // Phase A: Load S, E (IO0) and nh, ne (IO1)
+  ld_nram_2d_io0(nram_S_norm, S + cid * K_core, K_core * 2, K_core * 2, H * 2, rows4 - 1);
+  ld_nram_2d_io0(nram_E_norm, E + cid * K_core, K_core * 2, K_core * 2, H * 2, m_deal - 1);
+  ld_nram_2d_io1(nram_nh, nh_scale_f32 + cid * K_core, K_core * 4, K_core * 4, H * 4, 3);
+  ld_nram_1d_io1(nram_ne, ne_scale_f32 + cid * K_core, K_core * 4);
+  sync_pio0_csimd();
+  // Immediately prefetch Phase B block 0 wh on IO0 while Phase A computes!
+  ld_wram_lt16_io0(get_wram_wh(0), wh_core, WH_BLOCK_CHUNK);
+
+  if constexpr (kIsM1) {
+    float *e1_f32 = nram_x_f32 + 4 * K_core;
+    __bang_bfloat162float(nram_x_f32, nram_S_norm, 4 * K_core);
+    __bang_mul(nram_sq_f32, nram_x_f32, nram_x_f32, 4 * K_core);
+    __bang_sumpool(nram_red_S, nram_sq_f32, 64, 1, (4 * K_core) / 64,
+                   1, (4 * K_core) / 64, (4 * K_core) / 64, 1);
+    __bang_bfloat162float(e1_f32, nram_E_norm, K_core);
+    __bang_mul(nram_sq_f32, e1_f32, e1_f32, K_core);
+    __bang_sumpool(nram_red_E, nram_sq_f32, 64, 1, K_core / 64,
+                   1, K_core / 64, K_core / 64, 1);
+  } else if constexpr (kFastPhaseA) {
+    __bang_bfloat162float(nram_S_f32_all, nram_S_norm, rows4 * K_core);
+    for (int m0 = 0; m0 < m_deal; m0 += kSqChunkM) {
+      const int mc = (m_deal - m0 < kSqChunkM) ? (m_deal - m0) : kSqChunkM;
+      float *sp = nram_S_f32_all + m0 * 4 * K_core;
+      __bang_mul(nram_sq_all, sp, sp, mc * 4 * K_core);
+      __bang_sumpool(nram_red_S + m0 * 64, nram_sq_all, 64, mc, (4 * K_core) / 64,
+                     1, (4 * K_core) / 64, (4 * K_core) / 64, 1);
+    }
+    __bang_bfloat162float(nram_E_f32_all, nram_E_norm, m_deal * K_core);
+    __bang_mul(nram_sq_all, nram_E_f32_all, nram_E_f32_all, m_deal * K_core);
+    __bang_sumpool(nram_red_E, nram_sq_all, 64, m_deal, K_core / 64,
+                   1, K_core / 64, K_core / 64, 1);
+  } else {
+    // 2x16-row Phase A: keeps 2nd half (16..m_deal) of S AND all E (0..m_deal) LIVE in FP32!
+    // E_f32 fits in nram_sq_f32 [376K..456K) (32*640*4 = 80K) after S sumpool finishes!
+    for (int m0 = 0; m0 < m_deal; m0 += 16) {
+      const int mc = (m_deal - m0 < 16) ? (m_deal - m0) : 16;
+      __bang_bfloat162float(nram_x_f32, nram_S_norm + m0 * 4 * K_core, mc * 4 * K_core);
+      for (int j = 0; j < mc; j += 8) {
+        const int jc = (mc - j < 8) ? (mc - j) : 8;
+        float *sp = nram_x_f32 + j * 4 * K_core;
+        __bang_mul(nram_sq_f32, sp, sp, jc * 4 * K_core);
+        __bang_sumpool(nram_red_S + (m0 + j) * 64, nram_sq_f32, 64, jc, (4 * K_core) / 64,
+                       1, (4 * K_core) / 64, (4 * K_core) / 64, 1);
+      }
+    }
+    // Now nram_x_f32 holds S[16..m_deal] LIVE! Process E using nram_sq_f32 in 16-row chunks:
+    for (int m0 = 0; m0 < m_deal; m0 += 16) {
+      const int mc = (m_deal - m0 < 16) ? (m_deal - m0) : 16;
+      float *ep = nram_sq_f32;
+      float *esq = nram_sq_f32 + 16 * K_core;
+      __bang_bfloat162float(ep, nram_E_norm + m0 * K_core, mc * K_core);
+      __bang_mul(esq, ep, ep, mc * K_core);
+      __bang_sumpool(nram_red_E + m0 * 64, esq, 64, mc, K_core / 64,
+                     1, K_core / 64, K_core / 64, 1);
+    }
+  }
+  __bang_sumpool(nram_local_ss, nram_red_S, 1, m_deal, 64, 1, 64, 64, 1);
+  __bang_sumpool(nram_local_ss + ms, nram_red_E, 1, m_deal, 64, 1, 64, 64, 1);
+
+  sync_psimd_cmv();
+  __memcpy_async(sram_sumsq_local + cid * 2 * ms, nram_local_ss,
+                 2 * ms * sizeof(float), NRAM2SRAM);
+  barrier_local_pmv_cmv_4(30);
+  __memcpy_async(nram_ss_4, sram_sumsq_local, 4 * 2 * ms * sizeof(float), SRAM2NRAM);
+  sync_pmv_csimd();
+
+  reduce4_inplace_f32(nram_ss_4, 2 * ms);
+  fuse_fma_scalar_f32(nram_rstd_SE, nram_ss_4, kInv4H, 1e-6f, ms);
+  fuse_fma_scalar_f32(nram_rstd_SE + ms, nram_ss_4 + ms, kInvH, 1e-6f, ms);
+  __bang_rsqrt(nram_rstd_SE, nram_rstd_SE, 2 * ms);
+  sync_pio1_csimd();
+  // Now nh & ne are in NRAM -> immediately prefetch Phase B block 0 we on IO1!
+  ld_wram_lt16_io1(get_wram_we(0), we_core, WH_BLOCK_CHUNK);
+  __sync_compute();
+
+  if constexpr (kIsM1) {
+    float *e1_f32 = nram_x_f32 + 4 * K_core;
+    float rs = __load_nram(nram_rstd_SE);
+    __bang_mul_scalar(nram_x_f32, nram_x_f32, rs, 4 * K_core);
+    mult_nram_bf16_f32(nram_S_norm, nram_x_f32, nram_nh, 4 * K_core);
+    float re = __load_nram(nram_rstd_SE + ms);
+    __bang_mul_scalar(e1_f32, e1_f32, re, K_core);
+    mult_nram_bf16_f32(nram_E_norm, e1_f32, nram_ne, K_core);
+  } else if constexpr (kFastPhaseA) {
+    for (int m = 0; m < m_deal; ++m) {
+      float rs = __load_nram(nram_rstd_SE + m);
+      __bang_mul_scalar(nram_S_f32_all + m * 4 * K_core, nram_S_f32_all + m * 4 * K_core, rs, 4 * K_core);
+    }
+    mult_cycle_nram_bf16_f32(nram_S_norm, nram_S_f32_all, nram_nh, rows4 * K_core, 4 * K_core);
+    for (int m = 0; m < m_deal; ++m) {
+      float re = __load_nram(nram_rstd_SE + ms + m);
+      __bang_mul_scalar(nram_E_f32_all + m * K_core, nram_E_f32_all + m * K_core, re, K_core);
+    }
+    mult_cycle_nram_bf16_f32(nram_E_norm, nram_E_f32_all, nram_ne, m_deal * K_core, K_core);
+  } else {
+    // Pass 2: 2nd half of S (16..m_deal) is ALREADY LIVE in nram_x_f32, and 2nd half of E is LIVE in nram_sq_f32!
+    const int mc1 = m_deal - 16;
+    if (mc1 > 0) {
+      for (int i = 0; i < mc1; ++i) {
+        float rs = __load_nram(nram_rstd_SE + 16 + i);
+        __bang_mul_scalar(nram_x_f32 + i * 4 * K_core, nram_x_f32 + i * 4 * K_core, rs, 4 * K_core);
+      }
+      mult_cycle_nram_bf16_f32(nram_S_norm + 16 * 4 * K_core, nram_x_f32, nram_nh, mc1 * 4 * K_core, 4 * K_core);
+      for (int i = 0; i < mc1; ++i) {
+        float re = __load_nram(nram_rstd_SE + ms + 16 + i);
+        __bang_mul_scalar(nram_sq_f32 + i * K_core, nram_sq_f32 + i * K_core, re, K_core);
+      }
+      mult_cycle_nram_bf16_f32(nram_E_norm + 16 * K_core, nram_sq_f32, nram_ne, mc1 * K_core, K_core);
+    }
+    // 1st half (0..16): 16-row single call!
+    __bang_bfloat162float(nram_x_f32, nram_S_norm, 16 * 4 * K_core);
+    for (int i = 0; i < 16; ++i) {
+      float rs = __load_nram(nram_rstd_SE + i);
+      __bang_mul_scalar(nram_x_f32 + i * 4 * K_core, nram_x_f32 + i * 4 * K_core, rs, 4 * K_core);
+    }
+    mult_cycle_nram_bf16_f32(nram_S_norm, nram_x_f32, nram_nh, 16 * 4 * K_core, 4 * K_core);
+    __bang_bfloat162float(nram_sq_f32, nram_E_norm, 16 * K_core);
+    for (int i = 0; i < 16; ++i) {
+      float re = __load_nram(nram_rstd_SE + ms + i);
+      __bang_mul_scalar(nram_sq_f32 + i * K_core, nram_sq_f32 + i * K_core, re, K_core);
+    }
+    mult_cycle_nram_bf16_f32(nram_E_norm, nram_sq_f32, nram_ne, 16 * K_core, K_core);
+  }
+
+  // ==========================================================================
+  // PHASE B: Split-K=4 wh & we GEMMs -> exact BF16 S_fc (sram_X) & E_fc (sram_B)
+  // ==========================================================================
+  bfloat16_t *wram_wdown = reinterpret_cast<bfloat16_t *>(wram_buf);
+  bfloat16_t *wram_winj = reinterpret_cast<bfloat16_t *>(wram_buf + WDOWN_CHUNK);
+  bfloat16_t *wram_wup = reinterpret_cast<bfloat16_t *>(wram_buf + kWramUpOffset);
+  const bfloat16_t *w_down_core = W_down_packed + (int64_t)gcore * 16 * (WDOWN_CHUNK / 2);
+  const bfloat16_t *w_up_core = W_up_packed + (int64_t)gcore * 16 * (WUP_CHUNK / 2);
+
+  const int s_part_elems = rows4 * 64;
+  const int e_part_elems = m_deal * 64;
+  const int s_col_elems = rows4 * 16;
+  const int e_col_elems = m_deal * 16;
+
+  for (int b = 0; b < NB; ++b) {
+    const int cur = b & 1;
+    const int nxt = cur ^ 1;
+    float *sSp = get_sram_S_part(cur);
+    float *sEp = get_sram_E_part(cur);
+    sync_pio0_csimd();
+    if (b + 1 < NB) {
+      if (b >= 1) sync_psimd_cio0();
+      ld_wram_lt16_io0(get_wram_wh(nxt), wh_core + (int64_t)(b + 1) * WH_BLOCK_ELEMS, WH_BLOCK_CHUNK);
+    }
+    conv_nram_bf16_f32_auto2d(nram_S_fc_part, nram_S_norm, get_wram_wh(cur), K_core, rows4, 64);
+    sync_psimd_cmv();
+    __memcpy_async(sSp + cid * s_part_elems, nram_S_fc_part,
+                   s_part_elems * sizeof(float), NRAM2SRAM);
+    sync_pio1_csimd();
+    if (b + 1 < NB) {
+      if (b >= 1) sync_psimd_cio1();
+      ld_wram_lt16_io1(get_wram_we(nxt), we_core + (int64_t)(b + 1) * WH_BLOCK_ELEMS, WH_BLOCK_CHUNK);
+    }
+    conv_nram_bf16_f32_auto2d(nram_E_fc_part, nram_E_norm, get_wram_we(cur), K_core, m_deal, 64);
+    if (b == NB - 1) {
+      sync_psimd_cio0();
+      const bfloat16_t *w_inj_core = W_inj_core + (int64_t)gcore * (4 * K_c);
+      if constexpr (kIsM1) {
+        ld_wram_ltN_io0<11>(wram_wdown, w_down_core, WDOWN_CHUNK);
+        ld_wram_lt0_io0(wram_winj, w_inj_core, WINJ_BYTES);
+      } else {
+        sync_psimd_cio1();
+        ld_wram_ltN_io0<9>(wram_wdown, w_down_core, WDOWN_CHUNK);
+        ld_wram_lt0_io0(wram_winj, w_inj_core, WINJ_BYTES);
+        ld_wram_ltN_io1<5>(wram_wdown + 10 * (kWramLtStride / 2), w_down_core + 10 * (WDOWN_CHUNK / 2), WDOWN_CHUNK);
+      }
+    }
+    sync_psimd_cmv();
+    __memcpy_async(sEp + cid * e_part_elems, nram_E_fc_part,
+                   e_part_elems * sizeof(float), NRAM2SRAM);
+    barrier_local_pmv_cmv_4(32 + cur);
+
+    for (int k = 0; k < 4; ++k) {
+      __memcpy_async(nram_red_fc_S + k * s_col_elems,
+                     sSp + k * s_part_elems + cid * 16,
+                     16 * sizeof(float), SRAM2NRAM,
+                     16 * sizeof(float), 64 * sizeof(float), rows4 - 1);
+      __memcpy_async(nram_red_fc_E + k * e_col_elems,
+                     sEp + k * e_part_elems + cid * 16,
+                     16 * sizeof(float), SRAM2NRAM,
+                     16 * sizeof(float), 64 * sizeof(float), m_deal - 1);
+    }
+    sync_pmv_csimd();
+    addadd_nram_f32(nram_red_fc_S, nram_red_fc_S, nram_red_fc_S + s_col_elems,
+                    nram_red_fc_S + 2 * s_col_elems, s_col_elems);
+    bang::experimental::fusor<float>(nram_S_bf16, nram_red_fc_S, s_col_elems)
+        .mul(1.0f).add(nram_red_fc_S + 3 * s_col_elems).cvt_rn<bfloat16_t>();
+    addadd_nram_f32(nram_red_fc_E, nram_red_fc_E, nram_red_fc_E + e_col_elems,
+                    nram_red_fc_E + 2 * e_col_elems, e_col_elems);
+    bang::experimental::fusor<float>(nram_E_bf16, nram_red_fc_E, e_col_elems)
+        .mul(1.0f).add(nram_red_fc_E + 3 * e_col_elems).cvt_rn<bfloat16_t>();
+    sync_psimd_cmv();
+    __memcpy_async(sram_X + b * 64 + cid * 16, nram_S_bf16,
+                   16 * sizeof(bfloat16_t), NRAM2SRAM,
+                   H_cl * sizeof(bfloat16_t), 16 * sizeof(bfloat16_t), rows4 - 1);
+    __memcpy_async(sram_B + b * 64 + cid * 16, nram_E_bf16,
+                   16 * sizeof(bfloat16_t), NRAM2SRAM,
+                   H_cl * sizeof(bfloat16_t), 16 * sizeof(bfloat16_t), m_deal - 1);
+  }
+  barrier_local_pmv_cmv_4(36);
+
+  // ==========================================================================
+  // PHASE C: Exact draft_post Stage 1..5 reading sram_X & sram_B directly!
+  //   (All 496 KiB NRAM is free; W_down 12 LTs + W_inj already in-flight on IO0!)
+  // ==========================================================================
+  const int h_elems = ms * H_c;
+  const int n_elems_pad = 4 * h_elems;
+  const int n_elems = m_deal * K_c;
+  const int flat_total = m_deal * R;
+  const int f_own = m_deal * R_sub;
+
+  bfloat16_t *nram_N_bf16 = reinterpret_cast<bfloat16_t *>(nram_buf + 0);       // 20K
+  float *nram_norm_w = reinterpret_cast<float *>(nram_buf + 40960);             // 1280B
+  int8_t *scratch = nram_buf + 45056;
+
+  float *nram_V_f32 = reinterpret_cast<float *>(scratch + 0);                   // 40K
+  float *nram_tmp_f32 = reinterpret_cast<float *>(scratch + 81920);             // 40K
+  float *nram_unit_row_f32 = reinterpret_cast<float *>(scratch + 163840);       // 40K
+  bfloat16_t *nram_YT_bf16 = reinterpret_cast<bfloat16_t *>(scratch + 245760);  // 20K
+  float *nram_BT_f32 = reinterpret_cast<float *>(scratch + 286720);             // 10K
+  float *nram_local_sumsq = reinterpret_cast<float *>(scratch + 311296);        // 2K
+  float *nram_sumsq_8 = reinterpret_cast<float *>(scratch + 315392);            // 16K
+  float *nram_rstd = reinterpret_cast<float *>(scratch + 331776);               // 2K
+
+  float *nram_P_f32 = reinterpret_cast<float *>(scratch + 0);                   // 40K
+  float *nram_J_pad64 = reinterpret_cast<float *>(scratch + 81920);             // 8K
+  float *nram_red_8 = reinterpret_cast<float *>(scratch + 98304);               // 80K
+  float *nram_sig_f32 = reinterpret_cast<float *>(scratch + 262144);            // 10K
+  bfloat16_t *nram_A_sub_bf16 = reinterpret_cast<bfloat16_t *>(scratch + 286720); // 5K
+  float *nram_j_8 = reinterpret_cast<float *>(scratch + 299008);                // 8K
+  bfloat16_t *nram_jout_bf16 = reinterpret_cast<bfloat16_t *>(scratch + 307200);// 1K
+
+  bfloat16_t *nram_A_bf16 = reinterpret_cast<bfloat16_t *>(scratch + 0);        // 20K
+  float *nram_up_f32 = reinterpret_cast<float *>(scratch + 40960);              // 40K
+  float *nram_N_f32 = reinterpret_cast<float *>(scratch + 122880);              // 40K
+  float *nram_U_f32 = reinterpret_cast<float *>(scratch + 204800);              // 10K
+  bfloat16_t *nram_U_bf16 = reinterpret_cast<bfloat16_t *>(scratch + 229376);   // 5K
+
+  barrier_sync_local_cmv_5(20);
+  __memcpy_async(nram_norm_w, sram_norm_w + cid * K_c, K_c * sizeof(float), SRAM2NRAM);
+  if constexpr (kIsM1) {
+    // Dedicated M == 1 Phase C Stage 1+2: ZERO ms=16 padding, ZERO transpose, direct 32-core sumsq!
+    bfloat16_t *m1_X = reinterpret_cast<bfloat16_t *>(scratch + 0);       // 640 B
+    bfloat16_t *m1_B = reinterpret_cast<bfloat16_t *>(scratch + 2048);    // 160 B
+    bfloat16_t *m1_Y = reinterpret_cast<bfloat16_t *>(scratch + 4096);    // 640 B
+    float *m1_Yf32 = reinterpret_cast<float *>(scratch + 8192);           // 1280 B
+    float *m1_tmp = reinterpret_cast<float *>(scratch + 12288);           // 1280 B
+    float *m1_Bf32 = reinterpret_cast<float *>(scratch + 16384);          // 320 B
+    float *m1_lss = reinterpret_cast<float *>(scratch + 20480);           // 64 B
+    float *m1_ss32 = reinterpret_cast<float *>(scratch + 24576);          // 2 KiB
+    float *m1_rstd = reinterpret_cast<float *>(scratch + 28672);          // 64 B
+
+    __memcpy_async(m1_B, sram_B + cid * H_c, H_c * sizeof(bfloat16_t), SRAM2NRAM);
+    __memcpy_async(m1_X, sram_X + cid * H_c, H_c * sizeof(bfloat16_t), SRAM2NRAM,
+                   H_c * sizeof(bfloat16_t), H_cl * sizeof(bfloat16_t), 3);
+    sync_pmv_csimd();
+    __bang_bfloat162float(m1_Bf32, m1_B, H_c);
+    __bang_bfloat162float(m1_Yf32, m1_X, K_c);
+    for (int s = 0; s < 4; ++s) {
+      bang::experimental::fusor<float>(m1_Y + s * H_c, m1_Bf32, H_c)
+          .mul(1.0f).add(m1_Yf32 + s * H_c).cvt_rn<bfloat16_t>();
+    }
+    sync_psimd_cmv();
+    __memcpy_async(sram_Y + cid * H_c, m1_Y, H_c * sizeof(bfloat16_t), NRAM2SRAM,
+                   H_cl * sizeof(bfloat16_t), H_c * sizeof(bfloat16_t), 3);
+    barrier_arrive_local_pmv_5(25);
+    __bang_bfloat162float(m1_Yf32, m1_Y, K_c);
+    __bang_mul(m1_tmp, m1_Yf32, m1_Yf32, K_c);
+    __bang_sumpool(m1_lss, m1_tmp, 1, 4, H_c, 1, H_c, H_c, 1);
+
+    sync_psimd_cio1();
+    st_nram_1d_io1(ws_sumsq + gcore * 16, m1_lss, 4 * (int)sizeof(float));
+    barrier_global_io1_only(11);
+    ld_nram_1d_io1(m1_ss32, ws_sumsq, 32 * 16 * (int)sizeof(float));
+    sync_pio1_csimd();
+    ld_wram_ltN_io1<3>(wram_wdown + 12 * (kWramLtStride / 2), w_down_core + 12 * (WDOWN_CHUNK / 2), WDOWN_CHUNK);
+    addadd_nram_f32(m1_ss32, m1_ss32, m1_ss32 + 128, m1_ss32 + 256, 128);
+    __bang_add(m1_ss32, m1_ss32, m1_ss32 + 384, 128);
+    reduce8_inplace_f32(m1_ss32, 16);
+    fuse_fma_scalar_f32(m1_rstd, m1_ss32, kInvH, 1e-6f, 16);
+    __bang_rsqrt(m1_rstd, m1_rstd, 16);
+    __sync_compute();
+    for (int s = 0; s < 4; ++s) {
+      float inv_rms = __load_nram(m1_rstd + s);
+      __bang_mul_scalar(m1_Yf32 + s * H_c, m1_Yf32 + s * H_c, inv_rms, H_c);
+    }
+    float *unit_ptr = m1_Yf32;
+    if constexpr (H == 2560) {
+      const int off64 = (cid & 1) ? 16 : 0;
+      const int off16 = (cid & 1) ? 0 : 64;
+      sync_psimd_cmv();
+      __memcpy_async(m1_tmp, m1_Yf32 + off64,
+                     64 * sizeof(float), NRAM2NRAM, 64 * sizeof(float), 80 * sizeof(float), 3);
+      __memcpy_async(m1_tmp + 256, m1_Yf32 + off16,
+                     16 * sizeof(float), NRAM2NRAM, 16 * sizeof(float), 80 * sizeof(float), 3);
+      sync_pmv_csimd();
+      unit_ptr = m1_tmp;
+    }
+    bang::experimental::fusor<float>(nram_N_bf16, unit_ptr, K_c)
+        .mul(nram_norm_w).add(unit_ptr).cvt_rn<bfloat16_t>();
+  } else {
+    trans_sramB_to_BT_f32_async<H_c, 0>(nram_BT_f32, sram_B + cid * H_c, m_deal, ms, cid & 1);
+    trans_sramX_2streams_f32_async<H_c, 0>(nram_V_f32, sram_X + cid * H_c, m_deal, ms, cid & 1);
+    sync_pmv_csimd();
+    trans_sramX_2streams_f32_async<H_c, 0>(nram_V_f32 + 2 * h_elems,
+                                           sram_X + 2 * H_cl + cid * H_c, m_deal, ms, cid & 1);
+    bang::experimental::fusor<float>(nram_YT_bf16 + 0 * h_elems, nram_BT_f32, h_elems)
+        .mul(1.0f).add(nram_V_f32 + 0 * h_elems).cvt_rn<bfloat16_t>();
+    bang::experimental::fusor<float>(nram_YT_bf16 + 1 * h_elems, nram_BT_f32, h_elems)
+        .mul(1.0f).add(nram_V_f32 + 1 * h_elems).cvt_rn<bfloat16_t>();
+    sync_psimd_cmv();
+    trans_YT_bf16_to_sramY_bf16_async<H_c, 2>(sram_Y + cid * H_c, nram_YT_bf16, m_deal, ms);
+    __bang_bfloat162float(nram_V_f32, nram_YT_bf16, 2 * h_elems);
+    __bang_mul(nram_tmp_f32, nram_V_f32, nram_V_f32, 2 * h_elems);
+    __bang_sumpool(nram_local_sumsq + 0 * ms, nram_tmp_f32, ms, 2, H_c, 1, H_c, H_c, 1);
+    sync_pmv_csimd();
+    bang::experimental::fusor<float>(nram_YT_bf16 + 2 * h_elems, nram_BT_f32, h_elems)
+        .mul(1.0f).add(nram_V_f32 + 2 * h_elems).cvt_rn<bfloat16_t>();
+    bang::experimental::fusor<float>(nram_YT_bf16 + 3 * h_elems, nram_BT_f32, h_elems)
+        .mul(1.0f).add(nram_V_f32 + 3 * h_elems).cvt_rn<bfloat16_t>();
+    sync_psimd_cmv();
+    trans_YT_bf16_to_sramY_bf16_async<H_c, 2>(sram_Y + 2 * H_cl + cid * H_c,
+                                              nram_YT_bf16 + 2 * h_elems, m_deal, ms);
+    barrier_arrive_local_pmv_5(25);
+    __bang_bfloat162float(nram_V_f32 + 2 * h_elems, nram_YT_bf16 + 2 * h_elems, 2 * h_elems);
+    __bang_mul(nram_tmp_f32, nram_V_f32 + 2 * h_elems, nram_V_f32 + 2 * h_elems, 2 * h_elems);
+    __bang_sumpool(nram_local_sumsq + 2 * ms, nram_tmp_f32, ms, 2, H_c, 1, H_c, H_c, 1);
+
+    // Stage 2: Global FP32 sumsq reduction -> rstd -> unit -> N_bf16
+    sync_psimd_cmv();
+    if (cid != 0) {
+      __memcpy_async(sram_sumsq_local + cid * sumsq_rows, nram_local_sumsq,
+                     sumsq_rows * sizeof(float), NRAM2SRAM);
+    }
+    barrier_local_pmv_cmv_4(21);
+    if (cid == 0) {
+      __memcpy_async(nram_sumsq_8, sram_sumsq_local + sumsq_rows, 3 * sumsq_rows * sizeof(float), SRAM2NRAM);
+      sync_pmv_csimd();
+      addadd_nram_f32(nram_sumsq_8, nram_local_sumsq, nram_sumsq_8, nram_sumsq_8 + sumsq_rows, sumsq_rows);
+      __bang_add(nram_sumsq_8, nram_sumsq_8, nram_sumsq_8 + 2 * sumsq_rows, sumsq_rows);
+      sync_psimd_cio1();
+      st_nram_1d_io1(ws_sumsq + cl * sumsq_rows, nram_sumsq_8, sumsq_rows * (int)sizeof(float));
+    }
+    barrier_global_io1_only(11);
+    ld_nram_1d_io1(nram_sumsq_8, ws_sumsq, 8 * sumsq_rows * (int)sizeof(float));
+    sync_pio1_csimd();
+    reduce8_inplace_f32(nram_sumsq_8, sumsq_rows);
+    bang::experimental::fusor<float>(nram_rstd, nram_sumsq_8, sumsq_rows).mul(kInvH).add(1e-6f).rsqrt();
+
+    for (int s = 0; s < 4; ++s) {
+      __bang_cycle_mul(nram_V_f32 + s * h_elems, nram_V_f32 + s * h_elems,
+                       nram_rstd + s * ms, h_elems, ms);
+    }
+    sync_psimd_cmv();
+    trans_unit_f32_to_row_f32_async<H_c>(nram_unit_row_f32, nram_V_f32, m_deal, ms, cid);
+    sync_pmv_csimd();
+    __bang_cycle_mul(nram_tmp_f32, nram_unit_row_f32, nram_norm_w, n_elems, K_c);
+    bang::experimental::fusor<float>(nram_N_bf16, nram_tmp_f32, n_elems)
+        .mul(1.0f).add(nram_unit_row_f32).cvt_rn<bfloat16_t>();
+  }
+
+  // Stage 3: Down + Injection GEMM + Dual-IO 10+6 W_up!
+  sync_pio0_csimd();
+  sync_pio1_csimd();
+  const bool small_m_wup = (m_deal <= 16);
+  if (small_m_wup) {
+    if constexpr (kIsM1) {
+      ld_wram_ltN_io1<9>(wram_wup, w_up_core, WUP_CHUNK);
+    } else {
+      ld_wram_ltN_io1<12>(wram_wup, w_up_core, WUP_CHUNK);
+    }
+  } else {
+    ld_wram_lt16_io1(wram_wup, w_up_core, WUP_CHUNK);
+  }
+  conv_nram_bf16_f32_auto2d(nram_P_f32, nram_N_bf16, wram_wdown, K_c, m_deal, R);
+  sync_psimd_cmv();
+  __memcpy_async(sram_P + cid * flat_total, nram_P_f32, flat_total * sizeof(float), NRAM2SRAM);
+  conv_nram_bf16_f32(nram_J_pad64, nram_N_bf16, wram_winj, K_c, m_deal, 64);
+  sync_psimd_cmv();
+  __memcpy_async(sram_J + cid * rows4_pad, nram_J_pad64,
+                 4 * sizeof(float), NRAM2SRAM, 4 * sizeof(float), 64 * sizeof(float), m_deal - 1);
+  barrier_local_pmv_cmv_4(12);
+
+  // Stage 4: Flat-slice FP32 Reduce-Scatter + exact kEarlyDownBf16 + SiLU
+  const int f_off = cid * f_own;
+  const int k0 = (cid + 1) & 3;
+  const int k1 = (cid + 2) & 3;
+  const int k2 = (cid + 3) & 3;
+  __memcpy_async(nram_red_8 + 0 * f_own, sram_P + k0 * flat_total + f_off, f_own * sizeof(float), SRAM2NRAM);
+  __memcpy_async(nram_red_8 + 1 * f_own, sram_P + k1 * flat_total + f_off, f_own * sizeof(float), SRAM2NRAM);
+  __memcpy_async(nram_red_8 + 2 * f_own, sram_P + k2 * flat_total + f_off, f_own * sizeof(float), SRAM2NRAM);
+  if (cid == 3) {
+    __memcpy_async(nram_j_8, sram_J, 4 * rows4_pad * sizeof(float), SRAM2NRAM);
+  }
+  sync_pmv_csimd();
+
+  addadd_nram_f32(nram_red_8, nram_P_f32 + f_off, nram_red_8, nram_red_8 + f_own, f_own);
+  __bang_add(nram_red_8, nram_red_8, nram_red_8 + 2 * f_own, f_own);
+  sync_psimd_cio0();
+  float *ws_cid = ws_down + cid * 8 * f_own;
+  st_nram_1d_io0(ws_cid + cl * f_own, nram_red_8, f_own * (int)sizeof(float));
+  if (cid == 3) {
+    reduce4_inplace_f32(nram_j_8, rows4_pad);
+    sync_psimd_cio0();
+    st_nram_1d_io0(ws_j + cl * rows4_pad, nram_j_8, rows4_pad * (int)sizeof(float));
+  }
+  barrier_global_io0_only(13);
+
+  if (small_m_wup) {
+    ld_nram_1d_io0(nram_red_8, ws_cid, 8 * f_own * (int)sizeof(float));
+    if (cl == 0 && cid == 2) {
+      ld_nram_1d_io0(nram_j_8, ws_j, 8 * rows4_pad * (int)sizeof(float));
+    }
+    sync_pio0_csimd();
+    if constexpr (kIsM1) {
+      ld_wram_ltN_io0<5>(wram_wup + 10 * (kWramLtStride / 2), w_up_core + 10 * (WUP_CHUNK / 2), WUP_CHUNK);
+    } else {
+      ld_wram_ltN_io0<2>(wram_wup + 13 * (kWramLtStride / 2), w_up_core + 13 * (WUP_CHUNK / 2), WUP_CHUNK);
+    }
+    reduce8_inplace_f32(nram_red_8, f_own);
+  } else {
+    ld_nram_1d_io0(nram_red_8, ws_cid, 4 * f_own * (int)sizeof(float));
+    sync_pio0_csimd();
+    ld_nram_1d_io0(nram_red_8 + 4 * f_own, ws_cid + 4 * f_own, 4 * f_own * (int)sizeof(float));
+    if (cl == 0 && cid == 2) {
+      ld_nram_1d_io0(nram_j_8, ws_j, 8 * rows4_pad * (int)sizeof(float));
+    }
+    reduce4_inplace_f32(nram_red_8, f_own);
+    sync_pio0_csimd();
+    reduce4_inplace_f32(nram_red_8 + 4 * f_own, f_own);
+    __bang_add(nram_red_8, nram_red_8, nram_red_8 + 4 * f_own, f_own);
+  }
+
+  if constexpr (kEarlyDownBf16) {
+    __bang_float2bfloat16_rn(nram_A_sub_bf16, nram_red_8, f_own);
+    __bang_bfloat162float(nram_red_8, nram_A_sub_bf16, f_own);
+  }
+  sigmoid_f32_hp_qtr_div4(nram_sig_f32, nram_red_8, f_own);
+  mult_nram_bf16_f32(nram_A_sub_bf16, nram_red_8, nram_sig_f32, f_own);
+
+  sync_psimd_cmv();
+  __memcpy_async(sram_A + f_off, nram_A_sub_bf16, f_own * sizeof(bfloat16_t), NRAM2SRAM);
+  barrier_local_pmv_cmv_4(14);
+  __memcpy_async(nram_A_bf16, sram_A, flat_total * sizeof(bfloat16_t), SRAM2NRAM);
+  __bang_bfloat162float(nram_N_f32, nram_N_bf16, n_elems);
+
+  if (cl == 0 && cid == 2) {
+    reduce8_inplace_f32(nram_j_8, rows4_pad);
+    __bang_float2bfloat16_rn(nram_jout_bf16, nram_j_8, rows4_pad);
+  }
+
+  // Stage 5: Up GEMM -> FP32 Sigmoid -> FP32 Readout -> BF16 U
+  sync_pmv_csimd();
+  sync_pio0_csimd();
+  sync_pio1_csimd();
+  if (cl == 0 && cid == 2) {
+    sync_psimd_cio1();
+    st_nram_1d_io1(J_new, nram_jout_bf16, rows4 * (int)sizeof(bfloat16_t));
+  }
+  conv_nram_bf16_f32_auto2d(nram_up_f32, nram_A_bf16, wram_wup, R, m_deal, K_c);
+  sigmoid_f32_hp_qtr(nram_up_f32, nram_up_f32, n_elems);
+  __bang_mul(nram_up_f32, nram_up_f32, nram_N_f32, n_elems);
+  if constexpr (H == 2560) {
+    const int off64 = (cid & 1) ? 16 : 0;
+    const int off16 = (cid & 1) ? 0 : 64;
+    float *ua_f32 = nram_U_f32;
+    float *ub_f32 = nram_U_f32 + m_deal * 64;
+    bfloat16_t *ua_bf16 = nram_U_bf16;
+    bfloat16_t *ub_bf16 = nram_U_bf16 + m_deal * 64;
+    __bang_sumpool(ua_f32, nram_up_f32, 64, m_deal, 5, 1, 4, 5, 1);
+    __bang_float2bfloat16_rn(ua_bf16, ua_f32, m_deal * 64);
+    __bang_sumpool(ub_f32, nram_up_f32 + 256, 16, m_deal, 20, 1, 4, 20, 1);
+    __bang_float2bfloat16_rn(ub_bf16, ub_f32, m_deal * 16);
+    sync_psimd_cio0();
+    st_nram_2d_io0<false>(U + gcore * H_c + off64, ua_bf16, 64 * 2, H * 2, 64 * 2, m_deal - 1);
+    st_nram_2d_io0<false>(U + gcore * H_c + off16, ub_bf16, 16 * 2, H * 2, 16 * 2, m_deal - 1);
+  } else {
+    __bang_sumpool(nram_U_f32, nram_up_f32, H_c, m_deal, 4, 1, 4, 4, 1);
+    __bang_float2bfloat16_rn(nram_U_bf16, nram_U_f32, m_deal * H_c);
+    sync_psimd_cio0();
+    st_nram_2d_io0<false>(U + gcore * H_c, nram_U_bf16, H_c * 2, H * 2, H_c * 2, m_deal - 1);
+  }
+  __sync_io();
+}
+
+}  // namespace
+
+extern "C" int hc_draft_prefc_norm_dual_launch(
+    void *stream,
+    const void *S,
+    const void *E,
+    const void *nh_scale_f32,
+    const void *ne_scale_f32,
+    void *S_norm,
+    void *E_norm,
+    int M,
+    int H) {
+  if (M <= 0) return 0;
+  cnrtDim3_t dim = {32, 1, 1};
+  cnrtQueue_t queue = reinterpret_cast<cnrtQueue_t>(stream);
+  const bfloat16_t *Sp = reinterpret_cast<const bfloat16_t *>(S);
+  const bfloat16_t *Ep = reinterpret_cast<const bfloat16_t *>(E);
+  const float *nhp = reinterpret_cast<const float *>(nh_scale_f32);
+  const float *nep = reinterpret_cast<const float *>(ne_scale_f32);
+  bfloat16_t *Snp = reinterpret_cast<bfloat16_t *>(S_norm);
+  bfloat16_t *Enp = reinterpret_cast<bfloat16_t *>(E_norm);
+  if (H == 2560) {
+    if (M >= 256) {
+      hc_bw_draft_prefc_norm_dual_hybrid_kernel<2560, 8, 2><<<dim, cnrtFuncTypeUnion8, queue>>>(Sp, Ep, nhp, nep, Snp, Enp, M);
+    } else {
+      hc_bw_draft_prefc_norm_dual_pureipu2_kernel<2560><<<dim, cnrtFuncTypeUnion8, queue>>>(Sp, Ep, nhp, nep, Snp, Enp, M);
+    }
+    return 0;
+  }
+  if (H == 2048) {
+    if (M >= 256) {
+      hc_bw_draft_prefc_norm_dual_hybrid_kernel<2048, 8, 2><<<dim, cnrtFuncTypeUnion8, queue>>>(Sp, Ep, nhp, nep, Snp, Enp, M);
+    } else {
+      hc_bw_draft_prefc_norm_dual_pureipu2_kernel<2048><<<dim, cnrtFuncTypeUnion8, queue>>>(Sp, Ep, nhp, nep, Snp, Enp, M);
+    }
+    return 0;
+  }
+  return -1;
+}
+
+extern "C" int hc_draft_full_mega_decode_launch(
+    void *stream,
+    const void *S,
+    const void *E,
+    const void *nh_scale_f32,
+    const void *ne_scale_f32,
+    const void *wh_packed,
+    const void *we_packed,
+    const void *norm_w_f32,
+    const void *W_down_packed,
+    const void *W_inj_core,
+    const void *W_up_packed,
+    void *Y,
+    void *U,
+    void *J_new,
+    void *ws_sumsq,
+    void *ws_down,
+    void *ws_j,
+    int M,
+    int H,
+    int R) {
+  if (M <= 0 || M > 32) return -1;
+  cnrtDim3_t dim = {32, 1, 1};
+  cnrtQueue_t queue = reinterpret_cast<cnrtQueue_t>(stream);
+  if (H == 2560 && R == 320) {
+    if (M == 1) {
+      hc_bw_draft_full_mega_decode_kernel<2560, 320, true, true, false><<<dim, cnrtFuncTypeUnion8, queue>>>(
+          reinterpret_cast<const bfloat16_t *>(S), reinterpret_cast<const bfloat16_t *>(E),
+          reinterpret_cast<const float *>(nh_scale_f32), reinterpret_cast<const float *>(ne_scale_f32),
+          reinterpret_cast<const bfloat16_t *>(wh_packed), reinterpret_cast<const bfloat16_t *>(we_packed),
+          reinterpret_cast<const float *>(norm_w_f32), reinterpret_cast<const bfloat16_t *>(W_down_packed),
+          reinterpret_cast<const bfloat16_t *>(W_inj_core), reinterpret_cast<const bfloat16_t *>(W_up_packed),
+          reinterpret_cast<bfloat16_t *>(Y), reinterpret_cast<bfloat16_t *>(U),
+          reinterpret_cast<bfloat16_t *>(J_new), reinterpret_cast<float *>(ws_sumsq),
+          reinterpret_cast<float *>(ws_down), reinterpret_cast<float *>(ws_j), 1);
+    } else if (M <= 8) {
+      hc_bw_draft_full_mega_decode_kernel<2560, 320, true, false, true><<<dim, cnrtFuncTypeUnion8, queue>>>(
+          reinterpret_cast<const bfloat16_t *>(S), reinterpret_cast<const bfloat16_t *>(E),
+          reinterpret_cast<const float *>(nh_scale_f32), reinterpret_cast<const float *>(ne_scale_f32),
+          reinterpret_cast<const bfloat16_t *>(wh_packed), reinterpret_cast<const bfloat16_t *>(we_packed),
+          reinterpret_cast<const float *>(norm_w_f32), reinterpret_cast<const bfloat16_t *>(W_down_packed),
+          reinterpret_cast<const bfloat16_t *>(W_inj_core), reinterpret_cast<const bfloat16_t *>(W_up_packed),
+          reinterpret_cast<bfloat16_t *>(Y), reinterpret_cast<bfloat16_t *>(U),
+          reinterpret_cast<bfloat16_t *>(J_new), reinterpret_cast<float *>(ws_sumsq),
+          reinterpret_cast<float *>(ws_down), reinterpret_cast<float *>(ws_j), M);
+    } else if (M <= 20) {
+      hc_bw_draft_full_mega_decode_kernel<2560, 320, false, false, true><<<dim, cnrtFuncTypeUnion8, queue>>>(
+          reinterpret_cast<const bfloat16_t *>(S), reinterpret_cast<const bfloat16_t *>(E),
+          reinterpret_cast<const float *>(nh_scale_f32), reinterpret_cast<const float *>(ne_scale_f32),
+          reinterpret_cast<const bfloat16_t *>(wh_packed), reinterpret_cast<const bfloat16_t *>(we_packed),
+          reinterpret_cast<const float *>(norm_w_f32), reinterpret_cast<const bfloat16_t *>(W_down_packed),
+          reinterpret_cast<const bfloat16_t *>(W_inj_core), reinterpret_cast<const bfloat16_t *>(W_up_packed),
+          reinterpret_cast<bfloat16_t *>(Y), reinterpret_cast<bfloat16_t *>(U),
+          reinterpret_cast<bfloat16_t *>(J_new), reinterpret_cast<float *>(ws_sumsq),
+          reinterpret_cast<float *>(ws_down), reinterpret_cast<float *>(ws_j), M);
+    } else {
+      hc_bw_draft_full_mega_decode_kernel<2560, 320, false, false, false><<<dim, cnrtFuncTypeUnion8, queue>>>(
+          reinterpret_cast<const bfloat16_t *>(S), reinterpret_cast<const bfloat16_t *>(E),
+          reinterpret_cast<const float *>(nh_scale_f32), reinterpret_cast<const float *>(ne_scale_f32),
+          reinterpret_cast<const bfloat16_t *>(wh_packed), reinterpret_cast<const bfloat16_t *>(we_packed),
+          reinterpret_cast<const float *>(norm_w_f32), reinterpret_cast<const bfloat16_t *>(W_down_packed),
+          reinterpret_cast<const bfloat16_t *>(W_inj_core), reinterpret_cast<const bfloat16_t *>(W_up_packed),
+          reinterpret_cast<bfloat16_t *>(Y), reinterpret_cast<bfloat16_t *>(U),
+          reinterpret_cast<bfloat16_t *>(J_new), reinterpret_cast<float *>(ws_sumsq),
+          reinterpret_cast<float *>(ws_down), reinterpret_cast<float *>(ws_j), M);
+    }
+    return 0;
+  }
+  if (H == 2048 && R == 256) {
+    if (M == 1) {
+      hc_bw_draft_full_mega_decode_kernel<2048, 256, true, true, false><<<dim, cnrtFuncTypeUnion8, queue>>>(
+          reinterpret_cast<const bfloat16_t *>(S), reinterpret_cast<const bfloat16_t *>(E),
+          reinterpret_cast<const float *>(nh_scale_f32), reinterpret_cast<const float *>(ne_scale_f32),
+          reinterpret_cast<const bfloat16_t *>(wh_packed), reinterpret_cast<const bfloat16_t *>(we_packed),
+          reinterpret_cast<const float *>(norm_w_f32), reinterpret_cast<const bfloat16_t *>(W_down_packed),
+          reinterpret_cast<const bfloat16_t *>(W_inj_core), reinterpret_cast<const bfloat16_t *>(W_up_packed),
+          reinterpret_cast<bfloat16_t *>(Y), reinterpret_cast<bfloat16_t *>(U),
+          reinterpret_cast<bfloat16_t *>(J_new), reinterpret_cast<float *>(ws_sumsq),
+          reinterpret_cast<float *>(ws_down), reinterpret_cast<float *>(ws_j), 1);
+    } else if (M <= 19) {
+      hc_bw_draft_full_mega_decode_kernel<2048, 256, true, false, true><<<dim, cnrtFuncTypeUnion8, queue>>>(
+          reinterpret_cast<const bfloat16_t *>(S), reinterpret_cast<const bfloat16_t *>(E),
+          reinterpret_cast<const float *>(nh_scale_f32), reinterpret_cast<const float *>(ne_scale_f32),
+          reinterpret_cast<const bfloat16_t *>(wh_packed), reinterpret_cast<const bfloat16_t *>(we_packed),
+          reinterpret_cast<const float *>(norm_w_f32), reinterpret_cast<const bfloat16_t *>(W_down_packed),
+          reinterpret_cast<const bfloat16_t *>(W_inj_core), reinterpret_cast<const bfloat16_t *>(W_up_packed),
+          reinterpret_cast<bfloat16_t *>(Y), reinterpret_cast<bfloat16_t *>(U),
+          reinterpret_cast<bfloat16_t *>(J_new), reinterpret_cast<float *>(ws_sumsq),
+          reinterpret_cast<float *>(ws_down), reinterpret_cast<float *>(ws_j), M);
+    } else if (M <= 24) {
+      hc_bw_draft_full_mega_decode_kernel<2048, 256, false, false, true><<<dim, cnrtFuncTypeUnion8, queue>>>(
+          reinterpret_cast<const bfloat16_t *>(S), reinterpret_cast<const bfloat16_t *>(E),
+          reinterpret_cast<const float *>(nh_scale_f32), reinterpret_cast<const float *>(ne_scale_f32),
+          reinterpret_cast<const bfloat16_t *>(wh_packed), reinterpret_cast<const bfloat16_t *>(we_packed),
+          reinterpret_cast<const float *>(norm_w_f32), reinterpret_cast<const bfloat16_t *>(W_down_packed),
+          reinterpret_cast<const bfloat16_t *>(W_inj_core), reinterpret_cast<const bfloat16_t *>(W_up_packed),
+          reinterpret_cast<bfloat16_t *>(Y), reinterpret_cast<bfloat16_t *>(U),
+          reinterpret_cast<bfloat16_t *>(J_new), reinterpret_cast<float *>(ws_sumsq),
+          reinterpret_cast<float *>(ws_down), reinterpret_cast<float *>(ws_j), M);
+    } else {
+      hc_bw_draft_full_mega_decode_kernel<2048, 256, false, false, false><<<dim, cnrtFuncTypeUnion8, queue>>>(
+          reinterpret_cast<const bfloat16_t *>(S), reinterpret_cast<const bfloat16_t *>(E),
+          reinterpret_cast<const float *>(nh_scale_f32), reinterpret_cast<const float *>(ne_scale_f32),
+          reinterpret_cast<const bfloat16_t *>(wh_packed), reinterpret_cast<const bfloat16_t *>(we_packed),
+          reinterpret_cast<const float *>(norm_w_f32), reinterpret_cast<const bfloat16_t *>(W_down_packed),
+          reinterpret_cast<const bfloat16_t *>(W_inj_core), reinterpret_cast<const bfloat16_t *>(W_up_packed),
+          reinterpret_cast<bfloat16_t *>(Y), reinterpret_cast<bfloat16_t *>(U),
+          reinterpret_cast<bfloat16_t *>(J_new), reinterpret_cast<float *>(ws_sumsq),
+          reinterpret_cast<float *>(ws_down), reinterpret_cast<float *>(ws_j), M);
+    }
+    return 0;
+  }
+  return -1;
+}

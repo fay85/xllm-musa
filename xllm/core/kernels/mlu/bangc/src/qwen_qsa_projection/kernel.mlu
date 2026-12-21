@@ -1,0 +1,1228 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <mlu.h>
+
+#include <algorithm>
+#include <limits>
+
+#include "kernels/mlu/bangc/src/qwen_qsa_projection/launchers.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+constexpr int32_t kMaxDim = kQsaProjectionMaxDim;
+
+#include "kernels/mlu/bangc/src/qwen_qsa_projection/rope.h"
+
+struct Head {
+  int64_t column;
+  int32_t width;
+  int32_t head;
+  int32_t role;  // Q, K, IQ, raw IK, gate, V.
+};
+__mlu_func__ Head describe(const QsaProjectionParams& p, int64_t id) {
+  const int64_t q_width = int64_t{2} * p.q_heads * p.dim;
+  const int64_t kv_width = int64_t{p.kv_heads} * p.dim;
+  if (id < p.q_heads) {
+    return {id * 2 * p.dim, p.dim, static_cast<int32_t>(id), 0};
+  }
+  id -= p.q_heads;
+  if (id < p.kv_heads) {
+    return {q_width + id * p.dim, p.dim, static_cast<int32_t>(id), 1};
+  }
+  id -= p.kv_heads;
+  if (id < p.index_heads) {
+    return {id * p.index_dim, p.index_dim, static_cast<int32_t>(id), 2};
+  }
+  id -= p.index_heads;
+  if (id == 0) {
+    return {int64_t{p.index_heads} * p.index_dim, p.index_dim, 0, 3};
+  }
+  --id;
+  if (id < p.q_heads) {
+    return {id * 2 * p.dim + p.dim, p.dim, static_cast<int32_t>(id), 4};
+  }
+  id -= p.q_heads;
+  return {q_width + kv_width + id * p.dim, p.dim, static_cast<int32_t>(id), 5};
+}
+__mlu_func__ View weight_for_head(const QsaProjectionParams& p,
+                                  const Head& head) {
+  return head.role == 2 || head.role == 3 ? p.index_weight : p.qkv_weight;
+}
+__mlu_func__ int64_t cached_slot_at(const QsaProjectionParams& p,
+                                    const int64_t* cached_slots,
+                                    int64_t first_row,
+                                    int32_t row) {
+  if (p.dense_cache) {
+    return first_row + row;
+  }
+  return p.slots.int64 ? cached_slots[row]
+                       : reinterpret_cast<const int32_t*>(cached_slots)[row];
+}
+__mlu_func__ int64_t slot_at(const QsaProjectionParams& p, int64_t row) {
+  if (p.dense_cache) {
+    return row;
+  }
+  const int64_t at = row * p.slots.stride[0];
+  return p.slots.int64 ? static_cast<const int64_t*>(p.slots.data)[at]
+                       : static_cast<const int32_t*>(p.slots.data)[at];
+}
+
+// Both variant headers use this helper. Declare it before their sorted
+// includes so template lookup does not depend on header ordering.
+__mlu_func__ void store_cache_rows(bfloat16_t* destination,
+                                   const bfloat16_t* source,
+                                   int32_t width,
+                                   uint32_t destination_stride,
+                                   int32_t rows);
+
+#include "kernels/mlu/bangc/src/qwen_qsa_projection/short_queries.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_projection/wide_prefill.h"
+
+// CoreCapacity bounds scratch allocation. It does not set the physical grid:
+// all task assignment uses the runtime coreDim and host-detected core count.
+template <int32_t Rows,
+          bool HeadParallel,
+          int32_t KTile = 128,
+          int32_t CoreCapacity = 16,
+          bool Direct = false>
+__mlu_global__ void projection_prepare_device(QsaProjectionParams p,
+                                              int64_t jobs,
+                                              int64_t heads) {
+  constexpr int32_t kKTile = KTile;
+  constexpr int32_t kSharedHeads = HeadParallel ? CoreCapacity : 1;
+  constexpr int32_t kSharedRows = HeadParallel ? Rows : Rows * CoreCapacity;
+  constexpr int32_t kEpilogueRows = HeadParallel ? 1 : Rows;
+  __mlu_shared__ bfloat16_t shared_weight[kSharedHeads * kMaxDim * kKTile]
+      __attribute__((aligned(128)));
+  __mlu_shared__ bfloat16_t shared_input[kSharedRows * kKTile]
+      __attribute__((aligned(128)));
+  __nram__ float rope_scratch[kRopeScratchPlanes * kRopeChunkElements]
+      __attribute__((aligned(128)));
+  __nram__ bfloat16_t input[Rows * kKTile] __attribute__((aligned(128)));
+  __wram__ bfloat16_t filters[kMaxDim * kKTile] __attribute__((aligned(128)));
+  __nram__ float accum[Rows * kMaxDim] __attribute__((aligned(128)));
+  __nram__ float normed[Rows * kMaxDim] __attribute__((aligned(128)));
+  __nram__ bfloat16_t projected[Rows * kMaxDim] __attribute__((aligned(128)));
+  __nram__ float gamma[kMaxDim] __attribute__((aligned(128)));
+  __nram__ float squares[kMaxDim] __attribute__((aligned(128)));
+  __nram__ float reduction[Rows > 32 ? Rows : 32] __attribute__((aligned(128)));
+  __nram__ bfloat16_t cosine[kEpilogueRows * kMaxDim]
+      __attribute__((aligned(128)));
+  __nram__ bfloat16_t sine[kEpilogueRows * kMaxDim]
+      __attribute__((aligned(128)));
+  __nram__ bfloat16_t rotated[kEpilogueRows * kMaxDim]
+      __attribute__((aligned(128)));
+  const int64_t head_sets =
+      HeadParallel ? (heads + coreDim - 1) / coreDim : heads;
+  const int64_t row_span = HeadParallel ? Rows : int64_t{Rows} * coreDim;
+  for (int64_t job = taskIdY; job < jobs; job += taskDimY) {
+    const int64_t first_row = (job / head_sets) * row_span;
+    const int64_t first_head =
+        HeadParallel ? (job % head_sets) * coreDim : job % head_sets;
+    const int64_t head_id = first_head + (HeadParallel ? coreId : 0);
+    const int64_t row_start =
+        first_row + (HeadParallel ? 0 : int64_t{coreId} * Rows);
+    const int32_t local_rows = static_cast<int32_t>(
+        std::max<int64_t>(0, std::min<int64_t>(Rows, p.rows - row_start)));
+    const bool live = __is_ipu() && head_id < heads && local_rows > 0;
+    const Head head = describe(p, head_id < heads ? head_id : 0);
+
+    // For a single 2048-wide row, stage the input once per head and
+    // keep the reference order of the four partial convolutions.
+    if constexpr (Direct) {
+      if (live) {
+        const View weight = weight_for_head(p, head);
+        constexpr int32_t kSpan = 512;
+        constexpr int32_t kBytes = kSpan * sizeof(bfloat16_t);
+        const bfloat16_t* src = static_cast<const bfloat16_t*>(weight.data) +
+                                head.column * weight.stride[0];
+        __memcpy_async(input, p.input.data, 4 * kBytes, GDRAM2NRAM);
+#pragma unroll
+        for (int32_t step = 0; step < 4; ++step) {
+          for (int32_t col = 0; col < head.width; col += 64) {
+            __memcpy_async(filters + col / 16 * kSpan,
+                           src + col * weight.stride[0] + step * kSpan,
+                           kBytes,
+                           GDRAM2WRAM,
+                           kBytes,
+                           3,
+                           32768,
+                           15,
+                           weight.stride[0] * sizeof(bfloat16_t),
+                           63,
+                           0,
+                           0);
+          }
+          __sync();
+          if (step == 0) {
+            __bang_conv(
+                accum, input, filters, kSpan, 1, 1, 1, 1, 1, 1, head.width);
+          } else {
+            __bang_conv_partial(accum,
+                                input + step * kSpan,
+                                filters,
+                                accum,
+                                kSpan,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                head.width);
+          }
+          __sync();
+        }
+      }
+    } else {
+      for (int64_t offset = 0; offset < p.hidden; offset += kKTile) {
+        if (__is_mpu()) {
+          const int32_t shared_rows = static_cast<int32_t>(
+              std::min<int64_t>(row_span, p.rows - first_row));
+          __memcpy_async(shared_input,
+                         static_cast<const bfloat16_t*>(p.input.data) +
+                             first_row * p.input.stride[0] + offset,
+                         kKTile * sizeof(bfloat16_t),
+                         GDRAM2SRAM,
+                         kKTile * sizeof(bfloat16_t),
+                         p.input.stride[0] * sizeof(bfloat16_t),
+                         shared_rows - 1);
+          const int32_t copies = HeadParallel ? coreDim : 1;
+          for (int32_t member = 0; member < copies; ++member) {
+            const int64_t selected = first_head + (HeadParallel ? member : 0);
+            if (selected >= heads) continue;
+            const Head load = describe(p, selected);
+            const View weight = weight_for_head(p, load);
+            __memcpy_async(shared_weight + member * kMaxDim * kKTile,
+                           static_cast<const bfloat16_t*>(weight.data) +
+                               load.column * weight.stride[0] + offset,
+                           kKTile * sizeof(bfloat16_t),
+                           GDRAM2SRAM,
+                           kKTile * sizeof(bfloat16_t),
+                           weight.stride[0] * sizeof(bfloat16_t),
+                           load.width - 1);
+          }
+        }
+        __sync_cluster();
+        if (live) {
+          const int64_t input_row = HeadParallel ? 0 : int64_t{coreId} * Rows;
+          __memcpy_async(input,
+                         shared_input + input_row * kKTile,
+                         local_rows * kKTile * sizeof(bfloat16_t),
+                         SRAM2NRAM);
+          const int64_t weight_head = HeadParallel ? coreId : 0;
+          __bang_load_matrix(filters,
+                             shared_weight + weight_head * kMaxDim * kKTile,
+                             SRAM2WRAM,
+                             head.width,
+                             kKTile,
+                             kKTile * sizeof(bfloat16_t));
+          __sync();
+          if (offset == 0) {
+            __bang_conv(accum,
+                        input,
+                        filters,
+                        kKTile,
+                        local_rows,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        head.width);
+          } else {
+            __bang_conv_partial(accum,
+                                input,
+                                filters,
+                                accum,
+                                kKTile,
+                                local_rows,
+                                1,
+                                1,
+                                1,
+                                1,
+                                1,
+                                head.width);
+          }
+        }
+        // Correctness foundation: close all consumers before shared scratch
+        // reuse. Queue-overlap variants will be independently measured after
+        // this version.
+        __sync_cluster();
+      }
+    }
+    if (live) {
+      __bang_float2bfloat16(projected, accum, local_rows * head.width);
+      if (head.role <= 1 || (head.role == 2 && p.prepare_index_query)) {
+        const float* weights = head.role == 0
+                                   ? p.q_gamma
+                                   : (head.role == 1 ? p.k_gamma : p.iq_gamma);
+        __memcpy(gamma, weights, head.width * sizeof(float), GDRAM2NRAM);
+        if (!HeadParallel && local_rows % 32 == 0) {
+          // A feature-major view makes every row's norm a channel. It replaces
+          // Rows scalar reads/syncs with one pool and one cycle operation.
+          // projected retains the model's BF16 projection boundary.
+          auto* transposed = reinterpret_cast<bfloat16_t*>(normed);
+          __bang_transpose(transposed, projected, local_rows, head.width);
+          __bang_bfloat162float(accum, transposed, local_rows * head.width);
+          __bang_mul(normed, accum, accum, local_rows * head.width);
+          __bang_sumpool(reduction,
+                         normed,
+                         local_rows,
+                         1,
+                         head.width,
+                         1,
+                         head.width,
+                         1,
+                         1);
+          __bang_mul_scalar(
+              reduction, reduction, 1.0f / head.width, local_rows);
+          __bang_add_scalar(reduction, reduction, p.eps, local_rows);
+          __bang_rsqrt(reduction, reduction, local_rows);
+          __bang_cycle_mul(
+              accum, accum, reduction, local_rows * head.width, local_rows);
+          __bang_transpose(normed, accum, head.width, local_rows);
+          __bang_cycle_mul(
+              normed, normed, gamma, local_rows * head.width, head.width);
+          __bang_float2bfloat16(projected, normed, local_rows * head.width);
+          // accum and gamma have no remaining norm consumers. Reuse them for
+          // the compact RoPE prefix and its per-feature signs, respectively.
+          auto* rope_input = reinterpret_cast<bfloat16_t*>(accum);
+          auto* signs = reinterpret_cast<bfloat16_t*>(gamma);
+          const int32_t rotary_half = p.rotary_dim / 2;
+          const int32_t rope_bytes = p.rotary_dim * sizeof(bfloat16_t);
+          const int32_t row_bytes = head.width * sizeof(bfloat16_t);
+          __sync();  // Compute projected -> Move reads of projected.
+          __memcpy_async(rope_input,
+                         projected,
+                         rope_bytes,
+                         NRAM2NRAM,
+                         rope_bytes,
+                         row_bytes,
+                         local_rows - 1);
+          __memcpy_async(rotated,
+                         projected + rotary_half,
+                         rope_bytes / 2,
+                         NRAM2NRAM,
+                         rope_bytes,
+                         row_bytes,
+                         local_rows - 1);
+          __memcpy_async(rotated + rotary_half,
+                         projected,
+                         rope_bytes / 2,
+                         NRAM2NRAM,
+                         rope_bytes,
+                         row_bytes,
+                         local_rows - 1);
+          __memcpy_async(cosine,
+                         static_cast<const bfloat16_t*>(p.cosine.data) +
+                             row_start * p.cosine.stride[0],
+                         rope_bytes,
+                         GDRAM2NRAM,
+                         rope_bytes,
+                         p.cosine.stride[0] * sizeof(bfloat16_t),
+                         local_rows - 1);
+          __memcpy_async(sine,
+                         static_cast<const bfloat16_t*>(p.sine.data) +
+                             row_start * p.sine.stride[0],
+                         rope_bytes,
+                         GDRAM2NRAM,
+                         rope_bytes,
+                         p.sine.stride[0] * sizeof(bfloat16_t),
+                         local_rows - 1);
+          __bang_write_value(
+              signs, rotary_half, static_cast<bfloat16_t>(-1.0f));
+          __bang_write_value(
+              signs + rotary_half, rotary_half, static_cast<bfloat16_t>(1.0f));
+          __sync();  // IO and Move inputs -> Compute RoPE.
+          __bang_cycle_mul(
+              rotated, rotated, signs, local_rows * p.rotary_dim, p.rotary_dim);
+          apply_rope_final_bf16(rope_input,
+                                rope_input,
+                                rotated,
+                                cosine,
+                                sine,
+                                rope_scratch,
+                                local_rows * p.rotary_dim);
+          __sync();  // Compute compact RoPE -> Move back to head layout.
+          __memcpy_async(projected,
+                         rope_input,
+                         rope_bytes,
+                         NRAM2NRAM,
+                         row_bytes,
+                         rope_bytes,
+                         local_rows - 1);
+        } else {
+          __bang_bfloat162float(normed, projected, local_rows * head.width);
+          for (int32_t row = 0; row < local_rows; ++row) {
+            float* values = normed + row * head.width;
+            bfloat16_t* result = projected + row * head.width;
+            __bang_mul(squares, values, values, head.width);
+            __bang_sumpool(
+                reduction, squares, 1, 1, head.width, 1, head.width, 1, 1);
+            __bang_mul_scalar(reduction, reduction, 1.0f / head.width, 1);
+            __bang_add_scalar(reduction, reduction, p.eps, 1);
+            __bang_rsqrt(reduction, reduction, 1);
+            __sync();
+            __bang_mul_scalar(values, values, reduction[0], head.width);
+            __bang_mul(values, values, gamma, head.width);
+            __bang_float2bfloat16(result, values, head.width);
+            __memcpy(cosine,
+                     static_cast<const bfloat16_t*>(p.cosine.data) +
+                         (row_start + row) * p.cosine.stride[0],
+                     p.rotary_dim * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+            __memcpy(sine,
+                     static_cast<const bfloat16_t*>(p.sine.data) +
+                         (row_start + row) * p.sine.stride[0],
+                     p.rotary_dim * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+            const int32_t rotary_half = p.rotary_dim / 2;
+            __bang_mul_scalar(rotated,
+                              result + rotary_half,
+                              static_cast<bfloat16_t>(-1.0f),
+                              rotary_half);
+            __memcpy(rotated + rotary_half,
+                     result,
+                     rotary_half * sizeof(bfloat16_t),
+                     NRAM2NRAM);
+            __sync();  // Complete rotated half-copy before FP32 RoPE reads.
+            apply_rope_final_bf16(result,
+                                  result,
+                                  rotated,
+                                  cosine,
+                                  sine,
+                                  rope_scratch,
+                                  p.rotary_dim);
+          }
+        }
+      }
+      if (head.role == 0 || head.role == 2 || head.role == 4) {
+        // Complete the Compute producer before IO reads projected.
+        __sync();
+        auto* output = static_cast<bfloat16_t*>(
+            head.role == 0 ? p.query
+                           : (head.role == 2 ? p.index_query : p.gate));
+        const int64_t stride =
+            int64_t{head.role == 2 ? p.index_heads : p.q_heads} * head.width;
+        __memcpy_async(
+            output + row_start * stride + int64_t{head.head} * head.width,
+            projected,
+            head.width * sizeof(bfloat16_t),
+            NRAM2GDRAM,
+            stride * sizeof(bfloat16_t),
+            head.width * sizeof(bfloat16_t),
+            local_rows - 1);
+      } else {
+        const View cache =
+            head.role == 1 ? p.key_cache
+                           : (head.role == 5 ? p.value_cache : p.index_cache);
+        for (int32_t row = 0; row < local_rows; ++row) {
+          const int64_t slot = slot_at(p, row_start + row);
+          if (slot < 0 || slot >= p.cache_pages * p.page_size) continue;
+          auto* destination = static_cast<bfloat16_t*>(cache.data) +
+                              (slot / p.page_size) * cache.stride[0] +
+                              int64_t{head.head} * cache.stride[1] +
+                              (slot % p.page_size) * cache.stride[2];
+          __memcpy(destination,
+                   projected + row * head.width,
+                   head.width * sizeof(bfloat16_t),
+                   NRAM2GDRAM);
+          if (head.role == 3) {
+            __memcpy(cosine,
+                     static_cast<const bfloat16_t*>(p.cosine.data) +
+                         (row_start + row) * p.cosine.stride[0],
+                     p.rotary_dim * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+            __memcpy(sine,
+                     static_cast<const bfloat16_t*>(p.sine.data) +
+                         (row_start + row) * p.sine.stride[0],
+                     p.rotary_dim * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+            __memcpy(destination + p.index_dim,
+                     cosine,
+                     p.rotary_dim * sizeof(bfloat16_t),
+                     NRAM2GDRAM);
+            __memcpy(destination + p.index_dim + p.rotary_dim,
+                     sine,
+                     p.rotary_dim * sizeof(bfloat16_t),
+                     NRAM2GDRAM);
+          }
+        }
+      }
+    }
+    __sync_cluster();
+  }
+}
+}  // namespace
+
+namespace {
+bool build_short_split_plan(const QsaProjectionParams& p,
+                            int32_t cores,
+                            int32_t clusters,
+                            ShortSplitPlan& plan,
+                            bool decode_iq = false) {
+  if (cores <= 0 || cores > kShortSplitMaxCoresPerCluster || clusters <= 0 ||
+      clusters > kShortSplitMaxClusters || p.rotary_dim > 64) {
+    return false;
+  }
+  plan = {};
+  plan.num_clusters = clusters;
+  plan.cores_per_cluster = cores;
+
+  const int32_t heads = 2 * p.q_heads + 2 * p.kv_heads + p.index_heads + 1;
+  auto head_width = [&](int32_t id) -> int32_t {
+    if (id < p.q_heads + p.kv_heads) return p.dim;
+    if (id < p.q_heads + p.kv_heads + p.index_heads + 1) return p.index_dim;
+    return p.dim;
+  };
+  auto head_role = [&](int32_t id) -> int32_t {
+    if (id < p.q_heads) return 0;
+    id -= p.q_heads;
+    if (id < p.kv_heads) return 1;
+    id -= p.kv_heads;
+    if (id < p.index_heads) return 2;
+    id -= p.index_heads;
+    if (id == 0) return 3;
+    --id;
+    if (id < p.q_heads) return 4;
+    return 5;
+  };
+  auto needs_norm = [&](int32_t id) -> bool {
+    const int32_t role = head_role(id);
+    return role <= 1 || (role == 2 && (decode_iq || p.prepare_index_query));
+  };
+
+  int32_t core_load[kShortSplitMaxTotalCores] = {};
+  uint8_t core_writes_cache[kShortSplitMaxTotalCores] = {};
+  int32_t next_cluster = 0;
+  int32_t next_core_in_cluster = 0;
+  int32_t next_norm_group = 1;
+
+  auto add_slice = [&](int32_t ipu, ShortSlice s) -> bool {
+    if (plan.slice_count[ipu] >= kShortSplitMaxSlicesPerCore) return false;
+    plan.slices[ipu][plan.slice_count[ipu]++] = s;
+    core_load[ipu] += s.feat_len;
+    const int32_t r = head_role(s.head_id);
+    if (r == 1 || r == 3 || r == 5) core_writes_cache[ipu] = 1;
+    return true;
+  };
+
+  // Step 1: Place norm heads into clusters so each norm head stays inside one
+  // cluster for fast SRAM partial-sum reduction.
+  // Use 80+88+88 for 256-feature heads so core0 (with RoPE) and cores 1-2
+  // arrive at __sync_cluster() balanced (~10% skew vs 50% with 64+96+96).
+  uint8_t core_has_rope[kShortSplitMaxTotalCores] = {};
+  for (int32_t id = 0; id < heads; ++id) {
+    if (!needs_norm(id)) continue;
+    const int32_t width = head_width(id);
+    if (width % 16 != 0 || width < p.rotary_dim) return false;
+    int32_t split_n = 1;
+    uint16_t lens[4] = {};
+    if (width == 256 && cores >= 3) {
+      split_n = 3;
+      lens[0] = 80;
+      lens[1] = 88;
+      lens[2] = 88;
+    } else if (!decode_iq && width == 128 && cores >= 2) {
+      split_n = 2;
+      lens[0] = 64;
+      lens[1] = 64;
+    } else if (width <= kShortSplitMaxSliceFeatures) {
+      split_n = 1;
+      lens[0] = static_cast<uint16_t>(width);
+    } else {
+      return false;
+    }
+    // Dedicated Decode IQ heads are normalized locally. Keep them in their
+    // own cluster so they never delay a split Q/K reduction.
+    const bool local_iq = decode_iq && head_role(id) == 2;
+    if (local_iq && id == p.q_heads + p.kv_heads && next_core_in_cluster > 0) {
+      ++next_cluster;
+      next_core_in_cluster = 0;
+    }
+    if (next_core_in_cluster + split_n > cores) {
+      ++next_cluster;
+      next_core_in_cluster = 0;
+      next_norm_group = 1;
+    }
+    if (next_cluster >= clusters) return false;
+    uint8_t mask = 0;
+    for (int32_t k = 0; k < split_n; ++k) {
+      mask |= static_cast<uint8_t>(1u << (next_core_in_cluster + k));
+    }
+    uint16_t f_start = 0;
+    for (int32_t k = 0; k < split_n; ++k) {
+      const int32_t ipu = next_cluster * cores + (next_core_in_cluster + k);
+      ShortSlice s{};
+      s.head_id = static_cast<int16_t>(id);
+      s.feat_start = f_start;
+      s.feat_len = lens[k];
+      s.norm_group = local_iq ? 0 : static_cast<uint8_t>(next_norm_group);
+      s.group_mask = mask;
+      if (!add_slice(ipu, s)) return false;
+      if (f_start == 0) core_has_rope[ipu] = 1;
+      f_start += lens[k];
+    }
+    if (!local_iq) {
+      plan.cluster_has_norm[next_cluster] = 1;
+    }
+    next_core_in_cluster += split_n;
+    ++next_norm_group;
+    if (next_core_in_cluster >= cores) {
+      ++next_cluster;
+      next_core_in_cluster = 0;
+      next_norm_group = 1;
+    }
+  }
+
+  // Step 2: Collect eligible IPUs for raw heads: all unassigned IPUs PLUS
+  // under-loaded non-RoPE norm IPUs (e.g. IQ[64..128) cores with only 64
+  // features) so max per-IPU features stays <= 88 even when prepare_iq=true!
+  int32_t raw_ipus[kShortSplitMaxTotalCores];
+  int32_t num_raw_ipus = 0;
+  const int32_t total_ipus = clusters * cores;
+  int32_t total_all_features = 0;
+  for (int32_t id = 0; id < heads; ++id) total_all_features += head_width(id);
+  int32_t target =
+      ((total_all_features + total_ipus - 1) / total_ipus + 7) / 8 * 8;
+  if (target < 32) target = 32;
+  if (target > kShortSplitMaxSliceFeatures) return false;
+
+  for (int32_t ipu = 0; ipu < total_ipus; ++ipu) {
+    if (plan.slice_count[ipu] == 0 ||
+        (!core_has_rope[ipu] && core_load[ipu] < target)) {
+      raw_ipus[num_raw_ipus++] = ipu;
+    }
+  }
+  int32_t total_raw_features = 0;
+  for (int32_t id = 0; id < heads; ++id) {
+    if (!needs_norm(id)) total_raw_features += head_width(id);
+  }
+  if (total_raw_features > 0 && num_raw_ipus == 0) return false;
+  if (total_raw_features == 0) return true;
+
+  // Assign raw cache heads (V0, IK) first onto clean empty cores with >=64
+  // feature (128B) alignment to eliminate partial-line invalid_write_ratio,
+  // then distribute Gate / raw IQ across remaining capacity.
+  for (int32_t pass = 0; pass < 3; ++pass) {
+    for (int32_t id = 0; id < heads; ++id) {
+      if (needs_norm(id)) continue;
+      const int32_t role = head_role(id);
+      const bool is_cache_head = (role == 1 || role == 3 || role == 5);
+      const int32_t width = head_width(id);
+      if (pass == 0 && !is_cache_head) continue;
+      if (pass == 1 && (is_cache_head || width <= 128)) continue;
+      if (pass == 2 && (is_cache_head || width > 128)) continue;
+      int32_t f_start = 0;
+      int32_t rem = width;
+      while (rem > 0) {
+        int32_t best_idx = -1;
+        int32_t best_score = std::numeric_limits<int32_t>::max();
+        for (int32_t i = 0; i < num_raw_ipus; ++i) {
+          const int32_t ipu = raw_ipus[i];
+          if (plan.slice_count[ipu] >= kShortSplitMaxSlicesPerCore) continue;
+          if (core_load[ipu] >= kShortSplitMaxSliceFeatures) continue;
+          // Prefer empty cores (0 slices), lower load, and non-cache cores for
+          // cache heads.
+          const int32_t score =
+              core_load[ipu] * 8 + plan.slice_count[ipu] * 4 +
+              ((is_cache_head && core_writes_cache[ipu]) ? 64 : 0);
+          if (score < best_score) {
+            best_score = score;
+            best_idx = ipu;
+          }
+        }
+        if (best_idx < 0) return false;
+        const int32_t best_load = core_load[best_idx];
+        int32_t cap = target - best_load;
+        if (cap <= 0) cap = kShortSplitMaxSliceFeatures - best_load;
+        if (cap <= 0) return false;
+        int32_t chunk = std::min(rem, cap);
+        // For raw IK (128) on an empty core, split 64+64 (128B aligned).
+        if (role == 3 && best_load == 0 && rem == 128) {
+          int32_t empty_cnt = 0;
+          for (int32_t i = 0; i < num_raw_ipus; ++i) {
+            if (core_load[raw_ipus[i]] == 0) ++empty_cnt;
+          }
+          if (empty_cnt >= 2) chunk = 64;
+        } else if (role == 5 && best_load == 0 && rem == 256 && target >= 88) {
+          // V0 (256): split 88 + 88 + 80 (all >= 160B, 0% invalid write).
+          chunk = 88;
+        } else if (best_load == 0 && width == 128 && rem == 128) {
+          int32_t empty_cnt = 0;
+          for (int32_t i = 0; i < num_raw_ipus; ++i) {
+            if (core_load[raw_ipus[i]] == 0) ++empty_cnt;
+          }
+          if (empty_cnt >= 2 && total_raw_features <= num_raw_ipus * target) {
+            chunk = 64;
+          }
+        }
+        // Keep chunks aligned to 8 features (16B BF16, 32B FP32).
+        if (chunk < rem && chunk >= 8) {
+          chunk = (chunk / 8) * 8;
+        }
+        ShortSlice s{};
+        s.head_id = static_cast<int16_t>(id);
+        s.feat_start = static_cast<uint16_t>(f_start);
+        s.feat_len = static_cast<uint16_t>(chunk);
+        s.norm_group = 0;
+        s.group_mask = 0;
+        s.flags = (role == 3 && f_start == 0) ? kSliceFlagWriteIndexRope : 0;
+        if (!add_slice(best_idx, s)) return false;
+        f_start += chunk;
+        rem -= chunk;
+      }
+    }
+  }
+  return true;
+}
+
+bool build_short_cluster_plan(const QsaProjectionParams& p,
+                              int32_t cores,
+                              int32_t clusters,
+                              ShortClusterPlan& plan) {
+  if (cores <= 0 || cores > kShortSplitMaxCoresPerCluster || clusters <= 0 ||
+      clusters > kShortSplitMaxClusters || p.rotary_dim > kMaxDim / 2) {
+    return false;
+  }
+  plan = {};
+  plan.num_clusters = clusters;
+  plan.cores_per_cluster = cores;
+
+  const int32_t heads = 2 * p.q_heads + 2 * p.kv_heads + p.index_heads + 1;
+  auto head_width = [&](int32_t id) -> int32_t {
+    if (id < p.q_heads + p.kv_heads) return p.dim;
+    if (id < p.q_heads + p.kv_heads + p.index_heads + 1) return p.index_dim;
+    return p.dim;
+  };
+  auto head_role = [&](int32_t id) -> int32_t {
+    if (id < p.q_heads) return 0;
+    id -= p.q_heads;
+    if (id < p.kv_heads) return 1;
+    id -= p.kv_heads;
+    if (id < p.index_heads) return 2;
+    id -= p.index_heads;
+    if (id == 0) return 3;
+    --id;
+    if (id < p.q_heads) return 4;
+    return 5;
+  };
+  auto needs_norm = [&](int32_t id) -> bool {
+    const int32_t role = head_role(id);
+    return role <= 1 || (role == 2 && p.prepare_index_query);
+  };
+
+  int32_t cluster_load[kShortSplitMaxClusters] = {};
+  uint8_t cluster_writes_cache[kShortSplitMaxClusters] = {};
+  int32_t total_features = 0;
+  for (int32_t id = 0; id < heads; ++id) total_features += head_width(id);
+  const int32_t target =
+      ((total_features + clusters - 1) / clusters + 31) / 32 * 32;
+  if (target > kShortClusterMaxSramFeatures) return false;
+
+  auto add_cluster_slice = [&](int32_t c, ShortSlice s) -> bool {
+    if (plan.slice_count[c] >= kShortSplitMaxSlicesPerCore) return false;
+    if (cluster_load[c] + s.feat_len > kShortClusterMaxSramFeatures) {
+      return false;
+    }
+    plan.slices[c][plan.slice_count[c]++] = s;
+    cluster_load[c] += s.feat_len;
+    const int32_t r = head_role(s.head_id);
+    if (r == 1 || r == 3 || r == 5) cluster_writes_cache[c] = 1;
+    return true;
+  };
+
+  // Step 1: Place whole norm heads (wider first) onto least-loaded clusters.
+  for (int32_t pass = 0; pass < 2; ++pass) {
+    for (int32_t id = 0; id < heads; ++id) {
+      if (!needs_norm(id)) continue;
+      const int32_t width = head_width(id);
+      if ((pass == 0 && width <= 128) || (pass == 1 && width > 128)) continue;
+      if (width > kMaxDim || width % 32 != 0) return false;
+      int32_t best_c = -1;
+      int32_t best_load = std::numeric_limits<int32_t>::max();
+      for (int32_t c = 0; c < clusters; ++c) {
+        if (plan.slice_count[c] >= kShortSplitMaxSlicesPerCore) continue;
+        if (cluster_load[c] < best_load) {
+          best_load = cluster_load[c];
+          best_c = c;
+        }
+      }
+      if (best_c < 0) return false;
+      ShortSlice s{};
+      s.head_id = static_cast<int16_t>(id);
+      s.feat_start = 0;
+      s.feat_len = static_cast<uint16_t>(width);
+      s.norm_group = 1;
+      if (!add_cluster_slice(best_c, s)) return false;
+    }
+  }
+
+  // Step 2: Place raw cache heads (V0, IK) first onto non-cache clusters
+  // (max 128 features per chunk so cache clusters stay <= 320 features), then
+  // distribute Gate / raw IQ with +32 effective load penalty on cache-writing
+  // clusters so cache clusters (320 feat + scatter) balance non-cache clusters
+  // (352 feat).
+  for (int32_t pass = 0; pass < 3; ++pass) {
+    for (int32_t id = 0; id < heads; ++id) {
+      if (needs_norm(id)) continue;
+      const int32_t width = head_width(id);
+      const int32_t role = head_role(id);
+      const bool is_cache = (role == 1 || role == 3 || role == 5);
+      if (pass == 0 && !is_cache) continue;
+      if (pass == 1 && (is_cache || width <= 128)) continue;
+      if (pass == 2 && (is_cache || width > 128)) continue;
+      int32_t f_start = 0;
+      int32_t rem = width;
+      while (rem > 0) {
+        int32_t best_c = -1;
+        int32_t best_score = std::numeric_limits<int32_t>::max();
+        for (int32_t c = 0; c < clusters; ++c) {
+          if (plan.slice_count[c] >= kShortSplitMaxSlicesPerCore) continue;
+          if (cluster_load[c] >= kShortClusterMaxSramFeatures) continue;
+          const int32_t eff_load =
+              cluster_load[c] + (cluster_writes_cache[c] ? 32 : 0);
+          const int32_t score =
+              eff_load * 8 + plan.slice_count[c] * 2 +
+              ((is_cache && cluster_writes_cache[c]) ? 4096 : 0);
+          if (score < best_score) {
+            best_score = score;
+            best_c = c;
+          }
+        }
+        if (best_c < 0) return false;
+        const int32_t eff_load =
+            cluster_load[best_c] + (cluster_writes_cache[best_c] ? 32 : 0);
+        int32_t cap = target - eff_load;
+        if (cap <= 0) cap = kShortClusterMaxSramFeatures - cluster_load[best_c];
+        if (cap <= 0) return false;
+        int32_t chunk = std::min(rem, cap);
+        if (is_cache && rem == 256 && chunk > 128) {
+          chunk = 128;
+        }
+        chunk = (chunk / 32) * 32;
+        if (chunk <= 0) chunk = std::min(rem, 32);
+        ShortSlice s{};
+        s.head_id = static_cast<int16_t>(id);
+        s.feat_start = static_cast<uint16_t>(f_start);
+        s.feat_len = static_cast<uint16_t>(chunk);
+        s.norm_group = 0;
+        s.flags = (role == 3 && f_start == 0) ? kSliceFlagWriteIndexRope : 0;
+        if (!add_cluster_slice(best_c, s)) return false;
+        f_start += chunk;
+        rem -= chunk;
+      }
+    }
+  }
+  return true;
+}
+template <int32_t Rows, QsaCpHeads Branch>
+void launch_cp_tile(cnrtQueue_t queue, const QsaProjectionParams& p) {
+  constexpr int32_t kCores = 4;
+  constexpr int32_t kRowSpan = Rows * kCores;
+  const int64_t heads = 2 * p.q_heads + p.index_heads + 3;
+  const int64_t jobs = (Branch == QsaCpHeads::CACHE ? 3 : heads - 3) *
+                       ((p.rows + kRowSpan - 1) / kRowSpan);
+  cnrtDim3_t grid = {
+      kCores, static_cast<uint32_t>(std::min<int64_t>(jobs, 8)), 1};
+  projection_prepare_device_wide<Rows,
+                                 256,
+                                 kCores,
+                                 static_cast<int32_t>(Branch)>
+      <<<grid, cnrtFuncTypeUnion1, queue>>>(p, jobs, heads);
+}
+}  // namespace
+
+bool launch_qsa_decode_projection(cnrtQueue_t queue,
+                                  const QsaProjectionParams& p) {
+  if (p.hidden == 2048) {
+    const int64_t heads = 2 * p.q_heads + p.index_heads + 3;
+    if (p.rows == 1 && p.q_heads == 8 && p.dim == 256 && p.index_dim == 128) {
+      const int64_t batches = (heads + 3) / 4;
+      cnrtDim3_t tile = {4, static_cast<uint32_t>(batches), 1};
+      projection_prepare_device<16, true, 512, 4, true>
+          <<<tile, cnrtFuncTypeUnion1, queue>>>(p, batches, heads);
+      return true;
+    }
+    const int64_t jobs = heads * ((p.rows + 63) / 64);
+    cnrtDim3_t grid = {static_cast<uint32_t>(jobs), 1, 1};
+    projection_prepare_device_short<64, 512, 4, 128>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(p, jobs, heads);
+    return true;
+  }
+  ShortSplitPlan plan;
+  if (!build_short_split_plan(p, 4, 8, plan, true)) {
+    return false;
+  }
+  cnrtDim3_t grid = {4, 8, 1};
+  projection_prepare_device_short<64, 2560, 32, true>
+      <<<grid, cnrtFuncTypeUnion1, queue>>>(p, plan);
+  return true;
+}
+
+void launch_qsa_cp_projection(cnrtQueue_t queue,
+                              const QsaProjectionParams& p,
+                              QsaCpHeads heads) {
+  if (heads == QsaCpHeads::CACHE) {
+    if (p.rows == 2048) {
+      launch_cp_tile<64, QsaCpHeads::CACHE>(queue, p);
+    } else {
+      launch_cp_tile<128, QsaCpHeads::CACHE>(queue, p);
+    }
+  } else if (p.rows == 1024 || (p.rows == 2048 && p.q_heads == 3)) {
+    launch_cp_tile<128, QsaCpHeads::LOCAL>(queue, p);
+  } else {
+    launch_cp_tile<224, QsaCpHeads::LOCAL>(queue, p);
+  }
+}
+
+void launch_qsa_projection(cnrtQueue_t queue,
+                           const QsaProjectionParams& p,
+                           int32_t cores,
+                           int32_t clusters,
+                           int32_t sram_bytes,
+                           int32_t wram_bytes,
+                           int32_t nram_bytes) {
+  const int64_t heads =
+      2 * int64_t{p.q_heads} + 2 * p.kv_heads + p.index_heads + 1;
+  if (p.hidden == 2048 && p.q_heads == 8 && p.kv_heads == 1 && p.dim == 256 &&
+      p.index_dim == 128 && p.index_heads == 4 && p.rotary_dim == 64 &&
+      !p.dense_cache && !p.prepare_index_query && p.rows >= 2 &&
+      p.rows <= 128 && cores == 4 && clusters == 8 && nram_bytes >= 524288 &&
+      wram_bytes >= 262144) {
+    // Keep the general projection's raw IQ output. Its 16-row reference
+    // uses a different reduction for a final single row, including raw
+    // gates and cache values. Preserve that row with the B1 launcher.
+    QsaProjectionParams prefix = p;
+    const bool single_tail = p.rows % 16 == 1;
+    prefix.rows -= single_tail ? 1 : 0;
+    const int64_t jobs = heads * ((prefix.rows + 63) / 64);
+    cnrtDim3_t grid = {static_cast<uint32_t>(jobs), 1, 1};
+    projection_prepare_device_short<64, 512, 4, 128, false>
+        <<<grid, cnrtFuncTypeBlock, queue>>>(prefix, jobs, heads);
+    if (single_tail) {
+      QsaProjectionParams tail = p;
+      tail.rows = 1;
+      for (View* view : {&tail.input, &tail.cosine, &tail.sine}) {
+        view->data = static_cast<bfloat16_t*>(view->data) +
+                     prefix.rows * view->stride[0];
+      }
+      const int64_t slot_bytes =
+          p.slots.int64 ? sizeof(int64_t) : sizeof(int32_t);
+      tail.slots.data = static_cast<uint8_t*>(p.slots.data) +
+                        prefix.rows * p.slots.stride[0] * slot_bytes;
+      const int64_t q_offset = prefix.rows * p.q_heads * p.dim;
+      tail.query = static_cast<bfloat16_t*>(p.query) + q_offset;
+      tail.gate = static_cast<bfloat16_t*>(p.gate) + q_offset;
+      tail.index_query = static_cast<bfloat16_t*>(p.index_query) +
+                         prefix.rows * p.index_heads * p.index_dim;
+      launch_qsa_decode_projection(queue, tail);
+    }
+    return;
+  }
+  constexpr int32_t kWideRows = 224;
+  constexpr int32_t kWideKTile = 256;
+  constexpr int32_t kWideCapacity = 4;
+  constexpr int32_t kWideSramBytes = 2 * (kMaxDim + kWideRows * kWideCapacity) *
+                                     kWideKTile * sizeof(bfloat16_t);
+  constexpr int32_t kWideNramBytes =
+      (2 * kWideRows * kMaxDim + 2 * kMaxDim + kWideRows) * sizeof(float) +
+      kWideRows * sizeof(int64_t) + kRopeScratchBytes;
+  constexpr int32_t kShortRows = 64;
+  constexpr int32_t kShortKTile = 320;
+  constexpr int32_t kShortKBlocks = 8;
+  constexpr int32_t kShortNramBytes =
+      2 * kMaxDim * kShortKTile * sizeof(bfloat16_t) +
+      kShortRows * kMaxDim * (sizeof(float) + sizeof(bfloat16_t)) +
+      (kMaxDim + kShortRows) * sizeof(float) + kShortRows * sizeof(int64_t) +
+      kRopeScratchBytes;
+  constexpr int32_t kShortWramBytes =
+      kShortKBlocks * kShortRows * kShortKTile * sizeof(bfloat16_t);
+  constexpr int32_t kShortLongK = kShortKBlocks * kShortKTile;
+  constexpr int32_t kShortFeatures = kMaxDim / kShortKBlocks;
+  constexpr int32_t kShortLongKBlocks = 1;
+  // v011: Feature-split 32-IPU whole-K Union1 kernel for T <= 64 with 16-feat
+  // (80KB) weight tiles to halve prologue wait and improve IO/compute overlap.
+  constexpr int32_t kShortSplitFeatures = 16;
+  constexpr int32_t kShortSplitNramBytes =
+      2 * kShortSplitFeatures * kShortLongK * sizeof(bfloat16_t) +
+      kShortRows * kShortSplitMaxSliceFeatures *
+          (sizeof(float) + sizeof(bfloat16_t)) +
+      (kShortSplitMaxSliceFeatures + kShortRows * 5) * sizeof(float) +
+      kShortRows * sizeof(int64_t) + kRopeScratchBytes;
+  constexpr int32_t kShortSplitSramBytes =
+      kShortRows * kShortLongK * sizeof(bfloat16_t) +
+      kShortSplitMaxCoresPerCluster * kShortRows * sizeof(float);
+  if (p.rows <= kShortRows && p.hidden == kShortLongK &&
+      p.rotary_dim <= kMaxDim / 2 && nram_bytes >= kShortSplitNramBytes &&
+      wram_bytes >= kShortWramBytes && sram_bytes >= kShortSplitSramBytes) {
+    ShortSplitPlan plan;
+    if (build_short_split_plan(p, cores, clusters, plan)) {
+      int32_t active_clusters = 0;
+      for (int32_t c = 0; c < plan.num_clusters; ++c) {
+        bool used = false;
+        for (int32_t k = 0; k < plan.cores_per_cluster; ++k) {
+          if (plan.slice_count[c * plan.cores_per_cluster + k] > 0) used = true;
+        }
+        if (used) active_clusters = c + 1;
+      }
+      if (active_clusters > 0) {
+        cnrtDim3_t grid = {static_cast<uint32_t>(cores),
+                           static_cast<uint32_t>(active_clusters),
+                           1};
+        projection_prepare_device_short<kShortRows,
+                                        kShortLongK,
+                                        kShortSplitFeatures>
+            <<<grid, cnrtFuncTypeUnion1, queue>>>(p, plan);
+        return;
+      }
+    }
+  }
+  // v008: Full-SRAM weight streaming Union1 kernel for 65 <= T < 224.
+  constexpr int32_t kShortClusterSramBytes =
+      kShortClusterMaxSramFeatures * kShortLongK * sizeof(bfloat16_t);
+  constexpr int32_t kShortClusterNramBytes =
+      2 * kShortFeatures * kShortLongK * sizeof(bfloat16_t) +
+      kShortRows * kMaxDim * (sizeof(float) + sizeof(bfloat16_t)) +
+      (kMaxDim + kShortRows) * sizeof(float) +
+      2 * kShortRows * sizeof(int64_t) + 32 + kRopeScratchBytes;
+  if (p.rows > kShortRows && p.rows < kWideRows &&
+      p.rows <= int64_t{kShortRows} * cores && p.hidden == kShortLongK &&
+      p.rotary_dim <= kMaxDim / 2 && nram_bytes >= kShortClusterNramBytes &&
+      wram_bytes >= kShortWramBytes && sram_bytes >= kShortClusterSramBytes) {
+    ShortClusterPlan cplan;
+    if (build_short_cluster_plan(p, cores, clusters, cplan)) {
+      int32_t active_clusters = 0;
+      for (int32_t c = 0; c < cplan.num_clusters; ++c) {
+        if (cplan.slice_count[c] > 0) active_clusters = c + 1;
+      }
+      if (active_clusters > 0) {
+        cnrtDim3_t grid = {static_cast<uint32_t>(cores),
+                           static_cast<uint32_t>(active_clusters),
+                           1};
+        projection_prepare_device_short<kShortRows, kShortLongK, kShortFeatures>
+            <<<grid, cnrtFuncTypeUnion1, queue>>>(p, cplan);
+        return;
+      }
+    }
+  }
+  if (p.rows <= 32 && p.hidden % kShortLongK == 0 &&
+      p.hidden / kShortLongK <= kShortLongKBlocks &&
+      p.rotary_dim <= kMaxDim / 2 && nram_bytes >= kShortNramBytes &&
+      wram_bytes >= kShortWramBytes) {
+    const int64_t short_jobs = heads * ((p.rows + kShortRows - 1) / kShortRows);
+    if (short_jobs <= std::numeric_limits<uint32_t>::max()) {
+      cnrtDim3_t short_grid = {static_cast<uint32_t>(short_jobs), 1, 1};
+      projection_prepare_device_short<kShortRows,
+                                      kShortLongK,
+                                      kShortLongKBlocks,
+                                      kShortFeatures>
+          <<<short_grid, cnrtFuncTypeBlock, queue>>>(p, short_jobs, heads);
+      return;
+    }
+  }
+  if (p.rows < kWideRows && p.hidden % kShortKTile == 0 &&
+      p.hidden / kShortKTile <= kShortKBlocks && p.rotary_dim <= kMaxDim / 2 &&
+      nram_bytes >= kShortNramBytes && wram_bytes >= kShortWramBytes) {
+    const int64_t short_jobs = heads * ((p.rows + kShortRows - 1) / kShortRows);
+    if (short_jobs <= std::numeric_limits<uint32_t>::max()) {
+      cnrtDim3_t short_grid = {static_cast<uint32_t>(short_jobs), 1, 1};
+      projection_prepare_device_short<kShortRows, kShortKTile, kShortKBlocks>
+          <<<short_grid, cnrtFuncTypeBlock, queue>>>(p, short_jobs, heads);
+      return;
+    }
+  }
+  if (p.rows >= kWideRows && cores <= kWideCapacity &&
+      p.hidden % kWideKTile == 0 && p.rotary_dim <= kMaxDim / 2 &&
+      sram_bytes >= kWideSramBytes && nram_bytes >= kWideNramBytes &&
+      wram_bytes >= 2 * kMaxDim * kWideKTile * sizeof(bfloat16_t)) {
+    const int64_t head_sets = heads;
+    const int64_t row_span = int64_t{kWideRows} * cores;
+    const int64_t jobs = head_sets * ((p.rows + row_span - 1) / row_span);
+    cnrtDim3_t grid = {static_cast<uint32_t>(cores),
+                       static_cast<uint32_t>(std::min<int64_t>(jobs, clusters)),
+                       1};
+    projection_prepare_device_wide<kWideRows, kWideKTile, kWideCapacity>
+        <<<grid, cnrtFuncTypeUnion1, queue>>>(p, jobs, heads);
+    return;
+  }
+  const bool short_queries = p.rows < int64_t{64} * cores;
+  const int64_t head_sets = short_queries ? (heads + cores - 1) / cores : heads;
+  const int64_t row_span = short_queries ? 16 : int64_t{64} * cores;
+  const int64_t jobs = head_sets * ((p.rows + row_span - 1) / row_span);
+  cnrtDim3_t grid = {static_cast<uint32_t>(cores),
+                     static_cast<uint32_t>(std::min<int64_t>(jobs, clusters)),
+                     1};
+  if (short_queries) {
+    // Choose storage buckets from actual runtime resources. Larger K blocks
+    // need fewer drain/refill iterations, without assuming a hardware model.
+    constexpr int32_t kRows = 16;
+    constexpr int32_t kWideK = 512;
+    constexpr int32_t kMiddleK = 256;
+    constexpr int32_t kWideCapacity = 4;
+    constexpr int32_t kMiddleCapacity = 8;
+    constexpr int32_t kWideSram =
+        (kWideCapacity * kMaxDim + kRows) * kWideK * sizeof(bfloat16_t);
+    constexpr int32_t kMiddleSram =
+        (kMiddleCapacity * kMaxDim + kRows) * kMiddleK * sizeof(bfloat16_t);
+    if (cores <= kWideCapacity && p.hidden % kWideK == 0 &&
+        wram_bytes >= kMaxDim * kWideK * sizeof(bfloat16_t) &&
+        sram_bytes >= kWideSram) {
+      projection_prepare_device<kRows, true, kWideK, kWideCapacity>
+          <<<grid, cnrtFuncTypeUnion1, queue>>>(p, jobs, heads);
+    } else if (cores <= kMiddleCapacity && p.hidden % kMiddleK == 0 &&
+               wram_bytes >= kMaxDim * kMiddleK * sizeof(bfloat16_t) &&
+               sram_bytes >= kMiddleSram) {
+      projection_prepare_device<kRows, true, kMiddleK, kMiddleCapacity>
+          <<<grid, cnrtFuncTypeUnion1, queue>>>(p, jobs, heads);
+    } else {
+      projection_prepare_device<kRows, true>
+          <<<grid, cnrtFuncTypeUnion1, queue>>>(p, jobs, heads);
+    }
+  } else {
+    constexpr int32_t kRows = 64;
+    constexpr int32_t kCapacity = 16;
+    constexpr int32_t kWideK = 512;
+    constexpr int32_t kMiddleK = 256;
+    constexpr int32_t kWideSram =
+        (kMaxDim + kRows * kCapacity) * kWideK * sizeof(bfloat16_t);
+    constexpr int32_t kMiddleSram =
+        (kMaxDim + kRows * kCapacity) * kMiddleK * sizeof(bfloat16_t);
+    if (p.hidden % kWideK == 0 &&
+        wram_bytes >= kMaxDim * kWideK * sizeof(bfloat16_t) &&
+        sram_bytes >= kWideSram) {
+      projection_prepare_device<kRows, false, kWideK>
+          <<<grid, cnrtFuncTypeUnion1, queue>>>(p, jobs, heads);
+    } else if (p.hidden % kMiddleK == 0 &&
+               wram_bytes >= kMaxDim * kMiddleK * sizeof(bfloat16_t) &&
+               sram_bytes >= kMiddleSram) {
+      projection_prepare_device<kRows, false, kMiddleK>
+          <<<grid, cnrtFuncTypeUnion1, queue>>>(p, jobs, heads);
+    } else {
+      projection_prepare_device<kRows, false>
+          <<<grid, cnrtFuncTypeUnion1, queue>>>(p, jobs, heads);
+    }
+  }
+}
+namespace {
+constexpr int32_t kTile = 64;
+constexpr int32_t kWidth = 256;
+constexpr int32_t kBytes = kWidth * sizeof(bfloat16_t);
+constexpr int32_t kRecord = 3 * kBytes;
+
+// AllGather is rank-major, slot_mapping is request-major. Read the original
+// restoration permutation and scatter the three fields directly to the
+// native [page,1,token,256] storage.
+__mlu_global__ void restore_cache(const bfloat16_t* gathered,
+                                  const int64_t* restore,
+                                  const int32_t* slots,
+                                  bfloat16_t* key,
+                                  bfloat16_t* value,
+                                  bfloat16_t* index,
+                                  int32_t rows,
+                                  int32_t capacity) {
+  __nram__ uint32_t source[kTile];
+  __nram__ int32_t slot[kTile];
+  __nram__ int32_t valid[kTile];
+  __nram__ int32_t mask[kTile];
+  __nram__ float flags[kTile];
+  __nram__ bfloat16_t data[kTile * 3 * kWidth];
+  for (int32_t start = taskId * kTile; start < rows; start += taskDim * kTile) {
+    const int32_t n = std::min(kTile, rows - start);
+    if (n != kTile) {
+      __bang_write_value(source, kTile, 0u);
+      __bang_write_value(slot, kTile, -1);
+      __sync_compute();
+    }
+    // Row count is bounded by the 32-bit byte-offset requirement below.
+    if (restore != nullptr) {
+      __memcpy_async(source,
+                     restore + start,
+                     sizeof(uint32_t),
+                     GDRAM2NRAM,
+                     sizeof(uint32_t),
+                     sizeof(int64_t),
+                     n - 1);
+    } else {
+      // With a single request rank order equals request order.
+      __memcpy_async(data,
+                     gathered + int64_t{start} * 3 * kWidth,
+                     n * kRecord,
+                     GDRAM2NRAM);
+    }
+    __memcpy_async(slot, slots + start, n * sizeof(int32_t), GDRAM2NRAM);
+    __sync();
+    if (restore != nullptr) {
+      __bang_mul_scalar(source, source, static_cast<uint32_t>(kRecord), kTile);
+      __sync_compute();
+      __gather_async(data, gathered, source, kRecord, GDRAM2NRAM, kRecord, n);
+    }
+    __bang_ge_scalar(valid, slot, 0, kTile);
+    __bang_lt_scalar(mask, slot, capacity, kTile);
+    __bang_band(valid, valid, mask, kTile);
+    __bang_mul(slot, slot, valid, kTile);
+    auto* offsets = reinterpret_cast<uint32_t*>(slot);
+    __bang_mul_scalar(offsets, offsets, static_cast<uint32_t>(kBytes), kTile);
+    __bang_int322float(flags, valid, kTile, 0);
+    __bang_ne_bitindex(reinterpret_cast<float*>(mask), flags, 0.0f, kTile);
+    __sync();
+    __scatter(key, data, offsets, mask, kBytes, NRAM2GDRAM, kRecord, kTile);
+    __scatter(value,
+              data + kWidth,
+              offsets,
+              mask,
+              kBytes,
+              NRAM2GDRAM,
+              kRecord,
+              kTile);
+    __scatter(index,
+              data + 2 * kWidth,
+              offsets,
+              mask,
+              kBytes,
+              NRAM2GDRAM,
+              kRecord,
+              kTile);
+    __sync();
+  }
+}
+}  // namespace
+
+void launch_qsa_cp_restore(cnrtQueue_t queue,
+                           const void* gathered,
+                           const int64_t* restore,
+                           const int32_t* slots,
+                           void* key,
+                           void* value,
+                           void* index,
+                           int32_t rows,
+                           int32_t capacity) {
+  if (rows <= 0 || capacity <= 0 ||
+      static_cast<uint64_t>(capacity) * static_cast<uint64_t>(kBytes) >
+          UINT32_MAX) {
+    return;
+  }
+  cnrtDim3_t grid = {32, 1, 1};
+  restore_cache<<<grid, cnrtFuncTypeBlock, queue>>>(
+      static_cast<const bfloat16_t*>(gathered),
+      restore,
+      slots,
+      static_cast<bfloat16_t*>(key),
+      static_cast<bfloat16_t*>(value),
+      static_cast<bfloat16_t*>(index),
+      rows,
+      capacity);
+}
+
+}  // namespace xllm::kernel::mlu::bangc

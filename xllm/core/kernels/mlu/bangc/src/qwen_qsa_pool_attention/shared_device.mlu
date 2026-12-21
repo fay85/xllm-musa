@@ -1,0 +1,974 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang_math_decls.h>
+#include <mlu.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/launchers.h"
+#pragma bang walign(16)
+
+// Request-union kernel. The span rows of one request share the block table,
+// so the pools selected by any of them are loaded once and scored against
+// all their query heads at the same time: column r * group + g of the score
+// matrix is head g of row r. A per-(key, row) bias holds log2 of the key's
+// multiplicity in that row's expanded selection, or kMasked when the row
+// does not select it, so each column is exactly that row's attention.
+namespace xllm::kernel::mlu::bangc {
+namespace {
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/merge_states.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/scaled_qk.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/value_filter.h"
+
+constexpr int32_t kRowCap = 16;
+// Bias conv input channels per key: kRowCap rows padded to 64 bytes.
+constexpr int32_t kBiasCi = 32;
+constexpr int32_t kIdCap = 512;
+// Pools whose selections are counted at once; a job covers its pool range
+// in chunks of this many pools.
+constexpr int32_t kChunkPools = 512;
+constexpr int32_t kTableCapacity = 4096;
+constexpr int32_t kWork = kRowCap * kIdCap;
+// Bias of keys a row does not select and of tile padding. It absorbs any
+// score of magnitude below about 1e22, so masked keys score -1e30 and lie
+// below every valid score (which may be far below zero). Finite, so that zero
+// one-hot weights never create NaN and score + bias cannot reach -inf. A
+// column whose pass holds only masked keys takes -1e30 as its first
+// reference; its first selected key then rescales those terms by exactly
+// zero. Rows without any selected key in a part store an empty state.
+constexpr float kMasked = -1e30f;
+// Log2 headroom of probabilities above a column's reference maximum.
+constexpr float kReferenceSlack = 64.f;
+// WRAM filters spread over 16 lanes: a [FeatureTile][64] V filter takes
+// one sixteenth of its size per lane, which is the pointer step.
+constexpr int32_t kWramLanes = 16;
+// Floats per (owner, part) stats line: maxima, then sums at kStatSums.
+constexpr int32_t kStatLine = 16;
+constexpr int32_t kStatSums = 8;
+
+template <int32_t FeatureTile,
+          int32_t ColumnCapacity = 64,
+          int32_t PassKeys = 256,
+          int32_t KeyTile = 64>
+__mlu_global__ void qsa_fused_shared(QsaFusedArgs a,
+                                     bfloat16_t* output,
+                                     float* scratch) {
+  if (__is_mpu()) {
+    return;
+  }
+  constexpr int32_t kColCap = ColumnCapacity;
+  constexpr int32_t kPassKeys = PassKeys;
+  constexpr int32_t kTileKeys = KeyTile;
+  constexpr int32_t kPassTiles = kPassKeys / kTileKeys;
+  constexpr int32_t kStages = kPassTiles == 1 ? 1 : 2;
+  constexpr int32_t kFilterCols = (kColCap + 63) / 64 * 64;
+  static_assert(kColCap % 16 == 0 && kPassKeys >= kTileKeys &&
+                kPassKeys % kTileKeys == 0);
+  constexpr int32_t kStageFloats = kStages * kTileKeys * FeatureTile > 4 * kWork
+                                       ? kStages * kTileKeys * FeatureTile
+                                       : 4 * kWork;
+  // One or two [K tile][V tile] stages; chunk preparation scratch before.
+  __nram__ float stage_storage[kStageFloats];
+  // Scores [pass keys][columns]; chunk preparation scratch before.
+  // The same allocation holds four kWork arrays during chunk preparation.
+  constexpr int32_t kScoreFloats =
+      2 * kPassKeys * kColCap > 4 * kWork ? 2 * kPassKeys * kColCap : 4 * kWork;
+  __nram__ float scores[kScoreFloats];
+  __nram__ float accum[kColCap * FeatureTile];
+  // [union pool][kBiasCi] bias of the chunk, [key][kBiasCi] of the pass.
+  __nram__ bfloat16_t bias_rows[kChunkPools * kBiasCi];
+  __nram__ bfloat16_t bias[2 * kPassKeys * kBiasCi];
+  constexpr int32_t kLiveScoreFloats = 2 * kPassKeys * kColCap;
+  constexpr int32_t kProbabilityBytes =
+      kTileKeys * kColCap * sizeof(bfloat16_t);
+  constexpr int32_t kProbabilityFloats =
+      (kProbabilityBytes + sizeof(float) - 1) / sizeof(float);
+  constexpr bool kAliasProbability =
+      kScoreFloats - kLiveScoreFloats >= kProbabilityFloats;
+  __nram__ bfloat16_t
+      probability_storage[kAliasProbability ? 1 : kTileKeys * kColCap];
+  // Chunk preparation is over before PV uses this otherwise unused score
+  // suffix. Both active FP32 pass matrices precede this BF16 region.
+  bfloat16_t* prob_keys =
+      kAliasProbability
+          ? reinterpret_cast<bfloat16_t*>(scores + kLiveScoreFloats)
+          : probability_storage;
+  __nram__ bfloat16_t prob_cols[kColCap * kTileKeys];
+  __nram__ bfloat16_t onehot[kColCap * kBiasCi];
+  // Chunk padding may read one page group past the prefix.
+  __nram__ int32_t table_prefix[kTableCapacity + 64];
+  __nram__ int32_t visible_rows[kRowCap];
+  __nram__ int32_t tail_position[kRowCap];
+  __nram__ float row_high[kRowCap];
+  __nram__ float row_base[kRowCap];
+  __nram__ float pass_max[kColCap];
+  __nram__ float pass_sum[kColCap];
+  __nram__ float running_max[kColCap];
+  __nram__ float denominator[kColCap];
+  __nram__ float rescale[kColCap];
+  // Nonzero once row r has a selected key on a valid page in this part.
+  __nram__ float row_valid[kRowCap];
+  __nram__ float chunk_valid[kRowCap];
+  __nram__ float stats[kRowCap * kStatLine];
+  __nram__ float any_row[kChunkPools];
+  __nram__ float flags[kChunkPools];
+  __nram__ float pool_index[kChunkPools];
+  __nram__ float union_pools[kChunkPools];
+  __nram__ int32_t pool_seq[kChunkPools];
+  __nram__ int32_t ints[kChunkPools];
+  __nram__ int32_t pages[kChunkPools];
+  __nram__ int32_t temp[kChunkPools];
+  __nram__ int32_t union_pages[kChunkPools];
+  __nram__ uint32_t run_offsets[kChunkPools];
+  __nram__ uint32_t kv_offsets[2 * kChunkPools];
+  constexpr int32_t kFilterStride = kTileKeys * FeatureTile / kWramLanes;
+  __wram__ bfloat16_t value_filters[2 * kPassTiles * kTileKeys * FeatureTile];
+  // WRAM Cout storage rounds up to 64 even when only 96 columns are live.
+  __wram__ bfloat16_t query_filter[kFilterCols * FeatureTile];
+  __wram__ bfloat16_t onehot_filter[kFilterCols * kBiasCi];
+
+  // Chunk preparation views.
+  auto* ids_raw = reinterpret_cast<int32_t*>(stage_storage);  // [row][id]
+  auto* query_staging = reinterpret_cast<bfloat16_t*>(stage_storage + kWork);
+  float* ids_t = stage_storage + 2 * kWork;  // [id][kRowCap]
+  float* work_a = stage_storage + 3 * kWork;
+  float* work_b = scores;
+  float* compact = scores + kWork;
+  float* counts = scores + 2 * kWork;    // [row][chunk_pad]
+  float* counts_t = scores + 3 * kWork;  // [kChunkPools][row]
+  auto* counts_bf = reinterpret_cast<bfloat16_t*>(compact);
+
+  const int32_t span = a.cohort_rows > 0 ? a.cohort_rows : a.span;
+  const int32_t cohorts = a.span / span;
+  const int32_t group = a.heads / a.kv_heads;
+  const int32_t used_cols = span * group;
+  const int32_t cols = (used_cols + 15) / 16 * 16;
+  const int32_t pool = 1 << a.pool_shift;
+  const int32_t pool_mask = pool - 1;
+  const int32_t pools_per_page_shift = a.page_shift - a.pool_shift;
+  const int32_t pass_pools = kPassKeys >> a.pool_shift;
+  const int32_t tile_pools = kTileKeys >> a.pool_shift;
+  const int32_t id_pad = std::max(64, (a.id_columns + 63) / 64 * 64);
+  const int32_t id_count = kRowCap * id_pad;
+  const int32_t parts = a.parts;
+  const int64_t requests = a.rows / a.span;
+  const int64_t jobs = requests * cohorts * a.kv_heads * parts;
+  const int64_t owners = a.rows * a.kv_heads;
+  // States [owner][part][group][FeatureTile], then one 64-byte line of
+  // maxima and sums per (owner, part): parts never share a line.
+  float* scratch_stats = scratch + owners * parts * group * FeatureTile;
+  const int32_t run_bytes = pool * a.dim * sizeof(bfloat16_t);
+  const int32_t run_stride = pool * FeatureTile * sizeof(bfloat16_t);
+  const bool key_first = a.key.data <= a.value.data;
+  const void* kv_base = key_first ? a.key.data : a.value.data;
+  const uint32_t kv_delta = static_cast<uint32_t>(
+      key_first ? static_cast<const uint8_t*>(a.value.data) -
+                      static_cast<const uint8_t*>(a.key.data)
+                : static_cast<const uint8_t*>(a.key.data) -
+                      static_cast<const uint8_t*>(a.value.data));
+  const int32_t blocks_cap =
+      static_cast<int32_t>(std::min<int64_t>(a.table_columns, INT32_MAX));
+
+  // Column c = r * group + g selects bias channel r.
+  __bang_write_value(onehot, kColCap * kBiasCi, static_cast<bfloat16_t>(0));
+  // Channels past kRowCap stay zero.
+  __bang_write_value(
+      bias_rows, kChunkPools * kBiasCi, static_cast<bfloat16_t>(0));
+  __bang_incseq(pool_seq, kChunkPools);
+  __bang_int322float(pool_index, pool_seq, kChunkPools, 0);
+  __sync_compute();
+  for (int32_t c = 0; c < used_cols; ++c) {
+    onehot[c * kBiasCi + c / group] = static_cast<bfloat16_t>(1.0f);
+  }
+  __bang_load_matrix(onehot_filter,
+                     onehot,
+                     NRAM2WRAM,
+                     kColCap,
+                     kBiasCi,
+                     kBiasCi * sizeof(bfloat16_t),
+                     false);
+
+  for (int64_t job = taskId; job < jobs; job += taskDim) {
+    const int64_t owner_group = job / parts;
+    const int32_t part = job % parts;
+    const int64_t query_cohort = owner_group / a.kv_heads;
+    const int64_t request = query_cohort / cohorts;
+    const int32_t cohort = query_cohort % cohorts;
+    const int32_t kv_head = owner_group % a.kv_heads;
+    const int64_t row0 = request * a.span + cohort * span;
+    const auto* table_row =
+        static_cast<const int32_t*>(a.table.data) + request * a.table.stride[0];
+    const auto* ids_row =
+        static_cast<const int32_t*>(a.ids.data) + row0 * a.ids.stride[0];
+    auto load_ids = [&]() {
+      if (a.id_columns > 0) {
+        __memcpy_async(ids_raw,
+                       ids_row,
+                       a.id_columns * sizeof(int32_t),
+                       GDRAM2NRAM,
+                       id_pad * sizeof(int32_t),
+                       a.ids.stride[0] * sizeof(int32_t),
+                       span - 1);
+      }
+    };
+
+    // Metadata, ids and query rows of the request in one IO round trip.
+    __bang_write_value(ids_raw, id_count, -1);
+    __bang_write_value(
+        query_staging, cols * FeatureTile, static_cast<bfloat16_t>(0));
+    __sync_compute();
+    __memcpy_async(visible_rows,
+                   static_cast<const int32_t*>(a.visible.data) +
+                       row0 * a.visible.stride[0],
+                   sizeof(int32_t),
+                   GDRAM2NRAM,
+                   sizeof(int32_t),
+                   a.visible.stride[0] * sizeof(int32_t),
+                   span - 1);
+    load_ids();
+    const int64_t table_entries =
+        std::min<int64_t>(a.table_columns, kTableCapacity);
+    if (table_entries > 0) {
+      if (a.table.stride[1] == 1) {
+        __memcpy_async(table_prefix,
+                       table_row,
+                       table_entries * sizeof(int32_t),
+                       GDRAM2NRAM);
+      } else {
+        __memcpy_async(table_prefix,
+                       table_row,
+                       sizeof(int32_t),
+                       GDRAM2NRAM,
+                       sizeof(int32_t),
+                       a.table.stride[1] * sizeof(int32_t),
+                       table_entries - 1);
+      }
+    }
+    // [row][head][feature] rows of this KV head.
+    __memcpy_async(query_staging,
+                   static_cast<const bfloat16_t*>(a.query.data) +
+                       row0 * a.query.stride[0] +
+                       kv_head * group * a.query.stride[1],
+                   a.dim * sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   FeatureTile * sizeof(bfloat16_t),
+                   group - 1,
+                   group * FeatureTile * sizeof(bfloat16_t),
+                   span - 1,
+                   a.query.stride[1] * sizeof(bfloat16_t),
+                   group - 1,
+                   a.query.stride[0] * sizeof(bfloat16_t),
+                   span - 1);
+    __bang_write_value(accum, cols * FeatureTile, 0.0f);
+    __bang_write_value(running_max, kColCap, -INFINITY);
+    __bang_write_value(denominator, kColCap, 0.0f);
+    __bang_write_value(row_valid, kRowCap, 0.0f);
+    __sync();
+    __bang_load_matrix(query_filter,
+                       query_staging,
+                       NRAM2WRAM,
+                       cols,
+                       FeatureTile,
+                       FeatureTile * sizeof(bfloat16_t),
+                       false);
+
+    int32_t max_visible = 0;
+    for (int32_t r = 0; r < span; ++r) {
+      max_visible = std::max(max_visible, visible_rows[r]);
+    }
+    int64_t total_pools =
+        max_visible > 0
+            ? ((static_cast<int64_t>(max_visible) + pool_mask) >> a.pool_shift)
+            : 0;
+    total_pools = std::min<int64_t>(
+        total_pools, static_cast<int64_t>(blocks_cap) << pools_per_page_shift);
+    const bool table_in_nram =
+        ((total_pools + (1 << pools_per_page_shift) - 1) >>
+         pools_per_page_shift) <= kTableCapacity;
+    const int64_t part_begin = total_pools * part / parts;
+    const int64_t part_end = total_pools * (part + 1) / parts;
+    bool first_pass = true;
+
+    for (int64_t chunk = part_begin; chunk < part_end; chunk += kChunkPools) {
+      const int32_t begin = static_cast<int32_t>(chunk);
+      const int32_t chunk_pools = static_cast<int32_t>(
+          std::min<int64_t>(kChunkPools, part_end - chunk));
+      const int32_t chunk_pad = (chunk_pools + 63) / 64 * 64;
+      if (chunk != part_begin) {
+        // Streaming reused the preparation scratch.
+        __sync();
+        __bang_write_value(ids_raw, id_count, -1);
+        __sync_compute();
+        load_ids();
+        __sync_io();
+      }
+      // ---- Count each row's selections of the chunk pools. ----
+      // Row r keeps ids in [begin, begin + row_high[r]]; ids past its
+      // visible tail and all ids of dense rows are not selections.
+      for (int32_t r = 0; r < kRowCap; ++r) {
+        int32_t high = -1;
+        if (r < span) {
+          const int32_t visible = visible_rows[r];
+          const int32_t complete = visible > 0 ? visible >> a.pool_shift : 0;
+          if (visible > 0 && complete > a.candidates) {
+            high = std::min(chunk_pools - 1,
+                            ((visible - 1) >> a.pool_shift) - begin);
+          }
+        }
+        row_high[r] = static_cast<float>(high);
+        row_base[r] = static_cast<float>(r * chunk_pad);
+      }
+      __bang_write_value(counts, kRowCap * chunk_pad, 0.0f);
+      int32_t selected = 0;
+      if (a.id_columns > 0) {
+        __bang_int322float(work_a, ids_raw, id_count, 0);
+        __bang_transpose(ids_t, work_a, kRowCap, id_pad);
+        __bang_sub_scalar(work_b, ids_t, static_cast<float>(begin), id_count);
+        __bang_ge_scalar(work_a, work_b, 0.0f, id_count);
+        __bang_cycle_le(compact, work_b, row_high, id_count, kRowCap);
+        __bang_mul(work_a, work_a, compact, id_count);
+        __bang_cycle_add(work_b, work_b, row_base, id_count, kRowCap);
+        selected = __bang_filter(compact, work_b, work_a, id_count);
+      }
+      auto* offsets = reinterpret_cast<int32_t*>(work_a);
+      if (selected > 0) {
+        // Ones scattered into the (row, pool) slots; equal slots collapse,
+        // which the nonzero count detects.
+        __bang_float2int32(offsets, compact, selected, 0);
+        __bang_mul_scalar(offsets, offsets, 4, selected);
+        __bang_write_value(work_b, selected, 1.0f);
+        __sync_compute();
+        __scatter(counts,
+                  work_b,
+                  reinterpret_cast<uint32_t*>(offsets),
+                  sizeof(float),
+                  NRAM2NRAM,
+                  sizeof(float),
+                  selected);
+        __sync_move();
+        const int32_t distinct = __bang_count(counts, kRowCap * chunk_pad);
+        if (distinct != selected) {
+          __bang_write_value(counts, kRowCap * chunk_pad, 0.0f);
+          __sync_compute();
+          for (int32_t k = 0; k < selected; ++k) {
+            counts[offsets[k] / 4] += 1.0f;
+          }
+        }
+      }
+      __sync_compute();
+      for (int32_t r = 0; r < span; ++r) {
+        const int32_t visible = visible_rows[r];
+        tail_position[r] = -1;
+        if (visible <= 0) {
+          continue;
+        }
+        const int32_t complete = visible >> a.pool_shift;
+        if (complete <= a.candidates) {
+          // Dense: every pool up to and including the partial tail.
+          const int32_t end = std::min<int64_t>(
+              ((visible + pool_mask) >> a.pool_shift) - chunk, chunk_pools);
+          if (end > 0) {
+            __bang_write_value(counts + r * chunk_pad, end, 1.0f);
+          }
+        } else if ((visible & pool_mask) && complete >= chunk &&
+                   complete < chunk + chunk_pools) {
+          // The partial tail is appended once after the candidates.
+          __sync_compute();
+          counts[r * chunk_pad + complete - begin] += 1.0f;
+        }
+      }
+      // ---- Union of the chunk pools with a valid page. ----
+      // Pools past chunk_pools have no selections; total_pools keeps the
+      // chunk inside the table.
+      __bang_maxpool(any_row, counts, chunk_pad, kRowCap, 1, kRowCap, 1, 1, 1);
+      __bang_add_scalar(ints, pool_seq, begin, chunk_pad);
+      __bang_sra(ints, ints, pools_per_page_shift, chunk_pad);
+      if (table_in_nram) {
+        __bang_mul_scalar(
+            ints, ints, static_cast<int32_t>(sizeof(int32_t)), chunk_pad);
+        __sync_compute();
+        __gather(pages,
+                 table_prefix,
+                 reinterpret_cast<uint32_t*>(ints),
+                 sizeof(int32_t),
+                 NRAM2NRAM,
+                 sizeof(int32_t),
+                 chunk_pad);
+        __sync_move();
+      } else {
+        __bang_lt_scalar(temp, ints, blocks_cap, chunk_pad);
+        __bang_mul(ints, ints, temp, chunk_pad);
+        __bang_mul_scalar(
+            ints,
+            ints,
+            static_cast<int32_t>(a.table.stride[1] * sizeof(int32_t)),
+            chunk_pad);
+        __sync_compute();
+        __gather(pages,
+                 table_row,
+                 reinterpret_cast<uint32_t*>(ints),
+                 sizeof(int32_t),
+                 GDRAM2NRAM,
+                 sizeof(int32_t),
+                 chunk_pad);
+        __sync_io();
+      }
+      __bang_ge_scalar(ints, pages, 0, chunk_pad);
+      __bang_int322float(flags, ints, chunk_pad, 0);
+      __bang_gt_scalar(any_row, any_row, 0.0f, chunk_pad);
+      __bang_mul(flags, flags, any_row, chunk_pad);
+      const int32_t union_count =
+          __bang_filter(union_pools, pool_index, flags, chunk_pad);
+      if (union_count == 0) {
+        continue;
+      }
+      // ---- Per-(union pool, row) bias: max(log2(m), kMasked). ----
+      // Only union pools keep their counts; the others are never gathered.
+      __bang_cycle_mul(counts, counts, flags, kRowCap * chunk_pad, chunk_pad);
+      __bang_transpose(counts_t, counts, kRowCap, chunk_pad);
+      __bang_maxpool(
+          chunk_valid, counts_t, kRowCap, chunk_pad, 1, chunk_pad, 1, 1, 1);
+      __bang_maximum(row_valid, row_valid, chunk_valid, kRowCap);
+      __bang_log2(counts_t, counts_t, kRowCap * chunk_pad);
+      __bang_maximum_scalar(counts_t, counts_t, kMasked, kRowCap * chunk_pad);
+      __bang_float2bfloat16_rn(counts_bf, counts_t, kRowCap * chunk_pad);
+      __bang_float2int32(ints, union_pools, union_count, 0);
+      __bang_mul_scalar(temp,
+                        ints,
+                        kRowCap * static_cast<int32_t>(sizeof(bfloat16_t)),
+                        union_count);
+      __sync_compute();
+      __gather(bias_rows,
+               counts_bf,
+               reinterpret_cast<uint32_t*>(temp),
+               kRowCap * sizeof(bfloat16_t),
+               NRAM2NRAM,
+               kBiasCi * sizeof(bfloat16_t),
+               union_count);
+      __sync_move();
+      __sync_compute();
+      // Union position of each row's partial tail pool. Keep conservative
+      // scalar bounds so passes without any partial tail avoid row scans.
+      int32_t first_tail = union_count;
+      int32_t last_tail = -1;
+      for (int32_t r = 0; r < span; ++r) {
+        const int32_t visible = visible_rows[r];
+        const int32_t tail = visible > 0 ? visible >> a.pool_shift : -1;
+        if (visible <= 0 || (visible & pool_mask) == 0 || tail < chunk ||
+            tail >= chunk + chunk_pools || flags[tail - begin] == 0.0f) {
+          continue;
+        }
+        const int32_t position =
+            tail == begin ? 0 : __bang_count(flags, tail - begin);
+        tail_position[r] = position;
+        first_tail = std::min(first_tail, position);
+        last_tail = std::max(last_tail, position);
+      }
+      // ---- K/V run offsets of the union pools. ----
+      __bang_mul_scalar(temp, ints, sizeof(int32_t), union_count);
+      __sync_compute();
+      __gather(union_pages,
+               pages,
+               reinterpret_cast<uint32_t*>(temp),
+               sizeof(int32_t),
+               NRAM2NRAM,
+               sizeof(int32_t),
+               union_count);
+      __sync_move();
+      __bang_mul_scalar(
+          run_offsets,
+          reinterpret_cast<uint32_t*>(union_pages),
+          static_cast<uint32_t>(a.key.stride[0] * sizeof(bfloat16_t)),
+          union_count);
+      __bang_add_scalar(ints, ints, begin, union_count);
+      __bang_band_scalar(
+          ints, ints, (1 << pools_per_page_shift) - 1, union_count);
+      __bang_mul_scalar(
+          reinterpret_cast<uint32_t*>(ints),
+          reinterpret_cast<uint32_t*>(ints),
+          static_cast<uint32_t>((a.key.stride[2] << a.pool_shift) *
+                                sizeof(bfloat16_t)),
+          union_count);
+      __bang_add(run_offsets,
+                 run_offsets,
+                 reinterpret_cast<uint32_t*>(ints),
+                 union_count);
+      if (kv_head != 0) {
+        __bang_add_scalar(run_offsets,
+                          run_offsets,
+                          static_cast<uint32_t>(kv_head * a.key.stride[1] *
+                                                sizeof(bfloat16_t)),
+                          union_count);
+      }
+      const int32_t full_tiles = union_count / tile_pools;
+      // Full tiles: [K runs][V runs] relative to the lower of the K/V bases.
+      auto* shifted = reinterpret_cast<uint32_t*>(temp);
+      __bang_add_scalar(shifted, run_offsets, kv_delta, union_count);
+      __sync_compute();
+      if (full_tiles > 0) {
+        __memcpy(kv_offsets,
+                 key_first ? run_offsets : shifted,
+                 tile_pools * sizeof(uint32_t),
+                 NRAM2NRAM,
+                 2 * tile_pools * sizeof(uint32_t),
+                 tile_pools * sizeof(uint32_t),
+                 full_tiles - 1);
+        __memcpy(kv_offsets + tile_pools,
+                 key_first ? shifted : run_offsets,
+                 tile_pools * sizeof(uint32_t),
+                 NRAM2NRAM,
+                 2 * tile_pools * sizeof(uint32_t),
+                 tile_pools * sizeof(uint32_t),
+                 full_tiles - 1);
+      }
+      const uint32_t* value_runs = key_first ? shifted : run_offsets;
+      const uint32_t* key_runs = key_first ? run_offsets : shifted;
+
+      const int32_t total_tiles = (union_count + tile_pools - 1) / tile_pools;
+      const int32_t passes = (union_count + pass_pools - 1) / pass_pools;
+      auto issue = [&](int32_t tile) {
+        const int32_t first_run = tile * tile_pools;
+        const int32_t count = std::min(tile_pools, union_count - first_run);
+        auto* key_tile = reinterpret_cast<bfloat16_t*>(stage_storage) +
+                         (tile % kStages) * 2 * kTileKeys * FeatureTile;
+        auto* value_tile = key_tile + kTileKeys * FeatureTile;
+        if (tile < full_tiles) {
+          if ((tile & 1) == 0) {
+            __gather_io0_async(key_tile,
+                               kv_base,
+                               kv_offsets + 2 * first_run,
+                               run_bytes,
+                               GDRAM2NRAM,
+                               run_stride,
+                               2 * count);
+          } else {
+            __gather_io1_async(key_tile,
+                               kv_base,
+                               kv_offsets + 2 * first_run,
+                               run_bytes,
+                               GDRAM2NRAM,
+                               run_stride,
+                               2 * count);
+          }
+        } else if ((tile & 1) == 0) {
+          __gather_io0_async(key_tile,
+                             kv_base,
+                             key_runs + first_run,
+                             run_bytes,
+                             GDRAM2NRAM,
+                             run_stride,
+                             count);
+          __gather_io0_async(value_tile,
+                             kv_base,
+                             value_runs + first_run,
+                             run_bytes,
+                             GDRAM2NRAM,
+                             run_stride,
+                             count);
+        } else {
+          __gather_io1_async(key_tile,
+                             kv_base,
+                             key_runs + first_run,
+                             run_bytes,
+                             GDRAM2NRAM,
+                             run_stride,
+                             count);
+          __gather_io1_async(value_tile,
+                             kv_base,
+                             value_runs + first_run,
+                             run_bytes,
+                             GDRAM2NRAM,
+                             run_stride,
+                             count);
+        }
+      };
+      // PV of tile t of the pass whose probabilities sit in buffer b.
+      auto pv_tile = [&](int32_t b, int32_t t) {
+        __bang_float2bfloat16_rn(
+            prob_keys,
+            scores + b * kPassKeys * kColCap + t * kTileKeys * cols,
+            kTileKeys * cols);
+        __bang_transpose(prob_cols, prob_keys, kTileKeys, cols);
+        __bang_conv_partial(
+            accum,
+            prob_cols,
+            value_filters + (b * kPassTiles + t) * kFilterStride,
+            accum,
+            kTileKeys,
+            1,
+            cols,
+            1,
+            1,
+            1,
+            1,
+            FeatureTile);
+      };
+
+      // Software pipeline over the union tiles: pass p gathers, transposes
+      // and scores its tiles while the PV of pass p - 1 runs tile by tile.
+      // A single stage starts its next IO only after the current QK and V
+      // transpose release it; that IO can overlap the softmax and prior PV.
+      __sync();
+      issue(0);
+      if constexpr (kStages > 1) {
+        if (total_tiles > 1) {
+          issue(1);
+        }
+      }
+      int32_t pending_tiles = 0;
+      for (int32_t pass = 0; pass < passes; ++pass) {
+        const int32_t b = pass & 1;
+        const int32_t union_begin = pass * pass_pools;
+        const int32_t pass_union =
+            std::min(pass_pools, union_count - union_begin);
+        const int32_t first_tile = union_begin / tile_pools;
+        const int32_t keys = pass_union << a.pool_shift;
+        const int32_t tiles = (keys + kTileKeys - 1) / kTileKeys;
+        const int32_t padded_keys = tiles * kTileKeys;
+        float* pass_scores = scores + b * kPassKeys * kColCap;
+        bfloat16_t* pass_bias = bias + b * kPassKeys * kBiasCi;
+        // Bias of the pass; its buffer was last read two passes ago.
+        for (int32_t j = 0; j < pool; ++j) {
+          __memcpy(pass_bias + j * kBiasCi,
+                   bias_rows + union_begin * kBiasCi,
+                   kBiasCi * sizeof(bfloat16_t),
+                   NRAM2NRAM,
+                   pool * kBiasCi * sizeof(bfloat16_t),
+                   kBiasCi * sizeof(bfloat16_t),
+                   pass_union - 1);
+        }
+        if (padded_keys > keys) {
+          __bang_write_value(pass_bias + keys * kBiasCi,
+                             (padded_keys - keys) * kBiasCi,
+                             static_cast<bfloat16_t>(kMasked));
+        }
+        // Only scalar tail writes need Compute completion here. Bias
+        // expansion and its tensor consumers otherwise share the same FIFO.
+        if (first_tail < union_begin + pass_union && last_tail >= union_begin) {
+          __sync_compute();
+          // Tokens at or past a row's visible length in its partial pool.
+          for (int32_t r = 0; r < span; ++r) {
+            const int32_t position = tail_position[r] - union_begin;
+            if (tail_position[r] < 0 || position < 0 ||
+                position >= pass_union) {
+              continue;
+            }
+            for (int32_t j = visible_rows[r] & pool_mask; j < pool; ++j) {
+              pass_bias[((position << a.pool_shift) + j) * kBiasCi + r] =
+                  static_cast<bfloat16_t>(kMasked);
+            }
+          }
+        }
+        for (int32_t t = 0; t < tiles; ++t) {
+          const int32_t tile = first_tile + t;
+          const int32_t count =
+              std::min(tile_pools, union_count - tile * tile_pools);
+          const int32_t tile_tokens = count << a.pool_shift;
+          auto* key_tile = reinterpret_cast<bfloat16_t*>(stage_storage) +
+                           (tile % kStages) * 2 * kTileKeys * FeatureTile;
+          auto* value_tile = key_tile + kTileKeys * FeatureTile;
+          float* tile_scores = pass_scores + t * kTileKeys * cols;
+          if ((tile & 1) == 0) {
+            __sync_io0_io1_move_compute<true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        true,
+                                        true>();
+          } else {
+            __sync_io0_io1_move_compute<false,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        true,
+                                        true>();
+          }
+          if (tile_tokens < kTileKeys) {
+            // Padding keys carry finite data; their bias masks every row.
+            __bang_write_value(key_tile + tile_tokens * FeatureTile,
+                               (kTileKeys - tile_tokens) * FeatureTile,
+                               static_cast<bfloat16_t>(0));
+            __bang_write_value(value_tile + tile_tokens * FeatureTile,
+                               (kTileKeys - tile_tokens) * FeatureTile,
+                               static_cast<bfloat16_t>(0));
+          }
+          // Earlier compute (zeroed rows, PV reading this filter buffer two
+          // passes ago) precedes the transpose.
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+          transpose_value_filter_runtime<FeatureTile>(
+              value_filters + (b * kPassTiles + t) * kFilterStride,
+              value_tile,
+              kTileKeys);
+          qsa_scaled_qk(tile_scores,
+                        key_tile,
+                        query_filter,
+                        FeatureTile,
+                        kTileKeys,
+                        cols,
+                        a.scale_log2);
+          __bang_conv_partial(tile_scores,
+                              pass_bias + t * kTileKeys * kBiasCi,
+                              onehot_filter,
+                              tile_scores,
+                              kBiasCi,
+                              1,
+                              kTileKeys,
+                              1,
+                              1,
+                              1,
+                              1,
+                              cols);
+          if (tile + kStages < total_tiles) {
+            // QK and the filter transpose have consumed this stage.
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        true,
+                                        true,
+                                        true,
+                                        true,
+                                        false,
+                                        false>();
+            issue(tile + kStages);
+          }
+          if (t < pending_tiles) {
+            pv_tile(b ^ 1, t);
+          }
+        }
+        for (int32_t t = tiles; t < pending_tiles; ++t) {
+          pv_tile(b ^ 1, t);
+        }
+        // ---- Probabilities of the pass against a reference maximum. ----
+        // Each column keeps reference R with probabilities 2^(s - R); R moves
+        // (rescaling that column's state) only when the pass maximum exceeds
+        // it by more than 2^64, or on the first pass. The maxima are not
+        // floored: valid scores may lie arbitrarily far below zero.
+        const int32_t score_count = padded_keys * cols;
+        // This pass's filter transposes complete before its PV next pass.
+        __sync_move();
+        __bang_maxpool(
+            pass_max, pass_scores, cols, padded_keys, 1, padded_keys, 1, 1, 1);
+        if (first_pass) {
+          __bang_write_value(denominator, cols, 0.0f);
+          __memcpy(running_max, pass_max, cols * sizeof(float), NRAM2NRAM);
+        } else {
+          __bang_sub(rescale, pass_max, running_max, cols);
+          __bang_gt_scalar(rescale, rescale, kReferenceSlack, cols);
+          if (__bang_count(rescale, cols) > 0) {
+            // pass_max becomes R + need * (pass_max - R).
+            __bang_sub(pass_sum, pass_max, running_max, cols);
+            __bang_mul(pass_sum, pass_sum, rescale, cols);
+            __bang_add(pass_max, running_max, pass_sum, cols);
+            __bang_sub(pass_sum, running_max, pass_max, cols);
+            __bang_pow2(pass_sum, pass_sum, cols);
+            __bang_mul(denominator, denominator, pass_sum, cols);
+            __memcpy(running_max, pass_max, cols * sizeof(float), NRAM2NRAM);
+            __sync_compute();
+            for (int32_t c = 0; c < cols; ++c) {
+              if (rescale[c] != 0.0f) {
+                __bang_mul_scalar(accum + c * FeatureTile,
+                                  accum + c * FeatureTile,
+                                  pass_sum[c],
+                                  FeatureTile);
+              }
+            }
+          }
+        }
+        __bang_cycle_sub(
+            pass_scores, pass_scores, running_max, score_count, cols);
+        __bang_pow2(pass_scores, pass_scores, score_count);
+        __bang_sumpool(
+            pass_sum, pass_scores, cols, padded_keys, 1, padded_keys, 1, 1, 1);
+        __bang_add(denominator, denominator, pass_sum, cols);
+        first_pass = false;
+        pending_tiles = tiles;
+      }
+      __sync_move();
+      for (int32_t t = 0; t < pending_tiles; ++t) {
+        pv_tile((passes - 1) & 1, t);
+      }
+    }
+    // Unnormalized states of every (row, head) of the request for this part,
+    // in dense [owner][part][group] slots. Rows that select no key here store
+    // the empty state, whatever their (possibly non-finite) queries scored.
+    __sync();
+    for (int32_t r = 0; r < span; ++r) {
+      if (row_valid[r] == 0.0f) {
+        __bang_write_value(
+            accum + r * group * FeatureTile, group * FeatureTile, 0.0f);
+        __bang_write_value(running_max + r * group, group, -INFINITY);
+        __bang_write_value(denominator + r * group, group, 0.0f);
+      }
+    }
+    __sync_compute();
+    if (parts == 1) {
+      // This cohort already owns the complete reduction. Avoid a GDRAM
+      // round trip, all-core barrier and per-row slice merge of one state.
+      __bang_recip(rescale, denominator, cols);
+      __sync_compute();
+      for (int32_t c = 0; c < used_cols; ++c) {
+        if (denominator[c] > 0.0f) {
+          __bang_mul_scalar(accum + c * FeatureTile,
+                            accum + c * FeatureTile,
+                            rescale[c],
+                            FeatureTile);
+        } else {
+          __bang_write_value(accum + c * FeatureTile, FeatureTile, 0.0f);
+        }
+      }
+      __bang_float2bfloat16_rn(query_staging, accum, used_cols * FeatureTile);
+      for (int32_t r = 0; r < span; ++r) {
+        auto* attention = query_staging + r * group * FeatureTile;
+        apply_gate_values(a,
+                          row0 + r,
+                          kv_head * group,
+                          0,
+                          FeatureTile,
+                          group,
+                          attention,
+                          reinterpret_cast<bfloat16_t*>(stage_storage),
+                          scores);
+        __sync();
+        __memcpy(output + ((row0 + r) * a.heads + kv_head * group) * a.dim,
+                 attention,
+                 a.dim * sizeof(bfloat16_t),
+                 NRAM2GDRAM,
+                 a.dim * sizeof(bfloat16_t),
+                 FeatureTile * sizeof(bfloat16_t),
+                 group - 1);
+      }
+      continue;
+    }
+    const int64_t slot = (row0 * a.kv_heads + kv_head) * parts + part;
+    const int64_t row_slots = static_cast<int64_t>(a.kv_heads) * parts;
+    __memcpy(scratch + slot * group * FeatureTile,
+             accum,
+             group * FeatureTile * sizeof(float),
+             NRAM2GDRAM,
+             row_slots * group * FeatureTile * sizeof(float),
+             group * FeatureTile * sizeof(float),
+             span - 1);
+    __memcpy(stats,
+             running_max,
+             group * sizeof(float),
+             NRAM2NRAM,
+             kStatLine * sizeof(float),
+             group * sizeof(float),
+             span - 1);
+    __memcpy(stats + kStatSums,
+             denominator,
+             group * sizeof(float),
+             NRAM2NRAM,
+             kStatLine * sizeof(float),
+             group * sizeof(float),
+             span - 1);
+    __memcpy(scratch_stats + slot * kStatLine,
+             stats,
+             kStatLine * sizeof(float),
+             NRAM2GDRAM,
+             row_slots * kStatLine * sizeof(float),
+             kStatLine * sizeof(float),
+             span - 1);
+  }
+  __sync();
+  if (parts == 1) {
+    return;
+  }
+  __sync_all_ipu();
+  // Half-feature units keep every core busy with long state segments.
+  constexpr int32_t kSlice = FeatureTile >= 128 ? FeatureTile / 2 : FeatureTile;
+  constexpr int32_t kSlices = FeatureTile / kSlice;
+  MergeBuffers merge{any_row,
+                     flags,
+                     stage_storage,
+                     scores,
+                     pass_max,
+                     pass_sum,
+                     accum,
+                     prob_keys};
+  for (int64_t unit = taskId; unit < owners * kSlices; unit += taskDim) {
+    const int64_t task = unit / kSlices;
+    const int32_t slice = unit % kSlices;
+    const int64_t row = task / a.kv_heads;
+    const int32_t kv_head = task % a.kv_heads;
+    const int64_t state_begin = task * parts;
+    merge_slice<FeatureTile, GDRAM2NRAM>(
+        output + (row * a.heads + kv_head * group) * a.dim + slice * kSlice,
+        scratch + state_begin * group * FeatureTile + slice * kSlice,
+        scratch_stats + state_begin * kStatLine,
+        scratch_stats + state_begin * kStatLine + kStatSums,
+        kSlice,
+        parts,
+        group,
+        a.dim,
+        a,
+        row,
+        kv_head * group,
+        slice * kSlice,
+        merge,
+        group,
+        kStatLine);
+  }
+}
+
+template <int32_t Features>
+void launch_shared_geometry(cnrtQueue_t queue,
+                            const QsaFusedArgs& args,
+                            bfloat16_t* output,
+                            float* scratch,
+                            cnrtDim3_t grid) {
+  if (args.cohort_rows == kSharedLongQueryRows) {
+    qsa_fused_shared<Features,
+                     kSharedLongColumnCapacity,
+                     kSharedLongPassKeys,
+                     kSharedLongPassKeys>
+        <<<grid, args.union_type, queue>>>(args, output, scratch);
+  } else {
+    qsa_fused_shared<Features>
+        <<<grid, args.union_type, queue>>>(args, output, scratch);
+  }
+}
+}  // namespace
+
+void launch_shared(cnrtQueue_t queue,
+                   const QsaFusedArgs& args,
+                   void* output,
+                   float* scratch) {
+  auto* out = static_cast<bfloat16_t*>(output);
+  cnrtDim3_t launch = {static_cast<uint32_t>(args.launch_cores), 1, 1};
+  switch ((args.dim + 63) / 64 * 64) {
+    case 64:
+      launch_shared_geometry<64>(queue, args, out, scratch, launch);
+      break;
+    case 128:
+      launch_shared_geometry<128>(queue, args, out, scratch, launch);
+      break;
+    case 192:
+      launch_shared_geometry<192>(queue, args, out, scratch, launch);
+      break;
+    default:
+      launch_shared_geometry<256>(queue, args, out, scratch, launch);
+      break;
+  }
+}
+}  // namespace xllm::kernel::mlu::bangc

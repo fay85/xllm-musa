@@ -18,6 +18,16 @@ limitations under the License.
 
 namespace gdn_mm {
 
+// TP8 and TP2 packed QKVZBA weights use the original [N, K] layout.
+static inline bool use_native_projection(int32_t m, int32_t n, int32_t k) {
+  if (n == 6176 && k == 2048 && (m == 1 || m == 8 || m == 48 || m == 96)) {
+    return true;
+  }
+  return n == 2060 && k == 2560 &&
+         (m == 1 || m == 2 || m == 4 || m == 8 || m == 16 || m == 32 ||
+          m == 48 || m == 64 || m == 96);
+}
+
 struct MatMulSpec {
   bool is_ex = false;
   int32_t transb = 1;
@@ -35,6 +45,10 @@ static inline MatMulSpec select_mm_spec(int32_t M,
                                         int32_t K,
                                         bool has_t0) {
   MatMulSpec s;
+  if (!has_t0 && use_native_projection(M, N, K)) {
+    s.algo_id = (M == 48 && K == 2560) ? -1 : 7;
+    return s;
+  }
   // Qwen4 o_proj: N=2048, K=4096
   if (N == 2048 && K == 4096) {
     if (M >= 33 && M <= 192) {

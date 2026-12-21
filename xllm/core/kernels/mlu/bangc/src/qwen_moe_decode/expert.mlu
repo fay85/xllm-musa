@@ -1,0 +1,158 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang_math_decls.h>
+#include <cnrt.h>
+#include <mlu.h>
+
+#include <cstdint>
+#pragma bang walign(16)
+#include "kernels/mlu/bangc/include/qwen_moe_decode.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+// A union of eight IPUs produces one local expert at a time. All work
+// assignments, including empty slices, are derived from the captured prefix.
+__mlu_global__ void qwen_moe_single_token(const bfloat16_t* a,
+                                          const bfloat16_t* up,
+                                          const bfloat16_t* down,
+                                          const int32_t* prefix,
+                                          bfloat16_t* scratch,
+                                          bfloat16_t* result) {
+  __nram__ int32_t offsets[160], iota[128], active[128], live[128];
+  __nram__ float mask[128], acc[256], sig[512], x[512];
+  __nram__ bfloat16_t ax[2048], dst[256], mid[1024];
+  __wram__ bfloat16_t filter[128 * 2048];
+  if (__is_mpu()) {
+    __sync_all();
+    return;
+  }
+  __memcpy_async(offsets, prefix, 129 * 4, GDRAM2NRAM);
+  __bang_incseq(iota, 128);
+  __sync();
+  __bang_gt(live, offsets + 1, offsets, 128);
+  __bang_int322float(mask, live, 128, 0);
+  const int32_t count = __bang_filter(reinterpret_cast<float*>(active),
+                                      reinterpret_cast<const float*>(iota),
+                                      mask,
+                                      128);
+  __sync();
+  const uint32_t lane = static_cast<uint32_t>(taskId) % 8u;
+  const uint32_t start = static_cast<uint32_t>(taskId) / 8u;
+  for (int32_t j = static_cast<int32_t>(start); j < count; j += 4) {
+    const int32_t e = active[j];
+    const int32_t row_begin = offsets[e] - offsets[0];
+    const int32_t row_end = offsets[e + 1] - offsets[0];
+    const int32_t col = static_cast<int32_t>(lane) * 128;
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      const int32_t p = i % 4;
+      const int32_t b = i / 4;
+      __memcpy_async(filter + p * 4096 + b * 2048,
+                     up + (e * 1024 + col + b * 64) * 2048 + p * 512,
+                     1024,
+                     GDRAM2WRAM,
+                     1024,
+                     3,
+                     32768,
+                     15,
+                     4096,
+                     63,
+                     0,
+                     0);
+    }
+    for (int32_t row = row_begin; row < row_end; ++row) {
+      __memcpy_async(ax, a + row * 2048, 4096, GDRAM2NRAM);
+      __sync();
+      __bang_conv(acc, ax, filter, 512, 1, 4, 1, 1, 4, 1, 128);
+#pragma unroll
+      for (int32_t i = 1; i < 4; ++i) {
+        __bang_conv_partial(acc,
+                            ax + i * 512,
+                            filter + i * 4096,
+                            acc,
+                            512,
+                            1,
+                            4,
+                            1,
+                            1,
+                            4,
+                            1,
+                            128);
+      }
+      __bang_float2bfloat16_rn(dst, acc, 128);
+      __sync();
+      __memcpy(scratch + row * 1024 + col, dst, 256, NRAM2GDRAM);
+    }
+  }
+  __sync_all();
+  for (int32_t j = static_cast<int32_t>(start); j < count; j += 4) {
+    const int32_t e = active[j];
+    const int32_t row_begin = offsets[e] - offsets[0];
+    const int32_t row_end = offsets[e + 1] - offsets[0];
+    const int32_t col = static_cast<int32_t>(lane) * 256;
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      const int32_t p = i % 2;
+      const int32_t b = i / 2;
+      __memcpy_async(filter + p * 4096 + b * 1024,
+                     down + (e * 2048 + col + b * 64) * 512 + p * 256,
+                     512,
+                     GDRAM2WRAM,
+                     512,
+                     3,
+                     32768,
+                     15,
+                     1024,
+                     63,
+                     0,
+                     0);
+    }
+    for (int32_t row = row_begin; row < row_end; ++row) {
+      __memcpy_async(mid, scratch + row * 1024, 2048, GDRAM2NRAM);
+      __sync();
+      __bang_bfloat162float(x, mid, 512);
+      __bang_active_sigmoid(sig, x, 512);
+      __bang_mul(sig, sig, x, 512);
+      __bang_float2bfloat16_rn(ax, sig, 512);
+      __bang_mul(ax, ax, mid + 512, 512);
+      __bang_conv(acc, ax, filter, 256, 1, 2, 1, 1, 2, 1, 256);
+      __bang_conv_partial(
+          acc, ax + 256, filter + 4096, acc, 256, 1, 2, 1, 1, 2, 1, 256);
+      __bang_float2bfloat16_rn(dst, acc, 256);
+      __sync();
+      __memcpy(result + row * 2048 + col, dst, 512, NRAM2GDRAM);
+    }
+  }
+}
+}  // namespace
+void launch_qwen_moe_single_token(cnrtQueue_t queue,
+                                  const void* input,
+                                  const void* up,
+                                  const void* down,
+                                  const int32_t* prefix,
+                                  void* scratch,
+                                  void* output) {
+  const cnrtDim3_t grid = {8, 4, 1};
+  qwen_moe_single_token<<<grid, cnrtFuncTypeUnion2, queue>>>(
+      static_cast<const bfloat16_t*>(input),
+      static_cast<const bfloat16_t*>(up),
+      static_cast<const bfloat16_t*>(down),
+      prefix,
+      static_cast<bfloat16_t*>(scratch),
+      static_cast<bfloat16_t*>(output));
+}
+
+}  // namespace xllm::kernel::mlu::bangc

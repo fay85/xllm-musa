@@ -18,6 +18,9 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "kernels/mlu/bangc/include/ple.h"
 
@@ -378,6 +381,70 @@ TEST(Qwen4PleBangcDeathTest, RejectsCpuPreparationBeforeKernelLaunch) {
   torch::Tensor affine = torch::empty({4, 2, kH}, torch::kBFloat16);
   EXPECT_DEATH(ple_prepare_head_out(scale, scale, scale, affine),
                "Check failed");
+}
+
+TEST(Qwen4PleBangcTest, GeneralTailPreservesEveryCandidateAcrossQueryTiles) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(/*seed=*/20261020);
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  const torch::DeviceGuard guard(device);
+  const torch::Tensor taps = (torch::randn({4, kD}, torch::kFloat32) / 8)
+                                 .to(torch::kBFloat16)
+                                 .to(torch::kFloat32);
+  const torch::Tensor device_taps = taps.to(device);
+  const std::vector<std::pair<int64_t, int64_t>> shapes{
+      {3, 1}, {3, 4}, {2, 6}, {1, 8}, {2, 17}, {1, 129}};
+  for (const auto& [batch, query] : shapes) {
+    SCOPED_TRACE("batch=" + std::to_string(batch) +
+                 " query=" + std::to_string(query));
+    const int64_t rows = batch * query;
+    // General Head produces BF16-rounded values stored in FP32 scratch.
+    const torch::Tensor values = torch::randn({rows, kD}, torch::kFloat32)
+                                     .to(torch::kBFloat16)
+                                     .to(torch::kFloat32);
+    const torch::Tensor normalized = torch::randn({rows, kD}, torch::kFloat32);
+    const torch::Tensor hidden =
+        torch::randn({rows, kD}, torch::kFloat32).to(torch::kBFloat16);
+    const torch::Tensor initial =
+        torch::randn({batch, 9 + query, kD}, torch::kFloat32)
+            .to(torch::kBFloat16);
+    const torch::Tensor expected_history = torch::cat(
+        {initial.slice(/*dim=*/1, /*start=*/0, /*end=*/9),
+         normalized.to(torch::kBFloat16).reshape({batch, query, kD})},
+        /*dim=*/1);
+    torch::Tensor convolution =
+        torch::zeros({batch, query, kD}, torch::kFloat32);
+    for (int64_t tap = 0; tap < 4; ++tap) {
+      convolution += expected_history.slice(/*dim=*/1, 3 * tap, 3 * tap + query)
+                         .to(torch::kFloat32) *
+                     taps[tap];
+    }
+    const torch::Tensor activated =
+        torch::silu(convolution.to(torch::kBFloat16));
+    const torch::Tensor expected =
+        (activated.reshape({rows, kD}) + values.to(torch::kBFloat16)) + hidden;
+    torch::Tensor history = initial.to(device);
+    torch::Tensor output =
+        torch::empty_like(hidden, hidden.options().device(device));
+    ple_tail_general_out(values.to(device),
+                         normalized.to(device),
+                         history,
+                         device_taps,
+                         hidden.to(device),
+                         output);
+    expect_close(output,
+                 expected.to(torch::kFloat32),
+                 "general tail",
+                 /*rtol=*/0.008,
+                 /*atol=*/0.008);
+    const torch::Tensor actual_history = history.cpu();
+    EXPECT_TRUE(torch::equal(actual_history, expected_history));
+    for (int64_t accepted = 0; accepted <= query; ++accepted) {
+      EXPECT_TRUE(torch::equal(
+          actual_history.slice(/*dim=*/1, accepted, accepted + 9),
+          expected_history.slice(/*dim=*/1, accepted, accepted + 9)));
+    }
+  }
 }
 
 }  // namespace

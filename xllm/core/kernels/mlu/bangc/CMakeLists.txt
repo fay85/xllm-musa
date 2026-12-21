@@ -29,6 +29,8 @@ find_library(XLLM_BANGC_CNRT_LIBRARY NAMES cnrt
   HINTS "${NEUWARE_HOME}/lib64" "${NEUWARE_HOME}/lib" REQUIRED)
 find_library(XLLM_BANGC_CNNL_LIBRARY NAMES cnnl
   HINTS "${NEUWARE_HOME}/lib64" "${NEUWARE_HOME}/lib" REQUIRED)
+find_library(XLLM_BANGC_CNDRV_LIBRARY NAMES cndrv
+  HINTS "${NEUWARE_HOME}/lib64" "${NEUWARE_HOME}/lib" REQUIRED)
 
 # Keep kernel compilation separate from Torch headers and host registration.
 # FindBANG tracks the .mlu sources and their includes for incremental builds.
@@ -69,7 +71,32 @@ set(XLLM_DCP_INDEXER_SOURCE
 list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES "${XLLM_DCP_INDEXER_SOURCE}")
 bang_add_library(xllm_mlu_dcp_indexer_kernel STATIC "${XLLM_DCP_INDEXER_SOURCE}"
   OPTIONS RELEASE -O2 RELWITHDEBINFO -O2 MINSIZEREL -O2)
+# Preserve the QSA/GR compiler options from their original standalone build.
+# Retain GR's existing software-pipelining setting during this layout refactor.
+file(GLOB XLLM_QWEN_QSA_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_qsa/*.mlu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_qsa/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_qsa_score/*.mlu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_qsa_pool_score/*.mlu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_qsa_projection/*.mlu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_qsa_pool_attention/*.mlu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_qsa_topk/*.mlu")
+file(GLOB XLLM_QWEN_GR_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_gr/*.mlu")
+file(GLOB XLLM_QWEN4_HC_BW_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen4_hc_bw/*.mlu")
+list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES
+  ${XLLM_QWEN_QSA_SOURCES} ${XLLM_QWEN_GR_SOURCES}
+  ${XLLM_QWEN4_HC_BW_SOURCES})
 bang_add_library(xllm_mlu_dflash2_conv_kernels STATIC ${XLLM_DFLASH2_CONV_SOURCES}
+  OPTIONS -Xbang-cnas -fno-instruction-combine)
+# Match the separate BF16 rounding steps in the PLE state update and shared
+# expert reference paths without changing code generation for other kernels.
+set(XLLM_QWEN_DECODE_SOURCES
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ple/ple_decode_update.mlu"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen_moe_decode/shared.mlu")
+list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES ${XLLM_QWEN_DECODE_SOURCES})
+bang_add_library(xllm_mlu_qwen_decode_kernels STATIC ${XLLM_QWEN_DECODE_SOURCES}
   OPTIONS -Xbang-cnas -fno-instruction-combine)
 # Both delayed-pre kernels schedule their DMA and compute pipelines explicitly.
 set(XLLM_FUSED_MHC_DECODE_SOURCES
@@ -114,10 +141,18 @@ set(XLLM_GDN_SOURCES
 list(REMOVE_ITEM XLLM_BANGC_KERNEL_SOURCES ${XLLM_GDN_SOURCES})
 bang_add_library(xllm_mlu_gdn_kernels STATIC ${XLLM_GDN_SOURCES}
   OPTIONS -mcmodel=large)
+bang_add_library(xllm_mlu_qwen_qsa_kernels STATIC ${XLLM_QWEN_QSA_SOURCES}
+  OPTIONS --no-neuware-version-check)
+bang_add_library(xllm_mlu_qwen_gr_kernels STATIC ${XLLM_QWEN_GR_SOURCES}
+  OPTIONS --no-neuware-version-check -Xbang-cnas -fno-soft-pipeline)
+bang_add_library(xllm_mlu_qwen4_hc_bw_kernels STATIC ${XLLM_QWEN4_HC_BW_SOURCES}
+  OPTIONS --no-neuware-version-check)
 foreach(bangc_target xllm_mlu_dsa_qb_kernel xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
     xllm_mlu_dcp_merge_kernel xllm_mlu_dcp_indexer_kernel
-    xllm_mlu_fused_mhc_decode_kernel
-    xllm_mlu_joyai_moe_router_kernel xllm_mlu_gdn_kernels)
+    xllm_mlu_joyai_moe_router_kernel xllm_mlu_gdn_kernels
+    xllm_mlu_fused_mhc_decode_kernel xllm_mlu_qwen_qsa_kernels
+    xllm_mlu_qwen_gr_kernels xllm_mlu_qwen4_hc_bw_kernels
+    xllm_mlu_qwen_decode_kernels)
   target_include_directories(${bangc_target} PRIVATE
     "${PROJECT_SOURCE_DIR}/xllm/core" "${NEUWARE_HOME}/include")
   set_target_properties(${bangc_target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -140,8 +175,12 @@ target_link_libraries(xllm_mlu_ops
   PRIVATE xllm_mlu_dsa_qb_kernel xllm_mlu_score_select_kernel xllm_mlu_dflash2_conv_kernels
     xllm_mlu_dcp_merge_kernel xllm_mlu_dcp_indexer_kernel
     xllm_mlu_fused_mhc_decode_kernel
-    xllm_mlu_joyai_moe_router_kernel xllm_mlu_gdn_kernels torch_mlu glog::glog
-    ${XLLM_BANGC_CNRT_LIBRARY} ${XLLM_BANGC_CNNL_LIBRARY})
+    xllm_mlu_joyai_moe_router_kernel xllm_mlu_gdn_kernels
+    xllm_mlu_qwen_qsa_kernels xllm_mlu_qwen_gr_kernels
+    xllm_mlu_qwen4_hc_bw_kernels xllm_mlu_qwen_decode_kernels
+    torch_mlu glog::glog
+    ${XLLM_BANGC_CNNL_LIBRARY}
+    ${XLLM_BANGC_CNRT_LIBRARY} ${XLLM_BANGC_CNDRV_LIBRARY})
 # Keep private archive symbols local, including glog/gflags registries that
 # may also be linked statically into the executable loading this library.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

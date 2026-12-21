@@ -47,4 +47,98 @@ void launch_tail(void* queue,
                  const void* hidden,
                  void* output,
                  int32_t batch);
+
+void launch_head_separate(void* queue,
+                          const void* key,
+                          const void* value,
+                          const void* hidden,
+                          const void* key_scale,
+                          const void* query_scale,
+                          const void* conv_scale,
+                          void* values,
+                          void* normalized,
+                          int64_t rows);
+
+// Model-internal ABI: contiguous values/normalized FP32[B,Q,10240]. Values come
+// from ple_head_general_out (strict HEAD v054): BF16-rounded u stored as FP32.
+// This rounding contract is required for exact output agreement across Q.
+// Normalized already includes conv_scale. History BF16[B,9+Q,10240] holds an
+// immutable committed prefix followed by all Q candidate checkpoints.
+// Taps FP32[4,10240] are widened from the model's BF16 checkpoint weights;
+// hidden/output are BF16[B,Q,10240]. All pointers are non-owning. Parent owns
+// accepted-prefix commit: history[:,accepted:accepted+9]. Arbitrary FP32 u is
+// only dynamically validated; it is outside the exact cross-Q model contract.
+void launch_tail_general(void* queue,
+                         const void* values,
+                         const void* normalized,
+                         void* history,
+                         const void* weights,
+                         const void* hidden,
+                         void* output,
+                         int32_t batch,
+                         int32_t q);
+
+// Q=4 specialization. ABI matches general; q must equal4 before calling.
+void launch_tail_q4(void* queue,
+                    const void* values,
+                    const void* normalized,
+                    void* history,
+                    const void* weights,
+                    const void* hidden,
+                    void* output,
+                    int32_t batch,
+                    int32_t q);
+
+// Q=1 specialization. ABI matches general; q must equal1 before calling.
+void launch_tail_q1(void* queue,
+                    const void* values,
+                    const void* normalized,
+                    void* history,
+                    const void* weights,
+                    const void* hidden,
+                    void* output,
+                    int32_t batch,
+                    int32_t q);
+
+void launch_tail_parameterized(void* queue,
+                               const void* values,
+                               const void* normalized,
+                               void* history,
+                               const void* weights,
+                               const void* hidden,
+                               void* output,
+                               int32_t batch,
+                               int32_t q);
+
+// Single-token decode uses host slot descriptors copied into the launch.
+bool launch_ple_commit_q1(void* stream,
+                          const void* history,
+                          const int64_t* current,
+                          void* conv,
+                          int64_t* tokens,
+                          int64_t* lengths,
+                          const int32_t* slots,
+                          const int32_t* reads,
+                          const int32_t* totals,
+                          int32_t batch,
+                          int32_t width,
+                          int32_t capacity);
+bool launch_ple_prepare_q1(void* stream,
+                           const void* conv,
+                           const int64_t* tokens,
+                           const int64_t* lengths,
+                           void* history,
+                           int64_t* meta,
+                           const int32_t* slots,
+                           int32_t batch,
+                           int32_t width,
+                           int32_t capacity);
+void launch_ple_update_q1(void* stream,
+                          const void* values,
+                          const void* normalized,
+                          void* history,
+                          const float* weights,
+                          const void* hidden,
+                          void* output,
+                          uint32_t batch);
 }

@@ -1,0 +1,4585 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include "kernels/mlu/bangc/src/qwen_qsa/qsa_common.h"
+#include "kernels/mlu/bangc/src/qwen_qsa/qsa_select.h"
+
+#pragma bang walign(16)
+
+namespace qsa {
+
+constexpr int32_t kSelKTile = 256;
+constexpr int32_t kSelBatchTiles = 4;
+constexpr int32_t kSelBatchKeys =
+    kSelKTile * kSelBatchTiles;  // 1024 keys for non-MPU (keeps HBM overlap!)
+constexpr int32_t kSelMpuSuperKeys =
+    2048;  // 2048 keys (8x256) 1-to-1 with MPU SRAM super-tile!
+constexpr int32_t kSelMaxBq = 16;
+constexpr int32_t kSelBufCap =
+    1536;  // 3x fewer compactions (+1024 new items before compact!)
+constexpr int32_t kSelCompactTrig = 1408;
+constexpr int32_t kSelMergeCap = 2048;
+// Up to nine 256-group splits (eight splits at batch four).
+constexpr int32_t kPairLimit = 2304;
+constexpr int32_t kSelHistCap =
+    2112;  // Handles 2049 (h=8192) in ONE single histogram compact!
+constexpr int32_t kSelMergeTrig = 1536;
+constexpr int32_t kSelMaxSplitSlots = 512;
+
+__wram__ int8_t w_sel_q[64 * 128 * 2];  // 16 KB
+__wram__ __attribute__((aligned(64))) int8_t
+    w_hist_desc_i8[64 * 64];  // 4 KB descending 64-bin histogram kernel
+__wram__ __attribute__((
+    aligned(64))) float w_ltm_f32[1024];  // 4 KB 16x16 LTM for __bang_integral
+
+// Phase-aliased NRAM workspaces (469 KB < 480 KB) enabling 2048-key filter
+// batches in MPU kernel!
+//   s_work_a (128 KB): [s_k_raw (64KB), s_raw_scores (64KB)] during conv;
+//   s_accum_mpu[16x2048] (128KB) during MPU filter! s_work_b (128 KB):
+//   s_t_scores[2048x16] during conv; lower 62KB ([0..15503]) used by
+//   compact_top512_hist / filter;
+//                      upper 64KB ([16384..32767]) FREE during filter/compact!
+__nram__ __attribute__((
+    aligned(64))) float s_work_a[kSelMaxBq * kSelMpuSuperKeys];  // 128 KB
+__nram__ __attribute__((
+    aligned(64))) float s_work_b[kSelMpuSuperKeys * kSelMaxBq];  // 128 KB
+__nram__ __attribute__((aligned(64))) float
+    s_buf_pool[2 * kSelMaxBq * kSelBufCap];   // 192 KB: [0..96KB) s_buf_sc_all,
+                                              // [96KB..192KB) s_buf_id_all
+__nram__ int32_t s_iota2048_i32[kPairLimit];  // 9 KB
+__nram__ int32_t s_g_ids2048[kSelHistCap];    // 8.4 KB
+__nram__ float s_tmp16[16];
+__nram__ int64_t s_pg_buf[64];  // 512 B (coalesced ctable window!)
+__nram__ int64_t s_req_all[256];
+__nram__ int32_t s_pos_all[256];
+__nram__ int32_t s_run_start[256];
+__nram__ int32_t s_run_len[256];
+__nram__ int32_t s_cnt_buf[32];
+__nram__ int32_t s_tail_nram[16];
+__nram__ int32_t s_q_cnts[kSelMaxBq];
+__nram__ float s_q_thresh[kSelMaxBq];
+__nram__ uint32_t s_end_toks[kSelMaxBq];
+__nram__ int32_t s_visibles[kSelMaxBq];
+
+#define s_buf_sc_all (s_buf_pool)
+#define s_buf_id_all \
+  (reinterpret_cast<int32_t*>(s_buf_pool + kSelMaxBq * kSelBufCap))
+#define s_k_raw (reinterpret_cast<uint16_t*>(s_work_a))
+#define s_raw_scores (s_work_a + 16384)
+#define s_accum_sc (s_work_a + 16384)
+#define s_accum_mpu (s_work_a)
+#define s_t_scores (s_work_b)
+#define s_mask_gt (s_work_b)
+#define s_mask_eq (s_work_b + kSelMergeCap)
+#define s_tmp_sc (s_work_b + 2 * kSelMergeCap)
+#define s_tmp_id (reinterpret_cast<int32_t*>(s_work_b + 3 * kSelMergeCap))
+#define s_iota512_i32 (s_iota2048_i32)
+#define s_iota1024_i32 (s_iota2048_i32)
+#define s_g_ids1024 (s_g_ids2048)
+
+__mlu_func__ inline bool check_pow2_shift_u32(uint32_t val,
+                                              uint32_t& shift_out) {
+  shift_out = 0u;
+  if (val == 0u) {
+    return false;
+  }
+  uint32_t v = val;
+  while ((v & 1u) == 0u) {
+    v >>= 1;
+    ++shift_out;
+  }
+  return v == 1u;
+}
+
+__mlu_func__ inline void compute_page_offsets_vec(uint64_t* off_dst,
+                                                  const int64_t* pg_src,
+                                                  int32_t count,
+                                                  uint64_t page_bytes,
+                                                  uint32_t page_shift,
+                                                  bool is_pow2) {
+  int32_t pad = (count + 15) & ~15;
+  if (pad <= 0) {
+    return;
+  }
+  const uint64_t* src_u64 = reinterpret_cast<const uint64_t*>(pg_src);
+  if (is_pow2) {
+    __bang_sll(off_dst, src_u64, page_shift + 3, pad);
+  } else {
+    __bang_mul_scalar(off_dst, src_u64, page_bytes * 8, pad);
+  }
+}
+
+__mlu_func__ inline void drop_few_mins_to_512(float* sc,
+                                              int32_t* id,
+                                              int32_t cnt) {
+  for (int32_t cur = cnt; cur > kMaxGroups; --cur) {
+    __bang_argmin(s_tmp16, sc, static_cast<uint32_t>(cur));
+    __sync_compute();
+    uint32_t min_idx = reinterpret_cast<uint32_t*>(s_tmp16)[1];
+    int32_t last = cur - 1;
+    if (static_cast<int32_t>(min_idx) < last) {
+      sc[min_idx] = sc[last];
+      id[min_idx] = id[last];
+    }
+  }
+}
+
+__mlu_func__ inline void init_iota_i32_512() {
+  __bang_incseq(s_iota2048_i32, kPairLimit);
+}
+
+// Initialize WRAM kernels for hardware 64-bin __bang_histogram +
+// __bang_integral (called once per kernel). Uses s_work_b[0..2047] (8 KB) as
+// temporary staging buffer (dead at kernel prologue).
+__mlu_func__ static void init_hist_integral_wram() {
+  int8_t* kbuf_i8 = reinterpret_cast<int8_t*>(s_work_b);
+  for (int32_t r = 0; r < 64; ++r) {
+    __bang_write_value(kbuf_i8 + r * 64, 64, static_cast<int8_t>(63 - r));
+  }
+  __sync_compute();
+  __memcpy_async(w_hist_desc_i8, kbuf_i8, 64 * 64, NRAM2WRAM);
+
+  float* ltm_nram = s_work_b + 1024;
+  __bang_write_value(ltm_nram, 1024, 0.0f);
+  for (int32_t r = 0; r < 16; ++r) {
+    __bang_write_value(ltm_nram + r * 16, r + 1, 1.0f);
+  }
+  __sync_compute();
+  __memcpy_async(w_ltm_f32, ltm_nram, 4096, NRAM2WRAM);
+  __sync_move();
+}
+
+// Unified exact Top-512 compactor using 64-bin hardware __bang_histogram +
+// __bang_integral + __bang_findfirst1. Zero-Filter-Stall mode + direct
+// non-aliasing output + exact-fit shortcut (c_hi + m_nxt == k_rem). Uses ONLY
+// s_work_b[0..15503] (< 62 KB), leaving s_work_a (128 KB) and
+// s_work_b[16384..32767] (64 KB) untouched! Supports cnt in (512, 2112], both
+// in-place (dst == src) and out-of-place (dst != src). When kNeedScores ==
+// false (final selection), skips all h_out_sc filtering & dst_sc copy!
+template <bool kNeedScores = true>
+__mlu_func__ static float compact_top512_hist(float* dst_sc,
+                                              int32_t* dst_id,
+                                              const float* src_sc,
+                                              const int32_t* src_id,
+                                              int32_t cnt,
+                                              float init_lo,
+                                              float pre_hi = -1.0f) {
+  constexpr int32_t kS = kSelHistCap;
+  const bool direct_out =
+      (dst_id != src_id) &&
+      (!kNeedScores || (dst_sc != nullptr && dst_sc != src_sc));
+  float* h_out_sc = direct_out ? dst_sc : s_work_b;  // [0..2111]
+  int32_t* h_out_id =
+      direct_out ? dst_id
+                 : reinterpret_cast<int32_t*>(s_work_b + kS);  // [2112..4223]
+  float* h_scaled = s_work_b + 2 * kS;                         // [4224..6335]
+  float* h_mask_hi = s_work_b + 3 * kS;                        // [6336..8447]
+  float* h_mask_eq = s_work_b + 4 * kS;                        // [8448..10559]
+  float* h_cand_sc = s_work_b + 5 * kS;                        // [10560..12671]
+  int32_t* h_cand_id =
+      reinterpret_cast<int32_t*>(s_work_b + 6 * kS);  // [12672..14783]
+  int8_t* h_bins_i8 = reinterpret_cast<int8_t*>(
+      s_work_b + 7 * kS);  // [14784..15311] (64B aligned)
+  float* h_hist_f32 =
+      s_work_b + 7 * kS + (kS / 4);       // [15312..15375] (64B aligned)
+  float* h_cumsum_f32 = h_hist_f32 + 64;  // [15376..15439] (64B aligned)
+  float* h_mask64 = h_cumsum_f32 + 64;    // [15440..15503] (64B aligned)
+
+  const float* cur_sc = src_sc;
+  const int32_t* cur_id = src_id;
+  int32_t m = cnt;
+  int32_t out_pos = 0;
+  int32_t k_rem = kMaxGroups;
+  float tau = 0.0f;
+  float lo = 0.0f;
+  float hi = pre_hi;
+  bool have_bounds = (pre_hi >= 0.0f);
+  bool exact_bounds = false;
+  if (have_bounds) {
+    lo = (init_lo > 0.0f && init_lo <= hi) ? init_lo : 0.0f;
+  }
+
+  for (int32_t pass = 0; pass < 8 && k_rem > 0; ++pass) {
+    if (k_rem >= m) {
+      int32_t take = (k_rem < m) ? k_rem : m;
+      if (kNeedScores) {
+        __memcpy(h_out_sc + out_pos,
+                 cur_sc,
+                 static_cast<size_t>(take) * sizeof(float),
+                 NRAM2NRAM);
+      }
+      __memcpy(h_out_id + out_pos,
+               cur_id,
+               static_cast<size_t>(take) * sizeof(int32_t),
+               NRAM2NRAM);
+      tau = lo;
+      out_pos += take;
+      k_rem -= take;
+      break;
+    }
+    if (k_rem == 1) {
+      __bang_argmax(s_tmp16, cur_sc, static_cast<uint32_t>(m));
+      __sync_compute();
+      uint32_t best_i = reinterpret_cast<uint32_t*>(s_tmp16)[1];
+      tau = s_tmp16[0];
+      if (kNeedScores) {
+        h_out_sc[out_pos] = tau;
+      }
+      h_out_id[out_pos] = cur_id[best_i];
+      out_pos += 1;
+      k_rem = 0;
+      break;
+    }
+    if (!have_bounds) {
+      __bang_argmax(s_tmp16, cur_sc, static_cast<uint32_t>(m));
+      if (pass == 0) {
+        __sync_compute();
+        hi = s_tmp16[0];
+        lo = (init_lo > 0.0f && init_lo <= hi) ? init_lo : 0.0f;
+        exact_bounds = false;
+      } else {
+        __bang_argmin(s_tmp16 + 4, cur_sc, static_cast<uint32_t>(m));
+        __sync_compute();
+        hi = s_tmp16[0];
+        lo = s_tmp16[4];
+        exact_bounds = true;
+      }
+    }
+    if (hi <= lo) {
+      if (kNeedScores) {
+        __memcpy(h_out_sc + out_pos,
+                 cur_sc,
+                 static_cast<size_t>(k_rem) * sizeof(float),
+                 NRAM2NRAM);
+      }
+      __memcpy(h_out_id + out_pos,
+               cur_id,
+               static_cast<size_t>(k_rem) * sizeof(int32_t),
+               NRAM2NRAM);
+      tau = lo;
+      out_pos += k_rem;
+      k_rem = 0;
+      break;
+    }
+
+    float inv_span = 63.99f / (hi - lo);
+    if (lo != 0.0f) {
+      __bang_sub_scalar(h_scaled, const_cast<float*>(cur_sc), lo, m);
+      __bang_mul_scalar(h_scaled, h_scaled, inv_span, m);
+    } else {
+      __bang_mul_scalar(h_scaled, const_cast<float*>(cur_sc), inv_span, m);
+    }
+    __bang_relun(h_scaled, h_scaled, m, 63.0f);
+    __bang_float2int8_tz(h_bins_i8, h_scaled, m, 0);
+    __bang_histogram(h_hist_f32, h_bins_i8, w_hist_desc_i8, m);
+    __bang_integral(h_cumsum_f32, h_hist_f32, w_ltm_f32, 64);
+    __bang_ge_scalar(h_mask64, h_cumsum_f32, static_cast<float>(k_rem), 64);
+    uint32_t rev_b = __bang_findfirst1(h_mask64, 64);
+    if (rev_b >= 64u) {
+      rev_b = 63u;
+    }
+    int32_t b_star = 63 - static_cast<int32_t>(rev_b);
+    int32_t c_hi =
+        (rev_b > 0u) ? static_cast<int32_t>(h_cumsum_f32[rev_b - 1]) : 0;
+    int32_t m_nxt = static_cast<int32_t>(h_hist_f32[rev_b]);
+
+    float b_hi_f = static_cast<float>(b_star + 1);
+    float b_lo_f = static_cast<float>(b_star);
+
+    // Exact-fit shortcut: c_hi + m_nxt == k_rem -> 1 single filter takes all
+    // remaining k_rem elements!
+    if (c_hi + m_nxt == k_rem) {
+      __bang_ge_scalar(h_mask_hi, h_scaled, b_lo_f, m);
+      if (kNeedScores) {
+        (void)__bang_filter(
+            h_out_sc + out_pos, const_cast<float*>(cur_sc), h_mask_hi, m);
+      }
+      (void)__bang_filter(
+          reinterpret_cast<float*>(h_out_id + out_pos),
+          reinterpret_cast<float*>(const_cast<int32_t*>(cur_id)),
+          h_mask_hi,
+          m);
+      out_pos += k_rem;
+      k_rem = 0;
+      float raw_tau =
+          (b_star > 0) ? (lo + b_lo_f * ((hi - lo) * (1.0f / 63.99f))) : lo;
+      tau = (raw_tau > 0.0f) ? (raw_tau * 0.99999f) : 0.0f;
+      break;
+    }
+
+    if (b_star < 63) {
+      __bang_ge_scalar(h_mask_hi, h_scaled, b_hi_f, m);
+      if (c_hi > 0) {
+        if (kNeedScores) {
+          (void)__bang_filter(
+              h_out_sc + out_pos, const_cast<float*>(cur_sc), h_mask_hi, m);
+        }
+        (void)__bang_filter(
+            reinterpret_cast<float*>(h_out_id + out_pos),
+            reinterpret_cast<float*>(const_cast<int32_t*>(cur_id)),
+            h_mask_hi,
+            m);
+        int32_t take_hi = (c_hi < k_rem) ? c_hi : k_rem;
+        out_pos += take_hi;
+        k_rem -= take_hi;
+      }
+      if (k_rem <= 0) {
+        float raw_tau = lo + b_hi_f * ((hi - lo) * (1.0f / 63.99f));
+        tau = (raw_tau > 0.0f) ? (raw_tau * 0.99999f) : 0.0f;
+        break;
+      }
+      __bang_ge_scalar(h_mask_eq, h_scaled, b_lo_f, m);
+      __bang_sub(h_mask_eq, h_mask_eq, h_mask_hi, m);
+    } else {
+      __bang_ge_scalar(h_mask_eq, h_scaled, 63.0f, m);
+    }
+
+    if (m_nxt <= 0) {
+      break;
+    }
+    (void)__bang_filter(h_cand_sc, const_cast<float*>(cur_sc), h_mask_eq, m);
+    (void)__bang_filter(reinterpret_cast<float*>(h_cand_id),
+                        reinterpret_cast<float*>(const_cast<int32_t*>(cur_id)),
+                        h_mask_eq,
+                        m);
+
+    if (m_nxt == m) {
+      if (exact_bounds) {
+        if (kNeedScores) {
+          __memcpy(h_out_sc + out_pos,
+                   h_cand_sc,
+                   static_cast<size_t>(k_rem) * sizeof(float),
+                   NRAM2NRAM);
+        }
+        __memcpy(h_out_id + out_pos,
+                 h_cand_id,
+                 static_cast<size_t>(k_rem) * sizeof(int32_t),
+                 NRAM2NRAM);
+        tau = lo;
+        out_pos += k_rem;
+        k_rem = 0;
+        break;
+      }
+      have_bounds = false;
+    } else if (pass == 0 && b_star < 63) {
+      float step = (hi - lo) * (1.0f / 63.99f);
+      lo = lo + b_lo_f * step;
+      hi = lo + step;
+      have_bounds = true;
+      exact_bounds = false;
+    } else {
+      have_bounds = false;
+    }
+    cur_sc = h_cand_sc;
+    cur_id = h_cand_id;
+    m = m_nxt;
+  }
+
+  if (k_rem > 0) {
+    int32_t take = (k_rem < m) ? k_rem : m;
+    if (kNeedScores) {
+      __memcpy(h_out_sc + out_pos,
+               cur_sc,
+               static_cast<size_t>(take) * sizeof(float),
+               NRAM2NRAM);
+    }
+    __memcpy(h_out_id + out_pos,
+             cur_id,
+             static_cast<size_t>(take) * sizeof(int32_t),
+             NRAM2NRAM);
+    tau = lo;
+  }
+
+  if (!direct_out) {
+    if (kNeedScores && dst_sc != nullptr) {
+      __memcpy(dst_sc, h_out_sc, kMaxGroups * sizeof(float), NRAM2NRAM);
+    }
+    __memcpy(dst_id, h_out_id, kMaxGroups * sizeof(int32_t), NRAM2NRAM);
+  }
+  return tau;
+}
+
+template <int32_t kCap, int32_t kStride = kSelBufCap, bool kNeedScores = true>
+__mlu_func__ inline void compact_top512_cap(int32_t q, float pre_hi = -1.0f) {
+  int32_t cnt = s_q_cnts[q];
+  if (cnt <= kMaxGroups) return;
+  const int32_t q_off = q * kStride;
+  float tau = compact_top512_hist<kNeedScores>(
+      kNeedScores ? (s_buf_sc_all + q_off) : nullptr,
+      s_buf_id_all + q_off,
+      s_buf_sc_all + q_off,
+      s_buf_id_all + q_off,
+      cnt,
+      s_q_thresh[q],
+      pre_hi);
+  s_q_cnts[q] = kMaxGroups;
+  s_q_thresh[q] = tau;
+}
+
+template <bool kNeedScores = true>
+__mlu_func__ inline void compact_top512_from_ext_2048(int32_t q,
+                                                      float* in_sc,
+                                                      const int32_t* in_id,
+                                                      int32_t vlen,
+                                                      float pre_hi = -1.0f) {
+  const int32_t q_off = q * kSelBufCap;
+  float tau = compact_top512_hist<kNeedScores>(
+      kNeedScores ? (s_buf_sc_all + q_off) : nullptr,
+      s_buf_id_all + q_off,
+      in_sc,
+      in_id,
+      vlen,
+      0.0f,
+      pre_hi);
+  s_q_cnts[q] = kMaxGroups;
+  s_q_thresh[q] = tau;
+}
+
+__mlu_func__ static void write_tail_and_fast_ids(int32_t t,
+                                                 uint32_t end_tok,
+                                                 int32_t visible,
+                                                 int32_t* ids_out,
+                                                 int32_t* tail_out) {
+  uint32_t tbase = static_cast<uint32_t>(visible) * 4;
+  for (int i = 0; i < 3; ++i) {
+    uint32_t cand = tbase + i;
+    s_tail_nram[i] = (cand < end_tok) ? static_cast<int32_t>(cand) : -1;
+  }
+  __memcpy(tail_out + static_cast<int64_t>(t) * 3,
+           s_tail_nram,
+           3 * sizeof(int32_t),
+           NRAM2GDRAM);
+
+  if (visible <= kMaxGroups) {
+    if (visible > 0) {
+      __memcpy(s_tmp_id,
+               s_iota512_i32,
+               static_cast<size_t>(visible) * sizeof(int32_t),
+               NRAM2NRAM);
+    }
+    if (visible < kMaxGroups) {
+      int32_t aligned = (visible + 15) & ~15;
+      if (aligned > kMaxGroups) aligned = kMaxGroups;
+      for (int32_t i = visible; i < aligned; ++i) s_tmp_id[i] = -1;
+      if (aligned < kMaxGroups)
+        __bang_write_value(s_tmp_id + aligned, kMaxGroups - aligned, -1);
+    }
+    __memcpy(ids_out + static_cast<int64_t>(t) * kMaxGroups,
+             s_tmp_id,
+             kMaxGroups * sizeof(int32_t),
+             NRAM2GDRAM);
+  }
+}
+
+__mlu_func__ static void load_q_run_to_wram(const bfloat16_t* iq,
+                                            int32_t t_start,
+                                            int32_t bq,
+                                            bool allow_small_co = true) {
+  bfloat16_t* q_tmp = reinterpret_cast<bfloat16_t*>(s_k_raw);
+  bfloat16_t* q_src = reinterpret_cast<bfloat16_t*>(s_raw_scores);
+  __memcpy(q_src,
+           iq + static_cast<int64_t>(t_start) * 512,
+           static_cast<size_t>(bq) * 512 * sizeof(bfloat16_t),
+           GDRAM2NRAM);
+  if (bq == 1 || (allow_small_co && bq <= 4)) {
+    __bang_write_value(s_k_raw, 16 * 128, static_cast<uint16_t>(0));
+    __memcpy(q_tmp,
+             q_src,
+             static_cast<size_t>(bq) * 4 * 128 * sizeof(bfloat16_t),
+             NRAM2NRAM);
+    copy_nram_to_wram_map16(w_sel_q, q_tmp, 16, 128);
+    __sync();
+    return;
+  }
+  if (allow_small_co && bq <= 8) {
+    __bang_write_value(s_k_raw, 32 * 128, static_cast<uint16_t>(0));
+    __memcpy(q_tmp,
+             q_src,
+             static_cast<size_t>(bq) * 4 * 128 * sizeof(bfloat16_t),
+             NRAM2NRAM);
+    copy_nram_to_wram_map16(w_sel_q, q_tmp, 32, 128);
+    __sync();
+    return;
+  }
+  __bang_write_value(s_k_raw, 64 * 128, static_cast<uint16_t>(0));
+  for (int32_t h = 0; h < 4; ++h) {
+    __memcpy(q_tmp + h * 16 * 128,
+             q_src + h * 128,
+             128 * sizeof(bfloat16_t),
+             NRAM2NRAM,
+             128 * sizeof(bfloat16_t),
+             512 * sizeof(bfloat16_t),
+             bq - 1);
+  }
+  copy_nram_to_wram_map16(w_sel_q, q_tmp, 64, 128);
+  __sync();
+}
+
+__mlu_func__ static void run_batched_select_range(const bfloat16_t* iq,
+                                                  const bfloat16_t* comp,
+                                                  const int64_t* ctable_row,
+                                                  int32_t max_pages,
+                                                  int32_t comp_pg,
+                                                  int32_t t_start,
+                                                  int32_t bq,
+                                                  int32_t g_begin,
+                                                  int32_t g_end,
+                                                  bool write_final,
+                                                  int32_t* ids_out,
+                                                  int32_t* tail_out,
+                                                  float* ws_sc,
+                                                  int32_t* ws_id,
+                                                  int32_t* ws_cnt,
+                                                  int32_t num_splits,
+                                                  int32_t split_id) {
+  int32_t max_vis_need = 0;
+  int32_t active_q = 0;
+  for (int32_t q = 0; q < bq; ++q) {
+    if (s_visibles[q] > kMaxGroups) {
+      ++active_q;
+      if (s_visibles[q] > max_vis_need) max_vis_need = s_visibles[q];
+    } else if (write_final || split_id == 0) {
+      write_tail_and_fast_ids(
+          t_start + q, s_end_toks[q], s_visibles[q], ids_out, tail_out);
+    }
+  }
+  if (active_q == 0) return;
+
+  int32_t eff_end = (g_end < max_vis_need) ? g_end : max_vis_need;
+  if (g_begin >= eff_end) {
+    if (write_final || split_id == 0) {
+      for (int32_t q = 0; q < bq; ++q) {
+        if (s_visibles[q] > kMaxGroups) {
+          uint32_t tbase = static_cast<uint32_t>(s_visibles[q]) * 4;
+          for (int i = 0; i < 3; ++i) {
+            uint32_t cand = tbase + i;
+            s_tail_nram[i] =
+                (cand < s_end_toks[q]) ? static_cast<int32_t>(cand) : -1;
+          }
+          __memcpy(tail_out + static_cast<int64_t>(t_start + q) * 3,
+                   s_tail_nram,
+                   3 * sizeof(int32_t),
+                   NRAM2GDRAM);
+        }
+      }
+    }
+    if (!write_final) {
+      for (int32_t q = 0; q < bq; ++q) {
+        if (s_visibles[q] > kMaxGroups) {
+          int32_t slot = (t_start + q) * num_splits + split_id;
+          s_tail_nram[0] = 0;
+          __memcpy(ws_cnt + slot, s_tail_nram, sizeof(int32_t), NRAM2GDRAM);
+        }
+      }
+    }
+    return;
+  }
+
+  // Clamp ctable window fetches to max_pages; hoisted 2-cycle Barrett divmod
+  // (zero hardware divides!)
+  const uint32_t u_pg = static_cast<uint32_t>(comp_pg);
+  const uint64_t inv_pg = (u_pg > 1u) ? ((1ULL << 32) / u_pg) : 0ULL;
+  uint32_t lp0_u = static_cast<uint32_t>(g_begin);
+  uint32_t off0_u = 0u;
+  if (u_pg > 1u) {
+    lp0_u =
+        static_cast<uint32_t>((static_cast<uint64_t>(g_begin) * inv_pg) >> 32);
+    off0_u = static_cast<uint32_t>(g_begin) - lp0_u * u_pg;
+    if (off0_u >= u_pg) {
+      ++lp0_u;
+      off0_u -= u_pg;
+    }
+  }
+  int32_t lp0 = static_cast<int32_t>(lp0_u);
+  int32_t nf0 = max_pages - lp0;
+  if (nf0 > 64) nf0 = 64;
+  if (nf0 < 1) nf0 = 1;
+  int32_t pg_win_start = lp0, pg_win_end = lp0 + nf0;
+
+  const int32_t range_len = eff_end - g_begin;
+  const bool fast_direct_range = (bq <= 8 && range_len <= kSelMergeCap) ||
+                                 (bq <= 6 && range_len <= 2 * kSelMergeCap);
+  const uint64_t page_bytes =
+      static_cast<uint64_t>(comp_pg) * 128u * sizeof(bfloat16_t);
+  uint32_t page_shift = 0u;
+  const bool page_bytes_pow2 =
+      (page_bytes <= 0xFFFFFFFFULL) &&
+      check_pow2_shift_u32(static_cast<uint32_t>(page_bytes), page_shift);
+  const bool preload_gather_pg = fast_direct_range && (comp_pg > 0) &&
+                                 (page_bytes <= 65536u) && (off0_u == 0u);
+  int32_t total_range_pg = 0;
+  if (preload_gather_pg) {
+    uint32_t end_pg_u = static_cast<uint32_t>(eff_end + comp_pg - 1);
+    if (u_pg > 1u) {
+      uint32_t q_u = static_cast<uint32_t>(
+          (static_cast<uint64_t>(end_pg_u) * inv_pg) >> 32);
+      if (end_pg_u - q_u * u_pg >= u_pg) ++q_u;
+      end_pg_u = q_u;
+    }
+    total_range_pg = static_cast<int32_t>(end_pg_u) - lp0;
+    if (total_range_pg > max_pages - lp0) total_range_pg = max_pages - lp0;
+    if (total_range_pg > 528) total_range_pg = 528;
+    if (total_range_pg < 1) total_range_pg = 1;
+  }
+
+  // 1-RT init: overlap iq load (into s_work_b!), initial ctable window, AND
+  // async tail_out write!
+  uint16_t* q_tmp_u16 =
+      reinterpret_cast<uint16_t*>(s_work_b);  // [0..8191] (16 KB)
+  bfloat16_t* q_tmp_bf = reinterpret_cast<bfloat16_t*>(s_work_b);
+  bfloat16_t* q_src_bf =
+      reinterpret_cast<bfloat16_t*>(s_work_b + 4096);  // [16KB..32KB]
+  int32_t* tail_tmp =
+      reinterpret_cast<int32_t*>(s_work_b + 8192);  // [32KB..] (192 B)
+  if (bq <= 8) {
+    __memcpy_async(q_tmp_bf,
+                   iq + static_cast<int64_t>(t_start) * 512,
+                   static_cast<size_t>(bq) * 512 * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+  } else {
+    __memcpy_async(q_src_bf,
+                   iq + static_cast<int64_t>(t_start) * 512,
+                   static_cast<size_t>(bq) * 512 * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
+  }
+  // Four-query verification needs at most 4096 float scores per batch.
+  // The gap before raw_sm holds 2048 64-bit page offsets. Keep the original
+  // 1024-key filtering order even when a request crosses 4096 groups.
+  constexpr int32_t kOffsetBegin = 16384 + 4 * kSelBatchKeys;
+  constexpr int32_t kOffsetCapacity = (24576 - kOffsetBegin) / 2;
+  auto* page_offsets = reinterpret_cast<uint64_t*>(s_work_b + kOffsetBegin);
+  const int32_t pages = (range_len + 3) >> 2;
+  const bool gather_long = bq <= 4 && comp_pg == 4 && g_begin == 0 &&
+                           range_len > 2 * kSelMergeCap &&
+                           pages <= kOffsetCapacity && pages <= max_pages;
+  if (gather_long) {
+    __memcpy_async(page_offsets, ctable_row, pages * sizeof(int64_t), GDRAM2NRAM);
+  } else if (preload_gather_pg) {
+    int64_t* pg_all_init = reinterpret_cast<int64_t*>(s_g_ids2048) + 528;
+    __memcpy_async(pg_all_init,
+                   ctable_row + lp0,
+                   static_cast<size_t>(total_range_pg) * sizeof(int64_t),
+                   GDRAM2NRAM);
+  } else {
+    __memcpy_async(s_pg_buf,
+                   ctable_row + lp0,
+                   static_cast<size_t>(nf0) * sizeof(int64_t),
+                   GDRAM2NRAM);
+  }
+
+  // Zero unused padding tail / prepare tails on VPU in parallel with iq +
+  // ctable IO!
+  if (bq <= 4) {
+    if (bq < 4)
+      __bang_write_value(
+          q_tmp_u16 + bq * 512, (4 - bq) * 512, static_cast<uint16_t>(0));
+  } else if (bq <= 8) {
+    if (bq < 8)
+      __bang_write_value(
+          q_tmp_u16 + bq * 512, (8 - bq) * 512, static_cast<uint16_t>(0));
+  } else {
+    __bang_write_value(q_tmp_u16, 64 * 128, static_cast<uint16_t>(0));
+  }
+  for (int32_t q = 0; q < bq; ++q) {
+    s_q_cnts[q] = 0;
+    s_q_thresh[q] = -1.0f;
+  }
+  if (write_final || split_id == 0) {
+    if (active_q == bq) {
+      for (int32_t q = 0; q < bq; ++q) {
+        uint32_t tbase = static_cast<uint32_t>(s_visibles[q]) * 4;
+        for (int i = 0; i < 3; ++i) {
+          uint32_t cand = tbase + i;
+          tail_tmp[q * 3 + i] =
+              (cand < s_end_toks[q]) ? static_cast<int32_t>(cand) : -1;
+        }
+      }
+      __sync_compute();
+      __memcpy_async(tail_out + static_cast<int64_t>(t_start) * 3,
+                     tail_tmp,
+                     static_cast<size_t>(bq) * 3 * sizeof(int32_t),
+                     NRAM2GDRAM);
+    } else {
+      for (int32_t q = 0; q < bq; ++q) {
+        if (s_visibles[q] > kMaxGroups) {
+          uint32_t tbase = static_cast<uint32_t>(s_visibles[q]) * 4;
+          for (int i = 0; i < 3; ++i) {
+            uint32_t cand = tbase + i;
+            tail_tmp[q * 3 + i] =
+                (cand < s_end_toks[q]) ? static_cast<int32_t>(cand) : -1;
+          }
+          __sync_compute();
+          __memcpy_async(tail_out + static_cast<int64_t>(t_start + q) * 3,
+                         tail_tmp + q * 3,
+                         3 * sizeof(int32_t),
+                         NRAM2GDRAM);
+        }
+      }
+    }
+  }
+  __sync_io();
+  if (gather_long) {
+    // Each native index page contains 16 rows of 256 BF16 values.
+    __bang_sll(page_offsets, page_offsets, 13, (pages + 15) & ~15);
+    __sync_compute();
+  }
+  const bool use_pp = (bq <= 8);
+  auto issue_tile_safe = [&](int32_t bid, int32_t g_start, int32_t cur_len) {
+    bfloat16_t* k_dst = reinterpret_cast<bfloat16_t*>(s_work_a + bid * 16384);
+    if (gather_long) {
+      const auto* offsets = page_offsets + (g_start >> 2);
+      for (int32_t lane = 0; lane < 4 && lane < cur_len; ++lane) {
+        const int32_t count = (cur_len + 3 - lane) >> 2;
+        const int32_t left = count >> 1;
+        auto* dst = k_dst + lane * 128;
+        const auto* src = comp + 896 + lane * 1024;
+        if (left > 0) {
+          __gather_io0_async(dst, src, offsets, 256u, GDRAM2NRAM, 1024u, left);
+        }
+        __gather_io1_async(dst + left * 512, src, offsets + left,
+                           256u, GDRAM2NRAM, 1024u, count - left);
+      }
+      return;
+    }
+    int32_t loaded = 0;
+    uint32_t gs = static_cast<uint32_t>(g_start);
+    uint32_t lp_u = gs;
+    uint32_t off_u = 0u;
+    if (u_pg > 1u) {
+      lp_u = static_cast<uint32_t>((static_cast<uint64_t>(gs) * inv_pg) >> 32);
+      off_u = gs - lp_u * u_pg;
+      if (off_u >= u_pg) {
+        ++lp_u;
+        off_u -= u_pg;
+      }
+    }
+    int32_t lp = static_cast<int32_t>(lp_u);
+    int32_t off = static_cast<int32_t>(off_u);
+    while (loaded < cur_len) {
+      if (lp < pg_win_start || lp >= pg_win_end) {
+        int32_t nf = max_pages - lp;
+        if (nf > 64) nf = 64;
+        if (nf < 1) nf = 1;
+        __memcpy(s_pg_buf,
+                 ctable_row + lp,
+                 static_cast<size_t>(nf) * sizeof(int64_t),
+                 GDRAM2NRAM);
+        pg_win_start = lp;
+        pg_win_end = lp + nf;
+      }
+      int32_t take = comp_pg - off;
+      if (take > cur_len - loaded) take = cur_len - loaded;
+      int64_t blk = s_pg_buf[lp - pg_win_start];
+      __memcpy_async(
+          k_dst + static_cast<int64_t>(loaded) * 128,
+          comp + 896 + ((blk * comp_pg + off) * 128) * 8,
+          256,
+          GDRAM2NRAM,
+          256,
+          2048,
+          (static_cast<size_t>(take) * 128 * sizeof(bfloat16_t)) / 256 - 1);
+      loaded += take;
+      ++lp;
+      off = 0;
+    }
+  };
+
+  if (fast_direct_range) {
+    const int32_t q_stride =
+        (range_len <= kSelMergeCap)
+            ? kSelMergeCap
+            : ((range_len <= kSelHistCap && bq <= 4) ? kSelHistCap
+                                                     : (2 * kSelMergeCap));
+    // Hardware __gather window aliased into dead s_g_ids2048 (8 KB = 512 uint64
+    // offsets + 512 int64 page IDs). s_g_ids2048 is not written until after the
+    // entire scoring loop finishes.
+    uint64_t* off_all = reinterpret_cast<uint64_t*>(s_g_ids2048);
+    int64_t* pg_all = reinterpret_cast<int64_t*>(s_g_ids2048) + 528;
+    int32_t off_win_start = 0;
+    int32_t off_win_end = 0;
+    if (preload_gather_pg) {
+      compute_page_offsets_vec(off_all,
+                               pg_all,
+                               total_range_pg,
+                               page_bytes,
+                               page_shift,
+                               page_bytes_pow2);
+      __sync_compute();
+      off_win_start = lp0;
+      off_win_end = lp0 + total_range_pg;
+    }
+    auto ensure_off_window = [&](int32_t lp, int32_t need_pg) {
+      if (lp >= off_win_start && lp + need_pg <= off_win_end) {
+        return;
+      }
+      if (off_win_end > off_win_start) {
+        __sync_io();
+      }
+      uint32_t end_pg_u = static_cast<uint32_t>(eff_end + comp_pg - 1);
+      if (u_pg > 1u) {
+        uint32_t q_u = static_cast<uint32_t>(
+            (static_cast<uint64_t>(end_pg_u) * inv_pg) >> 32);
+        if (end_pg_u - q_u * u_pg >= u_pg) ++q_u;
+        end_pg_u = q_u;
+      }
+      int32_t nf = static_cast<int32_t>(end_pg_u) - lp;
+      if (nf > max_pages - lp) nf = max_pages - lp;
+      if (nf > 528) nf = 528;
+      if (nf < need_pg) nf = need_pg;
+      __memcpy(pg_all,
+               ctable_row + lp,
+               static_cast<size_t>(nf) * sizeof(int64_t),
+               GDRAM2NRAM);
+      compute_page_offsets_vec(
+          off_all, pg_all, nf, page_bytes, page_shift, page_bytes_pow2);
+      __sync_compute();
+      off_win_start = lp;
+      off_win_end = lp + nf;
+    };
+    // In a one-token decode split, offsets fit between the scores and raw_sm.
+    // Expand each native page to its four logical groups without changing the
+    // order. Two contiguous destination streams replace eight strided gathers.
+    constexpr int32_t kOffsetGroups = 2048;
+    constexpr int32_t kOffsetPages = kOffsetGroups / 4;
+    static_assert(16384 + 4 * kOffsetGroups <= 24576);
+    auto* group_offsets = reinterpret_cast<uint64_t*>(s_work_b + 16384);
+    const bool decode_groups = preload_gather_pg && comp_pg == 4 && bq == 1 &&
+                               num_splits > 1 && range_len <= kOffsetGroups &&
+                               total_range_pg * 4 >= range_len;
+    if (decode_groups) {
+      auto* tmp = group_offsets + kOffsetGroups;
+      const int32_t pad = (total_range_pg + 15) & ~15;
+      for (int32_t lane = 0; lane < 4; ++lane) {
+        __bang_add_scalar(tmp + lane * kOffsetPages, off_all,
+                          static_cast<uint64_t>(lane * 2048), pad);
+      }
+      __sync_compute();
+      for (int32_t lane = 0; lane < 4; ++lane) {
+        __memcpy_async(group_offsets + lane, tmp + lane * kOffsetPages, 8,
+                       NRAM2NRAM, 32, 8, pad - 1);
+      }
+      __sync_move();
+    }
+    auto issue_tile_gather = [&](bfloat16_t* k_dst,
+                                 int32_t /*bid*/,
+                                 int32_t g_start,
+                                 int32_t cur_len) -> bool {
+      if (decode_groups) {
+        const int32_t mid = cur_len >> 1;
+        const auto* offsets = group_offsets + (g_start - g_begin);
+        if (mid > 0) {
+          __gather_io0_async(k_dst, comp + 896, offsets, 256u, GDRAM2NRAM,
+                             256u, mid);
+        }
+        __gather_io1_async(k_dst + mid * 128, comp + 896, offsets + mid,
+                           256u, GDRAM2NRAM, 256u, cur_len - mid);
+        return true;
+      }
+      if (comp_pg <= 0 || page_bytes > 65536u) return false;
+      uint32_t gs = static_cast<uint32_t>(g_start);
+      uint32_t lp_u = gs;
+      uint32_t off_u = 0u;
+      if (u_pg > 1u) {
+        lp_u =
+            static_cast<uint32_t>((static_cast<uint64_t>(gs) * inv_pg) >> 32);
+        off_u = gs - lp_u * u_pg;
+        if (off_u >= u_pg) {
+          ++lp_u;
+          off_u -= u_pg;
+        }
+      }
+      if (off_u != 0u) return false;
+      uint32_t full_pg_u = static_cast<uint32_t>(cur_len);
+      uint32_t rem_u = 0u;
+      if (u_pg > 1u) {
+        full_pg_u =
+            static_cast<uint32_t>((static_cast<uint64_t>(cur_len) * inv_pg) >> 32);
+        rem_u = static_cast<uint32_t>(cur_len) - full_pg_u * u_pg;
+        if (rem_u >= u_pg) {
+          ++full_pg_u;
+          rem_u -= u_pg;
+        }
+      }
+      int32_t full_pg = static_cast<int32_t>(full_pg_u);
+      int32_t rem_g = static_cast<int32_t>(rem_u);
+      int32_t need_pg = full_pg + (rem_g > 0 ? 1 : 0);
+      if (need_pg <= 0 || need_pg > 512) return false;
+      int32_t lp = static_cast<int32_t>(lp_u);
+      if (full_pg > 0) {
+        ensure_off_window(lp, need_pg);
+        int32_t half_pg = full_pg >> 1;
+        if (half_pg > 0) {
+          for (int lane = 0; lane < comp_pg; ++lane) {
+            __gather_io0_async((k_dst) + lane * 128,
+                               comp + 896 + lane * 1024,
+                               off_all + (lp - off_win_start),
+                               256u,
+                               GDRAM2NRAM,
+                               static_cast<uint32_t>(page_bytes),
+                               half_pg);
+          }
+        }
+        if (full_pg - half_pg > 0) {
+          for (int lane = 0; lane < comp_pg; ++lane) {
+            __gather_io1_async(
+                (k_dst + static_cast<int64_t>(half_pg * comp_pg) * 128) +
+                    lane * 128,
+                comp + 896 + lane * 1024,
+                off_all + (lp - off_win_start) + half_pg,
+                256u,
+                GDRAM2NRAM,
+                static_cast<uint32_t>(page_bytes),
+                full_pg - half_pg);
+          }
+        }
+      }
+      if (rem_g > 0) {
+        int32_t rem_lp = lp + full_pg;
+        int64_t blk = 0;
+        if (rem_lp >= off_win_start && rem_lp < off_win_end) {
+          blk = pg_all[rem_lp - off_win_start];
+        } else {
+          __memcpy(s_pg_buf, ctable_row + rem_lp, sizeof(int64_t), GDRAM2NRAM);
+          blk = s_pg_buf[0];
+        }
+        __memcpy_async(
+            k_dst + static_cast<int64_t>(full_pg * comp_pg) * 128,
+            comp + 896 + (blk * comp_pg * 128) * 8,
+            256,
+            GDRAM2NRAM,
+            256,
+            2048,
+            (static_cast<size_t>(rem_g) * 128 * sizeof(bfloat16_t)) / 256 - 1);
+      }
+      return true;
+    };
+
+    if (range_len >= 512 && bq <= 4) {
+      constexpr int32_t kT512 = 512;
+      auto kbuf512 = [&](int32_t bid) -> bfloat16_t* {
+        // s_buf_sc_all uses [0..bq*q_stride) <= 16384 floats (64 KB);
+        // [16384..49152) is 128 KB free!
+        return reinterpret_cast<bfloat16_t*>(bid == 0 ? s_work_a
+                                                      : (s_buf_pool + 16384));
+      };
+      auto issue_tile_512 = [&](int32_t bid, int32_t g_start, int32_t cur_len) {
+        bfloat16_t* k_dst = kbuf512(bid);
+        if (issue_tile_gather(k_dst, bid, g_start, cur_len)) {
+          return;
+        }
+        int32_t loaded = 0;
+        uint32_t gs = static_cast<uint32_t>(g_start);
+        uint32_t lp_u = gs;
+        uint32_t off_u = 0u;
+        if (u_pg > 1u) {
+          lp_u =
+              static_cast<uint32_t>((static_cast<uint64_t>(gs) * inv_pg) >> 32);
+          off_u = gs - lp_u * u_pg;
+          if (off_u >= u_pg) {
+            ++lp_u;
+            off_u -= u_pg;
+          }
+        }
+        int32_t lp = static_cast<int32_t>(lp_u);
+        int32_t off = static_cast<int32_t>(off_u);
+        while (loaded < cur_len) {
+          if (lp < pg_win_start || lp >= pg_win_end) {
+            int32_t nf = max_pages - lp;
+            if (nf > 64) nf = 64;
+            if (nf < 1) nf = 1;
+            __memcpy(s_pg_buf,
+                     ctable_row + lp,
+                     static_cast<size_t>(nf) * sizeof(int64_t),
+                     GDRAM2NRAM);
+            pg_win_start = lp;
+            pg_win_end = lp + nf;
+          }
+          int32_t take = comp_pg - off;
+          if (take > cur_len - loaded) take = cur_len - loaded;
+          int64_t blk = s_pg_buf[lp - pg_win_start];
+          __memcpy_async(
+              k_dst + static_cast<int64_t>(loaded) * 128,
+              comp + 896 + ((blk * comp_pg + off) * 128) * 8,
+              256,
+              GDRAM2NRAM,
+              256,
+              2048,
+              (static_cast<size_t>(take) * 128 * sizeof(bfloat16_t)) / 256 - 1);
+          loaded += take;
+          ++lp;
+          off = 0;
+        }
+      };
+      float* raw_sm =
+          s_work_b + 8192;  // [32KB..64KB) -> 32 KB (512 * 16 floats)
+      int32_t cur_kb = 0;
+      int32_t c0 = (range_len > kT512) ? kT512 : range_len;
+      issue_tile_512(0, g_begin, c0);
+      copy_nram_to_wram_map16(w_sel_q, q_tmp_bf, 16, 128);
+      __sync();
+
+      for (int32_t g = g_begin; g < eff_end; g += kT512) {
+        int32_t chunk_len = eff_end - g;
+        if (chunk_len > kT512) chunk_len = kT512;
+        int32_t nxt_kb = cur_kb ^ 1;
+        int32_t g_next = g + kT512;
+        if (g_next < eff_end) {
+          int32_t nclen = eff_end - g_next;
+          if (nclen > kT512) nclen = kT512;
+          issue_tile_512(nxt_kb, g_next, nclen);
+        }
+        bfloat16_t* cur_bf = kbuf512(cur_kb);
+        int32_t conv_h = (chunk_len < kT512) ? ((chunk_len + 15) & ~15) : kT512;
+        if (chunk_len < conv_h) {
+          __bang_write_value(reinterpret_cast<uint16_t*>(cur_bf) +
+                                 static_cast<int64_t>(chunk_len) * 128,
+                             (conv_h - chunk_len) * 128,
+                             static_cast<uint16_t>(0));
+        }
+        conv_nram_bf16_f32_scale(
+            raw_sm, cur_bf, w_sel_q, kInvSqrt128, conv_h, 128, 16);
+        __bang_transpose(s_t_scores, raw_sm, conv_h, 16);
+        __bang_relu(s_t_scores, s_t_scores, bq * 4 * conv_h);
+        int32_t rel_off = g - g_begin;
+        for (int32_t q = 0; q < bq; ++q) {
+          float* h0 = s_t_scores + (q * 4) * conv_h;
+          __bang_add(h0, h0, h0 + conv_h, conv_h);
+          __bang_add(h0, h0, h0 + 2 * conv_h, conv_h);
+          __bang_add(s_buf_sc_all + q * q_stride + rel_off,
+                     h0,
+                     h0 + 3 * conv_h,
+                     conv_h);
+        }
+        __sync_compute();
+        cur_kb = nxt_kb;
+        if (g_next < eff_end) __sync_io();
+      }
+    } else {
+      float* raw_sm = s_work_b + 24576;
+      int32_t cur_kb = 0;
+      int32_t c0 = (range_len > kSelKTile) ? kSelKTile : range_len;
+      if (!issue_tile_gather(
+              reinterpret_cast<bfloat16_t*>(s_work_a), 0, g_begin, c0)) {
+        issue_tile_safe(0, g_begin, c0);
+      }
+      if (bq <= 4) {
+        copy_nram_to_wram_map16(w_sel_q, q_tmp_bf, 16, 128);
+      } else {
+        copy_nram_to_wram_map16(w_sel_q, q_tmp_bf, 32, 128);
+      }
+      __sync();
+
+      for (int32_t g = g_begin; g < eff_end; g += kSelKTile) {
+        int32_t chunk_len = eff_end - g;
+        if (chunk_len > kSelKTile) chunk_len = kSelKTile;
+        int32_t nxt_kb = cur_kb ^ 1;
+        int32_t g_next = g + kSelKTile;
+        if (g_next < eff_end) {
+          int32_t nclen = eff_end - g_next;
+          if (nclen > kSelKTile) nclen = kSelKTile;
+          bfloat16_t* nxt_dst =
+              reinterpret_cast<bfloat16_t*>(s_work_a + nxt_kb * 16384);
+          if (!issue_tile_gather(nxt_dst, nxt_kb, g_next, nclen)) {
+            issue_tile_safe(nxt_kb, g_next, nclen);
+          }
+        }
+        uint16_t* cur_raw =
+            reinterpret_cast<uint16_t*>(s_work_a + cur_kb * 16384);
+        bfloat16_t* cur_bf = reinterpret_cast<bfloat16_t*>(cur_raw);
+        if (chunk_len < kSelKTile) {
+          __bang_write_value(cur_raw + static_cast<int64_t>(chunk_len) * 128,
+                             (kSelKTile - chunk_len) * 128,
+                             static_cast<uint16_t>(0));
+        }
+        if (bq <= 4) {
+          conv_nram_bf16_f32_scale(
+              raw_sm, cur_bf, w_sel_q, kInvSqrt128, kSelKTile, 128, 16);
+          __bang_transpose(s_t_scores, raw_sm, kSelKTile, 16);
+          __bang_relu(s_t_scores, s_t_scores, bq * 4 * kSelKTile);
+        } else {
+          conv_nram_bf16_f32_scale(
+              raw_sm, cur_bf, w_sel_q, kInvSqrt128, kSelKTile, 128, 32);
+          __bang_transpose(s_t_scores, raw_sm, kSelKTile, 32);
+          __bang_relu(s_t_scores, s_t_scores, bq * 4 * kSelKTile);
+        }
+        int32_t rel_off = g - g_begin;
+        for (int32_t q = 0; q < bq; ++q) {
+          float* h0 = s_t_scores + (q * 4) * kSelKTile;
+          __bang_add(h0, h0, h0 + kSelKTile, kSelKTile);
+          __bang_add(h0, h0, h0 + 2 * kSelKTile, kSelKTile);
+          __bang_add(s_buf_sc_all + q * q_stride + rel_off,
+                     h0,
+                     h0 + 3 * kSelKTile,
+                     kSelKTile);
+        }
+        __sync_compute();
+        cur_kb = nxt_kb;
+        if (g_next < eff_end) __sync_io();
+      }
+    }
+
+    const int32_t* id_ptr0 = s_iota2048_i32;
+    if (g_begin != 0) {
+      int32_t id_len0 = (range_len < kSelHistCap) ? range_len : kSelHistCap;
+      int32_t id_pad0 = (id_len0 + 15) & ~15;
+      if (id_pad0 > kSelHistCap) id_pad0 = kSelHistCap;
+      __bang_add_scalar(s_g_ids2048, s_iota2048_i32, g_begin, id_pad0);
+      id_ptr0 = s_g_ids2048;
+    }
+    bool hi_ids_built = false;
+
+    // Pre-batch argmax for all queries in (512+4, kSelHistCap] so
+    // compact_top512_hist skips Stall #1!
+    float* q_hi_buf =
+        s_work_b +
+        16000;  // [16000..16063] (outside compact_top512_hist [0..15503])
+    bool any_batched_hi = false;
+    for (int32_t q = 0; q < bq; ++q) {
+      int32_t vis = s_visibles[q];
+      if (vis <= kMaxGroups) continue;
+      int32_t q_cnt = vis - g_begin;
+      if (q_cnt > range_len) q_cnt = range_len;
+      if (q_cnt > kMaxGroups + 4 && q_cnt <= kSelHistCap) {
+        __bang_argmax(q_hi_buf + q * 4,
+                      s_buf_sc_all + q * q_stride,
+                      static_cast<uint32_t>(q_cnt));
+        any_batched_hi = true;
+      }
+    }
+    if (any_batched_hi) {
+      __sync_compute();
+    }
+
+    for (int32_t q = 0; q < bq; ++q) {
+      int32_t vis = s_visibles[q];
+      if (vis <= kMaxGroups) continue;
+      int32_t q_cnt = vis - g_begin;
+      if (q_cnt < 0) q_cnt = 0;
+      if (q_cnt > range_len) q_cnt = range_len;
+      int32_t slot = (t_start + q) * num_splits + split_id;
+      int32_t q_off = q * q_stride;
+
+      if (q_cnt <= kMaxGroups) {
+        if (write_final) {
+          __memcpy_async(
+              ids_out + static_cast<int64_t>(t_start + q) * kMaxGroups,
+              id_ptr0,
+              kMaxGroups * sizeof(int32_t),
+              NRAM2GDRAM);
+        } else {
+          __sync_compute();
+          s_tail_nram[0] = q_cnt;
+          __memcpy(ws_cnt + slot, s_tail_nram, sizeof(int32_t), NRAM2GDRAM);
+          if (q_cnt > 0) {
+            __memcpy_async(ws_sc + static_cast<int64_t>(slot) * kMaxGroups,
+                           s_buf_sc_all + q_off,
+                           static_cast<size_t>(q_cnt) * sizeof(float),
+                           NRAM2GDRAM);
+            __memcpy_async(ws_id + static_cast<int64_t>(slot) * kMaxGroups,
+                           id_ptr0,
+                           static_cast<size_t>(q_cnt) * sizeof(int32_t),
+                           NRAM2GDRAM);
+            __sync_io();
+          }
+        }
+      } else if (q_cnt <= kSelHistCap) {
+        if (q_cnt <= kMaxGroups + 4) {
+          __memcpy(s_buf_id_all + q_off,
+                   id_ptr0,
+                   static_cast<size_t>(q_cnt) * sizeof(int32_t),
+                   NRAM2NRAM);
+          drop_few_mins_to_512(
+              s_buf_sc_all + q_off, s_buf_id_all + q_off, q_cnt);
+        } else if (write_final) {
+          compact_top512_hist<false>(nullptr,
+                                     s_buf_id_all + q_off,
+                                     s_buf_sc_all + q_off,
+                                     id_ptr0,
+                                     q_cnt,
+                                     0.0f,
+                                     q_hi_buf[q * 4]);
+        } else {
+          compact_top512_hist<true>(s_buf_sc_all + q_off,
+                                    s_buf_id_all + q_off,
+                                    s_buf_sc_all + q_off,
+                                    id_ptr0,
+                                    q_cnt,
+                                    0.0f,
+                                    q_hi_buf[q * 4]);
+        }
+        if (write_final) {
+          __sync_compute();
+          __memcpy_async(
+              ids_out + static_cast<int64_t>(t_start + q) * kMaxGroups,
+              s_buf_id_all + q_off,
+              kMaxGroups * sizeof(int32_t),
+              NRAM2GDRAM);
+        } else {
+          __sync_compute();
+          s_tail_nram[0] = kMaxGroups;
+          __memcpy(ws_cnt + slot, s_tail_nram, sizeof(int32_t), NRAM2GDRAM);
+          __memcpy_async(ws_sc + static_cast<int64_t>(slot) * kMaxGroups,
+                         s_buf_sc_all + q_off,
+                         kMaxGroups * sizeof(float),
+                         NRAM2GDRAM);
+          __memcpy_async(ws_id + static_cast<int64_t>(slot) * kMaxGroups,
+                         s_buf_id_all + q_off,
+                         kMaxGroups * sizeof(int32_t),
+                         NRAM2GDRAM);
+          __sync_io();
+        }
+      } else {
+        // q_cnt in (2048, 4096], q_stride == 4096: compact first 2048 -> 512,
+        // then filter [2048..q_cnt)!
+        __memcpy(s_buf_id_all + q_off,
+                 id_ptr0,
+                 kSelMergeCap * sizeof(int32_t),
+                 NRAM2NRAM);
+        s_q_cnts[q] = kSelMergeCap;
+        s_q_thresh[q] = -1.0f;
+        compact_top512_cap<kSelMergeCap, 2 * kSelMergeCap>(q);
+
+        int32_t rem = q_cnt - kSelMergeCap;
+        float* rem_sc = s_buf_sc_all + q_off + kSelMergeCap;
+        if (rem <= 4) {
+          int32_t cur = kMaxGroups;
+          float thr = s_q_thresh[q];
+          for (int32_t i = 0; i < rem; ++i) {
+            float v = rem_sc[i];
+            if (v > thr) {
+              s_buf_sc_all[q_off + cur] = v;
+              s_buf_id_all[q_off + cur] = g_begin + kSelMergeCap + i;
+              ++cur;
+            }
+          }
+          if (cur > kMaxGroups) {
+            drop_few_mins_to_512(
+                s_buf_sc_all + q_off, s_buf_id_all + q_off, cur);
+          }
+        } else {
+          int32_t rem_pad = (rem + 15) & ~15;
+          if (rem_pad > kSelMergeCap) rem_pad = kSelMergeCap;
+          for (int32_t i = rem; i < rem_pad; ++i) rem_sc[i] = -1.0f;
+          __bang_gt_scalar(s_mask_gt, rem_sc, s_q_thresh[q], rem_pad);
+          uint32_t n_pass = __bang_filter(s_tmp_sc, rem_sc, s_mask_gt, rem_pad);
+          if (n_pass > 0u) {
+            int32_t np = static_cast<int32_t>(n_pass);
+            int32_t* rem_id = reinterpret_cast<int32_t*>(s_work_a);
+            if (!hi_ids_built) {
+              int32_t hi_pad = ((range_len - kSelMergeCap) + 15) & ~15;
+              if (hi_pad > kSelMergeCap) hi_pad = kSelMergeCap;
+              __bang_add_scalar(
+                  rem_id, s_iota2048_i32, g_begin + kSelMergeCap, hi_pad);
+              hi_ids_built = true;
+            }
+            if (512 + np <= kSelMergeCap) {
+              __sync_compute();
+              __memcpy_async(s_buf_sc_all + q_off + 512,
+                             s_tmp_sc,
+                             static_cast<size_t>(np) * sizeof(float),
+                             NRAM2NRAM);
+              __bang_filter(
+                  reinterpret_cast<float*>(s_buf_id_all + q_off + 512),
+                  reinterpret_cast<float*>(rem_id),
+                  s_mask_gt,
+                  rem_pad);
+              __sync_move();
+              s_q_cnts[q] = 512 + np;
+              if (np <= 4) {
+                drop_few_mins_to_512(
+                    s_buf_sc_all + q_off, s_buf_id_all + q_off, 512 + np);
+              } else if (512 + np <= 1024) {
+                compact_top512_cap<1024, 2 * kSelMergeCap>(q);
+              } else {
+                compact_top512_cap<kSelMergeCap, 2 * kSelMergeCap>(q);
+              }
+            } else {
+              for (int32_t hoff = 0; hoff < rem; hoff += 1024) {
+                int32_t hlen = rem - hoff;
+                if (hlen > 1024) hlen = 1024;
+                int32_t hpad = (hlen + 15) & ~15;
+                __bang_gt_scalar(s_mask_gt, rem_sc + hoff, s_q_thresh[q], hpad);
+                uint32_t hnp =
+                    __bang_filter(s_tmp_sc, rem_sc + hoff, s_mask_gt, hpad);
+                if (hnp > 0u) {
+                  int32_t hni = static_cast<int32_t>(hnp);
+                  __bang_filter(reinterpret_cast<float*>(s_tmp_id),
+                                reinterpret_cast<float*>(rem_id + hoff),
+                                s_mask_gt,
+                                hpad);
+                  int32_t hc = s_q_cnts[q];
+                  __memcpy(s_buf_sc_all + q_off + hc,
+                           s_tmp_sc,
+                           static_cast<size_t>(hni) * sizeof(float),
+                           NRAM2NRAM);
+                  __memcpy(s_buf_id_all + q_off + hc,
+                           s_tmp_id,
+                           static_cast<size_t>(hni) * sizeof(int32_t),
+                           NRAM2NRAM);
+                  s_q_cnts[q] = hc + hni;
+                  if (s_q_cnts[q] > kMaxGroups)
+                    compact_top512_cap<kSelMergeCap, 2 * kSelMergeCap>(q);
+                }
+              }
+            }
+          }
+        }
+        if (write_final) {
+          __sync_compute();
+          __memcpy_async(
+              ids_out + static_cast<int64_t>(t_start + q) * kMaxGroups,
+              s_buf_id_all + q_off,
+              kMaxGroups * sizeof(int32_t),
+              NRAM2GDRAM);
+        } else {
+          __sync_compute();
+          s_tail_nram[0] = kMaxGroups;
+          __memcpy(ws_cnt + slot, s_tail_nram, sizeof(int32_t), NRAM2GDRAM);
+          __memcpy_async(ws_sc + static_cast<int64_t>(slot) * kMaxGroups,
+                         s_buf_sc_all + q_off,
+                         kMaxGroups * sizeof(float),
+                         NRAM2GDRAM);
+          __memcpy_async(ws_id + static_cast<int64_t>(slot) * kMaxGroups,
+                         s_buf_id_all + q_off,
+                         kMaxGroups * sizeof(int32_t),
+                         NRAM2GDRAM);
+          __sync_io();
+        }
+      }
+    }
+    if (write_final) {
+      __sync_io();
+    }
+    return;
+  }
+
+  // 4x batched super-tile loop (1024 keys) for long ranges; direct 256-key path
+  // for short splitk chunks (zero copy!)
+  const bool use_direct_256 =
+      (!write_final && bq > 1 && (eff_end - g_begin) <= 4096);
+  const int32_t step_keys = use_direct_256 ? kSelKTile : kSelBatchKeys;
+
+  int32_t cur_kbuf = 0;
+  int32_t clen0 = eff_end - g_begin;
+  if (clen0 > kSelKTile) clen0 = kSelKTile;
+  issue_tile_safe(0, g_begin, clen0);
+  if (bq <= 4) {
+    copy_nram_to_wram_map16(w_sel_q, q_tmp_bf, 16, 128);
+  } else if (bq <= 8) {
+    copy_nram_to_wram_map16(w_sel_q, q_tmp_bf, 32, 128);
+  } else {
+    for (int32_t h = 0; h < 4; ++h) {
+      __memcpy(q_tmp_bf + h * 16 * 128,
+               q_src_bf + h * 128,
+               128 * sizeof(bfloat16_t),
+               NRAM2NRAM,
+               128 * sizeof(bfloat16_t),
+               512 * sizeof(bfloat16_t),
+               bq - 1);
+    }
+    copy_nram_to_wram_map16(w_sel_q, q_tmp_bf, 64, 128);
+  }
+  __sync();
+
+  for (int32_t g_batch = g_begin; g_batch < eff_end; g_batch += step_keys) {
+    int32_t batch_len = eff_end - g_batch;
+    if (batch_len > step_keys) batch_len = step_keys;
+    int32_t n_sub = (batch_len + kSelKTile - 1) / kSelKTile;
+
+    int32_t filt_len = n_sub * kSelKTile;
+    for (int32_t sub = 0; sub < n_sub; ++sub) {
+      int32_t g = g_batch + sub * kSelKTile;
+      int32_t chunk_len = eff_end - g;
+      if (chunk_len > kSelKTile) chunk_len = kSelKTile;
+      int32_t g_next = g + kSelKTile;
+
+      if (use_pp) {
+        int32_t nxt_kbuf = cur_kbuf ^ 1;
+        if (g_next < eff_end) {
+          int32_t nclen = eff_end - g_next;
+          if (nclen > kSelKTile) nclen = kSelKTile;
+          issue_tile_safe(nxt_kbuf, g_next, nclen);
+        }
+        uint16_t* cur_k_raw =
+            reinterpret_cast<uint16_t*>(s_work_a + cur_kbuf * 16384);
+        bfloat16_t* cur_k_bf = reinterpret_cast<bfloat16_t*>(cur_k_raw);
+        float* raw_sm = s_work_b + 24576;
+        if (chunk_len < kSelKTile) {
+          __bang_write_value(cur_k_raw + static_cast<int64_t>(chunk_len) * 128,
+                             (kSelKTile - chunk_len) * 128,
+                             static_cast<uint16_t>(0));
+        }
+        if (bq <= 4) {
+          conv_nram_bf16_f32(raw_sm, cur_k_bf, w_sel_q, kSelKTile, 128, 16);
+          __bang_transpose(s_t_scores, raw_sm, kSelKTile, 16);
+          __bang_relu(s_t_scores, s_t_scores, bq * 4 * kSelKTile);
+        } else {
+          conv_nram_bf16_f32(raw_sm, cur_k_bf, w_sel_q, kSelKTile, 128, 32);
+          __bang_transpose(s_t_scores, raw_sm, kSelKTile, 32);
+          __bang_relu(s_t_scores, s_t_scores, bq * 4 * kSelKTile);
+        }
+        for (int32_t q = 0; q < bq; ++q) {
+          float* h0 = s_t_scores + (q * 4) * kSelKTile;
+          __bang_add(h0, h0, h0 + kSelKTile, kSelKTile);
+          __bang_add(h0, h0, h0 + 2 * kSelKTile, kSelKTile);
+          __bang_add(s_work_b + 16384 + q * filt_len + sub * kSelKTile,
+                     h0,
+                     h0 + 3 * kSelKTile,
+                     kSelKTile);
+        }
+        cur_kbuf = nxt_kbuf;
+      } else {
+        bfloat16_t* k_buf = reinterpret_cast<bfloat16_t*>(s_k_raw);
+        if (chunk_len < kSelKTile) {
+          __bang_write_value(s_k_raw + static_cast<int64_t>(chunk_len) * 128,
+                             (kSelKTile - chunk_len) * 128,
+                             static_cast<uint16_t>(0));
+        }
+        conv_nram_bf16_f32(s_raw_scores, k_buf, w_sel_q, kSelKTile, 128, 64);
+        if (g_next < eff_end) {
+          __sync_compute();
+          int32_t nclen = eff_end - g_next;
+          if (nclen > kSelKTile) nclen = kSelKTile;
+          issue_tile_safe(0, g_next, nclen);
+        }
+        __bang_relu(s_raw_scores, s_raw_scores, 64 * kSelKTile);
+        __bang_sumpool(s_t_scores + sub * kSelKTile * 16,
+                       s_raw_scores,
+                       16,
+                       kSelKTile,
+                       4,
+                       1,
+                       4,
+                       1,
+                       1);
+      }
+
+      if (sub + 1 < n_sub && g_next < eff_end) {
+        __sync_io();
+      }
+    }
+
+    if (bq > 8) {
+      __bang_transpose(s_accum_sc, s_t_scores, filt_len, 16);
+      __bang_mul_scalar(s_accum_sc, s_accum_sc, kInvSqrt128, bq * filt_len);
+    } else {
+      __bang_mul_scalar(
+          s_work_b + 16384, s_work_b + 16384, kInvSqrt128, bq * filt_len);
+    }
+    __bang_add_scalar(s_g_ids1024, s_iota1024_i32, g_batch, filt_len);
+
+    for (int32_t q = 0; q < bq; ++q) {
+      int32_t vis = s_visibles[q];
+      if (vis <= kMaxGroups || g_batch >= vis) continue;
+      int32_t vlen = vis - g_batch;
+      if (vlen > batch_len) vlen = batch_len;
+
+      float* q_sc = (bq <= 8) ? (s_work_b + 16384 + q * filt_len)
+                              : (s_accum_sc + q * filt_len);
+      const int32_t q_off = q * kSelBufCap;
+
+      if (s_q_thresh[q] < 0.0f && s_q_cnts[q] + vlen > kSelBufCap) {
+        // Compact BEFORE filtering so s_q_thresh[q] >= 0.0f and c == 512 ->
+        // direct filter, zero double compaction!
+        compact_top512_cap<kSelBufCap>(q);
+      }
+
+      if (s_q_thresh[q] >= 0.0f) {
+        if (vlen < filt_len) {
+          int32_t aligned = (vlen + 15) & ~15;
+          if (aligned > filt_len) aligned = filt_len;
+          for (int32_t i = vlen; i < aligned; ++i) q_sc[i] = -1.0f;
+          if (aligned < filt_len)
+            __bang_write_value(q_sc + aligned, filt_len - aligned, -1.0f);
+        }
+        __bang_gt_scalar(s_mask_gt, q_sc, s_q_thresh[q], filt_len);
+        int32_t c = s_q_cnts[q];
+        if (c + filt_len <= kSelBufCap) {
+          uint32_t n_pass = __bang_filter(
+              s_buf_sc_all + q_off + c, q_sc, s_mask_gt, filt_len);
+          if (n_pass == 0u) continue;
+          __bang_filter(reinterpret_cast<float*>(s_buf_id_all + q_off + c),
+                        reinterpret_cast<float*>(s_g_ids1024),
+                        s_mask_gt,
+                        filt_len);
+          s_q_cnts[q] = c + static_cast<int32_t>(n_pass);
+        } else {
+          uint32_t n_pass = __bang_filter(s_tmp_sc, q_sc, s_mask_gt, filt_len);
+          if (n_pass == 0u) continue;
+          int32_t np = static_cast<int32_t>(n_pass);
+          if (c + np > kSelBufCap) {
+            compact_top512_cap<kSelBufCap>(q);
+            c = s_q_cnts[q];
+            __bang_gt_scalar(s_mask_gt, q_sc, s_q_thresh[q], filt_len);
+            n_pass = __bang_filter(
+                s_buf_sc_all + q_off + c, q_sc, s_mask_gt, filt_len);
+            if (n_pass == 0u) continue;
+            __bang_filter(reinterpret_cast<float*>(s_buf_id_all + q_off + c),
+                          reinterpret_cast<float*>(s_g_ids1024),
+                          s_mask_gt,
+                          filt_len);
+            s_q_cnts[q] = c + static_cast<int32_t>(n_pass);
+          } else {
+            __sync_compute();
+            __memcpy_async(s_buf_sc_all + q_off + c,
+                           s_tmp_sc,
+                           static_cast<size_t>(np) * sizeof(float),
+                           NRAM2NRAM);
+            __bang_filter(reinterpret_cast<float*>(s_buf_id_all + q_off + c),
+                          reinterpret_cast<float*>(s_g_ids1024),
+                          s_mask_gt,
+                          filt_len);
+            __sync_move();
+            s_q_cnts[q] = c + np;
+          }
+        }
+      } else {
+        int32_t c = s_q_cnts[q];
+        __memcpy(s_buf_sc_all + q_off + c,
+                 q_sc,
+                 static_cast<size_t>(vlen) * sizeof(float),
+                 NRAM2NRAM);
+        __memcpy(s_buf_id_all + q_off + c,
+                 s_g_ids1024,
+                 static_cast<size_t>(vlen) * sizeof(int32_t),
+                 NRAM2NRAM);
+        s_q_cnts[q] = c + vlen;
+      }
+
+      if (s_q_cnts[q] > kSelCompactTrig) {
+        compact_top512_cap<kSelBufCap>(q);
+      }
+    }
+
+    if (g_batch + step_keys < eff_end) __sync_io();
+  }
+
+  for (int32_t q = 0; q < bq; ++q) {
+    if (s_visibles[q] <= kMaxGroups) continue;
+    if (s_q_cnts[q] > kMaxGroups) {
+      compact_top512_cap<kSelBufCap>(q);
+    }
+    const int32_t q_off = q * kSelBufCap;
+    if (write_final) {
+      __memcpy(ids_out + static_cast<int64_t>(t_start + q) * kMaxGroups,
+               s_buf_id_all + q_off,
+               kMaxGroups * sizeof(int32_t),
+               NRAM2GDRAM);
+    } else {
+      int32_t slot = (t_start + q) * num_splits + split_id;
+      int32_t k_cnt = s_q_cnts[q];
+      __sync_compute();
+      s_tail_nram[0] = k_cnt;
+      __memcpy(ws_cnt + slot, s_tail_nram, sizeof(int32_t), NRAM2GDRAM);
+      if (k_cnt > 0) {
+        __memcpy_async(ws_sc + static_cast<int64_t>(slot) * kMaxGroups,
+                       s_buf_sc_all + q_off,
+                       static_cast<size_t>(k_cnt) * sizeof(float),
+                       NRAM2GDRAM);
+        __memcpy_async(ws_id + static_cast<int64_t>(slot) * kMaxGroups,
+                       s_buf_id_all + q_off,
+                       static_cast<size_t>(k_cnt) * sizeof(int32_t),
+                       NRAM2GDRAM);
+        __sync_io();
+      }
+    }
+  }
+}
+
+__mlu_global__ void qsa_select_batched_kernel(const bfloat16_t* iq,
+                                              const bfloat16_t* comp,
+                                              const int64_t* ctable,
+                                              const int64_t* request,
+                                              const int32_t* position,
+                                              int32_t* ids_out,
+                                              int32_t* tail_out,
+                                              int32_t n,
+                                              int32_t max_pages,
+                                              int32_t comp_pg) {
+  if (__is_mpu()) return;
+  init_iota_i32_512();
+  init_hist_integral_wram();
+
+  if (n <= 1024) {
+    // Request-aligned runs (<= 16 tokens/run): ZERO chopped requests across
+    // 16-token boundaries! Uses s_work_b temporarily (dead before
+    // run_batched_select_range!) to hold up to 1024 requests/runs.
+    int64_t* all_req =
+        reinterpret_cast<int64_t*>(s_work_b);  // [0..2047] (8 KB)
+    int32_t* r_start =
+        reinterpret_cast<int32_t*>(s_work_b + 2048);  // [2048..3071] (4 KB)
+    int32_t* r_len =
+        reinterpret_cast<int32_t*>(s_work_b + 3072);  // [3072..4095] (4 KB)
+    __memcpy(
+        all_req, request, static_cast<size_t>(n) * sizeof(int64_t), GDRAM2NRAM);
+    int32_t num_runs = 0;
+    int32_t idx = 0;
+    while (idx < n) {
+      int64_t r = all_req[idx];
+      int32_t j = idx + 1;
+      while (j < n && (j - idx) < kSelMaxBq && all_req[j] == r) ++j;
+      r_start[num_runs] = idx;
+      r_len[num_runs] = j - idx;
+      ++num_runs;
+      idx = j;
+    }
+    // Copy my runs into safe s_run_start/s_run_len (<= 256 per IPU!) before
+    // s_work_b is used!
+    int32_t my_cnt = 0;
+    for (int32_t r = taskId; r < num_runs; r += taskDim) {
+      s_run_start[my_cnt] = r_start[r];
+      s_run_len[my_cnt] = r_len[r];
+      ++my_cnt;
+    }
+    for (int32_t mi = 0; mi < my_cnt; ++mi) {
+      int32_t t0 = s_run_start[mi];
+      int32_t sub_n = s_run_len[mi];
+      __memcpy(s_req_all, request + t0, sizeof(int64_t), GDRAM2NRAM);
+      __memcpy(s_pos_all,
+               position + t0,
+               static_cast<size_t>(sub_n) * sizeof(int32_t),
+               GDRAM2NRAM);
+      int64_t cur_req = s_req_all[0];
+      int32_t max_vis = 0;
+      for (int32_t q = 0; q < sub_n; ++q) {
+        s_end_toks[q] = static_cast<uint32_t>(s_pos_all[q]) + 1u;
+        s_visibles[q] = static_cast<int32_t>(s_end_toks[q] >> 2);
+        if (s_visibles[q] > max_vis) max_vis = s_visibles[q];
+      }
+      run_batched_select_range(iq,
+                               comp,
+                               ctable + cur_req * max_pages,
+                               max_pages,
+                               comp_pg,
+                               t0,
+                               sub_n,
+                               0,
+                               max_vis,
+                               true,
+                               ids_out,
+                               tail_out,
+                               nullptr,
+                               nullptr,
+                               nullptr,
+                               1,
+                               0);
+    }
+    return;
+  }
+
+  int32_t blk_sz = (n >= 64) ? kSelMaxBq : ((n >= 32) ? 1 : kSelMaxBq);
+  int32_t num_blks = (n + blk_sz - 1) / blk_sz;
+
+  for (int32_t b = taskId; b < num_blks; b += taskDim) {
+    int32_t t0 = b * blk_sz;
+    int32_t bn = n - t0;
+    if (bn > blk_sz) bn = blk_sz;
+
+    __memcpy(s_req_all,
+             request + t0,
+             static_cast<size_t>(bn) * sizeof(int64_t),
+             GDRAM2NRAM);
+    __memcpy(s_pos_all,
+             position + t0,
+             static_cast<size_t>(bn) * sizeof(int32_t),
+             GDRAM2NRAM);
+
+    int32_t s = 0;
+    while (s < bn) {
+      int64_t cur_req = s_req_all[s];
+      int32_t e = s + 1;
+      while (e < bn && s_req_all[e] == cur_req) ++e;
+      int32_t sub_n = e - s;
+
+      int32_t max_vis = 0;
+      for (int32_t q = 0; q < sub_n; ++q) {
+        s_end_toks[q] = static_cast<uint32_t>(s_pos_all[s + q]) + 1u;
+        s_visibles[q] = static_cast<int32_t>(s_end_toks[q] >> 2);
+        if (s_visibles[q] > max_vis) max_vis = s_visibles[q];
+      }
+
+      run_batched_select_range(iq,
+                               comp,
+                               ctable + cur_req * max_pages,
+                               max_pages,
+                               comp_pg,
+                               t0 + s,
+                               sub_n,
+                               0,
+                               max_vis,
+                               true,
+                               ids_out,
+                               tail_out,
+                               nullptr,
+                               nullptr,
+                               nullptr,
+                               1,
+                               0);
+      s = e;
+    }
+  }
+}
+
+__mlu_func__ inline int32_t compute_splits_policy_dev(int32_t n,
+                                                      int32_t num_runs,
+                                                      int32_t max_vis_all) {
+  int32_t gran = (n <= 4 && max_vis_all <= 4096) ? 256 : 512;
+  int32_t max_useful = (max_vis_all + gran - 1) / gran;
+  if (max_useful < 1) max_useful = 1;
+  int32_t max_s_ws = kSelMaxSplitSlots / (n > 0 ? n : 1);
+  if (max_s_ws > 32) max_s_ws = 32;
+  if (max_s_ws < 1) max_s_ws = 1;
+
+  // Single-pass fast path: check BEFORE split-K cost model so host & device
+  // always agree!
+  if ((max_vis_all <= kSelMergeCap && num_runs >= 8) ||
+      (max_vis_all <= 2 * kSelMergeCap && num_runs >= 16)) {
+    return 1;
+  }
+
+  if (max_vis_all >= 4096 && (num_runs % 32) != 0 && max_s_ws >= 2) {
+    int32_t best_s = 1;
+    int32_t best_cost = 1000000000;
+    int32_t max_cand = max_s_ws;
+    int32_t cap_s = (num_runs <= 2 && max_vis_all >= 32768) ? 32 : 16;
+    if (max_cand > cap_s) max_cand = cap_s;
+    if (max_cand > max_useful) max_cand = max_useful;
+    int32_t merge_pen = 600 + 300 * ((n + 31) / 32);
+    for (int32_t sc = 1; sc <= max_cand; ++sc) {
+      int32_t chunk = (max_vis_all + sc - 1) / sc;
+      chunk = ((chunk + 255) / 256) * 256;
+      if (sc > 1 && chunk < 512) break;
+      int32_t waves = (num_runs * sc + 31) / 32;
+      int32_t eff_chunk = (chunk <= 4096) ? chunk : (chunk + (chunk >> 3));
+      int32_t cost = waves * eff_chunk + ((sc > 1) ? merge_pen : 0);
+      if (cost < best_cost) {
+        best_cost = cost;
+        best_s = sc;
+      }
+    }
+    return best_s;
+  }
+
+  int32_t num_splits = 32 / num_runs;
+  if (num_splits > max_useful) num_splits = max_useful;
+  if (num_splits > max_s_ws) num_splits = max_s_ws;
+  if (num_splits < 1) num_splits = 1;
+  return num_splits;
+}
+
+inline int32_t compute_splits_policy_host(int32_t n,
+                                          int32_t num_runs,
+                                          int32_t max_vis_all) {
+  int32_t gran = (n <= 4 && max_vis_all <= 4096) ? 256 : 512;
+  int32_t max_useful = (max_vis_all + gran - 1) / gran;
+  if (max_useful < 1) max_useful = 1;
+  int32_t max_s_ws = kSelMaxSplitSlots / (n > 0 ? n : 1);
+  if (max_s_ws > 32) max_s_ws = 32;
+  if (max_s_ws < 1) max_s_ws = 1;
+
+  if ((max_vis_all <= kSelMergeCap && num_runs >= 8) ||
+      (max_vis_all <= 2 * kSelMergeCap && num_runs >= 16)) {
+    return 1;
+  }
+
+  if (max_vis_all >= 4096 && (num_runs % 32) != 0 && max_s_ws >= 2) {
+    int32_t best_s = 1;
+    int32_t best_cost = 1000000000;
+    int32_t max_cand = max_s_ws;
+    int32_t cap_s = (num_runs <= 2 && max_vis_all >= 32768) ? 32 : 16;
+    if (max_cand > cap_s) max_cand = cap_s;
+    if (max_cand > max_useful) max_cand = max_useful;
+    int32_t merge_pen = 600 + 300 * ((n + 31) / 32);
+    for (int32_t sc = 1; sc <= max_cand; ++sc) {
+      int32_t chunk = (max_vis_all + sc - 1) / sc;
+      chunk = ((chunk + 255) / 256) * 256;
+      if (sc > 1 && chunk < 512) break;
+      int32_t waves = (num_runs * sc + 31) / 32;
+      int32_t eff_chunk = (chunk <= 4096) ? chunk : (chunk + (chunk >> 3));
+      int32_t cost = waves * eff_chunk + ((sc > 1) ? merge_pen : 0);
+      if (cost < best_cost) {
+        best_cost = cost;
+        best_s = sc;
+      }
+    }
+    return best_s;
+  }
+
+  int32_t num_splits = 32 / num_runs;
+  if (num_splits > max_useful) num_splits = max_useful;
+  if (num_splits > max_s_ws) num_splits = max_s_ws;
+  if (num_splits < 1) num_splits = 1;
+  return num_splits;
+}
+
+__mlu_func__ inline int32_t compute_adaptive_splits(int32_t n,
+                                                    int32_t num_runs,
+                                                    int32_t max_vis_hint) {
+  int32_t max_vis_all = max_vis_hint;
+  if (max_vis_all <= 0) {
+    for (int32_t t = 0; t < n; ++t) {
+      int32_t v =
+          static_cast<int32_t>((static_cast<uint32_t>(s_pos_all[t]) + 1u) >> 2);
+      if (v > max_vis_all) max_vis_all = v;
+    }
+  }
+  return compute_splits_policy_dev(n, num_runs, max_vis_all);
+}
+
+__mlu_global__ void qsa_select_splitk_kernel(const bfloat16_t* iq,
+                                             const bfloat16_t* comp,
+                                             const int64_t* ctable,
+                                             const int64_t* request,
+                                             const int32_t* position,
+                                             int32_t* ids_out,
+                                             int32_t* tail_out,
+                                             float* ws_sc,
+                                             int32_t* ws_id,
+                                             int32_t* ws_cnt,
+                                             int32_t n,
+                                             int32_t max_pages,
+                                             int32_t comp_pg,
+                                             int32_t max_vis_hint,
+                                             int32_t fixed_splits,
+                                             int32_t fixed_runs,
+                                             int32_t run_bq_cap) {
+  if (__is_mpu()) return;
+  __memcpy_async(
+      s_req_all, request, static_cast<size_t>(n) * sizeof(int64_t), GDRAM2NRAM);
+  __memcpy_async(s_pos_all,
+                 position,
+                 static_cast<size_t>(n) * sizeof(int32_t),
+                 GDRAM2NRAM);
+  init_iota_i32_512();
+  init_hist_integral_wram();
+  __sync_io();
+
+  const bool unit_runs = (run_bq_cap == 1) || (fixed_runs == n);
+  int32_t uniform_q = 0;
+  int32_t num_runs = 0;
+  if (unit_runs) {
+    num_runs = n;
+    uniform_q = 1;
+  } else {
+    const int32_t max_bq = (run_bq_cap > 0) ? run_bq_cap : kSelMaxBq;
+    // Fast O(1) vectorized check for uniform run length q_u (e.g., Decode
+    // B=16/32/64 q=2 or q=4): verifies all 64 bits of request ID match within
+    // every q_u-token group using transpose + bxor + popcnt!
+    if (fixed_runs > 0 && (n % fixed_runs) == 0) {
+      int32_t q_u = n / fixed_runs;
+      if (q_u >= 2 && q_u <= max_bq && q_u <= 8) {
+        uint32_t* req_u32 = reinterpret_cast<uint32_t*>(s_req_all);
+        uint32_t* t_req = reinterpret_cast<uint32_t*>(s_work_b);
+        uint32_t* acc = t_req + 2 * q_u * fixed_runs;
+        uint32_t* tmp = acc + fixed_runs;
+        __bang_transpose(t_req,
+                         req_u32,
+                         static_cast<uint32_t>(fixed_runs),
+                         static_cast<uint32_t>(2 * q_u));
+        __bang_write_value(acc, static_cast<uint32_t>(fixed_runs), 0u);
+        for (int32_t k = 1; k < q_u; ++k) {
+          __bang_bxor(tmp,
+                      t_req,
+                      t_req + (2 * k) * fixed_runs,
+                      static_cast<uint32_t>(fixed_runs));
+          __bang_bor(acc, acc, tmp, static_cast<uint32_t>(fixed_runs));
+          __bang_bxor(tmp,
+                      t_req + fixed_runs,
+                      t_req + (2 * k + 1) * fixed_runs,
+                      static_cast<uint32_t>(fixed_runs));
+          __bang_bor(acc, acc, tmp, static_cast<uint32_t>(fixed_runs));
+        }
+        if (__bang_popcnt(acc, static_cast<uint32_t>(fixed_runs)) == 0) {
+          uniform_q = q_u;
+          num_runs = fixed_runs;
+        }
+      }
+    }
+    if (uniform_q == 0) {
+      int32_t i = 0;
+      while (i < n) {
+        int64_t r = s_req_all[i];
+        int32_t j = i + 1;
+        while (j < n && (j - i) < max_bq && s_req_all[j] == r) ++j;
+        s_run_start[num_runs] = i;
+        s_run_len[num_runs] = j - i;
+        ++num_runs;
+        i = j;
+      }
+    }
+  }
+
+  int32_t num_splits = (fixed_splits > 0)
+                           ? fixed_splits
+                           : compute_adaptive_splits(n, num_runs, max_vis_hint);
+
+  int32_t total_tasks = num_runs * num_splits;
+
+  // Fast multi-wave pipelined path for uniform single-pass batches (e.g.,
+  // Decode B=64 q=4, Draft B=64 q=1): overlaps Wave w+1's (iq + ctable +
+  // tail_out + Tile 0 128KB gather + WRAM Q load) with Wave w's (argmax +
+  // compact_top512_hist<false> + ids_out write), eliminating inter-wave HBM
+  // bubbles!
+  const uint64_t fast_page_bytes =
+      static_cast<uint64_t>(comp_pg) * 128u * sizeof(bfloat16_t);
+  // Only the one-query path has space for a longer score row.
+  const bool single_decode = uniform_q == 1 && comp_pg == 4 && n >= 16;
+  const int32_t row_cap = single_decode ? kPairLimit : kSelHistCap;
+  const int32_t table_cap = single_decode ? kPairLimit / 4 : 528;
+  const bool use_multiwave_pipe =
+      (num_splits == 1) && (total_tasks >= 1) &&
+      (uniform_q >= 1 && uniform_q <= 4) &&
+      (max_vis_hint > kMaxGroups && max_vis_hint <= row_cap) &&
+      (comp_pg > 0) && ((512 % comp_pg) == 0) &&
+      (max_vis_hint <= table_cap * comp_pg) &&
+      (fast_page_bytes > 0u && fast_page_bytes <= 65536u);
+
+  if (use_multiwave_pipe) {
+    const int32_t bq = uniform_q;
+    const uint32_t u_pg = static_cast<uint32_t>(comp_pg);
+    const uint64_t inv_pg = (u_pg > 1u) ? ((1ULL << 32) / u_pg) : 0ULL;
+    uint32_t tmp_pb = static_cast<uint32_t>(fast_page_bytes);
+    uint32_t page_shift = 0u;
+    while (tmp_pb > 1u && ((tmp_pb & 1u) == 0u)) {
+      tmp_pb >>= 1;
+      ++page_shift;
+    }
+    const bool page_bytes_pow2 = (tmp_pb == 1u);
+
+    auto kbuf512_mw = [&](int32_t bid) -> bfloat16_t* {
+      return reinterpret_cast<bfloat16_t*>(bid == 0 ? s_work_a
+                                                    : (s_buf_pool + 16384));
+    };
+    // Private scratch above the query, tail and score buffers.
+    auto* off_all = reinterpret_cast<uint64_t*>(s_work_b + 19008);
+    auto* pg_all = reinterpret_cast<int64_t*>(off_all + kPairLimit / 4);
+    uint16_t* q_stage_u16 = reinterpret_cast<uint16_t*>(
+        s_work_b + 16384);  // [16384..17407] (outside hist!)
+    bfloat16_t* q_stage_bf = reinterpret_cast<bfloat16_t*>(s_work_b + 16384);
+    int32_t* tail_stage = reinterpret_cast<int32_t*>(s_work_b + 18432);
+
+    auto calc_need_pg = [&](int32_t mvis) -> int32_t {
+      uint32_t end_pg_u = static_cast<uint32_t>(mvis + comp_pg - 1);
+      if (u_pg > 1u) {
+        uint32_t q_u = static_cast<uint32_t>(
+            (static_cast<uint64_t>(end_pg_u) * inv_pg) >> 32);
+        if (end_pg_u - q_u * u_pg >= u_pg) ++q_u;
+        end_pg_u = q_u;
+      }
+      int32_t npg = static_cast<int32_t>(end_pg_u);
+      if (npg > max_pages) npg = max_pages;
+      if (npg > table_cap) npg = table_cap;
+      if (npg < 1) npg = 1;
+      return npg;
+    };
+
+    // A 16-token page holds four pooled vectors 2048 bytes apart.
+    // Keep both offset streams above the histogram and Q staging area.
+    constexpr int32_t kOffsetPages = kPairLimit / 4;
+    static_assert(kOffsetPages % 16 == 0);
+    static_assert(19008 + 4 * kOffsetPages <= 21504);
+    static_assert(21504 + 4 * kPairLimit <= kSelMpuSuperKeys * kSelMaxBq);
+    auto* group_offsets = reinterpret_cast<uint64_t*>(s_work_b + 21504);
+    auto expand_groups = [&](int32_t pages) {
+      if (!single_decode || pages <= 0) return;
+      auto* tmp = group_offsets + kPairLimit;
+      int32_t pad = (pages + 15) & ~15;
+      for (int lane = 0; lane < 4; ++lane) {
+        __bang_add_scalar(tmp + lane * kOffsetPages, off_all,
+                          static_cast<uint64_t>(lane * 2048), pad);
+      }
+      __sync_compute();
+      for (int lane = 0; lane < 4; ++lane) {
+        __memcpy_async(group_offsets + lane, tmp + lane * kOffsetPages, 8,
+                       NRAM2NRAM, 32, 8, pad - 1);
+      }
+      __sync_move();
+    };
+    auto issue_gather_mw = [&](bfloat16_t* k_dst,
+                               int32_t g_start,
+                               int32_t cur_len) {
+      if (cur_len <= 0) return;
+      if (single_decode) {
+        int32_t mid = cur_len >> 1;
+        if (mid)
+          __gather_io0_async(k_dst, comp + 896, group_offsets + g_start,
+                             256u, GDRAM2NRAM, 256u, mid);
+        __gather_io1_async(k_dst + mid * 128, comp + 896,
+                           group_offsets + g_start + mid, 256u, GDRAM2NRAM,
+                           256u, cur_len - mid);
+        return;
+      }
+      uint32_t lp_u = static_cast<uint32_t>(g_start);
+      if (u_pg > 1u) {
+        lp_u = static_cast<uint32_t>(
+            (static_cast<uint64_t>(g_start) * inv_pg) >> 32);
+        if (static_cast<uint32_t>(g_start) - lp_u * u_pg >= u_pg) ++lp_u;
+      }
+      int32_t lp = static_cast<int32_t>(lp_u);
+      uint32_t full_pg_u = static_cast<uint32_t>(cur_len);
+      uint32_t rem_u = 0u;
+      if (u_pg > 1u) {
+        full_pg_u =
+            static_cast<uint32_t>((static_cast<uint64_t>(cur_len) * inv_pg) >> 32);
+        rem_u = static_cast<uint32_t>(cur_len) - full_pg_u * u_pg;
+        if (rem_u >= u_pg) {
+          ++full_pg_u;
+          rem_u -= u_pg;
+        }
+      }
+      int32_t full_pg = static_cast<int32_t>(full_pg_u);
+      int32_t rem_g = static_cast<int32_t>(rem_u);
+      if (full_pg > 0) {
+        int32_t half_pg = full_pg >> 1;
+        if (half_pg > 0) {
+          for (int lane = 0; lane < comp_pg; ++lane) {
+            __gather_io0_async((k_dst) + lane * 128,
+                               comp + 896 + lane * 1024,
+                               off_all + lp,
+                               256u,
+                               GDRAM2NRAM,
+                               static_cast<uint32_t>(fast_page_bytes),
+                               half_pg);
+          }
+        }
+        if (full_pg - half_pg > 0) {
+          for (int lane = 0; lane < comp_pg; ++lane) {
+            __gather_io1_async(
+                (k_dst + static_cast<int64_t>(half_pg * comp_pg) * 128) +
+                    lane * 128,
+                comp + 896 + lane * 1024,
+                off_all + lp + half_pg,
+                256u,
+                GDRAM2NRAM,
+                static_cast<uint32_t>(fast_page_bytes),
+                full_pg - half_pg);
+          }
+        }
+      }
+      if (rem_g > 0) {
+        int64_t blk = pg_all[lp + full_pg];
+        __memcpy_async(
+            k_dst + static_cast<int64_t>(full_pg * comp_pg) * 128,
+            comp + 896 + (blk * comp_pg * 128) * 8,
+            256,
+            GDRAM2NRAM,
+            256,
+            2048,
+            (static_cast<size_t>(rem_g) * 128 * sizeof(bfloat16_t)) / 256 - 1);
+      }
+    };
+
+    auto issue_wave_meta =
+        [&](int32_t ridx, int32_t& out_mvis, int32_t& out_npg) -> bool {
+      int32_t t0 = ridx * bq;
+      int32_t mvis = 0;
+      int32_t act = 0;
+      for (int32_t q = 0; q < bq; ++q) {
+        uint32_t et = static_cast<uint32_t>(s_pos_all[t0 + q]) + 1u;
+        int32_t v = static_cast<int32_t>(et >> 2);
+        if (v > kMaxGroups) {
+          ++act;
+          if (v > mvis) mvis = v;
+        }
+      }
+      out_mvis = mvis;
+      if (act == 0 || mvis > row_cap) {
+        out_npg = 0;
+        return false;
+      }
+      out_npg = calc_need_pg(mvis);
+      int64_t cur_req = s_req_all[t0];
+      __memcpy_async(q_stage_bf,
+                     iq + static_cast<int64_t>(t0) * 512,
+                     static_cast<size_t>(bq) * 512 * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+      __memcpy_async(pg_all,
+                     ctable + cur_req * max_pages,
+                     static_cast<size_t>(out_npg) * sizeof(int64_t),
+                     GDRAM2NRAM);
+      if (bq < 4) {
+        __bang_write_value(
+            q_stage_u16 + bq * 512, (4 - bq) * 512, static_cast<uint16_t>(0));
+      }
+      if (act == bq) {
+        for (int32_t q = 0; q < bq; ++q) {
+          uint32_t et = static_cast<uint32_t>(s_pos_all[t0 + q]) + 1u;
+          uint32_t tb = (et >> 2) * 4u;
+          for (int32_t i = 0; i < 3; ++i) {
+            uint32_t cand = tb + static_cast<uint32_t>(i);
+            tail_stage[q * 3 + i] =
+                (cand < et) ? static_cast<int32_t>(cand) : -1;
+          }
+        }
+        __sync_compute();
+        __memcpy_async(tail_out + static_cast<int64_t>(t0) * 3,
+                       tail_stage,
+                       static_cast<size_t>(bq) * 3 * sizeof(int32_t),
+                       NRAM2GDRAM);
+      } else {
+        for (int32_t q = 0; q < bq; ++q) {
+          uint32_t et = static_cast<uint32_t>(s_pos_all[t0 + q]) + 1u;
+          int32_t v = static_cast<int32_t>(et >> 2);
+          if (v > kMaxGroups) {
+            uint32_t tb = static_cast<uint32_t>(v) * 4u;
+            for (int32_t i = 0; i < 3; ++i) {
+              uint32_t cand = tb + static_cast<uint32_t>(i);
+              tail_stage[q * 3 + i] =
+                  (cand < et) ? static_cast<int32_t>(cand) : -1;
+            }
+            __sync_compute();
+            __memcpy_async(tail_out + static_cast<int64_t>(t0 + q) * 3,
+                           tail_stage + q * 3,
+                           3 * sizeof(int32_t),
+                           NRAM2GDRAM);
+          }
+        }
+      }
+      return true;
+    };
+
+    bool preloaded_tile0 = false;
+    int32_t pre_mvis = 0;
+    int32_t pre_npg = 0;
+    bool pending_ids_io = false;
+
+    for (int32_t tid = taskId; tid < total_tasks; tid += taskDim) {
+      const int32_t t0 = tid * bq;
+      int32_t max_vis = 0;
+      int32_t active_q = 0;
+      for (int32_t q = 0; q < bq; ++q) {
+        s_end_toks[q] = static_cast<uint32_t>(s_pos_all[t0 + q]) + 1u;
+        s_visibles[q] = static_cast<int32_t>(s_end_toks[q] >> 2);
+        if (s_visibles[q] > kMaxGroups) {
+          ++active_q;
+          if (s_visibles[q] > max_vis) max_vis = s_visibles[q];
+        }
+      }
+
+      if (active_q == 0 || max_vis > row_cap) {
+        if (pending_ids_io || preloaded_tile0) {
+          __sync_io();
+          pending_ids_io = false;
+          preloaded_tile0 = false;
+        }
+        run_batched_select_range(iq,
+                                 comp,
+                                 ctable + s_req_all[t0] * max_pages,
+                                 max_pages,
+                                 comp_pg,
+                                 t0,
+                                 bq,
+                                 0,
+                                 max_vis,
+                                 true,
+                                 ids_out,
+                                 tail_out,
+                                 ws_sc,
+                                 ws_id,
+                                 ws_cnt,
+                                 1,
+                                 0);
+        continue;
+      }
+
+      // Write fast dense ids for any inactive token in this run
+      if (active_q < bq) {
+        for (int32_t q = 0; q < bq; ++q) {
+          if (s_visibles[q] <= kMaxGroups) {
+            write_tail_and_fast_ids(
+                t0 + q, s_end_toks[q], s_visibles[q], ids_out, tail_out);
+          }
+        }
+      }
+
+      if (preloaded_tile0) {
+        // Tile 0 (into s_work_a), w_sel_q, and prev wave's ids_out are already
+        // in flight!
+        __sync();
+        preloaded_tile0 = false;
+        pending_ids_io = false;
+      } else {
+        int32_t cur_npg = 0;
+        if (pending_ids_io) {
+          __sync_io();
+          pending_ids_io = false;
+        }
+        (void)issue_wave_meta(tid, max_vis, cur_npg);
+        __sync_io();
+        compute_page_offsets_vec(off_all,
+                                 pg_all,
+                                 cur_npg,
+                                 fast_page_bytes,
+                                 page_shift,
+                                 page_bytes_pow2);
+        __sync_compute();
+        expand_groups(cur_npg);
+        int32_t c0 = (max_vis > 512) ? 512 : max_vis;
+        issue_gather_mw(kbuf512_mw(0), 0, c0);
+        copy_nram_to_wram_map16(w_sel_q, q_stage_bf, 16, 128);
+        __sync();
+        pending_ids_io = false;
+      }
+
+      // Score all 512-key tiles into s_buf_sc_all[0..bq*kSelHistCap)
+      float* raw_sm = s_work_b + 8192;
+      int32_t cur_kb = 0;
+      for (int32_t g = 0; g < max_vis; g += 512) {
+        int32_t chunk_len = max_vis - g;
+        if (chunk_len > 512) chunk_len = 512;
+        int32_t nxt_kb = cur_kb ^ 1;
+        int32_t g_next = g + 512;
+        if (g_next < max_vis) {
+          int32_t nclen = max_vis - g_next;
+          if (nclen > 512) nclen = 512;
+          issue_gather_mw(kbuf512_mw(nxt_kb), g_next, nclen);
+        }
+        bfloat16_t* cur_bf = kbuf512_mw(cur_kb);
+        int32_t conv_h = (chunk_len < 512) ? ((chunk_len + 15) & ~15) : 512;
+        if (chunk_len < conv_h) {
+          __bang_write_value(reinterpret_cast<uint16_t*>(cur_bf) +
+                                 static_cast<int64_t>(chunk_len) * 128,
+                             (conv_h - chunk_len) * 128,
+                             static_cast<uint16_t>(0));
+        }
+        conv_nram_bf16_f32_scale(
+            raw_sm, cur_bf, w_sel_q, kInvSqrt128, conv_h, 128, 16);
+        __bang_transpose(s_t_scores, raw_sm, conv_h, 16);
+        __bang_relu(s_t_scores, s_t_scores, bq * 4 * conv_h);
+        for (int32_t q = 0; q < bq; ++q) {
+          float* h0 = s_t_scores + (q * 4) * conv_h;
+          __bang_add(h0, h0, h0 + conv_h, conv_h);
+          __bang_add(h0, h0, h0 + 2 * conv_h, conv_h);
+          __bang_add(
+              s_buf_sc_all + q * kSelHistCap + g, h0, h0 + 3 * conv_h, conv_h);
+        }
+        __sync_compute();
+        cur_kb = nxt_kb;
+        if (g_next < max_vis) {
+          __sync_io();
+        }
+      }
+
+      // s_work_a (128 KB), s_g_ids2048 (8.4 KB), w_sel_q (16 KB),
+      // s_work_b[16384..] are NOW 100% DEAD! Start prefetching Wave w+1's meta
+      // (iq + ctable + tail_out) BEFORE compacting Wave w!
+      const int32_t next_tid = tid + taskDim;
+      bool has_next_pipe = false;
+      if (next_tid < total_tasks) {
+        has_next_pipe = issue_wave_meta(next_tid, pre_mvis, pre_npg);
+      }
+
+      // Pre-batch argmax across Wave w's active queries
+      float* q_hi_buf = s_work_b + 16000;
+      bool any_hi = false;
+      for (int32_t q = 0; q < bq; ++q) {
+        int32_t q_cnt = s_visibles[q];
+        if (q_cnt > kMaxGroups + 4 && q_cnt <= kSelHistCap) {
+          __bang_argmax(q_hi_buf + q * 4,
+                        s_buf_sc_all + q * kSelHistCap,
+                        static_cast<uint32_t>(q_cnt));
+          any_hi = true;
+        }
+      }
+      if (any_hi) {
+        __sync_compute();
+      }
+
+      // The histogram uses only the low part of s_work_b. Start fetching
+      // the next tile into s_work_a before compacting this row.
+      if (has_next_pipe) {
+        __sync_io();
+        compute_page_offsets_vec(off_all,
+                                 pg_all,
+                                 pre_npg,
+                                 fast_page_bytes,
+                                 page_shift,
+                                 page_bytes_pow2);
+        __sync_compute();
+        expand_groups(pre_npg);
+        int32_t nc0 = (pre_mvis > 512) ? 512 : pre_mvis;
+        issue_gather_mw(kbuf512_mw(0), 0, nc0);
+        copy_nram_to_wram_map16(w_sel_q, q_stage_bf, 16, 128);
+        preloaded_tile0 = true;
+      }
+
+      for (int32_t q = 0; q < bq; ++q) {
+        int32_t q_cnt = s_visibles[q];
+        if (q_cnt <= kMaxGroups) continue;
+        int32_t q_off = q * kSelHistCap;
+        if (q_cnt > kSelHistCap) {
+          // Preserve the packed path's first 2048 candidates and strict
+          // cutoff before merging the remaining page groups.
+          constexpr int32_t first = kSelMergeCap;
+          float cutoff = compact_top512_hist<true>(
+              s_buf_sc_all, s_buf_id_all, s_buf_sc_all, s_iota2048_i32, first, -1.0f);
+          int32_t rem = q_cnt - first;
+          __bang_gt_scalar(s_mask_gt, s_buf_sc_all + first, cutoff, rem);
+          int32_t kept = __bang_filter(s_buf_sc_all + kMaxGroups,
+                                       s_buf_sc_all + first, s_mask_gt, rem);
+          if (kept > 0) {
+            __bang_filter(reinterpret_cast<float*>(s_buf_id_all + kMaxGroups),
+                          reinterpret_cast<float*>(s_iota2048_i32 + first),
+                          s_mask_gt, rem);
+            if (kept <= 4) {
+              drop_few_mins_to_512(s_buf_sc_all, s_buf_id_all, kMaxGroups + kept);
+            } else {
+              compact_top512_hist<false>(nullptr, s_buf_id_all, s_buf_sc_all,
+                                         s_buf_id_all, kMaxGroups + kept, cutoff);
+            }
+          }
+        } else if (q_cnt <= kMaxGroups + 4) {
+          __memcpy(s_buf_id_all + q_off,
+                   s_iota2048_i32,
+                   static_cast<size_t>(q_cnt) * sizeof(int32_t),
+                   NRAM2NRAM);
+          drop_few_mins_to_512(
+              s_buf_sc_all + q_off, s_buf_id_all + q_off, q_cnt);
+        } else {
+          compact_top512_hist<false>(nullptr,
+                                     s_buf_id_all + q_off,
+                                     s_buf_sc_all + q_off,
+                                     s_iota2048_i32,
+                                     q_cnt,
+                                     0.0f,
+                                     q_hi_buf[q * 4]);
+        }
+        __sync_compute();
+
+        __memcpy_async(ids_out + static_cast<int64_t>(t0 + q) * kMaxGroups,
+                       s_buf_id_all + q_off,
+                       kMaxGroups * sizeof(int32_t),
+                       NRAM2GDRAM);
+        pending_ids_io = true;
+      }
+
+    }
+    if (pending_ids_io) {
+      __sync_io();
+    }
+    return;
+  }
+
+  for (int32_t tid = taskId; tid < total_tasks; tid += taskDim) {
+    int32_t run_idx = tid / num_splits;
+    int32_t split_id = tid % num_splits;
+    int32_t t0 = (uniform_q > 0) ? (run_idx * uniform_q) : s_run_start[run_idx];
+    int32_t sub_n = (uniform_q > 0) ? uniform_q : s_run_len[run_idx];
+    int64_t cur_req = s_req_all[t0];
+
+    int32_t max_vis = 0;
+    for (int32_t q = 0; q < sub_n; ++q) {
+      s_end_toks[q] = static_cast<uint32_t>(s_pos_all[t0 + q]) + 1u;
+      s_visibles[q] = static_cast<int32_t>(s_end_toks[q] >> 2);
+      if (s_visibles[q] > max_vis) max_vis = s_visibles[q];
+    }
+
+    int32_t g_begin = 0;
+    int32_t g_end = max_vis;
+    if (num_splits > 1) {
+      int32_t pg_align = (comp_pg > 0) ? comp_pg : 1;
+      int32_t base_chunk = (max_vis / num_splits);
+      base_chunk = (base_chunk / pg_align) * pg_align;
+      int32_t tail_rem = max_vis - base_chunk * num_splits;
+      if (base_chunk >= 64 && tail_rem >= 0 && tail_rem <= 16) {
+        g_begin = split_id * base_chunk;
+        g_end = (split_id + 1 == num_splits) ? max_vis : (g_begin + base_chunk);
+      } else {
+        int32_t chunk = (max_vis + num_splits - 1) / num_splits;
+        chunk = ((chunk + pg_align - 1) / pg_align) * pg_align;
+        g_begin = split_id * chunk;
+        g_end = g_begin + chunk;
+        if (g_end > max_vis) g_end = max_vis;
+      }
+    }
+
+    run_batched_select_range(iq,
+                             comp,
+                             ctable + cur_req * max_pages,
+                             max_pages,
+                             comp_pg,
+                             t0,
+                             sub_n,
+                             g_begin,
+                             g_end,
+                             (num_splits == 1),
+                             ids_out,
+                             tail_out,
+                             ws_sc,
+                             ws_id,
+                             ws_cnt,
+                             num_splits,
+                             split_id);
+  }
+}
+
+// Fast 2048-entry Final Merge Kernel (batch-loads up to 4 splits per sync;
+// reads Stage 1 output if tree_mode!)
+__mlu_global__ void qsa_select_merge_kernel(const int64_t* request,
+                                            const int32_t* position,
+                                            const float* ws_sc,
+                                            const int32_t* ws_id,
+                                            const int32_t* ws_cnt,
+                                            int32_t* ids_out,
+                                            int32_t n,
+                                            int32_t max_vis_hint,
+                                            int32_t fixed_splits) {
+  if (__is_mpu()) return;
+  if (fixed_splits <= 0) {
+    __memcpy_async(s_req_all,
+                   request,
+                   static_cast<size_t>(n) * sizeof(int64_t),
+                   GDRAM2NRAM);
+  }
+  __memcpy_async(s_pos_all,
+                 position,
+                 static_cast<size_t>(n) * sizeof(int32_t),
+                 GDRAM2NRAM);
+  // For fixed splits every row owns its workspace. Fetch the first
+  // row into s_work_a while initializing histogram tables via s_work_b.
+  auto load_row = [&](int32_t row, int32_t splits) {
+    const int64_t slot = static_cast<int64_t>(row) * splits;
+    const size_t count = static_cast<size_t>(splits) * kMaxGroups;
+    __memcpy_async(s_cnt_buf, ws_cnt + slot,
+                   static_cast<size_t>(splits) * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy_async(s_work_a, ws_sc + slot * kMaxGroups,
+                   count * sizeof(float), GDRAM2NRAM);
+    __memcpy_async(s_work_a + 16384, ws_id + slot * kMaxGroups,
+                   count * sizeof(int32_t), GDRAM2NRAM);
+  };
+  if (fixed_splits > 1 && taskId < n) {
+    load_row(taskId, fixed_splits);
+  }
+  init_hist_integral_wram();
+  __sync_io();
+
+  int32_t num_splits = fixed_splits;
+  if (num_splits <= 0) {
+    int32_t num_runs = 0;
+    int32_t i = 0;
+    while (i < n) {
+      int64_t r = s_req_all[i];
+      int32_t j = i + 1;
+      while (j < n && (j - i) < kSelMaxBq && s_req_all[j] == r) ++j;
+      ++num_runs;
+      i = j;
+    }
+    num_splits = compute_adaptive_splits(n, num_runs, max_vis_hint);
+  }
+  if (num_splits <= 1) return;
+
+  const int32_t eff_splits = num_splits;
+
+  // s_work_a (128 KB) is 100% free in merge -> holds ALL <=32 splits (16384
+  // floats + 16384 ints) in ONE HBM round-trip!
+  float* all_sc = s_work_a;  // [0..16383] (64 KB)
+  int32_t* all_id =
+      reinterpret_cast<int32_t*>(s_work_a + 16384);  // [16384..32767] (64 KB)
+
+  for (int32_t t = taskId; t < n; t += taskDim) {
+    int32_t visible =
+        static_cast<int32_t>((static_cast<uint32_t>(s_pos_all[t]) + 1u) >> 2);
+    if (visible <= kMaxGroups) continue;
+
+    if (fixed_splits <= 0 || t != taskId) {
+      load_row(t, eff_splits);
+      __sync_io();
+    }
+
+    int32_t tot = 0;
+    int32_t s = 0;
+    int32_t full_s = 0;
+    while (full_s < eff_splits && full_s < (kSelMergeCap / kMaxGroups) &&
+           s_cnt_buf[full_s] == kMaxGroups) {
+      ++full_s;
+    }
+    if (full_s > 0) {
+      tot = full_s * kMaxGroups;
+      __memcpy_async(s_buf_sc_all,
+                     all_sc,
+                     static_cast<size_t>(tot) * sizeof(float),
+                     NRAM2NRAM);
+      __memcpy_async(s_buf_id_all,
+                     all_id,
+                     static_cast<size_t>(tot) * sizeof(int32_t),
+                     NRAM2NRAM);
+      __sync_move();
+      s = full_s;
+    }
+    while (s < eff_splits) {
+      int32_t kc = s_cnt_buf[s];
+      if (kc <= 0) {
+        ++s;
+        continue;
+      }
+      if (tot + kc > kSelMergeCap) break;
+      __memcpy_async(s_buf_sc_all + tot,
+                     all_sc + static_cast<int64_t>(s) * kMaxGroups,
+                     static_cast<size_t>(kc) * sizeof(float),
+                     NRAM2NRAM);
+      __memcpy_async(s_buf_id_all + tot,
+                     all_id + static_cast<int64_t>(s) * kMaxGroups,
+                     static_cast<size_t>(kc) * sizeof(int32_t),
+                     NRAM2NRAM);
+      tot += kc;
+      ++s;
+    }
+    if (s > full_s) __sync_move();
+    s_q_cnts[0] = tot;
+    s_q_thresh[0] = -1.0f;
+    if (s == eff_splits) {
+      if (tot > kMaxGroups) {
+        compact_top512_cap<kSelMergeCap, kSelBufCap, false>(0);
+      }
+      __memcpy(ids_out + static_cast<int64_t>(t) * kMaxGroups,
+               s_buf_id_all,
+               kMaxGroups * sizeof(int32_t),
+               NRAM2GDRAM);
+      continue;
+    }
+
+    compact_top512_cap<kSelMergeCap>(0);
+
+    while (s < eff_splits) {
+      int32_t s_end = s + 4;
+      if (s_end > eff_splits) s_end = eff_splits;
+      int32_t n_sp = s_end - s;
+      for (int32_t k = s; k < s_end; ++k) {
+        int32_t kc = s_cnt_buf[k];
+        if (kc < kMaxGroups) {
+          if (kc < 0) kc = 0;
+          float* sp_sc = all_sc + static_cast<int64_t>(k) * kMaxGroups;
+          int32_t aligned = (kc + 15) & ~15;
+          for (int32_t j = kc; j < aligned; ++j) sp_sc[j] = -1.0f;
+          if (aligned < kMaxGroups)
+            __bang_write_value(sp_sc + aligned, kMaxGroups - aligned, -1.0f);
+        }
+      }
+      float* blk_sc = all_sc + static_cast<int64_t>(s) * kMaxGroups;
+      int32_t* blk_id = all_id + static_cast<int64_t>(s) * kMaxGroups;
+      int32_t blk_len = n_sp * kMaxGroups;
+      s = s_end;
+
+      __bang_gt_scalar(s_mask_gt, blk_sc, s_q_thresh[0], blk_len);
+      uint32_t n_pass = __bang_filter(s_tmp_sc, blk_sc, s_mask_gt, blk_len);
+      if (n_pass == 0u) continue;
+      int32_t np = static_cast<int32_t>(n_pass);
+      int32_t c = s_q_cnts[0];
+      if (c + np > kSelMergeCap) {
+        compact_top512_cap<kSelMergeCap>(0);
+        c = s_q_cnts[0];
+        __bang_gt_scalar(s_mask_gt, blk_sc, s_q_thresh[0], blk_len);
+        n_pass = __bang_filter(s_tmp_sc, blk_sc, s_mask_gt, blk_len);
+        if (n_pass == 0u) continue;
+        np = static_cast<int32_t>(n_pass);
+        if (c + np > kSelMergeCap) {
+          for (int32_t hoff = 0; hoff < blk_len; hoff += 1024) {
+            int32_t hlen = blk_len - hoff;
+            if (hlen > 1024) hlen = 1024;
+            __bang_gt_scalar(s_mask_gt, blk_sc + hoff, s_q_thresh[0], hlen);
+            uint32_t hnp =
+                __bang_filter(s_tmp_sc, blk_sc + hoff, s_mask_gt, hlen);
+            if (hnp > 0u) {
+              int32_t hni = static_cast<int32_t>(hnp);
+              __bang_filter(reinterpret_cast<float*>(s_tmp_id),
+                            reinterpret_cast<float*>(blk_id + hoff),
+                            s_mask_gt,
+                            hlen);
+              int32_t hc = s_q_cnts[0];
+              __memcpy(s_buf_sc_all + hc,
+                       s_tmp_sc,
+                       static_cast<size_t>(hni) * sizeof(float),
+                       NRAM2NRAM);
+              __memcpy(s_buf_id_all + hc,
+                       s_tmp_id,
+                       static_cast<size_t>(hni) * sizeof(int32_t),
+                       NRAM2NRAM);
+              s_q_cnts[0] = hc + hni;
+              // Reserve space for the next block of up to 1024 candidates.
+              if (s_q_cnts[0] > kSelMergeCap - 1024)
+                compact_top512_cap<kSelMergeCap>(0);
+            }
+          }
+          continue;
+        }
+      }
+      __sync_compute();
+      __memcpy_async(s_buf_sc_all + c,
+                     s_tmp_sc,
+                     static_cast<size_t>(np) * sizeof(float),
+                     NRAM2NRAM);
+      __bang_filter(reinterpret_cast<float*>(s_buf_id_all + c),
+                    reinterpret_cast<float*>(blk_id),
+                    s_mask_gt,
+                    blk_len);
+      __sync_move();
+      s_q_cnts[0] = c + np;
+      if (s_q_cnts[0] > kSelMergeTrig) {
+        compact_top512_cap<kSelMergeCap>(0);
+      }
+    }
+    if (s_q_cnts[0] > kMaxGroups) {
+      compact_top512_cap<kSelMergeCap, kSelBufCap, false>(0);
+    }
+    __memcpy(ids_out + static_cast<int64_t>(t) * kMaxGroups,
+             s_buf_id_all,
+             kMaxGroups * sizeof(int32_t),
+             NRAM2GDRAM);
+  }
+}
+
+// Union1 MPU + __mlu_shared__ 4x Shared Contiguous `comp` K Broadcast Kernel
+// (2048-key super-bursts)! 1 MPU loads 512 KB `comp` K super-tile ONCE into 1
+// MB ping-pong SRAM for all 4 IPUs (8x fewer barriers!), completely hiding HBM
+// reads behind 4-IPU conv.nram + transpose + 1024-key batched filter + compact!
+__mlu_global__ void qsa_select_mpu_kernel(const bfloat16_t* iq,
+                                          const bfloat16_t* comp,
+                                          const int64_t* ctable,
+                                          const int64_t* request,
+                                          const int32_t* position,
+                                          int32_t* ids_out,
+                                          int32_t* tail_out,
+                                          int32_t n,
+                                          int32_t max_pages,
+                                          int32_t comp_pg) {
+  constexpr int32_t kMpuSuperKeys =
+      2 * kSelBatchKeys;  // 2048 keys/super-burst (512 KB each!)
+  __mlu_shared__ uint16_t
+      sram_k[2][kMpuSuperKeys * 128];  // 1024 KB ping-pong SRAM (< 2 MB!)
+  __mlu_shared__ int64_t
+      sram_ctable[4096];  // 32 KB full ctable cache (h <= 1,048,576!)
+  __mlu_shared__ uint64_t
+      sram_pg_off64[4096];  // 32 KB precomputed byte offsets for 1-shot MPU
+                            // __gather!
+  __mlu_shared__ int64_t sram_req[64];  // 512 B coalesced request header
+  __mlu_shared__ int32_t sram_pos[64];  // 256 B coalesced position header
+
+  if (__is_ipu()) {
+    init_iota_i32_512();
+    init_hist_integral_wram();
+  }
+
+  const uint32_t u_pg = static_cast<uint32_t>(comp_pg);
+  const uint64_t inv_pg = (u_pg > 1u) ? ((1ULL << 32) / u_pg) : 0ULL;
+  const uint64_t page_bytes =
+      static_cast<uint64_t>(comp_pg) * 128u * sizeof(bfloat16_t);
+  uint32_t page_shift = 0u;
+  const bool page_bytes_pow2 =
+      (page_bytes <= 0xFFFFFFFFULL) &&
+      check_pow2_shift_u32(static_cast<uint32_t>(page_bytes), page_shift);
+  const bool can_ipu_gather =
+      (comp_pg > 0) && (page_bytes <= 65536u) && ((512 % comp_pg) == 0);
+  const int32_t num_cblks = (n + 63) / 64;
+  int64_t cached_req = -1;
+
+  // 4-IPU parallel hardware __gather (GDRAM->NRAM) + 1-shot NRAM->SRAM burst!
+  // Replaces 512 scalar 1KB MPU __memcpy_async calls (2.1% BW choke) with 8
+  // hardware gathers (~30x faster IO!).
+  auto load_super_tile_ipu_gather = [&](int32_t buf_id,
+                                        int32_t g_start,
+                                        int32_t cur_len) {
+    if (!__is_ipu()) return;
+    int32_t my_off_g = coreId * 512;
+    int32_t my_len = cur_len - my_off_g;
+    if (my_len > 512) my_len = 512;
+    if (my_len <= 0) return;
+
+    int32_t g0 = g_start + my_off_g;
+    uint32_t lp_u = static_cast<uint32_t>(g0);
+    if (u_pg > 1u) {
+      lp_u = static_cast<uint32_t>((static_cast<uint64_t>(g0) * inv_pg) >> 32);
+      if (static_cast<uint32_t>(g0) - lp_u * u_pg >= u_pg) ++lp_u;
+    }
+    int32_t lp = static_cast<int32_t>(lp_u);
+    uint32_t full_pg_u = static_cast<uint32_t>(my_len);
+    uint32_t rem_u = 0u;
+    if (u_pg > 1u) {
+      full_pg_u =
+          static_cast<uint32_t>((static_cast<uint64_t>(my_len) * inv_pg) >> 32);
+      rem_u = static_cast<uint32_t>(my_len) - full_pg_u * u_pg;
+      if (rem_u >= u_pg) {
+        ++full_pg_u;
+        rem_u -= u_pg;
+      }
+    }
+    int32_t full_pg = static_cast<int32_t>(full_pg_u);
+    int32_t rem_g = static_cast<int32_t>(rem_u);
+    int32_t need_pg = full_pg + (rem_g > 0 ? 1 : 0);
+
+    // Stage my slice's byte offsets (<= 512 uint64 = 4 KB) in dead s_work_b!
+    uint64_t* off_n = reinterpret_cast<uint64_t*>(s_work_b);
+    __memcpy(off_n,
+             sram_pg_off64 + lp,
+             static_cast<size_t>(need_pg) * sizeof(uint64_t),
+             SRAM2NRAM);
+    bfloat16_t* n_dst = reinterpret_cast<bfloat16_t*>(s_work_a);
+    int32_t half_pg = full_pg >> 1;
+    if (half_pg > 0) {
+      for (int lane = 0; lane < comp_pg; ++lane) {
+        __gather_io0_async((n_dst) + lane * 128,
+                           comp + 896 + lane * 1024,
+                           off_n,
+                           256u,
+                           GDRAM2NRAM,
+                           static_cast<uint32_t>(page_bytes),
+                           half_pg);
+      }
+    }
+    if (full_pg - half_pg > 0) {
+      for (int lane = 0; lane < comp_pg; ++lane) {
+        __gather_io1_async(
+            (n_dst + static_cast<int64_t>(half_pg * comp_pg) * 128) +
+                lane * 128,
+            comp + 896 + lane * 1024,
+            off_n + half_pg,
+            256u,
+            GDRAM2NRAM,
+            static_cast<uint32_t>(page_bytes),
+            full_pg - half_pg);
+      }
+    }
+    if (rem_g > 0) {
+      int64_t blk = __load_sram(&sram_ctable[lp + full_pg]);
+      __memcpy_async(
+          n_dst + static_cast<int64_t>(full_pg * comp_pg) * 128,
+          comp + 896 + (blk * comp_pg * 128) * 8,
+          256,
+          GDRAM2NRAM,
+          256,
+          2048,
+          (static_cast<size_t>(rem_g) * 128 * sizeof(bfloat16_t)) / 256 - 1);
+    }
+    __sync_io();
+    bfloat16_t* s_dst = reinterpret_cast<bfloat16_t*>(sram_k[buf_id]) +
+                        static_cast<int64_t>(my_off_g) * 128;
+    __memcpy(s_dst,
+             n_dst,
+             static_cast<size_t>(my_len) * 128 * sizeof(bfloat16_t),
+             NRAM2SRAM);
+  };
+
+  auto issue_mpu_k_tile = [&](int32_t buf_id, int32_t g_start, int32_t cur_len) {
+    bfloat16_t* dst = reinterpret_cast<bfloat16_t*>(sram_k[buf_id]);
+    int32_t loaded = 0;
+    uint32_t gs = static_cast<uint32_t>(g_start);
+    uint32_t lp_u = gs;
+    uint32_t off_u = 0u;
+    if (u_pg > 1u) {
+      lp_u = static_cast<uint32_t>((static_cast<uint64_t>(gs) * inv_pg) >> 32);
+      off_u = gs - lp_u * u_pg;
+      if (off_u >= u_pg) {
+        ++lp_u;
+        off_u -= u_pg;
+      }
+    }
+    int32_t lp = static_cast<int32_t>(lp_u);
+    int32_t off = static_cast<int32_t>(off_u);
+    while (loaded < cur_len) {
+      int32_t take = comp_pg - off;
+      if (take > cur_len - loaded) take = cur_len - loaded;
+      int64_t blk = __load_sram(&sram_ctable[lp]);
+      __memcpy_async(
+          dst + static_cast<int64_t>(loaded) * 128,
+          comp + 896 + ((blk * comp_pg + off) * 128) * 8,
+          256,
+          GDRAM2NRAM,
+          256,
+          2048,
+          (static_cast<size_t>(take) * 128 * sizeof(bfloat16_t)) / 256 - 1);
+      loaded += take;
+      ++lp;
+      off = 0;
+    }
+  };
+
+  for (int32_t raw_cblk = taskIdY; raw_cblk < num_cblks; raw_cblk += taskDimY) {
+    // Snake-order cluster blocks on full waves for balanced causal prefill load
+    // across clusters!
+    int32_t wave = raw_cblk / taskDimY;
+    int32_t wave_base = wave * taskDimY;
+    int32_t cblk = raw_cblk;
+    if ((wave & 1) && (wave_base + taskDimY <= num_cblks)) {
+      cblk = wave_base + (taskDimY - 1 - (raw_cblk - wave_base));
+    }
+    const int32_t t_base = cblk * 64;
+    int32_t c_len = n - t_base;
+    if (c_len > 64) c_len = 64;
+
+    if (__is_mpu()) {
+      __memcpy_async(sram_req,
+                     request + t_base,
+                     static_cast<size_t>(c_len) * sizeof(int64_t),
+                     GDRAM2SRAM);
+      __memcpy_async(sram_pos,
+                     position + t_base,
+                     static_cast<size_t>(c_len) * sizeof(int32_t),
+                     GDRAM2SRAM);
+      __sync_io();
+    }
+    __sync_cluster();
+
+    int64_t req0 = __load_sram(&sram_req[0]);
+    bool same_req = true;
+    int32_t max_vis_cluster = 0;
+    if (__is_ipu()) {
+      __memcpy_async(s_req_all,
+                     sram_req,
+                     static_cast<size_t>(c_len) * sizeof(int64_t),
+                     SRAM2NRAM);
+      __memcpy_async(s_pos_all,
+                     sram_pos,
+                     static_cast<size_t>(c_len) * sizeof(int32_t),
+                     SRAM2NRAM);
+      __sync_move();
+      for (int32_t i = 0; i < c_len; ++i) {
+        if (s_req_all[i] != req0) {
+          same_req = false;
+          break;
+        }
+        int32_t v = static_cast<int32_t>(
+            (static_cast<uint32_t>(s_pos_all[i]) + 1u) >> 2);
+        if (v > max_vis_cluster) max_vis_cluster = v;
+      }
+    } else {
+      for (int32_t i = 0; i < c_len; ++i) {
+        if (__load_sram(&sram_req[i]) != req0) {
+          same_req = false;
+          break;
+        }
+        int32_t v = static_cast<int32_t>(
+            (static_cast<uint32_t>(__load_sram(&sram_pos[i])) + 1u) >> 2);
+        if (v > max_vis_cluster) max_vis_cluster = v;
+      }
+    }
+
+    if (same_req && max_vis_cluster > kMaxGroups) {
+      // === FAST SHARED-SRAM MPU BROADCAST PATH (ONLY MPU issues GDRAM2SRAM ->
+      // zero 5x contention/race!) ===
+      const bool need_table_reload = (cached_req != req0);
+      if (need_table_reload) {
+        if (__is_mpu()) {
+          __memcpy_async(sram_ctable,
+                         ctable + req0 * max_pages,
+                         static_cast<size_t>(max_pages) * sizeof(int64_t),
+                         GDRAM2SRAM);
+          __sync_io();
+        }
+        __sync_cluster();
+        if (__is_ipu() && can_ipu_gather) {
+          // 4 IPUs build sram_pg_off64[0..max_pages) in parallel in NRAM ->
+          // 1-shot IPU __gather!
+          int32_t per_core = (max_pages + 3) >> 2;
+          int32_t p0 = coreId * per_core;
+          int32_t cnt = max_pages - p0;
+          if (cnt > per_core) cnt = per_core;
+          if (cnt > 0) {
+            int64_t* pg_n = reinterpret_cast<int64_t*>(s_work_a);
+            uint64_t* off_n = reinterpret_cast<uint64_t*>(s_work_b);
+            __memcpy(pg_n,
+                     sram_ctable + p0,
+                     static_cast<size_t>(cnt) * sizeof(int64_t),
+                     SRAM2NRAM);
+            compute_page_offsets_vec(
+                off_n, pg_n, cnt, page_bytes, page_shift, page_bytes_pow2);
+            __sync_compute();
+            __memcpy(sram_pg_off64 + p0,
+                     off_n,
+                     static_cast<size_t>(cnt) * sizeof(uint64_t),
+                     NRAM2SRAM);
+          }
+        }
+        cached_req = req0;
+        __sync_cluster();
+      }
+      if (!can_ipu_gather && __is_mpu()) {
+        int32_t slen0 = max_vis_cluster;
+        if (slen0 > kMpuSuperKeys) slen0 = kMpuSuperKeys;
+        issue_mpu_k_tile(0, 0, slen0);
+      }
+
+      int32_t my_off = coreId * kSelMaxBq;
+      int32_t my_t0 = t_base + my_off;
+      int32_t my_bq = c_len - my_off;
+      if (my_bq < 0) my_bq = 0;
+      if (my_bq > kSelMaxBq) my_bq = kSelMaxBq;
+      int32_t my_active = 0;
+      int32_t my_max_vis = 0;
+      float q_max_seen[kSelMaxBq];
+
+      if (__is_ipu() && my_bq > 0) {
+        int32_t* tail_blk = s_tmp_id;  // 48 ints in NRAM -> 1 coalesced 192B
+                                       // store instead of 16x 12B stores!
+        bool all_active = true;
+        for (int32_t q = 0; q < my_bq; ++q) {
+          q_max_seen[q] = 0.0f;
+          s_end_toks[q] = static_cast<uint32_t>(s_pos_all[my_off + q]) + 1u;
+          s_visibles[q] = static_cast<int32_t>(s_end_toks[q] >> 2);
+          if (s_visibles[q] > kMaxGroups) {
+            ++my_active;
+            if (s_visibles[q] > my_max_vis) my_max_vis = s_visibles[q];
+            uint32_t tbase = static_cast<uint32_t>(s_visibles[q]) * 4;
+            for (int i = 0; i < 3; ++i) {
+              uint32_t cand = tbase + i;
+              tail_blk[q * 3 + i] =
+                  (cand < s_end_toks[q]) ? static_cast<int32_t>(cand) : -1;
+            }
+          } else {
+            all_active = false;
+            write_tail_and_fast_ids(
+                my_t0 + q, s_end_toks[q], s_visibles[q], ids_out, tail_out);
+          }
+          s_q_cnts[q] = 0;
+          s_q_thresh[q] = -1.0f;
+        }
+        __sync_compute();
+        if (all_active) {
+          __memcpy_async(tail_out + static_cast<int64_t>(my_t0) * 3,
+                         tail_blk,
+                         static_cast<size_t>(my_bq) * 3 * sizeof(int32_t),
+                         NRAM2GDRAM);
+        } else {
+          for (int32_t q = 0; q < my_bq; ++q) {
+            if (s_visibles[q] > kMaxGroups) {
+              __memcpy_async(tail_out + static_cast<int64_t>(my_t0 + q) * 3,
+                             tail_blk + q * 3,
+                             3 * sizeof(int32_t),
+                             NRAM2GDRAM);
+            }
+          }
+        }
+        if (my_active > 0) {
+          load_q_run_to_wram(iq, my_t0, my_bq, false);
+        }
+        __sync_io();
+      }
+      __sync_cluster();
+
+      bfloat16_t* k_buf = reinterpret_cast<bfloat16_t*>(s_k_raw);
+
+      int32_t super_idx = 0;
+      for (int32_t g_super = 0; g_super < max_vis_cluster;
+           g_super += kMpuSuperKeys, ++super_idx) {
+        int32_t super_len = max_vis_cluster - g_super;
+        if (super_len > kMpuSuperKeys) super_len = kMpuSuperKeys;
+        int32_t cur_s = can_ipu_gather ? 0 : (super_idx & 1);
+        int32_t nxt_s = cur_s ^ 1;
+        int32_t g_next_super = g_super + kMpuSuperKeys;
+        bool has_next_super = (g_next_super < max_vis_cluster);
+        int32_t nslen = has_next_super ? (max_vis_cluster - g_next_super) : 0;
+        if (nslen > kMpuSuperKeys) nslen = kMpuSuperKeys;
+
+        if (can_ipu_gather) {
+          load_super_tile_ipu_gather(0, g_super, super_len);
+          __sync_cluster();
+        } else if (__is_mpu() && has_next_super) {
+          issue_mpu_k_tile(nxt_s, g_next_super, nslen);
+        }
+
+        if (__is_ipu() && my_active > 0 && g_super < my_max_vis) {
+          int32_t my_super_len = my_max_vis - g_super;
+          if (my_super_len > super_len) my_super_len = super_len;
+          int32_t filt_len = 0;
+
+          if (my_bq > 1) {
+            int32_t n_sub = (my_super_len + kSelKTile - 1) / kSelKTile;
+            filt_len = n_sub * kSelKTile;
+            int32_t clen_first = max_vis_cluster - g_super;
+            if (clen_first > kSelKTile) clen_first = kSelKTile;
+            __memcpy(s_k_raw,
+                     sram_k[cur_s],
+                     static_cast<size_t>(clen_first) * 128 * sizeof(bfloat16_t),
+                     SRAM2NRAM);
+            for (int32_t sub = 0; sub < n_sub; ++sub) {
+              int32_t g = g_super + sub * kSelKTile;
+              int32_t chunk_len = max_vis_cluster - g;
+              if (chunk_len > kSelKTile) chunk_len = kSelKTile;
+              if (chunk_len < kSelKTile) {
+                __bang_write_value(
+                    s_k_raw + static_cast<int64_t>(chunk_len) * 128,
+                    (kSelKTile - chunk_len) * 128,
+                    static_cast<uint16_t>(0));
+              }
+              conv_nram_bf16_f32_scale(s_raw_scores,
+                                       k_buf,
+                                       w_sel_q,
+                                       kInvSqrt128,
+                                       kSelKTile,
+                                       128,
+                                       64);
+              bool has_nxt_sub = (sub + 1 < n_sub);
+              if (has_nxt_sub) {
+                __sync_compute();
+                int32_t nclen = max_vis_cluster - (g + kSelKTile);
+                if (nclen > kSelKTile) nclen = kSelKTile;
+                __memcpy_async(
+                    s_k_raw,
+                    sram_k[cur_s] +
+                        static_cast<int64_t>((sub + 1) * kSelKTile) * 128,
+                    static_cast<size_t>(nclen) * 128 * sizeof(bfloat16_t),
+                    SRAM2NRAM);
+              }
+              __bang_relu(s_raw_scores, s_raw_scores, 64 * kSelKTile);
+              __bang_sumpool(s_t_scores + sub * kSelKTile * 16,
+                             s_raw_scores,
+                             16,
+                             kSelKTile,
+                             4,
+                             1,
+                             4,
+                             1,
+                             1);
+              if (has_nxt_sub) __sync_move();
+            }
+            __bang_transpose(s_accum_mpu, s_t_scores, filt_len, 16);
+          } else {
+            int32_t n_sub = (my_super_len + kSelKTile - 1) / kSelKTile;
+            filt_len = n_sub * kSelKTile;
+            int32_t clen_first = max_vis_cluster - g_super;
+            if (clen_first > kSelKTile) clen_first = kSelKTile;
+            __memcpy(s_k_raw,
+                     sram_k[cur_s],
+                     static_cast<size_t>(clen_first) * 128 * sizeof(bfloat16_t),
+                     SRAM2NRAM);
+            for (int32_t sub = 0; sub < n_sub; ++sub) {
+              int32_t g = g_super + sub * kSelKTile;
+              int32_t chunk_len = max_vis_cluster - g;
+              if (chunk_len > kSelKTile) chunk_len = kSelKTile;
+              if (chunk_len < kSelKTile) {
+                __bang_write_value(
+                    s_k_raw + static_cast<int64_t>(chunk_len) * 128,
+                    (kSelKTile - chunk_len) * 128,
+                    static_cast<uint16_t>(0));
+              }
+              conv_nram_bf16_f32_scale(s_raw_scores,
+                                       k_buf,
+                                       w_sel_q,
+                                       kInvSqrt128,
+                                       kSelKTile,
+                                       128,
+                                       16);
+              bool has_nxt_sub = (sub + 1 < n_sub);
+              if (has_nxt_sub) {
+                __sync_compute();
+                int32_t nclen = max_vis_cluster - (g + kSelKTile);
+                if (nclen > kSelKTile) nclen = kSelKTile;
+                __memcpy_async(
+                    s_k_raw,
+                    sram_k[cur_s] +
+                        static_cast<int64_t>((sub + 1) * kSelKTile) * 128,
+                    static_cast<size_t>(nclen) * 128 * sizeof(bfloat16_t),
+                    SRAM2NRAM);
+              }
+              __bang_transpose(s_t_scores, s_raw_scores, kSelKTile, 16);
+              __bang_relu(s_t_scores, s_t_scores, 4 * kSelKTile);
+              __bang_add(
+                  s_t_scores, s_t_scores, s_t_scores + kSelKTile, kSelKTile);
+              __bang_add(s_t_scores,
+                         s_t_scores,
+                         s_t_scores + 2 * kSelKTile,
+                         kSelKTile);
+              __bang_add(s_work_b + 16384 + sub * kSelKTile,
+                         s_t_scores,
+                         s_t_scores + 3 * kSelKTile,
+                         kSelKTile);
+              if (has_nxt_sub) __sync_move();
+            }
+            __memcpy(s_accum_mpu,
+                     s_work_b + 16384,
+                     static_cast<size_t>(filt_len) * sizeof(float),
+                     NRAM2NRAM);
+          }
+          const int32_t* super_ids = s_iota2048_i32;
+          if (g_super != 0) {
+            __bang_add_scalar(s_g_ids2048, s_iota2048_i32, g_super, filt_len);
+            super_ids = s_g_ids2048;
+          }
+
+          // Pre-batch argmax across ALL active queries (16 stalls -> 1 stall
+          // for EVERY super-tile!)
+          float* q_hi_buf =
+              s_work_b +
+              16000;  // [16000..16063] (outside compact_top512_hist [0..15503])
+          bool any_batched_hi = false;
+          for (int32_t q = 0; q < my_bq; ++q) {
+            int32_t vis = s_visibles[q];
+            if (vis <= kMaxGroups || g_super >= vis) continue;
+            int32_t vlen = vis - g_super;
+            if (vlen > my_super_len) vlen = my_super_len;
+            if (vlen > 0) {
+              __bang_argmax(q_hi_buf + q * 4,
+                            s_accum_mpu + q * filt_len,
+                            static_cast<uint32_t>(vlen));
+              any_batched_hi = true;
+            }
+          }
+          if (any_batched_hi) {
+            __sync_compute();
+          }
+
+          bool issued_async_ids = false;
+          for (int32_t q = 0; q < my_bq; ++q) {
+            int32_t vis = s_visibles[q];
+            if (vis <= kMaxGroups || g_super >= vis) continue;
+            int32_t vlen = vis - g_super;
+            if (vlen > my_super_len) vlen = my_super_len;
+            if (vlen > 0 && q_hi_buf[q * 4] > q_max_seen[q]) {
+              q_max_seen[q] = q_hi_buf[q * 4];
+            }
+
+            float* q_sc = s_accum_mpu + q * filt_len;
+            const int32_t q_off = q * kSelBufCap;
+            const bool is_last_super_for_q = (g_next_super >= vis);
+
+            if (s_q_thresh[q] < 0.0f) {
+              if (s_q_cnts[q] == 0 && vlen > kMaxGroups &&
+                  vlen <= kSelHistCap) {
+                if (is_last_super_for_q) {
+                  compact_top512_from_ext_2048<false>(
+                      q, q_sc, super_ids, vlen, q_max_seen[q]);
+                  __sync_compute();
+                  __memcpy_async(
+                      ids_out + static_cast<int64_t>(my_t0 + q) * kMaxGroups,
+                      s_buf_id_all + q_off,
+                      kMaxGroups * sizeof(int32_t),
+                      NRAM2GDRAM);
+                  s_q_cnts[q] = -1;
+                  issued_async_ids = true;
+                } else {
+                  compact_top512_from_ext_2048<true>(
+                      q, q_sc, super_ids, vlen, q_max_seen[q]);
+                }
+                continue;
+              }
+              if (s_q_cnts[q] + vlen <= kSelBufCap) {
+                int32_t c = s_q_cnts[q];
+                __memcpy(s_buf_sc_all + q_off + c,
+                         q_sc,
+                         static_cast<size_t>(vlen) * sizeof(float),
+                         NRAM2NRAM);
+                __memcpy(s_buf_id_all + q_off + c,
+                         super_ids,
+                         static_cast<size_t>(vlen) * sizeof(int32_t),
+                         NRAM2NRAM);
+                s_q_cnts[q] = c + vlen;
+                if (!is_last_super_for_q && s_q_cnts[q] > kSelCompactTrig) {
+                  compact_top512_cap<kSelBufCap>(q, q_max_seen[q]);
+                }
+                continue;
+              }
+              int32_t c0 = s_q_cnts[q];
+              int32_t first_take = kSelBufCap - c0;
+              if (first_take > 1024) first_take = 1024;
+              if (first_take > vlen) first_take = vlen;
+              __memcpy(s_buf_sc_all + q_off + c0,
+                       q_sc,
+                       static_cast<size_t>(first_take) * sizeof(float),
+                       NRAM2NRAM);
+              __memcpy(s_buf_id_all + q_off + c0,
+                       super_ids,
+                       static_cast<size_t>(first_take) * sizeof(int32_t),
+                       NRAM2NRAM);
+              s_q_cnts[q] = c0 + first_take;
+              compact_top512_cap<kSelBufCap>(q, q_max_seen[q]);
+              int32_t rem = vlen - first_take;
+              if (rem <= 0) continue;
+              float* rem_sc = q_sc + first_take;
+              const int32_t* rem_id = super_ids + first_take;
+              __bang_gt_scalar(s_mask_gt, rem_sc, s_q_thresh[q], rem);
+              uint32_t n_pass = __bang_filter(s_tmp_sc, rem_sc, s_mask_gt, rem);
+              if (n_pass > 0u) {
+                int32_t np = static_cast<int32_t>(n_pass);
+                int32_t c = s_q_cnts[q];
+                (void)__bang_filter(
+                    reinterpret_cast<float*>(s_buf_id_all + q_off + c),
+                    reinterpret_cast<float*>(const_cast<int32_t*>(rem_id)),
+                    s_mask_gt,
+                    rem);
+                __memcpy(s_buf_sc_all + q_off + c,
+                         s_tmp_sc,
+                         static_cast<size_t>(np) * sizeof(float),
+                         NRAM2NRAM);
+                s_q_cnts[q] = c + np;
+                if (!is_last_super_for_q && s_q_cnts[q] > kSelCompactTrig) {
+                  compact_top512_cap<kSelBufCap>(q, q_max_seen[q]);
+                }
+              }
+              continue;
+            }
+
+            // Steady-state 2048-key vectorized filter (s_q_thresh[q] >= 0.0f) —
+            // exact vlen, zero tail padding!
+            __bang_gt_scalar(s_mask_gt, q_sc, s_q_thresh[q], vlen);
+            uint32_t n_pass = __bang_filter(s_tmp_sc, q_sc, s_mask_gt, vlen);
+            if (n_pass == 0u) continue;
+            int32_t np = static_cast<int32_t>(n_pass);
+            int32_t c = s_q_cnts[q];
+            if (c + np > kSelBufCap) {
+              compact_top512_cap<kSelBufCap>(q, q_max_seen[q]);
+              c = s_q_cnts[q];
+              __bang_gt_scalar(s_mask_gt, q_sc, s_q_thresh[q], vlen);
+              n_pass = __bang_filter(s_tmp_sc, q_sc, s_mask_gt, vlen);
+              if (n_pass == 0u) continue;
+              np = static_cast<int32_t>(n_pass);
+              if (c + np > kSelBufCap) {
+                for (int32_t hoff = 0; hoff < vlen; hoff += 1024) {
+                  int32_t hlen = vlen - hoff;
+                  if (hlen > 1024) hlen = 1024;
+                  __bang_gt_scalar(s_mask_gt, q_sc + hoff, s_q_thresh[q], hlen);
+                  uint32_t hnp =
+                      __bang_filter(s_tmp_sc, q_sc + hoff, s_mask_gt, hlen);
+                  if (hnp > 0u) {
+                    int32_t hni = static_cast<int32_t>(hnp);
+                    int32_t hc = s_q_cnts[q];
+                    (void)__bang_filter(
+                        reinterpret_cast<float*>(s_buf_id_all + q_off + hc),
+                        reinterpret_cast<float*>(
+                            const_cast<int32_t*>(super_ids + hoff)),
+                        s_mask_gt,
+                        hlen);
+                    __memcpy(s_buf_sc_all + q_off + hc,
+                             s_tmp_sc,
+                             static_cast<size_t>(hni) * sizeof(float),
+                             NRAM2NRAM);
+                    s_q_cnts[q] = hc + hni;
+                    if (s_q_cnts[q] > kSelBufCap - 1024)
+                      compact_top512_cap<kSelBufCap>(q, q_max_seen[q]);
+                  }
+                }
+                continue;
+              }
+            }
+            (void)__bang_filter(
+                reinterpret_cast<float*>(s_buf_id_all + q_off + c),
+                reinterpret_cast<float*>(const_cast<int32_t*>(super_ids)),
+                s_mask_gt,
+                vlen);
+            __memcpy(s_buf_sc_all + q_off + c,
+                     s_tmp_sc,
+                     static_cast<size_t>(np) * sizeof(float),
+                     NRAM2NRAM);
+            s_q_cnts[q] = c + np;
+            if (is_last_super_for_q && s_q_cnts[q] > kMaxGroups) {
+              compact_top512_cap<kSelBufCap, kSelBufCap, false>(q,
+                                                                q_max_seen[q]);
+              __sync_compute();
+              __memcpy_async(
+                  ids_out + static_cast<int64_t>(my_t0 + q) * kMaxGroups,
+                  s_buf_id_all + q_off,
+                  kMaxGroups * sizeof(int32_t),
+                  NRAM2GDRAM);
+              s_q_cnts[q] = -1;
+              issued_async_ids = true;
+            } else if (!is_last_super_for_q && s_q_cnts[q] > kSelCompactTrig) {
+              compact_top512_cap<kSelBufCap>(q, q_max_seen[q]);
+            }
+          }
+          if (issued_async_ids) {
+            __sync_io();
+          }
+        }
+
+        __sync_cluster();
+      }
+
+      if (__is_ipu() && my_active > 0) {
+        bool any_epilogue_io = false;
+        for (int32_t q = 0; q < my_bq; ++q) {
+          if (s_visibles[q] <= kMaxGroups || s_q_cnts[q] < 0) continue;
+          if (s_q_cnts[q] > kMaxGroups) {
+            compact_top512_cap<kSelBufCap, kSelBufCap, false>(q, q_max_seen[q]);
+          }
+          __sync_compute();
+          __memcpy_async(ids_out + static_cast<int64_t>(my_t0 + q) * kMaxGroups,
+                         s_buf_id_all + q * kSelBufCap,
+                         kMaxGroups * sizeof(int32_t),
+                         NRAM2GDRAM);
+          any_epilogue_io = true;
+        }
+        if (any_epilogue_io) {
+          __sync_io();
+        }
+      }
+    } else if (__is_ipu()) {
+      // Fallback for multi-request or short dense cluster blocks: exact m8
+      // per-IPU execution!
+      int32_t my_t0 = t_base + coreId * kSelMaxBq;
+      int32_t my_bq = t_base + c_len - my_t0;
+      if (my_bq > kSelMaxBq) my_bq = kSelMaxBq;
+      if (my_bq > 0) {
+        __memcpy(s_req_all,
+                 request + my_t0,
+                 static_cast<size_t>(my_bq) * sizeof(int64_t),
+                 GDRAM2NRAM);
+        __memcpy(s_pos_all,
+                 position + my_t0,
+                 static_cast<size_t>(my_bq) * sizeof(int32_t),
+                 GDRAM2NRAM);
+        int32_t s = 0;
+        while (s < my_bq) {
+          int64_t cur_req = s_req_all[s];
+          int32_t e = s + 1;
+          while (e < my_bq && s_req_all[e] == cur_req) ++e;
+          int32_t sub_n = e - s;
+          int32_t max_vis = 0;
+          for (int32_t q = 0; q < sub_n; ++q) {
+            s_end_toks[q] = static_cast<uint32_t>(s_pos_all[s + q]) + 1u;
+            s_visibles[q] = static_cast<int32_t>(s_end_toks[q] >> 2);
+            if (s_visibles[q] > max_vis) max_vis = s_visibles[q];
+          }
+          run_batched_select_range(iq,
+                                   comp,
+                                   ctable + cur_req * max_pages,
+                                   max_pages,
+                                   comp_pg,
+                                   my_t0 + s,
+                                   sub_n,
+                                   0,
+                                   max_vis,
+                                   true,
+                                   ids_out,
+                                   tail_out,
+                                   nullptr,
+                                   nullptr,
+                                   nullptr,
+                                   1,
+                                   0);
+          s = e;
+        }
+      }
+    }
+    __sync_cluster();
+  }
+}
+
+// Cluster-Shared SRAM 4-Token Decode Kernel (1 request of q=4 tokens per
+// cluster -> 1 token per IPU!). 4 IPUs cooperatively gather `comp` K ONCE (4x
+// less HBM read!) into 2-buffer ping-pong SRAM, score their own 512-key slice
+// in-NRAM overlapped with NRAM2SRAM, sync ONCE per request, then independently
+// score the remaining <=3 slices from SRAM and run compact_top512_hist<false>!
+__mlu_global__ void qsa_select_cluster_decode_kernel(const bfloat16_t* iq,
+                                                     const bfloat16_t* comp,
+                                                     const int64_t* ctable,
+                                                     const int64_t* request,
+                                                     const int32_t* position,
+                                                     int32_t* ids_out,
+                                                     int32_t* tail_out,
+                                                     int32_t n,
+                                                     int32_t max_pages,
+                                                     int32_t comp_pg) {
+  __mlu_shared__ uint16_t
+      sram_k_dec[2][kSelHistCap * 128];  // 1056 KB ping-pong SRAM (< 2016 KB)
+
+  const int32_t num_blks = n >> 2;
+  if (__is_mpu()) {
+    for (int32_t b = taskIdY; b < num_blks; b += taskDimY) {
+      __sync_cluster();
+    }
+    return;
+  }
+
+  __memcpy_async(
+      s_req_all, request, static_cast<size_t>(n) * sizeof(int64_t), GDRAM2NRAM);
+  __memcpy_async(s_pos_all,
+                 position,
+                 static_cast<size_t>(n) * sizeof(int32_t),
+                 GDRAM2NRAM);
+  init_iota_i32_512();
+  init_hist_integral_wram();
+  __sync_io();
+
+  const uint32_t u_pg = static_cast<uint32_t>(comp_pg);
+  const uint64_t inv_pg = (u_pg > 1u) ? ((1ULL << 32) / u_pg) : 0ULL;
+  const uint64_t page_bytes =
+      static_cast<uint64_t>(comp_pg) * 128u * sizeof(bfloat16_t);
+  uint32_t page_shift = 0u;
+  const bool page_bytes_pow2 =
+      (page_bytes <= 0xFFFFFFFFULL) &&
+      check_pow2_shift_u32(static_cast<uint32_t>(page_bytes), page_shift);
+
+  // Score a contiguous tile of `cur_len` (<= 512) BF16 keys in `cur_bf` against 1
+  // token's w_sel_q (co=16), writing `cur_len` FP32 scores into `s_buf_sc_all +
+  // dst_off`.
+  auto score_tile_q1 = [&](bfloat16_t* cur_bf, int32_t cur_len, int32_t dst_off) {
+    int32_t conv_h = (cur_len < 512) ? ((cur_len + 15) & ~15) : 512;
+    if (cur_len < conv_h) {
+      __bang_write_value(reinterpret_cast<uint16_t*>(cur_bf) +
+                             static_cast<int64_t>(cur_len) * 128,
+                         (conv_h - cur_len) * 128,
+                         static_cast<uint16_t>(0));
+    }
+    float* raw_sm = s_work_b + 8192;
+    conv_nram_bf16_f32_scale(
+        raw_sm, cur_bf, w_sel_q, kInvSqrt128, conv_h, 128, 16);
+    __bang_transpose(s_t_scores, raw_sm, conv_h, 16);
+    __bang_relu(s_t_scores, s_t_scores, 4 * conv_h);
+    __bang_add(s_t_scores, s_t_scores, s_t_scores + conv_h, conv_h);
+    __bang_add(s_t_scores, s_t_scores, s_t_scores + 2 * conv_h, conv_h);
+    __bang_add(
+        s_buf_sc_all + dst_off, s_t_scores, s_t_scores + 3 * conv_h, conv_h);
+  };
+
+  bool pending_ids_io = false;
+  for (int32_t b = taskIdY, iter_idx = 0; b < num_blks;
+       b += taskDimY, ++iter_idx) {
+    const int32_t t0 = b * 4;
+    const int64_t req0 = s_req_all[t0];
+    bool same_req4 = (s_req_all[t0 + 1] == req0) &&
+                     (s_req_all[t0 + 2] == req0) && (s_req_all[t0 + 3] == req0);
+    int32_t max_vis_blk = 0;
+    for (int32_t q = 0; q < 4; ++q) {
+      int32_t v = static_cast<int32_t>(
+          (static_cast<uint32_t>(s_pos_all[t0 + q]) + 1u) >> 2);
+      if (v > max_vis_blk) max_vis_blk = v;
+    }
+
+    const int32_t my_t = t0 + coreId;
+    const uint32_t my_end_tok = static_cast<uint32_t>(s_pos_all[my_t]) + 1u;
+    const int32_t my_vis = static_cast<int32_t>(my_end_tok >> 2);
+
+    if (!same_req4 || max_vis_blk <= kMaxGroups || max_vis_blk > kSelHistCap) {
+      if (pending_ids_io) {
+        __sync_io();
+        pending_ids_io = false;
+      }
+      __sync_cluster();
+      s_end_toks[0] = my_end_tok;
+      s_visibles[0] = my_vis;
+      run_batched_select_range(iq,
+                               comp,
+                               ctable + s_req_all[my_t] * max_pages,
+                               max_pages,
+                               comp_pg,
+                               my_t,
+                               1,
+                               0,
+                               my_vis,
+                               true,
+                               ids_out,
+                               tail_out,
+                               nullptr,
+                               nullptr,
+                               nullptr,
+                               1,
+                               0);
+      continue;
+    }
+
+    const int32_t buf_id = iter_idx & 1;
+    const int64_t* ctable_row = ctable + req0 * max_pages;
+
+    // 1. 1-RT init: overlap my 1 token's iq (1 KB) + my slice's ctable (<= 1
+    // KB) + tail_out (12 B)!
+    uint16_t* q_tmp_u16 = reinterpret_cast<uint16_t*>(s_work_b);
+    bfloat16_t* q_tmp_bf = reinterpret_cast<bfloat16_t*>(s_work_b);
+    int32_t my_off_g = coreId * 512;
+    int32_t my_len = max_vis_blk - my_off_g;
+    if (my_len > 512) my_len = 512;
+    if (my_len < 0) my_len = 0;
+    int32_t extra_len =
+        (coreId == 3 && max_vis_blk > 2048) ? (max_vis_blk - 2048) : 0;
+
+    if (pending_ids_io) {
+      __sync_io();
+      pending_ids_io = false;
+    }
+
+    uint64_t* off_n =
+        reinterpret_cast<uint64_t*>(s_g_ids2048);  // <= 256 uint64 (2 KB)
+    int64_t* pg_n =
+        reinterpret_cast<int64_t*>(s_g_ids2048) + 256;  // <= 256 int64 (2 KB)
+    bfloat16_t* n_dst0 = reinterpret_cast<bfloat16_t*>(s_work_a);
+    bfloat16_t* n_dst_ex = reinterpret_cast<bfloat16_t*>(s_buf_pool + 16384);
+
+    int32_t lp_base = 0;
+    int32_t total_slice_len = my_len + extra_len;
+    int32_t need_pg_tot = 0;
+    if (total_slice_len > 0) {
+      uint32_t lp0_u = static_cast<uint32_t>(my_off_g);
+      uint32_t lp1_u =
+          static_cast<uint32_t>(my_off_g + total_slice_len + comp_pg - 1);
+      if (u_pg > 1u) {
+        lp0_u = static_cast<uint32_t>(
+            (static_cast<uint64_t>(my_off_g) * inv_pg) >> 32);
+        if (static_cast<uint32_t>(my_off_g) - lp0_u * u_pg >= u_pg) ++lp0_u;
+        lp1_u = static_cast<uint32_t>(
+            (static_cast<uint64_t>(my_off_g + total_slice_len + comp_pg - 1) *
+             inv_pg) >>
+            32);
+        if (static_cast<uint32_t>(my_off_g + total_slice_len + comp_pg - 1) -
+                lp1_u * u_pg >=
+            u_pg)
+          ++lp1_u;
+      }
+      lp_base = static_cast<int32_t>(lp0_u);
+      need_pg_tot = static_cast<int32_t>(lp1_u) - lp_base;
+      if (need_pg_tot > max_pages - lp_base) need_pg_tot = max_pages - lp_base;
+      if (need_pg_tot > 0) {
+        __memcpy_async(pg_n,
+                       ctable_row + lp_base,
+                       static_cast<size_t>(need_pg_tot) * sizeof(int64_t),
+                       GDRAM2NRAM);
+      }
+    }
+
+    if (my_vis > kMaxGroups) {
+      __memcpy_async(q_tmp_bf,
+                     iq + static_cast<int64_t>(my_t) * 512,
+                     512 * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+      __bang_write_value(q_tmp_u16 + 512, 12 * 128, static_cast<uint16_t>(0));
+      uint32_t tbase = static_cast<uint32_t>(my_vis) * 4u;
+      for (int32_t i = 0; i < 3; ++i) {
+        uint32_t cand = tbase + static_cast<uint32_t>(i);
+        s_tail_nram[i] = (cand < my_end_tok) ? static_cast<int32_t>(cand) : -1;
+      }
+      __sync_compute();
+      __memcpy_async(tail_out + static_cast<int64_t>(my_t) * 3,
+                     s_tail_nram,
+                     3 * sizeof(int32_t),
+                     NRAM2GDRAM);
+    }
+    __sync_io();
+
+    if (need_pg_tot > 0) {
+      compute_page_offsets_vec(
+          off_n, pg_n, need_pg_tot, page_bytes, page_shift, page_bytes_pow2);
+    }
+    if (my_vis > kMaxGroups) {
+      copy_nram_to_wram_map16(w_sel_q, q_tmp_bf, 16, 128);
+    }
+    __sync();
+
+    auto issue_slice_preloaded = [&](bfloat16_t* k_dst,
+                                     int32_t g_start,
+                                     int32_t cur_len) {
+      if (cur_len <= 0) return;
+      uint32_t lp_u = static_cast<uint32_t>(g_start);
+      if (u_pg > 1u) {
+        lp_u = static_cast<uint32_t>(
+            (static_cast<uint64_t>(g_start) * inv_pg) >> 32);
+        if (static_cast<uint32_t>(g_start) - lp_u * u_pg >= u_pg) ++lp_u;
+      }
+      int32_t rel_lp = static_cast<int32_t>(lp_u) - lp_base;
+      uint32_t full_pg_u = static_cast<uint32_t>(cur_len);
+      uint32_t rem_u = 0u;
+      if (u_pg > 1u) {
+        full_pg_u =
+            static_cast<uint32_t>((static_cast<uint64_t>(cur_len) * inv_pg) >> 32);
+        rem_u = static_cast<uint32_t>(cur_len) - full_pg_u * u_pg;
+        if (rem_u >= u_pg) {
+          ++full_pg_u;
+          rem_u -= u_pg;
+        }
+      }
+      int32_t full_pg = static_cast<int32_t>(full_pg_u);
+      int32_t rem_g = static_cast<int32_t>(rem_u);
+      if (full_pg > 0) {
+        int32_t half_pg = full_pg >> 1;
+        if (half_pg > 0) {
+          for (int lane = 0; lane < comp_pg; ++lane) {
+            __gather_io0_async((k_dst) + lane * 128,
+                               comp + 896 + lane * 1024,
+                               off_n + rel_lp,
+                               256u,
+                               GDRAM2NRAM,
+                               static_cast<uint32_t>(page_bytes),
+                               half_pg);
+          }
+        }
+        if (full_pg - half_pg > 0) {
+          for (int lane = 0; lane < comp_pg; ++lane) {
+            __gather_io1_async(
+                (k_dst + static_cast<int64_t>(half_pg * comp_pg) * 128) +
+                    lane * 128,
+                comp + 896 + lane * 1024,
+                off_n + rel_lp + half_pg,
+                256u,
+                GDRAM2NRAM,
+                static_cast<uint32_t>(page_bytes),
+                full_pg - half_pg);
+          }
+        }
+      }
+      if (rem_g > 0) {
+        int64_t blk = pg_n[rel_lp + full_pg];
+        __memcpy_async(
+            k_dst + static_cast<int64_t>(full_pg * comp_pg) * 128,
+            comp + 896 + (blk * comp_pg * 128) * 8,
+            256,
+            GDRAM2NRAM,
+            256,
+            2048,
+            (static_cast<size_t>(rem_g) * 128 * sizeof(bfloat16_t)) / 256 - 1);
+      }
+    };
+
+    if (my_len > 0) {
+      issue_slice_preloaded(n_dst0, my_off_g, my_len);
+    }
+    if (extra_len > 0) {
+      issue_slice_preloaded(n_dst_ex, 2048, extra_len);
+    }
+    __sync_io();
+
+    // 2. Async NRAM2SRAM of my 512-key slice OVERLAPPED with scoring my own
+    // slice directly from NRAM!
+    if (my_len > 0) {
+      bfloat16_t* s_dst = reinterpret_cast<bfloat16_t*>(sram_k_dec[buf_id]) +
+                          static_cast<int64_t>(my_off_g) * 128;
+      __memcpy_async(s_dst,
+                     n_dst0,
+                     static_cast<size_t>(my_len) * 128 * sizeof(bfloat16_t),
+                     NRAM2SRAM);
+    }
+    if (extra_len > 0) {
+      bfloat16_t* s_dst_ex = reinterpret_cast<bfloat16_t*>(sram_k_dec[buf_id]) +
+                             static_cast<int64_t>(2048) * 128;
+      __memcpy_async(s_dst_ex,
+                     n_dst_ex,
+                     static_cast<size_t>(extra_len) * 128 * sizeof(bfloat16_t),
+                     NRAM2SRAM);
+    }
+    if (my_vis > kMaxGroups && my_len > 0 && my_off_g < my_vis) {
+      int32_t self_sc_len = my_vis - my_off_g;
+      if (self_sc_len > my_len) self_sc_len = my_len;
+      // Only score concurrently with NRAM2SRAM when score_tile_q1 does ZERO
+      // zero-pad writes to n_dst0!
+      if (self_sc_len == my_len && (my_len & 15) == 0) {
+        score_tile_q1(n_dst0, self_sc_len, my_off_g);
+      } else {
+        __sync_move();
+        score_tile_q1(n_dst0, self_sc_len, my_off_g);
+      }
+    }
+    __sync_move();
+    __sync_cluster();
+
+    // 3. Score remaining slices from sram_k_dec[buf_id] with double-buffered
+    // SRAM2NRAM!
+    if (my_vis <= kMaxGroups) {
+      write_tail_and_fast_ids(my_t, my_end_tok, my_vis, ids_out, tail_out);
+      continue;
+    }
+
+    // Build list of remaining tiles (other 3 slices + optional [2048..my_vis)
+    // tail)
+    int32_t tile_offs[4];
+    int32_t tile_lens[4];
+    int32_t n_tiles = 0;
+    for (int32_t si = 0; si < 4; ++si) {
+      if (si == coreId) continue;
+      int32_t g0 = si * 512;
+      if (g0 >= my_vis) continue;
+      int32_t tl = my_vis - g0;
+      if (tl > 512) tl = 512;
+      tile_offs[n_tiles] = g0;
+      tile_lens[n_tiles] = tl;
+      ++n_tiles;
+    }
+    if (my_vis > 2048) {
+      tile_offs[n_tiles] = 2048;
+      tile_lens[n_tiles] = my_vis - 2048;
+      ++n_tiles;
+    }
+
+    auto kbuf_dec = [&](int32_t kid) -> bfloat16_t* {
+      return reinterpret_cast<bfloat16_t*>(kid == 0 ? s_work_a
+                                                    : (s_buf_pool + 16384));
+    };
+    if (n_tiles > 0) {
+      int32_t cur_k = 0;
+      __memcpy(kbuf_dec(0),
+               reinterpret_cast<bfloat16_t*>(sram_k_dec[buf_id]) +
+                   static_cast<int64_t>(tile_offs[0]) * 128,
+               static_cast<size_t>(tile_lens[0]) * 128 * sizeof(bfloat16_t),
+               SRAM2NRAM);
+      for (int32_t ti = 0; ti < n_tiles; ++ti) {
+        int32_t nxt_k = cur_k ^ 1;
+        if (ti + 1 < n_tiles) {
+          __memcpy_async(
+              kbuf_dec(nxt_k),
+              reinterpret_cast<bfloat16_t*>(sram_k_dec[buf_id]) +
+                  static_cast<int64_t>(tile_offs[ti + 1]) * 128,
+              static_cast<size_t>(tile_lens[ti + 1]) * 128 * sizeof(bfloat16_t),
+              SRAM2NRAM);
+        }
+        score_tile_q1(kbuf_dec(cur_k), tile_lens[ti], tile_offs[ti]);
+        __sync_compute();
+        cur_k = nxt_k;
+        if (ti + 1 < n_tiles) {
+          __sync_move();
+        }
+      }
+    }
+
+    // 4. Single-pass exact Top-512 without score copy + async ids_out write!
+    if (my_vis <= kMaxGroups + 4) {
+      __memcpy(s_buf_id_all,
+               s_iota2048_i32,
+               static_cast<size_t>(my_vis) * sizeof(int32_t),
+               NRAM2NRAM);
+      drop_few_mins_to_512(s_buf_sc_all, s_buf_id_all, my_vis);
+    } else {
+      compact_top512_hist<false>(
+          nullptr, s_buf_id_all, s_buf_sc_all, s_iota2048_i32, my_vis, 0.0f);
+    }
+    __sync_compute();
+    __memcpy_async(ids_out + static_cast<int64_t>(my_t) * kMaxGroups,
+                   s_buf_id_all,
+                   kMaxGroups * sizeof(int32_t),
+                   NRAM2GDRAM);
+    pending_ids_io = true;
+  }
+  if (pending_ids_io) {
+    __sync_io();
+  }
+}
+
+// Mirror the packed kernel's split boundaries and threshold filtering without
+// round-tripping the partial scores through GDRAM. With <=4 requests and
+// 2113..2304 groups each split fits in 512 entries. The final split would
+// overflow the 2048-entry merge buffer. Its surviving IDs must stay in page
+// order because BF16 attention is sensitive to the reduction order.
+__mlu_func__ inline void select_in_merge_order(int32_t visible,
+                                               int32_t splits) {
+  if (visible <= kSelMergeCap) {
+    compact_top512_hist<false>(
+        nullptr, s_buf_id_all, s_buf_sc_all, s_iota2048_i32, visible, 0.0f);
+    return;
+  }
+  const int32_t base = visible / splits / 4 * 4;
+  const int32_t chunk = visible - base * splits <= 16
+                            ? base
+                            : ((visible + splits * 4 - 1) / (splits * 4)) * 4;
+  // A short row can have e.g. 2049 groups in eight splits. The last
+  // split then contains 257 entries, not just the one extra group.
+  const int32_t first = chunk * (splits - 1);
+  const int32_t tail = visible - first;
+  const float cutoff = compact_top512_hist<true>(
+      s_buf_sc_all, s_buf_id_all, s_buf_sc_all, s_iota2048_i32, first, 0.0f);
+  __bang_gt_scalar(s_mask_gt, s_buf_sc_all + first, cutoff, tail);
+  const int32_t kept = __bang_filter(
+      s_buf_sc_all + kMaxGroups, s_buf_sc_all + first, s_mask_gt, tail);
+  if (kept > 0) {
+    __bang_filter(reinterpret_cast<float*>(s_buf_id_all + kMaxGroups),
+                  reinterpret_cast<float*>(s_iota2048_i32 + first),
+                  s_mask_gt,
+                  tail);
+    compact_top512_hist<false>(nullptr,
+                               s_buf_id_all,
+                               s_buf_sc_all,
+                               s_buf_id_all,
+                               kMaxGroups + kept,
+                               cutoff);
+  }
+}
+
+// Cluster-Pair Cooperative Kernel (2 IPUs per request, 2 requests per cluster
+// -> 16 requests in 1 wave!).
+// - q_per_req == 4 (e.g. Decode B=16 q=4): 2 IPUs/req, each handles 2 tokens
+// and gathers HALF the K (256 KB
+//   instead of 512 KB, cutting total HBM traffic 2x!) into shared SRAM,
+//   overlapped with self-scoring!
+// - q_per_req == 1 (e.g. Draft B=8/16 q=1): 2 IPUs/req, each gathers & scores
+// HALF the K (32 IPUs active vs 16!),
+//   lane 1 sends ONLY ~4 KB of FP32 scores via SRAM, lane 0 runs 1
+//   compact_top512_hist<false> (zero merge kernel!).
+template <int32_t kQPerReq, bool quad = false>
+__mlu_global__ void qsa_select_cluster_pair_kernel(const bfloat16_t* iq,
+                                                   const bfloat16_t* comp,
+                                                   const int64_t* ctable,
+                                                   const int64_t* request,
+                                                   const int32_t* position,
+                                                   int32_t* ids_out,
+                                                   int32_t* tail_out,
+                                                   int32_t n,
+                                                   int32_t max_pages,
+                                                   int32_t comp_pg,
+                                                   int32_t merge_splits = 0) {
+  __mlu_shared__ uint16_t
+      sram_k_pair[2][kSelHistCap * 128];  // 1056 KB (< 2016 KB)
+
+  const int32_t num_reqs = n / kQPerReq;
+  const int32_t num_cblks = quad ? num_reqs : ((num_reqs + 1) >> 1);
+  if (__is_mpu()) {
+    for (int32_t b = taskIdY; b < num_cblks; b += taskDimY) {
+      __sync_cluster();
+      if (b + taskDimY < num_cblks) {
+        __sync_cluster();
+      }
+    }
+    return;
+  }
+
+  __memcpy_async(
+      s_req_all, request, static_cast<size_t>(n) * sizeof(int64_t), GDRAM2NRAM);
+  __memcpy_async(s_pos_all,
+                 position,
+                 static_cast<size_t>(n) * sizeof(int32_t),
+                 GDRAM2NRAM);
+  init_iota_i32_512();
+  init_hist_integral_wram();
+  __sync_io();
+
+  const int32_t pair_id = quad ? 0 : coreId >> 1;   // 0 or 1
+  const int32_t lane = quad ? coreId : coreId & 1;  // 0 or 1
+
+  const uint32_t u_pg = static_cast<uint32_t>(comp_pg);
+  const uint64_t inv_pg = (u_pg > 1u) ? ((1ULL << 32) / u_pg) : 0ULL;
+  const uint64_t page_bytes =
+      static_cast<uint64_t>(comp_pg) * 128u * sizeof(bfloat16_t);
+  uint32_t page_shift = 0u;
+  const bool page_bytes_pow2 =
+      (page_bytes <= 0xFFFFFFFFULL) &&
+      check_pow2_shift_u32(static_cast<uint32_t>(page_bytes), page_shift);
+
+  constexpr int32_t kMyBq = (kQPerReq == 4) ? 2 : 1;
+  auto score_tile_pair =
+      [&](bfloat16_t* cur_bf, int32_t cur_len, int32_t dst_off) {
+        int32_t conv_h = (cur_len < 512) ? ((cur_len + 15) & ~15) : 512;
+        if (cur_len < conv_h) {
+          __bang_write_value(reinterpret_cast<uint16_t*>(cur_bf) +
+                                 static_cast<int64_t>(cur_len) * 128,
+                             (conv_h - cur_len) * 128,
+                             static_cast<uint16_t>(0));
+        }
+        float* raw_sm = s_work_b + 8192;
+        conv_nram_bf16_f32_scale(
+            raw_sm, cur_bf, w_sel_q, kInvSqrt128, conv_h, 128, 16);
+        __bang_transpose(s_t_scores, raw_sm, conv_h, 16);
+        __bang_relu(s_t_scores, s_t_scores, kMyBq * 4 * conv_h);
+        for (int32_t q = 0; q < kMyBq; ++q) {
+          float* h0 = s_t_scores + (q * 4) * conv_h;
+          __bang_add(h0, h0, h0 + conv_h, conv_h);
+          __bang_add(h0, h0, h0 + 2 * conv_h, conv_h);
+          __bang_add(s_buf_sc_all + q * kSelHistCap + dst_off,
+                     h0,
+                     h0 + 3 * conv_h,
+                     conv_h);
+        }
+      };
+
+  auto kbuf_pair = [&](int32_t kid) -> bfloat16_t* {
+    return reinterpret_cast<bfloat16_t*>(kid == 0 ? s_work_a
+                                                  : (s_buf_pool + 16384));
+  };
+
+  uint64_t* off_all =
+      reinterpret_cast<uint64_t*>(s_g_ids2048);  // <= 512 uint64 (4 KB)
+  int64_t* pg_all =
+      reinterpret_cast<int64_t*>(s_g_ids2048) + 512;  // <= 512 int64 (4 KB)
+
+  auto issue_gather_from_off = [&](bfloat16_t* k_dst,
+                                   int32_t g_start,
+                                   int32_t cur_len,
+                                   int32_t base_lp) {
+    if (cur_len <= 0) return;
+    uint32_t lp_u = static_cast<uint32_t>(g_start);
+    if (u_pg > 1u) {
+      lp_u = static_cast<uint32_t>((static_cast<uint64_t>(g_start) * inv_pg) >>
+                                   32);
+      if (static_cast<uint32_t>(g_start) - lp_u * u_pg >= u_pg) ++lp_u;
+    }
+    int32_t lp = static_cast<int32_t>(lp_u);
+    uint32_t full_pg_u = static_cast<uint32_t>(cur_len);
+    uint32_t rem_u = 0u;
+    if (u_pg > 1u) {
+      full_pg_u =
+          static_cast<uint32_t>((static_cast<uint64_t>(cur_len) * inv_pg) >> 32);
+      rem_u = static_cast<uint32_t>(cur_len) - full_pg_u * u_pg;
+      if (rem_u >= u_pg) {
+        ++full_pg_u;
+        rem_u -= u_pg;
+      }
+    }
+    int32_t full_pg = static_cast<int32_t>(full_pg_u);
+    int32_t rem_g = static_cast<int32_t>(rem_u);
+    int32_t rel_lp = lp - base_lp;
+    if (full_pg > 0) {
+      int32_t half_pg = full_pg >> 1;
+      if (half_pg > 0) {
+        for (int lane = 0; lane < comp_pg; ++lane) {
+          __gather_io0_async((k_dst) + lane * 128,
+                             comp + 896 + lane * 1024,
+                             off_all + rel_lp,
+                             256u,
+                             GDRAM2NRAM,
+                             static_cast<uint32_t>(page_bytes),
+                             half_pg);
+        }
+      }
+      if (full_pg - half_pg > 0) {
+        for (int lane = 0; lane < comp_pg; ++lane) {
+          __gather_io1_async(
+              (k_dst + static_cast<int64_t>(half_pg * comp_pg) * 128) +
+                  lane * 128,
+              comp + 896 + lane * 1024,
+              off_all + rel_lp + half_pg,
+              256u,
+              GDRAM2NRAM,
+              static_cast<uint32_t>(page_bytes),
+              full_pg - half_pg);
+        }
+      }
+    }
+    if (rem_g > 0) {
+      int64_t blk = pg_all[rel_lp + full_pg];
+      __memcpy_async(
+          k_dst + static_cast<int64_t>(full_pg * comp_pg) * 128,
+          comp + 896 + (blk * comp_pg * 128) * 8,
+          256,
+          GDRAM2NRAM,
+          256,
+          2048,
+          (static_cast<size_t>(rem_g) * 128 * sizeof(bfloat16_t)) / 256 - 1);
+    }
+  };
+
+  bool pending_ids_io = false;
+  for (int32_t b = taskIdY; b < num_cblks; b += taskDimY) {
+    const int32_t req_idx = quad ? b : b * 2 + pair_id;
+    if (req_idx >= num_reqs) {
+      __sync_cluster();
+      if (b + taskDimY < num_cblks) {
+        __sync_cluster();
+      }
+      continue;
+    }
+
+    const int32_t t0 = req_idx * kQPerReq;
+    const int64_t req0 = s_req_all[t0];
+    bool same_req = true;
+    int32_t max_vis_req = 0;
+    for (int32_t q = 0; q < kQPerReq; ++q) {
+      if (s_req_all[t0 + q] != req0) same_req = false;
+      int32_t v = static_cast<int32_t>(
+          (static_cast<uint32_t>(s_pos_all[t0 + q]) + 1u) >> 2);
+      if (v > max_vis_req) max_vis_req = v;
+    }
+
+    if (!same_req || max_vis_req <= kMaxGroups ||
+        max_vis_req > (kQPerReq == 1 ? kPairLimit : kSelHistCap)) {
+      if (pending_ids_io) {
+        __sync_io();
+        pending_ids_io = false;
+      }
+      __sync_cluster();
+      if (kQPerReq == 4) {
+        int32_t my_t0 = t0 + lane * 2;
+        for (int32_t q = 0; q < 2; ++q) {
+          int32_t tt = my_t0 + q;
+          uint32_t et = static_cast<uint32_t>(s_pos_all[tt]) + 1u;
+          int32_t v = static_cast<int32_t>(et >> 2);
+          s_end_toks[0] = et;
+          s_visibles[0] = v;
+          run_batched_select_range(iq,
+                                   comp,
+                                   ctable + s_req_all[tt] * max_pages,
+                                   max_pages,
+                                   comp_pg,
+                                   tt,
+                                   1,
+                                   0,
+                                   v,
+                                   true,
+                                   ids_out,
+                                   tail_out,
+                                   nullptr,
+                                   nullptr,
+                                   nullptr,
+                                   1,
+                                   0);
+        }
+      } else if (lane == 0) {
+        uint32_t et = static_cast<uint32_t>(s_pos_all[t0]) + 1u;
+        int32_t v = static_cast<int32_t>(et >> 2);
+        s_end_toks[0] = et;
+        s_visibles[0] = v;
+        run_batched_select_range(iq,
+                                 comp,
+                                 ctable + req0 * max_pages,
+                                 max_pages,
+                                 comp_pg,
+                                 t0,
+                                 1,
+                                 0,
+                                 v,
+                                 true,
+                                 ids_out,
+                                 tail_out,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 1,
+                                 0);
+      }
+      if (b + taskDimY < num_cblks) {
+        __sync_cluster();
+      }
+      continue;
+    }
+
+    const int64_t* ctable_row = ctable + req0 * max_pages;
+    const int32_t my_t0 = (kQPerReq == 4) ? (t0 + lane * 2) : t0;
+    int32_t my_vis[2];
+    uint32_t my_end_tok[2];
+    int32_t my_active = 0;
+    for (int32_t q = 0; q < kMyBq; ++q) {
+      my_end_tok[q] = static_cast<uint32_t>(s_pos_all[my_t0 + q]) + 1u;
+      my_vis[q] = static_cast<int32_t>(my_end_tok[q] >> 2);
+      if (my_vis[q] > kMaxGroups) ++my_active;
+    }
+
+    // Split [0..max_vis_req) into two page-aligned halves: lane 0 ->
+    // [0..half_g), lane 1 -> [half_g..max_vis_req)
+    int32_t half_g = (max_vis_req + 1) >> 1;
+    if (u_pg > 1u) {
+      uint32_t hpg_u = static_cast<uint32_t>(
+          (static_cast<uint64_t>(half_g + comp_pg - 1) * inv_pg) >> 32);
+      if (static_cast<uint32_t>(half_g + comp_pg - 1) - hpg_u * u_pg >= u_pg)
+        ++hpg_u;
+      half_g = static_cast<int32_t>(hpg_u) * comp_pg;
+    }
+    if (half_g > 1024) half_g = 1024;
+    if (half_g > max_vis_req) half_g = max_vis_req;
+
+    // Four lanes share a single Q1 request. Keep boundaries page aligned.
+    const int g_step = ((max_vis_req + 15) / 16) * 4;
+    const int32_t my_g0 = quad ? lane * g_step : ((lane == 0) ? 0 : half_g);
+    const int32_t my_g1 = quad ? (lane == 3 ? max_vis_req : my_g0 + g_step)
+                               : ((lane == 0) ? half_g : max_vis_req);
+    const int32_t my_glen = my_g1 - my_g0;
+    const int32_t oth_g0 = quad ? g_step : ((lane == 0) ? half_g : 0);
+    const int32_t oth_g1 = (lane == 0) ? max_vis_req : half_g;
+    const int32_t oth_glen = oth_g1 - oth_g0;
+
+    // 1-RT init: load iq (1-2 KB) + my half's ctable + write tail_out!
+    uint16_t* q_tmp_u16 = reinterpret_cast<uint16_t*>(s_work_b);
+    bfloat16_t* q_tmp_bf = reinterpret_cast<bfloat16_t*>(s_work_b);
+    if (pending_ids_io) {
+      __sync_io();
+      pending_ids_io = false;
+    }
+    if (my_active > 0) {
+      __memcpy_async(q_tmp_bf,
+                     iq + static_cast<int64_t>(my_t0) * 512,
+                     static_cast<size_t>(kMyBq) * 512 * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+      __bang_write_value(
+          q_tmp_u16 + kMyBq * 512, (4 - kMyBq) * 512, static_cast<uint16_t>(0));
+    }
+
+    int32_t base_lp = 0;
+    int32_t need_pg = 0;
+    if (my_glen > 0) {
+      uint32_t lp0_u = static_cast<uint32_t>(my_g0);
+      uint32_t lp1_u = static_cast<uint32_t>(my_g1 + comp_pg - 1);
+      if (u_pg > 1u) {
+        lp0_u = static_cast<uint32_t>((static_cast<uint64_t>(my_g0) * inv_pg) >>
+                                      32);
+        if (static_cast<uint32_t>(my_g0) - lp0_u * u_pg >= u_pg) ++lp0_u;
+        lp1_u = static_cast<uint32_t>(
+            (static_cast<uint64_t>(my_g1 + comp_pg - 1) * inv_pg) >> 32);
+        if (static_cast<uint32_t>(my_g1 + comp_pg - 1) - lp1_u * u_pg >= u_pg)
+          ++lp1_u;
+      }
+      base_lp = static_cast<int32_t>(lp0_u);
+      need_pg = static_cast<int32_t>(lp1_u) - base_lp;
+      if (need_pg > max_pages - base_lp) need_pg = max_pages - base_lp;
+      if (need_pg > 0) {
+        __memcpy_async(pg_all,
+                       ctable_row + base_lp,
+                       static_cast<size_t>(need_pg) * sizeof(int64_t),
+                       GDRAM2NRAM);
+      }
+    }
+
+    // Write tail_out (for q_per_req==4 both lanes write their 2 tokens; for
+    // q_per_req==1 only lane 0 writes!)
+    if ((kQPerReq == 4 || lane == 0) && my_active > 0) {
+      int32_t* tail_tmp = reinterpret_cast<int32_t*>(s_work_b + 8192);
+      if (my_active == kMyBq) {
+        for (int32_t q = 0; q < kMyBq; ++q) {
+          uint32_t tbase = static_cast<uint32_t>(my_vis[q]) * 4u;
+          for (int32_t i = 0; i < 3; ++i) {
+            uint32_t cand = tbase + static_cast<uint32_t>(i);
+            tail_tmp[q * 3 + i] =
+                (cand < my_end_tok[q]) ? static_cast<int32_t>(cand) : -1;
+          }
+        }
+        __sync_compute();
+        __memcpy_async(tail_out + static_cast<int64_t>(my_t0) * 3,
+                       tail_tmp,
+                       static_cast<size_t>(kMyBq) * 3 * sizeof(int32_t),
+                       NRAM2GDRAM);
+      } else {
+        for (int32_t q = 0; q < kMyBq; ++q) {
+          if (my_vis[q] > kMaxGroups) {
+            uint32_t tbase = static_cast<uint32_t>(my_vis[q]) * 4u;
+            for (int32_t i = 0; i < 3; ++i) {
+              uint32_t cand = tbase + static_cast<uint32_t>(i);
+              tail_tmp[q * 3 + i] =
+                  (cand < my_end_tok[q]) ? static_cast<int32_t>(cand) : -1;
+            }
+            __sync_compute();
+            __memcpy_async(tail_out + static_cast<int64_t>(my_t0 + q) * 3,
+                           tail_tmp + q * 3,
+                           3 * sizeof(int32_t),
+                           NRAM2GDRAM);
+          }
+        }
+      }
+    }
+    __sync_io();
+
+    if (need_pg > 0) {
+      compute_page_offsets_vec(
+          off_all, pg_all, need_pg, page_bytes, page_shift, page_bytes_pow2);
+    }
+    if (my_active > 0) {
+      copy_nram_to_wram_map16(w_sel_q, q_tmp_bf, 16, 128);
+    }
+    __sync();
+
+    // 2. Double-buffered gather of my half (<= 256 KB!), overlapped with
+    // self-scoring (and NRAM2SRAM for q=4)!
+    if (my_glen > 0) {
+      int32_t cur_k = 0;
+      int32_t c0 = (my_glen > 512) ? 512 : my_glen;
+      issue_gather_from_off(kbuf_pair(0), my_g0, c0, base_lp);
+      __sync_io();
+
+      for (int32_t off = 0; off < my_glen; off += 512) {
+        int32_t cur_len = my_glen - off;
+        if (cur_len > 512) cur_len = 512;
+        int32_t nxt_k = cur_k ^ 1;
+        int32_t nxt_off = off + 512;
+        if (nxt_off < my_glen) {
+          int32_t nclen = my_glen - nxt_off;
+          if (nclen > 512) nclen = 512;
+          issue_gather_from_off(
+              kbuf_pair(nxt_k), my_g0 + nxt_off, nclen, base_lp);
+        }
+        bfloat16_t* cur_bf = kbuf_pair(cur_k);
+        if (kQPerReq == 4) {
+          bfloat16_t* s_dst =
+              reinterpret_cast<bfloat16_t*>(sram_k_pair[pair_id]) +
+              static_cast<int64_t>(my_g0 + off) * 128;
+          __memcpy_async(s_dst,
+                         cur_bf,
+                         static_cast<size_t>(cur_len) * 128 * sizeof(bfloat16_t),
+                         NRAM2SRAM);
+          if (my_active > 0) {
+            if ((cur_len & 15) == 0) {
+              score_tile_pair(cur_bf, cur_len, my_g0 + off);
+            } else {
+              __sync_move();
+              score_tile_pair(cur_bf, cur_len, my_g0 + off);
+            }
+          }
+          __sync_compute();
+          __sync_move();
+        } else {
+          // q_per_req == 1: NO BF16 NRAM2SRAM! Score directly into
+          // s_buf_sc_all!
+          score_tile_pair(cur_bf, cur_len, my_g0 + off);
+          __sync_compute();
+        }
+        cur_k = nxt_k;
+        if (nxt_off < my_glen) {
+          __sync_io();
+        }
+      }
+    }
+
+    if (kQPerReq == 1 && lane != 0 && my_glen > 0) {
+      // Send ONLY my_glen FP32 scores (~4 KB!) to lane 0 via SRAM!
+      float* sram_sc = reinterpret_cast<float*>(sram_k_pair[pair_id]);
+      __memcpy(sram_sc + (quad ? my_g0 - g_step : 0),
+               s_buf_sc_all + my_g0,
+               static_cast<size_t>(my_glen) * sizeof(float),
+               NRAM2SRAM);
+    }
+    __sync_cluster();
+
+    // 3. Combine halves + exact Top-512 + async ids_out write!
+    if (kQPerReq == 1) {
+      if (lane == 0) {
+        if (oth_glen > 0) {
+          float* sram_sc = reinterpret_cast<float*>(sram_k_pair[pair_id]);
+          __memcpy(s_buf_sc_all + oth_g0,
+                   sram_sc,
+                   static_cast<size_t>(oth_glen) * sizeof(float),
+                   SRAM2NRAM);
+        }
+        if (quad && merge_splits > 1) {
+          select_in_merge_order(my_vis[0], merge_splits);
+        } else if (my_vis[0] <= kMaxGroups + 4) {
+          __memcpy(s_buf_id_all,
+                   s_iota2048_i32,
+                   static_cast<size_t>(my_vis[0]) * sizeof(int32_t),
+                   NRAM2NRAM);
+          drop_few_mins_to_512(s_buf_sc_all, s_buf_id_all, my_vis[0]);
+        } else {
+          compact_top512_hist<false>(nullptr,
+                                     s_buf_id_all,
+                                     s_buf_sc_all,
+                                     s_iota2048_i32,
+                                     my_vis[0],
+                                     0.0f);
+        }
+        __sync_compute();
+        __memcpy_async(ids_out + static_cast<int64_t>(t0) * kMaxGroups,
+                       s_buf_id_all,
+                       kMaxGroups * sizeof(int32_t),
+                       NRAM2GDRAM);
+        pending_ids_io = true;
+      }
+    } else {
+      // q_per_req == 4: score the OTHER lane's half from SRAM (ZERO HBM
+      // traffic!)
+      if (my_active > 0 && oth_glen > 0) {
+        int32_t cur_k = 0;
+        int32_t c0 = (oth_glen > 512) ? 512 : oth_glen;
+        __memcpy(kbuf_pair(0),
+                 reinterpret_cast<bfloat16_t*>(sram_k_pair[pair_id]) +
+                     static_cast<int64_t>(oth_g0) * 128,
+                 static_cast<size_t>(c0) * 128 * sizeof(bfloat16_t),
+                 SRAM2NRAM);
+        for (int32_t off = 0; off < oth_glen; off += 512) {
+          int32_t cur_len = oth_glen - off;
+          if (cur_len > 512) cur_len = 512;
+          int32_t nxt_k = cur_k ^ 1;
+          int32_t nxt_off = off + 512;
+          if (nxt_off < oth_glen) {
+            int32_t nclen = oth_glen - nxt_off;
+            if (nclen > 512) nclen = 512;
+            __memcpy_async(
+                kbuf_pair(nxt_k),
+                reinterpret_cast<bfloat16_t*>(sram_k_pair[pair_id]) +
+                    static_cast<int64_t>(oth_g0 + nxt_off) * 128,
+                static_cast<size_t>(nclen) * 128 * sizeof(bfloat16_t),
+                SRAM2NRAM);
+          }
+          score_tile_pair(kbuf_pair(cur_k), cur_len, oth_g0 + off);
+          __sync_compute();
+          cur_k = nxt_k;
+          if (nxt_off < oth_glen) {
+            __sync_move();
+          }
+        }
+      }
+
+      // Pre-batch argmax for my 2 tokens -> compact_top512_hist<false> -> async
+      // ids_out!
+      float* q_hi_buf = s_work_b + 16000;
+      bool any_hi = false;
+      for (int32_t q = 0; q < 2; ++q) {
+        if (my_vis[q] > kMaxGroups + 4) {
+          __bang_argmax(q_hi_buf + q * 4,
+                        s_buf_sc_all + q * kSelHistCap,
+                        static_cast<uint32_t>(my_vis[q]));
+          any_hi = true;
+        }
+      }
+      if (any_hi) {
+        __sync_compute();
+      }
+      for (int32_t q = 0; q < 2; ++q) {
+        if (my_vis[q] <= kMaxGroups) {
+          write_tail_and_fast_ids(
+              my_t0 + q, my_end_tok[q], my_vis[q], ids_out, tail_out);
+          continue;
+        }
+        int32_t q_off = q * kSelHistCap;
+        if (my_vis[q] <= kMaxGroups + 4) {
+          __memcpy(s_buf_id_all + q_off,
+                   s_iota2048_i32,
+                   static_cast<size_t>(my_vis[q]) * sizeof(int32_t),
+                   NRAM2NRAM);
+          drop_few_mins_to_512(
+              s_buf_sc_all + q_off, s_buf_id_all + q_off, my_vis[q]);
+        } else {
+          compact_top512_hist<false>(nullptr,
+                                     s_buf_id_all + q_off,
+                                     s_buf_sc_all + q_off,
+                                     s_iota2048_i32,
+                                     my_vis[q],
+                                     0.0f,
+                                     q_hi_buf[q * 4]);
+        }
+        __sync_compute();
+        __memcpy_async(ids_out + static_cast<int64_t>(my_t0 + q) * kMaxGroups,
+                       s_buf_id_all + q_off,
+                       kMaxGroups * sizeof(int32_t),
+                       NRAM2GDRAM);
+        pending_ids_io = true;
+      }
+    }
+
+    if (b + taskDimY < num_cblks) {
+      __sync_cluster();
+    }
+  }
+  if (pending_ids_io) {
+    __sync_io();
+  }
+}
+
+size_t select_workspace_bytes(int32_t n) {
+  if (n <= 0 || n > 256) return 0;
+  // Main split slots (512) + Stage 1 tree slots (64)
+  constexpr size_t kTotSlots = static_cast<size_t>(kSelMaxSplitSlots) + 64u;
+  size_t sc_bytes = kTotSlots * kMaxGroups * sizeof(float);
+  size_t id_bytes = kTotSlots * kMaxGroups * sizeof(int32_t);
+  size_t cnt_bytes = kTotSlots * sizeof(int32_t);
+  return sc_bytes + id_bytes + cnt_bytes + 512;
+}
+
+// Dense decode has no scores to rank. Each core emits its own rows.
+__mlu_global__ void qsa_dense_ids_kernel(const int32_t* position,
+                                        int32_t* ids,
+                                        int32_t* tail,
+                                        int32_t n) {
+  if (__is_mpu()) return;
+  __memcpy_async(s_pos_all, position, n * sizeof(int32_t), GDRAM2NRAM);
+  __bang_incseq(s_iota2048_i32, kMaxGroups);
+  __sync();
+  for (int32_t t = taskId; t < n; t += taskDim) {
+    uint32_t end = static_cast<uint32_t>(s_pos_all[t]) + 1u;
+    write_tail_and_fast_ids(t, end, end >> 2, ids, tail);
+  }
+}
+
+int launch_indexer_select(cnrtQueue_t queue,
+                          const void* iq,
+                          const void* comp,
+                          const int64_t* ctable,
+                          const int64_t* request,
+                          const int32_t* position,
+                          int32_t* ids_out,
+                          int32_t* tail_out,
+                          void* workspace,
+                          int32_t n,
+                          int32_t max_pages,
+                          int32_t comp_pg,
+                          int32_t max_visible,
+                          int32_t num_runs) {
+  if (n <= 0) return 0;
+
+  if (num_runs == n && n >= 16 && n <= 256 &&
+      max_visible > 0 && max_visible <= kMaxGroups) {
+    cnrtDim3_t dim = {4, n >= 32 ? 8u : (static_cast<uint32_t>(n) + 3u) / 4u, 1};
+    qsa_dense_ids_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        position, ids_out, tail_out, n);
+    return 0;
+  }
+
+  const bool cluster_common_ok =
+      (max_visible > kMaxGroups && max_visible <= kSelHistCap) &&
+      (comp_pg >= 4) && ((512 % comp_pg) == 0) &&
+      (static_cast<uint64_t>(comp_pg) * 128u * sizeof(bfloat16_t) <= 65536u);
+
+  const bool use_cluster_decode = cluster_common_ok && (n <= 32) &&
+                                  ((n & 3) == 0) &&
+                                  (num_runs > 0 && num_runs * 4 == n);
+
+  const bool use_cluster_pair_q4 = cluster_common_ok && (n > 32 && n <= 64) &&
+                                   ((n & 3) == 0) &&
+                                   (num_runs > 0 && num_runs * 4 == n);
+
+  const bool use_cluster_pair_q1 =
+      (cluster_common_ok ||
+       (max_visible > kSelHistCap && max_visible <= kPairLimit &&
+        comp_pg == 4 && n <= 4)) &&
+      (n <= 16) && (num_runs == n);
+
+  if (use_cluster_decode) {
+    uint32_t clusters = static_cast<uint32_t>(n >> 2);
+    if (clusters > 8u) clusters = 8u;
+    if (clusters < 1u) clusters = 1u;
+    cnrtDim3_t dim = {4, clusters, 1};
+    qsa_select_cluster_decode_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        reinterpret_cast<const bfloat16_t*>(iq),
+        reinterpret_cast<const bfloat16_t*>(comp),
+        ctable,
+        request,
+        position,
+        ids_out,
+        tail_out,
+        n,
+        max_pages,
+        comp_pg);
+  } else if (use_cluster_pair_q4) {
+    uint32_t num_reqs = static_cast<uint32_t>(n >> 2);
+    uint32_t clusters = (num_reqs + 1u) >> 1;
+    if (clusters > 8u) clusters = 8u;
+    if (clusters < 1u) clusters = 1u;
+    cnrtDim3_t dim = {4, clusters, 1};
+    qsa_select_cluster_pair_kernel<4><<<dim, cnrtFuncTypeUnion1, queue>>>(
+        reinterpret_cast<const bfloat16_t*>(iq),
+        reinterpret_cast<const bfloat16_t*>(comp),
+        ctable,
+        request,
+        position,
+        ids_out,
+        tail_out,
+        n,
+        max_pages,
+        comp_pg);
+  } else if (use_cluster_pair_q1 && n <= 8 && comp_pg == 4) {
+    uint32_t clusters = static_cast<uint32_t>(n);
+    if (clusters > 8u) clusters = 8u;
+    if (clusters < 1u) clusters = 1u;
+    cnrtDim3_t dim = {4, clusters, 1};
+    qsa_select_cluster_pair_kernel<1, true><<<dim, cnrtFuncTypeUnion1, queue>>>(
+        reinterpret_cast<const bfloat16_t*>(iq),
+        reinterpret_cast<const bfloat16_t*>(comp),
+        ctable,
+        request,
+        position,
+        ids_out,
+        tail_out,
+        n,
+        max_pages,
+        comp_pg,
+        max_visible > kSelHistCap
+            ? compute_splits_policy_host(n, n, max_visible)
+            : 0);
+  } else if (use_cluster_pair_q1) {
+    uint32_t clusters = (static_cast<uint32_t>(n) + 1u) >> 1;
+    if (clusters > 8u) clusters = 8u;
+    if (clusters < 1u) clusters = 1u;
+    cnrtDim3_t dim = {4, clusters, 1};
+    qsa_select_cluster_pair_kernel<1><<<dim, cnrtFuncTypeUnion1, queue>>>(
+        reinterpret_cast<const bfloat16_t*>(iq),
+        reinterpret_cast<const bfloat16_t*>(comp),
+        ctable,
+        request,
+        position,
+        ids_out,
+        tail_out,
+        n,
+        max_pages,
+        comp_pg);
+  } else if (max_pages <= 4096 && max_visible > 512 && num_runs <= n / 12 &&
+             (n >= 512 ||
+              (num_runs > 0 && n >= 96 && (n > 256 || max_visible >= 1024)))) {
+    int32_t num_cblks = (n + 63) / 64;
+    uint32_t clusters = static_cast<uint32_t>(num_cblks);
+    if (clusters > 8u) clusters = 8u;
+    if (clusters < 1u) clusters = 1u;
+    cnrtDim3_t dim = {4, clusters, 1};
+    qsa_select_mpu_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        reinterpret_cast<const bfloat16_t*>(iq),
+        reinterpret_cast<const bfloat16_t*>(comp),
+        ctable,
+        request,
+        position,
+        ids_out,
+        tail_out,
+        n,
+        max_pages,
+        comp_pg);
+  } else if (n <= 256 && (max_visible >= 1024 ||
+                          (n > 16 && num_runs == n && max_visible > 512))) {
+    char* ws = reinterpret_cast<char*>(workspace);
+    float* ws_sc = reinterpret_cast<float*>(ws);
+    int32_t* ws_id =
+        reinterpret_cast<int32_t*>(ws + static_cast<size_t>(kSelMaxSplitSlots) *
+                                            kMaxGroups * sizeof(float));
+    int32_t* ws_cnt = reinterpret_cast<int32_t*>(
+        ws + static_cast<size_t>(kSelMaxSplitSlots) * kMaxGroups *
+                 (sizeof(float) + sizeof(int32_t)));
+
+    // Split Q runs across idle IPUs before falling back to split-K + merge when
+    // max_visible <= 4096!
+    //   n in [16, 32]: run_bq_cap = 1 -> 16..32 unit runs (zero s_req_all scan,
+    //   zero merge kernel!) n in (32, 64] with num_runs <= 16: run_bq_cap = 2
+    //   -> >=17..32 runs (fills all 32 IPUs, zero merge!)
+    int32_t run_bq_cap = kSelMaxBq;
+    int32_t eff_runs = num_runs;
+    if (max_visible <= 2 * kSelMergeCap) {
+      if (n >= 16 && n <= 32 && (num_runs == 0 || num_runs < 16)) {
+        run_bq_cap = 1;
+        eff_runs = n;
+      } else if (n > 32 && n <= 64 && num_runs > 0 && num_runs <= 16) {
+        run_bq_cap = 2;
+        eff_runs = (n + 1) / 2;
+      }
+    }
+    const int32_t fixed_splits =
+        (eff_runs > 0) ? compute_splits_policy_host(n, eff_runs, max_visible)
+                       : 0;
+
+    cnrtDim3_t dim = {4, 8, 1};
+    qsa_select_splitk_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        reinterpret_cast<const bfloat16_t*>(iq),
+        reinterpret_cast<const bfloat16_t*>(comp),
+        ctable,
+        request,
+        position,
+        ids_out,
+        tail_out,
+        ws_sc,
+        ws_id,
+        ws_cnt,
+        n,
+        max_pages,
+        comp_pg,
+        max_visible,
+        fixed_splits,
+        eff_runs,
+        run_bq_cap);
+
+    const bool need_merge = (fixed_splits == 0) || (fixed_splits > 1);
+    if (need_merge) {
+      uint32_t m_clusters = (static_cast<uint32_t>(n) + 3u) / 4u;
+      if (m_clusters > 8u) m_clusters = 8u;
+      if (m_clusters < 1u) m_clusters = 1u;
+      cnrtDim3_t mdim = {4, m_clusters, 1};
+      qsa_select_merge_kernel<<<mdim, cnrtFuncTypeUnion1, queue>>>(
+          request,
+          position,
+          ws_sc,
+          ws_id,
+          ws_cnt,
+          ids_out,
+          n,
+          max_visible,
+          fixed_splits);
+    }
+  } else {
+    uint32_t clusters = 8u;
+    if (n < 128) {
+      int32_t blk_sz = (n >= 64) ? kSelMaxBq : ((n >= 32) ? 1 : kSelMaxBq);
+      int32_t num_blks = (n + blk_sz - 1) / blk_sz;
+      clusters = (static_cast<uint32_t>(num_blks) + 3u) / 4u;
+    }
+    if (clusters > 8u) clusters = 8u;
+    if (clusters < 1u) clusters = 1u;
+    cnrtDim3_t dim = {4, clusters, 1};
+    qsa_select_batched_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        reinterpret_cast<const bfloat16_t*>(iq),
+        reinterpret_cast<const bfloat16_t*>(comp),
+        ctable,
+        request,
+        position,
+        ids_out,
+        tail_out,
+        n,
+        max_pages,
+        comp_pg);
+  }
+  return 0;
+}
+
+}  // namespace qsa

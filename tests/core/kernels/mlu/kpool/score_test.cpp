@@ -20,11 +20,14 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "kernels/mlu/bangc/include/kpool_bangc.h"
+#include "kernels/mlu/bangc/include/qwen_qsa_score.h"
 #include "kernels/mlu/kpool.h"
 #include "platform/platform.h"
 
@@ -48,6 +51,628 @@ TEST(KPoolConfigDeathTest, RejectsUnsupportedScoringBeforeLaunch) {
   EXPECT_DEATH(score(query.narrow(2, 0, 64), 16, 4), "D=128");
   EXPECT_DEATH(score(query, 64, 4), "block_size=16");
   EXPECT_DEATH(score(query, 16, 8), "pool_size=4");
+}
+
+torch::Tensor qwen_score_reference(
+    const torch::Tensor& query,
+    const torch::Tensor& cache,
+    const torch::Tensor& table,
+    const torch::Tensor& complete,
+    int64_t groups,
+    int64_t pool_ratio = 4,
+    torch::ScalarType accumulation_dtype = torch::kFloat64) {
+  const int64_t dim = query.size(2);
+  const int64_t heads = query.size(1);
+  const int64_t page_size = cache.size(2);
+  const auto longs = table.options().dtype(torch::kLong);
+  const int64_t batch = table.size(0);
+  auto logical = torch::arange(groups, longs) * pool_ratio + pool_ratio - 1;
+  auto pages = table.to(torch::kLong)
+                   .index_select(1, torch::floor_divide(logical, page_size));
+  auto keys = cache.index({pages.clamp_min(0), 0, logical.remainder(page_size)})
+                  .slice(-1, dim, 2 * dim)
+                  .to(accumulation_dtype);
+  auto dots =
+      torch::matmul(query.to(accumulation_dtype).reshape({batch, -1, dim}),
+                    keys.transpose(1, 2));
+  auto scores =
+      torch::relu(dots).reshape({query.size(0), heads, groups}).sum(1) /
+      std::sqrt(static_cast<double>(dim));
+  return scores.masked_fill(
+      torch::arange(groups, longs).unsqueeze(0) >= complete,
+      -std::numeric_limits<double>::infinity());
+}
+
+void check_qwen_scores(const torch::Tensor& actual,
+                       const torch::Tensor& expected) {
+  auto result = actual.cpu();
+  EXPECT_EQ(actual.scalar_type(), torch::kFloat32);
+  EXPECT_TRUE(result.sizes() == expected.sizes());
+  EXPECT_FALSE(torch::isnan(result).any().item<bool>());
+  EXPECT_TRUE(torch::equal(torch::isneginf(result), torch::isneginf(expected)));
+  auto finite = torch::isfinite(expected);
+  EXPECT_TRUE(torch::allclose(result.masked_select(finite).to(torch::kFloat64),
+                              expected.masked_select(finite),
+                              /*rtol=*/1e-6,
+                              /*atol=*/1e-6));
+}
+
+TEST(KPoolKernelTest, QwenScoresPreserveStridesPagesAndIncompletePools) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261015);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  for (const torch::ScalarType dtype : {torch::kInt32, torch::kInt64}) {
+    for (const int64_t groups : {0, 1, 511, 512, 513, 5000}) {
+      const int64_t columns = std::max<int64_t>(1, (groups + 3) / 4);
+      auto query_storage = torch::randn({8, 4, 256}, bf16) * 0.25;
+      auto query = query_storage.slice(2, 0, 256, 2);
+      auto cache = torch::randn({2 * columns, 1, 16, 256}, bf16) * 0.25;
+      auto table = torch::randperm(2 * columns).reshape({2, columns}).to(dtype);
+      table[0][0] = -1;
+      auto complete =
+          torch::tensor(
+              std::vector<int64_t>{
+                  0, 1, 2, groups, groups + 1, -1, groups / 2, groups},
+              torch::kLong)
+              .reshape({8, 1})
+              .to(dtype);
+      auto query_device = query_storage.to(device).slice(2, 0, 256, 2);
+      auto table_device =
+          torch::zeros({2, columns * 2}, table.options().device(device))
+              .slice(1, 0, columns * 2, 2);
+      table_device.copy_(table);
+      auto cache_device = cache.to(device);
+      auto visible_device =
+          torch::zeros({8, 2}, complete.options().device(device))
+              .slice(1, 0, 1);
+      visible_device.copy_(complete * 4);
+      auto actual = bangc::score_qwen_qsa(query_device,
+                                          cache_device,
+                                          table_device,
+                                          visible_device,
+                                          groups,
+                                          /*pool_ratio=*/4);
+      check_qwen_scores(
+          actual, qwen_score_reference(query, cache, table, complete, groups));
+      // Exercise 1D visibility, including a partial final pool, through
+      // the same noncontiguous query/table and signed metadata contracts.
+      auto visible_storage =
+          torch::zeros({8, 2}, complete.options().device(device));
+      auto visible = visible_storage.select(1, 0);
+      visible.copy_((complete.squeeze(1) * 4 + 3).to(device));
+      auto fused = bangc::score_qwen_qsa(
+          query_device, cache_device, table_device, visible, groups, 4);
+      EXPECT_TRUE(torch::equal(fused, actual));
+      EXPECT_TRUE(torch::equal(query_device.cpu(), query));
+      EXPECT_TRUE(torch::equal(cache_device.cpu(), cache));
+      EXPECT_TRUE(torch::equal(table_device.cpu(), table));
+      EXPECT_TRUE(torch::equal(visible_device.cpu(), complete * 4));
+      EXPECT_TRUE(torch::equal(visible.cpu(), complete.squeeze(1) * 4 + 3));
+    }
+  }
+}
+
+TEST(KPoolKernelTest, QwenScoresHandlePartialQueryTilesAcrossRequests) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261016);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  constexpr int64_t kGroups = 257;
+  for (const int64_t rows : {1, 3, 5, 16}) {
+    auto query = torch::randn({2 * rows, 4, 128}, bf16) * 0.25;
+    auto cache = torch::randn({130, 1, 16, 256}, bf16) * 0.25;
+    auto table = torch::randperm(130).reshape({2, 65}).to(torch::kInt32);
+    auto complete =
+        (torch::arange(2 * rows, torch::kLong) * 71).reshape({2 * rows, 1});
+    check_qwen_scores(
+        bangc::score_qwen_qsa(query.to(device),
+                              cache.to(device),
+                              table.to(device),
+                              (complete * 4).to(device),
+                              kGroups,
+                              /*pool_ratio=*/4),
+        qwen_score_reference(query, cache, table, complete, kGroups));
+  }
+}
+
+TEST(KPoolKernelTest, QwenScoresPreserveTorchScalingAndTopkTieOrder) {
+  torch::NoGradGuard no_grad;
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  auto cache = torch::zeros({1, 1, 16, 256}, bf16);
+  // These BF16 components sum exactly to adjacent FP32 values. TorchMLU's
+  // scalar division rounds both scores to a tie; direct division does not.
+  cache[0][0][3]
+      .slice(0, 128, 132)
+      .copy_(torch::tensor(
+          {7.271766662597656e-06, 0.0015106201171875, 0.224609375, 1.25},
+          bf16));
+  cache[0][0][7]
+      .slice(0, 128, 132)
+      .copy_(torch::tensor(
+          {7.3909759521484375e-06, 0.0015106201171875, 0.224609375, 1.25},
+          bf16));
+  auto cache_device = cache.to(device);
+  auto keys = cache_device.index({0, 0}).index_select(
+      0,
+      torch::tensor({3, 7},
+                    torch::TensorOptions().dtype(torch::kLong).device(device)));
+  keys = keys.slice(1, 128).to(torch::kFloat32);
+  auto table = torch::zeros(
+      {1, 1}, torch::TensorOptions().dtype(torch::kInt32).device(device));
+  for (const int64_t rows : {1, 4}) {
+    auto query = torch::zeros({rows, 4, 128}, bf16.device(device));
+    query.select(1, 0).slice(1, 0, 4).fill_(1);
+    auto complete =
+        torch::full({rows, 1}, 2, table.options().dtype(torch::kLong));
+    auto expected =
+        torch::relu(
+            torch::matmul(query.to(torch::kFloat32).reshape({rows * 4, 128}),
+                          keys.transpose(0, 1)))
+            .reshape({rows, 4, 2})
+            .sum(1) /
+        std::sqrt(128.0);
+    ASSERT_TRUE(torch::equal(expected.select(1, 0), expected.select(1, 1)));
+    auto actual = bangc::score_qwen_qsa(query,
+                                        cache_device,
+                                        table,
+                                        complete * 4,
+                                        /*groups=*/2,
+                                        /*pool_ratio=*/4);
+    EXPECT_TRUE(torch::equal(actual, expected)) << "rows=" << rows;
+    for (const int64_t count : {1, 2}) {
+      EXPECT_TRUE(
+          torch::equal(select_kpool(actual, count),
+                       std::get<1>(torch::topk(expected, count, /*dim=*/-1))))
+          << "rows=" << rows << " count=" << count;
+    }
+  }
+}
+
+TEST(KPoolKernelTest, QwenScoresUseSummaryChannelsAndIgnoreFutureNaNs) {
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  auto query = torch::zeros({4, 4, 128}, bf16);
+  query.select(1, 0).select(1, 0).fill_(1);
+  auto cache = torch::zeros({129, 1, 16, 256}, bf16);
+  cache[0][0][3][0] = 100;
+  cache[0][0][3][128] = 8;
+  cache[128][0][3].slice(0, 128).fill_(std::numeric_limits<float>::quiet_NaN());
+  auto table = torch::arange(129, torch::kLong).reshape({1, 129});
+  table[0][0] = -1;
+  auto complete = torch::tensor({1, 512, 0, 4}, torch::kLong).reshape({4, 1});
+  auto expected = torch::full(
+      {4, 513}, -std::numeric_limits<double>::infinity(), torch::kFloat64);
+  for (int64_t row = 0; row < 4; ++row) {
+    const int64_t count = complete[row][0].item<int64_t>();
+    if (count == 0) {
+      continue;
+    }
+    expected[row].narrow(0, 0, count).zero_();
+    expected[row][0] = std::sqrt(0.5);
+  }
+  check_qwen_scores(bangc::score_qwen_qsa(query.to(device),
+                                          cache.to(device),
+                                          table.to(device),
+                                          (complete * 4).to(device),
+                                          /*groups=*/513,
+                                          /*pool_ratio=*/4),
+                    expected);
+}
+
+TEST(KPoolKernelTest, QwenScoreGraphReadsLiveQueryCachePagesAndVisibility) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(8237);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  const auto longs = bf16.dtype(torch::kInt64);
+  auto query = torch::randn({8, 4, 128}, bf16) * 0.25;
+  auto cache = torch::randn({258, 1, 16, 256}, bf16) * 0.25;
+  auto table = torch::arange(258, longs).reshape({2, 129});
+  auto complete = torch::full({8, 1}, 513, longs);
+  auto visible_matrix = complete * 4;
+  torch::Tensor actual = bangc::score_qwen_qsa(
+      query, cache, table, visible_matrix, /*groups=*/513, /*pool_ratio=*/4);
+  auto visible = complete.squeeze(1) * 4 + 3;
+  auto fused = bangc::score_qwen_qsa(
+      query, cache, table, visible, /*groups=*/513, /*pool_ratio=*/4);
+  torch_mlu::synchronize();
+  torch_mlu::MLUGraph graph;
+  {
+    torch_mlu::mlu::MLUStreamGuard guard(
+        torch_mlu::getStreamFromPool(/*isHighPriority=*/false,
+                                     /*device_index=*/0));
+    graph.capture_begin();
+    actual = bangc::score_qwen_qsa(
+        query, cache, table, visible_matrix, /*groups=*/513, /*pool_ratio=*/4);
+    fused = bangc::score_qwen_qsa(
+        query, cache, table, visible, /*groups=*/513, /*pool_ratio=*/4);
+    graph.capture_end();
+  }
+  query.mul_(0.5);
+  cache.mul_(-1.0);
+  table.copy_(table.flip({1}));
+  complete.copy_(
+      torch::tensor({0, 1, 511, 512, 513, -1, 10, 128}, longs).reshape({8, 1}));
+  visible_matrix.copy_(complete * 4);
+  visible.copy_(complete.squeeze(1) * 4 + 3);
+  graph.replay();
+  torch_mlu::synchronize();
+  EXPECT_TRUE(torch::equal(fused, actual));
+  check_qwen_scores(
+      actual,
+      qwen_score_reference(
+          query.cpu(), cache.cpu(), table.cpu(), complete.cpu(), 513));
+}
+
+TEST(KPoolKernelTest, QwenScoresFollowModelParametersAndCacheStrides) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261018);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  struct Case {
+    int64_t heads;
+    int64_t dim;
+    int64_t page_size;
+    int64_t ratio;
+    int64_t rows;
+    bool strided;
+  };
+  const std::vector<Case> cases = {{4, 128, 32, 8, 5, false},
+                                   {1, 32, 8, 2, 1, true},
+                                   {3, 64, 24, 3, 3, false},
+                                   {8, 96, 32, 8, 5, true},
+                                   {5, 80, 24, 6, 4, false},
+                                   {2, 192, 20, 5, 1, true},
+                                   {16, 160, 16, 4, 4, false},
+                                   {4, 256, 32, 2, 5, true}};
+  for (const Case& item : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "heads=" << item.heads << " dim=" << item.dim
+                 << " page=" << item.page_size << " ratio=" << item.ratio
+                 << " rows=" << item.rows);
+    constexpr int64_t kBatch = 2;
+    constexpr int64_t kPagesPerRequest = 3;
+    const int64_t groups = kPagesPerRequest * item.page_size / item.ratio - 1;
+    auto query =
+        torch::randn({kBatch * item.rows, item.heads, item.dim}, bf16) * 0.25;
+    auto cache =
+        torch::randn(
+            {kBatch * kPagesPerRequest, 1, item.page_size, 2 * item.dim},
+            bf16) *
+        0.25;
+    auto table = torch::randperm(kBatch * kPagesPerRequest)
+                     .reshape({kBatch, kPagesPerRequest})
+                     .to(item.strided ? torch::kInt32 : torch::kInt64);
+    table[0][0] = -1;
+    auto complete = (torch::arange(kBatch * item.rows, torch::kLong) * 7)
+                        .remainder(groups + 2)
+                        .reshape({kBatch * item.rows, 1});
+    auto query_device = query.to(device);
+    auto cache_device = cache.to(device);
+    auto table_device = table.to(device);
+    auto visible = complete * item.ratio + item.ratio - 1;
+    auto visible_device = visible.to(device);
+    if (item.strided) {
+      query_device =
+          torch::zeros({kBatch * item.rows, item.heads, 2 * item.dim},
+                       bf16.device(device))
+              .slice(2, 0, 2 * item.dim, 2);
+      cache_device =
+          torch::zeros(
+              {kBatch * kPagesPerRequest, 1, item.page_size, 4 * item.dim},
+              bf16.device(device))
+              .slice(3, 0, 4 * item.dim, 2);
+      table_device = torch::zeros({kBatch, 2 * kPagesPerRequest},
+                                  table.options().device(device))
+                         .slice(1, 0, 2 * kPagesPerRequest, 2);
+      visible_device = torch::zeros({kBatch * item.rows, 2},
+                                    complete.options().device(device))
+                           .slice(1, 0, 1);
+      query_device.copy_(query);
+      cache_device.copy_(cache);
+      table_device.copy_(table);
+      visible_device.copy_(visible);
+    }
+    auto actual = bangc::score_qwen_qsa(query_device,
+                                        cache_device,
+                                        table_device,
+                                        visible_device,
+                                        groups,
+                                        item.ratio);
+    check_qwen_scores(actual,
+                      qwen_score_reference(
+                          query, cache, table, complete, groups, item.ratio));
+    auto expected = qwen_score_reference(query_device,
+                                         cache_device,
+                                         table_device,
+                                         complete.to(device),
+                                         groups,
+                                         item.ratio,
+                                         torch::kFloat32);
+    const bool native_bf16 = item.heads == 4 && item.dim <= 128 &&
+                             !item.strided &&
+                             (item.page_size & (item.page_size - 1)) == 0;
+    // The generic FP32 path retains its bitwise contract. Native BF16 scores
+    // retain the independent CPU FP64 tolerance above.
+    if (item.heads == 4 && !native_bf16) {
+      EXPECT_TRUE(torch::equal(actual, expected));
+    }
+    RecordProperty("heads_" + std::to_string(item.heads) + "_dim_" +
+                       std::to_string(item.dim) + "_score_mismatches",
+                   (actual != expected).sum().item<int64_t>());
+    auto actual_ids = select_kpool(actual, groups);
+    auto expected_ids = select_kpool(expected, groups);
+    if (native_bf16) {
+      EXPECT_TRUE(torch::equal(std::get<0>(actual_ids.sort(1)),
+                               std::get<0>(expected_ids.sort(1))));
+    } else {
+      EXPECT_TRUE(torch::equal(actual_ids, expected_ids));
+    }
+    EXPECT_TRUE(torch::equal(query_device.cpu(), query));
+    EXPECT_TRUE(torch::equal(cache_device.cpu(), cache));
+    EXPECT_TRUE(torch::equal(table_device.cpu(), table));
+    EXPECT_TRUE(torch::equal(visible_device.cpu(), visible));
+  }
+}
+
+TEST(KPoolKernelTest, QwenScoresPreserveWideCausalTilesAndTails) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261029);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  constexpr int64_t kGroups = 513;
+  constexpr int64_t kPages = 129;
+  for (const int64_t rows : {64, 65, 127, 128, 129, 257}) {
+    for (const torch::ScalarType dtype : {torch::kInt32, torch::kInt64}) {
+      auto query = torch::randn({2 * rows, 8, 128}, bf16) * 0.25;
+      auto cache = torch::randn({2 * kPages, 1, 16, 256}, bf16) * 0.25;
+      auto table = torch::randperm(2 * kPages).reshape({2, kPages}).to(dtype);
+      auto visible =
+          torch::arange(1, rows + 1, torch::kLong).repeat({2}).to(dtype);
+      auto query_device = query.to(device).slice(1, 0, 8, 2);
+      auto cache_device = cache.to(device);
+      auto table_device = table.to(device);
+      auto visible_device = visible.to(device);
+      auto actual = bangc::score_qwen_qsa(query_device,
+                                          cache_device,
+                                          table_device,
+                                          visible_device,
+                                          kGroups,
+                                          /*pool_ratio=*/4);
+      auto complete = torch::floor_divide(visible, 4).reshape({2 * rows, 1});
+      check_qwen_scores(
+          actual,
+          qwen_score_reference(
+              query.slice(1, 0, 8, 2), cache, table, complete, kGroups));
+      auto expected = qwen_score_reference(query_device,
+                                           cache_device,
+                                           table_device,
+                                           complete.to(device),
+                                           kGroups,
+                                           /*pool_ratio=*/4,
+                                           torch::kFloat32);
+      auto actual_ids = select_kpool(actual, 512);
+      auto expected_ids = select_kpool(expected, 512);
+      // BF16 contraction may reorder nearly equal scores. The selected
+      // visible pool membership and the CPU FP64 score tolerance stay fixed.
+      EXPECT_TRUE(torch::equal(std::get<0>(actual_ids.sort(1)),
+                               std::get<0>(expected_ids.sort(1))));
+    }
+  }
+}
+
+TEST(KPoolKernelTest,
+     QwenWideScoresPreserveParameterizedVisibilityAndTopkPools) {
+  torch::NoGradGuard no_grad;
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  constexpr int64_t kGroups = 65;
+  constexpr int64_t kPage = 32;
+  constexpr int64_t kRatio = 8;
+  constexpr int64_t kPages = 17;
+  for (const int64_t dim : {32, 64, 80, 96, 128}) {
+    for (const int64_t rows : {64, 128, 129}) {
+      SCOPED_TRACE(::testing::Message() << "dim=" << dim << " rows=" << rows);
+      torch::manual_seed(20261030 + dim + rows);
+      auto query = torch::randn({rows, 4, dim}, bf16) * 0.25;
+      auto cache = torch::randn({2 * kPages, 1, kPage, 2 * dim}, bf16) * 0.25;
+      auto cache_view = cache.slice(0, 0, 2 * kPages, 2);
+      auto table = torch::randperm(kPages).reshape({1, kPages});
+      auto visible = torch::arange(rows, torch::kLong) * 7;
+      auto complete = torch::floor_divide(visible, kRatio).reshape({rows, 1});
+      auto expected = qwen_score_reference(
+          query, cache_view, table, complete, kGroups, kRatio);
+      auto cache_device = cache.to(device).slice(0, 0, 2 * kPages, 2);
+      auto actual = bangc::score_qwen_qsa(query.to(device),
+                                          cache_device,
+                                          table.to(device),
+                                          visible.to(device),
+                                          kGroups,
+                                          kRatio);
+      check_qwen_scores(actual, expected);
+      // Selecting all visible pools checks membership independently of order.
+      auto actual_ids = select_kpool(actual, kGroups).cpu();
+      auto expected_ids = select_kpool(expected, kGroups);
+      EXPECT_TRUE(torch::equal(std::get<0>(actual_ids.sort(1)),
+                               std::get<0>(expected_ids.sort(1))));
+    }
+  }
+}
+
+TEST(KPoolKernelTest, QwenScoreGraphPreservesLiveNanContractionSemantics) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261030);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  const auto ints = bf16.dtype(torch::kInt32);
+  auto query = torch::randn({257, 4, 128}, bf16) * 0.25;
+  auto cache = torch::randn({129, 1, 16, 256}, bf16) * 0.25;
+  auto table = torch::arange(129, ints).reshape({1, 129});
+  auto visible = torch::full({257}, 2052, ints);
+  torch::Tensor actual;
+  torch_mlu::synchronize();
+  torch_mlu::MLUGraph graph;
+  {
+    torch_mlu::mlu::MLUStreamGuard guard(torch_mlu::getStreamFromPool(
+        /*isHighPriority=*/false, /*device_index=*/0));
+    graph.capture_begin();
+    actual = bangc::score_qwen_qsa(query,
+                                   cache,
+                                   table,
+                                   visible,
+                                   /*groups=*/513,
+                                   /*pool_ratio=*/4);
+    graph.capture_end();
+  }
+  // Replay must reconsider the arithmetic path using the updated device data.
+  query[17][0][0] = std::numeric_limits<float>::quiet_NaN();
+  cache[0][0][3][128] = std::numeric_limits<float>::quiet_NaN();
+  visible[0] = 0;
+  graph.replay();
+  torch_mlu::synchronize();
+  for (const int64_t row : {0, 17, 64, 128, 256}) {
+    // A single-query resource class independently retains native FP32.
+    auto expected = bangc::score_qwen_qsa(query.narrow(0, row, 1),
+                                          cache,
+                                          table,
+                                          visible.narrow(0, row, 1),
+                                          /*groups=*/513,
+                                          /*pool_ratio=*/4);
+    auto observed = actual.narrow(0, row, 1);
+    EXPECT_TRUE(torch::equal(torch::isnan(observed), torch::isnan(expected)));
+    EXPECT_TRUE(
+        torch::equal(torch::isneginf(observed), torch::isneginf(expected)));
+    auto finite = torch::isfinite(expected);
+    EXPECT_TRUE(torch::allclose(observed.masked_select(finite),
+                                expected.masked_select(finite),
+                                /*rtol=*/1e-6,
+                                /*atol=*/1e-6));
+    auto actual_ids = select_kpool(observed, 512);
+    auto expected_ids = select_kpool(expected, 512);
+    EXPECT_TRUE(torch::equal(std::get<0>(actual_ids.sort(1)),
+                             std::get<0>(expected_ids.sort(1))));
+  }
+}
+
+TEST(KPoolKernelTest, QwenScoresPreserveWideQueryHeadStrides) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261022);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto options = torch::TensorOptions().dtype(torch::kBFloat16);
+  constexpr int64_t kHeadStride = (int64_t{1} << 31) + 128;
+  auto logical_query = torch::randn({1, 2, 32}, options) * 0.25;
+  auto query = torch::empty_strided(
+      {1, 2, 32}, {64, kHeadStride, 1}, options.device(device));
+  for (int64_t head = 0; head < 2; ++head) {
+    query[0][head].copy_(logical_query[0][head]);
+  }
+  auto cache = torch::randn({2, 1, 16, 64}, options) * 0.25;
+  auto table = torch::tensor({{1, 0}}, torch::kInt32);
+  auto complete = torch::tensor({{7}}, torch::kInt64);
+  const auto actual = bangc::score_qwen_qsa(query,
+                                            cache.to(device),
+                                            table.to(device),
+                                            (complete * 4).to(device),
+                                            7,
+                                            4);
+  check_qwen_scores(
+      actual, qwen_score_reference(logical_query, cache, table, complete, 7));
+  for (int64_t head = 0; head < 2; ++head) {
+    EXPECT_TRUE(torch::equal(query[0][head].cpu(), logical_query[0][head]));
+  }
+}
+
+// Compare storage precision independently of the CPU contraction reference:
+// narrowing is permitted only after FP32 ReLU, head reduction, scaling and
+// mask.
+TEST(KPoolKernelTest, QwenBf16ScoresNarrowOnlyFinalValues) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261029);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  struct Case {
+    int64_t rows;
+    int64_t heads;
+    int64_t dim;
+    int64_t page;
+    int64_t ratio;
+    bool strided;
+  };
+  const std::vector<Case> cases = {{1, 4, 128, 16, 4, false},
+                                   {4, 4, 128, 16, 4, false},
+                                   {65, 4, 128, 16, 4, false},
+                                   {129, 4, 128, 16, 4, false},
+                                   {2048, 4, 128, 16, 4, false},
+                                   {5, 3, 64, 24, 3, false},
+                                   {3, 8, 192, 20, 5, true}};
+  for (const Case& item : cases) {
+    for (const int64_t groups : {0, 1, 257}) {
+      SCOPED_TRACE(::testing::Message() << "rows=" << item.rows << " heads="
+                                        << item.heads << " groups=" << groups);
+      const int64_t width = item.strided ? 2 : 1;
+      const int64_t pages = std::max<int64_t>(
+          1, (groups * item.ratio + item.page - 1) / item.page);
+      auto query = torch::randn({item.rows, item.heads, width * item.dim}, bf16)
+                       .slice(2, 0, width * item.dim, width);
+      auto cache =
+          torch::randn({pages, 1, item.page, 2 * width * item.dim}, bf16)
+              .slice(3, 0, 2 * width * item.dim, width);
+      auto table = torch::arange(pages, bf16.dtype(torch::kInt32)).unsqueeze(0);
+      table[0][0] = -1;
+      auto visible =
+          (torch::arange(item.rows, bf16.dtype(torch::kInt64)) * 71 - 1)
+              .remainder((groups + 1) * item.ratio + 1);
+      visible[0] = -item.ratio;
+      auto expected = bangc::score_qwen_qsa(
+                          query, cache, table, visible, groups, item.ratio)
+                          .to(torch::kBFloat16);
+      auto actual = bangc::score_qwen_qsa(
+          query, cache, table, visible, groups, item.ratio, torch::kBFloat16);
+      EXPECT_EQ(actual.scalar_type(), torch::kBFloat16);
+      EXPECT_TRUE(torch::equal(actual, expected));
+      EXPECT_TRUE(
+          torch::equal(select_kpool(actual, 16), select_kpool(expected, 16)));
+    }
+  }
+}
+
+TEST(KPoolKernelTest, QwenBf16ScoreGraphReadsLiveInputs) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261029);
+  const torch::Device device(Platform::type_torch(), 0);
+  const auto bf16 =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  const auto longs = bf16.dtype(torch::kInt64);
+  auto query = torch::randn({129, 4, 128}, bf16) * 0.25;
+  auto cache = torch::randn({65, 1, 16, 256}, bf16) * 0.25;
+  auto table = torch::arange(65, longs).unsqueeze(0);
+  auto visible = torch::full({129}, 1028, longs);
+  auto actual = bangc::score_qwen_qsa(
+      query, cache, table, visible, 257, 4, torch::kBFloat16);
+  torch_mlu::synchronize();
+  torch_mlu::MLUGraph graph;
+  {
+    torch_mlu::mlu::MLUStreamGuard guard(
+        torch_mlu::getStreamFromPool(false, 0));
+    graph.capture_begin();
+    actual = bangc::score_qwen_qsa(
+        query, cache, table, visible, 257, 4, torch::kBFloat16);
+    graph.capture_end();
+  }
+  query.mul_(-0.5);
+  cache.mul_(0.5);
+  table.copy_(table.flip({1}));
+  visible.copy_(torch::arange(129, longs) * 9 - 1);
+  graph.replay();
+  torch_mlu::synchronize();
+  auto expected = bangc::score_qwen_qsa(query, cache, table, visible, 257, 4)
+                      .to(torch::kBFloat16);
+  EXPECT_TRUE(torch::equal(actual, expected));
 }
 
 TEST(KPoolKernelTest, ScoresRespectHeadsCausalityAndPages) {

@@ -1,0 +1,119 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+
+#include "kernels/mlu/bangc/src/ple/ple_launchers.h"
+
+namespace {
+constexpr uint32_t kWidth = 8192;
+
+// Each task owns the same channel range across requests. Only tap 9 changes.
+template <uint32_t Tile>
+__mlu_global__ void update_tail(const bfloat16_t* values,
+                                const bfloat16_t* normalized,
+                                bfloat16_t* history,
+                                const float* weights,
+                                const bfloat16_t* hidden,
+                                bfloat16_t* output,
+                                uint32_t batch) {
+  constexpr uint32_t kPieces = kWidth / Tile;
+  static_assert(kWidth % Tile == 0 && 32 % kPieces == 0);
+  if (!__is_ipu() || taskId >= batch * kPieces) {
+    return;
+  }
+  __nram__ float weight[4 * Tile];
+  __nram__ bfloat16_t window[4 * Tile], value[Tile], residual[Tile],
+      narrow[Tile];
+  __nram__ float taps[4 * Tile], tmp[Tile];
+  const uint32_t index = taskId;
+  const uint32_t col = index % kPieces * Tile;
+  __memcpy_io1_async(weight,
+                     weights + col,
+                     Tile * sizeof(float),
+                     GDRAM2NRAM,
+                     Tile * sizeof(float),
+                     kWidth * sizeof(float),
+                     3);
+  for (uint32_t row = index / kPieces; row < batch; row += taskDim / kPieces) {
+    const int64_t offset = static_cast<int64_t>(row) * kWidth + col;
+    auto* state = history + static_cast<int64_t>(row) * 10 * kWidth + col;
+    __memcpy_async(
+        window, state, Tile * 2, GDRAM2NRAM, Tile * 2, 3 * kWidth * 2, 2);
+    __memcpy_async(
+        window + 3 * Tile, normalized + offset, Tile * 2, GDRAM2NRAM);
+    __memcpy_io1_async(value, values + offset, Tile * 2, GDRAM2NRAM);
+    __memcpy_io1_async(residual, hidden + offset, Tile * 2, GDRAM2NRAM);
+    __sync();
+    __memcpy_io1_async(
+        state + 9 * kWidth, window + 3 * Tile, Tile * 2, NRAM2GDRAM);
+    __bang_bfloat162float(taps, window, 4 * Tile);
+    __bang_mul(taps, taps, weight, 4 * Tile);
+    __bang_add(taps, taps, taps + Tile, Tile);
+    __bang_add(taps, taps, taps + 2 * Tile, Tile);
+    __bang_add(taps, taps, taps + 3 * Tile, Tile);
+    __bang_float2bfloat16_rn(narrow, taps, Tile);
+    __bang_bfloat162float(taps, narrow, Tile);
+    __bang_mul_scalar(tmp, taps, -1.4426950408889634f, Tile);
+    __bang_pow2(tmp, tmp, Tile);
+    __bang_add_scalar(tmp, tmp, 1.0f, Tile);
+    __bang_recip(tmp, tmp, Tile);
+    __bang_mul(taps, taps, tmp, Tile);
+    __bang_float2bfloat16_rn(narrow, taps, Tile);
+    __bang_add(narrow, narrow, value, Tile);
+    __bang_add(narrow, narrow, residual, Tile);
+    __sync_compute();
+    __memcpy(output + offset, narrow, Tile * 2, NRAM2GDRAM);
+    __sync();
+  }
+}
+}  // namespace
+
+extern "C" void launch_ple_update_q1(void* stream,
+                                     const void* values,
+                                     const void* normalized,
+                                     void* history,
+                                     const float* weights,
+                                     const void* hidden,
+                                     void* output,
+                                     uint32_t batch) {
+  if (batch == 0) {
+    return;
+  }
+#define RUN(T, CLUSTERS)                                                   \
+  do {                                                                     \
+    const cnrtDim3_t grid = {4, (CLUSTERS), 1};                            \
+    update_tail<T>                                                         \
+        <<<grid, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(stream)>>>(  \
+            static_cast<const bfloat16_t*>(values),                        \
+            static_cast<const bfloat16_t*>(normalized),                    \
+            static_cast<bfloat16_t*>(history),                             \
+            weights,                                                       \
+            static_cast<const bfloat16_t*>(hidden),                        \
+            static_cast<bfloat16_t*>(output),                              \
+            batch);                                                        \
+  } while (false)
+  if (batch <= 4) {
+    RUN(1024, batch * 2u < 8u ? batch * 2u : 8u);
+  } else if (batch <= 8) {
+    RUN(2048, batch < 8u ? batch : 8u);
+  } else {
+    RUN(4096, 8u);
+  }
+#undef RUN
+}

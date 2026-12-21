@@ -1,0 +1,238 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+
+#include "kernels/mlu/bangc/src/ple/ple_launchers.h"
+
+namespace {
+// Values are copied into the launch descriptor, never referenced by address
+// after the host call. Dispatch only for non-conflicting Q=1 writes.
+constexpr int32_t kMaxBatch = 128;
+constexpr int32_t kCapacity = 16384;
+struct ReadRows {
+  uint16_t slot[kMaxBatch];
+};
+struct Rows {
+  uint16_t slot[kMaxBatch];
+  uint16_t source[kMaxBatch];
+  int32_t length[kMaxBatch];
+};
+static_assert(sizeof(Rows) == 1024);
+
+// Check all rows before launching. A write to another row's read slot
+// would otherwise race even if the two rows were in different waves.
+class SlotAccesses final {
+ public:
+  bool add(int32_t slot, int32_t source) {
+    const uint64_t read_bit = uint64_t{1} << (source % 64);
+    const uint64_t write_bit = uint64_t{1} << (slot % 64);
+    if (((reads_[slot / 64] | writes_[slot / 64]) & write_bit) != 0 ||
+        (writes_[source / 64] & read_bit) != 0) {
+      return false;
+    }
+    writes_[slot / 64] |= write_bit;
+    reads_[source / 64] |= read_bit;
+    return true;
+  }
+
+ private:
+  uint64_t reads_[kCapacity / 64]{};
+  uint64_t writes_[kCapacity / 64]{};
+};
+
+template <int32_t Width>
+__mlu_global__ void commit_q1(const bfloat16_t* history,
+                              const int64_t* current,
+                              bfloat16_t* conv,
+                              int64_t* tokens,
+                              int64_t* lengths,
+                              Rows rows,
+                              uint32_t batch) {
+  if (!__is_ipu()) {
+    return;
+  }
+  constexpr int64_t kSpan = 9LL * Width;
+  __nram__ bfloat16_t buf[kSpan];
+  __nram__ int64_t tok[2], next[1], total[1];
+  for (uint32_t row = taskId; row < batch; row += taskDim) {
+    const int64_t slot = rows.slot[row];
+    if (slot <= 0) {
+      continue;
+    }
+    __memcpy_async(
+        buf,
+        history + static_cast<int64_t>(row) * 10 * Width + Width,
+        kSpan * 2,
+        GDRAM2NRAM);
+    __memcpy_io1_async(
+        tok, tokens + static_cast<int64_t>(rows.source[row]) * 2, 16,
+        GDRAM2NRAM);
+    __memcpy_io1_async(next, current + row, 8, GDRAM2NRAM);
+    __sync();
+    total[0] = rows.length[row];
+    tok[0] = tok[1];
+    tok[1] = next[0];
+    // Finish the SIMD writes to tok and total before IO1 reads them.
+    __sync();
+    __memcpy_async(conv + slot * kSpan, buf, kSpan * 2, NRAM2GDRAM);
+    __memcpy_io1_async(tokens + slot * 2, tok, 16, NRAM2GDRAM);
+    __memcpy_io1_async(lengths + slot, total, 8, NRAM2GDRAM);
+    __sync();
+  }
+}
+}  // namespace
+
+extern "C" bool launch_ple_commit_q1(void* stream,
+                                     const void* history,
+                                     const int64_t* current,
+                                     void* conv,
+                                     int64_t* tokens,
+                                     int64_t* lengths,
+                                     const int32_t* slots,
+                                     const int32_t* reads,
+                                     const int32_t* totals,
+                                     int32_t batch,
+                                     int32_t width,
+                                     int32_t capacity) {
+  if (batch < 2 || batch > kMaxBatch || (width != 8192 && width != 10240) ||
+      capacity < 1 || capacity > kCapacity) {
+    return false;
+  }
+  Rows rows{};
+  SlotAccesses accesses;
+  for (int32_t i = 0; i < batch; ++i) {
+    if (slots[i] >= capacity) {
+      return false;
+    }
+    if (slots[i] <= 0) {
+      continue;
+    }
+    const int32_t source = totals[i] == 1 ? slots[i] : reads[i];
+    if (source <= 0 || source >= capacity || totals[i] < 1) {
+      return false;
+    }
+    if (!accesses.add(slots[i], source)) {
+      return false;
+    }
+    rows.source[i] = static_cast<uint16_t>(source);
+    rows.slot[i] = static_cast<uint16_t>(slots[i]);
+    rows.length[i] = totals[i];
+  }
+  const uint32_t clusters =
+      static_cast<uint32_t>(batch + 3) / 4u < 8u
+          ? static_cast<uint32_t>(batch + 3) / 4u
+          : 8u;
+  const cnrtDim3_t grid = {4, clusters, 1};
+#define RUN(D)                                                          \
+  commit_q1<D>                                                          \
+      <<<grid, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(stream)>>>( \
+          static_cast<const bfloat16_t*>(history),                      \
+          current,                                                      \
+          static_cast<bfloat16_t*>(conv),                               \
+          tokens,                                                       \
+          lengths,                                                      \
+          rows,                                                         \
+          batch)
+  if (width == 8192) {
+    RUN(8192);
+  } else {
+    RUN(10240);
+  }
+#undef RUN
+  return true;
+}
+
+namespace {
+template <int32_t Width>
+__mlu_global__ void prepare_q1(const bfloat16_t* conv,
+                               const int64_t* tokens,
+                               const int64_t* lengths,
+                               bfloat16_t* history,
+                               int64_t* meta,
+                               ReadRows rows,
+                               uint32_t batch) {
+  if (!__is_ipu()) {
+    return;
+  }
+  constexpr int64_t kSpan = 9LL * Width;
+  __nram__ bfloat16_t buf[kSpan];
+  __nram__ int64_t tok[2], total[1];
+  for (uint32_t row = taskId; row < batch; row += taskDim) {
+    const int64_t slot = rows.slot[row];
+    __memcpy_async(buf, conv + slot * kSpan, kSpan * 2, GDRAM2NRAM);
+    __memcpy_io1_async(tok, tokens + slot * 2, 16, GDRAM2NRAM);
+    __memcpy_io1_async(total, lengths + slot, 8, GDRAM2NRAM);
+    __sync();
+    __memcpy_async(history + static_cast<int64_t>(row) * 10 * Width,
+                   buf,
+                   kSpan * 2,
+                   NRAM2GDRAM);
+    __memcpy_io1_async(meta + static_cast<int64_t>(row) * 2, tok, 16,
+                       NRAM2GDRAM);
+    __memcpy_io1_async(meta + static_cast<int64_t>(batch) * 2 + row, total, 8,
+                       NRAM2GDRAM);
+    __sync();
+  }
+}
+}  // namespace
+
+extern "C" bool launch_ple_prepare_q1(void* stream,
+                                      const void* conv,
+                                      const int64_t* tokens,
+                                      const int64_t* lengths,
+                                      void* history,
+                                      int64_t* meta,
+                                      const int32_t* slots,
+                                      int32_t batch,
+                                      int32_t width,
+                                      int32_t capacity) {
+  if (batch < 2 || batch > kMaxBatch || (width != 8192 && width != 10240) ||
+      capacity < 1 || capacity > kCapacity) {
+    return false;
+  }
+  ReadRows rows{};
+  for (int32_t i = 0; i < batch; ++i) {
+    if (slots[i] <= 0 || slots[i] >= capacity) {
+      return false;
+    }
+    rows.slot[i] = static_cast<uint16_t>(slots[i]);
+  }
+  const uint32_t clusters =
+      static_cast<uint32_t>(batch + 3) / 4u < 8u
+          ? static_cast<uint32_t>(batch + 3) / 4u
+          : 8u;
+  const cnrtDim3_t grid = {4, clusters, 1};
+#define RUN(D)                                                          \
+  prepare_q1<D>                                                         \
+      <<<grid, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(stream)>>>( \
+          static_cast<const bfloat16_t*>(conv),                         \
+          tokens,                                                       \
+          lengths,                                                      \
+          static_cast<bfloat16_t*>(history),                            \
+          meta,                                                         \
+          rows,                                                         \
+          batch)
+  if (width == 8192) {
+    RUN(8192);
+  } else {
+    RUN(10240);
+  }
+#undef RUN
+  return true;
+}

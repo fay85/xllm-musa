@@ -21,6 +21,11 @@ limitations under the License.
 namespace xllm::kernel::mlu::bangc {
 namespace {
 
+constexpr uint32_t kMaxTokens = 128;
+constexpr uint32_t kMaxSamples = 256;
+constexpr uint32_t kCores = 4;
+constexpr uint32_t kTileBytes = 64;
+
 template <typename Token>
 __mlu_global__ void replace_token_kernel(Token* dst,
                                          const int64_t* src,
@@ -28,6 +33,43 @@ __mlu_global__ void replace_token_kernel(Token* dst,
                                          int64_t num_sampled,
                                          int64_t dst_stride,
                                          int64_t src_stride) {
+  if (taskDim > 1) {
+    // Only IPUs own token slices. The Union1 MPU has no destination rows.
+    if (__is_mpu()) {
+      return;
+    }
+    // Consecutive partition boundaries cover the tail without padding.
+    __nram__ int64_t samples[kMaxSamples];
+    __nram__ Token tokens[kTileBytes / sizeof(Token)];
+    const uint32_t n = static_cast<uint32_t>(num_tokens);
+    const uint32_t core = static_cast<uint32_t>(taskId);
+    constexpr uint32_t kRows = kTileBytes / sizeof(Token);
+    const uint32_t begin = kRows * core;
+    if (begin >= n) {
+      return;
+    }
+    const uint32_t rows = n - begin < kRows ? n - begin : kRows;
+    Token* out = dst + begin;
+    __memcpy_async(tokens, out, rows * sizeof(Token), GDRAM2NRAM);
+    __memcpy_async(samples, src, num_sampled * sizeof(int64_t), GDRAM2NRAM);
+    __sync();
+#pragma unroll 4
+    for (uint32_t i = 0; i < rows; ++i) {
+      const Token token = __load_nram(tokens + i);
+      if (token < 0) {
+        const int64_t row = -(static_cast<int64_t>(token) + 1);
+        if (row >= num_sampled) {
+          abort();
+          return;
+        }
+        __store_nram(tokens + i,
+                     static_cast<Token>(__load_nram(samples + row)));
+      }
+    }
+    __sync_compute();
+    __memcpy(out, tokens, rows * sizeof(Token), NRAM2GDRAM);
+    return;
+  }
   for (int64_t i = 0; i < num_tokens; ++i) {
     const Token token = dst[i * dst_stride];
     if (token >= 0) {
@@ -52,23 +94,39 @@ void launch_replace_token(void* dst,
                           int64_t dst_stride,
                           int64_t src_stride,
                           cnrtQueue_t queue) {
-  const cnrtDim3_t dim = {1, 1, 1};
+  // Preserve ordered writes for aliased views and noncontiguous tensors.
+  const uintptr_t base = reinterpret_cast<uintptr_t>(dst);
+  const uintptr_t in = reinterpret_cast<uintptr_t>(src);
+  const uint32_t token_bytes = dst_is_int64 ? sizeof(int64_t) : sizeof(int32_t);
+  const bool parallel =
+      num_tokens >= 4 && num_tokens <= kMaxTokens && dst_stride == 1 &&
+      src_stride == 1 && num_sampled > 0 && num_sampled <= kMaxSamples &&
+      (in >= base
+           ? in - base >= static_cast<uintptr_t>(num_tokens) * token_bytes
+           : base - in >=
+                 static_cast<uintptr_t>(num_sampled) * sizeof(int64_t));
+  cnrtDim3_t dim = {1, 1, 1};
+  if (parallel) {
+    const uint32_t rows_per_cluster = kCores * kTileBytes / token_bytes;
+    const uint32_t rows = static_cast<uint32_t>(num_tokens);
+    dim = {kCores, (rows + rows_per_cluster - 1) / rows_per_cluster, 1};
+  }
+  const cnrtFunctionType_t type =
+      parallel ? cnrtFuncTypeUnion1 : cnrtFuncTypeBlock;
   if (dst_is_int64) {
-    replace_token_kernel<<<dim, cnrtFuncTypeBlock, queue>>>(
-        static_cast<int64_t*>(dst),
-        src,
-        num_tokens,
-        num_sampled,
-        dst_stride,
-        src_stride);
+    replace_token_kernel<<<dim, type, queue>>>(static_cast<int64_t*>(dst),
+                                               src,
+                                               num_tokens,
+                                               num_sampled,
+                                               dst_stride,
+                                               src_stride);
   } else {
-    replace_token_kernel<<<dim, cnrtFuncTypeBlock, queue>>>(
-        static_cast<int32_t*>(dst),
-        src,
-        num_tokens,
-        num_sampled,
-        dst_stride,
-        src_stride);
+    replace_token_kernel<<<dim, type, queue>>>(static_cast<int32_t*>(dst),
+                                               src,
+                                               num_tokens,
+                                               num_sampled,
+                                               dst_stride,
+                                               src_stride);
   }
 }
 

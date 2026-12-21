@@ -1,0 +1,439 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang_math_decls.h>
+#include <mlu.h>
+
+#include <algorithm>
+#include <cmath>
+#include <type_traits>
+
+#include "kernels/mlu/bangc/src/qwen_qsa_score/launchers.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+constexpr int32_t kPoolTile = 32;
+constexpr int32_t kMaxDim = 512;
+
+__mlu_func__ int64_t integer_at(View view, int64_t offset) {
+  // Scalar metadata is device-resident, including live values during graph
+  // replay.
+  return view.int64 ? static_cast<const int64_t*>(view.data)[offset]
+                    : static_cast<const int32_t*>(view.data)[offset];
+}
+__mlu_func__ void load_vector(bfloat16_t* output,
+                              View input,
+                              int64_t offset,
+                              int64_t stride,
+                              int32_t count) {
+  const auto* source = static_cast<const bfloat16_t*>(input.data) + offset;
+  if (stride == 1) {
+    __memcpy(output, source, count * sizeof(bfloat16_t), GDRAM2NRAM);
+  } else if (stride <= INT32_MAX / sizeof(bfloat16_t)) {
+    __memcpy(output,
+             source,
+             sizeof(bfloat16_t),
+             GDRAM2NRAM,
+             sizeof(bfloat16_t),
+             stride * sizeof(bfloat16_t),
+             count - 1);
+  } else {
+    // Wide strides must stay in pointer arithmetic, outside DMA fields.
+    for (int32_t i = 0; i < count; ++i) {
+      __memcpy(output + i,
+               source + static_cast<int64_t>(i) * stride,
+               sizeof(bfloat16_t),
+               GDRAM2NRAM);
+    }
+  }
+}
+
+// Only final scores are narrowed. Reusing the consumed FP32 tile requires no
+// extra NRAM allocation or conversion kernel; in-place narrowing has dst<=src.
+template <typename ScoreOutput>
+__mlu_func__ void store_scores(ScoreOutput* output,
+                               float* values,
+                               int32_t rows,
+                               int32_t columns,
+                               int64_t output_stride,
+                               int32_t input_stride) {
+  if constexpr (std::is_same_v<ScoreOutput, bfloat16_t>) {
+    __bang_float2bfloat16_rn(
+        reinterpret_cast<bfloat16_t*>(values), values, rows * input_stride);
+  }
+  __memcpy(output,
+           reinterpret_cast<const ScoreOutput*>(values),
+           columns * sizeof(ScoreOutput),
+           NRAM2GDRAM,
+           output_stride * sizeof(ScoreOutput),
+           input_stride * sizeof(ScoreOutput),
+           rows - 1);
+}
+
+template <typename ScoreOutput>
+__mlu_global__ void score_device(View query,
+                                 View cache,
+                                 View table,
+                                 View complete,
+                                 ScoreOutput* output,
+                                 int64_t rows,
+                                 int64_t heads,
+                                 int64_t dim,
+                                 int64_t page,
+                                 int64_t ratio,
+                                 int64_t groups,
+                                 int64_t tasks,
+                                 float scale,
+                                 int64_t visibility_divisor) {
+  __nram__ bfloat16_t keys_bf16[kPoolTile * kMaxDim];
+  __nram__ bfloat16_t q_bf16[64 * kMaxDim];
+  __nram__ float keys[kPoolTile * kMaxDim];
+  __nram__ float q[64 * kMaxDim];
+  __wram__ float query_filter[64 * kMaxDim];
+  __nram__ float dots[kPoolTile * 64];
+  __nram__ float head_values[64 * kPoolTile];
+  __nram__ float sums[kPoolTile];
+  // kDimTile bounds NRAM for all lengths; no history-length-sized allocation.
+  const int32_t dpad = (dim + 31) / 32 * 32;
+  const int64_t tiles = (groups + kPoolTile - 1) / kPoolTile;
+  for (int64_t task = taskId; task < tasks; task += taskDim) {
+    const int64_t row = task / tiles;
+    const int64_t first = (task % tiles) * kPoolTile;
+    const int32_t count = std::min<int64_t>(kPoolTile, groups - first);
+    const int64_t request = row / rows;
+    const int64_t metadata = integer_at(complete, row * complete.stride[0]);
+    const int64_t completed = metadata / visibility_divisor;
+    __bang_write_value(keys_bf16, kPoolTile * dpad, static_cast<bfloat16_t>(0));
+    for (int32_t i = 0; i < count; ++i) {
+      const int64_t group = first + i;
+      if (group >= completed) {
+        continue;
+      }
+      const int64_t logical = group * ratio + ratio - 1;
+      const int64_t physical_page =
+          std::max<int64_t>(0,
+                            integer_at(table,
+                                       request * table.stride[0] +
+                                           logical / page * table.stride[1]));
+      load_vector(keys_bf16 + i * dpad,
+                  cache,
+                  physical_page * cache.stride[0] +
+                      logical % page * cache.stride[2] + dim * cache.stride[3],
+                  cache.stride[3],
+                  dim);
+    }
+    __bang_bfloat162float(keys, keys_bf16, kPoolTile * dpad);
+    // TorchMLU's FP32 contraction rounding is part of the strict TopK contract.
+    // Use the native contraction instead of vector multiply + sumpool. Query
+    // widening is real preprocessing, so this NRAM-to-WRAM path is intentional.
+    __bang_write_value(q_bf16, 64 * dpad, static_cast<bfloat16_t>(0));
+    for (int32_t h = 0; h < heads; ++h) {
+      load_vector(q_bf16 + h * dpad,
+                  query,
+                  row * query.stride[0] + h * query.stride[1],
+                  query.stride[2],
+                  dim);
+    }
+    __bang_bfloat162float(q, q_bf16, 64 * dpad);
+    __bang_reshape_filter(query_filter, q, 64, 1, 1, dpad, NRAM2WRAM);
+    __bang_conv(
+        dots, keys, query_filter, dpad, kPoolTile, 1, 1, 1, 1, 1, heads);
+    __bang_maximum_scalar(dots, dots, 0.0f, kPoolTile * heads);
+    __bang_transpose(head_values, dots, kPoolTile, heads);
+    for (int32_t active = heads; active > 1; active = (active + 1) / 2) {
+      const int32_t upper_start = (active + 1) / 2;
+      for (int32_t h = 0; h < active - upper_start; ++h) {
+        __bang_add(head_values + h * kPoolTile,
+                   head_values + h * kPoolTile,
+                   head_values + (h + upper_start) * kPoolTile,
+                   kPoolTile);
+      }
+    }
+    __bang_mul_scalar(sums, head_values, scale, kPoolTile);
+    for (int32_t i = 0; i < count; ++i) {
+      if (first + i >= completed) {
+        sums[i] = -INFINITY;
+      }
+    }
+    store_scores(
+        output + row * groups + first, sums, 1, count, groups, kPoolTile);
+  }
+}
+
+#include "kernels/mlu/bangc/src/qwen_qsa_score/grouped.h"
+
+template <typename ScoreOutput>
+void score_t(cnrtQueue_t queue,
+             View query,
+             View cache,
+             View table,
+             View complete,
+             ScoreOutput* output,
+             int64_t batch,
+             int64_t rows,
+             int64_t heads,
+             int64_t dim,
+             int64_t page,
+             int64_t ratio,
+             int64_t groups,
+             float scale,
+             int64_t visibility_divisor) {
+  const bool grouped =
+      dim <= 128 && query.stride[2] == 1 &&
+      query.stride[1] <= INT32_MAX / sizeof(bfloat16_t) &&
+      complete.stride[0] <= INT32_MAX / (complete.int64 ? 8 : 4) &&
+      table.stride[1] <= INT32_MAX / (table.int64 ? 8 : 4) &&
+      cache.stride[3] == 1 && cache.offset_u32 && table.offset_u32 &&
+      (page & (page - 1)) == 0 && page <= INT32_MAX && ratio <= INT32_MAX &&
+      groups <= (1 << 24) - 512 && rows <= INT32_MAX &&
+      (groups + 512) * ratio <= INT32_MAX;
+  if (grouped) {
+    int32_t page_shift = 0;
+    for (int64_t remaining = page; remaining > 1; remaining >>= 1) {
+      ++page_shift;
+    }
+    // Compact head-major query packing and paired causal shards amortize
+    // preparation on wide rows. Four-head grouped resources use native BF16
+    // operands with FP32 accumulation; other heads retain FP32 operands.
+    if (heads == 4 && rows >= 64) {
+      if (rows >= 128) {
+        launch_score_grouped<128,
+                             512,
+                             /*Mirrored=*/true,
+                             /*EnableTf32=*/false,
+                             /*NativeBf16=*/true>(queue,
+                                                  query,
+                                                  cache,
+                                                  table,
+                                                  complete,
+                                                  output,
+                                                  batch,
+                                                  rows,
+                                                  heads,
+                                                  dim,
+                                                  page_shift,
+                                                  ratio,
+                                                  groups,
+                                                  128,
+                                                  scale,
+                                                  visibility_divisor);
+      } else {
+        launch_score_grouped<128,
+                             256,
+                             /*Mirrored=*/true,
+                             /*EnableTf32=*/false,
+                             /*NativeBf16=*/true>(queue,
+                                                  query,
+                                                  cache,
+                                                  table,
+                                                  complete,
+                                                  output,
+                                                  batch,
+                                                  rows,
+                                                  heads,
+                                                  dim,
+                                                  page_shift,
+                                                  ratio,
+                                                  groups,
+                                                  64,
+                                                  scale,
+                                                  visibility_divisor);
+      }
+      return;
+    }
+    // Avoid an underfilled64-row resource class for short query batches.
+    const int32_t row_capacity = rows >= 64 ? 64 : 32;
+    const int32_t column_capacity = rows >= 64 ? 256 : 128;
+    int32_t row_tile = std::min<int64_t>(
+        rows, std::min<int64_t>(row_capacity, column_capacity / heads));
+    // Wider summary tiles reduce strided output segments per task. Reduce
+    // query reuse only when64-summary tiles would leave hardware tasks idle.
+    // The resource rule applies to every batch/row/summary geometry.
+    constexpr int32_t kHardwareTasks = 32;
+    constexpr int32_t kWideSummaryTile = 64;
+    const int64_t wide_pool_tasks =
+        (groups + kWideSummaryTile - 1) / kWideSummaryTile;
+    while (row_tile > 1 &&
+           batch * ((rows + row_tile - 1) / row_tile) * wide_pool_tasks <
+               kHardwareTasks) {
+      row_tile = (row_tile + 1) / 2;
+    }
+    const int64_t row_tasks = batch * ((rows + row_tile - 1) / row_tile);
+    const int64_t desired = std::max<int64_t>(32, groups * row_tasks / 32);
+    const bool small_columns = row_tile * heads <= 16;
+    const bool medium_columns = row_tile * heads <= 32;
+    const bool wide_columns = row_tile * heads <= 64;
+    const bool extra_columns = row_tile * heads <= 128;
+    const int32_t pool_limit =
+        small_columns ? 512 : (!extra_columns ? 128 : 256);
+    int32_t tile = 32;
+    while (tile < pool_limit && tile * 2 <= desired) {
+      tile *= 2;
+    }
+#define LAUNCH_SCORE(POOLS, COLUMNS)                                      \
+  do {                                                                    \
+    const auto launcher = heads == 4 ? launch_score_grouped<POOLS,        \
+                                                            COLUMNS,      \
+                                                            false,        \
+                                                            false,        \
+                                                            true,         \
+                                                            ScoreOutput>  \
+                                     : launch_score_grouped<POOLS,        \
+                                                            COLUMNS,      \
+                                                            false,        \
+                                                            false,        \
+                                                            false,        \
+                                                            ScoreOutput>; \
+    launcher(queue,                                                       \
+             query,                                                       \
+             cache,                                                       \
+             table,                                                       \
+             complete,                                                    \
+             output,                                                      \
+             batch,                                                       \
+             rows,                                                        \
+             heads,                                                       \
+             dim,                                                         \
+             page_shift,                                                  \
+             ratio,                                                       \
+             groups,                                                      \
+             row_tile,                                                    \
+             scale,                                                       \
+             visibility_divisor);                                         \
+  } while (false)
+    switch (tile) {
+      case 32:
+        if (small_columns) {
+          LAUNCH_SCORE(32, 16);
+        } else if (medium_columns) {
+          LAUNCH_SCORE(32, 32);
+        } else if (wide_columns) {
+          LAUNCH_SCORE(32, 64);
+        } else if (extra_columns) {
+          LAUNCH_SCORE(32, 128);
+        } else {
+          LAUNCH_SCORE(32, 256);
+        }
+        return;
+      case 64:
+        if (small_columns) {
+          LAUNCH_SCORE(64, 16);
+        } else if (medium_columns) {
+          LAUNCH_SCORE(64, 32);
+        } else if (wide_columns) {
+          LAUNCH_SCORE(64, 64);
+        } else if (extra_columns) {
+          LAUNCH_SCORE(64, 128);
+        } else {
+          LAUNCH_SCORE(64, 256);
+        }
+        return;
+      case 128:
+        if (small_columns) {
+          LAUNCH_SCORE(128, 16);
+        } else if (medium_columns) {
+          LAUNCH_SCORE(128, 32);
+        } else if (wide_columns) {
+          LAUNCH_SCORE(128, 64);
+        } else if (extra_columns) {
+          LAUNCH_SCORE(128, 128);
+        } else {
+          LAUNCH_SCORE(128, 256);
+        }
+        return;
+      case 256:
+        if (small_columns) {
+          LAUNCH_SCORE(256, 16);
+        } else if (medium_columns) {
+          LAUNCH_SCORE(256, 32);
+        } else if (wide_columns) {
+          LAUNCH_SCORE(256, 64);
+        } else {
+          LAUNCH_SCORE(256, 128);
+        }
+        return;
+      case 512:
+        LAUNCH_SCORE(512, 16);
+        return;
+    }
+#undef LAUNCH_SCORE
+  }
+  cnrtDim3_t launch = {32, 1, 1};
+  const int64_t tasks = batch * rows * ((groups + kPoolTile - 1) / kPoolTile);
+  score_device<ScoreOutput>
+      <<<launch, cnrtFuncTypeBlock, queue>>>(query,
+                                             cache,
+                                             table,
+                                             complete,
+                                             output,
+                                             rows,
+                                             heads,
+                                             dim,
+                                             page,
+                                             ratio,
+                                             groups,
+                                             tasks,
+                                             scale,
+                                             visibility_divisor);
+}
+}  // namespace
+
+void score(cnrtQueue_t queue,
+           View query,
+           View cache,
+           View table,
+           View complete,
+           void* output,
+           int64_t batch,
+           int64_t rows,
+           int64_t heads,
+           int64_t dim,
+           int64_t page,
+           int64_t ratio,
+           int64_t groups,
+           float scale,
+           int64_t visibility_divisor,
+           bool output_bf16) {
+  if (output_bf16) {
+    score_t(queue,
+            query,
+            cache,
+            table,
+            complete,
+            static_cast<bfloat16_t*>(output),
+            batch,
+            rows,
+            heads,
+            dim,
+            page,
+            ratio,
+            groups,
+            scale,
+            visibility_divisor);
+  } else {
+    score_t(queue,
+            query,
+            cache,
+            table,
+            complete,
+            static_cast<float*>(output),
+            batch,
+            rows,
+            heads,
+            dim,
+            page,
+            ratio,
+            groups,
+            scale,
+            visibility_divisor);
+  }
+}
+}  // namespace xllm::kernel::mlu::bangc

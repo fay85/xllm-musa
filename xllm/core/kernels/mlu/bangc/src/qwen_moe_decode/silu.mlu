@@ -1,0 +1,67 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang_math_decls.h>
+#include <cnrt.h>
+#include <mlu.h>
+
+#include <cstdint>
+#pragma bang walign(16)
+#include "kernels/mlu/bangc/include/qwen_moe_decode.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+__mlu_global__ void qwen_moe_silu96(bfloat16_t* a, const int32_t* prefix) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ int32_t off[96];
+  __nram__ float x[32 * 640], temp[32 * 640];
+  __nram__ bfloat16_t gate[32 * 640], up[32 * 640];
+  __memcpy(off, prefix, 65 * 4, GDRAM2NRAM);
+  const int32_t total = off[64] - off[0];
+  if (total <= 0) {
+    return;
+  }
+  const uint32_t total_u = static_cast<uint32_t>(total);
+  const uint32_t tid = static_cast<uint32_t>(taskId);
+  const uint32_t first = total_u * tid / 32u;
+  const uint32_t end = total_u * (tid + 1u) / 32u;
+  for (uint32_t pos = first; pos < end; pos += 32u) {
+    const uint32_t n = (end - pos < 32u) ? (end - pos) : 32u;
+    const int64_t row_off = static_cast<int64_t>(pos) * 1280;
+    __memcpy_async(gate, a + row_off, 1280, GDRAM2NRAM, 1280, 2560, n - 1);
+    __memcpy_io1_async(
+        up, a + row_off + 640, 1280, GDRAM2NRAM, 1280, 2560, n - 1);
+    __sync();
+    __bang_bfloat162float(x, gate, n * 640);
+    __bang_active_sigmoid(temp, x, n * 640);
+    __bang_mul(temp, temp, x, n * 640);
+    __bang_float2bfloat16_rn(gate, temp, n * 640);
+    __bang_mul(gate, gate, up, n * 640);
+    __sync();
+    __memcpy(a + row_off, gate, 1280, NRAM2GDRAM, 2560, 1280, n - 1);
+  }
+}
+}  // namespace
+void launch_qwen_moe_silu96(cnrtQueue_t queue,
+                            void* in_place,
+                            const int32_t* prefix) {
+  cnrtDim3_t grid = {4, 8, 1};
+  auto* a = static_cast<bfloat16_t*>(in_place);
+  qwen_moe_silu96<<<grid, cnrtFuncTypeUnion1, queue>>>(a, prefix);
+}
+
+}  // namespace xllm::kernel::mlu::bangc

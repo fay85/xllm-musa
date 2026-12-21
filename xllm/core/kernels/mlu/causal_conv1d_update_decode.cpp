@@ -13,6 +13,7 @@ limitations under the License.
 
 #include <ATen/MemoryOverlap.h>
 #include <framework/core/MLUStream.h>
+#include <framework/core/device.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
@@ -22,7 +23,9 @@ limitations under the License.
 #include <optional>
 
 #include "kernels/mlu/bangc/src/causal_conv1d_update_decode/launch.h"
+#include "kernels/mlu/bangc/src/qwen_gdn/causal_conv1d.h"
 #include "kernels/mlu/bangc/torch_api/tensor_checks.h"
+#include "kernels/mlu/mlu_ops_api.h"
 
 namespace xllm::kernel::mlu {
 namespace {
@@ -132,7 +135,8 @@ torch::Tensor causal_conv1d_update_decode(
     int32_t max_query_len,
     const std::optional<torch::Tensor>& num_accepted_tokens_opt,
     const std::optional<torch::Tensor>& block_idx_last_scheduled_token_opt,
-    const std::optional<torch::Tensor>& initial_state_idx_opt) {
+    const std::optional<torch::Tensor>& initial_state_idx_opt,
+    const std::optional<torch::Tensor>& read_indices) {
   CHECK(x.defined());
   const torch::Device device = x.device();
   const torch::DeviceGuard guard(device);
@@ -185,6 +189,13 @@ torch::Tensor causal_conv1d_update_decode(
   CHECK_GT(conv_state.size(0), 0);
   const int64_t tiles = dim / 256 + (dim % 256 != 0);
   CHECK_LE(batch, std::numeric_limits<int64_t>::max() / tiles);
+  if (read_indices) {
+    CHECK(!apc && !initial_state_idx_opt);
+    check_tensor(*read_indices, device);
+    CHECK(read_indices->scalar_type() == torch::kInt32);
+    CHECK(read_indices->is_contiguous() && read_indices->dim() == 1);
+    CHECK_EQ(read_indices->numel(), batch);
+  }
   if (packed && !apc && !bias_opt && x_input.size(0) == 0 && batch < 64) {
     // Valid packed offsets are all zero with an empty token tensor.
     return torch::empty_like(x);
@@ -207,7 +218,7 @@ torch::Tensor causal_conv1d_update_decode(
     }
   } else {
     CHECK_LE(batch, conv_state.size(0));
-    if (packed || apc) {
+    if (packed || apc || read_indices) {
       indices = torch::arange(batch, x_input.options().dtype(torch::kInt32));
     }
   }
@@ -227,7 +238,7 @@ torch::Tensor causal_conv1d_update_decode(
   // input.
   const bool x_overlaps_state = may_overlap(x_input, conv_state);
   const bool direct_state_row = x_overlaps_state && !packed && !apc &&
-                                batch == 1 && seqlen == 1 &&
+                                !read_indices && batch == 1 && seqlen == 1 &&
                                 is_state_channel_row(x_input, conv_state);
   if (x_overlaps_state && !direct_state_row) {
     x_input = x_input.clone();
@@ -246,8 +257,86 @@ torch::Tensor causal_conv1d_update_decode(
     }
   }
   torch::Tensor output;
+  // Qwen uses separate read and write slots with channel-contiguous state.
+  // Keep the single-launch update for this layout and the standard fast path
+  // for ordinary decode.
+  if (read_indices && indices.dim() == 1 && width == 4 && dim <= 2048 &&
+      dim % 64 == 0 && activation && !bias_opt && x_input.stride(1) == 1 &&
+      conv_state.stride(1) == 1 && conv_state.stride(2) >= dim &&
+      weight_input.is_contiguous() && seqlen <= 4 &&
+      ((packed && accepted.defined() && x_input.stride(0) >= dim) ||
+       (!packed && !accepted.defined() && seqlen == 1)) &&
+      state_len <= conv_state.size(2) &&
+      x_input.size(0) <= std::numeric_limits<int32_t>::max() &&
+      conv_state.size(0) <= std::numeric_limits<int32_t>::max() &&
+      x.scalar_type() == torch::kBFloat16 &&
+      conv_state.scalar_type() == torch::kBFloat16 &&
+      weight_input.scalar_type() == torch::kBFloat16) {
+    const torch_mlu::DeviceProp* prop =
+        torch_mlu::getDeviceProperties(torch_mlu::current_device());
+    if (prop && prop->cluster_count >= 8 && prop->core_num_per_cluster == 4) {
+      namespace conv = gdn_conv_decode;
+      output = torch::empty_like(x_input);
+      conv::ConvDecodeParams params{};
+      params.x = x_input.const_data_ptr();
+      params.conv_state = conv_state.mutable_data_ptr();
+      params.weight = weight_input.const_data_ptr();
+      params.conv_state_indices = indices.const_data_ptr<int32_t>();
+      params.read_indices = read_indices->const_data_ptr<int32_t>();
+      params.query_start_loc =
+          packed ? query.const_data_ptr<int32_t>() : nullptr;
+      params.num_accepted_tokens =
+          accepted.defined() ? accepted.const_data_ptr<int32_t>() : nullptr;
+      params.out = output.mutable_data_ptr();
+      params.batch = static_cast<int32_t>(batch);
+      params.dim = static_cast<int32_t>(dim);
+      params.seqlen = static_cast<int32_t>(seqlen);
+      params.width = 4;
+      params.state_len = static_cast<int32_t>(state_len);
+      params.total_tokens = static_cast<int32_t>(x_input.size(0));
+      params.num_cache_lines = static_cast<int32_t>(conv_state.size(0));
+      params.pad_slot_id = pad_slot_id;
+      params.ch_splits = 1;
+      params.stride_x_seq = packed ? 0 : x_input.stride(0);
+      params.stride_x_dim = x_input.stride(1);
+      params.stride_x_token = x_input.stride(packed ? 0 : 2);
+      params.stride_w_dim = weight_input.stride(0);
+      params.stride_w_width = weight_input.stride(1);
+      params.stride_istate_seq = conv_state.stride(0);
+      params.stride_istate_dim = conv_state.stride(1);
+      params.stride_istate_tok = conv_state.stride(2);
+      params.stride_state_indices = indices.stride(0);
+      params.stride_state_indices_col = 1;
+      params.stride_o_seq = packed ? 0 : output.stride(0);
+      params.stride_o_dim = output.stride(1);
+      params.stride_o_token = output.stride(packed ? 0 : 2);
+      params.flags = conv::kFlagActivation |
+                     (packed ? conv::kFlagVarlen | conv::kFlagSpec : 0u) |
+                     (pad_slot_id >= 0 ? conv::kFlagHasPad : 0u);
+      conv::launch_causal_conv1d_update_decode(params,
+                                               conv::DataType::kBFloat16,
+                                               conv::DataType::kBFloat16,
+                                               prop->cluster_count,
+                                               prop->core_num_per_cluster,
+                                               torch_mlu::getCurMLUStream());
+      return unsqueeze ? output.squeeze(-1) : output;
+    }
+  }
+  if (read_indices) {
+    // The full kernel supports separate source and destination columns.
+    const torch::Tensor dst =
+        indices.dim() == 1 ? indices : indices.select(1, 0);
+    const torch::Tensor src =
+        pad_slot_id >= 0
+            ? read_indices->masked_fill(dst == pad_slot_id, pad_slot_id)
+            : *read_indices;
+    indices = torch::stack({src, dst}, 1);
+    initial = torch::zeros({batch}, indices.options());
+    last = torch::ones({batch}, indices.options());
+  }
   // Small ordinary 3D tiles use the full kernel's contiguous time writeback.
-  if (bangc_causal_conv1d_update_decode(x_input,
+  if (!read_indices &&
+      bangc_causal_conv1d_update_decode(x_input,
                                         conv_state,
                                         weight_input,
                                         indices,
@@ -273,7 +362,7 @@ torch::Tensor causal_conv1d_update_decode(
   }
   // Some kernels skip padding slots or rows outside the packed queries.
   const auto output_options = x_input.options().dtype(conv_state.dtype());
-  output = (packed || pad_slot_id >= 0)
+  output = (packed || read_indices || pad_slot_id >= 0)
                ? torch::zeros_like(x_input, output_options)
                : torch::empty_like(x_input, output_options);
   if (packed && !apc && x_input.size(0) == 0) {

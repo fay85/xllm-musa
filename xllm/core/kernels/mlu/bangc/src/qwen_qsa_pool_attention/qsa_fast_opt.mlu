@@ -1,0 +1,1499 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang_math_decls.h>
+#include <mlu.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/qsa_fast_opt.h"
+#pragma bang walign(16)
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/merge_states.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/scaled_qk.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/value_filter.h"
+
+constexpr int32_t kOptDim = 256;
+constexpr int32_t kOptHeads = 4;
+constexpr int32_t kOptPool = 4;
+constexpr int32_t kOptPoolShift = 2;
+constexpr int32_t kOptPageShift = 4;
+constexpr int32_t kOptBlockShift = kOptPageShift - kOptPoolShift;  // 2
+constexpr int32_t kOptPoolsPerPage = 1 << kOptBlockShift;          // 4
+constexpr int32_t kOptPageMask = (1 << kOptPageShift) - 1;         // 15
+constexpr int32_t kOptPoolMask = kOptPool - 1;                     // 3
+constexpr int32_t kOptChunkRuns = 512;
+constexpr int32_t kOptTileKeys = 128;
+constexpr int32_t kOptTileRuns = kOptTileKeys >> kOptPoolShift;  // 32
+constexpr int32_t kOptQueryFilterRows = 64;
+constexpr int32_t kOptTableCapacity = 4096;
+constexpr float kOptReferenceCeiling = 18446744073709551616.0f;  // 2^64
+// 128 floats = 512 B per part in GDRAM stats so parallel cores never contend
+// on the same 512 B DRAM coherence line.
+constexpr int32_t kGlobalStatStride = 128;
+// Max logical parts supported by the cluster SRAM layout.
+constexpr int32_t kMaxClusterParts = 8;
+
+struct OptRunBuffers {
+  int32_t* pools;
+  int32_t* valid;
+  int32_t* temp;
+  int32_t* pages;
+  float* flags;
+  uint32_t* key_offsets;
+  int32_t* members;
+  const int32_t* table;
+};
+
+__mlu_func__ uint32_t opt_cache_bytes(int64_t elements) {
+  return static_cast<uint32_t>(elements *
+                               static_cast<int64_t>(sizeof(bfloat16_t)));
+}
+
+__mlu_func__ void opt_build_offsets(uint32_t* offsets,
+                                    const QsaView& cache,
+                                    const OptRunBuffers& b,
+                                    int32_t kv_head,
+                                    int32_t padded) {
+  __bang_mul_scalar(offsets,
+                    reinterpret_cast<const uint32_t*>(b.pages),
+                    opt_cache_bytes(cache.stride[0]),
+                    padded);
+  __bang_band_scalar(b.temp, b.pools, kOptPoolsPerPage - 1, padded);
+  auto* run = reinterpret_cast<uint32_t*>(b.temp);
+  __bang_mul_scalar(
+      run, run, opt_cache_bytes(cache.stride[2] << kOptPoolShift), padded);
+  __bang_add(offsets, offsets, run, padded);
+  if (kv_head != 0) {
+    __bang_add_scalar(
+        offsets, offsets, opt_cache_bytes(kv_head * cache.stride[1]), padded);
+  }
+}
+
+__mlu_func__ int32_t opt_expand_runs(const QsaFusedArgs& a,
+                                     int64_t row,
+                                     int32_t kv_head,
+                                     int32_t visible,
+                                     bool dense,
+                                     int32_t limit,
+                                     int64_t first,
+                                     int32_t count,
+                                     bool ids_prefetched,
+                                     const OptRunBuffers& b,
+                                     bool* has_partial) {
+  const int32_t complete = visible >> kOptPoolShift;
+  const int32_t padded = (static_cast<uint32_t>(count) + 63u) & ~63u;
+  if (dense) {
+    __bang_incseq(b.pools, padded);
+    if (first != 0) {
+      __bang_add_scalar(b.pools, b.pools, static_cast<int32_t>(first), padded);
+    }
+  } else if (!ids_prefetched) {
+    const auto* source =
+        static_cast<const int32_t*>(a.ids.data) + row * a.ids.stride[0] + first;
+    __memcpy(b.pools, source, count * sizeof(int32_t), GDRAM2NRAM);
+  }
+  if (padded > count) {
+    __bang_write_value(b.pools + count, padded - count, -1);
+  }
+  const bool staged_in_bounds =
+      b.table != nullptr && (limit >> kOptBlockShift) < a.table_columns;
+  const int32_t complete_limit = complete - 1;
+  __bang_ge_scalar(b.valid, b.pools, 0, padded);
+  __bang_le_scalar(
+      b.temp, b.pools, staged_in_bounds ? complete_limit : limit, padded);
+  __bang_band(b.valid, b.valid, b.temp, padded);
+  __bang_mul(b.temp, b.pools, b.valid, padded);
+  __bang_sra(b.temp, b.temp, kOptBlockShift, padded);
+  if (staged_in_bounds) {
+    auto* entry_offsets = reinterpret_cast<uint32_t*>(b.temp);
+    __bang_mul_scalar(entry_offsets,
+                      entry_offsets,
+                      static_cast<uint32_t>(sizeof(int32_t)),
+                      padded);
+    __sync_compute();
+    __gather(b.pages,
+             b.table,
+             entry_offsets,
+             sizeof(int32_t),
+             NRAM2NRAM,
+             sizeof(int32_t),
+             padded);
+    __sync_move();
+    __bang_ge_scalar(b.temp, b.pages, 0, padded);
+    __bang_band(b.valid, b.valid, b.temp, padded);
+    __bang_int322float(b.flags, b.valid, padded, 0);
+    if (__bang_count(b.flags, padded) == count) {
+      opt_build_offsets(b.key_offsets, a.key, b, kv_head, padded);
+      *has_partial = false;
+      return count;
+    }
+    // Check if any pool equals `complete` (partial tail pool inside ids); if
+    // not, reuse b.valid and b.pages directly without a second gather!
+    int32_t partial_runs = 0;
+    if (!dense && (visible & kOptPoolMask)) {
+      __bang_eq_scalar(b.temp, b.pools, complete, padded);
+      __bang_int322float(b.flags, b.temp, padded, 0);
+      partial_runs = __bang_count(b.flags, padded);
+    }
+    if (partial_runs == 0) {
+      opt_build_offsets(b.key_offsets, a.key, b, kv_head, padded);
+      *has_partial = false;
+      __sync_compute();
+      int32_t compact = 0;
+      for (int32_t i = 0; i < count; ++i) {
+        if (__load_nram(b.valid + i)) {
+          __store_nram(b.key_offsets + compact, __load_nram(b.key_offsets + i));
+          __store_nram(b.members + compact, kOptPool);
+          ++compact;
+        }
+      }
+      return compact;
+    }
+    // Rare: partial tail pool actually appeared inside ids[]. Re-run with
+    // limit.
+    __bang_ge_scalar(b.valid, b.pools, 0, padded);
+    __bang_le_scalar(b.temp, b.pools, limit, padded);
+    __bang_band(b.valid, b.valid, b.temp, padded);
+    __bang_mul(b.temp, b.pools, b.valid, padded);
+    __bang_sra(b.temp, b.temp, kOptBlockShift, padded);
+    auto* entry_offsets2 = reinterpret_cast<uint32_t*>(b.temp);
+    __bang_mul_scalar(entry_offsets2,
+                      entry_offsets2,
+                      static_cast<uint32_t>(sizeof(int32_t)),
+                      padded);
+    __sync_compute();
+    __gather(b.pages,
+             b.table,
+             entry_offsets2,
+             sizeof(int32_t),
+             NRAM2NRAM,
+             sizeof(int32_t),
+             padded);
+    __sync_move();
+  } else {
+    const int64_t table_row = b.table ? 0 : (row / a.span) * a.table.stride[0];
+    const int32_t columns = static_cast<int32_t>(
+        std::min<int64_t>(a.table_columns, static_cast<int64_t>(INT32_MAX)));
+    __bang_lt_scalar(b.pages, b.temp, columns, padded);
+    __bang_band(b.valid, b.valid, b.pages, padded);
+    __bang_mul(b.temp, b.temp, b.valid, padded);
+    auto* table_offsets = reinterpret_cast<uint32_t*>(b.temp);
+    __bang_mul_scalar(table_offsets,
+                      table_offsets,
+                      static_cast<uint32_t>(sizeof(int32_t)),
+                      padded);
+    if (table_row != 0) {
+      __bang_add_scalar(table_offsets,
+                        table_offsets,
+                        static_cast<uint32_t>(table_row * sizeof(int32_t)),
+                        padded);
+    }
+    __sync_compute();
+    if (b.table) {
+      __gather(b.pages,
+               b.table,
+               table_offsets,
+               sizeof(int32_t),
+               NRAM2NRAM,
+               sizeof(int32_t),
+               padded);
+      __sync_move();
+    } else {
+      __gather(b.pages,
+               a.table.data,
+               table_offsets,
+               sizeof(int32_t),
+               GDRAM2NRAM,
+               sizeof(int32_t),
+               padded);
+    }
+  }
+  __bang_ge_scalar(b.temp, b.pages, 0, padded);
+  __bang_band(b.valid, b.valid, b.temp, padded);
+  __bang_int322float(b.flags, b.valid, padded, 0);
+  const int32_t valid_runs = __bang_count(b.flags, padded);
+  int32_t partial_runs = 0;
+  if (!dense && (visible & kOptPoolMask)) {
+    __bang_eq_scalar(b.temp, b.pools, complete, padded);
+    __bang_band(b.temp, b.temp, b.valid, padded);
+    __bang_int322float(b.flags, b.temp, padded, 0);
+    partial_runs = __bang_count(b.flags, padded);
+  }
+  opt_build_offsets(b.key_offsets, a.key, b, kv_head, padded);
+  *has_partial = partial_runs > 0;
+  if (valid_runs == count && partial_runs == 0) {
+    return count;
+  }
+  __sync_compute();
+  int32_t compact = 0;
+  for (int32_t i = 0; i < count; ++i) {
+    if (__load_nram(b.valid + i)) {
+      __store_nram(b.key_offsets + compact, __load_nram(b.key_offsets + i));
+      __store_nram(b.members + compact,
+                   __load_nram(b.pools + i) == complete
+                       ? (visible & kOptPoolMask)
+                       : kOptPool);
+      ++compact;
+    }
+  }
+  return compact;
+}
+
+// Compute one logical part [first_run, last_run) (+ optional tail_members)
+// into (accum/partial, running_max, denominator), returning head_major_result.
+template <bool HasGate>
+__mlu_func__ bool opt_compute_part(const QsaFusedArgs& a,
+                                   int64_t row,
+                                   int32_t kv_head,
+                                   int32_t group,
+                                   int32_t visible,
+                                   bool dense,
+                                   int32_t limit,
+                                   int64_t first_run,
+                                   int64_t last_run,
+                                   int32_t tail_members,
+                                   bool batch_expanded,
+                                   int64_t batch_base_run,
+                                   int32_t prefetched_ids,
+                                   int64_t prefetched_base,
+                                   bool owns_gate,
+                                   bool* query_filter_ready,
+                                   bool* row_gate_ready,
+                                   const OptRunBuffers& buffers,
+                                   const int32_t* table_prefix,
+                                   int32_t* scalars,
+                                   uint16_t* kv_storage,
+                                   bfloat16_t* filter0,
+                                   bfloat16_t* filter1,
+                                   bfloat16_t* query_filter,
+                                   bfloat16_t* query_raw,
+                                   bfloat16_t* prefetched_gate,
+                                   bfloat16_t* probability_raw,
+                                   float* work,
+                                   float* scores,
+                                   float* accum,
+                                   float* partial,
+                                   float* running_max,
+                                   float* denominator,
+                                   float* new_max,
+                                   float* correction,
+                                   float* block_sum,
+                                   float* exp_sum) {
+  constexpr int32_t run_bytes = kOptPool * kOptDim * sizeof(bfloat16_t);
+  constexpr int32_t run_stride = run_bytes;
+
+  __bang_write_value(accum, kOptHeads * kOptDim, 0.0f);
+  __bang_write_value(running_max, kOptHeads, -INFINITY);
+  __bang_write_value(denominator, kOptHeads, 0.0f);
+  bool seen_any = false;
+  bool head_major_result = false;
+  if (visible <= 0) {
+    return true;
+  }
+
+  bool exact = false;
+  for (;;) {
+    bool referenced = false;
+    if (!exact) {
+      __bang_write_value(exp_sum, kOptHeads * kOptTileKeys, 0.0f);
+    }
+    int64_t chunk = first_run;
+    do {
+      const int32_t count = static_cast<int32_t>(
+          std::min<int64_t>(kOptChunkRuns, last_run - chunk));
+      bool has_partial = false;
+      int32_t runs = 0;
+      const uint32_t* active_offsets = buffers.key_offsets;
+      if (count > 0) {
+        if (batch_expanded && !exact) {
+          active_offsets = buffers.key_offsets + (chunk - batch_base_run);
+          runs = count;
+          has_partial = false;
+        } else {
+          const bool use_prefetched = !exact && !dense &&
+                                      chunk == prefetched_base &&
+                                      count == prefetched_ids;
+          runs = opt_expand_runs(a,
+                                 row,
+                                 kv_head,
+                                 visible,
+                                 dense,
+                                 limit,
+                                 chunk,
+                                 count,
+                                 use_prefetched,
+                                 buffers,
+                                 &has_partial);
+        }
+      }
+      chunk += count;
+      int32_t tail_index = -1;
+      if (chunk >= last_run && tail_members > 0) {
+        const int64_t tail_block = visible >> kOptPageShift;
+        if (tail_block < a.table_columns) {
+          if (buffers.table == nullptr) {
+            __memcpy(scalars + 1,
+                     static_cast<const int32_t*>(a.table.data) +
+                         (row / a.span) * a.table.stride[0] + tail_block,
+                     sizeof(int32_t),
+                     GDRAM2NRAM);
+          }
+          __sync_io();
+          const int32_t tail_page = buffers.table
+                                        ? __load_nram(table_prefix + tail_block)
+                                        : __load_nram(scalars + 1);
+          if (tail_page >= 0) {
+            const int32_t token =
+                (visible & kOptPageMask) - (visible & kOptPoolMask);
+            const uint32_t tail_off = opt_cache_bytes(
+                tail_page * a.key.stride[0] + token * a.key.stride[2] +
+                kv_head * a.key.stride[1]);
+            // Note: in batch_expanded mode, this is the final part
+            // (part==parts-1) so active_offsets + runs == buffers.key_offsets +
+            // total_batch_runs, which is within [0, kOptChunkRuns].
+            __sync_compute();
+            __store_nram(const_cast<uint32_t*>(active_offsets) + runs,
+                         tail_off);
+            __store_nram(buffers.members + runs, tail_members);
+            tail_index = runs;
+            ++runs;
+          }
+        }
+      }
+
+      const int32_t tiles =
+          (static_cast<uint32_t>(runs) + kOptTileRuns - 1u) / kOptTileRuns;
+      auto issue_kv = [&](int32_t t) {
+        const int32_t begin = t * kOptTileRuns;
+        const int32_t count_runs = std::min(kOptTileRuns, runs - begin);
+        auto* key_tile = reinterpret_cast<bfloat16_t*>(kv_storage) +
+                         (t & 1) * 2 * kOptTileKeys * kOptDim;
+        auto* val_tile = key_tile + kOptTileKeys * kOptDim;
+        __gather_io0_async(key_tile,
+                           a.key.data,
+                           active_offsets + begin,
+                           run_bytes,
+                           GDRAM2NRAM,
+                           run_stride,
+                           count_runs);
+        __gather_io1_async(val_tile,
+                           a.value.data,
+                           active_offsets + begin,
+                           run_bytes,
+                           GDRAM2NRAM,
+                           run_stride,
+                           count_runs);
+      };
+
+      if (tiles > 0) {
+        __sync();
+        issue_kv(0);
+        if (!*query_filter_ready) {
+          __bang_load_matrix_async(query_filter,
+                                   query_raw,
+                                   NRAM2WRAM,
+                                   kOptHeads,
+                                   kOptDim,
+                                   kOptDim * sizeof(bfloat16_t),
+                                   false);
+        }
+        if constexpr (HasGate) {
+          if (owns_gate && !*row_gate_ready) {
+            sigmoid_gate_values(prefetched_gate, work, group * kOptDim);
+            *row_gate_ready = true;
+          }
+        }
+      }
+
+      for (int32_t t = 0; t < tiles; ++t) {
+        const int32_t begin = t * kOptTileRuns;
+        const int32_t count_runs = std::min(kOptTileRuns, runs - begin);
+        const int32_t tokens = count_runs << kOptPoolShift;
+        const int32_t tile_keys = (static_cast<uint32_t>(tokens) + 63u) & ~63u;
+        auto* key_raw = reinterpret_cast<bfloat16_t*>(kv_storage) +
+                        (t & 1) * 2 * kOptTileKeys * kOptDim;
+        auto* value_raw = key_raw + kOptTileKeys * kOptDim;
+        bfloat16_t* filter = (t & 1) == 0 ? filter0 : filter1;
+        seen_any = true;
+
+        const bool tile_has_tail =
+            tail_index >= begin && tail_index < begin + count_runs;
+        const bool need_val_zero =
+            (tile_keys > tokens) || has_partial || tile_has_tail;
+
+        if (!*query_filter_ready) {
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          *query_filter_ready = true;
+        }
+
+        if (need_val_zero) {
+          __sync_io0_io1_move_compute<false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          if (tile_keys > tokens) {
+            __bang_write_value(value_raw + tokens * kOptDim,
+                               (tile_keys - tokens) * kOptDim,
+                               static_cast<bfloat16_t>(0));
+          }
+          if (has_partial) {
+            for (int32_t r = begin; r < begin + count_runs; ++r) {
+              const int32_t m = __load_nram(buffers.members + r);
+              if (m < kOptPool) {
+                __bang_write_value(
+                    value_raw + ((r - begin) * kOptPool + m) * kOptDim,
+                    (kOptPool - m) * kOptDim,
+                    static_cast<bfloat16_t>(0));
+              }
+            }
+          } else if (tile_has_tail) {
+            __bang_write_value(
+                value_raw +
+                    ((tail_index - begin) * kOptPool + tail_members) * kOptDim,
+                (kOptPool - tail_members) * kOptDim,
+                static_cast<bfloat16_t>(0));
+          }
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+        } else {
+          __sync_io0_io1_move_compute<false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+        }
+        transpose_value_filter_runtime<kOptDim>(filter, value_raw, tile_keys);
+
+        __sync_io0_io1_move_compute<true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true>();
+
+        if (t + 1 < tiles) {
+          if (t > 0) {
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        false,
+                                        true,
+                                        true,
+                                        true,
+                                        false,
+                                        false>();
+          }
+          issue_kv(t + 1);
+        }
+
+        qsa_scaled_qk(work,
+                      key_raw,
+                      query_filter,
+                      kOptDim,
+                      tile_keys,
+                      kOptHeads,
+                      a.scale_log2);
+        if (tile_keys > tokens) {
+          __bang_write_value(work + tokens * kOptHeads,
+                             (tile_keys - tokens) * kOptHeads,
+                             -INFINITY);
+        }
+        if (has_partial) {
+          for (int32_t r = begin; r < begin + count_runs; ++r) {
+            const int32_t m = __load_nram(buffers.members + r);
+            if (m < kOptPool) {
+              __bang_write_value(
+                  work + ((r - begin) * kOptPool + m) * kOptHeads,
+                  (kOptPool - m) * kOptHeads,
+                  -INFINITY);
+            }
+          }
+        } else if (tile_has_tail) {
+          __bang_write_value(
+              work +
+                  ((tail_index - begin) * kOptPool + tail_members) * kOptHeads,
+              (kOptPool - tail_members) * kOptHeads,
+              -INFINITY);
+        }
+
+        if (exact || !referenced) {
+          __bang_maxpool(
+              new_max, work, kOptHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+        }
+        if (exact) {
+          __bang_maximum(new_max, new_max, running_max, kOptHeads);
+          __bang_sub(correction, running_max, new_max, kOptHeads);
+          __bang_pow2(correction, correction, kOptHeads);
+          __bang_cycle_sub(
+              work, work, new_max, tile_keys * kOptHeads, kOptHeads);
+          __bang_pow2(work, work, tile_keys * kOptHeads);
+          __bang_sumpool(
+              block_sum, work, kOptHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+          __bang_mul(denominator, denominator, correction, kOptHeads);
+          __bang_add(denominator, denominator, block_sum, kOptHeads);
+          __memcpy(running_max, new_max, kOptHeads * sizeof(float), NRAM2NRAM);
+          __bang_cycle_mul(
+              accum, accum, correction, kOptHeads * kOptDim, kOptHeads);
+        } else {
+          if (!referenced) {
+            __memcpy(
+                running_max, new_max, kOptHeads * sizeof(float), NRAM2NRAM);
+            referenced = true;
+          }
+          __bang_cycle_sub(
+              work, work, running_max, tile_keys * kOptHeads, kOptHeads);
+          __bang_pow2(work, work, tile_keys * kOptHeads);
+          __bang_add(exp_sum, exp_sum, work, tile_keys * kOptHeads);
+        }
+        __bang_transpose(scores, work, tile_keys, kOptHeads);
+        __bang_float2bfloat16_rn(
+            probability_raw, scores, kOptHeads * tile_keys);
+
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true>();
+        __bang_conv(partial,
+                    probability_raw,
+                    filter,
+                    tile_keys,
+                    1,
+                    kOptHeads,
+                    1,
+                    1,
+                    1,
+                    1,
+                    kOptDim);
+        if (exact) {
+          __bang_transpose(work, partial, kOptHeads, kOptDim);
+          __bang_add(accum, accum, work, kOptHeads * kOptDim);
+        } else {
+          __bang_add(accum, accum, partial, kOptHeads * kOptDim);
+        }
+      }
+    } while (chunk < last_run);
+
+    if (exact || !seen_any) {
+      break;
+    }
+    __bang_sumpool(denominator,
+                   exp_sum,
+                   kOptHeads,
+                   kOptTileKeys,
+                   1,
+                   kOptTileKeys,
+                   1,
+                   1,
+                   1);
+    __bang_write_value(correction, 32, 1.0f);
+    __bang_le_scalar(correction, denominator, kOptReferenceCeiling, kOptHeads);
+    if (__bang_count(correction, 32) == 32) {
+      head_major_result = true;
+      break;
+    }
+    exact = true;
+    seen_any = false;
+    __bang_write_value(accum, kOptHeads * kOptDim, 0.0f);
+    __bang_write_value(running_max, kOptHeads, -INFINITY);
+    __bang_write_value(denominator, kOptHeads, 0.0f);
+  }
+  return seen_any ? head_major_result : true;
+}
+
+// Fast merge helper supporting both SRAM2NRAM and GDRAM2NRAM with optional
+// precomputed sigmoid gate in either SRAM or GDRAM.
+template <mluMemcpyDirection_t Load, bool HasGate>
+__mlu_func__ void opt_merge_slice(bfloat16_t* output,
+                                  const float* states,
+                                  const float* maxima,
+                                  const float* sums,
+                                  const bfloat16_t* precomputed_gate,
+                                  int32_t slice,
+                                  int32_t parts,
+                                  int32_t group,
+                                  int32_t head_stride,
+                                  int32_t stat_stride,
+                                  bool reuse_weights,
+                                  const MergeBuffers& b) {
+  const int32_t count = parts * group;
+  if (!reuse_weights) {
+    if (stat_stride > 0) {
+      __memcpy_async(
+          b.weights, maxima, parts * stat_stride * sizeof(float), Load);
+    } else {
+      __memcpy_async(b.maxima,
+                     maxima,
+                     group * sizeof(float),
+                     Load,
+                     group * sizeof(float),
+                     head_stride * sizeof(float),
+                     parts - 1);
+      __memcpy_async(b.sums,
+                     sums,
+                     group * sizeof(float),
+                     Load,
+                     group * sizeof(float),
+                     head_stride * sizeof(float),
+                     parts - 1);
+    }
+  }
+  if (head_stride == group && slice == kOptDim) {
+    __memcpy_async(b.slices, states, count * slice * sizeof(float), Load);
+  } else {
+    __memcpy_async(b.slices,
+                   states,
+                   slice * sizeof(float),
+                   Load,
+                   slice * sizeof(float),
+                   group - 1,
+                   group * slice * sizeof(float),
+                   parts - 1,
+                   kOptDim * sizeof(float),
+                   group - 1,
+                   head_stride * kOptDim * sizeof(float),
+                   parts - 1);
+  }
+  if constexpr (HasGate) {
+    if (Load == GDRAM2NRAM) {
+      __memcpy_io1_async(b.gate_values,
+                         precomputed_gate,
+                         slice * sizeof(bfloat16_t),
+                         GDRAM2NRAM,
+                         slice * sizeof(bfloat16_t),
+                         kOptDim * sizeof(bfloat16_t),
+                         group - 1);
+    } else {
+      __memcpy_async(b.gate_values,
+                     precomputed_gate,
+                     slice * sizeof(bfloat16_t),
+                     SRAM2NRAM,
+                     slice * sizeof(bfloat16_t),
+                     kOptDim * sizeof(bfloat16_t),
+                     group - 1);
+    }
+  }
+  if (!reuse_weights && stat_stride > 0) {
+    __sync_io();
+    __memcpy(b.maxima,
+             b.weights,
+             group * sizeof(float),
+             NRAM2NRAM,
+             group * sizeof(float),
+             stat_stride * sizeof(float),
+             parts - 1);
+    __memcpy(b.sums,
+             b.weights + (sums - maxima),
+             group * sizeof(float),
+             NRAM2NRAM,
+             group * sizeof(float),
+             stat_stride * sizeof(float),
+             parts - 1);
+  }
+  __sync_io_move_compute();
+  if (!reuse_weights) {
+    __bang_maxpool(b.new_max, b.maxima, group, parts, 1, parts, 1, 1, 1);
+    __bang_maximum_scalar(b.new_max, b.new_max, -3.4028234663852886e38f, group);
+    __bang_cycle_sub(b.maxima, b.maxima, b.new_max, count, group);
+    __bang_pow2(b.maxima, b.maxima, count);
+    __bang_mul(b.sums, b.sums, b.maxima, count);
+    __bang_sumpool(b.denominator, b.sums, group, parts, 1, parts, 1, 1, 1);
+    __bang_maximum_scalar(b.denominator, b.denominator, 1.f, group);
+    __bang_recip(b.denominator, b.denominator, group);
+    __bang_cycle_mul(b.maxima, b.maxima, b.denominator, count, group);
+  }
+  __bang_transpose(b.weights, b.slices, count, slice);
+  __bang_cycle_mul(b.weights, b.weights, b.maxima, slice * count, count);
+  __bang_transpose(b.slices, b.weights, slice, count);
+  __bang_sumpool(b.accum, b.slices, group * slice, 1, parts, 1, parts, 1, 1);
+  __bang_float2bfloat16_rn(b.result, b.accum, group * slice);
+  if constexpr (HasGate) {
+    __bang_mul(b.result, b.result, b.gate_values, group * slice);
+  }
+  __sync_compute();
+  __memcpy(output,
+           b.result,
+           slice * sizeof(bfloat16_t),
+           NRAM2GDRAM,
+           kOptDim * sizeof(bfloat16_t),
+           slice * sizeof(bfloat16_t),
+           group - 1);
+}
+
+// ============================================================================
+// Mode G: Cross-cluster Global Split (Union2 / Union4 / Union8).
+// Used for small batches (owners <= 4) and owners == 12 (verify-k2: 96 parts /
+// 32 cores = 3 parts/core). Contiguous job partitioning lets multi-part cores
+// share a single metadata/table/query/expand_runs pass per row!
+// ============================================================================
+template <bool HasGate>
+__mlu_global__ void qsa_fused_fast_global(QsaFusedArgs a,
+                                          bfloat16_t* output,
+                                          float* scratch) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ uint16_t kv_storage[2 * 2 * kOptTileKeys * kOptDim];
+  __wram__ bfloat16_t filter0[kOptTileKeys * kOptDim];
+  __wram__ bfloat16_t filter1[kOptTileKeys * kOptDim];
+  __wram__ bfloat16_t query_filter[kOptQueryFilterRows * kOptDim];
+  __nram__ uint16_t query_storage[kOptHeads * kOptDim];
+  auto* query_raw = reinterpret_cast<bfloat16_t*>(query_storage);
+  __nram__ bfloat16_t prefetched_gate[kOptHeads * kOptDim];
+  __nram__ uint16_t probability_storage[kOptHeads * kOptTileKeys];
+  auto* probability_raw = reinterpret_cast<bfloat16_t*>(probability_storage);
+  __nram__ float work[kOptHeads * kOptDim];
+  __nram__ float scores[kOptHeads * kOptTileKeys];
+  __nram__ float accum[kOptHeads * kOptDim];
+  __nram__ float partial[kOptHeads * kOptDim];
+  __nram__ int32_t pools[kOptChunkRuns];
+  __nram__ int32_t valid[kOptChunkRuns];
+  __nram__ int32_t temp[kOptChunkRuns + 1];
+  __nram__ int32_t pages[kOptChunkRuns];
+  __nram__ float flags[kOptChunkRuns];
+  __nram__ uint32_t key_offsets[kOptChunkRuns + 1];
+  __nram__ int32_t members[kOptChunkRuns + 1];
+  __nram__ float stat_line[2 * kOptHeads];
+  float* running_max = stat_line;
+  float* denominator = stat_line + kOptHeads;
+  __nram__ float new_max[32];
+  __nram__ float correction[32];
+  __nram__ float block_sum[32];
+  __nram__ float exp_sum[kOptHeads * kOptTileKeys];
+  __nram__ int32_t scalars[32];
+  __nram__ int32_t table_prefix[kOptTableCapacity];
+
+  OptRunBuffers buffers{
+      pools, valid, temp, pages, flags, key_offsets, members, nullptr};
+
+  const int32_t group = a.heads / a.kv_heads;
+  const int32_t parts = a.parts;
+  const int32_t parts_shift =
+      parts == 16 ? 4 : (parts == 8 ? 3 : (parts == 4 ? 2 : 1));
+  const int32_t parts_mask = parts - 1;
+  const int64_t base_tasks = a.rows * a.kv_heads;
+  const int64_t total_jobs = base_tasks << parts_shift;
+
+  float* scratch_states = scratch;
+  float* scratch_stats = scratch_states + total_jobs * kOptHeads * kOptDim;
+  auto* scratch_gates = reinterpret_cast<bfloat16_t*>(
+      scratch_stats + total_jobs * kGlobalStatStride);
+
+  // Contiguous job range per core so consecutive parts of the same owner reuse
+  // metadata, query, query_filter, table_prefix, and batched expand_runs!
+  const int64_t job_begin = (total_jobs * taskId) / taskDim;
+  const int64_t job_end = (total_jobs * (taskId + 1)) / taskDim;
+
+  int64_t job = job_begin;
+  while (job < job_end) {
+    const int64_t task = job >> parts_shift;
+    const int32_t first_part = static_cast<int32_t>(job) & parts_mask;
+    const int64_t task_end_job = (task + 1) << parts_shift;
+    const int64_t run_end_job = std::min(job_end, task_end_job);
+    const int32_t last_part =
+        first_part + static_cast<int32_t>(run_end_job - job);
+    const int64_t row = a.kv_heads == 1 ? task : task / a.kv_heads;
+    const int32_t kv_head =
+        a.kv_heads == 1 ? 0 : static_cast<int32_t>(task % a.kv_heads);
+
+    const bool owns_gate = HasGate && (first_part == 0);
+    __memcpy_async(scalars,
+                   static_cast<const int32_t*>(a.visible.data) + row,
+                   sizeof(int32_t),
+                   GDRAM2NRAM);
+    const int64_t query_offset =
+        row * a.query.stride[0] + kv_head * group * a.query.stride[1];
+    if (group < kOptHeads) {
+      __bang_write_value(query_raw + group * kOptDim,
+                         (kOptHeads - group) * kOptDim,
+                         static_cast<bfloat16_t>(0));
+    }
+    __memcpy_async(query_raw,
+                   static_cast<const bfloat16_t*>(a.query.data) + query_offset,
+                   kOptDim * sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   kOptDim * sizeof(bfloat16_t),
+                   a.query.stride[1] * sizeof(bfloat16_t),
+                   group - 1);
+    if constexpr (HasGate) {
+      if (owns_gate) {
+        const auto* gate_source = static_cast<const bfloat16_t*>(a.gate.data) +
+                                  row * a.gate.stride[0] +
+                                  kv_head * group * a.gate.stride[1];
+        __memcpy_async(prefetched_gate,
+                       gate_source,
+                       kOptDim * sizeof(bfloat16_t),
+                       GDRAM2NRAM,
+                       kOptDim * sizeof(bfloat16_t),
+                       a.gate.stride[1] * sizeof(bfloat16_t),
+                       group - 1);
+      }
+    }
+    const int64_t table_entries =
+        std::min<int64_t>(a.table_columns, kOptTableCapacity);
+    if (table_entries > 0) {
+      const auto* table_source = static_cast<const int32_t*>(a.table.data) +
+                                 (row / a.span) * a.table.stride[0];
+      __memcpy_io1_async(table_prefix,
+                         table_source,
+                         table_entries * sizeof(int32_t),
+                         GDRAM2NRAM);
+    }
+    const int64_t id_first =
+        (static_cast<int64_t>(a.id_columns) * first_part) >> parts_shift;
+    const int64_t id_last =
+        (static_cast<int64_t>(a.id_columns) * last_part) >> parts_shift;
+    const int32_t prefetched_ids = a.id_columns > 0
+                                       ? static_cast<int32_t>(std::min<int64_t>(
+                                             kOptChunkRuns, id_last - id_first))
+                                       : 0;
+    if (prefetched_ids > 0) {
+      const auto* id_src = static_cast<const int32_t*>(a.ids.data) +
+                           row * a.ids.stride[0] + id_first;
+      __memcpy_io1_async(
+          pools, id_src, prefetched_ids * sizeof(int32_t), GDRAM2NRAM);
+    }
+
+    __sync();
+    const int32_t visible = __load_nram(scalars);
+    const bool coalesce_short_parts =
+        visible > 0 && visible <= kFastCompactKeyTile;
+    bool query_filter_ready = false;
+    bool row_gate_ready = false;
+    if (visible > 0) {
+      const int64_t blocks = std::min<int64_t>(
+          a.table_columns,
+          (static_cast<int64_t>(visible) + kOptPageMask) >> kOptPageShift);
+      buffers.table =
+          blocks > 0 && blocks <= kOptTableCapacity ? table_prefix : nullptr;
+    }
+
+    const int32_t complete = visible > 0 ? (visible >> kOptPoolShift) : 0;
+    const bool dense = complete <= a.candidates;
+    const int64_t total = (visible <= 0 || a.table_columns == 0) ? 0
+                          : dense                                ? complete
+                                                                 : a.id_columns;
+    const int32_t limit =
+        visible > 0 ? (dense ? complete - 1 : (visible - 1) >> kOptPoolShift)
+                    : -1;
+
+    // Try batched expand_runs across all parts [first_part, last_part) when
+    // core processes >1 part!
+    const int64_t batch_first_run =
+        coalesce_short_parts ? 0 : (total * first_part) >> parts_shift;
+    const int64_t batch_last_run =
+        coalesce_short_parts ? total : (total * last_part) >> parts_shift;
+    const int64_t batch_span = batch_last_run - batch_first_run;
+    bool batch_expanded = false;
+    if (last_part - first_part > 1 && visible > 0 && !coalesce_short_parts &&
+        batch_span > 0 && batch_span <= kOptChunkRuns) {
+      const bool use_pref =
+          !dense && batch_first_run == id_first && batch_span == prefetched_ids;
+      bool batch_partial = false;
+      const int32_t expanded = opt_expand_runs(a,
+                                               row,
+                                               kv_head,
+                                               visible,
+                                               dense,
+                                               limit,
+                                               batch_first_run,
+                                               static_cast<int32_t>(batch_span),
+                                               use_pref,
+                                               buffers,
+                                               &batch_partial);
+      batch_expanded = (expanded == batch_span) && !batch_partial;
+    }
+
+    for (int32_t part = first_part; part < last_part; ++part) {
+      const bool empty_short_part = coalesce_short_parts && part != parts - 1;
+      const int64_t first_run =
+          coalesce_short_parts ? 0 : (total * part) >> parts_shift;
+      const int64_t last_run = empty_short_part ? 0
+                               : coalesce_short_parts
+                                   ? total
+                                   : (total * (part + 1)) >> parts_shift;
+      const int32_t tail_members =
+          (visible > 0 && part == parts - 1) ? (visible & kOptPoolMask) : 0;
+
+      const bool head_major =
+          opt_compute_part<HasGate>(a,
+                                    row,
+                                    kv_head,
+                                    group,
+                                    visible,
+                                    dense,
+                                    limit,
+                                    first_run,
+                                    last_run,
+                                    tail_members,
+                                    batch_expanded,
+                                    batch_first_run,
+                                    batch_expanded ? 0 : prefetched_ids,
+                                    id_first,
+                                    owns_gate,
+                                    &query_filter_ready,
+                                    &row_gate_ready,
+                                    buffers,
+                                    table_prefix,
+                                    scalars,
+                                    kv_storage,
+                                    filter0,
+                                    filter1,
+                                    query_filter,
+                                    query_raw,
+                                    prefetched_gate,
+                                    probability_raw,
+                                    work,
+                                    scores,
+                                    accum,
+                                    partial,
+                                    running_max,
+                                    denominator,
+                                    new_max,
+                                    correction,
+                                    block_sum,
+                                    exp_sum);
+
+      if (!head_major) {
+        __bang_transpose(partial, accum, kOptDim, kOptHeads);
+      }
+      const float* state = head_major ? accum : partial;
+      const int64_t cur_job = (task << parts_shift) + part;
+      __sync();
+      __memcpy_async(scratch_states + cur_job * kOptHeads * kOptDim,
+                     state,
+                     group * kOptDim * sizeof(float),
+                     NRAM2GDRAM);
+      __memcpy_io1_async(scratch_stats + cur_job * kGlobalStatStride,
+                         stat_line,
+                         2 * kOptHeads * sizeof(float),
+                         NRAM2GDRAM);
+      __sync_io();
+    }
+
+    if constexpr (HasGate) {
+      if (owns_gate) {
+        if (!row_gate_ready) {
+          sigmoid_gate_values(prefetched_gate, work, group * kOptDim);
+          __sync_compute();
+        }
+        __memcpy(scratch_gates + task * kOptHeads * kOptDim,
+                 prefetched_gate,
+                 group * kOptDim * sizeof(bfloat16_t),
+                 NRAM2GDRAM);
+      }
+    }
+    job = run_end_job;
+  }
+
+  __sync();
+  __sync_all_ipu();
+
+  MergeBuffers merge{
+      scores,
+      work,
+      reinterpret_cast<float*>(kv_storage),
+      reinterpret_cast<float*>(kv_storage) + kOptTileKeys * kOptDim,
+      new_max,
+      denominator,
+      accum,
+      query_raw,
+      nullptr,
+      prefetched_gate};
+
+  constexpr int32_t kSlice = 64;
+  constexpr int32_t kSlices = kOptDim / kSlice;  // 4
+  for (int64_t unit = taskId; unit < base_tasks * kSlices; unit += taskDim) {
+    const int64_t task = static_cast<uint64_t>(unit) >> 2;
+    const int32_t slice = static_cast<int32_t>(unit) & 3;
+    const int64_t row = a.kv_heads == 1 ? task : task / a.kv_heads;
+    const int32_t kv_head =
+        a.kv_heads == 1 ? 0 : static_cast<int32_t>(task % a.kv_heads);
+    const int64_t state_begin = task << parts_shift;
+    opt_merge_slice<GDRAM2NRAM, HasGate>(
+        output + (row * a.heads + kv_head * group) * kOptDim + slice * kSlice,
+        scratch_states + state_begin * kOptHeads * kOptDim + slice * kSlice,
+        scratch_stats + state_begin * kGlobalStatStride,
+        scratch_stats + state_begin * kGlobalStatStride + kOptHeads,
+        HasGate ? scratch_gates + task * kOptHeads * kOptDim + slice * kSlice
+                : nullptr,
+        kSlice,
+        parts,
+        group,
+        kOptHeads,
+        kGlobalStatStride,
+        /*reuse_weights=*/false,
+        merge);
+  }
+}
+
+// ============================================================================
+// Mode C: Intra-cluster Multi-Part-Per-Core Split (Union1, ZERO GDRAM scratch,
+// ZERO global barrier).
+// CoresPerOwner in {4, 2, 1}:
+//   - 4: 1 owner/cluster, each core runs parts/4 parts (e.g. verify-k1: 8 rows)
+//   - 2: 2 owners/cluster, each core runs parts/2 parts (e.g. verify-k3, b16:
+//   16 rows)
+//   - 1: 4 owners/cluster, each core runs all parts (e.g. B>=32)
+// ============================================================================
+template <bool HasGate, int32_t CoresPerOwner>
+__mlu_global__ void qsa_fused_fast_cluster(QsaFusedArgs a, bfloat16_t* output) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ uint16_t kv_storage[2 * 2 * kOptTileKeys * kOptDim];
+  __wram__ bfloat16_t filter0[kOptTileKeys * kOptDim];
+  __wram__ bfloat16_t filter1[kOptTileKeys * kOptDim];
+  __wram__ bfloat16_t query_filter[kOptQueryFilterRows * kOptDim];
+  __nram__ uint16_t query_storage[kOptHeads * kOptDim];
+  auto* query_raw = reinterpret_cast<bfloat16_t*>(query_storage);
+  __nram__ bfloat16_t prefetched_gate[kOptHeads * kOptDim];
+  __nram__ uint16_t probability_storage[kOptHeads * kOptTileKeys];
+  auto* probability_raw = reinterpret_cast<bfloat16_t*>(probability_storage);
+  __nram__ float work[kOptHeads * kOptDim];
+  __nram__ float scores[kOptHeads * kOptTileKeys];
+  __nram__ float accum[kOptHeads * kOptDim];
+  __nram__ float partial[kOptHeads * kOptDim];
+  __nram__ int32_t pools[kOptChunkRuns];
+  __nram__ int32_t valid[kOptChunkRuns];
+  __nram__ int32_t temp[kOptChunkRuns + 1];
+  __nram__ int32_t pages[kOptChunkRuns];
+  __nram__ float flags[kOptChunkRuns];
+  __nram__ uint32_t key_offsets[kOptChunkRuns + 1];
+  __nram__ int32_t members[kOptChunkRuns + 1];
+  __nram__ float stat_line[2 * kOptHeads];
+  float* running_max = stat_line;
+  float* denominator = stat_line + kOptHeads;
+  __nram__ float new_max[32];
+  __nram__ float correction[32];
+  __nram__ float block_sum[32];
+  __nram__ float exp_sum[kOptHeads * kOptTileKeys];
+  __nram__ int32_t scalars[32];
+  __nram__ int32_t table_prefix[kOptTableCapacity];
+
+  constexpr int32_t kOwnersPerCluster = 4 / CoresPerOwner;
+  constexpr int32_t kClusterSlots = kOwnersPerCluster * kMaxClusterParts;
+  __mlu_shared__ float cluster_states[kClusterSlots * kOptHeads * kOptDim];
+  __mlu_shared__ float cluster_max[kClusterSlots * kOptHeads];
+  __mlu_shared__ float cluster_sum[kClusterSlots * kOptHeads];
+  __mlu_shared__ bfloat16_t
+      cluster_gates[kOwnersPerCluster * kOptHeads * kOptDim];
+
+  OptRunBuffers buffers{
+      pools, valid, temp, pages, flags, key_offsets, members, nullptr};
+
+  const int32_t group = a.heads / a.kv_heads;
+  const int32_t parts = a.parts;
+  const int32_t parts_shift =
+      parts == 16 ? 4 : (parts == 8 ? 3 : (parts == 4 ? 2 : 1));
+  const int32_t parts_per_core = parts / CoresPerOwner;
+  const int64_t base_tasks = a.rows * a.kv_heads;
+  const int64_t core_jobs = base_tasks * CoresPerOwner;
+
+  const int32_t local_core = static_cast<uint32_t>(taskId) & 3u;
+  const int32_t cluster_base_id = static_cast<uint32_t>(taskId) & ~3u;
+  const int32_t local_owner = local_core / CoresPerOwner;
+  const int32_t local_sub = local_core % CoresPerOwner;
+
+  MergeBuffers merge{
+      scores,
+      work,
+      reinterpret_cast<float*>(kv_storage),
+      reinterpret_cast<float*>(kv_storage) + kOptTileKeys * kOptDim,
+      new_max,
+      denominator,
+      accum,
+      query_raw,
+      nullptr,
+      prefetched_gate};
+
+  constexpr int32_t kWidth = kOptDim / CoresPerOwner;  // 64, 128, or 256
+  constexpr int32_t kSlices = CoresPerOwner;           // 4, 2, or 1
+
+  for (int64_t first = 0; first < core_jobs; first += taskDim) {
+    const int64_t cjob = first + taskId;
+    bool row_gate_ready = false;
+    if (cjob < core_jobs) {
+      const int64_t task = cjob / CoresPerOwner;
+      const int32_t first_part = local_sub * parts_per_core;
+      const int32_t last_part = first_part + parts_per_core;
+      const int64_t row = a.kv_heads == 1 ? task : task / a.kv_heads;
+      const int32_t kv_head =
+          a.kv_heads == 1 ? 0 : static_cast<int32_t>(task % a.kv_heads);
+      const bool owns_gate = HasGate && (local_sub == 0);
+
+      __memcpy_async(scalars,
+                     static_cast<const int32_t*>(a.visible.data) + row,
+                     sizeof(int32_t),
+                     GDRAM2NRAM);
+      const int64_t query_offset =
+          row * a.query.stride[0] + kv_head * group * a.query.stride[1];
+      if (group < kOptHeads) {
+        __bang_write_value(query_raw + group * kOptDim,
+                           (kOptHeads - group) * kOptDim,
+                           static_cast<bfloat16_t>(0));
+      }
+      __memcpy_async(
+          query_raw,
+          static_cast<const bfloat16_t*>(a.query.data) + query_offset,
+          kOptDim * sizeof(bfloat16_t),
+          GDRAM2NRAM,
+          kOptDim * sizeof(bfloat16_t),
+          a.query.stride[1] * sizeof(bfloat16_t),
+          group - 1);
+      if constexpr (HasGate) {
+        if (owns_gate) {
+          const auto* gate_source =
+              static_cast<const bfloat16_t*>(a.gate.data) +
+              row * a.gate.stride[0] + kv_head * group * a.gate.stride[1];
+          __memcpy_async(prefetched_gate,
+                         gate_source,
+                         kOptDim * sizeof(bfloat16_t),
+                         GDRAM2NRAM,
+                         kOptDim * sizeof(bfloat16_t),
+                         a.gate.stride[1] * sizeof(bfloat16_t),
+                         group - 1);
+        }
+      }
+      const int64_t table_entries =
+          std::min<int64_t>(a.table_columns, kOptTableCapacity);
+      if (table_entries > 0) {
+        const auto* table_source = static_cast<const int32_t*>(a.table.data) +
+                                   (row / a.span) * a.table.stride[0];
+        __memcpy_io1_async(table_prefix,
+                           table_source,
+                           table_entries * sizeof(int32_t),
+                           GDRAM2NRAM);
+      }
+      const int64_t id_first =
+          (static_cast<int64_t>(a.id_columns) * first_part) >> parts_shift;
+      const int64_t id_last =
+          (static_cast<int64_t>(a.id_columns) * last_part) >> parts_shift;
+      const int32_t prefetched_ids =
+          a.id_columns > 0 ? static_cast<int32_t>(std::min<int64_t>(
+                                 kOptChunkRuns, id_last - id_first))
+                           : 0;
+      if (prefetched_ids > 0) {
+        const auto* id_src = static_cast<const int32_t*>(a.ids.data) +
+                             row * a.ids.stride[0] + id_first;
+        __memcpy_io1_async(
+            pools, id_src, prefetched_ids * sizeof(int32_t), GDRAM2NRAM);
+      }
+
+      __sync();
+      const int32_t visible = __load_nram(scalars);
+      const bool coalesce_short_parts =
+          visible > 0 && visible <= kFastCompactKeyTile;
+      bool query_filter_ready = false;
+      if (visible > 0) {
+        const int64_t blocks = std::min<int64_t>(
+            a.table_columns,
+            (static_cast<int64_t>(visible) + kOptPageMask) >> kOptPageShift);
+        buffers.table =
+            blocks > 0 && blocks <= kOptTableCapacity ? table_prefix : nullptr;
+      }
+
+      const int32_t complete = visible > 0 ? (visible >> kOptPoolShift) : 0;
+      const bool dense = complete <= a.candidates;
+      const int64_t total = (visible <= 0 || a.table_columns == 0) ? 0
+                            : dense                                ? complete
+                                    : a.id_columns;
+      const int32_t limit =
+          visible > 0 ? (dense ? complete - 1 : (visible - 1) >> kOptPoolShift)
+                      : -1;
+
+      const int64_t batch_first_run =
+          coalesce_short_parts ? 0 : (total * first_part) >> parts_shift;
+      const int64_t batch_last_run =
+          coalesce_short_parts ? total : (total * last_part) >> parts_shift;
+      const int64_t batch_span = batch_last_run - batch_first_run;
+      bool batch_expanded = false;
+      if (parts_per_core > 1 && visible > 0 && !coalesce_short_parts &&
+          batch_span > 0 && batch_span <= kOptChunkRuns) {
+        const bool use_pref = !dense && batch_first_run == id_first &&
+                              batch_span == prefetched_ids;
+        bool batch_partial = false;
+        const int32_t expanded =
+            opt_expand_runs(a,
+                            row,
+                            kv_head,
+                            visible,
+                            dense,
+                            limit,
+                            batch_first_run,
+                            static_cast<int32_t>(batch_span),
+                            use_pref,
+                            buffers,
+                            &batch_partial);
+        batch_expanded = (expanded == batch_span) && !batch_partial;
+      }
+
+      for (int32_t part = first_part; part < last_part; ++part) {
+        const bool empty_short_part = coalesce_short_parts && part != parts - 1;
+        const int64_t first_run =
+            coalesce_short_parts ? 0 : (total * part) >> parts_shift;
+        const int64_t last_run = empty_short_part ? 0
+                                 : coalesce_short_parts
+                                     ? total
+                                     : (total * (part + 1)) >> parts_shift;
+        const int32_t tail_members =
+            (visible > 0 && part == parts - 1) ? (visible & kOptPoolMask) : 0;
+
+        const bool head_major =
+            opt_compute_part<HasGate>(a,
+                                      row,
+                                      kv_head,
+                                      group,
+                                      visible,
+                                      dense,
+                                      limit,
+                                      first_run,
+                                      last_run,
+                                      tail_members,
+                                      batch_expanded,
+                                      batch_first_run,
+                                      batch_expanded ? 0 : prefetched_ids,
+                                      id_first,
+                                      owns_gate,
+                                      &query_filter_ready,
+                                      &row_gate_ready,
+                                      buffers,
+                                      table_prefix,
+                                      scalars,
+                                      kv_storage,
+                                      filter0,
+                                      filter1,
+                                      query_filter,
+                                      query_raw,
+                                      prefetched_gate,
+                                      probability_raw,
+                                      work,
+                                      scores,
+                                      accum,
+                                      partial,
+                                      running_max,
+                                      denominator,
+                                      new_max,
+                                      correction,
+                                      block_sum,
+                                      exp_sum);
+
+        if (!head_major) {
+          __bang_transpose(partial, accum, kOptDim, kOptHeads);
+        }
+        const float* state = head_major ? accum : partial;
+        const int32_t slot = local_owner * parts + part;
+        __sync();
+        __memcpy(cluster_states + slot * kOptHeads * kOptDim,
+                 state,
+                 group * kOptDim * sizeof(float),
+                 NRAM2SRAM);
+        __memcpy(cluster_max + slot * kOptHeads,
+                 running_max,
+                 group * sizeof(float),
+                 NRAM2SRAM);
+        __memcpy(cluster_sum + slot * kOptHeads,
+                 denominator,
+                 group * sizeof(float),
+                 NRAM2SRAM);
+        if (part + 1 < last_part) {
+          __sync_move();
+        }
+      }
+
+      if constexpr (HasGate) {
+        if (owns_gate) {
+          if (!row_gate_ready) {
+            sigmoid_gate_values(prefetched_gate, work, group * kOptDim);
+            row_gate_ready = true;
+          }
+          __sync_compute();
+          __memcpy(cluster_gates + local_owner * kOptHeads * kOptDim,
+                   prefetched_gate,
+                   group * kOptDim * sizeof(bfloat16_t),
+                   NRAM2SRAM);
+        }
+      }
+    }
+
+    if constexpr (CoresPerOwner > 1) {
+      __sync_all_ipu_within_cluster();
+    } else {
+      __sync();
+    }
+
+    // Merge: each core merges ONE slice of its assigned owner (kWidth =
+    // 64/128/256).
+    const int64_t owner_cjob =
+        first + cluster_base_id + local_owner * CoresPerOwner;
+    if (owner_cjob < core_jobs) {
+      const int64_t task = owner_cjob / CoresPerOwner;
+      const int64_t row = a.kv_heads == 1 ? task : task / a.kv_heads;
+      const int32_t kv_head =
+          a.kv_heads == 1 ? 0 : static_cast<int32_t>(task % a.kv_heads);
+      const int32_t slice = local_sub;
+      opt_merge_slice<SRAM2NRAM, HasGate>(
+          output + (row * a.heads + kv_head * group) * kOptDim + slice * kWidth,
+          cluster_states + local_owner * parts * kOptHeads * kOptDim +
+              slice * kWidth,
+          cluster_max + local_owner * parts * kOptHeads,
+          cluster_sum + local_owner * parts * kOptHeads,
+          HasGate ? cluster_gates + local_owner * kOptHeads * kOptDim +
+                        slice * kWidth
+                  : nullptr,
+          kWidth,
+          parts,
+          group,
+          kOptHeads,
+          /*stat_stride=*/0,
+          /*reuse_weights=*/false,
+          merge);
+    }
+
+    if constexpr (CoresPerOwner > 1) {
+      __sync_all_ipu_within_cluster();
+    } else {
+      __sync();
+    }
+  }
+}
+
+bool use_global_schedule(const QsaFusedArgs& args) {
+  const int64_t owners = args.rows * args.kv_heads;
+  if (args.parts <= 4) {
+    return false;
+  }
+  // Small batch (owners <= 4): spread across 2/4/8 clusters for low latency.
+  // owners == 12 (verify-k2): 96 parts / 32 cores = 3 parts/core (0 idle
+  // cores).
+  return owners <= 4 || (owners == 12 && args.parts == 8);
+}
+
+}  // namespace
+
+int64_t fast_opt_scratch_floats(const QsaFusedArgs& args) {
+  if (!use_global_schedule(args)) {
+    return 0;
+  }
+  const int64_t owners = args.rows * args.kv_heads;
+  const int64_t total_jobs = owners * args.parts;
+  const int64_t state_floats = total_jobs * kOptHeads * kOptDim;
+  const int64_t stat_floats = total_jobs * kGlobalStatStride;
+  const int64_t gate_floats =
+      args.gate.data != nullptr ? (owners * kOptHeads * kOptDim) / 2 : 0;
+  return state_floats + stat_floats + gate_floats;
+}
+
+void launch_fast_opt(cnrtQueue_t queue,
+                     const QsaFusedArgs& args,
+                     void* output,
+                     float* scratch) {
+  auto* out = static_cast<bfloat16_t*>(output);
+  const int64_t owners = args.rows * args.kv_heads;
+  const bool has_gate = args.gate.data != nullptr;
+
+  if (use_global_schedule(args)) {
+    const int64_t total_jobs = owners * args.parts;
+    int32_t active_clusters = static_cast<int32_t>(
+        (total_jobs + args.cluster_cores - 1) / args.cluster_cores);
+    cnrtFunctionType_t utype = args.union_type;
+    int32_t launch_cores = args.launch_cores;
+    if (active_clusters <= 2 && args.launch_cores >= 8) {
+      utype = cnrtFuncTypeUnion2;
+      launch_cores = 8;
+    } else if (active_clusters <= 4 && args.launch_cores >= 16) {
+      utype = cnrtFuncTypeUnion4;
+      launch_cores = 16;
+    } else {
+      utype = args.union_type;
+      launch_cores = args.launch_cores;
+    }
+    cnrtDim3_t launch = {static_cast<uint32_t>(launch_cores), 1, 1};
+    if (has_gate) {
+      qsa_fused_fast_global<true><<<launch, utype, queue>>>(args, out, scratch);
+    } else {
+      qsa_fused_fast_global<false>
+          <<<launch, utype, queue>>>(args, out, scratch);
+    }
+    return;
+  }
+
+  // Cluster mode (Union1, zero GDRAM scratch, zero global barrier).
+  // Clamp cores_per_owner to args.parts so each core always executes >= 1 part.
+  const int32_t max_cpo = std::min(args.parts, args.cluster_cores);
+  const int32_t cores_per_owner =
+      (owners * max_cpo <= args.launch_cores)
+          ? max_cpo
+          : (owners * 2 <= args.launch_cores && args.parts >= 2 ? 2 : 1);
+  const int64_t core_jobs = owners * cores_per_owner;
+  const int64_t clusters_needed =
+      (core_jobs + args.cluster_cores - 1) / args.cluster_cores;
+  const int32_t active_cores = static_cast<int32_t>(std::min<int64_t>(
+      args.launch_cores,
+      std::max<int64_t>(1, clusters_needed) * args.cluster_cores));
+  cnrtDim3_t launch = {static_cast<uint32_t>(active_cores), 1, 1};
+
+  if (cores_per_owner == 4) {
+    if (has_gate) {
+      qsa_fused_fast_cluster<true, 4>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else {
+      qsa_fused_fast_cluster<false, 4>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    }
+  } else if (cores_per_owner == 2) {
+    if (has_gate) {
+      qsa_fused_fast_cluster<true, 2>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else {
+      qsa_fused_fast_cluster<false, 2>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    }
+  } else {
+    if (has_gate) {
+      qsa_fused_fast_cluster<true, 1>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else {
+      qsa_fused_fast_cluster<false, 1>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    }
+  }
+}
+
+}  // namespace xllm::kernel::mlu::bangc

@@ -1,0 +1,1686 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include "kernels/mlu/bangc/src/qwen4_hc_bw/hc_dispatch.h"
+#include "kernels/mlu/bangc/src/qwen4_hc_bw/hc_primitives.h"
+
+namespace {
+
+using namespace hc;
+
+__nram__ int8_t nram_buf[496 * 1024];
+__mlu_shared__ int8_t sram_buf[1984 * 1024];
+__wram__ int8_t wram_buf[512 * 1024];
+
+__mlu_func__ inline void ld_nram_1d_io0_trans(void *dst, const void *src, int bytes) {
+  __asm__ volatile(
+      "ld.async.nram.gdram.io0.scmtransient [%[d]], [%[s]], %[sz];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(bytes));
+}
+
+__mlu_func__ inline void st_nram_1d_io1_trans(void *dst, const void *src, int bytes) {
+  __asm__ volatile(
+      "st.async.gdram.nram.io1.dcmtransient [%[d]], [%[s]], %[sz];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(bytes));
+}
+
+__mlu_func__ inline void ld_sram_1d_io0_trans(void *dst, const void *src, int bytes) {
+  __asm__ volatile(
+      "ld.async.sram.gdram.io0.scmtransient [%[d]], [%[s]], %[sz];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(bytes));
+}
+
+__mlu_func__ inline void st_sram_1d_io1_trans(void *dst, const void *src, int bytes) {
+  __asm__ volatile(
+      "st.async.gdram.sram.io1.dcmtransient [%[d]], [%[s]], %[sz];\n\t"
+      :: [d] "r"(dst), [s] "r"(src), [sz] "r"(bytes));
+}
+
+// Helper: Pure BF16+FP32 Combine + Exact BF16(Y) + HC RMSNorm for md rows (supports in-place outY == inX when !kFirst)
+template <int H, bool kHasB, bool kHasJ, bool kWriteY, bool kFirst, bool kPrecomputedJ = false>
+__mlu_func__ inline void combnorm_rows(
+    bfloat16_t *outY,
+    bfloat16_t *outN,
+    const bfloat16_t *inX,
+    const bfloat16_t *inB,
+    const bfloat16_t *inJ,
+    const float *n_nw,
+    float *x_f32,
+    float *sq_f32,
+    float *b_f32,
+    float *red,
+    float *ss,
+    float *j_f32,
+    int md) {
+  constexpr int W4 = 4 * H;
+  constexpr float kInvH = 1.0f / (float)H;
+
+  if constexpr (kHasJ && !kPrecomputedJ) {
+    __bang_bfloat162float(j_f32, inJ, 16);
+    compute_gain_f32(j_f32, 16);
+  }
+
+  for (int r = 0; r < md; ++r) {
+    if constexpr (kFirst) {
+      const bfloat16_t *er = inX + r * H;
+      if constexpr (kWriteY) {
+        for (int s = 0; s < 4; ++s) {
+          __memcpy_async(outY + r * W4 + s * H, er, H * sizeof(bfloat16_t), NRAM2NRAM);
+        }
+      }
+      __bang_bfloat162float(x_f32, er, H);
+      __bang_mul(sq_f32, x_f32, x_f32, H);
+      __bang_sumpool(red, sq_f32, 32, 1, H / 32, 1, H / 32, H / 32, 1);
+      __bang_sumpool(ss, red, 1, 1, 32, 1, 32, 32, 1);
+      bang::experimental::fusor<float>(ss, ss, 16).mul(kInvH).add(1e-6f).rsqrt();
+      __sync_compute();
+      float rs = __load_nram(ss);
+      __bang_mul_scalar(x_f32, x_f32, rs, H);
+      for (int s = 0; s < 4; ++s) {
+        bang::experimental::fusor<float>(outN + r * W4 + s * H, x_f32, H)
+            .mul(const_cast<float *>(n_nw + s * H))
+            .add(x_f32)
+            .cvt_rn<bfloat16_t>();
+      }
+    } else {
+      if constexpr (kHasB) {
+        __bang_bfloat162float(b_f32, inB + r * H, H);
+        __bang_bfloat162float(x_f32, inX + r * W4, W4);
+        bfloat16_t *yr = kWriteY ? (outY + r * W4) : (outN + r * W4);
+        if constexpr (kHasJ) {
+          float g0 = __load_nram(j_f32 + r * 4 + 0);
+          float g1 = __load_nram(j_f32 + r * 4 + 1);
+          float g2 = __load_nram(j_f32 + r * 4 + 2);
+          float g3 = __load_nram(j_f32 + r * 4 + 3);
+          bang::experimental::fusor<float>(yr + 0 * H, b_f32, H).mul(g0).add(x_f32 + 0 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yr + 1 * H, b_f32, H).mul(g1).add(x_f32 + 1 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yr + 2 * H, b_f32, H).mul(g2).add(x_f32 + 2 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yr + 3 * H, b_f32, H).mul(g3).add(x_f32 + 3 * H).cvt_rn<bfloat16_t>();
+        } else {
+          bang::experimental::fusor<float>(yr + 0 * H, b_f32, H).mul(1.0f).add(x_f32 + 0 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yr + 1 * H, b_f32, H).mul(1.0f).add(x_f32 + 1 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yr + 2 * H, b_f32, H).mul(1.0f).add(x_f32 + 2 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yr + 3 * H, b_f32, H).mul(1.0f).add(x_f32 + 3 * H).cvt_rn<bfloat16_t>();
+        }
+        // Exact BF16 semantics: widen BF16 Y back to FP32 for RMSNorm!
+        __bang_bfloat162float(x_f32, yr, W4);
+      } else {
+        __bang_bfloat162float(x_f32, inX + r * W4, W4);
+      }
+      // 4-stream FP32 sumsq in 2 long-vector sumpools!
+      __bang_mul(sq_f32, x_f32, x_f32, W4);
+      __bang_sumpool(red, sq_f32, 32, 4, H / 32, 1, H / 32, H / 32, 1);
+      __bang_sumpool(ss, red, 1, 4, 32, 1, 32, 32, 1);
+      bang::experimental::fusor<float>(ss, ss, 16).mul(kInvH).add(1e-6f).rsqrt();
+      __sync_compute();
+      for (int s = 0; s < 4; ++s) {
+        float rs = __load_nram(ss + s);
+        __bang_mul_scalar(x_f32 + s * H, x_f32 + s * H, rs, H);
+      }
+      // Exact HC RMSNorm affine: N = BF16(unit + unit * FP32(w)) in 1 fused pass!
+      bang::experimental::fusor<float>(outN + r * W4, x_f32, W4)
+          .mul(const_cast<float *>(n_nw))
+          .add(x_f32)
+          .cvt_rn<bfloat16_t>();
+    }
+  }
+}
+
+// 2-row batched Combine + Exact BF16(Y) + HC RMSNorm (halves __sync_compute() stalls & doubles vector lengths!)
+template <int H, bool kHasB, bool kHasJ, bool kWriteY, bool kFirst, bool kPrecomputedJ = false>
+__mlu_func__ inline void combnorm_rows2(
+    bfloat16_t *outY,
+    bfloat16_t *outN,
+    const bfloat16_t *inX,
+    const bfloat16_t *inB,
+    const bfloat16_t *inJ,
+    const float *n_nw,
+    float *x_f32,
+    float *sq_f32,
+    float *b_f32,
+    float *red,
+    float *ss,
+    float *j_f32) {
+  constexpr int W4 = 4 * H;
+  constexpr int W8 = 8 * H;
+  constexpr float kInvH = 1.0f / (float)H;
+
+  if constexpr (kHasJ && !kPrecomputedJ) {
+    __bang_bfloat162float(j_f32, inJ, 16);
+    compute_gain_f32(j_f32, 16);
+  }
+
+  if constexpr (kFirst) {
+    if constexpr (kWriteY) {
+      for (int r = 0; r < 2; ++r) {
+        const bfloat16_t *er = inX + r * H;
+        for (int s = 0; s < 4; ++s) {
+          __memcpy_async(outY + r * W4 + s * H, er, H * sizeof(bfloat16_t), NRAM2NRAM);
+        }
+      }
+    }
+    __bang_bfloat162float(x_f32, inX, 2 * H);
+    __bang_mul(sq_f32, x_f32, x_f32, 2 * H);
+    __bang_sumpool(red, sq_f32, 32, 2, H / 32, 1, H / 32, H / 32, 1);
+    __bang_sumpool(ss, red, 1, 2, 32, 1, 32, 32, 1);
+    bang::experimental::fusor<float>(ss, ss, 16).mul(kInvH).add(1e-6f).rsqrt();
+    __sync_compute();
+    for (int r = 0; r < 2; ++r) {
+      float rs = __load_nram(ss + r);
+      float *xr = x_f32 + r * H;
+      __bang_mul_scalar(xr, xr, rs, H);
+      for (int s = 0; s < 4; ++s) {
+        bang::experimental::fusor<float>(outN + r * W4 + s * H, xr, H)
+            .mul(const_cast<float *>(n_nw + s * H))
+            .add(xr)
+            .cvt_rn<bfloat16_t>();
+      }
+    }
+  } else {
+    if constexpr (kHasB) {
+      __bang_bfloat162float(b_f32, inB, 2 * H);
+      __bang_bfloat162float(x_f32, inX, W8);
+      bfloat16_t *yr = kWriteY ? outY : outN;
+      if constexpr (kHasJ) {
+        if constexpr (!kPrecomputedJ) {
+          __sync_compute();
+        }
+        for (int r = 0; r < 2; ++r) {
+          float *xr = x_f32 + r * W4;
+          float *br = b_f32 + r * H;
+          bfloat16_t *yrr = yr + r * W4;
+          float g0 = __load_nram(j_f32 + r * 4 + 0);
+          float g1 = __load_nram(j_f32 + r * 4 + 1);
+          float g2 = __load_nram(j_f32 + r * 4 + 2);
+          float g3 = __load_nram(j_f32 + r * 4 + 3);
+          bang::experimental::fusor<float>(yrr + 0 * H, br, H).mul(g0).add(xr + 0 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yrr + 1 * H, br, H).mul(g1).add(xr + 1 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yrr + 2 * H, br, H).mul(g2).add(xr + 2 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yrr + 3 * H, br, H).mul(g3).add(xr + 3 * H).cvt_rn<bfloat16_t>();
+        }
+      } else {
+        for (int r = 0; r < 2; ++r) {
+          float *xr = x_f32 + r * W4;
+          float *br = b_f32 + r * H;
+          bfloat16_t *yrr = yr + r * W4;
+          bang::experimental::fusor<float>(yrr + 0 * H, br, H).mul(1.0f).add(xr + 0 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yrr + 1 * H, br, H).mul(1.0f).add(xr + 1 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yrr + 2 * H, br, H).mul(1.0f).add(xr + 2 * H).cvt_rn<bfloat16_t>();
+          bang::experimental::fusor<float>(yrr + 3 * H, br, H).mul(1.0f).add(xr + 3 * H).cvt_rn<bfloat16_t>();
+        }
+      }
+      __bang_bfloat162float(x_f32, yr, W8);
+    } else {
+      __bang_bfloat162float(x_f32, inX, W8);
+    }
+    __bang_mul(sq_f32, x_f32, x_f32, W8);
+    __bang_sumpool(red, sq_f32, 32, 8, H / 32, 1, H / 32, H / 32, 1);
+    __bang_sumpool(ss, red, 1, 8, 32, 1, 32, 32, 1);
+    bang::experimental::fusor<float>(ss, ss, 16).mul(kInvH).add(1e-6f).rsqrt();
+    __sync_compute();
+    for (int s = 0; s < 8; ++s) {
+      float rs = __load_nram(ss + s);
+      __bang_mul_scalar(x_f32 + s * H, x_f32 + s * H, rs, H);
+    }
+    bang::experimental::fusor<float>(outN, x_f32, W4)
+        .mul(const_cast<float *>(n_nw))
+        .add(x_f32)
+        .cvt_rn<bfloat16_t>();
+    bang::experimental::fusor<float>(outN + W4, x_f32 + W4, W4)
+        .mul(const_cast<float *>(n_nw))
+        .add(x_f32 + W4)
+        .cvt_rn<bfloat16_t>();
+  }
+}
+
+// 3-row batched Qwen4 Combine + Exact BF16(Y) + HC RMSNorm (for M >= 16384: ONE __sync_compute() for 12 streams!)
+template <bool kHasB, bool kHasJ, bool kWriteY, bool kPrecomputedJ = false>
+__mlu_func__ inline void combnorm_qwen4_rows3(
+    bfloat16_t *outY,
+    bfloat16_t *outN,
+    const bfloat16_t *inX,
+    const bfloat16_t *inB,
+    const bfloat16_t *inJ,
+    const float *n_nw,
+    float *x_f32,
+    float *sq_f32,
+    float *red,
+    float *ss,
+    float *j_f32) {
+  constexpr int H = 2048;
+  constexpr int W4 = 4 * H;
+  constexpr int W12 = 12 * H;
+  constexpr float kInvH = 1.0f / (float)H;
+
+  if constexpr (kHasJ && !kPrecomputedJ) {
+    __bang_bfloat162float(j_f32, inJ, 16);
+    compute_gain_f32(j_f32, 16);
+  }
+  if constexpr (kHasB) {
+    float *b_f32 = sq_f32;  // 3 * 2048 * 4 = 24 KiB <= 32 KiB sq_f32!
+    __bang_bfloat162float(b_f32, inB, 3 * H);
+    __bang_bfloat162float(x_f32, inX, W12);
+    bfloat16_t *yr = kWriteY ? outY : outN;
+    if constexpr (kHasJ) {
+      if constexpr (!kPrecomputedJ) __sync_compute();
+      for (int r = 0; r < 3; ++r) {
+        float *xr = x_f32 + r * W4;
+        float *br = b_f32 + r * H;
+        bfloat16_t *yrr = yr + r * W4;
+        float g0 = __load_nram(j_f32 + r * 4 + 0);
+        float g1 = __load_nram(j_f32 + r * 4 + 1);
+        float g2 = __load_nram(j_f32 + r * 4 + 2);
+        float g3 = __load_nram(j_f32 + r * 4 + 3);
+        bang::experimental::fusor<float>(yrr + 0 * H, br, H).mul(g0).add(xr + 0 * H).cvt_rn<bfloat16_t>();
+        bang::experimental::fusor<float>(yrr + 1 * H, br, H).mul(g1).add(xr + 1 * H).cvt_rn<bfloat16_t>();
+        bang::experimental::fusor<float>(yrr + 2 * H, br, H).mul(g2).add(xr + 2 * H).cvt_rn<bfloat16_t>();
+        bang::experimental::fusor<float>(yrr + 3 * H, br, H).mul(g3).add(xr + 3 * H).cvt_rn<bfloat16_t>();
+      }
+    } else {
+      for (int r = 0; r < 3; ++r) {
+        float *xr = x_f32 + r * W4;
+        float *br = b_f32 + r * H;
+        bfloat16_t *yrr = yr + r * W4;
+        bang::experimental::fusor<float>(yrr + 0 * H, br, H).mul(1.0f).add(xr + 0 * H).cvt_rn<bfloat16_t>();
+        bang::experimental::fusor<float>(yrr + 1 * H, br, H).mul(1.0f).add(xr + 1 * H).cvt_rn<bfloat16_t>();
+        bang::experimental::fusor<float>(yrr + 2 * H, br, H).mul(1.0f).add(xr + 2 * H).cvt_rn<bfloat16_t>();
+        bang::experimental::fusor<float>(yrr + 3 * H, br, H).mul(1.0f).add(xr + 3 * H).cvt_rn<bfloat16_t>();
+      }
+    }
+    __bang_bfloat162float(x_f32, yr, W12);
+  } else {
+    __bang_bfloat162float(x_f32, inX, W12);
+  }
+  for (int r = 0; r < 3; ++r) {
+    __bang_mul(sq_f32, x_f32 + r * W4, x_f32 + r * W4, W4);
+    __bang_sumpool(red + r * 128, sq_f32, 32, 4, H / 32, 1, H / 32, H / 32, 1);
+  }
+  __bang_sumpool(ss, red, 1, 12, 32, 1, 32, 32, 1);
+  bang::experimental::fusor<float>(ss, ss, 16).mul(kInvH).add(1e-6f).rsqrt();
+  __sync_compute();
+  for (int s = 0; s < 12; ++s) {
+    float rs = __load_nram(ss + s);
+    __bang_mul_scalar(x_f32 + s * H, x_f32 + s * H, rs, H);
+  }
+  for (int r = 0; r < 3; ++r) {
+    bang::experimental::fusor<float>(outN + r * W4, x_f32 + r * W4, W4)
+        .mul(const_cast<float *>(n_nw))
+        .add(x_f32 + r * W4)
+        .cvt_rn<bfloat16_t>();
+  }
+}
+
+template <bool kHasB, bool kHasJ, bool kWriteY, bool kPacked>
+__mlu_global__ void hc_bw_prefill_combnorm_qwen4_hybrid3_kernel(
+    const bfloat16_t *__restrict__ X,
+    const bfloat16_t *__restrict__ B,
+    const bfloat16_t *__restrict__ J_prev,
+    const float *__restrict__ norm_w_flat_f32,
+    bfloat16_t *__restrict__ Y,
+    bfloat16_t *__restrict__ N_out,
+    int M,
+    int j_stride) {
+  constexpr int H = 2048;
+  constexpr int W4 = 4 * H;
+  constexpr int BM_MPU = 12;
+  constexpr int TM_IPU = 3;
+  constexpr int kBlkRows = BM_MPU + 4 * TM_IPU;  // 24
+  constexpr int kYRowElems = kPacked ? (5 * H) : (4 * H);
+
+  const int cl = clusterId;
+  const int total_blks = M / kBlkRows;
+  const int my_waves = (total_blks > cl) ? ((total_blks - 1 - cl) / 8 + 1) : 0;
+  const int m_done = total_blks * kBlkRows;
+
+  constexpr int kSramInX = BM_MPU * W4 * 2;
+  constexpr int kSramInB = kHasB ? (BM_MPU * H * 2) : 0;
+  constexpr int kSramInJ = kHasJ ? 256 : 0;
+  constexpr int kSramInStride = (kSramInX + kSramInB + kSramInJ + 63) & ~63;
+  constexpr int kSramOutY = kWriteY ? (BM_MPU * W4 * 2) : 0;
+  constexpr int kSramOutN = BM_MPU * W4 * 2;
+  constexpr int kSramOutStride = (kSramOutY + kSramOutN + 63) & ~63;
+  constexpr int kSramOutBase = 2 * kSramInStride;
+  static_assert(kSramOutBase + 2 * kSramOutStride <= 1984 * 1024, "qwen4 hybrid3 SRAM overflow");
+
+  auto get_sram_Xin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramInStride); };
+  auto get_sram_Bin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramInStride + kSramInX); };
+  auto get_sram_Jin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramInStride + kSramInX + kSramInB); };
+  auto get_sram_Yout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramOutBase + s * kSramOutStride); };
+  auto get_sram_Nout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramOutBase + s * kSramOutStride + kSramOutY); };
+
+  if (__is_mpu()) {
+    if (my_waves <= 0) return;
+    auto mpu_load = [&](int slot, int blk_id) {
+      const int m0 = blk_id * kBlkRows;
+      ld_sram_1d_io0_trans(get_sram_Xin(slot), X + (int64_t)m0 * W4, kSramInX);
+      if constexpr (kHasB) ld_sram_1d_io0_trans(get_sram_Bin(slot), B + (int64_t)m0 * H, kSramInB);
+      if constexpr (kHasJ) {
+        if (j_stride == 4) ld_sram_1d_io0_trans(get_sram_Jin(slot), J_prev + (int64_t)m0 * 4, BM_MPU * 8);
+        else mpu_ld_sram_2d_io0<false>(get_sram_Jin(slot), J_prev + (int64_t)m0 * j_stride, 8, 8, j_stride * 2, BM_MPU - 1);
+      }
+      barrier_arrive_local_pio0_5(20 + slot);
+    };
+    auto mpu_store = [&](int slot, int blk_id) {
+      const int m0 = blk_id * kBlkRows;
+      if constexpr (kWriteY) {
+        if constexpr (kPacked) mpu_st_sram_2d_io1<true>(Y + (int64_t)m0 * kYRowElems, get_sram_Yout(slot), W4 * 2, kYRowElems * 2, W4 * 2, BM_MPU - 1);
+        else st_sram_1d_io1_trans(Y + (int64_t)m0 * W4, get_sram_Yout(slot), kSramOutY);
+      }
+      st_sram_1d_io1_trans(N_out + (int64_t)m0 * W4, get_sram_Nout(slot), kSramOutN);
+    };
+    mpu_load(0, cl);
+    if (my_waves > 1) mpu_load(1, cl + 8);
+    for (int w = 0; w < my_waves; ++w) {
+      const int cur = w & 1;
+      barrier_sync_local_cio0_cio1_5(22 + cur);
+      mpu_store(cur, cl + w * 8);
+      if (w + 2 < my_waves) {
+        barrier_arrive_local_pio1_5(24 + cur);
+        mpu_load(cur, cl + (w + 2) * 8);
+      }
+    }
+    __sync_io();
+    return;
+  }
+
+  const int cid = coreId;
+  const int gcore = cl * 4 + cid;
+  constexpr int kNwBytes = W4 * 4;
+  constexpr int kXdBytes = 3 * W4 * 2;
+  constexpr int kBdBytes = kHasB ? (3 * H * 2) : 64;
+  constexpr int kJdBytes = 64;
+  constexpr int kNdBytes = 3 * W4 * 2;
+  constexpr int kOffNw = 0;
+  constexpr int kOffXd0 = (kOffNw + kNwBytes + 63) & ~63;
+  constexpr int kOffXd1 = kOffXd0 + kXdBytes;
+  constexpr int kOffBd0 = (kOffXd1 + kXdBytes + 63) & ~63;
+  constexpr int kOffBd1 = kOffBd0 + kBdBytes;
+  constexpr int kOffJd0 = (kOffBd1 + kBdBytes + 63) & ~63;
+  constexpr int kOffJd1 = kOffJd0 + kJdBytes;
+  constexpr int kOffNd0 = (kOffJd1 + kJdBytes + 63) & ~63;
+  constexpr int kOffNd1 = kOffNd0 + kNdBytes;
+  constexpr int kOffXm = (kOffNd1 + kNdBytes + 63) & ~63;
+  constexpr int kOffBm = (kOffXm + kXdBytes + 63) & ~63;
+  constexpr int kOffJm = (kOffBm + kBdBytes + 63) & ~63;
+  constexpr int kOffNm = (kOffJm + 128 + 63) & ~63;
+  constexpr int kOffXf32 = (kOffNm + kNdBytes + 63) & ~63;
+  constexpr int kOffSqf32 = kOffXf32 + 3 * W4 * 4;
+  constexpr int kOffRed = kOffSqf32 + W4 * 4;
+  constexpr int kOffSs = kOffRed + 2048;
+  constexpr int kOffJf32 = kOffSs + 256;
+  static_assert(kOffJf32 + 256 <= 496 * 1024, "qwen4 hybrid3 NRAM overflow");
+
+  float *n_nw = reinterpret_cast<float *>(nram_buf + kOffNw);
+  auto get_Xd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffXd1 : kOffXd0)); };
+  auto get_Bd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffBd1 : kOffBd0)); };
+  auto get_Jd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffJd1 : kOffJd0)); };
+  auto get_Nd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffNd1 : kOffNd0)); };
+  bfloat16_t *n_Xm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffXm);
+  bfloat16_t *n_Bm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffBm);
+  bfloat16_t *n_Jm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffJm);
+  bfloat16_t *n_Nm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffNm);
+  float *x_f32 = reinterpret_cast<float *>(nram_buf + kOffXf32);
+  float *sq_f32 = reinterpret_cast<float *>(nram_buf + kOffSqf32);
+  float *red = reinterpret_cast<float *>(nram_buf + kOffRed);
+  float *ss = reinterpret_cast<float *>(nram_buf + kOffSs);
+  float *j_f32 = reinterpret_cast<float *>(nram_buf + kOffJf32);
+
+  ld_nram_1d_io1(n_nw, norm_w_flat_f32, kNwBytes);
+  auto issue_ipu_load = [&](int slot, int m_ipu) {
+    ld_nram_1d_io0_trans(get_Xd(slot), X + (int64_t)m_ipu * W4, kXdBytes);
+    if constexpr (kHasB) ld_nram_1d_io0_trans(get_Bd(slot), B + (int64_t)m_ipu * H, kBdBytes);
+    if constexpr (kHasJ) {
+      if (j_stride == 4) ld_nram_1d_io0(get_Jd(slot), J_prev + (int64_t)m_ipu * 4, TM_IPU * 8);
+      else ld_nram_2d_io0(get_Jd(slot), J_prev + (int64_t)m_ipu * j_stride, 8, 8, j_stride * 2, TM_IPU - 1);
+    }
+  };
+  auto issue_ipu_store = [&](int slot, int m_ipu) {
+    if constexpr (kWriteY) {
+      if constexpr (kPacked) st_nram_2d_io1<true>(Y + (int64_t)m_ipu * kYRowElems, get_Xd(slot), W4 * 2, kYRowElems * 2, W4 * 2, TM_IPU - 1);
+      else st_nram_1d_io1_trans(Y + (int64_t)m_ipu * W4, get_Xd(slot), kXdBytes);
+    }
+    st_nram_1d_io1_trans(N_out + (int64_t)m_ipu * W4, get_Nd(slot), kNdBytes);
+  };
+
+  if (my_waves > 0) issue_ipu_load(0, cl * kBlkRows + BM_MPU + cid * TM_IPU);
+  sync_pio1_csimd();
+  for (int w = 0; w < my_waves; ++w) {
+    const int cur = w & 1;
+    const int nxt = cur ^ 1;
+    const int m_ipu = (cl + w * 8) * kBlkRows + BM_MPU + cid * TM_IPU;
+    barrier_sync_local_cmv_5(20 + cur);
+    if (w >= 2) barrier_sync_local_cmv_5(24 + cur);
+    bfloat16_t *sXin = get_sram_Xin(cur) + cid * 3 * W4;
+    bfloat16_t *sBin = get_sram_Bin(cur) + cid * 3 * H;
+    bfloat16_t *sYout = get_sram_Yout(cur) + cid * 3 * W4;
+    bfloat16_t *sNout = get_sram_Nout(cur) + cid * 3 * W4;
+    if constexpr (kHasJ) __memcpy_async(n_Jm, get_sram_Jin(cur), BM_MPU * 4 * sizeof(bfloat16_t), SRAM2NRAM);
+    __memcpy_async(n_Xm, sXin, kXdBytes, SRAM2NRAM);
+    if constexpr (kHasB) __memcpy_async(n_Bm, sBin, kBdBytes, SRAM2NRAM);
+
+    sync_pio0_csimd();
+    if (w + 1 < my_waves) {
+      if (w >= 1) { sync_pio1_csimd(); sync_psimd_cio0(); }
+      issue_ipu_load(nxt, (cl + (w + 1) * 8) * kBlkRows + BM_MPU + cid * TM_IPU);
+    }
+    combnorm_qwen4_rows3<kHasB, kHasJ, kWriteY, false>(
+        get_Xd(cur), get_Nd(cur), get_Xd(cur), get_Bd(cur), get_Jd(cur),
+        n_nw, x_f32, sq_f32, red, ss, j_f32);
+    sync_psimd_cio1();
+    issue_ipu_store(cur, m_ipu);
+
+    sync_pmv_csimd();
+    if constexpr (kHasJ) {
+      __bang_bfloat162float(j_f32, n_Jm, 64);
+      compute_gain_f32(j_f32, 64);
+      __sync_compute();
+    }
+    combnorm_qwen4_rows3<kHasB, kHasJ, kWriteY, true>(
+        n_Xm, n_Nm, n_Xm, n_Bm, nullptr,
+        n_nw, x_f32, sq_f32, red, ss, j_f32 + cid * 12);
+    sync_psimd_cmv();
+    if constexpr (kWriteY) __memcpy_async(sYout, n_Xm, kXdBytes, NRAM2SRAM);
+    __memcpy_async(sNout, n_Nm, kNdBytes, NRAM2SRAM);
+    barrier_arrive_local_pmv_5(22 + cur);
+  }
+  const int rem = M - m_done;
+  if (rem > 0) {
+    __sync_move();
+    __sync_io();
+    const int base = m_done + ((rem * gcore) >> 5);
+    const int end = m_done + ((rem * (gcore + 1)) >> 5);
+    for (int m = base; m < end; ++m) {
+      ld_nram_1d_io0_trans(get_Xd(0), X + (int64_t)m * W4, W4 * 2);
+      if constexpr (kHasB) ld_nram_1d_io0_trans(get_Bd(0), B + (int64_t)m * H, H * 2);
+      if constexpr (kHasJ) ld_nram_1d_io0(n_Jm, J_prev + (int64_t)m * j_stride, 8);
+      sync_pio0_csimd();
+      combnorm_rows<H, kHasB, kHasJ, kWriteY, false>(
+          get_Xd(0), get_Nd(0), get_Xd(0), get_Bd(0), n_Jm,
+          n_nw, x_f32, sq_f32, sq_f32, red, ss, j_f32, 1);
+      sync_psimd_cio1();
+      if constexpr (kWriteY) {
+        if constexpr (kPacked) st_nram_1d_io1_trans(Y + (int64_t)m * kYRowElems, get_Xd(0), W4 * 2);
+        else st_nram_1d_io1_trans(Y + (int64_t)m * W4, get_Xd(0), W4 * 2);
+      }
+      st_nram_1d_io1_trans(N_out + (int64_t)m * W4, get_Nd(0), W4 * 2);
+      sync_pio1_csimd();
+    }
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// KERNEL 1: Hybrid MPU+IPU Full-Duplex Combine + Exact BF16(Y) + HC RMSNorm
+//   - MPU streams BM_MPU tokens full-duplex (IO0 load || IO1 store) via 2-slot SRAM
+//   - All 4 IPUs simultaneously stream TM_IPU direct-HBM tokens full-duplex (in-place Y in inX!)
+//   - Tail rows handled cleanly across all 32 IPUs; ZERO global barriers, ZERO transpose!
+// ============================================================================
+template <int H, int BM_MPU, int TM_IPU,
+          bool kHasB, bool kHasJ, bool kWriteY, bool kPacked, bool kFirst>
+__mlu_global__ void hc_bw_prefill_combnorm_hybrid_kernel(
+    const bfloat16_t *__restrict__ X,
+    const bfloat16_t *__restrict__ B,
+    const bfloat16_t *__restrict__ J_prev,
+    const float *__restrict__ norm_w_flat_f32,
+    bfloat16_t *__restrict__ Y,
+    bfloat16_t *__restrict__ N_out,
+    int M,
+    int j_stride) {
+  constexpr int W4 = 4 * H;
+  constexpr int kBlkRows = BM_MPU + 4 * TM_IPU;
+  constexpr int kTokPerIpu = BM_MPU / 4;
+  constexpr int kYRowElems = kPacked ? (5 * H) : (4 * H);
+  static_assert(BM_MPU % 4 == 0, "BM_MPU must be divisible by 4");
+
+  const int cl = clusterId;
+  const int total_blks = M / kBlkRows;
+  const int my_waves = (total_blks > cl) ? ((total_blks - 1 - cl) / 8 + 1) : 0;
+  const int m_done = total_blks * kBlkRows;
+
+  // SRAM Layout (2 slots of In + 2 slots of Out):
+  //   Flash BM_MPU=12: 2 * (240K + 60K + 0.25K + 240K + 240K) = 1561 KiB <= 1984 KiB
+  //   Qwen4 BM_MPU=16: 2 * (256K + 64K + 0.25K + 256K + 256K) = 1665 KiB <= 1984 KiB
+  constexpr int kSramInX = kFirst ? (BM_MPU * H * 2) : (BM_MPU * W4 * 2);
+  constexpr int kSramInB = kHasB ? (BM_MPU * H * 2) : 0;
+  constexpr int kSramInJ = kHasJ ? 256 : 0;
+  constexpr int kSramInStride = (kSramInX + kSramInB + kSramInJ + 63) & ~63;
+  // For kFirst, MPU directly broadcasts 4x E from sram_Xin -> Y (eliminates kSramOutY completely!)
+  constexpr int kSramOutY = (kWriteY && !kFirst) ? (BM_MPU * W4 * 2) : 0;
+  constexpr int kSramOutN = BM_MPU * W4 * 2;
+  constexpr int kSramOutStride = (kSramOutY + kSramOutN + 63) & ~63;
+  constexpr int kSramOutBase = 2 * kSramInStride;
+  static_assert(kSramOutBase + 2 * kSramOutStride <= 1984 * 1024, "Hybrid combnorm SRAM overflow");
+
+  auto get_sram_Xin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramInStride); };
+  auto get_sram_Bin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramInStride + kSramInX); };
+  auto get_sram_Jin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramInStride + kSramInX + kSramInB); };
+  auto get_sram_Yout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramOutBase + s * kSramOutStride); };
+  auto get_sram_Nout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramOutBase + s * kSramOutStride + kSramOutY); };
+
+  if (__is_mpu()) {
+    if (my_waves <= 0) return;
+    auto mpu_load = [&](int slot, int blk_id) {
+      const int m0 = blk_id * kBlkRows;
+      if constexpr (kFirst) {
+        ld_sram_1d_io0_trans(get_sram_Xin(slot), X + (int64_t)m0 * H, kSramInX);
+      } else {
+        ld_sram_1d_io0_trans(get_sram_Xin(slot), X + (int64_t)m0 * W4, kSramInX);
+        if constexpr (kHasB) {
+          ld_sram_1d_io0_trans(get_sram_Bin(slot), B + (int64_t)m0 * H, kSramInB);
+        }
+        if constexpr (kHasJ) {
+          if (j_stride == 4) {
+            ld_sram_1d_io0_trans(get_sram_Jin(slot), J_prev + (int64_t)m0 * 4, BM_MPU * 8);
+          } else {
+            mpu_ld_sram_2d_io0<false>(get_sram_Jin(slot), J_prev + (int64_t)m0 * j_stride,
+                                      8, 8, j_stride * 2, BM_MPU - 1);
+          }
+        }
+      }
+      barrier_arrive_local_pio0_5(20 + slot);
+    };
+    auto mpu_store = [&](int slot, int blk_id) {
+      const int m0 = blk_id * kBlkRows;
+      if constexpr (kFirst && kWriteY) {
+        // Direct 4x E -> Y broadcast from sram_Xin on IO1 (zero NRAM/SRAM Y traffic!)
+        constexpr int kYRowBytes = 4 * H * 2;
+        const bfloat16_t *sE = get_sram_Xin(slot);
+        bfloat16_t *y_dst = Y + (int64_t)m0 * W4;
+        for (int s = 0; s < 4; ++s) {
+          mpu_st_sram_2d_io1<true>(y_dst + (int64_t)s * H, sE, H * 2, kYRowBytes, H * 2, BM_MPU - 1);
+        }
+      } else if constexpr (kWriteY) {
+        if constexpr (kPacked) {
+          mpu_st_sram_2d_io1<true>(Y + (int64_t)m0 * kYRowElems, get_sram_Yout(slot),
+                                   W4 * 2, kYRowElems * 2, W4 * 2, BM_MPU - 1);
+        } else {
+          st_sram_1d_io1_trans(Y + (int64_t)m0 * W4, get_sram_Yout(slot), kSramOutY);
+        }
+      }
+      st_sram_1d_io1_trans(N_out + (int64_t)m0 * W4, get_sram_Nout(slot), kSramOutN);
+    };
+
+    mpu_load(0, cl);
+    if (my_waves > 1) {
+      mpu_load(1, cl + 8);
+    }
+    for (int w = 0; w < my_waves; ++w) {
+      const int cur = w & 1;
+      const int blk_id = cl + w * 8;
+      barrier_sync_local_cio0_cio1_5(22 + cur);
+      mpu_store(cur, blk_id);
+      if (w + 2 < my_waves) {
+        barrier_arrive_local_pio1_5(24 + cur);
+        if constexpr (kFirst && kWriteY) {
+          // For kFirst, mpu_store reads sram_Xin(cur) on IO1; ensure IO1 finishes before IO0 overwrites sram_Xin(cur)!
+          __sync_io();
+        }
+        mpu_load(cur, cl + (w + 2) * 8);
+      }
+    }
+    __sync_io();
+    return;
+  }
+
+  // ---- IPU path ----
+  const int cid = coreId;
+  const int gcore = cl * 4 + cid;
+
+  // NRAM Layout (2-row batched: 1-slot 2-row MPU + 2-slot 2-row Direct-HBM + 2-row FP32 scratch <= 496 KiB):
+  static_assert(TM_IPU == 2 && (kTokPerIpu % 2 == 0), "2-row batched combnorm requires TM_IPU==2 and even kTokPerIpu");
+  constexpr int kNwBytes = W4 * 4;
+  constexpr int kXdBytes = kFirst ? (2 * H * 2) : (2 * W4 * 2);
+  constexpr int kYdBytes = (kFirst && kWriteY) ? (2 * W4 * 2) : 0;
+  constexpr int kBdBytes = kHasB ? (2 * H * 2) : 64;
+  constexpr int kJdBytes = 64;
+  constexpr int kNdBytes = 2 * W4 * 2;
+  constexpr int kXmBytes = kFirst ? (2 * H * 2) : (2 * W4 * 2);
+  constexpr int kBmBytes = kHasB ? (2 * H * 2) : 64;
+  constexpr int kJmBytes = 128;
+  constexpr int kNmBytes = 2 * W4 * 2;
+
+  constexpr int kOffNw = 0;
+  constexpr int kOffXd0 = (kOffNw + kNwBytes + 63) & ~63;
+  constexpr int kOffXd1 = kOffXd0 + kXdBytes;
+  constexpr int kOffYd0 = (kOffXd1 + kXdBytes + 63) & ~63;
+  constexpr int kOffYd1 = kOffYd0 + kYdBytes;
+  constexpr int kOffBd0 = (kOffYd1 + kYdBytes + 63) & ~63;
+  constexpr int kOffBd1 = kOffBd0 + kBdBytes;
+  constexpr int kOffJd0 = (kOffBd1 + kBdBytes + 63) & ~63;
+  constexpr int kOffJd1 = kOffJd0 + kJdBytes;
+  constexpr int kOffNd0 = (kOffJd1 + kJdBytes + 63) & ~63;
+  constexpr int kOffNd1 = kOffNd0 + kNdBytes;
+
+  constexpr int kOffXm0 = (kOffNd1 + kNdBytes + 63) & ~63;
+  constexpr int kOffBm0 = (kOffXm0 + kXmBytes + 63) & ~63;
+  constexpr int kOffJm = (kOffBm0 + kBmBytes + 63) & ~63;
+  constexpr int kOffNm0 = (kOffJm + kJmBytes + 63) & ~63;
+
+  constexpr int kOffXf32 = (kOffNm0 + kNmBytes + 63) & ~63;
+  constexpr int kOffSqf32 = kOffXf32 + 2 * W4 * 4;
+  constexpr int kOffRed = kOffSqf32 + 2 * W4 * 4;
+  constexpr int kOffSs = kOffRed + 2048;
+  constexpr int kOffJf32 = kOffSs + 256;
+  static_assert(kOffJf32 + 256 <= 496 * 1024, "Hybrid combnorm2 IPU NRAM overflow");
+
+  float *n_nw = reinterpret_cast<float *>(nram_buf + kOffNw);
+  auto get_Xd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffXd1 : kOffXd0)); };
+  auto get_Yd = [&](int s) {
+    if constexpr (kFirst) return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffYd1 : kOffYd0));
+    else return get_Xd(s);
+  };
+  auto get_Bd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffBd1 : kOffBd0)); };
+  auto get_Jd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffJd1 : kOffJd0)); };
+  auto get_Nd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffNd1 : kOffNd0)); };
+
+  bfloat16_t *n_Xm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffXm0);
+  bfloat16_t *n_Ym = n_Xm;
+  bfloat16_t *n_Bm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffBm0);
+  bfloat16_t *n_Jm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffJm);
+  bfloat16_t *n_Nm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffNm0);
+
+  float *x_f32 = reinterpret_cast<float *>(nram_buf + kOffXf32);
+  float *sq_f32 = reinterpret_cast<float *>(nram_buf + kOffSqf32);
+  float *b_f32 = sq_f32;
+  float *red = reinterpret_cast<float *>(nram_buf + kOffRed);
+  float *ss = reinterpret_cast<float *>(nram_buf + kOffSs);
+  float *j_f32 = reinterpret_cast<float *>(nram_buf + kOffJf32);
+
+  ld_nram_1d_io1(n_nw, norm_w_flat_f32, kNwBytes);
+
+  auto issue_ipu_load = [&](int slot, int m_ipu) {
+    if constexpr (kFirst) {
+      ld_nram_1d_io0_trans(get_Xd(slot), X + (int64_t)m_ipu * H, kXdBytes);
+    } else {
+      ld_nram_1d_io0_trans(get_Xd(slot), X + (int64_t)m_ipu * W4, kXdBytes);
+      if constexpr (kHasB) {
+        ld_nram_1d_io0_trans(get_Bd(slot), B + (int64_t)m_ipu * H, kBdBytes);
+      }
+      if constexpr (kHasJ) {
+        if (j_stride == 4) {
+          ld_nram_1d_io0(get_Jd(slot), J_prev + (int64_t)m_ipu * 4, TM_IPU * 8);
+        } else {
+          ld_nram_2d_io0(get_Jd(slot), J_prev + (int64_t)m_ipu * j_stride, 8, 8, j_stride * 2, TM_IPU - 1);
+        }
+      }
+    }
+  };
+  auto issue_ipu_store = [&](int slot, int m_ipu) {
+    if constexpr (kWriteY) {
+      if constexpr (kPacked) {
+        st_nram_2d_io1<true>(Y + (int64_t)m_ipu * kYRowElems, get_Yd(slot),
+                             W4 * 2, kYRowElems * 2, W4 * 2, TM_IPU - 1);
+      } else {
+        st_nram_1d_io1_trans(Y + (int64_t)m_ipu * W4, get_Yd(slot), TM_IPU * W4 * 2);
+      }
+    }
+    st_nram_1d_io1_trans(N_out + (int64_t)m_ipu * W4, get_Nd(slot), kNdBytes);
+  };
+
+  if (my_waves > 0) {
+    issue_ipu_load(0, cl * kBlkRows + BM_MPU + cid * TM_IPU);
+  }
+  sync_pio1_csimd();
+
+  for (int w = 0; w < my_waves; ++w) {
+    const int cur = w & 1;
+    const int nxt = cur ^ 1;
+    const int m_ipu = (cl + w * 8) * kBlkRows + BM_MPU + cid * TM_IPU;
+
+    // 0. Start MV prefetch of MPU-SRAM row 0 IN PARALLEL with direct-HBM SIMD compute!
+    barrier_sync_local_cmv_5(20 + cur);
+    if (w >= 2) {
+      barrier_sync_local_cmv_5(24 + cur);
+    }
+    bfloat16_t *sXin = get_sram_Xin(cur) + cid * kTokPerIpu * (kFirst ? H : W4);
+    bfloat16_t *sBin = get_sram_Bin(cur) + cid * kTokPerIpu * H;
+    bfloat16_t *sYout = get_sram_Yout(cur) + cid * kTokPerIpu * W4;
+    bfloat16_t *sNout = get_sram_Nout(cur) + cid * kTokPerIpu * W4;
+
+    if constexpr (kHasJ) {
+      __memcpy_async(n_Jm, get_sram_Jin(cur), BM_MPU * 4 * sizeof(bfloat16_t), SRAM2NRAM);
+    }
+    __memcpy_async(n_Xm, sXin, kXmBytes, SRAM2NRAM);
+    if constexpr (kHasB) {
+      __memcpy_async(n_Bm, sBin, kBmBytes, SRAM2NRAM);
+    }
+
+    // 1. Direct-HBM 2 rows batched (hoisted IO0 prefetch of nxt overlaps BOTH direct-HBM AND MPU compute!)
+    sync_pio0_csimd();
+    if (w + 1 < my_waves) {
+      if (w >= 1) {
+        sync_pio1_csimd();
+        sync_psimd_cio0();
+      }
+      issue_ipu_load(nxt, (cl + (w + 1) * 8) * kBlkRows + BM_MPU + cid * TM_IPU);
+    }
+    combnorm_rows2<H, kHasB, kHasJ, kWriteY, kFirst>(
+        get_Yd(cur), get_Nd(cur), get_Xd(cur), get_Bd(cur), get_Jd(cur),
+        n_nw, x_f32, sq_f32, b_f32, red, ss, j_f32);
+    sync_psimd_cio1();
+    issue_ipu_store(cur, m_ipu);
+
+    // 2. MPU-SRAM rows in 2-row batches!
+    for (int k = 0; k < kTokPerIpu; k += 2) {
+      if (k > 0) {
+        __memcpy_async(n_Xm, sXin + k * (kFirst ? H : W4), kXmBytes, SRAM2NRAM);
+        if constexpr (kHasB) {
+          __memcpy_async(n_Bm, sBin + k * H, kBmBytes, SRAM2NRAM);
+        }
+      }
+      sync_pmv_csimd();
+      if constexpr (kHasJ) {
+        if (k == 0) {
+          __bang_bfloat162float(j_f32, n_Jm, 64);
+          compute_gain_f32(j_f32, 64);
+          __sync_compute();
+        }
+      }
+      combnorm_rows2<H, kHasB, kHasJ, (kWriteY && !kFirst), kFirst, true>(
+          n_Ym, n_Nm, n_Xm, n_Bm, nullptr,
+          n_nw, x_f32, sq_f32, b_f32, red, ss, j_f32 + (cid * kTokPerIpu + k) * 4);
+      sync_psimd_cmv();
+      if constexpr (kWriteY && !kFirst) {
+        __memcpy_async(sYout + k * W4, n_Ym, 2 * W4 * sizeof(bfloat16_t), NRAM2SRAM);
+      }
+      __memcpy_async(sNout + k * W4, n_Nm, 2 * W4 * sizeof(bfloat16_t), NRAM2SRAM);
+    }
+    barrier_arrive_local_pmv_5(22 + cur);
+  }
+
+  // Tail rows [m_done .. M-1] across all 32 IPUs
+  const int rem = M - m_done;
+  if (rem > 0) {
+    __sync_move();
+    __sync_io();
+    const int base = m_done + ((rem * gcore) >> 5);
+    const int end = m_done + ((rem * (gcore + 1)) >> 5);
+    for (int m = base; m < end; ++m) {
+      if constexpr (kFirst) {
+        ld_nram_1d_io0_trans(get_Xd(0), X + (int64_t)m * H, H * 2);
+      } else {
+        ld_nram_1d_io0_trans(get_Xd(0), X + (int64_t)m * W4, W4 * 2);
+        if constexpr (kHasB) {
+          ld_nram_1d_io0_trans(get_Bd(0), B + (int64_t)m * H, H * 2);
+        }
+        if constexpr (kHasJ) {
+          ld_nram_1d_io0(n_Jm, J_prev + (int64_t)m * j_stride, 8);
+        }
+      }
+      sync_pio0_csimd();
+      combnorm_rows<H, kHasB, kHasJ, kWriteY, kFirst>(
+          get_Yd(0), get_Nd(0), get_Xd(0), get_Bd(0), n_Jm,
+          n_nw, x_f32, sq_f32, b_f32, red, ss, j_f32, 1);
+      sync_psimd_cio1();
+      if constexpr (kWriteY) {
+        if constexpr (kPacked) {
+          st_nram_1d_io1_trans(Y + (int64_t)m * kYRowElems, get_Yd(0), W4 * 2);
+        } else {
+          st_nram_1d_io1_trans(Y + (int64_t)m * W4, get_Yd(0), W4 * 2);
+        }
+      }
+      st_nram_1d_io1_trans(N_out + (int64_t)m * W4, get_Nd(0), W4 * 2);
+      sync_pio1_csimd();
+    }
+  }
+  __sync_io();
+}
+
+// In-place NR-row batched ready RMSNorm (kHasB=false, kWriteY=false, kFirst=false; outN == inX!)
+template <int H, int NR>
+__mlu_func__ inline void combnorm_ready_rowsN(
+    bfloat16_t *io_buf,
+    const float *n_nw,
+    float *x_f32,
+    float *sq_f32,
+    float *red,
+    float *ss) {
+  constexpr int W4 = 4 * H;
+  constexpr int WN = NR * W4;
+  constexpr float kInvH = 1.0f / (float)H;
+  __bang_bfloat162float(x_f32, io_buf, WN);
+  __bang_mul(sq_f32, x_f32, x_f32, WN);
+  __bang_sumpool(red, sq_f32, 32, 4 * NR, H / 32, 1, H / 32, H / 32, 1);
+  __bang_sumpool(ss, red, 1, 4 * NR, 32, 1, 32, 32, 1);
+  bang::experimental::fusor<float>(ss, ss, 16).mul(kInvH).add(1e-6f).rsqrt();
+  __sync_compute();
+  for (int s = 0; s < 4 * NR; ++s) {
+    float rs = __load_nram(ss + s);
+    __bang_mul_scalar(x_f32 + s * H, x_f32 + s * H, rs, H);
+  }
+  for (int r = 0; r < NR; ++r) {
+    bang::experimental::fusor<float>(io_buf + r * W4, x_f32 + r * W4, W4)
+        .mul(const_cast<float *>(n_nw))
+        .add(x_f32 + r * W4)
+        .cvt_rn<bfloat16_t>();
+  }
+}
+
+// KERNEL 1b: In-place NR-row Hybrid MPU+IPU for ready (NR=3 Flash / NR=4 Qwen4, M >= 1024)
+template <int H, int NR>
+__mlu_global__ void hc_bw_prefill_ready_hybridN_kernel(
+    const bfloat16_t *__restrict__ X,
+    const float *__restrict__ norm_w_flat_f32,
+    bfloat16_t *__restrict__ N_out,
+    int M) {
+  constexpr int W4 = 4 * H;
+  constexpr int BM_MPU = 4 * NR;
+  constexpr int TM_IPU = NR;
+  constexpr int kBlkRows = BM_MPU + 4 * TM_IPU;
+  const int cl = clusterId;
+  const int total_blks = M / kBlkRows;
+  const int my_waves = (total_blks > cl) ? ((total_blks - 1 - cl) / 8 + 1) : 0;
+  const int m_done = total_blks * kBlkRows;
+
+  constexpr int kSramSlot = BM_MPU * W4 * 2;
+  static_assert(4 * kSramSlot <= 1984 * 1024, "ready hybridN SRAM overflow");
+  auto get_sram_Xin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramSlot); };
+  auto get_sram_Nout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + (2 + s) * kSramSlot); };
+
+  if (__is_mpu()) {
+    if (my_waves <= 0) return;
+    auto mpu_load = [&](int slot, int blk_id) {
+      ld_sram_1d_io0_trans(get_sram_Xin(slot), X + (int64_t)(blk_id * kBlkRows) * W4, kSramSlot);
+      barrier_arrive_local_pio0_5(20 + slot);
+    };
+    auto mpu_store = [&](int slot, int blk_id) {
+      st_sram_1d_io1_trans(N_out + (int64_t)(blk_id * kBlkRows) * W4, get_sram_Nout(slot), kSramSlot);
+    };
+    mpu_load(0, cl);
+    if (my_waves > 1) mpu_load(1, cl + 8);
+    for (int w = 0; w < my_waves; ++w) {
+      const int cur = w & 1;
+      barrier_sync_local_cio0_cio1_5(22 + cur);
+      mpu_store(cur, cl + w * 8);
+      if (w + 2 < my_waves) {
+        barrier_arrive_local_pio1_5(24 + cur);
+        mpu_load(cur, cl + (w + 2) * 8);
+      }
+    }
+    __sync_io();
+    return;
+  }
+
+  const int cid = coreId;
+  const int gcore = cl * 4 + cid;
+  constexpr int kNwBytes = W4 * 4;
+  constexpr int kBufBytes = NR * W4 * 2;
+  constexpr int kOffNw = 0;
+  constexpr int kOffXd0 = (kOffNw + kNwBytes + 63) & ~63;
+  constexpr int kOffXd1 = kOffXd0 + kBufBytes;
+  constexpr int kOffXm = kOffXd1 + kBufBytes;
+  constexpr int kOffXf32 = (kOffXm + kBufBytes + 63) & ~63;
+  constexpr int kOffSqf32 = kOffXf32 + NR * W4 * 4;
+  constexpr int kOffRed = kOffSqf32 + NR * W4 * 4;
+  constexpr int kOffSs = kOffRed + 4096;
+  static_assert(kOffSs + 256 <= 496 * 1024, "ready hybridN NRAM overflow");
+
+  float *n_nw = reinterpret_cast<float *>(nram_buf + kOffNw);
+  auto get_Xd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffXd1 : kOffXd0)); };
+  bfloat16_t *n_Xm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffXm);
+  float *x_f32 = reinterpret_cast<float *>(nram_buf + kOffXf32);
+  float *sq_f32 = reinterpret_cast<float *>(nram_buf + kOffSqf32);
+  float *red = reinterpret_cast<float *>(nram_buf + kOffRed);
+  float *ss = reinterpret_cast<float *>(nram_buf + kOffSs);
+
+  ld_nram_1d_io1(n_nw, norm_w_flat_f32, kNwBytes);
+  if (my_waves > 0) {
+    ld_nram_1d_io0_trans(get_Xd(0), X + (int64_t)(cl * kBlkRows + BM_MPU + cid * NR) * W4, kBufBytes);
+  }
+  sync_pio1_csimd();
+
+  for (int w = 0; w < my_waves; ++w) {
+    const int cur = w & 1;
+    const int nxt = cur ^ 1;
+    const int m_ipu = (cl + w * 8) * kBlkRows + BM_MPU + cid * NR;
+    barrier_sync_local_cmv_5(20 + cur);
+    if (w >= 2) barrier_sync_local_cmv_5(24 + cur);
+    bfloat16_t *sXin = get_sram_Xin(cur) + cid * NR * W4;
+    bfloat16_t *sNout = get_sram_Nout(cur) + cid * NR * W4;
+    __memcpy_async(n_Xm, sXin, kBufBytes, SRAM2NRAM);
+
+    sync_pio0_csimd();
+    if (w + 1 < my_waves) {
+      if (w >= 1) {
+        sync_pio1_csimd();
+        sync_psimd_cio0();
+      }
+      ld_nram_1d_io0_trans(get_Xd(nxt), X + (int64_t)((cl + (w + 1) * 8) * kBlkRows + BM_MPU + cid * NR) * W4, kBufBytes);
+    }
+    combnorm_ready_rowsN<H, NR>(get_Xd(cur), n_nw, x_f32, sq_f32, red, ss);
+    sync_psimd_cio1();
+    st_nram_1d_io1_trans(N_out + (int64_t)m_ipu * W4, get_Xd(cur), kBufBytes);
+
+    sync_pmv_csimd();
+    combnorm_ready_rowsN<H, NR>(n_Xm, n_nw, x_f32, sq_f32, red, ss);
+    sync_psimd_cmv();
+    __memcpy_async(sNout, n_Xm, kBufBytes, NRAM2SRAM);
+    barrier_arrive_local_pmv_5(22 + cur);
+  }
+
+  const int rem = M - m_done;
+  if (rem > 0) {
+    __sync_move();
+    __sync_io();
+    const int base = m_done + ((rem * gcore) >> 5);
+    const int end = m_done + ((rem * (gcore + 1)) >> 5);
+    for (int m = base; m < end; ++m) {
+      ld_nram_1d_io0_trans(get_Xd(0), X + (int64_t)m * W4, W4 * 2);
+      sync_pio0_csimd();
+      combnorm_rows<H, false, false, false, false>(
+          get_Xd(0), get_Xd(0), get_Xd(0), nullptr, nullptr,
+          n_nw, x_f32, sq_f32, nullptr, red, ss, nullptr, 1);
+      sync_psimd_cio1();
+      st_nram_1d_io1_trans(N_out + (int64_t)m * W4, get_Xd(0), W4 * 2);
+      sync_pio1_csimd();
+    }
+  }
+  __sync_io();
+}
+
+// KERNEL 1c_N: Zero-Yd NR-row batched kFirst Hybrid (NR=4 Qwen4 M>=2048, NR=2 Flash M<1024)
+template <int H, int NR>
+__mlu_global__ void hc_bw_prefill_first_hybridN_kernel(
+    const bfloat16_t *__restrict__ E,
+    const float *__restrict__ norm_w_flat_f32,
+    bfloat16_t *__restrict__ Y,
+    bfloat16_t *__restrict__ N_out,
+    int M) {
+  constexpr int W4 = 4 * H;
+  constexpr int BM_MPU = 4 * NR;
+  constexpr int TM_IPU = NR;
+  constexpr int kBlkRows = BM_MPU + 4 * TM_IPU;
+  constexpr float kInvH = 1.0f / (float)H;
+  const int cl = clusterId;
+  const int total_blks = M / kBlkRows;
+  const int my_waves = (total_blks > cl) ? ((total_blks - 1 - cl) / 8 + 1) : 0;
+  const int m_done = total_blks * kBlkRows;
+
+  constexpr int kSramInX = BM_MPU * H * 2;
+  constexpr int kSramOutN = BM_MPU * W4 * 2;
+  constexpr int kSramOutBase = (4 * kSramInX + 63) & ~63;
+  static_assert(kSramOutBase + 2 * kSramOutN <= 1984 * 1024, "firstN SRAM overflow");
+  auto get_sram_Xin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramInX); };
+  auto get_sram_Nout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramOutBase + s * kSramOutN); };
+
+  if (__is_mpu()) {
+    if (my_waves <= 0) return;
+    auto mpu_load = [&](int s4, int blk_id) {
+      ld_sram_1d_io0_trans(get_sram_Xin(s4), E + (int64_t)(blk_id * kBlkRows) * H, kSramInX);
+      barrier_arrive_local_pio0_5(20 + (s4 & 1));
+    };
+    auto mpu_store = [&](int s4, int s2, int blk_id) {
+      const int m0 = blk_id * kBlkRows;
+      constexpr int kYRowBytes = 4 * H * 2;
+      const bfloat16_t *sE = get_sram_Xin(s4);
+      bfloat16_t *y_dst = Y + (int64_t)m0 * W4;
+      for (int s = 0; s < 4; ++s) {
+        mpu_st_sram_2d_io1<true>(y_dst + (int64_t)s * H, sE, H * 2, kYRowBytes, H * 2, BM_MPU - 1);
+      }
+      st_sram_1d_io1_trans(N_out + (int64_t)m0 * W4, get_sram_Nout(s2), kSramOutN);
+    };
+    mpu_load(0, cl);
+    if (my_waves > 1) mpu_load(1, cl + 8);
+    for (int w = 0; w < my_waves; ++w) {
+      const int s4 = w & 3;
+      const int s2 = w & 1;
+      barrier_sync_local_cio0_cio1_5(23 + s2);
+      mpu_store(s4, s2, cl + w * 8);
+      if (w + 2 < my_waves) {
+        barrier_arrive_local_pio1_5(25 + s2);
+        mpu_load((w + 2) & 3, cl + (w + 2) * 8);
+      }
+    }
+    __sync_io();
+    return;
+  }
+
+  const int cid = coreId;
+  const int gcore = cl * 4 + cid;
+  constexpr int kNwBytes = W4 * 4;
+  constexpr int kXdBytes = NR * H * 2;
+  constexpr int kNdBytes = NR * W4 * 2;
+  constexpr int kOffNw = 0;
+  constexpr int kOffXd0 = (kOffNw + kNwBytes + 63) & ~63;
+  constexpr int kOffXd1 = kOffXd0 + kXdBytes;
+  constexpr int kOffNd0 = (kOffXd1 + kXdBytes + 63) & ~63;
+  constexpr int kOffNd1 = kOffNd0 + kNdBytes;
+  constexpr int kOffXm = (kOffNd1 + kNdBytes + 63) & ~63;
+  constexpr int kOffNm = (kOffXm + kXdBytes + 63) & ~63;
+  constexpr int kOffXf32 = (kOffNm + kNdBytes + 63) & ~63;
+  constexpr int kOffSqf32 = kOffXf32 + NR * H * 4;
+  constexpr int kOffRed = kOffSqf32 + NR * H * 4;
+  constexpr int kOffSs = kOffRed + 2048;
+  static_assert(kOffSs + 256 <= 496 * 1024, "firstN NRAM overflow");
+
+  float *n_nw = reinterpret_cast<float *>(nram_buf + kOffNw);
+  auto get_Xd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffXd1 : kOffXd0)); };
+  auto get_Nd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffNd1 : kOffNd0)); };
+  bfloat16_t *n_Xm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffXm);
+  bfloat16_t *n_Nm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffNm);
+  float *x_f32 = reinterpret_cast<float *>(nram_buf + kOffXf32);
+  float *sq_f32 = reinterpret_cast<float *>(nram_buf + kOffSqf32);
+  float *red = reinterpret_cast<float *>(nram_buf + kOffRed);
+  float *ss = reinterpret_cast<float *>(nram_buf + kOffSs);
+
+  auto norm_first_rowsN = [&](bfloat16_t *outN, const bfloat16_t *inX) {
+    __bang_bfloat162float(x_f32, inX, NR * H);
+    __bang_mul(sq_f32, x_f32, x_f32, NR * H);
+    __bang_sumpool(red, sq_f32, 32, NR, H / 32, 1, H / 32, H / 32, 1);
+    __bang_sumpool(ss, red, 1, NR, 32, 1, 32, 32, 1);
+    bang::experimental::fusor<float>(ss, ss, 16).mul(kInvH).add(1e-6f).rsqrt();
+    __sync_compute();
+    for (int r = 0; r < NR; ++r) {
+      float rs = __load_nram(ss + r);
+      float *xr = x_f32 + r * H;
+      __bang_mul_scalar(xr, xr, rs, H);
+      for (int s = 0; s < 4; ++s) {
+        bang::experimental::fusor<float>(outN + r * W4 + s * H, xr, H)
+            .mul(n_nw + s * H)
+            .add(xr)
+            .cvt_rn<bfloat16_t>();
+      }
+    }
+  };
+
+  ld_nram_1d_io1(n_nw, norm_w_flat_f32, kNwBytes);
+  if (my_waves > 0) {
+    ld_nram_1d_io0_trans(get_Xd(0), E + (int64_t)(cl * kBlkRows + BM_MPU + cid * NR) * H, kXdBytes);
+  }
+  sync_pio1_csimd();
+  for (int w = 0; w < my_waves; ++w) {
+    const int s4 = w & 3;
+    const int cur = w & 1;
+    const int nxt = cur ^ 1;
+    const int m_ipu = (cl + w * 8) * kBlkRows + BM_MPU + cid * NR;
+    barrier_sync_local_cmv_5(20 + cur);
+    if (w >= 2) barrier_sync_local_cmv_5(25 + cur);
+    bfloat16_t *sXin = get_sram_Xin(s4) + cid * NR * H;
+    bfloat16_t *sNout = get_sram_Nout(cur) + cid * NR * W4;
+    __memcpy_async(n_Xm, sXin, kXdBytes, SRAM2NRAM);
+
+    sync_pio0_csimd();
+    if (w + 1 < my_waves) {
+      if (w >= 1) {
+        sync_pio1_csimd();
+        sync_psimd_cio0();
+      }
+      ld_nram_1d_io0_trans(get_Xd(nxt), E + (int64_t)((cl + (w + 1) * 8) * kBlkRows + BM_MPU + cid * NR) * H, kXdBytes);
+    }
+    norm_first_rowsN(get_Nd(cur), get_Xd(cur));
+    sync_psimd_cio1();
+    bfloat16_t *y_ipu = Y + (int64_t)m_ipu * W4;
+    for (int s = 0; s < 4; ++s) {
+      st_nram_2d_io1<true>(y_ipu + (int64_t)s * H, get_Xd(cur), H * 2, W4 * 2, H * 2, NR - 1);
+    }
+    st_nram_1d_io1_trans(N_out + (int64_t)m_ipu * W4, get_Nd(cur), kNdBytes);
+
+    sync_pmv_csimd();
+    norm_first_rowsN(n_Nm, n_Xm);
+    sync_psimd_cmv();
+    __memcpy_async(sNout, n_Nm, kNdBytes, NRAM2SRAM);
+    barrier_arrive_local_pmv_5(23 + cur);
+  }
+  const int rem = M - m_done;
+  if (rem > 0) {
+    __sync_move();
+    __sync_io();
+    const int base = m_done + ((rem * gcore) >> 5);
+    const int end = m_done + ((rem * (gcore + 1)) >> 5);
+    for (int m = base; m < end; ++m) {
+      ld_nram_1d_io0_trans(get_Xd(0), E + (int64_t)m * H, H * 2);
+      sync_pio0_csimd();
+      __bang_bfloat162float(x_f32, get_Xd(0), H);
+      __bang_mul(sq_f32, x_f32, x_f32, H);
+      __bang_sumpool(red, sq_f32, 32, 1, H / 32, 1, H / 32, H / 32, 1);
+      __bang_sumpool(ss, red, 1, 1, 32, 1, 32, 32, 1);
+      bang::experimental::fusor<float>(ss, ss, 16).mul(kInvH).add(1e-6f).rsqrt();
+      __sync_compute();
+      float rs = __load_nram(ss);
+      __bang_mul_scalar(x_f32, x_f32, rs, H);
+      for (int s = 0; s < 4; ++s) {
+        bang::experimental::fusor<float>(get_Nd(0) + s * H, x_f32, H)
+            .mul(n_nw + s * H).add(x_f32).cvt_rn<bfloat16_t>();
+      }
+      sync_psimd_cio1();
+      for (int s = 0; s < 4; ++s) {
+        st_nram_1d_io1_trans(Y + (int64_t)m * W4 + s * H, get_Xd(0), H * 2);
+      }
+      st_nram_1d_io1_trans(N_out + (int64_t)m * W4, get_Nd(0), W4 * 2);
+      sync_pio1_csimd();
+    }
+  }
+  __sync_io();
+}
+
+// KERNEL 1c: 4-slot sram_Xin kFirst Hybrid (eliminates __sync_io() stall on MPU!)
+template <int H, int BM_MPU, int TM_IPU>
+__mlu_global__ void hc_bw_prefill_first_hybrid4_kernel(
+    const bfloat16_t *__restrict__ E,
+    const float *__restrict__ norm_w_flat_f32,
+    bfloat16_t *__restrict__ Y,
+    bfloat16_t *__restrict__ N_out,
+    int M) {
+  constexpr int W4 = 4 * H;
+  constexpr int kBlkRows = BM_MPU + 4 * TM_IPU;
+  constexpr int kTokPerIpu = BM_MPU / 4;
+  static_assert(TM_IPU == 2 && (kTokPerIpu % 2 == 0), "first4 requires TM_IPU==2");
+  const int cl = clusterId;
+  const int total_blks = M / kBlkRows;
+  const int my_waves = (total_blks > cl) ? ((total_blks - 1 - cl) / 8 + 1) : 0;
+  const int m_done = total_blks * kBlkRows;
+
+  constexpr int kSramInX = BM_MPU * H * 2;
+  constexpr int kSramOutN = BM_MPU * W4 * 2;
+  constexpr int kSramOutBase = (4 * kSramInX + 63) & ~63;
+  static_assert(kSramOutBase + 2 * kSramOutN <= 1984 * 1024, "first4 SRAM overflow");
+  auto get_sram_Xin = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + s * kSramInX); };
+  auto get_sram_Nout = [&](int s) { return reinterpret_cast<bfloat16_t *>(sram_buf + kSramOutBase + s * kSramOutN); };
+
+  if (__is_mpu()) {
+    if (my_waves <= 0) return;
+    auto mpu_load = [&](int s4, int blk_id) {
+      ld_sram_1d_io0_trans(get_sram_Xin(s4), E + (int64_t)(blk_id * kBlkRows) * H, kSramInX);
+      barrier_arrive_local_pio0_5(20 + (s4 & 1));
+    };
+    auto mpu_store = [&](int s4, int s2, int blk_id) {
+      const int m0 = blk_id * kBlkRows;
+      constexpr int kYRowBytes = 4 * H * 2;
+      const bfloat16_t *sE = get_sram_Xin(s4);
+      bfloat16_t *y_dst = Y + (int64_t)m0 * W4;
+      for (int s = 0; s < 4; ++s) {
+        mpu_st_sram_2d_io1<true>(y_dst + (int64_t)s * H, sE, H * 2, kYRowBytes, H * 2, BM_MPU - 1);
+      }
+      st_sram_1d_io1_trans(N_out + (int64_t)m0 * W4, get_sram_Nout(s2), kSramOutN);
+    };
+    mpu_load(0, cl);
+    if (my_waves > 1) mpu_load(1, cl + 8);
+    for (int w = 0; w < my_waves; ++w) {
+      const int s4 = w & 3;
+      const int s2 = w & 1;
+      barrier_sync_local_cio0_cio1_5(23 + s2);
+      mpu_store(s4, s2, cl + w * 8);
+      if (w + 2 < my_waves) {
+        barrier_arrive_local_pio1_5(25 + s2);
+        mpu_load((w + 2) & 3, cl + (w + 2) * 8);
+      }
+    }
+    __sync_io();
+    return;
+  }
+
+  const int cid = coreId;
+  const int gcore = cl * 4 + cid;
+  constexpr int kNwBytes = W4 * 4;
+  constexpr int kXdBytes = 2 * H * 2;
+  constexpr int kYdBytes = 2 * W4 * 2;
+  constexpr int kNdBytes = 2 * W4 * 2;
+  constexpr int kOffNw = 0;
+  constexpr int kOffXd0 = (kOffNw + kNwBytes + 63) & ~63;
+  constexpr int kOffXd1 = kOffXd0 + kXdBytes;
+  constexpr int kOffYd0 = (kOffXd1 + kXdBytes + 63) & ~63;
+  constexpr int kOffYd1 = kOffYd0 + kYdBytes;
+  constexpr int kOffNd0 = (kOffYd1 + kYdBytes + 63) & ~63;
+  constexpr int kOffNd1 = kOffNd0 + kNdBytes;
+  constexpr int kOffXm = (kOffNd1 + kNdBytes + 63) & ~63;
+  constexpr int kOffNm = (kOffXm + kXdBytes + 63) & ~63;
+  constexpr int kOffXf32 = (kOffNm + kNdBytes + 63) & ~63;
+  constexpr int kOffSqf32 = kOffXf32 + 2 * W4 * 4;
+  constexpr int kOffRed = kOffSqf32 + 2 * W4 * 4;
+  constexpr int kOffSs = kOffRed + 2048;
+  static_assert(kOffSs + 256 <= 496 * 1024, "first4 NRAM overflow");
+
+  float *n_nw = reinterpret_cast<float *>(nram_buf + kOffNw);
+  auto get_Xd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffXd1 : kOffXd0)); };
+  auto get_Yd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffYd1 : kOffYd0)); };
+  auto get_Nd = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffNd1 : kOffNd0)); };
+  bfloat16_t *n_Xm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffXm);
+  bfloat16_t *n_Nm = reinterpret_cast<bfloat16_t *>(nram_buf + kOffNm);
+  float *x_f32 = reinterpret_cast<float *>(nram_buf + kOffXf32);
+  float *sq_f32 = reinterpret_cast<float *>(nram_buf + kOffSqf32);
+  float *red = reinterpret_cast<float *>(nram_buf + kOffRed);
+  float *ss = reinterpret_cast<float *>(nram_buf + kOffSs);
+
+  ld_nram_1d_io1(n_nw, norm_w_flat_f32, kNwBytes);
+  if (my_waves > 0) {
+    ld_nram_1d_io0_trans(get_Xd(0), E + (int64_t)(cl * kBlkRows + BM_MPU + cid * 2) * H, kXdBytes);
+  }
+  sync_pio1_csimd();
+  for (int w = 0; w < my_waves; ++w) {
+    const int s4 = w & 3;
+    const int cur = w & 1;
+    const int nxt = cur ^ 1;
+    const int m_ipu = (cl + w * 8) * kBlkRows + BM_MPU + cid * 2;
+    barrier_sync_local_cmv_5(20 + cur);
+    if (w >= 2) barrier_sync_local_cmv_5(25 + cur);
+    bfloat16_t *sXin = get_sram_Xin(s4) + cid * kTokPerIpu * H;
+    bfloat16_t *sNout = get_sram_Nout(cur) + cid * kTokPerIpu * W4;
+    __memcpy_async(n_Xm, sXin, kXdBytes, SRAM2NRAM);
+
+    sync_pio0_csimd();
+    if (w + 1 < my_waves) {
+      if (w >= 1) {
+        sync_pio1_csimd();
+        sync_psimd_cio0();
+      }
+      ld_nram_1d_io0_trans(get_Xd(nxt), E + (int64_t)((cl + (w + 1) * 8) * kBlkRows + BM_MPU + cid * 2) * H, kXdBytes);
+    }
+    combnorm_rows2<H, false, false, true, true>(
+        get_Yd(cur), get_Nd(cur), get_Xd(cur), nullptr, nullptr,
+        n_nw, x_f32, sq_f32, nullptr, red, ss, nullptr);
+    sync_psimd_cio1();
+    st_nram_1d_io1_trans(Y + (int64_t)m_ipu * W4, get_Yd(cur), kYdBytes);
+    st_nram_1d_io1_trans(N_out + (int64_t)m_ipu * W4, get_Nd(cur), kNdBytes);
+
+    for (int k = 0; k < kTokPerIpu; k += 2) {
+      if (k > 0) __memcpy_async(n_Xm, sXin + k * H, kXdBytes, SRAM2NRAM);
+      sync_pmv_csimd();
+      combnorm_rows2<H, false, false, false, true>(
+          n_Xm, n_Nm, n_Xm, nullptr, nullptr,
+          n_nw, x_f32, sq_f32, nullptr, red, ss, nullptr);
+      sync_psimd_cmv();
+      __memcpy_async(sNout + k * W4, n_Nm, kNdBytes, NRAM2SRAM);
+    }
+    barrier_arrive_local_pmv_5(23 + cur);
+  }
+  const int rem = M - m_done;
+  if (rem > 0) {
+    __sync_move();
+    __sync_io();
+    const int base = m_done + ((rem * gcore) >> 5);
+    const int end = m_done + ((rem * (gcore + 1)) >> 5);
+    for (int m = base; m < end; ++m) {
+      ld_nram_1d_io0_trans(get_Xd(0), E + (int64_t)m * H, H * 2);
+      sync_pio0_csimd();
+      combnorm_rows<H, false, false, true, true>(
+          get_Yd(0), get_Nd(0), get_Xd(0), nullptr, nullptr,
+          n_nw, x_f32, sq_f32, nullptr, red, ss, nullptr, 1);
+      sync_psimd_cio1();
+      st_nram_1d_io1_trans(Y + (int64_t)m * W4, get_Yd(0), W4 * 2);
+      st_nram_1d_io1_trans(N_out + (int64_t)m * W4, get_Nd(0), W4 * 2);
+      sync_pio1_csimd();
+    }
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// KERNEL 2: Token-Sharded High-Accuracy FP32 SiLU (+ optional J_new BF16 cast)
+// ============================================================================
+template <int R, bool kEarlyDownBf16>
+__mlu_global__ void hc_bw_silu_jout_kernel(
+    const void *__restrict__ D_or_DJ,
+    bfloat16_t *__restrict__ A_out,
+    bfloat16_t *__restrict__ J_out,
+    int M) {
+  if (__is_mpu()) return;
+  constexpr int BM_S = 64;
+  constexpr int kDJStride = R + 4;
+
+  const int gcore = clusterId * 4 + coreId;
+  const int base = (M * gcore) >> 5;
+  const int end = (M * (gcore + 1)) >> 5;
+  const int count = end - base;
+  if (count <= 0) return;
+
+  constexpr int kInDBytes = kEarlyDownBf16 ? (BM_S * R * 2) : (BM_S * R * 4);
+  constexpr int kOutABytes = BM_S * R * 2;
+  constexpr int kOffInD0 = 0;
+  constexpr int kOffInD1 = kOffInD0 + kInDBytes;
+  constexpr int kOffInJ0 = (kOffInD1 + kInDBytes + 63) & ~63;
+  constexpr int kOffInJ1 = kOffInJ0 + 1024;
+  constexpr int kOffOutA0 = kOffInJ1 + 1024;
+  constexpr int kOffOutA1 = kOffOutA0 + kOutABytes;
+  constexpr int kOffOutJ0 = kOffOutA1 + kOutABytes;
+  constexpr int kOffOutJ1 = kOffOutJ0 + 512;
+  constexpr int kOffSig = (kOffOutJ1 + 512 + 63) & ~63;
+  constexpr int kOffDf32 = kOffSig + BM_S * R * 4;
+  static_assert(kOffDf32 + BM_S * R * 4 <= 496 * 1024, "silu_jout NRAM overflow");
+
+  auto get_inD = [&](int s) { return reinterpret_cast<void *>(nram_buf + (s ? kOffInD1 : kOffInD0)); };
+  auto get_inJ = [&](int s) { return reinterpret_cast<float *>(nram_buf + (s ? kOffInJ1 : kOffInJ0)); };
+  auto get_outA = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffOutA1 : kOffOutA0)); };
+  auto get_outJ = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffOutJ1 : kOffOutJ0)); };
+  float *sig_f32 = reinterpret_cast<float *>(nram_buf + kOffSig);
+  float *d_f32_buf = reinterpret_cast<float *>(nram_buf + kOffDf32);
+
+  const int steps = (count + BM_S - 1) / BM_S;
+  auto issue_load = [&](int slot, int step) {
+    const int m0 = base + step * BM_S;
+    const int md = (end - m0 < BM_S) ? (end - m0) : BM_S;
+    if constexpr (kEarlyDownBf16) {
+      const bfloat16_t *D_bf16 = reinterpret_cast<const bfloat16_t *>(D_or_DJ);
+      ld_nram_1d_io0_trans(get_inD(slot), D_bf16 + (int64_t)m0 * R, md * R * 2);
+    } else {
+      const float *DJ_f32 = reinterpret_cast<const float *>(D_or_DJ);
+      ld_nram_2d_io0(get_inD(slot), DJ_f32 + (int64_t)m0 * kDJStride,
+                     R * 4, R * 4, kDJStride * 4, md - 1);
+      ld_nram_2d_io0(get_inJ(slot), DJ_f32 + (int64_t)m0 * kDJStride + R,
+                     16, 16, kDJStride * 4, md - 1);
+    }
+  };
+  auto issue_store = [&](int slot, int step) {
+    const int m0 = base + step * BM_S;
+    const int md = (end - m0 < BM_S) ? (end - m0) : BM_S;
+    st_nram_1d_io1_trans(A_out + (int64_t)m0 * R, get_outA(slot), md * R * 2);
+    if constexpr (!kEarlyDownBf16) {
+      st_nram_1d_io1(J_out + (int64_t)m0 * 4, get_outJ(slot), md * 4 * 2);
+    }
+  };
+
+  issue_load(0, 0);
+  for (int it = 0; it < steps; ++it) {
+    const int cur = it & 1;
+    const int nxt = cur ^ 1;
+    const int m0 = base + it * BM_S;
+    const int md = (end - m0 < BM_S) ? (end - m0) : BM_S;
+    const int ne = md * R;
+    sync_pio0_csimd();
+    if (it + 1 < steps) {
+      if (it >= 1) sync_psimd_cio0();
+      issue_load(nxt, it + 1);
+    }
+    float *z_ptr;
+    if constexpr (kEarlyDownBf16) {
+      __bang_bfloat162float(d_f32_buf, reinterpret_cast<const bfloat16_t *>(get_inD(cur)), ne);
+      z_ptr = d_f32_buf;
+      sigmoid_f32_hp_qtr_div4(sig_f32, z_ptr, ne);
+      if (it >= 2) sync_pio1_csimd();
+      mult_nram_bf16_f32(get_outA(cur), z_ptr, sig_f32, ne);
+    } else {
+      z_ptr = reinterpret_cast<float *>(get_inD(cur));
+      sigmoid_f32_hp_qtr_div4(sig_f32, z_ptr, ne);
+      if (it >= 2) sync_pio1_csimd();
+      const int j_pad = ((md * 4) + 15) & ~15;
+      __bang_float2bfloat16_rn(get_outJ(cur), get_inJ(cur), j_pad);
+      mult_nram_bf16_f32(get_outA(cur), z_ptr, sig_f32, ne);
+    }
+
+    sync_psimd_cio1();
+    issue_store(cur, it);
+  }
+  __sync_io();
+}
+
+// ============================================================================
+// KERNEL 3: Pure-IPU Column-Sharded Fused Up GEMM + FP32 Sigmoid + FP32 Readout -> BF16 U
+//   - MC = 40 (zero bank aliasing, optimal LT 8x5 tile on BOTH Flash & Qwen4!)
+//   - ZERO MPU, ZERO SRAM, ZERO 2D SRAM2NRAM MV, ZERO local barriers!
+//   - Full-duplex IO0 (A+N) || IO1 (U), fused mult_cycle_nram_bf16_f32 (0.25f)!
+// ============================================================================
+template <int H, int R, bool kPacked>
+__mlu_global__ void hc_bw_up_readout_kernel(
+    const bfloat16_t *__restrict__ N_in,
+    const bfloat16_t *__restrict__ A_in,
+    const bfloat16_t *__restrict__ W_up_unperm_packed,
+    bfloat16_t *__restrict__ U_out,
+    int M) {
+  if (__is_mpu()) return;
+  constexpr int MC = (H == 2560) ? 64 : 80;
+  constexpr int H_c = H / 32;
+  constexpr int K_c = 4 * H_c;
+  constexpr int WUP_CHUNK = (K_c / 16) * R * (int)sizeof(bfloat16_t);
+  constexpr int kUStride = kPacked ? (5 * H) : H;
+  constexpr bool kTransientU = (((H_c * 2) % 64) == 0);
+
+  const int gcore = clusterId * 4 + coreId;
+  constexpr int kNBuf = MC * K_c * 2;
+  constexpr int kABuf = MC * R * 2;
+  constexpr int kUBuf = MC * H_c * 2;
+  constexpr int kOffN0 = 0;
+  constexpr int kOffN1 = kOffN0 + kNBuf;
+  constexpr int kOffA0 = kOffN1 + kNBuf;
+  constexpr int kOffA1 = kOffA0 + kABuf;
+  constexpr int kOffUp0 = kOffA1 + kABuf;
+  constexpr int kOffUp1 = kOffUp0 + MC * K_c * 4;
+  constexpr int kOffNf32 = kOffUp1 + MC * K_c * 4;
+  constexpr int kOffUf32 = kOffNf32 + MC * K_c * 4;
+  constexpr int kOffU0 = kOffUf32 + MC * H_c * 4;
+  constexpr int kOffU1 = kOffU0 + kUBuf;
+  static_assert(kOffU1 + kUBuf <= 496 * 1024, "up_readout pureipu NRAM overflow");
+
+  auto get_nN = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffN1 : kOffN0)); };
+  auto get_nA = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffA1 : kOffA0)); };
+  auto get_up = [&](int s) { return reinterpret_cast<float *>(nram_buf + (s ? kOffUp1 : kOffUp0)); };
+  float *nram_N_f32 = reinterpret_cast<float *>(nram_buf + kOffNf32);
+  float *nram_U_f32 = reinterpret_cast<float *>(nram_buf + kOffUf32);
+  auto get_nU = [&](int s) { return reinterpret_cast<bfloat16_t *>(nram_buf + (s ? kOffU1 : kOffU0)); };
+
+  bfloat16_t *wram_wup = reinterpret_cast<bfloat16_t *>(wram_buf);
+  const bfloat16_t *w_up_core = W_up_unperm_packed + (int64_t)gcore * 16 * (WUP_CHUNK / 2);
+
+  const int total_chunks = (M + MC - 1) / MC;
+  auto issue_NA_io0 = [&](int gc, int buf) {
+    const int m_row = gc * MC;
+    const int mc = (M - m_row < MC) ? (M - m_row) : MC;
+    ld_nram_1d_io0(get_nA(buf), A_in + (int64_t)m_row * R, mc * R * 2);
+    ld_nram_2d_io0(get_nN(buf), N_in + (int64_t)m_row * 4 * H + gcore * H_c,
+                   H_c * 2, H_c * 2, H * 2, 4 * mc - 1);
+  };
+
+  ld_wram_ltN_io0<7>(wram_wup, w_up_core, WUP_CHUNK);
+  ld_wram_ltN_io1<7>(wram_wup + 8 * (kWramLtStride / 2), w_up_core + 8 * (WUP_CHUNK / 2), WUP_CHUNK);
+  issue_NA_io0(0, 0);
+  sync_pio0_csimd();
+  if (total_chunks > 1) issue_NA_io0(1, 1);
+  sync_pio1_csimd();
+  {
+    const int mc0 = (M < MC) ? M : MC;
+    conv_nram_bf16_f32_auto2d(get_up(0), get_nA(0), wram_wup, R, mc0, K_c);
+  }
+
+  for (int gc = 0; gc < total_chunks; ++gc) {
+    const int bcur = gc & 1;
+    const int bnxt = bcur ^ 1;
+    const int m_row = gc * MC;
+    const int mc = (M - m_row < MC) ? (M - m_row) : MC;
+
+    __bang_bfloat162float(nram_N_f32, get_nN(bcur), mc * K_c);
+    if (gc + 1 < total_chunks) {
+      sync_pio0_csimd();
+      if (gc + 2 < total_chunks) {
+        sync_psimd_cio0();
+        issue_NA_io0(gc + 2, bcur);
+      }
+      const int m_nxt = (gc + 1) * MC;
+      const int mc_nxt = (M - m_nxt < MC) ? (M - m_nxt) : MC;
+      conv_nram_bf16_f32_auto2d(get_up(bnxt), get_nA(bnxt), wram_wup, R, mc_nxt, K_c);
+    }
+
+    const int ubuf = gc & 1;
+    float *up_cur = get_up(bcur);
+    sigmoid_f32_hp_qtr(up_cur, up_cur, mc * K_c);
+    __bang_mul(up_cur, up_cur, nram_N_f32, mc * K_c);
+    __bang_sumpool(nram_U_f32, up_cur, H_c, mc, 4, 1, 4, 4, 1);
+    if (gc >= 2) sync_pio1_csimd();
+    __bang_float2bfloat16_rn(get_nU(ubuf), nram_U_f32, mc * H_c);
+
+    sync_psimd_cio1();
+    st_nram_2d_io1<kTransientU>(U_out + (int64_t)m_row * kUStride + gcore * H_c,
+                                get_nU(ubuf), H_c * 2, kUStride * 2, H_c * 2, mc - 1);
+  }
+  __sync_io();
+}
+
+}  // namespace
+
+extern "C" int hc_prefill_combnorm_launch(
+    void *stream,
+    const void *X,
+    const void *B,
+    const void *J_prev,
+    const void *norm_w_flat_f32,
+    void *Y,
+    void *N_out,
+    int M,
+    int H,
+    int j_stride,
+    int mode) {
+  if (M <= 0) return 0;
+  cnrtDim3_t dim = {32, 1, 1};
+  cnrtQueue_t queue = reinterpret_cast<cnrtQueue_t>(stream);
+  if (mode < 0 || mode > 4) {
+    return -1;
+  }
+  auto dispatch = [&](auto h_tag, auto bm_tag, auto tm_tag) {
+    constexpr int HH = decltype(h_tag)::value;
+    constexpr int BM_M = decltype(bm_tag)::value;
+    constexpr int TM_I = decltype(tm_tag)::value;
+    const bfloat16_t *Xp = reinterpret_cast<const bfloat16_t *>(X);
+    const bfloat16_t *Bp = reinterpret_cast<const bfloat16_t *>(B);
+    const bfloat16_t *Jp = reinterpret_cast<const bfloat16_t *>(J_prev);
+    const float *Np = reinterpret_cast<const float *>(norm_w_flat_f32);
+    bfloat16_t *Yp = reinterpret_cast<bfloat16_t *>(Y);
+    bfloat16_t *Nop = reinterpret_cast<bfloat16_t *>(N_out);
+    if (mode == 0) {
+      if constexpr (HH == 2048) {
+        if (M >= 16384) {
+          hc_bw_prefill_combnorm_qwen4_hybrid3_kernel<true, true, true, false>
+              <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Bp, Jp, Np, Yp, Nop, M, j_stride);
+          return;
+        }
+      }
+      hc_bw_prefill_combnorm_hybrid_kernel<HH, BM_M, TM_I, true, true, true, false, false>
+          <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Bp, Jp, Np, Yp, Nop, M, j_stride);
+    } else if (mode == 1) {
+      if constexpr (HH == 2048) {
+        if (M >= 16384) {
+          hc_bw_prefill_combnorm_qwen4_hybrid3_kernel<true, true, true, true>
+              <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Bp, Jp, Np, Yp, Nop, M, j_stride);
+          return;
+        }
+      }
+      hc_bw_prefill_combnorm_hybrid_kernel<HH, BM_M, TM_I, true, true, true, true, false>
+          <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Bp, Jp, Np, Yp, Nop, M, j_stride);
+    } else if (mode == 2) {
+      if constexpr (HH == 2048) {
+        if (M >= 16384) {
+          hc_bw_prefill_combnorm_qwen4_hybrid3_kernel<true, false, true, false>
+              <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Bp, Jp, Np, Yp, Nop, M, 0);
+          return;
+        }
+      }
+      hc_bw_prefill_combnorm_hybrid_kernel<HH, BM_M, TM_I, true, false, true, false, false>
+          <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Bp, Jp, Np, Yp, Nop, M, 0);
+    } else if (mode == 3) {
+      if (M >= 1024) {
+        constexpr int NR = (HH == 2560) ? 3 : 4;
+        hc_bw_prefill_ready_hybridN_kernel<HH, NR>
+            <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Np, Nop, M);
+      } else {
+        hc_bw_prefill_ready_hybridN_kernel<HH, 2>
+            <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Np, Nop, M);
+      }
+    } else if (mode == 4) {
+      if constexpr (HH == 2048) {
+        if (M >= 2048) {
+          hc_bw_prefill_first_hybridN_kernel<2048, 4>
+              <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Np, Yp, Nop, M);
+        } else {
+          hc_bw_prefill_first_hybrid4_kernel<2048, 8, 2>
+              <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Np, Yp, Nop, M);
+        }
+      } else {
+        if (M < 1024) {
+          hc_bw_prefill_first_hybridN_kernel<2560, 2>
+              <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Np, Yp, Nop, M);
+        } else if (M >= 16384) {
+          hc_bw_prefill_first_hybridN_kernel<2560, 3>
+              <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Np, Yp, Nop, M);
+        } else {
+          hc_bw_prefill_first_hybrid4_kernel<2560, 8, 2>
+              <<<dim, cnrtFuncTypeUnion8, queue>>>(Xp, Np, Yp, Nop, M);
+        }
+      }
+    }
+  };
+  if (H == 2560) {
+    dispatch(std::integral_constant<int, 2560>{},
+             std::integral_constant<int, 8>{},
+             std::integral_constant<int, 2>{});
+    return 0;
+  }
+  if (H == 2048) {
+    dispatch(std::integral_constant<int, 2048>{},
+             std::integral_constant<int, 8>{},
+             std::integral_constant<int, 2>{});
+    return 0;
+  }
+  return -1;
+}
+
+extern "C" int hc_silu_jout_launch(
+    void *stream,
+    const void *D_or_DJ,
+    void *A_out,
+    void *J_out,
+    int M,
+    int R,
+    int early_down_bf16) {
+  if (M <= 0) return 0;
+  cnrtDim3_t dim = {32, 1, 1};
+  cnrtQueue_t queue = reinterpret_cast<cnrtQueue_t>(stream);
+  bfloat16_t *Ap = reinterpret_cast<bfloat16_t *>(A_out);
+  bfloat16_t *Jp = reinterpret_cast<bfloat16_t *>(J_out);
+  if (R == 320) {
+    if (early_down_bf16) {
+      hc_bw_silu_jout_kernel<320, true><<<dim, cnrtFuncTypeUnion8, queue>>>(D_or_DJ, Ap, Jp, M);
+    } else {
+      hc_bw_silu_jout_kernel<320, false><<<dim, cnrtFuncTypeUnion8, queue>>>(D_or_DJ, Ap, Jp, M);
+    }
+    return 0;
+  }
+  if (R == 256) {
+    if (early_down_bf16) {
+      hc_bw_silu_jout_kernel<256, true><<<dim, cnrtFuncTypeUnion8, queue>>>(D_or_DJ, Ap, Jp, M);
+    } else {
+      hc_bw_silu_jout_kernel<256, false><<<dim, cnrtFuncTypeUnion8, queue>>>(D_or_DJ, Ap, Jp, M);
+    }
+    return 0;
+  }
+  return -1;
+}
+
+extern "C" int hc_up_readout_launch(
+    void *stream,
+    const void *N_in,
+    const void *A_in,
+    const void *W_up_unperm_packed,
+    void *U_out,
+    int M,
+    int H,
+    int R,
+    int packed) {
+  if (M <= 0) return 0;
+  cnrtDim3_t dim = {32, 1, 1};
+  cnrtQueue_t queue = reinterpret_cast<cnrtQueue_t>(stream);
+  const bfloat16_t *Np = reinterpret_cast<const bfloat16_t *>(N_in);
+  const bfloat16_t *Ap = reinterpret_cast<const bfloat16_t *>(A_in);
+  const bfloat16_t *Wp = reinterpret_cast<const bfloat16_t *>(W_up_unperm_packed);
+  bfloat16_t *Up = reinterpret_cast<bfloat16_t *>(U_out);
+  if (H == 2560 && R == 320) {
+    if (packed) {
+      hc_bw_up_readout_kernel<2560, 320, true><<<dim, cnrtFuncTypeUnion8, queue>>>(Np, Ap, Wp, Up, M);
+    } else {
+      hc_bw_up_readout_kernel<2560, 320, false><<<dim, cnrtFuncTypeUnion8, queue>>>(Np, Ap, Wp, Up, M);
+    }
+    return 0;
+  }
+  if (H == 2048 && R == 256) {
+    if (packed) {
+      hc_bw_up_readout_kernel<2048, 256, true><<<dim, cnrtFuncTypeUnion8, queue>>>(Np, Ap, Wp, Up, M);
+    } else {
+      hc_bw_up_readout_kernel<2048, 256, false><<<dim, cnrtFuncTypeUnion8, queue>>>(Np, Ap, Wp, Up, M);
+    }
+    return 0;
+  }
+  return -1;
+}

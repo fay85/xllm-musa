@@ -241,11 +241,42 @@ cc_test(
   DEPS xllm::mlu_ops torch torch_mlu cnrt glog::glog GTest::gtest_main
   ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
 )
-  
 cc_test(
   NAME dp_moe_wire_mlu_test
   RUN_SERIAL
   SRCS dp_moe_wire_test.cpp
   DEPS xllm::mlu_ops :mlu_kernels torch torch_mlu cnrt glog::glog GTest::gtest_main
   ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
+)
+
+cc_test(
+  NAME qwen_qsa_pool_attention_test
+  SRCS qwen_qsa_pool_attention_test.cpp
+  DEPS :mlu_kernels torch glog::glog GTest::gtest_main
+  ENVIRONMENT "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH}"
+)
+
+cc_test(
+  NAME qwen_gr_test
+  SRCS qwen_gr_test.cpp
+  DEPS :mlu_kernels torch glog::glog GTest::gtest_main
+  ENVIRONMENT "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH}"
+)
+
+# Large Prefill outputs and >2^31-element addresses must run alone.
+set_tests_properties(
+  QwenGrTest.RealPrefillGridWritesEveryRowAndFeature
+  QwenGrTest.WideGroupNormAddressesUseInt64
+  QwenGrTest.WideMixAddressesUseInt64
+  QwenGrTest.WideResidualWriteAddressesUseInt64
+  QwenGrTest.WideAlignedRowsPreserveAllThreeOperations
+  QwenQsaPoolTest.WideCacheQueryAndTableAddresses
+  PROPERTIES RUN_SERIAL TRUE
+)
+
+cc_test(
+  NAME qwen_qsa_topk_test
+  SRCS qwen_qsa_topk_test.cpp
+  DEPS :mlu_kernels torch glog::glog GTest::gtest_main
+  ENVIRONMENT "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH}"
 )

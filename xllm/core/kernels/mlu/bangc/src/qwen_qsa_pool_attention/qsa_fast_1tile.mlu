@@ -1,0 +1,2679 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang_math_decls.h>
+#include <mlu.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/qsa_fast_1tile.h"
+#pragma bang walign(16)
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/merge_states.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/scaled_qk.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/value_filter.h"
+
+constexpr int32_t kDim = 256;
+constexpr int32_t kHeads = 4;
+constexpr int32_t kPool = 4;
+constexpr int32_t kPoolShift = 2;
+constexpr int32_t kPageShift = 4;
+constexpr int32_t kBlockShift = kPageShift - kPoolShift;  // 2
+constexpr int32_t kPoolsPerPage = 1 << kBlockShift;       // 4
+constexpr int32_t kPageMask = (1 << kPageShift) - 1;      // 15
+constexpr int32_t kPoolMask = kPool - 1;                  // 3
+constexpr int32_t kParts = 16;
+constexpr int32_t kPartsShift = 4;
+constexpr int32_t kPartsMask = kParts - 1;
+// Every part has at most 512/16 = 32 runs (+1 causal tail run on part 15) = 33
+// runs = 132 tokens <= 192 = kMaxKeys -> ALWAYS 1 single tile per part!
+constexpr int32_t kMaxKeys = 192;
+// Short dense rows (0 < visible <= 192, <= 12 pages) fit in 1 single tile ->
+// bypass 16-part split + SRAM/GDRAM scratch + merge completely!
+constexpr int32_t kDirectShortMaxVisible = kMaxKeys;
+constexpr int32_t kChunkRuns = 512;
+constexpr int32_t kQueryFilterRows = 64;
+constexpr int32_t kTableCapacity = 4096;
+constexpr int32_t kGlobalStatStride =
+    128;  // 512 B aligned to avoid write contention
+
+struct RunBufs {
+  int32_t* pools;
+  int32_t* valid;
+  int32_t* temp;
+  int32_t* pages;
+  float* flags;
+  uint32_t* key_offsets;
+  int32_t* members;
+  const int32_t* table;
+};
+
+__mlu_func__ uint32_t cache_bytes(int64_t elements) {
+  return static_cast<uint32_t>(elements *
+                               static_cast<int64_t>(sizeof(bfloat16_t)));
+}
+
+__mlu_func__ void build_key_offsets(uint32_t* offsets,
+                                    const QsaView& cache,
+                                    const RunBufs& b,
+                                    int32_t kv_head,
+                                    int32_t padded) {
+  __bang_mul_scalar(offsets,
+                    reinterpret_cast<const uint32_t*>(b.pages),
+                    cache_bytes(cache.stride[0]),
+                    padded);
+  __bang_band_scalar(b.temp, b.pools, kPoolsPerPage - 1, padded);
+  auto* run = reinterpret_cast<uint32_t*>(b.temp);
+  __bang_mul_scalar(
+      run, run, cache_bytes(cache.stride[2] << kPoolShift), padded);
+  __bang_add(offsets, offsets, run, padded);
+  if (kv_head != 0) {
+    __bang_add_scalar(
+        offsets, offsets, cache_bytes(kv_head * cache.stride[1]), padded);
+  }
+}
+
+// Single-pass run expansion into uncompacted b.key_offsets[0..count-1] and
+// b.valid[0..count-1]. Returns true iff ALL `count` runs are valid complete
+// pools (so caller can skip scalar compaction completely).
+__mlu_func__ bool expand_runs_uncompacted(const QsaFusedArgs& a,
+                                          int64_t row,
+                                          int32_t kv_head,
+                                          int32_t visible,
+                                          bool dense,
+                                          int32_t limit,
+                                          int64_t first,
+                                          int32_t count,
+                                          bool ids_prefetched,
+                                          const RunBufs& b,
+                                          bool* has_partial) {
+  if (count <= 0) {
+    *has_partial = false;
+    return true;
+  }
+  const int32_t complete = visible >> kPoolShift;
+  const int32_t padded = (static_cast<uint32_t>(count) + 63u) & ~63u;
+  if (dense) {
+    __bang_incseq(b.pools, padded);
+    if (first != 0) {
+      __bang_add_scalar(b.pools, b.pools, static_cast<int32_t>(first), padded);
+    }
+  } else if (!ids_prefetched) {
+    const auto* source =
+        static_cast<const int32_t*>(a.ids.data) + row * a.ids.stride[0] + first;
+    __memcpy(b.pools, source, count * sizeof(int32_t), GDRAM2NRAM);
+  }
+  if (padded > count) {
+    __bang_write_value(b.pools + count, padded - count, -1);
+  }
+  const bool staged_in_bounds =
+      b.table != nullptr && (limit >> kBlockShift) < a.table_columns;
+  const int32_t complete_limit = complete - 1;
+  __bang_ge_scalar(b.valid, b.pools, 0, padded);
+  __bang_le_scalar(
+      b.temp, b.pools, staged_in_bounds ? complete_limit : limit, padded);
+  __bang_band(b.valid, b.valid, b.temp, padded);
+  __bang_mul(b.temp, b.pools, b.valid, padded);
+  if (__builtin_expect(staged_in_bounds, 1)) {
+    __bang_band_scalar(b.temp, b.temp, ~3, padded);
+    auto* entry_offsets = reinterpret_cast<uint32_t*>(b.temp);
+    __sync_compute();
+    __gather(b.pages,
+             b.table,
+             entry_offsets,
+             sizeof(int32_t),
+             NRAM2NRAM,
+             sizeof(int32_t),
+             padded);
+    __sync_move();
+    __bang_ge_scalar(b.temp, b.pages, 0, padded);
+    __bang_band(b.valid, b.valid, b.temp, padded);
+    __bang_int322float(b.flags, b.valid, padded, 0);
+    if (__builtin_expect(__bang_count(b.flags, padded) == count, 1)) {
+      build_key_offsets(b.key_offsets, a.key, b, kv_head, padded);
+      *has_partial = false;
+      return true;
+    }
+    // Check if any pool equals `complete` (partial tail pool inside ids); if
+    // not, reuse b.valid and b.pages directly without a second gather!
+    int32_t partial_runs = 0;
+    if (!dense && (visible & kPoolMask)) {
+      __bang_eq_scalar(b.temp, b.pools, complete, padded);
+      __bang_int322float(b.flags, b.temp, padded, 0);
+      partial_runs = __bang_count(b.flags, padded);
+    }
+    if (partial_runs == 0) {
+      build_key_offsets(b.key_offsets, a.key, b, kv_head, padded);
+      *has_partial = false;
+      return false;
+    }
+    // Rare: partial tail pool appeared inside ids[]. Re-gather with limit.
+    __bang_ge_scalar(b.valid, b.pools, 0, padded);
+    __bang_le_scalar(b.temp, b.pools, limit, padded);
+    __bang_band(b.valid, b.valid, b.temp, padded);
+    __bang_mul(b.temp, b.pools, b.valid, padded);
+    __bang_sra(b.temp, b.temp, kBlockShift, padded);
+    auto* entry_offsets2 = reinterpret_cast<uint32_t*>(b.temp);
+    __bang_mul_scalar(entry_offsets2,
+                      entry_offsets2,
+                      static_cast<uint32_t>(sizeof(int32_t)),
+                      padded);
+    __sync_compute();
+    __gather(b.pages,
+             b.table,
+             entry_offsets2,
+             sizeof(int32_t),
+             NRAM2NRAM,
+             sizeof(int32_t),
+             padded);
+    __sync_move();
+  } else {
+    __bang_sra(b.temp, b.temp, kBlockShift, padded);
+    const int64_t table_row = b.table ? 0 : (row / a.span) * a.table.stride[0];
+    const int32_t columns = static_cast<int32_t>(
+        std::min<int64_t>(a.table_columns, static_cast<int64_t>(INT32_MAX)));
+    __bang_lt_scalar(b.pages, b.temp, columns, padded);
+    __bang_band(b.valid, b.valid, b.pages, padded);
+    __bang_mul(b.temp, b.temp, b.valid, padded);
+    auto* table_offsets = reinterpret_cast<uint32_t*>(b.temp);
+    __bang_mul_scalar(table_offsets,
+                      table_offsets,
+                      static_cast<uint32_t>(sizeof(int32_t)),
+                      padded);
+    if (table_row != 0) {
+      __bang_add_scalar(table_offsets,
+                        table_offsets,
+                        static_cast<uint32_t>(table_row * sizeof(int32_t)),
+                        padded);
+    }
+    __sync_compute();
+    if (b.table) {
+      __gather(b.pages,
+               b.table,
+               table_offsets,
+               sizeof(int32_t),
+               NRAM2NRAM,
+               sizeof(int32_t),
+               padded);
+      __sync_move();
+    } else {
+      __gather(b.pages,
+               a.table.data,
+               table_offsets,
+               sizeof(int32_t),
+               GDRAM2NRAM,
+               sizeof(int32_t),
+               padded);
+    }
+  }
+  __bang_ge_scalar(b.temp, b.pages, 0, padded);
+  __bang_band(b.valid, b.valid, b.temp, padded);
+  __bang_int322float(b.flags, b.valid, padded, 0);
+  const int32_t valid_runs = __bang_count(b.flags, padded);
+  int32_t partial_runs = 0;
+  if (!dense && (visible & kPoolMask)) {
+    __bang_eq_scalar(b.temp, b.pools, complete, padded);
+    __bang_band(b.temp, b.temp, b.valid, padded);
+    __bang_int322float(b.flags, b.temp, padded, 0);
+    partial_runs = __bang_count(b.flags, padded);
+  }
+  build_key_offsets(b.key_offsets, a.key, b, kv_head, padded);
+  *has_partial = partial_runs > 0;
+  return (valid_runs == count) && (partial_runs == 0);
+}
+
+// Fast direct output for rows with `total == 0` (empty rows `visible <= 0`,
+// `table_columns == 0`, or `sparse-no-ids-tail` with 0..3 causal tail tokens).
+// Identical in both global and cluster kernels -> bit-exact Graph-padding
+// invariance and NaN-safe on inactive padded rows (`visible <= 0`).
+template <bool HasGate>
+__mlu_func__ void direct_tail_only_output(const QsaFusedArgs& a,
+                                          int64_t row,
+                                          int32_t kv_head,
+                                          int32_t group,
+                                          int32_t visible,
+                                          bool gate_prefetched,
+                                          const int32_t* table_prefix,
+                                          const int32_t* staged_table,
+                                          int32_t* scalars,
+                                          bfloat16_t* query_raw,
+                                          bfloat16_t* ktile,
+                                          bfloat16_t* vtile,
+                                          bfloat16_t* gate_buf,
+                                          float* q_f32,
+                                          float* work,
+                                          float* scores,
+                                          float* dot_buf,
+                                          float* accum,
+                                          bfloat16_t* output) {
+  bfloat16_t* out_dst = output + (row * a.heads + kv_head * group) * kDim;
+  int32_t tail_m = 0;
+  int32_t tail_page = -1;
+  if (visible > 0) {
+    tail_m = visible & kPoolMask;
+    if (tail_m > 0) {
+      const int64_t tail_block = visible >> kPageShift;
+      if (tail_block < a.table_columns) {
+        if (staged_table == nullptr) {
+          __memcpy(scalars + 1,
+                   static_cast<const int32_t*>(a.table.data) +
+                       (row / a.span) * a.table.stride[0] + tail_block,
+                   sizeof(int32_t),
+                   GDRAM2NRAM);
+          __sync_io();
+        }
+        tail_page = staged_table ? __load_nram(table_prefix + tail_block)
+                                 : __load_nram(scalars + 1);
+      }
+    }
+  }
+  if (tail_m <= 0 || tail_page < 0) {
+    __bang_write_value(query_raw, group * kDim, static_cast<bfloat16_t>(0));
+    __sync_compute();
+    __memcpy(out_dst, query_raw, group * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+    return;
+  }
+
+  const int32_t token = (visible & kPageMask) - tail_m;
+  const int64_t kv_off = tail_page * a.key.stride[0] +
+                         kv_head * a.key.stride[1] + token * a.key.stride[2];
+  __memcpy_async(ktile,
+                 static_cast<const bfloat16_t*>(a.key.data) + kv_off,
+                 tail_m * kDim * sizeof(bfloat16_t),
+                 GDRAM2NRAM);
+  __memcpy_io1_async(vtile,
+                     static_cast<const bfloat16_t*>(a.value.data) + kv_off,
+                     tail_m * kDim * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+  // On the single-core owner path IO0 has already loaded the gate.
+  // A second DMA on IO1 would write the same live NRAM range.
+  if (HasGate && !gate_prefetched) {
+    const auto* gate_src = static_cast<const bfloat16_t*>(a.gate.data) +
+                           row * a.gate.stride[0] +
+                           kv_head * group * a.gate.stride[1];
+    __memcpy_io1_async(gate_buf,
+                       gate_src,
+                       kDim * sizeof(bfloat16_t),
+                       GDRAM2NRAM,
+                       kDim * sizeof(bfloat16_t),
+                       a.gate.stride[1] * sizeof(bfloat16_t),
+                       group - 1);
+  }
+  __bang_bfloat162float(q_f32, query_raw, kHeads * kDim);
+  __bang_write_value(dot_buf, 16, -INFINITY);
+  __sync();
+
+  // Compute exact dot products into NRAM dot_buf[t * 4 + h] (zero libm/LDRAM!).
+  for (int32_t t = 0; t < tail_m; ++t) {
+    __bang_bfloat162float(work, ktile + t * kDim, kDim);
+    __bang_cycle_mul(scores, q_f32, work, kHeads * kDim, kDim);
+    __bang_sumpool(work, scores, 64, kHeads, 4, 1, 4, 1, 1);
+    __bang_sumpool(scores, work, 16, kHeads, 4, 1, 4, 1, 1);
+    __bang_sumpool(work, scores, 4, kHeads, 4, 1, 4, 1, 1);
+    __sync_compute();
+    for (int32_t h = 0; h < group; ++h) {
+      const float s =
+          __load_nram(work + h * 4 + 0) + __load_nram(work + h * 4 + 1) +
+          __load_nram(work + h * 4 + 2) + __load_nram(work + h * 4 + 3);
+      __store_nram(dot_buf + t * kHeads + h, s * a.scale_log2);
+    }
+  }
+
+  // Pure hardware-vector softmax over [4 tokens, 4 heads] -> zero exp2f() call!
+  __bang_maxpool(work, dot_buf, kHeads, 4, 1, 4, 1, 1, 1);
+  __bang_cycle_sub(dot_buf, dot_buf, work, 16, kHeads);
+  __bang_pow2(dot_buf, dot_buf, 16);
+  __bang_sumpool(work, dot_buf, kHeads, 4, 1, 4, 1, 1, 1);
+  __bang_recip(work, work, kHeads);
+  __bang_cycle_mul(dot_buf, dot_buf, work, 16, kHeads);
+  __bang_bfloat162float(scores, vtile, tail_m * kDim);
+  __sync_compute();
+
+  for (int32_t h = 0; h < group; ++h) {
+    __bang_mul_scalar(accum + h * kDim, scores, __load_nram(dot_buf + h), kDim);
+    for (int32_t t = 1; t < tail_m; ++t) {
+      __bang_mul_scalar(
+          work, scores + t * kDim, __load_nram(dot_buf + t * kHeads + h), kDim);
+      __bang_add(accum + h * kDim, accum + h * kDim, work, kDim);
+    }
+  }
+  __bang_float2bfloat16_rn(query_raw, accum, group * kDim);
+  if constexpr (HasGate) {
+    multiply_gate_values(query_raw, gate_buf, work, group * kDim);
+  }
+  __sync_compute();
+  __memcpy(out_dst, query_raw, group * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+}
+
+// Fast direct 1-tile output for short dense rows (`0 < visible <= 128`,
+// `total > 0`): gathers <= 8 full 8 KB pages into a single tile, runs QK/
+// softmax/PV, normalizes in NRAM, applies optional gate (reusing prefetched
+// gate and overlapping its sigmoid with K/V gather when available), and stores
+// directly to GDRAM output. Caller has already issued `query_filter` NRAM2WRAM.
+template <bool HasGate>
+__mlu_func__ void direct_short_dense_output(const QsaFusedArgs& a,
+                                            int64_t row,
+                                            int32_t kv_head,
+                                            int32_t group,
+                                            int32_t visible,
+                                            bool gate_prefetched,
+                                            const int32_t* table_prefix,
+                                            uint32_t* key_offsets,
+                                            bfloat16_t* query_raw,
+                                            bfloat16_t* ktile,
+                                            bfloat16_t* vtile,
+                                            bfloat16_t* filter,
+                                            bfloat16_t* query_filter,
+                                            bfloat16_t* gate_buf,
+                                            bfloat16_t* probability_raw,
+                                            float* work,
+                                            float* scores,
+                                            float* accum,
+                                            float* running_max,
+                                            float* denominator,
+                                            bfloat16_t* output) {
+  bfloat16_t* out_dst = output + (row * a.heads + kv_head * group) * kDim;
+  const int32_t req_pages = (visible + kPageMask) >> kPageShift;
+  const int32_t total_pages =
+      static_cast<int32_t>(std::min<int64_t>(req_pages, a.table_columns));
+  const int32_t rem = visible & kPageMask;
+  const int32_t last_partial_idx = rem != 0 ? (visible >> kPageShift) : -1;
+  const uint32_t page_stride_b = cache_bytes(a.key.stride[0]);
+  const uint32_t head_off_b =
+      kv_head != 0 ? cache_bytes(kv_head * a.key.stride[1]) : 0u;
+
+  int32_t valid_pages = 0;
+  bool has_last_partial = false;
+  for (int32_t b = 0; b < total_pages; ++b) {
+    const int32_t pg = __load_nram(table_prefix + b);
+    if (pg >= 0) {
+      __store_nram(key_offsets + valid_pages,
+                   static_cast<uint32_t>(pg) * page_stride_b + head_off_b);
+      if (b == last_partial_idx) {
+        has_last_partial = true;
+      }
+      ++valid_pages;
+    }
+  }
+  if (valid_pages == 0) {
+    // Wait for prologue query_filter NRAM2WRAM (MV) before overwriting
+    // query_raw on SIMD.
+    __sync_move();
+    __bang_write_value(query_raw, group * kDim, static_cast<bfloat16_t>(0));
+    __sync_compute();
+    __memcpy(out_dst, query_raw, group * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+    return;
+  }
+
+  constexpr int32_t page_bytes =
+      kPoolsPerPage * kPool * kDim * sizeof(bfloat16_t);
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              false,
+                              true,
+                              true,
+                              true,
+                              false,
+                              false>();
+  __gather_io0_async(ktile,
+                     a.key.data,
+                     key_offsets,
+                     page_bytes,
+                     GDRAM2NRAM,
+                     page_bytes,
+                     valid_pages);
+  __gather_io1_async(vtile,
+                     a.value.data,
+                     key_offsets,
+                     page_bytes,
+                     GDRAM2NRAM,
+                     page_bytes,
+                     valid_pages);
+  if constexpr (HasGate) {
+    if (!gate_prefetched) {
+      const auto* gate_src = static_cast<const bfloat16_t*>(a.gate.data) +
+                             row * a.gate.stride[0] +
+                             kv_head * group * a.gate.stride[1];
+      __memcpy_io1_async(gate_buf,
+                         gate_src,
+                         kDim * sizeof(bfloat16_t),
+                         GDRAM2NRAM,
+                         kDim * sizeof(bfloat16_t),
+                         a.gate.stride[1] * sizeof(bfloat16_t),
+                         group - 1);
+    } else {
+      // Overlap BF16 gate sigmoid with HBM K/V gather (disjoint buffers!).
+      sigmoid_gate_values(gate_buf, work, group * kDim);
+    }
+  }
+  const int32_t gathered_tokens = valid_pages << kPageShift;
+  const int32_t tokens = gathered_tokens - (has_last_partial ? (16 - rem) : 0);
+  const int32_t tile_keys = (static_cast<uint32_t>(tokens) + 63u) & ~63u;
+  if (tile_keys > gathered_tokens) {
+    // Disjoint from [0, gathered_tokens * kDim) being written by IO1 -> overlap
+    // zeroing the untouched tail padding with HBM K/V gather!
+    __bang_write_value(vtile + gathered_tokens * kDim,
+                       (tile_keys - gathered_tokens) * kDim,
+                       static_cast<bfloat16_t>(0));
+  }
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              false,
+                              false,
+                              true>();
+
+  if (has_last_partial) {
+    __sync_io0_io1_move_compute<false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
+    __bang_write_value(vtile + tokens * kDim,
+                       (gathered_tokens - tokens) * kDim,
+                       static_cast<bfloat16_t>(0));
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false>();
+  } else {
+    __sync_io0_io1_move_compute<false,
+                                true,
+                                false,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false>();
+  }
+  transpose_value_filter_runtime<kDim>(filter, vtile, tile_keys);
+
+  __sync_io0_io1_move_compute<true,
+                              false,
+                              false,
+                              false,
+                              false,
+                              false,
+                              false,
+                              true>();
+  qsa_scaled_qk(
+      work, ktile, query_filter, kDim, tile_keys, kHeads, a.scale_log2);
+  if (tile_keys > tokens) {
+    __bang_write_value(
+        work + tokens * kHeads, (tile_keys - tokens) * kHeads, -INFINITY);
+  }
+  __bang_maxpool(running_max, work, kHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+  __bang_cycle_sub(work, work, running_max, tile_keys * kHeads, kHeads);
+  __bang_pow2(work, work, tile_keys * kHeads);
+  __bang_sumpool(denominator, work, kHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+  __bang_maximum_scalar(denominator, denominator, 1.0f, group);
+  __bang_recip(denominator, denominator, group);
+  __bang_transpose(scores, work, tile_keys, kHeads);
+  __bang_float2bfloat16_rn(probability_raw, scores, kHeads * tile_keys);
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              false,
+                              false,
+                              true>();
+  __bang_conv(
+      accum, probability_raw, filter, tile_keys, 1, kHeads, 1, 1, 1, 1, kDim);
+
+  __sync_compute();
+  for (int32_t h = 0; h < group; ++h) {
+    __bang_mul_scalar(
+        accum + h * kDim, accum + h * kDim, __load_nram(denominator + h), kDim);
+  }
+  __bang_float2bfloat16_rn(query_raw, accum, group * kDim);
+  if constexpr (HasGate) {
+    if (gate_prefetched) {
+      __bang_mul(query_raw, query_raw, gate_buf, group * kDim);
+    } else {
+      __sync_io0_io1_move_compute<false,
+                                  true,
+                                  false,
+                                  false,
+                                  false,
+                                  false,
+                                  false,
+                                  true>();
+      multiply_gate_values(query_raw, gate_buf, work, group * kDim);
+    }
+  }
+  __sync_compute();
+  __memcpy(out_dst, query_raw, group * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+}
+
+// Compute 1-tile attention from already-gathered key_raw/value_raw in NRAM.
+// Because every part is 1 single tile (<=132 tokens <=192), running_max IS the
+// exact max of the part -> ZERO exp_sum, ZERO exact fallback!
+__mlu_func__ void compute_single_tile_part(const QsaFusedArgs& a,
+                                           int32_t runs,
+                                           bool has_partial,
+                                           int32_t tail_index,
+                                           int32_t tail_members,
+                                           const int32_t* members,
+                                           bfloat16_t* key_raw,
+                                           bfloat16_t* value_raw,
+                                           bfloat16_t* filter,
+                                           const bfloat16_t* query_filter,
+                                           bfloat16_t* probability_raw,
+                                           float* work,
+                                           float* scores,
+                                           float* accum,
+                                           float* running_max,
+                                           float* denominator,
+                                           bool* query_filter_ready) {
+  const int32_t tokens = runs << kPoolShift;
+  const int32_t tile_keys = (static_cast<uint32_t>(tokens) + 63u) & ~63u;
+  const bool need_val_zero =
+      (tile_keys > tokens) || has_partial || (tail_index >= 0);
+
+  if (!*query_filter_ready) {
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
+    *query_filter_ready = true;
+  }
+
+  if (need_val_zero) {
+    __sync_io0_io1_move_compute<false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
+    if (tile_keys > tokens) {
+      __bang_write_value(value_raw + tokens * kDim,
+                         (tile_keys - tokens) * kDim,
+                         static_cast<bfloat16_t>(0));
+    }
+    if (has_partial) {
+      for (int32_t r = 0; r < runs; ++r) {
+        const int32_t m = __load_nram(members + r);
+        if (m < kPool) {
+          __bang_write_value(value_raw + (r * kPool + m) * kDim,
+                             (kPool - m) * kDim,
+                             static_cast<bfloat16_t>(0));
+        }
+      }
+    } else if (tail_index >= 0) {
+      __bang_write_value(value_raw + (tail_index * kPool + tail_members) * kDim,
+                         (kPool - tail_members) * kDim,
+                         static_cast<bfloat16_t>(0));
+    }
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false>();
+  } else {
+    __sync_io0_io1_move_compute<false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true,
+                                false>();
+  }
+  transpose_value_filter_runtime<kDim>(filter, value_raw, tile_keys);
+
+  __sync_io0_io1_move_compute<true,
+                              false,
+                              false,
+                              false,
+                              false,
+                              false,
+                              false,
+                              true>();
+  qsa_scaled_qk(
+      work, key_raw, query_filter, kDim, tile_keys, kHeads, a.scale_log2);
+  if (tile_keys > tokens) {
+    __bang_write_value(
+        work + tokens * kHeads, (tile_keys - tokens) * kHeads, -INFINITY);
+  }
+  if (has_partial) {
+    for (int32_t r = 0; r < runs; ++r) {
+      const int32_t m = __load_nram(members + r);
+      if (m < kPool) {
+        __bang_write_value(
+            work + (r * kPool + m) * kHeads, (kPool - m) * kHeads, -INFINITY);
+      }
+    }
+  } else if (tail_index >= 0) {
+    __bang_write_value(work + (tail_index * kPool + tail_members) * kHeads,
+                       (kPool - tail_members) * kHeads,
+                       -INFINITY);
+  }
+
+  __bang_maxpool(running_max, work, kHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+  __bang_cycle_sub(work, work, running_max, tile_keys * kHeads, kHeads);
+  __bang_pow2(work, work, tile_keys * kHeads);
+  __bang_sumpool(denominator, work, kHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+  __bang_transpose(scores, work, tile_keys, kHeads);
+  __bang_float2bfloat16_rn(probability_raw, scores, kHeads * tile_keys);
+
+  __sync_io0_io1_move_compute<false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              false,
+                              false,
+                              true>();
+  __bang_conv(
+      accum, probability_raw, filter, tile_keys, 1, kHeads, 1, 1, 1, 1, kDim);
+}
+
+template <mluMemcpyDirection_t Load, bool HasGate, bool RawGate = false>
+__mlu_func__ void merge_16parts(bfloat16_t* output,
+                                const float* states,
+                                const float* maxima,
+                                const float* sums,
+                                const bfloat16_t* gate_src,
+                                int64_t gate_head_stride,
+                                int32_t slice,
+                                int32_t group,
+                                int32_t stat_stride,
+                                const MergeBuffers& b) {
+  const int32_t count = kParts * group;
+  if constexpr (Load == GDRAM2NRAM) {
+    __memcpy_async(
+        b.weights, maxima, kParts * stat_stride * sizeof(float), Load);
+    __memcpy_async(b.slices,
+                   states,
+                   slice * sizeof(float),
+                   Load,
+                   slice * sizeof(float),
+                   group - 1,
+                   group * slice * sizeof(float),
+                   kParts - 1,
+                   kDim * sizeof(float),
+                   group - 1,
+                   kHeads * kDim * sizeof(float),
+                   kParts - 1);
+    if constexpr (HasGate) {
+      __memcpy_io1_async(b.gate_values,
+                         gate_src,
+                         slice * sizeof(bfloat16_t),
+                         GDRAM2NRAM,
+                         slice * sizeof(bfloat16_t),
+                         gate_head_stride * sizeof(bfloat16_t),
+                         group - 1);
+    }
+    __sync_io();
+    __memcpy(b.maxima,
+             b.weights,
+             group * sizeof(float),
+             NRAM2NRAM,
+             group * sizeof(float),
+             stat_stride * sizeof(float),
+             kParts - 1);
+    __memcpy(b.sums,
+             b.weights + (sums - maxima),
+             group * sizeof(float),
+             NRAM2NRAM,
+             group * sizeof(float),
+             stat_stride * sizeof(float),
+             kParts - 1);
+    __sync_io_move_compute();
+    __bang_maxpool(b.new_max, b.maxima, group, kParts, 1, kParts, 1, 1, 1);
+    __bang_maximum_scalar(b.new_max, b.new_max, -3.4028234663852886e38f, group);
+    __bang_cycle_sub(b.maxima, b.maxima, b.new_max, count, group);
+    __bang_pow2(b.maxima, b.maxima, count);
+    __bang_mul(b.sums, b.sums, b.maxima, count);
+    __bang_sumpool(b.denominator, b.sums, group, kParts, 1, kParts, 1, 1, 1);
+    __bang_maximum_scalar(b.denominator, b.denominator, 1.f, group);
+    __bang_recip(b.denominator, b.denominator, group);
+    __bang_cycle_mul(b.maxima, b.maxima, b.denominator, count, group);
+  } else {
+    // SRAM2NRAM path: keep 16 B aligned kHeads stride for maxima/sums and 4 KB
+    // aligned kHeads*kDim stride for states, while overlapping the 8 softmax
+    // weight ops with loading b.slices + gate_values from SRAM!
+    __memcpy_async(b.maxima,
+                   maxima,
+                   group * sizeof(float),
+                   Load,
+                   group * sizeof(float),
+                   kHeads * sizeof(float),
+                   kParts - 1);
+    __memcpy_async(b.sums,
+                   sums,
+                   group * sizeof(float),
+                   Load,
+                   group * sizeof(float),
+                   kHeads * sizeof(float),
+                   kParts - 1);
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
+    __memcpy_async(b.slices,
+                   states,
+                   slice * sizeof(float),
+                   Load,
+                   slice * sizeof(float),
+                   group - 1,
+                   group * slice * sizeof(float),
+                   kParts - 1,
+                   kDim * sizeof(float),
+                   group - 1,
+                   kHeads * kDim * sizeof(float),
+                   kParts - 1);
+    if constexpr (HasGate) {
+      __memcpy_async(b.gate_values,
+                     gate_src,
+                     slice * sizeof(bfloat16_t),
+                     SRAM2NRAM,
+                     slice * sizeof(bfloat16_t),
+                     gate_head_stride * sizeof(bfloat16_t),
+                     group - 1);
+    }
+    __bang_maxpool(b.new_max, b.maxima, group, kParts, 1, kParts, 1, 1, 1);
+    __bang_maximum_scalar(b.new_max, b.new_max, -3.4028234663852886e38f, group);
+    __bang_cycle_sub(b.maxima, b.maxima, b.new_max, count, group);
+    __bang_pow2(b.maxima, b.maxima, count);
+    __bang_mul(b.sums, b.sums, b.maxima, count);
+    __bang_sumpool(b.denominator, b.sums, group, kParts, 1, kParts, 1, 1, 1);
+    __bang_maximum_scalar(b.denominator, b.denominator, 1.f, group);
+    __bang_recip(b.denominator, b.denominator, group);
+    __bang_cycle_mul(b.maxima, b.maxima, b.denominator, count, group);
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                true,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true>();
+  }
+  __bang_transpose(b.weights, b.slices, count, slice);
+  __bang_cycle_mul(b.weights, b.weights, b.maxima, slice * count, count);
+  __bang_transpose(b.slices, b.weights, slice, count);
+  __bang_sumpool(b.accum, b.slices, group * slice, 1, kParts, 1, kParts, 1, 1);
+  __bang_float2bfloat16_rn(b.result, b.accum, group * slice);
+  if constexpr (HasGate) {
+    if constexpr (RawGate) {
+      sigmoid_gate_values(b.gate_values, b.accum, group * slice);
+    }
+    __bang_mul(b.result, b.result, b.gate_values, group * slice);
+  }
+  __sync_compute();
+  __memcpy(output,
+           b.result,
+           slice * sizeof(bfloat16_t),
+           NRAM2GDRAM,
+           kDim * sizeof(bfloat16_t),
+           slice * sizeof(bfloat16_t),
+           group - 1);
+}
+
+// Prepares per-part compacted offset ranges `[part_off_nram[pi],
+// part_cnt_nram[pi])` in NRAM (zero LDRAM stack arrays!). Returns true if fast
+// register indexing applies (all runs valid complete pools and linear bounds).
+__mlu_func__ bool prepare_parts_1tile(const QsaFusedArgs& a,
+                                      int64_t row,
+                                      int32_t kv_head,
+                                      int32_t visible,
+                                      bool dense,
+                                      int32_t limit,
+                                      int64_t total,
+                                      int32_t first_part,
+                                      int32_t last_part,
+                                      int64_t id_first,
+                                      int32_t prefetched_ids,
+                                      const int32_t* table_prefix,
+                                      int32_t* scalars,
+                                      const RunBufs& buffers,
+                                      int32_t* part_off_nram,
+                                      int32_t* part_cnt_nram,
+                                      bool* has_partial,
+                                      bool* has_final_tail,
+                                      int32_t* tail_members_final) {
+  const int32_t num_p = last_part - first_part;
+  const int32_t complete = visible >> kPoolShift;
+  *has_partial = false;
+  *has_final_tail = false;
+  *tail_members_final =
+      (visible > 0 && last_part == kParts) ? (visible & kPoolMask) : 0;
+
+  // Align dense splits to 64-run (4-page * 16-part) granularity so all dense
+  // histories (including dense-2047) have page-aligned part boundaries while
+  // keeping zero overhead on sparse rows (`split_total == total`).
+  const int64_t split_total = dense ? ((total + 63) & ~63) : total;
+  const int64_t batch_first_run =
+      std::min<int64_t>((split_total * first_part) >> kPartsShift, total);
+  const int64_t batch_last_run =
+      std::min<int64_t>((split_total * last_part) >> kPartsShift, total);
+  const int32_t batch_span =
+      static_cast<int32_t>(batch_last_run - batch_first_run);
+  const bool linear_bounds = (split_total == total);
+  int32_t write_pos = 0;
+  bool fast_reg = false;
+  if (__builtin_expect(batch_span > 0, 1)) {
+    const bool use_pref =
+        !dense && batch_first_run == id_first && batch_span == prefetched_ids;
+    const bool all_ok = expand_runs_uncompacted(a,
+                                                row,
+                                                kv_head,
+                                                visible,
+                                                dense,
+                                                limit,
+                                                batch_first_run,
+                                                batch_span,
+                                                use_pref,
+                                                buffers,
+                                                has_partial);
+    if (__builtin_expect(all_ok && linear_bounds, 1)) {
+      fast_reg = true;
+      write_pos = batch_span;
+    } else {
+      if (!all_ok) {
+        __sync_compute();
+      }
+      for (int32_t pi = 0; pi < num_p; ++pi) {
+        const int32_t p = first_part + pi;
+        const int32_t s = static_cast<int32_t>(
+            std::min<int64_t>((split_total * p) >> kPartsShift, total) -
+            batch_first_run);
+        const int32_t e = static_cast<int32_t>(
+            std::min<int64_t>((split_total * (p + 1)) >> kPartsShift, total) -
+            batch_first_run);
+        const int32_t len = e - s;
+        if (all_ok) {
+          __store_nram(part_off_nram + pi, s);
+          __store_nram(part_cnt_nram + pi, len);
+          write_pos = e;
+          continue;
+        }
+        if (!*has_partial && len > 0 && (s & 31) == 0 && (len & 31) == 0) {
+          __bang_int322float(buffers.flags + s, buffers.valid + s, len, 0);
+          if (__bang_count(buffers.flags + s, len) == len) {
+            __store_nram(part_off_nram + pi, s);
+            __store_nram(part_cnt_nram + pi, len);
+            write_pos = e;
+            continue;
+          }
+        }
+        int32_t wp = s;
+        for (int32_t i = s; i < e; ++i) {
+          if (__load_nram(buffers.valid + i)) {
+            if (wp != i) {
+              __store_nram(buffers.key_offsets + wp,
+                           __load_nram(buffers.key_offsets + i));
+            }
+            if (*has_partial) {
+              __store_nram(buffers.members + wp,
+                           __load_nram(buffers.pools + i) == complete
+                               ? (visible & kPoolMask)
+                               : kPool);
+            }
+            ++wp;
+          }
+        }
+        __store_nram(part_off_nram + pi, s);
+        __store_nram(part_cnt_nram + pi, wp - s);
+        write_pos = wp;
+      }
+    }
+  } else {
+    fast_reg = linear_bounds;
+    if (!fast_reg) {
+      for (int32_t pi = 0; pi < num_p; ++pi) {
+        __store_nram(part_off_nram + pi, 0);
+        __store_nram(part_cnt_nram + pi, 0);
+      }
+    }
+  }
+
+  if (*tail_members_final > 0) {
+    const int64_t tail_block = visible >> kPageShift;
+    if (tail_block < a.table_columns) {
+      if (buffers.table == nullptr) {
+        __memcpy(scalars + 1,
+                 static_cast<const int32_t*>(a.table.data) +
+                     (row / a.span) * a.table.stride[0] + tail_block,
+                 sizeof(int32_t),
+                 GDRAM2NRAM);
+        __sync_io();
+      }
+      const int32_t tail_page = buffers.table
+                                    ? __load_nram(table_prefix + tail_block)
+                                    : __load_nram(scalars + 1);
+      if (tail_page >= 0) {
+        const int32_t token = (visible & kPageMask) - *tail_members_final;
+        __sync_compute();
+        __store_nram(
+            buffers.key_offsets + write_pos,
+            cache_bytes(tail_page * a.key.stride[0] + token * a.key.stride[2] +
+                        kv_head * a.key.stride[1]));
+        if (*has_partial) {
+          __store_nram(buffers.members + write_pos, *tail_members_final);
+        }
+        if (!fast_reg) {
+          __store_nram(part_cnt_nram + (num_p - 1),
+                       __load_nram(part_cnt_nram + (num_p - 1)) + 1);
+        }
+        *has_final_tail = true;
+      }
+    }
+  }
+  return fast_reg;
+}
+
+// ============================================================================
+// Global 1-tile-per-part kernel (Union4 for owners==1, Union8 for owners==2).
+// Always 1:1 mapping: taskDim == owners * 16 -> every core owns 1 single part!
+// ============================================================================
+template <bool HasGate>
+__mlu_global__ void qsa_fused_fast_1tile_global(QsaFusedArgs a,
+                                                bfloat16_t* output,
+                                                float* scratch) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ uint16_t kv_storage[2 * kMaxKeys * kDim];
+  __wram__ bfloat16_t filter0[kMaxKeys * kDim];
+  __wram__ bfloat16_t query_filter[kQueryFilterRows * kDim];
+  __nram__ uint16_t query_storage[kHeads * kDim];
+  auto* query_raw = reinterpret_cast<bfloat16_t*>(query_storage);
+  __nram__ bfloat16_t prefetched_gate[kHeads * kDim];
+  __nram__ uint16_t probability_storage[kHeads * kMaxKeys];
+  auto* probability_raw = reinterpret_cast<bfloat16_t*>(probability_storage);
+  __nram__ float work[kHeads * kDim];
+  __nram__ float scores[kHeads * kDim];
+  __nram__ float accum[kHeads * kDim];
+  __nram__ int32_t pools[kChunkRuns];
+  __nram__ int32_t valid[kChunkRuns];
+  __nram__ int32_t temp[kChunkRuns + 1];
+  __nram__ int32_t pages[kChunkRuns];
+  __nram__ float flags[kChunkRuns];
+  __nram__ uint32_t key_offsets[kChunkRuns + 1];
+  __nram__ int32_t members[kChunkRuns + 1];
+  __nram__ float stat_line[2 * kHeads];
+  float* running_max = stat_line;
+  float* denominator = stat_line + kHeads;
+  __nram__ float new_max[32];
+  __nram__ int32_t scalars[32];
+  __nram__ int32_t part_off_nram[4];
+  __nram__ int32_t part_cnt_nram[4];
+  __nram__ int32_t table_prefix[kTableCapacity];
+
+  RunBufs buffers{
+      pools, valid, temp, pages, flags, key_offsets, members, nullptr};
+
+  const int32_t group = a.heads / a.kv_heads;
+  const int64_t base_tasks = a.rows * a.kv_heads;
+  const int64_t total_jobs = base_tasks << kPartsShift;
+  constexpr int32_t run_bytes = kPool * kDim * sizeof(bfloat16_t);
+  constexpr int32_t run_stride = run_bytes;
+
+  float* scratch_states = scratch;
+  float* scratch_stats = scratch_states + total_jobs * kHeads * kDim;
+
+  const int64_t my_task = static_cast<uint32_t>(taskId) >> kPartsShift;
+  const int32_t my_part = static_cast<int32_t>(taskId) & kPartsMask;
+  const int64_t row = a.kv_heads == 1 ? my_task : my_task / a.kv_heads;
+  const int32_t kv_head =
+      a.kv_heads == 1 ? 0 : static_cast<int32_t>(my_task % a.kv_heads);
+
+  __memcpy_async(scalars,
+                 static_cast<const int32_t*>(a.visible.data) + row,
+                 sizeof(int32_t),
+                 GDRAM2NRAM);
+  const int64_t query_offset =
+      row * a.query.stride[0] + kv_head * group * a.query.stride[1];
+  if (group < kHeads) {
+    __bang_write_value(query_raw + group * kDim,
+                       (kHeads - group) * kDim,
+                       static_cast<bfloat16_t>(0));
+  }
+  __memcpy_async(query_raw,
+                 static_cast<const bfloat16_t*>(a.query.data) + query_offset,
+                 kDim * sizeof(bfloat16_t),
+                 GDRAM2NRAM,
+                 kDim * sizeof(bfloat16_t),
+                 a.query.stride[1] * sizeof(bfloat16_t),
+                 group - 1);
+  const int64_t table_entries =
+      std::min<int64_t>(a.table_columns, kTableCapacity);
+  if (table_entries > 0) {
+    const auto* table_source = static_cast<const int32_t*>(a.table.data) +
+                               (row / a.span) * a.table.stride[0];
+    __memcpy_io1_async(table_prefix,
+                       table_source,
+                       table_entries * sizeof(int32_t),
+                       GDRAM2NRAM);
+  }
+  const int64_t id_first =
+      (static_cast<int64_t>(a.id_columns) * my_part) >> kPartsShift;
+  const int64_t id_last =
+      (static_cast<int64_t>(a.id_columns) * (my_part + 1)) >> kPartsShift;
+  const int32_t prefetched_ids =
+      a.id_columns > 0 ? static_cast<int32_t>(id_last - id_first) : 0;
+  if (prefetched_ids > 0) {
+    const auto* id_src = static_cast<const int32_t*>(a.ids.data) +
+                         row * a.ids.stride[0] + id_first;
+    __memcpy_io1_async(
+        pools, id_src, prefetched_ids * sizeof(int32_t), GDRAM2NRAM);
+  }
+
+  // Wait IO0 (scalars + query_raw) + Compute (query_raw zero-pad) first so
+  // query_filter loads into WRAM in parallel with IO1 (table_prefix + pools)!
+  __sync_io0_io1_move_compute<true,
+                              false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              true,
+                              true>();
+  const int32_t visible = __load_nram(scalars);
+  const int32_t complete = visible > 0 ? (visible >> kPoolShift) : 0;
+  const bool dense = complete <= a.candidates;
+  const int64_t total = (visible <= 0 || a.table_columns == 0) ? 0
+                        : dense                                ? complete
+                                                               : a.id_columns;
+  const bool direct_short = total > 0 && visible <= kDirectShortMaxVisible;
+  const bool needs_merge = total > 0 && !direct_short;
+  if (total > 0 && (!direct_short || my_part == 0)) {
+    __bang_load_matrix_async(query_filter,
+                             query_raw,
+                             NRAM2WRAM,
+                             kHeads,
+                             kDim,
+                             kDim * sizeof(bfloat16_t),
+                             false);
+  }
+  __sync_io0_io1_move_compute<false,
+                              true,
+                              false,
+                              false,
+                              false,
+                              false,
+                              true,
+                              true>();
+  if (visible > 0) {
+    const int64_t blocks = std::min<int64_t>(
+        a.table_columns,
+        (static_cast<int64_t>(visible) + kPageMask) >> kPageShift);
+    buffers.table =
+        blocks > 0 && blocks <= kTableCapacity ? table_prefix : nullptr;
+  }
+
+  if (total == 0) {
+    if (my_part == kParts - 1) {
+      auto* ktile = reinterpret_cast<bfloat16_t*>(kv_storage);
+      auto* vtile = ktile + kMaxKeys * kDim;
+      direct_tail_only_output<HasGate>(
+          a,
+          row,
+          kv_head,
+          group,
+          visible,
+          /*gate_prefetched=*/false,
+          table_prefix,
+          buffers.table,
+          scalars,
+          query_raw,
+          ktile,
+          vtile,
+          prefetched_gate,
+          reinterpret_cast<float*>(vtile + kPool * kDim),
+          work,
+          scores,
+          new_max,
+          accum,
+          output);
+    }
+    if (base_tasks == 1) {
+      return;
+    }
+  } else if (direct_short && my_part != 0) {
+    if (base_tasks == 1) {
+      return;
+    }
+  } else {
+    const int32_t limit = dense ? complete - 1 : (visible - 1) >> kPoolShift;
+    // Universal 8 KB full-page gather for both `direct_short` (my_part == 0,
+    // visible <= 192) and all dense rows (192 < visible <= 2051), sharing the
+    // single `compute_single_tile_part` instance (zero code duplication!).
+    bool dense_page_fast = dense && buffers.table != nullptr;
+    int32_t dense_pages = 0;
+    int32_t dense_valid_tokens = 0;
+    if (direct_short) {
+      const int32_t req_pages = (visible + kPageMask) >> kPageShift;
+      const int32_t total_pages =
+          static_cast<int32_t>(std::min<int64_t>(req_pages, a.table_columns));
+      const int32_t rem = visible & kPageMask;
+      const int32_t last_partial_idx = rem != 0 ? (visible >> kPageShift) : -1;
+      const uint32_t page_stride_b = cache_bytes(a.key.stride[0]);
+      const uint32_t head_off_b =
+          kv_head != 0 ? cache_bytes(kv_head * a.key.stride[1]) : 0u;
+      bool has_last_partial = false;
+      for (int32_t b = 0; b < total_pages; ++b) {
+        const int32_t pg = __load_nram(table_prefix + b);
+        if (pg >= 0) {
+          __store_nram(key_offsets + dense_pages,
+                       static_cast<uint32_t>(pg) * page_stride_b + head_off_b);
+          if (b == last_partial_idx) {
+            has_last_partial = true;
+          }
+          ++dense_pages;
+        }
+      }
+      dense_valid_tokens =
+          (dense_pages << kPageShift) - (has_last_partial ? (16 - rem) : 0);
+      dense_page_fast = true;
+    } else if (dense_page_fast) {
+      const int64_t split_total = (total + 63) & ~63;
+      const int64_t part_first =
+          std::min<int64_t>((split_total * my_part) >> kPartsShift, total);
+      const int64_t part_last = std::min<int64_t>(
+          (split_total * (my_part + 1)) >> kPartsShift, total);
+      const int32_t tail_m =
+          (my_part == kParts - 1) ? (visible & kPoolMask) : 0;
+      const int32_t part_tokens =
+          static_cast<int32_t>((part_last - part_first) << kPoolShift) + tail_m;
+      const int32_t p_begin = static_cast<int32_t>(part_first >> kBlockShift);
+      const int32_t p_cnt = (part_tokens + kPageMask) >> kPageShift;
+      if (p_cnt <= 0 || (part_first & 3) != 0 ||
+          static_cast<int64_t>(p_begin + p_cnt) > a.table_columns) {
+        dense_page_fast = false;
+      } else {
+        const uint32_t page_stride_b = cache_bytes(a.key.stride[0]);
+        const uint32_t head_off_b =
+            kv_head != 0 ? cache_bytes(kv_head * a.key.stride[1]) : 0u;
+        for (int32_t i = 0; i < p_cnt; ++i) {
+          const int32_t pg = __load_nram(table_prefix + p_begin + i);
+          if (pg < 0) {
+            dense_page_fast = false;
+            break;
+          }
+          __store_nram(key_offsets + i,
+                       static_cast<uint32_t>(pg) * page_stride_b + head_off_b);
+        }
+        if (dense_page_fast) {
+          dense_pages = p_cnt;
+          dense_valid_tokens = part_tokens;
+        }
+      }
+    }
+
+    int32_t p_off = 0;
+    int32_t runs = 0;
+    bool has_partial = false;
+    bool has_final_tail = false;
+    int32_t tail_members_final = 0;
+    if (dense_page_fast) {
+      runs = (dense_valid_tokens + kPoolMask) >> kPoolShift;
+      const int32_t tm = dense_valid_tokens & kPoolMask;
+      has_final_tail = tm != 0;
+      tail_members_final = tm;
+    } else {
+      const bool fast_reg = prepare_parts_1tile(a,
+                                                row,
+                                                kv_head,
+                                                visible,
+                                                dense,
+                                                limit,
+                                                total,
+                                                my_part,
+                                                my_part + 1,
+                                                id_first,
+                                                prefetched_ids,
+                                                table_prefix,
+                                                scalars,
+                                                buffers,
+                                                part_off_nram,
+                                                part_cnt_nram,
+                                                &has_partial,
+                                                &has_final_tail,
+                                                &tail_members_final);
+      p_off = fast_reg ? 0 : __load_nram(part_off_nram);
+      runs =
+          fast_reg
+              ? (static_cast<int32_t>(((total * (my_part + 1)) >> kPartsShift) -
+                                      ((total * my_part) >> kPartsShift)) +
+                 (has_final_tail ? 1 : 0))
+              : __load_nram(part_cnt_nram);
+    }
+
+    bool query_filter_ready = false;
+    if (runs > 0) {
+      auto* ktile = reinterpret_cast<bfloat16_t*>(kv_storage);
+      auto* vtile = ktile + kMaxKeys * kDim;
+      if (dense_page_fast) {
+        constexpr int32_t page_bytes = kPoolsPerPage * run_bytes;  // 8192 B
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    true,
+                                    true,
+                                    false,
+                                    false>();
+        __gather_io0_async(ktile,
+                           a.key.data,
+                           key_offsets,
+                           page_bytes,
+                           GDRAM2NRAM,
+                           page_bytes,
+                           dense_pages);
+        __gather_io1_async(vtile,
+                           a.value.data,
+                           key_offsets,
+                           page_bytes,
+                           GDRAM2NRAM,
+                           page_bytes,
+                           dense_pages);
+      } else {
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    true,
+                                    true,
+                                    false,
+                                    false>();
+        __gather_io0_async(ktile,
+                           a.key.data,
+                           key_offsets + p_off,
+                           run_bytes,
+                           GDRAM2NRAM,
+                           run_stride,
+                           runs);
+        __gather_io1_async(vtile,
+                           a.value.data,
+                           key_offsets + p_off,
+                           run_bytes,
+                           GDRAM2NRAM,
+                           run_stride,
+                           runs);
+      }
+      if constexpr (HasGate) {
+        if (direct_short) {
+          const auto* gate_src = static_cast<const bfloat16_t*>(a.gate.data) +
+                                 row * a.gate.stride[0] +
+                                 kv_head * group * a.gate.stride[1];
+          __memcpy_io1_async(prefetched_gate,
+                             gate_src,
+                             kDim * sizeof(bfloat16_t),
+                             GDRAM2NRAM,
+                             kDim * sizeof(bfloat16_t),
+                             a.gate.stride[1] * sizeof(bfloat16_t),
+                             group - 1);
+        }
+      }
+      const int32_t t_idx = has_final_tail ? (runs - 1) : -1;
+      compute_single_tile_part(a,
+                               runs,
+                               has_partial,
+                               t_idx,
+                               tail_members_final,
+                               members + p_off,
+                               ktile,
+                               vtile,
+                               filter0,
+                               query_filter,
+                               probability_raw,
+                               work,
+                               scores,
+                               accum,
+                               running_max,
+                               denominator,
+                               &query_filter_ready);
+    } else {
+      __bang_write_value(accum, kHeads * kDim, 0.0f);
+      __bang_write_value(running_max, kHeads, -INFINITY);
+      __bang_write_value(denominator, kHeads, 0.0f);
+    }
+    if (direct_short) {
+      bfloat16_t* out_dst = output + (row * a.heads + kv_head * group) * kDim;
+      if (runs > 0) {
+        __bang_maximum_scalar(denominator, denominator, 1.0f, group);
+        __bang_recip(denominator, denominator, group);
+        __sync_compute();
+        for (int32_t h = 0; h < group; ++h) {
+          __bang_mul_scalar(accum + h * kDim,
+                            accum + h * kDim,
+                            __load_nram(denominator + h),
+                            kDim);
+        }
+        __bang_float2bfloat16_rn(query_raw, accum, group * kDim);
+        if constexpr (HasGate) {
+          __sync_io0_io1_move_compute<false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          multiply_gate_values(query_raw, prefetched_gate, work, group * kDim);
+        }
+      } else {
+        // Wait for prologue query_filter NRAM2WRAM (MV) before overwriting
+        // query_raw on SIMD.
+        __sync_move();
+        __bang_write_value(query_raw, group * kDim, static_cast<bfloat16_t>(0));
+      }
+      __sync_compute();
+      __memcpy(
+          out_dst, query_raw, group * kDim * sizeof(bfloat16_t), NRAM2GDRAM);
+      if (base_tasks == 1) {
+        return;
+      }
+    } else {
+      __sync_io0_io1_move_compute<false,
+                                  false,
+                                  false,
+                                  true,
+                                  true,
+                                  true,
+                                  false,
+                                  false>();
+      __memcpy_async(
+          scratch_states + static_cast<int64_t>(taskId) * kHeads * kDim,
+          accum,
+          group * kDim * sizeof(float),
+          NRAM2GDRAM);
+      __memcpy_io1_async(
+          scratch_stats + static_cast<int64_t>(taskId) * kGlobalStatStride,
+          stat_line,
+          2 * kHeads * sizeof(float),
+          NRAM2GDRAM);
+    }
+  }
+
+  __sync();
+  __sync_all_ipu();
+
+  // Merge cores: first 4 cores of each task's 16-core block (`my_part < 4`).
+  // They already hold `needs_merge` for `my_task` in a register -> zero extra
+  // GDRAM reads!
+  constexpr int32_t kSlice = 64;
+  if (needs_merge && my_part < 4) {
+    MergeBuffers merge{
+        scores,
+        work,
+        reinterpret_cast<float*>(kv_storage),
+        reinterpret_cast<float*>(kv_storage) + kHeads * kParts * kSlice,
+        new_max,
+        denominator,
+        accum,
+        query_raw,
+        nullptr,
+        prefetched_gate};
+    const int64_t state_begin = my_task << kPartsShift;
+    const bfloat16_t* gate_ptr =
+        HasGate ? static_cast<const bfloat16_t*>(a.gate.data) +
+                      row * a.gate.stride[0] +
+                      kv_head * group * a.gate.stride[1] + my_part * kSlice
+                : nullptr;
+    merge_16parts<GDRAM2NRAM, HasGate, /*RawGate=*/true>(
+        output + (row * a.heads + kv_head * group) * kDim + my_part * kSlice,
+        scratch_states + state_begin * kHeads * kDim + my_part * kSlice,
+        scratch_stats + state_begin * kGlobalStatStride,
+        scratch_stats + state_begin * kGlobalStatStride + kHeads,
+        gate_ptr,
+        a.gate.stride[1],
+        kSlice,
+        group,
+        kGlobalStatStride,
+        merge);
+  }
+}
+
+// ============================================================================
+// Cluster SRAM 1-tile-per-part kernel (Union1, ZERO GDRAM scratch, ZERO global
+// barrier!). Used for owners >= 3:
+//   - owners 3..8  (decode-b4, verify-k1, ids-tail-padding): CoresPerOwner = 4
+//   - owners 9..16 (verify-k2, verify-k3, decode-b16):       CoresPerOwner = 2
+//   - owners > 16  (except paired TP tails):                   CoresPerOwner =
+//   1
+// ============================================================================
+template <bool HasGate, int32_t CoresPerOwner, bool TpDecode = false>
+__mlu_global__ void qsa_fused_fast_1tile_cluster(QsaFusedArgs a,
+                                                 bfloat16_t* output) {
+  if (__is_mpu()) {
+    return;
+  }
+  if constexpr (TpDecode) {
+    a.heads = 3;
+    a.kv_heads = 1;
+    a.span = 1;
+    a.candidates = 512;
+    a.id_columns = 512;
+    a.key.stride[0] = 4096;
+    a.key.stride[1] = 4096;
+  }
+  __nram__ uint16_t kv_storage[2 * 2 * kMaxKeys * kDim];
+  __wram__ bfloat16_t filter0[kMaxKeys * kDim];
+  __wram__ bfloat16_t filter1[kMaxKeys * kDim];
+  __wram__ bfloat16_t query_filter[kQueryFilterRows * kDim];
+  __nram__ uint16_t query_storage[kHeads * kDim];
+  auto* query_raw = reinterpret_cast<bfloat16_t*>(query_storage);
+  __nram__ bfloat16_t prefetched_gate[kHeads * kDim];
+  __nram__ uint16_t probability_storage[kHeads * kMaxKeys];
+  auto* probability_raw = reinterpret_cast<bfloat16_t*>(probability_storage);
+  __nram__ float work[kHeads * kDim];
+  __nram__ float scores[kHeads * kDim];
+  // Double-buffered accum & stat_line so NRAM2SRAM(pi) overlaps
+  // QK/softmax(pi+1)!
+  __nram__ float accum_buf[2 * kHeads * kDim];
+  __nram__ int32_t pools[kChunkRuns];
+  __nram__ int32_t valid[kChunkRuns];
+  __nram__ int32_t temp[kChunkRuns + 1];
+  __nram__ int32_t pages[kChunkRuns];
+  __nram__ float flags[kChunkRuns];
+  __nram__ uint32_t key_offsets[kChunkRuns + 1];
+  __nram__ int32_t members[kChunkRuns + 1];
+  __nram__ float stat_buf[2 * 2 * kHeads];
+  __nram__ float new_max[32];
+  __nram__ int32_t scalars[32];
+  __nram__ int32_t part_off_nram[kParts];
+  __nram__ int32_t part_cnt_nram[kParts];
+  __nram__ int32_t table_prefix[kTableCapacity];
+
+  constexpr int32_t kOwnersPerCluster =
+      TpDecode && CoresPerOwner == 2 ? 4 : 4 / CoresPerOwner;
+  constexpr int32_t kClusterSlots = kOwnersPerCluster * kParts;
+  __mlu_shared__ float cluster_states[kClusterSlots * kHeads * kDim];
+  __mlu_shared__ float cluster_max[kClusterSlots * kHeads];
+  __mlu_shared__ float cluster_sum[kClusterSlots * kHeads];
+  __mlu_shared__ bfloat16_t cluster_gates[kOwnersPerCluster * kHeads * kDim];
+
+  RunBufs buffers{
+      pools, valid, temp, pages, flags, key_offsets, members, nullptr};
+
+  const int32_t group = a.heads / a.kv_heads;
+  constexpr int32_t run_bytes = kPool * kDim * sizeof(bfloat16_t);
+  constexpr int32_t run_stride = run_bytes;
+  const int64_t base_tasks = a.rows * a.kv_heads;
+  constexpr bool allow_pairs = TpDecode && CoresPerOwner == 2;
+  // Use one core for each complete wave, then two cores per remaining row.
+  const int64_t solo_jobs =
+      allow_pairs && base_tasks > 32 ? (base_tasks / 32) * 32 : 0;
+  const int64_t core_jobs =
+      solo_jobs + (base_tasks - solo_jobs) * CoresPerOwner;
+
+  const int32_t local_core = static_cast<uint32_t>(taskId) & 3u;
+  const int32_t cluster_base_id = static_cast<uint32_t>(taskId) & ~3u;
+  MergeBuffers merge{scores,
+                     work,
+                     reinterpret_cast<float*>(kv_storage),
+                     reinterpret_cast<float*>(kv_storage) + kMaxKeys * kDim,
+                     new_max,
+                     stat_buf + kHeads,
+                     accum_buf,
+                     query_raw,
+                     nullptr,
+                     prefetched_gate};
+
+  for (int64_t first = 0; first < core_jobs; first += taskDim) {
+    const bool solo = allow_pairs && first < solo_jobs;
+    const int32_t local_owner = solo ? local_core : local_core / CoresPerOwner;
+    const int32_t local_sub = solo ? 0 : local_core % CoresPerOwner;
+    const int32_t width = solo ? kDim : kDim / CoresPerOwner;
+    const int32_t parts_per_core = solo ? kParts : kParts / CoresPerOwner;
+    const int64_t cjob = first + taskId;
+    bool my_needs_merge = false;
+    if (cjob < core_jobs) {
+      const int64_t task = solo ? cjob : cjob / CoresPerOwner + solo_jobs / 2;
+      const int32_t first_part = local_sub * parts_per_core;
+      const int32_t last_part = first_part + parts_per_core;
+      const int64_t row = a.kv_heads == 1 ? task : task / a.kv_heads;
+      const int32_t kv_head =
+          a.kv_heads == 1 ? 0 : static_cast<int32_t>(task % a.kv_heads);
+      const bool owns_gate = HasGate && (local_sub == 0);
+
+      __memcpy_async(scalars,
+                     static_cast<const int32_t*>(a.visible.data) + row,
+                     sizeof(int32_t),
+                     GDRAM2NRAM);
+      const int64_t query_offset =
+          row * a.query.stride[0] + kv_head * group * a.query.stride[1];
+      if (group < kHeads) {
+        __bang_write_value(query_raw + group * kDim,
+                           (kHeads - group) * kDim,
+                           static_cast<bfloat16_t>(0));
+      }
+      __memcpy_async(
+          query_raw,
+          static_cast<const bfloat16_t*>(a.query.data) + query_offset,
+          kDim * sizeof(bfloat16_t),
+          GDRAM2NRAM,
+          kDim * sizeof(bfloat16_t),
+          a.query.stride[1] * sizeof(bfloat16_t),
+          group - 1);
+      if constexpr (HasGate) {
+        if (owns_gate) {
+          const auto* gate_source =
+              static_cast<const bfloat16_t*>(a.gate.data) +
+              row * a.gate.stride[0] + kv_head * group * a.gate.stride[1];
+          __memcpy_async(prefetched_gate,
+                         gate_source,
+                         kDim * sizeof(bfloat16_t),
+                         GDRAM2NRAM,
+                         kDim * sizeof(bfloat16_t),
+                         a.gate.stride[1] * sizeof(bfloat16_t),
+                         group - 1);
+        }
+      }
+      const int64_t table_entries =
+          std::min<int64_t>(a.table_columns, kTableCapacity);
+      if (table_entries > 0) {
+        const auto* table_source = static_cast<const int32_t*>(a.table.data) +
+                                   (row / a.span) * a.table.stride[0];
+        __memcpy_io1_async(table_prefix,
+                           table_source,
+                           table_entries * sizeof(int32_t),
+                           GDRAM2NRAM);
+      }
+      const int64_t id_first =
+          (static_cast<int64_t>(a.id_columns) * first_part) >> kPartsShift;
+      const int64_t id_last =
+          (static_cast<int64_t>(a.id_columns) * last_part) >> kPartsShift;
+      const int32_t prefetched_ids =
+          a.id_columns > 0 ? static_cast<int32_t>(id_last - id_first) : 0;
+      if (prefetched_ids > 0) {
+        const auto* id_src = static_cast<const int32_t*>(a.ids.data) +
+                             row * a.ids.stride[0] + id_first;
+        __memcpy_io1_async(
+            pools, id_src, prefetched_ids * sizeof(int32_t), GDRAM2NRAM);
+      }
+
+      // Wait IO0 (scalars + query_raw [+ prefetched_gate]) + Compute first so
+      // query_filter NRAM2WRAM runs in parallel with IO1 (table_prefix +
+      // pools)!
+      __sync_io0_io1_move_compute<true,
+                                  false,
+                                  false,
+                                  true,
+                                  false,
+                                  false,
+                                  true,
+                                  true>();
+      const int32_t visible = __load_nram(scalars);
+      const int32_t complete = visible > 0 ? (visible >> kPoolShift) : 0;
+      const bool dense = complete <= a.candidates;
+      const int64_t my_total = (visible <= 0 || a.table_columns == 0) ? 0
+                               : dense                                ? complete
+                                       : a.id_columns;
+      const bool direct_short =
+          my_total > 0 && visible <= kDirectShortMaxVisible;
+      my_needs_merge = my_total > 0 && !direct_short;
+      if (my_total > 0 && (!direct_short || first_part == 0)) {
+        __bang_load_matrix_async(query_filter,
+                                 query_raw,
+                                 NRAM2WRAM,
+                                 kHeads,
+                                 kDim,
+                                 kDim * sizeof(bfloat16_t),
+                                 false);
+      }
+      __sync_io0_io1_move_compute<false,
+                                  true,
+                                  false,
+                                  false,
+                                  false,
+                                  false,
+                                  true,
+                                  true>();
+      if (visible > 0) {
+        const int64_t blocks = std::min<int64_t>(
+            a.table_columns,
+            (static_cast<int64_t>(visible) + kPageMask) >> kPageShift);
+        buffers.table =
+            blocks > 0 && blocks <= kTableCapacity ? table_prefix : nullptr;
+      }
+
+      if (__builtin_expect(my_needs_merge, 1)) {
+        const int32_t limit =
+            dense ? complete - 1 : (visible - 1) >> kPoolShift;
+        bool has_partial = false;
+        bool has_final_tail = false;
+        int32_t tail_members_final = 0;
+        const bool fast_reg = prepare_parts_1tile(a,
+                                                  row,
+                                                  kv_head,
+                                                  visible,
+                                                  dense,
+                                                  limit,
+                                                  my_total,
+                                                  first_part,
+                                                  last_part,
+                                                  id_first,
+                                                  prefetched_ids,
+                                                  table_prefix,
+                                                  scalars,
+                                                  buffers,
+                                                  part_off_nram,
+                                                  part_cnt_nram,
+                                                  &has_partial,
+                                                  &has_final_tail,
+                                                  &tail_members_final);
+        const int64_t batch_first_run = (my_total * first_part) >> kPartsShift;
+        auto part_off_of = [&](int32_t pi) -> int32_t {
+          if (__builtin_expect(fast_reg, 1)) {
+            const int32_t p = first_part + pi;
+            return static_cast<int32_t>(((my_total * p) >> kPartsShift) -
+                                        batch_first_run);
+          }
+          return __load_nram(part_off_nram + pi);
+        };
+        auto part_cnt_of = [&](int32_t pi) -> int32_t {
+          if (__builtin_expect(fast_reg, 1)) {
+            const int32_t p = first_part + pi;
+            int32_t r =
+                static_cast<int32_t>(((my_total * (p + 1)) >> kPartsShift) -
+                                     ((my_total * p) >> kPartsShift));
+            if (p == kParts - 1 && has_final_tail) {
+              ++r;
+            }
+            return r;
+          }
+          return __load_nram(part_cnt_nram + pi);
+        };
+        auto issue_p = [&](int32_t pi) {
+          const int32_t r = part_cnt_of(pi);
+          if (r <= 0) return;
+          const int32_t off = part_off_of(pi);
+          auto* ktile = reinterpret_cast<bfloat16_t*>(kv_storage) +
+                        (pi & 1) * 2 * kMaxKeys * kDim;
+          auto* vtile = ktile + kMaxKeys * kDim;
+          __gather_io0_async(ktile,
+                             a.key.data,
+                             key_offsets + off,
+                             run_bytes,
+                             GDRAM2NRAM,
+                             run_stride,
+                             r);
+          __gather_io1_async(vtile,
+                             a.value.data,
+                             key_offsets + off,
+                             run_bytes,
+                             GDRAM2NRAM,
+                             run_stride,
+                             r);
+        };
+
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    true,
+                                    true,
+                                    true,
+                                    true,
+                                    false,
+                                    true>();
+        issue_p(0);
+        if constexpr (HasGate) {
+          if (owns_gate) {
+            sigmoid_gate_values(prefetched_gate, work, group * kDim);
+          }
+        }
+
+        for (int32_t pi = 0; pi < parts_per_core; ++pi) {
+          const int32_t p = first_part + pi;
+          const int32_t r = part_cnt_of(pi);
+          const int32_t slot = local_owner * kParts + p;
+          auto* ktile = reinterpret_cast<bfloat16_t*>(kv_storage) +
+                        (pi & 1) * 2 * kMaxKeys * kDim;
+          auto* vtile = ktile + kMaxKeys * kDim;
+          bfloat16_t* flt = (pi & 1) == 0 ? filter0 : filter1;
+          float* acc_p = accum_buf + (pi & 1) * kHeads * kDim;
+          float* rmax_p = stat_buf + (pi & 1) * 2 * kHeads;
+          float* denom_p = rmax_p + kHeads;
+          const int32_t t_idx =
+              (p == kParts - 1 && has_final_tail) ? (r - 1) : -1;
+
+          if (__builtin_expect(r > 0, 1)) {
+            const int32_t tokens = r << kPoolShift;
+            const int32_t tile_keys =
+                (static_cast<uint32_t>(tokens) + 63u) & ~63u;
+            const bool need_val_zero =
+                (tile_keys > tokens) || has_partial || (t_idx >= 0);
+
+            if (need_val_zero) {
+              __sync_io0_io1_move_compute<false,
+                                          true,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          true>();
+              if (tile_keys > tokens) {
+                __bang_write_value(vtile + tokens * kDim,
+                                   (tile_keys - tokens) * kDim,
+                                   static_cast<bfloat16_t>(0));
+              }
+              if (__builtin_expect(has_partial, 0)) {
+                const int32_t* pm = members + part_off_of(pi);
+                for (int32_t ri = 0; ri < r; ++ri) {
+                  const int32_t m = __load_nram(pm + ri);
+                  if (m < kPool) {
+                    __bang_write_value(vtile + (ri * kPool + m) * kDim,
+                                       (kPool - m) * kDim,
+                                       static_cast<bfloat16_t>(0));
+                  }
+                }
+              } else if (t_idx >= 0) {
+                __bang_write_value(
+                    vtile + (t_idx * kPool + tail_members_final) * kDim,
+                    (kPool - tail_members_final) * kDim,
+                    static_cast<bfloat16_t>(0));
+              }
+              __sync_io0_io1_move_compute<false,
+                                          false,
+                                          false,
+                                          true,
+                                          false,
+                                          false,
+                                          true,
+                                          false>();
+            } else {
+              __sync_io0_io1_move_compute<false,
+                                          true,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          true,
+                                          false>();
+            }
+            transpose_value_filter_runtime<kDim>(flt, vtile, tile_keys);
+
+            __sync_io0_io1_move_compute<true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        true>();
+            if (pi + 1 < parts_per_core) {
+              issue_p(pi + 1);
+            }
+            if (pi + 2 < parts_per_core) {
+              // Now V_{pi+1} is already queued on IO1; release vtile[pi&1]
+              // for V_{pi+2} immediately after trans(V_pi) completes!
+              __sync_io0_io1_move_compute<false,
+                                          false,
+                                          true,
+                                          false,
+                                          false,
+                                          true,
+                                          false,
+                                          false>();
+            }
+
+            qsa_scaled_qk(work,
+                          ktile,
+                          query_filter,
+                          kDim,
+                          tile_keys,
+                          kHeads,
+                          a.scale_log2);
+            if (pi + 2 < parts_per_core) {
+              __sync_io0_io1_move_compute<false,
+                                          false,
+                                          false,
+                                          true,
+                                          true,
+                                          false,
+                                          false,
+                                          false>();
+            }
+            if (tile_keys > tokens) {
+              __bang_write_value(work + tokens * kHeads,
+                                 (tile_keys - tokens) * kHeads,
+                                 -INFINITY);
+            }
+            if (__builtin_expect(has_partial, 0)) {
+              const int32_t* pm = members + part_off_of(pi);
+              for (int32_t ri = 0; ri < r; ++ri) {
+                const int32_t m = __load_nram(pm + ri);
+                if (m < kPool) {
+                  __bang_write_value(work + (ri * kPool + m) * kHeads,
+                                     (kPool - m) * kHeads,
+                                     -INFINITY);
+                }
+              }
+            } else if (t_idx >= 0) {
+              __bang_write_value(
+                  work + (t_idx * kPool + tail_members_final) * kHeads,
+                  (kPool - tail_members_final) * kHeads,
+                  -INFINITY);
+            }
+            __bang_maxpool(
+                rmax_p, work, kHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+            __bang_cycle_sub(work, work, rmax_p, tile_keys * kHeads, kHeads);
+            __bang_pow2(work, work, tile_keys * kHeads);
+            __bang_sumpool(
+                denom_p, work, kHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+            __bang_transpose(scores, work, tile_keys, kHeads);
+            __bang_float2bfloat16_rn(
+                probability_raw, scores, kHeads * tile_keys);
+
+            __sync_io0_io1_move_compute<false,
+                                        false,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        true>();
+            __bang_conv(acc_p,
+                        probability_raw,
+                        flt,
+                        tile_keys,
+                        1,
+                        kHeads,
+                        1,
+                        1,
+                        1,
+                        1,
+                        kDim);
+          } else {
+            if (pi > 0) {
+              __sync_io0_io1_move_compute<false,
+                                          false,
+                                          true,
+                                          false,
+                                          false,
+                                          false,
+                                          false,
+                                          true>();
+            }
+            if (pi + 1 < parts_per_core) {
+              issue_p(pi + 1);
+            }
+            __bang_write_value(acc_p, kHeads * kDim, 0.0f);
+            __bang_write_value(rmax_p, kHeads, -INFINITY);
+            __bang_write_value(denom_p, kHeads, 0.0f);
+          }
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+          __memcpy_async(cluster_states + slot * kHeads * kDim,
+                         acc_p,
+                         group * kDim * sizeof(float),
+                         NRAM2SRAM);
+          __memcpy_async(cluster_max + slot * kHeads,
+                         rmax_p,
+                         group * sizeof(float),
+                         NRAM2SRAM);
+          __memcpy_async(cluster_sum + slot * kHeads,
+                         denom_p,
+                         group * sizeof(float),
+                         NRAM2SRAM);
+        }
+
+        if constexpr (HasGate) {
+          if (owns_gate) {
+            __sync_compute();
+            __memcpy_async(cluster_gates + local_owner * kHeads * kDim,
+                           prefetched_gate,
+                           group * kDim * sizeof(bfloat16_t),
+                           NRAM2SRAM);
+          }
+        }
+      } else if (direct_short) {
+        if (first_part == 0) {
+          auto* ktile = reinterpret_cast<bfloat16_t*>(kv_storage);
+          auto* vtile = ktile + kMaxKeys * kDim;
+          direct_short_dense_output<HasGate>(a,
+                                             row,
+                                             kv_head,
+                                             group,
+                                             visible,
+                                             /*gate_prefetched=*/owns_gate,
+                                             table_prefix,
+                                             key_offsets,
+                                             query_raw,
+                                             ktile,
+                                             vtile,
+                                             filter0,
+                                             query_filter,
+                                             prefetched_gate,
+                                             probability_raw,
+                                             work,
+                                             scores,
+                                             accum_buf,
+                                             stat_buf,
+                                             stat_buf + kHeads,
+                                             output);
+        }
+      } else {
+        if (last_part == kParts) {
+          auto* ktile = reinterpret_cast<bfloat16_t*>(kv_storage);
+          auto* vtile = ktile + kMaxKeys * kDim;
+          direct_tail_only_output<HasGate>(a,
+                                           row,
+                                           kv_head,
+                                           group,
+                                           visible,
+                                           owns_gate,
+                                           table_prefix,
+                                           buffers.table,
+                                           scalars,
+                                           query_raw,
+                                           ktile,
+                                           vtile,
+                                           prefetched_gate,
+                                           accum_buf + kHeads * kDim,
+                                           work,
+                                           scores,
+                                           new_max,
+                                           accum_buf,
+                                           output);
+        }
+      }
+    }
+
+    if constexpr (CoresPerOwner > 1) {
+      __sync_all_ipu_within_cluster();
+    } else if (my_needs_merge) {
+      __sync();
+    }
+
+    const int64_t owner_cjob =
+        first + cluster_base_id + local_owner * (solo ? 1 : CoresPerOwner);
+    if (owner_cjob < core_jobs && my_needs_merge) {
+      const int64_t task =
+          solo ? owner_cjob : owner_cjob / CoresPerOwner + solo_jobs / 2;
+      const int64_t row = a.kv_heads == 1 ? task : task / a.kv_heads;
+      const int32_t kv_head =
+          a.kv_heads == 1 ? 0 : static_cast<int32_t>(task % a.kv_heads);
+      const int32_t slice = local_sub;
+      merge_16parts<SRAM2NRAM, HasGate, /*RawGate=*/false>(
+          output + (row * a.heads + kv_head * group) * kDim + slice * width,
+          cluster_states + local_owner * kParts * kHeads * kDim + slice * width,
+          cluster_max + local_owner * kParts * kHeads,
+          cluster_sum + local_owner * kParts * kHeads,
+          HasGate ? cluster_gates + local_owner * kHeads * kDim + slice * width
+                  : nullptr,
+          kDim,
+          width,
+          group,
+          /*stat_stride=*/0,
+          merge);
+    }
+
+    if (first + taskDim < core_jobs) {
+      if constexpr (CoresPerOwner > 1) {
+        __sync_all_ipu_within_cluster();
+      } else {
+        __sync();
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Global 2-parts-per-core ping-pong kernel (Union8, 32 cores) for owners == 4
+// (e.g. decode-b4-20k: 8 clusters active instead of 4, 2 ping-ponged
+// parts/core, inline gate in 16 parallel merge cores!).
+// ============================================================================
+template <bool HasGate>
+__mlu_global__ void qsa_fused_fast_1tile_global2(QsaFusedArgs a,
+                                                 bfloat16_t* output,
+                                                 float* scratch) {
+  if (__is_mpu()) {
+    return;
+  }
+  __nram__ uint16_t kv_storage[2 * 2 * kMaxKeys * kDim];
+  __wram__ bfloat16_t filter0[kMaxKeys * kDim];
+  __wram__ bfloat16_t filter1[kMaxKeys * kDim];
+  __wram__ bfloat16_t query_filter[kQueryFilterRows * kDim];
+  __nram__ uint16_t query_storage[kHeads * kDim];
+  auto* query_raw = reinterpret_cast<bfloat16_t*>(query_storage);
+  __nram__ bfloat16_t prefetched_gate[kHeads * kDim];
+  __nram__ uint16_t probability_storage[kHeads * kMaxKeys];
+  auto* probability_raw = reinterpret_cast<bfloat16_t*>(probability_storage);
+  __nram__ float work[kHeads * kDim];
+  __nram__ float scores[kHeads * kDim];
+  __nram__ float accum_buf[2 * kHeads * kDim];
+  __nram__ int32_t pools[kChunkRuns];
+  __nram__ int32_t valid[kChunkRuns];
+  __nram__ int32_t temp[kChunkRuns + 1];
+  __nram__ int32_t pages[kChunkRuns];
+  __nram__ float flags[kChunkRuns];
+  __nram__ uint32_t key_offsets[kChunkRuns + 1];
+  __nram__ int32_t members[kChunkRuns + 1];
+  __nram__ float stat_buf[2 * 2 * kHeads];
+  __nram__ float new_max[32];
+  __nram__ int32_t scalars[32];
+  __nram__ int32_t part_off_nram[4];
+  __nram__ int32_t part_cnt_nram[4];
+  __nram__ int32_t table_prefix[kTableCapacity];
+
+  RunBufs buffers{
+      pools, valid, temp, pages, flags, key_offsets, members, nullptr};
+
+  const int32_t group = a.heads / a.kv_heads;
+  const int64_t base_tasks = a.rows * a.kv_heads;
+  const int64_t total_jobs = base_tasks << kPartsShift;
+  constexpr int32_t run_bytes = kPool * kDim * sizeof(bfloat16_t);
+  constexpr int32_t run_stride = run_bytes;
+
+  float* scratch_states = scratch;
+  float* scratch_stats = scratch_states + total_jobs * kHeads * kDim;
+
+  const int64_t my_task = static_cast<uint32_t>(taskId) >> 3;  // 0..3
+  const int32_t sub = static_cast<int32_t>(taskId) & 7;        // 0..7
+  const int32_t first_part = sub << 1;
+  const int32_t last_part = first_part + 2;
+  if (my_task >= base_tasks) {
+    __sync_all_ipu();
+    return;
+  }
+  const int64_t row = a.kv_heads == 1 ? my_task : my_task / a.kv_heads;
+  const int32_t kv_head =
+      a.kv_heads == 1 ? 0 : static_cast<int32_t>(my_task % a.kv_heads);
+
+  __memcpy_async(scalars,
+                 static_cast<const int32_t*>(a.visible.data) + row,
+                 sizeof(int32_t),
+                 GDRAM2NRAM);
+  const int64_t query_offset =
+      row * a.query.stride[0] + kv_head * group * a.query.stride[1];
+  if (group < kHeads) {
+    __bang_write_value(query_raw + group * kDim,
+                       (kHeads - group) * kDim,
+                       static_cast<bfloat16_t>(0));
+  }
+  __memcpy_async(query_raw,
+                 static_cast<const bfloat16_t*>(a.query.data) + query_offset,
+                 kDim * sizeof(bfloat16_t),
+                 GDRAM2NRAM,
+                 kDim * sizeof(bfloat16_t),
+                 a.query.stride[1] * sizeof(bfloat16_t),
+                 group - 1);
+  const int64_t table_entries =
+      std::min<int64_t>(a.table_columns, kTableCapacity);
+  if (table_entries > 0) {
+    const auto* table_source = static_cast<const int32_t*>(a.table.data) +
+                               (row / a.span) * a.table.stride[0];
+    __memcpy_io1_async(table_prefix,
+                       table_source,
+                       table_entries * sizeof(int32_t),
+                       GDRAM2NRAM);
+  }
+  const int64_t id_first =
+      (static_cast<int64_t>(a.id_columns) * first_part) >> kPartsShift;
+  const int64_t id_last =
+      (static_cast<int64_t>(a.id_columns) * last_part) >> kPartsShift;
+  const int32_t prefetched_ids =
+      a.id_columns > 0 ? static_cast<int32_t>(id_last - id_first) : 0;
+  if (prefetched_ids > 0) {
+    const auto* id_src = static_cast<const int32_t*>(a.ids.data) +
+                         row * a.ids.stride[0] + id_first;
+    __memcpy_io1_async(
+        pools, id_src, prefetched_ids * sizeof(int32_t), GDRAM2NRAM);
+  }
+
+  // Wait IO0 (scalars + query_raw) + Compute (query_raw zero-pad) first so
+  // query_filter loads into WRAM in parallel with IO1 (table_prefix + pools)!
+  __sync_io0_io1_move_compute<true,
+                              false,
+                              false,
+                              true,
+                              false,
+                              false,
+                              true,
+                              true>();
+  const int32_t visible = __load_nram(scalars);
+  const int32_t complete = visible > 0 ? (visible >> kPoolShift) : 0;
+  const bool dense = complete <= a.candidates;
+  const int64_t total = (visible <= 0 || a.table_columns == 0) ? 0
+                        : dense                                ? complete
+                                                               : a.id_columns;
+  const bool direct_short = total > 0 && visible <= kDirectShortMaxVisible;
+  const bool needs_merge = total > 0 && !direct_short;
+  if (total > 0 && (!direct_short || first_part == 0)) {
+    __bang_load_matrix_async(query_filter,
+                             query_raw,
+                             NRAM2WRAM,
+                             kHeads,
+                             kDim,
+                             kDim * sizeof(bfloat16_t),
+                             false);
+  }
+  __sync_io0_io1_move_compute<false,
+                              true,
+                              false,
+                              false,
+                              false,
+                              false,
+                              true,
+                              true>();
+  if (visible > 0) {
+    const int64_t blocks = std::min<int64_t>(
+        a.table_columns,
+        (static_cast<int64_t>(visible) + kPageMask) >> kPageShift);
+    buffers.table =
+        blocks > 0 && blocks <= kTableCapacity ? table_prefix : nullptr;
+  }
+
+  if (total == 0) {
+    if (last_part == kParts) {
+      auto* ktile = reinterpret_cast<bfloat16_t*>(kv_storage);
+      auto* vtile = ktile + kMaxKeys * kDim;
+      direct_tail_only_output<HasGate>(a,
+                                       row,
+                                       kv_head,
+                                       group,
+                                       visible,
+                                       /*gate_prefetched=*/false,
+                                       table_prefix,
+                                       buffers.table,
+                                       scalars,
+                                       query_raw,
+                                       ktile,
+                                       vtile,
+                                       prefetched_gate,
+                                       accum_buf + kHeads * kDim,
+                                       work,
+                                       scores,
+                                       new_max,
+                                       accum_buf,
+                                       output);
+    }
+  } else if (direct_short) {
+    if (first_part == 0) {
+      auto* ktile = reinterpret_cast<bfloat16_t*>(kv_storage);
+      auto* vtile = ktile + kMaxKeys * kDim;
+      direct_short_dense_output<HasGate>(a,
+                                         row,
+                                         kv_head,
+                                         group,
+                                         visible,
+                                         /*gate_prefetched=*/false,
+                                         table_prefix,
+                                         key_offsets,
+                                         query_raw,
+                                         ktile,
+                                         vtile,
+                                         filter0,
+                                         query_filter,
+                                         prefetched_gate,
+                                         probability_raw,
+                                         work,
+                                         scores,
+                                         accum_buf,
+                                         stat_buf,
+                                         stat_buf + kHeads,
+                                         output);
+    }
+  } else {
+    const int32_t limit = dense ? complete - 1 : (visible - 1) >> kPoolShift;
+    bool has_partial = false;
+    bool has_final_tail = false;
+    int32_t tail_members_final = 0;
+    const bool fast_reg = prepare_parts_1tile(a,
+                                              row,
+                                              kv_head,
+                                              visible,
+                                              dense,
+                                              limit,
+                                              total,
+                                              first_part,
+                                              last_part,
+                                              id_first,
+                                              prefetched_ids,
+                                              table_prefix,
+                                              scalars,
+                                              buffers,
+                                              part_off_nram,
+                                              part_cnt_nram,
+                                              &has_partial,
+                                              &has_final_tail,
+                                              &tail_members_final);
+    const int64_t batch_first_run = (total * first_part) >> kPartsShift;
+    auto part_off_of = [&](int32_t pi) -> int32_t {
+      if (fast_reg) {
+        const int32_t p = first_part + pi;
+        return static_cast<int32_t>(((total * p) >> kPartsShift) -
+                                    batch_first_run);
+      }
+      return __load_nram(part_off_nram + pi);
+    };
+    auto part_cnt_of = [&](int32_t pi) -> int32_t {
+      if (fast_reg) {
+        const int32_t p = first_part + pi;
+        int32_t r = static_cast<int32_t>(((total * (p + 1)) >> kPartsShift) -
+                                         ((total * p) >> kPartsShift));
+        if (p == kParts - 1 && has_final_tail) {
+          ++r;
+        }
+        return r;
+      }
+      return __load_nram(part_cnt_nram + pi);
+    };
+    auto issue_p = [&](int32_t pi) {
+      const int32_t r = part_cnt_of(pi);
+      if (r <= 0) return;
+      const int32_t off = part_off_of(pi);
+      auto* ktile =
+          reinterpret_cast<bfloat16_t*>(kv_storage) + pi * 2 * kMaxKeys * kDim;
+      auto* vtile = ktile + kMaxKeys * kDim;
+      __gather_io0_async(ktile,
+                         a.key.data,
+                         key_offsets + off,
+                         run_bytes,
+                         GDRAM2NRAM,
+                         run_stride,
+                         r);
+      __gather_io1_async(vtile,
+                         a.value.data,
+                         key_offsets + off,
+                         run_bytes,
+                         GDRAM2NRAM,
+                         run_stride,
+                         r);
+    };
+
+    __sync_io0_io1_move_compute<false,
+                                false,
+                                true,
+                                true,
+                                true,
+                                true,
+                                false,
+                                true>();
+    issue_p(0);
+
+    for (int32_t pi = 0; pi < 2; ++pi) {
+      const int32_t p = first_part + pi;
+      const int32_t r = part_cnt_of(pi);
+      const int64_t cur_job = (my_task << kPartsShift) + p;
+      auto* ktile =
+          reinterpret_cast<bfloat16_t*>(kv_storage) + pi * 2 * kMaxKeys * kDim;
+      auto* vtile = ktile + kMaxKeys * kDim;
+      bfloat16_t* flt = pi == 0 ? filter0 : filter1;
+      float* acc_p = accum_buf + pi * kHeads * kDim;
+      float* rmax_p = stat_buf + pi * 2 * kHeads;
+      float* denom_p = rmax_p + kHeads;
+      const int32_t t_idx = (p == kParts - 1 && has_final_tail) ? (r - 1) : -1;
+
+      if (r > 0) {
+        const int32_t tokens = r << kPoolShift;
+        const int32_t tile_keys = (static_cast<uint32_t>(tokens) + 63u) & ~63u;
+        const bool need_val_zero =
+            (tile_keys > tokens) || has_partial || (t_idx >= 0);
+
+        if (need_val_zero) {
+          __sync_io0_io1_move_compute<false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true>();
+          if (tile_keys > tokens) {
+            __bang_write_value(vtile + tokens * kDim,
+                               (tile_keys - tokens) * kDim,
+                               static_cast<bfloat16_t>(0));
+          }
+          if (has_partial) {
+            const int32_t* pm = members + part_off_of(pi);
+            for (int32_t ri = 0; ri < r; ++ri) {
+              const int32_t m = __load_nram(pm + ri);
+              if (m < kPool) {
+                __bang_write_value(vtile + (ri * kPool + m) * kDim,
+                                   (kPool - m) * kDim,
+                                   static_cast<bfloat16_t>(0));
+              }
+            }
+          } else if (t_idx >= 0) {
+            __bang_write_value(
+                vtile + (t_idx * kPool + tail_members_final) * kDim,
+                (kPool - tail_members_final) * kDim,
+                static_cast<bfloat16_t>(0));
+          }
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+        } else {
+          __sync_io0_io1_move_compute<false,
+                                      true,
+                                      false,
+                                      false,
+                                      false,
+                                      false,
+                                      true,
+                                      false>();
+        }
+        transpose_value_filter_runtime<kDim>(flt, vtile, tile_keys);
+
+        __sync_io0_io1_move_compute<true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true>();
+        if (pi == 0) {
+          issue_p(1);
+        } else {
+          // K1 & V1 have already arrived; wait PV0 (Compute->IO0/IO1) then push
+          // state_0 to GDRAM in parallel with QK1/softmax1/PV1!
+          const int64_t job0 = (my_task << kPartsShift) + first_part;
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      true,
+                                      true,
+                                      false,
+                                      false>();
+          __memcpy_async(scratch_states + job0 * kHeads * kDim,
+                         accum_buf,
+                         group * kDim * sizeof(float),
+                         NRAM2GDRAM);
+          __memcpy_io1_async(scratch_stats + job0 * kGlobalStatStride,
+                             stat_buf,
+                             2 * kHeads * sizeof(float),
+                             NRAM2GDRAM);
+        }
+
+        qsa_scaled_qk(
+            work, ktile, query_filter, kDim, tile_keys, kHeads, a.scale_log2);
+        if (tile_keys > tokens) {
+          __bang_write_value(
+              work + tokens * kHeads, (tile_keys - tokens) * kHeads, -INFINITY);
+        }
+        if (has_partial) {
+          const int32_t* pm = members + part_off_of(pi);
+          for (int32_t ri = 0; ri < r; ++ri) {
+            const int32_t m = __load_nram(pm + ri);
+            if (m < kPool) {
+              __bang_write_value(work + (ri * kPool + m) * kHeads,
+                                 (kPool - m) * kHeads,
+                                 -INFINITY);
+            }
+          }
+        } else if (t_idx >= 0) {
+          __bang_write_value(
+              work + (t_idx * kPool + tail_members_final) * kHeads,
+              (kPool - tail_members_final) * kHeads,
+              -INFINITY);
+        }
+        __bang_maxpool(rmax_p, work, kHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+        __bang_cycle_sub(work, work, rmax_p, tile_keys * kHeads, kHeads);
+        __bang_pow2(work, work, tile_keys * kHeads);
+        __bang_sumpool(denom_p, work, kHeads, tile_keys, 1, tile_keys, 1, 1, 1);
+        __bang_transpose(scores, work, tile_keys, kHeads);
+        __bang_float2bfloat16_rn(probability_raw, scores, kHeads * tile_keys);
+
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    true>();
+        __bang_conv(acc_p,
+                    probability_raw,
+                    flt,
+                    tile_keys,
+                    1,
+                    kHeads,
+                    1,
+                    1,
+                    1,
+                    1,
+                    kDim);
+      } else {
+        if (pi == 0) {
+          issue_p(1);
+        } else {
+          const int64_t job0 = (my_task << kPartsShift) + first_part;
+          __sync_io0_io1_move_compute<false,
+                                      false,
+                                      false,
+                                      true,
+                                      true,
+                                      true,
+                                      false,
+                                      false>();
+          __memcpy_async(scratch_states + job0 * kHeads * kDim,
+                         accum_buf,
+                         group * kDim * sizeof(float),
+                         NRAM2GDRAM);
+          __memcpy_io1_async(scratch_stats + job0 * kGlobalStatStride,
+                             stat_buf,
+                             2 * kHeads * sizeof(float),
+                             NRAM2GDRAM);
+        }
+        __bang_write_value(acc_p, kHeads * kDim, 0.0f);
+        __bang_write_value(rmax_p, kHeads, -INFINITY);
+        __bang_write_value(denom_p, kHeads, 0.0f);
+      }
+      if (pi == 1) {
+        __sync_io0_io1_move_compute<false,
+                                    false,
+                                    false,
+                                    true,
+                                    true,
+                                    true,
+                                    false,
+                                    false>();
+        __memcpy_async(scratch_states + cur_job * kHeads * kDim,
+                       acc_p,
+                       group * kDim * sizeof(float),
+                       NRAM2GDRAM);
+        __memcpy_io1_async(scratch_stats + cur_job * kGlobalStatStride,
+                           rmax_p,
+                           2 * kHeads * sizeof(float),
+                           NRAM2GDRAM);
+      }
+    }
+  }
+
+  __sync();
+  __sync_all_ipu();
+
+  constexpr int32_t kSlice = 64;
+  if (needs_merge && sub < 4) {
+    MergeBuffers merge{
+        scores,
+        work,
+        reinterpret_cast<float*>(kv_storage),
+        reinterpret_cast<float*>(kv_storage) + kHeads * kParts * kSlice,
+        new_max,
+        stat_buf + kHeads,
+        accum_buf,
+        query_raw,
+        nullptr,
+        prefetched_gate};
+    const int64_t state_begin = my_task << kPartsShift;
+    const bfloat16_t* gate_ptr =
+        HasGate ? static_cast<const bfloat16_t*>(a.gate.data) +
+                      row * a.gate.stride[0] +
+                      kv_head * group * a.gate.stride[1] + sub * kSlice
+                : nullptr;
+    merge_16parts<GDRAM2NRAM, HasGate, /*RawGate=*/true>(
+        output + (row * a.heads + kv_head * group) * kDim + sub * kSlice,
+        scratch_states + state_begin * kHeads * kDim + sub * kSlice,
+        scratch_stats + state_begin * kGlobalStatStride,
+        scratch_stats + state_begin * kGlobalStatStride + kHeads,
+        gate_ptr,
+        a.gate.stride[1],
+        kSlice,
+        group,
+        kGlobalStatStride,
+        merge);
+  }
+}
+
+bool use_1tile_global(const QsaFusedArgs& args) {
+  const int64_t owners = args.rows * args.kv_heads;
+  return owners <= 4;
+}
+
+}  // namespace
+
+int64_t fast_1tile_scratch_floats(const QsaFusedArgs& args) {
+  if (!use_1tile_global(args)) {
+    return 0;
+  }
+  const int64_t owners = args.rows * args.kv_heads;
+  const int64_t total_jobs = owners * kParts;
+  const int64_t state_floats = total_jobs * kHeads * kDim;
+  const int64_t stat_floats = total_jobs * kGlobalStatStride;
+  return state_floats + stat_floats;
+}
+
+void launch_fast_1tile(cnrtQueue_t queue,
+                       const QsaFusedArgs& args,
+                       void* output,
+                       float* scratch) {
+  auto* out = static_cast<bfloat16_t*>(output);
+  const int64_t owners = args.rows * args.kv_heads;
+  const bool has_gate = args.gate.data != nullptr;
+
+  if (use_1tile_global(args)) {
+    if (owners >= 3) {
+      cnrtDim3_t launch = {static_cast<uint32_t>(args.launch_cores), 1, 1};
+      if (has_gate) {
+        qsa_fused_fast_1tile_global2<true>
+            <<<launch, args.union_type, queue>>>(args, out, scratch);
+      } else {
+        qsa_fused_fast_1tile_global2<false>
+            <<<launch, args.union_type, queue>>>(args, out, scratch);
+      }
+      return;
+    }
+    // owners==1 -> Union4 (16 cores, 1 tile/core); owners==2 -> Union8 (32
+    // cores, 1 tile/core).
+    cnrtFunctionType_t utype =
+        owners == 1 ? cnrtFuncTypeUnion4 : args.union_type;
+    int32_t launch_cores = owners == 1 ? 16 : args.launch_cores;
+    cnrtDim3_t launch = {static_cast<uint32_t>(launch_cores), 1, 1};
+    if (has_gate) {
+      qsa_fused_fast_1tile_global<true>
+          <<<launch, utype, queue>>>(args, out, scratch);
+    } else {
+      qsa_fused_fast_1tile_global<false>
+          <<<launch, utype, queue>>>(args, out, scratch);
+    }
+    return;
+  }
+
+  // Select only the measured decode batches. Do not inspect live device
+  // metadata when choosing a graph kernel.
+  const int64_t tail = args.rows % 32;
+  const bool paired_tail =
+      args.rows > 32 && args.rows <= 128 && tail > 0 && tail <= 16;
+  const bool tp_batch = args.rows == 8 || args.rows == 16 || args.rows == 32 ||
+                        paired_tail || args.rows == 64;
+  const bool native_tp =
+      tp_batch && has_gate && args.heads == 3 && args.kv_heads == 1 &&
+      args.span == 1 && args.candidates == 512 && args.id_columns == 512 &&
+      args.key.stride[0] == 4096 && args.key.stride[1] == 4096 &&
+      args.cluster_cores == 4 && args.launch_cores == 32;
+  // Complete TP waves use one core per row. Pair cores for short tails.
+  const int32_t cores_per_owner =
+      (owners * 4 <= args.launch_cores)
+          ? 4
+          : (owners * 2 <= args.launch_cores || (native_tp && paired_tail) ? 2
+                                                                           : 1);
+  const int64_t core_jobs = owners * cores_per_owner;
+  const int64_t clusters_needed =
+      (core_jobs + args.cluster_cores - 1) / args.cluster_cores;
+  const int32_t active_cores = static_cast<int32_t>(std::min<int64_t>(
+      args.launch_cores,
+      std::max<int64_t>(1, clusters_needed) * args.cluster_cores));
+  cnrtDim3_t launch = {static_cast<uint32_t>(active_cores), 1, 1};
+
+  if (cores_per_owner == 4) {
+    if (native_tp) {
+      qsa_fused_fast_1tile_cluster<true, 4, true>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else if (has_gate) {
+      qsa_fused_fast_1tile_cluster<true, 4>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else {
+      qsa_fused_fast_1tile_cluster<false, 4>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    }
+  } else if (cores_per_owner == 2) {
+    if (native_tp) {
+      qsa_fused_fast_1tile_cluster<true, 2, true>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else if (has_gate) {
+      qsa_fused_fast_1tile_cluster<true, 2>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else {
+      qsa_fused_fast_1tile_cluster<false, 2>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    }
+  } else {
+    if (native_tp) {
+      qsa_fused_fast_1tile_cluster<true, 1, true>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else if (has_gate) {
+      qsa_fused_fast_1tile_cluster<true, 1>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    } else {
+      qsa_fused_fast_1tile_cluster<false, 1>
+          <<<launch, cnrtFuncTypeUnion1, queue>>>(args, out);
+    }
+  }
+}
+
+}  // namespace xllm::kernel::mlu::bangc

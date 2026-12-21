@@ -1,0 +1,102 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include "kernels/mlu/bangc/src/qwen_qsa/qsa_indexer_prep.h"
+#include "kernels/mlu/bangc/src/qwen_qsa/qsa_common.h"
+
+namespace qsa {
+
+__mlu_global__ void qsa_raw_commit_kernel(
+    const bfloat16_t *proj,
+    const int32_t *rope_pos,
+    const int64_t *final_idx,
+    const int64_t *raw_slot,
+    bfloat16_t *raw,
+    int64_t *raw_pos,
+    int32_t n_final,
+    int32_t proj_stride,
+    int32_t ik_off) {
+  if (__is_mpu()) return;
+  __nram__ uint16_t k_raw[8 * 128];
+  __nram__ int32_t pos_buf[8 * 3];
+  __nram__ int32_t cache_pos_words[8 * 6];
+  __nram__ int64_t f_buf[8];
+  __nram__ int64_t r_buf[8];
+  bfloat16_t *k_buf = reinterpret_cast<bfloat16_t *>(k_raw);
+
+  const int32_t num_blk = (n_final + 7) >> 3;
+  for (int32_t blk = taskId; blk < num_blk; blk += taskDim) {
+    int32_t f0 = blk << 3;
+    int32_t bf = n_final - f0;
+    if (bf > 8) bf = 8;
+    __memcpy_async(f_buf, final_idx + f0, static_cast<size_t>(bf) * sizeof(int64_t), GDRAM2NRAM);
+    __memcpy_async(r_buf, raw_slot + f0, static_cast<size_t>(bf) * sizeof(int64_t), GDRAM2NRAM);
+    __sync_io();
+    for (int32_t bi = 0; bi < bf; ++bi) {
+      int64_t src_tok = f_buf[bi];
+      __memcpy_async(k_buf + bi * 128, proj + src_tok * proj_stride + ik_off, 128 * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(pos_buf + bi * 3, rope_pos + src_tok * 3, 3 * sizeof(int32_t), GDRAM2NRAM);
+    }
+    __sync_io();
+    for (int32_t bi = 0; bi < bf; ++bi) {
+      int64_t dst_slot = r_buf[bi];
+      __memcpy_async(raw + dst_slot * 128, k_buf + bi * 128, 128 * sizeof(bfloat16_t), NRAM2GDRAM);
+      store_raw_position_async(raw_pos + dst_slot * 3, pos_buf + bi * 3, cache_pos_words + bi * 6);
+    }
+    __sync_io();
+  }
+}
+
+int launch_indexer_prep(
+    cnrtQueue_t queue,
+    const void *proj,
+    const void *wiq,
+    const void *wik,
+    const int32_t *rope_pos,
+    const float *freqs,
+    const int64_t *cur_idx,
+    const int64_t *hist_idx,
+    const int64_t *comp_slot,
+    const int64_t *final_idx,
+    const int64_t *raw_slot,
+    void *iq_out,
+    void *comp,
+    void *raw,
+    int64_t *raw_pos,
+    int32_t n,
+    int32_t n_ends,
+    int32_t n_final,
+    float eps,
+    int32_t proj_stride,
+    int32_t ik_off) {
+  (void)wiq; (void)wik; (void)freqs; (void)cur_idx; (void)hist_idx; (void)comp_slot;
+  (void)iq_out; (void)comp; (void)n; (void)n_ends; (void)eps;
+  if (n_final > 0) {
+    uint32_t nblk = (static_cast<uint32_t>(n_final) + 7u) >> 3;
+    uint32_t clusters = (nblk + 3u) >> 2;
+    if (clusters > 8u) clusters = 8u;
+    if (clusters < 1u) clusters = 1u;
+    cnrtDim3_t dim = {4, clusters, 1};
+    qsa_raw_commit_kernel<<<dim, cnrtFuncTypeUnion1, queue>>>(
+        reinterpret_cast<const bfloat16_t *>(proj),
+        rope_pos,
+        final_idx,
+        raw_slot,
+        reinterpret_cast<bfloat16_t *>(raw),
+        raw_pos,
+        n_final,
+        proj_stride,
+        ik_off);
+  }
+  return 0;
+}
+
+}  // namespace qsa

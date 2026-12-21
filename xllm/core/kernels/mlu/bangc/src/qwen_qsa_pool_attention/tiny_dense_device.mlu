@@ -1,0 +1,273 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+#include <bang_math_decls.h>
+#include <mlu.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/launchers.h"
+#pragma bang walign(16)
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/gating.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/scaled_qk.h"
+
+// The page is shared by a small cohort. Query is the matrix input, and K
+// the WRAM filter, so narrow GQA heads no longer form a tiny output channel.
+template <int32_t Features>
+__mlu_global__ void qsa_fused_tiny_dense(QsaFusedArgs a, bfloat16_t* output) {
+  if (__is_mpu()) {
+    return;
+  }
+  constexpr int32_t kRows = kTinyQueryHeadCapacity;
+  constexpr int32_t kKeys = kTinyTokenCapacity;
+  __nram__ bfloat16_t query[kRows * Features];
+  __nram__ bfloat16_t gate[kRows * Features];
+  __nram__ bfloat16_t key[kKeys * Features];
+  __nram__ bfloat16_t value[kKeys * Features];
+  __nram__ bfloat16_t probability[kRows * kKeys];
+  __nram__ bfloat16_t result[kRows * Features];
+  __nram__ float score[kRows * kKeys];
+  __nram__ float work[kRows * kKeys];
+  __nram__ float accum[kRows * Features];
+  __nram__ float bias[kTinyQueryRows * kKeys];
+  __nram__ float maximum[kRows];
+  __nram__ float denominator[kRows];
+  __nram__ float inverse[kRows];
+  __nram__ int32_t visible[kTinyQueryRows];
+  __nram__ int32_t live[kTinyQueryRows];
+  __nram__ int32_t page[16];
+  __nram__ int32_t ids[512];
+  __nram__ int32_t pool_counts[kKeys];
+  __wram__ bfloat16_t key_filter[kKeys * Features];
+  __wram__ bfloat16_t value_filter[kKeys * Features];
+
+  const int32_t group = a.heads / a.kv_heads;
+  const int32_t page_tokens = 1 << a.page_shift;
+  const int32_t pool = 1 << a.pool_shift;
+  const int32_t cohorts = static_cast<int32_t>(
+      (static_cast<int64_t>(a.span) + kTinyQueryRows - 1) / kTinyQueryRows);
+  const int64_t jobs = a.rows / a.span * cohorts * a.kv_heads;
+  for (int64_t job = taskId; job < jobs; job += taskDim) {
+    const int32_t kv_head = job % a.kv_heads;
+    const int64_t cohort = job / a.kv_heads;
+    const int64_t request = cohort / cohorts;
+    const int32_t within = cohort % cohorts;
+    const int64_t row0 = request * a.span + within * kTinyQueryRows;
+    const int32_t rows =
+        std::min(kTinyQueryRows, a.span - within * kTinyQueryRows);
+    const int32_t used = rows * group;
+    const int32_t padded = (used + 15) / 16 * 16;
+    if (used < padded) {
+      __bang_write_value(query + used * Features,
+                         (padded - used) * Features,
+                         static_cast<bfloat16_t>(0));
+    }
+    __memcpy_async(
+        page,
+        static_cast<const int32_t*>(a.table.data) + request * a.table.stride[0],
+        sizeof(int32_t),
+        GDRAM2NRAM);
+    __memcpy_async(visible,
+                   static_cast<const int32_t*>(a.visible.data) +
+                       row0 * a.visible.stride[0],
+                   sizeof(int32_t),
+                   GDRAM2NRAM,
+                   sizeof(int32_t),
+                   a.visible.stride[0] * sizeof(int32_t),
+                   rows - 1);
+    __memcpy_async(query,
+                   static_cast<const bfloat16_t*>(a.query.data) +
+                       row0 * a.query.stride[0] +
+                       kv_head * group * a.query.stride[1],
+                   group * Features * sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   group * Features * sizeof(bfloat16_t),
+                   a.query.stride[0] * sizeof(bfloat16_t),
+                   rows - 1);
+    __memcpy_async(gate,
+                   static_cast<const bfloat16_t*>(a.gate.data) +
+                       row0 * a.gate.stride[0] +
+                       kv_head * group * a.gate.stride[1],
+                   group * Features * sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   group * Features * sizeof(bfloat16_t),
+                   a.gate.stride[0] * sizeof(bfloat16_t),
+                   rows - 1);
+    __sync_io();
+    int32_t load_keys = 0;
+    for (int32_t r = 0; r < rows; ++r) {
+      load_keys = std::max(load_keys, visible[r]);
+    }
+    load_keys = page[0] >= 0 ? std::clamp(load_keys, 0, page_tokens) : 0;
+    if (load_keys < kKeys) {
+      __bang_write_value(key + load_keys * Features,
+                         (kKeys - load_keys) * Features,
+                         static_cast<bfloat16_t>(0));
+      __bang_write_value(value + load_keys * Features,
+                         (kKeys - load_keys) * Features,
+                         static_cast<bfloat16_t>(0));
+    }
+    if (load_keys > 0) {
+      const int64_t key_offset =
+          int64_t{page[0]} * a.key.stride[0] + kv_head * a.key.stride[1];
+      const int64_t value_offset =
+          int64_t{page[0]} * a.value.stride[0] + kv_head * a.value.stride[1];
+      __memcpy_async(key,
+                     static_cast<const bfloat16_t*>(a.key.data) + key_offset,
+                     load_keys * Features * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+      __memcpy_async(
+          value,
+          static_cast<const bfloat16_t*>(a.value.data) + value_offset,
+          load_keys * Features * sizeof(bfloat16_t),
+          GDRAM2NRAM);
+    }
+    // Prefix IO and disjoint tail zeros both complete before the Move reads.
+    __sync_io();
+    __sync_compute();
+    __bang_load_matrix_async(key_filter,
+                             key,
+                             NRAM2WRAM,
+                             kKeys,
+                             Features,
+                             Features * sizeof(bfloat16_t),
+                             false);
+    __bang_load_matrix_async(value_filter,
+                             value,
+                             NRAM2WRAM,
+                             kKeys,
+                             Features,
+                             Features * sizeof(bfloat16_t),
+                             true);
+    __sync_move();
+    qsa_scaled_qk(
+        score, query, key_filter, Features, padded, kKeys, a.scale_log2);
+    for (int32_t r = 0; r < rows; ++r) {
+      float* row_bias = bias + r * kKeys;
+      const int32_t v = visible[r];
+      live[r] = 0;
+      __bang_write_value(row_bias, kKeys, -INFINITY);
+      if (page[0] >= 0 && v > 0) {
+        const int32_t complete = v >> a.pool_shift;
+        if (complete <= a.candidates) {
+          const int32_t valid_keys = std::min(v, page_tokens);
+          __bang_write_value(row_bias, valid_keys, 0.0f);
+          live[r] = valid_keys > 0;
+        } else {
+          // Preserve truncated-table and duplicate-ID semantics as well.
+          // This rare branch is absent for coherent one-page histories.
+          __bang_write_value(pool_counts, kKeys, 0);
+          __sync_compute();
+          if (a.id_columns > 0) {
+            __memcpy(ids,
+                     static_cast<const int32_t*>(a.ids.data) +
+                         (row0 + r) * a.ids.stride[0],
+                     a.id_columns * sizeof(int32_t),
+                     GDRAM2NRAM);
+          }
+          for (int32_t j = 0; j < a.id_columns; ++j) {
+            const int32_t id = ids[j];
+            if (id >= 0 && id < (page_tokens >> a.pool_shift) &&
+                id <= ((v - 1) >> a.pool_shift)) {
+              ++pool_counts[id];
+            }
+          }
+          if ((v & (pool - 1)) && complete < (page_tokens >> a.pool_shift)) {
+            ++pool_counts[complete];
+          }
+          for (int32_t j = 0; j < kKeys; ++j) {
+            const int32_t count =
+                j < page_tokens && j < v ? pool_counts[j >> a.pool_shift] : 0;
+            row_bias[j] = static_cast<float>(count);
+            live[r] |= count > 0;
+          }
+          __bang_log2(row_bias, row_bias, kKeys);
+        }
+      }
+      if (!live[r]) {
+        // A finite dummy softmax avoids NaNs; this row is zeroed after PV.
+        __bang_write_value(row_bias, 1, 0.0f);
+      }
+      __bang_cycle_add(score + r * group * kKeys,
+                       score + r * group * kKeys,
+                       row_bias,
+                       group * kKeys,
+                       kKeys);
+    }
+    __bang_transpose(work, score, padded, kKeys);
+    __bang_maxpool(maximum, work, padded, kKeys, 1, kKeys, 1, 1, 1);
+    __bang_cycle_sub(work, work, maximum, padded * kKeys, padded);
+    __bang_pow2(work, work, padded * kKeys);
+    __bang_sumpool(denominator, work, padded, kKeys, 1, kKeys, 1, 1, 1);
+    __bang_transpose(score, work, kKeys, padded);
+    __bang_float2bfloat16_rn(probability, score, padded * kKeys);
+    __bang_conv(accum,
+                probability,
+                value_filter,
+                kKeys,
+                1,
+                padded,
+                1,
+                1,
+                1,
+                1,
+                Features);
+    __bang_recip(inverse, denominator, padded);
+    // The K stage is dead after its completed WRAM load. Its byte capacity
+    // equals kRows*Features FP32, so reuse it for normalization's transpose.
+    float* normalized = reinterpret_cast<float*>(key);
+    __bang_transpose(normalized, accum, padded, Features);
+    __bang_cycle_mul(
+        normalized, normalized, inverse, padded * Features, padded);
+    __bang_transpose(accum, normalized, Features, padded);
+    for (int32_t r = 0; r < rows; ++r) {
+      if (!live[r]) {
+        __bang_write_value(
+            accum + r * group * Features, group * Features, 0.0f);
+      }
+    }
+    __bang_float2bfloat16_rn(result, accum, padded * Features);
+    multiply_gate_values(result, gate, accum, used * Features);
+    __sync();
+    __memcpy_async(output + (row0 * a.heads + kv_head * group) * a.dim,
+                   result,
+                   group * Features * sizeof(bfloat16_t),
+                   NRAM2GDRAM,
+                   a.heads * Features * sizeof(bfloat16_t),
+                   group * Features * sizeof(bfloat16_t),
+                   rows - 1);
+    __sync_io();
+  }
+}
+}  // namespace
+
+void launch_tiny_dense(cnrtQueue_t queue,
+                       const QsaFusedArgs& args,
+                       void* output) {
+  cnrtDim3_t grid = {static_cast<uint32_t>(args.launch_cores), 1, 1};
+  auto* out = static_cast<bfloat16_t*>(output);
+  switch (args.dim) {
+    case 64:
+      qsa_fused_tiny_dense<64><<<grid, cnrtFuncTypeBlock, queue>>>(args, out);
+      break;
+    case 128:
+      qsa_fused_tiny_dense<128><<<grid, cnrtFuncTypeBlock, queue>>>(args, out);
+      break;
+    case 256:
+      qsa_fused_tiny_dense<256><<<grid, cnrtFuncTypeBlock, queue>>>(args, out);
+      break;
+  }
+}
+}  // namespace xllm::kernel::mlu::bangc

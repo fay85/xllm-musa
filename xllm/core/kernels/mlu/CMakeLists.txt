@@ -24,7 +24,6 @@ set(MLU_KERNEL_DEPS
   -Wl,--no-as-needed
   torch_mlu_ops
   xllm_mlu_ops
-  ${MLU_CNRT_LIBRARY}
   -Wl,--as-needed
   Python::Python
 )

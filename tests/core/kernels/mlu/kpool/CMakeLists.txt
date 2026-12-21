@@ -10,3 +10,8 @@ cc_test(
   DEPS :mlu_kernels torch glog::glog GTest::gtest_main
   ENVIRONMENT "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH};OMP_NUM_THREADS=1;MKL_NUM_THREADS=1"
 )
+
+set_tests_properties(
+  KPoolKernelTest.QwenScoresPreserveWideQueryHeadStrides
+  PROPERTIES RUN_SERIAL TRUE
+)

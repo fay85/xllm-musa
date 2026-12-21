@@ -1,0 +1,370 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <bang.h>
+#include <cnrt.h>
+
+#include <cstdint>
+
+#include "kernels/mlu/bangc/include/qwen_moe_decode.h"
+
+namespace xllm::kernel::mlu::bangc {
+namespace {
+struct Params final {
+  const int32_t* ids;
+  const bfloat16_t* x;
+  int32_t expert_start;
+  int32_t* combine;
+  int32_t* counts;
+  int32_t* prefix;
+  bfloat16_t* out;
+};
+
+template <int32_t Batch, int32_t Experts>
+__mlu_global__ void expand(Params p) {
+  __mlu_shared__ int32_t tmp_s[256];
+
+  constexpr int32_t kTopK = Experts == 512 ? 10 : 8;
+  constexpr int32_t kHidden = Experts == 512 ? 2560 : 2048;
+  constexpr int32_t kRows = Batch * kTopK;
+  constexpr int32_t kCores = 32;
+  constexpr int32_t kWidth = Batch == 64 ? 64 : 32;
+  constexpr int32_t kKeyStride = Batch == 64 ? 1024 : 512;
+  constexpr int32_t kShards = Batch <= 8 ? 4 : Batch == 16 ? 2 : 1;
+  constexpr int32_t kExperts = Experts / kCores;
+  constexpr int32_t kBytes = kHidden * 2;
+  constexpr int32_t kPadded = (kRows + 63) / 64 * 64;
+  constexpr int32_t kN = kPadded * kWidth;
+  constexpr int32_t kMaxRoutes = Batch <= 32 ? kTopK : kRows / 32;
+  static_assert(kRows < kKeyStride);
+  static_assert(kExperts + 1 + kMaxRoutes <= kWidth);
+  // SRAM layout in int32 entries: [0,80) combine, [96,161) prefix,
+  // [192,256) counts. taskIdY is the logical Union1 grid row.
+  if (__is_mpu()) {
+    constexpr int32_t kPart = Batch < 8 ? kTopK : kRows / 8;
+    const uint32_t group = taskIdY;
+    __sync_cluster();
+    if (group < Batch) {
+      __memcpy_async(p.combine + group * kPart, tmp_s, kPart * 4, SRAM2GDRAM);
+    }
+    __memcpy_async(p.prefix + group * kExperts * 4,
+                   tmp_s + 96,
+                   (kExperts * 4 + (group == 7)) * 4,
+                   SRAM2GDRAM);
+    __memcpy_async(p.counts + group * kExperts * 4,
+                   tmp_s + 192,
+                   kExperts * 4 * 4,
+                   SRAM2GDRAM);
+    __sync_io();
+    return;
+  }
+  const uint32_t core = taskId;
+  // Small batches still use all 32 IPUs for the expert prefix. Only
+  // clusters with a live token load hidden states or write activations.
+  const bool active = Batch >= 8 || core / 4 < Batch;
+  const uint32_t shard = core % kShards;
+  const uint32_t token = !active       ? 0
+                         : Batch <= 32 ? core / kShards
+                         : Batch == 48 ? core * 3 / 2
+                                       : core * 2;
+  const uint32_t first = Batch <= 32 ? token * kTopK : core * kMaxRoutes;
+  constexpr uint32_t n = kMaxRoutes;
+  const uint32_t n0 = Batch == 48 && (core % 2) ? kTopK / 2 : kTopK;
+  const uint32_t n1 = n - n0;
+  const uint32_t start = core * kExperts;
+  __nram__ int32_t keys[kPadded], seq[kPadded], idx[64], vals[64], offs[64];
+  __nram__ float source[kPadded], target[64], matrix[kN], trans[kN], ranks[64];
+  __nram__ float mask[128], tmp[kPadded];
+  __nram__ uint16_t x[2 * kHidden];
+  __memcpy_async(keys, p.ids, kRows * 4, GDRAM2NRAM);
+  if (active) {
+    __memcpy_async(x,
+                   p.x + token * kHidden + shard * (kHidden / kShards),
+                   Batch <= 32 ? kBytes / kShards : 2 * kBytes,
+                   GDRAM2NRAM);
+  }
+  __bang_incseq(seq, kPadded);
+  __bang_incseq(idx, 64);
+  __bang_add_scalar(idx, idx, static_cast<int32_t>(start), 64);
+  __bang_mul_scalar(idx, idx, kKeyStride, 64);
+  if constexpr (kRows < kPadded) {
+    __bang_write_value(keys + kRows, kPadded - kRows, Experts + 1);
+  }
+  __sync_io();
+  // Count keys strictly less than (expert * kKeyStride + slot) for the
+  // stable combine index. Reuse the same 32-channel reduction for
+  // the prefix at consecutive expert boundaries. All keys are exact in FP32.
+  __bang_mul_scalar(keys, keys, kKeyStride, kPadded);
+  __bang_add(keys, keys, seq, kPadded);
+  __bang_int322float(source, keys, kPadded, 0);
+  __bang_int322float(target, idx, 64, 0);
+  __bang_move(target + kExperts + 1, source + first, n * 4);
+  __bang_sub_scalar(target, target, 1.0f, 64);
+  __memcpy(matrix, source, kPadded * 4, NRAM2NRAM, kPadded * 4, 0, kWidth - 1);
+  __bang_transpose(trans, matrix, kWidth, kPadded);
+  __bang_cycle_le(matrix, trans, target, kN, kWidth);
+  __bang_sumpool(ranks, matrix, kWidth, kPadded, 1, kPadded, 1, 1, kPadded);
+  __bang_float2int32(vals, ranks, kWidth, 0);
+  __bang_sub(idx, vals + 1, vals, kExperts);
+  constexpr int32_t kLocal = Experts == 512 ? 64 : 128;
+  const float lo = static_cast<float>(p.expert_start * kKeyStride);
+  // Each rank expands the sorted prefix belonging to its local experts.
+  // Suppress non-local offsets via the scatter mask, including empty ranks.
+  __bang_sub_scalar(tmp, source, lo, kPadded);
+  __bang_write_value(mask, 32, 0.0f);
+  __bang_ge_scalar(mask, tmp + first, 0.0f, n);
+  __bang_lt_scalar(
+      mask + 64, tmp + first, static_cast<float>(kLocal * kKeyStride), n);
+  __bang_mul(mask, mask, mask + 64, n);
+  if constexpr (Batch >= 48) {
+    __bang_ne_bitindex(mask + 64, mask + n0, 0.0f, 16);
+  }
+  __bang_ne_bitindex(mask, mask, 0.0f, 16);
+  __bang_lt_scalar(tmp, tmp, 0.0f, kPadded);
+  const int32_t base = static_cast<int32_t>(__bang_count(tmp, kPadded));
+  __bang_sub_scalar(offs, vals + kExperts + 1, base, n);
+  __bang_mul_scalar(offs, offs, kBytes, n);
+
+  __sync_compute();
+  const uint32_t lane = core % 4;
+  if (active && shard == 0) {
+    __memcpy_async(tmp_s + (lane / kShards) * kMaxRoutes,
+                   vals + kExperts + 1,
+                   kMaxRoutes * 4,
+                   NRAM2SRAM);
+  }
+  __memcpy_async(tmp_s + 96 + lane * kExperts,
+                 vals,
+                 (kExperts + (core == 31)) * 4,
+                 NRAM2SRAM);
+  __memcpy_async(tmp_s + 192 + lane * kExperts, idx, kExperts * 4, NRAM2SRAM);
+  __sync();
+  __sync_cluster();
+  auto* offset = reinterpret_cast<uint32_t*>(offs);
+  if (active) {
+    __scatter_async(p.out + shard * (kHidden / kShards),
+                    x,
+                    offset,
+                    mask,
+                    kBytes / kShards,
+                    NRAM2GDRAM,
+                    0,
+                    n0);
+  }
+  if constexpr (Batch >= 48) {
+    __scatter_async(
+        p.out, x + kHidden, offset + n0, mask + 64, kBytes, NRAM2GDRAM, 0, n1);
+  }
+  __sync_io();
+}
+template <int32_t Batch, int32_t Experts>
+void launch(cnrtQueue_t queue, Params p) {
+  cnrtDim3_t dim = {4, 8, 1};
+  expand<Batch, Experts><<<dim, cnrtFuncTypeUnion1, queue>>>(p);
+}
+template <int32_t Batch, int32_t Experts>
+__mlu_global__ void expand96(Params p) {
+  __mlu_shared__ int32_t tmp_s[288];
+
+  constexpr int32_t kTopK = Experts == 512 ? 10 : 8;
+  constexpr int32_t kHidden = Experts == 512 ? 2560 : 2048;
+  constexpr int32_t kRows = Batch * kTopK;
+  constexpr int32_t kCores = 32;
+  constexpr int32_t kWidth = 48;
+  constexpr int32_t kKeyStride = 32;
+  constexpr int32_t kBias = 1024;
+  constexpr int32_t kExperts = Experts / kCores;
+  constexpr int32_t kBytes = kHidden * 2;
+  constexpr int32_t kPadded = (kRows + 63) / 64 * 64;
+  constexpr int32_t kN = kPadded * kWidth;
+  constexpr int32_t kMaxRoutes = 3 * kTopK;
+  static_assert(Batch == 96);
+  static_assert(kRows / 8 <= 128);
+  static_assert(kMaxRoutes + 1 < kKeyStride);
+  static_assert(kRows <= 2048 && kBias + (Experts + 64) * kKeyStride < 0x7c00);
+  static_assert(kExperts + 1 + kMaxRoutes <= kWidth);
+  // SRAM layout in int32 entries: [0,120) combine, [128,193) prefix,
+  // [224,288) counts. taskIdY is the logical Union1 grid row.
+  if (__is_mpu()) {
+    constexpr int32_t kPart = kRows / 8;
+    const uint32_t group = taskIdY;
+    __sync_cluster();
+    if (group < Batch) {
+      __memcpy_async(p.combine + group * kPart, tmp_s, kPart * 4, SRAM2GDRAM);
+    }
+    __memcpy_async(p.prefix + group * kExperts * 4,
+                   tmp_s + 128,
+                   (kExperts * 4 + (group == 7)) * 4,
+                   SRAM2GDRAM);
+    __memcpy_async(p.counts + group * kExperts * 4,
+                   tmp_s + 224,
+                   kExperts * 4 * 4,
+                   SRAM2GDRAM);
+    __sync_io();
+    return;
+  }
+  const uint32_t core = taskId;
+  // Each IPU processes exactly three tokens.
+  const uint32_t token = core * 3;
+  const uint32_t first = core * kMaxRoutes;
+  constexpr uint32_t n = kMaxRoutes;
+  const uint32_t start = core * kExperts;
+  __nram__ int32_t keys[kPadded], seq[kPadded], idx[64], vals[64], offs[64];
+  __nram__ half source[kPadded], target[64], matrix[kN], trans[kN], ranks[64];
+  __nram__ float mask[192], tmp[kPadded];
+  __nram__ uint16_t x[3 * kHidden];
+  __memcpy_async(keys, p.ids, kRows * 4, GDRAM2NRAM);
+  __memcpy_async(x, p.x + token * kHidden, 3 * kBytes, GDRAM2NRAM);
+  __bang_incseq(seq, kPadded);
+  // Positions outside this IPU need only distinguish earlier/later rows.
+  // Encode 0, [1..30] and 31 in the lower five bits of each key.
+  __bang_add_scalar(seq, seq, 1 - static_cast<int32_t>(first), kPadded);
+  if (first) {
+    __bang_write_value(seq, first, 0);
+  }
+  if (core < 31) {
+    __bang_write_value(seq + first + n, kPadded - first - n, 31);
+  }
+  __bang_add_scalar(seq, seq, kBias, kPadded);
+  __bang_incseq(idx, 64);
+  __bang_add_scalar(idx, idx, static_cast<int32_t>(start), 64);
+  __bang_mul_scalar(idx, idx, kKeyStride, 64);
+  __bang_add_scalar(idx, idx, kBias, 64);
+  __sync_io();
+  // Use ordered positive normal FP16 bit patterns. No rounding prior
+  // to comparing the keys. Each reduced count is at most 960.
+  __bang_int322float(tmp, keys, kPadded, 0);
+  __bang_mul_scalar(keys, keys, kKeyStride, kPadded);
+  __bang_add(keys, keys, seq, kPadded);
+  __bang_int322int16(reinterpret_cast<int16_t*>(source), keys, kPadded, 0, 0);
+  __bang_int322int16(reinterpret_cast<int16_t*>(target), idx, 64, 0, 0);
+  __bang_move(target + kExperts + 1, source + first, n * 2);
+  __memcpy(matrix, source, kPadded * 2, NRAM2NRAM, kPadded * 2, 0, kWidth - 1);
+  __bang_transpose(trans, matrix, kWidth, kPadded);
+  __bang_cycle_lt(matrix, trans, target, kN, kWidth);
+  __bang_sumpool(ranks, matrix, kWidth, kPadded, 1, kPadded, 1, 1, kPadded);
+  __bang_half2int32(vals, ranks, kWidth, 0);
+  __bang_sub(idx, vals + 1, vals, kExperts);
+  constexpr int32_t kLocal = Experts == 512 ? 64 : 128;
+  const float lo = static_cast<float>(p.expert_start);
+  // Each rank expands the sorted prefix belonging to its local experts.
+  // Suppress non-local offsets via the scatter mask, including empty ranks.
+  __bang_sub_scalar(tmp, tmp, lo, kPadded);
+  __bang_write_value(mask, 64, 0.0f);
+  __bang_ge_scalar(mask, tmp + first, 0.0f, n);
+  __bang_lt_scalar(mask + 64, tmp + first, static_cast<float>(kLocal), n);
+  __bang_mul(mask, mask, mask + 64, n);
+  __bang_ne_bitindex(mask + 128, mask + 2 * kTopK, 0.0f, 16);
+  __bang_ne_bitindex(mask + 64, mask + kTopK, 0.0f, 16);
+  __bang_ne_bitindex(mask, mask, 0.0f, 16);
+  __bang_lt_scalar(tmp, tmp, 0.0f, kPadded);
+  const int32_t base = static_cast<int32_t>(__bang_count(tmp, kPadded));
+  __bang_sub_scalar(offs, vals + kExperts + 1, base, n);
+  __bang_mul_scalar(offs, offs, kBytes, n);
+
+  __sync_compute();
+  const uint32_t lane = core % 4;
+  {
+    __memcpy_async(tmp_s + lane * kMaxRoutes,
+                   vals + kExperts + 1,
+                   kMaxRoutes * 4,
+                   NRAM2SRAM);
+  }
+  __memcpy_async(tmp_s + 128 + lane * kExperts,
+                 vals,
+                 (kExperts + (core == 31)) * 4,
+                 NRAM2SRAM);
+  __memcpy_async(tmp_s + 224 + lane * kExperts, idx, kExperts * 4, NRAM2SRAM);
+  __sync();
+  __sync_cluster();
+  auto* offset = reinterpret_cast<uint32_t*>(offs);
+#pragma unroll
+  for (uint32_t t = 0; t < 3; ++t) {
+    __scatter_async(p.out,
+                    x + t * kHidden,
+                    offset + t * kTopK,
+                    mask + t * 64,
+                    kBytes,
+                    NRAM2GDRAM,
+                    0,
+                    kTopK);
+  }
+  __sync_io();
+}
+template <int32_t Batch, int32_t Experts>
+void launch96(cnrtQueue_t queue, Params p) {
+  cnrtDim3_t dim = {4, 8, 1};
+  expand96<Batch, Experts><<<dim, cnrtFuncTypeUnion1, queue>>>(p);
+}
+}  // namespace
+bool try_qwen_moe_expand(cnrtQueue_t q,
+                         const int32_t* ids,
+                         const void* x,
+                         int32_t* combine,
+                         int32_t* counts,
+                         int32_t* prefix,
+                         void* expanded,
+                         int32_t b,
+                         int32_t e,
+                         int32_t local_experts,
+                         int32_t start) {
+  if ((e != 512 && e != 256) || local_experts != (e == 512 ? 64 : 128) ||
+      start < 0 || start >= e || start % local_experts != 0) {
+    return false;
+  }
+  Params p{ids,
+           static_cast<const bfloat16_t*>(x),
+           start,
+           combine,
+           counts,
+           prefix,
+           static_cast<bfloat16_t*>(expanded)};
+  if (b == 96 && e == 512) {
+    launch96<96, 512>(q, p);
+  } else if (b == 96 && e == 256) {
+    launch96<96, 256>(q, p);
+  } else if (b == 1 && e == 512) {
+    launch<1, 512>(q, p);
+  } else if (b == 2 && e == 512) {
+    launch<2, 512>(q, p);
+  } else if (b == 4 && e == 512) {
+    launch<4, 512>(q, p);
+  } else if (b == 8 && e == 512) {
+    launch<8, 512>(q, p);
+  } else if (b == 16 && e == 512) {
+    launch<16, 512>(q, p);
+  } else if (b == 32 && e == 512) {
+    launch<32, 512>(q, p);
+  } else if (b == 48 && e == 512) {
+    launch<48, 512>(q, p);
+  } else if (b == 64 && e == 512) {
+    launch<64, 512>(q, p);
+  } else if (b == 1 && e == 256) {
+    launch<1, 256>(q, p);
+  } else if (b == 2 && e == 256) {
+    launch<2, 256>(q, p);
+  } else if (b == 4 && e == 256) {
+    launch<4, 256>(q, p);
+  } else if (b == 8 && e == 256) {
+    launch<8, 256>(q, p);
+  } else if (b == 48 && e == 256) {
+    launch<48, 256>(q, p);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace xllm::kernel::mlu::bangc

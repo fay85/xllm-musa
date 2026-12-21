@@ -23,6 +23,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -1034,6 +1035,114 @@ GdnCommWeights pack_gdn_comm_weights(const torch::Tensor& in_proj_qkv_w,
   return packed;
 }
 
+bool GdnDecodePlan::try_normalize(const torch::Tensor& raw_reads,
+                                  const torch::Tensor& raw_writes,
+                                  int64_t capacity,
+                                  torch::Tensor& reads,
+                                  torch::Tensor& writes) {
+  if (!raw_reads.defined() || !raw_writes.defined() ||
+      !raw_reads.device().is_privateuseone() ||
+      raw_reads.device() != raw_writes.device()) {
+    return false;
+  }
+  const int64_t batch = raw_reads.numel();
+  if (batch == 0 || batch > kGdnPlanRows || capacity <= 0 ||
+      (batch > 64 && capacity > kGdnBitmapSlots) ||
+      capacity > std::numeric_limits<int32_t>::max() ||
+      raw_reads.scalar_type() != torch::kInt32 ||
+      raw_writes.scalar_type() != torch::kInt32 || !raw_reads.is_contiguous() ||
+      !raw_writes.is_contiguous()) {
+    return false;
+  }
+  CHECK(raw_reads.dim() == 1 && raw_reads.sizes() == raw_writes.sizes());
+  const torch::DeviceGuard device_guard(raw_reads.device());
+  const auto opts = raw_reads.options().dtype(torch::kInt64);
+  writes_ = torch::empty({batch}, opts);
+  if (batch == kGdnPackedRows) {
+    effective_reads_ = torch::empty({kGdnPackedSize}, opts);
+    reads_ = effective_reads_.narrow(/*dim=*/0, kGdnReadsOffset, batch);
+    conflict_ =
+        effective_reads_.narrow(/*dim=*/0, kGdnConflictOffset, /*length=*/1)
+            .view(torch::kInt32);
+  } else {
+    reads_ = torch::empty({batch}, opts);
+    effective_reads_ = torch::empty({batch}, opts);
+    conflict_ = torch::empty({}, raw_reads.options());
+  }
+  launch_gdn_decode_plan(
+      raw_reads.const_data_ptr<int32_t>(),
+      raw_writes.const_data_ptr<int32_t>(),
+      reads_.data_ptr<int64_t>(),
+      writes_.data_ptr<int64_t>(),
+      effective_reads_.data_ptr<int64_t>(),
+      conflict_.data_ptr<int32_t>(),
+      static_cast<int32_t>(batch),
+      static_cast<int32_t>(capacity),
+      torch_mlu::getCurMLUStream(raw_reads.device().index()));
+  reads = reads_;
+  writes = writes_;
+  return true;
+}
+
+torch::Tensor GdnDecodePlan::prepare(const torch::Tensor& reads,
+                                     const torch::Tensor& writes,
+                                     torch::Tensor& conv,
+                                     torch::Tensor& state) {
+  CHECK(reads.defined() && writes.defined() && conv.defined() &&
+        state.defined());
+  CHECK(conv.device().is_privateuseone());
+  const int64_t batch = reads.numel();
+  CHECK_GT(batch, 0);
+  CHECK_LE(batch, 512);
+  CHECK_EQ(reads.scalar_type(), torch::kInt64);
+  CHECK_EQ(writes.scalar_type(), torch::kInt64);
+  CHECK(conv.is_contiguous() && state.is_contiguous());
+  CHECK_EQ(conv.size(0), state.size(0));
+  CHECK(conv.device() == state.device() && reads.device() == conv.device() &&
+        writes.device() == conv.device());
+  const torch::DeviceGuard device_guard(conv.device());
+  if (!reads.is_same(reads_) || !writes.is_same(writes_)) {
+    CHECK(reads.dim() == 1 && reads.sizes() == writes.sizes());
+    CHECK(reads.is_contiguous() && writes.is_contiguous());
+    reads_ = reads;
+    writes_ = writes;
+    // Ignore in-place and padded rows. A different row may still read
+    // their destinations. Invalid sources use the original slot-zero copy.
+    auto sources = torch::where(reads == writes, -1, reads);
+    auto hazard = (sources.unsqueeze(1) == writes.unsqueeze(0)).any() |
+                  (sources == 0).any();
+    conflict_ = hazard.to(torch::kInt32);
+    effective_reads_ = torch::where(hazard, writes, reads);
+  }
+  if (batch == kGdnPackedRows && effective_reads_.numel() == kGdnPackedSize &&
+      conv.dim() == 3 && conv.size(1) == 3 && conv.size(2) == 1280 &&
+      state.dim() == 4 && state.size(1) == 6) {
+    return effective_reads_;
+  }
+  // A single K8/V16 row snapshots all heads before any cache writes.
+  if (batch == 1 && conv.dim() == 3 && conv.size(1) == 3 &&
+      conv.size(2) == 4096 && state.dim() == 4 && state.size(1) == 16) {
+    return reads;
+  }
+  // B1/2/4/8, K2/V6 has at most two values per IPU. The direct decode
+  // kernel snapshots both inputs before the first cache update.
+  if ((batch == 1 || batch == 2 || batch == 4 || batch == 8) &&
+      conv.dim() == 3 && conv.size(1) == 3 && conv.size(2) == 1280 &&
+      state.dim() == 4 && state.size(1) == 6) {
+    return reads;
+  }
+  launch_gdn_stage_conflicts(conv.data_ptr(),
+                             conv.stride(0) * conv.element_size(),
+                             state.data_ptr(),
+                             state.stride(0) * state.element_size(),
+                             reads.const_data_ptr<int64_t>(),
+                             writes.const_data_ptr<int64_t>(),
+                             conflict_.const_data_ptr<int32_t>(),
+                             batch,
+                             torch_mlu::getCurMLUStream(conv.device().index()));
+  return effective_reads_.narrow(0, 0, batch);
+}
+
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
     const torch::Tensor& x,
     const std::optional<torch::Tensor>& residual,
@@ -1049,7 +1158,8 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
     const std::optional<torch::Tensor>& initial,
     GdnPhase phase,
     int32_t fixed_query,
-    const std::optional<torch::Tensor>& starts_cpu) {
+    const std::optional<torch::Tensor>& starts_cpu,
+    const torch::Tensor& decode_read_indices) {
   const torch::Device device = x.device();
   CHECK(gdn_is_supported(device))
       << "BangC GDN kernels require MLU590 (mtp_592) with at least 8 clusters";
@@ -1135,7 +1245,8 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
       ctx.mm_ws.defined() ? static_cast<size_t>(kMatMulWsBytes) : 0ULL;
 
   // Mega reads either index width directly. Other GDN kernels require int64.
-  const bool indices_i32 = conv_indices.scalar_type() == torch::kInt32 &&
+  const bool indices_i32 = !decode_read_indices.defined() &&
+                           conv_indices.scalar_type() == torch::kInt32 &&
                            slots.scalar_type() == torch::kInt32;
   const torch::ScalarType index_type =
       indices_i32 ? torch::kInt32 : torch::kInt64;
@@ -1242,6 +1353,68 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
   CHECK(!is_ver || uniform_ver || starts_i32.defined())
       << "BangC GDN non-uniform verify phase requires starts";
 
+  const int64_t* decode_reads = nullptr;
+  bool packed_plan = false;
+  if (decode_read_indices.defined()) {
+    CHECK(is_dec && !has_input_norm && fq_resolved == 1 && batch_size <= 512 &&
+          weights.value_heads <= 64 && ssm_cache.size(0) == conv_cache.size(0));
+    packed_plan = batch_size == kGdnPackedRows && weights.key_heads == 2 &&
+                  weights.value_heads == 6 &&
+                  decode_read_indices.numel() == kGdnPackedSize;
+    CHECK(decode_read_indices.device() == device &&
+          decode_read_indices.scalar_type() == torch::kInt64 &&
+          decode_read_indices.is_contiguous() &&
+          (packed_plan || decode_read_indices.numel() == batch_size));
+    decode_reads = decode_read_indices.const_data_ptr<int64_t>();
+    if (packed_plan) {
+      if (weights.gate_id == static_cast<int32_t>(GdnGateType::SIGMOID) &&
+          slots_2d.stride(0) == 1) {
+        decode_reads += kGdnTaggedOffset;
+      } else {
+        launch_gdn_stage_conflicts(
+            conv_cache.data_ptr(),
+            conv_cache.stride(0) * conv_cache.element_size(),
+            ssm_cache.data_ptr(),
+            ssm_cache.stride(0) * ssm_cache.element_size(),
+            decode_reads + kGdnReadsOffset,
+            conv_ids.const_data_ptr<int64_t>(),
+            reinterpret_cast<const int32_t*>(decode_reads + kGdnConflictOffset),
+            batch_size,
+            queue);
+      }
+    }
+    // The snapshot decode kernel requires slots_stride0 == 1, and the SiLU
+    // fused output projection uses a recurrence kernel without snapshot mode.
+    const bool snapshot_candidate =
+        !packed_plan && conv_cache.size(1) == 3 &&
+        ((batch_size == 1 && weights.key_heads == 8 &&
+          weights.value_heads == 16) ||
+         ((batch_size == 1 || batch_size == 2 || batch_size == 4 ||
+           batch_size == 8) &&
+          weights.key_heads == 2 && weights.value_heads == 6));
+    const bool has_fused_snapshot =
+        (batch_size == 8 && weights.key_heads == 2 &&
+         weights.value_heads == 6) ||
+        (batch_size == 1 && weights.key_heads == 8 &&
+         weights.value_heads == 16);
+    if (snapshot_candidate &&
+        (slots_2d.stride(0) != 1 ||
+         (has_fused_snapshot &&
+          weights.gate_id != static_cast<int32_t>(GdnGateType::SIGMOID)))) {
+      const int64_t* writes = conv_ids.const_data_ptr<int64_t>();
+      launch_gdn_stage_conflicts(
+          conv_cache.data_ptr(),
+          conv_cache.stride(0) * conv_cache.element_size(),
+          ssm_cache.data_ptr(),
+          ssm_cache.stride(0) * ssm_cache.element_size(),
+          decode_reads,
+          writes,
+          /*conflict=*/nullptr,
+          batch_size,
+          queue);
+      decode_reads = writes;
+    }
+  }
   const bool use_decver_path = is_decver;
 
   const int64_t conv_s0 = conv_cache.stride(0);
@@ -1653,8 +1826,15 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
   const int32_t n_in = ba_separate ? weights.qkvz_stride : weights.proj_stride;
   const void* w_in_nk = ba_separate ? weights.in_proj_qkvz_w.const_data_ptr()
                                     : weights.in_proj_all_w.const_data_ptr();
-  const void* w_in_kn = ba_separate ? weights.in_proj_qkvz_w_t.const_data_ptr()
-                                    : weights.in_proj_all_w_t.const_data_ptr();
+  // Keep the native [N,K] layout for these direct decode projections.
+  // The plan cache key includes the availability of the [K,N] alternative.
+  const bool prefer_native =
+      decode_reads != nullptr && !ba_separate &&
+      gdn_mm::use_native_projection(num_tokens, n_in, weights.hidden_size);
+  const void* w_in_kn =
+      prefer_native ? nullptr
+                    : (ba_separate ? weights.in_proj_qkvz_w_t.const_data_ptr()
+                                   : weights.in_proj_all_w_t.const_data_ptr());
 
   const size_t x_norm_bytes =
       has_input_norm ? align256(static_cast<size_t>(num_tokens) *
@@ -1922,7 +2102,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
     if ((iv == 0) && fq_resolved == 1) {
       if (batch_size <= 64 && (batch_size > 32 || !has_input_norm)) {
         if (batch_size > 32 && ((weights.hidden_size & 2047) == 0)) {
-          fused_dec_oproj_done = try_launch_gdn_fused_dec_oproj_nsplit64_592(
+          fused_dec_oproj_done = try_launch_gdn_fused_dec_oproj_nsplit64(
               out.data_ptr(),
               weights.o_proj_w.const_data_ptr(),
               weights.hidden_size,
@@ -1954,11 +2134,12 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
               conv_s0,
               state_s0,
               slots_s0,
-              queue);
+              queue,
+              decode_reads);
         }
         if (!fused_dec_oproj_done && weights.hidden_size != 5120 &&
             w_o_packed_ptr != nullptr) {
-          fused_dec_oproj_done = try_launch_gdn_fused_dec_oproj_592_v2(
+          fused_dec_oproj_done = try_launch_gdn_fused_dec_oproj_v2(
               out.data_ptr(),
               w_o_packed_ptr,
               weights.hidden_size,
@@ -1990,41 +2171,44 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
               conv_s0,
               state_s0,
               slots_s0,
-              queue);
+              queue,
+              decode_reads);
         }
         launched_fast = fused_dec_oproj_done;
       }
       if (!launched_fast) {
         launched_fast =
-            try_launch_gdn_decode_592_v2(y_ptr,
-                                         conv_cache.data_ptr(),
-                                         ssm_cache.data_ptr(),
-                                         qkv,
-                                         z,
-                                         b_in,
-                                         a_in,
-                                         conv_ids.const_data_ptr(),
-                                         slots_2d.const_data_ptr(),
-                                         accepted_i32.const_data_ptr(),
-                                         initial_i8.const_data_ptr(),
-                                         weights.conv_w.const_data_ptr(),
-                                         weights.conv_w_t.const_data_ptr(),
-                                         weights.a_log.const_data_ptr(),
-                                         weights.dt_bias.const_data_ptr(),
-                                         weights.norm_w.const_data_ptr(),
-                                         batch_size,
-                                         weights.key_heads,
-                                         weights.value_heads,
-                                         weights.gate_id,
-                                         weights.wflags,
-                                         qkv_s,
-                                         qkv_s,
-                                         ba_s,
-                                         ba_s,
-                                         conv_s0,
-                                         state_s0,
-                                         slots_s0,
-                                         queue);
+            try_launch_gdn_decode_v2(y_ptr,
+                                     conv_cache.data_ptr(),
+                                     ssm_cache.data_ptr(),
+                                     qkv,
+                                     z,
+                                     b_in,
+                                     a_in,
+                                     conv_ids.const_data_ptr(),
+                                     slots_2d.const_data_ptr(),
+                                     accepted_i32.const_data_ptr(),
+                                     initial_i8.const_data_ptr(),
+                                     weights.conv_w.const_data_ptr(),
+                                     weights.conv_w_t.const_data_ptr(),
+                                     weights.a_log.const_data_ptr(),
+                                     weights.dt_bias.const_data_ptr(),
+                                     weights.norm_w.const_data_ptr(),
+                                     batch_size,
+                                     weights.key_heads,
+                                     weights.value_heads,
+                                     weights.gate_id,
+                                     weights.wflags,
+                                     qkv_s,
+                                     qkv_s,
+                                     ba_s,
+                                     ba_s,
+                                     conv_s0,
+                                     state_s0,
+                                     slots_s0,
+                                     queue,
+                                     decode_reads,
+                                     packed_plan);
       }
     } else if (uniform_ver && qkv_ws_ptr != nullptr && fq_resolved <= 4 &&
                batch_size <= 256) {
@@ -2063,6 +2247,8 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
                                            queue);
     }
     if (!launched_fast) {
+      CHECK(decode_reads == nullptr)
+          << "Direct decode requires the fused decode kernel";
       launch_gdn_decode_verify_v0(y_ptr,
                                   conv_cache.data_ptr(),
                                   ssm_cache.data_ptr(),
@@ -2135,35 +2321,35 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
     float* state_p = ssm_cache.data_ptr<float>();
 
     if (0 < n_lead && n_lead < batch_size) {
-      if (!try_launch_gdn_decode_592_v2(y_ptr,
-                                        conv_cache.data_ptr(),
-                                        ssm_cache.data_ptr(),
-                                        qkv,
-                                        z,
-                                        b_in,
-                                        a_in,
-                                        cidx_p,
-                                        slots_p,
-                                        acc_p,
-                                        init_p,
-                                        weights.conv_w.const_data_ptr(),
-                                        weights.conv_w_t.const_data_ptr(),
-                                        weights.a_log.const_data_ptr(),
-                                        weights.dt_bias.const_data_ptr(),
-                                        weights.norm_w.const_data_ptr(),
-                                        n_lead,
-                                        weights.key_heads,
-                                        weights.value_heads,
-                                        weights.gate_id,
-                                        weights.wflags,
-                                        qkv_s,
-                                        qkv_s,
-                                        ba_s,
-                                        ba_s,
-                                        conv_s0,
-                                        state_s0,
-                                        slots_s0,
-                                        queue)) {
+      if (!try_launch_gdn_decode_v2(y_ptr,
+                                    conv_cache.data_ptr(),
+                                    ssm_cache.data_ptr(),
+                                    qkv,
+                                    z,
+                                    b_in,
+                                    a_in,
+                                    cidx_p,
+                                    slots_p,
+                                    acc_p,
+                                    init_p,
+                                    weights.conv_w.const_data_ptr(),
+                                    weights.conv_w_t.const_data_ptr(),
+                                    weights.a_log.const_data_ptr(),
+                                    weights.dt_bias.const_data_ptr(),
+                                    weights.norm_w.const_data_ptr(),
+                                    n_lead,
+                                    weights.key_heads,
+                                    weights.value_heads,
+                                    weights.gate_id,
+                                    weights.wflags,
+                                    qkv_s,
+                                    qkv_s,
+                                    ba_s,
+                                    ba_s,
+                                    conv_s0,
+                                    state_s0,
+                                    slots_s0,
+                                    queue)) {
         launch_gdn_decode_verify_v0(y_ptr,
                                     conv_cache.data_ptr(),
                                     ssm_cache.data_ptr(),
@@ -2320,6 +2506,66 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
     return {out, res_out};
   }
   return {out, std::nullopt};
+}
+
+torch::Tensor gdn_prefill_heads(const torch::Tensor& qkv,
+                                const torch::Tensor& z,
+                                const torch::Tensor& a,
+                                const torch::Tensor& b,
+                                const GdnCommWeights& weights,
+                                torch::Tensor conv,
+                                torch::Tensor state,
+                                const torch::Tensor& slots,
+                                const torch::Tensor& starts,
+                                const torch::Tensor& initial) {
+  const auto device = qkv.device();
+  torch::DeviceGuard guard(device);
+  const int64_t tokens = qkv.size(0);
+  const int64_t requests = slots.numel();
+  CHECK(qkv.is_contiguous() && z.is_contiguous() && a.is_contiguous() &&
+        b.is_contiguous());
+  CHECK_EQ(qkv.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(qkv.size(1), weights.conv_channels);
+  CHECK_EQ(z.size(1), weights.value_heads * kHeadDim);
+  CHECK_EQ(conv.size(1), 3);
+  CHECK_EQ(conv.size(2), weights.conv_channels);
+  CHECK_EQ(initial.numel(), requests);
+  CHECK_EQ(starts.numel(), requests + 1);
+  auto ids = slots.to(torch::kInt64).contiguous();
+  auto offsets = starts.to(torch::kInt32).contiguous();
+  auto init = initial.to(torch::kBool).contiguous();
+  auto accepted = torch::ones_like(ids, torch::kInt32);
+  auto output = torch::empty_like(z);
+  auto queue = torch_mlu::getCurMLUStream(device.index());
+  run_prefill_592_seg(queue,
+                      device,
+                      output.data_ptr(),
+                      qkv.data_ptr(),
+                      qkv.stride(0),
+                      z.data_ptr(),
+                      z.stride(0),
+                      b.data_ptr(),
+                      b.stride(0),
+                      a.data_ptr(),
+                      a.stride(0),
+                      offsets.data_ptr<int32_t>(),
+                      ids.data_ptr<int64_t>(),
+                      ids.data_ptr<int64_t>(),
+                      ids.stride(0),
+                      accepted.data_ptr<int32_t>(),
+                      init.data_ptr<bool>(),
+                      conv.data_ptr(),
+                      conv.stride(0),
+                      state.data_ptr<float>(),
+                      state.size(0),
+                      state.stride(0),
+                      weights,
+                      requests,
+                      tokens,
+                      0,
+                      nullptr,
+                      0);
+  return output;
 }
 
 }  // namespace xllm::kernel::mlu::bangc

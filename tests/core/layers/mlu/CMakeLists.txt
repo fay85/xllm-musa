@@ -104,6 +104,7 @@ cc_test(
     glm5_next_kpool_indexer_test.cpp
   DEPS
     :tests_utils
+    :decode_input_builder
     :speculative
     :config
     :mlu_layers

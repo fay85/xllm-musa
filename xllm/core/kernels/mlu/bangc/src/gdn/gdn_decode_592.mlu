@@ -26,6 +26,7 @@ limitations under the License.
 //   5. Upgraded h1_kernel: conv_w_T + 6-op BF16 Conv1D + Dual-Port Prologue/Wave-0/Drain
 //      + NRAM-staged deferred Q+K conv_cache write (zero HBM re-read, -12% to -18% on TP=2/4/8 B=1!).
 #include "kernels/mlu/bangc/src/gdn/gdn_592_prim.h"
+#include "kernels/mlu/bangc/src/gdn/launch.h"
 
 using namespace gdn592;
 
@@ -33,6 +34,134 @@ namespace {
 
 constexpr int kDecCachedReqs = 512;
 constexpr int kDecAbCacheElems = 1024;
+
+// Single owner publishes the whole plan before any layer consumes it.
+// Sources overwritten by another row (including cycles) need snapshotting.
+__mlu_global__ void gdn_decode_plan_kernel(const int32_t* src,
+                                           const int32_t* dst,
+                                           int64_t* reads,
+                                           int64_t* writes,
+                                           int64_t* effective,
+                                           int32_t* conflict,
+                                           int32_t batch,
+                                           int32_t capacity) {
+  __nram__ int32_t raw_reads[kGdnPlanRows];
+  __nram__ int32_t raw_writes[kGdnPlanRows];
+  __nram__ int64_t local_reads[kGdnPlanRows];
+  __nram__ int64_t local_writes[kGdnPlanRows];
+  __memcpy_async(raw_reads, src, batch * sizeof(int32_t), GDRAM2NRAM);
+  __memcpy_async(raw_writes, dst, batch * sizeof(int32_t), GDRAM2NRAM);
+  __sync_io();
+  for (int32_t i = 0; i < batch; ++i) {
+    const int32_t w = raw_writes[i];
+    const int32_t r = raw_reads[i];
+    local_writes[i] = w > 0 && w < capacity ? w : 0;
+    local_reads[i] = local_writes[i] && r > 0 && r < capacity ? r : 0;
+  }
+  int32_t hazard = 0;
+  // In the larger graph batches use a write set indexed by logical slot.
+  // For large pools the exact pairwise path avoids any hash alias.
+  if (batch > 16 && capacity <= kGdnBitmapSlots) {
+    __nram__ uint32_t occupied[kGdnBitmapSlots / 32];
+    __bang_write_value(occupied, kGdnBitmapSlots / 32, 0u);
+    __sync_compute();
+    for (int32_t i = 0; i < batch; ++i) {
+      const int32_t w = static_cast<int32_t>(local_writes[i]);
+      occupied[w >> 5] |= 1u << (w & 31);
+    }
+    for (int32_t i = 0; i < batch; ++i) {
+      const int32_t r = static_cast<int32_t>(local_reads[i]);
+      if (r != local_writes[i]) {
+        hazard |= r == 0 || ((occupied[r >> 5] >> (r & 31)) & 1u);
+      }
+    }
+  } else {
+    // Publish normalized index stores before pairwise checks and IO0 reads.
+    __sync_compute();
+    for (int32_t i = 0; i < batch; ++i) {
+      const int64_t r = local_reads[i];
+      if (r != local_writes[i]) {
+        hazard |= (r == 0);
+        for (int32_t j = 0; j < batch; ++j) {
+          hazard |= (r == local_writes[j]);
+        }
+      }
+    }
+  }
+  __memcpy_async(reads, local_reads, batch * sizeof(int64_t), NRAM2GDRAM);
+  __memcpy_async(writes, local_writes, batch * sizeof(int64_t), NRAM2GDRAM);
+  __memcpy_async(effective,
+                 hazard ? local_writes : local_reads,
+                 batch * sizeof(int64_t),
+                 NRAM2GDRAM);
+  if (batch == kGdnPackedRows) {
+    __sync_io();
+
+    __memcpy(effective + kGdnTaggedOffset,
+             local_reads,
+             kGdnPackedRows * sizeof(int64_t),
+             NRAM2GDRAM);
+    if (hazard) {
+      constexpr int32_t kLast = kGdnPackedRows - 1;
+      __store_gdram(effective + kGdnTaggedOffset + kLast,
+                    local_reads[kLast] + kGdnConflictTag);
+    }
+  }
+  __store_gdram(conflict, hazard);
+  __sync_io();
+}
+
+// Each task owns disjoint byte ranges in every slot. Read all sources for a
+// range before writing any destination, including for swaps and longer cycles.
+__mlu_global__ void gdn_stage_conflicts_kernel(
+    char* conv, int64_t conv_bytes, char* state, int64_t state_bytes,
+    const int64_t* reads, const int64_t* writes, const int32_t* conflict,
+    int32_t batch) {
+  // A null flag requests an unconditional snapshot for the SiLU fallback.
+  if (batch <= 0 || batch > kDecCachedReqs ||
+      (conflict && !__load_gdram(conflict))) {
+    return;
+  }
+
+  constexpr int32_t kTileBytes = 256 * 1024;
+  __nram__ char tile[kTileBytes];
+  __nram__ int64_t src[kDecCachedReqs];
+  __nram__ int64_t dst[kDecCachedReqs];
+  __memcpy_async(src, reads, static_cast<size_t>(batch) * sizeof(int64_t),
+                 GDRAM2NRAM);
+  __memcpy_async(dst, writes, static_cast<size_t>(batch) * sizeof(int64_t),
+                 GDRAM2NRAM);
+  __sync_io();
+  const int32_t width = (kTileBytes / batch / 128) * 128;
+  for (int32_t cache = 0; cache < 2; ++cache) {
+    char* base = cache == 0 ? conv : state;
+    const int64_t stride = cache == 0 ? conv_bytes : state_bytes;
+    for (int64_t off = static_cast<int64_t>(taskId) * width; off < stride;
+         off += static_cast<int64_t>(taskDim) * width) {
+      const int32_t bytes =
+          stride - off < width ? static_cast<int32_t>(stride - off) : width;
+      for (int32_t row = 0; row < batch; ++row) {
+        if (dst[row] > 0 && dst[row] != src[row]) {
+          __memcpy_async(tile + static_cast<int64_t>(row) * width,
+                         base + src[row] * stride + off,
+                         bytes,
+                         GDRAM2NRAM);
+        }
+      }
+      __sync_io();
+      for (int32_t row = 0; row < batch; ++row) {
+        if (dst[row] > 0 && dst[row] != src[row]) {
+          __memcpy_async(base + dst[row] * stride + off,
+                         tile + static_cast<int64_t>(row) * width,
+                         bytes,
+                         NRAM2GDRAM);
+        }
+      }
+      __sync_io();
+    }
+  }
+}
+
 constexpr int kDecStoreBanks = 6;
 
 // Split a single 64 KiB FP32 state head across IO0 (LT 0..7 = 32 KiB) and IO1 (LT 8..15 = 32 KiB).
@@ -59,28 +188,43 @@ __mlu_func__ __attribute__((always_inline)) void load_state_map16_hi_io1_f32(
 // ============================================================================
 // KERNEL 1: GroupHeads == G (1, 2, 3, or 4) Exclusive (req, hk) Full-Fused Decode
 // ============================================================================
-template <int GATE_TYPE, int GroupHeads>
+template <int GATE_TYPE, int GroupHeads, bool Direct = false>
 __mlu_global__ void gdn_decode_592_gh_kernel(
-    bfloat16_t *__restrict__ output,
-    bfloat16_t *__restrict__ conv_cache,
-    float *__restrict__ state_cache,
-    const bfloat16_t *__restrict__ qkv,
-    const bfloat16_t *__restrict__ z,
-    const bfloat16_t *__restrict__ b_in,
-    const bfloat16_t *__restrict__ a_in,
-    const int64_t *__restrict__ conv_indices,
-    const int64_t *__restrict__ slots,
-    const int32_t *__restrict__ accepted,
-    const int8_t *__restrict__ initial,
-    const bfloat16_t *__restrict__ conv_w,
-    const bfloat16_t *__restrict__ conv_w_T,
-    const void *__restrict__ A_log,
-    const void *__restrict__ dt_bias,
-    const void *__restrict__ norm_w,
-    int B, int Hk, int Hv, int weight_dtype_flags,
-    int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
-    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0) {
+    bfloat16_t* __restrict__ output,
+    bfloat16_t* __restrict__ conv_cache,
+    float* __restrict__ state_cache,
+    const bfloat16_t* __restrict__ qkv,
+    const bfloat16_t* __restrict__ z,
+    const bfloat16_t* __restrict__ b_in,
+    const bfloat16_t* __restrict__ a_in,
+    const int64_t* __restrict__ conv_indices,
+    const int64_t* __restrict__ slots,
+    const int32_t* __restrict__ accepted,
+    const int8_t* __restrict__ initial,
+    const bfloat16_t* __restrict__ conv_w,
+    const bfloat16_t* __restrict__ conv_w_T,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    int B,
+    int Hk,
+    int Hv,
+    int weight_dtype_flags,
+    int64_t qkv_stride,
+    int64_t z_stride,
+    int64_t b_stride,
+    int64_t a_stride,
+    int64_t conv_stride0,
+    int64_t state_stride0,
+    int64_t slots_stride0,
+    const int64_t* decode_reads) {
   static_assert(GroupHeads >= 1 && GroupHeads <= 4, "GroupHeads must be 1..4");
+  if constexpr (Direct) {
+    B = kGdnPackedRows;
+    Hk = GroupHeads == 2 ? 8 : 2;
+    Hv = Hk * GroupHeads;
+    slots_stride0 = 1;
+  }
   constexpr int kInSlotBytes = 2 * kLtChunkF32;  // 64 KiB
   constexpr int kBankSlots = (GroupHeads == 4) ? 2 : GroupHeads;
   constexpr int kTotalInSlots = (GroupHeads == 4) ? 6 : (2 * GroupHeads);
@@ -131,7 +275,10 @@ __mlu_global__ void gdn_decode_592_gh_kernel(
   __nram__ int32_t acc_cache[kDecCachedReqs];
   __nram__ int8_t init_cache[kDecCachedReqs];
 
-  if (__is_mpu()) return;
+  __nram__ int64_t src_slot[Direct ? kGdnPackedRows : 1];
+  if (__is_mpu()) {
+    return;
+  }
 
   bfloat16_t *const cw_qk_bf = cw_qkv_bf;
   bfloat16_t *const cw_v_bf = cw_qkv_bf + 2 * 4 * kDim;
@@ -160,7 +307,20 @@ __mlu_global__ void gdn_decode_592_gh_kernel(
   }
   if (my_waves <= 0) return;
 
-  auto decode_job = [&](int w_idx, int &hk_out, int &req_out) {
+  if constexpr (Direct) {
+    my_waves = GroupHeads == 2 ? 24 : 6;
+  }
+  auto decode_job = [&](int w_idx, int& hk_out, int& req_out) {
+    if constexpr (Direct && GroupHeads == 2) {
+      hk_out = taskId & 7;
+      req_out = ((taskId >> 3) * 24) + w_idx;
+      return;
+    }
+    if constexpr (Direct && GroupHeads == 3) {
+      hk_out = taskId & 1;
+      req_out = (taskId >> 1) * 6 + w_idx;
+      return;
+    }
     const int j = job_start + w_idx;
     if (use_cluster_sched) {
       const int hk_blk = j / B;
@@ -218,6 +378,10 @@ __mlu_global__ void gdn_decode_592_gh_kernel(
   // DUAL-PORT CYCLE-0 PROLOGUE (RTT #1):
   issue_weights_io0_async(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
                           norm_w, A_log, dt_bias, Hv, norm_is_f32, a_is_f32, dt_is_f32);
+  if constexpr (Direct) {
+    __memcpy_io0_async(
+        src_slot, decode_reads, kGdnPackedRows * sizeof(int64_t), GDRAM2NRAM);
+  }
   __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(int64_t), GDRAM2NRAM);
   __memcpy_io0_async(acc_cache, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
   __memcpy_io0_async(init_cache, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
@@ -305,6 +469,48 @@ __mlu_global__ void gdn_decode_592_gh_kernel(
   }
   __sync_io();
 
+  bool staged = false;
+  if constexpr (Direct && GroupHeads == 3) {
+    staged = (src_slot[kGdnPackedRows - 1] >= kGdnConflictTag);
+    if (staged) {
+      // Each IPU reads all sources in its slice before writing any destination.
+      constexpr int32_t kWidth = 640;
+      constexpr int32_t kSlotMask = kGdnConflictTag - 1;
+      static_assert(kWidth * kGdnPackedRows <= sizeof(state_fp32[2]));
+      char* tile = reinterpret_cast<char*>(state_fp32[2]);
+      for (int32_t cache = 0; cache < 2; ++cache) {
+        char* base = cache ? reinterpret_cast<char*>(state_cache)
+                           : reinterpret_cast<char*>(conv_cache);
+        const int64_t stride = cache ? state_stride0 * 4 : conv_stride0 * 2;
+        for (int64_t off = taskId * kWidth; off < stride; off += 32 * kWidth) {
+          const int32_t bytes = stride - off < kWidth
+                                    ? static_cast<int32_t>(stride - off)
+                                    : kWidth;
+          for (int32_t r = 0; r < kGdnPackedRows; ++r) {
+            if (wslot_cache[r] > 0 &&
+                (src_slot[r] & kSlotMask) != wslot_cache[r]) {
+              __memcpy_async(tile + kWidth * r,
+                             base + (src_slot[r] & kSlotMask) * stride + off,
+                             bytes,
+                             GDRAM2NRAM);
+            }
+          }
+          __sync_io();
+          for (int32_t r = 0; r < kGdnPackedRows; ++r) {
+            if (wslot_cache[r] > 0 &&
+                (src_slot[r] & kSlotMask) != wslot_cache[r]) {
+              __memcpy_async(base + wslot_cache[r] * stride + off,
+                             tile + kWidth * r,
+                             bytes,
+                             NRAM2GDRAM);
+            }
+          }
+          __sync_io();
+        }
+      }
+      __sync_all_ipu();
+    }
+  }
   char *const wram_base_c = reinterpret_cast<char *>(wram_pool);
   char *const wram_hi_c = wram_base_c + 4 * kInSlotBytes;
   float *const wram_k_outer = reinterpret_cast<float *>(
@@ -325,7 +531,12 @@ __mlu_global__ void gdn_decode_592_gh_kernel(
     cidx = cidx_cache[req];
     wslot = wslot_cache[req];
     acc = acc_cache[req] - 1;
-    lslot = (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
+    lslot = staged         ? wslot
+            : Direct       ? __load_nram(src_slot + req)
+            : decode_reads ? __load_gdram(decode_reads + req)
+            : (acc <= 0 || wslot <= 0)
+                ? wslot
+                : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
     init_f = (cidx > 0 && wslot > 0 && lslot > 0) && (init_cache[req] != 0);
   };
 
@@ -354,7 +565,7 @@ __mlu_global__ void gdn_decode_592_gh_kernel(
       } else {
         load_state_map16_f32<kBankSlots, kDim>(w_dst, src_s);
       }
-      const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
+      const bfloat16_t *c_base = conv_cache + (decode_reads ? lslot : cidx) * conv_stride0 + (int64_t)acc * C;
       if constexpr (GroupHeads == 1) {
         __memcpy_io0_async(win_qk_ptr(bank), c_base + q_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
                            kDim * sizeof(bfloat16_t), 2, 4 * kDim * sizeof(bfloat16_t), 2,
@@ -872,7 +1083,9 @@ __mlu_global__ void gdn_decode_592_gh_kernel(
       __memcpy_io1_async(output + ((int64_t)prev_out.req * Hv + prev_out.hv0) * kDim,
                          out_dst, kVWidth * sizeof(bfloat16_t), NRAM2GDRAM);
     }
-    if (need_conv_locks && (w + kConvBanks < my_waves)) {
+    // The deferred final output reuses bank my_waves % kConvBanks.
+    // Reserve that bank until its last IO1 read has completed.
+    if (need_conv_locks && (w + kConvBanks <= my_waves)) {
       mark_io1_lock(kDecStoreBanks + cb, conv_pending[cb]);
     }
     prev_out = {true, req, hv0, vb};
@@ -928,27 +1141,42 @@ __mlu_global__ void gdn_decode_592_gh_kernel(
 // Upgraded: conv_w_T + 6-op BF16 Conv1D + Dual-Port Prologue/Wave-0/Drain
 //           + NRAM-staged deferred Q+K write (zero HBM re-read, -12% to -18%!)
 // ============================================================================
-template <int GATE_TYPE>
+template <int GATE_TYPE, int32_t SnapshotBatch = 0, bool SingleTp2 = false>
 __mlu_global__ void gdn_decode_592_h1_kernel(
-    bfloat16_t *__restrict__ output,
-    bfloat16_t *__restrict__ conv_cache,
-    float *__restrict__ state_cache,
-    const bfloat16_t *__restrict__ qkv,
-    const bfloat16_t *__restrict__ z,
-    const bfloat16_t *__restrict__ b_in,
-    const bfloat16_t *__restrict__ a_in,
-    const int64_t *__restrict__ conv_indices,
-    const int64_t *__restrict__ slots,
-    const int32_t *__restrict__ accepted,
-    const int8_t *__restrict__ initial,
-    const bfloat16_t *__restrict__ conv_w,
-    const bfloat16_t *__restrict__ conv_w_T,
-    const void *__restrict__ A_log,
-    const void *__restrict__ dt_bias,
-    const void *__restrict__ norm_w,
-    int B, int Hk, int Hv, int weight_dtype_flags,
-    int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
-    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0) {
+    bfloat16_t* __restrict__ output,
+    bfloat16_t* __restrict__ conv_cache,
+    float* __restrict__ state_cache,
+    const bfloat16_t* __restrict__ qkv,
+    const bfloat16_t* __restrict__ z,
+    const bfloat16_t* __restrict__ b_in,
+    const bfloat16_t* __restrict__ a_in,
+    const int64_t* __restrict__ conv_indices,
+    const int64_t* __restrict__ slots,
+    const int32_t* __restrict__ accepted,
+    const int8_t* __restrict__ initial,
+    const bfloat16_t* __restrict__ conv_w,
+    const bfloat16_t* __restrict__ conv_w_T,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    int B,
+    int Hk,
+    int Hv,
+    int weight_dtype_flags,
+    int64_t qkv_stride,
+    int64_t z_stride,
+    int64_t b_stride,
+    int64_t a_stride,
+    int64_t conv_stride0,
+    int64_t state_stride0,
+    int64_t slots_stride0,
+    const int64_t* decode_reads) {
+  constexpr bool Snapshot = SnapshotBatch != 0;
+  if constexpr (Snapshot) {
+    B = SnapshotBatch;
+    Hk = SingleTp2 ? 8 : 2;
+    Hv = SingleTp2 ? 16 : 6;
+  }
   constexpr int kInSlotBytes = 2 * kLtChunkF32;  // 64 KiB
   __wram__ float wram_pool[kWramBytes / sizeof(float)];
   __nram__ float state_fp32[kDecStoreBanks][kStateElems + 64];
@@ -985,7 +1213,14 @@ __mlu_global__ void gdn_decode_592_h1_kernel(
   __nram__ int32_t acc_cache[kDecCachedReqs];
   __nram__ int8_t init_cache[kDecCachedReqs];
 
-  if (__is_mpu()) return;
+  __nram__ int64_t read_cache[8];
+  if (__is_mpu()) {
+    return;
+  }
+  if constexpr (Snapshot) {
+    __memcpy_io0_async(
+        read_cache, decode_reads, SnapshotBatch * sizeof(int64_t), GDRAM2NRAM);
+  }
 
   const int total_jobs = Hv * B;
   const int job_start = (total_jobs * taskId) / taskDim;
@@ -1071,13 +1306,27 @@ __mlu_global__ void gdn_decode_592_h1_kernel(
     float *const wram_k_outer = reinterpret_cast<float *>(wram_base_c + 2 * kInSlotBytes);
     float *const wram_dummy = wram_k_outer + 256;
 
-    auto get_meta = [&](int req, int64_t &cidx, int64_t &lslot, int64_t &wslot,
-                        int32_t &acc, bool &init_f) {
+    auto get_meta = [&](int req,
+                        int64_t& cidx,
+                        int64_t& lslot,
+                        int64_t& wslot,
+                        int32_t& acc,
+                        bool& init_f) {
       cidx = cidx_cache[req];
       wslot = wslot_cache[req];
       acc = acc_cache[req] - 1;
-      lslot = (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
-      init_f = (cidx > 0 && wslot > 0 && lslot > 0) && (init_cache[req] != 0);
+      if constexpr (Snapshot) {
+        // A normalized invalid read copies slot zero in the staged path.
+        // Keep slot zero readable while suppressing padded destination zero.
+        lslot = read_cache[req];
+      } else {
+        lslot = decode_reads ? __load_gdram(decode_reads + req)
+                : (acc <= 0 || wslot <= 0)
+                    ? wslot
+                    : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
+      }
+      init_f = (cidx > 0 && wslot > 0 && (Snapshot ? lslot >= 0 : lslot > 0)) &&
+               (init_cache[req] != 0);
     };
 
     auto unpack_cw_128_bf = [&](bfloat16_t *dst_bf, const bfloat16_t *src_bf) {
@@ -1114,7 +1363,7 @@ __mlu_global__ void gdn_decode_592_h1_kernel(
         } else {
           load_state_map16_f32<1, kDim>(w_dst, src_s);
         }
-        const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
+        const bfloat16_t *c_base = conv_cache + (decode_reads ? lslot : cidx) * conv_stride0 + (int64_t)acc * C;
         __memcpy_io0_async(win_qk_raw[bank], c_base + q_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
                            kDim * sizeof(bfloat16_t), 2, 4 * kDim * sizeof(bfloat16_t), 1,
                            C_bytes, 2, qk_gap_bytes, 1);
@@ -1187,7 +1436,8 @@ __mlu_global__ void gdn_decode_592_h1_kernel(
       int32_t acc;
       bool init_f;
       get_meta(req, cidx, lslot, wslot, acc, init_f);
-      const bool valid_slot = (cidx > 0 && wslot > 0 && lslot > 0);
+      const bool valid_slot =
+          (cidx > 0 && wslot > 0 && (Snapshot ? lslot >= 0 : lslot > 0));
 
       const bool has_next = (w + 1 < my_waves);
       const int next_io = io_bank ^ 1;
@@ -1331,8 +1581,17 @@ __mlu_global__ void gdn_decode_592_h1_kernel(
         qk_cached_req = req;
       }
 
-      bfloat16_t *const conv_dst = conv_cache + cidx * conv_stride0;
-      float *const dst_state_g = state_cache + wslot * state_stride0 + (int64_t)hv * kStateElems;
+      // All source reads, including the optional second job at B8,
+      // must finish across the union before the first write.
+      if constexpr (Snapshot) {
+        if (w == 0) {
+          __sync_io();
+          __sync_all_ipu();
+        }
+      }
+      bfloat16_t* const conv_dst = conv_cache + cidx * conv_stride0;
+      float* const dst_state_g =
+          state_cache + wslot * state_stride0 + (int64_t)hv * kStateElems;
 
       if (init_f) {
         conv_mul_scalar_f32(proj, qk_f32, wram_cur, decay, 2, kDim, kDim);
@@ -1453,7 +1712,15 @@ __mlu_global__ void gdn_decode_592_h1_kernel(
     __sync_io_move_compute();
   }
 
-  __sync_all_ipu();
+  if constexpr (Snapshot) {
+    // B1/2/4 have fewer jobs than IPUs. Idle IPUs join the same
+    // barrier that active IPUs reach before the first write.
+    if (my_waves == 0) {
+      __sync_all_ipu();
+    }
+  } else {
+    __sync_all_ipu();
+  }
   if (cache_qk_nram) {
     for (int i = 0; i < n_saved_qk; ++i) {
       __memcpy_io1_async(saved_qk_dst[i], conv_wr[saved_qk_bank[i]],
@@ -1483,9 +1750,12 @@ __mlu_global__ void gdn_decode_592_h1_kernel(
       if (cidx <= 0) continue;
       const int32_t acc = acc_cache[req] - 1;
       const bool init_f = (init_cache[req] != 0);
-      bfloat16_t *conv_base = conv_cache + cidx * conv_stride0 + ch_off;
-      if (init_f) {
-        __memcpy_io0_async(qk_buf, conv_base + (int64_t)(acc + 1) * C, row_bytes, GDRAM2NRAM,
+      const int64_t rslot =
+          decode_reads ? __load_gdram(decode_reads + req) : cidx;
+      bfloat16_t* conv_base = conv_cache + cidx * conv_stride0 + ch_off;
+      if (init_f && rslot > 0) {
+        const bfloat16_t* conv_src = conv_cache + rslot * conv_stride0 + ch_off;
+        __memcpy_io0_async(qk_buf, conv_src + (int64_t)(acc + 1) * C, row_bytes, GDRAM2NRAM,
                            row_bytes, C_bytes, 1);
       } else {
         __bang_write_value(qk_buf, 2 * w, (bfloat16_t)0.0f);
@@ -1505,16 +1775,63 @@ __mlu_global__ void gdn_decode_592_h1_kernel(
 
 }  // namespace
 
-extern "C" bool try_launch_gdn_decode_592_v2(
-    void *output, void *conv_cache, void *state_cache,
-    const void *qkv, const void *z, const void *b_in, const void *a_in,
-    const void *conv_indices, const void *slots,
-    const void *accepted, const void *initial,
-    const void *conv_w, const void *conv_w_T, const void *A_log, const void *dt_bias, const void *norm_w,
-    int B, int Hk, int Hv, int output_gate_type, int weight_dtype_flags,
-    int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
-    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
+extern "C" void launch_gdn_decode_plan(
+    const int32_t* src, const int32_t* dst, int64_t* reads, int64_t* writes,
+    int64_t* effective, int32_t* conflict, int32_t batch, int32_t capacity,
     cnrtQueue_t queue) {
+  if (batch <= 0 || batch > kGdnPlanRows || capacity <= 0 ||
+      (batch == kGdnPackedRows && capacity > kGdnConflictTag)) {
+    return;
+  }
+  cnrtDim3_t grid = {1, 1, 1};
+  gdn_decode_plan_kernel<<<grid, cnrtFuncTypeBlock, queue>>>(
+      src, dst, reads, writes, effective, conflict, batch, capacity);
+}
+
+extern "C" void launch_gdn_stage_conflicts(
+    void* conv, int64_t conv_bytes, void* state, int64_t state_bytes,
+    const int64_t* reads, const int64_t* writes, const int32_t* conflict,
+    int32_t batch, cnrtQueue_t queue) {
+  if (batch <= 0 || batch > kDecCachedReqs) {
+    return;
+  }
+  cnrtDim3_t dim = {32, 1, 1};
+  gdn_stage_conflicts_kernel<<<dim, cnrtFuncTypeBlock, queue>>>(
+      static_cast<char*>(conv), conv_bytes, static_cast<char*>(state),
+      state_bytes, reads, writes, conflict, batch);
+}
+
+extern "C" bool try_launch_gdn_decode_v2(void* output,
+                                             void* conv_cache,
+                                             void* state_cache,
+                                             const void* qkv,
+                                             const void* z,
+                                             const void* b_in,
+                                             const void* a_in,
+                                             const void* conv_indices,
+                                             const void* slots,
+                                             const void* accepted,
+                                             const void* initial,
+                                             const void* conv_w,
+                                             const void* conv_w_T,
+                                             const void* A_log,
+                                             const void* dt_bias,
+                                             const void* norm_w,
+                                             int B,
+                                             int Hk,
+                                             int Hv,
+                                             int output_gate_type,
+                                             int weight_dtype_flags,
+                                             int64_t qkv_stride,
+                                             int64_t z_stride,
+                                             int64_t b_stride,
+                                             int64_t a_stride,
+                                             int64_t conv_stride0,
+                                             int64_t state_stride0,
+                                             int64_t slots_stride0,
+                                             cnrtQueue_t queue,
+                                             const int64_t* decode_reads,
+                                             bool packed_plan) {
   if (B <= 0 || B > kDecCachedReqs || Hv > 64) return false;
   const int group_size = Hv / Hk;
   const int bh_k = B * Hk;
@@ -1541,75 +1858,208 @@ extern "C" bool try_launch_gdn_decode_592_v2(
 
   cnrtDim3_t dim = {(unsigned int)tdim, 1, 1};
   if (use_gh) {
-    auto launch_gh = [&](auto gate_tag, auto gh_tag) {
+    auto launch_gh = [&](auto gate_tag, auto gh_tag, auto direct) {
       constexpr int kGate = decltype(gate_tag)::value;
       constexpr int kGh = decltype(gh_tag)::value;
-      gdn_decode_592_gh_kernel<kGate, kGh><<<dim, ft, queue>>>(
-          (bfloat16_t *)output, (bfloat16_t *)conv_cache, (float *)state_cache,
-          (const bfloat16_t *)qkv, (const bfloat16_t *)z,
-          (const bfloat16_t *)b_in, (const bfloat16_t *)a_in,
-          (const int64_t *)conv_indices, (const int64_t *)slots,
-          (const int32_t *)accepted, (const int8_t *)initial,
-          (const bfloat16_t *)conv_w, (const bfloat16_t *)conv_w_T, A_log, dt_bias, norm_w,
-          B, Hk, Hv, weight_dtype_flags,
-          qkv_stride, z_stride, b_stride, a_stride,
-          conv_stride0, state_stride0, slots_stride0);
+      gdn_decode_592_gh_kernel<kGate, kGh, decltype(direct)::value>
+          <<<dim, ft, queue>>>((bfloat16_t*)output,
+                               (bfloat16_t*)conv_cache,
+                               (float*)state_cache,
+                               (const bfloat16_t*)qkv,
+                               (const bfloat16_t*)z,
+                               (const bfloat16_t*)b_in,
+                               (const bfloat16_t*)a_in,
+                               (const int64_t*)conv_indices,
+                               (const int64_t*)slots,
+                               (const int32_t*)accepted,
+                               (const int8_t*)initial,
+                               (const bfloat16_t*)conv_w,
+                               (const bfloat16_t*)conv_w_T,
+                               A_log,
+                               dt_bias,
+                               norm_w,
+                               B,
+                               Hk,
+                               Hv,
+                               weight_dtype_flags,
+                               qkv_stride,
+                               z_stride,
+                               b_stride,
+                               a_stride,
+                               conv_stride0,
+                               state_stride0,
+                               slots_stride0,
+                               decode_reads);
     };
-    if (output_gate_type == GDN_GATE_SILU) {
-      if (group_size == 4) launch_gh(std::integral_constant<int, GDN_GATE_SILU>{}, std::integral_constant<int, 4>{});
-      else if (group_size == 3) launch_gh(std::integral_constant<int, GDN_GATE_SILU>{}, std::integral_constant<int, 3>{});
-      else if (group_size == 2) launch_gh(std::integral_constant<int, GDN_GATE_SILU>{}, std::integral_constant<int, 2>{});
-      else launch_gh(std::integral_constant<int, GDN_GATE_SILU>{}, std::integral_constant<int, 1>{});
+    auto dispatch_gh = [&](auto gate_tag) {
+      switch (group_size) {
+        case 4:
+          return launch_gh(gate_tag,
+                           std::integral_constant<int32_t, 4>{},
+                           std::false_type{});
+        case 3:
+          return launch_gh(gate_tag,
+                           std::integral_constant<int32_t, 3>{},
+                           std::false_type{});
+        case 2:
+          return launch_gh(gate_tag,
+                           std::integral_constant<int32_t, 2>{},
+                           std::false_type{});
+        default:
+          return launch_gh(gate_tag,
+                           std::integral_constant<int32_t, 1>{},
+                           std::false_type{});
+      }
+    };
+    using Sigmoid = std::integral_constant<int32_t, GDN_GATE_SIGMOID>;
+    if (B == kGdnPackedRows && decode_reads && slots_stride0 == 1 &&
+        output_gate_type == GDN_GATE_SIGMOID &&
+        ((Hk == 8 && Hv == 16) || (packed_plan && Hk == 2 && Hv == 6))) {
+      if (Hk == 8) {
+        launch_gh(
+            Sigmoid{}, std::integral_constant<int32_t, 2>{}, std::true_type{});
+      } else {
+        launch_gh(
+            Sigmoid{}, std::integral_constant<int32_t, 3>{}, std::true_type{});
+      }
+    } else if (output_gate_type == GDN_GATE_SILU) {
+      dispatch_gh(std::integral_constant<int32_t, GDN_GATE_SILU>{});
     } else {
-      if (group_size == 4) launch_gh(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::integral_constant<int, 4>{});
-      else if (group_size == 3) launch_gh(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::integral_constant<int, 3>{});
-      else if (group_size == 2) launch_gh(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::integral_constant<int, 2>{});
-      else launch_gh(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::integral_constant<int, 1>{});
+      dispatch_gh(Sigmoid{});
     }
     return true;
   }
 
+  auto launch_h1 = [&](auto gate_tag, auto batch_tag, auto single_tp2) {
+    constexpr int32_t kGate = decltype(gate_tag)::value;
+    constexpr int32_t kBatch = decltype(batch_tag)::value;
+    gdn_decode_592_h1_kernel<kGate, kBatch, decltype(single_tp2)::value>
+        <<<dim, ft, queue>>>(static_cast<bfloat16_t*>(output),
+                             static_cast<bfloat16_t*>(conv_cache),
+                             static_cast<float*>(state_cache),
+                             static_cast<const bfloat16_t*>(qkv),
+                             static_cast<const bfloat16_t*>(z),
+                             static_cast<const bfloat16_t*>(b_in),
+                             static_cast<const bfloat16_t*>(a_in),
+                             static_cast<const int64_t*>(conv_indices),
+                             static_cast<const int64_t*>(slots),
+                             static_cast<const int32_t*>(accepted),
+                             static_cast<const int8_t*>(initial),
+                             static_cast<const bfloat16_t*>(conv_w),
+                             static_cast<const bfloat16_t*>(conv_w_T),
+                             A_log,
+                             dt_bias,
+                             norm_w,
+                             B,
+                             Hk,
+                             Hv,
+                             weight_dtype_flags,
+                             qkv_stride,
+                             z_stride,
+                             b_stride,
+                             a_stride,
+                             conv_stride0,
+                             state_stride0,
+                             slots_stride0,
+                             decode_reads);
+  };
+  auto dispatch = [&](auto gate_tag) {
+    if (decode_reads && B == 1 && Hk == 8 && Hv == 16 &&
+        conv_stride0 == 3 * 4096 && slots_stride0 == 1) {
+      return launch_h1(
+          gate_tag, std::integral_constant<int32_t, 1>{}, std::true_type{});
+    }
+    if (decode_reads && Hk == 2 && Hv == 6 && conv_stride0 == 3 * 1280 &&
+        slots_stride0 == 1) {
+      switch (B) {
+        case 1:
+          return launch_h1(gate_tag,
+                           std::integral_constant<int32_t, 1>{},
+                           std::false_type{});
+        case 2:
+          return launch_h1(gate_tag,
+                           std::integral_constant<int32_t, 2>{},
+                           std::false_type{});
+        case 4:
+          return launch_h1(gate_tag,
+                           std::integral_constant<int32_t, 4>{},
+                           std::false_type{});
+        case 8:
+          if constexpr (decltype(gate_tag)::value == GDN_GATE_SIGMOID) {
+            return launch_h1(gate_tag,
+                             std::integral_constant<int32_t, 8>{},
+                             std::false_type{});
+          }
+          break;
+      }
+    }
+    launch_h1(
+        gate_tag, std::integral_constant<int32_t, 0>{}, std::false_type{});
+  };
   if (output_gate_type == GDN_GATE_SILU) {
-    gdn_decode_592_h1_kernel<GDN_GATE_SILU><<<dim, ft, queue>>>(
-        (bfloat16_t *)output, (bfloat16_t *)conv_cache, (float *)state_cache,
-        (const bfloat16_t *)qkv, (const bfloat16_t *)z,
-        (const bfloat16_t *)b_in, (const bfloat16_t *)a_in,
-        (const int64_t *)conv_indices, (const int64_t *)slots,
-        (const int32_t *)accepted, (const int8_t *)initial,
-        (const bfloat16_t *)conv_w, (const bfloat16_t *)conv_w_T, A_log, dt_bias, norm_w,
-        B, Hk, Hv, weight_dtype_flags,
-        qkv_stride, z_stride, b_stride, a_stride,
-        conv_stride0, state_stride0, slots_stride0);
+    dispatch(std::integral_constant<int32_t, GDN_GATE_SILU>{});
   } else {
-    gdn_decode_592_h1_kernel<GDN_GATE_SIGMOID><<<dim, ft, queue>>>(
-        (bfloat16_t *)output, (bfloat16_t *)conv_cache, (float *)state_cache,
-        (const bfloat16_t *)qkv, (const bfloat16_t *)z,
-        (const bfloat16_t *)b_in, (const bfloat16_t *)a_in,
-        (const int64_t *)conv_indices, (const int64_t *)slots,
-        (const int32_t *)accepted, (const int8_t *)initial,
-        (const bfloat16_t *)conv_w, (const bfloat16_t *)conv_w_T, A_log, dt_bias, norm_w,
-        B, Hk, Hv, weight_dtype_flags,
-        qkv_stride, z_stride, b_stride, a_stride,
-        conv_stride0, state_stride0, slots_stride0);
+    dispatch(std::integral_constant<int32_t, GDN_GATE_SIGMOID>{});
   }
   return true;
 }
 
-extern "C" bool try_launch_gdn_decode_592(
-    void *output, void *conv_cache, void *state_cache,
-    const void *qkv, const void *z, const void *b_in, const void *a_in,
-    const void *conv_indices, const void *slots,
-    const void *accepted, const void *initial,
-    const void *conv_w, const void *A_log, const void *dt_bias, const void *norm_w,
-    int B, int Hk, int Hv, int output_gate_type, int weight_dtype_flags,
-    int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
-    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
-    cnrtQueue_t queue) {
-  return try_launch_gdn_decode_592_v2(
-      output, conv_cache, state_cache, qkv, z, b_in, a_in,
-      conv_indices, slots, accepted, initial,
-      conv_w, nullptr, A_log, dt_bias, norm_w,
-      B, Hk, Hv, output_gate_type, weight_dtype_flags,
-      qkv_stride, z_stride, b_stride, a_stride,
-      conv_stride0, state_stride0, slots_stride0, queue);
+extern "C" bool try_launch_gdn_decode_592(void* output,
+                                          void* conv_cache,
+                                          void* state_cache,
+                                          const void* qkv,
+                                          const void* z,
+                                          const void* b_in,
+                                          const void* a_in,
+                                          const void* conv_indices,
+                                          const void* slots,
+                                          const void* accepted,
+                                          const void* initial,
+                                          const void* conv_w,
+                                          const void* A_log,
+                                          const void* dt_bias,
+                                          const void* norm_w,
+                                          int B,
+                                          int Hk,
+                                          int Hv,
+                                          int output_gate_type,
+                                          int weight_dtype_flags,
+                                          int64_t qkv_stride,
+                                          int64_t z_stride,
+                                          int64_t b_stride,
+                                          int64_t a_stride,
+                                          int64_t conv_stride0,
+                                          int64_t state_stride0,
+                                          int64_t slots_stride0,
+                                          cnrtQueue_t queue) {
+  return try_launch_gdn_decode_v2(output,
+                                      conv_cache,
+                                      state_cache,
+                                      qkv,
+                                      z,
+                                      b_in,
+                                      a_in,
+                                      conv_indices,
+                                      slots,
+                                      accepted,
+                                      initial,
+                                      conv_w,
+                                      nullptr,
+                                      A_log,
+                                      dt_bias,
+                                      norm_w,
+                                      B,
+                                      Hk,
+                                      Hv,
+                                      output_gate_type,
+                                      weight_dtype_flags,
+                                      qkv_stride,
+                                      z_stride,
+                                      b_stride,
+                                      a_stride,
+                                      conv_stride0,
+                                      state_stride0,
+                                      slots_stride0,
+                                      queue,
+                                      nullptr);
 }

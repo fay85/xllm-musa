@@ -26,8 +26,7 @@ limitations under the License.
 namespace xllm::kernel::mlu::bangc {
 namespace {
 
-// On mtp_592 the shared buffers and the largest kernel-local tile must
-// fit together in 480 KiB of NRAM. Budget 192 KiB for each set of tiles.
+// Limit the shared sampling tiles to 192 KiB on mtp_592.
 #if defined(__BANG_ARCH__) && __BANG_ARCH__ == 592
 constexpr int32_t kChunkV = 8192;
 constexpr int32_t kChunkGreedy = 24576;
@@ -47,12 +46,26 @@ constexpr uint32_t kPurposeAccept = 0u;
 constexpr uint32_t kPurposeSample = 1u;
 constexpr uint32_t kPurposeBonus = 2u;
 
-__nram__ float nram_target[kChunkV];
-__nram__ float nram_target2[kChunkV];
-__nram__ float nram_draft[kChunkV];
-__nram__ float nram_draft2[kChunkV];
-__nram__ uint32_t nram_rng0[kChunkV];
-__nram__ uint32_t nram_idx[kChunkV];
+// CNAS adds file-scope NRAM to each kernel's local allocation. These tile
+// layouts belong to mutually exclusive kernels and can share the same storage.
+union SamplingTiles {
+  struct {
+    float target[kChunkV];
+    float target2[kChunkV];
+    float draft[kChunkV];
+    float draft2[kChunkV];
+    uint32_t rng[kChunkV];
+    uint32_t index[kChunkV];
+  } logits;
+  float greedy[2][kChunkGreedy];
+  struct {
+    float target[kChunkRandomIds];
+    uint32_t rng[kChunkRandomIds];
+    uint32_t index[kChunkRandomIds];
+  } random_ids;
+};
+
+__nram__ SamplingTiles tiles;
 __nram__ int32_t nram_draft_ids[1024];
 __nram__ int32_t nram_out_ids[1024];
 
@@ -125,7 +138,7 @@ __mlu_func__ void init_idx_buf(uint32_t* idx_buf,
 }
 
 __mlu_func__ void init_idx_table(int32_t max_len) {
-  init_idx_buf(nram_idx, max_len, kChunkV);
+  init_idx_buf(tiles.logits.index, max_len, kChunkV);
 }
 
 // Generate uniform FP32 in [2^-23, 1 - 2^-23] for vocab indices [chunk_start,
@@ -179,7 +192,7 @@ __mlu_func__ void generate_uniform_chunk(float* dst_f,
                                          uint32_t k0,
                                          uint32_t k1,
                                          uint32_t k2) {
-  generate_uniform_buf(dst_f, nram_idx, chunk_start, len, k0, k1, k2);
+  generate_uniform_buf(dst_f, tiles.logits.index, chunk_start, len, k0, k1, k2);
 }
 
 __mlu_func__ void mlisa_argmax_f32(const float* src,
@@ -216,15 +229,15 @@ __mlu_func__ int32_t row_greedy_argmax(const float* row_ptr, int32_t vocab) {
   bool has_best = false;
   int32_t num_chunks = (vocab + kChunkV - 1) / kChunkV;
   int32_t len0 = (vocab < kChunkV) ? vocab : kChunkV;
-  __memcpy_async(nram_target,
+  __memcpy_async(tiles.logits.target,
                  row_ptr,
                  static_cast<size_t>(len0) * sizeof(float),
                  GDRAM2NRAM);
   for (int32_t c = 0; c < num_chunks; ++c) {
     int32_t start = c * kChunkV;
     int32_t len = (vocab - start < kChunkV) ? (vocab - start) : kChunkV;
-    float* cur_buf = (c & 1) ? nram_draft : nram_target;
-    float* next_buf = (c & 1) ? nram_target : nram_draft;
+    float* cur_buf = (c & 1) ? tiles.logits.draft : tiles.logits.target;
+    float* next_buf = (c & 1) ? tiles.logits.target : tiles.logits.draft;
     __asm__ volatile("sync.pio.csimd;");
     if (c + 1 < num_chunks) {
       int32_t next_start = start + kChunkV;
@@ -259,12 +272,12 @@ __mlu_func__ int32_t row_gumbel_sample(const float* row_ptr,
   float best_val = -INFINITY;
   int32_t best_idx = 0;
   bool has_best = false;
-  float* u_buf = reinterpret_cast<float*>(nram_rng0);
+  float* u_buf = reinterpret_cast<float*>(tiles.logits.rng);
   int32_t c = 0;
   for (int32_t start = 0; start < vocab; start += kChunkV, ++c) {
     int32_t len = (vocab - start < kChunkV) ? (vocab - start) : kChunkV;
     uint32_t ulen = static_cast<uint32_t>(len);
-    float* cur_t = (c & 1) ? nram_target2 : nram_target;
+    float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
     // Issue async GDRAM load FIRST, then compute RNG + Gumbel in SIMD
     // concurrently.
     __memcpy_async(cur_t,
@@ -330,11 +343,11 @@ __mlu_func__ void compute_lse_pair(const float* target_row,
   q_d = -INFINITY;
   int32_t num_chunks = (vocab + kChunkV - 1) / kChunkV;
   int32_t len0 = (vocab < kChunkV) ? vocab : kChunkV;
-  __memcpy_async(nram_target,
+  __memcpy_async(tiles.logits.target,
                  target_row,
                  static_cast<size_t>(len0) * sizeof(float),
                  GDRAM2NRAM);
-  __memcpy_async(nram_draft,
+  __memcpy_async(tiles.logits.draft,
                  draft_row,
                  static_cast<size_t>(len0) * sizeof(float),
                  GDRAM2NRAM);
@@ -342,10 +355,10 @@ __mlu_func__ void compute_lse_pair(const float* target_row,
     int32_t start = c * kChunkV;
     int32_t len = (vocab - start < kChunkV) ? (vocab - start) : kChunkV;
     uint32_t ulen = static_cast<uint32_t>(len);
-    float* cur_t = (c & 1) ? nram_target2 : nram_target;
-    float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
-    float* next_t = (c & 1) ? nram_target : nram_target2;
-    float* next_d = (c & 1) ? nram_draft : nram_draft2;
+    float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
+    float* cur_d = (c & 1) ? tiles.logits.draft2 : tiles.logits.draft;
+    float* next_t = (c & 1) ? tiles.logits.target : tiles.logits.target2;
+    float* next_d = (c & 1) ? tiles.logits.draft : tiles.logits.draft2;
     if (draft_id >= start && draft_id < start + len) {
       __sync_io();
       t_d = cur_t[draft_id - start];
@@ -424,14 +437,14 @@ __mlu_func__ int32_t row_recovery_sample(const float* target_row,
   derive_keys(seed, row_offset, kPurposeSample, pos, k0, k1, k2);
   float best_score = 0.0f;
   int32_t best_idx = -1;
-  float* u_buf = reinterpret_cast<float*>(nram_rng0);
+  float* u_buf = reinterpret_cast<float*>(tiles.logits.rng);
   int32_t num_chunks = (vocab + kChunkV - 1) / kChunkV;
   int32_t len0 = (vocab < kChunkV) ? vocab : kChunkV;
-  __memcpy_async(nram_target,
+  __memcpy_async(tiles.logits.target,
                  target_row,
                  static_cast<size_t>(len0) * sizeof(float),
                  GDRAM2NRAM);
-  __memcpy_async(nram_draft,
+  __memcpy_async(tiles.logits.draft,
                  draft_row,
                  static_cast<size_t>(len0) * sizeof(float),
                  GDRAM2NRAM);
@@ -439,10 +452,10 @@ __mlu_func__ int32_t row_recovery_sample(const float* target_row,
     int32_t start = c * kChunkV;
     int32_t len = (vocab - start < kChunkV) ? (vocab - start) : kChunkV;
     uint32_t ulen = static_cast<uint32_t>(len);
-    float* cur_t = (c & 1) ? nram_target2 : nram_target;
-    float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
-    float* next_t = (c & 1) ? nram_target : nram_target2;
-    float* next_d = (c & 1) ? nram_draft : nram_draft2;
+    float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
+    float* cur_d = (c & 1) ? tiles.logits.draft2 : tiles.logits.draft;
+    float* next_t = (c & 1) ? tiles.logits.target : tiles.logits.target2;
+    float* next_d = (c & 1) ? tiles.logits.draft : tiles.logits.draft2;
     __asm__ volatile("sync.pio.csimd;");
     if (c + 1 < num_chunks) {
       int32_t next_start = start + kChunkV;
@@ -673,8 +686,8 @@ __mlu_global__ void rejection_sample_greedy_kernel(const float* target,
   if (__is_mpu()) {
     return;
   }
-  __nram__ float g_buf0[kChunkGreedy];
-  __nram__ float g_buf1[kChunkGreedy];
+  float* g_buf0 = tiles.greedy[0];
+  float* g_buf1 = tiles.greedy[1];
   __nram__ int32_t g_ids[1024];
   __nram__ int32_t g_out[1024];
   const int64_t verify_width = static_cast<int64_t>(width) + 1;
@@ -795,8 +808,8 @@ __mlu_global__ void rejection_sample_greedy_cluster_kernel(
   if (__is_mpu()) {
     return;
   }
-  __nram__ float g_buf0[kChunkGreedyCluster];
-  __nram__ float g_buf1[kChunkGreedyCluster];
+  float* g_buf0 = tiles.greedy[0];
+  float* g_buf1 = tiles.greedy[1];
   __nram__ int32_t g_ids[1024];
   __nram__ int32_t g_out[1024];
   __nram__ int32_t g_atom[16];
@@ -967,27 +980,27 @@ __mlu_func__ int32_t cluster_slice_greedy_argmax(const float* row_ptr,
   if (my_len > 0) {
     int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
     if (num_chunks == 1) {
-      __memcpy_async(nram_target,
+      __memcpy_async(tiles.logits.target,
                      row_ptr + v_begin,
                      static_cast<size_t>(my_len) * sizeof(float),
                      GDRAM2NRAM);
       __asm__ volatile("sync.pio.csimd;");
       uint32_t idx;
       mlisa_argmax_f32(
-          nram_target, static_cast<uint32_t>(my_len), local_val, idx);
+          tiles.logits.target, static_cast<uint32_t>(my_len), local_val, idx);
       sync_compute_to_io();
       local_idx = v_begin + static_cast<int32_t>(idx);
     } else {
       bool has_best = false;
-      __memcpy_async(nram_target,
+      __memcpy_async(tiles.logits.target,
                      row_ptr + v_begin,
                      static_cast<size_t>(kChunkV) * sizeof(float),
                      GDRAM2NRAM);
       for (int32_t c = 0; c < num_chunks; ++c) {
         int32_t start = c * kChunkV;
         int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
-        float* cur_buf = (c & 1) ? nram_draft : nram_target;
-        float* next_buf = (c & 1) ? nram_target : nram_draft;
+        float* cur_buf = (c & 1) ? tiles.logits.draft : tiles.logits.target;
+        float* next_buf = (c & 1) ? tiles.logits.target : tiles.logits.draft;
         __asm__ volatile("sync.pio.csimd;");
         if (c + 1 < num_chunks) {
           int32_t next_start = start + kChunkV;
@@ -1049,12 +1062,12 @@ __mlu_func__ int32_t cluster_slice_gumbel_sample(const float* row_ptr,
     uint32_t k0, k1, k2;
     derive_keys(seed, row_offset, purpose, pos, k0, k1, k2);
     bool has_best = false;
-    float* u_buf = reinterpret_cast<float*>(nram_rng0);
+    float* u_buf = reinterpret_cast<float*>(tiles.logits.rng);
     int32_t c = 0;
     for (int32_t start = 0; start < my_len; start += kChunkV, ++c) {
       int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
       uint32_t ulen = static_cast<uint32_t>(len);
-      float* cur_t = (c & 1) ? nram_target2 : nram_target;
+      float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
       __memcpy_async(cur_t,
                      row_ptr + v_begin + start,
                      static_cast<size_t>(len) * sizeof(float),
@@ -1119,7 +1132,7 @@ __mlu_func__ void cluster_slice_lse_pair(const float* target_row,
   if (my_len > 0) {
     int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
     int32_t len0 = (my_len < kChunkV) ? my_len : kChunkV;
-    __memcpy_async(nram_target,
+    __memcpy_async(tiles.logits.target,
                    target_row + v_begin,
                    static_cast<size_t>(len0) * sizeof(float),
                    GDRAM2NRAM);
@@ -1127,9 +1140,9 @@ __mlu_func__ void cluster_slice_lse_pair(const float* target_row,
       int32_t start = c * kChunkV;
       int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
       uint32_t ulen = static_cast<uint32_t>(len);
-      float* cur_t = (c & 1) ? nram_target2 : nram_target;
-      float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
-      float* next_t = (c & 1) ? nram_target : nram_target2;
+      float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
+      float* cur_d = (c & 1) ? tiles.logits.draft2 : tiles.logits.draft;
+      float* next_t = (c & 1) ? tiles.logits.target : tiles.logits.target2;
       // Wait for cur_t, immediately start loading cur_d while computing target
       // LSE.
       __asm__ volatile("sync.pio.csimd;");
@@ -1248,14 +1261,14 @@ __mlu_func__ int32_t cluster_slice_recovery_sample(const float* target_row,
   if (my_len > 0) {
     uint32_t k0, k1, k2;
     derive_keys(seed, row_offset, kPurposeSample, pos, k0, k1, k2);
-    float* u_buf = reinterpret_cast<float*>(nram_rng0);
+    float* u_buf = reinterpret_cast<float*>(tiles.logits.rng);
     int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
     int32_t len0 = (my_len < kChunkV) ? my_len : kChunkV;
-    __memcpy_async(nram_target,
+    __memcpy_async(tiles.logits.target,
                    target_row + v_begin,
                    static_cast<size_t>(len0) * sizeof(float),
                    GDRAM2NRAM);
-    __memcpy_async(nram_draft,
+    __memcpy_async(tiles.logits.draft,
                    draft_row + v_begin,
                    static_cast<size_t>(len0) * sizeof(float),
                    GDRAM2NRAM);
@@ -1263,10 +1276,10 @@ __mlu_func__ int32_t cluster_slice_recovery_sample(const float* target_row,
       int32_t start = c * kChunkV;
       int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
       uint32_t ulen = static_cast<uint32_t>(len);
-      float* cur_t = (c & 1) ? nram_target2 : nram_target;
-      float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
-      float* next_t = (c & 1) ? nram_target : nram_target2;
-      float* next_d = (c & 1) ? nram_draft : nram_draft2;
+      float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
+      float* cur_d = (c & 1) ? tiles.logits.draft2 : tiles.logits.draft;
+      float* next_t = (c & 1) ? tiles.logits.target : tiles.logits.target2;
+      float* next_d = (c & 1) ? tiles.logits.draft : tiles.logits.draft2;
       // Overlap independent RNG + log2 + recip with in-flight GDRAM load.
       generate_uniform_chunk(
           u_buf, static_cast<uint32_t>(v_begin + start), ulen, k0, k1, k2);
@@ -1696,27 +1709,27 @@ __mlu_func__ int32_t union_slice_greedy_argmax(const float* row_ptr,
   if (my_len > 0) {
     int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
     if (num_chunks == 1) {
-      __memcpy_async(nram_target,
+      __memcpy_async(tiles.logits.target,
                      row_ptr + v_begin,
                      static_cast<size_t>(my_len) * sizeof(float),
                      GDRAM2NRAM);
       __asm__ volatile("sync.pio.csimd;");
       uint32_t idx;
       mlisa_argmax_f32(
-          nram_target, static_cast<uint32_t>(my_len), local_val, idx);
+          tiles.logits.target, static_cast<uint32_t>(my_len), local_val, idx);
       sync_compute_to_io();
       local_idx = v_begin + static_cast<int32_t>(idx);
     } else {
       bool has_best = false;
-      __memcpy_async(nram_target,
+      __memcpy_async(tiles.logits.target,
                      row_ptr + v_begin,
                      static_cast<size_t>(kChunkV) * sizeof(float),
                      GDRAM2NRAM);
       for (int32_t c = 0; c < num_chunks; ++c) {
         int32_t start = c * kChunkV;
         int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
-        float* cur_buf = (c & 1) ? nram_draft : nram_target;
-        float* next_buf = (c & 1) ? nram_target : nram_draft;
+        float* cur_buf = (c & 1) ? tiles.logits.draft : tiles.logits.target;
+        float* next_buf = (c & 1) ? tiles.logits.target : tiles.logits.draft;
         __asm__ volatile("sync.pio.csimd;");
         if (c + 1 < num_chunks) {
           int32_t next_start = start + kChunkV;
@@ -1774,12 +1787,12 @@ __mlu_func__ int32_t union_slice_gumbel_sample(const float* row_ptr,
     uint32_t k0, k1, k2;
     derive_keys(seed, row_offset, purpose, pos, k0, k1, k2);
     bool has_best = false;
-    float* u_buf = reinterpret_cast<float*>(nram_rng0);
+    float* u_buf = reinterpret_cast<float*>(tiles.logits.rng);
     int32_t c = 0;
     for (int32_t start = 0; start < my_len; start += kChunkV, ++c) {
       int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
       uint32_t ulen = static_cast<uint32_t>(len);
-      float* cur_t = (c & 1) ? nram_target2 : nram_target;
+      float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
       __memcpy_async(cur_t,
                      row_ptr + v_begin + start,
                      static_cast<size_t>(len) * sizeof(float),
@@ -1840,7 +1853,7 @@ __mlu_func__ void union_slice_lse_pair(const float* target_row,
   if (my_len > 0) {
     int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
     int32_t len0 = (my_len < kChunkV) ? my_len : kChunkV;
-    __memcpy_async(nram_target,
+    __memcpy_async(tiles.logits.target,
                    target_row + v_begin,
                    static_cast<size_t>(len0) * sizeof(float),
                    GDRAM2NRAM);
@@ -1848,9 +1861,9 @@ __mlu_func__ void union_slice_lse_pair(const float* target_row,
       int32_t start = c * kChunkV;
       int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
       uint32_t ulen = static_cast<uint32_t>(len);
-      float* cur_t = (c & 1) ? nram_target2 : nram_target;
-      float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
-      float* next_t = (c & 1) ? nram_target : nram_target2;
+      float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
+      float* cur_d = (c & 1) ? tiles.logits.draft2 : tiles.logits.draft;
+      float* next_t = (c & 1) ? tiles.logits.target : tiles.logits.target2;
       __asm__ volatile("sync.pio.csimd;");
       __memcpy_async(cur_d,
                      draft_row + v_begin + start,
@@ -2016,14 +2029,14 @@ __mlu_func__ int32_t union_slice_recovery_sample(const float* target_row,
   if (my_len > 0) {
     uint32_t k0, k1, k2;
     derive_keys(seed, row_offset, kPurposeSample, pos, k0, k1, k2);
-    float* u_buf = reinterpret_cast<float*>(nram_rng0);
+    float* u_buf = reinterpret_cast<float*>(tiles.logits.rng);
     int32_t num_chunks = (my_len + kChunkV - 1) / kChunkV;
     int32_t len0 = (my_len < kChunkV) ? my_len : kChunkV;
-    __memcpy_async(nram_target,
+    __memcpy_async(tiles.logits.target,
                    target_row + v_begin,
                    static_cast<size_t>(len0) * sizeof(float),
                    GDRAM2NRAM);
-    __memcpy_async(nram_draft,
+    __memcpy_async(tiles.logits.draft,
                    draft_row + v_begin,
                    static_cast<size_t>(len0) * sizeof(float),
                    GDRAM2NRAM);
@@ -2031,10 +2044,10 @@ __mlu_func__ int32_t union_slice_recovery_sample(const float* target_row,
       int32_t start = c * kChunkV;
       int32_t len = (my_len - start < kChunkV) ? (my_len - start) : kChunkV;
       uint32_t ulen = static_cast<uint32_t>(len);
-      float* cur_t = (c & 1) ? nram_target2 : nram_target;
-      float* cur_d = (c & 1) ? nram_draft2 : nram_draft;
-      float* next_t = (c & 1) ? nram_target : nram_target2;
-      float* next_d = (c & 1) ? nram_draft : nram_draft2;
+      float* cur_t = (c & 1) ? tiles.logits.target2 : tiles.logits.target;
+      float* cur_d = (c & 1) ? tiles.logits.draft2 : tiles.logits.draft;
+      float* next_t = (c & 1) ? tiles.logits.target : tiles.logits.target2;
+      float* next_d = (c & 1) ? tiles.logits.draft : tiles.logits.draft2;
       generate_uniform_chunk(
           u_buf, static_cast<uint32_t>(v_begin + start), ulen, k0, k1, k2);
       __bang_log2(u_buf, u_buf, ulen);
@@ -2454,9 +2467,9 @@ __mlu_global__ void rejection_sample_random_ids_cluster_kernel(
   if (__is_mpu()) {
     return;
   }
-  __nram__ float r_target[kChunkRandomIds];
-  __nram__ uint32_t r_rng0[kChunkRandomIds];
-  __nram__ uint32_t r_idx[kChunkRandomIds];
+  float* r_target = tiles.random_ids.target;
+  uint32_t* r_rng0 = tiles.random_ids.rng;
+  uint32_t* r_idx = tiles.random_ids.index;
   __nram__ int32_t r_ids[1024];
   __nram__ int32_t r_out[1024];
   __nram__ int32_t r_atom[16];

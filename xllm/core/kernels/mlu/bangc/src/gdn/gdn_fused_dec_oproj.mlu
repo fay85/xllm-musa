@@ -78,7 +78,8 @@ __mlu_global__ void gdn_fused_dec_oproj_gh_kernel(
     const void *__restrict__ norm_w,
     int B, int Hk, int Hv, int weight_dtype_flags,
     int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
-    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0) {
+    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
+    const int64_t *decode_reads) {
   static_assert(GroupHeads >= 1 && GroupHeads <= 4, "GroupHeads must be 1..4");
   constexpr int kInSlotBytes = 2 * kLtChunkF32;  // 64 KiB
   constexpr int kBankSlots = (GroupHeads == 4) ? 2 : GroupHeads;
@@ -319,7 +320,8 @@ __mlu_global__ void gdn_fused_dec_oproj_gh_kernel(
     cidx = cidx_cache[req];
     wslot = wslot_cache[req];
     acc = acc_cache[req] - 1;
-    lslot = (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
+    lslot = decode_reads ? __load_gdram(decode_reads + req)
+                         : (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
     init_f = (cidx > 0 && wslot > 0 && lslot > 0) && (init_cache[req] != 0);
   };
 
@@ -348,7 +350,7 @@ __mlu_global__ void gdn_fused_dec_oproj_gh_kernel(
       } else {
         load_state_map16_f32<kBankSlots, kDim>(w_dst, src_s);
       }
-      const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
+      const bfloat16_t *c_base = conv_cache + (decode_reads ? lslot : cidx) * conv_stride0 + (int64_t)acc * C;
       if constexpr (GroupHeads == 1) {
         __memcpy_io0_async(win_qk_ptr(bank), c_base + q_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
                            kDim * sizeof(bfloat16_t), 2, 4 * kDim * sizeof(bfloat16_t), 2,
@@ -1003,7 +1005,8 @@ __mlu_global__ void gdn_fused_dec_oproj_h1_kernel(
     const void *__restrict__ norm_w,
     int B, int Hk, int Hv, int weight_dtype_flags,
     int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
-    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0) {
+    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
+    const int64_t *decode_reads) {
   constexpr int kInSlotBytes = 2 * kLtChunkF32;  // 64 KiB
   __wram__ float wram_pool[kWramBytes / sizeof(float)];
   __nram__ float state_fp32[kDecStoreBanks][kStateElems + 64];
@@ -1082,7 +1085,8 @@ __mlu_global__ void gdn_fused_dec_oproj_h1_kernel(
     cidx = cidx_cache[req];
     wslot = wslot_cache[req];
     acc = acc_cache[req] - 1;
-    lslot = (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
+    lslot = decode_reads ? __load_gdram(decode_reads + req)
+                         : (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
     init_f = (cidx > 0 && wslot > 0 && lslot > 0) && (init_cache[req] != 0);
   };
 
@@ -1108,7 +1112,7 @@ __mlu_global__ void gdn_fused_dec_oproj_h1_kernel(
         const float *src_s = state_cache + lslot * state_stride0 + (int64_t)hv * kStateElems;
         load_state_map16_f32<1, kDim>(
             reinterpret_cast<float *>(wram_base_c + bank * kInSlotBytes), src_s);
-        const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
+        const bfloat16_t *c_base = conv_cache + (decode_reads ? lslot : cidx) * conv_stride0 + (int64_t)acc * C;
         __memcpy_io0_async(win_q_raw[bank], c_base + q_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
                            kDim * sizeof(bfloat16_t), C_bytes, 2);
         __memcpy_io0_async(win_k_raw[bank], c_base + k_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
@@ -1378,9 +1382,12 @@ __mlu_global__ void gdn_fused_dec_oproj_h1_kernel(
     if (cidx <= 0) continue;
     const int32_t acc = acc_cache[req] - 1;
     const bool init_f = (init_cache[req] != 0);
-    bfloat16_t *conv_base = conv_cache + cidx * conv_stride0 + ch_off;
-    if (init_f) {
-      __memcpy_io0_async(qk_buf, conv_base + (int64_t)(acc + 1) * C, row_bytes, GDRAM2NRAM,
+    const int64_t rslot =
+        decode_reads ? __load_gdram(decode_reads + req) : cidx;
+    bfloat16_t* conv_base = conv_cache + cidx * conv_stride0 + ch_off;
+    if (init_f && rslot > 0) {
+      const bfloat16_t* conv_src = conv_cache + rslot * conv_stride0 + ch_off;
+      __memcpy_io0_async(qk_buf, conv_src + (int64_t)(acc + 1) * C, row_bytes, GDRAM2NRAM,
                          row_bytes, C_bytes, 1);
     } else {
       __bang_write_value(qk_buf, 2 * w, (bfloat16_t)0.0f);
@@ -1488,7 +1495,8 @@ __mlu_global__ void gdn_fused_dec_oproj_nsplit64_gh_kernel(
     const void *__restrict__ norm_w,
     int B, int Hk, int Hv, int weight_dtype_flags,
     int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
-    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0) {
+    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
+    const int64_t *decode_reads) {
   static_assert(GroupHeads >= 1 && GroupHeads <= 4, "GroupHeads must be 1..4");
   constexpr int kInSlotBytes = 2 * kLtChunkF32;  // 64 KiB
   constexpr int kBankSlots = (GroupHeads == 4) ? 2 : GroupHeads;
@@ -1739,7 +1747,8 @@ __mlu_global__ void gdn_fused_dec_oproj_nsplit64_gh_kernel(
       cidx = cidx_cache[req];
       wslot = wslot_cache[req];
       acc = acc_cache[req] - 1;
-      lslot = (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
+      lslot = decode_reads ? __load_gdram(decode_reads + req)
+                           : (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
       init_f = (cidx > 0 && wslot > 0 && lslot > 0) && (init_cache[req] != 0);
     };
 
@@ -1768,7 +1777,7 @@ __mlu_global__ void gdn_fused_dec_oproj_nsplit64_gh_kernel(
         } else {
           load_state_map16_f32<kBankSlots, kDim>(w_dst, src_s);
         }
-        const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
+        const bfloat16_t *c_base = conv_cache + (decode_reads ? lslot : cidx) * conv_stride0 + (int64_t)acc * C;
         if constexpr (GroupHeads == 1) {
           __memcpy_io0_async(win_qk_ptr(bank), c_base + q_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
                              kDim * sizeof(bfloat16_t), 2, 4 * kDim * sizeof(bfloat16_t), 2,
@@ -2348,7 +2357,7 @@ __mlu_global__ void gdn_fused_dec_oproj_nsplit64_gh_kernel(
 
 }  // namespace
 
-extern "C" bool try_launch_gdn_fused_dec_oproj_592_v2(
+extern "C" bool try_launch_gdn_fused_dec_oproj_v2(
     void *out_final, const void *w_o_packed, int D,
     void *output, void *conv_cache, void *state_cache,
     const void *qkv, const void *z, const void *b_in, const void *a_in,
@@ -2358,7 +2367,7 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_592_v2(
     int B, int Hk, int Hv, int output_gate_type, int weight_dtype_flags,
     int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
     int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
-    cnrtQueue_t queue) {
+    cnrtQueue_t queue, const int64_t *decode_reads) {
   if (!out_final || !w_o_packed || B <= 0 || B > 64 || Hv > 64) return false;
   if (D <= 0 || (D & 511) != 0 || D > 8192) return false;
   const int V_dim = Hv * 128;
@@ -2381,6 +2390,12 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_592_v2(
                       (bh_k >= tdim) &&
                       ((bh_k % tdim == 0) || (max_gh_heads <= max_h1_heads) || (bh_k >= 4 * tdim));
 
+  // Graph padding can switch between H1 (FP32 convolution) and GH (BF16).
+  // Use the BF16 decode fallback to keep sigmoid recurrent states consistent.
+  if (!use_gh && output_gate_type == GDN_GATE_SIGMOID) {
+    return false;
+  }
+
   cnrtDim3_t dim = {(unsigned int)tdim, 1, 1};
   if (use_gh) {
     auto launch_gh = [&](auto gate_tag, auto gh_tag) {
@@ -2396,7 +2411,7 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_592_v2(
           (const bfloat16_t *)conv_w, (const bfloat16_t *)conv_w_T, A_log, dt_bias, norm_w,
           B, Hk, Hv, weight_dtype_flags,
           qkv_stride, z_stride, b_stride, a_stride,
-          conv_stride0, state_stride0, slots_stride0);
+          conv_stride0, state_stride0, slots_stride0, decode_reads);
     };
     if (output_gate_type == GDN_GATE_SILU) {
       if (group_size == 4) launch_gh(std::integral_constant<int, GDN_GATE_SILU>{}, std::integral_constant<int, 4>{});
@@ -2423,7 +2438,7 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_592_v2(
         (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
         B, Hk, Hv, weight_dtype_flags,
         qkv_stride, z_stride, b_stride, a_stride,
-        conv_stride0, state_stride0, slots_stride0);
+        conv_stride0, state_stride0, slots_stride0, decode_reads);
   } else {
     gdn_fused_dec_oproj_h1_kernel<GDN_GATE_SIGMOID><<<dim, ft, queue>>>(
         (bfloat16_t *)out_final, (const bfloat16_t *)w_o_packed, D,
@@ -2435,7 +2450,7 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_592_v2(
         (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
         B, Hk, Hv, weight_dtype_flags,
         qkv_stride, z_stride, b_stride, a_stride,
-        conv_stride0, state_stride0, slots_stride0);
+        conv_stride0, state_stride0, slots_stride0, decode_reads);
   }
   return true;
 }
@@ -2451,7 +2466,7 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_592(
     int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
     int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
     cnrtQueue_t queue) {
-  return try_launch_gdn_fused_dec_oproj_592_v2(
+  return try_launch_gdn_fused_dec_oproj_v2(
       out_final, w_o_packed, D,
       output, conv_cache, state_cache,
       qkv, z, b_in, a_in,
@@ -2461,11 +2476,11 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_592(
       B, Hk, Hv, output_gate_type, weight_dtype_flags,
       qkv_stride, z_stride, b_stride, a_stride,
       conv_stride0, state_stride0, slots_stride0,
-      queue);
+      queue, nullptr);
 }
 
 
-extern "C" bool try_launch_gdn_fused_dec_oproj_nsplit64_592(
+extern "C" bool try_launch_gdn_fused_dec_oproj_nsplit64(
     void *out_final, const void *o_proj_w, int D,
     void *output, void *conv_cache, void *state_cache,
     const void *qkv, const void *z, const void *b_in, const void *a_in,
@@ -2475,7 +2490,7 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_nsplit64_592(
     int B, int Hk, int Hv, int output_gate_type, int weight_dtype_flags,
     int64_t qkv_stride, int64_t z_stride, int64_t b_stride, int64_t a_stride,
     int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0,
-    cnrtQueue_t queue) {
+    cnrtQueue_t queue, const int64_t *decode_reads) {
   if (!out_final || !o_proj_w || B <= 32 || B > 64 || Hv > 64) return false;
   if (D <= 0 || (D & 2047) != 0 || D > 8192) return false;
   const int V_dim = Hv * 128;
@@ -2519,7 +2534,7 @@ extern "C" bool try_launch_gdn_fused_dec_oproj_nsplit64_592(
         (const bfloat16_t *)conv_w, (const bfloat16_t *)conv_w_T, A_log, dt_bias, norm_w,
         B, Hk, Hv, weight_dtype_flags,
         qkv_stride, z_stride, b_stride, a_stride,
-        conv_stride0, state_stride0, slots_stride0);
+        conv_stride0, state_stride0, slots_stride0, decode_reads);
   };
   if (output_gate_type == GDN_GATE_SILU) {
     if (group_size == 4) launch_ns(std::integral_constant<int, GDN_GATE_SILU>{}, std::integral_constant<int, 4>{});

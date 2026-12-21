@@ -115,6 +115,28 @@ GdnCommWeights pack_gdn_comm_weights(const torch::Tensor& in_proj_qkv_w,
                                      int64_t value_heads,
                                      GdnGateType gate_type);
 
+// Shared by the GDN layers of one model forward. All data-dependent choices
+// remain on the device and are re-evaluated on every graph replay.
+class GdnDecodePlan final {
+ public:
+  bool try_normalize(const torch::Tensor& raw_reads,
+                     const torch::Tensor& raw_writes,
+                     int64_t capacity,
+                     torch::Tensor& reads,
+                     torch::Tensor& writes);
+
+  torch::Tensor prepare(const torch::Tensor& reads,
+                        const torch::Tensor& writes,
+                        torch::Tensor& conv,
+                        torch::Tensor& state);
+
+ private:
+  torch::Tensor reads_;
+  torch::Tensor writes_;
+  torch::Tensor conflict_;
+  torch::Tensor effective_reads_;
+};
+
 // Unified communication-to-communication BangC GDN forward on mtp_592:
 //   - With input_norm_w: fuses stages 0 -> 6 (GemmaRMSNorm + residual +
 //     projections + Conv1D + SiLU + GDN + Gated RMSNorm + o_proj_local) and
@@ -139,6 +161,19 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
     const std::optional<torch::Tensor>& initial,
     GdnPhase phase,
     int32_t fixed_query = 0,
-    const std::optional<torch::Tensor>& starts_cpu = std::nullopt);
+    const std::optional<torch::Tensor>& starts_cpu = std::nullopt,
+    const torch::Tensor& decode_read_indices = {});
+
+// CP transposes projected heads before the fused convolution and recurrence.
+torch::Tensor gdn_prefill_heads(const torch::Tensor& qkv,
+                                const torch::Tensor& z,
+                                const torch::Tensor& a,
+                                const torch::Tensor& b,
+                                const GdnCommWeights& weights,
+                                torch::Tensor conv,
+                                torch::Tensor state,
+                                const torch::Tensor& slots,
+                                const torch::Tensor& starts,
+                                const torch::Tensor& initial);
 
 }  // namespace xllm::kernel::mlu::bangc
