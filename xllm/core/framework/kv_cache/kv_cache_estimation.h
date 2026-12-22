@@ -54,7 +54,7 @@ struct KVCacheEstimateOptions {
   bool enable_prefix_cache = false;
   int32_t kv_split_size = 1;
   int32_t layerwise_split_size = 1;
-  int32_t prefill_layerwise_num_buffers = 0;
+  int32_t prefill_layerwise_reuse_window = 0;
   int64_t prefill_layerwise_host_memory_bytes = 0;
   bool enable_chunked_prefill = true;
   bool enable_schedule_overlap = true;
@@ -125,13 +125,42 @@ void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
                                   int64_t host_budget_bytes,
                                   int64_t selection_rows);
 
-// Device bytes per logical block: one resident layer-0 slot plus at most
-// `num_buffers` round-robin slots for later layers. Index tensors are allocated
-// only for physical buffers whose layer ranges contain an indexer layer.
+// Per-kind physical buffer assignment for uniform or hybrid (linear + full)
+// prefill layerwise offloading.
+struct PrefillLayerwiseLayout {
+  std::vector<char> layer_is_linear;
+  std::vector<int64_t> buffer_index;
+  std::vector<int64_t> previous_owner_layer;
+  std::vector<int64_t> shared_layer_ordinal;
+  std::vector<char> full_slot_has_index;
+  int64_t physical_full_buffers = 0;
+  int64_t physical_linear_buffers = 0;
+  int64_t physical_index_buffers = 0;
+};
+
+PrefillLayerwiseLayout build_prefill_layerwise_layout(
+    int64_t layers,
+    int32_t reuse_window,
+    bool enable_linear_attention,
+    int64_t full_attention_interval,
+    const std::vector<std::string>& layer_types,
+    bool has_index_cache,
+    const std::vector<bool>& indexer_layer_mask);
+
+// Device bytes per logical block across the paged KV buffers. Index tensors are
+// allocated only for full-attention physical buffers whose mapped layers
+// include an indexer layer.
 int64_t prefill_layerwise_device_block_size_in_bytes(
     const ModelArgs& model_args,
     const KVCacheCapacity& kv_cache_cap,
-    int32_t num_buffers);
+    int32_t reuse_window);
+
+// Device request-state bytes per slot reserved by prefill layerwise physical
+// linear buffers and kPool tail buffers.
+int64_t prefill_layerwise_device_state_size_in_bytes(
+    const ModelArgs& model_args,
+    const KVCacheCapacity& kv_cache_cap,
+    int32_t reuse_window);
 
 struct PrefillLayerwiseSpecPlan {
   int64_t n_blocks = 0;
@@ -150,10 +179,16 @@ PrefillLayerwiseSpecPlan prefill_layerwise_blocks_with_draft(
     const ModelArgs& target_model_args,
     const KVCacheCapacity& target_capacity,
     const KVCacheCapacity& draft_capacity,
-    int32_t num_buffers,
+    int32_t reuse_window,
     int32_t draft_replicated_block_pages,
     bool draft_body_uses_tp1,
     bool draft_manages_own_kv_shape);
+
+// Aligns a co-located KPool draft's request-state slot count and tail length
+// with the target's KVCacheCapacity before joint block budgeting.
+void sync_kpool_draft_state_capacity(const KVCacheCapacity& target_cap,
+                                     KVCacheCapacity& draft_cap,
+                                     const ModelArgs& draft_args);
 
 // Co-located KPool drafts inherit the target's request slots and verify window.
 // Each capacity retains its own model's layer counts and page costs.

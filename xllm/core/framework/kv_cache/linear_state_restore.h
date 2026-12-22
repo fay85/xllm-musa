@@ -33,6 +33,11 @@ void restore_linear_state_slot(std::vector<KVCache>& kv_caches,
                                int32_t write_id,
                                int32_t read_id);
 
+void update_linear_state_validity_mask(const std::vector<int32_t>& write_ids,
+                                       const std::vector<int32_t>& read_ids,
+                                       std::vector<int64_t>& validity_mask,
+                                       int32_t num_slots);
+
 void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
                                 const std::vector<int32_t>& write_ids,
                                 const std::vector<int32_t>& read_ids,

@@ -52,6 +52,15 @@ struct HostKVGroupLayout {
       role_block_regions{};
 };
 
+inline bool is_group_block_type(const HostKVGroupLayout& group,
+                                BlockType block_type) {
+  return !group.layers.empty() && group.layers.front().block_type == block_type;
+}
+
+inline bool is_linear_group(const HostKVGroupLayout& group) {
+  return is_group_block_type(group, BlockType::LINEAR);
+}
+
 struct HostKVMapping {
   int32_t group_id = -1;
   int64_t host_block_id = -1;
@@ -79,6 +88,7 @@ class HostKVLayout final {
 
   int64_t num_layers() const { return num_layers_; }
   bool has_host_backed_roles() const { return has_host_backed_roles_; }
+  bool has_linear_group() const { return has_linear_group_; }
   const std::vector<HostKVGroupLayout>& groups() const { return groups_; }
   const HostKVGroupLayout* find_group(int32_t group_id) const;
   const HostKVGroupLayout& group(int32_t group_id) const;
@@ -109,6 +119,7 @@ class HostKVLayout final {
 
   int64_t num_layers_ = 0;
   bool has_host_backed_roles_ = false;
+  bool has_linear_group_ = false;
   std::vector<HostKVGroupLayout> groups_;
   std::map<int32_t, GroupIndex> groups_by_id_;
 };

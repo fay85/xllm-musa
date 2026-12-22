@@ -193,46 +193,103 @@ TEST(KVCacheEstimationTest, EstimatesStandardAttentionBlocks) {
 
 TEST(KVCacheEstimationTest,
      PrefillLayerwiseCapacityUsesBothDeviceAndHostBudgets) {
-  const ModelArgs args = make_standard_args();
-  KVCacheEstimateOptions options = make_estimate_options();
-  options.prefill_layerwise_num_buffers = 2;
-  options.prefill_layerwise_host_memory_bytes = 64 * 1024 * 1024;
-  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 170);
-  options.prefill_layerwise_num_buffers = 1;
-  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 256);
-  options.prefill_layerwise_host_memory_bytes =
-      4 * host_page_size() * args.n_layers() + 512 * 1024;
-  const KVCacheCapacity host_limited =
-      estimate_kv_cache_capacity(args, options);
-  EXPECT_EQ(host_limited.n_blocks(), 64);
-  options.prefill_layerwise_host_memory_bytes = 0;
-  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 256);
-  options.prefill_layerwise_host_memory_bytes = host_page_size();
-  EXPECT_DEATH(estimate_kv_cache_capacity(args, options),
-               "Prefill Host budget is too small");
-  // At B=N the shared pool is capped at N-1. A one-layer model still needs
-  // its complete Host mirror, whose budget can limit resident block count.
-  options.prefill_layerwise_num_buffers = 4;
-  options.prefill_layerwise_host_memory_bytes = 64 * 1024 * 1024;
-  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 128);
-  ModelArgs single_layer_args = args;
-  single_layer_args.n_layers(1);
-  options.prefill_layerwise_num_buffers = 1;
-  options.prefill_layerwise_host_memory_bytes =
-      4 * host_page_size() + 128 * 1024;
-  EXPECT_EQ(estimate_kv_cache_capacity(single_layer_args, options).n_blocks(),
-            64);
-  options.prefill_layerwise_num_buffers = 0;
-  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 128);
-  options.dp_size = 2;
-  options.world_size = 2;
-  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 128);
-  options.prefill_layerwise_num_buffers = 1;
-  options.prefill_layerwise_host_memory_bytes = 0;
-  EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 256);
-  EXPECT_EQ(prefill_layerwise_buffer_index(/*layer=*/0, /*buffers=*/0), 0);
-  EXPECT_DEATH(prefill_layerwise_buffer_index(/*layer=*/1, /*buffers=*/0),
-               "layer=1, buffers=0");
+  {
+    SCOPED_TRACE("uniform paged attention");
+    const ModelArgs args = make_standard_args();
+    KVCacheEstimateOptions options = make_estimate_options();
+    options.prefill_layerwise_reuse_window = 3;
+    options.prefill_layerwise_host_memory_bytes = 64 * 1024 * 1024;
+    EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 170);
+    options.prefill_layerwise_reuse_window = 2;
+    EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 256);
+    options.prefill_layerwise_host_memory_bytes =
+        4 * host_page_size() * args.n_layers() + 512 * 1024;
+    const KVCacheCapacity host_limited =
+        estimate_kv_cache_capacity(args, options);
+    EXPECT_EQ(host_limited.n_blocks(), 64);
+    options.prefill_layerwise_host_memory_bytes = 0;
+    EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 256);
+    options.prefill_layerwise_host_memory_bytes = host_page_size();
+    EXPECT_DEATH(estimate_kv_cache_capacity(args, options),
+                 "Prefill Host budget is too small");
+    // A window longer than the model assigns one bank per layer. The Host
+    // budget can still cap a single-layer model with its own mirror.
+    options.prefill_layerwise_reuse_window = 8;
+    options.prefill_layerwise_host_memory_bytes = 64 * 1024 * 1024;
+    EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 128);
+    ModelArgs single_layer_args = args;
+    single_layer_args.n_layers(1);
+    options.prefill_layerwise_host_memory_bytes =
+        4 * host_page_size() + 128 * 1024;
+    EXPECT_EQ(estimate_kv_cache_capacity(single_layer_args, options).n_blocks(),
+              64);
+    options.prefill_layerwise_reuse_window = 0;
+    EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 128);
+    options.dp_size = 2;
+    options.world_size = 2;
+    EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 128);
+    options.prefill_layerwise_reuse_window = 2;
+    options.prefill_layerwise_host_memory_bytes = 0;
+    EXPECT_EQ(estimate_kv_cache_capacity(args, options).n_blocks(), 256);
+  }
+  {
+    SCOPED_TRACE("GLM-5.3-Flash hybrid attention");
+    ModelArgs args;
+    args.model_type("glm5_next")
+        .n_layers(8)
+        .full_attention_interval(4)
+        .enable_mla(true)
+        .kv_lora_rank(512)
+        .qk_rope_head_dim(0)
+        .head_dim(128)
+        .linear_num_key_heads(4)
+        .linear_num_value_heads(4)
+        .linear_key_head_dim(128)
+        .linear_value_head_dim(128)
+        .linear_conv_kernel_dim(4)
+        .index_n_heads(32)
+        .index_head_dim(128)
+        .index_kpool(4)
+        .index_kpool_compress(true)
+        .index_kpool_always_select_tail(true);
+    KVCacheEstimateOptions options = make_estimate_options();
+    options.dtype = torch::kBFloat16;
+    options.block_size = 128;
+    options.cache_size_in_bytes = 512LL << 20;
+    options.max_linear_state_cache_slots = 4;
+    options.prefill_layerwise_reuse_window = 4;
+    options.prefill_layerwise_host_memory_bytes = 0;
+
+    const KVCacheCapacity hbm_only = estimate_kv_cache_capacity(args, options);
+    EXPECT_EQ(hbm_only.num_linear_attention_layers(), 6);
+    EXPECT_EQ(hbm_only.num_full_attention_layers(), 2);
+    EXPECT_EQ(hbm_only.num_linear_state_blocks(), 6);
+    EXPECT_EQ(hbm_only.linear_cache_size_in_bytes(),
+              6 * prefill_layerwise_device_state_size_in_bytes(
+                      args, hbm_only, /*reuse_window=*/4));
+    const int64_t expected_hbm_blocks =
+        (hbm_only.cache_size_in_bytes() -
+         hbm_only.linear_cache_size_in_bytes()) /
+        prefill_layerwise_device_block_size_in_bytes(
+            args, hbm_only, /*reuse_window=*/4);
+    EXPECT_EQ(hbm_only.n_blocks(), expected_hbm_blocks);
+
+    const int64_t full_block_bytes =
+        hbm_only.num_full_attention_layers() *
+            (hbm_only.block_size() * hbm_only.slot_size()) +
+        hbm_only.num_indexer_layers() * hbm_only.index_block_size();
+    const int64_t host_state_bytes =
+        hbm_only.num_linear_state_blocks() *
+        (hbm_only.num_linear_attention_layers() * hbm_only.linear_slot_size() +
+         hbm_only.num_indexer_layers() * hbm_only.kpool_tail_slot_size());
+    const int64_t alignment_headroom =
+        hbm_only.n_layers() * 4 * host_page_size();
+    options.prefill_layerwise_host_memory_bytes =
+        alignment_headroom + host_state_bytes + 5 * full_block_bytes;
+    const KVCacheCapacity host_capped =
+        estimate_kv_cache_capacity(args, options);
+    EXPECT_EQ(host_capped.n_blocks(), 5);
+  }
 }
 
 TEST(KVCacheEstimationTest, PrefillLayerwiseCapacityCountsPhysicalIndexSlots) {
@@ -240,7 +297,7 @@ TEST(KVCacheEstimationTest, PrefillLayerwiseCapacityCountsPhysicalIndexSlots) {
   ModelArgs index_args = no_index_args;
   index_args.index_n_heads(1).index_head_dim(16);
   KVCacheEstimateOptions options = make_estimate_options();
-  options.prefill_layerwise_num_buffers = 2;
+  options.prefill_layerwise_reuse_window = 3;
   options.prefill_layerwise_host_memory_bytes = 64 * 1024 * 1024;
 
   const KVCacheCapacity without_index =
@@ -252,28 +309,39 @@ TEST(KVCacheEstimationTest, PrefillLayerwiseCapacityCountsPhysicalIndexSlots) {
   EXPECT_GT(with_index.index_slot_size(), 0);
   EXPECT_GT(without_index.n_blocks(), with_index.n_blocks());
   EXPECT_EQ(prefill_layerwise_device_block_size_in_bytes(
-                index_args, with_index, /*num_buffers=*/2),
+                index_args, with_index, /*reuse_window=*/3),
             3 * (with_index.block_size() * with_index.slot_size() +
                  with_index.index_block_size()));
 #if defined(USE_MLU) || defined(USE_NPU)
-  // Dynamic layer_slots rotation lets any streaming layer (l >= 1) land on any
-  // shared slot, so FSFS allocates index on the resident slot and all shared
-  // slots (3 physical index slots), while FSSS only needs the resident slot.
+  // Dynamic cross-batch slot rotation advances the full-attention cursor by
+  // full_layers (mod physical_full_buffers) after each batch. For 4 full layers
+  // with W=3 (gcd(4, 3) == 1), any full layer can visit all 3 slots, so both
+  // FSFS and FSSS allocate index on all 3 slots. With W=2 (gcd(4, 2) == 2),
+  // FSFS confines F layers to slot 0 (1 index slot).
   index_args.model_type("glm_moe_dsa").index_topk(8).index_topk_pattern("FSFS");
   const KVCacheCapacity shared_index =
       estimate_kv_cache_capacity(index_args, options);
   EXPECT_EQ(prefill_layerwise_device_block_size_in_bytes(
-                index_args, shared_index, /*num_buffers=*/2),
+                index_args, shared_index, /*reuse_window=*/3),
             3 * shared_index.block_size() * shared_index.slot_size() +
                 3 * shared_index.index_block_size());
+  EXPECT_EQ(prefill_layerwise_device_block_size_in_bytes(
+                index_args, shared_index, /*reuse_window=*/2),
+            2 * shared_index.block_size() * shared_index.slot_size() +
+                1 * shared_index.index_block_size());
   ModelArgs resident_only_index_args = index_args;
   resident_only_index_args.index_topk_pattern("FSSS");
   const KVCacheCapacity resident_only_index =
       estimate_kv_cache_capacity(resident_only_index_args, options);
   EXPECT_EQ(
       prefill_layerwise_device_block_size_in_bytes(
-          resident_only_index_args, resident_only_index, /*num_buffers=*/2),
+          resident_only_index_args, resident_only_index, /*reuse_window=*/3),
       3 * resident_only_index.block_size() * resident_only_index.slot_size() +
+          3 * resident_only_index.index_block_size());
+  EXPECT_EQ(
+      prefill_layerwise_device_block_size_in_bytes(
+          resident_only_index_args, resident_only_index, /*reuse_window=*/4),
+      4 * resident_only_index.block_size() * resident_only_index.slot_size() +
           1 * resident_only_index.index_block_size());
   options.indexer_cache_dtype = "int8";
   const KVCacheCapacity quantized_index =
@@ -286,7 +354,7 @@ TEST(KVCacheEstimationTest, PrefillLayerwiseCapacityCountsPhysicalIndexSlots) {
             options.block_size * (index_args.index_head_dim() +
                                   static_cast<int64_t>(sizeof(float))));
   EXPECT_EQ(prefill_layerwise_device_block_size_in_bytes(
-                index_args, quantized_index, /*num_buffers=*/2),
+                index_args, quantized_index, /*reuse_window=*/3),
             3 * quantized_index.block_size() * quantized_index.slot_size() +
                 3 * quantized_index.index_block_size());
 #endif
@@ -296,11 +364,12 @@ TEST(KVCacheEstimationTest,
      PrefillLayerwiseSpeculativeCapacityReservesDraftDeviceCache) {
   const ModelArgs args = make_standard_args();
   KVCacheEstimateOptions options = make_estimate_options();
-  options.prefill_layerwise_num_buffers = 2;
+  options.prefill_layerwise_reuse_window = 3;
   options.prefill_layerwise_host_memory_bytes = 64 * 1024 * 1024;
   const KVCacheCapacity target = estimate_kv_cache_capacity(args, options);
   ASSERT_EQ(target.n_blocks(), 170);
-  EXPECT_EQ(prefill_layerwise_device_block_size_in_bytes(args, target, 2),
+  EXPECT_EQ(prefill_layerwise_device_block_size_in_bytes(
+                args, target, /*reuse_window=*/3),
             3 * 16 * 128);
 
   KVCacheCapacity draft;
@@ -315,7 +384,7 @@ TEST(KVCacheEstimationTest,
       prefill_layerwise_blocks_with_draft(args,
                                           target,
                                           draft,
-                                          /*num_buffers=*/2,
+                                          /*reuse_window=*/3,
                                           /*draft_replicated_block_pages=*/1,
                                           /*draft_body_uses_tp1=*/false,
                                           /*draft_manages_own_kv_shape=*/true);
@@ -328,7 +397,7 @@ TEST(KVCacheEstimationTest,
       prefill_layerwise_blocks_with_draft(args,
                                           target,
                                           draft,
-                                          /*num_buffers=*/2,
+                                          /*reuse_window=*/3,
                                           /*draft_replicated_block_pages=*/2,
                                           /*draft_body_uses_tp1=*/false,
                                           /*draft_manages_own_kv_shape=*/true);
@@ -360,7 +429,7 @@ TEST(KVCacheEstimationTest, PrefillLayerwiseMtpBudgetUsesTargetKvShape) {
       prefill_layerwise_blocks_with_draft(args,
                                           target,
                                           draft,
-                                          /*num_buffers=*/2,
+                                          /*reuse_window=*/3,
                                           /*draft_replicated_block_pages=*/1,
                                           /*draft_body_uses_tp1=*/false,
                                           /*draft_manages_own_kv_shape=*/false);
@@ -1694,7 +1763,8 @@ TEST(KVCacheEstimationTest, DeepSeekV41PdPrefillOverlapDoublesSwaBurstBudget) {
             20);
 }
 
-TEST(KVCacheEstimationTest, DeepSeekV41PdDecodeScalesSwaPerDpRankAndReclaimsKv) {
+TEST(KVCacheEstimationTest,
+     DeepSeekV41PdDecodeScalesSwaPerDpRankAndReclaimsKv) {
   ModelArgs model_args;
   model_args.model_type("deepseek_v41")
       .n_layers(40)
@@ -1967,5 +2037,107 @@ TEST(KVCacheEstimationTest, CompressedPoolsUseExactBlockBytes) {
   const int64_t available =
       capacity.cache_size_in_bytes() - capacity.linear_cache_size_in_bytes();
   EXPECT_EQ(capacity.n_blocks(), available / block_bytes);
+}
+
+TEST(KVCacheEstimationTest,
+     PrefillLayerwiseLayoutSeparatesHeterogeneousLinearAndFullBuffers) {
+  const std::vector<bool> index_mask = {
+      false, false, false, true, false, false, false, true, false};
+  const PrefillLayerwiseLayout layout = build_prefill_layerwise_layout(
+      /*layers=*/9,
+      /*reuse_window=*/4,
+      /*enable_linear_attention=*/true,
+      /*full_attention_interval=*/4,
+      /*layer_types=*/{},
+      /*has_index_cache=*/true,
+      index_mask);
+
+  // Circular wrap-around window [8, 0, 1, 2] contains 4 consecutive linear
+  // layers across the batch boundary, so 4 linear buffers preserve the full
+  // reuse_window=4 gap during cross-batch overlap.
+  EXPECT_EQ(layout.physical_linear_buffers, 4);
+  EXPECT_EQ(layout.physical_full_buffers, 1);
+  EXPECT_EQ(layout.physical_index_buffers, 1);
+  EXPECT_EQ(layout.buffer_index,
+            (std::vector<int64_t>{0, 1, 2, 0, 3, 0, 1, 0, 2}));
+  EXPECT_EQ(layout.previous_owner_layer,
+            (std::vector<int64_t>{-1, -1, -1, -1, -1, 0, 1, 3, 2}));
+  EXPECT_EQ(layout.shared_layer_ordinal,
+            (std::vector<int64_t>{-1, -1, -1, 0, -1, -1, -1, 1, -1}));
+}
+
+TEST(KVCacheEstimationTest, PrefillLayerwiseLayoutUsesSlidingWindows) {
+  // Layers 1..4 are all linear (4L in [1,2,3,4]), and the wrap-around window
+  // [5,6,7,0] spans F,F,L,F across the batch boundary (3F).
+  const std::vector<std::string> layer_types = {"full_attention",
+                                                "linear_attention",
+                                                "linear_attention",
+                                                "linear_attention",
+                                                "linear_attention",
+                                                "full_attention",
+                                                "full_attention",
+                                                "linear_attention"};
+  const PrefillLayerwiseLayout layout = build_prefill_layerwise_layout(
+      layer_types.size(),
+      /*reuse_window=*/4,
+      /*enable_linear_attention=*/true,
+      /*full_attention_interval=*/4,
+      layer_types,
+      /*has_index_cache=*/true,
+      /*indexer_layer_mask=*/
+      {false, false, false, false, false, true, false, false});
+  EXPECT_EQ(layout.physical_linear_buffers, 4);
+  EXPECT_EQ(layout.physical_full_buffers, 3);
+  // 3 full layers across 3 physical full slots (gcd(3, 3) == 3) keeps the
+  // single indexed full layer on slot 1 across every batch.
+  EXPECT_EQ(layout.full_slot_has_index, (std::vector<char>{0, 1, 0}));
+  EXPECT_EQ(layout.buffer_index,
+            (std::vector<int64_t>{0, 0, 1, 2, 3, 1, 2, 0}));
+  EXPECT_EQ(layout.previous_owner_layer,
+            (std::vector<int64_t>{-1, -1, -1, -1, -1, -1, -1, 1}));
+}
+
+TEST(KVCacheEstimationTest, DecodeDsaHostNopeAndSharedKPoolBudget) {
+  constexpr int64_t kGiB = 1LL << 30;
+  constexpr int64_t kNopeBytes = 512 * sizeof(uint16_t);
+  constexpr int64_t kIndexBlockBytes = 128 * 128 * sizeof(uint16_t);
+  KVCacheCapacity target;
+  target.cache_size_in_bytes(2 * kGiB)
+      .block_size(128)
+      .slot_size(kNopeBytes)
+      .index_cache_sizes(256, kIndexBlockBytes)
+      .num_full_attention_layers(11)
+      .num_indexer_layers(11)
+      .num_linear_state_blocks(16)
+      .linear_cache_size_in_bytes(64LL << 20)
+      .kpool_tail_len(10)
+      .kpool_tail_slot_size(10240);
+
+  apply_decode_dsa_host_budget(target, 512LL << 20, 8);
+  const int64_t hbm_budget = 2 * kGiB - (64LL << 20);
+  const int64_t host_padding = 2 * 11 * (host_page_size() - 1);
+  const int64_t expected_host_limit =
+      ((512LL << 20) - host_padding) / (11 * 128 * kNopeBytes);
+  EXPECT_EQ(target.decode_dsa_host_block_limit(), expected_host_limit);
+  EXPECT_EQ(target.n_blocks(),
+            std::min(expected_host_limit,
+                     (hbm_budget - target.decode_dsa_selection_bytes()) /
+                         (11 * kIndexBlockBytes)));
+  EXPECT_EQ(target.slot_size(), 0);
+
+  ModelArgs draft_args;
+  draft_args.index_kpool(4).index_head_dim(128);
+  KVCacheCapacity draft;
+  draft.cache_size_in_bytes(2 * kGiB)
+      .block_size(128)
+      .slot_size(512)
+      .index_cache_sizes(256, kIndexBlockBytes)
+      .num_full_attention_layers(1)
+      .num_indexer_layers(1)
+      .kpool_tail_len(4)
+      .kpool_tail_slot_size(4096);
+  const SharedKPoolPlan plan = plan_shared_kpool(target, draft, draft_args);
+  EXPECT_LE(plan.target.n_blocks(), expected_host_limit);
+  EXPECT_EQ(plan.target.n_blocks(), plan.draft.n_blocks());
 }
 }  // namespace xllm

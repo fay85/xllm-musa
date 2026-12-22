@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -432,8 +433,8 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
                     std::max<int64_t>(options.num_speculative_tokens, 0));
     const int64_t per_dp_token_budget =
         util::ceil_div(burst_budget, options.dp_size);
-    burst_budget = std::min(
-        burst_budget, std::max(per_dp_token_budget, decode_step_tokens));
+    burst_budget = std::min(burst_budget,
+                            std::max(per_dp_token_budget, decode_step_tokens));
   }
   if (options.instance_role == InstanceRole::PREFILL &&
       options.enable_schedule_overlap) {
@@ -673,6 +674,23 @@ void init_standard_counts(const ModelArgs& model_args,
   }
   const int64_t total_state_bytes =
       gdn_state_bytes + kpool_state_bytes + request_state_bytes;
+  const bool prefill_layerwise = options.prefill_layerwise_reuse_window > 0;
+  const int64_t layers = kv_cache_cap->n_layers();
+  const int64_t host_state_bytes = gdn_state_bytes + kpool_state_bytes;
+  const int64_t alignment_headroom = layers * 4 * host_page_size();
+  int64_t layerwise_device_block_bytes = 0;
+  int64_t state_slot_bytes = total_state_bytes;
+  int64_t block_cost_for_linear = full_cache_block_size_in_bytes;
+  if (prefill_layerwise) {
+    CHECK_EQ(request_state_bytes, 0)
+        << "Prefill layerwise offload does not support PLE request state.";
+    CHECK_GE(options.prefill_layerwise_host_memory_bytes, 0);
+    layerwise_device_block_bytes = prefill_layerwise_device_block_size_in_bytes(
+        model_args, *kv_cache_cap, options.prefill_layerwise_reuse_window);
+    state_slot_bytes = prefill_layerwise_device_state_size_in_bytes(
+        model_args, *kv_cache_cap, options.prefill_layerwise_reuse_window);
+    block_cost_for_linear = layerwise_device_block_bytes;
+  }
   const bool auto_linear_state_slots =
       options.max_linear_state_cache_slots == 0;
   int64_t effective_max_linear_state_cache_slots =
@@ -680,11 +698,11 @@ void init_standard_counts(const ModelArgs& model_args,
   // A positive value is a hard request inside calculate_linear_state_blocks.
   // Clamp a derived value before that call; an explicit flag still fails there.
   if (auto_linear_state_slots && effective_max_linear_state_cache_slots > 0 &&
-      total_state_bytes > 0) {
+      state_slot_bytes > 0) {
     const int64_t budget_slots = std::max<int64_t>(
         max_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
-                                total_state_bytes,
-                                full_cache_block_size_in_bytes) -
+                                state_slot_bytes,
+                                block_cost_for_linear) -
             kPaddingLinearStateBlocks,
         0);
     if (effective_max_linear_state_cache_slots > budget_slots) {
@@ -693,6 +711,27 @@ void init_standard_counts(const ModelArgs& model_args,
                    << " exceed the KV cache budget of " << budget_slots
                    << " slots; clamping to the budget.";
       effective_max_linear_state_cache_slots = budget_slots;
+    }
+  }
+  const int64_t host_cap = options.prefill_layerwise_host_memory_bytes;
+  int64_t max_host_total_slots = 0;
+  if (prefill_layerwise && host_cap > 0 && host_state_bytes > 0) {
+    CHECK_GT(host_cap, alignment_headroom + full_cache_block_size_in_bytes)
+        << "Prefill Host budget is too small: " << host_cap << " bytes for "
+        << alignment_headroom << " bytes of alignment and one KV block.";
+    max_host_total_slots =
+        (host_cap - alignment_headroom - full_cache_block_size_in_bytes) /
+        host_state_bytes;
+    if (auto_linear_state_slots && effective_max_linear_state_cache_slots > 0) {
+      const int64_t host_budget_slots = std::max<int64_t>(
+          max_host_total_slots - kPaddingLinearStateBlocks, 0);
+      if (effective_max_linear_state_cache_slots > host_budget_slots) {
+        LOG(WARNING) << "Derived linear-state cache slots "
+                     << effective_max_linear_state_cache_slots
+                     << " exceed the Prefill Host budget of "
+                     << host_budget_slots << " slots; clamping to the budget.";
+        effective_max_linear_state_cache_slots = host_budget_slots;
+      }
     }
   }
 #if defined(USE_NPU)
@@ -717,8 +756,8 @@ void init_standard_counts(const ModelArgs& model_args,
 #endif
   int64_t num_linear_state_blocks =
       calculate_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
-                                    total_state_bytes,
-                                    full_cache_block_size_in_bytes,
+                                    state_slot_bytes,
+                                    block_cost_for_linear,
                                     effective_max_linear_state_cache_slots);
   // Decode with prefix cache asks for ceil(1.5 * max_seqs_per_batch) live
   // slots. Keep that request only when it is smaller than the proportional
@@ -726,12 +765,18 @@ void init_standard_counts(const ModelArgs& model_args,
   if (auto_linear_state_slots &&
       options.instance_role == InstanceRole::DECODE &&
       options.enable_prefix_cache && options.max_seqs_per_batch > 0 &&
-      total_state_bytes > 0) {
+      state_slot_bytes > 0) {
     const int64_t ratio_blocks =
         proportional_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
-                                         total_state_bytes,
-                                         full_cache_block_size_in_bytes);
+                                         state_slot_bytes,
+                                         block_cost_for_linear);
     num_linear_state_blocks = std::min(num_linear_state_blocks, ratio_blocks);
+  }
+  if (prefill_layerwise && auto_linear_state_slots && host_cap > 0 &&
+      host_state_bytes > 0) {
+    num_linear_state_blocks = std::min(
+        num_linear_state_blocks,
+        std::max<int64_t>(max_host_total_slots, kPaddingLinearStateBlocks));
   }
 #if defined(USE_NPU)
   if (is_qwen3_5_target_model_type(model_args.model_type()) &&
@@ -743,46 +788,37 @@ void init_standard_counts(const ModelArgs& model_args,
 #endif
   kv_cache_cap->num_linear_state_blocks(num_linear_state_blocks);
   kv_cache_cap->linear_cache_size_in_bytes(
-      kv_cache_cap->num_linear_state_blocks() * total_state_bytes);
+      kv_cache_cap->num_linear_state_blocks() * state_slot_bytes);
   const int64_t available_full_cache_size_in_bytes =
       kv_cache_cap->cache_size_in_bytes() -
       kv_cache_cap->linear_cache_size_in_bytes();
-  if (total_state_bytes > 0) {
+  if (state_slot_bytes > 0) {
     CHECK_GT(kv_cache_cap->cache_size_in_bytes(),
              kv_cache_cap->linear_cache_size_in_bytes())
         << "failed to reserve linear state cache for linear-attention "
            "layers: "
         << "max_seqs_per_batch (" << options.max_seqs_per_batch
         << ") is too large. Please reduce max_seqs_per_batch to less than "
-        << kv_cache_cap->cache_size_in_bytes() / total_state_bytes - 2;
+        << kv_cache_cap->cache_size_in_bytes() / state_slot_bytes - 2;
   }
   CHECK_GT(available_full_cache_size_in_bytes, 0)
       << "no memory left for full-attention kv cache after reserving linear "
          "state cache";
-  if (options.prefill_layerwise_num_buffers > 0) {
-    CHECK_EQ(kv_cache_cap->num_linear_attention_layers(), 0);
-    CHECK_EQ(kv_cache_cap->kpool_tail_slot_size(), 0);
-    const int64_t layers = kv_cache_cap->n_layers();
-    const int32_t buffers = options.prefill_layerwise_num_buffers;
-    CHECK_LE(buffers, layers);
-    const int64_t device_block_bytes =
-        prefill_layerwise_device_block_size_in_bytes(
-            model_args, *kv_cache_cap, buffers);
+  if (prefill_layerwise) {
     const int64_t device_blocks =
-        available_full_cache_size_in_bytes / device_block_bytes;
-    // Every layer, including resident layer 0, keeps a complete Host mirror.
-    // Reserve one rounding unit for K, V, INDEX and INDEX_SCALE per layer.
-    const int64_t alignment_headroom = layers * 4 * host_page_size();
-    const int64_t host_cap = options.prefill_layerwise_host_memory_bytes;
-    CHECK_GE(host_cap, 0);
+        available_full_cache_size_in_bytes / layerwise_device_block_bytes;
+    // Every layer keeps a complete Host mirror.
+    // Reserve rounding headroom for up to 4 cache planes per layer.
+    const int64_t host_state_total = num_linear_state_blocks * host_state_bytes;
     int64_t blocks = device_blocks;
     if (host_cap > 0) {
-      CHECK_GT(host_cap, alignment_headroom)
+      CHECK_GT(host_cap, alignment_headroom + host_state_total)
           << "Prefill Host budget is too small: " << host_cap << " bytes for "
-          << alignment_headroom << " bytes of alignment.";
-      blocks = std::min(
-          blocks,
-          (host_cap - alignment_headroom) / full_cache_block_size_in_bytes);
+          << alignment_headroom << " bytes of alignment and "
+          << host_state_total << " bytes of linear state.";
+      blocks = std::min(blocks,
+                        (host_cap - alignment_headroom - host_state_total) /
+                            full_cache_block_size_in_bytes);
     }
     kv_cache_cap->n_blocks(blocks);
   } else if (options.layerwise_split_size > 1) {
@@ -797,6 +833,24 @@ void init_standard_counts(const ModelArgs& model_args,
                            full_cache_block_size_in_bytes);
   }
   CHECK_GT(kv_cache_cap->n_blocks(), 0) << "no n_blocks for kv cache";
+}
+
+PrefillLayerwiseLayout resolve_prefill_layerwise_layout(
+    const ModelArgs& model_args,
+    const KVCacheCapacity& kv_cache_cap,
+    int32_t reuse_window) {
+  const int64_t layers = kv_cache_cap.n_layers();
+  CHECK_GT(layers, 0) << "n_layers=" << layers;
+  const std::vector<bool> index_mask =
+      resolve_indexer_cache_enabled_layers(model_args, layers);
+  return build_prefill_layerwise_layout(
+      layers,
+      reuse_window,
+      kv_cache_cap.num_linear_attention_layers() > 0,
+      model_args.full_attention_interval(),
+      model_args.layer_types(),
+      kv_cache_cap.index_slot_size() > 0,
+      index_mask);
 }
 
 }  // namespace
@@ -865,9 +919,9 @@ bool cache_block_counts_from_proto(const proto::CacheBlockCounts& message,
   return true;
 }
 
-SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
-                                  KVCacheCapacity draft_cap,
-                                  const ModelArgs& draft_args) {
+void sync_kpool_draft_state_capacity(const KVCacheCapacity& target_cap,
+                                     KVCacheCapacity& draft_cap,
+                                     const ModelArgs& draft_args) {
   CHECK_EQ(target_cap.block_size(), draft_cap.block_size());
   CHECK_GT(target_cap.kpool_tail_slot_size(), 0);
   CHECK_GT(draft_cap.kpool_tail_slot_size(), 0);
@@ -885,8 +939,15 @@ SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
       .linear_cache_size_in_bytes(draft_cap.num_indexer_layers() *
                                   target_cap.num_linear_state_blocks() *
                                   draft_slot_bytes);
+}
+
+SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
+                                  KVCacheCapacity draft_cap,
+                                  const ModelArgs& draft_args) {
+  sync_kpool_draft_state_capacity(target_cap, draft_cap, draft_args);
   const int64_t state_bytes = target_cap.linear_cache_size_in_bytes() +
-                              draft_cap.linear_cache_size_in_bytes();
+                              draft_cap.linear_cache_size_in_bytes() +
+                              target_cap.decode_dsa_selection_bytes();
   const int64_t budget = std::min(target_cap.cache_size_in_bytes(),
                                   draft_cap.cache_size_in_bytes());
   CHECK_GT(budget, state_bytes)
@@ -894,7 +955,10 @@ SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
   const int64_t block_bytes =
       standard_full_cache_block_size_in_bytes(target_cap) +
       standard_full_cache_block_size_in_bytes(draft_cap);
-  const int64_t n_blocks = (budget - state_bytes) / block_bytes;
+  int64_t n_blocks = (budget - state_bytes) / block_bytes;
+  if (target_cap.decode_dsa_host_block_limit() > 0) {
+    n_blocks = std::min(n_blocks, target_cap.decode_dsa_host_block_limit());
+  }
   CHECK_GT(n_blocks, 0) << "no memory for a shared KPool block";
   target_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
   draft_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
@@ -1196,32 +1260,36 @@ estimate_speculative_full_attention_block_cost(
 void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
                                   int64_t host_budget_bytes,
                                   int64_t selection_rows) {
+  constexpr int64_t kNopeLatentBytes = 512 * sizeof(uint16_t);
   constexpr int64_t kRopeLatentBytes = (512 + 64) * sizeof(uint16_t);
-  constexpr int64_t kLatentSelectionBytesPerLayer =
-      kDecodeDsaSelectionTokens * kRopeLatentBytes;
   constexpr char kSelectionBudgetError[] =
       "Decode DSA selection buffers exceed the available HBM budget.";
   const int64_t layers = capacity.num_full_attention_layers();
   const int64_t index_layers = capacity.num_indexer_layers();
-  const int64_t hbm_budget_bytes = capacity.cache_size_in_bytes();
+  const int64_t latent_bytes = capacity.slot_size();
+  const bool is_rope = latent_bytes == kRopeLatentBytes;
+  const int64_t hbm_budget_bytes =
+      capacity.cache_size_in_bytes() - capacity.linear_cache_size_in_bytes();
   CHECK_GT(layers, 0);
   CHECK_GT(index_layers, 0);
   CHECK_EQ(capacity.block_size(), 128);
-  CHECK_EQ(capacity.slot_size(), kRopeLatentBytes);
-  CHECK_EQ(capacity.linear_cache_size_in_bytes(), 0);
+  CHECK(latent_bytes == kNopeLatentBytes || latent_bytes == kRopeLatentBytes)
+      << "Unsupported Decode DSA Host KV latent bytes: " << latent_bytes;
   CHECK_GT(selection_rows, 0);
   CHECK_GT(hbm_budget_bytes, 0) << kSelectionBudgetError;
 
+  const int64_t latent_selection_bytes_per_layer =
+      kDecodeDsaSelectionTokens * latent_bytes;
   const int64_t selection_pages =
       kDecodeDsaSelectionTokens / capacity.block_size();
   const int64_t index_selection_bytes_per_layer =
       (6 * kDecodeDsaSelectionTokens + selection_pages + 2) * sizeof(int32_t);
   const int64_t max_selection_row_bytes =
       (hbm_budget_bytes - 1) / selection_rows;
-  CHECK_LE(layers, max_selection_row_bytes / kLatentSelectionBytesPerLayer)
+  CHECK_LE(layers, max_selection_row_bytes / latent_selection_bytes_per_layer)
       << kSelectionBudgetError;
   const int64_t latent_selection_row_bytes =
-      layers * kLatentSelectionBytesPerLayer;
+      layers * latent_selection_bytes_per_layer;
   CHECK_LE(index_layers,
            (max_selection_row_bytes - latent_selection_row_bytes) /
                index_selection_bytes_per_layer)
@@ -1232,8 +1300,9 @@ void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
   const int64_t selection_bytes = selection_rows * selection_row_bytes;
 
   const int64_t host_block_bytes =
-      layers * capacity.block_size() * kRopeLatentBytes;
-  const int64_t host_padding = 4 * layers * (host_page_size() - 1);
+      layers * capacity.block_size() * latent_bytes;
+  const int64_t host_padding =
+      (is_rope ? 4 : 2) * layers * (host_page_size() - 1);
   CHECK_GT(host_budget_bytes, host_padding);
   const int64_t host_blocks = std::min<int64_t>(
       (host_budget_bytes - host_padding) / host_block_bytes,
@@ -1257,39 +1326,145 @@ void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
             << ", index_block_bytes=" << device_block_bytes;
 }
 
+PrefillLayerwiseLayout build_prefill_layerwise_layout(
+    int64_t layers,
+    int32_t reuse_window,
+    bool enable_linear_attention,
+    int64_t full_attention_interval,
+    const std::vector<std::string>& layer_types,
+    bool has_index_cache,
+    const std::vector<bool>& indexer_layer_mask) {
+  CHECK_GT(layers, 0) << "layers=" << layers;
+  CHECK_GT(reuse_window, 0) << "reuse_window=" << reuse_window;
+  CHECK(indexer_layer_mask.empty() ||
+        indexer_layer_mask.size() == static_cast<size_t>(layers));
+  PrefillLayerwiseLayout layout;
+  layout.layer_is_linear.resize(static_cast<size_t>(layers), 0);
+  layout.buffer_index.assign(static_cast<size_t>(layers), 0);
+  layout.previous_owner_layer.assign(static_cast<size_t>(layers), -1);
+  layout.shared_layer_ordinal.assign(static_cast<size_t>(layers), -1);
+
+  // The busiest circular window (wrapping from the tail layers of one batch
+  // into the leading layers of the next batch) determines how many banks each
+  // kind needs so cross-batch overlap also maintains a full reuse_window gap.
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    layout.layer_is_linear[static_cast<size_t>(layer)] =
+        enable_linear_attention &&
+        is_linear_attention_layer(layer, full_attention_interval, layer_types);
+  }
+  const int64_t window = std::min<int64_t>(reuse_window, layers);
+  int64_t linear_in_window = 0;
+  for (int64_t step = 0; step < layers + window - 1; ++step) {
+    linear_in_window +=
+        layout.layer_is_linear[static_cast<size_t>(step % layers)];
+    if (step >= window) {
+      linear_in_window -=
+          layout.layer_is_linear[static_cast<size_t>((step - window) % layers)];
+    }
+    if (step >= window - 1) {
+      layout.physical_linear_buffers =
+          std::max(layout.physical_linear_buffers, linear_in_window);
+      layout.physical_full_buffers =
+          std::max(layout.physical_full_buffers, window - linear_in_window);
+    }
+  }
+  std::vector<int64_t> last_full_owner(
+      static_cast<size_t>(layout.physical_full_buffers), -1);
+  std::vector<int64_t> last_linear_owner(
+      static_cast<size_t>(layout.physical_linear_buffers), -1);
+  layout.full_slot_has_index.assign(
+      static_cast<size_t>(layout.physical_full_buffers), 0);
+
+  int64_t full_ordinal = 0;
+  int64_t linear_ordinal = 0;
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    const size_t layer_idx = static_cast<size_t>(layer);
+    if (layout.layer_is_linear[layer_idx]) {
+      const int64_t slot = linear_ordinal % layout.physical_linear_buffers;
+      layout.buffer_index[layer_idx] = slot;
+      layout.previous_owner_layer[layer_idx] =
+          last_linear_owner[static_cast<size_t>(slot)];
+      last_linear_owner[static_cast<size_t>(slot)] = layer;
+      ++linear_ordinal;
+    } else {
+      layout.shared_layer_ordinal[layer_idx] = full_ordinal;
+      const int64_t slot = full_ordinal % layout.physical_full_buffers;
+      layout.buffer_index[layer_idx] = slot;
+      layout.previous_owner_layer[layer_idx] =
+          last_full_owner[static_cast<size_t>(slot)];
+      last_full_owner[static_cast<size_t>(slot)] = layer;
+      ++full_ordinal;
+    }
+  }
+  if (has_index_cache && layout.physical_full_buffers > 0) {
+    // Dynamic cross-batch slot rotation advances the full-attention cursor by
+    // full_ordinal (mod physical_full_buffers) after each batch. A full layer
+    // at ordinal k can therefore visit every slot congruent to k modulo
+    // gcd(full_ordinal, physical_full_buffers), so all slots in its orbit must
+    // carry index (and kPool tail) tensors.
+    const int64_t orbit_stride =
+        std::gcd(full_ordinal, layout.physical_full_buffers);
+    int64_t current_full = 0;
+    for (int64_t layer = 0; layer < layers; ++layer) {
+      const size_t layer_idx = static_cast<size_t>(layer);
+      if (layout.layer_is_linear[layer_idx]) {
+        continue;
+      }
+      const bool uses_index =
+          indexer_layer_mask.empty() || indexer_layer_mask[layer_idx];
+      if (uses_index) {
+        for (int64_t slot = current_full % orbit_stride;
+             slot < layout.physical_full_buffers;
+             slot += orbit_stride) {
+          layout.full_slot_has_index[static_cast<size_t>(slot)] = 1;
+        }
+      }
+      ++current_full;
+    }
+  }
+  layout.physical_index_buffers = std::count(
+      layout.full_slot_has_index.begin(), layout.full_slot_has_index.end(), 1);
+  return layout;
+}
+
 int64_t prefill_layerwise_device_block_size_in_bytes(
     const ModelArgs& model_args,
     const KVCacheCapacity& kv_cache_cap,
-    int32_t num_buffers) {
-  CHECK_GT(num_buffers, 0) << "num_buffers=" << num_buffers;
+    int32_t reuse_window) {
+  CHECK_GT(reuse_window, 0) << "reuse_window=" << reuse_window;
   CHECK_GT(kv_cache_cap.block_size(), 0)
       << "block_size=" << kv_cache_cap.block_size();
   CHECK_GT(kv_cache_cap.slot_size(), 0)
       << "slot_size=" << kv_cache_cap.slot_size();
-  const int64_t layers = kv_cache_cap.n_layers();
-  CHECK_GT(layers, 0) << "n_layers=" << layers;
-  const std::vector<bool> index_mask =
-      resolve_indexer_cache_enabled_layers(model_args, layers);
-  const std::vector<char> index_slots = prefill_layerwise_index_slots(
-      layers, num_buffers, kv_cache_cap.index_slot_size() > 0, index_mask);
-  const int64_t physical_index_buffers =
-      std::count(index_slots.begin(), index_slots.end(), 1);
+  const PrefillLayerwiseLayout layout =
+      resolve_prefill_layerwise_layout(model_args, kv_cache_cap, reuse_window);
   // index_block_size() already includes quantized indexer scale bytes;
   // scale_slot_size() describes main-KV quantization, excluded by eligibility.
   const int64_t device_block_bytes =
-      static_cast<int64_t>(index_slots.size()) * kv_cache_cap.block_size() *
+      layout.physical_full_buffers * kv_cache_cap.block_size() *
           kv_cache_cap.slot_size() +
-      physical_index_buffers * kv_cache_cap.index_block_size();
+      layout.physical_index_buffers * kv_cache_cap.index_block_size();
   CHECK_GT(device_block_bytes, 0)
       << "Prefill layerwise Device slot bytes must be positive.";
   return device_block_bytes;
+}
+
+int64_t prefill_layerwise_device_state_size_in_bytes(
+    const ModelArgs& model_args,
+    const KVCacheCapacity& kv_cache_cap,
+    int32_t reuse_window) {
+  CHECK_GT(reuse_window, 0) << "reuse_window=" << reuse_window;
+  const PrefillLayerwiseLayout layout =
+      resolve_prefill_layerwise_layout(model_args, kv_cache_cap, reuse_window);
+  return layout.physical_linear_buffers * kv_cache_cap.linear_slot_size() +
+         layout.physical_index_buffers * kv_cache_cap.kpool_tail_slot_size();
 }
 
 PrefillLayerwiseSpecPlan prefill_layerwise_blocks_with_draft(
     const ModelArgs& target_model_args,
     const KVCacheCapacity& target_capacity,
     const KVCacheCapacity& draft_capacity,
-    int32_t num_buffers,
+    int32_t reuse_window,
     int32_t draft_replicated_block_pages,
     bool draft_body_uses_tp1,
     bool draft_manages_own_kv_shape) {
@@ -1301,7 +1476,7 @@ PrefillLayerwiseSpecPlan prefill_layerwise_blocks_with_draft(
       << "draft_replicated_block_pages=" << draft_replicated_block_pages;
   const int64_t target_device_block_bytes =
       prefill_layerwise_device_block_size_in_bytes(
-          target_model_args, target_capacity, num_buffers);
+          target_model_args, target_capacity, reuse_window);
   const SpeculativeFullAttentionBlockCost cost =
       estimate_speculative_full_attention_block_cost(
           target_capacity,
@@ -1319,16 +1494,18 @@ PrefillLayerwiseSpecPlan prefill_layerwise_blocks_with_draft(
   CHECK_GT(combined_device_block_bytes, 0)
       << "target_device_block_bytes=" << target_device_block_bytes
       << ", draft_device_block_bytes=" << draft_device_block_bytes;
-  const int64_t available_device_bytes =
-      target_capacity.cache_size_in_bytes() -
-      target_capacity.linear_cache_size_in_bytes() - window_bytes;
+  const int64_t state_reserve_bytes =
+      target_capacity.linear_cache_size_in_bytes() +
+      draft_capacity.linear_cache_size_in_bytes();
+  const int64_t available_device_bytes = target_capacity.cache_size_in_bytes() -
+                                         state_reserve_bytes - window_bytes;
   CHECK_GT(available_device_bytes, 0)
       << "No Device memory left for target/draft KV cache.";
   const int64_t n_blocks =
       std::min(target_capacity.n_blocks(),
                available_device_bytes / combined_device_block_bytes);
   return {n_blocks,
-          target_capacity.linear_cache_size_in_bytes() + window_bytes +
+          state_reserve_bytes + window_bytes +
               n_blocks * combined_device_block_bytes};
 }
 

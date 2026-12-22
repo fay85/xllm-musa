@@ -88,7 +88,7 @@ HostCacheTopology build_host_cache_topology(
     int32_t kv_split_size,
     uint32_t probe_worker_rank,
     const CacheBlockCounts* hbm = nullptr,
-    int32_t prefill_layerwise_num_buffers = 0);
+    int32_t prefill_layerwise_reuse_window = 0);
 
 HostCacheTopology build_host_cache_topology(
     const runtime::Options& options,

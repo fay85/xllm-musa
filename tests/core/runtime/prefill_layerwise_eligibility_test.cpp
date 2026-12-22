@@ -265,13 +265,43 @@ TEST(PrefillLayerwiseEligibilityTest, FactoryScopesSupportedSpeculation) {
   EXPECT_FALSE(build_prefill_layerwise_eligibility(
                    options, "glm_moe_dsa", /*model_impl=*/"native")
                    .supported_speculative_target);
+  EXPECT_TRUE(build_prefill_layerwise_eligibility(
+                  options, "glm5_next", /*model_impl=*/"python")
+                  .supported_speculative_target);
+  EXPECT_TRUE(build_prefill_layerwise_eligibility(
+                  options, "glm5_3_flash", /*model_impl=*/"python")
+                  .supported_speculative_target);
   EXPECT_FALSE(build_prefill_layerwise_eligibility(
-                   options, "glm5_next", /*model_impl=*/"python")
+                   options, "qwen3_5", /*model_impl=*/"python")
                    .supported_speculative_target);
   options.speculative_algorithm("Suffix");
   EXPECT_FALSE(build_prefill_layerwise_eligibility(
                    options, "glm_moe_dsa", /*model_impl=*/"python")
                    .supported_speculative_target);
+}
+
+TEST(PrefillLayerwiseEligibilityTest, AdmitsGlm5NextPlainAndDflash2) {
+  runtime::Options options;
+  options.backend("llm")
+      .task_type("generate")
+      .npu_kernel_backend("TORCH")
+      .enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL)
+      .kv_cache_transfer_mode("PUSH")
+      .kv_cache_dtype("auto");
+  for (const char* model_type : {"glm5_next", "glm5_3_flash"}) {
+    PrefillLayerwiseEligibility plain =
+        build_prefill_layerwise_eligibility(options, model_type, "python");
+    plain.npu = true;
+    EXPECT_EQ(plain.error(), std::nullopt);
+
+    runtime::Options spec_options = options;
+    spec_options.speculative_algorithm("DFlash2").num_speculative_tokens(3);
+    PrefillLayerwiseEligibility spec =
+        build_prefill_layerwise_eligibility(spec_options, model_type, "python");
+    spec.npu = true;
+    EXPECT_EQ(spec.error(), std::nullopt);
+  }
 }
 
 }  // namespace

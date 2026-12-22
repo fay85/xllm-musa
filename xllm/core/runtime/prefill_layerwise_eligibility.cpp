@@ -54,7 +54,8 @@ PrefillLayerwiseEligibility build_prefill_layerwise_eligibility(
                                        options.num_speculative_tokens() > 0;
   const std::string_view algorithm = options.speculative_algorithm();
   eligibility.supported_speculative_target =
-      model_type == "glm_moe_dsa" && eligibility.python_model &&
+      is_prefill_layerwise_supported_model_type(model_type) &&
+      eligibility.python_model &&
       (SpeculativeConfig::is_dflash_algorithm(algorithm) ||
        SpeculativeConfig::is_dflash2_algorithm(algorithm) ||
        SpeculativeConfig::is_mtp_algorithm(algorithm));

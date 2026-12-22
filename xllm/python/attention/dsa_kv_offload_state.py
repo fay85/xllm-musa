@@ -75,7 +75,8 @@ class DsaKvOffloadState:
         self.capacity = capacity
         self.enabled = False
         self.rope_dim = 0
-        self.plan_owners: tuple[int, ...] = ()
+        self.layer_ids: tuple[int, ...] = ()
+        self.plan_owners: dict[int, int] = {}
         self.layers: dict[int, DsaKvLayerState] = {}
         self.resident_rows: ResidentRows | None = None
         self.active_rows: tuple[int, ...] = ()
@@ -127,7 +128,12 @@ class DsaKvOffloadState:
 
     def require_complete_step(self) -> None:
         """A shared layer cannot inherit hits from a forward it never served."""
-        if self.rope_dim and 0 <= self.last_layer < len(self.plan_owners) - 1:
+        if (
+            self.rope_dim
+            and self.last_layer >= 0
+            and self.layer_ids
+            and self.last_layer != self.layer_ids[-1]
+        ):
             raise RuntimeError(
                 "RoPE KV offloading forwards must execute every configured full/shared layer before the next step."
             )
@@ -160,7 +166,7 @@ class DsaKvOffloadState:
             if self.rope_dim
             else None
         )
-        if self.rope_dim and self.plan_owners[layer_id] != layer_id:
+        if self.rope_dim and self.plan_owners.get(layer_id, layer_id) != layer_id:
             state = DsaKvLayerState(selection, selection_rope)
         else:
             shape = (capacity, 1, SELECTION_CAPACITY)

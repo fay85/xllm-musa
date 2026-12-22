@@ -1611,6 +1611,11 @@ HostKVLoadTask HierarchyKVCacheTransfer::submit_kv_load_async(
       });
   const bool progressive =
       host_backed != cache_domains_.end() && !request.target_mappings.empty();
+  const bool has_linear_host_backed =
+      progressive && (host_backed->kv_cache_shape.has_conv_cache_shape() ||
+                      host_backed->host_layout->has_linear_group());
+  const bool local_restore_participant =
+      progressive && (host_backed->restore_owner || has_linear_host_backed);
   // Registration is finalized and shutdown drains tasks before releasing the
   // domains that hold the callbacks.
   const RestoreCallbacks* callbacks =
@@ -1622,7 +1627,7 @@ HostKVLoadTask HierarchyKVCacheTransfer::submit_kv_load_async(
   if (progressive && !handle.rejected) {
     handle.host_backed_restore = std::make_shared<HostBackedKVRestore>(
         HostBackedKVRestore{host_backed->host_layout, request.target_mappings});
-    if (host_backed->restore_owner) {
+    if (local_restore_participant) {
       handle.target_layer_ready = [callbacks, batch_id](int64_t layer) {
         callbacks->layer_ready(batch_id, layer);
       };
@@ -1651,7 +1656,7 @@ HostKVLoadTask HierarchyKVCacheTransfer::submit_kv_load_async(
     std::lock_guard<std::mutex> lock(mutex_);
     if (handle.rejected) {
       handle.synchronizer->abort();
-      if (host_backed->restore_owner) {
+      if (local_restore_participant) {
         // A peer may have accepted the same registration and entered cleanup.
         // Retire this rejected restore after earlier H2H tasks.
         callbacks->register_restore(batch_id, /*transfers=*/{});

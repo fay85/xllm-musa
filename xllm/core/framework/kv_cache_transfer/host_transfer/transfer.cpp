@@ -76,9 +76,15 @@ bool valid_mappings(const HostKVLayout& layout,
 bool valid_host_backed_layout(const HostKVLayout& layout) {
   for (const auto& group : layout.groups()) {
     for (const auto& layer : group.layers) {
+      if (layer.block_type != BlockType::KV &&
+          layer.block_type != BlockType::LINEAR) {
+        LOG(ERROR) << "Host-backed Device copy requires CPU KV or LINEAR "
+                      "planes.";
+        return false;
+      }
       for (const auto& [role, tensor] : layer.device_roles) {
-        if (!tensor.is_cpu() || layer.block_type != BlockType::KV) {
-          LOG(ERROR) << "Host-backed Device copy requires CPU KV planes.";
+        if (!tensor.is_cpu()) {
+          LOG(ERROR) << "Host-backed Device copy requires CPU planes.";
           return false;
         }
       }
@@ -169,11 +175,28 @@ class HostToHostKVTransfer final : public HostKVTransfer {
   bool copy_if_owner(
       const std::vector<HostKVMapping>& mappings,
       const std::function<void(int64_t)>& layer_ready = {}) const {
-    if (!restore_owner_ || mappings.empty()) {
+    if (mappings.empty()) {
+      return true;
+    }
+    if (restore_owner_) {
+      return copy_host_backed_device_blocks(
+          layout(), mappings, /*is_load=*/true, layer_ready);
+    }
+    const bool has_linear = std::any_of(
+        mappings.begin(), mappings.end(), [this](const HostKVMapping& mapping) {
+          const HostKVGroupLayout* group =
+              layout().find_group(mapping.group_id);
+          return group != nullptr && is_linear_group(*group);
+        });
+    if (!has_linear && !layer_ready) {
       return true;
     }
     return copy_host_backed_device_blocks(
-        layout(), mappings, /*is_load=*/true, layer_ready);
+        layout(),
+        mappings,
+        /*is_load=*/true,
+        layer_ready,
+        [](BlockType type) { return type == BlockType::LINEAR; });
   }
 
   std::unique_ptr<Stream> current_stream() const {
@@ -419,7 +442,8 @@ bool copy_host_backed_device_blocks(
     const HostKVLayout& layout,
     const std::vector<HostKVMapping>& mappings,
     bool is_load,
-    const std::function<void(int64_t)>& layer_ready) {
+    const std::function<void(int64_t)>& layer_ready,
+    const std::function<bool(BlockType)>& should_copy) {
   std::unordered_set<BlockKey, BlockKeyHash> destinations;
   destinations.reserve(mappings.size());
   if (!valid_mappings(layout, mappings, is_load, destinations) ||
@@ -429,7 +453,12 @@ bool copy_host_backed_device_blocks(
   const auto copy_block = [&](const HostKVGroupLayout& group,
                               const HostKVLayerLayout& layer,
                               const HostKVMapping& mapping) {
-    for (const auto& [role, device_tensor] : layer.device_roles) {
+    if (should_copy && !should_copy(layer.block_type)) {
+      return;
+    }
+    const BlockTypeTensorMap device_tensors =
+        get_device_transfer_tensors(layer, mapping.checkpoint_row);
+    for (const auto& [role, device_tensor] : device_tensors) {
       if (!is_load && group.offload_read_only_roles.contains(role)) {
         continue;
       }

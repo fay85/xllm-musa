@@ -214,7 +214,8 @@ void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
         py::hasattr(py_executor_, "supports_request_state_binding") &&
         py_executor_.attr("supports_request_state_binding")().cast<bool>();
     const bool supports_decode_host_kv =
-        device_.is_privateuseone() && args_.model_type() == "glm_moe_dsa";
+        device_.is_privateuseone() && (args_.model_type() == "glm_moe_dsa" ||
+                                       is_glm5_next_target_model(args_));
     for (const auto& kv : kv_caches) {
       const auto key = kv.get_k_cache();
       if (supports_decode_host_kv && key.defined() && key.device().is_cpu()) {
@@ -243,7 +244,7 @@ void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
       py_executor_.attr("bind_kv_caches")(
           kv_caches_py,
           py::make_tuple(runtime::get_dsa_decode_selection_rows(options_),
-                         args_.index_topk(),
+                         effective_index_topk(args_),
                          kDecodeDsaSelectionTokens,
                          options_.block_size()),
           **kwargs);

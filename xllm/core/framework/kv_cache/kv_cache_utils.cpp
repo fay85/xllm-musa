@@ -100,6 +100,7 @@ class DsaDecodeHostKVAllocator final : public KVCacheTensorAllocator {
     const uintptr_t base = reinterpret_cast<uintptr_t>(allocation);
     void* address = reinterpret_cast<void*>(
         base + (alignment - base % alignment) % alignment);
+    prefault_host_pages(address, mapped_bytes);
     void* alias = nullptr;
     CHECK_EQ(aclrtHostRegister(
                  address, mapped_bytes, ACL_HOST_REGISTER_MAPPED, &alias),
@@ -190,35 +191,20 @@ bool KVCacheCreateOptions::mla_packed_c8() const {
   return util::enable_mla_packed_c8(enable_kv_cache_quant(), model_type());
 }
 
-bool is_linear_attention_layer(int64_t layer_idx,
-                               int64_t full_attention_interval,
-                               const std::vector<std::string>& layer_types) {
-  if (!layer_types.empty()) {
-    if (layer_idx < 0 ||
-        layer_idx >= static_cast<int64_t>(layer_types.size())) {
-      return false;
-    }
-    const std::string& layer_type = layer_types[static_cast<size_t>(layer_idx)];
-    // Full, sparse and sliding attention use paged KV, not Conv/SSM state.
-    if (is_paged_kv_layer_type(layer_type)) {
-      return false;
-    }
-    // Only an explicit linear marker flips the layer to the conv/ssm cache.
-    // Unknown tags defer to the interval heuristic below instead of guessing
-    // linear — a wrong guess flips the whole KV layout and corrupts serving.
-    if (layer_type == "linear_attention") {
-      return true;
-    }
-  }
-  if (full_attention_interval <= 1) {
-    return false;
-  }
-  return (layer_idx + 1) % full_attention_interval != 0;
-}
-
 bool use_npu_nz_kv_cache_layout(const std::string& model_type) {
   return (model_type == "deepseek_v3" || model_type == "deepseek_v3_mtp") &&
          ::xllm::KVCacheConfig::get_instance().enable_prefix_cache();
+}
+
+void reset_kpool_tail_cold(const torch::Tensor& kpool_tail, int64_t gate_axis) {
+  CHECK(kpool_tail.defined());
+  CHECK_GE(gate_axis, 0);
+  CHECK_LT(gate_axis, kpool_tail.dim());
+  kpool_tail.zero_();
+#if defined(USE_NPU)
+  kpool_tail.select(gate_axis, /*index=*/1)
+      .fill_(-std::numeric_limits<float>::infinity());
+#endif
 }
 
 KVCacheTensors create_kv_cache_tensors(
@@ -317,10 +303,7 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
               torch::dtype(torch::kFloat32).device(create_options.device())),
           npu_format_type);
     }
-    // A finite gate marks a circular-tail row as initialized. Invalid or
-    // unwritten rows stay at -inf so pool completion can reject stale slots.
-    tensors.kpool_tail.select(/*dim=*/1, /*index=*/1)
-        .fill_(-std::numeric_limits<float>::infinity());
+    reset_kpool_tail_cold(tensors.kpool_tail, /*gate_axis=*/1);
 #else
     tensors.kpool_tail = alloc_cache_tensor(KVCacheTensorRole::KPOOL_TAIL,
                                             kv_cache_shape.kpool_tail_shape(),
@@ -842,6 +825,18 @@ torch::Tensor fold_tensor_rows_for_transfer(const torch::Tensor& tensor,
   const std::vector<int64_t> folded_shape = fold_shape_for_host_transfer(
       tensor.sizes().vec(), role, replicated_block_pages);
   return tensor.view(folded_shape);
+}
+
+void prefault_host_pages(void* address, size_t bytes) {
+  if (address == nullptr || bytes == 0) {
+    return;
+  }
+  const size_t page_size = static_cast<size_t>(host_page_size());
+  volatile uint8_t* cursor = static_cast<volatile uint8_t*>(address);
+  for (size_t offset = 0; offset < bytes; offset += page_size) {
+    cursor[offset] = 0;
+  }
+  cursor[bytes - 1] = 0;
 }
 
 void create_host_page_aligned_tensor(const std::vector<int64_t>& dims,

@@ -238,9 +238,12 @@ TEST(LinearStateRestoreTest, BatchInPlaceRestoresExpandedMixedRows) {
   expected_ssm[12].copy_(expected_ssm[15]);
   std::vector<int64_t> validity_mask = {0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1};
 
+  auto mask_only = validity_mask;
+  update_linear_state_validity_mask({1, 2, 0, 4}, {3, 2, 0, 5}, mask_only, 6);
   restore_linear_state_slots(
       cache.kv_caches, {1, 2, 0, 4}, {3, 2, 0, 5}, validity_mask, false);
 
+  EXPECT_EQ(mask_only, validity_mask);
   EXPECT_EQ(validity_mask,
             std::vector<int64_t>({1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1}));
   EXPECT_TRUE(torch::equal(cache.conv_cache, expected_conv));

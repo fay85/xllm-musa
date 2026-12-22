@@ -582,7 +582,32 @@ class TestCreateAttentionBackend:
             create=True,
         ):
             executor.bind_kv_caches(caches, (1, 2048, 2176, 128))
-        assert executor.attention_backend.uses_rope_host_main_kv
+        assert executor.attention_backend.uses_host_main_kv
+        assert executor.attention_backend._offload_state.rope_dim == 64
+
+    def test_host_kv_filters_linear_layers_for_glm5_next_nope(self) -> None:
+        model = _FakeModel(num_layers=4).to(torch.bfloat16)
+        for idx, layer in enumerate(model.layers):
+            layer.qk_rope_head_dim = 0
+            layer.is_shared = idx == 3
+        with patch("xllm.python.model_executor.executor.current_platform.is_npu", return_value=True):
+            executor = ModelExecutor(model, {"max_position_embeddings": 128}, max_seqs_per_batch=4)
+        caches = [
+            (None, None, None),
+            (torch.empty(1, 128, 1, 512, dtype=torch.bfloat16), None, torch.empty(1, 128, 1, 128, dtype=torch.bfloat16)),
+            (None, None, None),
+            (torch.empty(1, 128, 1, 512, dtype=torch.bfloat16), None, None),
+        ]
+        with patch(
+            "xllm.python.attention.dsa_kv_offload.kernels.has_stable_resident_slots",
+            return_value=True,
+            create=True,
+        ):
+            executor.bind_kv_caches(caches, (2, 2051, 2176, 128))
+        assert executor.attention_backend.uses_host_main_kv
+        assert executor.attention_backend._offload_state.rope_dim == 0
+        assert executor.attention_backend._offload_state.layer_ids == (1, 3)
+        assert executor.attention_backend._offload_state.plan_owners == {1: 1, 3: 1}
 
     @pytest.mark.parametrize("is_ascend_a3", [False, True])
     @pytest.mark.parametrize("proposal_width", [0, 8])

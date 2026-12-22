@@ -36,6 +36,7 @@ limitations under the License.
 #include "framework/kv_cache/indexed_kv_cache_impl.h"
 #include "framework/kv_cache/linear_attention_kv_cache_impl.h"
 #include "framework/kv_cache/quantized_kv_cache_impl.h"
+#include "framework/model/model_args.h"
 #include "platform/sleepable_allocator.h"
 #include "util/tensor_helper.h"
 #include "util/utils.h"

@@ -749,15 +749,15 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   // KV cache over a VMM-backed SleepableAllocator region (see kv_cache.cpp), so
   // sleep()/wake_up() can release / re-acquire it.
   const KVCacheConfig& cache_config = KVCacheConfig::get_instance();
-  const int32_t prefill_layerwise_num_buffers =
-      cache_config.prefill_layerwise_num_buffers();
+  const int32_t prefill_layerwise_reuse_window =
+      cache_config.prefill_layerwise_reuse_window();
   const PrefillLayerwiseEligibility layerwise_eligibility =
       build_prefill_layerwise_eligibility(
           options_,
           context_.get_model_args().model_type(),
           ModelConfig::get_instance().model_impl());
   const bool target_configures_layerwise =
-      prefill_layerwise_num_buffers > 0 && !options_.is_draft_engine();
+      prefill_layerwise_reuse_window > 0 && !options_.is_draft_engine();
   if (target_configures_layerwise) {
     CHECK(layerwise_eligibility.supported())
         << layerwise_eligibility.error().value();
@@ -776,7 +776,7 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     prefill_layerwise_kv_cache_ = std::make_shared<PrefillLayerwiseKVCache>(
         kv_cache_shape,
         create_options,
-        prefill_layerwise_num_buffers,
+        prefill_layerwise_reuse_window,
         cache_config.prefill_layerwise_host_memory_bytes(),
         kv_caches_,
         host_group,
@@ -1103,12 +1103,11 @@ KVCacheEstimateOptions WorkerImpl::cache_estimate_options(int64_t bytes) const {
     estimate.layerwise_split_size =
         ParallelConfig::get_instance().layerwise_split_size();
     if (options_.backend() == "llm") {
-      estimate.prefill_layerwise_num_buffers =
-          config.prefill_layerwise_num_buffers();
+      estimate.prefill_layerwise_reuse_window =
+          config.prefill_layerwise_reuse_window();
       estimate.prefill_layerwise_host_memory_bytes =
           config.prefill_layerwise_host_memory_bytes();
-      if (estimate.prefill_layerwise_num_buffers > 0) {
-        CHECK_LE(estimate.prefill_layerwise_num_buffers, args.n_layers());
+      if (estimate.prefill_layerwise_reuse_window > 0) {
         const auto eligibility = build_prefill_layerwise_eligibility(
             options_,
             args.model_type(),
@@ -1141,13 +1140,16 @@ KVCacheCapacity WorkerImpl::estimate_model_cache_capacity(
         << ", enable_disagg_pd=" << options_.enable_disagg_pd()
         << ", transfer_mode=" << options_.kv_cache_transfer_mode();
     const std::string& model_impl = ModelConfig::get_instance().model_impl();
+    const int64_t effective_topk = effective_index_topk(args);
+    const bool is_glm5_next_nope = is_glm5_next_nope_latent(args) &&
+                                   effective_topk > 0 &&
+                                   effective_topk <= kDecodeDsaSelectionTokens;
     CHECK(ModelConfig::is_python_model_impl(model_impl) &&
-          args.model_type() == "glm_moe_dsa" && args.kv_lora_rank() == 512 &&
-          args.qk_rope_head_dim() == 64 && args.index_kpool() == 1 &&
-          !args.index_kpool_compress() && dtype_ == torch::kBFloat16 &&
-          options_.kv_cache_dtype() == "auto" && options_.block_size() == 128)
-        << "Decode DSA Host KV requires Python glm_moe_dsa BF16 page128: "
-           "model_impl="
+          (is_glm_moe_dsa_rope_latent(args) || is_glm5_next_nope) &&
+          dtype_ == torch::kBFloat16 && options_.kv_cache_dtype() == "auto" &&
+          options_.block_size() == 128)
+        << "Decode DSA Host KV requires Python glm_moe_dsa or glm5_next "
+           "BF16 page128: model_impl="
         << model_impl << ", model_type=" << args.model_type()
         << ", dtype=" << dtype_
         << ", kv_cache_dtype=" << options_.kv_cache_dtype()
@@ -1159,11 +1161,11 @@ KVCacheCapacity WorkerImpl::estimate_model_cache_capacity(
         << ", kv_split=" << parallel.kv_split_size_effective()
         << ", layerwise_split=" << parallel.layerwise_split_size();
     CHECK(!options_.enable_sleep_mode() &&
-          estimate.prefill_layerwise_num_buffers == 0)
+          estimate.prefill_layerwise_reuse_window == 0)
         << "Decode DSA Host KV conflicts with sleep mode or Prefill layerwise "
            "KV: enable_sleep_mode="
-        << options_.enable_sleep_mode() << ", prefill_layerwise_num_buffers="
-        << estimate.prefill_layerwise_num_buffers;
+        << options_.enable_sleep_mode() << ", prefill_layerwise_reuse_window="
+        << estimate.prefill_layerwise_reuse_window;
     CHECK(options_.num_speculative_tokens() == 0 ||
           SpeculativeConfig::draft_manages_own_kv_shape(
               options_.speculative_algorithm()))
@@ -1432,12 +1434,23 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
   if (is_prefill && params.has_host_restore()) {
     (void)submit_host_kv_load_async(params);
   }
+  const std::vector<int32_t>& write_ids = params.embedding.linear_state_ids;
+  const std::vector<int32_t>& read_ids = params.embedding.linear_state_read_ids;
+  if (prefill_layerwise_kv_cache_ != nullptr) {
+    CHECK(is_prefill && reads_distinct_state)
+        << "Prefill layerwise linear-state prepare requires distinct-state "
+           "prefill execution.";
+    update_linear_state_validity_mask(
+        write_ids,
+        read_ids,
+        params.linear_state_validity_mask,
+        static_cast<int32_t>(prefill_layerwise_kv_cache_->linear_slot_count()));
+    return;
+  }
   if (is_prefill && params.parallel.layer_wise_load_synchronizer != nullptr) {
     CHECK(params.synchronize_all_layers())
         << "failed to wait for Host cache load before LINEAR state restore";
   }
-  const std::vector<int32_t>& write_ids = params.embedding.linear_state_ids;
-  const std::vector<int32_t>& read_ids = params.embedding.linear_state_read_ids;
   const int32_t kernel_dim = context_.get_model_args().linear_conv_kernel_dim();
   const int64_t conv_history_len =
       kernel_dim > 1 ? static_cast<int64_t>(kernel_dim - 1) : 0;
@@ -2337,9 +2350,8 @@ void WorkerImpl::restore_json_object_states(ForwardInput& input) {
       // snapshot uses the fail-closed constrained_without_snapshot error.
       // initialized() implies a machine (the ConstraintState constructor
       // rejects a payload without one), so the dereference below is safe.
-      const bool has_live_state =
-          row < input.json_object_states.size() &&
-          input.json_object_states[row].initialized();
+      const bool has_live_state = row < input.json_object_states.size() &&
+                                  input.json_object_states[row].initialized();
       const auto disabled_action =
           constraint_state_transport::disabled_snapshot_row_action(
               has_live_state, snapshot.constrained_without_snapshot);
@@ -2357,8 +2369,9 @@ void WorkerImpl::restore_json_object_states(ForwardInput& input) {
             "live state (the backend does not support spec snapshots)");
         continue;
       }
-      if (disabled_action == constraint_state_transport::
-                                  DisabledSnapshotRowAction::kPreserveLiveState) {
+      if (disabled_action ==
+          constraint_state_transport::DisabledSnapshotRowAction::
+              kPreserveLiveState) {
         states.push_back(input.json_object_states[row]);
       } else {
         states.emplace_back();
@@ -3627,6 +3640,10 @@ void WorkerImpl::register_hierarchy_kv_cache(
   registration.role = role;
   if (prefill_layerwise_kv_cache_ != nullptr) {
     auto& prefill_cache = *prefill_layerwise_kv_cache_;
+    CHECK_EQ(prefill_cache.host_caches().size(),
+             static_cast<size_t>(prefill_cache.size()))
+        << "Prefill layerwise host cache layer count disagrees with device "
+           "cache.";
     registration.device_kv_caches = &prefill_cache.host_caches();
     registration.host_backed_device = true;
     registration.restore_owner = prefill_cache.owns_host_pool_restore();

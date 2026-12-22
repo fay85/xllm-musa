@@ -325,7 +325,7 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
   draft_options.enable_schedule_overlap = options_.enable_schedule_overlap();
   draft_options.is_draft_engine = true;
   draft_options.layerwise_split_size = 1;
-  draft_options.prefill_layerwise_num_buffers = 0;
+  draft_options.prefill_layerwise_reuse_window = 0;
   draft_options.prefill_layerwise_host_memory_bytes = 0;
   if (options_.enable_mtp_draft_body_tp1()) {
     draft_options.world_size = 1;
@@ -347,18 +347,24 @@ KVCacheCapacity DraftModelSpecWorkerImpl::profile_cache_capacity() {
     draft.replicated_block_pages(draft_replicated_block_pages());
     init_glm5_next_counts(draft_args, target_options, target, draft);
   }
-  if (target_options.prefill_layerwise_num_buffers > 0) {
+  if (target_options.prefill_layerwise_reuse_window > 0) {
+    if (target.kpool_tail_slot_size() > 0 && draft.kpool_tail_slot_size() > 0) {
+      sync_kpool_draft_state_capacity(target, draft, draft_args);
+    }
     const PrefillLayerwiseSpecPlan plan = prefill_layerwise_blocks_with_draft(
         target_args,
         target,
         draft,
-        target_options.prefill_layerwise_num_buffers,
+        target_options.prefill_layerwise_reuse_window,
         draft_replicated_block_pages(),
         options_.enable_mtp_draft_body_tp1(),
         SpeculativeConfig::draft_manages_own_kv_shape(
             options_.speculative_algorithm()));
     CHECK_GT(plan.n_blocks, 0);
     target.n_blocks(plan.n_blocks).cache_size_in_bytes(plan.budget_bytes);
+    if (draft.kpool_tail_slot_size() > 0) {
+      draft.n_blocks(plan.n_blocks).cache_size_in_bytes(plan.budget_bytes);
+    }
   } else if (grouped_layout) {
     // The grouped estimator above includes both domains' SWA reserves.
   } else if (target.kpool_tail_slot_size() > 0 &&

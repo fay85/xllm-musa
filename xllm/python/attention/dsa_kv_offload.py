@@ -85,10 +85,6 @@ class DsaKvOffloadMixin:
     def uses_host_main_kv(self) -> bool:
         return self._offload_state is not None and self._offload_state.enabled
 
-    @property
-    def uses_rope_host_main_kv(self) -> bool:
-        return self.uses_host_main_kv and self._offload_state.rope_dim == RESIDENT_ROPE_DIM
-
     def host_kv_graph_live_rows(self, batch_size: int, width: int) -> int:
         state = cast(DsaKvOffloadState, self._offload_state)
         live_rows = len(state.active_rows)
@@ -130,21 +126,23 @@ class DsaKvOffloadMixin:
         ordered = sorted(layers, key=lambda layer: layer.layer_id)
         if not ordered:
             return
-        if [layer.layer_id for layer in ordered] != list(range(len(ordered))):
-            raise ValueError("KV offloading layer roles must cover contiguous cache layer ids.")
+        layer_ids = tuple(int(layer.layer_id) for layer in ordered)
+        if any(layer_id < 0 for layer_id in layer_ids) or len(set(layer_ids)) != len(layer_ids):
+            raise ValueError("KV offloading layer roles require distinct non-negative cache layer ids.")
         rope_dims = {int(layer.qk_rope_head_dim) for layer in ordered}
         if len(rope_dims) != 1 or rope_dims.pop() not in (0, RESIDENT_ROPE_DIM):
             raise ValueError("KV offloading layer roles require a uniform NoPE or RoPE64 layout.")
         state.rope_dim = int(ordered[0].qk_rope_head_dim)
+        state.layer_ids = layer_ids
         owner = -1
-        owners = []
+        owners: dict[int, int] = {}
         for layer in ordered:
             if not bool(getattr(layer, "is_shared", False)):
                 owner = layer.layer_id
             if owner < 0:
                 raise ValueError("Shared KV offloading layer requires a preceding full indexer owner.")
-            owners.append(owner)
-        state.plan_owners = tuple(owners)
+            owners[int(layer.layer_id)] = int(owner)
+        state.plan_owners = owners
 
     def _bind_kv_offload_caches(self, kv_caches: list[LayerCache], *, host: bool) -> None:
         """Validate and allocate all layer storage before admitting a Host binding."""
@@ -152,15 +150,21 @@ class DsaKvOffloadMixin:
         if host:
             if self.dtype != torch.bfloat16:
                 raise ValueError("Host KV offloading requires BF16 queries and selection storage.")
-            full = [cache for cache in kv_caches if cache.key is not None]
+            full_entries = [(layer_id, cache) for layer_id, cache in enumerate(kv_caches) if cache.key is not None]
+            full = [cache for _, cache in full_entries]
+            full_layer_ids = tuple(layer_id for layer_id, _ in full_entries)
+            if not full:
+                raise ValueError("Host KV offloading requires at least one key-bearing attention layer.")
+            if state.layer_ids and full_layer_ids != state.layer_ids:
+                raise ValueError("KV offloading configured layer roles disagree with the KV cache key layers.")
             if not all(is_supported_host_kv_layout(cache.key, self._offload_topk_width) for cache in full):
                 raise ValueError(
                     "Host KV offloading requires contiguous BF16 page128/latent512 caches on every attention layer."
                 )
             if state.rope_dim:
-                if len(state.plan_owners) != len(kv_caches):
+                if len(state.plan_owners) != len(full):
                     raise ValueError(
-                        "RoPE Host KV offloading requires configured full/shared roles for every cache layer."
+                        "RoPE Host KV offloading requires configured full/shared roles for every attention layer."
                     )
                 if any(
                     cache.value is None
@@ -173,9 +177,9 @@ class DsaKvOffloadMixin:
                     raise ValueError(
                         "RoPE Host KV offloading requires matching contiguous BF16 latent512/RoPE64 caches."
                     )
-                if len(full) != len(kv_caches) or any(
-                    (cache.index is not None) != (state.plan_owners[layer_id] == layer_id)
-                    for layer_id, cache in enumerate(kv_caches)
+                if any(
+                    (cache.index is not None) != (state.plan_owners.get(layer_id) == layer_id)
+                    for layer_id, cache in full_entries
                 ):
                     raise ValueError("RoPE KV offloading roles disagree with the full/shared indexer cache allocation.")
                 native_ready = kernels.has_stable_rope_resident_slots()
@@ -198,7 +202,8 @@ class DsaKvOffloadMixin:
         if host:
             replacement = DsaKvOffloadState(state.device, state.capacity)
             replacement.rope_dim = state.rope_dim
-            replacement.plan_owners = state.plan_owners
+            replacement.layer_ids = state.layer_ids
+            replacement.plan_owners = dict(state.plan_owners)
             replacement.enabled = True
             replacement.reset()
             payload_bytes = len(full) * state.capacity * SELECTION_CAPACITY * (RESIDENT_HEAD_DIM + state.rope_dim) * 2
@@ -230,7 +235,7 @@ class DsaKvOffloadMixin:
     def _prepare_kv_offload_step(self, metadata: AttentionMetadata, *, graph_mode: bool) -> None:
         state = cast(DsaKvOffloadState, self._offload_state)
         graph_layout = getattr(metadata, "dsa_offload_graph_layout", None) if graph_mode else None
-        if graph_layout is not None and self.uses_rope_host_main_kv:
+        if graph_layout is not None and self.uses_host_main_kv:
             self._prepare_kv_offload_graph_step(metadata, *graph_layout)
             return
         if graph_mode or in_acl_graph():
@@ -447,8 +452,20 @@ class DsaKvOffloadMixin:
             or current_rope.device != query.device
         ):
             raise ValueError("RoPE KV offloading requires this layer's BF16 query/current RoPE64 rows.")
-        if rope and not graph_step and layer_id != state.last_layer + 1:
-            raise ValueError("KV offloading RoPE full/shared layers must execute in configured order within each step.")
+        if rope and not graph_step:
+            if state.last_layer < 0:
+                expected_layer = state.layer_ids[0]
+            else:
+                next_position = state.layer_ids.index(state.last_layer) + 1
+                expected_layer = (
+                    state.layer_ids[next_position]
+                    if next_position < len(state.layer_ids)
+                    else -1
+                )
+            if layer_id != expected_layer:
+                raise ValueError(
+                    "KV offloading RoPE full/shared layers must execute in configured order within each step."
+                )
         cache = self._kv_caches[layer_id]
         descriptor, current_map, query_ends = state.step_descriptor
         current = current.contiguous()

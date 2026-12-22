@@ -73,25 +73,25 @@ DEFINE_int64(
     "available KV cache budget.");
 
 DEFINE_int32(
-    prefill_layerwise_num_buffers,
+    prefill_layerwise_reuse_window,
     0,
-    "Shared prefill KV buffers for layers 1 onward, plus a dedicated "
-    "resident layer-0 buffer. With uniform layers and a Device-limited "
-    "budget, unchanged B < layers gives about B/(B+1) of the previous "
-    "block count. 0 disables offload; positive "
-    "values require task=generate, NPU TORCH PREFILL-only/PUSH on "
-    "glm_moe_dsa. Each DP replica has its own Host KV pool. KV split "
+    "Minimum distance in model layers between successive uses of the same "
+    "device KV buffer in one forward. The peak count of each attention kind "
+    "in a window determines how many buffers it gets. 0 disables offload; "
+    "positive values require task=generate, NPU TORCH PREFILL-only/PUSH on "
+    "glm_moe_dsa, glm5_next, or glm5_3_flash. Each DP replica has its own "
+    "Host KV pool. KV split "
     "requires Python, cp_size divisible by "
     "effective kv_split_size and replicated Index writes. Otherwise use "
     "kv_split_size=1. Prefill stays eager even with enable_graph=true; "
     "piecewise prefill graph is unsupported. Speculative decoding requires a "
-    "Python glm_moe_dsa target with DFlash, DFlash2, or MTP, and a positive "
+    "supported Python target with DFlash, DFlash2, or MTP, and a positive "
     "num_speculative_tokens counts as speculative intent.");
 
 DEFINE_double(prefill_layerwise_host_memory_gb,
               0.0,
               "Cap in GiB on the Prefill layerwise Host KV data pool visible "
-              "to each worker when prefill_layerwise_num_buffers is positive. "
+              "to each worker when prefill_layerwise_reuse_window is positive. "
               "Zero sizes the pool to the block count allowed by the Device "
               "KV budget and skips the Host cap.");
 
@@ -119,7 +119,7 @@ void KVCacheConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(indexer_cache_dtype);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_prefix_cache);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_in_batch_prefix_cache);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_layerwise_num_buffers);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_layerwise_reuse_window);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefill_layerwise_host_memory_gb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(decode_dsa_host_memory_gb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_linear_state_cache_slots);
@@ -135,7 +135,7 @@ void KVCacheConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(indexer_cache_dtype);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_prefix_cache);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_in_batch_prefix_cache);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_layerwise_num_buffers);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_layerwise_reuse_window);
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefill_layerwise_host_memory_gb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(decode_dsa_host_memory_gb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_linear_state_cache_slots);
@@ -161,7 +161,7 @@ void KVCacheConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_in_batch_prefix_cache);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, prefill_layerwise_num_buffers);
+      config_json, default_config, prefill_layerwise_reuse_window);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, prefill_layerwise_host_memory_gb);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -197,7 +197,7 @@ void KVCacheConfig::validate() const {
       << "Decode DSA Host budget (--decode_dsa_host_memory_gb) must be "
          "nonnegative and fit an int64 byte count; got "
       << decode_dsa_host_memory_gb_ << " GiB.";
-  CHECK_GE(prefill_layerwise_num_buffers_, 0);
+  CHECK_GE(prefill_layerwise_reuse_window_, 0);
   CHECK(std::isfinite(prefill_layerwise_host_memory_gb_));
   CHECK_GE(prefill_layerwise_host_memory_gb_, 0.0);
   CHECK_LE(prefill_layerwise_host_memory_gb_, 1048576.0)

@@ -250,62 +250,15 @@ struct DeepSeekV4KVCacheTensors {
   torch::Tensor compress_index_state;
 };
 
-// for qwen3.5
-bool is_linear_attention_layer(
-    int64_t layer_idx,
-    int64_t full_attention_interval,
-    const std::vector<std::string>& layer_types = {});
-
 // Whether NPU KV cache should use FRACTAL_NZ layout for a model type.
 bool use_npu_nz_kv_cache_layout(const std::string& model_type);
 
-// Layer 0 has a dedicated resident buffer. Layers 1 onward share a
-// round-robin pool; keep allocation and capacity estimation on the same map.
-inline int64_t prefill_layerwise_buffer_index(int64_t layer, int32_t buffers) {
-  CHECK(layer == 0 || buffers > 0)
-      << "layer=" << layer << ", buffers=" << buffers;
-  return layer == 0 ? 0 : 1 + (layer - 1) % buffers;
-}
-
-// Layer 0 stays resident on slot 0. Layers 1..L-1 rotate dynamically across
-// streaming slots 1..min(buffers, layers - 1), so if any streaming layer needs
-// index tensors, every streaming slot must allocate them.
-inline std::vector<char> prefill_layerwise_index_slots(
-    int64_t layers,
-    int32_t buffers,
-    bool has_index_cache,
-    const std::vector<bool>& indexer_layer_mask) {
-  CHECK_GT(layers, 0);
-  CHECK_GT(buffers, 0);
-  CHECK_LE(buffers, layers);
-  CHECK(indexer_layer_mask.empty() ||
-        indexer_layer_mask.size() == static_cast<size_t>(layers));
-  const int64_t physical_buffers = 1 + std::min<int64_t>(buffers, layers - 1);
-  std::vector<char> slots(static_cast<size_t>(physical_buffers), 0);
-  if (!has_index_cache) {
-    return slots;
-  }
-  const auto layer_has_index = [&indexer_layer_mask](int64_t layer) {
-    return indexer_layer_mask.empty() ||
-           indexer_layer_mask[static_cast<size_t>(layer)];
-  };
-  if (layer_has_index(0)) {
-    slots[0] = 1;
-  }
-  bool any_streaming_index = false;
-  for (int64_t layer = 1; layer < layers; ++layer) {
-    if (layer_has_index(layer)) {
-      any_streaming_index = true;
-      break;
-    }
-  }
-  if (any_streaming_index) {
-    for (int64_t slot = 1; slot < physical_buffers; ++slot) {
-      slots[static_cast<size_t>(slot)] = 1;
-    }
-  }
-  return slots;
-}
+// Cold KPool tail state: zero every element, then mark the circular-tail gate
+// row invalid. A finite gate marks a row as initialized; unwritten rows stay
+// at -inf so pool completion can reject stale slots. `gate_axis` is the
+// dimension holding the gate row: 1 for a full [slots, 2, ...] tensor, 0 for
+// a single-slot [2, ...] view.
+void reset_kpool_tail_cold(const torch::Tensor& kpool_tail, int64_t gate_axis);
 
 KVCacheTensors create_kv_cache_tensors(
     const KVCacheShape& kv_cache_shape,
@@ -356,6 +309,11 @@ std::vector<int64_t> fold_shape_for_host_transfer(
 torch::Tensor fold_tensor_rows_for_transfer(const torch::Tensor& tensor,
                                             KVCacheTensorRole::Value role,
                                             int64_t replicated_block_pages);
+
+// Touch one byte per OS page in [address, address + bytes) so backing
+// physical pages are faulted in before mlock/aclrtHostRegister and do not
+// trigger cold-start minor page faults on the first live requests.
+void prefault_host_pages(void* address, size_t bytes);
 
 // Allocate a page-aligned, mlock'd (and NPU-registered) host tensor over a
 // HostPageAlignedRegion. The region owns the memory; the tensor is a view.

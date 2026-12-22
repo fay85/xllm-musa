@@ -2041,11 +2041,11 @@ TEST(DisaggPDSchedulerTest,
 }
 
 TEST(DisaggPDSchedulerTest, AdmitsStridedKvSplitWithPrefillOffload) {
-  int32_t& buffers =
-      KVCacheConfig::get_instance().prefill_layerwise_num_buffers();
-  const int32_t previous_buffers = buffers;
-  ScopeGuard restore([&] { buffers = previous_buffers; });
-  buffers = 2;
+  int32_t& reuse_window =
+      KVCacheConfig::get_instance().prefill_layerwise_reuse_window();
+  const int32_t previous_window = reuse_window;
+  ScopeGuard restore([&] { reuse_window = previous_window; });
+  reuse_window = 2;
 
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/16);
   TestDisaggPDScheduler scheduler(&engine, make_options());

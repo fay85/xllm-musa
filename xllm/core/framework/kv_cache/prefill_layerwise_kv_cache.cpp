@@ -34,6 +34,7 @@ limitations under the License.
 #include <sstream>
 #include <utility>
 
+#include "core/common/constants.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/kv_cache_transfer/host_transfer/transfer.h"
 #include "framework/model/model_input_params.h"
@@ -81,6 +82,15 @@ bool wait_for_copy(const std::shared_future<bool>& ready,
       << "Prefill KV copy timed out: layer=" << layer_index
       << ", direction=" << direction;
   return ready.get();
+}
+
+template <typename Fn>
+void run_on_stream(const Stream* stream, Fn&& fn) {
+  c10::OptionalStreamGuard stream_guard;
+  if (stream != nullptr) {
+    stream_guard.reset_stream(stream->get_stream()->unwrap());
+  }
+  std::forward<Fn>(fn)();
 }
 
 int64_t page_aligned_bytes(int64_t bytes) {
@@ -136,14 +146,13 @@ torch::Tensor allocate_device_tensor(const std::vector<int64_t>& shape,
                                      torch::ScalarType dtype,
                                      const torch::Device& device,
                                      const KVCacheCreateOptions& options,
-                                     bool indexer_scale = false) {
+                                     bool force_nd = false) {
   if (device.is_cpu()) {
     return torch::zeros(shape, torch::dtype(dtype).device(device));
   }
 #if defined(USE_NPU)
-  const aclFormat format = indexer_scale
-                               ? ACL_FORMAT_ND
-                               : get_npu_kv_cache_format(options.model_type());
+  const aclFormat format =
+      force_nd ? ACL_FORMAT_ND : get_npu_kv_cache_format(options.model_type());
   // Keep the same allocator selection as the regular KV cache path; the
   // layerwise device slots do not require huge pages for the batched D2H/H2D
   // copies (the Host side is page-aligned separately).
@@ -155,6 +164,14 @@ torch::Tensor allocate_device_tensor(const std::vector<int64_t>& shape,
 #else
   LOG(FATAL) << "Prefill layerwise KV offload requires NPU.";
   return {};
+#endif
+}
+
+torch::ScalarType kpool_tail_scalar_type() {
+#if defined(USE_NPU)
+  return torch::kFloat32;
+#else
+  return torch::kBFloat16;
 #endif
 }
 
@@ -185,7 +202,8 @@ torch::Tensor allocate_host_tensor(const torch::Tensor& device_tensor,
 
 KVCache make_cache(const KVCacheTensors& kv,
                    const torch::Tensor& index,
-                   const std::optional<torch::Tensor>& scale) {
+                   const std::optional<torch::Tensor>& scale,
+                   const torch::Tensor& kpool_tail) {
   if (!index.defined()) {
     return KVCache(kv);
   }
@@ -193,6 +211,14 @@ KVCache make_cache(const KVCacheTensors& kv,
   tensors.kv_cache_tensors = kv;
   tensors.index_cache = index;
   tensors.index_cache_scale = scale;
+  tensors.kpool_tail = kpool_tail;
+  return KVCache(tensors);
+}
+
+KVCache make_linear_cache(const torch::Tensor& conv, const torch::Tensor& ssm) {
+  LinearAttentionKVCacheTensors tensors;
+  tensors.conv_cache = conv;
+  tensors.ssm_cache = ssm;
   return KVCache(tensors);
 }
 
@@ -263,9 +289,7 @@ struct PrefillLayerwiseForwardContext::InitialHostLoadPlan {
   std::vector<DirectLayer> direct_layers;
   std::vector<std::vector<std::pair<int64_t, int64_t>>> block_sources;
   std::vector<int64_t> direct_blocks;
-  std::vector<int64_t> resident_pool_blocks;
   std::vector<int64_t> buffer_pool_blocks;
-  uint64_t resident_dependency = 0;
   uint64_t buffer_pool_dependency = 0;
 };
 
@@ -275,6 +299,8 @@ struct PrefillLayerwiseHostPool::CohortSlot {
   uint64_t accepted_seq = 0;
   int64_t read_size = 0;
   int64_t write_size = 0;
+  int64_t read_linear_size = 0;
+  int64_t write_linear_size = 0;
   int32_t arrivals = 0;
   int32_t departures = 0;
   bool in_use = false;
@@ -308,12 +334,14 @@ struct SharedControlLayout {
 SharedControlLayout compute_shared_control_layout(int32_t rank_count,
                                                   int64_t layers,
                                                   int64_t blocks,
+                                                  int64_t linear_slots,
                                                   int64_t batch_state_size,
                                                   bool enable_host_restore) {
   SharedControlLayout layout;
   layout.cohort_blocks_offset = align8(batch_state_size);
-  const int64_t cohort_blocks_bytes = static_cast<int64_t>(kCohortSlots) * 2 *
-                                      blocks *
+  const int64_t cohort_stride = 2 * blocks + 2 * linear_slots;
+  const int64_t cohort_blocks_bytes = static_cast<int64_t>(kCohortSlots) *
+                                      cohort_stride *
                                       static_cast<int64_t>(sizeof(int64_t));
   layout.read_done_offset = layout.cohort_blocks_offset + cohort_blocks_bytes;
   const int64_t read_done_bytes = layers * static_cast<int64_t>(rank_count) *
@@ -364,22 +392,26 @@ class PrefillLayerwiseHostPool::Mapping final {
 
   void* at(int64_t offset) const { return static_cast<char*>(data_) + offset; }
 
-  void pin(int64_t offset, int64_t bytes) {
+  void pin(int64_t offset, int64_t bytes, bool prefault) {
 #if defined(USE_NPU)
     if (!device_.is_cpu()) {
       const c10::DeviceGuard guard(device_);
       void* address = at(offset);
+      if (prefault) {
+        prefault_host_pages(address, static_cast<size_t>(bytes));
+      }
       PCHECK(mlock(address, bytes) == 0) << "Cannot lock Prefill Host KV pages";
       void* mapped = nullptr;
       CHECK_EQ(
           aclrtHostRegister(address, bytes, ACL_HOST_REGISTER_MAPPED, &mapped),
           ACL_SUCCESS)
           << "Cannot register Prefill Host KV pages, bytes=" << bytes;
-      pinned_.push_back(address);
+      pinned_.emplace_back(address);
     }
 #else
     static_cast<void>(offset);
     static_cast<void>(bytes);
+    static_cast<void>(prefault);
 #endif
   }
 
@@ -426,35 +458,59 @@ void PrefillLayerwiseHostPool::initialize_batch_state() {
 }
 
 bool PrefillLayerwiseHostPool::is_writer(int64_t layer) const {
-  return layer % rank_count_ == local_rank_;
+  if (layer_is_linear_[static_cast<size_t>(layer)] != 0) {
+    return true;
+  }
+  return shared_layer_ordinal_[static_cast<size_t>(layer)] % rank_count_ ==
+         local_rank_;
 }
 
 void PrefillLayerwiseHostPool::initialize(
     const std::vector<KVCache>& device_caches,
     int64_t host_memory_bytes,
     int32_t kv_split_rank,
-    bool enable_host_restore) {
+    bool enable_host_restore,
+    int64_t blocks,
+    int64_t linear_slots,
+    const torch::Device& device,
+    std::vector<char> layer_is_linear,
+    std::vector<int64_t> shared_layer_ordinal) {
   {
     layers_ = static_cast<int64_t>(device_caches.size());
-    const torch::Tensor& first_key = device_caches.front().get_k_cache();
-    blocks_ = first_key.size(0);
-    const auto& device = first_key.device();
+    blocks_ = blocks;
+    linear_slots_ = linear_slots;
+    layer_is_linear_ = std::move(layer_is_linear);
+    shared_layer_ordinal_ = std::move(shared_layer_ordinal);
+    CHECK_EQ(layer_is_linear_.size(), static_cast<size_t>(layers_));
+    CHECK_EQ(shared_layer_ordinal_.size(), static_cast<size_t>(layers_));
     int32_t descriptor = -1;
     int64_t control_bytes = 0;
     SharedControlLayout control_layout;
     int32_t leader = -1;
-    int64_t aligned_host_bytes = 0;
-    int64_t unaligned_host_bytes = 0;
+    int64_t shared_aligned_bytes = 0;
+    int64_t shared_unaligned_bytes = 0;
+    int64_t private_aligned_bytes = 0;
+    int64_t private_unaligned_bytes = 0;
     std::ostringstream layout;
     layout << enable_host_restore << '|';
-    for (const KVCache& cache : device_caches) {
+    for (int64_t layer = 0; layer < layers_; ++layer) {
+      const bool is_linear = layer_is_linear_[static_cast<size_t>(layer)] != 0;
+      const KVCache& cache = device_caches[static_cast<size_t>(layer)];
       for (const KVCacheTensor& entry : cache.get_cache_tensors()) {
         const torch::Tensor& tensor = entry.tensor;
-        const int64_t bytes = page_aligned_bytes(tensor.nbytes());
-        CHECK_LE(bytes,
-                 std::numeric_limits<int64_t>::max() - aligned_host_bytes);
-        aligned_host_bytes += bytes;
-        unaligned_host_bytes += static_cast<int64_t>(tensor.nbytes());
+        const int64_t aligned = page_aligned_bytes(tensor.nbytes());
+        const int64_t raw_bytes = static_cast<int64_t>(tensor.nbytes());
+        if (is_linear) {
+          CHECK_LE(aligned,
+                   std::numeric_limits<int64_t>::max() - private_aligned_bytes);
+          private_aligned_bytes += aligned;
+          private_unaligned_bytes += raw_bytes;
+        } else {
+          CHECK_LE(aligned,
+                   std::numeric_limits<int64_t>::max() - shared_aligned_bytes);
+          shared_aligned_bytes += aligned;
+          shared_unaligned_bytes += raw_bytes;
+        }
         if (process_group_ != nullptr) {
           CHECK(tensor.is_contiguous());
           layout << static_cast<int32_t>(entry.role) << ':'
@@ -484,7 +540,7 @@ void PrefillLayerwiseHostPool::initialize(
           torch::tensor({host_tag,
                          namespace_tag,
                          layout_tag,
-                         aligned_host_bytes,
+                         shared_aligned_bytes,
                          static_cast<int64_t>(kv_split_rank)},
                         integer));
       const auto ranks = info.accessor<int64_t, 2>();
@@ -495,7 +551,7 @@ void PrefillLayerwiseHostPool::initialize(
           continue;
         }
         CHECK(ranks[index][2] == layout_tag &&
-              ranks[index][3] == aligned_host_bytes)
+              ranks[index][3] == shared_aligned_bytes)
             << "Inconsistent Prefill Host KV layout on local rank " << index;
         if (leader < 0) {
           leader = index;
@@ -512,28 +568,37 @@ void PrefillLayerwiseHostPool::initialize(
             rank_count_,
             layers_,
             blocks_,
+            linear_slots_,
             static_cast<int64_t>(sizeof(BatchState)),
             enable_host_restore);
         control_bytes = control_layout.total_control_bytes;
       }
     }
     const bool owner = !shared() || process_group_->rank() == leader;
-    const int64_t host_data_bytes = shared() || !device.is_cpu()
-                                        ? aligned_host_bytes
-                                        : unaligned_host_bytes;
+    const int64_t shared_host_data_bytes = shared() || !device.is_cpu()
+                                               ? shared_aligned_bytes
+                                               : shared_unaligned_bytes;
+    const int64_t private_host_data_bytes =
+        device.is_cpu() ? private_unaligned_bytes : private_aligned_bytes;
+    const int64_t total_host_bytes =
+        shared_host_data_bytes + private_host_data_bytes;
     CHECK_LE(control_bytes,
-             std::numeric_limits<int64_t>::max() - host_data_bytes);
-    const int64_t mapping_bytes = control_bytes + host_data_bytes;
+             std::numeric_limits<int64_t>::max() - shared_host_data_bytes);
+    const int64_t mapping_bytes = control_bytes + shared_host_data_bytes;
     LOG(INFO) << "Prefill layerwise Host allocation: blocks=" << blocks_
-              << ", host_data_bytes=" << host_data_bytes
+              << ", linear_slots=" << linear_slots_
+              << ", shared_host_bytes=" << shared_host_data_bytes
+              << ", private_host_bytes=" << private_host_data_bytes
+              << ", host_data_bytes=" << total_host_bytes
               << ", control_bytes=" << control_bytes
               << ", host_cap_bytes=" << host_memory_bytes
               << ", local_host_ranks=" << rank_count_
               << ", kv_split_rank=" << kv_split_rank;
-    CHECK(host_memory_bytes == 0 || host_data_bytes <= host_memory_bytes)
-        << "Prefill layerwise Host cache requires " << host_data_bytes
-        << " bytes for " << blocks_ << " blocks, exceeding the configured "
-        << host_memory_bytes << " byte cap.";
+    CHECK(host_memory_bytes == 0 || total_host_bytes <= host_memory_bytes)
+        << "Prefill layerwise Host cache requires " << total_host_bytes
+        << " bytes for " << blocks_ << " blocks and " << linear_slots_
+        << " linear slots, exceeding the configured " << host_memory_bytes
+        << " byte cap.";
     if (process_group_ != nullptr) {
       ProcessGroup& group = *process_group_;
       const auto integer = torch::TensorOptions().dtype(torch::kInt64);
@@ -588,39 +653,60 @@ void PrefillLayerwiseHostPool::initialize(
     } else if (enable_host_restore) {
       local_batch_ = std::make_unique<BatchState>();
       batch_ = local_batch_.get();
-      local_restore_blocks_.resize(blocks_, 0);
+      local_restore_blocks_.resize(static_cast<size_t>(blocks_), 0);
       restore_blocks_ = local_restore_blocks_.data();
       initialize_batch_state();
     }
-    const auto host_tensor = [&](const torch::Tensor& tensor) -> torch::Tensor {
+    if (enable_host_restore && linear_slots_ > 0) {
+      local_linear_restore_slots_.assign(static_cast<size_t>(linear_slots_), 0);
+    }
+    const auto shared_host_tensor =
+        [&](const torch::Tensor& tensor) -> torch::Tensor {
       if (!tensor.defined()) {
         return {};
       }
       if (descriptor < 0) {
-        return allocate_host_tensor(tensor, &bytes_);
+        return allocate_host_tensor(tensor, &shared_bytes_);
       }
       const int64_t size = page_aligned_bytes(tensor.nbytes());
-      const int64_t offset = control_bytes + bytes_;
-      mapping_->pin(offset, size);
-      bytes_ += size;
+      const int64_t offset = control_bytes + shared_bytes_;
+      mapping_->pin(offset, size, owner);
+      shared_bytes_ += size;
       return torch::from_blob(
           mapping_->at(offset),
           tensor.sizes(),
-          [mapping = mapping_](void*) {},
+          [mapping = mapping_](void* /*unused*/) {},
           tensor.options().device(torch::kCPU));
     };
+    const auto private_host_tensor =
+        [&](const torch::Tensor& tensor) -> torch::Tensor {
+      return allocate_host_tensor(tensor, &private_bytes_);
+    };
     caches_.reserve(device_caches.size());
-    for (const KVCache& cache : device_caches) {
-      KVCacheTensors kv{host_tensor(cache.get_k_cache()),
-                        host_tensor(cache.get_v_cache())};
+    for (int64_t layer = 0; layer < layers_; ++layer) {
+      const KVCache& cache = device_caches[static_cast<size_t>(layer)];
+      if (layer_is_linear_[static_cast<size_t>(layer)] != 0) {
+        caches_.emplace_back(
+            make_linear_cache(private_host_tensor(cache.get_conv_cache()),
+                              private_host_tensor(cache.get_ssm_cache())));
+        continue;
+      }
+      KVCacheTensors kv{shared_host_tensor(cache.get_k_cache()),
+                        shared_host_tensor(cache.get_v_cache())};
       std::optional<torch::Tensor> scale = cache.get_indexer_cache_scale();
       if (scale.has_value()) {
-        scale = host_tensor(*scale);
+        scale = shared_host_tensor(*scale);
       }
-      caches_.emplace_back(
-          make_cache(kv, host_tensor(cache.get_index_cache()), scale));
+      torch::Tensor host_tail = shared_host_tensor(cache.get_kpool_tail());
+      if (host_tail.defined() && owner) {
+        reset_kpool_tail_cold(host_tail, /*gate_axis=*/1);
+      }
+      caches_.emplace_back(make_cache(
+          kv, shared_host_tensor(cache.get_index_cache()), scale, host_tail));
     }
-    CHECK_EQ(bytes_, host_data_bytes);
+    bytes_ = shared_bytes_ + private_bytes_;
+    CHECK_EQ(shared_bytes_, shared_host_data_bytes);
+    CHECK_EQ(private_bytes_, private_host_data_bytes);
     if (process_group_ != nullptr) {
       gather_host_metadata(*process_group_, torch::ones({1}, torch::kInt64));
     }
@@ -649,14 +735,19 @@ PrefillLayerwiseHostPool::EnterResult PrefillLayerwiseHostPool::enter(
     uint64_t batch_id,
     const std::vector<int64_t>& read_blocks,
     const std::vector<int64_t>& write_blocks,
+    const std::vector<int64_t>& read_linear_slots,
+    const std::vector<int64_t>& write_linear_slots,
     bool valid) {
   BatchState& state = *batch_;
   const uint64_t seq = ++next_cohort_seq_;
   const size_t slot_index = static_cast<size_t>((seq - 1) % kCohortSlots);
   CohortSlot& slot = state.cohorts[slot_index];
+  const int64_t cohort_stride = 2 * blocks_ + 2 * linear_slots_;
   int64_t* batch_reads =
-      cohort_blocks_ + static_cast<int64_t>(2 * slot_index) * blocks_;
+      cohort_blocks_ + static_cast<int64_t>(slot_index) * cohort_stride;
   int64_t* batch_writes = batch_reads + blocks_;
+  int64_t* batch_linear_reads = batch_writes + blocks_;
+  int64_t* batch_linear_writes = batch_linear_reads + linear_slots_;
   HostBatchLock lock(state.mutex);
   if (!lock.wait(state.condition, [&] {
         return state.failed || !slot.in_use || slot.seq == seq;
@@ -679,19 +770,39 @@ PrefillLayerwiseHostPool::EnterResult PrefillLayerwiseHostPool::enter(
     if (valid) {
       slot.read_size = static_cast<int64_t>(read_blocks.size());
       slot.write_size = static_cast<int64_t>(write_blocks.size());
+      slot.read_linear_size = static_cast<int64_t>(read_linear_slots.size());
+      slot.write_linear_size = static_cast<int64_t>(write_linear_slots.size());
       std::copy(read_blocks.begin(), read_blocks.end(), batch_reads);
       std::copy(write_blocks.begin(), write_blocks.end(), batch_writes);
+      std::copy(read_linear_slots.begin(),
+                read_linear_slots.end(),
+                batch_linear_reads);
+      std::copy(write_linear_slots.begin(),
+                write_linear_slots.end(),
+                batch_linear_writes);
     } else {
       slot.read_size = 0;
       slot.write_size = 0;
+      slot.read_linear_size = 0;
+      slot.write_linear_size = 0;
     }
   }
   if (!slot.rejected &&
       (!valid || batch_id != slot.batch_id ||
        static_cast<int64_t>(read_blocks.size()) != slot.read_size ||
        static_cast<int64_t>(write_blocks.size()) != slot.write_size ||
+       static_cast<int64_t>(read_linear_slots.size()) !=
+           slot.read_linear_size ||
+       static_cast<int64_t>(write_linear_slots.size()) !=
+           slot.write_linear_size ||
        !std::equal(read_blocks.begin(), read_blocks.end(), batch_reads) ||
-       !std::equal(write_blocks.begin(), write_blocks.end(), batch_writes))) {
+       !std::equal(write_blocks.begin(), write_blocks.end(), batch_writes) ||
+       !std::equal(read_linear_slots.begin(),
+                   read_linear_slots.end(),
+                   batch_linear_reads) ||
+       !std::equal(write_linear_slots.begin(),
+                   write_linear_slots.end(),
+                   batch_linear_writes))) {
     slot.rejected = true;
     LOG(ERROR) << "Rejected inconsistent shared Prefill Host KV plan, batch_id="
                << batch_id << ", expected_batch=" << slot.batch_id
@@ -725,7 +836,8 @@ bool PrefillLayerwiseHostPool::wait_write_ready(
     uint64_t prev_accepted_seq,
     int64_t layer,
     const std::atomic<bool>* cancelled) {
-  if (!shared() || prev_accepted_seq == 0) {
+  if (!shared() || prev_accepted_seq == 0 ||
+      layer_is_linear_[static_cast<size_t>(layer)] != 0) {
     return true;
   }
   BatchState& state = *batch_;
@@ -749,7 +861,8 @@ bool PrefillLayerwiseHostPool::wait_write_ready(
 bool PrefillLayerwiseHostPool::mark_read_complete(uint64_t accepted_seq,
                                                   int64_t layer,
                                                   bool wait_all_readers) {
-  if (!shared() || accepted_seq == 0) {
+  if (!shared() || accepted_seq == 0 ||
+      layer_is_linear_[static_cast<size_t>(layer)] != 0) {
     return true;
   }
   BatchState& state = *batch_;
@@ -783,7 +896,8 @@ bool PrefillLayerwiseHostPool::mark_read_complete(uint64_t accepted_seq,
 
 void PrefillLayerwiseHostPool::mark_write_complete(uint64_t accepted_seq,
                                                    int64_t layer) {
-  if (!shared() || accepted_seq == 0 || !is_writer(layer)) {
+  if (!shared() || accepted_seq == 0 ||
+      layer_is_linear_[static_cast<size_t>(layer)] != 0 || !is_writer(layer)) {
     return;
   }
   BatchState& state = *batch_;
@@ -826,15 +940,50 @@ void PrefillLayerwiseHostPool::register_restore(
   }
 }
 
+void PrefillLayerwiseHostPool::register_local_linear_restore(
+    uint64_t batch_id,
+    const std::vector<BlockTransferInfo>& transfers) {
+  std::lock_guard<std::mutex> lock(local_linear_mutex_);
+  CHECK_GT(batch_id, local_linear_registered_)
+      << "Out-of-order H2H linear restore would invalidate Prefill Host "
+         "progress";
+  local_linear_registered_ = batch_id;
+  for (const auto& transfer : transfers) {
+    if (transfer.block_type == BlockType::LINEAR &&
+        transfer.dst_block_id >= 0 && transfer.dst_block_id < linear_slots_) {
+      local_linear_restore_slots_[static_cast<size_t>(transfer.dst_block_id)] =
+          batch_id;
+    }
+  }
+}
+
 void PrefillLayerwiseHostPool::publish_restore_layer(uint64_t batch_id,
                                                      int64_t layer) {
+  CHECK_GE(layer, 0);
+  CHECK_LT(layer, layers_);
   HostBatchLock lock(batch_->mutex);
   batch_->layer_restore = batch_id;
   batch_->restored_layers = layer + 1;
-  if (batch_->restored_layers == layers_) {
+  if (batch_->restored_layers >= layers_) {
     batch_->completed_restore = batch_id;
   }
   CHECK_EQ(pthread_cond_broadcast(&batch_->condition), 0);
+}
+
+void PrefillLayerwiseHostPool::publish_local_linear_restore_layer(
+    uint64_t batch_id,
+    int64_t layer) {
+  CHECK_GE(layer, 0);
+  CHECK_LT(layer, layers_);
+  {
+    std::lock_guard<std::mutex> lock(local_linear_mutex_);
+    local_linear_layer_batch_ = batch_id;
+    local_linear_restored_layers_ = layer + 1;
+    if (local_linear_restored_layers_ >= layers_) {
+      local_linear_completed_ = batch_id;
+    }
+  }
+  local_linear_cv_.notify_all();
 }
 
 void PrefillLayerwiseHostPool::complete_restore(uint64_t batch_id) {
@@ -844,13 +993,21 @@ void PrefillLayerwiseHostPool::complete_restore(uint64_t batch_id) {
   CHECK_EQ(pthread_cond_broadcast(&batch_->condition), 0);
 }
 
+void PrefillLayerwiseHostPool::complete_local_linear_restore(
+    uint64_t batch_id) {
+  {
+    std::lock_guard<std::mutex> lock(local_linear_mutex_);
+    CHECK_GT(batch_id, local_linear_completed_);
+    local_linear_completed_ = batch_id;
+  }
+  local_linear_cv_.notify_all();
+}
+
 PrefillLayerwiseHostPool::RestoreDependencies
 PrefillLayerwiseHostPool::restore_dependencies(
     const std::vector<int64_t>& read_blocks,
     const std::vector<int64_t>& write_blocks,
-    const std::vector<int64_t>& resident_blocks,
     const std::vector<int64_t>* buffer_blocks) const {
-  // Resident and buffer loads are subsets of the read blocks.
   if (restore_blocks_ == nullptr ||
       (read_blocks.empty() && write_blocks.empty())) {
     return {};
@@ -871,8 +1028,31 @@ PrefillLayerwiseHostPool::restore_dependencies(
   const uint64_t read = dependency(read_blocks);
   return {read,
           dependency(write_blocks),
-          dependency(resident_blocks),
           buffer_blocks == nullptr ? read : dependency(*buffer_blocks)};
+}
+
+PrefillLayerwiseHostPool::RestoreDependencies
+PrefillLayerwiseHostPool::local_linear_restore_dependencies(
+    const std::vector<int64_t>& read_slots,
+    const std::vector<int64_t>& write_slots) const {
+  if (local_linear_restore_slots_.empty() ||
+      (read_slots.empty() && write_slots.empty())) {
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(local_linear_mutex_);
+  const uint64_t completed = local_linear_completed_;
+  if (completed == local_linear_registered_) {
+    return {};
+  }
+  const auto dependency = [this, completed](const std::vector<int64_t>& slots) {
+    uint64_t latest = completed;
+    for (int64_t slot : slots) {
+      latest = std::max(latest,
+                        local_linear_restore_slots_[static_cast<size_t>(slot)]);
+    }
+    return latest > completed ? latest : 0;
+  };
+  return {dependency(read_slots), dependency(write_slots), 0};
 }
 
 bool PrefillLayerwiseHostPool::restore_ready(
@@ -902,6 +1082,36 @@ bool PrefillLayerwiseHostPool::restore_ready(
   return !batch_->failed && !is_cancelled();
 }
 
+bool PrefillLayerwiseHostPool::local_linear_restore_ready(
+    uint64_t batch_id,
+    int64_t layer,
+    bool wait,
+    const std::atomic<bool>* cancelled) const {
+  if (batch_id == 0) {
+    return true;
+  }
+  std::unique_lock<std::mutex> lock(local_linear_mutex_);
+  const auto is_cancelled = [cancelled] {
+    return cancelled != nullptr && cancelled->load(std::memory_order_acquire);
+  };
+  const auto ready = [&] {
+    return local_linear_completed_ >= batch_id ||
+           (local_linear_layer_batch_ == batch_id &&
+            local_linear_restored_layers_ > layer);
+  };
+  if (!wait) {
+    return !local_linear_failed_ && !is_cancelled() && ready();
+  }
+  CHECK(local_linear_cv_.wait_for(
+      lock,
+      std::chrono::milliseconds(kCopyStreamTimeoutMs),
+      [&] { return local_linear_failed_ || is_cancelled() || ready(); }))
+      << "Cannot release or reuse Prefill Host LINEAR cache during H2H, "
+         "batch_id="
+      << batch_id << ", layer=" << layer;
+  return !local_linear_failed_ && !is_cancelled();
+}
+
 void PrefillLayerwiseHostPool::wait_for_restore_completion(
     uint64_t batch_id) const {
   if (batch_id == 0) {
@@ -915,11 +1125,26 @@ void PrefillLayerwiseHostPool::wait_for_restore_completion(
       << "Cannot release Prefill Host KV during H2H, batch_id=" << batch_id;
 }
 
+void PrefillLayerwiseHostPool::wait_for_local_linear_restore_completion(
+    uint64_t batch_id) const {
+  if (batch_id == 0 || local_linear_restore_slots_.empty()) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(local_linear_mutex_);
+  CHECK(local_linear_cv_.wait_for(
+      lock,
+      std::chrono::milliseconds(kCopyStreamTimeoutMs),
+      [&] { return local_linear_completed_ >= batch_id; }))
+      << "Cannot release Prefill Host LINEAR cache during H2H, batch_id="
+      << batch_id;
+}
+
 void PrefillLayerwiseHostPool::notify_all() {
   if (batch_ != nullptr) {
     HostBatchLock lock(batch_->mutex);
     CHECK_EQ(pthread_cond_broadcast(&batch_->condition), 0);
   }
+  local_linear_cv_.notify_all();
 }
 
 void PrefillLayerwiseHostPool::fail() {
@@ -928,12 +1153,17 @@ void PrefillLayerwiseHostPool::fail() {
     batch_->failed = true;
     CHECK_EQ(pthread_cond_broadcast(&batch_->condition), 0);
   }
+  {
+    std::lock_guard<std::mutex> lock(local_linear_mutex_);
+    local_linear_failed_ = true;
+  }
+  local_linear_cv_.notify_all();
 }
 
 PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
     const KVCacheShape& shape,
     const KVCacheCreateOptions& options,
-    int32_t num_buffers,
+    int32_t reuse_window,
     int64_t host_memory_bytes,
     std::vector<KVCache>& device_caches,
     ProcessGroup* host_group,
@@ -943,97 +1173,177 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
     std::unique_ptr<BatchMemcpy> batch_memcpy)
     : host_pool_(host_group),
       kv_split_size_(kv_split_size),
-      num_buffers_(num_buffers),
-      block_count_(shape.key_cache_shape().at(0)) {
+      block_count_(shape.key_cache_shape().at(0)),
+      ssm_checkpoint_stride_(
+          std::max<int64_t>(shape.linear_ssm_checkpoint_stride(), 1)),
+      device_(options.device()) {
   // These are startup allocation invariants, not request validation.
   CHECK(device_caches.empty());
   CHECK_GT(options.num_layers(), 0);
-  CHECK_GT(num_buffers_, 0);
-  CHECK_LE(num_buffers_, options.num_layers());
+  CHECK_GT(reuse_window, 0);
   CHECK_GE(host_memory_bytes, 0);
   CHECK_GT(block_count_, 0);
   CHECK_GT(kv_split_size_, 0);
   CHECK_GE(kv_split_rank, 0);
   CHECK_LT(kv_split_rank, kv_split_size_);
   CHECK(!shape.has_grouped_cache_layout());
-  CHECK(!shape.has_kpool_tail_shape());
-  CHECK(!options.enable_linear_attention());
   CHECK(!options.enable_kv_cache_quant());
   CHECK(options.layer_cache_owned().empty());
-  if (enable_host_restore) {
-    resident_valid_.resize(static_cast<size_t>(block_count_), false);
+
+  const bool enable_linear = options.enable_linear_attention();
+  const bool has_kpool_tail = shape.has_kpool_tail_shape();
+  if (enable_linear) {
+    CHECK(shape.has_conv_cache_shape() && shape.has_ssm_cache_shape())
+        << "Linear-attention prefill layerwise cache requires conv and SSM "
+           "shapes.";
+    linear_slot_count_ = shape.conv_cache_shape().at(0);
+    CHECK_GT(linear_slot_count_, 0);
+    CHECK_EQ(shape.ssm_cache_shape().at(0),
+             linear_slot_count_ * ssm_checkpoint_stride_);
+  }
+  if (has_kpool_tail) {
+    CHECK(!options.enable_indexer_cache_quant());
+    CHECK_EQ(options.dtype(), torch::kBFloat16);
+    CHECK_EQ(shape.kpool_tail_shape().size(), 4u);
+    CHECK_EQ(shape.kpool_tail_shape().at(1), 2);
+    if (linear_slot_count_ > 0) {
+      CHECK_EQ(shape.kpool_tail_shape().at(0), linear_slot_count_);
+    } else {
+      linear_slot_count_ = shape.kpool_tail_shape().at(0);
+      CHECK_GT(linear_slot_count_, 0);
+    }
+  }
+  if (has_kpool_tail) {
+    kpool_tail_reset_batch_ids_.resize(static_cast<size_t>(linear_slot_count_));
+    std::vector<int64_t> cold_shape = shape.kpool_tail_shape();
+    cold_shape[0] = 1;
+    kpool_tail_cold_template_ = allocate_device_tensor(cold_shape,
+                                                       kpool_tail_scalar_type(),
+                                                       device_,
+                                                       options,
+                                                       /*force_nd=*/true);
+    reset_kpool_tail_cold(kpool_tail_cold_template_, /*gate_axis=*/1);
   }
 
   const int64_t layers = options.num_layers();
   const std::vector<bool>& index_mask = options.indexer_cache_enabled_layers();
   CHECK(index_mask.empty() || index_mask.size() == static_cast<size_t>(layers));
-  const std::vector<char> slot_has_index = prefill_layerwise_index_slots(
-      layers, num_buffers_, shape.has_index_cache_shape(), index_mask);
-  num_buffers_ =
-      static_cast<int32_t>(std::min<int64_t>(num_buffers_, layers - 1));
+  layout_ = build_prefill_layerwise_layout(layers,
+                                           reuse_window,
+                                           enable_linear,
+                                           options.full_attention_interval(),
+                                           options.layer_types(),
+                                           shape.has_index_cache_shape(),
+                                           index_mask);
   layer_has_index_.resize(static_cast<size_t>(layers), 0);
   for (int64_t layer = 0; layer < layers; ++layer) {
-    layer_has_index_[static_cast<size_t>(layer)] =
-        (shape.has_index_cache_shape() &&
-         (index_mask.empty() || index_mask[static_cast<size_t>(layer)]))
+    const size_t idx = static_cast<size_t>(layer);
+    layer_has_index_[idx] =
+        (!layout_.layer_is_linear[idx] && shape.has_index_cache_shape() &&
+         (index_mask.empty() || index_mask[idx]))
             ? 1
             : 0;
   }
 
-  slots_.reserve(slot_has_index.size());
-  const torch::Device& device = options.device();
-  for (size_t slot = 0; slot < slot_has_index.size(); ++slot) {
-    KVCacheTensors kv;
-    kv.key_cache = allocate_device_tensor(
-        shape.key_cache_shape(), options.dtype(), device, options);
-    if (shape.has_value_cache_shape()) {
-      kv.value_cache = allocate_device_tensor(
-          shape.value_cache_shape(), options.dtype(), device, options);
-    }
-    torch::Tensor index;
-    std::optional<torch::Tensor> scale;
-    if (slot_has_index[static_cast<size_t>(slot)]) {
-      index = allocate_device_tensor(
-          shape.index_cache_shape(),
-          options.enable_indexer_cache_quant() ? torch::kChar : options.dtype(),
-          device,
-          options);
-      if (options.enable_indexer_cache_quant()) {
-        CHECK(shape.has_index_cache_scale_shape());
-        scale = allocate_device_tensor(shape.index_cache_scale_shape(),
-                                       torch::kFloat16,
-                                       device,
-                                       options,
-                                       /*indexer_scale=*/true);
-      }
-    }
-    slots_.emplace_back(make_cache(kv, index, scale));
-    for (const KVCacheTensor& tensor : slots_.back().get_cache_tensors()) {
-      if (kv_split_size_ > 1) {
+  const auto record_device_tensors = [&](const KVCache& cache,
+                                         const char* kind,
+                                         size_t slot) {
+    for (const KVCacheTensor& tensor : cache.get_cache_tensors()) {
+      if (kv_split_size_ > 1 &&
+          tensor.group_id == cache_group_id(BlockType::KV)) {
         CHECK_EQ(fold_tensor_rows_for_transfer(
                      tensor.tensor, tensor.role, /*replicated_block_pages=*/1)
                      .size(0),
                  block_count_)
-            << "Invalid folded Prefill KV row count: slot=" << slot
-            << ", role=" << tensor.role.to_string()
+            << "Invalid folded Prefill KV row count: kind=" << kind
+            << ", slot=" << slot << ", role=" << tensor.role.to_string()
             << ", shape=" << tensor.tensor.sizes()
             << ", kv_split_size=" << kv_split_size_;
       }
       device_bytes_ += static_cast<int64_t>(tensor.tensor.nbytes());
     }
+  };
+
+  slots_.reserve(static_cast<size_t>(layout_.physical_full_buffers +
+                                     layout_.physical_linear_buffers));
+  for (int64_t slot = 0; slot < layout_.physical_full_buffers; ++slot) {
+    KVCacheTensors kv;
+    kv.key_cache = allocate_device_tensor(
+        shape.key_cache_shape(), options.dtype(), device_, options);
+    if (shape.has_value_cache_shape()) {
+      kv.value_cache = allocate_device_tensor(
+          shape.value_cache_shape(), options.dtype(), device_, options);
+    }
+    torch::Tensor index;
+    std::optional<torch::Tensor> scale;
+    torch::Tensor kpool_tail;
+    if (layout_.full_slot_has_index[static_cast<size_t>(slot)] != 0) {
+      index = allocate_device_tensor(
+          shape.index_cache_shape(),
+          options.enable_indexer_cache_quant() ? torch::kChar : options.dtype(),
+          device_,
+          options);
+      if (options.enable_indexer_cache_quant()) {
+        CHECK(shape.has_index_cache_scale_shape());
+        scale = allocate_device_tensor(shape.index_cache_scale_shape(),
+                                       torch::kFloat16,
+                                       device_,
+                                       options,
+                                       /*force_nd=*/true);
+      }
+      if (has_kpool_tail) {
+        kpool_tail = allocate_device_tensor(shape.kpool_tail_shape(),
+                                            kpool_tail_scalar_type(),
+                                            device_,
+                                            options,
+                                            /*force_nd=*/true);
+        reset_kpool_tail_cold(kpool_tail, /*gate_axis=*/1);
+      }
+    }
+    slots_.emplace_back(make_cache(kv, index, scale, kpool_tail));
+    record_device_tensors(slots_.back(), "full", static_cast<size_t>(slot));
+  }
+
+  for (int64_t slot = 0; slot < layout_.physical_linear_buffers; ++slot) {
+    torch::Tensor conv = allocate_device_tensor(shape.conv_cache_shape(),
+                                                options.dtype(),
+                                                device_,
+                                                options,
+                                                /*force_nd=*/true);
+    conv.zero_();
+    torch::Tensor ssm = allocate_device_tensor(shape.ssm_cache_shape(),
+                                               options.ssm_dtype(),
+                                               device_,
+                                               options,
+                                               /*force_nd=*/true);
+    ssm.zero_();
+    slots_.emplace_back(make_linear_cache(conv, ssm));
+    record_device_tensors(slots_.back(), "linear", static_cast<size_t>(slot));
   }
   slot_fences_.resize(slots_.size());
 
   device_caches.reserve(static_cast<size_t>(layers));
   for (int64_t layer = 0; layer < layers; ++layer) {
+    const size_t idx = static_cast<size_t>(layer);
     const int32_t slot = static_cast<int32_t>(
-        prefill_layerwise_buffer_index(layer, num_buffers_));
+        layout_.layer_is_linear[idx] != 0
+            ? layout_.physical_full_buffers + layout_.buffer_index[idx]
+            : layout_.buffer_index[idx]);
     device_caches.emplace_back(layer_cache_for_slot(layer, slot));
   }
-  host_pool_.initialize(
-      device_caches, host_memory_bytes, kv_split_rank, enable_host_restore);
-  if (!device.is_cpu()) {
-    Device platform_device(device);
+
+  host_pool_.initialize(device_caches,
+                        host_memory_bytes,
+                        kv_split_rank,
+                        enable_host_restore,
+                        block_count_,
+                        linear_slot_count_,
+                        device_,
+                        layout_.layer_is_linear,
+                        layout_.shared_layer_ordinal);
+
+  if (!device_.is_cpu()) {
+    Device platform_device(device_);
     if (batch_memcpy != nullptr) {
       batch_memcpy_ = std::move(batch_memcpy);
     } else {
@@ -1050,9 +1360,9 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
   if (batch_memcpy_ != nullptr || enable_host_restore) {
     copy_workers_ = std::make_unique<ThreadPool>(
         1,
-        [device] {
-          if (!device.is_cpu()) {
-            Device(device).set_device();
+        [dev = device_] {
+          if (!dev.is_cpu()) {
+            Device(dev).set_device();
           }
         },
         /*cpu_binding=*/false,
@@ -1060,10 +1370,13 @@ PrefillLayerwiseKVCache::PrefillLayerwiseKVCache(
   }
   if (batch_memcpy_ != nullptr) {
     loader_thread_ =
-        std::thread([this, device]() { this->loader_loop(device); });
+        std::thread([this, dev = device_]() { this->loader_loop(dev); });
   }
   LOG(INFO) << "Prefill layerwise KV cache: layers=" << layers
-            << ", resident_layer=0, shared_buffers=" << num_buffers_
+            << ", reuse_window=" << reuse_window
+            << ", physical_full_buffers=" << layout_.physical_full_buffers
+            << ", physical_linear_buffers=" << layout_.physical_linear_buffers
+            << ", linear_slots=" << linear_slot_count_
             << ", device_bytes=" << device_bytes_
             << ", visible_host_bytes=" << host_bytes() << ", unique_host_bytes="
             << (host_pool_.local_rank_ == 0 ? host_bytes() : 0)
@@ -1084,50 +1397,15 @@ void PrefillLayerwiseKVCache::resolve_restore_dependencies(
   const auto dependencies = host_pool_.restore_dependencies(
       context.read_blocks_,
       context.write_blocks_,
-      /*resident_blocks=*/{},
       plan->layout == nullptr ? nullptr : &plan->buffer_pool_blocks);
   context.read_restore_dependency_ = dependencies.read;
   context.write_restore_dependency_ = dependencies.write;
   plan->buffer_pool_dependency = dependencies.buffer;
-}
 
-void PrefillLayerwiseKVCache::resolve_resident_l0_plan(
-    const PrefillLayerwiseForwardContext& context,
-    PrefillLayerwiseForwardContext::InitialHostLoadPlan* plan) {
-  plan->resident_pool_blocks.clear();
-  plan->resident_dependency = 0;
-  if (resident_valid_.empty() || context.read_blocks_.empty()) {
-    return;
-  }
-  {
-    std::lock_guard<std::mutex> lock(resident_mutex_);
-    for (int64_t block : context.read_blocks_) {
-      if (!resident_valid_[block] &&
-          (plan->layout == nullptr ||
-           !std::binary_search(plan->direct_blocks.begin(),
-                               plan->direct_blocks.end(),
-                               block))) {
-        plan->resident_pool_blocks.emplace_back(block);
-      }
-    }
-  }
-  if (!plan->resident_pool_blocks.empty()) {
-    plan->resident_dependency =
-        host_pool_
-            .restore_dependencies(context.read_blocks_,
-                                  /*write_blocks=*/{},
-                                  plan->resident_pool_blocks,
-                                  /*buffer_blocks=*/nullptr)
-            .resident;
-  }
-  if (VLOG_IS_ON(1)) {
-    VLOG(1) << "Prefill KV L0 resident plan: batch_id=" << context.batch_id_
-            << ", direct_blocks=" << plan->direct_blocks.size()
-            << ", resident_pool_reload_blocks="
-            << plan->resident_pool_blocks.size() << ", resident_hit_blocks="
-            << context.read_blocks_.size() - plan->direct_blocks.size() -
-                   plan->resident_pool_blocks.size();
-  }
+  const auto linear_dependencies = host_pool_.local_linear_restore_dependencies(
+      context.read_linear_slots_, context.write_linear_slots_);
+  context.read_linear_restore_dependency_ = linear_dependencies.read;
+  context.write_linear_restore_dependency_ = linear_dependencies.write;
 }
 
 void PrefillLayerwiseKVCache::stop_loader_thread() {
@@ -1166,7 +1444,6 @@ void PrefillLayerwiseKVCache::loader_loop(torch::Device device) {
 void PrefillLayerwiseKVCache::process_context_loads(
     const std::shared_ptr<PrefillLayerwiseForwardContext>& context) {
   const int64_t layers = static_cast<int64_t>(size());
-  const int64_t init_layers = std::min<int64_t>(1 + num_buffers_, layers);
 
   bool enter_ok =
       context->local_valid_ && !failed_ && !context->is_cancelled_or_aborted();
@@ -1177,6 +1454,8 @@ void PrefillLayerwiseKVCache::process_context_loads(
       const auto enter_result = host_pool_.enter(context->batch_id_,
                                                  context->read_blocks_,
                                                  context->write_blocks_,
+                                                 context->read_linear_slots_,
+                                                 context->write_linear_slots_,
                                                  enter_ok);
       context->set_accepted_seq(enter_result.accepted_seq);
       enter_ok = enter_result.accepted && enter_ok;
@@ -1200,32 +1479,15 @@ void PrefillLayerwiseKVCache::process_context_loads(
       context->fulfill_remaining_loads(layer, false);
       return;
     }
-    const bool use_direct = (layer < init_layers) && (plan.layout != nullptr) &&
-                            !plan.direct_blocks.empty();
-    const bool may_need_resident_h2d = (layer == 0) &&
-                                       !resident_valid_.empty() &&
-                                       !context->read_blocks_.empty();
+    const size_t idx = static_cast<size_t>(layer);
+    const bool is_linear = layout_.layer_is_linear[idx] != 0;
+    const int64_t prev_layer = context->prev_in_batch_[idx];
+    const bool is_initial = prev_layer < 0;
 
-    // 1. Wait for physical Device slot release fence.
-    if (layer == 0) {
-      if ((use_direct || may_need_resident_h2d) &&
-          !context->saved_slot_fences_.empty() &&
-          context->saved_slot_fences_[0].ctx != nullptr) {
-        if (!context->saved_slot_fences_[0].ctx->wait_layer_released(
-                context->saved_slot_fences_[0].layer, context.get())) {
-          context->fulfill_remaining_loads(layer, false);
-          return;
-        }
-        context->l0_fence_waited_.store(true, std::memory_order_release);
-      }
-      if (may_need_resident_h2d) {
-        // Resolve L0 HostPool reloads only after the prior L0 fence retires,
-        // so a cancelled prior batch can never cause L0 to skip a needed
-        // reload.
-        resolve_resident_l0_plan(*context, &plan);
-      }
-    } else if (layer < init_layers) {
-      const int32_t slot = context->layer_slots_[static_cast<size_t>(layer)];
+    // 1. Wait for physical Device slot release fence (cross-batch or
+    // intra-batch predecessor sharing this physical slot).
+    if (is_initial) {
+      const int32_t slot = context->layer_slots_[idx];
       const auto& fence =
           context->saved_slot_fences_[static_cast<size_t>(slot)];
       if (fence.ctx != nullptr &&
@@ -1234,7 +1496,6 @@ void PrefillLayerwiseKVCache::process_context_loads(
         return;
       }
     } else {
-      const int64_t prev_layer = layer - num_buffers_;
       if (!context->wait_layer_released(prev_layer, context.get())) {
         context->fulfill_remaining_loads(layer, false);
         return;
@@ -1246,35 +1507,73 @@ void PrefillLayerwiseKVCache::process_context_loads(
       return;
     }
 
-    const std::vector<int64_t>& pool_blocks =
-        (layer == 0) ? plan.resident_pool_blocks
-                     : ((layer < init_layers && plan.layout != nullptr)
-                            ? plan.buffer_pool_blocks
-                            : context->read_blocks_);
-    const uint64_t restore_dep =
-        (layer == 0)
-            ? plan.resident_dependency
-            : ((layer < init_layers) ? plan.buffer_pool_dependency
-                                     : context->read_restore_dependency_);
-    const bool reads_host_pool = !pool_blocks.empty();
-
-    // 2. Wait for HostPool RAW hazard (previous batch's D2H of the same layer).
-    if (reads_host_pool) {
-      if (host_pool_.shared()) {
-        if (accepted_seq > 1 &&
-            !host_pool_.wait_write_ready(
-                accepted_seq - 1, layer, &context->cancel_or_abort_)) {
-          context->fulfill_remaining_loads(layer, false);
-          return;
-        }
-      } else {
-        for (const auto& prev_writer : context->raw_prev_contexts_) {
+    // 2. Wait for HostPool RAW hazard (previous batch's D2H of this layer).
+    if (is_linear) {
+      if (!context->read_linear_slots_.empty()) {
+        for (const auto& prev_writer : context->raw_prev_linear_contexts_) {
           if (!prev_writer->wait_layer_save(layer, context.get())) {
             context->fulfill_remaining_loads(layer, false);
             return;
           }
         }
       }
+    } else {
+      const bool use_direct =
+          is_initial && plan.layout != nullptr && !plan.direct_blocks.empty();
+      const std::vector<int64_t>& pool_blocks =
+          (is_initial && plan.layout != nullptr) ? plan.buffer_pool_blocks
+                                                 : context->read_blocks_;
+      const bool reads_host_pool =
+          !pool_blocks.empty() || !context->kpool_read_slots_.empty();
+      if (reads_host_pool) {
+        if (host_pool_.shared()) {
+          if (accepted_seq > 1 &&
+              !host_pool_.wait_write_ready(
+                  accepted_seq - 1, layer, &context->cancel_or_abort_)) {
+            context->fulfill_remaining_loads(layer, false);
+            return;
+          }
+        } else {
+          for (const auto& prev_writer : context->raw_prev_full_contexts_) {
+            if (!prev_writer->wait_layer_save(layer, context.get())) {
+              context->fulfill_remaining_loads(layer, false);
+              return;
+            }
+          }
+        }
+      }
+      if (failed_ || context->is_cancelled_or_aborted()) {
+        context->fulfill_remaining_loads(layer, false);
+        return;
+      }
+      // 3a. Execute H2D copies for full-attention layer.
+      bool ok = true;
+      if (use_direct) {
+        ok = context->copy_layer(
+            layer, /*load=*/true, plan.direct_blocks, {}, {}, &plan);
+      }
+      if (ok && reads_host_pool) {
+        const uint64_t restore_dep = is_initial
+                                         ? plan.buffer_pool_dependency
+                                         : context->read_restore_dependency_;
+        if (!pool_blocks.empty()) {
+          ok = host_pool_.restore_ready(
+              restore_dep, layer, /*wait=*/true, &context->cancel_or_abort_);
+        }
+        if (ok) {
+          ok = context->copy_layer(layer,
+                                   /*load=*/true,
+                                   pool_blocks,
+                                   {},
+                                   context->kpool_read_slots_);
+        }
+      }
+      context->fulfill_load(layer, ok);
+      if (!ok) {
+        context->fulfill_remaining_loads(layer + 1, false);
+        return;
+      }
+      continue;
     }
 
     if (failed_ || context->is_cancelled_or_aborted()) {
@@ -1282,15 +1581,12 @@ void PrefillLayerwiseKVCache::process_context_loads(
       return;
     }
 
-    // 3. Execute H2D copies for this layer.
+    // 3b. Execute H2D copies for linear-attention layer.
     bool ok = true;
-    if (use_direct) {
-      ok = context->copy_layer(layer, /*load=*/true, plan.direct_blocks, &plan);
-    }
-    if (ok && reads_host_pool) {
-      ok = host_pool_.restore_ready(
-               restore_dep, layer, /*wait=*/true, &context->cancel_or_abort_) &&
-           context->copy_layer(layer, /*load=*/true, pool_blocks);
+    if (!context->read_linear_slots_.empty()) {
+      ok = context->layer_restore_ready(layer, /*wait=*/true) &&
+           context->copy_layer(
+               layer, /*load=*/true, {}, context->read_linear_slots_, {});
     }
     context->fulfill_load(layer, ok);
     if (!ok) {
@@ -1310,9 +1606,15 @@ KVCache PrefillLayerwiseKVCache::layer_cache_for_slot(int64_t layer_index,
   CHECK_LT(static_cast<size_t>(layer_index), layer_has_index_.size());
   CHECK_GE(slot, 0);
   CHECK_LT(static_cast<size_t>(slot), slots_.size());
+  const size_t idx = static_cast<size_t>(layer_index);
   const KVCache& slot_cache = slots_[static_cast<size_t>(slot)];
-  const bool has_index =
-      layer_has_index_[static_cast<size_t>(layer_index)] != 0;
+  if (layout_.layer_is_linear[idx] != 0) {
+    CHECK_GE(slot, layout_.physical_full_buffers);
+    return make_linear_cache(slot_cache.get_conv_cache(),
+                             slot_cache.get_ssm_cache());
+  }
+  CHECK_LT(slot, layout_.physical_full_buffers);
+  const bool has_index = layer_has_index_[idx] != 0;
   CHECK(!has_index || slot_cache.get_index_cache().defined())
       << "Prefill KV physical slot missing index tensor: layer=" << layer_index
       << ", slot=" << slot;
@@ -1322,7 +1624,9 @@ KVCache PrefillLayerwiseKVCache::layer_cache_for_slot(int64_t layer_index,
       has_index ? slot_cache.get_index_cache() : torch::Tensor{};
   const std::optional<torch::Tensor> scale =
       has_index ? slot_cache.get_indexer_cache_scale() : std::nullopt;
-  return make_cache(device_kv, index, scale);
+  const torch::Tensor kpool_tail =
+      has_index ? slot_cache.get_kpool_tail() : torch::Tensor{};
+  return make_cache(device_kv, index, scale, kpool_tail);
 }
 
 KVCache PrefillLayerwiseKVCache::layer_cache(
@@ -1355,29 +1659,46 @@ void PrefillLayerwiseKVCache::require_usable() const {
 void PrefillLayerwiseKVCache::register_host_restore(
     uint64_t batch_id,
     const std::vector<BlockTransferInfo>& transfers) {
-  if (resident_valid_.empty()) {
-    return;
-  }
-  if (owns_host_pool_restore()) {
+  if (host_pool_.restore_blocks_ != nullptr && owns_host_pool_restore()) {
     host_pool_.register_restore(batch_id, transfers);
   }
-  std::lock_guard<std::mutex> lock(resident_mutex_);
+  if (!host_pool_.local_linear_restore_slots_.empty()) {
+    host_pool_.register_local_linear_restore(batch_id, transfers);
+  }
+  if (kpool_tail_reset_batch_ids_.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(kpool_tail_mutex_);
   for (const BlockTransferInfo& transfer : transfers) {
     if (transfer.transfer_type == TransferType::H2D &&
-        transfer.block_type == BlockType::KV && transfer.dst_block_id >= 0 &&
-        transfer.dst_block_id < block_count_) {
-      resident_valid_[transfer.dst_block_id] = false;
+        transfer.block_type == BlockType::LINEAR &&
+        transfer.dst_block_id >= 0 &&
+        transfer.dst_block_id < linear_slot_count_) {
+      uint64_t& reset_batch_id =
+          kpool_tail_reset_batch_ids_[static_cast<size_t>(
+              transfer.dst_block_id)];
+      reset_batch_id = std::max(reset_batch_id, batch_id);
     }
   }
 }
 
 void PrefillLayerwiseKVCache::publish_host_restore_layer(uint64_t batch_id,
                                                          int64_t layer) {
-  host_pool_.publish_restore_layer(batch_id, layer);
+  if (owns_host_pool_restore()) {
+    host_pool_.publish_restore_layer(batch_id, layer);
+  }
+  if (linear_slot_count_ > 0) {
+    host_pool_.publish_local_linear_restore_layer(batch_id, layer);
+  }
 }
 
 void PrefillLayerwiseKVCache::complete_host_restore(uint64_t batch_id) {
-  host_pool_.complete_restore(batch_id);
+  if (owns_host_pool_restore()) {
+    host_pool_.complete_restore(batch_id);
+  }
+  if (linear_slot_count_ > 0) {
+    host_pool_.complete_local_linear_restore(batch_id);
+  }
 }
 
 void PrefillLayerwiseKVCache::fail_host_restore() { host_pool_.fail(); }
@@ -1394,10 +1715,11 @@ PrefillLayerwiseKVCache::extract_and_enqueue(const ModelInputParams& params,
                   "block copy, batch_id="
                << params.meta.batch_id;
     return enqueue_async(
-        {}, {}, expect_push, &params, /*metadata_valid=*/false);
+        {}, {}, {}, expect_push, &params, /*metadata_valid=*/false);
   }
   std::vector<int64_t> read_blocks;
   std::vector<int64_t> write_blocks;
+  LinearBatchSlots linear_slots;
   const torch::Tensor& tables = params.attention.host.block_tables;
   const std::vector<int32_t>& kv_lengths = params.attention.host.kv_seq_lens;
   const std::vector<int32_t>& q_lengths = params.attention.host.q_seq_lens;
@@ -1441,6 +1763,47 @@ PrefillLayerwiseKVCache::extract_and_enqueue(const ModelInputParams& params,
       }
     }
   }
+  const std::vector<int32_t>& write_ids = params.embedding.linear_state_ids;
+  if (valid && linear_slot_count_ > 0 && !write_ids.empty()) {
+    const std::vector<int32_t>& read_ids =
+        params.embedding.linear_state_read_ids.empty()
+            ? write_ids
+            : params.embedding.linear_state_read_ids;
+    const auto& validity_mask = params.linear_state_validity_mask;
+    if (read_ids.size() != write_ids.size() ||
+        validity_mask.size() < write_ids.size() ||
+        validity_mask.size() % write_ids.size() != 0) {
+      valid = false;
+    } else {
+      const size_t repeat = validity_mask.size() / write_ids.size();
+      linear_slots.read_slots.reserve(write_ids.size());
+      linear_slots.write_slots.reserve(write_ids.size());
+      linear_slots.cold_slots.reserve(write_ids.size());
+      for (size_t row = 0; row < write_ids.size(); ++row) {
+        const int32_t write_id = write_ids[row];
+        const int32_t read_id = read_ids[row];
+        const int64_t validity = validity_mask[row * repeat];
+        if (write_id < kPaddingLinearStateId ||
+            write_id >= linear_slot_count_ || read_id < kPaddingLinearStateId ||
+            read_id >= linear_slot_count_ ||
+            (write_id == kPaddingLinearStateId) !=
+                (read_id == kPaddingLinearStateId) ||
+            (validity != 0 && validity != 1)) {
+          valid = false;
+          break;
+        }
+        if (write_id == kPaddingLinearStateId) {
+          continue;
+        }
+        linear_slots.write_slots.emplace_back(write_id);
+        if (validity == 1) {
+          linear_slots.read_slots.emplace_back(read_id);
+        } else {
+          linear_slots.cold_slots.emplace_back(write_id);
+        }
+      }
+    }
+  }
   const uint64_t batch_id = params.meta.batch_id;
   const bool restore_batch =
       params.parallel.layer_wise_load_synchronizer != nullptr &&
@@ -1464,6 +1827,7 @@ PrefillLayerwiseKVCache::extract_and_enqueue(const ModelInputParams& params,
   }
   return enqueue_async(std::move(read_blocks),
                        std::move(write_blocks),
+                       std::move(linear_slots),
                        expect_push,
                        &params,
                        valid);
@@ -1484,6 +1848,7 @@ PrefillLayerwiseKVCache::submit_async(std::vector<int64_t> read_blocks,
                                       uint64_t batch_id) {
   return enqueue_async(std::move(read_blocks),
                        std::move(write_blocks),
+                       {},
                        expect_push,
                        /*params=*/nullptr,
                        /*metadata_valid=*/true,
@@ -1493,6 +1858,7 @@ PrefillLayerwiseKVCache::submit_async(std::vector<int64_t> read_blocks,
 std::shared_ptr<PrefillLayerwiseForwardContext>
 PrefillLayerwiseKVCache::enqueue_async(std::vector<int64_t> read_blocks,
                                        std::vector<int64_t> write_blocks,
+                                       LinearBatchSlots linear_slots,
                                        bool expect_push,
                                        const ModelInputParams* params,
                                        bool metadata_valid,
@@ -1500,12 +1866,22 @@ PrefillLayerwiseKVCache::enqueue_async(std::vector<int64_t> read_blocks,
   require_usable();
   normalize_blocks(&read_blocks);
   normalize_blocks(&write_blocks);
+  normalize_blocks(&linear_slots.read_slots);
+  normalize_blocks(&linear_slots.write_slots);
+  normalize_blocks(&linear_slots.cold_slots);
   const auto valid_blocks = [this](const std::vector<int64_t>& blocks) {
     return blocks.empty() ||
            (blocks.front() >= 0 && blocks.back() < block_count_);
   };
+  const auto valid_linear_slots = [this](const std::vector<int64_t>& slots) {
+    return slots.empty() ||
+           (slots.front() > 0 && slots.back() < linear_slot_count_);
+  };
   bool valid = metadata_valid && !failed_ && valid_blocks(read_blocks) &&
-               valid_blocks(write_blocks);
+               valid_blocks(write_blocks) &&
+               valid_linear_slots(linear_slots.read_slots) &&
+               valid_linear_slots(linear_slots.write_slots) &&
+               valid_linear_slots(linear_slots.cold_slots);
   if (!valid) {
     LOG(ERROR) << "Invalid prefill layerwise KV batch: failed=" << failed_
                << ", block_count=" << block_count_;
@@ -1525,29 +1901,60 @@ PrefillLayerwiseKVCache::enqueue_async(std::vector<int64_t> read_blocks,
       std::make_shared<PrefillLayerwiseForwardContext::InitialHostLoadPlan>();
   std::shared_ptr<PrefillLayerwiseForwardContext> context;
 
-  int32_t start_cursor = 0;
-  std::vector<int32_t> layer_slots(static_cast<size_t>(layers), 0);
   {
     std::lock_guard<std::mutex> state_lock(state_mutex_);
-    start_cursor = next_slot_cursor_;
-    if (layers > 1) {
-      for (int64_t layer = 1; layer < layers; ++layer) {
-        layer_slots[static_cast<size_t>(layer)] =
-            1 + static_cast<int32_t>((start_cursor + layer - 1) % num_buffers_);
+    const int32_t start_full_cursor = next_full_slot_cursor_;
+    const int32_t start_linear_cursor = next_linear_slot_cursor_;
+    int32_t full_cursor = start_full_cursor;
+    int32_t linear_cursor = start_linear_cursor;
+    std::vector<int32_t> layer_slots(static_cast<size_t>(layers), 0);
+    std::vector<int64_t> prev_in_batch(static_cast<size_t>(layers), -1);
+    std::vector<int64_t> last_in_batch_owner(slots_.size(), -1);
+    for (int64_t layer = 0; layer < layers; ++layer) {
+      const size_t idx = static_cast<size_t>(layer);
+      int32_t slot = 0;
+      if (layout_.layer_is_linear[idx] != 0) {
+        slot =
+            static_cast<int32_t>(layout_.physical_full_buffers) + linear_cursor;
+        linear_cursor = static_cast<int32_t>((linear_cursor + 1) %
+                                             layout_.physical_linear_buffers);
+      } else {
+        slot = full_cursor;
+        full_cursor = static_cast<int32_t>((full_cursor + 1) %
+                                           layout_.physical_full_buffers);
       }
+      layer_slots[idx] = slot;
+      prev_in_batch[idx] = last_in_batch_owner[static_cast<size_t>(slot)];
+      last_in_batch_owner[static_cast<size_t>(slot)] = layer;
     }
-    context.reset(new PrefillLayerwiseForwardContext(
-        this, start_cursor, std::move(layer_slots), batch_memcpy_ != nullptr));
+
+    context.reset(new PrefillLayerwiseForwardContext(this,
+                                                     start_full_cursor,
+                                                     start_linear_cursor,
+                                                     std::move(layer_slots),
+                                                     std::move(prev_in_batch),
+                                                     batch_memcpy_ != nullptr));
     context->batch_id_ = batch_id;
     context->restore_batch_id_ = direct != nullptr ? batch_id : 0;
-    context->next_load_layer_ = std::min<int64_t>(1 + num_buffers_, layers);
     context->expect_push_ = expect_push;
     context->push_finished_ = !expect_push;
 
-    if (valid && direct != nullptr) {
+    if (valid && direct != nullptr && direct->layout != nullptr) {
+      // Use inline groups() rather than out-of-line find_group() so
+      // libkv_cache does not introduce a reverse symbol dependency on
+      // libkv_cache_transfer.
+      const auto is_kv_group = [&](int32_t group_id) -> bool {
+        for (const HostKVGroupLayout& group : direct->layout->groups()) {
+          if (group.group_id == group_id) {
+            return is_group_block_type(group, BlockType::KV);
+          }
+        }
+        return false;
+      };
       plan->direct_blocks.reserve(direct->mappings.size());
       for (const HostKVMapping& mapping : direct->mappings) {
-        if (std::binary_search(read_blocks.begin(),
+        if (is_kv_group(mapping.group_id) &&
+            std::binary_search(read_blocks.begin(),
                                read_blocks.end(),
                                mapping.device_block_id)) {
           plan->direct_blocks.emplace_back(mapping.device_block_id);
@@ -1564,46 +1971,111 @@ PrefillLayerwiseKVCache::enqueue_async(std::vector<int64_t> read_blocks,
 
     context->local_valid_ = valid;
     if (valid) {
+      if (kpool_tail_cold_template_.defined()) {
+        std::lock_guard<std::mutex> tail_lock(kpool_tail_mutex_);
+        context->cold_kpool_slots_ = linear_slots.cold_slots;
+        const auto queue_resets = [&](const std::vector<int64_t>& slots) {
+          for (int64_t slot : slots) {
+            const uint64_t reset_batch_id =
+                kpool_tail_reset_batch_ids_[static_cast<size_t>(slot)];
+            if (reset_batch_id != 0 && reset_batch_id <= batch_id) {
+              context->cold_kpool_slots_.emplace_back(slot);
+            }
+          }
+        };
+        queue_resets(linear_slots.read_slots);
+        queue_resets(linear_slots.write_slots);
+        normalize_blocks(&context->cold_kpool_slots_);
+        context->kpool_tail_resets_.reserve(linear_slots.write_slots.size());
+        // A restored read-only checkpoint still lacks a tail after this batch.
+        // Acknowledge a reset only when this batch writes its replacement;
+        // clear the pending flag at commit so an overlapped successor batch
+        // does not redundantly wipe the replacement tail. cancel_preparation()
+        // restores the flag if this batch is later cancelled.
+        for (int64_t slot : linear_slots.write_slots) {
+          uint64_t& reset_batch_id =
+              kpool_tail_reset_batch_ids_[static_cast<size_t>(slot)];
+          if (reset_batch_id != 0 && reset_batch_id <= batch_id) {
+            context->kpool_tail_resets_.emplace_back(slot, reset_batch_id);
+            reset_batch_id = 0;
+          }
+        }
+        context->kpool_read_slots_.reserve(linear_slots.read_slots.size());
+        std::set_difference(linear_slots.read_slots.begin(),
+                            linear_slots.read_slots.end(),
+                            context->cold_kpool_slots_.begin(),
+                            context->cold_kpool_slots_.end(),
+                            std::back_inserter(context->kpool_read_slots_));
+      }
+
       context->read_blocks_ = std::move(read_blocks);
       context->write_blocks_ = std::move(write_blocks);
+      context->read_linear_slots_ = std::move(linear_slots.read_slots);
+      context->write_linear_slots_ = std::move(linear_slots.write_slots);
       context->host_read_write_overlap_ =
-          host_pool_.shared() && (layers > 1 || !resident_valid_.empty()) &&
-          blocks_intersect(context->read_blocks_, context->write_blocks_);
+          host_pool_.shared() &&
+          (blocks_intersect(context->read_blocks_, context->write_blocks_) ||
+           blocks_intersect(context->kpool_read_slots_,
+                            context->write_linear_slots_));
 
       // Snapshot slot fences and advance slot ownership atomically under
       // state_mutex_ so concurrent/back-to-back submits see strict FIFO order.
       context->saved_slot_fences_ = slot_fences_;
       context->saved_last_context_ = last_submitted_context_;
       if (!host_pool_.shared()) {
-        auto write_it = in_flight_writers_.begin();
-        while (write_it != in_flight_writers_.end()) {
+        auto write_it = in_flight_full_writers_.begin();
+        while (write_it != in_flight_full_writers_.end()) {
           auto writer = write_it->lock();
           if (writer == nullptr ||
               writer->retired_.load(std::memory_order_acquire) ||
               writer->is_cancelled_or_aborted()) {
-            write_it = in_flight_writers_.erase(write_it);
+            write_it = in_flight_full_writers_.erase(write_it);
             continue;
           }
-          if (!context->read_blocks_.empty() &&
-              blocks_intersect(context->read_blocks_, writer->write_blocks_)) {
-            context->raw_prev_contexts_.emplace_back(std::move(writer));
+          if ((!context->read_blocks_.empty() &&
+               blocks_intersect(context->read_blocks_,
+                                writer->write_blocks_)) ||
+              (!context->kpool_read_slots_.empty() &&
+               blocks_intersect(context->kpool_read_slots_,
+                                writer->write_linear_slots_))) {
+            context->raw_prev_full_contexts_.emplace_back(std::move(writer));
           }
           ++write_it;
         }
       }
-      slot_fences_[0] = {context, 0};
-      for (int64_t layer = 1; layer < layers; ++layer) {
-        slot_fences_[static_cast<size_t>(context->layer_slots_[layer])] = {
-            context, layer};
+      if (linear_slot_count_ > 0) {
+        auto write_it = in_flight_linear_writers_.begin();
+        while (write_it != in_flight_linear_writers_.end()) {
+          auto writer = write_it->lock();
+          if (writer == nullptr ||
+              writer->retired_.load(std::memory_order_acquire) ||
+              writer->is_cancelled_or_aborted()) {
+            write_it = in_flight_linear_writers_.erase(write_it);
+            continue;
+          }
+          if (!context->read_linear_slots_.empty() &&
+              blocks_intersect(context->read_linear_slots_,
+                               writer->write_linear_slots_)) {
+            context->raw_prev_linear_contexts_.emplace_back(std::move(writer));
+          }
+          ++write_it;
+        }
       }
-      if (layers > 1) {
-        next_slot_cursor_ =
-            static_cast<int32_t>((start_cursor + layers - 1) % num_buffers_);
+      for (size_t slot = 0; slot < slots_.size(); ++slot) {
+        if (last_in_batch_owner[slot] >= 0) {
+          slot_fences_[slot] = {context, last_in_batch_owner[slot]};
+        }
       }
+      next_full_slot_cursor_ = full_cursor;
+      next_linear_slot_cursor_ = linear_cursor;
       last_submitted_context_ = context;
       context->committed_state_ = true;
-      if (!host_pool_.shared() && !context->write_blocks_.empty()) {
-        in_flight_writers_.emplace_back(context);
+      if (!host_pool_.shared() && (!context->write_blocks_.empty() ||
+                                   !context->write_linear_slots_.empty())) {
+        in_flight_full_writers_.emplace_back(context);
+      }
+      if (linear_slot_count_ > 0 && !context->write_linear_slots_.empty()) {
+        in_flight_linear_writers_.emplace_back(context);
       }
       if (plan->layout != nullptr) {
         plan->buffer_pool_blocks.reserve(context->read_blocks_.size());
@@ -1644,7 +2116,7 @@ bool PrefillLayerwiseKVCache::vote_preparation(
     return local_prepared;
   }
   const torch::TensorOptions options =
-      torch::dtype(torch::kInt64).device(slots_[0].get_k_cache().device());
+      torch::dtype(torch::kInt64).device(device_);
   const torch::Tensor local_status =
       torch::full({1}, static_cast<int64_t>(local_prepared), options);
   const torch::Tensor rank_status =
@@ -1672,8 +2144,7 @@ bool PrefillLayerwiseKVCache::activate(
       context->cancel_preparation();
     }
   });
-  const bool stream_valid =
-      slots_[0].get_k_cache().device().is_cpu() || compute_stream != nullptr;
+  const bool stream_valid = device_.is_cpu() || compute_stream != nullptr;
   if (!stream_valid) {
     LOG(ERROR) << "Prefill layerwise KV activate requires non-null compute "
                   "stream on device, batch_id="
@@ -1696,6 +2167,8 @@ bool PrefillLayerwiseKVCache::activate(
       const auto enter_result = host_pool_.enter(context->batch_id_,
                                                  context->read_blocks_,
                                                  context->write_blocks_,
+                                                 context->read_linear_slots_,
+                                                 context->write_linear_slots_,
                                                  valid);
       context->set_accepted_seq(enter_result.accepted_seq);
       valid = enter_result.accepted && valid;
@@ -1705,53 +2178,27 @@ bool PrefillLayerwiseKVCache::activate(
       resolve_restore_dependencies(*context, &plan);
       const uint64_t accepted_seq = context->accepted_seq();
       const bool use_background_direct =
-          !context->read_blocks_.empty() && plan.layout != nullptr;
-      for (int64_t layer = 0; layer < context->next_load_layer_; ++layer) {
-        const bool use_direct =
-            plan.layout != nullptr && !plan.direct_blocks.empty();
-        const bool may_need_resident_h2d = (layer == 0) &&
-                                           !resident_valid_.empty() &&
-                                           !context->read_blocks_.empty();
-        if (layer == 0) {
-          if ((use_direct || may_need_resident_h2d) &&
-              !context->saved_slot_fences_.empty() &&
-              context->saved_slot_fences_[0].ctx != nullptr) {
-            if (!context->saved_slot_fences_[0].ctx->wait_layer_released(
-                    context->saved_slot_fences_[0].layer, context.get())) {
-              valid = false;
-              break;
-            }
-            context->l0_fence_waited_.store(true, std::memory_order_release);
-          }
-          if (may_need_resident_h2d) {
-            resolve_resident_l0_plan(*context, &plan);
-          }
-        } else {
-          const int32_t slot =
-              context->layer_slots_[static_cast<size_t>(layer)];
-          const auto& fence =
-              context->saved_slot_fences_[static_cast<size_t>(slot)];
-          if (fence.ctx != nullptr &&
-              !fence.ctx->wait_layer_released(fence.layer, context.get())) {
-            valid = false;
-            break;
-          }
+          (!context->read_blocks_.empty() ||
+           !context->read_linear_slots_.empty()) &&
+          plan.layout != nullptr && copy_workers_ != nullptr;
+      const int64_t layers = static_cast<int64_t>(size());
+      for (int64_t layer = 0; layer < layers; ++layer) {
+        const size_t idx = static_cast<size_t>(layer);
+        if (context->prev_in_batch_[idx] >= 0) {
+          continue;
         }
-        const std::vector<int64_t>& pool_blocks =
-            (layer == 0) ? plan.resident_pool_blocks
-                         : (plan.layout != nullptr ? plan.buffer_pool_blocks
-                                                   : context->read_blocks_);
-        const bool reads_host_pool = !pool_blocks.empty();
-        if (reads_host_pool) {
-          if (host_pool_.shared()) {
-            if (accepted_seq > 1 &&
-                !host_pool_.wait_write_ready(
-                    accepted_seq - 1, layer, &context->cancel_or_abort_)) {
-              valid = false;
-              break;
-            }
-          } else {
-            for (const auto& prev_writer : context->raw_prev_contexts_) {
+        const int32_t slot = context->layer_slots_[idx];
+        const auto& fence =
+            context->saved_slot_fences_[static_cast<size_t>(slot)];
+        if (fence.ctx != nullptr &&
+            !fence.ctx->wait_layer_released(fence.layer, context.get())) {
+          valid = false;
+          break;
+        }
+        const bool is_linear = layout_.layer_is_linear[idx] != 0;
+        if (is_linear) {
+          if (!context->read_linear_slots_.empty()) {
+            for (const auto& prev_writer : context->raw_prev_linear_contexts_) {
               if (!prev_writer->wait_layer_save(layer, context.get())) {
                 valid = false;
                 break;
@@ -1761,13 +2208,39 @@ bool PrefillLayerwiseKVCache::activate(
               break;
             }
           }
+        } else {
+          const std::vector<int64_t>& pool_blocks =
+              plan.layout != nullptr ? plan.buffer_pool_blocks
+                                     : context->read_blocks_;
+          const bool reads_host_pool =
+              !pool_blocks.empty() || !context->kpool_read_slots_.empty();
+          if (reads_host_pool) {
+            if (host_pool_.shared()) {
+              if (accepted_seq > 1 &&
+                  !host_pool_.wait_write_ready(
+                      accepted_seq - 1, layer, &context->cancel_or_abort_)) {
+                valid = false;
+                break;
+              }
+            } else {
+              for (const auto& prev_writer : context->raw_prev_full_contexts_) {
+                if (!prev_writer->wait_layer_save(layer, context.get())) {
+                  valid = false;
+                  break;
+                }
+              }
+              if (!valid) {
+                break;
+              }
+            }
+          }
         }
         if (use_background_direct) {
           std::shared_ptr<
               const PrefillLayerwiseForwardContext::InitialHostLoadPlan>
               background_plan = context->initial_plan_;
           auto self = context;
-          context->load_ready_[layer] = schedule_copy(
+          context->load_ready_[idx] = schedule_copy(
               *copy_workers_,
               kDirectRestoreWorker,
               [self = std::move(self),
@@ -1785,6 +2258,20 @@ bool PrefillLayerwiseKVCache::activate(
                                   "H2D")) {
         valid = false;
       }
+      if (valid) {
+        // Vote on failures already visible before forward. Pending copies
+        // still overlap with early-layer compute and are checked before use.
+        for (size_t layer = 1; layer < context->load_ready_.size(); ++layer) {
+          const auto& ready = context->load_ready_[layer];
+          if (ready.valid() &&
+              ready.wait_for(std::chrono::seconds(0)) ==
+                  std::future_status::ready &&
+              !ready.get()) {
+            valid = false;
+            break;
+          }
+        }
+      }
     }
     local_prepared = valid && !failed_;
   }
@@ -1793,6 +2280,7 @@ bool PrefillLayerwiseKVCache::activate(
           context->batch_id_, local_prepared, preparation_group)) {
     return false;
   }
+  context->prepare_kpool_tail_cold_tensors();
   context->active_ = true;
   cancel.dismiss();
   return true;
@@ -1803,8 +2291,7 @@ std::shared_ptr<PrefillLayerwiseForwardContext> PrefillLayerwiseKVCache::submit(
     int64_t block_size,
     const Stream* compute_stream,
     bool expect_push) {
-  const bool stream_valid =
-      slots_[0].get_k_cache().device().is_cpu() || compute_stream != nullptr;
+  const bool stream_valid = device_.is_cpu() || compute_stream != nullptr;
   auto context = extract_and_enqueue(params,
                                      block_size,
                                      expect_push,
@@ -1836,8 +2323,7 @@ PrefillLayerwiseKVCache::submit(const ModelInputParams& params,
     }
     return std::shared_ptr<PrefillLayerwiseForwardContext>{};
   }
-  const bool stream_valid =
-      slots_[0].get_k_cache().device().is_cpu() || compute_stream != nullptr;
+  const bool stream_valid = device_.is_cpu() || compute_stream != nullptr;
   auto context = extract_and_enqueue(params,
                                      block_size,
                                      expect_push,
@@ -1854,10 +2340,10 @@ std::shared_ptr<PrefillLayerwiseForwardContext> PrefillLayerwiseKVCache::submit(
     std::vector<int64_t> write_blocks,
     const Stream* compute_stream,
     bool expect_push) {
-  const bool stream_valid =
-      slots_[0].get_k_cache().device().is_cpu() || compute_stream != nullptr;
+  const bool stream_valid = device_.is_cpu() || compute_stream != nullptr;
   auto context = enqueue_async(std::move(read_blocks),
                                std::move(write_blocks),
+                               {},
                                expect_push,
                                /*params=*/nullptr,
                                /*metadata_valid=*/stream_valid);
@@ -1996,19 +2482,33 @@ bool PrefillLayerwiseKVCache::record_stream(int64_t /*layer_index*/,
 
 PrefillLayerwiseForwardContext::PrefillLayerwiseForwardContext(
     PrefillLayerwiseKVCache* owner,
-    int32_t start_cursor,
+    int32_t start_full_cursor,
+    int32_t start_linear_cursor,
     std::vector<int32_t> layer_slots,
+    std::vector<int64_t> prev_in_batch,
     bool async_mode)
     : owner_(owner),
-      start_cursor_(start_cursor),
+      start_full_cursor_(start_full_cursor),
+      start_linear_cursor_(start_linear_cursor),
       async_mode_(async_mode),
       layer_slots_(std::move(layer_slots)),
+      prev_in_batch_(std::move(prev_in_batch)),
+      next_in_batch_(owner->size(), -1),
       load_ready_(owner->size()),
       save_ready_(owner->size()),
       save_done_(owner->size(), 0),
       save_ok_(owner->size(), 0),
       push_completed_layers_(owner->size(), 0) {
-  if (async_mode_) {
+  for (size_t layer = 0; layer < prev_in_batch_.size(); ++layer) {
+    const int64_t previous = prev_in_batch_[layer];
+    if (previous >= 0) {
+      next_in_batch_[static_cast<size_t>(previous)] =
+          static_cast<int64_t>(layer);
+    }
+  }
+  if (!async_mode_) {
+    pending_sync_load_layers_.reserve(owner_->slots_.size());
+  } else {
     enter_ready_ = enter_promise_.get_future().share();
     const size_t layers = owner->size();
     load_promises_.resize(layers);
@@ -2074,41 +2574,53 @@ void PrefillLayerwiseForwardContext::fulfill_remaining_loads(int64_t from_layer,
   }
 }
 
-void PrefillLayerwiseForwardContext::mark_resident_layer_valid() {
-  if (owner_->resident_valid_.empty()) {
-    return;
-  }
-  std::lock_guard<std::mutex> lock(owner_->resident_mutex_);
-  for (int64_t block : read_blocks_) {
-    owner_->resident_valid_[block] = true;
-  }
-  for (int64_t block : write_blocks_) {
-    owner_->resident_valid_[block] = true;
-  }
-}
-
 void PrefillLayerwiseForwardContext::release_restore_wait() {
   owner_->host_pool_.wait_for_restore_completion(restore_batch_id_);
+  owner_->host_pool_.wait_for_local_linear_restore_completion(
+      restore_batch_id_);
   restore_batch_id_ = 0;
+}
+
+bool PrefillLayerwiseForwardContext::layer_restore_ready(int64_t layer_index,
+                                                         bool wait) const {
+  if (owner_->layout_.layer_is_linear[static_cast<size_t>(layer_index)] != 0) {
+    return owner_->host_pool_.local_linear_restore_ready(
+        read_linear_restore_dependency_, layer_index, wait, &cancel_or_abort_);
+  }
+  return owner_->host_pool_.restore_ready(
+      read_restore_dependency_, layer_index, wait, &cancel_or_abort_);
 }
 
 bool PrefillLayerwiseForwardContext::load_initial_layer(
     int64_t layer_index,
     const InitialHostLoadPlan& plan) {
-  const bool direct = plan.layout != nullptr;
-  if (direct &&
-      !copy_layer(layer_index, /*load=*/true, plan.direct_blocks, &plan)) {
+  if (owner_->layout_.layer_is_linear[static_cast<size_t>(layer_index)] != 0) {
+    return read_linear_slots_.empty() ||
+           (layer_restore_ready(layer_index, /*wait=*/true) &&
+            copy_layer(layer_index, /*load=*/true, {}, read_linear_slots_, {}));
+  }
+  const bool direct = plan.layout != nullptr && !plan.direct_blocks.empty();
+  if (direct && !copy_layer(layer_index,
+                            /*load=*/true,
+                            plan.direct_blocks,
+                            {},
+                            {},
+                            &plan)) {
     return false;
   }
-  const auto& buffer_blocks = direct ? plan.buffer_pool_blocks : read_blocks_;
-  const auto& pool_blocks =
-      layer_index == 0 ? plan.resident_pool_blocks : buffer_blocks;
-  const uint64_t dependency =
-      layer_index == 0 ? plan.resident_dependency : plan.buffer_pool_dependency;
-  return pool_blocks.empty() ||
-         (owner_->host_pool_.restore_ready(
-              dependency, layer_index, /*wait=*/true, &cancel_or_abort_) &&
-          copy_layer(layer_index, /*load=*/true, pool_blocks));
+  const auto& pool_blocks = direct ? plan.buffer_pool_blocks : read_blocks_;
+  if (!pool_blocks.empty() &&
+      !owner_->host_pool_.restore_ready(plan.buffer_pool_dependency,
+                                        layer_index,
+                                        /*wait=*/true,
+                                        &cancel_or_abort_)) {
+    return false;
+  }
+  if (pool_blocks.empty() && kpool_read_slots_.empty()) {
+    return true;
+  }
+  return copy_layer(
+      layer_index, /*load=*/true, pool_blocks, {}, kpool_read_slots_);
 }
 
 bool PrefillLayerwiseForwardContext::plan_direct_load(
@@ -2118,21 +2630,31 @@ bool PrefillLayerwiseForwardContext::plan_direct_load(
     return false;
   }
   plan.layout = direct.layout;
-  plan.direct_layers.resize(next_load_layer_);
+  plan.direct_layers.resize(size());
   const auto& groups = plan.layout->groups();
   plan.block_sources.resize(groups.size());
-  // Use the first group covering each layer. Retain its mapping once for
-  // all initial layers that source from it.
+  // Use the first KV group covering each initial shared layer. Retain its
+  // mapping once for all initial layers that source from it.
   for (size_t group_index = 0; group_index < groups.size(); ++group_index) {
     const HostKVGroupLayout& group = groups[group_index];
+    if (!is_group_block_type(group, BlockType::KV)) {
+      continue;
+    }
     auto& sources = plan.block_sources[group_index];
     for (const HostKVLayerLayout& source : group.layers) {
-      const int64_t layer = source.absolute_layer_id;
-      // HostKVLayout orders each group's layers by absolute layer id.
-      if (layer >= next_load_layer_) {
-        break;
+      if (source.block_type != BlockType::KV) {
+        continue;
       }
-      if (plan.direct_layers[layer].slot >= 0) {
+      const int64_t layer = source.absolute_layer_id;
+      if (layer < 0 || layer >= static_cast<int64_t>(size())) {
+        continue;
+      }
+      const size_t idx = static_cast<size_t>(layer);
+      if (owner_->layout_.layer_is_linear[idx] != 0 ||
+          prev_in_batch_[idx] >= 0) {
+        continue;
+      }
+      if (plan.direct_layers[idx].slot >= 0) {
         continue;
       }
       if (sources.empty() &&
@@ -2140,9 +2662,12 @@ bool PrefillLayerwiseForwardContext::plan_direct_load(
               group, direct.mappings, plan.direct_blocks, sources)) {
         return false;
       }
-      const int32_t slot = layer_slots_[static_cast<size_t>(layer)];
+      const int32_t slot = layer_slots_[idx];
       for (const KVCacheTensor& entry :
            owner_->layer_cache_for_slot(layer, slot).get_cache_tensors()) {
+        if (entry.group_id != cache_group_id(BlockType::KV)) {
+          continue;
+        }
         const auto host = group.host_roles.find(entry.role);
         const auto device = source.device_roles.find(entry.role);
         if (host == group.host_roles.end() ||
@@ -2153,14 +2678,60 @@ bool PrefillLayerwiseForwardContext::plan_direct_load(
           return false;
         }
       }
-      plan.direct_layers[layer] = {source.group_layer_slot, group_index};
+      plan.direct_layers[idx] = {source.group_layer_slot, group_index};
     }
   }
-  return std::all_of(plan.direct_layers.begin(),
-                     plan.direct_layers.end(),
-                     [](const InitialHostLoadPlan::DirectLayer& layer) {
-                       return layer.slot >= 0;
-                     });
+  for (int64_t layer = 0; layer < static_cast<int64_t>(size()); ++layer) {
+    const size_t idx = static_cast<size_t>(layer);
+    if (owner_->layout_.layer_is_linear[idx] == 0 && prev_in_batch_[idx] < 0 &&
+        plan.direct_layers[idx].slot < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void PrefillLayerwiseForwardContext::prepare_kpool_tail_cold_tensors() {
+  if (cold_kpool_slots_.empty() ||
+      !owner_->kpool_tail_cold_template_.defined()) {
+    cold_kpool_tail_indices_ = torch::Tensor();
+    cold_kpool_tail_values_ = torch::Tensor();
+    return;
+  }
+  const torch::Tensor host_indices =
+      torch::tensor(cold_kpool_slots_, torch::dtype(torch::kInt64));
+  const int64_t cold_count = host_indices.size(0);
+  std::lock_guard<std::mutex> tail_lock(owner_->kpool_tail_mutex_);
+  run_on_stream(compute_stream_, [&]() {
+    cold_kpool_tail_indices_ = owner_->device_.is_cpu()
+                                   ? host_indices
+                                   : host_indices.to(owner_->device_);
+    if (owner_->kpool_tail_cold_template_.size(0) < cold_count) {
+      owner_->kpool_tail_cold_template_ =
+          owner_->kpool_tail_cold_template_.narrow(0, 0, 1)
+              .repeat({cold_count, 1, 1, 1})
+              .contiguous();
+    }
+    cold_kpool_tail_values_ =
+        owner_->kpool_tail_cold_template_.narrow(0, 0, cold_count);
+  });
+}
+
+void PrefillLayerwiseForwardContext::reset_kpool_tail_cold_slots(
+    int64_t layer_index) const {
+  if (owner_->layout_.layer_is_linear[static_cast<size_t>(layer_index)] != 0 ||
+      !cold_kpool_tail_indices_.defined()) {
+    return;
+  }
+  torch::Tensor kpool_tail =
+      owner_->layer_cache(*this, layer_index).get_kpool_tail();
+  if (!kpool_tail.defined()) {
+    return;
+  }
+  run_on_stream(compute_stream_, [&]() {
+    kpool_tail.index_copy_(
+        0, cold_kpool_tail_indices_, cold_kpool_tail_values_);
+  });
 }
 
 bool PrefillLayerwiseForwardContext::synchronize_layer(int64_t layer_index) {
@@ -2170,41 +2741,44 @@ bool PrefillLayerwiseForwardContext::synchronize_layer(int64_t layer_index) {
                << ", current=" << current_layer_;
     return false;
   }
-  if (current_layer_ >= 0 && !save_layer(current_layer_)) {
-    abort();
-    return false;
-  }
-  if (layer_index == 0 && !l0_fence_waited_.load(std::memory_order_acquire) &&
-      !saved_slot_fences_.empty() && saved_slot_fences_[0].ctx != nullptr) {
-    if (!saved_slot_fences_[0].ctx->wait_layer_released(
-            saved_slot_fences_[0].layer, this)) {
+  if (current_layer_ >= 0) {
+    if (!save_layer(current_layer_)) {
       abort();
       return false;
     }
-    l0_fence_waited_.store(true, std::memory_order_release);
+    if (!async_mode_) {
+      const int64_t next = next_in_batch_[static_cast<size_t>(current_layer_)];
+      if (next >= 0) {
+        const auto position =
+            std::lower_bound(pending_sync_load_layers_.begin(),
+                             pending_sync_load_layers_.end(),
+                             next);
+        pending_sync_load_layers_.insert(position, next);
+      }
+    }
   }
   if (!async_mode_) {
-    // Sync CPU fallback: prefetch available slots in order.
-    const int64_t last_prefetch =
-        std::min<int64_t>(layer_index + owner_->num_buffers_ - 1,
-                          static_cast<int64_t>(size()) - 1);
-    while (next_load_layer_ <= last_prefetch) {
-      const bool future_layer = next_load_layer_ > layer_index;
-      if (future_layer &&
-          (!push_layer_complete(next_load_layer_ - owner_->num_buffers_) ||
-           !owner_->host_pool_.restore_ready(read_restore_dependency_,
-                                             next_load_layer_,
-                                             /*wait=*/false))) {
-        break;
+    // Sync CPU fallback: keep model-layer order for H2D submission and retry
+    // blocked future layers without blocking other physical slots.
+    for (auto it = pending_sync_load_layers_.begin();
+         it != pending_sync_load_layers_.end();) {
+      const int64_t candidate = *it;
+      const int64_t previous = prev_in_batch_[static_cast<size_t>(candidate)];
+      if (candidate > layer_index &&
+          (!push_layer_complete(previous) ||
+           !layer_restore_ready(candidate, /*wait=*/false))) {
+        ++it;
+        continue;
       }
-      if (!load_layer(next_load_layer_)) {
+      if (!load_layer(candidate)) {
         abort();
         return false;
       }
-      ++next_load_layer_;
+      it = pending_sync_load_layers_.erase(it);
     }
   }
-  if (!wait_for_copy(load_ready_[layer_index], layer_index, "H2D")) {
+  if (!wait_for_copy(
+          load_ready_[static_cast<size_t>(layer_index)], layer_index, "H2D")) {
     // Peers may already be entering this layer's collectives. Invalidate the
     // shared pool and wake its waiters before stopping this worker.
     owner_->host_pool_.fail();
@@ -2212,6 +2786,7 @@ bool PrefillLayerwiseForwardContext::synchronize_layer(int64_t layer_index) {
         << "Prefill KV load failed after the rank-wide preparation vote, layer="
         << layer_index;
   }
+  reset_kpool_tail_cold_slots(layer_index);
   current_layer_ = layer_index;
   return true;
 }
@@ -2220,10 +2795,9 @@ bool PrefillLayerwiseForwardContext::copy_layer(
     int64_t layer_index,
     bool load,
     const std::vector<int64_t>& blocks,
+    const std::vector<int64_t>& linear_slots,
+    const std::vector<int64_t>& kpool_slots,
     const InitialHostLoadPlan* direct) {
-  if (blocks.empty()) {
-    return true;
-  }
   const int32_t slot = layer_slots_[static_cast<size_t>(layer_index)];
   const std::vector<KVCacheTensor> device =
       owner_->layer_cache_for_slot(layer_index, slot).get_cache_tensors();
@@ -2232,28 +2806,53 @@ bool PrefillLayerwiseForwardContext::copy_layer(
           ? owner_->host_caches()[static_cast<size_t>(layer_index)]
                 .get_cache_tensors()
           : std::vector<KVCacheTensor>{};
+  const auto fold_rows = [this](const torch::Tensor& tensor,
+                                KVCacheTensorRole::Value role) {
+    if (role == KVCacheTensorRole::SSM && owner_->ssm_checkpoint_stride_ > 1) {
+      std::vector<int64_t> folded = tensor.sizes().vec();
+      CHECK_GT(folded.size(), 0u);
+      CHECK_EQ(folded[0],
+               owner_->linear_slot_count_ * owner_->ssm_checkpoint_stride_);
+      folded[0] = owner_->linear_slot_count_;
+      folded.insert(folded.begin() + 1, owner_->ssm_checkpoint_stride_);
+      return tensor.view(folded);
+    }
+    if (owner_->kv_split_size_ > 1 && role != KVCacheTensorRole::CONV &&
+        role != KVCacheTensorRole::SSM &&
+        role != KVCacheTensorRole::KPOOL_TAIL) {
+      return fold_tensor_rows_for_transfer(
+          tensor, role, /*replicated_block_pages=*/1);
+    }
+    return tensor;
+  };
   std::vector<torch::Tensor> sources;
   std::vector<torch::Tensor> destinations;
-  sources.reserve(device.size() * blocks.size());
-  destinations.reserve(device.size() * blocks.size());
+  const size_t direct_hint =
+      direct == nullptr ? 0
+                        : device.size() * (blocks.size() + linear_slots.size() +
+                                           kpool_slots.size());
+  sources.reserve(direct != nullptr ? direct_hint : device.size() * 4);
+  destinations.reserve(direct != nullptr ? direct_hint : device.size() * 4);
   const InitialHostLoadPlan::DirectLayer* source_layer =
-      direct == nullptr ? nullptr : &direct->direct_layers[layer_index];
+      direct == nullptr
+          ? nullptr
+          : &direct->direct_layers[static_cast<size_t>(layer_index)];
   const HostKVGroupLayout* source_group =
       source_layer == nullptr
           ? nullptr
           : &direct->layout->groups()[source_layer->group_index];
   for (size_t role = 0; role < device.size(); ++role) {
-    const torch::Tensor device_rows =
-        owner_->kv_split_size_ == 1
-            ? device[role].tensor
-            : fold_tensor_rows_for_transfer(device[role].tensor,
-                                            device[role].role,
-                                            /*replicated_block_pages=*/1);
+    const KVCacheTensorRole::Value tensor_role = device[role].role;
+    const bool is_kv_group =
+        device[role].group_id == cache_group_id(BlockType::KV);
     if (source_group != nullptr) {
-      const torch::Tensor& source =
-          source_group->host_roles.at(device[role].role);
-      const auto& regions =
-          source_group->role_block_regions.at(device[role].role);
+      if (!is_kv_group) {
+        continue;
+      }
+      const torch::Tensor device_rows =
+          fold_rows(device[role].tensor, tensor_role);
+      const torch::Tensor& source = source_group->host_roles.at(tensor_role);
+      const auto& regions = source_group->role_block_regions.at(tensor_role);
       const size_t element_size = source.element_size();
       const size_t host_row_bytes = source[0][source_layer->slot].nbytes();
       const size_t device_row_bytes = device_rows[0].nbytes();
@@ -2291,16 +2890,47 @@ bool PrefillLayerwiseForwardContext::copy_layer(
       }
       continue;
     }
-    const torch::Tensor host_rows =
-        owner_->kv_split_size_ == 1
-            ? host[role].tensor
-            : fold_tensor_rows_for_transfer(host[role].tensor,
-                                            host[role].role,
-                                            /*replicated_block_pages=*/1);
-    for (int64_t block : blocks) {
-      sources.emplace_back((load ? host_rows : device_rows)[block]);
-      destinations.emplace_back((load ? device_rows : host_rows)[block]);
+    const std::vector<int64_t>* indices = nullptr;
+    if (is_kv_group) {
+      indices = &blocks;
+    } else if (tensor_role == KVCacheTensorRole::KPOOL_TAIL) {
+      indices = &kpool_slots;
+    } else {
+      indices = &linear_slots;
     }
+    if (indices->empty()) {
+      continue;
+    }
+    const torch::Tensor device_rows =
+        fold_rows(device[role].tensor, tensor_role);
+    const torch::Tensor host_rows = fold_rows(host[role].tensor, tensor_role);
+    const torch::Tensor& src_rows = load ? host_rows : device_rows;
+    const torch::Tensor& dst_rows = load ? device_rows : host_rows;
+    if (src_rows.is_contiguous() && dst_rows.is_contiguous()) {
+      // `indices` is sorted and deduplicated, so contiguous runs map directly
+      // to single dim-0 slices on both Host and Device, reducing Tensor view
+      // overhead and DMA descriptor fragmentation.
+      for (size_t start = 0; start < indices->size();) {
+        size_t end = start + 1;
+        while (end < indices->size() &&
+               (*indices)[end] == (*indices)[end - 1] + 1) {
+          ++end;
+        }
+        const int64_t first = (*indices)[start];
+        const int64_t count = static_cast<int64_t>(end - start);
+        sources.emplace_back(src_rows.narrow(/*dim=*/0, first, count));
+        destinations.emplace_back(dst_rows.narrow(/*dim=*/0, first, count));
+        start = end;
+      }
+    } else {
+      for (int64_t idx : *indices) {
+        sources.emplace_back(src_rows[idx]);
+        destinations.emplace_back(dst_rows[idx]);
+      }
+    }
+  }
+  if (sources.empty()) {
+    return true;
   }
   if (owner_->batch_memcpy_ == nullptr) {
     for (size_t index = 0; index < sources.size(); ++index) {
@@ -2321,17 +2951,36 @@ bool PrefillLayerwiseForwardContext::copy_layer(
   if (!success) {
     LOG(ERROR) << "Prefill KV copy failed: layer=" << layer_index
                << ", direction=" << (load ? "H2D" : "D2H")
-               << ", blocks=" << blocks.size();
+               << ", blocks=" << blocks.size()
+               << ", linear_slots=" << linear_slots.size()
+               << ", kpool_slots=" << kpool_slots.size();
   }
   return success;
 }
 
 bool PrefillLayerwiseForwardContext::load_layer(int64_t layer_index) {
-  const int64_t previous_layer = layer_index - owner_->num_buffers_;
+  const size_t idx = static_cast<size_t>(layer_index);
+  const int64_t previous_layer = prev_in_batch_[idx];
+  CHECK_GE(previous_layer, 0);
   if (!wait_layer_released(previous_layer, this)) {
     return false;
   }
-  if (!read_blocks_.empty()) {
+  const bool is_linear = owner_->layout_.layer_is_linear[idx] != 0;
+  if (is_linear) {
+    if (!read_linear_slots_.empty()) {
+      for (const auto& prev_writer : raw_prev_linear_contexts_) {
+        if (!prev_writer->wait_layer_save(layer_index, this)) {
+          return false;
+        }
+      }
+    }
+    return read_linear_slots_.empty() ||
+           (layer_restore_ready(layer_index, /*wait=*/true) &&
+            copy_layer(layer_index, /*load=*/true, {}, read_linear_slots_, {}));
+  }
+  const bool reads_host_pool =
+      !read_blocks_.empty() || !kpool_read_slots_.empty();
+  if (reads_host_pool) {
     if (owner_->host_pool_.shared()) {
       const uint64_t seq = accepted_seq();
       if (seq > 1 && !owner_->host_pool_.wait_write_ready(
@@ -2339,26 +2988,27 @@ bool PrefillLayerwiseForwardContext::load_layer(int64_t layer_index) {
         return false;
       }
     } else {
-      for (const auto& prev_writer : raw_prev_contexts_) {
+      for (const auto& prev_writer : raw_prev_full_contexts_) {
         if (!prev_writer->wait_layer_save(layer_index, this)) {
           return false;
         }
       }
     }
   }
-  return owner_->host_pool_.restore_ready(read_restore_dependency_,
-                                          layer_index,
-                                          /*wait=*/true,
-                                          &cancel_or_abort_) &&
-         copy_layer(layer_index, /*load=*/true, read_blocks_);
+  if (!read_blocks_.empty() &&
+      !layer_restore_ready(layer_index, /*wait=*/true)) {
+    return false;
+  }
+  if (!reads_host_pool) {
+    return true;
+  }
+  return copy_layer(
+      layer_index, /*load=*/true, read_blocks_, {}, kpool_read_slots_);
 }
 
 bool PrefillLayerwiseForwardContext::save_layer(int64_t layer_index) {
   if (!async_mode_) {
     const bool ok = save_layer_to_host(layer_index, /*computed=*/nullptr);
-    if (ok && layer_index == 0) {
-      mark_resident_layer_valid();
-    }
     {
       std::lock_guard<std::mutex> lock(owner_->sync_mutex_);
       save_done_[static_cast<size_t>(layer_index)] = 1;
@@ -2380,9 +3030,6 @@ bool PrefillLayerwiseForwardContext::save_layer(int64_t layer_index) {
       kSaveWorker,
       [self = std::move(self), layer_index, computed = std::move(computed)] {
         const bool ok = self->save_layer_to_host(layer_index, computed);
-        if (ok && layer_index == 0) {
-          self->mark_resident_layer_valid();
-        }
         {
           std::lock_guard<std::mutex> lock(self->owner_->sync_mutex_);
           self->save_done_[static_cast<size_t>(layer_index)] = 1;
@@ -2402,14 +3049,15 @@ bool PrefillLayerwiseForwardContext::save_layer(int64_t layer_index) {
 bool PrefillLayerwiseForwardContext::save_layer_to_host(
     int64_t layer_index,
     const StreamEventPtr& computed) {
+  const bool is_linear =
+      owner_->layout_.layer_is_linear[static_cast<size_t>(layer_index)] != 0;
   const uint64_t seq = accepted_seq();
   // An H2D future completes after DMA, and each rank waits for it before
-  // running the layer. All ranks acknowledge that read before Host writeback.
-  if (owner_->host_pool_.shared() && seq > 0) {
-    const bool need_war =
-        (layer_index > 0 || !owner_->resident_valid_.empty()) &&
-        host_read_write_overlap_;
-    if (!owner_->host_pool_.mark_read_complete(seq, layer_index, need_war)) {
+  // running the layer. All ranks acknowledge that read before shared Host
+  // writeback on non-linear layers; linear layers use rank-private mirrors.
+  if (!is_linear && owner_->host_pool_.shared() && seq > 0) {
+    if (!owner_->host_pool_.mark_read_complete(
+            seq, layer_index, host_read_write_overlap_)) {
       return false;
     }
   }
@@ -2423,10 +3071,22 @@ bool PrefillLayerwiseForwardContext::save_layer_to_host(
   CHECK(computed == nullptr);
 #endif
   if (owner_->host_pool_.is_writer(layer_index)) {
+    if (is_linear) {
+      return owner_->host_pool_.local_linear_restore_ready(
+                 write_linear_restore_dependency_,
+                 layer_index,
+                 /*wait=*/true) &&
+             copy_layer(
+                 layer_index, /*load=*/false, {}, write_linear_slots_, {});
+    }
     const bool ok = owner_->host_pool_.restore_ready(write_restore_dependency_,
                                                      layer_index,
                                                      /*wait=*/true) &&
-                    copy_layer(layer_index, /*load=*/false, write_blocks_);
+                    copy_layer(layer_index,
+                               /*load=*/false,
+                               write_blocks_,
+                               {},
+                               write_linear_slots_);
     if (!ok) {
       return false;
     }
@@ -2492,11 +3152,22 @@ void PrefillLayerwiseForwardContext::cancel_preparation() {
     owner_->host_pool_.skip_accepted_batch(seq_to_skip);
   }
 
+  if (!kpool_tail_resets_.empty()) {
+    std::lock_guard<std::mutex> tail_lock(owner_->kpool_tail_mutex_);
+    for (const auto& [slot, reset_batch_id] : kpool_tail_resets_) {
+      uint64_t& current =
+          owner_->kpool_tail_reset_batch_ids_[static_cast<size_t>(slot)];
+      current = std::max(current, reset_batch_id);
+    }
+    kpool_tail_resets_.clear();
+  }
+
   bool rolled_back_fences = false;
   if (committed_state_) {
     std::lock_guard<std::mutex> state_lock(owner_->state_mutex_);
     if (owner_->last_submitted_context_.lock().get() == this) {
-      owner_->next_slot_cursor_ = start_cursor_;
+      owner_->next_full_slot_cursor_ = start_full_cursor_;
+      owner_->next_linear_slot_cursor_ = start_linear_cursor_;
       owner_->slot_fences_ = saved_slot_fences_;
       owner_->last_submitted_context_ = saved_last_context_;
       rolled_back_fences = true;
@@ -2505,10 +3176,14 @@ void PrefillLayerwiseForwardContext::cancel_preparation() {
   }
 
   std::vector<SlotFence> fences_to_release;
-  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>> raw_to_release;
+  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>>
+      raw_full_to_release;
+  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>>
+      raw_linear_to_release;
   {
     std::lock_guard<std::mutex> lock(owner_->sync_mutex_);
-    raw_to_release.swap(raw_prev_contexts_);
+    raw_full_to_release.swap(raw_prev_full_contexts_);
+    raw_linear_to_release.swap(raw_prev_linear_contexts_);
     if (rolled_back_fences) {
       fences_to_release.swap(saved_slot_fences_);
     } else {
@@ -2526,6 +3201,8 @@ void PrefillLayerwiseForwardContext::cancel_preparation() {
     }
   }
   initial_plan_.reset();
+  cold_kpool_tail_indices_ = torch::Tensor();
+  cold_kpool_tail_values_ = torch::Tensor();
   compute_stream_ = nullptr;
   active_ = false;
   retired_.store(true, std::memory_order_release);
@@ -2538,11 +3215,12 @@ bool PrefillLayerwiseForwardContext::drain() {
     copied = wait_for_copy(enter_ready_, /*layer_index=*/-1, "enter") && copied;
   }
   for (int64_t layer = 0; layer < static_cast<int64_t>(size()); ++layer) {
-    copied = wait_for_copy(load_ready_[layer], layer, "H2D") && copied;
+    const size_t idx = static_cast<size_t>(layer);
+    copied = wait_for_copy(load_ready_[idx], layer, "H2D") && copied;
     std::shared_future<bool> save_future;
     {
       std::lock_guard<std::mutex> lock(owner_->sync_mutex_);
-      save_future = save_ready_[layer];
+      save_future = save_ready_[idx];
     }
     copied = wait_for_copy(save_future, layer, "D2H") && copied;
   }
@@ -2579,12 +3257,19 @@ bool PrefillLayerwiseForwardContext::complete_and_retire() {
       owner_->host_pool_.fail();
     }
   }
+  kpool_tail_resets_.clear();
+  cold_kpool_tail_indices_ = torch::Tensor();
+  cold_kpool_tail_values_ = torch::Tensor();
   std::vector<SlotFence> fences_to_release;
-  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>> raw_to_release;
+  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>>
+      raw_full_to_release;
+  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>>
+      raw_linear_to_release;
   {
     std::lock_guard<std::mutex> lock(owner_->sync_mutex_);
     fences_to_release.swap(saved_slot_fences_);
-    raw_to_release.swap(raw_prev_contexts_);
+    raw_full_to_release.swap(raw_prev_full_contexts_);
+    raw_linear_to_release.swap(raw_prev_linear_contexts_);
   }
   initial_plan_.reset();
   active_ = false;
@@ -2634,12 +3319,19 @@ void PrefillLayerwiseForwardContext::abort() {
   }
 
   static_cast<void>(drain());
+  kpool_tail_resets_.clear();
+  cold_kpool_tail_indices_ = torch::Tensor();
+  cold_kpool_tail_values_ = torch::Tensor();
   std::vector<SlotFence> fences_to_release;
-  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>> raw_to_release;
+  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>>
+      raw_full_to_release;
+  std::vector<std::shared_ptr<PrefillLayerwiseForwardContext>>
+      raw_linear_to_release;
   {
     std::lock_guard<std::mutex> lock(owner_->sync_mutex_);
     fences_to_release.swap(saved_slot_fences_);
-    raw_to_release.swap(raw_prev_contexts_);
+    raw_full_to_release.swap(raw_prev_full_contexts_);
+    raw_linear_to_release.swap(raw_prev_linear_contexts_);
   }
   initial_plan_.reset();
   active_ = false;

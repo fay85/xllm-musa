@@ -48,7 +48,7 @@ class KVCacheConfig final {
          "indexer_cache_dtype",
          "enable_prefix_cache",
          "enable_in_batch_prefix_cache",
-         "prefill_layerwise_num_buffers",
+         "prefill_layerwise_reuse_window",
          "prefill_layerwise_host_memory_gb",
          "decode_dsa_host_memory_gb",
          "max_linear_state_cache_slots",
@@ -72,7 +72,7 @@ class KVCacheConfig final {
   PROPERTY(bool, enable_in_batch_prefix_cache) = false;
 
   // Zero preserves the ordinary per-layer Device cache allocation.
-  PROPERTY(int32_t, prefill_layerwise_num_buffers) = 0;
+  PROPERTY(int32_t, prefill_layerwise_reuse_window) = 0;
 
   PROPERTY(double, prefill_layerwise_host_memory_gb) = 0.0;
 

@@ -157,6 +157,7 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
     CHECK_GE(group.group_id, 0) << "host KV group id must be non-negative.";
     CHECK(!group.host_roles.empty()) << "host KV host roles must not be empty.";
     CHECK(!group.layers.empty()) << "host KV group layers must not be empty.";
+    has_linear_group_ |= is_linear_group(group);
     CHECK(
         groups_by_id_.emplace(group.group_id, GroupIndex{group_offset}).second)
         << "duplicate host KV group id.";

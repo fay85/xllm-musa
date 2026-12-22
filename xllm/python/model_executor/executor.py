@@ -289,6 +289,7 @@ class ModelExecutor:
         self._physical_kv_slots: list[LayerCache] = []
         self._layer_has_index: list[bool] = []
         self._layer_has_indexer_scale: list[bool] = []
+        self._layer_has_kpool_tail: list[bool] = []
         is_spec_draft = bool(config.get("is_draft_engine", False))
         self._is_spec_draft = is_spec_draft
         model_type = str(config.get("model_type", ""))
@@ -461,7 +462,12 @@ class ModelExecutor:
             if not isinstance(self.attention_backend, NpuPagedAttentionBackend):
                 raise ValueError("Decode DSA Host KV requires NPU paged attention.")
             rows, topk, selection_tokens, page_size = dsa_offload_budget
-            self.attention_backend.configure_decode_host_kv(attention_layers, rows, topk, (selection_tokens, page_size))
+            kv_attention_layers = [
+                layer for layer in attention_layers if layer_caches[layer.layer_id].key is not None
+            ]
+            self.attention_backend.configure_decode_host_kv(
+                kv_attention_layers, rows, topk, (selection_tokens, page_size)
+            )
         if self._requires_framework_kpool_tail:
             indexed_caches = [cache for cache in layer_caches if cache.index is not None]
             if not indexed_caches or any(cache.kpool_tail is None for cache in indexed_caches):
@@ -479,20 +485,24 @@ class ModelExecutor:
         self._layer_caches = layer_caches
         self._layer_has_index = [cache.index is not None for cache in layer_caches]
         self._layer_has_indexer_scale = [cache.indexer_scale is not None for cache in layer_caches]
-        slot_index_by_key_ptr: dict[int, int] = {}
+        self._layer_has_kpool_tail = [cache.kpool_tail is not None for cache in layer_caches]
+        slot_index_by_ptr: dict[int, int] = {}
         physical_slots: list[LayerCache] = []
         for cache in layer_caches:
-            if cache.key is None:
+            primary = cache.key if cache.key is not None else cache.conv
+            if primary is None:
                 continue
-            key_ptr = cache.key.data_ptr()
-            slot_idx = slot_index_by_key_ptr.get(key_ptr)
+            primary_ptr = primary.data_ptr()
+            slot_idx = slot_index_by_ptr.get(primary_ptr)
             if slot_idx is None:
-                slot_index_by_key_ptr[key_ptr] = len(physical_slots)
+                slot_index_by_ptr[primary_ptr] = len(physical_slots)
                 physical_slots.append(cache)
             else:
                 existing = physical_slots[slot_idx]
-                if (existing.index is None and cache.index is not None) or (
-                    existing.indexer_scale is None and cache.indexer_scale is not None
+                if (
+                    (existing.index is None and cache.index is not None)
+                    or (existing.indexer_scale is None and cache.indexer_scale is not None)
+                    or (existing.kpool_tail is None and cache.kpool_tail is not None)
                 ):
                     physical_slots[slot_idx] = LayerCache(
                         key=existing.key,
@@ -508,7 +518,7 @@ class ModelExecutor:
                         indexer_scale=(
                             existing.indexer_scale if existing.indexer_scale is not None else cache.indexer_scale
                         ),
-                        kpool_tail=existing.kpool_tail,
+                        kpool_tail=existing.kpool_tail if existing.kpool_tail is not None else cache.kpool_tail,
                     )
         self._physical_kv_slots = physical_slots
 
@@ -532,13 +542,20 @@ class ModelExecutor:
             slot = self._physical_kv_slots[slot_id]
             want_index = self._layer_has_index[layer_idx]
             want_scale = self._layer_has_indexer_scale[layer_idx]
-            if (slot.index is not None) == want_index and (slot.indexer_scale is not None) == want_scale:
+            want_kpool_tail = self._layer_has_kpool_tail[layer_idx]
+            if (
+                (slot.index is not None) == want_index
+                and (slot.indexer_scale is not None) == want_scale
+                and (slot.kpool_tail is not None) == want_kpool_tail
+            ):
                 rebound.append(slot)
             else:
                 if want_index and slot.index is None:
                     raise RuntimeError(f"Physical KV slot {slot_id} has no index cache for layer {layer_idx}")
                 if want_scale and slot.indexer_scale is None:
                     raise RuntimeError(f"Physical KV slot {slot_id} has no indexer scale cache for layer {layer_idx}")
+                if want_kpool_tail and slot.kpool_tail is None:
+                    raise RuntimeError(f"Physical KV slot {slot_id} has no kPool tail cache for layer {layer_idx}")
                 rebound.append(
                     LayerCache(
                         key=slot.key,
@@ -552,7 +569,7 @@ class ModelExecutor:
                         compress_index_kv_state=slot.compress_index_kv_state,
                         compress_index_score_state=slot.compress_index_score_state,
                         indexer_scale=slot.indexer_scale if want_scale else None,
-                        kpool_tail=slot.kpool_tail,
+                        kpool_tail=slot.kpool_tail if want_kpool_tail else None,
                     )
                 )
         self._layer_caches[:] = rebound

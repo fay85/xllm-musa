@@ -33,9 +33,12 @@ limitations under the License.
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache/kv_cache_shape.h"
+#include "framework/kv_cache/kv_cache_utils.h"
+#include "framework/kv_cache_transfer/host_transfer/transfer.h"
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "platform/device.h"
+#include "platform/layer_synchronizer.h"
 #include "platform/platform.h"
 #include "util/scope_guard.h"
 
@@ -1714,6 +1717,105 @@ TEST(HierarchyKVCacheTransferTest, SkipsDraftSwaDomainUnderV41BoundedReplay) {
     (void)role;
     EXPECT_TRUE(torch::equal(tensor, torch::full_like(tensor, -13)));
   }
+}
+
+TEST(HierarchyKVCacheTransferTest,
+     HostToHostTransferCopiesLinearForAllRanksAndSkipsKvOnNonOwner) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP()
+        << "An accelerator device is required for hierarchy KV transfer.";
+  }
+
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+
+  constexpr auto kKey = KVCacheTensorRole::KEY;
+  constexpr auto kConv = KVCacheTensorRole::CONV;
+  constexpr auto kSsm = KVCacheTensorRole::SSM;
+
+  torch::Tensor conv_dev = torch::zeros({3, 4, 2}, torch::kFloat32);
+  torch::Tensor ssm_dev = torch::zeros({6, 1, 2, 2}, torch::kFloat32);
+  KVCache linear_cache(LinearAttentionKVCacheTensors{conv_dev, ssm_dev});
+  torch::Tensor key_dev = torch::full({3, 2, 1, 4}, -77.0f, torch::kFloat32);
+
+  torch::Tensor host_conv = torch::full({2, 1, 3, 2}, 15.0f, torch::kFloat32);
+  torch::Tensor host_ssm = torch::full({2, 1, 1, 2, 2}, 25.0f, torch::kFloat32);
+  torch::Tensor host_key = torch::full({2, 1, 2, 1, 4}, 35.0f, torch::kFloat32);
+
+  HostKVGroupLayout linear_group{0};
+  linear_group.host_roles = {{kConv, host_conv}, {kSsm, host_ssm}};
+  HostKVLayerLayout linear_layer{
+      /*absolute_layer_id=*/0,
+      /*group_layer_slot=*/0,
+      linear_cache.get_block_type_tensors(BlockType::LINEAR,
+                                          /*checkpoint_row=*/0),
+      &linear_cache,
+      BlockType::LINEAR};
+  linear_group.layers.emplace_back(linear_layer);
+  linear_group.role_block_regions[kConv] = {
+      {0,
+       0,
+       static_cast<size_t>(3 * 2 * sizeof(float)),
+       true,
+       1,
+       static_cast<size_t>(3 * 2 * sizeof(float))}};
+  linear_group.role_block_regions[kSsm] = {
+      {0,
+       0,
+       static_cast<size_t>(4 * sizeof(float)),
+       true,
+       1,
+       static_cast<size_t>(4 * sizeof(float))}};
+
+  HostKVGroupLayout kv_group{1};
+  kv_group.host_roles = {{kKey, host_key}};
+  kv_group.layers.emplace_back(HostKVLayerLayout{/*absolute_layer_id=*/1,
+                                                 /*group_layer_slot=*/0,
+                                                 {{kKey, key_dev}},
+                                                 /*device_cache=*/nullptr,
+                                                 BlockType::KV});
+  kv_group.role_block_regions[kKey] = {
+      {0,
+       0,
+       static_cast<size_t>(2 * 4 * sizeof(float)),
+       true,
+       1,
+       static_cast<size_t>(2 * 4 * sizeof(float))}};
+
+  HostKVLayout layout(/*num_layers=*/2,
+                      {std::move(linear_group), std::move(kv_group)},
+                      torch::Device(torch::kCPU));
+  std::unique_ptr<HostKVTransfer> transfer =
+      create_host_to_host_kv_transfer(layout, device, /*restore_owner=*/false);
+
+  std::vector<int64_t> ready_layers;
+  HostKVLoadHandle handle = transfer->prepare_load(/*draft=*/false);
+  handle.target_layer_ready = [&ready_layers](int64_t layer) {
+    ready_layers.emplace_back(layer);
+  };
+  HostKVRequest request;
+  request.target_mappings = {
+      HostKVMapping{/*group_id=*/0,
+                    /*host_block_id=*/1,
+                    /*device_block_id=*/2,
+                    /*checkpoint_row=*/1},
+      HostKVMapping{/*group_id=*/1,
+                    /*host_block_id=*/1,
+                    /*device_block_id=*/2,
+                    /*checkpoint_row=*/0},
+  };
+  ASSERT_TRUE(transfer->load(request, handle));
+  ASSERT_TRUE(handle.synchronizer->synchronize_layer(0));
+
+  EXPECT_EQ(ready_layers, (std::vector<int64_t>{0, 1}));
+  EXPECT_TRUE(conv_dev[2].narrow(0, 1, 3).eq(15.0f).all().item<bool>());
+  EXPECT_TRUE(conv_dev[2].narrow(0, 0, 1).eq(0.0f).all().item<bool>());
+  // ssm_checkpoint_stride = 2 -> device slot 2 checkpoint 1 maps to row 2*2 + 1
+  // = 5.
+  EXPECT_TRUE(ssm_dev[5].eq(25.0f).all().item<bool>());
+  EXPECT_TRUE(ssm_dev[4].eq(0.0f).all().item<bool>());
+  EXPECT_TRUE(key_dev[2].eq(-77.0f).all().item<bool>());
 }
 
 }  // namespace

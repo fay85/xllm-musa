@@ -2156,6 +2156,7 @@ class Glm5NextMlaAttention(Attention):
         self.scaling = self.qk_head_dim**-0.5
         self.eps = cfg.rms_norm_eps
         shared = cfg.indexer_shared(layer_id)
+        self.is_shared = shared
         self.indexer = None if shared else Glm5NextIndexer(cfg, layer_id, dtype, device)
 
         dev, dt = device, dtype

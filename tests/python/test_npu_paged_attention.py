@@ -1180,7 +1180,7 @@ def test_kv_offload_request_reorder_departure_and_reused_instance_clear_only_aff
     state = DsaKvOffloadState(torch.device("cpu"), 4)
     state.enabled = True
     state.rope_dim = 64 if rope else 0
-    state.plan_owners = (0, 0, 2)
+    state.plan_owners = {0: 0, 1: 0, 2: 2}
     state.reset()
     owners = [state.ensure_layer(layer, 3) for layer in (0, 2)]
     shared = state.ensure_layer(1, 3) if rope else None
@@ -1827,3 +1827,75 @@ def test_spec_verify_bsnd_respects_guards(monkeypatch: pytest.MonkeyPatch, reaso
     backend.prepare(meta, graph_mode=True)
     assert backend._spec_verify_fia_width == 1 and backend._actual_seq_q == list(range(1, 9))
     assert ws_calls[-1]["input_layout"] == "TND" and ws_calls[-1]["sparse_mode"] == 0
+
+
+def test_nope_sparse_layers_and_acl_graph_stage(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _install_offload_cpu_oracle(monkeypatch)
+    backend = NpuPagedAttentionBackend(
+        2,
+        1,
+        512,
+        512**-0.5,
+        0,
+        True,
+        torch.device("cpu"),
+        torch.bfloat16,
+        offload_topk_width=2051,
+        max_offload_query_rows=3,
+    )
+    sparse_ids = (3, 7, 11)
+    backend.configure_kv_offload_layers(
+        [
+            SimpleNamespace(layer_id=lid, qk_rope_head_dim=0, is_shared=(lid == 11))
+            for lid in sparse_ids
+        ]
+    )
+    caches: list[LayerCache] = []
+    for lid in range(12):
+        if lid in sparse_ids:
+            key = (torch.arange(3 * 128, dtype=torch.float32) + 10 * lid).view(3, 128, 1, 1)
+            key = key.expand(-1, -1, -1, 512).contiguous().to(torch.bfloat16)
+            caches.append(
+                LayerCache(
+                    key=key,
+                    value=None,
+                    index=torch.empty(3, 128, 1, 128) if lid != 11 else None,
+                )
+            )
+        else:
+            caches.append(LayerCache(key=None, value=None, index=None))
+    backend.bind_kv_caches(caches)
+    assert backend.uses_host_main_kv
+    assert backend._offload_state.rope_dim == 0
+
+    metadata = _offload_metadata((2, 1), (3, 4, 1), (258, 259, -1))
+    metadata.block_table = torch.tensor([[2], [2], [0]], dtype=torch.int32)
+    metadata.dsa_offload_graph_layout = (0, 2)
+    state = backend._offload_state
+    backend.prepare_kv_offload_requests((1,), (2,))
+    context = ForwardContext(
+        backend, torch.device("cpu"), metadata, caches, execution_state=AclGraphExecutionState({})
+    )
+    with forward_context(context):
+        backend.prepare(metadata, graph_mode=True)
+        assert state.graph_append.tolist() == [-1, -1, -1]
+        backend.prepare_kv_offload_requests((1,), (2,))
+        metadata.dsa_offload_graph_layout = (backend.host_kv_graph_live_rows(2, 2), 2)
+        backend.prepare(metadata, graph_mode=True)
+        assert state.graph_append.tolist() == [258, 259, -1]
+        query = torch.full((3, 2, 512), 0.25, dtype=torch.bfloat16)
+        current = torch.full((3, 1, 512), 1.5, dtype=torch.bfloat16)
+        topk = torch.full((3, 1, 2051), -1, dtype=torch.int32)
+        topk[:, 0, 0] = 0
+        topk[:, 0, 2048:2051] = torch.tensor([2, 3, -1], dtype=torch.int32)
+        for lid in sparse_ids:
+            out = backend.execute_mla(
+                query,
+                None,
+                current,
+                None,
+                SimpleNamespace(layer_id=lid, qk_rope_head_dim=0, is_shared=(lid == 11)),
+                topk=topk,
+            )
+            assert out.shape == (3, 2, 512)
+        assert [name for name, _, _ in calls] == ["nope"] * len(sparse_ids)

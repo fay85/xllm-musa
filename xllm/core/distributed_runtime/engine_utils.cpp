@@ -381,7 +381,7 @@ HostCacheTopology build_host_cache_topology(
     int32_t kv_split_size,
     uint32_t probe_worker_rank,
     const CacheBlockCounts* hbm,
-    int32_t prefill_layerwise_num_buffers) {
+    int32_t prefill_layerwise_reuse_window) {
   CHECK_GT(dp_size, 0U);
   CHECK(!machine_by_rank.empty());
   CHECK_LE(machine_by_rank.size(), std::numeric_limits<uint32_t>::max());
@@ -442,7 +442,7 @@ HostCacheTopology build_host_cache_topology(
       dp_topo.host_owner_dp = static_cast<int32_t>(dp);
 
       if (hbm != nullptr) {
-        CHECK_EQ(prefill_layerwise_num_buffers, 0)
+        CHECK_EQ(prefill_layerwise_reuse_window, 0)
             << "Cross-node DP Host cache does not support prefill layerwise "
                "offload.";
         CHECK(hbm->contains(BlockType::KV))
@@ -534,7 +534,7 @@ HostCacheTopology build_host_cache_topology(
       kv_split_size,
       probe_worker_rank,
       hbm,
-      KVCacheConfig::get_instance().prefill_layerwise_num_buffers());
+      KVCacheConfig::get_instance().prefill_layerwise_reuse_window());
 }
 
 HostCacheTopology build_profiled_host_cache_topology(

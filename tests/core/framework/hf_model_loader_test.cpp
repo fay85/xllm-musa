@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/kv_cache/kv_cache_utils.h"
 #include "core/framework/model/aux_hidden_capture.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/model/mtp_utils.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"

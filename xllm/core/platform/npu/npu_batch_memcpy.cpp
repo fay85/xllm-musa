@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 namespace xllm {
@@ -30,30 +31,43 @@ bool copy_batch(const std::vector<torch::Tensor>& sources,
                 const std::vector<torch::Tensor>& destinations,
                 aclrtMemcpyBatchAttr attr) {
   const size_t count = sources.size();
-  size_t attr_index = 0;
   std::vector<void*> srcs;
   std::vector<void*> dsts;
   std::vector<size_t> sizes;
-  srcs.reserve(std::min(count, kMaxBatchCopyCount));
-  dsts.reserve(std::min(count, kMaxBatchCopyCount));
-  sizes.reserve(std::min(count, kMaxBatchCopyCount));
+  srcs.reserve(count);
+  dsts.reserve(count);
+  sizes.reserve(count);
 
-  for (size_t offset = 0; offset < count; offset += kMaxBatchCopyCount) {
-    const size_t chunk = std::min(kMaxBatchCopyCount, count - offset);
-    srcs.clear();
-    dsts.clear();
-    sizes.clear();
-    for (size_t index = offset; index < offset + chunk; ++index) {
-      srcs.emplace_back(sources[index].data_ptr());
-      dsts.emplace_back(destinations[index].data_ptr());
-      sizes.emplace_back(static_cast<size_t>(sources[index].nbytes()));
+  // Coalesce adjacent contiguous ranges so aclrtMemcpyBatch submits fewer,
+  // larger DMA transactions.
+  for (size_t index = 0; index < count; ++index) {
+    const size_t bytes = static_cast<size_t>(sources[index].nbytes());
+    if (bytes == 0) {
+      continue;
     }
+    void* const src_ptr = sources[index].data_ptr();
+    void* const dst_ptr = destinations[index].data_ptr();
+    if (!srcs.empty() &&
+        reinterpret_cast<uintptr_t>(srcs.back()) + sizes.back() ==
+            reinterpret_cast<uintptr_t>(src_ptr) &&
+        reinterpret_cast<uintptr_t>(dsts.back()) + sizes.back() ==
+            reinterpret_cast<uintptr_t>(dst_ptr)) {
+      sizes.back() += bytes;
+    } else {
+      srcs.emplace_back(src_ptr);
+      dsts.emplace_back(dst_ptr);
+      sizes.emplace_back(bytes);
+    }
+  }
 
+  size_t attr_index = 0;
+  for (size_t offset = 0; offset < srcs.size(); offset += kMaxBatchCopyCount) {
+    const size_t chunk = std::min(kMaxBatchCopyCount, srcs.size() - offset);
     size_t fail_index = SIZE_MAX;
-    const aclError status = aclrtMemcpyBatch(dsts.data(),
-                                             sizes.data(),
-                                             srcs.data(),
-                                             sizes.data(),
+    const aclError status = aclrtMemcpyBatch(dsts.data() + offset,
+                                             sizes.data() + offset,
+                                             srcs.data() + offset,
+                                             sizes.data() + offset,
                                              chunk,
                                              &attr,
                                              &attr_index,

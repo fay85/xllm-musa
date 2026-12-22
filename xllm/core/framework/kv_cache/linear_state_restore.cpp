@@ -124,6 +124,51 @@ void copy_linear_state_slot(std::vector<KVCache>& kv_caches,
   }
 }
 
+void validate_linear_state_restore_args(
+    const std::vector<int32_t>& write_ids,
+    const std::vector<int32_t>& read_ids,
+    const std::vector<int64_t>& validity_mask,
+    const std::vector<int32_t>& accepted_rows,
+    int32_t num_slots) {
+  const auto& source_ids = read_ids.empty() ? write_ids : read_ids;
+  CHECK_EQ(source_ids.size(), write_ids.size())
+      << "linear-state read/write rows must match";
+  if (!accepted_rows.empty()) {
+    CHECK_EQ(accepted_rows.size(), write_ids.size())
+        << "accepted linear-state rows must match the slot rows";
+  }
+  CHECK_GE(validity_mask.size(), write_ids.size())
+      << "linear-state validity mask must cover every logical row";
+  CHECK_EQ(validity_mask.size() % write_ids.size(), 0u)
+      << "linear-state validity mask must evenly expand logical rows";
+  CHECK_GT(num_slots, kPaddingLinearStateId)
+      << "linear-state restore requires an allocated recurrent cache";
+  for (size_t row = 0; row < write_ids.size(); ++row) {
+    CHECK_GE(write_ids[row], kPaddingLinearStateId);
+    CHECK_LT(write_ids[row], num_slots);
+    CHECK_GE(source_ids[row], kPaddingLinearStateId);
+    CHECK_LT(source_ids[row], num_slots);
+    CHECK((write_ids[row] == kPaddingLinearStateId) ==
+          (source_ids[row] == kPaddingLinearStateId))
+        << "padding must not be used as a real linear-state source or target";
+  }
+  for (int64_t validity : validity_mask) {
+    CHECK(validity == 0 || validity == 1)
+        << "linear-state validity entries must be 0 or 1";
+  }
+}
+
+void update_linear_state_validity_row(int32_t write_id,
+                                      int32_t source_id,
+                                      std::vector<int64_t>::iterator mask_begin,
+                                      size_t repeat) {
+  if (write_id == kPaddingLinearStateId) {
+    std::fill_n(mask_begin, repeat, 0);
+  } else if (source_id != write_id) {
+    std::fill_n(mask_begin, repeat, 1);
+  }
+}
+
 }  // namespace
 
 std::vector<int64_t> build_linear_state_mask(
@@ -164,6 +209,25 @@ void restore_linear_state_slot(std::vector<KVCache>& kv_caches,
   copy_linear_state_slot(kv_caches, write_id, read_id);
 }
 
+void update_linear_state_validity_mask(const std::vector<int32_t>& write_ids,
+                                       const std::vector<int32_t>& read_ids,
+                                       std::vector<int64_t>& validity_mask,
+                                       int32_t num_slots) {
+  if (write_ids.empty() || validity_mask.empty()) {
+    return;
+  }
+  validate_linear_state_restore_args(
+      write_ids, read_ids, validity_mask, /*accepted_rows=*/{}, num_slots);
+  const auto& source_ids = read_ids.empty() ? write_ids : read_ids;
+  const size_t repeat = validity_mask.size() / write_ids.size();
+  for (size_t row = 0; row < write_ids.size(); ++row) {
+    update_linear_state_validity_row(write_ids[row],
+                                     source_ids[row],
+                                     validity_mask.begin() + row * repeat,
+                                     repeat);
+  }
+}
+
 void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
                                 const std::vector<int32_t>& write_ids,
                                 const std::vector<int32_t>& read_ids,
@@ -176,59 +240,28 @@ void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
   }
 
   const auto& source_ids = read_ids.empty() ? write_ids : read_ids;
-  CHECK_EQ(source_ids.size(), write_ids.size())
-      << "linear-state read/write rows must match";
-  if (!accepted_rows.empty()) {
-    CHECK_EQ(accepted_rows.size(), write_ids.size())
-        << "accepted linear-state rows must match the slot rows";
-  }
-  CHECK_GE(validity_mask.size(), write_ids.size())
-      << "linear-state validity mask must cover every logical row";
-  CHECK_EQ(validity_mask.size() % write_ids.size(), 0u)
-      << "linear-state validity mask must evenly expand logical rows";
   const int32_t num_slots = discover_num_slots(kv_caches);
-  CHECK_GT(num_slots, kPaddingLinearStateId)
-      << "linear-state restore requires an allocated recurrent cache";
-  for (size_t row = 0; row < write_ids.size(); ++row) {
-    CHECK_GE(write_ids[row], kPaddingLinearStateId);
-    CHECK_LT(write_ids[row], num_slots);
-    CHECK_GE(source_ids[row], kPaddingLinearStateId);
-    CHECK_LT(source_ids[row], num_slots);
-    CHECK((write_ids[row] == kPaddingLinearStateId) ==
-          (source_ids[row] == kPaddingLinearStateId))
-        << "padding must not be used as a real linear-state source or target";
-  }
-  for (int64_t validity : validity_mask) {
-    CHECK(validity == 0 || validity == 1)
-        << "linear-state validity entries must be 0 or 1";
-  }
+  validate_linear_state_restore_args(
+      write_ids, read_ids, validity_mask, accepted_rows, num_slots);
 
   const size_t repeat = validity_mask.size() / write_ids.size();
   for (size_t row = 0; row < write_ids.size(); ++row) {
     const auto mask_begin = validity_mask.begin() + row * repeat;
-    const auto mask_end = mask_begin + repeat;
-    if (write_ids[row] == kPaddingLinearStateId) {
-      std::fill(mask_begin, mask_end, 0);
-      continue;
-    }
-    if (source_ids[row] == write_ids[row]) {
+    if (source_ids[row] == write_ids[row] &&
+        write_ids[row] != kPaddingLinearStateId) {
       if (*mask_begin == 0) {
         for (const KVCache& kv_cache : kv_caches) {
           kv_cache.reset_request_state_slot(write_ids[row]);
           const torch::Tensor kpool_tail = kv_cache.get_kpool_tail();
           if (kpool_tail.defined()) {
-            torch::Tensor tail_slot = kpool_tail.select(0, write_ids[row]);
-            tail_slot.zero_();
-#if defined(USE_NPU)
-            tail_slot.select(0, 1).fill_(
-                -std::numeric_limits<float>::infinity());
-#endif
+            reset_kpool_tail_cold(kpool_tail.select(0, write_ids[row]),
+                                  /*gate_axis=*/0);
           }
         }
       }
       continue;
     }
-    if (!reads_distinct_state) {
+    if (source_ids[row] != write_ids[row] && !reads_distinct_state) {
       const int32_t accepted_row =
           accepted_rows.empty() ? 0 : accepted_rows[row];
       for (const KVCache& kv_cache : kv_caches) {
@@ -239,7 +272,8 @@ void restore_linear_state_slots(std::vector<KVCache>& kv_caches,
                               conv_history_len);
       }
     }
-    std::fill(mask_begin, mask_end, 1);
+    update_linear_state_validity_row(
+        write_ids[row], source_ids[row], mask_begin, repeat);
   }
 }
 

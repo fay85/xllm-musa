@@ -838,6 +838,33 @@ inline bool is_paged_kv_layer_type(std::string_view layer_type) {
          layer_type == "sliding_attention";
 }
 
+inline bool is_linear_attention_layer(
+    int64_t layer_idx,
+    int64_t full_attention_interval,
+    const std::vector<std::string>& layer_types = {}) {
+  if (!layer_types.empty()) {
+    if (layer_idx < 0 ||
+        layer_idx >= static_cast<int64_t>(layer_types.size())) {
+      return false;
+    }
+    const std::string& layer_type = layer_types[static_cast<size_t>(layer_idx)];
+    // Full, sparse and sliding attention use paged KV, not Conv/SSM state.
+    if (is_paged_kv_layer_type(layer_type)) {
+      return false;
+    }
+    // Only an explicit linear marker flips the layer to the conv/ssm cache.
+    // Unknown tags defer to the interval heuristic below instead of guessing
+    // linear — a wrong guess flips the whole KV layout and corrupts serving.
+    if (layer_type == "linear_attention") {
+      return true;
+    }
+  }
+  if (full_attention_interval <= 1) {
+    return false;
+  }
+  return (layer_idx + 1) % full_attention_interval != 0;
+}
+
 // This historical name classifies the cache; attention defines visibility.
 inline bool is_full_attention_layer(const ModelArgs& args, int64_t layer_id) {
   const auto& hybrid_layer_types = args.layer_types();
@@ -892,6 +919,22 @@ inline bool is_glm5_next_target_model_type(std::string_view model_type) {
 
 inline bool is_glm5_next_target_model(const ModelArgs& args) {
   return is_glm5_next_target_model_type(args.model_type());
+}
+
+inline bool is_glm_moe_dsa_rope_latent(const ModelArgs& args) {
+  return args.model_type() == "glm_moe_dsa" && args.kv_lora_rank() == 512 &&
+         args.qk_rope_head_dim() == 64 && args.index_kpool() == 1 &&
+         !args.index_kpool_compress();
+}
+
+inline bool is_glm5_next_nope_latent(const ModelArgs& args) {
+  return is_glm5_next_target_model(args) && args.kv_lora_rank() == 512 &&
+         args.qk_rope_head_dim() == 0 && args.index_kpool() >= 1;
+}
+
+inline int64_t effective_index_topk(const ModelArgs& args) {
+  return args.index_topk() +
+         (args.index_kpool_always_select_tail() ? args.index_kpool() - 1 : 0);
 }
 
 // Keep the NPU compressed KPool rollout on a closed model/configuration set.

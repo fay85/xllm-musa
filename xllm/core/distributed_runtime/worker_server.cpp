@@ -275,7 +275,7 @@ void WorkerServer::create_server(const runtime::Options& options,
          SpeculativeConfig::is_block_diffusion_algorithm(
              options.speculative_algorithm())) ||
         (Platform::is_npu() &&
-         KVCacheConfig::get_instance().prefill_layerwise_num_buffers() > 0);
+         KVCacheConfig::get_instance().prefill_layerwise_reuse_window() > 0);
     auto common_comm = std::make_unique<CollectiveCommunicator>(
         worker_global_rank,
         world_size,

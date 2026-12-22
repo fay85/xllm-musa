@@ -608,7 +608,7 @@ TEST(EngineUtilsTest, BuildsCrossNodeHostCacheTopologyAndClampsCapacity) {
       /*kv_split_size=*/8,
       /*probe_worker_rank=*/0,
       &hbm,
-      /*prefill_layerwise_num_buffers=*/0);
+      /*prefill_layerwise_reuse_window=*/0);
   ASSERT_EQ(topo.dp_topologies.size(), 1U);
   EXPECT_EQ(topo.probe_worker_rank, 0U);
   const HostCacheDpTopology& dp0 = topo.dp_topologies[0];
@@ -708,7 +708,7 @@ TEST(EngineUtilsTest, RejectsInvalidCrossNodeHostCacheTopologies) {
                                          4,
                                          0,
                                          &pure_kv,
-                                         /*prefill_layerwise_num_buffers=*/2),
+                                         /*prefill_layerwise_reuse_window=*/2),
                "does not support prefill layerwise offload");
 }
 

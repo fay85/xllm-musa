@@ -80,10 +80,12 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `enable_prefix_cache` | `bool` | `true` | Whether to enable prefix cache in the block manager. See [Prefix Cache](/en/features/prefix_cache/). |
 | `enable_in_batch_prefix_cache` | `bool` | `false` | Whether to cache admitted prefill full blocks into the prefix cache so that later requests in the same batch can share them. |
 | `max_linear_state_cache_slots` | `int64` | `0` | Maximum number of active linear-attention state cache slots. `0` derives an automatic capacity from the available KV Cache budget. |
-| `prefill_layerwise_num_buffers` | `int32` | `0` | Number of shared device KV buffers for layers after the dedicated layer-0 buffer. A positive value enables layerwise offload for supported NPU TORCH `glm_moe_dsa` Prefill deployments with PD `PUSH`. Each DP replica maintains its own layerwise Host pools. |
+| `prefill_layerwise_reuse_window` | `int32` | `0` | Minimum distance in model layers between successive uses of a device KV buffer within a forward pass. Each attention kind gets as many buffers as its peak count in a window of this size. `0` disables layerwise offload. Positive values enable it for supported NPU TORCH `glm_moe_dsa` and GLM-5.3-Flash Prefill deployments with PD `PUSH`. Each DP replica maintains its own layerwise Host pools. |
 | `prefill_layerwise_host_memory_gb` | `double` | `0.0` | Cap in GiB on the layerwise Host KV data pool visible to each Prefill worker. `0` derives the block count from the device KV budget and applies no Host cap. A positive value reduces the block count when needed to fit the Host cap. |
 | `xxh3_128bits_seed` | `uint32` | `1024` | Default XXH3 128-bit hash seed. |
 | `phy_page_granularity_size` | `int64` | `2097152` | Granularity size of one physical page in bytes, default 2 MiB, for continuous KV Cache. |
+
+Replace `prefill_layerwise_num_buffers` with `prefill_layerwise_reuse_window` in CLI and JSON configurations. On a model with only paged attention, a window of `B + 1` preserves the device bank count of the previous setting `B > 0`, up to the model layer count. Hybrid models derive separate counts from their layer order.
 
 For deployments that relied on the previous 8 GiB default, set `--prefill_layerwise_host_memory_gb=8` to retain that cap. The `Prefill layerwise Host allocation` startup log reports the final block count, Host KV data bytes, and control bytes before allocation.
 

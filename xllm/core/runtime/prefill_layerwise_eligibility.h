@@ -20,9 +20,17 @@ limitations under the License.
 #include <string>
 #include <string_view>
 
+#include "core/framework/model/model_args.h"
+
 namespace xllm {
 namespace runtime {
 class Options;
+}
+
+inline bool is_prefill_layerwise_supported_model_type(
+    std::string_view model_type) {
+  return model_type == "glm_moe_dsa" ||
+         is_glm5_next_target_model_type(model_type);
 }
 
 // The prefill offload owner is only valid on an instance that never executes
@@ -62,8 +70,9 @@ class PrefillLayerwiseEligibility final {
   bool supported() const { return !error().has_value(); }
 
   std::optional<std::string> error() const {
-    if (model_type != "glm_moe_dsa") {
-      return "Prefill layerwise offload currently supports glm_moe_dsa only.";
+    if (!is_prefill_layerwise_supported_model_type(model_type)) {
+      return "Prefill layerwise offload currently supports glm_moe_dsa and "
+             "glm5_next/glm5_3_flash only.";
     }
     if (!npu) {
       return "Prefill layerwise offload requires NPU.";
@@ -106,7 +115,8 @@ class PrefillLayerwiseEligibility final {
     }
     if (has_speculative_decode && !supported_speculative_target) {
       return "Prefill layerwise offload only supports speculative decoding for "
-             "Python glm_moe_dsa targets with DFlash, DFlash2, or MTP.";
+             "Python glm_moe_dsa or glm5_next/glm5_3_flash targets with "
+             "DFlash, DFlash2, or MTP.";
     }
     if (enable_prefill_piecewise_graph) {
       return "Prefill layerwise offload does not support piecewise prefill "

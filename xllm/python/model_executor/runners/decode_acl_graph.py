@@ -1684,10 +1684,10 @@ class DecodeAclGraphRunner(BaseRunner):
         verify_width = preparation.verify_width
         padded_batch_size = preparation.padded_batch_size
         batch_size = input_ids.shape[0]
-        rope_host_kv = bool(getattr(self.attention_backend, "uses_rope_host_main_kv", False))
+        host_kv = bool(getattr(self.attention_backend, "uses_host_main_kv", False))
         host_kv_live_rows = (
             cast("DsaKvOffloadMixin", self.attention_backend).host_kv_graph_live_rows(batch_size, verify_width)
-            if rope_host_kv
+            if host_kv
             else None
         )
         # The persistent aux-hidden buffer an ACL-graph replay writes into is
@@ -1780,7 +1780,7 @@ class DecodeAclGraphRunner(BaseRunner):
 
         capture_metadata = None
         if first_capture and (
-            rope_host_kv
+            host_kv
             or self.execution_metadata_builders
             or any(
                 getattr(cache, "conv", None) is not None and getattr(cache, "ssm", None) is not None
@@ -1809,7 +1809,7 @@ class DecodeAclGraphRunner(BaseRunner):
                 kpool_query_lens=kpool_query_lens,
                 expanded=expanded_view,
                 decode_metadata=decode_metadata,
-                host_kv_live_rows=0 if graph_metadata is capture_metadata and rope_host_kv else host_kv_live_rows,
+                host_kv_live_rows=0 if graph_metadata is capture_metadata and host_kv else host_kv_live_rows,
             )
 
         if first_capture or not self.supports_draft_to_target_overlap:

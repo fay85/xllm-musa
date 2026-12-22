@@ -149,6 +149,7 @@ bool copy_host_backed_device_blocks(
     const HostKVLayout& layout,
     const std::vector<HostKVMapping>& mappings,
     bool is_load,
-    const std::function<void(int64_t)>& layer_ready = {});
+    const std::function<void(int64_t)>& layer_ready = {},
+    const std::function<bool(BlockType)>& should_copy = {});
 
 }  // namespace xllm
