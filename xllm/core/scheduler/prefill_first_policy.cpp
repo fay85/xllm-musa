@@ -36,6 +36,8 @@ struct PrefillDeferConfig {
   int64_t min_decode_steps = 0;
   int64_t max_decode_steps = 0;
   size_t min_decode_reqs = 1;
+  bool skip_chunk_queue = false;
+  int64_t max_prompt_tokens = 0;
 
   bool enabled() const { return max_wait_ms > 0 || min_decode_steps > 0; }
 };
@@ -64,13 +66,19 @@ const PrefillDeferConfig& get_prefill_defer_config() {
         read_nonneg_env_i64("XLLM_PREFILL_DEFER_MAX_DECODE_STEPS", 0);
     cfg.min_decode_reqs = static_cast<size_t>(std::max<int64_t>(
         1, read_nonneg_env_i64("XLLM_PREFILL_DEFER_MIN_DECODE_REQS", 1)));
+    cfg.skip_chunk_queue =
+        read_nonneg_env_i64("XLLM_PREFILL_DEFER_SKIP_CHUNK_QUEUE", 0) != 0;
+    cfg.max_prompt_tokens =
+        read_nonneg_env_i64("XLLM_PREFILL_DEFER_MAX_PROMPT_TOKENS", 0);
     if (cfg.enabled()) {
       LOG(INFO) << "PrefillFirstPolicy decode-protected prefill coalescing "
                    "enabled: max_wait_ms="
                 << cfg.max_wait_ms << ", min_batch=" << cfg.min_batch
                 << ", min_decode_steps=" << cfg.min_decode_steps
                 << ", max_decode_steps=" << cfg.max_decode_steps
-                << ", min_decode_reqs=" << cfg.min_decode_reqs;
+                << ", min_decode_reqs=" << cfg.min_decode_reqs
+                << ", skip_chunk_queue=" << cfg.skip_chunk_queue
+                << ", max_prompt_tokens=" << cfg.max_prompt_tokens;
     }
     return cfg;
   }();
@@ -202,9 +210,20 @@ void PrefillFirstPolicy::schedule(
   const bool has_waiting_prefill = waiting_prefills > 0;
   const bool has_enough_decode =
       state.decode_queue.size() >= defer_cfg.min_decode_reqs;
+  bool bypass_defer = false;
+  if (defer_cfg.skip_chunk_queue && !state.chunk_queue.empty()) {
+    bypass_defer = true;
+  } else if (defer_cfg.max_prompt_tokens > 0 && !state.prefill_queue.empty()) {
+    const auto head = state.prefill_queue.top();
+    if (head != nullptr && !head->sequences().empty() &&
+        static_cast<int64_t>(head->sequences()[0]->num_prompt_tokens()) >
+            defer_cfg.max_prompt_tokens) {
+      bypass_defer = true;
+    }
+  }
 
   if (defer_cfg.enabled() && has_waiting_prefill && has_enough_decode &&
-      !is_pd_prefill_role(state.options)) {
+      !bypass_defer && !is_pd_prefill_role(state.options)) {
     const auto now = std::chrono::steady_clock::now();
     if (!prefill_defer_active_) {
       prefill_defer_active_ = true;
@@ -231,7 +250,7 @@ void PrefillFirstPolicy::schedule(
                !hit_max_wait && !hit_max_steps) {
       defer_prefill = true;
     }
-  } else if (!has_waiting_prefill) {
+  } else if (!has_waiting_prefill || bypass_defer) {
     prefill_defer_active_ = false;
     deferred_decode_steps_ = 0;
   }
