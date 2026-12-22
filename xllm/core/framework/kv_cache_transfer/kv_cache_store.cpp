@@ -20,7 +20,6 @@ limitations under the License.
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <numeric>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -30,7 +29,6 @@ limitations under the License.
 
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "util/hash_util.h"
-#include "util/timer.h"
 
 namespace xllm {
 namespace {
@@ -308,7 +306,7 @@ bool KVCacheStore::matches_entry_for_op(const StoreEntry& entry,
                                         const BlockTransferInfo& block_info,
                                         StoreOp op) {
   if (op == StoreOp::EXIST) {
-    // ProbeStorage / PrefetchTailProbe runs on a single store worker and must
+    // ProbeStorage runs on a single store worker and must
     // verify presence of every object across all roles and stripes.
     return true;
   }
@@ -504,20 +502,6 @@ std::vector<uint8_t> KVCacheStore::batch_get_with_status(
     }
   }
 
-  std::vector<MooncakeReplicaTier> tiers;
-  if (stats != nullptr && transport_ != nullptr) {
-    std::vector<std::string> keys;
-    keys.reserve(requests.size());
-    for (const PhysicalRequest& request : requests) {
-      keys.emplace_back(request.key);
-    }
-    const Timer tier_timer;
-    tiers = transport_->batch_query_tiers(keys);
-    CHECK_EQ(tiers.size(), keys.size());
-    stats->tier_query_us +=
-        static_cast<uint64_t>(tier_timer.elapsed_microseconds());
-  }
-
   std::vector<uint8_t> physical_results(requests.size(), /*value=*/0);
   std::vector<std::string> get_keys;
   std::vector<MultiBuffer> get_buffers;
@@ -540,21 +524,11 @@ std::vector<uint8_t> KVCacheStore::batch_get_with_status(
   }
   if (!get_keys.empty() && transport_ != nullptr) {
     const std::vector<uint8_t> results =
-        transport_->batch_get(get_keys, get_buffers);
+        transport_->batch_get(get_keys, get_buffers, stats);
     CHECK_EQ(results.size(), get_keys.size());
     for (size_t index = 0; index < get_request_indices.size(); ++index) {
       const size_t request_index = get_request_indices[index];
       physical_results[request_index] = results[index] != 0;
-      if (physical_results[request_index] == 0) {
-        continue;
-      }
-      if (stats == nullptr) {
-        continue;
-      }
-      const MultiBuffer& buffer = get_buffers[index];
-      const uint64_t bytes = std::accumulate(
-          buffer.sizes.begin(), buffer.sizes.end(), static_cast<uint64_t>(0));
-      record_get(tiers[request_index], bytes, stats);
     }
   }
   return aggregate_results(block_transfer_info.size(),
@@ -572,47 +546,28 @@ std::vector<uint8_t> KVCacheStore::batch_exist(
   const BuiltRequests built =
       build_requests(block_transfer_info, StoreOp::EXIST);
   const std::vector<PhysicalRequest>& requests = built.requests;
+  const auto& first = block_transfer_info[0];
+  const size_t count = block_transfer_info.size();
   std::vector<std::string> keys;
   keys.reserve(requests.size());
   for (const PhysicalRequest& request : requests) {
     keys.emplace_back(request.key);
   }
-  const std::vector<MooncakeReplicaTier> tiers =
-      transport_->batch_query_tiers(keys);
-  CHECK_EQ(tiers.size(), requests.size());
+  // Joint requests append SWA blocks after LINEAR checkpoints. Use the KV
+  // all-hit policy so the coordinator can intersect both sets of hits.
+  const bool joint = first.block_type == BlockType::LINEAR &&
+                     block_transfer_info[count - 1].block_type == BlockType::SWA;
+  const auto hits = transport_->batch_probe(
+      keys,
+      joint ? BlockType::KV : first.block_type,
+      count,
+      config_.swa_width,
+      config_.swa_stride);
+  CHECK_EQ(hits.size(), keys.size());
   return aggregate_results(block_transfer_info.size(),
                            requests,
-                           present_objects(tiers),
+                           hits,
                            built.skipped_by_ownership);
-}
-
-std::vector<uint8_t> KVCacheStore::present_objects(
-    const std::vector<MooncakeReplicaTier>& tiers) {
-  std::vector<uint8_t> present;
-  present.reserve(tiers.size());
-  for (const MooncakeReplicaTier tier : tiers) {
-    present.emplace_back(tier != MooncakeReplicaTier::MISSING ? 1 : 0);
-  }
-  return present;
-}
-
-void KVCacheStore::record_get(MooncakeReplicaTier tier,
-                              uint64_t bytes,
-                              StoreGetStats* stats) {
-  CHECK(stats != nullptr);
-  stats->read_bytes += bytes;
-  switch (tier) {
-    case MooncakeReplicaTier::MEMORY:
-      ++stats->memory_objects;
-      stats->memory_bytes += bytes;
-      break;
-    case MooncakeReplicaTier::DISK:
-      ++stats->disk_objects;
-      stats->disk_bytes += bytes;
-      break;
-    case MooncakeReplicaTier::MISSING:
-      break;
-  }
 }
 
 std::optional<MultiBuffer> KVCacheStore::build_multi_buffer(

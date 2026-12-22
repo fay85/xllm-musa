@@ -105,8 +105,7 @@ void stabilize_schedule_overlap_host_views(ForwardInput& input) {
   }
 }
 
-// Store prefetch measurement runs on its own pool so a Store probe never
-// delays a prefetch batch on the copy pool.
+// Keep diagnostic reporting off the copy pool.
 std::unique_ptr<ThreadPool> create_prefetch_stats_threadpool() {
   if (!util::store_prefetch_stats_enabled()) {
     return nullptr;
@@ -641,9 +640,6 @@ void WorkerService::PrefetchFromStorage(
   callbacks.get = [worker = worker_.get()](Slice<BlockTransferInfo>& blocks,
                                            StoreGetStats* stats) {
     return worker->prefetch_kv_blocks(blocks, stats);
-  };
-  callbacks.probe = [worker = worker_.get()](Slice<BlockTransferInfo>& blocks) {
-    return worker->probe_kv_blocks(blocks);
   };
   auto session =
       std::make_shared<WorkerPrefetchSession>(copy_threadpool_.get(),

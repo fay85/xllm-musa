@@ -25,15 +25,15 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "framework/kv_cache_transfer/prefetch_tail_probe.h"
 
 namespace xllm {
 namespace {
 
 const char* probe_status_name(const PrefetchSessionReport& report) {
-  return report.failed ? "skipped"
-                       : (report.probed_present_blocks.has_value() ? "complete"
-                                                                   : "invalid");
+  if (report.failed) {
+    return "skipped";
+  }
+  return report.unread_blocks == 0 ? "complete" : "partial";
 }
 
 void add_store_prefetch_tier_counter(
@@ -102,6 +102,26 @@ void record_store_prefetch_worker_metrics(const PrefetchSessionReport& report,
       MULTI_COUNTER_store_prefetch_worker_read_tier_bytes_total,
       "disk",
       stats.get.disk_bytes);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_objects_total,
+      "local",
+      stats.get.local_objects);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_objects_total,
+      "remote",
+      stats.get.remote_objects);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_objects_total,
+      "unknown",
+      stats.get.location_unknown_objects);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total,
+      "local",
+      stats.get.local_bytes);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total,
+      "remote",
+      stats.get.remote_bytes);
   const std::array<std::pair<const char*, uint64_t>, 2> durations = {{
       {"tier_query", stats.get.tier_query_us},
       {"control_wait", stats.control_wait_us},
@@ -124,8 +144,8 @@ void record_store_prefetch_worker_metrics(const PrefetchSessionReport& report,
   }
 }
 
-double bytes_to_gib(uint64_t bytes) {
-  return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+double bytes_to_mib(uint64_t bytes) {
+  return static_cast<double>(bytes) / (1024.0 * 1024.0);
 }
 }  // namespace
 
@@ -145,7 +165,6 @@ WorkerPrefetchSession::WorkerPrefetchSession(ThreadPool* copy_pool,
   CHECK(request_.valid());
   CHECK_GT(batch_size_, 0u);
   CHECK(callbacks_.get != nullptr);
-  CHECK(stats_pool_ == nullptr || callbacks_.probe != nullptr);
   if (callbacks_.write == nullptr) {
     callbacks_.write = [](brpc::StreamId id, const butil::IOBuf& result) {
       return brpc::StreamWrite(id, result);
@@ -209,7 +228,7 @@ int WorkerPrefetchSession::on_received_messages(brpc::StreamId id,
     if (finished_) {
       return 0;
     }
-    if (stats_pool_ != nullptr && state_ == State::WAITING_DECISION) {
+    if (state_ == State::WAITING_DECISION) {
       stats_.control_wait_us += elapsed_us(result_written_at_);
     }
     if (state_ == State::RUNNING_BATCH && control == PrefetchControl::STOP) {
@@ -309,18 +328,22 @@ void WorkerPrefetchSession::run_batch() {
   StoreGetStats get_stats;
   const std::chrono::steady_clock::time_point get_begin =
       std::chrono::steady_clock::now();
-  const std::vector<uint8_t> transfer_hits = callbacks_.get(
-      batch_slice, stats_pool_ != nullptr ? &get_stats : nullptr);
+  const std::vector<uint8_t> transfer_hits =
+      callbacks_.get(batch_slice, &get_stats);
   const uint64_t call_us = elapsed_us(get_begin);
   const uint64_t get_us = call_us - std::min(call_us, get_stats.tier_query_us);
   const bool valid_result = transfer_hits.size() == block_count;
   std::vector<uint8_t> block_hits(batch_size_, 0);
+  size_t hit_count = 0;
+  size_t prefix_count = 0;
   bool batch_complete = valid_result;
   if (valid_result) {
     for (size_t local = 0; local < block_count; ++local) {
       const bool hit = transfer_hits[local] != 0;
       block_hits[local] = hit ? 1 : 0;
       batch_complete = batch_complete && hit;
+      hit_count += hit;
+      prefix_count += batch_complete;
     }
   }
   bool close_after_result = false;
@@ -330,21 +353,21 @@ void WorkerPrefetchSession::run_batch() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++stats_.batches;
     stats_.requested_blocks += block_count;
-    if (valid_result) {
-      stats_.hit_blocks += static_cast<uint64_t>(std::count(
-          block_hits.begin(),
-          block_hits.begin() + static_cast<std::ptrdiff_t>(block_count),
-          static_cast<uint8_t>(1)));
-    }
+    stats_.hit_blocks += hit_count;
+    stats_.prefix_blocks += prefix_count;
     stats_.get.read_bytes += get_stats.read_bytes;
     stats_.get.memory_objects += get_stats.memory_objects;
     stats_.get.memory_bytes += get_stats.memory_bytes;
     stats_.get.disk_objects += get_stats.disk_objects;
     stats_.get.disk_bytes += get_stats.disk_bytes;
+    stats_.get.local_objects += get_stats.local_objects;
+    stats_.get.local_bytes += get_stats.local_bytes;
+    stats_.get.remote_objects += get_stats.remote_objects;
+    stats_.get.remote_bytes += get_stats.remote_bytes;
+    stats_.get.location_unknown_objects +=
+        get_stats.location_unknown_objects;
     stats_.get.tier_query_us += get_stats.tier_query_us;
     stats_.get_us += get_us;
-    stats_.probe_begin_block =
-        PrefetchTailProbe::tail_begin(block_begin, block_hits, block_count);
     result_written_at_ = std::chrono::steady_clock::now();
     batch_running_ = false;
     session_finished = finished_;
@@ -438,16 +461,12 @@ void WorkerPrefetchSession::report_stats() const {
     report.stats = stats_;
     report.failed = failed_;
   }
+  report.unread_blocks = request_.block_count() - report.stats.requested_blocks;
   if (!report.failed) {
-    PrefetchTailProbe probe(request_, report.stats.probe_begin_block);
-    report.probed_blocks = probe.block_count();
-    if (probe.transfers().empty()) {
-      report.probed_present_blocks = 0;
-    } else {
-      Slice<BlockTransferInfo> probe_slice(probe.transfers());
-      report.probed_present_blocks =
-          probe.count_present_blocks(callbacks_.probe(probe_slice));
-    }
+    report.probed_blocks =
+        report.stats.requested_blocks - report.stats.prefix_blocks;
+    report.probed_present_blocks =
+        report.stats.hit_blocks - report.stats.prefix_blocks;
   }
   // report_ready() schedules this once and only with the existing statistics
   // pool enabled. Export the same snapshot without another Store query, and
@@ -464,28 +483,35 @@ void WorkerPrefetchSession::log_stats(
     const PrefetchSessionReport& report) const {
   const PrefetchWorkerStats& stats = report.stats;
   const double get_seconds = static_cast<double>(stats.get_us) / 1e6;
-  const double get_bw =
-      get_seconds > 0 ? bytes_to_gib(stats.get.read_bytes) / get_seconds : 0;
+  const double read_mib = bytes_to_mib(stats.get.read_bytes);
+  const double get_bw = get_seconds > 0 ? read_mib / 1024.0 / get_seconds : 0;
   const char* probe_status = probe_status_name(report);
   LOG(INFO) << std::fixed << std::setprecision(2)
             << "[StorePrefetch][Worker] request_id: " << request_.request_id
             << ", worker_rank: " << worker_rank_
             << ", blocks: " << stats.hit_blocks << "/" << stats.requested_blocks
             << "/" << request_.block_count()
-            << ", read_bytes: " << bytes_to_gib(stats.get.read_bytes)
-            << "GiB, memory_objects: " << stats.get.memory_objects
-            << ", memory_bytes: " << bytes_to_gib(stats.get.memory_bytes)
-            << "GiB, disk_objects: " << stats.get.disk_objects
-            << ", disk_bytes: " << bytes_to_gib(stats.get.disk_bytes)
-            << "GiB, batches: " << stats.batches << std::setprecision(1)
+            << ", read_bytes: " << read_mib
+            << "MiB, memory_objects: " << stats.get.memory_objects
+            << ", memory_bytes: " << bytes_to_mib(stats.get.memory_bytes)
+            << "MiB, disk_objects: " << stats.get.disk_objects
+            << ", disk_bytes: " << bytes_to_mib(stats.get.disk_bytes)
+            << "MiB, batches: " << stats.batches
+            << ", local_objects: " << stats.get.local_objects
+            << ", local_bytes: " << bytes_to_mib(stats.get.local_bytes)
+            << "MiB, remote_objects: " << stats.get.remote_objects
+            << ", remote_bytes: " << bytes_to_mib(stats.get.remote_bytes)
+            << "MiB, location_unknown_objects: "
+            << stats.get.location_unknown_objects
             << ", queue_wait: " << stats.queue_wait_us / 1e3
             << "ms, get_time: " << stats.get_us / 1e3
             << "ms, tier_query_time: " << stats.get.tier_query_us / 1e3
             << "ms, control_wait: " << stats.control_wait_us / 1e3
             << "ms, total: " << stats.total_us / 1e3 << "ms"
-            << std::setprecision(2) << ", get_bw: " << get_bw
+            << ", get_bw: " << get_bw
             << "GiB/s, status: " << (report.failed ? "failed" : "completed")
             << ", probe_status: " << probe_status
+            << ", unread_blocks: " << report.unread_blocks
             << ", probed_blocks: " << report.probed_blocks
             << ", probed_present_blocks: "
             << (report.probed_present_blocks.has_value()

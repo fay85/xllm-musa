@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "core/util/net.h"
 #include "core/util/utils.h"
+#include "framework/block/block_utils.h"
 #include "framework/config/scheduler_config.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_utils.h"
@@ -711,6 +712,18 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     HostCacheStoreIndex store_index = build_host_cache_store_index();
 
     KVCacheStoreInitConfig store_config;
+    for (const auto& domain : cache_domains_) {
+      const auto& plan = domain.host_plan;
+      if (domain.role == CacheRole::TARGET &&
+          plan.block_counts.contains(BlockType::SWA)) {
+        CHECK_GT(plan.window_block_size, 0);
+        CHECK_EQ(plan.block_size % plan.window_block_size, 0);
+        store_config.swa_width =
+            get_swa_blocks_per_seq(plan.window_size, plan.window_block_size);
+        store_config.swa_stride = plan.block_size / plan.window_block_size;
+        break;
+      }
+    }
     store_config.global_segment_size = store_bytes;
     const std::string store_local_hostname =
         make_store_local_hostname(options_.store_local_hostname(),
@@ -1318,6 +1331,8 @@ std::vector<uint8_t> HierarchyKVCacheTransfer::prefetch_kv_blocks(
                << static_cast<uint32_t>(block_transfer_info[0].transfer_type);
     return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
   }
+  // Ascend Store transfers require an ACL context on the prefetch thread.
+  device_.set_device();
   std::vector<uint8_t> hits =
       kv_cache_store_->batch_get_with_status(block_transfer_info, stats);
   const size_t hit_count =

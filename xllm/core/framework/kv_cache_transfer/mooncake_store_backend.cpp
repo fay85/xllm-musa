@@ -29,6 +29,8 @@ limitations under the License.
 #include <utility>
 
 #include "core/common/metrics.h"
+#include "core/framework/block/block.h"
+#include "core/framework/kv_cache_transfer/kv_transfer_types.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend_internal.h"
 #include "core/util/pretty_print.h"
 #include "core/util/scope_guard.h"
@@ -186,7 +188,8 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_put(
 
 std::vector<uint8_t> MooncakeStoreBackend::batch_get(
     const std::vector<std::string>& keys,
-    const std::vector<MultiBuffer>& buffers) {
+    const std::vector<MultiBuffer>& buffers,
+    StoreGetStats* stats) {
   std::vector<uint8_t> statuses(keys.size(), /*value=*/0);
   if (keys.size() != buffers.size()) {
     LOG(ERROR) << "Mismatched Mooncake batch Get keys and buffers: keys="
@@ -235,14 +238,15 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
 
   // Error codes are per object. Unexpected exceptions cannot identify which
   // writes completed, so they propagate instead of being converted to misses.
-  // true selects Mooncake's endpoint-grouped BatchGet, which submits one RDMA
-  // batch per transport endpoint. A failure in that group fails every key on
-  // the same endpoint. This path accepts memory replicas only.
   static std::atomic<bool> get_seen{false};
   StoreCallDiagnostic diagnostic(
       "get", get_keys.size(), claim_first_store_call(get_seen));
-  const std::vector<int> results = client_ptr_->batch_get_into_multi_buffers(
+  const auto read = client_ptr_->batch_read(
       get_keys, all_buffers, all_sizes, /*prefer_same_node=*/true);
+  const auto& results = read.results;
+  if (stats != nullptr) {
+    stats->tier_query_us += read.query_us;
+  }
   if (results.size() != get_keys.size()) {
     LOG(ERROR) << "Mooncake batch Get result count mismatch: batch_size="
                << keys.size() << " submitted=" << get_keys.size()
@@ -253,50 +257,65 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
       internal::get_statuses(expected_bytes, results);
   for (size_t index = 0; index < request_indices.size(); ++index) {
     statuses[request_indices[index]] = get_results[index];
+    if (stats != nullptr && get_results[index]) {
+      stats->record_read(read.from_memory[index],
+                         read.source_location[index],
+                         expected_bytes[index]);
+    }
   }
   diagnostic.mark_returned(
       std::count(get_results.begin(), get_results.end(), 1));
   return statuses;
 }
 
-std::vector<MooncakeReplicaTier> MooncakeStoreBackend::batch_query_tiers(
-    const std::vector<std::string>& keys) {
-  std::vector<MooncakeReplicaTier> tiers(keys.size(),
-                                         MooncakeReplicaTier::MISSING);
-  if (client_ptr_ == nullptr || keys.empty()) {
-    return tiers;
+std::vector<uint8_t> MooncakeStoreBackend::batch_probe(
+    const std::vector<std::string>& keys,
+    BlockType recovery_type,
+    size_t block_count,
+    size_t swa_width,
+    size_t swa_stride) {
+  std::vector<uint8_t> hits(keys.size(), 0);
+  if (client_ptr_ == nullptr || keys.empty() || block_count == 0) {
+    return hits;
   }
-  const std::vector<tl::expected<mooncake::QueryResult, mooncake::ErrorCode>>
-      results = client_ptr_->batch_query(keys);
-  const size_t result_count = std::min(keys.size(), results.size());
-  for (size_t index = 0; index < result_count; ++index) {
-    if (results[index].has_value()) {
-      tiers[index] = internal::replica_tier(results[index].value().replicas);
+
+  std::vector<int> results;
+  if (recovery_type == BlockType::KV) {
+    results = client_ptr_->batchIsExist(keys);
+  } else if (recovery_type == BlockType::LINEAR ||
+             recovery_type == BlockType::SWA) {
+    if (keys.size() % block_count != 0) {
+      LOG(ERROR) << "Invalid Mooncake probe candidate layout.";
+      return hits;
     }
+    const size_t components = keys.size() / block_count;
+    mooncake::GrantLeasePolicy policy{mooncake::ProbeLeaseMode::LastHitOnly,
+                                      components};
+    if (recovery_type == BlockType::SWA) {
+      if (!swa_width || swa_width > block_count || !swa_stride) {
+        LOG(ERROR) << "Invalid SWA probe window layout.";
+        return hits;
+      }
+      policy.candidate_size = swa_width;
+      policy.candidate_stride = swa_stride;
+      policy.keys_per_block = components;
+    }
+    results = client_ptr_->batchProbeKey(keys, policy);
+  } else {
+    results = client_ptr_->batchProbeKey(keys);
   }
-  return tiers;
+  if (results.size() != keys.size()) {
+    LOG(WARNING) << "Mooncake probe expected " << keys.size()
+                 << " results, got " << results.size();
+    return hits;
+  }
+  for (size_t index = 0; index < results.size(); ++index) {
+    hits[index] = results[index] == 1;
+  }
+  return hits;
 }
 
 namespace internal {
-
-MooncakeReplicaTier replica_tier(
-    const std::vector<mooncake::Replica::Descriptor>& replicas) {
-  MooncakeReplicaTier tier = MooncakeReplicaTier::MISSING;
-  for (const mooncake::Replica::Descriptor& replica : replicas) {
-    // Mooncake reads only complete replicas, see SelectBestReplica.
-    if (replica.status != mooncake::ReplicaStatus::COMPLETE) {
-      continue;
-    }
-    if (replica.is_memory_replica()) {
-      return MooncakeReplicaTier::MEMORY;
-    }
-    if (replica.is_nof_replica() || replica.is_local_disk_replica() ||
-        replica.is_disk_replica()) {
-      tier = MooncakeReplicaTier::DISK;
-    }
-  }
-  return tier;
-}
 
 std::optional<std::vector<StoreRegisteredRange>> unique_ranges(
     const std::vector<StoreRegisteredRange>& ranges) {

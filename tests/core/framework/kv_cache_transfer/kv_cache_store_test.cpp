@@ -80,8 +80,12 @@ class MemoryStoreTransport final : public KVCacheStoreTransport {
   }
   std::vector<uint8_t> batch_get(
       const std::vector<std::string>& keys,
-      const std::vector<MultiBuffer>& buffers) override {
+      const std::vector<MultiBuffer>& buffers,
+      StoreGetStats* stats) override {
     ++batch_get_calls_;
+    if (stats != nullptr) {
+      stats->tier_query_us += 17;
+    }
     std::vector<uint8_t> results(keys.size(), /*value=*/0);
     for (size_t index = 0; index < keys.size(); ++index) {
       if (failed_gets_.count(keys[index]) != 0) {
@@ -107,32 +111,42 @@ class MemoryStoreTransport final : public KVCacheStoreTransport {
         offset += buffer.sizes[part];
       }
       results[index] = 1;
+      if (stats != nullptr) {
+        stats->record_read(
+            disk_keys_.count(keys[index]) == 0, /*source_location=*/2, bytes);
+      }
     }
     if (result_count_.has_value()) {
       results.resize(*result_count_);
     }
     return results;
   }
-  std::vector<MooncakeReplicaTier> batch_query_tiers(
-      const std::vector<std::string>& keys) override {
-    last_query_keys_ = keys;
-    std::vector<MooncakeReplicaTier> tiers;
-    tiers.reserve(keys.size());
-    for (const std::string& key : keys) {
-      const auto override_tier = tiers_.find(key);
-      if (override_tier != tiers_.end()) {
-        tiers.emplace_back(override_tier->second);
-        continue;
-      }
-      tiers.emplace_back(objects_->count(key) != 0
-                             ? MooncakeReplicaTier::MEMORY
-                             : MooncakeReplicaTier::MISSING);
+  std::vector<uint8_t> batch_probe(
+      const std::vector<std::string>& keys,
+      BlockType recovery_type,
+      size_t block_count,
+      size_t swa_width,
+      size_t swa_stride) override {
+    last_swa_width_ = swa_width;
+    last_swa_stride_ = swa_stride;
+    last_recovery_type_ = recovery_type;
+    last_block_count_ = block_count;
+    last_probe_keys_ = keys;
+    std::vector<uint8_t> hits;
+    hits.reserve(keys.size());
+    for (const auto& key : keys) {
+      hits.push_back(objects_->count(key) != 0);
     }
-    return tiers;
+    return hits;
   }
+
   std::vector<std::string> last_put_keys_;
-  std::vector<std::string> last_query_keys_;
-  std::unordered_map<std::string, MooncakeReplicaTier> tiers_;
+  std::vector<std::string> last_probe_keys_;
+  std::optional<BlockType> last_recovery_type_;
+  size_t last_block_count_ = 0;
+  size_t last_swa_width_ = 0;
+  size_t last_swa_stride_ = 0;
+  std::unordered_set<std::string> disk_keys_;
   MooncakeStoreBackendConfig config_;
   std::vector<StoreRegisteredRange> ranges_;
   std::optional<size_t> result_count_;
@@ -181,7 +195,7 @@ std::vector<std::string> observe_keys(KVCacheStore& store,
                                       std::vector<BlockTransferInfo> infos) {
   Slice<BlockTransferInfo> slice(infos);
   store.batch_exist(slice);
-  return transport_for(store).last_query_keys_;
+  return transport_for(store).last_probe_keys_;
 }
 
 }  // namespace
@@ -206,12 +220,18 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_put(
 }
 std::vector<uint8_t> MooncakeStoreBackend::batch_get(
     const std::vector<std::string>& keys,
-    const std::vector<MultiBuffer>& buffers) {
-  return backend_transports.at(this)->batch_get(keys, buffers);
+    const std::vector<MultiBuffer>& buffers,
+    StoreGetStats* stats) {
+  return backend_transports.at(this)->batch_get(keys, buffers, stats);
 }
-std::vector<MooncakeReplicaTier> MooncakeStoreBackend::batch_query_tiers(
-    const std::vector<std::string>& keys) {
-  return backend_transports.at(this)->batch_query_tiers(keys);
+std::vector<uint8_t> MooncakeStoreBackend::batch_probe(
+    const std::vector<std::string>& keys,
+    BlockType recovery_type,
+    size_t block_count,
+    size_t swa_width,
+    size_t swa_stride) {
+  return backend_transports.at(this)->batch_probe(
+      keys, recovery_type, block_count, swa_width, swa_stride);
 }
 
 namespace {
@@ -572,18 +592,19 @@ TEST(KVCacheStoreTest, ObjectPresenceRequiresEveryComponentObject) {
       make_block_info(13, BlockType::KV, /*destination_block_id=*/0)};
   const auto keys = observe_keys(store, block_info);
   ASSERT_EQ(keys.size(), 6U);
-  const std::vector<MooncakeReplicaTier> tiers = {MooncakeReplicaTier::MEMORY,
-                                                  MooncakeReplicaTier::DISK,
-                                                  MooncakeReplicaTier::MEMORY,
-                                                  MooncakeReplicaTier::MISSING,
-                                                  MooncakeReplicaTier::MISSING,
-                                                  MooncakeReplicaTier::MISSING};
-  for (size_t index = 0; index < keys.size(); ++index) {
-    transport_for(store).tiers_[keys[index]] = tiers[index];
+  auto objects = std::make_shared<StoreObjects>();
+  use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
+  // Both components of the first block and only one of the second.
+  for (size_t i = 0; i < 3; ++i) {
+    (*objects)[keys[i]] = {};
   }
   std::vector<BlockTransferInfo> infos = block_info;
   Slice<BlockTransferInfo> slice(infos);
   EXPECT_EQ(store.batch_exist(slice), std::vector<uint8_t>({1, 0, 0}));
+  EXPECT_EQ(transport_for(store).last_probe_keys_, keys);
+  EXPECT_EQ(transport_for(store).batch_get_calls_, 0);
+  EXPECT_EQ(transport_for(store).last_recovery_type_, BlockType::KV);
+  EXPECT_EQ(transport_for(store).last_block_count_, 3u);
 }
 
 TEST(KVCacheStoreTest, RecordsGetVolumePerReplicaTier) {
@@ -601,19 +622,22 @@ TEST(KVCacheStoreTest, RecordsGetVolumePerReplicaTier) {
   ASSERT_EQ(store.batch_put(infos), 3U);
   const auto keys = observe_keys(store, infos);
   ASSERT_EQ(keys.size(), 3U);
-  transport_for(store).tiers_[keys[1]] = MooncakeReplicaTier::DISK;
-  transport_for(store).tiers_[keys[2]] = MooncakeReplicaTier::MISSING;
+  transport_for(store).disk_keys_.insert(keys[1]);
+  transport_for(store).failed_gets_.insert(keys[2]);
   StoreGetStats stats;
   Slice<BlockTransferInfo> slice(infos);
   ASSERT_EQ(store.batch_get_with_status(slice, &stats),
-            std::vector<uint8_t>({1, 1, 1}));
+            std::vector<uint8_t>({1, 1, 0}));
+  EXPECT_EQ(transport_for(store).batch_get_calls_, 1);
+  EXPECT_EQ(stats.tier_query_us, 17U);
   const uint64_t object_bytes =
       cache.get_k_cache()[0].nbytes() + cache.get_v_cache()[0].nbytes();
-  EXPECT_EQ(stats.read_bytes, 3 * object_bytes);
+  EXPECT_EQ(stats.read_bytes, 2 * object_bytes);
   EXPECT_EQ(stats.memory_objects, 1U);
   EXPECT_EQ(stats.memory_bytes, object_bytes);
   EXPECT_EQ(stats.disk_objects, 1U);
   EXPECT_EQ(stats.disk_bytes, object_bytes);
+  EXPECT_EQ(stats.location_unknown_objects, 2U);
 }
 
 TEST(KVCacheStoreTest, RestoresBatchBlocksWithIndependentMisses) {

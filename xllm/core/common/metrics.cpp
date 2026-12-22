@@ -317,15 +317,23 @@ DEFINE_COUNTER(store_prefetch_worker_batches_total,
 DEFINE_MULTI_HISTOGRAM(store_prefetch_worker_latency_microseconds,
                        "stage",
                        "Per-session queue_wait/get/tier_query/control_wait/"
-                       "total duration; total excludes post-close probing");
+                       "total duration; total ends at stream closure");
 DEFINE_MULTI_COUNTER(store_prefetch_worker_probe_sessions_total,
                      "status",
-                     "Post-close probe results: complete, invalid or skipped");
+                     "Get coverage: complete, partial or skipped");
+bvar::MultiDimension<bvar::Adder<uint64_t>>
+    MULTI_COUNTER_store_prefetch_worker_read_source_objects_total(
+        "store_prefetch_worker_read_source_objects_total",
+        {"source"});
+bvar::MultiDimension<bvar::Adder<uint64_t>>
+    MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total(
+        "store_prefetch_worker_read_source_bytes_total",
+        {"source"});
 DEFINE_COUNTER(
     store_prefetch_worker_probed_blocks_total,
-    "Tail blocks probed, not additional GET or reusable prefix hits");
+    "Returned blocks from the first miss onward");
 DEFINE_COUNTER(store_prefetch_worker_probed_present_blocks_total,
-               "Present tail blocks in valid rank-local metadata snapshots");
+               "Get hits after the first miss on this rank");
 
 DEFINE_COUNTER(allocate_blocks_latency_seconds,
                "Latency of blocks allocation in seconds");

@@ -30,7 +30,5 @@ std::optional<int32_t> get_bytes(const MultiBuffer& buffer);
 std::vector<uint8_t> get_statuses(const std::vector<int32_t>& expected_bytes,
                                   const std::vector<int>& results);
 bool put_succeeded(int result);
-MooncakeReplicaTier replica_tier(
-    const std::vector<mooncake::Replica::Descriptor>& replicas);
 
 }  // namespace xllm::internal

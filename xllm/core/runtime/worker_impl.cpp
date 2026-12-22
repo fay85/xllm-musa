@@ -702,6 +702,12 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     ssm_dtype = resolve_ssm_dtype(args.mamba_ssm_dtype(), dtype_);
   }
 
+  int64_t window_size = std::max(args.window_size(), 1);
+  if (layout_options.kv_block_type() == BlockType::SWA) {
+    window_size = args.sliding_window();
+  } else if (args.max_seq_len() > 0) {
+    window_size = std::min<int64_t>(window_size, args.max_seq_len());
+  }
   KVCacheCreateOptions create_options;
   create_options.device(device_)
       .kv_block_type(layout_options.kv_block_type())
@@ -725,9 +731,7 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
       .block_size(options_.block_size())
       .head_dim(args.head_dim())
       .index_head_dim(std::max(args.index_head_dim(), 1))
-      .window_size(layout_options.kv_block_type() == BlockType::SWA
-                       ? args.sliding_window()
-                       : std::max(args.window_size(), 1))
+      .window_size(window_size)
       .compress_ratios(args.compress_ratios())
       .kv_source_layer_ids(args.kv_source_layer_ids());
 #if defined(USE_NPU)

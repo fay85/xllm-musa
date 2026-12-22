@@ -58,13 +58,14 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
   std::vector<uint8_t> batch_put(
       const std::vector<std::string>& keys,
       const std::vector<MultiBuffer>& buffers) override;
-  std::vector<uint8_t> batch_get(
-      const std::vector<std::string>& keys,
-      const std::vector<MultiBuffer>& buffers) override;
-  // Metadata-only lookup; reads no object data. Returns one tier per key, and
-  // MISSING for every key when the query fails.
-  std::vector<MooncakeReplicaTier> batch_query_tiers(
-      const std::vector<std::string>& keys) override;
+  std::vector<uint8_t> batch_get(const std::vector<std::string>& keys,
+                                 const std::vector<MultiBuffer>& buffers,
+                                 StoreGetStats* stats = nullptr) override;
+  std::vector<uint8_t> batch_probe(const std::vector<std::string>& keys,
+                                   BlockType recovery_type,
+                                   size_t block_count,
+                                   size_t swa_width,
+                                   size_t swa_stride) override;
 
   void enable_encoder_metrics(int32_t rank);
   torch::Tensor get_blob(const std::string& key,

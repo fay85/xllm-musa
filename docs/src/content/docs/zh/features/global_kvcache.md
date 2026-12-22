@@ -625,9 +625,8 @@ mooncake_client \
 ### 预取测量日志
 
 设置 `XLLM_STORE_PREFETCH_STATS=true` 可以开启 Store 预取测量，默认关闭。
-开启后，每个读取 batch 会额外同步查询副本 tier：master 的
-`prefetch_latency` 和 worker 的 `total` 包含这部分开销，worker 的
-`get_time` 扣除它，`tier_query_time` 单独报告查询时间。
+开关仅控制诊断输出。两种模式均复用 GET 内部的副本查询，按成功读取的对象统计所选副本层级。
+`tier_query_time` 记录 GET 内部的元数据查询耗时，计入 `total`，计算 `get_time` 和 `get_bw` 时扣除。
 
 master 输出 `request_id`、`dp_rank`、`prompt_tokens`、`host_hit_tokens`、
 `target_tokens`、`fetched_tokens`、`stop_reason` 和 `prefetch_latency`。
@@ -635,18 +634,16 @@ master 输出 `request_id`、`dp_rank`、`prompt_tokens`、`host_hit_tokens`、
 `queue_wait`、`get_time`、`tier_query_time`、`control_wait`、`total` 和 `get_bw`。
 master 不聚合各 worker 的读取量或带宽。
 
-worker 的 `units` 为命中数/执行数/请求总数，`blocks` 为命中数/请求数。
+worker 的 `blocks` 依次表示命中块数、已提交 Get 的块数和该 worker 收到的请求块数。
 `status` 为 `completed` 或 `failed`；失败时保留已完成 Get 的统计，包括
-stream 关闭时仍在执行、随后完成的 Get，并跳过尾部探测。
+stream 关闭时仍在执行、随后完成的 Get。
 `total` 截止到关闭 stream，失败日志可能在当前 Get 完成后才输出。
 
-`probed_units` 是本 rank 连续 gated-hit 前缀之后的尾部长度。尾部从最后
-batch 的首个 gated miss 开始；全部命中时从 batch 末尾开始。它包含同
-batch 内已经读取、但因前缀断裂无法形成连续命中前缀的 unit。
-`probed_present_units` 只计入所有 gated block 都存在的 unit，是关闭
-stream 后的本 rank Store 快照，不能直接解释为全局可复用 KV 或重算 token 数。
-`probe_status=complete` 表示探测完成，`invalid` 表示返回长度异常，
-`skipped` 表示失败路径跳过探测；后两者的 `probed_present_units` 为 `unknown`。
+`probed_blocks` 和 `probed_present_blocks` 分别统计 Get 返回结果中从首次未命中开始的块数和其中的命中数。
+`unread_blocks` 单独记录未读块数。`probe_status` 在全部读取、提前停止或失败时分别为 `complete`、`partial` 或 `skipped`。
+混合模型的 KV 初筛遇到缺块时，`KVProbe` 日志中的 `tail_blocks` 和 `tail_present_blocks`
+来自截断前的完整探测结果。纯 KV 模型只执行流式 Get，未读块的存在性未知。
+缺块可能由多种原因导致，仅凭这些计数无法确定驱逐次数。
 
 ### PD 分离示例
 

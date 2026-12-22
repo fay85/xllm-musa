@@ -448,6 +448,10 @@ extern bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_store_prefetch_worker_read_tier_objects_total;
 extern bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_store_prefetch_worker_read_tier_bytes_total;
+extern bvar::MultiDimension<bvar::Adder<uint64_t>>
+    MULTI_COUNTER_store_prefetch_worker_read_source_objects_total;
+extern bvar::MultiDimension<bvar::Adder<uint64_t>>
+    MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total;
 DECLARE_COUNTER(store_prefetch_worker_batches_total);
 DECLARE_MULTI_HISTOGRAM(store_prefetch_worker_latency_microseconds);
 DECLARE_MULTI_COUNTER(store_prefetch_worker_probe_sessions_total);

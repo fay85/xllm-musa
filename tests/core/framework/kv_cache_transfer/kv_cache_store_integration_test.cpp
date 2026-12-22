@@ -373,17 +373,23 @@ TEST_F(KVCacheStoreIntegrationTest, RejectsMismatchedRealClientGetByteCounts) {
                                        {destination.nbytes()}};
   const MultiBuffer missing_buffer{{missing_destination.data_ptr()},
                                    {missing_destination.nbytes()}};
+  StoreGetStats stats;
   EXPECT_EQ(backend.batch_get({key, key + ":missing"},
-                              {destination_buffer, missing_buffer}),
+                              {destination_buffer, missing_buffer},
+                              &stats),
             std::vector<uint8_t>({1, 0}));
+  EXPECT_EQ(stats.memory_objects, 1U);
+  EXPECT_EQ(stats.memory_bytes, source.nbytes());
+  EXPECT_EQ(stats.disk_objects, 0U);
   EXPECT_TRUE(torch::equal(destination, source));
 
   // The memory replica requires the destination slices to match its size.
   // Mooncake rejects the transfer before writing to an oversized destination.
   const MultiBuffer larger_buffer{{larger_destination.data_ptr()},
                                   {larger_destination.nbytes()}};
-  EXPECT_EQ(backend.batch_get({key}, {larger_buffer}),
+  EXPECT_EQ(backend.batch_get({key}, {larger_buffer}, &stats),
             std::vector<uint8_t>({0}));
+  EXPECT_EQ(stats.read_bytes, source.nbytes());
   EXPECT_TRUE(torch::equal(larger_destination,
                            torch::full_like(larger_destination, -1.0F)));
 }

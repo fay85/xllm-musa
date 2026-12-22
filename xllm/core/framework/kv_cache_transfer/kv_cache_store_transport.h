@@ -22,21 +22,14 @@ limitations under the License.
 
 namespace xllm {
 
+enum class BlockType : int8_t;
+
 struct StoreRegisteredRange {
   void* address = nullptr;
   size_t bytes = 0;
 };
 
-// Fastest complete replica tier currently holding an object, following
-// Mooncake's read preference: MEMORY before any SSD-backed replica. This is an
-// approximation of the replica Mooncake actually reads: Mooncake also prefers a
-// local NoF SSD replica over a remote MEMORY one, but RealClient does not
-// expose the local endpoints needed to tell them apart.
-enum class MooncakeReplicaTier : uint8_t {
-  MISSING = 0,
-  MEMORY = 1,
-  DISK = 2,
-};
+struct StoreGetStats;
 
 struct MultiBuffer {
   std::vector<void*> addresses;
@@ -55,10 +48,14 @@ class KVCacheStoreTransport {
       const std::vector<MultiBuffer>& buffers) = 0;
   virtual std::vector<uint8_t> batch_get(
       const std::vector<std::string>& keys,
-      const std::vector<MultiBuffer>& buffers) = 0;
-  // Metadata-only lookup; returns one tier per key in key order.
-  virtual std::vector<MooncakeReplicaTier> batch_query_tiers(
-      const std::vector<std::string>& keys) = 0;
+      const std::vector<MultiBuffer>& buffers,
+      StoreGetStats* stats) = 0;
+  virtual std::vector<uint8_t> batch_probe(
+      const std::vector<std::string>& keys,
+      BlockType recovery_type,
+      size_t block_count,
+      size_t swa_width,
+      size_t swa_stride) = 0;
 };
 
 }  // namespace xllm

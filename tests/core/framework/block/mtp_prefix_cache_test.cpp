@@ -80,7 +80,9 @@ class CacheTransferEngine final : public Engine {
   folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
       uint32_t /*dp_rank*/,
       const std::vector<BlockTransferInfo>& blocks) override {
-    probed_.insert(probed_.end(), blocks.begin(), blocks.end());
+    if (blocks.front().block_type != BlockType::KV) {
+      probed_.insert(probed_.end(), blocks.begin(), blocks.end());
+    }
     return folly::makeSemiFuture(std::vector<uint8_t>(blocks.size(), 1));
   }
 
@@ -757,7 +759,7 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
   });
   const size_t swa_window_blocks = std::min<size_t>(
       options.swa_blocks_per_seq(), unit_tokens / options.swa_block_size());
-  EXPECT_EQ(engine.probed().size(), swa_window_blocks);
+  EXPECT_EQ(engine.probed().size(), options.swa_blocks_per_seq());
   EXPECT_EQ(engine.queries().size(), 1u);
   EXPECT_FALSE(ready_done);
   engine.finish_prefetch();

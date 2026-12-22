@@ -63,25 +63,18 @@ class SessionHarness final {
       if (get != nullptr) {
         return get(blocks, stats);
       }
-      EXPECT_EQ(stats != nullptr, stats_pool_ != nullptr);
+      EXPECT_NE(stats, nullptr);
       if (stats != nullptr) {
         stats->read_bytes = blocks.size() * 100;
         stats->memory_bytes = stats->read_bytes;
         stats->memory_objects = blocks.size();
+        stats->local_bytes = blocks.size() * 60;
+        stats->local_objects = blocks.size() * 2;
+        stats->remote_bytes = blocks.size() * 40;
+        stats->remote_objects = blocks.size();
+        stats->location_unknown_objects = blocks.size();
       }
       return std::vector<uint8_t>(blocks.size(), /*value=*/1);
-    };
-    callbacks.probe = [this](Slice<BlockTransferInfo>& blocks) {
-      ++probe_calls;
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        probe_ids.reserve(blocks.size());
-        for (const BlockTransferInfo& block : blocks) {
-          probe_ids.emplace_back(block.dst_block_id);
-        }
-      }
-      return std::vector<uint8_t>(invalid_probe ? 0 : blocks.size(),
-                                  /*value=*/1);
     };
     callbacks.write = [this, before_write = std::move(before_write)](
                           brpc::StreamId /*id*/, const butil::IOBuf& result) {
@@ -163,13 +156,10 @@ class SessionHarness final {
 
   std::shared_ptr<WorkerPrefetchSession> session;
   std::atomic<int32_t> get_calls = 0;
-  std::atomic<int32_t> probe_calls = 0;
   std::atomic<int32_t> close_calls = 0;
-  bool invalid_probe = false;
   bool write_error = false;
   // Inspect these after wait_reports() or drain() synchronizes with the tasks.
   std::vector<std::vector<uint8_t>> writes;
-  std::vector<int32_t> probe_ids;
   std::vector<PrefetchSessionReport> reports;
 
  private:
@@ -222,10 +212,14 @@ TEST(WorkerPrefetchSessionTest, ReportsShortFinalBatchAndEmptyTail) {
   EXPECT_EQ(report.stats.requested_blocks, 5U);
   EXPECT_EQ(report.stats.hit_blocks, 5U);
   EXPECT_EQ(report.stats.get.read_bytes, 500U);
+  EXPECT_EQ(report.stats.get.local_objects, 10U);
+  EXPECT_EQ(report.stats.get.local_bytes, 300U);
+  EXPECT_EQ(report.stats.get.remote_objects, 5U);
+  EXPECT_EQ(report.stats.get.remote_bytes, 200U);
+  EXPECT_EQ(report.stats.get.location_unknown_objects, 5U);
   EXPECT_EQ(report.stats.batches, 2U);
   EXPECT_EQ(report.probed_blocks, 0U);
   EXPECT_EQ(report.probed_present_blocks, 0U);
-  EXPECT_EQ(harness.probe_calls, 0);
   EXPECT_EQ(harness.writes.back(), std::vector<uint8_t>({1, 0, 0, 0}));
   EXPECT_EQ(MULTI_COUNTER_store_prefetch_worker_sessions_total
                 .get_stats(/*labels=*/{"completed"})
@@ -242,7 +236,7 @@ TEST(WorkerPrefetchSessionTest, ReportsShortFinalBatchAndEmptyTail) {
   }
 }
 
-TEST(WorkerPrefetchSessionTest, ProbesReadHitsAfterMiss) {
+TEST(WorkerPrefetchSessionTest, CountsReturnedHitsAfterMiss) {
   const uint64_t bytes_before =
       COUNTER_VALUE(store_prefetch_worker_read_bytes_total);
   const double hit_before =
@@ -258,44 +252,19 @@ TEST(WorkerPrefetchSessionTest, ProbesReadHitsAfterMiss) {
   ASSERT_TRUE(harness.wait_reports(/*count=*/1));
   harness.drain();
   ASSERT_EQ(harness.reports.size(), 1U);
-  EXPECT_EQ(harness.reports.front().stats.probe_begin_block, 2U);
-  EXPECT_EQ(harness.reports.front().probed_present_blocks, 3U);
-  EXPECT_EQ(harness.probe_ids, std::vector<int32_t>({2, 3, 4}));
+  EXPECT_EQ(harness.reports.front().stats.prefix_blocks, 2U);
+  EXPECT_EQ(harness.reports.front().stats.hit_blocks, 3U);
+  EXPECT_EQ(harness.reports.front().probed_blocks, 2U);
+  EXPECT_EQ(harness.reports.front().probed_present_blocks, 1U);
+  EXPECT_EQ(harness.reports.front().unread_blocks, 1U);
   EXPECT_EQ(COUNTER_VALUE(store_prefetch_worker_read_bytes_total),
             bytes_before + 300);
   EXPECT_EQ(COUNTER_VALUE(store_prefetch_worker_hit_blocks_total),
             hit_before + 3);
   EXPECT_EQ(harness.get_calls, 1);
-  EXPECT_EQ(harness.probe_calls, 1);
 }
 
-TEST(WorkerPrefetchSessionTest, InvalidProbeRetainsReadStatistics) {
-  const double invalid_before =
-      MULTI_COUNTER_store_prefetch_worker_probe_sessions_total
-          .get_stats(/*labels=*/{"invalid"})
-          ->get_value();
-  const double present_before =
-      COUNTER_VALUE(store_prefetch_worker_probed_present_blocks_total);
-  SessionHarness harness;
-  harness.invalid_probe = true;
-  harness.start();
-  ASSERT_TRUE(harness.wait_writes(/*count=*/1));
-  EXPECT_EQ(harness.control(PrefetchControl::STOP), 0);
-  ASSERT_TRUE(harness.wait_reports(/*count=*/1));
-  harness.drain();
-  ASSERT_EQ(harness.reports.size(), 1U);
-  EXPECT_FALSE(harness.reports.front().failed);
-  EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 400U);
-  EXPECT_FALSE(harness.reports.front().probed_present_blocks.has_value());
-  EXPECT_EQ(MULTI_COUNTER_store_prefetch_worker_probe_sessions_total
-                .get_stats(/*labels=*/{"invalid"})
-                ->get_value(),
-            invalid_before + 1);
-  EXPECT_EQ(COUNTER_VALUE(store_prefetch_worker_probed_present_blocks_total),
-            present_before);
-}
-
-TEST(WorkerPrefetchSessionTest, FailureWhileWaitingReportsOnceWithoutProbe) {
+TEST(WorkerPrefetchSessionTest, FailureWhileWaitingReportsOnce) {
   const double failed_before =
       MULTI_COUNTER_store_prefetch_worker_sessions_total
           .get_stats(/*labels=*/{"failed"})
@@ -312,8 +281,8 @@ TEST(WorkerPrefetchSessionTest, FailureWhileWaitingReportsOnceWithoutProbe) {
   ASSERT_EQ(harness.reports.size(), 1U);
   EXPECT_TRUE(harness.reports.front().failed);
   EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 400U);
+  EXPECT_EQ(harness.reports.front().unread_blocks, 1U);
   EXPECT_FALSE(harness.reports.front().probed_present_blocks.has_value());
-  EXPECT_EQ(harness.probe_calls, 0);
   EXPECT_EQ(MULTI_COUNTER_store_prefetch_worker_sessions_total
                 .get_stats(/*labels=*/{"failed"})
                 ->get_value(),
@@ -345,7 +314,6 @@ TEST(WorkerPrefetchSessionTest, ShutdownDuringGetDrainsStatistics) {
   EXPECT_TRUE(harness.reports.front().failed);
   EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 400U);
   EXPECT_EQ(harness.reports.front().stats.requested_blocks, 4U);
-  EXPECT_EQ(harness.probe_calls, 0);
   EXPECT_TRUE(harness.writes.empty());
   EXPECT_EQ(harness.control(PrefetchControl::CONTINUE), 0);
   harness.session->on_closed(/*id=*/1);
@@ -430,7 +398,6 @@ TEST(WorkerPrefetchSessionTest, RemoteCloseDuringGetRetainsStatistics) {
               executed_before + 4);
     EXPECT_EQ(harness.get_calls, 1);
     EXPECT_EQ(harness.close_calls, 1);
-    EXPECT_EQ(harness.probe_calls, 0);
     EXPECT_TRUE(harness.writes.empty());
   }
 }
@@ -461,7 +428,6 @@ TEST(WorkerPrefetchSessionTest, RemoteCloseBeforeWriteReportsFailureOnce) {
   EXPECT_EQ(harness.reports.front().stats.requested_blocks, 4U);
   EXPECT_EQ(harness.get_calls, 1);
   EXPECT_EQ(harness.close_calls, 1);
-  EXPECT_EQ(harness.probe_calls, 0);
   EXPECT_EQ(harness.writes.size(), 1U);
 }
 
@@ -478,10 +444,9 @@ TEST(WorkerPrefetchSessionTest, InvalidGetResultReportsFailure) {
   EXPECT_TRUE(harness.reports.front().failed);
   EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 200U);
   EXPECT_TRUE(harness.writes.empty());
-  EXPECT_EQ(harness.probe_calls, 0);
 }
 
-TEST(WorkerPrefetchSessionTest, WriteFailureReportsWithoutProbe) {
+TEST(WorkerPrefetchSessionTest, WriteFailureReports) {
   SessionHarness harness;
   harness.write_error = true;
   harness.start();
@@ -490,7 +455,6 @@ TEST(WorkerPrefetchSessionTest, WriteFailureReportsWithoutProbe) {
   ASSERT_EQ(harness.reports.size(), 1U);
   EXPECT_TRUE(harness.reports.front().failed);
   EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 400U);
-  EXPECT_EQ(harness.probe_calls, 0);
 }
 
 TEST(WorkerPrefetchSessionTest, ProtocolErrorReportsAccumulatedStatistics) {
@@ -507,7 +471,6 @@ TEST(WorkerPrefetchSessionTest, ProtocolErrorReportsAccumulatedStatistics) {
   ASSERT_EQ(harness.reports.size(), 1U);
   EXPECT_TRUE(harness.reports.front().failed);
   EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 400U);
-  EXPECT_EQ(harness.probe_calls, 0);
 }
 
 TEST(WorkerPrefetchSessionTest, FailedCallbackReportsAccumulatedStatistics) {
@@ -519,10 +482,9 @@ TEST(WorkerPrefetchSessionTest, FailedCallbackReportsAccumulatedStatistics) {
   ASSERT_EQ(harness.reports.size(), 1U);
   EXPECT_TRUE(harness.reports.front().failed);
   EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 400U);
-  EXPECT_EQ(harness.probe_calls, 0);
 }
 
-TEST(WorkerPrefetchSessionTest, UnexpectedClosureReportsWithoutProbe) {
+TEST(WorkerPrefetchSessionTest, UnexpectedClosureReports) {
   SessionHarness harness;
   harness.start();
   ASSERT_TRUE(harness.wait_writes(/*count=*/1));
@@ -531,7 +493,6 @@ TEST(WorkerPrefetchSessionTest, UnexpectedClosureReportsWithoutProbe) {
   ASSERT_EQ(harness.reports.size(), 1U);
   EXPECT_TRUE(harness.reports.front().failed);
   EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 400U);
-  EXPECT_EQ(harness.probe_calls, 0);
 }
 
 TEST(WorkerPrefetchSessionTest, StopDuringGetCompletesAfterWritingResult) {
@@ -558,7 +519,7 @@ TEST(WorkerPrefetchSessionTest, StopDuringGetCompletesAfterWritingResult) {
   EXPECT_FALSE(harness.reports.front().failed);
   EXPECT_EQ(harness.reports.front().stats.get.read_bytes, 400U);
   EXPECT_EQ(harness.writes.size(), 1U);
-  EXPECT_EQ(harness.probe_ids, std::vector<int32_t>({4}));
+  EXPECT_EQ(harness.reports.front().unread_blocks, 1U);
 }
 
 TEST(WorkerPrefetchSessionTest, ExportsBasicMetricsWithoutDiagnostics) {
@@ -578,12 +539,12 @@ TEST(WorkerPrefetchSessionTest, ExportsBasicMetricsWithoutDiagnostics) {
     const double blocks_before =
         COUNTER_VALUE(store_prefetch_worker_hit_blocks_total);
     SessionHarness harness(
-        [enabled](Slice<BlockTransferInfo>& blocks, StoreGetStats* stats) {
-          EXPECT_EQ(stats != nullptr, enabled);
+        [](Slice<BlockTransferInfo>& blocks, StoreGetStats* stats) {
+          EXPECT_NE(stats, nullptr);
           if (stats != nullptr) {
             stats->read_bytes = blocks.size() * 100;
           }
-          return std::vector<uint8_t>(blocks.size(), enabled ? 1 : 0);
+          return std::vector<uint8_t>(blocks.size(), 1);
         },
         /*stats_enabled=*/enabled,
         /*before_close=*/nullptr,
@@ -596,12 +557,11 @@ TEST(WorkerPrefetchSessionTest, ExportsBasicMetricsWithoutDiagnostics) {
     EXPECT_TRUE(wrote);
     EXPECT_TRUE(harness.reports.empty());
     EXPECT_EQ(harness.get_calls, 1);
-    EXPECT_EQ(harness.probe_calls, enabled ? 1 : 0);
     EXPECT_EQ(COUNTER_VALUE(store_prefetch_worker_read_bytes_total),
               bytes_before + (enabled ? 400 : 0));
     EXPECT_EQ(latency->count(), samples_before + 1);
     EXPECT_EQ(COUNTER_VALUE(store_prefetch_worker_hit_blocks_total),
-              blocks_before + (enabled ? 4 : 0));
+              blocks_before + 4);
     EXPECT_EQ(HISTOGRAM_store_prefetch_worker_hit_blocks_per_session.count(),
               blocks_samples_before + 1);
     EXPECT_EQ(

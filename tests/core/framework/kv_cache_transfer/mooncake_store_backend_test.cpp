@@ -26,35 +26,6 @@ namespace xllm {
 
 namespace {
 
-enum class ReplicaKind : uint8_t {
-  MEMORY,
-  NOF,
-  DISK,
-  LOCAL_DISK,
-};
-
-mooncake::Replica::Descriptor make_replica(ReplicaKind kind,
-                                           mooncake::ReplicaStatus status) {
-  mooncake::Replica::Descriptor replica;
-  replica.id = 0;
-  replica.status = status;
-  switch (kind) {
-    case ReplicaKind::MEMORY:
-      replica.descriptor_variant = mooncake::MemoryDescriptor{};
-      break;
-    case ReplicaKind::NOF:
-      replica.descriptor_variant = mooncake::NoFDescriptor{};
-      break;
-    case ReplicaKind::DISK:
-      replica.descriptor_variant = mooncake::DiskDescriptor{};
-      break;
-    case ReplicaKind::LOCAL_DISK:
-      replica.descriptor_variant = mooncake::LocalDiskDescriptor{};
-      break;
-  }
-  return replica;
-}
-
 TEST(MooncakeStoreBackendTest, ValidatesGetBufferByteLimits) {
   int32_t value = 0;
   const size_t max_bytes =
@@ -111,48 +82,6 @@ TEST(MooncakeStoreBackendTest, ValidatesRegistrationRangesBeforeSetup) {
   EXPECT_FALSE(
       internal::unique_ranges({{reinterpret_cast<void*>(UINTPTR_MAX - 7), 8}})
           .has_value());
-}
-
-TEST(MooncakeStoreBackendTest, ReplicaTierFollowsCompleteReadPreference) {
-  constexpr mooncake::ReplicaStatus kComplete =
-      mooncake::ReplicaStatus::COMPLETE;
-  constexpr mooncake::ReplicaStatus kProcessing =
-      mooncake::ReplicaStatus::PROCESSING;
-  const struct {
-    const char* name;
-    std::vector<mooncake::Replica::Descriptor> replicas;
-    MooncakeReplicaTier expected;
-  } cases[] = {
-      {"no replica", {}, MooncakeReplicaTier::MISSING},
-      {"memory",
-       {make_replica(ReplicaKind::MEMORY, kComplete)},
-       MooncakeReplicaTier::MEMORY},
-      {"nof",
-       {make_replica(ReplicaKind::NOF, kComplete)},
-       MooncakeReplicaTier::DISK},
-      {"disk",
-       {make_replica(ReplicaKind::DISK, kComplete)},
-       MooncakeReplicaTier::DISK},
-      {"local disk",
-       {make_replica(ReplicaKind::LOCAL_DISK, kComplete)},
-       MooncakeReplicaTier::DISK},
-      {"memory listed after disk",
-       {make_replica(ReplicaKind::DISK, kComplete),
-        make_replica(ReplicaKind::MEMORY, kComplete)},
-       MooncakeReplicaTier::MEMORY},
-      {"memory still being written",
-       {make_replica(ReplicaKind::MEMORY, kProcessing),
-        make_replica(ReplicaKind::DISK, kComplete)},
-       MooncakeReplicaTier::DISK},
-      {"only incomplete replicas",
-       {make_replica(ReplicaKind::MEMORY, kProcessing),
-        make_replica(ReplicaKind::DISK, mooncake::ReplicaStatus::FAILED)},
-       MooncakeReplicaTier::MISSING},
-  };
-  for (const auto& test_case : cases) {
-    SCOPED_TRACE(test_case.name);
-    EXPECT_EQ(internal::replica_tier(test_case.replicas), test_case.expected);
-  }
 }
 
 }  // namespace

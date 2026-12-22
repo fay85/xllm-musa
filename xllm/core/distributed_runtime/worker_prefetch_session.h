@@ -46,16 +46,16 @@ struct PrefetchWorkerStats final {
   uint64_t get_us = 0;
   uint64_t control_wait_us = 0;
   uint64_t total_us = 0;
-  // Tail after this rank's contiguous hit prefix, including hits read after
-  // the first miss in the last batch but not usable as a prefix.
-  size_t probe_begin_block = 0;
+  // Blocks before the first miss in the returned Get results.
+  size_t prefix_blocks = 0;
 };
 
 struct PrefetchSessionReport final {
   PrefetchWorkerStats stats;
   bool failed = false;
+  size_t unread_blocks = 0;
   size_t probed_blocks = 0;
-  // Empty when probing was skipped on failure or returned an invalid size.
+  // Hits after the first miss, excluding blocks never read.
   std::optional<size_t> probed_present_blocks;
 };
 
@@ -64,7 +64,6 @@ struct PrefetchSessionReport final {
 struct PrefetchSessionCallbacks final {
   std::function<std::vector<uint8_t>(Slice<BlockTransferInfo>&, StoreGetStats*)>
       get;
-  std::function<std::vector<uint8_t>(Slice<BlockTransferInfo>&)> probe;
   std::function<int32_t(brpc::StreamId, const butil::IOBuf&)> write;
   std::function<void(brpc::StreamId)> close;
   std::function<void(const PrefetchSessionReport&)> report;

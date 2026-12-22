@@ -299,17 +299,27 @@ class FakePrefetchEngine final : public Engine {
       uint32_t dp_rank,
       const std::vector<BlockTransferInfo>& blocks) override {
     probe_dp_rank_ = dp_rank;
+    CHECK(!blocks.empty());
+    if (blocks.front().block_type == BlockType::KV) {
+      return folly::makeSemiFuture(
+          kv_hits_.value_or(std::vector<uint8_t>(blocks.size(), 1)));
+    }
     ++probe_count_;
     probed_blocks_ = blocks;
     if (defer_probe_) {
+      defer_probe_ = false;
       probe_promise_ = folly::Promise<std::vector<uint8_t>>();
       return probe_promise_->getSemiFuture();
     }
-    if (probe_hits_override_.has_value()) {
-      return folly::makeSemiFuture(*probe_hits_override_);
+    if (probe_hits_override_) {
+      auto hits = *probe_hits_override_;
+      hits.resize(blocks.size());
+      return folly::makeSemiFuture(std::move(hits));
     }
     return folly::makeSemiFuture(std::vector<uint8_t>(blocks.size(), 1));
   }
+
+  void set_kv_hits(std::vector<uint8_t> hits) { kv_hits_ = std::move(hits); }
 
   void set_probe_hits(std::vector<uint8_t> hits) {
     probe_hits_override_ = std::move(hits);
@@ -506,6 +516,7 @@ class FakePrefetchEngine final : public Engine {
   size_t worker_count_ = 0;
   uint32_t probe_dp_rank_ = 0;
   size_t probe_count_ = 0;
+  std::optional<std::vector<uint8_t>> kv_hits_;
   std::vector<BlockTransferInfo> probed_blocks_;
   std::optional<std::vector<uint8_t>> probe_hits_override_;
   bool defer_probe_ = false;
@@ -2224,9 +2235,9 @@ TEST(HierarchyBlockManagerPoolTest, V41StorePrefetchGatesBothTokenGroups) {
   pool.prefetch_from_storage(
       request,
       [&completed](std::shared_ptr<Request> /*request*/) { completed = true; });
-  // Phase 1 streams KV-only units while probing all candidate SWA blocks.
+  // Phase 1 streams KV while leasing the deepest SWA window.
   EXPECT_EQ(engine.probe_count(), 1u);
-  EXPECT_EQ(engine.probed_blocks().size(), 2u);
+  EXPECT_EQ(engine.probed_blocks().size(), 3u);
   ASSERT_EQ(engine.request().blocks.size(), 2u);
   for (const auto& info : engine.request().blocks) {
     EXPECT_EQ(info.block_type, BlockType::KV);
@@ -5246,7 +5257,7 @@ TEST(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(*c1, PrefetchControl::STOP);
   engine.result()->mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
 
-  // Phase 2 dispatches ONLY 1 LINEAR block for unit 3 (no second probe!).
+  // Mooncake selected unit 3 in the original batch.
   ASSERT_FALSE(completed);
   EXPECT_EQ(engine.probe_count(), 1u);
   ASSERT_EQ(engine.request_count(), 2u);
@@ -5271,7 +5282,7 @@ TEST(HierarchyBlockManagerPoolTest,
 }
 
 TEST(HierarchyBlockManagerPoolTest,
-     KvDisconnectBeforeDeepestLinearPicksDeepestInsideKvPrefixWithoutReprobe) {
+     KvShortReadLeasesDeepestLinearInsideActualPrefix) {
   constexpr int32_t kKvBlockSize = 128;
   constexpr size_t kUnits = 6;
   BlockManagerPool::Options options = make_flat_kv_options();
@@ -5305,9 +5316,10 @@ TEST(HierarchyBlockManagerPoolTest,
   // KV hits only 3 units (misses at unit 4).
   engine.finish_worker(/*worker_index=*/0, /*hit_units=*/3);
 
-  // Without re-probing, Master selects unit 2 (deepest LINEAR <= 3).
+  // The shorter prefix needs a new lease for unit 2.
   ASSERT_FALSE(completed);
-  EXPECT_EQ(engine.probe_count(), 1u);
+  EXPECT_EQ(engine.probe_count(), 2u);
+  EXPECT_EQ(engine.probed_blocks().size(), 3u);
   ASSERT_EQ(engine.request().blocks.size(), 1u);
   EXPECT_TRUE(XXH3Key(engine.request().blocks.front().hash_key) ==
               sequence->block_hashes(kKvBlockSize)[1]);
@@ -5333,8 +5345,8 @@ TEST(HierarchyBlockManagerPoolTest,
   FakePrefetchEngine engine(/*worker_count=*/1,
                             /*timeout_ms=*/-1,
                             /*batch_size=*/2);
-  // 6 units total; SWA blocks 0,1,2 exist, block 3 misses, blocks 4,5 miss.
-  // Deepest complete 2-block window is unit 3 ([1, 3)).
+  // KV ends at unit 4 despite the hit at 6. Slide [3,4] to [2,3].
+  engine.set_kv_hits({1, 1, 1, 1, 0, 1});
   engine.set_defer_probe(true);
   TestHierarchyPool pool(options, &engine);
   auto shutdown =
@@ -5351,8 +5363,16 @@ TEST(HierarchyBlockManagerPoolTest,
   pool.prefetch_from_storage(
       request, [&completed](std::shared_ptr<Request>) { completed = true; });
   ASSERT_NE(engine.result(), nullptr);
-  ASSERT_EQ(engine.probed_blocks().size(), 6u);
-  engine.complete_probe({1, 1, 1, 0, 0, 0});
+  ASSERT_EQ(engine.probed_blocks().size(), 5u);
+  ASSERT_EQ(engine.request().blocks.size(), 4u);
+  const auto swa_hashes = sequence->block_hashes(kBlockSize);
+  EXPECT_TRUE(XXH3Key(engine.probed_blocks().front().hash_key) == swa_hashes[0]);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_TRUE(XXH3Key(engine.probed_blocks()[i + 1].hash_key) == swa_hashes[i]);
+  }
+  engine.complete_probe({0, 0, 1, 1, 0});
+  EXPECT_EQ(engine.probe_count(), 1u);
+  EXPECT_EQ(engine.request().max_useful_blocks->load(), 3u);
 
   // Batch 0 [0..2) -> CONTINUE; Batch 1 [2..4) -> next_unit_begin=4 >= cap(3)
   // -> STOP!
@@ -5367,7 +5387,6 @@ TEST(HierarchyBlockManagerPoolTest,
   // Phase 2 fetches only the 2 SWA blocks for [1, 3) (indices 1 and 2).
   ASSERT_FALSE(completed);
   ASSERT_EQ(engine.request().blocks.size(), 2u);
-  const auto swa_hashes = sequence->block_hashes(kBlockSize);
   EXPECT_TRUE(XXH3Key(engine.request().blocks[0].hash_key) == swa_hashes[1]);
   EXPECT_TRUE(XXH3Key(engine.request().blocks[1].hash_key) == swa_hashes[2]);
 
@@ -5457,8 +5476,7 @@ TEST(HierarchyBlockManagerPoolTest,
   bool completed = false;
   pool.prefetch_from_storage(
       request, [&completed](std::shared_ptr<Request>) { completed = true; });
-  // Only the 2 aligned candidates (256, 512) are probed, and KV is capped to 4
-  // units.
+  // Both aligned candidates are submitted together, capped at 512.
   ASSERT_EQ(engine.probed_blocks().size(), 2u);
   ASSERT_EQ(engine.request().blocks.size(), 4u);
   engine.finish_worker(/*worker_index=*/0, /*hit_units=*/4);

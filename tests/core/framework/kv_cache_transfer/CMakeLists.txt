@@ -68,18 +68,6 @@ cc_test(
 
 cc_test(
   NAME
-    prefetch_tail_probe_test
-  CPU_ONLY
-  SRCS
-    prefetch_tail_probe_test.cpp
-  DEPS
-    :util
-    torch
-    GTest::gtest_main
-)
-
-cc_test(
-  NAME
     reshard_planner_test
   GROUPED
   CPU_ONLY

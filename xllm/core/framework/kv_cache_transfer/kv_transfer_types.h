@@ -35,17 +35,40 @@ struct KVTransferTaskResult {
   KVTransferErrorCode error_code = KVTransferErrorCode::NONE;
 };
 
-// Store Get volume split by the replica tier that served each object. An
-// object whose tier could not be resolved only contributes to read_bytes.
+// Successful reads grouped by the selected replica.
 struct StoreGetStats final {
   uint64_t read_bytes = 0;
   uint64_t memory_objects = 0;
   uint64_t memory_bytes = 0;
   uint64_t disk_objects = 0;
   uint64_t disk_bytes = 0;
-  // Time spent resolving replica tiers before the Get, which is not part of
-  // the data read itself.
+  uint64_t local_objects = 0;
+  uint64_t local_bytes = 0;
+  uint64_t remote_objects = 0;
+  uint64_t remote_bytes = 0;
+  uint64_t location_unknown_objects = 0;
+  // Metadata query inside Mooncake GET.
   uint64_t tier_query_us = 0;
+
+  void record_read(bool from_memory, uint8_t source_location, uint64_t bytes) {
+    read_bytes += bytes;
+    if (source_location == 0) {
+      ++local_objects;
+      local_bytes += bytes;
+    } else if (source_location == 1) {
+      ++remote_objects;
+      remote_bytes += bytes;
+    } else {
+      ++location_unknown_objects;
+    }
+    if (from_memory) {
+      ++memory_objects;
+      memory_bytes += bytes;
+    } else {
+      ++disk_objects;
+      disk_bytes += bytes;
+    }
+  }
 };
 
 }  // namespace xllm
