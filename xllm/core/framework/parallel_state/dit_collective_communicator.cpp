@@ -144,7 +144,8 @@ ProcessGroup* DiTCollectiveCommunicator::create_process_group_by_type(
     // must be distinguishable from missing communication metadata in Python.
     parallel_args_->python_group_layouts_["dit_" + group_type] =
         parallel_info.rank_per_group();
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
+    defined(USE_MUSA)
 #if defined(USE_NPU)
     member_group = std::make_unique<ProcessGroupImpl>(
         dit_subgroup_store(world_store_, group_type, group_id),

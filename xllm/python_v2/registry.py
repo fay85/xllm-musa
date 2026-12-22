@@ -19,6 +19,12 @@ from dataclasses import dataclass
 
 import torch.nn as nn
 
+from xllm.python_v2.model_executor.dit.registry import (
+    DiTPipelineFactory,
+    DiTPipelineRegistration,
+    get_dit_pipeline_factory,
+    register_dit_pipeline,
+)
 from xllm.python_v2.model_executor.execution_context import (
     ConfigurableExecutionMetadataBuilder,
     ExecutionMetadataBuilder,
@@ -95,3 +101,17 @@ def get_model_class(platform: str, model_type: str) -> type[nn.Module]:
             f"{platform}/{model_type}; got {len(registration.models)}"
         )
     return registration.models[0].model_class
+
+
+__all__ = [
+    "DiTPipelineFactory",
+    "DiTPipelineRegistration",
+    "ModelResource",
+    "PipelineRegistration",
+    "build_metadata_builders",
+    "get_dit_pipeline_factory",
+    "get_model_class",
+    "get_pipeline_registration",
+    "register_dit_pipeline",
+    "register_pipeline",
+]

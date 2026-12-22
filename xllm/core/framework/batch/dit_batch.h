@@ -34,6 +34,9 @@ struct DiTBatch {
   }
   size_t size() const { return request_vec_.size(); }
   bool empty() const { return request_vec_.empty(); }
+  const std::vector<std::shared_ptr<DiTRequest>>& requests() const {
+    return request_vec_;
+  }
 
   // prepare forward input
   DiTForwardInput prepare_forward_input();

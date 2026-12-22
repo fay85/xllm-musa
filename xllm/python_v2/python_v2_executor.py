@@ -23,6 +23,12 @@ import torch
 import torch.nn as nn
 
 from xllm.python.model_executor.model_output import ModelOutput
+from xllm.python_v2.model_executor.dit.exceptions import (
+    InvalidRequestError,
+    NumericalOverflowError,
+    ResourceExhaustedError,
+)
+from xllm.python_v2.model_executor.dit.types import DiTPipelineOutput
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import DraftProposal as V2DraftProposal
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
@@ -102,14 +108,7 @@ class PythonV2Executor:
         acl_graph_decode_batch_size_limit: int | None = None,
     ) -> None:
         config = dict(config)
-        native_platform = getattr(sys.modules.get("xllm_runtime"), "platform", None)
-        platform = str(config.get("platform", native_platform) or "").strip()
-        if not platform:
-            raise ValueError("python_v2 platform must be provided by config or native runtime")
-        if native_platform is not None and platform != native_platform:
-            raise ValueError(
-                f"python_v2 platform {platform!r} does not match native runtime platform {native_platform!r}"
-            )
+        platform = _resolve_platform(config)
         config["platform"] = platform
         config.setdefault("device", platform)
         runtime = initialize_runtime(platform)
@@ -215,4 +214,105 @@ class PythonV2Executor:
         return _legacy_output(self.executor.execute(request))
 
 
-__all__ = ["PythonV2Executor"]
+_DIT_GROUP_NAMES: tuple[str, ...] = (
+    "dit_tp",
+    "dit_sp",
+    "dit_cfg",
+    "dit_vae",
+    "dit_text_encoder_tp",
+    "dit_ep",
+    "dit_moe_tp",
+)
+
+
+def _runtime_dit_distributed_groups(device: str) -> dict[str, object]:
+    """Resolve C++-initialized DiT process groups for the platform adapter."""
+    from xllm.python.distributed.collectives import named_group
+
+    groups: dict[str, object] = {}
+    for name in _DIT_GROUP_NAMES:
+        group = named_group(name, device)
+        if group is not None:
+            groups[name] = group
+    return groups
+
+
+def _resolve_platform(config: dict[str, object]) -> str:
+    native_platform = getattr(sys.modules.get("xllm_runtime"), "platform", None)
+    platform = str(config.get("platform", native_platform) or "").strip()
+    if not platform:
+        raise ValueError("python_v2 platform must be provided by config or native runtime")
+    if native_platform is not None and platform != native_platform:
+        raise ValueError(f"python_v2 platform {platform!r} does not match native runtime platform {native_platform!r}")
+    return platform
+
+
+_DIT_RUNTIME_EXCEPTION_MAP: tuple[tuple[type[Exception], str], ...] = (
+    (ResourceExhaustedError, "ResourceExhaustedError"),
+    (InvalidRequestError, "InvalidRequestError"),
+    (NumericalOverflowError, "NumericalOverflowError"),
+)
+
+
+def _dit_runtime_output(output: object) -> object:
+    """Convert DiTPipelineOutput into xllm_dit_runtime.DiTForwardOutput at the C++ ABI boundary."""
+    if not isinstance(output, DiTPipelineOutput):
+        return output
+    runtime_module = sys.modules.get("xllm_dit_runtime")
+    forward_output_cls = getattr(runtime_module, "DiTForwardOutput", None)
+    if forward_output_cls is None:
+        return output
+    result = forward_output_cls()
+    result.tensors = list(output.tensors)
+    result.audio_tensors = list(output.audio_tensors)
+    result.encoded_video = bool(output.encoded_video)
+    return result
+
+
+def _translate_dit_runtime_exception(error: Exception) -> Exception | None:
+    """Map only explicit recoverable DiT domain exceptions to xllm_dit_runtime types at call time."""
+    runtime_module = sys.modules.get("xllm_dit_runtime")
+    if runtime_module is None:
+        return None
+    for domain_type, runtime_attr in _DIT_RUNTIME_EXCEPTION_MAP:
+        if isinstance(error, domain_type):
+            runtime_exc_type = getattr(runtime_module, runtime_attr, None)
+            if isinstance(runtime_exc_type, type) and issubclass(runtime_exc_type, Exception):
+                return runtime_exc_type(str(error))
+            return None
+    return None
+
+
+class PythonV2DiTExecutor:
+    """Package C++ PyDiTExecutor config and dispatch to the selected platform."""
+
+    def __init__(self, config: dict[str, object]) -> None:
+        config = dict(config)
+        platform = _resolve_platform(config)
+        config["platform"] = platform
+        config.setdefault("device", platform)
+        runtime = initialize_runtime(platform)
+        distributed_groups = _runtime_dit_distributed_groups(str(config["device"]))
+        create_dit_executor = getattr(runtime, "create_dit_executor", None)
+        if not callable(create_dit_executor):
+            raise RuntimeError(f"python_v2 platform runtime {platform!r} does not create DiT executors")
+        self.platform = platform
+        self.executor = create_dit_executor(config, distributed_groups=distributed_groups)
+
+    @classmethod
+    def create(cls, config: dict[str, object]) -> PythonV2DiTExecutor:
+        return cls(config)
+
+    @torch.inference_mode()
+    def execute(self, request: object) -> object:
+        try:
+            output = self.executor.execute(request)
+        except (ResourceExhaustedError, InvalidRequestError, NumericalOverflowError) as err:
+            translated = _translate_dit_runtime_exception(err)
+            if translated is not None:
+                raise translated from err
+            raise
+        return _dit_runtime_output(output)
+
+
+__all__ = ["PythonV2DiTExecutor", "PythonV2Executor"]

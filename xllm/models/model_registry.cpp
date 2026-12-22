@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/util/dit_model_discovery.h"
 #include "llm/py_causal_lm.h"
 #include "models.h"
+#include "models/dit/pipelines/qwen_image_21_validator.h"
 
 namespace {
 
@@ -383,6 +384,23 @@ bool ModelRegistry::get_preserve_image_alpha(const std::string& name) {
   return it != registry.end() && it->second.preserve_image_alpha;
 }
 
+void ModelRegistry::register_dit_request_validator(
+    const std::string& name,
+    DiTRequestValidator validator) {
+  get_instance()->model_registry_[name].dit_request_validator =
+      std::move(validator);
+}
+
+DiTRequestValidator ModelRegistry::get_dit_request_validator(
+    const std::string& name) {
+  const auto& registry = get_instance()->model_registry_;
+  const auto it = registry.find(name);
+  if (it == registry.end()) {
+    return nullptr;
+  }
+  return it->second.dit_request_validator;
+}
+
 CausalLMFactory ModelRegistry::get_causallm_factory(const std::string& name) {
   ModelRegistry* instance = get_instance();
 
@@ -595,5 +613,16 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
 
   return nullptr;
 }
+
+REGISTER_DIT_REQUEST_VALIDATOR(QwenImage21Pipeline,
+                               verify_qwen_image_21_params);
+
+#if defined(USE_MUSA)
+// MUSA executes QwenImage21Pipeline via python_v2 rather than compiling the
+// native LibTorch pipeline header, so register its backend and RGBA alpha
+// policy here.
+REGISTER_MODEL_BACKEND(QwenImage21Pipeline, "dit");
+REGISTER_IMAGE_ALPHA_POLICY(QwenImage21Pipeline, true);
+#endif
 
 }  // namespace xllm

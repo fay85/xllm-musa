@@ -1197,8 +1197,10 @@ void WorkerService::GetLastStepResult(
         const auto& dit_output = forward_output.dit_forward_output;
         if (next_tokens.defined() || !dit_output.tensors.empty() ||
             !dit_output.text_output.empty() ||
-            !dit_output.audio_tensors.empty() || enable_eplb ||
-            !forward_output.json_object_errors.empty() ||
+            !dit_output.audio_tensors.empty() ||
+            (dit_output.error_status.has_value() &&
+             !dit_output.error_status->ok()) ||
+            enable_eplb || !forward_output.json_object_errors.empty() ||
             !forward_output.failed_request_ids.empty() ||
             !forward_output.unsafe_request_ids.empty() ||
             !sample_output.mm_dict_vec.empty() ||

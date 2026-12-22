@@ -157,6 +157,10 @@ void DiTRequest::handle_forward_text_output(const std::string& text) {
   output_.text_output.push_back(text);
 }
 
+void DiTRequest::handle_forward_error(Status status) {
+  output_.error_status = std::move(status);
+}
+
 std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
   const DiTGenerationParams& params = state_.generation_params();
   CHECK_EQ(output_.tensors.size(), params.num_images_per_prompt);
@@ -287,9 +291,13 @@ const DiTRequestOutput DiTRequest::generate_output() {
   DiTRequestOutput output;
   output.request_id = request_id_;
   output.service_request_id = service_request_id_;
-  output.status = Status(StatusCode::OK);
   output.finished = finished();
   output.cancelled = cancelled();
+  if (output_.error_status.has_value() && !output_.error_status->ok()) {
+    output.status = *output_.error_status;
+    return output;
+  }
+  output.status = Status(StatusCode::OK);
 
   switch (state_.request_kind()) {
     case DiTRequestKind::kImage:

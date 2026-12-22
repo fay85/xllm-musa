@@ -306,6 +306,8 @@ message DiTForwardOutput {
   repeated string text_output = 2;
   TensorList audio_tensors = 3;
   optional bool encoded_video = 4;
+  optional int32 error_code = 5;
+  optional string error_message = 6;
 }
 
 message DiTGenerationParams {

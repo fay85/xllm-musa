@@ -18,8 +18,10 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/torch.h>
 
+#include <optional>
 #include <thread>
 
+#include "core/distributed_runtime/dit_rpc_body_limit.h"
 #include "dit_executor.h"
 #include "framework/dit_model_context.h"
 #include "framework/parallel_state/parallel_args.h"
@@ -66,6 +68,8 @@ class DiTWorkerImpl : public WorkerImpl {
   int64_t get_active_activation_memory();
 
  private:
+  std::optional<DiTRpcBodyLimit> rpc_body_limit_;
+
   std::unique_ptr<DiTModel> dit_model_;
 
   std::unique_ptr<DiTExecutor> dit_model_executor_;

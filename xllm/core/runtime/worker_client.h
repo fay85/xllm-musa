@@ -49,6 +49,9 @@ class WorkerClient {
   virtual uint64_t forward_input_limit() const {
     return std::numeric_limits<uint64_t>::max();
   }
+  virtual uint64_t forward_output_limit() const {
+    return std::numeric_limits<uint64_t>::max();
+  }
   virtual void cancel_execution() {}
   // Encoder workers create and release their embedding send resources.
   virtual folly::SemiFuture<bool> cancel_embedding_request_async(

@@ -43,6 +43,9 @@ class RemoteWorker : public WorkerClient {
   uint64_t forward_input_limit() const override {
     return channel_->forward_input_limit();
   }
+  uint64_t forward_output_limit() const override {
+    return channel_->forward_output_limit();
+  }
   void cancel_execution() override { channel_->cancel_execution(); }
   explicit RemoteWorker(int32_t global_rank,
                         const std::string& server_address,

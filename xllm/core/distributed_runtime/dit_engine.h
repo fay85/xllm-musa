@@ -18,6 +18,8 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "common/macros.h"
 #include "dist_manager.h"
@@ -41,6 +43,10 @@ class DiTEngine : public Engine {
 
   const runtime::Options& options() const { return options_; }
 
+  uint64_t forward_input_limit() const;
+
+  uint64_t forward_output_limit() const;
+
   bool init();
 
   // return the active activation memory
@@ -59,6 +65,11 @@ class DiTEngine : public Engine {
   std::optional<DiTRpcBodyLimit> rpc_body_limit_;
 
  protected:
+  // For unit tests exercising step() with stub workers without device setup.
+  explicit DiTEngine(std::vector<std::shared_ptr<WorkerClient>> worker_clients)
+      : worker_clients_(std::move(worker_clients)),
+        worker_clients_num_(static_cast<int64_t>(worker_clients_.size())) {}
+
   // worker client which is used for call worker
   // The reason for adding a worker client is to unify the
   // access code for both local and remote workers, thereby

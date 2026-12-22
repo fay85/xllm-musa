@@ -108,6 +108,33 @@ uint64_t forward_rpc_envelope_size(uint64_t max_body_size) {
          2 * length_size;
 }
 
+uint64_t forward_output_rpc_envelope_size(uint64_t max_body_size) {
+  brpc::policy::RpcMeta meta;
+  meta.mutable_response()->set_error_code(0);
+  meta.set_correlation_id(std::numeric_limits<int64_t>::min());
+  meta.set_compress_type(brpc::COMPRESS_TYPE_NONE);
+
+  // ForwardOutput wraps DiTForwardOutput -> TensorList -> Tensor ->
+  // TensorContents. Bound fixed metadata (prepared_token=-1, encoded_video,
+  // datatype string, and up to 6 int64 shape dims) plus 5 nested length tags.
+  using WireFormat = google::protobuf::internal::WireFormatLite;
+  const uint64_t length_size =
+      google::protobuf::io::CodedOutputStream::VarintSize64(max_body_size);
+  constexpr uint64_t kDiTOutputFixedMetadataBytes = 11 + 2 + 10 + 62;
+  return meta.ByteSizeLong() + kDiTOutputFixedMetadataBytes +
+         WireFormat::TagSize(proto::ForwardOutput::kDitForwardOutputFieldNumber,
+                             WireFormat::TYPE_MESSAGE) +
+         WireFormat::TagSize(proto::DiTForwardOutput::kTensorsFieldNumber,
+                             WireFormat::TYPE_MESSAGE) +
+         WireFormat::TagSize(proto::TensorList::kTensorsFieldNumber,
+                             WireFormat::TYPE_MESSAGE) +
+         WireFormat::TagSize(proto::Tensor::kContentsFieldNumber,
+                             WireFormat::TYPE_MESSAGE) +
+         WireFormat::TagSize(proto::TensorContents::kFp32ContentsFieldNumber,
+                             WireFormat::TYPE_BYTES) +
+         5 * length_size;
+}
+
 }  // namespace
 
 bool CommChannel::init_brpc(const std::string& server_address) {
@@ -125,6 +152,11 @@ bool CommChannel::init_brpc(const std::string& server_address) {
   // in this budget leaves a small additional safety margin.
   forward_input_limit_ =
       max_body_size > envelope_size ? max_body_size - envelope_size : 0;
+  const uint64_t output_envelope_size =
+      forward_output_rpc_envelope_size(max_body_size);
+  forward_output_limit_ = max_body_size > output_envelope_size
+                              ? max_body_size - output_envelope_size
+                              : 0;
   options_.connection_type = "pooled";
   options_.timeout_ms = -1;
   options_.connect_timeout_ms = -1;

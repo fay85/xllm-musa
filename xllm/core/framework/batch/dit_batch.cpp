@@ -151,6 +151,12 @@ DiTForwardInput DiTBatch::prepare_forward_input() {
 }
 
 void DiTBatch::process_forward_output(const DiTForwardOutput& output) {
+  if (output.error_status.has_value() && !output.error_status->ok()) {
+    for (auto& request : request_vec_) {
+      request->handle_forward_error(*output.error_status);
+    }
+    return;
+  }
   // Text diffusion models produce text output directly.
   if (!output.text_output.empty()) {
     CHECK(request_vec_.size() == output.text_output.size());

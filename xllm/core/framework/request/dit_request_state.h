@@ -18,13 +18,16 @@ limitations under the License.
 
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "dit_input_sources.h"
-#include "dit_request_output.h"
+#include "core/common/types.h"
+#include "core/framework/request/dit_input_sources.h"
+#include "core/framework/request/dit_request_output.h"
 
 namespace xllm {
 
@@ -165,6 +168,22 @@ struct DiTInputParams {
   // Transcript of the prompt audio (for duration estimation).
   std::string audio_prompt_text;
 };
+
+struct DiTModelValidationOptions {
+  DiTRequestKind request_kind = DiTRequestKind::kImage;
+  int32_t sp_size = 1;
+  int32_t vae_size = 1;
+  int64_t dit_vae_image_size = 1048576;
+  bool dit_enable_text_encoder = true;
+  bool use_python_v2 = false;
+  uint64_t max_input_payload_bytes = std::numeric_limits<uint64_t>::max();
+  uint64_t max_output_payload_bytes = std::numeric_limits<uint64_t>::max();
+};
+
+using DiTRequestValidator = std::function<bool(const DiTInputParams&,
+                                               const DiTGenerationParams&,
+                                               const DiTModelValidationOptions&,
+                                               Status&)>;
 
 struct DiTRequestState {
  public:

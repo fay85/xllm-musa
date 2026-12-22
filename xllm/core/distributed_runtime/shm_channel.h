@@ -32,6 +32,21 @@ class ShmChannel : public CommChannel {
     return enable_shm_ ? input_shm_manager_->size()
                        : CommChannel::forward_input_limit();
   }
+  uint64_t forward_output_limit() const override {
+    if (!enable_shm_) {
+      return CommChannel::forward_output_limit();
+    }
+    if (!output_shm_manager_) {
+      return 0;
+    }
+    // Covers ControlMetadata, RawOutputLayoutHeader, empty auxiliary vectors,
+    // and single-tensor DiTForwardOutput metadata.
+    constexpr uint64_t kShmForwardOutputEnvelopeBytes = 512;
+    const uint64_t shm_size = output_shm_manager_->size();
+    return shm_size > kShmForwardOutputEnvelopeBytes
+               ? shm_size - kShmForwardOutputEnvelopeBytes
+               : 0;
+  }
   void cancel_execution() override {
     if (input_shm_manager_) {
       input_shm_manager_->cancel();

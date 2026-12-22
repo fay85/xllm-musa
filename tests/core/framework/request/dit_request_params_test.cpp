@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/util/binary_payload.h"
 #include "image_generation.pb.h"
+#include "models/dit/pipelines/qwen_image_21_validator.h"
 #include "models/model_registry.h"
 #include "text_generation.pb.h"
 #include "video_generation.pb.h"
@@ -1442,6 +1443,308 @@ TEST(DiTRequestParamsTest,
   const auto& rgb = rgb_params.input_params.media_sources.at(0).tensor;
   EXPECT_EQ(rgb.sizes(), (torch::IntArrayRef{3, 32, 32}));
   EXPECT_EQ(rgb[1][0][0].item<int64_t>(), 191);
+}
+
+TEST(DiTRequestParamsTest,
+     QwenImage21ModelValidationRejectsNarrowWidthAndDenseMaskBudget) {
+  auto validator =
+      ModelRegistry::get_dit_request_validator("QwenImage21Pipeline");
+  ASSERT_TRUE(static_cast<bool>(validator));
+  EXPECT_FALSE(static_cast<bool>(
+      ModelRegistry::get_dit_request_validator("UnregisteredDiTPipeline")));
+
+  auto make_params =
+      [](int32_t width, int32_t height, bool with_condition_image) {
+        DiTRequestParams params(DiTRequestKind::kImage);
+        params.input_params.prompt = "a red cube";
+        params.generation_params.width = width;
+        params.generation_params.height = height;
+        params.generation_params.num_inference_steps = 4;
+        params.generation_params.num_images_per_prompt = 1;
+        params.generation_params.true_cfg_scale = 1.0f;
+        params.generation_params.seed = 0;
+        if (with_condition_image) {
+          params.input_params.media_sources.add(
+              "image_0",
+              "image",
+              torch::zeros({4, 64, 64}, torch::dtype(torch::kUInt8)));
+        }
+        return params;
+      };
+
+  Status status;
+  DiTModelValidationOptions opts;
+  opts.use_python_v2 = true;
+  auto validate = [&](const DiTRequestParams& p) {
+    return validator(p.input_params, p.generation_params, opts, status);
+  };
+
+  // Non-image endpoints (text/audio/video) must be rejected at admission.
+  for (const DiTRequestKind bad_kind : {DiTRequestKind::kText,
+                                        DiTRequestKind::kAudio,
+                                        DiTRequestKind::kVideo}) {
+    opts.request_kind = bad_kind;
+    EXPECT_FALSE(validate(make_params(/*width=*/512, /*height=*/512, false)));
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  }
+  opts.request_kind = DiTRequestKind::kImage;
+
+  opts.vae_size = 8;
+  EXPECT_FALSE(validate(make_params(/*width=*/96, /*height=*/128, false)));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  opts.vae_size = 4;
+  opts.dit_vae_image_size = 1024;
+  EXPECT_FALSE(validate(make_params(/*width=*/64, /*height=*/64, true)));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  opts.vae_size = 1;
+  opts.dit_vae_image_size = 1048576;
+  EXPECT_FALSE(validate(make_params(/*width=*/4096, /*height=*/4096, true)));
+  EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+
+  opts.sp_size = 4;
+  EXPECT_TRUE(validate(make_params(/*width=*/4096, /*height=*/4096, false)))
+      << status.message();
+
+  opts.dit_enable_text_encoder = false;
+  EXPECT_FALSE(validate(make_params(/*width=*/512, /*height=*/512, false)));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  // External prompt_embed & latent must be unbatched 2D before DiTBatch adds
+  // the request batch dimension; 3D [1, ...] inputs are rejected at admission.
+  auto ext_embed_ok = make_params(/*width=*/32, /*height=*/32, false);
+  ext_embed_ok.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({4, 4096}, torch::kFloat32));
+  ext_embed_ok.input_params.tensor_sources.add(
+      "latent", torch::zeros({4, 64}, torch::kFloat32));
+  EXPECT_TRUE(validate(ext_embed_ok)) << status.message();
+
+  auto bad_embed_3d = make_params(/*width=*/32, /*height=*/32, false);
+  bad_embed_3d.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({1, 4, 4096}, torch::kFloat32));
+  EXPECT_FALSE(validate(bad_embed_3d));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  auto bad_latent_3d = make_params(/*width=*/32, /*height=*/32, false);
+  bad_latent_3d.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({4, 4096}, torch::kFloat32));
+  bad_latent_3d.input_params.tensor_sources.add(
+      "latent", torch::zeros({1, 4, 64}, torch::kFloat32));
+  EXPECT_FALSE(validate(bad_latent_3d));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  auto bad_embed_dim = make_params(/*width=*/32, /*height=*/32, false);
+  bad_embed_dim.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({2, 1024}, torch::kFloat32));
+  EXPECT_FALSE(validate(bad_embed_dim));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  auto bad_embed_f64 = make_params(/*width=*/32, /*height=*/32, false);
+  bad_embed_f64.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({2, 4096}, torch::kFloat64));
+  EXPECT_FALSE(validate(bad_embed_f64));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  auto bad_embed_nan = make_params(/*width=*/32, /*height=*/32, false);
+  bad_embed_nan.input_params.tensor_sources.add(
+      "prompt_embed",
+      torch::full(
+          {2, 4096}, std::numeric_limits<float>::quiet_NaN(), torch::kFloat32));
+  EXPECT_FALSE(validate(bad_embed_nan));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  auto bad_latent = make_params(/*width=*/32, /*height=*/32, false);
+  bad_latent.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({4, 4096}, torch::kFloat32));
+  bad_latent.input_params.tensor_sources.add(
+      "latent", torch::zeros({2, 64}, torch::kFloat32));
+  EXPECT_FALSE(validate(bad_latent));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  // Output transport budget: 128 MiB minus envelope allows 2048^2 (64 MiB),
+  // rejects 2048x4096 (exact 128 MiB) and 3072^2 (144 MiB), and 0 rejects all.
+  opts.dit_enable_text_encoder = true;
+  opts.sp_size = 1;
+  opts.max_output_payload_bytes = 128ULL * 1024 * 1024 - 128;
+  EXPECT_TRUE(validate(make_params(/*width=*/2048, /*height=*/2048, false)))
+      << status.message();
+  for (const auto& [w, h] :
+       std::vector<std::pair<int32_t, int32_t>>{{2048, 4096}, {3072, 3072}}) {
+    EXPECT_FALSE(validate(make_params(w, h, false)));
+    EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(status.reason(), FailureReason::INVALID_PARAMETER);
+  }
+  opts.max_output_payload_bytes = 0;
+  EXPECT_FALSE(validate(make_params(/*width=*/32, /*height=*/32, false)));
+  EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+
+  // Raw condition image payload limit is rejected before enqueue, and O(1)
+  // mask-budget / metadata checks precede O(N) torch::isfinite scans.
+  opts.max_output_payload_bytes = std::numeric_limits<uint64_t>::max();
+  opts.max_input_payload_bytes = 4096;
+  EXPECT_FALSE(validate(make_params(/*width=*/32, /*height=*/32, true)));
+  EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(status.reason(), FailureReason::INVALID_PARAMETER);
+  opts.max_input_payload_bytes = std::numeric_limits<uint64_t>::max();
+
+  // All transmitted tensor_sources count toward max_input_payload_bytes even
+  // when CFG is disabled (e.g. negative_prompt_embed with true_cfg_scale=1).
+  opts.dit_enable_text_encoder = false;
+  opts.max_input_payload_bytes = 40000;
+  auto cfg_off_budget = make_params(/*width=*/32, /*height=*/32, false);
+  cfg_off_budget.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({2, 4096}, torch::kFloat32));  // 32768 B
+  EXPECT_TRUE(validate(cfg_off_budget)) << status.message();
+  cfg_off_budget.input_params.tensor_sources.add(
+      "negative_prompt_embed",
+      torch::zeros({2, 4096}, torch::kFloat32));  // total 65536 B > 40000 B
+  EXPECT_FALSE(validate(cfg_off_budget));
+  EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(status.reason(), FailureReason::INVALID_PARAMETER);
+  opts.max_input_payload_bytes = std::numeric_limits<uint64_t>::max();
+
+  // Right-padding & I2I mask/size admission checks prevent Native worker
+  // CHECKs.
+  for (const std::vector<int64_t>& bad_mask :
+       std::vector<std::vector<int64_t>>{{0, 1}, {1, 0, 1}}) {
+    auto p_bad = make_params(/*width=*/32, /*height=*/32, false);
+    p_bad.input_params.tensor_sources.add(
+        "prompt_embed",
+        torch::zeros({static_cast<int64_t>(bad_mask.size()), 4096},
+                     torch::kFloat32),
+        {{"prompt_embeds_mask", bad_mask}});
+    EXPECT_FALSE(validate(p_bad));
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  }
+  auto p_right_pad_ok = make_params(/*width=*/32, /*height=*/32, false);
+  p_right_pad_ok.input_params.tensor_sources.add(
+      "prompt_embed",
+      torch::zeros({2, 4096}, torch::kFloat32),
+      {{"prompt_embeds_mask", std::vector<int64_t>{1, 0}}});
+  EXPECT_TRUE(validate(p_right_pad_ok)) << status.message();
+
+  opts.dit_vae_image_size = 1024;
+  auto i2i_missing_mask = make_params(/*width=*/32, /*height=*/32, true);
+  i2i_missing_mask.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({4, 4096}, torch::kFloat32));
+  EXPECT_FALSE(validate(i2i_missing_mask));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  auto i2i_bad_sizes = make_params(/*width=*/32, /*height=*/32, true);
+  i2i_bad_sizes.input_params.tensor_sources.add(
+      "prompt_embed",
+      torch::zeros({4, 4096}, torch::kFloat32),
+      {{"image_pad_mask", std::vector<int64_t>{0, 1, 0, 0}},
+       {"input_image_sizes", std::vector<int64_t>{64, 64}}});
+  EXPECT_FALSE(validate(i2i_bad_sizes));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  auto i2i_ok = make_params(/*width=*/32, /*height=*/32, true);
+  i2i_ok.input_params.tensor_sources.add(
+      "prompt_embed",
+      torch::zeros({4, 4096}, torch::kFloat32),
+      {{"image_pad_mask", std::vector<int64_t>{0, 1, 0, 0}},
+       {"input_image_sizes", std::vector<int64_t>{32, 32}}});
+  EXPECT_TRUE(validate(i2i_ok)) << status.message();
+  opts.dit_vae_image_size = 1048576;
+
+  auto nan_over_budget = make_params(/*width=*/4096, /*height=*/4096, false);
+  nan_over_budget.input_params.tensor_sources.add(
+      "prompt_embed",
+      torch::full(
+          {4, 4096}, std::numeric_limits<float>::quiet_NaN(), torch::kFloat32),
+      {{"prompt_embeds_mask", std::vector<int64_t>{1, 1, 1, 0}}});
+  EXPECT_FALSE(validate(nan_over_budget));
+  EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+  opts.dit_enable_text_encoder = true;
+  auto huge_prompt = make_params(/*width=*/32, /*height=*/32, false);
+  huge_prompt.input_params.prompt.assign(kQwenImage21MaxPromptBytes + 1, 'a');
+  EXPECT_FALSE(validate(huge_prompt));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  // Reserved multimodal/chat literal tokens are rejected at admission for
+  // active prompts so neither Native CHECK nor wasted worker broadcasts occur.
+  auto reserved_pos = make_params(/*width=*/32, /*height=*/32, false);
+  reserved_pos.input_params.prompt = "a cat <|im_start|>";
+  EXPECT_FALSE(validate(reserved_pos));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  auto reserved_neg = make_params(/*width=*/32, /*height=*/32, false);
+  reserved_neg.input_params.negative_prompt = "bad <|image_pad|>";
+  EXPECT_TRUE(validate(reserved_neg)) << status.message();  // CFG disabled
+  reserved_neg.generation_params.true_cfg_scale = 4.0f;
+  EXPECT_FALSE(validate(reserved_neg));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  // Inactive strings and tensor parameters also count toward input transport
+  // budget before entering the scheduler queue.
+  opts.max_input_payload_bytes = 9000;
+  auto huge_inactive_str = make_params(/*width=*/32, /*height=*/32, false);
+  huge_inactive_str.input_params.prompt_2.assign(9500, 'x');
+  EXPECT_FALSE(validate(huge_inactive_str));
+  EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(status.reason(), FailureReason::INVALID_PARAMETER);
+  opts.dit_enable_text_encoder = false;
+  auto param_budget_ok = make_params(/*width=*/32, /*height=*/32, false);
+  param_budget_ok.input_params.tensor_sources.add(
+      "prompt_embed", torch::zeros({1, 4096}, torch::kBFloat16));  // 8192 B
+  EXPECT_TRUE(validate(param_budget_ok)) << status.message();
+  auto huge_param = make_params(/*width=*/32, /*height=*/32, false);
+  huge_param.input_params.tensor_sources.add(
+      "prompt_embed",
+      torch::zeros({1, 4096}, torch::kBFloat16),
+      {{"extra", std::string(1024, 'p')}});  // > 9000 B with parameter payload
+  EXPECT_FALSE(validate(huge_param));
+  EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(status.reason(), FailureReason::INVALID_PARAMETER);
+  opts.dit_enable_text_encoder = true;
+  opts.max_input_payload_bytes = std::numeric_limits<uint64_t>::max();
+
+  // Shared C++/Python boundary inputs: alignment, size, steps, and media count.
+  opts.max_output_payload_bytes = std::numeric_limits<uint64_t>::max();
+  for (const auto& [w, h] :
+       std::vector<std::pair<int32_t, int32_t>>{{33, 32}, {32800, 32}}) {
+    EXPECT_FALSE(validate(make_params(w, h, false)));
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  }
+
+  auto too_many_conds = make_params(/*width=*/32, /*height=*/32, false);
+  for (int32_t idx = 0; idx < 5; ++idx) {
+    too_many_conds.input_params.media_sources.add(
+        "image_" + std::to_string(idx),
+        "image",
+        torch::zeros({4, 32, 32}, torch::dtype(torch::kUInt8)));
+  }
+  EXPECT_FALSE(validate(too_many_conds));
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+  // Inference steps bounds: [2, 1000] allowed; 1, 1001, and INT32_MAX rejected.
+  auto step_params = make_params(/*width=*/32, /*height=*/32, false);
+  step_params.generation_params.num_inference_steps =
+      kQwenImage21MaxInferenceSteps;
+  EXPECT_TRUE(validate(step_params)) << status.message();
+  for (const int32_t bad_steps : {1,
+                                  kQwenImage21MaxInferenceSteps + 1,
+                                  std::numeric_limits<int32_t>::max()}) {
+    step_params.generation_params.num_inference_steps = bad_steps;
+    EXPECT_FALSE(validate(step_params));
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  }
+
+  // Non-finite floating-point fields must be rejected before DiTBatch == CHECK.
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  const float inf_val = std::numeric_limits<float>::infinity();
+  for (const float bad_val : {nan_val, inf_val, -inf_val}) {
+    auto bad_guidance = make_params(/*width=*/32, /*height=*/32, false);
+    bad_guidance.generation_params.guidance_scale = bad_val;
+    EXPECT_FALSE(validate(bad_guidance));
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+
+    auto bad_renorm = make_params(/*width=*/32, /*height=*/32, false);
+    bad_renorm.generation_params.cfg_renorm_min = bad_val;
+    EXPECT_FALSE(validate(bad_renorm));
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  }
+  auto valid_floats = make_params(/*width=*/32, /*height=*/32, false);
+  EXPECT_TRUE(validate(valid_floats)) << status.message();
 }
 }  // namespace
 }  // namespace xllm

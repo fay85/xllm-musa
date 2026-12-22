@@ -2961,24 +2961,57 @@ TEST(BatchTest, DiTVideoFormatSurvivesWorkerTransport) {
     ASSERT_TRUE(reader.raw_output_read(shared, std::chrono::seconds(3)));
     EXPECT_EQ(shared.dit_forward_output.encoded_video, encoded);
     EXPECT_TRUE(shared.dit_forward_output.has_mp4_payload());
+    EXPECT_FALSE(shared.dit_forward_output.error_status.has_value());
   }
 
-  // Ordinary image tensors must remain readable by v4 readers.
+  // v7 error-only roundtrips (RESOURCE_EXHAUSTED and UNKNOWN) followed by a
+  // normal v4 tensor on the same SHM segment and reused RawForwardOutput.
+  uint64_t tag = 0;
+  RawForwardOutput reused;
+  const std::vector<Status> err_cases = {
+      Status(StatusCode::RESOURCE_EXHAUSTED,
+             "mask budget exceeded",
+             FailureReason::INVALID_PARAMETER),
+      Status(StatusCode::UNKNOWN, "decoded output contains NaN"),
+  };
+  for (const Status& expected : err_cases) {
+    DiTForwardOutput err_dit;
+    err_dit.error_status = expected;
+    ASSERT_TRUE(writer.raw_output_write(
+        {}, {}, {}, {}, {}, {}, {}, err_dit, {}, -1, {}, {}, {}, {}, {}, {}));
+    std::memcpy(&tag,
+                static_cast<const char*>(writer.base_address()) +
+                    sizeof(ControlMetadata),
+                sizeof(tag));
+    EXPECT_EQ(tag, 0x584C4C4F00000007ULL);
+    ASSERT_TRUE(reader.raw_output_read(reused, std::chrono::seconds(3)));
+    ASSERT_TRUE(reused.dit_forward_output.error_status.has_value());
+    EXPECT_EQ(reused.dit_forward_output.error_status->code(), expected.code());
+    EXPECT_EQ(reused.dit_forward_output.error_status->reason(),
+              expected.reason());
+    EXPECT_EQ(reused.dit_forward_output.error_status->message(),
+              expected.message());
+    EXPECT_TRUE(reused.dit_forward_output.tensors.empty());
+    EXPECT_FALSE(reused.dit_forward_output.encoded_video);
+  }
+
+  // Ordinary image tensors must remain readable by v4 readers and clear any
+  // prior error_status on the reused RawForwardOutput.
   dit.encoded_video = false;
+  dit.error_status.reset();
   dit.tensors = {torch::zeros({1, 3, 4, 4}, torch::kUInt8)};
   ASSERT_TRUE(writer.raw_output_write(
       {}, {}, {}, {}, {}, {}, {}, dit, {}, -1, {}, {}, {}, {}, {}, {}));
-  uint64_t tag;
   std::memcpy(
       &tag,
       static_cast<const char*>(writer.base_address()) + sizeof(ControlMetadata),
       sizeof(tag));
   EXPECT_EQ(tag, 0x584C4C4F00000004ULL);
-  RawForwardOutput image;
-  ASSERT_TRUE(reader.raw_output_read(image, std::chrono::seconds(3)));
-  EXPECT_FALSE(image.dit_forward_output.encoded_video);
-  ASSERT_EQ(image.dit_forward_output.tensors.size(), 1u);
-  EXPECT_TRUE(torch::equal(image.dit_forward_output.tensors.front(),
+  ASSERT_TRUE(reader.raw_output_read(reused, std::chrono::seconds(3)));
+  EXPECT_FALSE(reused.dit_forward_output.error_status.has_value());
+  EXPECT_FALSE(reused.dit_forward_output.encoded_video);
+  ASSERT_EQ(reused.dit_forward_output.tensors.size(), 1u);
+  EXPECT_TRUE(torch::equal(reused.dit_forward_output.tensors.front(),
                            dit.tensors.front()));
 }
 

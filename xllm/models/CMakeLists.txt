@@ -16,6 +16,7 @@ cc_library(
     model_registry.h
     speech_model.h
     models.h
+    dit/pipelines/qwen_image_21_validator.h
     dit/utils/lanczos_resample.h
     $<$<BOOL:${USE_NPU}>:dit/utils/dit_block_weight_manager.h>
     py_model_helper.h
@@ -23,6 +24,7 @@ cc_library(
     cp_capability.cpp
     model_registry.cpp
     $<$<BOOL:${USE_MLU}>:llm/mlu/deepseek_v41_dspark_quant_args.cpp>
+    dit/pipelines/qwen_image_21_validator.cpp
     dit/utils/lanczos_resample.cpp
     $<$<BOOL:${USE_NPU}>:dit/utils/dit_block_weight_manager.cpp>
     vlm/utils/multimodal_utils.cpp

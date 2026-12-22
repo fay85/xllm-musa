@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/model/dit_model.h"
 #include "core/framework/model_context.h"
 #include "core/framework/parallel_state/linear_attention_parallel.h"
+#include "core/framework/request/dit_request_state.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/util/json_reader.h"
 #include "core/util/type_traits.h"  // IWYU pragma: keep
@@ -96,6 +97,7 @@ struct ModelMeta {
   TokenizerArgsLoader tokenizer_args_loader;
   LinearHeadSharding linear_head_sharding = LinearHeadSharding::ATTENTION_TP;
   bool preserve_image_alpha = false;
+  DiTRequestValidator dit_request_validator;
 };
 
 // Model registry is a singleton class that registers all models with the
@@ -119,6 +121,13 @@ class ModelRegistry {
 
   // Read-only query by the server's registered model type, not a public alias.
   static bool get_preserve_image_alpha(const std::string& name);
+
+  // Register model-specific DiT admission validator invoked by DiTMaster before
+  // scheduling; absent validators accept generic DiT requests as-is.
+  static void register_dit_request_validator(const std::string& name,
+                                             DiTRequestValidator validator);
+
+  static DiTRequestValidator get_dit_request_validator(const std::string& name);
 
   static void register_model_backend(const std::string& name,
                                      const std::string& backend);
@@ -259,6 +268,16 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context);
                                                          PreserveAlpha);       \
     return true;                                                               \
   }();                                                                         \
+  }
+
+#define REGISTER_DIT_REQUEST_VALIDATOR(ModelType, Validator)                 \
+  namespace {                                                                \
+  [[maybe_unused]] const bool ModelType##_dit_request_validator_registered = \
+      [] {                                                                   \
+        ::xllm::ModelRegistry::register_dit_request_validator(#ModelType,    \
+                                                              Validator);    \
+        return true;                                                         \
+      }();                                                                   \
   }
 
 #define REGISTER_MODEL_BACKEND_WITH_VARNAME(VarName, ModelType, Backend) \

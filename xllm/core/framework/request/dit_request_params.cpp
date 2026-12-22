@@ -19,7 +19,6 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 #include <utility>
-#include <variant>
 
 #include "core/common/instance_name.h"
 #include "core/common/metrics.h"

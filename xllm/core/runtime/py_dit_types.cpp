@@ -21,15 +21,31 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "core/framework/multimodal/py_video_backend.h"
+#include "core/framework/request/dit_input_sources.h"
 #include "core/framework/tokenizer/tokenizer.h"
 #include "core/runtime/dit_forward_params.h"
 
 namespace py = pybind11;
 namespace xllm {
+
+namespace {
+
+py::dict tensor_parameters_to_py_dict(const TensorParameters& parameters) {
+  py::dict result;
+  for (const auto& [key, value] : parameters) {
+    result[py::str(key)] = std::visit(
+        [](const auto& item) -> py::object { return py::cast(item); }, value);
+  }
+  return result;
+}
+
+}  // namespace
 
 void bind_dit_generation_params(py::module_& module) {
   if (py::detail::get_type_info(typeid(DiTGenerationParams), false) !=
@@ -92,12 +108,43 @@ void ensure_xllm_dit_runtime_module() {
   py::object object = py::module_::import("types").attr("ModuleType")(name);
   py::module_ module = py::reinterpret_borrow<py::module_>(object);
   bind_dit_generation_params(module);
+  py::class_<NamedTensor>(module, "NamedTensor")
+      .def_readonly("name", &NamedTensor::name)
+      .def_readonly("tensor", &NamedTensor::tensor)
+      .def_property_readonly("parameters", [](const NamedTensor& source) {
+        return tensor_parameters_to_py_dict(source.parameters);
+      });
+  py::class_<MediaNamedTensor>(module, "MediaNamedTensor")
+      .def_readonly("name", &MediaNamedTensor::name)
+      .def_readonly("modality", &MediaNamedTensor::modality)
+      .def_readonly("tensor", &MediaNamedTensor::tensor)
+      .def_property_readonly("parameters", [](const MediaNamedTensor& source) {
+        return tensor_parameters_to_py_dict(source.parameters);
+      });
   py::class_<DiTForwardInput>(module, "DiTForwardInput")
       .def(py::init<>())
       .def_readwrite("batch_size", &DiTForwardInput::batch_size)
       .def_readwrite("prompts", &DiTForwardInput::prompts)
       .def_readwrite("negative_prompts", &DiTForwardInput::negative_prompts)
       .def_readwrite("generation_params", &DiTForwardInput::generation_params)
+      .def_property_readonly("media_sources",
+                             [](const DiTForwardInput& input) {
+                               return input.media_sources.entries();
+                             })
+      .def("has_tensor_source",
+           [](const DiTForwardInput& input, const std::string& name) {
+             return input.tensor_sources.contains(name);
+           })
+      .def("get_tensor_source",
+           [](const DiTForwardInput& input,
+              const std::string& name) -> std::optional<NamedTensor> {
+             const std::optional<NamedTensorConstRef> source =
+                 input.tensor_sources.get_named_tensor(name);
+             if (!source.has_value()) {
+               return std::nullopt;
+             }
+             return source->get();
+           })
       .def_property_readonly("prompt_embeds",
                              [](const DiTForwardInput& input) {
                                return input.tensor_sources.get("prompt_embed");
@@ -118,11 +165,33 @@ void ensure_xllm_dit_runtime_module() {
       .def_readwrite("audio_tensors", &DiTForwardOutput::audio_tensors);
   // Reuse the already resolved tokenizer; no second tokenizer/config download.
   py::class_<Tokenizer, std::shared_ptr<Tokenizer>>(module, "Tokenizer")
-      .def("encode", [](const Tokenizer& tokenizer, const std::string& text) {
-        std::vector<int32_t> ids;
-        CHECK(tokenizer.encode(text, &ids, /*add_special_tokens=*/false));
-        return ids;
-      });
+      .def("encode",
+           [](const Tokenizer& tokenizer, const std::string& text) {
+             std::vector<int32_t> ids;
+             CHECK(tokenizer.encode(text, &ids, /*add_special_tokens=*/false));
+             return ids;
+           })
+      .def("token_to_id",
+           [](const Tokenizer& tokenizer, const std::string& token) {
+             return tokenizer.token_to_id(token);
+           })
+      .def("vocab_size", &Tokenizer::vocab_size);
+  auto add_exception =
+      [&module](const char* full_name, const char* attr_name, PyObject* base) {
+        py::object exc = py::reinterpret_steal<py::object>(
+            PyErr_NewException(full_name, base, nullptr));
+        CHECK(exc) << "Failed to create Python exception type " << full_name;
+        module.attr(attr_name) = exc;
+      };
+  add_exception("xllm_dit_runtime.InvalidRequestError",
+                "InvalidRequestError",
+                PyExc_ValueError);
+  add_exception("xllm_dit_runtime.ResourceExhaustedError",
+                "ResourceExhaustedError",
+                PyExc_ValueError);
+  add_exception("xllm_dit_runtime.NumericalOverflowError",
+                "NumericalOverflowError",
+                PyExc_ArithmeticError);
   modules[name] = module;
 }
 

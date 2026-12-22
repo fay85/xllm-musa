@@ -44,6 +44,7 @@ class __attribute__((visibility("hidden"))) PyDiTExecutor final
   torch::Device device_;
   std::string dtype_;
   std::string model_type_;
+  bool use_v2_ = false;
   pybind11::object py_executor_;
 };
 

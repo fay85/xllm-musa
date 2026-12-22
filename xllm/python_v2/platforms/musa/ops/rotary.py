@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import torch
@@ -88,13 +89,35 @@ class PartialRotaryEmbedding(nn.Module):
         super().__init__()
         if rotary_dim <= 0 or rotary_dim % 2 or rotary_dim > head_dim:
             raise ValueError("partial rotary dimension must be positive, even, and within head_dim")
+        if max_position <= 0:
+            raise ValueError(f"max_position must be positive, got {max_position}")
+        if not math.isfinite(rope_theta) or rope_theta <= 0.0:
+            raise ValueError(f"rope_theta must be positive and finite, got {rope_theta}")
         self.head_dim = head_dim
         self.rotary_dim = rotary_dim
-        self.mrope_section = tuple(mrope_section)
+        if isinstance(mrope_section, (str, bytes)) or not isinstance(mrope_section, Sequence):
+            raise ValueError(f"Expected integer sequence mrope_section, got {mrope_section!r}")
+        section: list[int] = []
+        for entry in mrope_section:
+            if isinstance(entry, bool) or not isinstance(entry, int):
+                raise ValueError(f"Expected integer mrope_section entries, got {mrope_section!r}")
+            section.append(entry)
+        self.mrope_section = tuple(section)
         self.mrope_interleaved = mrope_interleaved
         half = rotary_dim // 2
-        if self.mrope_section and (len(self.mrope_section) != 3 or sum(self.mrope_section) != half):
-            raise ValueError("mRoPE sections must cover the half rotary dimension")
+        if self.mrope_section:
+            if (
+                len(self.mrope_section) != 3
+                or any(count < 0 for count in self.mrope_section)
+                or sum(self.mrope_section) != half
+            ):
+                raise ValueError("mRoPE sections must be 3 non-negative ints summing to rotary_dim // 2")
+            if mrope_interleaved:
+                for index, count in enumerate(self.mrope_section[1:], 1):
+                    if count > 0 and index + (count - 1) * 3 >= half:
+                        raise ValueError(
+                            f"Interleaved mRoPE section {self.mrope_section} overflows rotary_dim // 2 ({half})"
+                        )
         axis = torch.zeros(half, dtype=torch.long, device=device)
         if self.mrope_section:
             if mrope_interleaved:
@@ -106,9 +129,11 @@ class PartialRotaryEmbedding(nn.Module):
                     axis[start : start + count] = index
                     start += count
         self.register_buffer("_mrope_axes", axis, persistent=False)
-        inv_freq = 1.0 / (
-            rope_theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
-        )
+        inv_freq_cpu = 1.0 / (rope_theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim))
+        max_pos = float(max_position - 1)
+        if not bool((torch.isfinite(inv_freq_cpu) & torch.isfinite(inv_freq_cpu * max_pos)).all().item()):
+            raise ValueError(f"rope_theta produces non-finite FP32 rotary frequencies: {rope_theta}")
+        inv_freq = inv_freq_cpu.to(device=device)
         positions = torch.arange(max_position, dtype=torch.float32, device=device)
         freqs = torch.outer(positions, inv_freq)
         self.register_buffer(
@@ -130,8 +155,8 @@ class PartialRotaryEmbedding(nn.Module):
         first, second = value.chunk(2, dim=-1)
         return torch.cat((-second, first), dim=-1)
 
-    def forward(self, positions: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-        rotary, passthrough = value.split((self.rotary_dim, self.head_dim - self.rotary_dim), dim=-1)
+    def precompute_cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Precompute broadcastable [tokens, 1, rotary_dim] cosine and sine tables for 1D or 3D mRoPE."""
         half = self.rotary_dim // 2
         if positions.ndim == 1:
             cached = self.cos_sin_cache.index_select(0, positions.to(torch.long))
@@ -145,7 +170,12 @@ class PartialRotaryEmbedding(nn.Module):
             cos_half = cached_axes[self._mrope_axes, :, columns].transpose(0, 1)
             sin_half = cached_axes[self._mrope_axes, :, columns + half].transpose(0, 1)
             cached = torch.cat((cos_half, sin_half), dim=-1)
-        cos = torch.cat((cached[..., :half], cached[..., :half]), dim=-1).unsqueeze(1)
-        sin = torch.cat((cached[..., half:], cached[..., half:]), dim=-1).unsqueeze(1)
+        cos = torch.cat((cached[..., :half], cached[..., :half]), dim=-1).unsqueeze(1).contiguous()
+        sin = torch.cat((cached[..., half:], cached[..., half:]), dim=-1).unsqueeze(1).contiguous()
+        return cos, sin
+
+    def forward(self, positions: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+        rotary, passthrough = value.split((self.rotary_dim, self.head_dim - self.rotary_dim), dim=-1)
+        cos, sin = self.precompute_cos_sin(positions)
         rotated = rotary * cos + self._rotate_half(rotary) * sin
         return torch.cat((rotated, passthrough), dim=-1)

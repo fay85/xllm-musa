@@ -29,6 +29,7 @@ limitations under the License.
 #include "api_service/call.h"
 #include "core/common/metrics.h"
 #include "core/distributed_runtime/dit_engine.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/request/dit_request.h"
 #include "core/platform/device_name_utils.h"
 #include "core/runtime/xservice_client.h"
@@ -134,8 +135,9 @@ void DiTMaster::handle_request(DiTRequestParams params,
 
     Timer timer;
     Status parse_status;
-    const bool preserve_image_alpha = ModelRegistry::get_preserve_image_alpha(
-        engine_->model_args().model_type());
+    const std::string& model_type = engine_->model_args().model_type();
+    const bool preserve_image_alpha =
+        ModelRegistry::get_preserve_image_alpha(model_type);
     if (!params.parse_input_params(parse_status, preserve_image_alpha)) {
       callback(DiTRequestOutput(std::move(parse_status)));
       return;
@@ -143,6 +145,27 @@ void DiTMaster::handle_request(DiTRequestParams params,
     if (!params.verify_params(parse_status)) {
       CALLBACK_WITH_ERROR(parse_status.code(), parse_status.message());
       return;
+    }
+    if (auto validator = ModelRegistry::get_dit_request_validator(model_type)) {
+      const auto* dit_engine = static_cast<const DiTEngine*>(engine_.get());
+      const DiTModelValidationOptions model_validation_options = {
+          .request_kind = params.request_kind(),
+          .sp_size = options_.sp_size(),
+          .vae_size = options_.vae_size(),
+          .dit_vae_image_size = options_.dit_vae_image_size(),
+          .dit_enable_text_encoder = options_.dit_enable_text_encoder(),
+          .use_python_v2 = ModelConfig::is_python_v2_model_impl(
+              ModelConfig::get_instance().model_impl()),
+          .max_input_payload_bytes = dit_engine->forward_input_limit(),
+          .max_output_payload_bytes = dit_engine->forward_output_limit(),
+      };
+      if (!validator(params.input_params,
+                     params.generation_params,
+                     model_validation_options,
+                     parse_status)) {
+        callback(DiTRequestOutput(std::move(parse_status)));
+        return;
+      }
     }
 
     DiTRequestState dit_state(std::move(params.input_params),

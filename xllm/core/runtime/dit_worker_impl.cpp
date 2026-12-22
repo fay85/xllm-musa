@@ -122,14 +122,18 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
   auto tensor_options = torch::dtype(dtype_).device(device_);
   DiTCacheConfig cache_config = parse_dit_cache_from_flags();
 
+  const bool use_python = ModelConfig::is_python_model_impl(
+      ModelConfig::get_instance().model_impl());
   auto model_type = loader->get_model_type();
 
-  if (!ModelRegistry::has_dit_model_factory(model_type)) {
+  if (model_type.empty() ||
+      (!use_python && !ModelRegistry::has_dit_model_factory(model_type))) {
     LOG(WARNING) << "could not find model_type: " << model_type
                  << ", using model_id: " << options_.model_id() << " instead.";
     model_type = options_.model_id();
   }
 
+  rpc_body_limit_.emplace(model_type);
   dit_context_ = DiTModelContext(parallel_args_,
                                  std::move(loader->get_model_args()),
                                  std::move(loader->get_quant_args()),
@@ -145,10 +149,8 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
     adapters = dit::DiTLoRARuntime::register_adapters(
         lora_config, options_.model_id(), LoRARuntime::instance().registry());
   }
-  const bool use_python = ModelConfig::is_python_model_impl(
-      ModelConfig::get_instance().model_impl());
   if (use_python) {
-    CHECK(!enable_lora) << "Python Joyo V2 does not support LoRA";
+    CHECK(!enable_lora) << "Python DiT backend does not support LoRA";
     auto executor = std::make_unique<PyDiTExecutor>(dit_context_);
     executor->load_model(std::move(loader));
     dit_model_executor_ = std::move(executor);

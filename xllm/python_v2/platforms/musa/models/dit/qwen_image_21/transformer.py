@@ -1,0 +1,1127 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""QwenImage21Transformer2DModel for MUSA python_v2."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from xllm.python_v2.model_executor.dit.exceptions import ResourceExhaustedError
+from xllm.python_v2.platforms.musa.models.base import lookup_state_tensor
+from xllm.python_v2.platforms.musa.ops.activation import silu_and_mul
+from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+
+from .config import QwenImage21TransformerConfig
+
+if TYPE_CHECKING:
+    from xllm_weight_loader import StateDict
+
+ImageShape = tuple[int, int, int]
+
+# Cap explicit dense [1, 1, L, L] bool attention mask size (512 MiB -> L <= 23,170)
+# so all ranks reject oversized non-piecewise requests consistently before O(L^2) allocation.
+MAX_DENSE_ATTENTION_MASK_BYTES: int = 512 * 1024 * 1024
+
+
+def validate_dense_attention_mask_budget(
+    *,
+    prefix_tokens: int,
+    target_tokens: int,
+    causal_block: bool,
+    has_padding: bool,
+    condition_tokens: int,
+    allow_piecewise: bool,
+    sp_size: int = 1,
+    max_mask_bytes: int = MAX_DENSE_ATTENTION_MASK_BYTES,
+) -> None:
+    """Reject oversized explicit O(L^2) attention masks consistently before allocation."""
+    sp_padding = ((-target_tokens) % sp_size) if sp_size > 1 else 0
+    piecewise = allow_piecewise and causal_block and not has_padding and condition_tokens == 0 and sp_padding == 0
+    if piecewise:
+        return
+    padded_total = prefix_tokens + target_tokens + sp_padding
+    mask_bytes = padded_total * padded_total
+    if mask_bytes > max_mask_bytes:
+        raise ResourceExhaustedError(
+            f"Explicit attention mask for {padded_total} tokens requires {mask_bytes} bytes "
+            f"(limit {max_mask_bytes} bytes); reduce output resolution or condition images"
+        )
+
+
+@dataclass
+class SequenceLayout:
+    """Joint text/condition/target layout and rotary tables for one CFG branch."""
+
+    source_indices: torch.Tensor
+    image_positions: torch.Tensor
+    image_ids: torch.Tensor
+    target_mask: torch.Tensor
+    allowed_attention: torch.Tensor | None
+    rope_cos: torch.Tensor
+    rope_sin: torch.Tensor
+    target_tokens: int
+    prefix_tokens: int
+    prompt_tokens: int
+    has_padding: bool
+    attention_query_offset: int = 0
+    piecewise_prefill: bool = False
+
+
+def validate_ulysses_head_partition(num_heads: int, sp_size: int) -> None:
+    if num_heads <= 0 or sp_size <= 0:
+        raise ValueError(f"Ulysses num_heads ({num_heads}) and sp_size ({sp_size}) must be positive")
+    if num_heads % sp_size != 0:
+        raise ValueError(f"Ulysses requires num_heads ({num_heads}) divisible by sp_size ({sp_size})")
+
+
+def _assemble_sequence_coordinates(
+    slot_list: Sequence[object],
+    valid_list: Sequence[object],
+    image_shapes: Sequence[ImageShape],
+    *,
+    prompt_tokens: int,
+    target_tokens: int,
+    joint_tokens: int,
+) -> tuple[list[int], list[int], list[int], list[bool], list[int], list[int], list[int], bool]:
+    source: list[int] = []
+    positions: list[int] = []
+    ids: list[int] = []
+    key_valid: list[bool] = []
+    frame_coords: list[int] = []
+    row_coords: list[int] = []
+    col_coords: list[int] = []
+
+    seen_padding = False
+    block = 0
+    within_block = 0
+    position = 0
+    slots_count = prompt_tokens + target_tokens // 4
+
+    for slot in range(slots_count):
+        is_target = slot >= prompt_tokens
+        is_image = is_target or bool(slot_list[slot])
+        is_valid = is_target or bool(valid_list[slot])
+        if not is_target:
+            if seen_padding and is_valid:
+                raise ValueError("Expected right padding in VLM prompt mask")
+            seen_padding = seen_padding or not is_valid
+            if is_image and not is_valid:
+                raise ValueError("Image slots must be valid VLM tokens")
+        if not is_image:
+            if within_block != 0:
+                raise ValueError("Text token splits a condition-image block")
+            source.append(slot)
+            ids.append(-1)
+            key_valid.append(is_valid)
+            frame_coords.append(position)
+            row_coords.append(position)
+            col_coords.append(position)
+            position += 1
+            continue
+
+        if block >= len(image_shapes):
+            raise ValueError("Condition image slot count exceeds declared image_shapes")
+        _, height, width = image_shapes[block]
+        row_offset = height - height // 2
+        col_offset = width - width // 2
+        for _ in range(4):
+            positions.append(len(ids))
+            source.append(slot)
+            ids.append(block)
+            key_valid.append(True)
+            frame_coords.append(position)
+            row_coords.append(within_block // width - row_offset)
+            col_coords.append(within_block % width - col_offset)
+            within_block += 1
+        if within_block == height * width:
+            position += max(height, width)
+            within_block = 0
+            block += 1
+
+    if block != len(image_shapes) or within_block != 0 or len(source) != joint_tokens:
+        raise ValueError("Sequence layout assembly failed consistency check")
+
+    if any(c < 0 or c >= 8192 for c in frame_coords):
+        raise ValueError("Frame RoPE coordinates out of [0, 8192) range")
+    for coords in (row_coords, col_coords):
+        if any(c < -1024 or c >= 8192 for c in coords):
+            raise ValueError("Spatial RoPE coordinates out of [-1024, 8192) range")
+    return source, positions, ids, key_valid, frame_coords, row_coords, col_coords, seen_padding
+
+
+def _build_dense_attention_mask(
+    indices: torch.Tensor,
+    image_ids: torch.Tensor,
+    key_valid: Sequence[bool],
+    *,
+    joint_tokens: int,
+    prefix_tokens: int,
+    causal_block: bool,
+    seen_padding: bool,
+    sp_padding: int,
+    device: torch.device,
+) -> torch.Tensor:
+    # Build directly at padded_total so SP padding never holds both unpadded and padded copies.
+    padded_total = joint_tokens + sp_padding
+    allowed = torch.zeros((1, 1, padded_total, padded_total), dtype=torch.bool, device=device)
+    active = allowed[0, 0, :joint_tokens, :joint_tokens]
+    if causal_block:
+        active.copy_(indices.unsqueeze(1).ge(indices.unsqueeze(0)))
+        same_image = image_ids.unsqueeze(1).eq(image_ids.unsqueeze(0))
+        same_image.logical_and_(image_ids.unsqueeze(1).ge(0))
+        active.logical_or_(same_image)
+        del same_image
+    else:
+        active.fill_(True)
+    if seen_padding:
+        key_mask = torch.tensor(key_valid, dtype=torch.bool, device=device)
+        active.logical_and_(key_mask.unsqueeze(0))
+    if sp_padding != 0:
+        allowed[:, :, joint_tokens:, :joint_tokens].copy_(
+            allowed[:, :, prefix_tokens : prefix_tokens + 1, :joint_tokens]
+        )
+    return allowed
+
+
+def _build_rope_tables(
+    axes_dims: tuple[int, int, int],
+    frame_coords: Sequence[int],
+    row_coords: Sequence[int],
+    col_coords: Sequence[int],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cos_parts: list[torch.Tensor] = []
+    sin_parts: list[torch.Tensor] = []
+    for axis_dim, coords in zip(axes_dims, (frame_coords, row_coords, col_coords)):
+        if axis_dim <= 0 or axis_dim % 2 != 0:
+            raise ValueError(f"Invalid RoPE axis dimension: {axis_dim}")
+        exponent = torch.arange(0, axis_dim, 2, dtype=torch.float32) / float(axis_dim)
+        frequency = 1.0 / torch.pow(10000.0, exponent)
+        angle = torch.tensor(coords, dtype=torch.float32).unsqueeze(1) * frequency
+        cos_parts.append(torch.cos(angle))
+        sin_parts.append(torch.sin(angle))
+    return torch.cat(cos_parts, dim=-1).to(device=device), torch.cat(sin_parts, dim=-1).to(device=device)
+
+
+def prepare_sequence_layout(
+    image_pad_mask: torch.Tensor,
+    prompt_mask: torch.Tensor | None,
+    image_shapes: Sequence[ImageShape],
+    axes_dims: Sequence[int],
+    device: torch.device,
+    *,
+    causal_block: bool = True,
+    allow_piecewise: bool = False,
+    sp_size: int = 1,
+) -> SequenceLayout:
+    if image_pad_mask.ndim != 2 or image_pad_mask.shape[0] != 1 or image_pad_mask.dtype != torch.bool:
+        raise ValueError("image_pad_mask must be a [1, L] bool tensor")
+    if not image_shapes or len(axes_dims) != 3:
+        raise ValueError("prepare_sequence_layout requires nonempty image_shapes and 3 axes_dims")
+
+    prompt_tokens = int(image_pad_mask.shape[1])
+    if prompt_tokens <= 0:
+        raise ValueError("prompt_tokens must be positive")
+    slots = image_pad_mask.to(torch.device("cpu")).contiguous()
+    if prompt_mask is not None:
+        valid = prompt_mask.to(torch.device("cpu")).contiguous()
+        if valid.shape != slots.shape:
+            raise ValueError("prompt_mask shape must match image_pad_mask")
+        if not bool(((valid == 0) | (valid == 1)).all().item()):
+            raise ValueError("prompt_mask must contain 0/1 values")
+        valid = valid.to(torch.bool)
+    else:
+        valid = torch.ones_like(slots)
+
+    if not bool(valid[0, 0].item()):
+        raise ValueError("Expected right-padded nonempty VLM sequence")
+
+    slot_list = slots[0].tolist()
+    valid_list = valid[0].tolist()
+
+    image_tokens = 0
+    for frames, height, width in image_shapes:
+        if frames != 1 or height <= 0 or width <= 0 or height % 2 != 0 or width % 2 != 0:
+            raise ValueError(f"Invalid latent image shape: {(frames, height, width)}")
+        image_tokens += height * width
+
+    target_tokens = image_shapes[-1][1] * image_shapes[-1][2]
+    condition_tokens = image_tokens - target_tokens
+    if int(slots.sum().item()) * 4 != condition_tokens:
+        raise ValueError("VLM image slots and VAE condition-image shapes disagree")
+
+    joint_tokens = prompt_tokens + 3 * (condition_tokens // 4) + target_tokens
+    source, positions, ids, key_valid, frame_coords, row_coords, col_coords, seen_padding = (
+        _assemble_sequence_coordinates(
+            slot_list,
+            valid_list,
+            image_shapes,
+            prompt_tokens=prompt_tokens,
+            target_tokens=target_tokens,
+            joint_tokens=joint_tokens,
+        )
+    )
+
+    image_ids = torch.tensor(ids, dtype=torch.long, device=device)
+    indices = torch.arange(joint_tokens, dtype=torch.long, device=device)
+    sp_padding = ((-target_tokens) % sp_size) if sp_size > 1 else 0
+    piecewise = allow_piecewise and causal_block and not seen_padding and condition_tokens == 0 and sp_padding == 0
+    allowed: torch.Tensor | None = None
+    if not piecewise:
+        prefix_tokens = joint_tokens - target_tokens
+        validate_dense_attention_mask_budget(
+            prefix_tokens=prefix_tokens,
+            target_tokens=target_tokens,
+            causal_block=causal_block,
+            has_padding=seen_padding,
+            condition_tokens=condition_tokens,
+            allow_piecewise=allow_piecewise,
+            sp_size=sp_size,
+        )
+        allowed = _build_dense_attention_mask(
+            indices,
+            image_ids,
+            key_valid,
+            joint_tokens=joint_tokens,
+            prefix_tokens=prefix_tokens,
+            causal_block=causal_block,
+            seen_padding=seen_padding,
+            sp_padding=sp_padding,
+            device=device,
+        )
+
+    rope_cos, rope_sin = _build_rope_tables(axes_dims, frame_coords, row_coords, col_coords, device)
+    return SequenceLayout(
+        source_indices=torch.tensor(source, dtype=torch.long, device=device),
+        image_positions=torch.tensor(positions, dtype=torch.long, device=device),
+        image_ids=image_ids,
+        target_mask=indices.ge(joint_tokens - target_tokens),
+        allowed_attention=allowed,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+        target_tokens=target_tokens,
+        prefix_tokens=joint_tokens - target_tokens,
+        prompt_tokens=prompt_tokens,
+        has_padding=seen_padding,
+        attention_query_offset=0,
+        piecewise_prefill=piecewise,
+    )
+
+
+def apply_rotary(input_tensor: torch.Tensor, layout: SequenceLayout) -> torch.Tensor:
+    """Apply FP32 adjacent-pair interleaved 3D RoPE matching diffusers/C++."""
+    if input_tensor.ndim != 4:
+        raise ValueError(f"apply_rotary expects [B, S, H, D], got {tuple(input_tensor.shape)}")
+    seq_len = int(input_tensor.shape[1])
+    head_dim = int(input_tensor.shape[3])
+    expected_seq, half_dim = int(layout.rope_cos.shape[0]), int(layout.rope_cos.shape[1])
+    if seq_len != expected_seq or head_dim != 2 * half_dim:
+        raise ValueError(
+            f"apply_rotary shape mismatch: input={tuple(input_tensor.shape)}, rope_cos={tuple(layout.rope_cos.shape)}"
+        )
+    pairs = input_tensor.to(torch.float32).reshape(input_tensor.shape[0], seq_len, input_tensor.shape[2], half_dim, 2)
+    even = pairs[..., 0]
+    odd = pairs[..., 1]
+    cosine = layout.rope_cos.unsqueeze(0).unsqueeze(2)
+    sine = layout.rope_sin.unsqueeze(0).unsqueeze(2)
+    rotated = torch.stack((even * cosine - odd * sine, even * sine + odd * cosine), dim=-1)
+    return rotated.flatten(-2).to(input_tensor.dtype)
+
+
+@dataclass
+class PrefixLayerKV:
+    key: torch.Tensor | None = None
+    value: torch.Tensor | None = None
+
+
+class PrefixKVCache:
+    """Exact request-local and CFG-branch-local prefix KV cache."""
+
+    def __init__(self, num_layers: int) -> None:
+        if num_layers <= 0:
+            raise ValueError("num_layers must be positive")
+        self._layers = [PrefixLayerKV() for _ in range(num_layers)]
+        self._decode_layout: SequenceLayout | None = None
+        self._source_identity: torch.Tensor | None = None
+        self._prompt_identity: torch.Tensor | None = None
+        self._ready = False
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    @property
+    def num_layers(self) -> int:
+        return len(self._layers)
+
+    def layer(self, index: int) -> PrefixLayerKV:
+        return self._layers[index]
+
+    @property
+    def decode_layout(self) -> SequenceLayout:
+        if self._decode_layout is None:
+            raise RuntimeError("PrefixKVCache has not been bound")
+        return self._decode_layout
+
+    def bind(
+        self,
+        layout: SequenceLayout,
+        prompt: torch.Tensor,
+        *,
+        build_decode_layout: bool = True,
+    ) -> None:
+        if self._source_identity is not None:
+            if self._source_identity is not layout.source_indices:
+                raise RuntimeError("Prefix cache layout changed")
+            if self._prompt_identity is not prompt:
+                raise RuntimeError("Prefix cache prompt/CFG branch changed")
+            if build_decode_layout and self._decode_layout is None:
+                raise RuntimeError("PrefixKVCache was bound without a decode layout")
+            return
+        if layout.prefix_tokens <= 0 or layout.target_tokens <= 0:
+            raise ValueError("PrefixKVCache requires positive prefix and target token counts")
+        self._source_identity = layout.source_indices
+        self._prompt_identity = prompt
+        if not build_decode_layout:
+            return
+        decode_allowed: torch.Tensor | None = None
+        if layout.has_padding:
+            if layout.allowed_attention is None:
+                raise RuntimeError("Padded sequence layout is missing allowed_attention")
+            decode_view = layout.allowed_attention[:, :, layout.prefix_tokens :, :]
+            decode_allowed = decode_view if decode_view.is_contiguous() else decode_view.contiguous()
+        self._decode_layout = SequenceLayout(
+            source_indices=layout.source_indices,
+            image_positions=layout.image_positions,
+            image_ids=layout.image_ids,
+            target_mask=layout.target_mask[layout.prefix_tokens :].clone(),
+            allowed_attention=decode_allowed,
+            rope_cos=layout.rope_cos[layout.prefix_tokens :].clone(),
+            rope_sin=layout.rope_sin[layout.prefix_tokens :].clone(),
+            target_tokens=layout.target_tokens,
+            prefix_tokens=0,
+            prompt_tokens=layout.prompt_tokens,
+            has_padding=layout.has_padding,
+            attention_query_offset=layout.prefix_tokens,
+            piecewise_prefill=False,
+        )
+
+    def mark_ready(self, prefix_tokens: int) -> None:
+        if self._ready:
+            raise RuntimeError("PrefixKVCache is already marked ready")
+        for layer_kv in self._layers:
+            if layer_kv.key is None or layer_kv.value is None:
+                raise RuntimeError("PrefixKVCache is incomplete after prefill")
+            if (
+                layer_kv.key.ndim != 4
+                or layer_kv.key.shape[2] != prefix_tokens
+                or layer_kv.key.shape != layer_kv.value.shape
+            ):
+                raise RuntimeError("PrefixKVCache entry shape mismatch")
+        self._ready = True
+
+
+class SpSequenceLayout:
+    """Per-request Ulysses SP geometry (replicated prefix + sharded target tail)."""
+
+    def __init__(self, full: SequenceLayout, rank: int, size: int) -> None:
+        if size <= 1 or not 0 <= rank < size:
+            raise ValueError(f"Invalid SP rank {rank} / size {size}")
+        if full.target_tokens <= 0:
+            raise ValueError("Ulysses SP requires a positive target token count")
+        self.rank = rank
+        self.size = size
+        self.target_tokens = full.target_tokens
+        self.prefix_tokens = full.prefix_tokens
+        self._source_identity = full.source_indices
+        self.shard_tokens = (full.target_tokens + size - 1) // size
+        self.padding = self.shard_tokens * size - full.target_tokens
+        self.piecewise_prefill = full.piecewise_prefill and self.padding == 0
+        if not self.piecewise_prefill and full.allowed_attention is None:
+            raise ValueError("Ulysses SP requires allowed_attention unless piecewise_prefill has zero padding")
+
+        local_decode_cos = self.shard(full.rope_cos[full.prefix_tokens :], axis=0, pad_value=1.0)
+        local_decode_sin = self.shard(full.rope_sin[full.prefix_tokens :], axis=0, pad_value=0.0)
+        local_decode_target_mask = torch.ones((self.shard_tokens,), dtype=torch.bool, device=full.target_mask.device)
+
+        self._local_decode = SequenceLayout(
+            source_indices=full.source_indices,
+            image_positions=full.image_positions,
+            image_ids=full.image_ids,
+            target_mask=local_decode_target_mask,
+            allowed_attention=None,
+            rope_cos=local_decode_cos,
+            rope_sin=local_decode_sin,
+            target_tokens=self.shard_tokens,
+            prefix_tokens=0,
+            prompt_tokens=full.prompt_tokens,
+            has_padding=full.has_padding or self.padding != 0,
+            attention_query_offset=full.prefix_tokens,
+            piecewise_prefill=False,
+        )
+        self._local_prefill = SequenceLayout(
+            source_indices=full.source_indices,
+            image_positions=full.image_positions,
+            image_ids=full.image_ids,
+            target_mask=torch.cat((full.target_mask[: full.prefix_tokens], local_decode_target_mask), dim=0),
+            allowed_attention=None,
+            rope_cos=torch.cat((full.rope_cos[: full.prefix_tokens], local_decode_cos), dim=0),
+            rope_sin=torch.cat((full.rope_sin[: full.prefix_tokens], local_decode_sin), dim=0),
+            target_tokens=self.shard_tokens,
+            prefix_tokens=full.prefix_tokens,
+            prompt_tokens=full.prompt_tokens,
+            has_padding=full.has_padding or self.padding != 0,
+            attention_query_offset=0,
+            piecewise_prefill=self.piecewise_prefill,
+        )
+
+        self._prefill_mask: torch.Tensor | None = None
+        self._decode_mask: torch.Tensor | None = None
+        if not self.piecewise_prefill:
+            assert full.allowed_attention is not None
+            total = full.prefix_tokens + full.target_tokens
+            padded_total = total + self.padding
+            if self.padding == 0 or full.allowed_attention.shape[-1] == padded_total:
+                self._prefill_mask = full.allowed_attention
+            else:
+                validate_dense_attention_mask_budget(
+                    prefix_tokens=full.prefix_tokens,
+                    target_tokens=full.target_tokens,
+                    causal_block=True,
+                    has_padding=full.has_padding,
+                    condition_tokens=0,
+                    allow_piecewise=False,
+                    sp_size=size,
+                )
+                prefill_mask = torch.zeros(
+                    (1, 1, padded_total, padded_total),
+                    dtype=full.allowed_attention.dtype,
+                    device=full.allowed_attention.device,
+                )
+                prefill_mask[:, :, :total, :total].copy_(full.allowed_attention)
+                prefill_mask[:, :, total:, :total].copy_(
+                    full.allowed_attention[:, :, full.prefix_tokens : full.prefix_tokens + 1, :]
+                )
+                self._prefill_mask = prefill_mask
+            # Ownership of dense mask transfers to SpSequenceLayout so full.allowed_attention does not linger.
+            full.allowed_attention = None
+            if full.has_padding or self.padding != 0:
+                decode_view = self._prefill_mask[:, :, full.prefix_tokens :, :]
+                self._decode_mask = decode_view if decode_view.is_contiguous() else decode_view.contiguous()
+
+    def shard(self, target: torch.Tensor, axis: int, pad_value: float = 0.0) -> torch.Tensor:
+        if target.shape[axis] != self.target_tokens:
+            raise ValueError(f"Expected target dim {self.target_tokens}, got {target.shape[axis]}")
+        padded = target
+        if self.padding != 0:
+            pad_shape = list(target.shape)
+            pad_shape[axis] = self.padding
+            padded = torch.cat(
+                (target, torch.full(pad_shape, pad_value, dtype=target.dtype, device=target.device)),
+                dim=axis,
+            )
+        return padded.narrow(axis, self.rank * self.shard_tokens, self.shard_tokens).contiguous()
+
+    def split_joint(self, joint: torch.Tensor) -> torch.Tensor:
+        if joint.shape[1] != self.prefix_tokens + self.target_tokens:
+            raise ValueError("Joint tensor length does not match SP layout")
+        return torch.cat(
+            (joint[:, : self.prefix_tokens, :], self.shard(joint[:, self.prefix_tokens :, :], axis=1)),
+            dim=1,
+        )
+
+    def validate(self, full: SequenceLayout) -> None:
+        if self._source_identity is not full.source_indices:
+            raise RuntimeError("SP branch/layout changed")
+
+    def local(self, decode: bool) -> SequenceLayout:
+        return self._local_decode if decode else self._local_prefill
+
+    def attention_mask(self, decode: bool) -> torch.Tensor | None:
+        return self._decode_mask if decode else self._prefill_mask
+
+
+class UlyssesContext:
+    """Ulysses all-to-all transport over the MUSA dit_sp process group."""
+
+    def __init__(self, full: SequenceLayout, *, group_name: str, rank: int, size: int) -> None:
+        self.layout = SpSequenceLayout(full, rank, size)
+        self.group_name = group_name
+
+    def qkv_to_head_shard(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if q.ndim != 4 or k.shape != q.shape or v.shape != q.shape:
+            raise ValueError(
+                f"qkv_to_head_shard requires matching 4D q/k/v shapes, got "
+                f"q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}"
+            )
+        if k.dtype != q.dtype or v.dtype != q.dtype or k.device != q.device or v.device != q.device:
+            raise ValueError(
+                f"qkv_to_head_shard requires matching q/k/v dtype and device, got "
+                f"q=({q.dtype}, {q.device}), k=({k.dtype}, {k.device}), v=({v.dtype}, {v.device})"
+            )
+        group_size = self.layout.size
+        validate_ulysses_head_partition(q.shape[1], group_size)
+        batch, heads, local_tokens, head_dim = q.shape
+        local_heads = heads // group_size
+        split_shape = (batch, group_size, local_heads, local_tokens, head_dim)
+
+        def _split_heads(tensor: torch.Tensor) -> torch.Tensor:
+            return tensor.reshape(split_shape).permute(1, 0, 2, 3, 4)
+
+        send = torch.stack((_split_heads(q), _split_heads(k), _split_heads(v)), dim=1).contiguous()
+        received = torch.empty_like(send)
+        distributed.group_all_to_all_single(received, send, group_name=self.group_name)
+        unpacked = received.permute(1, 2, 3, 0, 4, 5).contiguous().flatten(3, 4)
+        return unpacked[0], unpacked[1], unpacked[2]
+
+    def to_sequence_shard(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        # input_tensor: [B, local_heads, sp_size * shard_tokens, D]
+        group_size = self.layout.size
+        batch, local_heads, global_tokens, head_dim = input_tensor.shape
+        if global_tokens % group_size != 0:
+            raise ValueError("Global sequence length must be divisible by sp_size")
+        shard_tokens = global_tokens // group_size
+        send = (
+            input_tensor.reshape(batch, local_heads, group_size, shard_tokens, head_dim)
+            .permute(2, 0, 1, 3, 4)
+            .contiguous()
+        )
+        received = torch.empty_like(send)
+        distributed.group_all_to_all_single(received, send, group_name=self.group_name)
+        return (
+            received.permute(1, 0, 2, 3, 4)
+            .contiguous()
+            .reshape(batch, local_heads * group_size, shard_tokens, head_dim)
+        )
+
+    def gather_prefix_heads(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        return distributed.group_all_gather(input_tensor, dim=1, group_name=self.group_name)
+
+    def gather_target(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        gathered = distributed.group_all_gather(input_tensor, dim=1, group_name=self.group_name)
+        return gathered[:, : self.layout.target_tokens, :].contiguous()
+
+
+class _RmsNorm(nn.Module):
+    """FP32-accumulated RMSNorm supporting zero-centered modulation (weight + 1.0).
+
+    Kept separate from ``ops.normalization.RMSNorm`` (``xllm_ops.rms_norm``) so
+    both zero-centered text/block norms and Q/K norms match native QwenImage21
+    FP32 variance/scale semantics.
+    """
+
+    def __init__(self, dim: int, eps: float, *, zero_centered: bool, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self._eps = eps
+        self._zero_centered = zero_centered
+        self.weight = nn.Parameter(torch.empty((dim,), dtype=dtype, device=device))
+
+    def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        x = input_tensor.to(torch.float32)
+        x = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + self._eps)
+        if self._zero_centered:
+            return (x * (self.weight.to(torch.float32) + 1.0)).to(input_tensor.dtype)
+        return x.to(input_tensor.dtype) * self.weight
+
+
+class _TextProjection(nn.Module):
+    def __init__(self, context_dim: int, dim: int, eps: float, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self.text_norm = _RmsNorm(context_dim, eps, zero_centered=True, dtype=dtype, device=device)
+        self.in_layer = nn.Linear(context_dim, dim, bias=False, dtype=dtype, device=device)
+        self.out_layer = nn.Linear(dim, dim, bias=False, dtype=dtype, device=device)
+
+    def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        return self.out_layer(F.gelu(self.in_layer(self.text_norm(input_tensor)), approximate="tanh"))
+
+
+class _TimestepEmbedder(nn.Module):
+    def __init__(self, dim: int, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self.linear_1 = nn.Linear(256, dim, bias=False, dtype=dtype, device=device)
+        self.linear_2 = nn.Linear(dim, dim, bias=False, dtype=dtype, device=device)
+
+    def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        return self.linear_2(F.silu(self.linear_1(input_tensor)))
+
+
+class _TimeProjection(nn.Module):
+    _frequencies: torch.Tensor
+
+    def __init__(self, dim: int, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self.timestep_embedder = _TimestepEmbedder(dim, dtype, device)
+        frequencies = torch.exp(-math.log(10000.0) * torch.arange(128, dtype=torch.float32) / 128.0)
+        self.register_buffer("_frequencies", frequencies.to(device=device), persistent=False)
+
+    def forward(self, timestep: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+        angles = timestep.to(torch.float32).unsqueeze(1) * 1000.0 * self._frequencies.to(timestep.device)
+        embedding = torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1)
+        return self.timestep_embedder(embedding.to(timestep.dtype).to(hidden.dtype))
+
+
+def _transformer_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    allowed: torch.Tensor | None,
+    causal_prefix_tokens: int = 0,
+) -> torch.Tensor:
+    if allowed is None:
+        if causal_prefix_tokens > 0:
+            prefix = F.scaled_dot_product_attention(
+                q[:, :, :causal_prefix_tokens, :],
+                k[:, :, :causal_prefix_tokens, :],
+                v[:, :, :causal_prefix_tokens, :],
+                is_causal=True,
+            )
+            image = F.scaled_dot_product_attention(
+                q[:, :, causal_prefix_tokens:, :],
+                k,
+                v,
+                is_causal=False,
+            )
+            return torch.cat((prefix, image), dim=2)
+        return F.scaled_dot_product_attention(q, k, v, is_causal=False)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=allowed)
+
+
+class _Attention(nn.Module):
+    def __init__(
+        self,
+        num_heads: int,
+        head_dim: int,
+        eps: float,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        self._heads = num_heads
+        self._head_dim = head_dim
+        dim = num_heads * head_dim
+        self.to_qkv = nn.Linear(dim, 3 * dim, bias=False, dtype=dtype, device=device)
+        self.norm_q = _RmsNorm(head_dim, eps, zero_centered=False, dtype=dtype, device=device)
+        self.norm_k = _RmsNorm(head_dim, eps, zero_centered=False, dtype=dtype, device=device)
+        self.to_out = nn.Sequential(nn.Linear(dim, dim, bias=False, dtype=dtype, device=device))
+
+    def forward(
+        self,
+        input_tensor: torch.Tensor,
+        layout: SequenceLayout,
+        *,
+        cache: PrefixLayerKV | None = None,
+        decode: bool = False,
+        sp: UlyssesContext | None = None,
+    ) -> torch.Tensor:
+        batch, seq_len, _ = input_tensor.shape
+        qkv_shape = (batch, seq_len, self._heads, self._head_dim)
+        q_raw, k_raw, v_raw = self.to_qkv(input_tensor).chunk(3, dim=-1)
+        q = q_raw.reshape(qkv_shape)
+        k = k_raw.reshape(qkv_shape)
+        v = v_raw.reshape(qkv_shape)
+
+        q = self.norm_q(q).to(v.dtype)
+        k = self.norm_k(k).to(v.dtype)
+        q = apply_rotary(q, layout).transpose(1, 2)
+        k = apply_rotary(k, layout).transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        if sp is not None:
+            geometry = sp.layout
+            validate_ulysses_head_partition(self._heads, geometry.size)
+            head_count = self._heads // geometry.size
+            head_begin = geometry.rank * head_count
+            head_end = head_begin + head_count
+            prefix = 0 if decode else geometry.prefix_tokens
+            prefix_q = q[:, head_begin:head_end, :prefix, :]
+            if decode:
+                if cache is None or cache.key is None or cache.value is None:
+                    raise RuntimeError("Missing prefix KV cache during SP decode")
+                prefix_k = cache.key
+                prefix_v = cache.value
+            else:
+                prefix_k = k[:, head_begin:head_end, :prefix, :]
+                prefix_v = v[:, head_begin:head_end, :prefix, :]
+                if cache is not None:
+                    if cache.key is not None or cache.value is not None:
+                        raise RuntimeError("PrefixLayerKV already populated during prefill")
+                    cache.key = prefix_k.clone().contiguous()
+                    cache.value = prefix_v.clone().contiguous()
+            target_q, target_k, target_v = sp.qkv_to_head_shard(
+                q[:, :, prefix:, :],
+                k[:, :, prefix:, :],
+                v[:, :, prefix:, :],
+            )
+            joint_q = target_q if decode else torch.cat((prefix_q, target_q), dim=2)
+            joint_k = torch.cat((prefix_k, target_k), dim=2)
+            joint_v = torch.cat((prefix_v, target_v), dim=2)
+            head_output = _transformer_attention(
+                joint_q,
+                joint_k,
+                joint_v,
+                geometry.attention_mask(decode),
+                causal_prefix_tokens=prefix if (not decode and geometry.piecewise_prefill) else 0,
+            )
+            target_output = sp.to_sequence_shard(head_output[:, :, prefix:, :])
+            if decode:
+                result = target_output
+            else:
+                prefix_output = sp.gather_prefix_heads(head_output[:, :, :prefix, :])
+                result = torch.cat((prefix_output, target_output), dim=2)
+        else:
+            if not decode and cache is not None:
+                if cache.key is not None or cache.value is not None:
+                    raise RuntimeError("PrefixLayerKV already populated during prefill")
+                cache.key = k[:, :, : layout.prefix_tokens, :].clone().contiguous()
+                cache.value = v[:, :, : layout.prefix_tokens, :].clone().contiguous()
+            if decode:
+                if cache is None or cache.key is None or cache.value is None:
+                    raise RuntimeError("Missing prefix KV cache during decode")
+                k = torch.cat((cache.key, k), dim=2)
+                v = torch.cat((cache.value, v), dim=2)
+            result = _transformer_attention(
+                q,
+                k,
+                v,
+                layout.allowed_attention,
+                causal_prefix_tokens=layout.prefix_tokens if layout.piecewise_prefill else 0,
+            )
+
+        return self.to_out(result.transpose(1, 2).reshape(input_tensor.shape))
+
+
+class _SwiGlu(nn.Module):
+    def __init__(self, dim: int, hidden: int, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self.gate_up = nn.Linear(dim, 2 * hidden, bias=False, dtype=dtype, device=device)
+        self.out = nn.Linear(hidden, dim, bias=False, dtype=dtype, device=device)
+
+    def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        return self.out(silu_and_mul(self.gate_up(input_tensor)))
+
+
+@dataclass(frozen=True)
+class _BlockModulation:
+    scale1: torch.Tensor
+    gate1_tanh: torch.Tensor
+    scale2: torch.Tensor
+    gate2_tanh: torch.Tensor
+
+
+def _select_modulation(
+    parameters: torch.Tensor,
+    target_mask: torch.Tensor,
+    *,
+    causal_condition: bool,
+    decode: bool,
+) -> torch.Tensor:
+    if not causal_condition:
+        return parameters.unsqueeze(1)
+    if parameters.shape[0] != 2:
+        raise ValueError(f"Expected 2 modulation rows (t and t=0), got {parameters.shape[0]}")
+    if decode:
+        return parameters[0:1].unsqueeze(1)
+    return torch.where(
+        target_mask.reshape(1, -1, 1),
+        parameters[0:1].unsqueeze(1),
+        parameters[1:2].unsqueeze(1),
+    )
+
+
+def _prepare_block_modulation(
+    modulation: torch.Tensor,
+    layout: SequenceLayout,
+    *,
+    causal_condition: bool,
+    decode: bool,
+) -> _BlockModulation:
+    scale1, gate1, scale2, gate2 = modulation.chunk(4, dim=-1)
+    return _BlockModulation(
+        scale1=_select_modulation(scale1, layout.target_mask, causal_condition=causal_condition, decode=decode),
+        gate1_tanh=_select_modulation(
+            gate1, layout.target_mask, causal_condition=causal_condition, decode=decode
+        ).tanh(),
+        scale2=_select_modulation(scale2, layout.target_mask, causal_condition=causal_condition, decode=decode),
+        gate2_tanh=_select_modulation(
+            gate2, layout.target_mask, causal_condition=causal_condition, decode=decode
+        ).tanh(),
+    )
+
+
+def _apply_adaptive_layer_norm(hidden: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
+    return F.layer_norm(hidden, (hidden.shape[-1],), eps=eps) * (1.0 + scale)
+
+
+class _TransformerBlock(nn.Module):
+    def __init__(self, config: QwenImage21TransformerConfig, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        dim = config.num_heads * config.head_dim
+        self._eps = config.eps
+        self.attn = _Attention(config.num_heads, config.head_dim, config.eps, dtype, device)
+        self.img_mlp = _SwiGlu(dim, dim * config.mlp_ratio, dtype, device)
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        modulation: _BlockModulation,
+        layout: SequenceLayout,
+        *,
+        cache: PrefixLayerKV | None = None,
+        decode: bool = False,
+        sp: UlyssesContext | None = None,
+    ) -> torch.Tensor:
+        normalized = _apply_adaptive_layer_norm(hidden, modulation.scale1, self._eps)
+        hidden = hidden + modulation.gate1_tanh * self.attn(normalized, layout, cache=cache, decode=decode, sp=sp)
+        normalized = _apply_adaptive_layer_norm(hidden, modulation.scale2, self._eps)
+        hidden = hidden + modulation.gate2_tanh * self.img_mlp(normalized)
+        if hidden.dtype == torch.float16:
+            return hidden.clamp(-65504.0, 65504.0)
+        return hidden
+
+
+class _OutputNorm(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        eps: float,
+        *,
+        causal_condition: bool,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        self._eps = eps
+        self._causal_condition = causal_condition
+        self.linear = nn.Linear(dim, dim, bias=False, dtype=dtype, device=device)
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        time: torch.Tensor,
+        layout: SequenceLayout,
+        *,
+        decode: bool = False,
+    ) -> torch.Tensor:
+        scale = _select_modulation(
+            self.linear(F.silu(time)),
+            layout.target_mask,
+            causal_condition=self._causal_condition,
+            decode=decode,
+        )
+        return _apply_adaptive_layer_norm(hidden, scale, self._eps)
+
+
+class QwenImage21Transformer2DModel(nn.Module):
+    """Qwen-Image-2.1 single-stream DiT backbone with prefix KV cache and Ulysses SP."""
+
+    def __init__(
+        self,
+        config: QwenImage21TransformerConfig,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        config.validate()
+
+        self.config = config
+        self.dtype = dtype
+        self.device = device
+        dim = config.num_heads * config.head_dim
+
+        self.img_in = nn.Linear(config.in_channels, dim, bias=False, dtype=dtype, device=device)
+        self.txt_in = _TextProjection(config.context_in_dim, dim, config.eps, dtype, device)
+        self.time_text_embed = _TimeProjection(dim, dtype, device)
+        self.modulation = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(dim, 4 * dim, bias=False, dtype=dtype, device=device),
+        )
+        self.transformer_blocks = nn.ModuleList(
+            [_TransformerBlock(config, dtype, device) for _ in range(config.num_layers)]
+        )
+        self.norm_out = _OutputNorm(
+            dim,
+            config.eps,
+            causal_condition=config.causal_condition,
+            dtype=dtype,
+            device=device,
+        )
+        self.proj_out = nn.Linear(dim, config.out_channels, bias=False, dtype=dtype, device=device)
+
+    def prepare_layout(
+        self,
+        image_pad_mask: torch.Tensor,
+        prompt_mask: torch.Tensor | None,
+        shapes: Sequence[ImageShape],
+        device: torch.device,
+        *,
+        allow_piecewise: bool = False,
+        sp_size: int = 1,
+    ) -> SequenceLayout:
+        return prepare_sequence_layout(
+            image_pad_mask,
+            prompt_mask,
+            shapes,
+            self.config.axes_dims_rope,
+            device,
+            causal_block=self.config.causal_block,
+            allow_piecewise=allow_piecewise,
+            sp_size=sp_size,
+        )
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        encoder_hidden: torch.Tensor,
+        timestep: torch.Tensor,
+        layout: SequenceLayout,
+        *,
+        cache: PrefixKVCache | None = None,
+        sp: UlyssesContext | None = None,
+    ) -> torch.Tensor:
+        if hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[2] != self.config.in_channels:
+            raise ValueError(f"Expected hidden [1, S, {self.config.in_channels}], got {tuple(hidden.shape)}")
+        if (
+            encoder_hidden.ndim != 3
+            or encoder_hidden.shape[0] != 1
+            or encoder_hidden.shape[1] != layout.prompt_tokens
+            or encoder_hidden.shape[2] != self.config.context_in_dim
+        ):
+            raise ValueError(f"Unexpected encoder_hidden shape {tuple(encoder_hidden.shape)}")
+        if timestep.numel() != 1:
+            raise ValueError("timestep must contain a single scalar")
+        if sp is not None:
+            validate_ulysses_head_partition(self.config.num_heads, sp.layout.size)
+            sp.layout.validate(layout)
+
+        if cache is not None:
+            if not (self.config.causal_condition and self.config.causal_block):
+                raise RuntimeError("Prefix KV cache requires causal_condition and causal_block")
+            if cache.num_layers != self.config.num_layers:
+                raise ValueError("PrefixKVCache layer count mismatch")
+            cache.bind(layout, encoder_hidden, build_decode_layout=sp is None)
+
+        decode = cache is not None and cache.ready
+        expected_tokens = layout.target_tokens if decode else int(layout.image_positions.numel())
+        if hidden.shape[1] != expected_tokens:
+            raise ValueError(f"Expected {expected_tokens} latent tokens, got {hidden.shape[1]}")
+
+        active_layout = sp.layout.local(decode) if sp is not None else (cache.decode_layout if decode else layout)
+
+        if decode:
+            local_hidden = sp.layout.shard(hidden, axis=1) if sp is not None else hidden
+            joint = self.img_in(local_hidden)
+        else:
+            text = self.txt_in(encoder_hidden)
+            target_pad = torch.zeros(
+                (1, layout.target_tokens // 4, text.shape[2]),
+                dtype=text.dtype,
+                device=text.device,
+            )
+            joint = torch.cat((text, target_pad), dim=1).index_select(1, layout.source_indices)
+            joint.index_copy_(1, layout.image_positions, self.img_in(hidden))
+            if sp is not None:
+                joint = sp.layout.split_joint(joint)
+
+        t = timestep.to(device=hidden.device, dtype=hidden.dtype).reshape(1)
+        if self.config.causal_condition:
+            t = torch.cat((t, torch.zeros_like(t)), dim=0)
+        time = self.time_text_embed(t, joint)
+        modulation = self.modulation(time)
+        block_modulation = _prepare_block_modulation(
+            modulation,
+            active_layout,
+            causal_condition=self.config.causal_condition,
+            decode=decode,
+        )
+
+        for index, block in enumerate(self.transformer_blocks):
+            layer_cache = cache.layer(index) if cache is not None else None
+            joint = block(
+                joint,
+                block_modulation,
+                active_layout,
+                cache=layer_cache,
+                decode=decode,
+                sp=sp,
+            )
+
+        normalized = self.norm_out(joint, time, active_layout, decode=decode)
+        result = self.proj_out(normalized[:, active_layout.prefix_tokens :, :])
+        if cache is not None and not decode:
+            cache.mark_ready(layout.prefix_tokens)
+        return sp.gather_target(result) if sp is not None else result
+
+    @torch.no_grad()
+    def load_weights(self, state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict]) -> None:
+        def _require(name: str, expected_shape: tuple[int, ...]) -> torch.Tensor:
+            value = lookup_state_tensor(state_dicts, name)
+            if value is None:
+                raise KeyError(f"Transformer checkpoint is missing tensor {name!r}")
+            if tuple(value.shape) != expected_shape:
+                raise ValueError(
+                    f"Transformer tensor {name!r} has shape {tuple(value.shape)}, expected {expected_shape}"
+                )
+            return value
+
+        def _copy(param: torch.Tensor, name: str) -> None:
+            param.copy_(_require(name, tuple(param.shape)).to(dtype=param.dtype))
+
+        _copy(self.img_in.weight, "img_in.weight")
+        _copy(self.txt_in.text_norm.weight, "txt_in.text_norm.weight")
+        _copy(self.txt_in.in_layer.weight, "txt_in.in_layer.weight")
+        _copy(self.txt_in.out_layer.weight, "txt_in.out_layer.weight")
+        _copy(
+            self.time_text_embed.timestep_embedder.linear_1.weight,
+            "time_text_embed.timestep_embedder.linear_1.weight",
+        )
+        _copy(
+            self.time_text_embed.timestep_embedder.linear_2.weight,
+            "time_text_embed.timestep_embedder.linear_2.weight",
+        )
+        _copy(self.modulation[1].weight, "modulation.1.weight")
+        _copy(self.norm_out.linear.weight, "norm_out.linear.weight")
+        _copy(self.proj_out.weight, "proj_out.weight")
+
+        dim = self.config.num_heads * self.config.head_dim
+        mlp_hidden = dim * self.config.mlp_ratio
+        for i, block in enumerate(self.transformer_blocks):
+            prefix = f"transformer_blocks.{i}."
+            q = _require(prefix + "attn.to_q.weight", (dim, dim))
+            k = _require(prefix + "attn.to_k.weight", (dim, dim))
+            v = _require(prefix + "attn.to_v.weight", (dim, dim))
+            block.attn.to_qkv.weight.copy_(torch.cat((q, k, v), dim=0).to(dtype=block.attn.to_qkv.weight.dtype))
+            _copy(block.attn.norm_q.weight, prefix + "attn.norm_q.weight")
+            _copy(block.attn.norm_k.weight, prefix + "attn.norm_k.weight")
+            _copy(block.attn.to_out[0].weight, prefix + "attn.to_out.0.weight")
+
+            gate = _require(prefix + "img_mlp.gate_layer.weight", (mlp_hidden, dim))
+            proj = _require(prefix + "img_mlp.proj.weight", (mlp_hidden, dim))
+            block.img_mlp.gate_up.weight.copy_(
+                torch.cat((gate, proj), dim=0).to(dtype=block.img_mlp.gate_up.weight.dtype)
+            )
+            _copy(block.img_mlp.out.weight, prefix + "img_mlp.out.weight")

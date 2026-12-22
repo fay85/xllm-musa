@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from xllm.python_v2.model_executor.dit.registry import DiTPipelineRegistration, register_dit_pipeline
 from xllm.python_v2.model_executor.execution_pipeline import create_single_model_pipeline
 from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import (
     DeepseekV41AttentionMetadataBuilder,
@@ -37,6 +38,7 @@ from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from xllm.python_v2.platforms.musa.models.speculative.qwen4_mtp import Qwen4MtpForCausalLM
 from xllm.python_v2.platforms.musa.pipelines.dflash2_pipeline import create_dflash2_pipeline
+from xllm.python_v2.platforms.musa.pipelines.dit.qwen_image_21_factory import create_qwen_image_21_pipeline
 from xllm.python_v2.platforms.musa.pipelines.dspark_pipeline import create_dspark_pipeline
 from xllm.python_v2.platforms.musa.pipelines.qwen3_5_mtp_pipeline import create_qwen3_5_mtp_pipeline
 from xllm.python_v2.platforms.musa.pipelines.qwen4_mtp_pipeline import Qwen4MtpExecutionPipeline
@@ -168,4 +170,23 @@ MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
     DEEPSEEK_V41_DSPARK_REGISTRATION,
 )
 
-__all__ = ["MUSA_REGISTRATIONS"]
+QWEN_IMAGE_21_DIT_REGISTRATION = DiTPipelineRegistration(
+    pipeline_names=("QwenImage21Pipeline",),
+    pipeline_factory=create_qwen_image_21_pipeline,
+)
+MUSA_DIT_REGISTRATIONS: tuple[DiTPipelineRegistration, ...] = (QWEN_IMAGE_21_DIT_REGISTRATION,)
+
+_MUSA_DIT_PIPELINES_REGISTERED = False
+
+
+def register_musa_dit_pipelines() -> None:
+    """Register all MUSA python_v2 DiT pipeline factories (idempotent)."""
+    global _MUSA_DIT_PIPELINES_REGISTERED
+    if _MUSA_DIT_PIPELINES_REGISTERED:
+        return
+    for registration in MUSA_DIT_REGISTRATIONS:
+        register_dit_pipeline("musa", registration)
+    _MUSA_DIT_PIPELINES_REGISTERED = True
+
+
+__all__ = ["MUSA_DIT_REGISTRATIONS", "MUSA_REGISTRATIONS", "register_musa_dit_pipelines"]

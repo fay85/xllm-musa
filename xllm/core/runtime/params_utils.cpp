@@ -547,6 +547,13 @@ void forward_output_to_proto(
             ->mutable_audio_tensors(),
         dit_output.audio_tensors);
   }
+  if (dit_output.error_status.has_value() && !dit_output.error_status->ok()) {
+    proto::DiTForwardOutput* pb_dit_output =
+        pb_forward_output->mutable_dit_forward_output();
+    pb_dit_output->set_error_code(
+        static_cast<int32_t>(dit_output.error_status->code()));
+    pb_dit_output->set_error_message(dit_output.error_status->message());
+  }
   for (const JsonObjectOutputError& error : json_object_errors) {
     proto::JsonObjectOutputError* pb_error =
         pb_forward_output->add_json_object_errors();
@@ -844,6 +851,11 @@ bool proto_to_dit_forward_output(const proto::DiTForwardOutput& pb_dit_outputs,
   dit_outputs.encoded_video = pb_dit_outputs.has_encoded_video()
                                   ? pb_dit_outputs.encoded_video()
                                   : dit_outputs.has_mp4_payload();
+  dit_outputs.error_status.reset();
+  if (pb_dit_outputs.has_error_code()) {
+    dit_outputs.error_status = decode_dit_error_status(
+        pb_dit_outputs.error_code(), pb_dit_outputs.error_message());
+  }
   return true;
 }
 

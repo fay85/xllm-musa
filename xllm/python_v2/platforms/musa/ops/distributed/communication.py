@@ -24,6 +24,20 @@ import torch.distributed as dist
 _GROUPS: dict[tuple[str, str], dist.ProcessGroup] = {}
 _TP_REDUCERS: dict[tuple[str, dist.ProcessGroup], Callable[[torch.Tensor], bool]] = {}
 IPC_ALLGATHER_MAX_BYTES = 2 * 1024 * 1024
+_SUPPORTED_GROUPS = frozenset(
+    {
+        "tp",
+        "dp",
+        "moe_ep",
+        "dit_tp",
+        "dit_sp",
+        "dit_cfg",
+        "dit_vae",
+        "dit_text_encoder_tp",
+        "dit_ep",
+        "dit_moe_tp",
+    }
+)
 
 
 def register_tp_reducer(
@@ -40,12 +54,26 @@ def _device_key(device: torch.device | str) -> str:
 
 
 def register_group(name: str, group: dist.ProcessGroup, *, device: torch.device | str) -> None:
-    if name not in {"tp", "dp", "moe_ep"}:
+    if name not in _SUPPORTED_GROUPS:
         raise ValueError(f"Unsupported MUSA group: {name}")
     key = (name, _device_key(device))
     if key in _GROUPS and _GROUPS[key] is not group:
         raise ValueError(f"MUSA process group {name} on {key[1]} is already registered")
     _GROUPS[key] = group
+
+
+def named_group(name: str, device: torch.device | str) -> dist.ProcessGroup | None:
+    return _GROUPS.get((name, _device_key(device)))
+
+
+def named_group_rank(name: str, device: torch.device | str) -> int:
+    group = named_group(name, device)
+    return group.rank() if group is not None else 0
+
+
+def named_group_size(name: str, device: torch.device | str) -> int:
+    group = named_group(name, device)
+    return group.size() if group is not None else 1
 
 
 def tp_group(device: torch.device | str) -> dist.ProcessGroup:
@@ -317,3 +345,75 @@ def moe_ep_all_reduce(value: torch.Tensor) -> None:
     if native_reduce is not None and native_reduce(value) is not None:
         return
     dist.all_reduce(value, group=_group("moe_ep", value.device))
+
+
+def group_all_reduce(
+    value: torch.Tensor,
+    *,
+    group_name: str,
+    op: dist.ReduceOp.RedOpType = dist.ReduceOp.SUM,
+) -> torch.Tensor:
+    if not value.is_contiguous():
+        raise ValueError("group_all_reduce tensor must be contiguous")
+    group = _group(group_name, value.device)
+    if group.size() <= 1:
+        return value
+    dist.all_reduce(value, op=op, group=group)
+    return value
+
+
+def group_all_gather(value: torch.Tensor, *, dim: int, group_name: str) -> torch.Tensor:
+    group = _group(group_name, value.device)
+    world_size = group.size()
+    if world_size <= 1:
+        return value
+    rank_dim = dim if dim >= 0 else value.ndim + dim
+    contiguous = value.contiguous()
+    if rank_dim == 0:
+        out_shape = (world_size * contiguous.shape[0], *contiguous.shape[1:])
+        output = torch.empty(out_shape, dtype=contiguous.dtype, device=contiguous.device)
+        dist.all_gather_into_tensor(output, contiguous, group=group)
+        return output
+    if rank_dim == 1 and contiguous.ndim >= 2 and contiguous.shape[0] == 1:
+        flat_in = contiguous.squeeze(0)
+        flat_out = torch.empty(
+            (world_size * flat_in.shape[0], *flat_in.shape[1:]),
+            dtype=contiguous.dtype,
+            device=contiguous.device,
+        )
+        dist.all_gather_into_tensor(flat_out, flat_in, group=group)
+        return flat_out.unsqueeze(0)
+    outputs = [torch.empty_like(contiguous) for _ in range(world_size)]
+    dist.all_gather(outputs, contiguous, group=group)
+    return torch.cat(outputs, dim=rank_dim)
+
+
+def group_all_to_all_single(
+    output: torch.Tensor,
+    input_tensor: torch.Tensor,
+    *,
+    group_name: str,
+) -> torch.Tensor:
+    if not output.is_contiguous():
+        raise ValueError("group_all_to_all_single output tensor must be contiguous")
+    group = _group(group_name, input_tensor.device)
+    if group.size() <= 1:
+        output.copy_(input_tensor)
+        return output
+    dist.all_to_all_single(output, input_tensor.contiguous(), group=group)
+    return output
+
+
+def group_send(tensor: torch.Tensor, dst_local_rank: int, *, group_name: str) -> None:
+    group = _group(group_name, tensor.device)
+    global_dst = dist.get_global_rank(group, dst_local_rank)
+    dist.send(tensor.contiguous(), dst=global_dst, group=group)
+
+
+def group_recv(tensor: torch.Tensor, src_local_rank: int, *, group_name: str) -> torch.Tensor:
+    if not tensor.is_contiguous():
+        raise ValueError("group_recv destination tensor must be contiguous")
+    group = _group(group_name, tensor.device)
+    global_src = dist.get_global_rank(group, src_local_rank)
+    dist.recv(tensor, src=global_src, group=group)
+    return tensor

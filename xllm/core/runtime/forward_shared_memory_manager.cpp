@@ -167,6 +167,14 @@ constexpr uint64_t kRawOutputFormatTag = 0x584C4C4F00000004ULL;
 constexpr uint64_t kTaggedDiTOutputFormat = 0x584C4C4F00000005ULL;
 // v6: only traced VLM outputs append a vector of Encoder reports.
 constexpr uint64_t kEncoderOutputFormat = 0x584C4C4F00000006ULL;
+// v7: an explicit request-level error status follows the DiT payload.
+constexpr uint64_t kErrorDiTOutputFormat = 0x584C4C4F00000007ULL;
+
+enum class DiTOutputWireFormat : uint8_t {
+  LEGACY_V4 = 0,
+  TAGGED_VIDEO_V5 = 1,
+  ERROR_V7 = 2,
+};
 
 struct RawOutputLayoutHeader final {
   uint64_t format_tag = kRawOutputFormatTag;
@@ -2546,7 +2554,7 @@ size_t calculate_json_object_errors_size(
 }
 
 size_t calculate_raw_forward_output_size(const RawForwardOutput& output,
-                                         bool tagged_dit) {
+                                         DiTOutputWireFormat dit_format) {
   size_t size = 0;
 
   size += type_size<uint64_t>;
@@ -2563,17 +2571,28 @@ size_t calculate_raw_forward_output_size(const RawForwardOutput& output,
   size += get_vector_size(output.out_tokens);
   size += get_vector_size(output.out_logprobs);
   size += type_size<int64_t>;  // prepared_token
+  const bool has_dit_error =
+      dit_format == DiTOutputWireFormat::ERROR_V7 &&
+      output.dit_forward_output.error_status.has_value() &&
+      !output.dit_forward_output.error_status->ok();
   const bool has_dit_forward_output =
-      !output.dit_forward_output.tensors.empty();
+      !output.dit_forward_output.tensors.empty() ||
+      !output.dit_forward_output.text_output.empty() ||
+      !output.dit_forward_output.audio_tensors.empty() || has_dit_error;
   size += type_size<bool>;
   if (has_dit_forward_output) {
     size += get_dit_forward_output_size(output.dit_forward_output);
-    if (tagged_dit) {
+    if (dit_format == DiTOutputWireFormat::TAGGED_VIDEO_V5) {
       size += type_size<bool>;
+    } else if (has_dit_error) {
+      size +=
+          type_size<int32_t> +
+          get_string_size(output.dit_forward_output.error_status->message());
     }
   }
 
-  if (!tagged_dit && !output.encoder_traces.empty()) {
+  if (dit_format == DiTOutputWireFormat::LEGACY_V4 &&
+      !output.encoder_traces.empty()) {
     size += get_string_vector_size(output.encoder_traces);
   }
   size += type_size<uint64_t>;  // mm_dict_vec count
@@ -2739,7 +2758,7 @@ void read_json_object_errors(const char*& buffer,
 
 void deserialize_raw_forward_output(const char*& buffer,
                                     bool has_traces,
-                                    bool tagged_dit,
+                                    DiTOutputWireFormat dit_format,
                                     RawForwardOutput& output) {
   uint64_t outputs_count;
   read_data(buffer, outputs_count);
@@ -2764,11 +2783,22 @@ void deserialize_raw_forward_output(const char*& buffer,
   if (has_dit_forward_output) {
     auto& dit = output.dit_forward_output;
     read_dit_forward_output(buffer, dit);
-    if (tagged_dit) {
+    dit.error_status.reset();
+    if (dit_format == DiTOutputWireFormat::TAGGED_VIDEO_V5) {
       read_data(buffer, dit.encoded_video);
+    } else if (dit_format == DiTOutputWireFormat::ERROR_V7) {
+      dit.encoded_video = false;
+      int32_t raw_code = 0;
+      std::string error_message;
+      read_data(buffer, raw_code);
+      read_string(buffer, error_message);
+      dit.error_status =
+          decode_dit_error_status(raw_code, std::move(error_message));
     } else {
       dit.encoded_video = dit.has_mp4_payload();
     }
+  } else {
+    output.dit_forward_output = DiTForwardOutput{};
   }
 
   uint64_t mm_dict_count = 0;
@@ -2784,7 +2814,7 @@ void deserialize_raw_forward_output(const char*& buffer,
 }
 
 void serialize_raw_forward_output(const RawForwardOutput& output,
-                                  bool tagged_dit,
+                                  DiTOutputWireFormat dit_format,
                                   char*& buffer) {
   write_data(buffer, static_cast<uint64_t>(output.outputs.size()));
   for (const auto& sample : output.outputs) {
@@ -2802,13 +2832,24 @@ void serialize_raw_forward_output(const RawForwardOutput& output,
 
   write_data(buffer, output.prepared_token);
 
+  const bool has_dit_error =
+      dit_format == DiTOutputWireFormat::ERROR_V7 &&
+      output.dit_forward_output.error_status.has_value() &&
+      !output.dit_forward_output.error_status->ok();
   const bool has_dit_forward_output =
-      !output.dit_forward_output.tensors.empty();
+      !output.dit_forward_output.tensors.empty() ||
+      !output.dit_forward_output.text_output.empty() ||
+      !output.dit_forward_output.audio_tensors.empty() || has_dit_error;
   write_data(buffer, has_dit_forward_output);
   if (has_dit_forward_output) {
     write_dit_forward_output(buffer, output.dit_forward_output);
-    if (tagged_dit) {
+    if (dit_format == DiTOutputWireFormat::TAGGED_VIDEO_V5) {
       write_data(buffer, output.dit_forward_output.encoded_video);
+    } else if (has_dit_error) {
+      write_data(
+          buffer,
+          static_cast<int32_t>(output.dit_forward_output.error_status->code()));
+      write_string(buffer, output.dit_forward_output.error_status->message());
     }
   }
 
@@ -2816,7 +2857,8 @@ void serialize_raw_forward_output(const RawForwardOutput& output,
   for (const auto& dict : output.mm_dict_vec) {
     write_mm_dict(buffer, dict);
   }
-  if (!tagged_dit && !output.encoder_traces.empty()) {
+  if (dit_format == DiTOutputWireFormat::LEGACY_V4 &&
+      !output.encoder_traces.empty()) {
     write_string_vector(buffer, output.encoder_traces);
   }
 }
@@ -3562,18 +3604,26 @@ bool ForwardSharedMemoryManager::raw_output_write(
   output.unsafe_request_ids = unsafe_request_ids;
   output.mm_dict_vec = mm_dict_vec;
   output.encoder_traces = encoder_traces;
-  // A raw tensor that looks like an MP4
-  // needs an explicit false flag to override the legacy reader's inference.
-  const bool tagged_dit =
-      dit_output.encoded_video || dit_output.has_mp4_payload();
-  uint64_t payload_size = calculate_raw_forward_output_size(output, tagged_dit);
-  if (!encoder_traces.empty() &&
+  // Preserve v4 for ordinary tensors. A raw tensor that looks like an MP4
+  // needs v5 to override legacy inference; traced VLM outputs use v6; DiT
+  // error status uses v7.
+  const bool has_dit_error =
+      dit_output.error_status.has_value() && !dit_output.error_status->ok();
+  const bool tagged_dit = !has_dit_error && (dit_output.encoded_video ||
+                                             dit_output.has_mp4_payload());
+  const DiTOutputWireFormat dit_format =
+      has_dit_error ? DiTOutputWireFormat::ERROR_V7
+                    : (tagged_dit ? DiTOutputWireFormat::TAGGED_VIDEO_V5
+                                  : DiTOutputWireFormat::LEGACY_V4);
+  uint64_t payload_size = calculate_raw_forward_output_size(output, dit_format);
+  if (dit_format == DiTOutputWireFormat::LEGACY_V4 &&
+      !output.encoder_traces.empty() &&
       sizeof(ControlMetadata) + sizeof(RawOutputLayoutHeader) + payload_size >
           size()) {
     // Serving the original output takes precedence. The receiver knows
     // which slots expected a report and marks them partial.
     output.encoder_traces.clear();
-    payload_size = calculate_raw_forward_output_size(output, tagged_dit);
+    payload_size = calculate_raw_forward_output_size(output, dit_format);
   }
   const uint64_t total_size =
       sizeof(ControlMetadata) + sizeof(RawOutputLayoutHeader) + payload_size;
@@ -3583,14 +3633,17 @@ bool ForwardSharedMemoryManager::raw_output_write(
     return false;
   }
 
+  const uint64_t format_tag = has_dit_error
+                                  ? kErrorDiTOutputFormat
+                                  : (tagged_dit ? kTaggedDiTOutputFormat
+                                                : (output.encoder_traces.empty()
+                                                       ? kRawOutputFormatTag
+                                                       : kEncoderOutputFormat));
   char* data_ptr = static_cast<char*>(base_address()) + sizeof(ControlMetadata);
-  write_data(data_ptr,
-             tagged_dit                      ? kTaggedDiTOutputFormat
-             : output.encoder_traces.empty() ? kRawOutputFormatTag
-                                             : kEncoderOutputFormat);
+  write_data(data_ptr, format_tag);
   write_data(data_ptr, payload_size);
   char* payload_begin = data_ptr;
-  serialize_raw_forward_output(output, tagged_dit, data_ptr);
+  serialize_raw_forward_output(output, dit_format, data_ptr);
   CHECK_EQ(data_ptr, payload_begin + payload_size)
       << "packed raw forward output payload size mismatch";
   const uint64_t real_size =
@@ -3659,15 +3712,23 @@ bool ForwardSharedMemoryManager::raw_output_read(
   RawOutputLayoutHeader layout;
   read_data(cursor, layout.format_tag);
   read_data(cursor, layout.payload_bytes);
-  const bool tagged_dit = layout.format_tag == kTaggedDiTOutputFormat;
-  const bool has_traces = layout.format_tag == kEncoderOutputFormat;
-  CHECK(tagged_dit || has_traces || layout.format_tag == kRawOutputFormatTag)
-      << "incompatible raw output format; engine and workers must run the same "
-         "packed output schema";
+  DiTOutputWireFormat dit_format = DiTOutputWireFormat::LEGACY_V4;
+  bool has_traces = false;
+  if (layout.format_tag == kTaggedDiTOutputFormat) {
+    dit_format = DiTOutputWireFormat::TAGGED_VIDEO_V5;
+  } else if (layout.format_tag == kEncoderOutputFormat) {
+    has_traces = true;
+  } else if (layout.format_tag == kErrorDiTOutputFormat) {
+    dit_format = DiTOutputWireFormat::ERROR_V7;
+  } else {
+    CHECK_EQ(layout.format_tag, kRawOutputFormatTag)
+        << "incompatible raw output format; engine and workers must run the "
+           "same packed output schema";
+  }
   CHECK_LE(layout.payload_bytes, available - sizeof(RawOutputLayoutHeader))
       << "raw output payload overflow";
   const char* payload_begin = cursor;
-  deserialize_raw_forward_output(cursor, has_traces, tagged_dit, output);
+  deserialize_raw_forward_output(cursor, has_traces, dit_format, output);
   CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), layout.payload_bytes)
       << "raw output payload size mismatch";
 

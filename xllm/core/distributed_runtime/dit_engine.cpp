@@ -19,6 +19,8 @@ limitations under the License.
 #include <glog/logging.h>
 #include <sys/sysinfo.h>
 
+#include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -35,6 +37,7 @@ limitations under the License.
 #include "framework/lora/lora_runtime.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
+#include "runtime/forward_shared_memory_manager.h"
 #include "runtime/worker.h"
 #include "util/env_var.h"
 #include "util/timer.h"
@@ -143,8 +146,8 @@ bool DiTEngine::init_model() {
 
 // TODO : change to ForwardOutput?
 DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
-  if (worker_clients_.empty()) {
-    // empty worker, return
+  if (worker_clients_.empty() || batches.empty()) {
+    // empty worker or batch, return
     return {};
   }
 
@@ -153,6 +156,39 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
   forward_input.input_params.dit_forward_input.emplace(
       batches[0].prepare_forward_input());
   COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());
+
+  const uint64_t input_limit = forward_input_limit();
+  const uint64_t input_size =
+      ForwardSharedMemoryManager::input_size(forward_input);
+  if (input_size > input_limit) {
+    if (batches[0].size() > 1) {
+      LOG(WARNING) << "DiT combined batch (" << batches[0].size()
+                   << " requests) exceeds transport capacity: input_bytes="
+                   << input_size << " capacity_bytes=" << input_limit
+                   << "; splitting into single-request sub-batches";
+      for (const auto& request : batches[0].requests()) {
+        std::vector<DiTBatch> single_batch(1);
+        single_batch[0].add(request);
+        step(single_batch);
+      }
+      return {};
+    }
+    LOG(WARNING) << "DiT forward input exceeds transport capacity: input_bytes="
+                 << input_size << " capacity_bytes=" << input_limit
+                 << " excess_bytes=" << (input_size - input_limit);
+    DiTForwardOutput output;
+    output.error_status =
+        Status(StatusCode::RESOURCE_EXHAUSTED,
+               "DiT forward input requires " + std::to_string(input_size) +
+                   " bytes, exceeding worker transport limit (" +
+                   std::to_string(input_limit) +
+                   " bytes); reduce input size or increase "
+                   "max_body_size/input_shm_size",
+               FailureReason::INVALID_PARAMETER);
+    batches[0].process_forward_output(output);
+    COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
+    return output;
+  }
 
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(worker_clients_num_);
@@ -173,6 +209,21 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
   batches[0].process_forward_output(output);
   COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
   return output;
+}
+
+uint64_t DiTEngine::forward_input_limit() const {
+  uint64_t input_limit = std::numeric_limits<uint64_t>::max();
+  for (const auto& worker : worker_clients_) {
+    input_limit = std::min(input_limit, worker->forward_input_limit());
+  }
+  return input_limit;
+}
+
+uint64_t DiTEngine::forward_output_limit() const {
+  if (worker_clients_.empty()) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return worker_clients_.front()->forward_output_limit();
 }
 
 std::vector<int64_t> DiTEngine::get_active_activation_memory() const {

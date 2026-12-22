@@ -32,7 +32,8 @@ namespace xllm {
 class DiTRpcBodyLimit final {
  public:
   explicit DiTRpcBodyLimit(const std::string& model_type)
-      : applies_(Platform::is_mlu() && model_type == "QwenImage21Pipeline") {
+      : applies_((Platform::is_mlu() || Platform::is_musa()) &&
+                 model_type == "QwenImage21Pipeline") {
     if (!applies_) {
       return;
     }

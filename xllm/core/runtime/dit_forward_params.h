@@ -21,7 +21,10 @@ limitations under the License.
 #include <cstring>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <string>
+#include <utility>
 
+#include "core/common/types.h"
 #include "framework/request/dit_request_state.h"
 
 namespace xllm {
@@ -148,6 +151,8 @@ struct DiTForwardOutput {
   std::vector<std::string> text_output;
   // A muxed clip uses one CPU uint8 [1, bytes] tensor per request.
   bool encoded_video = false;
+  // Optional request-level error status returned from execution/validation.
+  std::optional<Status> error_status;
 
   // Also used to recognize workers predating the explicit output flag.
   bool has_mp4_payload() const {
@@ -161,5 +166,21 @@ struct DiTForwardOutput {
            std::memcmp(bytes.data_ptr<uint8_t>() + 4, "ftyp", 4) == 0;
   }
 };
+
+inline std::optional<Status> decode_dit_error_status(int32_t raw_code,
+                                                     std::string message) {
+  const StatusCode code =
+      (raw_code >= static_cast<int32_t>(StatusCode::OK) &&
+       raw_code <= static_cast<int32_t>(StatusCode::UNAVAILABLE))
+          ? static_cast<StatusCode>(raw_code)
+          : StatusCode::UNKNOWN;
+  if (code == StatusCode::OK) {
+    return std::nullopt;
+  }
+  const FailureReason reason = code == StatusCode::RESOURCE_EXHAUSTED
+                                   ? FailureReason::INVALID_PARAMETER
+                                   : FailureReason::UNSPECIFIED;
+  return Status(code, std::move(message), reason);
+}
 
 }  // namespace xllm
