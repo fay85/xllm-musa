@@ -38,6 +38,8 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/observability/batch_observation.h"
+#include "core/framework/observability/encoder_trace.h"
+#include "core/framework/observability/encoder_trace_contract.h"
 #include "core/framework/request/sequence.h"
 #include "core/util/env_var.h"
 #include "core/util/log_field.h"
@@ -270,6 +272,29 @@ Request::~Request() {
 
 void Request::create_sequences_group() {
   SequenceParams sequence_params;
+  const bool remote = has_remote_embeddings(state_.embedding_receive);
+  if (!state_.is_graph_warmup && can_return_engine_trace() &&
+      (remote || state_.mm_data.valid())) {
+    const auto& ctx = *observation_context();
+    const bool items = state_.mm_data.hold<MMItemVec>();
+    const size_t count = remote  ? state_.embedding_receive.sources->size()
+                         : items ? state_.mm_data.size()
+                                 : 0;
+    encoder_trace_ = std::make_shared<EncoderTrace>(ctx, count, remote);
+    if (remote) {
+      state_.embedding_receive.trace = encoder_trace_;
+    } else if (items) {
+      // Attach to the original metadata before chunk slicing and beam copies.
+      sequence_params.encoder_trace = encoder_trace_;
+      uint32_t index = 0;
+      for (auto& item : state_.mm_data.items<MMItemVec>()) {
+        item.mutable_state().trace = {.index = index++,
+                                      .level = ctx.trace_level()};
+      }
+    } else {
+      encoder_trace_->missing();
+    }
+  }
   sequence_params.seq_capacity = state_.seq_capacity;
   sequence_params.skip_special_tokens = state_.skip_special_tokens;
   sequence_params.include_stop_str_in_output =
@@ -1283,6 +1308,9 @@ std::optional<proto::EngineRequestTrace> Request::snapshot_engine_trace(
     *trace.mutable_prefill() = *prefill_engine_trace_;
   }
   fill_engine_trace_timing(role, trace);
+  if (encoder_trace_ && role != InstanceRole::DECODE) {
+    encoder_trace_->snapshot(*visit);
+  }
   if (context.trace_level() < 2) {
     return trace;
   }
@@ -1432,6 +1460,7 @@ void Request::import_prefill_engine_trace(
       prefill_engine_trace_->clear_sequences();
     }
   }
+  encoder_trace_contract::restrict_visit(prefill_engine_trace_.get(), level);
 }
 
 RequestOutput Request::generate_output(const Tokenizer& tokenizer,

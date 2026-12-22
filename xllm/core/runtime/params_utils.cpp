@@ -276,6 +276,10 @@ void proto_to_forward_output(const proto::ForwardOutput& pb_output,
     }
     raw_forward_output.outputs.emplace_back(s);
   }
+  raw_forward_output.encoder_traces.clear();
+  for (const auto& report : pb_output.encoder_traces()) {
+    raw_forward_output.encoder_traces.emplace_back(report.SerializeAsString());
+  }
   raw_forward_output.mm_dict_vec.resize(pb_output.mm_dict_vec_size());
   for (int32_t pos = 0; pos < pb_output.mm_dict_vec_size(); ++pos) {
     MMDict dict;

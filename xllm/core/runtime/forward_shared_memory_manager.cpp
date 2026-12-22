@@ -150,7 +150,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v22: each PD transfer declares whether its SWA group is replicated.
 // v23: remove precomputed MTP shift tensors.
 // v24: add local suffix tokens, split MMData arena, and sampling penalties.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000018ULL;
+// v25: traced media carry a position independent of remote attachment.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000019ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -164,6 +165,8 @@ constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000018ULL;
 constexpr uint64_t kRawOutputFormatTag = 0x584C4C4F00000004ULL;
 // v5: an explicit video flag follows the DiT payload.
 constexpr uint64_t kTaggedDiTOutputFormat = 0x584C4C4F00000005ULL;
+// v6: only traced VLM outputs append a vector of Encoder reports.
+constexpr uint64_t kEncoderOutputFormat = 0x584C4C4F00000006ULL;
 
 struct RawOutputLayoutHeader final {
   uint64_t format_tag = kRawOutputFormatTag;
@@ -778,6 +781,14 @@ inline void write_mm_item(RawInputSerializeContext& context,
   write_data(context.descriptor,
              static_cast<uint8_t>(state.mm_item_index().has_value()));
   write_data(context.descriptor, state.mm_item_index().value_or(0));
+  write_data(context.descriptor, static_cast<uint8_t>(state.trace.level));
+  if (state.trace.level > 0) {
+    write_data(context.descriptor, state.trace.index);
+    write_data(context.descriptor, state.trace.attempt.has_value());
+    if (state.trace.attempt) {
+      write_data(context.descriptor, *state.trace.attempt);
+    }
+  }
   write_data(context.descriptor, state.token_pos().offset);
   write_data(context.descriptor, state.token_pos().length);
   write_data(context.descriptor, state.mm_token_num());
@@ -1623,6 +1634,17 @@ inline void read_mm_item(ReadContext& context, MMDataItem& item) {
   uint32_t item_index;
   read_data(context, has_item_index);
   read_data(context, item_index);
+  uint8_t level;
+  read_data(context, level);
+  state.trace.level = level;
+  if (level > 0) {
+    read_data(context, state.trace.index);
+    bool attempt;
+    read_data(context, attempt);
+    if (attempt) {
+      read_data(context, state.trace.attempt.emplace());
+    }
+  }
   state.mutable_mm_item_index() =
       has_item_index ? std::optional<uint32_t>(item_index) : std::nullopt;
 
@@ -2551,6 +2573,9 @@ size_t calculate_raw_forward_output_size(const RawForwardOutput& output,
     }
   }
 
+  if (!tagged_dit && !output.encoder_traces.empty()) {
+    size += get_string_vector_size(output.encoder_traces);
+  }
   size += type_size<uint64_t>;  // mm_dict_vec count
   for (const auto& dict : output.mm_dict_vec) {
     size += get_mm_dict_size(dict);
@@ -2713,6 +2738,7 @@ void read_json_object_errors(const char*& buffer,
 }
 
 void deserialize_raw_forward_output(const char*& buffer,
+                                    bool has_traces,
                                     bool tagged_dit,
                                     RawForwardOutput& output) {
   uint64_t outputs_count;
@@ -2751,6 +2777,10 @@ void deserialize_raw_forward_output(const char*& buffer,
   for (auto& dict : output.mm_dict_vec) {
     read_mm_dict(buffer, dict);
   }
+  output.encoder_traces.clear();
+  if (has_traces) {
+    read_string_vector(buffer, output.encoder_traces);
+  }
 }
 
 void serialize_raw_forward_output(const RawForwardOutput& output,
@@ -2785,6 +2815,9 @@ void serialize_raw_forward_output(const RawForwardOutput& output,
   write_data(buffer, static_cast<uint64_t>(output.mm_dict_vec.size()));
   for (const auto& dict : output.mm_dict_vec) {
     write_mm_dict(buffer, dict);
+  }
+  if (!tagged_dit && !output.encoder_traces.empty()) {
+    write_string_vector(buffer, output.encoder_traces);
   }
 }
 
@@ -3494,7 +3527,8 @@ bool ForwardSharedMemoryManager::raw_output_write(
     const std::vector<MMDict>& mm_dict_vec,
     std::vector<std::optional<EncoderResult>> encoder_results,
     const torch::Tensor& queried_token_ids,
-    const torch::Tensor& queried_token_logprobs) {
+    const torch::Tensor& queried_token_logprobs,
+    const std::vector<std::string>& encoder_traces) {
   RawForwardOutput output;
   convert_tensor_to_raw_output(next_tokens,
                                logprobs,
@@ -3527,12 +3561,20 @@ bool ForwardSharedMemoryManager::raw_output_write(
   output.failed_request_ids = failed_request_ids;
   output.unsafe_request_ids = unsafe_request_ids;
   output.mm_dict_vec = mm_dict_vec;
-  // Preserve v4 for ordinary tensors. A raw tensor that looks like an MP4
+  output.encoder_traces = encoder_traces;
+  // A raw tensor that looks like an MP4
   // needs an explicit false flag to override the legacy reader's inference.
   const bool tagged_dit =
       dit_output.encoded_video || dit_output.has_mp4_payload();
-  const uint64_t payload_size =
-      calculate_raw_forward_output_size(output, tagged_dit);
+  uint64_t payload_size = calculate_raw_forward_output_size(output, tagged_dit);
+  if (!encoder_traces.empty() &&
+      sizeof(ControlMetadata) + sizeof(RawOutputLayoutHeader) + payload_size >
+          size()) {
+    // Serving the original output takes precedence. The receiver knows
+    // which slots expected a report and marks them partial.
+    output.encoder_traces.clear();
+    payload_size = calculate_raw_forward_output_size(output, tagged_dit);
+  }
   const uint64_t total_size =
       sizeof(ControlMetadata) + sizeof(RawOutputLayoutHeader) + payload_size;
   if (unlikely(total_size > size())) {
@@ -3543,7 +3585,9 @@ bool ForwardSharedMemoryManager::raw_output_write(
 
   char* data_ptr = static_cast<char*>(base_address()) + sizeof(ControlMetadata);
   write_data(data_ptr,
-             tagged_dit ? kTaggedDiTOutputFormat : kRawOutputFormatTag);
+             tagged_dit                      ? kTaggedDiTOutputFormat
+             : output.encoder_traces.empty() ? kRawOutputFormatTag
+                                             : kEncoderOutputFormat);
   write_data(data_ptr, payload_size);
   char* payload_begin = data_ptr;
   serialize_raw_forward_output(output, tagged_dit, data_ptr);
@@ -3616,13 +3660,14 @@ bool ForwardSharedMemoryManager::raw_output_read(
   read_data(cursor, layout.format_tag);
   read_data(cursor, layout.payload_bytes);
   const bool tagged_dit = layout.format_tag == kTaggedDiTOutputFormat;
-  CHECK(tagged_dit || layout.format_tag == kRawOutputFormatTag)
+  const bool has_traces = layout.format_tag == kEncoderOutputFormat;
+  CHECK(tagged_dit || has_traces || layout.format_tag == kRawOutputFormatTag)
       << "incompatible raw output format; engine and workers must run the same "
          "packed output schema";
   CHECK_LE(layout.payload_bytes, available - sizeof(RawOutputLayoutHeader))
       << "raw output payload overflow";
   const char* payload_begin = cursor;
-  deserialize_raw_forward_output(cursor, tagged_dit, output);
+  deserialize_raw_forward_output(cursor, has_traces, tagged_dit, output);
   CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), layout.payload_bytes)
       << "raw output payload size mismatch";
 

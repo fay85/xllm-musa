@@ -61,6 +61,15 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+void append_encoder_traces(const std::vector<std::string>& reports,
+                           proto::ForwardOutput* output) {
+  for (const auto& bytes : reports) {
+    proto::EncoderWorkerTrace report;
+    if (report.ParseFromString(bytes)) {
+      *output->add_encoder_traces() = std::move(report);
+    }
+  }
+}
 
 int32_t get_num_decode_seqs_for_schedule_overlap(const ForwardInput& input) {
   if (input.sampling_params.sample_idxes.defined()) {
@@ -225,6 +234,7 @@ void WorkerService::step(
     std::vector<std::string>& failed_request_ids,
     std::vector<std::string>& unsafe_request_ids,
     std::vector<MMDict>& mm_dict_vec,
+    std::vector<std::string>& encoder_traces,
     std::vector<std::optional<EncoderResult>>& encoder_results,
     torch::Tensor& queried_token_ids,
     torch::Tensor& queried_token_logprobs) {
@@ -255,6 +265,7 @@ void WorkerService::step(
       failed_request_ids = forward_outputs.value().failed_request_ids;
       unsafe_request_ids = forward_outputs.value().unsafe_request_ids;
       mm_dict_vec = std::move(sample_output.mm_dict_vec);
+      encoder_traces = std::move(forward_outputs->encoder_traces);
       encoder_results = std::move(forward_outputs.value().encoder_results);
       // Encoder workers return host metadata for both success and failure.
       if (!encoder_results.empty()) {
@@ -415,6 +426,7 @@ void WorkerService::create_polling_shm_thread(
           std::vector<std::string> failed_request_ids;
           std::vector<std::string> unsafe_request_ids;
           std::vector<MMDict> mm_dict_vec;
+          std::vector<std::string> encoder_traces;
           std::vector<std::optional<EncoderResult>> encoder_results;
 
           step(fwd_input,
@@ -435,6 +447,7 @@ void WorkerService::create_polling_shm_thread(
                failed_request_ids,
                unsafe_request_ids,
                mm_dict_vec,
+               encoder_traces,
                encoder_results,
                queried_token_ids,
                queried_token_logprobs);
@@ -459,7 +472,8 @@ void WorkerService::create_polling_shm_thread(
                                                    mm_dict_vec,
                                                    std::move(encoder_results),
                                                    queried_token_ids,
-                                                   queried_token_logprobs);
+                                                   queried_token_logprobs,
+                                                   encoder_traces);
           CHECK(shm_write_ok) << "Worker output shared memory write failed.";
           COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
         }
@@ -902,6 +916,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
         std::vector<std::string> failed_request_ids;
         std::vector<std::string> unsafe_request_ids;
         std::vector<MMDict> mm_dict_vec;
+        std::vector<std::string> encoder_traces;
         std::vector<std::optional<EncoderResult>> encoder_results;
 
         try {
@@ -923,6 +938,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                failed_request_ids,
                unsafe_request_ids,
                mm_dict_vec,
+               encoder_traces,
                encoder_results,
                queried_token_ids,
                queried_token_logprobs);
@@ -955,6 +971,7 @@ void WorkerService::ExecuteModel(::google::protobuf::RpcController* controller,
                                 encoder_results,
                                 queried_token_ids,
                                 queried_token_logprobs);
+        append_encoder_traces(encoder_traces, pb_forward_output);
         COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
       });
 }
@@ -1184,7 +1201,8 @@ void WorkerService::GetLastStepResult(
             !forward_output.json_object_errors.empty() ||
             !forward_output.failed_request_ids.empty() ||
             !forward_output.unsafe_request_ids.empty() ||
-            !sample_output.mm_dict_vec.empty()) {
+            !sample_output.mm_dict_vec.empty() ||
+            !forward_output.encoder_traces.empty()) {
           const std::vector<std::vector<torch::Tensor>> mm_embeddings;
           forward_output_to_proto(next_tokens,
                                   logprobs,
@@ -1207,6 +1225,8 @@ void WorkerService::GetLastStepResult(
                                   forward_output.encoder_results,
                                   queried_token_ids,
                                   queried_token_logprobs);
+          append_encoder_traces(forward_output.encoder_traces,
+                                pb_forward_output);
         }
       }
     }

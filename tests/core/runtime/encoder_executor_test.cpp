@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/encoder_host_cache.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/observability/encoder_trace.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "processors/processor_cache.h"
 
@@ -710,9 +711,45 @@ TEST_F(EncoderExecutorDeathTest, RejectsEncoderOutputWithMissingRows) {
       "embedding rows do not match");
 }
 
+TEST(EncoderExecutorTest, BoundsDetailsWithoutLosingRepeatedComputation) {
+  proto::RequestObservationContext context;
+  context.set_trace_level(3);
+  EncoderTrace trace(context, 1, false);
+  auto item = make_item(MMType::IMAGE, 0, torch::tensor({true}), 9);
+  item.mutable_state().trace = {.index = 0, .level = 3};
+  item.add("pixel_values", torch::ones({1, 2}));
+  EncoderExecutor executor(0);
+  for (int i = 0; i < 34; ++i) {
+    auto params = schedule(MMData(MMType::IMAGE, MMItemVec{item}), 0, 1);
+    params.meta.batch_id = i + 1;
+    executor.prepare(params, [](const ModelInputParams& inputs) -> MMDict {
+      return {{"image|embedding", std::vector{torch::ones({1, 2})}}};
+    });
+    ASSERT_EQ(params.multimodal.encoder_traces.size(), 1);
+    proto::EncoderWorkerTrace report;
+    ASSERT_TRUE(report.ParseFromString(params.multimodal.encoder_traces[0]));
+    trace.local(report, 0);
+  }
+  proto::EngineTraceVisit visit;
+  trace.snapshot(visit);
+  const auto& cache = visit.encoder_cache();
+  EXPECT_EQ(cache.coverage(), proto::EncoderCacheTrace::COMPLETE);
+  EXPECT_EQ(cache.first().bypass().items(), 1);
+  EXPECT_EQ(cache.events().computed().items(), 34);
+  EXPECT_EQ(cache.net_reduction().mm_tokens(), -33);
+  EXPECT_EQ(cache.items_size(), 32);
+  EXPECT_EQ(cache.dropped_items(), 2);
+  trace.missing();
+  trace.snapshot(visit);
+  EXPECT_EQ(cache.coverage(), proto::EncoderCacheTrace::PARTIAL);
+  EXPECT_FALSE(cache.has_net_reduction());
+  EXPECT_FALSE(cache.has_first());
+}
+
 TEST(EncoderExecutorTest, ReusesFullItemEncodingAcrossChunks) {
   MMDataItem item =
       make_item(MMType::IMAGE, 1, torch::ones({4}, torch::kBool), 1);
+  item.mutable_state().trace = {.index = 0, .level = 3};
   item.add("pixel_values", torch::ones({4, 2}));
   const MMData request(MMType::IMAGE, MMItemVec{item});
   EncoderExecutor executor(1024);
@@ -740,6 +777,27 @@ TEST(EncoderExecutorTest, ReusesFullItemEncodingAcrossChunks) {
 
   auto second = schedule(request, 3, 3);
   executor.prepare(second, encode);
+  proto::RequestObservationContext context;
+  context.set_trace_level(3);
+  EncoderTrace trace(context, 1, false);
+  proto::EncoderWorkerTrace report;
+  for (const auto* chunk : {&first, &second}) {
+    ASSERT_EQ(chunk->multimodal.encoder_traces.size(), 1);
+    ASSERT_TRUE(report.ParseFromString(chunk->multimodal.encoder_traces[0]));
+    ASSERT_EQ(report.decisions_size(), 1);
+    EXPECT_EQ(report.decisions(0).embedding_bytes(), full.nbytes());
+    trace.local(report, 0);
+  }
+  proto::EngineTraceVisit visit;
+  trace.snapshot(visit);
+  const auto& cache = visit.encoder_cache();
+  EXPECT_EQ(cache.first().cold().mm_tokens(), 4);
+  EXPECT_EQ(cache.first().hbm().items(), 0);
+  EXPECT_EQ(cache.events().hbm().mm_tokens(), 4);
+  EXPECT_EQ(cache.events().computed().items(), 1);
+  EXPECT_EQ(cache.avoided().items(), 0);
+  EXPECT_EQ(cache.items_size(), 2);
+  EXPECT_TRUE(visit.timing().encoder().has_executor_max_ms());
   EXPECT_EQ(encoder_calls, 1);
   EXPECT_TRUE(torch::equal(
       second.multimodal.mm_data.get<torch::Tensor>("image|embedding").value(),

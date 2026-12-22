@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_receive_pool.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/embedding_transfer/embedding_transfer_codec.h"
+#include "core/framework/observability/encoder_trace.h"
 #include "core/runtime/worker_client.h"
 #include "core/util/registered_slab_pool.h"
 #include "tests/core/framework/embedding_transfer/transfer_test_helpers.h"
@@ -182,8 +183,14 @@ TEST(EmbeddingReceiveCoordinatorTest, PreparesAcceptsReportsAndFrees) {
                                           kReportEndpoint,
                                           kReceiveTimeout,
                                           kTimeout);
-  auto state = coordinator.start(
-      kRequest, kAttach, /*dp_rank=*/0, make_request(service.endpoint()));
+  auto request = make_request(service.endpoint());
+  proto::RequestObservationContext context;
+  context.set_trace_level(3);
+  context.mutable_correlation()->set_attempt_seq(0);
+  auto trace = std::make_shared<EncoderTrace>(context, 1, true);
+  request.trace = trace;
+  auto state =
+      coordinator.start(kRequest, kAttach, /*dp_rank=*/0, std::move(request));
 
   ASSERT_EQ(accepted.wait_for(kTimeout), std::future_status::ready);
   const auto plan = accepted.get();
@@ -200,9 +207,34 @@ TEST(EmbeddingReceiveCoordinatorTest, PreparesAcceptsReportsAndFrees) {
   // Stale reports with a different attach_id are ignored.
   ASSERT_TRUE(
       coordinator.report({{plan->identity, "stale-attach", /*ok=*/false}}));
-  ASSERT_TRUE(coordinator.report({{plan->identity, plan->attach_id, true}}));
+  auto report = std::make_shared<proto::EncoderDeliveryTrace>();
+  report->set_attempt_seq(0);
+  report->set_executor_us(750);
+  report->set_write_us(200);
+  report->set_payload_bytes(128);
+  auto* decision = report->mutable_decision();
+  decision->set_item_index(7);
+  decision->set_mm_tokens(1);
+  decision->set_modality("image");
+  decision->set_source(proto::EncoderItemTrace::STORE);
+  decision->set_action(proto::EncoderItemTrace::REUSED);
+  EmbeddingItemDelivery delivered{
+      plan->identity, plan->attach_id, true, report};
+  ASSERT_TRUE(coordinator.report({delivered, delivered}));
   ASSERT_TRUE(test::await_transfer([&] { return state->can_admit(); }));
   EXPECT_FALSE(state->failure().has_value());
+  proto::EngineTraceVisit visit;
+  trace->snapshot(visit);
+  const auto& cache = visit.encoder_cache();
+  EXPECT_EQ(cache.delivery().ready_items(), 1);
+  EXPECT_EQ(cache.delivery().observed_items(), 1);
+  EXPECT_EQ(cache.delivery().delivered_bytes(), 128);
+  EXPECT_EQ(cache.delivery().blocked_intervals(), 1);
+  EXPECT_EQ(cache.first().store().items(), 1);
+  EXPECT_EQ(cache.net_reduction().mm_tokens(), 1);
+  EXPECT_DOUBLE_EQ(visit.timing().encoder().delivery_write_max_ms(), 0.2);
+  EXPECT_DOUBLE_EQ(visit.timing().encoder().executor_max_ms(), 0.75);
+  EXPECT_TRUE(visit.timing().encoder().has_embedding_receive_ms());
 
   state->request_release();
   ASSERT_EQ(first_free.wait_for(kTimeout), std::future_status::ready);

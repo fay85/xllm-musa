@@ -17,11 +17,13 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <utility>
 
 #include "api_service/request_admission.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/encoder_result.h"
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/request/encode_request.h"
@@ -117,6 +119,15 @@ void EncoderServiceImpl::process_async(std::shared_ptr<EncoderCall> call) {
   }
   EncodeInput input{.request_uid = request.request_uid(),
                     .mm_item_index = request.mm_item_index()};
+  if (request.has_encoder_trace() && request.encoder_trace().level() <= 3) {
+    input.trace.level =
+        std::min(request.encoder_trace().level(),
+                 ServiceConfig::get_instance().max_trace_level());
+    input.trace.index = request.mm_item_index();
+    if (request.encoder_trace().has_attempt_seq()) {
+      input.trace.attempt = request.encoder_trace().attempt_seq();
+    }
+  }
   if (const Status media_status =
           build_encoder_request_messages(request, input.messages);
       !media_status.ok()) {

@@ -2953,6 +2953,9 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
         decoded.dtype,
         result->status.ok() ? result->dtype : torch::ScalarType::Undefined);
   }
+  proto::EncoderWorkerTrace report;
+  report.set_sequence_slot(0);
+  report.set_executor_us(0);
   const auto write_output = [&] {
     return writer_manager.raw_output_write(next_tokens,
                                            undefined,
@@ -2973,7 +2976,10 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
                                            /*unsafe_request_ids=*/
                                            {"request-a"},
                                            /*mm_dict_vec=*/{},
-                                           encoder_results);
+                                           encoder_results,
+                                           {},
+                                           {},
+                                           {report.SerializeAsString()});
   };
   ASSERT_TRUE(write_output());
 
@@ -2982,6 +2988,8 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
       reader_manager.raw_output_read(round_trip, std::chrono::seconds(30)));
 
   ASSERT_EQ(round_trip.outputs.size(), 3u);
+  EXPECT_EQ(round_trip.encoder_traces,
+            (std::vector<std::string>{report.SerializeAsString()}));
   ASSERT_TRUE(round_trip.outputs[0].encoder_result);
   const auto& encoded = *round_trip.outputs[0].encoder_result;
   EXPECT_TRUE(encoded.status.ok());

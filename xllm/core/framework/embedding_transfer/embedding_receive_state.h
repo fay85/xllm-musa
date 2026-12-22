@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -28,6 +29,10 @@ limitations under the License.
 #include "core/framework/multimodal/embedding_span.h"
 
 namespace xllm {
+class EncoderTrace;
+namespace proto {
+class EncoderDeliveryTrace;
+}
 
 // Release is requested on the scheduler thread after every batch that
 // schedules received items has finished worker step preparation. Under
@@ -42,17 +47,21 @@ class EmbeddingReceiveState final {
       size_t item_count,
       std::string request_uid,
       std::function<void()> on_consumer_done = {},
-      std::optional<std::vector<EmbeddingSpan>> embedding_spans = std::nullopt);
+      std::optional<std::vector<EmbeddingSpan>> embedding_spans = std::nullopt,
+      std::shared_ptr<EncoderTrace> trace = nullptr);
   const std::string& request_uid() const { return request_uid_; }
   // Largest e in [begin, end] such that [begin, e) has every embedding it
   // reads. Monotonic in readiness; returns begin after a failure.
-  size_t ready_end(size_t begin, size_t end) const;
+  size_t ready_end(size_t begin, size_t end, bool blocked = false) const;
   std::optional<Status> failure() const;
   bool can_admit() const;
   void request_release();
 
   // Marks one item readable. Returns true once every item is ready.
-  bool mark_item_ready(uint32_t mm_item_index);
+  bool mark_item_ready(uint32_t mm_item_index,
+                       int64_t rows = 0,
+                       const proto::EncoderDeliveryTrace* report = nullptr,
+                       bool ok = true);
   void publish_failure(Status status);
   // If any item became readable, Finish still waits for consumer release.
   bool can_finish() const;
@@ -60,6 +69,7 @@ class EmbeddingReceiveState final {
  private:
   bool all_items_ready_locked() const;
 
+  const std::shared_ptr<EncoderTrace> trace_;
   const size_t item_count_;
   const std::optional<std::vector<EmbeddingSpan>> embedding_spans_;
   const std::string request_uid_;

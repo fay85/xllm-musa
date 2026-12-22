@@ -17,6 +17,7 @@ syntax = "proto3";
 
 option go_package = "jd.com/jd-infer/xllm;xllm";
 package xllm.proto;
+import "observability.proto";
 option cc_enable_arenas = true;
 option cc_generic_services = true;
 
@@ -416,6 +417,7 @@ message ForwardOutput {
   // Subset of failed_request_ids whose PUSH transfer could not prove that the
   // destination buffers stopped being written.
   repeated string unsafe_request_ids = 13;
+  repeated EncoderWorkerTrace encoder_traces = 14 [json_name = "encoder_traces"];
 }
 
 // master create Collective service

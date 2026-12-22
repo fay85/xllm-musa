@@ -359,6 +359,7 @@ class Request : public RequestBase {
   std::atomic<bool> output_length_observed_{false};
   // Reuse capacity across the serialized response deltas of this request.
   std::vector<OutputTokenProgress> token_progress_buf_;
+  std::shared_ptr<EncoderTrace> encoder_trace_;
   std::shared_ptr<EmbeddingReceiveState> embedding_receive_state_;
   RequestState state_;
   std::shared_ptr<RequestFailureState> failure_state_ =

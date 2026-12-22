@@ -4,10 +4,13 @@ cc_library(
   NAME
     observability
   HDRS
+    encoder_trace.h
+    encoder_trace_contract.h
     batch_observation.h
     request_observation_collector.h
     request_phase_timer.h
   SRCS
+    encoder_trace.cpp
     batch_observation.cpp
     request_observation_collector.cpp
   DEPS

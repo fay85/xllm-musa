@@ -521,6 +521,9 @@ void VLMEngine::execute_batch(
     if (merged.outputs.empty() && layer_forward_interrupted_) {
       throw ForwardInterruptedException();
     }
+    if (!options_.enable_schedule_overlap()) {
+      batch[dp_rank].collect_encoder_traces(merged);
+    }
     // if src_seq_idxes is not empty, skip sample output processing and
     // process beam search output instead
     if (merged.src_seq_idxes.empty()) {
@@ -587,6 +590,7 @@ void VLMEngine::update_last_step_result(std::vector<Batch>& last_batch) {
   }
 
   for (size_t i = 0; i < last_batch.size(); ++i) {
+    last_batch[i].collect_encoder_traces(raw_forward_outputs[i]);
     last_batch[i].process_sample_output(raw_forward_outputs[i],
                                         options_.enable_schedule_overlap());
     // Keep Batch::sequences_ aligned with SequencesGroup after beam updates.

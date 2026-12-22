@@ -26,6 +26,9 @@ limitations under the License.
 #include "util/hash_util.h"
 
 namespace xllm {
+namespace proto {
+class EncoderItemTrace;
+}
 
 // Byte-bounded LRU. Single-rank callers can keep referenced storage charged
 // without changing Tensor ownership or device allocator behavior.
@@ -58,9 +61,11 @@ class EncoderCache final {
                                       uint32_t modality = 0);
   // The caller keeps the output read-only. Views of larger storage are copied
   // so the cache budget counts the bytes kept alive by the entry.
-  std::optional<torch::Tensor> insert_read_only(const XXH3Key& hash,
-                                                torch::Tensor embedding,
-                                                uint32_t modality = 0);
+  std::optional<torch::Tensor> insert_read_only(
+      const XXH3Key& hash,
+      torch::Tensor embedding,
+      uint32_t modality = 0,
+      proto::EncoderItemTrace* trace = nullptr);
 
  private:
   using LruList = std::list<Key>;

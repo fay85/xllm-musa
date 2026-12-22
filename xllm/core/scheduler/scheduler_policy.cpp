@@ -1382,6 +1382,7 @@ SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
   const size_t ready_tokens =
       seq->embedding_ready_end(cached_tokens, target_tokens);
   if (ready_tokens < target_tokens) {
+    const auto requested_end = target_tokens;
     const bool started = private_kv_tokens(*seq) > 0;
     bool allow_partial = started;
     if (is_pd_prefill_role(options_) &&
@@ -1398,6 +1399,10 @@ SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
                 allow_partial
             ? align_prefill_end(cached_tokens, ready_tokens, state, seq)
             : cached_tokens;
+    if (target_tokens <= cached_tokens) {
+      // A useful partial chunk does not stall on the next image.
+      seq->embedding_ready_end(cached_tokens, requested_end, /*blocked=*/true);
+    }
   }
   if (target_tokens <= cached_tokens) {
     // A waiting sequence keeps no prefix match taken by this call.

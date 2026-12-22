@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -113,6 +114,9 @@ class EncoderInputGatherVisitor : public MMDataItem::IVisitor {
 };
 
 class EncoderCache;
+namespace proto {
+class EncoderItemTrace;
+}
 
 // Distributes the encoder output dict onto freshly-encoded items. Every
 // "<modality>|<field>" key is per-item: a vector<Tensor> contributes its i-th
@@ -122,6 +126,8 @@ class EncoderOutputScatterVisitor : public MMDataItem::IVisitor {
   explicit EncoderOutputScatterVisitor(const MMDict& data,
                                        EncoderCache* cache = nullptr)
       : data_(data), cache_(cache) {}
+
+  std::function<proto::EncoderItemTrace*(const MMDataItem&)> trace;
 
   bool visit(MMDataItem& data) override;
   bool finish() const;

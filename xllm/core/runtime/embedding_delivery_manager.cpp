@@ -38,6 +38,8 @@ limitations under the License.
 #include "core/framework/embedding_transfer/mooncake_embedding_transfer.h"
 #endif
 
+#include "core/framework/observability/encoder_trace.h"
+
 namespace xllm {
 namespace {
 
@@ -212,7 +214,8 @@ EmbeddingDeliveryManager::stage_and_publish(
     const std::vector<torch::Tensor>& tensors,
     const MMBatchData& cpu_inputs,
     const MMBatchData& device_inputs,
-    StreamEventPtr producer_event) {
+    StreamEventPtr producer_event,
+    const std::vector<std::shared_ptr<proto::EncoderDeliveryTrace>>& reports) {
   const auto& inputs = cpu_inputs.mm_data_vec();
   CHECK_EQ(tensors.size(), inputs.size());
   CHECK_EQ(delivery_ids.size(), inputs.size());
@@ -235,6 +238,7 @@ EmbeddingDeliveryManager::stage_and_publish(
   const bool posted = post(
       callback_link_,
       [&delivery_ids,
+       &reports,
        &tensors,
        &cpu_inputs,
        &device_inputs,
@@ -249,7 +253,8 @@ EmbeddingDeliveryManager::stage_and_publish(
                                  device_inputs,
                                  std::move(producer_event),
                                  outcome,
-                                 output_indices);
+                                 output_indices,
+                                 reports);
       });
   if (!posted) {
     outcome.results.assign(
@@ -287,7 +292,8 @@ void EmbeddingDeliveryManager::stage_on_control(
     const MMBatchData& device_inputs,
     StreamEventPtr producer_event,
     StageOutcome& outcome,
-    std::vector<size_t>& output_indices) {
+    std::vector<size_t>& output_indices,
+    const std::vector<std::shared_ptr<proto::EncoderDeliveryTrace>>& reports) {
   std::vector<EncoderResult>& results = outcome.results;
   if (stopping_.load()) {
     results.assign(delivery_ids.size(),
@@ -386,6 +392,14 @@ void EmbeddingDeliveryManager::stage_on_control(
       index_delivery(handle.key);
     } else {
       found->second.staging_in_flight = true;
+    }
+  }
+  for (size_t i = 0; i < handles->size() && i < output_indices.size(); ++i) {
+    const size_t pos = output_indices[i];
+    if (pos < reports.size()) {
+      if (auto* delivery = find_delivery((*handles)[i])) {
+        delivery->trace = reports[pos];
+      }
     }
   }
   outcome.retains_producer_inputs = true;
@@ -669,13 +683,17 @@ void EmbeddingDeliveryManager::settle_not_written(
   enqueue_notification(delivery.report_endpoint,
                        key,
                        std::move(delivery.attach_id),
-                       /*ok=*/false);
+                       /*ok=*/false,
+                       delivery);
   erase_delivery(key);
 }
 
 void EmbeddingDeliveryManager::start_writes(
     const EmbeddingDeliveryIdentity& key,
     Delivery& delivery) {
+  if (delivery.trace) {
+    delivery.write_start = std::chrono::steady_clock::now();
+  }
   CHECK(delivery.plan_state == PlanState::WAITING_SOURCE);
   CHECK(delivery.source.defined() && !delivery.targets.empty() &&
         delivery.pending_writes == 0);
@@ -694,7 +712,8 @@ void EmbeddingDeliveryManager::start_writes(
     enqueue_notification(delivery.report_endpoint,
                          key,
                          std::move(delivery.attach_id),
-                         /*ok=*/true);
+                         /*ok=*/true,
+                         delivery);
     erase_delivery(key);
     return;
   }
@@ -720,6 +739,9 @@ void EmbeddingDeliveryManager::start_writes(
                       .cancelled = delivery.cancelled});
     }
     start_drain = !std::exchange(writes_draining_, true);
+  }
+  if (delivery.trace) {
+    delivery.trace->set_payload_bytes(delivery.source.nbytes());
   }
   delivery.source.reset();
   delivery.targets.clear();
@@ -804,7 +826,8 @@ void EmbeddingDeliveryManager::complete_writes(
       enqueue_notification(delivery->report_endpoint,
                            result.handle.key,
                            std::move(delivery->attach_id),
-                           delivery->all_writes_ok);
+                           delivery->all_writes_ok,
+                           *delivery);
       erase_delivery(result.handle.key);
     }
   }
@@ -815,11 +838,28 @@ void EmbeddingDeliveryManager::enqueue_notification(
     const std::string& endpoint,
     EmbeddingDeliveryIdentity identity,
     std::string attach_id,
-    bool ok) {
+    bool ok,
+    Delivery& delivery) {
+  if (delivery.trace && delivery.write_start != TimePoint{}) {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - delivery.write_start)
+                        .count();
+    delivery.trace->set_write_us(us);
+    if (!ok) {
+      delivery.trace->clear_payload_bytes();
+    }
+    if (delivery.trace->has_decision()) {
+      trace_encoder_op(delivery.trace->mutable_decision(),
+                       "delivery_write",
+                       ok ? "ok" : "error",
+                       us);
+    }
+  }
   pending_notifications_[endpoint].emplace_back(
       EmbeddingItemDelivery{.identity = std::move(identity),
                             .attach_id = std::move(attach_id),
-                            .ok = ok});
+                            .ok = ok,
+                            .trace = std::move(delivery.trace)});
 }
 
 void EmbeddingDeliveryManager::flush_notifications() {

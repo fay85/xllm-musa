@@ -130,7 +130,7 @@ TEST_F(ConstraintSnapshotTransportTest, PagedHostMirrorsRespectGraphOwnership) {
 }
 #endif
 
-TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV24WithAndWithoutIds) {
+TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV25WithAndWithoutIds) {
   ForwardInput input;
   input.input_params.adapter_ids = {5, 7};
   input.input_params.parallel.dp_prefill_max_num_sequences = 3;
@@ -144,7 +144,7 @@ TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV24WithAndWithoutIds) {
     uint64_t tag = 0;
     ASSERT_GE(packed.payload().size(), sizeof(tag));
     std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-    EXPECT_EQ(tag, 0x584C4C4D00000018ULL);
+    EXPECT_EQ(tag, 0x584C4C4D00000019ULL);
     ForwardInput lazy = stage_packed_input_on_cpu(packed);
     lazy.input_params.execution_batch.sequence_instance_ids = {99};
     ForwardInput restored;
@@ -160,8 +160,8 @@ TEST_F(ConstraintSnapshotTransportTest, PackedInputUsesV24WithAndWithoutIds) {
   }
   proto::PackedForwardInput packed;
   ASSERT_TRUE(forward_input_to_packed_proto(input, &packed));
-  constexpr uint64_t kV23Tag = 0x584C4C4D00000017ULL;
-  std::memcpy(packed.mutable_payload()->data(), &kV23Tag, sizeof(kV23Tag));
+  constexpr uint64_t kV24Tag = 0x584C4C4D00000018ULL;
+  std::memcpy(packed.mutable_payload()->data(), &kV24Tag, sizeof(kV24Tag));
   ForwardInput lazy = stage_packed_input_on_cpu(packed);
   ForwardInput restored;
   EXPECT_DEATH(detail::unpack_from_input_host_buffer(
@@ -371,7 +371,7 @@ TEST_F(ConstraintSnapshotTransportTest,
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000018ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000019ULL);
   ForwardInput lazy = stage_packed_input_on_cpu(packed);
   ForwardInput unpacked;
   ASSERT_TRUE(detail::unpack_from_input_host_buffer(

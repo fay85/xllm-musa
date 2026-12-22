@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/framework/kv_cache/host_cache_shared_arena.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend.h"
+#include "core/framework/observability/encoder_trace.h"
 #include "core/util/net.h"
 #include "core/util/pretty_print.h"
 #include "core/util/scope_guard.h"
@@ -510,9 +511,14 @@ bool EncoderHostCache::init_store(const MooncakeStoreBackendConfig& config) {
   return true;
 }
 
+bool EncoderHostCache::store_io_enabled() const {
+  return store_ && store_->blob_enabled();
+}
+
 torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash,
                                        uint32_t modality,
-                                       LookupInfo* info) {
+                                       LookupInfo* info,
+                                       proto::EncoderItemTrace* trace) {
   const auto start = EncoderClock::now();
   LookupInfo lookup;
   torch::Tensor embedding;
@@ -531,14 +537,17 @@ torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash,
       lookup.host = embedding.defined() ? "hit" : "invalid";
     }
   }
-  record_encoder_operation("host_lookup", lookup.host, start);
+  const auto elapsed =
+      record_encoder_operation("host_lookup", lookup.host, start);
+  trace_encoder_op(trace, "host_lookup", lookup.host, elapsed);
   LOG_IF_EVERY_N(WARNING, std::string_view(lookup.host) == "invalid", 100)
       << "[EncoderCache] op=host_lookup result=invalid";
   if (!embedding.defined() && store_) {
     lookup.store_start = EncoderClock::now();
     auto data = store_->get_blob(store_key(store_namespace_, hash, modality),
                                  max_entry_bytes_,
-                                 lookup.store);
+                                 lookup.store,
+                                 trace);
     embedding = unpack(data);
     if (data.defined() && !embedding.defined()) {
       lookup.store = "invalid";
@@ -551,11 +560,16 @@ torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash,
                                  lookup.store,
                                  lookup.store_start,
                                  data.defined() ? data.nbytes() : 0);
+    trace_encoder_op(trace,
+                     "store_get",
+                     lookup.store,
+                     lookup.store_us,
+                     data.defined() ? data.nbytes() : 0);
     VLOG(2) << "[EncoderCache] op=store_get result=" << lookup.store
             << " blob=" << readable_size(data.defined() ? data.nbytes() : 0)
             << " elapsed_us=" << lookup.store_us;
     if (embedding.defined()) {
-      publish(hash, modality, data);
+      publish(hash, modality, data, trace);
     }
   }
   if (info) {
@@ -566,13 +580,16 @@ torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash,
 
 bool EncoderHostCache::publish(const XXH3Key& hash,
                                uint32_t modality,
-                               const torch::Tensor& data) {
+                               const torch::Tensor& data,
+                               proto::EncoderItemTrace* trace) {
   const auto start = EncoderClock::now();
   const char* result = "invalid";
   uint32_t evicted = 0;
   size_t evicted_bytes = 0;
   ScopeGuard report([&] {
-    record_encoder_operation("host_publish", result, start);
+    const auto elapsed =
+        record_encoder_operation("host_publish", result, start);
+    trace_encoder_op(trace, "host_publish", result, elapsed);
     if (evicted > 0) {
       MULTI_COUNTER_ADD(encoder_cache_evictions_total, "host", evicted);
       MULTI_COUNTER_ADD(
@@ -620,10 +637,12 @@ bool EncoderHostCache::publish(const XXH3Key& hash,
 void EncoderHostCache::insert(const XXH3Key& hash,
                               uint32_t modality,
                               const torch::Tensor& embedding,
-                              EncoderClock::time_point* copied) {
+                              EncoderClock::time_point* copied,
+                              proto::EncoderItemTrace* trace) {
   if (!embedding.defined() || embedding.dim() != 2) {
     MULTI_COUNTER_ADD_2_LABELS(
         encoder_cache_operations_total, "host_publish", "invalid", 1);
+    trace_encoder_op(trace, "host_publish", "invalid");
     return;
   }
   const size_t bytes = embedding.nbytes();
@@ -634,6 +653,7 @@ void EncoderHostCache::insert(const XXH3Key& hash,
         bytes > max_entry_bytes_ - sizeof(DataHeader) ? "oversized" : "invalid";
     MULTI_COUNTER_ADD_2_LABELS(
         encoder_cache_operations_total, "host_publish", reason, 1);
+    trace_encoder_op(trace, "host_publish", reason);
     VLOG(2) << "[EncoderCache] op=host_publish result=" << reason
             << " size=" << readable_size(bytes);
     return;
@@ -648,10 +668,11 @@ void EncoderHostCache::insert(const XXH3Key& hash,
     *copied = EncoderClock::now();
   }
   if (!embedding.is_cpu()) {
-    record_encoder_operation("d2h", "ok", start, bytes);
+    const auto elapsed = record_encoder_operation("d2h", "ok", start, bytes);
+    trace_encoder_op(trace, "d2h", "ok", elapsed, bytes);
   }
-  if (publish(hash, modality, data) && store_) {
-    store_->put_blob(store_key(store_namespace_, hash, modality), data);
+  if (publish(hash, modality, data, trace) && store_) {
+    store_->put_blob(store_key(store_namespace_, hash, modality), data, trace);
   }
 }
 

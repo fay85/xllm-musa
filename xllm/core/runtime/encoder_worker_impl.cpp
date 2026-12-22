@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/model/model_input_params.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/observability/encoder_trace.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/util/scope_guard.h"
 #include "core/util/timer.h"
@@ -355,11 +356,37 @@ std::optional<ForwardOutput> EncoderWorkerImpl::step(
   if (!producer_pending) {
     wait_for_production();
   }
+  std::vector<std::shared_ptr<proto::EncoderDeliveryTrace>> reports;
+  for (const auto& bytes : gathered.multimodal.encoder_traces) {
+    proto::EncoderWorkerTrace worker;
+    if (!worker.ParseFromString(bytes) || !worker.has_sequence_slot() ||
+        worker.sequence_slot() >= mm_inputs.size()) {
+      continue;
+    }
+    if (reports.empty()) {
+      reports.resize(mm_inputs.size());
+    }
+    const size_t slot = worker.sequence_slot();
+    const auto& trace =
+        mm_inputs[slot].items<MMItemVec>().front().state().trace;
+    auto report = std::make_shared<proto::EncoderDeliveryTrace>();
+    if (trace.attempt) {
+      report->set_attempt_seq(*trace.attempt);
+    }
+    report->set_executor_us(worker.executor_us());
+    if (worker.decisions_size() == 1) {
+      *report->mutable_decision() = std::move(*worker.mutable_decisions(0));
+    } else if (trace.level >= 2) {
+      report->set_partial(true);
+    }
+    reports[slot] = std::move(report);
+  }
   auto stage = delivery->stage_and_publish(std::move(delivery_ids),
                                            embeddings,
                                            mm_data,
                                            inputs.multimodal.mm_data,
-                                           std::move(producer_event));
+                                           std::move(producer_event),
+                                           reports);
   if (producer_pending && !stage.retains_producer_inputs) {
     wait_for_production();
   }

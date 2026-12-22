@@ -16,6 +16,7 @@ limitations under the License.
 syntax = "proto3";
 
 package xllm.proto;
+import "observability.proto";
 
 option cc_generic_services = true;
 
@@ -74,6 +75,7 @@ message EmbeddingItemDelivery {
   EmbeddingDeliveryIdentity identity = 1;
   bool ok = 2;
   string attach_id = 3;
+  EncoderDeliveryTrace encoder_trace = 4 [json_name = "encoder_trace"];
 }
 
 message ReportEmbeddingDeliveryRequest {

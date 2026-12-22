@@ -75,7 +75,9 @@ class EmbeddingDeliveryManager final {
       const std::vector<torch::Tensor>& tensors,
       const MMBatchData& cpu_inputs,
       const MMBatchData& device_inputs,
-      StreamEventPtr producer_event);
+      StreamEventPtr producer_event,
+      const std::vector<std::shared_ptr<proto::EncoderDeliveryTrace>>& reports =
+          {});
   void accept(EmbeddingDeliveryPlan plan,
               std::function<void(EmbeddingDeliveryAcceptance)> done);
   void accept_batch(
@@ -108,6 +110,8 @@ class EmbeddingDeliveryManager final {
     std::string report_endpoint;
     std::vector<EmbeddingWriteTarget> targets;
     size_t pending_writes = 0;
+    std::shared_ptr<proto::EncoderDeliveryTrace> trace;
+    TimePoint write_start{};
   };
 
   struct QueuedWrite {
@@ -142,13 +146,15 @@ class EmbeddingDeliveryManager final {
   static bool post(const std::weak_ptr<CallbackLink>& link, Event event);
   void schedule(TimePoint due, Event event);
 
-  void stage_on_control(std::vector<EmbeddingDeliveryIdentity>& delivery_ids,
-                        const std::vector<torch::Tensor>& tensors,
-                        const MMBatchData& cpu_inputs,
-                        const MMBatchData& device_inputs,
-                        StreamEventPtr producer_event,
-                        StageOutcome& outcome,
-                        std::vector<size_t>& output_indices);
+  void stage_on_control(
+      std::vector<EmbeddingDeliveryIdentity>& delivery_ids,
+      const std::vector<torch::Tensor>& tensors,
+      const MMBatchData& cpu_inputs,
+      const MMBatchData& device_inputs,
+      StreamEventPtr producer_event,
+      StageOutcome& outcome,
+      std::vector<size_t>& output_indices,
+      const std::vector<std::shared_ptr<proto::EncoderDeliveryTrace>>& reports);
   EmbeddingDeliveryAcceptance accept_on_control(EmbeddingDeliveryPlan plan,
                                                 TimePoint received_at);
   void on_staged(const std::vector<DeliveryHandle>& handles,
@@ -166,7 +172,8 @@ class EmbeddingDeliveryManager final {
   void enqueue_notification(const std::string& endpoint,
                             EmbeddingDeliveryIdentity identity,
                             std::string attach_id,
-                            bool ok);
+                            bool ok,
+                            Delivery& delivery);
   void flush_notifications();
   Delivery* find_delivery(const EmbeddingDeliveryIdentity& key);
   Delivery* find_delivery(const DeliveryHandle& handle);

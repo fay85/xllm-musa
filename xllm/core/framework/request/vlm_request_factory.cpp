@@ -707,6 +707,7 @@ std::shared_ptr<EncodeRequest> VLMRequestFactory::create_encode_request(
   }
   MMDataItem& item = mm_data.items<MMItemVec>().front();
   item.mutable_state().mutable_mm_item_index() = input.mm_item_index;
+  item.mutable_state().trace = input.trace;
   const int64_t cost = item.state().mm_token_num();
 
   rate_limit_guard.dismiss();

@@ -38,6 +38,7 @@ struct EncodeInput {
   std::string request_uid;
   uint32_t mm_item_index = 0;
   std::optional<XXH3Key> media_key;
+  EncoderTraceInput trace;
 };
 
 // Per-request state; item must hold exactly one item and rate_limiter is the

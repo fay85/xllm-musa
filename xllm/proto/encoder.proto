@@ -16,6 +16,7 @@ limitations under the License.
 syntax = "proto3";
 
 package xllm.proto;
+import "observability.proto";
 
 option cc_generic_services = true;
 
@@ -41,6 +42,7 @@ message EncoderRequest {
   // Media to encode: an image, video or audio URL. `type` selects the
   // modality and the matching URL field must be set.
   MMInputData media = 8;
+  EncoderTraceOptions encoder_trace = 9 [json_name = "encoder_trace"];
 }
 
 enum EncoderStatusCode {

@@ -69,14 +69,20 @@ MMData encoder_input(uint32_t index) {
   return MMData(MMType::IMAGE, MMItemVec{std::move(item)});
 }
 
-EncoderResult publish_embedding(EmbeddingDeliveryManager& manager,
-                                const torch::Tensor& source,
-                                uint32_t index = 0,
-                                std::string request_uid = "encoder-request") {
+EncoderResult publish_embedding(
+    EmbeddingDeliveryManager& manager,
+    const torch::Tensor& source,
+    uint32_t index = 0,
+    std::string request_uid = "encoder-request",
+    std::shared_ptr<proto::EncoderDeliveryTrace> trace = nullptr) {
   MMBatchData inputs;
   inputs.batch({encoder_input(index)});
-  auto stage = manager.stage_and_publish(
-      {{std::move(request_uid), index}}, {source}, inputs, {}, nullptr);
+  auto stage = manager.stage_and_publish({{std::move(request_uid), index}},
+                                         {source},
+                                         inputs,
+                                         {},
+                                         nullptr,
+                                         {std::move(trace)});
   EXPECT_EQ(stage.results.size(), 1u);
   return std::move(stage.results.front());
 }
@@ -273,7 +279,12 @@ TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
             EmbeddingAcceptCode::REJECTED);
   EXPECT_EQ(writer_->batches.load(), 0u);
 
-  ASSERT_TRUE(publish_embedding(*manager_, source).status.ok());
+  auto trace = std::make_shared<proto::EncoderDeliveryTrace>();
+  trace->set_attempt_seq(0);
+  trace->set_executor_us(123);
+  trace->mutable_decision()->set_item_index(0);
+  ASSERT_TRUE(publish_embedding(*manager_, source, 0, "encoder-request", trace)
+                  .status.ok());
   ASSERT_TRUE(
       test::await_transfer([&] { return reports_.item(0).has_value(); }));
   EXPECT_EQ(writer_->batches.load(), 1u);
@@ -281,6 +292,13 @@ TEST_F(EmbeddingDeliveryManagerTest, AcceptBeforeStagingWritesOnce) {
   const auto items = reports_.items();
   ASSERT_EQ(items.size(), 1u);
   EXPECT_TRUE(items.front().ok());
+  const auto& observed = items.front().encoder_trace();
+  EXPECT_TRUE(observed.has_attempt_seq());
+  EXPECT_EQ(observed.executor_us(), 123);
+  EXPECT_EQ(observed.payload_bytes(), source.nbytes());
+  EXPECT_TRUE(observed.has_write_us());
+  ASSERT_EQ(observed.decision().operations_size(), 1);
+  EXPECT_EQ(observed.decision().operations(0).op(), "delivery_write");
   for (size_t index = 0; index < delivery.targets.size(); ++index) {
     const auto& target = delivery.targets[index];
     EXPECT_TRUE(torch::equal(

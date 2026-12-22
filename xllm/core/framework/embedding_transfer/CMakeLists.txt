@@ -51,5 +51,5 @@ cc_library(
   NAME embedding_receive_state
   HDRS embedding_receive_state.h
   SRCS embedding_receive_state.cpp
-  DEPS :common glog::glog
+  DEPS :common :observability glog::glog
 )

@@ -803,6 +803,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   }
 
   ForwardOutput output;
+  output.encoder_traces =
+      std::move(input.input_params.multimodal.encoder_traces);
   if (sampling_params.selected_token_idxes.defined()) {
     if (fast_greedy_next_tokens.defined()) {
       output.sample_output.next_tokens = fast_greedy_next_tokens;

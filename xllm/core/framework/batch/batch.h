@@ -137,6 +137,7 @@ class Batch {
   // Record the exact scheduled token ranges in the committed ForwardInput. The
   // next overlap step may advance the Sequence cursors before this result
   // retires.
+  void collect_encoder_traces(const RawForwardOutput& output);
   void record_scheduled_token_ranges(const ForwardInput& input);
   // Apply the recorded ranges after the worker result is recovered.
   void update_hbm_token_progress();
@@ -218,6 +219,12 @@ class Batch {
   std::vector<Sequence*> sequences_;
   std::vector<Block> inflight_blocks_;
   // Submitted token ranges awaiting worker-result retirement.
+  struct EncoderSlot {
+    std::shared_ptr<EncoderTrace> trace;
+    uint32_t sequence = 0;
+    std::vector<uint32_t> indices;
+  };
+  std::vector<EncoderSlot> encoder_slots_;
   std::vector<ScheduledTokenRange> scheduled_token_ranges_;
   // FixedSteps exposes each internal result batch to the frontend observer.
   std::function<void()> output_observer_;

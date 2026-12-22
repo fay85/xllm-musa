@@ -691,6 +691,7 @@ class ProcessGroup;
 
 struct MultiModalInput {
   // Worker-local resources; never transported with the request.
+  mutable std::vector<std::string> encoder_traces;
   mutable EncoderHostCache* encoder_host_cache = nullptr;
   mutable ProcessGroup* encoder_group = nullptr;
   mutable const torch::Device* encoder_device = nullptr;

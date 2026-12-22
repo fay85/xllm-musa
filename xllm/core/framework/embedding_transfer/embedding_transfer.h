@@ -68,12 +68,15 @@ struct EmbeddingReceiveSource {
   EmbeddingReceiveItem item;
 };
 
+class EncoderTrace;
+
 struct EmbeddingReceiveRequest {
   // Null when all multimodal inputs are local; never empty when non-null.
   std::shared_ptr<const std::vector<EmbeddingReceiveSource>> sources;
   // Sorted, nonoverlapping prompt spans; absent when prefill waits for all
   // items.
   std::optional<std::vector<EmbeddingSpan>> spans;
+  std::shared_ptr<EncoderTrace> trace;
 };
 
 inline bool has_remote_embeddings(const EmbeddingReceiveRequest& request) {
@@ -132,10 +135,15 @@ struct EmbeddingReceivePreparation {
   bool may_hold_allocation = true;
 };
 
+namespace proto {
+class EncoderDeliveryTrace;
+}
+
 struct EmbeddingItemDelivery {
   EmbeddingDeliveryIdentity identity;
   std::string attach_id;
   bool ok = false;
+  std::shared_ptr<proto::EncoderDeliveryTrace> trace;
 };
 
 // Caller keeps `source` alive until write completion.

@@ -106,7 +106,10 @@ struct RequestFailureState final {
   bool kv_push_unsafe = false;
 };
 
+class EncoderTrace;
+
 struct SequenceParams {
+  std::shared_ptr<EncoderTrace> encoder_trace;
   // max tokens count in the sequence.
   size_t seq_capacity = 0;
 
@@ -230,13 +233,18 @@ class Sequence final {
   Sequence(const Sequence& other, size_t index);
 
   // get mm data
+  const std::shared_ptr<EncoderTrace>& encoder_trace() const {
+    return sequence_params_.encoder_trace;
+  }
   const MMData& mm_data() const { return mm_data_; }
   MMData& mutable_mm_data() { return mm_data_; }
   // Upper bound of prefill progress from [begin, end) that asynchronously
   // arriving embeddings allow; end when no embedding is received.
-  size_t embedding_ready_end(size_t begin, size_t end) const {
+  size_t embedding_ready_end(size_t begin,
+                             size_t end,
+                             bool blocked = false) const {
     return embedding_receive_state_
-               ? embedding_receive_state_->ready_end(begin, end)
+               ? embedding_receive_state_->ready_end(begin, end, blocked)
                : end;
   }
   // Every sequence of a request shares one receive state. The owning Request

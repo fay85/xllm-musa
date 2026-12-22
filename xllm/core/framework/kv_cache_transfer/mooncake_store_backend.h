@@ -37,6 +37,9 @@ class RealClient;
 }  // namespace mooncake
 
 namespace xllm {
+namespace proto {
+class EncoderItemTrace;
+}
 
 struct MooncakeStoreBackendConfig {
   std::string localhost_name;
@@ -67,15 +70,23 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
                                    size_t swa_width,
                                    size_t swa_stride) override;
 
+  bool blob_enabled() {
+    std::lock_guard<std::mutex> lock(blob_mutex_);
+    return client_ptr_ && !failed_blob_.defined();
+  }
   void enable_encoder_metrics(int32_t rank);
   torch::Tensor get_blob(const std::string& key,
                          size_t limit,
-                         const char*& result);
-  void put_blob(const std::string& key, const torch::Tensor& bytes);
+                         const char*& result,
+                         proto::EncoderItemTrace* trace = nullptr);
+  void put_blob(const std::string& key,
+                const torch::Tensor& bytes,
+                proto::EncoderItemTrace* trace = nullptr);
 
  private:
   bool register_blob(const torch::Tensor& data);
-  void unregister_blob(const torch::Tensor& data) noexcept;
+  void unregister_blob(const torch::Tensor& data,
+                       proto::EncoderItemTrace* trace = nullptr) noexcept;
   void unregister_ranges();
 
  private:

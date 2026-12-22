@@ -20,17 +20,24 @@ limitations under the License.
 #include <algorithm>
 #include <utility>
 
+#include "core/framework/observability/encoder_trace.h"
+
 namespace xllm {
 
 EmbeddingReceiveState::EmbeddingReceiveState(
     size_t item_count,
     std::string request_uid,
     std::function<void()> on_consumer_done,
-    std::optional<std::vector<EmbeddingSpan>> embedding_spans)
-    : item_count_(item_count),
+    std::optional<std::vector<EmbeddingSpan>> embedding_spans,
+    std::shared_ptr<EncoderTrace> trace)
+    : trace_(std::move(trace)),
+      item_count_(item_count),
       embedding_spans_(std::move(embedding_spans)),
       request_uid_(std::move(request_uid)),
       on_consumer_done_(std::move(on_consumer_done)) {
+  if (trace_) {
+    trace_->receive_started();
+  }
   CHECK_GT(item_count_, 0u) << "Embedding receive requires an item";
 }
 
@@ -54,10 +61,15 @@ bool EmbeddingReceiveState::can_admit() const {
     return true;
   }
   std::lock_guard<std::mutex> lock(mutex_);
+  if (trace_ && !failure_ && !release_requested_ && !all_items_ready_locked()) {
+    trace_->blocked(std::nullopt);
+  }
   return all_items_ready_locked() && !failure_ && !release_requested_;
 }
 
-size_t EmbeddingReceiveState::ready_end(size_t begin, size_t end) const {
+size_t EmbeddingReceiveState::ready_end(size_t begin,
+                                        size_t end,
+                                        bool blocked) const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (failure_ || release_requested_) {
     return begin;
@@ -76,6 +88,9 @@ size_t EmbeddingReceiveState::ready_end(size_t begin, size_t end) const {
   for (auto span = first_needed; span != spans.end() && span->first_token < end;
        ++span) {
     if (!ready_items_.contains(span->mm_item_index)) {
+      if (trace_ && blocked) {
+        trace_->blocked(span->mm_item_index);
+      }
       return std::max(begin, span->first_token);
     }
   }
@@ -103,9 +118,21 @@ bool EmbeddingReceiveState::can_finish() const {
   return release_requested_ || (failure_ && ready_items_.empty());
 }
 
-bool EmbeddingReceiveState::mark_item_ready(uint32_t mm_item_index) {
+bool EmbeddingReceiveState::mark_item_ready(
+    uint32_t mm_item_index,
+    int64_t rows,
+    const proto::EncoderDeliveryTrace* report,
+    bool ok) {
   std::lock_guard<std::mutex> lock(mutex_);
-  ready_items_.insert(mm_item_index);
+  if (!ok) {
+    if (trace_) {
+      trace_->delivery(mm_item_index, rows, false, report);
+    }
+    return false;
+  }
+  if (ready_items_.insert(mm_item_index).second && trace_) {
+    trace_->delivery(mm_item_index, rows, true, report);
+  }
   return all_items_ready_locked();
 }
 

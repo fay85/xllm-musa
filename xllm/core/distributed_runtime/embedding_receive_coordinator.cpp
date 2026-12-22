@@ -264,7 +264,8 @@ std::shared_ptr<EmbeddingReceiveState> EmbeddingReceiveCoordinator::start(
       std::make_shared<EmbeddingReceiveState>(request.sources->size(),
                                               std::move(request_uid),
                                               std::move(on_consumer_done),
-                                              std::move(request.spans));
+                                              std::move(request.spans),
+                                              request.trace);
   {
     std::lock_guard<std::mutex> lock(callback_link_->mutex_);
     if (stopping_.load()) {
@@ -614,9 +615,12 @@ void EmbeddingReceiveCoordinator::apply_delivery(
     fail(*receive,
          {StatusCode::DEADLINE_EXCEEDED, "embedding receive timed out"});
   } else if (!delivery.ok) {
+    receive->consumer_state->mark_item_ready(
+        mm_item_index, item.descriptor.rows, delivery.trace.get(), false);
     fail(*receive,
          {StatusCode::UNAVAILABLE, "encoder item delivery did not succeed"});
-  } else if (receive->consumer_state->mark_item_ready(mm_item_index)) {
+  } else if (receive->consumer_state->mark_item_ready(
+                 mm_item_index, item.descriptor.rows, delivery.trace.get())) {
     receive->delivery_settled = true;
     progress_cleanup(*receive);
   }

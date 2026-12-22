@@ -55,6 +55,9 @@ ForwardInput make_media_transport_input() {
       state.mutable_seq_index() = request;
       if (request == 0) {
         state.mutable_mm_item_index() = static_cast<uint32_t>(occurrence);
+        state.trace = {.index = static_cast<uint32_t>(occurrence),
+                       .level = 3,
+                       .attempt = 0};
       }
       state.mutable_token_pos() = {occurrence * 3, 3};
       state.mutable_mm_token_num() = 2;
@@ -89,8 +92,13 @@ void expect_media_transport(const ForwardInput& restored) {
       EXPECT_EQ(state.seq_index(), request);
       if (request == 0) {
         EXPECT_EQ(state.mm_item_index(), static_cast<uint32_t>(occurrence));
+        EXPECT_EQ(state.trace.index, static_cast<uint32_t>(occurrence));
+        EXPECT_EQ(state.trace.level, 3u);
+        EXPECT_EQ(state.trace.attempt, 0u);
       } else {
         EXPECT_FALSE(state.mm_item_index().has_value());
+        EXPECT_EQ(state.trace.level, 0u);
+        EXPECT_FALSE(state.trace.attempt);
       }
       EXPECT_EQ(state.token_pos().offset, occurrence * 3);
       EXPECT_EQ(state.token_pos().length, 3);
@@ -122,7 +130,7 @@ TEST(BatchTransportTest, PackedMediaIdentity) {
   uint64_t tag = 0;
   ASSERT_GE(packed.payload().size(), sizeof(tag));
   std::memcpy(&tag, packed.payload().data(), sizeof(tag));
-  EXPECT_EQ(tag, 0x584C4C4D00000018ULL);
+  EXPECT_EQ(tag, 0x584C4C4D00000019ULL);
   proto::ForwardInput envelope;
   *envelope.mutable_packed_input() = packed;
   proto::ForwardInput received;
@@ -452,6 +460,7 @@ TEST(BatchTransportTest, PreservesImageIdentityAfterCompactingMediaSlots) {
   MMDataItem item(MMType::IMAGE, MMDict{{"pixel_values", torch::ones({2, 3})}});
   item.mutable_state().mutable_token_pos() = {1, 2};
   item.mutable_state().mutable_mm_item_index() = 7;
+  item.mutable_state().trace = {.index = 7, .level = 3, .attempt = 0};
   Sequence image(0,
                  {3, 4, 5, 6},
                  {},
@@ -476,6 +485,9 @@ TEST(BatchTransportTest, PreservesImageIdentityAfterCompactingMediaSlots) {
   const auto& state = items.front().state();
   EXPECT_EQ(state.seq_index(), 1);
   EXPECT_EQ(state.mm_item_index(), 7u);
+  EXPECT_EQ(state.trace.index, 7u);
+  EXPECT_EQ(state.trace.level, 3u);
+  EXPECT_EQ(state.trace.attempt, 0u);
   EXPECT_EQ(state.schedule_data().start_pos, 0);
   EXPECT_EQ(state.schedule_data().end_pos, 2);
 }

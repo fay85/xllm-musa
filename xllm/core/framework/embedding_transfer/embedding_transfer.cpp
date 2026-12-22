@@ -27,6 +27,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/embedding_transfer/embedding_transfer_codec.h"
+#include "core/framework/observability/encoder_trace_contract.h"
 #include "core/util/registered_slab_pool.h"
 #include "core/util/scope_guard.h"
 
@@ -393,6 +394,10 @@ void embedding_item_deliveries_to_proto(
                                          proto_item->mutable_identity());
     proto_item->set_attach_id(item.attach_id);
     proto_item->set_ok(item.ok);
+    if (item.trace &&
+        item.trace->ByteSizeLong() <= encoder_trace_contract::kMaxItemBytes) {
+      *proto_item->mutable_encoder_trace() = *item.trace;
+    }
   }
 }
 
@@ -414,6 +419,12 @@ std::vector<EmbeddingItemDelivery> proto_to_embedding_item_deliveries(
                                            *mm_hash},
                               .attach_id = proto_item.attach_id(),
                               .ok = proto_item.ok()});
+    if (proto_item.has_encoder_trace() &&
+        proto_item.encoder_trace().ByteSizeLong() <=
+            encoder_trace_contract::kMaxItemBytes) {
+      items.back().trace = std::make_shared<proto::EncoderDeliveryTrace>(
+          proto_item.encoder_trace());
+    }
   }
   return items;
 }

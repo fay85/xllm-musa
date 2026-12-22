@@ -276,8 +276,10 @@ bool EncoderOutputScatterVisitor::visit(MMDataItem& item) {
                        data_.contains("audio|ctc_conf");
   // Neither supplied embeddings nor outputs with CTC can prime this cache.
   if (cache_ != nullptr && !has_ctc) {
-    if (auto cached = cache_->insert_read_only(
-            item.state().schedule_data().key, embedding, item.type())) {
+    if (auto cached = cache_->insert_read_only(item.state().schedule_data().key,
+                                               embedding,
+                                               item.type(),
+                                               trace ? trace(item) : nullptr)) {
       embedding = std::move(*cached);
     }
   }

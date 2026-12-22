@@ -218,6 +218,7 @@ ForwardInput make_llm_draft_input(const ForwardInput& target);
 
 // output after forward execution
 struct ForwardOutput {
+  std::vector<std::string> encoder_traces;
   // Local runtime handle, not in proto/shm; metrics recording skips warmup.
   bool is_graph_warmup = false;
   // sample parameters for speculative decoding
@@ -353,6 +354,7 @@ struct RawSampleOutput {
 };
 
 struct RawForwardOutput {
+  std::vector<std::string> encoder_traces;
   std::vector<RawSampleOutput> outputs;  // num seqs
   // CTC outputs indexed by batch position, independent of sampled rows.
   std::vector<MMDict> mm_dict_vec;

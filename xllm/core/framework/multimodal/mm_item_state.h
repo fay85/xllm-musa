@@ -25,7 +25,15 @@ limitations under the License.
 
 namespace xllm {
 
+// Trace position is independent of the remote embedding lookup index.
+struct EncoderTraceInput {
+  uint32_t index = 0;
+  uint32_t level = 0;
+  std::optional<uint64_t> attempt;
+};
+
 struct MMItemState {
+  EncoderTraceInput trace;
   struct TokenPos {
     int32_t offset = 0;
     int32_t length = 0;

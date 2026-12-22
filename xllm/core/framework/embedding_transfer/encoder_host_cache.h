@@ -25,6 +25,9 @@ limitations under the License.
 #include "core/util/hash_util.h"
 
 namespace xllm {
+namespace proto {
+class EncoderItemTrace;
+}
 
 class HostCacheSharedArena;
 class MooncakeStoreBackend;
@@ -48,6 +51,8 @@ class EncoderHostCache final {
                        size_t contributed_bytes,
                        bool owner,
                        const std::string& protocol);
+  bool store_enabled() const { return store_ != nullptr; }
+  bool store_io_enabled() const;
   struct LookupInfo {
     const char* host = "skipped";
     const char* store = "skipped";
@@ -56,17 +61,20 @@ class EncoderHostCache final {
   };
   torch::Tensor lookup(const XXH3Key& hash,
                        uint32_t modality,
-                       LookupInfo* info = nullptr);
+                       LookupInfo* info = nullptr,
+                       proto::EncoderItemTrace* trace = nullptr);
   void insert(const XXH3Key& hash,
               uint32_t modality,
               const torch::Tensor& embedding,
-              std::chrono::steady_clock::time_point* copied = nullptr);
+              std::chrono::steady_clock::time_point* copied = nullptr,
+              proto::EncoderItemTrace* trace = nullptr);
 
  private:
   void lock_arena(bool acquire) const;
   bool publish(const XXH3Key& hash,
                uint32_t modality,
-               const torch::Tensor& data);
+               const torch::Tensor& data,
+               proto::EncoderItemTrace* trace = nullptr);
 
   std::string store_namespace_;
   std::unique_ptr<HostCacheSharedArena> arena_;

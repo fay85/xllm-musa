@@ -24,9 +24,11 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/instance_name.h"
 #include "core/common/metrics.h"
 #include "core/framework/embedding_transfer/encoder_host_cache.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/observability/encoder_trace.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/util/log_field.h"
 #include "core/util/pretty_print.h"
@@ -72,7 +74,8 @@ void report_device_cache(const EncoderCache& cache,
 
 bool collect_unembedded(MMBatchData& data,
                         std::vector<MMDataItem*>& candidates,
-                        bool count_embedded = false) {
+                        bool count_embedded = false,
+                        bool* traced = nullptr) {
   for (auto& entry : data.mm_data_vec()) {
     if (!entry.hold<MMItemVec>()) {
       candidates.clear();
@@ -80,6 +83,9 @@ bool collect_unembedded(MMBatchData& data,
     }
     candidates.reserve(candidates.size() + entry.size());
     for (auto& item : entry.items<MMItemVec>()) {
+      if (traced && item.state().trace.level) {
+        *traced = true;
+      }
       if (!item.is_embedded()) {
         candidates.emplace_back(&item);
       } else if (count_embedded) {
@@ -89,6 +95,134 @@ bool collect_unembedded(MMBatchData& data,
   }
   return true;
 }
+
+// Decisions refer to the original items, even when cold duplicates are
+// temporarily replaced by a smaller batch. Only the owner exports results.
+class EncoderReports {
+ public:
+  using Item = proto::EncoderItemTrace;
+  using Tier = proto::EncoderTierState;
+
+  void begin(const ModelInputParams& params,
+             EncoderCache* cache,
+             EncoderHostCache* host) {
+    uint32_t row = 0;
+    for (auto& entry : params.multimodal.mm_data.mm_data_vec()) {
+      if (!entry.hold<MMItemVec>()) {
+        continue;
+      }
+      for (auto& item : entry.items<MMItemVec>()) {
+        const auto& state = item.state();
+        if (!state.trace.level) {
+          continue;
+        }
+        uint32_t slot =
+            params.multimodal.independent_encoder ? row : state.seq_index();
+        auto& report = reports_[slot];
+        report.set_sequence_slot(slot);
+        report.set_dispatch_id(params.meta.batch_id);
+        if (state.trace.level < 2) {
+          continue;
+        }
+        auto* d = report.add_decisions();
+        items_[&item] = d;
+        d->set_item_index(state.trace.index);
+        d->set_modality(item.type().to_string().value_or("unknown"));
+        d->set_mm_tokens(state.mm_token_num());
+        if (params.meta.batch_id) {
+          d->set_batch_id(params.meta.batch_id);
+        }
+        const auto hash = InstanceName::name()->get_name_hash();
+        if (!hash.empty()) {
+          d->set_producer_id(
+              (params.multimodal.independent_encoder ? "encoder:" : "worker:") +
+              hash);
+        }
+        auto* tiers = d->mutable_tiers();
+        tiers->set_hbm(cache ? Tier::ON : Tier::OFF);
+        tiers->set_host(host ? Tier::ON : Tier::OFF);
+        tiers->set_store(host && host->store_enabled() ? Tier::ON : Tier::OFF);
+        tiers->set_store_io(host && host->store_io_enabled() ? Tier::ON
+                                                             : Tier::OFF);
+        if (item.is_embedded()) {
+          d->set_source(Item::PROVIDED);
+          d->set_action(Item::PASSTHROUGH);
+          d->set_reason("provided");
+        }
+      }
+      ++row;
+    }
+  }
+
+  Item* get(const MMDataItem& item) const {
+    if (items_.empty()) {
+      return nullptr;
+    }
+    const auto it = items_.find(&item);
+    return it == items_.end() ? nullptr : it->second;
+  }
+  void alias(const MMDataItem& copy, const MMDataItem& original) {
+    if (auto* d = get(original)) {
+      items_[&copy] = d;
+    }
+  }
+
+  void decision(MMDataItem& item,
+                const EncoderHostCache::LookupInfo& lookup,
+                bool enabled,
+                bool use_cache) {
+    auto* d = get(item);
+    if (!d) {
+      return;
+    }
+    const std::string_view store = lookup.store;
+    if (item.is_embedded()) {
+      d->set_source(store == "hit"                           ? Item::STORE
+                    : std::string_view(lookup.host) == "hit" ? Item::HOST
+                                                             : Item::HBM);
+      d->set_action(Item::REUSED);
+    } else {
+      d->set_source(enabled ? Item::COLD : Item::BYPASS);
+      d->set_action(Item::COMPUTED);
+      if (!enabled) {
+        d->set_reason(use_cache ? "disabled" : "audio_in_video");
+      } else if (!d->has_reason()) {
+        if (store != "skipped" && store != "miss" && store != "hit") {
+          d->set_reason("store_error");
+        } else if (std::string_view(lookup.host) == "invalid") {
+          d->set_reason("invalid");
+        }
+      }
+    }
+  }
+  void finish(const ModelInputParams& params, EncoderClock::time_point start) {
+    if (reports_.empty()) {
+      return;
+    }
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        EncoderClock::now() - start)
+                        .count();
+    for (auto [item, d] : items_) {
+      if (!item->is_embedded()) {
+        continue;
+      }
+      const auto tensor =
+          item->get<torch::Tensor>(get_embedding_key(item->type()));
+      if (tensor && tensor->defined()) {
+        d->set_embedding_bytes(tensor->nbytes());
+        d->set_embedding_dtype(c10::toString(tensor->scalar_type()));
+      }
+    }
+    for (auto& [slot, report] : reports_) {
+      report.set_executor_us(us);
+      params.multimodal.encoder_traces.emplace_back(report.SerializeAsString());
+    }
+  }
+
+ private:
+  std::unordered_map<uint32_t, proto::EncoderWorkerTrace> reports_;
+  std::unordered_map<const MMDataItem*, Item*> items_;
+};
 
 // Count logical decisions locally, then update bvar once per populated
 // source/modality pair. Physical lookups can also happen on followers.
@@ -273,11 +407,18 @@ void EncoderExecutor::encode(const ModelInputParams& params,
   const bool leader = !group || group->rank() == 0;
   const bool owner = leader && params.multimodal.encoder_metrics_owner &&
                      !params.meta.is_graph_warmup;
+  EncoderReports reports;
+  const auto executor_start = EncoderClock::now();
+  params.multimodal.encoder_traces.clear();
+  bool traced = false;
   const auto before = cache ? cache->stats() : EncoderCache::Stats{};
   std::vector<MMDataItem*> candidates;
   if ((host || driver_only || owner) &&
-      !collect_unembedded(data, candidates, owner)) {
+      !collect_unembedded(data, candidates, owner, owner ? &traced : nullptr)) {
     host = nullptr;
+  }
+  if (traced) {
+    reports.begin(params, cache, host);
   }
   EncoderBatchStats stats;
   std::vector<EncoderHostCache::LookupInfo> lookups;
@@ -289,6 +430,13 @@ void EncoderExecutor::encode(const ModelInputParams& params,
     EncoderCacheLookupVisitor lookup(cache);
     CHECK(data.foreach (lookup));
     record_encoder_operation("hbm_lookup_batch", "ok", start);
+    if (traced) {
+      for (const auto* item : candidates) {
+        trace_encoder_op(reports.get(*item),
+                         "hbm_lookup",
+                         item->is_embedded() ? "hit" : "miss");
+      }
+    }
   }
   if ((host || driver_only) && !candidates.empty()) {
     auto hits =
@@ -299,13 +447,18 @@ void EncoderExecutor::encode(const ModelInputParams& params,
       if (host && !item.is_embedded()) {
         auto value = host->lookup(item.state().schedule_data().key,
                                   item.type(),
-                                  owner ? &lookups[index] : nullptr);
+                                  owner ? &lookups[index] : nullptr,
+                                  reports.get(item));
         if (value.defined() && value.size(0) == item.state().mm_token_num() &&
             (params.multimodal.encoder_embedding_dim <= 0 ||
              value.size(1) == params.multimodal.encoder_embedding_dim)) {
           item.add(get_embedding_key(item.type()), std::move(value));
         } else if (value.defined()) {
           MULTI_COUNTER_ADD(encoder_cache_fallback_total, "shape", 1);
+          if (auto* d = reports.get(item)) {
+            d->set_reason("shape");
+            trace_encoder_op(d, "shape", "rejected");
+          }
           VLOG(2) << "[EncoderCache] reason=shape batch_id="
                   << params.meta.batch_id
                   << " rank=" << params.multimodal.encoder_rank
@@ -350,6 +503,10 @@ void EncoderExecutor::encode(const ModelInputParams& params,
       if (!mask[i]) {
         if (owner && item.is_embedded()) {
           MULTI_COUNTER_ADD(encoder_cache_fallback_total, "consensus", 1);
+          if (auto* d = reports.get(item)) {
+            d->set_reason("consensus");
+            trace_encoder_op(d, "consensus", "rejected");
+          }
           VLOG(2) << "[EncoderCache] reason=consensus batch_id="
                   << params.meta.batch_id << " item=" << i;
         }
@@ -369,14 +526,18 @@ void EncoderExecutor::encode(const ModelInputParams& params,
         const auto start = EncoderClock::now();
         embedding = embedding.to(*params.multimodal.encoder_device);
         if (!embedding.is_cpu()) {
-          record_encoder_operation("h2d", "ok", start, embedding.nbytes());
+          const auto elapsed =
+              record_encoder_operation("h2d", "ok", start, embedding.nbytes());
+          trace_encoder_op(
+              reports.get(item), "h2d", "ok", elapsed, embedding.nbytes());
         }
         if (cache) {
-          embedding =
-              cache
-                  ->insert_read_only(
-                      item.state().schedule_data().key, embedding, item.type())
-                  .value_or(embedding);
+          embedding = cache
+                          ->insert_read_only(item.state().schedule_data().key,
+                                             embedding,
+                                             item.type(),
+                                             reports.get(item))
+                          .value_or(embedding);
         }
         item.mutable_data().insert_or_assign(key, std::move(embedding));
       }
@@ -384,6 +545,12 @@ void EncoderExecutor::encode(const ModelInputParams& params,
   }
   if (lookups.size() == 1 && candidates.front()->is_embedded() &&
       std::string_view(lookups.front().store) == "hit") {
+    trace_encoder_op(reports.get(*candidates.front()),
+                     "single_store_ready",
+                     "ok",
+                     std::chrono::duration_cast<std::chrono::microseconds>(
+                         EncoderClock::now() - lookups.front().store_start)
+                         .count());
     stats.record_ready(*candidates.front(),
                        "single_store_ready",
                        EncoderClock::now() - lookups.front().store_start);
@@ -404,6 +571,15 @@ void EncoderExecutor::encode(const ModelInputParams& params,
                    *candidates[i],
                    aligned ? i : params.embedding.request_ids.size(),
                    lookups.empty() ? skipped : lookups[i]);
+    }
+  }
+  if (traced) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      reports.decision(
+          *candidates[i],
+          lookups.empty() ? EncoderHostCache::LookupInfo{} : lookups[i],
+          cache || host,
+          use_cache);
     }
   }
   size_t dedup = 0;
@@ -442,7 +618,11 @@ void EncoderExecutor::encode(const ModelInputParams& params,
         if (index == misses.size()) {
           types |= item->type();
           misses.emplace_back(*item);
+          reports.alias(misses.back(), *item);
         } else {
+          if (auto* d = reports.get(*item)) {
+            d->set_action(proto::EncoderItemTrace::DEDUP);
+          }
           dedup_tokens += item->state().mm_token_num();
         }
       }
@@ -465,6 +645,9 @@ void EncoderExecutor::encode(const ModelInputParams& params,
     CHECK(collect_unembedded(data, candidates));
   }
   EncoderOutputScatterVisitor scatter(outputs, cache);
+  if (traced) {
+    scatter.trace = [&](const MMDataItem& item) { return reports.get(item); };
+  }
   CHECK(data.foreach (scatter));
   CHECK(scatter.finish());
   for (const auto* item : candidates) {
@@ -476,8 +659,15 @@ void EncoderExecutor::encode(const ModelInputParams& params,
           item->state().schedule_data().key,
           item->type(),
           item->get<torch::Tensor>(get_embedding_key(item->type())).value(),
-          sample ? &copied : nullptr);
+          sample ? &copied : nullptr,
+          reports.get(*item));
       if (copied != EncoderClock::time_point{}) {
+        trace_encoder_op(reports.get(*item),
+                         "single_cold_ready",
+                         "ok",
+                         std::chrono::duration_cast<std::chrono::microseconds>(
+                             copied - gather_start)
+                             .count());
         stats.record_ready(*item, "single_cold_ready", copied - gather_start);
       }
     }
@@ -491,6 +681,19 @@ void EncoderExecutor::encode(const ModelInputParams& params,
     const int64_t host_us =
         std::chrono::duration_cast<std::chrono::microseconds>(end - start)
             .count();
+    if (traced && computed == 1) {
+      for (auto& entry : data.mm_data_vec()) {
+        if (!entry.hold<MMItemVec>()) {
+          continue;
+        }
+        for (auto& item : entry.items<MMItemVec>()) {
+          auto* d = reports.get(item);
+          if (d && d->action() == proto::EncoderItemTrace::COMPUTED) {
+            trace_encoder_op(d, "encode_host_batch", "ok", host_us);
+          }
+        }
+      }
+    }
     stats.finish(params,
                  computed,
                  scatter.computed_mm_tokens,
@@ -510,6 +713,7 @@ void EncoderExecutor::encode(const ModelInputParams& params,
       }
     }
   }
+  reports.finish(params, executor_start);
 }
 
 }  // namespace xllm

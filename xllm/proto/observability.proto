@@ -377,6 +377,7 @@ message ServiceTraceTiming {
   optional double chat_template_wait_ms = 14 [json_name = "chat_template_wait_ms"];
   optional double chat_template_render_ms = 15 [json_name = "chat_template_render_ms"];
   optional double tokenizer_encode_ms = 16 [json_name = "tokenizer_encode_ms"];
+  optional double multimodal_prepare_ms = 17 [json_name = "multimodal_prepare_ms"];
 }
 
 message ServicePdRoute {
@@ -416,6 +417,7 @@ message EngineTraceVisit {
   optional int32 admission_cached_tokens = 6 [json_name = "admission_cached_tokens"];
   // Effective step scheduling on Decode and mixed visits: sequential or overlap.
   optional string scheduling_mode = 7 [json_name = "scheduling_mode"];
+  EncoderCacheTrace encoder_cache = 8 [json_name = "encoder_cache"];
 }
 
 // Durations in milliseconds. Presence distinguishes a measured zero from an
@@ -446,6 +448,7 @@ message EngineVisitTiming {
   optional double handoff_prepare_ms = 6 [json_name = "handoff_prepare_ms"];
   // FirstGeneration receipt to the earliest new Decode commit across outputs.
   optional double receive_to_first_decode_token_ms = 7 [json_name = "receive_to_first_decode_token_ms"];
+  EncoderTraceTiming encoder = 8;
 }
 
 // Node-local counts across all observed batches of this request. Scheduled
@@ -535,4 +538,132 @@ message EngineSequenceTraceStep {
   string stage = 22 [json_name = "stage"];
   // First physical batch of this sequence after a remote handoff, on D's clock.
   optional double receive_to_first_dispatch_ms = 23 [json_name = "receive_to_first_dispatch_ms"];
+}
+
+// Owner host time and receiver-local durations. Parallel intervals overlap.
+message EncoderTraceTiming {
+  optional double executor_max_ms = 1 [json_name = "executor_max_ms"];
+  optional double embedding_receive_ms = 2 [json_name = "embedding_receive_ms"];
+  optional double embedding_blocked_ms = 3 [json_name = "embedding_blocked_ms"];
+  optional double delivery_write_max_ms = 4 [json_name = "delivery_write_max_ms"];
+  optional bool partial = 5;
+}
+
+message EncoderAmount {
+  optional uint64 items = 1;
+  optional uint64 mm_tokens = 2 [json_name = "mm_tokens"];
+}
+
+// Deduplicated candidates are also counted as cold.
+message EncoderWork {
+  EncoderAmount hbm = 1;
+  EncoderAmount host = 2;
+  EncoderAmount store = 3;
+  EncoderAmount cold = 4;
+  EncoderAmount bypass = 5;
+  EncoderAmount dedup = 6;
+  EncoderAmount computed = 7;
+}
+
+message EncoderTierState {
+  enum State { STATE_UNKNOWN = 0; OFF = 1; ON = 2; MIXED = 3; }
+  optional State hbm = 1;
+  optional State host = 2;
+  optional State store = 3;
+  optional State store_io = 4 [json_name = "store_io"];
+}
+
+message EncoderOperation {
+  optional string op = 1;
+  optional string result = 2;
+  optional uint64 count = 3;
+  optional uint64 elapsed_us = 4 [json_name = "elapsed_us"];
+  optional uint64 io_bytes = 5 [json_name = "io_bytes"];
+  optional uint64 timed_count = 6 [json_name = "timed_count"];
+}
+
+message EncoderItemTrace {
+  enum Source { SOURCE_UNKNOWN = 0; HBM = 1; HOST = 2; STORE = 3;
+                COLD = 4; BYPASS = 5; PROVIDED = 6; }
+  enum Action { ACTION_UNKNOWN = 0; REUSED = 1; DEDUP = 2;
+                COMPUTED = 3; PASSTHROUGH = 4; }
+  optional uint32 item_index = 1 [json_name = "item_index"];
+  optional string modality = 2;
+  optional uint64 mm_tokens = 3 [json_name = "mm_tokens"];
+  optional Source source = 4;
+  optional Action action = 5;
+  optional string reason = 6;
+  optional uint64 batch_id = 7 [json_name = "batch_id"];
+  optional string producer_id = 8 [json_name = "producer_id"];
+  optional uint32 occurrence = 9;
+  repeated EncoderOperation operations = 10;
+  optional uint64 embedding_bytes = 11 [json_name = "embedding_bytes"];
+  optional uint64 delivery_bytes = 12 [json_name = "delivery_bytes"];
+  optional uint64 delivery_write_us = 13 [json_name = "delivery_write_us"];
+  optional uint64 receive_ready_us = 14 [json_name = "receive_ready_us"];
+  optional uint32 sequence_index = 15 [json_name = "sequence_index"];
+  EncoderTierState tiers = 16;
+  optional string embedding_dtype = 17 [json_name = "embedding_dtype"];
+}
+
+message EncoderDeliverySummary {
+  optional uint64 expected_items = 1 [json_name = "expected_items"];
+  optional uint64 ready_items = 2 [json_name = "ready_items"];
+  optional uint64 failed_items = 3 [json_name = "failed_items"];
+  optional uint64 observed_items = 4 [json_name = "observed_items"];
+  optional uint64 delivered_bytes = 5 [json_name = "delivered_bytes"];
+  optional uint64 blocked_intervals = 6 [json_name = "blocked_intervals"];
+}
+
+message EncoderDelta {
+  optional sint64 items = 1;
+  optional sint64 mm_tokens = 2 [json_name = "mm_tokens"];
+}
+
+// First counts original positions once. Events includes actual replays.
+// Net reduction is relative to one encode per visited position.
+message EncoderCacheTrace {
+  enum Placement { PLACEMENT_UNKNOWN = 0; COLOCATED = 1; REMOTE = 2; }
+  enum Coverage { COVERAGE_UNKNOWN = 0; COMPLETE = 1; PARTIAL = 2;
+                  NO_WORK = 3; }
+  optional Placement placement = 1;
+  optional Coverage coverage = 2;
+  EncoderTierState tiers = 3;
+  EncoderWork first = 4;
+  EncoderWork events = 5;
+  EncoderAmount provided = 6;
+  EncoderAmount avoided = 7;
+  EncoderAmount extra_compute = 8 [json_name = "extra_compute"];
+  repeated EncoderOperation operations = 9;
+  EncoderDeliverySummary delivery = 10;
+  repeated EncoderItemTrace items = 11;
+  optional uint64 dropped_items = 12 [json_name = "dropped_items"];
+  optional uint64 missing_records = 13 [json_name = "missing_records"];
+  optional uint64 input_items = 14 [json_name = "input_items"];
+  optional uint64 unvisited_items = 15 [json_name = "unvisited_items"];
+  EncoderDelta net_reduction = 17 [json_name = "net_reduction"];
+  optional string partial_reason = 16 [json_name = "partial_reason"];
+}
+
+message EncoderTraceOptions {
+  optional uint32 level = 1;
+  optional uint64 attempt_seq = 2 [json_name = "attempt_seq"];
+}
+
+message EncoderDeliveryTrace {
+  optional uint64 attempt_seq = 1 [json_name = "attempt_seq"];
+  optional uint64 executor_us = 2 [json_name = "executor_us"];
+  optional uint64 write_us = 3 [json_name = "write_us"];
+  optional uint64 payload_bytes = 4 [json_name = "payload_bytes"];
+  EncoderItemTrace decision = 5;
+  optional bool partial = 6;
+}
+
+message EncoderWorkerTrace {
+  optional uint32 sequence_slot = 1 [json_name = "sequence_slot"];
+  optional uint64 dispatch_id = 2 [json_name = "dispatch_id"];
+  optional uint64 executor_us = 3 [json_name = "executor_us"];
+  repeated EncoderItemTrace decisions = 4;
+  optional bool partial = 5;
+  optional uint32 missing_records = 6 [json_name = "missing_records"];
 }

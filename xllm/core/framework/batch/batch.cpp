@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/observability/encoder_trace.h"
 #include "core/framework/request/sample_slot.h"
 #include "core/util/scope_guard.h"
 #include "framework/model/model_args.h"
@@ -540,6 +541,45 @@ ForwardInput Batch::commit_forward_input(PreparedForwardInput prepared) {
   return input;
 }
 
+// Called only on the driver result, never on an overlap submission ACK.
+// Consume the original binding once, before any beam reordering.
+void Batch::collect_encoder_traces(const RawForwardOutput& output) {
+  if (encoder_slots_.empty()) {
+    return;
+  }
+  for (const auto& bytes : output.encoder_traces) {
+    proto::EncoderWorkerTrace report;
+    if (!report.ParseFromString(bytes) || !report.has_dispatch_id() ||
+        report.dispatch_id() != batch_id() || !report.has_sequence_slot() ||
+        report.sequence_slot() >= encoder_slots_.size()) {
+      continue;
+    }
+    auto& slot = encoder_slots_[report.sequence_slot()];
+    if (!slot.trace) {
+      continue;
+    }
+    if (slot.trace->level() >= 2 &&
+        (static_cast<size_t>(report.decisions_size()) != slot.indices.size() ||
+         !std::equal(slot.indices.begin(),
+                     slot.indices.end(),
+                     report.decisions().begin(),
+                     [](uint32_t index, const proto::EncoderItemTrace& item) {
+                       return item.has_item_index() &&
+                              item.item_index() == index;
+                     }))) {
+      continue;
+    }
+    slot.trace->local(report, slot.sequence);
+    slot.trace.reset();
+  }
+  for (const auto& slot : encoder_slots_) {
+    if (slot.trace) {
+      slot.trace->missing();
+    }
+  }
+  encoder_slots_.clear();
+}
+
 void Batch::record_scheduled_token_ranges(const ForwardInput& input) {
   const auto& params = input.input_params;
   const auto& rows = params.execution_batch;
@@ -555,6 +595,26 @@ void Batch::record_scheduled_token_ranges(const ForwardInput& input) {
     LOG(ERROR) << "Cannot record scheduled token ranges: submitted rows do not "
                   "match the batch";
     return;
+  }
+  for (const auto& entry : params.multimodal.mm_data.mm_data_vec()) {
+    if (!entry.hold<MMItemVec>()) {
+      continue;
+    }
+    for (const auto& item : entry.items<MMItemVec>()) {
+      const auto& state = item.state();
+      const size_t i = state.seq_index();
+      if (!state.trace.level || i >= num_rows ||
+          !batch_sequences[i]->encoder_trace()) {
+        continue;
+      }
+      if (encoder_slots_.empty()) {
+        encoder_slots_.resize(num_rows);
+      }
+      auto& slot = encoder_slots_[i];
+      slot.trace = batch_sequences[i]->encoder_trace();
+      slot.sequence = batch_sequences[i]->sample_sequence_slot();
+      slot.indices.push_back(state.trace.index);
+    }
   }
   DCHECK(scheduled_token_ranges_.empty());
   scheduled_token_ranges_.reserve(num_rows);

@@ -8,6 +8,7 @@ cc_library(
   SRCS
     encoder_cache.cpp
   DEPS
+    proto::xllm_proto
     glog::glog
     torch
 )

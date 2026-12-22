@@ -19,6 +19,8 @@ limitations under the License.
 
 #include <utility>
 
+#include "core/framework/observability/encoder_trace.h"
+
 namespace xllm {
 
 EncoderCache::EncoderCache(int64_t max_size, bool account_live)
@@ -40,7 +42,8 @@ std::optional<torch::Tensor> EncoderCache::lookup(const XXH3Key& hash,
 std::optional<torch::Tensor> EncoderCache::insert_read_only(
     const XXH3Key& hash,
     torch::Tensor embedding,
-    uint32_t modality) {
+    uint32_t modality,
+    proto::EncoderItemTrace* trace) {
   const Key key{hash, modality};
   if (!embedding.defined() || embedding.numel() == 0) {
     return std::nullopt;
@@ -49,18 +52,21 @@ std::optional<torch::Tensor> EncoderCache::insert_read_only(
   if (it != entries_.end()) {
     touch(it);
     ++stats_.existing;
+    trace_encoder_op(trace, "hbm_insert", "exists");
     return it->second.tensor;
   }
 
   const int64_t size = static_cast<int64_t>(embedding.nbytes());
   if (size > max_size_) {
     ++stats_.oversized;
+    trace_encoder_op(trace, "hbm_insert", "oversized");
     return std::nullopt;
   }
 
   evict_until_fit(size);
   if (size > max_size_ - current_size_) {
     ++stats_.no_space;
+    trace_encoder_op(trace, "hbm_insert", "no_space");
     return std::nullopt;
   }
   const bool share_storage = embedding.is_contiguous() &&
@@ -73,6 +79,7 @@ std::optional<torch::Tensor> EncoderCache::insert_read_only(
   lru_keys_.push_back(key);
   entries_.emplace(key, Entry{owned, size, std::prev(lru_keys_.end())});
   ++stats_.inserted;
+  trace_encoder_op(trace, "hbm_insert", "inserted");
   current_size_ += size;
   return owned;
 }
