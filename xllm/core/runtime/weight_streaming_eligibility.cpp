@@ -18,7 +18,6 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "core/framework/weight_streaming/weight_stream_runtime.h"
 #include "runtime/options.h"
 
@@ -29,9 +28,7 @@ WeightStreamingRuntimeEligibility build_weight_streaming_runtime_eligibility(
     const LoadConfig& load_config,
     c10::DeviceType device_type,
     std::string_view model_impl,
-    int32_t total_layers,
-    int32_t cp_size,
-    int32_t kv_split_size) {
+    int32_t total_layers) {
   WeightStreamingRuntimeEligibility eligibility;
   eligibility.target_requested = load_config.enable_weight_streaming();
   eligibility.backend_available =
@@ -50,11 +47,6 @@ WeightStreamingRuntimeEligibility build_weight_streaming_runtime_eligibility(
   eligibility.resident_layers =
       load_config.weight_streaming_resident_prefix_layers();
   eligibility.buffer_layers = load_config.weight_streaming_buffer_layers();
-  eligibility.cp_size = cp_size;
-  eligibility.kv_split_size = kv_split_size;
-  eligibility.replicated_index =
-      kv_split_size > 1 &&
-      declared_cp_index_write_mode() == kCpIndexWriteModeReplicated;
   return eligibility;
 }
 

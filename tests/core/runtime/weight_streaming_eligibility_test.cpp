@@ -30,13 +30,10 @@ WeightStreamingRuntimeEligibility eligible_config() {
   config.total_layers = 78;
   config.resident_layers = 0;
   config.buffer_layers = 8;
-  config.cp_size = 16;
-  config.kv_split_size = 4;
-  config.replicated_index = true;
   return config;
 }
 
-TEST(WeightStreamingRuntimeEligibilityTest, AcceptsPdCpKvSplit) {
+TEST(WeightStreamingRuntimeEligibilityTest, AcceptsDisaggregatedPythonTarget) {
   EXPECT_TRUE(eligible_config().supported());
 }
 
@@ -47,8 +44,7 @@ TEST(WeightStreamingRuntimeEligibilityTest,
   config.backend_available = false;
   config.disaggregated_pd = false;
   config.graph = true;
-  config.cp_size = 16;
-  config.kv_split_size = 3;
+  config.buffer_layers = 0;
   EXPECT_TRUE(config.supported());
 }
 
@@ -96,17 +92,6 @@ TEST(WeightStreamingRuntimeEligibilityTest, RejectsGraphModes) {
 TEST(WeightStreamingRuntimeEligibilityTest, RejectsLegacyRollingLoad) {
   auto config = eligible_config();
   config.rolling_load = true;
-  EXPECT_FALSE(config.supported());
-}
-
-TEST(WeightStreamingRuntimeEligibilityTest, ValidatesKvSplitTopology) {
-  auto config = eligible_config();
-  config.cp_size = 16;
-  config.kv_split_size = 3;
-  EXPECT_FALSE(config.supported());
-
-  config = eligible_config();
-  config.replicated_index = false;
   EXPECT_FALSE(config.supported());
 }
 

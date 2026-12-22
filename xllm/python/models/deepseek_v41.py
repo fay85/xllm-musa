@@ -98,7 +98,8 @@ from xllm.python.model_executor.forward_context import (
     get_forward_context_or_none,
     in_acl_graph,
     record_layer_event,
-    wait_for_layer_load,
+    wait_for_layer_cache,
+    wait_for_layer_weights,
 )
 from xllm.python.model_executor.prefill_cp import (
     get_current_prefill_cp_runtime,
@@ -110,6 +111,11 @@ from xllm.python.model_loader.module_loaders import (
     load_w8a8_dynamic_projection,
     quant_description_weight_is_quantized,
     read_quant_description,
+)
+from xllm.python.model_loader.weight_streaming import (
+    LayerWeightBinding,
+    LayerWeightStorage,
+    StreamedWeightBindings,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase, pick_config_value
@@ -3117,10 +3123,12 @@ class DeepseekV41DecoderLayer(nn.Module):
         engram_dp_group: Any | None = None,
         *,
         use_a3_engram_fusion: bool | None = None,
+        weight_streaming_active: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.mode = mode
+        self.weight_streaming_active = weight_streaming_active
         self.hc = DeepseekV41HyperConnection(cfg, dtype, device)
         self.input_layernorm = DeepseekV41RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.self_attn = DeepseekV41Attention(cfg, layer_id, dtype, device, mode, quant_mode)
@@ -3166,6 +3174,28 @@ class DeepseekV41DecoderLayer(nn.Module):
         else:
             self.mlp = DeepseekV41MoE(cfg, layer_id, dtype, device)
 
+    def weight_binding(self) -> LayerWeightBinding:
+        """Declare immutable layer weights; engram and comm buffers stay resident."""
+        rolled = nn.ModuleDict({name: child for name, child in self.named_children() if name != "engram"})
+        buffers: list[str] = []
+        if isinstance(self.mlp, DeepseekV41W8A8MoE):
+            buffers.extend(
+                (
+                    "mlp.experts_w13_scale",
+                    "mlp.experts_w13_offset",
+                    "mlp.experts_w2_scale",
+                    "mlp.experts_w2_offset",
+                    "mlp.mega_moe_w13_scale",
+                    "mlp.mega_moe_w2_scale",
+                    "mlp.ffn_combine_w13_scale",
+                    "mlp.ffn_combine_w2_scale",
+                )
+            )
+        for name, module in rolled.named_modules():
+            if isinstance(module, W8A8DynamicLinear):
+                buffers.extend((f"{name}.weight_scale", f"{name}.weight_offset"))
+        return LayerWeightBinding(rolled, tuple(buffers))
+
     def forward(
         self,
         hidden: torch.Tensor,
@@ -3178,7 +3208,6 @@ class DeepseekV41DecoderLayer(nn.Module):
         sp_metadata: SpMetadata | None = None,
         swa_replay: SwaReplayBatch | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        wait_for_layer_load(self.layer_id)
         if pre_mix is None:
             pre_mix = DeepseekV41HyperConnection.make_identity_pre_mix(hidden, self.hc.hc_mult)
         # Engram injection happens between the previous sublayer's post and
@@ -3207,6 +3236,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                 hidden = sp_shard(hidden, sp_metadata)
             if pcp_runtime is not None and not local_engram:
                 hidden = pcp_runtime.plan.shard(hidden)
+        if self.weight_streaming_active:
+            wait_for_layer_weights(self.layer_id)
+        wait_for_layer_cache(self.layer_id)
         if hidden.size(0) == 0 and swa_replay is None and get_current_prefill_cp_runtime() is not None:
             # Empty owners still produce replicated caches with their peers,
             # but mHC, normalization and expert kernels have no local work.
@@ -3403,6 +3435,8 @@ class DeepseekV41Model(nn.Module):
         device: torch.device,
         quant_mode: str = V41_QUANT_NONE,
         config: dict | None = None,
+        weight_storage: LayerWeightStorage | None = None,
+        resident_layers: int = 2,
     ) -> None:
         super().__init__()
         # Keep caller-owned configuration untouched, including explicit
@@ -3528,26 +3562,32 @@ class DeepseekV41Model(nn.Module):
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size, cfg.hidden_size // tp, tp, dtype=dtype, device=device
         )
-        self.layers = nn.ModuleList(
-            [
-                DeepseekV41DecoderLayer(
-                    cfg,
-                    i,
-                    dtype,
-                    device,
-                    self.csa2_plan.mode(i),
-                    quant_mode,
-                    self.engram_layout,
-                    engram_storage=self.engram_storage,
-                    engram_gate_unrotate=self.engram_gate_unrotate,
-                    engram_offload=self.engram_offload_active,
-                    engram_dp_shared_memory=self.dp_shared_memory,
-                    engram_dp_group=self.engram_dp_group,
-                    use_a3_engram_fusion=use_a3_engram_fusion,
-                )
-                for i in range(cfg.n_layers)
-            ]
-        )
+        self._weight_storage = weight_storage
+        self._resident_layers = resident_layers
+        self._weight_bindings: dict[int, LayerWeightBinding] = {}
+        self.layers = nn.ModuleList()
+        for i in range(cfg.n_layers):
+            # Construct on the compute device so MoE/attention pick NPU execution paths.
+            # Stage non-resident decoder weights to CPU immediately to avoid peak HBM spikes.
+            layer = DeepseekV41DecoderLayer(
+                cfg,
+                i,
+                dtype,
+                device,
+                self.csa2_plan.mode(i),
+                quant_mode,
+                self.engram_layout,
+                engram_storage=self.engram_storage,
+                engram_gate_unrotate=self.engram_gate_unrotate,
+                engram_offload=self.engram_offload_active,
+                engram_dp_shared_memory=self.dp_shared_memory,
+                engram_dp_group=self.engram_dp_group,
+                use_a3_engram_fusion=use_a3_engram_fusion,
+                weight_streaming_active=weight_storage is not None and i >= resident_layers,
+            )
+            if weight_storage is not None and i >= resident_layers:
+                layer.weight_binding().move_for_loading(torch.device("cpu"))
+            self.layers.append(layer)
         self.norm = DeepseekV41RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         # RoPE tables: ratio-0 layers use theta 10000 with YaRN OFF; ratio>0
         # layers use the compress theta 160000 + YaRN (factor 16, original
@@ -4916,6 +4956,23 @@ class DeepseekV41ForCausalLM(PyModelBase):
         _validate_eplv2(cfg, _detect_v41_quant_mode(config), bool(config.get("enable_eplb", False)))
         return cfg.expert_parallel_degree == 2
 
+    @classmethod
+    def supports_rolling_weight(cls, config: dict) -> bool:
+        if bool(config.get("is_multimodal", False)):
+            return False
+        if _detect_v41_quant_mode(config) != V41_QUANT_ASCEND:
+            return False
+        quantize_type = str(config.get("quantize_type") or "").lower()
+        quant_method = str(config.get("quant_method") or "").lower()
+        if quantize_type == "w4a8_dynamic" or quant_method == "ascend_int4":
+            return False
+        description = read_quant_description(config.get("model_path"))
+        if description is not None and any(
+            isinstance(label, str) and "W4A8" in label.upper() for label in description.values()
+        ):
+            return False
+        return True
+
     accepts_parallel_config = True
 
     def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
@@ -4927,9 +4984,26 @@ class DeepseekV41ForCausalLM(PyModelBase):
         if self.vision_cfg.enabled:
             self.vision_cfg.validate()
         self.quant_mode = _detect_v41_quant_mode(config)
+        active = bool(config.get("weight_streaming_active", False))
+        weight_storage = config.get("weight_streaming_storage") if active else None
+        if active:
+            if weight_storage is None:
+                raise ValueError("weight streaming requires the Native storage bridge")
+            if not self.supports_rolling_weight(config):
+                raise ValueError("DeepSeek-V4.1 weight streaming currently supports Ascend W8A8 checkpoints only")
+        resident_layers = int(config.get("weight_streaming_resident_prefix_layers", 2))
         dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
-        self.model = DeepseekV41Model(self.cfg, dtype, device, self.quant_mode, config)
+        self.device = device
+        self.model = DeepseekV41Model(
+            self.cfg,
+            dtype,
+            device,
+            self.quant_mode,
+            config,
+            weight_storage=weight_storage,
+            resident_layers=resident_layers,
+        )
         tp = self.cfg.tp_size
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
@@ -5099,6 +5173,18 @@ class DeepseekV41ForCausalLM(PyModelBase):
         # ``_load_engram_ascend``) demotes the whole model to the HBM path so the
         # ACL-graph capture never mixes offloaded and device engram layers.
         self.model._reconcile_engram_offload_active()
+
+    def prepare_streamed_weight_bindings(
+        self, layer_slot_views: dict[int, list[list[torch.Tensor]]]
+    ) -> StreamedWeightBindings:
+        """Prepare reusable per-(layer, slot) bindings from Native slot views."""
+        layer_bindings = [
+            [binding.prepare(views) for views in layer_slot_views[layer_id]]
+            for layer_id, binding in sorted(self.model._weight_bindings.items())
+        ]
+        self.model._weight_bindings.clear()
+        self.model._weight_storage = None
+        return StreamedWeightBindings(layer_bindings)
 
     def release_graph_inputs(self, metadata: Any) -> None:
         self.model.release_graph_inputs(metadata)
@@ -5322,15 +5408,20 @@ class DeepseekV41ForCausalLM(PyModelBase):
         gate needs the runtime un-rotation (see Engram.forward).
         """
         cfg = self.cfg
+        storage = self.model._weight_storage
+        resident_layers = self.model._resident_layers
 
         loader.copy_in(
             "model.embed_tokens.weight",
             loader.shard(loader.load_tensor("embed.weight"), dim=1),
         )
         for i in range(cfg.n_layers):
+            layer = self.model.layers[i]
+            if storage is not None and i >= resident_layers:
+                layer.weight_binding().move_for_loading(self.device)
             ck = f"layers.{i}."
             pm = f"model.layers.{i}."
-            attn = self.model.layers[i].self_attn
+            attn = layer.self_attn
             _load_v41_attn_projection(loader, attn.q_a_proj, ck + "attn.wq_a", pm + "self_attn.q_a_proj")
             _load_v41_attn_projection(
                 loader,
@@ -5399,19 +5490,28 @@ class DeepseekV41ForCausalLM(PyModelBase):
                         loader.load_tensor(ck + "attn.indexer.k_norm.weight"),
                     )
             attn.process_weights_after_loading()
-            mlp = self.model.layers[i].mlp
+            mlp = layer.mlp
             # Dispatch on the constructed module type, not on checkpoint
             # presence: the experts are mandatory for a W8A8 MoE layer, so a
             # missing expert tensor must surface from _load_dsv4_moe instead of
             # silently skipping the whole MLP.
             if isinstance(mlp, DeepseekV41W8A8MoE):
                 self._load_ascend_moe(loader, ck, pm, i)
+                if storage is not None and mlp.w4a8_dynamic:
+                    raise ValueError("DeepSeek-V4.1 weight streaming currently supports Ascend W8A8 checkpoints only")
                 mlp.process_weights_after_loading()
             elif isinstance(mlp, DeepseekV3MLP):
                 DeepseekV4ForCausalLM._load_dsv4_dense_mlp(loader, ck, pm, mlp)
             # Engram (Eco-Tech export: int8 table + bf16 wkv/q/k).
-            if self.model.layers[i].engram is not None:
+            if layer.engram is not None:
                 self._load_engram_ascend(loader, ck, pm, i)
+            if storage is not None:
+                binding = layer.weight_binding()
+                storage.append_layer(i, binding.tensors())
+                if i >= resident_layers:
+                    binding.release_to_placeholders()
+                    loader.release_layer_tensors(pm)
+                    self.model._weight_bindings[i] = binding
         loader.copy_in("model.norm.weight", loader.load_tensor("norm.weight"))
         self._load_lm_head(loader)
 

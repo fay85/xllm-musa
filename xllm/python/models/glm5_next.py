@@ -82,7 +82,13 @@ from xllm.python.model_executor.forward_context import (
     get_forward_context_or_none,
     in_acl_graph,
     record_layer_event,
-    wait_for_layer_load,
+    wait_for_layer_cache,
+    wait_for_layer_weights,
+)
+from xllm.python.model_loader.weight_streaming import (
+    LayerWeightBinding,
+    LayerWeightStorage,
+    StreamedWeightBindings,
 )
 
 # Per-chunk cap (bytes) for the indexer scores slab [B, sub, n_heads, n_pools]
@@ -100,6 +106,7 @@ from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 # Warn once per process: Glm5NextIndexer is built once per layer.
 _fused_kpool_warned = False
 from xllm.python.models.base import PyModelBase, pick_config_value
+from xllm.python.models.deepseek_v32 import W8A8DynamicLinear, W8A8StaticLinear
 from xllm.python.models.glm5_next_kpool import (
     append_causal_tail,
     prepare_fused_kpool_states,
@@ -732,7 +739,7 @@ class Glm5NextKdaAttention(Attention):
         *,
         output_layout: TokenParallelLayout | None = None,
     ) -> torch.Tensor:
-        wait_for_layer_load(self.layer_id)
+        wait_for_layer_cache(self.layer_id)
         ctx = get_forward_context_or_none()
         cp_context = getattr(ctx, "cp_context", None) if ctx is not None else None
         if self.use_cp_head_sharding and cp_context is not None:
@@ -2271,7 +2278,7 @@ class Glm5NextMlaAttention(Attention):
         kPool indexer updates the selected cache layout, runs ``select_topk``,
         and adapts the result to the SFA op's ``sparse_indices`` contract.
         """
-        wait_for_layer_load(self.layer_id)
+        wait_for_layer_cache(self.layer_id)
         forward_context = get_forward_context()
         cp_context = getattr(forward_context, "cp_context", None)
         # Cache and indexer inputs retain global sequence order. Query-only
@@ -3085,10 +3092,12 @@ class Glm5NextDecoderLayer(nn.Module):
         device: torch.device,
         *,
         comm_policy: Eplv2CommPolicy | None = None,
+        weight_streaming_active: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.layer_id = layer_id
+        self.weight_streaming_active = weight_streaming_active
         self.input_layernorm = Glm5NextRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         if cfg.is_dsa(layer_id):
             self.self_attn = Glm5NextMlaAttention(cfg, layer_id, dtype, device)
@@ -3103,6 +3112,52 @@ class Glm5NextDecoderLayer(nn.Module):
         self.attn_hc = Glm5NextHyperConnection(cfg, dtype, device)
         self.ffn_hc = Glm5NextHyperConnection(cfg, dtype, device)
 
+    def weight_binding(self) -> LayerWeightBinding:
+        """Declare immutable layer weights; communication buffers stay resident."""
+        buffers: list[str] = []
+
+        def add_if_present(module: nn.Module, prefix: str, *names: str) -> None:
+            for name in names:
+                if module._buffers.get(name) is not None:
+                    buffers.append(f"{prefix}.{name}")
+
+        add_if_present(self.attn_hc, "attn_hc", "_fn_compute", "_scale_compute", "_base_compute")
+        add_if_present(self.ffn_hc, "ffn_hc", "_fn_compute", "_scale_compute", "_base_compute")
+        if isinstance(self.self_attn, Glm5NextKdaAttention):
+            add_if_present(self.self_attn, "self_attn", "conv_weight_t", "_fg_b_weight")
+        elif isinstance(self.self_attn, Glm5NextMlaAttention):
+            add_if_present(self.self_attn, "self_attn", "W_UK", "W_UV", "_qkv_a_weight", "_qkv_a_bias")
+            if self.self_attn.indexer is not None:
+                add_if_present(
+                    self.self_attn.indexer,
+                    "self_attn.indexer",
+                    "_wk_weight",
+                    "_head_weight_f32",
+                    "_kpool_norm_weight_f32",
+                    "_kpool_norm_bias_f32",
+                    "_kpool_ape_f32",
+                )
+        if isinstance(self.mlp, Glm5NextMoE):
+            add_if_present(
+                self.mlp,
+                "mlp",
+                "e_score_correction_bias",
+                "experts_w13_scale",
+                "experts_w13_offset",
+                "experts_w2_scale",
+                "experts_w2_offset",
+                "mega_moe_w13_scale",
+                "mega_moe_w2_scale",
+            )
+        for name, module in self.named_modules():
+            if isinstance(module, W8A8DynamicLinear):
+                buffers.extend((f"{name}.weight_scale", f"{name}.weight_offset"))
+            elif isinstance(module, W8A8StaticLinear):
+                buffers.extend(
+                    (f"{name}.deq_scale", f"{name}.quant_bias", f"{name}.input_scale", f"{name}.input_offset")
+                )
+        return LayerWeightBinding(self, tuple(buffers))
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -3114,6 +3169,8 @@ class Glm5NextDecoderLayer(nn.Module):
         output_layout: TokenParallelLayout | None = None,
         token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if self.weight_streaming_active:
+            wait_for_layer_weights(self.layer_id)
         # hidden_states: [B, S, hc_mult, D] (4 residual streams).
         if output_layout is not None:
             return self._forward_sp(
@@ -3272,7 +3329,14 @@ class Glm5NextModel(nn.Module):
     # that leave the aux buffer CP-sharded must not set it.
     restores_aux_hidden_under_cp = True
 
-    def __init__(self, cfg: Glm5NextConfig, dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(
+        self,
+        cfg: Glm5NextConfig,
+        dtype: torch.dtype,
+        device: torch.device,
+        weight_storage: LayerWeightStorage | None = None,
+        resident_layers: int = 2,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
         self._comm_policy = _eplv2_comm_policy(cfg)
@@ -3294,9 +3358,25 @@ class Glm5NextModel(nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.layers = nn.ModuleList(
-            [Glm5NextDecoderLayer(cfg, i, dtype, device, comm_policy=self._comm_policy) for i in range(cfg.n_layers)]
-        )
+        self._weight_storage = weight_storage
+        self._resident_layers = resident_layers
+        self._weight_bindings: dict[int, LayerWeightBinding] = {}
+        self.layers = nn.ModuleList()
+        for i in range(cfg.n_layers):
+            # Construct and cast one layer at a time so non-resident layers can
+            # stage to CPU immediately without materializing all layers on NPU.
+            layer = Glm5NextDecoderLayer(
+                cfg,
+                i,
+                dtype,
+                device,
+                comm_policy=self._comm_policy,
+                weight_streaming_active=weight_storage is not None and i >= resident_layers,
+            )
+            layer.to(device=device, dtype=dtype)
+            if weight_storage is not None and i >= resident_layers:
+                layer.weight_binding().move_for_loading(torch.device("cpu"))
+            self.layers.append(layer)
         self.norm = Glm5NextRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.hc_head = Glm5NextHyperHead()
         # Collapse each captured layer's mHC streams to the single residual stream
@@ -3519,6 +3599,10 @@ class _Glm5NextWeightLoader(QLinearWeightLoader):
 class Glm5NextForCausalLM(PyModelBase):
     """glm5_next causal LM. Registered under model_type='glm5_next'."""
 
+    @classmethod
+    def supports_rolling_weight(cls, config: dict) -> bool:
+        return cls is Glm5NextForCausalLM and not bool(config.get("is_multimodal", False))
+
     accepts_parallel_config = True
 
     def __init__(self, config: dict[str, Any], *, parallel_config: Mapping[str, Any] | None = None) -> None:
@@ -3532,11 +3616,25 @@ class Glm5NextForCausalLM(PyModelBase):
             ("hidden_size", self.cfg.hidden_size),
         ):
             assert val % self.cfg.tp_size == 0, f"{name} {val} not divisible by tp {self.cfg.tp_size}"
+        active = bool(config.get("weight_streaming_active", False))
+        weight_storage = config.get("weight_streaming_storage") if active else None
+        if active:
+            if weight_storage is None:
+                raise ValueError("weight streaming requires the Native storage bridge")
+            if not self.supports_rolling_weight(config):
+                raise ValueError("GLM-5.3-Flash weight streaming currently supports text LLM only")
+        resident_layers = int(config.get("weight_streaming_resident_prefix_layers", 2))
         dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0" if torch_npu else "cpu"))
         self.dtype = dtype
         self.device = device
-        self.model = Glm5NextModel(self.cfg, dtype, device)
+        self.model = Glm5NextModel(
+            self.cfg,
+            dtype,
+            device,
+            weight_storage=weight_storage,
+            resident_layers=resident_layers,
+        )
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
             self.cfg.vocab_size // self.cfg.tp_size,
@@ -3545,12 +3643,9 @@ class Glm5NextForCausalLM(PyModelBase):
             dtype=dtype,
             device=device,
         )
-        # The layer projections are created without an explicit dtype (they
-        # default to float32 on the target device); move AND cast the whole
-        # graph to the target dtype/device so the engine matches the reference
-        # (which runs .to(bf16) over the model). The KDA conv weights are included in
-        # this cast — the reference's conv1d is also bf16 after .to(dtype).
-        self.to(device=device, dtype=dtype)
+        # Glm5NextModel already casts each layer in place (keeping non-resident
+        # rolling layers staged on CPU); cast only the remaining resident head.
+        self.lm_head.to(device=device, dtype=dtype)
 
     def forward(
         self, input_ids: torch.Tensor, position_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None
@@ -3558,16 +3653,33 @@ class Glm5NextForCausalLM(PyModelBase):
         hidden = self.model(input_ids, position_ids, attention_mask)
         return self.lm_head(hidden)
 
+    def prepare_streamed_weight_bindings(
+        self, layer_slot_views: dict[int, list[list[torch.Tensor]]]
+    ) -> StreamedWeightBindings:
+        """Prepare reusable per-(layer, slot) bindings from Native slot views."""
+        layer_bindings = [
+            [binding.prepare(views) for views in layer_slot_views[layer_id]]
+            for layer_id, binding in sorted(self.model._weight_bindings.items())
+        ]
+        self.model._weight_bindings.clear()
+        self.model._weight_storage = None
+        return StreamedWeightBindings(layer_bindings)
+
     # -- weight loading ---------------------------------------------------
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         L = _Glm5NextWeightLoader(self, state_dicts, self.cfg.tp_size, self.cfg.tp_rank)
         kda_loader = _Glm5NextWeightLoader(
             self, state_dicts, self.cfg.kda_head_parallel_size, self.cfg.kda_head_parallel_rank
         )
+        storage = self.model._weight_storage
+        resident_layers = self.model._resident_layers
 
         # embed_tokens: HiddenParallelEmbedding — shard the hidden dim (dim 1).
         L.load_fp("model.embed_tokens.weight", dim=1)
         for i in range(self.cfg.n_layers):
+            layer = self.model.layers[i]
+            if storage is not None and i >= resident_layers:
+                layer.weight_binding().move_for_loading(self.device)
             p = f"model.layers.{i}."
             L.load_fp(p + "input_layernorm.weight")
             L.load_fp(p + "post_attention_layernorm.weight")
@@ -3581,7 +3693,13 @@ class Glm5NextForCausalLM(PyModelBase):
             for hc in ("attn_hc", "ffn_hc"):
                 for w in ("fn", "base", "scale"):
                     L.load_fp(p + hc + "." + w)
-                getattr(self.model.layers[i], hc).process_weights_after_loading()
+                getattr(layer, hc).process_weights_after_loading()
+            if storage is not None:
+                binding = layer.weight_binding()
+                storage.append_layer(i, binding.tensors())
+                if i >= resident_layers:
+                    binding.release_to_placeholders()
+                    self.model._weight_bindings[i] = binding
         L.load_fp("model.norm.weight")
         # lm_head: ColumnParallelLinear — shard the vocab dim (dim 0).
         L.load_fp("lm_head.weight", dim=0)

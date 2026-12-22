@@ -45,9 +45,6 @@ struct WeightStreamingRuntimeEligibility final {
   int32_t total_layers = 0;
   int32_t resident_layers = 0;
   int32_t buffer_layers = 0;
-  int32_t cp_size = 1;
-  int32_t kv_split_size = 1;
-  bool replicated_index = false;
 
   // The public load options opt in only the target. Draft workers do not
   // inherit the target's weight streaming request.
@@ -92,13 +89,6 @@ struct WeightStreamingRuntimeEligibility final {
     if (buffer_layers < 1) {
       return "Weight streaming requires buffer_layers >= 1.";
     }
-    if (cp_size < 1 || kv_split_size < 1 || cp_size % kv_split_size != 0) {
-      return "Weight streaming requires a positive KV split size that divides "
-             "CP size.";
-    }
-    if (kv_split_size > 1 && !replicated_index) {
-      return "Weight streaming with KV split requires replicated Index writes.";
-    }
     return std::nullopt;
   }
 };
@@ -108,8 +98,6 @@ WeightStreamingRuntimeEligibility build_weight_streaming_runtime_eligibility(
     const LoadConfig& load_config,
     c10::DeviceType device_type,
     std::string_view model_impl,
-    int32_t total_layers,
-    int32_t cp_size,
-    int32_t kv_split_size);
+    int32_t total_layers);
 
 }  // namespace xllm

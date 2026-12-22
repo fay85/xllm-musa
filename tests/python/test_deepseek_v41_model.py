@@ -4203,3 +4203,331 @@ def test_1017_model_derives_precision_without_mutating_caller_config(
     assert isinstance(attn.kv_proj, nn.Linear) == (metadata == "float")
     assert attn.q_a_proj.weight.dtype == (torch.bfloat16 if explicit_precision else torch.int8)
     assert attn.kv_proj.weight.dtype == (torch.bfloat16 if metadata == "float" else torch.int8)
+
+
+# ---------------------------------------------------------------------------
+# Weight streaming (Ascend W8A8 only; engram excluded)
+# ---------------------------------------------------------------------------
+
+
+def _v41_streaming_ascend_checkpoint(
+    cfg: DeepseekV41Config,
+    *,
+    float_wq_a_layers: set[int] | None = None,
+    w4a8_layers: set[int] | None = None,
+) -> dict[str, torch.Tensor]:
+    float_wq_a, w4a8 = float_wq_a_layers or set(), w4a8_layers or set()
+    h, ql, hd, nh, og, ol = cfg.hidden_size, cfg.q_lora_rank, cfg.head_dim, cfg.n_heads, cfg.o_groups, cfg.o_lora_rank
+    inter, ne = cfg.moe_intermediate_size, cfg.n_routed_experts
+    plan = dq.CSA2LayerPlan.build(
+        cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+    )
+    t: dict[str, torch.Tensor] = {
+        "embed.weight": torch.randn(cfg.vocab_size, h),
+        "norm.weight": torch.ones(h),
+        "head.weight": torch.randn(cfg.vocab_size, h),
+    }
+
+    def w8a8(prefix: str, out: int, inp: int) -> None:
+        t[prefix + ".weight"] = torch.randint(-8, 8, (out, inp), dtype=torch.int8)
+        t[prefix + ".weight_scale"] = torch.rand(out, 1) + 0.1
+        t[prefix + ".weight_offset"] = torch.zeros(out, 1)
+
+    for i in range(cfg.n_layers):
+        p = f"layers.{i}."
+        t[p + "attn_norm.weight"] = torch.ones(h)
+        t[p + "ffn_norm.weight"] = torch.ones(h)
+        for part in ("attn", "ffn"):
+            t[p + f"hc_{part}_fn"] = torch.randn((2 + cfg.hc_mult) * cfg.hc_mult, cfg.hc_mult * h)
+            t[p + f"hc_{part}_scale"] = torch.randn(3)
+            t[p + f"hc_{part}_base"] = torch.randn((2 + cfg.hc_mult) * cfg.hc_mult)
+        if i in float_wq_a:
+            t[p + "attn.wq_a.weight"] = torch.randn(ql, h)
+        else:
+            w8a8(p + "attn.wq_a", ql, h)
+        w8a8(p + "attn.wq_b", nh * hd, ql)
+        w8a8(p + "attn.wkv", hd, h)
+        t[p + "attn.wo_a.weight"] = torch.randn(og * ol, (nh * hd) // og)
+        t[p + "attn.wo_b.weight"] = torch.randn(h, og * ol)
+        t[p + "attn.q_norm.weight"] = torch.ones(ql)
+        t[p + "attn.kv_norm.weight"] = torch.ones(hd)
+        t[p + "attn.attn_sink"] = torch.randn(nh)
+        mode = plan.mode(i)
+        if mode.is_full:
+            t[p + "attn.compressor.wkv.weight"] = torch.randn(hd, h)
+            if cfg.compress_ratios[i] > 1:
+                t[p + "attn.compressor.wgate.weight"] = torch.randn(hd, h)
+            t[p + "attn.compressor.norm.weight"] = torch.ones(hd)
+        if mode.is_full or mode.is_reindex:
+            w8a8(p + "attn.indexer.wq_b", cfg.index_n_heads * cfg.index_head_dim, ql)
+            t[p + "attn.indexer.weights_proj.weight"] = torch.randn(cfg.index_n_heads, h)
+            if mode.is_full:
+                t[p + "attn.indexer.wk.weight"] = torch.randn(cfg.index_head_dim, hd)
+                t[p + "attn.indexer.k_norm.weight"] = torch.ones(cfg.index_head_dim)
+        if i < cfg.first_k_dense_replace:
+            for name, r, c in (("gate_proj", inter, h), ("up_proj", inter, h), ("down_proj", h, inter)):
+                w8a8(p + f"ffn.{name}", r, c)
+        else:
+            t[p + "ffn.gate.weight"] = torch.randn(ne, h)
+            t[p + "ffn.gate.bias"] = torch.randn(ne)
+            t[p + "ffn.gate.bias_vl"] = torch.randn(ne)
+            t[p + "ffn.shared_experts_gate.weight"] = torch.randn(1, h)
+            div = 2 if i in w4a8 else 1
+            for e in range(ne):
+                for name, r, c, sr in (
+                    ("w1", inter // div, h, inter),
+                    ("w3", inter // div, h, inter),
+                    ("w2", h // div, inter, h),
+                ):
+                    t[p + f"ffn.experts.{e}.{name}.weight"] = torch.randint(-8, 8, (r, c), dtype=torch.int8)
+                    t[p + f"ffn.experts.{e}.{name}.weight_scale"] = torch.rand(sr, 1) + 0.1
+                    t[p + f"ffn.experts.{e}.{name}.weight_offset"] = torch.zeros(sr, 1)
+                    if i in w4a8:
+                        t[p + f"ffn.experts.{e}.{name}.scale_bias"] = torch.zeros(sr, 1)
+            for name, r, c in (("w1", inter, h), ("w3", inter, h), ("w2", h, inter)):
+                w8a8(p + f"ffn.shared_experts.{name}", r, c)
+        if i in cfg.engram_layer_ids:
+            n_cols = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads
+            rows = cfg.engram_num_embeddings[cfg.engram_layer_ids.index(i)]
+            t[p + "engram.embed.weight"] = torch.randint(-8, 8, (rows, cfg.engram_head_dim), dtype=torch.int8)
+            t[p + "engram.embed.scale"] = torch.rand(rows, cfg.engram_head_dim // 32) + 0.1
+            t[p + "engram.wkv.weight"] = torch.randn(h * (cfg.hc_mult + 1), n_cols * cfg.engram_head_dim)
+            t[p + "engram.q_weight"] = torch.randn(cfg.hc_mult, h)
+            t[p + "engram.k_weight"] = torch.randn(cfg.hc_mult, h)
+    return t
+
+
+def test_v41_rolling_weight_capability_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    monkeypatch.setattr(kernels, "prepare_quant_weight", lambda weight: weight, raising=False)
+    dirs = {k: tmp_path / k for k in ("bf16", "fp8", "ascend_desc", "ascend_cfg", "w4a8_desc")}
+    for d in dirs.values():
+        d.mkdir()
+    (dirs["bf16"] / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    (dirs["fp8"] / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "fp8"}}))
+    (dirs["ascend_desc"] / "quant_model_description.json").write_text(
+        json.dumps({"layers.0.attn.wq_a.weight": "FLOAT", "layers.0.attn.wq_b.weight": "W8A8_DYNAMIC"})
+    )
+    (dirs["ascend_cfg"] / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "ascend"}}))
+    (dirs["w4a8_desc"] / "quant_model_description.json").write_text(
+        json.dumps({"layers.1.ffn.experts.0.w1.weight": "W4A8_DYNAMIC"})
+    )
+
+    assert not DeepseekV41ForCausalLM.supports_rolling_weight({})
+    assert not DeepseekV41ForCausalLM.supports_rolling_weight({"model_path": str(dirs["bf16"])})
+    assert not DeepseekV41ForCausalLM.supports_rolling_weight({"model_path": str(dirs["fp8"])})
+    assert DeepseekV41ForCausalLM.supports_rolling_weight({"model_path": str(dirs["ascend_desc"])})
+    assert DeepseekV41ForCausalLM.supports_rolling_weight({"model_path": str(dirs["ascend_cfg"])})
+    assert not DeepseekV41ForCausalLM.supports_rolling_weight(
+        {"model_path": str(dirs["ascend_desc"]), "quantize_type": "w4a8_dynamic"}
+    )
+    assert not DeepseekV41ForCausalLM.supports_rolling_weight(
+        {"model_path": str(dirs["ascend_desc"]), "quant_method": "ascend_int4"}
+    )
+    assert not DeepseekV41ForCausalLM.supports_rolling_weight({"model_path": str(dirs["w4a8_desc"])})
+    assert not DeepseekV41ForCausalLM.supports_rolling_weight(
+        {"model_path": str(dirs["ascend_desc"]), "is_multimodal": True}
+    )
+
+    appended: list[int] = []
+    storage = SimpleNamespace(append_layer=lambda layer_id, _w: appended.append(layer_id))
+    base = {**_DEEPSEEK_V41_ASCEND_CONFIG, "device": "cpu", "dtype": "float32"}
+    inactive = DeepseekV41ForCausalLM(
+        {
+            **base,
+            "model_path": str(dirs["ascend_desc"]),
+            "weight_streaming_active": False,
+            "weight_streaming_storage": storage,
+        }
+    )
+    assert inactive.model._weight_storage is None
+    with pytest.raises(ValueError, match="Native storage bridge"):
+        DeepseekV41ForCausalLM({**base, "model_path": str(dirs["ascend_desc"]), "weight_streaming_active": True})
+    with pytest.raises(ValueError, match="Ascend W8A8"):
+        DeepseekV41ForCausalLM(
+            {
+                **base,
+                "model_path": str(dirs["bf16"]),
+                "weight_streaming_active": True,
+                "weight_streaming_storage": storage,
+            }
+        )
+
+    lm = DeepseekV41ForCausalLM(
+        {
+            **base,
+            "num_hidden_layers": 2,
+            "first_k_dense_replace": 1,
+            "n_routed_experts": 2,
+            "n_activated_experts": 1,
+            "n_shared_experts": 1,
+            "compress_ratios": [0, 0],
+            "model_path": str(dirs["ascend_cfg"]),
+            "weight_streaming_active": True,
+            "weight_streaming_storage": storage,
+            "weight_streaming_resident_prefix_layers": 1,
+        }
+    )
+    with pytest.raises(ValueError, match="Ascend W8A8"):
+        lm.load_weights([_FakeStateDict(_v41_streaming_ascend_checkpoint(lm.cfg, w4a8_layers={1}))])
+    assert appended == [0]
+
+
+def test_v41_ascend_rolling_weight_lifecycle_excludes_engram(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    format_calls: list[tuple[int, ...]] = []
+    monkeypatch.setattr(
+        kernels, "prepare_quant_weight", lambda w: (format_calls.append(tuple(w.shape)), w)[1], raising=False
+    )
+    (tmp_path / "quant_model_description.json").write_text(json.dumps({"layers.2.attn.wq_a.weight": "FLOAT"}))
+    gate_unrotate = torch.eye(32)
+    monkeypatch.setattr(dq, "load_quarot_gate_unrotate", lambda _path, _dev: gate_unrotate.clone())
+    base_cfg = {
+        **_DEEPSEEK_V41_ASCEND_CONFIG,
+        "num_hidden_layers": 3,
+        "first_k_dense_replace": 1,
+        "n_routed_experts": 2,
+        "n_activated_experts": 1,
+        "n_shared_experts": 1,
+        "compress_ratios": [0, 2, 0],
+        "kv_source_layer_ids": [1],
+        "index_source_layer_ids": [1],
+        "index_n_heads": 2,
+        "index_head_dim": 8,
+        "engram_layer_ids": [1],
+        "engram_num_embeddings": [192],
+        "engram_max_ngram_size": 3,
+        "engram_n_heads": 2,
+        "engram_head_dim": 32,
+        "engram_vocab_size": 32,
+        "engram_compressed_vocab_size": 16,
+        "engram_pad_token_id": 0,
+        "engram_token_map": [i % 16 for i in range(32)],
+        "device": "cpu",
+        "dtype": "float32",
+        "model_path": str(tmp_path),
+    }
+    resident = DeepseekV41ForCausalLM(base_cfg)
+    tensors = _v41_streaming_ascend_checkpoint(resident.cfg, float_wq_a_layers={2})
+    resident.load_weights([_FakeStateDict(tensors)])
+    resident_format_count = len(format_calls)
+
+    staged: dict[int, list[torch.Tensor]] = {}
+    order: list[int] = []
+
+    def append_layer(layer_id: int, weights: list[torch.Tensor]) -> None:
+        assert all(w.numel() > 0 and w.device.type == "cpu" for w in weights)
+        order.append(layer_id)
+        staged[layer_id] = [w.clone() for w in weights]
+
+    streamed = DeepseekV41ForCausalLM(
+        {
+            **base_cfg,
+            "weight_streaming_active": True,
+            "weight_streaming_storage": SimpleNamespace(append_layer=append_layer),
+            "weight_streaming_resident_prefix_layers": 1,
+        }
+    )
+    assert [layer.weight_streaming_active for layer in streamed.model.layers] == [False, True, True]
+    comm_ctx = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+    streamed.model.layers[1].mlp.register_buffer("mega_moe_context", comm_ctx, persistent=False)
+    streamed.load_weights([_FakeStateDict(tensors)])
+
+    assert order == [0, 1, 2] and len(format_calls) == 2 * resident_format_count
+    assert streamed.model.layers[0].input_layernorm.weight.device.type == "cpu"
+    for layer_id in (1, 2):
+        assert streamed.model.layers[layer_id].input_layernorm.weight.device.type == "meta"
+        assert streamed.model.layers[layer_id].mlp.experts_w13.device.type == "meta"
+        assert streamed.model.layers[layer_id].mlp.experts_w13_scale.device.type == "meta"
+    eng, ref_eng = streamed.model.layers[1].engram, resident.model.layers[1].engram
+    assert eng is not None and ref_eng is not None and eng.embed_tokens.weight.device.type == "cpu"
+    assert torch.equal(eng.embed_tokens.weight, ref_eng.embed_tokens.weight)
+    assert torch.equal(eng.wkv.weight, ref_eng.wkv.weight)
+    assert eng.gate_unrotate is not None and torch.equal(eng.gate_unrotate, gate_unrotate)
+    assert streamed.model.layers[1].mlp.mega_moe_context is comm_ctx
+
+    next_views = {i: [t.clone() for t in staged[i]] for i in (1, 2)}
+    binder = streamed.prepare_streamed_weight_bindings({i: [staged[i], next_views[i]] for i in (1, 2)})
+    assert streamed.model._weight_storage is None and not streamed.model._weight_bindings
+
+    binder([0, 0])
+    assert len(format_calls) == 2 * resident_format_count
+    for i, (actual, expected) in enumerate(zip(streamed.model.layers, resident.model.layers, strict=True)):
+        for got, ref in zip(actual.weight_binding().tensors(), expected.weight_binding().tensors(), strict=True):
+            torch.testing.assert_close(got, ref)
+        if i >= 1:
+            assert [t.data_ptr() for t in actual.weight_binding().tensors()] == [t.data_ptr() for t in staged[i]]
+
+    resident_ln, eng_wkv, slot0_w13 = (
+        streamed.model.layers[0].input_layernorm.weight,
+        eng.wkv.weight,
+        streamed.model.layers[1].mlp.experts_w13,
+    )
+    binder([1, 1])
+    assert streamed.model.layers[0].input_layernorm.weight is resident_ln and eng.wkv.weight is eng_wkv
+    assert streamed.model.layers[1].mlp.mega_moe_context is comm_ctx
+    for i in (1, 2):
+        assert [t.data_ptr() for t in streamed.model.layers[i].weight_binding().tensors()] == [
+            t.data_ptr() for t in next_views[i]
+        ]
+    binder([0, 0])
+    assert streamed.model.layers[1].mlp.experts_w13 is slot0_w13
+
+
+def test_v41_rolling_weight_sync_order_with_engram() -> None:
+    cfg = DeepseekV41Config.from_dict(
+        {**_DEEPSEEK_V41_ASCEND_CONFIG, "num_hidden_layers": 2, "first_k_dense_replace": 2, "compress_ratios": [0, 0]}
+    )
+    model = DeepseekV41Model(cfg, torch.float32, torch.device("cpu"), V41_QUANT_NONE)
+    model.layers[0].weight_streaming_active, model.layers[1].weight_streaming_active = False, True
+    calls: list[str] = []
+    recorded: list[int] = []
+
+    class _StubEngram(nn.Module):
+        layer_hash_index = 0
+        embed_tokens = SimpleNamespace(tp_size=1)
+
+        def forward(self, hidden: torch.Tensor, hashes: object, mask: object, **kwargs: object) -> torch.Tensor:
+            calls.append("engram:1")
+            return hidden
+
+    model.layers[1].engram = _StubEngram()
+    for i, layer in enumerate(model.layers):
+        layer.input_layernorm.forward = lambda x, i=i: (calls.append(f"norm:{i}"), x)[1]
+        layer.self_attn.forward = lambda x, *a, i=i, **kw: (calls.append(f"attn:{i}"), x)[1]
+        layer.post_attention_layernorm.forward = lambda x: x
+        layer.mlp.forward = lambda x, *a, **kw: x
+    context = ForwardContext(
+        attention_backend=None,
+        device=torch.device("cpu"),
+        metadata=SimpleNamespace(),
+        layer_caches=[],
+        weight_stream_synchronizer=SimpleNamespace(
+            wait_layer=lambda i: calls.append(f"weights:{i}"), record_layer=lambda i: calls.append(f"consumed:{i}")
+        ),
+        layer_load_context=SimpleNamespace(synchronize_layer=lambda i: calls.append(f"cache:{i}")),
+        layer_synchronizer=SimpleNamespace(record_event=lambda i: (recorded.append(i), True)[1]),
+    )
+    hidden = torch.ones(2, cfg.hc_mult, cfg.hidden_size)
+    pos, rope = torch.zeros(2, dtype=torch.int64), torch.zeros(2, cfg.qk_rope_head_dim)
+    with forward_context(context):
+        pre_mix = None
+        for i, layer in enumerate(model.layers):
+            hashes = torch.zeros(2, 1, dtype=torch.int64) if i == 1 else None
+            hidden, pre_mix = layer(hidden, pos, rope, pre_mix=pre_mix, engram_hashes=hashes)
+            dq.record_layer_event(i)
+    assert calls == [
+        "cache:0",
+        "norm:0",
+        "attn:0",
+        "consumed:0",
+        "engram:1",
+        "weights:1",
+        "cache:1",
+        "norm:1",
+        "attn:1",
+        "consumed:1",
+    ]
+    assert recorded == [0, 1]

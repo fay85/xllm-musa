@@ -3179,9 +3179,7 @@ bool WorkerImpl::init_model_from_path(
           LoadConfig::get_instance(),
           device_.unwrap().type(),
           ModelConfig::get_instance().model_impl(),
-          args.n_layers(),
-          parallel_args_.cp_size(),
-          parallel_args_.kv_split_size_effective());
+          args.n_layers());
   if (!weight_streaming_eligibility.supported()) {
     LOG(ERROR) << weight_streaming_eligibility.error().value();
     return false;

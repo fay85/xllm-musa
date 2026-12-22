@@ -16,8 +16,8 @@ def supports_rolling_weight(cls, config: dict) -> bool:
 ```
 
 A positive declaration is necessary but not sufficient. The framework combines
-it with the disaggregated-PD, eager execution, CP/KV topology, and runtime
-budget checks into one final `weight_streaming_active` decision. The Python
+it with the disaggregated-PD, eager execution, and runtime budget checks into
+one final `weight_streaming_active` decision. The Python
 model consumes that decision. The PD role is not part of this check; it does
 not change which batches an instance can serve.
 
@@ -38,8 +38,8 @@ draft streaming flag in this version.
 ACL Graph/static-kernel execution and the legacy ATB `enable_rolling_load`
 path are not admitted for streaming models. An algorithm/model combination
 that requires graph execution cannot use target weight streaming.
-CP/KV split is allowed when the effective KV split divides CP and KV-split
-execution uses replicated Index writes. VLM and dtype support are model-adapter
+Weight streaming operates only on each rank's local weights and imposes no
+additional CP or DCP KV-split restrictions beyond the KV/CP checks themselves. VLM and dtype support are model-adapter
 decisions rather than framework-wide type switches. An unsupported target
 streaming configuration fails initialization rather than silently disabling it.
 
