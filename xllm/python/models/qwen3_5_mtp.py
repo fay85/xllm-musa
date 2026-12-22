@@ -97,7 +97,12 @@ class Qwen3_5MtpModel(Qwen3_5Model):
             sp_layout = get_execution_context(SpMetadata)
             if sp_layout is None:
                 raise RuntimeError("Qwen3.5 MTP SP layout metadata is unavailable")
-            self.layers[0].validate_sp(sp_layout, device=self.embed_tokens.weight.device)
+            first_moe_layer = next(
+                (layer for layer in self.layers if layer.cfg.is_moe_layer(layer.layer_id)),
+                None,
+            )
+            if first_moe_layer is not None:
+                first_moe_layer.validate_sp(sp_layout, device=self.embed_tokens.weight.device)
 
         embedding = self.embed_tokens(input_ids)
         hidden = embedding if input_embedding is None else input_embedding

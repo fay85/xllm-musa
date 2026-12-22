@@ -131,7 +131,8 @@ class NpuQwen3_5DecoderLayer(nn.Module):
         device: torch.device,
     ) -> None:
         """Validate the stateless SP contract before layer collectives."""
-        self.mlp.validate_sp(sp_metadata, device=device)
+        if self.cfg.is_moe_layer(self.layer_id):
+            self.mlp.validate_sp(sp_metadata, device=device)
 
     def load_weights(
         self,

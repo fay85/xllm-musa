@@ -20,8 +20,13 @@ import pytest
 import torch
 import torch.nn as nn
 
+from xllm.python import distributed, kernels
+from xllm.python.layers.npu.gated_mlp import NpuGatedMLP
+from xllm.python.layers.npu.qwen3_5.decoder_layer import NpuQwen3_5DecoderLayer
 from xllm.python.layers.npu.qwen3_5.moe_metadata import Qwen3_5MoeMetadata
+from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata
+from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
 from xllm.python.models.qwen3_5_mtp import Qwen3_5MtpForCausalLM, Qwen3_5MtpModel, _MtpStateDict
@@ -308,3 +313,85 @@ def test_mtp_draft_opt_in_preserves_other_host_restriction() -> None:
 def test_mtp_rejects_unsupported_mega_moe() -> None:
     with pytest.raises(NotImplementedError, match="does not support MegaMoe"):
         Qwen3_5MtpForCausalLM({"enable_mega_moe": True})
+
+
+def test_mtp_dense_sp_forward_runs_without_moe_metadata() -> None:
+    torch.manual_seed(103)
+    cfg = make_config(
+        hidden_size=8,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=32,
+        num_experts=0,
+        num_experts_per_tok=0,
+        moe_intermediate_size=0,
+        shared_expert_intermediate_size=0,
+        tp_size=2,
+        tp_rank=0,
+        world_size=2,
+        moe_tp_size=2,
+        sequence_parallel_enabled=True,
+    )
+    rotary = PartialRotaryEmbedding(
+        cfg.head_dim,
+        int(cfg.head_dim * cfg.partial_rotary_factor),
+        cfg.max_position_embeddings,
+        cfg.rope_theta,
+        torch.float32,
+        torch.device("cpu"),
+    )
+    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.float32, torch.device("cpu"), rotary)
+    assert isinstance(layer.mlp, NpuGatedMLP)
+    layout = SpMetadata.from_execution_rows(3, 2, 0)
+    layer.validate_sp(layout, device=torch.device("cpu"))
+
+    model = SimpleNamespace(
+        cfg=cfg,
+        _comm_policy=None,
+        embed_tokens=nn.Embedding(16, cfg.hidden_size),
+        pre_fc_norm_embedding=_Norm(cfg.hidden_size),
+        pre_fc_norm_hidden=_Norm(cfg.hidden_size),
+        fc=nn.Linear(cfg.hidden_size * 2, cfg.hidden_size, bias=False),
+        layers=[layer],
+        norm=_Norm(cfg.hidden_size),
+    )
+    ids = torch.tensor([1, 2, 3])
+    positions = torch.tensor([0, 1, 2])
+    carried = torch.randn(3, cfg.hidden_size)
+    ctx = ForwardContext(
+        attention_backend=None,
+        device=torch.device("cpu"),
+        metadata=None,
+        layer_caches=[],
+        execution_contexts={SpMetadata: layout},
+    )
+    with (
+        patch.object(layer.self_attn, "forward", side_effect=lambda _positions, hidden: hidden[: layout.local_rows]),
+        patch.object(kernels, "gemma_rms_norm", gemma_rms_norm, create=True),
+        patch.object(
+            kernels,
+            "fused_add_gemma_rms_norm",
+            lambda x, residual, weight, eps: (gemma_rms_norm(x + residual, weight, eps), x + residual),
+            create=True,
+        ),
+        patch.object(
+            kernels,
+            "silu_and_mul",
+            lambda x: torch.nn.functional.silu(x[..., : x.shape[-1] // 2]) * x[..., x.shape[-1] // 2 :],
+            create=True,
+        ),
+        patch.object(
+            distributed, "tp_all_gather", side_effect=lambda x, dim, n: torch.cat([x] * n, dim=dim), create=True
+        ),
+        patch.object(
+            distributed,
+            "reduce_scatter",
+            side_effect=lambda x, n, _g: x.chunk(n, dim=0)[0].contiguous(),
+            create=True,
+        ),
+        forward_context(ctx),
+    ):
+        output = Qwen3_5MtpModel.forward(model, ids, positions, carried)
+    assert output.shape == carried.shape
