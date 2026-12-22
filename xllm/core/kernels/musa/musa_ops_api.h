@@ -38,11 +38,15 @@ void replace_token(torch::Tensor& dst,
                    torch::Tensor& src,
                    bool synchronize_stream = true);
 
-torch::Tensor moe_combine_result_indexed(const torch::Tensor& gemm2_sorted,
-                                         const torch::Tensor& sorted_positions,
-                                         const torch::Tensor& reduce_weight,
-                                         int64_t num_tokens,
-                                         int32_t top_k);
+torch::Tensor moe_combine_result_indexed(
+    const torch::Tensor& gemm2_sorted,
+    const torch::Tensor& sorted_positions,
+    const torch::Tensor& reduce_weight,
+    int64_t num_tokens,
+    int32_t top_k,
+    const std::optional<torch::Tensor>& shared_out = std::nullopt,
+    const std::optional<torch::Tensor>& shared_gate_logits = std::nullopt,
+    const std::optional<torch::Tensor>& out = std::nullopt);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_align_block_size(
     const torch::Tensor& topk_ids,
@@ -51,13 +55,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_align_block_size(
 
 torch::Tensor moe_sum_reduce(const torch::Tensor& assignments);
 
-torch::Tensor qwen4_moe_gemv(const torch::Tensor& input,
-                             const torch::Tensor& ids,
-                             const torch::Tensor& weights,
-                             const torch::Tensor& gate_up,
-                             const std::optional<torch::Tensor>& gate_up_scale,
-                             const torch::Tensor& down,
-                             const std::optional<torch::Tensor>& down_scale);
+torch::Tensor qwen4_moe_gemv(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const std::optional<torch::Tensor>& gate_up_scale,
+    const torch::Tensor& down,
+    const std::optional<torch::Tensor>& down_scale,
+    const std::optional<torch::Tensor>& shared_out = std::nullopt,
+    const std::optional<torch::Tensor>& shared_gate_logits = std::nullopt,
+    const std::optional<torch::Tensor>& out = std::nullopt);
 
 torch::Tensor qwen4_moe_decode_fused(
     const torch::Tensor& input,
@@ -85,6 +93,16 @@ std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_candidates(
     const torch::Tensor& cache,
     const torch::Tensor& block_table,
     const torch::Tensor& complete);
+
+torch::Tensor qwen4_qsa_index_q_norm_rope(const torch::Tensor& projected,
+                                          const torch::Tensor& weight,
+                                          const torch::Tensor& cos_sin_cache,
+                                          const torch::Tensor& positions,
+                                          double eps,
+                                          int64_t mrope_sec0 = 0,
+                                          int64_t mrope_sec1 = 0,
+                                          int64_t mrope_sec2 = 0,
+                                          bool mrope_interleaved = false);
 
 torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
                                      const torch::Tensor& cache,
@@ -192,6 +210,152 @@ torch::Tensor qwen4_sigmoid_gated_rms_norm(const torch::Tensor& values,
                                            const torch::Tensor& gate,
                                            const torch::Tensor& weight,
                                            double eps);
+
+torch::Tensor qwen4_gdn_publish_verify_and_sigmoid_norm(
+    const torch::Tensor& intermediate,
+    torch::Tensor& state,
+    const torch::Tensor& write_indices,
+    torch::Tensor& output,
+    const torch::Tensor& z,
+    const torch::Tensor& weight,
+    double eps);
+
+torch::Tensor gdn_prepare_prefill_state(const torch::Tensor& state,
+                                        const torch::Tensor& indices,
+                                        const torch::Tensor& has_initial);
+
+torch::Tensor gdn_finalize_prefill_state(torch::Tensor& output,
+                                         const torch::Tensor& final_state,
+                                         torch::Tensor& state,
+                                         const torch::Tensor& indices,
+                                         const torch::Tensor& cu_seqlens);
+
+std::tuple<torch::Tensor, torch::Tensor> gdn_prepare_prefill_gates(
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& dt_bias,
+    const torch::Tensor& a_log);
+
+void qwen4_qsa_prepare_graph_rows(const torch::Tensor& kv_seq_lens,
+                                  const torch::Tensor& block_table,
+                                  torch::Tensor& out_lengths,
+                                  torch::Tensor& out_block_table,
+                                  torch::Tensor& out_complete,
+                                  int64_t width,
+                                  int64_t ratio,
+                                  int64_t page_size);
+
+void qwen4_ple_update_verify_checkpoints(
+    torch::Tensor& checkpoint_tokens,
+    torch::Tensor& checkpoint_conv,
+    const torch::Tensor& ckpt_read_indices,
+    const torch::Tensor& write_state_indices,
+    const torch::Tensor& tokens,
+    const torch::Tensor& joined);
+
+void qwen4_ple_gather_cpu_embedding(const torch::Tensor& sequences,
+                                    const torch::Tensor& multipliers,
+                                    const torch::Tensor& sizes,
+                                    const torch::Tensor& offsets,
+                                    const torch::Tensor& table,
+                                    const std::optional<torch::Tensor>& fp8_lut,
+                                    torch::Tensor& out,
+                                    int64_t eos_token_id,
+                                    int64_t ngram_size,
+                                    int64_t heads_per_ngram);
+
+torch::Tensor qwen4_ple_gather_verify_gpu_embedding(
+    const torch::Tensor& checkpoint_tokens,
+    const torch::Tensor& ckpt_read_indices,
+    const torch::Tensor& tokens,
+    const torch::Tensor& multipliers,
+    const torch::Tensor& local_sizes,
+    const torch::Tensor& local_offsets,
+    const torch::Tensor& local_table,
+    const std::optional<torch::Tensor>& fp8_lut,
+    int64_t eos_token_id,
+    int64_t ngram_size,
+    int64_t heads_per_ngram,
+    int64_t head_begin);
+
+torch::Tensor qwen4_ple_gather_windows_gpu_embedding(
+    const torch::Tensor& windows,
+    const torch::Tensor& multipliers,
+    const torch::Tensor& local_sizes,
+    const torch::Tensor& local_offsets,
+    const torch::Tensor& local_table,
+    const std::optional<torch::Tensor>& fp8_lut,
+    int64_t eos_token_id,
+    int64_t ngram_size,
+    int64_t heads_per_ngram,
+    int64_t head_begin);
+
+void qwen4_ple_gather_verify_sequences(const torch::Tensor& checkpoint_tokens,
+                                       const torch::Tensor& ckpt_read_indices,
+                                       const torch::Tensor& tokens,
+                                       torch::Tensor& out_sequences);
+
+void qwen4_update_paged_decode_metadata(const torch::Tensor& src_block_table,
+                                        const torch::Tensor& src_slot_mapping,
+                                        const torch::Tensor& src_kv_seq_lens,
+                                        torch::Tensor& dst_block_table,
+                                        torch::Tensor& dst_slot_mapping,
+                                        torch::Tensor& dst_kv_seq_lens,
+                                        int64_t query_width);
+void qwen4_update_mtp_draft_step_lengths(const torch::Tensor& kv_seq_lens,
+                                         const torch::Tensor& selected_rows,
+                                         torch::Tensor& dst_step_lengths);
+torch::Tensor qwen4_qsa_map_slots(
+    const torch::Tensor& chosen,
+    const torch::Tensor& block_table,
+    const torch::Tensor& lengths,
+    const torch::Tensor& complete,
+    const std::optional<torch::Tensor>& request_ids,
+    int64_t page_size,
+    int64_t ratio);
+
+torch::Tensor qwen4_qsa_topk_map_slots(
+    const torch::Tensor& scores,
+    const torch::Tensor& starts,
+    const torch::Tensor& block_table,
+    const torch::Tensor& lengths,
+    const torch::Tensor& complete,
+    const std::optional<torch::Tensor>& request_ids,
+    int64_t page_size,
+    int64_t ratio);
+
+void qwen4_qsa_mqa_topk_map_slots(
+    const torch::Tensor& raw_dots,
+    torch::Tensor& scratch,
+    const torch::Tensor& starts,
+    const torch::Tensor& block_table,
+    const torch::Tensor& lengths,
+    const torch::Tensor& complete,
+    const std::optional<torch::Tensor>& request_ids,
+    torch::Tensor& out_slots,
+    int64_t page_size,
+    int64_t ratio);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+qwen4_qsa_build_group_union(const torch::Tensor& selected_slots,
+                            int64_t group_size);
+
+torch::Tensor qwen4_gdn_spec_verify(
+    const torch::Tensor& mixed_qkv,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& a_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& state,
+    const torch::Tensor& ckpt_read_indices,
+    const std::optional<torch::Tensor>& write_indices,
+    const std::optional<torch::Tensor>& intermediate,
+    int64_t num_k_heads,
+    double scale);
+
+void gdn_publish_verify_checkpoints(const torch::Tensor& intermediate,
+                                    torch::Tensor& state,
+                                    const torch::Tensor& write_indices);
 
 void gdn_update_verify_metadata(
     const torch::Tensor& read,

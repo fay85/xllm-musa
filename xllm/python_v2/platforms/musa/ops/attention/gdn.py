@@ -322,6 +322,31 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             publish_gdn_verify_checkpoints(intermediate, cache.ssm_state, write)
             return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
+        if (
+            self._uses_sigmoid_gate()
+            and mixed_qkv.device.type == "musa"
+            and mixed_qkv.dtype == torch.bfloat16
+            and cache.ssm_state.dtype == torch.float32
+            and self.key_head_dim == self.value_head_dim == 128
+            and requests == 1
+            and 1 <= width <= 4
+            and not isinstance(self.out_proj, MusaFP8RowParallelLinear)
+        ):
+            output = torch.ops.xllm_ops.qwen4_gdn_spec_verify(
+                mixed_qkv,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                cache.ssm_state,
+                metadata.checkpoint_read_indices.to(torch.int32),
+                write.to(torch.int32),
+                None,
+                self.num_k_heads,
+                self.key_head_dim**-0.5,
+            )
+            output = self._output_norm(output, z)
+            return self._project_output(output.reshape(-1, self.value_dim), projection_output)
         output, intermediate = gated_delta_rule_spec_verify(
             mixed_qkv,
             a.reshape(requests, width, self.num_v_heads),

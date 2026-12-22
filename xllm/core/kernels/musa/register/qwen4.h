@@ -23,5 +23,6 @@ namespace xllm::kernel::musa {
 
 void register_qwen4_def(torch::Library& registry);
 void register_qwen4_impl(torch::Library& registry);
+void register_qwen4_cpu_impl(torch::Library& registry);
 
 }  // namespace xllm::kernel::musa

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import cache, lru_cache
+
 import tilelang
 import tilelang.language as T
 import torch
@@ -919,4 +921,351 @@ def _sigmoid_gated_norm(heads: int) -> object:
 def sigmoid_gated_norm(values: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     output = torch.empty_like(values, memory_format=torch.contiguous_format)
     _sigmoid_gated_norm(values.size(1))(values, gate, weight, output, eps)
+    return output
+
+
+@cache
+def _qsa_multi_query_prefill_kernel(kv_heads: int, gqa_group_size: int = 8) -> object:
+    """Multi-query block-union QSA prefill kernel (G=6 adjacent queries per CTA).
+
+    Groups 6 consecutive queries (48 Q heads = 3 M16 SQMMA warpgroups, 384 consumer +
+    128 producer = 512 threads, 94 KB SMEM -> 2 CTAs/MP on MTT S5000) to share K/V
+    loads across overlapping selected 4-token blocks while preserving bit-exact
+    per-query top-K attention via per-block 6-bit masks.
+    """
+    group_q = 6
+    block_h = group_q * gqa_group_size  # 48
+    block_n = 64
+    q_dim = 256
+    consumer_threads = 384
+    producer_threads = 128
+    total_threads = consumer_threads + producer_threads
+    io_heads = kv_heads * gqa_group_size
+    scale = (q_dim**-0.5) * 1.4426950408889634
+    dtype = "bfloat16"
+    accum_dtype = T.float32
+    blocks_per_tile = block_n // 4
+
+    pass_configs = {
+        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+        tilelang.PassConfigKey.TL_ENABLE_REDUCE_BURST: True,
+        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
+    }
+
+    @tilelang.jit(pass_configs=pass_configs)
+    def _factory():
+        rows = T.dynamic("rows")
+        num_groups = T.dynamic("num_groups")
+        physical_tokens = T.dynamic("physical_tokens")
+        max_blocks = T.dynamic("max_blocks")
+
+        @T.prim_func
+        def _kernel(
+            q: T.Tensor((rows, io_heads, q_dim), dtype),
+            k: T.Tensor((physical_tokens, kv_heads, q_dim), dtype),
+            v: T.Tensor((physical_tokens, kv_heads, q_dim), dtype),
+            union_blocks: T.Tensor((num_groups, max_blocks), T.int32),
+            union_masks: T.Tensor((num_groups, max_blocks), T.int32),
+            group_active_tiles: T.Tensor((num_groups,), T.int32),
+            output: T.Tensor((rows, io_heads, q_dim), dtype),
+        ) -> None:
+            with T.Kernel(num_groups, kv_heads, threads=total_threads) as (group_id, kv_head):
+                q_shared = T.alloc_shared((block_h, q_dim), dtype)
+                k_shared = T.alloc_shared((block_n, q_dim), dtype)
+                v_shared = T.alloc_shared((block_n, q_dim), dtype)
+                scores_shared = T.alloc_shared((block_h, block_n), dtype)
+                mask_shared = T.alloc_shared((block_n,), T.int32)
+                scores_scale_shared = T.alloc_shared((block_h,), accum_dtype)
+                logsum_shared = T.alloc_shared((block_h,), accum_dtype)
+                scores = T.alloc_fragment((block_h, block_n), accum_dtype)
+                acc_o = T.alloc_fragment((block_h, q_dim), accum_dtype)
+                scores_max = T.alloc_fragment((block_h,), accum_dtype)
+                scores_max_prev = T.alloc_fragment((block_h,), accum_dtype)
+                scores_sum = T.alloc_fragment((block_h,), accum_dtype)
+                logsum = T.alloc_fragment((block_h,), accum_dtype)
+
+                barriers = T.alloc_barrier(
+                    [
+                        producer_threads,
+                        producer_threads,
+                        producer_threads,
+                        consumer_threads,
+                        consumer_threads,
+                        producer_threads,
+                        producer_threads,
+                        consumer_threads,
+                        consumer_threads,
+                        consumer_threads,
+                        consumer_threads,
+                        consumer_threads,
+                        consumer_threads,
+                    ]
+                )
+                T.annotate_layout(
+                    {
+                        q_shared: tilelang.layout.make_sqmma_swizzled_layout(q_shared, k_major=True),
+                        k_shared: tilelang.layout.make_sqmma_swizzled_layout(k_shared, k_major=True),
+                    },
+                    allow_reannotation=True,
+                    allow_buffer_region=True,
+                )
+
+                q_head_start = kv_head * gqa_group_size
+                q_row_base = group_id * group_q
+                active_tiles = group_active_tiles[group_id]
+                tid = T.get_thread_binding()
+
+                if tid >= consumer_threads:
+                    producer_tid = tid - consumer_threads
+                    producer_tx = producer_tid % 8
+                    producer_ty = producer_tid // 8
+                    physical_local = T.alloc_local((4,), T.int32)
+                    block_base_local = T.alloc_local((1,), T.int32)
+
+                    for gq in T.serial(group_q):
+                        r_idx = q_row_base + gq
+                        for h_off in T.serial(gqa_group_size):
+                            dst_row = gq * gqa_group_size + h_off
+                            d0 = producer_tid * 2
+                            if r_idx < rows:
+                                q_shared[dst_row, d0] = q[r_idx, q_head_start + h_off, d0]
+                                q_shared[dst_row, d0 + 1] = q[r_idx, q_head_start + h_off, d0 + 1]
+                            else:
+                                q_shared[dst_row, d0] = 0
+                                q_shared[dst_row, d0 + 1] = 0
+                    T.sync_threads(15, producer_threads)
+                    T.mbarrier_arrive(barriers[0])
+
+                    for tile_id in T.serial(active_tiles):
+                        barrier_slot = tile_id % 2
+                        if tile_id > 0:
+                            T.mbarrier_wait_parity(barriers[3 + (tile_id - 1) % 2], ((tile_id - 1) // 2) % 2)
+
+                        slot = tile_id * blocks_per_tile + producer_ty
+                        descriptor = T.if_then_else(
+                            slot < max_blocks, union_blocks[group_id, T.min(slot, max_blocks - 1)], -1
+                        )
+                        bmask = T.if_then_else(slot < max_blocks, union_masks[group_id, T.min(slot, max_blocks - 1)], 0)
+                        low = T.if_then_else(descriptor >= 0, descriptor & 3, 0)
+                        block_valid = descriptor >= 0
+                        block_base_local[0] = descriptor - low
+
+                        for r in T.unroll(4, explicit=True):
+                            token_offset = producer_ty * 4 + r
+                            valid = block_valid & (r <= low)
+                            token = block_base_local[0] + r
+                            physical_local[r] = T.if_then_else(valid, token, 0)
+                            mask_shared[token_offset] = T.if_then_else(valid, bmask, 0)
+                            safe = physical_local[r]
+                            T.assume((safe >= 0) & (safe < physical_tokens))
+                            for u in T.unroll(4):
+                                T.call_extern(
+                                    "void",
+                                    "tl::cp_async_gs<16>",
+                                    T.address_of(k_shared[token_offset, u * 64 + producer_tx * 8]),
+                                    T.address_of(k[safe, kv_head, u * 64 + producer_tx * 8]),
+                                )
+                        T.async_copy_commit_group(0)
+                        T.async_copy_wait_group(0)
+                        T.lma_wait()
+                        T.mbarrier_arrive(barriers[1 + barrier_slot])
+
+                        if tile_id > 0:
+                            T.mbarrier_wait_parity(barriers[7 + (tile_id - 1) % 2], ((tile_id - 1) // 2) % 2)
+                        for r in T.unroll(4, explicit=True):
+                            token_offset = producer_ty * 4 + r
+                            safe = physical_local[r]
+                            T.assume((safe >= 0) & (safe < physical_tokens))
+                            for u in T.unroll(4):
+                                T.call_extern(
+                                    "void",
+                                    "tl::cp_async_gs<16>",
+                                    T.address_of(v_shared[token_offset, u * 64 + producer_tx * 8]),
+                                    T.address_of(v[safe, kv_head, u * 64 + producer_tx * 8]),
+                                )
+                        T.async_copy_commit_group(1)
+                        T.async_copy_wait_group(1)
+                        T.lma_wait()
+                        for r in T.unroll(4, explicit=True):
+                            offset = producer_ty * 4 + r
+                            if mask_shared[offset] == 0:
+                                for u in T.unroll(4):
+                                    for vec in T.vectorized(8):
+                                        v_shared[offset, u * 64 + producer_tx * 8 + vec] = 0
+                        T.mbarrier_arrive(barriers[5 + barrier_slot])
+                else:
+                    T.clear(acc_o)
+                    T.clear(logsum)
+                    T.fill(scores_max, -1.0e20)
+                    T.mbarrier_wait_parity(barriers[0], 0)
+
+                    for tile_id in T.serial(active_tiles):
+                        barrier_slot = tile_id % 2
+                        phase = (tile_id // 2) % 2
+                        T.mbarrier_wait_parity(barriers[1 + barrier_slot], phase)
+
+                        T.gemm(
+                            q_shared,
+                            k_shared,
+                            scores,
+                            transpose_B=True,
+                            clear_accum=True,
+                            policy=T.GemmWarpPolicy.FullRow,
+                        )
+                        for i, n in T.Parallel(block_h, block_n):
+                            q_local = i // gqa_group_size
+                            valid = ((mask_shared[n] >> q_local) & 1) != 0
+                            scores[i, n] = T.if_then_else(valid, scores[i, n], -1.0e30)
+                        T.warpgroup_wait(0)
+                        T.mbarrier_arrive(barriers[3 + barrier_slot])
+
+                        T.copy(scores_max, scores_max_prev)
+                        T.fill(scores_max, -1.0e20)
+                        T.reduce_max(scores, scores_max, dim=1, clear=False)
+                        for i in T.Parallel(block_h):
+                            scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                            scores_scale_shared[i] = T.exp2((scores_max_prev[i] - scores_max[i]) * scale)
+                        T.mbarrier_arrive(barriers[9 + barrier_slot])
+                        T.mbarrier_wait_parity(barriers[9 + barrier_slot], phase)
+
+                        for i, n in T.Parallel(block_h, block_n):
+                            scores[i, n] = T.exp2((scores[i, n] - scores_max[i]) * scale)
+                        T.clear(scores_sum)
+                        T.reduce_sum(scores, scores_sum, dim=1, clear=True)
+                        for i in T.Parallel(block_h):
+                            logsum[i] = logsum[i] * scores_scale_shared[i] + scores_sum[i]
+                        for i, d in T.Parallel(block_h, q_dim):
+                            acc_o[i, d] = acc_o[i, d] * scores_scale_shared[i]
+                        T.copy(scores, scores_shared)
+                        T.mbarrier_arrive(barriers[11 + barrier_slot])
+                        T.mbarrier_wait_parity(barriers[11 + barrier_slot], phase)
+                        T.mbarrier_wait_parity(barriers[5 + barrier_slot], phase)
+
+                        T.gemm(
+                            scores_shared,
+                            v_shared,
+                            acc_o,
+                            policy=T.GemmWarpPolicy.FullRow,
+                        )
+                        T.warpgroup_wait(0)
+                        T.mbarrier_arrive(barriers[7 + barrier_slot])
+
+                    for i in T.Parallel(block_h):
+                        logsum_shared[i] = logsum[i]
+                    T.sync_threads(14, consumer_threads)
+                    for i, d in T.Parallel(block_h, q_dim):
+                        acc_o[i, d] = acc_o[i, d] / T.max(logsum_shared[i], 1e-20)
+                    T.copy(acc_o, q_shared)
+                    T.sync_threads(14, consumer_threads)
+                    total_out = block_h * q_dim
+                    for idx in T.serial((total_out + consumer_threads - 1) // consumer_threads):
+                        flat = idx * consumer_threads + tid
+                        if flat < total_out:
+                            row_h = flat // q_dim
+                            d_idx = flat % q_dim
+                            gq = row_h // gqa_group_size
+                            h_off = row_h % gqa_group_size
+                            r_idx = q_row_base + gq
+                            if r_idx < rows:
+                                output[r_idx, q_head_start + h_off, d_idx] = q_shared[row_h, d_idx]
+                    T.sync_threads(14, consumer_threads)
+
+        return _kernel
+
+    return _factory()
+
+
+def qsa_multi_query_prefill(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    selected_slots: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    q = query if query.is_contiguous() else query.contiguous()
+    k = keys if keys.is_contiguous() else keys.contiguous()
+    v = values if values.is_contiguous() else values.contiguous()
+    output = torch.empty_like(q) if out is None else (out if out.is_contiguous() else torch.empty_like(q))
+    union_blocks, union_masks, active_tiles = torch.ops.xllm_ops.qwen4_qsa_build_group_union(selected_slots, 6)
+    kv_heads = k.size(1)
+    gqa_group_size = q.size(1) // kv_heads
+    _qsa_multi_query_prefill_kernel(kv_heads, gqa_group_size)(q, k, v, union_blocks, union_masks, active_tiles, output)
+    if out is not None and output is not out:
+        out.copy_(output)
+        return out
+    return output
+
+
+@lru_cache(maxsize=4)
+def _qsa_mqa_relu_sum_kernel():
+    import tilelang
+    import tilelang.language as T
+
+    block_q = 128
+    block_n = 128
+
+    @tilelang.jit(
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
+            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+            tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
+        },
+    )
+    def _kernel(
+        iq: T.Tensor[(T.dynamic("q"), 4, 128), "bfloat16"],
+        ck: T.Tensor[(T.dynamic("g"), 128), "bfloat16"],
+        out: T.Tensor[(T.dynamic("q"), T.dynamic("g")), "bfloat16"],
+    ):
+        num_q = iq.shape[0]
+        num_g = ck.shape[0]
+        with T.Kernel(T.ceildiv(num_g, block_n), T.ceildiv(num_q, block_q), threads=512) as (bx, by):
+            T.use_swizzle(10)
+            q0 = by * block_q
+            n0 = bx * block_n
+
+            k_s = T.alloc_shared([block_n, 128], "bfloat16")
+            q_s = T.alloc_shared([block_q, 128], "bfloat16")
+            dots_f = T.alloc_fragment([block_q, block_n], "float32")
+            acc_f = T.alloc_fragment([block_q, block_n], "float32")
+            out_s = T.alloc_shared([block_q, block_n], "bfloat16")
+
+            T.copy(ck[n0, 0], k_s)
+            T.clear(acc_f)
+
+            for h in T.serial(4):
+                T.copy(iq[q0 : q0 + block_q, h, 0:128], q_s)
+                T.clear(dots_f)
+                T.gemm(q_s, k_s, dots_f, transpose_B=True)
+                for i, j in T.Parallel(block_q, block_n):
+                    v = dots_f[i, j]
+                    acc_f[i, j] += T.cast(T.cast(T.if_then_else(v > 0.0, v, 0.0), "bfloat16"), "float32")
+
+            T.copy(acc_f, out_s)
+            T.copy(out_s, out[q0, n0])
+
+    return _kernel
+
+
+def qsa_mqa_relu_sum(
+    index_query: torch.Tensor,
+    compressed_keys: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    iq = index_query if index_query.is_contiguous() else index_query.contiguous()
+    ck = compressed_keys if compressed_keys.is_contiguous() else compressed_keys.contiguous()
+    output = (
+        torch.empty((iq.size(0), ck.size(0)), dtype=iq.dtype, device=iq.device)
+        if out is None
+        else (out if out.is_contiguous() else torch.empty((iq.size(0), ck.size(0)), dtype=iq.dtype, device=iq.device))
+    )
+    _qsa_mqa_relu_sum_kernel()(iq, ck, output)
+    if out is not None and output is not out:
+        out.copy_(output)
+        return out
     return output

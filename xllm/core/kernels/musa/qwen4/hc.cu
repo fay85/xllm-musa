@@ -258,6 +258,102 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+// Merged single-CTA 4-stream combine+norm for prefill (rows > 8, hc=4, h=2048):
+// reads block_output once per row and performs one __syncthreads() across all 4
+// streams.
+template <bool kHasInjection>
+__global__ void __launch_bounds__(kThreads)
+    qwen4_hc_combine_and_norm_hc4_h2048_merged_kernel(
+        const Bf16* __restrict__ streams,
+        const Bf16* __restrict__ block_output,
+        const Bf16* __restrict__ injection,
+        const Bf16* __restrict__ norm_weight,
+        Bf16* __restrict__ mixed_out,
+        Bf16* __restrict__ normed_out,
+        float eps) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid / kWarpThreads;
+  const int32_t lane = tid % kWarpThreads;
+
+  float w[4];
+  if constexpr (kHasInjection) {
+    const Bf16* inj_row = injection + static_cast<int64_t>(row) * 4;
+#pragma unroll
+    for (int32_t hc = 0; hc < 4; ++hc) {
+      w[hc] = 2.0f * sigmoid_f32(__bfloat162float(inj_row[hc]) * 0.25f);
+    }
+  } else {
+#pragma unroll
+    for (int32_t hc = 0; hc < 4; ++hc) {
+      w[hc] = 1.0f;
+    }
+  }
+
+  const uint4 b_raw = reinterpret_cast<const uint4*>(
+      block_output + static_cast<int64_t>(row) * 2048)[tid];
+  const uint4* s_base = reinterpret_cast<const uint4*>(
+                            streams + static_cast<int64_t>(row) * 8192) +
+                        tid;
+  const uint4* w_base = reinterpret_cast<const uint4*>(norm_weight) + tid;
+  uint4* m_base =
+      reinterpret_cast<uint4*>(mixed_out + static_cast<int64_t>(row) * 8192) +
+      tid;
+  uint4* n_base =
+      reinterpret_cast<uint4*>(normed_out + static_cast<int64_t>(row) * 8192) +
+      tid;
+
+  const uint4 s_raw[4] = {s_base[0], s_base[256], s_base[512], s_base[768]};
+  float bf[8];
+  unpack_bf16x8(b_raw, bf);
+
+  uint4 m_raw[4];
+  __shared__ float warp_sums[4][kWarps];
+#pragma unroll
+  for (int32_t hc = 0; hc < 4; ++hc) {
+    float sf[8];
+    float mf[8];
+    unpack_bf16x8(s_raw[hc], sf);
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      mf[i] = fmaf(bf[i], w[hc], sf[i]);
+    }
+    m_raw[hc] = pack_bf16x8(mf);
+    m_base[hc * 256] = m_raw[hc];
+    unpack_bf16x8(m_raw[hc], mf);
+    float lsq = 0.0f;
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      lsq = fmaf(mf[i], mf[i], lsq);
+    }
+    lsq = warp_reduce_sum(lsq);
+    if (lane == 0) {
+      warp_sums[hc][warp] = lsq;
+    }
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int32_t hc = 0; hc < 4; ++hc) {
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int32_t k = 0; k < kWarps; ++k) {
+      sum_sq += warp_sums[hc][k];
+    }
+    const float inv_rms = rsqrtf(sum_sq * (1.0f / 2048.0f) + eps);
+    float mf[8];
+    float wf[8];
+    float yf[8];
+    unpack_bf16x8(m_raw[hc], mf);
+    unpack_bf16x8(w_base[hc * 256], wf);
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      yf[i] = mf[i] * inv_rms * (1.0f + wf[i]);
+    }
+    n_base[hc * 256] = pack_bf16x8(yf);
+  }
+}
+
 // Fast 16-byte warp-per-row path for lowrank=256 and 16B-aligned stride (e.g.
 // 264): 8 warps = 8 rows per CTA, 1 uint4 load/store per lane.
 __global__ void __launch_bounds__(kThreads)
@@ -732,7 +828,29 @@ std::tuple<torch::Tensor, torch::Tensor> qwen4_hc_combine_and_norm(
       reinterpret_cast<const Bf16*>(w_c.data_ptr<c10::BFloat16>());
   auto* m_ptr = reinterpret_cast<Bf16*>(mixed_out.data_ptr<c10::BFloat16>());
   auto* n_ptr = reinterpret_cast<Bf16*>(normed_out.data_ptr<c10::BFloat16>());
-  if (hidden == 2048) {
+  if (hidden == 2048 && hc_count == 4 && rows > 8) {
+    if (inj_ptr != nullptr) {
+      qwen4_hc_combine_and_norm_hc4_h2048_merged_kernel<true>
+          <<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+              s_ptr,
+              b_ptr,
+              inj_ptr,
+              w_ptr,
+              m_ptr,
+              n_ptr,
+              static_cast<float>(eps));
+    } else {
+      qwen4_hc_combine_and_norm_hc4_h2048_merged_kernel<false>
+          <<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+              s_ptr,
+              b_ptr,
+              nullptr,
+              w_ptr,
+              m_ptr,
+              n_ptr,
+              static_cast<float>(eps));
+    }
+  } else if (hidden == 2048) {
     if (inj_ptr != nullptr) {
       qwen4_hc_combine_and_norm_kernel<true, true>
           <<<grid, kThreads, 0, stream>>>(s_ptr,

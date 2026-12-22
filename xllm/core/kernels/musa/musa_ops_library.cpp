@@ -53,6 +53,10 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   xllm::register_gemm_musa(m);
 }
 
+TORCH_LIBRARY_IMPL(xllm_ops, CPU, m) {
+  xllm::kernel::musa::register_qwen4_cpu_impl(m);
+}
+
 TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {
   xllm::register_collectives_composite(m);
 }

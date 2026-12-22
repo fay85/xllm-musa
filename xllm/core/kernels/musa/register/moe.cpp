@@ -63,12 +63,18 @@ torch::Tensor moe_combine_result_indexed_op(
     const torch::Tensor& sorted_positions,
     const torch::Tensor& reduce_weight,
     int64_t num_tokens,
-    int64_t top_k) {
+    int64_t top_k,
+    const std::optional<torch::Tensor>& shared_out,
+    const std::optional<torch::Tensor>& shared_gate_logits,
+    const std::optional<torch::Tensor>& out) {
   return kernel::musa::moe_combine_result_indexed(gemm2_sorted,
                                                   sorted_positions,
                                                   reduce_weight,
                                                   num_tokens,
-                                                  static_cast<int32_t>(top_k));
+                                                  static_cast<int32_t>(top_k),
+                                                  shared_out,
+                                                  shared_gate_logits,
+                                                  out);
 }
 
 }  // namespace
@@ -82,8 +88,9 @@ void register_moe_schemas(torch::Library& m) {
       "(Tensor, Tensor, Tensor)");
   m.def(
       "moe_combine_result_indexed(Tensor gemm2_sorted, Tensor "
-      "sorted_positions, Tensor reduce_weight, int num_tokens, int top_k) -> "
-      "Tensor");
+      "sorted_positions, Tensor reduce_weight, int num_tokens, int top_k, "
+      "Tensor? shared_out=None, Tensor? shared_gate_logits=None, "
+      "Tensor(a!)? out=None) -> Tensor(a!)");
   m.def("silu_and_mul(Tensor input) -> Tensor");
   m.def(
       "moe_fused_topk(Tensor gating_output, int topk, bool renormalize, str "

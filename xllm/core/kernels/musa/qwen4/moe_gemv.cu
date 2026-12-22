@@ -20,6 +20,7 @@ limitations under the License.
 #include <torch_musa/csrc/core/MUSAStream.h>
 
 #include <cstdint>
+#include <cub/block/block_radix_sort.cuh>
 #include <type_traits>
 
 #include "core/kernels/musa/musa_ops_api.h"
@@ -34,6 +35,8 @@ constexpr int32_t kWarpSize = 32;
 constexpr int32_t kTopK = 8;
 constexpr int32_t kMaxSmallTokens = 4;
 constexpr int32_t kMaxSmallAssignments = kMaxSmallTokens * kTopK;  // 32
+constexpr int32_t kSortedAsgnBits = 10;
+constexpr int32_t kSortedAsgnMask = (1 << kSortedAsgnBits) - 1;  // 1023
 
 __device__ __forceinline__ float bf16_round(float value) {
   return __bfloat162float(__float2bfloat16_rn(value));
@@ -189,7 +192,9 @@ __global__ void moe_softmax_topk8_kernel(
             ++rank;
           }
         }
-        sorted_assignments[rank] = (e << 5) | lane;
+        sorted_assignments[rank] =
+            static_cast<int32_t>((static_cast<uint32_t>(e) << kSortedAsgnBits) |
+                                 static_cast<uint32_t>(lane));
       }
     }
   }
@@ -217,8 +222,8 @@ __global__ void moe_w13_fp8_swiglu_kernel(
   int32_t expert;
   if constexpr (kUseSorted) {
     const int32_t packed = sorted_assignments[blockIdx.x];
-    expert = packed >> 5;
-    assignment = packed & 31;
+    expert = packed >> kSortedAsgnBits;
+    assignment = packed & kSortedAsgnMask;
     token = assignment >> 3;
   } else {
     const int64_t route = blockIdx.x;
@@ -321,8 +326,8 @@ __global__ void moe_w13_bf16_swiglu_kernel(
   int32_t expert;
   if constexpr (kUseSorted) {
     const int32_t packed = sorted_assignments[blockIdx.x];
-    expert = packed >> 5;
-    assignment = packed & 31;
+    expert = packed >> kSortedAsgnBits;
+    assignment = packed & kSortedAsgnMask;
     token = assignment >> 3;
   } else {
     const int64_t route = blockIdx.x;
@@ -396,8 +401,8 @@ __global__ void moe_w2_fp8_gemv_kernel(
   int32_t expert;
   if constexpr (kUseSorted) {
     const int32_t packed = sorted_assignments[blockIdx.x];
-    expert = packed >> 5;
-    assignment = packed & 31;
+    expert = packed >> kSortedAsgnBits;
+    assignment = packed & kSortedAsgnMask;
     token = assignment >> 3;
   } else {
     const int64_t route = blockIdx.x;
@@ -478,8 +483,8 @@ __global__ void moe_w2_bf16_gemv_kernel(
   int32_t expert;
   if constexpr (kUseSorted) {
     const int32_t packed = sorted_assignments[blockIdx.x];
-    expert = packed >> 5;
-    assignment = packed & 31;
+    expert = packed >> kSortedAsgnBits;
+    assignment = packed & kSortedAsgnMask;
     token = assignment >> 3;
   } else {
     const int64_t route = blockIdx.x;
@@ -524,10 +529,15 @@ __global__ void moe_w2_bf16_gemv_kernel(
   }
 }
 
-template <bool kApplyWeights>
+constexpr int32_t kMaxGemvTokens = 64;
+constexpr int32_t kMaxGemvAssignments = kMaxGemvTokens * kTopK;  // 512
+
+template <bool kApplyWeights, bool kFuseShared = false>
 __global__ void moe_route_combine_vec8_kernel(
     const Bf16* __restrict__ routed_output,
     const float* __restrict__ topk_weights,
+    const Bf16* __restrict__ shared_out,
+    const Bf16* __restrict__ shared_gate_logits,
     Bf16* __restrict__ output,
     int64_t num_tokens,
     int64_t topk,
@@ -553,9 +563,23 @@ __global__ void moe_route_combine_vec8_kernel(
     }
   }
   Bf16 out_vals[8];
+  if constexpr (kFuseShared) {
+    const float s_scale =
+        fast_sigmoid(__bfloat162float(shared_gate_logits[token]));
+    Bf16 svals[8];
+    *reinterpret_cast<uint4*>(svals) =
+        *reinterpret_cast<const uint4*>(shared_out + token * hidden + base_n);
 #pragma unroll
-  for (int32_t item = 0; item < 8; ++item) {
-    out_vals[item] = __float2bfloat16_rn(acc[item]);
+    for (int32_t item = 0; item < 8; ++item) {
+      const float routed_bf16 = bf16_round(acc[item]);
+      out_vals[item] = __float2bfloat16_rn(
+          fmaf(s_scale, __bfloat162float(svals[item]), routed_bf16));
+    }
+  } else {
+#pragma unroll
+    for (int32_t item = 0; item < 8; ++item) {
+      out_vals[item] = __float2bfloat16_rn(acc[item]);
+    }
   }
   *reinterpret_cast<uint4*>(output + token * hidden + base_n) =
       *reinterpret_cast<const uint4*>(out_vals);
@@ -874,22 +898,40 @@ void launch_moe_combine_only(const torch::Tensor& routed_output,
                              int64_t tokens,
                              int64_t topk,
                              int64_t hidden,
-                             musaStream_t stream) {
+                             musaStream_t stream,
+                             const Bf16* shared_out_ptr = nullptr,
+                             const Bf16* shared_gate_ptr = nullptr) {
   constexpr int32_t kCombineThreads = 256;
   const int64_t vec_cols = hidden / 8;
   const dim3 combine_grid(
       static_cast<unsigned int>((vec_cols + kCombineThreads - 1) /
                                 kCombineThreads),
       static_cast<unsigned int>(tokens));
-  moe_route_combine_vec8_kernel<std::is_same_v<expert_t, Bf16>>
-      <<<combine_grid, kCombineThreads, 0, stream>>>(
-          reinterpret_cast<const Bf16*>(
-              routed_output.data_ptr<c10::BFloat16>()),
-          topk_weights.data_ptr<float>(),
-          reinterpret_cast<Bf16*>(output.data_ptr<c10::BFloat16>()),
-          tokens,
-          topk,
-          hidden);
+  if (shared_out_ptr != nullptr && shared_gate_ptr != nullptr) {
+    moe_route_combine_vec8_kernel<std::is_same_v<expert_t, Bf16>, true>
+        <<<combine_grid, kCombineThreads, 0, stream>>>(
+            reinterpret_cast<const Bf16*>(
+                routed_output.data_ptr<c10::BFloat16>()),
+            topk_weights.data_ptr<float>(),
+            shared_out_ptr,
+            shared_gate_ptr,
+            reinterpret_cast<Bf16*>(output.data_ptr<c10::BFloat16>()),
+            tokens,
+            topk,
+            hidden);
+  } else {
+    moe_route_combine_vec8_kernel<std::is_same_v<expert_t, Bf16>, false>
+        <<<combine_grid, kCombineThreads, 0, stream>>>(
+            reinterpret_cast<const Bf16*>(
+                routed_output.data_ptr<c10::BFloat16>()),
+            topk_weights.data_ptr<float>(),
+            nullptr,
+            nullptr,
+            reinterpret_cast<Bf16*>(output.data_ptr<c10::BFloat16>()),
+            tokens,
+            topk,
+            hidden);
+  }
 }
 
 template <bool kApplyRouteWeights>
@@ -962,22 +1004,58 @@ void launch_shared_w2_combine(const torch::Tensor& shared_activated,
   }
 }
 
+__global__ void __launch_bounds__(128)
+    moe_sort_assignments_by_expert_kernel(const int32_t* __restrict__ ids,
+                                          int32_t* __restrict__ sorted_asgn,
+                                          int32_t assignments) {
+  using Sort = cub::BlockRadixSort<int32_t, 128, 4, int32_t>;
+  __shared__ typename Sort::TempStorage temp_storage;
+  int32_t keys[4];
+  int32_t vals[4];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+#pragma unroll
+  for (int32_t i = 0; i < 4; ++i) {
+    const int32_t idx = tid * 4 + i;
+    if (idx < assignments) {
+      keys[i] = ids[idx];
+      vals[i] = idx;
+    } else {
+      keys[i] = 0x7fffffff;
+      vals[i] = idx;
+    }
+  }
+  Sort(temp_storage).Sort(keys, vals);
+#pragma unroll
+  for (int32_t i = 0; i < 4; ++i) {
+    const int32_t idx = tid * 4 + i;
+    if (idx < assignments) {
+      sorted_asgn[idx] = static_cast<int32_t>(
+          (static_cast<uint32_t>(keys[i]) << kSortedAsgnBits) |
+          static_cast<uint32_t>(vals[i]));
+    }
+  }
+}
+
 }  // namespace
 
-torch::Tensor qwen4_moe_gemv(const torch::Tensor& input,
-                             const torch::Tensor& ids,
-                             const torch::Tensor& weights,
-                             const torch::Tensor& gate_up,
-                             const std::optional<torch::Tensor>& gate_up_scale,
-                             const torch::Tensor& down,
-                             const std::optional<torch::Tensor>& down_scale) {
+torch::Tensor qwen4_moe_gemv(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const std::optional<torch::Tensor>& gate_up_scale,
+    const torch::Tensor& down,
+    const std::optional<torch::Tensor>& down_scale,
+    const std::optional<torch::Tensor>& shared_out,
+    const std::optional<torch::Tensor>& shared_gate_logits,
+    const std::optional<torch::Tensor>& out) {
   CHECK(input.device().is_privateuseone());
   for (const auto& tensor : {input, ids, weights, gate_up, down}) {
     CHECK(tensor.device() == input.device() && tensor.is_contiguous());
     CHECK_EQ(reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 32, 0);
   }
   CHECK(input.dim() == 2 && input.scalar_type() == torch::kBFloat16);
-  CHECK(input.size(0) >= 1 && input.size(0) <= 4);
+  CHECK(input.size(0) >= 1 && input.size(0) <= kMaxGemvTokens);
   CHECK(ids.dim() == 2 && ids.size(0) == input.size(0) && ids.size(1) == 8);
   CHECK(ids.scalar_type() == torch::kInt32 &&
         weights.scalar_type() == torch::kFloat32);
@@ -1013,13 +1091,53 @@ torch::Tensor qwen4_moe_gemv(const torch::Tensor& input,
   const auto activated =
       torch::empty({assignments, intermediate}, input.options());
   const auto routed = torch::empty({assignments, hidden}, input.options());
-  auto output = torch::empty_like(input);
+  torch::Tensor output;
+  if (out.has_value() && out->defined()) {
+    CHECK(out->device() == input.device() &&
+          out->scalar_type() == torch::kBFloat16 &&
+          out->sizes() == input.sizes() && out->is_contiguous());
+    CHECK_EQ(reinterpret_cast<uintptr_t>(out->data_ptr()) % alignof(uint4), 0)
+        << "out must be 16-byte aligned";
+    output = *out;
+  } else {
+    output = torch::empty_like(input);
+  }
+  const bool fuse_shared = shared_out.has_value() && shared_out->defined() &&
+                           shared_gate_logits.has_value() &&
+                           shared_gate_logits->defined();
+  torch::Tensor so_c;
+  torch::Tensor sg_c;
+  const Bf16* so_ptr = nullptr;
+  const Bf16* sg_ptr = nullptr;
+  if (fuse_shared) {
+    so_c = shared_out->contiguous();
+    sg_c = shared_gate_logits->contiguous();
+    CHECK(so_c.device() == input.device() &&
+          so_c.scalar_type() == torch::kBFloat16 &&
+          so_c.sizes() == input.sizes());
+    CHECK_EQ(reinterpret_cast<uintptr_t>(so_c.data_ptr()) % alignof(uint4), 0)
+        << "shared_out must be 16-byte aligned";
+    CHECK(sg_c.device() == input.device() &&
+          sg_c.scalar_type() == torch::kBFloat16 && sg_c.numel() == tokens);
+    so_ptr = reinterpret_cast<const Bf16*>(so_c.data_ptr<c10::BFloat16>());
+    sg_ptr = reinterpret_cast<const Bf16*>(sg_c.data_ptr<c10::BFloat16>());
+  }
+  torch::Tensor sorted_asgn;
+  int32_t* sorted_asgn_ptr = nullptr;
+  if (tokens > 1) {
+    sorted_asgn = torch::empty({assignments}, ids.options());
+    sorted_asgn_ptr = sorted_asgn.data_ptr<int32_t>();
+    moe_sort_assignments_by_expert_kernel<<<1, 128, 0, stream>>>(
+        ids.data_ptr<int32_t>(),
+        sorted_asgn_ptr,
+        static_cast<int32_t>(assignments));
+  }
 
   if (fp8) {
     launch_moe_w13_w2<uint8_t>(input,
                                ids,
                                weights,
-                               nullptr,
+                               sorted_asgn_ptr,
                                gate_up,
                                *gate_up_scale,
                                down,
@@ -1028,13 +1146,13 @@ torch::Tensor qwen4_moe_gemv(const torch::Tensor& input,
                                routed,
                                stream);
     launch_moe_combine_only<uint8_t>(
-        routed, weights, output, tokens, kTopK, hidden, stream);
+        routed, weights, output, tokens, kTopK, hidden, stream, so_ptr, sg_ptr);
   } else {
     const torch::Tensor no_scale;
     launch_moe_w13_w2<Bf16>(input,
                             ids,
                             weights,
-                            nullptr,
+                            sorted_asgn_ptr,
                             gate_up,
                             no_scale,
                             down,
@@ -1043,7 +1161,7 @@ torch::Tensor qwen4_moe_gemv(const torch::Tensor& input,
                             routed,
                             stream);
     launch_moe_combine_only<Bf16>(
-        routed, weights, output, tokens, kTopK, hidden, stream);
+        routed, weights, output, tokens, kTopK, hidden, stream, so_ptr, sg_ptr);
   }
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return output;

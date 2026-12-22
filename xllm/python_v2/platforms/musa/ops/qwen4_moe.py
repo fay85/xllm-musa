@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from threading import local
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -21,6 +23,24 @@ from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata 
 
 from .distributed.communication import tp_all_reduce
 from .linear import ColumnParallelLinear
+
+_prefill_workspaces = local()
+
+
+def _prefill_workspace(hidden: torch.Tensor, assignments: int, packed_width: int) -> tuple[torch.Tensor, torch.Tensor]:
+    if not 0 < assignments <= 32768 or torch.musa.is_current_stream_capturing():
+        return hidden.new_empty((assignments, packed_width)), hidden.new_empty((assignments, hidden.size(1)))
+    stream = torch.musa.current_stream(hidden.device)
+    key = (hidden.device, hidden.dtype, stream.musa_stream, packed_width, hidden.size(1))
+    buffers = getattr(_prefill_workspaces, "buffers", None)
+    if buffers is None:
+        buffers = _prefill_workspaces.buffers = {}
+    workspace = buffers.get(key)
+    if workspace is None or workspace[0].size(0) < assignments:
+        capacity = max(assignments, 4096)
+        workspace = (hidden.new_empty((capacity, packed_width)), hidden.new_empty((capacity, hidden.size(1))))
+        buffers[key] = workspace
+    return workspace[0][:assignments], workspace[1][:assignments]
 
 
 class Qwen4MoE(nn.Module):
@@ -93,7 +113,7 @@ class Qwen4MoE(nn.Module):
                     dest.copy_(source)
         self._build_prefill_merged_weight()
 
-    def _routed_prefill_musa(self, hidden, ids, weights):
+    def _routed_prefill_musa(self, hidden, ids, weights, shared_out=None, shared_gate_logits=None):
         from mate.gemm import ragged_m_moe_gemm_8bit, ragged_m_moe_gemm_16bit
 
         from .tilelang.fp8 import quantize_fp8, quantize_swiglu_fp8
@@ -108,8 +128,7 @@ class Qwen4MoE(nn.Module):
                 hidden.contiguous(), ids.int().contiguous(), self.cfg.num_experts, 128
             )
             num_assign = q_rows.size(0)
-            packed = hidden.new_empty(num_assign, self.gate_up.size(1))
-            result = hidden.new_empty(num_assign, hidden.size(1))
+            packed, result = _prefill_workspace(hidden, num_assign, self.gate_up.size(1))
             ragged_m_moe_gemm_8bit(
                 (q_rows, s_rows), (self.gate_up, self.gate_up_scale), counts, packed, gemm_mode="per_expert"
             )
@@ -117,7 +136,7 @@ class Qwen4MoE(nn.Module):
                 quantize_swiglu_fp8(packed), (self.down, self.down_scale), counts, result, gemm_mode="per_expert"
             )
             return torch.ops.xllm_ops.moe_combine_result_indexed(
-                result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok
+                result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok, shared_out, shared_gate_logits
             )
         src_dst, dst_src, counts = torch.ops.xllm_ops.moe_compute_index(ids.flatten(), self.cfg.num_experts)
         rows = torch.ops.xllm_ops.qwen4_moe_permute(hidden, dst_src, self.cfg.num_experts_per_tok)
@@ -135,7 +154,7 @@ class Qwen4MoE(nn.Module):
             activated = torch.ops.xllm_ops.silu_and_mul(packed)
             ragged_m_moe_gemm_16bit(activated, self.down, counts, result, gemm_mode="per_expert")
         return torch.ops.xllm_ops.moe_combine_result_indexed(
-            result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok
+            result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok, shared_out, shared_gate_logits
         )
 
     def routed(self, hidden, ids):
@@ -295,6 +314,8 @@ class Qwen4MoE(nn.Module):
             and hasattr(torch.ops.xllm_ops, "moe_combine_result_indexed")
             and hasattr(torch.ops.xllm_ops, "qwen4_moe_permute")
         ):
+            if use_merged_prefill and self.cfg.tp_size == 1:
+                return self._routed_prefill_musa(hidden, ids, weights, shared.down_proj(activated), shared_gate_logits)
             routed = self._routed_prefill_musa(hidden, ids, weights)
         else:
             routed = (self.routed(hidden, ids).float() * weights.unsqueeze(-1)).sum(1).to(hidden.dtype)

@@ -62,8 +62,14 @@ void qwen4_qsa_prefill(const torch::Tensor& query,
 void register_qwen4_def(torch::Library& registry) {
   registry.def(
       "qwen4_moe_gemv(Tensor input, Tensor ids, Tensor weights, Tensor "
-      "gate_up, Tensor? gate_up_scale, Tensor down, Tensor? down_scale) -> "
-      "Tensor");
+      "gate_up, Tensor? gate_up_scale, Tensor down, Tensor? down_scale, "
+      "Tensor? shared_out=None, Tensor? shared_gate_logits=None, "
+      "Tensor(a!)? out=None) -> Tensor(a!)");
+  registry.def(
+      "qwen4_gdn_spec_verify(Tensor mixed_qkv, Tensor a, Tensor b, "
+      "Tensor a_log, Tensor dt_bias, Tensor(a!) state, "
+      "Tensor ckpt_read_indices, Tensor? write_indices, "
+      "Tensor(b!)? intermediate, int num_k_heads, float scale) -> Tensor");
   registry.def(
       "qwen4_moe_decode_fused(Tensor input, Tensor router_logits, Tensor "
       "gate_up, Tensor? gate_up_scale, Tensor down, Tensor? down_scale, "
@@ -77,6 +83,11 @@ void register_qwen4_def(torch::Library& registry) {
   registry.def(
       "qwen4_qsa_candidates(Tensor query, Tensor cache, Tensor block_table, "
       "Tensor complete) -> (Tensor, Tensor)");
+  registry.def(
+      "qwen4_qsa_index_q_norm_rope(Tensor projected, Tensor weight, Tensor "
+      "cos_sin_cache, Tensor positions, float eps, int mrope_sec0=0, "
+      "int mrope_sec1=0, int mrope_sec2=0, bool mrope_interleaved=False) -> "
+      "Tensor");
   registry.def(
       "qwen4_qsa_select_slots(Tensor query, Tensor cache, Tensor block_table, "
       "Tensor lengths, Tensor complete) -> Tensor");
@@ -127,6 +138,23 @@ void register_qwen4_def(torch::Library& registry) {
       "Tensor shared_gate_logits, Tensor routed) -> Tensor");
   registry.def("qwen4_mul_sigmoid_gate(Tensor output, Tensor gate) -> Tensor");
   registry.def(
+      "qwen4_qsa_map_slots(Tensor chosen, Tensor block_table, Tensor lengths, "
+      "Tensor complete, Tensor? request_ids, int page_size, int ratio) -> "
+      "Tensor");
+  registry.def(
+      "qwen4_qsa_topk_map_slots(Tensor scores, Tensor starts, Tensor "
+      "block_table, Tensor lengths, Tensor complete, Tensor? request_ids, "
+      "int page_size, int ratio) -> Tensor");
+  registry.def(
+      "qwen4_qsa_mqa_topk_map_slots(Tensor raw_dots, Tensor(a!) scratch, "
+      "Tensor starts, Tensor block_table, Tensor lengths, Tensor complete, "
+      "Tensor? request_ids, Tensor(b!) out_slots, int page_size, int ratio) "
+      "-> ()");
+  registry.def(
+      "qwen4_qsa_build_group_union(Tensor selected_slots, int group_size) -> "
+      "(Tensor, Tensor, Tensor)");
+
+  registry.def(
       "gdn_copy_state_rows(Tensor(a!) state, Tensor read, Tensor write, "
       "Tensor valid) -> ()");
   registry.def(
@@ -135,6 +163,58 @@ void register_qwen4_def(torch::Library& registry) {
   registry.def(
       "qwen4_sigmoid_gated_rms_norm(Tensor values, Tensor gate, Tensor weight, "
       "float eps) -> Tensor");
+  registry.def(
+      "qwen4_gdn_publish_verify_and_sigmoid_norm(Tensor intermediate, "
+      "Tensor(a!) state, Tensor write_indices, Tensor(b!) output, Tensor z, "
+      "Tensor weight, float eps) -> Tensor(b!)");
+  registry.def(
+      "gdn_prepare_prefill_state(Tensor state, Tensor indices, "
+      "Tensor has_initial) -> Tensor");
+  registry.def(
+      "gdn_finalize_prefill_state(Tensor(a!) output, Tensor final_state, "
+      "Tensor(b!) state, Tensor indices, Tensor cu_seqlens) -> Tensor(a!)");
+  registry.def(
+      "gdn_prepare_prefill_gates(Tensor a, Tensor b, Tensor dt_bias, "
+      "Tensor a_log) -> (Tensor, Tensor)");
+  registry.def(
+      "qwen4_qsa_prepare_graph_rows(Tensor kv_seq_lens, Tensor block_table, "
+      "Tensor(a!) out_lengths, Tensor(b!) out_block_table, "
+      "Tensor(c!) out_complete, int width, int ratio, int page_size) -> ()");
+  registry.def(
+      "qwen4_ple_update_verify_checkpoints(Tensor(a!) checkpoint_tokens, "
+      "Tensor(b!) checkpoint_conv, Tensor ckpt_read_indices, "
+      "Tensor write_state_indices, Tensor tokens, Tensor joined) -> ()");
+  registry.def(
+      "qwen4_ple_gather_cpu_embedding(Tensor sequences, Tensor multipliers, "
+      "Tensor sizes, Tensor offsets, Tensor table, Tensor? fp8_lut, "
+      "Tensor(a!) out, int eos_token_id, int ngram_size, "
+      "int heads_per_ngram) -> ()");
+  registry.def(
+      "qwen4_ple_gather_verify_gpu_embedding(Tensor checkpoint_tokens, "
+      "Tensor ckpt_read_indices, Tensor tokens, Tensor multipliers, "
+      "Tensor local_sizes, Tensor local_offsets, Tensor local_table, "
+      "Tensor? fp8_lut, int eos_token_id, int ngram_size, "
+      "int heads_per_ngram, int head_begin) -> Tensor");
+  registry.def(
+      "qwen4_ple_gather_windows_gpu_embedding(Tensor windows, "
+      "Tensor multipliers, Tensor local_sizes, Tensor local_offsets, "
+      "Tensor local_table, Tensor? fp8_lut, int eos_token_id, "
+      "int ngram_size, int heads_per_ngram, int head_begin) -> Tensor");
+  registry.def(
+      "qwen4_ple_gather_verify_sequences(Tensor checkpoint_tokens, "
+      "Tensor ckpt_read_indices, Tensor tokens, Tensor(a!) out_sequences) -> "
+      "()");
+  registry.def(
+      "qwen4_update_paged_decode_metadata(Tensor src_block_table, "
+      "Tensor src_slot_mapping, Tensor src_kv_seq_lens, "
+      "Tensor(a!) dst_block_table, Tensor(b!) dst_slot_mapping, "
+      "Tensor(c!) dst_kv_seq_lens, int query_width) -> ()");
+  registry.def(
+      "qwen4_update_mtp_draft_step_lengths(Tensor kv_seq_lens, "
+      "Tensor selected_rows, Tensor(a!) dst_step_lengths) -> ()");
+  registry.def(
+      "gdn_publish_verify_checkpoints(Tensor intermediate, "
+      "Tensor(a!) state, Tensor write_indices) -> ()");
   registry.def(
       "gdn_update_verify_metadata(Tensor read, Tensor write, Tensor accepted, "
       "int width, Tensor(a!) out_read, Tensor(b!) out_write, Tensor(c!) "
@@ -147,6 +227,8 @@ void register_qwen4_impl(torch::Library& registry) {
   registry.impl("qwen4_moe_decode_fused", TORCH_FN(qwen4_moe_decode_fused));
   registry.impl("qwen4_store_qsa_keys", TORCH_FN(qwen4_store_qsa_keys));
   registry.impl("qwen4_qsa_candidates", TORCH_FN(qwen4_qsa_candidates));
+  registry.impl("qwen4_qsa_index_q_norm_rope",
+                TORCH_FN(qwen4_qsa_index_q_norm_rope));
   registry.impl("qwen4_qsa_select_slots", TORCH_FN(qwen4_qsa_select_slots));
   registry.impl("qwen4_qsa_sparse_attention",
                 TORCH_FN(qwen4_qsa_sparse_attention));
@@ -173,12 +255,49 @@ void register_qwen4_impl(torch::Library& registry) {
   registry.impl("qwen4_moe_shared_w2_gate_add",
                 TORCH_FN(qwen4_moe_shared_w2_gate_add));
   registry.impl("qwen4_mul_sigmoid_gate", TORCH_FN(qwen4_mul_sigmoid_gate));
+  registry.impl("qwen4_gdn_spec_verify", TORCH_FN(qwen4_gdn_spec_verify));
+  registry.impl("qwen4_qsa_map_slots", TORCH_FN(qwen4_qsa_map_slots));
+  registry.impl("qwen4_qsa_topk_map_slots", TORCH_FN(qwen4_qsa_topk_map_slots));
+  registry.impl("qwen4_qsa_mqa_topk_map_slots",
+                TORCH_FN(qwen4_qsa_mqa_topk_map_slots));
+  registry.impl("qwen4_qsa_build_group_union",
+                TORCH_FN(qwen4_qsa_build_group_union));
+
   registry.impl("gdn_copy_state_rows", TORCH_FN(gdn_copy_state_rows));
   registry.impl("qwen4_moe_split_prefill", TORCH_FN(qwen4_moe_split_prefill));
   registry.impl("qwen4_sigmoid_gated_rms_norm",
                 TORCH_FN(qwen4_sigmoid_gated_rms_norm));
+  registry.impl("qwen4_gdn_publish_verify_and_sigmoid_norm",
+                TORCH_FN(qwen4_gdn_publish_verify_and_sigmoid_norm));
+  registry.impl("gdn_prepare_prefill_state",
+                TORCH_FN(gdn_prepare_prefill_state));
+  registry.impl("gdn_finalize_prefill_state",
+                TORCH_FN(gdn_finalize_prefill_state));
+  registry.impl("gdn_prepare_prefill_gates",
+                TORCH_FN(gdn_prepare_prefill_gates));
+  registry.impl("qwen4_qsa_prepare_graph_rows",
+                TORCH_FN(qwen4_qsa_prepare_graph_rows));
+  registry.impl("qwen4_ple_gather_verify_sequences",
+                TORCH_FN(qwen4_ple_gather_verify_sequences));
+  registry.impl("qwen4_ple_update_verify_checkpoints",
+                TORCH_FN(qwen4_ple_update_verify_checkpoints));
+  registry.impl("qwen4_update_paged_decode_metadata",
+                TORCH_FN(qwen4_update_paged_decode_metadata));
+  registry.impl("qwen4_update_mtp_draft_step_lengths",
+                TORCH_FN(qwen4_update_mtp_draft_step_lengths));
+  registry.impl("gdn_publish_verify_checkpoints",
+                TORCH_FN(gdn_publish_verify_checkpoints));
   registry.impl("gdn_update_verify_metadata",
                 TORCH_FN(gdn_update_verify_metadata));
+  registry.impl("qwen4_ple_gather_verify_gpu_embedding",
+                TORCH_FN(qwen4_ple_gather_verify_gpu_embedding));
+  registry.impl("qwen4_ple_gather_windows_gpu_embedding",
+                TORCH_FN(qwen4_ple_gather_windows_gpu_embedding));
+}
+
+void register_qwen4_cpu_impl(torch::Library& registry) {
+  registry.impl("qwen4_ple_gather_cpu_embedding",
+                TORCH_FN(qwen4_ple_gather_cpu_embedding));
 }
 
 }  // namespace xllm::kernel::musa
