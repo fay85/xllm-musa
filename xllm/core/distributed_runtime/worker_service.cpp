@@ -106,17 +106,39 @@ void stabilize_schedule_overlap_host_views(ForwardInput& input) {
 }
 
 // Keep diagnostic reporting off the copy pool.
-std::unique_ptr<ThreadPool> create_prefetch_stats_threadpool() {
+std::unique_ptr<ThreadPool> create_prefetch_stats_threadpool(
+    const Device& device) {
   if (!util::store_prefetch_stats_enabled()) {
     return nullptr;
   }
   return std::make_unique<ThreadPool>(
       /*num_threads=*/1,
+      /*init_func=*/[device]() mutable { device.set_device(); },
       /*cpu_binding=*/false,
       /*pool_name=*/"WorkerService.prefetch_stats");
 }
 
 }  // namespace
+
+void WorkerService::init_threadpools() {
+  auto bind_device = [this]() mutable { device_.set_device(); };
+  prefetch_stats_threadpool_ = create_prefetch_stats_threadpool(device_);
+  copy_threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/5,
+      /*init_func=*/bind_device,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"WorkerService.copy");
+  probe_threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/8,
+      /*init_func=*/bind_device,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"WorkerService.probe");
+  threadpool_ = std::make_unique<ThreadPool>(
+      /*num_threads=*/4,
+      /*init_func=*/bind_device,
+      /*cpu_binding=*/false,
+      /*pool_name=*/"WorkerService.request");
+}
 
 WorkerService::WorkerService(runtime::Options options,
                              const torch::Device& device)
@@ -125,12 +147,7 @@ WorkerService::WorkerService(runtime::Options options,
   device_.init_device_context();
   input_stream_ = device_.get_stream_from_pool();
   output_stream_ = device_.get_stream_from_pool();
-  threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/4,
-      /*init_func=*/[this]() mutable { device_.set_device(); },
-      /*cpu_binding=*/false,
-      /*pool_name=*/"WorkerService.request");
-  prefetch_stats_threadpool_ = create_prefetch_stats_threadpool();
+  init_threadpools();
 }
 
 WorkerService::WorkerService(runtime::Options options,
@@ -144,12 +161,7 @@ WorkerService::WorkerService(runtime::Options options,
   device_.init_device_context();
   input_stream_ = device_.get_stream_from_pool();
   output_stream_ = device_.get_stream_from_pool();
-  threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/4,
-      /*init_func=*/[this]() mutable { device_.set_device(); },
-      /*cpu_binding=*/false,
-      /*pool_name=*/"WorkerService.request");
-  prefetch_stats_threadpool_ = create_prefetch_stats_threadpool();
+  init_threadpools();
 }
 
 WorkerService::~WorkerService() {

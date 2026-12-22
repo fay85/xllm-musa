@@ -250,17 +250,13 @@ class WorkerService : public proto::DistributeWorker {
   std::mutex prefetch_mutex_;
   std::vector<std::weak_ptr<WorkerPrefetchSession>> prefetch_sessions_;
 
+  void init_threadpools();
+
   // Producers drain before the stats pool; all pools drain before worker_.
   // Null unless XLLM_STORE_PREFETCH_STATS is enabled.
   std::unique_ptr<ThreadPool> prefetch_stats_threadpool_;
-  std::unique_ptr<ThreadPool> copy_threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/5,
-      /*cpu_binding=*/false,
-      /*pool_name=*/"WorkerService.copy");
-  std::unique_ptr<ThreadPool> probe_threadpool_ = std::make_unique<ThreadPool>(
-      /*num_threads=*/8,
-      /*cpu_binding=*/false,
-      /*pool_name=*/"WorkerService.probe");
+  std::unique_ptr<ThreadPool> copy_threadpool_;
+  std::unique_ptr<ThreadPool> probe_threadpool_;
   std::unique_ptr<ThreadPool> threadpool_;
 };
 

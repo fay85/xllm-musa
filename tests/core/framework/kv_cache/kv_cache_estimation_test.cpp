@@ -1678,16 +1678,59 @@ TEST(KVCacheEstimationTest, DeepSeekV41PdPrefillOverlapDoublesSwaBurstBudget) {
   EXPECT_EQ(estimate_kv_cache_capacity(model_args, prefill_opts).swa_count(),
             148);
 
-  // Decode SWA sizing is unaffected by enable_schedule_overlap.
+  // Decode SWA sizing is unaffected by enable_schedule_overlap and scales per
+  // DP rank with 2x skew headroom (dp=16, max_seqs=64 -> local_max_seqs=8).
   KVCacheEstimateOptions decode_opts = prefill_opts;
   decode_opts.instance_role = InstanceRole::DECODE;
   decode_opts.max_seqs_per_batch = 64;
   decode_opts.max_tokens_per_batch = 4096;
   decode_opts.dp_size = 16;
-  decode_opts.enable_schedule_overlap = true;
-  // 64 window + 32 burst (4096 / 128) + 64 tails + 2 guards = 162.
+  decode_opts.enable_schedule_overlap = false;
+  // 8 window + 2 burst (ceil(4096 / 16 / 128)) + 8 tails + 2 guards = 20.
   EXPECT_EQ(estimate_kv_cache_capacity(model_args, decode_opts).swa_count(),
-            162);
+            20);
+  decode_opts.enable_schedule_overlap = true;
+  EXPECT_EQ(estimate_kv_cache_capacity(model_args, decode_opts).swa_count(),
+            20);
+}
+
+TEST(KVCacheEstimationTest, DeepSeekV41PdDecodeScalesSwaPerDpRankAndReclaimsKv) {
+  ModelArgs model_args;
+  model_args.model_type("deepseek_v41")
+      .n_layers(40)
+      .head_dim(512)
+      .index_head_dim(128)
+      .window_size(128)
+      .compress_ratios(std::vector<int32_t>(/*count=*/40, /*value=*/1))
+      .kv_source_layer_ids({2});
+
+  KVCacheEstimateOptions single_dp;
+  single_dp.dtype = torch::kBFloat16;
+  single_dp.cache_size_in_bytes = 4LL * 1024 * 1024 * 1024;
+  single_dp.block_size = 128;
+  single_dp.max_seqs_per_batch = 64;
+  single_dp.max_tokens_per_batch = 4096;
+  single_dp.num_speculative_tokens = 5;
+  single_dp.enable_prefix_cache = true;
+  single_dp.enable_disagg_pd = true;
+  single_dp.instance_role = InstanceRole::DECODE;
+  single_dp.dp_size = 1;
+  // Single-DP decode preserves global SWA sizing: 64 + 32 + 64 + 2 = 162.
+  const KVCacheCapacity single_cap =
+      estimate_kv_cache_capacity(model_args, single_dp);
+  EXPECT_EQ(single_cap.swa_count(), 162);
+
+  // Multi-DP decode (dp=16, max_seqs=256, max_tokens=2048, spec=5):
+  // fair_seqs=16, local_max_seqs=32, decode_step_tokens=192 -> burst=2.
+  // swa_count = 32 + 2 + 32 + 2 = 68, leaving much more KV than dp=1 seqs=64.
+  KVCacheEstimateOptions multi_dp = single_dp;
+  multi_dp.dp_size = 16;
+  multi_dp.max_seqs_per_batch = 256;
+  multi_dp.max_tokens_per_batch = 2048;
+  const KVCacheCapacity multi_cap =
+      estimate_kv_cache_capacity(model_args, multi_dp);
+  EXPECT_EQ(multi_cap.swa_count(), 68);
+  EXPECT_GT(multi_cap.n_blocks(), single_cap.n_blocks());
 }
 
 TEST(KVCacheEstimationTest, DeepSeekV41CountsOnlyKvSourceLayersForTokenGroups) {

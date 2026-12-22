@@ -1350,6 +1350,7 @@ std::vector<uint8_t> HierarchyKVCacheTransfer::probe_kv_blocks(
   CHECK(registration_finalized_)
       << "Hierarchy KV cache registration is not finalized.";
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
+  device_.set_device();
   if (kv_cache_store_ == nullptr) {
     return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
   }

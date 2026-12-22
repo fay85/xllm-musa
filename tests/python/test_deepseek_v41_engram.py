@@ -1848,3 +1848,60 @@ def test_engram_rejects_invalid_gate_rotation(rotation_shape: tuple[int, int], e
             device=torch.device("cpu"),
             gate_unrotate=torch.empty(rotation_shape),
         )
+
+
+def test_engram_staging_executor_binds_target_device_without_touching_device_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engram-staging worker must bind its target device up front and never touch NPU 0."""
+    import inspect
+    import threading
+    from types import SimpleNamespace
+
+    from xllm.python.models.deepseek_v41 import DeepseekV41Model
+
+    tls = threading.local()
+    set_device_calls: list[tuple[int, object]] = []
+
+    def fake_set_device(device: object) -> None:
+        tid = threading.get_ident()
+        tls.device = device
+        set_device_calls.append((tid, device))
+
+    class FakeStream:
+        def __init__(self, device: object) -> None:
+            self.device = device
+
+    class ForbiddenDeviceContext:
+        def __init__(self, device: object) -> None:
+            raise AssertionError(f"torch.npu.device({device}) must not be used on engram-staging worker threads")
+
+    fake_npu = SimpleNamespace(
+        set_device=fake_set_device,
+        Stream=FakeStream,
+        device=ForbiddenDeviceContext,
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    model = DeepseekV41Model.__new__(DeepseekV41Model)
+    model._engram_staging_executor = None
+    model._engram_staging_stream = None
+
+    target_device = SimpleNamespace(type="npu", index=7)
+    executor, stream = model._ensure_engram_staging_executor(target_device)
+    try:
+        worker_tid, worker_device = executor.submit(
+            lambda: (threading.get_ident(), getattr(tls, "device", None))
+        ).result()
+    finally:
+        executor.shutdown(wait=True)
+
+    assert stream.device is target_device
+    assert worker_tid != threading.get_ident()
+    assert worker_device is target_device
+    assert set_device_calls == [(worker_tid, target_device)]
+
+    # Neither async graph staging nor eager forward may wrap the worker in
+    # torch.npu.device(...), whose __exit__ falls back to device 0 when unbound.
+    for method in (DeepseekV41Model.stage_engram_rows_outside_graph_async, DeepseekV41Model.forward):
+        assert "torch.npu.device(" not in inspect.getsource(method)

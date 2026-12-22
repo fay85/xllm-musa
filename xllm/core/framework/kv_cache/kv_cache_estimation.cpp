@@ -416,10 +416,25 @@ int64_t dsv4_swa_block_count(const ModelArgs& model_args,
   const int64_t block_size = dsv4_swa_block_size();
   const int64_t swa_blocks_per_seq =
       get_swa_blocks_per_seq(model_args.window_size(), block_size);
-  const int64_t max_seqs =
+  int64_t max_seqs =
       std::max(options.max_seqs_per_batch, static_cast<int64_t>(1));
   int64_t burst_budget =
       std::max(options.max_tokens_per_batch, static_cast<int64_t>(0));
+  if (options.instance_role == InstanceRole::DECODE && options.dp_size > 1) {
+    // Each PD decode DP rank owns an independent SWA block pool. Scale the
+    // per-rank sequence budget by its fair share with 2x skew headroom (capped
+    // at global max_seqs) and bound the decode burst by per-DP tokens instead
+    // of replicating the full global batch on every DP rank.
+    const int64_t fair_seqs = util::ceil_div(max_seqs, options.dp_size);
+    max_seqs = std::min(max_seqs, fair_seqs * 2);
+    const int64_t decode_step_tokens =
+        max_seqs * (static_cast<int64_t>(1) +
+                    std::max<int64_t>(options.num_speculative_tokens, 0));
+    const int64_t per_dp_token_budget =
+        util::ceil_div(burst_budget, options.dp_size);
+    burst_budget = std::min(
+        burst_budget, std::max(per_dp_token_budget, decode_step_tokens));
+  }
   if (options.instance_role == InstanceRole::PREFILL &&
       options.enable_schedule_overlap) {
     // Schedule overlap keeps two prefill batches holding SWA blocks

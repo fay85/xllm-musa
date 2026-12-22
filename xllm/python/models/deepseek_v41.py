@@ -4036,6 +4036,25 @@ class DeepseekV41Model(nn.Module):
             self._engram_hash_graphs[id(metadata)].ready_event.record(torch.npu.current_stream(input_ids.device))
         return True
 
+    def _ensure_engram_staging_executor(self, device: torch.device) -> tuple[ThreadPoolExecutor, Any]:
+        """Create the dedicated Engram staging thread pinned to ``device``.
+
+        Entering ``torch.npu.device(device)`` on an unbound worker thread reads
+        ``prev_idx = -1`` and switches to device 0 on ``__exit__``, opening a
+        ~117 MB CANN context on NPU 0 from every non-zero rank. Binding the
+        thread via ``initializer`` keeps it permanently on ``device`` without
+        ever touching NPU 0.
+        """
+        if self._engram_staging_executor is None:
+            self._engram_staging_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="engram-staging",
+                initializer=torch.npu.set_device,
+                initargs=(device,),
+            )
+            self._engram_staging_stream = torch.npu.Stream(device=device)
+        return self._engram_staging_executor, self._engram_staging_stream
+
     def stage_engram_rows_outside_graph_async(
         self,
         backend: Any,
@@ -4059,15 +4078,12 @@ class DeepseekV41Model(nn.Module):
         ready.reset(caller_stream)
         inputs_ready = caller_stream.record_event()
         rows_ready = self._engram_rows_ready[id(metadata)]
-        if self._engram_staging_executor is None:
-            self._engram_staging_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="engram-staging")
-            self._engram_staging_stream = torch.npu.Stream(device=device)
+        staging_executor, staging_stream = self._ensure_engram_staging_executor(device)
 
         def finish() -> None:
             with (
                 torch.inference_mode(),
-                torch.npu.device(device),
-                torch.npu.stream(self._engram_staging_stream),
+                torch.npu.stream(staging_stream),
             ):
                 metadata_ready = False
                 try:
@@ -4123,7 +4139,7 @@ class DeepseekV41Model(nn.Module):
         # The target captures its metadata wait once, just like its Engram-row
         # wait. Reissuing a Python wait before the next producer record is not
         # supported by value-backed ExternalEvent's host-side bookkeeping.
-        return GraphInputPreparation(None, self._engram_staging_executor.submit(context.run, finish))
+        return GraphInputPreparation(None, staging_executor.submit(context.run, finish))
 
     def forward(
         self,
@@ -4227,11 +4243,7 @@ class DeepseekV41Model(nn.Module):
                         if engram_entries:
                             device = engram_hashes.device
                             num_engram_tokens = engram_hashes.shape[0]
-                            if self._engram_staging_executor is None:
-                                self._engram_staging_executor = ThreadPoolExecutor(
-                                    max_workers=1, thread_name_prefix="engram-staging"
-                                )
-                                self._engram_staging_stream = torch.npu.Stream(device=device)
+                            self._ensure_engram_staging_executor(device)
                             if (
                                 self._engram_eager_hashes_host is None
                                 or self._engram_eager_hashes_host.shape[0] < num_engram_tokens
@@ -4263,7 +4275,6 @@ class DeepseekV41Model(nn.Module):
                                 try:
                                     with (
                                         torch.inference_mode(),
-                                        torch.npu.device(device),
                                         torch.npu.stream(self._engram_staging_stream),
                                     ):
                                         hashes_ready.wait(self._engram_staging_stream)
