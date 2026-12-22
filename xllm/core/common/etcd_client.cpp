@@ -21,42 +21,62 @@ limitations under the License.
 #include <etcd/Response.hpp>
 #include <etcd/v3/Transaction.hpp>
 #include <exception>
+#include <limits>
 #include <nlohmann/json.hpp>
 
+#include "xllm/core/common/etcd_channel.h"
+#include "xllm/core/common/etcd_member_lease.h"
 #include "xllm/core/common/etcd_utils.h"
+#include "xllm/core/common/etcd_watch_stream.h"
 
 namespace xllm {
+namespace {
+
+// A short point read leaves time for another ownership check before expiry.
+// Create/delete transactions and full member snapshots need more headroom.
+constexpr std::chrono::seconds kLookupTimeout{1};
+constexpr std::chrono::seconds kRegistryTimeout{5};
+
+}  // namespace
 
 EtcdClient::EtcdClient(const std::string& etcd_addr,
                        const std::string& etcd_namespace)
-    : client_(etcd_addr),
+    : client_(etcd_addr, xllm::etcd_channel_arguments()),
+      registry_client_(etcd_addr, xllm::etcd_channel_arguments()),
       etcd_addr_(etcd_addr),
       etcd_namespace_prefix_(normalize_etcd_namespace(etcd_namespace)) {
-  // Match the shortest legal membership lease. A longer keepalive RPC can
-  // still be in flight after that lease expires and delay self-fencing.
-  client_.set_grpc_timeout(
-      std::chrono::seconds(kMinRegistrationLeaseTtlSeconds));
-  auto response = client_.put(namespaced_key("XLLM_PING"), "PING");
-  if (!response.is_ok()) {
-    LOG(FATAL) << "etcd connect to etcd server failed: "
-               << response.error_message();
-  }
+  initialize_timeouts_and_ping();
 }
 
 EtcdClient::EtcdClient(const std::string& etcd_addr,
                        const std::string& username,
                        const std::string& password,
                        const std::string& etcd_namespace)
-    : client_(etcd_addr, username, password),
+    : client_(etcd_addr,
+              username,
+              password,
+              xllm::kEtcdAuthTokenTtlSeconds,
+              xllm::etcd_channel_arguments()),
+      registry_client_(etcd_addr,
+                       username,
+                       password,
+                       xllm::kEtcdAuthTokenTtlSeconds,
+                       xllm::etcd_channel_arguments()),
       etcd_addr_(etcd_addr),
       etcd_namespace_prefix_(normalize_etcd_namespace(etcd_namespace)) {
+  initialize_timeouts_and_ping();
+}
+
+void EtcdClient::initialize_timeouts_and_ping() {
   client_.set_grpc_timeout(
       std::chrono::seconds(kMinRegistrationLeaseTtlSeconds));
-  auto response = client_.put(namespaced_key("XLLM_PING"), "PING");
+  const auto response = client_.put(namespaced_key("XLLM_PING"), "PING");
   if (!response.is_ok()) {
     LOG(FATAL) << "etcd connect to etcd server failed: "
                << response.error_message();
   }
+  client_.set_grpc_timeout(kLookupTimeout);
+  registry_client_.set_grpc_timeout(kRegistryTimeout);
 }
 
 std::string EtcdClient::namespaced_key(const std::string& logical_key) const {
@@ -76,9 +96,7 @@ EtcdClient::~EtcdClient() {
     ownership_thread_.join();
   }
   stop_watch();
-  for (auto& [key, registration] : keep_alives_) {
-    registration.keep_alive->Cancel();
-  }
+  keep_alives_.clear();
 }
 
 void EtcdClient::monitor_registration_ownership() {
@@ -88,80 +106,119 @@ void EtcdClient::monitor_registration_ownership() {
     for (const auto& [key, registration] : keep_alives_) {
       CHECK(!registration.ownership.expired(now))
           << "registration lifecycle=SELF_FENCE reason=OWNERSHIP_DEADLINE "
-          << "key=" << key << " lease_id=" << registration.keep_alive->Lease();
+          << "key=" << key
+          << " lease_id=" << registration.keep_alive->lease_id();
     }
     ownership_cv_.wait_for(
         lock, std::chrono::milliseconds(100), [this]() { return stopping_; });
   }
 }
 
-void EtcdClient::add_watch(const std::string& key_prefix,
-                           Callback callback,
-                           bool recursive,
-                           int64_t from_revision,
-                           WatchDisconnectCallback on_disconnect) {
-  std::lock_guard<std::mutex> lock(watchers_mutex_);
-
-  if (watchers_.find(key_prefix) != watchers_.end()) {
-    watchers_[key_prefix].watcher->Cancel();
-  }
-
-  uint64_t prefix_len = etcd_namespace_prefix_.size();
-  auto watch_cb = [callback, prefix_len](const etcd::Response& response) {
-    callback(response, prefix_len);
+void EtcdClient::watch_prefix(
+    const std::string& prefix,
+    int64_t from_revision,
+    std::function<void(const EtcdWatchEvent&)> changed,
+    std::function<void()> failed) {
+  const size_t ns = etcd_namespace_prefix_.size();
+  auto deliver = [ns, changed = std::move(changed)](
+                     const etcdserverpb::WatchResponse& response) {
+    for (const auto& event : response.events()) {
+      const auto& kv = event.kv();
+      const auto& prev = event.prev_kv();
+      const bool put = event.type() == mvccpb::Event::PUT;
+      const int64_t revision = put && kv.create_revision() > 0
+                                   ? kv.create_revision()
+                                   : kv.mod_revision();
+      changed({put,
+               kv.key().size() >= ns ? kv.key().substr(ns) : "",
+               kv.value(),
+               prev.key().size() >= ns ? prev.key().substr(ns) : "",
+               prev.value(),
+               revision > 0 ? revision : response.header().revision()});
+    }
   };
-  std::unique_ptr<etcd::Watcher> watcher;
-  if (from_revision > 0 || on_disconnect != nullptr) {
-    watcher = std::make_unique<etcd::Watcher>(client_,
-                                              namespaced_key(key_prefix),
-                                              from_revision,
-                                              std::move(watch_cb),
-                                              std::move(on_disconnect),
-                                              recursive);
-  } else {
-    watcher = std::make_unique<etcd::Watcher>(
-        client_, namespaced_key(key_prefix), std::move(watch_cb), recursive);
-  }
-
-  watchers_[key_prefix] = {std::move(watcher), callback};
-}
-
-void EtcdClient::remove_watch(const std::string& key_prefix) {
+  auto watch = std::make_unique<EtcdWatchStream>(
+      client_.grpc_channel(),
+      client_.current_auth_token(),
+      namespaced_key(prefix),
+      from_revision,
+      std::move(deliver),
+      [prefix, from_revision, failed = std::move(failed)](
+          const char* reason, int64_t compact_revision) {
+        LOG_EVERY_N(WARNING, 10)
+            << "prefix_watch prefix=" << prefix << " reason=" << reason
+            << " from_revision=" << from_revision
+            << " compact_revision=" << compact_revision;
+        failed();
+      },
+      true);
   std::lock_guard<std::mutex> lock(watchers_mutex_);
-
-  auto it = watchers_.find(key_prefix);
-  if (it != watchers_.end()) {
-    it->second.watcher->Cancel();
-    watchers_.erase(it);
-  }
+  watchers_[prefix].swap(watch);
 }
 
 void EtcdClient::stop_watch() {
-  std::lock_guard<std::mutex> lock(watchers_mutex_);
-
-  for (auto& pair : watchers_) {
-    pair.second.watcher->Cancel();
+  {
+    std::lock_guard<std::mutex> lock(master_watch_mutex_);
+    master_watch_.reset();
   }
-
-  watchers_.clear();
+  decltype(watchers_) retired;
+  std::lock_guard<std::mutex> lock(watchers_mutex_);
+  watchers_.swap(retired);
 }
 
-bool EtcdClient::get_master_service(const std::string& key,
-                                    std::string* values) {
-  auto response = client_.get(namespaced_key(key));
-  if (!response.is_ok()) {
-    LOG(ERROR) << "etcd get " << key << " failed: " << response.error_message();
-    return false;
+EtcdLookupStatus EtcdClient::get_master_service(const std::string& key,
+                                                std::string* address,
+                                                int64_t* snapshot_revision) {
+  // Keep discovery independent of the longer registration lease timeout.
+  grpc::ClientContext context;
+  const auto token = client_.current_auth_token();
+  if (!token.empty()) {
+    context.AddMetadata("token", token);
   }
-  *values = response.value().as_string();
-  return true;
+  context.set_deadline(std::chrono::system_clock::now() + kLookupTimeout);
+  etcdserverpb::RangeRequest request;
+  request.set_key(namespaced_key(key));
+  etcdserverpb::RangeResponse response;
+  auto stub = etcdserverpb::KV::NewStub(client_.grpc_channel());
+  const auto status = stub->Range(&context, request, &response);
+  if (!status.ok() || response.header().revision() <= 0 ||
+      response.header().revision() == std::numeric_limits<int64_t>::max()) {
+    LOG_EVERY_N(WARNING, 10)
+        << "master_read key=" << key << " grpc_code=" << status.error_code();
+    return EtcdLookupStatus::kError;
+  }
+  *snapshot_revision = response.header().revision();
+  if (response.kvs_size() == 0) {
+    address->clear();
+    return EtcdLookupStatus::kNotFound;
+  }
+  *address = response.kvs(0).value();
+  return EtcdLookupStatus::kFound;
+}
+
+void EtcdClient::watch_master(const std::string& key,
+                              int64_t from_revision,
+                              std::function<void(bool)> notify) {
+  std::lock_guard<std::mutex> lock(master_watch_mutex_);
+  master_watch_ = std::make_unique<EtcdWatchStream>(
+      client_.grpc_channel(),
+      client_.current_auth_token(),
+      namespaced_key(key),
+      from_revision,
+      [notify](const auto&) { notify(false); },
+      [notify, from_revision](const char* reason, int64_t compact_revision) {
+        LOG_EVERY_N(WARNING, 10) << "master_watch reason=" << reason
+                                 << " from_revision=" << from_revision
+                                 << " compact_revision=" << compact_revision;
+        notify(true);
+      });
 }
 
 RegistrationLookupState EtcdClient::lookup_registration(
     const std::string& key) {
   int64_t lease_id = 0;
   int32_t ttl = 0;
-  std::shared_ptr<etcd::KeepAlive> current_keep_alive;
+  std::shared_ptr<xllm::EtcdMemberLease> current_keep_alive;
   std::shared_ptr<std::atomic<bool>> keep_alive_failed;
   std::string expected_value;
   {
@@ -173,7 +230,7 @@ RegistrationLookupState EtcdClient::lookup_registration(
     current_keep_alive = it->second.keep_alive;
     keep_alive_failed = it->second.keep_alive_failed;
     ttl = it->second.ttl;
-    lease_id = current_keep_alive->Lease();
+    lease_id = current_keep_alive->lease_id();
     expected_value = it->second.value;
   }
   const auto response = client_.get(namespaced_key(key));
@@ -206,19 +263,18 @@ RegistrationLookupState EtcdClient::lookup_registration(
       return RegistrationLookupState::kMissing;
     }
   }
-  // A failed KeepAlive stream never restarts itself. Reconnect only the exact
+  // A failed renewal stops the worker. Reconnect only the exact
   // still-owned lease; do not create a new lease/incarnation or revive an
   // expired owner. This is a control-plane operation, not a model retry.
   if (keep_alive_failed->load(std::memory_order_acquire)) {
     auto replacement_failed = std::make_shared<std::atomic<bool>>(false);
-    auto replacement = make_keep_alive(key, ttl, lease_id, replacement_failed);
-    // The background stream waits ttl / 2 before its first refresh. Renew
-    // immediately: a recovered connection can have less than that TTL left.
-    try {
-      replacement->Check();
-    } catch (const std::exception& error) {
-      LOG(ERROR) << "etcd lease reconnect failed, key=" << key
-                 << ", lease_id=" << lease_id << ", error=" << error.what();
+    const auto renewal_started = RegistrationLeaseDeadline::Clock::now();
+    int64_t renewed_ttl = 0;
+    auto replacement =
+        make_keep_alive(key, ttl, lease_id, replacement_failed, &renewed_ttl);
+    if (!replacement) {
+      LOG_EVERY_N(WARNING, 10) << "etcd lease reconnect failed, key=" << key
+                               << ", lease_id=" << lease_id;
       return RegistrationLookupState::kUnavailable;
     }
     {
@@ -226,45 +282,25 @@ RegistrationLookupState EtcdClient::lookup_registration(
       const auto it = keep_alives_.find(key);
       if (it == keep_alives_.end() ||
           it->second.keep_alive != current_keep_alive ||
-          it->second.ownership.expired(
+          !it->second.ownership.refresh(
+              renewal_started,
+              std::chrono::seconds(renewed_ttl),
               RegistrationLeaseDeadline::Clock::now())) {
         return RegistrationLookupState::kMissing;
       }
       it->second.keep_alive = std::move(replacement);
       it->second.keep_alive_failed = std::move(replacement_failed);
     }
-    current_keep_alive->Cancel();
+    current_keep_alive->retire();
     LOG(INFO) << "registration lifecycle=RENEWING key=" << key
               << " lease_id=" << lease_id;
   }
   return RegistrationLookupState::kPresent;
 }
 
-bool EtcdClient::get_all_xservices(const std::string& key_prefix,
-                                   std::vector<std::string>* values) {
-  auto response = client_.ls(namespaced_key(key_prefix));
-  if (!response.is_ok()) {
-    LOG(ERROR) << "etcd get " << key_prefix
-               << " failed: " << response.error_message();
-    return false;
-  }
-
-  if (values == nullptr) {
-    return true;
-  }
-
-  values->clear();
-  values->reserve(response.keys().size());
-  for (int i = 0; i < response.keys().size(); ++i) {
-    values->emplace_back(response.value(i).as_string());
-  }
-
-  return true;
-}
-
 bool EtcdClient::get_prefix_snapshot(const std::string& key_prefix,
                                      EtcdPrefixSnapshot* snapshot) {
-  auto response = client_.ls(namespaced_key(key_prefix));
+  auto response = registry_client_.ls(namespaced_key(key_prefix));
   if (!response.is_ok()) {
     LOG(ERROR) << "etcd ls " << key_prefix
                << " failed: " << response.error_message();
@@ -272,6 +308,10 @@ bool EtcdClient::get_prefix_snapshot(const std::string& key_prefix,
   }
   if (snapshot == nullptr) {
     return true;
+  }
+  if (response.index() <= 0 ||
+      response.index() == std::numeric_limits<int64_t>::max()) {
+    return false;
   }
   snapshot->revision = response.index();
   snapshot->entries.clear();
@@ -311,29 +351,58 @@ EtcdLookupStatus EtcdClient::get_entry(const std::string& key,
   return EtcdLookupStatus::kFound;
 }
 
-std::shared_ptr<etcd::KeepAlive> EtcdClient::make_keep_alive(
+std::shared_ptr<xllm::EtcdMemberLease> EtcdClient::make_keep_alive(
     const std::string& key,
     int32_t ttl,
     int64_t lease_id,
-    const std::shared_ptr<std::atomic<bool>>& failed) {
-  const auto keep_alive_failure = [key, ttl, failed](std::exception_ptr error) {
-    failed->store(true, std::memory_order_release);
-    try {
-      if (error != nullptr) {
-        std::rethrow_exception(error);
-      }
-      LOG(ERROR) << "etcd keepalive stopped without an exception, key=" << key
-                 << ", ttl_seconds=" << ttl;
-    } catch (const std::exception& exception) {
-      LOG(ERROR) << "etcd keepalive failed, key=" << key
-                 << ", ttl_seconds=" << ttl << ", error=" << exception.what();
-    } catch (...) {
-      LOG(ERROR) << "etcd keepalive failed with an unknown exception, key="
-                 << key << ", ttl_seconds=" << ttl;
+    const std::shared_ptr<std::atomic<bool>>& failed,
+    int64_t* renewed_ttl) {
+  return EtcdMemberLease::start(
+      client_.grpc_channel(),
+      client_.current_auth_token(),
+      ttl,
+      lease_id,
+      [key, ttl, failed, wakeup = registration_wakeup_] {
+        failed->store(true, std::memory_order_release);
+        LOG(WARNING) << "etcd keepalive failed, key=" << key
+                     << ", ttl_seconds=" << ttl;
+        if (wakeup) {
+          wakeup();
+        }
+      },
+      renewed_ttl);
+}
+
+bool EtcdClient::create_registration(const std::string& key,
+                                     const std::string& value,
+                                     int64_t lease_id,
+                                     int64_t* registration_revision) {
+  const auto full_key = namespaced_key(key);
+  etcdv3::Transaction transaction;
+  transaction.add_compare_create(full_key, 0);
+  transaction.add_success_put(full_key, value, lease_id);
+  const auto response = registry_client_.txn(transaction);
+  int64_t revision = response.is_ok() ? response.index() : 0;
+  if (!response.is_ok()) {
+    // The server may have committed before the reply was lost. Accept
+    // only this grant's original create, never another owner's key.
+    const auto read = client_.get(full_key);
+    if (!read.is_ok() || read.value().lease() != lease_id ||
+        read.value().as_string() != value ||
+        read.value().created_index() <= 0 ||
+        read.value().created_index() != read.value().modified_index()) {
+      LOG(ERROR) << "etcd create " << key
+                 << " failed: " << response.error_message();
+      return false;
     }
-  };
-  return std::make_shared<etcd::KeepAlive>(
-      client_, keep_alive_failure, ttl, lease_id);
+    revision = read.value().created_index();
+    LOG(INFO) << "registration outcome=CONFIRMED_AFTER_ERROR key=" << key
+              << " lease_id=" << lease_id << " revision=" << revision;
+  }
+  if (registration_revision != nullptr) {
+    *registration_revision = revision;
+  }
+  return true;
 }
 
 bool EtcdClient::register_instance(const std::string& key,
@@ -343,26 +412,16 @@ bool EtcdClient::register_instance(const std::string& key,
   const auto registration_started = RegistrationLeaseDeadline::Clock::now();
   auto failed = std::make_shared<std::atomic<bool>>(false);
   auto keep_alive = make_keep_alive(key, ttl, /*lease_id=*/0, failed);
-  if (keep_alive->Lease() <= 0 || failed->load(std::memory_order_acquire)) {
+  if (!keep_alive || failed->load(std::memory_order_acquire)) {
     LOG(ERROR) << "etcd lease grant failed, key=" << key;
-    keep_alive->Cancel();
     return false;
   }
-  etcdv3::Transaction transaction;
-  transaction.add_compare_create(namespaced_key(key), 0);
-  transaction.add_success_put(namespaced_key(key), value, keep_alive->Lease());
-  auto response = client_.txn(transaction);
-  if (!response.is_ok()) {
-    LOG(ERROR) << "etcd create " << key
-               << " failed: " << response.error_message();
-    keep_alive->Cancel();
+  if (!create_registration(
+          key, value, keep_alive->lease_id(), registration_revision)) {
     return false;
-  }
-  if (registration_revision != nullptr) {
-    *registration_revision = response.index();
   }
 
-  std::shared_ptr<etcd::KeepAlive> old_keep_alive;
+  std::shared_ptr<xllm::EtcdMemberLease> old_keep_alive;
   {
     std::lock_guard<std::mutex> lock(keep_alives_mutex_);
     auto it = keep_alives_.find(key);
@@ -383,14 +442,14 @@ bool EtcdClient::register_instance(const std::string& key,
     }
   }
   if (old_keep_alive != nullptr) {
-    old_keep_alive->Cancel();
+    old_keep_alive->retire();
   }
 
   return true;
 }
 
 bool EtcdClient::withdraw_registration(const std::string& key) {
-  std::shared_ptr<etcd::KeepAlive> keep_alive;
+  std::shared_ptr<xllm::EtcdMemberLease> keep_alive;
   {
     std::lock_guard<std::mutex> lock(keep_alives_mutex_);
     auto it = keep_alives_.find(key);
@@ -402,9 +461,9 @@ bool EtcdClient::withdraw_registration(const std::string& key) {
     ownership_cv_.notify_all();
   }
   if (keep_alive != nullptr) {
-    keep_alive->Cancel();
+    keep_alive->retire();
   }
-  auto response = client_.rm(namespaced_key(key));
+  auto response = registry_client_.rm(namespaced_key(key));
   if (!response.is_ok()) {
     LOG(ERROR) << "etcd withdraw " << key
                << " failed: " << response.error_message();

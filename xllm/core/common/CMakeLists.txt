@@ -6,7 +6,11 @@ cc_library(
   HDRS
     bounded_retry.h
     constants.h
+    control_plane_status.h
+    etcd_channel.h
     etcd_client.h
+    etcd_watch_stream.h
+    etcd_member_lease.h
     etcd_schema.h
     registration_lifecycle.h
     global_flags.h
@@ -52,4 +56,9 @@ cc_library(
 )
 
 target_link_libraries(common PRIVATE OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf)
-add_dependencies(common brpc-static)
+target_include_directories(common PRIVATE
+  ${CMAKE_BINARY_DIR}/third_party/etcd_cpp_apiv3/proto/gen
+  ${CMAKE_BINARY_DIR}/third_party/etcd_cpp_apiv3/proto/gen/proto)
+target_compile_definitions(common PRIVATE WITH_GRPC_CHANNEL_CLASS)
+target_link_libraries(common PRIVATE gRPC::grpc++)
+add_dependencies(common brpc-static protobuf_generates)

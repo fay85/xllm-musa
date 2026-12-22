@@ -28,9 +28,11 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 #include "common/bounded_retry.h"
 #include "common/metrics.h"
+#include "core/common/control_plane_status.h"
 #include "core/common/etcd_schema.h"
 #include "core/common/instance_name.h"
 #include "core/common/public_error.h"
@@ -506,10 +508,17 @@ bool XServiceClient::init(const std::string& etcd_addr,
     }
   }
 
-  // connect master xllm_service
+  registration_wakeup_ = std::make_shared<RegistrationWakeup>();
+  etcd_client_->set_registration_wakeup([wake = registration_wakeup_] {
+    std::lock_guard<std::mutex> lock(wake->mutex);
+    wake->pending = true;
+    wake->cv.notify_one();
+  });
+  int64_t master_revision = 0;
   while (!exited_.load()) {
-    if (etcd_client_->get_master_service(master_service_key_,
-                                         &master_xservice_addr_)) {
+    if (etcd_client_->get_master_service(
+            master_service_key_, &master_xservice_addr_, &master_revision) ==
+        EtcdLookupStatus::kFound) {
       break;
     }
     LOG(ERROR) << "Master service not set, wait 2s!";
@@ -534,15 +543,10 @@ bool XServiceClient::init(const std::string& etcd_addr,
     return false;
   }
 
-  // Get and connect to all existing xllm_service instances.
-  std::vector<std::string> all_services;
-  if (etcd_client_->get_all_xservices(xservices_key_prefix_, &all_services)) {
-    for (const auto& service_addr : all_services) {
-      if (service_addr != master_xservice_addr_ &&
-          check_instance_name(service_addr)) {
-        connect_to_xservice(service_addr);
-      }
-    }
+  // Failure to list peers is recoverable. A failed read cannot be treated
+  // as an empty list, or it would drop every cached peer during an outage.
+  if (!sync_service_members(true)) {
+    member_disconnected_ = true;
   }
 
   block_manager_pool_ = block_manager_pool;
@@ -553,19 +557,17 @@ bool XServiceClient::init(const std::string& etcd_addr,
   reconcile_thread_ = std::make_unique<std::thread>(
       &XServiceClient::reconcile_registration_loop, this);
 
-  // watch master xllm_service change
-  auto master_func = [this](const etcd::Response& response,
-                            uint64_t prefix_len) {
-    handle_master_service_watch(response, prefix_len);
-  };
-  etcd_client_->add_watch(master_service_key_, master_func);
+  start_master_watch(master_revision);
+  // Use the immutable init argument. Registration can later replace the
+  // instance name while the discovery thread is running.
+  const auto interval =
+      std::chrono::seconds(30) +
+      std::chrono::milliseconds(std::hash<std::string>{}(instance_name) % 3000);
+  master_thread_ =
+      std::thread(&XServiceClient::reconcile_master_loop, this, interval);
 
-  // watch all xllm_service changes
-  auto xservices_func = [this](const etcd::Response& response,
-                               uint64_t prefix_len) {
-    handle_xservices_watch(response, prefix_len);
-  };
-  etcd_client_->add_watch(xservices_key_prefix_, xservices_func);
+  member_thread_ =
+      std::thread(&XServiceClient::reconcile_service_members, this, interval);
 
   initialize_done_ = true;
   return true;
@@ -606,6 +608,7 @@ void XServiceClient::watch_prefill_instances() {
 }
 
 bool XServiceClient::sync_and_watch_prefill_instances(bool is_resync) {
+  std::lock_guard<std::mutex> sync_lock(prefill_sync_mutex_);
   std::shared_ptr<EtcdClient> etcd;
   std::shared_ptr<WatchResyncState> resync_state;
   {
@@ -615,16 +618,9 @@ bool XServiceClient::sync_and_watch_prefill_instances(bool is_resync) {
   if (etcd == nullptr || exited_.load() || !initialize_done_.load()) {
     return false;
   }
-  uint64_t watch_generation = 0;
-  {
-    resync_state = watch_resync_state_;
-    if (resync_state != nullptr) {
-      std::lock_guard<std::mutex> state_lock(resync_state->mutex);
-      if (resync_state->stopped) {
-        return false;
-      }
-      watch_generation = ++resync_state->generation;
-    }
+  resync_state = watch_resync_state_;
+  if (resync_state == nullptr) {
+    return false;
   }
 
   constexpr const char* kPrefixes[2] = {etcd_schema::kPrefillInstancePrefix,
@@ -637,6 +633,16 @@ bool XServiceClient::sync_and_watch_prefill_instances(bool is_resync) {
     }
   }
 
+  // Keep the old callbacks usable if either snapshot fails. New streams
+  // replay any transitions concurrent with the reads.
+  uint64_t watch_generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(resync_state->mutex);
+    if (resync_state->stopped || exited_.load()) {
+      return false;
+    }
+    watch_generation = ++resync_state->generation;
+  }
   std::unordered_map<std::string, PrefillRegistration> live_peers;
   int64_t min_snapshot_revision = 0;
   for (size_t i = 0; i < 2; ++i) {
@@ -687,33 +693,30 @@ bool XServiceClient::sync_and_watch_prefill_instances(bool is_resync) {
 
   for (size_t i = 0; i < 2; ++i) {
     const std::string key_prefix(kPrefixes[i]);
-    const int64_t from_revision =
-        snapshots[i].revision > 0 ? snapshots[i].revision + 1 : -1;
-    WatchDisconnectCallback on_disconnect;
-    if (resync_state != nullptr) {
-      on_disconnect = [resync_state, watch_generation](bool cancelled) {
-        if (cancelled) {
-          return;
-        }
-        std::lock_guard<std::mutex> state_lock(resync_state->mutex);
-        if (resync_state->stopped ||
-            resync_state->generation != watch_generation) {
-          return;
-        }
-        resync_state->resync_requested = true;
-        resync_state->cv.notify_one();
-      };
-    }
-    etcd->add_watch(
+    etcd->watch_prefix(
         key_prefix,
-        [this, key_prefix, watch_generation](const etcd::Response& response,
-                                             uint64_t prefix_len) {
-          handle_prefill_instances_watch(
-              key_prefix, watch_generation, response, prefix_len);
+        snapshots[i].revision + 1,
+        [this, key_prefix, resync_state, watch_generation](
+            const EtcdWatchEvent& event) {
+          {
+            std::lock_guard<std::mutex> lock(resync_state->mutex);
+            if (resync_state->stopped ||
+                resync_state->generation != watch_generation) {
+              return;
+            }
+          }
+          handle_prefill_instance_event(key_prefix,
+                                        event.is_put,
+                                        event.key,
+                                        event.value,
+                                        event.previous_key,
+                                        event.previous_value,
+                                        0,
+                                        event.revision);
         },
-        /*recursive=*/true,
-        from_revision,
-        std::move(on_disconnect));
+        [this, watch_generation] {
+          schedule_prefill_watch_resync(watch_generation);
+        });
   }
   return true;
 }
@@ -744,7 +747,7 @@ void XServiceClient::prefill_watch_resync_loop() {
   while (!exited_.load()) {
     {
       std::unique_lock<std::mutex> state_lock(resync_state->mutex);
-      resync_state->cv.wait(state_lock, [&] {
+      resync_state->cv.wait_for(state_lock, std::chrono::seconds(30), [&] {
         return resync_state->stopped || resync_state->resync_requested ||
                exited_.load();
       });
@@ -755,17 +758,14 @@ void XServiceClient::prefill_watch_resync_loop() {
     }
     LOG(WARNING)
         << "Resyncing etcd Prefill/Mix watch after stream interruption";
-    if (!sync_and_watch_prefill_instances(/*is_resync=*/true) &&
-        !exited_.load()) {
-      std::unique_lock<std::mutex> state_lock(resync_state->mutex);
-      resync_state->cv.wait_for(
-          state_lock, std::chrono::milliseconds(500), [&] {
-            return resync_state->stopped || exited_.load();
-          });
-      if (!resync_state->stopped && !exited_.load()) {
-        resync_state->resync_requested = true;
-      }
-    }
+    const bool ok = sync_and_watch_prefill_instances(/*is_resync=*/true);
+    // Bound the rebuild rate when etcd closes a just-created stream. Do
+    // not consume a disconnect reported by the replacement during this wait.
+    std::unique_lock<std::mutex> state_lock(resync_state->mutex);
+    resync_state->resync_requested |= !ok;
+    resync_state->cv.wait_for(state_lock, std::chrono::milliseconds(500), [&] {
+      return resync_state->stopped || exited_.load();
+    });
   }
 }
 
@@ -813,19 +813,29 @@ void XServiceClient::stop_background_workers_locked() {
     exited_.store(true, std::memory_order_release);
   }
   kv_event_wait_cv_.notify_all();
+  member_cv_.notify_all();
+  master_cv_.notify_all();
+  if (registration_wakeup_) {
+    std::lock_guard<std::mutex> lock(registration_wakeup_->mutex);
+    registration_wakeup_->cv.notify_one();
+  }
+  if (member_thread_.joinable()) {
+    member_thread_.join();
+  }
+  if (master_thread_.joinable()) {
+    master_thread_.join();
+  }
   if (watch_resync_state_ != nullptr) {
     std::lock_guard<std::mutex> state_lock(watch_resync_state_->mutex);
     watch_resync_state_->stopped = true;
     watch_resync_state_->cv.notify_all();
-  }
-  if (etcd_client_ != nullptr) {
-    etcd_client_->stop_watch();
   }
   if (prefill_watch_resync_thread_ &&
       prefill_watch_resync_thread_->joinable()) {
     prefill_watch_resync_thread_->join();
   }
   if (etcd_client_ != nullptr) {
+    std::lock_guard<std::mutex> sync_lock(prefill_sync_mutex_);
     etcd_client_->stop_watch();
   }
   if (heartbeat_thread_ && heartbeat_thread_->joinable()) {
@@ -843,6 +853,12 @@ void XServiceClient::stop_background_workers_locked() {
     PrefixCacheJournal::instance()->publish_cleared();
     PrefixCacheJournal::instance()->set_publishing_enabled(false);
   }
+  service_members_.clear();
+  member_disconnected_ = false;
+  member_changed_ = false;
+  master_refresh_reason_.clear();
+  master_event_ = false;
+  master_disconnected_ = false;
   heartbeat_thread_.reset();
   reconcile_thread_.reset();
   kv_event_thread_.reset();
@@ -1005,16 +1021,20 @@ bool XServiceClient::reconcile_registration() {
 }
 
 void XServiceClient::reconcile_registration_loop() {
+  const auto wake = registration_wakeup_;
   while (!exited_.load()) {
     const auto interval = std::chrono::milliseconds(static_cast<int64_t>(
         ::xllm::DistributedConfig::get_instance().heart_beat_interval() *
         1000));
-    std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
-    if (kv_event_wait_cv_.wait_for(
-            lock, interval, [this]() { return exited_.load(); })) {
-      break;
+    {
+      std::unique_lock<std::mutex> lock(wake->mutex);
+      wake->cv.wait_for(
+          lock, interval, [&] { return wake->pending || exited_.load(); });
+      if (exited_.load()) {
+        break;
+      }
+      wake->pending = false;
     }
-    lock.unlock();
     if (!register_done_.load()) continue;
 
     if (!reconcile_registration()) {
@@ -1368,6 +1388,8 @@ void XServiceClient::kv_event_loop() {
       COUNTER_INC(kv_event_publish_failures_total);
       const FailureObservation observation =
           failure_episode.record_failure(failure.reason);
+      note_master_failure(
+          failure.reason, failure.detail, observation.consecutive_failures);
       log_control_plane_failure("KV_EVENT", master_addr, failure, observation);
       std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
       kv_event_wait_cv_.wait_for(
@@ -1567,6 +1589,8 @@ void XServiceClient::heartbeat() {
           control_plane_failure(issued, cntl, resp);
       const FailureObservation observation =
           failure_episode.record_failure(failure.reason);
+      note_master_failure(
+          failure.reason, failure.detail, observation.consecutive_failures);
       log_control_plane_failure("HEARTBEAT", master_addr, failure, observation);
     }
   }
@@ -1896,163 +1920,214 @@ void XServiceClient::disconnect_xservice(const std::string& xservice_addr) {
   }
 }
 
-void XServiceClient::handle_master_service_watch(const etcd::Response& response,
-                                                 const uint64_t& prefix_len) {
-  if (response.events().empty() || exited_.load()) {
+void XServiceClient::note_master_failure(const std::string& reason,
+                                         const std::string& detail,
+                                         uint64_t consecutive_failures) {
+  // Admission and incarnation rejections do not imply a stale master.
+  // Older Services sent this KV rejection as prose. Keep accepting it
+  // until the supported Service versions all emit kNotCurrentMaster.
+  static constexpr char kLegacyKvRejection[] =
+      "KV events are accepted only by the current master";
+  const bool rejected = reason == "REMOTE_REJECTED";
+  if (rejected && detail != kNotCurrentMaster && detail != kLegacyKvRejection) {
     return;
   }
+  if (!rejected && consecutive_failures < 3) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(kv_event_wait_mutex_);
+  master_refresh_reason_ = rejected ? kNotCurrentMaster : reason;
+  master_cv_.notify_one();
+}
 
-  for (const auto& event : response.events()) {
-    if (event.event_type() == etcd::Event::EventType::PUT) {
-      auto new_master_addr = event.kv().as_string();
-
-      {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        if (master_xservice_addr_.compare(new_master_addr) == 0) {
-          continue;
+void XServiceClient::start_master_watch(int64_t snapshot_revision) {
+  etcd_client_->watch_master(
+      master_service_key_, snapshot_revision + 1, [this](bool disconnected) {
+        std::lock_guard<std::mutex> lock(kv_event_wait_mutex_);
+        if (disconnected) {
+          master_disconnected_ = true;
+        } else {
+          master_event_ = true;
         }
+        master_cv_.notify_one();
+      });
+  VLOG(1) << "master_watch from_revision=" << snapshot_revision + 1;
+}
 
-        LOG(INFO) << "Master service changed from " << master_xservice_addr_
-                  << " to " << new_master_addr;
+bool XServiceClient::refresh_master(const std::string& trigger,
+                                    bool rebuild,
+                                    bool* changed) {
+  std::string address;
+  int64_t revision = 0;
+  const auto status = etcd_client_->get_master_service(
+      master_service_key_, &address, &revision);
+  if (status == EtcdLookupStatus::kError || exited_.load()) {
+    return false;
+  }
+  if (status == EtcdLookupStatus::kFound && !connect_to_xservice(address)) {
+    return false;
+  }
+  {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    *changed = address != master_xservice_addr_;
+    if (*changed) {
+      LOG(INFO) << "master_refresh trigger=" << trigger
+                << " revision=" << revision
+                << " previous=" << master_xservice_addr_
+                << " current=" << address;
+      master_xservice_addr_ = address;
+    }
+  }
+  if (!*changed) {
+    VLOG(2) << "master_refresh trigger=" << trigger << " revision=" << revision
+            << " outcome=UNCHANGED";
+  }
+  if (rebuild) {
+    LOG(INFO) << "master_watch outcome=REBUILD from_revision=" << revision + 1;
+    start_master_watch(revision);
+  }
+  return true;
+}
 
-        master_xservice_addr_ = new_master_addr;
-      }
-
-      if (!connect_to_xservice(new_master_addr)) {
-        LOG(ERROR) << "Failed to connect to new master: " << new_master_addr;
-      }
-    } else if (event.event_type() == etcd::Event::EventType::DELETE_) {
-      std::unique_lock<std::shared_mutex> lock(mutex_);
-      if (!master_xservice_addr_.empty()) {
-        LOG(WARNING) << "Master service key deleted, clear cached master addr: "
-                     << master_xservice_addr_;
-        master_xservice_addr_.clear();
-      }
+void XServiceClient::reconcile_master_loop(std::chrono::milliseconds interval) {
+  using Clock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+  const BoundedRetryBackoff backoff({1s, 30s});
+  auto periodic = Clock::now() + interval;
+  auto allowed = Clock::now();
+  uint32_t failures = 0;
+  std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
+  while (!exited_.load()) {
+    const bool pending =
+        master_disconnected_ || !master_refresh_reason_.empty();
+    const auto deadline = pending ? std::min(allowed, periodic) : periodic;
+    // Real key changes bypass the failure cooldown, including the PUT that
+    // follows a temporary election gap. Periodic reads survive silent loss.
+    if (!master_event_ && Clock::now() < deadline) {
+      master_cv_.wait_until(lock, deadline);
+      continue;
+    }
+    const bool rebuild = std::exchange(master_disconnected_, false);
+    const bool event = std::exchange(master_event_, false);
+    std::string trigger = std::exchange(master_refresh_reason_, "");
+    if (event || rebuild) {
+      trigger = rebuild ? "REBUILD" : "WATCH";
+    } else if (trigger.empty()) {
+      trigger = "PERIODIC";
+    }
+    lock.unlock();
+    bool changed = false;
+    const bool ok = refresh_master(trigger, rebuild, &changed);
+    lock.lock();
+    const auto now = Clock::now();
+    periodic = now + interval;
+    if (!ok) {
+      master_disconnected_ |= rebuild;
+      master_refresh_reason_ = "RETRY";
+    }
+    if (ok && (changed || event || trigger == "PERIODIC")) {
+      failures = 0;
+      allowed = now;
+    } else {
+      allowed = now + backoff.delay(++failures).value_or(30s);
     }
   }
 }
 
-void XServiceClient::handle_xservices_watch(const etcd::Response& response,
-                                            const uint64_t& prefix_len) {
-  if (response.events().empty() || exited_.load()) {
-    return;
+bool XServiceClient::sync_service_members(bool rebuild) {
+  EtcdPrefixSnapshot snapshot;
+  if (!etcd_client_->get_prefix_snapshot(xservices_key_prefix_, &snapshot) ||
+      exited_.load()) {
+    return false;
   }
-
-  for (const auto& event : response.events()) {
-    std::string event_key;
-    std::string service_addr;
-    if (event.event_type() == etcd::Event::EventType::PUT) {
-      if (event.has_kv()) {
-        event_key = event.kv().key().substr(prefix_len);
-        service_addr = event.kv().as_string();
-      }
-    } else if (event.event_type() == etcd::Event::EventType::DELETE_) {
-      if (event.has_prev_kv()) {
-        event_key = event.prev_kv().key().substr(prefix_len);
-        service_addr = event.prev_kv().as_string();
-      }
-      if (service_addr.empty() && event.has_kv()) {
-        if (event_key.empty()) {
-          event_key = event.kv().key().substr(prefix_len);
+  std::unordered_set<std::string> live;
+  for (const auto& entry : snapshot.entries) {
+    // The default Router prefix also contains the master identity.
+    if (entry.key == master_service_key_) {
+      continue;
+    }
+    if (entry.key != xservices_key_prefix_ + entry.value ||
+        !check_instance_name(entry.value)) {
+      LOG_EVERY_N(WARNING, 100)
+          << "service_member_sync outcome=INVALID_REGISTRATION prefix="
+          << xservices_key_prefix_ << " revision=" << snapshot.revision
+          << " mod_revision=" << entry.mod_revision;
+      continue;
+    }
+    live.insert(entry.value);
+    if (!connect_to_xservice(entry.value, /*quiet=*/true)) {
+      LOG_EVERY_N(WARNING, 10)
+          << "service_member_connect outcome=FAILED peer=" << entry.value;
+    }
+  }
+  std::vector<std::string> removed;
+  {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (const auto& peer : service_members_) {
+      // A membership DELETE has no authority to revoke the master channel
+      // or a channel created solely for a request's explicit return address.
+      if (peer != master_xservice_addr_ && !live.contains(peer)) {
+        xservice_stubs_.erase(peer);
+        if (xservice_channels_.erase(peer) != 0) {
+          removed.push_back(peer);
         }
-        service_addr = event.kv().as_string();
       }
     }
-
-    if (xservices_key_prefix_ == etcd_schema::kDefaultRouterMemberPrefix &&
-        (event_key == etcd_schema::kDefaultMasterServiceName ||
-         event_key == etcd_schema::kDefaultMasterServiceKey)) {
-      continue;
-    }
-
-    if (service_addr.empty() && !event_key.empty() &&
-        event_key.rfind(xservices_key_prefix_, 0) == 0) {
-      service_addr = event_key.substr(xservices_key_prefix_.size());
-    }
-
-    if (service_addr.empty()) {
-      continue;
-    }
-
-    if (!check_instance_name(service_addr)) {
-      continue;
-    }
-
-    if (event.event_type() == etcd::Event::EventType::PUT) {
-      std::string master_xservice_addr;
-      {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        master_xservice_addr = master_xservice_addr_;
-      }
-
-      if (service_addr != master_xservice_addr) {
-        connect_to_xservice(service_addr);
-      }
-    } else if (event.event_type() == etcd::Event::EventType::DELETE_) {
-      disconnect_xservice(service_addr);
-    }
+    service_members_.swap(live);
   }
+  for (const auto& peer : removed) {
+    VLOG(1) << "service_member_sync outcome=REMOVED peer=" << peer
+            << " revision=" << snapshot.revision;
+  }
+  if (rebuild) {
+    etcd_client_->watch_prefix(
+        xservices_key_prefix_,
+        snapshot.revision + 1,
+        [this](const EtcdWatchEvent&) {
+          std::lock_guard<std::mutex> lock(kv_event_wait_mutex_);
+          member_changed_ = true;
+          member_cv_.notify_one();
+        },
+        [this] {
+          std::lock_guard<std::mutex> lock(kv_event_wait_mutex_);
+          member_disconnected_ = true;
+          member_cv_.notify_one();
+        });
+    LOG(INFO) << "service_member_watch outcome=INSTALLED from_revision="
+              << snapshot.revision + 1
+              << " members=" << service_members_.size();
+  }
+  return true;
 }
 
-void XServiceClient::handle_prefill_instances_watch(
-    const std::string& key_prefix,
-    uint64_t watch_generation,
-    const etcd::Response& response,
-    const uint64_t& prefix_len) {
-  if (exited_.load()) {
-    return;
-  }
-  if (!response.is_ok() || response.compact_revision() > 0) {
-    LOG(WARNING) << "Etcd Prefill/Mix watch error or compaction on prefix="
-                 << key_prefix << ", error_code=" << response.error_code()
-                 << ", error_message=" << response.error_message()
-                 << ", compact_revision=" << response.compact_revision();
-    schedule_prefill_watch_resync(watch_generation);
-    return;
-  }
-  if (response.events().empty()) {
-    return;
-  }
-
-  for (const auto& event : response.events()) {
-    if (event.event_type() == etcd::Event::EventType::PUT) {
-      int64_t event_revision = 0;
-      if (event.has_kv()) {
-        event_revision = event.kv().created_index() > 0
-                             ? event.kv().created_index()
-                             : event.kv().modified_index();
-      }
-      if (event_revision <= 0) {
-        event_revision = response.index();
-      }
-      handle_prefill_instance_event(
-          key_prefix,
-          /*is_put=*/true,
-          event.has_kv() ? event.kv().key() : std::string(),
-          event.has_kv() ? event.kv().as_string() : std::string(),
-          /*prev_raw_key=*/"",
-          /*prev_payload=*/"",
-          prefix_len,
-          event_revision);
-    } else if (event.event_type() == etcd::Event::EventType::DELETE_) {
-      int64_t event_revision = 0;
-      if (event.has_kv() && event.kv().modified_index() > 0) {
-        event_revision = event.kv().modified_index();
-      } else if (response.index() > 0) {
-        event_revision = response.index();
-      } else if (event.has_prev_kv()) {
-        event_revision = event.prev_kv().modified_index();
-      }
-      handle_prefill_instance_event(
-          key_prefix,
-          /*is_put=*/false,
-          event.has_kv() ? event.kv().key() : std::string(),
-          event.has_kv() ? event.kv().as_string() : std::string(),
-          event.has_prev_kv() ? event.prev_kv().key() : std::string(),
-          event.has_prev_kv() ? event.prev_kv().as_string() : std::string(),
-          prefix_len,
-          event_revision);
+void XServiceClient::reconcile_service_members(
+    std::chrono::milliseconds interval) {
+  using Clock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+  auto due = Clock::now() + interval;
+  auto allowed = Clock::now();
+  std::unique_lock<std::mutex> lock(kv_event_wait_mutex_);
+  while (!exited_.load()) {
+    const bool pending = member_changed_ || member_disconnected_;
+    const auto deadline = pending ? allowed : due;
+    if (Clock::now() < deadline) {
+      member_cv_.wait_until(lock, deadline);
+      continue;
     }
+    const bool rebuild = std::exchange(member_disconnected_, false);
+    member_changed_ = false;
+    lock.unlock();
+    const bool ok = sync_service_members(rebuild);
+    lock.lock();
+    if (!ok) {
+      member_disconnected_ |= rebuild;
+      member_changed_ = true;
+    }
+    // Coalesce bursts of membership changes and pace failed opens, even
+    // when the server accepts a new stream and immediately closes it.
+    const auto now = Clock::now();
+    allowed = now + (rebuild || !ok ? 1s : 100ms);
+    due = now + interval;
   }
 }
 

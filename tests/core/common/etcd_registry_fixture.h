@@ -27,6 +27,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -55,6 +56,8 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
     READY,
     REGISTRATION_FAILURE,
     MASTER_UNAVAILABLE,
+    STALL_WATCH_PROGRESS,
+    STALL_FIRST_RENEWAL,
   };
 
   explicit FakeRegistry(Mode mode = Mode::READY) : mode_(mode) {
@@ -96,10 +99,21 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
     int64_t start_revision = 0;
   };
 
+  const std::string& master_key() const { return master_key_; }
+
   std::vector<RecordedWatch> recorded_watches() const {
     std::lock_guard<std::mutex> lock(watch_mutex_);
     return recorded_watches_;
   }
+
+  // Simulate a leader change with a live stream that loses its notification.
+  void change_master_silently(const std::string& address) {
+    std::lock_guard<std::mutex> lock(values_mutex_);
+    master_override_ = address;
+    ++revision_;
+  }
+
+  void lose_next_create_reply() { lose_create_reply_.store(true); }
 
   void drop_active_watches() {
     std::lock_guard<std::mutex> lock(watch_mutex_);
@@ -131,13 +145,11 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
         return grpc::Status(grpc::StatusCode::NOT_FOUND,
                             "The test master is unavailable.");
       }
-      {
-        std::lock_guard<std::mutex> lock(values_mutex_);
-        response->mutable_header()->set_revision(revision_);
-      }
+      std::lock_guard<std::mutex> lock(values_mutex_);
+      response->mutable_header()->set_revision(revision_);
       auto* value = response->add_kvs();
       value->set_key(master_key_);
-      value->set_value(endpoint_);
+      value->set_value(master_override_.empty() ? endpoint_ : master_override_);
       response->set_count(1);
       return grpc::Status::OK;
     }
@@ -235,6 +247,10 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
       value.set_mod_revision(rev);
       response->add_responses()->mutable_response_put();
     }
+    if (lose_create_reply_.exchange(false)) {
+      return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED,
+                          "Registration committed but response was lost");
+    }
     response->set_succeeded(true);
     response->mutable_header()->set_revision(rev);
     return grpc::Status::OK;
@@ -255,13 +271,25 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
     return grpc::Status::OK;
   }
 
+  int32_t renewal_attempts() const { return renewal_attempts_.load(); }
+
   grpc::Status LeaseKeepAlive(
-      grpc::ServerContext* /*unused*/,
+      grpc::ServerContext* context,
       grpc::ServerReaderWriter<etcdserverpb::LeaseKeepAliveResponse,
                                etcdserverpb::LeaseKeepAliveRequest>* stream)
       override {
     etcdserverpb::LeaseKeepAliveRequest request;
     while (stream->Read(&request)) {
+      if (++renewal_attempts_ == 1 && mode_ == Mode::STALL_FIRST_RENEWAL) {
+        // Allow the RPC deadline to cancel a read on a connected stream.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!context->IsCancelled() &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return grpc::Status::CANCELLED;
+      }
       int64_t ttl = 0;
       {
         std::lock_guard<std::mutex> lock(values_mutex_);
@@ -325,6 +353,10 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
 
     etcdserverpb::WatchRequest request;
     while (stream->Read(&request)) {
+      if (request.has_progress_request() &&
+          mode_ == Mode::STALL_WATCH_PROGRESS) {
+        continue;
+      }
       if (request.has_create_request()) {
         std::lock_guard<std::mutex> lock(watch_mutex_);
         recorded_watches_.push_back(
@@ -336,7 +368,7 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
         std::lock_guard<std::mutex> lock(values_mutex_);
         response.mutable_header()->set_revision(revision_);
       }
-      response.set_created(true);
+      response.set_created(request.has_create_request());
       response.set_watch_id(1);
       if (!stream->Write(response)) {
         break;
@@ -412,6 +444,7 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
   const Mode mode_;
   std::string endpoint_;
   std::string master_key_;
+  std::string master_override_;
   std::unique_ptr<grpc::Server> server_;
   mutable std::mutex values_mutex_;
   int64_t revision_ = 1;
@@ -420,6 +453,8 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
   std::vector<RecordedWatch> recorded_watches_;
   std::vector<grpc::ServerContext*> active_watch_contexts_;
   std::atomic<int32_t> attempts_{0};
+  std::atomic<int32_t> renewal_attempts_{0};
+  std::atomic<bool> lose_create_reply_{false};
   std::promise<void> first_attempt_;
   tests::ScopedEnvironmentVariable no_grpc_proxy_guard_{"no_grpc_proxy"};
   tests::ScopedEnvironmentVariable etcd_username_guard_{"ETCD_USERNAME"};

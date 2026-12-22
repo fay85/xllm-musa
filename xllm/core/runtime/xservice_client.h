@@ -17,6 +17,7 @@ limitations under the License.
 #include <brpc/channel.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,7 @@ limitations under the License.
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -107,14 +109,14 @@ class XServiceClient {
   void schedule_prefill_watch_resync(uint64_t expected_generation = 0);
   void prefill_watch_resync_loop();
 
-  void handle_master_service_watch(const etcd::Response& response,
-                                   const uint64_t& prefix_len);
-  void handle_xservices_watch(const etcd::Response& response,
-                              const uint64_t& prefix_len);
-  void handle_prefill_instances_watch(const std::string& key_prefix,
-                                      uint64_t watch_generation,
-                                      const etcd::Response& response,
-                                      const uint64_t& prefix_len);
+  void note_master_failure(const std::string& reason,
+                           const std::string& detail,
+                           uint64_t consecutive_failures);
+  void start_master_watch(int64_t snapshot_revision);
+  void reconcile_master_loop(std::chrono::milliseconds interval);
+  bool refresh_master(const std::string& trigger, bool rebuild, bool* changed);
+  bool sync_service_members(bool rebuild);
+  void reconcile_service_members(std::chrono::milliseconds interval);
   void handle_prefill_instance_event(const std::string& key_prefix,
                                      bool is_put,
                                      const std::string& raw_key,
@@ -183,7 +185,26 @@ class XServiceClient {
   std::unordered_map<std::string,
                      std::unique_ptr<xllm_service::proto::XllmRpcService_Stub>>
       xservice_stubs_;
+  // Only the discovery worker publishes addresses after startup. RPC and
+  // watch callbacks coalesce hints under kv_event_wait_mutex_ without I/O.
+  std::thread master_thread_;
+  std::thread member_thread_;
+  std::condition_variable member_cv_;
+  bool member_changed_ = false;
+  bool member_disconnected_ = false;
+  // Only the member worker updates this snapshot after initialization.
+  std::unordered_set<std::string> service_members_;
+  std::condition_variable master_cv_;
+  bool master_event_ = false;
+  bool master_disconnected_ = false;
+  std::string master_refresh_reason_;
   std::unique_ptr<std::thread> heartbeat_thread_;
+  struct RegistrationWakeup {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool pending = false;
+  };
+  std::shared_ptr<RegistrationWakeup> registration_wakeup_;
   std::unique_ptr<std::thread> reconcile_thread_;
   std::unique_ptr<std::thread> kv_event_thread_;
   std::unique_ptr<std::thread> prefill_watch_resync_thread_;
@@ -196,6 +217,8 @@ class XServiceClient {
     uint64_t generation = 0;
   };
   std::shared_ptr<WatchResyncState> watch_resync_state_;
+  // Serializes initial seeding, timer recovery and final retirement.
+  std::mutex prefill_sync_mutex_;
 
   std::shared_mutex mutex_;
   mutable std::mutex registration_mutex_;

@@ -34,6 +34,7 @@ limitations under the License.
 #include <string>
 #include <thread>
 
+#include "core/common/control_plane_status.h"
 #include "core/common/etcd_schema.h"
 #include "core/framework/request/request_output.h"
 #include "core/framework/request/usage.h"
@@ -113,6 +114,15 @@ class XServiceClientTestPeer final {
     return true;
   }
 
+  static bool has_channel(XServiceClient& client, const std::string& address) {
+    std::shared_lock<std::shared_mutex> lock(client.mutex_);
+    return client.xservice_channels_.contains(address);
+  }
+
+  static void reject_master(XServiceClient& client, const std::string& reason) {
+    client.note_master_failure("REMOTE_REJECTED", reason, 1);
+  }
+
   static bool with_master(
       XServiceClient& client,
       const std::function<void(xllm_service::proto::XllmRpcService_Stub*)>& fn,
@@ -141,6 +151,143 @@ class XServiceClientTestPeer final {
 };
 
 namespace {
+
+TEST(XServiceClientControlPlaneTest, StalledRenewalWakesAndPreservesLease) {
+  using namespace std::chrono_literals;
+  FakeRegistry registry(FakeRegistry::Mode::STALL_FIRST_RENEWAL);
+  EtcdClient client(registry.address());
+  auto signal = std::make_shared<std::promise<void>>();
+  auto failed = signal->get_future();
+  client.set_registration_wakeup([signal] { signal->set_value(); });
+  const std::string key = "XLLM:PREFILL:127.0.0.1:9010";
+  int64_t revision = 0;
+  // Losing the create reply must not abandon the exact lease we will
+  // recover after the stalled renewal, or adopt an unrelated grant.
+  registry.lose_next_create_reply();
+  ASSERT_TRUE(client.register_instance(key, "first", 15, &revision));
+  ASSERT_GT(revision, 0);
+  EtcdClient contender(registry.address());
+  EXPECT_FALSE(contender.register_instance(key, "first", 15));
+  ASSERT_EQ(failed.wait_for(8s), std::future_status::ready);
+  ASSERT_EQ(client.lookup_registration(key), RegistrationLookupState::kPresent);
+  EXPECT_GE(registry.renewal_attempts(), 2);
+  EtcdEntry entry;
+  ASSERT_EQ(client.get_entry(key, &entry), EtcdLookupStatus::kFound);
+  EXPECT_EQ(entry.create_revision, revision);
+  etcd::SyncClient writer(registry.address());
+  ASSERT_TRUE(writer.rm(key).is_ok());
+  EXPECT_EQ(client.lookup_registration(key), RegistrationLookupState::kMissing);
+  EXPECT_EQ(client.get_entry(key, &entry), EtcdLookupStatus::kNotFound);
+}
+
+TEST(XServiceClientControlPlaneTest, ReconcilesServiceMembersAfterDisconnect) {
+  using namespace std::chrono_literals;
+  FakeRegistry registry;
+  etcd::SyncClient writer(registry.address());
+  const auto prefix = etcd_schema::router_member_prefix_for_shard(
+      DistributedConfig::get_instance().control_plane_shard_id());
+  const std::string old_peer = "127.0.0.1:9001";
+  const std::string new_peer = "127.0.0.1:9002";
+  ASSERT_TRUE(writer.put(prefix + old_peer, old_peer).is_ok());
+  const std::string malformed = "127.0.0.1:9003";
+  ASSERT_TRUE(writer.put(prefix + malformed, "").is_ok());
+  ASSERT_TRUE(writer.put(prefix + "other", malformed).is_ok());
+  auto client = XServiceClientTestPeer::make_client();
+  ASSERT_TRUE(client->init(registry.address(), "127.0.0.1:9000"));
+  ASSERT_TRUE(XServiceClientTestPeer::has_channel(*client, old_peer));
+  EXPECT_FALSE(XServiceClientTestPeer::has_channel(*client, malformed));
+  const auto wait_watch = [&](int64_t revision) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      for (const auto& watch : registry.recorded_watches()) {
+        if (watch.key == prefix && watch.start_revision == revision + 1) {
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    return false;
+  };
+  ASSERT_TRUE(wait_watch(registry.current_revision()));
+  ASSERT_TRUE(writer.rm(prefix + old_peer).is_ok());
+  ASSERT_TRUE(writer.put(prefix + new_peer, new_peer).is_ok());
+  registry.drop_active_watches();
+  ASSERT_TRUE(wait_watch(registry.current_revision()));
+  EXPECT_FALSE(XServiceClientTestPeer::has_channel(*client, old_peer));
+  EXPECT_TRUE(XServiceClientTestPeer::has_channel(*client, new_peer));
+  client->shutdown();
+}
+
+TEST(XServiceClientControlPlaneTest, RecoversSilentHandoverAndDroppedWatch) {
+  using namespace std::chrono_literals;
+  FakeRegistry registry;
+  auto client = XServiceClientTestPeer::make_client();
+  ASSERT_TRUE(client->init(registry.address(), "127.0.0.1:9000"));
+  const auto wait_until = [](auto ready) {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!ready()) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    return true;
+  };
+  const auto watching = [&](int64_t revision) {
+    for (const auto& watch : registry.recorded_watches()) {
+      if (watch.key == registry.master_key() &&
+          watch.start_revision == revision + 1) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto serving = [&](const std::string& expected) {
+    std::string address;
+    return XServiceClientTestPeer::with_master(
+               *client, [](auto*) {}, &address) &&
+           address == expected;
+  };
+  ASSERT_TRUE(
+      wait_until([&] { return watching(registry.current_revision()); }));
+  registry.change_master_silently("127.0.0.1:9001");
+  EXPECT_STREQ(kNotCurrentMaster, "NOT_CURRENT_MASTER");
+  XServiceClientTestPeer::reject_master(*client, kNotCurrentMaster);
+  ASSERT_TRUE(wait_until([&] { return serving("127.0.0.1:9001"); }));
+  // Rolling upgrades can still deliver a legacy KV rejection.
+  registry.change_master_silently("127.0.0.1:9003");
+  XServiceClientTestPeer::reject_master(
+      *client, "KV events are accepted only by the current master");
+  ASSERT_TRUE(wait_until([&] { return serving("127.0.0.1:9003"); }));
+  registry.change_master_silently("127.0.0.1:9002");
+  registry.drop_active_watches();
+  ASSERT_TRUE(wait_until([&] {
+    return watching(registry.current_revision()) && serving("127.0.0.1:9002");
+  }));
+  client->shutdown();
+}
+
+TEST(XServiceClientControlPlaneTest, RebuildsWatchWhenProgressStalls) {
+  using namespace std::chrono_literals;
+  FakeRegistry registry(FakeRegistry::Mode::STALL_WATCH_PROGRESS);
+  auto client = XServiceClientTestPeer::make_client();
+  ASSERT_TRUE(client->init(registry.address(), "127.0.0.1:9000"));
+  // The server accepts the stream and never closes it. A fresh create
+  // before periodic reconciliation proves the progress deadline fired.
+  const auto deadline = std::chrono::steady_clock::now() + 20s;
+  size_t creates = 0;
+  do {
+    std::this_thread::sleep_for(20ms);
+    creates = 0;
+    for (const auto& watch : registry.recorded_watches()) {
+      if (watch.key == registry.master_key()) {
+        ++creates;
+      }
+    }
+  } while (creates < 2 && std::chrono::steady_clock::now() < deadline);
+  EXPECT_GE(creates, 2u);
+  client->shutdown();
+}
 
 TEST(XServiceClientControlPlaneTest, HandoverDoesNotWaitForOldMasterRpc) {
   using namespace std::chrono_literals;

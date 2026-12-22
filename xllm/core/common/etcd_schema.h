@@ -38,14 +38,9 @@ inline constexpr char kEncoderInstancePrefix[] = "XLLM:ENCODER:";
 // get_master_service() and the master watch use the member after that
 // replacement.
 inline constexpr char kDefaultMasterServiceKey[] = "XLLM:SERVICE:MASTER";
-// Bare master name filtered out of the router-member watch in
-// XServiceClient::handle_xservices_watch().
-inline constexpr char kDefaultMasterServiceName[] = "MASTER";
-// Default router-member prefix. XServiceClient::xservices_key_prefix_ starts
-// here. init() replaces it through router_member_prefix_for_shard().
-// get_all_xservices() and the router watch use the member after that
-// replacement. handle_xservices_watch() compares the member with this default
-// before skipping the master key.
+// Router registrations store the same endpoint in the key suffix and
+// value. sync_service_members() excludes the exact master key because the
+// default shard shares this prefix with it.
 inline constexpr char kDefaultRouterMemberPrefix[] = "XLLM:SERVICE:";
 
 // Shard id that keeps the pre-sharding keys above. Checked in
