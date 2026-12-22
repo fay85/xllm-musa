@@ -29,7 +29,7 @@ _prefill_workspaces = local()
 
 
 def _prefill_workspace(hidden: torch.Tensor, assignments: int, packed_width: int) -> tuple[torch.Tensor, torch.Tensor]:
-    if not 0 < assignments <= 32768 or torch.musa.is_current_stream_capturing():
+    if not 0 < assignments <= 131072 or torch.musa.is_current_stream_capturing():
         return hidden.new_empty((assignments, packed_width)), hidden.new_empty((assignments, hidden.size(1)))
     stream = torch.musa.current_stream(hidden.device)
     key = (hidden.device, hidden.dtype, stream.musa_stream, packed_width, hidden.size(1))
@@ -151,8 +151,7 @@ class Qwen4MoE(nn.Module):
             )
         src_dst, dst_src, counts = torch.ops.xllm_ops.moe_compute_index(ids.flatten(), self.cfg.num_experts)
         rows = torch.ops.xllm_ops.qwen4_moe_permute(hidden, dst_src, self.cfg.num_experts_per_tok)
-        packed = rows.new_empty(len(rows), self.gate_up.size(1))
-        result = torch.empty_like(rows)
+        packed, result = _prefill_workspace(hidden, len(rows), self.gate_up.size(1))
         if self.cfg.fp8:
             ragged_m_moe_gemm_8bit(
                 quantize_fp8(rows), (self.gate_up, self.gate_up_scale), counts, packed, gemm_mode="per_expert"

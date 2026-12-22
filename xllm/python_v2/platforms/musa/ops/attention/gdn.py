@@ -188,7 +188,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     and mixed_qkv.dtype == torch.bfloat16
                     and self.key_head_dim == 128
                     and self.value_head_dim == 128
-                    and (self.num_k_heads, self.num_v_heads) in ((16, 48), (8, 24), (4, 12), (16, 32))
+                    and (self.num_k_heads, self.num_v_heads) in ((16, 48), (8, 24), (4, 12), (16, 32), (8, 16), (4, 8))
                     and _native_gdn_prefill_supported(self.num_k_heads, self.num_v_heads)
                 )
                 valid = metadata.get_prefill_valid()

@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv12_24_32_48_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_sqmma_indexer"
+PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv8_12_16_24_32_48_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_sqmma_indexer"
 SCHEMA_VERSION = 7
 # MATE 0.2.8.post2: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
 # selects min(ceil(batch / 31), 32). data/include/mate/attention/fmha/metadata.hpp
@@ -335,7 +335,7 @@ def _operator_recipes() -> list[dict[str, Any]]:
                     },
                 ]
             )
-    for q_heads, value_heads in ((8, 24), (4, 12)):
+    for q_heads, value_heads in ((8, 24), (4, 12), (8, 16), (4, 8)):
         head_tag = f"Hq{q_heads}"
         for is_varlen, label in ((False, "Fixed"), (True, "Varlen")):
             suffix = "varlen_strided" if is_varlen else "strided"
@@ -368,7 +368,7 @@ def _operator_recipes() -> list[dict[str, Any]]:
                     },
                 ]
             )
-    for q_heads, value_heads in ((16, 48), (8, 24), (4, 12)):
+    for q_heads, value_heads in ((16, 48), (8, 24), (4, 12), (16, 32), (8, 16), (4, 8)):
         for is_varlen, label in ((False, "Fixed"), (True, "Varlen")):
             suffix = "varlen_strided" if is_varlen else "strided"
             common = {"H": value_heads, "Hg": q_heads, "DK": 128, "chunk_size": 64, "is_varlen": is_varlen}
