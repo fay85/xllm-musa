@@ -794,6 +794,32 @@ def test_last_cache_writes_rejects_misaligned_values() -> None:
         last_ring_writes(torch.tensor([1, 2]), torch.ones(1, 4))
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_batched_swa_store_replays_live_slots_and_skips_padding(dtype: torch.dtype) -> None:
+    pytest.importorskip("torch_npu")
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("SWA graph replay requires an NPU")
+    from xllm.python.kernels_npu.triton.swa_store import try_store_swa_rows
+
+    cache = torch.randn((4, 32, 1, 512), device="npu", dtype=torch.bfloat16)
+    values = torch.randn((4, 512), device="npu", dtype=cache.dtype)
+    slots = torch.tensor([0, 31, -1, 32], device="npu", dtype=dtype)
+    assert try_store_swa_rows(cache, slots, values)
+    assert not try_store_swa_rows(cache, slots[::2], values[:2])
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        assert try_store_swa_rows(cache, slots, values)
+    for ids in ([32, -1, 31, 127], [-1, -1, -1, -1], [0, 64, -1, 1]):
+        expected = cache.cpu().view(-1, 512)
+        values.normal_()
+        indices = torch.tensor(ids)
+        slots.copy_(indices)
+        valid = indices >= 0
+        expected[indices[valid]] = values.cpu()[valid]
+        graph.replay()
+        torch.testing.assert_close(cache.cpu().view(-1, 512), expected, rtol=0, atol=0)
+
+
 def test_swa_write_plan_reuses_rows_but_not_layer_values_or_next_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
 
@@ -1253,6 +1279,19 @@ def test_dummy_model_triton_compressor_keeps_ring_states_inert(
     for cache, (kv, scores) in zip(after, before, strict=True):
         torch.testing.assert_close(cache.compress_kv_state, kv, atol=0, rtol=0)
         torch.testing.assert_close(cache.compress_score_state, scores, atol=0, rtol=0)
+
+
+def test_causal_window_keeps_leading_padding_and_global_chunk_offset() -> None:
+    device = _active_device()
+    for previous, expected in (
+        (0, [[-1, -1, 3], [-1, 3, 4], [3, 4, 5]]),
+        (8, [[1, 2, 3], [2, 3, 4], [3, 4, 5]]),
+        (1 << 32, [[1, 2, 3], [2, 3, 4], [3, 4, 5]]),
+    ):
+        positions = torch.arange(previous, previous + 3, device=device)
+        result = _window_visible_idxs(positions, torch.tensor(previous, dtype=torch.int64, device=device), 3)
+        assert result.dtype == torch.int64
+        assert result.tolist() == expected
 
 
 @pytest.mark.parametrize("previous", [31, 47, 65])

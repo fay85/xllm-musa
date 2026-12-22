@@ -474,6 +474,63 @@ def test_qli_rebase_fp32_sort_preserves_the_full_v41_context_range() -> None:
     assert torch.equal(actual, expected)
 
 
+def test_qli_rebase_graph_replay_uses_current_picks_and_visibility() -> None:
+    pytest.importorskip("torch_npu")
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("NPU graph replay requires a device")
+    for topk, offset in ((128, 0), (511, 129), (2048, 0)):
+        picks = torch.zeros((3, topk), dtype=torch.int32, device="npu")
+        visible = torch.zeros((3, 1), dtype=torch.int64, device="npu")
+        csa2._rebase_qli_picks(picks, visible, offset, fp32_sort=True)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            result = csa2._rebase_qli_picks(picks, visible, offset, fp32_sort=True)
+        picks_cpu = torch.randint(-4, 80, (3, topk), dtype=torch.int32)
+        visible_cpu = torch.tensor([[0], [25], [64]])
+        picks.copy_(picks_cpu)
+        visible.copy_(visible_cpu)
+        graph.replay()
+        expected = csa2._rebase_qli_picks(picks_cpu, visible_cpu, offset, fp32_sort=True)
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+def test_qli_rebase_reuses_sort_tile_for_growing_topk(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("torch_npu")
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Triton compilation requires a device")
+    from xllm.python.kernels_npu.triton import csa2_indices
+
+    kernels = []
+    run = csa2_indices._rebase_picks.run
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        kernel = run(*args, **kwargs)
+        kernels.append(kernel)
+        return kernel
+
+    monkeypatch.setattr(csa2_indices._rebase_picks, "run", record)
+    # Warm up with a full tile, then change both the top-k and the window
+    # offset as short prefill shards arrive during serving.
+    widths = (512, 128, 256, 1, 31, 33, 127, 129, 255, 257, 258, 263, 264, 511)
+    for width in widths:
+        picks = torch.randint(-5, 300, (8, width), dtype=torch.int32)
+        visible = torch.arange(8, dtype=torch.int64).reshape(-1, 1) * 31
+        offset = 128 + width
+        expected = csa2._rebase_qli_picks(picks, visible, offset, fp32_sort=True)
+        actual = csa2._rebase_qli_picks(picks.npu(), visible.npu(), offset, fp32_sort=True)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    assert len(kernels) == len(widths) and kernels[0] is not None
+    assert all(obj is kernels[0] for obj in kernels)
+
+    # A width of 128 still occupies 512 lanes. The next row crosses the fused sort limit.
+    picks = torch.randint(-5, 300, (513, 128), dtype=torch.int32)
+    visible = torch.full((513, 1), 250, dtype=torch.int32)
+    expected = csa2._rebase_qli_picks(picks, visible, 0)
+    actual = csa2._rebase_qli_picks(picks.npu(), visible.npu(), 0, fp32_sort=True)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    assert len(kernels) == len(widths)
+
+
 def test_qli_v3_filters_out_of_range_picks_and_sorts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

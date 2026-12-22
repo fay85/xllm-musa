@@ -938,6 +938,23 @@ def _rebase_qli_picks(
     ``_QLI_V3_REBASE_FP32_SENTINEL``). Both production call sites use the
     FP32 kernel; the INT32 path remains the numerical reference.
     """
+    if (
+        fp32_sort
+        and picks.device.type == "npu"
+        and picks.ndim == 2
+        and picks.dtype == torch.int32
+        and 0 < picks.size(1) <= 2048
+        and picks.is_contiguous()
+        and visible.shape == (picks.size(0), 1)
+        and visible.dtype in (torch.int32, torch.int64)
+        and visible.device == picks.device
+        and visible.is_contiguous()
+    ):
+        from xllm.python.kernels_npu.triton.csa2_indices import try_rebase_qli_picks
+
+        fused = try_rebase_qli_picks(picks, visible, offset, _QLI_V3_REBASE_FP32_SENTINEL)
+        if fused is not None:
+            return fused
     valid = (picks >= 0) & (picks < visible)
     if fp32_sort:
         sentinel_f = _QLI_V3_REBASE_FP32_SENTINEL
@@ -970,6 +987,19 @@ def _window_visible_idxs(
     current-chunk row. Keeping this reduction support fixed avoids summing
     over additional masked columns as chunk/batch sizes change.
     """
+    if (
+        positions_seq.device.type == "npu"
+        and positions_seq.ndim == 1
+        and positions_seq.dtype == torch.int64
+        and positions_seq.is_contiguous()
+        and previous_context.ndim == 0
+        and previous_context.device == positions_seq.device
+        and previous_context.dtype in (torch.int32, torch.int64)
+        and 0 < win <= 2048
+    ):
+        from xllm.python.kernels_npu.triton.csa2_indices import build_window_indices
+
+        return build_window_indices(positions_seq, previous_context, win)
     window_positions = positions_seq.unsqueeze(-1) - win + 1 + torch.arange(win, device=positions_seq.device)
     return torch.where(window_positions >= 0, window_positions - previous_context + win, -1)
 
@@ -1286,6 +1316,22 @@ def _quantize_indexer_rows_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     normalized = x.float() / scale.unsqueeze(-1)
     codes = torch.round(normalized).clamp(-_QLI_V3_INT8_MAX, _QLI_V3_INT8_MAX)
     return codes.to(torch.int8), scale.to(torch.float16)
+
+
+def _store_indexer_key(
+    key: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor, scale_cache: torch.Tensor | None, num_tokens: int
+) -> None:
+    if key.device.type == "npu" and scale_cache is not None:
+        from xllm.python.kernels_npu.triton.indexer_quant import can_store_indexer_key, store_indexer_key
+
+        if can_store_indexer_key(key, slots, cache, scale_cache):
+            store_indexer_key(key, slots, cache, scale_cache, num_tokens)
+            return
+
+    codes, scales = _quantize_indexer_rows_int8(key)
+    _scatter_by_slot(cache, slots, codes)
+    if scale_cache is not None:
+        _scatter_by_slot(scale_cache, slots, scales.unsqueeze(-1))
 
 
 @dataclass
@@ -1922,7 +1968,21 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         defer_swa_write = any(length > 1 for length in cache_q_lens)
         swa_slot = _get_layer_cache_tensor(cache_dsa.slot_mappings, layer_id, mapping.ori_cache_idx)
         if not defer_swa_write and layer_cache.swa is not None and swa_slot is not None:
-            _scatter_by_slot(layer_cache.swa, swa_slot, kv)
+            # Each ordinary decode request owns one live slot. Token-row
+            # verification can share a ring and needs the ordered fallback.
+            stored = False
+            if (
+                kv.device.type == "npu"
+                and query_layout is None
+                and cp_context is None
+                and source is None
+                and all(q == 1 for q in cache_q_lens)
+            ):
+                from xllm.python.kernels_npu.triton.swa_store import try_store_swa_rows
+
+                stored = try_store_swa_rows(layer_cache.swa, swa_slot, kv)
+            if not stored:
+                _scatter_by_slot(layer_cache.swa, swa_slot, kv)
 
         shared = self._shared_runtime()
         shared.query_layout = query_layout
@@ -2228,7 +2288,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # commit, so a garbage block-table entry can never be written.
             seq_valid = ctx_len > 0
             x_seq = ctx.x[token_offset : token_offset + q_len]
-            rows = torch.arange(q_len, device=ctx.x.device)
             # Fixed commit capacity: a chunk of q_len tokens completes at most
             # q_len // ratio + 1 groups (the group straddling each boundary).
             capacity = q_len // ratio + 1
@@ -2313,16 +2372,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     # 32 rows, a q_len >= 32 chunk whose prev_ctx is odd would
                     # otherwise overwrite the residual slot (pos prev_ctx-1) with
                     # its own parked row (pos prev_ctx+31, same slot mod 32).
-                    pos = prev_ctx + rows
-                    park_mask = ((pos + 1) % ratio != 0) & seq_valid
-                    # Only the trailing min(q_len, state_rows) tokens can be the
-                    # next chunk's pre-segment residual, so keep one writer per
-                    # ring slot exactly like the Triton kernel's K3. Parking
-                    # the whole chunk would write the same slot twice whenever
-                    # q_len > state_rows, and the NPU scatter's
-                    # duplicate-index write order is unspecified.
-                    tail_start = max(0, q_len - state_rows)
-                    park_mask = park_mask & (rows >= tail_start)
                     # Pool the groups committed by this forward; a member inside
                     # the chunk reads the fresh projection, one before the chunk
                     # start reads its parked copy from the state ring.
@@ -2345,21 +2394,21 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     # model.py:480-485).
                     gate = member_score.softmax(dim=1)
                     pooled = (member_kv * gate).sum(dim=1)
-                    # Residuals read: now park every token whose group does not
-                    # complete this forward. The parity branch is folded into the
-                    # slot mask (-1 skips).
                     if kv_state_flat is not None and score_state_flat is not None:
-                        # State ring slot of each chunk token (V4.1 fixed-length
-                        # ring), resolved from absolute positions via the SWA
-                        # block table. The parked rows must be addressed with
-                        # the state ring stride, not the SWA slot stride.
+                        # Only the last ring worth of tokens can supply the next
+                        # residual. Slice before resolving slots so masked prefix
+                        # rows never enter the NPU gather/scatter. Keep absolute
+                        # positions for the SWA block lookup across wraparound.
+                        tail_start = max(0, q_len - state_rows)
+                        pos = prev_ctx + torch.arange(tail_start, q_len, device=ctx.x.device)
+                        park_mask = ((pos + 1) % ratio != 0) & seq_valid
                         park_slot = torch.where(
                             park_mask,
                             self._v41_state_slots(dsa, layer_id, mapping.ori_cache_idx, seq, pos, state_rows),
                             -1,
                         )
-                        _scatter_by_slot(kv_state_flat, park_slot, kv_seq)
-                        _scatter_by_slot(score_state_flat, park_slot, score_seq)
+                        _scatter_by_slot(kv_state_flat, park_slot, kv_seq[tail_start:])
+                        _scatter_by_slot(score_state_flat, park_slot, score_seq[tail_start:])
                     # RMSNorm AFTER pooling, BEFORE RoPE (model.py:485).
                     latent_rows.append(layer.compress_rmsnorm(pooled.to(ctx.x.dtype)))
                     # Garbage rows (beyond this sequence's commit count) keep a
@@ -2410,14 +2459,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 # The index plane is always INT8 (NPU platform policy): the
                 # cache keeps per-row symmetric int8 codes plus an fp16
                 # per-token scale, matching vllm-ascend's index K cache.
-                index_codes, index_scales = _quantize_indexer_rows_int8(index_k)
-                _scatter_by_slot(layer_cache.index, index_slots, index_codes)
-                if layer_cache.indexer_scale is not None:
-                    _scatter_by_slot(
-                        layer_cache.indexer_scale,
-                        index_slots,
-                        index_scales.unsqueeze(-1),
-                    )
+                _store_indexer_key(index_k, index_slots, layer_cache.index, layer_cache.indexer_scale, ctx.x.size(0))
         if latent is not None:
             rotated = apply_interleaved_rope(latent, all_starts, ctx.cos_sin_cache)
             if layer_cache.key is not None:
@@ -3381,7 +3423,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             kv_seq = torch.where(global_ctx_lens[seq] > 0, kv_seq, 0)
             window_kv = torch.cat((ring_rows, kv_seq), dim=0)
             if use_smla:
-                out[token_offset : token_offset + q_len] = self._smla_attention(
+                attended = self._smla_attention(
                     q_seq,
                     window_kv,
                     layer,
@@ -3397,6 +3439,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     replay_start=replay_start,
                     replayed_suffix=replayed_suffix,
                 )
+                # A single prefill shard already owns a complete output. Preserve
+                # the packed buffer for multiple sequences and padded shards.
+                if len(q_lens) == 1 and q_len == q.size(0) and q_len > 1 and attended.stride() == out.stride():
+                    return attended
+                out[token_offset : token_offset + q_len] = attended
                 token_offset += q_len
                 continue
             # Window index matrix: query p (position prev+i) sees exactly the
@@ -3789,7 +3836,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             state[key] = inputs
         block_size = self.window_size
         padding = (-window_kv.size(0)) % block_size
-        ori_kv = torch.nn.functional.pad(window_kv, (0, 0, 0, padding)).view(-1, block_size, 1, q.size(-1))
+        if padding:
+            window_kv = torch.nn.functional.pad(window_kv, (0, 0, 0, padding))
+        ori_kv = window_kv.view(-1, block_size, 1, q.size(-1))
         ori_table = torch.arange(ori_kv.size(0), device=q.device, dtype=torch.int32).view(1, -1)
         cmp_kv = cmp_table = cmp_indices = None
         if has_compressed:
@@ -3814,7 +3863,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 & (logical_indices < compressed_capacity)
             )
             cmp_indices = torch.where(valid_indices, logical_indices, -1)
-            cmp_indices = torch.nn.functional.pad(cmp_indices, (0, compressed_width - indices.size(-1)), value=-1)
+            if compressed_width != indices.size(-1):
+                cmp_indices = torch.nn.functional.pad(cmp_indices, (0, compressed_width - indices.size(-1)), value=-1)
             cmp_indices = cmp_indices.to(torch.int32).unsqueeze(1).contiguous()
         output, _ = torch.ops.xllm_ops.smla_va(
             q,

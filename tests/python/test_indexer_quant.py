@@ -15,7 +15,7 @@ import torch
 @pytest.fixture(scope="module")
 def indexer_quant() -> ModuleType:
     pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
         pytest.skip("NPU is required for Triton indexer quantization")
     source = Path(__file__).resolve().parents[2] / "xllm/python/kernels_npu/triton/indexer_quant.py"
     spec = importlib.util.spec_from_file_location("indexer_quant_test", source)
@@ -99,3 +99,28 @@ def test_indexer_quant_reuses_kernel_for_prefill_tail_rows(
     assert full[2] is large_tail[2]
     assert single_row[2] is small_tail[2]
     assert full[2] is not small_tail[2]
+
+
+def test_indexer_store_preserves_padded_pages_and_adjacent_scales(indexer_quant: ModuleType) -> None:
+    # Padded backing pages expose wrong block strides, including writes beyond the logical cache.
+    slots = torch.tensor([0, 1, -1, 15, 16, 31, 32, -1, 47])
+    key = torch.randn(len(slots), 128, dtype=torch.bfloat16)
+    key[0].zero_()
+    key[1] = torch.tensor([0.5, 1.5, 2.5, 127], dtype=torch.bfloat16).repeat(32)
+    codes, scales = _reference(key)
+    key_npu, slots_npu = key.to("npu"), slots.to("npu")
+    for num_tokens in (128, 129):
+        expected_key = torch.full((3, 32, 128), 19, dtype=torch.int8)
+        expected_scale = torch.full((3, 32, 1), -4, dtype=torch.float16)
+        key_storage, scale_storage = expected_key.to("npu"), expected_scale.to("npu")
+        key_cache, scale_cache = key_storage[:, :16], scale_storage[:, :16]
+        if num_tokens == 128:
+            key_cache = key_cache.unsqueeze(2)  # PA_BBND singleton head axis.
+        assert indexer_quant.can_store_indexer_key(key_npu, slots_npu, key_cache, scale_cache)
+        indexer_quant.store_indexer_key(key_npu, slots_npu, key_cache, scale_cache, num_tokens)
+        live = slots >= 0
+        page, offset = slots[live] // 16, slots[live] % 16
+        expected_key[page, offset] = codes[live]
+        expected_scale[page, offset, 0] = scales[live]
+        torch.testing.assert_close(key_storage.cpu(), expected_key, rtol=0, atol=0)
+        torch.testing.assert_close(scale_storage.cpu(), expected_scale, rtol=0, atol=0)
