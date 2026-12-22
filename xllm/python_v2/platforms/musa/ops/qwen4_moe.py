@@ -407,8 +407,12 @@ class Qwen4MoE(nn.Module):
             and hasattr(torch.ops.xllm_ops, "moe_combine_result_indexed")
             and hasattr(torch.ops.xllm_ops, "qwen4_moe_permute")
         ):
-            if use_merged_prefill and self.cfg.tp_size == 1:
-                return self._routed_prefill_musa(hidden, ids, weights, shared.down_proj(activated), shared_gate_logits)
+            if use_merged_prefill and (self.cfg.tp_size == 1 or (defer_tp_reduce and self.cfg.tp_rank == 0)):
+                res = self._routed_prefill_musa(hidden, ids, weights, shared.down_proj(activated), shared_gate_logits)
+                if output is not None:
+                    output.copy_(res)
+                    return output
+                return res
             routed = self._routed_prefill_musa(hidden, ids, weights)
         else:
             routed = (self.routed(hidden, ids).float() * weights.unsqueeze(-1)).sum(1).to(hidden.dtype)
