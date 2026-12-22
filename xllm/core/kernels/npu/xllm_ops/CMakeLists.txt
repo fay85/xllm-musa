@@ -51,6 +51,7 @@ cc_library(
     npu_sigmoid_mul.cpp
     npu_mega_gdn_mtp_decode.cpp
     layer_norm_fwd.cpp
+    grouped_matmul_weight_nz_qwen.cpp
     gamma_add_rms_norm.cpp
     rms_norm_cast.cpp
     engram_int8_lookup_cpu.cpp

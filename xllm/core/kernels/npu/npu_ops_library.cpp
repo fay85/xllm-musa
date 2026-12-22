@@ -935,6 +935,9 @@ TORCH_LIBRARY(xllm_ops, m) {
       "normalized_keys, "
       "Tensor[] corrections, Tensor[] decays, Tensor state_indices, "
       "Tensor accepted_lengths) -> ()");
+  m.def(
+      "grouped_matmul_weight_nz_qwen(Tensor x, Tensor weight, Tensor counts) "
+      "-> Tensor?");
   m.def("rms_norm(Tensor input, Tensor weight, float eps) -> Tensor");
   m.def(
       "rms_norm_gated(Tensor input, Tensor gate, Tensor weight, float eps) -> "
@@ -1363,6 +1366,8 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
          TORCH_FN(xllm::kernel::npu::kda_replayssm_verify_record));
   m.impl("kda_replayssm_correction_fold",
          TORCH_FN(xllm::kernel::npu::kda_replayssm_correction_fold));
+  m.impl("grouped_matmul_weight_nz_qwen",
+         TORCH_FN(xllm::kernel::npu::grouped_matmul_weight_nz_qwen));
   m.impl("rms_norm", TORCH_FN(xllm::rms_norm_npu));
   m.impl("rms_norm_gated", TORCH_FN(xllm::rms_norm_gated_npu));
   m.impl("fused_add_gemma_rms_norm",

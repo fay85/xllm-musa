@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from typing import cast
 
@@ -39,7 +40,11 @@ from xllm.python.layers.npu.qwen3_5.moe_metadata import MEGA_MOE_MAX_TOKENS, Qwe
 from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig, can_fuse_moe_tp_reductions
 from xllm.python.layers.sequence_parallel import sp_all_gather, sp_shard
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata
-from xllm.python.model_executor.forward_context import get_execution_context
+from xllm.python.model_executor.forward_context import (
+    get_execution_context,
+    get_forward_context,
+    in_acl_graph,
+)
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.npu_streams import shared_expert_stream
 
@@ -126,6 +131,13 @@ class _NpuQwen3_5Experts(nn.Module):
         self.renormalize = cfg.norm_topk_prob
         self.num_experts = cfg.num_experts
         self.local_experts = local_experts
+        self._use_qwen_nz = (
+            os.getenv("XLLM_ENABLE_QWEN35_GMM_NZ", "0") == "1"
+            and cfg.ep_size == 2
+            and local_experts == 128
+            and self.top_k == 8
+            and hasattr(torch.ops.xllm_ops, "grouped_matmul_weight_nz_qwen")
+        )
         self.start_expert = cfg.ep_rank * local_experts
         self.moe_tp_size = cfg.moe_tp_size
         self.ep_size = cfg.ep_size
@@ -260,6 +272,23 @@ class _NpuQwen3_5Experts(nn.Module):
             "softmax",
         )
 
+    def _can_use_qwen_nz(self, hidden: torch.Tensor) -> bool:
+        if not self._use_qwen_nz or not in_acl_graph():
+            return False
+        metadata = get_forward_context().metadata
+        return (
+            hidden.shape == (16, 2048)
+            and hidden.dtype == self.w13.dtype == self.w2.dtype == torch.bfloat16
+            and hidden.device.type in ("npu", "privateuseone")
+            and self.w13.shape == (128, 2048, 1024)
+            and self.w2.shape == (128, 512, 2048)
+            and not metadata.is_prefill
+            and not metadata.is_chunked_prefill
+            and not metadata.is_mixed
+            and not metadata.is_spec_verify
+            and not metadata.use_dflash_proposal_attention
+        )
+
     def _forward_ep_level1(
         self, hidden_states: torch.Tensor, shared_execution: _SharedExpertExecution | None = None
     ) -> torch.Tensor:
@@ -280,6 +309,7 @@ class _NpuQwen3_5Experts(nn.Module):
                 self.local_experts,
                 before_gmm2=shared_execution.activate,
                 before_combine=shared_execution.down,
+                use_qwen_nz=self._can_use_qwen_nz(gathered_states),
             )
         else:
             output = kernels.grouped_moe_bf16(

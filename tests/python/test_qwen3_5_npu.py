@@ -2041,3 +2041,78 @@ def test_fia_output_gate_sigmoid_mul_acl_graph(monkeypatch: pytest.MonkeyPatch) 
         graph.replay()
         torch_npu.npu.synchronize()
         torch.testing.assert_close(actual, expected, rtol=1 / 64, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "supported", "list_type", "attempt", "hit"),
+    [
+        (False, True, 1, False, False),
+        (True, True, 0, False, False),
+        (True, False, 1, True, False),
+        (True, True, 1, True, True),
+    ],
+)
+def test_qwen_nz_gmm_fallback(monkeypatch, enabled, supported, list_type, attempt, hit) -> None:
+    from xllm.python.kernels_npu.moe import _group_gemm
+
+    x = torch.empty(128, 512, device="meta", dtype=torch.bfloat16)
+    weight = x.new_empty((128, 512, 2048))
+    counts = x.new_empty((128,), dtype=torch.long)
+    fast = x.new_empty((128, 2048))
+    slow = torch.empty_like(fast)
+    fused = MagicMock(return_value=fast if supported else None)
+    original = MagicMock(return_value=[slow])
+    monkeypatch.setattr(torch.ops.xllm_ops, "grouped_matmul_weight_nz_qwen", fused, raising=False)
+    monkeypatch.setattr(torch.ops.npu, "npu_grouped_matmul", original, raising=False)
+    out = _group_gemm(
+        x=x,
+        weight=weight,
+        scale=None,
+        per_token_scale=None,
+        group_list=counts,
+        split_item=2,
+        group_type=0,
+        group_list_type=list_type,
+        output_dtype=x.dtype,
+        use_qwen_nz=enabled,
+    )
+    assert out is (fast if hit else slow)
+    assert fused.call_count == int(attempt)
+    assert original.call_count == int(not hit)
+    if attempt:
+        fused.assert_called_once_with(x, weight, counts)
+    if not hit:
+        assert original.call_args.kwargs["group_list"] is counts
+        assert original.call_args.kwargs["group_list_type"] == list_type
+
+
+@pytest.mark.parametrize(
+    "phase",
+    ["is_prefill", "is_chunked_prefill", "is_mixed", "is_spec_verify", "use_dflash_proposal_attention"],
+)
+def test_qwen_nz_gmm_only_for_decode_graph(monkeypatch, phase: str) -> None:
+    from xllm.python.layers.npu.qwen3_5 import moe
+
+    experts = MagicMock(_use_qwen_nz=True)
+    experts.w13 = torch.empty((128, 2048, 1024), device="meta", dtype=torch.bfloat16)
+    experts.w2 = torch.empty((128, 512, 2048), device="meta", dtype=torch.bfloat16)
+    hidden = MagicMock(shape=(16, 2048), dtype=torch.bfloat16)
+    hidden.device.type = "npu"
+    metadata = MagicMock(
+        is_prefill=False,
+        is_chunked_prefill=False,
+        is_mixed=False,
+        is_spec_verify=False,
+        use_dflash_proposal_attention=False,
+    )
+    eligible = moe._NpuQwen3_5Experts._can_use_qwen_nz
+    monkeypatch.setattr(moe, "in_acl_graph", lambda: False)
+    assert not eligible(experts, hidden)
+    monkeypatch.setattr(moe, "in_acl_graph", lambda: True)
+    monkeypatch.setattr(moe, "get_forward_context", lambda: MagicMock(metadata=metadata))
+    assert eligible(experts, hidden)
+    setattr(metadata, phase, True)
+    assert not eligible(experts, hidden)
+    setattr(metadata, phase, False)
+    hidden.shape = (8, 2048)
+    assert not eligible(experts, hidden)

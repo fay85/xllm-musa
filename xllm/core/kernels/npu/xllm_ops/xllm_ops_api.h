@@ -725,6 +725,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> npu_mega_gdn_prefill(
     torch::Tensor& norm_weight,
     int64_t num_matrices);
 
+std::optional<torch::Tensor> grouped_matmul_weight_nz_qwen(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    const torch::Tensor& counts);
+
 std::optional<torch::Tensor> mega_gdn_inproj_nd_decode(
     const torch::Tensor& hidden,
     const torch::Tensor& w_qkvz,

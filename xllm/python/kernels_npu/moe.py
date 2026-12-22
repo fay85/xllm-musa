@@ -368,7 +368,19 @@ def _group_gemm(
     group_list_type: int,
     output_dtype: torch.dtype | None,
     bias: torch.Tensor | None = None,
+    use_qwen_nz: bool = False,
 ) -> torch.Tensor:
+    if (
+        use_qwen_nz
+        and bias is None
+        and scale is None
+        and per_token_scale is None
+        and (split_item, group_type, group_list_type) == (2, 0, 1)
+        and output_dtype == torch.bfloat16
+    ):
+        result = torch.ops.xllm_ops.grouped_matmul_weight_nz_qwen(x, weight, group_list)
+        if result is not None:
+            return result
     outputs = torch.ops.npu.npu_grouped_matmul(
         x=[x],
         weight=[weight],
@@ -457,6 +469,7 @@ def grouped_moe_bf16_staged(
     num_experts_per_rank: int,
     before_gmm2: Callable[[], None] | None = None,
     before_combine: Callable[[], None] | None = None,
+    use_qwen_nz: bool = False,
 ) -> torch.Tensor:
     """Run BF16 experts, exposing the shared branch's launch milestones."""
     active_expert_range = [
@@ -485,6 +498,7 @@ def grouped_moe_bf16_staged(
         group_type=0,
         group_list_type=1,
         output_dtype=hidden_states.dtype,
+        use_qwen_nz=use_qwen_nz,
     )
     from xllm.python import kernels as _kernels
 
@@ -501,6 +515,7 @@ def grouped_moe_bf16_staged(
         group_type=0,
         group_list_type=1,
         output_dtype=hidden_states.dtype,
+        use_qwen_nz=use_qwen_nz,
     )
     if before_combine is not None:
         before_combine()
