@@ -101,8 +101,12 @@ class Qwen4ModelImpl : public Qwen3NextModelImpl {
     auto slot_ids = params.embedding.linear_state_ids;
     const bool is_spec_verify = params.is_spec_verify;
     for (auto* ple : ple_layers_) {
-      ple->prepare_decode_graph_step(
-          tokens, slot_ids, seq_positions, tokens_per_seq, padded_num_tokens);
+      ple->prepare_decode_graph_step(tokens,
+                                     slot_ids,
+                                     seq_positions,
+                                     tokens_per_seq,
+                                     padded_num_tokens,
+                                     params.meta.is_graph_warmup);
     }
     return [this,
             slot_ids = std::move(slot_ids),

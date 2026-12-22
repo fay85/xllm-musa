@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "speculative_worker_impl.h"
+#include "runtime/speculative_worker_impl.h"
 
 #include "common/global_flags.h"
 #include "common/metrics.h"
@@ -31,13 +31,25 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+void register_top_k_max_hint(const torch::Tensor& t, int64_t max_k);
+int64_t lookup_top_k_max_hint(const torch::Tensor& t);
 
 namespace {
 #define TENSOR_REPEAT(tensor_, repeats)                                       \
   do {                                                                        \
-    tensor_ = tensor_.defined()                                               \
-                  ? tensor_.repeat_interleave(/*repeats=*/repeats, /*dim=*/0) \
-                  : tensor_;                                                  \
+    if (tensor_.defined()) {                                                  \
+      if (tensor_.dim() == 1) {                                               \
+        tensor_ = tensor_.unsqueeze(1)                                        \
+                      .expand({tensor_.size(0), repeats})                     \
+                      .reshape({tensor_.size(0) * repeats});                  \
+      } else if (tensor_.dim() == 2) {                                        \
+        tensor_ = tensor_.unsqueeze(1)                                        \
+                      .expand({tensor_.size(0), repeats, tensor_.size(1)})    \
+                      .reshape({tensor_.size(0) * repeats, tensor_.size(1)}); \
+      } else {                                                                \
+        tensor_ = tensor_.repeat_interleave(/*repeats=*/repeats, /*dim=*/0);  \
+      }                                                                       \
+    }                                                                         \
   } while (0)
 
 Slice<int32_t> tensor_slice(const torch::Tensor& tensor) {
@@ -387,9 +399,17 @@ void SpeculativeWorkerImpl::update_sampling_params(
     const int32_t total_num_val_tokens,
     const bool repeat_unique_history) {
   // sample_idxes equals to selected_token_idxes since only process decode batch
-  sampling_params.selected_token_idxes =
-      torch::arange(total_num_val_tokens,
-                    torch::TensorOptions().dtype(torch::kInt).device(device_));
+  {
+    static thread_local torch::Tensor cached_arange;
+    if (!cached_arange.defined() || cached_arange.device() != device_ ||
+        cached_arange.numel() < total_num_val_tokens) {
+      const int64_t cap = std::max<int64_t>(total_num_val_tokens, 128);
+      cached_arange = torch::arange(
+          cap, torch::TensorOptions().dtype(torch::kInt).device(device_));
+    }
+    sampling_params.selected_token_idxes =
+        cached_arange.narrow(0, 0, total_num_val_tokens);
+  }
   sampling_params.sample_idxes = sampling_params.selected_token_idxes;
 
   TENSOR_REPEAT(sampling_params.frequency_penalties, num_val_tokens);
@@ -397,7 +417,13 @@ void SpeculativeWorkerImpl::update_sampling_params(
   TENSOR_REPEAT(sampling_params.repetition_penalties, num_val_tokens);
   TENSOR_REPEAT(sampling_params.temperatures, num_val_tokens);
   TENSOR_REPEAT(sampling_params.top_p, num_val_tokens);
-  TENSOR_REPEAT(sampling_params.top_k, num_val_tokens);
+  {
+    const int64_t tk_hint = lookup_top_k_max_hint(sampling_params.top_k);
+    TENSOR_REPEAT(sampling_params.top_k, num_val_tokens);
+    if (tk_hint >= 0 && sampling_params.top_k.defined()) {
+      register_top_k_max_hint(sampling_params.top_k, tk_hint);
+    }
+  }
   if (repeat_unique_history) {
     TENSOR_REPEAT(sampling_params.unique_token_ids, num_val_tokens);
     TENSOR_REPEAT(sampling_params.unique_token_counts, num_val_tokens);

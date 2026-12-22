@@ -112,6 +112,7 @@ limitations under the License.
 #include "layers/npu/loader/rolling_weight_buffer.h"
 #endif
 #include "framework/kv_cache/cache_layout_builder.h"
+#include "util/env_var.h"
 #include "util/tensor_helper.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
@@ -379,6 +380,25 @@ void apply_idle_block_dummy_input(ModelInputParams& input_params,
 
 }  // namespace
 
+#if defined(USE_MUSA)
+namespace {
+// The process-group health check precedes init_model(). Validate the actual
+// topology and role here, then repeat the same gate when loading Qwen4 MTP.
+bool independent_qwen4_dp(const runtime::Options& opt, const ParallelArgs& p) {
+  static const bool enabled = util::get_bool_env("XLLM_QWEN4_PURE_DP", false);
+  return enabled && opt.enable_disagg_pd() && !opt.enable_pd_ooc() &&
+         opt.kv_cache_transfer_mode() == "PULL" &&
+         (opt.instance_role() == InstanceRole::PREFILL ||
+          opt.instance_role() == InstanceRole::DECODE) &&
+         p.dp_size() > 1 && p.world_size() == p.dp_size() && p.cp_size() == 1 &&
+         p.ep_size() == 1 && opt.cp_size() == 1 &&
+         p.kv_split_size_effective() == 1 && p.mapping_data().empty() &&
+         p.tp_group_ != nullptr && p.tp_group_->world_size() == 1 &&
+         !::xllm::EPLBConfig::get_instance().enable_eplb();
+}
+}  // namespace
+#endif
+
 WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
                        const torch::Device& device,
                        const runtime::Options& options)
@@ -630,7 +650,10 @@ bool WorkerImpl::allocate_kv_cache_storage(
       if (options_.instance_role() != InstanceRole::PREFILL &&
           options_.enable_graph()) {
         CHECK(options_.instance_role() == InstanceRole::DECODE);
-        CHECK_GE(parallel_args_.world_size(), 1);
+        if (!independent_qwen4_dp(options_, parallel_args_) ||
+            use_qwen4_paged_indexer(args)) {
+          CHECK_EQ(parallel_args_.world_size(), 1);
+        }
         CHECK_EQ(options_.cp_size(), 1);
       }
       const int64_t row_bytes =
@@ -816,10 +839,17 @@ void WorkerImpl::process_group_test() {
   // create random tensors
   const auto options = torch::dtype(torch::kHalf).device(device_);
   torch::Tensor tensor = torch::randn({10, 10}, options);
-  // call allreduce
-  parallel_state::reduce(tensor, parallel_args_.process_group_);
-  // call allgather
-  parallel_state::gather(tensor, parallel_args_.process_group_);
+  auto* group = parallel_args_.process_group_;
+#if defined(USE_MUSA)
+  if (independent_qwen4_dp(options_, parallel_args_)) {
+    group = parallel_args_.tp_group_;
+    CHECK_EQ(group->rank(), 0);
+    LOG_FIRST_N(INFO, 1) << "[QWEN4_PURE_DP] TP1 group validation, dp_rank="
+                         << parallel_args_.rank();
+  }
+#endif
+  parallel_state::reduce(tensor, group);
+  parallel_state::gather(tensor, group);
 }
 
 ForwardInput WorkerImpl::prepare_inputs(Batch& batch) {
@@ -2440,23 +2470,27 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
   if (options_.enable_speculative_decode() && !options_.is_draft_engine() &&
       is_qwen4_moe_model_type(args.model_type()) &&
       SpeculativeConfig::is_mtp_algorithm(speculative_algorithm)) {
-    // Qwen4 PLE maintains per-slot state for batched MTP on Decode
-    // (world_size=1); on PREFILL (CP2), MTP spec verify does not run, only
-    // prefill + draft KV init.
-    if (options_.instance_role() != InstanceRole::PREFILL) {
-      CHECK_EQ(options_.cp_size(), 1);
-      CHECK_EQ(parallel_args_.dp_size(), 1);
+    // Each independent DP replica owns complete PLE, GDN and MTP state.
+    const bool pure_dp = independent_qwen4_dp(options_, parallel_args_) &&
+                         args.model_type() == "qwen4_moe" &&
+                         !use_qwen4_paged_indexer(args);
+    if (pure_dp) {
+      LOG(INFO) << "[QWEN4_PURE_DP] MTP replica rank=" << parallel_args_.rank()
+                << "/" << parallel_args_.dp_size();
+    } else if (options_.instance_role() != InstanceRole::PREFILL) {
+      CHECK_EQ(parallel_args_.world_size(), 1)
+          << "Qwen4 MTP decode requires a single-GPU replica";
     }
     if (options_.enable_disagg_pd()) {
-      if (options_.instance_role() == InstanceRole::PREFILL) {
-        CHECK_EQ(parallel_args_.world_size(), options_.cp_size());
-        CHECK(!options_.enable_schedule_overlap());
-      } else {
-        CHECK_EQ(options_.cp_size(), 1);
-        CHECK_GE(parallel_args_.world_size(), 1);
+      CHECK_EQ(options_.cp_size(), 1);
+      if (!pure_dp) {
+        CHECK_EQ(parallel_args_.world_size(), 1);
       }
       CHECK_GE(options_.num_speculative_tokens(), 1);
       CHECK_LE(options_.num_speculative_tokens(), 4);
+      if (options_.instance_role() == InstanceRole::PREFILL) {
+        CHECK(!options_.enable_schedule_overlap());
+      }
     }
     args.layers_to_capture({static_cast<int32_t>(args.n_layers()) - 1});
   }

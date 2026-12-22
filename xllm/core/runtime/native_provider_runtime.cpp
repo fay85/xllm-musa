@@ -59,6 +59,27 @@ std::string lowercase_ascii(std::string value) {
   return value;
 }
 
+std::vector<std::string> api_features_for_backend(const std::string& backend) {
+  const EngineType engine_type(backend);
+  switch (static_cast<EngineType::Value>(engine_type)) {
+    case EngineType::VLM:
+    case EngineType::VLMSSM:
+      return {"chat_completions", "multimodal_chat_completions"};
+    case EngineType::DIT:
+      return {"image_generation",
+              "audio_generation",
+              "text_generation",
+              "video_generation"};
+    case EngineType::REC:
+      return {"completions", "chat_completions"};
+    case EngineType::LLM:
+    case EngineType::SSM:
+      return {"chat_completions", "completions"};
+    default:
+      return {"chat_completions", "completions"};
+  }
+}
+
 std::optional<proto::EngineRole> native_engine_role(
     const InstanceInfo& instance_info) {
   const InstanceRole role(instance_info.type);
@@ -326,7 +347,7 @@ collect_native_provider_descriptor_config(
                                        scheduler.enable_chunked_prefill() &&
                                        scheduler.enable_mix_batch(),
       .supports_prefill_only = *role == proto::ENGINE_ROLE_PREFILL,
-      .api_features = {"chat_completions", "completions"},
+      .api_features = api_features_for_backend(model_config.backend()),
   };
 }
 

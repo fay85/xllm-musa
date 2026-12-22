@@ -15,9 +15,9 @@ limitations under the License.
 
 #include "layers/musa/qwen4_ple.h"
 
-#include <c10/cuda/CUDAStream.h>
 #include <glog/logging.h>
 #include <musa_runtime.h>
+#include <torch_musa/csrc/core/MUSAStream.h>
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +40,22 @@ constexpr uint64_t kSplitMixM2 = 0x94D049BB133111EBULL;
 constexpr int64_t kLayerPrime = 10007;
 thread_local bool g_pd_capture_only = false;
 thread_local std::vector<int32_t> g_graph_read_ids;
+thread_local std::vector<std::string> g_graph_request_ids;
+std::unordered_map<const Qwen4PLEImpl*, std::unordered_map<int32_t, int64_t>>&
+ple_pending_conv_pos() {
+  static std::unordered_map<const Qwen4PLEImpl*,
+                            std::unordered_map<int32_t, int64_t>>
+      m;
+  return m;
+}
+std::unordered_map<const Qwen4PLEImpl*,
+                   std::unordered_map<int32_t, std::string>>&
+ple_slot_request_ids() {
+  static std::unordered_map<const Qwen4PLEImpl*,
+                            std::unordered_map<int32_t, std::string>>
+      m;
+  return m;
+}
 
 uint64_t splitmix64(uint64_t value) {
   value += kSplitMixGamma;
@@ -448,7 +464,8 @@ void Qwen4PLEImpl::restore_cache(SlotState& state,
                                  int32_t read_id,
                                  int32_t slot,
                                  int64_t position,
-                                 bool verify) {
+                                 bool verify,
+                                 bool is_graph_warmup) {
   CHECK_GE(position, 0);
   if (position == 0) {
     state = SlotState{};
@@ -473,12 +490,33 @@ void Qwen4PLEImpl::restore_cache(SlotState& state,
                            << " -> " << slot << " checkpoint=" << checkpoint
                            << " position=" << position;
     }
-    CHECK_EQ(checkpoint, state.pending_position);
-    CHECK(state.pending_tokens.defined() && state.pending_conv.defined())
-        << " read=" << read_id << " write=" << slot
-        << " checkpoint=" << checkpoint << " position=" << position
-        << " tokens=" << state.pending_tokens.defined()
-        << " conv=" << state.pending_conv.defined();
+    // Synthetic warmup can run without a preceding PD pull. A live verify
+    // must advance every accepted token, including after a slot move.
+    // Replaying an older checkpoint would silently lose that history.
+    if (!state.pending_tokens.defined() || !state.pending_conv.defined() ||
+        checkpoint != state.pending_position ||
+        state.pending_tokens.size(0) != state.pending_conv.size(0) ||
+        position - checkpoint > state.pending_tokens.size(0)) {
+      CHECK(is_graph_warmup)
+          << "Qwen4 PLE cannot advance a live verify from checkpoint="
+          << checkpoint << " position=" << position << " read=" << read_id
+          << " write=" << slot << " pending_position=" << state.pending_position
+          << " tokens=" << state.pending_tokens.defined()
+          << " conv=" << state.pending_conv.defined();
+      LOG_FIRST_N(WARNING, 8)
+          << "Qwen4 PLE warmup state/cache mismatch, restoring checkpoint "
+          << checkpoint << " at position " << position << " read=" << read_id
+          << " write=" << slot << " pending_position=" << state.pending_position
+          << " tokens=" << state.pending_tokens.defined()
+          << " conv=" << state.pending_conv.defined();
+      state = SlotState{};
+      state.context_tokens = header.narrow(0, 1, ngram_size_ - 1);
+      state.conv_history = row.slice(0, header_bytes)
+                               .view(kv_weight_.scalar_type())
+                               .view({state_len_, hc_count_ * hidden_size_})
+                               .clone();
+      return;
+    }
     CHECK_EQ(state.pending_tokens.size(0), state.pending_conv.size(0));
     CHECK_LE(position - checkpoint, state.pending_tokens.size(0));
     advance_history(state, position);
@@ -558,6 +596,7 @@ struct AsyncPleJob {
   int32_t padded_num_tokens = 1;
   int32_t tok_numel = 0;
   bool tok_is_i32 = false;
+  std::vector<int64_t> previous_positions;
 };
 
 std::unordered_map<const Qwen4PLEImpl*, std::deque<AsyncPleJob>>&
@@ -581,7 +620,7 @@ void drain_pending_async_ple(const Qwen4PLEImpl* ple) {
     }
   }
   if (pending > 0) {
-    musaStreamSynchronize(c10::cuda::getCurrentCUDAStream().stream());
+    musaStreamSynchronize(c10::musa::getCurrentMUSAStream().stream());
   }
 }
 
@@ -796,7 +835,8 @@ torch::Tensor Qwen4PLEImpl::forward(const torch::Tensor& streams,
                       slot_ids,
                       {},
                       {},
-                      {});
+                      {},
+                      /*is_graph_warmup=*/false);
 }
 
 torch::Tensor Qwen4PLEImpl::forward_with_cache(
@@ -808,7 +848,8 @@ torch::Tensor Qwen4PLEImpl::forward_with_cache(
     const std::vector<int32_t>& read_ids,
     const std::vector<int32_t>& kv_cu_seqlens,
     const torch::Tensor& cache,
-    bool is_spec_verify) {
+    bool is_spec_verify,
+    bool is_graph_warmup) {
   return forward_impl(streams,
                       input_ids,
                       is_spec_verify ? std::vector<int32_t>{} : cu_seqlens,
@@ -817,7 +858,8 @@ torch::Tensor Qwen4PLEImpl::forward_with_cache(
                       write_ids,
                       read_ids,
                       kv_cu_seqlens,
-                      cache);
+                      cache,
+                      is_graph_warmup);
 }
 
 torch::Tensor Qwen4PLEImpl::forward_impl(
@@ -829,7 +871,8 @@ torch::Tensor Qwen4PLEImpl::forward_impl(
     const std::vector<int32_t>& slot_ids,
     const std::vector<int32_t>& read_ids,
     const std::vector<int32_t>& kv_cu_seqlens,
-    const torch::Tensor& cache) {
+    const torch::Tensor& cache,
+    bool is_graph_warmup) {
   drain_pending_async_ple(this);
   const int64_t total_tokens = streams.size(0);
   CHECK_EQ(input_ids.numel(), total_tokens)
@@ -910,7 +953,13 @@ torch::Tensor Qwen4PLEImpl::forward_impl(
                   : first_pos;
     first_positions[s] = first_token;
     if (use_cache) {
-      restore_cache(st, cache, read_ids[s], slot, first_token, is_spec_verify);
+      restore_cache(st,
+                    cache,
+                    read_ids[s],
+                    slot,
+                    first_token,
+                    is_spec_verify,
+                    is_graph_warmup);
     } else {
       advance_history(st, first_pos);
     }
@@ -995,8 +1044,10 @@ torch::Tensor Qwen4PLEImpl::warmup_prefill(
 
 void Qwen4PLEImpl::run_ple_lookup() {
   auto& q = ple_pending_jobs()[this];
-  if (!q.empty()) {
-    AsyncPleJob job = std::move(q.front());
+  const bool async = !q.empty();
+  AsyncPleJob job;
+  if (async) {
+    job = std::move(q.front());
     q.pop_front();
     async_lookup_state_.key = job.key;
     async_lookup_state_.slot_ids = std::move(job.slot_ids);
@@ -1062,7 +1113,11 @@ void Qwen4PLEImpl::run_ple_lookup() {
       if (meta.seq_positions[s] == 0) {
         st->context_tokens = torch::Tensor();
       } else if (st->pending_tokens.defined()) {
-        const int64_t accepted = meta.seq_positions[s] - st->pending_position;
+        const int64_t previous =
+            (async && static_cast<size_t>(s) < job.previous_positions.size())
+                ? job.previous_positions[static_cast<size_t>(s)]
+                : st->pending_position;
+        const int64_t accepted = meta.seq_positions[s] - previous;
         if (accepted > 0 && accepted <= st->pending_tokens.size(0)) {
           remember_context(*st, st->pending_tokens.slice(0, 0, accepted));
         }
@@ -1138,7 +1193,9 @@ void Qwen4PLEImpl::run_ple_lookup() {
         std::memcpy(seq_toks.data_ptr<int64_t>(),
                     buf.tokens_pinned.data_ptr<int64_t>() + begin,
                     static_cast<size_t>(meta.tokens_per_seq) * sizeof(int64_t));
-        st->pending_position = meta.seq_positions[s];
+        if (!async) {
+          st->pending_position = meta.seq_positions[s];
+        }
         st->pending_tokens = std::move(seq_toks);
       }
     }
@@ -1150,7 +1207,8 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
     const std::vector<int32_t>& slot_ids,
     const std::vector<int64_t>& seq_positions,
     int32_t tokens_per_seq,
-    int32_t padded_num_tokens) {
+    int32_t padded_num_tokens,
+    bool is_graph_warmup) {
   CHECK_GT(tokens_per_seq, 0);
   CHECK_GT(padded_num_tokens, 0);
   CHECK_EQ(padded_num_tokens % tokens_per_seq, 0);
@@ -1194,21 +1252,130 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
   }
   // Capture binds the transferred cache, but only replay may consume it.
   // Read it every step: a reused slot and length do not identify a request.
+  static const bool fast_pd_ple = [] {
+    const char* env = std::getenv("XLLM_QWEN4_FAST_PD_PLE");
+    return env == nullptr || env[0] != '0';
+  }();
   if (buf.pd_cache.defined()) {
     CHECK_EQ(slot_ids.size(), seq_positions.size());
     CHECK_EQ(g_graph_read_ids.size(), slot_ids.size());
-    prep_lock.unlock();
-    drain_pending_async_ple(this);
-    for (int32_t s = 0; s < active_seqs; ++s) {
-      const int32_t slot = slot_ids[s];
-      restore_cache(slot_states_[slot],
-                    buf.pd_cache,
-                    g_graph_read_ids[s],
-                    slot,
-                    seq_positions[s],
-                    /*verify=*/tokens_per_seq > 1);
+    const bool verify = tokens_per_seq > 1;
+    if (fast_pd_ple && verify) {
+      auto& req_map = ple_slot_request_ids()[this];
+      auto is_in_memory = [&](int32_t s, int32_t read_id, int64_t pos) {
+        if (static_cast<size_t>(s) >= g_graph_request_ids.size() ||
+            g_graph_request_ids[s].empty()) {
+          return false;
+        }
+        auto rit = req_map.find(read_id);
+        if (rit == req_map.end() || rit->second != g_graph_request_ids[s]) {
+          return false;
+        }
+        auto it_st = slot_states_.find(read_id);
+        auto& cpos_map = ple_pending_conv_pos()[this];
+        const int64_t cpos =
+            (cpos_map.count(read_id) > 0)
+                ? cpos_map[read_id]
+                : (it_st != slot_states_.end() ? it_st->second.pending_position
+                                               : -1);
+        return (it_st != slot_states_.end()) &&
+               it_st->second.pending_conv.defined() && (pos > cpos) &&
+               (pos - cpos <= it_st->second.pending_conv.size(0));
+      };
+      bool any_needs_restore = false;
+      bool any_slot_move = false;
+      for (int32_t s = 0; s < active_seqs; ++s) {
+        const int64_t pos = seq_positions[s];
+        if (pos == 0) continue;
+        if (!is_in_memory(s, g_graph_read_ids[s], pos)) {
+          any_needs_restore = true;
+        } else if (g_graph_read_ids[s] != slot_ids[s]) {
+          any_slot_move = true;
+        }
+      }
+      if (any_needs_restore || any_slot_move) {
+        prep_lock.unlock();
+        drain_pending_async_ple(this);
+        prep_lock.lock();
+        // Snapshot any source states that are moving slots (handles swap
+        // aliasing).
+        std::vector<SlotState> moved_states(static_cast<size_t>(active_seqs));
+        std::vector<int64_t> moved_positions(static_cast<size_t>(active_seqs),
+                                             -1);
+        auto& positions = ple_pending_conv_pos()[this];
+        std::vector<bool> is_moved(static_cast<size_t>(active_seqs), false);
+        for (int32_t s = 0; s < active_seqs; ++s) {
+          const int32_t slot = slot_ids[s];
+          const int32_t read_id = g_graph_read_ids[s];
+          const int64_t pos = seq_positions[s];
+          if (pos > 0 && read_id != slot && is_in_memory(s, read_id, pos)) {
+            moved_states[static_cast<size_t>(s)] = slot_states_[read_id];
+            auto it = positions.find(read_id);
+            moved_positions[static_cast<size_t>(s)] =
+                it == positions.end()
+                    ? moved_states[static_cast<size_t>(s)].pending_position
+                    : it->second;
+            is_moved[static_cast<size_t>(s)] = true;
+          }
+        }
+        for (int32_t s = 0; s < active_seqs; ++s) {
+          const int32_t slot = slot_ids[s];
+          const int32_t read_id = g_graph_read_ids[s];
+          const int64_t pos = seq_positions[s];
+          const std::string req_id =
+              (static_cast<size_t>(s) < g_graph_request_ids.size())
+                  ? g_graph_request_ids[s]
+                  : std::string();
+          if (pos == 0) {
+            slot_states_[slot] = SlotState{};
+            ple_pending_conv_pos()[this].erase(slot);
+            if (!req_id.empty()) req_map[slot] = req_id;
+          } else if (is_moved[static_cast<size_t>(s)]) {
+            slot_states_[slot] =
+                std::move(moved_states[static_cast<size_t>(s)]);
+            positions[slot] = moved_positions[static_cast<size_t>(s)];
+            if (!req_id.empty()) req_map[slot] = req_id;
+          } else if (read_id == slot && is_in_memory(s, read_id, pos)) {
+            // Already in place; conv_history & context_tokens advance below.
+          } else {
+            // Newly arrived request from Prefill: restore from pd_cache.
+            prep_lock.unlock();
+            restore_cache(slot_states_[slot],
+                          buf.pd_cache,
+                          read_id,
+                          slot,
+                          pos,
+                          /*verify=*/true,
+                          is_graph_warmup);
+            prep_lock.lock();
+            ple_pending_conv_pos()[this].erase(slot);
+            if (!req_id.empty()) req_map[slot] = req_id;
+          }
+        }
+      }
+    } else {
+      prep_lock.unlock();
+      drain_pending_async_ple(this);
+      for (int32_t s = 0; s < active_seqs; ++s) {
+        const int32_t slot = slot_ids[s];
+        if (VLOG_IS_ON(1) && verify && !is_graph_warmup) {
+          VLOG(1) << "PD PLE graph read=" << g_graph_read_ids[s]
+                  << " write=" << slot << " position=" << seq_positions[s]
+                  << " request_id="
+                  << (static_cast<size_t>(s) < g_graph_request_ids.size()
+                          ? g_graph_request_ids[s]
+                          : std::string());
+        }
+        restore_cache(slot_states_[slot],
+                      buf.pd_cache,
+                      g_graph_read_ids[s],
+                      slot,
+                      seq_positions[s],
+                      verify,
+                      is_graph_warmup);
+      }
+      prep_lock.lock();
     }
-    prep_lock.lock();
   }
   for (int32_t s = 0; s < padded_seqs; ++s) {
     const bool is_active = s < active_seqs;
@@ -1220,7 +1387,10 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
       if (seq_positions[s] == 0) {
         st->conv_history = torch::Tensor();
       } else if (st->pending_conv.defined()) {
-        const int64_t accepted = seq_positions[s] - st->pending_position;
+        auto& cpos_map = ple_pending_conv_pos()[this];
+        const int64_t ppos =
+            (cpos_map.count(slot) > 0) ? cpos_map[slot] : st->pending_position;
+        const int64_t accepted = seq_positions[s] - ppos;
         if (accepted > 0 && accepted <= st->pending_conv.size(0)) {
           remember_conv(*st, st->pending_conv.slice(0, 0, accepted));
         }
@@ -1242,8 +1412,8 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
   CHECK(tok_is_i32 || flat_tok.scalar_type() == torch::kLong)
       << "Unsupported PLE token dtype: " << flat_tok.scalar_type();
 
-  if (!buf.pd_cache.defined() && qwen4_async_ple_enabled() &&
-      flat_tok.is_cuda()) {
+  if ((!buf.pd_cache.defined() || (fast_pd_ple && tokens_per_seq > 1)) &&
+      qwen4_async_ple_enabled() && flat_tok.is_cuda()) {
     AsyncPleJob job;
     job.ple = this;
     job.key = key;
@@ -1253,12 +1423,20 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
     job.padded_num_tokens = padded_num_tokens;
     job.tok_numel = tok_numel;
     job.tok_is_i32 = tok_is_i32;
+    job.previous_positions.reserve(active_seqs);
     {
       std::lock_guard<std::mutex> lk(ple_async_mutex());
+      for (int32_t s = 0; s < active_seqs; ++s) {
+        const int32_t slot =
+            static_cast<size_t>(s) < slot_ids.size() ? slot_ids[s] : s;
+        auto& st = slot_states_[slot];
+        job.previous_positions.push_back(st.pending_position);
+        st.pending_position = seq_positions[s];
+      }
       ple_pending_jobs()[this].push_back(std::move(job));
       ++ple_inflight_callbacks()[this];
     }
-    musaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
     const size_t tok_bytes = static_cast<size_t>(tok_numel) *
                              (tok_is_i32 ? sizeof(int32_t) : sizeof(int64_t));
     if (tok_bytes > 0) {
@@ -1334,7 +1512,11 @@ void Qwen4PLEImpl::commit_decode_graph_step(
     return;
   }
   auto& buf = it->second;
-  if (buf.pd_cache.defined()) {
+  static const bool fast_pd_ple_commit = [] {
+    const char* env = std::getenv("XLLM_QWEN4_FAST_PD_PLE");
+    return env == nullptr || env[0] != '0';
+  }();
+  if (buf.pd_cache.defined() && (!fast_pd_ple_commit || !is_spec_verify)) {
     CHECK_EQ(is_spec_verify, tokens_per_seq > 1);
     // PD lookup was synchronous. Never hold the callback mutex across a
     // blocking host-to-device header copy.
@@ -1349,7 +1531,10 @@ void Qwen4PLEImpl::commit_decode_graph_step(
     const int64_t end = begin + tokens_per_seq;
     auto seq_conv = buf.conv_input.slice(0, begin, end).detach();
     if (is_spec_verify) {
-      st.pending_position = seq_positions[s];
+      ple_pending_conv_pos()[this][slot] = seq_positions[s];
+      if (!fast_pd_ple_commit || !buf.pd_cache.defined()) {
+        st.pending_position = seq_positions[s];
+      }
       st.pending_conv = seq_conv.clone();
     } else {
       remember_conv(st, seq_conv);
@@ -1498,6 +1683,10 @@ void set_qwen4_graph_padded_num_tokens(int32_t padded_num_tokens,
 
 int32_t qwen4_graph_padded_num_tokens() {
   return g_qwen4_graph_padded_num_tokens;
+}
+
+void set_qwen4_graph_request_ids(const std::vector<std::string>& request_ids) {
+  g_graph_request_ids = request_ids;
 }
 
 }  // namespace layer

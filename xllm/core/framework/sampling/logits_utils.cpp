@@ -13,15 +13,55 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "logits_utils.h"
+#include "framework/sampling/logits_utils.h"
 
 #include <torch/torch.h>
 
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <mutex>
 
 namespace xllm {
+
+namespace {
+std::mutex& top_k_hint_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+struct TopKHintEntry {
+  const void* storage = nullptr;
+  int64_t max_k = -1;
+};
+TopKHintEntry g_top_k_hints[256];
+size_t g_top_k_hint_cursor = 0;
+}  // namespace
+
+void register_top_k_max_hint(const torch::Tensor& t, int64_t max_k) {
+  if (!t.defined()) return;
+  const void* key = t.data_ptr();
+  std::lock_guard<std::mutex> lk(top_k_hint_mutex());
+  for (auto& e : g_top_k_hints) {
+    if (e.storage == key) {
+      e.max_k = max_k;
+      return;
+    }
+  }
+  g_top_k_hints[g_top_k_hint_cursor & 255] = {key, max_k};
+  ++g_top_k_hint_cursor;
+}
+
+int64_t lookup_top_k_max_hint(const torch::Tensor& t) {
+  if (!t.defined()) return -1;
+  const void* key = t.data_ptr();
+  std::lock_guard<std::mutex> lk(top_k_hint_mutex());
+  for (const auto& e : g_top_k_hints) {
+    if (e.storage == key) {
+      return e.max_k;
+    }
+  }
+  return -1;
+}
 
 void apply_frequency_presence_penalties(
     torch::Tensor& logits,
@@ -127,8 +167,13 @@ void apply_top_k_top_p(torch::Tensor& logits,
     const float ninf = -std::numeric_limits<float>::infinity();
     int64_t k;
     if (top_k.defined()) {
-      // One host sync to size the topk window; avoids sorting full vocab.
-      k = top_k.max().item<int64_t>();
+      int64_t hint = lookup_top_k_max_hint(top_k);
+      if (hint >= 0) {
+        k = hint;
+      } else {
+        // Fallback: one host sync to size the topk window.
+        k = top_k.max().item<int64_t>();
+      }
       if (k <= 0) {
         k = std::min<int64_t>(vocab, 1000);
       }
@@ -141,8 +186,15 @@ void apply_top_k_top_p(torch::Tensor& logits,
         logits.topk(k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
     if (top_k.defined()) {
       auto k_vals = top_k.clamp(1, vocab).unsqueeze(-1).to(torch::kLong);
-      auto k_mask =
-          torch::arange(k, sorted.device()).expand_as(sorted) >= k_vals;
+      static thread_local torch::Tensor cached_k_arange;
+      if (!cached_k_arange.defined() ||
+          cached_k_arange.device() != sorted.device() ||
+          cached_k_arange.numel() < k) {
+        cached_k_arange = torch::arange(
+            std::max<int64_t>(k, 64),
+            torch::TensorOptions().dtype(torch::kLong).device(sorted.device()));
+      }
+      auto k_mask = cached_k_arange.narrow(0, 0, k).expand_as(sorted) >= k_vals;
       sorted.masked_fill_(k_mask, ninf);
     }
     if (top_p.defined()) {
@@ -156,8 +208,7 @@ void apply_top_k_top_p(torch::Tensor& logits,
     }
     // k=5 still softmaxes the whole vocabulary after scatter. Keep the window
     // so the sampler can draw from these k logits instead.
-    if (sample_window != nullptr && top_k.defined() && !top_p.defined() &&
-        k <= 32) {
+    if (sample_window != nullptr && top_k.defined() && k <= 64) {
       sample_window->values = sorted;
       sample_window->indices = idx.to(torch::kLong);
     }

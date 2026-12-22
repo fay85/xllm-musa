@@ -84,6 +84,28 @@ DEFINE_COUNTER(musa_gdn_checkpoint_bucket_targets_total,
                "Interior targets written by the bucketed GDN runner");
 DEFINE_COUNTER(musa_gdn_checkpoint_eager_forwards_total,
                "Eager Prefill target forwards with interior checkpoints");
+DEFINE_COUNTER(musa_qwen4_prefill_graph_replays_total,
+               "Qwen4 target Prefill piecewise graph replays");
+DEFINE_COUNTER(musa_qwen4_prefill_graph_eager_total,
+               "Qwen4 target Prefill forwards that missed piecewise graph");
+
+DEFINE_COUNTER(musa_qwen4_unpaged_prefill_replays_total,
+               "Qwen4 unpaged target piecewise replays including first replay");
+DEFINE_COUNTER(musa_qwen4_unpaged_prefill_cache_hits_total,
+               "Qwen4 unpaged target piecewise replays using a cached graph");
+DEFINE_COUNTER(musa_qwen4_unpaged_prefill_eager_total,
+               "Qwen4 unpaged target eager prefill forwards");
+
+constexpr uint32_t kQwen4UnpagedChunkTokens = 2048;
+
+bool use_qwen4_unpaged_graph(const ModelArgs& args,
+                             const runtime::Options& options) {
+  static const bool enabled =
+      util::get_bool_env("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH", false);
+  return enabled && is_qwen4_moe_model_type(args.model_type()) &&
+         !use_qwen4_paged_indexer(args) && !options.is_draft_engine() &&
+         options.cp_size() == 1;
+}
 
 bool has_interior_gdn_singlepass_checkpoints(const ModelInputParams& params);
 void parse_gdn_singlepass_checkpoints(
@@ -859,11 +881,12 @@ MusaGraphPersistentParam::MusaGraphPersistentParam(
     const int64_t rows =
         std::max<int64_t>(1, max_seqs_per_batch) *
         std::max<int64_t>(2, options_.num_speculative_tokens() + 1);
-    const int64_t aux_rows =
-        use_qwen4_paged_indexer(args_) &&
-                execution_config.enable_prefill_piecewise_graph()
-            ? std::max(rows, max_tokens_per_batch)
-            : rows;
+    // Piecewise prefill graphs export one aux row per live token for MTP.
+    // Decode-sized buffers (max_seqs * (K+1) = 30 here) fit text-only 27-token
+    // prompts and then fail VLM prefills such as 332 vs 30.
+    const int64_t aux_rows = execution_config.enable_prefill_piecewise_graph()
+                                 ? std::max(rows, max_tokens_per_batch)
+                                 : rows;
     aux_hidden_states_ =
         torch::zeros({aux_rows, args_.hc_count() * args_.hidden_size()},
                      torch::dtype(dtype).device(device));
@@ -3056,6 +3079,17 @@ bool MusaGraph::capture(CausalLM* model,
       captured_result_tokens_ =
           static_cast<uint32_t>(forward_result.hidden_states.size(0));
       persistent_param_.set_hidden_states(forward_result.hidden_states);
+      if (is_piecewise_ && use_qwen4_unpaged_graph(args, options) &&
+          should_capture_graph_aux_hidden_states(args, options)) {
+        const auto& aux = forward_result.aux_hidden_states;
+        // Never publish stale auxiliary rows on an incompatible model.
+        CHECK(
+            aux.defined() && aux.dim() == 2 &&
+            aux.size(0) == actual_num_tokens &&
+            aux.sizes() ==
+                persistent_param_.aux_hidden_states(actual_num_tokens).sizes())
+            << "Qwen4 unpaged graph needs full-sized target HC states";
+      }
       if (should_capture_graph_aux_hidden_states(args, options) &&
           forward_result.aux_hidden_states.defined()) {
         persistent_param_.set_aux_hidden_states(
@@ -3273,6 +3307,7 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
           static_cast<int32_t>(padded_num_tokens_),
           /*capture_only=*/false,
           params.embedding.linear_state_read_ids);
+      xllm::layer::set_qwen4_graph_request_ids(params.embedding.request_ids);
       return model_->prepare_decode_graph_step(tokens, params);
     }();
 
@@ -3967,7 +4002,8 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
           params, &interior_ckpts, &end_of_step_ckpts);
     }
     const auto replay = [&](MusaGraph& graph,
-                            const ModelInputParams& graph_params) {
+                            const ModelInputParams& graph_params,
+                            bool cache_hit) {
       CHECK_EQ(graph.gdn_checkpoint_bucket_runner_, checkpoint_bucket_runner);
       std::optional<ScopedGdnSinglepassCheckpointPlan> completed_plan;
       if (checkpoint_bucket_runner && !interior_ckpts.empty()) {
@@ -3992,7 +4028,28 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
             end_of_step_ckpts,
             checkpoint_bucket_runner);
       }
-      return attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
+      auto output =
+          attach_aux_hidden_states_if_needed(result.hidden_states, n_tokens);
+      if (use_qwen4_unpaged_graph(args_, options_)) {
+        COUNTER_INC(musa_qwen4_unpaged_prefill_replays_total);
+        const int64_t aux_rows = output.aux_hidden_states.defined()
+                                     ? output.aux_hidden_states.size(0)
+                                     : 0;
+        if (cache_hit) {
+          COUNTER_INC(musa_qwen4_unpaged_prefill_cache_hits_total);
+          LOG_EVERY_N(INFO, 64)
+              << "[QWEN4_PIECEWISE_REPLAY] cache_hit=1 hits=" << google::COUNTER
+              << " tokens=" << n_tokens << " kv=" << params.meta.kv_max_seq_len
+              << " slot=" << params.embedding.linear_state_ids.front()
+              << " aux_rows=" << aux_rows;
+        } else {
+          LOG(INFO) << "[QWEN4_PIECEWISE_REPLAY] cache_hit=0 tokens="
+                    << n_tokens << " kv=" << params.meta.kv_max_seq_len
+                    << " slot=" << params.embedding.linear_state_ids.front()
+                    << " aux_rows=" << aux_rows;
+        }
+      }
+      return output;
     };
     const uint32_t graph_num_tokens = get_prefill_graph_num_tokens(
         n_tokens, params, has_interior_checkpoints);
@@ -4000,8 +4057,12 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
         get_prefill_graph_key(n_tokens, params, has_interior_checkpoints);
     auto it = prefill_graphs_.find(graph_key);
     if (it != prefill_graphs_.end()) {
+      if (!options_.is_draft_engine()) {
+        COUNTER_INC(musa_qwen4_prefill_graph_replays_total);
+      }
       return replay(*it->second,
-                    maybe_precompute_embedding_for_graph(tokens, params));
+                    maybe_precompute_embedding_for_graph(tokens, params),
+                    /*cache_hit=*/true);
     }
     std::unique_ptr<MusaGraph> graph;
     std::unique_ptr<MusaMemPool> pool_owner;
@@ -4065,7 +4126,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
                   << " batch=" << effective_num_sequences
                   << " targets=" << interior_ckpts.size();
       }
-      return replay(*stored, *graph_params_opt);
+      return replay(*stored, *graph_params_opt, /*cache_hit=*/false);
     }
     graph.reset();
     pool_owner.reset();
@@ -4083,7 +4144,20 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
   // graph runs eager.
   if (is_prefill || (params.meta.batch_forward_type.is_chunked_prefill() &&
                      !params.is_spec_verify)) {
+    if (!options_.is_draft_engine()) {
+      COUNTER_INC(musa_qwen4_prefill_graph_eager_total);
+      LOG_FIRST_N(WARNING, 16)
+          << "Qwen4 target Prefill missed piecewise graph: tokens=" << n_tokens
+          << " sequences=" << effective_num_sequences
+          << " chunked=" << params.meta.batch_forward_type.is_chunked_prefill()
+          << " interior_ckpt=" << has_interior_checkpoints
+          << " linear_states=" << params.embedding.linear_state_ids.size()
+          << " retained_graphs=" << prefill_graphs_.size();
+    }
     COUNTER_INC(num_model_execution_total_eager);
+    if (use_qwen4_unpaged_graph(args_, options_)) {
+      COUNTER_INC(musa_qwen4_unpaged_prefill_eager_total);
+    }
     if (has_interior_checkpoints) {
       COUNTER_INC(musa_gdn_checkpoint_eager_forwards_total);
     }
@@ -4590,12 +4664,23 @@ bool MusaGraphExecutorImpl::use_prefill_piecewise_graph(
     int64_t bucket_capture_min_hits,
     std::size_t& required_free_bytes) {
   const bool qwen4 = is_qwen4_moe_model_type(args_.model_type());
-  static const bool kAllowUnpagedPrefillGraph =
-      util::get_bool_env("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH", false);
-  if (qwen4 && (options_.is_draft_engine() ||
-                (!use_qwen4_paged_indexer(args_) && !kAllowUnpagedPrefillGraph) ||
-                options_.cp_size() != 1 || has_interior_checkpoints)) {
+  if (qwen4 && (options_.is_draft_engine() || options_.cp_size() != 1 ||
+                has_interior_checkpoints)) {
     return false;
+  }
+  if (qwen4 && !use_qwen4_paged_indexer(args_)) {
+    // PLE consumes one live slot. GDN commits the last real row. Keep
+    // joined tails, short chunks and padded batches on the eager path.
+    if (!use_qwen4_unpaged_graph(args_, options_) ||
+        num_tokens != kQwen4UnpagedChunkTokens ||
+        params.meta.q_max_seq_len != static_cast<int64_t>(num_tokens) ||
+        params.meta.kv_max_seq_len < static_cast<int64_t>(num_tokens) ||
+        params.meta.num_sequences != 1 ||
+        params.meta.actual_num_sequences > 1 ||
+        params.embedding.linear_state_ids.size() != 1 ||
+        params.skip_pcp_gather || params.pcp_input_is_sharded) {
+      return false;
+    }
   }
   const auto& execution_config = ::xllm::ExecutionConfig::get_instance();
   if (!execution_config.enable_graph() ||
@@ -4774,7 +4859,7 @@ uint32_t MusaGraphExecutorImpl::get_prefill_graph_num_tokens(
     uint32_t num_tokens,
     const ModelInputParams& params,
     bool has_interior_checkpoints) const {
-  if (use_qwen4_paged_indexer(args_)) {
+  if (is_qwen4_moe_model_type(args_.model_type())) {
     // GDN commits the last row of this forward as recurrent state. Capture
     // only exact token counts until its Qwen4 path supports padded commits.
     return num_tokens;
@@ -4843,6 +4928,17 @@ std::vector<int32_t> MusaGraphExecutorImpl::get_prefill_graph_key(
                                     ? params.meta.actual_num_sequences
                                     : params.meta.num_sequences;
   key.emplace_back(num_sequences == 1 ? 1 : 0);
+  if (use_qwen4_unpaged_graph(args_, options_)) {
+    // Separate cold GDN initialization from continuation. Persistent read and
+    // write indices and the PLE runner's live slot are refreshed on each
+    // replay.
+    key.emplace_back(
+        params.meta.kv_max_seq_len > static_cast<int64_t>(num_tokens) ? 1 : 0);
+    key.emplace_back(
+        params.linear_state_validity_mask.empty()
+            ? -1
+            : static_cast<int32_t>(params.linear_state_validity_mask.front()));
+  }
   if (use_qwen4_paged_indexer(args_)) {
     const int64_t history = params.meta.kv_max_seq_len - num_tokens;
     CHECK_GE(history, 0);

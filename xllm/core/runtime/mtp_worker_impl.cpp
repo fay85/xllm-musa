@@ -586,6 +586,42 @@ void set_positions_tensor(ForwardInput& input,
   input.device_tensors_ready = true;
 }
 
+// Qwen4 MUSA TP1 EP1 owns the experts, attention, logits and caches
+// locally. Allow the existing paged MTP overlap path only with the same
+// independent-rank contract as step_empty(). Other models and layouts
+// retain all original collective guards.
+bool allow_qwen4_dp_combined(const ParallelArgs& parallel,
+                             const runtime::Options& opts,
+                             const ModelContext& target,
+                             const ModelContext& draft,
+                             bool adaptive) {
+#if defined(USE_MUSA)
+  static const bool enabled =
+      util::get_bool_env("XLLM_QWEN4_PURE_DP", false) &&
+      util::get_bool_env("XLLM_QWEN4_DP_COMBINED", false);
+  if (!enabled || adaptive || parallel.dp_size() <= 1 ||
+      parallel.world_size() != parallel.dp_size() || parallel.ep_size() != 1 ||
+      parallel.cp_size() != 1 || opts.cp_size() != 1 ||
+      parallel.kv_split_size_effective() != 1 ||
+      !parallel.mapping_data().empty() || parallel.tp_group_ == nullptr ||
+      parallel.tp_group_->world_size() != 1 ||
+      ::xllm::EPLBConfig::get_instance().enable_eplb() ||
+      !opts.enable_disagg_pd() || opts.enable_pd_ooc() ||
+      opts.kv_cache_transfer_mode() != "PULL" ||
+      opts.instance_role() != InstanceRole::DECODE ||
+      !opts.enable_schedule_overlap() || opts.num_speculative_tokens() != 2) {
+    return false;
+  }
+  const auto& model = target.get_model_args().model_type();
+  return (model == "qwen4_moe" || model == "qwen4_moe_text") &&
+         draft.get_model_args().model_type() == "qwen4_moe_mtp" &&
+         !ModelConfig::is_python_model_impl(target.get_model_impl()) &&
+         !ModelConfig::is_python_model_impl(draft.get_model_impl());
+#else
+  return false;
+#endif
+}
+
 runtime::Options mtp_target_options(const runtime::Options& options) {
   auto opts = options;
   opts.enable_schedule_overlap(false)
@@ -1663,12 +1699,51 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
   }
   flush_pending_target_context();
 
-  const bool need_cross_dp_forward =
-      parallel_args_.ep_size() > 1 ||
-      context_.get_model_args().n_routed_experts() > 0 ||
-      !parallel_args_.mapping_data().empty() ||
-      (adaptive_spec_controller_ != nullptr &&
-       adaptive_spec_controller_->enabled());
+  // Qwen4 MUSA experts reduce only inside their TP group. On a pure DP
+  // deployment each rank owns all experts and TP1 has no peers. Use the
+  // existing idle path to retire pending work without forwarding dummy
+  // target or draft inputs. Preserve every non-MoE collective condition.
+  bool moe_requires_collective =
+      context_.get_model_args().n_routed_experts() > 0;
+#if defined(USE_MUSA)
+  static const bool enable_pure_dp =
+      util::get_bool_env("XLLM_QWEN4_PURE_DP", false);
+  const auto& args = context_.get_model_args();
+  if (enable_pure_dp && moe_requires_collective &&
+      (args.model_type() == "qwen4_moe" ||
+       args.model_type() == "qwen4_moe_text") &&
+      draft_impl_ != nullptr &&
+      draft_impl_->context_.get_model_args().model_type() == "qwen4_moe_mtp" &&
+      !ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
+      !ModelConfig::is_python_model_impl(
+          draft_impl_->context_.get_model_impl()) &&
+      options_.enable_disagg_pd() && !options_.enable_pd_ooc() &&
+      options_.kv_cache_transfer_mode() == "PULL" &&
+      (options_.instance_role() == InstanceRole::PREFILL ||
+       options_.instance_role() == InstanceRole::DECODE) &&
+      parallel_args_.dp_size() > 1 &&
+      parallel_args_.world_size() == parallel_args_.dp_size() &&
+      parallel_args_.cp_size() == 1 && options_.cp_size() == 1 &&
+      parallel_args_.ep_size() == 1 &&
+      parallel_args_.kv_split_size_effective() == 1 &&
+      parallel_args_.tp_group_ != nullptr &&
+      parallel_args_.tp_group_->world_size() == 1 &&
+      !::xllm::EPLBConfig::get_instance().enable_eplb()) {
+    moe_requires_collective = false;
+  }
+#endif
+  const bool need_cross_dp_forward = parallel_args_.ep_size() > 1 ||
+                                     moe_requires_collective ||
+                                     !parallel_args_.mapping_data().empty() ||
+                                     (adaptive_spec_controller_ != nullptr &&
+                                      adaptive_spec_controller_->enabled());
+#if defined(USE_MUSA)
+  if (enable_pure_dp && parallel_args_.dp_size() > 1) {
+    LOG_FIRST_N(INFO, 1) << "[QWEN4_PURE_DP] MTP idle rank="
+                         << parallel_args_.rank()
+                         << " cross_dp_forward=" << need_cross_dp_forward;
+  }
+#endif
   if (!need_cross_dp_forward) {
     if (pending_draft_context_.output.has_value()) {
       const int32_t ret = compute_stream_->synchronize();
@@ -2139,6 +2214,32 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   const bool use_device_target_context =
       can_use_device_target_context(input) && matching_device_target_context &&
       device_target_context_ready_for_batch(input);
+#if defined(USE_MUSA)
+  // Sample counters only. Do not add any syncs or per-step logs.
+  static const bool report_dp_overlap =
+      util::get_bool_env("XLLM_QWEN4_PURE_DP", false);
+  if (report_dp_overlap && parallel_args_.dp_size() > 1) {
+    struct Counts {
+      int64_t steps = 0, available = 0, reused = 0, device = 0, discarded = 0;
+    };
+    static thread_local Counts c;
+    ++c.steps;
+    c.available += combined_first_draft_available;
+    c.reused += use_prelaunched_first_draft;
+    c.device += use_device_target_context;
+    c.discarded += pending_draft_context_.output.has_value() &&
+                   !use_prelaunched_first_draft;
+    if (c.steps == 3 || (c.steps % 128) == 0) {
+      LOG(INFO)
+          << "[QWEN4_DP_MTP] rank=" << parallel_args_.rank()
+          << " steps=" << c.steps << " available=" << c.available
+          << " reused=" << c.reused << " device=" << c.device
+          << " discarded=" << c.discarded
+          << " overlap=" << enable_schedule_overlap() << " json_ranks="
+          << input.input_params.parallel.dp_global_json_object_active.size();
+    }
+  }
+#endif
   // Keep the device-side accepted state alive across a first-transition Host
   // cache flush. The prelaunched draft can be valid before the batch is marked
   // device-context ready, while flush_pending_target_context() clears the
@@ -2198,6 +2299,106 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   CHECK(embedding_cache_ != nullptr) << "MTP embedding cache is not allocated";
 
   const auto& embedding = input.input_params.embedding;
+#if defined(USE_MUSA)
+  // ProfileManager sends one synthetic decode step, with no preceding
+  // prefill or PULL. Give these private startup pages and recurrent rows
+  // an initialized placeholder. Live requests must always use the
+  // transferred checkpoint and existing strict PLE validation.
+  if (input.input_params.meta.is_graph_warmup &&
+      options_.instance_role() == InstanceRole::DECODE &&
+      parallel_args_.dp_size() == 3 && parallel_args_.world_size() == 3 &&
+      options_.num_speculative_tokens() == 2 && options_.block_size() == 64 &&
+      !context_.get_model_args().ple_layer_ids().empty() &&
+      options_.enable_disagg_pd() && !options_.enable_pd_ooc() &&
+      options_.kv_cache_transfer_mode() == "PULL" &&
+      context_.get_model_args().model_type() == "qwen4_moe" &&
+      util::get_bool_env("XLLM_QWEN4_PURE_DP", false)) {
+    const auto& args = context_.get_model_args();
+    const auto rows = specBuilder::make_decode_row_context(input);
+    const auto& ids = embedding.linear_state_ids;
+    const auto& read = embedding.linear_state_read_ids;
+    CHECK_EQ(parallel_args_.ep_size(), 1);
+    CHECK_EQ(parallel_args_.cp_size(), 1);
+    CHECK_GE(rows.num_sequences, 1);
+    CHECK_LE(rows.num_sequences, 13);
+    CHECK_EQ(ids.size(), rows.num_sequences);
+    CHECK(read.empty() || read.size() == ids.size());
+    CHECK_EQ(embedding.request_ids.size(), ids.size());
+    CHECK_EQ(embedding.mtp_bootstrap_row_idxes.size(), ids.size());
+    CHECK_GT(rows.block_table_stride, 0);
+    CHECK_GE(args.ngram_size(), 2);
+    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    std::unordered_set<int32_t> slots;
+    std::unordered_set<int32_t> pages;
+    slots.reserve(ids.size() + read.size());
+    pages.reserve(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      CHECK_EQ(embedding.request_ids[i].rfind("warmup_", 0), 0);
+      CHECK_EQ(rows.positions[i], 15);
+      CHECK_GE(ids[i], 0);
+      slots.emplace(ids[i]);
+      if (!read.empty()) {
+        CHECK_GE(read[i], 0);
+        slots.emplace(read[i]);
+      }
+      const int32_t page = rows.block_tables[i * rows.block_table_stride];
+      CHECK_GE(page, 0);
+      pages.emplace(page);
+    }
+    int32_t ple_layers = 0;
+    const auto init = [&](const std::vector<KVCache>& caches) {
+      for (const auto& kv : caches) {
+        const torch::Tensor k = kv.get_k_cache();
+        const torch::Tensor v = kv.get_v_cache();
+        if (k.defined() && k.numel() > 0) {
+          for (const int32_t page : pages) {
+            CHECK_LT(page, k.size(0));
+            k[page].zero_();
+            if (v.defined() && v.numel() > 0) {
+              CHECK_LT(page, v.size(0));
+              v[page].zero_();
+            }
+          }
+        }
+        const auto conv = kv.get_conv_cache();
+        const auto ssm = kv.get_ssm_cache();
+        if (!conv.defined() || conv.numel() == 0) {
+          continue;
+        }
+        CHECK(ssm.defined() && ssm.numel() > 0);
+        CHECK_EQ(ssm.size(0) % conv.size(0), 0);
+        const int64_t stride = ssm.size(0) / conv.size(0);
+        const auto ple = kv.get_ple_state();
+        if (ple.defined()) {
+          ++ple_layers;
+        }
+        for (const int32_t slot : slots) {
+          CHECK_LT(slot, conv.size(0));
+          conv[slot].zero_();
+          ssm.narrow(0, slot * stride, stride).zero_();
+          if (ple.defined()) {
+            CHECK_LT(slot, ple.size(0));
+            torch::Tensor row = ple[slot];
+            row.zero_();
+            // Matches Qwen4PLEImpl::save_cache: i64 position, i64
+            // prefix tail, then state_len * HC * hidden conv bytes.
+            torch::Tensor header =
+                row.narrow(0, 0, args.ngram_size() * sizeof(int64_t))
+                    .view(torch::kInt64);
+            header.fill_(args.eos_token_id() == 1 ? 2 : 1);
+            header[0].fill_(rows.positions[0]);
+          }
+        }
+      }
+    };
+    init(impl_->kv_caches());
+    init(draft_impl_->kv_caches());
+    CHECK_GT(ple_layers, 0);
+    LOG(INFO) << "[QWEN4_DP_WARMUP] rank=" << parallel_args_.rank()
+              << " rows=" << rows.num_sequences << " slots=" << slots.size()
+              << " pages=" << pages.size() << " ple_layers=" << ple_layers;
+  }
+#endif
   if (embedding.mtp_bootstrap_embeddings.defined()) {
     CHECK(input.token_ids_host.defined())
         << "MTP bootstrap requires host token ids";
@@ -3494,7 +3695,13 @@ bool MTPWorkerImpl::supports_device_target_context_execution() const {
   const bool has_cross_dp_collectives =
       parallel_args_.dp_size() > 1 &&
       (parallel_args_.ep_size() > 1 ||
-       context_.get_model_args().n_routed_experts() > 0 ||
+       (context_.get_model_args().n_routed_experts() > 0 &&
+        !(draft_impl_ != nullptr &&
+          allow_qwen4_dp_combined(parallel_args_,
+                                  options_,
+                                  context_,
+                                  draft_impl_->context_,
+                                  adaptive_enabled()))) ||
        !parallel_args_.mapping_data().empty());
   if (!musa_device_context_enabled ||
       ::xllm::SpeculativeConfig::get_instance().enable_atb_spec_kernel() ||
@@ -3537,7 +3744,13 @@ bool MTPWorkerImpl::supports_combined_first_draft_execution() const {
   const bool has_cross_dp_collectives =
       parallel_args_.dp_size() > 1 &&
       (parallel_args_.ep_size() > 1 ||
-       context_.get_model_args().n_routed_experts() > 0 ||
+       (context_.get_model_args().n_routed_experts() > 0 &&
+        !(draft_impl_ != nullptr &&
+          allow_qwen4_dp_combined(parallel_args_,
+                                  options_,
+                                  context_,
+                                  draft_impl_->context_,
+                                  adaptive_enabled()))) ||
        !parallel_args_.mapping_data().empty());
   if (::xllm::SpeculativeConfig::get_instance().enable_atb_spec_kernel() ||
       has_cross_dp_collectives) {
@@ -3721,10 +3934,16 @@ bool MTPWorkerImpl::pending_draft_context_matches(
     const ForwardInput& input) const {
   const bool need_dp_sync =
       parallel_args_.dp_size() > 1 &&
-      (combined_draft_execution_path_ ==
-           mtp_async::CombinedDraftExecutionPath::GLM_MOE_DSA_SPARSE_ATTENTION ||
+      (combined_draft_execution_path_ == mtp_async::CombinedDraftExecutionPath::
+                                             GLM_MOE_DSA_SPARSE_ATTENTION ||
        parallel_args_.ep_size() > 1 ||
-       context_.get_model_args().n_routed_experts() > 0 ||
+       (context_.get_model_args().n_routed_experts() > 0 &&
+        !(draft_impl_ != nullptr &&
+          allow_qwen4_dp_combined(parallel_args_,
+                                  options_,
+                                  context_,
+                                  draft_impl_->context_,
+                                  adaptive_enabled()))) ||
        !parallel_args_.mapping_data().empty() ||
        (adaptive_spec_controller_ != nullptr &&
         adaptive_spec_controller_->enabled()));

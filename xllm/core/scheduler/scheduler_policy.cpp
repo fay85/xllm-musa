@@ -31,6 +31,9 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#if defined(USE_MUSA)
+#include "core/framework/kv_cache/cache_layout_builder.h"
+#endif
 #include "framework/batch/batch_factory.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/model/model_args.h"
@@ -105,6 +108,272 @@ void restore_skipped_requests(
 }
 
 #if defined(USE_MUSA)
+// Qwen4 DP uses an engine-wide sequence budget and a per-rank token budget.
+// Admit at most two requests per rank. The executor still checks the actual
+// per-rank singleton shape before selecting the unpaged graph.
+bool qwen4_dp_b2(const SchedulerState& state) {
+  static const bool enabled = util::get_bool_env("XLLM_QWEN4_DP_B2", false);
+  if (!enabled || state.options.dp_size() <= 1) {
+    return false;
+  }
+  static const bool unpaged =
+      util::get_bool_env("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH", false);
+  const auto& cfg = ExecutionConfig::get_instance();
+  return unpaged && cfg.enable_graph() &&
+         cfg.enable_prefill_piecewise_graph() &&
+         state.options.enable_disagg_pd() &&
+         state.options.instance_role() == InstanceRole::PREFILL &&
+         state.options.cp_size() == 1 &&
+         state.options.enable_chunked_prefill() &&
+         state.options.max_seqs_per_batch() == 2LL * state.options.dp_size() &&
+         state.options.max_tokens_per_chunk_for_prefill() == 2048 &&
+         state.options.max_tokens_per_batch() >= 4096 &&
+         has_linear_attention_layers(state.model_args) &&
+         is_qwen4_moe_model_type(state.model_args.model_type()) &&
+         !use_qwen4_paged_indexer(state.model_args);
+}
+
+struct DpAssignment {
+  int64_t age_ms = 0;
+  int64_t limit_ms = 0;
+  size_t available = 0;
+  size_t blocked = 0;
+  int32_t blocked_rank = -1;
+  int32_t free_count = 0;
+};
+
+// Queue age is measured from arrival. Preserve the original policy for
+// small gains. For large gains, budget roughly one more B2 step per
+// full chunk, bounded even if the preferred rank stays occupied.
+int64_t qwen4_large_prefix_limit(size_t gain, int64_t normal, int64_t ceiling) {
+  if (gain < 2048 || normal <= 0 || ceiling <= normal) {
+    return normal;
+  }
+  const int64_t chunks = static_cast<int64_t>(std::min<size_t>(gain / 2048, 8));
+  return std::max(normal, std::min<int64_t>(ceiling, 700 + 275 * chunks));
+}
+
+// Keep a *new* request in the waiting queue if the currently eligible
+// rank would lose a large prefix. Never wait on an assigned continuation,
+// never dispatch to a busy rank, and bound total wait by request age.
+bool qwen4_dp_wait_for_prefix(const SchedulerState& state,
+                              Sequence* seq,
+                              const BlockManagerPool* pool,
+                              const int32_t selected,
+                              const int64_t age_ms,
+                              DpAssignment* assignment = nullptr) {
+  static const int64_t wait_ms = std::clamp<int64_t>(
+      util::get_int_env("XLLM_QWEN4_DP_PREFIX_WAIT_MS", 0), 0, 1500);
+  static const bool protect_large =
+      util::get_bool_env("XLLM_QWEN4_DP_KEEP_CHUNK", false) &&
+      util::get_bool_env("XLLM_QWEN4_ASYNC_PREFILL_DP", false);
+  const int64_t ceiling =
+      protect_large ? std::max<int64_t>(wait_ms, 2400) : wait_ms;
+  const bool expired = wait_ms == 0 || age_ms < 0 || age_ms >= ceiling;
+  if ((expired && assignment == nullptr) || pool == nullptr || seq == nullptr ||
+      seq->dp_rank() >= 0 || selected < 0 || !state.enable_prefix_cache ||
+      !qwen4_dp_b2(state) || seq->kv_state().has_any_blocks()) {
+    return false;
+  }
+  const auto& busy = state.busy_dp_ranks;
+  const int32_t dp = state.options.dp_size();
+  if (selected >= dp) {
+    return false;
+  }
+  // A pair already admitted to this step also makes that rank ineligible.
+  std::vector<int32_t> count(dp, 0);
+  for (const auto* running : state.running_sequences) {
+    if (running && running->is_prefill_stage() && running->dp_rank() >= 0 &&
+        running->dp_rank() < dp) {
+      ++count[running->dp_rank()];
+    }
+  }
+  size_t best = 0;
+  if (assignment != nullptr) {
+    assignment->age_ms = age_ms;
+    assignment->free_count = static_cast<int32_t>(std::count_if(
+        count.begin(), count.end(), [](int32_t n) { return n < 2; }));
+  }
+  for (int32_t i = 0; i < dp; ++i) {
+    if (assignment != nullptr && count[i] < 2 &&
+        static_cast<size_t>(i) < busy.size() && busy[i]) {
+      --assignment->free_count;
+    }
+    if (i == selected ||
+        (count[i] < 2 && (static_cast<size_t>(i) >= busy.size() || !busy[i]))) {
+      continue;
+    }
+    const size_t hit = pool->probe_prefix_hit_tokens(seq, i);
+    if (assignment != nullptr && hit > best) {
+      assignment->blocked_rank = i;
+    }
+    best = std::max(best, hit);
+  }
+  // One lost Qwen4 GDN checkpoint is frequently 1,536 to 2,048 tokens.
+  // Opt in independently of the general wait cap and the ranking experiment.
+  static const bool one_chunk =
+      util::get_bool_env("XLLM_QWEN4_DP_KEEP_ONE", false);
+  static const size_t threshold = static_cast<size_t>(std::clamp<int64_t>(
+      util::get_int_env("XLLM_QWEN4_DP_KEEP_MIN", 1536), 512, 4096));
+  const size_t min_gain = one_chunk ? threshold : 4096;
+  if (best < min_gain && assignment == nullptr) {
+    return false;
+  }
+  const size_t available = pool->probe_prefix_hit_tokens(seq, selected);
+  if (assignment != nullptr) {
+    assignment->available = available;
+    assignment->blocked = best;
+  }
+  if (best <= available || best - available < min_gain) {
+    return false;
+  }
+  // A bounded total-age allowance includes all preceding queue time.
+  // The one-checkpoint case can wait for up to one two-sequence step.
+  const int64_t chunks = static_cast<int64_t>((best - available) / 2048);
+  static const int64_t min_ms = std::clamp<int64_t>(
+      util::get_int_env("XLLM_QWEN4_DP_KEEP_MS", 250), 0, 1000);
+  const int64_t allowance =
+      one_chunk ? std::max<int64_t>(min_ms, chunks * 175) : chunks * 115;
+  const int64_t normal = std::min(wait_ms, allowance);
+  const int64_t limit = protect_large ? qwen4_large_prefix_limit(
+                                            best - available, normal, ceiling)
+                                      : normal;
+  if (limit > normal && age_ms >= normal && age_ms < limit) {
+    LOG_FIRST_N(INFO, 32) << "[QWEN4_DP_CHUNK] gain=" << best - available
+                          << " age_ms=" << age_ms << " limit_ms=" << limit;
+  }
+  if (assignment != nullptr) {
+    assignment->limit_ms = limit;
+  }
+  if (expired || age_ms >= limit) {
+    return false;
+  }
+  LOG_FIRST_N(INFO, 12) << "[QWEN4_DP_WAIT] eligible_hit=" << available
+                        << " busy_hit=" << best << " age_ms=" << age_ms
+                        << " limit_ms=" << limit;
+  return true;
+}
+
+// Prefer an already warm turn on its only best rank over one long
+// continuation. Preserve the first slot and never take a second turn from
+// the same rank before prior long work can advance.
+bool qwen4_dp_shorter(size_t total,
+                      size_t hit,
+                      size_t remaining,
+                      size_t threshold) {
+  if (hit == 0 || total <= hit || threshold == 0) {
+    return false;
+  }
+  const size_t fresh = total - hit;
+  return fresh <= threshold && remaining > 4096 && fresh <= remaining / 2;
+}
+
+std::shared_ptr<Request> qwen4_dp_local_turn(const SchedulerState& state,
+                                             const BlockManagerPool* pool,
+                                             Sequence* candidate,
+                                             size_t threshold) {
+  if (!pool || !candidate || !candidate->is_prefill_stage() ||
+      !candidate->kv_state().has_any_blocks()) {
+    return nullptr;
+  }
+  const int32_t rank = candidate->dp_rank();
+  const int32_t dp = state.options.dp_size();
+  if (rank < 0 || rank >= dp ||
+      (static_cast<size_t>(rank) < state.busy_dp_ranks.size() &&
+       state.busy_dp_ranks[rank])) {
+    return nullptr;
+  }
+  const size_t cached = candidate->kv_cache_tokens_num();
+  const size_t total = candidate->num_tokens();
+  if (total <= cached || total - cached <= 4096) {
+    return nullptr;
+  }
+  size_t active = 0;
+  for (const auto* seq : state.running_sequences) {
+    if (seq && seq->dp_rank() == rank) {
+      if (!seq->is_chunked_prefill_stage()) {
+        return nullptr;
+      }
+      ++active;
+    }
+  }
+  if (active != 1) {
+    return nullptr;
+  }
+
+  // A bypass can temporarily raise the number of residents to three.
+  // Drain any such backlog before considering another one.
+  for (const auto& req : state.chunk_queue) {
+    if (!req || req->sequences().size() != 1 || !req->sequences()[0]) {
+      return nullptr;
+    }
+    const Sequence* seq = req->sequences()[0].get();
+    if (seq != candidate && seq->dp_rank() == rank) {
+      return nullptr;
+    }
+  }
+  std::shared_ptr<Request> best;
+  size_t shortest = threshold;
+  for (const auto& req : state.prefill_queue) {
+    if (!req || req->cancelled() || req->finished() ||
+        req->sequences().size() != 1 || !req->sequences()[0] ||
+        req->check_beam_search()) {
+      continue;
+    }
+    auto* seq = req->sequences()[0].get();
+    if (seq->dp_rank() >= 0 || seq->kv_state().has_any_blocks() ||
+        seq->kv_cache_tokens_num() != 0 || !seq->is_prefill_stage()) {
+      continue;
+    }
+    const size_t hit = pool->probe_prefix_hit_tokens(seq, rank);
+    if (!qwen4_dp_shorter(seq->num_tokens(), hit, total - cached, shortest)) {
+      continue;
+    }
+    bool local = true;
+    for (int32_t i = 0; i < dp; ++i) {
+      if (i != rank && pool->probe_prefix_hit_tokens(seq, i) >= hit) {
+        local = false;
+        break;
+      }
+    }
+    if (local) {
+      best = req;
+      shortest = seq->num_tokens() - hit - 1;
+    }
+  }
+  return best;
+}
+
+// Accept a smaller history boundary only if the rest of the prompt
+// fits in as few full chunks as the old plan. A history split cannot
+// trigger a second warm prompt-end split on its continuation.
+bool qwen4_dp_history_cut(size_t remaining,
+                          size_t chunk,
+                          size_t step,
+                          size_t advance,
+                          size_t minimum) {
+  if (chunk != 2048 || step != chunk || advance < minimum || advance >= step ||
+      advance == 0 || remaining <= step) {
+    return false;
+  }
+  return (remaining - advance - 1) / chunk == (remaining - step - 1) / chunk;
+}
+
+// Extend only an existing B2 continuation after its history checkpoint.
+// Keep the split selected by the normal policy, the 2K singleton graph
+// and the scheduler's actual rank budget intact.
+bool qwen4_dp_can_finish_tail(size_t remaining,
+                              size_t step,
+                              size_t limit,
+                              size_t budget,
+                              size_t initial_hit,
+                              size_t cached,
+                              size_t history) {
+  return step == 2048 && remaining > step && remaining <= limit &&
+         remaining <= budget && initial_hit > 0 && cached > initial_hit &&
+         history > 0 && history <= cached;
+}
+
 // MUSA piecewise prefill graphs cover one sequence of a model with linear
 // attention; when CP=2 PCP multi-batching is enabled, multiple medium/warm
 // prefill sequences can be packed into one eager PCP batch while full-chunk
@@ -129,6 +398,11 @@ size_t musa_prefill_seq_cap_per_dp(const SchedulerState& state) {
   if (musa_pcp_multibatch_enabled(state)) {
     return static_cast<size_t>(
         std::max<int64_t>(1, util::get_int_env("XLLM_MUSA_PCP_MAX_BATCH_SEQS", 4)));
+  }
+  if (qwen4_dp_b2(state)) {
+    LOG_FIRST_N(INFO, 1) << "[QWEN4_DP_B2] max two sequences per rank, dp="
+                         << state.options.dp_size();
+    return 2;
   }
   if (limit_prefill_to_one_sequence(state)) {
     return 1;
@@ -257,6 +531,13 @@ int32_t SchedulerPolicy::select_prefill_dp_rank(
       state.enable_prefix_cache && dp_size > 1
           ? dynamic_cast<const BlockManagerPool*>(state.kv_cache_manager)
           : nullptr;
+  // Prefer a free rank on equal cache matches, then break ties by
+  // available KV blocks and the original rotating cursor.
+  bool spread_ties = false;
+#if defined(USE_MUSA)
+  spread_ties = qwen4_dp_b2(state);
+#endif
+  size_t min_count = std::numeric_limits<size_t>::max();
   size_t max_hit_tokens = 0;
   size_t max_available = 0;
   std::vector<int32_t> candidates;
@@ -273,13 +554,18 @@ int32_t SchedulerPolicy::select_prefill_dp_rank(
     const size_t avail = total_blocks >= used_blocks[dp_rank]
                              ? total_blocks - used_blocks[dp_rank]
                              : 0;
+    const size_t count = spread_ties ? per_dp_counts[dp_rank] : 0;
     if (candidates.empty() || hit > max_hit_tokens ||
-        (hit == max_hit_tokens && avail > max_available)) {
+        (hit == max_hit_tokens &&
+         (count < min_count ||
+          (count == min_count && avail > max_available)))) {
+      min_count = count;
       max_hit_tokens = hit;
       max_available = avail;
       candidates.clear();
       candidates.push_back(dp_rank);
-    } else if (hit == max_hit_tokens && avail == max_available) {
+    } else if (hit == max_hit_tokens && count == min_count &&
+               avail == max_available) {
       candidates.push_back(dp_rank);
     }
   }
@@ -676,6 +962,76 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     }
 #endif
 
+#if defined(USE_MUSA)
+    static const size_t local_threshold =
+        static_cast<size_t>(std::clamp<int64_t>(
+            util::get_int_env("XLLM_QWEN4_DP_FAST", 0), 0, 4096));
+    if (local_threshold > 0 && queue == &state.chunk_queue &&
+        !state.prefill_queue.empty() && state.prefill_queue.supports_sort() &&
+        !state.running_sequences.empty() && state.enable_prefix_cache &&
+        batch_mode_.priority_strategy == "fcfs" && qwen4_dp_b2(state) &&
+        state.model_args.max_concurrent_prefills_per_dp() != 1 &&
+        num_sequences == 1 && !request->check_beam_search()) {
+      Sequence* candidate = request->sequences()[0].get();
+      const auto fast = qwen4_dp_local_turn(
+          state, pcp_probe_pool, candidate, local_threshold);
+      if (fast) {
+        const auto r = static_cast<size_t>(candidate->dp_rank());
+        // The rank can skip a continuation at most once per 700 ms.
+        static thread_local std::vector<absl::Time> next_allowed;
+        static thread_local std::vector<std::weak_ptr<Request>> yielding;
+        yielding.resize(reserved_full_footprint.size());
+        next_allowed.resize(reserved_full_footprint.size(),
+                            absl::InfinitePast());
+        const auto now = absl::Now();
+        const auto blocks =
+            static_cast<size_t>(state.kv_cache_manager->num_blocks());
+        const auto block =
+            static_cast<size_t>(state.kv_cache_manager->block_size());
+        const auto needed = (candidate->num_tokens() + block - 1) / block;
+        const auto fresh =
+            (fast->sequences()[0]->num_tokens() + block - 1) / block;
+        if (r < next_allowed.size() && now >= next_allowed[r] &&
+            yielding[r].expired() &&
+            reserved_full_footprint[r] + needed + fresh <= blocks) {
+          // Run the regular admission path, including budget, cache,
+          // cancellation and allocation checks. A private queue cannot
+          // recurse because only state.chunk_queue can enter this branch.
+          state.prefill_queue.sort([&](const auto& a, const auto& b) {
+            return a == fast && b != fast;
+          });
+          CHECK(state.prefill_queue.top() == fast);
+          state.prefill_queue.pop_top();
+          DequeQueue one;
+          one.push(fast);
+          reserved_full_footprint[r] += needed;
+          const auto before = state.running_sequences.size();
+          schedule_prefill_from_queue(
+              &one, state, budget, finished, reserved_full_footprint);
+          if (!one.empty()) {
+            state.prefill_queue.push(one.top());
+          }
+          if (state.running_sequences.size() == before + 1 &&
+              state.running_sequences.back()->dp_rank() ==
+                  candidate->dp_rank()) {
+            yielding[r] = request;
+            next_allowed[r] = now + absl::Milliseconds(700);
+            LOG_FIRST_N(INFO, 32)
+                << "[QWEN4_DP_FAST] rank=" << r << " queued="
+                << fast->sequences()[0]->num_tokens() -
+                       fast->sequences()[0]->kv_cache_tokens_num()
+                << " deferred="
+                << candidate->num_tokens() - candidate->kv_cache_tokens_num();
+            skipped.emplace_back(request);
+            queue->pop_top();
+            continue;
+          }
+          reserved_full_footprint[r] -= needed;
+        }
+      }
+    }
+#endif
+
     // Full-footprint admission (fresh requests only): check that the system
     // has enough capacity for this request's full KV plus all already-reserved
     // blocks. In-flight chunked requests are always allowed to continue.
@@ -721,6 +1077,37 @@ void SchedulerPolicy::schedule_prefill_from_queue(
         }
         break;
       }
+#if defined(USE_MUSA)
+      static const bool probe_flag =
+          util::get_bool_env("XLLM_QWEN4_DP_PROBE", false);
+      DpAssignment assignment;
+      const bool probe = probe_flag && qwen4_dp_b2(state) &&
+                         num_sequences == 1 && !request->check_beam_search() &&
+                         request->sequences()[0]->dp_rank() < 0 &&
+                         pcp_probe_pool;
+      if (num_sequences == 1 && !request->check_beam_search() &&
+          qwen4_dp_b2(state) &&
+          qwen4_dp_wait_for_prefix(
+              state,
+              request->sequences()[0].get(),
+              pcp_probe_pool,
+              dp_rank,
+              absl::ToInt64Milliseconds(absl::Now() - request->created_time()),
+              probe ? &assignment : nullptr)) {
+        skipped.emplace_back(request);
+        queue->pop_top();
+        continue;
+      }
+      if (probe) {
+        LOG(INFO) << "[QWEN4_DP_PROBE] id=" << request->request_id()
+                  << " rank=" << dp_rank << " free=" << assignment.free_count
+                  << " hit=" << assignment.available
+                  << " busy=" << assignment.blocked
+                  << " busy_rank=" << assignment.blocked_rank
+                  << " age_ms=" << assignment.age_ms
+                  << " limit_ms=" << assignment.limit_ms;
+      }
+#endif
       request->sequences()[0]->set_dp_rank(dp_rank);
       if (reserved_full_footprint[dp_rank] + full_footprint > total_blocks) {
         blocks_exhausted = true;
@@ -857,6 +1244,14 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     budget.remaining_token_budget -= allocated_tokens;
     budget.remaining_seq_budget -= allocated_seqs;
     budget.estimate_latency += allocated_estimate_latency;
+#if defined(USE_MUSA)
+    if (qwen4_dp_b2(state) && !prefill_sequences.empty()) {
+      LOG_FIRST_N(INFO, 20)
+          << "[QWEN4_DP_ADMIT] rank=" << prefill_sequences.front()->dp_rank()
+          << " chunk_tokens=" << allocated_tokens
+          << " cached=" << prefill_sequences.front()->kv_cache_tokens_num();
+    }
+#endif
     queue->pop_top();
     state.running_requests.emplace_back(request);
     request->record_num_prefix_cache_tokens();
@@ -997,8 +1392,30 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
             started_cold ? std::max<size_t>(cp_align * 16, 1024)
                          : std::max<size_t>(cp_align * 24, 1536);
 
-        if (hist_ckpt >= kv_cache_tokens_num + min_hist_advance &&
-            kv_cache_tokens_num + num_tokens > hist_ckpt) {
+        bool earlier_history = false;
+#if defined(USE_MUSA)
+        static const size_t history_min =
+            static_cast<size_t>(std::clamp<int64_t>(
+                util::get_int_env("XLLM_QWEN4_DP_HIST_MIN", 1536), 512, 1536));
+        if (!started_cold && history_min < min_hist_advance && cp_align == 64 &&
+            hist_ckpt > kv_cache_tokens_num && qwen4_dp_b2(state)) {
+          const size_t advance = hist_ckpt - kv_cache_tokens_num;
+          earlier_history = advance < min_hist_advance &&
+                            qwen4_dp_history_cut(remaining_in_seq,
+                                                 max_tokens_per_chunk,
+                                                 num_tokens,
+                                                 advance,
+                                                 history_min);
+          if (earlier_history) {
+            LOG_FIRST_N(INFO, 32)
+                << "[QWEN4_DP_HIST] remaining=" << remaining_in_seq
+                << " advance=" << advance;
+          }
+        }
+#endif
+        if (earlier_history ||
+            (hist_ckpt >= kv_cache_tokens_num + min_hist_advance &&
+             kv_cache_tokens_num + num_tokens > hist_ckpt)) {
           num_tokens = hist_ckpt - kv_cache_tokens_num;
         } else if (end_ckpt >= kv_cache_tokens_num + min_end_advance &&
                    end_ckpt < total &&
@@ -1012,6 +1429,31 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
             num_tokens = end_ckpt - kv_cache_tokens_num;
           }
         }
+#if defined(USE_MUSA)
+        static const size_t tail_cap = static_cast<size_t>(std::clamp<int64_t>(
+            util::get_int_env("XLLM_QWEN4_DP_TAIL_MAX", 2048), 2048, 2304));
+        if (tail_cap > 2048 && cp_align == 64 && qwen4_dp_b2(state) &&
+            seq->dp_rank() >= 0 && seq->is_chunked_prefill_stage() &&
+            qwen4_dp_can_finish_tail(remaining_in_seq,
+                                     num_tokens,
+                                     tail_cap,
+                                     remaining_budget,
+                                     initial_hit,
+                                     kv_cache_tokens_num,
+                                     hist_ckpt)) {
+          for (const auto* previous : state.running_sequences) {
+            if (previous && previous->is_prefill_stage() &&
+                previous->dp_rank() == seq->dp_rank()) {
+              LOG_FIRST_N(INFO, 32)
+                  << "[QWEN4_DP_TAIL] remaining=" << remaining_in_seq
+                  << " cached=" << kv_cache_tokens_num
+                  << " history=" << hist_ckpt;
+              num_tokens = remaining_in_seq;
+              break;
+            }
+          }
+        }
+#endif
       }
     }
   }

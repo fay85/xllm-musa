@@ -948,6 +948,24 @@ Qwen3GatedDeltaNetBaseImpl::project_padded_inputs(
     const AttentionMetadata& attn_metadata) {
   if (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) {
     auto [qkvz_flat, ba_flat] = project_flat_inputs(hidden_states);
+    // Merged BF16 QKVZ and BA are column slices of one [tokens, 12352]
+    // projection. For an unpadded singleton, preserve those row strides.
+    // The token-major convolution reads stride(0), A/B are materialized
+    // before gating and Z is reshaped independently before output norm.
+    if (!attn_metadata.is_spec_verify && attn_metadata.pcp_context == nullptr &&
+        uses_contiguous_qkvzba_layout() && tp_size_ == 1 &&
+        attn_metadata.q_seq_lens_vec.size() == 1 &&
+        attn_metadata.q_seq_lens_vec.front() == attn_metadata.max_query_len &&
+        qkvz_flat.dim() == 2 && ba_flat.dim() == 2 &&
+        qkvz_flat.size(0) == attn_metadata.max_query_len &&
+        qkvz_flat.size(0) == ba_flat.size(0) && qkvz_flat.size(0) > 1 &&
+        qkvz_flat.scalar_type() == torch::kBFloat16 &&
+        ba_flat.scalar_type() == torch::kBFloat16 &&
+        qkvz_flat.size(1) == 12288 && ba_flat.size(1) == 64 &&
+        qkvz_flat.stride(0) == 12352 && ba_flat.stride(0) == 12352 &&
+        qkvz_flat.stride(1) == 1 && ba_flat.stride(1) == 1) {
+      return {qkvz_flat.unsqueeze(0), ba_flat.unsqueeze(0)};
+    }
     return {reshape_qkvz_with_pad(attn_metadata, qkvz_flat),
             reshape_qkvz_with_pad(attn_metadata, ba_flat)};
   }

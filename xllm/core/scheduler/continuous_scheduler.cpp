@@ -43,6 +43,7 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "core/kernels/npu/utils.h"
 #endif
+#include "core/scheduler/dp_early.h"
 #include "core/scheduler/single_request_overlap_policy.h"
 #include "distributed_runtime/engine.h"
 #include "framework/batch/batch_factory.h"
@@ -52,6 +53,7 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "scheduler/request_priority_queue.h"
 #include "scheduler/scheduler_policy.h"
+#include "util/env_var.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
@@ -1217,29 +1219,30 @@ bool ContinuousScheduler::has_inflight_dp_groups() const {
                      [](const InflightDpSlot& slot) { return slot.active; });
 }
 
+namespace {
+bool dp_target_streaming() {
+#if defined(USE_MUSA)
+  static const bool enabled =
+      util::get_bool_env("XLLM_QWEN4_DP_EARLY_TOKEN", false) &&
+      util::get_bool_env("XLLM_QWEN4_PURE_DP", false) &&
+      util::get_bool_env("XLLM_QWEN4_ASYNC_PREFILL_DP", false);
+  return enabled;
+#else
+  return false;
+#endif
+}
+}  // namespace
+
 void ContinuousScheduler::process_completed_dp_slot(
     std::vector<std::shared_ptr<Request>>& requests,
-    std::vector<Sequence*>& sequences) {
-  refresh_sequences_from_requests(requests, sequences);
-  update_token_latency_metrics(sequences);
-
-  std::vector<std::shared_ptr<Request>> stream_requests;
-  for (auto& request : requests) {
-    if (request == nullptr || request->cancelled()) {
-      continue;
-    }
-    if (request->error_status().has_value()) {
+    std::vector<Sequence*>& /*sequences*/) {
+  // Only release failed requests after any pending draft is complete.
+  for (const auto& request : requests) {
+    if (request && !request->cancelled() &&
+        request->error_status().has_value()) {
       release_failed_request(request);
-      continue;
-    }
-    if (request->state().stream) {
-      stream_requests.emplace_back(request);
     }
   }
-  if (!stream_requests.empty()) {
-    response_processor_->process_stream_requests(stream_requests);
-  }
-
   on_prefill_requests_completed(requests);
 
   std::vector<std::shared_ptr<Request>> finished;
@@ -1271,14 +1274,46 @@ void ContinuousScheduler::process_completed_dp_slot(
 bool ContinuousScheduler::harvest_completed_dp_groups() {
   bool harvested_any = false;
   for (size_t dp_rank = 0; dp_rank < inflight_dp_slots_.size(); ++dp_rank) {
+    auto& slot = inflight_dp_slots_[dp_rank];
+    dp_early::Publication::Work work{false, false};
+    {
+      std::lock_guard<std::mutex> lock(dp_async_mutex_);
+      if (!slot.active) {
+        continue;
+      }
+      work = dp_target_streaming()
+                 ? dp_early::publication().harvest(&slot.batch, slot.done)
+                 : dp_early::Publication::Work{slot.done, slot.done};
+    }
+    // The scheduler alone owns the slot after the target handoff. The rank
+    // worker finishes only its draft and sets done under dp_async_mutex_.
+    if (work.publish) {
+      refresh_sequences_from_requests(slot.requests, slot.sequences);
+      update_token_latency_metrics(slot.sequences);
+      std::vector<std::shared_ptr<Request>> stream_requests;
+      for (const auto& request : slot.requests) {
+        if (request && !request->cancelled() &&
+            !request->error_status().has_value() && request->state().stream) {
+          stream_requests.emplace_back(request);
+        }
+      }
+      if (!stream_requests.empty()) {
+        response_processor_->process_stream_requests(stream_requests);
+        if (!work.finish) {
+          LOG_FIRST_N(INFO, 64)
+              << "[QWEN4_DP_EARLY_TOKEN] queued before draft completion rank="
+              << dp_rank;
+        }
+      }
+      harvested_any = true;
+    }
+    if (!work.finish) {
+      continue;
+    }
     std::vector<std::shared_ptr<Request>> done_requests;
     std::vector<Sequence*> done_sequences;
     {
       std::lock_guard<std::mutex> lock(dp_async_mutex_);
-      auto& slot = inflight_dp_slots_[dp_rank];
-      if (!slot.active || !slot.done) {
-        continue;
-      }
       done_requests = std::move(slot.requests);
       done_sequences = std::move(slot.sequences);
       slot.batch = Batch();
@@ -1408,6 +1443,15 @@ void ContinuousScheduler::step_async_prefill_dp(const absl::Duration& timeout) {
             slot.batch = std::move(batches[r]);
             slot.requests = std::move(reqs_by_dp[r]);
             slot.sequences = std::move(seqs_by_dp[r]);
+            if (dp_target_streaming() &&
+                engine_->model_args().model_type() == "qwen4_moe" &&
+                std::any_of(slot.requests.begin(),
+                            slot.requests.end(),
+                            [](const std::shared_ptr<Request>& request) {
+                              return request && request->state().stream;
+                            })) {
+              CHECK(dp_early::publication().start(&slot.batch, &dp_async_cv_));
+            }
           }
           dp_step_workers_[r]->schedule([this, r]() {
             engine_->step_dp_group(static_cast<uint32_t>(r),

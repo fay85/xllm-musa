@@ -18,6 +18,7 @@ limitations under the License.
 #include <musa_bf16.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/skinny_gemm.cuh"
@@ -163,6 +164,22 @@ constexpr int32_t kThreads = 256;
 constexpr int32_t kWarps = kThreads / kWarpThreads;
 constexpr int32_t kBf16PerVec = 8;
 
+bool use_fixed_prefill_hc(int64_t rows, int64_t hc, int64_t hidden) {
+  static const bool enabled = []() {
+    const char* value = std::getenv("XLLM_QWEN4_FIXED_HC_PREFILL");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled && rows >= 128 && hc == 4 && hidden == 2048;
+}
+
+bool use_hc_single_barrier() {
+  static const bool enabled = []() {
+    const char* value = std::getenv("XLLM_HM_HC");
+    return value != nullptr && value[0] == '2' && value[1] == '\0';
+  }();
+  return enabled;
+}
+
 __device__ __forceinline__ void unpack_bf16x8(const uint4& raw, float* out) {
   const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
@@ -213,6 +230,28 @@ __device__ __forceinline__ float block_reduce_sum(float val,
   }
   __syncthreads();
   return warp_sums[0];
+}
+
+__device__ __forceinline__ float hc_reduce(float val, float* warp_sums) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid / kWarpThreads;
+  const int32_t lane = tid % kWarpThreads;
+#pragma unroll
+  for (int32_t offset = kWarpThreads / 2; offset > 0; offset >>= 1) {
+    val += __shfl_xor_sync(0xffffffff, val, offset, kWarpThreads);
+  }
+  if (lane == 0) {
+    warp_sums[warp] = val;
+  }
+  __syncthreads();
+  // Every warp reduces the same eight partials in the original lane-zero
+  // order. Broadcasting within each warp avoids a second block barrier.
+  float total = warp_sums[lane % kWarps];
+#pragma unroll
+  for (int32_t offset = kWarps / 2; offset > 0; offset >>= 1) {
+    total += __shfl_xor_sync(0xffffffff, total, offset, kWarpThreads);
+  }
+  return __shfl_sync(0xffffffff, total, 0, kWarpThreads);
 }
 
 // 1. Grouped Gemma RMSNorm:
@@ -357,6 +396,7 @@ __global__ void __launch_bounds__(kThreads)
 
 // 3. Fused HC gate mix:
 // out[r, h] = bf16(mean_{hc=0..HC-1}(fp32(normed[r, hc, h]) * sigmoid(fp32(gate[r, hc, h]))))
+template <bool Fixed>
 __global__ void __launch_bounds__(kThreads)
     qwen4_hc_gate_mix_kernel(const __mt_bfloat16* __restrict__ normed,
                              const __mt_bfloat16* __restrict__ gate,
@@ -364,6 +404,10 @@ __global__ void __launch_bounds__(kThreads)
                              int32_t rows,
                              int32_t hc_count,
                              int32_t hidden_size) {
+  if constexpr (Fixed) {
+    hc_count = 4;
+    hidden_size = 2048;
+  }
   const int32_t vectors_per_h = hidden_size / kBf16PerVec;
   const int64_t total_vectors = static_cast<int64_t>(rows) * vectors_per_h;
   const int64_t idx =
@@ -447,17 +491,21 @@ __global__ void __launch_bounds__(kThreads)
 // Computes mixed (stored as BF16) and normed (RMSNorm of bf16(mixed)) in one pass.
 // Matches combine() followed by grouped_gemma_rms_norm() bit-for-bit by rounding
 // mixed to BF16 before computing variance/norm.
-__global__ void __launch_bounds__(kThreads)
-    qwen4_hc_combine_and_norm_kernel(
-        const __mt_bfloat16* __restrict__ streams,
-        const __mt_bfloat16* __restrict__ block_output,
-        const __mt_bfloat16* __restrict__ injection,
-        const __mt_bfloat16* __restrict__ norm_weight,
-        __mt_bfloat16* __restrict__ mixed_out,
-        __mt_bfloat16* __restrict__ normed_out,
-        int32_t hc_count,
-        int32_t hidden_size,
-        float eps) {
+template <bool Fixed, bool OneBarrier = false>
+__global__ void __launch_bounds__(kThreads) qwen4_hc_combine_and_norm_kernel(
+    const __mt_bfloat16* __restrict__ streams,
+    const __mt_bfloat16* __restrict__ block_output,
+    const __mt_bfloat16* __restrict__ injection,
+    const __mt_bfloat16* __restrict__ norm_weight,
+    __mt_bfloat16* __restrict__ mixed_out,
+    __mt_bfloat16* __restrict__ normed_out,
+    int32_t hc_count,
+    int32_t hidden_size,
+    float eps) {
+  if constexpr (Fixed) {
+    hc_count = 4;
+    hidden_size = 2048;
+  }
   const int32_t block_id = static_cast<int32_t>(blockIdx.x);
   const int32_t row = block_id / hc_count;
   const int32_t hc = block_id % hc_count;
@@ -506,7 +554,8 @@ __global__ void __launch_bounds__(kThreads)
       local_sq += mf[i] * mf[i];
     }
     __shared__ float warp_sums[kWarps];
-    const float sum_sq = block_reduce_sum(local_sq, warp_sums);
+    const float sum_sq = OneBarrier ? hc_reduce(local_sq, warp_sums)
+                                    : block_reduce_sum(local_sq, warp_sums);
     const float inv_rms = rsqrtf(sum_sq / static_cast<float>(hidden_size) + eps);
 
     float yf[8];
@@ -553,8 +602,6 @@ __global__ void __launch_bounds__(kThreads)
     n_vec[v] = pack_bf16x8(yf);
   }
 }
-
-
 
 }  // namespace
 
@@ -677,7 +724,18 @@ torch::Tensor qwen4_hc_gate_mix(const torch::Tensor& normed,
   const int64_t total_vectors = rows * (hidden / kBf16PerVec);
   const int32_t blocks =
       static_cast<int32_t>((total_vectors + kThreads - 1) / kThreads);
-  qwen4_hc_gate_mix_kernel<<<blocks, kThreads, 0, stream>>>(
+  if (use_fixed_prefill_hc(rows, hc_count, hidden)) {
+    qwen4_hc_gate_mix_kernel<true><<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(n_flat.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __mt_bfloat16*>(g_flat.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__mt_bfloat16*>(out.data_ptr<at::BFloat16>()),
+        static_cast<int32_t>(rows),
+        4,
+        2048);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+  }
+  qwen4_hc_gate_mix_kernel<false><<<blocks, kThreads, 0, stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(n_flat.data_ptr<at::BFloat16>()),
       reinterpret_cast<const __mt_bfloat16*>(g_flat.data_ptr<at::BFloat16>()),
       reinterpret_cast<__mt_bfloat16*>(out.data_ptr<at::BFloat16>()),
@@ -770,7 +828,37 @@ std::pair<torch::Tensor, torch::Tensor> qwen4_hc_combine_and_norm(
   const at::cuda::OptionalCUDAGuard device_guard(device_of(s_flat));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int32_t blocks = static_cast<int32_t>(rows * hc_count);
-  qwen4_hc_combine_and_norm_kernel<<<blocks, kThreads, 0, stream>>>(
+  if (use_fixed_prefill_hc(rows, hc_count, hidden) && rows <= 4096 &&
+      use_hc_single_barrier()) {
+    qwen4_hc_combine_and_norm_kernel<true, true>
+        <<<blocks, kThreads, 0, stream>>>(
+            static_cast<const __mt_bfloat16*>(s_flat.data_ptr()),
+            static_cast<const __mt_bfloat16*>(b_flat.data_ptr()),
+            inj_ptr,
+            static_cast<const __mt_bfloat16*>(w.data_ptr()),
+            static_cast<__mt_bfloat16*>(mixed_out.data_ptr()),
+            static_cast<__mt_bfloat16*>(normed_out.data_ptr()),
+            4,
+            2048,
+            static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {mixed_out, normed_out};
+  }
+  if (use_fixed_prefill_hc(rows, hc_count, hidden)) {
+    qwen4_hc_combine_and_norm_kernel<true><<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(s_flat.data_ptr<at::BFloat16>()),
+        reinterpret_cast<const __mt_bfloat16*>(b_flat.data_ptr<at::BFloat16>()),
+        inj_ptr,
+        reinterpret_cast<const __mt_bfloat16*>(w.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__mt_bfloat16*>(mixed_out.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__mt_bfloat16*>(normed_out.data_ptr<at::BFloat16>()),
+        4,
+        2048,
+        static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {mixed_out, normed_out};
+  }
+  qwen4_hc_combine_and_norm_kernel<false><<<blocks, kThreads, 0, stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(s_flat.data_ptr<at::BFloat16>()),
       reinterpret_cast<const __mt_bfloat16*>(b_flat.data_ptr<at::BFloat16>()),
       inj_ptr,

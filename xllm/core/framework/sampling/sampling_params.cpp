@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "sampling_params.h"
+#include "framework/sampling/sampling_params.h"
 
 #include <glog/logging.h>
 #include <torch/torch.h>
@@ -28,6 +28,8 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
+void register_top_k_max_hint(const torch::Tensor& t, int64_t max_k);
+int64_t lookup_top_k_max_hint(const torch::Tensor& t);
 
 void SamplingParameters::init(
     const std::vector<const RequestSamplingParam*>& req_sampling_params,
@@ -119,6 +121,8 @@ void SamplingParameters::init(
   if (std::any_of(
           top_k.begin(), top_k.end(), [](int64_t t) { return t > 0; })) {
     this->top_k = torch::tensor(top_k, int64_tensor_options);
+    int64_t max_k = *std::max_element(top_k.begin(), top_k.end());
+    register_top_k_max_hint(this->top_k, max_k);
   }
   if (std::any_of(
           top_p.begin(), top_p.end(), [](float t) { return t != 1.0; })) {
@@ -247,6 +251,22 @@ SamplingParameters SamplingParameters::to(const torch::Device& device,
   params.temperatures = safe_to(temperatures, options, true);
   params.top_p = safe_to(top_p, options, true);
   params.top_k = safe_to(top_k, device, true);
+  if (params.top_k.defined()) {
+    int64_t hint = lookup_top_k_max_hint(top_k);
+    if (hint < 0 && top_k.defined() && top_k.device().is_cpu() &&
+        top_k.scalar_type() == torch::kInt64 && top_k.numel() > 0) {
+      auto tk_c = top_k.contiguous();
+      const int64_t* ptr = tk_c.const_data_ptr<int64_t>();
+      int64_t mx = ptr[0];
+      for (int64_t i = 1; i < tk_c.numel(); ++i) {
+        if (ptr[i] > mx) mx = ptr[i];
+      }
+      hint = mx;
+    }
+    if (hint >= 0) {
+      register_top_k_max_hint(params.top_k, hint);
+    }
+  }
 
   params.unique_token_ids = safe_to(unique_token_ids, device, true);
   params.unique_token_counts = safe_to(unique_token_counts, device, true);
@@ -292,7 +312,17 @@ void SamplingParameters::concat(const SamplingParameters& param) {
       safe_concat(this->repetition_penalties, param.repetition_penalties, 0);
   this->temperatures = safe_concat(this->temperatures, param.temperatures, 0);
   this->top_p = safe_concat(this->top_p, param.top_p, 0);
-  this->top_k = safe_concat(this->top_k, param.top_k, 0);
+  {
+    int64_t h1 = lookup_top_k_max_hint(this->top_k);
+    int64_t h2 = lookup_top_k_max_hint(param.top_k);
+    this->top_k = safe_concat(this->top_k, param.top_k, 0);
+    if (this->top_k.defined() && (h1 >= 0 || h2 >= 0)) {
+      if (!param.top_k.defined() && h1 >= 0)
+        register_top_k_max_hint(this->top_k, h1);
+      else if (h1 >= 0 && h2 >= 0)
+        register_top_k_max_hint(this->top_k, std::max(h1, h2));
+    }
+  }
   this->unique_token_ids =
       safe_concat(this->unique_token_ids, param.unique_token_ids, 0);
   this->unique_token_counts =

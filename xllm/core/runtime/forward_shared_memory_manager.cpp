@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "forward_shared_memory_manager.h"
+#include "runtime/forward_shared_memory_manager.h"
 
 #include <gflags/gflags.h>
 
@@ -57,6 +57,7 @@ static inline bool(unlikely)(bool x) { return x; }
 #endif
 
 namespace xllm {
+void register_top_k_max_hint(const torch::Tensor& t, int64_t max_k);
 
 namespace {
 template <typename T>
@@ -2685,7 +2686,19 @@ inline void deserialize_forward_input_payload(
     read_tensor(context, sampling_params.repetition_penalties, stream);
     read_tensor(context, sampling_params.temperatures, stream);
     read_tensor(context, sampling_params.top_p, stream);
-    read_tensor(context, sampling_params.top_k, stream);
+    {
+      torch::Tensor top_k_host;
+      read_tensor_and_host(context, sampling_params.top_k, top_k_host, stream);
+      if (sampling_params.top_k.defined() && top_k_host.defined() &&
+          top_k_host.scalar_type() == torch::kInt64 && top_k_host.numel() > 0) {
+        const int64_t* ptr = top_k_host.const_data_ptr<int64_t>();
+        int64_t mx = ptr[0];
+        for (int64_t i = 1; i < top_k_host.numel(); ++i) {
+          if (ptr[i] > mx) mx = ptr[i];
+        }
+        register_top_k_max_hint(sampling_params.top_k, mx);
+      }
+    }
     read_tensor(context, sampling_params.unique_token_ids, stream);
     read_tensor(context, sampling_params.unique_token_counts, stream);
     read_tensor(context, sampling_params.unique_token_ids_lens, stream);

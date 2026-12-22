@@ -242,6 +242,21 @@ CompositeBlockManager::LeafMap build_composite_leaves(
         std::max<int32_t>(1, ParallelConfig::get_instance().kv_split_size_effective());
     int32_t chunk_stride =
         std::max<int32_t>(1, options.block_size()) * kv_split_align;
+#if defined(USE_MUSA)
+    // A Qwen4 PD decoder pulls a private LINEAR state. With no checkpoint
+    // consumer, keep it in place across overlapped MTP verify steps. A
+    // stride of one disables rolling only for this leaf, not for KV pages.
+    if (is_decode && options.enable_disagg_pd() && !linear_prefix_cache &&
+        !options.preserve_decode_checkpoint() &&
+        !options.enable_host_offload() && !options.enable_kvcache_store() &&
+        kv_split_align == 1 && options.num_speculative_tokens() == 2 &&
+        (options.model_type() == "qwen4_moe" ||
+         options.model_type() == "qwen4_moe_text")) {
+      chunk_stride = 1;
+      LOG(INFO) << "Qwen4 PD Decode using a private in-place LINEAR slot, "
+                << "dp_rank=" << dp_rank;
+    }
+#endif
     if (linear_prefix_cache) {
       CHECK_GT(chunk_stride, 0) << "chunk_stride must be "
                                    "positive for linear state prefix cache";

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "sampler.h"
+#include "framework/sampling/sampler.h"
 
 #include <glog/logging.h>
 #include <torch/torch.h>
@@ -24,7 +24,7 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/sampling/json_object_grammar.h"
-#include "logits_utils.h"
+#include "framework/sampling/logits_utils.h"
 #if defined(USE_MUSA)
 #include <limits>
 #include <utility>
@@ -34,7 +34,7 @@ std::pair<torch::Tensor, int64_t> lookup_compact_vocab_metadata(
     const torch::Tensor& logits);
 }  // namespace xllm::kernel::musa
 #endif
-#include "sampling_params.h"
+#include "framework/sampling/sampling_params.h"
 
 namespace xllm {
 
@@ -273,13 +273,15 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
     auto picks = random_sample(window_probs);
     auto next_tokens =
         topk_window.indices.gather(/*dim=*/-1, picks.view({-1, 1})).view({-1});
-    auto probs = torch::zeros(
-        {sample_logits.size(0), sample_logits.size(1)},
-        torch::TensorOptions()
-            .dtype(torch::kFloat32)
-            .device(sample_logits.device()));
-    probs.scatter_(/*dim=*/-1, /*index=*/topk_window.indices, /*src=*/window_probs);
-    output.probs = probs;
+    if (params.return_probs) {
+      auto probs = torch::zeros({sample_logits.size(0), sample_logits.size(1)},
+                                torch::TensorOptions()
+                                    .dtype(torch::kFloat32)
+                                    .device(sample_logits.device()));
+      probs.scatter_(
+          /*dim=*/-1, /*index=*/topk_window.indices, /*src=*/window_probs);
+      output.probs = probs;
+    }
     output.next_tokens = next_tokens.to(torch::kLong);
     return output;
   }

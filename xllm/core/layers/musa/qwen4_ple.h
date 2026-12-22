@@ -53,7 +53,8 @@ class Qwen4PLEImpl : public torch::nn::Module {
                                    const std::vector<int32_t>& read_ids,
                                    const std::vector<int32_t>& kv_cu_seqlens,
                                    const torch::Tensor& cache,
-                                   bool is_spec_verify);
+                                   bool is_spec_verify,
+                                   bool is_graph_warmup = false);
 
   torch::Tensor warmup_prefill(const torch::Tensor& streams,
                                const torch::Tensor& tokens,
@@ -71,7 +72,8 @@ class Qwen4PLEImpl : public torch::nn::Module {
                                  const std::vector<int32_t>& slot_ids,
                                  const std::vector<int64_t>& seq_positions,
                                  int32_t tokens_per_seq,
-                                 int32_t padded_num_tokens);
+                                 int32_t padded_num_tokens,
+                                 bool is_graph_warmup = false);
   torch::Tensor forward_decode_graph(const torch::Tensor& streams,
                                      const torch::Tensor& cache);
   void commit_decode_graph_step(const std::vector<int32_t>& slot_ids,
@@ -121,13 +123,15 @@ class Qwen4PLEImpl : public torch::nn::Module {
                              const std::vector<int32_t>& slot_ids,
                              const std::vector<int32_t>& read_ids,
                              const std::vector<int32_t>& kv_cu_seqlens,
-                             const torch::Tensor& cache);
+                             const torch::Tensor& cache,
+                             bool is_graph_warmup);
   void restore_cache(SlotState& state,
                      const torch::Tensor& cache,
                      int32_t read_id,
                      int32_t slot,
                      int64_t position,
-                     bool verify);
+                     bool verify,
+                     bool is_graph_warmup);
   void save_cache(const SlotState& state,
                   const torch::Tensor& cache,
                   int32_t slot,
@@ -215,6 +219,7 @@ TORCH_MODULE(Qwen4PLE);
 
 void bind_qwen4_step_tokens(const torch::Tensor& tokens);
 const torch::Tensor& qwen4_step_tokens();
+void set_qwen4_graph_request_ids(const std::vector<std::string>& request_ids);
 void set_qwen4_graph_padded_num_tokens(int32_t padded_num_tokens,
                                        bool capture_only,
                                        const std::vector<int32_t>& read_ids);

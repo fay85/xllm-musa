@@ -16,6 +16,46 @@ limitations under the License.
 #include "layers/musa/qwen4_decoder_layer.h"
 
 #include <glog/logging.h>
+#include <musa_runtime.h>
+#include <torch_musa/csrc/core/MUSAStream.h>
+namespace {
+struct Qwen4DecodeProf {
+  bool enabled = false;
+  int calls = 0;
+  double ple_ms = 0, hc_ms = 0, gdn_ms = 0, qsa_ms = 0, moe_ms = 0;
+  int gdn_cnt = 0, qsa_cnt = 0, n_tokens = 0;
+  musaEvent_t e0 = nullptr, e1 = nullptr;
+  Qwen4DecodeProf() {
+    const char* env = std::getenv("XLLM_QWEN4_DECODE_PROFILE");
+    enabled = (env != nullptr && env[0] == '1');
+  }
+  void ensure_events() {
+    if (!e0) {
+      musaEventCreate(&e0);
+      musaEventCreate(&e1);
+    }
+  }
+  double elapsed(musaStream_t s) {
+    musaEventRecord(e1, s);
+    musaEventSynchronize(e1);
+    float ms = 0.0f;
+    musaEventElapsedTime(&ms, e0, e1);
+    return static_cast<double>(ms);
+  }
+};
+Qwen4DecodeProf& qwen4_prof() {
+  static thread_local Qwen4DecodeProf p;
+  return p;
+}
+bool qwen4_prof_active(const torch::Device& dev,
+                       const xllm::ModelInputParams& ip) {
+  auto& p = qwen4_prof();
+  if (!p.enabled || !ip.is_spec_verify) return false;
+  musaStreamCaptureStatus st = musaStreamCaptureStatusNone;
+  musaStreamIsCapturing(c10::musa::getCurrentMUSAStream(dev.index()), &st);
+  return st == musaStreamCaptureStatusNone;
+}
+}  // namespace
 
 #include <algorithm>
 #include <vector>
@@ -158,6 +198,16 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
   const auto& cu = input_params.attention.host.q_cu_seq_lens;
   musa_pcp::Context* pcp = attn_metadata.pcp_context;
   const bool pcp_rows = pcp != nullptr && x.size(0) != pcp->row_offsets.back();
+  const bool prof_on = qwen4_prof_active(x.device(), input_params);
+  musaStream_t prof_stream =
+      prof_on ? c10::musa::getCurrentMUSAStream(x.device().index()).stream()
+              : nullptr;
+  if (prof_on) {
+    auto& p = qwen4_prof();
+    p.ensure_events();
+    if (p.gdn_cnt + p.qsa_cnt == 0) p.n_tokens = static_cast<int>(x.size(0));
+    musaEventRecord(p.e0, prof_stream);
+  }
   if (ple_) {
     if (attn_metadata.enable_cuda_graph &&
         (input_params.meta.batch_forward_type.is_decode() ||
@@ -181,21 +231,40 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
                 const xllm::kernel::musa::AttentionReplayParams& replay) {
               const auto* live_slots = musa_pcp::single_checkpoint_slots();
               CHECK(live_slots != nullptr);
+              const int64_t live_rows = replay.actual_num_tokens;
+              CHECK_GT(live_rows, 0);
+              CHECK_GE(input.size(0), live_rows);
+              CHECK_GE(out.size(0), live_rows);
+              auto live_input = input.narrow(0, 0, live_rows);
+              auto live_out = out.narrow(0, 0, live_rows);
+              auto live_tokens = tokens;
+              if (live_tokens.defined() && live_tokens.numel() > live_rows) {
+                live_tokens = live_tokens.reshape({-1}).narrow(0, 0, live_rows);
+              }
+              auto live_positions = positions;
+              if (live_positions.defined()) {
+                if (live_positions.dim() == 1 &&
+                    live_positions.size(0) > live_rows) {
+                  live_positions = live_positions.narrow(0, 0, live_rows);
+                } else if (live_positions.dim() >= 2 &&
+                           live_positions.size(-1) > live_rows) {
+                  live_positions = live_positions.narrow(-1, 0, live_rows);
+                }
+              }
               if (ple_cache.defined()) {
                 // PD needs the serialized PLE row even when the next chunk
                 // switches to eager execution. Never reuse capture-time IDs.
                 CHECK_EQ(live_slots->size(), 1);
-                CHECK_EQ(input.size(0), replay.actual_num_tokens);
                 CHECK(replay.attn_metadata != nullptr);
                 const auto& lengths = replay.attn_metadata->kv_seq_lens_vec;
                 CHECK_EQ(lengths.size(), 1);
                 CHECK(read_indices.defined());
                 CHECK_EQ(read_indices.numel(), 1);
-                out.copy_(
-                    ple_->forward_with_cache(input,
-                                             tokens,
+                live_out.copy_(
+                    ple_->forward_with_cache(live_input,
+                                             live_tokens,
                                              {},
-                                             positions,
+                                             live_positions,
                                              *live_slots,
                                              {read_indices.item<int32_t>()},
                                              {0, lengths.front()},
@@ -203,12 +272,12 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
                                              /*is_spec_verify=*/false));
                 return std::make_tuple(out, std::nullopt);
               }
-              out.copy_(ple_->forward(input,
-                                      tokens,
-                                      {},
-                                      positions,
-                                      /*is_spec_verify=*/false,
-                                      *live_slots));
+              live_out.copy_(ple_->forward(live_input,
+                                           live_tokens,
+                                           {},
+                                           live_positions,
+                                           /*is_spec_verify=*/false,
+                                           *live_slots));
               return std::make_tuple(out, std::nullopt);
             },
             output);
@@ -264,7 +333,8 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
             input_params.embedding.linear_state_read_ids,
             input_params.attention.host.kv_seq_lens,
             ple_cache,
-            input_params.is_spec_verify);
+            input_params.is_spec_verify,
+            input_params.meta.is_graph_warmup);
       } else if (input_params.is_spec_verify) {
         x = ple_->forward(
             x, qwen4_step_tokens(), {}, positions, true, slot_ids);
@@ -274,7 +344,17 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
       }
     }
   }
+  if (prof_on) {
+    auto& p = qwen4_prof();
+    p.ple_ms += p.elapsed(prof_stream);
+    musaEventRecord(p.e0, prof_stream);
+  }
   auto attention = attn_hc_->mix(x);
+  if (prof_on) {
+    auto& p = qwen4_prof();
+    p.hc_ms += p.elapsed(prof_stream);
+    musaEventRecord(p.e0, prof_stream);
+  }
   torch::Tensor attention_out;
   if (full_attention_) {
     if (pcp_rows) {
@@ -378,14 +458,54 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
                                           input_params,
                                           synchronize_mate_prefill);
   }
+  if (prof_on) {
+    auto& p = qwen4_prof();
+    double ms = p.elapsed(prof_stream);
+    if (full_attention_) {
+      p.qsa_ms += ms;
+      p.qsa_cnt++;
+    } else {
+      p.gdn_ms += ms;
+      p.gdn_cnt++;
+    }
+    musaEventRecord(p.e0, prof_stream);
+  }
   auto mlp = mlp_hc_->combine_and_mix(
       attention.streams, attention_out, attention.injection);
+  if (prof_on) {
+    auto& p = qwen4_prof();
+    p.hc_ms += p.elapsed(prof_stream);
+    musaEventRecord(p.e0, prof_stream);
+  }
   auto mlp_out = moe_->forward(mlp.block_input, input_params);
+  if (prof_on) {
+    auto& p = qwen4_prof();
+    p.moe_ms += p.elapsed(prof_stream);
+    musaEventRecord(p.e0, prof_stream);
+  }
   if (next_attn_hc_ != nullptr) {
     x = mlp_hc_->combine_and_prenorm_next(
         mlp.streams, mlp_out, mlp.injection, next_attn_hc_);
   } else {
     x = mlp_hc_->combine(mlp.streams, mlp_out, mlp.injection);
+  }
+  if (prof_on) {
+    auto& p = qwen4_prof();
+    p.hc_ms += p.elapsed(prof_stream);
+    if (p.gdn_cnt + p.qsa_cnt >= 40) {
+      p.calls++;
+      if (p.calls <= 120 || (p.calls % 5 == 0)) {
+        double tot = p.ple_ms + p.hc_ms + p.gdn_ms + p.qsa_ms + p.moe_ms;
+        LOG(INFO) << "[QWEN4_DECODE_PROF] call=" << p.calls
+                  << " N=" << p.n_tokens
+                  << " verify=" << input_params.is_spec_verify
+                  << " total_ms=" << tot << " PLE=" << p.ple_ms
+                  << " HC=" << p.hc_ms << " GDN30=" << p.gdn_ms
+                  << " QSA10=" << p.qsa_ms << " MoE40=" << p.moe_ms;
+      }
+      p.ple_ms = p.hc_ms = p.gdn_ms = p.qsa_ms = p.moe_ms = 0;
+      p.gdn_cnt = p.qsa_cnt = 0;
+    }
   }
   return x;
 }

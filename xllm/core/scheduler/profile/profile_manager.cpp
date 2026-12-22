@@ -87,6 +87,20 @@ int32_t warmup_decode_seq_len(bool fia_enabled, int32_t max_context_len) {
 
 namespace {
 
+#if defined(USE_MUSA)
+bool use_qwen4_dp_warmup(const ModelArgs& args,
+                         int32_t dp_size,
+                         InstanceRole role,
+                         int32_t speculative_tokens) {
+  static const bool enabled = util::get_bool_env("XLLM_QWEN4_PURE_DP", false);
+  const auto& pd = ::xllm::DisaggPDConfig::get_instance();
+  return enabled && role == InstanceRole::DECODE && dp_size == 3 &&
+         pd.enable_disagg_pd() && pd.kv_cache_transfer_mode() == "PULL" &&
+         args.model_type() == "qwen4_moe" && speculative_tokens == 2 &&
+         !args.ple_layer_ids().empty();
+}
+#endif
+
 int32_t decode_warmup_token_bucket(const DecodeGraphWarmupPlan& plan,
                                    int32_t global_batch_size,
                                    int32_t dp_size) {
@@ -864,7 +878,8 @@ std::shared_ptr<Request> ProfileManager::generate_single_request(
     int32_t token_length,
     int32_t prefix_length,
     bool is_graph_warmup,
-    bool tolerate_allocation_failure) {
+    bool tolerate_allocation_failure,
+    std::optional<int32_t> dp_rank) {
   auto& model_args = engine_->model_args();
   int32_t vocab_size = model_args.vocab_size();
   int32_t eos_token_id = model_args.eos_token_id();
@@ -895,6 +910,11 @@ std::shared_ptr<Request> ProfileManager::generate_single_request(
       /*x_request_id=*/"",
       /*x_request_time=*/"",
       std::move(req_state));
+  if (dp_rank.has_value()) {
+    CHECK_GE(dp_rank.value(), 0);
+    CHECK_LT(dp_rank.value(), options_.dp_size());
+    request->sequences()[0]->set_dp_rank(dp_rank.value());
+  }
 
   // TODO: better disable prefix cache
   if (prefix_length > 0) {
@@ -968,6 +988,19 @@ std::shared_ptr<Request> ProfileManager::try_generate_single_decode_request(
     return token == eos_token_id ? token + 1 : token;  // skip eos
   });
 
+#if defined(USE_MUSA)
+  if (is_graph_warmup &&
+      use_qwen4_dp_warmup(
+          model_args,
+          options_.dp_size(),
+          options_.instance_role(),
+          decode_graph_warmup_plan_.warmup_config.num_speculative_tokens)) {
+    // The MTP worker seeds its slot with this repeated synthetic prefix.
+    std::fill(prompt_token_ids.begin(),
+              prompt_token_ids.end(),
+              eos_token_id == 1 ? 2 : 1);
+  }
+#endif
   RequestState req_state(prompt_token_ids);
   req_state.enable_schedule_overlap = options_.enable_schedule_overlap();
   req_state.is_graph_warmup = is_graph_warmup;
@@ -1352,18 +1385,45 @@ void ProfileManager::warmup_prefill_for_graph() {
   if (max_graph_tokens > 0) {
     prefill_tokens = std::min(prefill_tokens, max_graph_tokens);
   }
-  double prefill_latency = run_request(prefill_tokens,
-                                       /*prefix_length=*/0,
-                                       /*batch_size=*/1,
-                                       /*extra_token_length=*/0,
-                                       /*is_graph_warmup=*/true);
+  double prefill_latency = 0.0;
+  {
+    const int32_t dp_size = std::max<int32_t>(1, options_.dp_size());
+    std::vector<Sequence*> sequences;
+    std::vector<size_t> sequences_budget;
+    std::vector<std::shared_ptr<Request>> requests;
+    sequences.reserve(dp_size);
+    sequences_budget.reserve(dp_size);
+    requests.reserve(dp_size);
+    for (int32_t rank = 0; rank < dp_size; ++rank) {
+      std::shared_ptr<Request> request =
+          generate_single_request(prefill_tokens,
+                                  /*prefix_length=*/0,
+                                  /*is_graph_warmup=*/true,
+                                  /*tolerate_allocation_failure=*/false,
+                                  rank);
+      requests.emplace_back(request);
+      sequences.emplace_back(request->sequences()[0].get());
+      sequences_budget.emplace_back(static_cast<size_t>(prefill_tokens));
+    }
+    auto batches = BatchFactory::get_instance(options_.dp_size())
+                       ->create_batches(requests, sequences, sequences_budget);
+    absl::Time start_time = absl::Now();
+    engine_->step(batches);
+    if (options_.enable_schedule_overlap()) {
+      engine_->update_last_step_result(batches);
+    }
+    prefill_latency = absl::ToDoubleMilliseconds(absl::Now() - start_time);
+    for (auto& request : requests) {
+      block_manager_pool_->deallocate_without_cache(
+          request->sequences()[0].get());
+    }
+  }
   LOG(INFO) << "Prefill warmup completed: tokens=" << prefill_tokens
             << ", latency=" << prefill_latency << " ms";
 #if defined(USE_MUSA)
   const auto& exec_cfg = ::xllm::ExecutionConfig::get_instance();
   if (exec_cfg.enable_prefill_piecewise_graph() &&
-      ::xllm::SchedulerConfig::get_instance().enable_chunked_prefill() &&
-      options_.dp_size() == 1) {
+      ::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
     const int32_t stride =
         std::max<int32_t>(256, exec_cfg.musa_prefill_graph_token_stride());
     const int32_t prefix_step = std::max<int32_t>(
@@ -1378,6 +1438,98 @@ void ProfileManager::warmup_prefill_for_graph() {
       chunk_buckets.push_back(256);
     }
     double chunk_warmup_ms = 0.0;
+    // Single-sequence Qwen4 Prefill graphs are keyed by token bucket and
+    // chunked/non-chunked. Multi-sequence GDN Prefill stays eager, so these
+    // buckets cover every graph this DP Prefill worker can retain.
+    const int32_t warmup_dp_size = std::max<int32_t>(1, options_.dp_size());
+    auto run_all_rank_prefill = [&](int32_t token_length,
+                                    int32_t prefix_length) -> double {
+      std::vector<Sequence*> sequences;
+      std::vector<size_t> sequences_budget;
+      std::vector<std::shared_ptr<Request>> requests;
+      sequences.reserve(warmup_dp_size);
+      sequences_budget.reserve(warmup_dp_size);
+      requests.reserve(warmup_dp_size);
+      for (int32_t rank = 0; rank < warmup_dp_size; ++rank) {
+        std::shared_ptr<Request> request =
+            generate_single_request(token_length,
+                                    prefix_length,
+                                    /*is_graph_warmup=*/true,
+                                    /*tolerate_allocation_failure=*/false,
+                                    rank);
+        requests.emplace_back(request);
+        sequences.emplace_back(request->sequences()[0].get());
+        sequences_budget.emplace_back(
+            static_cast<size_t>(token_length - prefix_length));
+      }
+      auto batches =
+          BatchFactory::get_instance(options_.dp_size())
+              ->create_batches(requests, sequences, sequences_budget);
+      absl::Time t0 = absl::Now();
+      engine_->step(batches);
+      if (options_.enable_schedule_overlap()) {
+        engine_->update_last_step_result(batches);
+      }
+      const double ms = absl::ToDoubleMilliseconds(absl::Now() - t0);
+      for (auto& request : requests) {
+        block_manager_pool_->deallocate_without_cache(
+            request->sequences()[0].get());
+      }
+      return ms;
+    };
+    auto run_chunked_continuation_warmup =
+        [&](int32_t bucket_tokens) -> double {
+      // Fake prefix allocation leaves Qwen4 PLE checkpoints empty. Run a real
+      // first chunk so the continuation step sees a valid PLE/GDN state.
+      const int32_t total_len = prefix_step + bucket_tokens;
+      std::vector<Sequence*> sequences;
+      std::vector<std::shared_ptr<Request>> requests;
+      sequences.reserve(warmup_dp_size);
+      requests.reserve(warmup_dp_size);
+      for (int32_t rank = 0; rank < warmup_dp_size; ++rank) {
+        std::shared_ptr<Request> request =
+            generate_single_request(total_len,
+                                    /*prefix_length=*/0,
+                                    /*is_graph_warmup=*/true,
+                                    /*tolerate_allocation_failure=*/false,
+                                    rank);
+        requests.emplace_back(request);
+        sequences.emplace_back(request->sequences()[0].get());
+      }
+      {
+        std::vector<size_t> first_budget(warmup_dp_size,
+                                         static_cast<size_t>(prefix_step));
+        auto first_batches =
+            BatchFactory::get_instance(options_.dp_size())
+                ->create_batches(requests, sequences, first_budget);
+        engine_->step(first_batches);
+        if (options_.enable_schedule_overlap()) {
+          engine_->update_last_step_result(first_batches);
+        }
+      }
+      std::vector<size_t> cont_budget(warmup_dp_size,
+                                      static_cast<size_t>(bucket_tokens));
+      auto cont_batches =
+          BatchFactory::get_instance(options_.dp_size())
+              ->create_batches(requests, sequences, cont_budget);
+      absl::Time t0 = absl::Now();
+      engine_->step(cont_batches);
+      if (options_.enable_schedule_overlap()) {
+        engine_->update_last_step_result(cont_batches);
+      }
+      const double ms = absl::ToDoubleMilliseconds(absl::Now() - t0);
+      for (auto& request : requests) {
+        block_manager_pool_->deallocate_without_cache(
+            request->sequences()[0].get());
+      }
+      return ms;
+    };
+    for (int32_t b : chunk_buckets) {
+      if (b < prefill_tokens) {
+        chunk_warmup_ms += run_all_rank_prefill(b, /*prefix_length=*/0);
+      }
+      chunk_warmup_ms += run_chunked_continuation_warmup(b);
+    }
     // Under CP>1 + MTP, non-final full chunks (n_tokens < seq_len, numel ==
     // max_chunk_tokens) execute with skip_pcp_gather=true (and sharded draft
     // input), which is part of get_prefill_graph_key(). Pre-capture both the
@@ -1414,22 +1566,6 @@ void ProfileManager::warmup_prefill_for_graph() {
           run_nonfinal_chunk_warmup(prefill_tokens, /*prefix_len=*/0);
       chunk_warmup_ms +=
           run_nonfinal_chunk_warmup(prefill_tokens, /*prefix_len=*/prefix_step);
-    }
-    for (int32_t short_cold : {256, 512}) {
-      if (short_cold < prefill_tokens && short_cold % stride == 0) {
-        chunk_warmup_ms += run_request(short_cold,
-                                       /*prefix_length=*/0,
-                                       /*batch_size=*/1,
-                                       /*extra_token_length=*/0,
-                                       /*is_graph_warmup=*/true);
-      }
-    }
-    for (int32_t b : chunk_buckets) {
-      chunk_warmup_ms += run_request(prefix_step + b,
-                                     /*prefix_length=*/prefix_step,
-                                     /*batch_size=*/1,
-                                     /*extra_token_length=*/0,
-                                     /*is_graph_warmup=*/true);
     }
     LOG(INFO) << "MUSA chunked-prefill piecewise graph warmup completed: "
               << "buckets=" << chunk_buckets.size()
@@ -1500,15 +1636,18 @@ void ProfileManager::warmup_prefill_for_graph() {
                 << ", total_latency=" << ckpt_runner_warmup_ms << " ms";
     }
 
-    const std::string profiles =
-        util::get_string_env("XLLM_MUSA_PCP_PREFILL_WARMUP_BATCHES");
-    if (profiles.empty() ||
-        options_.instance_role() != InstanceRole::PREFILL ||
+    if (options_.instance_role() != InstanceRole::PREFILL ||
         ::xllm::ParallelConfig::get_instance().cp_size() != 2 ||
         !util::get_bool_env("XLLM_MUSA_PCP_MULTIBATCH_GRAPH", false) ||
         !util::get_bool_env("XLLM_MUSA_PCP_LOCAL_TOKEN_BUCKET", false)) {
       return;
     }
+    const std::optional<std::string> profiles_opt =
+        util::get_optional_string_env("XLLM_MUSA_PCP_PREFILL_WARMUP_BATCHES");
+    if (!profiles_opt.has_value() || profiles_opt->empty()) {
+      return;
+    }
+    const std::string& profiles = *profiles_opt;
 
     const int32_t batch_budget = max_graph_tokens > 0
                                      ? std::min(options_.max_tokens_per_batch(),
@@ -1610,6 +1749,14 @@ void ProfileManager::warmup_decode_for_graph() {
 
 #if defined(USE_MUSA)
   const int32_t dp_size = std::max<int32_t>(1, options_.dp_size());
+  if (use_qwen4_dp_warmup(
+          model_args,
+          dp_size,
+          options_.instance_role(),
+          decode_graph_warmup_plan_.warmup_config.num_speculative_tokens)) {
+    // K2 verify keys are 3 * local batch. C32 observed keys through 39.
+    max_decode_batch_size = std::min<int32_t>(max_decode_batch_size, 13);
+  }
   const int32_t musa_probe_global_seqs = max_decode_batch_size * dp_size;
   const int32_t allocatable_sequences =
       measure_graph_decode_capacity(musa_probe_global_seqs, decode_seq_len);

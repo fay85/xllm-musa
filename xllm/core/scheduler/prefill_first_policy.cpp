@@ -17,6 +17,7 @@ limitations under the License.
 #include <absl/time/time.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -24,6 +25,7 @@ limitations under the License.
 #include <unordered_map>
 
 #include "core/framework/config/scheduler_config.h"
+#include "core/util/env_var.h"
 #include "framework/block/block_manager_pool.h"
 #include "framework/request/priority_comparator.h"
 #include "framework/request/request.h"
@@ -32,6 +34,25 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+// Keep the M32 queue policy local to the opted-in Qwen4 B2 profile.
+bool use_qwen4_dp_score(const SchedulerState& state) {
+#if defined(USE_MUSA)
+  static const bool enabled =
+      util::get_bool_env("XLLM_QWEN4_DP_SCORE", false) &&
+      util::get_bool_env("XLLM_QWEN4_DP_B2", false);
+  return enabled && state.enable_prefix_cache && state.options.dp_size() > 1 &&
+         state.options.cp_size() == 1 && state.options.enable_disagg_pd() &&
+         state.options.instance_role() == InstanceRole::PREFILL &&
+         state.options.enable_chunked_prefill() &&
+         state.options.max_tokens_per_chunk_for_prefill() == 2048 &&
+         state.options.max_seqs_per_batch() == 2LL * state.options.dp_size() &&
+         state.model_args.model_type() == "qwen4_moe";
+#else
+  (void)state;
+  return false;
+#endif
+}
 
 size_t estimate_remaining_prefill_tokens(const std::shared_ptr<Request>& req,
                                          const SchedulerState& state,
@@ -44,10 +65,48 @@ size_t estimate_remaining_prefill_tokens(const std::shared_ptr<Request>& req,
   const size_t total = seq->num_tokens();
   size_t cached = seq->kv_state().kv_cache_tokens_num();
   if (cached == 0 && pool != nullptr && state.enable_prefix_cache) {
-    const int32_t dp_rank = std::max<int32_t>(0, seq->dp_rank());
-    cached = pool->probe_prefix_hit_tokens(seq, dp_rank);
+#if defined(USE_MUSA)
+    // Score an unassigned request using the best currently runnable replica.
+    // A prefix existing solely on rank zero may be unreachable this step.
+    if (seq->dp_rank() < 0 && use_qwen4_dp_score(state)) {
+      const auto& busy = state.busy_dp_ranks;
+      int32_t selected = -1;
+      for (int32_t r = 0; r < state.options.dp_size(); ++r) {
+        if (static_cast<size_t>(r) < busy.size() && busy[r]) {
+          continue;
+        }
+        const size_t hit = pool->probe_prefix_hit_tokens(seq, r);
+        if (selected < 0 || hit > cached) {
+          selected = r;
+          cached = hit;
+        }
+      }
+      LOG_FIRST_N(INFO, 16) << "[QWEN4_DP_SCORE] best_free_rank=" << selected
+                            << " cached=" << cached << " prompt=" << total;
+    } else
+#endif
+    {
+      const int32_t dp_rank = std::max<int32_t>(0, seq->dp_rank());
+      cached = pool->probe_prefix_hit_tokens(seq, dp_rank);
+    }
   }
   return total > cached ? total - cached : 0;
+}
+
+// FCFS scores use ten tokens per millisecond for multi-chunk prefills.
+// Preserve ordering within each class. Age a new long request back into
+// contention after at most 409.6 ms of extra priority disadvantage.
+double qwen4_dp_long_penalty(size_t max_chunk, size_t remaining) {
+  static const int64_t penalty =
+      std::clamp<int64_t>(util::get_int_env("XLLM_QWEN4_DP_PAIR", 0), 0, 4096);
+  static const bool async_dp =
+      util::get_bool_env("XLLM_QWEN4_ASYNC_PREFILL_DP", false);
+  if (penalty != 0 && async_dp && remaining > 2 * max_chunk) {
+    LOG_FIRST_N(INFO, 1) << "[QWEN4_DP_PAIR] longer queue score adjustment="
+                         << penalty;
+    return static_cast<double>(penalty);
+  }
+  return 0.0;
 }
 
 // Running decodes keep the device until a waiting prefill request has been
@@ -141,6 +200,7 @@ void PrefillFirstPolicy::schedule(
       state.enable_prefix_cache
           ? dynamic_cast<const BlockManagerPool*>(state.kv_cache_manager)
           : nullptr;
+  const bool qwen4_dp_score = use_qwen4_dp_score(state);
   const bool is_prefill_instance =
       state.options.instance_role().has_value() &&
       state.options.instance_role().value() == InstanceRole::PREFILL;
@@ -163,13 +223,22 @@ void PrefillFirstPolicy::schedule(
               estimate_remaining_prefill_tokens(req, state, block_pool);
           const double wait_ms = std::max(
               0.0, absl::ToDoubleMilliseconds(now - req->created_time()));
-          constexpr double kWaitLimitMs = 1500.0;
-          const double score =
-              wait_ms >= kWaitLimitMs
-                  ? -std::numeric_limits<double>::infinity()
-                  : static_cast<double>(rem) - 2.0 * wait_ms +
-                        (rem > 2 * max_chunk ? static_cast<double>(max_chunk)
-                                             : 0.0);
+          double score;
+          if (qwen4_dp_score) {
+            score = rem <= max_chunk
+                        ? static_cast<double>(rem) - 2.0 * wait_ms
+                        : static_cast<double>(max_chunk + rem) -
+                              10.0 * wait_ms +
+                              qwen4_dp_long_penalty(max_chunk, rem);
+          } else {
+            constexpr double kWaitLimitMs = 1500.0;
+            score =
+                wait_ms >= kWaitLimitMs
+                    ? -std::numeric_limits<double>::infinity()
+                    : static_cast<double>(rem) - 2.0 * wait_ms +
+                          (rem > 2 * max_chunk ? static_cast<double>(max_chunk)
+                                               : 0.0);
+          }
           srpt_scores.emplace(req.get(),
                               std::floor(score / kPrefillScoreBucketWidth));
         }
@@ -331,20 +400,21 @@ void PrefillFirstPolicy::schedule(
             : (budget.remaining_token_budget > chunk_take
                    ? budget.remaining_token_budget - chunk_take
                    : 0);
-    // Only preempt an in-progress cold chunk for a genuinely short single-step
-    // request (<= min(max_chunk/2, 4096) tokens and at most half of rem_chunk),
-    // preventing ~7K warm tails from starving 8K cold chunks.
+    // M32 only lets a short warm turn interrupt a long continuation.
+    // Other profiles retain their age limit and 512-token advantage rule.
     constexpr double kWaitLimitMs = 1500.0;
     const size_t max_fast_preempt_tokens =
-        std::min<size_t>(max_chunk * 2, 4096);
+        std::min<size_t>(qwen4_dp_score ? max_chunk / 2 : max_chunk * 2, 4096);
     const bool srpt_advantage =
-        rem_new + 512 <= rem_chunk &&
-        absl::ToDoubleMilliseconds(
-            sched_now - state.chunk_queue.top()->created_time()) <
-            kWaitLimitMs &&
-        absl::ToDoubleMilliseconds(
-            sched_now - state.prefill_queue.top()->created_time()) <
-            kWaitLimitMs;
+        qwen4_dp_score
+            ? rem_new <= rem_chunk / 2
+            : rem_new + 512 <= rem_chunk &&
+                  absl::ToDoubleMilliseconds(
+                      sched_now - state.chunk_queue.top()->created_time()) <
+                      kWaitLimitMs &&
+                  absl::ToDoubleMilliseconds(
+                      sched_now - state.prefill_queue.top()->created_time()) <
+                      kWaitLimitMs;
     if (rem_new > 0 && rem_new <= max_fast_preempt_tokens && srpt_advantage) {
       const size_t block_size = static_cast<size_t>(
           std::max<int32_t>(1, state.kv_cache_manager->block_size()));

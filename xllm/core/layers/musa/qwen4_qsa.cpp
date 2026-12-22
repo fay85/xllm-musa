@@ -1329,24 +1329,41 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
            out,
            &kv_cache](const xllm::kernel::musa::AttentionReplayParams& replay) {
             CHECK(replay.attn_metadata != nullptr);
-            CHECK_EQ(q.size(0), replay.actual_num_tokens);
+            const int64_t live_rows = replay.actual_num_tokens;
+            CHECK_GT(live_rows, 0);
+            CHECK_GE(q.size(0), live_rows);
+            auto live_q = q.narrow(0, 0, live_rows);
+            auto live_q_index = q_index.narrow(0, 0, live_rows);
+            auto live_k_index = k_index.narrow(0, 0, live_rows);
+            auto live_k = k.narrow(0, 0, live_rows);
+            auto live_v = v.narrow(0, 0, live_rows);
+            auto live_out = out.narrow(0, 0, live_rows);
+            auto live_rope = rope_positions;
+            if (live_rope.defined()) {
+              if (live_rope.dim() == 1 && live_rope.size(0) > live_rows) {
+                live_rope = live_rope.narrow(0, 0, live_rows);
+              } else if (live_rope.dim() >= 2 &&
+                         live_rope.size(-1) > live_rows) {
+                live_rope = live_rope.narrow(-1, 0, live_rows);
+              }
+            }
             const auto live =
-                slots_for_qsa_keys(*replay.attn_metadata, q.size(0))
+                slots_for_qsa_keys(*replay.attn_metadata, live_rows)
                     .to(torch::kInt32)
                     .contiguous();
-            store_qsa_kv(k, v, live, kv_cache);
+            store_qsa_kv(live_k, live_v, live, kv_cache);
             xllm::kernel::musa::scatter_qwen4_index_rows(
-                k_index, live, index_cache, rope_positions);
-            out.copy_(attend_paged_eager(q,
-                                         q_index,
-                                         k_index,
-                                         k,
-                                         v,
-                                         index_cache,
-                                         k_cache,
-                                         v_cache,
-                                         live,
-                                         *replay.attn_metadata));
+                live_k_index, live, index_cache, live_rope);
+            live_out.copy_(attend_paged_eager(live_q,
+                                              live_q_index,
+                                              live_k_index,
+                                              live_k,
+                                              live_v,
+                                              index_cache,
+                                              k_cache,
+                                              v_cache,
+                                              live,
+                                              *replay.attn_metadata));
             return std::make_tuple(out, std::nullopt);
           },
           attended);

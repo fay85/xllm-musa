@@ -25,9 +25,10 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
-#include "framework/model/model_input_params.h"
 #include "core/layers/musa/pcp_context.h"
+#include "core/util/env_var.h"
 #include "framework/kv_cache/kv_cache.h"
+#include "framework/model/model_input_params.h"
 #include "kernels/musa/attention_runner.h"
 #include "kernels/musa/musa_ops_api.h"
 #include "kernels/ops_api.h"
@@ -72,6 +73,45 @@ bool use_fa3_prefill(const torch::Tensor& query,
       query.scalar_type() == torch::kBFloat16 &&
       is_fa3_shape_supported(head_size, num_heads, num_kv_heads);
   return fa3_setting < 0 ? fa3_shape_supported : fa3_setting == 1;
+}
+
+// The Qwen4 CP1 graph key admits one full, unpadded target chunk and
+// separates cold chunks from continuation. update_prefill refreshes its
+// persistent slots, cumulative lengths and full-width page table per replay.
+// Keep all other requests on their existing dispatch paths.
+bool use_qwen4_continuation_capture(const AttentionMetadata& m,
+                                    const torch::Tensor& query,
+                                    const torch::Tensor& k_cache,
+                                    const torch::Tensor& v_cache,
+                                    int64_t heads,
+                                    int64_t kv_heads,
+                                    int64_t head_size,
+                                    int64_t sliding_window) {
+  static const bool enabled =
+      util::get_bool_env("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH", false) &&
+      !util::get_bool_env("XLLM_QWEN4_QSA_PAGED", false);
+  return enabled && m.is_chunked_prefill && !m.is_prefill && !m.is_mixed &&
+         !m.is_spec_verify && !m.expanded_decode.enabled &&
+         m.pcp_context == nullptr && !m.attn_mask.defined() &&
+         xllm::kernel::musa::has_padded_piecewise_rows() && heads == 16 &&
+         kv_heads == 2 && head_size == 256 && sliding_window == -1 &&
+         m.max_query_len == 2048 && query.size(0) == 2048 &&
+         query.scalar_type() == torch::kBFloat16 &&
+         m.q_seq_lens_vec.size() == 1 && m.q_seq_lens_vec[0] == 2048 &&
+         m.kv_seq_lens_vec.size() == 1 && m.kv_seq_lens_vec[0] > 2048 &&
+         m.kv_seq_lens_vec[0] == m.max_seq_len && m.block_table.defined() &&
+         m.block_table.dim() == 2 && m.block_table.size(0) == 1 &&
+         m.block_table.is_contiguous() &&
+         m.block_table.size(1) <= std::numeric_limits<int32_t>::max() / 64 &&
+         m.block_table.size(1) * 64 >= m.max_seq_len &&
+         m.kv_seq_lens.defined() && m.kv_seq_lens.numel() == 1 &&
+         m.q_cu_seq_lens.defined() && m.q_cu_seq_lens.numel() == 2 &&
+         m.kv_cu_seq_lens.defined() && m.kv_cu_seq_lens.numel() == 2 &&
+         m.fa3_metadata.share_fa3_scheduler_metadata && k_cache.defined() &&
+         v_cache.defined() && k_cache.dim() == 4 && k_cache.size(1) == 64 &&
+         k_cache.scalar_type() == torch::kBFloat16 &&
+         v_cache.scalar_type() == torch::kBFloat16 &&
+         use_fa3_prefill(query, head_size, heads, kv_heads);
 }
 
 // Dense FA3 for one sequence without a cached prefix launches with fixed
@@ -586,6 +626,21 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
         {num_heads_, query.size(0)}, query.options().dtype(torch::kFloat32));
     prefill_forward(
         attn_metadata, query, key, value, output, dense_lse, k_cache, v_cache);
+  } else if (!spec_verify_expanded_decode &&
+             use_qwen4_continuation_capture(attn_metadata,
+                                            query,
+                                            k_cache,
+                                            v_cache,
+                                            num_heads_,
+                                            num_kv_heads_,
+                                            head_size_,
+                                            sliding_window_)) {
+    // Match the existing PCP capture lifetime. The shared eager LSE
+    // buffer can be reallocated between replays.
+    std::optional<torch::Tensor> chunk_lse = torch::empty(
+        {num_heads_, query.size(0)}, query.options().dtype(torch::kFloat32));
+    chunked_prefill_forward(
+        attn_metadata, query, key, output, chunk_lse, k_cache, v_cache);
   } else if (attn_metadata.pcp_context != nullptr &&
              attn_metadata.is_chunked_prefill) {
     // Context-parallel continuation rows launch from device lengths, so they
@@ -973,22 +1028,39 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     scheduler_metadata = fa3_metadata.fa3_scheduler_metadata;
   }
   if (!scheduler_metadata.defined()) {
-    scheduler_metadata =
-        xllm::kernel::musa::fa3_prefill_scheduler_metadata(
-            query.device(),
-            batch_size,
-            static_cast<int32_t>(num_heads_),
-            static_cast<int32_t>(num_kv_heads_),
-            static_cast<int32_t>(head_size_),
-            static_cast<int32_t>(head_size_),
-            static_cast<int32_t>(attn_metadata.max_query_len),
-            static_cast<int32_t>(attn_metadata.max_seq_len),
-            static_cast<int32_t>(sliding_window_),
-            /*window_size_right=*/0,
-            cu_seqlens_q,
-            cu_seqlens_k_new,
-            seqused_k,
-            k_cache.scalar_type());
+    // For an in-graph continuation, use the same static K capacity as
+    // paged FA3 forward for its host split heuristic. Device seqused_k,
+    // built inside each replay, remains the sole live history length.
+    int32_t scheduler_k = static_cast<int32_t>(attn_metadata.max_seq_len);
+    if (use_qwen4_continuation_capture(attn_metadata,
+                                       query,
+                                       k_cache,
+                                       v_cache,
+                                       num_heads_,
+                                       num_kv_heads_,
+                                       head_size_,
+                                       sliding_window_)) {
+      scheduler_k =
+          static_cast<int32_t>(attn_metadata.block_table.size(1) * 64);
+      LOG_FIRST_N(INFO, 2) << "[QWEN4_CAPTURE_PAGED_FA3] q=2048 capacity="
+                           << scheduler_k
+                           << " initial_kv=" << attn_metadata.max_seq_len;
+    }
+    scheduler_metadata = xllm::kernel::musa::fa3_prefill_scheduler_metadata(
+        query.device(),
+        batch_size,
+        static_cast<int32_t>(num_heads_),
+        static_cast<int32_t>(num_kv_heads_),
+        static_cast<int32_t>(head_size_),
+        static_cast<int32_t>(head_size_),
+        static_cast<int32_t>(attn_metadata.max_query_len),
+        scheduler_k,
+        static_cast<int32_t>(sliding_window_),
+        /*window_size_right=*/0,
+        cu_seqlens_q,
+        cu_seqlens_k_new,
+        seqused_k,
+        k_cache.scalar_type());
     if (fa3_metadata.share_fa3_scheduler_metadata) {
       fa3_metadata.fa3_scheduler_metadata = scheduler_metadata;
     }

@@ -13,6 +13,17 @@ function(cargo_library)
   )
 
   string(REPLACE "-" "_" LIB_NAME ${CARGO_NAME})
+  # Isolated validation uses verified unchanged Rust dependencies in both variants.
+  if(PR6_PREBUILT_RUST_DIR)
+    set(PR6_RUST_LIB "${PR6_PREBUILT_RUST_DIR}/lib${LIB_NAME}.a")
+    if(NOT EXISTS "${PR6_RUST_LIB}")
+      message(FATAL_ERROR "Missing verified Rust dependency: ${PR6_RUST_LIB}")
+    endif()
+    add_library(${CARGO_NAME} STATIC IMPORTED GLOBAL)
+    set_target_properties(${CARGO_NAME} PROPERTIES IMPORTED_LOCATION "${PR6_RUST_LIB}")
+    target_sources(${CARGO_NAME} INTERFACE ${CARGO_HDRS})
+    return()
+  endif()
   # set(CARGO_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR})
 
   # figure out the target triple

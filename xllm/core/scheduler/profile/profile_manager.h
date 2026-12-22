@@ -153,7 +153,8 @@ class ProfileManager {
       int32_t token_length,
       int32_t prefix_length,
       bool is_graph_warmup = true,
-      bool tolerate_allocation_failure = false);
+      bool tolerate_allocation_failure = false,
+      std::optional<int32_t> dp_rank = std::nullopt);
   std::shared_ptr<Request> generate_single_decode_request(
       int32_t total_length,
       std::optional<int32_t> dp_rank = std::nullopt,

@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/platform/platform.h"
+#include "core/scheduler/dp_early.h"
 #include "framework/block/block_utils.h"
 #include "framework/block/hierarchy_block_manager_pool.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
@@ -1345,10 +1346,32 @@ bool LLMEngine::supports_async_dp_step() const {
   if (worker_clients_.empty() || dp_size_ <= 1) {
     return false;
   }
-  if (options_.ep_size() > 1 || args_.n_routed_experts() > 0) {
+  if (options_.ep_size() > 1 ||
+      ::xllm::EPLBConfig::get_instance().enable_eplb()) {
     return false;
   }
-  if (::xllm::EPLBConfig::get_instance().enable_eplb()) {
+  if (args_.n_routed_experts() > 0) {
+#if defined(USE_MUSA)
+    // Qwen4 uses only rank-local TP groups for MoE and sampling at TP1/EP1.
+    // Any split MTP step must use only its own worker, never the
+    // single-engine all-worker draft continuation.
+    static const bool opt_in =
+        util::get_bool_env("XLLM_QWEN4_ASYNC_PREFILL_DP", false);
+    if (opt_in && util::get_bool_env("XLLM_QWEN4_PURE_DP", false) &&
+        args_.model_type() == "qwen4_moe" && options_.enable_disagg_pd() &&
+        options_.instance_role() == InstanceRole::PREFILL &&
+        options_.kv_cache_transfer_mode() == "PULL" &&
+        !options_.enable_schedule_overlap() && !options_.enable_pd_ooc() &&
+        !options_.is_draft_engine() &&
+        (options_.nnodes() == 1 || options_.nnodes() == options_.dp_size()) &&
+        options_.ep_size() == 1 && cp_size_ == 1 && dp_local_tp_size_ == 1 &&
+        worker_clients_num_ == dp_size_) {
+      LOG_FIRST_N(INFO, 1)
+          << "[QWEN4_ASYNC_PREFILL_DP] independent single-GPU ranks="
+          << dp_size_;
+      return true;
+    }
+#endif
     return false;
   }
   return true;
@@ -1411,6 +1434,41 @@ ForwardInput LLMEngine::prepare_dp_group_input(uint32_t dp_rank, Batch& batch) {
   return input;
 }
 
+namespace {
+bool mtp_prefill_early_token_enabled() {
+  static const bool enabled = [] {
+    const char* env = std::getenv("XLLM_MTP_PREFILL_EARLY_TOKEN");
+    return env == nullptr || env[0] == '\0' || std::string(env) != "0";
+  }();
+  return enabled;
+}
+
+bool can_split_mtp_prefill(const runtime::Options& options,
+                           const ForwardInput& input) {
+  if (!mtp_prefill_early_token_enabled() ||
+      options.num_speculative_tokens() <= 0 ||
+      (options.speculative_algorithm() != "mtp" &&
+       options.speculative_algorithm() != "MTP") ||
+      options.instance_role() != InstanceRole::PREFILL ||
+      options.enable_schedule_overlap()) {
+    return false;
+  }
+  return !input.input_params.meta.is_graph_warmup &&
+         input.sampling_params.selected_token_idxes.defined();
+}
+
+bool mark_mtp_prefill_target_only(const runtime::Options& options,
+                                  std::vector<ForwardInput>& inputs) {
+  if (inputs.size() != 1 || !can_split_mtp_prefill(options, inputs.front())) {
+    return false;
+  }
+  inputs.front().mtp_prefill_phase = 1;
+  LOG_FIRST_N(INFO, 1)
+      << "MTP prefill sends the first token before draft prefill";
+  return true;
+}
+}  // namespace
+
 ForwardOutput LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
   if (worker_clients_.empty() || batch.empty()) {
     return {};
@@ -1418,6 +1476,22 @@ ForwardOutput LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
   Timer timer;
   CHECK_LT(dp_rank, dp_size_);
   ForwardInput forward_input = prepare_dp_group_input(dp_rank, batch);
+  bool split = false;
+#if defined(USE_MUSA)
+  static const bool early =
+      util::get_bool_env("XLLM_QWEN4_DP_EARLY_TOKEN", false) &&
+      util::get_bool_env("XLLM_QWEN4_PURE_DP", false);
+  split = early && args_.model_type() == "qwen4_moe" &&
+          args_.n_routed_experts() > 0 && dp_local_size_ == 1 &&
+          supports_async_dp_step() &&
+          can_split_mtp_prefill(options_, forward_input) &&
+          !forward_input.input_params.meta.batch_forward_type.is_decode() &&
+          forward_input.sampling_params.selected_token_idxes.numel() > 0 &&
+          dp_early::publication().registered(&batch);
+  if (split) {
+    forward_input.mtp_prefill_phase = 1;
+  }
+#endif
 
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
   futures.reserve(dp_local_size_);
@@ -1446,41 +1520,24 @@ ForwardOutput LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
     batch.process_beam_search_output(driver_result.value(), false);
   }
   batch.refresh_sequences_from_groups();
+  if (split) {
+    // The rank stays busy until draft KV is valid. Neither another batch nor
+    // the Decode handoff can race this rank-local continuation.
+    Timer draft_timer;
+    CHECK(dp_early::publication().target_ready(&batch));
+    ForwardInput trigger;
+    trigger.mtp_prefill_phase = 2;
+    auto draft =
+        worker_clients_[worker_begin]->step_remote_async(trigger).get();
+    CHECK(draft.has_value() && draft->failed_request_ids.empty())
+        << "Qwen4 MTP draft continuation failed on prefill dp_rank=" << dp_rank;
+    LOG_FIRST_N(INFO, 64) << "[QWEN4_DP_MTP_DRAFT] rank=" << dp_rank
+                          << " draft_ms=" << draft_timer.elapsed_milliseconds();
+  }
   COUNTER_ADD(engine_latency_seconds, timer.elapsed_seconds());
   return {};
 }
 
-
-namespace {
-bool mtp_prefill_early_token_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MTP_PREFILL_EARLY_TOKEN");
-    return env == nullptr || env[0] == '\0' || std::string(env) != "0";
-  }();
-  return enabled;
-}
-
-bool mark_mtp_prefill_target_only(const runtime::Options& options,
-                                  std::vector<ForwardInput>& inputs) {
-  if (!mtp_prefill_early_token_enabled() ||
-      options.num_speculative_tokens() <= 0 ||
-      (options.speculative_algorithm() != "mtp" &&
-       options.speculative_algorithm() != "MTP") ||
-      options.instance_role() != InstanceRole::PREFILL ||
-      options.enable_schedule_overlap() || inputs.size() != 1) {
-    return false;
-  }
-  ForwardInput& input = inputs.front();
-  if (input.input_params.meta.is_graph_warmup ||
-      !input.sampling_params.selected_token_idxes.defined()) {
-    return false;
-  }
-  input.mtp_prefill_phase = 1;
-  LOG_FIRST_N(INFO, 1)
-      << "MTP prefill sends the first token before draft prefill";
-  return true;
-}
-}  // namespace
 
 ForwardOutput LLMEngine::step(std::vector<Batch>& batch) {
   mtp_prefill_draft_pending_ = false;

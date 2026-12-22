@@ -104,7 +104,8 @@ std::string Qwen3CoderDetector::trim_ascii_whitespace(std::string_view input) {
 }
 
 bool Qwen3CoderDetector::has_tool_call(const std::string& text) {
-  return text.find(tool_call_start_token_) != std::string::npos;
+  return text.find(tool_call_start_token_) != std::string::npos ||
+         text.find(tool_call_prefix_) != std::string::npos;
 }
 
 nlohmann::json Qwen3CoderDetector::get_arguments_config(

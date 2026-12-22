@@ -1919,6 +1919,8 @@ void DisaggPDScheduler::decode_recv_first_generation_async(
         }
         VLOG(1) << "Decode KV restore request_id=" << req_id
                 << ", dp_rank=" << dst_dp_rank
+                << ", linear_slot=" << sequence->get_linear_state_slot_id()
+                << ", prompt_tokens=" << sequence->num_prompt_tokens()
                 << ", skipped_shared_blocks=" << skipped_shared_blocks
                 << ", pulled_kv_blocks=" << pulled_kv_blocks
                 << ", pull_ms=" << pull_timer.elapsed_seconds() * 1000.0;
