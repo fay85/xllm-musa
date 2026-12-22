@@ -580,7 +580,6 @@ class JoyOV2Pipeline(DiffusionPipeline, CFGParallelMixin):
         if denoise_resources is not None:
             attn_meta = self.transformer.prepare_mega_moe_ec(attn_meta, denoise_resources)
         for step_idx in range(num_steps):
-            t_step0 = time.perf_counter()
             timestep = sigmas[step_idx].reshape(1).expand(num_samples)
             audio_timestep = None
             if audio_sigmas is not None and dmd_schedule is not None:
@@ -649,15 +648,6 @@ class JoyOV2Pipeline(DiffusionPipeline, CFGParallelMixin):
                         dtype,
                         preserve_fp32=dmd_schedule is not None,
                     )
-                if device.type == "npu":
-                    torch.npu.synchronize()
-                logger.info(
-                    "[joyo-timing-step %s] step=%s/%s step_time=%.2fs",
-                    time.strftime("%H:%M:%S"),
-                    step_idx + 1,
-                    num_steps,
-                    time.perf_counter() - t_step0,
-                )
                 continue
             hidden_states = self._denoise_step(
                 hidden_states,
@@ -682,15 +672,6 @@ class JoyOV2Pipeline(DiffusionPipeline, CFGParallelMixin):
                     dtype,
                     preserve_fp32=dmd_schedule is not None,
                 )
-            if device.type == "npu":
-                torch.npu.synchronize()
-            logger.info(
-                "[joyo-timing-step %s] step=%s/%s step_time=%.2fs",
-                time.strftime("%H:%M:%S"),
-                step_idx + 1,
-                num_steps,
-                time.perf_counter() - t_step0,
-            )
 
         if denoise_resources is not None:
             denoise_resources.close()  # Free the window before decoder workspace allocation.
