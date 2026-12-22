@@ -34,6 +34,42 @@ def laser_attention_tnd(q, k, v, query_ends: list[int], kv_ends: list[int] | Non
     return torch.ops.xllm_ops.laser_attention_tnd(q, k, v, query_ends, kv_ends)
 
 
+def laser_attention_tnd_split(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    query_ends: list[int],
+    kv_ends: list[int],
+) -> torch.Tensor:
+    """Run packed LaserAttention with separate Q and KV segment boundaries."""
+    return torch.ops.xllm_ops.laser_attention_tnd_split(q, k, v, query_ends, kv_ends)
+
+
+def laser_attention_tnd_rect_lse(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One rectangular TND Laser plus FP32 LSE ``[T, H]`` for ring merge."""
+    return torch.ops.xllm_ops.laser_attention_tnd_rect_lse(q, k, v)
+
+
+def fusion_attention_lse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """TND fusion-attention plus LSE ``[T, H]`` for shards Laser will not take."""
+    import torch_npu
+
+    out, softmax_max, softmax_sum, *_ = torch_npu.npu_fusion_attention(
+        q,
+        k,
+        v,
+        head_num=q.size(1),
+        input_layout="TND",
+        scale=q.size(-1) ** -0.5,
+        actual_seq_qlen=[q.size(0)],
+        actual_seq_kvlen=[k.size(0)],
+    )
+    lse = softmax_max[..., 0].float() + torch.log(softmax_sum[..., 0].float().clamp_min(1e-20))
+    return out, lse
+
+
 def laser_attention_bsnd_out(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, output: torch.Tensor) -> None:
     """Write dense packed-GQA output to a contiguous BSND slice."""
     torch.ops.xllm_ops.laser_attention_bsnd_out(q, k, v, output)

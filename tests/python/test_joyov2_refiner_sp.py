@@ -187,7 +187,7 @@ def _check_refiner(rank: int, world: int, rendezvous: str, modulation: bool, mod
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("mode", ["ulysses", "kv_allgather"])
+@pytest.mark.parametrize("mode", ["ulysses"])
 @pytest.mark.parametrize("world", [1, 4])
 @pytest.mark.parametrize("modulation", [False, True])
 def test_refiner_sp_matches_full_sequence(
@@ -228,11 +228,11 @@ def test_full_modalities_preserve_sample_order(
         layout = JoyoSPOutputLayout.from_lengths(lengths, 4, rank)
         actual_kinds = torch.full((layout.shard_rows,), -1, dtype=torch.int64)
         for modality, start, rows in layout.projection_segments:
-            actual_kinds[start:start + rows] = modality
+            actual_kinds[start : start + rows] = modality
         expected_kinds = torch.full_like(actual_kinds, -1)
         start = rank * layout.shard_rows
         valid = max(0, min(layout.shard_rows, packed.size(0) - start))
-        expected_kinds[:valid] = packed[start:start + valid, 0].to(torch.int64) // 100
+        expected_kinds[:valid] = packed[start : start + valid, 0].to(torch.int64) // 100
         expected_kinds[expected_kinds == 0] = -1
         torch.testing.assert_close(actual_kinds, expected_kinds, rtol=0, atol=0)
 
@@ -323,8 +323,7 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
 
     torch.set_num_threads(1)
     torch.manual_seed(31)
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world,
-                            timeout=timedelta(seconds=120))
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world, timeout=timedelta(seconds=120))
     group = dist.group.WORLD
     cfg_group = None
     tp_group = None
@@ -352,11 +351,20 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
             module._group_members[("dit_tp", "cpu")] = [rank // 2 * 2, rank // 2 * 2 + 1]
             module._group_members[("dit_moe_tp", "cpu")] = [rank // 2 * 2, rank // 2 * 2 + 1]
     config = {
-        "hidden_size": 32, "text_dim": 16, "latent_channels": 4,
-        "num_attention_heads": 8, "num_kv_heads": 4, "head_dim": 4,
-        "num_encoder_layers": 1, "num_layers": 1, "ffn_hidden_size": 64,
-        "moe_hidden_size": 16, "share_expert_dim": 16, "num_experts": 4,
+        "hidden_size": 32,
+        "text_dim": 16,
+        "latent_channels": 4,
+        "num_attention_heads": 8,
+        "num_kv_heads": 4,
+        "head_dim": 4,
+        "num_encoder_layers": 1,
+        "num_layers": 1,
+        "ffn_hidden_size": 64,
+        "moe_hidden_size": 16,
+        "share_expert_dim": 16,
+        "num_experts": 4,
     }
+
     class GatherBeforeProjection(joyo_v2.JoyOV2Transformer3DModel):
         """Reference the original output head without a production toggle."""
 
@@ -367,18 +375,21 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
             lengths: list[tuple[int, ...]],
         ) -> tuple[torch.Tensor, torch.Tensor | None]:
             full = joyo_v2.collectives.gather(
-                hidden.contiguous(), 1, layout.world_size, self.sp_group,
-            )[:, :layout.total]
+                hidden.contiguous(),
+                1,
+                layout.world_size,
+                self.sp_group,
+            )[:, : layout.total]
             pixel, audio = self._unpack_modalities(full, lengths)
             pixel = self.proj_out_linear(self.proj_out_norm(pixel))
             if audio is not None:
                 audio = self.audio_proj_out_linear(self.audio_proj_out_norm(audio))
             return pixel, audio
 
-    reference = GatherBeforeProjection(config, sp_group="dit_sp", device=torch.device("cpu"),
-                                       dtype=torch.float32)
-    optimized = joyo_v2.JoyOV2Transformer3DModel(config, sp_group="dit_sp", device=torch.device("cpu"),
-                                               dtype=torch.float32)
+    reference = GatherBeforeProjection(config, sp_group="dit_sp", device=torch.device("cpu"), dtype=torch.float32)
+    optimized = joyo_v2.JoyOV2Transformer3DModel(
+        config, sp_group="dit_sp", device=torch.device("cpu"), dtype=torch.float32
+    )
     with torch.no_grad():
         for parameter in reference.parameters():
             parameter.uniform_(-0.2, 0.2)
@@ -392,8 +403,9 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
     audio = torch.randn(3, 4).repeat(len(text_lens), 1)
 
     def meta(lengths: tuple[int, ...]) -> joyo_v2.RopeMeta:
-        return joyo_v2.RopeMeta(torch.tensor(lengths, dtype=torch.int32),
-                                torch.zeros(3, sum(lengths), dtype=torch.int32), lens=lengths)
+        return joyo_v2.RopeMeta(
+            torch.tensor(lengths, dtype=torch.int32), torch.zeros(3, sum(lengths), dtype=torch.int32), lens=lengths
+        )
 
     mix_lens = tuple(t + p + a for t, p, a in zip(text_lens, pixel_lens, audio_lens))
     rope_meta = joyo_v2.PackedRopeMeta(meta(text_lens), meta(pixel_lens), meta(audio_lens), meta(mix_lens))
@@ -406,12 +418,20 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
                 timestep = torch.full((len(text_lens),), 0.2 + step * 0.1)
                 audio_timestep = timestep + 0.15 if step else None
                 expected = reference(
-                    pixel + step * 0.01, text, timestep, attention,
-                    audio + step * 0.02, audio_timestep=audio_timestep,
+                    pixel + step * 0.01,
+                    text,
+                    timestep,
+                    attention,
+                    audio + step * 0.02,
+                    audio_timestep=audio_timestep,
                 )
                 actual = optimized(
-                    pixel + step * 0.01, text, timestep, attention,
-                    audio + step * 0.02, audio_timestep=audio_timestep,
+                    pixel + step * 0.01,
+                    text,
+                    timestep,
+                    attention,
+                    audio + step * 0.02,
+                    audio_timestep=audio_timestep,
                 )
                 for result, wanted in zip(actual, expected, strict=True):
                     assert result.shape == wanted.shape
@@ -423,11 +443,15 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
             if mode == "no_cfg":
                 # A new video-only request invalidates the previous AV plan.
                 video_rope = joyo_v2.PackedRopeMeta(
-                    meta(text_lens), meta(pixel_lens), None,
+                    meta(text_lens),
+                    meta(pixel_lens),
+                    None,
                     meta(tuple(t + p for t, p in zip(text_lens, pixel_lens))),
                 )
                 video_attention = joyo_v2.build_packed_attention_meta(
-                    video_rope, group.size(), optimized.compute_freqs_cis,
+                    video_rope,
+                    group.size(),
+                    optimized.compute_freqs_cis,
                 )
                 timestep = torch.full((1,), 0.4)
                 expected = reference(pixel, text, timestep, video_attention)
@@ -439,11 +463,11 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
 
 
 @pytest.mark.parametrize("mode", ["no_cfg", "packed_cfg", "cfg_parallel"])
-def test_local_sp_projection_matches_reference_model(
-    tmp_path: Path, joyov2_module: ModuleType, mode: str
-) -> None:
+def test_local_sp_projection_matches_reference_model(tmp_path: Path, joyov2_module: ModuleType, mode: str) -> None:
     mp.start_processes(
         _check_local_model_projection,
         args=(4, (tmp_path / "local_layout_rendezvous").as_uri(), mode),
-        nprocs=4, join=True, start_method="fork",
+        nprocs=4,
+        join=True,
+        start_method="fork",
     )

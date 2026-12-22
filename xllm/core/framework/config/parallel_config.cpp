@@ -17,8 +17,60 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <cctype>
+#include <string_view>
+
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+
+namespace {
+
+bool parse_positive_int(std::string_view text, int* value) {
+  if (text.empty() || text.front() < '1' || text.front() > '9') {
+    return false;
+  }
+  long parsed = 0;
+  for (char ch : text) {
+    if (!std::isdigit(static_cast<unsigned char>(ch))) {
+      return false;
+    }
+    parsed = parsed * 10 + (ch - '0');
+    if (parsed > 1000000) {
+      return false;
+    }
+  }
+  *value = static_cast<int>(parsed);
+  return true;
+}
+
+// Named modes are ulysses{U}ring{R}. R=1 is ordinary Ulysses with width U.
+bool parse_named_sp_mode(std::string_view mode, int* u_size, int* r_size) {
+  constexpr std::string_view kPrefix = "ulysses";
+  constexpr std::string_view kRing = "ring";
+  if (mode.size() <= kPrefix.size() + kRing.size() ||
+      mode.substr(0, kPrefix.size()) != kPrefix) {
+    return false;
+  }
+  const std::string_view rest = mode.substr(kPrefix.size());
+  const size_t ring = rest.find(kRing);
+  if (ring == std::string_view::npos || ring == 0 ||
+      ring + kRing.size() >= rest.size()) {
+    return false;
+  }
+  return parse_positive_int(rest.substr(0, ring), u_size) &&
+         parse_positive_int(rest.substr(ring + kRing.size()), r_size);
+}
+
+bool is_supported_sp_mode(const std::string& mode) {
+  if (mode == "ulysses") {
+    return true;
+  }
+  int u_size = 0;
+  int r_size = 0;
+  return parse_named_sp_mode(mode, &u_size, &r_size);
+}
+
+}  // namespace
 
 DEFINE_int32(dp_size, 1, "Data parallel size for MLA attention.");
 
@@ -49,8 +101,9 @@ DEFINE_int64(sp_size, 1, "Sequence parallelism size, only used for DiT model.");
 
 DEFINE_string(sp_mode,
               "ulysses",
-              "Sequence parallel attention mode: ulysses or kv_allgather "
-              "(sequence sharding with KV AllGather).");
+              "Sequence parallel attention mode: ulysses or ulysses{U}ring{R} "
+              "(Ulysses width U plus ring width R; examples ulysses16ring1, "
+              "ulysses16ring2, ulysses16ring3, ulysses8ring2).");
 
 DEFINE_int64(cfg_size,
              1,
@@ -102,8 +155,8 @@ void ParallelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_multi_stream_parallel);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(micro_batch_num);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_dp_balance);
-  CHECK(sp_mode_ == "ulysses" || sp_mode_ == "kv_allgather")
-      << "sp_mode must be ulysses or kv_allgather";
+  CHECK(is_supported_sp_mode(sp_mode_))
+      << "sp_mode must be ulysses or ulysses{U}ring{R}";
 }
 
 void ParallelConfig::from_json(const JsonReader& json) {
@@ -122,8 +175,8 @@ void ParallelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_multi_stream_parallel);
   XLLM_CONFIG_ASSIGN_FROM_JSON(micro_batch_num);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_dp_balance);
-  CHECK(sp_mode_ == "ulysses" || sp_mode_ == "kv_allgather")
-      << "sp_mode must be ulysses or kv_allgather";
+  CHECK(is_supported_sp_mode(sp_mode_))
+      << "sp_mode must be ulysses or ulysses{U}ring{R}";
 }
 
 void ParallelConfig::append_config_json(

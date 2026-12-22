@@ -454,6 +454,24 @@ def _laser_attention_tnd_fake(
     return torch.empty_like(query, dtype=torch.float32 if fp16 else query.dtype)
 
 
+def _laser_attention_tnd_split_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    query_ends: list[int],
+    kv_ends: list[int],
+) -> torch.Tensor:
+    del key, value, query_ends, kv_ends
+    return torch.empty_like(query)
+
+
+def _laser_attention_tnd_rect_lse_fake(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del key, value
+    return torch.empty_like(query), query.new_empty(query.shape[:2], dtype=torch.float32)
+
+
 def _laser_attention_bsnd_out_fake(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, output: torch.Tensor
 ) -> None:
@@ -1674,6 +1692,8 @@ def _kda_replayssm_correction_fold_fake(
 
 register_fake("xllm_ops::qkv_projection_rmsnorm_rope_gate", _qkv_projection_rmsnorm_rope_gate_fake)
 register_fake("xllm_ops::laser_attention_tnd", _laser_attention_tnd_fake)
+register_fake("xllm_ops::laser_attention_tnd_split", _laser_attention_tnd_split_fake)
+register_fake("xllm_ops::laser_attention_tnd_rect_lse", _laser_attention_tnd_rect_lse_fake)
 register_fake("xllm_ops::laser_attention_bsnd_out", _laser_attention_bsnd_out_fake)
 register_fake("xllm_ops::batch_expert_matmul_nz", _batch_expert_matmul_nz_fake)
 register_fake("xllm_ops::rms_norm", _rms_norm_fake)

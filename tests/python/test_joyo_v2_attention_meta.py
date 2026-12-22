@@ -256,7 +256,7 @@ def test_fusion_attention_uses_only_host_bounds_and_real_tokens(monkeypatch):
     assert calls == [(length, length, length) for length in lengths]
     calls.clear()
     tail = q[:, -4:]
-    out = joyo.JoyOV2Attention._run_fusion_attention(tail, k, v, meta, sum(lengths), "kv_allgather")
+    out = joyo.JoyOV2Attention._run_fusion_attention(tail, k, v, meta, sum(lengths), "usp")
     assert out.shape == tail.shape and not calls
 
 
@@ -309,12 +309,10 @@ def test_fused_operators_follow_the_device_support(monkeypatch: pytest.MonkeyPat
         "share_expert_dim": 8,
         "ffn_hidden_size": 16,
     }
-    model = joyo.JoyOV2Transformer3DModel(
-        config, device=torch.device("npu"), sp_group="dit_sp", sp_mode="kv_allgather" if supported else "ulysses"
-    )
+    model = joyo.JoyOV2Transformer3DModel(config, device=torch.device("npu"), sp_group="dit_sp", sp_mode="ulysses")
 
     moe = model.transformer_blocks[-1].ff
-    assert moe._overlap_dispatch is supported
+    assert moe._overlap_dispatch is False
     assert moe._expert_weight_nz is not supported
     assert model.transformer_blocks[-1].attn._a3_attention is not supported
     assert sorted(queried) == ["ada_rms_norm", "split_qkv_norm_rope"]
@@ -330,8 +328,8 @@ def test_fused_operators_follow_the_device_support(monkeypatch: pytest.MonkeyPat
     "mode,offset,qrows,expected",
     [
         ("ulysses", 0, 8, ([0, 3, 7], None)),
-        ("kv_allgather", 4, 4, ([0, 0, 3], (0, 3, 7))),
-        ("kv_allgather", 7, 1, None),
+        ("usp", 4, 4, ([0, 0, 3], (0, 3, 7))),
+        ("usp", 7, 1, None),
     ],
 )
 def test_laser_receives_unpadded_sample_boundaries(monkeypatch, mode, offset, qrows, expected):

@@ -23,7 +23,9 @@ Text path: requests supply ``prompt_embeds`` (``[T, D]`` or ``[1, T, D]``)
 or plain ``prompts`` — when the pipeline has a ``text_encoder`` component,
 the Python-owned Qwen3-VL text backbone encodes them via
 ``encode_joyo_prompts``
-(bare user-turn chat wrap, full pre-norm residual, unpadded). Without
+(bare user-turn chat wrap, full pre-norm residual, unpadded). U16R2 encodes
+only on host A (ranks 0-15) and broadcasts packed embeds to host B over the
+R2 pair, so host B never enters the second text-encoder TP group. Without
 ``negative_prompt_embeds`` or ``negative_prompts``, a CFG request splits
 the packed ``prompt_embeds`` into ``n_cfg`` equal parts (H3 convention).
 """
@@ -47,11 +49,17 @@ from scripts.logger import logger
 from xllm.python.distributed import collectives
 from xllm.python.models.dit.pipelines.diffusion_pipeline_base import DiffusionPipeline
 from xllm.python.models.dit.pipelines.joyo_v2_media import AudioDecode, create_media_runtime
+from xllm.python.models.dit.transformers.joyo_usp import (
+    cross_host_te_role,
+    sync_cross_host_prompt_embeds,
+)
 from xllm.python.models.dit.transformers.joyo_v2 import (
     PackedRopeMeta,
     RopeMeta,
     build_packed_attention_meta,
 )
+from xllm.python.npu_streams import vae_audio_stream
+from xllm.python.parallel import CFGParallelMixin
 
 # CFG Zero-Star defaults, matching the C++ pipeline.
 _ZERO_CFG_STAR_STEP = 0
@@ -325,12 +333,12 @@ def denoise_update_cfg_parallel(
     return hidden_states.to(out_dtype)
 
 
-class JoyOV2Pipeline(DiffusionPipeline):
+class JoyOV2Pipeline(DiffusionPipeline, CFGParallelMixin):
     """T2VA pipeline: triple-stream DiT denoise + XVAE/XDAC decode."""
 
     def __init__(self, components: dict, config: dict) -> None:
-        super().__init__()
-        self.cfg_group = config.get("dit_cfg_group")
+        DiffusionPipeline.__init__(self)
+        CFGParallelMixin.__init__(self, cfg_group=config.get("dit_cfg_group"))
         self.register_modules(**components)
 
         required = ("transformer", "vae")
@@ -367,7 +375,7 @@ class JoyOV2Pipeline(DiffusionPipeline):
         self._device = torch.device(config["device"])
         self._media = create_media_runtime(config, self._device)
         self._dtype = config["dtype"]
-        self._cfg_world_size = collectives.named_group_size(self.cfg_group, self._device)
+        self._cfg_world_size = self._cfg_size()
         self._cfg_rank = collectives.named_group_rank(self.cfg_group, self._device) if self._cfg_world_size > 1 else 0
         self._model_path = config.get("model_path")
         self._dmd_schedule = None
@@ -523,6 +531,8 @@ class JoyOV2Pipeline(DiffusionPipeline):
             ec_top_p=self.transformer.top_p,
             routing_pack=self.transformer.routing_pack,
             single_segment_ec=(n_cfg == 1),
+            cfg_parallel=cfg_parallel,
+            sp_mode=self.transformer.sp_mode,
         )
 
         if dmd_schedule is not None:
@@ -570,6 +580,7 @@ class JoyOV2Pipeline(DiffusionPipeline):
         if denoise_resources is not None:
             attn_meta = self.transformer.prepare_mega_moe_ec(attn_meta, denoise_resources)
         for step_idx in range(num_steps):
+            t_step0 = time.perf_counter()
             timestep = sigmas[step_idx].reshape(1).expand(num_samples)
             audio_timestep = None
             if audio_sigmas is not None and dmd_schedule is not None:
@@ -638,6 +649,15 @@ class JoyOV2Pipeline(DiffusionPipeline):
                         dtype,
                         preserve_fp32=dmd_schedule is not None,
                     )
+                if device.type == "npu":
+                    torch.npu.synchronize()
+                logger.info(
+                    "[joyo-timing-step %s] step=%s/%s step_time=%.2fs",
+                    time.strftime("%H:%M:%S"),
+                    step_idx + 1,
+                    num_steps,
+                    time.perf_counter() - t_step0,
+                )
                 continue
             hidden_states = self._denoise_step(
                 hidden_states,
@@ -662,6 +682,15 @@ class JoyOV2Pipeline(DiffusionPipeline):
                     dtype,
                     preserve_fp32=dmd_schedule is not None,
                 )
+            if device.type == "npu":
+                torch.npu.synchronize()
+            logger.info(
+                "[joyo-timing-step %s] step=%s/%s step_time=%.2fs",
+                time.strftime("%H:%M:%S"),
+                step_idx + 1,
+                num_steps,
+                time.perf_counter() - t_step0,
+            )
 
         if denoise_resources is not None:
             denoise_resources.close()  # Free the window before decoder workspace allocation.
@@ -894,22 +923,37 @@ class JoyOV2Pipeline(DiffusionPipeline):
         Mirrors the C++ ``resolve_prompt_embeds`` in-process branch: one
         unpadded [T, D] pre-norm residual per prompt, seqlens derived per
         prompt (no padding, no prefix slice).
+
+        Multi-host USP encodes only on host A (ring rank 0). Later hosts
+        receive the same packed embeds over the ring group so they never
+        enter a second text-encoder TP communicator.
         """
+        # A text-TP group that crosses a CFG boundary must reduce the same
+        # prompt on every rank. Each branch then keeps its own embedding.
+        encode_both = (
+            branch is not None
+            and self.text_encoder is not None
+            and (self.transformer.tp_size * self.transformer.sp_size) % self.text_encoder.tp_size != 0
+        )
+        prompts_to_encode = self._select_prompts(request, do_cfg, None if encode_both else branch)
+        if not prompts_to_encode:
+            raise ValueError("JoyOV2 in-process encode requires input prompts")
+        role = cross_host_te_role(getattr(self.transformer, "sp_mode", ""), device)
+        if role == "replica":
+            # Owner publishes the branch-local embeds after encode_both slicing.
+            kept_prompts = 1 if branch is not None else len(prompts_to_encode)
+            text_seqlens = torch.zeros(kept_prompts, dtype=torch.int32, device=device)
+            text_embeddings, text_seqlens = sync_cross_host_prompt_embeds(
+                None, text_seqlens, device, self._dtype, self.text_dim
+            )
+            return text_embeddings, text_seqlens
+
         if self.text_encoder is None:
             raise ValueError(
                 "JoyOV2 requires `prompt_embeds` (client-side encoded) or "
                 "the in-process text encoder (--dit_enable_text_encoder "
                 "+ text_encoder component)"
             )
-        # A text-TP group that crosses a CFG boundary must reduce the same
-        # prompt on every rank. Each branch then keeps its own embedding.
-        encode_both = (
-            branch is not None
-            and (self.transformer.tp_size * self.transformer.sp_size) % self.text_encoder.tp_size != 0
-        )
-        prompts_to_encode = self._select_prompts(request, do_cfg, None if encode_both else branch)
-        if not prompts_to_encode:
-            raise ValueError("JoyOV2 in-process encode requires input prompts")
         proxy = self.text_encoder
         t_te0 = time.perf_counter()
         residuals: list[torch.Tensor] = []
@@ -932,7 +976,12 @@ class JoyOV2Pipeline(DiffusionPipeline):
             dtype=torch.int32,
             device=device,
         )
-        return torch.cat(embs, dim=0), text_seqlens
+        text_embeddings = torch.cat(embs, dim=0)
+        if role == "owner":
+            text_embeddings, text_seqlens = sync_cross_host_prompt_embeds(
+                text_embeddings, text_seqlens, device, self._dtype, self.text_dim
+            )
+        return text_embeddings, text_seqlens
 
     def _resolve_prompt_embeds(
         self,

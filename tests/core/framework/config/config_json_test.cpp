@@ -362,7 +362,7 @@ TEST(ParallelConfigTest, DiTParallelOptionsRoundTrip) {
   ParallelConfig defaults;
   EXPECT_EQ(defaults.sp_mode(), "ulysses");
   const JsonReader json = config::parse_json_string(
-      R"json({"ep_size":4,"sp_size":4,"sp_mode":"kv_allgather"})json");
+      R"json({"ep_size":4,"sp_size":4,"sp_mode":"ulysses8ring2"})json");
   ParallelConfig configured;
   {
     // Each startup begins with fresh flags; JSON loading writes them back.
@@ -370,10 +370,10 @@ TEST(ParallelConfigTest, DiTParallelOptionsRoundTrip) {
     configured.from_json(json);
   }
   EXPECT_EQ(configured.ep_size(), 4);
-  EXPECT_EQ(configured.sp_mode(), "kv_allgather");
+  EXPECT_EQ(configured.sp_mode(), "ulysses8ring2");
   nlohmann::ordered_json dumped;
   configured.append_config_json(dumped);
-  EXPECT_EQ(dumped["sp_mode"], "kv_allgather");
+  EXPECT_EQ(dumped["sp_mode"], "ulysses8ring2");
   ParallelConfig restored;
   restored.from_json(config::parse_json_string(dumped.dump()));
   EXPECT_EQ(restored.sp_mode(), configured.sp_mode());
@@ -382,7 +382,7 @@ TEST(ParallelConfigTest, DiTParallelOptionsRoundTrip) {
 TEST(ParallelConfigTest, DiTSpModeFlagAcceptsBothModes) {
   google::FlagSaver flag_saver;
   ParallelConfig configured;
-  for (const char* mode : {"ulysses", "kv_allgather"}) {
+  for (const char* mode : {"ulysses", "ulysses8ring2", "ulysses16ring2"}) {
     ASSERT_FALSE(google::SetCommandLineOption("sp_mode", mode).empty());
     configured.from_flags();
     EXPECT_EQ(configured.sp_mode(), mode);
@@ -396,7 +396,7 @@ TEST(ParallelConfigTest, DiTParallelCommandLineOverridesJson) {
   configured.from_flags();
   EXPECT_EQ(configured.sp_mode(), "ulysses");
   configured.from_json(
-      config::parse_json_string(R"json({"sp_mode":"kv_allgather"})json"));
+      config::parse_json_string(R"json({"sp_mode":"ulysses8ring2"})json"));
   EXPECT_EQ(configured.sp_mode(), "ulysses");
 }
 
@@ -407,6 +407,12 @@ TEST(ParallelConfigTest, RejectsInvalidDiTParallelOptions) {
                "sp_mode must be");
   EXPECT_DEATH(configured.from_json(config::parse_json_string(
                    R"json({"sp_mode":"ulysses+kv_allgather"})json")),
+               "sp_mode must be");
+  EXPECT_DEATH(configured.from_json(config::parse_json_string(
+                   R"json({"sp_mode":"kv_allgather"})json")),
+               "sp_mode must be");
+  EXPECT_DEATH(configured.from_json(
+                   config::parse_json_string(R"json({"sp_mode":"u16r2"})json")),
                "sp_mode must be");
 }
 

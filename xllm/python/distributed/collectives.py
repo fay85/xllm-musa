@@ -1310,6 +1310,47 @@ def named_group_ranks(group_name: str, device: torch.device | str) -> tuple[int,
     return tuple(_group_members.get(group_key, _group_ranks.get(group_key, ())))
 
 
+def register_named_subgroups(
+    group_name: str,
+    group_ranks: list[list[int]],
+    device: torch.device | str,
+    backend: str | None = None,
+) -> ProcessGroup:
+    """Register extra named subgroups on an already-initialized world.
+
+    ``new_group`` is collective over the whole world: every rank must pass the
+    same layouts, and only the group that contains this rank is stored under
+    ``group_name``. Used by JoyOV2 USP for host-local Ulysses and ring pairs
+    after the C++ shell has already created ``dit_sp``. ``backend`` overrides
+    the device default so a Gloo CPU group can sit beside an HCCL NPU group.
+    """
+    if not dist.is_initialized():
+        raise RuntimeError(f"{group_name} subgroup registration requires an initialized world")
+    device_obj = torch.device(device)
+    group_key = (group_name, str(device_obj))
+    group = _groups.get(group_key)
+    if group is not None:
+        return group
+
+    backend = backend or _backend_for(device_obj)
+    global_rank = dist.get_rank()
+    own = None
+    own_ranks = None
+    for ranks in group_ranks:
+        candidate = dist.new_group(ranks=ranks, timeout=timedelta(minutes=30), backend=backend)
+        if global_rank in ranks:
+            if own is not None:
+                raise RuntimeError(f"{group_name} layouts overlap: {global_rank} appears in more than one group")
+            own = candidate
+            own_ranks = ranks
+    if own is None:
+        raise RuntimeError(f"{group_name} layout does not contain global rank {global_rank}")
+
+    _groups[group_key] = own
+    _group_members[group_key] = list(own_ranks)
+    return own
+
+
 def named_group_size(group_name: str, device: torch.device | str) -> int:
     """Size of the named group for ``device`` (1 when the group is absent)."""
     group = named_group(group_name, device)
@@ -1391,6 +1432,20 @@ def recv(x: torch.Tensor, src: int, group_name: str) -> torch.Tensor:
 def _(x: torch.Tensor, src: int, group_name: str) -> torch.Tensor:
     del src, group_name
     return torch.empty_like(x)
+
+
+def isend(x: torch.Tensor, dst: int, group_name: str) -> torch.distributed.Work:
+    """Async point-to-point send to group-local rank ``dst``."""
+    group = _require_group(x, group_name)
+    global_dst = _to_global_rank(group, (group_name, str(x.device)), dst)
+    return torch.distributed.isend(x.contiguous(), global_dst, group=group)
+
+
+def irecv(x: torch.Tensor, src: int, group_name: str) -> torch.distributed.Work:
+    """Async point-to-point receive into ``x`` from group-local rank ``src``."""
+    group = _require_group(x, group_name)
+    global_src = _to_global_rank(group, (group_name, str(x.device)), src)
+    return torch.distributed.irecv(x, global_src, group=group)
 
 
 def _all_to_all_4D_shape(x: torch.Tensor, scatter_idx: int, gather_idx: int, world_size: int) -> tuple[int, ...]:
@@ -1524,9 +1579,12 @@ __all__ = [
     "named_group_device",
     "named_group_rank",
     "named_group_size",
+    "register_named_subgroups",
     "gather",
     "scatter",
     "send",
     "recv",
+    "isend",
+    "irecv",
     "all_to_all_4D",
 ]

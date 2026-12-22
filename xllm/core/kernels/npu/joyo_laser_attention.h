@@ -26,6 +26,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
@@ -303,6 +304,119 @@ inline torch::Tensor laser_attention_tnd(const torch::Tensor& query,
   TORCH_CHECK(!outputs.empty(),
               "LaserAttention requires at least one query row");
   return outputs.size() == 1 ? outputs.front() : torch::cat(outputs, 0);
+}
+
+inline torch::Tensor laser_attention_tnd_split(const torch::Tensor& query,
+                                               const torch::Tensor& key,
+                                               const torch::Tensor& value,
+                                               at::IntArrayRef query_ends,
+                                               at::IntArrayRef kv_ends) {
+  return laser_attention_tnd(query, key, value, query_ends, kv_ends);
+}
+
+// Rectangular (Q rows != KV rows) Laser plus FP32 softmax LSE for USP ring
+// merge. Layout stays BNSD; packed V16 writeback is the dense BSND path.
+inline std::tuple<torch::Tensor, torch::Tensor> laser_bf16_bnsd_rect_lse(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    int64_t q_rows,
+    int64_t kv_rows,
+    double input_scale = 1.0) {
+  CHECK_EQ(query.dim(), 4);
+  CHECK_EQ(key.dim(), 4);
+  CHECK_EQ(query.size(0), 1);
+  CHECK_EQ(key.size(0), query.size(0));
+  CHECK_EQ(query.size(3), 128);
+  CHECK_EQ(key.size(3), query.size(3));
+  CHECK_GT(query.size(1), 0);
+  CHECK_GT(key.size(1), 0);
+  CHECK_EQ(query.size(1) % key.size(1), 0);
+  CHECK(key.sizes() == value.sizes());
+  CHECK_GT(q_rows, 0);
+  CHECK_GT(kv_rows, 0);
+  CHECK_LE(q_rows, query.size(2));
+  CHECK_LE(kv_rows, key.size(2));
+  CHECK(query.scalar_type() == torch::kBFloat16 ||
+        query.scalar_type() == torch::kHalf);
+  CHECK(key.scalar_type() == query.scalar_type());
+  CHECK(value.scalar_type() == query.scalar_type());
+  CHECK(query.device() == key.device() && query.device() == value.device());
+  auto pad_rows = [](const torch::Tensor& input, int64_t rows) {
+    const int64_t padded_rows = ((rows + 255) / 256) * 256;
+    auto real = input.narrow(/*dim=*/2, /*start=*/0, /*length=*/rows);
+    if (padded_rows == rows) {
+      return real.contiguous();
+    }
+    auto tail = torch::zeros(
+        {real.size(0), real.size(1), padded_rows - rows, real.size(3)},
+        real.options());
+    return torch::cat({real, tail}, /*dim=*/2).contiguous();
+  };
+  auto q = pad_rows(input_scale == 1.0 ? query : query / input_scale, q_rows);
+  auto k = pad_rows(input_scale == 1.0 ? key : key / input_scale, kv_rows);
+  auto scaled_value = input_scale == 1.0 ? value : value / input_scale;
+  auto v = pad_rows(scaled_value.to(torch::kHalf), kv_rows);
+  const int64_t padded_kv_rows = v.size(2);
+  const int64_t pre_tokens =
+      padded_kv_rows == kv_rows ? 2147483647 : padded_kv_rows - kv_rows;
+  const int64_t next_tokens = 1;
+  const torch::ScalarType output_type = query.scalar_type() == torch::kBFloat16
+                                            ? torch::kBFloat16
+                                            : torch::kFloat;
+  auto output = torch::empty(q.sizes(), q.options().dtype(output_type));
+  auto softmax = torch::zeros({q.size(0), q.size(1), q.size(2)},
+                              q.options().dtype(torch::kFloat));
+  const std::optional<torch::Tensor> no_mask;
+  const double scale = input_scale * input_scale / std::sqrt(128.0);
+  const int64_t heads = q.size(1);
+  char layout[] = "BNSD";
+  const double keep_probability = 1.0;
+  const bool high_precision = true;
+  EXEC_NPU_CMD(aclnnLaserAttention,
+               q,
+               k,
+               v,
+               no_mask,
+               no_mask,
+               no_mask,
+               scale,
+               heads,
+               layout,
+               keep_probability,
+               pre_tokens,
+               next_tokens,
+               high_precision,
+               softmax,
+               output);
+  auto cropped = output.narrow(/*dim=*/2, /*start=*/0, /*length=*/q_rows)
+                     .narrow(/*dim=*/3, /*start=*/0, /*length=*/128)
+                     .contiguous();
+  if (input_scale != 1.0) {
+    cropped = cropped * input_scale;
+  }
+  auto lse =
+      softmax.narrow(/*dim=*/2, /*start=*/0, /*length=*/q_rows).contiguous();
+  return {cropped, lse};
+}
+
+inline std::tuple<torch::Tensor, torch::Tensor> laser_attention_tnd_rect_lse(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value) {
+  CHECK_EQ(query.dim(), 3);
+  CHECK_EQ(key.dim(), 3);
+  CHECK(key.sizes() == value.sizes());
+  CHECK(query.is_contiguous() && key.is_contiguous() && value.is_contiguous());
+  CHECK(query.size(0) > 0 && key.size(0) >= kLaserMinSequenceLength &&
+        query.size(2) == 128 && kernel::npu::is_ascend_a3());
+  auto q_bnsd = query.transpose(0, 1).unsqueeze(0).contiguous();
+  auto k_bnsd = key.transpose(0, 1).unsqueeze(0).contiguous();
+  auto v_bnsd = value.transpose(0, 1).unsqueeze(0).contiguous();
+  auto [out_bnsd, lse_bns] = laser_bf16_bnsd_rect_lse(
+      q_bnsd, k_bnsd, v_bnsd, query.size(0), key.size(0), kLaserInputScale);
+  auto lse = lse_bns.squeeze(0).transpose(0, 1).contiguous();
+  return {out_bnsd.squeeze(0).transpose(0, 1).contiguous(), lse};
 }
 
 }  // namespace xllm::joyo_v2

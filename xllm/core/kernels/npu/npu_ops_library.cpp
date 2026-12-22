@@ -1238,6 +1238,12 @@ TORCH_LIBRARY(xllm_ops, m) {
       "laser_attention_tnd(Tensor query, Tensor key, Tensor value, int[] "
       "query_ends, int[]? kv_ends=None) -> Tensor");
   m.def(
+      "laser_attention_tnd_split(Tensor query, Tensor key, Tensor value, int[] "
+      "query_ends, int[] kv_ends) -> Tensor");
+  m.def(
+      "laser_attention_tnd_rect_lse(Tensor query, Tensor key, Tensor value) -> "
+      "(Tensor, Tensor)");
+  m.def(
       "laser_attention_bsnd_out(Tensor query, Tensor key, Tensor value, "
       "Tensor(a!) output) -> ()");
   m.def("batch_expert_matmul_nz(Tensor input, Tensor weight) -> Tensor");
@@ -1352,6 +1358,10 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("qkv_projection_rmsnorm_rope_gate",
          TORCH_FN(xllm::joyo_v2::qkv_projection_rmsnorm_rope_gate));
   m.impl("laser_attention_tnd", TORCH_FN(xllm::joyo_v2::laser_attention_tnd));
+  m.impl("laser_attention_tnd_split",
+         TORCH_FN(xllm::joyo_v2::laser_attention_tnd_split));
+  m.impl("laser_attention_tnd_rect_lse",
+         TORCH_FN(xllm::joyo_v2::laser_attention_tnd_rect_lse));
   m.impl("laser_attention_bsnd_out",
          TORCH_FN(xllm::joyo_v2::laser_attention_bsnd_out));
   m.impl("batch_expert_matmul_nz",

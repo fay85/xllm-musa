@@ -16,12 +16,22 @@
 
 Port of ``xllm/models/dit/transformers/transformer_joyo_v2.h``. The 200B
 checkpoint cannot fit on a single device. Embeddings and dense FFNs retain
-the C++ ``dit_tp`` shards. Attention uses ``dit_sp`` for Ulysses or KV
-AllGather. Refiners retain their full-output gathers. The final mix output
+the C++ ``dit_tp`` shards. Attention uses ``dit_sp`` for Ulysses or USP.
+Refiners retain their full-output gathers. The final mix output
 stays SP-sharded through the token-wise output heads; only projected
 velocities are gathered. Routed experts use ``dit_ep``; expert matrices and
 shared experts use ``dit_moe_tp`` within each CFG cohort. SP and EP must have
 identical ordered members for EP ReduceScatter to return SP shards. With
+``--sp_mode=ulysses{U}ring{R}`` (for example ``ulysses16ring2``,
+``ulysses16ring3``, or ``ulysses8ring2``), attention is Ulysses-U plus an
+R-rank KV ring, and SP size must equal U*R. ``ulysses16ring1`` is Ulysses-16.
+``ulysses16ring2``/``ulysses16ring3`` keep host-local Ulysses-16 on SP32/SP48.
+``ulysses8ring2`` is Ulysses-8 plus a 2-rank KV ring on SP16. The in-process
+text encoder runs only on host A (ranks 0-15); host B receives packed prompt
+embeds over the R2 pair. MoE still ranks tokens on the full sequence so
+Expert-Chosen selection matches SP16; only the selected hidden states stay
+on the host that owns them and dispatch over that host's local EP. Experts
+are replicated across hosts. With
 rolling load, Audio Refiner stays on device while Text, Noise and Mix blocks
 stream from pinned host storage into reusable slots.
 """
@@ -36,8 +46,8 @@ import threading
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from importlib.util import find_spec
-from itertools import pairwise
 from typing import Literal, NamedTuple
 
 import torch
@@ -51,8 +61,40 @@ from xllm.python.models.dit.dit_component_base import DiTComponentBase, prefixed
 from xllm.python.models.dit.transformers.common import RMSNorm
 from xllm.python.models.dit.transformers.joyo_rolling_weights import JoyORollingWeights
 from xllm.python.models.dit.transformers.joyo_sp_output_layout import JoyoSPOutputLayout
+from xllm.python.models.dit.transformers.joyo_usp import (
+    USP_R_GROUP,
+    USP_U_GROUP,
+    init_usp_process_groups,
+    is_cross_host_usp,
+    is_ulysses_mode,
+    is_usp_mode,
+    launch_ring_kv_gather,
+    parse_named_sp_mode,
+    parse_usp_mode,
+    ring_all_gather_kv,
+    ring_side_stream,
+    run_usp_ring_laser,
+    usp_ring_p2p_enabled,
+)
 from xllm.python.npu_streams import gate_stream
 from xllm.python.parallel import SequenceParallelMixin
+from xllm.python.platform import current_platform
+
+
+@lru_cache(maxsize=1)
+def _ascend_a3() -> bool:
+    """JoyO Laser-BSND only: true on Ascend A3.
+
+    Does not alter ``Platform.get_ascend_soc_generation`` (chip-name policy for
+    the rest of xLLM). When ``npu-smi`` only prints generic ``Ascend910``, use
+    ``torch.npu.get_soc_version`` via the existing version helpers.
+    """
+    version = current_platform.get_ascend_soc_version()
+    from_version = current_platform.get_ascend_soc_generation_from_version(version)
+    if from_version is not None:
+        return from_version == "a3"
+    return current_platform.get_ascend_soc_generation() == "a3"
+
 
 # Named process groups bridged by the C++ shell (see py_dit_model.cpp).
 TP_GROUP = "dit_tp"
@@ -60,8 +102,6 @@ EP_GROUP = "dit_ep"
 MOE_TP_GROUP = "dit_moe_tp"
 SP_GROUP = "dit_sp"
 _HAS_TRITON = find_spec("triton") is not None
-_LASER_MIN_SEQ_LEN = 8192
-_LASER_MAX_BSND_TAIL_ROWS = 15
 _SHARED_EXPERT_STREAMS = threading.local()
 _MOE_PREP_STREAMS = threading.local()
 _EC_BF16_BLOCK = 16
@@ -90,7 +130,7 @@ def _transpose_expert_buckets(counts: torch.Tensor, rows: int) -> torch.Tensor:
 
 # (cos, sin), each [1, S, head_dim // 2].
 RopeInput = tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-ReshardMode = Literal["none", "ulysses", "kv_allgather"]
+ReshardMode = Literal["none", "ulysses", "usp"]
 
 
 class RopeMeta(NamedTuple):
@@ -253,6 +293,15 @@ def _first_cfg_refiner_meta(meta: AttentionMeta) -> AttentionMeta | None:
     )
 
 
+def _mega_moe_ec_weight(weight: torch.Tensor, nz: bool) -> torch.Tensor:
+    """Reuse loader-packed expert weights. Pack only the current rolling slot."""
+    if not nz or weight.ndim == 5:
+        return weight
+    *batch, n, k = weight.shape
+    block = _EC_BF16_BLOCK
+    return weight.view(*batch, n // block, block, k // block, block).movedim(-3, -1).contiguous()
+
+
 def tp_group_size(device: torch.device | str | None) -> int:
     if device is None:
         return 1
@@ -270,6 +319,11 @@ def _group_size_rank(group: torch.distributed.ProcessGroup | None) -> tuple[int,
     if group is None:
         return 1, 0
     return group.size(), group.rank()
+
+
+def _rectangular_kv(reshard_mode: ReshardMode) -> bool:
+    """True when Q is a sequence shard and KV is the full packed sequence."""
+    return reshard_mode == "usp"
 
 
 def _shard_column(weight: torch.Tensor, rank: int, world: int) -> torch.Tensor:
@@ -505,8 +559,10 @@ def build_packed_attention_meta(
     compute_freqs: Callable[[torch.Tensor], torch.Tensor],
     *,
     ec_top_p: float | None = None,
-    routing_pack: bool = False,
+    cfg_parallel: bool = False,
     single_segment_ec: bool = False,
+    sp_mode: str = "ulysses",
+    routing_pack: bool = False,
 ) -> PackedAttentionMeta:
     """Build metadata and RoPE tables once per request."""
     if rope_meta.pixel is None:
@@ -514,12 +570,15 @@ def build_packed_attention_meta(
 
     device = rope_meta.mix.seqlens.device
     # cfg-parallel and no-CFG / DMD requests both have one mix segment.
+    # Cross-host USP gathers gate scores on all SP ranks, so the fused
+    # owner-window kernels see the same full sequence as EP == SP.
+    topology = parse_usp_mode(sp_mode)
+    host_local_ep = topology is not None and topology.cross_host and sp_size == topology.sp_size
     cache_single_segment_ec = (
-        single_segment_ec
-        and routing_pack
+        (cfg_parallel or single_segment_ec)
         and device.type == "npu"
-        and sp_size in (8, 16)
-        and collectives.named_group_size(EP_GROUP, device) == sp_size
+        and ((sp_size in (8, 16) and collectives.named_group_size(EP_GROUP, device) == sp_size) or host_local_ep)
+        and routing_pack
     )
     return PackedAttentionMeta(
         text=AttentionMeta.from_rope_meta(rope_meta.text, sp_size, freqs=compute_freqs(rope_meta.text.position_id)),
@@ -619,15 +678,6 @@ class JoyOV2DenseFFN(nn.Module):
         require_loaded(loaded, type(self).__name__)
 
 
-def _mega_moe_ec_weight(weight: torch.Tensor, nz: bool) -> torch.Tensor:
-    """Reuse loader-packed expert weights. Pack only the current rolling slot."""
-    if not nz or weight.ndim == 5:
-        return weight
-    *batch, n, k = weight.shape
-    block = _EC_BF16_BLOCK
-    return weight.view(*batch, n // block, block, k // block, block).movedim(-3, -1).contiguous()
-
-
 class JoyOV2MoEFeedForward(nn.Module):
     """Expert-Chosen MoE + sigmoid-gated shared expert.
 
@@ -636,9 +686,11 @@ class JoyOV2MoEFeedForward(nn.Module):
 
     ``tp == 1`` and ``moe_tp == 1`` keep every expert matrix whole and follow the
     SP token path: gather on ``dit_sp``, then ReduceScatter on ``dit_ep`` when
-    ``ep == sp``, or scatter on ``dit_sp`` when ``ep == 1``. Any other
-    topology requires ``ep == sp`` and ``moe_tp == tp`` so each MoE TP group stays
-    on one SP token shard.
+    ``ep == sp``, or scatter on ``dit_sp`` when ``ep == 1``. Cross-host USP
+    keeps expert matrices whole, ranks tokens on the full SP sequence, and
+    dispatches only inside the host EP group. Experts are replicated across
+    hosts. Any other topology requires ``ep == sp`` and ``moe_tp == tp`` so
+    each MoE TP group stays on one SP token shard.
     """
 
     def __init__(
@@ -651,7 +703,11 @@ class JoyOV2MoEFeedForward(nn.Module):
         routed_scaling_factor: float,
         ep_group: torch.distributed.ProcessGroup | None = None,
         moe_tp_group: torch.distributed.ProcessGroup | None = None,
+        use_npu_ops: bool = False,
         expert_weight_nz: bool = False,
+        routing_pack: bool = False,
+        ep_group_name: str = EP_GROUP,
+        host_local_ep: bool = False,
         overlap_dispatch: bool = False,
         mega_moe_ec_ep: int = 0,
     ) -> None:
@@ -679,6 +735,8 @@ class JoyOV2MoEFeedForward(nn.Module):
         self.top_p = top_p
         self.share_expert_dim = share_expert_dim
         self.routed_scaling_factor = routed_scaling_factor
+        self.ep_group_name = ep_group_name
+        self._host_local_ep = host_local_ep
         self._expert_weight_nz = expert_weight_nz
         self._overlap_dispatch = overlap_dispatch
         self.use_mega_moe_ec = bool(mega_moe_ec_ep)
@@ -695,6 +753,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         )
         self._expert_w1 = None if self._expert_weight_nz else self.experts_w1.transpose(1, 2)
         self._expert_w2 = None if self._expert_weight_nz else self.experts_w2.transpose(1, 2)
+        self._use_routing_pack = (host_local_ep or use_npu_ops) and num_experts == 48 and routing_pack
         self.shared_w1 = MergedColumnParallelLinear(
             hidden_size, [share_expert_dim, share_expert_dim], tp_size=moe_tp_size
         )
@@ -759,15 +818,56 @@ class JoyOV2MoEFeedForward(nn.Module):
         # tp=1 keeps expert matrices whole: ep==sp reduce-scatters the routed
         # partials back onto the SP shard, and ep==1 keeps the replicated
         # full-sequence result. JoyOV2Transformer3DModel validated this
-        # topology against the groups at construction.
+        # topology against the groups at construction. Cross-host USP keeps
+        # expert matrices whole and dispatches inside host-local EP. Honor-C++
+        # EP16xmoe_tp2 first all-gathers the MoE TP pair so both shards share
+        # one 1/16 window.
         sp_aligned = tp_size == 1 and self.moe_tp_size == 1
+        moe_tp_pair_ep = (
+            not self._host_local_ep
+            and tp_size == 1
+            and self.moe_tp_size > 1
+            and self.ep_size > 1
+            and self.ep_size * self.moe_tp_size == sp_size
+        )
+        if self._host_local_ep:
+            r_size = collectives.named_group_size(USP_R_GROUP, hidden_states.device)
+            if not (sp_aligned and self.ep_size > 1 and sp_size == self.ep_size * r_size):
+                raise RuntimeError(
+                    "JoyOV2 host-local MoE requires whole expert matrices and sp=R*ep; "
+                    f"got ep={self.ep_size}, sp={sp_size}, moe_tp={self.moe_tp_size}, tp={tp_size}"
+                )
+        elif moe_tp_pair_ep:
+            if b != 1:
+                raise RuntimeError("JoyOV2 EP16xmoe_tp2 token merge requires batch=1")
+        elif sp_aligned:
+            if self.ep_size not in (1, sp_size):
+                raise RuntimeError(
+                    "JoyOV2 MoE with tp=1 requires dit_ep == 1 or dit_ep == dit_sp "
+                    "so routed tokens return on this rank's SP shard; "
+                    f"got ep={self.ep_size}, sp={sp_size}"
+                )
+        elif self.ep_size != sp_size or self.moe_tp_size != tp_size:
+            raise RuntimeError(
+                "JoyOV2 MoE requires dit_ep == dit_sp and dit_moe_tp == dit_tp "
+                "so MoE TP ranks process the same SP token shard; "
+                f"got ep={self.ep_size}, sp={sp_size}, "
+                f"moe_tp={self.moe_tp_size}, tp={tp_size}"
+            )
+
         x_local = hidden_states.reshape(-1, d)
-        if x_local.device.type == "npu" and sp_aligned and self.ep_size == sp_size and sp_size > 1:
-            if not self._overlap_dispatch:
+        if moe_tp_pair_ep:
+            x_local = collectives.all_gather(x_local, 0, self.moe_tp_size, MOE_TP_GROUP)
+        owner_local = (x_local.device.type == "npu" or self._host_local_ep) and (
+            (sp_aligned and ((self.ep_size == sp_size and sp_size > 1) or self._host_local_ep)) or moe_tp_pair_ep
+        )
+        if owner_local:
+            if x_local.device.type == "npu":
                 main = torch.npu.current_stream(x_local.device)
                 side = _shared_expert_stream(x_local.device)
                 side.wait_stream(main)
                 x_local.record_stream(side)
+                shared_ready = None
                 # Routing overlaps the shared expert on `side`, but W1 must not be enqueued
                 # while `side` still owns cube cores (see _dispatch_bucketed).
                 try:
@@ -779,6 +879,7 @@ class JoyOV2MoEFeedForward(nn.Module):
                         lengths,
                         sample_ids,
                         routing_meta,
+                        sp_size=sp_size,
                         before_expert_matmul=lambda: main.wait_event(shared_ready),
                     )
                 finally:
@@ -786,14 +887,12 @@ class JoyOV2MoEFeedForward(nn.Module):
                     main.wait_stream(side)
                 shared.record_stream(main)
             else:
-                routed, shared = self._route_from_token_owners(
-                    x_local,
-                    lengths,
-                    sample_ids,
-                    routing_meta,
-                    overlap_dispatch=True,
-                )
-            return torch.add(shared, routed, alpha=self.routed_scaling_factor).view(b, s, d)
+                shared = self._shared_expert_forward(x_local)
+                routed, _ = self._route_from_token_owners(x_local, lengths, sample_ids, routing_meta, sp_size=sp_size)
+            out = torch.add(shared, routed, alpha=self.routed_scaling_factor).view(b, -1, d)
+            if moe_tp_pair_ep:
+                return out.chunk(self.moe_tp_size, dim=1)[self.moe_tp_rank].contiguous()
+            return out
 
         shared = self._shared_expert_forward(x_local)
         # Row gathers land in one buffer; collectives.gather would cat the
@@ -830,7 +929,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         routed.index_add_(0, local_ids.reshape(-1), expert_out.reshape(-1, d))
 
         if self.ep_size > 1:
-            routed = collectives.reduce_scatter(routed, self.ep_size, EP_GROUP)
+            routed = collectives.reduce_scatter(routed, self.ep_size, self.ep_group_name)
         elif sp_size > 1:
             routed = collectives.scatter(routed, 0, sp_size, SP_GROUP)
 
@@ -843,10 +942,16 @@ class JoyOV2MoEFeedForward(nn.Module):
         sample_ids: torch.Tensor,
         routing_meta: ECRoutingMeta | None,
         *,
+        sp_size: int = 1,
         overlap_dispatch: bool = False,
         before_expert_matmul: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Gather gate scores, then exchange only the selected hidden states and their slots.
+
+        Expert-Chosen ranking always sees the full packed sequence. U16R2
+        all-gathers gates on ``dit_sp`` so both hosts agree on the same token
+        set; dispatch stays inside the host EP group and only moves hidden
+        states whose tokens already live on that host.
 
         ``before_expert_matmul`` runs on the compute stream right before the expert W1
         matmul is enqueued, on both the bucketed and the plain transport path. The caller
@@ -855,13 +960,33 @@ class JoyOV2MoEFeedForward(nn.Module):
         caller runs the shared expert on the compute stream itself, where no ordering is
         needed.
         """
-        group = collectives.named_group(EP_GROUP, x.device)
+        group = collectives.named_group(self.ep_group_name, x.device)
         local_rows, hidden_size = x.shape
         gate_prob = torch.sigmoid(self.gate(x).float())
-        gate_prob = collectives.all_gather(gate_prob, 0, self.ep_size, EP_GROUP)[: sum(lengths)]
-        first = local_rows * self.ep_rank
+        if self._host_local_ep:
+            r_size = collectives.named_group_size(USP_R_GROUP, x.device)
+            if sp_size != self.ep_size * r_size:
+                raise RuntimeError(f"JoyOV2 host-local MoE routing requires sp={self.ep_size * r_size}, got {sp_size}")
+            gate_prob = collectives.all_gather(gate_prob, 0, sp_size, SP_GROUP)[: sum(lengths)]
+            first = local_rows * collectives.named_group_rank(SP_GROUP, x.device)
+        else:
+            gate_prob = collectives.all_gather(gate_prob, 0, self.ep_size, self.ep_group_name)[: sum(lengths)]
+            first = local_rows * self.ep_rank
         shared = None
-        if routing_meta is not None and routing_meta.fused is not None:
+        cached_single_segment = len(lengths) == 1 and routing_meta is not None and routing_meta.fused is not None
+        use_routing_pack = False
+        if (
+            self._use_routing_pack
+            and x.device.type == "npu"
+            and (len(lengths) == 2 or cached_single_segment)
+            and self.top_p > 0
+        ):
+            from xllm.python.kernels_npu.triton import expert_choice_routing
+
+            use_routing_pack = expert_choice_routing.supports_device(x.device)
+        if use_routing_pack:
+            if routing_meta is None or routing_meta.fused is None:
+                routing_meta = _build_ec_routing_meta(lengths, sample_ids, self.top_p, with_fusion=True)
             local_ids, route_weights, slots, send_hist, capacity = _fused_ec_routing(
                 gate_prob.contiguous(),
                 routing_meta,
@@ -893,7 +1018,10 @@ class JoyOV2MoEFeedForward(nn.Module):
             send_hist = positions.new_zeros(self.ep_size * self.num_local_experts)
             send_hist.scatter_add_(0, destinations, torch.ones_like(destinations))
             send_hist = send_hist.view(self.ep_size, self.num_local_experts)
-        if x.dtype == torch.bfloat16 and self.num_local_experts * capacity < 16777215:
+        # Host-local EP only receives the subset of each expert's globally
+        # selected tokens that already live on this host, so the packed
+        # [E, C] bucket path (which expects a full capacity) cannot run.
+        if x.dtype == torch.bfloat16 and self.num_local_experts * capacity < 16777215 and not self._host_local_ep:
             return self._dispatch_bucketed(
                 x,
                 group,
@@ -929,16 +1057,21 @@ class JoyOV2MoEFeedForward(nn.Module):
         torch.distributed.all_to_all_single(recv_slots, slots, recv_splits, send_splits, group=group)
 
         total_slots = self.num_local_experts * capacity
-        if recv_rows != total_slots:
+        if recv_rows != total_slots and not (self._host_local_ep and recv_rows < total_slots):
             raise RuntimeError(f"JoyOV2 expert transport received {recv_rows} rows for {total_slots} slots")
-        expert_input = x.new_empty((total_slots, hidden_size))
-        expert_input.index_copy_(0, recv_slots, recv_tokens)
-        # W1 needs every cube core here too: _project_experts issues it directly, and the
-        # shared expert may still be running on the side stream (see _dispatch_bucketed).
-        if before_expert_matmul is not None:
-            before_expert_matmul()
-        expert_out = self._project_experts(expert_input.view(self.num_local_experts, capacity, hidden_size))
-        send_output = expert_out.flatten(0, 1).index_select(0, recv_slots)
+        if recv_rows == 0:
+            send_output = x.new_empty((0, hidden_size))
+        elif recv_rows < total_slots and self._host_local_ep:
+            send_output = self._project_partial_slots(recv_tokens, recv_slots, capacity)
+        else:
+            expert_input = x.new_empty((total_slots, hidden_size))
+            expert_input.index_copy_(0, recv_slots, recv_tokens)
+            # W1 needs every cube core here too: _project_experts issues it directly, and the
+            # shared expert may still be running on the side stream (see _dispatch_bucketed).
+            if before_expert_matmul is not None:
+                before_expert_matmul()
+            expert_out = self._project_experts(expert_input.view(self.num_local_experts, capacity, hidden_size))
+            send_output = expert_out.flatten(0, 1).index_select(0, recv_slots)
         recv_output = x.new_empty(selected.shape, dtype=send_output.dtype)
         torch.distributed.all_to_all_single(recv_output, send_output, send_splits, recv_splits, group=group)
         contribution = recv_output * route_weights.to(recv_output.dtype).unsqueeze(-1)
@@ -1066,6 +1199,29 @@ class JoyOV2MoEFeedForward(nn.Module):
         finally:
             wait_pending()
             main.wait_stream(prep)
+
+    def _project_partial_slots(self, tokens: torch.Tensor, slots: torch.Tensor, capacity: int) -> torch.Tensor:
+        """Run each expert on only the rows it received; return outputs in ``tokens`` order.
+
+        Host-local EP receives about half of every expert's global capacity.
+        Packing to the per-expert maximum instead of ``capacity`` keeps the
+        expert GEMMs from multiplying the other host's empty slots.
+        """
+        experts = self.num_local_experts
+        occupied = torch.zeros(experts * capacity, dtype=torch.int32, device=slots.device)
+        occupied.index_fill_(0, slots, 1)
+        rank = occupied.view(experts, capacity).cumsum(1, dtype=torch.int32)
+        width = int(rank[:, -1].max().item())
+        expert = torch.div(slots, capacity, rounding_mode="floor")
+        packed = expert * width + rank.view(-1).index_select(0, slots).to(torch.int64) - 1
+        # Padding rows read token 0; their outputs are never selected back.
+        source = torch.zeros(experts * width, dtype=torch.int64, device=slots.device)
+        source.index_copy_(0, packed, torch.arange(slots.numel(), dtype=torch.int64, device=slots.device))
+        expert_input = tokens.index_select(0, source).view(experts, width, tokens.size(1))
+        expert_out = self._project_experts(expert_input)
+        if self.moe_tp_size > 1:
+            collectives.all_reduce_(expert_out, MOE_TP_GROUP)
+        return expert_out.flatten(0, 1).index_select(0, packed)
 
     def _shared_expert_forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = self.shared_w1(x)  # [T,2I]: gate half then up half
@@ -1333,9 +1489,10 @@ class JoyOV2Attention(nn.Module):
         enable_qkv_frontend: bool = False,
         enable_split_qkv_rope: bool = False,
         interleave_laser_a2a: bool = False,
+        enable_laser_bsnd: bool = False,
     ) -> None:
         super().__init__()
-        if sp_mode not in ("ulysses", "kv_allgather"):
+        if not is_ulysses_mode(sp_mode) and not is_usp_mode(sp_mode):
             raise ValueError(f"Unsupported JoyOV2 sequence mode: {sp_mode}")
         if num_heads % tp_size or num_kv_heads % tp_size:
             raise ValueError(f"heads ({num_heads}, {num_kv_heads}) not divisible by tp_size {tp_size}")
@@ -1349,8 +1506,20 @@ class JoyOV2Attention(nn.Module):
         self.sp_group = sp_group
         self.tp_size = tp_size
         self.sp_mode = sp_mode
+        topology = parse_usp_mode(sp_mode)
+        usp = topology is not None
+        self._usp = usp
+        self._usp_u_size = topology.u_size if topology is not None else 1
+        self._ulysses_group = USP_U_GROUP if usp else sp_group
+        self._attention_backend = "laser_auto"
         self._a3_attention = a3_attention
         self._interleave_laser_a2a = interleave_laser_a2a
+        self._ring_kv_wait: Callable[[], torch.Tensor] | None = None
+        self._ring_kv_comm = None
+        self._ring_kv_p2p = False
+        self._laser_min_rows = 8192
+        self._laser_bsnd = enable_laser_bsnd
+        self._laser_bsnd_min_rows = 8192
         self._fuse_qkv_frontend = enable_qkv_frontend and (
             hidden_size,
             self.local_heads,
@@ -1457,6 +1626,89 @@ class JoyOV2Attention(nn.Module):
         k = self.norm_k(k.reshape(-1, self.head_dim)).view(b, s, self.local_kv_heads, self.head_dim)
         return apply_rotary_neox(q, cos[0], sin[0]), apply_rotary_neox(k, cos[0], sin[0]), v
 
+    def _ulysses_exchange(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        group_name: str | None,
+        ulysses_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """All-to-all from sequence shards onto head shards inside ``group_name``."""
+        b, s = q.shape[:2]
+        # GQA maps each KV head to q_per_kv consecutive query heads.
+        # Pack each group as [Q_0 | ... | Q_(R-1) | K | V], R=q_per_kv,
+        # without repeating K/V: [B, s, Hkv, (R+2)*D].
+        if (
+            _HAS_TRITON
+            and q.device.type == "npu"
+            and b == 1
+            and self.head_dim == 128
+            and q.dtype == torch.bfloat16
+            and self.local_heads // ulysses_size <= 8
+        ):
+            from xllm.python.kernels_npu.triton.ulysses_qkv import pack_ulysses_qkv
+
+            send = pack_ulysses_qkv(q, k, v, ulysses_size)
+            recv = torch.empty_like(send)
+            group = collectives.named_group(group_name, q.device)
+            torch.distributed.all_to_all_single(recv, send, group=group)
+            packed_qkv = recv.flatten(0, 1).unsqueeze(0)
+        else:
+            q_grouped = q.reshape(b, s, self.local_kv_heads, self.q_group_size)
+            packed_qkv = torch.cat((q_grouped, k, v), dim=-1)
+            packed_qkv = collectives.all_to_all_4D(packed_qkv, 2, 1, group_name)
+        # Unpack features and restore Q's head axis in its original order.
+        q_grouped, k, v = packed_qkv.split(self.packed_qkv_sections, dim=-1)
+        # Only the sequence length and the per-rank KV head count depend on
+        # SP; the GQA ratio is the constant resolved in __init__.
+        q = q_grouped.reshape(b, packed_qkv.size(1), packed_qkv.size(2) * self.q_per_kv, self.head_dim)
+        # Split views retain packed strides; restore the contiguous layout
+        # returned by the original separate collectives for attention.
+        return q.contiguous(), k.contiguous(), v.contiguous()
+
+    def _ulysses_exchange_q(self, q: torch.Tensor, group_name: str | None) -> torch.Tensor:
+        """All-to-all query heads onto the host sequence shard."""
+        b, s = q.shape[:2]
+        q_grouped = q.reshape(b, s, self.local_kv_heads, self.q_group_size)
+        q_grouped = collectives.all_to_all_4D(q_grouped, 2, 1, group_name)
+        return q_grouped.reshape(b, q_grouped.size(1), q_grouped.size(2) * self.q_per_kv, self.head_dim).contiguous()
+
+    def _ulysses_exchange_kv(
+        self, k: torch.Tensor, v: torch.Tensor, group_name: str | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """All-to-all KV heads onto the host sequence shard."""
+        packed = torch.cat((k, v), dim=-1)
+        packed = collectives.all_to_all_4D(packed, 2, 1, group_name)
+        k, v = packed.chunk(2, dim=-1)
+        return k.contiguous(), v.contiguous()
+
+    def _reshard_usp_overlap(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Ulysses on KV, ring-gather KV on a side stream, Ulysses on Q, then one rectangular Laser."""
+        k, v = self._ulysses_exchange_kv(k, v, self._ulysses_group)
+        r_size = collectives.named_group_size(USP_R_GROUP, q.device)
+        self._ring_kv_p2p = usp_ring_p2p_enabled(r_size)
+        if self._ring_kv_p2p:
+            # R>2 forwards KV hop by hop inside run_usp_ring_laser.
+            q = self._ulysses_exchange_q(q, self._ulysses_group)
+            self._ring_kv_wait = None
+            self._ring_kv_comm = None
+            return q, k, v, 0
+        packed = torch.cat((k, v), dim=2).contiguous()
+        comm = ring_side_stream(q.device)
+        current = torch.npu.current_stream(q.device)
+        comm.wait_stream(current)
+        packed.record_stream(comm)
+        with torch.npu.stream(comm):
+            wait_ring = launch_ring_kv_gather(packed)
+        q = self._ulysses_exchange_q(q, self._ulysses_group)
+        packed.record_stream(current)
+        self._ring_kv_wait = wait_ring
+        self._ring_kv_comm = comm
+        return q, k, v, 0
+
     def _reshard_qkv(
         self,
         q: torch.Tensor,
@@ -1498,14 +1750,14 @@ class JoyOV2Attention(nn.Module):
             # Split views retain packed strides; restore the contiguous layout
             # returned by the original separate collectives for attention.
             return q.contiguous(), k.contiguous(), v.contiguous(), 0
-        if reshard_mode == "kv_allgather":
-            query_offset = collectives.named_group_rank(self.sp_group, q.device) * q.size(1)
+        if reshard_mode == "usp":
+            if self._usp and q.device.type == "npu":
+                return self._reshard_usp_overlap(q, k, v)
+            q, k, v = self._ulysses_exchange(q, k, v, self._ulysses_group, self._usp_u_size)
             packed = torch.cat((k, v), dim=2)
-            if packed.size(0) == 1:
-                gathered = collectives.all_gather(packed.squeeze(0), 0, sp_size, self.sp_group).unsqueeze(0)
-            else:
-                gathered = collectives.all_gather(packed, 1, sp_size, self.sp_group)
+            gathered = ring_all_gather_kv(packed)
             k, v = gathered.chunk(2, dim=2)
+            query_offset = collectives.named_group_rank(USP_R_GROUP, q.device) * q.size(1)
             return q, k, v, query_offset
         return q, k, v, 0
 
@@ -1513,22 +1765,61 @@ class JoyOV2Attention(nn.Module):
         """Return the attention layout for the current SP configuration."""
         if sp_size == 1:
             return "none"
-        if self.sp_mode == "ulysses":
+        if is_ulysses_mode(self.sp_mode):
             return "ulysses"
-        return "kv_allgather"
+        if is_usp_mode(self.sp_mode):
+            return "usp"
+        raise ValueError(f"Unsupported JoyOV2 sequence mode: {self.sp_mode}")
 
-    def _uses_laser_attention(self, q: torch.Tensor) -> bool:
-        return self._a3_attention and q.device.type == "npu" and q.dtype == torch.bfloat16 and q.size(0) == 1
+    def _laser_bsnd_ulysses_bounds(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_meta: AttentionMeta,
+        shard: int,
+        sp_size: int,
+    ) -> tuple[int, ...] | None:
+        """Host token bounds for the SP16 Laser-BSND path, or None if ineligible.
 
-    def _run_laser_ulysses(
+        CFG packed requests have two samples; positive-only Prague has one.
+        Either is valid as long as every sample is large enough for Laser.
+        """
+        if not (
+            self._laser_bsnd
+            and sp_size == 16
+            and q.device.type == "npu"
+            and q.dtype == torch.bfloat16
+            and q.shape == (1, shard * sp_size, 3, 128)
+            and k.shape == v.shape == (1, shard * sp_size, 1, 128)
+        ):
+            return None
+        lengths = attn_meta.lengths
+        if not lengths or not all(rows >= self._laser_bsnd_min_rows for rows in lengths):
+            return None
+        bounds = attn_meta.cu_host
+        if len(bounds) != len(lengths) + 1 or bounds[0] != 0 or bounds[-1] > q.size(1):
+            return None
+        if not _ascend_a3():
+            return None
+        return bounds
+
+    def _run_laser_bsnd_ulysses(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bounds: tuple[int, ...], shard: int, world: int
     ) -> torch.Tensor:
-        """Overlap each sample's Ulysses return with the next attention call."""
+        if not self._interleave_laser_a2a:
+            output = torch.empty_like(q)
+            for start, end in zip(bounds[:-1], bounds[1:], strict=True):
+                kernels.laser_attention_bsnd_out(
+                    q[0, start:end], k[0, start:end], v[0, start:end], output[:, start:end]
+                )
+            output[:, bounds[-1] :].zero_()
+            return collectives.all_to_all_4D(output, 1, 2, self.sp_group)
+
         group = collectives.named_group(self.sp_group, q.device)
         rank = group.rank()
         heads, width = q.shape[-2:]
-        bsnd_writeback = (heads, k.size(2), width) == (3, 1, 128)
-        output = q.new_empty((shard, world, heads, width))
+        output = q.new_empty((1, shard, world * heads, width))
         received_rows = 0
         pending = None
 
@@ -1537,40 +1828,51 @@ class JoyOV2Attention(nn.Module):
             work, recv, rows, _send = transfer
             work.wait()
             if rows:
-                output[received_rows : received_rows + rows].copy_(recv.view(world, rows, heads, width).transpose(0, 1))
+                # Avoid a custom receive pack. Preserve the original peer/head order.
+                output[:, received_rows : received_rows + rows].view(rows, world, heads, width).copy_(
+                    recv.view(world, rows, heads, width).transpose(0, 1)
+                )
                 received_rows += rows
 
-        for start, end in pairwise(bounds):
-            if start == end:
-                continue
+        for start, end in zip(bounds[:-1], bounds[1:], strict=True):
             counts = [max(0, min(end, (peer + 1) * shard) - max(start, peer * shard)) for peer in range(world)]
-            # Empty peers use one transport row to keep every split positive.
+            # Keep transport splits positive. Valid rows are contiguous, with
+            # one dummy row for every empty peer before or after their span.
             prefix = start // shard
             suffix = world - (end + shard - 1) // shard
             length = end - start
-            send = q.new_empty((prefix + length + suffix, heads, width))
-            send[:prefix].zero_()
-            q_part, k_part, v_part = (t[0, start:end] for t in (q, k, v))
-            if bsnd_writeback and suffix <= _LASER_MAX_BSND_TAIL_ROWS and length >= _LASER_MIN_SEQ_LEN:
-                kernels.laser_attention_bsnd_out(q_part, k_part, v_part, send[prefix:].unsqueeze(0))
-            else:
-                attended = kernels.laser_attention_tnd(q_part, k_part, v_part, [0, length])
-                send[prefix : prefix + length].copy_(attended)
-                send[prefix + length :].zero_()
+            send = q.new_empty((1, prefix + length + suffix, heads, width))
+            send[:, :prefix].zero_()
+            kernels.laser_attention_bsnd_out(q[0, start:end], k[0, start:end], v[0, start:end], send[:, prefix:])
             send_splits = [max(1, count) for count in counts]
             rows = send_splits[rank]
             recv = q.new_empty((world * rows, heads, width))
             if pending is not None:
                 _finish_return(pending)
             work = torch.distributed.all_to_all_single(
-                recv, send, [rows] * world, send_splits, group=group, async_op=True
+                recv, send.squeeze(0), [rows] * world, send_splits, group=group, async_op=True
             )
             # Keep the send buffer alive until HCCL finishes reading it.
             pending = (work, recv, counts[rank], send)
         if pending is not None:
             _finish_return(pending)
-        output[received_rows:].zero_()
-        return output.flatten(1, 2).unsqueeze(0)
+        output[:, received_rows:].zero_()
+        return output
+
+    def _run_usp_ring_laser(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_meta: AttentionMeta,
+    ) -> torch.Tensor:
+        """Consume the pending ring KV gather and run packed USP Laser/LSE merge."""
+        wait_ring = self._ring_kv_wait
+        comm = self._ring_kv_comm
+        self._ring_kv_wait = None
+        self._ring_kv_comm = None
+        self._ring_kv_p2p = False
+        return run_usp_ring_laser(q, k, v, attn_meta.lengths, wait_ring, comm, self._laser_min_rows)
 
     def _run_attention(
         self,
@@ -1582,18 +1884,17 @@ class JoyOV2Attention(nn.Module):
         reshard_mode: ReshardMode,
     ) -> torch.Tensor:
         """Dispatch packed attention according to the configured backend."""
+        if self._attention_backend and q.device.type == "npu":
+            use_laser = self._attention_backend == "laser_auto"
+            return self._run_tnd_attention(q, k, v, attn_meta, query_offset, reshard_mode, use_laser)
         if q.device.type == "npu" and q.dtype in (torch.bfloat16, torch.float16):
-            if self._uses_laser_attention(q):
-                return self._run_laser_attention(q, k, v, attn_meta, query_offset, reshard_mode)
             return self._run_fusion_attention(q, k, v, attn_meta, query_offset, reshard_mode)
 
         q_bhsd = q.transpose(1, 2)
         k_bhsd = k.transpose(1, 2)
         v_bhsd = v.transpose(1, 2)
         enable_gqa = q_bhsd.size(1) != k_bhsd.size(1)
-        allow_varlen = (
-            len(attn_meta.lengths) > 1 or k.size(1) != attn_meta.cu_host[-1] or reshard_mode == "kv_allgather"
-        )
+        allow_varlen = len(attn_meta.lengths) > 1 or k.size(1) != attn_meta.cu_host[-1] or _rectangular_kv(reshard_mode)
         if allow_varlen:
             out = sdpa_varlen(
                 q_bhsd,
@@ -1624,7 +1925,7 @@ class JoyOV2Attention(nn.Module):
         """The A3 kernel selects Laser or FA per sample using its unpadded key length."""
         bounds = attn_meta.cu_host[: len(attn_meta.lengths) + 1]
         q, k, v = (tensor.squeeze(0) for tensor in (q, k, v))
-        if reshard_mode == "kv_allgather":
+        if _rectangular_kv(reshard_mode):
             # Clip cumulative offsets to the query shard; KV offsets stay global.
             query_ends = [min(q.size(0), max(0, end - query_offset)) for end in bounds]
             kv_ends = bounds
@@ -1645,6 +1946,76 @@ class JoyOV2Attention(nn.Module):
         return valid_out.unsqueeze(0)
 
     @staticmethod
+    def _run_tnd_attention(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_meta: AttentionMeta,
+        query_offset: int,
+        reshard_mode: ReshardMode,
+        use_laser: bool = False,
+    ) -> torch.Tensor:
+        """Keep GQA compact and exclude padded or unrelated sample rows."""
+        if q.size(0) != 1:
+            raise ValueError("JoyOV2 packed TND attention expects one packed batch")
+        bounds = attn_meta.cu_host[: len(attn_meta.lengths) + 1]
+        q, k, v = (tensor.squeeze(0) for tensor in (q, k, v))
+
+        def run(
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            query_ends: list[int],
+            kv_ends: list[int],
+        ) -> torch.Tensor:
+            return kernels.vision_fusion_attention(
+                query.contiguous(),
+                key.contiguous(),
+                value.contiguous(),
+                actual_seq_qlen=query_ends,
+                actual_seq_kvlen=kv_ends,
+                num_heads=query.size(1),
+                scale=query.size(-1) ** -0.5,
+            )
+
+        if _rectangular_kv(reshard_mode):
+            query_limit = query_offset + q.size(0)
+            outputs = []
+            query_ends = [0]
+            for start, end in zip(bounds[:-1], bounds[1:], strict=True):
+                q_start = max(start, query_offset) - query_offset
+                q_end = min(end, query_limit) - query_offset
+                query_ends.append(query_ends[-1] + max(0, q_end - q_start))
+                if not use_laser and q_end > q_start:
+                    outputs.append(run(q[q_start:q_end], k[start:end], v[start:end], [q_end - q_start], [end - start]))
+            if use_laser and query_ends[-1]:
+                valid_out = kernels.laser_attention_tnd_split(
+                    q[: query_ends[-1]].contiguous(),
+                    k[: bounds[-1]].contiguous(),
+                    v[: bounds[-1]].contiguous(),
+                    query_ends,
+                    bounds,
+                )
+            else:
+                valid_out = torch.cat(outputs, dim=0) if outputs else q[:0]
+        else:
+            valid = bounds[-1]
+            ends = [end for start, end in zip(bounds[:-1], bounds[1:], strict=True) if end > start]
+            if use_laser and valid:
+                valid_out = kernels.laser_attention_tnd(
+                    q[:valid].contiguous(),
+                    k[:valid].contiguous(),
+                    v[:valid].contiguous(),
+                    [0, *ends],
+                )
+            else:
+                valid_out = run(q[:valid], k[:valid], v[:valid], ends, ends) if valid else q[:0]
+        if valid_out.size(0) < q.size(0):
+            pad = q.new_zeros((q.size(0) - valid_out.size(0), q.size(1), q.size(2)))
+            valid_out = torch.cat((valid_out, pad), dim=0)
+        return valid_out.unsqueeze(0)
+
+    @staticmethod
     def _run_fusion_attention(
         q: torch.Tensor,
         k: torch.Tensor,
@@ -1657,7 +2028,7 @@ class JoyOV2Attention(nn.Module):
         bounds = attn_meta.cu_host
         lengths = attn_meta.lengths
         if (
-            reshard_mode != "kv_allgather"
+            not _rectangular_kv(reshard_mode)
             and len(lengths) > 1
             and lengths[0] > 0
             and lengths.count(lengths[0]) == len(lengths)
@@ -1667,7 +2038,7 @@ class JoyOV2Attention(nn.Module):
             q, k, v = (tensor.squeeze(0).unflatten(0, batch_shape) for tensor in (q, k, v))
             return kernels.fusion_attention_bsnd(q, k, v).flatten(0, 1).unsqueeze(0)
 
-        if len(bounds) > 2 or k.size(1) != bounds[-1] or reshard_mode == "kv_allgather":
+        if len(bounds) > 2 or k.size(1) != bounds[-1] or _rectangular_kv(reshard_mode):
             query_limit = query_offset + q.size(1)
             outputs = []
             for start, end in zip(bounds[:-1], bounds[1:], strict=True):
@@ -1737,18 +2108,21 @@ class JoyOV2Attention(nn.Module):
             q, k, v = self._split_qkv_rope(qkv, rope)
         q, k, v, query_offset = self._reshard_qkv(q, k, v, sp_size, reshard_mode)
 
-        if (
-            reshard_mode == "ulysses"
-            and self._interleave_laser_a2a
-            and self._uses_laser_attention(q)
-            and sum(length > 0 for length in attn_meta.lengths) > 1
-            and max(attn_meta.lengths) >= _LASER_MIN_SEQ_LEN
-        ):
-            out = self._run_laser_ulysses(q, k, v, attn_meta.cu_host, s, sp_size)
+        if self._usp and reshard_mode == "usp" and (self._ring_kv_wait is not None or self._ring_kv_p2p):
+            out = self._run_usp_ring_laser(q, k, v, attn_meta)
+            out = collectives.all_to_all_4D(out, 1, 2, USP_U_GROUP)
         else:
-            out = self._run_attention(q, k, v, attn_meta, query_offset, reshard_mode)
-            if reshard_mode == "ulysses":
-                out = collectives.all_to_all_4D(out, 1, 2, self.sp_group)
+            bsnd_bounds = (
+                self._laser_bsnd_ulysses_bounds(q, k, v, attn_meta, s, sp_size) if reshard_mode == "ulysses" else None
+            )
+            if bsnd_bounds is not None:
+                out = self._run_laser_bsnd_ulysses(q, k, v, bsnd_bounds, s, sp_size)
+            else:
+                out = self._run_attention(q, k, v, attn_meta, query_offset, reshard_mode)
+                if reshard_mode == "ulysses":
+                    out = collectives.all_to_all_4D(out, 1, 2, self.sp_group)
+                elif reshard_mode == "usp":
+                    out = collectives.all_to_all_4D(out, 1, 2, USP_U_GROUP)
 
         if use_gate_stream:
             cur.wait_stream(gs)
@@ -1815,12 +2189,17 @@ class JoyOV2TransformerBlock(nn.Module):
         moe_tp_group: torch.distributed.ProcessGroup | None = None,
         expert_weight_nz: bool = False,
         overlap_dispatch: bool = False,
+        mega_moe_ec_ep: int = 0,
         a3_attention: bool = False,
         enable_qkv_frontend: bool = False,
         enable_split_qkv_rope: bool = False,
         ada_rms_norm: Callable[..., torch.Tensor] | None = None,
         interleave_laser_a2a: bool = False,
-        mega_moe_ec_ep: int = 0,
+        use_npu_ops: bool = False,
+        routing_pack: bool = False,
+        enable_laser_bsnd: bool = False,
+        ep_group_name: str = EP_GROUP,
+        host_local_ep: bool = False,
     ) -> None:
         super().__init__()
         self.sandwich_norm = sandwich_norm
@@ -1850,6 +2229,7 @@ class JoyOV2TransformerBlock(nn.Module):
             enable_qkv_frontend=enable_qkv_frontend,
             enable_split_qkv_rope=enable_split_qkv_rope,
             interleave_laser_a2a=interleave_laser_a2a,
+            enable_laser_bsnd=enable_laser_bsnd,
         )
         if use_moe:
             self.ff = JoyOV2MoEFeedForward(
@@ -1861,7 +2241,11 @@ class JoyOV2TransformerBlock(nn.Module):
                 routed_scaling_factor,
                 ep_group,
                 moe_tp_group,
+                use_npu_ops=use_npu_ops,
                 expert_weight_nz=expert_weight_nz,
+                routing_pack=routing_pack,
+                ep_group_name=ep_group_name,
+                host_local_ep=host_local_ep,
                 overlap_dispatch=overlap_dispatch,
                 mega_moe_ec_ep=mega_moe_ec_ep,
             )
@@ -2049,6 +2433,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             logger.warning("ada_rms_norm is enabled but unavailable on %s; using the eager modulation", device)
         if use_npu_ops and not fused_split_qkv:
             logger.warning("split_qkv_norm_rope is enabled but unavailable on %s; using the eager QKV split", device)
+        # USP modes (ulysses{U}ring{R}, R >= 2) share ring Laser; ulysses ignores it.
 
         self.hidden_size = int(config.get("hidden_size", 6144))
         self.num_heads = int(config.get("num_attention_heads", 48))
@@ -2086,23 +2471,65 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         sp_size = collectives.named_group_size(sp_group, device) if sp_group is not None and device is not None else 1
         ep_size, _ = _group_size_rank(ep_group)
         moe_tp_size, _ = _group_size_rank(moe_tp_group)
-        if tp_size == 1 and moe_tp_size == 1:
+        ep_group_name = EP_GROUP
+        host_local_ep = False
+        topology = parse_usp_mode(sp_mode)
+        if topology is not None:
+            if device is None or sp_group is None:
+                raise ValueError(f"{sp_mode} requires an initialized dit_sp group")
+            if tp_size != 1:
+                raise ValueError(f"{sp_mode} requires tp=1, got {tp_size}")
+            if sp_size != topology.sp_size:
+                raise ValueError(f"{sp_mode} requires dit_sp={topology.sp_size}, got {sp_size}")
+            if self.num_heads % topology.u_size or self.num_kv_heads % topology.u_size:
+                raise ValueError(f"{sp_mode} requires attention and KV heads divisible by {topology.u_size}")
+            init_usp_process_groups(sp_group, device, topology.u_size, topology.r_size)
+            if topology.cross_host:
+                ep_group = collectives.named_group(USP_U_GROUP, device)
+                # Expert matrices stay whole. The C++ dit_moe_tp group is unused.
+                moe_tp_group = None
+                ep_size, _ = _group_size_rank(ep_group)
+                moe_tp_size = 1
+                ep_group_name = USP_U_GROUP
+                host_local_ep = True
+                logger.info(
+                    "JoyOV2 %s MoE host-local EP=%s, experts replicated across hosts",
+                    sp_mode,
+                    ep_size,
+                )
+            else:
+                logger.info(
+                    "JoyOV2 %s attention U=%s R=%s, MoE stays ep=%s moe_tp=%s",
+                    sp_mode,
+                    topology.u_size,
+                    topology.r_size,
+                    ep_size,
+                    moe_tp_size,
+                )
+        elif tp_size == 1 and moe_tp_size == 1:
             if ep_size not in (1, sp_size):
                 raise ValueError("JoyOV2 requires ep=sp or pure SP with ep=moe_tp=1")
         elif ep_size != sp_size or moe_tp_size != tp_size:
             raise ValueError("JoyOV2 requires ep=sp and moe_tp=tp")
-        if ep_size > 1 and collectives.named_group_ranks(sp_group, device) != collectives.named_group_ranks(
-            EP_GROUP, device
-        ):
-            raise ValueError("JoyOV2 SP/EP require identical ordered ranks")
-        if moe_tp_size > 1 and collectives.named_group_ranks(TP_GROUP, device) != collectives.named_group_ranks(
-            MOE_TP_GROUP, device
-        ):
-            raise ValueError("JoyOV2 tp and moe_tp require identical ordered ranks")
+        if not is_cross_host_usp(sp_mode):
+            if ep_size > 1 and collectives.named_group_ranks(sp_group, device) != collectives.named_group_ranks(
+                EP_GROUP, device
+            ):
+                raise ValueError("JoyOV2 SP/EP require identical ordered ranks")
+            if moe_tp_size > 1 and collectives.named_group_ranks(TP_GROUP, device) != collectives.named_group_ranks(
+                MOE_TP_GROUP, device
+            ):
+                raise ValueError("JoyOV2 tp and moe_tp require identical ordered ranks")
         self.sp_mode = sp_mode
-        if self.sp_mode not in ("ulysses", "kv_allgather"):
+        if not is_ulysses_mode(self.sp_mode) and not is_usp_mode(self.sp_mode):
             raise ValueError(f"Unsupported JoyOV2 sequence mode: {self.sp_mode}")
-        if self.sp_mode == "ulysses":
+        named = parse_named_sp_mode(self.sp_mode)
+        if named is not None and named.r_size == 1:
+            if tp_size != 1:
+                raise ValueError(f"{self.sp_mode} requires tp=1, got {tp_size}")
+            if sp_size != named.u_size:
+                raise ValueError(f"{self.sp_mode} requires dit_sp={named.u_size}, got {sp_size}")
+        if is_ulysses_mode(self.sp_mode):
             ulysses_heads = tp_size * sp_size
             if self.num_heads % ulysses_heads or self.num_kv_heads % ulysses_heads:
                 raise ValueError("Ulysses requires attention and KV heads divisible by TP size times SP size")
@@ -2120,26 +2547,18 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 and (self.moe_hidden_size // moe_tp_size) % 16 == 0
                 and xllm_runtime.supports_expert_bmm_nz()
             )
-            if config.get("use_mega_moe_ec", False) is True:
+            mega_requested = config.get("use_mega_moe_ec", False) is True or os.getenv("JOYO_MEGA_MOE") == "1"
+            if mega_requested:
                 host_ep = int(config.get("host_local_ep_size", ep_size))
                 if host_ep <= 0 or sp_size % host_ep or sp_size // host_ep not in (1, 2, 3):
                     raise ValueError("host_local_ep_size must divide SP into one, two or three replicas")
                 self._configure_mega_moe_ec(ep_size, moe_tp_size, expert_weight_nz, host_ep)
-            if (
-                _HAS_TRITON
-                and ep_size == sp_size > 1
-                and tp_size == moe_tp_size == 1
-                and self.num_experts == 48
-                and self.top_p > 0
-            ):
+                if not self.use_mega_moe_ec:
+                    raise RuntimeError("JoyOV2 MegaMoE EC was requested but this topology or runtime cannot run it")
+            if _HAS_TRITON and self.num_experts == 48 and self.top_p > 0:
                 from xllm.python.kernels_npu.triton import expert_choice_routing
 
                 self.routing_pack = expert_choice_routing.supports_device(device)
-            overlap_dispatch = (
-                sp_mode == "kv_allgather"
-                and ep_size == sp_size == 2
-                and collectives.named_group_size("dit_cfg", device) == 2
-            )
 
         def column(in_f: int, out_f: int, bias: bool = True) -> ColumnParallelLinear:
             return ColumnParallelLinear(in_f, out_f, bias=bias, gather_output=True, tp_size=tp_size)
@@ -2156,7 +2575,12 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         self.audio_proj_out_norm = RMSNorm(self.hidden_size, self.norm_eps)
         self.audio_proj_out_linear = column(self.hidden_size, self.latent_channels)
 
-        def make_block(modulation: bool, use_moe: bool, interleave_laser_a2a: bool = False) -> JoyOV2TransformerBlock:
+        def make_block(
+            modulation: bool,
+            use_moe: bool,
+            enable_laser_bsnd: bool = False,
+            interleave_laser_a2a: bool = False,
+        ) -> JoyOV2TransformerBlock:
             return JoyOV2TransformerBlock(
                 self.hidden_size,
                 self.num_heads,
@@ -2185,6 +2609,11 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 enable_split_qkv_rope=fused_split_qkv,
                 ada_rms_norm=ada_rms_norm,
                 interleave_laser_a2a=interleave_laser_a2a,
+                use_npu_ops=use_npu_ops,
+                routing_pack=self.routing_pack,
+                enable_laser_bsnd=enable_laser_bsnd,
+                ep_group_name=ep_group_name,
+                host_local_ep=host_local_ep,
             )
 
         self.noise_refiner = nn.ModuleList(
@@ -2199,7 +2628,12 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         # Layer 0 is dense; layers 1..N-1 are Expert-Chosen MoE.
         interleave_laser_a2a = os.getenv("XLLM_JOYO_LASER_INTERLEAVE_A2A") == "1"
         self.transformer_blocks = nn.ModuleList(
-            make_block(modulation=True, use_moe=layer_index > 0, interleave_laser_a2a=interleave_laser_a2a)
+            make_block(
+                modulation=True,
+                use_moe=layer_index > 0,
+                enable_laser_bsnd=True,
+                interleave_laser_a2a=interleave_laser_a2a,
+            )
             for layer_index in range(self.num_layers)
         )
 
@@ -2211,7 +2645,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
 
         if not (
             xllm_runtime.is_ascend_a3()
-            and ep_size == self.sp_size
+            and ep_size == host_ep
             and self.tp_size == moe_tp_size == 1
             and self._dtype == torch.bfloat16
         ):
@@ -2243,11 +2677,13 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             return meta
         if not lengths or min(lengths) <= 0 or tokens >= 1 << 31:
             return meta
-        group = collectives.named_group(EP_GROUP, mix.sample_ids.device)
+        # The SHMEM world is the full SP group. Cross-host USP keeps expert
+        # shards on the host-local EP team, while scores still span every rank.
+        group = collectives.named_group(self.sp_group or SP_GROUP, mix.sample_ids.device)
         if group is None:
             if self.sp_size == 1:
                 return meta
-            raise RuntimeError("MegaMoE EC requires an initialized expert group")
+            raise RuntimeError("MegaMoE EC requires an initialized sequence-parallel group")
         size, rank = _group_size_rank(group)
         if size != self.sp_size or not 0 <= rank < size:
             raise ValueError("MegaMoE EC group does not match the request")
@@ -2282,7 +2718,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
 
         window = xllm_runtime.MegaMoEECWindow.open(shape, tokens, selected, scale, nz, rank, edp, exchange)
         if window is None:
-            return meta
+            raise RuntimeError("MegaMoE EC could not plan this request")
         request = _MegaMoEECRequest(lengths, size, rank, self.top_p, scale, nz)
 
         def close_window() -> None:
@@ -2507,17 +2943,18 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             # mix output stays local until the token-wise prediction heads.
             if self._sp_output_layout is None:
                 self._sp_output_layout = JoyoSPOutputLayout.from_lengths(
-                    lengths, attn_meta.mix.sp_size,
+                    lengths,
+                    attn_meta.mix.sp_size,
                     collectives.named_group_rank(self.sp_group, hidden_states.device),
                 )
             layout = self._sp_output_layout
             if layout.total != attn_meta.mix.valid_length:
-                raise ValueError(
-                    f"stream length {layout.total} != real length "
-                    f"{attn_meta.mix.valid_length}"
-                )
+                raise ValueError(f"stream length {layout.total} != real length {attn_meta.mix.valid_length}")
             x = self._run_sp_stage(
-                self.transformer_blocks, x, timestep_emb, attn_meta.mix,
+                self.transformer_blocks,
+                x,
+                timestep_emb,
+                attn_meta.mix,
                 gather_output=False,
             )
             return self._project_sp_output(x, layout, lengths)
@@ -2542,13 +2979,13 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         """
         velocity = hidden.new_zeros((layout.shard_rows, self.latent_channels))
         for modality, start, rows in layout.projection_segments:
-            value = hidden[0, start:start + rows]
+            value = hidden[0, start : start + rows]
             if modality == 1:
                 projected = self.proj_out_linear(self.proj_out_norm(value))
             else:
                 projected = self.audio_proj_out_linear(self.audio_proj_out_norm(value))
-            velocity[start:start + rows].copy_(projected)
-        full = collectives.all_gather(velocity, 0, layout.world_size, self.sp_group)[:layout.total]
+            velocity[start : start + rows].copy_(projected)
+        full = collectives.all_gather(velocity, 0, layout.world_size, self.sp_group)[: layout.total]
         return self._unpack_modalities(full.unsqueeze(0), lengths)
 
     @staticmethod
