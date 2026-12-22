@@ -397,4 +397,193 @@ torch::Tensor v13_w6m_indexer_score_paged_cand_bf16(
 
 torch::Tensor v13_vit_bhsd_to_shd(const torch::Tensor& x_bhsd);
 
+// Fused non-greedy TP-sharded penalty + temperature + exact local top-K.
+torch::Tensor v13_local_penalty_topk_bf16(
+    const torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const torch::Tensor& unique_token_ids,
+    const torch::Tensor& unique_token_counts,
+    const torch::Tensor& unique_token_ids_lens,
+    const torch::Tensor& frequency_penalties,
+    const torch::Tensor& presence_penalties,
+    const torch::Tensor& repetition_penalties,
+    const torch::Tensor& temperatures);
+
+// Fused TP-gathered top-K merge + FP32 softmax + top-P filter + sampling.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+v13_merge_topk_topp_sample(const torch::Tensor& gathered,
+                           const torch::Tensor& top_k,
+                           const torch::Tensor& top_p,
+                           const torch::Tensor& do_sample,
+                           const torch::Tensor& uniform_rand,
+                           uint64_t rng_seed = 0);
+
+// Fused sparse speculative rejection verify.
+torch::Tensor v13_sparse_rejection_verify(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& bonus_token_ids,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& u_acc,
+    const torch::Tensor& u_rec,
+    const torch::Tensor& draft_sparse_ids = torch::Tensor(),
+    const torch::Tensor& draft_sparse_probs = torch::Tensor());
+
+// Lossless non-greedy sparse Tree-2B rejection verification.
+torch::Tensor v13_sparse_tree_2b_rejection_verify(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& positions,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& u_acc,
+    const torch::Tensor& u_rec,
+    torch::Tensor& branch_b_win_out,
+    torch::Tensor& embeddings_inout,
+    int32_t is_tree_2l_override = -1,
+    uint64_t rng_seed = 0);
+
+// Zero-allocation static-output kernels for SampleVerifyGraph
+// (Philox-4x32-10 TP8 RNG) + GPU-resident local-shard penalty table kernels.
+void v13_local_topk_temp_bf16_out(torch::Tensor& local_logits,
+                                  int64_t vocab_offset,
+                                  int64_t k_out,
+                                  const torch::Tensor& temperatures,
+                                  torch::Tensor& packed_out);
+
+void v13_w5_penalty_table_init_slots(torch::Tensor& penalty_table,
+                                     const torch::Tensor& slot_ids,
+                                     const torch::Tensor& init_mask,
+                                     const torch::Tensor& unique_token_ids,
+                                     const torch::Tensor& unique_token_counts,
+                                     const torch::Tensor& unique_token_ids_lens,
+                                     int64_t B,
+                                     int64_t vocab_offset);
+
+void v13_local_penalty_topk_table_bf16_out(torch::Tensor& local_logits,
+                                           int64_t vocab_offset,
+                                           int64_t k_out,
+                                           const torch::Tensor& penalty_table,
+                                           const torch::Tensor& slot_ids_b,
+                                           const torch::Tensor& freq_pen_b,
+                                           const torch::Tensor& pres_pen_b,
+                                           const torch::Tensor& rep_pen_b,
+                                           const torch::Tensor& temperatures,
+                                           int64_t B,
+                                           int64_t Q,
+                                           torch::Tensor& packed_out);
+
+void v13_w5_penalty_table_update_accepted(torch::Tensor& penalty_table,
+                                          const torch::Tensor& slot_ids_b,
+                                          const torch::Tensor& next_tokens_2d,
+                                          int64_t B,
+                                          int64_t Q,
+                                          int64_t vocab_offset);
+
+void v13_w5_svg_pack_params(const torch::Tensor& top_k_b,
+                            const torch::Tensor& top_p_b,
+                            const torch::Tensor& temps_b,
+                            const torch::Tensor& do_sample_b,
+                            const torch::Tensor& freq_b,
+                            const torch::Tensor& pres_b,
+                            const torch::Tensor& rep_b,
+                            const torch::Tensor& slot_b,
+                            int64_t B,
+                            int64_t Q,
+                            int64_t k_pad,
+                            int64_t pen_max_slots,
+                            uint32_t seed_lo,
+                            uint32_t seed_hi,
+                            uint32_t step_lo,
+                            uint32_t step_hi,
+                            int32_t is_tree_2l,
+                            torch::Tensor& out_top_k,
+                            torch::Tensor& out_top_p,
+                            torch::Tensor& out_temps,
+                            torch::Tensor& out_rng_meta,
+                            torch::Tensor& out_ds_m,
+                            torch::Tensor& out_ds_b,
+                            torch::Tensor& out_freq_b,
+                            torch::Tensor& out_pres_b,
+                            torch::Tensor& out_rep_b,
+                            torch::Tensor& out_slot_b);
+
+void v13_merge_topk_topp_sample_philox_out(const torch::Tensor& gathered,
+                                           const torch::Tensor& top_k,
+                                           const torch::Tensor& top_p,
+                                           const torch::Tensor& do_sample,
+                                           const torch::Tensor& rng_meta,
+                                           torch::Tensor& out_next_tokens,
+                                           torch::Tensor& out_sparse_ids,
+                                           torch::Tensor& out_sparse_probs);
+
+void v13_sparse_tree_2b_rejection_verify_philox_out(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& positions,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& rng_meta,
+    torch::Tensor& out_next_tokens,
+    torch::Tensor& out_branch_b_win);
+
+void v13_apply_tree_2b_emb_copy(torch::Tensor& embeddings_inout,
+                                const torch::Tensor& branch_b_win,
+                                int32_t Q);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
+    const torch::Tensor& x_bf16);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_mk_swiglu_rowwise_fp8_pad16(
+    const torch::Tensor& gate_up_bf16,
+    int64_t valid_rows,
+    double limit = 0.0);
+
+torch::Tensor v13_mk_out_rope_transpose_bf16_pad16(
+    const torch::Tensor& attention,
+    const torch::Tensor& positions,
+    const torch::Tensor& table);
+
+std::tuple<torch::Tensor, torch::Tensor>
+v13_mk_grouped_transpose_rowwise_fp8_pad16(const torch::Tensor& low_grouped,
+                                           int64_t valid_rows);
+
+torch::Tensor v13_mk_u8_to_bf16_norm_lut(const torch::Tensor& u8_gpu);
+
+torch::Tensor v13_vit_add_bias_rmsnorm_inplace(torch::Tensor& x,
+                                               const torch::Tensor& bias_bf16,
+                                               const torch::Tensor& weight_fp32,
+                                               double eps);
+
+torch::Tensor v13_mk_vit_add_rmsnorm_inplace(torch::Tensor& x,
+                                             const torch::Tensor& add_bf16,
+                                             const torch::Tensor& weight_fp32,
+                                             double eps);
+
+torch::Tensor v13_w9q_sqmma_qb_rope_m16(const torch::Tensor& qr_bf16,
+                                        const torch::Tensor& w_qb_bf16,
+                                        const torch::Tensor& positions,
+                                        const torch::Tensor& rope_table);
+
+torch::Tensor v13_w9s_sqmma_idx_qb_bf16(const torch::Tensor& qr_bf16,
+                                        const torch::Tensor& w_qb_bf16);
+
+std::tuple<torch::Tensor, torch::Tensor> v13_w9t_sqmma_qkva_norm_rope_bf16(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_qkva_bf16,
+    const torch::Tensor& w_q_norm,
+    const torch::Tensor& w_kv_norm,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t q_dim,
+    double eps);
+
+torch::Tensor v13_w9t_sqmma_woa_bf16(const torch::Tensor& val_bf16,
+                                     const torch::Tensor& w_woa_bf16);
+
+torch::Tensor v13_w9t_sqmma_ob_bf16(const torch::Tensor& low_bf16,
+                                    const torch::Tensor& w_ob_bf16);
+
 }  // namespace xllm::kernel::musa

@@ -19,9 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-PROFILE = (
-    "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq16_hv32_48_fp8_bmm_moe_decode_fp8_gate_quant_aot"
-)
+PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq16_hv32_48_fp8_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_sqmma_indexer"
 SCHEMA_VERSION = 6
 # MATE 0.2.8.post2: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
 # selects min(ceil(batch / 31), 32). data/include/mate/attention/fmha/metadata.hpp
@@ -56,6 +54,29 @@ _BOOL = {"type": "bool"}
 _NONE = {"type": "None"}
 # Match the actual TVM-FFI types, including return values and Optional arguments.
 FFI_SIGNATURES = {
+    "dsv41_w4a8_masked_gemm": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 6, *[_INT] * 3]},
+    "dsv41_w4a8_masked_gu_swiglu": {
+        "type": "ffi.Function",
+        "args": [_NONE, *[_TENSOR] * 6, *[_INT] * 2, *[_FLOAT] * 2, _INT],
+    },
+    "dsv41_w4a8_ragged_gu_swiglu": {
+        "type": "ffi.Function",
+        "args": [_NONE, *[_TENSOR] * 6, _OPTIONAL_TENSOR, _INT, *[_FLOAT] * 2, _INT],
+    },
+    "dsv41_w4a8_ragged_dn": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 6, _OPTIONAL_TENSOR, *[_INT] * 2]},
+    "dsv41_fp8_mqa_logits_out": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 7, _BOOL]},
+    "dsv41_bf16_paged_mqa": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 7, *[_INT] * 8]},
+    "dsv41_bf16_sqmma_gate": {
+        "type": "ffi.Function",
+        "args": [_NONE, *[_TENSOR] * 4, *[_OPTIONAL_TENSOR] * 2, *[_TENSOR] * 2, *[_INT] * 2, _BOOL, _FLOAT],
+    },
+    "dsv41_bf16_sqmma_qb_rope": {
+        "type": "ffi.Function",
+        "args": [_NONE, *[_TENSOR] * 2, *[_OPTIONAL_TENSOR] * 2, _TENSOR],
+    },
+    "dsv41_bf16_sqmma_woa": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 3, _OPTIONAL_TENSOR]},
+    "dsv41_bf16_sqmma_ob": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 3]},
+    "dsv41_bf16_sqmma_qkva_norm_rope": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 9, _INT, _FLOAT]},
     "forward": {
         "type": "ffi.Function",
         "args": [
@@ -371,6 +392,98 @@ def _operator_recipes() -> list[dict[str, Any]]:
             },
             "arity": 5,
         }
+    )
+    recipes.extend(
+        [
+            {
+                "name": "xllm_dsv41_w4a8_masked_gemm",
+                "constant": "kDsv41W4a8MaskedGemmUri",
+                "function": "dsv41_w4a8_masked_gemm",
+                "kind": "dsv41_w4a8_masked_gemm",
+                "config": {},
+                "arity": 9,
+            },
+            {
+                "name": "xllm_dsv41_w4a8_masked_gu_swiglu",
+                "constant": "kDsv41W4a8MaskedGuSwigluUri",
+                "function": "dsv41_w4a8_masked_gu_swiglu",
+                "kind": "dsv41_w4a8_masked_gu_swiglu",
+                "config": {},
+                "arity": 11,
+            },
+            {
+                "name": "xllm_dsv41_w4a8_ragged_gu_swiglu",
+                "constant": "kDsv41W4a8RaggedGuSwigluUri",
+                "function": "dsv41_w4a8_ragged_gu_swiglu",
+                "kind": "dsv41_w4a8_ragged_gu_swiglu",
+                "config": {},
+                "arity": 11,
+            },
+            {
+                "name": "xllm_dsv41_w4a8_ragged_dn",
+                "constant": "kDsv41W4a8RaggedDnUri",
+                "function": "dsv41_w4a8_ragged_dn",
+                "kind": "dsv41_w4a8_ragged_dn",
+                "config": {},
+                "arity": 9,
+            },
+            {
+                "name": "xllm_dsv41_fp8_mqa_logits_out",
+                "constant": "kDsv41Fp8MqaLogitsOutUri",
+                "function": "fp8_mqa_logits_out",
+                "kind": "dsv41_fp8_mqa_logits_out",
+                "config": {},
+                "arity": 8,
+            },
+            {
+                "name": "xllm_dsv41_bf16_paged_mqa",
+                "constant": "kDsv41Bf16PagedMqaUri",
+                "function": "dsv41_bf16_paged_mqa",
+                "kind": "dsv41_bf16_paged_mqa",
+                "config": {},
+                "arity": 15,
+            },
+            {
+                "name": "xllm_dsv41_bf16_sqmma_gate",
+                "constant": "kDsv41Bf16SqmmaGateUri",
+                "function": "dsv41_bf16_sqmma_gate",
+                "kind": "dsv41_bf16_sqmma_gate",
+                "config": {},
+                "arity": 12,
+            },
+            {
+                "name": "xllm_dsv41_bf16_sqmma_qb_rope",
+                "constant": "kDsv41Bf16SqmmaQbRopeUri",
+                "function": "dsv41_bf16_sqmma_qb_rope",
+                "kind": "dsv41_bf16_sqmma_qb_rope",
+                "config": {},
+                "arity": 5,
+            },
+            {
+                "name": "xllm_dsv41_bf16_sqmma_woa",
+                "constant": "kDsv41Bf16SqmmaWoaUri",
+                "function": "dsv41_bf16_sqmma_woa",
+                "kind": "dsv41_bf16_sqmma_woa",
+                "config": {},
+                "arity": 4,
+            },
+            {
+                "name": "xllm_dsv41_bf16_sqmma_ob",
+                "constant": "kDsv41Bf16SqmmaObUri",
+                "function": "dsv41_bf16_sqmma_ob",
+                "kind": "dsv41_bf16_sqmma_ob",
+                "config": {},
+                "arity": 3,
+            },
+            {
+                "name": "xllm_dsv41_bf16_sqmma_qkva_norm_rope",
+                "constant": "kDsv41Bf16SqmmaQkvaNormRopeUri",
+                "function": "dsv41_bf16_sqmma_qkva_norm_rope",
+                "kind": "dsv41_bf16_sqmma_qkva_norm_rope",
+                "config": {},
+                "arity": 11,
+            },
+        ]
     )
     return recipes
 

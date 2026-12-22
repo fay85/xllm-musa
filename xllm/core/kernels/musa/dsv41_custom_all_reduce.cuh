@@ -889,11 +889,11 @@ class CustomAllreduce final {
           static_cast<size_t>(8) * static_cast<size_t>(chunk) * 16;
       static const int w9l_1pass_min_m = []() {
         const char* e = std::getenv("XLLM_DSV41_W9L_1PASS_MIN_M");
-        return (e && e[0]) ? std::atoi(e) : 0;
+        return (e && e[0]) ? std::atoi(e) : 24;
       }();
       static const int w9m_1pass_max_m = []() {
         const char* e = std::getenv("XLLM_DSV41_W9M_1PASS_MAX_M");
-        return (e && e[0]) ? std::atoi(e) : 128;
+        return (e && e[0]) ? std::atoi(e) : 56;
       }();
       const size_t row_1pass_need = static_cast<size_t>(M) * 640 * 16;
       const bool w9l_prefer_1pass =
@@ -1136,15 +1136,67 @@ class CustomAllreduce final {
         }
         return;
       }
+      if (mp_count_ >= 60 && M > mp_count_ && M <= 128 &&
+          row_1pass_need <= (slot_stride_bytes >> 1)) {
+        w9l_fused_push2s_1pass_mhc_kernel<128>
+            <<<static_cast<uint32_t>(M), 128, 0, stream>>>(ptrs,
+                                                           sg_,
+                                                           self_sg_,
+                                                           raw_input,
+                                                           opt_addend,
+                                                           residual,
+                                                           h_post,
+                                                           h_comb,
+                                                           h_pre,
+                                                           res1_out,
+                                                           norm_out,
+                                                           norm_w,
+                                                           rank_,
+                                                           M,
+                                                           do_norm_i,
+                                                           eps,
+                                                           base_slot_bytes,
+                                                           slot_stride_bytes,
+                                                           slot_id);
+        return;
+      }
+      if (M > mp_count_ && M <= std::min(3 * mp_count_, 128) &&
+          row_1pass_need <= (slot_stride_bytes >> 1)) {
+        const int32_t g2r = std::min(mp_count_, M);
+        w9w_fused_push2s_1pass_256_2row_mhc_kernel<<<static_cast<uint32_t>(g2r),
+                                                     256,
+                                                     0,
+                                                     stream>>>(
+            ptrs,
+            sg_,
+            self_sg_,
+            raw_input,
+            opt_addend,
+            residual,
+            h_post,
+            h_comb,
+            h_pre,
+            res1_out,
+            norm_out,
+            norm_w,
+            rank_,
+            M,
+            do_norm_i,
+            eps,
+            base_slot_bytes,
+            slot_stride_bytes,
+            slot_id);
+        return;
+      }
       if (w9l_prefer_1pass) {
         // W9R_1PASS_256_MAX_M_CAP
         static const bool w9q_1pass_256 = []() {
           const char* e = std::getenv("XLLM_DSV41_W9Q_1PASS_256");
-          return e != nullptr && e[0] == '1' && e[1] == '\0';
+          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
         }();
         static const int w9q_1pass_256_max_m = []() {
           const char* e = std::getenv("XLLM_DSV41_W9Q_1PASS_256_MAX_M");
-          return (e && e[0]) ? std::atoi(e) : 40;
+          return (e && e[0]) ? std::atoi(e) : 56;
         }();
         const int g1p = (M <= mp_count_) ? M
                                          : ((M <= 2 * mp_count_) ? ((M + 1) / 2)
@@ -1200,7 +1252,7 @@ class CustomAllreduce final {
       if (push2s_half_need <= (slot_stride_bytes >> 1)) {
         static const bool w9k_push2s_256 = []() {
           const char* e = std::getenv("XLLM_DSV41_W9K_PUSH2S_THR256");
-          return e != nullptr && e[0] == '1' && e[1] == '\0';
+          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
         }();
         if (w9k_push2s_256) {
           w9g_fused_push2s_sb_mhc_kernel<256>
@@ -1470,11 +1522,11 @@ class CustomAllreduce final {
           static_cast<size_t>(8) * static_cast<size_t>(chunk) * 16;
       static const int w9l_w4_1pass_min_m = []() {
         const char* e = std::getenv("XLLM_DSV41_W9L_1PASS_MIN_M");
-        return (e && e[0]) ? std::atoi(e) : 0;
+        return (e && e[0]) ? std::atoi(e) : 24;
       }();
       static const int w9m_w4_1pass_max_m = []() {
         const char* e = std::getenv("XLLM_DSV41_W9M_1PASS_MAX_M");
-        return (e && e[0]) ? std::atoi(e) : 128;
+        return (e && e[0]) ? std::atoi(e) : 56;
       }();
       const size_t row_w4_1pass_need = static_cast<size_t>(M) * 640 * 16;
       const bool w9l_w4_prefer_1pass =
@@ -1773,14 +1825,78 @@ class CustomAllreduce final {
         }
         return;
       }
+      if (mp_count_ >= 60 && M > mp_count_ && M <= 128 &&
+          row_w4_1pass_need <= (slot_stride_bytes >> 1)) {
+        w9l_fused_push2s_1pass_w4a8_combine_mhc_kernel<128>
+            <<<static_cast<uint32_t>(M), 128, 0, stream>>>(ptrs,
+                                                           sg_,
+                                                           self_sg_,
+                                                           expert_output,
+                                                           expert_ids,
+                                                           route_rows,
+                                                           route_weights,
+                                                           opt_addend,
+                                                           residual,
+                                                           h_post,
+                                                           h_comb,
+                                                           h_pre,
+                                                           res1_out,
+                                                           norm_out,
+                                                           norm_w,
+                                                           rank_,
+                                                           M,
+                                                           topk,
+                                                           first_expert,
+                                                           capacity,
+                                                           do_norm_i,
+                                                           eps,
+                                                           base_slot_bytes,
+                                                           slot_stride_bytes,
+                                                           slot_id);
+        return;
+      }
+      if (M > mp_count_ && M <= std::min(3 * mp_count_, 128) &&
+          row_w4_1pass_need <= (slot_stride_bytes >> 1)) {
+        const int32_t g2r = std::min(mp_count_, M);
+        w9w_fused_push2s_1pass_256_2row_w4a8_combine_mhc_kernel<<<
+            static_cast<uint32_t>(g2r),
+            256,
+            0,
+            stream>>>(ptrs,
+                      sg_,
+                      self_sg_,
+                      expert_output,
+                      expert_ids,
+                      route_rows,
+                      route_weights,
+                      opt_addend,
+                      residual,
+                      h_post,
+                      h_comb,
+                      h_pre,
+                      res1_out,
+                      norm_out,
+                      norm_w,
+                      rank_,
+                      M,
+                      topk,
+                      first_expert,
+                      capacity,
+                      do_norm_i,
+                      eps,
+                      base_slot_bytes,
+                      slot_stride_bytes,
+                      slot_id);
+        return;
+      }
       if (w9l_w4_prefer_1pass) {
         static const bool w9q_w4_1pass_256 = []() {
           const char* e = std::getenv("XLLM_DSV41_W9Q_1PASS_256");
-          return e != nullptr && e[0] == '1' && e[1] == '\0';
+          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
         }();
         static const int w9q_w4_1pass_256_max_m = []() {
           const char* e = std::getenv("XLLM_DSV41_W9Q_1PASS_256_MAX_M");
-          return (e && e[0]) ? std::atoi(e) : 40;
+          return (e && e[0]) ? std::atoi(e) : 56;
         }();
         const int g1p = (M <= mp_count_) ? M
                                          : ((M <= 2 * mp_count_) ? ((M + 1) / 2)
@@ -1849,7 +1965,7 @@ class CustomAllreduce final {
       if (push2s_half_need <= (slot_stride_bytes >> 1)) {
         static const bool w9k_w4_push2s_256 = []() {
           const char* e = std::getenv("XLLM_DSV41_W9K_PUSH2S_THR256");
-          return e != nullptr && e[0] == '1' && e[1] == '\0';
+          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
         }();
         if (w9k_w4_push2s_256) {
           w9g_fused_push2s_sb_w4a8_combine_mhc_kernel<256>

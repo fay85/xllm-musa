@@ -21,7 +21,9 @@ SPDX-License-Identifier: Apache-2.0
 #include <vector>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
+#include "core/kernels/musa/musa_aot_config.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/util/env_var.h"
 
 namespace xllm::kernel::musa {
@@ -30,15 +32,25 @@ namespace {
 constexpr int32_t kGroupSize = 128;
 constexpr float kFp8Max = 448.0f;
 
-bool py_w9p_blk8_enabled() {
-  static const bool enabled = []() {
-    if (!util::get_bool_env("XLLM_DSV41_W9P_FUSED_GU_SWIGLU", true)) {
-      return false;
+int32_t get_w4a8_cu_mp_count(const c10::Device& device) {
+  const int32_t index = device.index();
+  thread_local int32_t cached_index = -1;
+  thread_local int32_t cached_count = 0;
+  if (cached_index != index || cached_count == 0) {
+    int32_t count = 0;
+    if (musaDeviceGetAttribute(&count, musaDevAttrMultiProcessorCount, index) !=
+            musaSuccess ||
+        count <= 0) {
+      return 56;
     }
-    const char* so = std::getenv("XLLM_WAVE9P_GU_SWIGLU_CAP32_SO");
-    return so != nullptr && so[0] != '\0';
-  }();
-  return enabled;
+    cached_count = count;
+    cached_index = index;
+  }
+  return cached_count;
+}
+
+bool py_w9p_blk8_enabled() {
+  return is_musa_operator_built(aot::kDsv41W4a8MaskedGuSwigluUri);
 }
 
 __device__ __forceinline__ float warp_max(float value) {
@@ -446,10 +458,8 @@ DeepseekV41W4A8Dispatch deepseek_v41_w4a8_dispatch(
   const int64_t rows_per_expert = input.size(0);
   static const bool py_small_tile_en =
       util::get_bool_env("XLLM_DSV41_PY_W4A8_SMALL_TILE", true);
-  static const bool has_small_tile_so = []() {
-    const char* p = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_SO");
-    return p != nullptr && p[0] != '\0';
-  }();
+  const bool has_small_tile_builtin =
+      is_musa_operator_built(aot::kDsv41W4a8MaskedGemmUri);
   static const bool w8_cap32 =
       util::get_bool_env("XLLM_DSV41_W8_W4A8_CAP32", true);
   static const bool w6t_cap64 =
@@ -461,7 +471,7 @@ DeepseekV41W4A8Dispatch deepseek_v41_w4a8_dispatch(
   static const bool w6s_draft_small_tile =
       util::get_bool_env("XLLM_DSV41_W6S_DRAFT_W4A8_SMALL_TILE", true);
   const bool w4_small_eligible =
-      py_small_tile_en && has_small_tile_so && static_scale > 0.0 &&
+      py_small_tile_en && has_small_tile_builtin && static_scale > 0.0 &&
       (local_experts == 48 || local_experts == 96 || local_experts == 192 ||
        (w6s_draft_small_tile && local_experts == 16)) &&
       (input.size(1) == 5120 || input.size(1) == 2304 ||
@@ -1317,23 +1327,26 @@ class RaggedHandleRegistry final {
   std::unordered_map<int64_t, std::shared_ptr<void>> handles_;
 };
 
-torch::Tensor prefill_ragged_experts_execute(const torch::Tensor& input,
-                                             const torch::Tensor& ids,
-                                             const torch::Tensor& weights,
-                                             const torch::Tensor& gate_up,
-                                             const torch::Tensor& gate_scale,
-                                             const torch::Tensor& down,
-                                             const torch::Tensor& down_scale,
-                                             int64_t first,
-                                             double input_scale,
-                                             double activation_scale,
-                                             double limit,
-                                             const std::string& directory,
-                                             bool output_bf16,
-                                             const torch::Tensor& offsets,
-                                             const torch::Tensor& links,
-                                             int32_t total,
-                                             int32_t alignment);
+torch::Tensor prefill_ragged_experts_execute(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_scale,
+    const torch::Tensor& down,
+    const torch::Tensor& down_scale,
+    int64_t first,
+    double input_scale,
+    double activation_scale,
+    double limit,
+    const std::string& directory,
+    bool output_bf16,
+    const torch::Tensor& offsets,
+    const torch::Tensor& links,
+    int32_t total,
+    int32_t alignment,
+    bool use_w9s_fused_rag = false,
+    const torch::Tensor& live_m = torch::Tensor());
 
 }  // namespace
 
@@ -1495,11 +1508,34 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
   torch::DeviceGuard guard(dev);
   const auto stream = current_musa_stream(dev);
   const auto i32 = input.options().dtype(torch::kInt32);
-  const int32_t alignment =
+  int32_t alignment =
       ragged_alignment(input.size(0), e, inner, width, ids.size(1));
+  bool use_w9s_fused_rag = false;
+  bool use_w9w_zsync = false;
+  if (metadata == nullptr) {
+    const int64_t w9s_rag16_max =
+        (get_w4a8_cu_mp_count(input.device()) >= 60) ? 1024 : 512;
+    constexpr int64_t kW9sRag32Max = 3072;
+    const bool w9s_has_builtins =
+        is_musa_operator_built(aot::kDsv41W4a8RaggedGuSwigluUri) &&
+        is_musa_operator_built(aot::kDsv41W4a8RaggedDnUri);
+    const bool w9s_shape_ok =
+        (inner % 128) == 0 && (width % 256) == 0 && activation_scale > 0.0;
+    if (w9s_shape_ok && w9s_has_builtins && input.size(0) <= w9s_rag16_max) {
+      alignment = 16;
+      use_w9s_fused_rag = true;
+    } else if (w9s_shape_ok && w9s_has_builtins &&
+               input.size(0) <= kW9sRag32Max) {
+      alignment = 32;
+      use_w9s_fused_rag = true;
+    }
+    constexpr int64_t kW9wZsyncMaxRows = 3072;
+    use_w9w_zsync = use_w9s_fused_rag && input.size(0) <= kW9wZsyncMaxRows;
+  }
   torch::Tensor counts;
   torch::Tensor offsets;
   torch::Tensor links;
+  torch::Tensor live_m_t;
   int32_t total = -1;
   if (metadata != nullptr && metadata->readback != nullptr) {
     counts = std::move(metadata->counts);
@@ -1523,22 +1559,29 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
                                         static_cast<int32_t>(e),
                                         alignment);
     check_musa_kernel_launch("V4.1 segmented expert offsets");
-    std::shared_ptr<void> readback = RaggedTotalPool::instance().acquire(dev);
-    RaggedTotalPool::Slot* slot = RaggedTotalPool::slot_of(readback);
-    const musaError_t copy = musaMemcpyAsync(slot->host(),
-                                             offsets.data_ptr<int32_t>() + e,
-                                             sizeof(int32_t),
-                                             musaMemcpyDeviceToHost,
-                                             stream);
-    CHECK_EQ(copy, musaSuccess) << "V4.1 ragged total pinned readback failed: "
-                                << musaGetErrorString(copy);
-    const musaError_t record = musaEventRecord(slot->event(), stream);
-    CHECK_EQ(record, musaSuccess) << "V4.1 ragged total event record failed: "
-                                  << musaGetErrorString(record);
-    const musaError_t wait = musaEventSynchronize(slot->event());
-    CHECK_EQ(wait, musaSuccess)
-        << "V4.1 ragged total event wait failed: " << musaGetErrorString(wait);
-    total = *slot->host();
+    if (use_w9w_zsync) {
+      const int64_t bound = ids.numel() + e * (alignment - 1);
+      total = static_cast<int32_t>((bound / alignment) * alignment);
+      live_m_t = offsets.narrow(0, e, 1);
+    } else {
+      std::shared_ptr<void> readback = RaggedTotalPool::instance().acquire(dev);
+      RaggedTotalPool::Slot* slot = RaggedTotalPool::slot_of(readback);
+      const musaError_t copy = musaMemcpyAsync(slot->host(),
+                                               offsets.data_ptr<int32_t>() + e,
+                                               sizeof(int32_t),
+                                               musaMemcpyDeviceToHost,
+                                               stream);
+      CHECK_EQ(copy, musaSuccess)
+          << "V4.1 ragged total pinned readback failed: "
+          << musaGetErrorString(copy);
+      const musaError_t record = musaEventRecord(slot->event(), stream);
+      CHECK_EQ(record, musaSuccess) << "V4.1 ragged total event record failed: "
+                                    << musaGetErrorString(record);
+      const musaError_t wait = musaEventSynchronize(slot->event());
+      CHECK_EQ(wait, musaSuccess) << "V4.1 ragged total event wait failed: "
+                                  << musaGetErrorString(wait);
+      total = *slot->host();
+    }
   }
   return prefill_ragged_experts_execute(input,
                                         ids,
@@ -1556,7 +1599,9 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
                                         offsets,
                                         links,
                                         total,
-                                        alignment);
+                                        alignment,
+                                        use_w9s_fused_rag,
+                                        live_m_t);
 }
 
 torch::Tensor deepseek_v41_prefill_ragged_experts_prepared(
@@ -1651,7 +1696,9 @@ torch::Tensor prefill_ragged_experts_execute(const torch::Tensor& input,
                                              const torch::Tensor& offsets,
                                              const torch::Tensor& links,
                                              int32_t total,
-                                             int32_t alignment) {
+                                             int32_t alignment,
+                                             bool use_w9s_fused_rag,
+                                             const torch::Tensor& live_m) {
   const torch::Device dev = input.device();
   const int64_t e = gate_up.size(0);
   const int64_t width = input.size(1);
@@ -1668,13 +1715,76 @@ torch::Tensor prefill_ragged_experts_execute(const torch::Tensor& input,
         input.sizes(),
         output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
   }
-  auto labels = torch::full({total}, -1, i32);
-  // Alignment pad rows have labels == -1 and are skipped by SwiGLU/combine and
-  // isolated in the ragged S4FP8 kernel, so zero-fill is skipped by default.
   static const bool ragged_q_empty =
       util::get_bool_env("XLLM_DSV41_Q_EMPTY", true);
-  auto q = ragged_q_empty ? torch::empty({total, width}, fp8)
-                          : torch::zeros({total, width}, fp8);
+  constexpr int64_t kW5pWsMaxRows = 24576;
+  musaStreamCaptureStatus cap_status = musaStreamCaptureStatusNone;
+  const bool is_capturing =
+      (musaStreamIsCapturing(stream, &cap_status) == musaSuccess) &&
+      (cap_status != musaStreamCaptureStatusNone);
+  const bool use_persistent_ws = ragged_q_empty && live_m.defined() &&
+                                 use_w9s_fused_rag && !is_capturing &&
+                                 total > 0 && total <= kW5pWsMaxRows &&
+                                 dev.index() >= 0 && dev.index() < 16;
+  torch::Tensor labels;
+  torch::Tensor q;
+  torch::Tensor ws_activated;
+  torch::Tensor ws_projected;
+  if (use_persistent_ws) {
+    struct W5pRaggedWorkspace {
+      torch::Tensor labels;
+      torch::Tensor q_proj_bf16;
+      torch::Tensor activated;
+      int64_t cap_rows = 0;
+      int64_t width = 0;
+      int64_t inner = 0;
+    };
+    // Intentionally immortal: MUSA driver teardown may precede atexit().
+    static std::mutex* const ws_init_mu = new std::mutex();
+    static W5pRaggedWorkspace** const ws_slots = new W5pRaggedWorkspace*[16]();
+    const int32_t dev_idx = static_cast<int32_t>(dev.index());
+    W5pRaggedWorkspace* ws = ws_slots[dev_idx];
+    if (ws == nullptr) {
+      std::lock_guard<std::mutex> g(*ws_init_mu);
+      ws = ws_slots[dev_idx];
+      if (ws == nullptr) {
+        ws = new W5pRaggedWorkspace();
+        ws_slots[dev_idx] = ws;
+      }
+    }
+    if (ws->cap_rows < total || ws->width != width || ws->inner != inner) {
+      const int64_t new_cap =
+          std::min<int64_t>(kW5pWsMaxRows, ((total + 1023) / 1024) * 1024);
+      ws->labels = torch::empty({new_cap}, i32);
+      ws->q_proj_bf16 = torch::empty({new_cap, width},
+                                     input.options().dtype(torch::kBFloat16));
+      ws->activated = torch::empty({new_cap, inner}, fp8);
+      ws->cap_rows = new_cap;
+      ws->width = width;
+      ws->inner = inner;
+      LOG_FIRST_N(INFO, 4) << "V41_W5P_RAGGED_PERSISTENT_WS_ALLOC dev="
+                           << dev_idx << " cap_rows=" << new_cap
+                           << " width=" << width << " inner=" << inner;
+    }
+    labels = ws->labels.narrow(0, 0, total);
+    CHECK_EQ(musaMemsetAsync(labels.data_ptr<int32_t>(),
+                             0xFF,
+                             static_cast<size_t>(total) * sizeof(int32_t),
+                             stream),
+             musaSuccess);
+    ws_projected = ws->q_proj_bf16.narrow(0, 0, total);
+    q = ws_projected.view(torch::kFloat8_e4m3fn)
+            .reshape({total * 2, width})
+            .narrow(0, 0, total);
+    ws_activated = ws->activated.narrow(0, 0, total);
+  } else {
+    labels = torch::full({total}, -1, i32);
+    // Alignment pad rows have labels == -1 and are skipped by SwiGLU/combine
+    // and isolated in the ragged S4FP8 kernel, so zero-fill is skipped by
+    // default.
+    q = ragged_q_empty ? torch::empty({total, width}, fp8)
+                       : torch::zeros({total, width}, fp8);
+  }
   static const bool ragged_token_blocks =
       util::get_bool_env("XLLM_DSV41_PREFILL_RAGGED_TOKEN_BLOCKS", true);
   static const bool ragged_pack_token_blocks =
@@ -1731,28 +1841,49 @@ torch::Tensor prefill_ragged_experts_execute(const torch::Tensor& input,
     copy_routes(input.data_ptr<c10::BFloat16>());
   }
   check_musa_kernel_launch("V4.1 segmented expert pack with checkpoint scale");
-  auto up = deepseek_v41_ragged_s4fp8_gemm(
-      q,
-      cached_const_scale_f32(dev, input_scale, total),
-      gate_up,
-      gate_scale,
-      labels,
-      directory,
-      alignment);
-  q = torch::Tensor();
-  auto activated = ragged_q_empty ? torch::empty({total, inner}, fp8)
-                                  : torch::zeros({total, inner}, fp8);
-  const bool blk8_interleaved = py_w9p_blk8_enabled() && activation_scale > 0.0;
-  ragged_swiglu_static<<<total, 256, 0, stream>>>(
-      up.data_ptr<c10::BFloat16>(),
-      labels.data_ptr<int32_t>(),
-      activated.data_ptr<c10::Float8_e4m3fn>(),
-      static_cast<int32_t>(inner),
-      static_cast<float>(limit),
-      1.f / static_cast<float>(activation_scale),
-      blk8_interleaved);
-  check_musa_kernel_launch("V4.1 segmented expert static SwiGLU");
-  up = torch::Tensor();
+  torch::Tensor activated;
+  if (use_w9s_fused_rag) {
+    activated = deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
+        q,
+        cached_const_scale_f32(dev, input_scale, total),
+        gate_up,
+        gate_scale,
+        labels,
+        limit,
+        activation_scale,
+        alignment,
+        live_m,
+        ws_activated);
+    q = torch::Tensor();
+    LOG_FIRST_N(INFO, 6) << "V41_W9S_RAGGED_FUSED_ACTIVE rows=" << input.size(0)
+                         << " alignment=" << alignment
+                         << " padded_rows=" << total
+                         << " zsync=" << live_m.defined();
+  } else {
+    auto up = deepseek_v41_ragged_s4fp8_gemm(
+        q,
+        cached_const_scale_f32(dev, input_scale, total),
+        gate_up,
+        gate_scale,
+        labels,
+        directory,
+        alignment);
+    q = torch::Tensor();
+    activated = ragged_q_empty ? torch::empty({total, inner}, fp8)
+                               : torch::zeros({total, inner}, fp8);
+    const bool blk8_interleaved =
+        py_w9p_blk8_enabled() && activation_scale > 0.0;
+    ragged_swiglu_static<<<total, 256, 0, stream>>>(
+        up.data_ptr<c10::BFloat16>(),
+        labels.data_ptr<int32_t>(),
+        activated.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int32_t>(inner),
+        static_cast<float>(limit),
+        1.f / static_cast<float>(activation_scale),
+        blk8_interleaved);
+    check_musa_kernel_launch("V4.1 segmented expert static SwiGLU");
+    up = torch::Tensor();
+  }
   auto projected = deepseek_v41_ragged_s4fp8_gemm(
       activated,
       cached_const_scale_f32(dev, activation_scale, total),
@@ -1760,7 +1891,9 @@ torch::Tensor prefill_ragged_experts_execute(const torch::Tensor& input,
       down_scale,
       labels,
       directory,
-      alignment);
+      alignment,
+      live_m,
+      ws_projected);
   const dim3 grid((width + 255) / 256, input.size(0));
   torch::Tensor output;
   if (output_bf16) {
@@ -1889,6 +2022,597 @@ void deepseek_v41_bf16_add_fp32_inplace(torch::Tensor& dst,
                                           stream>>>(dst_ptr, rhs_ptr, n);
   }
   check_musa_kernel_launch("V4.1 BF16 add FP32 accum inplace");
+}
+
+namespace {
+
+inline int64_t align16_u8(int64_t value) { return (value + 15) & ~int64_t{15}; }
+
+__global__ void __launch_bounds__(256)
+    w9z_decode_ragged_prep_kernel(const int64_t* __restrict__ ids,
+                                  int32_t* __restrict__ links,
+                                  int32_t* __restrict__ offsets,
+                                  int32_t* __restrict__ labels,
+                                  int32_t num_routes,
+                                  int32_t first_expert,
+                                  int32_t local_experts,
+                                  int32_t total_labels) {
+  __shared__ int32_t s_cnt[64];
+  __shared__ int32_t s_off[65];
+  __shared__ int32_t s_w0_sum;
+  __shared__ int8_t s_re[256];
+  __shared__ int32_t s_loc[256];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tid < 64) {
+    s_cnt[tid] = 0;
+  }
+  __syncthreads();
+
+  for (int32_t base = 0; base < num_routes; base += 256) {
+    const int32_t chunk_n = min(256, num_routes - base);
+    const int32_t r = base + tid;
+    int8_t my_e = -1;
+    if (r < num_routes) {
+      const int64_t e = ids[r] - static_cast<int64_t>(first_expert);
+      if (e >= 0 && e < local_experts) {
+        my_e = static_cast<int8_t>(e);
+      }
+    }
+    s_re[tid] = my_e;
+    s_loc[tid] = -1;
+    __syncthreads();
+    if (tid < local_experts) {
+      int32_t c = s_cnt[tid];
+      const int8_t target = static_cast<int8_t>(tid);
+      for (int32_t j = 0; j < chunk_n; ++j) {
+        if (s_re[j] == target) {
+          s_loc[j] = c++;
+        }
+      }
+      s_cnt[tid] = c;
+    }
+    __syncthreads();
+    if (r < num_routes) {
+      links[r] = s_loc[tid];
+    }
+    __syncthreads();
+  }
+
+  if (tid < 64) {
+    const int32_t c = (tid < local_experts) ? s_cnt[tid] : 0;
+    const int32_t pad = (c > 0) ? ((c + 15) & ~15) : 0;
+    int32_t sc = pad;
+    const int32_t lane = tid & 31;
+#pragma unroll
+    for (int32_t off = 1; off < 32; off <<= 1) {
+      const int32_t up = __shfl_up_sync(0xffffffffu, sc, off);
+      if (lane >= off) {
+        sc += up;
+      }
+    }
+    if (tid == 31) {
+      s_w0_sum = sc;
+    }
+    __syncwarp();
+    s_off[tid] = sc - pad;
+    if (tid == 63) {
+      s_off[64] = sc;
+    }
+  }
+  __syncthreads();
+  if (tid >= 32 && tid < 64) {
+    s_off[tid] += s_w0_sum;
+  }
+  if (tid == 63) {
+    s_off[64] += s_w0_sum;
+  }
+  __syncthreads();
+  if (tid <= local_experts) {
+    offsets[tid] = s_off[tid];
+  }
+
+  for (int32_t r = tid; r < num_routes; r += 256) {
+    const int32_t loc = links[r];
+    if (loc >= 0) {
+      const int32_t e =
+          static_cast<int32_t>(ids[r] - static_cast<int64_t>(first_expert));
+      links[r] = s_off[e] + loc;
+    }
+  }
+
+  const int32_t total_live = s_off[local_experts];
+  for (int32_t pos = tid; pos < total_labels; pos += 256) {
+    if (pos >= total_live) {
+      labels[pos] = -1;
+      continue;
+    }
+    int32_t lo = 0;
+    int32_t hi = local_experts;
+    while (lo + 1 < hi) {
+      const int32_t mid = (lo + hi) >> 1;
+      if (s_off[mid] <= pos) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    labels[pos] = (pos < s_off[lo] + s_cnt[lo]) ? lo : -1;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    w9z_decode_ragged_pack_vec8_kernel(const c10::BFloat16* __restrict__ input,
+                                       const int32_t* __restrict__ links,
+                                       c10::Float8_e4m3fn* __restrict__ q,
+                                       int32_t hidden,
+                                       int32_t topk,
+                                       float inv_scale) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  __shared__ int32_t s_slots[16];
+  __shared__ int32_t s_nactive;
+  if (tid == 0) {
+    int32_t n = 0;
+    const int32_t base = tok * topk;
+    for (int32_t k = 0; k < topk; ++k) {
+      const int32_t sl = links[base + k];
+      if (sl >= 0) {
+        s_slots[n++] = sl;
+      }
+    }
+    s_nactive = n;
+  }
+  __syncthreads();
+  const int32_t nact = s_nactive;
+  if (nact == 0) {
+    return;
+  }
+
+  const int32_t chunks = hidden >> 3;
+  const uint4* src = reinterpret_cast<const uint4*>(
+      input + static_cast<int64_t>(tok) * hidden);
+  for (int32_t c = tid; c < chunks; c += 256) {
+    const uint4 raw = __ldg(src + c);
+    const c10::BFloat16* in_e = reinterpret_cast<const c10::BFloat16*>(&raw);
+    uint2 packed;
+    packed.x = w5s_cvt_f32x4_e4m3x4(static_cast<float>(in_e[0]) * inv_scale,
+                                    static_cast<float>(in_e[1]) * inv_scale,
+                                    static_cast<float>(in_e[2]) * inv_scale,
+                                    static_cast<float>(in_e[3]) * inv_scale);
+    packed.y = w5s_cvt_f32x4_e4m3x4(static_cast<float>(in_e[4]) * inv_scale,
+                                    static_cast<float>(in_e[5]) * inv_scale,
+                                    static_cast<float>(in_e[6]) * inv_scale,
+                                    static_cast<float>(in_e[7]) * inv_scale);
+    for (int32_t a = 0; a < nact; ++a) {
+      reinterpret_cast<uint2*>(q + static_cast<int64_t>(s_slots[a]) *
+                                       hidden)[c] = packed;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    mk_w9z_decode_ragged_prep_pack_fused_kernel(
+        const c10::BFloat16* __restrict__ input,
+        const int64_t* __restrict__ ids,
+        int32_t* __restrict__ links,
+        int32_t* __restrict__ offsets,
+        int32_t* __restrict__ labels,
+        c10::Float8_e4m3fn* __restrict__ q,
+        int32_t m,
+        int32_t hidden,
+        int32_t topk,
+        int32_t first_expert,
+        int32_t local_experts,
+        int32_t total_labels,
+        float inv_scale) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t num_routes = m * topk;
+  __shared__ int32_t s_cnt[64];
+  __shared__ int32_t s_off[65];
+  __shared__ int8_t s_re[256];
+  __shared__ int32_t s_loc[256];
+  __shared__ int32_t s_w0_sum;
+  __shared__ int32_t s_my_slots[16];
+  __shared__ int32_t s_nactive;
+
+  if (tid < 64) {
+    s_cnt[tid] = 0;
+  }
+  int8_t my_e = -1;
+  if (tid < num_routes) {
+    const int64_t e = __ldg(ids + tid) - static_cast<int64_t>(first_expert);
+    if (e >= 0 && e < local_experts) {
+      my_e = static_cast<int8_t>(e);
+    }
+  }
+  s_re[tid] = my_e;
+  s_loc[tid] = -1;
+  __syncthreads();
+
+  if (tid < local_experts) {
+    int32_t c = 0;
+    const int8_t target = static_cast<int8_t>(tid);
+    for (int32_t j = 0; j < num_routes; ++j) {
+      if (s_re[j] == target) {
+        s_loc[j] = c++;
+      }
+    }
+    s_cnt[tid] = c;
+  }
+  __syncthreads();
+
+  if (tid < 64) {
+    const int32_t c = (tid < local_experts) ? s_cnt[tid] : 0;
+    const int32_t pad = (c > 0) ? ((c + 15) & ~15) : 0;
+    int32_t sc = pad;
+    const int32_t lane = tid & 31;
+#pragma unroll
+    for (int32_t off = 1; off < 32; off <<= 1) {
+      const int32_t up = __shfl_up_sync(0xffffffffu, sc, off);
+      if (lane >= off) {
+        sc += up;
+      }
+    }
+    if (tid == 31) {
+      s_w0_sum = sc;
+    }
+    __syncwarp();
+    s_off[tid] = sc - pad;
+    if (tid == 63) {
+      s_off[64] = sc;
+    }
+  }
+  __syncthreads();
+  if (tid >= 32 && tid < 64) {
+    s_off[tid] += s_w0_sum;
+  }
+  if (tid == 63) {
+    s_off[64] += s_w0_sum;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int32_t n = 0;
+    const int32_t base = tok * topk;
+    for (int32_t k = 0; k < topk; ++k) {
+      const int32_t r = base + k;
+      const int32_t loc = s_loc[r];
+      if (loc >= 0) {
+        s_my_slots[n++] = s_off[static_cast<int32_t>(s_re[r])] + loc;
+      }
+    }
+    s_nactive = n;
+  }
+  if (tok == 0) {
+    if (tid <= local_experts) {
+      offsets[tid] = s_off[tid];
+    }
+    if (tid < num_routes) {
+      const int32_t loc = s_loc[tid];
+      links[tid] =
+          (loc >= 0) ? (s_off[static_cast<int32_t>(s_re[tid])] + loc) : -1;
+    }
+    const int32_t total_live = s_off[local_experts];
+    for (int32_t pos = tid; pos < total_labels; pos += 256) {
+      if (pos >= total_live) {
+        labels[pos] = -1;
+        continue;
+      }
+      int32_t lo = 0;
+      int32_t hi = local_experts;
+      while (lo + 1 < hi) {
+        const int32_t mid = (lo + hi) >> 1;
+        if (s_off[mid] <= pos) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      labels[pos] = (pos < s_off[lo] + s_cnt[lo]) ? lo : -1;
+    }
+  }
+  __syncthreads();
+
+  const int32_t nact = s_nactive;
+  if (nact == 0) {
+    return;
+  }
+
+  const int32_t chunks = hidden >> 3;
+  const uint4* src = reinterpret_cast<const uint4*>(
+      input + static_cast<int64_t>(tok) * hidden);
+  for (int32_t c = tid; c < chunks; c += 256) {
+    const uint4 raw = __ldg(src + c);
+    const c10::BFloat16* in_e = reinterpret_cast<const c10::BFloat16*>(&raw);
+    uint2 packed;
+    packed.x = w5s_cvt_f32x4_e4m3x4(static_cast<float>(in_e[0]) * inv_scale,
+                                    static_cast<float>(in_e[1]) * inv_scale,
+                                    static_cast<float>(in_e[2]) * inv_scale,
+                                    static_cast<float>(in_e[3]) * inv_scale);
+    packed.y = w5s_cvt_f32x4_e4m3x4(static_cast<float>(in_e[4]) * inv_scale,
+                                    static_cast<float>(in_e[5]) * inv_scale,
+                                    static_cast<float>(in_e[6]) * inv_scale,
+                                    static_cast<float>(in_e[7]) * inv_scale);
+    for (int32_t a = 0; a < nact; ++a) {
+      reinterpret_cast<uint2*>(q + static_cast<int64_t>(s_my_slots[a]) *
+                                       hidden)[c] = packed;
+    }
+  }
+}
+
+torch::Tensor w9z_cached_zero_ids(const torch::Device& dev,
+                                  int64_t m,
+                                  int64_t topk) {
+  using ZeroIdsCache = std::array<std::array<torch::Tensor, 3>, 16>;
+  // Intentionally immortal: MUSA driver teardown may precede atexit().
+  static std::mutex* const mu = new std::mutex();
+  static ZeroIdsCache* const cache = new ZeroIdsCache();
+  const int32_t idx = static_cast<int32_t>(dev.index());
+  CHECK_GE(idx, 0);
+  CHECK_LT(idx, 16);
+  const int32_t slot = (topk == 3) ? 0 : ((topk == 6) ? 1 : 2);
+  std::lock_guard<std::mutex> lock(*mu);
+  torch::Tensor& entry = (*cache)[idx][slot];
+  if (!entry.defined() || entry.size(0) < m || entry.size(1) != topk) {
+    entry =
+        torch::zeros({std::max<int64_t>(128, m), topk},
+                     torch::TensorOptions().device(dev).dtype(torch::kInt64));
+  }
+  return entry.narrow(0, 0, m);
+}
+
+__global__ void prefill_pack_fp8_gate_u8_kernel(
+    const uint8_t* __restrict__ fp8_u8,
+    const float* __restrict__ weights,
+    const int64_t* __restrict__ ids,
+    uint8_t* __restrict__ packed,
+    int32_t hidden,
+    int32_t topk,
+    int32_t w_off,
+    int32_t id_off,
+    int32_t row_stride) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const uint4* src_vec = reinterpret_cast<const uint4*>(fp8_u8 + row * hidden);
+  uint8_t* dst_row = packed + row * row_stride;
+  uint4* dst_vec = reinterpret_cast<uint4*>(dst_row);
+  const int32_t vecs = hidden >> 4;
+  for (int32_t i = tid; i < vecs; i += blockDim.x) {
+    dst_vec[i] = src_vec[i];
+  }
+  if (tid < topk) {
+    reinterpret_cast<float*>(dst_row + w_off)[tid] = weights[row * topk + tid];
+    reinterpret_cast<int32_t*>(dst_row + id_off)[tid] =
+        static_cast<int32_t>(ids[row * topk + tid]);
+  }
+}
+
+__global__ void prefill_unpack_fp8_gate_u8_kernel(
+    const uint8_t* __restrict__ packed_all,
+    uint8_t* __restrict__ out_fp8_u8,
+    float* __restrict__ out_weights,
+    int64_t* __restrict__ out_ids,
+    int32_t hidden,
+    int32_t topk,
+    int32_t w_off,
+    int32_t id_off,
+    int32_t row_stride) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const uint8_t* src_row = packed_all + row * row_stride;
+  const uint4* src_vec = reinterpret_cast<const uint4*>(src_row);
+  uint4* dst_vec = reinterpret_cast<uint4*>(out_fp8_u8 + row * hidden);
+  const int32_t vecs = hidden >> 4;
+  for (int32_t i = tid; i < vecs; i += blockDim.x) {
+    dst_vec[i] = src_vec[i];
+  }
+  if (tid < topk) {
+    out_weights[row * topk + tid] =
+        reinterpret_cast<const float*>(src_row + w_off)[tid];
+    out_ids[row * topk + tid] = static_cast<int64_t>(
+        reinterpret_cast<const int32_t*>(src_row + id_off)[tid]);
+  }
+}
+
+}  // namespace
+
+void deepseek_v41_w4a8_prewarm_zero_ids(const torch::Device& device) {
+  torch::DeviceGuard guard(device);
+  (void)w9z_cached_zero_ids(device, 128, 3);
+  (void)w9z_cached_zero_ids(device, 128, 6);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t>
+deepseek_v41_w4a8_forward_raw_ragged_decode(const torch::Tensor& input,
+                                            const torch::Tensor& expert_ids,
+                                            const torch::Tensor& gate_up,
+                                            const torch::Tensor& gate_scale,
+                                            const torch::Tensor& down,
+                                            const torch::Tensor& down_scale,
+                                            int64_t first_expert,
+                                            double input_scale,
+                                            double activation_scale,
+                                            double limit) {
+  torch::DeviceGuard guard(input.device());
+  const torch::Device dev = input.device();
+  const auto stream = current_musa_stream(dev);
+  const int64_t m = input.size(0);
+  const int64_t width = input.size(1);
+  const int64_t topk = expert_ids.size(1);
+  const int64_t e = gate_up.size(0);
+  CHECK_LE(e, 64);
+  CHECK_EQ(width % 16, 0);
+  const int64_t max_e_rows = e * ((m + 15) & ~int64_t{15});
+  const int64_t bound =
+      std::min<int64_t>(max_e_rows, expert_ids.numel() + e * 15);
+  const int64_t total = (bound / 16) * 16;
+
+  auto i32 = torch::TensorOptions().device(dev).dtype(torch::kInt32);
+  auto fp8 = torch::TensorOptions().device(dev).dtype(torch::kFloat8_e4m3fn);
+  torch::Tensor links = torch::empty({m, topk}, i32);
+  torch::Tensor offsets = torch::empty({e + 1}, i32);
+  torch::Tensor labels = torch::empty({total}, i32);
+  torch::Tensor q = torch::empty({total, width}, fp8);
+
+  if (m > 0 && m <= 32 && topk <= 8 && (m * topk) <= 256 && e <= 64 &&
+      (width % 16) == 0) {
+    mk_w9z_decode_ragged_prep_pack_fused_kernel<<<static_cast<uint32_t>(m),
+                                                  256,
+                                                  0,
+                                                  stream>>>(
+        input.data_ptr<c10::BFloat16>(),
+        expert_ids.data_ptr<int64_t>(),
+        links.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int32_t>(m),
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(topk),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(e),
+        static_cast<int32_t>(total),
+        static_cast<float>(1.0 / input_scale));
+    check_musa_kernel_launch("V4.1 MK W9Z fused prep+pack");
+  } else {
+    w9z_decode_ragged_prep_kernel<<<1, 256, 0, stream>>>(
+        expert_ids.data_ptr<int64_t>(),
+        links.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        labels.data_ptr<int32_t>(),
+        static_cast<int32_t>(expert_ids.numel()),
+        static_cast<int32_t>(first_expert),
+        static_cast<int32_t>(e),
+        static_cast<int32_t>(total));
+    w9z_decode_ragged_pack_vec8_kernel<<<static_cast<uint32_t>(m),
+                                         256,
+                                         0,
+                                         stream>>>(
+        input.data_ptr<c10::BFloat16>(),
+        links.data_ptr<int32_t>(),
+        q.data_ptr<c10::Float8_e4m3fn>(),
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(topk),
+        static_cast<float>(1.0 / input_scale));
+    check_musa_kernel_launch("V4.1 W9Z decode ragged prep + pack");
+  }
+
+  torch::Tensor live_m_t = offsets.narrow(0, e, 1);
+  torch::Tensor activated = deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
+      q,
+      cached_const_scale_f32(dev, input_scale, total),
+      gate_up,
+      gate_scale,
+      labels,
+      limit,
+      activation_scale,
+      /*alignment=*/16,
+      live_m_t);
+  q = torch::Tensor();
+  torch::Tensor projected = deepseek_v41_ragged_s4fp8_gemm(
+      activated,
+      cached_const_scale_f32(dev, activation_scale, total),
+      down,
+      down_scale,
+      labels,
+      /*directory=*/"",
+      /*alignment=*/16,
+      live_m_t);
+  LOG_FIRST_N(INFO, 6) << "V41_W9Z_DECODE_RAGGED_W4A8_ACTIVE M=" << m
+                       << " total_pad=" << total << " G=" << e;
+  return {projected.view({1, total, width}),
+          links,
+          w9z_cached_zero_ids(dev, m, topk),
+          int64_t{0}};
+}
+
+torch::Tensor deepseek_v41_prefill_pack_fp8_gate_u8(
+    const torch::Tensor& fp8_u8,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& expert_ids) {
+  CHECK(fp8_u8.defined() && route_weights.defined() && expert_ids.defined());
+  CHECK(fp8_u8.device().is_privateuseone());
+  check_gpu_contiguous(fp8_u8, fp8_u8.device(), torch::kUInt8);
+  check_gpu_contiguous(route_weights, fp8_u8.device(), torch::kFloat32);
+  check_gpu_contiguous(expert_ids, fp8_u8.device(), torch::kInt64);
+  CHECK_EQ(fp8_u8.dim(), 2);
+  CHECK_EQ(route_weights.dim(), 2);
+  CHECK_EQ(expert_ids.sizes(), route_weights.sizes());
+  CHECK_EQ(fp8_u8.size(0), expert_ids.size(0));
+  CHECK_GT(fp8_u8.size(1), 0);
+  CHECK_EQ(fp8_u8.size(1) % 16, 0);
+  CHECK_GT(expert_ids.size(1), 0);
+  CHECK_LE(expert_ids.size(1), 32);
+  const int64_t rows = fp8_u8.size(0);
+  const int64_t hidden = fp8_u8.size(1);
+  const int64_t topk = expert_ids.size(1);
+  const int64_t w_off = align16_u8(hidden);
+  const int64_t id_off = align16_u8(w_off + topk * 4);
+  const int64_t row_stride = align16_u8(id_off + topk * 4);
+  torch::DeviceGuard guard(fp8_u8.device());
+  torch::Tensor packed =
+      torch::empty({rows, row_stride}, fp8_u8.options().dtype(torch::kUInt8));
+  if (rows > 0) {
+    prefill_pack_fp8_gate_u8_kernel<<<static_cast<uint32_t>(rows),
+                                      256,
+                                      0,
+                                      current_musa_stream(fp8_u8.device())>>>(
+        fp8_u8.data_ptr<uint8_t>(),
+        route_weights.data_ptr<float>(),
+        expert_ids.data_ptr<int64_t>(),
+        packed.data_ptr<uint8_t>(),
+        static_cast<int32_t>(hidden),
+        static_cast<int32_t>(topk),
+        static_cast<int32_t>(w_off),
+        static_cast<int32_t>(id_off),
+        static_cast<int32_t>(row_stride));
+    check_musa_kernel_launch("V4.1 W6P prefill pack FP8+gate u8");
+  }
+  return packed;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_prefill_unpack_fp8_gate_u8(const torch::Tensor& packed_all,
+                                        int64_t hidden,
+                                        int64_t topk) {
+  CHECK(packed_all.defined() && packed_all.device().is_privateuseone());
+  check_gpu_contiguous(packed_all, packed_all.device(), torch::kUInt8);
+  CHECK_EQ(packed_all.dim(), 2);
+  CHECK_GT(hidden, 0);
+  CHECK_EQ(hidden % 16, 0);
+  CHECK_GT(topk, 0);
+  CHECK_LE(topk, 32);
+  const int64_t rows = packed_all.size(0);
+  const int64_t w_off = align16_u8(hidden);
+  const int64_t id_off = align16_u8(w_off + topk * 4);
+  const int64_t row_stride = align16_u8(id_off + topk * 4);
+  CHECK_EQ(packed_all.size(1), row_stride);
+  torch::DeviceGuard guard(packed_all.device());
+  torch::Tensor out_fp8 =
+      torch::empty({rows, hidden}, packed_all.options().dtype(torch::kUInt8));
+  torch::Tensor out_weights =
+      torch::empty({rows, topk}, packed_all.options().dtype(torch::kFloat32));
+  torch::Tensor out_ids =
+      torch::empty({rows, topk}, packed_all.options().dtype(torch::kInt64));
+  if (rows > 0) {
+    prefill_unpack_fp8_gate_u8_kernel<<<static_cast<uint32_t>(rows),
+                                        256,
+                                        0,
+                                        current_musa_stream(
+                                            packed_all.device())>>>(
+        packed_all.data_ptr<uint8_t>(),
+        out_fp8.data_ptr<uint8_t>(),
+        out_weights.data_ptr<float>(),
+        out_ids.data_ptr<int64_t>(),
+        static_cast<int32_t>(hidden),
+        static_cast<int32_t>(topk),
+        static_cast<int32_t>(w_off),
+        static_cast<int32_t>(id_off),
+        static_cast<int32_t>(row_stride));
+    check_musa_kernel_launch("V4.1 W6P prefill unpack FP8+gate u8");
+  }
+  return {std::move(out_fp8), std::move(out_weights), std::move(out_ids)};
 }
 
 }  // namespace xllm::kernel::musa

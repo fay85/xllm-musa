@@ -32,6 +32,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gather.h"
+#include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_score.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_topk.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_paged_index.h"
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_pair_pool.h"
@@ -39,9 +40,11 @@ limitations under the License.
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
 #include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
 #include "core/kernels/musa/deepseek_v4_dsa_rope.h"
+#include "core/kernels/musa/musa_aot_config.h"
 #include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_ops_library.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #include "core/util/env_var.h"
@@ -52,6 +55,326 @@ void register_dsv41_custom_all_reduce_kernel();
 
 namespace xllm::kernel {
 namespace {
+
+TEST(MusaOpsApiTest, Dsv41BuiltinSqmmaAndIndexerAotMatchReference) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Requires MUSA";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const auto dev = device.unwrap();
+  for (const auto* uri : {musa::aot::kDsv41W4a8MaskedGemmUri,
+                          musa::aot::kDsv41W4a8MaskedGuSwigluUri,
+                          musa::aot::kDsv41W4a8RaggedGuSwigluUri,
+                          musa::aot::kDsv41W4a8RaggedDnUri,
+                          musa::aot::kDsv41Fp8MqaLogitsOutUri,
+                          musa::aot::kDsv41Bf16PagedMqaUri,
+                          musa::aot::kDsv41Bf16SqmmaGateUri,
+                          musa::aot::kDsv41Bf16SqmmaQbRopeUri,
+                          musa::aot::kDsv41Bf16SqmmaWoaUri,
+                          musa::aot::kDsv41Bf16SqmmaObUri,
+                          musa::aot::kDsv41Bf16SqmmaQkvaNormRopeUri}) {
+    ASSERT_TRUE(musa::is_musa_operator_built(uri)) << uri;
+  }
+  torch::manual_seed(20261221);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16);
+  const auto pos = torch::arange(16, torch::kInt32).to(dev);
+  auto table_cpu = torch::zeros({32, 64}, torch::kFloat32);
+  table_cpu.narrow(1, 32, 32).fill_(1.0);
+  const auto table = table_cpu.to(dev);
+
+  // Different bias order for image and text exercises int32 IDs and both paths.
+  auto gx_cpu = torch::zeros({16, 5120}, bf16);
+  for (const int64_t col : {0, 1280, 2560, 3840}) {
+    gx_cpu.select(1, col).fill_(1.0);
+  }
+  const auto gx = gx_cpu.to(dev);
+  const auto ids = torch::arange(16, torch::kInt32).remainder(2).to(dev);
+  for (const int64_t n : {384, 128}) {
+    SCOPED_TRACE(n);
+    const int64_t k = n == 384 ? 6 : 3;
+    auto gate_weight = torch::zeros({n, 5120}, bf16);
+    for (const int64_t col : {0, 1280, 2560, 3840}) {
+      gate_weight.select(1, col).copy_(
+          (torch::arange(n, torch::kFloat32) / n * 0.125).to(torch::kBFloat16));
+    }
+    const auto w = gate_weight.to(dev);
+    const auto scores =
+        torch::log1p(torch::exp(torch::linear(gx_cpu.to(torch::kFloat32),
+                                              gate_weight.to(torch::kFloat32))))
+            .sqrt();
+    const auto bias_cpu = torch::arange(n, torch::kFloat32) * 0.25;
+    const auto vision_cpu = bias_cpu.flip({0}).contiguous();
+    const auto result =
+        n == 384 ? musa::v13_w6k_wmma_gate_topk6_vbias_bf16(gx,
+                                                            w,
+                                                            bias_cpu.to(dev),
+                                                            vision_cpu.to(dev),
+                                                            ids,
+                                                            1,
+                                                            true,
+                                                            1.0)
+                 : musa::v13_w6l_wmma_gate_topk3_vbias_bf16(gx,
+                                                            w,
+                                                            bias_cpu.to(dev),
+                                                            vision_cpu.to(dev),
+                                                            ids,
+                                                            1,
+                                                            true,
+                                                            1.0);
+    const auto indices = std::get<1>(result).cpu();
+    const auto weights = std::get<0>(result).cpu();
+    for (int64_t row = 0; row < 16; ++row) {
+      const auto ranked =
+          (scores[row] + (row % 2 ? vision_cpu : bias_cpu)).topk(k + 1);
+      const auto ranked_values = std::get<0>(ranked);
+      ASSERT_GT((ranked_values[k - 1] - ranked_values[k]).item<float>(), 0.2f);
+      const auto expected = std::get<1>(ranked).narrow(0, 0, k);
+      EXPECT_TRUE(torch::equal(indices[row], expected));
+      const auto selected = scores[row].index_select(0, expected);
+      EXPECT_TRUE(
+          torch::allclose(weights[row], selected / selected.sum(), 1e-4, 1e-4));
+    }
+  }
+
+  const auto x_cpu = (torch::randn({16, 512}) * 0.1).to(torch::kBFloat16);
+  const auto w_cpu = (torch::randn({512, 512}) * 0.1).to(torch::kBFloat16);
+  const auto x = x_cpu.to(dev);
+  const auto w = w_cpu.to(dev);
+  const auto ref =
+      torch::linear(x_cpu.to(torch::kFloat32), w_cpu.to(torch::kFloat32));
+  for (const auto& got : {musa::v13_w9s_sqmma_idx_qb_bf16(x, w),
+                          musa::v13_w9t_sqmma_woa_bf16(x, w),
+                          musa::v13_w9t_sqmma_ob_bf16(x, w)}) {
+    EXPECT_TRUE(
+        torch::allclose(got.cpu().to(torch::kFloat32), ref, 0.03, 0.03));
+  }
+  const auto qw_cpu = (torch::randn({4096, 512}) * 0.1).to(torch::kBFloat16);
+  const auto qr =
+      musa::v13_w9q_sqmma_qb_rope_m16(x, qw_cpu.to(dev), pos, table);
+  ASSERT_EQ(qr.sizes(), torch::IntArrayRef({16, 8, 512}));
+  auto qr_ref =
+      torch::linear(x_cpu.to(torch::kFloat32), qw_cpu.to(torch::kFloat32))
+          .view({16, 8, 512});
+  const auto qr_tail = qr_ref.narrow(2, 448, 64).clone();
+  qr_ref.narrow(2, 448, 64)
+      .copy_(torch::stack(
+                 {-qr_tail.slice(2, 1, 64, 2), qr_tail.slice(2, 0, 64, 2)}, -1)
+                 .flatten(-2));
+  EXPECT_TRUE(
+      torch::allclose(qr.cpu().to(torch::kFloat32), qr_ref, 0.03, 0.03));
+
+  const auto norm = torch::ones({256}, bf16).to(dev);
+  const auto qkv = musa::v13_w9t_sqmma_qkva_norm_rope_bf16(
+      x, w, norm, norm, pos, table, 256, 1e-6);
+  const auto qkv_ref = ref.to(torch::kBFloat16).to(torch::kFloat32);
+  for (int64_t i = 0; i < 2; ++i) {
+    const auto segment = qkv_ref.narrow(1, i * 256, 256);
+    auto expected =
+        segment * torch::rsqrt(segment.square().mean(1, true) + 1e-6);
+    if (i == 1) {
+      const auto tail = expected.narrow(1, 192, 64).clone();
+      expected.narrow(1, 192, 64)
+          .copy_(torch::stack(
+                     {-tail.slice(1, 1, 64, 2), tail.slice(1, 0, 64, 2)}, -1)
+                     .flatten(-2));
+    }
+    const auto actual = i == 0 ? std::get<0>(qkv) : std::get<1>(qkv);
+    EXPECT_TRUE(torch::allclose(
+        actual.cpu().to(torch::kFloat32), expected, 0.04, 0.04));
+  }
+
+  const auto query_cpu =
+      (torch::randn({16, 32, 128}) * 0.2).to(torch::kBFloat16);
+  const auto keys_cpu = (torch::randn({256, 128}) * 0.2).to(torch::kBFloat16);
+  const auto hw_cpu = torch::rand({16, 32}).to(torch::kBFloat16);
+  const auto positions = torch::full({16}, 191, torch::kInt32).to(dev);
+  const auto score = musa::deepseek_v41_indexer_score(query_cpu.to(dev),
+                                                      keys_cpu.to(dev),
+                                                      hw_cpu.to(dev),
+                                                      positions,
+                                                      192,
+                                                      1,
+                                                      "")
+                         .cpu();
+  const auto ref_scores =
+      (torch::relu(
+           torch::matmul(query_cpu.to(torch::kFloat32),
+                         keys_cpu.narrow(0, 0, 192).to(torch::kFloat32).t())) *
+       hw_cpu.to(torch::kFloat32).unsqueeze(-1))
+          .sum(1);
+  EXPECT_TRUE(torch::allclose(score.narrow(1, 0, 192), ref_scores, 0.12, 0.12));
+  EXPECT_TRUE(torch::isneginf(score.narrow(1, 192, 64)).all().item<bool>());
+
+  const auto cache = keys_cpu.view({4, 64, 128}).to(dev);
+  const auto blocks = torch::tensor({{0, 1}, {2, 3}}, torch::kInt32).to(dev);
+  for (const int64_t per_req : {1, 2}) {
+    SCOPED_TRACE(per_req);
+    const int64_t rows = per_req * 2;
+    const auto actual = musa::deepseek_v41_sqmma_indexer_score_paged(
+                            query_cpu.narrow(0, 0, rows).contiguous().to(dev),
+                            cache,
+                            blocks,
+                            hw_cpu.narrow(0, 0, rows).contiguous().to(dev),
+                            torch::full({rows}, 127, torch::kInt32).to(dev),
+                            128,
+                            1,
+                            {},
+                            2)
+                            .cpu();
+    ASSERT_EQ(actual.sizes(), torch::IntArrayRef({rows, 128}));
+    for (int64_t row = 0; row < rows; ++row) {
+      const auto key =
+          keys_cpu.narrow(0, (row / per_req) * 128, 128).to(torch::kFloat32);
+      const auto expected =
+          (torch::relu(torch::mm(query_cpu[row].to(torch::kFloat32), key.t())) *
+           hw_cpu[row].to(torch::kFloat32).unsqueeze(-1))
+              .sum(0);
+      EXPECT_TRUE(torch::allclose(actual[row], expected, 0.04, 0.04));
+    }
+  }
+}
+
+TEST(MusaOpsApiTest, Dsv41BuiltinW4a8MaskedAndRaggedAotMatchReference) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Requires MUSA";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const auto dev = device.unwrap();
+  // Both nibbles encode signed INT4, with alternating expert signs.
+  const auto make_weight = [&](int64_t groups, int64_t n, int64_t k) {
+    auto packed = torch::full({groups, n, k / 2}, 17, torch::kInt8);
+    for (int64_t e = 1; e < groups; e += 2) {
+      packed.select(0, e).fill_(-1);
+    }
+    return packed.to(dev);
+  };
+  const auto make_scales = [&](int64_t groups, int64_t n, int64_t k) {
+    return torch::arange(1, groups + 1, torch::kFloat32)
+        .view({groups, 1, 1})
+        .expand({groups, n, k / 128})
+        .contiguous()
+        .to(torch::kBFloat16)
+        .to(dev);
+  };
+  const auto dequant_dot = [](const torch::Tensor& activation,
+                              const torch::Tensor& activation_scale,
+                              const torch::Tensor& packed_weight,
+                              const torch::Tensor& weight_scale) {
+    const auto raw = packed_weight.cpu().contiguous().view(torch::kUInt8);
+    const auto low = torch::bitwise_and(raw, 15).to(torch::kInt32);
+    const auto high = torch::bitwise_right_shift(raw, 4).to(torch::kInt32);
+    const auto code = torch::stack({low, high}, -1).flatten();
+    const auto signed_code =
+        torch::where(code.ge(8), code - 16, code).to(torch::kFloat32);
+    const auto expanded_scale =
+        weight_scale.cpu().to(torch::kFloat32).repeat_interleave(128);
+    return (activation.cpu().to(torch::kFloat32) *
+            activation_scale.cpu().to(torch::kFloat32) * signed_code *
+            expanded_scale)
+        .sum()
+        .item<float>();
+  };
+  const auto fp8 = torch::kFloat8_e4m3fn;
+  for (const int64_t cap : {32, 64}) {
+    for (const int64_t mode : {0, 1, 2}) {
+      SCOPED_TRACE(cap);
+      SCOPED_TRACE(mode);
+      for (const bool gate : {false, true}) {
+        const int64_t k = gate ? 5120 : 512;
+        const int64_t n = gate ? 1024 : 5120;
+        const auto input =
+            torch::full({48, cap, k}, 0.0078125f).to(fp8).to(dev);
+        const auto scale =
+            torch::full({48, cap, 1}, 0.5f, torch::kFloat32).to(dev);
+        const auto counts = torch::ones({48}, torch::kInt32).to(dev);
+        const auto weight = make_weight(48, n, k);
+        const auto ws = make_scales(48, n, k);
+        const auto out =
+            musa::deepseek_v41_w4a8_masked_gemm(
+                input, scale, weight, ws, counts, "", true, true, mode)
+                .cpu()
+                .to(torch::kFloat32);
+        for (int64_t e = 0; e < 48; ++e) {
+          const float expected =
+              dequant_dot(input[e][0], scale[e][0], weight[e][0], ws[e][0]);
+          EXPECT_TRUE(torch::allclose(
+              out[e][0], torch::full({n}, expected), 0.02, 0.02));
+        }
+      }
+      const auto input =
+          torch::full({48, cap, 512}, 0.001953125f).to(fp8).to(dev);
+      const auto scale =
+          torch::full({48, cap, 1}, 0.5f, torch::kFloat32).to(dev);
+      const auto counts = torch::ones({48}, torch::kInt32).to(dev);
+      const auto weight = make_weight(48, 512, 512);
+      const auto ws = make_scales(48, 512, 512);
+      const auto result = musa::deepseek_v41_w4a8_masked_gemm_swiglu_fp8(
+          input, scale, weight, ws, counts, 64.0, 1.0, mode);
+      ASSERT_TRUE(result.has_value());
+      const auto out = result->first.cpu().to(torch::kFloat32);
+      for (int64_t e = 0; e < 48; ++e) {
+        const float v =
+            dequant_dot(input[e][0], scale[e][0], weight[e][0], ws[e][0]);
+        const float expected = v * v / (1.0f + std::exp(-v));
+        EXPECT_TRUE(
+            torch::allclose(out[e][0],
+                            torch::full({256}, std::min(expected, 448.0f)),
+                            0.08,
+                            0.15));
+      }
+    }
+  }
+  for (const int64_t alignment : {16, 32}) {
+    for (const bool dynamic : {false, true}) {
+      if (alignment == 32 && !dynamic) {
+        continue;
+      }
+      SCOPED_TRACE(alignment);
+      SCOPED_TRACE(dynamic);
+      const auto labels_cpu = torch::arange(64 / alignment, torch::kInt32)
+                                  .repeat_interleave(alignment);
+      const auto labels = labels_cpu.to(dev);
+      const auto live = dynamic ? torch::full({1}, 64, torch::kInt32).to(dev)
+                                : torch::Tensor();
+      const auto input = torch::full({64, 256}, 0.00390625f).to(fp8).to(dev);
+      const auto scale = torch::full({64, 1}, 0.5f, torch::kFloat32).to(dev);
+      const auto ws = make_scales(4, 512, 256);
+      const auto weight = make_weight(4, 512, 256);
+      const auto gu =
+          musa::deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
+              input, scale, weight, ws, labels, 64.0, 1.0, alignment, live)
+              .cpu()
+              .to(torch::kFloat32);
+      const auto dn =
+          musa::deepseek_v41_ragged_s4fp8_gemm(input,
+                                               scale,
+                                               make_weight(4, 256, 256),
+                                               make_scales(4, 256, 256),
+                                               labels,
+                                               "",
+                                               alignment,
+                                               live)
+              .cpu()
+              .to(torch::kFloat32);
+      for (int64_t row = 0; row < 64; ++row) {
+        const int64_t e = row / alignment;
+        const float v =
+            dequant_dot(input[row], scale[row], weight[e][0], ws[e][0]);
+        EXPECT_TRUE(
+            torch::allclose(dn[row], torch::full({256}, v), 0.01, 0.01));
+        EXPECT_TRUE(
+            torch::allclose(gu[row],
+                            torch::full({256}, v * v / (1.0f + std::exp(-v))),
+                            0.08,
+                            0.08));
+      }
+    }
+  }
+}
 
 TEST(MusaOpsApiTest, Dsv41Vec8RopePreservesMidpoints) {
   if (Platform::device_count() == 0) {
@@ -661,7 +984,7 @@ TEST(MusaOpsApiTest, Dsv41CandidateMaskKeepsFirstTiesAcrossChunksAndLatest) {
 
 TEST(MusaOpsApiTest, Dsv41IndexerCompactsInColumnOrderAcrossStreams) {
   if (!util::get_bool_env("XLLM_DSV41_W5Q_MULTIBLOCK_SELECT", true) ||
-      !util::get_bool_env("XLLM_DSV41_W9G_SELECT_NOSORT", true)) {
+      !util::get_bool_env("XLLM_DSV41_W9G_SELECT_NOSORT", false)) {
     GTEST_SKIP()
         << "Enable W5Q multi-block selection and W9G stable compaction";
   }
@@ -2456,6 +2779,485 @@ TEST(MusaOpsApiTest,
       EXPECT_TRUE(torch::equal(actual.view(torch::kInt16),
                                expected.view(torch::kInt16)));
     }
+  }
+}
+
+TEST(MusaOpsApiTest, Dsv41W4a8RaggedDecodeFp8Pad16AndGatePackMatchReference) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  const torch::Device dev = device.unwrap();
+
+  {
+    SCOPED_TRACE("w4a8_prewarm_zero_ids");
+    musa::deepseek_v41_w4a8_prewarm_zero_ids(dev);
+  }
+  {
+    SCOPED_TRACE("prefill_pack_unpack_fp8_gate_u8_roundtrip");
+    const torch::Tensor fp8_u8 = torch::randint(
+        0, 255, {5, 32}, torch::TensorOptions().dtype(torch::kUInt8));
+    const torch::Tensor weights = torch::randn({5, 6}, torch::kFloat32);
+    const torch::Tensor ids = torch::randint(
+        0, 48, {5, 6}, torch::TensorOptions().dtype(torch::kInt64));
+    const torch::Tensor packed = musa::deepseek_v41_prefill_pack_fp8_gate_u8(
+        fp8_u8.to(dev), weights.to(dev), ids.to(dev));
+    auto [out_fp8, out_w, out_ids] =
+        musa::deepseek_v41_prefill_unpack_fp8_gate_u8(
+            packed, /*hidden=*/32, /*topk=*/6);
+    EXPECT_TRUE(torch::equal(out_fp8.cpu(), fp8_u8));
+    EXPECT_TRUE(torch::equal(out_w.cpu(), weights));
+    EXPECT_TRUE(torch::equal(out_ids.cpu(), ids));
+  }
+  {
+    SCOPED_TRACE("mk_bf16_and_swiglu_rowwise_fp8_pad16");
+    const torch::Tensor x =
+        (torch::randn({5, 64}, torch::kFloat32) * 0.5f).to(torch::kBFloat16);
+    auto [xfp8, xscale] = musa::v13_mk_bf16_to_rowwise_fp8_pad16(x.to(dev));
+    EXPECT_EQ(xfp8.size(0), 16);
+    EXPECT_EQ(xscale.size(0), 16);
+    const torch::Tensor x_deq = xfp8.cpu().narrow(0, 0, 5).to(torch::kFloat32) *
+                                xscale.cpu().narrow(0, 0, 5);
+    EXPECT_TRUE(torch::allclose(x_deq, x.to(torch::kFloat32), 0.125, 0.05));
+    EXPECT_EQ(xfp8.cpu()
+                  .narrow(0, 5, 11)
+                  .to(torch::kFloat32)
+                  .abs()
+                  .max()
+                  .item<float>(),
+              0.0f);
+
+    const torch::Tensor gu =
+        (torch::randn({16, 64}, torch::kFloat32) * 0.5f).to(torch::kBFloat16);
+    auto [sfp8, sscale] = musa::v13_mk_swiglu_rowwise_fp8_pad16(
+        gu.to(dev), /*valid_rows=*/5, /*limit=*/7.0);
+    EXPECT_EQ(sfp8.size(0), 16);
+    EXPECT_EQ(sfp8.size(1), 32);
+    const torch::Tensor g_f = gu.narrow(0, 0, 5)
+                                  .narrow(1, 0, 32)
+                                  .to(torch::kFloat32)
+                                  .clamp(-7.0, 7.0);
+    const torch::Tensor u_f = gu.narrow(0, 0, 5)
+                                  .narrow(1, 32, 32)
+                                  .to(torch::kFloat32)
+                                  .clamp(-7.0, 7.0);
+    const torch::Tensor sw_ref = g_f * torch::sigmoid(g_f) * u_f;
+    const torch::Tensor sw_deq =
+        sfp8.cpu().narrow(0, 0, 5).to(torch::kFloat32) *
+        sscale.cpu().narrow(0, 0, 5);
+    EXPECT_TRUE(torch::allclose(sw_deq, sw_ref, 0.15, 0.05));
+    EXPECT_EQ(sfp8.cpu()
+                  .narrow(0, 5, 11)
+                  .to(torch::kFloat32)
+                  .abs()
+                  .max()
+                  .item<float>(),
+              0.0f);
+  }
+  {
+    SCOPED_TRACE("mk_out_rope_and_grouped_transpose_pad16");
+    const torch::Tensor attn =
+        torch::randn({3, 64, 512}, torch::kFloat32).to(torch::kBFloat16);
+    const torch::Tensor pos = torch::tensor({0, 2, 5}, torch::kInt32);
+    const torch::Tensor tbl = torch::zeros({16, 64}, torch::kFloat32);
+    tbl.slice(1, 0, 32).fill_(1.0f);
+    const torch::Tensor out_t = musa::v13_mk_out_rope_transpose_bf16_pad16(
+        attn.to(dev), pos.to(dev), tbl.to(dev));
+    EXPECT_EQ(out_t.sizes(), (torch::IntArrayRef{8, 16, 4096}));
+    const torch::Tensor out_ref =
+        attn.view({3, 8, 8, 512}).permute({1, 0, 2, 3}).reshape({8, 3, 4096});
+    EXPECT_TRUE(torch::equal(out_t.cpu().narrow(1, 0, 3).view(torch::kInt16),
+                             out_ref.view(torch::kInt16)));
+
+    const torch::Tensor grp =
+        (torch::randn({8, 16, 1024}, torch::kFloat32) * 0.5f)
+            .to(torch::kBFloat16);
+    auto [gfp8, gscale] = musa::v13_mk_grouped_transpose_rowwise_fp8_pad16(
+        grp.to(dev), /*valid_rows=*/3);
+    EXPECT_EQ(gfp8.sizes(), (torch::IntArrayRef{16, 8192}));
+    const torch::Tensor g_ref =
+        grp.narrow(1, 0, 3).permute({1, 0, 2}).reshape({3, 8192});
+    const torch::Tensor g_deq = gfp8.cpu().narrow(0, 0, 3).to(torch::kFloat32) *
+                                gscale.cpu().narrow(0, 0, 3);
+    EXPECT_TRUE(torch::allclose(g_deq, g_ref.to(torch::kFloat32), 0.125, 0.05));
+    EXPECT_EQ(gfp8.cpu()
+                  .narrow(0, 3, 13)
+                  .to(torch::kFloat32)
+                  .abs()
+                  .max()
+                  .item<float>(),
+              0.0f);
+  }
+}
+
+TEST(MusaOpsApiTest, Dsv41IndexerWideCandidatesAndW9ySmem1024MatchReference) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  const torch::Device dev = device.unwrap();
+
+  {
+    SCOPED_TRACE("wide_candidates_over_4096_blocks");
+    constexpr int64_t kBlockSize = 4;
+    constexpr int64_t kBlocks = 4100;
+    constexpr int64_t kWidth = kBlocks * kBlockSize;
+    torch::Tensor scores = torch::full({2, kWidth}, -10.0f, torch::kFloat32);
+    scores[0][10 * kBlockSize + 1] = 100.0f;
+    scores[0][4097 * kBlockSize + 2] = 50.0f;
+    scores[0][4098 * kBlockSize] = 25.0f;
+    scores[1][5 * kBlockSize] = 90.0f;
+    scores[1][4099 * kBlockSize + 3] = 80.0f;
+    const torch::Tensor visible =
+        torch::tensor({kWidth, kWidth}, torch::kInt32);
+    const torch::Tensor actual =
+        musa::deepseek_v41_indexer_candidates_native(
+            scores.to(dev), visible.to(dev), /*topk_blocks=*/3, kBlockSize)
+            .cpu();
+    torch::Tensor expected = torch::zeros({2, kWidth}, torch::kBool);
+    // The block containing the last visible token (4099) is pinned to +inf,
+    // so top-3 keeps {10, 4097, 4099} on row 0 and {0, 5, 4099} on row 1.
+    for (const int64_t blk : {10, 4097, 4099}) {
+      expected[0]
+          .slice(0, blk * kBlockSize, (blk + 1) * kBlockSize)
+          .fill_(true);
+    }
+    for (const int64_t blk : {0, 5, 4099}) {
+      expected[1]
+          .slice(0, blk * kBlockSize, (blk + 1) * kBlockSize)
+          .fill_(true);
+    }
+    EXPECT_TRUE(torch::equal(actual[0], expected[0]));
+    EXPECT_TRUE(torch::equal(actual[1], expected[1]));
+  }
+  {
+    SCOPED_TRACE("w9y_smem1024_bf16_select");
+    constexpr int64_t kWidth = 2048;
+    constexpr int64_t kTopK = 32;
+    torch::Tensor raw = torch::arange(kWidth, torch::kFloat32);
+    torch::Tensor s0 =
+        torch::sin(raw * 0.13f).to(torch::kBFloat16).to(torch::kFloat32);
+    torch::Tensor s1 =
+        torch::cos(raw * 0.19f).to(torch::kBFloat16).to(torch::kFloat32);
+    torch::Tensor scores = torch::stack({s0, s1}, 0);
+    const torch::Tensor visible = torch::tensor({1800, 1500}, torch::kInt32);
+    const torch::Tensor out =
+        musa::deepseek_v41_indexer_select_bf16_native(scores.to(dev),
+                                                      visible.to(dev),
+                                                      kTopK,
+                                                      std::nullopt,
+                                                      /*pos_ratio=*/0)
+            .cpu();
+    for (int64_t q = 0; q < 2; ++q) {
+      const int64_t lim = visible[q].item<int32_t>();
+      torch::Tensor masked = scores[q].clone();
+      masked.slice(0, lim, kWidth)
+          .fill_(-std::numeric_limits<float>::infinity());
+      const float ref_kth =
+          std::get<0>(masked.topk(kTopK))[kTopK - 1].item<float>();
+      std::vector<int32_t> picked;
+      for (int64_t i = 0; i < kTopK; ++i) {
+        const int32_t col = out[q][i].item<int32_t>();
+        EXPECT_GE(col, 0);
+        EXPECT_LT(col, lim);
+        EXPECT_GE(scores[q][col].item<float>(), ref_kth);
+        picked.push_back(col);
+      }
+      std::sort(picked.begin(), picked.end());
+      EXPECT_EQ(std::adjacent_find(picked.begin(), picked.end()), picked.end());
+    }
+  }
+}
+
+TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  const torch::Device dev = device.unwrap();
+
+  {
+    SCOPED_TRACE("local_penalty_topk_and_merge_sample");
+    torch::Tensor logits = torch::full({2, 256}, -2.0f, torch::kFloat32);
+    logits[0][10] = 5.0f;
+    logits[0][20] = 4.0f;
+    logits[1][30] = 6.0f;
+    logits[1][40] = 5.5f;
+    torch::Tensor logits_gpu = logits.to(torch::kBFloat16).to(dev);
+    const torch::Tensor uniq_ids =
+        torch::tensor({{10, 0}, {0, 0}}, torch::kInt64).to(dev);
+    const torch::Tensor uniq_cnt =
+        torch::tensor({{2, 0}, {0, 0}}, torch::kInt32).to(dev);
+    const torch::Tensor uniq_len = torch::tensor({1, 0}, torch::kInt32).to(dev);
+    const torch::Tensor freq =
+        torch::tensor({1.5f, 0.0f}, torch::kFloat32).to(dev);
+    const torch::Tensor pres =
+        torch::tensor({0.5f, 0.0f}, torch::kFloat32).to(dev);
+    const torch::Tensor rep =
+        torch::tensor({1.0f, 1.0f}, torch::kFloat32).to(dev);
+    const torch::Tensor temp =
+        torch::tensor({1.0f, 1.0f}, torch::kFloat32).to(dev);
+    // Token 10 penalized: 5.0 - (2*1.5 + 0.5) = 1.5 < 4.0 (token 20 wins!)
+    const torch::Tensor packed =
+        musa::v13_local_penalty_topk_bf16(logits_gpu,
+                                          /*vocab_offset=*/0,
+                                          /*k_out=*/4,
+                                          uniq_ids,
+                                          uniq_cnt,
+                                          uniq_len,
+                                          freq,
+                                          pres,
+                                          rep,
+                                          temp);
+    const torch::Tensor gathered = packed.unsqueeze(0).contiguous();
+    const torch::Tensor top_k = torch::tensor({2, 2}, torch::kInt64).to(dev);
+    const torch::Tensor top_p =
+        torch::tensor({1.0f, 1.0f}, torch::kFloat32).to(dev);
+    const torch::Tensor do_sample =
+        torch::tensor({false, true}, torch::kBool).to(dev);
+    const torch::Tensor u =
+        torch::tensor({0.0f, 0.99f}, torch::kFloat32).to(dev);
+    auto [next_tok, sparse_ids, sparse_probs] =
+        musa::v13_merge_topk_topp_sample(
+            gathered, top_k, top_p, do_sample, u, /*rng_seed=*/42);
+    EXPECT_EQ(next_tok.cpu()[0].item<int64_t>(), 20);
+    EXPECT_EQ(next_tok.cpu()[1].item<int64_t>(), 40);
+    EXPECT_EQ(sparse_ids.size(0), 2);
+    EXPECT_EQ(sparse_probs.size(0), 2);
+
+    // Single-penalty independence across chunk8 (M=2), radix256 (M=4), and
+    // generic large-vocab (V=16385), plus non-mutation on large vocab.
+    const auto expect_packed_token = [](const torch::Tensor& packed_out,
+                                        int64_t row,
+                                        int32_t expected_tok,
+                                        std::optional<float> expected_val) {
+      const torch::Tensor cpu_row = packed_out.cpu().select(0, row);
+      bool found = false;
+      float found_val = 0.0f;
+      for (int64_t j = 0; j < cpu_row.size(0); ++j) {
+        if (cpu_row[j][1].item<int32_t>() == expected_tok) {
+          const int32_t bits = cpu_row[j][0].item<int32_t>();
+          std::memcpy(&found_val, &bits, sizeof(float));
+          found = true;
+          break;
+        }
+      }
+      ASSERT_TRUE(found) << "row=" << row << " missing token " << expected_tok;
+      if (expected_val.has_value()) {
+        EXPECT_FLOAT_EQ(found_val, *expected_val);
+      }
+    };
+    const auto check_single_penalty_path = [&](int64_t rows, int64_t vocab) {
+      torch::Tensor case_logits =
+          torch::full({rows, vocab}, -2.0f, torch::kFloat32);
+      for (int64_t r = 0; r < rows; ++r) {
+        case_logits[r][10] = 5.0f;
+        case_logits[r][20] = 4.0f;
+      }
+      const torch::Tensor case_logits_orig = case_logits.to(torch::kBFloat16);
+      const torch::Tensor case_logits_gpu = case_logits_orig.to(dev);
+      const torch::Tensor case_uid =
+          torch::full({rows, 1}, 10, torch::kInt64).to(dev);
+      const torch::Tensor case_ucnt =
+          torch::ones({rows, 1}, torch::kInt32).to(dev);
+      const torch::Tensor case_ulen =
+          torch::ones({rows}, torch::kInt32).to(dev);
+      const torch::Tensor only_pen =
+          torch::full({rows}, 2.0f, torch::kFloat32).to(dev);
+      const torch::Tensor no_pen;
+      const torch::Tensor no_temp;
+
+      const torch::Tensor freq_only =
+          musa::v13_local_penalty_topk_bf16(case_logits_gpu,
+                                            /*vocab_offset=*/0,
+                                            /*k_out=*/4,
+                                            case_uid,
+                                            case_ucnt,
+                                            case_ulen,
+                                            only_pen,
+                                            no_pen,
+                                            no_pen,
+                                            no_temp);
+      // Token 10 penalized: 5.0 - 1*2.0 = 3.0 < 4.0 (token 20 wins).
+      expect_packed_token(freq_only, /*row=*/0, /*expected_tok=*/20, 4.0f);
+      expect_packed_token(freq_only, /*row=*/0, /*expected_tok=*/10, 3.0f);
+
+      const torch::Tensor pres_only =
+          musa::v13_local_penalty_topk_bf16(case_logits_gpu,
+                                            /*vocab_offset=*/0,
+                                            /*k_out=*/4,
+                                            case_uid,
+                                            case_ucnt,
+                                            case_ulen,
+                                            no_pen,
+                                            only_pen,
+                                            no_pen,
+                                            no_temp);
+      expect_packed_token(pres_only, /*row=*/0, /*expected_tok=*/20, 4.0f);
+      expect_packed_token(pres_only, /*row=*/0, /*expected_tok=*/10, 3.0f);
+      EXPECT_TRUE(torch::equal(case_logits_gpu.cpu().view(torch::kInt16),
+                               case_logits_orig.view(torch::kInt16)));
+    };
+    check_single_penalty_path(/*rows=*/2, /*vocab=*/256);
+    check_single_penalty_path(/*rows=*/4, /*vocab=*/256);
+    check_single_penalty_path(/*rows=*/1, /*vocab=*/16385);
+
+    // Verify large-vocab temperature scaling + frequency penalty leaves caller
+    // logits bit-identical.
+    {
+      torch::Tensor large_cpu = torch::full({1, 16385}, -2.0f, torch::kFloat32);
+      large_cpu[0][10] = 5.0f;
+      large_cpu[0][20] = 4.0f;
+      const torch::Tensor large_orig = large_cpu.to(torch::kBFloat16);
+      const torch::Tensor large_gpu = large_orig.to(dev);
+      const torch::Tensor large_uid =
+          torch::tensor({{10}}, torch::kInt64).to(dev);
+      const torch::Tensor large_ucnt =
+          torch::tensor({{2}}, torch::kInt32).to(dev);
+      const torch::Tensor large_ulen =
+          torch::tensor({1}, torch::kInt32).to(dev);
+      const torch::Tensor large_freq =
+          torch::tensor({1.0f}, torch::kFloat32).to(dev);
+      const torch::Tensor large_temp =
+          torch::tensor({2.0f}, torch::kFloat32).to(dev);
+      const torch::Tensor empty_t;
+      const torch::Tensor large_packed =
+          musa::v13_local_penalty_topk_bf16(large_gpu,
+                                            /*vocab_offset=*/0,
+                                            /*k_out=*/4,
+                                            large_uid,
+                                            large_ucnt,
+                                            large_ulen,
+                                            large_freq,
+                                            empty_t,
+                                            empty_t,
+                                            large_temp);
+      // Token 10: (5.0 - 2.0) / 2.0 = 1.5; token 20: 4.0 / 2.0 = 2.0.
+      expect_packed_token(large_packed, /*row=*/0, /*expected_tok=*/20, 2.0f);
+      expect_packed_token(large_packed, /*row=*/0, /*expected_tok=*/10, 1.5f);
+      EXPECT_TRUE(torch::equal(large_gpu.cpu().view(torch::kInt16),
+                               large_orig.view(torch::kInt16)));
+    }
+
+    // Cross-stream isolation for chunk8 scratch buffers (M=2, V=256, k_out=4).
+    {
+      const c10::musa::MUSAStream s0 = c10::musa::getStreamFromPool();
+      const c10::musa::MUSAStream s1 = c10::musa::getStreamFromPool();
+      ASSERT_NE(s0.stream(), s1.stream());
+      torch::Tensor a_cpu = torch::full({2, 256}, -2.0f, torch::kFloat32);
+      a_cpu[0][11] = 6.0f;
+      a_cpu[1][12] = 6.0f;
+      torch::Tensor b_cpu = torch::full({2, 256}, -2.0f, torch::kFloat32);
+      b_cpu[0][21] = 6.0f;
+      b_cpu[1][22] = 6.0f;
+      const torch::Tensor a_gpu = a_cpu.to(torch::kBFloat16).to(dev);
+      const torch::Tensor b_gpu = b_cpu.to(torch::kBFloat16).to(dev);
+      const torch::Tensor empty_t;
+      constexpr int32_t kIters = 16;
+      std::vector<torch::Tensor> outs_a;
+      std::vector<torch::Tensor> outs_b;
+      outs_a.reserve(kIters);
+      outs_b.reserve(kIters);
+      c10::musa::getCurrentMUSAStream(dev.index()).synchronize();
+      for (int32_t i = 0; i < kIters; ++i) {
+        {
+          const c10::musa::MUSAStreamGuard g0(s0);
+          outs_a.emplace_back(
+              musa::v13_local_penalty_topk_bf16(a_gpu,
+                                                /*vocab_offset=*/0,
+                                                /*k_out=*/4,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t));
+        }
+        {
+          const c10::musa::MUSAStreamGuard g1(s1);
+          outs_b.emplace_back(
+              musa::v13_local_penalty_topk_bf16(b_gpu,
+                                                /*vocab_offset=*/0,
+                                                /*k_out=*/4,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t,
+                                                empty_t));
+        }
+      }
+      s0.synchronize();
+      s1.synchronize();
+      for (int32_t i = 0; i < kIters; ++i) {
+        expect_packed_token(outs_a[i], /*row=*/0, /*expected_tok=*/11, 6.0f);
+        expect_packed_token(outs_a[i], /*row=*/1, /*expected_tok=*/12, 6.0f);
+        expect_packed_token(outs_b[i], /*row=*/0, /*expected_tok=*/21, 6.0f);
+        expect_packed_token(outs_b[i], /*row=*/1, /*expected_tok=*/22, 6.0f);
+      }
+    }
+  }
+  {
+    SCOPED_TRACE("mk_u8_to_bf16_norm_lut_exact");
+    const torch::Tensor u8 =
+        torch::arange(256, torch::kInt64).to(torch::kUInt8);
+    const torch::Tensor actual =
+        musa::v13_mk_u8_to_bf16_norm_lut(u8.to(dev)).cpu();
+    const torch::Tensor expected =
+        (((torch::arange(256, torch::kFloat32) / 255.0f) - 0.5f) / 0.5f)
+            .to(torch::kBFloat16);
+    EXPECT_TRUE(
+        torch::equal(actual.view(torch::kInt16), expected.view(torch::kInt16)));
+  }
+  {
+    SCOPED_TRACE("vit_add_bias_and_add_rmsnorm_inplace");
+    constexpr int64_t kRows = 2;
+    constexpr int64_t kHidden = 256;
+    const torch::Tensor x_orig =
+        torch::randn({kRows, kHidden}, torch::kFloat32).to(torch::kBFloat16);
+    const torch::Tensor bias =
+        torch::randn({kHidden}, torch::kFloat32).to(torch::kBFloat16);
+    const torch::Tensor w = torch::ones({kHidden}, torch::kFloat32);
+    torch::Tensor x_gpu = x_orig.clone().to(dev);
+    const torch::Tensor out_b =
+        musa::v13_vit_add_bias_rmsnorm_inplace(
+            x_gpu, bias.to(dev), w.to(dev), /*eps=*/1e-6)
+            .cpu();
+    const torch::Tensor sum_ref =
+        (x_orig.to(torch::kFloat32) + bias.to(torch::kFloat32))
+            .to(torch::kBFloat16);
+    EXPECT_TRUE(torch::allclose(x_gpu.cpu().to(torch::kFloat32),
+                                sum_ref.to(torch::kFloat32),
+                                1e-2,
+                                1e-2));
+    const torch::Tensor sf = sum_ref.to(torch::kFloat32);
+    const torch::Tensor rms_ref =
+        sf * torch::rsqrt(sf.pow(2).mean(-1, true) + 1e-6f);
+    EXPECT_TRUE(
+        torch::allclose(out_b.to(torch::kFloat32), rms_ref, 2e-2, 2e-2));
+
+    const torch::Tensor add =
+        torch::randn({kRows, kHidden}, torch::kFloat32).to(torch::kBFloat16);
+    torch::Tensor x2_gpu = x_orig.clone().to(dev);
+    const torch::Tensor out_a =
+        musa::v13_mk_vit_add_rmsnorm_inplace(
+            x2_gpu, add.to(dev), w.to(dev), /*eps=*/1e-6)
+            .cpu();
+    const torch::Tensor sum2_ref =
+        (x_orig.to(torch::kFloat32) + add.to(torch::kFloat32))
+            .to(torch::kBFloat16);
+    const torch::Tensor sf2 = sum2_ref.to(torch::kFloat32);
+    const torch::Tensor rms2_ref =
+        sf2 * torch::rsqrt(sf2.pow(2).mean(-1, true) + 1e-6f);
+    EXPECT_TRUE(
+        torch::allclose(x2_gpu.cpu().to(torch::kFloat32), sf2, 1e-2, 1e-2));
+    EXPECT_TRUE(
+        torch::allclose(out_a.to(torch::kFloat32), rms2_ref, 2e-2, 2e-2));
   }
 }
 

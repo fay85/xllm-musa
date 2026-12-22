@@ -19,16 +19,22 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <tuple>
 #include <utility>
 
 #include "core/kernels/musa/deepseek_v41/v13_musa_common.cuh"
 #include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
+#include "core/kernels/musa/musa_aot_config.h"
 #include "core/kernels/musa/musa_fp8_quant_utils.cuh"
+#include "core/kernels/musa/musa_kernel_utils.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
+#include "core/util/env_var.h"
 
 namespace xllm::kernel::musa {
 
@@ -1431,6 +1437,44 @@ int32_t v13_gate_split_k(int32_t requested, int32_t mp_count) {
   return requested == -2 ? 9 : 4;
 }
 
+namespace {
+int64_t get_w9q_gate_max_m(const c10::Device& device) {
+  return gate_mp_count(device) >= 60 ? 128 : 48;
+}
+
+bool is_aot_matrix_compatible(const torch::Tensor& input,
+                              const torch::Tensor& weight,
+                              int64_t alignment) {
+  if (!is_torch_device(input.device()) || input.dim() != 2 ||
+      weight.dim() != 2 || input.scalar_type() != torch::kBFloat16 ||
+      weight.scalar_type() != torch::kBFloat16 || !input.is_contiguous() ||
+      !weight.is_contiguous() || input.device() != weight.device()) {
+    return false;
+  }
+  const int64_t m = input.size(0);
+  const int64_t k = input.size(1);
+  const int64_t n = weight.size(0);
+  return m > 0 && m <= 128 && k > 0 && k <= INT32_MAX && k % 64 == 0 && n > 0 &&
+         n % alignment == 0 && n <= INT32_MAX / m && weight.size(1) == k;
+}
+
+bool is_aot_integer_tensor(const torch::Tensor& tensor,
+                           const torch::Tensor& input,
+                           int64_t min_size) {
+  return tensor.is_contiguous() && tensor.device() == input.device() &&
+         (tensor.scalar_type() == torch::kInt32 ||
+          tensor.scalar_type() == torch::kInt64) &&
+         tensor.numel() >= min_size;
+}
+
+bool is_aot_float_tensor(const torch::Tensor& tensor,
+                         const torch::Tensor& input,
+                         int64_t min_size) {
+  return tensor.is_contiguous() && tensor.device() == input.device() &&
+         tensor.scalar_type() == torch::kFloat32 && tensor.numel() >= min_size;
+}
+}  // namespace
+
 std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
     const torch::Tensor& input_bf16,
     const torch::Tensor& weight_bf16,
@@ -1470,6 +1514,33 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
   const torch::Tensor idc = has_vis ? input_ids.contiguous() : torch::Tensor{};
   const float* vb_ptr = has_vis ? vbc.data_ptr<float>() : nullptr;
   const float fscale = static_cast<float>(scale);
+
+  if (M > 0 && M <= get_w9q_gate_max_m(xc.device()) && K == 5120 && N == 384 &&
+      is_aot_matrix_compatible(xc, wc, 64) && is_aot_float_tensor(bc, xc, N) &&
+      (!has_vis || (is_aot_float_tensor(vbc, xc, N) &&
+                    is_aot_integer_tensor(idc, xc, M))) &&
+      w5u_is_mp31_device(xc.device()) &&
+      is_musa_operator_built(aot::kDsv41Bf16SqmmaGateUri)) {
+    torch::Tensor part = torch::empty({10, M, N}, f32_opts);
+    TvmffiStreamGuard stream_guard(xc.device());
+    get_function(aot::kDsv41Bf16SqmmaGateUri, "dsv41_bf16_sqmma_gate")(
+        to_ffi_tensor(xc),
+        to_ffi_tensor(wc),
+        to_ffi_tensor(part),
+        to_ffi_tensor(bc),
+        to_ffi_optional_tensor(has_vis ? std::optional<torch::Tensor>(vbc)
+                                       : std::nullopt),
+        to_ffi_optional_tensor(has_vis ? std::optional<torch::Tensor>(idc)
+                                       : std::nullopt),
+        to_ffi_tensor(weights),
+        to_ffi_tensor(indices),
+        image_token_id,
+        int64_t{6},
+        normalize,
+        scale);
+    LOG_FIRST_N(INFO, 2) << "V41_W9Q_SQMMA_GATE_TOPK6_ACTIVE M=" << M;
+    return {weights, indices};
+  }
 
   auto launch_reduce = [&](auto sk_tag, const torch::Tensor& part) {
     constexpr int kSK = decltype(sk_tag)::value;
@@ -1616,6 +1687,40 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6l_wmma_gate_topk3_vbias_bf16(
       reinterpret_cast<const __mt_bfloat16*>(xc.data_ptr<c10::BFloat16>());
   const auto* w_ptr =
       reinterpret_cast<const __mt_bfloat16*>(wc.data_ptr<c10::BFloat16>());
+
+  const bool has_vis_q = vision_bias.defined() && input_ids.defined();
+  const torch::Tensor vbc_q =
+      has_vis_q ? vision_bias.contiguous() : torch::Tensor{};
+  const torch::Tensor idc_q =
+      has_vis_q ? input_ids.contiguous() : torch::Tensor{};
+  if (M > 0 && M <= get_w9q_gate_max_m(xc.device()) && K == 5120 && N == 128 &&
+      is_aot_matrix_compatible(xc, wc, 64) && is_aot_float_tensor(bc, xc, N) &&
+      (!has_vis_q || (is_aot_float_tensor(vbc_q, xc, N) &&
+                      is_aot_integer_tensor(idc_q, xc, M))) &&
+      w5u_is_mp31_device(xc.device()) &&
+      is_musa_operator_built(aot::kDsv41Bf16SqmmaGateUri)) {
+    torch::Tensor weights_q = torch::empty({M, 3}, f32_opts);
+    torch::Tensor indices_q = torch::empty({M, 3}, i64_opts);
+    torch::Tensor part_q = torch::empty({20, M, N}, f32_opts);
+    TvmffiStreamGuard stream_guard(xc.device());
+    get_function(aot::kDsv41Bf16SqmmaGateUri, "dsv41_bf16_sqmma_gate")(
+        to_ffi_tensor(xc),
+        to_ffi_tensor(wc),
+        to_ffi_tensor(part_q),
+        to_ffi_tensor(bc),
+        to_ffi_optional_tensor(has_vis_q ? std::optional<torch::Tensor>(vbc_q)
+                                         : std::nullopt),
+        to_ffi_optional_tensor(has_vis_q ? std::optional<torch::Tensor>(idc_q)
+                                         : std::nullopt),
+        to_ffi_tensor(weights_q),
+        to_ffi_tensor(indices_q),
+        image_token_id,
+        int64_t{3},
+        normalize,
+        scale);
+    LOG_FIRST_N(INFO, 2) << "V41_W9Q_SQMMA_GATE_TOPK3_ACTIVE M=" << M;
+    return {weights_q, indices_q};
+  }
 
   constexpr int kSplitK = 10;
   torch::Tensor part = torch::empty({kSplitK, M, N}, f32_opts);
@@ -1902,6 +2007,637 @@ torch::Tensor v13_w6m_hw_fp8_gemm_bf16(const torch::Tensor& a_fp8,
   }
   v13_check_musa_kernel_launch("v13_w6m_hw_fp8_gemm_bf16");
   return out;
+}
+
+torch::Tensor v13_w9q_sqmma_qb_rope_m16(const torch::Tensor& qr_bf16,
+                                        const torch::Tensor& w_qb_bf16,
+                                        const torch::Tensor& positions,
+                                        const torch::Tensor& rope_table) {
+  const torch::Tensor qrc = qr_bf16.contiguous();
+  const torch::Tensor wc = w_qb_bf16.contiguous();
+  const torch::Tensor posc = positions.contiguous();
+  const torch::Tensor tblc = rope_table.contiguous();
+  const int64_t M = qrc.size(0);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(qrc.device());
+  if (N == 4096 && is_aot_matrix_compatible(qrc, wc, 64) &&
+      is_aot_integer_tensor(posc, qrc, M) && tblc.dim() == 2 &&
+      is_aot_float_tensor(tblc, qrc, 0) && tblc.size(0) > 0 &&
+      tblc.size(0) <= INT32_MAX && tblc.size(1) <= 64 &&
+      tblc.size(1) % 2 == 0 && w5u_is_mp31_device(qrc.device()) &&
+      is_musa_operator_built(aot::kDsv41Bf16SqmmaQbRopeUri)) {
+    torch::Tensor out = torch::empty({M, N}, qrc.options());
+    TvmffiStreamGuard stream_guard(qrc.device());
+    get_function(aot::kDsv41Bf16SqmmaQbRopeUri, "dsv41_bf16_sqmma_qb_rope")(
+        to_ffi_tensor(qrc),
+        to_ffi_tensor(wc),
+        to_ffi_optional_tensor(posc),
+        to_ffi_optional_tensor(tblc),
+        to_ffi_tensor(out));
+    LOG_FIRST_N(INFO, 4) << "V41_W9Q_SQMMA_QB_ROPE_M16_ACTIVE M=" << M;
+    return out.view({M, 8, 512});
+  }
+  torch::Tensor q = torch::linear(qrc, wc).view({M, 8, N / 8});
+  v13_rope_tail64_inplace(q, posc, tblc, /*inverse=*/false);
+  return q;
+}
+
+torch::Tensor v13_w9s_sqmma_idx_qb_bf16(const torch::Tensor& qr_bf16,
+                                        const torch::Tensor& w_qb_bf16) {
+  const torch::Tensor qrc = qr_bf16.contiguous();
+  const torch::Tensor wc = w_qb_bf16.contiguous();
+  const int64_t M = qrc.size(0);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(qrc.device());
+  if (M <= 16 && is_aot_matrix_compatible(qrc, wc, 64) &&
+      w5u_is_mp31_device(qrc.device()) &&
+      is_musa_operator_built(aot::kDsv41Bf16SqmmaQbRopeUri)) {
+    torch::Tensor out = torch::empty({M, N}, qrc.options());
+    TvmffiStreamGuard stream_guard(qrc.device());
+    get_function(aot::kDsv41Bf16SqmmaQbRopeUri, "dsv41_bf16_sqmma_qb_rope")(
+        to_ffi_tensor(qrc),
+        to_ffi_tensor(wc),
+        to_ffi_optional_tensor(std::nullopt),
+        to_ffi_optional_tensor(std::nullopt),
+        to_ffi_tensor(out));
+    LOG_FIRST_N(INFO, 2) << "V41_W9S_SQMMA_IDX_QB_ACTIVE M=" << M;
+    return out;
+  }
+  return torch::linear(qrc, wc);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> v13_w9t_sqmma_qkva_norm_rope_bf16(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_qkva_bf16,
+    const torch::Tensor& w_q_norm,
+    const torch::Tensor& w_kv_norm,
+    const torch::Tensor& positions,
+    const torch::Tensor& rope_table,
+    int64_t q_dim,
+    double eps) {
+  const torch::Tensor xc = x_bf16.contiguous();
+  const torch::Tensor wc = w_qkva_bf16.contiguous();
+  const torch::Tensor wqc = w_q_norm.contiguous();
+  const torch::Tensor wkvc = w_kv_norm.contiguous();
+  const torch::Tensor posc = positions.contiguous();
+  const torch::Tensor tblc = rope_table.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t N = wc.size(0);
+  const int64_t kv_dim = N - q_dim;
+  torch::DeviceGuard guard(xc.device());
+  if (is_aot_matrix_compatible(xc, wc, 64) && q_dim > 0 && q_dim <= 1280 &&
+      kv_dim > 0 && kv_dim <= 1280 && wqc.scalar_type() == torch::kBFloat16 &&
+      wqc.is_contiguous() && wqc.device() == xc.device() &&
+      wqc.numel() >= q_dim && wkvc.scalar_type() == torch::kBFloat16 &&
+      wkvc.is_contiguous() && wkvc.device() == xc.device() &&
+      wkvc.numel() >= kv_dim && is_aot_integer_tensor(posc, xc, M) &&
+      tblc.dim() == 2 && is_aot_float_tensor(tblc, xc, 0) && tblc.size(0) > 0 &&
+      tblc.size(0) <= INT32_MAX && tblc.size(1) <= 64 &&
+      tblc.size(1) <= kv_dim && tblc.size(1) % 2 == 0 &&
+      w5u_is_mp31_device(xc.device()) &&
+      is_musa_operator_built(aot::kDsv41Bf16SqmmaQkvaNormRopeUri)) {
+    torch::Tensor out_q = torch::empty({M, q_dim}, xc.options());
+    torch::Tensor out_kv = torch::empty({M, kv_dim}, xc.options());
+    const int64_t sk = (M <= 64) ? 2 : 1;
+    torch::Tensor part =
+        torch::empty({sk, M, N}, xc.options().dtype(torch::kFloat32));
+    TvmffiStreamGuard stream_guard(xc.device());
+    get_function(aot::kDsv41Bf16SqmmaQkvaNormRopeUri,
+                 "dsv41_bf16_sqmma_qkva_norm_rope")(to_ffi_tensor(xc),
+                                                    to_ffi_tensor(wc),
+                                                    to_ffi_tensor(wqc),
+                                                    to_ffi_tensor(wkvc),
+                                                    to_ffi_tensor(posc),
+                                                    to_ffi_tensor(tblc),
+                                                    to_ffi_tensor(out_q),
+                                                    to_ffi_tensor(out_kv),
+                                                    to_ffi_tensor(part),
+                                                    q_dim,
+                                                    eps);
+    LOG_FIRST_N(INFO, 4) << "V41_W9T_SQMMA_QKVA_NORM_ROPE_ACTIVE M=" << M;
+    return {std::move(out_q), std::move(out_kv)};
+  }
+  torch::Tensor qkv = torch::linear(xc, wc);
+  return v13_rmsnorm_split2_rope_key(qkv, wqc, wkvc, posc, tblc, q_dim, eps);
+}
+
+torch::Tensor v13_w9t_sqmma_woa_bf16(const torch::Tensor& val_bf16,
+                                     const torch::Tensor& w_woa_bf16) {
+  const torch::Tensor vc = val_bf16.contiguous();
+  const torch::Tensor wc = w_woa_bf16.contiguous();
+  const int64_t M = vc.size(0);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(vc.device());
+  if (is_aot_matrix_compatible(vc, wc, 64) && w5u_is_mp31_device(vc.device()) &&
+      is_musa_operator_built(aot::kDsv41Bf16SqmmaWoaUri)) {
+    torch::Tensor out = torch::empty({M, N}, vc.options());
+    const int64_t sk = (M <= 32) ? 4 : ((M <= 96) ? 2 : 1);
+    torch::Tensor part =
+        (sk > 1) ? torch::empty({sk, M, N}, vc.options().dtype(torch::kFloat32))
+                 : torch::Tensor{};
+    TvmffiStreamGuard stream_guard(vc.device());
+    get_function(aot::kDsv41Bf16SqmmaWoaUri, "dsv41_bf16_sqmma_woa")(
+        to_ffi_tensor(vc),
+        to_ffi_tensor(wc),
+        to_ffi_tensor(out),
+        to_ffi_optional_tensor(sk > 1 ? std::optional<torch::Tensor>(part)
+                                      : std::nullopt));
+    LOG_FIRST_N(INFO, 4) << "V41_W9T_SQMMA_WOA_ACTIVE M=" << M;
+    return out;
+  }
+  return torch::linear(vc, wc);
+}
+
+torch::Tensor v13_w9t_sqmma_ob_bf16(const torch::Tensor& low_bf16,
+                                    const torch::Tensor& w_ob_bf16) {
+  const torch::Tensor lc = low_bf16.contiguous();
+  const torch::Tensor wc = w_ob_bf16.contiguous();
+  const int64_t M = lc.size(0);
+  const int64_t N = wc.size(0);
+  torch::DeviceGuard guard(lc.device());
+  if (is_aot_matrix_compatible(lc, wc, 128) &&
+      w5u_is_mp31_device(lc.device()) &&
+      is_musa_operator_built(aot::kDsv41Bf16SqmmaObUri)) {
+    torch::Tensor out = torch::empty({M, N}, lc.options());
+    TvmffiStreamGuard stream_guard(lc.device());
+    get_function(aot::kDsv41Bf16SqmmaObUri, "dsv41_bf16_sqmma_ob")(
+        to_ffi_tensor(lc), to_ffi_tensor(wc), to_ffi_tensor(out));
+    LOG_FIRST_N(INFO, 4) << "V41_W9T_SQMMA_OB_ACTIVE M=" << M;
+    return out;
+  }
+  return torch::linear(lc, wc);
+}
+
+namespace {
+
+__device__ __forceinline__ float mk_w2_block_max(float v) {
+  constexpr uint32_t kMask = 0xffffffffu;
+#pragma unroll
+  for (int delta = 16; delta > 0; delta >>= 1) {
+    v = fmaxf(v, __shfl_xor_sync(kMask, v, delta));
+  }
+  __shared__ float s_max[8];
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  if (lane == 0) {
+    s_max[warp] = v;
+  }
+  __syncthreads();
+  float bmax = (lane < 8) ? s_max[lane] : 0.0f;
+#pragma unroll
+  for (int delta = 4; delta > 0; delta >>= 1) {
+    bmax = fmaxf(bmax, __shfl_xor_sync(kMask, bmax, delta));
+  }
+  if (threadIdx.x == 0) {
+    s_max[0] = bmax;
+  }
+  __syncthreads();
+  return s_max[0];
+}
+
+__device__ __forceinline__ uint2 mk_w2_pack8_fp8(const float vals[8],
+                                                 float inv_s) {
+  const float4 f0 = make_float4(
+      vals[0] * inv_s, vals[1] * inv_s, vals[2] * inv_s, vals[3] * inv_s);
+  const float4 f1 = make_float4(
+      vals[4] * inv_s, vals[5] * inv_s, vals[6] * inv_s, vals[7] * inv_s);
+  return make_uint2(static_cast<uint32_t>(__musa_cvt_float4_to_fp8x4(
+                        f0, __MT_SATFINITE, __MT_E4M3)),
+                    static_cast<uint32_t>(__musa_cvt_float4_to_fp8x4(
+                        f1, __MT_SATFINITE, __MT_E4M3)));
+}
+
+__global__ void __launch_bounds__(256) mk_bf16_to_rowwise_fp8_pad16_kernel(
+    const torch::BFloat16* __restrict__ x,
+    c10::Float8_e4m3fn* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    int64_t M,
+    int64_t K) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int tid = threadIdx.x;
+  const int64_t k8 = K >> 3;
+  uint2* dst8 = reinterpret_cast<uint2*>(out_fp8 + row * K);
+  if (row >= M) {
+    if (tid == 0) {
+      out_scale[row] = 1.0f;
+    }
+    const uint2 z = make_uint2(0u, 0u);
+    for (int64_t c = tid; c < k8; c += 256) {
+      dst8[c] = z;
+    }
+    return;
+  }
+  const uint4* src8 = reinterpret_cast<const uint4*>(x + row * K);
+  if (k8 <= 256) {
+    float vals[8];
+    float local_max = 0.0f;
+    if (tid < k8) {
+      const uint4 raw = src8[tid];
+      const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&raw);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        vals[i] = w5l_to_f32(b[i]);
+        local_max = fmaxf(local_max, fabsf(vals[i]));
+      }
+    }
+    const float bmax = mk_w2_block_max(local_max);
+    const float scale = fmaxf(bmax / 448.0f, 1.0e-12f);
+    const float inv_s = 1.0f / scale;
+    if (tid == 0) {
+      out_scale[row] = scale;
+    }
+    if (tid < k8) {
+      dst8[tid] = mk_w2_pack8_fp8(vals, inv_s);
+    }
+    return;
+  }
+  float local_max = 0.0f;
+  for (int64_t c = tid; c < k8; c += 256) {
+    const uint4 raw = src8[c];
+    const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      local_max = fmaxf(local_max, fabsf(w5l_to_f32(b[i])));
+    }
+  }
+  const float bmax = mk_w2_block_max(local_max);
+  const float scale = fmaxf(bmax / 448.0f, 1.0e-12f);
+  const float inv_s = 1.0f / scale;
+  if (tid == 0) {
+    out_scale[row] = scale;
+  }
+  for (int64_t c = tid; c < k8; c += 256) {
+    const uint4 raw = src8[c];
+    const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&raw);
+    float vals[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      vals[i] = w5l_to_f32(b[i]);
+    }
+    dst8[c] = mk_w2_pack8_fp8(vals, inv_s);
+  }
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
+    const torch::Tensor& x_bf16) {
+  CHECK_EQ(x_bf16.dim(), 2);
+  CHECK_EQ(x_bf16.scalar_type(), torch::kBFloat16);
+  const torch::Tensor xc = x_bf16.contiguous();
+  const int64_t M = xc.size(0);
+  const int64_t K = xc.size(1);
+  CHECK_EQ(K % 8, 0);
+  const int64_t M_pad = ((M + 15) / 16) * 16;
+  c10::DeviceGuard guard(xc.device());
+  auto out_fp8 =
+      torch::empty({M_pad, K}, xc.options().dtype(torch::kFloat8_e4m3fn));
+  auto out_scale =
+      torch::empty({M_pad, 1}, xc.options().dtype(torch::kFloat32));
+  if (M_pad == 0) {
+    return {std::move(out_fp8), std::move(out_scale)};
+  }
+  const auto stream = current_musa_stream(xc.device());
+  mk_bf16_to_rowwise_fp8_pad16_kernel<<<static_cast<uint32_t>(M_pad),
+                                        256,
+                                        0,
+                                        stream>>>(
+      xc.data_ptr<torch::BFloat16>(),
+      out_fp8.data_ptr<c10::Float8_e4m3fn>(),
+      out_scale.data_ptr<float>(),
+      M,
+      K);
+  check_musa_kernel_launch("v13_mk_bf16_to_rowwise_fp8_pad16");
+  return {std::move(out_fp8), std::move(out_scale)};
+}
+
+namespace {
+
+__global__ void __launch_bounds__(256) mk_swiglu_rowwise_fp8_pad16_kernel(
+    const torch::BFloat16* __restrict__ gate_up,
+    c10::Float8_e4m3fn* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    int64_t valid_rows,
+    int64_t I,
+    float limit) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int tid = threadIdx.x;
+  const int64_t i8 = I >> 3;
+  uint2* dst8 = reinterpret_cast<uint2*>(out_fp8 + row * I);
+  if (row >= valid_rows) {
+    if (tid == 0) {
+      out_scale[row] = 1.0f;
+    }
+    const uint2 z = make_uint2(0u, 0u);
+    for (int64_t c = tid; c < i8; c += 256) {
+      dst8[c] = z;
+    }
+    return;
+  }
+  const uint4* g8 = reinterpret_cast<const uint4*>(gate_up + row * (2 * I));
+  const uint4* u8 = reinterpret_cast<const uint4*>(gate_up + row * (2 * I) + I);
+  if (i8 <= 512) {
+    float act[16];
+    float lmax = 0.0f;
+    int n_chunks = 0;
+    for (int64_t c = tid; c < i8; c += 256) {
+      const uint4 gr = g8[c];
+      const uint4 ur = u8[c];
+      const torch::BFloat16* gb = reinterpret_cast<const torch::BFloat16*>(&gr);
+      const torch::BFloat16* ub = reinterpret_cast<const torch::BFloat16*>(&ur);
+      const int base = n_chunks * 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        float g = w5l_to_f32(gb[i]);
+        float u = w5l_to_f32(ub[i]);
+        if (limit > 0.0f) {
+          g = fminf(g, limit);
+          u = fminf(fmaxf(u, -limit), limit);
+        }
+        const float a = (g / (1.0f + expf(-g))) * u;
+        act[base + i] = a;
+        lmax = fmaxf(lmax, fabsf(a));
+      }
+      n_chunks++;
+    }
+    const float scale = fmaxf(mk_w2_block_max(lmax) / 448.0f, 1.0e-12f);
+    const float inv_s = 1.0f / scale;
+    if (tid == 0) {
+      out_scale[row] = scale;
+    }
+    int ch = 0;
+    for (int64_t c = tid; c < i8; c += 256) {
+      dst8[c] = mk_w2_pack8_fp8(act + ch * 8, inv_s);
+      ch++;
+    }
+    return;
+  }
+  float lmax = 0.0f;
+  for (int64_t c = tid; c < i8; c += 256) {
+    const uint4 gr = g8[c];
+    const uint4 ur = u8[c];
+    const torch::BFloat16* gb = reinterpret_cast<const torch::BFloat16*>(&gr);
+    const torch::BFloat16* ub = reinterpret_cast<const torch::BFloat16*>(&ur);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float g = w5l_to_f32(gb[i]);
+      float u = w5l_to_f32(ub[i]);
+      if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+      }
+      const float a = (g / (1.0f + expf(-g))) * u;
+      lmax = fmaxf(lmax, fabsf(a));
+    }
+  }
+  const float scale = fmaxf(mk_w2_block_max(lmax) / 448.0f, 1.0e-12f);
+  const float inv_s = 1.0f / scale;
+  if (tid == 0) {
+    out_scale[row] = scale;
+  }
+  for (int64_t c = tid; c < i8; c += 256) {
+    const uint4 gr = g8[c];
+    const uint4 ur = u8[c];
+    const torch::BFloat16* gb = reinterpret_cast<const torch::BFloat16*>(&gr);
+    const torch::BFloat16* ub = reinterpret_cast<const torch::BFloat16*>(&ur);
+    float av[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float g = w5l_to_f32(gb[i]);
+      float u = w5l_to_f32(ub[i]);
+      if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+      }
+      av[i] = (g / (1.0f + expf(-g))) * u;
+    }
+    dst8[c] = mk_w2_pack8_fp8(av, inv_s);
+  }
+}
+
+template <typename PosT>
+__global__ void __launch_bounds__(256) mk_out_rope_transpose_bf16_pad16_kernel(
+    const c10::BFloat16* __restrict__ input,  // [T, 64, 512]
+    const PosT* __restrict__ positions,       // [T]
+    const float* __restrict__ table,          // [table_rows, 64]
+    c10::BFloat16* __restrict__ out_bf16,     // [8, T_pad, 4096]
+    int64_t T,
+    int64_t T_pad,
+    int64_t table_rows) {
+  const int64_t bid = static_cast<int64_t>(blockIdx.x);
+  const int64_t g = bid / T_pad;
+  const int64_t t = bid - g * T_pad;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  uint4* dst8 = reinterpret_cast<uint4*>(out_bf16 + (g * T_pad + t) * 4096);
+  if (t >= T) {
+    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    dst8[tid] = z;
+    dst8[tid + 256] = z;
+    return;
+  }
+
+  const int64_t pos = static_cast<int64_t>(positions[t]);
+  const float* tbl = table + ((pos >= 0 && pos < table_rows) ? pos : 0) * 64;
+  const int64_t head = g * 8 + warp;
+  const uint4* src8 =
+      reinterpret_cast<const uint4*>(input + (t * 64 + head) * 512);
+  uint4* dst_h8 = dst8 + warp * 64;
+
+  dst_h8[lane] = src8[lane];
+  uint4 r1 = src8[32 + lane];
+  const int32_t col1_base = 256 + (lane << 3);
+  if (col1_base >= 448) {
+    const int32_t pair0 = (col1_base - 448) >> 1;
+    c10::BFloat16* b1 = reinterpret_cast<c10::BFloat16*>(&r1);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float x = w5l_to_f32(b1[2 * p]);
+      const float y = w5l_to_f32(b1[2 * p + 1]);
+      const float c = tbl[pair0 + p];
+      const float s = -tbl[32 + pair0 + p];
+      b1[2 * p] = w5l_to_bf16(x * c - y * s);
+      b1[2 * p + 1] = w5l_to_bf16(y * c + x * s);
+    }
+  }
+  dst_h8[32 + lane] = r1;
+}
+
+struct MkGrpPtrs8 {
+  const c10::BFloat16* p[8];
+};
+
+__global__ void __launch_bounds__(256)
+    mk_grouped_ptrs_transpose_rowwise_fp8_pad16_kernel(
+        MkGrpPtrs8 ptrs,
+        c10::Float8_e4m3fn* __restrict__ out_fp8,  // [T_pad, 8192]
+        float* __restrict__ out_scale,             // [T_pad]
+        int64_t T,
+        int64_t T_pad) {
+  const int64_t t = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  uint2* dst8 = reinterpret_cast<uint2*>(out_fp8 + t * 8192);
+  if (t >= T) {
+    const uint2 z = make_uint2(0u, 0u);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      dst8[tid + j * 256] = z;
+    }
+    if (tid == 0) {
+      out_scale[t] = 1.0f;
+    }
+    return;
+  }
+
+  const uint4* src8 = reinterpret_cast<const uint4*>(ptrs.p[warp] + t * 1024);
+  float v[4][8];
+  float local_max = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint4 r = src8[j * 32 + lane];
+    const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&r);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      v[j][i] = w5l_to_f32(b[i]);
+      local_max = fmaxf(local_max, fabsf(v[j][i]));
+    }
+  }
+
+  const float bmax = mk_w2_block_max(local_max);
+  const float scale = fmaxf(bmax / 448.0f, 1.0e-12f);
+  const float inv_s = 1.0f / scale;
+  if (tid == 0) {
+    out_scale[t] = scale;
+  }
+
+  uint2* dst_g8 = dst8 + warp * 128;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    dst_g8[j * 32 + lane] = mk_w2_pack8_fp8(v[j], inv_s);
+  }
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor> v13_mk_swiglu_rowwise_fp8_pad16(
+    const torch::Tensor& gate_up_bf16,
+    int64_t valid_rows,
+    double limit) {
+  CHECK_EQ(gate_up_bf16.dim(), 2);
+  const torch::Tensor gc = gate_up_bf16.contiguous();
+  const int64_t I = gc.size(1) / 2;
+  CHECK_EQ(I * 2, gc.size(1));
+  CHECK_EQ(I % 8, 0);
+  CHECK_LE(valid_rows, gc.size(0));
+  const int64_t M_pad = ((valid_rows + 15) / 16) * 16;
+  c10::DeviceGuard guard(gc.device());
+  auto out_fp8 =
+      torch::empty({M_pad, I}, gc.options().dtype(torch::kFloat8_e4m3fn));
+  auto out_scale =
+      torch::empty({M_pad, 1}, gc.options().dtype(torch::kFloat32));
+  if (M_pad == 0) {
+    return {std::move(out_fp8), std::move(out_scale)};
+  }
+  const auto stream = current_musa_stream(gc.device());
+  mk_swiglu_rowwise_fp8_pad16_kernel<<<static_cast<uint32_t>(M_pad),
+                                       256,
+                                       0,
+                                       stream>>>(
+      gc.data_ptr<torch::BFloat16>(),
+      out_fp8.data_ptr<c10::Float8_e4m3fn>(),
+      out_scale.data_ptr<float>(),
+      valid_rows,
+      I,
+      static_cast<float>(limit));
+  check_musa_kernel_launch("v13_mk_swiglu_rowwise_fp8_pad16");
+  return {std::move(out_fp8), std::move(out_scale)};
+}
+
+torch::Tensor v13_mk_out_rope_transpose_bf16_pad16(
+    const torch::Tensor& attention,
+    const torch::Tensor& positions,
+    const torch::Tensor& table) {
+  CHECK_EQ(attention.dim(), 3);
+  CHECK_EQ(attention.size(1), 64);
+  CHECK_EQ(attention.size(2), 512);
+  CHECK_EQ(table.size(1), 64);
+  const torch::Tensor ac = attention.contiguous();
+  const torch::Tensor pc = positions.contiguous();
+  const torch::Tensor tc = table.contiguous();
+  const int64_t T = ac.size(0);
+  const int64_t T_pad = ((T + 15) / 16) * 16;
+  c10::DeviceGuard guard(ac.device());
+  auto out = torch::empty({8, T_pad, 4096}, ac.options());
+  if (T_pad == 0) {
+    return out;
+  }
+  const auto stream = current_musa_stream(ac.device());
+  const uint32_t grid = static_cast<uint32_t>(8 * T_pad);
+  if (pc.scalar_type() == torch::kInt32) {
+    mk_out_rope_transpose_bf16_pad16_kernel<int32_t>
+        <<<grid, 256, 0, stream>>>(ac.data_ptr<c10::BFloat16>(),
+                                   pc.data_ptr<int32_t>(),
+                                   tc.data_ptr<float>(),
+                                   out.data_ptr<c10::BFloat16>(),
+                                   T,
+                                   T_pad,
+                                   tc.size(0));
+  } else {
+    mk_out_rope_transpose_bf16_pad16_kernel<int64_t>
+        <<<grid, 256, 0, stream>>>(ac.data_ptr<c10::BFloat16>(),
+                                   pc.data_ptr<int64_t>(),
+                                   tc.data_ptr<float>(),
+                                   out.data_ptr<c10::BFloat16>(),
+                                   T,
+                                   T_pad,
+                                   tc.size(0));
+  }
+  check_musa_kernel_launch("v13_mk_out_rope_transpose_bf16_pad16");
+  return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor>
+v13_mk_grouped_transpose_rowwise_fp8_pad16(const torch::Tensor& low_grouped,
+                                           int64_t valid_rows) {
+  CHECK_EQ(low_grouped.dim(), 3);
+  CHECK_EQ(low_grouped.size(0), 8);
+  CHECK_EQ(low_grouped.size(2), 1024);
+  const torch::Tensor lc = low_grouped.contiguous();
+  const int64_t T_pad = lc.size(1);
+  CHECK_EQ(T_pad % 16, 0);
+  CHECK_LE(valid_rows, T_pad);
+  c10::DeviceGuard guard(lc.device());
+  MkGrpPtrs8 ptrs;
+  const c10::BFloat16* base = lc.data_ptr<c10::BFloat16>();
+  const int64_t group_stride = T_pad * 1024;
+  for (int g = 0; g < 8; ++g) {
+    ptrs.p[g] = base + static_cast<int64_t>(g) * group_stride;
+  }
+  auto out_fp8 =
+      torch::empty({T_pad, 8192}, lc.options().dtype(torch::kFloat8_e4m3fn));
+  auto out_scale =
+      torch::empty({T_pad, 1}, lc.options().dtype(torch::kFloat32));
+  if (T_pad == 0) {
+    return {std::move(out_fp8), std::move(out_scale)};
+  }
+  const auto stream = current_musa_stream(lc.device());
+  mk_grouped_ptrs_transpose_rowwise_fp8_pad16_kernel<<<static_cast<uint32_t>(
+                                                           T_pad),
+                                                       256,
+                                                       0,
+                                                       stream>>>(
+      ptrs,
+      out_fp8.data_ptr<c10::Float8_e4m3fn>(),
+      out_scale.data_ptr<float>(),
+      valid_rows,
+      T_pad);
+  check_musa_kernel_launch("v13_mk_grouped_transpose_rowwise_fp8_pad16");
+  return {std::move(out_fp8), std::move(out_scale)};
 }
 
 }  // namespace xllm::kernel::musa

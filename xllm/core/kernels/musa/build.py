@@ -208,6 +208,7 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
                 for name in ("build.py", "aot_config.py", "aot_bundle.py", "fmha_fwd_fp8_contig_gqa6_gate_quant.mu")
             }
         ),
+        "dsv41_aot_sources_sha256": _hash_tree(Path(__file__).parent / "deepseek_v41/aot"),
         "fused_moe_source_sha256": _hash_input(Path(__file__).parent / "triton_kernel/fused_moe.py"),
         "profile": PROFILE,
         "operators": OPERATOR_RECIPES,
@@ -379,8 +380,13 @@ def _build_qsa_prefill_operator(recipe: dict[str, Any], source: Path, library: P
     match = matches[0]
     copy_start = text.index("\n", match.start()) + 1
     synchronized = f"{match['indent']}T.sync_threads({barrier_id}, {threads})\n"
+    patched = text[:copy_start] + synchronized + text[copy_start:]
+    # Honor TILELANG_DEFAULT_TARGET (MP31) when no MUSA device is visible during AOT.
+    patched, target_replacements = re.subn(r'target\s*=\s*"musa"', "target=None", patched)
+    if target_replacements == 0:
+        raise RuntimeError(f'{source}: expected target="musa" in QSA TileLang decorators')
     staged_source = library.parent / "qsa_core_qinit.py"
-    aot_bundle.write_if_changed(staged_source, text[:copy_start] + synchronized + text[copy_start:])
+    aot_bundle.write_if_changed(staged_source, patched)
     spec = importlib.util.spec_from_file_location("mate.qsa_kernels.tilelang.qsa_core_qinit", staged_source)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load the QSA prefill compiler source: {staged_source}")
@@ -484,6 +490,294 @@ def _metadata_spec(recipe: dict[str, Any]) -> Any:
     return dataclasses.replace(original, sources=list(sources), generated_sources=sources)
 
 
+_PAGED_MQA_SOURCE = r"""#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/error.h>
+#include <tvm/ffi/extra/c_env_api.h>
+#include <tvm/ffi/extra/musa/device_guard.h>
+#include <tvm/ffi/function.h>
+#include <musa_runtime.h>
+#include <mutlass/device_kernel.h>
+#include <cstdint>
+#include "dsv41_mp31_bf16_paged_mqa.hpp"
+#include "op_utils.hpp"
+
+namespace ffi = tvm::ffi;
+using namespace mute;
+
+void @FUNCTION@(ffi::TensorView q,
+             ffi::TensorView index_cache,
+             ffi::TensorView block_table,
+             ffi::TensorView head_weights,
+             ffi::TensorView positions,
+             ffi::TensorView cand_mask,
+             ffi::TensorView out_logits,
+             int64_t committed,
+             int64_t ratio,
+             int64_t has_cand,
+             int64_t pos_is_i64,
+             int64_t bt_is_i64,
+             int64_t groups_per_req,
+             int64_t num_mps) {
+  constexpr uint32_t kNextN = @NEXT_N@;
+  constexpr uint32_t kNumHeads = 32;
+  constexpr uint32_t kHeadDim = 128;
+  constexpr uint32_t kBlockKV = 64;
+  constexpr uint32_t kNumWS = 4;
+  constexpr uint32_t kStagesQ = 2;
+  constexpr uint32_t kStagesK = 2;
+  constexpr bool kExact = false;
+
+  const int32_t total_q = static_cast<int32_t>(q.size(0));
+  const int32_t batch_size = total_q / static_cast<int32_t>(kNextN);
+  const int32_t num_pages = static_cast<int32_t>(index_cache.size(0));
+  const int32_t page_size = static_cast<int32_t>(index_cache.size(1));
+  const int32_t num_kv_blocks = num_pages * (page_size / static_cast<int32_t>(kBlockKV));
+  const int32_t max_pages = static_cast<int32_t>(block_table.size(1));
+
+  using Element = mutlass::bfloat16_t;
+  auto stride_q = make_stride(int64_t(kHeadDim), _1{});
+  auto stride_k = make_stride(int64_t(kHeadDim), _1{}, int64_t(kBlockKV) * int64_t(kHeadDim));
+  auto stride_bt = make_stride(int64_t(block_table.stride(0)), _1{});
+  auto stride_logits = make_stride(int64_t(out_logits.stride(0)), _1{});
+
+  using Kernel = xllm::dsv41::paged_mqa::Mp31Bf16PagedMqaLogits<
+      kNextN, kNumHeads, kHeadDim, kBlockKV, kNumWS, kStagesQ, kStagesK, kExact,
+      decltype(stride_q), decltype(stride_k), decltype(stride_bt), decltype(stride_logits)>;
+
+  typename Kernel::Arguments args = {
+      .ptr_q = static_cast<Element const*>(q.data_ptr()),
+      .stride_q = stride_q,
+      .ptr_k = static_cast<Element const*>(index_cache.data_ptr()),
+      .stride_k = stride_k,
+      .ptr_hw_bf16 = static_cast<uint16_t const*>(head_weights.data_ptr()),
+      .ptr_pos_i64 = pos_is_i64 ? static_cast<int64_t const*>(positions.data_ptr()) : nullptr,
+      .ptr_pos_i32 = pos_is_i64 ? nullptr : static_cast<int32_t const*>(positions.data_ptr()),
+      .ptr_cand = has_cand ? static_cast<uint8_t const*>(cand_mask.data_ptr()) : nullptr,
+      .ptr_bt_i32 = bt_is_i64 ? nullptr : static_cast<int32_t const*>(block_table.data_ptr()),
+      .ptr_bt_i64 = bt_is_i64 ? static_cast<int64_t const*>(block_table.data_ptr()) : nullptr,
+      .stride_block_table = stride_bt,
+      .ptr_logits = static_cast<float*>(out_logits.data_ptr()),
+      .stride_logits = stride_logits,
+      .batch_size = batch_size,
+      .groups_per_req = static_cast<int32_t>(groups_per_req),
+      .num_kv_blocks_total = num_kv_blocks,
+      .committed = static_cast<int32_t>(committed),
+      .max_pages = max_pages,
+      .ratio = static_cast<int32_t>(ratio),
+      .page_size = page_size,
+  };
+
+  TVM_FFI_ICHECK(ratio > 0 && groups_per_req > 0 && num_mps > 0);
+  TVM_FFI_ICHECK(page_size > 0 && page_size % 64 == 0);
+  TVM_FFI_ICHECK(total_q % kNextN == 0);
+  check_mp31(q.device(), "dsv41_bf16_paged_mqa");
+  ffi::MUSADeviceGuard device_guard(q.device().device_id);
+  musaStream_t stream = get_stream(q.device());
+  auto params = Kernel::to_underlying_arguments(args);
+  mutlass::device_kernel<Kernel>
+      <<<static_cast<uint32_t>(num_mps), Kernel::MaxThreadsPerBlock, Kernel::SharedStorageSize, stream>>>(params);
+  MATE_CHECK_MUSA_KERNEL_LAUNCH();
+}
+
+"""
+
+
+def _dsv41_aot_include_paths() -> list[Path]:
+    from mate.jit import env as jit_env
+
+    paths = [
+        Path(__file__).parent / "deepseek_v41/aot",
+        Path(jit_env.MATE_INCLUDE_DIR),
+        Path(jit_env.MUTLASS_INCLUDE_DIR),
+        Path(jit_env.MATE_CSRC_DIR),
+    ]
+    include = Path(jit_env.MATE_CSRC_DIR) / "include"
+    if include.is_dir():
+        paths.append(include)
+    return paths
+
+
+def _dsv41_w4a8_source(
+    function: str,
+    parameters: str,
+    block_m: int,
+    block_n: int,
+    stages_b: int,
+    stages_a: int,
+    scheduler_group: int,
+    ragged: bool,
+    fused: bool,
+    kind: str,
+) -> str:
+    gemm_type = "MGroupedContiguous" if ragged else "MGroupedMasked"
+    guard = kind != "dsv41_w4a8_masked_gemm" or block_m == 32 or stages_b == 4
+    live_epilogue = ragged and (fused or block_m == 16)
+    boolean = lambda value: "true" if value else "false"
+    dim = (
+        "const int64_t m = a.size(0), k = a.size(1), groups = b.size(0), n = b.size(1);"
+        if ragged
+        else "const int64_t groups = a.size(0), m = a.size(1), k = a.size(2), n = b.size(1);"
+    )
+    strides = (
+        "auto stride_a = make_stride(a.stride(0), _1{}, m * a.stride(0));\n"
+        "auto stride_scale_a = make_stride(scale_a.stride(0), _1{}, m * scale_a.stride(0));\n"
+        "auto stride_d = make_stride(d.stride(0), _1{}, m * d.stride(0));"
+        if ragged
+        else "auto stride_a = make_stride(a.stride(1), _1{}, a.stride(0));\n"
+        "auto stride_scale_a = make_stride(scale_a.stride(1), _1{}, scale_a.stride(0));\n"
+        "auto stride_d = make_stride(d.stride(1), _1{}, d.stride(0));"
+    )
+    live = (
+        "args.ptr_live_m = opt_live_m.has_value() ? "
+        "reinterpret_cast<int32_t const*>(opt_live_m.value().data_ptr()) : nullptr;"
+        if ragged
+        else ""
+    )
+    activation = (
+        "args.limit = static_cast<float>(limit); args.inv_scale = static_cast<float>(inv_scale);" if fused else ""
+    )
+    masked = "labels" if ragged else "masked_m"
+    expected = "m" if ragged else "expected_m"
+    tile_groups = "static_cast<int64_t>(1)" if ragged else "groups"
+    element_d = "mutlass::float_e4m3_t" if fused else "mutlass::bfloat16_t"
+    return f'''#include <algorithm>
+#include <cstdint>
+#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/error.h>
+#include <tvm/ffi/extra/musa/device_guard.h>
+#include <tvm/ffi/function.h>
+#include <mutlass/bfloat16.h>
+#include <mutlass/device_kernel.h>
+#include <mutlass/float8.h>
+#include <mutlass/kernel_hardware_info.h>
+#include <mute/tensor.hpp>
+#include "dsv41_mp31_w4a8_gemm.hpp"
+#include "op_utils.hpp"
+namespace ffi = tvm::ffi;
+void {function}({parameters}) {{
+  using namespace mute;
+  using A = mutlass::float_e4m3_t;
+  using B = mute::int4_t;
+  using D = {element_d};
+  using Tile = mute::Shape<mute::Int<{block_m}>, mute::Int<{block_n}>, mute::Int<256>>;
+  using Kernel = xllm::dsv41::Mp31MixedDtypeMoeGEMMS4FP8<A, B, float, mutlass::bfloat16_t, D, Tile,
+      {stages_b}, {stages_a}, {scheduler_group}, mate::deep_gemm::GemmType::{gemm_type},
+      {boolean(fused)}, {boolean(guard)}, {boolean(live_epilogue)}>;
+  {dim}
+  if (groups == 0 || m == 0 || n == 0 || k == 0) {{ return; }}
+  {strides}
+  auto stride_b = make_stride(b.stride(1) * 2, _1{{}}, b.stride(0) * 2);
+  auto stride_scale_b = make_stride(scale_b.stride(1), _1{{}}, scale_b.stride(0));
+  check_mp31(a.device(), "{function}");
+  ffi::MUSADeviceGuard device_guard(a.device().device_id);
+  const int mp_count = mutlass::KernelHardwareInfo::query_device_multiprocessor_count();
+  const int64_t m_blocks = (m + {block_m} - 1) / {block_m};
+  const int64_t n_blocks = (n + {block_n} - 1) / {block_n};
+  const int64_t total_tiles = {tile_groups} * m_blocks * n_blocks;
+  const int64_t max_grid = std::max<int64_t>(1, std::min<int64_t>(total_tiles, static_cast<int64_t>(65535)));
+  const int launch_num_mps = static_cast<int>(
+      num_mps > 0 ? std::min<int64_t>(num_mps, max_grid)
+                  : std::min<int64_t>(mp_count, max_grid));
+  musaStream_t stream = get_stream(a.device());
+  typename Kernel::Arguments args{{}};
+  args.ptr_a = reinterpret_cast<A const*>(a.data_ptr());
+  args.ptr_b = reinterpret_cast<B const*>(b.data_ptr());
+  args.ptr_scale_a = reinterpret_cast<float const*>(scale_a.data_ptr());
+  args.ptr_scale_b = reinterpret_cast<mutlass::bfloat16_t const*>(scale_b.data_ptr());
+  args.ptr_d = reinterpret_cast<D*>(d.data_ptr());
+  args.ptr_masked_m = reinterpret_cast<int32_t const*>({masked}.data_ptr());
+  {live}
+  args.stride_a = stride_a; args.stride_b = stride_b;
+  args.stride_scale_a = stride_scale_a; args.stride_scale_b = stride_scale_b; args.stride_d = stride_d;
+  args.m = static_cast<int>(m); args.n = static_cast<int>(n); args.k = static_cast<int>(k);
+  args.num_groups = static_cast<int>(groups); args.expected_m = static_cast<int>({expected});
+  args.num_mps = launch_num_mps;
+  {activation}
+  auto params = Kernel::to_underlying_arguments(args);
+  dim3 grid = Kernel::get_grid_shape(params);
+  mutlass::device_kernel<Kernel><<<grid, Kernel::MaxThreadsPerBlock, Kernel::SharedStorageSize, stream>>>(params);
+  MATE_CHECK_MUSA_KERNEL_LAUNCH();
+}}
+'''
+
+
+def _dsv41_multi_spec(recipe: dict[str, Any]) -> Any:
+    from mate.jit import env as jit_env
+    from mate.jit.core import gen_jit_spec
+    from mate.jit.utils import TVM_HEADER
+
+    kind = recipe["kind"]
+    name = recipe["function"]
+    tensor = "ffi::TensorView"
+    optional = "ffi::Optional<ffi::TensorView>"
+    i64 = "int64_t"
+    floating = "double"
+    common = [(tensor, name) for name in ("a", "scale_a", "b", "scale_b", "d")]
+    variants = {
+        "dsv41_w4a8_masked_gemm": [(16, 256, 4, 2, 1), (32, 256, 3, 3, 4), (16, 128, 5, 5, 4), (16, 256, 3, 3, 4)],
+        "dsv41_w4a8_masked_gu_swiglu": [(16, 128, 5, 5, 4), (16, 256, 4, 2, 4), (32, 256, 3, 3, 4)],
+        "dsv41_w4a8_ragged_gu_swiglu": [(16, 128, 5, 5, 4), (16, 256, 4, 2, 4), (32, 256, 3, 3, 4)],
+        "dsv41_w4a8_ragged_dn": [(16, 256, 4, 2, 1), (32, 256, 3, 3, 4)],
+        "dsv41_bf16_paged_mqa": [1, 2],
+    }
+    paged = kind == "dsv41_bf16_paged_mqa"
+    ragged = "ragged" in kind
+    fused = "swiglu" in kind
+    if paged:
+        params = [
+            (tensor, n)
+            for n in ("q", "index_cache", "block_table", "head_weights", "positions", "cand_mask", "out_logits")
+        ]
+        params += [
+            (i64, n) for n in ("committed", "ratio", "has_cand", "pos_is_i64", "bt_is_i64", "groups_per_req", "num_mps")
+        ]
+        selector = "next_n"
+    else:
+        params = common + [(tensor, "labels" if ragged else "masked_m")]
+        params += [(optional, "opt_live_m")] if ragged else [(i64, "expected_m")]
+        params += [(i64, "num_mps")]
+        if fused:
+            params += [(floating, "limit"), (floating, "inv_scale")]
+        selector = "variant_id"
+    declarations = []
+    cases = []
+    sources = {}
+    arguments = ", ".join(n for _, n in params)
+    parameter_text = ", ".join(f"{t} {n}" for t, n in params)
+    for index, variant in enumerate(variants[kind]):
+        value = variant if paged else index
+        helper = f"{name}_variant_{value}"
+        declarations.append(f"void {helper}({parameter_text});")
+        cases.append(f"    case {value}: {helper}({arguments}); return;")
+        path = jit_env.MATE_GEN_SRC_DIR / f"{helper}.mu"
+        if paged:
+            source = _PAGED_MQA_SOURCE.replace("@FUNCTION@", helper).replace("@NEXT_N@", str(value))
+        else:
+            m, n, stages_b, stages_a, groups = variant
+            source = _dsv41_w4a8_source(helper, parameter_text, m, n, stages_b, stages_a, groups, ragged, fused, kind)
+        sources[path] = source
+    dispatcher = jit_env.MATE_GEN_SRC_DIR / f"{name}_dispatcher.cpp"
+    sources[dispatcher] = (
+        "#include <cstdint>\n#include <tvm/ffi/container/tensor.h>\n#include <tvm/ffi/function.h>\n"
+        "#include <tvm/ffi/error.h>\n"
+        + TVM_HEADER
+        + "\nnamespace ffi = tvm::ffi;\n"
+        + "\n".join(declarations)
+        + f"\nvoid {name}({parameter_text}, int64_t {selector}) {{\n"
+        + f"  switch ({selector}) {{\n"
+        + "\n".join(cases)
+        + '\n    default: TVM_FFI_THROW(ValueError) << "Invalid DSV41 kernel variant";\n  }\n}\n'
+        + f"TVM_FFI_DLL_EXPORT_TYPED_FUNC({name}, {name});\n"
+    )
+    spec = gen_jit_spec(
+        name=recipe["name"],
+        sources=list(sources),
+        extra_cuda_cflags=["-Od3", "-O3", "-std=c++17"],
+        extra_include_paths=_dsv41_aot_include_paths(),
+    )
+    return dataclasses.replace(spec, generated_sources=sources)
+
+
 def _attention_cache_specs(workspace: Path) -> list[Any]:
     from mate.jit import env as jit_env
     from mate.jit.attention.fmha.fmha_fwd import gen_fmha_fwd_spec
@@ -520,10 +814,32 @@ def _build_mate_operators(
         recipe
         for recipe in OPERATOR_RECIPES
         if recipe["kind"] in (*generators, "fp8_gate_quant_forward", "metadata", "bmm", "moe_gemm")
+        or recipe["kind"].startswith("dsv41_")
     ]
     for recipe in mate_recipes:
         config = {**recipe["config"], "func_name": recipe["name"]}
-        if recipe["kind"] == "moe_gemm":
+        if recipe["kind"] in (
+            "dsv41_w4a8_masked_gemm",
+            "dsv41_w4a8_masked_gu_swiglu",
+            "dsv41_w4a8_ragged_gu_swiglu",
+            "dsv41_w4a8_ragged_dn",
+            "dsv41_bf16_paged_mqa",
+        ):
+            original = _dsv41_multi_spec(recipe)
+        elif recipe["kind"].startswith("dsv41_"):
+            if recipe["kind"] == "dsv41_fp8_mqa_logits_out":
+                from mate.jit.gemm.deep_gemm.deep_gemm_utils import DEEP_GEMM_CUDA_FLAGS
+
+                flags = [*DEEP_GEMM_CUDA_FLAGS, "-fno-signed-zeros"]
+            else:
+                flags = ["-O3", "-std=c++17"]
+            original = gen_jit_spec(
+                name=recipe["name"],
+                sources=[Path(__file__).parent / "deepseek_v41/aot" / f"{recipe['kind']}.mu"],
+                extra_cuda_cflags=flags,
+                extra_include_paths=_dsv41_aot_include_paths(),
+            )
+        elif recipe["kind"] == "moe_gemm":
             original, kernel = _moe_gemm_spec(recipe)
             assets[recipe["name"]] = {"kernel.o": kernel}
         elif recipe["kind"] == "bmm":

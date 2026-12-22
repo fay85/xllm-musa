@@ -4,6 +4,7 @@ cc_test(
   NAME musa_ops_api_test
   SRCS ops_api_test.cpp
   DEPS :kernels :platform :config torch_musa GTest::gtest_main glog::glog
+  ENVIRONMENT "FLASHINFER_OPS_PATH=$<TARGET_FILE_DIR:xllm>/musa_ops"
   RUN_SERIAL
 )
 target_link_libraries(musa_ops_api_test PRIVATE

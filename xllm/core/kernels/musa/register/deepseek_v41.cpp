@@ -322,6 +322,84 @@ std::tuple<torch::Tensor, torch::Tensor> ds_v41_w4a8_masked_gemm_swiglu_fp8(
   return std::make_tuple(std::move(result->first), std::move(result->second));
 }
 
+torch::Tensor ds_v41_vit_add_bias_rmsnorm_inplace(
+    torch::Tensor x,
+    const torch::Tensor& bias_bf16,
+    const torch::Tensor& weight_fp32,
+    double eps) {
+  return v13_vit_add_bias_rmsnorm_inplace(x, bias_bf16, weight_fp32, eps);
+}
+
+torch::Tensor ds_v41_mk_vit_add_rmsnorm_inplace(
+    torch::Tensor x,
+    const torch::Tensor& add_bf16,
+    const torch::Tensor& weight_fp32,
+    double eps) {
+  return v13_mk_vit_add_rmsnorm_inplace(x, add_bf16, weight_fp32, eps);
+}
+
+void ds_v41_w4a8_prewarm_zero_ids(const torch::Tensor& device_anchor) {
+  deepseek_v41_w4a8_prewarm_zero_ids(device_anchor.device());
+}
+
+torch::Tensor ds_v41_w4a8_masked_gemm(const torch::Tensor& input,
+                                      const torch::Tensor& input_scale,
+                                      const torch::Tensor& weight,
+                                      const torch::Tensor& weight_scale,
+                                      const torch::Tensor& counts,
+                                      const std::string& library_path,
+                                      bool per_token_scale) {
+  return deepseek_v41_w4a8_masked_gemm(input,
+                                       input_scale,
+                                       weight,
+                                       weight_scale,
+                                       counts,
+                                       library_path,
+                                       per_token_scale,
+                                       /*allow_small_tile=*/true,
+                                       /*small_tile_mode=*/0);
+}
+
+torch::Tensor ds_v41_local_penalty_topk_bf16(
+    const torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const std::optional<torch::Tensor>& unique_token_ids,
+    const std::optional<torch::Tensor>& unique_token_counts,
+    const std::optional<torch::Tensor>& unique_token_ids_lens,
+    const std::optional<torch::Tensor>& frequency_penalties,
+    const std::optional<torch::Tensor>& presence_penalties,
+    const std::optional<torch::Tensor>& repetition_penalties,
+    const std::optional<torch::Tensor>& temperatures) {
+  const torch::Tensor empty;
+  return v13_local_penalty_topk_bf16(local_logits,
+                                     vocab_offset,
+                                     k_out,
+                                     unique_token_ids.value_or(empty),
+                                     unique_token_counts.value_or(empty),
+                                     unique_token_ids_lens.value_or(empty),
+                                     frequency_penalties.value_or(empty),
+                                     presence_penalties.value_or(empty),
+                                     repetition_penalties.value_or(empty),
+                                     temperatures.value_or(empty));
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+ds_v41_merge_topk_topp_sample(const torch::Tensor& gathered,
+                              const std::optional<torch::Tensor>& top_k,
+                              const std::optional<torch::Tensor>& top_p,
+                              const std::optional<torch::Tensor>& do_sample,
+                              const std::optional<torch::Tensor>& uniform_rand,
+                              int64_t rng_seed) {
+  const torch::Tensor empty;
+  return v13_merge_topk_topp_sample(gathered,
+                                    top_k.value_or(empty),
+                                    top_p.value_or(empty),
+                                    do_sample.value_or(empty),
+                                    uniform_rand.value_or(empty),
+                                    static_cast<uint64_t>(rng_seed));
+}
+
 torch::Tensor ds_v41_sqmma_indexer_score_paged(
     const torch::Tensor& query,
     const torch::Tensor& index_cache,
@@ -729,9 +807,43 @@ void register_deepseek_v41_def(torch::Library& registry) {
   registry.def("deepseek_v41_vit_bhsd_to_shd", &v13_vit_bhsd_to_shd);
   registry.def("deepseek_v41_vit_qkv_rope_split", &v13_vit_qkv_rope_split);
   registry.def("deepseek_v41_vit_rmsnorm", &v13_vit_rmsnorm);
+  registry.def("deepseek_v41_vit_add_bias_rmsnorm_inplace",
+               &ds_v41_vit_add_bias_rmsnorm_inplace);
+  registry.def("deepseek_v41_mk_vit_add_rmsnorm_inplace",
+               &ds_v41_mk_vit_add_rmsnorm_inplace);
   registry.def("deepseek_v41_vit_swiglu", &v13_vit_swiglu);
   registry.def("deepseek_v41_w4a8_combine", &deepseek_v41_w4a8_combine);
-  registry.def("deepseek_v41_w4a8_masked_gemm", &deepseek_v41_w4a8_masked_gemm);
+  registry.def("deepseek_v41_w4a8_masked_gemm", &ds_v41_w4a8_masked_gemm);
+  registry.def("deepseek_v41_w4a8_prewarm_zero_ids",
+               &ds_v41_w4a8_prewarm_zero_ids);
+  registry.def("deepseek_v41_w4a8_forward_raw_ragged_decode",
+               &deepseek_v41_w4a8_forward_raw_ragged_decode);
+  registry.def("deepseek_v41_mk_bf16_to_rowwise_fp8_pad16",
+               &v13_mk_bf16_to_rowwise_fp8_pad16);
+  registry.def("deepseek_v41_mk_swiglu_rowwise_fp8_pad16",
+               &v13_mk_swiglu_rowwise_fp8_pad16);
+  registry.def("deepseek_v41_mk_out_rope_transpose_bf16_pad16",
+               &v13_mk_out_rope_transpose_bf16_pad16);
+  registry.def("deepseek_v41_mk_grouped_transpose_rowwise_fp8_pad16",
+               &v13_mk_grouped_transpose_rowwise_fp8_pad16);
+  registry.def("deepseek_v41_mk_u8_to_bf16_norm_lut",
+               &v13_mk_u8_to_bf16_norm_lut);
+  registry.def("deepseek_v41_w9q_sqmma_qb_rope_m16",
+               &v13_w9q_sqmma_qb_rope_m16);
+  registry.def("deepseek_v41_w9s_sqmma_idx_qb_bf16",
+               &v13_w9s_sqmma_idx_qb_bf16);
+  registry.def("deepseek_v41_w9t_sqmma_qkva_norm_rope_bf16",
+               &v13_w9t_sqmma_qkva_norm_rope_bf16);
+  registry.def("deepseek_v41_w9t_sqmma_woa_bf16", &v13_w9t_sqmma_woa_bf16);
+  registry.def("deepseek_v41_w9t_sqmma_ob_bf16", &v13_w9t_sqmma_ob_bf16);
+  registry.def("deepseek_v41_prefill_pack_fp8_gate_u8",
+               &deepseek_v41_prefill_pack_fp8_gate_u8);
+  registry.def("deepseek_v41_prefill_unpack_fp8_gate_u8",
+               &deepseek_v41_prefill_unpack_fp8_gate_u8);
+  registry.def("deepseek_v41_local_penalty_topk_bf16",
+               &ds_v41_local_penalty_topk_bf16);
+  registry.def("deepseek_v41_merge_topk_topp_sample",
+               &ds_v41_merge_topk_topp_sample);
   registry.def("deepseek_v4_gate_bf16_fp32", &deepseek_v4_gate_bf16_fp32);
   registry.def("deepseek_v4_hc_post", &deepseek_v4_hc_post);
   registry.def("deepseek_v4_hc_pre_combine", &deepseek_v4_hc_pre_combine);

@@ -46,7 +46,9 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& weight_scale,
                                             const torch::Tensor& counts,
                                             const std::string& library_path,
-                                            bool per_token_scale = false);
+                                            bool per_token_scale = false,
+                                            bool allow_small_tile = false,
+                                            int64_t small_tile_mode = 0);
 
 void deepseek_v41_w4a8_prewarm_const_scale(const torch::Device& device,
                                            double scale_val);
@@ -61,13 +63,52 @@ deepseek_v41_w4a8_masked_gemm_swiglu_fp8(const torch::Tensor& input,
                                          double down_input_scale,
                                          int64_t small_tile_mode = 0);
 
-torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
-                                             const torch::Tensor& input_scale,
-                                             const torch::Tensor& weight,
-                                             const torch::Tensor& weight_scale,
-                                             const torch::Tensor& labels,
-                                             const std::string& directory,
-                                             int64_t alignment = 128);
+torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const torch::Tensor& labels,
+    double limit,
+    double down_input_scale,
+    int64_t alignment = 16,
+    const torch::Tensor& live_m = torch::Tensor(),
+    const torch::Tensor& out_buf = torch::Tensor());
+
+torch::Tensor deepseek_v41_ragged_s4fp8_gemm(
+    const torch::Tensor& input,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const torch::Tensor& labels,
+    const std::string& directory,
+    int64_t alignment = 128,
+    const torch::Tensor& live_m = torch::Tensor(),
+    const torch::Tensor& out_buf = torch::Tensor());
+
+void deepseek_v41_w4a8_prewarm_zero_ids(const torch::Device& device);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t>
+deepseek_v41_w4a8_forward_raw_ragged_decode(const torch::Tensor& input,
+                                            const torch::Tensor& expert_ids,
+                                            const torch::Tensor& gate_up,
+                                            const torch::Tensor& gate_scale,
+                                            const torch::Tensor& down,
+                                            const torch::Tensor& down_scale,
+                                            int64_t first_expert,
+                                            double input_scale,
+                                            double activation_scale,
+                                            double limit);
+
+torch::Tensor deepseek_v41_prefill_pack_fp8_gate_u8(
+    const torch::Tensor& fp8_u8,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& expert_ids);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_prefill_unpack_fp8_gate_u8(const torch::Tensor& packed_all,
+                                        int64_t hidden,
+                                        int64_t topk);
 
 torch::Tensor deepseek_v41_pack_gather_fp8(const torch::Tensor& input,
                                            double input_scale);

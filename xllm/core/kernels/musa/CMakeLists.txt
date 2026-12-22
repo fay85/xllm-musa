@@ -44,6 +44,16 @@ add_custom_command(OUTPUT "${_MUSA_OPS_STAMP}"
   BYPRODUCTS "${_MUSA_OPS_HEADER}"
   DEPFILE "${_MUSA_OPS_DEPFILE}"
   DEPENDS build.py aot_config.py aot_bundle.py fmha_fwd_fp8_contig_gqa6_gate_quant.mu triton_kernel/fused_moe.py
+    deepseek_v41/aot/dsv41_mp31_scheduler.hpp
+    deepseek_v41/aot/dsv41_mp31_w4a8_gemm.hpp
+    deepseek_v41/aot/dsv41_mp31_bf16_paged_mqa.hpp
+    deepseek_v41/aot/dsv41_bf16_sqmma_dense.hpp
+    deepseek_v41/aot/dsv41_fp8_mqa_logits_out.mu
+    deepseek_v41/aot/dsv41_bf16_sqmma_gate.mu
+    deepseek_v41/aot/dsv41_bf16_sqmma_qb_rope.mu
+    deepseek_v41/aot/dsv41_bf16_sqmma_woa.mu
+    deepseek_v41/aot/dsv41_bf16_sqmma_ob.mu
+    deepseek_v41/aot/dsv41_bf16_sqmma_qkva_norm_rope.mu
     "${_MUSA_OPS_ENV}"
   COMMENT "Build and verify the versioned MUSA attention, GDN and MoE bundle"
   VERBATIM)
@@ -203,6 +213,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/v13_commit_engram_kernels.cu
   deepseek_v41/v13_dspark_kernels.cu
   deepseek_v41/v13_mhc_kernels.cu
+  deepseek_v41/v13_sampling_kernels.cu
   deepseek_v41/v13_vit_rope_indexer_kernels.cu
   deepseek_v41/v13_wmma_gemm_kernels.cu
   llm_decode_metadata_update.cu

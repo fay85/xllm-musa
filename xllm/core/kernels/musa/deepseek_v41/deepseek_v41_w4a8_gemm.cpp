@@ -16,10 +16,39 @@ SPDX-License-Identifier: Apache-2.0
 #include <string>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
+#include "core/kernels/musa/musa_aot_config.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/util/env_var.h"
 
 namespace xllm::kernel::musa {
+
+namespace {
+
+int32_t get_w4a8_mp_count(int32_t device_index) {
+  if (device_index < 0) {
+    int cur = 0;
+    if (musaGetDevice(&cur) == musaSuccess && cur >= 0) {
+      device_index = cur;
+    } else {
+      return 60;
+    }
+  }
+  static thread_local int32_t cached_dev = -1;
+  static thread_local int32_t cached_mps = 60;
+  if (cached_dev != device_index) {
+    int mps = 60;
+    if (musaDeviceGetAttribute(&mps,
+                               musaDevAttrMultiProcessorCount,
+                               device_index) == musaSuccess &&
+        mps > 0) {
+      cached_mps = mps;
+    }
+    cached_dev = device_index;
+  }
+  return cached_mps;
+}
+
+}  // namespace
 
 torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& input_scale,
@@ -27,7 +56,9 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& weight_scale,
                                             const torch::Tensor& counts,
                                             const std::string& library_path,
-                                            bool per_token_scale) {
+                                            bool per_token_scale,
+                                            bool allow_small_tile,
+                                            int64_t small_tile_mode) {
   CHECK(input.defined() && input.device().type() == torch::kPrivateUse1);
   CHECK_EQ(input.dim(), 3);
   CHECK_EQ(input.scalar_type(), torch::kFloat8_e4m3fn);
@@ -41,7 +72,7 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   CHECK_EQ(counts.dim(), 1);
   CHECK_GT(input.size(2), 0);
   CHECK_EQ(input.size(2) % 128, 0);
-  CHECK_EQ(input.size(1) % 32, 0);
+  CHECK_EQ(input.size(1) % 16, 0);
   CHECK_EQ(input_scale.size(0), input.size(0));
   CHECK_EQ(input_scale.size(1), input.size(1));
   CHECK_EQ(input_scale.size(2), per_token_scale ? 1 : input.size(2) / 128);
@@ -62,33 +93,9 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   CHECK_EQ(weight_scale.size(2) % 2, 0);
   static const bool py_small_tile_en =
       util::get_bool_env("XLLM_DSV41_PY_W4A8_SMALL_TILE", true);
-  static const std::string small_tile_library = []() {
-    const char* path = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_SO");
-    return path == nullptr ? std::string{} : std::string(path);
-  }();
-  static const std::string small_tile_gate_up_library = []() {
-    const char* path = std::getenv("XLLM_WAVE5_W4_SMALL_TILE_GATE_UP_SO");
-    return path == nullptr ? std::string{} : std::string(path);
-  }();
   static const bool w6s_draft_small_tile = []() {
     const char* e = std::getenv("XLLM_DSV41_W6S_DRAFT_W4A8_SMALL_TILE");
     return (e != nullptr && e[0] == '1');
-  }();
-  static const std::string small_tile_gate_up_cap32_library = []() {
-    const char* path = std::getenv("XLLM_WAVE8_W4_GATE_UP_CAP32_SO");
-    return path == nullptr ? std::string{} : std::string(path);
-  }();
-  static const std::string small_tile_gate_up_cap96_library = []() {
-    const char* path = std::getenv("XLLM_WAVE8_W4_GATE_UP_CAP96_SO");
-    return path == nullptr ? std::string{} : std::string(path);
-  }();
-  static const std::string draft_small_tile_library = []() {
-    const char* path = std::getenv("XLLM_WAVE5_W4_DRAFT_SMALL_TILE_SO");
-    return path == nullptr ? std::string{} : std::string(path);
-  }();
-  static const std::string draft_small_tile_gate_up_library = []() {
-    const char* path = std::getenv("XLLM_WAVE8_W4_DRAFT_GATE_UP_SO");
-    return path == nullptr ? std::string{} : std::string(path);
   }();
   const bool is_gate_up =
       (input.size(2) == 5120 &&
@@ -98,41 +105,34 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                         (input.size(2) == 2304 ||
                          (input.size(2) >= 512 && (input.size(2) % 256) == 0)));
   const bool is_draft_e16 = (w6s_draft_small_tile && input.size(0) == 16);
-  const std::string& chosen_small = [&]() -> const std::string& {
-    if (is_draft_e16) {
-      if (is_gate_up && !draft_small_tile_gate_up_library.empty()) {
-        return draft_small_tile_gate_up_library;
-      }
-      if (!draft_small_tile_library.empty()) {
-        return draft_small_tile_library;
-      }
-    }
-    if (is_gate_up) {
-      if (input.size(1) == 32 && !small_tile_gate_up_cap32_library.empty()) {
-        return small_tile_gate_up_cap32_library;
-      }
-      if (input.size(1) >= 96 && !small_tile_gate_up_cap96_library.empty()) {
-        return small_tile_gate_up_cap96_library;
-      }
-      if (!small_tile_gate_up_library.empty()) {
-        return small_tile_gate_up_library;
-      }
-    }
-    return small_tile_library;
-  }();
+  int64_t variant_id = 0;
+  if (small_tile_mode == 2) {
+    variant_id = 1;
+  } else if (small_tile_mode == 1) {
+    variant_id = 0;
+  } else if (is_draft_e16) {
+    variant_id = is_gate_up ? 2 : 0;
+  } else if (is_gate_up) {
+    variant_id = (input.size(1) == 32 || input.size(1) >= 96) ? 3 : 2;
+  }
   static const int64_t w7g_small_tile_max_cap = []() {
     const char* e = std::getenv("XLLM_DSV41_W7G_W4A8_SMALL_TILE_MAX_CAP");
     return (e && e[0]) ? std::stoll(e) : int64_t{0};
   }();
-  const bool cap_ok =
-      (input.size(1) == 128 || input.size(1) == 96 || input.size(1) == 64 ||
-       input.size(1) == 32) &&
-      (w7g_small_tile_max_cap <= 0 || input.size(1) <= w7g_small_tile_max_cap);
-  const bool use_small_tile = py_small_tile_en && !chosen_small.empty() &&
-                              per_token_scale &&
-                              ((input.size(0) >= 48 && input.size(0) <= 96) ||
-                               input.size(0) == 192 || is_draft_e16) &&
-                              cap_ok && (is_gate_up || is_down);
+  const bool cap_ok = (small_tile_mode > 0)
+                          ? (input.size(1) >= 32 && input.size(1) <= 768 &&
+                             (input.size(1) % 32) == 0)
+                          : ((input.size(1) == 128 || input.size(1) == 96 ||
+                              input.size(1) == 64 || input.size(1) == 32 ||
+                              input.size(1) == 16) &&
+                             (w7g_small_tile_max_cap <= 0 ||
+                              input.size(1) <= w7g_small_tile_max_cap));
+  const bool use_small_tile =
+      py_small_tile_en && allow_small_tile &&
+      is_musa_operator_built(aot::kDsv41W4a8MaskedGemmUri) && per_token_scale &&
+      ((input.size(0) >= 48 && input.size(0) <= 96) || input.size(0) == 192 ||
+       is_draft_e16) &&
+      cap_ok && (is_gate_up || is_down);
   if (!use_small_tile && library_path.empty()) {
     torch::Tensor output =
         torch::zeros({input.size(0), input.size(1), weight.size(1)},
@@ -175,33 +175,44 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   torch::Tensor output =
       torch::empty({input.size(0), input.size(1), weight.size(1)},
                    input.options().dtype(torch::kBFloat16));
-  musaDeviceProp properties;
-  CHECK(musaGetDeviceProperties(&properties, input.get_device()) ==
-        musaSuccess);
+  const int64_t sm_cnt =
+      static_cast<int64_t>(get_w4a8_mp_count(input.get_device()));
   CHECK(use_small_tile || (input.size(1) % 128) == 0)
       << "Non-small-tile W4A8 kernel requires capacity % 128 == 0, got "
       << input.size(1);
   if (use_small_tile) {
+    TvmffiStreamGuard stream_guard(input.device());
     LOG_FIRST_N(INFO, 4) << "V41_W6H_W4_SMALL_TILE_ACTIVE K=" << input.size(2)
                          << " N=" << weight.size(1)
                          << " capacity=" << input.size(1)
                          << " groups=" << input.size(0)
-                         << " provider=" << chosen_small;
+                         << " variant=" << variant_id;
+    get_function(aot::kDsv41W4a8MaskedGemmUri, "dsv41_w4a8_masked_gemm")(
+        to_ffi_tensor(input),
+        to_ffi_tensor(input_scale),
+        to_ffi_tensor(weight),
+        to_ffi_tensor(weight_scale),
+        to_ffi_tensor(output),
+        to_ffi_tensor(counts),
+        input.size(1),
+        sm_cnt,
+        variant_id);
+  } else {
+    const ffi::Function run = get_function_from_file(
+        library_path,
+        per_token_scale
+            ? "mp31_masked_moe_gemm_mixed_dtype_bf16_32x256x256_s3_Apertoken"
+            : "mp31_masked_moe_gemm_mixed_dtype_bf16_32x256x256_s3_Apergroup");
+    TvmffiStreamGuard stream_guard(input.device());
+    run(to_ffi_tensor(input),
+        to_ffi_tensor(input_scale),
+        to_ffi_tensor(weight),
+        to_ffi_tensor(weight_scale),
+        to_ffi_tensor(output),
+        to_ffi_tensor(counts),
+        input.size(1),
+        sm_cnt);
   }
-  const ffi::Function run = get_function_from_file(
-      use_small_tile ? chosen_small : library_path,
-      per_token_scale
-          ? "mp31_masked_moe_gemm_mixed_dtype_bf16_32x256x256_s3_Apertoken"
-          : "mp31_masked_moe_gemm_mixed_dtype_bf16_32x256x256_s3_Apergroup");
-  TvmffiStreamGuard stream_guard(input.device());
-  run(to_ffi_tensor(input),
-      to_ffi_tensor(input_scale),
-      to_ffi_tensor(weight),
-      to_ffi_tensor(weight_scale),
-      to_ffi_tensor(output),
-      to_ffi_tensor(counts),
-      input.size(1),
-      static_cast<int64_t>(properties.multiProcessorCount));
   return output;
 }
 
@@ -285,7 +296,7 @@ deepseek_v41_w4a8_masked_gemm_swiglu_fp8(const torch::Tensor& input,
   const int64_t cap = input.size(1);
   const int64_t k_dim = input.size(2);
   const int64_t n_dim = weight.size(1);
-  if ((k_dim % 128) != 0 || (n_dim % 256) != 0 || (cap % 32) != 0) {
+  if ((k_dim % 128) != 0 || (n_dim % 256) != 0 || (cap % 16) != 0) {
     return std::nullopt;
   }
   if (input_scale.dim() != 3 || input_scale.size(2) != 1 ||
@@ -293,83 +304,37 @@ deepseek_v41_w4a8_masked_gemm_swiglu_fp8(const torch::Tensor& input,
     return std::nullopt;
   }
   const bool group_ok = (groups == 16) || (groups >= 48 && groups <= 96);
-  const bool cap_ok = (small_tile_mode > 0)
-                          ? (cap >= 32 && cap <= 768)
-                          : (cap == 32 || cap == 64 || cap == 96 || cap == 128);
+  const bool cap_ok =
+      (small_tile_mode > 0)
+          ? (cap >= 32 && cap <= 768)
+          : (cap == 16 || cap == 32 || cap == 64 || cap == 96 || cap == 128);
   if (!group_ok || !cap_ok) {
     return std::nullopt;
   }
 
-  static const std::string so_default = []() {
-    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_SO");
-    return p ? std::string(p) : std::string{};
-  }();
-  static const std::string so_cap32 = []() {
-    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_CAP32_SO");
-    return p ? std::string(p) : std::string{};
-  }();
-  static const std::string so_cap64 = []() {
-    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_CAP64_SO");
-    return p ? std::string(p) : std::string{};
-  }();
-  static const std::string so_cap96 = []() {
-    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_CAP96_SO");
-    return p ? std::string(p) : std::string{};
-  }();
-  static const std::string so_draft = []() {
-    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_DRAFT_SO");
-    return p ? std::string(p) : std::string{};
-  }();
-  static const std::string so_pf16 = []() {
-    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_PF16_SO");
-    return p ? std::string(p) : std::string{};
-  }();
-  static const std::string so_pf32 = []() {
-    const char* p = std::getenv("XLLM_WAVE9P_GU_SWIGLU_PF32_SO");
-    return p ? std::string(p) : std::string{};
-  }();
-
-  const std::string& chosen = [&]() -> const std::string& {
-    if (small_tile_mode == 2 && !so_pf32.empty()) {
-      return so_pf32;
-    }
-    if (small_tile_mode == 1 && !so_pf16.empty()) {
-      return so_pf16;
-    }
-    if (groups == 16) {
-      if (!so_draft.empty()) {
-        return so_draft;
-      }
-      if (!so_cap32.empty()) {
-        return so_cap32;
-      }
-    }
-    if (cap == 32 && !so_cap32.empty()) {
-      return so_cap32;
-    }
-    if (cap == 64 && !so_cap64.empty()) {
-      return so_cap64;
-    }
-    if (cap >= 96 && !so_cap96.empty()) {
-      return so_cap96;
-    }
-    return so_default;
-  }();
-  if (chosen.empty()) {
+  if (!is_musa_operator_built(aot::kDsv41W4a8MaskedGuSwigluUri)) {
     return std::nullopt;
+  }
+  int64_t variant_id = 0;
+  if (small_tile_mode == 2) {
+    variant_id = 2;
+  } else if (small_tile_mode == 1) {
+    variant_id = 1;
+  } else if (groups != 16 && cap > 32) {
+    variant_id = 1;
   }
 
   torch::DeviceGuard guard(input.device());
-  musaDeviceProp properties;
-  CHECK(musaGetDeviceProperties(&properties, input.get_device()) ==
-        musaSuccess);
+  const int64_t sm_cnt =
+      static_cast<int64_t>(get_w4a8_mp_count(input.get_device()));
   torch::Tensor output = torch::empty(
       {groups, cap, n_dim / 2}, input.options().dtype(torch::kFloat8_e4m3fn));
   LOG_FIRST_N(INFO, 6) << "V41_W9P_FUSED_GU_SWIGLU_ACTIVE G=" << groups
                        << " cap=" << cap << " K=" << k_dim << " N=" << n_dim
-                       << " mode=" << small_tile_mode << " so=" << chosen;
-  const ffi::Function run =
-      get_function_from_file(chosen, "mp31_masked_moe_gemm_w4a8_swiglu_fp8");
+                       << " mode=" << small_tile_mode << " sm=" << sm_cnt
+                       << " variant=" << variant_id;
+  const ffi::Function run = get_function(aot::kDsv41W4a8MaskedGuSwigluUri,
+                                         "dsv41_w4a8_masked_gu_swiglu");
   TvmffiStreamGuard stream_guard(input.device());
   run(to_ffi_tensor(input),
       to_ffi_tensor(input_scale),
@@ -378,12 +343,81 @@ deepseek_v41_w4a8_masked_gemm_swiglu_fp8(const torch::Tensor& input,
       to_ffi_tensor(output),
       to_ffi_tensor(counts),
       cap,
-      static_cast<int64_t>(properties.multiProcessorCount),
+      sm_cnt,
       limit,
-      1.0 / down_input_scale);
+      1.0 / down_input_scale,
+      variant_id);
   torch::Tensor out_scale =
       w9p_get_const_scale_3d(input.device(), down_input_scale, groups, cap);
   return std::make_pair(std::move(output), std::move(out_scale));
+}
+
+torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
+    const torch::Tensor& input,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const torch::Tensor& labels,
+    double limit,
+    double down_input_scale,
+    int64_t alignment,
+    const torch::Tensor& live_m,
+    const torch::Tensor& out_buf) {
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(weight.dim(), 3);
+  CHECK_EQ(labels.dim(), 1);
+  CHECK_EQ(input.size(0), labels.numel());
+  CHECK(alignment == 16 || alignment == 32);
+  CHECK_EQ(input.size(0) % alignment, 0);
+  CHECK_EQ(input.size(1), weight.size(2) * 2);
+  CHECK_GT(down_input_scale, 0.0);
+  constexpr int64_t kMkGu16SmallMaxBound = 1536;
+  const bool use_dyn = live_m.defined();
+  const bool use_gu16_small =
+      use_dyn && alignment == 16 && input.size(0) <= kMkGu16SmallMaxBound;
+  const int64_t variant_id = alignment == 32 ? 2 : (use_gu16_small ? 0 : 1);
+  torch::DeviceGuard guard(input.device());
+  const int64_t base_sm =
+      static_cast<int64_t>(get_w4a8_mp_count(input.get_device()));
+  static const int64_t w10b_gu16_sm_mult = std::max<int64_t>(
+      1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_GU_16_SM_MULT", 3));
+  constexpr int64_t kW10bRagged16MaxPadded = 1360;
+  static const int64_t w10b_gu32_sm_mult = std::max<int64_t>(
+      1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_GU_32_SM_MULT", 2));
+  const int64_t sm_cnt =
+      (use_gu16_small ||
+       (use_dyn && alignment == 16 && input.size(0) <= kW10bRagged16MaxPadded))
+          ? (base_sm * w10b_gu16_sm_mult)
+          : ((use_dyn && alignment == 32) ? (base_sm * w10b_gu32_sm_mult)
+                                          : base_sm);
+  torch::Tensor out;
+  if (out_buf.defined()) {
+    CHECK_EQ(out_buf.device(), input.device());
+    CHECK_EQ(out_buf.scalar_type(), torch::kFloat8_e4m3fn);
+    CHECK_EQ(out_buf.dim(), 2);
+    CHECK_EQ(out_buf.size(0), input.size(0));
+    CHECK_EQ(out_buf.size(1), weight.size(1) / 2);
+    CHECK(out_buf.is_contiguous());
+    out = out_buf;
+  } else {
+    out = torch::empty({input.size(0), weight.size(1) / 2},
+                       input.options().dtype(torch::kFloat8_e4m3fn));
+  }
+  TvmffiStreamGuard stream(input.device());
+  get_function(aot::kDsv41W4a8RaggedGuSwigluUri, "dsv41_w4a8_ragged_gu_swiglu")(
+      to_ffi_tensor(input),
+      to_ffi_tensor(input_scale),
+      to_ffi_tensor(weight),
+      to_ffi_tensor(weight_scale),
+      to_ffi_tensor(out),
+      to_ffi_tensor(labels),
+      to_ffi_optional_tensor(use_dyn ? std::optional<torch::Tensor>(live_m)
+                                     : std::nullopt),
+      sm_cnt,
+      limit,
+      1.0 / down_input_scale,
+      variant_id);
+  return out;
 }
 
 torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
@@ -392,12 +426,60 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
                                              const torch::Tensor& weight_scale,
                                              const torch::Tensor& labels,
                                              const std::string& directory,
-                                             int64_t alignment) {
+                                             int64_t alignment,
+                                             const torch::Tensor& live_m,
+                                             const torch::Tensor& out_buf) {
   CHECK_EQ(input.dim(), 2);
   CHECK_EQ(weight.dim(), 3);
   CHECK_EQ(labels.dim(), 1);
   CHECK_EQ(input.size(0), labels.numel());
-  CHECK(alignment == 128 || alignment == 256);
+  CHECK(alignment == 16 || alignment == 32 || alignment == 128 ||
+        alignment == 256);
+  if (alignment == 16 || alignment == 32) {
+    CHECK_EQ(input.size(0) % alignment, 0);
+    CHECK_EQ(input.size(1), weight.size(2) * 2);
+    const bool use_dyn = live_m.defined();
+    const int64_t variant_id = alignment == 16 ? 0 : 1;
+    torch::DeviceGuard guard(input.device());
+    const int64_t base_sm =
+        static_cast<int64_t>(get_w4a8_mp_count(input.get_device()));
+    static const int64_t w10b_dn16_sm_mult = std::max<int64_t>(
+        1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_DN_16_SM_MULT", 2));
+    constexpr int64_t kW10bRagged16MaxPadded = 1360;
+    static const int64_t w10b_dn32_sm_mult = std::max<int64_t>(
+        1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_DN_32_SM_MULT", 1));
+    const int64_t sm_cnt =
+        (use_dyn && alignment == 16 && input.size(0) <= kW10bRagged16MaxPadded)
+            ? (base_sm * w10b_dn16_sm_mult)
+            : ((use_dyn && alignment == 32) ? (base_sm * w10b_dn32_sm_mult)
+                                            : base_sm);
+    torch::Tensor out;
+    if (out_buf.defined()) {
+      CHECK_EQ(out_buf.device(), input.device());
+      CHECK_EQ(out_buf.scalar_type(), torch::kBFloat16);
+      CHECK_EQ(out_buf.dim(), 2);
+      CHECK_EQ(out_buf.size(0), input.size(0));
+      CHECK_EQ(out_buf.size(1), weight.size(1));
+      CHECK(out_buf.is_contiguous());
+      out = out_buf;
+    } else {
+      out = torch::empty({input.size(0), weight.size(1)},
+                         input.options().dtype(torch::kBFloat16));
+    }
+    TvmffiStreamGuard stream(input.device());
+    get_function(aot::kDsv41W4a8RaggedDnUri, "dsv41_w4a8_ragged_dn")(
+        to_ffi_tensor(input),
+        to_ffi_tensor(input_scale),
+        to_ffi_tensor(weight),
+        to_ffi_tensor(weight_scale),
+        to_ffi_tensor(out),
+        to_ffi_tensor(labels),
+        to_ffi_optional_tensor(use_dyn ? std::optional<torch::Tensor>(live_m)
+                                       : std::nullopt),
+        sm_cnt,
+        variant_id);
+    return out;
+  }
   CHECK_EQ(input.size(0) % alignment, 0);
   CHECK_EQ(input.size(1), weight.size(2) * 2);
   CHECK_EQ(input_scale.size(0), input.size(0));
