@@ -14,10 +14,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, fields
 
 import torch
+
+from xllm.python_v2.model_executor.runtime_input import RequestStates
 
 
 def reshape_paged_cache(
@@ -70,8 +72,19 @@ class LayerCache:
     conv: torch.Tensor | None = None
     ssm: torch.Tensor | None = None
 
+    @classmethod
+    def supports_request_state_binding(cls) -> bool:
+        return any(slot.name not in _NATIVE_CACHE_SLOTS for slot in fields(cls))
 
-# PyExecutorImpl::run in core/runtime/py_executor_impl.cpp builds this tuple.
+
+@dataclass(frozen=True, slots=True)
+class Qwen4LayerCache(LayerCache):
+    index: torch.Tensor | None = None
+    ple_tokens: torch.Tensor | None = None
+    ple_conv: torch.Tensor | None = None
+
+
+# PyExecutorImpl::bind_kv_caches in core/runtime/py_executor_impl.cpp builds this tuple.
 _NATIVE_CACHE_SLOTS = (
     "key",
     "value",
@@ -96,29 +109,32 @@ def _optional_tensor(value: object) -> torch.Tensor | None:
     return value if value.numel() else None
 
 
-def _normalize_layer_cache(cache: object) -> LayerCache:
+def _normalize_layer_cache(
+    cache: object, cache_type: type[LayerCache], states: Mapping[str, torch.Tensor]
+) -> LayerCache:
     if isinstance(cache, LayerCache):
+        if states:
+            raise ValueError("Named request states require native cache tensors")
         return cache
     if not isinstance(cache, tuple) or len(cache) not in (4, 5, len(_NATIVE_CACHE_SLOTS)):
         raise TypeError("MUSA layer caches require four named slots or the native C++ cache tuple")
-    if len(cache) == 4:
-        key, value, conv, ssm = cache
-    else:
-        key, value, _, conv, ssm = cache[:5]
-        unsupported = tuple(
-            name
-            for name, value in zip(_NATIVE_CACHE_SLOTS[: len(cache)], cache, strict=True)
-            if name not in ("key", "value", "conv", "ssm") and _optional_tensor(value) is not None
+    names = ("key", "value", "conv", "ssm") if len(cache) == 4 else _NATIVE_CACHE_SLOTS[: len(cache)]
+    slots = {name: _optional_tensor(value) for name, value in zip(names, cache, strict=True)}
+    supported = {slot.name for slot in fields(cache_type)}
+    unsupported = [name for name, value in slots.items() if value is not None and name not in supported]
+    if unsupported:
+        raise NotImplementedError(
+            "python_v2 MUSA base does not support MLA or compressed cache slots: " + ", ".join(unsupported)
         )
-        if unsupported:
-            raise NotImplementedError(
-                "python_v2 MUSA base does not support MLA or compressed cache slots: " + ", ".join(unsupported)
-            )
-    return LayerCache(*(_optional_tensor(value) for value in (key, value, conv, ssm)))
+    return cache_type(**{name: slots[name] if name in slots else states.get(name) for name in supported})
 
 
 def normalize_layer_caches(
     caches: Sequence[object],
+    *,
+    cache_type: type[LayerCache] = LayerCache,
+    request_states: RequestStates | None = None,
 ) -> tuple[LayerCache, ...]:
     """Normalize named and 4/5/12-slot caches before binding any builder."""
-    return tuple(_normalize_layer_cache(cache) for cache in caches)
+    states = request_states or {}
+    return tuple(_normalize_layer_cache(cache, cache_type, states.get(layer, {})) for layer, cache in enumerate(caches))

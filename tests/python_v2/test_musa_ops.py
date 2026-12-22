@@ -611,6 +611,7 @@ def test_musa_executor_supports_unscaled_fp8_kv_cache(monkeypatch: pytest.Monkey
     from xllm.python_v2.platforms.musa import executor as musa_executor
     from xllm.python_v2.platforms.musa.models.base import PyModelBase
     from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5ForCausalLM
+    from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4ForCausalLM
     from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
     from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 
@@ -643,6 +644,9 @@ def test_musa_executor_supports_unscaled_fp8_kv_cache(monkeypatch: pytest.Monkey
     }
     qwen_model = Qwen3_5ForCausalLM(base_qwen_cfg)
     assert _make_executor({"main": qwen_model}).supports_unscaled_fp8_kv_cache()
+
+    qwen4_model = Qwen4ForCausalLM({**base_qwen_cfg, "num_experts": 8, "ple_layer_ids": []})
+    assert not _make_executor({"main": qwen4_model}).supports_unscaled_fp8_kv_cache()
 
     qwen_linear_only = Qwen3_5ForCausalLM({**base_qwen_cfg, "layer_types": ["linear_attention"]})
     assert not _make_executor({"main": qwen_linear_only}).supports_unscaled_fp8_kv_cache()

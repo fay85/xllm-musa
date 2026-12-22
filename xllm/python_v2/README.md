@@ -13,7 +13,7 @@ CONDITIONS OF ANY KIND, either express or implied.
 本目录与旧 `xllm.python` 并存，不替换当前 C++ worker 的 Python 入口。
 当前交付范围是独立执行契约、NPU DFlash/DFlash2/DSpark eager 模型与 Pipeline、proposal graph 后端，
 以及 Qwen3.5 dense-text target 的 hybrid attention、GDN、权重装配和离线测试。
-它不是新的完整推理服务，也没有注册 MUSA 模型。
+它不是新的完整推理服务。MUSA 模型通过独立的平台注册接入。
 
 ## 框架接入开关
 
@@ -35,7 +35,7 @@ ModelExecutor
 
 - `model_executor/`：输入/阶段输出、执行上下文、metadata builder 协议、Runner 和 Pipeline。
 - `runtime.py` / `registry.py`：显式的平台装载及模型注册，不自动探测其他平台。
-- `platforms/npu/`：固定为 `models`、`ops`、`pipelines`、`runners`、`execution_metadatas` 五个目录。
+- `platforms/<platform>/`：核心职责分为 `models`、`ops`、`pipelines`、`runners`、`execution_metadatas`。
   - `models`：模型组图、模型专属 MLP、配置和权重加载。
   - `ops`：attention、linear、embedding、normalization、rotary、activation、cache、采样和通信算子。
   - `pipelines`：模型执行阶段的数据流与业务编排。
@@ -76,6 +76,15 @@ Builder 在 eager 调用 `build`，在 graph entry 创建时调用 `allocate_per
 请求粒度反推。`reset_graphs()` 释放 graph entry、update stream/event 和 entry-scoped 资源。
 Execute 不再隐式 capture：未命中 warmup entry 时回退 eager；已进入 graph replay 后失败则直接报错，不回退 eager。
 ForwardContext 使用 ContextVar 隔离嵌套调用和不同线程，退出或异常时恢复上一层 context。
+
+## MUSA Qwen4 单卡
+
+Qwen4 通过 MUSA 注册表复用单模型 Pipeline；模型组图、权重装配和 cache metadata 均在 MUSA 平台内。
+HC 混合、PLE 词表查询和 QSA 选键分别由独立算子实现。PLE 和 QSA 的 Builder 绑定同一组
+按层分配的缓存；各 Graph entry 单独持有 PLE 输入缓冲区及稀疏解码所需的完整分组数。
+Qwen4 在 Graph 预热和捕获时使用空的 GDN/PLE 状态槽位和无效的 KV 写入槽位，避免修改真实请求状态。
+启动 warmup 为每个可用的单卡解码桶分别捕获 QSA dense 和 sparse Graph，共用同一组预热请求。
+运行时按当前批次最大 KV 长度与模型选键预算选择已预热的 entry，未命中时执行 eager。
 
 ## NPU DFlash
 

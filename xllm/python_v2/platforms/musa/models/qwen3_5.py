@@ -1115,6 +1115,7 @@ class Qwen3_5Model(nn.Module):
 
 
 class Qwen3_5ForCausalLM(PyModelBase):
+    config_class = Qwen3_5Config
     model_class: type[Qwen3_5Model] = Qwen3_5Model
 
     def __init__(
@@ -1132,7 +1133,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self.dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
         if self.dtype != torch.bfloat16:
             raise NotImplementedError("MUSA Qwen3.5 requires BF16 model activations")
-        self.cfg = Qwen3_5Config.from_dict(config)
+        self.cfg = self.config_class.from_dict(config)
         self._warmup_config = config
         self.model = self.model_class(self.cfg, self.dtype, self.device)
         self.lm_head = ColumnParallelLinear(

@@ -23,6 +23,7 @@ from typing import Iterator, Protocol, cast
 import torch
 import torch.nn as nn
 
+from scripts.logger import logger
 from xllm.python_v2.model_executor.execution_context import (
     ExecutionMetadataBuilder,
     can_execute_graph,
@@ -85,6 +86,7 @@ class _GraphEntry:
     graph: CapturedGraph
     output: StageOutput
     last_num_tokens: int = -1
+    variant: int | None = None
 
 
 def _trim_tensor(value: torch.Tensor | None, rows: int) -> torch.Tensor | None:
@@ -184,6 +186,7 @@ class MusaGraphRunner:
         capture: Capture | None = None,
     ) -> None:
         self.model, self.builders, self.config = model, tuple(builders), config
+        self._capture_input = getattr(model, "graph_capture_input", None)
         self._capture = capture or self._capture_musa
         self._entries: dict[tuple[object, ...], _GraphEntry] = {}
         self._lock = Lock()
@@ -303,7 +306,8 @@ class MusaGraphRunner:
                 for value, axis in tensors
             ),
         )
-        return key, rows
+        variant = getattr(self.model, "graph_variant", None)
+        return (*key, variant(inputs) if variant is not None else None), rows
 
     @contextmanager
     def _lane(self) -> Iterator[None]:
@@ -363,9 +367,15 @@ class MusaGraphRunner:
         )
         for builder in self.builders:
             builder.update_persistent(entry.contexts[builder.metadata_type], batch, inputs.metadata)
+        prepare = getattr(self.model, "prepare_graph_inputs", None)
+        if prepare is not None:
+            prepare(entry.inputs.input_ids, entry.contexts, entry.variant)
 
-    @staticmethod
-    def _snapshot_states(contexts: dict[type[object], object]) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    def _snapshot_states(
+        self, contexts: dict[type[object], object]
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        if self._capture_input is not None:
+            return []
         metadata = contexts.get(GdnMetadata)
         snapshots = []
         if isinstance(metadata, GdnMetadata):
@@ -420,6 +430,7 @@ class MusaGraphRunner:
             validate_metadata(builder, value)
             contexts[builder.metadata_type] = value
         entry = _GraphEntry(static, contexts, cast(CapturedGraph, None), cast(StageOutput, None))
+        entry.variant = cast(int | None, key[-1])
         self._update(entry, inputs)
         snapshots = self._snapshot_states(contexts)
         context = ForwardContext(contexts)
@@ -439,6 +450,7 @@ class MusaGraphRunner:
             self._restore_states(snapshots)
             self._capture_snapshots = ()
         self._entries[key] = entry
+        logger.info("Captured MUSA decode graph with %d token rows, variant=%s", rows, entry.variant)
         return entry
 
     def _capture_musa(self, forward: Callable[[], StageOutput]) -> tuple[CapturedGraph, StageOutput]:
@@ -485,6 +497,14 @@ class MusaGraphRunner:
         with self._lane():
             self._warmup_rows.add(rows)
             self._wait_for_host_load(inputs)
+            if self._capture_input is not None:
+                inputs = self._capture_input(inputs)
+            variants = getattr(self.model, "graph_warmup_variants", None)
+            if variants is not None:
+                for variant in variants(inputs):
+                    extra_key = (*key[:-1], variant)
+                    if extra_key != key and extra_key not in self._entries:
+                        self._capture_entry(inputs, extra_key, rows)
             entry = self._entries.get(key)
             if entry is None:
                 entry = self._capture_entry(inputs, key, rows)

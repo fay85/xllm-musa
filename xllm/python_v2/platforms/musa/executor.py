@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Protocol
 
 import torch
@@ -26,7 +26,7 @@ from scripts.logger import logger
 from xllm.python_v2.model_executor.executor import ModelExecutor
 from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.model_executor.model_input import DpExecutionContext, ModelInput
-from xllm.python_v2.model_executor.runtime_input import RuntimeInput
+from xllm.python_v2.model_executor.runtime_input import RequestStates, RuntimeInput
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
@@ -229,6 +229,7 @@ class MusaExecutor:
             config.update(n_layers=model.cfg.n_layers, layer_types=model.cfg.layer_types)
         self._graph_enabled = bool(config.get("enable_graph", False))
         self._graph_warmup_pending = False
+        self._cache_type: type[LayerCache] = getattr(model, "layer_cache_type", LayerCache)
         self._cache_binding: tuple[object, ...] | None = None
         self._kv_caches: tuple[LayerCache, ...] = ()
         self._attention_warmed_up = False
@@ -252,14 +253,20 @@ class MusaExecutor:
         )
         self.executor = ModelExecutor.from_model(model, config, platform="musa")
 
-    def bind_kv_caches(self, kv_caches: Sequence[object]) -> None:
-        caches = normalize_layer_caches(kv_caches)
+    def supports_request_state_binding(self) -> bool:
+        return self._cache_type.supports_request_state_binding()
+
+    def bind_kv_caches(self, kv_caches: Sequence[object], *, request_states: RequestStates | None = None) -> None:
+        if request_states and not self.supports_request_state_binding():
+            raise ValueError("Model does not accept additional request state")
+        caches = normalize_layer_caches(kv_caches, cache_type=self._cache_type, request_states=request_states)
         binding = tuple(
             None
             if tensor is None
             else (tensor.data_ptr(), tuple(tensor.shape), tensor.stride(), tensor.dtype, tensor.device)
             for cache in caches
-            for tensor in (cache.key, cache.value, cache.conv, cache.ssm)
+            for slot in fields(cache)
+            for tensor in (getattr(cache, slot.name),)
         )
         self.executor.bind_kv_caches(caches)
         self._kv_caches = caches

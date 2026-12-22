@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+import torch
+
+from xllm.python_v2.model_executor.input_batch import InputBatch
+from xllm.python_v2.platforms.musa.ops.cache import Qwen4LayerCache
+from xllm.python_v2.utils.utils import merge_text_config
+
+
+@dataclass(frozen=True, slots=True)
+class PleCache:
+    tokens: torch.Tensor
+    convolution: torch.Tensor
+    embedding: torch.Tensor | None = None
+    staging: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PleMetadata:
+    caches: Mapping[int, PleCache]
+
+
+class PleMetadataBuilder:
+    metadata_type = PleMetadata
+
+    def __init__(self, config: Mapping[str, object]) -> None:
+        config = merge_text_config(config)
+        self._ple_layers = tuple(int(layer) - 1 for layer in config.get("ple_layer_ids", (2,)))
+        self._embed_dim = int(config.get("ple_embed_dim", 2048))
+        order = int(config.get("ngram_size", 3))
+        self._token_history = order - 1
+        self._conv_history = (int(config.get("ple_conv_kernel_size", 4)) - 1) * order
+        self._conv_width = int(config.get("hc_count", config.get("hc_mult", 4))) * int(config["hidden_size"])
+        self._bound: PleMetadata | None = None
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, object]) -> PleMetadataBuilder:
+        return cls(config)
+
+    def bind_kv_caches(self, caches: Sequence[object]) -> None:
+        ple_caches = {}
+        for layer in self._ple_layers:
+            cache = caches[layer]
+            if not isinstance(cache, Qwen4LayerCache) or cache.conv is None:
+                raise ValueError(f"Qwen4 PLE cache is missing for layer {layer}")
+            tokens, conv = cache.ple_tokens, cache.ple_conv
+            slots = cache.conv.size(0)
+            if (
+                not isinstance(tokens, torch.Tensor)
+                or not isinstance(conv, torch.Tensor)
+                or tokens.shape != (slots, 1, self._token_history)
+                or conv.shape != (slots, 1, self._conv_history, self._conv_width)
+                or tokens.dtype != torch.long
+                or conv.dtype != torch.bfloat16
+                or tokens.device != cache.conv.device
+                or conv.device != cache.conv.device
+                or not tokens.is_contiguous()
+                or not conv.is_contiguous()
+            ):
+                raise ValueError("Qwen4 PLE token and convolution cache geometry must match the recurrent state")
+            ple_caches[layer] = PleCache(tokens[:, 0], conv[:, 0])
+        self._bound = PleMetadata(ple_caches)
+
+    def build(self, input_batch: InputBatch, metadata: object | None) -> PleMetadata:
+        if self._bound is None:
+            raise RuntimeError("PLE caches must be bound before execution")
+        return self._bound
+
+    def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> PleMetadata:
+        shape = (input_batch.num_tokens_after_padding, self._embed_dim)
+        caches = {}
+        for layer, state in self.build(input_batch, metadata).caches.items():
+            embedding = state.convolution.new_empty(shape)
+            staging = torch.empty(
+                shape, dtype=embedding.dtype, device="cpu", pin_memory=embedding.device.type == "musa"
+            )
+            caches[layer] = PleCache(state.tokens, state.convolution, embedding, staging)
+        return PleMetadata(caches)
+
+    def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
+        pass

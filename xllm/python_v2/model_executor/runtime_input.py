@@ -16,9 +16,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import torch
 
@@ -64,4 +64,14 @@ class PlatformExecutor(Protocol):
     def execute(self, inputs: RuntimeInput) -> object: ...
 
 
-__all__ = ["PlatformExecutor", "RuntimeInput"]
+RequestStates = Mapping[int, Mapping[str, torch.Tensor]]
+
+
+@runtime_checkable
+class RequestStateBindable(Protocol):
+    def bind_kv_caches(self, kv_caches: Sequence[object], *, request_states: RequestStates | None = None) -> None: ...
+
+    def supports_request_state_binding(self) -> bool: ...
+
+
+__all__ = ["PlatformExecutor", "RequestStateBindable", "RequestStates", "RuntimeInput"]

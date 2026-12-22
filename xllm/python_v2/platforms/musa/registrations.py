@@ -20,8 +20,11 @@ from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata 
 from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
     PlannedPagedAttentionMetadataBuilder,
 )
+from xllm.python_v2.platforms.musa.execution_metadatas.ple_metadata import PleMetadataBuilder
+from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import QsaMetadataBuilder
 from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5ForCausalLM
 from xllm.python_v2.platforms.musa.models.qwen3_5_vl import Qwen3_5ForConditionalGeneration
+from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4ForCausalLM, Qwen4ForConditionalGeneration
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from xllm.python_v2.platforms.musa.pipelines.dflash2_pipeline import create_dflash2_pipeline
@@ -82,6 +85,30 @@ DFLASH2_REGISTRATION = PipelineRegistration(
     pipeline_factory=create_dflash2_pipeline,
 )
 MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
+    *(
+        PipelineRegistration(
+            model_types=names,
+            models=(
+                ModelResource(
+                    name="main",
+                    model_class=model,
+                    metadata_builder_classes=(
+                        PagedAttentionMetadataBuilder,
+                        GdnMetadataBuilder,
+                        QsaMetadataBuilder,
+                        PleMetadataBuilder,
+                    ),
+                ),
+            ),
+            metadata_builder_classes=(),
+            backend_factory=MusaRunnerBackendFactory,
+            pipeline_factory=create_single_model_pipeline,
+        )
+        for names, model in (
+            (("qwen4_moe_text", "Qwen4MoeForCausalLM"), Qwen4ForCausalLM),
+            (("qwen4_moe", "Qwen4MoeForConditionalGeneration"), Qwen4ForConditionalGeneration),
+        )
+    ),
     QWEN3_5_REGISTRATION,
     QWEN3_5_VL_REGISTRATION,
     QWEN3_5_MTP_REGISTRATION,

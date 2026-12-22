@@ -209,6 +209,10 @@ void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
   int64_t num_layers = static_cast<int64_t>(kv_caches.size());
   if (!kv_bound_) {
     py::list kv_caches_py;
+    py::dict request_states;
+    const bool bind_request_states =
+        py::hasattr(py_executor_, "supports_request_state_binding") &&
+        py_executor_.attr("supports_request_state_binding")().cast<bool>();
     const bool supports_decode_host_kv =
         device_.is_privateuseone() && args_.model_type() == "glm_moe_dsa";
     for (const auto& kv : kv_caches) {
@@ -221,6 +225,19 @@ void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
       // Generic caches use the first five entries; DeepSeek-V4 uses the
       // next six, and GLM5 uses the final KPOOL_TAIL entry.
       kv_caches_py.append(make_py_layer_cache_tuple(kv));
+      if (bind_request_states && kv.request_state_slots() > 0) {
+        py::dict layer_states;
+        kv.for_each_request_state(
+            [&](KVCacheTensorRole role, const torch::Tensor& tensor) {
+              layer_states[py::str(role.to_string())] = py::cast(tensor);
+            });
+        request_states[py::int_(kv_caches_py.size() - 1)] =
+            std::move(layer_states);
+      }
+    }
+    py::dict kwargs;
+    if (!request_states.empty()) {
+      kwargs["request_states"] = std::move(request_states);
     }
     if (decode_host_kv_blocks_ > 0) {
       py_executor_.attr("bind_kv_caches")(
@@ -228,9 +245,10 @@ void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
           py::make_tuple(runtime::get_dsa_decode_selection_rows(options_),
                          args_.index_topk(),
                          kDecodeDsaSelectionTokens,
-                         options_.block_size()));
+                         options_.block_size()),
+          **kwargs);
     } else {
-      py_executor_.attr("bind_kv_caches")(kv_caches_py);
+      py_executor_.attr("bind_kv_caches")(kv_caches_py, **kwargs);
     }
     kv_bound_ = true;
     kv_layer_count_ = num_layers;

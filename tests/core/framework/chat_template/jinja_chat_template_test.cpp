@@ -160,6 +160,27 @@ TEST(JinjaChatTemplate, SupportsUndefinedTests) {
             "configured|present");
 }
 
+TEST(JinjaChatTemplate, Qwen4OrdersToolResultsAndPreservesMedia) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{%- set order = namespace(call_ids=['a', 'b'], pending=["
+      "{'position':1, 'content':'B'}, {'position':0, 'content':'A'},"
+      "{'position':2, 'content':'D'}, {'position':-1, 'content':'X'},"
+      "{'position':0, 'content':'C'}]) -%}"
+      "{%- set order.pending = order.pending | sort(attribute='position') -%}"
+      "{%- for item in order.pending -%}{{ item.content }}{%- endfor -%}"
+      "{%- for message in messages -%}"
+      "{%- if message.content is string -%}{{ message.content }}"
+      "{%- else -%}{{ message.content[0].type }}{%- endif -%}"
+      "{%- endfor -%}");
+  TestableJinjaChatTemplate tmpl(args);
+  nlohmann::ordered_json messages = {
+      {{"role", "user"}, {"content", {{{"type", "image"}}}}}};
+  const auto prompt = tmpl.apply(messages);
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_EQ(*prompt, "XACBDimage");
+}
+
 TEST(JinjaChatTemplate, ProjectsTextBlocksWithoutLosingReasoning) {
   TokenizerArgs args;
   args.chat_template(

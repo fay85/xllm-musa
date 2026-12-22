@@ -26,7 +26,12 @@ from xllm.python.model_executor.model_output import ModelOutput
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import DraftProposal as V2DraftProposal
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
-from xllm.python_v2.model_executor.runtime_input import PlatformExecutor, RuntimeInput
+from xllm.python_v2.model_executor.runtime_input import (
+    PlatformExecutor,
+    RequestStateBindable,
+    RequestStates,
+    RuntimeInput,
+)
 from xllm.python_v2.runtime import initialize_runtime
 
 if TYPE_CHECKING:
@@ -114,8 +119,16 @@ class PythonV2Executor:
             distributed_groups=distributed_groups,
         )
 
-    def bind_kv_caches(self, kv_caches: Sequence[object]) -> None:
-        self.executor.bind_kv_caches(kv_caches)
+    def supports_request_state_binding(self) -> bool:
+        return isinstance(self.executor, RequestStateBindable) and self.executor.supports_request_state_binding()
+
+    def bind_kv_caches(self, kv_caches: Sequence[object], *, request_states: RequestStates | None = None) -> None:
+        if request_states:
+            if not isinstance(self.executor, RequestStateBindable):
+                raise ValueError("Executor does not accept additional request state")
+            self.executor.bind_kv_caches(kv_caches, request_states=request_states)
+        else:
+            self.executor.bind_kv_caches(kv_caches)
         self._layer_caches = kv_caches
 
     def write_context_kv(

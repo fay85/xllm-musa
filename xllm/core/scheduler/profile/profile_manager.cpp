@@ -631,7 +631,14 @@ void ProfileManager::warmup_for_eager() {
 }
 
 void ProfileManager::warmup_for_graph() {
-  if (!engine_->model_args().ple_layer_ids().empty()) {
+  const auto& args = engine_->model_args();
+  const bool supports_ple_warmup =
+      Platform::is_musa() &&
+      (args.model_type() == "qwen4_moe" ||
+       args.model_type() == "qwen4_moe_text") &&
+      ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl());
+  if (!args.ple_layer_ids().empty() && !supports_ple_warmup) {
     // PLE checkpoints require real request state from prefill or PD handoff.
     // Warm up the eager path here and let the first real decode in each bucket
     // capture its graph.

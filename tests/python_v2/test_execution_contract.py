@@ -153,7 +153,8 @@ def test_tp_projection_output_reuses_storage_outside_graph_capture() -> None:
 
     communicator = MusaAllReduceNorm.__new__(MusaAllReduceNorm)
     communicator.max_rows = 4
-    communicator._input_buffer = torch.empty(4, 8, dtype=torch.bfloat16)
+    communicator._staging_slot = 0
+    communicator._input_buffers = [torch.empty(4, 8, dtype=torch.bfloat16) for _ in range(2)]
     projection = RowParallelLinear(8, 8, 1, dtype=torch.bfloat16, device="cpu", reduce_results=False)
     x = torch.arange(16, dtype=torch.bfloat16).reshape(2, 8) / 16
     with torch.no_grad():
@@ -161,9 +162,12 @@ def test_tp_projection_output_reuses_storage_outside_graph_capture() -> None:
         expected = projection(x)
         output = communicator.projection_output(2)
         actual = projection(x, output=output)
-        assert actual.data_ptr() == communicator._input_buffer.data_ptr()
+        assert actual.data_ptr() == communicator._input_buffers[0].data_ptr()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert communicator.projection_output(4).data_ptr() == actual.data_ptr()
+        communicator._staging_slot = 1
+        assert communicator.projection_output(2).data_ptr() == communicator._input_buffers[1].data_ptr()
+        communicator._staging_slot = 0
         assert communicator.projection_output(5) is None
         with prepare_tp_norm_inputs() as registration:
             assert communicator.projection_output(2).data_ptr() == actual.data_ptr()
@@ -455,6 +459,142 @@ def test_musa_coupled_dp_uses_group_shape_and_honors_peer_veto(monkeypatch: pyte
     peer_ready = False
     torch.testing.assert_close(runner.execute(inputs), inputs.input_ids + inputs.positions)
     assert runner.execution_mode == "eager"
+
+
+def test_musa_request_state_caches_are_shared_but_graph_inputs_are_private() -> None:
+    from xllm.python_v2.platforms.musa.execution_metadatas.ple_metadata import PleMetadataBuilder
+    from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import QsaMetadataBuilder
+    from xllm.python_v2.platforms.musa.ops.cache import Qwen4LayerCache, normalize_layer_caches
+
+    config = {
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "ple_layer_ids": [1],
+        "hidden_size": 4,
+        "hc_mult": 2,
+        "ple_embed_dim": 8,
+        "indexer_head_dim": 16,
+    }
+    tokens = torch.zeros(3, 1, 2, dtype=torch.long)
+    conv = torch.zeros(3, 1, 9, 8, dtype=torch.bfloat16)
+    index = torch.zeros(2, 8, 1, 16, dtype=torch.bfloat16)
+    key = torch.zeros_like(index)
+    native = [
+        (None, None, None, conv, None) + (None,) * 7,
+        (key, key, index, None, None) + (None,) * 7,
+    ]
+    with pytest.raises(NotImplementedError, match="index"):
+        normalize_layer_caches(native)
+    caches = normalize_layer_caches(
+        native, cache_type=Qwen4LayerCache, request_states={0: {"ple_tokens": tokens, "ple_conv": conv}}
+    )
+    ple = PleMetadataBuilder(config)
+    qsa = QsaMetadataBuilder(config)
+    ple.bind_kv_caches(caches)
+    qsa.bind_kv_caches(caches)
+    batch = _inputs(2, width=1).input_batch
+    eager = ple.build(batch, None).caches[0]
+    first = ple.allocate_persistent(batch, None).caches[0]
+    second = ple.allocate_persistent(batch, None).caches[0]
+    assert eager.embedding is None and eager.staging is None
+    assert first.tokens.data_ptr() == tokens.data_ptr() == second.tokens.data_ptr()
+    assert first.convolution.data_ptr() == conv.data_ptr()
+    assert first.embedding.data_ptr() != second.embedding.data_ptr()
+    assert first.staging.data_ptr() != second.staging.data_ptr()
+
+    dense = qsa.allocate_persistent(batch, None)
+    sparse = qsa.allocate_persistent(batch, None)
+    assert dense.index[1] is sparse.index[1] is index
+    attention = SimpleNamespace(kv_seq_lens=torch.tensor([2049, 16]), graph_scheduler=object())
+    dense.prepare_decode(attention, sparse=False)
+    assert attention.graph_scheduler is not None and dense.complete is None
+    sparse.prepare_decode(attention, sparse=True)
+    assert attention.graph_scheduler is None and sparse.complete.tolist() == [512, 4]
+    complete = sparse.complete
+    attention.kv_seq_lens.add_(4)
+    sparse.prepare_decode(attention, sparse=True)
+    assert sparse.complete is complete and complete.tolist() == [513, 5]
+    assert not dense.requires_sparse(4096, 2048)
+    assert sparse.requires_sparse(1, 2048)
+
+
+def test_musa_qwen4_graph_masks_warmup_but_not_replay() -> None:
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+    from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4ForCausalLM
+    from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+
+    class CaptureModel(_Model):
+        graph_capture_input = staticmethod(Qwen4ForCausalLM.graph_capture_input)
+
+    class RecordingBuilder(_MaskBuilder):
+        def update_persistent(self, persistent_metadata, input_batch, metadata):
+            seen.append(metadata)
+            super().update_persistent(persistent_metadata, input_batch, metadata)
+
+    slots = torch.tensor([1, 2], dtype=torch.int32)
+    live = AttentionMetadataView(
+        slot_mapping=slots,
+        block_table=None,
+        kv_seq_lens=slots,
+        linear_state_indices=slots,
+        linear_state_read_indices=slots,
+        linear_state_write_indices=slots,
+        has_initial_state=slots > 0,
+    )
+    seen = []
+    inputs = replace(_inputs(2, width=1), metadata=live)
+    config = RunnerConfig(torch.device("cpu"), {}, enable_graph=True, max_seqs_per_batch=2)
+    runner = Runner(CaptureModel(), (RecordingBuilder(),), config, MusaRunnerBackendFactory(_capture))
+    runner.warmup(inputs)
+    runner.warmup(inputs)
+    for scratch in seen:
+        assert scratch.slot_mapping.tolist() == [-1, -1]
+        assert scratch.linear_state_indices.tolist() == [0, 0]
+        assert scratch.linear_state_read_indices is scratch.linear_state_write_indices is None
+        assert scratch.has_initial_state is None
+    assert len(seen) == 2
+    runner.execute(inputs)
+    assert runner.execution_mode == "graph"
+    assert seen[-1] is live and slots.tolist() == [1, 2]
+
+
+def test_musa_graph_variants_require_separate_warmup() -> None:
+    from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+
+    class VariantModel(_Model):
+        def graph_variant(self, inputs: ModelInput) -> int:
+            return inputs.input_batch.num_computed_tokens[0]
+
+    config = RunnerConfig(torch.device("cpu"), {}, enable_graph=True, max_seqs_per_batch=1)
+    runner = Runner(VariantModel(), (_MaskBuilder(),), config, MusaRunnerBackendFactory(_capture))
+    first = _inputs(1, width=1)
+    second = replace(first, input_batch=replace(first.input_batch, num_computed_tokens=(8,)))
+
+    runner.warmup(first)
+    runner.execute(first)
+    assert runner.execution_mode == "graph"
+    runner.execute(second)
+    assert runner.execution_mode == "eager"
+    runner.warmup(second)
+    runner.execute(second)
+    assert runner.execution_mode == "graph"
+
+    class MultiVariantModel(VariantModel):
+        def graph_warmup_variants(self, inputs: ModelInput) -> tuple[int, ...]:
+            return (self.graph_variant(first), self.graph_variant(second))
+
+        def prepare_graph_inputs(self, tokens, contexts, variant):
+            prepared.append(variant)
+
+    prepared: list[int] = []
+    runner = Runner(MultiVariantModel(), (_MaskBuilder(),), config, MusaRunnerBackendFactory(_capture))
+    runner.warmup(first)
+    assert sorted(prepared) == sorted([first.input_batch.num_computed_tokens[0], 8])
+    prepared.clear()
+    for inputs in (first, second, first):
+        runner.execute(inputs)
+        assert runner.execution_mode == "graph"
+    assert prepared == [first.input_batch.num_computed_tokens[0], 8, first.input_batch.num_computed_tokens[0]]
 
 
 def test_musa_partial_warmup_validates_dispatched_buckets_and_explicit_sizes() -> None:
@@ -788,7 +928,8 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
     communicator.world_size = 2
     communicator.hidden = 16
     communicator.max_rows = 4
-    communicator._staging = torch.zeros(8, dtype=torch.int64)
+    communicator._staging_slot = 0
+    communicator._staging_slots = [torch.zeros(8, dtype=torch.int64) for _ in range(2)]
     communicator._partials = torch.zeros(8, dtype=torch.int64)
     communicator._signals = torch.zeros(8, dtype=torch.int64)
     monkeypatch.setattr(communication, "_TP_REDUCERS", {("cpu", group): communicator._reduce_inplace})

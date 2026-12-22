@@ -96,6 +96,25 @@ std::string normalize_minja_tests(std::string chat_template) {
           "{%- if m.content and m.content is not string and "
           "m.content[0].output is defined -%}";
     }
+    if (block ==
+        "{%- set order.pending = order.pending | sort(attribute='position') "
+        "-%}") {
+      block =
+          "{%- if order.pending -%}"
+          "{%- set _xllm_sorted = namespace(items=[], pos=0) -%}"
+          "{%- for _xllm_item in order.pending -%}"
+          "{%- set _xllm_sorted.pos = 0 -%}"
+          "{%- for _xllm_prev in _xllm_sorted.items -%}"
+          "{%- if _xllm_prev.position <= _xllm_item.position -%}"
+          "{%- set _xllm_sorted.pos = loop.index -%}"
+          "{%- endif -%}"
+          "{%- endfor -%}"
+          "{%- set _ = _xllm_sorted.items.insert(_xllm_sorted.pos, "
+          "_xllm_item) -%}"
+          "{%- endfor -%}"
+          "{%- set order.pending = _xllm_sorted.items -%}"
+          "{%- endif -%}";
+    }
     chat_template.replace(
         block_pos, close_pos + close.size() - block_pos, block);
     search_pos = block_pos + block.size();

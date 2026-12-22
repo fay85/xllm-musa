@@ -218,3 +218,23 @@ class GemmaRMSNorm(nn.Module):
         skip = x if residual is None else residual
         quantized, scales, hidden = quantize_gemma_rms_norm(x, self.weight, self.eps, residual, keep_hidden=keep_hidden)
         return quantized, scales, hidden, skip
+
+
+def grouped_norm(values, norm):
+    if supports_fused_grouped_norm(values):
+        from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import grouped_norm as fused_norm
+
+        return fused_norm(values, norm.weight, norm.eps)
+    rows = values.float()
+    normalized = rows * torch.rsqrt(rows.square().mean(-1, keepdim=True) + norm.eps)
+    return (normalized * (1 + norm.weight.float().view(rows.shape[1:]))).to(values.dtype)
+
+
+def supports_fused_grouped_norm(streams: torch.Tensor) -> bool:
+    return (
+        streams.device.type == "musa"
+        and streams.dtype == torch.bfloat16
+        and streams.stride()[1:] == (2048, 1)
+        and streams.size(0) <= 32
+        and streams.shape[1:] == (4, 2048)
+    )

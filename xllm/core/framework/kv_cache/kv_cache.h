@@ -71,6 +71,12 @@ class KVCache final {
                               int64_t num_slots,
                               const KVCacheCreateOptions& options);
   torch::Tensor get_request_state(KVCacheTensorRole role) const;
+  template <typename Visitor>
+  void for_each_request_state(Visitor&& visit) const {
+    for (const auto& [role, state] : request_states_) {
+      visit(KVCacheTensorRole(role), state.tensor);
+    }
+  }
   int64_t request_state_slots() const;
   void reset_request_state_slot(int64_t slot) const;
   torch::Tensor get_swa_cache() const;

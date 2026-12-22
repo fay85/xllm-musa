@@ -469,3 +469,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             publish_gdn_verify_checkpoints(intermediate, cache.ssm_state, write)
             output = self._output_norm(output, z)
         return self._project_output(output.reshape(-1, self.value_dim), projection_output)
+
+
+class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
+    def _output_norm(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if self.cfg.linear_output_gate == "silu":
+            return super()._output_norm(output, gate)
+        if output.device.type == "musa" and self.value_head_dim == 128:
+            from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import sigmoid_gated_norm
+
+            return sigmoid_gated_norm(output, gate, self.norm_weight, self.cfg.rms_norm_eps)
+        values = output.float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + self.cfg.rms_norm_eps)
+        return (normalized * self.norm_weight.float() * gate.float().sigmoid()).to(output.dtype)
