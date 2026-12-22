@@ -498,7 +498,15 @@ bool WorkerImpl::allocate_kv_cache_storage(
     if (options_.enable_disagg_pd()) {
       // The INDEX tensor shares the KV block IDs and carries position columns.
       // Only admit the unsharded PULL layout on both sides of the handoff.
+      // Independent DP replicas own the full INDEX row of every local KV
+      // block. Only an unsharded rank-to-rank PULL can transfer these rows.
+#if defined(USE_MUSA)
+      CHECK(parallel_args_.world_size() == 1 ||
+            (args.model_type() == "qwen4_moe" &&
+             independent_qwen4_dp(options_, parallel_args_)));
+#else
       CHECK_EQ(parallel_args_.world_size(), 1);
+#endif
       CHECK_EQ(parallel_args_.kv_split_size_effective(), 1);
       CHECK(!options_.enable_pd_ooc());
       CHECK(options_.instance_role() == InstanceRole::PREFILL ||
@@ -650,8 +658,7 @@ bool WorkerImpl::allocate_kv_cache_storage(
       if (options_.instance_role() != InstanceRole::PREFILL &&
           options_.enable_graph()) {
         CHECK(options_.instance_role() == InstanceRole::DECODE);
-        if (!independent_qwen4_dp(options_, parallel_args_) ||
-            use_qwen4_paged_indexer(args)) {
+        if (!independent_qwen4_dp(options_, parallel_args_)) {
           CHECK_EQ(parallel_args_.world_size(), 1);
         }
         CHECK_EQ(options_.cp_size(), 1);
@@ -2472,8 +2479,7 @@ bool WorkerImpl::init_model(const std::string& model_weights_path,
       SpeculativeConfig::is_mtp_algorithm(speculative_algorithm)) {
     // Each independent DP replica owns complete PLE, GDN and MTP state.
     const bool pure_dp = independent_qwen4_dp(options_, parallel_args_) &&
-                         args.model_type() == "qwen4_moe" &&
-                         !use_qwen4_paged_indexer(args);
+                         args.model_type() == "qwen4_moe";
     if (pure_dp) {
       LOG(INFO) << "[QWEN4_PURE_DP] MTP replica rank=" << parallel_args_.rank()
                 << "/" << parallel_args_.dp_size();
