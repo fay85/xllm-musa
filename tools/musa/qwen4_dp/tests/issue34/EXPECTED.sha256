@@ -1,0 +1,2 @@
+4d98f2a0f7102e5a694ca0502b68a21a81a62ad7e609408669f5148c0f23738f  tests/xllm_service/http_service/heartbeat_ingress_test.cpp
+a7a1cd1b9d4f226ed3e3f0f61c6b5df496e89f10a094798fda6dc17c99a8927f  tests/xllm_service/scheduler/scheduler_media_lifecycle_test.cpp

@@ -1,0 +1,693 @@
+diff --git a/tests/xllm_service/chat_template/jinja_chat_template_test.cpp b/tests/xllm_service/chat_template/jinja_chat_template_test.cpp
+index f1a505717725781f9f5684f9795eabc69548b5b9..7acb70224b52d80d21de5c688bb106bd2ec6d58d 100644
+--- a/tests/xllm_service/chat_template/jinja_chat_template_test.cpp
++++ b/tests/xllm_service/chat_template/jinja_chat_template_test.cpp
+@@ -34,6 +34,23 @@ TEST(JinjaChatTemplate, EncodeAddsSpecialTokensViaBase) {
+   EXPECT_TRUE(tmpl->encode_add_special_tokens());
+ }
+ 
++TEST(JinjaChatTemplate, StableSortByToolPosition) {
++  TokenizerArgs args;
++  args.chat_template(
++      "{% for item in messages | sort(attribute='position') %}"
++      "{{ item.content }}{% endfor %}");
++  args.bos_token("");
++  args.eos_token("");
++  JinjaChatTemplate tmpl(args);
++  nlohmann::ordered_json messages = {
++      {{"role", "user"}, {"content", "C"}, {"position", 10}},
++      {{"role", "user"}, {"content", "A"}, {"position", 2}},
++      {{"role", "user"}, {"content", "B"}, {"position", 2}}};
++  const auto result = tmpl.apply(messages);
++  ASSERT_TRUE(result.has_value());
++  EXPECT_EQ(*result, "ABC");
++}
++
+ TEST(JinjaChatTemplate, OpenChatModel) {
+   // clang-format off
+   const std::string template_str =
+diff --git a/tests/xllm_service/common/public_http_error_test.cpp b/tests/xllm_service/common/public_http_error_test.cpp
+index 13d172a1aba90ff6d309771728e39d9455aa5e22..ccd5a024c51bb3c8705a18f8bf96e880becfa4e6 100644
+--- a/tests/xllm_service/common/public_http_error_test.cpp
++++ b/tests/xllm_service/common/public_http_error_test.cpp
+@@ -23,6 +23,15 @@ limitations under the License.
+ namespace xllm_service {
+ namespace {
+ 
++TEST(PublicHttpErrorTest, InvalidUtf8StillReturnsJson) {
++  PublicHttpError error{.status_code = 400, .message = "bad\xff input"};
++  for (auto protocol : {StreamProtocol::kOpenAI, StreamProtocol::kAnthropic}) {
++    const auto payload =
++        nlohmann::json::parse(public_http_error_payload(error, protocol));
++    EXPECT_EQ(payload["error"]["message"], "bad\xef\xbf\xbd input");
++  }
++}
++
+ TEST(PublicHttpErrorTest, OpenAITypeFallsBackToHttpStatusWhenAbsent) {
+   struct Case {
+     int status_code;
+diff --git a/tests/xllm_service/control_plane/batch_credit_test.cpp b/tests/xllm_service/control_plane/batch_credit_test.cpp
+index 47732aafcf75d98f7d6834c5c57303ef3965107e..9f80efff053d059635cfa0b5453ee270990c55cb 100644
+--- a/tests/xllm_service/control_plane/batch_credit_test.cpp
++++ b/tests/xllm_service/control_plane/batch_credit_test.cpp
+@@ -19,6 +19,7 @@ limitations under the License.
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <limits>
+ #include <memory>
+ #include <nlohmann/json.hpp>
+ #include <string>
+@@ -885,6 +886,94 @@ TEST(BatchCreditTest, AvailableBlocksAreAdmissionUnits) {
+                    .has_value());
+ }
+ 
++TEST(BatchCreditTest, ReclaimableWireCreditHonorsRankReserveAndSafety) {
++  xllm::proto::EngineState sent;
++  sent.set_provider_id(xllm::proto::PROVIDER_ID_XLLM_NATIVE);
++  sent.set_profile_digest("profile");
++  sent.set_engine_uid("engine");
++  sent.set_model_revision("model-r1");
++  auto* first = sent.add_per_dp();
++  first->set_kv_free_blocks(0);
++  first->set_kv_total_blocks(100);
++  // Mimic the exact worker wire numbers independently of generated setters.
++  auto* unknown = first->GetReflection()->MutableUnknownFields(first);
++  unknown->AddVarint(10, 70);
++  unknown->AddVarint(11, 10);
++  auto* second = sent.add_per_dp();
++  second->set_dp_rank(1);
++  second->set_kv_free_blocks(4);
++  second->set_kv_total_blocks(100);
++  second->set_admission_reserve_blocks(20);
++  auto* legacy = sent.add_per_dp();
++  legacy->set_dp_rank(2);
++  legacy->set_kv_free_blocks(20);
++  legacy->set_kv_total_blocks(100);
++  legacy->set_kv_used_ratio(0.0);
++
++  xllm::proto::EngineState state;
++  ASSERT_TRUE(state.ParseFromString(sent.SerializeAsString()));
++  EXPECT_EQ(state.per_dp(0).prefix_cache_reclaimable_blocks(), 70u);
++  EXPECT_EQ(state.per_dp(0).admission_reserve_blocks(), 10u);
++  const auto observed = batch_credit_capacity_observation(state, 1, 200);
++  ASSERT_TRUE(observed.has_value());
++  EXPECT_EQ(observed->free_units, 80u);
++  EXPECT_EQ(observed->total_units, 270u);
++
++  BatchCreditConfig config;
++  config.safety_permyriad = 7500;
++  config.max_grant_units = 100;
++  config.max_grant_units_per_router_tenant = 100;
++  config.recovery_hold_ms = 0;
++  for (const bool rebuild : {false, true}) {
++    BatchCreditCoordinator coordinator(config);
++    ASSERT_TRUE(coordinator.activate(1, 2));
++    ASSERT_TRUE(rebuild ? coordinator.replace_capacities({*observed})
++                        : coordinator.update_capacity(*observed));
++    proto::CreditBatchResponse response;
++    ASSERT_TRUE(coordinator.exchange(
++        demand("router", "engine", 100), 3, &response));
++    ASSERT_EQ(response.grants_size(), 1);
++    EXPECT_EQ(response.grants(0).granted_units(), 60u);
++  }
++}
++
++TEST(BatchCreditTest, RejectsMalformedCountersAndNeverInfersCache) {
++  xllm::proto::EngineState state;
++  state.set_provider_id(xllm::proto::PROVIDER_ID_XLLM_NATIVE);
++  state.set_profile_digest("profile");
++  state.set_engine_uid("engine");
++  state.set_model_revision("model-r1");
++  auto* dp = state.add_per_dp();
++  const auto observe = [&] {
++    return batch_credit_capacity_observation(state, 1, 100);
++  };
++  dp->set_kv_free_blocks(0);
++  dp->set_kv_total_blocks(100);
++  dp->set_kv_used_ratio(0.0);
++  ASSERT_TRUE(observe());
++  EXPECT_EQ(observe()->free_units, 0u);
++  dp->set_prefix_cache_reclaimable_blocks(100);
++  ASSERT_TRUE(observe());
++  EXPECT_EQ(observe()->free_units, 100u);
++  dp->set_admission_reserve_blocks(100);
++  EXPECT_FALSE(observe());
++  dp->set_admission_reserve_blocks(101);
++  EXPECT_FALSE(observe());
++  dp->clear_admission_reserve_blocks();
++  dp->set_kv_free_blocks(1);
++  EXPECT_FALSE(observe());
++  dp->set_prefix_cache_reclaimable_blocks(std::numeric_limits<uint64_t>::max());
++  EXPECT_FALSE(observe());
++  dp->set_kv_total_blocks(std::numeric_limits<uint64_t>::max());
++  dp->set_prefix_cache_reclaimable_blocks(0);
++  EXPECT_FALSE(observe());
++  dp->clear_kv_total_blocks();
++  EXPECT_FALSE(observe());
++  dp->set_kv_total_blocks(100);
++  dp->clear_kv_free_blocks();
++  EXPECT_FALSE(observe());
++}
++
+ TEST(BatchCreditTest, EngineStateCapacityConversionIsProviderExact) {
+   xllm::proto::EngineState native;
+   native.set_provider_id(xllm::proto::PROVIDER_ID_XLLM_NATIVE);
+diff --git a/tests/xllm_service/http_service/CMakeLists.txt b/tests/xllm_service/http_service/CMakeLists.txt
+index daa22cf868ab584af229716bd4826ab59cdbdc7f..d8f930a6763efce7cde9741661740116ace67c76 100644
+--- a/tests/xllm_service/http_service/CMakeLists.txt
++++ b/tests/xllm_service/http_service/CMakeLists.txt
+@@ -91,6 +91,7 @@ cc_test(
+     chat_json_parser_test.cpp
+   DEPS
+     :chat_json_parser
++    proto_xllm
+     GTest::gtest_main
+ )
+ 
+diff --git a/tests/xllm_service/http_service/chat_json_parser_test.cpp b/tests/xllm_service/http_service/chat_json_parser_test.cpp
+index 6a8057370ee6298dd51f7b622e22109ee3d07e88..8588280bd3134b34a16caaf4d831fa3b7aba9f65 100644
+--- a/tests/xllm_service/http_service/chat_json_parser_test.cpp
++++ b/tests/xllm_service/http_service/chat_json_parser_test.cpp
+@@ -17,8 +17,11 @@ limitations under the License.
+ 
+ #include <gtest/gtest.h>
+ 
++#include <google/protobuf/util/json_util.h>
+ #include <nlohmann/json.hpp>
+ 
++#include "chat.pb.h"
++
+ namespace xllm_service {
+ namespace {
+ 
+@@ -38,6 +41,38 @@ void expect_error(const std::string& input, const std::string& error) {
+   EXPECT_NE(result.error.find(error), std::string::npos) << result.error;
+ }
+ 
++TEST(ChatJsonParserTest, ToolArgumentsAcceptObjectAndStringHistory) {
++  const std::string input = R"({
++    "model":"test","temperature":0.5,
++    "messages":[{"role":"assistant","content":null,"tool_calls":[
++      {"id":"a","function":{"name":"read","arguments":{"city":"上海"}}},
++      {"id":"b","function":{"name":"read","arguments":"{\"city\":\"Tokyo\"}"}}
++    ]}]
++  })";
++  auto normalized = normalize_chat_json(input);
++  ASSERT_TRUE(normalized.ok) << normalized.error;
++  xllm::proto::ChatRequest request;
++  auto status = google::protobuf::util::JsonStringToMessage(
++      normalized.json, &request);
++  ASSERT_TRUE(status.ok()) << status.ToString();
++  ASSERT_EQ(request.messages_size(), 1);
++  const auto& calls = request.messages(0).tool_calls();
++  ASSERT_EQ(calls.size(), 2);
++  EXPECT_EQ(calls[0].function().arguments(), R"({"city":"上海"})");
++  EXPECT_EQ(calls[1].function().arguments(), R"({"city":"Tokyo"})");
++
++  // The multimodal path projects history directly from the original body.
++  ChatMessages messages;
++  ASSERT_TRUE(parse_multimodal_chat_messages(input, &messages).ok);
++  ASSERT_EQ(messages.size(), 1u);
++  ASSERT_TRUE(messages[0].tool_calls.has_value());
++  ASSERT_EQ(messages[0].tool_calls->size(), 2u);
++  for (int i = 0; i < 2; ++i) {
++    EXPECT_EQ((*messages[0].tool_calls)[i].function.arguments,
++              calls[i].function().arguments());
++  }
++}
++
+ TEST(ChatJsonParserTest, StringContentPassesThrough) {
+   std::string input = R"({
+     "model": "test",
+diff --git a/tests/xllm_service/provider/engine_registry_test.cpp b/tests/xllm_service/provider/engine_registry_test.cpp
+index 4534235d8f659bd3a2e0bb5814e26958e6cd4dc6..2d8dc423e09e1fd96c5ce3a967bacb6ab9ce65d8 100644
+--- a/tests/xllm_service/provider/engine_registry_test.cpp
++++ b/tests/xllm_service/provider/engine_registry_test.cpp
+@@ -1175,6 +1175,8 @@ TEST(EngineRegistryTest, KVCapacityAggregatesOnlyFreshDpState) {
+   auto* first = state.add_per_dp();
+   first->set_dp_rank(0);
+   first->set_kv_used_ratio(0.25);
++  first->set_prefix_cache_reclaimable_blocks(30);
++  first->set_admission_reserve_blocks(5);
+   first->set_kv_free_blocks(40);
+   first->set_kv_total_blocks(100);
+   auto* second = state.add_per_dp();
+@@ -1189,6 +1191,8 @@ TEST(EngineRegistryTest, KVCapacityAggregatesOnlyFreshDpState) {
+   EXPECT_EQ(fresh.reporting_dp_ranks, 2u);
+   EXPECT_DOUBLE_EQ(fresh.max_used_ratio, 0.75);
+   EXPECT_EQ(fresh.min_free_blocks, 10u);
++  EXPECT_EQ(fresh.total_reclaimable_blocks, 30u);
++  EXPECT_EQ(fresh.total_admission_reserve_blocks, 5u);
+   EXPECT_EQ(fresh.total_free_blocks, 50u);
+   EXPECT_TRUE(fresh.has_physical_blocks);
+   EXPECT_EQ(fresh.total_physical_blocks, 200u);
+diff --git a/tests/xllm_service/provider/provider_contract_test.cpp b/tests/xllm_service/provider/provider_contract_test.cpp
+index 5a817d2bea6a38a3fbdc852f2eb268b012fcc06b..467f4362f0e86ec613984f81c6862ac79c4c2636 100644
+--- a/tests/xllm_service/provider/provider_contract_test.cpp
++++ b/tests/xllm_service/provider/provider_contract_test.cpp
+@@ -668,6 +668,19 @@ TEST(ProviderContractTest,
+       xllm::proto::PROVIDER_CAPABILITY_AUTHORITATIVE_CAPACITY);
+   EXPECT_TRUE(supports_authoritative_capacity(explicit_capability));
+   EXPECT_TRUE(validate_engine_state(explicit_capability, native_state).ok());
++  auto extended = native_state;
++  auto* counters = extended.mutable_per_dp(0);
++  counters->set_prefix_cache_reclaimable_blocks(25);
++  counters->set_admission_reserve_blocks(10);
++  EXPECT_TRUE(validate_engine_state(explicit_capability, extended).ok());
++  counters->set_prefix_cache_reclaimable_blocks(26);
++  EXPECT_FALSE(validate_engine_state(native, extended).ok());
++  counters->set_prefix_cache_reclaimable_blocks(25);
++  counters->set_admission_reserve_blocks(101);
++  EXPECT_FALSE(validate_engine_state(native, extended).ok());
++  counters->clear_admission_reserve_blocks();
++  counters->clear_kv_total_blocks();
++  EXPECT_FALSE(validate_engine_state(native, extended).ok());
+   EXPECT_EQ(
+       validate_engine_state(explicit_capability, legacy_native_without_total)
+           .error(),
+@@ -706,6 +719,12 @@ TEST(ProviderContractTest,
+   }
+   EXPECT_TRUE(supports_authoritative_capacity(vllm));
+   EXPECT_TRUE(validate_engine_state(vllm, vllm_state).ok());
++  vllm_state.mutable_per_dp(0)->set_prefix_cache_reclaimable_blocks(1);
++  EXPECT_FALSE(validate_engine_state(vllm, vllm_state).ok());
++  vllm_state.mutable_per_dp(0)->clear_prefix_cache_reclaimable_blocks();
++  vllm_state.mutable_per_dp(0)->set_admission_reserve_blocks(0);
++  EXPECT_FALSE(validate_engine_state(vllm, vllm_state).ok());
++  vllm_state.mutable_per_dp(0)->clear_admission_reserve_blocks();
+   xllm::proto::EngineState legacy_vllm_without_total = vllm_state;
+   for (auto& dp : *legacy_vllm_without_total.mutable_per_dp()) {
+     dp.clear_admission_capacity();
+diff --git a/xllm_service/common/public_http_error.cpp b/xllm_service/common/public_http_error.cpp
+index c3a0e7e3a6d76242267e328504af0bdf7609599c..b54bd80e6724f5ad3a8daa3a66239c1db57fc00a 100644
+--- a/xllm_service/common/public_http_error.cpp
++++ b/xllm_service/common/public_http_error.cpp
+@@ -178,7 +178,7 @@ std::string public_http_error_payload(const PublicHttpError& error,
+                                    {"error",
+                                     {{"type", anthropic_error_type(error)},
+                                      {"message", error.message}}}})
+-        .dump();
++        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+   }
+ 
+   nlohmann::ordered_json detail = {
+@@ -198,7 +198,8 @@ std::string public_http_error_payload(const PublicHttpError& error,
+     detail["public_code"] = error.code;
+     detail["retryable"] = error.retryable;
+   }
+-  return nlohmann::ordered_json({{"error", std::move(detail)}}).dump();
++  return nlohmann::ordered_json({{"error", std::move(detail)}})
++      .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+ }
+ 
+ void write_public_http_error(brpc::Controller* controller,
+diff --git a/xllm_service/control_plane/batch_credit.cpp b/xllm_service/control_plane/batch_credit.cpp
+index 54979dac9cc1fc4b6db50ab479a17ac2f0910ef7..d4646a2345838eedae3bc4fafa84f544af0d40d9 100644
+--- a/xllm_service/control_plane/batch_credit.cpp
++++ b/xllm_service/control_plane/batch_credit.cpp
+@@ -26,6 +26,7 @@ limitations under the License.
+ 
+ #include "provider/engine_registry.h"
+ #include "provider/identity_key.h"
++#include "provider/provider_contract.h"
+ 
+ namespace xllm_service::control_plane {
+ namespace {
+@@ -188,22 +189,19 @@ std::optional<CreditCapacityObservation> batch_credit_capacity_observation(
+   if (state.provider_id() == xllm::proto::PROVIDER_ID_XLLM_NATIVE) {
+     unit = proto::CAPACITY_UNIT_KV_BLOCKS;
+     for (const xllm::proto::PerDpEngineState& dp : state.per_dp()) {
+-      if (!dp.has_kv_free_blocks() || !dp.has_kv_total_blocks() ||
+-          dp.kv_free_blocks() > dp.kv_total_blocks()) {
++      const auto admission = provider::native_kv_admission(dp);
++      if (!admission) {
+         return std::nullopt;
+       }
+-      const std::optional<uint64_t> admission_units =
+-          native_kv_admission_units(dp.kv_free_blocks(), dp.kv_total_blocks());
+-      if (!admission_units.has_value()) {
+-        return std::nullopt;
+-      }
+-      free_units = saturated_add(free_units, *admission_units);
+-      total_units = saturated_add(total_units, dp.kv_total_blocks());
++      free_units = saturated_add(free_units, admission->available);
++      total_units = saturated_add(total_units, admission->capacity);
+     }
+   } else if (state.provider_id() == xllm::proto::PROVIDER_ID_VLLM_ASCEND) {
+     unit = proto::CAPACITY_UNIT_SEQUENCE_SLOTS;
+     for (const xllm::proto::PerDpEngineState& dp : state.per_dp()) {
+-      if (!dp.has_admission_credit() || !dp.has_admission_capacity() ||
++      if (dp.has_prefix_cache_reclaimable_blocks() ||
++          dp.has_admission_reserve_blocks() || !dp.has_admission_credit() ||
++          !dp.has_admission_capacity() ||
+           dp.admission_credit() > dp.admission_capacity()) {
+         return std::nullopt;
+       }
+diff --git a/xllm_service/control_plane/batch_credit.h b/xllm_service/control_plane/batch_credit.h
+index 941d3dd447fdd4a265e65cf406766a51232080b1..648776496ada444e080a9a75bf8cb740121e3e94 100644
+--- a/xllm_service/control_plane/batch_credit.h
++++ b/xllm_service/control_plane/batch_credit.h
+@@ -91,10 +91,10 @@ uint64_t batch_credit_available_units(uint64_t free_units,
+                                       uint64_t unconsumed_units,
+                                       uint32_t safety_permyriad);
+ 
+-// Converts Native allocator state into the capacity that may participate in
+-// upstream batch credit. kv_free_blocks is already num_available_blocks:
+-// physically free blocks plus evictable prefix-cache residents. Returns
+-// nullopt when that count exceeds the physical total.
++// Legacy workers report only a free/total pair. Preserve their reported
++// free count without inferring extra credit. New EngineState observations
++// go through provider::native_kv_admission to account for explicit
++// reclaimability and reserve counters once per rank.
+ std::optional<uint64_t> native_kv_admission_units(uint64_t free_units,
+                                                   uint64_t total_units);
+ 
+diff --git a/xllm_service/http_service/chat_json_parser.cpp b/xllm_service/http_service/chat_json_parser.cpp
+index b5413a749b4c16f492856de2f01e53f255a49e14..20214d61ca68178dbb2761ce5a0559fef73d9186 100644
+--- a/xllm_service/http_service/chat_json_parser.cpp
++++ b/xllm_service/http_service/chat_json_parser.cpp
+@@ -204,8 +204,9 @@ bool project_chat_history(const nlohmann::json& input,
+       *error = call_field + ".function.name must be a string.";
+       return false;
+     }
+-    if (!function.contains("arguments") || !function["arguments"].is_string()) {
+-      *error = call_field + ".function.arguments must be a string.";
++    const auto args = function.find("arguments");
++    if (args == function.end() || (!args->is_string() && !args->is_object())) {
++      *error = call_field + ".function.arguments must be a string or object.";
+       return false;
+     }
+     if (call.contains("id") && !call["id"].is_string()) {
+@@ -220,7 +221,8 @@ bool project_chat_history(const nlohmann::json& input,
+     item.id = call.value("id", "");
+     item.type = call.value("type", "function");
+     item.function.name = function["name"].get<std::string>();
+-    item.function.arguments = function["arguments"].get<std::string>();
++    item.function.arguments =
++        args->is_string() ? args->get<std::string>() : args->dump();
+     projected.emplace_back(std::move(item));
+   }
+   message->tool_calls = std::move(projected);
+@@ -491,6 +493,23 @@ ChatJsonResult normalize_chat_json(std::string json_str) {
+         if (!message.is_object()) {
+           return json_error("Message in 'messages' array must be an object.");
+         }
++        // ChatRequest carries arguments as a JSON string. Also accept the
++        // object form used by template-oriented clients without re-encoding
++        // existing strings or modifying the passthrough Provider body.
++        auto calls = message.find("tool_calls");
++        if (calls != message.end() && calls->is_array()) {
++          for (auto& call : *calls) {
++            auto fn = call.find("function");
++            if (fn == call.end() || !fn->is_object()) {
++              continue;
++            }
++            auto args = fn->find("arguments");
++            if (args != fn->end() && args->is_object()) {
++              *args = args->dump();
++              modified = true;
++            }
++          }
++        }
+         if (!message.contains("content") || !message["content"].is_array()) {
+           continue;
+         }
+diff --git a/xllm_service/proto/CMakeLists.txt b/xllm_service/proto/CMakeLists.txt
+index d0514a01062d933dcbf74de596b60aea980cdd9a..adbc9cf9e4139dbb33a55bc72650fa410e44bf01 100644
+--- a/xllm_service/proto/CMakeLists.txt
++++ b/xllm_service/proto/CMakeLists.txt
+@@ -18,6 +18,8 @@ set(XLLM_PROTO_SRCS
+     ${XLLM_SOURCE_DIR}/xllm/proto/xllm_service.proto
+     ${XLLM_SOURCE_DIR}/xllm/proto/embedding.proto
+     ${XLLM_SOURCE_DIR}/xllm/proto/embedding_data.proto
++    ${XLLM_SOURCE_DIR}/xllm/proto/embedding_transfer.proto
++    ${XLLM_SOURCE_DIR}/xllm/proto/encoder.proto
+     ${XLLM_SOURCE_DIR}/xllm/proto/tensor.proto
+     ${XLLM_SOURCE_DIR}/xllm/proto/multimodal.proto
+     ${XLLM_SOURCE_DIR}/xllm/proto/image_generation.proto
+diff --git a/xllm_service/provider/engine_registry.cpp b/xllm_service/provider/engine_registry.cpp
+index 9e4375980bf01a742cfd3df9f490a28d250dc965..5ddc4971db8a1c105f37ded7a694f10af289e413 100644
+--- a/xllm_service/provider/engine_registry.cpp
++++ b/xllm_service/provider/engine_registry.cpp
+@@ -1179,6 +1179,12 @@ EngineKVCapacitySnapshot EngineRegistry::kv_capacity_snapshot(
+       }
+       if (dp.has_kv_total_blocks()) {
+         snapshot.has_physical_blocks = true;
++        snapshot.total_reclaimable_blocks = saturating_add(
++            snapshot.total_reclaimable_blocks,
++            dp.prefix_cache_reclaimable_blocks());
++        snapshot.total_admission_reserve_blocks = saturating_add(
++            snapshot.total_admission_reserve_blocks,
++            dp.admission_reserve_blocks());
+         if (std::numeric_limits<uint64_t>::max() -
+                 snapshot.total_physical_blocks <
+             dp.kv_total_blocks()) {
+diff --git a/xllm_service/provider/engine_registry.h b/xllm_service/provider/engine_registry.h
+index 55958c958a65df3103c973e730a30e135a159cff..d0cd7fb384e7fcb5d96a0b579b3752db33d2161a 100644
+--- a/xllm_service/provider/engine_registry.h
++++ b/xllm_service/provider/engine_registry.h
+@@ -67,6 +67,8 @@ struct EngineKVCapacitySnapshot {
+   uint64_t min_free_blocks = 0;
+   uint64_t total_free_blocks = 0;
+   uint64_t total_physical_blocks = 0;
++  uint64_t total_reclaimable_blocks = 0;
++  uint64_t total_admission_reserve_blocks = 0;
+   bool has_used_ratio = false;
+   bool has_free_blocks = false;
+   bool has_physical_blocks = false;
+diff --git a/xllm_service/provider/provider_contract.cpp b/xllm_service/provider/provider_contract.cpp
+index a1a5e65ff833be15c1917b71426ea23703807ce2..72d319e58d1302dcfaddf0488aca2e71c9574c8e 100644
+--- a/xllm_service/provider/provider_contract.cpp
++++ b/xllm_service/provider/provider_contract.cpp
+@@ -886,7 +886,8 @@ ContractResult validate_engine_state(const ProviderDescriptor& descriptor,
+     }
+     if (!authoritative_capacity &&
+         (dp.has_kv_free_blocks() || dp.has_kv_total_blocks() ||
+-         dp.has_admission_capacity())) {
++         dp.has_prefix_cache_reclaimable_blocks() ||
++         dp.has_admission_reserve_blocks() || dp.has_admission_capacity())) {
+       return fail(xllm::proto::PROVIDER_CONTRACT_ERROR_MISSING_CAPABILITY,
+                   "authoritative capacity was published without capability");
+     }
+@@ -904,17 +905,18 @@ ContractResult validate_engine_state(const ProviderDescriptor& descriptor,
+       // states may omit the total; those states remain valid but the scheduler
+       // will mark the capacity observation non-fresh.
+       const bool validate_kv_capacity =
+-          explicit_authoritative_capacity || dp.has_kv_total_blocks();
+-      if (validate_kv_capacity &&
+-          (!dp.has_kv_free_blocks() || !dp.has_kv_total_blocks() ||
+-           dp.kv_total_blocks() > kMaxAuthoritativeKvBlocksPerDp ||
+-           dp.kv_free_blocks() > dp.kv_total_blocks())) {
++          explicit_authoritative_capacity || dp.has_kv_total_blocks() ||
++          dp.has_prefix_cache_reclaimable_blocks() ||
++          dp.has_admission_reserve_blocks();
++      if (validate_kv_capacity && !native_kv_admission(dp)) {
+         return fail(xllm::proto::PROVIDER_CONTRACT_ERROR_INVALID_STATE,
+                     "Native authoritative KV capacity is invalid");
+       }
+     } else if (descriptor.identity().provider_id() ==
+                xllm::proto::PROVIDER_ID_VLLM_ASCEND) {
+-      if (dp.has_kv_free_blocks() || dp.has_kv_total_blocks()) {
++      if (dp.has_kv_free_blocks() || dp.has_kv_total_blocks() ||
++          dp.has_prefix_cache_reclaimable_blocks() ||
++          dp.has_admission_reserve_blocks()) {
+         return fail(xllm::proto::PROVIDER_CONTRACT_ERROR_INVALID_STATE,
+                     "vLLM state cannot publish Native KV capacity");
+       }
+diff --git a/xllm_service/provider/provider_contract.h b/xllm_service/provider/provider_contract.h
+index 271901e58c520ba547697d664dcffb3161b52b2e..bf49e6108db9710d2105887cea46d6d408d2a9e2 100644
+--- a/xllm_service/provider/provider_contract.h
++++ b/xllm_service/provider/provider_contract.h
+@@ -17,6 +17,7 @@ limitations under the License.
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -38,6 +39,31 @@ inline constexpr uint32_t kProviderContractVersion = 1;
+ // the new envelope instead of silently ignoring the additive Routing fields.
+ inline constexpr uint32_t kNativeRemotePDExecutionPlanContractVersion = 2;
+ 
++struct NativeKVAdmission {
++  uint64_t available;
++  uint64_t capacity;
++};
++
++// Only the allocator can distinguish reclaimable prefix blocks from blocks
++// pinned by running requests. Never infer reclaimability from a usage ratio.
++// Unset optional counters on older workers default to zero.
++inline std::optional<NativeKVAdmission> native_kv_admission(
++    const xllm::proto::PerDpEngineState& dp) {
++  const auto total = dp.kv_total_blocks();
++  const auto free = dp.kv_free_blocks();
++  const auto reclaimable = dp.prefix_cache_reclaimable_blocks();
++  const auto reserve = dp.admission_reserve_blocks();
++  if (!dp.has_kv_free_blocks() || !dp.has_kv_total_blocks() ||
++      total > kMaxAuthoritativeKvBlocksPerDp || free > total ||
++      reclaimable > total - free || reserve > total) {
++    return std::nullopt;
++  }
++  // Bound the sum above; apply headroom per rank before combining DP ranks.
++  const auto available = free + reclaimable;
++  return NativeKVAdmission{available > reserve ? available - reserve : 0,
++                           total - reserve};
++}
++
+ class ContractResult {
+  public:
+   static ContractResult success();
+diff --git a/xllm_service/scheduler/CMakeLists.txt b/xllm_service/scheduler/CMakeLists.txt
+index 3e1e135876e581965338c27c97f1a89d305206e3..ff2e8a9cb0c1fdc4d232b0ae9192d8d4037190cb 100644
+--- a/xllm_service/scheduler/CMakeLists.txt
++++ b/xllm_service/scheduler/CMakeLists.txt
+@@ -111,6 +111,9 @@ cc_library(
+ # kimi_k3_detector.cpp (upstream cc40315e6) relies on C++20 string_view/map
+ # helpers while the Service default is C++17; compile this target as C++20.
+ set_property(TARGET xllm_chat_parse_runtime PROPERTY CXX_STANDARD 20)
++target_compile_options(xllm_chat_parse_runtime PRIVATE
++  "SHELL:-idirafter /usr/local/lib/python3.10/dist-packages/torch/include"
++  "SHELL:-idirafter /usr/local/lib/python3.10/dist-packages/torch/include/torch/csrc/api/include")
+ 
+ cc_library(
+   NAME
+diff --git a/xllm_service/scheduler/managers/instance_mgr.cpp b/xllm_service/scheduler/managers/instance_mgr.cpp
+index 4bf1b9e0fce215bbe79e862083b0ac2dd4e138a4..ee625bf4778cb60de78022994b0a23181222cb44 100644
+--- a/xllm_service/scheduler/managers/instance_mgr.cpp
++++ b/xllm_service/scheduler/managers/instance_mgr.cpp
+@@ -1795,7 +1795,16 @@ bool InstanceMgr::build_kv_route_plans(
+                          std::clamp(dp.kv_used_ratio(), 0.0, 1.0));
+           }
+           if (dp.has_kv_free_blocks()) {
+-            free_blocks = std::min(free_blocks, dp.kv_free_blocks());
++            // Old v1 states may report free alone. Extended states use the
++            // same per-rank admission budget as Coordinator batch credit.
++            uint64_t available = dp.kv_free_blocks();
++            if (dp.has_kv_total_blocks() ||
++                dp.has_prefix_cache_reclaimable_blocks() ||
++                dp.has_admission_reserve_blocks()) {
++              const auto admission = provider::native_kv_admission(dp);
++              available = admission ? admission->available : 0;
++            }
++            free_blocks = std::min(free_blocks, available);
+             has_free_blocks = true;
+           }
+         }
+diff --git a/xllm_service/scheduler/scheduler.cpp b/xllm_service/scheduler/scheduler.cpp
+index 015aa779df9ad4d2273a6a80cef7e33704c1495a..a8199bf80ade1e399bd8b6c014faf2231bd2dcb1 100644
+--- a/xllm_service/scheduler/scheduler.cpp
++++ b/xllm_service/scheduler/scheduler.cpp
+@@ -9629,6 +9629,10 @@ void Scheduler::run_observability_exporter() {
+           << " engine_kv_total_free_blocks=" << engine_kv.total_free_blocks
+           << " engine_kv_total_physical_blocks="
+           << engine_kv.total_physical_blocks
++          << " engine_kv_total_reclaimable_blocks="
++          << engine_kv.total_reclaimable_blocks
++          << " engine_kv_total_admission_reserve_blocks="
++          << engine_kv.total_admission_reserve_blocks
+           << " batch_credit_active=" << batch_credit.active
+           << " batch_credit_epoch=" << batch_credit.coordinator_epoch
+           << " batch_credit_active_routers=" << batch_credit.active_routers
+@@ -9840,6 +9844,10 @@ void Scheduler::run_observability_exporter() {
+             << " engine_kv_total_free_blocks=" << engine_kv.total_free_blocks
+             << " engine_kv_total_physical_blocks="
+             << engine_kv.total_physical_blocks
++            << " engine_kv_total_reclaimable_blocks="
++            << engine_kv.total_reclaimable_blocks
++            << " engine_kv_total_admission_reserve_blocks="
++            << engine_kv.total_admission_reserve_blocks
+             << " batch_credit_active=" << batch_credit.active
+             << " batch_credit_epoch=" << batch_credit.coordinator_epoch
+             << " batch_credit_active_routers=" << batch_credit.active_routers
+@@ -10555,13 +10563,10 @@ bool Scheduler::record_new_request(std::shared_ptr<ChatCallData> call_data,
+                                                       model,
+                                                       req_output,
+                                                       stream_state);
+-      } else if (req_output.finished &&
+-                 (!req_output.finished_on_prefill_instance ||
+-                  request_context->execution_mode ==
+-                      xllm::proto::EXECUTION_MODE_PREFILL_ONLY ||
+-                  request_context->execution_mode ==
+-                      xllm::proto::EXECUTION_MODE_LOCAL_PREFILL_DECODE)) {
+-        // for non-stream request, only send final result from decode instance
++      } else if (req_output.finished) {
++        // A terminal prefill output is the complete result when the request
++        // finishes on its first generated token. Do not leave non-stream HTTP
++        // callers with the default 200 response and an empty body.
+         return response_handler_.send_result_to_client(
+             call_data,
+             created_time,
+@@ -10640,12 +10645,10 @@ bool Scheduler::record_new_request(std::shared_ptr<AnthropicCallData> call_data,
+       if (stream) {
+         return response_handler_.send_delta_to_client(
+             call_data, model, req_output, *stream_encoder, stream_state);
+-      } else if (req_output.finished &&
+-                 (!req_output.finished_on_prefill_instance ||
+-                  request_context->execution_mode ==
+-                      xllm::proto::EXECUTION_MODE_PREFILL_ONLY ||
+-                  request_context->execution_mode ==
+-                      xllm::proto::EXECUTION_MODE_LOCAL_PREFILL_DECODE)) {
++      } else if (req_output.finished) {
++        // A terminal prefill output is the complete result when the request
++        // finishes on its first generated token. Do not leave non-stream HTTP
++        // callers with the default 200 response and an empty body.
+         return response_handler_.send_result_to_client(
+             call_data,
+             model,
+@@ -10697,13 +10700,10 @@ bool Scheduler::record_new_request(
+       if (stream) {
+         return response_handler_.send_delta_to_client(
+             call_data, include_usage, created_time, model, req_output);
+-      } else if (req_output.finished &&
+-                 (!req_output.finished_on_prefill_instance ||
+-                  request_context->execution_mode ==
+-                      xllm::proto::EXECUTION_MODE_PREFILL_ONLY ||
+-                  request_context->execution_mode ==
+-                      xllm::proto::EXECUTION_MODE_LOCAL_PREFILL_DECODE)) {
+-        // for non-stream request, only send final result from decode instance
++      } else if (req_output.finished) {
++        // A terminal prefill output is the complete result when the request
++        // finishes on its first generated token. Do not leave non-stream HTTP
++        // callers with the default 200 response and an empty body.
+         return response_handler_.send_result_to_client(
+             call_data, created_time, model, req_output);
+       }
+@@ -11221,14 +11221,10 @@ GenerationDeliveryResult Scheduler::handle_generation_detailed(
+               ? std::optional<uint64_t>(
+                     ready_output.usage->num_generated_tokens)
+               : std::nullopt;
++      // Every terminal output is the response boundary, including a request
++      // that finishes on the prefill instance before decode starts.
+       const bool crosses_response_boundary =
+-          request->stream ||
+-          (ready_output.finished &&
+-           (!ready_output.finished_on_prefill_instance ||
+-            request->execution_mode ==
+-                xllm::proto::EXECUTION_MODE_PREFILL_ONLY ||
+-            request->execution_mode ==
+-                xllm::proto::EXECUTION_MODE_LOCAL_PREFILL_DECODE));
++          request->stream || ready_output.finished;
+       if (!cb(std::move(ready_output))) {
+         if (request->call_data != nullptr &&
+             request->call_data->invalid_generated_output()) {
+diff --git a/xllm_service/tokenizer/tokenizers/CMakeLists.txt b/xllm_service/tokenizer/tokenizers/CMakeLists.txt
+index f60f8bb331e4f34a0aeee825a4591cef6bebcb02..a5b79fddb283c52be945d52342706b5c6bde252c 100644
+--- a/xllm_service/tokenizer/tokenizers/CMakeLists.txt
++++ b/xllm_service/tokenizer/tokenizers/CMakeLists.txt
+@@ -1,9 +1,6 @@
+-include(cargo_library)
+-
+-cargo_library(
+-  NAME
+-    rust_tokenizers
+-  HDRS
+-    tokenizers.h
+-)
++include(cc_library)
+ 
++add_library(rust_tokenizers STATIC IMPORTED GLOBAL)
++set_target_properties(rust_tokenizers PROPERTIES
++  IMPORTED_LOCATION /workspace/xllm-deps/rust/librust_tokenizers.a
++  INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR})

@@ -1,0 +1,33 @@
+diff --git a/xllm/function_call/qwen3_coder_detector.cpp b/xllm/function_call/qwen3_coder_detector.cpp
+index 4a2c932e31305a38d1f13fc2b47f7d27938b4919..319f44e69398d446c39218ff2783cf6187dcf5ab 100644
+--- a/xllm/function_call/qwen3_coder_detector.cpp
++++ b/xllm/function_call/qwen3_coder_detector.cpp
+@@ -104,7 +104,9 @@ std::string Qwen3CoderDetector::trim_ascii_whitespace(std::string_view input) {
+ }
+ 
+ bool Qwen3CoderDetector::has_tool_call(const std::string& text) {
+-  return text.find(tool_call_start_token_) != std::string::npos;
++  // Qwen4 can omit the outer <tool_call> wrapper.
++  return text.find(tool_call_start_token_) != std::string::npos ||
++         text.find(tool_call_prefix_) != std::string::npos;
+ }
+ 
+ nlohmann::json Qwen3CoderDetector::get_arguments_config(
+diff --git a/xllm/proto/provider.proto b/xllm/proto/provider.proto
+index 1e382ec5a64afb475aed4369cb6d828e023a04a3..fd9a12bad258bd680e1daf7c2ed0652bbca48d13 100644
+--- a/xllm/proto/provider.proto
++++ b/xllm/proto/provider.proto
+@@ -540,6 +540,13 @@ message PerDpEngineState {
+   // values alone cannot distinguish reflected dispatch from real shrinkage.
+   optional uint64 kv_total_blocks = 8;
+   optional uint64 admission_capacity = 9;
++  // Prefix-cache blocks that are not referenced by an active sequence and
++  // can therefore be evicted synchronously by the allocator before admitting
++  // new work. These blocks remain part of kv_total_blocks.
++  optional uint64 prefix_cache_reclaimable_blocks = 10;
++  // Engine-selected headroom excluded from upstream dispatch credit. Zero is
++  // valid when the Service batch-credit safety factor supplies the reserve.
++  optional uint64 admission_reserve_blocks = 11;
+ }
+ 
+ message EngineState {

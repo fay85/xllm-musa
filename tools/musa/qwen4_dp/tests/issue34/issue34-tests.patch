@@ -1,0 +1,365 @@
+diff --git a/tests/xllm_service/http_service/heartbeat_ingress_test.cpp b/tests/xllm_service/http_service/heartbeat_ingress_test.cpp
+index b47471302d7b53378f3109712fc5e3a63657c99e..31868c0e830c09bdbdd2ce0b03d99f0fa30e4f81 100644
+--- a/tests/xllm_service/http_service/heartbeat_ingress_test.cpp
++++ b/tests/xllm_service/http_service/heartbeat_ingress_test.cpp
+@@ -20,2 +20,4 @@ limitations under the License.
+ #include <chrono>
++#include <future>
++#include <mutex>
+ #include <memory>
+@@ -31,3 +33,3 @@ namespace {
+ 
+-class FakeHttpDependencies final : public RequestAdmissionService,
++class FakeHttpDependencies : public RequestAdmissionService,
+                                    public ProviderExecutionService,
+@@ -356,2 +358,135 @@ TEST(HttpInferenceIngressTest, ReadinessRejectionKeepsCompleteCorrelation) {
+ 
++// The upstream counters/last-request fields are not thread-safe. Serialize
++// only fake bookkeeping, never the real endpoint or request parsing.
++class OfflineChatDependencies final : public FakeHttpDependencies {
++ public:
++  void begin_request_lifecycle(
++      const std::shared_ptr<Request>& request) override {
++    std::lock_guard<std::mutex> guard(lock_);
++    FakeHttpDependencies::begin_request_lifecycle(request);
++  }
++
++  void reject_request_lifecycle(const std::shared_ptr<Request>& request,
++                                xllm::proto::EventReason reason) override {
++    std::lock_guard<std::mutex> guard(lock_);
++    FakeHttpDependencies::reject_request_lifecycle(request, reason);
++  }
++
++  bool schedule(std::shared_ptr<Request> request) override {
++    std::lock_guard<std::mutex> guard(lock_);
++    return FakeHttpDependencies::schedule(std::move(request));
++  }
++
++  bool record_new_request(std::shared_ptr<ChatCallData> call,
++                          std::shared_ptr<Request> request) override {
++    {
++      std::lock_guard<std::mutex> guard(lock_);
++      if (!FakeHttpDependencies::record_new_request(call, request)) {
++        return false;
++      }
++    }
++    // A positive control for ingress only. The separate nonstream fixture
++    // verifies real Scheduler/ResponseHandler completion and body rendering.
++    auto& response = call->response();
++    response.set_object("chat.completion");
++    response.add_choices()->mutable_message()->set_content("admitted");
++    return call->write_and_finish(response);
++  }
++
++ private:
++  std::mutex lock_;
++};
++
++// Exercise the real in-process HTTP endpoint. Fake dependencies never
++// dispatch an engine RPC. No network listener or model is needed.
++void check_invalid_chat_encoding(const std::string& invalid) {
++  Options options;
++  options.num_threads(1);
++  OfflineChatDependencies dependencies;
++  dependencies.accepting_requests = true;
++  dependencies.readiness.accepting_new_requests = true;
++  dependencies.readiness.reason = provider::ReadinessReason::READY;
++  dependencies.schedule_result = true;
++  XllmHttpServiceImpl service(
++      options, &dependencies, &dependencies, &dependencies);
++  const auto chat = [](const std::string& content) {
++    return std::string(R"({"model":"revision-a","stream":false,)")
++        + R"("messages":[{"role":"user","content":")" + content + R"("}]})";
++  };
++  const auto bad = call_chat(&service, chat(invalid));
++  EXPECT_FALSE(bad.failed);
++  EXPECT_EQ(bad.status_code, 400);
++  ASSERT_FALSE(bad.body.empty());
++  const auto body = nlohmann::json::parse(bad.body);
++  ASSERT_TRUE(body.contains("error"));
++  EXPECT_EQ(body.at("error").at("code"), "invalid_request");
++  EXPECT_EQ(body.at("error").at("type"), "invalid_request_error");
++  EXPECT_FALSE(body.at("error").at("message").get<std::string>().empty());
++  EXPECT_EQ(dependencies.lifecycle_rejections, 1u);
++  EXPECT_EQ(dependencies.schedule_calls, 0u);
++  EXPECT_EQ(dependencies.chat_record_calls, 0u);
++
++  // An intact pair must still enter scheduling on the same service.
++  const auto valid = call_chat(&service, chat(R"(\uD83D\uDE00)"));
++  EXPECT_FALSE(valid.failed);
++  EXPECT_EQ(valid.status_code, 200);
++  EXPECT_FALSE(valid.body.empty());
++  EXPECT_EQ(dependencies.lifecycle_begins, 2u);
++  EXPECT_EQ(dependencies.lifecycle_rejections, 1u);
++  EXPECT_EQ(dependencies.schedule_calls, 1u);
++  EXPECT_EQ(dependencies.chat_record_calls, 1u);
++}
++
++TEST(Qwen4OfflineIngressTest, LoneHighSurrogateReturns400) {
++  check_invalid_chat_encoding(R"(\uD83D)");
++}
++
++TEST(Qwen4OfflineIngressTest, LoneLowSurrogateReturns400) {
++  check_invalid_chat_encoding(R"(\uDC00)");
++}
++
++TEST(Qwen4OfflineIngressTest, RawInvalidUtf8Returns400) {
++  check_invalid_chat_encoding(std::string("bad") + static_cast<char>(0xbf));
++}
++
++TEST(Qwen4OfflineIngressTest, BadInputsDoNotRejectConcurrentValidControls) {
++  Options options;
++  options.num_threads(1);
++  OfflineChatDependencies dependencies;
++  dependencies.accepting_requests = true;
++  dependencies.readiness.accepting_new_requests = true;
++  dependencies.readiness.reason = provider::ReadinessReason::READY;
++  dependencies.schedule_result = true;
++  XllmHttpServiceImpl service(
++      options, &dependencies, &dependencies, &dependencies);
++  std::promise<void> start;
++  auto gate = start.get_future().share();
++  const std::vector<std::string> content{
++      R"(\uD83D)", R"(\uDC00)", std::string(1, static_cast<char>(0xbf)),
++      R"(\uD83D\uDE00)", "healthy", "正常"};
++  std::vector<std::future<InferenceHttpResult>> pending;
++  for (const auto& text : content) {
++    pending.emplace_back(std::async(std::launch::async, [&, text, gate] {
++      const auto body =
++          std::string(R"({"model":"revision-a","stream":false,)")
++          + R"("messages":[{"role":"user","content":")" + text + R"("}]})";
++      gate.wait();
++      return call_chat(&service, body);
++    }));
++  }
++  start.set_value();
++  for (size_t i = 0; i < pending.size(); ++i) {
++    const auto result = pending[i].get();
++    EXPECT_FALSE(result.failed);
++    EXPECT_EQ(result.status_code, i < 3 ? 400 : 200);
++    ASSERT_FALSE(result.body.empty());
++    const auto parsed = nlohmann::json::parse(result.body);
++    EXPECT_TRUE(parsed.contains(i < 3 ? "error" : "choices"));
++  }
++  EXPECT_EQ(dependencies.lifecycle_begins, 6u);
++  EXPECT_EQ(dependencies.lifecycle_rejections, 3u);
++  EXPECT_EQ(dependencies.schedule_calls, 3u);
++  EXPECT_EQ(dependencies.chat_record_calls, 3u);
++}
++
+ TEST(HttpInferenceIngressTest, MalformedRequestHasOnePermanentRejection) {
+diff --git a/tests/xllm_service/scheduler/scheduler_media_lifecycle_test.cpp b/tests/xllm_service/scheduler/scheduler_media_lifecycle_test.cpp
+index f0088d845001bcd0ba1dddedac9f619d5865101c..be59e583661c3e2efa301efcefdbeec7f877adda 100644
+--- a/tests/xllm_service/scheduler/scheduler_media_lifecycle_test.cpp
++++ b/tests/xllm_service/scheduler/scheduler_media_lifecycle_test.cpp
+@@ -26,2 +26,3 @@ limitations under the License.
+ #include <mutex>
++#include <nlohmann/json.hpp>
+ #include <stdexcept>
+@@ -44,9 +45,10 @@ class SchedulerMediaTestPeer final {
+  public:
+-  explicit SchedulerMediaTestPeer(uint64_t queued_bytes = 1024) {
++  explicit SchedulerMediaTestPeer(uint64_t queued_bytes = 1024,
++                                  uint64_t prompt_limit = 100) {
+     FlowControlConfig config;
+-    config.max_queued_prompt_tokens = 100;
++    config.max_queued_prompt_tokens = prompt_limit;
+     config.max_queued_bytes = queued_bytes;
+-    config.max_model_queued_prompt_tokens = 100;
++    config.max_model_queued_prompt_tokens = prompt_limit;
+     config.max_model_queued_bytes = queued_bytes;
+-    config.max_queued_tokens_per_tenant = 100;
++    config.max_queued_tokens_per_tenant = prompt_limit;
+     config.max_queue_wait_ms = 1000;
+@@ -81,2 +83,29 @@ class SchedulerMediaTestPeer final {
+ 
++  bool register_nonstream_chat(std::shared_ptr<ChatCallData> call) {
++    request = std::make_shared<Request>();
++    request->correlation.set_request_uid("offline-long-chat");
++    request->correlation.set_attempt_seq(0);
++    request->model = "Qwen4-35B-A3B-FP8";
++    request->provider_id = xllm::proto::PROVIDER_ID_XLLM_NATIVE;
++    request->execution_mode = xllm::proto::EXECUTION_MODE_REMOTE_PD;
++    request->stream = false;
++    request->tenant_id = "tenant";
++    request->flow_id = "flow";
++    request->token_ids.assign(23600, 42);
++    request->request_deadline = RequestDeadline::from_remaining_ms(30000);
++    request->canonical_request.emplace().set_canonical_payload("offline");
++    request->dispatch_callback = [](const std::shared_ptr<Request>&) {
++      ADD_FAILURE() << "Offline test must not dispatch an RPC";
++      return false;
++    };
++    scheduler_.output_threadpools_.emplace_back(std::make_unique<ThreadPool>());
++    return scheduler_.record_new_request(std::move(call), request);
++  }
++
++  void hard_terminal(llm::StatusCode code) {
++    std::lock_guard<std::mutex> guard(request->output_dispatch_mutex);
++    scheduler_.fail_output_dispatch_locked(
++        request, code, "offline hard terminal", OutputTerminalSource::SERVICE);
++  }
++
+   bool publish() {
+@@ -278,2 +307,161 @@ namespace {
+ 
++class Qwen4OfflineNonStreamTest : public ::testing::Test {
++ protected:
++  class Done final : public google::protobuf::Closure {
++   public:
++    void Run() override { ++calls; }
++    int calls = 0;
++  };
++
++  void SetUp() override {
++    wire.set_stream(false);
++    call = std::make_shared<ChatCallData>(
++        &controller, false, &done, &wire, &response);
++    ASSERT_TRUE(peer.register_nonstream_chat(call));
++    ASSERT_TRUE(peer.request->output_callback);
++    EXPECT_EQ(peer.request->token_ids.size(), 23600u);
++    EXPECT_EQ(peer.request->execution_mode,
++              xllm::proto::EXECUTION_MODE_REMOTE_PD);
++  }
++
++  void deliver(bool on_prefill,
++               std::optional<llm::StatusCode> failure,
++               int expected_status,
++               const std::string& expected_code = "") {
++    llm::RequestOutput output;
++    output.request_id = "offline-chat-id";
++    output.finished_on_prefill_instance = true;
++    if (!on_prefill) {
++      // Intermediate Prefill must leave the transport open for Decode.
++      ASSERT_TRUE(peer.request->output_callback(output));
++      ASSERT_FALSE(call->finished());
++      EXPECT_EQ(done.calls, 0);
++      EXPECT_TRUE(controller.response_attachment().empty());
++    }
++    output.finished_on_prefill_instance = on_prefill;
++    output.finished = true;
++    if (failure) {
++      output.status = llm::Status(*failure, "offline terminal failure");
++    } else {
++      auto& choice = output.outputs.emplace_back();
++      choice.index = 0;
++      choice.text = "OK";
++      choice.finish_reason = on_prefill ? "length" : "stop";
++      auto& usage = output.usage.emplace();
++      usage.num_prompt_tokens = 23600;
++      usage.num_generated_tokens = on_prefill ? 1 : 2;
++      usage.num_total_tokens = 23600 + usage.num_generated_tokens;
++    }
++    // Execute the callback installed by Scheduler::record_new_request, so a
++    // regression to the former Decode-only predicate fails this test.
++    ASSERT_TRUE(peer.request->output_callback(output));
++    EXPECT_TRUE(call->finished());
++    call->complete_transport();
++    ASSERT_EQ(done.calls, 1);
++    call->complete_transport();
++    ASSERT_EQ(done.calls, 1);
++    EXPECT_EQ(controller.http_response().status_code(), expected_status);
++    EXPECT_FALSE(controller.Failed());
++    const auto bytes = controller.response_attachment().to_string();
++    ASSERT_FALSE(bytes.empty()) << "No completed response may be empty";
++    const auto body = nlohmann::json::parse(bytes);
++    if (failure) {
++      EXPECT_GE(expected_status, 400);
++      ASSERT_TRUE(body.contains("error"));
++      EXPECT_EQ(body.at("error").at("code"), expected_code);
++      EXPECT_FALSE(body.at("error").at("message").get<std::string>().empty());
++      EXPECT_FALSE(body.contains("choices"));
++      return;
++    }
++    EXPECT_EQ(body.at("object"), "chat.completion");
++    EXPECT_EQ(body.at("id"), "offline-chat-id");
++    EXPECT_EQ(body.at("model"), "Qwen4-35B-A3B-FP8");
++    ASSERT_EQ(body.at("choices").size(), 1u);
++    const auto& choice = body.at("choices").at(0);
++    EXPECT_EQ(choice.at("message").at("role"), "assistant");
++    EXPECT_EQ(choice.at("message").at("content"), "OK");
++    EXPECT_EQ(choice.at("finish_reason"), on_prefill ? "length" : "stop");
++    EXPECT_EQ(body.at("usage").at("prompt_tokens"), 23600);
++    EXPECT_EQ(body.at("usage").at("completion_tokens"), on_prefill ? 1 : 2);
++    EXPECT_EQ(body.at("usage").at("total_tokens"), on_prefill ? 23601 : 23602);
++  }
++
++  // A socketless brpc::Controller always reports IsCanceled(). Model only
++  // the connected peer. Writes and completion use the real ChatCallData.
++  class ConnectedTransport final : public CallData {
++   public:
++    explicit ConnectedTransport(std::shared_ptr<ChatCallData> chat)
++        : chat_(std::move(chat)) {}
++    bool proceed(bool ok) override { return chat_->proceed(ok); }
++    bool is_disconnected() const override { return false; }
++    void notify_on_disconnect(std::function<void()>) override {}
++    void complete_transport() override { chat_->complete_transport(); }
++
++   private:
++    std::shared_ptr<ChatCallData> chat_;
++  };
++
++  void check_hard_terminal(llm::StatusCode code, int status) {
++    // The media peer has no live InstanceMgr. Drive the hard deadline path
++    // on its published RECEIVED request (no route to release), reusing the
++    // production non-stream callback installed by register_nonstream_chat.
++    SchedulerMediaTestPeer pending;
++    ASSERT_TRUE(pending.publish());
++    pending.request->stream = false;
++    pending.request->call_data = std::make_shared<ConnectedTransport>(call);
++    pending.request->output_callback = peer.request->output_callback;
++    ASSERT_FALSE(pending.request->call_data->is_disconnected());
++    pending.hard_terminal(code);
++    ASSERT_TRUE(call->finished());
++    ASSERT_EQ(done.calls, 1);
++    EXPECT_TRUE(pending.request->output_dispatch_closed);
++    EXPECT_EQ(pending.request->lifecycle.state(), RequestQueueState::TERMINAL);
++    EXPECT_EQ(controller.http_response().status_code(), status);
++    const auto body = controller.response_attachment().to_string();
++    ASSERT_FALSE(body.empty());
++    const auto error = nlohmann::json::parse(body).at("error");
++    EXPECT_FALSE(error.at("message").get<std::string>().empty());
++    EXPECT_EQ(error.at("code"), status == 504 ? "request_timeout"
++                                              : "internal_error");
++    pending.hard_terminal(code);
++    EXPECT_EQ(done.calls, 1);
++    EXPECT_EQ(body, controller.response_attachment().to_string());
++  }
++
++  brpc::Controller controller;
++  Done done;
++  xllm::proto::ChatRequest wire;
++  xllm::proto::ChatResponse response;
++  std::shared_ptr<ChatCallData> call;
++  SchedulerMediaTestPeer peer{1024 * 1024, 32768};
++};
++
++TEST_F(Qwen4OfflineNonStreamTest, TerminalPrefillReturnsOneTokenBody) {
++  deliver(true, std::nullopt, 200);
++}
++
++TEST_F(Qwen4OfflineNonStreamTest, DecodeAfterPrefillReturnsBody) {
++  deliver(false, std::nullopt, 200);
++}
++
++TEST_F(Qwen4OfflineNonStreamTest, TimeoutReturns504Json) {
++  deliver(false, llm::StatusCode::DEADLINE_EXCEEDED, 504, "request_timeout");
++}
++
++TEST_F(Qwen4OfflineNonStreamTest, CancellationReturns500Json) {
++  deliver(true, llm::StatusCode::CANCELLED, 500, "internal_error");
++}
++
++TEST_F(Qwen4OfflineNonStreamTest, SchedulerTimeoutClosesOnceWithJson) {
++  check_hard_terminal(llm::StatusCode::DEADLINE_EXCEEDED, 504);
++}
++
++TEST_F(Qwen4OfflineNonStreamTest, SchedulerCancellationClosesOnceWithJson) {
++  check_hard_terminal(llm::StatusCode::CANCELLED, 500);
++}
++
++TEST_F(Qwen4OfflineNonStreamTest, EngineFailureReturns503Json) {
++  deliver(false, llm::StatusCode::UNAVAILABLE, 503, "service_unavailable");
++}
++
+ class RequestStagesSink final : public google::LogSink {

@@ -1,0 +1,50 @@
+# Qwen4-35B-A3B-FP8 在 dev10 上的 PD 服务
+
+本目录与 xLLM 主树一起使用。目标容器为 qwen4-verify-xhigh201，依赖容器已有的 MUSA 4.3.10、xllm-deps、SDK 兼容头、Rust、FlashInfer 算子、xllm-service-issue3 源码和对应编译缓存。模型在 /mnt/nfs_shared/models/Qwen4-35B-A3B-FP8。服务端及 worker 必须使用同一版传输协议，旧版 IPC 描述符不包含分配内偏移。
+
+## 构建和启动
+
+```bash
+cd /workspace/xllm-mt-main
+D=tools/musa/qwen4_dp
+JOBS=8 bash "$D/build.sh"
+JOBS=6 bash "$D/build_service.sh"
+PORT_BASE=27100 bash "$D/start.sh"
+```
+
+build.sh 的 prepare.sh 根据校验和向 Mooncake 和 minja 源码应用补丁。它不会重新安装 vcpkg。build_service.sh 在 build/musa4310/service 中以固定版本源码和构建图为基础编译服务，运行 10 项定向校验后安装。服务与两个 worker 组都从 build/musa4310 取二进制，无需历史 overlay 对象。外部模型和已有算子库仍是运行依赖。安装新文件后须重启相应服务才能生效。
+
+默认 1P(DP5)1D(DP3)，P 用卡 0、1、2、4、5，D 用卡 3、6、7。设置 TOPOLOGY=2+2 可仅使用 0 至 3 卡。默认端口 25100。启动脚本独占 qwen4-state/start.lock，前台运行，Ctrl-C 停止本次启动的进程。等待 READY 后发请求。日志在 /workspace/qwen4-state/current/logs。启动脚本检查两个 worker 组入口、router 和 coordinator 的 LinkInstance 以及 /readyz。
+
+默认双侧前缀缓存、MTP K=2、Prefill piecewise graph、FA3 Decode 8 splits、官方模板和 qwen3_coder 解析器。TRANSPORT=mtlink 强制 MUSA IPC，TRANSPORT=auto 使用 Mooncake 的设备探测。不同传输或 Decode 缓存策略须单独标注。KV_DIAGNOSTICS=1 记录槽位和传输诊断。PROMPT_PROBE=1 会记录输入末尾及首个输出的 token ID，只供本地授权诊断，日志按请求数据保护。
+
+## 测试
+
+```bash
+cd /workspace/xllm-mt-main/tools/musa/qwen4_dp
+python3 -B tests/test_stream.py --url http://127.0.0.1:27100 --run --out /workspace/stream-new
+python3 -B tests/accept.py --url http://127.0.0.1:27100 --run --out /workspace/accept-new --logs /workspace/qwen4-state/current/logs
+PORT_BASE=27100 bash bench.sh /workspace/poc-new c24
+```
+
+每次使用新输出目录。流式测试覆盖字节级响应、停止词、单 token 上限和非法编码，务必在隔离服务中执行。生成结果要核查首词、工具参数、停止原因和长度，不能只看 HTTP 状态。bench.sh 校验原版客户端 SHA256 后运行单档 C24，游标 177，预热 20 秒、稳态 120 秒。定向重放中的温度和输出上限变体不用于正式性能计分。
+
+在 0 和 3 号卡都空闲时可单独执行 IPC 映射测试。测试逐字节校验映射起点和 2 MiB 偏移处的两块数据。
+
+```bash
+source /workspace/musa4310_1202/activate.sh
+MUSA_VISIBLE_DEVICES=0 MTHREADS_VISIBLE_DEVICES=0 python3 -B tests/ipc_offset.py
+```
+
+服务子项目的固定版本、依赖和已知失败见 service/README.md。客户场景的测试说明见 tests/README.md 和 tests/issue34/README.md。AGGREGATED.md 仅描述独立的融合部署试验，与本目录默认 PD 拓扑分开使用。
+
+## 长上下文注意力对照
+
+默认保留 1217 的 dense 执行路径和 DP 等待策略。需要实验性分页 QSA 时仅在独立、未分片的 DP 组上启用，且 P 与 D 同时配置。已有脚本通过环境透传给两个组。
+
+```bash
+XLLM_QWEN4_QSA_PAGED=1 XLLM_QWEN4_QSA_PAGED_DENSE_FAST=0 \
+XLLM_QWEN4_QSA_SKIP_INDEXER_WRITE=0 PORT_BASE=27100 bash start.sh
+```
+
+该模式为 target 的 10 层额外分配 INDEX 缓存，改变图分桶和调度适用条件。短序列也写索引，使长序列能读到已有分组。须独立验证性能和准确性。使用该模式不能根据首个输出 token 直接判定对错。

@@ -1,0 +1,52 @@
+--- a/include/minja/minja.hpp
++++ b/include/minja/minja.hpp
+@@ -2842,6 +2842,49 @@
+     }
+     return res;
+   }));
++  // Jinja's ``sort`` filter is used by the Qwen4 chat template to order
++  // pending tool responses by their recorded position.  Minja historically
++  // provided ``dictsort`` but did not expose the list ``sort`` filter, so the
++  // template parsed successfully and failed only when a tool request was
++  // rendered.  Keep the implementation deliberately small and stable.  The
++  // template only requires ``attribute=`` and the standard optional
++  // ``reverse=`` argument.
++  globals.set("sort", Value::callable([](const std::shared_ptr<Context> &, ArgumentsValue & args) {
++    if (args.args.empty() || !args.args[0].is_array()) {
++      throw std::runtime_error("sort expects an array");
++    }
++
++    std::string attribute;
++    if (args.has_named("attribute")) {
++      attribute = args.get_named("attribute").get<std::string>();
++    }
++    const bool reverse =
++        args.has_named("reverse") && args.get_named("reverse").to_bool();
++
++    std::vector<Value> values;
++    values.reserve(args.args[0].size());
++    args.args[0].for_each([&](Value & value) { values.push_back(value); });
++
++    auto key = [&attribute](const Value & value) {
++      if (attribute.empty()) {
++        return value;
++      }
++      Value object = value;
++      return object.get(Value(attribute));
++    };
++    std::stable_sort(values.begin(), values.end(), [&](const Value & lhs,
++                                                       const Value & rhs) {
++      const Value lhs_key = key(lhs);
++      const Value rhs_key = key(rhs);
++      return reverse ? rhs_key < lhs_key : lhs_key < rhs_key;
++    });
++
++    auto result = Value::array();
++    for (const auto & value : values) {
++      result.push_back(value);
++    }
++    return result;
++  }));
+   globals.set("join", simple_function("join", { "items", "d" }, [](const std::shared_ptr<Context> &, Value & args) {
+     auto do_join = [](Value & items, const std::string & sep) {
+       if (!items.is_array()) throw std::runtime_error("object is not iterable: " + items.dump());

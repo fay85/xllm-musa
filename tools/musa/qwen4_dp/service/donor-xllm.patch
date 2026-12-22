@@ -1,0 +1,16 @@
+--- a/xllm/proto/provider.proto
++++ b/xllm/proto/provider.proto
+@@ -540,6 +540,13 @@
+   // values alone cannot distinguish reflected dispatch from real shrinkage.
+   optional uint64 kv_total_blocks = 8;
+   optional uint64 admission_capacity = 9;
++  // Prefix-cache blocks that are not referenced by an active sequence and
++  // can therefore be evicted synchronously by the allocator before admitting
++  // new work. These blocks remain part of kv_total_blocks.
++  optional uint64 prefix_cache_reclaimable_blocks = 10;
++  // Engine-selected headroom excluded from upstream dispatch credit. Zero is
++  // valid when the Service batch-credit safety factor supplies the reserve.
++  optional uint64 admission_reserve_blocks = 11;
+ }
+ 
+ message EngineState {
