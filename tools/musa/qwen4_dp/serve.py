@@ -81,6 +81,7 @@ def environment():
         raise ValueError("Choose mtlink or auto")
     if mode == "mtlink":
         env["MC_FORCE_MUSA"] = "1"
+        env["XLLM_MUSA_PD_IPC_ROWS"] = os.getenv("XLLM_MUSA_PD_IPC_ROWS", "1")
     else:
         env.pop("MC_FORCE_MUSA", None)
     return env

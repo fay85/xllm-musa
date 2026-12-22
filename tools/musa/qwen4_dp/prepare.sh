@@ -10,7 +10,11 @@ apply_once() {
    patch -s -F0 -p1 --batch --forward < "$patch_file")
 }
 if ! (cd third_party/Mooncake && sha256sum -c --quiet "$pkg/mooncake.sha256" >/dev/null 2>&1); then
-  apply_once third_party/Mooncake "$pkg/mooncake-mtlink.patch"
+  if (cd third_party/Mooncake && sha256sum -c --quiet "$pkg/mooncake-v1.sha256" >/dev/null 2>&1); then
+    apply_once third_party/Mooncake "$pkg/mooncake-v1-to-v2.patch"
+  else
+    apply_once third_party/Mooncake "$pkg/mooncake-mtlink.patch"
+  fi
   (cd third_party/Mooncake && sha256sum -c --quiet "$pkg/mooncake.sha256")
 fi
 # Reuse a verified local sort implementation or add the same filter as Service.

@@ -1,0 +1,103 @@
+--- a/mooncake-transfer-engine/include/transport/musa_transport/musa_transport.h
++++ b/mooncake-transfer-engine/include/transport/musa_transport/musa_transport.h
+@@ -27,6 +27,11 @@
+    public:
+     MusaTransport();
+ 
++    // Synchronous single-device PD reader. 0 = done, 1 = not eligible,
++    // -1 = hard error. No fallback is allowed after the first device write.
++    int pullMappedRows(const std::vector<TransferRequest>& requests,
++                       int (*launch)(void**, void**, size_t*, size_t, void*));
++
+     ~MusaTransport();
+ 
+     Status OpenChannel(const std::string& segment_name, SegmentID sid) override;
+--- a/mooncake-transfer-engine/src/transport/musa_transport/musa_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/musa_transport/musa_transport.cpp
+@@ -501,6 +501,86 @@
+     return Status::OK();
+ }
+ 
++// Access only registrations exported by the remote peer. Validate all
++// ranges before launching. The engine has already bounded each local range.
++int MusaTransport::pullMappedRows(
++    const std::vector<TransferRequest> &requests,
++    int (*launch)(void **, void **, size_t *, size_t, void *)) {
++    if (requests.empty() || use_fabric_mem_) return 1;
++    const auto sid = requests.front().target_id;
++    if (sid == LOCAL_SEGMENT_ID) return 1;
++    auto desc = metadata_->getSegmentDescByID(sid);
++    if (!desc || desc->protocol != "musa") return 1;
++    const auto device = getDeviceForPointer(requests.front().source);
++    int current = -1;
++    if (device < 0 || cudaGetDevice(&current) != cudaSuccess ||
++        device != current) return 1;
++    std::vector<void *> srcs, dsts;
++    std::vector<size_t> sizes;
++    std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
++    srcs.reserve(requests.size());
++    dsts.reserve(requests.size());
++    sizes.reserve(requests.size());
++    intervals.reserve(requests.size());
++    uint64_t base = 0, length = 0, mapped = 0;
++    for (const auto &r : requests) {
++        if (r.opcode != TransferRequest::READ || r.target_id != sid ||
++            !r.length || !r.source) return 1;
++        const auto off = r.target_offset;
++        if (off < base || r.length > length || off - base > length - r.length) {
++            bool found = false;
++            for (const auto &b : desc->buffers) {
++                if (b.shm_name.empty() || off < b.addr || r.length > b.length ||
++                    off - b.addr > b.length - r.length) continue;
++                base = mapped = b.addr;
++                length = b.length;
++                if (relocateSharedMemoryAddress(mapped, length, sid) != 0)
++                    return -1;
++                found = true;
++                break;
++            }
++            if (!found) return -1;
++        }
++        const auto src = mapped + (off - base);
++        const auto dst = reinterpret_cast<uintptr_t>(r.source);
++        if (r.length > UINTPTR_MAX - dst || r.length > UINTPTR_MAX - src)
++            return 1;
++        srcs.push_back(reinterpret_cast<void *>(src));
++        dsts.push_back(r.source);
++        sizes.push_back(r.length);
++        intervals.emplace_back(dst, dst + r.length);
++    }
++    std::sort(intervals.begin(), intervals.end());
++    for (size_t i = 1; i < intervals.size(); ++i)
++        if (intervals[i - 1].second > intervals[i].first) return 1;
++
++    auto stream = tl_device_stream_pool.getOrCreate(device).stream;
++    auto event = getCallerSyncEvent();
++    if (!stream || !event ||
++        cudaEventRecord(event, cudaStreamPerThread) != cudaSuccess ||
++        cudaEventSynchronize(event) != cudaSuccess) return -1;
++    const int rc = launch(srcs.data(), dsts.data(), sizes.data(), sizes.size(),
++                          reinterpret_cast<void *>(stream));
++    // Drain even on partial launch failure before returning the KV slots.
++    const auto done = musaStreamSynchronize(stream);
++    if (rc || done != musaSuccess) {
++        LOG(ERROR) << "MTLink row pull failed: launch=" << rc
++                   << " completion=" << static_cast<int>(done);
++        return -1;
++    }
++    LOG_FIRST_N(INFO, 4) << "MusaTransport: MTLink IPC row pull rows="
++                         << sizes.size();
++    return 0;
++}
++
++int pullMusaRows(Transport *transport,
++                 const std::vector<Transport::TransferRequest> &requests,
++                 int (*launch)(void **, void **, size_t *, size_t, void *)) {
++    if (!transport) return 1;
++    // Caller got the instance from getTransport("musa").
++    return static_cast<MusaTransport *>(transport)->pullMappedRows(requests, launch);
++}
++
+ Status MusaTransport::submitTransfer(
+     BatchID batch_id, const std::vector<TransferRequest> &entries) {
+     auto &batch_desc = *((BatchDesc *)(batch_id));

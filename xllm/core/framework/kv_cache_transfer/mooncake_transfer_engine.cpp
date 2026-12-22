@@ -41,6 +41,15 @@ limitations under the License.
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "util/net.h"
 
+#if defined(USE_MUSA)
+extern "C" int xllm_musa_pull_rows(void**, void**, size_t*, size_t, void*);
+namespace mooncake {
+int pullMusaRows(Transport*,
+                 const std::vector<Transport::TransferRequest>&,
+                 int (*)(void**, void**, size_t*, size_t, void*));
+}
+#endif
+
 namespace xllm {
 
 namespace {
@@ -1593,7 +1602,29 @@ bool MooncakeTransferEngine::move_memory_regions(
   constexpr size_t kMaxRegionsPerBatch = 4096;
   size_t submitted_batches = 0;
   Timer transfer_timer;
-  for (size_t begin = 0; begin < entries.size(); begin += kMaxRegionsPerBatch) {
+  size_t next_entry = 0;
+#if defined(USE_MUSA)
+  // MTLink can read the mapped peer pages directly. Avoid thousands of
+  // per-fragment driver copies and per-task polls on fragmented KV pulls.
+  static const bool ipc_rows =
+      util::get_bool_env("XLLM_MUSA_PD_IPC_ROWS", false);
+  if (ipc_rows && move_opcode == MoveOpcode::READ && entries.size() >= 96 &&
+      remote_segment_desc->protocol == "musa" &&
+      local_segment_desc->protocol == "musa") {
+    const auto status = mooncake::pullMusaRows(
+        engine->getTransport("musa"), entries, xllm_musa_pull_rows);
+    if (status < 0) {
+      COUNTER_INC(mooncake_transfer_failed_total);
+      return false;
+    }
+    if (status == 0) {
+      next_entry = entries.size();
+      submitted_batches = (entries.size() + 95) / 96;
+    }
+  }
+#endif
+  for (size_t begin = next_entry; begin < entries.size();
+       begin += kMaxRegionsPerBatch) {
     ++submitted_batches;
     const size_t end = std::min(begin + kMaxRegionsPerBatch, entries.size());
     std::vector<TransferRequest> batch_entries(entries.begin() + begin,
