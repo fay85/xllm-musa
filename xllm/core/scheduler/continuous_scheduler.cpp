@@ -373,6 +373,20 @@ std::vector<Batch> ContinuousScheduler::prepare_batch() {
   auto state = make_state();
 
   // Common phases (strategy-independent)
+#if defined(USE_MUSA)
+  // Local reuse is ordered by the compute stream. A new PD admission can
+  // start an IPC or RDMA write from a different thread before graph replay.
+  if (options_.enable_schedule_overlap() && options_.enable_disagg_pd() &&
+      options_.instance_role() == InstanceRole::DECODE &&
+      options_.kv_cache_transfer_mode() == "PULL" &&
+      state.model_args.model_type() == "qwen4_moe" && !is_first_step_ &&
+      std::any_of(last_batch_.begin(),
+                  last_batch_.end(),
+                  [](const Batch& batch) { return !batch.empty(); })) {
+    state.inflight_decode = &last_running_requests_;
+    state.retiring_decode = &retiring_decode_requests_;
+  }
+#endif
   policy_->drain_request_queue(state, request_queue_);
   auto finished = policy_->collect_finished(state);
   drain_decode_restore_waiting(finished);
@@ -654,6 +668,17 @@ void ContinuousScheduler::step_with_schedule_overlap(
   if (!is_first_step_ && !last_batch_all_empty) {
     engine_->update_last_step_result(last_batch_);
     process_batch_output(true);
+    if (!retiring_decode_requests_.empty()) {
+      for (const auto& request : retiring_decode_requests_) {
+        VLOG(1) << "[QWEN4_PD_RETIRE] collected request_id="
+                << request->request_id();
+        clear_mtp_bootstrap(request.get());
+        kv_cache_manager_->deallocate(request.get());
+      }
+      response_processor_->process_completed_requests(
+          retiring_decode_requests_);
+      retiring_decode_requests_.clear();
+    }
   }
   last_batch_ = std::move(batch);
   last_running_sequences_ = running_sequences_;

@@ -3,6 +3,7 @@
 #include <absl/time/clock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <future>
@@ -93,7 +94,6 @@ class FakeTokenizer : public Tokenizer {
     NOT_IMPLEMENTED();
   }
   std::string id_to_token(int32_t id) const { NOT_IMPLEMENTED(); }
-  size_t vocab_size() const { NOT_IMPLEMENTED(); }
   std::unique_ptr<Tokenizer> clone() const {
     return std::make_unique<FakeTokenizer>();
   }
@@ -358,7 +358,8 @@ std::vector<std::shared_ptr<Request>> generate_request(
 std::shared_ptr<Request> generate_request_with_prompt_tokens(
     const std::vector<int32_t>& prompt_token_ids,
     int32_t max_tokens,
-    int32_t max_context_len) {
+    int32_t max_context_len,
+    bool enable_schedule_overlap = false) {
   RequestSamplingParam sampling_param;
   SchedulerParam scheduler_param;
 
@@ -379,7 +380,7 @@ std::shared_ptr<Request> generate_request_with_prompt_tokens(
                          false,
                          false,
                          false,
-                         false,
+                         enable_schedule_overlap,
                          nullptr,
                          nullptr);
 
@@ -874,7 +875,8 @@ TEST(ContinuousSchedulerTest, CancelledOverlapRequestReleasesBeforeResult) {
 //               (copied at step N's tail) keeps the request object alive
 //               until this collection completes.
 //
-// The early block free is safe for a non-DFlash2 overlap step because every
+// Qwen4 remote PULL can write from another thread (tested separately below).
+// For local non-DFlash2 overlap, early block reuse is safe because every
 // device access to KV/LINEAR cache tensors is enqueued on the per-worker
 // compute stream in step-task order (single-threaded WorkerImpl task pool,
 // worker_impl.h; LLMWorkerImpl::step_for_schedule_overlap chains the deferred
@@ -1143,6 +1145,146 @@ TEST(ContinuousSchedulerTest,
   EXPECT_EQ(engine.block_manager_pool()->num_free_blocks().front(),
             initial_free_blocks);
 }
+
+#if defined(USE_MUSA)
+namespace {
+// Simulate the interval between dispatch and collection. A new PD PULL
+// allocates from the same pool but writes outside the local compute stream.
+class Qwen4PullEngine final : public FakeEngine {
+ public:
+  Qwen4PullEngine()
+      : FakeEngine(/*num_blocks=*/16,
+                   /*block_size=*/128,
+                   /*enable_prefix_cache=*/false,
+                   /*enable_linear_attention=*/true,
+                   InstanceRole::DECODE) {
+    ModelArgs args = model_args();
+    args.model_type("qwen4_moe");
+    set_model_args(std::move(args));
+  }
+
+  ForwardOutput step(std::vector<Batch>& batches) override {
+    for (Batch& batch : batches) {
+      for (Sequence* seq : batch.get_sequences()) {
+        EXPECT_FALSE(seq->finished());
+        EXPECT_FALSE(seq->cancelled());
+        seq->append_token(Token(-1));
+        ++dispatches_;
+      }
+    }
+    return {};
+  }
+
+  void update_last_step_result(std::vector<Batch>& batches) override {
+    for (Batch& batch : batches) {
+      for (Sequence* seq : batch.get_sequences()) {
+        ++collections_;
+        if (!seq->finished() && !seq->cancelled()) {
+          seq->update_last_step_token(Token(5));
+          continue;
+        }
+        ++terminal_collections_;
+        ASSERT_TRUE(seq->has_linear_state_slot());
+        ASSERT_EQ(seq->kv_state().num_blocks(BlockType::KV), 1u);
+        EXPECT_GT(seq->kv_cache_tokens_num(), 0u);
+        EXPECT_TRUE(seq->get_mtp_bootstrap_embedding().defined());
+
+        auto incoming = generate_request_with_prompt_tokens(
+            {5, 6, 7, 8}, /*max_tokens=*/8, /*max_context_len=*/32);
+        Sequence* other = incoming->sequences().front().get();
+        ASSERT_TRUE(block_manager_pool()->try_allocate(other));
+        ASSERT_TRUE(other->has_linear_state_slot());
+        ASSERT_EQ(other->kv_state().num_blocks(BlockType::KV), 1u);
+        EXPECT_NE(other->get_linear_state_slot_id(),
+                  seq->get_linear_state_slot_id());
+        EXPECT_NE(other->kv_state().blocks(BlockType::KV).front().id(),
+                  seq->kv_state().blocks(BlockType::KV).front().id());
+        block_manager_pool()->deallocate(other);
+      }
+    }
+  }
+
+  size_t dispatches() const { return dispatches_; }
+  size_t collections() const { return collections_; }
+  size_t terminal_collections() const { return terminal_collections_; }
+
+ private:
+  size_t dispatches_ = 0;
+  size_t collections_ = 0;
+  size_t terminal_collections_ = 0;
+};
+
+void check_qwen4_pull_retirement(bool cancel) {
+  ScopedConfigValue<bool> overlap(
+      SchedulerConfig::get_instance().enable_schedule_overlap(), true);
+  ScopedConfigValue<bool> xtensor(
+      KVCacheConfig::get_instance().enable_xtensor(), false);
+  Qwen4PullEngine engine;
+  auto options =
+      create_scheduler_options(/*max_tokens_per_batch=*/32,
+                               /*max_seqs_per_batch=*/4,
+                               /*num_speculative_tokens=*/2,
+                               /*max_tokens_per_chunk_for_prefill=*/32,
+                               /*dp_size=*/1);
+  options.enable_schedule_overlap(true)
+      .enable_disagg_pd(true)
+      .instance_role(InstanceRole::DECODE)
+      .kv_cache_transfer_mode("PULL");
+  std::atomic<size_t> responses{0};
+  TestContinuousScheduler scheduler(&engine, options);
+  auto* pool = engine.block_manager_pool();
+  const auto initial_free_blocks = pool->num_free_blocks();
+  auto request =
+      generate_request_with_prompt_tokens({1, 2, 3, 4},
+                                          /*max_tokens=*/2,
+                                          /*max_context_len=*/32,
+                                          /*enable_schedule_overlap=*/true);
+  request->state().output_func = [&responses](const RequestOutput&) {
+    ++responses;
+    return true;
+  };
+
+  // The prompt KV, linear state and first token arrived from prefill.
+  Sequence* seq = request->sequences().front().get();
+  ASSERT_TRUE(pool->try_allocate(seq));
+  ASSERT_TRUE(seq->has_linear_state_slot());
+  seq->append_token(Token(-1));
+  seq->update_last_step_token(Token(1));
+  seq->update_mtp_bootstrap_embedding(torch::ones({1}));
+  ASSERT_TRUE(scheduler.enqueue_direct(request));
+  scheduler.step(absl::ZeroDuration());
+  ASSERT_EQ(engine.dispatches(), 1u);
+  ASSERT_FALSE(request->finished());
+  if (cancel) {
+    request->set_cancel();
+  } else {
+    // The preceding result reaches the limit with another dispatch in flight.
+    scheduler.step(absl::ZeroDuration());
+    ASSERT_TRUE(request->finished());
+  }
+
+  // No new arrivals are needed to collect the final outstanding decode.
+  scheduler.step(absl::ZeroDuration());
+  scheduler.wait_for_responses();
+  EXPECT_EQ(engine.dispatches(), cancel ? 1u : 2u);
+  EXPECT_EQ(engine.collections(), engine.dispatches());
+  EXPECT_EQ(engine.terminal_collections(), 1u);
+  EXPECT_EQ(responses.load(), 1u);
+  EXPECT_FALSE(seq->has_any_blocks());
+  EXPECT_FALSE(seq->has_linear_state_slot());
+  EXPECT_FALSE(seq->get_mtp_bootstrap_embedding().defined());
+  EXPECT_EQ(pool->num_free_blocks(), initial_free_blocks);
+}
+}  // namespace
+
+TEST(ContinuousSchedulerTest, Qwen4PullFinishedRetiresAfterCollection) {
+  check_qwen4_pull_retirement(/*cancel=*/false);
+}
+
+TEST(ContinuousSchedulerTest, Qwen4PullCancelledRetiresAfterCollection) {
+  check_qwen4_pull_retirement(/*cancel=*/true);
+}
+#endif
 
 TEST(ContinuousSchedulerFactoryTest,
      ChunkedPrefillWithoutSPCreatesContinuousScheduler) {

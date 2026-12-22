@@ -395,6 +395,8 @@ class ContinuousScheduler : public Scheduler {
   // params for enable_schedule_overlap case
   std::vector<Batch> last_batch_;
   std::vector<std::shared_ptr<Request>> last_running_requests_;
+  // Remote PULL is not ordered with the worker's compute stream.
+  std::vector<std::shared_ptr<Request>> retiring_decode_requests_;
   std::vector<Sequence*> last_running_sequences_;
   bool is_first_step_ = true;
 

@@ -660,6 +660,13 @@ void SchedulerPolicy::drain_request_queue(
   }
 }
 
+bool SchedulerState::decode_inflight(
+    const std::shared_ptr<Request>& request) const {
+  return inflight_decode != nullptr &&
+         std::find(inflight_decode->begin(), inflight_decode->end(), request) !=
+             inflight_decode->end();
+}
+
 std::vector<std::shared_ptr<Request>> SchedulerPolicy::collect_finished(
     SchedulerState& state) {
   std::vector<std::shared_ptr<Request>> finished_requests;
@@ -672,9 +679,15 @@ std::vector<std::shared_ptr<Request>> SchedulerPolicy::collect_finished(
     std::shared_ptr<Request> request = *it;
     request->update_connection_status();
     if (request->finished() || request->cancelled()) {
-      clear_mtp_bootstrap(request.get(), state);
-      state.kv_cache_manager->deallocate(request.get());
-      finished_requests.emplace_back(request);
+      if (state.decode_inflight(request)) {
+        // Remove from scheduling now, but keep the entire request (including
+        // KV, LINEAR and bootstrap state) until the last forward is collected.
+        state.retiring_decode->push_back(request);
+      } else {
+        clear_mtp_bootstrap(request.get(), state);
+        state.kv_cache_manager->deallocate(request.get());
+        finished_requests.emplace_back(request);
+      }
       *it = nullptr;
     }
   }
@@ -1785,6 +1798,9 @@ void SchedulerPolicy::schedule_decode_from_queue(RequestPriorityQueue* queue,
         }
 
         if (allocate_failed) {
+          if (state.decode_inflight(request)) {
+            return;
+          }
           LOG(ERROR) << "Beam strict scheduling allocation failed. "
                      << "request_id=" << request->request_id()
                      << ", beam=" << request->check_beam_search();
@@ -1897,6 +1913,12 @@ void SchedulerPolicy::schedule_decode_from_queue(RequestPriorityQueue* queue,
                                      allocated_estimate_latency,
                                      /*budget_exhausted=*/true);
       break;
+    }
+
+    // Do not preempt a still-running PULL destination. An empty next
+    // batch returns control to the overlap loop to drain the previous one.
+    if (state.inflight_decode != nullptr) {
+      return;
     }
 
     // Blocks exhausted: wait for an in-flight async release before selecting
@@ -2014,6 +2036,10 @@ void SchedulerPolicy::handle_abnormal_decode_request(
     budget.remaining_seq_budget -= allocated_seqs;
     budget.estimate_latency += allocated_estimate_latency;
   } else if (candidate_sequences.empty() && state.running_sequences.empty()) {
+    // Leave the head queued until its outstanding result is collected.
+    if (state.decode_inflight(request)) {
+      return;
+    }
     // Nothing scheduled at all -- request is unschedulable.
     queue->pop_top();
     clear_mtp_bootstrap(request.get(), state);
@@ -2117,7 +2143,7 @@ void SchedulerPolicy::handle_running_requests(std::shared_ptr<Request> request,
   }
 
   for (auto& sequence : request->sequences()) {
-    if (sequence->finished()) {
+    if (sequence->finished() && !state.decode_inflight(request)) {
       state.kv_cache_manager->deallocate(sequence.get());
     }
   }

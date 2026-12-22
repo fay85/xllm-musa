@@ -75,6 +75,10 @@ struct SchedulerState {
   bool enable_prefix_cache;
   std::function<void(const std::shared_ptr<Request>&)> release_failed_request =
       {};
+  // Both pointers are set only while a remote Decode batch is outstanding.
+  const std::vector<std::shared_ptr<Request>>* inflight_decode = nullptr;
+  std::vector<std::shared_ptr<Request>>* retiring_decode = nullptr;
+  bool decode_inflight(const std::shared_ptr<Request>& request) const;
 };
 
 // ScheduleBudget tracks the remaining resources for the current scheduling

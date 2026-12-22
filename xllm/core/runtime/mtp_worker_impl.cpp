@@ -3429,6 +3429,20 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
                              std::move(next_first_draft_input));
   }
   target_output.ready_event = target_context_ready_event;
+#if defined(USE_MUSA)
+  // The host context only needs the target D2H event. Remote PULL reuse
+  // must also wait for any draft writes submitted after that event.
+  if (prelaunch_next_first_draft && !has_failed_sequence_rows &&
+      enable_schedule_overlap() && options_.enable_disagg_pd() &&
+      options_.instance_role() == InstanceRole::DECODE &&
+      options_.kv_cache_transfer_mode() == "PULL" &&
+      context_.get_model_args().model_type() == "qwen4_moe") {
+    target_output.ready_event = compute_stream_->record_event();
+    if (!target_output.ready_event) {
+      CHECK_EQ(compute_stream_->synchronize(), 0);
+    }
+  }
+#endif
 
   // Target validation consumes all draft outputs on the same compute stream;
   // keep their prepared inputs alive on target_output until the target-context
