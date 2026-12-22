@@ -31,4 +31,11 @@ SampleOutput rejection_sample(
     const torch::Tensor& target_hidden_states = {},
     const std::vector<double>& synthetic_acceptance_rates = {});
 
+SampleOutput rejection_sample_greedy_tokens(
+    const SamplingParameters& sampling_params,
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& target_token_ids,
+    const torch::Tensor& target_hidden_states = {},
+    const std::vector<double>& synthetic_acceptance_rates = {});
+
 }  // namespace xllm

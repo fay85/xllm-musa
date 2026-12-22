@@ -2403,6 +2403,15 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   } else {
     prepare_verify_sampling(validate_input);
   }
+  validate_input.allow_greedy_token_only =
+      input.json_object_states.empty() &&
+      sampling.sampling_mode == SamplingMode::GREEDY && !sampling.logprobs &&
+      !sampling.use_beam_search && !sampling.is_embeddings &&
+      sampling.max_top_logprobs == 0 && !sampling.logprob_token_ids.defined() &&
+      !sampling.frequency_penalties.defined() &&
+      !sampling.presence_penalties.defined() &&
+      !sampling.repetition_penalties.defined() &&
+      !sampling.filter_mask.defined() && !sampling.filter_bitmask.defined();
   scale_speculative_parallel_token_counts(input_params, num_val_tokens);
 
   std::vector<int32_t> accepted;
@@ -3016,6 +3025,15 @@ SampleOutput MTPWorkerImpl::validate(
                                                          invalid_draft);
   if (context_.get_model_args().model_type() == "glm_loop") {
     sampling_params.use_top_p_gather = true;
+  }
+  if (!target_output.logits.defined() &&
+      target_output.sample_output.next_tokens.defined()) {
+    return rejection_sample_greedy_tokens(
+        sampling_params,
+        verify_draft_token_ids,
+        target_output.sample_output.next_tokens,
+        target_output.sample_output.embeddings,
+        options_.synthetic_acceptance_rates());
   }
   return rejection_sample(sampling_params,
                           verify_draft_token_ids,

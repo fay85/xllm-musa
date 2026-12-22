@@ -344,4 +344,39 @@ SampleOutput rejection_sample(
   return output;
 }
 
+SampleOutput rejection_sample_greedy_tokens(
+    const SamplingParameters& params,
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& target_token_ids,
+    const torch::Tensor& target_hidden_states,
+    const std::vector<double>& synthetic_acceptance_rates) {
+  CHECK_EQ(draft_token_ids.dim(), 2);
+  CHECK(params.sampling_mode == SamplingMode::GREEDY);
+  CHECK(!params.logprobs);
+  const int64_t num_sequences = draft_token_ids.size(/*dim=*/0);
+  const int64_t num_draft_tokens = draft_token_ids.size(/*dim=*/1);
+  const int64_t verify_width = num_draft_tokens + 1;
+  CHECK_EQ(target_token_ids.numel(), num_sequences * verify_width);
+  CHECK(synthetic_acceptance_rates.empty() ||
+        synthetic_acceptance_rates.size() ==
+            static_cast<size_t>(num_draft_tokens));
+  const auto grouped_target_tokens =
+      target_token_ids.to(/*dtype=*/torch::kInt64)
+          .view({num_sequences, verify_width});
+  const auto draft_tokens = draft_token_ids.to(grouped_target_tokens.options());
+  const auto synthetic_accepted =
+      synthetic_acceptance_rates.empty()
+          ? torch::Tensor()
+          : make_synthetic_acceptance(draft_token_ids,
+                                      synthetic_acceptance_rates);
+  SampleOutput output;
+  output.next_tokens = commit_greedy_prefix(
+      draft_tokens, grouped_target_tokens, synthetic_accepted);
+  if (target_hidden_states.defined()) {
+    output.embeddings = target_hidden_states.view(
+        {num_sequences, verify_width, target_hidden_states.size(/*dim=*/-1)});
+  }
+  return output;
+}
+
 }  // namespace xllm

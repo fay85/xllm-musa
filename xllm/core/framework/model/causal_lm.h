@@ -138,6 +138,14 @@ class CausalLM : public torch::nn::Module {
     return torch::Tensor();
   }
 
+  // Optional sharded greedy argmax fast path avoiding full-vocab all-gather.
+  // Returns an undefined tensor when unsupported so callers fall back to
+  // logits() + sampler.
+  virtual torch::Tensor greedy_tokens(const torch::Tensor& /*hidden_states*/,
+                                      const torch::Tensor& /*seleted_idxes*/) {
+    return torch::Tensor();
+  }
+
   virtual void load_model(std::unique_ptr<ModelLoader> loader) = 0;
 
   virtual torch::Device device() const = 0;

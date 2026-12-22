@@ -201,6 +201,10 @@ class ForwardInput final {
 
   // If true, skip sampler forward and only keep logits.
   bool skip_sampling_for_logits_only = false;
+  // If true together with skip_sampling_for_logits_only, allow a sharded greedy
+  // lm_head fast path to return next_tokens directly without gathering full
+  // vocabulary logits.
+  bool allow_greedy_token_only = false;
   // If true, populate ForwardOutput.selected_hidden with hidden states matching
   // the `logits` selection layout. Used by DSpark ConfidenceHead which needs
   // pre-lm_head hidden states of the draft tokens.

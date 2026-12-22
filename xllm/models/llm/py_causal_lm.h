@@ -92,6 +92,9 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                        const torch::Tensor& seleted_idxes,
                        torch::Tensor& out_hidden) override;
 
+  torch::Tensor greedy_tokens(const torch::Tensor& hidden_states,
+                              const torch::Tensor& seleted_idxes) override;
+
   DFlash2CandidateOutput dflash2_candidates(
       const torch::Tensor& hidden_states,
       const torch::Tensor& unary_logits,
@@ -193,6 +196,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   pybind11::object py_model_;
   pybind11::object model_config_;
   pybind11::object parallel_config_;
+  std::optional<bool> has_compute_greedy_tokens_;
   std::unordered_map<int32_t, bool> last_prepare_expert_weight_ok_;
   c10::intrusive_ptr<c10d::Work> eplb_p2p_work_;
 

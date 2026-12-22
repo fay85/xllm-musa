@@ -541,6 +541,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
         std::move(model_output.draft_confidence_probs);
   } else {
     torch::Tensor logits;
+    torch::Tensor sharded_greedy_tokens;
     torch::Tensor lm_head_selected_token_idxes;
     torch::Tensor selected_hidden;
     if (sampling_params.selected_token_idxes.defined()) {
@@ -563,30 +564,51 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
           input.return_selected_hidden ||
           (options_.cp_size() > 1 && options_.enable_speculative_decode() &&
            !model_output.aux_hidden_states.defined());
-      if (need_selected_hidden) {
-        // Emit both selected hidden and logits from a single lm_head pass so
-        // the ConfidenceHead and CP speculative paths can consume hidden
-        // without a second projection.
-        logits = model_->logits(
-            model_output.hidden_states, selected_token_idxes, selected_hidden);
-        if (!selected_hidden.defined() &&
-            model_output.hidden_states.defined()) {
-          // ATB lm_head backend does not expose a second output tensor
-          // (LmHeadParam::outputHidden is false), so we surface the hidden
-          // here. selected_hidden must align row-for-row with `logits`, which
-          // is produced in selected_token_idxes order. index_select reproduces
-          // that order for any selection. We deliberately do NOT alias the full
-          // hidden_states on a numel match: equal row count does not imply the
-          // idxes are the identity permutation, and a full-but-reordered
-          // selection would silently misalign hidden against logits. The gather
-          // is one [num_selected, hidden] copy per decode step (not per layer),
-          // negligible next to the forward.
-          selected_hidden = model_output.hidden_states.index_select(
-              /*dim=*/0, selected_token_idxes.to(torch::kLong));
+      const bool can_try_sharded_greedy =
+          !need_selected_hidden &&
+          (!input.skip_sampling_for_logits_only ||
+           input.allow_greedy_token_only) &&
+          sampling_params.sampling_mode == SamplingMode::GREEDY &&
+          !sampling_params.logprobs && !sampling_params.use_beam_search &&
+          !sampling_params.is_embeddings &&
+          sampling_params.max_top_logprobs == 0 &&
+          !sampling_params.logprob_token_ids.defined() &&
+          !sampling_params.frequency_penalties.defined() &&
+          !sampling_params.presence_penalties.defined() &&
+          !sampling_params.repetition_penalties.defined() &&
+          !sampling_params.filter_mask.defined() &&
+          !sampling_params.filter_bitmask.defined();
+      if (can_try_sharded_greedy) {
+        sharded_greedy_tokens = model_->greedy_tokens(
+            model_output.hidden_states, selected_token_idxes);
+      }
+      if (!sharded_greedy_tokens.defined()) {
+        if (need_selected_hidden) {
+          // Emit both selected hidden and logits from a single lm_head pass so
+          // the ConfidenceHead and CP speculative paths can consume hidden
+          // without a second projection.
+          logits = model_->logits(model_output.hidden_states,
+                                  selected_token_idxes,
+                                  selected_hidden);
+          if (!selected_hidden.defined() &&
+              model_output.hidden_states.defined()) {
+            // ATB lm_head backend does not expose a second output tensor
+            // (LmHeadParam::outputHidden is false), so we surface the hidden
+            // here. selected_hidden must align row-for-row with `logits`, which
+            // is produced in selected_token_idxes order. index_select
+            // reproduces that order for any selection. We deliberately do NOT
+            // alias the full hidden_states on a numel match: equal row count
+            // does not imply the idxes are the identity permutation, and a
+            // full-but-reordered selection would silently misalign hidden
+            // against logits. The gather is one [num_selected, hidden] copy per
+            // decode step (not per layer), negligible next to the forward.
+            selected_hidden = model_output.hidden_states.index_select(
+                /*dim=*/0, selected_token_idxes.to(torch::kLong));
+          }
+        } else {
+          logits =
+              model_->logits(model_output.hidden_states, selected_token_idxes);
         }
-      } else {
-        logits =
-            model_->logits(model_output.hidden_states, selected_token_idxes);
       }
     }
 
@@ -615,7 +637,13 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       output.do_sample = sampling_params.do_sample;
       output.logprobs = sampling_params.logprobs;
       output.max_top_logprobs = sampling_params.max_top_logprobs;
-      if (!input.skip_sampling_for_logits_only) {
+      if (sharded_greedy_tokens.defined()) {
+        output.sample_output.next_tokens = sharded_greedy_tokens;
+        if (!input.skip_sampling_for_logits_only) {
+          synchronize_sampled_tokens_for_schedule_overlap(
+              output.sample_output.next_tokens, sampling_params);
+        }
+      } else if (!input.skip_sampling_for_logits_only) {
         auto sample_output = sample(logits, sampling_params);
         synchronize_sampled_tokens_for_schedule_overlap(
             sample_output.next_tokens, sampling_params);

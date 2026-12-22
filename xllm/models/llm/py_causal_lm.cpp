@@ -868,6 +868,29 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
   return logits(hidden_states, seleted_idxes);
 }
 
+torch::Tensor PyCausalLM::greedy_tokens(const torch::Tensor& hidden_states,
+                                        const torch::Tensor& seleted_idxes) {
+  if (has_compute_greedy_tokens_.has_value() && !*has_compute_greedy_tokens_) {
+    return torch::Tensor();
+  }
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  if (!has_compute_greedy_tokens_.has_value()) {
+    has_compute_greedy_tokens_ =
+        py::hasattr(py_model_, "compute_greedy_tokens");
+    if (!*has_compute_greedy_tokens_) {
+      return torch::Tensor();
+    }
+  }
+  py::object selected = optional_tensor(seleted_idxes);
+  py::object out =
+      py_model_.attr("compute_greedy_tokens")(hidden_states, selected);
+  if (out.is_none()) {
+    return torch::Tensor();
+  }
+  return out.cast<torch::Tensor>();
+}
+
 torch::Tensor PyCausalLM::dspark_markov_bias(
     const torch::Tensor& previous_token_ids) {
   torch::NoGradGuard no_grad;

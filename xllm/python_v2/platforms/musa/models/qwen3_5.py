@@ -1213,6 +1213,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
             raise NotImplementedError("MUSA Qwen3.5 requires BF16 model activations")
         self.cfg = Qwen3_5Config.from_dict(config)
         self._warmup_config = config
+        self._enable_sharded_greedy = env_flag("XLLM_PYV2_TARGET_SHARDED_GREEDY", True)
         self.model = self.model_class(self.cfg, self.dtype, self.device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
@@ -1229,6 +1230,28 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(input_ids, positions, input_embedding)
+
+    def compute_greedy_tokens(
+        self,
+        hidden: torch.Tensor,
+        selected_idxes: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if not self._enable_sharded_greedy or self.lm_head is None:
+            return None
+        head = self.lm_head
+        if not (
+            isinstance(head, ColumnParallelLinear)
+            and head.gather_output
+            and head.tp_size > 1
+            and hidden.device.type == "musa"
+        ):
+            return None
+        if selected_idxes is not None and selected_idxes.numel() > 0:
+            hidden = hidden.index_select(0, selected_idxes)
+        if hidden.shape[0] == 0:
+            return hidden.new_empty((0,), dtype=torch.int64)
+        local_logits = torch.nn.functional.linear(hidden, head.weight, head.bias)
+        return distributed.tp_argmax(local_logits, head.tp_size)
 
     def initialize_tp_norm(self, config: RunnerConfig) -> None:
         if self.cfg.attention_bias:
@@ -1330,6 +1353,15 @@ class Qwen3_5ForCausalLM(PyModelBase):
             from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import precompile_gdn
 
             precompile_gdn(cfg, width=width)
+        if cfg.tp_size > 1 and env_flag("XLLM_PYV2_TARGET_SHARDED_GREEDY", True):
+            from xllm.python_v2.platforms.musa.ops.tilelang.distributed_argmax import (
+                pack_candidates_kernel,
+                select_candidate_kernel,
+            )
+
+            local_vocab = cfg.vocab_size // cfg.tp_size
+            pack_candidates_kernel(str(dtype).removeprefix("torch."), local_vocab)
+            select_candidate_kernel(cfg.tp_size, local_vocab)
         if cfg.weight_quant_method == "fp8":
             from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import _quantize_kernel
 
