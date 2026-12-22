@@ -27,6 +27,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,10 @@ limitations under the License.
 #include "core/distributed_runtime/worker_prefetch_session.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/speculative_config.h"
+#if defined(USE_MUSA)
+#include "core/framework/config/execution_config.h"
+#include "core/platform/cuda/device_capture_lock.h"
+#endif
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
@@ -995,9 +1000,25 @@ void WorkerService::GetLastStepResult(
         const bool use_default_stream =
             !options_.enable_schedule_overlap() && options_.backend() == "llm";
 
+#if defined(USE_MUSA)
+        std::optional<std::shared_lock<std::shared_mutex>> output_guard;
+#endif
         auto future = worker_->get_last_step_result_async();
         auto forward_outputs = std::move(future).get();
         if (forward_outputs) {
+#if defined(USE_MUSA)
+          // A later step may be lazily capturing on this same device. Pinned
+          // host allocation for async D2H can query events on a captured
+          // stream. Acquire after get() so capture can finish the producer,
+          // and retain through the copy, synchronization and tensor release.
+          if (options_.enable_schedule_overlap() &&
+              ExecutionConfig::get_instance().enable_graph() &&
+              device_.index() >= 0) {
+            output_guard.emplace(
+                cuda::DeviceCaptureLock::get_instance().get_read_lock(
+                    device_.index()));
+          }
+#endif
           const ForwardOutput& forward_output = forward_outputs.value();
           const auto& sample_output = forward_output.sample_output;
           int64_t prepared_token = forward_output.prepared_token;
