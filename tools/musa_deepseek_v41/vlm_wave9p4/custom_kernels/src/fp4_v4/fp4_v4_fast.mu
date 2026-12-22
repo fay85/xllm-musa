@@ -35,22 +35,36 @@ __device__ uint8_t g_tile_a_exp_dev[kTileExpMaxMTiles * kTileExpKGroups];
 
 static const void* g_last_mid_ptr[16] = {};
 
-static bool dyn_a2_enabled() {
-  static const bool en = []() {
-    const char* v = std::getenv("XLLM_DSV41_FP4_V4_DYN_A2");
-    if (!v || !*v) return true;
-    return std::atoi(v) != 0;
-  }();
-  return en;
+bool enabled_by_default(const char* name) {
+  const char* value = std::getenv(name);
+  return !value || !*value || std::atoi(value) != 0;
 }
 
-static bool bump_dn_enabled() {
-  static const bool en = []() {
-    const char* v = std::getenv("XLLM_DSV41_FP4_V4_BUMP_DN");
-    if (!v || !*v) return true;
-    return std::atoi(v) != 0;
-  }();
-  return en;
+bool dyn_a2_enabled() {
+  static const bool enabled = enabled_by_default("XLLM_DSV41_FP4_V4_DYN_A2");
+  return enabled;
+}
+
+bool pipe_sqmma_enabled() {
+  static const bool enabled =
+      enabled_by_default("XLLM_DSV41_FP4_V4_PIPE_SQMMA");
+  return enabled;
+}
+
+bool warp_prefix_enabled() {
+  static const bool enabled =
+      enabled_by_default("XLLM_DSV41_FP4_V4_WARP_PREFIX");
+  return enabled;
+}
+
+bool bump_gu_enabled() {
+  static const bool enabled = enabled_by_default("XLLM_DSV41_FP4_V4_BUMP_GU");
+  return enabled;
+}
+
+bool bump_dn_enabled() {
+  static const bool enabled = enabled_by_default("XLLM_DSV41_FP4_V4_BUMP_DN");
+  return enabled;
 }
 
 __global__ void fp4_v4_bump_carveout_192k() {
@@ -115,20 +129,127 @@ struct Fp4V4FastTypes {
   static constexpr size_t SmemBytes  = MetaOff + 1536;               // 46848 (4 CTAs/MP = 183 KB <= 192 KB!)
 };
 
+// Keep the full prefix even when only the first MaxMTiles owners fit.
+__device__ __forceinline__ void prepare_expert_tiles(const int32_t* counts,
+                                                     int32_t num_groups,
+                                                     int32_t cap,
+                                                     bool warp_prefix,
+                                                     uint16_t* s_counts,
+                                                     uint16_t* s_prefix,
+                                                     uint16_t* s_owners) {
+  using T = Fp4V4FastTypes;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tid < num_groups && tid < T::MaxGroups) {
+    const int32_t live = __ldg(counts + tid);
+    s_counts[tid] = static_cast<uint16_t>(min(max(live, 0), cap));
+  }
+  if (tid == 0) {
+    s_prefix[0] = 0;
+  }
+  __syncthreads();
+
+  if (warp_prefix && tid < 32) {
+    uint32_t base_off = 0;
+    for (int32_t base = 0; base < num_groups; base += 32) {
+      const int32_t g = base + tid;
+      const uint32_t live = g < num_groups ? s_counts[g] : 0;
+      const uint32_t tiles = (live + T::BlockM - 1u) / T::BlockM;
+      uint32_t scan = tiles;
+#pragma unroll
+      for (int32_t delta = 1; delta < 32; delta <<= 1) {
+        const uint32_t prior = __shfl_up_sync(0xffffffffu, scan, delta);
+        if (tid >= delta) {
+          scan += prior;
+        }
+      }
+      const uint32_t end = base_off + scan;
+      base_off = __shfl_sync(0xffffffffu, end, 31);
+      if (g < num_groups) {
+        s_prefix[g + 1] = static_cast<uint16_t>(end);
+        for (uint32_t t = end - tiles; t < end && t < T::MaxMTiles; ++t) {
+          s_owners[t] = static_cast<uint16_t>(g);
+        }
+      }
+    }
+  } else if (tid == 0) {
+    uint32_t start = 0;
+    for (int32_t g = 0; g < num_groups; ++g) {
+      const uint32_t tiles = (s_counts[g] + T::BlockM - 1u) / T::BlockM;
+      const uint32_t end = start + tiles;
+      for (uint32_t t = start; t < end && t < T::MaxMTiles; ++t) {
+        s_owners[t] = static_cast<uint16_t>(g);
+      }
+      s_prefix[g + 1] = static_cast<uint16_t>(end);
+      start = end;
+    }
+  }
+  __syncthreads();
+}
+
+// Consume one 256-wide stage. Each SQMMA writes an independent K=32 result.
+template <bool PipeSqmma, class FragmentA, class FragmentB>
+__device__ __forceinline__ void accumulate_sqmma_groups(
+    Fp4V4FastTypes::TiledMma& tiled_mma,
+    FragmentA& a,
+    FragmentB& b,
+    int32_t stage,
+    const float* scales,
+    bool thr_live,
+    float (&acc)[8]) {
+  using T = Fp4V4FastTypes;
+  auto issue = [&](int32_t g, auto& tmp) {
+    mute::gemm(tiled_mma, a(_, _, g, stage), b(_, _, g, stage), tmp);
+    ::mate::warpsquad_commit_batch();
+  };
+  auto accumulate = [&](int32_t g, const auto& tmp) {
+    if (thr_live) {
+      const float* sp = scales + g * T::ScaleStride;
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        acc[i] = fmaf(tmp(i), sp[i * 8], acc[i]);
+      }
+    }
+  };
+
+  auto tmp0 = partition_fragment_C(tiled_mma, take<0, 2>(T::TileShape{}));
+  if constexpr (PipeSqmma) {
+    static_assert(T::SubG % 2 == 0, "Last group must use tmp1");
+    auto tmp1 = partition_fragment_C(tiled_mma, take<0, 2>(T::TileShape{}));
+    issue(/*g=*/0, tmp0);
+#pragma unroll
+    for (int32_t g = 1; g < T::SubG; ++g) {
+      issue(g, (g & 1) ? tmp1 : tmp0);
+      ::mate::warpsquad_wait<1>();
+      // Only g may still be pending. Retire g-1 before reusing its fragment.
+      accumulate(g - 1, (g & 1) ? tmp0 : tmp1);
+    }
+    ::mate::warpsquad_wait<0>();
+    accumulate(T::SubG - 1, tmp1);
+  } else {
+#pragma unroll
+    for (int32_t g = 0; g < T::SubG; ++g) {
+      issue(g, tmp0);
+      ::mate::warpsquad_wait<0>();
+      accumulate(g, tmp0);
+    }
+  }
+}
+
 // ================= FUSED GATE+UP + CLAMPED SWIGLU + 16x32 UE8M0 DYNAMIC FP8 QUANT =================
-template <bool UseTileExp>
+template <bool UseTileExp, bool PipeSqmma>
 __global__ void __launch_bounds__(384, 4) fp4_v4_gu_swiglu_kernel(
-    const mutlass::float_e4m3_t* __restrict__ a_fp8,     // [E, cap, 5120]
-    const float* __restrict__ scale_a,                   // [E, cap] / [E, cap, 1] OR [1]
-    const uint8_t* __restrict__ w_packed,                // [E, 4608, 2560] blk8 MXFP4
-    const uint8_t* __restrict__ w_scale,                 // [E, 4608, 160]  blk8 res_e8m0 / raw
-    const float* __restrict__ w_epi,                     // [E, 4608]       blk8 epilogue scale (optional)
-    mutlass::float_e4m3_t* __restrict__ out_fp8,         // [E, cap, 2304]
-    const int32_t* __restrict__ counts,                  // [E]
+    const mutlass::float_e4m3_t* __restrict__ a_fp8,  // [E, cap, 5120]
+    const float* __restrict__ scale_a,     // [E, cap] / [E, cap, 1] OR [1]
+    const uint8_t* __restrict__ w_packed,  // [E, 4608, 2560] blk8 MXFP4
+    const uint8_t* __restrict__ w_scale,  // [E, 4608, 160]  blk8 res_e8m0 / raw
+    const float* __restrict__ w_epi,      // [E, 4608] optional blk8 scale
+    mutlass::float_e4m3_t* __restrict__ out_fp8,  // [E, cap, 2304]
+    const int32_t* __restrict__ counts,           // [E]
     int num_groups,
     int cap,
     int const_scale_a,
     int has_epi,
+    bool warp_prefix,
     float limit,
     float inv_down_scale) {
   using T = Fp4V4FastTypes;
@@ -170,27 +291,8 @@ __global__ void __launch_bounds__(384, 4) fp4_v4_gu_swiglu_kernel(
   const int tid       = int(threadIdx.x);
   const int squad_idx = mutlass::canonical_warp_squad_idx();
 
-  if (tid < num_groups && tid < T::MaxGroups) {
-    int32_t live = __ldg(counts + tid);
-    if (live < 0) live = 0;
-    if (live > cap) live = cap;
-    s_counts[tid] = uint16_t(live);
-  }
-  __syncthreads();
-  if (tid == 0) {
-    uint32_t acc_t = 0;
-    s_prefix[0] = 0;
-    for (int g = 0; g < num_groups; ++g) {
-      uint32_t tiles = (uint32_t(s_counts[g]) + BlockM - 1u) / BlockM;
-      for (uint32_t t = acc_t; t < acc_t + tiles && t < uint32_t(T::MaxMTiles); ++t) {
-        s_owners[t] = uint16_t(g);
-      }
-      acc_t += tiles;
-      s_prefix[g + 1] = uint16_t(acc_t);
-    }
-  }
-  __syncthreads();
-
+  prepare_expert_tiles(
+      counts, num_groups, cap, warp_prefix, s_counts, s_prefix, s_owners);
   const uint32_t total_m_tiles = s_prefix[num_groups];
   const uint32_t total_tiles   = total_m_tiles * uint32_t(kNBlocks);
   if (total_tiles == 0) return;
@@ -331,24 +433,14 @@ __global__ void __launch_bounds__(384, 4) fp4_v4_gu_swiglu_kernel(
     const bool thr_live = (m0 + int(row_m_in)) < live_m;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    auto rTmp0   = partition_fragment_C(tiled_mma, take<0, 2>(typename T::TileShape{}));
 
 #pragma unroll 1
-    for (int kb = 0; kb < kKBlocks; ++kb) {
+    for (int32_t kb = 0; kb < kKBlocks; ++kb) {
       pipe.consumer_wait(read_state);
-      const int st = int(read_state.index());
-      const float* sSc_st = sScale + st * kSubG * kScaleStride + col_t0;
-#pragma unroll
-      for (int g = 0; g < kSubG; ++g) {
-        mute::gemm(tiled_mma, tCrA(_, _, g, st), tCrB(_, _, g, st), rTmp0);
-        ::mate::warpsquad_commit_batch();
-        ::mate::warpsquad_wait<0>();
-        if (thr_live) {
-          const float* sp = sSc_st + g * kScaleStride;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) acc[i] = fmaf(rTmp0(i), sp[i * 8], acc[i]);
-        }
-      }
+      const int32_t st = static_cast<int32_t>(read_state.index());
+      const float* scales = sScale + st * kSubG * kScaleStride + col_t0;
+      accumulate_sqmma_groups<PipeSqmma>(
+          tiled_mma, tCrA, tCrB, st, scales, thr_live, acc);
       __syncwarp();
       pipe.consumer_release(read_state);
       ++read_state;
@@ -445,19 +537,20 @@ __global__ void __launch_bounds__(384, 4) fp4_v4_gu_swiglu_kernel(
 }
 
 // ================= BRANCHLESS STATIC-SYMBOL ZERO-CONSUMER-OVERHEAD FUSED DOWN GEMM =================
-template <bool UseTileExp>
+template <bool UseTileExp, bool PipeSqmma>
 __global__ void __launch_bounds__(384, 4) fp4_v4_dn_kernel(
-    const mutlass::float_e4m3_t* __restrict__ a_fp8,     // [E, cap, 2304]
-    const float* __restrict__ scale_a,                   // [E, cap] / [1] (unused when UseTileExp)
-    const uint8_t* __restrict__ w_packed,                // [E, 5120, 1152] MXFP4
-    const uint8_t* __restrict__ w_scale,                 // [E, 5120, 72]   res_e8m0 / raw
-    const float* __restrict__ w_epi,                     // [E, 5120]       epilogue scale (optional)
-    __mt_bfloat16* __restrict__ out_bf16,                // [E, cap, 5120]
-    const int32_t* __restrict__ counts,                  // [E]
+    const mutlass::float_e4m3_t* __restrict__ a_fp8,  // [E, cap, 2304]
+    const float* __restrict__ scale_a,     // Unused with tile exponents
+    const uint8_t* __restrict__ w_packed,  // [E, 5120, 1152] MXFP4
+    const uint8_t* __restrict__ w_scale,   // [E, 5120, 72]   res_e8m0 / raw
+    const float* __restrict__ w_epi,       // [E, 5120] optional epilogue scale
+    __mt_bfloat16* __restrict__ out_bf16,  // [E, cap, 5120]
+    const int32_t* __restrict__ counts,    // [E]
     int num_groups,
     int cap,
     int const_scale_a,
-    int has_epi) {
+    int has_epi,
+    bool warp_prefix) {
   using T = Fp4V4FastTypes;
   constexpr int K_DIM        = 2304;
   constexpr int N_DIM        = 5120;
@@ -489,27 +582,8 @@ __global__ void __launch_bounds__(384, 4) fp4_v4_dn_kernel(
   const int tid       = int(threadIdx.x);
   const int squad_idx = mutlass::canonical_warp_squad_idx();
 
-  if (tid < num_groups && tid < T::MaxGroups) {
-    int32_t live = __ldg(counts + tid);
-    if (live < 0) live = 0;
-    if (live > cap) live = cap;
-    s_counts[tid] = uint16_t(live);
-  }
-  __syncthreads();
-  if (tid == 0) {
-    uint32_t acc_t = 0;
-    s_prefix[0] = 0;
-    for (int g = 0; g < num_groups; ++g) {
-      uint32_t tiles = (uint32_t(s_counts[g]) + BlockM - 1u) / BlockM;
-      for (uint32_t t = acc_t; t < acc_t + tiles && t < uint32_t(T::MaxMTiles); ++t) {
-        s_owners[t] = uint16_t(g);
-      }
-      acc_t += tiles;
-      s_prefix[g + 1] = uint16_t(acc_t);
-    }
-  }
-  __syncthreads();
-
+  prepare_expert_tiles(
+      counts, num_groups, cap, warp_prefix, s_counts, s_prefix, s_owners);
   const uint32_t total_m_tiles = s_prefix[num_groups];
   const uint32_t total_tiles   = total_m_tiles * uint32_t(kNBlocks);
   if (total_tiles == 0) return;
@@ -624,7 +698,7 @@ __global__ void __launch_bounds__(384, 4) fp4_v4_dn_kernel(
     return;
   }
 
-  // ================= CONSUMER (128 threads = 1 squad, 100% IDENTICAL TO ZERO-OVERHEAD FP4-v3!) =================
+  // ================= CONSUMER (128 threads = 1 squad) =================
   const int ctid = tid - kProdThreads;
   typename T::TiledMma tiled_mma;
   auto thr_mma = tiled_mma.get_thread_slice(ctid);
@@ -655,24 +729,14 @@ __global__ void __launch_bounds__(384, 4) fp4_v4_dn_kernel(
     const bool thr_live = (m0 + int(row_m_in)) < live_m;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    auto rTmp0   = partition_fragment_C(tiled_mma, take<0, 2>(typename T::TileShape{}));
 
 #pragma unroll 1
-    for (int kb = 0; kb < kKBlocks; ++kb) {
+    for (int32_t kb = 0; kb < kKBlocks; ++kb) {
       pipe.consumer_wait(read_state);
-      const int st = int(read_state.index());
-      const float* sSc_st = sScale + st * kSubG * kScaleStride + col_t0;
-#pragma unroll
-      for (int g = 0; g < kSubG; ++g) {
-        mute::gemm(tiled_mma, tCrA(_, _, g, st), tCrB(_, _, g, st), rTmp0);
-        ::mate::warpsquad_commit_batch();
-        ::mate::warpsquad_wait<0>();
-        if (thr_live) {
-          const float* sp = sSc_st + g * kScaleStride;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) acc[i] = fmaf(rTmp0(i), sp[i * 8], acc[i]);
-        }
-      }
+      const int32_t st = static_cast<int32_t>(read_state.index());
+      const float* scales = sScale + st * kSubG * kScaleStride + col_t0;
+      accumulate_sqmma_groups<PipeSqmma>(
+          tiled_mma, tCrA, tCrB, st, scales, thr_live, acc);
       __syncwarp();
       pipe.consumer_release(read_state);
       ++read_state;
@@ -690,6 +754,19 @@ __global__ void __launch_bounds__(384, 4) fp4_v4_dn_kernel(
       }
     }
   }
+}
+
+// Use the same specialization for launch, shared memory setup and inspection.
+template <bool UseTileExp>
+auto gu_kernel() {
+  return pipe_sqmma_enabled() ? fp4_v4_gu_swiglu_kernel<UseTileExp, true>
+                              : fp4_v4_gu_swiglu_kernel<UseTileExp, false>;
+}
+
+template <bool UseTileExp>
+auto dn_kernel() {
+  return pipe_sqmma_enabled() ? fp4_v4_dn_kernel<UseTileExp, true>
+                              : fp4_v4_dn_kernel<UseTileExp, false>;
 }
 
 }  // namespace
@@ -716,14 +793,12 @@ void fp4_v2_moe_gu_swiglu(
   static int  log_gu_cnt   = 0;
   const int dslot = dev & 15;
   if (!attr_set[dslot]) {
-    musaFuncSetAttribute(
-        reinterpret_cast<const void*>(fp4_v4_gu_swiglu_kernel<true>),
-        musaFuncAttributeMaxDynamicSharedMemorySize,
-        int(Fp4V4FastTypes::SmemBytes));
-    musaFuncSetAttribute(
-        reinterpret_cast<const void*>(fp4_v4_gu_swiglu_kernel<false>),
-        musaFuncAttributeMaxDynamicSharedMemorySize,
-        int(Fp4V4FastTypes::SmemBytes));
+    musaFuncSetAttribute(reinterpret_cast<const void*>(gu_kernel<true>()),
+                         musaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int32_t>(Fp4V4FastTypes::SmemBytes));
+    musaFuncSetAttribute(reinterpret_cast<const void*>(gu_kernel<false>()),
+                         musaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int32_t>(Fp4V4FastTypes::SmemBytes));
     musaFuncSetAttribute(
         reinterpret_cast<const void*>(fp4_v4_bump_carveout_192k),
         musaFuncAttributeMaxDynamicSharedMemorySize,
@@ -736,7 +811,9 @@ void fp4_v2_moe_gu_swiglu(
     attr_set[dslot] = true;
   }
 
-  fp4_v4_bump_carveout_192k<<<dev_mps[dslot], 32, kBumpSmem, stream>>>();
+  if (bump_gu_enabled()) {
+    fp4_v4_bump_carveout_192k<<<dev_mps[dslot], 32, kBumpSmem, stream>>>();
+  }
 
   const int num_groups    = int(a_fp8.size(0));
   const int const_scale_a = (scale_a.numel() == 1) ? 1 : 0;
@@ -756,29 +833,22 @@ void fp4_v2_moe_gu_swiglu(
                  num_groups, int(cap), launch_sm, use_dyn ? 1 : 0, max_m_tiles);
   }
 
-  if (use_dyn) {
-    fp4_v4_gu_swiglu_kernel<true><<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
-        reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
-        reinterpret_cast<const float*>(scale_a.data_ptr()),
-        reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
-        reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
-        has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
-        reinterpret_cast<mutlass::float_e4m3_t*>(out_fp8.data_ptr()),
-        reinterpret_cast<const int32_t*>(counts.data_ptr()),
-        num_groups, int(cap), const_scale_a, has_epi,
-        static_cast<float>(limit), static_cast<float>(inv_down_scale));
-  } else {
-    fp4_v4_gu_swiglu_kernel<false><<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
-        reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
-        reinterpret_cast<const float*>(scale_a.data_ptr()),
-        reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
-        reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
-        has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
-        reinterpret_cast<mutlass::float_e4m3_t*>(out_fp8.data_ptr()),
-        reinterpret_cast<const int32_t*>(counts.data_ptr()),
-        num_groups, int(cap), const_scale_a, has_epi,
-        static_cast<float>(limit), static_cast<float>(inv_down_scale));
-  }
+  auto kernel = use_dyn ? gu_kernel<true>() : gu_kernel<false>();
+  kernel<<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
+      reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
+      reinterpret_cast<const float*>(scale_a.data_ptr()),
+      reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
+      reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
+      has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
+      reinterpret_cast<mutlass::float_e4m3_t*>(out_fp8.data_ptr()),
+      reinterpret_cast<const int32_t*>(counts.data_ptr()),
+      num_groups,
+      static_cast<int32_t>(cap),
+      const_scale_a,
+      has_epi,
+      warp_prefix_enabled(),
+      static_cast<float>(limit),
+      static_cast<float>(inv_down_scale));
   TVM_FFI_ICHECK_EQ(musaGetLastError(), musaSuccess);
 }
 
@@ -802,14 +872,12 @@ void fp4_v2_moe_dn(
   static int  log_dn_cnt   = 0;
   const int dslot = dev & 15;
   if (!attr_set[dslot]) {
-    musaFuncSetAttribute(
-        reinterpret_cast<const void*>(fp4_v4_dn_kernel<true>),
-        musaFuncAttributeMaxDynamicSharedMemorySize,
-        int(Fp4V4FastTypes::SmemBytes));
-    musaFuncSetAttribute(
-        reinterpret_cast<const void*>(fp4_v4_dn_kernel<false>),
-        musaFuncAttributeMaxDynamicSharedMemorySize,
-        int(Fp4V4FastTypes::SmemBytes));
+    musaFuncSetAttribute(reinterpret_cast<const void*>(dn_kernel<true>()),
+                         musaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int32_t>(Fp4V4FastTypes::SmemBytes));
+    musaFuncSetAttribute(reinterpret_cast<const void*>(dn_kernel<false>()),
+                         musaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int32_t>(Fp4V4FastTypes::SmemBytes));
     musaFuncSetAttribute(
         reinterpret_cast<const void*>(fp4_v4_bump_carveout_192k),
         musaFuncAttributeMaxDynamicSharedMemorySize,
@@ -844,37 +912,34 @@ void fp4_v2_moe_dn(
                  num_groups, int(cap), launch_sm, use_dyn ? 1 : 0, const_scale_a);
   }
 
-  if (use_dyn) {
-    fp4_v4_dn_kernel<true><<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
-        reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
-        nullptr,
-        reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
-        reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
-        has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
-        reinterpret_cast<__mt_bfloat16*>(out_bf16.data_ptr()),
-        reinterpret_cast<const int32_t*>(counts.data_ptr()),
-        num_groups, int(cap), 0, has_epi);
-  } else {
-    fp4_v4_dn_kernel<false><<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
-        reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
-        reinterpret_cast<const float*>(scale_a.data_ptr()),
-        reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
-        reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
-        has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
-        reinterpret_cast<__mt_bfloat16*>(out_bf16.data_ptr()),
-        reinterpret_cast<const int32_t*>(counts.data_ptr()),
-        num_groups, int(cap), const_scale_a, has_epi);
-  }
+  auto kernel = use_dyn ? dn_kernel<true>() : dn_kernel<false>();
+  kernel<<<grid, 384, Fp4V4FastTypes::SmemBytes, stream>>>(
+      reinterpret_cast<const mutlass::float_e4m3_t*>(a_fp8.data_ptr()),
+      use_dyn ? nullptr : reinterpret_cast<const float*>(scale_a.data_ptr()),
+      reinterpret_cast<const uint8_t*>(w_packed.data_ptr()),
+      reinterpret_cast<const uint8_t*>(w_scale.data_ptr()),
+      has_epi ? reinterpret_cast<const float*>(w_epi.data_ptr()) : nullptr,
+      reinterpret_cast<__mt_bfloat16*>(out_bf16.data_ptr()),
+      reinterpret_cast<const int32_t*>(counts.data_ptr()),
+      num_groups,
+      static_cast<int32_t>(cap),
+      use_dyn ? 0 : const_scale_a,
+      has_epi,
+      warp_prefix_enabled());
   TVM_FFI_ICHECK_EQ(musaGetLastError(), musaSuccess);
 }
 
 void fp4_v4_get_attrs(ffi::TensorView out_i64) {
   int64_t* p = reinterpret_cast<int64_t*>(out_i64.data_ptr());
   musaFuncAttributes a_gu_d{}, a_dn_d{}, a_gu_s{}, a_dn_s{};
-  musaFuncGetAttributes(&a_gu_d, reinterpret_cast<const void*>(fp4_v4_gu_swiglu_kernel<true>));
-  musaFuncGetAttributes(&a_dn_d, reinterpret_cast<const void*>(fp4_v4_dn_kernel<true>));
-  musaFuncGetAttributes(&a_gu_s, reinterpret_cast<const void*>(fp4_v4_gu_swiglu_kernel<false>));
-  musaFuncGetAttributes(&a_dn_s, reinterpret_cast<const void*>(fp4_v4_dn_kernel<false>));
+  musaFuncGetAttributes(&a_gu_d,
+                        reinterpret_cast<const void*>(gu_kernel<true>()));
+  musaFuncGetAttributes(&a_dn_d,
+                        reinterpret_cast<const void*>(dn_kernel<true>()));
+  musaFuncGetAttributes(&a_gu_s,
+                        reinterpret_cast<const void*>(gu_kernel<false>()));
+  musaFuncGetAttributes(&a_dn_s,
+                        reinterpret_cast<const void*>(dn_kernel<false>()));
   p[0] = a_gu_d.numRegs; p[1] = a_gu_d.localSizeBytes; p[2] = int64_t(Fp4V4FastTypes::SmemBytes);
   p[3] = a_dn_d.numRegs; p[4] = a_dn_d.localSizeBytes; p[5] = int64_t(Fp4V4FastTypes::SmemBytes);
   p[6] = a_gu_s.numRegs; p[7] = a_gu_s.localSizeBytes; p[8] = int64_t(Fp4V4FastTypes::SmemBytes);
