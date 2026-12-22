@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from typing import Protocol
 
@@ -410,16 +411,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             publish_gdn_verify_checkpoints(intermediate, cache.ssm_state, write)
             return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
-        if (
-            self._uses_sigmoid_gate()
-            and mixed_qkv.device.type == "musa"
+        use_cpp_spec_verify = (
+            mixed_qkv.device.type == "musa"
             and mixed_qkv.dtype == torch.bfloat16
             and cache.ssm_state.dtype == torch.float32
             and self.key_head_dim == self.value_head_dim == 128
-            and requests == 1
             and 1 <= width <= 4
             and not isinstance(self.out_proj, MusaFP8RowParallelLinear)
-        ):
+            and hasattr(torch.ops.xllm_ops, "qwen4_gdn_spec_verify")
+            and (
+                (self._uses_sigmoid_gate() and requests == 1)
+                or os.environ.get("XLLM_PYV2_GDN_CPP_SPEC_VERIFY", "0") == "1"
+            )
+        )
+        if use_cpp_spec_verify and requests == 1:
+            read_i32 = (
+                metadata.checkpoint_read_indices
+                if metadata.checkpoint_read_indices.dtype == torch.int32
+                else metadata.checkpoint_read_indices.to(torch.int32)
+            )
+            write_i32 = write if write.dtype == torch.int32 else write.to(torch.int32)
             output = torch.ops.xllm_ops.qwen4_gdn_spec_verify(
                 mixed_qkv,
                 a,
@@ -427,24 +438,49 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 self.A_log,
                 self.dt_bias,
                 cache.ssm_state,
-                metadata.checkpoint_read_indices.to(torch.int32),
-                write.to(torch.int32),
+                read_i32,
+                write_i32,
                 None,
                 self.num_k_heads,
                 self.key_head_dim**-0.5,
             )
             output = self._output_norm(output, z)
             return self._project_output(output.reshape(-1, self.value_dim), projection_output)
-        output, intermediate = gated_delta_rule_spec_verify(
-            mixed_qkv,
-            a.reshape(requests, width, self.num_v_heads),
-            b.reshape(requests, width, self.num_v_heads),
-            self.A_log,
-            self.dt_bias,
-            cache.ssm_state,
-            metadata.checkpoint_read_indices,
-            self.key_head_dim**-0.5,
-        )
+        if use_cpp_spec_verify and requests > 1:
+            read_i32 = (
+                metadata.checkpoint_read_indices
+                if metadata.checkpoint_read_indices.dtype == torch.int32
+                else metadata.checkpoint_read_indices.to(torch.int32)
+            )
+            intermediate = torch.empty(
+                (requests, width, self.num_v_heads, 128, 128),
+                dtype=torch.float32,
+                device=mixed_qkv.device,
+            )
+            output = torch.ops.xllm_ops.qwen4_gdn_spec_verify(
+                mixed_qkv,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                cache.ssm_state,
+                read_i32,
+                None,
+                intermediate,
+                self.num_k_heads,
+                self.key_head_dim**-0.5,
+            )
+        else:
+            output, intermediate = gated_delta_rule_spec_verify(
+                mixed_qkv,
+                a.reshape(requests, width, self.num_v_heads),
+                b.reshape(requests, width, self.num_v_heads),
+                self.A_log,
+                self.dt_bias,
+                cache.ssm_state,
+                metadata.checkpoint_read_indices,
+                self.key_head_dim**-0.5,
+            )
         if fused_norm and self.value_head_dim == 128:
             if isinstance(self.out_proj, MusaFP8RowParallelLinear):
                 quantized, scales = publish_gdn_verify_checkpoints_and_norm_fp8(

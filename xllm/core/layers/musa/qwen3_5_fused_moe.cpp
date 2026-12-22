@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <tuple>
 
+#include "core/framework/parallel_state/parallel_state.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/util/env_var.h"
 
@@ -210,15 +211,16 @@ Qwen3_5FusedMoEImpl::Qwen3_5FusedMoEImpl(const ModelArgs& model_args,
       << "Qwen3.5 MUSA MoE requires a tensor-parallel process group.";
   world_size_ = tp_pg_->world_size();
   rank_ = tp_pg_->rank();
-  CHECK_EQ(world_size_, 1)
-      << "Qwen3.5 MUSA MoE currently supports TP1 only; got TP world size "
-      << world_size_;
   CHECK_EQ(parallel_args.ep_size(), 1)
       << "Qwen3.5 MUSA MoE currently supports EP1 only.";
+  CHECK_EQ(intermediate_size_ % world_size_, 0)
+      << "Qwen3.5 MUSA MoE intermediate size (" << intermediate_size_
+      << ") must be divisible by TP world size " << world_size_;
+  intermediate_size_ /= world_size_;
   CHECK_EQ(hidden_size_ % 128, 0)
       << "Qwen3.5 MUSA MoE hidden size must be divisible by 128.";
   CHECK_EQ(intermediate_size_ % 128, 0)
-      << "Qwen3.5 MUSA MoE intermediate size must be divisible by 128.";
+      << "Qwen3.5 MUSA MoE local intermediate size must be divisible by 128.";
 
   num_experts_per_rank_ = num_experts_;
   start_expert_id_ = 0;
@@ -234,7 +236,7 @@ Qwen3_5FusedMoEImpl::Qwen3_5FusedMoEImpl(const ModelArgs& model_args,
                                /*is_gated=*/true,
                                /*has_bias=*/false,
                                model_args.hidden_act(),
-                               /*enable_result_reduction=*/true,
+                               /*enable_result_reduction=*/world_size_ == 1,
                                quant_args,
                                parallel_args.tp_group_,
                                options));
@@ -349,18 +351,44 @@ void Qwen3_5FusedMoEImpl::load_routed_weights(const StateDict& mlp_state_dict) {
   auto packed_gate_up =
       get_tensor_with_weight_suffix(state_dict, "gate_up_proj");
   if (packed_gate_up.defined()) {
-    CHECK_EQ(packed_gate_up.sizes(), w13_.sizes())
-        << "Qwen3.5 packed gate_up_proj shape mismatch: "
-        << packed_gate_up.sizes() << " vs " << w13_.sizes();
-    w13_.copy_(packed_gate_up);
+    if (world_size_ == 1) {
+      CHECK_EQ(packed_gate_up.sizes(), w13_.sizes())
+          << "Qwen3.5 packed gate_up_proj shape mismatch: "
+          << packed_gate_up.sizes() << " vs " << w13_.sizes();
+      w13_.copy_(packed_gate_up);
+    } else {
+      const int64_t full_inter = intermediate_size_ * world_size_;
+      CHECK_EQ(packed_gate_up.dim(), 3);
+      CHECK_EQ(packed_gate_up.size(0), num_experts_per_rank_);
+      CHECK_EQ(packed_gate_up.size(1), full_inter * 2);
+      CHECK_EQ(packed_gate_up.size(2), hidden_size_);
+      auto gate_full = packed_gate_up.narrow(1, 0, full_inter);
+      auto up_full = packed_gate_up.narrow(1, full_inter, full_inter);
+      w13_.narrow(1, 0, intermediate_size_)
+          .copy_(gate_full.narrow(
+              1, rank_ * intermediate_size_, intermediate_size_));
+      w13_.narrow(1, intermediate_size_, intermediate_size_)
+          .copy_(up_full.narrow(
+              1, rank_ * intermediate_size_, intermediate_size_));
+    }
     w13_is_loaded_ = true;
   }
   auto packed_down = get_tensor_with_weight_suffix(state_dict, "down_proj");
   if (packed_down.defined()) {
-    CHECK_EQ(packed_down.sizes(), w2_.sizes())
-        << "Qwen3.5 packed down_proj shape mismatch: " << packed_down.sizes()
-        << " vs " << w2_.sizes();
-    w2_.copy_(packed_down);
+    if (world_size_ == 1) {
+      CHECK_EQ(packed_down.sizes(), w2_.sizes())
+          << "Qwen3.5 packed down_proj shape mismatch: " << packed_down.sizes()
+          << " vs " << w2_.sizes();
+      w2_.copy_(packed_down);
+    } else {
+      const int64_t full_inter = intermediate_size_ * world_size_;
+      CHECK_EQ(packed_down.dim(), 3);
+      CHECK_EQ(packed_down.size(0), num_experts_per_rank_);
+      CHECK_EQ(packed_down.size(1), hidden_size_);
+      CHECK_EQ(packed_down.size(2), full_inter);
+      w2_.copy_(packed_down.narrow(
+          2, rank_ * intermediate_size_, intermediate_size_));
+    }
     w2_is_loaded_ = true;
   }
 
@@ -849,7 +877,11 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(
       shared = shared * shared_gate;
     }
   }
-  return routed + shared;
+  auto total = routed + shared;
+  if (world_size_ > 1) {
+    return parallel_state::reduce(total, tp_pg_);
+  }
+  return total;
 }
 
 void Qwen3_5FusedMoEImpl::verify_loaded_weights() const {

@@ -62,6 +62,9 @@ class Qwen4MoE(nn.Module):
             setattr(self.shared_expert, name, ColumnParallelLinear(cols, rows, 1, dtype=dtype, device=device))
         self._prefill_merged_weight: torch.Tensor | None = None
         self._small_decode_max_tokens = int(os.environ.get("XLLM_PYV2_MOE_SMALL_DECODE_MAX_TOKENS", "4"))
+        self._gemv_decode_max_tokens = min(
+            64, max(self._small_decode_max_tokens, int(os.environ.get("XLLM_PYV2_MOE_GEMV_MAX_TOKENS", "4")))
+        )
         for name, rows, cols in (("gate_up", 2 * local, hidden), ("down", hidden, local)):
             storage = torch.float8_e4m3fn if cfg.fp8 else dtype
             self.register_buffer(name, torch.empty(cfg.num_experts, rows, cols, dtype=storage, device=device))
@@ -333,11 +336,63 @@ class Qwen4MoE(nn.Module):
         else:
             weights, ids = router_logits.float().softmax(-1).topk(self.cfg.num_experts_per_tok)
             weights = weights / weights.sum(-1, keepdim=True)
+        gemv_decode = (
+            not small_decode
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+            and self.cfg.num_experts_per_tok == 8
+            and 1 <= len(hidden) <= self._gemv_decode_max_tokens
+            and self.gate_up.size(2) % 128 == 0
+            and self.down.size(2) % 128 == 0
+            and metadata is not None
+            and not metadata.is_prefill
+            and hasattr(torch.ops.xllm_ops, "qwen4_moe_gemv")
+        )
         if small_decode:
             routed = torch.ops.xllm_ops.qwen4_moe_gemv(
                 hidden_c,
                 ids.int().contiguous(),
                 weights.contiguous(),
+                self.gate_up,
+                self.gate_up_scale if self.cfg.fp8 else None,
+                self.down,
+                self.down_scale if self.cfg.fp8 else None,
+            )
+        elif gemv_decode:
+            hidden_gemv = hidden.contiguous()
+            ids_i32 = ids.int().contiguous()
+            weights_c = weights.contiguous()
+            if use_merged_prefill and (self.cfg.tp_size == 1 or (defer_tp_reduce and self.cfg.tp_rank == 0)):
+                shared_out = shared.down_proj(activated)
+                return torch.ops.xllm_ops.qwen4_moe_gemv(
+                    hidden_gemv,
+                    ids_i32,
+                    weights_c,
+                    self.gate_up,
+                    self.gate_up_scale if self.cfg.fp8 else None,
+                    self.down,
+                    self.down_scale if self.cfg.fp8 else None,
+                    shared_out,
+                    shared_gate_logits,
+                    output,
+                )
+            if self.cfg.tp_size > 1 and defer_tp_reduce and self.cfg.tp_rank != 0:
+                return torch.ops.xllm_ops.qwen4_moe_gemv(
+                    hidden_gemv,
+                    ids_i32,
+                    weights_c,
+                    self.gate_up,
+                    self.gate_up_scale if self.cfg.fp8 else None,
+                    self.down,
+                    self.down_scale if self.cfg.fp8 else None,
+                    None,
+                    None,
+                    output,
+                )
+            routed = torch.ops.xllm_ops.qwen4_moe_gemv(
+                hidden_gemv,
+                ids_i32,
+                weights_c,
                 self.gate_up,
                 self.gate_up_scale if self.cfg.fp8 else None,
                 self.down,
