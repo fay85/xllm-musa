@@ -539,6 +539,34 @@ def test_npu_gdn_prefill_uses_packed_weight_views() -> None:
     torch.testing.assert_close(b, ba[:, : layer.num_v_heads])
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_gdn_inproj_updates_state_on_only_one_path(monkeypatch, supported: bool) -> None:
+    layer = NpuQwen3_5GatedDeltaNet(_gdn_config(), 0, torch.bfloat16, torch.device("cpu"))
+    layer._use_inproj_gdn = True
+    hidden = torch.zeros(2, 8, dtype=torch.bfloat16)
+    conv = torch.zeros(3, 3, layer.conv_dim, dtype=torch.bfloat16)
+    ssm = torch.zeros(3, 2, 128, 128, dtype=torch.float32)
+    read = torch.tensor([1, 2], dtype=torch.int32)
+    write = torch.tensor([2, 1], dtype=torch.int32)
+    expected = torch.ones(2, 2, 128, dtype=torch.bfloat16)
+    fused = MagicMock(return_value=expected if supported else None)
+    original = MagicMock(return_value=expected)
+    monkeypatch.setattr(torch.ops.xllm_ops, "mega_gdn_inproj_nd_decode", fused, raising=False)
+    monkeypatch.setattr(kernels, "mega_gdn_decode", original, raising=False)
+
+    result = layer._decode(hidden, conv, ssm, read, write)
+
+    torch.testing.assert_close(result, expected)
+    fused.assert_called_once()
+    args = fused.call_args.args
+    assert args[4] is conv and args[7] is ssm
+    assert args[8] is read and args[9] is write
+    if supported:
+        original.assert_not_called()
+    else:
+        original.assert_called_once()
+
+
 def test_npu_decode_uses_mega_fusion_boundary(monkeypatch) -> None:
     batch_size = 33
     calls = MagicMock()

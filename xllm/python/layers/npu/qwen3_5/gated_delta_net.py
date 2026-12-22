@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -130,6 +131,15 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         self.conv_dim = 2 * self.key_dim + self.value_dim
         self.conv_kernel_size = cfg.linear_conv_kernel_dim
 
+        self._use_inproj_gdn = (
+            os.getenv("XLLM_ENABLE_QWEN35_INPROJ_GDN", "0") == "1"
+            and device.type in ("npu", "privateuseone")
+            and cfg.tp_size == 2
+            and cfg.hidden_size == 2048
+            and self.num_k_heads == 8
+            and self.num_v_heads == 16
+            and hasattr(torch.ops.xllm_ops, "mega_gdn_inproj_nd_decode")
+        )
         self.A_log = nn.Parameter(
             torch.empty(
                 self.num_v_heads,
@@ -281,6 +291,33 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         batch_size = hidden.shape[0]
         if batch_size <= 0 or read_state_indices.shape != (batch_size,) or write_state_indices.shape != (batch_size,):
             raise ValueError("Qwen3.5 MegaGdnDecode requires one state slot per token")
+
+        # The fused kernel reads both rank-local ND weights and updates both
+        # caches. None means the kernel was not launched and the caches are intact.
+        if (
+            self._use_inproj_gdn
+            and batch_size <= _MEGA_GDN_MAX_DECODE_BATCH_SIZE
+            and self.in_proj_qkvz.bias is None
+            and self.in_proj_ba.bias is None
+            and not self.in_proj_qkvz.gather_output
+            and not self.in_proj_ba.gather_output
+        ):
+            output = torch.ops.xllm_ops.mega_gdn_inproj_nd_decode(
+                hidden,
+                self.in_proj_qkvz.weight,
+                self.in_proj_ba.weight,
+                self.conv1d_weight,
+                conv_state,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                read_state_indices,
+                write_state_indices,
+                self.norm_weight,
+                True,
+            )
+            if output is not None:
+                return output
 
         mixed_qkvz = self.in_proj_qkvz(hidden)
         mixed_ba = self.in_proj_ba(hidden)

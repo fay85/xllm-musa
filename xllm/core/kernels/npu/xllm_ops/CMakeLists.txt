@@ -45,6 +45,7 @@ cc_library(
     beam_search.cpp
     npu_mega_chunk_gdn.cpp
     npu_mega_gdn_prefill.cpp
+    mega_gdn_inproj_nd_decode.cpp
     npu_mega_gdn_decode.cpp
     npu_mega_gdn_mtp_decode.cpp
     layer_norm_fwd.cpp

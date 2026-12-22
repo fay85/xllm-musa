@@ -901,6 +901,12 @@ TORCH_LIBRARY(xllm_ops, m) {
       "ssm_state_write_indices, Tensor(b!) ssm_cache, Tensor cu_seqlens, "
       "Tensor norm_weight, int num_matrices) -> Tensor");
   m.def(
+      "mega_gdn_inproj_nd_decode(Tensor hidden, Tensor w_qkvz, Tensor w_ba, "
+      "Tensor conv_weight, Tensor(a!) conv_state, Tensor a_log, Tensor "
+      "dt_bias, "
+      "Tensor(b!) ssm_state, Tensor read_indices, Tensor write_indices, "
+      "Tensor norm_weight, bool fla_ssm_state_layout) -> Tensor?");
+  m.def(
       "mega_gdn_decode(Tensor qkv, Tensor z, Tensor b, Tensor a, Tensor "
       "conv_weight, Tensor(a!) conv_state, Tensor a_log, Tensor dt_bias, "
       "Tensor(b!) ssm_state, Tensor read_state_indices, Tensor "
@@ -1279,6 +1285,8 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
          TORCH_FN(xllm::split_qkv_rmsnorm_mrope_npu));
   m.impl("chunk_gated_delta_rule", TORCH_FN(xllm::chunk_gated_delta_rule_npu));
   m.impl("mega_gdn_prefill", TORCH_FN(xllm::mega_gdn_prefill_npu));
+  m.impl("mega_gdn_inproj_nd_decode",
+         TORCH_FN(xllm::kernel::npu::mega_gdn_inproj_nd_decode));
   m.impl("mega_gdn_decode", TORCH_FN(xllm::mega_gdn_decode_npu));
   m.impl("mega_gdn_mtp_decode", TORCH_FN(xllm::mega_gdn_mtp_decode_npu));
   m.impl("causal_conv1d_prefill", TORCH_FN(xllm::causal_conv1d_prefill_npu));

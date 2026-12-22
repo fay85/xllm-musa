@@ -711,6 +711,20 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> npu_mega_gdn_prefill(
     torch::Tensor& norm_weight,
     int64_t num_matrices);
 
+std::optional<torch::Tensor> mega_gdn_inproj_nd_decode(
+    const torch::Tensor& hidden,
+    const torch::Tensor& w_qkvz,
+    const torch::Tensor& w_ba,
+    const torch::Tensor& conv_weight,
+    torch::Tensor& conv_state,
+    const torch::Tensor& a_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& ssm_state,
+    const torch::Tensor& read_indices,
+    const torch::Tensor& write_indices,
+    const torch::Tensor& norm_weight,
+    bool fla_ssm_state_layout);
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 npu_mega_gdn_decode(const torch::Tensor& qkv,
                     const torch::Tensor& z,
