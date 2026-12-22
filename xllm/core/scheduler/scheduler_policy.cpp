@@ -142,6 +142,59 @@ struct DpAssignment {
   int32_t free_count = 0;
 };
 
+// Updated only on admission, never on speculative placement or retry.
+// A scheduler owns one admission thread. Separate engines use separate threads.
+struct Qwen4Recent {
+  static constexpr size_t kRanks = 5;
+  static constexpr size_t kWindow = 24;
+  int32_t history[kWindow]{};
+  size_t count[kRanks]{};
+  size_t seen[kRanks]{};
+  size_t n = 0;
+
+  void admit(int32_t rank) {
+    if (rank < 0 || static_cast<size_t>(rank) >= kRanks) return;
+    const size_t slot = n % kWindow;
+    if (n >= kWindow) --count[history[slot]];
+    history[slot] = rank;
+    ++count[rank];
+    seen[rank] = ++n;
+  }
+};
+thread_local Qwen4Recent qwen4_recent;
+
+bool qwen4_short_match(size_t size, size_t hit) {
+  return size >= 16384 && hit <= 8192 && hit * 5 <= size * 2;
+}
+
+// Restrict choices to completely idle workers with enough available KV.
+// Once a turn has a substantial prefix, allow only equally good cache hits.
+int32_t qwen4_target(const Qwen4Recent& recent,
+                     const std::vector<size_t>& counts,
+                     const std::vector<size_t>& used,
+                     const size_t* hits,
+                     size_t capacity,
+                     size_t needed,
+                     size_t tokens,
+                     size_t best) {
+  if (counts.size() != Qwen4Recent::kRanks || used.size() != counts.size() ||
+      needed == 0 || needed > capacity || tokens < 16384 ||
+      std::count(counts.begin(), counts.end(), size_t{0}) < 3)
+    return -1;
+  const bool cold = qwen4_short_match(tokens, best);
+  int32_t choice = -1;
+  for (int32_t i = 0; i < static_cast<int32_t>(counts.size()); ++i) {
+    if (counts[i] || used[i] > capacity - needed || (!cold && hits[i] != best))
+      continue;
+    if (choice < 0 || recent.count[i] < recent.count[choice] ||
+        (recent.count[i] == recent.count[choice] &&
+         (recent.seen[i] < recent.seen[choice] ||
+          (recent.seen[i] == recent.seen[choice] && hits[i] > hits[choice]))))
+      choice = i;
+  }
+  return choice;
+}
+
 // Queue age is measured from arrival. Preserve the original policy for
 // small gains. For large gains, budget roughly one more B2 step per
 // full chunk, bounded even if the preferred rank stays occupied.
@@ -533,6 +586,9 @@ int32_t SchedulerPolicy::select_prefill_dp_rank(
           : nullptr;
   // Prefer a free rank on equal cache matches, then break ties by
   // available KV blocks and the original rotating cursor.
+#if defined(USE_MUSA)
+  size_t rank_hits[Qwen4Recent::kRanks]{};
+#endif
   bool spread_ties = false;
 #if defined(USE_MUSA)
   spread_ties = qwen4_dp_b2(state);
@@ -554,6 +610,9 @@ int32_t SchedulerPolicy::select_prefill_dp_rank(
     const size_t avail = total_blocks >= used_blocks[dp_rank]
                              ? total_blocks - used_blocks[dp_rank]
                              : 0;
+#if defined(USE_MUSA)
+    if (spread_ties && dp_size == 5) rank_hits[dp_rank] = hit;
+#endif
     const size_t count = spread_ties ? per_dp_counts[dp_rank] : 0;
     if (candidates.empty() || hit > max_hit_tokens ||
         (hit == max_hit_tokens &&
@@ -572,6 +631,53 @@ int32_t SchedulerPolicy::select_prefill_dp_rank(
   if (candidates.empty()) {
     return -1;
   }
+#if defined(USE_MUSA)
+  static const bool async_dp =
+      util::get_bool_env("XLLM_QWEN4_ASYNC_PREFILL_DP", false);
+  static const bool balance_idle =
+      util::get_bool_env("XLLM_QWEN4_DP_BALANCE_IDLE", false);
+  if (balance_idle && async_dp && spread_ties && dp_size == 5 && pool &&
+      sequence->mm_data().valid() &&
+      !const_cast<Sequence*>(sequence)->check_beam_search() &&
+      sequence->kv_cache_tokens_num() == 0 && sequence->num_tokens() >= 16384 &&
+      (qwen4_short_match(sequence->num_tokens(), max_hit_tokens) ||
+       std::count(rank_hits, rank_hits + 5, max_hit_tokens) > 1) &&
+      std::count(per_dp_counts.begin(), per_dp_counts.end(), size_t{0}) >= 3) {
+    auto best = max_hit_tokens;
+    for (int32_t r = 0; r < dp_size; ++r) {
+      if (per_dp_counts[r] >= cap) {
+        best = std::max(
+            best,
+            pool->probe_prefix_hit_tokens(const_cast<Sequence*>(sequence), r));
+      }
+    }
+    const auto block = state.kv_cache_manager->block_size();
+    const auto needed =
+        block > 0 ? (sequence->num_tokens() - 1) / block + 1 : 0;
+    const int32_t dest = qwen4_target(qwen4_recent,
+                                      per_dp_counts,
+                                      used_blocks,
+                                      rank_hits,
+                                      total_blocks,
+                                      needed,
+                                      sequence->num_tokens(),
+                                      best);
+    if (dest >= 0) {
+      if (qwen4_short_match(sequence->num_tokens(), best)) {
+        LOG_FIRST_N(INFO, 64)
+            << "[QWEN4_DP_SPREAD] id=" << sequence->request_id()
+            << " rank=" << dest << " best=" << best
+            << " prompt=" << sequence->num_tokens();
+      } else {
+        LOG_FIRST_N(INFO, 64)
+            << "[QWEN4_DP_LOCAL] id=" << sequence->request_id()
+            << " rank=" << dest << " best=" << best
+            << " recent=" << qwen4_recent.count[dest];
+      }
+      return dest;
+    }
+  }
+#endif
   static std::atomic<size_t> rr_cursor{0};
   const size_t idx =
       rr_cursor.fetch_add(1, std::memory_order_relaxed) % candidates.size();
@@ -1045,6 +1151,12 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     }
 #endif
 
+#if defined(USE_MUSA)
+    const bool track_admission =
+        qwen4_dp_b2(state) && state.options.dp_size() == 5 &&
+        num_sequences == 1 &&
+        request->sequences().front()->kv_cache_tokens_num() == 0;
+#endif
     // Full-footprint admission (fresh requests only): check that the system
     // has enough capacity for this request's full KV plus all already-reserved
     // blocks. In-flight chunked requests are always allowed to continue.
@@ -1258,6 +1370,9 @@ void SchedulerPolicy::schedule_prefill_from_queue(
     budget.remaining_seq_budget -= allocated_seqs;
     budget.estimate_latency += allocated_estimate_latency;
 #if defined(USE_MUSA)
+    if (track_admission && !prefill_sequences.empty()) {
+      qwen4_recent.admit(prefill_sequences.front()->dp_rank());
+    }
     if (qwen4_dp_b2(state) && !prefill_sequences.empty()) {
       LOG_FIRST_N(INFO, 20)
           << "[QWEN4_DP_ADMIT] rank=" << prefill_sequences.front()->dp_rank()
