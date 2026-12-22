@@ -124,7 +124,7 @@ def _profile(args: argparse.Namespace) -> dict[str, Any]:
             "--disable_graph_warmup=" + ("false" if args.synthetic_warmup else "true"),
             "--musa_prefill_graph_max_entries=8", "--max_tokens_for_graph_mode=10240",
             "--enable_schedule_overlap=false", "--max_memory_utilization=0.85",
-            "--max_cache_size=25769803776", "--max_linear_state_cache_slots=128",
+            "--max_cache_size=25769803776", "--max_linear_state_cache_slots=48",
             "--max_seqs_per_batch=8", "--max_tokens_per_batch=8192",
             "--max_tokens_per_chunk_for_prefill=2048", "--max_encoder_cache_size=4096",
             "--max_concurrent_requests=64", "--limit_image_per_prompt=16",

@@ -280,6 +280,9 @@ def run():
         "--kv_route_bytes_per_token=20480",
         "--native_multimodal_passthrough=true",
     ]
+    if os.getenv("TOOL_DIAGNOSTICS") == "1":
+        # Record tool name, choice and write timing, never argument contents.
+        route.append("--request_stages_success_sample_permyriad=10000")
     gateway_env = dict(
         os.environ,
         LD_LIBRARY_PATH=str(BUNDLE / "lib/service"),

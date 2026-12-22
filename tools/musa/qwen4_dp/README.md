@@ -48,3 +48,14 @@ XLLM_QWEN4_QSA_SKIP_INDEXER_WRITE=0 PORT_BASE=27100 bash start.sh
 ```
 
 该模式为 target 的 10 层额外分配 INDEX 缓存，改变图分桶和调度适用条件。短序列也写索引，使长序列能读到已有分组。须独立验证性能和准确性。使用该模式不能根据首个输出 token 直接判定对错。
+
+正式九档对照可在启动时设置 TOOL_DIAGNOSTICS=1，记录每个请求在网关完成时的工具名、工具序号和结构化输出写入时间。该设置仅用于本地核对，记录按照业务数据保管。原始 POC 客户端不会保存 SSE 正文。工具参数合法性仍需独立执行流式和非流式用例，保留模型原始采样配置。
+
+```bash
+cd /workspace/xllm-mt-main
+PORT_BASE=27100 TRANSPORT=mtlink TOPOLOGY=5+3 DP_SPLITS=8 DECODE_CACHE=true \
+  DP_WARM=1 KV_DIAGNOSTICS=1 PROMPT_PROBE=1 TOOL_DIAGNOSTICS=1 \
+  bash tools/musa/qwen4_dp/start.sh
+# 另一个终端，确认 READY、8 个 MTLink 初始化记录及两个实例均已注册
+PORT_BASE=27100 bash tools/musa/qwen4_dp/bench.sh /workspace/poc-nine-new sweep
+```
