@@ -604,18 +604,26 @@ def _restore_ring_payload(payload: torch.Tensor, header_rows: int) -> torch.Tens
 
 
 class RingP2PExchange:
-    """Forward packed KV around the USP ring, one hop at a time."""
+    """Forward packed KV around the USP ring, one hop at a time.
+
+    Two receive buffers alternate. The hop posted at step ``s`` lands in
+    ``recv_bufs[s % 2]``, and the block it delivers is copied out and forwarded
+    at step ``s + 1``. That buffer is next written by the hop of step ``s + 2``,
+    which is posted after step ``s + 1`` waited for its forward, so a receive
+    never overwrites a block that is still being read, whatever the ring width.
+    """
 
     def __init__(self, packed: torch.Tensor) -> None:
         self.device = packed.device
         self.rank = collectives.named_group_rank(USP_R_GROUP, packed.device)
         self.size = collectives.named_group_size(USP_R_GROUP, packed.device)
         self.payload, self.header_rows = _prepare_ring_payload(packed)
-        self.recv_buf = torch.empty_like(self.payload)
+        self.recv_bufs = [torch.empty_like(self.payload), torch.empty_like(self.payload)]
         self.send_stream = ring_send_stream(packed.device)
         self.recv_stream = ring_side_stream(packed.device)
         self._send_work = None
         self._recv_work = None
+        self._landing = 0  # index in recv_bufs that the posted hop lands in
         self._inflight: torch.Tensor | None = None
         _open_ring_links(packed.device)
 
@@ -625,12 +633,13 @@ class RingP2PExchange:
         ready.record(torch.npu.current_stream(self.device))
         following, previous = (self.rank + 1) % self.size, (self.rank - 1) % self.size
         payload = payload.contiguous()
+        recv_buf = self.recv_bufs[self._landing]
         payload.record_stream(self.send_stream)
-        self.recv_buf.record_stream(self.recv_stream)
+        recv_buf.record_stream(self.recv_stream)
         self._inflight = payload
         with torch.npu.stream(self.recv_stream):
             self.recv_stream.wait_event(ready)
-            self._recv_work = collectives.irecv(self.recv_buf, previous, USP_R_GROUP)
+            self._recv_work = collectives.irecv(recv_buf, previous, USP_R_GROUP)
         with torch.npu.stream(self.send_stream):
             self.send_stream.wait_event(ready)
             self._send_work = collectives.isend(payload, following, USP_R_GROUP)
@@ -642,10 +651,12 @@ class RingP2PExchange:
         self._recv_work.wait()
         self._send_work = None
         self._recv_work = None
+        recv_buf = self.recv_bufs[self._landing]
+        self._landing = 1 - self._landing
         current = torch.npu.current_stream(self.device)
         current.wait_stream(self.recv_stream)
-        self.recv_buf.record_stream(current)
-        return _restore_ring_payload(self.recv_buf, self.header_rows).contiguous()
+        recv_buf.record_stream(current)
+        return _restore_ring_payload(recv_buf, self.header_rows).contiguous()
 
 
 def packed_attn_lse(

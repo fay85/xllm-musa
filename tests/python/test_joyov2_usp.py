@@ -205,6 +205,39 @@ def test_usp_ring_p2p_is_for_rings_wider_than_two(monkeypatch: pytest.MonkeyPatc
     assert not usp_ring_p2p_enabled(3)
 
 
+@pytest.mark.parametrize("r_size", [3, 4, 5, 16])
+def test_ring_p2p_exchange_ping_pongs_its_receive_buffers(monkeypatch: pytest.MonkeyPatch, r_size: int) -> None:
+    """Hop ``s`` lands in ``recv_bufs[s % 2]`` and is forwarded from there at step ``s + 1``."""
+    landed: list[torch.Tensor] = []
+
+    def irecv(tensor: torch.Tensor, src: int, group_name: str) -> MagicMock:
+        landed.append(tensor)
+        return MagicMock()
+
+    monkeypatch.setattr(collectives, "named_group_rank", lambda name, device: 0)
+    monkeypatch.setattr(collectives, "named_group_size", lambda name, device: r_size)
+    monkeypatch.setattr(collectives, "isend", lambda tensor, dst, group_name: MagicMock())
+    monkeypatch.setattr(collectives, "irecv", irecv)
+    monkeypatch.setattr(joyo_usp_mod, "_open_ring_links", lambda device: None)
+    monkeypatch.setattr(joyo_usp_mod, "ring_send_stream", lambda device: MagicMock())
+    monkeypatch.setattr(joyo_usp_mod, "ring_side_stream", lambda device: MagicMock())
+    monkeypatch.setattr(torch, "npu", MagicMock(), raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+
+    exchange = joyo_usp_mod.RingP2PExchange(torch.zeros(1, 8, 1, 4))
+    assert exchange.size == r_size
+    assert len(exchange.recv_bufs) == 2
+    current = exchange.payload
+    for step in range(r_size - 1):
+        exchange.start(current)
+        # The hop never lands in the buffer it forwards.
+        assert landed[step] is not current
+        assert landed[step] is exchange.recv_bufs[step % 2]
+        current = exchange.wait()
+        assert current is exchange.recv_bufs[step % 2]
+    assert len(landed) == r_size - 1
+
+
 def test_usp_modes_keep_their_public_names() -> None:
     assert is_usp_mode("ulysses8ring2")
     assert is_usp_mode("ulysses16ring2")
