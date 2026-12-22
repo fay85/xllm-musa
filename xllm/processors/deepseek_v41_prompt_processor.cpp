@@ -19,10 +19,14 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/framework/tokenizer/tokenizer.h"
@@ -370,6 +374,321 @@ bool DeepseekV41PromptProcessor::process(std::string& prompt,
   prompt = std::move(data);
   restore_image_literals(prompt);
   return true;
+}
+
+namespace {
+
+uint64_t hash_prompt_segment(const std::string& text, bool add_special) {
+  uint64_t hash = add_special ? 0x9e3779b97f4a7c15ULL : 0xc2b2ae3d27d4eb4fULL;
+  const auto* data = reinterpret_cast<const unsigned char*>(text.data());
+  size_t remaining = text.size();
+  hash ^= static_cast<uint64_t>(remaining) * 0xbf58476d1ce4e5b9ULL;
+  while (remaining >= 8) {
+    uint64_t value = 0;
+    std::memcpy(&value, data, sizeof(value));
+    hash ^= value;
+    hash *= 0x94d049bb133111ebULL;
+    hash ^= hash >> 31;
+    data += 8;
+    remaining -= 8;
+  }
+  uint64_t tail = 0;
+  for (size_t i = 0; i < remaining; ++i) {
+    tail |= static_cast<uint64_t>(data[i]) << (i * 8);
+  }
+  hash ^= tail;
+  hash *= 0xbf58476d1ce4e5b9ULL;
+  return hash ^ (hash >> 27);
+}
+
+size_t find_prompt_placeholder(
+    const std::string& prompt,
+    const std::vector<std::string_view>& placeholders,
+    size_t from,
+    size_t& matched_len) {
+  size_t best = std::string::npos;
+  matched_len = 0;
+  for (const std::string_view placeholder : placeholders) {
+    const size_t pos = prompt.find(placeholder, from);
+    if (pos < best) {
+      best = pos;
+      matched_len = placeholder.size();
+    }
+  }
+  return best;
+}
+
+}  // namespace
+
+std::vector<std::string_view> DeepseekV41PromptProcessor::image_placeholders()
+    const {
+  auto placeholders = deepseek_v41_image_placeholders(use_compress_pad_layout_);
+  if (!emit_image_token_.empty() &&
+      std::find(placeholders.begin(), placeholders.end(), emit_image_token_) ==
+          placeholders.end()) {
+    placeholders.emplace_back(emit_image_token_);
+  }
+  return placeholders;
+}
+
+void DeepseekV41PromptProcessor::bind_segment_cache(
+    const Tokenizer* tokenizer) const {
+  std::lock_guard<std::mutex> lock(seg_cache_mu_);
+  if (tokenizer != seg_cache_tokenizer_) {
+    seg_cache_.clear();
+    seg_cache_lru_.clear();
+    seg_cache_bytes_ = 0;
+    seg_cache_tokenizer_ = tokenizer;
+  }
+}
+
+bool DeepseekV41PromptProcessor::encode_atom_cached(
+    std::string atom,
+    bool add_special,
+    const Tokenizer* tokenizer,
+    std::vector<int32_t>* output) const {
+  if (atom.empty() && !add_special) {
+    return true;
+  }
+  const uint64_t key = hash_prompt_segment(atom, add_special);
+  {
+    std::lock_guard<std::mutex> lock(seg_cache_mu_);
+    if (tokenizer != seg_cache_tokenizer_) {
+      seg_cache_.clear();
+      seg_cache_lru_.clear();
+      seg_cache_bytes_ = 0;
+      seg_cache_tokenizer_ = tokenizer;
+    }
+    const auto it = seg_cache_.find(key);
+    if (it != seg_cache_.end() && it->second->text == atom &&
+        it->second->add_special == add_special) {
+      seg_cache_lru_.splice(seg_cache_lru_.begin(), seg_cache_lru_, it->second);
+      if (output != nullptr) {
+        output->insert(
+            output->end(), it->second->ids.begin(), it->second->ids.end());
+      }
+      return true;
+    }
+  }
+  std::vector<int32_t> ids;
+  if (!tokenizer->encode(atom, &ids, add_special)) {
+    return false;
+  }
+  if (output != nullptr) {
+    output->insert(output->end(), ids.begin(), ids.end());
+  }
+  constexpr size_t kMaxSegCacheAtomBytes = 512 * 1024;
+  constexpr size_t kMaxSegCacheEntries = 4096;
+  constexpr size_t kMaxSegCacheBytes = 64 * 1024 * 1024;
+  const size_t entry_bytes = atom.size() + ids.size() * sizeof(int32_t);
+  if (atom.size() <= kMaxSegCacheAtomBytes &&
+      entry_bytes <= kMaxSegCacheBytes) {
+    std::lock_guard<std::mutex> lock(seg_cache_mu_);
+    // Another call may have switched tokenizers while encode ran unlocked.
+    if (seg_cache_tokenizer_ == tokenizer) {
+      const auto existing = seg_cache_.find(key);
+      if (existing != seg_cache_.end()) {
+        seg_cache_bytes_ -= existing->second->approx_bytes;
+        seg_cache_lru_.erase(existing->second);
+        seg_cache_.erase(existing);
+      }
+      while (!seg_cache_lru_.empty() &&
+             (seg_cache_.size() >= kMaxSegCacheEntries ||
+              seg_cache_bytes_ + entry_bytes > kMaxSegCacheBytes)) {
+        const auto& victim = seg_cache_lru_.back();
+        seg_cache_bytes_ -= victim.approx_bytes;
+        seg_cache_.erase(victim.key);
+        seg_cache_lru_.pop_back();
+      }
+      seg_cache_lru_.push_front(Dsv41SegCacheEntry{
+          std::move(atom), std::move(ids), add_special, key, entry_bytes});
+      seg_cache_.emplace(key, seg_cache_lru_.begin());
+      seg_cache_bytes_ += entry_bytes;
+    }
+  }
+  return true;
+}
+
+bool DeepseekV41PromptProcessor::encode_segment_cached(
+    std::string segment,
+    bool add_special,
+    const Tokenizer* tokenizer,
+    std::vector<int32_t>* output) const {
+  restore_image_literals(segment);
+  if (segment.size() <= 2048) {
+    return encode_atom_cached(
+        std::move(segment), add_special, tokenizer, output);
+  }
+  static constexpr std::array<std::string_view, 3> kSplitDelimiters = {
+      "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>"};
+  std::array<size_t, 3> next_pos;
+  for (size_t i = 0; i < kSplitDelimiters.size(); ++i) {
+    next_pos[i] = segment.find(kSplitDelimiters[i], 1);
+  }
+  size_t begin = 0;
+  bool first = add_special;
+  while (begin < segment.size()) {
+    size_t end = std::string::npos;
+    for (const size_t pos : next_pos) {
+      end = std::min(end, pos);
+    }
+    if (end == std::string::npos) {
+      end = segment.size();
+    }
+    if (!encode_atom_cached(
+            segment.substr(begin, end - begin), first, tokenizer, output)) {
+      return false;
+    }
+    first = false;
+    begin = end;
+    if (begin < segment.size()) {
+      for (size_t i = 0; i < kSplitDelimiters.size(); ++i) {
+        if (next_pos[i] != std::string::npos && next_pos[i] <= begin) {
+          next_pos[i] = segment.find(kSplitDelimiters[i], begin + 1);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+void DeepseekV41PromptProcessor::prewarm_prompt_segments(
+    const std::string& prompt,
+    const Tokenizer* tokenizer) const {
+  bind_segment_cache(tokenizer);
+  if (tokenizer == nullptr || prompt.empty()) {
+    return;
+  }
+  const auto placeholders = image_placeholders();
+  size_t begin = 0;
+  bool first = true;
+  while (begin < prompt.size()) {
+    size_t matched_len = 0;
+    const size_t pos =
+        find_prompt_placeholder(prompt, placeholders, begin, matched_len);
+    const size_t end = pos == std::string::npos ? prompt.size() : pos;
+    if (!encode_segment_cached(
+            prompt.substr(begin, end - begin), first, tokenizer, nullptr)) {
+      return;
+    }
+    first = false;
+    if (pos == std::string::npos) {
+      return;
+    }
+    begin = pos + matched_len;
+  }
+}
+
+int32_t DeepseekV41PromptProcessor::process_and_tokenize(
+    std::string& prompt,
+    const MMData& mm_data,
+    const Tokenizer* tokenizer,
+    std::vector<int32_t>& token_ids) {
+  bind_segment_cache(tokenizer);
+  if (tokenizer == nullptr || image_token_id_ < 0 ||
+      (use_compress_pad_layout_ && image_pad_id_ < 0)) {
+    return 0;
+  }
+  // A tokenizer that appends a special token (such as EOS) would place it
+  // inside the prompt if only the first segment used add_special_tokens.
+  // Select the existing full-prompt path for that tokenizer configuration.
+  std::vector<int32_t> probe_special;
+  std::vector<int32_t> probe_plain;
+  if (!encode_atom_cached(
+          "x", /*add_special=*/true, tokenizer, &probe_special) ||
+      !encode_atom_cached(
+          "x", /*add_special=*/false, tokenizer, &probe_plain) ||
+      probe_plain.empty() || probe_special.size() < probe_plain.size() ||
+      !std::equal(
+          probe_plain.rbegin(), probe_plain.rend(), probe_special.rbegin())) {
+    return 0;
+  }
+  const auto placeholders = image_placeholders();
+  torch::Tensor image_grid;
+  if (auto result = mm_data.get<torch::Tensor>("image_grid_thw")) {
+    image_grid = result.value();
+  }
+  if (!image_grid.defined()) {
+    size_t matched_len = 0;
+    if (prompt.size() <= 2048 ||
+        find_prompt_placeholder(prompt, placeholders, 0, matched_len) !=
+            std::string::npos) {
+      return 0;
+    }
+    std::vector<int32_t> ids;
+    if (!encode_segment_cached(prompt, /*add_special=*/true, tokenizer, &ids)) {
+      return -1;
+    }
+    restore_image_literals(prompt);
+    token_ids = std::move(ids);
+    return 1;
+  }
+  auto grid = image_grid.cpu().to(torch::kLong);
+  if (grid.dim() == 1) {
+    grid = grid.reshape({1, -1});
+  }
+  const int64_t grid_cols = grid.size(1);
+  if (grid_cols < 2) {
+    LOG(ERROR) << "DeepSeek-V4.1 image_grid_thw needs at least 2 columns, got "
+               << grid_cols;
+    return -1;
+  }
+  const int64_t num_images = grid.size(0);
+  std::vector<int32_t> ids;
+  ids.reserve(prompt.size() / 3 + static_cast<size_t>(num_images) * 512);
+  size_t begin = 0;
+  int64_t image_index = 0;
+  bool first = true;
+  while (image_index < num_images) {
+    size_t matched_len = 0;
+    const size_t pos =
+        find_prompt_placeholder(prompt, placeholders, begin, matched_len);
+    if (pos == std::string::npos) {
+      break;
+    }
+    if (!encode_segment_cached(
+            prompt.substr(begin, pos - begin), first, tokenizer, &ids)) {
+      return -1;
+    }
+    first = false;
+    const int64_t height = grid[image_index][grid_cols - 2].item<int64_t>();
+    const int64_t width = grid[image_index][grid_cols - 1].item<int64_t>();
+    if (use_compress_pad_layout_) {
+      for (const char role : image_block_roles(height, width)) {
+        ids.emplace_back(role == static_cast<char>(ImageBlockRole::PAD)
+                             ? image_pad_id_
+                             : image_token_id_);
+      }
+    } else {
+      const int64_t count =
+          reading_order_token_count(height, width, downsample_ratio_);
+      ids.insert(ids.end(), static_cast<size_t>(count), image_token_id_);
+    }
+    ++image_index;
+    begin = pos + matched_len;
+  }
+  if (image_index != num_images) {
+    LOG(ERROR) << "DeepSeek-V4.1 prompt carries " << num_images
+               << " image(s) but only " << image_index
+               << " image placeholder(s); rejecting request.";
+    return -1;
+  }
+  std::string tail = prompt.substr(begin);
+  for (const std::string_view placeholder : placeholders) {
+    size_t pos = 0;
+    while ((pos = tail.find(placeholder, pos)) != std::string::npos) {
+      tail.erase(pos, placeholder.size());
+    }
+  }
+  if (!encode_segment_cached(std::move(tail), first, tokenizer, &ids)) {
+    return -1;
+  }
+  // Preserve the expanded prompt contract and the existing surplus warning.
+  if (!process(prompt, mm_data)) {
+    return -1;
+  }
+  token_ids = std::move(ids);
+  return 1;
 }
 
 bool DeepseekV41PromptProcessor::adjust_token_layout(

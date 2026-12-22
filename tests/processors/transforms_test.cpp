@@ -19,6 +19,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace xllm::transforms {
@@ -53,6 +54,42 @@ torch::Tensor make_pattern(int64_t channels, int64_t height, int64_t width) {
     }
   }
   return img;
+}
+
+TEST(ResizePilBicubicTest, ParallelMatchesSingleChannelResize) {
+  const torch::Tensor input = make_pattern(3, 384, 384);
+  const torch::Tensor parallel = resize_pil_bicubic(input, 271, 259);
+  // Pillow 12.2.0 L-mode output, hashed in row-major order.
+  constexpr uint64_t kPillowHashes[] = {
+      0x4eac391329f9bea0ULL, 0x692299205e75d3f2ULL, 0xd0a564ab6114ac87ULL};
+  for (int64_t channel = 0; channel < 3; ++channel) {
+    const torch::Tensor serial =
+        resize_pil_bicubic(input.narrow(0, channel, 1), 271, 259);
+    EXPECT_TRUE(torch::equal(parallel.narrow(0, channel, 1), serial));
+    const torch::Tensor contiguous = serial.contiguous();
+    const uint8_t* pixels = contiguous.data_ptr<uint8_t>();
+    uint64_t hash = 14695981039346656037ULL;
+    for (int64_t i = 0; i < contiguous.numel(); ++i) {
+      hash = (hash ^ pixels[i]) * 1099511628211ULL;
+    }
+    EXPECT_EQ(hash, kPillowHashes[channel]);
+  }
+  const torch::Tensor single_axis_input = make_pattern(3, 256, 512);
+  for (const auto& dims : {std::pair<int64_t, int64_t>{256, 300},
+                           std::pair<int64_t, int64_t>{200, 512}}) {
+    SCOPED_TRACE(::testing::Message() << dims.first << "x" << dims.second);
+    const torch::Tensor parallel_axis =
+        resize_pil_bicubic(single_axis_input, dims.first, dims.second);
+    ASSERT_EQ(parallel_axis.size(0), 3);
+    ASSERT_EQ(parallel_axis.size(1), dims.first);
+    ASSERT_EQ(parallel_axis.size(2), dims.second);
+    for (int64_t channel = 0; channel < 3; ++channel) {
+      const torch::Tensor serial_axis = resize_pil_bicubic(
+          single_axis_input.narrow(0, channel, 1), dims.first, dims.second);
+      EXPECT_TRUE(
+          torch::equal(parallel_axis.narrow(0, channel, 1), serial_axis));
+    }
+  }
 }
 
 struct BicubicCase {

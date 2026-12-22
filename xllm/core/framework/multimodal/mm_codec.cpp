@@ -1405,6 +1405,37 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data,
     const auto background =
         budget != nullptr ? MultimodalConfig::get_instance().image_background()
                           : MultimodalConfig::kDefaultImageBackground;
+    if (image.depth() == CV_8U &&
+        (image.channels() == 3 || image.channels() == 4)) {
+      const int64_t height = image.rows;
+      const int64_t width = image.cols;
+      const int32_t channels = image.channels();
+      t = torch::empty({3, height, width}, torch::dtype(torch::kUInt8));
+      uint8_t* red = t.data_ptr<uint8_t>();
+      uint8_t* green = red + height * width;
+      uint8_t* blue = green + height * width;
+      for (int32_t y = 0; y < image.rows; ++y) {
+        const uint8_t* src = image.ptr<uint8_t>(y);
+        for (int64_t x = 0; x < width; ++x) {
+          const int64_t src_offset = x * channels;
+          const int64_t dst_offset = static_cast<int64_t>(y) * width + x;
+          if (channels == 3) {
+            red[dst_offset] = src[src_offset + 2];
+            green[dst_offset] = src[src_offset + 1];
+            blue[dst_offset] = src[src_offset];
+          } else {
+            const float alpha = src[src_offset + 3] / 255.0f;
+            red[dst_offset] = static_cast<uint8_t>(std::round(
+                src[src_offset + 2] * alpha + background[0] * (1.0f - alpha)));
+            green[dst_offset] = static_cast<uint8_t>(std::round(
+                src[src_offset + 1] * alpha + background[1] * (1.0f - alpha)));
+            blue[dst_offset] = static_cast<uint8_t>(std::round(
+                src[src_offset] * alpha + background[2] * (1.0f - alpha)));
+          }
+        }
+      }
+      return true;
+    }
     convert_decoded_image_to_rgb(image, rgb_image, background);
   }
 

@@ -15,8 +15,13 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <list>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core/common/constants.h"
@@ -26,6 +31,14 @@ limitations under the License.
 namespace xllm {
 
 class Tokenizer;
+
+struct Dsv41SegCacheEntry {
+  std::string text;
+  std::vector<int32_t> ids;
+  bool add_special = false;
+  uint64_t key = 0;
+  size_t approx_bytes = 0;
+};
 
 // Expands the DeepSeek-V4.1 image placeholder into the sentinel block the model
 // expects: every non-pad slot uses the native `<｜deepseek_image｜>` token
@@ -46,6 +59,12 @@ class DeepseekV41PromptProcessor final : public PromptProcessor {
   // stripped from the tail with a WARNING, so the silent correction stays
   // observable.
   bool process(std::string& prompt, const MMData& mm_data) override;
+  int32_t process_and_tokenize(std::string& prompt,
+                               const MMData& mm_data,
+                               const Tokenizer* tokenizer,
+                               std::vector<int32_t>& token_ids) override;
+  void prewarm_prompt_segments(const std::string& prompt,
+                               const Tokenizer* tokenizer) const override;
   // Prepends `COMPRESS_PAD_TO - 1 - start_idx % COMPRESS_PAD_TO` IMAGE_PAD
   // sentinels before every image block so its first token lands at
   // `COMPRESS_PAD_TO - 1 (mod COMPRESS_PAD_TO)` -- the last slot of the
@@ -57,12 +76,30 @@ class DeepseekV41PromptProcessor final : public PromptProcessor {
                      MMData& mm_data) override;
 
  private:
+  void bind_segment_cache(const Tokenizer* tokenizer) const;
+  bool encode_atom_cached(std::string atom,
+                          bool add_special,
+                          const Tokenizer* tokenizer,
+                          std::vector<int32_t>* output) const;
+  bool encode_segment_cached(std::string segment,
+                             bool add_special,
+                             const Tokenizer* tokenizer,
+                             std::vector<int32_t>* output) const;
+  std::vector<std::string_view> image_placeholders() const;
+
   // Block role sequence for one image; see `deepseek_v41_image_processor.cpp`.
   std::vector<char> image_block_roles(int64_t n_vit_h, int64_t n_vit_w) const;
 
   // Number of sentinel (non-pad) tokens in one image block, derived from a
   // per-image `image_grid_thw` tensor. -1 when the grid is unusable.
   int32_t block_sentinel_count(const torch::Tensor& grid) const;
+
+  mutable std::mutex seg_cache_mu_;
+  mutable const Tokenizer* seg_cache_tokenizer_ = nullptr;
+  mutable std::list<Dsv41SegCacheEntry> seg_cache_lru_;
+  mutable std::unordered_map<uint64_t, std::list<Dsv41SegCacheEntry>::iterator>
+      seg_cache_;
+  mutable size_t seg_cache_bytes_ = 0;
 
   int32_t image_token_id_ = -1;
   int32_t image_pad_id_ = -1;

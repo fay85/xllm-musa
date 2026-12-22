@@ -18,7 +18,11 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <exception>
+#include <future>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -37,11 +41,11 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/observability/request_phase_timer.h"
+#include "core/util/threadpool.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "parser/detector_registry.h"
 #include "util/hash_util.h"
 #include "util/scope_guard.h"
-#include "util/timer.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -751,16 +755,42 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
                                       /*generation_mode=*/std::nullopt);
   }
   MMData mm_data;
-  Status media_status = process_media(messages, std::move(payload), mm_data);
-  if (!media_status.ok()) {
-    callback({std::move(media_status),
-              sp.service_request_id,
-              sp.source_xservice_addr});
-    return nullptr;
+  std::future<Status> media_future;
+  std::optional<Status> media_status;
+  if (has_mm_content && !use_prompt_as_is) {
+    static ThreadPool front_media_pool(/*num_threads=*/8,
+                                       /*cpu_binding=*/false,
+                                       /*name=*/"VLMFrontMedia");
+    auto media_prom = std::make_shared<std::promise<Status>>();
+    media_future = media_prom->get_future();
+    auto payload_ptr = std::make_shared<BinaryPayload>(std::move(payload));
+    front_media_pool.schedule(
+        [this, &messages, &mm_data, payload_ptr, media_prom]() {
+          try {
+            media_prom->set_value(
+                process_media(messages, std::move(*payload_ptr), mm_data));
+          } catch (...) {
+            media_prom->set_exception(std::current_exception());
+          }
+        });
+  } else {
+    media_status = process_media(messages, std::move(payload), mm_data);
+    if (!media_status->ok()) {
+      callback({std::move(*media_status),
+                sp.service_request_id,
+                sp.source_xservice_addr});
+      return nullptr;
+    }
   }
+  ScopeGuard media_wait_guard([&media_future] {
+    if (media_future.valid()) {
+      media_future.wait();
+    }
+  });
 
   std::optional<std::string> prompt;
   std::optional<ChatTemplateGenerationMode> generation_mode;
+  std::optional<double> template_elapsed_seconds;
   std::optional<double> render_ms;
   if (use_prompt_as_is) {
     // The request hands in a final prompt that is already assembled with
@@ -774,7 +804,7 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
       throw_prompt_as_is_error(messages);
     }
   } else {
-    AUTO_COUNTER(chat_template_latency_seconds);
+    const auto template_start = std::chrono::steady_clock::now();
     // Server-side template context for audio models (audio_token_id set):
     // the CTC region follows --use_ctc, so the rendered prompt and the
     // embedding injection cannot disagree. A request kwarg of the same name
@@ -797,6 +827,36 @@ std::shared_ptr<Request> VLMRequestFactory::create_request_from_messages(
       prompt = render_result->prompt;
       generation_mode = render_result->generation_mode;
     }
+    template_elapsed_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      template_start)
+            .count();
+  }
+  if (media_future.valid() && media_future.wait_for(std::chrono::seconds(0)) ==
+                                  std::future_status::ready) {
+    media_status = media_future.get();
+  }
+  if (media_future.valid() && prompt.has_value() && processor_ != nullptr) {
+    const size_t max_prewarm_bytes =
+        std::min<size_t>(4 * 1024 * 1024,
+                         static_cast<size_t>(std::max<int32_t>(
+                             1, model_args_->max_position_embeddings())) *
+                             8);
+    if (prompt->size() <= max_prewarm_bytes) {
+      processor_->prewarm_prompt_segments(*prompt);
+    }
+  }
+  if (media_future.valid()) {
+    media_status = media_future.get();
+  }
+  if (!media_status->ok()) {
+    callback({std::move(*media_status),
+              sp.service_request_id,
+              sp.source_xservice_addr});
+    return nullptr;
+  }
+  if (template_elapsed_seconds.has_value()) {
+    COUNTER_ADD(chat_template_latency_seconds, *template_elapsed_seconds);
   }
   if (!prompt.has_value()) {
     std::string error_message = "Failed to construct prompt from messages";

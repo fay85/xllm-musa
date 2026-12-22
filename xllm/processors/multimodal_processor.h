@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "core/framework/multimodal/mm_visitor.h"
+#include "core/framework/observability/request_phase_timer.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "processors/audio_processor.h"
 #include "processors/image_processor.h"
@@ -66,6 +67,8 @@ class MultimodalProcessorBase {
                                   MMData& mm_data) const {
     return !mm_data.valid();
   }
+
+  virtual void prewarm_prompt_segments(const std::string& /*prompt*/) const {}
 
   // Looks up an already processed item so callers can skip loading and
   // preprocessing the media again. Returns false when nothing is cached.
@@ -172,11 +175,24 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
                       MMData& mm_data,
                       std::vector<int32_t>& token_ids,
                       std::optional<double>* encode_ms = nullptr) override {
-    if (!prompt_processor_->process(prompt, mm_data)) {
+    RequestPhaseTimer fast_encode(encode_ms != nullptr);
+    const int32_t fast_rc = prompt_processor_->process_and_tokenize(
+        prompt, mm_data, tokenizer(), token_ids);
+    if (fast_rc < 0) {
       return false;
     }
-    if (!tokenize(prompt, token_ids, encode_ms)) {
-      return false;
+    if (fast_rc > 0) {
+      if (encode_ms != nullptr) {
+        *encode_ms = fast_encode.mark_us() / 1000.0;
+      }
+      pad_to_max_length(token_ids);
+    } else {
+      if (!prompt_processor_->process(prompt, mm_data)) {
+        return false;
+      }
+      if (!tokenize(prompt, token_ids, encode_ms)) {
+        return false;
+      }
     }
     if (!prompt_processor_->adjust_token_layout(token_ids, mm_data)) {
       return false;
@@ -185,6 +201,10 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
       return false;
     }
     return true;
+  }
+
+  void prewarm_prompt_segments(const std::string& prompt) const override {
+    prompt_processor_->prewarm_prompt_segments(prompt, tokenizer());
   }
 
   bool bind_prompt_tokens(const std::vector<int32_t>& token_ids,

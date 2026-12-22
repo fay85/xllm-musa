@@ -18,10 +18,15 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
@@ -364,8 +369,16 @@ class StubTokenizer final : public Tokenizer {
  public:
   StubTokenizer(int32_t image_id,
                 std::optional<int32_t> pad_id,
-                std::string_view image_token = kImageToken)
-      : image_id_(image_id), pad_id_(pad_id), image_token_(image_token) {}
+                std::string_view image_token = kImageToken,
+                bool emit_bos = false,
+                int32_t text_id = 1,
+                bool emit_eos = false)
+      : image_id_(image_id),
+        pad_id_(pad_id),
+        image_token_(image_token),
+        emit_bos_(emit_bos),
+        text_id_(text_id),
+        emit_eos_(emit_eos) {}
 
   std::optional<int32_t> token_to_id(
       const std::string_view& token) const override {
@@ -380,21 +393,33 @@ class StubTokenizer final : public Tokenizer {
 
   bool encode(const std::string_view& text,
               std::vector<int32_t>* ids,
-              bool /*add_special_tokens*/ = true) const override {
+              bool add_special_tokens = true) const override {
+    ++encode_calls_;
     ids->clear();
-    ids->reserve(text.size());
+    ids->reserve(text.size() + 1);
+    if (emit_bos_ && add_special_tokens) {
+      ids->emplace_back(2);
+    }
     size_t from = 0;
     while (from < text.size()) {
-      const size_t marker = text.find(image_token_, from);
+      const size_t image_marker = text.find(image_token_, from);
+      const size_t pad_marker = pad_id_.has_value()
+                                    ? text.find(kImagePadToken, from)
+                                    : std::string::npos;
+      const size_t marker = std::min(image_marker, pad_marker);
       const size_t end = marker == std::string::npos ? text.size() : marker;
       for (size_t index = from; index < end; ++index) {
-        ids->emplace_back(1);
+        ids->emplace_back(text_id_);
       }
       if (marker == std::string::npos) {
         break;
       }
-      ids->emplace_back(image_id_);
-      from = marker + image_token_.size();
+      const bool is_pad = pad_marker < image_marker;
+      ids->emplace_back(is_pad ? *pad_id_ : image_id_);
+      from = marker + (is_pad ? kImagePadToken.size() : image_token_.size());
+    }
+    if (emit_eos_ && add_special_tokens) {
+      ids->emplace_back(4);
     }
     return true;
   }
@@ -403,11 +428,143 @@ class StubTokenizer final : public Tokenizer {
     return id == image_id_ ? std::string(image_token_) : "";
   }
 
+  int32_t encode_calls() const { return encode_calls_.load(); }
+
  private:
   int32_t image_id_;
   std::optional<int32_t> pad_id_;
   std::string_view image_token_;
+  bool emit_bos_;
+  int32_t text_id_;
+  bool emit_eos_;
+  mutable std::atomic<int32_t> encode_calls_{0};
 };
+
+TEST(DeepseekV41PromptProcessorTest, FastTokenizationMatchesExpandedPrompt) {
+  ModelArgs args;
+  args.image_token_id(kImageTokenId);
+  const StubTokenizer compress(
+      kImageTokenId, kImagePadId, kImageToken, /*emit_bos=*/true);
+  const StubTokenizer other_compress(kImageTokenId,
+                                     kImagePadId,
+                                     kImageToken,
+                                     /*emit_bos=*/true,
+                                     /*text_id=*/3);
+  DeepseekV41PromptProcessor processor(args, &compress);
+  auto check = [](DeepseekV41PromptProcessor& proc,
+                  const Tokenizer& tokenizer) {
+    MMData mm_data = make_grid_mm_data({{6, 6}, {3, 3}});
+    std::string prompt = std::string("<image>middle<image>tail<image>") +
+                         kDeepseekV41ImageLiteralSentinel;
+    std::string reference = prompt;
+    proc.prewarm_prompt_segments(prompt, &tokenizer);
+    std::vector<int32_t> actual;
+    ASSERT_EQ(proc.process_and_tokenize(prompt, mm_data, &tokenizer, actual),
+              1);
+    std::vector<int32_t> expected;
+    ASSERT_TRUE(proc.process(reference, mm_data));
+    ASSERT_TRUE(tokenizer.encode(reference, &expected));
+    ASSERT_TRUE(proc.adjust_token_layout(actual, mm_data));
+    ASSERT_TRUE(proc.adjust_token_layout(expected, mm_data));
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(prompt, reference);
+
+    std::string short_prompt = "<image>";
+    EXPECT_EQ(
+        proc.process_and_tokenize(short_prompt, mm_data, &tokenizer, actual),
+        -1);
+
+    std::string long_text(2050, 'x');
+    long_text += "<｜User｜>hello<｜Assistant｜>world<｜end▁of▁sentence｜>";
+    MMData empty;
+    proc.prewarm_prompt_segments(long_text, &tokenizer);
+    ASSERT_EQ(proc.process_and_tokenize(long_text, empty, &tokenizer, actual),
+              1);
+    ASSERT_TRUE(tokenizer.encode(long_text, &expected));
+    EXPECT_EQ(actual, expected);
+  };
+  check(processor, compress);
+  check(processor, other_compress);
+  check(processor, compress);
+  {
+    std::string single_delim;
+    single_delim.reserve(500 * 16);
+    for (int32_t i = 0; i < 500; ++i) {
+      single_delim.append("<｜User｜>abc");
+    }
+    MMData empty;
+    std::vector<int32_t> actual;
+    std::vector<int32_t> expected;
+    processor.prewarm_prompt_segments(single_delim, &compress);
+    ASSERT_EQ(
+        processor.process_and_tokenize(single_delim, empty, &compress, actual),
+        1);
+    ASSERT_TRUE(compress.encode(single_delim, &expected));
+    EXPECT_EQ(actual, expected);
+  }
+  {
+    const StubTokenizer cache_tokenizer(kImageTokenId, kImagePadId);
+    DeepseekV41PromptProcessor cache_processor(args, &cache_tokenizer);
+    std::vector<std::string> segments;
+    segments.reserve(70);
+    for (int32_t i = 0; i < 70; ++i) {
+      std::string segment = std::to_string(i) + ":";
+      segment.resize(200000, 'a');
+      segments.emplace_back(std::move(segment));
+    }
+    for (size_t i = 0; i < 66; ++i) {
+      cache_processor.prewarm_prompt_segments(segments[i], &cache_tokenizer);
+    }
+    cache_processor.prewarm_prompt_segments(segments[0], &cache_tokenizer);
+    for (size_t i = 66; i < segments.size(); ++i) {
+      cache_processor.prewarm_prompt_segments(segments[i], &cache_tokenizer);
+    }
+    const int32_t calls_before = cache_tokenizer.encode_calls();
+    cache_processor.prewarm_prompt_segments(segments[0], &cache_tokenizer);
+    EXPECT_EQ(cache_tokenizer.encode_calls(), calls_before);
+    cache_processor.prewarm_prompt_segments(segments[1], &cache_tokenizer);
+    EXPECT_EQ(cache_tokenizer.encode_calls(), calls_before + 1);
+  }
+  std::atomic<bool> concurrent_ok{true};
+  auto check_concurrent = [&](const Tokenizer& tokenizer) {
+    for (int32_t i = 0; i < 16; ++i) {
+      std::string text(2100, 'x');
+      MMData empty;
+      std::vector<int32_t> actual;
+      std::vector<int32_t> expected;
+      processor.prewarm_prompt_segments(text, &tokenizer);
+      if (processor.process_and_tokenize(text, empty, &tokenizer, actual) !=
+              1 ||
+          !tokenizer.encode(text, &expected) || actual != expected) {
+        concurrent_ok.store(false);
+      }
+    }
+  };
+  std::thread first(check_concurrent, std::cref(compress));
+  std::thread second(check_concurrent, std::cref(other_compress));
+  first.join();
+  second.join();
+  EXPECT_TRUE(concurrent_ok.load());
+  const StubTokenizer suffix(kImageTokenId,
+                             kImagePadId,
+                             kImageToken,
+                             /*emit_bos=*/true,
+                             /*text_id=*/1,
+                             /*emit_eos=*/true);
+  MMData mm_data = make_grid_mm_data({{6, 6}});
+  std::string prompt = "text<image>tail";
+  std::vector<int32_t> ids;
+  EXPECT_EQ(processor.process_and_tokenize(prompt, mm_data, &suffix, ids), 0);
+  EXPECT_EQ(prompt, "text<image>tail");
+#if defined(USE_MUSA)
+  const StubTokenizer reading(kImageTokenId,
+                              std::nullopt,
+                              kDeepseekV41ReadingOrderImagePlaceholder,
+                              /*emit_bos=*/true);
+  DeepseekV41PromptProcessor reading_processor(args, &reading);
+  check(reading_processor, reading);
+#endif
+}
 
 TEST(DeepseekV41PromptProcessorTest, TokenizerBindingSelectsImageLayout) {
   const StubTokenizer compress_pad(kImageTokenId, kImagePadId);

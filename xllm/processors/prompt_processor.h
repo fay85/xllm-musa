@@ -27,12 +27,36 @@ limitations under the License.
 
 namespace xllm {
 
+class Tokenizer;
+
 class PromptProcessor {
  public:
   virtual ~PromptProcessor() = default;
 
   // false rejects the request at construction.
   virtual bool process(std::string& prompt, const MMData& mm_data) = 0;
+
+  // Optional fast path: expand media placeholders directly into token IDs
+  // without round-tripping thousands of repeated special token strings through
+  // the tokenizer. Returns: 1 = handled OK, 0 = not handled (use legacy
+  // process+tokenize), -1 = invalid prompt/media (reject request).
+  virtual int32_t process_and_tokenize(std::string& prompt,
+                                       const MMData& mm_data,
+                                       const Tokenizer* tokenizer,
+                                       std::vector<int32_t>& token_ids) {
+    (void)prompt;
+    (void)mm_data;
+    (void)tokenizer;
+    (void)token_ids;
+    return 0;
+  }
+
+  // Optional segment-cache warmup called concurrently with media decoding.
+  virtual void prewarm_prompt_segments(const std::string& prompt,
+                                       const Tokenizer* tokenizer) const {
+    (void)prompt;
+    (void)tokenizer;
+  }
 
   virtual bool validate_text_tokens(
       const std::vector<int32_t>& /*token_ids*/) const {
