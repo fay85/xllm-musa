@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "core/kernels/musa/register/builtin.h"
 #include "core/kernels/musa/register/deepseek_v41.h"
+#include "core/kernels/musa/register/qwen38.h"
 #include "core/kernels/musa/register/qwen4.h"
 
 namespace xllm {
@@ -33,6 +34,7 @@ void ensure_xllm_ops_registered() {}
 
 TORCH_LIBRARY(xllm_ops, m) {
   xllm::kernel::musa::register_deepseek_v41_def(m);
+  xllm::kernel::musa::register_qwen38_def(m);
   xllm::kernel::musa::register_qwen4_def(m);
   xllm::register_attention_schemas(m);
   xllm::register_gdn_schemas(m);
@@ -44,6 +46,7 @@ TORCH_LIBRARY(xllm_ops, m) {
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   xllm::kernel::musa::register_deepseek_v41_impl(m);
+  xllm::kernel::musa::register_qwen38_impl(m);
   xllm::kernel::musa::register_qwen4_impl(m);
   xllm::register_attention_musa(m);
   xllm::register_gdn_musa(m);

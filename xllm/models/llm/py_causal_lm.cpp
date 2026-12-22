@@ -753,6 +753,7 @@ py::dict PyCausalLM::build_parallel_config(
   visit_properties(parallel_args, visitor);
   d["python_rendezvous_host"] = parallel_args.python_rendezvous_host_;
   d["python_rendezvous_port"] = parallel_args.python_rendezvous_port_;
+  d["has_mapping_data"] = !parallel_args.mapping_data().empty();
   d["tp_size"] = tp_size_;
   d["tp_rank"] = tp_rank_;
   d["dp_size"] = dp_size_;

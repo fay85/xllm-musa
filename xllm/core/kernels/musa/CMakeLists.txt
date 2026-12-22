@@ -54,6 +54,8 @@ add_custom_command(OUTPUT "${_MUSA_OPS_STAMP}"
     deepseek_v41/aot/dsv41_bf16_sqmma_woa.mu
     deepseek_v41/aot/dsv41_bf16_sqmma_ob.mu
     deepseek_v41/aot/dsv41_bf16_sqmma_qkva_norm_rope.mu
+    aot_builders/build_mate_gemma_rmsnorm_fp8.py
+    "${CMAKE_SOURCE_DIR}/xllm/python_v2/platforms/musa/ops/tilelang/gated_delta_net.py"
     "${_MUSA_OPS_ENV}"
   COMMENT "Build and verify the versioned MUSA attention, GDN and MoE bundle"
   VERBATIM)
@@ -107,6 +109,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   musa_ops_api.h
   musa_ops_library.h
   register/deepseek_v41.h
+  register/qwen38.h
   musa_tvmffi_stream.h
   musa_aot_kernel.h
   musa_fp8_quant_utils.cuh
@@ -175,6 +178,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   qwen4/attention.cu
   qwen4/gdn.cu
   register/deepseek_v41.cpp
+  register/qwen38.cpp
   register/qwen4.cpp
   register/attention.cpp
   register/gdn.cpp

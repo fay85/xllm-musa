@@ -63,11 +63,24 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
             "python_v2 does not support DCP KV-shard metadata; refusing to silently "
             "ignore local slot mapping or KV shard rank"
         )
-    slot_mapping_host = _host_values(getattr(metadata, "new_cache_slots_host_values", None))
-    kv_seq_lens_host = _host_values(getattr(metadata, "kv_seq_lens_host_values", None))
+    is_prefill = bool(getattr(metadata, "is_prefill", False))
+    is_chunked_prefill = bool(getattr(metadata, "is_chunked_prefill", False))
     kv_seq_lens = _optional(getattr(metadata, "kv_seq_lens", None))
-    q_cu_seq_lens_host = _host_values(getattr(metadata, "q_cu_seq_lens_host_values", None))
     q_cu_seq_lens = _optional(getattr(metadata, "q_cu_seq_lens", None))
+    kv_seq_lens_host = _host_values(getattr(metadata, "kv_seq_lens_host_values", None))
+    need_host_values = is_prefill or is_chunked_prefill or kv_seq_lens is None
+    slot_mapping_host = None
+    if need_host_values:
+        q_cu_seq_lens_host = _host_values(getattr(metadata, "q_cu_seq_lens_host_values", None))
+        linear_state_read_ids_host = _host_values(getattr(metadata, "linear_state_read_ids_host_values", None))
+        linear_state_write_ids_host = _host_values(getattr(metadata, "linear_state_write_ids_host_values", None))
+        raw_val = getattr(metadata, "linear_state_validity_host_values", None)
+        linear_state_validity_host = None if not raw_val else tuple(bool(v) for v in raw_val)
+    else:
+        q_cu_seq_lens_host = None
+        linear_state_read_ids_host = None
+        linear_state_write_ids_host = None
+        linear_state_validity_host = None
     return AttentionMetadataView(
         slot_mapping=metadata.slot_mapping,
         block_table=_optional(getattr(metadata, "block_table", None)),
@@ -78,13 +91,16 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
         has_initial_state=_optional(getattr(metadata, "has_initial_state", None)),
         num_accepted_tokens=_optional(getattr(metadata, "num_accepted_tokens", None)),
         q_cu_seq_lens=q_cu_seq_lens,
-        is_prefill=bool(getattr(metadata, "is_prefill", False)),
-        is_chunked_prefill=bool(getattr(metadata, "is_chunked_prefill", False)),
+        is_prefill=is_prefill,
+        is_chunked_prefill=is_chunked_prefill,
         is_spec_verify=bool(getattr(metadata, "is_spec_verify", False)),
         use_dflash_proposal_attention=bool(getattr(metadata, "use_dflash_proposal_attention", False)),
         q_cu_seq_lens_host_values=q_cu_seq_lens_host,
         kv_seq_lens_host_values=kv_seq_lens_host,
         slot_mapping_host_values=slot_mapping_host,
+        linear_state_read_ids_host_values=linear_state_read_ids_host,
+        linear_state_write_ids_host_values=linear_state_write_ids_host,
+        linear_state_validity_host_values=linear_state_validity_host,
     )
 
 

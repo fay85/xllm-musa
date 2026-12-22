@@ -14,7 +14,16 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Protocol
+
+
+@lru_cache(maxsize=16)
+def _native_gdn_prefill_supported(num_k_heads: int, num_v_heads: int) -> bool:
+    return hasattr(torch.ops.xllm_ops, "musa_gdn_prefill_supported") and bool(
+        torch.ops.xllm_ops.musa_gdn_prefill_supported(num_k_heads, num_v_heads)
+    )
+
 
 import torch
 import torch.nn as nn
@@ -165,13 +174,28 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         else:
             read, write = metadata.read_state_indices, metadata.write_state_indices
-            valid = metadata.has_initial_state & (read > 0)
-            copy_gdn_state_rows(cache.conv_state, read, write, valid)
             conv = cache.conv_state[:, : self.conv_kernel_size - 1, :]
-            slots = torch.where(write > 0, write, -1)
-            ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
+            slots = metadata.get_prefill_slots() if metadata.is_prefill else torch.where(write > 0, write, -1)
+            if cache.checkpoint_stride == 1:
+                ssm_read, ssm_write = read, write
+            elif read.data_ptr() == write.data_ptr():
+                ssm_read = ssm_write = read * cache.checkpoint_stride
+            else:
+                ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
             if metadata.is_prefill:
-                initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
+                native_prefill_supported = (
+                    mixed_qkv.device.type == "musa"
+                    and mixed_qkv.dtype == torch.bfloat16
+                    and self.key_head_dim == 128
+                    and self.value_head_dim == 128
+                    and (self.num_k_heads, self.num_v_heads) in ((16, 48), (8, 24), (4, 12), (16, 32))
+                    and _native_gdn_prefill_supported(self.num_k_heads, self.num_v_heads)
+                )
+                valid = metadata.get_prefill_valid()
+                if read.data_ptr() != write.data_ptr() and (
+                    metadata.validity_host_values is None or any(metadata.validity_host_values)
+                ):
+                    copy_gdn_state_rows(cache.conv_state, read, write, valid)
                 normalized = self.key_head_dim == self.value_head_dim == 128 and mixed_qkv.shape[0] > 1
                 fused_conv = (
                     normalized
@@ -201,11 +225,74 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         self.value_head_dim,
                         normalize_qk=normalized,
                     )
-                output, final = chunk_gated_delta_rule(
-                    q, k, v, g, beta, initial, metadata.cu_seqlens, qk_normalized=normalized
+                host_ids = metadata.write_state_ids_host_values
+                use_native_prefill = (
+                    native_prefill_supported
+                    and q.dtype == torch.bfloat16
+                    and k.dtype == torch.bfloat16
+                    and v.dtype == torch.bfloat16
+                    and g.dtype == torch.float32
+                    and beta.dtype == torch.float32
                 )
-                output = finalize_gdn_prefill_state(output, final, cache.ssm_state, ssm_write, metadata.cu_seqlens)
+                direct_final_view = None
+                if (
+                    use_native_prefill
+                    and host_ids is not None
+                    and len(host_ids) == 1
+                    and host_ids[0] > 0
+                    and cache.ssm_state.is_contiguous()
+                ):
+                    slot_idx = host_ids[0] * cache.checkpoint_stride
+                    direct_final_view = cache.ssm_state[slot_idx : slot_idx + 1]
+                if (
+                    direct_final_view is not None
+                    and metadata.validity_host_values is not None
+                    and len(metadata.validity_host_values) == 1
+                ):
+                    if not metadata.validity_host_values[0]:
+                        initial = None
+                    elif ssm_read.data_ptr() == ssm_write.data_ptr():
+                        initial = direct_final_view
+                    elif (
+                        metadata.read_state_ids_host_values is not None
+                        and len(metadata.read_state_ids_host_values) == 1
+                        and metadata.read_state_ids_host_values[0] > 0
+                    ):
+                        read_slot_idx = metadata.read_state_ids_host_values[0] * cache.checkpoint_stride
+                        initial = cache.ssm_state[read_slot_idx : read_slot_idx + 1]
+                    else:
+                        initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
+                else:
+                    initial = prepare_gdn_prefill_state(cache.ssm_state, ssm_read, valid)
+                if use_native_prefill:
+                    if metadata.cu_seqlens_host is not None:
+                        cu_seqlens_host = list(metadata.cu_seqlens_host)
+                    else:
+                        cu_seqlens_host = [int(x) for x in metadata.cu_seqlens.tolist()]
+                    output, final = torch.ops.xllm_ops.musa_gdn_prefill(
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        initial,
+                        valid,
+                        metadata.cu_seqlens,
+                        cu_seqlens_host,
+                        normalized,
+                        direct_final_view,
+                    )
+                    if final.dtype != torch.float32:
+                        final = final.to(torch.float32)
+                else:
+                    output, final = chunk_gated_delta_rule(
+                        q, k, v, g, beta, initial, metadata.cu_seqlens, qk_normalized=normalized
+                    )
+                if direct_final_view is None:
+                    output = finalize_gdn_prefill_state(output, final, cache.ssm_state, ssm_write, metadata.cu_seqlens)
             else:
+                valid = metadata.has_initial_state & (read > 0)
+                copy_gdn_state_rows(cache.conv_state, read, write, valid)
                 copy_gdn_state_rows(cache.ssm_state, ssm_read, ssm_write, valid)
                 mixed_qkv = causal_conv1d_decode(mixed_qkv, self.conv1d_weight, conv, slots, metadata.cu_seqlens)
                 output = fused_recurrent_gated_delta_rule_packed_decode(
@@ -263,7 +350,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         requests, width = metadata.read_state_indices.numel(), metadata.query_width
         read, write = metadata.read_state_indices, metadata.write_state_indices
-        copy_gdn_state_rows(cache.conv_state, read, write, metadata.has_initial_state)
+        if read.data_ptr() != write.data_ptr():
+            copy_gdn_state_rows(cache.conv_state, read, write, metadata.has_initial_state)
         if proj_input is not None:
             ba_weight = self.in_proj.ba.weight
             conv_out = torch.empty((requests, width, self.conv_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)

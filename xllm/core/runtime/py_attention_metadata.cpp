@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/model/model_input_params.h"
 #include "core/layers/common/attention_metadata.h"
+#include "core/platform/platform.h"
 #include "core/util/pybind_helper.h"
 #if defined(USE_NPU)
 #include <ATen/core/CachingHostAllocator.h>
@@ -120,6 +121,12 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "linear_state_read_indices",
           &PyAttentionMetadataView::linear_state_read_indices)
+      .def_property_readonly(
+          "linear_state_read_ids_host_values",
+          &PyAttentionMetadataView::linear_state_read_ids_host_values)
+      .def_property_readonly(
+          "linear_state_write_ids_host_values",
+          &PyAttentionMetadataView::linear_state_write_ids_host_values)
       .def_property_readonly("kpool_query_lens",
                              &PyAttentionMetadataView::kpool_query_lens)
       .def_property_readonly("num_accepted_tokens",
@@ -184,14 +191,13 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(/*name=*/"num_speculative_tokens",
                              &PyAttentionMetadataView::num_speculative_tokens)
       .def_property_readonly("is_dummy", &PyAttentionMetadataView::is_dummy);
+  attention_metadata.def_property_readonly(
+      /*name=*/"linear_state_validity_host_values",
+      &PyAttentionMetadataView::linear_state_validity_host_values);
 #if defined(USE_NPU)
-  attention_metadata
-      .def_property_readonly(
-          /*name=*/"q_cu_seq_lens_host_values",
-          &PyAttentionMetadataView::q_cu_seq_lens_host_values)
-      .def_property_readonly(
-          /*name=*/"linear_state_validity_host_values",
-          &PyAttentionMetadataView::linear_state_validity_host_values);
+  attention_metadata.def_property_readonly(
+      /*name=*/"q_cu_seq_lens_host_values",
+      &PyAttentionMetadataView::q_cu_seq_lens_host_values);
 #endif
 }
 
@@ -246,18 +252,17 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   keep_cp_aux_in_gather_order_ = params.keep_cp_aux_in_gather_order;
   uses_windowed_kv_cache_ = params.uses_windowed_kv_cache;
   new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
-#if defined(USE_NPU)
   // Host twin of has_initial_states, populated only when the materialized
   // device tensor exists and carries exactly one row per validity entry --
-  // the NPU builder's verbatim torch::tensor(params mask) form. Dummy or
+  // the builder's verbatim torch::tensor(params mask) form. Dummy or
   // graph-padded forms leave the twin empty so Python falls back to reading
   // the tensor itself.
-  if (metadata_->has_initial_states.defined() &&
+  if ((Platform::is_npu() || Platform::is_musa()) &&
+      metadata_->has_initial_states.defined() &&
       static_cast<int64_t>(params.linear_state_validity_mask.size()) ==
           metadata_->has_initial_states.numel()) {
     linear_state_validity_host_values_ = params.linear_state_validity_mask;
   }
-#endif
   typed_block_tables_ = params.host_block_tables;
   for (const auto& entry : params.device_block_tables) {
     if (!typed_block_tables_.contains(entry.block_type)) {
@@ -266,6 +271,15 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   }
   engram_history_ = params.embedding.engram_history;
   linear_state_indices_ = params.embedding.linear_state_indices;
+  linear_state_write_ids_host_values_ = params.embedding.linear_state_ids;
+  if ((metadata_->is_prefill || metadata_->is_chunked_prefill) &&
+      params.meta.batch_forward_type.no_decode() &&
+      !params.has_verification_queries()) {
+    linear_state_read_ids_host_values_ =
+        !params.embedding.linear_state_read_ids.empty()
+            ? params.embedding.linear_state_read_ids
+            : params.embedding.linear_state_ids;
+  }
   num_accepted_tokens_ = params.num_accepted_tokens;
   if (!params.embedding.engram_lookback_token_ids.empty()) {
     CHECK_GT(params.execution_batch.num_reqs, 0);
@@ -327,11 +341,14 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
              static_cast<size_t>(linear_state_indices_.numel()))
         << "linear-state read ids must align with Python metadata rows";
-    linear_state_read_indices_ = params.embedding.linear_state_read_indices;
-    if (!linear_state_read_indices_.defined()) {
-      linear_state_read_indices_ =
-          torch::tensor(params.embedding.linear_state_read_ids, torch::kInt32)
-              .to(linear_state_indices_.device());
+    if (reads_distinct_state || params.embedding.linear_state_read_ids !=
+                                    params.embedding.linear_state_ids) {
+      linear_state_read_indices_ = params.embedding.linear_state_read_indices;
+      if (!linear_state_read_indices_.defined()) {
+        linear_state_read_indices_ =
+            torch::tensor(params.embedding.linear_state_read_ids, torch::kInt32)
+                .to(linear_state_indices_.device());
+      }
     }
   }
   raw_dp_execution_token_counts_ =
@@ -419,11 +436,11 @@ const std::vector<int64_t>& PyAttentionMetadataView::q_cu_seq_lens_host_values()
   return metadata_->q_cu_seq_lens_host_vec;
 }
 
+#endif
 const std::vector<int64_t>&
 PyAttentionMetadataView::linear_state_validity_host_values() const {
   return linear_state_validity_host_values_;
 }
-#endif
 
 py::object PyAttentionMetadataView::kv_cu_seq_lens() const {
   return optional_tensor(metadata_->kv_cu_seq_lens);
@@ -461,6 +478,16 @@ py::object PyAttentionMetadataView::num_accepted_tokens() const {
 
 py::object PyAttentionMetadataView::linear_state_read_indices() const {
   return optional_tensor(linear_state_read_indices_);
+}
+
+const std::vector<int32_t>&
+PyAttentionMetadataView::linear_state_read_ids_host_values() const {
+  return linear_state_read_ids_host_values_;
+}
+
+const std::vector<int32_t>&
+PyAttentionMetadataView::linear_state_write_ids_host_values() const {
+  return linear_state_write_ids_host_values_;
 }
 
 const std::vector<int32_t>& PyAttentionMetadataView::kpool_query_lens() const {

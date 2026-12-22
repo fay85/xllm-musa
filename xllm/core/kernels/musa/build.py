@@ -55,6 +55,12 @@ _TRITON_COMPILER_HASHES = {
         "8e1c31583f1f694e02a26787025cb8f9c0c814ad073a3b0c0d03139087ea04d7",
     ),
 }
+_MUSA_TILELANG_TARGET = {
+    "kind": "musa",
+    "arch": "mp_31",
+    "thread_warp_size": 32,
+    "max_num_threads": 1024,
+}
 _INPUT_FILES: set[Path] = set()
 
 
@@ -204,8 +210,19 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
         "cxx11_abi": torch.compiled_with_cxx11_abi(),
         "build_sha256": _hash_inputs(
             {
-                name: Path(__file__).parent / name
-                for name in ("build.py", "aot_config.py", "aot_bundle.py", "fmha_fwd_fp8_contig_gqa6_gate_quant.mu")
+                **{
+                    name: Path(__file__).parent / name
+                    for name in (
+                        "build.py",
+                        "aot_config.py",
+                        "aot_bundle.py",
+                        "fmha_fwd_fp8_contig_gqa6_gate_quant.mu",
+                    )
+                },
+                "build_mate_gemma_rmsnorm_fp8.py": Path(__file__).parent
+                / "aot_builders/build_mate_gemma_rmsnorm_fp8.py",
+                "gated_delta_net.py": Path(__file__).resolve().parents[3]
+                / "python_v2/platforms/musa/ops/tilelang/gated_delta_net.py",
             }
         ),
         "dsv41_aot_sources_sha256": _hash_tree(Path(__file__).parent / "deepseek_v41/aot"),
@@ -324,27 +341,42 @@ def _moe_gemm_spec(recipe: dict[str, Any]) -> tuple[Any, Path]:
 
 
 def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]:
+    import tilelang
     import torch
     from mate.gdn_kernels.tilelang.gdn_kkt_solve import tilelang_kkt_solve
-    from mate.gdn_kernels.tilelang.gdn_prefill import tilelang_fused_chunk_gdn_prefill
 
+    kind = recipe["kind"]
+    cfg = recipe["config"]
     options = {
-        **recipe["config"],
+        **cfg,
         "qkva_dtype": torch.bfloat16,
         "b_dtype": torch.float32,
         "seqlen_dtype": torch.int32,
         "accum_dtype": "float32",
     }
     # CMake supplies its host C++ compiler through CXX, including for export.
-    if recipe["kind"] == "gdn_prefill":
+    if kind == "gdn_prefill":
+        from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import _synced_gdn_prefill_builder
+
+        tilelang_fused_chunk_gdn_prefill = _synced_gdn_prefill_builder()
+        prefill_opts = dict(options)
+        prefill_opts.setdefault("use_initial_state_mask", False)
         kernel = tilelang_fused_chunk_gdn_prefill(
-            **options,
+            **prefill_opts,
             g_dtype=torch.float32,
             h0_dtype=torch.float32,
             ht_dtype=torch.float32,
             o_dtype=torch.bfloat16,
             use_state_indices=False,
-            use_initial_state_mask=False,
+        )
+    elif kind == "gemma_rmsnorm_fp8":
+        from xllm.core.kernels.musa.aot_builders.build_mate_gemma_rmsnorm_fp8 import build_gemma_rmsnorm_fp8_kernel
+
+        kernel = build_gemma_rmsnorm_fp8_kernel(
+            hidden_size=cfg["hidden_size"],
+            has_residual=cfg["has_residual"],
+            write_normed=cfg["write_normed"],
+            target=json.loads(os.environ["TILELANG_DEFAULT_TARGET"]),
         )
     else:
         kernel = tilelang_kkt_solve(**options)
@@ -409,6 +441,8 @@ def _export_tilelang_operator(recipe: dict[str, Any], kernel: Any, library: Path
             args.append({"type": "DLTensor*"})
         elif str(param.dtype) == "int32":
             args.append({"type": "int"})
+        elif str(param.dtype) in ("float32", "float64"):
+            args.append({"type": "float"})
         else:
             raise RuntimeError(f"Unsupported TileLang parameter in {recipe['name']}: {param}")
     schema = {"type": "ffi.Function", "args": [{"type": "None"}, *args]}
@@ -884,9 +918,7 @@ def _build_bundle(output: Path, build: Path, header: Path, jobs: int, check_only
     os.environ["MATE_WORKSPACE_BASE"] = str(build.resolve())
     # The compiler profile is MP31 even when no device is visible during AOT.
     # Bare "musa" otherwise defaults to MP22 and disables TMA on this SDK.
-    os.environ["TILELANG_DEFAULT_TARGET"] = json.dumps(
-        {"kind": "musa", "arch": "mp_31", "thread_warp_size": 32, "max_num_threads": 1024}
-    )
+    os.environ["TILELANG_DEFAULT_TARGET"] = json.dumps(_MUSA_TILELANG_TARGET)
     dist = importlib.metadata.distribution("mate")
     mate_root = Path(dist.locate_file("mate"))
     identity = _source_identity(mate_root)

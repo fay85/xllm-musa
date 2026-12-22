@@ -75,7 +75,9 @@ struct MateGatedDeltaRulePrefillParams {
   torch::Tensor v;
   torch::Tensor g;
   torch::Tensor beta;
+  std::optional<float> scale = std::nullopt;
   std::optional<torch::Tensor> initial_state = std::nullopt;
+  std::optional<torch::Tensor> has_initial_state = std::nullopt;
   std::optional<torch::Tensor> cu_seqlens = std::nullopt;
   std::optional<std::vector<int32_t>> cu_seqlens_host = std::nullopt;
   std::optional<torch::Tensor> output = std::nullopt;
@@ -83,6 +85,7 @@ struct MateGatedDeltaRulePrefillParams {
   std::optional<torch::Tensor> kkt_output = std::nullopt;
   bool use_qk_l2norm_in_kernel = true;
   bool allow_inplace_qk_l2norm = false;
+  bool use_fixed_token_capacity = false;
 };
 
 struct MateGatedDeltaRuleDecodeParams {
@@ -242,6 +245,10 @@ void causal_conv1d_mtp_verify_with_projection(
     const torch::Tensor& proj_input,
     const torch::Tensor& proj_weight,
     torch::Tensor proj_output);
+
+bool mate_gdn_prefill_available(int64_t num_q_heads,
+                                int64_t num_v_heads,
+                                torch::ScalarType dtype);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gdn_prefill_conv_norm(
     const torch::Tensor& input,

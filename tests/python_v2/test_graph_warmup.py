@@ -560,3 +560,186 @@ def test_gdn_prefill_sync_anchor_matching_and_false_positive_rejection() -> None
     )
     _, raw_p2 = _inject_sync_before(already, _GDN_PREFILL_RAW_PATTERN, "RAW", dummy_path, "0")
     assert raw_p2 is False
+
+
+def test_musa_graph_speculative_buckets_and_dp_sync_policy() -> None:
+    from xllm.python_v2.platforms.musa.runners.musa_graph import (
+        _requires_dp_sync,
+        decode_graph_capture_sizes,
+    )
+
+    spec_cfg = {"max_seqs_per_batch": 32, "dp_size": 1, "max_tokens_per_batch": 256}
+    expected_reqs = (*range(1, 17), *range(18, 33, 2))
+    assert decode_graph_capture_sizes(spec_cfg, 4) == tuple(r * 4 for r in expected_reqs)
+
+    assert _requires_dp_sync({"dp_size": 1}) is False
+    assert _requires_dp_sync({"dp_size": 2}) is False
+    assert _requires_dp_sync({"dp_size": 2, "ep_size": 2}) is True
+    assert _requires_dp_sync({"dp_size": 2, "n_routed_experts": 64}) is True
+    assert _requires_dp_sync({"dp_size": 2, "enable_eplb": True}) is True
+    assert _requires_dp_sync({"dp_size": 2, "has_mapping_data": True}) is True
+
+
+def test_paged_attention_update_persistent_validates_lengths_and_avoids_retention() -> None:
+    import gc
+    import weakref
+
+    import torch
+
+    from xllm.python_v2.model_executor.input_batch import InputBatch
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import (
+        PagedAttentionMetadataBuilder,
+    )
+    from xllm.python_v2.platforms.musa.ops.cache import LayerCache
+
+    builder = PagedAttentionMetadataBuilder.from_config(
+        {
+            "n_layers": 1,
+            "layer_types": ("full_attention",),
+            "n_kv_heads": 2,
+            "n_heads": 4,
+            "head_dim": 64,
+            "tp_size": 1,
+            "query_width": 1,
+            "max_position_embeddings": 64,
+        }
+    )
+    assert builder is not None
+    key = torch.zeros((16, 4, 2, 64), dtype=torch.bfloat16)
+    builder.bind_kv_caches([LayerCache(key=key, value=key.clone())])
+
+    batch = InputBatch(
+        input_ids=torch.zeros(1, dtype=torch.int64),
+        positions=torch.tensor([7], dtype=torch.int64),
+        num_reqs=1,
+        num_tokens=1,
+        num_scheduled_tokens=(1,),
+        num_computed_tokens=(7,),
+        query_start_loc=(0, 1),
+        is_prefilling=(False,),
+        num_tokens_after_padding=1,
+    )
+    valid_view = AttentionMetadataView(
+        slot_mapping=torch.tensor([24], dtype=torch.int32),
+        block_table=torch.tensor([[1, 6]], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([8], dtype=torch.int32),
+        linear_state_indices=None,
+        q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
+        kv_seq_lens_host_values=(8,),
+    )
+    persistent = builder.allocate_persistent(batch, valid_view)
+    builder.update_persistent(persistent, batch, valid_view)
+    assert persistent.block_table is not None
+    assert persistent.block_table[0, :2].tolist() == [1, 6]
+
+    short_table_view = AttentionMetadataView(
+        slot_mapping=torch.tensor([12], dtype=torch.int32),
+        block_table=torch.tensor([[3]], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([8], dtype=torch.int32),
+        linear_state_indices=None,
+        q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
+        kv_seq_lens_host_values=(8,),
+    )
+    with pytest.raises(ValueError, match="does not cover the KV lengths"):
+        builder.update_persistent(persistent, batch, short_table_view)
+    assert persistent.block_table[0, :2].tolist() == [1, 6]
+
+    for bad_kv in ((0,), (65,)):
+        bad_len_view = AttentionMetadataView(
+            slot_mapping=torch.tensor([12], dtype=torch.int32),
+            block_table=torch.tensor([[1, 6]], dtype=torch.int32),
+            kv_seq_lens=torch.tensor(bad_kv, dtype=torch.int32),
+            linear_state_indices=None,
+            q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
+            kv_seq_lens_host_values=bad_kv,
+        )
+        with pytest.raises(ValueError, match="KV lengths must contain"):
+            builder.update_persistent(persistent, batch, bad_len_view)
+    assert persistent.block_table[0, :2].tolist() == [1, 6]
+
+    del persistent
+    refs = []
+    for _ in range(10):
+        meta = builder.allocate_persistent(batch, valid_view)
+        builder.update_persistent(meta, batch, valid_view)
+        assert meta.block_table is not None
+        refs.append(weakref.ref(meta.block_table))
+        del meta
+    gc.collect()
+    assert sum(ref() is not None for ref in refs) == 0
+
+
+def test_gdn_verify_persistent_supports_separate_rw_after_shared_warmup() -> None:
+    import torch
+
+    from xllm.python_v2.model_executor.input_batch import InputBatch
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+    from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder
+    from xllm.python_v2.platforms.musa.ops.cache import LayerCache
+
+    width = 4
+    builder = GdnMetadataBuilder((0,), conv_dim=12, value_heads=2, key_dim=2, value_dim=2, query_width=width)
+    conv = torch.zeros((4, 3 + width - 1, 12), dtype=torch.bfloat16)
+    ssm = torch.zeros((4 * width, 2, 2, 2), dtype=torch.float32)
+    builder.bind_kv_caches([LayerCache(conv=conv, ssm=ssm)])
+
+    batch = InputBatch(
+        input_ids=torch.zeros(width, dtype=torch.int64),
+        positions=torch.arange(width, dtype=torch.int64),
+        num_reqs=1,
+        num_tokens=width,
+        num_scheduled_tokens=(width,),
+        num_computed_tokens=(0,),
+        query_start_loc=(0, width),
+        is_prefilling=(False,),
+        num_tokens_after_padding=width,
+    )
+    shared_slot = torch.tensor([1], dtype=torch.int32)
+    warmup_view = AttentionMetadataView(
+        slot_mapping=torch.arange(width, dtype=torch.int32),
+        block_table=None,
+        kv_seq_lens=None,
+        linear_state_indices=shared_slot,
+        linear_state_read_indices=shared_slot,
+        linear_state_write_indices=shared_slot,
+        num_accepted_tokens=torch.tensor([2], dtype=torch.int32),
+        is_spec_verify=True,
+    )
+    persistent = builder.allocate_persistent(batch, warmup_view)
+    assert persistent.read_state_indices.data_ptr() != persistent.write_state_indices.data_ptr()
+
+    replay_view = AttentionMetadataView(
+        slot_mapping=torch.arange(width, dtype=torch.int32),
+        block_table=None,
+        kv_seq_lens=None,
+        linear_state_indices=None,
+        linear_state_read_indices=torch.tensor([1], dtype=torch.int32),
+        linear_state_write_indices=torch.tensor([2], dtype=torch.int32),
+        num_accepted_tokens=torch.tensor([3], dtype=torch.int32),
+        is_spec_verify=True,
+    )
+    builder.update_persistent(persistent, batch, replay_view)
+    assert persistent.read_state_indices.tolist() == [1]
+    assert persistent.write_state_indices.tolist() == [2]
+    assert persistent.checkpoint_read_indices.tolist() == [6]
+    assert persistent.conv_state_indices.tolist() == [2]
+
+
+def test_gdn_bind_kv_caches_rejects_mismatched_devices_across_layers() -> None:
+    import torch
+
+    from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder
+    from xllm.python_v2.platforms.musa.ops.cache import LayerCache
+
+    builder = GdnMetadataBuilder((0, 1), conv_dim=12, value_heads=2, key_dim=2, value_dim=2, query_width=1)
+    cache_cpu = LayerCache(
+        conv=torch.zeros((2, 3, 12), dtype=torch.bfloat16, device="cpu"),
+        ssm=torch.zeros((2, 2, 2, 2), dtype=torch.float32, device="cpu"),
+    )
+    cache_meta = LayerCache(
+        conv=torch.zeros((2, 3, 12), dtype=torch.bfloat16, device="meta"),
+        ssm=torch.zeros((2, 2, 2, 2), dtype=torch.float32, device="meta"),
+    )
+    with pytest.raises(ValueError, match="same device across layers"):
+        builder.bind_kv_caches([cache_cpu, cache_meta])

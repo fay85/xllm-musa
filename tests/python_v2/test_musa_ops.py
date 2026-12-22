@@ -1024,3 +1024,455 @@ def test_tp_all_reduce_norm_quant_validation() -> None:
         setup
         + "flat = torch.zeros(rows * hidden + 16, dtype=torch.uint8, device=dev); oq_u = flat[1 : 1 + rows * hidden].view(torch.float8_e4m3fn).view(rows, hidden); assert oq_u.data_ptr() % 8 != 0; torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(ptrs, ptrs, ptrs, inp, res, res_out, oq_u, os_, None, w, 0, 0, 2, 1e-6, False)\n"
     )
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen38_fp8_quant_block_gemm_and_native_gdn_prefill() -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import _quantize_kernel
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import chunk_gated_delta_rule
+
+    dev = torch.device("musa", 0)
+    torch.manual_seed(1234)
+
+    # 1) per_token_group_quant_fp8 matches TileLang fallback (including all-zero row clamp=1e-10).
+    x = torch.randn(17, 256, dtype=torch.bfloat16, device=dev)
+    x[0].zero_()
+    q_op, s_op = torch.ops.xllm_ops.per_token_group_quant_fp8(x, 128)
+    q_ref = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    s_ref = torch.empty((x.shape[0], x.shape[1] // 128), dtype=torch.float32, device=dev)
+    _quantize_kernel(256, vector_width=4)(x, q_ref, s_ref)
+    torch.testing.assert_close(q_op.view(torch.uint8), q_ref.view(torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(s_op, s_ref, rtol=0, atol=0)
+    assert torch.all(s_op[0] == 1e-10)
+
+    # 2) fp8_block_gemm_nt matches dequantized FP32 matmul reference (128x128 block weight scales).
+    m, k, n = 16, 256, 128
+    a = torch.randn(m, k, dtype=torch.bfloat16, device=dev)
+    b = torch.randn(n, k, dtype=torch.bfloat16, device=dev)
+    aq, as_ = torch.ops.xllm_ops.per_token_group_quant_fp8(a, 128)
+    b_blocks = b.float().view(n // 128, 128, k // 128, 128).permute(0, 2, 1, 3)
+    bs_ = (b_blocks.abs().amax(dim=(-2, -1)) / 448.0).clamp_min(1e-10).contiguous()
+    bq = (
+        (b_blocks / bs_.unsqueeze(-1).unsqueeze(-1))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .permute(0, 2, 1, 3)
+        .reshape(n, k)
+        .contiguous()
+    )
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+    # muDNN v3110 lacks EQ for FP8_E4M3, so opcheck fails comparing cloned FP8 inputs;
+    # verify schema alias annotations, output storage reuse, and input immutability directly.
+    schema = torch.ops.xllm_ops.fp8_block_gemm_nt.default._schema
+    assert schema.arguments[-1].alias_info is not None and schema.arguments[-1].alias_info.is_write
+    assert schema.returns[0].alias_info is not None and schema.returns[0].alias_info.is_write
+    assert schema.arguments[-1].alias_info.before_set == schema.returns[0].alias_info.before_set
+    aq_snap, bq_snap = aq.view(torch.uint8).clone(), bq.view(torch.uint8).clone()
+    as_snap, bs_snap = as_.clone(), bs_.clone()
+    res = torch.ops.xllm_ops.fp8_block_gemm_nt(aq, as_, bq, bs_, out)
+    assert res.untyped_storage().data_ptr() == out.untyped_storage().data_ptr()
+    assert torch.equal(aq.view(torch.uint8), aq_snap) and torch.equal(bq.view(torch.uint8), bq_snap)
+    assert torch.equal(as_, as_snap) and torch.equal(bs_, bs_snap)
+    a_deq = (aq.float().view(m, k // 128, 128) * as_.unsqueeze(-1)).reshape(m, k)
+    b_deq = (bq.float().view(n // 128, 128, k // 128, 128) * bs_.unsqueeze(1).unsqueeze(-1)).reshape(n, k)
+    ref = (a_deq @ b_deq.t()).to(torch.bfloat16)
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+
+    # 3) musa_gdn_prefill (cold & warm with direct final_state_out).
+    tokens, hq, hv, d = 96, 4, 12, 128
+    q = torch.randn(tokens, hq, d, dtype=torch.bfloat16, device=dev)
+    k = torch.randn(tokens, hq, d, dtype=torch.bfloat16, device=dev)
+    q = q / (q.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+    k = k / (k.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+    v = torch.randn(tokens, hv, d, dtype=torch.bfloat16, device=dev) * 0.2
+    g = -torch.rand(tokens, hv, dtype=torch.float32, device=dev) * 0.1
+    beta = torch.rand(tokens, hv, dtype=torch.float32, device=dev) * 0.2
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
+    cu_host = [0, tokens]
+
+    torch.library.opcheck(
+        torch.ops.xllm_ops.musa_gdn_prefill,
+        (q, k, v, g, beta, None, None, cu, cu_host, True, None),
+        test_utils=("test_schema",),
+    )
+    out_cold, final_cold = torch.ops.xllm_ops.musa_gdn_prefill(q, k, v, g, beta, None, None, cu, cu_host, True, None)
+    zero_state = torch.zeros((1, hv, d, d), dtype=torch.float32, device=dev)
+    ref_cold, ref_final_cold = chunk_gated_delta_rule(q, k, v, g, beta, zero_state, cu, qk_normalized=True)
+    assert torch.isfinite(out_cold).all() and torch.isfinite(final_cold).all()
+    torch.testing.assert_close(out_cold, ref_cold, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(final_cold, ref_final_cold.float(), rtol=2e-2, atol=2e-2)
+
+    init_state = torch.randn(1, hv, d, d, dtype=torch.float32, device=dev) * 0.05
+    valid = torch.tensor([True], dtype=torch.bool, device=dev)
+    direct_out = torch.empty_like(init_state)
+    torch.library.opcheck(
+        torch.ops.xllm_ops.musa_gdn_prefill,
+        (q, k, v, g, beta, init_state, valid, cu, cu_host, True, direct_out),
+        test_utils=("test_schema",),
+    )
+    out_warm, final_warm = torch.ops.xllm_ops.musa_gdn_prefill(
+        q, k, v, g, beta, init_state, valid, cu, cu_host, True, direct_out
+    )
+    ref_warm, ref_final_warm = chunk_gated_delta_rule(q, k, v, g, beta, init_state, cu, qk_normalized=True)
+    assert final_warm.data_ptr() == direct_out.data_ptr()
+    assert torch.isfinite(out_warm).all() and torch.isfinite(direct_out).all()
+    torch.testing.assert_close(out_warm, ref_warm, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(direct_out, ref_final_warm.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_musa_gdn_prefill_empty_seq_and_forced_varlen() -> None:
+    import subprocess
+    import sys
+
+    dev = torch.device("musa", 0)
+    torch.manual_seed(4321)
+    hq, hv, d = 4, 12, 128
+
+    # 1) Empty sequence (cu_seqlens_host=[0, 0]) with and without initial_state / final_state_out.
+    q_empty = torch.empty((0, hq, d), dtype=torch.bfloat16, device=dev)
+    k_empty = torch.empty((0, hq, d), dtype=torch.bfloat16, device=dev)
+    v_empty = torch.empty((0, hv, d), dtype=torch.bfloat16, device=dev)
+    g_empty = torch.empty((0, hv), dtype=torch.float32, device=dev)
+    beta_empty = torch.empty((0, hv), dtype=torch.float32, device=dev)
+    cu_empty = torch.tensor([0, 0], dtype=torch.int32, device=dev)
+    cu_empty_host = [0, 0]
+    init_state = torch.randn((1, hv, d, d), dtype=torch.float32, device=dev)
+
+    out0, final0 = torch.ops.xllm_ops.musa_gdn_prefill(
+        q_empty, k_empty, v_empty, g_empty, beta_empty, None, None, cu_empty, cu_empty_host, True, None
+    )
+    assert out0.shape == (0, hv, d) and final0.shape == (1, hv, d, d)
+    assert torch.count_nonzero(final0).item() == 0
+
+    torch.library.opcheck(
+        torch.ops.xllm_ops.musa_gdn_prefill,
+        (q_empty, k_empty, v_empty, g_empty, beta_empty, init_state, None, cu_empty, cu_empty_host, True, None),
+        test_utils=("test_schema",),
+    )
+    out1, final1 = torch.ops.xllm_ops.musa_gdn_prefill(
+        q_empty, k_empty, v_empty, g_empty, beta_empty, init_state, None, cu_empty, cu_empty_host, True, None
+    )
+    assert out1.shape == (0, hv, d)
+    assert final1.untyped_storage().data_ptr() != init_state.untyped_storage().data_ptr()
+    torch.testing.assert_close(final1, init_state, rtol=0, atol=0)
+
+    dirty_zero = torch.full((1, hv, d, d), 7.0, dtype=torch.float32, device=dev)
+    _, final2 = torch.ops.xllm_ops.musa_gdn_prefill(
+        q_empty, k_empty, v_empty, g_empty, beta_empty, None, None, cu_empty, cu_empty_host, True, dirty_zero
+    )
+    assert final2.data_ptr() == dirty_zero.data_ptr()
+    assert torch.count_nonzero(dirty_zero).item() == 0
+
+    dirty_init = torch.full((1, hv, d, d), -5.0, dtype=torch.float32, device=dev)
+    torch.library.opcheck(
+        torch.ops.xllm_ops.musa_gdn_prefill,
+        (q_empty, k_empty, v_empty, g_empty, beta_empty, init_state, None, cu_empty, cu_empty_host, True, dirty_init),
+        test_utils=("test_schema",),
+    )
+    _, final3 = torch.ops.xllm_ops.musa_gdn_prefill(
+        q_empty, k_empty, v_empty, g_empty, beta_empty, init_state, None, cu_empty, cu_empty_host, True, dirty_init
+    )
+    assert final3.data_ptr() == dirty_init.data_ptr()
+    torch.testing.assert_close(dirty_init, init_state, rtol=0, atol=0)
+
+    # Multi-seq empty batch with mixed has_initial_state mask [True, False].
+    cu_empty2 = torch.tensor([0, 0, 0], dtype=torch.int32, device=dev)
+    cu_empty2_host = [0, 0, 0]
+    init2 = torch.empty((2, hv, d, d), dtype=torch.float32, device=dev)
+    init2[0].fill_(1.0)
+    init2[1].fill_(7.0)
+    mask2 = torch.tensor([True, False], dtype=torch.bool, device=dev)
+
+    torch.library.opcheck(
+        torch.ops.xllm_ops.musa_gdn_prefill,
+        (q_empty, k_empty, v_empty, g_empty, beta_empty, init2, mask2, cu_empty2, cu_empty2_host, True, None),
+        test_utils=("test_schema",),
+    )
+    _, final_m0 = torch.ops.xllm_ops.musa_gdn_prefill(
+        q_empty, k_empty, v_empty, g_empty, beta_empty, init2, mask2, cu_empty2, cu_empty2_host, True, None
+    )
+    assert final_m0.untyped_storage().data_ptr() != init2.untyped_storage().data_ptr()
+    assert torch.all(final_m0[0] == 1.0)
+    assert torch.all(final_m0[1] == 0.0)
+    assert torch.all(init2[1] == 7.0)
+
+    dirty2 = torch.full((2, hv, d, d), -3.0, dtype=torch.float32, device=dev)
+    torch.library.opcheck(
+        torch.ops.xllm_ops.musa_gdn_prefill,
+        (q_empty, k_empty, v_empty, g_empty, beta_empty, init2, mask2, cu_empty2, cu_empty2_host, True, dirty2),
+        test_utils=("test_schema",),
+    )
+    _, final_m1 = torch.ops.xllm_ops.musa_gdn_prefill(
+        q_empty, k_empty, v_empty, g_empty, beta_empty, init2, mask2, cu_empty2, cu_empty2_host, True, dirty2
+    )
+    assert final_m1.data_ptr() == dirty2.data_ptr()
+    assert torch.all(dirty2[0] == 1.0)
+    assert torch.all(dirty2[1] == 0.0)
+    assert torch.all(init2[1] == 7.0)
+
+    # 2) Forced varlen in an isolated subprocess (env read once per process).
+    child = """
+import torch, torch_musa, xllm_export
+from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import chunk_gated_delta_rule
+
+dev = torch.device("musa", 0)
+torch.manual_seed(99)
+tokens, hq, hv, d = 96, 4, 12, 128
+q = torch.randn(tokens, hq, d, dtype=torch.bfloat16, device=dev)
+k = torch.randn(tokens, hq, d, dtype=torch.bfloat16, device=dev)
+q = q / (q.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+k = k / (k.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+v = torch.randn(tokens, hv, d, dtype=torch.bfloat16, device=dev) * 0.2
+g = -torch.rand(tokens, hv, dtype=torch.float32, device=dev) * 0.1
+beta = torch.rand(tokens, hv, dtype=torch.float32, device=dev) * 0.2
+cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
+cu_host = [0, tokens]
+out, final = torch.ops.xllm_ops.musa_gdn_prefill(q, k, v, g, beta, None, None, cu, cu_host, True, None)
+zero_state = torch.zeros((1, hv, d, d), dtype=torch.float32, device=dev)
+ref_out, ref_final = chunk_gated_delta_rule(q, k, v, g, beta, zero_state, cu, qk_normalized=True)
+assert torch.isfinite(out).all() and torch.isfinite(final).all()
+torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+torch.testing.assert_close(final, ref_final.float(), rtol=2e-2, atol=2e-2)
+"""
+    env = os.environ.copy()
+    env["XLLM_MATE_GDN_PREFILL_VARLEN"] = "1"
+    proc = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"Forced varlen failed: stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_musa_gdn_prefill_determinism_kkt_disabled_and_gemma_norm_floor() -> None:
+    import subprocess
+    import sys
+
+    import tilelang  # noqa: F401
+
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import chunk_gated_delta_rule
+
+    dev = torch.device("musa", 0)
+    torch.manual_seed(2026)
+    hq, hv, d = 4, 12, 128
+
+    # 1) Determinism (10x repeat) + parity vs synced Python reference for fixed and packed varlen.
+    for cu_host in ([0, 96], [0, 64, 160]):
+        total = cu_host[-1]
+        num_seqs = len(cu_host) - 1
+        q = torch.randn(total, hq, d, dtype=torch.bfloat16, device=dev)
+        k = torch.randn(total, hq, d, dtype=torch.bfloat16, device=dev)
+        q = q / (q.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+        k = k / (k.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+        v = torch.randn(total, hv, d, dtype=torch.bfloat16, device=dev) * 0.2
+        g = -torch.rand(total, hv, dtype=torch.float32, device=dev) * 0.1
+        beta = torch.rand(total, hv, dtype=torch.float32, device=dev) * 0.2
+        cu = torch.tensor(cu_host, dtype=torch.int32, device=dev)
+        init_state = torch.randn((num_seqs, hv, d, d), dtype=torch.float32, device=dev) * 0.05
+        valid = torch.ones((num_seqs,), dtype=torch.bool, device=dev)
+
+        first_out, first_final = torch.ops.xllm_ops.musa_gdn_prefill(
+            q, k, v, g, beta, init_state, valid, cu, cu_host, True, None
+        )
+        for _ in range(9):
+            rep_out, rep_final = torch.ops.xllm_ops.musa_gdn_prefill(
+                q, k, v, g, beta, init_state, valid, cu, cu_host, True, None
+            )
+            torch.testing.assert_close(rep_out, first_out, rtol=0, atol=0)
+            torch.testing.assert_close(rep_final, first_final, rtol=0, atol=0)
+
+        ref_out, ref_final = chunk_gated_delta_rule(q, k, v, g, beta, init_state, cu, qk_normalized=True)
+        torch.testing.assert_close(first_out, ref_out, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(first_final, ref_final.float(), rtol=2e-2, atol=2e-2)
+
+    # 2) XLLM_MATE_KKT=0 in subprocess: supported op returns False and multi-seq GDN prefill uses Python path.
+    child = """
+from types import SimpleNamespace
+import torch, torch_musa, xllm_export
+from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata, GdnStateCache
+from xllm.python_v2.platforms.musa.ops.attention.gdn import Qwen3_5GatedDeltaNet
+
+assert torch.ops.xllm_ops.musa_gdn_prefill_supported(4, 12) is False
+dev = torch.device("musa", 0)
+torch.manual_seed(7)
+cfg = SimpleNamespace(
+    hidden_size=128,
+    tp_size=1,
+    linear_num_key_heads=4,
+    linear_num_value_heads=12,
+    linear_key_head_dim=128,
+    linear_value_head_dim=128,
+    linear_conv_kernel_dim=4,
+    rms_norm_eps=1e-6,
+    weight_quant_method="none",
+)
+mod = Qwen3_5GatedDeltaNet(cfg, layer_id=0, dtype=torch.bfloat16, device=dev)
+with torch.no_grad():
+    mod.A_log.zero_()
+    mod.dt_bias.zero_()
+    mod.in_proj.weight.normal_(0.0, 0.02)
+    mod.out_proj.weight.normal_(0.0, 0.02)
+    mod.norm_weight.fill_(1.0)
+    mod.conv1d_weight.normal_(0.0, 0.02)
+conv = torch.zeros((4, 3, mod.conv_dim), dtype=torch.bfloat16, device=dev)
+ssm = torch.zeros((4, 12, 128, 128), dtype=torch.float32, device=dev)
+slots = torch.tensor([1, 2], dtype=torch.int32, device=dev)
+cu = torch.tensor([0, 64, 128], dtype=torch.int32, device=dev)
+meta = GdnMetadata(
+    state_caches={0: GdnStateCache(conv, ssm, checkpoint_stride=1)},
+    read_state_indices=slots,
+    write_state_indices=slots,
+    has_initial_state=torch.tensor([False, False], dtype=torch.bool, device=dev),
+    cu_seqlens=cu,
+    is_prefill=True,
+    read_state_ids_host_values=(1, 2),
+    write_state_ids_host_values=(1, 2),
+    cu_seqlens_host=(0, 64, 128),
+    validity_host_values=(False, False),
+)
+hidden = torch.randn((128, 128), dtype=torch.bfloat16, device=dev)
+with torch.no_grad(), set_forward_context(ForwardContext({GdnMetadata: meta})):
+    out = mod(hidden)
+assert out.shape == (128, 128) and torch.isfinite(out).all()
+"""
+    env = os.environ.copy()
+    env["XLLM_MATE_KKT"] = "0"
+    proc = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"XLLM_MATE_KKT=0 test failed: stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    # 3) Gemma RMSNorm FP8 amax floor parity between native .cu (rows=127) and AOT TileLang (rows=128/129).
+    hidden = 5120
+    weight = torch.zeros((hidden,), dtype=torch.bfloat16, device=dev)
+    base_x = torch.randn((129, hidden), dtype=torch.bfloat16, device=dev)
+    # Row 1: group 0 tiny (~1e-10 after norm since rest of row keeps rms ~ 1.0).
+    base_x[1, 128:] = 1.0
+    base_x[1, :128] = 1e-10
+    # Row 2: group 0 all-zero.
+    base_x[2, 128:] = 1.0
+    base_x[2, :128] = 0.0
+
+    ref_q, ref_s, _ = torch.ops.xllm_ops.gemma_rms_norm_fp8(base_x[:127].contiguous(), weight, 1e-6, None, False)
+    ref_deq = (ref_q[:3].float().view(3, hidden // 128, 128) * ref_s[:3].unsqueeze(-1)).view(3, hidden)
+    assert ref_s[1, 0].item() > 0.0
+    assert torch.all(ref_q[1, :128].float().abs() > 0.0)
+    assert torch.all(ref_q[2, :128].float() == 0.0)
+
+    for rows in (128, 129):
+        q_aot, s_aot, _ = torch.ops.xllm_ops.gemma_rms_norm_fp8(base_x[:rows].contiguous(), weight, 1e-6, None, False)
+        aot_deq = (q_aot[:3].float().view(3, hidden // 128, 128) * s_aot[:3].unsqueeze(-1)).view(3, hidden)
+        torch.testing.assert_close(s_aot[:3], ref_s[:3], rtol=1e-3, atol=1e-13)
+        torch.testing.assert_close(q_aot[1, :128].view(torch.uint8), ref_q[1, :128].view(torch.uint8), rtol=0, atol=0)
+        torch.testing.assert_close(q_aot[2, :128].view(torch.uint8), ref_q[2, :128].view(torch.uint8), rtol=0, atol=0)
+        torch.testing.assert_close(aot_deq[1:], ref_deq[1:], rtol=1e-3, atol=1e-13)
+        assert (aot_deq[0] - ref_deq[0]).abs().mean().item() < 1e-3
+        torch.testing.assert_close(aot_deq[0], ref_deq[0], rtol=0.13, atol=0.25)
+        assert torch.all(q_aot[1, :128].float().abs() > 0.0)
+        assert torch.all(q_aot[2, :128].float() == 0.0)
+
+
+def _has_musa_aot_toolchain() -> bool:
+    import importlib.metadata
+    import shutil
+
+    try:
+        importlib.metadata.distribution("tilelang-musa")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    musa_home = Path(os.environ.get("MUSA_HOME", "/usr/local/musa"))
+    return (musa_home / "bin" / "mcc").is_file() or shutil.which("mcc") is not None
+
+
+@pytest.mark.skipif(not _has_musa_aot_toolchain(), reason="MUSA AOT toolchain (tilelang-musa + mcc) required")
+def test_gemma_rmsnorm_fp8_aot_compiles_mp31_without_visible_gpu(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    child = """
+import json, os, sys
+from pathlib import Path
+from xllm.core.kernels.musa.aot_builders.build_mate_gemma_rmsnorm_fp8 import build_gemma_rmsnorm_fp8_kernel
+
+out_so = Path(sys.argv[1])
+kernel = build_gemma_rmsnorm_fp8_kernel(hidden_size=5120, has_residual=False, write_normed=False)
+libpath = getattr(kernel.adapter, "libpath", None)
+if libpath is None:
+    kernel.adapter.get_exportable_executable().export_library(str(out_so))
+    data = out_so.read_bytes()
+else:
+    data = Path(libpath).read_bytes()
+assert b"mp_31" in data, "Expected mp_31 marker in compiled Gemma RMSNorm FP8 library"
+assert b"mp_22" not in data, "Unexpected mp_22 marker in compiled Gemma RMSNorm FP8 library"
+"""
+    env = os.environ.copy()
+    env["MUSA_VISIBLE_DEVICES"] = "-1"
+    env["TILELANG_CACHE_DIR"] = str(tmp_path / "cache")
+    env["TILELANG_DEFAULT_TARGET"] = json.dumps(
+        {"kind": "musa", "arch": "mp_31", "thread_warp_size": 32, "max_num_threads": 1024}
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", child, str(tmp_path / "gemma.so")],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"Offline MP31 compile failed: stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_musa_gdn_prefill_mask_clears_nan_inf_initial_state() -> None:
+    import tilelang  # noqa: F401
+
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import chunk_gated_delta_rule
+
+    dev = torch.device("musa", 0)
+    torch.manual_seed(2027)
+    # (16, 32) has no masked kernel variant, so both padded and varlen hit the non-masked mask fallback.
+    hq, hv, d = 16, 32, 128
+
+    def _make_inputs(cu_host: list[int]):
+        total = cu_host[-1]
+        q = torch.randn(total, hq, d, dtype=torch.bfloat16, device=dev)
+        k = torch.randn(total, hq, d, dtype=torch.bfloat16, device=dev)
+        q = q / (q.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+        k = k / (k.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+        v = torch.randn(total, hv, d, dtype=torch.bfloat16, device=dev) * 0.2
+        g = -torch.rand(total, hv, dtype=torch.float32, device=dev) * 0.1
+        beta = torch.rand(total, hv, dtype=torch.float32, device=dev) * 0.2
+        cu = torch.tensor(cu_host, dtype=torch.int32, device=dev)
+        return q, k, v, g, beta, cu
+
+    # 1) Padded single-seq path: mask=[False] with NaN / +Inf / -Inf initial_state.
+    cu_host_1 = [0, 96]
+    q, k, v, g, beta, cu = _make_inputs(cu_host_1)
+    bad_init_1 = torch.full((1, hv, d, d), float("nan"), dtype=torch.float32, device=dev)
+    bad_init_1[..., 0] = float("inf")
+    bad_init_1[..., 1] = float("-inf")
+    mask_1 = torch.tensor([False], dtype=torch.bool, device=dev)
+    out_1, final_1 = torch.ops.xllm_ops.musa_gdn_prefill(
+        q, k, v, g, beta, bad_init_1, mask_1, cu, cu_host_1, True, None
+    )
+    zero_1 = torch.zeros_like(bad_init_1)
+    ref_out_1, ref_final_1 = chunk_gated_delta_rule(q, k, v, g, beta, zero_1, cu, qk_normalized=True)
+    assert torch.isfinite(out_1).all() and torch.isfinite(final_1).all()
+    assert torch.isnan(bad_init_1[..., 2]).all()
+    torch.testing.assert_close(out_1, ref_out_1, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(final_1, ref_final_1.float(), rtol=2e-2, atol=2e-2)
+
+    # 2) Varlen multi-seq path: mask=[True, False] with finite row 0 and NaN / +Inf row 1.
+    cu_host_2 = [0, 64, 160]
+    q, k, v, g, beta, cu = _make_inputs(cu_host_2)
+    row0 = torch.randn((1, hv, d, d), dtype=torch.float32, device=dev) * 0.05
+    bad_init_2 = torch.empty((2, hv, d, d), dtype=torch.float32, device=dev)
+    bad_init_2[0].copy_(row0[0])
+    bad_init_2[1].fill_(float("nan"))
+    bad_init_2[1, ..., 0] = float("inf")
+    mask_2 = torch.tensor([True, False], dtype=torch.bool, device=dev)
+    out_2, final_2 = torch.ops.xllm_ops.musa_gdn_prefill(
+        q, k, v, g, beta, bad_init_2, mask_2, cu, cu_host_2, True, None
+    )
+    ref_init_2 = torch.cat([row0, torch.zeros_like(row0)], dim=0)
+    ref_out_2, ref_final_2 = chunk_gated_delta_rule(q, k, v, g, beta, ref_init_2, cu, qk_normalized=True)
+    assert torch.isfinite(out_2).all() and torch.isfinite(final_2).all()
+    assert torch.isnan(bad_init_2[1, ..., 2]).all()
+    torch.testing.assert_close(out_2, ref_out_2, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(final_2, ref_final_2.float(), rtol=2e-2, atol=2e-2)

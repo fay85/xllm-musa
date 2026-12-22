@@ -24,10 +24,10 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
     MtpDraftMetadata,
     mtp_draft_selection,
-    mtp_step_kv_lengths,
 )
 from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import (
     SINGLE_SPLIT_DECODE_MAX_LEN,
+    fp8_decode_fa3_params,
     get_fa3_scheduler_metadata,
 )
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
@@ -56,6 +56,8 @@ class PagedAttentionMetadata:
     # Later MTP steps each keep the KV lengths and FA3 plan the captured kernel reads.
     draft_step_lengths: tuple[torch.Tensor, ...] = ()
     draft_step_schedulers: tuple[torch.Tensor, ...] = ()
+    _last_update_requests: int = field(default=-1, repr=False, compare=False)
+    _last_update_tokens: int = field(default=-1, repr=False, compare=False)
 
     def reset_step(self) -> None:
         self.schedulers.clear()
@@ -83,6 +85,12 @@ class PagedAttentionMetadataBuilder:
         self._page_size = 0
         self._kv_dtype: torch.dtype | None = None
         self._caches: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._draft_rows_buf: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._int32_one_buf: dict[torch.device, torch.Tensor] = {}
+        self._int32_step_bufs: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._draft_scratch_bufs: dict[
+            tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
 
     @classmethod
     def from_config(cls, config: Mapping[str, object]) -> PagedAttentionMetadataBuilder | None:
@@ -136,22 +144,20 @@ class PagedAttentionMetadataBuilder:
         self._page_size = shape[1]
         self._kv_dtype = next(iter(bound.values()))[0].dtype
 
-    def build(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
-        if not isinstance(metadata, AttentionMetadataView):
-            raise TypeError("Paged attention requires MUSA attention metadata")
-        if not self._caches:
-            raise RuntimeError("Paged attention caches must be bound before execution")
-        device = input_batch.input_ids.device
-        if any(key.device != device for key, _ in self._caches.values()):
-            raise ValueError("Paged attention cache device disagrees with the input")
-        dummy = input_batch.is_dummy and input_batch.num_reqs == 0
-        widths = (input_batch.num_tokens,) if dummy else input_batch.num_scheduled_tokens
+    def _resolve_and_validate_host_lengths(
+        self,
+        input_batch: InputBatch,
+        metadata: AttentionMetadataView,
+        widths: Sequence[int],
+        dummy: bool,
+        block_table: torch.Tensor | None,
+    ) -> tuple[int, ...]:
         if not widths or any(width <= 0 for width in widths):
             raise ValueError("Paged attention requires nonempty queries")
         lengths = metadata.kv_seq_lens_host_values
         if lengths is None:
             lengths = (
-                widths
+                tuple(widths)
                 if dummy
                 else tuple(
                     computed + scheduled
@@ -162,13 +168,26 @@ class PagedAttentionMetadataBuilder:
             kv < query or kv > self._max_model_len for kv, query in zip(lengths, widths)
         ):
             raise ValueError("KV lengths must contain each complete query and fit max_model_len")
-        block_table = metadata.block_table
         if block_table is not None and (block_table.ndim != 2 or block_table.shape[0] != len(widths)):
             raise ValueError("Paged attention block table must have one row per query")
         if block_table is not None:
-            page_size = next(iter(self._caches.values()))[0].shape[1]
+            page_size = self._page_size if self._page_size > 0 else next(iter(self._caches.values()))[0].shape[1]
             if max(lengths) > block_table.shape[1] * page_size:
                 raise ValueError("Paged attention block table does not cover the KV lengths")
+        return tuple(lengths)
+
+    def build(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
+        if not isinstance(metadata, AttentionMetadataView):
+            raise TypeError("Paged attention requires MUSA attention metadata")
+        if not self._caches:
+            raise RuntimeError("Paged attention caches must be bound before execution")
+        device = input_batch.input_ids.device
+        if any(key.device != device for key, _ in self._caches.values()):
+            raise ValueError("Paged attention cache device disagrees with the input")
+        dummy = input_batch.is_dummy and input_batch.num_reqs == 0
+        widths = (input_batch.num_tokens,) if dummy else input_batch.num_scheduled_tokens
+        block_table = metadata.block_table
+        lengths = self._resolve_and_validate_host_lengths(input_batch, metadata, widths, dummy, block_table)
         if block_table is None and lengths != widths:
             raise ValueError("Cached-prefix attention requires a block table")
         if metadata.slot_mapping.device != device or metadata.slot_mapping.dtype not in (torch.int32, torch.int64):
@@ -223,6 +242,11 @@ class PagedAttentionMetadataBuilder:
         # Allocate for the model limit, then plan each replay with the same
         # KV length and split policy as eager. Splits affect BF16 reductions.
         single_split = width == 1 and max_seq_len is not None and max_seq_len <= SINGLE_SPLIT_DECODE_MAX_LEN
+        pack_gqa, num_splits = (
+            fp8_decode_fa3_params(requests)
+            if width == 1 and self._kv_dtype == torch.float8_e4m3fn
+            else (None, 1 if single_split else 0)
+        )
         return get_fa3_scheduler_metadata(
             batch_size=requests,
             max_seqlen_q=width,
@@ -236,7 +260,8 @@ class PagedAttentionMetadataBuilder:
             cu_seqlens_q=cu_seqlens if width > 1 else None,
             page_size=self._page_size,
             causal=True,
-            num_splits=1 if single_split else 0,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
         )
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> PagedAttentionMetadata:
@@ -277,33 +302,79 @@ class PagedAttentionMetadataBuilder:
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
         if not isinstance(persistent_metadata, PagedAttentionMetadata) or not persistent_metadata.is_graph:
             raise TypeError("Paged attention received invalid graph metadata")
-        current = self.build(input_batch, metadata)
+        if not isinstance(metadata, AttentionMetadataView):
+            raise TypeError("Paged attention requires MUSA attention metadata")
+        if not self._caches:
+            raise RuntimeError("Paged attention caches must be bound before execution")
         rows = persistent_metadata.slot_mapping.numel()
-        dummy = input_batch.is_dummy and input_batch.num_reqs == 0
-        if current.is_prefill or (
-            not dummy and current.query_lengths != (self._query_width,) * len(current.query_lengths)
-        ):
-            raise ValueError("Prefill cannot update a decode graph")
-        if input_batch.num_tokens_after_padding != rows or current.block_table is None:
+        if input_batch.num_tokens_after_padding != rows:
             raise ValueError("Paged attention graph capacity or block-table availability changed")
-        if current.block_table.shape[1] > self._max_blocks:
-            raise ValueError("Paged attention block table exceeds graph capacity")
-        requests = current.block_table.shape[0]
-        persistent_metadata.block_table[requests:].zero_()
-        persistent_metadata.block_table[:requests, : current.block_table.shape[1]].copy_(current.block_table)
-        persistent_metadata.slot_mapping.fill_(-1)
-        persistent_metadata.slot_mapping[: input_batch.num_tokens].copy_(current.slot_mapping)
-        persistent_metadata.kv_seq_lens.fill_(self._query_width)
-        persistent_metadata.kv_seq_lens[:requests].copy_(
-            torch.full_like(current.kv_seq_lens, self._query_width) if dummy else current.kv_seq_lens
+        dummy = input_batch.is_dummy and input_batch.num_reqs == 0
+        device = input_batch.input_ids.device
+        is_prefill = not metadata.is_spec_verify and (
+            metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling)
         )
+        if is_prefill:
+            raise ValueError("Prefill cannot update a decode graph")
+        block_table = metadata.block_table
+        if block_table is None:
+            raise ValueError("Paged attention graph capacity or block-table availability changed")
+        if block_table.device != device or block_table.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Paged attention indices must use integer tensors on the input device")
+        if metadata.slot_mapping.device != device or metadata.slot_mapping.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Paged attention cache slots must use integer tensors on the input device")
+        if metadata.slot_mapping.shape != (input_batch.num_tokens,):
+            raise ValueError("Paged attention requires one cache slot per token")
+        widths = (input_batch.num_tokens,) if dummy else input_batch.num_scheduled_tokens
+        if not dummy and (not widths or any(width != self._query_width for width in widths)):
+            raise ValueError("Prefill cannot update a decode graph")
+        lengths = self._resolve_and_validate_host_lengths(input_batch, metadata, widths, dummy, block_table)
+        if block_table.shape[1] > self._max_blocks:
+            raise ValueError("Paged attention block table exceeds graph capacity")
+        requests = block_table.shape[0]
+        capacity_reqs = persistent_metadata.kv_seq_lens.numel()
+        if requests > capacity_reqs:
+            raise ValueError("Paged attention block table exceeds graph capacity")
+        kv = None
+        if not dummy:
+            kv = metadata.kv_seq_lens
+            if kv is None:
+                kv = torch.tensor(lengths, dtype=torch.int32, device=device)
+            elif kv.device != device or kv.dtype not in (torch.int32, torch.int64):
+                raise ValueError("Paged attention indices must use integer tensors on the input device")
+            if kv.shape != (requests,):
+                raise ValueError("Paged attention requires one KV length per query")
+        prev_requests = persistent_metadata._last_update_requests
+        prev_tokens = persistent_metadata._last_update_tokens
+        if requests < capacity_reqs and (prev_requests == -1 or requests < prev_requests):
+            persistent_metadata.block_table[requests:].zero_()
+            persistent_metadata.kv_seq_lens[requests:].fill_(self._query_width)
+        if requests == capacity_reqs and block_table.shape[1] == persistent_metadata.block_table.shape[1]:
+            persistent_metadata.block_table.copy_(block_table)
+        else:
+            persistent_metadata.block_table[:requests, : block_table.shape[1]].copy_(block_table)
+        if input_batch.num_tokens < rows and (prev_tokens == -1 or input_batch.num_tokens < prev_tokens):
+            persistent_metadata.slot_mapping[input_batch.num_tokens :].fill_(-1)
+        if input_batch.num_tokens == rows:
+            persistent_metadata.slot_mapping.copy_(metadata.slot_mapping)
+        else:
+            persistent_metadata.slot_mapping[: input_batch.num_tokens].copy_(metadata.slot_mapping)
+        if dummy:
+            persistent_metadata.kv_seq_lens[:requests].fill_(self._query_width)
+        else:
+            assert kv is not None
+            if requests == capacity_reqs:
+                persistent_metadata.kv_seq_lens.copy_(kv)
+            else:
+                persistent_metadata.kv_seq_lens[:requests].copy_(kv)
+        persistent_metadata._last_update_requests = requests
+        persistent_metadata._last_update_tokens = input_batch.num_tokens
         if persistent_metadata.graph_scheduler is not None:
-            capacity_reqs = persistent_metadata.kv_seq_lens.numel()
             fresh = self._build_graph_scheduler(
                 capacity_reqs,
                 persistent_metadata.kv_seq_lens,
                 persistent_metadata.cu_seqlens,
-                max_seq_len=current.max_seq_len,
+                max_seq_len=max(lengths) if lengths else None,
             )
             if fresh is None or fresh.shape != persistent_metadata.graph_scheduler.shape:
                 raise ValueError("FA3 graph scheduler shape changed during replay")
@@ -347,7 +418,9 @@ class PagedAttentionMetadataBuilder:
         return tuple(step_lengths), tuple(schedulers)
 
     def _refresh_draft_step_schedulers(
-        self, persistent_metadata: PagedAttentionMetadata, input_batch: InputBatch
+        self,
+        persistent_metadata: PagedAttentionMetadata,
+        input_batch: InputBatch,
     ) -> None:
         selection = mtp_draft_selection(input_batch)
         if selection is None:
@@ -360,12 +433,57 @@ class PagedAttentionMetadataBuilder:
         capacity = persistent_metadata.kv_seq_lens.numel() // 2
         if persistent_metadata.kv_seq_lens.numel() != capacity * 2 or selected.numel() > capacity:
             raise ValueError("MTP selected-row count exceeds graph capacity")
-        rows = selected.to(device=persistent_metadata.kv_seq_lens.device, dtype=torch.long)
-        full = rows.new_full((capacity,), -1)
-        full[: rows.numel()].copy_(rows)
+        device = persistent_metadata.kv_seq_lens.device
+        buf_key = (device, capacity)
+        full = self._draft_rows_buf.get(buf_key)
+        if full is None:
+            full = torch.full((capacity,), -1, dtype=torch.long, device=device)
+            self._draft_rows_buf[buf_key] = full
+        if selected.numel() < capacity:
+            full[selected.numel() :].fill_(-1)
+        full[: selected.numel()].copy_(selected)
+        kv_dtype = persistent_metadata.kv_seq_lens.dtype
+        use_scratch = kv_dtype == torch.int32 and all(held.dtype == torch.int32 for held in lengths)
+        if use_scratch:
+            scratch = self._draft_scratch_bufs.get(buf_key)
+            if scratch is None:
+                scratch = (
+                    torch.empty((capacity,), dtype=torch.bool, device=device),
+                    torch.empty((capacity,), dtype=torch.long, device=device),
+                    torch.empty((capacity,), dtype=torch.int32, device=device),
+                    torch.empty((capacity,), dtype=torch.int32, device=device),
+                )
+                self._draft_scratch_bufs[buf_key] = scratch
+            valid_buf, clamped_buf, base_buf, tmp_buf = scratch
+            torch.ge(full, 0, out=valid_buf)
+            torch.clamp_min(full, 0, out=clamped_buf)
+            torch.index_select(persistent_metadata.kv_seq_lens, 0, clamped_buf, out=base_buf)
+            base = base_buf
+        else:
+            valid_buf = full >= 0
+            tmp_buf = None
+            base = persistent_metadata.kv_seq_lens.index_select(0, full.clamp_min(0))
+        one = self._int32_one_buf.get(device)
+        if one is None:
+            one = torch.tensor(1, dtype=torch.int32, device=device)
+            self._int32_one_buf[device] = one
         for index, (held, destination) in enumerate(zip(lengths, schedulers, strict=True)):
-            fresh_lengths = mtp_step_kv_lengths(persistent_metadata.kv_seq_lens, full, index + 1)
-            held.copy_(fresh_lengths.to(dtype=held.dtype))
+            step = index + 1
+            step_buf = self._int32_step_bufs.get((device, step))
+            if step_buf is None:
+                step_buf = torch.tensor(step, dtype=base.dtype, device=device)
+                self._int32_step_bufs[(device, step)] = step_buf
+            elif step_buf.dtype != base.dtype:
+                step_buf = torch.tensor(step, dtype=base.dtype, device=device)
+            if base.dtype == held.dtype and one.dtype == held.dtype:
+                if tmp_buf is not None:
+                    torch.add(base, step_buf, out=tmp_buf)
+                    torch.where(valid_buf, tmp_buf, one, out=held)
+                else:
+                    torch.where(valid_buf, torch.add(base, step_buf), one, out=held)
+            else:
+                fresh_lengths = torch.where(valid_buf, torch.add(base, step_buf), one)
+                held.copy_(fresh_lengths.to(dtype=held.dtype))
             fresh = self._build_graph_scheduler(capacity, held, persistent_metadata.cu_seqlens)
             if fresh is None or fresh.shape != destination.shape:
                 raise ValueError("MTP draft step scheduler shape changed")

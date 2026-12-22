@@ -26,6 +26,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/kernels/musa/norm_utils.cuh"
 
 namespace xllm::kernel::musa {
@@ -190,6 +191,50 @@ int32_t norm_threads(int32_t rows, int32_t hidden, bool add_residual) {
   return std::min(packed_threads, 512);
 }
 
+bool try_mate_tilelang_gemma_rmsnorm_fp8(const torch::Tensor& input,
+                                         torch::Tensor* residual,
+                                         const torch::Tensor& weight,
+                                         torch::Tensor& output_q,
+                                         torch::Tensor& output_s,
+                                         torch::Tensor* hidden_out,
+                                         double eps,
+                                         bool keep_hidden) {
+  if (input.size(1) != 5120 || input.size(0) < 128 || is_stream_capturing()) {
+    return false;
+  }
+  const bool has_res = (residual != nullptr && residual->defined());
+  const bool wn =
+      (keep_hidden && hidden_out != nullptr && hidden_out->defined());
+  const int idx = (has_res ? 2 : 0) + (wn ? 1 : 0);
+  static constexpr const char* kUris[4] = {
+      "mate_gemma_rmsnorm_fp8_h5120_r0_wn0",
+      "mate_gemma_rmsnorm_fp8_h5120_r0_wn1",
+      "mate_gemma_rmsnorm_fp8_h5120_r1_wn0",
+      "mate_gemma_rmsnorm_fp8_h5120_r1_wn1",
+  };
+  static const bool avail[4] = {
+      is_musa_operator_built(kUris[0]),
+      is_musa_operator_built(kUris[1]),
+      is_musa_operator_built(kUris[2]),
+      is_musa_operator_built(kUris[3]),
+  };
+  if (!avail[idx]) {
+    return false;
+  }
+
+  TvmffiStreamGuard stream_guard(input.device());
+  const torch::Tensor& res_arg = has_res ? *residual : input;
+  const torch::Tensor& norm_arg = wn ? *hidden_out : input;
+  get_function(kUris[idx], "main")(to_ffi_tensor(input),
+                                   to_ffi_tensor(res_arg),
+                                   to_ffi_tensor(weight),
+                                   to_ffi_tensor(output_q),
+                                   to_ffi_tensor(output_s),
+                                   to_ffi_tensor(norm_arg),
+                                   static_cast<float>(eps));
+  return true;
+}
+
 template <bool AddResidual>
 void launch_gemma_rms_norm_fp8(const __mt_bfloat16* input,
                                __mt_bfloat16* residual,
@@ -258,6 +303,21 @@ gemma_rms_norm_fp8(const torch::Tensor& input,
       hidden_output.has_value()
           ? static_cast<__mt_bfloat16*>(hidden_output->data_ptr())
           : nullptr;
+  torch::Tensor residual_mut =
+      residual.has_value() ? *residual : torch::Tensor();
+  torch::Tensor hidden_mut =
+      hidden_output.has_value() ? *hidden_output : torch::Tensor();
+  if (try_mate_tilelang_gemma_rmsnorm_fp8(
+          input,
+          residual.has_value() ? &residual_mut : nullptr,
+          weight,
+          output,
+          scales,
+          hidden_output.has_value() ? &hidden_mut : nullptr,
+          eps,
+          keep_hidden)) {
+    return {output, scales, hidden_output};
+  }
   const c10::cuda::CUDAGuard device_guard{
       static_cast<char>(input.get_device())};
   const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
