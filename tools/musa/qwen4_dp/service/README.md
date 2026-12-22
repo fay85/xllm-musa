@@ -14,7 +14,7 @@
 | 现有依赖 | dev10 的 xllm-service-issue3-build、/workspace/xllm-deps、torch 头文件、/workspace/xllm-mt-main/third_party/spdlog/include |
 | rust_tokenizers 静态库 | /workspace/xllm-deps/rust/librust_tokenizers.a，SHA256 1d60dd93baf05dc5ad09d9d3510c01cd754a86d8afc0b33819f79c466c4ed760 |
 
-- BASE.sha256 记录原始基线涉及的 25 个文件。service.patch、xllm.patch 和 minja.patch 分别相对于三个根目录生成。
+- BASE.sha256 记录原始基线涉及的 26 个文件。service.patch、xllm.patch 和 minja.patch 分别相对于三个根目录生成。
 - DONOR.sha256 记录现有客户工作树。donor-service.patch 和 donor-xllm.patch 只包含该树还缺的改动。已有 minja 和 detector 修复无须重复套用。
 - apply.sh 自动选择整套补丁，先核对全部目标文件并预演，再应用和核对 PATCHED.sha256。重复运行会识别已应用状态。未知版本直接报错。哈希覆盖改动文件，完整依赖与未改动源码仍需取自匹配的环境。
 - 这套补丁仅作用于 router 源码。不要向生产 worker 再套一遍 xllm.patch。
@@ -36,6 +36,10 @@ provider_contract.h 统一定义计算规则。batch_credit.cpp 按 DP 饱和累
 ## 网关工具解析补丁
 
 gateway-tool-tail.patch 作用于网关使用的 Qwen3CoderDetector 和响应结束路径。带工具的请求中，若独立的 \`</parameter>\` 和 \`</invoke>\` 后紧跟工具调用起始标记，则在流式和非流式输出中过滤这一对闭标签。两个标记之间及之后各允许至多 64 个 ASCII 空白字符。普通 XML 示例、参数中的文本和没有后续工具调用的候选文本保留。裸函数内部的结构空白不再作为正文发送。PREVIOUS.sha256 允许已经套用 12 月 22 日补丁的构建目录增量更新。新增 CPU 用例覆盖跨分片、逐字节、普通 XML 和结束时刷新。
+
+## Qwen4 文本与工具历史
+
+qwen4-prompt.patch 对 OpenAI 模型名 Qwen4 或 Qwen4-* 生效，忽略大小写及路径前缀。纯文本分片按官方模板直接拼接。入口在多模态请求转发前验证历史工具参数，接受对象、编码为 JSON 对象的字符串和空白字符串，拒绝无效值并返回 HTTP 400。合法字符串不会重复编码。网关用模型自带的 Qwen4 Jinja 模板渲染时保留历史字符串参数的字段顺序，按 worker RequestParams 的规则还原 schema 中安全范围内的整数。TOOL_TAIL.sha256 支持已应用闭标签修复的目录增量更新。
 
 ## 在原开发容器内重现
 

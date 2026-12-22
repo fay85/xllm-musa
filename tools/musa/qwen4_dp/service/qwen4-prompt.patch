@@ -1,0 +1,192 @@
+--- a/xllm_service/chat_template/jinja_chat_template.cpp
++++ b/xllm_service/chat_template/jinja_chat_template.cpp
+@@ -19,6 +19,8 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <cmath>
++#include <cstdint>
+ #include <optional>
+ #include <string>
+ #include <unordered_map>
+@@ -137,6 +139,22 @@
+     }
+   }
+   return fallback;
++}
++
++// Protobuf Struct stores all numbers as doubles. Restore safe integer
++// literals only in the rendered tool schema, matching worker RequestParams.
++void canonicalize_schema_numbers(nlohmann::ordered_json& value) {
++  if (value.is_structured()) {
++    for (auto& item : value) {
++      canonicalize_schema_numbers(item);
++    }
++  } else if (value.is_number_float()) {
++    const double n = value.get<double>();
++    if (std::abs(n) < 0x1p53 && std::trunc(n) == n &&
++        !(n == 0 && std::signbit(n))) {
++      value = static_cast<int64_t>(n);
++    }
++  }
+ }
+ 
+ void replace_undefined_tests(std::string& block) {
+@@ -241,6 +259,10 @@
+     const ChatMessages& messages,
+     const std::vector<xllm_service::JsonTool>& json_tools,
+     const nlohmann::ordered_json& chat_template_kwargs) const {
++  // Identify the model-supplied compatibility template, not other dialects
++  // that share the same tool parser.
++  const bool qwen4 = args_.chat_template().find("Qwen4 Jinja chat template") !=
++                     std::string::npos;
+   // convert the messages to json object
+   nlohmann::ordered_json messages_json = nlohmann::json::array();
+   for (const auto& message : messages) {
+@@ -267,7 +289,10 @@
+             nlohmann::ordered_json::object();
+         if (!tool_call.function.arguments.empty()) {
+           try {
+-            auto parsed = nlohmann::json::parse(tool_call.function.arguments);
++            // The official template iterates arguments in insertion order.
++            const auto& raw = tool_call.function.arguments;
++            auto parsed = qwen4 ? nlohmann::ordered_json::parse(raw)
++                                : nlohmann::ordered_json(nlohmann::json::parse(raw));
+             if (parsed.is_object()) {
+               arguments_json = std::move(parsed);
+             } else {
+@@ -309,6 +334,9 @@
+     function_json["name"] = json_tool.function.name;
+     function_json["description"] = json_tool.function.description;
+     function_json["parameters"] = json_tool.function.parameters;
++    if (qwen4) {
++      canonicalize_schema_numbers(function_json["parameters"]);
++    }
+ 
+     tool_json["function"] = function_json;
+     tools_json.push_back(tool_json);
+--- a/xllm_service/http_service/chat_json_parser.cpp
++++ b/xllm_service/http_service/chat_json_parser.cpp
+@@ -17,7 +17,9 @@
+ 
+ #include <glog/logging.h>
+ 
++#include <cctype>
+ #include <nlohmann/json.hpp>
++#include <string_view>
+ #include <utility>
+ 
+ #include "common/json_input_guard.h"
+@@ -422,7 +424,50 @@
+   return result;
+ }
+ 
++// Only the Qwen4 OpenAI contract concatenates text parts without a
++// separator and requires an argument object before template rendering.
++bool is_qwen4_request(const nlohmann::json& json) {
++  const auto model = json.find("model");
++  if (model == json.end() || !model->is_string()) {
++    return false;
++  }
++  std::string_view id(model->get_ref<const std::string&>());
++  const auto slash = id.rfind('/');
++  if (slash != std::string_view::npos) {
++    id.remove_prefix(slash + 1);
++  }
++  constexpr std::string_view prefix = "qwen4";
++  if (id.size() < prefix.size() ||
++      (id.size() > prefix.size() && id[prefix.size()] != '-')) {
++    return false;
++  }
++  for (size_t i = 0; i < prefix.size(); ++i) {
++    if (std::tolower(static_cast<unsigned char>(id[i])) != prefix[i]) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool valid_qwen4_arguments(const nlohmann::json& args) {
++  if (args.is_object()) {
++    return true;
++  }
++  if (!args.is_string()) {
++    return false;
++  }
++  const auto& raw = args.get_ref<const std::string&>();
++  if (raw.find_first_not_of(" \t\r\n") == std::string::npos) {
++    return true;  // Empty argument strings mean a zero-argument call.
++  }
++  // The outer depth check treats embedded JSON as an opaque string.
++  return json_nesting_within_limit(raw) &&
++         nlohmann::json::parse(raw, nullptr, /*allow_exceptions=*/false)
++             .is_object();
++}
++
+ std::pair<bool, std::string> text_content(const nlohmann::json& content,
++                                          bool concatenate,
+                                           std::string* text) {
+   size_t total_size = 0;
+   for (const auto& item : content) {
+@@ -439,7 +484,7 @@
+     total_size += item["text"].get_ref<const std::string&>().size();
+   }
+ 
+-  if (!content.empty()) {
++  if (!concatenate && !content.empty()) {
+     total_size += content.size() - 1;
+   }
+   text->clear();
+@@ -447,7 +492,7 @@
+ 
+   bool first = true;
+   for (const auto& item : content) {
+-    if (!first) {
++    if (!first && !concatenate) {
+       *text += '\n';
+     }
+     *text += item["text"].get_ref<const std::string&>();
+@@ -489,7 +534,10 @@
+     }
+ 
+     if (json.contains("messages") && json["messages"].is_array()) {
+-      for (auto& message : json["messages"]) {
++      const bool qwen4 = is_qwen4_request(json);
++      auto& messages = json["messages"];
++      for (size_t i = 0; i < messages.size(); ++i) {
++        auto& message = messages[i];
+         if (!message.is_object()) {
+           return json_error("Message in 'messages' array must be an object.");
+         }
+@@ -498,12 +546,21 @@
+         // existing strings or modifying the passthrough Provider body.
+         auto calls = message.find("tool_calls");
+         if (calls != message.end() && calls->is_array()) {
+-          for (auto& call : *calls) {
++          for (size_t j = 0; j < calls->size(); ++j) {
++            auto& call = (*calls)[j];
+             auto fn = call.find("function");
+             if (fn == call.end() || !fn->is_object()) {
+               continue;
+             }
+             auto args = fn->find("arguments");
++            // Reject before parse-safe projection or raw multimodal dispatch.
++            // Do not include generated argument values in public errors.
++            if (qwen4 && (args == fn->end() || !valid_qwen4_arguments(*args))) {
++              return json_error(message_field(
++                  i, "tool_calls[" + std::to_string(j) +
++                         "].function.arguments must be an object, a JSON "
++                         "object string, or an empty string."));
++            }
+             if (args != fn->end() && args->is_object()) {
+               *args = args->dump();
+               modified = true;
+@@ -521,7 +578,7 @@
+           continue;
+         }
+         std::string text;
+-        auto [ok, error] = text_content(message["content"], &text);
++        auto [ok, error] = text_content(message["content"], qwen4, &text);
+         if (!ok) {
+           return json_error(error);
+         }

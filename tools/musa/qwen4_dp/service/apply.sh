@@ -11,7 +11,9 @@ if matches PATCHED; then
   echo "Already patched."
   exit 0
 fi
-if matches PREVIOUS; then
+if matches TOOL_TAIL; then
+  mode=tool_tail
+elif matches PREVIOUS; then
   mode=previous
 elif matches BASE; then
   mode=base
@@ -21,7 +23,7 @@ else
   echo "Source files differ from the pinned base and donor. Nothing changed." >&2
   exit 1
 fi
-apply_set() {
+apply_previous() {
   if [[ "$mode" == previous ]]; then
     patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/gateway-tool-tail.patch"
     return
@@ -34,6 +36,14 @@ apply_set() {
     patch -s -F 0 -p1 --forward --batch "$@" -d third_party/minja < "$pkg/minja.patch"
   fi
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/gateway-tool-tail.patch"
+}
+if [[ "$mode" != tool_tail ]]; then
+  apply_previous --dry-run
+  apply_previous
+  sha256sum --quiet -c "$pkg/TOOL_TAIL.sha256"
+fi
+apply_set() {
+  patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-prompt.patch"
 }
 apply_set --dry-run
 apply_set

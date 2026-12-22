@@ -5,6 +5,7 @@
 #include <iterator>
 
 #include "chat_template/jinja_chat_template.h"
+#include "http_service/chat_json_parser.h"
 
 #include "xllm/function_call/qwen3_coder_detector.h"
 
@@ -134,6 +135,88 @@ TEST(Qwen4ToolDetector, PreservesLiteralXmlAndFlushesAtEos) {
     EXPECT_EQ(text, input);
     EXPECT_EQ(stream.detect_and_parse(input, tools).normal_text, input);
   }
+}
+
+
+TEST(Qwen4ToolDetector, RejectBadHistoryBeforeRawMultimodalDispatch) {
+  using J = nlohmann::json;
+  J body = J::parse(R"({
+    "model":"Qwen/Qwen4-35B-A3B-FP8",
+    "messages":[
+      {"role":"assistant","tool_calls":[{"type":"function","id":"a",
+       "function":{"name":"probe","arguments":{}}}]},
+      {"role":"user","content":[{"type":"image_url","image_url":{"url":"local"}}]}
+    ]})");
+  auto& fn = body["messages"][0]["tool_calls"][0]["function"];
+  for (const J& bad : std::vector<J>{R"({"x":"truncated)", "[]", "null", "true",
+                                     R"("{\"p\":1}")", 3, nullptr, J::array()}) {
+    fn["arguments"] = bad;
+    const auto result = xllm_service::normalize_chat_json(body.dump());
+    EXPECT_FALSE(result.ok);
+    EXPECT_NE(result.error.find("messages[0].tool_calls[0].function.arguments"),
+              std::string::npos);
+    EXPECT_EQ(result.error.find("truncated"), std::string::npos);
+  }
+  fn.erase("arguments");
+  EXPECT_FALSE(xllm_service::normalize_chat_json(body.dump()).ok);
+  for (const J& valid : std::vector<J>{"", "  ", "{}", R"({ "b":1,"a":"x" })",
+                                      J::parse(R"({"value":[1,2]})")}) {
+    fn["arguments"] = valid;
+    const auto result = xllm_service::normalize_chat_json(body.dump());
+    ASSERT_TRUE(result.ok);
+    const auto normalized = J::parse(result.json);
+    const auto& wire = normalized["messages"][0]["tool_calls"][0]
+                                 ["function"]["arguments"];
+    ASSERT_TRUE(wire.is_string());
+    if (valid.is_string()) {
+      EXPECT_EQ(wire, valid);
+    } else {
+      EXPECT_EQ(J::parse(wire.get<std::string>()), valid);
+    }
+  }
+  fn["arguments"] = "[]";
+  body["model"] = "other";
+  EXPECT_TRUE(xllm_service::normalize_chat_json(body.dump()).ok);
+}
+
+TEST(Qwen4ToolDetector, ConcatenateTextPartsAndUseCanonicalSchema) {
+  using J = nlohmann::json;
+  J body = J::parse(R"({"model":"qwen4","messages":[{"role":"user",
+      "content":[{"type":"text","text":"a"},{"type":"text","text":"b"},
+                 {"type":"text","text":"c"}]}]})");
+  auto normalized = xllm_service::normalize_chat_json(body.dump());
+  ASSERT_TRUE(normalized.ok);
+  EXPECT_EQ(J::parse(normalized.json)["messages"][0]["content"], "abc");
+  body["model"] = "qwen40";
+  normalized = xllm_service::normalize_chat_json(body.dump());
+  ASSERT_TRUE(normalized.ok);
+  EXPECT_EQ(J::parse(normalized.json)["messages"][0]["content"], "a\nb\nc");
+  const char* path = std::getenv("QWEN4_CHAT_TEMPLATE");
+  ASSERT_NE(path, nullptr);
+  std::ifstream stream(path);
+  ASSERT_TRUE(stream.good());
+  xllm_service::TokenizerArgs args;
+  args.chat_template(std::string(std::istreambuf_iterator<char>(stream), {}));
+  args.bos_token("");
+  args.eos_token("");
+  xllm_service::JinjaChatTemplate tmpl(args);
+  xllm_service::JsonTool t;
+  t.function.name = "probe";
+  t.function.parameters = J::parse(
+      R"({"type":"object","properties":{"x":{"enum":[2.0,1.5,-0.0]}}})");
+  xllm_service::ChatMessages messages;
+  messages.emplace_back("user", "hello");
+  messages.emplace_back("assistant", "");
+  messages.back().tool_calls = xllm_service::Message::ToolCallVec{
+      {"a", "function", {"probe", R"({"z":"first","a":"last"})"}}};
+  messages.emplace_back("tool", "ok");
+  messages.back().tool_call_id = "a";
+  messages.emplace_back("user", "next");
+  const auto result = tmpl.apply(messages, {t});
+  ASSERT_TRUE(result.has_value());
+  EXPECT_NE(result->find("[2, 1.5, -0.0]"), std::string::npos);
+  EXPECT_NE(result->find("<parameter=a>"), std::string::npos);
+  EXPECT_LT(result->find("<parameter=z>"), result->find("<parameter=a>"));
 }
 
 
