@@ -64,6 +64,34 @@ limitations under the License.
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "torch_musa/csrc/core/MUSAGuard.h"
 
+void xllm::layer::Qwen4VerifyRows::update(const std::vector<int32_t>& ids,
+                                          const std::vector<int64_t>& counts) {
+  const int64_t b = logical.numel();
+  CHECK_EQ(ids.size(), b);
+  CHECK_EQ(counts.size(), b);
+  // One ordered copy before replay. Allocate fresh pinned storage so an
+  // asynchronous upload can never race host edits on the next step.
+  auto host = torch::empty({6 * b},
+                           torch::TensorOptions()
+                               .dtype(torch::kInt32)
+                               .device(torch::kCPU)
+                               .pinned_memory(true));
+  auto* dst = host.data_ptr<int32_t>();
+  for (int64_t j = 0; j < b; ++j) {
+    const int64_t slot = ids[j];
+    const int64_t n = counts[j];
+    CHECK_GE(slot, 0);
+    CHECK_LT(slot, slots) << "Qwen4 verify row " << j;
+    CHECK_GE(n, 1);
+    CHECK_LE(n, 3);
+    dst[j] = slot;
+    dst[b + j] = n;
+    dst[2 * b + j] = 3 * slot + n - 1;
+    for (int t = 0; t < 3; ++t) dst[3 * b + 3 * j + t] = 3 * slot + t;
+  }
+  storage.copy_(host, /*non_blocking=*/true);
+}
+
 namespace xllm::runtime::musa {
 
 namespace {
@@ -2825,6 +2853,44 @@ bool MusaGraph::capture(CausalLM* model,
         << "update() should return ModelInputParams when "
            "return_capture_params=true";
 
+    if (!is_piecewise_ && params.is_spec_verify && options.enable_disagg_pd() &&
+        is_qwen4_moe_model_type(args.model_type()) &&
+        !options.is_draft_engine() && options.num_speculative_tokens() == 2 &&
+        params.gdn_mtp_verify_cache && params.gdn_mtp_verify_cache->enabled &&
+        !params.embedding.linear_state_ids.empty()) {
+      auto& rows =
+          *(qwen4_verify_rows_ = std::make_unique<layer::Qwen4VerifyRows>());
+      const int64_t b = params.embedding.linear_state_ids.size();
+      CHECK_EQ(actual_num_tokens, 3 * b);
+      CHECK_EQ(actual_num_tokens, padded_num_tokens_);
+      for (auto& kv : kv_cache) {
+        auto conv = kv.get_conv_cache();
+        auto ssm = kv.get_ssm_cache();
+        if (!conv.defined() || !conv.numel() || !ssm.defined() || !ssm.numel())
+          continue;
+        CHECK_EQ(ssm.size(0), 3 * conv.size(0));
+        if (rows.slots) {
+          CHECK_EQ(rows.slots, conv.size(0));
+        }
+        rows.slots = conv.size(0);
+      }
+      CHECK_GT(rows.slots, 0);
+      rows.storage = torch::empty({6 * b},
+                                  torch::TensorOptions()
+                                      .dtype(torch::kInt32)
+                                      .device(persistent_param_.device()));
+      rows.logical = rows.storage.narrow(0, 0, b);
+      rows.accepted = rows.storage.narrow(0, b, b);
+      rows.read = rows.storage.narrow(0, 2 * b, b);
+      rows.checkpoints = rows.storage.narrow(0, 3 * b, 3 * b).view({b, 3});
+      rows.update(params.embedding.linear_state_ids,
+                  params.num_accepted_tokens_host);
+      graph_params_opt->embedding.linear_state_indices = rows.logical;
+      graph_params_opt->num_accepted_tokens = rows.accepted;
+      LOG(INFO) << "[QWEN4_VERIFY_ROWS] capture batch=" << b
+                << " slots=" << rows.slots;
+    }
+    layer::Qwen4VerifyRowsScope rows_scope(qwen4_verify_rows_.get());
     layer::musa_pcp::SingleCheckpointSlotsScope single_checkpoint_scope(
         gdn_checkpoint_bucket_runner_ && params.meta.num_sequences == 1
             ? &params.embedding.linear_state_ids
@@ -3292,6 +3358,13 @@ ModelOutput MusaGraph::replay(const torch::Tensor& tokens,
                                  !needs_model_graph_metadata);
     CHECK(replay_params_opt.has_value())
         << "update() should return ModelInputParams for decode replay";
+    if (qwen4_verify_rows_) {
+      CHECK(params.is_spec_verify);
+      qwen4_verify_rows_->update(params.embedding.linear_state_ids,
+                                 params.num_accepted_tokens_host);
+      LOG_FIRST_N(INFO, 1) << "[QWEN4_VERIFY_ROWS] replay batch="
+                           << params.embedding.linear_state_ids.size();
+    }
 
     prepare_model_graph_metadata(
         model_,

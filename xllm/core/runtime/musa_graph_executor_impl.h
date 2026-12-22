@@ -21,6 +21,7 @@ limitations under the License.
 #include <map>
 
 #include "core/kernels/musa/piecewise_graphs.h"
+#include "core/layers/musa/qwen4_verify_rows.h"
 #include "core/platform/musa_graph_handle.h"
 #include "core/platform/musa_vmm_capture_pool.h"
 #include "torch_musa/csrc/core/MUSACachingAllocator.h"
@@ -423,6 +424,7 @@ class MusaGraph final {
   std::vector<c10::musa::MUSAStream> replay_streams_;
 
   // Prefill graphs are captured as segments separated by attention runners.
+  std::unique_ptr<layer::Qwen4VerifyRows> qwen4_verify_rows_;
   bool is_piecewise_ = false;
   bool skip_piecewise_warmup_ = false;
 

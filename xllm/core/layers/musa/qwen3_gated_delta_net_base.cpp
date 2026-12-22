@@ -27,6 +27,7 @@ limitations under the License.
 
 #include "core/kernels/musa/gdn_int8_checkpoint.h"
 #include "core/layers/musa/pcp_context.h"
+#include "core/layers/musa/qwen4_verify_rows.h"
 #include "core/util/env_var.h"
 #include "kernels/musa/attention_runner.h"
 #include "kernels/musa/gdn_ops.h"
@@ -1886,21 +1887,32 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         {linear_state_base_indices},
         last_recurrent_state.transpose(-1, -2).to(ssm_cache.dtype()));
   } else if (use_spec_verify) {
+    const auto* rows = use_mate_mtp ? qwen4_active_verify_rows : nullptr;
+    if (rows) {
+      CHECK_EQ(checkpoint_stride, 3);
+      CHECK_EQ(seq_len, 3);
+      CHECK_EQ(batch_size, rows->logical.numel());
+      CHECK_EQ(ssm_cache.size(0), 3 * rows->slots);
+      LOG_FIRST_N(INFO, 1)
+          << "[QWEN4_VERIFY_ROWS] bound Mate GDN checkpoint inputs";
+    }
     torch::Tensor state_indices =
-        get_mtp_state_indices(verify_cache,
-                              logical_state_indices,
-                              input_params.num_accepted_tokens,
-                              device,
-                              checkpoint_stride,
-                              batch_size,
-                              seq_len);
+        rows ? rows->read
+             : get_mtp_state_indices(verify_cache,
+                                     logical_state_indices,
+                                     input_params.num_accepted_tokens,
+                                     device,
+                                     checkpoint_stride,
+                                     batch_size,
+                                     seq_len);
     torch::Tensor checkpoint_indices =
-        get_mtp_checkpoint_state_indices(verify_cache,
-                                         logical_state_indices,
-                                         device,
-                                         checkpoint_stride,
-                                         batch_size,
-                                         seq_len);
+        rows ? rows->checkpoints
+             : get_mtp_checkpoint_state_indices(verify_cache,
+                                                logical_state_indices,
+                                                device,
+                                                checkpoint_stride,
+                                                batch_size,
+                                                seq_len);
     double scale = 1.0 / std::sqrt(static_cast<float>(processed_q.size(-1)));
     if (use_mate_mtp) {
       LOG_FIRST_N(INFO, 1) << "[GDN_MTP] using mate checkpoint kernel nk="
