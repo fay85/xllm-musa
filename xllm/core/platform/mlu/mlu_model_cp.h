@@ -30,6 +30,9 @@ model_cp_capabilities() {
       {"deepseek_v41", {.supports_vlm = true}},
       {"deepseek_v4", {.supports_vlm = false}},
       {"glm5_next", {.supports_vlm = true}},
+      {"qwen4_exp", {.supports_vlm = true}},
+      {"qwen4_moe", {.supports_vlm = true}},
+      {"qwen4_moe_text", {.supports_vlm = true}},
       {"glm_moe_dsa", {.supports_vlm = false}},
   };
   return kCapabilities;

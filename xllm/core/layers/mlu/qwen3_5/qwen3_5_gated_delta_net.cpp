@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "layers/mlu/qwen3_5/qwen3_5_gated_delta_net.h"
 
+#include <framework/graphs/MLUGraphUtils.h>
 #include <glog/logging.h>
 
+#include <unordered_set>
 #include <vector>
 
 #include "core/common/constants.h"
@@ -29,6 +31,30 @@ namespace layer {
 namespace bangc = xllm::kernel::mlu::bangc;
 
 namespace {
+
+void check_unique_positive_host_slots(
+    const std::vector<int32_t>& linear_state_ids,
+    int64_t max_logical_slots) {
+  std::unordered_set<int32_t> seen;
+  seen.reserve(linear_state_ids.size());
+  for (int32_t id : linear_state_ids) {
+    if (id > kPaddingLinearStateId && id < max_logical_slots) {
+      CHECK(seen.insert(id).second)
+          << "Qwen3.5 MLU GDN requires unique positive linear_state_ids "
+             "(duplicate slot "
+          << id << ")";
+    }
+  }
+}
+
+torch::Tensor normalize_logical_state_indices(const torch::Tensor& raw,
+                                              int64_t max_valid_exclusive) {
+  torch::Tensor raw_i64 = raw.to(torch::kInt64);
+  torch::Tensor valid =
+      (raw_i64 > kPaddingLinearStateId) & (raw_i64 < max_valid_exclusive);
+  torch::Tensor zero = torch::full_like(raw_i64, kPaddingLinearStateId);
+  return torch::where(valid, raw_i64, zero).to(torch::kInt32).contiguous();
+}
 
 bangc::GdnGateType parse_output_gate_type(const std::string& gate_name) {
   if (gate_name == "sigmoid") {
@@ -262,6 +288,13 @@ void Qwen3_5GatedDeltaNetImpl::ensure_packed_weights() const {
   }
   const int64_t num_k_heads_per_shard = num_k_heads_ / tp_size_;
   const int64_t num_v_heads_per_shard = num_v_heads_ / tp_size_;
+  // Graph capture can use a different stream from weight loading. Keep
+  // read-only decode defaults alive with the layer across graph replays.
+  constexpr int64_t kMaxDecodeBatch = 512;
+  decode_accepted_ =
+      torch::ones({kMaxDecodeBatch}, qkv_w.options().dtype(torch::kInt32));
+  decode_initial_ =
+      torch::ones({kMaxDecodeBatch}, qkv_w.options().dtype(torch::kBool));
   packed_weights_ = bangc::pack_gdn_comm_weights(qkv_w,
                                                  in_proj_z_->weight(),
                                                  in_proj_b_->weight(),
@@ -303,24 +336,86 @@ void Qwen3_5GatedDeltaNetImpl::verify_loaded_weights(
 
 torch::Tensor Qwen3_5GatedDeltaNetImpl::get_linear_state_indices(
     const ModelInputParams& input_params,
-    const torch::Device& device,
-    int64_t max_logical_slots) const {
+    const torch::Device& device) const {
   CHECK(!input_params.embedding.linear_state_ids.empty())
       << "linear_state_ids must be populated for gated delta net";
   if (input_params.embedding.linear_state_indices.defined()) {
     return input_params.embedding.linear_state_indices;
   }
-  std::vector<int32_t> sanitized_ids;
-  sanitized_ids.reserve(input_params.embedding.linear_state_ids.size());
-  for (int32_t id : input_params.embedding.linear_state_ids) {
-    sanitized_ids.emplace_back(
-        (id > kPaddingLinearStateId && id < max_logical_slots)
-            ? id
-            : kPaddingLinearStateId);
-  }
   return torch::tensor(
-      sanitized_ids,
-      torch::TensorOptions().dtype(torch::kInt32).device(device));
+      input_params.embedding.linear_state_ids,
+      torch::TensorOptions().dtype(torch::kInt).device(device));
+}
+
+GdnLogicalSlots Qwen3_5GatedDeltaNetImpl::normalized_slots(
+    const ModelInputParams& input_params,
+    const AttentionMetadata& attn_metadata,
+    const torch::Device& device,
+    int64_t max_logical_slots,
+    bangc::GdnDecodePlan* plan) const {
+  GdnLogicalSlots local;
+  auto& slots = attn_metadata.gdn_logical_slots;
+  auto& cached = slots ? *slots : local;
+  if (cached.capacity != max_logical_slots) {
+    torch::Tensor raw_state_indices =
+        get_linear_state_indices(input_params, device);
+    CHECK_EQ(raw_state_indices.dim(), 1)
+        << "Qwen3.5 MLU GDN linear_state_indices must be 1D";
+    CHECK_EQ(raw_state_indices.device(), device)
+        << "Qwen3.5 MLU GDN linear_state_indices must reside on the model "
+           "device";
+    CHECK(raw_state_indices.scalar_type() == torch::kInt32 ||
+          raw_state_indices.scalar_type() == torch::kInt64)
+        << "Qwen3.5 MLU GDN linear_state_indices must be int32 or int64";
+    check_unique_positive_host_slots(input_params.embedding.linear_state_ids,
+                                     max_logical_slots);
+    const auto& embedding = input_params.embedding;
+    auto reads = embedding.linear_state_read_indices;
+    if (!reads.defined() && !embedding.linear_state_read_ids.empty() &&
+        embedding.linear_state_read_ids != embedding.linear_state_ids) {
+      reads = torch::tensor(embedding.linear_state_read_ids,
+                            raw_state_indices.options());
+    }
+    cached.read_indices = torch::Tensor();
+    cached.copy_destinations = torch::Tensor();
+    cached.pcp_active_rows = torch::Tensor();
+    const bool graph_replayable =
+        input_params.enable_graph || torch_mlu::currentStreamCaptureStatus() !=
+                                         torch_mlu::CaptureStatus::None;
+    const bool host_reads_identical =
+        !embedding.linear_state_read_ids.empty() &&
+        embedding.linear_state_read_ids == embedding.linear_state_ids;
+    const bool separate_reads = reads.defined() &&
+                                !reads.is_same(raw_state_indices) &&
+                                (graph_replayable || !host_reads_identical);
+    if (separate_reads) {
+      CHECK(reads.device() == device &&
+            reads.sizes() == raw_state_indices.sizes());
+      CHECK(reads.scalar_type() == torch::kInt32 ||
+            reads.scalar_type() == torch::kInt64);
+      if (plan && plan->try_normalize(reads,
+                                      raw_state_indices,
+                                      max_logical_slots,
+                                      cached.read_indices,
+                                      cached.copy_destinations)) {
+        cached.logical_indices = cached.copy_destinations;
+        cached.capacity = max_logical_slots;
+        return cached;
+      }
+    }
+    cached.logical_indices =
+        normalize_logical_state_indices(raw_state_indices, max_logical_slots);
+    if (separate_reads) {
+      cached.copy_destinations = cached.logical_indices.to(torch::kLong);
+      cached.read_indices =
+          torch::where(cached.copy_destinations > 0,
+                       normalize_logical_state_indices(reads, max_logical_slots)
+                           .to(torch::kLong),
+                       cached.copy_destinations);
+    }
+    cached.capacity = max_logical_slots;
+  }
+  return cached;
 }
 
 void Qwen3_5GatedDeltaNetImpl::prepare_verify_metadata(
@@ -362,7 +457,8 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
     double input_norm_eps,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelInputParams& input_params) {
+    const ModelInputParams& input_params,
+    bangc::GdnDecodePlan* plan) {
   if (input_params.has_verification_queries()) {
     CHECK(attn_metadata.is_chunked_prefill)
         << "Qwen3.5 MLU GDN Spec Verify requires chunked-prefill Dense "
@@ -388,8 +484,21 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
   }
 
   const int64_t max_logical_slots = conv_cache.size(0);
-  torch::Tensor logical_state_indices =
-      get_linear_state_indices(input_params, device, max_logical_slots);
+  const bool direct_decode =
+      !input_params.has_verification_queries() && !attn_metadata.is_prefill &&
+      !attn_metadata.is_chunked_prefill && checkpoint_stride == 1 &&
+      !input_norm_weight.has_value() && num_v_heads_per_shard <= 64;
+  bangc::GdnDecodePlan local;
+  if (plan == nullptr) {
+    plan = &local;
+  }
+  const auto io = normalized_slots(input_params,
+                                   attn_metadata,
+                                   device,
+                                   max_logical_slots,
+                                   direct_decode ? plan : nullptr);
+  const auto& logical_state_indices = io.logical_indices;
+  const auto& reads = io.read_indices;
 
   bangc::GdnPhase phase = bangc::GdnPhase::DECODE;
   int32_t fixed_query = 0;
@@ -441,13 +550,35 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
   } else {
     CHECK_EQ(logical_state_indices.size(0), hidden_states.size(0))
         << "Qwen3.5 MLU GDN decode requires one state slot per token";
-    slots = build_linear_state_base_indices(logical_state_indices,
-                                            checkpoint_stride);
+    slots = checkpoint_stride == 1
+                ? logical_state_indices
+                : build_linear_state_base_indices(logical_state_indices,
+                                                  checkpoint_stride);
     phase = bangc::GdnPhase::DECODE;
     fixed_query = 1;
   }
 
   ensure_packed_weights();
+  torch::Tensor decode_reads;
+  const int64_t batch = logical_state_indices.numel();
+  if (reads.defined() && direct_decode && batch > 0 &&
+      batch <= decode_accepted_.numel()) {
+    accepted = decode_accepted_.narrow(0, 0, batch);
+    initial = decode_initial_.narrow(0, 0, batch);
+    decode_reads =
+        plan->prepare(reads, io.copy_destinations, conv_cache, ssm_cache);
+  } else if (reads.defined()) {
+    const auto& dst = io.copy_destinations;
+    const auto& src = reads;
+    conv_cache.index_copy_(0, dst, conv_cache.index_select(0, src));
+    auto state = ssm_cache.view({max_logical_slots,
+                                 checkpoint_stride,
+                                 num_v_heads_per_shard,
+                                 head_v_dim_,
+                                 head_k_dim_});
+    state.index_copy_(0, dst, state.index_select(0, src));
+  }
+
   auto [output, residual_out] = bangc::gdn_comm_forward(hidden_states,
                                                         residual,
                                                         input_norm_weight,
@@ -461,7 +592,9 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
                                                         accepted,
                                                         initial,
                                                         phase,
-                                                        fixed_query);
+                                                        fixed_query,
+                                                        std::nullopt,
+                                                        decode_reads);
   if (tp_size_ > 1) {
     output = parallel_state::reduce(output, tp_group_);
   }
@@ -472,7 +605,8 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelInputParams& input_params) {
+    const ModelInputParams& input_params,
+    bangc::GdnDecodePlan* plan) {
   auto [output, unused_residual] =
       run_fused_gdn(hidden_states,
                     /*residual=*/std::nullopt,
@@ -480,7 +614,8 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
                     rms_norm_eps_,
                     attn_metadata,
                     kv_cache,
-                    input_params);
+                    input_params,
+                    plan);
   (void)unused_residual;
   return output;
 }

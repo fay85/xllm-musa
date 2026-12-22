@@ -1,3 +1,4 @@
+include(cc_library)
 include(cc_test)
 
 cc_test(
@@ -173,5 +174,47 @@ if(USE_MLU)
       :state_dict
       GTest::gtest_main
       torch_mlu
+  )
+  cc_library(
+    NAME
+      qwen4_exp_mlu_test_utils
+    TESTONLY
+    SRCS
+      qwen4_exp_mlu_test_utils.cpp
+    INCLUDES
+      "${PROJECT_SOURCE_DIR}/tests"
+      "${PROJECT_SOURCE_DIR}/xllm"
+    DEPS
+      models
+      :mlu_layers
+      :common_layers
+      :parallel_state
+      :model_context
+      :state_dict
+      :runtime
+      GTest::gtest
+      torch_mlu
+  )
+  # Forks up to eight ranks before any MLU device initialization.
+  cc_test(
+    NAME
+      qwen4_exp_mlu_test
+    RUN_SERIAL
+    SRCS
+      qwen4_exp_mlu_test.cpp
+    DEPS
+      :qwen4_exp_mlu_test_utils
+      GTest::gtest_main
+  )
+  # Forks up to eight ranks before any MLU device initialization.
+  cc_test(
+    NAME
+      qwen4_exp_mlu_cp_regression_test
+    RUN_SERIAL
+    SRCS
+      qwen4_exp_mlu_cp_regression_test.cpp
+    DEPS
+      :qwen4_exp_mlu_test_utils
+      GTest::gtest_main
   )
 endif()

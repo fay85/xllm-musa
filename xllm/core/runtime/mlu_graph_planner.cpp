@@ -454,6 +454,10 @@ GraphDecision MluGraphPlanner::plan(const GraphStepMetadata& step) const {
   key.padded_num_reqs = layout->padded_num_reqs;
   key.attention_row_query_len = layout->attention_row_query_len;
   key.has_input_embedding = params.embedding.input_embedding.defined();
+  key.aliased_linear_state_reads =
+      params.embedding.linear_state_read_indices.defined() &&
+      params.embedding.linear_state_read_indices.is_same(
+          params.embedding.linear_state_indices);
   key.mtp_topk_schema = std::move(*topk_schema);
   if (params.has_swa_block_table()) {
     for (const BlockType type : {BlockType::SWA, BlockType::KV}) {

@@ -54,6 +54,16 @@ struct ExpandedDecodeMetadata {
   std::vector<int32_t> kv_seq_lens_host_vec;
 };
 
+struct GdnLogicalSlots {
+  torch::Tensor logical_indices;
+  torch::Tensor read_indices;
+  int64_t capacity = 0;
+  // Device indices shared by fused layers when restoring a separate slot.
+  torch::Tensor copy_destinations;
+  // Positions of non-padding requests, shared across GDN layers in CP prefill.
+  torch::Tensor pcp_active_rows;
+};
+
 struct KPoolBatchMetadata {
   std::vector<int32_t> q_seq_lens;
   std::vector<int32_t> kv_seq_lens;
@@ -207,6 +217,10 @@ struct AttentionMetadata {
   bool enable_cuda_graph = false;
   // Non-owning context for history-dependent operations between graph segments.
   GraphEagerContext* eager_context = nullptr;
+
+  // Engaged by the model for one forward. Direct layer callers may reuse
+  // metadata across forwards and leave the slot cache disengaged.
+  mutable std::optional<GdnLogicalSlots> gdn_logical_slots;
 
   // for GDN attention
   torch::Tensor chunk_indices;

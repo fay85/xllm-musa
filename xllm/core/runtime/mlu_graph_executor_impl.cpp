@@ -262,7 +262,7 @@ GraphPersistentParam::GraphPersistentParam(const torch::Tensor& tokens,
     params_.attention.host.new_cache_slots.clear();
   }
   if (attention.block_tables.defined()) {
-    auto main_table = torch::empty(
+    auto main_table = torch::zeros(
         {attention.block_tables.size(0) + extra_rows, main_block_table_columns},
         attention.block_tables.options());
     torch::Tensor* typed_kv =
@@ -274,6 +274,9 @@ GraphPersistentParam::GraphPersistentParam(const torch::Tensor& tokens,
     attention.block_tables = std::move(main_table);
   }
   auto& embedding = params_.embedding;
+  const bool aliased_reads = embedding.linear_state_read_indices.defined() &&
+                             embedding.linear_state_read_indices.is_same(
+                                 embedding.linear_state_indices);
   embedding.input_embedding =
       allocate_rows(embedding.input_embedding, graph_tokens);
   embedding.linear_state_indices =
@@ -285,7 +288,8 @@ GraphPersistentParam::GraphPersistentParam(const torch::Tensor& tokens,
   }
   if (embedding.linear_state_indices.defined()) {
     embedding.linear_state_read_indices =
-        torch::empty_like(embedding.linear_state_indices);
+        aliased_reads ? embedding.linear_state_indices
+                      : torch::empty_like(embedding.linear_state_indices);
   }
   params_.num_accepted_tokens =
       allocate_rows(params_.num_accepted_tokens, layout.padded_num_reqs);
@@ -490,36 +494,29 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
   if (attention.block_tables.defined()) {
     const int64_t block_rows = params.attention.device.block_tables.size(0);
     const int64_t copy_width = params.attention.device.block_tables.size(1);
-    if (padded_reqs) {
-      attention.block_tables.zero_();
-      if (block_rows > 0 && copy_width > 0) {
-        attention.block_tables.narrow(0, 0, block_rows)
-            .narrow(1, 0, copy_width)
-            .copy_(params.attention.device.block_tables,
-                   /*non_blocking=*/true);
-      }
-    } else {
-      const bool has_right = copy_width < attention.block_tables.size(1);
-      const bool has_bottom = block_rows < attention.block_tables.size(0);
-      // Two disjoint fills cost an extra device operation in this shape.
-      if (has_right && has_bottom) {
-        attention.block_tables.zero_();
-      }
-      if (block_rows > 0 && copy_width > 0) {
-        attention.block_tables.narrow(0, 0, block_rows)
-            .narrow(1, 0, copy_width)
-            .copy_(params.attention.device.block_tables,
-                   /*non_blocking=*/true);
-      }
-      if (block_rows > 0 && has_right && !has_bottom) {
-        attention.block_tables.narrow(0, 0, block_rows)
-            .narrow(1, copy_width, attention.block_tables.size(1) - copy_width)
-            .zero_();
-      }
-      if (!has_right) {
-        fill_tail(attention.block_tables, 0, block_rows, 0);
-      }
+    // Only the previous live rectangle can contain stale pages. Clearing that
+    // difference preserves zero padding without touching maximum context
+    // capacity on every decode step, including after row/column growth and
+    // shrinkage.
+    if (block_rows < block_table_rows_ && block_table_columns_ > 0) {
+      attention.block_tables
+          .narrow(0, block_rows, block_table_rows_ - block_rows)
+          .narrow(1, 0, block_table_columns_)
+          .zero_();
     }
+    const int64_t common_rows = std::min(block_rows, block_table_rows_);
+    if (copy_width < block_table_columns_ && common_rows > 0) {
+      attention.block_tables.narrow(0, 0, common_rows)
+          .narrow(1, copy_width, block_table_columns_ - copy_width)
+          .zero_();
+    }
+    if (block_rows > 0 && copy_width > 0) {
+      attention.block_tables.narrow(0, 0, block_rows)
+          .narrow(1, 0, copy_width)
+          .copy_(params.attention.device.block_tables);
+    }
+    block_table_rows_ = block_rows;
+    block_table_columns_ = copy_width;
   }
   const auto copy_rows = [padded_reqs](torch::Tensor& dst,
                                        const torch::Tensor& src,
@@ -555,7 +552,12 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
   auto& read_buffer = params_.embedding.linear_state_read_indices;
   const auto& embedding = params.embedding;
   if (read_buffer.defined()) {
-    if (embedding.linear_state_read_indices.defined()) {
+    if (read_buffer.is_same(params_.embedding.linear_state_indices)) {
+      CHECK(!embedding.linear_state_read_indices.defined() ||
+            embedding.linear_state_read_indices.is_same(
+                embedding.linear_state_indices))
+          << "aliased graph cannot replay distinct linear_state_read_indices";
+    } else if (embedding.linear_state_read_indices.defined()) {
       check_graph_tensor(read_buffer,
                          embedding.linear_state_read_indices,
                          "state_read_indices");

@@ -73,6 +73,10 @@ class GraphPersistentParam final {
   bool owns_multi_block_tables() const {
     return !dynamic_multi_block_tables_ && params_.has_swa_block_table();
   }
+
+  // The rest of the zero-initialized page table stays clean across replays.
+  int64_t block_table_rows_ = 0;
+  int64_t block_table_columns_ = 0;
 };
 
 // graph executor using libtorch MLUGraph for memory management

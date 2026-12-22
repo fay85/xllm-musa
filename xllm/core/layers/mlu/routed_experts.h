@@ -112,6 +112,8 @@ class RoutedExperts final {
       SelectedExpertInfo& selected_expert_info,
       const std::optional<torch::Tensor>& input_scale = std::nullopt);
   int64_t num_total_experts_;
+  int64_t topk_;
+  int64_t qwen_decode_ep_size_ = 0;
   int64_t hidden_size_;
   int64_t intermediate_size_;
   bool enable_mega_moe_ = false;

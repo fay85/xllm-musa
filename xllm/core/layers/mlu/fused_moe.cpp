@@ -129,6 +129,7 @@ FusedMoEImpl::FusedMoEImpl(const ModelArgs& model_args,
   const int64_t ep_size = parallel_args.ep_size();
   tp_pg_ = ep_size > 1 ? parallel_args.moe_tp_group_ : parallel_args.tp_group_;
   const std::string& type = model_args.model_type();
+  is_qwen4_model_ = type == "qwen4_exp" || type == "qwen4_exp_mtp";
   const bool clamp = type == "deepseek_v4" || type == "deepseek_v41" ||
                      util::is_deepseek_v41_dspark_model_type(type) ||
                      type == "glm5_next";
@@ -169,12 +170,18 @@ FusedMoEImpl::FusedMoEImpl(const ModelArgs& model_args,
         make_all2all_channel(std::min(rows, kMaxPrefillRowsPerRound));
   }
 
+  const int64_t qwen_decode_ep_size =
+      (is_qwen4_model_ && parallel_args.dp_size() == 1 &&
+       parallel_args.cp_size() == 1)
+          ? parallel_args.ep_size()
+          : 0;
   gate_ = register_module("gate",
                           MoEGate(model_args,
                                   quant_args,
                                   options,
                                   moe_args.use_hash,
-                                  moe_args.enable_mega_moe));
+                                  moe_args.enable_mega_moe,
+                                  qwen_decode_ep_size));
   if (n_shared_experts_ > 0) {
     CHECK(parallel_args.single_rank_group_ != nullptr)
         << "shared experts require single_rank_group_";

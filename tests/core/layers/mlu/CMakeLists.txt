@@ -11,6 +11,39 @@ cc_library(
 get_filename_component(_xllm_build_import_root
   "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}" DIRECTORY)
 
+cc_test(
+  NAME
+    qwen4_exp_ple_cpu_test
+  SRCS
+    qwen4_exp_ple_cpu_test.cpp
+  DEPS
+    :mlu_layers
+    glog::glog
+    torch
+    GTest::gtest_main
+  ENVIRONMENT
+    "PYTHONPATH=${_xllm_build_import_root}:$ENV{PYTHONPATH}"
+)
+
+cc_test(
+  NAME
+    qwen4_exp_ple_state_test
+  SRCS
+    qwen4_exp_ple_lookup_test.cpp
+    qwen4_exp_ple_state_test.cpp
+  DEPS
+    :model_context
+    :parallel_state
+    :state_dict
+    :kv_cache
+    :mlu_layers
+    :mlu_kernels
+    glog::glog
+    torch
+    torch_mlu
+    GTest::gtest_main
+)
+
 # Add test for Qwen3.5 MLU layers (gated delta net operators, GDN layer, and
 # hybrid attention layer).
 cc_test(

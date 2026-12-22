@@ -19,6 +19,8 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <memory>
+#include <optional>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -538,6 +540,77 @@ TEST(MluGraphPlannerTest, GroupedPaddingKeepsRequestsAndTpAlignment) {
   ASSERT_TRUE(std::holds_alternative<GraphPlan>(no_padding));
   EXPECT_EQ(std::get<GraphPlan>(no_padding).layout.padded_num_reqs, 9);
   EXPECT_EQ(std::get<GraphPlan>(no_padding).layout.padded_num_tokens, 36);
+}
+
+TEST(MluGraphPlannerTest, PiecewiseHistoryReusesKeyAcrossContextLengths) {
+  auto config = qwen_config();
+  config.capabilities.enable_piecewise_graph = true;
+  MluGraphPlanner planner(config);
+  std::optional<GraphKey> first_key;
+  for (int64_t history : {1, 2048, 2049, 4097, 32768, 32769, 16}) {
+    auto params = decode_input(history);
+    params.attention.device.block_tables =
+        torch::zeros({3, (history + 15) / 16}, torch::kInt32);
+    const auto decision = planner.plan({3, params});
+    ASSERT_TRUE(std::holds_alternative<GraphPlan>(decision));
+    const auto& plan = std::get<GraphPlan>(decision);
+    if (first_key.has_value()) {
+      EXPECT_TRUE(*first_key == plan.key);
+    } else {
+      first_key = plan.key;
+    }
+  }
+}
+
+TEST(MluGraphPlannerTest, HistoryGrowthReusesLayoutAcrossSteps) {
+  MluGraphPlanner planner(qwen_config());
+  ModelInputParams first = decode_input(16);
+  ModelInputParams boundary = decode_input(33);
+  GraphDecision first_decision = planner.plan({3, first});
+  GraphDecision boundary_decision = planner.plan({3, boundary});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(first_decision));
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(boundary_decision));
+  EXPECT_TRUE(std::get<GraphPlan>(first_decision).key ==
+              std::get<GraphPlan>(boundary_decision).key);
+  EXPECT_EQ(std::get<GraphPlan>(first_decision).layout.padded_num_tokens, 4);
+}
+
+TEST(MluGraphPlannerTest, ExternalEmbeddingGetsSeparateGraphKey) {
+  MluGraphPlanner planner(qwen_config());
+  ModelInputParams tokens_only = decode_input(/*history=*/16);
+  ModelInputParams external = decode_input(/*history=*/16);
+  external.embedding.input_embedding = torch::ones({3, 2});
+
+  const GraphDecision tokens_decision = planner.plan({3, tokens_only});
+  const GraphDecision external_decision = planner.plan({3, external});
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(tokens_decision));
+  ASSERT_TRUE(std::holds_alternative<GraphPlan>(external_decision));
+  const GraphKey& token_key = std::get<GraphPlan>(tokens_decision).key;
+  const GraphKey& external_key = std::get<GraphPlan>(external_decision).key;
+  EXPECT_FALSE(token_key.has_input_embedding);
+  EXPECT_TRUE(external_key.has_input_embedding);
+  const std::unordered_set<GraphKey, GraphKeyHash> keys{token_key,
+                                                        external_key};
+  EXPECT_EQ(keys.size(), 2);
+  EXPECT_TRUE(
+      keys.contains(std::get<GraphPlan>(planner.plan({3, external})).key));
+  EXPECT_TRUE(
+      keys.contains(std::get<GraphPlan>(planner.plan({3, tokens_only})).key));
+}
+
+TEST(MluGraphPlannerTest, InvalidOffsetsAndDistinctMultiTablesStaySeparate) {
+  MluGraphPlanner planner(qwen_config());
+  ModelInputParams first = decode_input(16);
+  ModelInputParams second = decode_input(16);
+  first.host_block_tables.set(BlockType::SWA,
+                              torch::zeros({3, 4}, torch::kInt32));
+  second.host_block_tables.set(BlockType::SWA,
+                               torch::zeros({3, 8}, torch::kInt32));
+  EXPECT_FALSE(std::get<GraphPlan>(planner.plan({3, first})).key ==
+               std::get<GraphPlan>(planner.plan({3, second})).key);
+  second.attention.host.q_seq_lens = {1, 2, 3, 4};
+  EXPECT_EQ(std::get<EagerReason>(planner.plan({3, second})),
+            EagerReason::INVALID_LAYOUT);
 }
 
 TEST(MluGraphPlannerTest, NonDecodeAndTokenLimitReturnReasons) {

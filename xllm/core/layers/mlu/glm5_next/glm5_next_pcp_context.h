@@ -22,16 +22,12 @@ limitations under the License.
 
 #include "framework/parallel_state/parallel_state.h"
 #include "layers/common/attention_metadata.h"
+#include "layers/mlu/prefill_cp_context.h"
 
 namespace xllm::layer::glm5_next_pcp {
 
-struct Geometry final {
-  std::vector<std::vector<int64_t>> rows_by_rank;
-  std::vector<std::vector<int32_t>> lengths_by_rank;
-  std::vector<int32_t> tokens_per_rank;
-  std::vector<int64_t> restore_indices;
-  int32_t total_tokens = 0;
-};
+using prefill_cp::build_geometry;
+using prefill_cp::Geometry;
 
 struct Context final {
   Geometry geometry;
@@ -50,10 +46,6 @@ struct Context final {
 std::vector<int32_t> query_lengths_from_cumulative(
     const std::vector<int32_t>& cumulative_lengths,
     int64_t total_tokens);
-
-Geometry build_geometry(const std::vector<int32_t>& query_lengths,
-                        int32_t cp_size,
-                        int32_t chunk_size);
 
 Context build_context(const std::vector<int32_t>& query_lengths,
                       int32_t cp_rank,

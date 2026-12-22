@@ -38,8 +38,42 @@ Options make_cp_options(int32_t world_size) {
 
 TEST(MluCpCapabilityTest, RegistersSupportedModels) {
   EXPECT_TRUE(is_mlu_model_cp_capable("deepseek_v4"));
+  EXPECT_TRUE(is_mlu_model_cp_capable("qwen4_exp"));
   EXPECT_FALSE(is_mlu_model_cp_capable("deepseek_v32"));
   EXPECT_TRUE(is_mlu_model_cp_capable("glm_moe_dsa"));
+}
+
+TEST(MluCpCapabilityTest, QwenRequiresReplicatedKvAndGlobalEp) {
+  Options options = make_cp_options(/*world_size=*/8);
+  EXPECT_FALSE(
+      validate_model_cp(options, EngineType::SSM, "qwen4_exp", 8).has_value());
+  options.ep_size(1);
+  EXPECT_TRUE(
+      validate_model_cp(options, EngineType::SSM, "qwen4_exp", 8).has_value());
+  options.ep_size(4);
+  EXPECT_TRUE(
+      validate_model_cp(options, EngineType::SSM, "qwen4_exp", 8).has_value());
+  options.ep_size(8);
+  ParallelConfig::get_instance().kv_split_size(2);
+  EXPECT_TRUE(
+      validate_model_cp(options, EngineType::SSM, "qwen4_exp", 8).has_value());
+  ParallelConfig::get_instance().kv_split_size(1);
+}
+
+TEST(MluCpCapabilityTest, AcceptsQwen4VlmCp) {
+  constexpr int32_t kWorldSize = 8;
+  for (const char* model_type : {"qwen4_exp", "qwen4_moe", "qwen4_moe_text"}) {
+    SCOPED_TRACE(model_type);
+    Options options = make_cp_options(kWorldSize);
+    options.backend("vlm").instance_role(InstanceRole::DEFAULT);
+    EXPECT_FALSE(
+        validate_model_cp(options, EngineType::VLM, model_type, kWorldSize)
+            .has_value());
+    options.speculative_algorithm("MTP").num_speculative_tokens(3);
+    EXPECT_FALSE(
+        validate_model_cp(options, EngineType::VLMSSM, model_type, kWorldSize)
+            .has_value());
+  }
 }
 
 TEST(MluCpCapabilityTest, RejectsUnsupportedModels) {

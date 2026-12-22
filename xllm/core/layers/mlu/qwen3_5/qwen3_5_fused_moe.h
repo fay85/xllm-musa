@@ -20,6 +20,10 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
+namespace prefill_cp {
+struct Context;
+}  // namespace prefill_cp
+
 class Qwen3_5FusedMoEImpl final : public FusedMoEImpl {
  public:
   Qwen3_5FusedMoEImpl() = default;
@@ -32,6 +36,8 @@ class Qwen3_5FusedMoEImpl final : public FusedMoEImpl {
                       const std::shared_ptr<Stream>& routed_comm_stream,
                       const std::shared_ptr<Stream>& shared_compute_stream);
 
+  torch::Tensor forward_pcp(const torch::Tensor& input,
+                            const prefill_cp::Context& context);
   void load_state_dict(const StateDict& state_dict) override;
 };
 TORCH_MODULE(Qwen3_5FusedMoE);

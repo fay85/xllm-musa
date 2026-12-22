@@ -78,7 +78,8 @@ class FusedMoEImpl : public torch::nn::Module {
     return experts_->has_shared_input_smooth();
   }
   std::optional<torch::Tensor> shared_input_smooth() const {
-    if (!experts_->has_shared_input_smooth() || !experts_->input_smooth().defined()) {
+    if (!experts_->has_shared_input_smooth() ||
+        !experts_->input_smooth().defined()) {
       return std::nullopt;
     }
     return experts_->input_smooth().select(0, 0);
@@ -223,6 +224,7 @@ class FusedMoEImpl : public torch::nn::Module {
   bool enable_result_reduction_;
   bool use_a8_quant_;
   bool enable_mega_moe_ = false;
+  bool is_qwen4_model_ = false;
 
   // Deep EP related parameters
   All2AllChannel decode_channel_;
@@ -234,6 +236,7 @@ class FusedMoEImpl : public torch::nn::Module {
   xllm::Device device_;
 
  protected:
+  const ParallelArgs& parallel_args() const { return parallel_args_; }
   MoEGate gate_{nullptr};
 
   SharedExpert shared_;

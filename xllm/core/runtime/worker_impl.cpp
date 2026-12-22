@@ -1457,7 +1457,7 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
                              reads_distinct_state,
                              accepted_rows,
                              conv_history_len);
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
   if (!reads_distinct_state) {
     // Restore has copied the source state into the live slot. Kernels now
     // read that slot; keep the original host ids for cache bookkeeping.

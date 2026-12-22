@@ -15,6 +15,13 @@ cc_library(
     dense_mlp.h
     dflash2_grouped_conv.h
     dflash2_decoder_layer.h
+    prefill_cp_context.h
+    qwen4_exp/qwen4_exp_ops.h
+    qwen4_exp/qwen4_exp_ple.h
+    qwen4_exp/qwen4_exp_ple_cpu.h
+    qwen4_exp/qwen4_exp_indexer.h
+    qwen4_exp/qwen4_exp_qsa.h
+    qwen4_exp/qwen4_exp_decoder_layer.h
     dflash2_context_kv.h
     attention.h
     deepseek_v32/dcp_batch_metadata.h
@@ -71,6 +78,15 @@ cc_library(
     dense_mlp.cpp
     dflash2_grouped_conv.cpp
     dflash2_decoder_layer.cpp
+    prefill_cp_context.cpp
+    qwen3_5/qwen3_5_gated_delta_net_pcp.cpp
+    qwen3_5/qwen3_5_fused_moe_pcp.cpp
+    qwen4_exp/qwen4_exp_ops.cpp
+    qwen4_exp/qwen4_exp_ple.cpp
+    qwen4_exp/qwen4_exp_ple_cpu.cpp
+    qwen4_exp/qwen4_exp_indexer.cpp
+    qwen4_exp/qwen4_exp_qsa.cpp
+    qwen4_exp/qwen4_exp_decoder_layer.cpp
     dflash2_context_kv.cpp
     attention.cpp
     deepseek_v32/dcp_batch_metadata.cpp

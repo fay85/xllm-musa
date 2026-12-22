@@ -1089,23 +1089,55 @@ std::optional<std::string> load_chat_template_file(const std::string& dir) {
 bool HFModelLoader::load_tokenizer_args(const std::string& model_weights_path) {
   // tokenizer args from tokenizer_config.json
   JsonReader tokenizer_reader;
-  const std::string tokenizer_args_file_path =
-      model_weights_path_ + "/tokenizer_config.json";
 
   // check if tokenizer.json exists, if exists, set the tokenizer type to fast
+  const std::string compat_dir = model_weights_path + "/tokenizer-compat";
   const std::string tokenizer_json_path =
       model_weights_path + "/tokenizer.json";
+  const std::string compat_tokenizer_json_path = compat_dir + "/tokenizer.json";
+  bool use_compat_dir = false;
   if (std::filesystem::exists(tokenizer_json_path)) {
     tokenizer_args_.tokenizer_type() = "fast";
     tokenizer_args_.vocab_file() = tokenizer_json_path;
+  } else if (std::filesystem::exists(compat_tokenizer_json_path)) {
+    tokenizer_args_.tokenizer_type() = "fast";
+    tokenizer_args_.vocab_file() = compat_tokenizer_json_path;
+    use_compat_dir = true;
   }
 
-  if (tokenizer_reader.parse(tokenizer_args_file_path)) {
-    // read chat template if exists
-    if (auto v = load_chat_template_file(model_weights_path_)) {
+  const std::vector<std::string> config_dirs =
+      use_compat_dir ? std::vector<std::string>{compat_dir, model_weights_path_}
+                     : std::vector<std::string>{model_weights_path_};
+  const std::vector<std::string> template_dirs =
+      use_compat_dir
+          ? std::vector<std::string>{compat_dir, model_weights_path_}
+          : std::vector<std::string>{model_weights_path_, compat_dir};
+
+  std::string tokenizer_args_file_path =
+      model_weights_path_ + "/tokenizer_config.json";
+  bool parsed_tokenizer_config = false;
+  for (const std::string& dir : config_dirs) {
+    const std::string candidate = dir + "/tokenizer_config.json";
+    if (tokenizer_reader.parse(candidate)) {
+      tokenizer_args_file_path = candidate;
+      parsed_tokenizer_config = true;
+      break;
+    }
+  }
+
+  for (const std::string& dir : template_dirs) {
+    if (auto v = load_chat_template_file(dir)) {
       tokenizer_args_.chat_template() = v.value();
-    } else if (auto v = tokenizer_reader.value<std::string>("chat_template")) {
-      tokenizer_args_.chat_template() = v.value();
+      break;
+    }
+  }
+
+  if (parsed_tokenizer_config) {
+    // read chat template if not already loaded from standalone template file
+    if (tokenizer_args_.chat_template().empty()) {
+      if (auto v = tokenizer_reader.value<std::string>("chat_template")) {
+        tokenizer_args_.chat_template() = v.value();
+      }
     }
     if (auto v = tokenizer_reader.value<bool>("add_bos_token")) {
       tokenizer_args_.add_bos_token() = v.value();

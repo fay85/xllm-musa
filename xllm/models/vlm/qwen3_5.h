@@ -162,6 +162,7 @@ class Qwen3_5ModelImpl final
     }
 #endif
 
+    attn_metadata.gdn_logical_slots.emplace();
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
       auto& layer = layers_[i];

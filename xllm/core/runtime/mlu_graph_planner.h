@@ -43,6 +43,7 @@ struct GraphKey {
   int64_t padded_num_reqs = 0;
   int64_t attention_row_query_len = 1;
   bool has_input_embedding = false;
+  bool aliased_linear_state_reads = false;
   std::vector<int64_t> multi_block_table_column_counts;
   std::vector<int64_t> mtp_topk_schema;
 };
@@ -52,6 +53,7 @@ inline auto get_key_fields(const GraphKey& key) {
                   key.padded_num_reqs,
                   key.attention_row_query_len,
                   key.has_input_embedding,
+                  key.aliased_linear_state_reads,
                   key.multi_block_table_column_counts,
                   key.mtp_topk_schema);
 }

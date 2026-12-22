@@ -38,6 +38,10 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
+namespace prefill_cp {
+struct Context;
+}
+
 torch::Tensor build_linear_state_base_indices(
     const torch::Tensor& logical_state_indices,
     int64_t checkpoint_stride);
@@ -72,7 +76,8 @@ class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
-                        const ModelInputParams& input_params);
+                        const ModelInputParams& input_params,
+                        kernel::mlu::bangc::GdnDecodePlan* plan = nullptr);
 
   // Stages 0 -> 6 fused MLU BangC GDN forward (fuses pre-attention
   // GemmaRMSNorm + residual addition with projections, conv1d, GDN, gated
@@ -86,6 +91,12 @@ class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
                           KVCache& kv_cache,
                           const ModelInputParams& input_params);
 
+  torch::Tensor forward_pcp(const torch::Tensor& hidden_states,
+                            const AttentionMetadata& metadata,
+                            KVCache& cache,
+                            const ModelInputParams& params,
+                            const prefill_cp::Context& context);
+
  private:
   void ensure_packed_weights() const;
 
@@ -96,11 +107,17 @@ class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
       double input_norm_eps,
       const AttentionMetadata& attn_metadata,
       KVCache& kv_cache,
-      const ModelInputParams& input_params);
+      const ModelInputParams& input_params,
+      kernel::mlu::bangc::GdnDecodePlan* plan = nullptr);
 
+  GdnLogicalSlots normalized_slots(
+      const ModelInputParams& input_params,
+      const AttentionMetadata& attn_metadata,
+      const torch::Device& device,
+      int64_t max_logical_slots,
+      kernel::mlu::bangc::GdnDecodePlan* plan = nullptr) const;
   torch::Tensor get_linear_state_indices(const ModelInputParams& input_params,
-                                         const torch::Device& device,
-                                         int64_t max_logical_slots) const;
+                                         const torch::Device& device) const;
   int64_t get_checkpoint_stride(const KVCache& kv_cache) const;
 
   int64_t num_k_heads_ = 0;
@@ -126,6 +143,8 @@ class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
   RmsNormGated norm_{nullptr};
 
   mutable xllm::kernel::mlu::bangc::GdnCommWeights packed_weights_;
+  mutable torch::Tensor decode_accepted_;
+  mutable torch::Tensor decode_initial_;
 
   DEFINE_WEIGHT(dt_bias);
   DEFINE_WEIGHT(A_log);

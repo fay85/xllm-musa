@@ -403,6 +403,7 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
   Qwen3_VisionTransformerImpl(const ModelContext& context)
       : options_(context.get_tensor_options()) {
     auto model_args = context.get_model_args();
+    preserve_position_precision_ = model_args.model_type() == "qwen4_exp";
     hidden_size_ = model_args.mm_hidden_size();
     num_heads_ = model_args.mm_num_attention_heads();
     window_size_ = model_args.mm_window_size();
@@ -554,9 +555,11 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
       auto indices = torch::stack({idx00, idx01, idx10, idx11}, 0)
                          .reshape({4, -1})
                          .to(torch::kLong);
-      auto weights = torch::stack({w00, w01, w10, w11}, 0)
-                         .reshape({4, -1, 1})
-                         .to(options_);
+      auto weights =
+          torch::stack({w00, w01, w10, w11}, 0)
+              .reshape({4, -1, 1})
+              .to(preserve_position_precision_ ? options_.dtype(torch::kFloat32)
+                                               : options_);
 
       auto embeds = emb_(indices);
 
@@ -575,9 +578,12 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
 
   torch::Tensor forward(torch::Tensor hidden_states,
                         torch::Tensor grid_thw) {  // [batch,thw]
+    if (preserve_position_precision_) {
+      hidden_states = hidden_states.to(options_);
+    }
     hidden_states = patch_embed_(hidden_states);
     auto pos_embeds = fast_pos_embed_interpolate(grid_thw);
-    hidden_states = hidden_states + pos_embeds;
+    hidden_states = hidden_states + pos_embeds.to(hidden_states.scalar_type());
     //   compute position embedding
     auto rotary_pos_emb = rot_pos_emb(grid_thw);
     // compute cu_seqlens
@@ -590,9 +596,15 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
     cu_seqlens = F::pad(
         cu_seqlens, F::PadFuncOptions({1, 0}).mode(torch::kConstant).value(0));
 
-    m_cos = rotary_pos_emb.cos().type_as(hidden_states);
+    m_cos = rotary_pos_emb.cos();
+    if (!preserve_position_precision_) {
+      m_cos = m_cos.type_as(hidden_states);
+    }
     m_cos = m_cos.repeat({1, 2});
-    m_sin = rotary_pos_emb.sin().type_as(hidden_states);
+    m_sin = rotary_pos_emb.sin();
+    if (!preserve_position_precision_) {
+      m_sin = m_sin.type_as(hidden_states);
+    }
     m_sin = m_sin.repeat({1, 2});
 
     torch::Tensor cu_seqlens_cpu = cu_seqlens.cpu();
@@ -676,6 +688,7 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
   torch::Tensor m_sin;
   int device_id = 0;
   bool is_emb_weight_loaded = false;
+  bool preserve_position_precision_ = false;
   torch::TensorOptions options_;
 };
 TORCH_MODULE(Qwen3_VisionTransformer);

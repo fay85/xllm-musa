@@ -294,13 +294,21 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
   rotary_params.cu_query_lens = std::nullopt;
 #else
   rotary_params.cu_query_lens = cu_seq_len;
+  if constexpr (Platform::is_mlu()) {
+    if (m_cos_pos.scalar_type() == torch::kFloat32) {
+      // Preserve the FP32 vision table and start each frame at its packed
+      // offset.
+      rotary_params.q = q.to(torch::kFloat32);
+      rotary_params.k = k.to(torch::kFloat32);
+      rotary_params.position_ids =
+          cu_seq_len.slice(/*dim=*/0, /*start=*/0, /*end=*/-1);
+    }
+  }
 #endif
   rotary_params.max_query_len = max_seqlen;
   xllm::kernel::apply_rotary(rotary_params);
-  q = rotary_params.q.reshape(
-      {B * S, num_attention_heads_per_partition_, head_dim});
-  k = rotary_params.k.reshape(
-      {B * S, num_attention_heads_per_partition_, head_dim});
+  q = rotary_params.q.reshape_as(q).to(q.scalar_type());
+  k = rotary_params.k.reshape_as(k).to(k.scalar_type());
 #endif
 
   // q, k, v = (rearrange(x, "b s ... -> (b s) ...") for x in [q, k, v])

@@ -151,6 +151,41 @@ TEST_F(Qwen2VisionAttentionTest, ForwardTest) {
                               /*atol=*/1e-5));
 }
 
+TEST_F(Qwen2VisionAttentionTest, PackedQwen4FramesUseTheirOwnRotaryPositions) {
+  model_args_.model_type() = "qwen4_exp";
+  model_args_.mm_head_dim() = 72;
+  model_args_.mm_hidden_size() =
+      model_args_.mm_num_attention_heads() * model_args_.mm_head_dim();
+  InitTestWeights();
+  Qwen2VisionAttention attention(
+      ModelContext(parallel_args_, model_args_, QuantArgs(), options_));
+  const std::string prefix = "model.visual.";
+  StateDict weights(weight_dict_, prefix);
+  attention->load_state_dict(weights.get_dict_with_prefix(prefix));
+
+  std::vector<int32_t> packed_offsets{0, 16, 48};
+  std::vector<int32_t> single_offsets{0, 32};
+  auto packed_lens =
+      torch::tensor(packed_offsets, options_.dtype(torch::kInt32));
+  auto single_lens =
+      torch::tensor(single_offsets, options_.dtype(torch::kInt32));
+  auto hidden = torch::randn({48, model_args_.mm_hidden_size()}, options_);
+  auto angles = torch::randn({48, model_args_.mm_head_dim() / 2},
+                             options_.dtype(torch::kFloat32))
+                    .repeat({1, 2});
+  auto cos = angles.cos();
+  auto sin = angles.sin();
+  auto packed =
+      attention->forward(hidden, cos, sin, packed_lens, packed_offsets);
+
+  auto frame = hidden.slice(0, 16);
+  auto frame_cos = cos.slice(0, 16);
+  auto frame_sin = sin.slice(0, 16);
+  auto single = attention->forward(
+      frame, frame_cos, frame_sin, single_lens, single_offsets);
+  EXPECT_TRUE(torch::allclose(packed.slice(0, 16), single, 1e-2, 1e-3));
+}
+
 TEST_F(Qwen2VisionAttentionTest, SmoothQuantQkvLoadsAndRuns) {
   const int64_t hidden_size = 32;
   const int64_t num_heads = 4;

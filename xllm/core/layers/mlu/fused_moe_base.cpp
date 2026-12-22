@@ -22,7 +22,9 @@ limitations under the License.
 #include <limits>
 
 #include "core/layers/mlu/fused_moe.h"
+#include "framework/core/MLUStream.h"
 #include "framework/parallel_state/parallel_state.h"
+#include "kernels/mlu/bangc/include/qwen_moe_decode.h"
 #include "kernels/ops_api.h"
 #include "layers/common/dp_utils.h"
 #include "util/tensor_helper.h"
@@ -148,6 +150,13 @@ void FusedMoEImpl::final_comm_allreduce(torch::Tensor& final_hidden_states,
                                         const torch::Tensor& hidden_states,
                                         const std::vector<int32_t>& dp_rows) {
   torch::Tensor shared_expert_output;
+  torch::Tensor shared_logits;
+  const int64_t rows = hidden_states.dim() == 2 ? hidden_states.size(0) : 0;
+  const auto compatible = [&hidden_states](const torch::Tensor& x) {
+    return x.defined() && x.device() == hidden_states.device() &&
+           x.scalar_type() == torch::kBFloat16 && x.dim() == 2 &&
+           x.sizes() == hidden_states.sizes() && x.is_contiguous();
+  };
   // Communication Step 3: AllReduce for non-all2all communication
   // shared experts can be parallelized with the final communication step
   // during moe computation.
@@ -167,9 +176,26 @@ void FusedMoEImpl::final_comm_allreduce(torch::Tensor& final_hidden_states,
   if (n_shared_experts_ > 0 && hidden_states.numel() > 0) {
     shared_stream_->wait_stream(*current_stream);
     torch::StreamGuard stream_guard = shared_stream_->set_stream_guard();
-    // for non all2all, we compute the shared experts parallelized with the
-    // final communication step
-    shared_expert_output = forward_shared(hidden_states);
+    // Compute both projections on the shared stream while the reduction runs.
+    if (is_qwen4_model_ && hidden_states.size(1) == hidden_size_ &&
+        parallel_args_.cp_size() == 1 && parallel_args_.dp_size() == 1 &&
+        !use_a8_quant_ && dp_rows.empty() && compatible(hidden_states) &&
+        compatible(final_hidden_states) &&
+        hidden_states.device().type() == torch::kPrivateUse1 &&
+        kernel::mlu::bangc::supports_qwen_moe_shared_add(
+            rows,
+            hidden_size_,
+            topk_,
+            num_total_experts_,
+            parallel_args_.ep_size(),
+            parallel_args_.world_size(),
+            hidden_states.get_device()) &&
+        shared_.gate && !mega_) {
+      shared_expert_output = shared_.mlp(hidden_states);
+      shared_logits = shared_.gate->forward(hidden_states);
+    } else {
+      shared_expert_output = forward_shared(hidden_states);
+    }
     shared_expert_output =
         shared_expert_output.reshape({-1, shared_expert_output.size(-1)});
   }
@@ -183,6 +209,25 @@ void FusedMoEImpl::final_comm_allreduce(torch::Tensor& final_hidden_states,
   if (shared_expert_output.defined()) {
     current_stream->wait_stream(*shared_stream_);
     shared_expert_output.record_stream(current_stream->get_stream()->unwrap());
+    if (shared_logits.defined()) {
+      shared_logits.record_stream(current_stream->get_stream()->unwrap());
+      if (compatible(shared_expert_output) && shared_logits.dim() == 2 &&
+          shared_logits.size(0) == rows && shared_logits.size(1) == 1 &&
+          shared_logits.is_contiguous() &&
+          shared_logits.scalar_type() == torch::kBFloat16 &&
+          shared_logits.device() == hidden_states.device()) {
+        kernel::mlu::bangc::qwen_moe_shared_add(
+            torch_mlu::getCurrentMLUStream(hidden_states.get_device()).stream(),
+            shared_logits.data_ptr(),
+            shared_expert_output.data_ptr(),
+            final_hidden_states.data_ptr(),
+            static_cast<int32_t>(rows),
+            static_cast<int32_t>(hidden_size_));
+        return;
+      }
+      shared_expert_output =
+          torch::sigmoid(shared_logits) * shared_expert_output;
+    }
     final_hidden_states += shared_expert_output;
   }
 }

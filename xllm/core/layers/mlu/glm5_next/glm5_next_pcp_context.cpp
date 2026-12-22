@@ -20,7 +20,6 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <utility>
 #include <vector>
 
@@ -43,52 +42,6 @@ std::vector<int32_t> query_lengths_from_cumulative(
     lengths.emplace_back(length);
   }
   return lengths;
-}
-
-Geometry build_geometry(const std::vector<int32_t>& query_lengths,
-                        int32_t cp_size,
-                        int32_t chunk_size) {
-  CHECK_GT(cp_size, 0);
-  CHECK_GT(chunk_size, 0);
-
-  Geometry geometry;
-  geometry.rows_by_rank.resize(static_cast<size_t>(cp_size));
-  geometry.lengths_by_rank.resize(static_cast<size_t>(cp_size));
-  geometry.tokens_per_rank.resize(static_cast<size_t>(cp_size), 0);
-
-  int64_t request_offset = 0;
-  for (const int32_t query_length : query_lengths) {
-    CHECK_GE(query_length, 0);
-    const int64_t chunk_count =
-        (static_cast<int64_t>(query_length) + chunk_size - 1) / chunk_size;
-    for (int32_t rank = 0; rank < cp_size; ++rank) {
-      const int32_t begin = static_cast<int32_t>(std::min<int64_t>(
-          query_length, chunk_size * (chunk_count * rank / cp_size)));
-      const int32_t end = static_cast<int32_t>(std::min<int64_t>(
-          query_length, chunk_size * (chunk_count * (rank + 1) / cp_size)));
-      const size_t rank_index = static_cast<size_t>(rank);
-      geometry.lengths_by_rank[rank_index].emplace_back(end - begin);
-      std::vector<int64_t>& rows = geometry.rows_by_rank[rank_index];
-      for (int32_t token = begin; token < end; ++token) {
-        rows.emplace_back(request_offset + token);
-      }
-    }
-    request_offset += query_length;
-  }
-  CHECK_LE(request_offset, std::numeric_limits<int32_t>::max());
-  geometry.total_tokens = static_cast<int32_t>(request_offset);
-
-  geometry.restore_indices.resize(static_cast<size_t>(geometry.total_tokens));
-  int64_t gathered_index = 0;
-  for (int32_t rank = 0; rank < cp_size; ++rank) {
-    const size_t rank_index = static_cast<size_t>(rank);
-    const std::vector<int64_t>& rows = geometry.rows_by_rank[rank_index];
-    geometry.tokens_per_rank[rank_index] = static_cast<int32_t>(rows.size());
-    for (const int64_t row : rows) {
-      geometry.restore_indices[static_cast<size_t>(row)] = gathered_index++;
-    }
-  }
-  return geometry;
 }
 
 Context build_context(const std::vector<int32_t>& query_lengths,
