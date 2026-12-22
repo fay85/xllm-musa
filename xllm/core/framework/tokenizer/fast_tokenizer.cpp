@@ -161,6 +161,13 @@ FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args)
   handle_ = tokenizers_new_from_path(tokenizer_args.vocab_file().c_str());
   CHECK(handle_ != nullptr)
       << "Failed to load tokenizer from file: " << tokenizer_args.vocab_file();
+  for (const auto& token : tokenizer_args.visible_special_tokens()) {
+    if (auto id = token_to_id(token)) {
+      visible_special_tokens_.emplace_back(token, *id);
+      LOG_FIRST_N(INFO, 2) << "[VISIBLE_SPECIAL] id=" << *id
+                           << " marker=" << token;
+    }
+  }
 }
 
 std::unique_ptr<Tokenizer> FastTokenizer::clone() const {
@@ -246,6 +253,31 @@ bool FastTokenizer::encode(const std::string_view& text,
 
 std::string FastTokenizer::decode(const Slice<int32_t>& ids,
                                   bool skip_special_tokens) const {
+  if (!skip_special_tokens || visible_special_tokens_.empty()) {
+    return decode_span(ids, skip_special_tokens);
+  }
+  // Keep normal text spans intact so byte fallback can combine UTF-8 pieces.
+  // Do not expose unrelated special tokens by disabling skip for the whole
+  // span.
+  size_t start = 0;
+  std::string result;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    for (const auto& [token, id] : visible_special_tokens_) {
+      if (ids[i] != id) continue;
+      if (start < i) result += decode_span(ids.slice(start, i), true);
+      result += token;
+      VLOG(1) << "[VISIBLE_SPECIAL] decoded id=" << id;
+      start = i + 1;
+      break;
+    }
+  }
+  if (start == 0) return decode_span(ids, true);
+  if (start < ids.size()) result += decode_span(ids.slice(start), true);
+  return result;
+}
+
+std::string FastTokenizer::decode_span(const Slice<int32_t>& ids,
+                                       bool skip_special_tokens) const {
   const char* data = nullptr;
   size_t len = 0;
   tokenizers_decode(handle_,

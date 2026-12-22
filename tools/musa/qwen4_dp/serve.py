@@ -102,6 +102,8 @@ def worker(role, idx, gpu, common_env):
         MC_MIN_RPC_PORT=str(mc_min),
         MC_MAX_RPC_PORT=str(mc_min + 25),
     )
+    if os.getenv("TOOL_DIAGNOSTICS") == "1":
+        env["GLOG_vmodule"] = "fast_tokenizer=1"
     # This MUSA build defaults to graph mode on, piecewise prefill off and VMM on.
     # VMM is unsupported here. Keep it disabled for both roles.
     args = [
@@ -144,7 +146,7 @@ def worker(role, idx, gpu, common_env):
     ]
     if pf:
         if os.getenv("PROMPT_PROBE") == "1":
-            env["GLOG_vmodule"] = "disagg_pd_scheduler=1"
+            env["GLOG_vmodule"] = ",".join(filter(None, (env.get("GLOG_vmodule"), "disagg_pd_scheduler=1")))
         env.update(
             XLLM_QWEN4_FIXED_HC_PREFILL="1",
             XLLM_HM_HC="2",
@@ -194,7 +196,7 @@ def worker(role, idx, gpu, common_env):
             XLLM_QWEN4_DP_COMBINED=os.getenv("DP_COMBINED", "1"),
         )
         if os.getenv("KV_DIAGNOSTICS") == "1":
-            env["GLOG_vmodule"] = "disagg_pd_scheduler=1,qwen4_ple=1"
+            env["GLOG_vmodule"] = ",".join(filter(None, (env.get("GLOG_vmodule"), "disagg_pd_scheduler=1,qwen4_ple=1")))
         args += [
             "--enable_prefix_cache=" + os.getenv("DECODE_CACHE", "true"),
             "--max_cache_size=19327352832",

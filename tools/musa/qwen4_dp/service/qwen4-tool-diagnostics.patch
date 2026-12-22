@@ -1,0 +1,328 @@
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.h
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.h
+@@ -57,6 +57,19 @@
+   std::string parameter_prefix_;
+   std::string parameter_end_token_;
+ 
++  // One detector per choice. Absolute offsets count consumed UTF-8 bytes,
++  // not token IDs. Do not retain a second copy of any model output.
++  struct ToolDiagnostics {
++    size_t consumed = 0;
++    size_t opens = 0;
++    size_t closes = 0;
++    size_t wrapped = 0;
++    size_t naked = 0;
++    bool enabled = false;
++    mutable bool reported = false;
++  } diagnostics_;
++  void report_tool_diagnostics(const char* reason) const;
++
+   size_t parsed_pos_;
+   int32_t current_tool_param_count_;
+   bool json_started_;
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp
+@@ -18,6 +18,7 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <cmath>
++#include <cstdlib>
+ #include <limits>
+ #include <optional>
+ #include <string_view>
+@@ -107,6 +108,12 @@
+       current_tool_param_count_(0),
+       json_started_(false),
+       is_inside_tool_call_(false) {
++  // The launcher exports this once before exec. Avoid getenv on each delta.
++  static const bool enabled = [] {
++    const char* value = std::getenv("TOOL_DIAGNOSTICS");
++    return value != nullptr && std::string_view(value) == "1";
++  }();
++  diagnostics_.enabled = enabled;
+   tool_call_start_token_ = "<tool_call>";
+   tool_call_end_token_ = "</tool_call>";
+   tool_call_prefix_ = "<function=";
+@@ -163,8 +170,7 @@
+     }
+   }
+ 
+-  LOG(WARNING) << "Tool '" << func_name
+-               << "' is not defined in the tools list.";
++  LOG(WARNING) << "Qwen tool conversion: missing_schema";
+   return nlohmann::json::object();
+ }
+ 
+@@ -172,7 +178,7 @@
+     const std::string& param_value,
+     const std::string& param_name,
+     const nlohmann::json& param_config,
+-    const std::string& func_name) const {
++    const std::string& /*func_name*/) const {
+   std::string trimmed = trim_ascii_whitespace(param_value);
+   std::string lower_value = to_lower_copy(trimmed);
+ 
+@@ -181,9 +187,7 @@
+   }
+ 
+   if (!param_config.empty() && !param_config.contains(param_name)) {
+-    LOG(WARNING) << "Parsed parameter '" << param_name
+-                 << "' is not defined in tool '" << func_name
+-                 << "', directly returning string value.";
++    LOG(WARNING) << "Qwen tool conversion: unknown_parameter";
+     return param_value;
+   }
+ 
+@@ -208,9 +212,7 @@
+     if (try_parse_int64(trimmed, &int_value)) {
+       return int_value;
+     }
+-    LOG(WARNING) << "Parsed value '" << param_value << "' of parameter '"
+-                 << param_name << "' is not an integer in tool '" << func_name
+-                 << "', degrading to string.";
++    LOG(WARNING) << "Qwen tool conversion: integer_fallback";
+     return param_value;
+   }
+ 
+@@ -233,19 +235,14 @@
+       }
+       return float_value;
+     }
+-    LOG(WARNING) << "Parsed value '" << param_value << "' of parameter '"
+-                 << param_name << "' is not a float in tool '" << func_name
+-                 << "', degrading to string.";
++    LOG(WARNING) << "Qwen tool conversion: float_fallback";
+     return param_value;
+   }
+ 
+   if (param_type == "boolean" || param_type == "bool" ||
+       param_type == "binary") {
+     if (lower_value != "true" && lower_value != "false") {
+-      LOG(WARNING) << "Parsed value '" << param_value << "' of parameter '"
+-                   << param_name
+-                   << "' is not a boolean (`true` or `false`) in tool '"
+-                   << func_name << "', degrading to false.";
++      LOG(WARNING) << "Qwen tool conversion: boolean_fallback";
+     }
+     return lower_value == "true";
+   }
+@@ -255,9 +252,7 @@
+     try {
+       return nlohmann::json::parse(param_value);
+     } catch (const std::exception&) {
+-      LOG(WARNING) << "Parsed value '" << param_value << "' of parameter '"
+-                   << param_name << "' cannot be parsed by json.loads in tool '"
+-                   << func_name << "', degrading to string.";
++      LOG(WARNING) << "Qwen tool conversion: json_fallback";
+       return param_value;
+     }
+   }
+@@ -290,10 +285,7 @@
+     return param_value.substr(1, param_value.length() - 2);
+   }
+ 
+-  LOG(WARNING) << "Parsed value '" << param_value << "' of parameter '"
+-               << param_name
+-               << "' cannot be converted with fallback rules in tool '"
+-               << func_name << "', degrading to string.";
++  LOG(WARNING) << "Qwen tool conversion: value_fallback";
+   return param_value;
+ }
+ 
+@@ -304,29 +296,65 @@
+   // a malformed second call after a valid first one. Keep parameter order.
+   Qwen3CoderDetector parser;
+   auto parsed = parser.parse_streaming_increment(text, tools);
+-  failed_ = parser.invalid_tool_output(true);
+-  if (failed_) {
++  if (parser.failed_) {
++    failed_ = true;
+     return {};
+   }
+-  parsed.normal_text += parser.finish_preserved_text();
+   std::vector<ToolCallItem> complete;
+   for (auto& delta : parsed.calls) {
+     if (delta.name) {
+       complete.emplace_back(delta.tool_index, delta.name, "");
+     }
+     if (complete.empty() || complete.back().tool_index != delta.tool_index) {
++      parser.report_tool_diagnostics("orphan_delta");
+       failed_ = true;
+       return {};
+     }
+     complete.back().parameters += delta.parameters;
+   }
++  failed_ = parser.invalid_tool_output(true);
++  if (failed_) {
++    return {};
++  }
++  parsed.normal_text += parser.finish_preserved_text();
+   return StreamingParseResult(std::move(parsed.normal_text), std::move(complete));
+ }
+ 
++void Qwen3CoderDetector::report_tool_diagnostics(const char* reason) const {
++  if (!diagnostics_.enabled || diagnostics_.reported) {
++    return;
++  }
++  diagnostics_.reported = true;
++  LOG(INFO) << "[QWEN_TOOL_DIAG] open=" << diagnostics_.opens
++            << " close=" << diagnostics_.closes
++            << " wrapped=" << diagnostics_.wrapped
++            << " naked=" << diagnostics_.naked
++            << " reason=" << reason
++            << " byte=" << diagnostics_.consumed + parsed_pos_;
++}
++
+ bool Qwen3CoderDetector::invalid_tool_output(bool final) const {
+-  return failed_ ||
+-         (final && (current_func_name_ || is_inside_tool_call_ ||
+-                    buffer_.starts_with(tool_call_prefix_)));
++  if (failed_ || !final) {
++    return failed_;  // Immediate rejections have already been reported.
++  }
++  const bool name_pending = buffer_.starts_with(tool_call_prefix_);
++  const bool incomplete =
++      current_func_name_.has_value() || is_inside_tool_call_ || name_pending;
++  if (diagnostics_.enabled && !diagnostics_.reported &&
++      (incomplete || diagnostics_.opens || diagnostics_.naked)) {
++    // One terminal summary only, including usage-only final callbacks.
++    const char* reason = "ok";
++    if (name_pending) {
++      reason = "incomplete_name";
++    } else if (current_func_name_) {
++      reason = buffer_.starts_with(parameter_prefix_) ? "incomplete_parameter"
++                                                      : "incomplete_function";
++    } else if (is_inside_tool_call_) {
++      reason = "incomplete_wrapper";
++    }
++    report_tool_diagnostics(reason);
++  }
++  return incomplete;
+ }
+ 
+ std::string Qwen3CoderDetector::finish_preserved_text() {
+@@ -351,7 +379,8 @@
+   buffer_ += new_text;
+   std::vector<ToolCallItem> calls;
+   std::string text;
+-  auto reject = [&]() {
++  auto reject = [&](const char* reason) {
++    report_tool_diagnostics(reason);
+     failed_ = true;
+     buffer_.clear();
+     return StreamingParseResult{};
+@@ -401,28 +430,42 @@
+     }
+ 
+     if (rest.starts_with(tool_call_start_token_)) {
+-      if (!outside) return reject();
++      if (!outside) return reject("nested_wrapper");
++      if (diagnostics_.enabled) ++diagnostics_.opens;
+       is_inside_tool_call_ = true;
+       wrapper_has_call_ = false;
+       parsed_pos_ += tool_call_start_token_.size();
+       continue;
+     }
+     if (rest.starts_with(tool_call_prefix_)) {
+-      if (current_func_name_) return reject();
++      if (current_func_name_) return reject("nested_function");
+       auto after = rest.substr(tool_call_prefix_.size());
+       size_t end = after.find('>');
+       if (end == std::string_view::npos) {
+-        if (after.find('<') != std::string_view::npos) return reject();
++        if (after.find('<') != std::string_view::npos) {
++          return reject("tag_in_name");
++        }
+         break;
+       }
+       const auto name = after.substr(0, end);
+       // Never trim, repair or substitute a generated name. A declared name
+       // passes immediately, before any parameter or closing tag is needed.
+-      if (bad_name(name) ||
+-          std::none_of(tools.begin(), tools.end(), [&](const auto& tool) {
++      if (bad_name(name)) {
++        if (name.empty()) return reject("empty_name");
++        if (name.find('<') != std::string_view::npos) return reject("tag_in_name");
++        return reject("invalid_name");
++      }
++      if (std::none_of(tools.begin(), tools.end(), [&](const auto& tool) {
+             return tool.type == "function" && tool.function.name == name;
+           })) {
+-        return reject();
++        return reject("undeclared_name");
++      }
++      if (diagnostics_.enabled) {
++        if (is_inside_tool_call_) {
++          ++diagnostics_.wrapped;
++        } else {
++          ++diagnostics_.naked;
++        }
+       }
+       current_func_name_ = std::string(name);
+       wrapper_has_call_ = true;
+@@ -438,7 +481,9 @@
+       const auto end = after.find('>');
+       if (end == std::string_view::npos) break;
+       std::string param(after.substr(0, end));
+-      if (param.empty() || param.find('<') != std::string::npos) return reject();
++      if (param.empty() || param.find('<') != std::string::npos) {
++        return reject("invalid_parameter_name");
++      }
+       auto value = after.substr(end + 1);
+       size_t stop = value.find(parameter_end_token_);
+       // Qwen also uses the next parameter or an explicit function close
+@@ -451,7 +496,9 @@
+         consumed = 0;
+       }
+       if (stop == std::string_view::npos) break;
+-      if (!parameter_names_.insert(param).second) return reject();
++      if (!parameter_names_.insert(param).second) {
++        return reject("duplicate_parameter");
++      }
+       auto raw = value.substr(0, stop);
+       if (!raw.empty() && raw.front() == '\n') raw.remove_prefix(1);
+       if (!raw.empty() && raw.back() == '\n') raw.remove_suffix(1);
+@@ -468,7 +515,7 @@
+         }
+         calls.emplace_back(current_tool_id_, std::nullopt, fragment);
+       } catch (const nlohmann::json::exception&) {
+-        return reject();
++        return reject("parameter_json");
+       }
+       ++current_tool_param_count_;
+       parsed_pos_ += parameter_prefix_.size() + end + 1 + stop + consumed;
+@@ -484,7 +531,9 @@
+       continue;
+     }
+     if (is_inside_tool_call_ && rest.starts_with(tool_call_end_token_)) {
+-      if (current_func_name_ || !wrapper_has_call_) return reject();
++      if (current_func_name_) return reject("wrapper_before_function_end");
++      if (!wrapper_has_call_) return reject("empty_wrapper");
++      if (diagnostics_.enabled) ++diagnostics_.closes;
+       is_inside_tool_call_ = false;
+       parsed_pos_ += tool_call_end_token_.size();
+       continue;
+@@ -497,7 +546,7 @@
+                                  parameter_prefix_.starts_with(rest)))) {
+         break;
+       }
+-      if (current_func_name_) return reject();
++      if (current_func_name_) return reject("unexpected_tag");
+       if (outside) text.push_back('<');
+       ++parsed_pos_;
+       continue;
+@@ -505,10 +554,13 @@
+     // Retain Qwen's wrapper framing behavior outside the function body.
+     size_t next = rest.find('<');
+     if (next == std::string_view::npos) next = rest.size();
+-    if (current_func_name_ && !all_space(rest.substr(0, next))) return reject();
++    if (current_func_name_ && !all_space(rest.substr(0, next))) {
++      return reject("unexpected_body");
++    }
+     parsed_pos_ += next;
+   }
+   if (parsed_pos_) {
++    if (diagnostics_.enabled) diagnostics_.consumed += parsed_pos_;
+     buffer_.erase(0, parsed_pos_);
+     parsed_pos_ = 0;
+   }

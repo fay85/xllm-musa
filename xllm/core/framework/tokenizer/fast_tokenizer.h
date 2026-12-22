@@ -47,6 +47,9 @@ class FastTokenizer : public Tokenizer {
   std::unique_ptr<Tokenizer> clone() const override;
 
  private:
+  std::string decode_span(const Slice<int32_t>& ids,
+                          bool skip_special_tokens) const;
+  std::vector<SpecialToken> visible_special_tokens_;
   TokenizerArgs tokenizer_args_;
   bool byte_level_decoder_ = false;
   TokenizerHandle handle_ = nullptr;

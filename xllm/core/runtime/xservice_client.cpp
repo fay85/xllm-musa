@@ -708,7 +708,11 @@ std::vector<bool> XServiceClient::generations(
     }
     req->set_sender_engine_uid(instance_name_);
     req->set_sender_incarnation_id(incarnation_id_);
-    if (!output.service_request_id.empty() && !output.attempt_seq.has_value()) {
+    // In the native adapter the gateway owns attempt correlation. Media
+    // requests carry only the service request id. Never invent an attempt
+    // number or log one error for every token when the field is optional.
+    if (!output.service_request_id.empty() && !output.attempt_seq.has_value() &&
+        !ServiceConfig::get_instance().enable_native_service_adapter()) {
       LOG(ERROR) << "V2 output missing attempt_seq, service_req="
                  << output.service_request_id
                  << " outputs=" << output.outputs.size();

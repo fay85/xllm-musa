@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/common/version_singleton.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/rec_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/state_dict/rec_vocab_dict.h"
 #include "core/framework/state_dict/safetensors/safetensors.h"
 #include "core/framework/tokenizer/fast_tokenizer.h"
@@ -1228,6 +1229,14 @@ bool HFModelLoader::load_tokenizer_args(const std::string& model_weights_path) {
     }
   }
 
+  // The native PD gateway parses tool calls after worker detokenization.
+  // Preserve only its framing tokens. EOS, vision and other controls must
+  // still be skipped and the tokenizer files must stay untouched.
+  if (args_.model_type() == "qwen4_moe" &&
+      ServiceConfig::get_instance().enable_native_service_adapter() &&
+      tokenizer_args_.tokenizer_type() == "fast") {
+    tokenizer_args_.visible_special_tokens() = {"<tool_call>", "</tool_call>"};
+  }
   auto tokenizer_args_loader =
       ModelRegistry::get_tokenizer_args_loader(args_.model_type());
   if (tokenizer_args_loader != nullptr) {

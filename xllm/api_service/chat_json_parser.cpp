@@ -106,6 +106,20 @@ std::pair<Status, std::string> VlmChatJsonParser::preprocess(
                        "Message in 'messages' array must be an object."),
                 ""};
       }
+      // Native media requests carry the original message body. The wire
+      // protobuf expects JSON text even when a client supplied an object.
+      auto calls = msg.find("tool_calls");
+      if (calls != msg.end() && calls->is_array()) {
+        for (auto& call : *calls) {
+          auto fn = call.find("function");
+          if (fn == call.end() || !fn->is_object()) continue;
+          auto args = fn->find("arguments");
+          if (args != fn->end() && args->is_object()) {
+            *args = args->dump();
+            modified = true;
+          }
+        }
+      }
       if (msg.contains("content") && msg["content"].is_string()) {
         nlohmann::json content = nlohmann::json::array();
         content.push_back(
