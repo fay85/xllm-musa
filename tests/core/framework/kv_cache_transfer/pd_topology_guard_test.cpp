@@ -21,6 +21,8 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "platform/platform.h"
+
 namespace xllm {
 
 namespace {
@@ -74,8 +76,13 @@ TEST(PdTopologyGuardTest, HeteroTopoNeedPushKv) {
   const InstanceInfo remote_info = make_info(1, {0, 1, 2, 3});
 
   const PdTopoResult result = check_pd_topo(local_info, remote_info, "PULL");
-  EXPECT_EQ(result.status, PdTopoStatus::DENY_HETERO);
-  EXPECT_EQ(result.reason, "hetero pd requires kv_mode=PUSH");
+  if (Platform::is_musa()) {
+    EXPECT_EQ(result.status, PdTopoStatus::ALLOW_HETERO);
+    EXPECT_TRUE(result.reason.empty());
+  } else {
+    EXPECT_EQ(result.status, PdTopoStatus::DENY_HETERO);
+    EXPECT_EQ(result.reason, "hetero pd requires kv_mode=PUSH");
+  }
 }
 
 TEST(PdTopologyGuardTest, HeteroDpAllowsPush) {

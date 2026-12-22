@@ -57,6 +57,9 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // MTP composite: leaves own model-specific NPU input preparation.
   bool owns_npu_parallel_input_prepare() const override;
 
+  void prepare_work_before_execute(const ForwardInput& input,
+                                   ForwardInput& processed_input) override;
+
   std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
   std::optional<ForwardOutput> step_decode(const ForwardInput& inputs) override;
   std::optional<ForwardOutput> step_empty(const ForwardInput& inputs) override;

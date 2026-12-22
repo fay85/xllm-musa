@@ -23,5 +23,6 @@ namespace xllm::kernel::musa {
 
 void register_qwen38_def(torch::Library& m);
 void register_qwen38_impl(torch::Library& m);
+void register_qwen38_composite(torch::Library& m);
 
 }  // namespace xllm::kernel::musa

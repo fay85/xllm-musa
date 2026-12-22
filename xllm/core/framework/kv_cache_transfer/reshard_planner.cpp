@@ -975,7 +975,8 @@ Status bind_regions(
     const std::unordered_map<uint64_t, ResourceMappingView>* explicit_mappings,
     CacheNamespace cache_namespace,
     int64_t layer_id,
-    std::vector<ByteRegion>* regions) {
+    std::vector<ByteRegion>* regions,
+    bool compact_strided_repeats) {
   if (regions == nullptr) {
     return invalid("bound region output must not be null");
   }
@@ -1048,24 +1049,48 @@ Status bind_regions(
             remote_id * region_template.remote_resource_stride;
       }
 
-      for (uint64_t repeat = 0; repeat < region_template.repeat_count;
-           ++repeat) {
+      const uint64_t repeats =
+          region_template.repeat_count == 0 ? 1 : region_template.repeat_count;
+      const bool pack_stride =
+          compact_strided_repeats && repeats > 1 &&
+          region_template.bytes_per_region > 0 &&
+          region_template.local_stride >= region_template.bytes_per_region &&
+          region_template.remote_stride >= region_template.bytes_per_region;
+      const uint64_t repeat_limit = pack_stride ? 1 : repeats;
+      for (uint64_t repeat = 0; repeat < repeat_limit; ++repeat) {
         if (multiply_overflows(repeat, region_template.local_stride) ||
             multiply_overflows(repeat, region_template.remote_stride)) {
           return invalid("strided request region overflows");
         }
         const uint64_t local_repeat = repeat * region_template.local_stride;
         const uint64_t remote_repeat = repeat * region_template.remote_stride;
+        if (pack_stride &&
+            (multiply_overflows(repeats - 1, region_template.local_stride) ||
+             multiply_overflows(repeats - 1, region_template.remote_stride))) {
+          return invalid("strided request region overflows");
+        }
+        const uint64_t packed_local_span =
+            pack_stride ? (repeats - 1) * region_template.local_stride : 0;
+        const uint64_t packed_remote_span =
+            pack_stride ? (repeats - 1) * region_template.remote_stride : 0;
         if (add_overflows(local_resource_base,
                           region_template.local_offset_in_resource) ||
             add_overflows(
                 local_resource_base + region_template.local_offset_in_resource,
                 local_repeat) ||
+            add_overflows(local_resource_base +
+                              region_template.local_offset_in_resource +
+                              local_repeat,
+                          packed_local_span) ||
             add_overflows(remote_resource_base,
                           region_template.remote_offset_in_resource) ||
             add_overflows(remote_resource_base +
                               region_template.remote_offset_in_resource,
-                          remote_repeat)) {
+                          remote_repeat) ||
+            add_overflows(remote_resource_base +
+                              region_template.remote_offset_in_resource +
+                              remote_repeat,
+                          packed_remote_span)) {
           return invalid("bound request region offset overflows");
         }
         BoundRegion item;
@@ -1078,12 +1103,29 @@ Status bind_regions(
                                     region_template.remote_offset_in_resource +
                                     remote_repeat;
         item.region.length = region_template.bytes_per_region;
+        if (pack_stride) {
+          item.region.repeat_count = repeats;
+          item.region.local_stride = region_template.local_stride;
+          item.region.remote_stride = region_template.remote_stride;
+        }
+        const uint64_t local_tail =
+            item.region.repeat_count > 1
+                ? item.region.local_offset +
+                      (item.region.repeat_count - 1) * item.region.local_stride
+                : item.region.local_offset;
+        const uint64_t remote_tail =
+            item.region.repeat_count > 1
+                ? item.region.remote_offset +
+                      (item.region.repeat_count - 1) * item.region.remote_stride
+                : item.region.remote_offset;
         if (item.region.local_offset > region_template.local_buffer_bytes ||
+            local_tail > region_template.local_buffer_bytes ||
             item.region.length >
-                region_template.local_buffer_bytes - item.region.local_offset ||
+                region_template.local_buffer_bytes - local_tail ||
             item.region.remote_offset > region_template.remote_buffer_bytes ||
-            item.region.length > region_template.remote_buffer_bytes -
-                                     item.region.remote_offset) {
+            remote_tail > region_template.remote_buffer_bytes ||
+            item.region.length >
+                region_template.remote_buffer_bytes - remote_tail) {
           return invalid("bound request region exceeds its manifest buffer");
         }
         item.logical_tensor = region_template.logical_tensor;
@@ -1130,6 +1172,11 @@ Status bind_regions(
       continue;
     }
     ByteRegion& previous = regions->back();
+    if (previous.repeat_count > 1 || item.region.repeat_count > 1) {
+      regions->emplace_back(item.region);
+      previous_domain = item;
+      continue;
+    }
     const bool adjacent =
         previous.local_buffer_id == item.region.local_buffer_id &&
         previous.remote_buffer_id == item.region.remote_buffer_id &&
@@ -1509,7 +1556,8 @@ Status RequestRegionBinder::bind(const ReshardPlanTemplate& plan,
                                  const std::vector<KVTransferMapping>& mappings,
                                  CacheNamespace cache_namespace,
                                  int64_t layer_id,
-                                 std::vector<ByteRegion>* regions) const {
+                                 std::vector<ByteRegion>* regions,
+                                 bool compact_strided_repeats) const {
   std::unordered_map<int32_t, ResourceMappingView> mappings_by_group;
   mappings_by_group.reserve(mappings.size());
   for (const KVTransferMapping& mapping : mappings) {
@@ -1528,7 +1576,8 @@ Status RequestRegionBinder::bind(const ReshardPlanTemplate& plan,
                       /*explicit_mappings=*/nullptr,
                       cache_namespace,
                       layer_id,
-                      regions);
+                      regions,
+                      compact_strided_repeats);
 }
 
 Status RequestRegionBinder::bind_explicit(
@@ -1564,7 +1613,8 @@ Status RequestRegionBinder::bind_explicit(
                       &mappings_by_tensor,
                       cache_namespace,
                       layer_id,
-                      regions);
+                      regions,
+                      /*compact_strided_repeats=*/false);
 }
 
 }  // namespace xllm

@@ -61,5 +61,6 @@ TORCH_LIBRARY_IMPL(xllm_ops, CPU, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {
+  xllm::kernel::musa::register_qwen38_composite(m);
   xllm::register_collectives_composite(m);
 }

@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "common/metrics.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
+#include "platform/platform.h"
 #include "util/env_var.h"
 #include "util/net.h"
 
@@ -106,35 +107,54 @@ Status build_kv_transfer_requests(
 
     const auto& local_buffer = *local_buffers[region.local_buffer_id];
     const auto& remote_buffer = *remote_buffers[region.remote_buffer_id];
-    if (region.local_offset > local_buffer.length ||
-        region.length > local_buffer.length - region.local_offset ||
-        region.remote_offset > remote_buffer.length ||
-        region.length > remote_buffer.length - region.remote_offset) {
-      return Status(
-          StatusCode::INVALID_ARGUMENT,
-          "MoonCake byte region is outside registered KV memory, local_buf=" +
-              std::to_string(region.local_buffer_id) +
-              ", local_offset=" + std::to_string(region.local_offset) +
-              ", remote_buf=" + std::to_string(region.remote_buffer_id) +
-              ", remote_offset=" + std::to_string(region.remote_offset) +
-              ", length=" + std::to_string(region.length));
-    }
-    if (region.length > std::numeric_limits<uint64_t>::max() - bytes) {
-      return Status(StatusCode::INVALID_ARGUMENT,
-                    "MoonCake transfer byte count overflow");
-    }
-    bytes += region.length;
-    batches.add_region(local_buffer.name, remote_buffer.name);
+    const uint64_t repeats = byte_region_repeats(region);
+    for (uint64_t piece = 0; piece < repeats; ++piece) {
+      if ((piece > 0 &&
+           (piece > std::numeric_limits<uint64_t>::max() /
+                        std::max<uint64_t>(region.local_stride, 1) ||
+            piece > std::numeric_limits<uint64_t>::max() /
+                        std::max<uint64_t>(region.remote_stride, 1))) ||
+          piece * region.local_stride >
+              std::numeric_limits<uint64_t>::max() - region.local_offset ||
+          piece * region.remote_stride >
+              std::numeric_limits<uint64_t>::max() - region.remote_offset) {
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "MoonCake strided byte region offset overflow");
+      }
+      const uint64_t local_off =
+          region.local_offset + piece * region.local_stride;
+      const uint64_t remote_off =
+          region.remote_offset + piece * region.remote_stride;
+      if (local_off > local_buffer.length ||
+          region.length > local_buffer.length - local_off ||
+          remote_off > remote_buffer.length ||
+          region.length > remote_buffer.length - remote_off) {
+        return Status(
+            StatusCode::INVALID_ARGUMENT,
+            "MoonCake byte region is outside registered KV memory, local_buf=" +
+                std::to_string(region.local_buffer_id) +
+                ", local_offset=" + std::to_string(local_off) +
+                ", remote_buf=" + std::to_string(region.remote_buffer_id) +
+                ", remote_offset=" + std::to_string(remote_off) +
+                ", length=" + std::to_string(region.length));
+      }
+      if (region.length > std::numeric_limits<uint64_t>::max() - bytes) {
+        return Status(StatusCode::INVALID_ARGUMENT,
+                      "MoonCake transfer byte count overflow");
+      }
+      bytes += region.length;
+      batches.add_region(local_buffer.name, remote_buffer.name);
 
-    TransferRequest entry;
-    entry.opcode = opcode;
-    entry.length = region.length;
-    entry.source = reinterpret_cast<void*>(
-        reinterpret_cast<char*>(local_buffer.addr) + region.local_offset);
-    entry.target_id = remote_handle;
-    entry.target_offset = remote_buffer.addr + region.remote_offset;
-    entry.advise_retry_cnt = 0;
-    entries.emplace_back(std::move(entry));
+      TransferRequest entry;
+      entry.opcode = opcode;
+      entry.length = region.length;
+      entry.source = reinterpret_cast<void*>(
+          reinterpret_cast<char*>(local_buffer.addr) + local_off);
+      entry.target_id = remote_handle;
+      entry.target_offset = remote_buffer.addr + remote_off;
+      entry.advise_retry_cnt = 0;
+      entries.emplace_back(std::move(entry));
+    }
   }
 
   *requests = std::move(entries);
@@ -419,6 +439,9 @@ bool MooncakeTransferEngineCore::initialize(uint16_t listen_port,
   }
 
   brpc::ServerOptions options;
+  if (Platform::is_musa()) {
+    options.num_threads = 8;
+  }
   if (server_.Start(listen_port_, &options) != 0) {
     LOG(ERROR) << "Fail to start Brpc rpc server on port " << listen_port_;
     return false;
@@ -1199,6 +1222,25 @@ bool MooncakeTransferEngine::link_sessions(
       }
     }
   }
+  std::vector<std::shared_ptr<const ReshardPlanTemplate>> incoming_plans(
+      remote_manifests.size());
+  if (Platform::is_musa()) {
+    for (size_t index : selected_set) {
+      ReshardPlanTemplate incoming_plan;
+      const Status plan_status =
+          planner.build_outgoing_plan(remote_manifests[index],
+                                      *local_manifest,
+                                      &incoming_plan,
+                                      /*include_replicas=*/true);
+      if (!plan_status.ok()) {
+        LOG(ERROR) << "Failed to build incoming cache transfer plan from "
+                   << remote_addrs[index] << ": " << plan_status.message();
+        return false;
+      }
+      incoming_plans[index] =
+          std::make_shared<ReshardPlanTemplate>(std::move(incoming_plan));
+    }
+  }
   bool linked = true;
   for (size_t index = 0; index < remote_manifests.size(); ++index) {
     const bool active = selected_set.find(index) != selected_set.end();
@@ -1240,6 +1282,12 @@ bool MooncakeTransferEngine::link_sessions(
     LocalCachePeer cache_peer;
     cache_peer.local_manifest = *local_manifest;
     cache_peer.remote_manifest = remote_manifests[index];
+    if (Platform::is_musa()) {
+      cache_peer.mode = selected_set.find(index) != selected_set.end()
+                            ? CachePeerMode::ACTIVE
+                            : CachePeerMode::PLAN_ONLY;
+      cache_peer.incoming_plan = std::move(incoming_plans[index]);
+    }
     cache_peers_[remote_addrs[index]] = std::move(cache_peer);
   }
   return true;

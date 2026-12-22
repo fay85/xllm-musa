@@ -31,7 +31,26 @@ struct ByteRegion {
   uint64_t remote_buffer_id = 0;
   uint64_t remote_offset = 0;
   uint64_t length = 0;
+  uint64_t repeat_count = 1;
+  uint64_t local_stride = 0;
+  uint64_t remote_stride = 0;
 };
+
+inline uint64_t byte_region_repeats(const ByteRegion& region) {
+  return region.repeat_count == 0 ? 1 : region.repeat_count;
+}
+
+inline uint64_t byte_region_payload_bytes(const ByteRegion& region) {
+  return byte_region_repeats(region) * region.length;
+}
+
+inline uint64_t byte_region_remote_span(const ByteRegion& region) {
+  const uint64_t repeats = byte_region_repeats(region);
+  if (repeats <= 1) {
+    return region.length;
+  }
+  return (repeats - 1) * region.remote_stride + region.length;
+}
 
 struct StridedRegionTemplate {
   CacheNamespace cache_namespace = CacheNamespace::MAIN;
@@ -134,7 +153,8 @@ class RequestRegionBinder final {
               const std::vector<KVTransferMapping>& mappings,
               CacheNamespace cache_namespace,
               int64_t layer_id,
-              std::vector<ByteRegion>* regions) const;
+              std::vector<ByteRegion>* regions,
+              bool compact_strided_repeats = false) const;
 
   Status bind_explicit(const ReshardPlanTemplate& plan,
                        const std::vector<ExplicitResourceMapping>& mappings,

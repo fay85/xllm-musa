@@ -17,6 +17,9 @@ limitations under the License.
 
 #include <torch_musa/csrc/distributed/ProcessGroupMCCL.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -48,7 +51,10 @@ class ProcessGroupImpl : public ProcessGroup {
       rank = local_rank;
     }
 
-    auto store = init_mccl(rank, rank_size, port, host, group_name);
+    store_ = init_mccl(rank, rank_size, port, host, group_name);
+    group_name_ = group_name;
+    local_rank_ = rank;
+    rank_size_ = rank_size;
     // Only the tp_group all-reduce path consumes a custom AR from this generic
     // constructor; other groups (world_group, moe_tp_group, ...) would only
     // waste the IPC shared memory and store keys that init() allocates.
@@ -56,10 +62,10 @@ class ProcessGroupImpl : public ProcessGroup {
       if (util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE",
                              /*default_value=*/false)) {
         dsv41_custom_all_reduce_ = std::make_unique<Dsv41MusaCustomAllReduce>(
-            rank, rank_size, group_name, device, store);
+            rank, rank_size, group_name, device, store_);
       } else {
         custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
-            rank, rank_size, group_name, device, store);
+            rank, rank_size, group_name, device, store_);
       }
     }
   }
@@ -75,12 +81,15 @@ class ProcessGroupImpl : public ProcessGroup {
                    const std::string& group_name,
                    const torch::Device& device)
       : ProcessGroup(global_rank, world_size, device) {
-    auto store = init_mccl(local_rank, rank_size, port, host, group_name);
+    store_ = init_mccl(local_rank, rank_size, port, host, group_name);
+    group_name_ = group_name;
+    local_rank_ = local_rank;
+    rank_size_ = rank_size;
     // Explicit CP ranks take this constructor. Prefill PCP broadcasts and
     // allgathers on cp_group, and those collectives use this all-reduce.
     if (group_name == "cp_group") {
       custom_all_reduce_ = std::make_unique<MusaCustomAllReduce>(
-          local_rank, rank_size, group_name, device, store);
+          local_rank, rank_size, group_name, device, store_);
     }
   }
 
@@ -195,6 +204,52 @@ class ProcessGroupImpl : public ProcessGroup {
     return false;
   }
 
+  bool try_broadcast_host_metadata(torch::Tensor& tensor,
+                                   int32_t root_rank) override {
+    broadcast_host_metadata(tensor, root_rank);
+    return true;
+  }
+
+  void broadcast_host_metadata(torch::Tensor& tensor, int32_t root_rank) {
+    CHECK(store_ != nullptr) << "Host metadata broadcast requires a store";
+    CHECK(tensor.device().is_cpu() && tensor.is_contiguous());
+    CHECK_GE(root_rank, 0);
+    CHECK_LT(root_rank, rank_size_);
+    constexpr auto timeout = std::chrono::seconds(30);
+    const uint64_t sequence = ++host_metadata_sequence_;
+    const std::string prefix = "xllm_host_metadata/" + group_name_ + "/" +
+                               std::to_string(sequence) + "/";
+    const std::string payload_key = prefix + "data";
+    if (local_rank_ != root_rank) {
+      store_->wait({payload_key}, timeout);
+      const auto payload = store_->get(payload_key);
+      CHECK_EQ(payload.size(), tensor.nbytes())
+          << "Host metadata byte size mismatch";
+      std::memcpy(tensor.data_ptr(), payload.data(), payload.size());
+      store_->set(prefix + std::to_string(local_rank_),
+                  std::vector<uint8_t>{1});
+      return;
+    }
+
+    const auto* bytes = static_cast<const uint8_t*>(tensor.const_data_ptr());
+    store_->set(payload_key,
+                std::vector<uint8_t>(bytes, bytes + tensor.nbytes()));
+    std::vector<std::string> ack_keys;
+    ack_keys.reserve(std::max<int32_t>(0, rank_size_ - 1));
+    for (int32_t rank = 0; rank < rank_size_; ++rank) {
+      if (rank != root_rank) {
+        ack_keys.emplace_back(prefix + std::to_string(rank));
+      }
+    }
+    if (!ack_keys.empty()) {
+      store_->wait(ack_keys, timeout);
+      for (const auto& key : ack_keys) {
+        store_->deleteKey(key);
+      }
+    }
+    store_->deleteKey(payload_key);
+  }
+
  private:
   // Shared MCCL ProcessGroup + store setup used by both constructors. The only
   // per-constructor differences are how local_rank is resolved (the caller
@@ -224,6 +279,11 @@ class ProcessGroupImpl : public ProcessGroup {
     return store;
   }
 
+  c10::intrusive_ptr<c10d::Store> store_;
+  std::string group_name_;
+  int32_t local_rank_ = 0;
+  int32_t rank_size_ = 1;
+  std::atomic<uint64_t> host_metadata_sequence_{0};
   std::unique_ptr<MusaCustomAllReduce> custom_all_reduce_;
   std::unique_ptr<Dsv41MusaCustomAllReduce> dsv41_custom_all_reduce_;
 };

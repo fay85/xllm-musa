@@ -183,12 +183,12 @@ folly::SemiFuture<bool> RemoteWorker::pull_kv_blocks_async(
     const std::string& rpc_attempt_id) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
-  threadpool_.schedule([this,
-                        src_cluster_id,
-                        src_addr,
-                        mappings,
-                        rpc_attempt_id,
-                        promise = std::move(promise)]() mutable {
+  copy_threadpool_.schedule([this,
+                             src_cluster_id,
+                             src_addr,
+                             mappings,
+                             rpc_attempt_id,
+                             promise = std::move(promise)]() mutable {
     if (!channel_->pull_kv_blocks(
             src_cluster_id, src_addr, mappings, rpc_attempt_id)) {
       LOG(ERROR) << "PullKVCache failed";

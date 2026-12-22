@@ -43,6 +43,7 @@ limitations under the License.
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/kv_shard_batch_metadata.h"
 #include "core/runtime/decode_graph_bucket.h"
+#include "core/runtime/musa_pcp_helpers.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/runtime/py_input_batch.h"
 #include "core/util/pybind_helper.h"
@@ -426,6 +427,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   if (decode_host_kv_blocks_ > 0 && !sequence_ids.empty()) {
     execution_kwargs["dsa_offload_sequence_ids"] = py::cast(sequence_ids);
   }
+  musa_pcp::ScopedMusaPcpStepConfigGuard pcp_step_guard(params);
   py::object py_output = py_executor_.attr("execute")(
       execution_tokens,
       positions_arg,

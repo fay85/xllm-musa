@@ -64,6 +64,7 @@ cc_library(
     json_object_decode_adapter.h
     speculative_worker_impl.h
     mtp_worker_impl.h
+    musa_pcp_helpers.h
     suffix_worker_impl.h
     eagle3_worker_impl.h
     dflash_worker_impl.h
@@ -112,6 +113,8 @@ cc_library(
     json_object_decode_adapter.cpp
     speculative_worker_impl.cpp
     mtp_worker_impl.cpp
+    $<$<BOOL:${USE_MUSA}>:musa_pcp_helpers.cpp>
+    $<$<NOT:$<BOOL:${USE_MUSA}>>:musa_pcp_helpers_stub.cpp>
     suffix_worker_impl.cpp
     eagle3_worker_impl.cpp
     dflash_worker_impl.cpp

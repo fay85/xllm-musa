@@ -635,6 +635,10 @@ py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
 #endif
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
   d["instance_role"] = DisaggPDConfig::get_instance().instance_role();
+  d["enable_prefix_cache"] =
+      KVCacheConfig::get_instance().enable_prefix_cache();
+  d["max_tokens_per_chunk_for_prefill"] =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
   d["enable_eplb"] = EPLBConfig::get_instance().enable_eplb();
   const auto& multimodal_config = MultimodalConfig::get_instance();
   d["use_ctc"] = multimodal_config.use_ctc();
@@ -855,6 +859,17 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
 torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
                                  const torch::Tensor& seleted_idxes,
                                  torch::Tensor& out_hidden) {
+  if (Platform::is_musa() && seleted_idxes.defined()) {
+    torch::NoGradGuard no_grad;
+    py::gil_scoped_acquire gil;
+    if (py::hasattr(py_model_, "select_hidden_rows")) {
+      py::object selected_obj =
+          py_model_.attr("select_hidden_rows")(hidden_states, seleted_idxes);
+      out_hidden = selected_obj.cast<torch::Tensor>();
+      return py_model_.attr("compute_logits")(selected_obj, py::none())
+          .cast<torch::Tensor>();
+    }
+  }
   // Expose the selected hidden rows for the speculative-decode (MTP) draft
   // input, and project via lm_head on those already-selected rows so Python's
   // compute_logits does not do the same index_select a second time.

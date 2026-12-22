@@ -554,6 +554,11 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
 
 torch::Tensor query_cast_fp8_e4m3(const torch::Tensor& query);
 
+bool multi_tensor_pack_bytes(const std::vector<torch::Tensor>& srcs,
+                             torch::Tensor& packed_dst);
+bool multi_tensor_unpack_bytes(const torch::Tensor& packed_src,
+                               const std::vector<torch::Tensor>& dsts);
+
 std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache,
@@ -593,6 +598,28 @@ void partial_rotary_embedding_inplace(torch::Tensor& positions,
                                       int64_t head_size,
                                       int64_t rotary_dim,
                                       bool is_neox);
+
+struct MusaPcpStepConfig {
+  bool skip_pcp_gather = false;
+  bool pcp_input_is_sharded = false;
+  bool defer_pcp_state_sync = false;
+  bool is_final_prefill_chunk = false;
+  std::vector<int64_t> selected_token_idxes;
+};
+
+const MusaPcpStepConfig& get_musa_pcp_step_config();
+
+class ScopedMusaPcpStepConfig {
+ public:
+  explicit ScopedMusaPcpStepConfig(MusaPcpStepConfig config);
+  ~ScopedMusaPcpStepConfig();
+
+  ScopedMusaPcpStepConfig(const ScopedMusaPcpStepConfig&) = delete;
+  ScopedMusaPcpStepConfig& operator=(const ScopedMusaPcpStepConfig&) = delete;
+
+ private:
+  MusaPcpStepConfig previous_;
+};
 
 torch::Tensor gemm_fp8_nt_groupwise(
     const torch::Tensor& a,

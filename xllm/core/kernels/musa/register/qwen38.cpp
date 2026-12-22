@@ -22,6 +22,7 @@ limitations under the License.
 #include <cmath>
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "core/kernels/musa/gdn_ops.h"
@@ -29,6 +30,16 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+bool multi_tensor_pack_bytes_op(const std::vector<torch::Tensor>& srcs,
+                                torch::Tensor packed_dst) {
+  return kernel::musa::multi_tensor_pack_bytes(srcs, packed_dst);
+}
+
+bool multi_tensor_unpack_bytes_op(const torch::Tensor& packed_src,
+                                  const std::vector<torch::Tensor>& dsts) {
+  return kernel::musa::multi_tensor_unpack_bytes(packed_src, dsts);
+}
 
 std::tuple<torch::Tensor, torch::Tensor> musa_gdn_prefill_op(
     const torch::Tensor& q,
@@ -132,9 +143,36 @@ torch::Tensor fp8_block_gemm_nt_op(const torch::Tensor& a,
       a, b, a_scale, b_scale, out.scalar_type(), out);
 }
 
+std::tuple<bool, bool, bool, bool, std::vector<int64_t>>
+musa_pcp_step_config_op() {
+  const auto& cfg = kernel::musa::get_musa_pcp_step_config();
+  return std::make_tuple(cfg.skip_pcp_gather,
+                         cfg.pcp_input_is_sharded,
+                         cfg.defer_pcp_state_sync,
+                         cfg.is_final_prefill_chunk,
+                         cfg.selected_token_idxes);
+}
+
 }  // namespace
 
 namespace kernel::musa {
+
+namespace {
+thread_local MusaPcpStepConfig g_musa_pcp_step_config;
+}  // namespace
+
+const MusaPcpStepConfig& get_musa_pcp_step_config() {
+  return g_musa_pcp_step_config;
+}
+
+ScopedMusaPcpStepConfig::ScopedMusaPcpStepConfig(MusaPcpStepConfig config)
+    : previous_(std::move(g_musa_pcp_step_config)) {
+  g_musa_pcp_step_config = std::move(config);
+}
+
+ScopedMusaPcpStepConfig::~ScopedMusaPcpStepConfig() {
+  g_musa_pcp_step_config = std::move(previous_);
+}
 
 void register_qwen38_def(torch::Library& m) {
   m.def("musa_gdn_prefill_supported(int num_q_heads, int num_v_heads) -> bool",
@@ -148,15 +186,28 @@ void register_qwen38_def(torch::Library& m) {
       "per_token_group_quant_fp8(Tensor input, int group_size) -> "
       "(Tensor, Tensor)");
   m.def(
+      "multi_tensor_pack_bytes(Tensor[] srcs, Tensor(a!) packed_dst) -> bool");
+  m.def(
+      "multi_tensor_unpack_bytes(Tensor packed_src, Tensor(a!)[] dsts) -> "
+      "bool");
+  m.def(
       "fp8_block_gemm_nt(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, "
       "Tensor(a!) out) -> Tensor(a!)");
+  m.def("musa_pcp_step_config() -> (bool, bool, bool, bool, int[])");
 }
 
 void register_qwen38_impl(torch::Library& m) {
+  m.impl("multi_tensor_pack_bytes", TORCH_FN(xllm::multi_tensor_pack_bytes_op));
+  m.impl("multi_tensor_unpack_bytes",
+         TORCH_FN(xllm::multi_tensor_unpack_bytes_op));
   m.impl("musa_gdn_prefill", TORCH_FN(xllm::musa_gdn_prefill_op));
   m.impl("fp8_block_gemm_nt", TORCH_FN(xllm::fp8_block_gemm_nt_op));
   m.impl("per_token_group_quant_fp8",
          TORCH_FN(xllm::kernel::musa::per_token_group_quant_fp8));
+}
+
+void register_qwen38_composite(torch::Library& m) {
+  m.impl("musa_pcp_step_config", TORCH_FN(xllm::musa_pcp_step_config_op));
 }
 
 }  // namespace kernel::musa

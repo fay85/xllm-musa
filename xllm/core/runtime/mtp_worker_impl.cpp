@@ -64,6 +64,7 @@ limitations under the License.
 #include "core/layers/common/dsa_topk_share_plan.h"
 #include "core/platform/platform.h"
 #include "core/runtime/json_object_decode_adapter.h"
+#include "core/runtime/musa_pcp_helpers.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/speculative_worker_impl.h"
 #if defined(USE_MUSA)
@@ -871,6 +872,13 @@ void MTPWorkerImpl::on_draft_model_loaded(const std::string&) {
 #endif
 }
 
+void MTPWorkerImpl::prepare_work_before_execute(const ForwardInput& input,
+                                                ForwardInput& processed_input) {
+  SpeculativeWorkerImpl::prepare_work_before_execute(input, processed_input);
+  musa_pcp::populate_musa_pcp_selected_token_idxes(
+      input, parallel_args_, processed_input);
+}
+
 bool MTPWorkerImpl::owns_npu_parallel_input_prepare() const { return false; }
 
 void MTPWorkerImpl::drain_pending_draft_contexts() {
@@ -1003,9 +1011,25 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   ForwardInput target_prepared;
   ForwardInput draft_prepared;
 
+  bool skip_pcp_gather = false;
+  std::vector<int64_t> pcp_selected_idxes_host;
+  bool is_final_prefill_chunk = false;
+  const ForwardInput* target_run_input = &input;
+  std::optional<ForwardInput> musa_target_input;
+  if (Platform::is_musa()) {
+    musa_target_input.emplace(input);
+    musa_pcp::configure_musa_pcp_prefill_target(input,
+                                                parallel_args_,
+                                                *musa_target_input,
+                                                &skip_pcp_gather,
+                                                &pcp_selected_idxes_host,
+                                                &is_final_prefill_chunk);
+    target_run_input = &*musa_target_input;
+  }
   // run the target model to get first token and hidden states
   ForwardOutput output =
-      run_forward(*impl_, input, *prepare_stream_, target_prepared).value();
+      run_forward(*impl_, *target_run_input, *prepare_stream_, target_prepared)
+          .value();
   COUNTER_ADD(speculative_execution_latency_seconds_target,
               target_timer.elapsed_seconds());
   if (!output.sample_output.embeddings.defined() &&
@@ -1021,26 +1045,53 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   auto& embeddings = output.sample_output.embeddings;
   check_draft_input_embedding(embeddings, "prefill");
 
+  if (Platform::is_musa() && parallel_args_.cp_size() > 1 &&
+      !input.input_params.meta.is_graph_warmup) {
+    prefill_input.sampling_params.selected_token_idxes = torch::Tensor();
+  }
+
+  const bool has_selected_tokens =
+      input.sampling_params.selected_token_idxes.defined();
+  torch::Tensor sampled_tokens_host;
   {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    prefill_input.wait_for_metadata(*compute_stream_);
     // Target prefill seeds the MTP decode cache. Under orthogonal CP x TP each
     // CP shard samples independently unless this token is synchronized across
     // both axes; caching divergent tokens makes the first decode input disagree
     // with the non-driver CP shard's DecodeState.
-    synchronize_speculative_tokens(
-        output.sample_output.next_tokens,
-        get_optimization_config().enable_spec_token_broadcast &&
-            input.sampling_params.sampling_mode != SamplingMode::GREEDY);
-    if (embeddings.defined()) {
-      prefill_input.input_params.embedding.input_embedding = embeddings.clone();
+    if (get_optimization_config().enable_spec_token_broadcast &&
+        input.sampling_params.sampling_mode != SamplingMode::GREEDY) {
+      if (!musa_pcp::try_broadcast_musa_prefill_tokens_host(
+              parallel_args_,
+              *compute_stream_,
+              output.sample_output.next_tokens,
+              sampled_tokens_host)) {
+        synchronize_speculative_tokens(output.sample_output.next_tokens, true);
+      }
     }
+    if (embeddings.defined()) {
+      const bool need_clone =
+          !Platform::is_musa() ||
+          (has_selected_tokens &&
+           !output.sample_output.selected_embeddings.defined());
+      prefill_input.input_params.embedding.input_embedding =
+          need_clone ? embeddings.clone() : std::move(embeddings);
+    }
+    musa_pcp::configure_musa_pcp_prefill_draft(skip_pcp_gather,
+                                               is_final_prefill_chunk,
+                                               pcp_selected_idxes_host,
+                                               prefill_input);
     if (output.sample_output.next_tokens.defined()) {
       replace_host_token_placeholders(prefill_input,
                                       -1,
-                                      output.sample_output.next_tokens,
+                                      sampled_tokens_host.defined()
+                                          ? sampled_tokens_host
+                                          : output.sample_output.next_tokens,
                                       prefill_input.token_ids.options());
     }
-    if (embeddings.defined() || output.sample_output.next_tokens.defined()) {
+    if (prefill_input.input_params.embedding.input_embedding.defined() ||
+        output.sample_output.next_tokens.defined()) {
       record_current_metadata_ready_event(prefill_input, *compute_stream_);
     }
   }
@@ -1067,7 +1118,9 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
             ->write_prefill_target_context(
                 input.input_params.embedding.embedding_ids,
                 input.input_params.embedding.request_ids,
-                output.sample_output.next_tokens,
+                sampled_tokens_host.defined()
+                    ? sampled_tokens_host
+                    : output.sample_output.next_tokens,
                 target_hidden,
                 input.sampling_params.selected_token_idxes,
                 input.positions)

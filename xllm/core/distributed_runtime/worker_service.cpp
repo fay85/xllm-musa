@@ -30,6 +30,7 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -48,6 +49,7 @@ limitations under the License.
 #include "core/framework/kv_cache_transfer/host_transfer/transfer.h"
 #include "core/framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "core/framework/speculative/metrics.h"
+#include "core/platform/platform.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/params_utils.h"
 #include "framework/kv_cache/kv_cache_shape.h"
@@ -55,6 +57,7 @@ limitations under the License.
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
+#include "platform/cuda/device_capture_lock.h"
 #include "util/env_var.h"
 #include "util/timer.h"
 #include "worker.pb.h"
@@ -601,7 +604,7 @@ void WorkerService::PullKVCache(::google::protobuf::RpcController* controller,
                                 const proto::PullKVCacheRequest* req,
                                 proto::Status* resp,
                                 ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
+  copy_threadpool_->schedule([this, controller, req, resp, done]() mutable {
     brpc::ClosureGuard done_guard(done);
     std::vector<KVTransferMapping> mappings;
     mappings.reserve(req->mappings_size());
@@ -1178,6 +1181,12 @@ void WorkerService::GetLastStepResult(
           }
         };
 
+        std::optional<std::shared_lock<std::shared_mutex>> capture_lock;
+        if (Platform::is_musa()) {
+          capture_lock.emplace(
+              ::xllm::cuda::DeviceCaptureLock::get_instance().get_read_lock(
+                  device_.index()));
+        }
         if (use_default_stream) {
           copy_output_to_host();
         } else {
@@ -1193,6 +1202,7 @@ void WorkerService::GetLastStepResult(
                                     : output_stream_->synchronize();
         CHECK_EQ(sync_status, 0)
             << "Failed to synchronize the last step result stream";
+        capture_lock.reset();
         // Cast to float32 only after D2H DMA completes on host buffers.
         embeddings = safe_to(embeddings, torch::kFloat32);
         out_logprobs = safe_to(out_logprobs, torch::kFloat32);

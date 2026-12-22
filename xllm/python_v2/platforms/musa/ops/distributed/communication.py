@@ -38,7 +38,7 @@ def _device_key(device: torch.device | str) -> str:
 
 
 def register_group(name: str, group: dist.ProcessGroup, *, device: torch.device | str) -> None:
-    if name not in {"tp", "dp"}:
+    if name not in {"tp", "dp", "cp"}:
         raise ValueError(f"Unsupported MUSA group: {name}")
     key = (name, _device_key(device))
     if key in _GROUPS and _GROUPS[key] is not group:
@@ -48,6 +48,33 @@ def register_group(name: str, group: dist.ProcessGroup, *, device: torch.device 
 
 def tp_group(device: torch.device | str) -> dist.ProcessGroup:
     return _group("tp", device)
+
+
+def cp_group(device: torch.device | str) -> dist.ProcessGroup:
+    return _group("cp", device)
+
+
+def has_cp_group(device: torch.device | str) -> bool:
+    return ("cp", _device_key(device)) in _GROUPS
+
+
+def cp_broadcast(
+    tensor: torch.Tensor,
+    src_rank: int,
+    *,
+    device: torch.device | str | None = None,
+    async_op: bool = False,
+) -> dist.Work | None:
+    group = cp_group(tensor.device if device is None else device)
+    global_src = dist.get_global_rank(group, src_rank)
+    return dist.broadcast(tensor, src=global_src, group=group, async_op=async_op)
+
+
+def cp_all_gather(local: torch.Tensor, *, device: torch.device | str | None = None) -> torch.Tensor:
+    group = cp_group(local.device if device is None else device)
+    outputs = [torch.empty_like(local) for _ in range(group.size())]
+    dist.all_gather(outputs, local.contiguous(), group=group)
+    return torch.stack(outputs, dim=0)
 
 
 def _group(name: str, device: torch.device | str) -> dist.ProcessGroup:
