@@ -16,6 +16,8 @@ limitations under the License.
 
 #include "request_params.h"
 
+#include <cmath>
+#include <cstdint>
 #include <type_traits>
 
 #include "core/common/global_flags.h"
@@ -66,7 +68,8 @@ void apply_beam_search_logprobs_default(
   }
 }
 
-nlohmann::json proto_struct_to_json(const google::protobuf::Struct& pb_struct);
+nlohmann::json proto_struct_to_json(const google::protobuf::Struct& pb_struct,
+                                    bool tool_schema = false);
 
 // Handle tool_choice conversion from Anthropic format to internal format
 std::string handle_tool_choice(
@@ -117,7 +120,8 @@ std::vector<JsonTool> handle_tools(
 
     // Convert input_schema to JSON
     if (tool.has_input_schema()) {
-      json_tool.function.parameters = proto_struct_to_json(tool.input_schema());
+      json_tool.function.parameters =
+          proto_struct_to_json(tool.input_schema(), true);
     } else {
       json_tool.function.parameters = nlohmann::json::object();
     }
@@ -257,25 +261,37 @@ RequestParams::RequestParams(const proto::CompletionRequest& request,
 
 namespace {
 
-nlohmann::json proto_value_to_json(const google::protobuf::Value& pb_value);
+nlohmann::json proto_value_to_json(const google::protobuf::Value& pb_value,
+                                   bool tool_schema);
 
-nlohmann::json proto_struct_to_json(const google::protobuf::Struct& pb_struct) {
+nlohmann::json proto_struct_to_json(const google::protobuf::Struct& pb_struct,
+                                    bool tool_schema) {
   nlohmann::json result = nlohmann::json::object();
 
   for (const auto& field : pb_struct.fields()) {
-    result[field.first] = proto_value_to_json(field.second);
+    result[field.first] = proto_value_to_json(field.second, tool_schema);
   }
 
   return result;
 }
 
-nlohmann::json proto_value_to_json(const google::protobuf::Value& pb_value) {
+nlohmann::json proto_value_to_json(const google::protobuf::Value& pb_value,
+                                   bool tool_schema) {
   switch (pb_value.kind_case()) {
     case google::protobuf::Value::kNullValue:
       return nlohmann::json(nullptr);
 
-    case google::protobuf::Value::kNumberValue:
-      return nlohmann::json(pb_value.number_value());
+    case google::protobuf::Value::kNumberValue: {
+      // Struct erases the original integer/float distinction. Use canonical
+      // integers for safe integral schema values so template serialization
+      // does not add a spurious ".0" to every integer enum or constraint.
+      const double n = pb_value.number_value();
+      if (tool_schema && std::abs(n) < 0x1p53 && std::trunc(n) == n &&
+          !(n == 0 && std::signbit(n))) {
+        return static_cast<int64_t>(n);
+      }
+      return n;
+    }
 
     case google::protobuf::Value::kStringValue:
       return nlohmann::json(pb_value.string_value());
@@ -284,13 +300,13 @@ nlohmann::json proto_value_to_json(const google::protobuf::Value& pb_value) {
       return nlohmann::json(pb_value.bool_value());
 
     case google::protobuf::Value::kStructValue:
-      return proto_struct_to_json(pb_value.struct_value());
+      return proto_struct_to_json(pb_value.struct_value(), tool_schema);
 
     case google::protobuf::Value::kListValue: {
       nlohmann::json array = nlohmann::json::array();
       const auto& list = pb_value.list_value();
       for (const auto& item : list.values()) {
-        array.push_back(proto_value_to_json(item));
+        array.push_back(proto_value_to_json(item, tool_schema));
       }
       return array;
     }
@@ -317,7 +333,7 @@ std::vector<xllm::JsonTool> parse_tools_from_proto(
 
     if (proto_function.has_parameters()) {
       json_tool.function.parameters =
-          proto_struct_to_json(proto_function.parameters());
+          proto_struct_to_json(proto_function.parameters(), true);
     } else {
       json_tool.function.parameters = nlohmann::json::object();
     }

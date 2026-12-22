@@ -42,6 +42,33 @@ class ScopedJsonObjectOutput final {
   bool previous_;
 };
 
+TEST(RequestParamsTest, ToolSchemaUsesSafeIntegersAndLeavesKwargsAlone) {
+  proto::MMChatRequest request;
+  auto* function = request.add_tools()->mutable_function();
+  function->set_name("lookup");
+  auto* schema = function->mutable_parameters();
+  auto* items = (*schema->mutable_fields())["enum"].mutable_list_value();
+  for (const double n : {-2.0, 0.0, 1.5, 0x1p53, -0.0}) {
+    items->add_values()->set_number_value(n);
+  }
+  auto* field = (*schema->mutable_fields())["field"].mutable_struct_value();
+  (*field->mutable_fields())["maxLength"].set_number_value(12);
+  (*request.mutable_chat_template_kwargs()->mutable_fields())["scale"]
+      .set_number_value(2.0);
+
+  RequestParams params(request, "", "");
+  ASSERT_EQ(params.tools.size(), 1u);
+  const auto& json = params.tools.front().function.parameters;
+  EXPECT_EQ(json.at("field").dump(), R"({"maxLength":12})");
+  const auto& values = json.at("enum");
+  EXPECT_EQ(values.at(0).dump(), "-2");
+  EXPECT_EQ(values.at(1).dump(), "0");
+  EXPECT_EQ(values.at(2).dump(), "1.5");
+  EXPECT_TRUE(values.at(3).is_number_float());
+  EXPECT_EQ(values.at(4).dump(), "-0.0");
+  EXPECT_TRUE(params.chat_template_kwargs.at("scale").is_number_float());
+}
+
 TEST(RequestParamsTest, IncludeStopStringInOutputDefaultsToFalse) {
   RequestParams completion_params(proto::CompletionRequest(), "", "");
   RequestParams chat_params(proto::ChatRequest(), "", "");
