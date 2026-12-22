@@ -410,6 +410,10 @@ class Sequence final {
     decoder_.enable_checking_prefill_token();
   }
 
+  // PD transfers the same stop sequences and inclusion policy to Decode.
+  // The first token is committed here; its text may still be withheld on P.
+  void resume_after_streamed_prefill();
+
   // get all generated token IDs (excluding prompt tokens)
   Slice<int32_t> get_generated_tokens() const;
 

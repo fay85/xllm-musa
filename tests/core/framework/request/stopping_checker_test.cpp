@@ -73,6 +73,24 @@ TEST(StoppingCheckerTest, StopTokensStopWhenEosNotIgnored) {
             FinishReason::STOP);
 }
 
+TEST(StoppingCheckerTest, OverlapDoesNotHideMatchedSuffix) {
+  StoppingChecker checker(2, 0, 2, false, {}, {{}, {4, 5}});
+  for (size_t pending = 0; pending <= 2; ++pending) {
+    std::vector<int32_t> tokens = {1, 4, 5};
+    tokens.insert(tokens.end(), pending, -1);
+    size_t withheld = 0;
+    EXPECT_EQ(checker.check(tokens, 1, &withheld), FinishReason::STOP);
+    EXPECT_EQ(withheld, 2u);
+  }
+  size_t withheld = 1;
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 4, -1}, 1, &withheld),
+            FinishReason::NONE);
+  EXPECT_EQ(withheld, 0u);
+  EXPECT_EQ(checker.check(std::vector<int32_t>{1, 4, 6, -1}, 1, &withheld),
+            FinishReason::LENGTH);
+  EXPECT_EQ(withheld, 0u);
+}
+
 TEST(StoppingCheckerTest, IgnoreEosStillStopsOnStopSequence) {
   // stop sequences come from the request's `stop` field, independent of
   // ignore_eos, so they keep stopping generation.

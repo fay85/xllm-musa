@@ -191,12 +191,19 @@ VLMMaster::VLMMaster(const Options& options)
                                            options_.max_processor_cache_items(),
                                            engine_->tokenizer_args());
 
-  request_factory_ = std::make_unique<VLMRequestFactory>(processor_.get(),
-                                                         chat_template_.get(),
-                                                         tokenizer_.get(),
-                                                         &model_args_,
-                                                         &options_,
-                                                         get_rate_limiter());
+  request_factory_ = std::make_unique<VLMRequestFactory>(
+      processor_.get(),
+      chat_template_.get(),
+      tokenizer_.get(),
+      &model_args_,
+      &options_,
+      get_rate_limiter(),
+      [](const std::vector<RequestOutput>& outputs) {
+        for (const auto& output : outputs) {
+          output.log_request_status();
+        }
+        return XServiceClient::get_instance()->generations(outputs);
+      });
 
   // Each thread clones the tokenizer on first use, about half a second for a
   // large tokenizer.json. Pay that while the pool starts, not on a request.

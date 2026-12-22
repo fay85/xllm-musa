@@ -1112,6 +1112,19 @@ void DisaggPDScheduler::prefill_send_first_generation_for_requests(
         auto* token = gen->mutable_tokens()->Add();
         token->set_token_id(
             request->sequences()[0]->first_token().value().token_id);
+        if (VLOG_IS_ON(1)) {
+          const auto& seq = *request->sequences()[0];
+          const auto prompt_end = seq.num_prompt_tokens();
+          if (prompt_end >= 2) {
+            VLOG(1) << "[PD_PROMPT_PROBE] request=" << request->request_id()
+                    << " xid=" << request->x_request_id()
+                    << " prompt=" << prompt_end
+                    << " cached=" << num_cached_tokens
+                    << " suffix=" << seq.tokens()[prompt_end - 2] << ","
+                    << seq.tokens()[prompt_end - 1]
+                    << " first=" << token->token_id();
+          }
+        }
         token->set_time_to_first_token_latency_seconds(
             request->sequences()[0]->time_to_first_token_latency_seconds());
         if (request->sequences()[0]
@@ -1712,10 +1725,6 @@ void DisaggPDScheduler::decode_recv_first_generation_async(
       first_token.top_logprobs = top_logprobs;
     }
   }
-  if (request->state().stream) {
-    sequence->enable_checking_prefill_token();
-  }
-
   restore_disaggregated_latency(request.get(),
                                 time_to_first_token_latency_seconds,
                                 upstream_elapsed_seconds);
@@ -1727,6 +1736,9 @@ void DisaggPDScheduler::decode_recv_first_generation_async(
     sequence->update_last_step_token(first_token);
   } else {
     sequence->append_token(first_token);
+  }
+  if (request->state().stream) {
+    sequence->resume_after_streamed_prefill();
   }
   const double prepare_seconds = receive_timer->elapsed_seconds();
 

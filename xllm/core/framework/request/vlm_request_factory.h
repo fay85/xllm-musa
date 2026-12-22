@@ -55,7 +55,8 @@ class VLMRequestFactory final {
                     const Tokenizer* tokenizer,
                     const ModelArgs* model_args,
                     const Options* options,
-                    RateLimiter* rate_limiter);
+                    RateLimiter* rate_limiter,
+                    OutputsFunc rpc_response_handler = {});
 
   // completion: a text prompt plus already-decoded multimodal data.
   std::shared_ptr<Request> create(std::string prompt,
@@ -95,6 +96,7 @@ class VLMRequestFactory final {
   const ModelArgs* model_args_ = nullptr;
   const Options* options_ = nullptr;
   RateLimiter* rate_limiter_ = nullptr;
+  OutputsFunc rpc_response_handler_;
 };
 
 }  // namespace xllm

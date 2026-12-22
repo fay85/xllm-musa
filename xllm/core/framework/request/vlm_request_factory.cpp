@@ -152,13 +152,15 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
                                      const Tokenizer* tokenizer,
                                      const ModelArgs* model_args,
                                      const Options* options,
-                                     RateLimiter* rate_limiter)
+                                     RateLimiter* rate_limiter,
+                                     OutputsFunc rpc_response_handler)
     : processor_(processor),
       chat_template_(chat_template),
       tokenizer_(tokenizer),
       model_args_(model_args),
       options_(options),
-      rate_limiter_(rate_limiter) {
+      rate_limiter_(rate_limiter),
+      rpc_response_handler_(std::move(rpc_response_handler)) {
   CHECK(processor_ != nullptr);
   CHECK(chat_template_ != nullptr);
   CHECK(tokenizer_ != nullptr);
@@ -268,6 +270,21 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
         }
         return statuses;
       };
+  // The gateway submits remote media over HTTP but expects all generated
+  // tokens on the service RPC. A local HTTP delta is invisible to the gateway
+  // and Decode skips the first complete token already published by Prefill.
+  // The batch processor may use any one request's callback for a mixed batch.
+  if (options_->enable_service_routing() && !sp.service_request_id.empty() &&
+      !sp.source_xservice_addr.empty() && rpc_response_handler_) {
+    outputs_callback = rpc_response_handler_;
+    // Failed scheduled requests bypass batching. Keep the HTTP call alive
+    // until handoff and send the failure over the same RPC as normal deltas.
+    callback = [handler = rpc_response_handler_,
+                keep_alive = callback](const RequestOutput& output) {
+      const auto status = handler({output});
+      return status.size() == 1 && status.front();
+    };
+  }
   RequestState req_state(std::move(prompt),
                          std::move(prompt_tokens),
                          std::move(mm_data),

@@ -677,6 +677,19 @@ void Sequence::update_mtp_bootstrap_embedding(const torch::Tensor& embedding) {
   }
 }
 
+void Sequence::resume_after_streamed_prefill() {
+  const size_t first_end = num_prompt_tokens_ + 1;
+  // Refresh stop matching, including a possible terminal first token.
+  (void)finished();
+  if (get_decodable_token_count(first_end) > num_prompt_tokens_) {
+    decoder_.enable_checking_prefill_token();
+  }
+  // P sends metadata even for a withheld stop prefix or an incomplete
+  // UTF-8 character. Text and token/logprob offsets are independent.
+  stream_output_token_offset_ =
+      std::max(stream_output_token_offset_, first_end);
+}
+
 std::optional<SequenceOutput> Sequence::generate_streaming_output(
     size_t size,
     const Tokenizer& tokenizer) {
@@ -689,6 +702,9 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
     }
   }
   CHECK_LE(size, num_tokens_);
+  if (size < stream_output_token_offset_) {
+    return std::nullopt;
+  }
   AUTO_COUNTER(detokenization_latency_seconds_stream);
   const auto ids = Slice<int32_t>(tokens_, size);
 
