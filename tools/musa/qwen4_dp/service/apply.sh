@@ -11,7 +11,9 @@ if matches PATCHED; then
   echo "Already patched."
   exit 0
 fi
-if matches TOOL_TAIL; then
+if matches PROMPT; then
+  mode=prompt
+elif matches TOOL_TAIL; then
   mode=tool_tail
 elif matches PREVIOUS; then
   mode=previous
@@ -37,7 +39,7 @@ apply_previous() {
   fi
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/gateway-tool-tail.patch"
 }
-if [[ "$mode" != tool_tail ]]; then
+if [[ "$mode" != tool_tail && "$mode" != prompt ]]; then
   apply_previous --dry-run
   apply_previous
   sha256sum --quiet -c "$pkg/TOOL_TAIL.sha256"
@@ -45,7 +47,15 @@ fi
 apply_set() {
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-prompt.patch"
 }
-apply_set --dry-run
-apply_set
+if [[ "$mode" != prompt ]]; then
+  apply_set --dry-run
+  apply_set
+  sha256sum --quiet -c "$pkg/PROMPT.sha256"
+fi
+apply_guard() {
+  patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-tool-guard.patch"
+}
+apply_guard --dry-run
+apply_guard
 sha256sum --quiet -c "$pkg/PATCHED.sha256"
 echo "Verified $mode -> patched sources."

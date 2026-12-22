@@ -1,0 +1,794 @@
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp
+@@ -297,187 +297,40 @@
+   return param_value;
+ }
+ 
+-void Qwen3CoderDetector::parse_parameters(const std::string& params_text,
+-                                          const std::string& func_name,
+-                                          const std::vector<JsonTool>& tools,
+-                                          nlohmann::json* parsed_params) const {
+-  if (parsed_params == nullptr) {
+-    return;
+-  }
+-
+-  const nlohmann::json param_config = get_arguments_config(func_name, tools);
+-  size_t pos = 0;
+-
+-  while (pos < params_text.length()) {
+-    size_t param_start = params_text.find(parameter_prefix_, pos);
+-    if (param_start == std::string::npos) {
+-      break;
+-    }
+-
+-    size_t name_start = param_start + parameter_prefix_.length();
+-    size_t name_end = params_text.find('>', name_start);
+-    if (name_end == std::string::npos) {
+-      break;
+-    }
+-
+-    size_t value_start = name_end + 1;
+-
+-    size_t cand_end_param = params_text.find(parameter_end_token_, value_start);
+-    size_t cand_next_param = params_text.find(parameter_prefix_, value_start);
+-    size_t cand_end_func = params_text.find(function_end_token_, value_start);
+-
+-    size_t end_pos = std::string::npos;
+-    size_t end_token_len = 0;
+-
+-    if (cand_end_param != std::string::npos) {
+-      end_pos = cand_end_param;
+-      end_token_len = parameter_end_token_.length();
+-    }
+-    if (cand_next_param != std::string::npos && cand_next_param < end_pos) {
+-      end_pos = cand_next_param;
+-      end_token_len = 0;
+-    }
+-    if (cand_end_func != std::string::npos && cand_end_func < end_pos) {
+-      end_pos = cand_end_func;
+-      end_token_len = 0;
+-    }
+-
+-    if (end_pos == std::string::npos) {
+-      break;
+-    }
+-
+-    std::string param_name =
+-        params_text.substr(name_start, name_end - name_start);
+-    std::string raw_value =
+-        params_text.substr(value_start, end_pos - value_start);
+-
+-    if (!raw_value.empty() && raw_value.front() == '\n') {
+-      raw_value.erase(raw_value.begin());
+-    }
+-    if (!raw_value.empty() && raw_value.back() == '\n') {
+-      raw_value.pop_back();
+-    }
+-
+-    (*parsed_params)[param_name] =
+-        convert_param_value(raw_value, param_name, param_config, func_name);
+-
+-    pos = end_pos + end_token_len;
+-  }
+-}
+-
+-void Qwen3CoderDetector::parse_tool_call_content(
+-    const std::string& tool_content,
+-    const std::vector<JsonTool>& tools,
+-    int32_t* tool_idx,
+-    std::vector<ToolCallItem>* calls) const {
+-  if (tool_idx == nullptr || calls == nullptr) {
+-    return;
+-  }
+-
+-  size_t pos = 0;
+-  while (pos < tool_content.length()) {
+-    size_t function_start = tool_content.find(tool_call_prefix_, pos);
+-    if (function_start == std::string::npos) {
+-      break;
+-    }
+-
+-    size_t name_start = function_start + tool_call_prefix_.length();
+-    size_t name_end = tool_content.find('>', name_start);
+-    if (name_end == std::string::npos) {
+-      break;
+-    }
+-
+-    std::string func_name =
+-        tool_content.substr(name_start, name_end - name_start);
+-
+-    size_t params_start = name_end + 1;
+-    size_t function_end = tool_content.find(function_end_token_, params_start);
+-
+-    std::string params_text;
+-    if (function_end == std::string::npos) {
+-      params_text = tool_content.substr(params_start);
+-      pos = tool_content.length();
+-    } else {
+-      params_text =
+-          tool_content.substr(params_start, function_end - params_start);
+-      pos = function_end + function_end_token_.length();
+-    }
+-
+-    nlohmann::json parsed_params = nlohmann::json::object();
+-    parse_parameters(params_text, func_name, tools, &parsed_params);
+-
+-    calls->emplace_back(*tool_idx, func_name, parsed_params.dump());
+-    (*tool_idx)++;
+-
+-    if (function_end == std::string::npos) {
+-      break;
+-    }
+-  }
+-}
+-
+ StreamingParseResult Qwen3CoderDetector::detect_and_parse(
+     const std::string& text,
+     const std::vector<JsonTool>& tools) {
+-  const bool has_tool_call_token =
+-      !tool_call_start_token_.empty() &&
+-      text.find(tool_call_start_token_) != std::string::npos;
+-  const bool has_function_token =
+-      text.find(tool_call_prefix_) != std::string::npos;
+-
+-  if (!has_tool_call_token && !has_function_token) {
+-    return StreamingParseResult(text);
+-  }
+-
+-  std::vector<std::string> raw_tool_calls;
+-  size_t search_pos = 0;
+-
+-  while (search_pos < text.length()) {
+-    size_t block_start = text.find(tool_call_start_token_, search_pos);
+-    if (block_start == std::string::npos) {
+-      break;
+-    }
+-    size_t content_start = block_start + tool_call_start_token_.length();
+-    size_t block_end = text.find(tool_call_end_token_, content_start);
+-    if (block_end == std::string::npos) {
+-      break;
+-    }
+-
+-    raw_tool_calls.emplace_back(
+-        text.substr(content_start, block_end - content_start));
+-    search_pos = block_end + tool_call_end_token_.length();
+-  }
+-
+-  if (raw_tool_calls.empty() && has_function_token) {
+-    raw_tool_calls.emplace_back(text);
+-  }
+-
+-  std::vector<ToolCallItem> calls;
+-  int32_t tool_idx = 0;
+-  for (const auto& tool_content : raw_tool_calls) {
+-    parse_tool_call_content(tool_content, tools, &tool_idx, &calls);
+-  }
+-
+-  size_t start_idx = text.find(tool_call_start_token_);
+-  if (start_idx == std::string::npos) {
+-    start_idx = text.find(tool_call_prefix_);
+-  }
+-  if (!tools.empty() && !calls.empty() && start_idx != std::string::npos) {
+-    const auto pos = text.rfind("</parameter>", start_idx);
+-    if (pos != std::string::npos &&
+-        orphan_tool_tail(std::string_view(text).substr(pos)) == start_idx - pos) {
+-      start_idx = pos;
+-    }
+-  }
+-  std::string normal_text = (start_idx != std::string::npos && start_idx > 0)
+-                                ? text.substr(0, start_idx)
+-                                : "";
+-
+-  return StreamingParseResult(std::move(normal_text), std::move(calls));
++  // Use one grammar for both APIs. Non-streamed output is atomic, including
++  // a malformed second call after a valid first one. Keep parameter order.
++  Qwen3CoderDetector parser;
++  auto parsed = parser.parse_streaming_increment(text, tools);
++  failed_ = parser.invalid_tool_output(true);
++  if (failed_) {
++    return {};
++  }
++  parsed.normal_text += parser.finish_preserved_text();
++  std::vector<ToolCallItem> complete;
++  for (auto& delta : parsed.calls) {
++    if (delta.name) {
++      complete.emplace_back(delta.tool_index, delta.name, "");
++    }
++    if (complete.empty() || complete.back().tool_index != delta.tool_index) {
++      failed_ = true;
++      return {};
++    }
++    complete.back().parameters += delta.parameters;
++  }
++  return StreamingParseResult(std::move(parsed.normal_text), std::move(complete));
++}
++
++bool Qwen3CoderDetector::invalid_tool_output(bool final) const {
++  return failed_ ||
++         (final && (current_func_name_ || is_inside_tool_call_ ||
++                    buffer_.starts_with(tool_call_prefix_)));
+ }
+ 
+ std::string Qwen3CoderDetector::finish_preserved_text() {
+-  if (is_inside_tool_call_ || current_func_name_ || buffer_.empty() ||
+-      orphan_tool_tail(buffer_).has_value()) {
++  if (invalid_tool_output(true)) {
+     return {};
+   }
+   std::string tail;
+@@ -489,193 +342,177 @@
+ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
+     const std::string& new_text,
+     const std::vector<JsonTool>& tools) {
++  if (failed_) {
++    return {};
++  }
++  if (tools.empty()) {
++    return StreamingParseResult(new_text);
++  }
+   buffer_ += new_text;
+-  if (buffer_.empty()) {
+-    return StreamingParseResult();
+-  }
+-
+   std::vector<ToolCallItem> calls;
+-  std::string normal_text;
+-
+-  while (true) {
+-    if (parsed_pos_ >= buffer_.length()) {
+-      break;
+-    }
+-
+-    std::string_view current_slice(buffer_.data() + parsed_pos_,
+-                                   buffer_.length() - parsed_pos_);
+-    if (current_slice.empty()) {
+-      break;
+-    }
+-
+-    if (!tools.empty() && !is_inside_tool_call_ && !current_func_name_ &&
+-        current_slice.front() == '<') {
+-      auto skip = orphan_tool_tail(current_slice);
+-      if (!skip) {
+-        break;
+-      }
+-      if (*skip != 0) {
++  std::string text;
++  auto reject = [&]() {
++    failed_ = true;
++    buffer_.clear();
++    return StreamingParseResult{};
++  };
++  auto bad_name = [](std::string_view name) {
++    return name.empty() || std::any_of(name.begin(), name.end(), [](unsigned char c) {
++      return c <= 0x20 || c == 0x7f || c == '<' || c == '>';
++    });
++  };
++  auto all_space = [](std::string_view fragment) {
++    return fragment.find_first_not_of(" \t\r\n\f\v") == std::string_view::npos;
++  };
++
++  while (parsed_pos_ < buffer_.size()) {
++    auto rest = std::string_view(buffer_).substr(parsed_pos_);
++    const bool outside = !is_inside_tool_call_ && !current_func_name_;
++    // For ordinary answers, preserve inline and fenced Markdown examples,
++    // even if the backtick delimiter itself is split between deltas.
++    if (outside) {
++      if (rest.front() == '\x60') {
++        ++tick_run_;
++        text += rest.front();
++        ++parsed_pos_;
++        continue;
++      }
++      if (tick_run_) {
++        if (!code_ticks_) {
++          code_ticks_ = tick_run_;
++        } else if (code_ticks_ == tick_run_) {
++          code_ticks_ = 0;
++        }
++        tick_run_ = 0;
++      }
++      if (code_ticks_ || rest.front() != '<') {
++        size_t next = rest.find_first_of(code_ticks_ ? "\x60" : "<\x60");
++        if (next == std::string_view::npos) next = rest.size();
++        text.append(rest.substr(0, next));
++        parsed_pos_ += next;
++        continue;
++      }
++      const auto skip = orphan_tool_tail(rest);
++      if (!skip) break;
++      if (*skip) {
+         parsed_pos_ += *skip;
+         continue;
+       }
+     }
+ 
+-    if (starts_with(current_slice, tool_call_start_token_)) {
+-      parsed_pos_ += tool_call_start_token_.length();
++    if (rest.starts_with(tool_call_start_token_)) {
++      if (!outside) return reject();
+       is_inside_tool_call_ = true;
++      wrapper_has_call_ = false;
++      parsed_pos_ += tool_call_start_token_.size();
+       continue;
+     }
+-
+-    if (starts_with(current_slice, tool_call_prefix_)) {
+-      size_t end_angle = current_slice.find('>');
+-      if (end_angle == std::string_view::npos) {
++    if (rest.starts_with(tool_call_prefix_)) {
++      if (current_func_name_) return reject();
++      auto after = rest.substr(tool_call_prefix_.size());
++      size_t end = after.find('>');
++      if (end == std::string_view::npos) {
++        if (after.find('<') != std::string_view::npos) return reject();
+         break;
+       }
+-
+-      std::string func_name(current_slice.substr(
+-          tool_call_prefix_.length(), end_angle - tool_call_prefix_.length()));
+-      current_tool_id_ += 1;
+-      current_tool_name_sent_ = true;
++      const auto name = after.substr(0, end);
++      // Never trim, repair or substitute a generated name. A declared name
++      // passes immediately, before any parameter or closing tag is needed.
++      if (bad_name(name) ||
++          std::none_of(tools.begin(), tools.end(), [&](const auto& tool) {
++            return tool.type == "function" && tool.function.name == name;
++          })) {
++        return reject();
++      }
++      current_func_name_ = std::string(name);
++      wrapper_has_call_ = true;
++      parameter_names_.clear();
+       current_tool_param_count_ = 0;
+       json_started_ = false;
+-      current_func_name_ = func_name;
+-
+-      calls.emplace_back(current_tool_id_, func_name, "");
+-      parsed_pos_ += end_angle + 1;
++      calls.emplace_back(++current_tool_id_, current_func_name_, "");
++      parsed_pos_ += tool_call_prefix_.size() + end + 1;
+       continue;
+     }
+-
+-    if (starts_with(current_slice, parameter_prefix_)) {
+-      size_t name_end = current_slice.find('>');
+-      if (name_end == std::string_view::npos) {
+-        break;
+-      }
+-
+-      size_t value_start = name_end + 1;
+-      std::string_view rest = current_slice.substr(value_start);
+-
+-      size_t cand_end_param = rest.find(parameter_end_token_);
+-      size_t cand_next_param = rest.find(parameter_prefix_);
+-      size_t cand_end_func = rest.find(function_end_token_);
+-
+-      size_t end_pos = std::string::npos;
+-      size_t end_token_len = 0;
+-
+-      if (cand_end_param != std::string::npos) {
+-        end_pos = cand_end_param;
+-        end_token_len = parameter_end_token_.length();
+-      }
+-      if (cand_next_param != std::string::npos && cand_next_param < end_pos) {
+-        end_pos = cand_next_param;
+-        end_token_len = 0;
+-      }
+-      if (cand_end_func != std::string::npos && cand_end_func < end_pos) {
+-        end_pos = cand_end_func;
+-        end_token_len = 0;
+-      }
+-
+-      if (end_pos == std::string::npos) {
+-        break;
+-      }
+-
+-      std::string param_name(current_slice.substr(
+-          parameter_prefix_.length(), name_end - parameter_prefix_.length()));
+-      std::string raw_value(rest.substr(0, end_pos));
+-
+-      if (!raw_value.empty() && raw_value.front() == '\n') {
+-        raw_value.erase(raw_value.begin());
+-      }
+-      if (!raw_value.empty() && raw_value.back() == '\n') {
+-        raw_value.pop_back();
+-      }
+-
++    if (current_func_name_ && rest.starts_with(parameter_prefix_)) {
++      auto after = rest.substr(parameter_prefix_.size());
++      const auto end = after.find('>');
++      if (end == std::string_view::npos) break;
++      std::string param(after.substr(0, end));
++      if (param.empty() || param.find('<') != std::string::npos) return reject();
++      auto value = after.substr(end + 1);
++      size_t stop = value.find(parameter_end_token_);
++      // Qwen also uses the next parameter or an explicit function close
++      // as a separator. End of stream is never an implicit separator.
++      size_t consumed = parameter_end_token_.size();
++      const size_t next = std::min(value.find(parameter_prefix_),
++                                   value.find(function_end_token_));
++      if (next < stop) {
++        stop = next;
++        consumed = 0;
++      }
++      if (stop == std::string_view::npos) break;
++      if (!parameter_names_.insert(param).second) return reject();
++      auto raw = value.substr(0, stop);
++      if (!raw.empty() && raw.front() == '\n') raw.remove_prefix(1);
++      if (!raw.empty() && raw.back() == '\n') raw.remove_suffix(1);
++      try {
++        const auto schema = get_arguments_config(*current_func_name_, tools);
++        auto converted = convert_param_value(std::string(raw), param, schema,
++                                             *current_func_name_);
++        std::string fragment = (current_tool_param_count_ ? ", " : "") +
++                               nlohmann::json(param).dump() + ": " +
++                               converted.dump();
++        if (!json_started_) {
++          calls.emplace_back(current_tool_id_, std::nullopt, "{");
++          json_started_ = true;
++        }
++        calls.emplace_back(current_tool_id_, std::nullopt, fragment);
++      } catch (const nlohmann::json::exception&) {
++        return reject();
++      }
++      ++current_tool_param_count_;
++      parsed_pos_ += parameter_prefix_.size() + end + 1 + stop + consumed;
++      continue;
++    }
++    if (current_func_name_ && rest.starts_with(function_end_token_)) {
+       if (!json_started_) {
+         calls.emplace_back(current_tool_id_, std::nullopt, "{");
+-        json_started_ = true;
+-      }
+-
+-      const std::string func_name = current_func_name_.value_or("");
+-      nlohmann::json param_config = get_arguments_config(func_name, tools);
+-      nlohmann::json converted =
+-          convert_param_value(raw_value, param_name, param_config, func_name);
+-
+-      std::string json_key_val =
+-          nlohmann::json(param_name).dump() + ": " + converted.dump();
+-      std::string fragment =
+-          (current_tool_param_count_ > 0 ? ", " : "") + json_key_val;
+-
+-      calls.emplace_back(current_tool_id_, std::nullopt, fragment);
+-      current_tool_param_count_ += 1;
+-
+-      parsed_pos_ += name_end + 1 + end_pos + end_token_len;
++      }
++      calls.emplace_back(current_tool_id_, std::nullopt, "}");
++      current_func_name_.reset();
++      parsed_pos_ += function_end_token_.size();
+       continue;
+     }
+-
+-    if (starts_with(current_slice, function_end_token_)) {
+-      if (!json_started_) {
+-        calls.emplace_back(current_tool_id_, std::nullopt, "{");
+-        json_started_ = true;
+-      }
+-      calls.emplace_back(current_tool_id_, std::nullopt, "}");
+-      parsed_pos_ += function_end_token_.length();
+-      current_func_name_.reset();
++    if (is_inside_tool_call_ && rest.starts_with(tool_call_end_token_)) {
++      if (current_func_name_ || !wrapper_has_call_) return reject();
++      is_inside_tool_call_ = false;
++      parsed_pos_ += tool_call_end_token_.size();
+       continue;
+     }
+-
+-    if (starts_with(current_slice, tool_call_end_token_)) {
+-      parsed_pos_ += tool_call_end_token_.length();
+-      is_inside_tool_call_ = false;
++    if (rest.front() == '<') {
++      if (tool_call_start_token_.starts_with(rest) ||
++          tool_call_prefix_.starts_with(rest) ||
++          (is_inside_tool_call_ && tool_call_end_token_.starts_with(rest)) ||
++          (current_func_name_ && (function_end_token_.starts_with(rest) ||
++                                 parameter_prefix_.starts_with(rest)))) {
++        break;
++      }
++      if (current_func_name_) return reject();
++      if (outside) text.push_back('<');
++      ++parsed_pos_;
+       continue;
+     }
+-
+-    size_t next_open_angle = current_slice.find('<');
+-    if (next_open_angle == std::string::npos) {
+-      if (!is_inside_tool_call_ && !current_func_name_) {
+-        normal_text.append(current_slice);
+-      }
+-      parsed_pos_ += current_slice.length();
+-      continue;
+-    }
+-
+-    if (next_open_angle == 0) {
+-      std::vector<std::string_view> possible_tags = {tool_call_start_token_,
+-                                                     tool_call_end_token_,
+-                                                     tool_call_prefix_,
+-                                                     function_end_token_,
+-                                                     parameter_prefix_,
+-                                                     parameter_end_token_};
+-
+-      bool is_potential_tag = false;
+-      for (const auto& tag : possible_tags) {
+-        if (starts_with(tag, current_slice)) {
+-          is_potential_tag = true;
+-          break;
+-        }
+-      }
+-
+-      if (is_potential_tag) {
+-        break;
+-      }
+-
+-      if (!is_inside_tool_call_ && !current_func_name_) {
+-        normal_text.push_back('<');
+-      }
+-      parsed_pos_ += 1;
+-      continue;
+-    }
+-
+-    if (!is_inside_tool_call_ && !current_func_name_) {
+-      normal_text.append(current_slice.substr(0, next_open_angle));
+-    }
+-    parsed_pos_ += next_open_angle;
+-  }
+-
+-  if (parsed_pos_ > 0) {
+-    buffer_ = buffer_.substr(parsed_pos_);
++    // Retain Qwen's wrapper framing behavior outside the function body.
++    size_t next = rest.find('<');
++    if (next == std::string_view::npos) next = rest.size();
++    if (current_func_name_ && !all_space(rest.substr(0, next))) return reject();
++    parsed_pos_ += next;
++  }
++  if (parsed_pos_) {
++    buffer_.erase(0, parsed_pos_);
+     parsed_pos_ = 0;
+   }
+-
+-  return StreamingParseResult(std::move(normal_text), std::move(calls));
++  return StreamingParseResult(std::move(text), std::move(calls));
+ }
+ 
+ }  // namespace function_call
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.h
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.h
+@@ -18,6 +18,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "base_format_detector.h"
+@@ -44,6 +45,10 @@
+   // Return any buffered literal XML candidate exactly once on stream end.
+   std::string finish_preserved_text();
+ 
++  // A name may already have streamed. Never report a successful terminal
++  // for a failed or incomplete invocation, even on a usage-only final chunk.
++  bool invalid_tool_output(bool final = false) const;
++
+  private:
+   std::string tool_call_start_token_;
+   std::string tool_call_end_token_;
+@@ -55,6 +60,11 @@
+   size_t parsed_pos_;
+   int32_t current_tool_param_count_;
+   bool json_started_;
++  bool failed_ = false;
++  bool wrapper_has_call_ = false;
++  size_t code_ticks_ = 0;
++  size_t tick_run_ = 0;
++  std::unordered_set<std::string> parameter_names_;
+   bool is_inside_tool_call_;
+   std::optional<std::string> current_func_name_;
+ 
+@@ -69,16 +79,6 @@
+                                      const std::string& param_name,
+                                      const nlohmann::json& param_config,
+                                      const std::string& func_name) const;
+-
+-  void parse_parameters(const std::string& params_text,
+-                        const std::string& func_name,
+-                        const std::vector<JsonTool>& tools,
+-                        nlohmann::json* parsed_params) const;
+-
+-  void parse_tool_call_content(const std::string& tool_content,
+-                               const std::vector<JsonTool>& tools,
+-                               int32_t* tool_idx,
+-                               std::vector<ToolCallItem>* calls) const;
+ };
+ 
+ }  // namespace function_call
+--- a/xllm_service/common/call_data.h
++++ b/xllm_service/common/call_data.h
+@@ -316,6 +316,30 @@
+     return finish_with_http_error(internal_server_error(error_message));
+   }
+ 
++  // Qwen's low-latency parser can discover malformed output after a valid
++  // name has streamed. Report an explicit provider error, never [DONE].
++  // Keep the existing disconnect and late-error policy for other failures.
++  bool finish_with_invalid_tool_output() {
++    mark_invalid_generated_output();
++    std::lock_guard<std::mutex> completion_guard(completion_mutex_);
++    if (finished_.exchange(true, std::memory_order_acq_rel)) {
++      return true;
++    }
++    std::lock_guard<std::mutex> lock(output_mutex_);
++    const auto error = internal_server_error(
++        "The model produced an incomplete, malformed or undeclared tool call.",
++        "invalid_tool_output");
++    if (!stream_ || !stream_started_) {
++      return write_http_error_locked(error);
++    }
++    std::string frame = stream_protocol_ == StreamProtocol::kAnthropic
++                            ? "event: error\ndata: "
++                            : "data: ";
++    frame += public_http_error_payload(error, stream_protocol_);
++    frame += "\n\n";
++    return write_stream_payload(frame, SseFrameDiagnostics{});
++  }
++
+   bool finish_with_http_error(const PublicHttpError& error) {
+     std::lock_guard<std::mutex> completion_guard(completion_mutex_);
+     if (finished_.exchange(true, std::memory_order_acq_rel)) {
+--- a/xllm_service/scheduler/response_handler.cpp
++++ b/xllm_service/scheduler/response_handler.cpp
+@@ -297,8 +297,8 @@
+       choice_index, item.tool_index, name, false, closed, ready, at);
+ }
+ 
+-std::string finish_qwen_text(ServiceStreamOutputParser* stream_parser,
+-                             size_t index) {
++xllm::function_call::Qwen3CoderDetector* qwen_detector(
++    ServiceStreamOutputParser* stream_parser, size_t index) {
+   if (!stream_parser || !stream_parser->is_tool_call()) {
+     return {};
+   }
+@@ -306,9 +306,27 @@
+   if (!parser) {
+     return {};
+   }
+-  auto* qwen = dynamic_cast<xllm::function_call::Qwen3CoderDetector*>(
++  return dynamic_cast<xllm::function_call::Qwen3CoderDetector*>(
+       parser->get_detector());
++}
++
++std::string finish_qwen_text(ServiceStreamOutputParser* stream_parser,
++                             size_t index) {
++  auto* qwen = qwen_detector(stream_parser, index);
+   return qwen ? qwen->finish_preserved_text() : std::string{};
++}
++
++template <typename Call>
++bool reject_invalid_qwen(Call& call,
++                         ServiceStreamOutputParser* stream_parser,
++                         size_t index,
++                         bool final) {
++  const auto* qwen = qwen_detector(stream_parser, index);
++  if (!qwen || !qwen->invalid_tool_output(final)) {
++    return false;
++  }
++  call.finish_with_invalid_tool_output();
++  return true;
+ }
+ 
+ bool process_tool_call_stream(
+@@ -321,7 +339,8 @@
+     const std::string& model) {
+   const auto* detector = stream_parser->dsml_parser(index);
+   const auto parse_result = stream_parser->parse_tool_delta(index, delta);
+-  if (reject_invalid_dsml(*call_data,
++  if (reject_invalid_qwen(*call_data, stream_parser.get(), index, false) ||
++      reject_invalid_dsml(*call_data,
+                           detector != nullptr && detector->dsml_failed())) {
+     return false;
+   }
+@@ -484,7 +503,8 @@
+   const auto reject_incomplete_choice = [&](size_t index) {
+     const auto* detector =
+         stream_parser ? stream_parser->dsml_parser(index) : nullptr;
+-    if (!reject_invalid_dsml(
++    if (!reject_invalid_qwen(*call_data, stream_parser.get(), index, true) &&
++        !reject_invalid_dsml(
+             *call_data,
+             detector != nullptr && detector->has_incomplete_dsml())) {
+       return false;
+@@ -766,6 +786,10 @@
+     auto* detector =
+         stream_parser ? stream_parser->dsml_parser(index) : nullptr;
+     if (detector == nullptr) {
++      if (reject_invalid_qwen(*call_data, stream_parser.get(), index, true)) {
++        terminal_guard.mark_terminal_attempted();
++        return false;
++      }
+       return emit_text(finish_qwen_text(stream_parser.get(), index));
+     }
+     auto tail = detector->finish_preserved_stream_text();
+@@ -891,7 +915,8 @@
+             detector != nullptr && tool_text.empty()
+                 ? StreamToolDelta{}
+                 : stream_parser->parse_tool_delta(index, tool_text);
+-        if (reject_invalid_dsml(
++        if (reject_invalid_qwen(*call_data, stream_parser.get(), index, false) ||
++            reject_invalid_dsml(
+                 *call_data, detector != nullptr && detector->dsml_failed())) {
+           terminal_guard.mark_terminal_attempted();
+           return false;
+@@ -1048,6 +1073,10 @@
+                                       force_reasoning,
+                                       response.GetArena(),
+                                       suppress_reasoning_output);
++      if (result.invalid_tool_output) {
++        call_data->finish_with_invalid_tool_output();
++        return false;
++      }
+       if (result.reasoning_boundary_error) {
+         call_data->finish_with_error(kReasoningBoundaryError);
+         return false;
+@@ -1163,6 +1192,10 @@
+         force_reasoning,
+         response.GetArena(),
+         suppress_reasoning_output);
++    if (parsed.invalid_tool_output) {
++      call_data->finish_with_invalid_tool_output();
++      return false;
++    }
+     if (parsed.reasoning_boundary_error) {
+       call_data->finish_with_error(kReasoningBoundaryError);
+       return false;
+--- a/xllm_service/scheduler/xllm_chat_parse_bridge.cpp
++++ b/xllm_service/scheduler/xllm_chat_parse_bridge.cpp
+@@ -28,6 +28,7 @@
+ #include "common/xllm/output.h"
+ #include "core/framework/chat_template/thinking_mode_resolver.h"
+ #include "xllm/function_call/function_call_parser.h"
++#include "xllm/function_call/qwen3_coder_detector.h"
+ #include "xllm/parser/reasoning_parser.h"
+ 
+ namespace xllm_service {
+@@ -368,9 +369,16 @@
+     xllm::function_call::FunctionCallParser parser(xllm_tools, parser_format);
+ 
+     if (parser.has_tool_call(result.text)) {
++      const auto* qwen = dynamic_cast<xllm::function_call::Qwen3CoderDetector*>(
++          parser.get_detector());
+       try {
+         auto [parsed_text, call_info_list] =
+             parser.parse_non_stream(result.text);
++        if (qwen && qwen->invalid_tool_output(true)) {
++          result.invalid_tool_output = true;
++          result.text.clear();
++          return result;
++        }
+         result.text = std::move(parsed_text);
+ 
+         google::protobuf::RepeatedPtrField<::xllm::proto::ToolCall> tool_calls;
+@@ -400,6 +408,11 @@
+           }
+         }
+       } catch (const std::exception& e) {
++        if (qwen) {
++          result.invalid_tool_output = true;
++          result.text.clear();
++          return result;
++        }
+         LOG(ERROR) << "Tool call parsing error: " << e.what();
+       }
+     }
+--- a/xllm_service/scheduler/xllm_chat_parse_bridge.h
++++ b/xllm_service/scheduler/xllm_chat_parse_bridge.h
+@@ -47,6 +47,7 @@
+   std::string text;
+   std::string finish_reason;
+   bool reasoning_boundary_error = false;
++  bool invalid_tool_output = false;
+ };
+ 
+ struct ResolvedChatParserFormats {

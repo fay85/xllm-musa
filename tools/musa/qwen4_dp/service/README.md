@@ -14,7 +14,7 @@
 | 现有依赖 | dev10 的 xllm-service-issue3-build、/workspace/xllm-deps、torch 头文件、/workspace/xllm-mt-main/third_party/spdlog/include |
 | rust_tokenizers 静态库 | /workspace/xllm-deps/rust/librust_tokenizers.a，SHA256 1d60dd93baf05dc5ad09d9d3510c01cd754a86d8afc0b33819f79c466c4ed760 |
 
-- BASE.sha256 记录原始基线涉及的 26 个文件。service.patch、xllm.patch 和 minja.patch 分别相对于三个根目录生成。
+- BASE.sha256 记录原始基线涉及的 29 个文件。service.patch、xllm.patch 和 minja.patch 分别相对于三个根目录生成。
 - DONOR.sha256 记录现有客户工作树。donor-service.patch 和 donor-xllm.patch 只包含该树还缺的改动。已有 minja 和 detector 修复无须重复套用。
 - apply.sh 自动选择整套补丁，先核对全部目标文件并预演，再应用和核对 PATCHED.sha256。重复运行会识别已应用状态。未知版本直接报错。哈希覆盖改动文件，完整依赖与未改动源码仍需取自匹配的环境。
 - 这套补丁仅作用于 router 源码。不要向生产 worker 再套一遍 xllm.patch。
@@ -40,6 +40,14 @@ gateway-tool-tail.patch 作用于网关使用的 Qwen3CoderDetector 和响应结
 ## Qwen4 文本与工具历史
 
 qwen4-prompt.patch 对 OpenAI 模型名 Qwen4 或 Qwen4-* 生效，忽略大小写及路径前缀。纯文本分片按官方模板直接拼接。入口在多模态请求转发前验证历史工具参数，接受对象、编码为 JSON 对象的字符串和空白字符串，拒绝无效值并返回 HTTP 400。合法字符串不会重复编码。网关用模型自带的 Qwen4 Jinja 模板渲染时保留历史字符串参数的字段顺序，按 worker RequestParams 的规则还原 schema 中安全范围内的整数。TOOL_TAIL.sha256 支持已应用闭标签修复的目录增量更新。
+
+## Qwen4 工具输出安全检查
+
+qwen4-tool-guard.patch 对网关的 qwen3_coder 解析器生效。PROMPT.sha256 标识已集成 qwen4-prompt.patch 的版本，旧版升级仍支持 BASE、DONOR、PREVIOUS 和 TOOL_TAIL。应用后需重新编译网关及测试，FunctionCallParser 依赖检测器的类布局，不能只替换检测器的对象文件。
+
+- 流式与非流式共用一套工具解析逻辑。名称必须与声明完全相等，且不含空白、尖括号或控制字符。不猜测、纠正或替换错误名称。合法名称在解析到起始标记的末尾时立即发出，参数仍按声明类型转换。裸函数和带外层标记的函数均受支持，普通文本、XML、行内及围栏反引号示例保留。
+- 参数可由下一个参数标签或函数闭标签明确分隔。函数或外层工具标记未闭合，名称非法、参数重复或工具结构错误时返回 invalid_tool_output。首个响应提交前返回 HTTP 500 错误 JSON。流式 HTTP 已经提交后不能收回已发送的合法名称、参数分片或正文，此时返回错误 SSE，随后中断，不发送成功结束标记。客户端必须等到流正常结束且实参已拼成合法 JSON 后才能执行工具。
+- 测试使用内存中的 SSE 接收器。覆盖空名称、未声明名称、标签混入、跨分片、正常多调用、参数类型、普通 XML、代码示例、仅使用量尾包和错误终止。测试不会向服务发请求。解析器执行名称和结构检查，完整业务 schema 验证仍由工具端负责。
 
 ## 在原开发容器内重现
 

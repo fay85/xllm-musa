@@ -5,6 +5,7 @@
 #include <iterator>
 
 #include "chat_template/jinja_chat_template.h"
+#include "scheduler/response_handler.h"
 #include "http_service/chat_json_parser.h"
 
 #include "xllm/function_call/qwen3_coder_detector.h"
@@ -17,7 +18,9 @@ TEST(Qwen4ToolDetector, SupportsNakedOrWrappedFunction) {
     xllm::function_call::Qwen3CoderDetector detector;
     EXPECT_FALSE(detector.has_tool_call("plain"));
     ASSERT_TRUE(detector.has_tool_call(text));
-    auto result = detector.detect_and_parse(text, {});
+    xllm::JsonTool tool;
+    tool.function.name = "get_temp";
+    auto result = detector.detect_and_parse(text, {tool});
     ASSERT_EQ(result.calls.size(), 1u);
     EXPECT_EQ(result.calls[0].name, "get_temp");
     EXPECT_EQ(nlohmann::json::parse(result.calls[0].parameters)["city"],
@@ -219,6 +222,249 @@ TEST(Qwen4ToolDetector, ConcatenateTextPartsAndUseCanonicalSchema) {
   EXPECT_LT(result->find("<parameter=z>"), result->find("<parameter=a>"));
 }
 
+
+
+namespace {
+using xllm::function_call::Qwen3CoderDetector;
+
+std::vector<xllm::JsonTool> guard_tools() {
+  xllm::JsonTool item;
+  item.function.name = "probe";
+  item.function.parameters = nlohmann::json::parse(
+      R"({"properties":{"v":{"type":"string"},"n":{"type":"integer"}}})");
+  return {item};
+}
+
+TEST(Qwen4ToolDetector, RejectsUnknownOrTaggedNameAcrossEveryBoundary) {
+  auto tools = guard_tools();
+  for (std::string name : {"", "other", "probe ", " probe", "probe\n",
+                           "probe<parameter=v", "probe</tool_call",
+                           "probe<|im_end|", "probe\tfoo"}) {
+    const auto input = "<tool_call>\n<function=" + name +
+                       ">\n<parameter=v>x</parameter></function></tool_call>";
+    Qwen3CoderDetector full;
+    auto result = full.detect_and_parse(input, tools);
+    EXPECT_TRUE(result.calls.empty());
+    EXPECT_TRUE(full.invalid_tool_output(true));
+    for (size_t cut = 0; cut <= input.size(); ++cut) {
+      Qwen3CoderDetector d;
+      EXPECT_TRUE(d.parse_streaming_increment(input.substr(0, cut), tools)
+                      .calls.empty());
+      EXPECT_TRUE(d.parse_streaming_increment(input.substr(cut), tools)
+                      .calls.empty());
+      EXPECT_TRUE(d.invalid_tool_output(true));
+      EXPECT_TRUE(d.parse_streaming_increment("<function=probe>", tools)
+                      .calls.empty());
+    }
+  }
+  tools.front().function.name = "probe<parameter=v";
+  Qwen3CoderDetector tagged;
+  EXPECT_TRUE(tagged.parse_streaming_increment(
+      "<function=probe<parameter=v>", tools).calls.empty());
+  EXPECT_TRUE(tagged.invalid_tool_output());
+}
+
+TEST(Qwen4ToolDetector, StreamsValidNameAndArgumentsWithoutExtraLookahead) {
+  auto tools = guard_tools();
+  Qwen3CoderDetector d;
+  const auto delta = d.parse_streaming_increment("ok<function=probe>", tools);
+  ASSERT_EQ(delta.calls.size(), 1u);
+  EXPECT_EQ(delta.normal_text, "ok");
+  EXPECT_EQ(delta.calls[0].name, "probe");
+  EXPECT_EQ(delta.calls[0].parameters, "");
+  EXPECT_FALSE(d.invalid_tool_output());
+  EXPECT_TRUE(d.invalid_tool_output(true));
+  std::string args;
+  const std::string body = "<parameter=v>\nA</invoke>B\n</parameter>"
+                           "<parameter=n>42</parameter>";
+  for (char c : body) {
+    const auto part = d.parse_streaming_increment(std::string(1, c), tools);
+    for (const auto& call : part.calls) args += call.parameters;
+  }
+  EXPECT_NE(args.find("42"), std::string::npos);
+  const auto tail = d.parse_streaming_increment("</function>tail", tools);
+  EXPECT_EQ(tail.normal_text, "tail");
+  for (const auto& call : tail.calls) args += call.parameters;
+  EXPECT_FALSE(d.invalid_tool_output(true));
+  EXPECT_EQ(nlohmann::json::parse(args),
+            nlohmann::json::parse(R"({"v":"A</invoke>B","n":42})"));
+  const auto multi =
+      "<tool_call><function=probe></function>\n"
+      "<function=probe><parameter=n>7</parameter></function></tool_call>";
+  auto both = d.detect_and_parse(std::string("a") + multi + "b", tools);
+  ASSERT_EQ(both.calls.size(), 2u);
+  EXPECT_EQ(both.normal_text, "ab");
+  EXPECT_EQ(both.calls[0].parameters, "{}");
+  EXPECT_EQ(nlohmann::json::parse(both.calls[1].parameters)["n"], 7);
+}
+
+TEST(Qwen4ToolDetector, PreservesCodeAndXmlWithoutInventingCalls) {
+  for (const std::string& plain : {
+           "XML <item>ok</item> and </function> in text",
+           "use \x60<function=undeclared>literal</function>\x60",
+           "\x60\x60\x60xml\n<tool_call><function=probe></function></tool_call>\n\x60\x60\x60",
+           "ordinary <parameter=v>example</parameter>",
+           "partial <funct"}) {
+    Qwen3CoderDetector d;
+    std::string text;
+    for (char c : plain) {
+      auto chunk = d.parse_streaming_increment(std::string(1, c), guard_tools());
+      EXPECT_TRUE(chunk.calls.empty());
+      text += chunk.normal_text;
+    }
+    text += d.finish_preserved_text();
+    EXPECT_FALSE(d.invalid_tool_output(true));
+    EXPECT_EQ(text, plain);
+    auto result = d.detect_and_parse(plain, guard_tools());
+    EXPECT_EQ(result.normal_text, plain);
+    EXPECT_TRUE(result.calls.empty());
+  }
+  Qwen3CoderDetector d;
+  const std::string sample = "<function=probe></function>";
+  EXPECT_EQ(d.detect_and_parse(sample, {}).normal_text, sample);
+}
+
+TEST(Qwen4ToolDetector, NeverAcceptsBrokenSecondCallOrTruncatedJson) {
+  for (const std::string& input : {
+           "<function=probe", "<tool_call>", "<function=probe>",
+           "<function=probe><parameter=v>x",
+           "<function=probe><parameter=v>x</parameter>",
+           "<function=probe><parameter=v>x</tool_call>",
+           "<function=probe><function=probe></function>",
+           "<function=probe><parameter=v>1</parameter>"
+           "<parameter=v>2</parameter></function>",
+           "<function=probe></function><function=undeclared>",
+           "<tool_call><function=probe></function>"}) {
+    Qwen3CoderDetector d;
+    auto result = d.detect_and_parse(input, guard_tools());
+    EXPECT_TRUE(d.invalid_tool_output(true));
+    EXPECT_TRUE(result.calls.empty());
+    Qwen3CoderDetector stream;
+    for (char c : input)
+      stream.parse_streaming_increment(std::string(1, c), guard_tools());
+    EXPECT_TRUE(stream.invalid_tool_output(true));
+  }
+}
+
+class GuardDone final : public google::protobuf::Closure {
+ public:
+  int count = 0;
+  void Run() override { ++count; }
+};
+class GuardSink final : public xllm_service::StreamOutputSink {
+ public:
+  std::string wire;
+  int write(const butil::IOBuf& bytes) override {
+    wire += bytes.to_string();
+    return 0;
+  }
+  void notify_on_stopped(google::protobuf::Closure*) override {}
+};
+struct GuardRequest {
+  brpc::Controller controller;
+  GuardDone done;
+  xllm::proto::ChatRequest request;
+  xllm::proto::ChatResponse response;
+  std::shared_ptr<GuardSink> sink = std::make_shared<GuardSink>();
+  std::shared_ptr<xllm_service::ChatCallData> call;
+  xllm_service::ResponseHandler handler;
+  std::vector<xllm_service::JsonTool> tools{1};
+  std::shared_ptr<xllm_service::ChatStreamParseState> state;
+  explicit GuardRequest(bool stream) {
+    tools.front().function.name = "probe";
+    request.add_tools()->mutable_function()->set_name("probe");
+    call = std::make_shared<xllm_service::ChatCallData>(
+        &controller, stream, &done, &request, &response, nullptr, sink);
+    state = handler.create_chat_stream_parse_state(tools, "Qwen4", "qwen3_coder");
+  }
+  bool send(std::string text, bool final, bool usage_only = false) {
+    xllm_service::llm::RequestOutput output;
+    output.finished = final;
+    if (!usage_only) {
+      auto& seq = output.outputs.emplace_back();
+      seq.index = 0;
+      seq.text = std::move(text);
+      if (final) seq.finish_reason = "stop";
+    }
+    return handler.send_delta_to_client(call, false, 0, "Qwen4", output, state);
+  }
+};
+
+TEST(Qwen4ToolDetector, Http500BeforeCommitAndNonStreaming) {
+  for (bool stream : {true, false}) {
+    GuardRequest req(stream);
+    const std::string bad = "<function=probe<tool_call></function>";
+    if (stream) {
+      EXPECT_FALSE(req.send(bad, true));
+    } else {
+      xllm_service::llm::RequestOutput output;
+      output.finished = true;
+      auto& seq = output.outputs.emplace_back();
+      seq.index = 0;
+      seq.text = bad;
+      seq.finish_reason = "stop";
+      EXPECT_FALSE(req.handler.send_result_to_client(
+          req.call, 0, "Qwen4", output, req.tools, "qwen3_coder"));
+    }
+    EXPECT_EQ(req.controller.http_response().status_code(), 500);
+    const auto body = nlohmann::json::parse(
+        req.controller.response_attachment().to_string());
+    EXPECT_EQ(body["error"]["code"], "invalid_tool_output");
+    EXPECT_FALSE(body.contains("choices"));
+    EXPECT_TRUE(req.sink->wire.empty());
+    EXPECT_TRUE(req.call->invalid_generated_output());
+  }
+}
+
+TEST(Qwen4ToolDetector, ErrorAfterCommitHasNoSuccessTerminal) {
+  for (bool usage_only : {true, false}) {
+    GuardRequest req(true);
+    ASSERT_TRUE(req.send("<function=probe>", false));
+    EXPECT_NE(req.sink->wire.find("probe"), std::string::npos);
+    EXPECT_FALSE(req.send("", true, usage_only));
+    EXPECT_TRUE(req.call->invalid_generated_output());
+    auto offset = req.sink->wire.rfind("data: ");
+    ASSERT_NE(offset, std::string::npos);
+    const auto last = nlohmann::json::parse(req.sink->wire.substr(offset + 6));
+    EXPECT_EQ(last["error"]["code"], "invalid_tool_output");
+    EXPECT_EQ(req.sink->wire.find("[DONE]"), std::string::npos);
+    EXPECT_EQ(req.sink->wire.find("finish_reason\":\"tool_calls"), std::string::npos);
+  }
+  GuardRequest req(true);
+  ASSERT_TRUE(req.send("ordinary content", false));
+  EXPECT_FALSE(req.send("<function=forged>", true));
+  EXPECT_NE(req.sink->wire.find("ordinary content"), std::string::npos);
+  EXPECT_EQ(req.sink->wire.find("forged"), std::string::npos);
+  EXPECT_NE(req.sink->wire.find("invalid_tool_output"), std::string::npos);
+  EXPECT_EQ(req.sink->wire.find("[DONE]"), std::string::npos);
+}
+
+TEST(Qwen4ToolDetector, SuccessfulSseStillFinishesNormally) {
+  GuardRequest req(true);
+  ASSERT_TRUE(req.send("<function=probe>", false));
+  EXPECT_NE(req.sink->wire.find("probe"), std::string::npos);
+  ASSERT_TRUE(req.send("</function>", true));
+  EXPECT_FALSE(req.call->invalid_generated_output());
+  EXPECT_NE(req.sink->wire.find("tool_calls"), std::string::npos);
+  EXPECT_NE(req.sink->wire.find("[DONE]"), std::string::npos);
+}
+}  // namespace
+
+
+TEST(Qwen4ToolDetector, AcceptsClosedEmptyAndExplicitParameterSeparators) {
+  for (const std::string& body : {
+           "<parameter=v></parameter><parameter=n>7</parameter>",
+           "<parameter=v><parameter=n>7</function>"}) {
+    auto input = "<function=probe>" + body;
+    if (!input.ends_with("</function>")) input += "</function>";
+    Qwen3CoderDetector d;
+    const auto result = d.detect_and_parse(input, guard_tools());
+    ASSERT_FALSE(d.invalid_tool_output(true));
+    ASSERT_EQ(result.calls.size(), 1u);
+    EXPECT_EQ(nlohmann::json::parse(result.calls[0].parameters),
+              nlohmann::json::parse(R"({"v":"","n":7})"));
+  }
+}
 
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
