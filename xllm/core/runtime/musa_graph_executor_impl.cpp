@@ -82,6 +82,9 @@ void xllm::layer::Qwen4VerifyRows::update(const std::vector<int32_t>& ids,
     const int64_t n = counts[j];
     CHECK_GE(slot, 0);
     CHECK_LT(slot, slots) << "Qwen4 verify row " << j;
+    for (int64_t k = 0; k < j; ++k) {
+      CHECK_NE(ids[k], slot) << "Two PD sequences share a verify slot";
+    }
     CHECK_GE(n, 1);
     CHECK_LE(n, 3);
     dst[j] = slot;
@@ -2949,7 +2952,9 @@ bool MusaGraph::capture(CausalLM* model,
     // applies the current token or chunk exactly once.
     if (snapshot_linear_state) {
       linear_state_snapshot_indices =
-          get_linear_state_snapshot_indices(params, persistent_param_.device());
+          qwen4_verify_rows_ ? qwen4_verify_rows_->logical.to(torch::kLong)
+                             : get_linear_state_snapshot_indices(
+                                   params, persistent_param_.device());
       linear_state_snapshots = snapshot_linear_attention_state(
           kv_cache, linear_state_snapshot_indices);
     }
