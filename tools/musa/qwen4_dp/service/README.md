@@ -14,7 +14,7 @@
 | 现有依赖 | dev10 的 xllm-service-issue3-build、/workspace/xllm-deps、torch 头文件、/workspace/xllm-mt-main/third_party/spdlog/include |
 | rust_tokenizers 静态库 | /workspace/xllm-deps/rust/librust_tokenizers.a，SHA256 1d60dd93baf05dc5ad09d9d3510c01cd754a86d8afc0b33819f79c466c4ed760 |
 
-- BASE.sha256 记录原始基线涉及的 23 个文件。service.patch、xllm.patch 和 minja.patch 分别相对于三个根目录生成。
+- BASE.sha256 记录原始基线涉及的 25 个文件。service.patch、xllm.patch 和 minja.patch 分别相对于三个根目录生成。
 - DONOR.sha256 记录现有客户工作树。donor-service.patch 和 donor-xllm.patch 只包含该树还缺的改动。已有 minja 和 detector 修复无须重复套用。
 - apply.sh 自动选择整套补丁，先核对全部目标文件并预演，再应用和核对 PATCHED.sha256。重复运行会识别已应用状态。未知版本直接报错。哈希覆盖改动文件，完整依赖与未改动源码仍需取自匹配的环境。
 - 这套补丁仅作用于 router 源码。不要向生产 worker 再套一遍 xllm.patch。
@@ -32,6 +32,10 @@ provider_contract.h 统一定义计算规则。batch_credit.cpp 按 DP 饱和累
 **Issue 4。** scheduler.cpp 的 Chat、Anthropic 和 Completion 三个非流式回调均按 finished 发送终态，覆盖 Prefill 第一个 token 即终止的情形。中间 Prefill 输出仍由 finished 门控。线上需按同一请求成对验证流式和非流式，至少含 max_tokens=1，检查状态、非空包体、finish_reason 和 usage。该项的线上验证不在 CPU 单测内。
 
 **Issue 5。** 使用模型自带官方模板，保留 sort(attribute='position')。不要使用会跳过排序的 chat_template.minja_compat.jinja。补齐 minja 稳定排序，detector 同时识别带外层标记和裸露的 <function=...>。router 启动需要传入 `--tool_call_parser=qwen3_coder`，仅把该参数设在 worker 上不能替代 router 解析。文本请求在 protobuf 解码前将历史 arguments 对象编码成 JSON 字符串，多模态原始请求投影也接受对象。已有字符串不重复转义。现有 Jinja 层再将参数还原为对象，官方模板按调用 ID 排序。原始模板从模型目录读取，不改模型文件。流式拆片、工具语义与具体模型生成准确率仍需在线验证。
+
+## 网关工具解析补丁
+
+gateway-tool-tail.patch 作用于网关使用的 Qwen3CoderDetector 和响应结束路径。带工具的请求中，若独立的 \`</parameter>\` 和 \`</invoke>\` 后紧跟工具调用起始标记，则在流式和非流式输出中过滤这一对闭标签。两个标记之间及之后各允许至多 64 个 ASCII 空白字符。普通 XML 示例、参数中的文本和没有后续工具调用的候选文本保留。裸函数内部的结构空白不再作为正文发送。PREVIOUS.sha256 允许已经套用 12 月 22 日补丁的构建目录增量更新。新增 CPU 用例覆盖跨分片、逐字节、普通 XML 和结束时刷新。
 
 ## 在原开发容器内重现
 
@@ -58,7 +62,7 @@ bash "$pkg/check.sh" all
 
 build_service.py 校验已知 build.ninja 和目标命令列表哈希，只读取缓存的生成规则和第三方依赖。所有 service protobuf、对象和静态库都由当前 src 在独立 out 中生成。重复构建使用 Ninja 的 depfile 跟踪增量。编译工作目录会写入部分文件路径与链接搜索路径，换目录构建的二进制哈希可能变化。现有依赖和缓存没有随补丁分发。其他环境需要先具备同一套环境或单独适配 CMake 依赖。
 
-## 已验证结果与遗留项
+## 12 月 22 日基线结果与遗留项
 
 - 两套基线都完成应用、重复应用和 23 个文件哈希复验。以 donor 重新打补丁后在空 out 构建 27 份协议、158 个 service 对象、82 个静态库，链接 router 和 CPU 测试。再次执行 Ninja 无待构建目标。
 - focused 的 10 项全部通过，覆盖实际 protobuf 线号、旧版与新版 DP 混合、安全系数、预留与溢出、Coordinator 的更新和重建、错误 JSON、历史参数、官方模板的逆序工具结果及 detector。线号测试中三个 DP 的可用量为 60、0、20，75% 安全系数下两个 Coordinator 入口均实际发放 60 个块。

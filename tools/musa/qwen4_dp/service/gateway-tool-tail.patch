@@ -1,0 +1,227 @@
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp
+@@ -27,6 +27,43 @@
+ namespace function_call {
+ 
+ namespace {
++
++// A malformed invocation may end immediately before a real Qwen call.
++// Only drop the orphan pair in that context. Keep literal XML elsewhere,
++// including the case where the stream ends while we wait for lookahead.
++// A null result needs more input; zero means ordinary text.
++std::optional<size_t> orphan_tool_tail(std::string_view input) {
++  constexpr size_t kMaxGap = 64;
++  std::string_view rest = input;
++  for (std::string_view tag : {"</parameter>", "</invoke>"}) {
++    if (rest.size() < tag.size()) {
++      if (tag.starts_with(rest)) {
++        return std::nullopt;
++      }
++      return 0;
++    }
++    if (!rest.starts_with(tag)) {
++      return 0;
++    }
++    rest.remove_prefix(tag.size());
++    size_t gap = 0;
++    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest[0]))) {
++      if (++gap > kMaxGap) {
++        return 0;
++      }
++      rest.remove_prefix(1);
++    }
++  }
++  for (std::string_view opener : {"<tool_call>", "<function="}) {
++    if (rest.starts_with(opener)) {
++      return input.size() - rest.size();
++    }
++    if (opener.starts_with(rest)) {
++      return std::nullopt;
++    }
++  }
++  return 0;
++}
+ 
+ bool try_parse_int64(const std::string& text, int64_t* out) {
+   if (out == nullptr) {
+@@ -424,11 +461,29 @@
+   if (start_idx == std::string::npos) {
+     start_idx = text.find(tool_call_prefix_);
+   }
++  if (!tools.empty() && !calls.empty() && start_idx != std::string::npos) {
++    const auto pos = text.rfind("</parameter>", start_idx);
++    if (pos != std::string::npos &&
++        orphan_tool_tail(std::string_view(text).substr(pos)) == start_idx - pos) {
++      start_idx = pos;
++    }
++  }
+   std::string normal_text = (start_idx != std::string::npos && start_idx > 0)
+                                 ? text.substr(0, start_idx)
+                                 : "";
+ 
+   return StreamingParseResult(std::move(normal_text), std::move(calls));
++}
++
++std::string Qwen3CoderDetector::finish_preserved_text() {
++  if (is_inside_tool_call_ || current_func_name_ || buffer_.empty() ||
++      orphan_tool_tail(buffer_).has_value()) {
++    return {};
++  }
++  std::string tail;
++  tail.swap(buffer_);
++  parsed_pos_ = 0;
++  return tail;
+ }
+ 
+ StreamingParseResult Qwen3CoderDetector::parse_streaming_increment(
+@@ -451,6 +506,18 @@
+                                    buffer_.length() - parsed_pos_);
+     if (current_slice.empty()) {
+       break;
++    }
++
++    if (!tools.empty() && !is_inside_tool_call_ && !current_func_name_ &&
++        current_slice.front() == '<') {
++      auto skip = orphan_tool_tail(current_slice);
++      if (!skip) {
++        break;
++      }
++      if (*skip != 0) {
++        parsed_pos_ += *skip;
++        continue;
++      }
+     }
+ 
+     if (starts_with(current_slice, tool_call_start_token_)) {
+@@ -563,7 +630,7 @@
+ 
+     size_t next_open_angle = current_slice.find('<');
+     if (next_open_angle == std::string::npos) {
+-      if (!is_inside_tool_call_) {
++      if (!is_inside_tool_call_ && !current_func_name_) {
+         normal_text.append(current_slice);
+       }
+       parsed_pos_ += current_slice.length();
+@@ -590,14 +657,14 @@
+         break;
+       }
+ 
+-      if (!is_inside_tool_call_) {
++      if (!is_inside_tool_call_ && !current_func_name_) {
+         normal_text.push_back('<');
+       }
+       parsed_pos_ += 1;
+       continue;
+     }
+ 
+-    if (!is_inside_tool_call_) {
++    if (!is_inside_tool_call_ && !current_func_name_) {
+       normal_text.append(current_slice.substr(0, next_open_angle));
+     }
+     parsed_pos_ += next_open_angle;
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.h
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.h
+@@ -41,6 +41,9 @@
+       const std::string& new_text,
+       const std::vector<JsonTool>& tools) override;
+ 
++  // Return any buffered literal XML candidate exactly once on stream end.
++  std::string finish_preserved_text();
++
+  private:
+   std::string tool_call_start_token_;
+   std::string tool_call_end_token_;
+--- a/xllm_service/scheduler/response_handler.cpp
++++ b/xllm_service/scheduler/response_handler.cpp
+@@ -29,6 +29,7 @@
+ #include "scheduler/xllm_chat_parse_bridge.h"
+ #include "xllm/api_service/utils.h"
+ #include "xllm/function_call/function_call_parser.h"
++#include "xllm/function_call/qwen3_coder_detector.h"
+ 
+ namespace xllm_service {
+ 
+@@ -294,6 +295,20 @@
+       item.name ? declared_tool_name(request, *item.name) : std::string_view{};
+   diagnostics->observe_tool(
+       choice_index, item.tool_index, name, false, closed, ready, at);
++}
++
++std::string finish_qwen_text(ServiceStreamOutputParser* stream_parser,
++                             size_t index) {
++  if (!stream_parser || !stream_parser->is_tool_call()) {
++    return {};
++  }
++  auto* parser = stream_parser->get_tool_call_parser(index);
++  if (!parser) {
++    return {};
++  }
++  auto* qwen = dynamic_cast<xllm::function_call::Qwen3CoderDetector*>(
++      parser->get_detector());
++  return qwen ? qwen->finish_preserved_text() : std::string{};
+ }
+ 
+ bool process_tool_call_stream(
+@@ -460,6 +475,12 @@
+     stream_parser->check_resize_for_index(output.outputs.size() - 1);
+   }
+ 
++  const auto finish_qwen_choice = [&](size_t index) {
++    const auto tail = finish_qwen_text(stream_parser.get(), index);
++    return tail.empty() || send_normal_text_chunk(
++                               call_data, index, tail, request_id, created_time, model);
++  };
++
+   const auto reject_incomplete_choice = [&](size_t index) {
+     const auto* detector =
+         stream_parser ? stream_parser->dsml_parser(index) : nullptr;
+@@ -546,7 +567,7 @@
+     }
+ 
+     if (seq_output.finish_reason.has_value()) {
+-      if (reject_incomplete_choice(index)) {
++      if (reject_incomplete_choice(index) || !finish_qwen_choice(index)) {
+         return false;
+       }
+       if (stream_parser && stream_parser->get_has_tool_call(index)) {
+@@ -597,7 +618,7 @@
+   // earlier. None of those shapes can turn an unfinished tool into success.
+   if (output.finished && stream_parser && first_message_sent != nullptr) {
+     for (size_t index : *first_message_sent) {
+-      if (reject_incomplete_choice(index)) {
++      if (reject_incomplete_choice(index) || !finish_qwen_choice(index)) {
+         return false;
+       }
+     }
+@@ -741,11 +762,11 @@
+     return true;
+   };
+ 
+-  auto finish_dsml_text = [&](size_t index) {
++  auto finish_tool_text = [&](size_t index) {
+     auto* detector =
+         stream_parser ? stream_parser->dsml_parser(index) : nullptr;
+     if (detector == nullptr) {
+-      return true;
++      return emit_text(finish_qwen_text(stream_parser.get(), index));
+     }
+     auto tail = detector->finish_preserved_stream_text();
+     if (reject_invalid_dsml(*call_data, detector->dsml_failed())) {
+@@ -944,7 +965,7 @@
+     }
+ 
+     if ((seq_output.finish_reason.has_value() || output.finished) &&
+-        !finish_dsml_text(index)) {
++        !finish_tool_text(index)) {
+       return false;
+     }
+     if (seq_output.finish_reason.has_value() && stream_parser &&
+@@ -962,7 +983,7 @@
+ 
+   if (output.finished) {
+     // Anthropic Messages is single-choice; the terminal may carry only usage.
+-    if (output.outputs.empty() && !finish_dsml_text(/*index=*/0)) {
++    if (output.outputs.empty() && !finish_tool_text(/*index=*/0)) {
+       return false;
+     }
+     auto result = encoder.finish(output, &sse_events);

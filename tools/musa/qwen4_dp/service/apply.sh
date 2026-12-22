@@ -11,7 +11,9 @@ if matches PATCHED; then
   echo "Already patched."
   exit 0
 fi
-if matches BASE; then
+if matches PREVIOUS; then
+  mode=previous
+elif matches BASE; then
   mode=base
 elif matches DONOR; then
   mode=donor
@@ -20,6 +22,10 @@ else
   exit 1
 fi
 apply_set() {
+  if [[ "$mode" == previous ]]; then
+    patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/gateway-tool-tail.patch"
+    return
+  fi
   local prefix=''
   if [[ "$mode" == donor ]]; then prefix=donor-; fi
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/""$prefix"service.patch
@@ -27,6 +33,7 @@ apply_set() {
   if [[ "$mode" == base ]]; then
     patch -s -F 0 -p1 --forward --batch "$@" -d third_party/minja < "$pkg/minja.patch"
   fi
+  patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/gateway-tool-tail.patch"
 }
 apply_set --dry-run
 apply_set
