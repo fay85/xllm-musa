@@ -27,12 +27,24 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 
+#include "core/common/metrics.h"
 #include "kernels/musa/gdn_int8_checkpoint.h"
 #include "kernels/musa/musa_ops_api.h"
 
 namespace xllm {
 namespace layer {
 namespace {
+
+DEFINE_COUNTER(musa_qwen4_ple_async_total,
+               "Qwen4 PLE lookups submitted to the MUSA stream");
+DEFINE_COUNTER(musa_qwen4_ple_callback_total,
+               "Qwen4 PLE lookups completed by the MUSA callback");
+DEFINE_COUNTER(musa_qwen4_ple_sync_pd_total,
+               "Qwen4 PLE synchronous lookups required by PD state");
+DEFINE_COUNTER(musa_qwen4_ple_sync_disabled_total,
+               "Qwen4 PLE eligible lookups with async disabled");
+DEFINE_COUNTER(musa_qwen4_ple_sync_device_total,
+               "Qwen4 PLE eligible lookups without MUSA device tokens");
 
 constexpr uint64_t kSplitMixGamma = 0x9E3779B97F4A7C15ULL;
 constexpr uint64_t kSplitMixM1 = 0xBF58476D1CE4E5B9ULL;
@@ -581,8 +593,10 @@ std::mutex& ple_async_mutex() {
 
 bool qwen4_async_ple_enabled() {
   static const bool enabled = [] {
+    // Ordinary MUSA tensors previously always took the synchronous path.
+    // Keep that default until callback ordering has been qualified beyond PD.
     const char* env = std::getenv("XLLM_QWEN4_ASYNC_PLE");
-    return env == nullptr || env[0] != '0';
+    return env != nullptr && std::strcmp(env, "1") == 0;
   }();
   return enabled;
 }
@@ -631,6 +645,7 @@ void ple_async_lookup_trampoline(void* user_data) {
   }
   std::lock_guard<std::mutex> lk(ple_async_mutex());
   ple->run_ple_lookup();
+  COUNTER_INC(musa_qwen4_ple_callback_total);
   auto& cnt = ple_inflight_callbacks()[ple];
   if (cnt > 0) {
     --cnt;
@@ -1260,6 +1275,17 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
     CHECK_EQ(slot_ids.size(), seq_positions.size());
     CHECK_EQ(g_graph_read_ids.size(), slot_ids.size());
     const bool verify = tokens_per_seq > 1;
+    if (VLOG_IS_ON(1) && verify && !is_graph_warmup) {
+      for (int32_t s = 0; s < active_seqs; ++s) {
+        const int32_t slot = slot_ids[s];
+        VLOG(1) << "PD PLE graph read=" << g_graph_read_ids[s]
+                << " write=" << slot << " position=" << seq_positions[s]
+                << " request_id="
+                << (static_cast<size_t>(s) < g_graph_request_ids.size()
+                        ? g_graph_request_ids[s]
+                        : std::string());
+      }
+    }
     if (fast_pd_ple && verify) {
       auto& req_map = ple_slot_request_ids()[this];
       auto is_in_memory = [&](int32_t s, int32_t read_id, int64_t pos) {
@@ -1358,14 +1384,6 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
       drain_pending_async_ple(this);
       for (int32_t s = 0; s < active_seqs; ++s) {
         const int32_t slot = slot_ids[s];
-        if (VLOG_IS_ON(1) && verify && !is_graph_warmup) {
-          VLOG(1) << "PD PLE graph read=" << g_graph_read_ids[s]
-                  << " write=" << slot << " position=" << seq_positions[s]
-                  << " request_id="
-                  << (static_cast<size_t>(s) < g_graph_request_ids.size()
-                          ? g_graph_request_ids[s]
-                          : std::string());
-        }
         restore_cache(slot_states_[slot],
                       buf.pd_cache,
                       g_graph_read_ids[s],
@@ -1412,8 +1430,22 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
   CHECK(tok_is_i32 || flat_tok.scalar_type() == torch::kLong)
       << "Unsupported PLE token dtype: " << flat_tok.scalar_type();
 
-  if ((!buf.pd_cache.defined() || (fast_pd_ple && tokens_per_seq > 1)) &&
-      qwen4_async_ple_enabled() && flat_tok.is_cuda()) {
+  const bool eligible =
+      !buf.pd_cache.defined() || (fast_pd_ple && tokens_per_seq > 1);
+  // torch_musa registers MUSA as PrivateUse1. CPU tokens must stay on the
+  // synchronous path because the stream copy below is device-to-host.
+  const auto device_type = flat_tok.device().type();
+  const bool musa_tokens = device_type == c10::DeviceType::PrivateUse1;
+  const bool use_async = eligible && qwen4_async_ple_enabled() && musa_tokens;
+  LOG_FIRST_N(INFO, 1) << "Qwen4 PLE graph lookup: device_type="
+                       << static_cast<int>(device_type)
+                       << " is_cuda=" << flat_tok.is_cuda()
+                       << " pd_cache=" << buf.pd_cache.defined()
+                       << " fast_pd=" << fast_pd_ple
+                       << " tokens_per_seq=" << tokens_per_seq
+                       << " async_enabled=" << qwen4_async_ple_enabled()
+                       << " use_async=" << use_async;
+  if (use_async) {
     AsyncPleJob job;
     job.ple = this;
     job.key = key;
@@ -1457,7 +1489,15 @@ void Qwen4PLEImpl::prepare_decode_graph_step(
                              musaMemcpyHostToDevice,
                              stream),
              musaSuccess);
+    COUNTER_INC(musa_qwen4_ple_async_total);
   } else {
+    if (!eligible) {
+      COUNTER_INC(musa_qwen4_ple_sync_pd_total);
+    } else if (!qwen4_async_ple_enabled()) {
+      COUNTER_INC(musa_qwen4_ple_sync_disabled_total);
+    } else {
+      COUNTER_INC(musa_qwen4_ple_sync_device_total);
+    }
     drain_pending_async_ple(this);
     std::lock_guard<std::mutex> lk(ple_async_mutex());
     async_lookup_state_.key = key;

@@ -18,6 +18,16 @@ build.sh 的 prepare.sh 根据校验和向 Mooncake 和 minja 源码应用补丁
 
 默认双侧前缀缓存、MTP K=2、Prefill piecewise graph、FA3 Decode 8 splits、官方模板和 qwen3_coder 解析器。TRANSPORT=mtlink 强制 MUSA IPC，TRANSPORT=auto 使用 Mooncake 的设备探测。不同传输或 Decode 缓存策略须单独标注。KV_DIAGNOSTICS=1 记录槽位和传输诊断。PROMPT_PROBE=1 会记录输入末尾及首个输出的 token ID，只供本地授权诊断，日志按请求数据保护。
 
+### PLE 诊断
+
+启动脚本默认使用同步 PLE。仅在做对照时设置 `XLLM_QWEN4_FAST_PD_PLE=1`，让同一请求的连续多 token 校验复用内存状态。在此基础上再设 `XLLM_QWEN4_ASYNC_PLE=1`，才会在 MUSA 的 PD 校验路径排入异步查表回调。单独开启后者仍会被 PD 状态检查挡住。切换到 eager、跨流执行以及槽位迁移的正确性需要单独验证。
+
+用下面的命令在测试前后各采一次，比较计数增量。完成计数应在排空后与提交计数一致。默认端口对应 Decode 主进程，不能用它推算所有 rank 的总次数。每个 Decode 日志的首条 `Qwen4 PLE graph lookup` 只表示该次分支选择。
+
+```bash
+curl -fsS "http://127.0.0.1:$((${PORT_BASE:-25100} + 30))/vars?console=1" | grep -a '^musa_qwen4_ple_'
+```
+
 ## 测试
 
 ```bash

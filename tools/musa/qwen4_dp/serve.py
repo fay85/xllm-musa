@@ -72,7 +72,7 @@ def environment():
         XDG_CACHE_HOME=str(ACTIVE / "cache"),
         FLASHINFER_OPS_PATH=str(ROOT / "ops"),
         XLLM_QWEN4_FUSED_PLE="0",
-        XLLM_QWEN4_FAST_PD_PLE="0",
+        XLLM_QWEN4_FAST_PD_PLE=os.getenv("XLLM_QWEN4_FAST_PD_PLE", "0"),
         XLLM_QWEN4_HC_FUSED_MAX_ROWS="8",
         XLLM_PREFILL_SEND_THREADS="4",
     )
