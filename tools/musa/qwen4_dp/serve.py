@@ -5,9 +5,12 @@ import sys, tempfile, time, urllib.request
 from pathlib import Path
 
 ROOT = Path("/workspace/qwen4-c24")
-BUILD = Path(__file__).resolve().parents[3] / "build/musa4310"
-ENGINE = BUILD / "xllm/xllm"
-GATEWAY = BUILD / "xllm_master_serving"
+_HERE = Path(__file__).resolve().parent
+BUILD = _HERE.parents[2] / "build/musa4310" if len(_HERE.parents) >= 3 else _HERE
+_DEFAULT_ENGINE = _HERE / "worker" if (_HERE / "worker").is_file() else BUILD / "xllm/xllm"
+_DEFAULT_GATEWAY = _HERE / "xllm_master_serving" if (_HERE / "xllm_master_serving").is_file() else BUILD / "xllm_master_serving"
+ENGINE = Path(os.getenv("XLLM_ENGINE_BIN") or _DEFAULT_ENGINE)
+GATEWAY = Path(os.getenv("XLLM_GATEWAY_BIN") or _DEFAULT_GATEWAY)
 FENCED = Path("/workspace/dp/fenced")
 BUNDLE = Path("/export/xllm_qwen38_pd_upgrade")
 MODEL_ID = "Qwen4-35B-A3B-FP8"
