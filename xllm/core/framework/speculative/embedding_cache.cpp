@@ -60,10 +60,9 @@ torch::Tensor EmbeddingCache::write_prefill_target_context(
     target_embeddings =
         target_embeddings.index_select(/*dim=*/0, embedding_idxes);
   }
-  CHECK_EQ(target_embeddings.size(0), static_cast<int64_t>(ids.size()))
-      << "prefill target embedding count mismatch";
   torch::Tensor selected_positions;
-  if (target_positions.defined() && target_positions.dim() == 2) {
+  if (retain_replay_span_ && target_positions.defined() &&
+      target_positions.dim() == 2) {
     CHECK_EQ(target_positions.size(0), 3);
     selected_positions = target_positions;
     if (selected_positions.size(1) != static_cast<int64_t>(ids.size())) {
@@ -93,9 +92,7 @@ torch::Tensor EmbeddingCache::write_prefill_target_context(
     if (!request_ids.empty()) {
       state.request_id = request_ids[i];
     }
-    state.all_draft_accepted = false;
     state.token_id = static_cast<int32_t>(token);
-    state.position_offset = 0;
     state.embedding = clone_contiguous_detached_tensor(
         target_embeddings.select(/*dim=*/0, i));
     if (retain_replay_span_) {
@@ -130,9 +127,7 @@ void EmbeddingCache::write_mtp_bootstrap_context(
   DecodeState state;
   state.valid = true;
   state.request_id = request_id;
-  state.all_draft_accepted = false;
   state.token_id = token_id;
-  state.position_offset = 0;
   state.embedding = clone_contiguous_detached_tensor(embedding);
   if (retain_replay_span_) {
     state.replay_token_ids = {state.token_id};
@@ -156,8 +151,7 @@ void EmbeddingCache::write_target_context(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids,
     const torch::Tensor& accepted_tokens,
-    const torch::Tensor& accepted_embeddings,
-    int32_t num_speculative_tokens) {
+    const torch::Tensor& accepted_embeddings) {
   CHECK(accepted_tokens.defined()) << "accepted target tokens are undefined";
   CHECK(accepted_embeddings.defined())
       << "accepted target embeddings are undefined";
@@ -184,8 +178,6 @@ void EmbeddingCache::write_target_context(
   for (int32_t i = 0; i < num_ids; ++i) {
     int32_t accepted_len = 0;
     int32_t last_token_id = -1;
-    int32_t correction_token = -1;
-    int32_t correction_offset = -1;
     const int64_t row_offset = static_cast<int64_t>(i) * token_width;
     for (int32_t j = 0; j < token_width; ++j) {
       const int64_t token = accepted_tokens_data[row_offset + j];
@@ -195,8 +187,6 @@ void EmbeddingCache::write_target_context(
       CHECK_LE(token, static_cast<int64_t>(std::numeric_limits<int32_t>::max()))
           << "accepted token overflow";
       last_token_id = static_cast<int32_t>(token);
-      correction_token = static_cast<int32_t>(token);
-      correction_offset = j;
       ++accepted_len;
     }
     CHECK_GT(accepted_len, 0)
@@ -208,11 +198,8 @@ void EmbeddingCache::write_target_context(
     if (!request_ids.empty()) {
       state.request_id = request_ids[i];
     }
-    state.all_draft_accepted = accepted_len == num_speculative_tokens + 1;
     state.token_id = last_token_id;
     state.position_offset = last_idx;
-    state.correction_token_id = correction_token;
-    state.correction_position_offset = correction_offset;
     if (retain_replay_span_) {
       state.replay_token_ids.assign(
           accepted_tokens_data + row_offset,
@@ -224,17 +211,6 @@ void EmbeddingCache::write_target_context(
       state.embedding = clone_contiguous_detached_tensor(
           accepted_embeddings.select(/*dim=*/0, i).select(/*dim=*/0, last_idx));
     }
-    if (last_idx > 0) {
-      const int64_t prev_token =
-          accepted_tokens_data[row_offset + last_idx - 1];
-      state.prev_token_id = static_cast<int32_t>(prev_token);
-      state.prev_embedding =
-          retain_replay_span_
-              ? state.replay_embeddings.select(0, last_idx - 1)
-              : clone_contiguous_detached_tensor(
-                    accepted_embeddings.select(0, i).select(0, last_idx - 1));
-    }
-
     DecodeState& tail = mutable_tail(ids[i]);
     tail = std::move(state);
   }
@@ -253,32 +229,19 @@ std::vector<EmbeddingCache::DecodeState> EmbeddingCache::read_decode_states(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids) const {
   CHECK(!ids.empty()) << "decode ids should not be empty";
-  CHECK(request_ids.empty() || request_ids.size() == ids.size())
+  const bool match_request = !request_ids.empty();
+  CHECK(!match_request || request_ids.size() == ids.size())
       << "decode request id count mismatch";
   std::vector<DecodeState> states;
   states.reserve(ids.size());
   for (int32_t i = 0; i < static_cast<int32_t>(ids.size()); ++i) {
     const int32_t id = ids[i];
-    const DecodeState& cached_state = get_tail(id);
-    DecodeState state = cached_state;
-    if (state.valid && !request_ids.empty() &&
-        state.request_id != request_ids[i]) {
-      state = DecodeState();
-    }
-    if (!state.valid) {
-      state.token_id = 0;
-      state.position_offset = 0;
-      state.all_draft_accepted = false;
+    const auto& state = get_tail(id);
+    if (state.valid && (!match_request || state.request_id == request_ids[i])) {
+      states.push_back(state);
     } else {
-      CHECK_GE(state.token_id, 0) << "decode entry missing target token id";
-      CHECK(state.embedding.defined())
-          << "decode entry missing target embedding";
-      if (state.prev_token_id >= 0) {
-        CHECK(state.prev_embedding.defined())
-            << "decode entry missing previous target embedding";
-      }
+      states.emplace_back().token_id = 0;
     }
-    states.emplace_back(std::move(state));
   }
   return states;
 }
@@ -296,18 +259,11 @@ std::vector<int32_t> EmbeddingCache::read_accepted_prefix_lengths(
   accepted_prefix_lengths.reserve(ids.size());
   for (int32_t i = 0; i < static_cast<int32_t>(ids.size()); ++i) {
     const DecodeState& state = get_tail(ids[i]);
-    // A slot that never received target output, or one whose request_id no
-    // longer matches (embedding_id recycled by a later request), carries no
-    // usable correction offset. Select checkpoint zero with an accepted
-    // length of one so state cannot leak between requests.
     int32_t accepted_length = 1;
     if (state.valid &&
         (request_ids.empty() || state.request_id == request_ids[i])) {
-      CHECK_GE(state.correction_token_id, 0)
-          << "decode entry missing correction token id";
-      accepted_length = state.correction_position_offset + 1;
+      accepted_length = state.position_offset + 1;
     }
-    CHECK_GE(accepted_length, 1) << "accepted prefix length must be positive";
     CHECK_LE(accepted_length, max_accepted_tokens)
         << "accepted prefix length exceeds speculative checkpoint capacity, "
         << "accepted_length=" << accepted_length

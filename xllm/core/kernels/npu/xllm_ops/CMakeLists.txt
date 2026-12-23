@@ -13,7 +13,6 @@ cc_library(
     kda_replayssm.cpp
     laser_attention.cpp
     mega_moe_ec.cpp
-    mtp_prepare_next_draft.cpp
     top_k_top_p.cpp
     quant_matmul.cpp
     quantize.cpp

@@ -473,7 +473,7 @@ TEST(DFlash2PrelaunchLifecycleTest,
   EXPECT_EQ(states.front().replay_token_ids, (std::vector<int32_t>{17, 23}));
   EXPECT_TRUE(
       torch::equal(states.front().embedding.cpu(), embeddings[0][1].cpu()));
-  EXPECT_TRUE(torch::equal(states.front().prev_embedding.cpu(),
+  EXPECT_TRUE(torch::equal(states.front().replay_embeddings[0].cpu(),
                            embeddings[0][0].cpu()));
 
   auto retirement_gate = std::make_shared<DeviceTailGate>();

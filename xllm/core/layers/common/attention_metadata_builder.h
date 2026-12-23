@@ -58,10 +58,6 @@ struct AttentionMetadataBuildOptions {
 // allowing attention_metadata.h to not depend on model_input_params.h.
 class AttentionMetadataBuilder {
  public:
-  static void prepare_draft_pair(ModelInputParams& target,
-                                 const ModelInputParams& source,
-                                 int32_t block_size);
-
   static void populate_expanded_layout(GraphInput& graph, int32_t block_size);
   static std::vector<int32_t> build_tokenwise_kv_seq_lens(
       const AttentionHostInput& host);

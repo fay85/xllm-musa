@@ -87,7 +87,6 @@ TORCH_MODULE(Glm5NextMtpForCausalLM);
 const bool glm5_next_mtp_capabilities_registered = []() {
   MtpModelCapabilities capabilities;
   capabilities.supports_native_index_share_for_iteration = true;
-  capabilities.supports_accepted_span_replay = true;
   capabilities.replay_family = MtpReplayFamily::GLM5;
   capabilities.supports_replay_target = true;
   capabilities.supports_grouped_mtp_graph = true;

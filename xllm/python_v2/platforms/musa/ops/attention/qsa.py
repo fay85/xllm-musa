@@ -273,7 +273,7 @@ class QsaIndexer(nn.Module):
         if raw.device.type == "musa":
             from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import store_paged_index_cache
 
-            independent = single_token and not qsa.may_have_repair
+            independent = single_token and not qsa.may_share_request
             if not use_final_index or not independent:
                 store_paged_index_cache(
                     meta.slot_mapping,

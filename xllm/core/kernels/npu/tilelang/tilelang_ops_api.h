@@ -28,6 +28,23 @@ namespace xllm::kernel::npu::tilelang {
 
 // Public TileLang kernel APIs exported to the xLLM NPU runtime.
 
+struct MtpDraftPrefix {
+  torch::Tensor token_ids;
+  torch::Tensor embeddings;
+  torch::Tensor positions;
+  torch::Tensor kv_seq_lens;
+  torch::Tensor cache_slots;
+};
+
+std::optional<MtpDraftPrefix> try_prepare_mtp_prefix(
+    const torch::Tensor& tokens,
+    const torch::Tensor& hidden,
+    const torch::Tensor& placeholder,
+    const torch::Tensor& positions,
+    const torch::Tensor& kv_lengths,
+    const torch::Tensor& block_tables,
+    int32_t block_size);
+
 torch::Tensor greedy_prefix_verify(const torch::Tensor& draft,
                                    const torch::Tensor& target);
 

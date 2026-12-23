@@ -227,8 +227,6 @@ TEST_F(MusaMtpGraphTest, JsonVerifyMasksUnconstrainedDraftTokens) {
   const ParallelArgs parallel_args(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   MtpVerifyInputWorker worker(parallel_args, device_.unwrap(), options_);
-  std::unique_ptr<Stream> stream = device_.current_stream();
-  c10::StreamGuard stream_guard = stream->set_stream_guard();
   const auto ints = bf16_.dtype(torch::kInt32);
   JsonObjectGrammar grammar({"{", "\"a\"", ":", "1", "}", "stop"},
                             /*stop_token_ids=*/{5});
@@ -245,8 +243,7 @@ TEST_F(MusaMtpGraphTest, JsonVerifyMasksUnconstrainedDraftTokens) {
       torch::tensor(/*values=*/{2, 3}, ints.dtype(/*dtype=*/torch::kInt64));
   ForwardInput verify;
   verify.token_ids = torch::tensor({2, -1, -2, -3, 3, -1, -2, -3}, ints);
-  worker.fill_validate_input_from_draft_outputs(
-      input, draft_outputs, verify, *stream);
+  worker.fill_validate_input_from_draft_outputs(input, draft_outputs, verify);
   ASSERT_TRUE(
       torch::equal(verify.token_ids,
                    torch::tensor(/*values=*/{2, 4, 1, 2, 3, 1, 2, 3}, ints)));
@@ -368,7 +365,8 @@ TEST(MusaGraphExecutorTest, ShrinkingDecodeReplayDoesNotUpdatePaddingState) {
 TEST_F(MusaMtpGraphTest, MtpReplayRefreshesTokenEmbeddingAndPadding) {
   const auto ints = bf16_.dtype(torch::kInt32);
   args_.model_type("qwen3_5_mtp");
-  options_.max_seqs_per_batch(3);
+  options_.max_seqs_per_batch(/*value=*/2);
+  options_.num_draft_steps(/*value=*/2);
   options_.max_tokens_per_batch(8);
   VerifyGraphModel model(bf16_);
   VerifyGraphModel reference_model(bf16_);
@@ -392,7 +390,6 @@ TEST_F(MusaMtpGraphTest, MtpReplayRefreshesTokenEmbeddingAndPadding) {
     EXPECT_TRUE(
         torch::equal(output.hidden_states.cpu(), expected.hidden_states.cpu()));
   };
-  // Three requests produce six repair/current attention rows.
   run(/*rows=*/6, /*token_id=*/2);
   const int32_t capture_count = model.forward_count();
   EXPECT_GT(capture_count, 1);

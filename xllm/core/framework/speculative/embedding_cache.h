@@ -35,10 +35,6 @@ class EmbeddingCache final {
     bool valid = false;
     std::string request_id;
 
-    // True only when accepted_len == num_speculative_tokens + 1. Non-DP draft
-    // extend may use this to decide whether two rows are necessary.
-    bool all_draft_accepted = false;
-
     // Last accepted target token and its correction offset relative to the
     // scheduler-provided decode row. All model input builders should derive the
     // current real position from this offset.
@@ -48,11 +44,6 @@ class EmbeddingCache final {
     // later overlapped steps, so it must not depend on producer output storage.
     torch::Tensor embedding;
 
-    // Previous accepted target token. Its position is derived as
-    // position_offset - 1 when a 2-row draft extend is required.
-    int32_t prev_token_id = -1;
-    torch::Tensor prev_embedding;
-
     // Full emitted prefix (accepted drafts plus correction/bonus), paired
     // with the target hidden states that predicted those tokens. Retained
     // only when the draft requires replay of every verified KV position.
@@ -61,9 +52,6 @@ class EmbeddingCache final {
     // Prefill may end at three distinct rotary coordinates. Keep the target
     // hidden's coordinates for the first draft replay after a VLM prompt.
     torch::Tensor replay_mrope_positions;
-
-    int32_t correction_token_id = 0;  // accepted token for step correction
-    int32_t correction_position_offset = 0;
   };
 
   explicit EmbeddingCache(int32_t total_nums, bool retain_replay_span = false);
@@ -99,8 +87,7 @@ class EmbeddingCache final {
   void write_target_context(const std::vector<int32_t>& embedding_ids,
                             const std::vector<std::string>& request_ids,
                             const torch::Tensor& accepted_tokens,
-                            const torch::Tensor& accepted_embeddings,
-                            int32_t num_speculative_tokens);
+                            const torch::Tensor& accepted_embeddings);
 
   // Algorithm-specific placeholder embedding for missing target context, e.g.
   // PD first decode. MTP uses hidden_size; Eagle3 uses 3 * hidden_size.

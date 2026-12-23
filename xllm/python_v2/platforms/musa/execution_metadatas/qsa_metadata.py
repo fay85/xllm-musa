@@ -19,7 +19,7 @@ class QsaMetadata:
     row_lengths: torch.Tensor | None = None
     row_table: torch.Tensor | None = None
     sparse: bool | None = None
-    may_have_repair: bool = False
+    may_share_request: bool = False
 
     def requires_sparse(self, length: int, budget: int) -> bool:
         return length > budget if self.sparse is None else self.sparse
@@ -80,7 +80,7 @@ class QsaMetadataBuilder:
     def build(self, input_batch: InputBatch, metadata: object | None) -> QsaMetadata:
         if self._index is None:
             raise RuntimeError("QSA index caches must be bound before execution")
-        return QsaMetadata(self._index, self._ratio, may_have_repair=self._is_draft)
+        return QsaMetadata(self._index, self._ratio, may_share_request=self._is_draft)
 
     allocate_persistent = build
 

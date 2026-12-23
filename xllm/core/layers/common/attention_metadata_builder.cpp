@@ -780,46 +780,6 @@ void AttentionMetadataBuilder::build_linear_prefill(
   attn_metadata.tot = total_blocks;
 }
 
-void AttentionMetadataBuilder::prepare_draft_pair(
-    ModelInputParams& target,
-    const ModelInputParams& source,
-    int32_t block_size) {
-  const torch::Tensor& source_block_tables =
-      source.attention.device.block_tables;
-  const auto& host_lengths = source.attention.host.kv_seq_lens;
-  CHECK(source_block_tables.defined());
-  CHECK_EQ(source_block_tables.dim(), 2);
-  CHECK_EQ(source_block_tables.size(/*dim=*/0), host_lengths.size());
-  std::vector<int32_t> expanded_host_lengths;
-  expanded_host_lengths.reserve(host_lengths.size() * 2);
-  for (int32_t length : host_lengths) {
-    CHECK_GT(length, 0) << "KV sequence length must be positive";
-    expanded_host_lengths.emplace_back(length - 1);
-    expanded_host_lengths.emplace_back(length);
-  }
-
-  auto& graph = target.graph;
-  graph.expanded_kv_seq_lens = target.attention.device.kv_seq_lens;
-  graph.expanded_block_tables =
-      source_block_tables.repeat_interleave(/*repeats=*/2, /*dim=*/0);
-  graph.expanded_kv_seq_lens_vec = std::move(expanded_host_lengths);
-  populate_expanded_layout(graph, block_size);
-  target.attention.device.block_tables =
-      graph.expanded_block_tables.contiguous();
-  target.attention.device.paged_kv_indptr =
-      target.graph.expanded_paged_kv_indptr;
-  target.attention.device.paged_kv_indices =
-      target.graph.expanded_paged_kv_indices;
-  target.attention.device.paged_kv_last_page_len =
-      target.graph.expanded_paged_kv_last_page_len;
-  if (source.attention.host.block_tables.defined() &&
-      source.attention.host.block_tables.device().is_cpu()) {
-    target.attention.host.block_tables =
-        source.attention.host.block_tables.repeat_interleave(/*repeats=*/2,
-                                                             /*dim=*/0);
-  }
-}
-
 void AttentionMetadataBuilder::populate_expanded_layout(GraphInput& graph,
                                                         int32_t block_size) {
   const auto& expanded_kv_seq_lens = graph.expanded_kv_seq_lens;

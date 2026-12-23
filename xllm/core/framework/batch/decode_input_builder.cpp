@@ -551,22 +551,6 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
   return {token_id, position_offset};
 }
 
-void update_draft_token_counts(ParallelInput& parallel,
-                               int32_t num_rows,
-                               int32_t uniform_width) {
-  if (parallel.dp_global_token_nums.size() > 1) {
-    scale_parallel_token_counts(parallel, uniform_width);
-    return;
-  }
-  if (!parallel.dp_global_token_nums.empty()) {
-    parallel.dp_global_token_nums.front() = num_rows;
-  }
-  auto& raw_counts = parallel.raw_dp_global_token_nums;
-  if (raw_counts.size() == 1 && raw_counts.front() > 0) {
-    raw_counts.front() = num_rows;
-  }
-}
-
 void update_decode_kv_metadata(ModelInputParams& input_params,
                                DecodeBuildBuffers& buf) {
   input_params.meta.kv_max_seq_len = buf.kv_max_seq_len;

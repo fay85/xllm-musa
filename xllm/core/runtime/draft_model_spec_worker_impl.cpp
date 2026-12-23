@@ -537,7 +537,8 @@ void DraftModelSpecWorkerImpl::finalize_hierarchy_kv_cache_transfers() {
 
 void DraftModelSpecWorkerImpl::init_embedding_cache(int64_t num_blocks) {
   embedding_cache_ = std::make_shared<EmbeddingCache>(
-      num_blocks, requires_full_target_replay());
+      num_blocks,
+      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm()));
   const int64_t placeholder_size = get_embedding_placeholder_size();
   if (placeholder_size > 0) {
     embedding_cache_->set_placeholder(
@@ -647,10 +648,6 @@ void DraftModelSpecWorkerImpl::force_greedy_draft_sampling(
 ForwardInput DraftModelSpecWorkerImpl::update_input_by_last_step_output(
     ForwardInput& inputs) {
   return inputs;
-}
-
-bool DraftModelSpecWorkerImpl::requires_full_target_replay() const {
-  return false;
 }
 
 }  // namespace xllm

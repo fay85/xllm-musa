@@ -2005,12 +2005,4 @@ struct MegaMoeParams {
   int64_t rank_num_per_server = 2;
 };
 
-struct MtpPrepareNextDraftOutput {
-  torch::Tensor token_ids;
-  torch::Tensor embeddings;
-  torch::Tensor positions;
-  torch::Tensor kv_seq_lens;
-  torch::Tensor cache_slots;
-};
-
 }  // namespace xllm::kernel

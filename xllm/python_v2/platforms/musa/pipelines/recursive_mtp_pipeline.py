@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Capture repair/current attention and recursive greedy MTP in one graph."""
+"""Capture accepted-prefix attention and recursive greedy MTP in one graph."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
     MtpDraftMetadata,
     MtpDraftMetadataBuilder,
+    mtp_draft_selection,
     mtp_step_kv_lengths,
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
@@ -128,28 +129,32 @@ class RecursiveMtpExecutionPipeline(ExecutionPipeline, ABC):
         super().__init__(context.runner_config, context.backend_factory)
         model = context.models["draft"]
         builders = context.model_builders["draft"]
-        self._draft_builder = next(builder for builder in builders if isinstance(builder, MtpDraftMetadataBuilder))
+        self._num_draft_steps = next(
+            builder.num_steps for builder in builders if isinstance(builder, MtpDraftMetadataBuilder)
+        )
         self._warm_recursive = int(context.config.get("dp_size", 1)) == 1 or bool(
             context.config.get("independent_dp", False)
         )
         self.runner = self.register_runner(model, builders)
-        # Every logical request has a repair/current pair in the recursive graph.
-        self._runner_config = replace(
-            context.runner_config, max_seqs_per_batch=context.runner_config.max_seqs_per_batch * 2
-        )
+        prefix_width = self._num_draft_steps + 1
         self.draft_runner = self.register_runner(
             self.stage_class(model),
             builders,
-            graph_capture_sizes=tuple(size * 2 for size in context.runner_config.graph_capture_sizes),
+            max_seqs_per_batch=context.runner_config.max_seqs_per_batch * prefix_width,
+            graph_capture_sizes=tuple(size * prefix_width for size in context.runner_config.graph_capture_sizes),
         )
 
     def execute(self, inputs: ModelInput) -> StageOutput:
         if inputs.input_batch.sampling is None:
             return self.runner.execute(inputs)
+        selection = mtp_draft_selection(inputs.input_batch)
+        if selection is None:
+            message = "Recursive MTP requires draft row selection"
+            raise ValueError(message)
         output = self.draft_runner.execute(inputs)
         if not isinstance(output, ModelOutput) or output.draft_proposal is None:
             raise TypeError("Recursive MTP must return a complete draft proposal")
-        requests = inputs.input_batch.num_tokens // 2
+        requests = selection[0].numel()
         return replace(
             output, draft_proposal=replace(output.draft_proposal, token_ids=output.draft_proposal.token_ids[:requests])
         )
@@ -163,50 +168,61 @@ class RecursiveMtpExecutionPipeline(ExecutionPipeline, ABC):
         if not self._warm_recursive or inputs.input_batch.num_reqs == 0 or any(inputs.input_batch.is_prefilling):
             return output
         metadata = inputs.metadata
-        if not isinstance(metadata, AttentionMetadataView) or metadata.block_table is None:
+        if (
+            not isinstance(metadata, AttentionMetadataView)
+            or metadata.block_table is None
+            or metadata.kv_seq_lens is None
+            or metadata.kv_seq_lens_host_values is None
+        ):
             return output
         rows = inputs.input_batch.num_tokens
-        tokens = inputs.input_ids[:rows].repeat_interleave(2)
-        positions = inputs.positions[..., :rows].repeat_interleave(2, dim=-1)
+        prefix_width = self._num_draft_steps + 1
+        total = rows * prefix_width
+        tokens = inputs.input_ids[:rows].repeat_interleave(prefix_width)
+        positions = inputs.positions[..., :rows].repeat_interleave(prefix_width, dim=-1)
         embedding = inputs.input_embedding
         if embedding is None:
             embedding = next(self.runner.model.parameters()).new_zeros(rows, self._embedding_width())
-        selected = torch.arange(1, rows * 2, 2, device=tokens.device, dtype=torch.long)
+        selected = torch.arange(prefix_width - 1, total, prefix_width, device=tokens.device, dtype=torch.long)
         batch = replace(
             inputs.input_batch,
             input_ids=tokens,
             positions=positions,
-            num_reqs=rows * 2,
-            num_tokens=rows * 2,
-            num_tokens_after_padding=rows * 2,
-            num_scheduled_tokens=(1,) * (rows * 2),
-            num_computed_tokens=tuple(value for value in inputs.input_batch.num_computed_tokens for _ in range(2)),
-            query_start_loc=tuple(range(rows * 2 + 1)),
-            is_prefilling=(False,) * (rows * 2),
-            sampling=MtpDraftMetadata(selected, self._draft_builder.num_steps),
+            num_reqs=total,
+            num_tokens=total,
+            num_tokens_after_padding=total,
+            num_scheduled_tokens=(1,) * total,
+            num_computed_tokens=tuple(
+                value for value in inputs.input_batch.num_computed_tokens for _ in range(prefix_width)
+            ),
+            query_start_loc=tuple(range(total + 1)),
+            is_prefilling=(False,) * total,
+            sampling=MtpDraftMetadata(selected, self._num_draft_steps),
             is_padding=None,
         )
         metadata = replace(
             metadata,
-            slot_mapping=metadata.slot_mapping.repeat_interleave(2),
-            block_table=metadata.block_table.repeat_interleave(2, dim=0),
-            kv_seq_lens=metadata.kv_seq_lens.repeat_interleave(2),
-            kv_seq_lens_host_values=tuple(value for value in metadata.kv_seq_lens_host_values for _ in range(2)),
-            q_cu_seq_lens=torch.arange(rows * 2 + 1, device=tokens.device, dtype=torch.int32),
-            q_cu_seq_lens_host_values=tuple(range(rows * 2 + 1)),
+            slot_mapping=metadata.slot_mapping.repeat_interleave(prefix_width),
+            block_table=metadata.block_table.repeat_interleave(prefix_width, dim=0),
+            kv_seq_lens=metadata.kv_seq_lens.repeat_interleave(prefix_width),
+            kv_seq_lens_host_values=tuple(
+                value for value in metadata.kv_seq_lens_host_values for _ in range(prefix_width)
+            ),
+            q_cu_seq_lens=torch.arange(total + 1, device=tokens.device, dtype=torch.int32),
+            q_cu_seq_lens_host_values=tuple(range(total + 1)),
             slot_mapping_host_values=None
             if metadata.slot_mapping_host_values is None
-            else tuple(value for value in metadata.slot_mapping_host_values for _ in range(2)),
+            else tuple(value for value in metadata.slot_mapping_host_values for _ in range(prefix_width)),
             block_table_host_values=None
             if metadata.block_table_host_values is None
-            else tuple(value for value in metadata.block_table_host_values for _ in range(2)),
+            else tuple(value for value in metadata.block_table_host_values for _ in range(prefix_width)),
         )
         dp_context = (
             None
             if inputs.dp_context is None
             else replace(
                 inputs.dp_context,
-                token_counts=tuple(count * 2 for count in inputs.dp_context.token_counts),
+                token_counts=tuple(count * prefix_width for count in inputs.dp_context.token_counts),
             )
         )
         self.draft_runner.warmup(
@@ -216,7 +232,7 @@ class RecursiveMtpExecutionPipeline(ExecutionPipeline, ABC):
                 positions=positions,
                 input_batch=batch,
                 metadata=metadata,
-                input_embedding=embedding[:rows].repeat_interleave(2, dim=0),
+                input_embedding=embedding[:rows].repeat_interleave(prefix_width, dim=0),
                 dp_context=dp_context,
             )
         )

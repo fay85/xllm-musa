@@ -469,7 +469,6 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/npu_layers.links" "${{links}}")
             "npu_linear_w8a8_dynamic_test",
             "npu_xllm_ops_test",
             "glm5_next_moe_test",
-            "mtp_prepare_next_draft_test",
             "fused_gdn_gating_wrapper_test",
         )
         cpu_targets += (

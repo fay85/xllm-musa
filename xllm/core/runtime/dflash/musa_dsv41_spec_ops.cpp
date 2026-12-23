@@ -90,7 +90,7 @@ bool DFlashWorkerImpl::should_use_cache_only_prefill(
 }
 
 bool DFlashWorkerImpl::should_skip_unused_dsv41_embedding_cache() const {
-  return !enable_schedule_overlap() && !requires_full_target_replay() &&
+  return !enable_schedule_overlap() &&
          SpeculativeConfig::is_dspark_algorithm(
              options_.speculative_algorithm()) &&
          ModelConfig::is_python_v2_model_impl(
@@ -927,7 +927,7 @@ bool DFlashWorkerImpl::can_preslice_tp8_verify_hidden(
     const torch::Tensor& hidden,
     int64_t rows) const {
   constexpr int64_t kMaxSliceRows = 96;
-  return !requires_full_target_replay() && !enable_schedule_overlap() &&
+  return !enable_schedule_overlap() &&
          (!options_.enable_disagg_pd() ||
           options_.instance_role() == InstanceRole::DECODE) &&
          parallel_args_.tp_group_ != nullptr &&

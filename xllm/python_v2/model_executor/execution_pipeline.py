@@ -54,6 +54,7 @@ class ExecutionPipeline:
         *,
         query_width: int | None = None,
         graph_capture_sizes: Sequence[int] | None = None,
+        max_seqs_per_batch: int | None = None,
     ) -> Runner:
         runner_config = self._runner_config
         updates: dict[str, object] = {}
@@ -63,6 +64,8 @@ class ExecutionPipeline:
             updates["query_width"] = query_width
         if graph_capture_sizes is not None:
             updates["graph_capture_sizes"] = tuple(graph_capture_sizes)
+        if max_seqs_per_batch is not None:
+            updates["max_seqs_per_batch"] = max_seqs_per_batch
         if updates:
             runner_config = replace(runner_config, **updates)
         runner = Runner(model, builders, runner_config, self._backend_factory)

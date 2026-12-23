@@ -886,8 +886,7 @@ void DFlashWorkerImpl::commit_pending_context() {
   embedding_cache_->write_target_context(pending_context_->embedding_ids,
                                          pending_context_->request_ids,
                                          pending_context_->accepted_host,
-                                         pending_context_->embeddings,
-                                         options_.num_speculative_tokens());
+                                         pending_context_->embeddings);
   consumed_context_tensors_.reserve(consumed_context_tensors_.size() + 3);
   consumed_context_tensors_.emplace_back(pending_context_->anchors);
   consumed_context_tensors_.emplace_back(pending_context_->embeddings);
@@ -2000,8 +1999,7 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
       input.input_params.embedding.embedding_ids,
       input.input_params.embedding.request_ids,
       validate_output.next_tokens,
-      validate_output.embeddings,
-      options_.num_speculative_tokens());
+      validate_output.embeddings);
   return failures;
 }
 

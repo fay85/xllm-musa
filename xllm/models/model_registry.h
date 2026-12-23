@@ -65,8 +65,7 @@ struct MtpModelCapabilities {
   // A platform-native implementation must explicitly opt out until its cache
   // updates and graph execution support cross-step index sharing.
   bool supports_native_index_share_for_iteration = true;
-  bool supports_accepted_span_replay = false;
-  bool allow_tail_fallback = false;
+  bool supports_python_target = false;
   MtpReplayFamily replay_family = MtpReplayFamily::NONE;
   bool supports_replay_target = false;
   bool supports_grouped_mtp_graph = false;

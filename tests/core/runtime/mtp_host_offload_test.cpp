@@ -341,9 +341,6 @@ class TestMTPWorker final : public MTPWorkerImpl {
   std::shared_ptr<HierarchyKVCacheTransfer> draft_worker_transfer() const {
     return draft_impl_->get_hierarchy_kv_cache_transfer();
   }
-
- private:
-  bool requires_full_target_replay() const override { return false; }
 };
 
 class TestDFlashWorker final : public DFlashWorkerImpl {
@@ -482,7 +479,7 @@ class ContextPolicyMTPWorker final : public MTPWorkerImpl {
 
   ForwardInput prepare_next_draft(const ForwardInput& input) {
     ForwardInput draft_input;
-    prepare_draft_inputs(input, draft_input, /*position_offset=*/0);
+    prepare_draft_inputs(input, draft_input, /*position_offset=*/1);
     return draft_input;
   }
 
@@ -490,13 +487,12 @@ class ContextPolicyMTPWorker final : public MTPWorkerImpl {
     std::vector<EmbeddingCache::DecodeState> states(1);
     states.front().valid = true;
     states.front().token_id = input.token_ids_host.item<int32_t>();
-    states.front().embedding = torch::zeros({2}, torch::kFloat32);
+    states.front().replay_token_ids = {states.front().token_id};
+    states.front().replay_embeddings = torch::zeros(
+        /*size=*/{1, 2},
+        input.token_ids.options().dtype(/*dtype=*/torch::kFloat32));
     ForwardInput draft_input;
-    prepare_draft_extend_inputs(input,
-                                states,
-                                draft_input,
-                                /*force_two_rows=*/true,
-                                /*wait_for_compute_stream=*/false);
+    prepare_draft_extend_inputs(input, states, draft_input);
     return draft_input;
   }
 };
@@ -533,21 +529,19 @@ class MTPContextPolicyTest : public MTPHostOffloadTest {
     }
   }
 
-  enum class DraftContextUpdate { TAIL_EXTEND, ACCEPTED_SPAN_REPLAY };
-
   std::unique_ptr<ContextPolicyMTPWorker> make_worker(
-      DraftContextUpdate update,
+      const std::string& draft_type,
       const std::string& target_type = "glm5_next",
       const std::string& target_impl = "native",
       bool target_ready = false,
-      const std::string& draft_type = "glm5_next_mtp",
       const std::string& draft_impl = "native") {
     const torch::Device device(Platform::type_torch(), /*index=*/0);
     const ParallelArgs parallel_args(
         /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
     runtime::Options options =
         make_runtime_options(/*enable_host_cache=*/false);
-    options.speculative_algorithm("MTP");
+    options.speculative_algorithm(/*value=*/"MTP")
+        .enable_graph(/*value=*/false);
     ModelArgs args =
         make_model_args(target_type, /*layer_count=*/1, /*head_dim=*/2);
     args.hidden_size(/*hidden_size=*/2);
@@ -559,17 +553,8 @@ class MTPContextPolicyTest : public MTPHostOffloadTest {
     }
     runtime::Options draft_options = options;
     draft_options.is_draft_engine(true).num_speculative_tokens(0);
-    std::string resolved_draft_type = draft_type;
-    if (update == DraftContextUpdate::TAIL_EXTEND &&
-        resolved_draft_type == "glm5_next_mtp") {
-      resolved_draft_type = "mimo_mtp";
-    }
-    auto draft = std::make_unique<ContextLoadingWorker>(parallel_args,
-                                                        device,
-                                                        draft_options,
-                                                        args,
-                                                        resolved_draft_type,
-                                                        draft_impl);
+    auto draft = std::make_unique<ContextLoadingWorker>(
+        parallel_args, device, draft_options, args, draft_type, draft_impl);
     return std::make_unique<ContextPolicyMTPWorker>(
         parallel_args, device, options, std::move(target), std::move(draft));
   }
@@ -617,24 +602,8 @@ class MTPContextPolicyTest : public MTPHostOffloadTest {
   std::filesystem::path model_path_;
 };
 
-TEST_F(MTPContextPolicyTest, HybridTargetKeepsTailDraftContextCompact) {
-  auto worker = make_worker(DraftContextUpdate::TAIL_EXTEND);
-  ASSERT_TRUE(worker->init_model(
-      model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
-  ASSERT_TRUE(worker->allocate_kv_cache(cache_shape()));
-  auto cache = worker->embedding_cache();
-  const torch::Tensor hidden = torch::tensor({1.0f, 2.0f});
-  cache->write_mtp_bootstrap_context(
-      /*embedding_id=*/0, "request", /*token_id=*/7, hidden);
-  const auto states = cache->read_decode_states({0}, {"request"});
-  ASSERT_EQ(states.size(), 1);
-  EXPECT_TRUE(states.front().replay_token_ids.empty());
-  EXPECT_FALSE(states.front().replay_embeddings.defined());
-  EXPECT_TRUE(torch::equal(states.front().embedding, hidden));
-}
-
 TEST_F(MTPContextPolicyTest, FullAttentionDraftDropsTargetState) {
-  auto worker = make_worker(DraftContextUpdate::TAIL_EXTEND);
+  auto worker = make_worker(/*draft_type=*/"mimo_mtp");
   ASSERT_TRUE(worker->init_model(
       model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
   ASSERT_TRUE(worker->allocate_kv_cache(cache_shape()));
@@ -645,7 +614,7 @@ TEST_F(MTPContextPolicyTest, FullAttentionDraftDropsTargetState) {
     const ForwardInput draft = first_draft ? worker->prepare_first_draft(input)
                                            : worker->prepare_next_draft(input);
     const ModelInputParams& params = draft.input_params;
-    EXPECT_EQ(draft.token_ids.numel(), first_draft ? 2 : 1);
+    EXPECT_EQ(draft.token_ids.numel(), 1);
     EXPECT_TRUE(params.embedding.linear_state_ids.empty());
     EXPECT_FALSE(params.embedding.linear_state_indices.defined());
     EXPECT_TRUE(params.embedding.linear_state_read_ids.empty());
@@ -659,48 +628,17 @@ TEST_F(MTPContextPolicyTest, FullAttentionDraftDropsTargetState) {
   }
 }
 
-TEST_F(MTPContextPolicyTest, QwenNativePairRetainsAcceptedSpan) {
-  auto worker = make_worker(DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
+TEST_F(MTPContextPolicyTest, QwenAllowsPythonTarget) {
+  auto worker = make_worker(/*draft_type=*/"qwen3_5_mtp",
                             /*target_type=*/"qwen3_5",
-                            /*target_impl=*/"native",
-                            /*target_ready=*/false,
-                            /*draft_type=*/"qwen3_5_mtp");
+                            /*target_impl=*/"python");
   ASSERT_TRUE(worker->init_model(
       model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
-  ASSERT_TRUE(worker->allocate_kv_cache(cache_shape()));
-  auto cache = worker->embedding_cache();
-  cache->write_target_context({0},
-                              {"request"},
-                              torch::tensor({{7, 8}}, torch::kInt),
-                              torch::tensor({{{1.0f, 2.0f}, {3.0f, 4.0f}}}),
-                              /*num_speculative_tokens=*/1);
-  const auto states = cache->read_decode_states({0}, {"request"});
-  EXPECT_EQ(states.front().replay_token_ids, (std::vector<int32_t>{7, 8}));
-}
-
-TEST_F(MTPContextPolicyTest, QwenPythonTargetKeepsTailContext) {
-  auto worker = make_worker(DraftContextUpdate::TAIL_EXTEND,
-                            /*target_type=*/"qwen3_5",
-                            /*target_impl=*/"python",
-                            /*target_ready=*/false,
-                            /*draft_type=*/"qwen3_5_mtp");
-  ASSERT_TRUE(worker->init_model(
-      model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
-  ASSERT_TRUE(worker->allocate_kv_cache(cache_shape()));
-  auto cache = worker->embedding_cache();
-  cache->write_mtp_bootstrap_context(
-      /*embedding_id=*/0,
-      "request",
-      /*token_id=*/7,
-      torch::tensor({1.0f, 2.0f}));
-  const auto states = cache->read_decode_states({0}, {"request"});
-  EXPECT_TRUE(states.front().replay_token_ids.empty());
 }
 
 TEST_F(MTPContextPolicyTest,
        ReplayDraftRetainsAcceptedSpanAcrossCacheAllocation) {
-  // The target may already own its cache when the draft finishes loading.
-  auto worker = make_worker(DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
+  auto worker = make_worker(/*draft_type=*/"glm5_next_mtp",
                             /*target_type=*/"glm5_next",
                             /*target_impl=*/"native",
                             /*target_ready=*/true);
@@ -712,7 +650,7 @@ TEST_F(MTPContextPolicyTest,
     torch::Tensor tokens = torch::tensor({{7, 8}}, torch::kInt);
     torch::Tensor hidden = torch::tensor({{{1.0f, 2.0f}, {3.0f, 4.0f}}});
     cache->write_target_context(
-        {0}, {"request"}, tokens, hidden, /*num_speculative_tokens=*/1);
+        /*ids=*/{0}, /*request_ids=*/{"request"}, tokens, hidden);
     hidden.fill_(99);
     tokens.fill_(-1);
     const auto states = cache->read_decode_states({0}, {"request"});
@@ -729,7 +667,7 @@ TEST_F(MTPContextPolicyTest, RejectsReplayForGenericTarget) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
       {
-        auto worker = make_worker(DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
+        auto worker = make_worker(/*draft_type=*/"glm5_next_mtp",
                                   /*target_type=*/"qwen3");
         worker->init_model(
             model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP);
@@ -741,38 +679,23 @@ TEST_F(MTPContextPolicyTest, RejectsMixedNativeReplayFamilies) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
       {
-        auto worker = make_worker(DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
+        auto worker = make_worker(/*draft_type=*/"qwen3_5_mtp",
                                   /*target_type=*/"glm5_next",
-                                  /*target_impl=*/"native",
-                                  /*target_ready=*/false,
-                                  /*draft_type=*/"qwen3_5_mtp");
+                                  /*target_impl=*/"native");
         worker->init_model(
             model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP);
       },
       "Incompatible draft context update");
 }
 
-TEST_F(MTPContextPolicyTest, RejectsReplayForOtherChunkedPrefillTargets) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  EXPECT_DEATH(
-      {
-        auto worker = make_worker(DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
-                                  /*target_type=*/"mimo");
-        worker->init_model(
-            model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP);
-      },
-      "Incompatible draft context update.*target=mimo");
-}
-
 TEST_F(MTPContextPolicyTest, RejectsReplayForPythonDraft) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
       {
-        auto worker = make_worker(DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
+        auto worker = make_worker(/*draft_type=*/"glm5_next_mtp",
                                   /*target_type=*/"glm5_next",
                                   /*target_impl=*/"native",
                                   /*target_ready=*/false,
-                                  /*draft_type=*/"glm5_next_mtp",
                                   /*draft_impl=*/"python");
         worker->init_model(
             model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP);
@@ -780,20 +703,13 @@ TEST_F(MTPContextPolicyTest, RejectsReplayForPythonDraft) {
       "Incompatible draft context update");
 }
 
-TEST_F(MTPContextPolicyTest, PythonTargetKeepsTailUpdatesAndRejectsReplay) {
-  auto worker = make_worker(DraftContextUpdate::TAIL_EXTEND,
-                            /*target_type=*/"glm5_next",
-                            /*target_impl=*/"python");
-  ASSERT_TRUE(worker->init_model(
-      model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP));
-  ASSERT_TRUE(worker->allocate_kv_cache(cache_shape()));
+TEST_F(MTPContextPolicyTest, PythonTargetRejectsNativeOnlyDraft) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_DEATH(
       {
-        auto replay_worker =
-            make_worker(DraftContextUpdate::ACCEPTED_SPAN_REPLAY,
-                        /*target_type=*/"glm5_next",
-                        /*target_impl=*/"python");
+        auto replay_worker = make_worker(/*draft_type=*/"glm5_next_mtp",
+                                         /*target_type=*/"glm5_next",
+                                         /*target_impl=*/"python");
         replay_worker->init_model(
             model_path_.string(), /*random_seed=*/0, MasterStatus::WAKEUP);
       },

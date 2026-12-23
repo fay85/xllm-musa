@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -23,9 +24,12 @@ from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 
+if TYPE_CHECKING:
+    from xllm.python.model_executor.sampling_metadata import ModelSamplingInput
+
 
 def mtp_draft_selection(input_batch: InputBatch) -> tuple[torch.Tensor, int] | None:
-    """Selected repair/current rows and the configured draft width, when present."""
+    """Last accepted rows and the configured draft width, when present."""
     sampling = input_batch.sampling
     if sampling is None:
         return None
@@ -58,7 +62,7 @@ class MtpDraftMetadata:
 
 
 class MtpDraftMetadataBuilder:
-    metadata_type = MtpDraftMetadata
+    metadata_type: type[object] = MtpDraftMetadata
 
     @classmethod
     def from_config(cls, config: Mapping[str, object]) -> MtpDraftMetadataBuilder:
@@ -79,28 +83,29 @@ class MtpDraftMetadataBuilder:
         self._page_size = key.shape[1]
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> MtpDraftMetadata:
-        sampling = input_batch.sampling
+        sampling = cast("ModelSamplingInput | MtpDraftMetadata | None", input_batch.sampling)
         if sampling is None:
             return MtpDraftMetadata(None, 1)
-        if isinstance(sampling, MtpDraftMetadata):
-            selected, steps = sampling.selected_rows, sampling.num_steps
-        else:
-            if not sampling.is_unconstrained_greedy or sampling.return_confidence:
-                raise ValueError("Recursive MTP requires unconstrained greedy draft sampling")
-            selected, steps = sampling.parameters.selected_token_idxes, sampling.num_draft_steps
+        if not isinstance(sampling, MtpDraftMetadata) and (
+            not sampling.is_unconstrained_greedy or sampling.return_confidence
+        ):
+            message = "Recursive MTP requires unconstrained greedy draft sampling"
+            raise ValueError(message)
+        selected, steps = mtp_draft_selection(input_batch) or (None, None)
         if (
             selected is None
             or selected.ndim != 1
             or selected.dtype not in (torch.int32, torch.int64)
-            or selected.numel() * 2 != input_batch.num_tokens
+            or not 0 < selected.numel() <= input_batch.num_tokens
         ):
-            raise ValueError("Recursive MTP requires one current row per repair/current pair")
+            message = "Recursive MTP requires one selected row per request"
+            raise ValueError(message)
         if steps != self.num_steps:
             raise ValueError("Recursive MTP step count must match the configured proposal width")
         if not isinstance(metadata, AttentionMetadataView) or metadata.block_table is None:
             raise ValueError("Recursive MTP requires a paged decode block table")
         lengths = metadata.kv_seq_lens_host_values
-        if not lengths or len(lengths) != input_batch.num_tokens or self._page_size <= 0:
+        if lengths is None or len(lengths) != input_batch.num_tokens or self._page_size <= 0:
             raise ValueError("Recursive MTP requires bound caches and per-row host KV lengths")
         maximum = max(lengths) + steps - 1
         if maximum > min(self._max_model_len, metadata.block_table.shape[1] * self._page_size):
@@ -112,9 +117,13 @@ class MtpDraftMetadataBuilder:
         if source.selected_rows is None:
             return source
         rows = input_batch.num_tokens_after_padding
-        if rows % 2:
-            raise ValueError("Recursive MTP graph capacity must contain complete repair/current pairs")
-        return MtpDraftMetadata(source.selected_rows.new_full((rows // 2,), -1), source.num_steps, self._max_model_len)
+        prefix_width = source.num_steps + 1
+        if rows % prefix_width or source.selected_rows.numel() * prefix_width != input_batch.num_tokens:
+            message = "Recursive MTP capture requires full verifier spans"
+            raise ValueError(message)
+        return MtpDraftMetadata(
+            source.selected_rows.new_full((rows // prefix_width,), -1), source.num_steps, self._max_model_len
+        )
 
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
         if not isinstance(persistent_metadata, MtpDraftMetadata):

@@ -91,8 +91,7 @@ const bool qwen3_5_mtp_contract_registered = []() {
   target.graph_cache_pad_slot = -1;
   MtpModelCapabilities draft;
   draft.replay_family = MtpReplayFamily::QWEN35;
-  draft.supports_accepted_span_replay = true;
-  draft.allow_tail_fallback = true;
+  draft.supports_python_target = true;
   draft.supports_grouped_mtp_graph = true;
   draft.graph_cache_pad_slot = -1;
   for (const char* name :

@@ -258,8 +258,7 @@ MusaGraphPersistentParam::MusaGraphPersistentParam(
   // the largest configured decode batch can be padded safely.
   int64_t max_seqs_per_batch = options.max_seqs_per_batch();
   if (is_qwen3_5_mtp_model_type(args_.model_type())) {
-    // The first draft step has a repair row and a current row per request.
-    max_seqs_per_batch *= 2;
+    max_seqs_per_batch *= options.num_draft_steps() + 1;
   }
   max_seqs_per_batch = ::xllm::runtime::get_decode_graph_token_bucket(
       max_seqs_per_batch, options.enable_graph_mode_decode_no_padding());

@@ -23,6 +23,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "runtime/draft_model_spec_worker_impl.h"
@@ -64,8 +65,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void fill_validate_input_from_draft_outputs(
       const ForwardInput& input,
       const std::vector<ForwardOutput>& draft_outputs,
-      ForwardInput& validate_input,
-      Stream& compute_stream);
+      ForwardInput& validate_input);
   std::optional<ForwardOutput> run_validate(
       const ForwardInput& input,
       const std::vector<ForwardOutput>& draft_outputs,
@@ -92,7 +92,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       const KVCacheShape& target_kv_cache_shape) const override;
 
   // prepare inputs for draft model at Prefill phase.
-  void prepare_prefill_inputs(const ForwardInput& inputs,
+  void prepare_prefill_inputs(const ForwardInput& input,
                               ForwardInput& prefill_inputs);
   void prepare_draft_sampling(SamplingParameters& sampling_params) const;
   bool supports_explicit_spec_verify_replay_update() const;
@@ -102,9 +102,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       const torch::Tensor& block_tables) const;
   void ensure_spec_verify_control_block_table(ModelInputParams& params,
                                               bool fixed_width);
-  enum class DraftExtendMode { HOST, DEVICE, VERIFIER_PREFIX };
-  DraftExtendMode draft_extend_mode(const ForwardInput& input) const;
-  bool requires_full_target_replay() const override;
+  bool use_device_draft(const ForwardInput& input) const;
   // Multiaxis RoPE positions can include a prompt-dependent offset and do not
   // identify the corresponding KV cache length.
   bool positions_are_decoupled_from_kv_length() const;
@@ -131,14 +129,12 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void prepare_draft_extend_inputs(
       const ForwardInput& base_input,
       const std::vector<EmbeddingCache::DecodeState>& last_states,
-      ForwardInput& extend_input,
-      bool force_two_rows = false,
-      bool wait_for_compute_stream = true,
-      std::optional<SamplingParameters> prepared_sampling = std::nullopt);
-
-  void prepare_draft_replay_inputs(
-      const std::vector<EmbeddingCache::DecodeState>& last_states,
       ForwardInput& extend_input);
+  parallel_state::GatherAsyncCtx launch_draft_counts(int32_t num_tokens,
+                                                     bool warmup) const;
+  void prepare_draft_batch(ModelInputParams& params,
+                           parallel_state::GatherAsyncCtx gathered,
+                           const std::vector<int32_t>& valid_query_tokens);
 
   class TargetState final {
    public:
@@ -146,10 +142,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
     torch::Tensor accepted_embeddings_;
     torch::Tensor base_positions_;
     torch::Tensor base_kv_seq_lens_;
-    void prepare_next_draft(ForwardInput& draft_input,
-                            const ModelInputParams& block_table_source,
-                            const torch::Tensor& embedding_placeholder,
-                            int32_t block_size) const;
     void prepare_target_verify(ForwardInput& validate_input,
                                int32_t block_size) const;
   };
@@ -179,8 +171,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // by step_empty()'s early-exit and MUSA fast-path cleanup.
   void drain_pending_draft_contexts();
   bool can_prelaunch_next_first_draft(const ForwardInput& input) const;
-  std::vector<EmbeddingCache::DecodeState> advance_first_draft_template(
-      ForwardInput& metadata_template) const;
+  void advance_first_draft_template(ForwardInput& input) const;
   void submit_pending_first_draft(const ForwardInput& batch_identity_input,
                                   ForwardInput draft_input);
   bool reuse_prelaunched_first_draft(const ForwardInput& input);
@@ -209,7 +200,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   torch::Tensor spec_verify_control_block_table_buffer_;
   std::optional<PendingDraftContext> pending_draft_context_;
 
-  DraftExtendMode draft_extend_mode_ = DraftExtendMode::HOST;
+  bool device_draft_ = false;
   bool continuous_drafts_ = false;
   bool requires_primary_table_ = false;
   // Target hidden size captured when the target loads;

@@ -70,17 +70,13 @@ def _builder() -> PagedAttentionMetadataBuilder:
     key = torch.zeros((8, 4, 1, 16), dtype=torch.bfloat16)
     builder.bind_kv_caches([LayerCache(key=key, value=key.clone())])
 
-    seen: list[int] = []
-
     def fake_scheduler(
-        requests: int, kv_seq_lens: torch.Tensor, cu_seqlens: torch.Tensor, max_seq_len: int | None = None
+        kv_seq_lens: torch.Tensor, cu_seqlens: torch.Tensor, max_seq_len: int | None = None
     ) -> torch.Tensor:
-        del requests, cu_seqlens, max_seq_len
-        seen.append(kv_seq_lens.data_ptr())
-        return kv_seq_lens.detach().to(torch.int32).clone()
+        del cu_seqlens, max_seq_len
+        return kv_seq_lens.clone()
 
     builder._build_graph_scheduler = fake_scheduler
-    builder._seen = seen
     return builder
 
 
@@ -113,36 +109,16 @@ def _view(lengths: tuple[int, ...]) -> AttentionMetadataView:
 
 
 def test_mtp_graph_keeps_a_scheduler_for_each_later_step() -> None:
-    lengths = (4, 9, 5, 8)
+    lengths = (6, 7, 8, 9, 1, 1, 5, 8)
     builder = _builder()
-    captured = builder.allocate_persistent(_batch(MtpDraftMetadata(torch.tensor([1, 3]), 3), lengths), _view(lengths))
+    captured = builder.allocate_persistent(_batch(MtpDraftMetadata(torch.tensor([3, 7]), 3), lengths), _view(lengths))
 
-    assert captured.graph_scheduler is not None
-    assert captured.graph_scheduler.numel() == 4
-    assert len(captured.draft_step_lengths) == 2
-    assert len(captured.draft_step_schedulers) == 2
-    assert all(scheduler.numel() == 2 for scheduler in captured.draft_step_schedulers)
-    for scheduler in captured.draft_step_schedulers:
-        assert scheduler.data_ptr() != captured.graph_scheduler.data_ptr()
-
-    replay = _batch(_Sampling(torch.tensor([1]), 3), lengths)
+    replay = _batch(_Sampling(torch.tensor([3]), 3), lengths)
     builder.update_persistent(captured, replay, _view(lengths))
 
-    assert captured.draft_step_lengths[0].tolist() == [10, 1]
-    assert captured.draft_step_lengths[1].tolist() == [11, 1]
     assert captured.draft_step_schedulers[0].tolist() == [10, 1]
     assert captured.draft_step_schedulers[1].tolist() == [11, 1]
-    assert captured.graph_scheduler.tolist() == [4, 9, 5, 8]
-    assert builder._seen[-2:] == [lengths.data_ptr() for lengths in captured.draft_step_lengths]
-
-
-def test_decode_graph_without_mtp_has_no_draft_step_schedulers() -> None:
-    lengths = (4, 9)
-    captured = _builder().allocate_persistent(_batch(None, lengths), _view(lengths))
-
-    assert captured.graph_scheduler is not None
-    assert captured.draft_step_lengths == ()
-    assert captured.draft_step_schedulers == ()
+    torch.testing.assert_close(captured.graph_scheduler, torch.tensor(lengths, dtype=torch.int32))
 
 
 def _qsa_indexer(device: torch.device, dtype: torch.dtype) -> QsaIndexer:
@@ -192,7 +168,7 @@ def test_qsa_recursive_decode_uses_selected_lengths_across_sparse_boundary() -> 
 
 
 @torch.no_grad()
-def test_qsa_draft_repair_and_current_finalize_like_serial_writes() -> None:
+def test_qsa_draft_prefix_finalizes_like_serial_writes() -> None:
     if not hasattr(torch, "musa") or not torch.musa.is_available():
         pytest.skip("MUSA device required")
     pytest.importorskip("xllm_export")

@@ -58,7 +58,6 @@ class DecodeInputMTPWorker final : public MTPWorkerImpl {
   using MTPWorkerImpl::fill_validate_input_from_draft_outputs;
   using MTPWorkerImpl::MTPWorkerImpl;
   using MTPWorkerImpl::update_decode_step_input;
-  using WorkerImpl::compute_stream_;
 };
 
 // Exposes inherited protected runtime seams only from the test binary; no
@@ -159,7 +158,7 @@ TEST(MTPDecodeStepTest, FillsTargetWithRequestMajorDraftTokens) {
       torch::tensor(/*values=*/{21, 22}, draft_token_options);
 
   worker.fill_validate_input_from_draft_outputs(
-      input, draft_outputs, validate_input, *worker.compute_stream_);
+      input, draft_outputs, validate_input);
 
   EXPECT_TRUE(torch::equal(validate_input.token_ids.cpu(),
                            torch::tensor(/*values=*/{5, 11, 21, 5, 12, 22},

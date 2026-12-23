@@ -47,8 +47,6 @@ TEST(EmbeddingCacheTest, WritePrefillTargetContextAndClear) {
   EXPECT_EQ(states[0].request_id, "req_0");
   EXPECT_EQ(states[0].token_id, 31);
   EXPECT_EQ(states[0].position_offset, 0);
-  EXPECT_FALSE(states[0].all_draft_accepted);
-  EXPECT_EQ(states[0].prev_token_id, -1);
   EXPECT_TRUE(tensor_equal(states[0].embedding, target_embeddings[0]));
   EXPECT_TRUE(states[1].valid);
   EXPECT_EQ(states[1].token_id, 41);
@@ -99,26 +97,17 @@ TEST(EmbeddingCacheTest, WriteValidateTargetContext) {
       torch::tensor({{{1.0f, 1.1f}, {1.2f, 1.3f}, {1.4f, 1.5f}},
                      {{2.0f, 2.1f}, {2.2f, 2.3f}, {2.4f, 2.5f}}});
 
-  cache.write_target_context(ids,
-                             request_ids,
-                             accepted_tokens,
-                             accepted_embeddings,
-                             /*num_speculative_tokens=*/2);
+  cache.write_target_context(
+      ids, request_ids, accepted_tokens, accepted_embeddings);
 
   std::vector<EmbeddingCache::DecodeState> states =
       cache.read_decode_states(ids, request_ids);
   EXPECT_EQ(states[0].token_id, 13);
   EXPECT_EQ(states[0].position_offset, 2);
-  EXPECT_TRUE(states[0].all_draft_accepted);
-  EXPECT_EQ(states[0].prev_token_id, 12);
-  EXPECT_TRUE(
-      tensor_equal(states[0].prev_embedding, accepted_embeddings[0][1]));
   EXPECT_TRUE(tensor_equal(states[0].embedding, accepted_embeddings[0][2]));
 
   EXPECT_EQ(states[1].token_id, 21);
   EXPECT_EQ(states[1].position_offset, 0);
-  EXPECT_FALSE(states[1].all_draft_accepted);
-  EXPECT_EQ(states[1].prev_token_id, -1);
   EXPECT_TRUE(tensor_equal(states[1].embedding, accepted_embeddings[1][0]));
 }
 
@@ -150,13 +139,9 @@ TEST(EmbeddingCacheTest, ReadAcceptedPrefixLengthsValidatesRequestAndCapacity) {
       torch::tensor({{{1.0f, 1.1f}, {1.2f, 1.3f}, {1.4f, 1.5f}},
                      {{2.0f, 2.1f}, {2.2f, 2.3f}, {2.4f, 2.5f}}});
 
-  cache.write_target_context(ids,
-                             request_ids,
-                             accepted_tokens,
-                             accepted_embeddings,
-                             /*num_speculative_tokens=*/2);
+  cache.write_target_context(
+      ids, request_ids, accepted_tokens, accepted_embeddings);
 
-  // Matching request_id returns correction_position_offset + 1.
   std::vector<int32_t> lengths =
       cache.read_accepted_prefix_lengths(ids,
                                          request_ids,
@@ -199,14 +184,17 @@ TEST(EmbeddingCacheTest, BootstrapPreservesExistingPrefillContext) {
 class BootstrapAfterValidateTest : public ::testing::TestWithParam<int32_t> {};
 
 TEST_P(BootstrapAfterValidateTest, PreservesAcceptedStateAfterOverlapPause) {
-  EmbeddingCache cache(2);
+  EmbeddingCache cache(2, /*retain_replay_span=*/true);
   const int32_t accepted_count = GetParam();
   torch::Tensor accepted_tokens = torch::tensor({{11, 12, 13}}, torch::kInt64);
   accepted_tokens.slice(1, accepted_count).fill_(-1);
   torch::Tensor accepted_embeddings =
       torch::tensor({{{1.0f, 1.1f}, {2.0f, 2.1f}, {3.0f, 3.1f}}});
   cache.write_target_context(
-      {1}, {"request"}, accepted_tokens, accepted_embeddings, 2);
+      /*ids=*/{1},
+      /*request_ids=*/{"request"},
+      accepted_tokens,
+      accepted_embeddings);
 
   cache.write_mtp_bootstrap_context(
       1, "request", 10 + accepted_count, torch::tensor({9.0f, 9.0f}));
@@ -215,22 +203,17 @@ TEST_P(BootstrapAfterValidateTest, PreservesAcceptedStateAfterOverlapPause) {
   ASSERT_EQ(states.size(), 1);
   EXPECT_TRUE(states[0].valid);
   EXPECT_EQ(states[0].request_id, "request");
-  EXPECT_EQ(states[0].token_id, 10 + accepted_count);
+  EXPECT_EQ(states[0].replay_token_ids.back(), 10 + accepted_count);
   EXPECT_EQ(states[0].position_offset, accepted_count - 1);
-  EXPECT_EQ(states[0].correction_token_id, 10 + accepted_count);
-  EXPECT_EQ(states[0].correction_position_offset, accepted_count - 1);
-  EXPECT_EQ(states[0].all_draft_accepted, accepted_count == 3);
+  EXPECT_TRUE(tensor_equal(
+      states[0].replay_embeddings,
+      accepted_embeddings[0].narrow(/*dim=*/0, /*start=*/0, accepted_count)));
   EXPECT_TRUE(tensor_equal(states[0].embedding,
                            accepted_embeddings[0][accepted_count - 1]));
   EXPECT_EQ(cache.read_accepted_prefix_lengths({1},
                                                {"request"},
                                                /*max_accepted_tokens=*/3),
             std::vector<int32_t>({accepted_count}));
-  if (accepted_count > 1) {
-    EXPECT_EQ(states[0].prev_token_id, 9 + accepted_count);
-    EXPECT_TRUE(tensor_equal(states[0].prev_embedding,
-                             accepted_embeddings[0][accepted_count - 2]));
-  }
 }
 
 INSTANTIATE_TEST_SUITE_P(AcceptedWidths,
@@ -290,7 +273,6 @@ TEST(EmbeddingCacheTest, WriteMtpBootstrapContextStoresExactDecodeState) {
   EXPECT_EQ(states[0].request_id, "req_bootstrap");
   EXPECT_EQ(states[0].token_id, 17);
   EXPECT_EQ(states[0].position_offset, 0);
-  EXPECT_FALSE(states[0].all_draft_accepted);
   EXPECT_TRUE(tensor_equal(states[0].embedding, embedding));
 
   cache.clear({1});
@@ -326,27 +308,6 @@ TEST(SuffixDecodingCacheTest, PrefillOnlyRequestsStayBounded) {
   ASSERT_EQ(rebuilt.size(), 1u);
   EXPECT_EQ(rebuilt.front(), seed_token);
   EXPECT_EQ(cache.local_request_count(), 2u);
-}
-
-TEST(EmbeddingCacheTest,
-     ReplayRetainsEveryAcceptedTargetHiddenAfterProducerReuse) {
-  EmbeddingCache cache(/*total_nums=*/2, /*retain_replay_span=*/true);
-  for (int32_t span = 1; span <= 4; ++span) {
-    auto tokens = torch::tensor({{41, 42, 43, 44}}, torch::kInt);
-    tokens.narrow(1, span, 4 - span).fill_(-1);
-    auto hidden = torch::arange(8, torch::kFloat).reshape({1, 4, 2});
-    const auto expected_hidden = hidden[0].narrow(0, 0, span).clone();
-    cache.write_target_context({1},
-                               {"req"},
-                               tokens,
-                               hidden,
-                               /*num_speculative_tokens=*/3);
-    hidden.fill_(999);
-    tokens.fill_(-1);
-    const auto states = cache.read_decode_states({1}, {"req"});
-    ASSERT_EQ(states[0].replay_token_ids.size(), span);
-    EXPECT_TRUE(torch::equal(states[0].replay_embeddings, expected_hidden));
-  }
 }
 
 }  // namespace xllm

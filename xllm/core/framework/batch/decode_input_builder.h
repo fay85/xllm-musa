@@ -31,12 +31,6 @@ namespace xllm {
 
 class ForwardInput;
 class ModelInputParams;
-struct ParallelInput;
-
-void update_draft_token_counts(ParallelInput& parallel,
-                               int32_t num_rows,
-                               int32_t uniform_width);
-
 // Aggregated output vectors produced by row builders.
 // Callers convert these vectors to tensors and write back to input params.
 struct DecodeBuildBuffers {

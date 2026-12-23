@@ -103,10 +103,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   // their pre-head hidden state.
   virtual int64_t get_embedding_placeholder_size() const { return 0; }
 
-  // Some drafts replay every verified KV position, so retain the full
-  // accepted span when allocating their embedding cache.
-  virtual bool requires_full_target_replay() const;
-
   // Physical pages one logical block owns in the draft pool. 1 (default) keeps
   // the draft on the target's kv_split sharding; > 1 replicates the whole
   // context on every rank, which is what a standalone drafter needs.

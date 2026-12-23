@@ -143,6 +143,11 @@ tilelang_register_runtime_kernel(
 )
 
 tilelang_register_runtime_kernel(
+  NAME mtp_prepare_next_draft
+  WRAPPER_SRCS mtp_prepare_next_draft_wrapper.cpp
+)
+
+tilelang_register_runtime_kernel(
   NAME pack_uniform_decode_tokens
   WRAPPER_SRCS pack_uniform_decode_tokens_wrapper.cpp
 )

@@ -34,10 +34,6 @@ from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
 
-def _is_graph_scheduler_device(device: torch.device) -> bool:
-    return device.type == "musa"
-
-
 @dataclass(slots=True)
 class PagedAttentionMetadata:
     """kv_lengths contains exact host lengths or None; max_seq_len is only an upper bound."""
@@ -232,19 +228,14 @@ class PagedAttentionMetadataBuilder:
 
     def _build_graph_scheduler(
         self,
-        requests: int,
         kv_seq_lens: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seq_len: int | None = None,
     ) -> torch.Tensor | None:
-        if (
-            not _is_graph_scheduler_device(kv_seq_lens.device)
-            or self._num_heads <= 0
-            or self._page_size <= 0
-            or self._kv_dtype is None
-        ):
+        if kv_seq_lens.device.type != "musa" or self._num_heads <= 0 or self._page_size <= 0 or self._kv_dtype is None:
             return None
 
+        requests = kv_seq_lens.numel()
         kv_heads, head_dim = self._geometry
         width = self._query_width
         # Allocate for the model limit, then plan each replay with the same
@@ -286,9 +277,9 @@ class PagedAttentionMetadataBuilder:
         requests = rows // width
         kv_seq_lens = torch.full((requests,), width, dtype=torch.int32, device=device)
         cu_seqlens = torch.arange(requests + 1, dtype=torch.int32, device=device) * width
-        graph_scheduler = self._build_graph_scheduler(requests, kv_seq_lens, cu_seqlens)
+        graph_scheduler = self._build_graph_scheduler(kv_seq_lens, cu_seqlens)
         draft_step_lengths, draft_step_schedulers = self._allocate_draft_step_schedulers(
-            input_batch, graph_scheduler, requests, device, cu_seqlens
+            input_batch, graph_scheduler, cu_seqlens
         )
         return self.metadata_type(
             self._caches,
@@ -380,7 +371,6 @@ class PagedAttentionMetadataBuilder:
         persistent_metadata._last_update_tokens = input_batch.num_tokens
         if persistent_metadata.graph_scheduler is not None:
             fresh = self._build_graph_scheduler(
-                capacity_reqs,
                 persistent_metadata.kv_seq_lens,
                 persistent_metadata.cu_seqlens,
                 max_seq_len=max(lengths) if lengths else None,
@@ -395,12 +385,8 @@ class PagedAttentionMetadataBuilder:
         self,
         input_batch: InputBatch,
         graph_scheduler: torch.Tensor | None,
-        requests: int,
-        device: torch.device,
         cu_seqlens: torch.Tensor,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-        # Only the captured MTP draft graph carries repair/current pairs. Its later
-        # steps run inside that same graph, so each step needs a fixed B-row plan.
         sampling = input_batch.sampling
         if (
             graph_scheduler is None
@@ -410,16 +396,17 @@ class PagedAttentionMetadataBuilder:
             or sampling.num_steps <= 1
         ):
             return (), ()
-        if requests % 2:
-            raise ValueError("MTP draft graph requires complete repair/current pairs")
-        later = requests // 2
+        later, remainder = divmod(cu_seqlens.numel() - 1, sampling.num_steps + 1)
+        if remainder:
+            message = "MTP draft graph requires complete verifier spans"
+            raise ValueError(message)
         if sampling.selected_rows.numel() > later:
             raise ValueError("MTP selected-row count exceeds graph capacity")
         step_lengths: list[torch.Tensor] = []
         schedulers: list[torch.Tensor] = []
         for _ in range(sampling.num_steps - 1):
-            lengths = torch.full((later,), self._query_width, dtype=torch.int32, device=device)
-            scheduler = self._build_graph_scheduler(later, lengths, cu_seqlens)
+            lengths = cu_seqlens.new_ones((later,))
+            scheduler = self._build_graph_scheduler(lengths, cu_seqlens)
             if scheduler is None or (schedulers and scheduler.shape != schedulers[0].shape):
                 raise ValueError("MTP draft step scheduler must keep one captured shape")
             step_lengths.append(lengths)
@@ -439,8 +426,8 @@ class PagedAttentionMetadataBuilder:
         lengths = persistent_metadata.draft_step_lengths
         if steps != len(schedulers) + 1 or len(lengths) != len(schedulers):
             raise ValueError("MTP draft step count must match graph capture")
-        capacity = persistent_metadata.kv_seq_lens.numel() // 2
-        if persistent_metadata.kv_seq_lens.numel() != capacity * 2 or selected.numel() > capacity:
+        capacity = lengths[0].numel()
+        if selected.numel() > capacity:
             raise ValueError("MTP selected-row count exceeds graph capacity")
         device = persistent_metadata.kv_seq_lens.device
         buf_key = (device, capacity)
@@ -493,7 +480,7 @@ class PagedAttentionMetadataBuilder:
             else:
                 fresh_lengths = torch.where(valid_buf, torch.add(base, step_buf), one)
                 held.copy_(fresh_lengths.to(dtype=held.dtype))
-            fresh = self._build_graph_scheduler(capacity, held, persistent_metadata.cu_seqlens)
+            fresh = self._build_graph_scheduler(held, persistent_metadata.cu_seqlens)
             if fresh is None or fresh.shape != destination.shape:
                 raise ValueError("MTP draft step scheduler shape changed")
             destination.copy_(fresh)

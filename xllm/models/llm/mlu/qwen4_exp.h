@@ -782,7 +782,6 @@ const bool qwen4_mtp_registered = []() {
   draft.supports_grouped_mtp_graph = true;
   draft.graph_block_table_extra_columns = 0;
   draft.enable_piecewise_graph = true;
-  draft.supports_accepted_span_replay = true;
   draft.supports_native_index_share_for_iteration = false;
   ModelRegistry::register_mtp_capabilities("qwen4_exp_mtp", draft);
   return true;
