@@ -18,6 +18,12 @@ limitations under the License.
 #include <glog/logging.h>
 #include <musa_runtime.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
+
+#include "util/env_var.h"
+namespace xllm::kernel::musa {
+void register_qwen4_route_probe(const void*, int);
+}
+
 namespace {
 struct Qwen4DecodeProf {
   bool enabled = false;
@@ -151,6 +157,10 @@ Qwen4DecoderLayerImpl::Qwen4DecoderLayerImpl(const ModelContext& context,
                                          quant_args,
                                          parallel_args,
                                          options));
+  if (util::get_bool_env("XLLM_QWEN4_ROUTE_DIAG", false) &&
+      args.model_type() != "qwen4_moe_mtp") {
+    kernel::musa::register_qwen4_route_probe(moe_.get(), layer_id_);
+  }
 }
 
 void Qwen4DecoderLayerImpl::load_state_dict(const StateDict& state_dict) {

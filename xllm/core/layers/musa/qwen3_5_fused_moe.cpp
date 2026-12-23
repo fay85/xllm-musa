@@ -25,6 +25,14 @@ limitations under the License.
 #include "kernels/musa/musa_ops_api.h"
 
 namespace xllm::kernel::musa {
+void record_qwen4_route(const void*,
+                        const torch::Tensor&,
+                        const torch::Tensor&,
+                        const torch::Tensor&,
+                        const torch::Tensor&,
+                        const torch::Tensor&,
+                        const torch::Tensor&,
+                        const torch::Tensor&);
 std::pair<torch::Tensor, torch::Tensor> qwen4_moe_router_and_shared_gate_bf16(
     const torch::Tensor& hidden_states,
     const torch::Tensor& router_weight,
@@ -521,6 +529,11 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
     bool is_decode) {
   const int64_t num_tokens = hidden_states.size(0);
   torch::Tensor topk_weights;
+  static const bool probe_enabled =
+      util::get_bool_env("XLLM_QWEN4_ROUTE_DIAG", false);
+  const bool probe = probe_enabled && is_qwen4_moe_ && is_decode &&
+                     use_contiguous_fp8_moe_ && num_tokens == 27 &&
+                     hidden_size_ == 2048 && num_experts_ == 256 && topk_ == 8;
   torch::Tensor topk_ids;
   {
     auto router_logits = gate_->forward(hidden_states);
@@ -534,6 +547,9 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
       topk_ids = std::get<1>(topk_result).to(torch::kInt32);
       topk_weights = topk_weights / topk_weights.sum(-1, true);
     }
+    if (probe)
+      kernel::musa::record_qwen4_route(
+          this, hidden_states, router_logits, topk_ids, {}, {}, {}, {});
   }
 
   const int64_t assignment_count = num_tokens * topk_;
@@ -879,6 +895,15 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
     // by expert. Gather in BF16 before quantization; Float8 index_copy is not
     // supported by torch_musa and byte-view scatter is not correctness-safe.
     auto sorted_token_indices = torch::floor_divide(original_indices, topk_);
+    if (probe)
+      kernel::musa::record_qwen4_route(this,
+                                       hidden_states,
+                                       {},
+                                       flat_ids,
+                                       std::get<0>(route_index),
+                                       dst_src_i32,
+                                       token_counts_i32,
+                                       sorted_token_indices);
     auto sorted_hidden =
         hidden_states.index_select(0, sorted_token_indices).contiguous();
     auto [sorted_hidden_fp8, sorted_hidden_scale] =

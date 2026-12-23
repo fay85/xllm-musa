@@ -95,6 +95,63 @@ using speculative_worker::record_metadata_ready_event;
 using speculative_worker::wait_metadata_ready_event;
 
 #if defined(USE_MUSA)
+// Diagnostic only. These reductions synchronize the compute stream and can
+// change overlap timing. Do not log tokens, logits vectors, or request IDs.
+void trace_qwen4_k2(const ForwardInput& input,
+                    const std::vector<ForwardOutput>& drafts,
+                    const ForwardOutput& target,
+                    const torch::Tensor& accepted,
+                    const torch::Tensor& positions,
+                    int32_t batch) {
+  const auto& slots = input.input_params.embedding.linear_state_ids;
+  if (batch <= 0 || slots.size() != static_cast<size_t>(batch) ||
+      drafts.size() != 2 || !target.logits.defined() ||
+      target.logits.dim() != 2 || target.logits.size(0) != 3 * batch ||
+      accepted.numel() != 3 * batch || positions.numel() != 3 * batch ||
+      !drafts.front().sample_output.next_tokens.defined() ||
+      drafts.front().sample_output.next_tokens.numel() != batch) {
+    LOG_FIRST_N(WARNING, 1) << "[QWEN4_K2_DIAG] skipped incompatible shape";
+    return;
+  }
+  // The first verification row is conditioned only on accepted history.
+  const auto first = target.logits.view({batch, 3, -1}).select(1, 0);
+  const auto best = first.max(1);
+  const auto proposal =
+      drafts.front().sample_output.next_tokens.reshape({batch}).to(
+          torch::kLong);
+  const auto valid = (proposal >= 0) & (proposal < first.size(1));
+  const auto proposed_score =
+      first.gather(1, proposal.clamp(0, first.size(1) - 1).view({batch, 1}))
+          .view({batch});
+  const auto& dl = drafts.front().logits;
+  const bool have_draft =
+      dl.defined() && dl.dim() == 2 && dl.size(0) == batch && dl.size(1) > 0;
+  const auto draft_peak =
+      have_draft ? std::get<0>(dl.max(1)).to(torch::kFloat)
+                 : torch::zeros_like(proposed_score).to(torch::kFloat);
+  const auto report =
+      torch::stack(
+          {positions.reshape({batch, 3}).select(1, 0).to(torch::kFloat),
+           std::get<0>(best).to(torch::kFloat),
+           proposed_score.to(torch::kFloat),
+           draft_peak,
+           valid.to(torch::kFloat),
+           (std::get<1>(best) == proposal).to(torch::kFloat),
+           (accepted.reshape({batch, 3}) >= 0).sum(1).to(torch::kFloat)},
+          1)
+          .cpu()
+          .contiguous();
+  for (int32_t r = 0; r < batch; ++r) {
+    const float* v = report.data_ptr<float>() + r * 7;
+    LOG(INFO) << "[QWEN4_K2_DIAG] bs=" << batch << " row=" << r
+              << " slot=" << slots[r] << " pos=" << static_cast<int64_t>(v[0])
+              << " target_peak=" << v[1] << " proposed_score=" << v[2]
+              << " have_draft=" << have_draft << " draft_peak=" << v[3]
+              << " valid=" << v[4] << " top1_match=" << v[5]
+              << " advance=" << v[6];
+  }
+}
+
 constexpr int64_t kBlockFp8Rows = 128;
 // The exact argmax is recovered whenever block-FP8 error keeps it among this
 // many best approximate logits.
@@ -3283,6 +3340,19 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
     }
 
 #if defined(USE_MUSA)
+    static const bool trace_k2 =
+        util::get_bool_env("XLLM_QWEN4_K2_DIAG", false);
+    if (trace_k2 && num_val_tokens == 3 && !needs_padding &&
+        options_.instance_role() == InstanceRole::DECODE &&
+        context_.get_model_args().model_type() == "qwen4_moe" &&
+        !uses_step_major_validate_layout()) {
+      trace_qwen4_k2(input,
+                     draft_outputs,
+                     target_output_for_validate,
+                     val_output.next_tokens,
+                     validate_positions,
+                     batch_size);
+    }
     if (validate_input.input_params.gdn_mtp_verify_cache != nullptr &&
         validate_input.input_params.gdn_mtp_verify_cache->enabled) {
       layer::scatter_gdn_mtp_verify_ssm_states(

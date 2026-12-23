@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "core/kernels/cuda/device_utils.cuh"
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/qwen4_route_probe.cuh"
 #include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::kernel::musa {
