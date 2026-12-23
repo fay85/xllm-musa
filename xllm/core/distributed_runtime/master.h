@@ -70,7 +70,7 @@ class Master {
   }
 
   // Start/stop online timeline profiling on all workers. Forwards to the
-  // engine, which broadcasts to every worker. CUDA only for now.
+  // engine, which broadcasts to every worker.
   virtual bool start_profile() {
     return engine_ ? engine_->start_profile() : false;
   }

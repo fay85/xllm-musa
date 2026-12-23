@@ -248,8 +248,8 @@ class WorkerImpl {
                                  uint64_t lora_int_id);
   virtual bool unload_lora_adapter(const std::string& lora_name);
 
-  // Start/stop online timeline profiling on this worker's device. CUDA only
-  // for now; on other backends these are no-ops returning false.
+  // Start/stop online timeline profiling on this worker's device (CUDA, NPU,
+  // DCU, and MUSA; returns false on unsupported backends or platforms).
   virtual bool start_profile();
 
   virtual bool stop_profile();

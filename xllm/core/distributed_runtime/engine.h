@@ -244,7 +244,8 @@ class Engine {
     return false;
   };
 
-  // Start/stop online timeline profiling on all workers. CUDA only for now.
+  // Start/stop online timeline profiling on all workers (CUDA, NPU, DCU, and
+  // MUSA; see WorkerImpl::start_profile for supported backends).
   virtual bool start_profile() {
     LOG(ERROR) << "start_profile is not implemented for this engine!";
     return false;

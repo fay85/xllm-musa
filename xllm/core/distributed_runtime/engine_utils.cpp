@@ -180,6 +180,37 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
   return std::nullopt;
 }
 
+template <typename Operation>
+bool run_worker_profile_operation(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers,
+    std::string_view gerund,
+    std::string_view verb,
+    std::string_view label,
+    const Operation& operation) {
+  LOG(INFO) << gerund << " profiler on " << workers.size() << " worker(s).";
+  if (workers.empty()) {
+    LOG(ERROR) << "No worker clients available to " << verb << " profiling.";
+    return false;
+  }
+
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(workers.size());
+  for (const auto& worker : workers) {
+    futures.emplace_back(operation(*worker));
+  }
+
+  const auto results = folly::collectAll(futures).get();
+  bool all_ok = true;
+  for (size_t rank = 0; rank < results.size(); ++rank) {
+    const auto& result = results[rank];
+    if (!result.hasValue() || !result.value()) {
+      LOG(ERROR) << label << " profile failed on worker rank " << rank << ".";
+      all_ok = false;
+    }
+  }
+  return all_ok;
+}
+
 }  // namespace
 
 std::vector<int64_t> collect_active_activation_memory(
@@ -196,6 +227,26 @@ std::vector<int64_t> collect_active_activation_memory(
     memories.emplace_back(result.value());
   }
   return memories;
+}
+
+bool start_worker_profile(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers) {
+  return run_worker_profile_operation(
+      workers,
+      /*gerund=*/"Starting",
+      /*verb=*/"start",
+      /*label=*/"Start",
+      [](WorkerClient& worker) { return worker.start_profile_async(); });
+}
+
+bool stop_worker_profile(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers) {
+  return run_worker_profile_operation(
+      workers,
+      /*gerund=*/"Stopping",
+      /*verb=*/"stop",
+      /*label=*/"Stop",
+      [](WorkerClient& worker) { return worker.stop_profile_async(); });
 }
 
 [[noreturn]] void abort_worker_group(

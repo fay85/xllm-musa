@@ -110,6 +110,10 @@ class VLMEngine : public Engine {
                       const int32_t src_dp_size,
                       const int32_t src_kv_split_size = 1) override;
 
+  bool start_profile() override;
+
+  bool stop_profile() override;
+
   // P2P link for weight transfer - each worker links to one remote addr
  private:
   template <typename TargetEngine>

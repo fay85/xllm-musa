@@ -636,12 +636,12 @@ void LLMEngine::fill_dp_group_metadata(ParallelInput& parallel,
 
 ForwardInput LLMEngine::prepare_dp_group_input(uint32_t dp_rank, Batch& batch) {
   CHECK_LT(dp_rank, dp_size_);
-  ForwardInput input = batch.prepare_forward_input(
-      args_,
-      threadpool_.get(),
-      cp_size_,
-      options_.speculative_algorithm(),
-      &options_);
+  ForwardInput input =
+      batch.prepare_forward_input(args_,
+                                  threadpool_.get(),
+                                  cp_size_,
+                                  options_.speculative_algorithm(),
+                                  &options_);
   CHECK(!input.runtime_.input_host_buffer_has_layout);
   const int32_t local_tokens =
       static_cast<int32_t>(input.host_token_ids().numel());
@@ -994,12 +994,12 @@ std::vector<ForwardInput> LLMEngine::prepare_inputs(std::vector<Batch>& batch) {
     // Linear-state saves deferred from the previous step are executed by the
     // LINEAR leaf inside allocate_for_sequence (scheduler-side), so the builder
     // below already sees the rotated live slot -- no apply step is needed here.
-    batched_inputs.emplace_back(std::move(batch[dp_rank].prepare_forward_input(
-        args_,
-        threadpool_.get(),
-        cp_size_,
-        options_.speculative_algorithm(),
-        &options_)));
+    batched_inputs.emplace_back(std::move(
+        batch[dp_rank].prepare_forward_input(args_,
+                                             threadpool_.get(),
+                                             cp_size_,
+                                             options_.speculative_algorithm(),
+                                             &options_)));
     const BatchForwardType& current_batch_forward_type =
         batched_inputs[dp_rank].input_params.meta.batch_forward_type;
     dp_global_token_nums[dp_rank] =
@@ -1274,52 +1274,10 @@ bool LLMEngine::unload_lora_broadcast(const std::string& lora_name) {
 }
 
 bool LLMEngine::start_profile() {
-  LOG(INFO) << "Starting profiler on " << worker_clients_num_ << " worker(s).";
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "No worker clients available to start profiling.";
-    return false;
-  }
-
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_num_);
-  for (auto& worker : worker_clients_) {
-    futures.push_back(worker->start_profile_async());
-  }
-
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Start profile failed on a worker.";
-      return false;
-    }
-  }
-
-  return true;
+  return start_worker_profile(worker_clients_);
 }
 
-bool LLMEngine::stop_profile() {
-  LOG(INFO) << "Stopping profiler on " << worker_clients_num_ << " worker(s).";
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "No worker clients available to stop profiling.";
-    return false;
-  }
-
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_num_);
-  for (auto& worker : worker_clients_) {
-    futures.push_back(worker->stop_profile_async());
-  }
-
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      LOG(ERROR) << "Stop profile failed on a worker.";
-      return false;
-    }
-  }
-
-  return true;
-}
+bool LLMEngine::stop_profile() { return stop_worker_profile(worker_clients_); }
 
 bool LLMEngine::rl_wakeup(const WakeupOptions& options) {
   LOG(INFO) << "Starting RL wakeup. Worker clients count: "

@@ -48,6 +48,12 @@ void prepare_engine_launch(const runtime::Options& options);
 std::vector<int64_t> collect_active_activation_memory(
     const std::vector<std::shared_ptr<WorkerClient>>& workers);
 
+bool start_worker_profile(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers);
+
+bool stop_worker_profile(
+    const std::vector<std::shared_ptr<WorkerClient>>& workers);
+
 // Marks the engine unhealthy, cancels its workers and terminates the process.
 [[noreturn]] void abort_worker_group(
     const std::vector<std::shared_ptr<WorkerClient>>& workers,

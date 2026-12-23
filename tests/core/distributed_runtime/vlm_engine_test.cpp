@@ -19,6 +19,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 #include "core/distributed_runtime/collective_service.h"
@@ -814,6 +815,62 @@ TEST(BlockTransferInfoProtoTest,
   EXPECT_EQ(decoded_prefetch.blocks[0].token_stripe, -1);
   EXPECT_EQ(decoded_prefetch.blocks[1].token_stripe, 0);
   EXPECT_EQ(decoded_prefetch.blocks[2].token_stripe, 7);
+}
+
+class OnlineProfileWorker final : public WorkerClient {
+ public:
+  OnlineProfileWorker(bool start_ok, bool stop_ok, bool throw_on_stop = false)
+      : start_ok_(start_ok), stop_ok_(stop_ok), throw_on_stop_(throw_on_stop) {}
+
+  folly::SemiFuture<bool> start_profile_async() override {
+    ++start_calls;
+    return folly::makeSemiFuture(start_ok_);
+  }
+
+  folly::SemiFuture<bool> stop_profile_async() override {
+    ++stop_calls;
+    if (throw_on_stop_) {
+      return folly::makeSemiFuture<bool>(
+          folly::make_exception_wrapper<std::runtime_error>("stop failed"));
+    }
+    return folly::makeSemiFuture(stop_ok_);
+  }
+
+  int32_t start_calls = 0;
+  int32_t stop_calls = 0;
+
+ private:
+  bool start_ok_;
+  bool stop_ok_;
+  bool throw_on_stop_;
+};
+
+TEST(EngineUtilsTest, BroadcastsOnlineProfileAndReportsWorkerFailures) {
+  const std::vector<std::shared_ptr<WorkerClient>> empty_workers;
+  EXPECT_FALSE(start_worker_profile(empty_workers));
+  EXPECT_FALSE(stop_worker_profile(empty_workers));
+
+  auto ok_a = std::make_shared<OnlineProfileWorker>(
+      /*start_ok=*/true, /*stop_ok=*/true);
+  auto ok_b = std::make_shared<OnlineProfileWorker>(
+      /*start_ok=*/true, /*stop_ok=*/true);
+  EXPECT_TRUE(start_worker_profile({ok_a, ok_b}));
+  EXPECT_TRUE(stop_worker_profile({ok_a, ok_b}));
+  EXPECT_EQ(ok_a->start_calls, 1);
+  EXPECT_EQ(ok_b->start_calls, 1);
+  EXPECT_EQ(ok_a->stop_calls, 1);
+  EXPECT_EQ(ok_b->stop_calls, 1);
+
+  auto failing_start = std::make_shared<OnlineProfileWorker>(
+      /*start_ok=*/false, /*stop_ok=*/true);
+  auto throwing_stop = std::make_shared<OnlineProfileWorker>(
+      /*start_ok=*/true, /*stop_ok=*/true, /*throw_on_stop=*/true);
+  EXPECT_FALSE(start_worker_profile({failing_start, throwing_stop}));
+  EXPECT_FALSE(stop_worker_profile({failing_start, throwing_stop}));
+  EXPECT_EQ(failing_start->start_calls, 1);
+  EXPECT_EQ(throwing_stop->start_calls, 1);
+  EXPECT_EQ(failing_start->stop_calls, 1);
+  EXPECT_EQ(throwing_stop->stop_calls, 1);
 }
 
 }  // namespace

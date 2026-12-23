@@ -609,6 +609,12 @@ std::vector<int64_t> VLMEngine::get_active_activation_memory() const {
   return collect_active_activation_memory(worker_clients_);
 }
 
+bool VLMEngine::start_profile() {
+  return start_worker_profile(worker_clients_);
+}
+
+bool VLMEngine::stop_profile() { return stop_worker_profile(worker_clients_); }
+
 std::vector<PreparedForwardInput> VLMEngine::prepare_inputs(
     std::vector<Batch>& batch) {
   std::vector<PreparedForwardInput> batched_inputs;
