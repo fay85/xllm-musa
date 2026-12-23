@@ -20,6 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/multimodal_config.h"
+#include "core/framework/multimodal/mm_type.h"
 #include "processors/qwen2_vl_image_processor.h"
 
 namespace xllm {
@@ -74,6 +75,20 @@ TEST(QwenImageBudgetTest, UsesBothModelPixelBudgetLayouts) {
     EXPECT_EQ(image_tokens(processor, 512, 512), 256);
     EXPECT_EQ(image_tokens(processor, 32, 32), 64);
   }
+}
+
+TEST(QwenImageBudgetTest, AlignsLargeHeaderBeforeApplyingPixelBudget) {
+  const Qwen2VLImageProcessor processor(image_args());
+  // Only the long edge rounds past INT32_MAX. Both 2:1 layouts should
+  // reduce to the same grid without allocating the source image.
+  const auto large = processor.compute_metadata(
+      MediaHeader{.width = 1 << 30, .height = INT32_MAX});
+  const auto reference =
+      processor.compute_metadata(MediaHeader{.width = 4096, .height = 8192});
+  ASSERT_TRUE(large && reference);
+  EXPECT_TRUE(
+      torch::equal(large->get<torch::Tensor>("image_grid_thw").value(),
+                   reference->get<torch::Tensor>("image_grid_thw").value()));
 }
 
 TEST(QwenImageBudgetTest, PixelLayoutTakesPrecedence) {

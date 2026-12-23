@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <optional>
 
 #include "processors/audio_utils.h"
@@ -34,6 +35,14 @@ int64_t round_up_to_multiple(int64_t max_length, int64_t pad_to_multiple_of) {
     return max_length;
   }
   return (max_length / pad_to_multiple_of + 1) * pad_to_multiple_of;
+}
+
+void set_audio_metadata(int64_t frames, MMDataItem& item) {
+  const auto lengths = torch::tensor({frames}, torch::kInt64);
+  const auto tokens = audio_utils::get_feat_extract_output_lengths(lengths);
+  item.add("feat_length", tokens);
+  item.add("feat_origin_lens", lengths);
+  item.mutable_state().mutable_mm_token_num() = tokens.item<int32_t>();
 }
 
 }  // namespace
@@ -102,6 +111,47 @@ torch::Tensor Qwen3OmniAudioProcessor::extract_log_mel_features(
   return (log_spec + 4.0) / 4.0;
 }
 
+std::optional<Qwen3OmniAudioProcessor::AudioWindow>
+Qwen3OmniAudioProcessor::audio_window(int64_t samples) const {
+  // HF trims incomplete hops before truncation and padding.
+  const int64_t limit = round_up_to_multiple(
+      max_length_ > 0 ? max_length_ : n_samples_, pad_to_multiple_of_);
+  const int64_t aligned = samples / hop_length_ * hop_length_;
+  const int64_t valid = truncation_ ? std::min(aligned, limit) : aligned;
+  const int64_t padded =
+      padding_strategy_ == kPaddingMaxLength ? std::max(valid, limit) : valid;
+  if (valid <= 0 || padded <= n_fft_ / 2 ||
+      (padded > valid && padding_side_ != "right" && padding_side_ != "left")) {
+    return std::nullopt;
+  }
+
+  // Centered STFT uses reflect padding on both sides and drops its last frame.
+  // The valid sample mask is one contiguous interval. Select exactly the hop
+  // starts inside it, including when left padding ends between hops.
+  const int64_t total = (padded - n_fft_ % 2) / hop_length_;
+  const int64_t offset = padding_side_ == "left" ? padded - valid : 0;
+  const int64_t first =
+      return_attention_mask_ && offset > 0 ? 1 + (offset - 1) / hop_length_ : 0;
+  const int64_t frames = return_attention_mask_
+                             ? std::min(valid / hop_length_, total - first)
+                             : total;
+  if (frames <= 0) {
+    return std::nullopt;
+  }
+  return AudioWindow{valid, padded, first, frames};
+}
+
+std::optional<MMDataItem> Qwen3OmniAudioProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  const auto window = audio_window(header.samples);
+  if (!window) {
+    return std::nullopt;
+  }
+  MMDataItem item(MMType::AUDIO);
+  set_audio_metadata(window->frames, item);
+  return item;
+}
+
 bool Qwen3OmniAudioProcessor::process(const torch::Tensor& origin_audio,
                                       const AudioMetadata& /*metadata*/,
                                       MMDataItem& output_item) const {
@@ -116,41 +166,20 @@ bool Qwen3OmniAudioProcessor::process(const torch::Tensor& origin_audio,
     return false;
   }
 
-  // Align with transformers/qwen_omni_utils trim_to_hop_length: drop tail
-  // samples that do not fill a complete hop, so the STFT tail frames (and the
-  // audio encoder's last output tokens) match the reference.
-  int64_t valid_length = wave.size(0) / hop_length_ * hop_length_;
-  if (valid_length == 0) {
-    LOG(ERROR) << "Audio is shorter than one hop (" << hop_length_
-               << " samples)";
+  const auto window = audio_window(wave.size(0));
+  if (!window) {
+    LOG(ERROR) << "Invalid audio length or padding configuration";
     return false;
   }
+  const int64_t valid_length = window->valid;
+  const int64_t padded_length = window->padded;
+  const bool pad_right = padding_side_ == "right";
   wave = wave.slice(0, 0, valid_length);
-
-  // HF pads a single clip to max_length (default: one chunk of n_samples_);
-  // LONGEST padding is a no-op for a single clip.
-  const int64_t max_length = round_up_to_multiple(
-      max_length_ > 0 ? max_length_ : n_samples_, pad_to_multiple_of_);
-
-  if (truncation_ && valid_length > max_length) {
-    wave = wave.slice(0, 0, max_length);
-    valid_length = max_length;
-  }
-
   torch::Tensor padded = wave;
-  int64_t padded_length = valid_length;
-  bool pad_right = true;
-  if (padding_strategy_ == kPaddingMaxLength && valid_length < max_length) {
-    if (padding_side_ == "right" || padding_side_ == "left") {
-      pad_right = (padding_side_ == "right");
-      padded = torch::full({max_length}, padding_value_, wave.options());
-      const int64_t offset = pad_right ? 0 : max_length - valid_length;
-      padded.narrow(0, offset, valid_length).copy_(wave);
-      padded_length = max_length;
-    } else {
-      LOG(ERROR) << "Invalid padding side: " << padding_side_;
-      return false;
-    }
+  if (padded_length > valid_length) {
+    padded = torch::full({padded_length}, padding_value_, wave.options());
+    const int64_t offset = pad_right ? 0 : padded_length - valid_length;
+    padded.narrow(0, offset, valid_length).copy_(wave);
   }
 
   if (do_normalize_) {
@@ -173,34 +202,13 @@ bool Qwen3OmniAudioProcessor::process(const torch::Tensor& origin_audio,
   torch::Tensor frame_features =
       extract_log_mel_features(padded.unsqueeze(0))[0].permute({1, 0});
 
-  torch::Tensor input_features;
-  torch::Tensor feat_origin_lens;
   if (return_attention_mask_) {
-    // 0/1 sample mask, resampled to one entry per hop == one per STFT frame.
-    torch::Tensor mask = torch::zeros({padded_length}, torch::kInt32);
-    const int64_t ones_offset = pad_right ? 0 : padded_length - valid_length;
-    mask.narrow(0, ones_offset, valid_length).fill_(1);
-    torch::Tensor rescaled_mask = mask.index(
-        {torch::indexing::Slice(0, torch::indexing::None, hop_length_)});
-    if (padded_length % hop_length_ != 0) {
-      rescaled_mask = rescaled_mask.slice(0, 0, rescaled_mask.size(0) - 1);
-    }
-    feat_origin_lens =
-        torch::tensor({rescaled_mask.sum().item<int64_t>()}, torch::kLong);
-    input_features = frame_features.index({rescaled_mask.to(torch::kBool)});
-  } else {
-    feat_origin_lens = torch::tensor({frame_features.size(0)}, torch::kLong);
-    input_features = frame_features;
+    frame_features =
+        frame_features.narrow(0, window->first_frame, window->frames)
+            .contiguous();
   }
-
-  torch::Tensor feat_length =
-      audio_utils::get_feat_extract_output_lengths(feat_origin_lens);
-
-  output_item.add<torch::Tensor>("input_features", input_features);
-  output_item.add<torch::Tensor>("feat_length", feat_length);
-  output_item.add<torch::Tensor>("feat_origin_lens", feat_origin_lens);
-  output_item.mutable_state().mutable_mm_token_num() =
-      static_cast<int32_t>(feat_length.sum().item<int64_t>());
+  set_audio_metadata(window->frames, output_item);
+  output_item.add("input_features", frame_features);
   return true;
 }
 

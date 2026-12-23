@@ -33,6 +33,8 @@ limitations under the License.
 
 namespace xllm {
 
+bool is_inline_media(const MMContent& content);
+
 using EmbeddingInput = EmbeddingOutput;
 
 struct MMInputItem {
@@ -63,6 +65,7 @@ struct MMInputItem {
   uint32_t type = MMType::NONE;
 
   std::string raw_data;  // binary
+  MediaHeader header;    // Populated by the metadata probe.
   std::optional<XXH3Key> hash_key;
 
   torch::Tensor decode_image;  // image: rgb, [c,h,w], uint8
@@ -184,23 +187,25 @@ class MMInputTransfer {
   explicit MMInputTransfer(const VideoFrameSelector& select_frames = {});
   ~MMInputTransfer();
 
-  MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);
+  // A mutable source still needs a content check on a prepared cache hit.
+  enum class Action { DECODE, LOAD_ONLY, SKIP, PROBE, DECODE_LOADED };
   MMErrCode trans(const std::vector<Message>& messages,
                   MMInput& inputs,
-                  const std::vector<bool>& skip_items);
+                  const std::vector<Action>* actions = nullptr);
+
+  // Complete a probed raw-media batch without reading its sources again.
+  MMErrCode decode_loaded(const MMContentVec& media, MMInput& inputs);
 
  private:
   MMErrCode process_item(const MMContent& content,
                          MMInputItem& input,
                          const BinaryPayload& payload,
-                         MediaRequestBudget* media_budget);
-  MMErrCode trans_impl(const std::vector<Message>& messages,
-                       MMInput& inputs,
-                       const std::vector<bool>* skip_items);
+                         MediaRequestBudget* media_budget,
+                         Action action = Action::DECODE);
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
                            const BinaryPayload& payload,
-                           const std::vector<bool>* skip_items,
+                           const std::vector<Action>* actions,
                            size_t item_offset,
                            MediaRequestBudget& media_budget);
 

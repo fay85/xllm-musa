@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -55,6 +56,18 @@ class MMDataItem {
   void set_data(MMDict data) { data_ = std::move(data); }
 
   MMType type() const { return type_; }
+
+  // A soundtrack contributes to the batch modalities, but the source item
+  // remains VIDEO for prompt validation and serialization.
+  uint32_t modalities() const {
+    return type_ | (has_audio_track_ ? MMType::AUDIO : MMType::NONE);
+  }
+
+  void merge_audio(MMDataItem&& audio) {
+    data_.merge(audio.data_);
+    has_audio_track_ = true;
+  }
+
   bool has(const MMKey& key) const;
 
   void get(const MMKey& key, std::vector<torch::Tensor>& vec) const;
@@ -104,6 +117,7 @@ class MMDataItem {
 
  private:
   MMType type_ = MMType::NONE;
+  bool has_audio_track_ = false;
   MMDict data_;
   MMMetadata metadata_;
   MMItemState state_;

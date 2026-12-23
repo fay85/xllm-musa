@@ -61,8 +61,9 @@ std::optional<Size> smart_resize(int32_t num_frames,
       static_cast<int32_t>(std::rint(width / static_cast<double>(factor))) *
       factor;
 
-  if (t_bar * h_bar * w_bar > max_pixels) {
-    double beta = std::sqrt((num_frames * height * width) /
+  const int64_t pixels = static_cast<int64_t>(t_bar) * h_bar * w_bar;
+  if (pixels > max_pixels) {
+    double beta = std::sqrt((static_cast<double>(num_frames) * height * width) /
                             static_cast<double>(max_pixels));
     h_bar = static_cast<int32_t>(
                 std::floor(height / beta / static_cast<double>(factor))) *
@@ -70,9 +71,9 @@ std::optional<Size> smart_resize(int32_t num_frames,
     w_bar = static_cast<int32_t>(
                 std::floor(width / beta / static_cast<double>(factor))) *
             factor;
-  } else if (t_bar * h_bar * w_bar < min_pixels) {
+  } else if (pixels < min_pixels) {
     double beta = std::sqrt(min_pixels /
-                            static_cast<double>(height * width * num_frames));
+                            (static_cast<double>(height) * width * num_frames));
     h_bar = static_cast<int32_t>(
                 std::ceil(height * beta / static_cast<double>(factor))) *
             factor;
@@ -316,10 +317,6 @@ torch::Tensor Glm4VVideoProcessor::sample_frames(
       kMaxFrameCount);
 
   const double duration_per_frame = 1.0 / metadata.fps;
-  std::vector<double> timestamps(total_frames);
-  for (int32_t i = 0; i < total_frames; ++i) {
-    timestamps[i] = static_cast<double>(i) * duration_per_frame;
-  }
   const int32_t max_second = static_cast<int32_t>(duration);
 
   torch::Tensor frame_indices;
@@ -329,7 +326,7 @@ torch::Tensor Glm4VVideoProcessor::sample_frames(
         0, total_frames - 1, extract_t, torch::dtype(torch::kLong));
   } else {
     std::vector<int64_t> tmp;
-    tmp.reserve(static_cast<size_t>(total_frames));
+    tmp.reserve(static_cast<size_t>(extract_t) + 1);
     double current_second = 0.0;
     // Keep the temporal-patch-scaled walk and redistribute excess candidates
     // uniformly below.
@@ -337,10 +334,12 @@ torch::Tensor Glm4VVideoProcessor::sample_frames(
         1.0 / (static_cast<double>(video_temporal_patch_size_) * target_fps);
 
     for (int32_t frame_index = 0; frame_index < total_frames; frame_index++) {
-      if (timestamps[frame_index] >= current_second) {
+      if (frame_index * duration_per_frame >= current_second) {
         current_second += inv_fps;
         tmp.push_back(frame_index);
-        if (current_second >= static_cast<double>(max_second)) {
+        // Surplus candidates always switch to uniform selection below.
+        if (tmp.size() > static_cast<size_t>(extract_t) ||
+            current_second >= static_cast<double>(max_second)) {
           break;
         }
       }
@@ -385,6 +384,69 @@ torch::Tensor Glm4VVideoProcessor::sample_frames(
   return torch::tensor(uniq, torch::TensorOptions().dtype(torch::kLong));
 }
 
+std::optional<Size> Glm4VVideoProcessor::target_size(int32_t frames,
+                                                     int32_t height,
+                                                     int32_t width) const {
+  const int32_t factor = video_patch_size_ * video_merge_size_;
+  if (video_min_tokens_ > 0 && video_max_tokens_ > 0) {
+    constexpr int32_t kVaMaxVideoTokens = 30000;
+    const bool fixed = sampling_mode_ == SamplingMode::FIXED_FPS;
+    const int32_t max_tokens =
+        fixed ? std::min(video_max_tokens_, kVaMaxVideoTokens)
+              : video_max_tokens_;
+    return smart_resize_tokens(frames,
+                               height,
+                               width,
+                               video_temporal_patch_size_,
+                               factor,
+                               video_min_tokens_,
+                               max_tokens,
+                               fixed);
+  }
+  return smart_resize(frames,
+                      height,
+                      width,
+                      video_temporal_patch_size_,
+                      factor,
+                      video_min_pixels_,
+                      video_max_pixels_);
+}
+
+void Glm4VVideoProcessor::record_sample(VideoMetadata& metadata,
+                                        torch::Tensor indices) const {
+  // Fixed FPS pads timestamps to pairs, but resize uses the unpadded count.
+  if (sampling_mode_ == SamplingMode::FIXED_FPS && indices.size(0) % 2 != 0) {
+    indices = torch::cat({indices, indices.slice(0, -1)}, 0);
+  }
+  set_frame_indices(metadata, indices);
+}
+
+std::optional<MMDataItem> Glm4VVideoProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  auto meta = metadata_from_header(header);
+  if (!meta || !do_resize_ || !do_sample_frame_ || video_patch_size_ <= 0 ||
+      video_merge_size_ <= 0 || video_temporal_patch_size_ <= 0) {
+    return std::nullopt;
+  }
+  const auto indices = sample_frames(*meta);
+  if (indices.numel() == 0) {
+    return std::nullopt;
+  }
+  const auto size = target_size(
+      static_cast<int32_t>(indices.numel()), header.height, header.width);
+  if (!size || size->first <= 0 || size->second <= 0) {
+    return std::nullopt;
+  }
+  meta->frames_preselected = sampling_mode_ == SamplingMode::FIXED_FPS;
+  record_sample(*meta, indices);
+  const auto grid = video_grid(indices.numel(),
+                               size->first,
+                               size->second,
+                               video_temporal_patch_size_,
+                               video_patch_size_);
+  return video_metadata_from_grid(std::move(*meta), grid, video_merge_size_);
+}
+
 bool Glm4VVideoProcessor::process(const torch::Tensor& origin_video,
                                   const VideoMetadata& metadata,
                                   MMDataItem& output_item) const {
@@ -394,12 +456,9 @@ bool Glm4VVideoProcessor::process(const torch::Tensor& origin_video,
   if (!process_video(origin_video, output_metadata, pixel_values, thw)) {
     return false;
   }
-  output_item = MMDataItem(
-      MMType::VIDEO,
-      MMDict{{"pixel_values_videos", pixel_values}, {"video_grid_thw", thw}},
-      output_metadata);
-  output_item.mutable_state().mutable_mm_token_num() =
-      grid_thw_token_num(thw, video_merge_size_);
+  output_item = video_metadata_from_grid(
+      std::move(output_metadata), thw, video_merge_size_);
+  output_item.add("pixel_values_videos", pixel_values);
   return true;
 }
 
@@ -435,26 +494,7 @@ bool Glm4VVideoProcessor::process_video(const torch::Tensor& origin_video,
   if (video.size(0) == 0) {
     return false;
   }
-  if (match_va && indices.size(0) % 2 != 0) {
-    indices = torch::cat({indices, indices.slice(0, -1)}, 0);
-  }
-  const int64_t sampled_total_frames = indices.size(0);
-
-  metadata.frame_indices = indices;
-  metadata.timestamps.clear();
-  metadata.timestamps.reserve(static_cast<size_t>(sampled_total_frames));
-  double fps_for_ts = (metadata.fps > 0.0) ? metadata.fps : 24.0;
-  for (int64_t i = 0; i < sampled_total_frames; ++i) {
-    int64_t frame_idx = metadata.frame_indices[i].item<int64_t>();
-    metadata.timestamps.push_back(static_cast<double>(frame_idx) / fps_for_ts);
-  }
-
-  if (metadata.total_num_frames > 0 && metadata.fps > 0.0) {
-    metadata.sampled_fps = double(sampled_total_frames) /
-                           double(metadata.total_num_frames) * metadata.fps;
-  } else {
-    metadata.sampled_fps = fps_for_ts;
-  }
+  record_sample(metadata, indices);
 
   auto shape = video.sizes();
   auto channel = shape[1];
@@ -463,29 +503,9 @@ bool Glm4VVideoProcessor::process_video(const torch::Tensor& origin_video,
   auto resized_width = shape[3];
 
   if (do_resize_) {
-    std::optional<Size> size;
-    if (video_min_tokens_ > 0 && video_max_tokens_ > 0) {
-      constexpr int32_t kVaMaxVideoTokens = 30000;
-      const int32_t max_tokens =
-          match_va ? std::min(video_max_tokens_, kVaMaxVideoTokens)
-                   : video_max_tokens_;
-      size = smart_resize_tokens(time_len,
-                                 resized_height,
-                                 resized_width,
-                                 video_temporal_patch_size_,
-                                 video_patch_size_ * video_merge_size_,
-                                 video_min_tokens_,
-                                 max_tokens,
-                                 match_va);
-    } else {
-      size = smart_resize(time_len,
-                          resized_height,
-                          resized_width,
-                          video_temporal_patch_size_,
-                          video_patch_size_ * video_merge_size_,
-                          video_min_pixels_,
-                          video_max_pixels_);
-    }
+    const auto size = target_size(static_cast<int32_t>(time_len),
+                                  static_cast<int32_t>(resized_height),
+                                  static_cast<int32_t>(resized_width));
     if (!size) {
       return false;
     }

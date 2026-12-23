@@ -33,11 +33,22 @@ class Qwen3OmniAudioProcessor : public AudioProcessor {
  public:
   explicit Qwen3OmniAudioProcessor(const ModelArgs& args);
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const torch::Tensor& origin_audio,
                const AudioMetadata& metadata,
                MMDataItem& output_item) const override;
 
  private:
+  struct AudioWindow {
+    int64_t valid;
+    int64_t padded;
+    int64_t first_frame;
+    int64_t frames;
+  };
+  std::optional<AudioWindow> audio_window(int64_t samples) const;
+
   // STFT -> log-mel for a [1, T] waveform; returns
   // [1, feature_size_, frames] with the last STFT frame already dropped (HF
   // whisper semantics).

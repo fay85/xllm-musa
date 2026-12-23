@@ -145,9 +145,7 @@ MMItemVec MMInputGatherVisitor::finish(std::vector<MMDataItem>& image_items,
       if (item_type & MMType::AUDIO) {
         CHECK(audio_idx < audio_items.size())
             << "Multimodal item count does not match input.";
-        for (auto& [key, value] : audio_items[audio_idx++].mutable_data()) {
-          video_item.mutable_data()[key] = std::move(value);
-        }
+        video_item.merge_audio(std::move(audio_items[audio_idx++]));
       }
       output_items.push_back(std::move(video_item));
     } else if (item_type & MMType::AUDIO) {

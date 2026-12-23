@@ -48,6 +48,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/multimodal/mm_batch_data.h"
@@ -62,6 +63,8 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "framework/tokenizer/tokenizer_args.h"
+#include "multimodal.pb.h"
+#include "processors/cacheable_multimodal_processor.h"
 #include "processors/deepseek_v41_image_processor.h"
 #include "processors/deepseek_v41_prompt_processor.h"
 #include "processors/processor_util.h"
@@ -1249,6 +1252,11 @@ class MediaTestProcessor final : public MultimodalProcessorBase {
                           MMData& data) const override {
     return real_.bind_prompt_tokens(tokens, data);
   }
+  std::optional<MMDataItem> compute_metadata(
+      MMType type,
+      const MediaHeader& header) const override {
+    return real_.compute_metadata(type, header);
+  }
   mutable std::atomic<int32_t> image_calls{0};
   std::atomic<int32_t> render_calls{0};
   std::function<void()> before_process;
@@ -1503,6 +1511,112 @@ class MediaTokenTokenizer final : public Tokenizer {
   }
 };
 
+TEST_F(TypedImageRequestTest, PreparedImageReusesLocalPixelsWithoutWireLayout) {
+  ScopedConfigValue<std::string> model_impl(
+      ModelConfig::get_instance().model_impl(), "native");
+  ScopedConfigValue<std::string> backend(
+      MultimodalConfig::get_instance().media_backend(), "cpu");
+  ModelArgs args = args_;
+  args.model_type("qwen3_5").dtype("bfloat16").mm_image_patch_size(16);
+  options_.backend("vlm");
+  CacheableMultimodalProcessor processor(
+      std::make_unique<MediaTestProcessor>(args), /*max_cache_items=*/1);
+
+  auto* handled = MULTI_COUNTER_mm_input_items_total.get_stats(
+      /*labels=*/{"image", "raw", "success"});
+  ASSERT_NE(handled, nullptr);
+  const double handled_before = handled->get_value();
+
+  PreparedMultimodalInput prepared;
+  prepared.media.emplace_back(
+      "image_url",
+      ImageURL{"data:image/png;base64," +
+               absl::Base64Escape(image_bytes(/*color=*/17))});
+  std::vector<Message> messages;
+  messages.emplace_back("user", prepared.media);
+  ASSERT_TRUE(
+      processor.process_mm_metadata(messages, {}, prepared.metadata).ok());
+  ASSERT_EQ(prepared.metadata.size(), 1);
+  EXPECT_DOUBLE_EQ(handled->get_value(), handled_before + 1);
+  const auto& item = prepared.metadata.items<MMItemVec>().front();
+  EXPECT_FALSE(item.has("pixel_values"));
+
+  proto::MultimodalPrompt prompt;
+  ASSERT_TRUE(encode_prepared_media_metadata(
+      prepared.metadata, prompt.mutable_mm_data(), /*include_tensors=*/false));
+  ASSERT_TRUE(prompt.mm_data().items(0).dict().empty());
+  PreparedMultimodalInput decoded;
+  ASSERT_TRUE(decode_prepared_multimodal_input(prompt, decoded).ok());
+  const auto& expected = decoded.metadata.items<MMItemVec>();
+  const auto restore = [&](MMData& out) {
+    return processor.process_mm_input(messages, {}, out, &expected);
+  };
+  // Both the header-only and cold restore paths must enforce source pixels.
+  // Reject before a cache entry exists, then retry with the normal budget.
+  {
+    ScopedConfigValue<int64_t> limit(
+        MultimodalConfig::get_instance().image_decode_max_pixels(),
+        28 * 56 - 1);
+    MMData rejected;
+    EXPECT_FALSE(processor.process_mm_metadata(messages, {}, rejected).ok());
+    EXPECT_FALSE(restore(rejected).ok());
+    EXPECT_FALSE(
+        processor.lookup_processed(item.state().schedule_data().key, rejected));
+  }
+  MMData cold;
+  MMData hot;
+  ASSERT_TRUE(restore(cold).ok());
+  EXPECT_DOUBLE_EQ(handled->get_value(), handled_before + 2);
+  MMData cached;
+  ASSERT_TRUE(
+      processor.lookup_processed(item.state().schedule_data().key, cached));
+  ASSERT_TRUE(restore(hot).ok());
+  // The probe and cold restore both ran a handler. The inline hit skipped it.
+  EXPECT_DOUBLE_EQ(handled->get_value(), handled_before + 2);
+  ASSERT_EQ(cold.size(), 1);
+  ASSERT_EQ(hot.size(), 1);
+  const auto first =
+      cold.items<MMItemVec>().front().get<torch::Tensor>("pixel_values");
+  const auto reused =
+      hot.items<MMItemVec>().front().get<torch::Tensor>("pixel_values");
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(reused.has_value());
+  EXPECT_EQ(first->data_ptr(), reused->data_ptr());
+
+  // A PNG with IHDR and IEND but no pixel data can only pass the probe.
+  const auto png = image_bytes(17);
+  MMContentVec header_only;
+  header_only.emplace_back(
+      "image_url",
+      ImageURL{
+          "data:image/png;base64," +
+          absl::Base64Escape(png.substr(0, 33) + png.substr(png.size() - 12))});
+  const std::vector<Message> probe{Message("user", std::move(header_only))};
+  MMData layout;
+  EXPECT_TRUE(processor.process_mm_metadata(probe, {}, layout).ok());
+  MMData pixels;
+  EXPECT_FALSE(processor.process_mm_input(probe, {}, pixels).ok());
+
+  // Without a metadata provider, the same header forces a failed decode.
+  FakeProcessor fallback;
+  const InputMetricsSnapshot before;
+  EXPECT_FALSE(fallback.process_mm_metadata(probe, {}, pixels).ok());
+  EXPECT_EQ(HISTOGRAM_mm_transfer_latency_milliseconds.count(),
+            before.transfer_count + 1);
+  EXPECT_EQ(HISTOGRAM_mm_processor_latency_milliseconds.count(),
+            before.processor_count);
+  expect_input_stage_failures(before, /*transfer=*/1, /*processor=*/0);
+
+  // A local hit must still belong to the modality supplied by the caller.
+  MMItemVec wrong_type{MMDataItem(MMType::VIDEO)};
+  wrong_type[0].mutable_state().mutable_schedule_data().key =
+      item.state().schedule_data().key;
+  MMData rejected;
+  EXPECT_EQ(
+      processor.process_mm_input(messages, {}, rejected, &wrong_type).code(),
+      StatusCode::INVALID_ARGUMENT);
+}
+
 TEST_F(TypedImageRequestTest, MetadataOnlyExpansionMatchesPreparedImages) {
   auto tokenizer = std::make_shared<MediaTokenTokenizer>();
   MultimodalProcessor<Qwen2VLPromptProcessor, Qwen2VLImageProcessor> processor(
@@ -1583,6 +1697,7 @@ TEST_F(TypedImageRequestTest, MetadataOnlyExpansionMatchesPreparedImages) {
 
 TEST_F(TypedImageRequestTest,
        GenericPromptUsesLoadedProcessorAndRejectsTampering) {
+  options_.backend("vlm");
   for (const bool deepseek : {false, true}) {
     ModelArgs args = args_;
     args.model_type(deepseek ? "deepseek_v41" : "qwen2_vl");
@@ -1657,6 +1772,33 @@ TEST_F(TypedImageRequestTest,
     EXPECT_TRUE(torch::equal(
         authoritative.items<MMItemVec>()[0].state().mm_token_mask(),
         actual.items<MMItemVec>()[0].state().mm_token_mask()));
+    // Keep the legacy execution above as the reference for both grid shapes.
+    PreparedMultimodalInput projected;
+    projected.prompt = text;
+    projected.media.emplace_back("image_url", ImageURL{kTinyPngDataUrl});
+    ASSERT_TRUE(factory.preprocess(projected).ok());
+    ASSERT_EQ(projected.token_ids, tokens);
+    const auto& item = projected.metadata.items<MMItemVec>().front();
+    EXPECT_FALSE(item.has("pixel_values"));
+    const auto grid = item.get<torch::Tensor>("image_grid_thw");
+    ASSERT_TRUE(grid.has_value());
+    EXPECT_EQ(grid->numel(), deepseek ? 2 : 3);
+    EXPECT_TRUE(
+        torch::equal(*grid,
+                     *authoritative.items<MMItemVec>()[0].get<torch::Tensor>(
+                         "image_grid_thw")));
+    ASSERT_TRUE(encode_prepared_media_metadata(projected.metadata,
+                                               prepared.mutable_mm_data(),
+                                               /*include_tensors=*/false));
+    ASSERT_TRUE(prepared.mm_data().items(0).dict().empty());
+    ASSERT_TRUE(execute(prepared).ok());
+    const auto& restored = actual.items<MMItemVec>().front();
+    const auto& reference = authoritative.items<MMItemVec>().front();
+    EXPECT_TRUE(torch::equal(restored.state().mm_token_mask(),
+                             reference.state().mm_token_mask()));
+    EXPECT_TRUE(torch::equal(*restored.get<torch::Tensor>("pixel_values"),
+                             *reference.get<torch::Tensor>("pixel_values")));
+
     auto tampered = prepared;
     tampered.set_token_ids(0, 99);
     EXPECT_EQ(execute(tampered).code(), StatusCode::INVALID_ARGUMENT);

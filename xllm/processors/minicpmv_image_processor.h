@@ -38,6 +38,9 @@ class MiniCPMVImageProcessor final : public ImageProcessor {
       int32_t scale_resolution,
       bool never_split = false);
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(torch::Tensor image,
                std::vector<torch::Tensor>& new_images,
                std::vector<torch::Tensor>& tgt_sizes) const;

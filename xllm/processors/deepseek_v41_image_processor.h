@@ -44,13 +44,21 @@ class DeepseekV41ImageProcessor final : public ImageProcessor {
   bool process(const std::vector<torch::Tensor>& images,
                std::vector<MMDataItem>& output_items) const override;
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
  private:
-  // Single-image pipeline: resize + pad + normalize + patchify. Writes the
-  // `[n_vit, C, patch, patch]` bf16 patches into `pixel_values` and the
-  // `[n_vit_h, n_vit_w]` grid into `grid`.
-  void process_image(const torch::Tensor& image,
-                     torch::Tensor& pixel_values,
-                     torch::Tensor& grid) const;
+  struct Canvas {
+    int64_t height;
+    int64_t width;
+    int64_t fit_h;
+    int64_t fit_w;
+  };
+
+  Canvas plan_canvas(int64_t src_h, int64_t src_w) const;
+  MMDataItem spatial_layout(const Canvas& plan) const;
+  torch::Tensor process_image(const torch::Tensor& image,
+                              const Canvas& plan) const;
 
   int64_t patch_size_ = 14;
   int64_t downsample_ratio_ = 3;

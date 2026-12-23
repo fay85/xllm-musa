@@ -17,15 +17,23 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <optional>
+
 #include "core/common/macros.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/framework/multimodal/mm_type.h"
 
 namespace xllm {
 
 class AudioProcessor {
  public:
+  // Return std::nullopt when metadata requires full preprocessing.
+  virtual std::optional<MMDataItem> compute_metadata(const MediaHeader&) const {
+    return std::nullopt;
+  }
+
   virtual ~AudioProcessor() = default;
 
   virtual bool process(const torch::Tensor& origin_audio,

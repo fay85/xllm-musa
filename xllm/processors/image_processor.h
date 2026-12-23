@@ -18,16 +18,23 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <optional>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/framework/multimodal/mm_type.h"
 #include "processors/processor_util.h"
 
 namespace xllm {
 
 class ImageProcessor {
  public:
+  // Return std::nullopt when metadata requires full preprocessing.
+  virtual std::optional<MMDataItem> compute_metadata(const MediaHeader&) const {
+    return std::nullopt;
+  }
+
   virtual ~ImageProcessor() = default;
 
   // Returns true when `process()` requires all input images in a single call
@@ -40,6 +47,16 @@ class ImageProcessor {
                        std::vector<MMDataItem>& output_items) const = 0;
 
  protected:
+  static MMDataItem image_metadata_from_grid(int64_t grid_h,
+                                             int64_t grid_w,
+                                             int32_t merge_size) {
+    auto grid = torch::tensor({int64_t{1}, grid_h, grid_w}).reshape({1, 3});
+    MMDataItem item(MMType::IMAGE, MMDict{{"image_grid_thw", grid}});
+    item.mutable_state().mutable_mm_token_num() =
+        grid_thw_token_num(grid, merge_size);
+    return item;
+  }
+
   ImageProcessor() = default;
   explicit ImageProcessor(const ModelArgs& args)
       : output_dtype_(get_pixel_output_dtype(args.dtype())) {}

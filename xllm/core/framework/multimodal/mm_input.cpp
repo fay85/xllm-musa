@@ -44,6 +44,17 @@ void apply_uuid_key(const MMContent& content, MMInputItem& item) {
 
 }  // namespace
 
+bool is_inline_media(const MMContent& content) {
+  if (content.type == "image_url") {
+    return content.image_url.url.starts_with("data:");
+  }
+  if (content.type == "video_url") {
+    return content.video_url.url.starts_with("data:");
+  }
+  return content.type == "audio_url" &&
+         content.audio_url.url.starts_with("data:");
+}
+
 bool MMInput::foreach (MMInputItem::IVisitor& v) const {
   for (const MMInputItem& item : items_) {
     if (!v.visit(item)) {
@@ -69,21 +80,9 @@ ThreadPool& MMInputTransfer::pool() {
 MMInputTransfer::~MMInputTransfer() {}
 
 MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
-                                 MMInput& inputs) {
-  return trans_impl(messages, inputs, /*skip_items=*/nullptr);
-}
-
-MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
                                  MMInput& inputs,
-                                 const std::vector<bool>& skip_items) {
-  return trans_impl(messages, inputs, &skip_items);
-}
-
-MMErrCode MMInputTransfer::trans_impl(const std::vector<Message>& messages,
-                                      MMInput& inputs,
-                                      const std::vector<bool>* skip_items) {
+                                 const std::vector<Action>* actions) {
   inputs.clear();
-  std::vector<MMInputItem> ins;
   MediaRequestBudget media_budget;
   size_t item_offset = 0;
 
@@ -94,8 +93,9 @@ MMErrCode MMInputTransfer::trans_impl(const std::vector<Message>& messages,
       continue;
     }
 
+    std::vector<MMInputItem> ins;
     MMErrCode code = this->trans_parallel(
-        *mmc, ins, inputs.payload(), skip_items, item_offset, media_budget);
+        *mmc, ins, inputs.payload(), actions, item_offset, media_budget);
     if (code != MMErrCode::SUCCESS) {
       inputs.clear();
       return code;
@@ -104,20 +104,40 @@ MMErrCode MMInputTransfer::trans_impl(const std::vector<Message>& messages,
     item_offset += ins.size();
     inputs.insert(std::move(ins));
   }
-  if (skip_items != nullptr) {
-    CHECK_EQ(item_offset, skip_items->size());
+  if (actions != nullptr) {
+    CHECK_EQ(item_offset, actions->size());
   }
   return MMErrCode::SUCCESS;
+}
+
+MMErrCode MMInputTransfer::decode_loaded(const MMContentVec& media,
+                                         MMInput& inputs) {
+  CHECK_EQ(media.size(), inputs.size());
+  std::vector<Action> actions;
+  actions.reserve(media.size());
+  for (const auto& input : inputs.items()) {
+    const bool ready =
+        input.has_type(MMType::VIDEO)
+            ? input.decode_video.defined()
+            : input.decode_image.defined() || input.decode_audio.defined();
+    actions.push_back(ready ? Action::SKIP : Action::DECODE_LOADED);
+  }
+  // Validate the decoded images against their headers and batch limit
+  // without charging the probe's pixel reservations a second time.
+  MediaRequestBudget budget;
+  return trans_parallel(
+      media, inputs.mutable_items(), inputs.payload(), &actions, 0, budget);
 }
 
 MMErrCode MMInputTransfer::process_item(const MMContent& content,
                                         MMInputItem& input,
                                         const BinaryPayload& payload,
-                                        MediaRequestBudget* media_budget) {
+                                        MediaRequestBudget* media_budget,
+                                        Action action) {
   MMErrCode code = mm_handlers_->process(
-      content.type, content, input, payload, media_budget);
+      content.type, content, input, payload, media_budget, action);
   const bool success = code == MMErrCode::SUCCESS;
-  if (success && !input.is_embedding()) {
+  if (success && action == Action::DECODE && !input.is_embedding()) {
     apply_uuid_key(content, input);
   }
   const char* modality = "unknown";
@@ -152,17 +172,16 @@ MMErrCode MMInputTransfer::process_item(const MMContent& content,
 MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
                                           std::vector<MMInputItem>& inputs,
                                           const BinaryPayload& payload,
-                                          const std::vector<bool>* skip_items,
+                                          const std::vector<Action>* actions,
                                           size_t item_offset,
                                           MediaRequestBudget& media_budget) {
   size_t mm_count =
       std::count_if(mmc.begin(), mmc.end(), [](const MMContent& item) {
         return item.type != "text";
       });
-  if (skip_items != nullptr) {
-    CHECK_LE(item_offset + mm_count, skip_items->size());
+  if (actions != nullptr) {
+    CHECK_LE(item_offset + mm_count, actions->size());
   }
-  inputs.clear();
   inputs.resize(mm_count);
   std::vector<ProcessTask> tasks;
   tasks.reserve(mm_count);
@@ -175,7 +194,8 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
       continue;
     }
     const size_t input_index = out_idx++;
-    if (skip_items != nullptr && (*skip_items)[item_offset + input_index]) {
+    if (actions != nullptr &&
+        (*actions)[item_offset + input_index] == Action::SKIP) {
       continue;
     }
 
@@ -205,10 +225,12 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
       if (error.load() == MMErrCode::SUCCESS) {
         ProcessTask& t = tasks[i];
         const std::string& type = mmc[t.content_index].type;
-        MMErrCode code = process_item(mmc[t.content_index],
-                                      inputs[t.input_index],
-                                      payload,
-                                      &media_budget);
+        MMErrCode code = process_item(
+            mmc[t.content_index],
+            inputs[t.input_index],
+            payload,
+            &media_budget,
+            actions ? (*actions)[item_offset + t.input_index] : Action::DECODE);
         if (code != MMErrCode::SUCCESS) {
           LOG(ERROR) << "process failed at input index " << t.input_index
                      << ", type=" << type;

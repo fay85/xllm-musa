@@ -38,6 +38,12 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
                       std::optional<double>* encode_ms = nullptr) override;
   bool process_multimodal(const MMInput& inputs, MMData& data) const override;
 
+  std::optional<MMDataItem> compute_metadata(
+      MMType type,
+      const MediaHeader& header) const override {
+    return inner_->compute_metadata(type, header);
+  }
+
   VideoFrameSelector video_frame_selector() const override {
     return inner_->video_frame_selector();
   }
@@ -51,7 +57,8 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
 
   Status process_mm_input(const std::vector<Message>& messages,
                           BinaryPayload payload,
-                          MMData& out) const override;
+                          MMData& out,
+                          const MMItemVec* prepared = nullptr) const override;
 
  private:
   bool process_misses(const std::vector<MMInputItem>& miss_inputs,

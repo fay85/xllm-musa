@@ -40,7 +40,8 @@ class MMHandlerBase {
   MMErrCode process(const MMContent& content,
                     MMInputItem& input,
                     const BinaryPayload& payload,
-                    MediaRequestBudget* media_budget = nullptr);
+                    MediaRequestBudget* media_budget = nullptr,
+                    bool load_only = false);
 
   virtual MMErrCode load(const MMContent& content,
                          MMInputItem& input,
@@ -113,7 +114,8 @@ class ImageHandler : public MMHandlerBase {
 
 class VideoHandler : public MMHandlerBase {
  public:
-  explicit VideoHandler(VideoFrameSelector select_frames = {});
+  explicit VideoHandler(VideoFrameSelector select_frames = {},
+                        std::shared_ptr<MediaCodec> codec = nullptr);
   ~VideoHandler() override;
 
   MMErrCode load(const MMContent& content,
@@ -154,13 +156,17 @@ class MMHandlerSet {
   explicit MMHandlerSet(const VideoFrameSelector& select_frames = {});
   ~MMHandlerSet();
 
-  MMErrCode process(const std::string& type,
-                    const MMContent& content,
-                    MMInputItem& input,
-                    const BinaryPayload& payload,
-                    MediaRequestBudget* media_budget = nullptr);
+  MMErrCode process(
+      const std::string& type,
+      const MMContent& content,
+      MMInputItem& input,
+      const BinaryPayload& payload,
+      MediaRequestBudget* media_budget = nullptr,
+      MMInputTransfer::Action action = MMInputTransfer::Action::DECODE);
 
  private:
+  MMErrCode probe(MMInputItem& input, MediaRequestBudget& budget);
+  VideoHandler probe_video_;
   std::unordered_map<std::string, std::shared_ptr<MMHandlerBase>> handlers_;
 };
 

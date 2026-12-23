@@ -246,6 +246,17 @@ TEST(DeepseekV41ImageProcessorTest, MaxTokensShrinksGrid) {
   const DeepseekV41ImageProcessor capped(limited);
   const ImageOut out = process_one(capped, filled(3, 224, 224, 200.0));
   ASSERT_TRUE(out.grid.defined());
+  MediaHeader header;
+  header.width = 224;
+  header.height = 224;
+  const auto layout = capped.compute_metadata(header);
+  ASSERT_TRUE(layout);
+  EXPECT_FALSE(layout->has("pixel_values"));
+  EXPECT_TRUE(torch::equal(layout->get<torch::Tensor>("image_grid_thw").value(),
+                           out.grid));
+  const int64_t rows = (n_vit_h(out) + 2) / 3;
+  const int64_t cols = (n_vit_w(out) + 2) / 3;
+  EXPECT_EQ(layout->state().mm_token_num(), rows * (cols + 1) + 2);
   const int64_t capped_patches = n_vit_h(out) * n_vit_w(out);
 
   ModelArgs plain;

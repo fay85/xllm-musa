@@ -224,14 +224,10 @@ void MultimodalPreprocessServiceImpl::process_request(
           // Metadata-only prompt preparation includes the layout tensors
           // Prefill needs to position encoder outputs.
           auto* mm_data = identity.mutable_mm_data();
-          if (!mmdata_entry_to_proto(
+          if (!encode_prepared_media_metadata(
                   processed, mm_data, /*include_tensors=*/metadata_prompt)) {
             identity.set_code(proto::PREPROCESS_CODE_PROCESSING_FAILED);
           } else {
-            for (int32_t index = 0; index < mm_data->items_size(); ++index) {
-              mm_data->mutable_items(index)->set_mm_item_index(
-                  static_cast<uint32_t>(index));
-            }
             identity.mutable_token_ids()->Add(tokens.begin(), tokens.end());
             if (!metadata_prompt) {
               // Service versions that prepare prompts from raw media also

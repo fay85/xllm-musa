@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
@@ -32,6 +33,9 @@ class Qwen2VLImageProcessor final : public ImageProcessor {
       const ModelArgs& args,
       const ProcessorConfig& config = ProcessorConfig());
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const std::vector<torch::Tensor>& images,
                std::vector<MMDataItem>& output_items) const override;
 
@@ -40,6 +44,9 @@ class Qwen2VLImageProcessor final : public ImageProcessor {
                      std::vector<torch::Tensor>& thw) const;
 
  private:
+  std::optional<std::pair<int32_t, int32_t>> target_size(int32_t height,
+                                                         int32_t width) const;
+
   int32_t max_pixels_ = 12845056;
   int32_t min_pixels_ = 3136;
 

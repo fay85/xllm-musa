@@ -266,14 +266,11 @@ DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(
   min_pixels_ = args.mm_image_min_pixels();
 }
 
-void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
-                                              torch::Tensor& pixel_values,
-                                              torch::Tensor& grid) const {
+DeepseekV41ImageProcessor::Canvas DeepseekV41ImageProcessor::plan_canvas(
+    int64_t src_h,
+    int64_t src_w) const {
   const int64_t p = patch_size_;
   const int64_t r = downsample_ratio_;
-  const int64_t channels = channels_;
-  const int64_t src_h = image.size(1);
-  const int64_t src_w = image.size(2);
   double width = static_cast<double>(src_w);
   double height = static_cast<double>(src_h);
 
@@ -314,8 +311,6 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
         << "DeepSeek-V4.1 image needs " << num_tokens
         << " tokens, but max_image_tokens leaves " << token_limit;
   }
-  const int64_t n_vit_h = best_height / p;
-  const int64_t n_vit_w = best_width / p;
 
   // Resize preserving aspect, then grey-pad to (best_height, best_width).
   const double scale = std::min(best_width / width, best_height / height);
@@ -323,16 +318,52 @@ void DeepseekV41ImageProcessor::process_image(const torch::Tensor& image,
       std::max<int64_t>(1, static_cast<int64_t>(std::llround(width * scale)));
   const int64_t fit_h =
       std::max<int64_t>(1, static_cast<int64_t>(std::llround(height * scale)));
+  return {best_height, best_width, fit_h, fit_w};
+}
+
+MMDataItem DeepseekV41ImageProcessor::spatial_layout(const Canvas& plan) const {
+  // This processor emits HW, not THW. Compressor pads occupy prompt
+  // positions but never contribute embedding rows.
+  const int64_t h = plan.height / patch_size_;
+  const int64_t w = plan.width / patch_size_;
+  auto grid = torch::tensor({h, w}, torch::kInt64).reshape({1, 2});
+  MMDataItem item(MMType::IMAGE, MMDict{{"image_grid_thw", grid}});
+  const int64_t rows = util::ceil_div(h, downsample_ratio_);
+  const int64_t cols = util::ceil_div(w, downsample_ratio_);
+  item.mutable_state().mutable_mm_token_num() =
+      static_cast<int32_t>(rows * (cols + 1) + 2);
+  return item;
+}
+
+std::optional<MMDataItem> DeepseekV41ImageProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  if (header.height <= 0 || header.width <= 0) {
+    return std::nullopt;
+  }
+  const auto plan = plan_canvas(header.height, header.width);
+  // Bound untrusted headers before expanding the prompt or allocating pixels.
+  if (plan.height > INT32_MAX / channels_ / 2 / plan.width) {
+    return std::nullopt;
+  }
+  return spatial_layout(plan);
+}
+
+torch::Tensor DeepseekV41ImageProcessor::process_image(
+    const torch::Tensor& image,
+    const Canvas& plan) const {
+  const auto& [best_height, best_width, fit_h, fit_w] = plan;
+  const int64_t channels = channels_;
+  const int64_t p = patch_size_;
+  const int64_t n_vit_h = best_height / p;
+  const int64_t n_vit_w = best_width / p;
   // The image already carries 8-bit data in [0, 255]; resize_pil_bicubic
   // mirrors Pillow's 8bpc resampler and passes a uint8 input through without
   // quantization, so there is no float round-trip here.
   torch::Tensor resized = transforms::resize_pil_bicubic(image, fit_h, fit_w);
   const int64_t top = (best_height - fit_h) / 2;
   const int64_t left = (best_width - fit_w) / 2;
-  pixel_values = normalize_u8_patches_to_bf16(
+  return normalize_u8_patches_to_bf16(
       resized, channels, n_vit_h, n_vit_w, p, fit_h, fit_w, top, left);
-  grid = torch::tensor({n_vit_h, n_vit_w}, torch::dtype(torch::kInt64))
-             .reshape({1, 2});
 }
 
 bool DeepseekV41ImageProcessor::process(
@@ -353,33 +384,24 @@ bool DeepseekV41ImageProcessor::process(
       return false;
     }
   }
-  std::vector<torch::Tensor> pixel_values_list(num_images);
-  std::vector<torch::Tensor> grids(num_images);
+
+  auto process_one = [&](size_t i) {
+    const auto& image = images[i];
+    const auto plan = plan_canvas(image.size(1), image.size(2));
+    auto item = spatial_layout(plan);
+    item.add("pixel_values", process_image(image, plan));
+    return item;
+  };
   if (num_images == 1) {
-    process_image(images[0], pixel_values_list[0], grids[0]);
+    output_items.emplace_back(process_one(0));
   } else if (num_images > 1) {
+    output_items.assign(num_images, MMDataItem(MMType::NONE));
     image_process_pool().parallel_for(
         num_images, /*grain=*/1, [&](size_t begin, size_t end) {
           for (size_t i = begin; i < end; ++i) {
-            process_image(images[i], pixel_values_list[i], grids[i]);
+            output_items[i] = process_one(i);
           }
         });
-  }
-  output_items.reserve(num_images);
-  for (size_t i = 0; i < num_images; ++i) {
-    const torch::Tensor& grid = grids[i];
-    const int64_t n_vit_h = grid[0][0].item<int64_t>();
-    const int64_t n_vit_w = grid[0][1].item<int64_t>();
-    const int64_t n_llm_h =
-        (n_vit_h + downsample_ratio_ - 1) / downsample_ratio_;
-    const int64_t n_llm_w =
-        (n_vit_w + downsample_ratio_ - 1) / downsample_ratio_;
-    MMDataItem& item = output_items.emplace_back(
-        MMType::IMAGE,
-        MMDict{{"pixel_values", std::move(pixel_values_list[i])},
-               {"image_grid_thw", std::move(grids[i])}});
-    item.mutable_state().mutable_mm_token_num() =
-        static_cast<int32_t>(n_llm_h * (n_llm_w + 1) + 2);
   }
   return true;
 }

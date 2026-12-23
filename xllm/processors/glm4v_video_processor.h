@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
@@ -37,6 +38,9 @@ class Glm4VVideoProcessor : public VideoProcessor {
       const ModelArgs& args,
       SamplingMode sampling_mode = SamplingMode::DYNAMIC_FPS);
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const torch::Tensor& origin_video,
                const VideoMetadata& metadata,
                MMDataItem& output_item) const override;
@@ -44,6 +48,11 @@ class Glm4VVideoProcessor : public VideoProcessor {
   VideoFrameSelector video_frame_selector() const override;
 
  private:
+  std::optional<std::pair<int32_t, int32_t>> target_size(int32_t frames,
+                                                         int32_t height,
+                                                         int32_t width) const;
+  void record_sample(VideoMetadata& metadata, torch::Tensor indices) const;
+
   bool process_video(const torch::Tensor& origin_video,
                      VideoMetadata& metadata,
                      torch::Tensor& pixel_values,

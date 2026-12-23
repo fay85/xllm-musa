@@ -18,8 +18,10 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
@@ -35,6 +37,9 @@ class Qwen3VLVideoProcessor final : public VideoProcessor {
       const ModelArgs& args,
       const ProcessorConfig& config = ProcessorConfig());
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const torch::Tensor& origin_video,
                const VideoMetadata& metadata,
                MMDataItem& output_item) const override;
@@ -42,6 +47,14 @@ class Qwen3VLVideoProcessor final : public VideoProcessor {
   VideoFrameSelector video_frame_selector() const override;
 
  private:
+  bool match_va() const {
+    return enable_sampled_decode_ || match_hf_preprocessing_;
+  }
+
+  std::optional<std::pair<int32_t, int32_t>> target_size(int32_t num_frames,
+                                                         int32_t height,
+                                                         int32_t width) const;
+
   bool process_video(const torch::Tensor& origin_video,
                      VideoMetadata& metadata,
                      torch::Tensor& pixel_values,

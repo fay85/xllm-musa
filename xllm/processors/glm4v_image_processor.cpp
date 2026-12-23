@@ -221,6 +221,48 @@ Glm4VImageProcessor::Glm4VImageProcessor(const ModelArgs& args,
   }
 }
 
+std::optional<Size> Glm4VImageProcessor::target_size(int32_t height,
+                                                     int32_t width) const {
+  const int32_t factor = patch_size_ * merge_size_;
+  if (min_tokens_ > 0 && max_tokens_ > 0) {
+    return smart_resize_tokens(temporal_patch_size_,
+                               height,
+                               width,
+                               temporal_patch_size_,
+                               factor,
+                               min_tokens_,
+                               max_tokens_);
+  }
+  return smart_resize(temporal_patch_size_,
+                      height,
+                      width,
+                      temporal_patch_size_,
+                      factor,
+                      min_pixels_,
+                      max_pixels_);
+}
+
+std::optional<MMDataItem> Glm4VImageProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  const int32_t height = header.height;
+  const int32_t width = header.width;
+  if (!do_resize_ || height <= 0 || width <= 0 || patch_size_ <= 0 ||
+      merge_size_ <= 0 || temporal_patch_size_ <= 0) {
+    return std::nullopt;
+  }
+  // The token-budget alignment uses signed 32-bit dimensions. Reject
+  // oversized headers before computing the aligned canvas.
+  if (static_cast<int64_t>(height) * width > INT32_MAX) {
+    return std::nullopt;
+  }
+  const auto size = target_size(height, width);
+  if (!size || size->first <= 0 || size->second <= 0) {
+    return std::nullopt;
+  }
+  return image_metadata_from_grid(
+      size->first / patch_size_, size->second / patch_size_, merge_size_);
+}
+
 bool Glm4VImageProcessor::process_image(
     const std::vector<torch::Tensor>& images,
     std::vector<torch::Tensor>& pixel_values,
@@ -232,24 +274,8 @@ bool Glm4VImageProcessor::process_image(
   int64_t resized_width = shape[3];
 
   if (do_resize_) {
-    std::optional<Size> size;
-    if (min_tokens_ > 0 && max_tokens_ > 0) {
-      size = smart_resize_tokens(temporal_patch_size_,
-                                 static_cast<int32_t>(resized_height),
-                                 static_cast<int32_t>(resized_width),
-                                 temporal_patch_size_,
-                                 patch_size_ * merge_size_,
-                                 min_tokens_,
-                                 max_tokens_);
-    } else {
-      size = smart_resize(temporal_patch_size_,
-                          static_cast<int32_t>(resized_height),
-                          static_cast<int32_t>(resized_width),
-                          temporal_patch_size_,
-                          patch_size_ * merge_size_,
-                          min_pixels_,
-                          max_pixels_);
-    }
+    const auto size = target_size(static_cast<int32_t>(resized_height),
+                                  static_cast<int32_t>(resized_width));
     if (!size) {
       return false;
     }

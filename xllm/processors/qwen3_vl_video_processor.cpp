@@ -132,7 +132,7 @@ Qwen3VLVideoProcessor::Qwen3VLVideoProcessor(const ModelArgs& args,
               args.mm_video_shortest_edge() > 0 ? args.mm_video_shortest_edge()
                                                 : 4096}};
   }
-  if (match_hf_preprocessing_ || enable_sampled_decode_) {
+  if (match_va()) {
     if (args.mm_video_patch_size() > 0) {
       patch_size_ = args.mm_video_patch_size();
     }
@@ -222,6 +222,49 @@ torch::Tensor Qwen3VLVideoProcessor::sample_frames(
   return idx;
 }
 
+std::optional<Size> Qwen3VLVideoProcessor::target_size(int32_t num_frames,
+                                                       int32_t height,
+                                                       int32_t width) const {
+  const int32_t min_frames = match_hf_preprocessing_ ? temporal_patch_size_ : 1;
+  if (num_frames < min_frames) {
+    LOG(ERROR) << "Video needs at least " << min_frames << " frames";
+    return std::nullopt;
+  }
+  return smart_resize(num_frames,
+                      height,
+                      width,
+                      temporal_patch_size_,
+                      patch_size_ * merge_size_,
+                      size_.at("shortest_edge"),
+                      size_.at("longest_edge"),
+                      match_va());
+}
+
+std::optional<MMDataItem> Qwen3VLVideoProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  auto meta = metadata_from_header(header);
+  if (!meta || !do_resize_ || !do_sample_frame_ || patch_size_ <= 0 ||
+      merge_size_ <= 0 || temporal_patch_size_ <= 0) {
+    return std::nullopt;
+  }
+  const auto indices =
+      sample_frames(*meta, min_frames_, max_frames_, match_va());
+  meta->frames_preselected = enable_sampled_decode_;
+  const auto size = target_size(
+      static_cast<int32_t>(indices.numel()), header.height, header.width);
+  if (!size || size->first <= 0 || size->second <= 0) {
+    return std::nullopt;
+  }
+  set_frame_indices(*meta, indices);
+  const auto grid = video_grid(indices.numel(),
+                               size->first,
+                               size->second,
+                               temporal_patch_size_,
+                               patch_size_);
+  const double seconds = temporal_patch_size_ / meta->sampled_fps;
+  return video_metadata_from_grid(std::move(*meta), grid, merge_size_, seconds);
+}
+
 bool Qwen3VLVideoProcessor::process(const torch::Tensor& origin_video,
                                     const VideoMetadata& metadata,
                                     MMDataItem& output_item) const {
@@ -235,15 +278,9 @@ bool Qwen3VLVideoProcessor::process(const torch::Tensor& origin_video,
   double fps = output_metadata.sampled_fps > 0.0 ? output_metadata.sampled_fps
                                                  : output_metadata.fps;
   double seconds_per_grid = static_cast<double>(temporal_patch_size_) / fps;
-  torch::Tensor second_per_grid_ts = torch::tensor(
-      {seconds_per_grid}, torch::TensorOptions().dtype(torch::kFloat32));
-  output_item = MMDataItem(MMType::VIDEO,
-                           MMDict{{"pixel_values_videos", pixel_values},
-                                  {"video_grid_thw", thw},
-                                  {"second_per_grid_ts", second_per_grid_ts}},
-                           output_metadata);
-  output_item.mutable_state().mutable_mm_token_num() =
-      grid_thw_token_num(thw, merge_size_);
+  output_item = video_metadata_from_grid(
+      std::move(output_metadata), thw, merge_size_, seconds_per_grid);
+  output_item.add("pixel_values_videos", pixel_values);
   return true;
 }
 
@@ -267,10 +304,7 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
     }
     indices = metadata.frame_indices;
   } else if (do_sample_frame_) {
-    indices = sample_frames(metadata,
-                            min_frames_,
-                            max_frames_,
-                            enable_sampled_decode_ || match_hf_preprocessing_);
+    indices = sample_frames(metadata, min_frames_, max_frames_, match_va());
   } else {
     indices = torch::arange(0,
                             static_cast<int64_t>(origin_video.size(0)),
@@ -280,23 +314,7 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
   auto video = metadata.frames_preselected
                    ? origin_video
                    : origin_video.index_select(/*dim=*/0, indices);
-  int64_t sampled_total_frames = video.size(0);
-
-  metadata.frame_indices = indices;
-  metadata.timestamps.clear();
-  metadata.timestamps.reserve(static_cast<size_t>(sampled_total_frames));
-  double fps_for_ts = (metadata.fps > 0.0) ? metadata.fps : 24.0;
-  for (int64_t i = 0; i < sampled_total_frames; ++i) {
-    int64_t frame_idx = metadata.frame_indices[i].item<int64_t>();
-    metadata.timestamps.push_back(static_cast<double>(frame_idx) / fps_for_ts);
-  }
-
-  if (metadata.total_num_frames > 0 && metadata.fps > 0.0) {
-    metadata.sampled_fps = double(sampled_total_frames) /
-                           double(metadata.total_num_frames) * metadata.fps;
-  } else {
-    metadata.sampled_fps = fps_for_ts;
-  }
+  set_frame_indices(metadata, indices);
 
   auto shape = video.sizes();
   auto channel = shape[1];
@@ -304,19 +322,9 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
   auto resized_width = shape[3];
 
   if (do_resize_) {
-    if (match_hf_preprocessing_ && video.size(0) < temporal_patch_size_) {
-      LOG(ERROR) << "Video needs at least " << temporal_patch_size_
-                 << " frames";
-      return false;
-    }
-    auto size = smart_resize(static_cast<int32_t>(video.size(0)),
-                             static_cast<int32_t>(resized_height),
-                             static_cast<int32_t>(resized_width),
-                             temporal_patch_size_,
-                             patch_size_ * merge_size_,
-                             size_.at("shortest_edge"),
-                             size_.at("longest_edge"),
-                             enable_sampled_decode_ || match_hf_preprocessing_);
+    const auto size = target_size(static_cast<int32_t>(video.size(0)),
+                                  static_cast<int32_t>(resized_height),
+                                  static_cast<int32_t>(resized_width));
     if (!size) {
       return false;
     }

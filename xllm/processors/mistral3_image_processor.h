@@ -32,6 +32,9 @@ class Mistral3ImageProcessor : public ImageProcessor {
       const ProcessorConfig& config = ProcessorConfig());
   ~Mistral3ImageProcessor() override = default;
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const std::vector<torch::Tensor>& images,
                std::vector<MMDataItem>& output_items) const override;
 

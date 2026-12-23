@@ -41,6 +41,27 @@ MiniCPMVImageProcessor::MiniCPMVImageProcessor(const ModelArgs& args,
   norm_std_.mul_(255.0);
 }
 
+std::optional<MMDataItem> MiniCPMVImageProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  if (header.height <= 0 || header.width <= 0 ||
+      header.width > INT32_MAX / header.height || scale_resolution_ <= 0 ||
+      image_feature_size_ <= 0) {
+    return std::nullopt;
+  }
+  // One source thumbnail plus the optional grid of local patches.
+  const auto [cols, rows] = get_sliced_grid({header.width, header.height},
+                                            max_slice_nums_,
+                                            scale_resolution_,
+                                            /*never_split=*/!slice_mode_);
+  const int32_t slices = cols > 0 ? 1 + cols * rows : 1;
+  MMDataItem item(
+      MMType::IMAGE,
+      MMDict{{"image_sizes",
+              torch::tensor({header.width, header.height}, torch::kInt64)}});
+  item.mutable_state().mutable_mm_token_num() = slices * image_feature_size_;
+  return item;
+}
+
 bool MiniCPMVImageProcessor::process(
     torch::Tensor image,
     std::vector<torch::Tensor>& new_images,

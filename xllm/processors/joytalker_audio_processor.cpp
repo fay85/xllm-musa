@@ -17,10 +17,27 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <limits>
+
 namespace xllm {
 
 JoyTalkerAudioProcessor::JoyTalkerAudioProcessor(const ModelArgs& args)
     : Qwen3OmniAudioProcessor(args), hop_length_(args.mm_audio_hop_length()) {}
+
+int64_t JoyTalkerAudioProcessor::padded_samples(int64_t samples) const {
+  return (samples + hop_length_ - 1) / hop_length_ * hop_length_;
+}
+
+std::optional<MMDataItem> JoyTalkerAudioProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  if (header.samples <= 0 ||
+      header.samples > std::numeric_limits<int64_t>::max() - hop_length_) {
+    return std::nullopt;
+  }
+  MediaHeader padded = header;
+  padded.samples = padded_samples(header.samples);
+  return Qwen3OmniAudioProcessor::compute_metadata(padded);
+}
 
 bool JoyTalkerAudioProcessor::process(const torch::Tensor& origin_audio,
                                       const AudioMetadata& metadata,
@@ -47,8 +64,7 @@ bool JoyTalkerAudioProcessor::process(const torch::Tensor& origin_audio,
   // Keep the partial tail hop: zero-pad it to a full hop so the inherited
   // trim is a no-op. The extra zeros stay inside the last valid frame, so the
   // extracted features are unchanged.
-  const int64_t padded_length =
-      (valid_length + hop_length_ - 1) / hop_length_ * hop_length_;
+  const int64_t padded_length = padded_samples(valid_length);
   if (padded_length > valid_length) {
     wave = torch::cat(
         {wave, torch::zeros({padded_length - valid_length}, wave.options())},

@@ -38,6 +38,7 @@ extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/cpu.h>
 #include <libavutil/display.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/samplefmt.h>
@@ -145,6 +146,26 @@ Status decode_image_media_input(const proto::ImageMediaInput& image,
     url.headers.emplace(key, value);
   }
   return {};
+}
+
+bool encode_prepared_media_metadata(const MMData& data,
+                                    proto::MMDataEntry* output,
+                                    bool include_tensors) {
+  if (!data.hold<MMItemVec>() ||
+      !mmdata_entry_to_proto(data, output, include_tensors)) {
+    return false;
+  }
+
+  // Service validates the union of source types. An embedded audio track
+  // contributes tokens but does not add a separate audio source.
+  uint32_t types = MMType::NONE;
+  for (int32_t i = 0; i < output->items_size(); ++i) {
+    auto* item = output->mutable_items(i);
+    types |= item->type();
+    item->set_mm_item_index(static_cast<uint32_t>(i));
+  }
+  output->set_type(types);
+  return true;
 }
 
 Status decode_prepared_multimodal_input(const proto::MultimodalPrompt& prompt,
@@ -1301,6 +1322,52 @@ bool MediaRequestBudget::reserve_encoded(MMType type, uint64_t bytes) {
   return true;
 }
 
+bool MediaRequestBudget::admit_image(std::string_view raw_data,
+                                     cv::Size& size,
+                                     bool* limit_exceeded,
+                                     bool* invalid_header) {
+  const auto dimensions = image_dimensions(raw_data);
+  if (!dimensions || dimensions->width <= 0 || dimensions->height <= 0) {
+    if (invalid_header != nullptr) {
+      *invalid_header = true;
+    }
+    const char* format = "unknown";
+    if (raw_data.starts_with("BM")) {
+      format = "BMP";
+    } else if (raw_data.starts_with("GIF")) {
+      format = "GIF";
+    } else if (raw_data.starts_with("II") || raw_data.starts_with("MM")) {
+      format = "TIFF";
+    } else if (raw_data.starts_with("\x89PNG")) {
+      format = "PNG";
+    } else if (raw_data.starts_with("\xff\xd8")) {
+      format = "JPEG";
+    } else if (raw_data.starts_with("RIFF") && raw_data.size() >= 12 &&
+               raw_data.substr(8, 4) == "WEBP") {
+      format = "WebP";
+    }
+    LOG(WARNING) << "Invalid or unsupported image header: format=" << format
+                 << ", bytes=" << raw_data.size();
+    return false;
+  }
+  const int64_t pixels =
+      static_cast<int64_t>(dimensions->width) * dimensions->height;
+  const auto& config = MultimodalConfig::get_instance();
+  // Count four decoded 8-bit channels and the converted RGB buffer.
+  if (pixels > config.image_decode_max_pixels() ||
+      static_cast<uint64_t>(pixels) >
+          std::numeric_limits<uint64_t>::max() / kImageDecodeBytesPerPixel ||
+      !reserve_image_decode(static_cast<uint64_t>(pixels) *
+                            kImageDecodeBytesPerPixel)) {
+    if (limit_exceeded != nullptr) {
+      *limit_exceeded = true;
+    }
+    return false;
+  }
+  size = *dimensions;
+  return true;
+}
+
 bool OpenCVImageDecoder::decode(std::string_view raw_data,
                                 torch::Tensor& t,
                                 bool preserve_alpha,
@@ -1320,46 +1387,10 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data,
     LOG(ERROR) << "opencv image decode got empty or oversized data";
     return false;
   }
-  std::optional<cv::Size> dimensions;
-  if (budget != nullptr) {
-    dimensions = image_dimensions(raw_data);
-    if (!dimensions || dimensions->width <= 0 || dimensions->height <= 0) {
-      if (invalid_header != nullptr) {
-        *invalid_header = true;
-      }
-      const char* format = "unknown";
-      if (raw_data.starts_with("BM")) {
-        format = "BMP";
-      } else if (raw_data.starts_with("GIF")) {
-        format = "GIF";
-      } else if (raw_data.starts_with("II") || raw_data.starts_with("MM")) {
-        format = "TIFF";
-      } else if (raw_data.starts_with("\x89PNG")) {
-        format = "PNG";
-      } else if (raw_data.starts_with("\xff\xd8")) {
-        format = "JPEG";
-      } else if (raw_data.starts_with("RIFF") && raw_data.size() >= 12 &&
-                 raw_data.substr(8, 4) == "WEBP") {
-        format = "WebP";
-      }
-      LOG(WARNING) << "Invalid or unsupported image header: format=" << format
-                   << ", bytes=" << raw_data.size();
-      return false;
-    }
-    const int64_t pixels =
-        static_cast<int64_t>(dimensions->width) * dimensions->height;
-    const auto& config = MultimodalConfig::get_instance();
-    // Count four decoded 8-bit channels and the converted RGB buffer.
-    if (pixels > config.image_decode_max_pixels() ||
-        static_cast<uint64_t>(pixels) >
-            std::numeric_limits<uint64_t>::max() / kImageDecodeBytesPerPixel ||
-        !budget->reserve_image_decode(static_cast<uint64_t>(pixels) *
-                                      kImageDecodeBytesPerPixel)) {
-      if (limit_exceeded != nullptr) {
-        *limit_exceeded = true;
-      }
-      return false;
-    }
+  cv::Size dimensions;
+  if (budget && !budget->admit_image(
+                    raw_data, dimensions, limit_exceeded, invalid_header)) {
+    return false;
   }
   cv::Mat buffer(1,
                  static_cast<int32_t>(raw_data.size()),
@@ -1369,10 +1400,10 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data,
   try {
     image = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
   } catch (const cv::Exception& error) {
-    LOG(WARNING) << "OpenCV image decode failed: " << error.what();
+    LOG(WARNING) << "OpenCV image decode failed, code=" << error.code;
     return false;
   }
-  if (dimensions && (image.size() != *dimensions || image.depth() != CV_8U)) {
+  if (budget && (image.size() != dimensions || image.depth() != CV_8U)) {
     return false;
   }
   if (image.empty()) {
@@ -1500,6 +1531,169 @@ bool OpenCVImageEncoder::valid(const torch::Tensor& t) {
   return true;
 }
 
+namespace {
+using Bytes = std::string_view;
+
+uint32_t be32(Bytes bytes, size_t offset = 0) {
+  return AV_RB32(bytes.data() + offset);
+}
+
+// Reject malformed boxes, including truncated track lists.
+template <typename Visitor>
+bool visit_boxes(Bytes data, Bytes kind, Visitor visitor) {
+  while (!data.empty()) {
+    if (data.size() < 8) {
+      return false;
+    }
+    const size_t size = be32(data);
+    if (size < 8 || size > data.size()) {
+      return false;
+    }
+    if (data.substr(4, 4) == kind && !visitor(data.substr(8, size - 8))) {
+      return false;
+    }
+    data.remove_prefix(size);
+  }
+  return true;
+}
+
+Bytes atom(Bytes data, Bytes kind) {
+  std::optional<Bytes> found;
+  const bool valid = visit_boxes(data, kind, [&](Bytes payload) {
+    if (found) {
+      return false;
+    }
+    found = payload;
+    return true;
+  });
+  return valid ? found.value_or(Bytes{}) : Bytes{};
+}
+
+// FFmpeg applies MP4 edits while demuxing. A stream-copy cut can still report
+// the original sample count or start with pictures missing their references.
+// Only accept a complete constant-rate timeline. Otherwise let the decoder
+// count.
+bool complete_timeline(AVFormatContext* format, AVStream* stream) {
+  constexpr int64_t kMaxHeaderSamples = 1 << 20;
+  const int64_t count = stream->nb_frames;
+  const int64_t duration = stream->duration;
+  if (count <= 0 || count > kMaxHeaderSamples || stream->start_time < 0 ||
+      stream->time_base.num != 1 || duration <= 0 || duration % count != 0 ||
+      avformat_index_get_entries_count(stream) != count) {
+    return false;
+  }
+  const int64_t step = duration / count;
+  const AVIndexEntry* first = avformat_index_get_entry(stream, /*idx=*/0);
+  if (!first || first->flags != AVINDEX_KEYFRAME ||
+      first->timestamp > INT64_MAX - duration) {
+    return false;
+  }
+  for (int32_t i = 1; i < count; ++i) {
+    const AVIndexEntry* entry = avformat_index_get_entry(stream, i);
+    if (!entry || (entry->flags & AVINDEX_DISCARD_FRAME) ||
+        entry->timestamp != first->timestamp + i * step) {
+      return false;
+    }
+  }
+
+  AVPacket* packet = av_packet_alloc();
+  if (!packet) {
+    return false;
+  }
+  ScopeGuard packet_guard([&packet] { av_packet_free(&packet); });
+  // B-frames may arrive out of order. Each presentation slot must occur once,
+  // with the first keyframe at the start of the presentation timeline.
+  std::vector<bool> seen(count);
+  int64_t frames = 0;
+  int rc;
+  for (; (rc = av_read_frame(format, packet)) >= 0; av_packet_unref(packet)) {
+    if (packet->stream_index != stream->index) {
+      continue;
+    }
+    if ((packet->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)) ||
+        packet->pts < stream->start_time) {
+      return false;
+    }
+    const int64_t pts = packet->pts - stream->start_time;
+    if (frames == 0 && (pts != 0 || !(packet->flags & AV_PKT_FLAG_KEY))) {
+      return false;
+    }
+    if (pts >= duration || pts % step != 0 || seen[pts / step]) {
+      return false;
+    }
+    seen[pts / step] = true;
+    ++frames;
+  }
+  return rc == AVERROR_EOF && frames == count;
+}
+
+bool matches_track(Bytes media, const AVStream& stream) {
+  const Bytes stbl = atom(atom(media, "minf"), "stbl");
+  const Bytes stsd = atom(stbl, "stsd");
+  if (stsd.size() < 44 || be32(stsd, 4) != 1 ||
+      be32(stsd, 8) != stsd.size() - 8) {
+    return false;
+  }
+  const Bytes codec = stsd.substr(12, 4);
+  // A codec crop can change the visible size without updating the single
+  // VisualSampleEntry. Keep those streams on the decoder path.
+  return (codec == "avc1" || codec == "hvc1" || codec == "hev1") &&
+         AV_RB16(stsd.data() + 40) == stream.codecpar->width &&
+         AV_RB16(stsd.data() + 42) == stream.codecpar->height;
+}
+}  // namespace
+
+std::optional<MediaHeader> FFmpegVideoDecoder::probe(std::string_view data) {
+  MemoryMediaInput reader(data);
+  const Bytes moov = atom(data, "moov");
+  // In fragmented MP4 the initial table may cover just the first fragment.
+  if (moov.empty() || !atom(moov, "mvex").empty() || !reader.open()) {
+    return {};
+  }
+  auto* format = reader.format();
+  const int32_t index =
+      av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+  if (index < 0) {
+    return {};
+  }
+  AVStream* stream = format->streams[index];
+  const auto* codec = stream->codecpar;
+  const AVRational fps = stream->avg_frame_rate.num ? stream->avg_frame_rate
+                                                    : stream->r_frame_rate;
+  // FFmpeg composes the movie and track transforms.
+  if (codec->width <= 0 || codec->height <= 0 || fps.num <= 0 || fps.den <= 0 ||
+      av_packet_side_data_get(codec->coded_side_data,
+                              codec->nb_coded_side_data,
+                              AV_PKT_DATA_DISPLAYMATRIX)) {
+    return {};
+  }
+  bool found = false;
+  const bool valid = visit_boxes(moov, "trak", [&](Bytes track) {
+    const Bytes media = atom(track, "mdia");
+    const Bytes handler = atom(media, "hdlr");
+    if (handler.size() < 12) {
+      return false;
+    }
+    if (handler.substr(8, 4) != "vide") {
+      return true;
+    }
+    if (found || !matches_track(media, *stream)) {
+      return false;
+    }
+    found = true;
+    return true;
+  });
+  if (!valid || !found || !complete_timeline(format, stream)) {
+    return {};
+  }
+  MediaHeader header;
+  header.width = codec->width;
+  header.height = codec->height;
+  header.frames = static_cast<int32_t>(stream->nb_frames);
+  header.fps = av_q2d(fps);
+  return header;
+}
+
 bool FFmpegVideoDecoder::decode(std::string_view raw_data,
                                 torch::Tensor& t,
                                 VideoMetadata& metadata) {
@@ -1621,6 +1815,22 @@ SampledVideoDecodeStatus MediaCodec::decode_video(
   }
   return cpu.decode_sampled(
       raw_data, select_frames, tensor, metadata, limit, total);
+}
+
+// Only the canonical mono PCM header can be interpreted without decoding.
+std::optional<MediaHeader> FFmpegAudioDecoder::probe(std::string_view b) {
+  const char* p = b.data();
+  if (b.size() < 44 || b.substr(0, 4) != "RIFF" ||
+      b.substr(8, 8) != "WAVEfmt " || b.substr(36, 4) != "data" ||
+      AV_RL32(p + 16) != 16 || AV_RL16(p + 20) != 1 || AV_RL16(p + 22) != 1 ||
+      AV_RL32(p + 24) != 16000 || AV_RL16(p + 32) != 2 ||
+      AV_RL16(p + 34) != 16 || AV_RL32(p + 40) != b.size() - 44 ||
+      b.size() % 2 != 0) {
+    return {};
+  }
+  MediaHeader h;
+  h.samples = static_cast<int64_t>((b.size() - 44) / 2);
+  return h;
 }
 
 bool FFmpegAudioDecoder::decode(std::string_view raw_data,

@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <utility>
 
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_input.h"
@@ -29,11 +30,23 @@ class Qwen3OmniVideoProcessor final : public VideoProcessor {
  public:
   explicit Qwen3OmniVideoProcessor(const ModelArgs& args);
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const torch::Tensor& origin_video,
                const VideoMetadata& metadata,
                MMDataItem& output_item) const override;
 
  private:
+  struct ResizePlan {
+    std::pair<int32_t, int32_t> initial;
+    std::pair<int32_t, int32_t> final_size;
+  };
+
+  std::optional<ResizePlan> resize_plan(int64_t frames,
+                                        int32_t height,
+                                        int32_t width) const;
+
   torch::Tensor sample_frames(const VideoMetadata& metadata) const;
 
   bool process_video(const torch::Tensor& origin_video,

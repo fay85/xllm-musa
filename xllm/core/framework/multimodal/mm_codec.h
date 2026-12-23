@@ -35,7 +35,11 @@ struct AVIOContext;
 
 namespace xllm {
 
+class MMData;
 struct PreparedMultimodalInput;
+bool encode_prepared_media_metadata(const MMData& data,
+                                    proto::MMDataEntry* output,
+                                    bool include_tensors);
 Status decode_prepared_multimodal_input(const proto::MultimodalPrompt& prompt,
                                         PreparedMultimodalInput& output);
 
@@ -51,6 +55,10 @@ class MediaRequestBudget final {
   MediaRequestBudget();
   explicit MediaRequestBudget(uint64_t max_bytes) : max_bytes_(max_bytes) {}
   bool reserve_image_decode(uint64_t bytes);
+  bool admit_image(std::string_view bytes,
+                   cv::Size& size,
+                   bool* limit_exceeded = nullptr,
+                   bool* invalid_header = nullptr);
   bool reserve_encoded(MMType type, uint64_t bytes);
 
  private:
@@ -136,6 +144,9 @@ class FFmpegVideoDecoder {
   FFmpegVideoDecoder() = default;
   ~FFmpegVideoDecoder() = default;
 
+  // Return no layout for inputs that require decoding.
+  static std::optional<MediaHeader> probe(std::string_view raw_data);
+
   bool decode(std::string_view raw_data, torch::Tensor& t, VideoMetadata& meta);
   SampledVideoDecodeStatus decode_sampled(
       std::string_view raw_data,
@@ -173,6 +184,9 @@ class FFmpegAudioDecoder {
  public:
   FFmpegAudioDecoder() = default;
   ~FFmpegAudioDecoder() = default;
+
+  // The sample count assumes the default 16 kHz mono output.
+  static std::optional<MediaHeader> probe(std::string_view raw_data);
 
   bool decode(std::string_view raw_data,
               torch::Tensor& t,

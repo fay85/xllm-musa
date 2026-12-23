@@ -255,6 +255,27 @@ TEST(MMInputMetricsTest, DirectHandlerCallsDoNotCountInputItems) {
 
   EXPECT_TRUE(input.decode_image.defined());
   expect_item_counts("image", "raw", before, /*success=*/0, /*failed=*/0);
+
+  // Through MMInputTransfer, even a load without decoding counts.
+  using Action = MMInputTransfer::Action;
+  MMInputTransfer transfer;
+  MMInput inputs;
+  MMContentVec media{content};
+  std::vector<Action> actions{Action::LOAD_ONLY};
+  ASSERT_EQ(transfer.trans({Message("user", media)}, inputs, &actions),
+            MMErrCode::SUCCESS);
+  ASSERT_EQ(inputs.size(), 1);
+  EXPECT_FALSE(inputs.items()[0].decode_image.defined());
+  EXPECT_TRUE(inputs.items()[0].hash_key.has_value());
+  expect_item_counts("image", "raw", before, 1, 0);
+
+  media[0].image_url.url = "data:image/png;base64,%%%";
+  EXPECT_EQ(transfer.trans({Message("user", media)}, inputs, &actions),
+            MMErrCode::LOAD_DATA_ERR);
+  actions[0] = Action::SKIP;
+  EXPECT_EQ(transfer.trans({Message("user", media)}, inputs, &actions),
+            MMErrCode::SUCCESS);
+  expect_item_counts("image", "raw", before, 1, 1);
 }
 
 TEST(MMInputMetricsTest, ParallelImagesCountItemsRatherThanRequests) {

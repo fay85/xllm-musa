@@ -171,10 +171,11 @@ bool KimiK25ImageProcessor::process(
 }
 
 std::vector<VideoChunkMetadata> KimiK25VideoProcessor::split_video_chunks(
-    const VideoMetadata& video_meta) const {
+    VideoMetadata& video_meta) const {
   std::vector<VideoChunkMetadata> chunks;
 
   torch::Tensor frame_indices = sample_frames(video_meta);
+  set_frame_indices(video_meta, frame_indices);
   std::vector<int64_t> indices(
       frame_indices.data_ptr<int64_t>(),
       frame_indices.data_ptr<int64_t>() + frame_indices.numel());
@@ -204,16 +205,18 @@ std::vector<VideoChunkMetadata> KimiK25VideoProcessor::split_video_chunks(
   return chunks;
 }
 
+int32_t KimiK25VideoProcessor::sampled_frame_count(
+    const VideoMetadata& metadata) const {
+  const double sample_fps = std::min(config_.sample_fps, metadata.fps);
+  return std::max(static_cast<int32_t>(std::round(metadata.total_num_frames *
+                                                  sample_fps / metadata.fps)),
+                  1);
+}
+
 torch::Tensor KimiK25VideoProcessor::sample_frames(
     const VideoMetadata& metadata) const {
-  int32_t total_frames = metadata.total_num_frames;
-  double sample_fps = std::min(config_.sample_fps, metadata.fps);
-
-  int32_t sampled_frames =
-      std::max(static_cast<int32_t>(
-                   std::round(total_frames * sample_fps / metadata.fps)),
-               1);
-
+  const int32_t sampled_frames = sampled_frame_count(metadata);
+  const int32_t total_frames = metadata.total_num_frames;
   torch::Tensor frame_inds_float =
       torch::linspace(0, static_cast<double>(total_frames - 1), sampled_frames);
   torch::Tensor frame_inds = frame_inds_float.round().to(torch::kLong);
@@ -441,6 +444,56 @@ std::pair<torch::Tensor, torch::Tensor> navit_patchify(torch::Tensor pixels,
 
 }  // namespace
 
+std::optional<MMDataItem> KimiK25ImageProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  if (!config_.do_resize || header.height <= 0 || header.width <= 0) {
+    return std::nullopt;
+  }
+  const auto size =
+      navit_resize(config_, header.height, header.width, /*is_video=*/false);
+  if (!size) {
+    return std::nullopt;
+  }
+  return image_metadata_from_grid(
+      (size->new_height + size->pad_height) / config_.patch_size,
+      (size->new_width + size->pad_width) / config_.patch_size,
+      config_.merge_kernel_size);
+}
+
+std::optional<MMDataItem> KimiK25VideoProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  auto meta = metadata_from_header(header);
+  if (!meta || !config_.do_resize) {
+    return std::nullopt;
+  }
+  // Preserve the full processor's row order, including a short last chunk.
+  // Only the existing prompt processor maps rows to placeholders.
+  if (sampled_frame_count(*meta) > 2048) {
+    return std::nullopt;
+  }
+  std::vector<torch::Tensor> grids;
+  double seconds = 0;
+  for (const auto& chunk : split_video_chunks(*meta)) {
+    const auto size = navit_resize(config_,
+                                   header.height,
+                                   header.width,
+                                   /*is_video=*/true,
+                                   chunk.num_frames,
+                                   /*avg_fps=*/1.0);
+    if (!size) {
+      return std::nullopt;
+    }
+    grids.push_back(video_grid(chunk.num_frames,
+                               size->new_height + size->pad_height,
+                               size->new_width + size->pad_width,
+                               /*temporal_patch=*/1,
+                               config_.patch_size));
+    seconds += static_cast<double>(chunk.num_frames) / meta->fps;
+  }
+  return video_metadata_from_grid(
+      std::move(*meta), torch::cat(grids), config_.merge_kernel_size, seconds);
+}
+
 bool KimiK25ImageProcessor::process_image(torch::Tensor image,
                                           torch::Tensor& pixel_values,
                                           torch::Tensor& thw) const {
@@ -506,7 +559,6 @@ bool KimiK25ImageProcessor::process_image(torch::Tensor image,
 bool KimiK25VideoProcessor::process(const torch::Tensor& origin_video,
                                     const VideoMetadata& metadata,
                                     MMDataItem& output_item) const {
-  auto opts = torch::TensorOptions().dtype(torch::kFloat32);
   VideoMetadata output_metadata = metadata;
   torch::Tensor pixel_values;
   torch::Tensor thw;
@@ -539,15 +591,11 @@ bool KimiK25VideoProcessor::process(const torch::Tensor& origin_video,
     }
   }
 
-  torch::Tensor second_per_grid_ts = torch::tensor({seconds_per_grid}, opts);
-
-  output_item = MMDataItem(MMType::VIDEO,
-                           MMDict{{"pixel_values_videos", pixel_values},
-                                  {"video_grid_thw", thw},
-                                  {"second_per_grid_ts", second_per_grid_ts}},
-                           output_metadata);
-  output_item.mutable_state().mutable_mm_token_num() =
-      grid_thw_token_num(thw, config_.merge_kernel_size);
+  output_item = video_metadata_from_grid(std::move(output_metadata),
+                                         thw,
+                                         config_.merge_kernel_size,
+                                         seconds_per_grid);
+  output_item.add("pixel_values_videos", pixel_values);
   return true;
 }
 
@@ -560,27 +608,25 @@ bool KimiK25VideoProcessor::process_video_chunk(torch::Tensor video_chunk,
     return false;
   }
 
-  auto shape = video_chunk.sizes();
-  int64_t t = shape[0];
-  int64_t h = shape[2];
-  int64_t w = shape[3];
+  const int64_t t = video_chunk.size(0);
+  // The whole TCHW chunk shares one source geometry.
+  std::optional<NavitResizeResult> resize_result;
+  if (config_.do_resize) {
+    resize_result = navit_resize(config_,
+                                 static_cast<int32_t>(video_chunk.size(2)),
+                                 static_cast<int32_t>(video_chunk.size(3)),
+                                 /*is_video=*/true,
+                                 static_cast<int32_t>(t),
+                                 /*avg_fps=*/1.0);
+    if (!resize_result) {
+      return false;
+    }
+  }
 
   std::vector<torch::Tensor> processed_frames;
   processed_frames.reserve(static_cast<size_t>(t));
-
-  auto frames = video_chunk.unbind(0);
-  for (auto& frame : frames) {
-    if (config_.do_resize) {
-      auto resize_result = navit_resize(config_,
-                                        static_cast<int32_t>(h),
-                                        static_cast<int32_t>(w),
-                                        /*is_video=*/true,
-                                        static_cast<int32_t>(t),
-                                        /*avg_fps=*/1.0);
-      if (!resize_result) {
-        return false;
-      }
-
+  for (auto& frame : video_chunk.unbind(0)) {
+    if (resize_result) {
       int32_t new_h = resize_result->new_height;
       int32_t new_w = resize_result->new_width;
       int32_t pad_height = resize_result->pad_height;
@@ -602,9 +648,6 @@ bool KimiK25VideoProcessor::process_video_chunk(torch::Tensor video_chunk,
                 .mode(torch::kConstant)
                 .value(0));
       }
-
-      h = new_h + pad_height;
-      w = new_w + pad_width;
     }
 
     if (config_.do_normalize) {

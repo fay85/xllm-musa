@@ -133,6 +133,55 @@ JoyaiASRAudioProcessor::JoyaiASRAudioProcessor(const ModelArgs& args) {
             << " cmvn=" << (cmvn_means_.defined() ? "on" : "off");
 }
 
+int64_t JoyaiASRAudioProcessor::frame_count(int64_t num_samples) const {
+  if (frame_length_ <= 0 || frame_shift_ <= 0 || downsample_rate_ <= 0 ||
+      max_frames_ < min_frames_) {
+    return 0;
+  }
+  int64_t frames =
+      num_frames_snip_edges(num_samples, frame_length_, frame_shift_);
+  if (frames < min_frames_) {
+    LOG(ERROR) << "JoyaiASRAudioProcessor: audio too short (" << frames
+               << " frames, " << (frames * frame_shift_ * 1000 / sampling_rate_)
+               << "ms; minimum " << min_frames_ << " frames for the "
+               << "Conformer subsampling + projector to yield an embedding).";
+    return 0;
+  }
+  if (frames > max_frames_) {
+    LOG(WARNING) << "JoyaiASRAudioProcessor: audio truncated from " << frames
+                 << " to " << max_frames_ << " frames ("
+                 << (max_frames_ * frame_shift_ / sampling_rate_) << "s).";
+    frames = max_frames_;
+  }
+
+  return frames;
+}
+
+void JoyaiASRAudioProcessor::set_audio_metadata(int64_t frames,
+                                                MMDataItem& output_item) const {
+  // ceil(frames / 4) (vLLM fake_token_lengths) then // downsample_rate_;
+  // equals the python encode() row count.
+  const int64_t subsampled =
+      (frames + kConformerSubsampling - 1) / kConformerSubsampling;
+  const int64_t token_num = subsampled / downsample_rate_;
+
+  output_item.add("speech_lengths", torch::tensor({frames}, torch::kInt64));
+  output_item.add("audio_token_num", torch::tensor({token_num}, torch::kInt64));
+  output_item.mutable_state().mutable_mm_token_num() =
+      static_cast<int32_t>(token_num);
+}
+
+std::optional<MMDataItem> JoyaiASRAudioProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  const int64_t frames = frame_count(header.samples);
+  if (frames == 0) {
+    return std::nullopt;
+  }
+  MMDataItem item(MMType::AUDIO);
+  set_audio_metadata(frames, item);
+  return item;
+}
+
 bool JoyaiASRAudioProcessor::process(const torch::Tensor& origin_audio,
                                      const AudioMetadata& metadata,
                                      MMDataItem& output_item) const {
@@ -153,21 +202,9 @@ bool JoyaiASRAudioProcessor::process(const torch::Tensor& origin_audio,
   // kaldiio-scale the [-1, 1] float waveform (matches the vLLM extractor).
   torch::Tensor wave = origin_audio.to(torch::kFloat32) * 32768.0f;
 
-  const int64_t num_samples = wave.numel();
-  int64_t frames =
-      num_frames_snip_edges(num_samples, frame_length_, frame_shift_);
-  if (frames < min_frames_) {
-    LOG(ERROR) << "JoyaiASRAudioProcessor: audio too short (" << frames
-               << " frames, " << (frames * frame_shift_ * 1000 / sampling_rate_)
-               << "ms; minimum " << min_frames_ << " frames for the "
-               << "Conformer subsampling + projector to yield an embedding).";
+  const int64_t frames = frame_count(wave.numel());
+  if (frames == 0) {
     return false;
-  }
-  if (frames > max_frames_) {
-    LOG(WARNING) << "JoyaiASRAudioProcessor: audio truncated from " << frames
-                 << " to " << max_frames_ << " frames ("
-                 << (max_frames_ * frame_shift_ / sampling_rate_) << "s).";
-    frames = max_frames_;
   }
 
   // Truncate first so unfold() and the padded copy_ stay bounded.
@@ -208,18 +245,8 @@ bool JoyaiASRAudioProcessor::process(const torch::Tensor& origin_audio,
     mel.sub_(cmvn_means_).mul_(cmvn_inv_std_);
   }
 
-  // ceil(frames / 4) (vLLM fake_token_lengths) then // downsample_rate_;
-  // equals the python encode() row count.
-  const int64_t subsampled =
-      (frames + kConformerSubsampling - 1) / kConformerSubsampling;
-  const int64_t token_num = subsampled / downsample_rate_;
-
+  set_audio_metadata(frames, output_item);
   output_item.add("input_features", mel);
-  output_item.add("speech_lengths",
-                  torch::tensor({static_cast<int64_t>(frames)}, torch::kInt64));
-  output_item.add("audio_token_num", torch::tensor({token_num}, torch::kInt64));
-  output_item.mutable_state().mutable_mm_token_num() =
-      static_cast<int32_t>(token_num);
   return true;
 }
 

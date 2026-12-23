@@ -101,12 +101,17 @@ bool accept_encoded_media(MMType modality,
 MMErrCode MMHandlerBase::process(const MMContent& content,
                                  MMInputItem& input,
                                  const BinaryPayload& payload,
-                                 MediaRequestBudget* media_budget) {
+                                 MediaRequestBudget* media_budget,
+                                 bool load_only) {
   MMErrCode code = this->load(content, input, payload, media_budget);
   if (code != MMErrCode::SUCCESS) return code;
 
-  code = this->decode(input, media_budget);
-  if (code != MMErrCode::SUCCESS) return code;
+  if (!load_only) {
+    code = this->decode(input, media_budget);
+    if (code != MMErrCode::SUCCESS) {
+      return code;
+    }
+  }
 
   if (!content.uuid.has_value() && !input.raw_data.empty()) {
     input.hash_key = hash_string(input.raw_data);
@@ -331,8 +336,10 @@ MMErrCode ImageHandler::decode(MMInputItem& input,
   return MMErrCode::SUCCESS;
 }
 
-VideoHandler::VideoHandler(VideoFrameSelector select_frames)
-    : select_frames_(std::move(select_frames)), codec_(MediaCodec::create()) {}
+VideoHandler::VideoHandler(VideoFrameSelector select_frames,
+                           std::shared_ptr<MediaCodec> codec)
+    : select_frames_(std::move(select_frames)),
+      codec_(codec ? std::move(codec) : MediaCodec::create()) {}
 
 VideoHandler::~VideoHandler() = default;
 
@@ -358,7 +365,8 @@ MMErrCode VideoHandler::load(const MMContent& content,
 }
 
 MMErrCode VideoHandler::decode(MMInputItem& input) {
-  if (::xllm::MultimodalConfig::get_instance().use_audio_in_video()) {
+  if (MultimodalConfig::get_instance().use_audio_in_video() &&
+      !input.decode_audio.defined()) {
     FFmpegAudioDecoder audio_decoder;
     if (audio_decoder.decode(
             input.raw_data, input.decode_audio, input.audio_meta)) {
@@ -412,7 +420,8 @@ MMErrCode AudioHandler::decode(MMInputItem& input) {
   return MMErrCode::SUCCESS;
 }
 
-MMHandlerSet::MMHandlerSet(const VideoFrameSelector& select_frames) {
+MMHandlerSet::MMHandlerSet(const VideoFrameSelector& select_frames)
+    : probe_video_(select_frames, std::make_shared<MediaCodec>()) {
   handlers_["image"] = std::make_unique<ImageHandler>();
   handlers_["video"] = std::make_shared<VideoHandler>(select_frames);
   handlers_["audio"] = std::make_unique<AudioHandler>();
@@ -430,18 +439,72 @@ MMHandlerSet::MMHandlerSet(const VideoFrameSelector& select_frames) {
 
 MMHandlerSet::~MMHandlerSet() {}
 
+// Use the same image header parser and pixel quota as OpenCVImageDecoder.
+// For ambiguous video containers only the probe falls back to CPU decode.
+MMErrCode MMHandlerSet::probe(MMInputItem& raw, MediaRequestBudget& budget) {
+  auto& header = raw.header;
+  if (raw.type == MMType::IMAGE) {
+    cv::Size size;
+    bool exceeded = false;
+    if (!budget.admit_image(raw.raw_data, size, &exceeded)) {
+      return exceeded ? MMErrCode::IMAGE_DECODE_LIMIT
+                      : MMErrCode::IMAGE_HEADER_ERR;
+    }
+    header.width = size.width;
+    header.height = size.height;
+    return MMErrCode::SUCCESS;
+  }
+  const bool video = raw.type == MMType::VIDEO;
+  const auto metadata = video ? FFmpegVideoDecoder::probe(raw.raw_data)
+                              : FFmpegAudioDecoder::probe(raw.raw_data);
+  if (metadata) {
+    header = *metadata;
+  } else if (video) {
+    VLOG(1) << "Decoding media for layout: video";
+    const auto result = probe_video_.decode(raw);
+    if (result != MMErrCode::SUCCESS) {
+      return result;
+    }
+    header.height = raw.decode_video.size(2);
+    header.width = raw.decode_video.size(3);
+    header.frames = raw.video_meta.total_num_frames;
+    header.fps = raw.video_meta.fps;
+  }
+  if ((!video && !metadata) ||
+      (video && MultimodalConfig::get_instance().use_audio_in_video())) {
+    if (!raw.decode_audio.defined() &&
+        handlers_.at("audio")->decode(raw) != MMErrCode::SUCCESS) {
+      return MMErrCode::DECODE_ERR;
+    }
+    raw.type |= MMType::AUDIO;
+    header.samples = raw.decode_audio.numel();
+  }
+  return MMErrCode::SUCCESS;
+}
+
 MMErrCode MMHandlerSet::process(const std::string& type,
                                 const MMContent& content,
                                 MMInputItem& input,
                                 const BinaryPayload& payload,
-                                MediaRequestBudget* media_budget) {
+                                MediaRequestBudget* media_budget,
+                                MMInputTransfer::Action action) {
   auto itor = handlers_.find(type);
   if (itor == handlers_.end()) {
     return MMErrCode::HANDLER_ERR;
   }
 
   auto& handler = itor->second;
-  return handler->process(content, input, payload, media_budget);
+  using Action = MMInputTransfer::Action;
+  if (action == Action::DECODE_LOADED) {
+    return handler->decode(input, media_budget);
+  }
+  const auto code = handler->process(
+      content, input, payload, media_budget, action != Action::DECODE);
+  if (code != MMErrCode::SUCCESS || action != Action::PROBE) {
+    return code;
+  }
+  CHECK(media_budget);
+  return probe(input, *media_budget);
 }
 
 }  // namespace xllm

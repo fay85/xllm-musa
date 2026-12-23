@@ -95,10 +95,10 @@ Qwen3OmniVideoProcessor::Qwen3OmniVideoProcessor(const ModelArgs& args)
 torch::Tensor Qwen3OmniVideoProcessor::sample_frames(
     const VideoMetadata& metadata) const {
   const int32_t total_frames = metadata.total_num_frames;
-  CHECK_GT(total_frames, 0) << "video metadata carries no total_num_frames";
-  CHECK_GT(metadata.fps, 0.0)
-      << "Asked to sample `fps` frames per second but no video metadata was "
-         "provided which is required when sampling with `fps`.";
+  if (total_frames < frame_factor_ || !(metadata.fps > 0.0) ||
+      !std::isfinite(metadata.fps)) {
+    return {};
+  }
 
   // Mirrors HF qwen_omni_utils.smart_nframes: clamp the fps-driven frame count
   // into [min_frames, max_frames, total_frames], then floor to frame_factor_.
@@ -117,9 +117,9 @@ torch::Tensor Qwen3OmniVideoProcessor::sample_frames(
                         static_cast<double>(max_frames)),
                static_cast<double>(total_frames));
   const int32_t result = floor_by(nframes, frame_factor_);
-  CHECK(result >= frame_factor_ && result <= total_frames)
-      << "nframes should be in interval [" << frame_factor_ << ", "
-      << total_frames << "], but got " << result << ".";
+  if (result < frame_factor_ || result > total_frames) {
+    return {};
+  }
 
   auto lin = torch::linspace(0.0,
                              total_frames - 1,
@@ -128,6 +128,65 @@ torch::Tensor Qwen3OmniVideoProcessor::sample_frames(
   auto idx = torch::round(lin).to(torch::kLong);
   idx = torch::clamp(idx, 0, total_frames - 1);
   return idx;
+}
+
+// The first resize uses the per-video budget. Transformers then applies
+// its own per-frame budget. Preserve both resampling passes on pixels.
+std::optional<Qwen3OmniVideoProcessor::ResizePlan>
+Qwen3OmniVideoProcessor::resize_plan(int64_t frames,
+                                     int32_t height,
+                                     int32_t width) const {
+  const int32_t factor = patch_size_ * merge_size_;
+  const int64_t min_pixels =
+      static_cast<int64_t>(video_min_token_num_) * factor * factor;
+  const int64_t frame_max_pixels =
+      video_max_pixels_ > 0
+          ? video_max_pixels_
+          : static_cast<int64_t>(video_max_token_num_) * factor * factor;
+  const double total_pixels =
+      static_cast<double>(model_seq_len_) * factor * factor * 0.9;
+  const int64_t max_pixels = static_cast<int64_t>(
+      std::max(std::min(static_cast<double>(frame_max_pixels),
+                        total_pixels / frames * frame_factor_),
+               static_cast<double>(static_cast<int64_t>(min_pixels * 1.05))));
+  const auto initial =
+      smart_resize(height, width, factor, min_pixels, max_pixels);
+  if (!initial || initial->first <= 0 || initial->second <= 0) {
+    return std::nullopt;
+  }
+  const int64_t hf_max_pixels =
+      static_cast<int64_t>(hf_video_max_token_num_) * factor * factor;
+  const auto final_size = smart_resize(
+      initial->first, initial->second, factor, min_pixels, hf_max_pixels);
+  if (!final_size || final_size->first <= 0 || final_size->second <= 0) {
+    return std::nullopt;
+  }
+  return ResizePlan{*initial, *final_size};
+}
+
+std::optional<MMDataItem> Qwen3OmniVideoProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  auto meta = metadata_from_header(header);
+  if (!meta || !do_resize_ || patch_size_ <= 0 || merge_size_ <= 0 ||
+      temporal_patch_size_ <= 0) {
+    return std::nullopt;
+  }
+  const auto indices = sample_frames(*meta);
+  if (!indices.defined()) {
+    return std::nullopt;
+  }
+  const auto sizes = resize_plan(indices.numel(), header.height, header.width);
+  if (!sizes) {
+    return std::nullopt;
+  }
+  set_frame_indices(*meta, indices);
+  const auto grid = video_grid(indices.numel(),
+                               sizes->final_size.first,
+                               sizes->final_size.second,
+                               temporal_patch_size_,
+                               patch_size_);
+  const double seconds = temporal_patch_size_ / meta->sampled_fps;
+  return video_metadata_from_grid(std::move(*meta), grid, merge_size_, seconds);
 }
 
 bool Qwen3OmniVideoProcessor::process(const torch::Tensor& origin_video,
@@ -143,15 +202,9 @@ bool Qwen3OmniVideoProcessor::process(const torch::Tensor& origin_video,
   double fps = output_metadata.sampled_fps > 0.0 ? output_metadata.sampled_fps
                                                  : output_metadata.fps;
   double seconds_per_grid = static_cast<double>(temporal_patch_size_) / fps;
-  torch::Tensor second_per_grid_ts = torch::tensor(
-      {seconds_per_grid}, torch::TensorOptions().dtype(torch::kFloat32));
-  output_item = MMDataItem(MMType::VIDEO,
-                           MMDict{{"pixel_values_videos", pixel_values},
-                                  {"video_grid_thw", thw},
-                                  {"second_per_grid_ts", second_per_grid_ts}},
-                           output_metadata);
-  output_item.mutable_state().mutable_mm_token_num() =
-      grid_thw_token_num(thw, merge_size_);
+  output_item = video_metadata_from_grid(
+      std::move(output_metadata), thw, merge_size_, seconds_per_grid);
+  output_item.add("pixel_values_videos", pixel_values);
   return true;
 }
 
@@ -164,92 +217,41 @@ bool Qwen3OmniVideoProcessor::process_video(const torch::Tensor& origin_video,
   }
 
   torch::Tensor indices = sample_frames(metadata);
+  if (!indices.defined()) {
+    return false;
+  }
   auto video = origin_video.index_select(/*dim=*/0, indices);
   const int64_t sampled_total_frames = video.size(0);
 
-  metadata.frame_indices = indices;
-  metadata.timestamps.clear();
-  metadata.timestamps.reserve(static_cast<size_t>(sampled_total_frames));
-  double fps_for_ts = (metadata.fps > 0.0) ? metadata.fps : 24.0;
-  for (int64_t i = 0; i < sampled_total_frames; ++i) {
-    int64_t frame_idx = metadata.frame_indices[i].item<int64_t>();
-    metadata.timestamps.push_back(static_cast<double>(frame_idx) / fps_for_ts);
-  }
-
-  if (metadata.total_num_frames > 0 && metadata.fps > 0.0) {
-    metadata.sampled_fps = double(sampled_total_frames) /
-                           double(metadata.total_num_frames) * metadata.fps;
-  } else {
-    metadata.sampled_fps = fps_for_ts;
-  }
+  set_frame_indices(metadata, indices);
 
   auto shape = video.sizes();
   auto channel = shape[1];
   auto resized_height = shape[2];
   auto resized_width = shape[3];
 
-  const int32_t factor = patch_size_ * merge_size_;
-  if (do_resize_) {
-    const int64_t min_pixels =
-        static_cast<int64_t>(video_min_token_num_) * factor * factor;
-    const int64_t frame_max_pixels =
-        video_max_pixels_ > 0
-            ? video_max_pixels_
-            : static_cast<int64_t>(video_max_token_num_) * factor * factor;
-    const double total_pixels =
-        static_cast<double>(model_seq_len_) * factor * factor * 0.9;
-    int64_t max_pixels = static_cast<int64_t>(
-        std::max(std::min(static_cast<double>(frame_max_pixels),
-                          total_pixels / sampled_total_frames * frame_factor_),
-                 static_cast<double>(static_cast<int64_t>(min_pixels * 1.05))));
-    auto size = smart_resize(static_cast<int32_t>(resized_height),
-                             static_cast<int32_t>(resized_width),
-                             factor,
-                             min_pixels,
-                             max_pixels);
-    if (!size) {
-      return false;
-    }
-    std::tie(resized_height, resized_width) = *size;
-  }
-
-  // qwen_omni_utils first resizes the uint8 frames.
   auto out_video = video;
   if (do_resize_) {
-    out_video = transforms::resize(video.to(torch::kFloat32),
-                                   {resized_height, resized_width},
-                                   resample_,
-                                   true)
-                    .round_()
-                    .clamp_(0, 255)
-                    .to(torch::kUInt8);
-  }
-
-  // Transformers applies a second resize with its fixed video token budget.
-  if (do_resize_) {
-    const int64_t stage2_min_pixels =
-        static_cast<int64_t>(video_min_token_num_) * factor * factor;
-    const int64_t stage2_max_pixels =
-        static_cast<int64_t>(hf_video_max_token_num_) * factor * factor;
-    auto size2 = smart_resize(static_cast<int32_t>(resized_height),
-                              static_cast<int32_t>(resized_width),
-                              factor,
-                              stage2_min_pixels,
-                              stage2_max_pixels);
-    if (!size2) {
+    const auto sizes = resize_plan(sampled_total_frames,
+                                   static_cast<int32_t>(resized_height),
+                                   static_cast<int32_t>(resized_width));
+    if (!sizes) {
       return false;
     }
-    if (size2->first != resized_height || size2->second != resized_width) {
-      resized_height = size2->first;
-      resized_width = size2->second;
-      out_video = transforms::resize(out_video.to(torch::kFloat32),
-                                     {resized_height, resized_width},
-                                     resample_,
-                                     true)
-                      .round_()
-                      .clamp_(0, 255)
-                      .to(torch::kUInt8);
+    const auto resize = [&](const Size& size) {
+      return transforms::resize(out_video.to(torch::kFloat32),
+                                {size.first, size.second},
+                                resample_,
+                                true)
+          .round_()
+          .clamp_(0, 255)
+          .to(torch::kUInt8);
+    };
+    out_video = resize(sizes->initial);
+    if (sizes->initial != sizes->final_size) {
+      out_video = resize(sizes->final_size);
     }
+    std::tie(resized_height, resized_width) = sizes->final_size;
   }
 
   out_video = out_video.to(torch::kFloat32);

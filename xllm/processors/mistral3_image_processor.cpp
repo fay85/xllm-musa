@@ -51,6 +51,19 @@ Mistral3ImageProcessor::Mistral3ImageProcessor(const ModelArgs& args,
   }
 }
 
+std::optional<MMDataItem> Mistral3ImageProcessor::compute_metadata(
+    const MediaHeader& header) const {
+  if (!do_resize_ || header.height <= 0 || header.width <= 0 ||
+      patch_size_ <= 0 || merge_size_ <= 0) {
+    return std::nullopt;
+  }
+  const auto [height, width] =
+      smart_resize(header.height, header.width, patch_size_, max_longest_edge_);
+  return image_metadata_from_grid(height / patch_size_,
+                                  width / patch_size_,
+                                  static_cast<int32_t>(merge_size_));
+}
+
 bool Mistral3ImageProcessor::process_image(
     const std::vector<torch::Tensor>& images,
     std::vector<torch::Tensor>& pixel_values,

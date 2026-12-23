@@ -29,11 +29,16 @@ class JoyTalkerAudioProcessor final : public Qwen3OmniAudioProcessor {
  public:
   explicit JoyTalkerAudioProcessor(const ModelArgs& args);
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const torch::Tensor& origin_audio,
                const AudioMetadata& metadata,
                MMDataItem& output_item) const override;
 
  private:
+  int64_t padded_samples(int64_t samples) const;
+
   int64_t hop_length_;
 };
 

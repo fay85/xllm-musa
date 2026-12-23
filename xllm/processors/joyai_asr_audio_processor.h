@@ -33,11 +33,17 @@ class JoyaiASRAudioProcessor final : public AudioProcessor {
  public:
   explicit JoyaiASRAudioProcessor(const ModelArgs& args);
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const torch::Tensor& origin_audio,
                const AudioMetadata& metadata,
                MMDataItem& output_item) const override;
 
  private:
+  int64_t frame_count(int64_t samples) const;
+  void set_audio_metadata(int64_t frames, MMDataItem& item) const;
+
   int64_t num_mel_bins_ = 80;
   int64_t frame_length_ = 400;   // samples (25ms @16k)
   int64_t frame_shift_ = 160;    // samples (10ms @16k)

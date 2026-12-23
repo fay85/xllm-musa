@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -67,6 +68,14 @@ inline MMType raw_content_type_to_mm_type(std::string_view type) {
   }
   return MMType::NONE;
 }
+
+struct MediaHeader {
+  int32_t width = 0;
+  int32_t height = 0;
+  int32_t frames = 0;
+  double fps = 0;
+  int64_t samples = 0;
+};
 
 struct ImageMetadata {
   int32_t height = 0;

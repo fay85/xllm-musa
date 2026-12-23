@@ -44,40 +44,86 @@ MMInputTransfer& MultimodalProcessorBase::transfer() const {
   return *transfer_;
 }
 
+namespace {
+Status finish_transfer(MMErrCode code, double elapsed_ms) {
+  HISTOGRAM_OBSERVE(mm_transfer_latency_milliseconds,
+                    static_cast<int64_t>(elapsed_ms));
+  MULTI_COUNTER_ADD(mm_input_stage_failures_total,
+                    "transfer",
+                    code == MMErrCode::SUCCESS ? 0 : 1);
+  if (code == MMErrCode::SUCCESS) {
+    return {};
+  }
+  const std::string error = MMErrToString(code);
+  LOG(ERROR) << error;
+  if (code == MMErrCode::VIDEO_DECODE_BUSY) {
+    return {StatusCode::RESOURCE_EXHAUSTED,
+            error,
+            FailureReason::TEMPORARY_OVERLOAD};
+  }
+  return {StatusCode::INVALID_ARGUMENT, error};
+}
+
+const MMContentVec* raw_media(const std::vector<Message>& messages) {
+  if (messages.size() != 1) {
+    return nullptr;
+  }
+  const auto* media = std::get_if<MMContentVec>(&messages.front().content);
+  if (!media || media->empty()) {
+    return nullptr;
+  }
+  for (const auto& source : *media) {
+    if (source.uuid ||
+        (source.type != "image_url" && source.type != "video_url" &&
+         source.type != "audio_url")) {
+      return nullptr;
+    }
+  }
+  return media;
+}
+
+bool project_media(const MultimodalProcessorBase& processor,
+                   const MMContentVec& media,
+                   const MMInput& inputs,
+                   MMData& result) {
+  MMItemVec items;
+  items.reserve(media.size());
+  uint32_t types = MMType::NONE;
+  for (size_t i = 0; i < media.size(); ++i) {
+    const auto& raw = inputs.items()[i];
+    auto item = processor.compute_metadata(
+        raw_content_type_to_mm_type(media[i].type), raw.header);
+    if (!item || !raw.hash_key) {
+      return false;
+    }
+    item->mutable_state().mutable_schedule_data().key = *raw.hash_key;
+    types |= item->modalities();
+    items.emplace_back(std::move(*item));
+  }
+  result.set(types, std::move(items));
+  return true;
+}
+}  // namespace
+
 Status MultimodalProcessorBase::transfer_mm_input(
     const std::vector<Message>& messages,
     MMInput& inputs,
-    const std::vector<bool>* skip_items,
-    bool skip_all) const {
-  if (skip_all) {
+    const std::vector<MMInputTransfer::Action>* actions) const {
+  if (actions && std::all_of(actions->begin(), actions->end(), [](auto a) {
+        return a == MMInputTransfer::Action::SKIP;
+      })) {
     return {};
   }
   const bool has_mm_content =
       std::any_of(messages.begin(), messages.end(), [](const Message& message) {
         return message.has_mm_content();
       });
-  Timer load_timer;
-  const MMErrCode code = skip_items != nullptr
-                             ? transfer().trans(messages, inputs, *skip_items)
-                             : transfer().trans(messages, inputs);
-  if (has_mm_content) {
-    HISTOGRAM_OBSERVE(mm_transfer_latency_milliseconds,
-                      static_cast<int64_t>(load_timer.elapsed_milliseconds()));
-    MULTI_COUNTER_ADD(mm_input_stage_failures_total,
-                      "transfer",
-                      code == MMErrCode::SUCCESS ? 0 : 1);
+  if (!has_mm_content) {
+    return {};
   }
-  if (code != MMErrCode::SUCCESS) {
-    const std::string error_message = MMErrToString(code);
-    LOG(ERROR) << error_message;
-    if (code == MMErrCode::VIDEO_DECODE_BUSY) {
-      return {StatusCode::RESOURCE_EXHAUSTED,
-              error_message,
-              FailureReason::TEMPORARY_OVERLOAD};
-    }
-    return {StatusCode::INVALID_ARGUMENT, error_message};
-  }
-  return {};
+  Timer timer;
+  const auto code = transfer().trans(messages, inputs, actions);
+  return finish_transfer(code, timer.elapsed_milliseconds());
 }
 
 void MultimodalProcessorBase::record_processor_metrics(const Timer& timer,
@@ -87,16 +133,63 @@ void MultimodalProcessorBase::record_processor_metrics(const Timer& timer,
   MULTI_COUNTER_ADD(mm_input_stage_failures_total, "processor", ok ? 0 : 1);
 }
 
-Status MultimodalProcessorBase::process_mm_input(
+Status MultimodalProcessorBase::process_mm_metadata(
     const std::vector<Message>& messages,
     BinaryPayload payload,
     MMData& out) const {
+  const auto* media = raw_media(messages);
+  if (!media) {
+    return process_mm_input(messages, std::move(payload), out);
+  }
+  MMInput inputs(std::move(payload));
+  std::vector<MMInputTransfer::Action> actions(media->size(),
+                                               MMInputTransfer::Action::PROBE);
+  // Probe and any missing decodes form one transfer sample. Exclude
+  // model-specific layout computation from its duration.
+  Timer timer;
+  auto code = transfer().trans(messages, inputs, &actions);
+  const double probe_ms = timer.elapsed_milliseconds();
+  if (code != MMErrCode::SUCCESS) {
+    return finish_transfer(code, probe_ms);
+  }
+
+  timer.reset();
+  if (project_media(*this, *media, inputs, out)) {
+    record_processor_metrics(timer, true);
+    VLOG(2) << "Prepared compact media layouts: items=" << out.size();
+    return finish_transfer(code, probe_ms);
+  }
+
+  timer.reset();
+  code = transfer().decode_loaded(*media, inputs);
+  const auto status =
+      finish_transfer(code, probe_ms + timer.elapsed_milliseconds());
+  if (!status.ok()) {
+    return status;
+  }
+  // Only decoded tensors and keys are needed when collecting cache misses.
+  for (auto& item : inputs.mutable_items()) {
+    std::string().swap(item.raw_data);
+  }
+  return process_loaded(inputs, out);
+}
+
+Status MultimodalProcessorBase::process_mm_input(
+    const std::vector<Message>& messages,
+    BinaryPayload payload,
+    MMData& out,
+    const MMItemVec* /*prepared*/) const {
   MMInput inputs(std::move(payload));
   Status status = transfer_mm_input(messages, inputs);
   if (!status.ok() || inputs.empty()) {
     return status;
   }
 
+  return process_loaded(inputs, out);
+}
+
+Status MultimodalProcessorBase::process_loaded(const MMInput& inputs,
+                                               MMData& out) const {
   Timer preprocess_timer;
   bool ok = process_multimodal(inputs, out);
   record_processor_metrics(preprocess_timer, ok);

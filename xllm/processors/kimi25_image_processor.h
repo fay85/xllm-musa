@@ -80,6 +80,9 @@ class KimiK25ImageProcessor final : public ImageProcessor {
       const ProcessorConfig& config = ProcessorConfig());
   ~KimiK25ImageProcessor() override = default;
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const std::vector<torch::Tensor>& images,
                std::vector<MMDataItem>& output_items) const override;
 
@@ -101,18 +104,22 @@ class KimiK25VideoProcessor final : public VideoProcessor {
   explicit KimiK25VideoProcessor(const ModelArgs& args);
   ~KimiK25VideoProcessor() override = default;
 
+  std::optional<MMDataItem> compute_metadata(
+      const MediaHeader& header) const override;
+
   bool process(const torch::Tensor& origin_video,
                const VideoMetadata& metadata,
                MMDataItem& output_item) const override;
 
  private:
   std::vector<VideoChunkMetadata> split_video_chunks(
-      const VideoMetadata& video_meta) const;
+      VideoMetadata& video_meta) const;
   bool process_video_chunk(torch::Tensor video_chunk,
                            const VideoMetadata& video_meta,
                            torch::Tensor& pixel_values,
                            torch::Tensor& thw) const;
 
+  int32_t sampled_frame_count(const VideoMetadata& metadata) const;
   torch::Tensor sample_frames(const VideoMetadata& metadata) const;
   std::string timestamp_as_str(double timestamp,
                                const std::string& timestamp_mode) const;

@@ -61,6 +61,12 @@ class MultimodalProcessorBase {
   virtual bool process_multimodal(const MMInput& inputs,
                                   MMData& data) const = 0;
 
+  // Project just the metadata used by the registered prompt processor.
+  virtual std::optional<MMDataItem> compute_metadata(MMType,
+                                                     const MediaHeader&) const {
+    return std::nullopt;
+  }
+
   virtual VideoFrameSelector video_frame_selector() const { return {}; }
 
   virtual bool bind_prompt_tokens(const std::vector<int32_t>& /*token_ids*/,
@@ -77,9 +83,16 @@ class MultimodalProcessorBase {
     return false;
   }
 
+  // Native PD prefill can expand the prompt without materializing pixels.
+  // A model that cannot project a layout keeps its ordinary input path.
+  Status process_mm_metadata(const std::vector<Message>& messages,
+                             BinaryPayload payload,
+                             MMData& out) const;
+
   virtual Status process_mm_input(const std::vector<Message>& messages,
                                   BinaryPayload payload,
-                                  MMData& out) const;
+                                  MMData& out,
+                                  const MMItemVec* prepared = nullptr) const;
 
  protected:
   MultimodalProcessorBase(
@@ -97,16 +110,18 @@ class MultimodalProcessorBase {
   // Lazily created so video_frame_selector() resolves after construction.
   MMInputTransfer& transfer() const;
 
-  Status transfer_mm_input(const std::vector<Message>& messages,
-                           MMInput& inputs,
-                           const std::vector<bool>* skip_items = nullptr,
-                           bool skip_all = false) const;
+  Status transfer_mm_input(
+      const std::vector<Message>& messages,
+      MMInput& inputs,
+      const std::vector<MMInputTransfer::Action>* actions = nullptr) const;
 
   void record_processor_metrics(const Timer& timer, bool ok) const;
 
   const Tokenizer* tokenizer() const { return tokenizer_.get(); }
 
  private:
+  Status process_loaded(const MMInput& inputs, MMData& out) const;
+
   mutable std::once_flag transfer_once_;
   mutable std::unique_ptr<MMInputTransfer> transfer_;
   std::shared_ptr<Tokenizer> tokenizer_;
@@ -166,6 +181,31 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
   }
 
   ~MultimodalProcessor() override = default;
+
+  std::optional<MMDataItem> compute_metadata(
+      MMType type,
+      const MediaHeader& header) const override {
+    if (type == MMType::IMAGE) {
+      return image_processor_->compute_metadata(header);
+    }
+    if (type == MMType::AUDIO) {
+      return audio_processor_->compute_metadata(header);
+    }
+    if (type != MMType::VIDEO) {
+      return std::nullopt;
+    }
+    auto video = video_processor_->compute_metadata(header);
+    if (video && header.samples > 0) {
+      // Mirror MMInputGatherVisitor: an embedded soundtrack shares the video
+      // item.
+      auto audio = audio_processor_->compute_metadata(header);
+      if (!audio) {
+        return std::nullopt;
+      }
+      video->merge_audio(std::move(*audio));
+    }
+    return video;
+  }
 
   VideoFrameSelector video_frame_selector() const override {
     return video_processor_->video_frame_selector();

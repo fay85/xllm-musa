@@ -168,6 +168,7 @@ class VLMRequestFactory final {
       std::optional<ChatTemplateGenerationMode> generation_mode,
       const OutputCallback& callback);
 
+  bool defer_media_processing_ = false;
   MultimodalProcessorBase* processor_ = nullptr;
   ChatTemplate* chat_template_ = nullptr;
   const Tokenizer* tokenizer_ = nullptr;

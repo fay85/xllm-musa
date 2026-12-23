@@ -136,6 +136,14 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(model_args_ != nullptr);
   CHECK(options_ != nullptr);
   CHECK(rate_limiter_ != nullptr);
+  defer_media_processing_ =
+      options_->enable_disagg_pd() &&
+      options_->instance_role() == InstanceRole::PREFILL &&
+      !options_->enable_offline_inference();
+  if (defer_media_processing_) {
+    LOG(INFO) << "Prepared media decode backend="
+              << MultimodalConfig::get_instance().media_backend();
+  }
   structured_output_ = std::make_unique<StructuredOutputCompiler>(
       *tokenizer_, *model_args_, *options_);
   CHECK(!options_->enable_service_routing() || rpc_response_handler_);
@@ -149,11 +157,15 @@ Status VLMRequestFactory::preprocess(PreparedMultimodalInput& input) const {
               "Prompt expansion requires preprocessed metadata."};
     }
   } else {
+    // Only locally derived layouts may satisfy a raw-media preprocess request.
+    input.metadata = MMData();
     std::vector<Message> messages;
-    messages.reserve(1);
     messages.emplace_back("user", std::move(input.media));
     Status status =
-        process_media(messages, std::move(input.payload), input.metadata);
+        defer_media_processing_ && input.prompt
+            ? processor_->process_mm_metadata(
+                  messages, std::move(input.payload), input.metadata)
+            : process_media(messages, std::move(input.payload), input.metadata);
     if (!status.ok()) {
       return status;
     }
@@ -206,11 +218,25 @@ Status VLMRequestFactory::process_prepared_input(PreparedMultimodalInput& input,
   }
 
   const auto process = [&]() -> Status {
+    // Only a raw prompt can be expanded again using the local processor.
+    // Legacy pretokenized images still use the supplied grid below.
+    const MMItemVec* prepared = nullptr;
+    if (defer_media_processing_ && input.prompt) {
+      if (!input.metadata.hold<MMItemVec>() ||
+          input.metadata.size() != input.media.size()) {
+        return {StatusCode::INVALID_ARGUMENT, "Prepared media/source mismatch"};
+      }
+      prepared = &input.metadata.items<MMItemVec>();
+    }
     std::vector<Message> messages;
-    messages.reserve(1);
     messages.emplace_back("user", std::move(input.media));
-    Status media_status =
-        process_media(messages, std::move(input.payload), mm_data);
+    Timer timer;
+    Status media_status = processor_->process_mm_input(
+        messages, std::move(input.payload), mm_data, prepared);
+    if (prepared && media_status.ok()) {
+      VLOG(2) << "Prepared media restore_us= "
+              << static_cast<int64_t>(timer.elapsed_microseconds());
+    }
     if (!media_status.ok()) {
       return media_status;
     }

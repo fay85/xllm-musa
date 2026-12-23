@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/multimodal/mm_batch_data.h"
+#include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/multimodal/mm_visitor.h"
 
 namespace xllm {
@@ -218,6 +219,14 @@ TEST(MMCodecTest, TensorsAndMetadata) {
   ASSERT_TRUE(mmdata_item_to_proto(absent, &reused, false));
   EXPECT_TRUE(reused.dict().empty());
   EXPECT_EQ(reused.state().mm_token_num(), 0);
+
+  // A video's embedded audio contributes tokens, not another Service source.
+  const MMData tracks(MMType::VIDEO | MMType::AUDIO,
+                      MMItemVec{MMDataItem(MMType::VIDEO)});
+  ASSERT_TRUE(encode_prepared_media_metadata(tracks, &encoded, false));
+  EXPECT_EQ(encoded.type(), MMType::VIDEO);
+  ASSERT_TRUE(mmdata_entry_to_proto(tracks, &encoded, false));
+  EXPECT_EQ(encoded.type(), MMType::VIDEO | MMType::AUDIO);
 }
 
 TEST(MMCodecTest, SourceWireGolden) {
