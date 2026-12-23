@@ -100,7 +100,7 @@ message Parameters {
   // Minimum value for CFG renorm scale
   optional float cfg_renorm_min = 11;
 
-  // Output type, either "base64" (default) or "binary".
+  // Output type: "base64" (default), "binary", or "url".
   optional string output_type = 12;
 }
 
@@ -134,7 +134,7 @@ message ImageGenData {
   // Seed used for generating this image
   int64 seed = 5;
 
-  // Binary image output. Set only when output_type is "binary".
+  // Image output for output_type "binary" or "url".
   optional MediaSource image_source = 6;
 }
 

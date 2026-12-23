@@ -163,6 +163,13 @@ DEFINE_int32(
     0,
     "Max sequence length for Flux2 text encoder tokenizer. 0 means disabled.");
 
+DEFINE_string(
+    dit_url_output_oss_config,
+    "",
+    "JSON config for uploading DiT generation outputs when output_type=url. "
+    "Required fields: ak, sk, region, bucket. Optional: prefix, "
+    "public_base_url, timeout_ms (default 10000).");
+
 namespace xllm {
 
 void DiTConfig::from_flags() {
@@ -197,6 +204,7 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_version);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sparse_attention_mask_refresh_steps);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_sequence_length);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_url_output_oss_config);
 }
 
 void DiTConfig::from_json(const JsonReader& json) {

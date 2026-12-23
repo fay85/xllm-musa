@@ -190,7 +190,7 @@ message BinaryRef {
 }
 
 message MediaSource {
-  // Transport encoding: "base64" or "binary".
+  // Transport encoding: "base64", "binary", or "url".
   string type = 1;
 
   // Optional semantic name, such as "prompt_audio", "audio", or "video".
@@ -205,6 +205,9 @@ message MediaSource {
   // Media modality. Supported values are "image", "video", and "audio".
   // An empty value defaults to "image" for backward compatibility.
   string modality = 5;
+
+  // Public HTTP URL when type is "url" (DiT generation output).
+  optional string url = 6;
 }
 
 message JsonSchema {

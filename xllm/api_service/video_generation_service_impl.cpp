@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/distributed_runtime/dit_master.h"
 #include "core/framework/request/dit_request_params.h"
 #include "core/util/binary_payload.h"
+#include "core/util/s3_object_store.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
@@ -46,6 +47,7 @@ bool send_result_to_client_brpc(std::shared_ptr<VideoGenerationCall> call,
   proto_output->mutable_results()->Reserve(outputs.size());
 
   const bool use_binary_output = output_type == "binary";
+  const bool use_url_output = output_type == "url";
   std::string binary_payload;
   if (use_binary_output &&
       !mm_service_utils::reserve_binary_payload(
@@ -60,11 +62,22 @@ bool send_result_to_client_brpc(std::shared_ptr<VideoGenerationCall> call,
   for (const auto& output : outputs) {
     auto* proto_result = proto_output->add_results();
 
-    mm_service_utils::fill_media_source(output.video,
-                                        /*name=*/"video",
-                                        use_binary_output,
-                                        *proto_result->mutable_video(),
-                                        binary_payload);
+    if (use_url_output) {
+      std::string url;
+      Status upload_status = upload_generation_output(
+          request_id, output.index, "mp4", "video/mp4", output.video, &url);
+      if (!upload_status.ok()) {
+        return call->finish_with_error(upload_status);
+      }
+      mm_service_utils::fill_media_url(
+          /*name=*/"video", url, *proto_result->mutable_video());
+    } else {
+      mm_service_utils::fill_media_source(output.video,
+                                          /*name=*/"video",
+                                          use_binary_output,
+                                          *proto_result->mutable_video(),
+                                          binary_payload);
+    }
 
     proto_result->set_width(output.width);
     proto_result->set_height(output.height);

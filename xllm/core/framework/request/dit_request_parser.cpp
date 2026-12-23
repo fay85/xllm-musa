@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/framework/request/dit_request_state.h"
 #include "core/framework/request/dit_source_decoder.h"
 #include "core/util/binary_payload.h"
+#include "core/util/s3_object_store.h"
 #include "core/util/timer.h"
 #include "core/util/utils.h"
 #include "image_generation.pb.h"
@@ -43,6 +44,26 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+bool verify_output_type(const DiTGenerationParams& generation_params,
+                        Status& status) {
+  if (generation_params.output_type != "base64" &&
+      generation_params.output_type != "binary" &&
+      generation_params.output_type != "url") {
+    status = Status(StatusCode::INVALID_ARGUMENT,
+                    "output_type must be base64, binary, or url");
+    return false;
+  }
+  if (generation_params.output_type == "url" &&
+      !load_oss_output_config().has_value()) {
+    status =
+        Status(StatusCode::INVALID_ARGUMENT,
+               "output_type=url requires a valid --dit_url_output_oss_config "
+               "configuration (ak, sk, region, bucket)");
+    return false;
+  }
+  return true;
+}
 
 template <typename Proto, typename Variant>
 const Proto* get_proto(const Variant& value,
@@ -278,10 +299,7 @@ bool ImageRequestParser::verify_params(
     return false;
   }
 
-  if (generation_params.output_type != "base64" &&
-      generation_params.output_type != "binary") {
-    status = Status(StatusCode::INVALID_ARGUMENT,
-                    "output_type must be either base64 or binary");
+  if (!verify_output_type(generation_params, status)) {
     return false;
   }
 
@@ -385,13 +403,7 @@ bool AudioRequestParser::parse_input(
 bool AudioRequestParser::verify_params(
     const DiTGenerationParams& generation_params,
     Status& status) const {
-  if (generation_params.output_type != "base64" &&
-      generation_params.output_type != "binary") {
-    status = Status(StatusCode::INVALID_ARGUMENT,
-                    "output_type must be either base64 or binary");
-    return false;
-  }
-  return true;
+  return verify_output_type(generation_params, status);
 }
 
 bool VideoRequestParser::parse_parameters(
@@ -532,10 +544,7 @@ bool VideoRequestParser::verify_params(
     return false;
   }
 
-  if (generation_params.output_type != "base64" &&
-      generation_params.output_type != "binary") {
-    status = Status(StatusCode::INVALID_ARGUMENT,
-                    "output_type must be either base64 or binary");
+  if (!verify_output_type(generation_params, status)) {
     return false;
   }
 

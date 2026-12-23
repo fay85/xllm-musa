@@ -76,13 +76,25 @@ inline void fill_media_source(std::string_view data,
   if (use_binary) {
     source.set_type("binary");
     source.clear_base64();
+    source.clear_url();
     append_binary_payload(data, *source.mutable_binary(), binary_payload);
     return;
   }
   source.set_type("base64");
   source.clear_binary();
+  source.clear_url();
   butil::Base64Encode(butil::StringPiece(data.data(), data.size()),
                       source.mutable_base64());
+}
+
+inline void fill_media_url(std::string_view name,
+                           std::string_view url,
+                           proto::MediaSource& source) {
+  source.set_name(name.data(), name.size());
+  source.set_type("url");
+  source.clear_base64();
+  source.clear_binary();
+  source.set_url(url.data(), url.size());
 }
 
 template <typename Response>

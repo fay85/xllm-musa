@@ -409,6 +409,8 @@ DECLARE_string(dit_h3_task_type);
 
 DECLARE_bool(use_audio_in_video);
 
+DECLARE_string(dit_url_output_oss_config);
+
 // --- kernel config ---
 #if defined(USE_NPU)
 DECLARE_bool(enable_customize_mla_kernel);

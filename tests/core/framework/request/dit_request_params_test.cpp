@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/framework/request/dit_request_params.h"
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -34,6 +35,8 @@ limitations under the License.
 #include "models/model_registry.h"
 #include "text_generation.pb.h"
 #include "video_generation.pb.h"
+
+DECLARE_string(dit_url_output_oss_config);
 
 namespace xllm {
 namespace {
@@ -594,6 +597,15 @@ TEST(DiTRequestParamsTest, ImageOutputTypeDefaultsAndValidates) {
   EXPECT_EQ(binary_params.generation_params.output_type, "binary");
   EXPECT_TRUE(binary_params.request_parse_status.ok());
 
+  FLAGS_dit_url_output_oss_config =
+      R"({"ak":"a","sk":"s","region":"cn-north-1","bucket":"b"})";
+  proto::ImageGenerationRequest url_request = MakeImageRequest();
+  url_request.mutable_parameters()->set_output_type("url");
+  DiTRequestParams url_params(url_request, "rid", "rtime");
+  EXPECT_EQ(url_params.generation_params.output_type, "url");
+  EXPECT_FALSE(verify_fails_with_invalid_argument(url_params));
+  FLAGS_dit_url_output_oss_config.clear();
+
   proto::ImageGenerationRequest invalid_request = MakeImageRequest();
   invalid_request.mutable_parameters()->set_output_type("url");
   DiTRequestParams invalid_params(invalid_request, "rid", "rtime");
@@ -622,6 +634,15 @@ TEST(DiTRequestParamsTest, VideoOutputTypeDefaultsAndValidates) {
   DiTRequestParams binary_params(binary_request, "rid", "rtime");
   EXPECT_EQ(binary_params.generation_params.output_type, "binary");
   EXPECT_TRUE(binary_params.request_parse_status.ok());
+
+  FLAGS_dit_url_output_oss_config =
+      R"({"ak":"a","sk":"s","region":"cn-north-1","bucket":"b"})";
+  proto::VideoGenerationRequest url_request = MakeVideoRequest();
+  url_request.mutable_parameters()->set_output_type("url");
+  DiTRequestParams url_params(url_request, "rid", "rtime");
+  EXPECT_EQ(url_params.generation_params.output_type, "url");
+  EXPECT_FALSE(verify_fails_with_invalid_argument(url_params));
+  FLAGS_dit_url_output_oss_config.clear();
 
   proto::VideoGenerationRequest invalid_request = MakeVideoRequest();
   invalid_request.mutable_parameters()->set_output_type("url");
@@ -729,6 +750,15 @@ TEST(DiTRequestParamsTest, AudioOutputTypeDefaultsAndValidates) {
   DiTRequestParams binary_params(binary_request, "rid", "rtime");
   EXPECT_EQ(binary_params.generation_params.output_type, "binary");
   EXPECT_TRUE(binary_params.request_parse_status.ok());
+
+  FLAGS_dit_url_output_oss_config =
+      R"({"ak":"a","sk":"s","region":"cn-north-1","bucket":"b"})";
+  proto::AudioGenerationRequest url_request = MakeAudioRequest();
+  url_request.mutable_parameters()->set_output_type("url");
+  DiTRequestParams url_params(url_request, "rid", "rtime");
+  EXPECT_EQ(url_params.generation_params.output_type, "url");
+  EXPECT_FALSE(verify_fails_with_invalid_argument(url_params));
+  FLAGS_dit_url_output_oss_config.clear();
 
   proto::AudioGenerationRequest invalid_request = MakeAudioRequest();
   invalid_request.mutable_parameters()->set_output_type("url");
@@ -949,7 +979,7 @@ TEST(DiTRequestParamsTest, OfflineAudioRejectsInvalidOutputType) {
   ASSERT_TRUE(params.parse_input_params(status));
   EXPECT_FALSE(params.verify_params(status));
   EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
-  EXPECT_EQ(status.message(), "output_type must be either base64 or binary");
+  EXPECT_EQ(status.message(), "output_type must be base64, binary, or url");
 }
 
 TEST(DiTRequestParamsTest, OfflineVideoRejectsInvalidVideoCount) {

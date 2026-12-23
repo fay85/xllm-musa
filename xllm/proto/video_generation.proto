@@ -83,7 +83,7 @@ message VideoParameters {
   // True CFG scale value for balancing generation
   optional float true_cfg_scale = 13;
 
-  // Output type, either "base64" (default) or "binary".
+  // Output type: "base64" (default), "binary", or "url".
   optional string output_type = 14;
 
   // Sample rate used for generated and reference audio.

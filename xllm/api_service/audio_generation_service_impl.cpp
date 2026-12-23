@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "api_service/mm_service_utils.h"
 #include "api_service/request_admission.h"
 #include "core/common/instance_name.h"
@@ -24,6 +26,7 @@ limitations under the License.
 #include "core/framework/request/dit_request_output.h"
 #include "core/framework/request/dit_request_params.h"
 #include "core/util/binary_payload.h"
+#include "core/util/s3_object_store.h"
 #include "core/util/scope_guard.h"
 #include "core/util/utils.h"
 #include "core/util/uuid.h"
@@ -45,6 +48,7 @@ bool send_result_to_client_brpc(std::shared_ptr<AudioGenerationCall> call,
       static_cast<int32_t>(outputs.size()));
 
   const bool use_binary_output = output_type == "binary";
+  const bool use_url_output = output_type == "url";
   std::string binary_payload;
   if (use_binary_output &&
       !mm_service_utils::reserve_binary_payload(
@@ -58,11 +62,22 @@ bool send_result_to_client_brpc(std::shared_ptr<AudioGenerationCall> call,
   }
   for (const auto& output : outputs) {
     auto* proto_result = proto_output->add_results();
-    mm_service_utils::fill_media_source(output.audio,
-                                        /*name=*/"audio",
-                                        use_binary_output,
-                                        *proto_result->mutable_audio(),
-                                        binary_payload);
+    if (use_url_output) {
+      std::string url;
+      Status upload_status = upload_generation_output(
+          request_id, output.index, "wav", "audio/wav", output.audio, &url);
+      if (!upload_status.ok()) {
+        return call->finish_with_error(upload_status);
+      }
+      mm_service_utils::fill_media_url(
+          /*name=*/"audio", url, *proto_result->mutable_audio());
+    } else {
+      mm_service_utils::fill_media_source(output.audio,
+                                          /*name=*/"audio",
+                                          use_binary_output,
+                                          *proto_result->mutable_audio(),
+                                          binary_payload);
+    }
     proto_result->set_seed(output.seed);
   }
   return use_binary_output ? call->write_and_finish(response, binary_payload)

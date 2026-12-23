@@ -26,6 +26,7 @@ cc_library(
     env_var.h
     hash_util.h
     http_downloader.h
+    s3_object_store.h
     json_reader.h
     dit_model_discovery.h
     model_config_utils.h
@@ -57,6 +58,7 @@ cc_library(
     env_var.cpp
     hash_util.cpp
     http_downloader.cpp
+    s3_object_store.cpp
     # TODO. add following at next pr.
     json_reader.cpp
     dit_model_discovery.cpp
@@ -79,6 +81,7 @@ cc_library(
     leveldb::leveldb
     nlohmann_json::nlohmann_json
     glog::glog
+    gflags::gflags
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
     $<$<BOOL:${USE_NPU}>:ms_tools_ext>

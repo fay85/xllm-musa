@@ -60,7 +60,7 @@ message AudioParameters {
   // config (config.json "sampling_rate") and defaults to 24000.
   optional int32 sampling_rate = 7;
 
-  // Output type, either "base64" (default) or "binary".
+  // Output type: "base64" (default), "binary", or "url".
   optional string output_type = 8;
 }
 

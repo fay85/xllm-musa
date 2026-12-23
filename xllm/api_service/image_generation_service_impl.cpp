@@ -22,6 +22,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "api_service/mm_service_utils.h"
 #include "api_service/request_admission.h"
 #include "butil/base64.h"
@@ -30,6 +32,7 @@ limitations under the License.
 #include "core/framework/request/dit_request_output.h"
 #include "core/framework/request/dit_request_params.h"
 #include "core/util/binary_payload.h"
+#include "core/util/s3_object_store.h"
 #include "core/util/scope_guard.h"
 #include "core/util/utils.h"
 #include "core/util/uuid.h"
@@ -50,6 +53,7 @@ bool send_result_to_client_brpc(std::shared_ptr<ImageGenerationCall> call,
   proto_output->mutable_results()->Reserve(outputs.size());
 
   const bool use_binary_output = output_type == "binary";
+  const bool use_url_output = output_type == "url";
   std::string image;
   std::string binary_payload;
   if (use_binary_output &&
@@ -65,7 +69,16 @@ bool send_result_to_client_brpc(std::shared_ptr<ImageGenerationCall> call,
   for (const auto& output : outputs) {
     proto::ImageGenData* proto_result = proto_output->add_results();
 
-    if (use_binary_output) {
+    if (use_url_output) {
+      std::string url;
+      Status upload_status = upload_generation_output(
+          request_id, output.index, "png", "image/png", output.image, &url);
+      if (!upload_status.ok()) {
+        return call->finish_with_error(upload_status);
+      }
+      mm_service_utils::fill_media_url(
+          /*name=*/"image", url, *proto_result->mutable_image_source());
+    } else if (use_binary_output) {
       mm_service_utils::fill_media_source(output.image,
                                           /*name=*/"image",
                                           /*use_binary=*/true,

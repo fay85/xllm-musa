@@ -28,6 +28,7 @@ cc_test(
     device_name_utils_test.cpp
     dspark_model_type_test.cpp
     http_downloader_test.cpp
+    s3_object_store_test.cpp
     model_path_utils_test.cpp
     net_test.cpp
     shared_memory_manager_test.cpp
@@ -37,6 +38,7 @@ cc_test(
     vocab_validation_test.cpp
   DEPS
     util
+    :config
     :platform
     absl::synchronization
     absl::time
