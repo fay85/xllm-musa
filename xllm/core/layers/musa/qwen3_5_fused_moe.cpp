@@ -253,14 +253,19 @@ bool use_bf16_fused_moe_aot(int64_t num_tokens, bool is_decode) {
 bool use_moe_topk(int64_t num_tokens,
                   const torch::Tensor& router_logits,
                   int64_t num_experts,
-                  int64_t topk) {
+                  int64_t topk,
+                  bool qwen4_prefill = false) {
   static const bool enabled =
       util::get_bool_env("XLLM_MUSA_FUSED_MOE_TOPK_SMALL", true);
-  static const int64_t max_tokens =
-      std::clamp(util::get_int_env("XLLM_MUSA_FUSED_MOE_TOPK_MAX_TOKENS",
-                                   kMaxMoeTopkTokens),
-                 int64_t{1},
-                 kMaxMoeTopkTokens);
+  // A packed Qwen4 prefill can cross 2048 rows with no change to the
+  // individual prompts. Keep the same BF16 tie-break at the eighth expert
+  // when writing a prefix that later requests will reuse.
+  static const int64_t configured_max = util::get_int_env(
+      "XLLM_MUSA_FUSED_MOE_TOPK_MAX_TOKENS", kMaxCompactPrefillTokens);
+  const int64_t max_tokens = std::clamp(
+      configured_max,
+      int64_t{1},
+      qwen4_prefill ? kMaxCompactPrefillTokens : kMaxMoeTopkTokens);
   const bool shape_supported =
       num_tokens <= max_tokens && num_experts == 256 && topk == 8 &&
       router_logits.scalar_type() == torch::kBFloat16 &&
@@ -538,7 +543,11 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
   torch::Tensor topk_ids;
   {
     auto router_logits = gate_->forward(hidden_states);
-    if (use_moe_topk(num_tokens, router_logits, num_experts_, topk_)) {
+    if (use_moe_topk(num_tokens,
+                     router_logits,
+                     num_experts_,
+                     topk_,
+                     is_qwen4_moe_ && !is_decode)) {
       std::tie(topk_weights, topk_ids) =
           xllm::kernel::musa::moe_topk_softmax(router_logits, topk_);
     } else {

@@ -17,3 +17,9 @@ k2_report.py 仅用于 focus 和 burst 两组重放带 results.jsonl 的独立�
 设置 `XLLM_QWEN4_STAGE_DIAG=1` 对 K=2 的目标模型逐层检查 BF16 输入、PLE、注意力、MoE 及层输出。在没有新请求时运行 `python3 -B stages.py "$RUN" "$RUN/after.json"`。每个 Decode 进程按阶段独立保留第一次观察到的非有限值。层、行、列、批内序列号从 0 开始。step 从 1 开始，包含热身和先前请求，按测试前后的差值计数。同一个 kernel 中多个线程同时发现异常时只记录首个完成登记的样本。形状和计数要与日志核对。诊断会改变执行时序，不能用于发布性能验收。
 
 在同一阶段诊断下，可另运行 `python3 -B hc.py "$RUN" "$RUN/hc_after.json"`。仅记录第 0 层每个 token 行的统计量。输入为宽 8192 的四份重复 embedding 时，unequal 给出和首份不同的元素数，其他输入不作该项解释。normed 与 normed_after 分别在低秩投影前和门混合后读取同一归一化张量。小批次融合上投影与混合，不生成独立 gate。所有记录的 step 都应核对。首个 L0 数值异常触发后保留同一验证步内的观测，后续步不覆盖。frozen 为 0 表示尚未触发，显示各位置最近一次快照。BF16 的 invalid 包括 NaN 与 Inf，max_id_or_finite_magnitude 仅统计有限幅值。expert_ids 则记录越出 0 至 255 范围的编号数和最大编号。诊断不会对路由或 hidden 做替换。
+
+### Prefill 的 MoE 专家并列检查
+
+在已激活的 MUSA 环境下，指定一张空闲测试卡和服务实际使用的算子目录，然后运行 `prefill_topk.py`。脚本从环境变量 `MUSA_VISIBLE_DEVICES` 和 `FLASHINFER_OPS_PATH` 选择设备与库。它检查 2048 行边界两侧以及最大 16384 行的 BF16 打分，比较整批与分片、专家顺序、归一化权重和第 8 名并列时的取舍。输出中的 Torch 集合差异为对照数据。合成打分只覆盖路由算子。
+
+端到端验证时可以在同一组 Prefill 卡上分别串行和合批写入公共前缀，随后逐条重放同样的请求。核对命中长度、实际分批、工具声明和生成 token。对照实验可将 temperature 设为 0。客户原始测试应保留全部请求参数，单独记录。
