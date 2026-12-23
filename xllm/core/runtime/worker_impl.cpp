@@ -1588,10 +1588,19 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
         context_.get_model_args().dummy_token_count();
     const bool idle_block_input =
         input_params.meta.num_sequences == 0 && dummy_token_count > 1;
-    const bool need_cross_dp_fake_input =
+    bool need_cross_dp_fake_input =
         context_.get_parallel_args().ep_size() > 1 ||
         context_.get_model_args().n_routed_experts() > 0 ||
         !context_.get_parallel_args().mapping_data().empty();
+#if defined(USE_MUSA)
+    // A rank-local Qwen4 target has no MoE collective to join. A fake
+    // decode token has no owning LINEAR/PLE slot and cannot be replayed.
+    if (empty_shard && options_.num_speculative_tokens() == 0 &&
+        is_qwen4_moe_model_type(context_.get_model_args().model_type()) &&
+        independent_qwen4_dp(options_, parallel_args_)) {
+      need_cross_dp_fake_input = false;
+    }
+#endif
     const bool need_fake_input_for_empty_shard =
         (empty_shard || idle_block_input) &&
         !input_params.meta.batch_forward_type.is_empty() &&

@@ -490,6 +490,12 @@ void Qwen4PLEImpl::restore_cache(SlotState& state,
   const torch::Tensor header =
       row.narrow(0, 0, header_bytes).view(torch::kInt64).cpu();
   const int64_t checkpoint = header[0].item<int64_t>();
+  // A synthetic one-token graph warmup has no preceding PD handoff.
+  // Never consume its dummy checkpoint as history for a real sequence.
+  if (is_graph_warmup && !verify && checkpoint != position) {
+    state = SlotState{};
+    return;
+  }
   // First verify sees the Prefill checkpoint at the exact prompt length.
   // Later steps may only advance through rows from the previous verify.
   if (verify && checkpoint < position) {
