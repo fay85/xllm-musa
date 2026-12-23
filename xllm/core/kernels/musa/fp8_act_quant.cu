@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <cub/block/block_scan.cuh>
 #include <limits>
 #include <tuple>
 
@@ -180,20 +181,6 @@ __global__ void moe_preprocess_histogram_kernel(
   }
 }
 
-__global__ void moe_preprocess_prefix_kernel(
-    const int32_t* __restrict__ expert_counts,
-    int32_t* __restrict__ expert_cursor,
-    int32_t num_experts) {
-  if (threadIdx.x != 0) {
-    return;
-  }
-  int32_t offset = 0;
-  for (int32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
-    expert_cursor[expert_id] = offset;
-    offset += expert_counts[expert_id];
-  }
-}
-
 __global__ void moe_preprocess_prefix_aligned_kernel(
     const int32_t* __restrict__ expert_counts,
     int32_t* __restrict__ expert_cursor,
@@ -228,6 +215,162 @@ __global__ void moe_preprocess_prefix_aligned_kernel(
 // performs one hidden-state read per input token and fans it out to top-k
 // expert rows.  `original_to_padded` is consumed after the down GEMM to avoid
 // a second host-side sort/index pipeline.
+__device__ __forceinline__ int32_t moe_compact_exclusive_sum(int32_t count) {
+  using BlockScan = cub::BlockScan<int32_t, kMaxMoeExperts>;
+  __shared__ typename BlockScan::TempStorage storage;
+  int32_t offset;
+  BlockScan(storage).ExclusiveSum(count, offset);
+  return offset;
+}
+
+__global__ void moe_compact_prefix_kernel(const int32_t* counts,
+                                          int32_t* cursor,
+                                          int32_t num_experts) {
+  const int32_t expert = static_cast<int32_t>(threadIdx.x);
+  const int32_t offset =
+      moe_compact_exclusive_sum(expert < num_experts ? counts[expert] : 0);
+  if (expert < num_experts) {
+    cursor[expert] = offset;
+  }
+}
+
+constexpr int32_t kSmallMRoutingMaxAssignments = 2048;
+constexpr int32_t kSmallMRoutingItemsPerThread =
+    kSmallMRoutingMaxAssignments / kMaxMoeExperts;
+
+__global__ void __launch_bounds__(kMaxMoeExperts)
+    moe_preprocess_small_m_route_kernel(const int32_t* __restrict__ topk_ids,
+                                        int32_t* __restrict__ src_to_dst,
+                                        int32_t* __restrict__ expert_counts,
+                                        int32_t assignment_count,
+                                        int32_t num_experts) {
+  static_assert(kMaxMoeExperts == 256,
+                "moe_preprocess_small_m_route_kernel assumes 256 threads.");
+  __shared__ int32_t s_counts[kMaxMoeExperts];
+  __shared__ int32_t s_offsets[kMaxMoeExperts];
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  s_counts[tid] = 0;
+  __syncthreads();
+
+  int32_t expert_ids[kSmallMRoutingItemsPerThread];
+  int32_t local_ranks[kSmallMRoutingItemsPerThread];
+#pragma unroll
+  for (int32_t item = 0; item < kSmallMRoutingItemsPerThread; ++item) {
+    const int32_t idx = tid + item * kMaxMoeExperts;
+    if (idx < assignment_count) {
+      const int32_t expert = topk_ids[idx];
+      expert_ids[item] = expert;
+      if (expert >= 0 && expert < num_experts) {
+        local_ranks[item] = atomicAdd(s_counts + expert, 1);
+      } else {
+        local_ranks[item] = -1;
+      }
+    } else {
+      expert_ids[item] = -1;
+      local_ranks[item] = -1;
+    }
+  }
+  __syncthreads();
+
+  const int32_t count = (tid < num_experts) ? s_counts[tid] : 0;
+  if (tid < num_experts) {
+    expert_counts[tid] = count;
+  }
+
+  s_offsets[tid] = moe_compact_exclusive_sum(count);
+  __syncthreads();
+
+#pragma unroll
+  for (int32_t item = 0; item < kSmallMRoutingItemsPerThread; ++item) {
+    const int32_t idx = tid + item * kMaxMoeExperts;
+    if (idx < assignment_count) {
+      const int32_t expert = expert_ids[item];
+      src_to_dst[idx] = (expert >= 0 && expert < num_experts)
+                            ? (s_offsets[expert] + local_ranks[item])
+                            : -1;
+    }
+  }
+}
+
+__device__ __forceinline__ int32_t
+moe_compact_destination(const int32_t* topk_ids,
+                        int32_t* expert_cursor,
+                        int32_t* src_to_dst,
+                        int64_t assignment_idx,
+                        int32_t num_experts) {
+  if (expert_cursor == nullptr) {
+    return src_to_dst[assignment_idx];
+  }
+  const int32_t expert = topk_ids[assignment_idx];
+  const int32_t destination = expert >= 0 && expert < num_experts
+                                  ? atomicAdd(expert_cursor + expert, 1)
+                                  : -1;
+  src_to_dst[assignment_idx] = destination;
+  return destination;
+}
+
+__global__ void moe_preprocess_bf16_compact_kernel(
+    const __mt_bfloat16* __restrict__ input,
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ expert_cursor,
+    int32_t* __restrict__ src_to_dst,
+    __mt_bfloat16* __restrict__ output,
+    int64_t num_tokens,
+    int64_t hidden_size,
+    int32_t topk,
+    int32_t num_experts) {
+  const int64_t token_idx = static_cast<int64_t>(blockIdx.x);
+  if (token_idx >= num_tokens) {
+    return;
+  }
+
+  __shared__ int32_t destinations[kMaxMoeTopk];
+  const int32_t thread_idx = static_cast<int32_t>(threadIdx.x);
+  if (thread_idx < topk) {
+    destinations[thread_idx] =
+        moe_compact_destination(topk_ids,
+                                expert_cursor,
+                                src_to_dst,
+                                token_idx * topk + thread_idx,
+                                num_experts);
+  }
+  __syncthreads();
+
+  constexpr int32_t kBf16PerVector = sizeof(int4) / sizeof(__mt_bfloat16);
+  if (hidden_size % kBf16PerVector == 0 &&
+      reinterpret_cast<uintptr_t>(input) % alignof(int4) == 0 &&
+      reinterpret_cast<uintptr_t>(output) % alignof(int4) == 0) {
+    const int64_t vectors_per_row = hidden_size / kBf16PerVector;
+    const auto* input_vec = reinterpret_cast<const int4*>(input);
+    auto* output_vec = reinterpret_cast<int4*>(output);
+    for (int64_t vector_idx = thread_idx; vector_idx < vectors_per_row;
+         vector_idx += static_cast<int64_t>(blockDim.x)) {
+      const int4 value = input_vec[token_idx * vectors_per_row + vector_idx];
+      for (int32_t topk_idx = 0; topk_idx < topk; ++topk_idx) {
+        const int32_t destination = destinations[topk_idx];
+        if (destination >= 0) {
+          output_vec[static_cast<int64_t>(destination) * vectors_per_row +
+                     vector_idx] = value;
+        }
+      }
+    }
+    return;
+  }
+
+  for (int64_t hidden_idx = thread_idx; hidden_idx < hidden_size;
+       hidden_idx += static_cast<int64_t>(blockDim.x)) {
+    const __mt_bfloat16 value = input[token_idx * hidden_size + hidden_idx];
+    for (int32_t topk_idx = 0; topk_idx < topk; ++topk_idx) {
+      const int32_t destination = destinations[topk_idx];
+      if (destination >= 0) {
+        output[static_cast<int64_t>(destination) * hidden_size + hidden_idx] =
+            value;
+      }
+    }
+  }
+}
+
 __global__ void moe_preprocess_assign_bf16_kernel(
     const __mt_bfloat16* __restrict__ input,
     const int32_t* __restrict__ topk_ids,
@@ -319,16 +462,12 @@ __global__ void moe_preprocess_assign_quant_kernel(
   __shared__ int32_t destinations[kMaxMoeTopk];
   const int32_t thread_idx = static_cast<int32_t>(threadIdx.x);
   if (thread_idx < topk) {
-    const int64_t assignment_idx = token_idx * topk + thread_idx;
-    const int32_t expert_id = topk_ids[assignment_idx];
-    if (expert_id >= 0 && expert_id < num_experts) {
-      const int32_t destination = atomicAdd(expert_cursor + expert_id, 1);
-      destinations[thread_idx] = destination;
-      src_to_dst[assignment_idx] = destination;
-    } else {
-      destinations[thread_idx] = -1;
-      src_to_dst[assignment_idx] = -1;
-    }
+    destinations[thread_idx] =
+        moe_compact_destination(topk_ids,
+                                expert_cursor,
+                                src_to_dst,
+                                token_idx * topk + thread_idx,
+                                num_experts);
   }
   __syncthreads();
 
@@ -1115,6 +1254,42 @@ int32_t choose_subwarps_per_block(int64_t hidden_dim_num_groups) {
   return 1;
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> prepare_compact_route(
+    const torch::Tensor& topk_ids,
+    int64_t num_experts,
+    cudaStream_t stream) {
+  const int64_t assignments = topk_ids.numel();
+  CHECK_LE(assignments, std::numeric_limits<int32_t>::max());
+  auto src_to_dst = torch::empty({assignments}, topk_ids.options());
+  const bool small =
+      assignments > 0 && assignments <= kSmallMRoutingMaxAssignments;
+  auto counts = small ? torch::empty({num_experts}, topk_ids.options())
+                      : torch::zeros({num_experts}, topk_ids.options());
+  torch::Tensor cursor;
+  if (small) {
+    moe_preprocess_small_m_route_kernel<<<1, kMaxMoeExperts, 0, stream>>>(
+        topk_ids.data_ptr<int32_t>(),
+        src_to_dst.data_ptr<int32_t>(),
+        counts.data_ptr<int32_t>(),
+        static_cast<int32_t>(assignments),
+        static_cast<int32_t>(num_experts));
+  } else if (assignments > 0) {
+    cursor = torch::empty({num_experts}, topk_ids.options());
+    const auto blocks = static_cast<unsigned int>(
+        (assignments + kMaxMoeExperts - 1) / kMaxMoeExperts);
+    moe_preprocess_histogram_kernel<<<blocks, kMaxMoeExperts, 0, stream>>>(
+        topk_ids.data_ptr<int32_t>(),
+        counts.data_ptr<int32_t>(),
+        assignments,
+        static_cast<int32_t>(num_experts));
+    moe_compact_prefix_kernel<<<1, kMaxMoeExperts, 0, stream>>>(
+        counts.data_ptr<int32_t>(),
+        cursor.data_ptr<int32_t>(),
+        static_cast<int32_t>(num_experts));
+  }
+  return std::make_tuple(src_to_dst, counts, cursor);
+}
+
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> fused_swiglu_quant_fp8(
@@ -1416,30 +1591,13 @@ fused_moe_preprocess_fp8(const torch::Tensor& input,
                                input.options().dtype(torch::kFloat8_e4m3fn));
   auto output_s = torch::empty({assignment_count, hidden_dim_num_groups},
                                input.options().dtype(torch::kFloat32));
-  auto src_to_dst = torch::empty({assignment_count}, topk_ids.options());
-  auto expert_counts = torch::zeros({num_experts}, topk_ids.options());
-  auto expert_cursor = torch::empty({num_experts}, topk_ids.options());
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  auto [src_to_dst, expert_counts, cursor] =
+      prepare_compact_route(topk_ids, num_experts, stream);
   if (num_tokens == 0) {
     return std::make_tuple(output_q, output_s, src_to_dst, expert_counts);
   }
-
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  constexpr int32_t kHistogramThreads = 256;
-  const int64_t histogram_blocks =
-      (assignment_count + kHistogramThreads - 1) / kHistogramThreads;
-  moe_preprocess_histogram_kernel<<<histogram_blocks,
-                                    kHistogramThreads,
-                                    0,
-                                    stream>>>(
-      topk_ids.data_ptr<int32_t>(),
-      expert_counts.data_ptr<int32_t>(),
-      assignment_count,
-      static_cast<int32_t>(num_experts));
-  moe_preprocess_prefix_kernel<<<1, 1, 0, stream>>>(
-      expert_counts.data_ptr<int32_t>(),
-      expert_cursor.data_ptr<int32_t>(),
-      static_cast<int32_t>(num_experts));
   moe_preprocess_assign_quant_kernel<<<num_tokens,
                                        hidden_dim_num_groups *
                                            kActThreadsPerGroup,
@@ -1447,7 +1605,7 @@ fused_moe_preprocess_fp8(const torch::Tensor& input,
                                        stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
       topk_ids.data_ptr<int32_t>(),
-      expert_cursor.data_ptr<int32_t>(),
+      cursor.defined() ? cursor.data_ptr<int32_t>() : nullptr,
       src_to_dst.data_ptr<int32_t>(),
       reinterpret_cast<__mt_fp8_e4m3*>(output_q.data_ptr<c10::Float8_e4m3fn>()),
       output_s.data_ptr<float>(),
@@ -1458,6 +1616,55 @@ fused_moe_preprocess_fp8(const torch::Tensor& input,
       static_cast<int32_t>(num_experts));
   C10_CUDA_CHECK(cudaGetLastError());
   return std::make_tuple(output_q, output_s, src_to_dst, expert_counts);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+fused_moe_preprocess_bf16_compact(const torch::Tensor& input,
+                                  const torch::Tensor& topk_ids,
+                                  int64_t num_experts) {
+  CHECK(input.scalar_type() == torch::kBFloat16 && input.dim() == 2 &&
+        input.is_contiguous())
+      << "fused_moe_preprocess_bf16_compact requires contiguous BF16 [M, K].";
+  CHECK(topk_ids.scalar_type() == torch::kInt32 && topk_ids.dim() == 2 &&
+        topk_ids.is_contiguous())
+      << "fused_moe_preprocess_bf16_compact requires contiguous int32 top-k "
+         "ids.";
+  CHECK(input.device().is_privateuseone());
+  CHECK_EQ(input.device(), topk_ids.device());
+  CHECK_EQ(topk_ids.size(0), input.size(0));
+  CHECK_GT(num_experts, 0);
+  CHECK_LE(num_experts, kMaxMoeExperts);
+  CHECK_GT(topk_ids.size(1), 0);
+  CHECK_LE(topk_ids.size(1), kMaxMoeTopk);
+
+  const int64_t num_tokens = input.size(0);
+  const int64_t hidden_size = input.size(1);
+  const int32_t topk = static_cast<int32_t>(topk_ids.size(1));
+  const int64_t assignment_count = num_tokens * topk;
+
+  auto output = torch::empty({assignment_count, hidden_size}, input.options());
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  auto [src_to_dst, expert_counts, cursor] =
+      prepare_compact_route(topk_ids, num_experts, stream);
+  if (num_tokens == 0) {
+    return std::make_tuple(output, src_to_dst, expert_counts);
+  }
+  moe_preprocess_bf16_compact_kernel<<<static_cast<unsigned int>(num_tokens),
+                                       256,
+                                       0,
+                                       stream>>>(
+      reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
+      topk_ids.data_ptr<int32_t>(),
+      cursor.defined() ? cursor.data_ptr<int32_t>() : nullptr,
+      src_to_dst.data_ptr<int32_t>(),
+      reinterpret_cast<__mt_bfloat16*>(output.data_ptr<at::BFloat16>()),
+      num_tokens,
+      hidden_size,
+      topk,
+      static_cast<int32_t>(num_experts));
+  C10_CUDA_CHECK(cudaGetLastError());
+  return std::make_tuple(output, src_to_dst, expert_counts);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>

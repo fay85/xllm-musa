@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include "core/framework/config/model_config.h"
+#include "core/framework/model/mtp_utils.h"
 #include "core/framework/model_context.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/runtime/forward_params.h"
@@ -29,7 +30,8 @@ inline bool supports_recursive_mtp(const ModelContext& draft,
                                    bool has_vocab_mapping) {
   return !has_vocab_mapping &&
          ModelConfig::is_python_v2_model_impl(draft.get_model_impl()) &&
-         is_qwen3_5_mtp_model_type(draft.get_model_args().model_type()) &&
+         (is_qwen3_5_mtp_model_type(draft.get_model_args().model_type()) ||
+          is_qwen4_mtp_model_type(draft.get_model_args().model_type())) &&
          parallel.dp_size() == 1 && parallel.cp_size() == 1 &&
          !input.input_params.meta.is_graph_warmup &&
          input.input_params.meta.batch_forward_type.is_decode() &&

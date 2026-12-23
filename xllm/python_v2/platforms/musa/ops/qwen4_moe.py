@@ -113,7 +113,37 @@ class Qwen4MoE(nn.Module):
                     dest.copy_(source)
         self._build_prefill_merged_weight()
 
+    def _routed_gemv(
+        self,
+        hidden: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        shared_out: torch.Tensor | None = None,
+        shared_gate_logits: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return torch.ops.xllm_ops.qwen4_moe_gemv(
+            hidden.contiguous(),
+            ids.int().contiguous(),
+            weights.contiguous(),
+            self.gate_up,
+            self.gate_up_scale if self.cfg.fp8 else None,
+            self.down,
+            self.down_scale if self.cfg.fp8 else None,
+            shared_out,
+            shared_gate_logits,
+        )
+
     def _routed_prefill_musa(self, hidden, ids, weights, shared_out=None, shared_gate_logits=None):
+        gemv_max_tokens = 21 if self.cfg.fp8 else 24
+        if (
+            self.cfg.tp_size == 1
+            and self.cfg.num_experts_per_tok == 8
+            and 0 < len(hidden) <= gemv_max_tokens
+            and hidden.size(1) % 128 == 0
+            and self.down.size(2) % 128 == 0
+        ):
+            return self._routed_gemv(hidden, ids, weights, shared_out, shared_gate_logits)
+
         from mate.gemm import ragged_m_moe_gemm_8bit, ragged_m_moe_gemm_16bit
 
         from .tilelang.fp8 import quantize_fp8, quantize_swiglu_fp8
@@ -138,10 +168,14 @@ class Qwen4MoE(nn.Module):
             return torch.ops.xllm_ops.moe_combine_result_indexed(
                 result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok, shared_out, shared_gate_logits
             )
-        src_dst, dst_src, counts = torch.ops.xllm_ops.moe_compute_index(ids.flatten(), self.cfg.num_experts)
-        rows = torch.ops.xllm_ops.qwen4_moe_permute(hidden, dst_src, self.cfg.num_experts_per_tok)
-        packed = rows.new_empty(len(rows), self.gate_up.size(1))
-        result = torch.empty_like(rows)
+        if not self.cfg.fp8 and self.cfg.num_experts_per_tok <= 16:
+            rows, src_dst, counts = torch.ops.xllm_ops.fused_moe_preprocess_bf16_compact(
+                hidden.contiguous(), ids.int().contiguous(), self.cfg.num_experts
+            )
+        else:
+            src_dst, dst_src, counts = torch.ops.xllm_ops.moe_compute_index(ids.flatten(), self.cfg.num_experts)
+            rows = torch.ops.xllm_ops.qwen4_moe_permute(hidden, dst_src, self.cfg.num_experts_per_tok)
+        packed, result = _prefill_workspace(rows, len(rows), self.gate_up.size(1))
         if self.cfg.fp8:
             ragged_m_moe_gemm_8bit(
                 quantize_fp8(rows), (self.gate_up, self.gate_up_scale), counts, packed, gemm_mode="per_expert"
@@ -201,7 +235,7 @@ class Qwen4MoE(nn.Module):
         small_decode = (
             hidden.device.type == "musa"
             and self.cfg.num_experts_per_tok == 8
-            and 1 <= len(hidden) <= 4
+            and 1 <= len(hidden) <= 8
             and self.gate_up.size(2) % 128 == 0
             and self.down.size(2) % 128 == 0
             and not metadata.is_prefill
@@ -280,13 +314,11 @@ class Qwen4MoE(nn.Module):
                 hidden_c, self.gate.weight, self.shared_expert_gate.weight
             )
         elif use_merged_prefill:
-            hidden_c = hidden.contiguous() if small_decode else hidden
             merged = F.linear(hidden, self._prefill_merged_weight)
             router_logits, shared_gate_logits, activated = torch.ops.xllm_ops.qwen4_moe_split_prefill(
                 merged, self.cfg.num_experts, self.cfg.shared_expert_intermediate_size
             )
         else:
-            hidden_c = hidden.contiguous() if small_decode else hidden
             router_logits = self.gate(hidden)
         if hidden.device.type == "musa" and hasattr(torch.ops.xllm_ops, "moe_fused_topk"):
             weights, ids = torch.ops.xllm_ops.moe_fused_topk(
@@ -296,15 +328,7 @@ class Qwen4MoE(nn.Module):
             weights, ids = router_logits.float().softmax(-1).topk(self.cfg.num_experts_per_tok)
             weights = weights / weights.sum(-1, keepdim=True)
         if small_decode:
-            routed = torch.ops.xllm_ops.qwen4_moe_gemv(
-                hidden_c,
-                ids.int().contiguous(),
-                weights.contiguous(),
-                self.gate_up,
-                self.gate_up_scale if self.cfg.fp8 else None,
-                self.down,
-                self.down_scale if self.cfg.fp8 else None,
-            )
+            routed = self._routed_gemv(hidden, ids, weights)
         elif (
             hidden.device.type == "musa"
             and hidden.dtype == torch.bfloat16

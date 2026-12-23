@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from xllm.python_v2.model_executor.input_batch import InputBatch
@@ -23,9 +24,14 @@ from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import
     mtp_step_kv_lengths,
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import (
+    PagedAttentionMetadata,
     PagedAttentionMetadataBuilder,
 )
-from xllm.python_v2.platforms.musa.ops.cache import LayerCache
+from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import QsaMetadata, QsaMetadataBuilder
+from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config
+from xllm.python_v2.platforms.musa.ops.attention.qsa import QsaIndexer
+from xllm.python_v2.platforms.musa.ops.cache import LayerCache, Qwen4LayerCache
+from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
 
 
 def test_mtp_step_lengths_follow_selected_rows_and_keep_padding_at_one() -> None:
@@ -137,3 +143,89 @@ def test_decode_graph_without_mtp_has_no_draft_step_schedulers() -> None:
     assert captured.graph_scheduler is not None
     assert captured.draft_step_lengths == ()
     assert captured.draft_step_schedulers == ()
+
+
+def _qsa_indexer(device: torch.device, dtype: torch.dtype) -> QsaIndexer:
+    cfg = Qwen4Config(
+        hidden_size=128,
+        n_layers=1,
+        n_heads=1,
+        n_kv_heads=1,
+        head_dim=256,
+        intermediate_size=128,
+        vocab_size=32,
+        layer_types=("full_attention",),
+    )
+    rotary = PartialRotaryEmbedding(128, 64, 4096, cfg.rope_theta, dtype, device)
+    indexer = QsaIndexer(cfg, 0, dtype, device, rotary)
+    indexer.index_qk_proj.weight.fill_(0.125)
+    indexer.k_layernorm.weight.zero_()
+    indexer.q_layernorm.weight.zero_()
+    return indexer
+
+
+@torch.no_grad()
+def test_qsa_recursive_decode_uses_selected_lengths_across_sparse_boundary() -> None:
+    indexer = _qsa_indexer(torch.device("cpu"), torch.float32)
+    lengths = mtp_step_kv_lengths(torch.tensor([9, 10, 2047, 2048]), torch.tensor([1, 3]), 1)
+    keys = torch.zeros(34, 128, 1, 256)
+    values = torch.ones_like(keys)
+    values.flatten(0, 1)[11:2176].zero_()
+    meta = PagedAttentionMetadata(
+        caches={0: (keys, values)},
+        slot_mapping=torch.tensor([10, 2176 + 2048]),
+        block_table=torch.arange(34).view(2, 17),
+        kv_seq_lens=lengths,
+        cu_seqlens=torch.arange(3),
+        query_lengths=(1, 1),
+        kv_lengths=None,
+        max_query_len=1,
+        max_seq_len=2050,
+        is_prefill=False,
+    )
+    qsa = QsaMetadata({0: torch.zeros(34, 128, 1, 128)}, 4)
+    projection = indexer.update_cache(torch.zeros(2, 128), meta, qsa)
+    query = torch.zeros(2, 1, 256)
+    output = indexer(lengths - 1, meta, projection, None, (query, query, torch.ones_like(query), query))
+    assert meta.kv_lengths == (11, 2049)
+    torch.testing.assert_close(output, torch.full_like(query, 0.5))
+
+
+@torch.no_grad()
+def test_qsa_draft_repair_and_current_finalize_like_serial_writes() -> None:
+    if not hasattr(torch, "musa") or not torch.musa.is_available():
+        pytest.skip("MUSA device required")
+    pytest.importorskip("xllm_export")
+    device = torch.device("musa:0")
+    indexer = _qsa_indexer(device, torch.bfloat16)
+    builder = QsaMetadataBuilder({"n_layers": 1, "layer_types": ["full_attention"], "is_draft_engine": True})
+    cache = torch.zeros(1, 128, 1, 128, device=device, dtype=torch.bfloat16)
+    builder.bind_kv_caches([Qwen4LayerCache(key=cache, index=cache)])
+    hidden = torch.ones(2, 128, device=device, dtype=torch.bfloat16)
+    hidden[1].fill_(-0.5)
+
+    def store(slots: tuple[int, ...]) -> None:
+        lengths = tuple(slot + 1 for slot in slots)
+        qsa = builder.build(_batch(None, lengths), _view(lengths))
+        rows = len(slots)
+        meta = PagedAttentionMetadata(
+            caches={},
+            slot_mapping=torch.tensor(slots, device=device, dtype=torch.int32),
+            block_table=None,
+            kv_seq_lens=torch.tensor(lengths, device=device, dtype=torch.int32),
+            cu_seqlens=torch.arange(rows + 1, device=device, dtype=torch.int32),
+            query_lengths=(1,) * rows,
+            kv_lengths=lengths,
+            max_query_len=1,
+            max_seq_len=max(lengths),
+            is_prefill=False,
+        )
+        indexer.update_cache(hidden.narrow(0, slots[0] - 2, rows), meta, qsa)
+
+    store((2,))
+    store((3,))
+    expected = cache.clone()
+    assert expected[0, 3].count_nonzero() > 0
+    cache.zero_()
+    store((2, 3))
+    torch.testing.assert_close(cache, expected, rtol=0, atol=0)

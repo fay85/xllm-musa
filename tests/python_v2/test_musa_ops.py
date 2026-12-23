@@ -256,6 +256,35 @@ def test_fp8_quant_kernels_and_fa3_gate_quant() -> None:
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen4_gdn_verify_preserves_small_decay_and_slot_ownership() -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_direct import try_verify_in_place
+
+    device = torch.device("musa", 0)
+    activations = (-18.0, -16.0, -15.5625, -15.0)
+    qkv = torch.zeros(2, 4, 768, dtype=torch.bfloat16, device=device)
+    gate_a = qkv.new_empty((8, 6))[:, :4]
+    gate_a.copy_(qkv.new_tensor(activations))
+    gate_b = qkv.new_zeros(8, 4)
+    log_decay = torch.full((4,), 15.0, device=device)
+    bias = torch.zeros_like(log_decay)
+    state = torch.ones(16, 4, 128, 128, device=device)
+    reads = torch.tensor([6, 12], device=device, dtype=torch.int32)
+    writes = torch.tensor([1, 2], device=device, dtype=torch.int32)
+
+    def run(pool: torch.Tensor) -> torch.Tensor | None:
+        return try_verify_in_place(qkv, gate_a, gate_b, log_decay, bias, pool, reads, writes, 1, 128**-0.5)
+
+    assert run(state[:-1]) is None
+    output = run(state)
+    assert output is not None and output.count_nonzero() == 0
+    decay = [math.exp(-math.exp(15.0) * math.log1p(math.exp(value))) for value in activations]
+    expected = torch.ones_like(state)
+    for step in range(4):
+        expected[4 + step].copy_(state.new_tensor([rate ** (step + 1) for rate in decay])[:, None, None])
+    torch.testing.assert_close(state, expected, rtol=1e-6, atol=0)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_skinny_gemms_and_conv_verify_proj() -> None:
     dev = torch.device("musa", 0)
     torch.manual_seed(4)

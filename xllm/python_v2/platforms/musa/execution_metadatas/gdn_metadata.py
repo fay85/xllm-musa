@@ -15,12 +15,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 
 from xllm.python_v2.model_executor.input_batch import InputBatch
-from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView, VerifyStateView
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
@@ -47,6 +47,10 @@ class GdnMetadata:
     prefill_slots: torch.Tensor | None = field(default=None, kw_only=True)
     prefill_valid: torch.Tensor | None = field(default=None, kw_only=True)
     pcp_recv_valid: torch.Tensor | None = field(default=None, kw_only=True)
+
+    @property
+    def verify_state(self) -> VerifyStateView | None:
+        return self if isinstance(self, GdnSpecVerifyMetadata) else None
 
     def get_prefill_slots(self) -> torch.Tensor:
         if self.prefill_slots is None:
@@ -79,6 +83,24 @@ class GdnSpecVerifyMetadata(GdnMetadata):
     conv_state_indices: torch.Tensor  # int64 slot IDs for native Conv.
     conv_num_accepted_tokens: torch.Tensor  # int64 counts for native Conv.
     conv_state_indices_i32: torch.Tensor | None = None
+
+
+def _state_indices(metadata: AttentionMetadataView) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    read, write = metadata.linear_state_read_indices, metadata.linear_state_write_indices
+    return (
+        read if read is not None else metadata.linear_state_indices,
+        write if write is not None else metadata.linear_state_indices,
+    )
+
+
+def same_state_indices(read: torch.Tensor, write: torch.Tensor) -> bool:
+    return read is write or (
+        read.device == write.device
+        and read.dtype == write.dtype
+        and read.shape == write.shape
+        and read.stride() == write.stride()
+        and read.data_ptr() == write.data_ptr()
+    )
 
 
 def _spec_verify_metadata(
@@ -210,9 +232,7 @@ class GdnMetadataBuilder:
         )
         dummy_query = input_batch.is_dummy and input_batch.num_reqs == 0
         rows = (1 if dummy_query else input_batch.num_reqs) if prefill else input_batch.num_tokens
-        common = metadata.linear_state_indices
-        read = metadata.linear_state_read_indices if metadata.linear_state_read_indices is not None else common
-        write = metadata.linear_state_write_indices if metadata.linear_state_write_indices is not None else common
+        read, write = _state_indices(metadata)
         device = input_batch.input_ids.device
         if input_batch.is_dummy:
             read = write = torch.zeros(rows, dtype=torch.int32, device=device)
@@ -268,9 +288,7 @@ class GdnMetadataBuilder:
         if rows <= 0 or (not dummy and batch.num_scheduled_tokens != (width,) * rows):
             raise ValueError("GDN verify requires one equal-width token block per request")
         device = batch.input_ids.device
-        common = metadata.linear_state_indices
-        read = metadata.linear_state_read_indices if metadata.linear_state_read_indices is not None else common
-        write = metadata.linear_state_write_indices if metadata.linear_state_write_indices is not None else common
+        read, write = _state_indices(metadata)
         accepted = metadata.num_accepted_tokens
         if dummy:
             read = write = torch.zeros(1, dtype=torch.int32, device=device)
@@ -279,9 +297,10 @@ class GdnMetadataBuilder:
             raise ValueError("GDN verify requires state indices and accepted-token counts")
         if read.shape != (rows,) or write.shape != (rows,) or accepted.shape != (rows,):
             raise ValueError("GDN verify state indices and acceptance must be request-scoped")
-        read, write, accepted = (
-            value.to(device=device, dtype=torch.int32).contiguous() for value in (read, write, accepted)
-        )
+        shared = same_state_indices(read, write)
+        read = read.to(device=device, dtype=torch.int32).contiguous()
+        write = read if shared else write.to(device=device, dtype=torch.int32).contiguous()
+        accepted = accepted.to(device=device, dtype=torch.int32).contiguous()
         return _spec_verify_metadata(self._caches, read, write, accepted, width)
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
@@ -335,8 +354,8 @@ class GdnMetadataBuilder:
             ):
                 raise ValueError("GDN verify requires one equal-width token block per request")
             device = input_batch.input_ids.device
-            shared_rw = (
-                persistent_metadata.read_state_indices.data_ptr() == persistent_metadata.write_state_indices.data_ptr()
+            shared_rw = same_state_indices(
+                persistent_metadata.read_state_indices, persistent_metadata.write_state_indices
             )
             if dummy:
                 persistent_metadata.write_state_indices.zero_()
@@ -349,14 +368,14 @@ class GdnMetadataBuilder:
                     persistent_metadata.conv_state_indices_i32.fill_(-1)
                 persistent_metadata.conv_num_accepted_tokens.fill_(1)
                 return
-            common = metadata.linear_state_indices
-            read = metadata.linear_state_read_indices if metadata.linear_state_read_indices is not None else common
-            write = metadata.linear_state_write_indices if metadata.linear_state_write_indices is not None else common
+            read, write = _state_indices(metadata)
             accepted = metadata.num_accepted_tokens
             if read is None or write is None or accepted is None:
                 raise ValueError("GDN verify requires state indices and accepted-token counts")
             if read.shape != (requests,) or write.shape != (requests,) or accepted.shape != (requests,):
                 raise ValueError("GDN verify state indices and acceptance must be request-scoped")
+            if shared_rw and not same_state_indices(read, write):
+                raise ValueError("In-place GDN verify graphs require shared read and write slots")
             r_dst = persistent_metadata.read_state_indices[:requests]
             w_dst = persistent_metadata.write_state_indices[:requests]
             init_dst = persistent_metadata.has_initial_state[:requests]
@@ -410,3 +429,22 @@ class GdnMetadataBuilder:
             if source_n < capacity:
                 destination[source_n:].zero_()
             destination[:source_n].copy_(source)
+
+
+class Qwen4GdnMetadataBuilder(GdnMetadataBuilder):
+    """Verify graphs use one request-owned slot for both reads and writes."""
+
+    @staticmethod
+    def can_capture(metadata: AttentionMetadataView) -> bool:
+        if not metadata.is_spec_verify:
+            return True
+        read, write = _state_indices(metadata)
+        if read is None or write is None:
+            return read is None and write is None
+        return same_state_indices(read, write)
+
+    def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
+        persistent = super().allocate_persistent(input_batch, metadata)
+        if isinstance(persistent, GdnSpecVerifyMetadata):
+            return replace(persistent, read_state_indices=persistent.write_state_indices)
+        return persistent

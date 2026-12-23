@@ -75,7 +75,8 @@ def hybrid_qsa_prefill(
     keys, values = key_cache.flatten(0, 1), value_cache.flatten(0, 1)
     output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     start = 0
-    for request, (width, length) in enumerate(zip(metadata.query_lengths, metadata.kv_lengths, strict=True)):
+    host_lengths = metadata.resolve_kv_lengths()
+    for request, (width, length) in enumerate(zip(metadata.query_lengths, host_lengths, strict=True)):
         prefix = length - width
         dense = min(width, max(0, budget - prefix))
         if dense:
@@ -205,7 +206,8 @@ class QsaIndexer(nn.Module):
 
         ratio, page = self.cfg.indexer_compress_ratio, index_cache.size(1)
         group_budget = self.cfg.indexer_budget // ratio
-        group_counts = tuple(length // ratio for length in meta.kv_lengths)
+        host_lengths = meta.resolve_kv_lengths()
+        group_counts = tuple(length // ratio for length in host_lengths)
         group_limit = _QSA_PREFILL_MAX_SCORES // 128
         keys, values = (tensor.flatten(0, 1) for tensor in meta.caches[self.layer_id])
         index = index_cache.flatten(0, 1).squeeze(1)
@@ -224,7 +226,7 @@ class QsaIndexer(nn.Module):
             key_start = 0
             table = meta.block_table[first:last]
             for request in range(first, last):
-                width, length = meta.query_lengths[request], meta.kv_lengths[request]
+                width, length = meta.query_lengths[request], host_lengths[request]
                 count = group_counts[request]
                 logical = torch.arange(count, dtype=torch.int32, device=query.device) * ratio + ratio - 1
                 slots = table[request - first, (logical // page).long()] * page + logical % page
@@ -271,13 +273,14 @@ class QsaIndexer(nn.Module):
         if raw.device.type == "musa":
             from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import store_paged_index_cache
 
-            if not use_final_index or not single_token:
+            independent = single_token and not qsa.may_have_repair
+            if not use_final_index or not independent:
                 store_paged_index_cache(
                     meta.slot_mapping,
                     raw,
                     index_cache,
                     ratio if use_pooled_index and not use_final_index else 1,
-                    single_token=single_token,
+                    single_token=independent,
                 )
             if use_final_index:
                 torch.ops.xllm_ops.qwen4_store_qsa_keys(
@@ -289,7 +292,7 @@ class QsaIndexer(nn.Module):
                     self.k_layernorm.weight,
                     self.index_rotary.cos_sin_cache,
                     self.k_layernorm.eps,
-                    not single_token,
+                    not independent,
                 )
         else:
             active = meta.slot_mapping >= 0
@@ -365,7 +368,8 @@ class QsaIndexer(nn.Module):
             return output * gate.sigmoid()
         outputs = []
         start = 0
-        for request, (width, length) in enumerate(zip(meta.query_lengths, meta.kv_lengths, strict=True)):
+        lengths = meta.resolve_kv_lengths()
+        for request, (width, length) in enumerate(zip(meta.query_lengths, lengths, strict=True)):
             logical = torch.arange(length, device=query.device, dtype=torch.int32)
             count = length // ratio
             if meta.block_table is None:

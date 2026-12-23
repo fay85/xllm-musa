@@ -86,6 +86,13 @@ void copy_linear_state_row(const KVCache& kv_cache,
                            int32_t accepted_row,
                            int64_t conv_history_len) {
   copy_kpool_tail(kv_cache, write_id, read_id);
+  kv_cache.for_each_request_state(
+      [&](KVCacheTensorRole, const torch::Tensor& state) {
+        CHECK_GE(accepted_row, 0);
+        CHECK_LT(accepted_row, state.size(1));
+        const torch::Tensor checkpoint = state.select(1, accepted_row);
+        checkpoint.select(0, write_id).copy_(checkpoint.select(0, read_id));
+      });
   const torch::Tensor conv_cache = kv_cache.get_conv_cache();
   const torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   if (!conv_cache.defined()) {

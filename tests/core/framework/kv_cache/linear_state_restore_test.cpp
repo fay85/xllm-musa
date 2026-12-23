@@ -407,7 +407,7 @@ TEST(LinearStateRestoreTest, KPoolOnlyCachePreservesWarmAndPaddingSlots) {
   EXPECT_TRUE(torch::equal(tensors.kpool_tail[0], padding));
 }
 
-TEST(LinearStateRestoreTest, ResetsPleCheckpointsOnlyForColdSlots) {
+TEST(LinearStateRestoreTest, ResetsColdPleSlotsAndRestoresAcceptedCheckpoint) {
   std::vector<KVCache> caches(1);
   const std::vector<RequestStateSpec> specs = {
       {0, KVCacheTensorRole::PLE_TOKENS, {4, 2}, torch::kLong, 42},
@@ -432,6 +432,25 @@ TEST(LinearStateRestoreTest, ResetsPleCheckpointsOnlyForColdSlots) {
     EXPECT_TRUE(tensor[2].eq(spec.initial_value).all().item<bool>());
     EXPECT_TRUE(tensor[1].eq(17).all().item<bool>());
     EXPECT_TRUE(tensor[0].eq(17).all().item<bool>());
+  }
+
+  for (const auto& spec : specs) {
+    cache.get_request_state(spec.role)[1][2].fill_(23);
+  }
+  validity_mask = {1};
+  restore_linear_state_slots(caches,
+                             /*write_ids=*/{2},
+                             /*read_ids=*/{1},
+                             validity_mask,
+                             /*reads_distinct_state=*/false,
+                             /*accepted_rows=*/{2});
+  for (const auto& spec : specs) {
+    const torch::Tensor state = cache.get_request_state(spec.role);
+    EXPECT_TRUE(state[1][2].eq(23).all().item<bool>());
+    EXPECT_TRUE(torch::equal(state[2][2], state[1][2]));
+    EXPECT_TRUE(
+        state[2].slice(0, 0, 2).eq(spec.initial_value).all().item<bool>());
+    EXPECT_TRUE(state[2][3].eq(spec.initial_value).all().item<bool>());
   }
 }
 

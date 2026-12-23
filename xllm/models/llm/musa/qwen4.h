@@ -51,5 +51,23 @@ inline bool load_qwen4_text_args(const JsonReader& json, ModelArgs* args) {
 
 REGISTER_MODEL_BACKEND(qwen4_moe_text, "llm");
 REGISTER_MODEL_ARGS_LOADER(qwen4_moe_text, load_qwen4_text_args);
+REGISTER_MODEL_BACKEND(qwen4_moe_mtp, "llm");
+
+inline void configure_qwen4_mtp_args(ModelArgs& args, bool is_python_model) {
+  CHECK(is_python_model);
+  CHECK_EQ(args.num_nextn_predict_layers(), 1);
+  args.model_type("qwen4_moe_mtp");
+  args.n_layers(1);
+  args.layer_types({"full_attention"});
+  args.full_attention_interval(1);
+  args.ple_layer_ids({});
+}
+
+inline const bool kQwen4MtpAdapterRegistered = [] {
+  for (const char* name : {"qwen4_moe", "qwen4_moe_text"}) {
+    ModelRegistry::register_mtp_args_adapter(name, &configure_qwen4_mtp_args);
+  }
+  return true;
+}();
 
 }  // namespace xllm

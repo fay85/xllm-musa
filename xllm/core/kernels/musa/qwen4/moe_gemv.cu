@@ -33,8 +33,8 @@ using Half4 = _Float16 __attribute__((ext_vector_type(4)));
 
 constexpr int32_t kWarpSize = 32;
 constexpr int32_t kTopK = 8;
-constexpr int32_t kMaxSmallTokens = 4;
-constexpr int32_t kMaxSmallAssignments = kMaxSmallTokens * kTopK;  // 32
+constexpr int32_t kMaxSmallTokens = 8;
+constexpr int32_t kMaxSmallAssignments = kMaxSmallTokens * kTopK;
 constexpr int32_t kSortedAsgnBits = 10;
 constexpr int32_t kSortedAsgnMask = (1 << kSortedAsgnBits) - 1;  // 1023
 
@@ -179,23 +179,21 @@ __global__ void moe_softmax_topk8_kernel(
 
   if constexpr (kSortAssignments) {
     __syncthreads();
-    if (warp == 0) {
-      // Rank-sort <= 32 assignments by (expert_id, assignment) in 1 warp and
-      // pack (expert_id << 5) | assignment so W13/W2 need only ONE load.
-      const int32_t total_assign = num_tokens * kTopK;
-      const int32_t e = (lane < total_assign) ? s_ids[lane] : 0x7fffffff;
-      if (lane < total_assign) {
-        int32_t rank = 0;
-        for (int32_t b = 0; b < total_assign; ++b) {
-          const int32_t eb = s_ids[b];
-          if (eb < e || (eb == e && b < lane)) {
-            ++rank;
-          }
+    const int32_t total_assign = num_tokens * kTopK;
+    const int32_t assignment = static_cast<int32_t>(threadIdx.x);
+    if (assignment < total_assign) {
+      const int32_t expert = s_ids[assignment];
+      int32_t rank = 0;
+      for (int32_t other = 0; other < total_assign; ++other) {
+        const int32_t other_expert = s_ids[other];
+        if (other_expert < expert ||
+            (other_expert == expert && other < assignment)) {
+          ++rank;
         }
-        sorted_assignments[rank] =
-            static_cast<int32_t>((static_cast<uint32_t>(e) << kSortedAsgnBits) |
-                                 static_cast<uint32_t>(lane));
       }
+      sorted_assignments[rank] = static_cast<int32_t>(
+          (static_cast<uint32_t>(expert) << kSortedAsgnBits) |
+          static_cast<uint32_t>(assignment));
     }
   }
 }
@@ -604,18 +602,17 @@ __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
   const int64_t col = col_base + warp;
   __shared__ float s_routed[kRows][kWarps];
 
-  // Warp 0 loads all (kRows * 8 <= 32) routed assignments for the 8 consecutive
-  // columns [col_base .. col_base + 7] using ONE 16B uint4 load per lane
-  // (8x fewer L2 transactions than strided scalar loads), then reduces across
-  // each 8-lane route group in 3 warp shuffles!
-  if (warp == 0) {
+  constexpr int32_t kRouteWarps = (kRows + 3) / 4;
+  static_assert(kRouteWarps <= kWarps);
+  if (warp < kRouteWarps) {
     const int32_t total_asgn = kRows * kTopK;
+    const int32_t asgn = warp * kWarpSize + lane;
     float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (lane < total_asgn && col_base + 7 < hidden_size) {
+    if (asgn < total_asgn && col_base + 7 < hidden_size) {
       const uint4 ru = *reinterpret_cast<const uint4*>(
-          routed_per_route + static_cast<int64_t>(lane) * hidden_size +
+          routed_per_route + static_cast<int64_t>(asgn) * hidden_size +
           col_base);
-      const float wt = kApplyRouteWeights ? topk_weights[lane] : 1.0f;
+      const float wt = kApplyRouteWeights ? topk_weights[asgn] : 1.0f;
       v[0] = bf16_lo_to_f32(ru.x) * wt;
       v[1] = bf16_hi_to_f32(ru.x) * wt;
       v[2] = bf16_lo_to_f32(ru.y) * wt;
@@ -624,13 +621,13 @@ __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
       v[5] = bf16_hi_to_f32(ru.z) * wt;
       v[6] = bf16_lo_to_f32(ru.w) * wt;
       v[7] = bf16_hi_to_f32(ru.w) * wt;
-    } else if (lane < total_asgn) {
-      const float wt = kApplyRouteWeights ? topk_weights[lane] : 1.0f;
+    } else if (asgn < total_asgn) {
+      const float wt = kApplyRouteWeights ? topk_weights[asgn] : 1.0f;
 #pragma unroll
       for (int32_t c = 0; c < 8; ++c) {
         if (col_base + c < hidden_size) {
           v[c] = __bfloat162float(
-                     routed_per_route[static_cast<int64_t>(lane) * hidden_size +
+                     routed_per_route[static_cast<int64_t>(asgn) * hidden_size +
                                       col_base + c]) *
                  wt;
         }
@@ -642,8 +639,8 @@ __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
       v[c] += __shfl_xor_sync(0xffffffffu, v[c], 2, kWarpSize);
       v[c] += __shfl_xor_sync(0xffffffffu, v[c], 1, kWarpSize);
     }
-    if ((lane & 7) == 0 && (lane >> 3) < kRows) {
-      const int32_t r = lane >> 3;
+    if ((lane & 7) == 0 && (asgn >> 3) < kRows) {
+      const int32_t r = asgn >> 3;
 #pragma unroll
       for (int32_t c = 0; c < 8; ++c) {
         s_routed[r][c] = bf16_round(v[c]);
@@ -956,52 +953,45 @@ void launch_shared_w2_combine(const torch::Tensor& shared_activated,
   const float* tw_ptr = topk_weights.data_ptr<float>();
   auto* out_ptr = reinterpret_cast<Bf16*>(output.data_ptr<c10::BFloat16>());
   const dim3 grid(static_cast<unsigned int>((hidden + 7) / 8), 1, 1);
+#define LAUNCH_SHARED_W2_COMBINE(ROWS)                             \
+  moe_shared_w2_and_route_combine_kernel<ROWS, kApplyRouteWeights> \
+      <<<grid, 256, 0, stream>>>(sa_ptr,                           \
+                                 sw_ptr,                           \
+                                 sg_ptr,                           \
+                                 rt_ptr,                           \
+                                 tw_ptr,                           \
+                                 out_ptr,                          \
+                                 hidden,                           \
+                                 shared_inter)
   switch (tokens) {
     case 1:
-      moe_shared_w2_and_route_combine_kernel<1, kApplyRouteWeights>
-          <<<grid, 256, 0, stream>>>(sa_ptr,
-                                     sw_ptr,
-                                     sg_ptr,
-                                     rt_ptr,
-                                     tw_ptr,
-                                     out_ptr,
-                                     hidden,
-                                     shared_inter);
+      LAUNCH_SHARED_W2_COMBINE(1);
       break;
     case 2:
-      moe_shared_w2_and_route_combine_kernel<2, kApplyRouteWeights>
-          <<<grid, 256, 0, stream>>>(sa_ptr,
-                                     sw_ptr,
-                                     sg_ptr,
-                                     rt_ptr,
-                                     tw_ptr,
-                                     out_ptr,
-                                     hidden,
-                                     shared_inter);
+      LAUNCH_SHARED_W2_COMBINE(2);
       break;
     case 3:
-      moe_shared_w2_and_route_combine_kernel<3, kApplyRouteWeights>
-          <<<grid, 256, 0, stream>>>(sa_ptr,
-                                     sw_ptr,
-                                     sg_ptr,
-                                     rt_ptr,
-                                     tw_ptr,
-                                     out_ptr,
-                                     hidden,
-                                     shared_inter);
+      LAUNCH_SHARED_W2_COMBINE(3);
       break;
     case 4:
-      moe_shared_w2_and_route_combine_kernel<4, kApplyRouteWeights>
-          <<<grid, 256, 0, stream>>>(sa_ptr,
-                                     sw_ptr,
-                                     sg_ptr,
-                                     rt_ptr,
-                                     tw_ptr,
-                                     out_ptr,
-                                     hidden,
-                                     shared_inter);
+      LAUNCH_SHARED_W2_COMBINE(4);
       break;
+    case 5:
+      LAUNCH_SHARED_W2_COMBINE(5);
+      break;
+    case 6:
+      LAUNCH_SHARED_W2_COMBINE(6);
+      break;
+    case 7:
+      LAUNCH_SHARED_W2_COMBINE(7);
+      break;
+    case 8:
+      LAUNCH_SHARED_W2_COMBINE(8);
+      break;
+    default:
+      LOG(FATAL) << "Unsupported tokens for shared_w2_combine: " << tokens;
   }
+#undef LAUNCH_SHARED_W2_COMBINE
 }
 
 __global__ void __launch_bounds__(128)

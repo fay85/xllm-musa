@@ -33,6 +33,7 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache/kv_cache_utils.h"
 #include "framework/model/model_args.h"
+#include "framework/model/mtp_utils.h"
 #include "util/pretty_print.h"
 #include "util/tensor_helper.h"
 #include "util/utils.h"
@@ -271,7 +272,7 @@ int64_t linear_cache_speculative_tokens(const ModelArgs& model_args,
   if (num_speculative_tokens == 0 || options.is_draft_engine) {
     return 0;
   }
-  return (model_args.model_type() == "qwen4_exp" ||
+  return (is_qwen4_mtp_target(model_args.model_type()) ||
           is_qwen3_5_target_model_type(model_args.model_type()) ||
           model_args.model_type() == "glm5_next" ||
           model_args.model_type() == "glm5_next_text")

@@ -139,7 +139,7 @@ __global__ void __launch_bounds__(kThreads)
   float mf[8];
 #pragma unroll
   for (int32_t i = 0; i < 8; ++i) {
-    mf[i] = fmaf(bf[i], w, sf[i]);
+    mf[i] = sf[i] + __fmul_rn(bf[i], w);
   }
   reinterpret_cast<uint4*>(out)[idx] = pack_bf16x8(mf);
 }
@@ -492,7 +492,7 @@ __global__ void __launch_bounds__(kThreads)
     unpack_bf16x8(reinterpret_cast<const uint4*>(gate)[off], gf);
 #pragma unroll
     for (int32_t i = 0; i < 8; ++i) {
-      acc[i] = fmaf(nf[i], sigmoid_f32(gf[i]), acc[i]);
+      acc[i] += __fmul_rn(nf[i], sigmoid_f32(gf[i]));
     }
   }
 #pragma unroll

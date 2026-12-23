@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 
@@ -40,6 +41,19 @@ def _validate_integer_tensor(
         raise ValueError(f"{name} must use the input device")
     if tensor.dtype not in (torch.int32, torch.int64):
         raise ValueError(f"{name} must use an integer dtype")
+
+
+class VerifyStateView(Protocol):
+    """Request-level checkpoint selection shared by recurrent caches."""
+
+    @property
+    def query_width(self) -> int: ...
+
+    @property
+    def checkpoint_read_indices(self) -> torch.Tensor: ...
+
+    @property
+    def write_state_indices(self) -> torch.Tensor: ...
 
 
 @dataclass(frozen=True, slots=True)

@@ -14,7 +14,7 @@
 
 from xllm.python_v2.model_executor.execution_pipeline import create_single_model_pipeline
 from xllm.python_v2.platforms.musa.execution_metadatas.dflash2_candidate_metadata import DFlash2CandidateMetadataBuilder
-from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder, Qwen4GdnMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import MtpDraftMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
@@ -27,8 +27,10 @@ from xllm.python_v2.platforms.musa.models.qwen3_5_vl import Qwen3_5ForConditiona
 from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4ForCausalLM, Qwen4ForConditionalGeneration
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+from xllm.python_v2.platforms.musa.models.speculative.qwen4_mtp import Qwen4MtpForCausalLM
 from xllm.python_v2.platforms.musa.pipelines.dflash2_pipeline import create_dflash2_pipeline
 from xllm.python_v2.platforms.musa.pipelines.qwen3_5_mtp_pipeline import create_qwen3_5_mtp_pipeline
+from xllm.python_v2.platforms.musa.pipelines.qwen4_mtp_pipeline import Qwen4MtpExecutionPipeline
 from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
 from xllm.python_v2.registry import ModelResource, PipelineRegistration
 
@@ -71,6 +73,19 @@ QWEN3_5_MTP_REGISTRATION = PipelineRegistration(
     backend_factory=MusaRunnerBackendFactory,
     pipeline_factory=create_qwen3_5_mtp_pipeline,
 )
+QWEN4_MTP_REGISTRATION = PipelineRegistration(
+    model_types=("qwen4_moe_mtp",),
+    models=(
+        ModelResource(
+            name="draft",
+            model_class=Qwen4MtpForCausalLM,
+            metadata_builder_classes=(PagedAttentionMetadataBuilder, QsaMetadataBuilder, MtpDraftMetadataBuilder),
+        ),
+    ),
+    metadata_builder_classes=(),
+    backend_factory=MusaRunnerBackendFactory,
+    pipeline_factory=Qwen4MtpExecutionPipeline,
+)
 DFLASH2_REGISTRATION = PipelineRegistration(
     model_types=("qwen3_dflash2", "DFlash2DraftModel", "DFlash2Qwen3Model"),
     models=(
@@ -94,7 +109,7 @@ MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
                     model_class=model,
                     metadata_builder_classes=(
                         PagedAttentionMetadataBuilder,
-                        GdnMetadataBuilder,
+                        Qwen4GdnMetadataBuilder,
                         QsaMetadataBuilder,
                         PleMetadataBuilder,
                     ),
@@ -112,6 +127,7 @@ MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
     QWEN3_5_REGISTRATION,
     QWEN3_5_VL_REGISTRATION,
     QWEN3_5_MTP_REGISTRATION,
+    QWEN4_MTP_REGISTRATION,
     DFLASH2_REGISTRATION,
 )
 

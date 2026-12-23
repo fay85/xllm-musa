@@ -15,21 +15,52 @@ class HyperConnection(nn.Module):
         self.hc_norm = GemmaRMSNorm(width, cfg.rms_norm_eps, dtype, device)
         self.lowrank = cfg.hc_lowrank
         self.inject_channels = 0 if final else cfg.hc_count
-        self.down_and_inject = ColumnParallelLinear(
-            width, self.lowrank + self.inject_channels, 1, dtype=dtype, device=device
-        )
+        channels = self.lowrank + self.inject_channels
+        if self.inject_channels and torch.device(device).type == "musa" and dtype == torch.bfloat16:
+            channels = (channels + 7) // 8 * 8
+        self.down_and_inject = ColumnParallelLinear(width, channels, 1, dtype=dtype, device=device)
         self.input_mix_weight_up = ColumnParallelLinear(cfg.hc_lowrank, width, 1, dtype=dtype, device=device)
 
-    def forward(self, streams):
-        normed = grouped_norm(streams, self.hc_norm).flatten(1)
+    def forward(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self._mix(streams, grouped_norm(streams, self.hc_norm).flatten(1))
+
+    def combine_and_mix(
+        self, streams: torch.Tensor, output: torch.Tensor, inject: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if _supports_native_hc(streams):
+            streams, normed = torch.ops.xllm_ops.qwen4_hc_combine_and_norm(
+                streams, output, inject, self.hc_norm.weight, self.hc_norm.eps
+            )
+            mixed, next_inject = self._mix(streams, normed)
+        else:
+            streams = self.combine(streams, output, inject)
+            mixed, next_inject = self(streams)
+        return streams, mixed, next_inject
+
+    def _mix(self, streams: torch.Tensor, normed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if supports_fused_grouped_norm(streams) and 0 < streams.size(0) <= 4 and self.lowrank == 256:
+            hc_count = streams.size(1)
+            low, inject = torch.ops.xllm_ops.qwen4_hc_down_silu_inject(
+                normed, self.down_and_inject.weight, self.lowrank, self.inject_channels, hc_count
+            )
+            mixed = torch.ops.xllm_ops.qwen4_hc_up_gate_mix(low, self.input_mix_weight_up.weight, normed, hc_count)
+            return mixed, inject
         projected = self.down_and_inject(normed)
-        down, inject = projected.split((self.lowrank, self.inject_channels), dim=-1)
-        low = F.silu(down.float() / streams.size(1))
-        gate = self.input_mix_weight_up(low.to(streams.dtype))
+        if projected.device.type == "musa" and projected.dtype == torch.bfloat16:
+            low, inject = torch.ops.xllm_ops.qwen4_hc_split_silu_scale(
+                projected, self.lowrank, self.inject_channels, streams.size(1)
+            )
+        else:
+            down = projected[:, : self.lowrank]
+            inject = projected[:, self.lowrank : self.lowrank + self.inject_channels]
+            low = F.silu(down.float() / streams.size(1)).to(streams.dtype)
+        gate = self.input_mix_weight_up(low)
         if supports_fused_grouped_norm(streams):
             from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import mix_streams
 
             mixed = mix_streams(normed.view_as(streams), gate)
+        elif _supports_native_hc(streams):
+            mixed = torch.ops.xllm_ops.qwen4_hc_gate_mix(normed, gate, streams.size(1))
         else:
             mixed = (normed.float() * gate.float().sigmoid()).view_as(streams).mean(1).to(streams.dtype)
         return mixed, inject if self.inject_channels else None
@@ -40,5 +71,11 @@ class HyperConnection(nn.Module):
             from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import combine_streams
 
             return combine_streams(streams, output, inject)
+        if _supports_native_hc(streams):
+            return torch.ops.xllm_ops.qwen4_hc_combine(streams, output, inject)
         scale = 2 * torch.sigmoid(inject.float() / streams.size(1))
         return (streams.float() + output.float().unsqueeze(1) * scale.unsqueeze(-1)).to(streams.dtype)
+
+
+def _supports_native_hc(streams: torch.Tensor) -> bool:
+    return streams.device.type == "musa" and streams.dtype == torch.bfloat16 and streams.size(-1) % 8 == 0

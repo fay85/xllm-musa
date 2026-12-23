@@ -22,7 +22,7 @@ from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.utils.utils import merge_text_config
 
-from ..execution_metadatas.gdn_metadata import GdnMetadata
+from ..execution_metadatas.gdn_metadata import GdnMetadata, Qwen4GdnMetadataBuilder
 from ..execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
 from ..execution_metadatas.ple_metadata import PleMetadata
 from ..execution_metadatas.qsa_metadata import QsaMetadata
@@ -41,6 +41,7 @@ from .qwen_vision import QwenVisionMixin
 
 @dataclass(frozen=True)
 class Qwen4Config(Qwen3_5Config):
+    num_speculative_tokens: int = 0
     hc_count: int = 4
     hc_lowrank: int = 256
     num_experts: int = 256
@@ -64,8 +65,8 @@ class Qwen4Config(Qwen3_5Config):
     @classmethod
     def from_dict(cls, config):
         data = merge_text_config(config)
-        if data.get("num_speculative_tokens") or int(data.get("ep_size", 1)) != 1:
-            raise NotImplementedError("Qwen4 requires EP1 and ordinary decoding")
+        if int(data.get("ep_size", 1)) != 1:
+            raise NotImplementedError("Qwen4 requires EP1")
         base = Qwen3_5Config.from_dict(
             dict(data, num_experts=0, intermediate_size=data.get("moe_intermediate_size", 512))
         )
@@ -136,6 +137,8 @@ class Qwen4Attention(Qwen3_5Attention):
         if projection is None:
             return super().forward(positions, hidden)
         qkv = self._project_sparse_qkv(positions, hidden)
+        if qsa.row_lengths is not None:
+            meta = replace(meta, kv_seq_lens=qsa.row_lengths.flatten(), block_table=qsa.row_table.flatten(0, 1))
         output = self.indexer(positions, meta, projection, qsa.complete, qkv)
         return self.o_proj(output.flatten(1))
 
@@ -152,14 +155,25 @@ class DecoderLayer(nn.Module):
             self.linear_attn = Qwen4GatedDeltaNet(cfg, layer_id, dtype, device)
         self.mlp = Qwen4MoE(cfg, dtype, device)
 
-    def forward(self, streams, positions, tokens):
+    def forward(
+        self,
+        streams: torch.Tensor,
+        positions: torch.Tensor,
+        tokens: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         if self.ple is not None:
+            if pending is not None:
+                streams = HyperConnection.combine(streams, *pending)
+                pending = None
             streams = self.ple(streams, tokens)
-        hidden, inject = self.attn_hyper_connection(streams)
+        if pending is None:
+            hidden, inject = self.attn_hyper_connection(streams)
+        else:
+            streams, hidden, inject = self.attn_hyper_connection.combine_and_mix(streams, *pending)
         output = self.self_attn(positions, hidden) if hasattr(self, "self_attn") else self.linear_attn(hidden)
-        streams = HyperConnection.combine(streams, output, inject)
-        hidden, inject = self.mlp_hyper_connection(streams)
-        return HyperConnection.combine(streams, self.mlp(hidden), inject)
+        streams, hidden, inject = self.mlp_hyper_connection.combine_and_mix(streams, output, inject)
+        return streams, (self.mlp(hidden), inject)
 
 
 class Qwen4Model(Qwen3_5Model):
@@ -190,13 +204,23 @@ class Qwen4Model(Qwen3_5Model):
     def forward(self, input_ids, positions, input_embedding=None):
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         streams = hidden[:, None, :].expand(-1, self.cfg.hc_count, -1)
+        hidden, streams = self._forward_streams_and_mix(input_ids, positions, streams)
+        return (hidden, streams.flatten(1)) if self.cfg.num_speculative_tokens else hidden
+
+    def _forward_streams_and_mix(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, streams: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if streams.device.type == "musa" and streams.size(0) <= 32:
             streams = streams.contiguous()
+        pending = None
         for index, layer in enumerate(self.layers):
             wait_for_layer_load(index)
-            streams = layer(streams, positions, input_ids)
+            streams, pending = layer(streams, positions, input_ids, pending)
             record_layer_event(index)
-        return self.hyper_connection_mixer(streams)[0]
+        if pending is None:
+            return self.hyper_connection_mixer(streams)[0], streams
+        streams, hidden, _ = self.hyper_connection_mixer.combine_and_mix(streams, *pending)
+        return hidden, streams
 
     @torch.no_grad()
     def load_weights(self, state_dicts, tp_rank=None, tp_size=None):
@@ -232,7 +256,9 @@ class Qwen4Model(Qwen3_5Model):
                 copy(param[: cfg.hc_lowrank], tensor(down), down)
                 if param.size(0) > cfg.hc_lowrank:
                     inject = prefix + "block_inject_weight.weight"
-                    copy(param[cfg.hc_lowrank :], tensor(inject), inject)
+                    end = cfg.hc_lowrank + cfg.hc_count
+                    copy(param[cfg.hc_lowrank : end], tensor(inject), inject)
+                    param[end:].zero_()
                 continue
             if name.endswith(".ple.key_value_proj.weight"):
                 prefix = name.removesuffix("key_value_proj.weight")
@@ -282,7 +308,7 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
         metadata = inputs.metadata
         if not isinstance(metadata, AttentionMetadataView) or metadata.block_table is None:
             return False
-        if not super().can_execute_graph(inputs):
+        if not Qwen4GdnMetadataBuilder.can_capture(metadata) or not super().can_execute_graph(inputs):
             return False
         length = self._max_kv_length(inputs, metadata)
         if length <= self.cfg.indexer_budget:
@@ -293,7 +319,6 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
         return (
             inputs.positions.ndim == 1
             and int(self._warmup_config.get("kv_page_size", 128)) % self.cfg.indexer_compress_ratio == 0
-            and all(width == 1 for width in inputs.input_batch.num_scheduled_tokens)
             and (inputs.dp_context is None or len(inputs.dp_context.token_counts) == 1)
             and self.cfg.max_position_embeddings > self.cfg.indexer_budget
             and supports_sparse_qsa_decode(self.cfg, self.device, self.dtype)
@@ -303,7 +328,7 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
     def graph_capture_input(inputs: ModelInput) -> ModelInput:
         metadata = inputs.metadata
         assert isinstance(metadata, AttentionMetadataView)
-        padding = torch.zeros_like(metadata.slot_mapping, dtype=torch.int32)
+        padding = metadata.slot_mapping.new_zeros(inputs.input_batch.num_reqs, dtype=torch.int32)
         scratch = replace(
             metadata,
             slot_mapping=torch.full_like(metadata.slot_mapping, -1),
@@ -343,7 +368,10 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
         return int(self._max_kv_length(inputs, metadata) > self.cfg.indexer_budget)
 
     def prepare_graph_inputs(self, tokens: torch.Tensor, contexts: dict[type[object], object], variant: int) -> None:
-        contexts[QsaMetadata].prepare_decode(contexts[PagedAttentionMetadata], sparse=bool(variant))
+        attention = contexts[PagedAttentionMetadata]
+        contexts[QsaMetadata].prepare_decode(attention, sparse=bool(variant), width=attention.max_query_len)
+        if PleMetadata not in contexts:
+            return
         for index, state in contexts[PleMetadata].caches.items():
             self.model.layers[index].ple.prepare_graph_embedding(contexts[GdnMetadata], state, tokens)
 

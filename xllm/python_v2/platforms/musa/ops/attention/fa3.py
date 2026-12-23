@@ -160,7 +160,8 @@ class PagedFA3Kernel:
     ) -> torch.Tensor:
         outputs = []
         start = 0
-        for request, (width, length) in enumerate(zip(metadata.query_lengths, metadata.kv_lengths, strict=True)):
+        lengths = metadata.resolve_kv_lengths()
+        for request, (width, length) in enumerate(zip(metadata.query_lengths, lengths, strict=True)):
             if metadata.block_table is None:
                 keys, values = k[start : start + width], v[start : start + width]
             else:

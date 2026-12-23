@@ -32,6 +32,7 @@ class PleMetadataBuilder:
         self._embed_dim = int(config.get("ple_embed_dim", 2048))
         order = int(config.get("ngram_size", 3))
         self._token_history = order - 1
+        self._checkpoints = int(config.get("num_speculative_tokens", 0) or 0) + 1
         self._conv_history = (int(config.get("ple_conv_kernel_size", 4)) - 1) * order
         self._conv_width = int(config.get("hc_count", config.get("hc_mult", 4))) * int(config["hidden_size"])
         self._bound: PleMetadata | None = None
@@ -51,8 +52,8 @@ class PleMetadataBuilder:
             if (
                 not isinstance(tokens, torch.Tensor)
                 or not isinstance(conv, torch.Tensor)
-                or tokens.shape != (slots, 1, self._token_history)
-                or conv.shape != (slots, 1, self._conv_history, self._conv_width)
+                or tokens.shape != (slots, self._checkpoints, self._token_history)
+                or conv.shape != (slots, self._checkpoints, self._conv_history, self._conv_width)
                 or tokens.dtype != torch.long
                 or conv.dtype != torch.bfloat16
                 or tokens.device != cache.conv.device
@@ -61,7 +62,7 @@ class PleMetadataBuilder:
                 or not conv.is_contiguous()
             ):
                 raise ValueError("Qwen4 PLE token and convolution cache geometry must match the recurrent state")
-            ple_caches[layer] = PleCache(tokens[:, 0], conv[:, 0])
+            ple_caches[layer] = PleCache(tokens, conv)
         self._bound = PleMetadata(ple_caches)
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> PleMetadata:

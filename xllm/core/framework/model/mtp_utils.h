@@ -16,16 +16,26 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 #include "core/framework/model/model_args.h"
 #include "core/util/utils.h"
 
 namespace xllm {
 
+inline bool is_qwen4_mtp_target(std::string_view model_type) {
+  return model_type == "qwen4_exp" || model_type == "qwen4_moe" ||
+         model_type == "qwen4_moe_text";
+}
+
+inline bool is_qwen4_mtp_model_type(std::string_view model_type) {
+  return model_type == "qwen4_exp_mtp" || model_type == "qwen4_moe_mtp";
+}
+
 inline int64_t mtp_hidden_state_width(const ModelArgs& model_args) {
   if (util::is_deepseek_v4_model_type(model_args.model_type()) ||
-      model_args.model_type() == "qwen4_exp" ||
-      model_args.model_type() == "qwen4_exp_mtp") {
+      is_qwen4_mtp_target(model_args.model_type()) ||
+      is_qwen4_mtp_model_type(model_args.model_type())) {
     return model_args.hc_mult() * model_args.hidden_size();
   }
   return model_args.hidden_size();

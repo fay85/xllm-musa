@@ -40,13 +40,15 @@ def _is_graph_scheduler_device(device: torch.device) -> bool:
 
 @dataclass(slots=True)
 class PagedAttentionMetadata:
+    """kv_lengths contains exact host lengths or None; max_seq_len is only an upper bound."""
+
     caches: Mapping[int, tuple[torch.Tensor, torch.Tensor]]
     slot_mapping: torch.Tensor
     block_table: torch.Tensor | None
     kv_seq_lens: torch.Tensor
     cu_seqlens: torch.Tensor
     query_lengths: tuple[int, ...]
-    kv_lengths: tuple[int, ...]
+    kv_lengths: tuple[int, ...] | None
     max_query_len: int
     max_seq_len: int
     is_prefill: bool
@@ -61,6 +63,12 @@ class PagedAttentionMetadata:
 
     def reset_step(self) -> None:
         self.schedulers.clear()
+
+    def resolve_kv_lengths(self) -> tuple[int, ...]:
+        """Materialize device-only draft lengths once per step for host-side attention."""
+        if self.kv_lengths is None:
+            self.kv_lengths = tuple(self.kv_seq_lens.tolist())
+        return self.kv_lengths
 
 
 class PagedAttentionMetadataBuilder:
@@ -289,7 +297,7 @@ class PagedAttentionMetadataBuilder:
             kv_seq_lens,
             cu_seqlens,
             (width,) * requests,
-            (width,) * requests,
+            None,
             width,
             self._max_model_len,
             False,
@@ -367,6 +375,7 @@ class PagedAttentionMetadataBuilder:
                 persistent_metadata.kv_seq_lens.copy_(kv)
             else:
                 persistent_metadata.kv_seq_lens[:requests].copy_(kv)
+        persistent_metadata.kv_lengths = lengths if not dummy and requests == capacity_reqs else None
         persistent_metadata._last_update_requests = requests
         persistent_metadata._last_update_tokens = input_batch.num_tokens
         if persistent_metadata.graph_scheduler is not None:

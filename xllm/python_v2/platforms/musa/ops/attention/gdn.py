@@ -33,6 +33,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
     GdnMetadata,
     GdnSpecVerifyMetadata,
     GdnStateCache,
+    same_state_indices,
 )
 from xllm.python_v2.platforms.musa.ops.attention.causal_conv1d import (
     causal_conv1d_decode,
@@ -350,7 +351,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         requests, width = metadata.read_state_indices.numel(), metadata.query_width
         read, write = metadata.read_state_indices, metadata.write_state_indices
-        if read.data_ptr() != write.data_ptr():
+        shared = same_state_indices(read, write)
+        if not shared:
             copy_gdn_state_rows(cache.conv_state, read, write, metadata.has_initial_state)
         if proj_input is not None:
             ba_weight = self.in_proj.ba.weight
@@ -416,25 +418,41 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and mixed_qkv.dtype == torch.bfloat16
             and cache.ssm_state.dtype == torch.float32
             and self.key_head_dim == self.value_head_dim == 128
-            and requests == 1
-            and 1 <= width <= 4
             and not isinstance(self.out_proj, MusaFP8RowParallelLinear)
         ):
-            output = torch.ops.xllm_ops.qwen4_gdn_spec_verify(
-                mixed_qkv,
-                a,
-                b,
-                self.A_log,
-                self.dt_bias,
-                cache.ssm_state,
-                metadata.checkpoint_read_indices.to(torch.int32),
-                write.to(torch.int32),
-                None,
-                self.num_k_heads,
-                self.key_head_dim**-0.5,
-            )
-            output = self._output_norm(output, z)
-            return self._project_output(output.reshape(-1, self.value_dim), projection_output)
+            output = None
+            if requests == 1 and width <= 4:
+                output = torch.ops.xllm_ops.qwen4_gdn_spec_verify(
+                    mixed_qkv,
+                    a,
+                    b,
+                    self.A_log,
+                    self.dt_bias,
+                    cache.ssm_state,
+                    metadata.checkpoint_read_indices,
+                    write,
+                    None,
+                    self.num_k_heads,
+                    self.key_head_dim**-0.5,
+                )
+            elif shared:
+                from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_direct import try_verify_in_place
+
+                output = try_verify_in_place(
+                    mixed_qkv,
+                    a,
+                    b,
+                    self.A_log,
+                    self.dt_bias,
+                    cache.ssm_state,
+                    metadata.checkpoint_read_indices,
+                    write,
+                    self.num_k_heads,
+                    self.key_head_dim**-0.5,
+                )
+            if output is not None:
+                output = self._output_norm(output, z)
+                return self._project_output(output.reshape(-1, self.value_dim), projection_output)
         output, intermediate = gated_delta_rule_spec_verify(
             mixed_qkv,
             a.reshape(requests, width, self.num_v_heads),
@@ -472,6 +490,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
 
 class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
+    def _supports_fused_verify_norm(self) -> bool:
+        return self.cfg.linear_output_gate == "silu"
+
+    def _uses_sigmoid_gate(self) -> bool:
+        return self.cfg.linear_output_gate == "sigmoid"
+
     def _output_norm(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         if self.cfg.linear_output_gate == "silu":
             return super()._output_norm(output, gate)

@@ -31,7 +31,11 @@ from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetad
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
-from xllm.python_v2.platforms.musa.registrations import DFLASH2_REGISTRATION, QWEN3_5_MTP_REGISTRATION
+from xllm.python_v2.platforms.musa.registrations import (
+    DFLASH2_REGISTRATION,
+    QWEN3_5_MTP_REGISTRATION,
+    QWEN4_MTP_REGISTRATION,
+)
 from xllm.python_v2.platforms.musa.runners.musa_graph import decode_graph_capture_sizes
 from xllm.python_v2.utils.utils import merge_text_config
 
@@ -192,9 +196,11 @@ class MusaExecutor:
         if speculative_tokens < 0:
             raise ValueError("num_speculative_tokens must be non-negative")
         is_draft = bool(config.get("is_draft_engine", False))
-        is_dflash2 = str(config.get("model_type")) in DFLASH2_REGISTRATION.model_types
-        if is_draft and not is_dflash2 and str(config.get("model_type")) not in QWEN3_5_MTP_REGISTRATION.model_types:
-            raise NotImplementedError("python_v2 MUSA supports Qwen3.5 MTP and DFlash2 drafts only")
+        model_type = str(config.get("model_type"))
+        is_dflash2 = model_type in DFLASH2_REGISTRATION.model_types
+        is_mtp = model_type in QWEN3_5_MTP_REGISTRATION.model_types or model_type in QWEN4_MTP_REGISTRATION.model_types
+        if is_draft and not (is_dflash2 or is_mtp):
+            raise NotImplementedError("Unsupported python_v2 MUSA draft model")
         if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
             raise NotImplementedError("python_v2 MUSA base supports TP with replicated KV caches only")
         default_width = model.draft_query_width if is_dflash2 else (1 if is_draft else speculative_tokens + 1)
