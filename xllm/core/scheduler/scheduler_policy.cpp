@@ -207,21 +207,17 @@ size_t maybe_cap_linear_state_prefill_chunk(size_t current_tokens,
   const size_t offset = current_tokens % stride;
   size_t tokens_to_next_checkpoint = (offset == 0) ? stride : (stride - offset);
 
-  // Handle tail checkpoint (unaligned prompt end)
-  // If prompt length is not aligned to checkpoint_stride and exceeds one block,
-  // we need to stop at the last block-aligned position before the prompt end.
+  // Leave the last prompt token for sampling. For an aligned prompt, split
+  // only the first cold chunk. Once a prefix exists, keep the chunk budget.
   const size_t tail_align =
       SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
           static_cast<size_t>(block_size));
-  const size_t block_aligned_tail = (prompt_tokens / tail_align) * tail_align;
-
-  const bool has_unaligned_tail = (prompt_tokens > tail_align) &&
-                                  (block_aligned_tail != prompt_tokens) &&
-                                  (block_aligned_tail % stride != 0);
-
-  if (has_unaligned_tail && block_aligned_tail > current_tokens) {
-    tokens_to_next_checkpoint = std::min(tokens_to_next_checkpoint,
-                                         block_aligned_tail - current_tokens);
+  const size_t tail =
+      prompt_tokens == 0 ? 0 : ((prompt_tokens - 1) / tail_align) * tail_align;
+  if (tail > current_tokens &&
+      (current_tokens == 0 || prompt_tokens % tail_align != 0)) {
+    tokens_to_next_checkpoint =
+        std::min(tokens_to_next_checkpoint, tail - current_tokens);
   }
 
   // A frequently reused front prefix can end between chunk boundaries. Stop

@@ -319,9 +319,12 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       params.attn_metadata;
   if (!attn_metadata) {
+    // The Python metadata view does not consume the native FIA mask.
+    layer::AttentionMetadataBuildOptions options;
+    options.materialize_fia_mask = false;
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(
-            params, enable_mla_, std::nullopt, device_));
+            params, enable_mla_, std::nullopt, device_, options));
   }
   // The dense-DCP case is a model with no MLA latent cache (Qwen3.5), which
   // needs KV-shard metadata on every step. Replicated drafts keep a complete

@@ -15,8 +15,8 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 import torch
 
@@ -29,6 +29,8 @@ class LayerCache:
     value: torch.Tensor | None = None
     conv: torch.Tensor | None = None
     ssm: torch.Tensor | None = None
+    index: torch.Tensor | None = None
+    request_states: Mapping[str, torch.Tensor] = field(default_factory=dict)
 
 
 def normalize_layer_caches(

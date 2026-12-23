@@ -133,6 +133,56 @@ class GlmCheckpointLoader final : public ModelLoader {
 }  // namespace
 
 #if defined(USE_NPU)
+TEST(HFModelLoaderTest, Qwen4ResolvesCompatTokenizerAndDraftFromTarget) {
+  char path[] = "/tmp/xllm-qwen4-XXXXXX";
+  ASSERT_NE(mkdtemp(path), nullptr);
+  const std::filesystem::path root(path);
+  SCOPE_GUARD([&] { std::filesystem::remove_all(root); });
+  std::ofstream(root / "config.json") << R"({
+    "model_type":"qwen4_moe",
+    "text_config":{"mtp_num_hidden_layers":1,"ple_layer_ids":[1]}
+  })";
+  std::ofstream(root / "model.safetensors").close();
+  const auto compat = root / "tokenizer-compat";
+  ASSERT_TRUE(std::filesystem::create_directory(compat));
+  std::ofstream(compat / "tokenizer.json") << "{}";
+  std::ofstream(compat / "tokenizer_config.json") << "{}";
+  std::ofstream(compat / "chat_template.jinja")
+      << "{%- set order.pending = order.pending | sort(attribute='position') "
+         "-%}";
+  const HFModelLoader loader(root.string());
+  const auto& tokenizer = loader.tokenizer_args();
+  EXPECT_EQ(tokenizer.vocab_file(), (compat / "tokenizer.json").string());
+  EXPECT_EQ(tokenizer.chat_template().find("| sort"), std::string::npos);
+  EXPECT_NE(tokenizer.chat_template().find("order.call_ids"),
+            std::string::npos);
+
+  ModelArgs draft = loader.model_args();
+  EXPECT_TRUE(is_qwen4_mtp_target(draft.model_type()));
+  EXPECT_TRUE(is_qwen4_moe_target_model_type(draft.model_type()));
+  EXPECT_EQ(mtp_hidden_state_width(draft), 4 * draft.hidden_size());
+  ASSERT_FALSE(draft.ple_layer_ids().empty());
+  EXPECT_FALSE(draft.requires_eager_execution());
+  ModelRegistry::configure_mtp_args(draft,
+                                    "mtp",
+                                    /*is_draft_engine=*/true,
+                                    /*is_python_model=*/true);
+  EXPECT_EQ(draft.model_type(), "qwen4_moe_mtp");
+  EXPECT_FALSE(is_qwen4_mtp_target(draft.model_type()));
+  EXPECT_FALSE(is_qwen4_moe_target_model_type(draft.model_type()));
+  EXPECT_EQ(mtp_hidden_state_width(draft), 4 * draft.hidden_size());
+  EXPECT_EQ(draft.n_layers(), 1);
+  EXPECT_FALSE(draft.requires_eager_execution());
+  EXPECT_FALSE(has_linear_attention_layers(draft));
+  EXPECT_TRUE(draft.ple_layer_ids().empty());
+
+  std::ofstream(root / "tokenizer.json") << "{}";
+  std::ofstream(root / "tokenizer_config.json")
+      << R"({"chat_template":"root"})";
+  const HFModelLoader native(root.string());
+  EXPECT_EQ(native.tokenizer_args().chat_template(), "root");
+}
+
 TEST(HFModelLoaderTest, VideoPreprocessorPreservesModelFpsUnlessConfigured) {
   char path[] = "/tmp/xllm-video-fps-XXXXXX";
   ASSERT_NE(mkdtemp(path), nullptr);

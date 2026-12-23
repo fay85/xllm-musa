@@ -77,7 +77,7 @@ class GdnSpecVerifyMetadata(GdnDecodeMetadata):
     num_tail_padding_tokens: int = 0
 
 
-def _build_mega_prefill_indices(
+def build_mega_prefill_indices(
     read_state_indices: torch.Tensor,
     write_state_indices: torch.Tensor,
     has_initial_state: torch.Tensor,
@@ -103,7 +103,7 @@ def _build_mega_prefill_indices(
     return conv_read, conv_write, ssm_read, ssm_write
 
 
-def _compute_mega_prefill_num_matrices(query_lengths: Sequence[int], num_value_heads: int) -> int:
+def compute_mega_prefill_num_matrices(query_lengths: Sequence[int], num_value_heads: int) -> int:
     if not query_lengths or any(length <= 0 for length in query_lengths):
         raise ValueError("GDN prefill query lengths must be positive")
     return (
@@ -387,7 +387,7 @@ class GdnMetadataBuilder:
             raise RuntimeError("GDN prefill requires initial-state validity")
 
         device = input_batch.input_ids.device
-        conv_read, conv_write, ssm_read, ssm_write = _build_mega_prefill_indices(
+        conv_read, conv_write, ssm_read, ssm_write = build_mega_prefill_indices(
             read_indices,
             write_indices,
             has_initial_state.to(device=device, dtype=torch.bool),
@@ -405,7 +405,7 @@ class GdnMetadataBuilder:
             ssm_read_indices=ssm_read,
             ssm_write_indices=ssm_write,
             cu_seqlens=cu_seqlens,
-            num_matrices=_compute_mega_prefill_num_matrices(input_batch.num_scheduled_tokens, self._num_value_heads),
+            num_matrices=compute_mega_prefill_num_matrices(input_batch.num_scheduled_tokens, self._num_value_heads),
         )
 
     def _require_state_caches(self, device: torch.device) -> Mapping[int, GdnStateCache]:

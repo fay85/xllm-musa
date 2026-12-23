@@ -22,9 +22,14 @@ from xllm.python_v2.registry import ModelResource, PipelineRegistration
 from .execution_metadatas.dflash2_candidate_metadata import DFlash2CandidateMetadataBuilder
 from .execution_metadatas.dspark_proposal_hidden_state_metadata import DSparkProposalHiddenStateMetadataBuilder
 from .execution_metadatas.gdn_metadata import GdnMetadataBuilder
+from .execution_metadatas.moe import MoeMetadataBuilder
 from .execution_metadatas.paged_attention_metadata import PagedAttentionMetadataBuilder
 from .execution_metadatas.planned_paged_attention_metadata import PlannedPagedAttentionMetadataBuilder
+from .execution_metadatas.qwen4 import Qwen4PagingBuilder
+from .execution_metadatas.qwen4_batch import Qwen4MetadataBuilder
+from .execution_metadatas.sequence_parallel import SpMetadataBuilder
 from .models.qwen3_5 import Qwen3_5ForCausalLM
+from .models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeForConditionalGeneration, Qwen4MtpForCausalLM
 from .models.speculative.qwen3_dflash import DFlashQwen3ForCausalLM
 from .models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from .models.speculative.qwen3_dspark import Qwen3DSparkForCausalLM
@@ -92,8 +97,34 @@ DSPARK_REGISTRATION = PipelineRegistration(
     pipeline_factory=create_dspark_pipeline,
 )
 
+QWEN4_REGISTRATIONS = tuple(
+    PipelineRegistration(
+        model_types=(name,),
+        models=(
+            ModelResource(
+                name="main",
+                model_class=model,
+                metadata_builder_classes=(
+                    Qwen4PagingBuilder,
+                    Qwen4MetadataBuilder,
+                    SpMetadataBuilder,
+                    MoeMetadataBuilder,
+                ),
+            ),
+        ),
+        metadata_builder_classes=(),
+        backend_factory=NpuRunnerBackendFactory,
+        pipeline_factory=create_single_model_pipeline,
+    )
+    for name, model in (
+        ("qwen4_moe", Qwen4MoeForConditionalGeneration),
+        ("qwen4_moe_text", Qwen4MoeForCausalLM),
+        ("qwen4_moe_mtp", Qwen4MtpForCausalLM),
+    )
+)
 NPU_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
     QWEN3_5_REGISTRATION,
+    *QWEN4_REGISTRATIONS,
     DFLASH_REGISTRATION,
     DFLASH2_REGISTRATION,
     DSPARK_REGISTRATION,

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 import torch
 import torch.nn as nn
@@ -24,7 +25,7 @@ import torch.nn as nn
 from xllm.python_v2.model_executor.executor import ModelExecutor
 from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.model_executor.model_input import DpExecutionContext, ModelInput
-from xllm.python_v2.model_executor.runtime_input import RuntimeInput
+from xllm.python_v2.model_executor.runtime_input import RequestStates, RuntimeInput
 from xllm.python_v2.platforms.npu.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.npu.ops.cache import LayerCache
 from xllm.python_v2.platforms.npu.ops.distributed import communication as v2_distributed
@@ -40,8 +41,8 @@ def _host_values(value: object) -> tuple[int, ...] | None:
     return tuple(int(item) for item in value)  # type: ignore[union-attr]
 
 
-def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
-    """Translate the C++ Python metadata view into NPU execution semantics."""
+def _attention_metadata_view(metadata: object, *, keep_native: bool = False) -> object:
+    """Validate the cache layout before selecting a platform metadata view."""
     has_kv_shard = getattr(metadata, "has_kv_shard", False)
     if callable(has_kv_shard):
         has_kv_shard = has_kv_shard()
@@ -53,6 +54,8 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
             "python_v2 does not support DCP KV-shard metadata; refusing to silently "
             "ignore local slot mapping or KV shard rank"
         )
+    if keep_native:
+        return metadata
     num_tokens = int(metadata.slot_mapping.numel())
     slot_mapping_host = _host_values(getattr(metadata, "new_cache_slots_host_values", None))
     if slot_mapping_host is not None and len(slot_mapping_host) != num_tokens:
@@ -120,8 +123,9 @@ def _layer_cache(cache: object) -> LayerCache:
         return cache
     if not isinstance(cache, tuple) or len(cache) < 5:
         raise TypeError("The C++ KV cache tuple must contain key/value/conv/ssm slots")
-    key, value, _, conv, ssm = cache[:5]
+    key, value, index, conv, ssm = cache[:5]
     return LayerCache(
+        index=None if index is None or index.numel() == 0 else index,
         key=None if key is None or getattr(key, "numel", lambda: 0)() == 0 else key,
         value=None if value is None or getattr(value, "numel", lambda: 0)() == 0 else value,
         conv=None if conv is None or getattr(conv, "numel", lambda: 0)() == 0 else conv,
@@ -173,11 +177,25 @@ class NpuExecutor:
         for name, group in (distributed_groups or {}).items():
             v2_distributed.register_group(name, group)
         self.model = model
+        self._keep_native_metadata = getattr(model, "requires_native_attention_metadata", False)
         self.executor = ModelExecutor.from_model(model, config)
         self._graph_warmup_pending = False
 
-    def bind_kv_caches(self, kv_caches: Sequence[object]) -> None:
-        self.executor.bind_kv_caches([_layer_cache(cache) for cache in kv_caches])
+    def supports_request_state_binding(self) -> bool:
+        return True
+
+    def bind_kv_caches(
+        self,
+        kv_caches: Sequence[object],
+        *,
+        request_states: RequestStates | None = None,
+    ) -> None:
+        layers = [_layer_cache(cache) for cache in kv_caches]
+        for layer, states in (request_states or {}).items():
+            if not 0 <= layer < len(layers):
+                raise ValueError(f"Invalid request-state layer {layer}")
+            layers[layer] = replace(layers[layer], request_states=states)
+        self.executor.bind_kv_caches(layers)
 
     def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
         del kv_page_size
@@ -194,8 +212,13 @@ class NpuExecutor:
 
     @torch.inference_mode()
     def execute(self, request: RuntimeInput) -> object:
+        embedding = request.input_embedding
         if request.multimodal_inputs is not None:
-            raise NotImplementedError("python_v2 executor does not support multimodal inputs")
+            if not getattr(self.model, "supports_multimodal_embeddings", False):
+                raise NotImplementedError("python_v2 executor does not support multimodal inputs")
+            if embedding is not None or request.multimodal_inputs.deepstack_input_embeds is not None:
+                raise ValueError("Expected only merged multimodal embeddings")
+            embedding = request.multimodal_inputs.inputs_embeds
         if request.adapter_ids is None:
             if request.q_seq_lens is not None:
                 raise ValueError("q_seq_lens requires adapter_ids")
@@ -207,8 +230,8 @@ class NpuExecutor:
             input_ids=request.input_ids,
             positions=request.positions,
             input_batch=batch,
-            input_embedding=request.input_embedding,
-            metadata=_attention_metadata_view(request.metadata),
+            input_embedding=embedding,
+            metadata=_attention_metadata_view(request.metadata, keep_native=self._keep_native_metadata),
             dp_context=_dp_execution_context(request.metadata),
             layer_synchronizer=request.layer_synchronizer,
         )

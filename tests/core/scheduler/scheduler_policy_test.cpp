@@ -1580,7 +1580,7 @@ TEST(SchedulerPolicyTest, LinearTailPrefillPreservesKvSplitBoundaries) {
       ParallelConfig::get_instance().kv_split_size(), kKvSplitSize);
 
   const std::vector<std::tuple<int32_t, std::vector<size_t>>> test_cases = {
-      {8191, {7936, 255}}, {16383, {8192, 7936, 255}}};
+      {2048, {1792, 256}}, {8191, {7936, 255}}, {16383, {8192, 7936, 255}}};
   for (const std::string strategy : {"fcfs", "multi_slo_and_prio"}) {
     SCOPED_TRACE(strategy);
     for (const auto& [prompt_tokens, expected_chunks] : test_cases) {
@@ -1606,7 +1606,8 @@ TEST(SchedulerPolicyTest, LinearTailPrefillPreservesKvSplitBoundaries) {
         ASSERT_EQ(batches.front().size(), 1u);
         ASSERT_EQ(batches.front().get_allowed_max_tokens().front(),
                   expected_tokens);
-        if (expected_tokens == 255) {
+        if (cached_tokens + expected_tokens ==
+            static_cast<size_t>(prompt_tokens)) {
           const Slice<Block> linear_blocks =
               sequence->kv_state().blocks(BlockType::LINEAR);
           ASSERT_EQ(linear_blocks.size(), 2u);

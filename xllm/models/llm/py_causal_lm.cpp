@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model_loader.h"
 #include "core/framework/parallel_state/parallel_state.h"
@@ -740,6 +741,9 @@ py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
     d["enable_flashcomm1"] = KernelConfig::get_instance().enable_flashcomm1();
     d["flashcomm1_min_prefill_tokens"] =
         KernelConfig::get_instance().flashcomm1_min_prefill_tokens();
+  } else if (KernelConfig::get_instance().enable_flashcomm1()) {
+    // Leave the key absent by default for models that enable SP themselves.
+    d["enable_flashcomm1"] = true;
   }
   d["enable_dsa_cp"] = KernelConfig::get_instance().enable_dsa_cp() &&
                        !speculative_runtime_config.is_draft_engine;

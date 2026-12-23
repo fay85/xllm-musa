@@ -646,6 +646,12 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                                   lm_head_selected_token_idxes,
                                   selected_hidden_from_lm_head);
       }
+    } else if (Platform::is_npu() && options_.enable_speculative_decode()) {
+      fast_greedy_next_tokens =
+          try_mtp_greedy_tokens(input,
+                                model_output.hidden_states,
+                                lm_head_selected_token_idxes,
+                                selected_hidden_from_lm_head);
     } else {
       const bool allow_fast_topk_logits_only =
           options_.enable_speculative_decode() && is_verify_or_decode_step;
@@ -756,7 +762,11 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                                 lm_head_selected_token_idxes,
                                 selected_hidden_from_lm_head);
       }
-      if (has_aux_hidden_states && !is_target_prefill) {
+      if (has_aux_hidden_states && is_target_prefill && Platform::is_npu()) {
+        // The draft consumes all residual streams, not the LM head input.
+        selected_hidden_for_target_cache = select_hidden_rows(
+            model_output.aux_hidden_states, lm_head_selected_token_idxes);
+      } else if (has_aux_hidden_states && !is_target_prefill) {
         const bool zero_copy_aux_ready =
             (fast_greedy_next_tokens.defined() &&
              model_output.precomputed_greedy_tokens.defined()) ||

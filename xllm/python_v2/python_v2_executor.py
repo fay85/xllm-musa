@@ -71,6 +71,11 @@ def _runtime_distributed_groups(config: dict[str, object]) -> dict[str, object]:
         ("tp", lambda: legacy_distributed.tp_group(device)),
         ("dp", lambda: named_group("dp", device)),
     )
+    if device.split(":")[0] in ("npu", "privateuseone") and int(config.get("num_experts") or 0) > 0:
+        accessors += (
+            ("moe_ep", lambda: named_group("moe_ep", device)),
+            ("moe_tp", lambda: named_group("moe_tp", device)),
+        )
     groups: dict[str, object] = {}
     for name, accessor in accessors:
         try:

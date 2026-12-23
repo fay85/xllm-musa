@@ -184,8 +184,8 @@ std::vector<Block> BlockManagerImpl::allocate_shared(
     const Slice<XXH3Key>& block_hashes) {
   // KV, SWA and LINEAR all probe through this path. SWA and LINEAR use a
   // gap-tolerant cache, so a partial shared prefix is not a resume point.
-  // LINEAR also drops the last token: that token is the live write, not a
-  // finished checkpoint.
+  // LINEAR needs a live token after the checkpoint. MTP already reserves
+  // that token as hash lookahead, so keep it in the match input.
   if (!options_.enable_prefix_cache() || prefix_cache_ == nullptr) {
     return {};
   }
@@ -196,7 +196,9 @@ std::vector<Block> BlockManagerImpl::allocate_shared(
   const bool linear = block_type() == BlockType::LINEAR;
   const bool ignore_existed = linear || block_type() == BlockType::SWA;
   const Slice<int32_t> match_tokens =
-      linear ? token_ids.slice(0, token_ids.size() - 1) : token_ids;
+      linear && options_.num_lookahead_tokens() == 0
+          ? token_ids.slice(0, token_ids.size() - 1)
+          : token_ids;
   const Slice<Block> empty_blocks;
   const Slice<Block>& existed =
       ignore_existed ? empty_blocks : existed_shared_blocks;

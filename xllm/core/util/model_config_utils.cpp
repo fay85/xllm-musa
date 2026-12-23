@@ -78,10 +78,11 @@ std::string get_model_type(const JsonReader& reader,
                << ", it should contain model_type or model_name key.";
   }
 
-  const bool is_qwen35_native_model_type =
-      *model_type == "qwen3_5" || *model_type == "qwen3_5_moe";
+  const bool has_qwen_text_model_type = *model_type == "qwen3_5" ||
+                                        *model_type == "qwen3_5_moe" ||
+                                        *model_type == "qwen4_moe";
   const bool use_vlm_model_type = backend.has_value() && *backend == "vlm";
-  if (!is_qwen35_native_model_type || use_vlm_model_type) {
+  if (!has_qwen_text_model_type || use_vlm_model_type) {
     return *model_type;
   }
 
@@ -91,10 +92,7 @@ std::string get_model_type(const JsonReader& reader,
     return *text_model_type;
   }
 
-  if (*model_type == "qwen3_5_moe") {
-    return "qwen3_5_moe_text";
-  }
-  return "qwen3_5_text";
+  return *model_type + "_text";
 }
 
 std::string get_model_type(const std::filesystem::path& model_path,

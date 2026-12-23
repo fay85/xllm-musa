@@ -208,6 +208,13 @@ torch::Tensor sample_committed_tokens(const SamplingParameters& params,
 
 }  // namespace
 
+torch::Tensor verify_greedy_tokens(const torch::Tensor& draft_token_ids,
+                                   const torch::Tensor& target_token_ids) {
+  const auto targets = target_token_ids.view(
+      {draft_token_ids.size(0), draft_token_ids.size(1) + 1});
+  return commit_greedy_prefix(draft_token_ids, targets, {});
+}
+
 SampleOutput rejection_sample(
     const SamplingParameters& params,
     const torch::Tensor& draft_token_ids,

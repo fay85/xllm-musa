@@ -543,6 +543,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     torch::Tensor logits;
     torch::Tensor lm_head_selected_token_idxes;
     torch::Tensor selected_hidden;
+    bool has_greedy_ids = false;
     if (sampling_params.selected_token_idxes.defined()) {
       torch::Tensor selected_token_idxes = choose_lm_head_selected_token_idxes(
           sampling_params.selected_token_idxes,
@@ -563,7 +564,13 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
           input.return_selected_hidden ||
           (options_.cp_size() > 1 && options_.enable_speculative_decode() &&
            !model_output.aux_hidden_states.defined());
-      if (need_selected_hidden) {
+      output.sample_output.next_tokens =
+          try_mtp_greedy_tokens(input,
+                                model_output.hidden_states,
+                                selected_token_idxes,
+                                selected_hidden);
+      has_greedy_ids = output.sample_output.next_tokens.defined();
+      if (!has_greedy_ids && need_selected_hidden) {
         // Emit both selected hidden and logits from a single lm_head pass so
         // the ConfidenceHead and CP speculative paths can consume hidden
         // without a second projection.
@@ -584,7 +591,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
           selected_hidden = model_output.hidden_states.index_select(
               /*dim=*/0, selected_token_idxes.to(torch::kLong));
         }
-      } else {
+      } else if (!has_greedy_ids) {
         logits =
             model_->logits(model_output.hidden_states, selected_token_idxes);
       }
@@ -615,7 +622,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       output.do_sample = sampling_params.do_sample;
       output.logprobs = sampling_params.logprobs;
       output.max_top_logprobs = sampling_params.max_top_logprobs;
-      if (!input.skip_sampling_for_logits_only) {
+      if (!input.skip_sampling_for_logits_only && !has_greedy_ids) {
         auto sample_output = sample(logits, sampling_params);
         synchronize_sampled_tokens_for_schedule_overlap(
             sample_output.next_tokens, sampling_params);
@@ -650,11 +657,10 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
         output.aux_hidden_restore_index =
             std::move(model_output.aux_hidden_restore_index);
       } else if (sampling_params.selected_token_idxes.defined()) {
-        if (options_.cp_size() > 1 &&
+        if ((has_greedy_ids || options_.cp_size() > 1) &&
             !model_output.aux_hidden_states.defined()) {
-          // CP speculative decode without aux capture (e.g. the MTP draft,
-          // which feeds these embeddings back as its input_embedding): reuse
-          // the lm_head's selected hidden rows.
+          // Both distributed greedy sampling and CP already selected the
+          // hidden rows needed by the next draft.
           CHECK(selected_hidden.defined())
               << "selected_hidden must be defined when "
                  "selected_token_idxes is defined.";

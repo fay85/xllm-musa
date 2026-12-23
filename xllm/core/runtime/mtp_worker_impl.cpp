@@ -80,6 +80,16 @@ constexpr uint64_t MBUF_SIZE = 128 * 1024 * 1024;
 
 namespace {
 
+#if defined(USE_NPU)
+bool uses_qsa_request_pages(const ModelArgs& target, const ModelArgs& draft) {
+  // VLM workers select the Python V2 executor through ModelConfig.
+  return is_qwen4_moe_target_model_type(target.model_type()) &&
+         draft.model_type() == "qwen4_moe_mtp" &&
+         ModelConfig::is_python_v2_model_impl(
+             ModelConfig::get_instance().model_impl());
+}
+#endif
+
 void clear_draft_state(ModelInputParams& params) {
   params.clear_linear_attention_state();
   params.num_accepted_tokens = torch::Tensor();
@@ -534,8 +544,6 @@ void MTPWorkerImpl::TargetState::prepare_next_draft(
       attention.kv_seq_lens =
           torch::stack({kv_lengths - 1, kv_lengths}, /*dim=*/1).flatten();
       attention.new_cache_slots = output->cache_slots;
-      layer::AttentionMetadataBuilder::prepare_draft_pair(
-          draft_input.input_params, block_table_source, block_size);
       return;
     }
   }
@@ -581,12 +589,6 @@ void MTPWorkerImpl::TargetState::prepare_next_draft(
                               .to(draft_input.token_ids.options());
   draft_input.input_params.embedding.input_embedding =
       embeddings.flatten(/*start_dim=*/0, /*end_dim=*/1);
-#if defined(USE_NPU)
-  if (block_table_source.attention.device.block_tables.defined()) {
-    layer::AttentionMetadataBuilder::prepare_draft_pair(
-        draft_input.input_params, block_table_source, block_size);
-  }
-#endif
 }
 
 void MTPWorkerImpl::TargetState::prepare_target_verify(
@@ -670,6 +672,7 @@ void MTPWorkerImpl::apply_target_model_overrides(ModelArgs& args) const {
 #if defined(USE_NPU)
   if (SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm()) &&
       (util::is_deepseek_v4_model_type(args.model_type()) ||
+       is_qwen4_moe_target_model_type(args.model_type()) ||
        is_glm5_next_target_model(args))) {
     args.num_speculative_tokens(options_.num_speculative_tokens());
   }
@@ -854,14 +857,16 @@ void MTPWorkerImpl::on_draft_model_loaded(const std::string&) {
     draft_extend_mode_ = DraftExtendMode::DEVICE;
     return;
   }
-  if (!is_python_target || !is_python_draft) {
+  const auto& model = context_.get_model_args();
+  const bool qsa = uses_qsa_request_pages(model, draft);
+  if ((!is_python_target && !qsa) || !is_python_draft) {
     return;
   }
-  const auto& model = context_.get_model_args();
   const bool dsa =
       (model.model_type() == "deepseek_v32" && type == "deepseek_v32_mtp") ||
       (model.model_type() == "glm_moe_dsa" && type == "glm_moe_dsa_mtp");
-  continuous_drafts_ = dsa && model.index_topk() > 0 && draft.index_topk() > 0;
+  continuous_drafts_ =
+      (dsa || qsa) && model.index_topk() > 0 && draft.index_topk() > 0;
   if (continuous_drafts_ ||
       (model.model_type() == "glm_loop" && type == "glm_loop_mtp" &&
        ExecutionConfig::get_instance().enable_graph())) {
@@ -1319,8 +1324,11 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   const bool use_continuous_drafts =
       continuous_drafts_ &&
       (use_device_target_context || use_prelaunched_first_draft);
+  // Recurrent targets need the accepted checkpoint before verify preparation.
+  const bool overlap_verify_prepare =
+      use_continuous_drafts && !impl_->has_request_state_cache();
   const bool use_expanded_verify_metadata =
-      use_continuous_drafts && !input.input_params.has_swa_block_table();
+      overlap_verify_prepare && !input.input_params.has_swa_block_table();
   std::vector<ForwardInput> later_draft_inputs;
   torch::Tensor accepted_base_positions;
   torch::Tensor accepted_base_kv_seq_lens;
@@ -1425,7 +1433,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
       materialize_pending_target_host_state();
     }
 
-    if (use_continuous_drafts && is_final_draft) {
+    if (overlap_verify_prepare && is_final_draft) {
       // Queue target metadata before the Host target-context wait. The fixed
       // template can be copied immediately; its real device values are
       // corrected after a prepare-stream wait on the previous target event.
@@ -1463,6 +1471,9 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
             prepare_stream_->record_event_or_sync();
       }
     } else if (is_final_draft) {
+      if (use_continuous_drafts) {
+        materialize_pending_target_host_state();
+      }
       prepare_validate_inputs(
           input, validate_input, static_graph_tasks_prepared);
     } else if (use_continuous_drafts) {
@@ -2023,6 +2034,18 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
       block_table_source.input_params,
       embedding_cache_->embedding_placeholder(),
       block_size());
+#if defined(USE_NPU)
+  // The QSA draft already has both rows from prepare_draft_extend_inputs.
+  // Only positions, KV lengths and slots change with the accepted prefix.
+  if (block_table_source.input_params.attention.device.block_tables.defined() &&
+      !uses_qsa_request_pages(context_.get_model_args(),
+                              draft_impl_->context_.get_model_args())) {
+    layer::AttentionMetadataBuilder::prepare_draft_pair(
+        draft_input.input_params,
+        block_table_source.input_params,
+        block_size());
+  }
+#endif
 }
 
 void MTPWorkerImpl::submit_pending_first_draft(
@@ -2468,10 +2491,14 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   } else {
     ensure_spec_verify_control_block_table(input_params, /*fixed_width=*/false);
     input_params.attention.rebuild_device_buffer(device_);
-    layer::AttentionMetadataBuilder::prepare_uniform_decode(
-        input_params,
-        block_size(),
-        !record_ready_event && !input.input_params.has_swa_block_table());
+    // QSA verifies the whole query group against the request's page table.
+    if (!uses_qsa_request_pages(context_.get_model_args(),
+                                draft_impl_->context_.get_model_args())) {
+      layer::AttentionMetadataBuilder::prepare_uniform_decode(
+          input_params,
+          block_size(),
+          !record_ready_event && !input.input_params.has_swa_block_table());
+    }
   }
 #else
   input_params.attention.rebuild_device_buffer(device_);
@@ -2948,6 +2975,18 @@ SampleOutput MTPWorkerImpl::validate(
   const auto verify_draft_token_ids =
       JsonObjectDecodeAdapter::mask_invalid_draft_tokens(draft_token_ids,
                                                          invalid_draft);
+  if (target_output.sample_output.next_tokens.defined()) {
+    SampleOutput output;
+    output.next_tokens = verify_greedy_tokens(
+        verify_draft_token_ids, target_output.sample_output.next_tokens);
+    const auto& hidden = target_output.sample_output.embeddings;
+    if (hidden.defined()) {
+      output.embeddings = hidden.view({output.next_tokens.size(0),
+                                       output.next_tokens.size(1),
+                                       hidden.size(-1)});
+    }
+    return output;
+  }
   if (context_.get_model_args().model_type() == "glm_loop") {
     sampling_params.use_top_p_gather = true;
   }

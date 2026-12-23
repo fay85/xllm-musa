@@ -94,6 +94,23 @@ TEST(RejectionSamplerTest, LogitsOnlyVerifyMasksEachDraftAndBonusPosition) {
       torch::tensor({{0, 1, -1}, {2, 1, 3}}, /*options=*/torch::kInt64)));
 }
 
+TEST(RejectionSamplerTest, GreedyTokensMatchFullLogits) {
+  SamplingParameters params;
+  params.sampling_mode = SamplingMode::GREEDY;
+  params.selected_token_idxes = torch::arange(6);
+  params.sample_idxes = params.selected_token_idxes;
+  const auto draft = torch::tensor({{1, 0}, {1, 2}}, torch::kLong);
+  const auto logits = torch::tensor({{0.f, 1.f, 1.f},
+                                     {0.f, 0.f, 1.f},
+                                     {1.f, 0.f, 0.f},
+                                     {0.f, 1.f, 0.f},
+                                     {0.f, 0.f, 1.f},
+                                     {1.f, 0.f, 0.f}});
+  const auto full = rejection_sample(params, draft, {}, logits);
+  EXPECT_TRUE(torch::equal(verify_greedy_tokens(draft, logits.argmax(-1)),
+                           full.next_tokens));
+}
+
 TEST(RejectionSamplerTest, UsesLogitsForAcceptanceRecoveryAndBonus) {
   const float blocked = -std::numeric_limits<float>::infinity();
   SamplingParameters params;

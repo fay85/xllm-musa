@@ -101,3 +101,13 @@ class GemmaRMSNorm(nn.Module):
         if residual is None:
             return gemma_rms_norm(value, self.weight, self.eps)
         return fused_add_gemma_rms_norm(value, residual, self.weight, self.eps)
+
+
+def rms_norm_fp32(value: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Keep the residual stream scale in FP32 through normalization."""
+    if value.device.type == "npu" and value.dim() >= 2:
+        import torch_npu
+
+        return torch_npu.npu_rms_norm(value.contiguous(), weight, epsilon=eps)[0]
+    x = value.float()
+    return (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.float()).to(value.dtype)

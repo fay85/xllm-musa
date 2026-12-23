@@ -654,9 +654,8 @@ void ProfileManager::warmup_for_eager() {
 void ProfileManager::warmup_for_graph() {
   const auto& args = engine_->model_args();
   const bool supports_ple_warmup =
-      Platform::is_musa() &&
-      (args.model_type() == "qwen4_moe" ||
-       args.model_type() == "qwen4_moe_text") &&
+      (Platform::is_npu() || Platform::is_musa()) &&
+      is_qwen4_moe_target_model_type(args.model_type()) &&
       ModelConfig::is_python_v2_model_impl(
           ModelConfig::get_instance().model_impl());
   if (!args.ple_layer_ids().empty() && !supports_ple_warmup) {

@@ -23,6 +23,10 @@ limitations under the License.
 
 namespace xllm {
 
+// Target IDs are flattened in request-major verification order.
+torch::Tensor verify_greedy_tokens(const torch::Tensor& draft_token_ids,
+                                   const torch::Tensor& target_token_ids);
+
 SampleOutput rejection_sample(
     const SamplingParameters& sampling_params,
     const torch::Tensor& draft_token_ids,

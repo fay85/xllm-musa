@@ -405,6 +405,12 @@ class WorkerImpl {
     KVCacheCreateOptions create_options;
   };
 
+  // A model may select greedy MTP tokens without materializing full logits.
+  torch::Tensor try_mtp_greedy_tokens(const ForwardInput& input,
+                                      const torch::Tensor& hidden,
+                                      const torch::Tensor& indices,
+                                      torch::Tensor& selected_hidden);
+
   // Make rank-local overlap replacements use the same sampled tokens.
   void synchronize_sampled_tokens_for_schedule_overlap(
       torch::Tensor& tokens,

@@ -547,7 +547,7 @@ AttentionMetadata build_attention_metadata(
     }
     attn_metadata.kv_cu_seq_lens_host_vec = std::move(kv_cu);
   }
-  if (!is_decode) {
+  if (!is_decode && build_options.materialize_fia_mask) {
     constexpr int64_t kFiaSplitFuseMaskSize = 2048;
     torch::Device mask_device = torch::kCPU;
     if (params.attention.device.q_seq_lens.defined()) {

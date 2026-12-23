@@ -1233,6 +1233,32 @@ TEST_F(BlockManagerPoolTest,
 }
 
 TEST_F(BlockManagerPoolTest,
+       LinearCheckpointUsesLastPromptTokenAsMtpLookahead) {
+  ScopedValue<int32_t> chunk_guard(
+      &SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill(),
+      8192);
+  BlockManagerPool::Options options = make_linear_state_pool_options(64);
+  options.num_lookahead_tokens(1);
+  block_test::TestBlockManagerPool pool(options);
+  Sequence source = make_sequence(0, {1, 2, 3, 4, 5});
+  ASSERT_TRUE(pool.allocate(&source, 4));
+  source.kv_state().set_kv_cache_tokens_num(4);
+  source.kv_state().set_kv_written_tokens_num(4);
+  ASSERT_TRUE(pool.allocate(&source, 5));
+  source.kv_state().set_kv_cache_tokens_num(5);
+  source.kv_state().set_kv_written_tokens_num(5);
+  pool.deallocate(&source);
+
+  Sequence hit = make_sequence(1, {1, 2, 3, 4, 5});
+  pool.allocate_shared(&hit);
+  EXPECT_EQ(hit.kv_state().kv_cache_tokens_num(), 4u);
+  ASSERT_EQ(hit.kv_state().num_blocks(BlockType::LINEAR), 1u);
+  Sequence different_tail = make_sequence(2, {1, 2, 3, 4, 6});
+  pool.allocate_shared(&different_tail);
+  EXPECT_EQ(different_tail.kv_state().kv_cache_tokens_num(), 0u);
+}
+
+TEST_F(BlockManagerPoolTest,
        LargeChunkTailUsesKvHashChainAndLogicalCheckpointCursor) {
   BlockManagerPool::Options options;
   options.num_blocks(80)

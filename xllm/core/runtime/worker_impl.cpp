@@ -22,6 +22,7 @@ limitations under the License.
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <pybind11/pybind11.h>
+#include <torch/csrc/utils/pybind.h>
 #include <torch/torch.h>
 #include <unistd.h>
 
@@ -101,7 +102,7 @@ limitations under the License.
 #endif
 #include "core/distributed_runtime/master.h"
 #include "core/framework/config/service_config.h"
-#include "core/framework/model/mtp_utils.h"
+#include "core/framework/model/model_args.h"
 #include "core/framework/parallel_state/context_parallel_topology.h"
 #if defined(USE_NPU)
 #include "core/runtime/acl_graph_bucket_policy.h"
@@ -600,6 +601,10 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   if (has_grouped_cache) {
   }
   const auto& args = context_.get_model_args();
+#if defined(USE_NPU)
+  CHECK(!options_.host_cache_enabled() || args.ple_layer_ids().empty())
+      << "Hierarchy Host cache does not support PLE state.";
+#endif
   const KVCacheCreateOptions layout_options =
       get_kv_cache_create_options(args, kv_cache_shape, is_spec_draft_);
   const bool enable_linear_attention = layout_options.enable_linear_attention();
@@ -1290,6 +1295,46 @@ WorkerImpl::estimate_kv_cache_capacity_async() {
   return future;
 }
 
+torch::Tensor WorkerImpl::try_mtp_greedy_tokens(
+    const ForwardInput& input,
+    const torch::Tensor& hidden,
+    const torch::Tensor& indices,
+    torch::Tensor& selected_hidden) {
+  const auto& params = input.sampling_params;
+  const bool verify = input.skip_sampling_for_logits_only &&
+                      input.input_params.has_verification_queries();
+  if (!parallel_args_.tp_group_ ||
+      parallel_args_.tp_group_->world_size() <= 1 ||
+      !SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm()) ||
+      !(verify || (is_spec_draft_ && !input.skip_sampling_for_logits_only)) ||
+      params.sampling_mode != SamplingMode::GREEDY || params.logprobs ||
+      params.use_beam_search || params.is_embeddings ||
+      params.logprob_token_ids.defined() ||
+      params.frequency_penalties.defined() ||
+      params.presence_penalties.defined() ||
+      params.repetition_penalties.defined() || params.filter_mask.defined() ||
+      params.filter_bitmask.defined() || !params.sample_idxes.defined() ||
+      indices.numel() == 0 || indices.numel() != params.sample_idxes.numel() ||
+      !input.json_object_states.empty() ||
+      !options_.synthetic_acceptance_rates().empty()) {
+    return {};
+  }
+  auto* python = dynamic_cast<PyCausalLM*>(model_.get());
+  if (python == nullptr) {
+    return {};
+  }
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  py::object greedy =
+      py::getattr(python->python_model(), "tp_greedy_tokens", py::none());
+  if (greedy.is_none()) {
+    return {};
+  }
+  selected_hidden =
+      hidden.index_select(0, indices.to(hidden.device(), torch::kLong));
+  return greedy(selected_hidden).cast<torch::Tensor>();
+}
+
 void WorkerImpl::synchronize_sampled_tokens_for_schedule_overlap(
     torch::Tensor& tokens,
     const SamplingParameters& sampling_params) {
@@ -1420,11 +1465,12 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
   const ModelArgs& args = context_.get_model_args();
   const bool is_python_model = ModelConfig::is_python_model_impl(
       ModelConfig::get_instance().model_impl());
-  const bool is_qwen_target = is_qwen3_5_target_model_type(args.model_type());
-  reads_distinct_state = (is_python_model && is_glm5_next_target_model(args) &&
-                          params.meta.batch_forward_type.no_decode() &&
-                          !params.has_verification_queries()) ||
-                         is_qwen_target;
+  const bool gdn_reads_distinct_state =
+      is_qwen3_5_target_model_type(args.model_type()) ||
+      (is_python_model && is_qwen4_moe_target_model_type(args.model_type()));
+  reads_distinct_state = gdn_reads_distinct_state ||
+                         (is_python_model && is_glm5_next_target_model(args) &&
+                          is_prefill && !params.has_verification_queries());
 #elif defined(USE_MLU)
   const auto& args = context_.get_model_args();
   reads_distinct_state = args.model_type() == "qwen4_exp" ||

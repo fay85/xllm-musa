@@ -55,6 +55,19 @@ def test_deepseek_v4_mtp_registry_entries(
 def test_python_v2_registry_selects_independent_model_classes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
 
+    from xllm.python_v2.platforms.npu.models.qwen4_moe import Qwen4Stage
+
+    for name in ("qwen4_moe_text", "qwen4_moe", "qwen4_moe_mtp"):
+        stage = registry.get_model_class(name, "python_v2")
+        assert issubclass(stage, Qwen4Stage)
+        if name == "qwen4_moe":
+            assert stage.cache_multimodal_embeddings
+        with pytest.raises(KeyError, match="not registered"):
+            registry.get_model_class(name, "python")
+    for alias in ("Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration"):
+        with pytest.raises(KeyError, match="not registered"):
+            registry.get_model_class(alias, "python")
+
     assert (
         registry.get_model_class("qwen3_5_text", "python_v2").__module__
         == "xllm.python_v2.platforms.npu.models.qwen3_5"

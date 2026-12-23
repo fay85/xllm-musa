@@ -23,6 +23,7 @@ from typing import Any, Protocol, TypeVar, cast
 import torch
 import torch.nn as nn
 
+from scripts.logger import logger
 from xllm.python_v2.model_executor.execution_context import (
     ExecutionMetadataBuilder,
     can_execute_graph,
@@ -179,6 +180,7 @@ class AclGraphRunner:
         self._dp_size = int(config.model_config.get("dp_size", 1))
         self._dp_rank = int(config.model_config.get("dp_rank", 0))
         self._capture = capture or self._capture_npu
+        self._capture_input = getattr(model, "graph_capture_input", None)
         self._warmup_input_provider = model if isinstance(model, GraphWarmupInputProvider) else None
         self._entries: dict[tuple[object, ...], _GraphEntry] = {}
         self.last_graph_rows: int | None = None
@@ -271,6 +273,8 @@ class AclGraphRunner:
         return key, rows
 
     def _capture_entry(self, inputs: ModelInput, key: tuple[object, ...], rows: int) -> _GraphEntry:
+        if self._capture_input is not None:
+            inputs = self._capture_input(inputs)
         batch = inputs.input_batch
         tensors = (inputs.input_ids, inputs.positions, inputs.input_embedding)
         static = tuple(None if value is None else value.new_zeros((rows, *value.shape[1:])) for value in tensors)
@@ -317,6 +321,12 @@ class AclGraphRunner:
             capture_context.resources or {},
         )
         self._entries[key] = entry
+        logger.info(
+            "Captured NPU graph for %s with %d rows (query width %d)",
+            type(self.model).__name__,
+            rows,
+            self.config.query_width,
+        )
         return entry
 
     def _warmup_input(self, inputs: ModelInput) -> ModelInput | None:
@@ -334,6 +344,16 @@ class AclGraphRunner:
         if warmup_input is None:
             raise RuntimeError("Graph warmup input is not available")
         key, rows = self._entry_spec(warmup_input)
+        # Target warmup schedules one row per draft request. The first live
+        # draft can also repair a preceding row. Cover larger draft buckets
+        # with the same masked capture input before serving requests.
+        if self._capture_input is not None and self.config.model_config.get("is_draft_engine"):
+            for capacity in reversed(self.config.graph_capture_sizes):
+                if capacity <= rows:
+                    break
+                draft_key = (capacity, *key[1:])
+                if draft_key not in self._entries:
+                    self._capture_entry(warmup_input, draft_key, capacity)
         entry = self._entries.get(key)
         if entry is None:
             entry = self._capture_entry(warmup_input, key, rows)
@@ -342,13 +362,14 @@ class AclGraphRunner:
 
     def can_replay(self, inputs: ModelInput) -> bool:
         key, _ = self._entry_spec(inputs)
-        return self._agree(key in self._entries)
+        return self._agree(key in self._entries or self._capture_input is not None)
 
     def reset_graphs(self) -> None:
         # The update stream can still be consuming the task handles and
         # persistent buffers owned by these entries.  Do not tear them down
         # until all device work has quiesced.
-        torch.npu.synchronize()
+        if self.config.device.type == "npu":
+            torch.npu.synchronize()
         for entry in self._entries.values():
             reset = getattr(entry.graph, "reset", None)
             if callable(reset):
@@ -363,7 +384,9 @@ class AclGraphRunner:
         key, rows = self._entry_spec(inputs)
         entry = self._entries.get(key)
         if entry is None:
-            raise RuntimeError("Graph entry is not warmed up for the current input shape")
+            if self._capture_input is None:
+                raise RuntimeError("Graph entry is not warmed up for the current input shape")
+            entry = self._capture_entry(inputs, key, rows)
         self._update(entry.inputs, entry.contexts, inputs)
         self._replay(entry)
         self.last_graph_rows = rows
