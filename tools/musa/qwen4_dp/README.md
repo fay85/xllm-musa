@@ -14,7 +14,7 @@ PORT_BASE=27100 bash "$D/start.sh"
 
 build.sh 的 prepare.sh 根据校验和向 Mooncake 和 minja 源码应用补丁。它不会重新安装 vcpkg。build_service.sh 在 build/musa4310/service 中以固定版本源码和构建图为基础编译服务，运行 10 项定向校验后安装。服务与两个 worker 组都从 build/musa4310 取二进制，无需历史 overlay 对象。外部模型和已有算子库仍是运行依赖。安装新文件后须重启相应服务才能生效。
 
-默认 1P(DP5)1D(DP3)，P 用卡 0、1、2、4、5，D 用卡 3、6、7。设置 TOPOLOGY=2+2 可仅使用 0 至 3 卡。默认端口 25100。启动脚本独占 qwen4-state/start.lock，前台运行，Ctrl-C 停止本次启动的进程。等待 READY 后发请求。日志在 /workspace/qwen4-state/current/logs。启动脚本检查两个 worker 组入口、router 和 coordinator 的 LinkInstance 以及 /readyz。
+默认 1P(DP5)1D(DP3)，P 用卡 0、1、2、4、5，D 用卡 3、6、7。设置 TOPOLOGY=3+1 或 TOPOLOGY=2+2 可仅使用 0 至 3 卡（可用 PREFILL_GPUS=4,5,6 DECODE_GPUS=7 指定其他四卡）；3+1 默认 PREFILL_HOST_BLOCKS_FACTOR=2、DECODE_LINEAR_SLOTS=24、DECODE_MAX_SEQS=24。默认端口 25100。启动脚本独占 qwen4-state/start.lock，前台运行，Ctrl-C 停止本次启动的进程。等待 READY 后发请求。日志在 /workspace/qwen4-state/current/logs。启动脚本检查两个 worker 组入口、router 和 coordinator 的 LinkInstance 以及 /readyz。
 
 默认双侧前缀缓存、MTP K=2、Prefill piecewise graph、FA3 Decode 8 splits、官方模板和 qwen3_coder 解析器。同机 PD 固定使用 MTLink，Mooncake 通过 musaMemcpyBatchAsync 拉取 KV。启动器强制选择 MUSA IPC，不会根据 HCA 数量切换至 RDMA。KV_DIAGNOSTICS=1 记录槽位和传输诊断。PROMPT_PROBE=1 会记录输入末尾及首个输出的 token ID，只供本地授权诊断，日志按请求数据保护。
 

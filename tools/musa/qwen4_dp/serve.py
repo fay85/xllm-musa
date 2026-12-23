@@ -12,11 +12,33 @@ FENCED = Path("/workspace/dp/fenced")
 BUNDLE = Path("/export/xllm_qwen38_pd_upgrade")
 MODEL_ID = "Qwen4-35B-A3B-FP8"
 MODEL = Path("/mnt/nfs_shared/models") / MODEL_ID
-GPUS = {"prefill": [0, 1, 2, 4, 5], "decode": [3, 6, 7]}
-if os.environ.get("TOPOLOGY", "5+3") == "2+2":
+TOPOLOGY = os.environ.get("TOPOLOGY", "5+3")
+if TOPOLOGY == "5+3":
+    GPUS = {"prefill": [0, 1, 2, 4, 5], "decode": [3, 6, 7]}
+elif TOPOLOGY == "3+1":
+    GPUS = {"prefill": [0, 1, 2], "decode": [3]}
+elif TOPOLOGY == "2+2":
     GPUS = {"prefill": [0, 1], "decode": [2, 3]}
-elif os.environ.get("TOPOLOGY", "5+3") != "5+3":
-    raise ValueError("Use TOPOLOGY=5+3 or 2+2")
+else:
+    raise ValueError("Use TOPOLOGY=5+3, 3+1, or 2+2")
+if os.getenv("PREFILL_GPUS") or os.getenv("DECODE_GPUS"):
+    def _parse_gpus(name, fallback):
+        raw = os.getenv(name)
+        if not raw:
+            return fallback
+        vals = [int(x.strip()) for x in raw.split(",") if x.strip()]
+        if not vals or len(vals) != len(set(vals)) or any(v < 0 for v in vals):
+            raise ValueError(f"Invalid {name}={raw!r}")
+        return vals
+    GPUS = {
+        "prefill": _parse_gpus("PREFILL_GPUS", GPUS["prefill"]),
+        "decode": _parse_gpus("DECODE_GPUS", GPUS["decode"]),
+    }
+    if set(GPUS["prefill"]) & set(GPUS["decode"]):
+        raise ValueError(f"Overlapping PREFILL_GPUS/DECODE_GPUS: {GPUS}")
+    expected = tuple(int(x) for x in TOPOLOGY.split("+"))
+    if (len(GPUS["prefill"]), len(GPUS["decode"])) != expected:
+        raise ValueError(f"GPU counts {GPUS} do not match TOPOLOGY={TOPOLOGY}")
 BASE = int(os.environ.get("PORT_BASE", "25100"))
 HOST = str(
     ipaddress.IPv4Address(
@@ -178,7 +200,7 @@ def worker(role, idx, gpu, common_env):
             "--max_memory_utilization=0.85",
             "--enable_prefill_piecewise_graph=true",
             "--musa_prefill_graph_max_entries=8",
-            "--host_blocks_factor=6",
+            f"--host_blocks_factor={os.getenv('PREFILL_HOST_BLOCKS_FACTOR', '2' if TOPOLOGY == '3+1' else '6')}",
             "--max_cache_size=25769803776",
             "--max_linear_state_cache_slots=128",
             "--max_tokens_per_chunk_for_prefill=2048",
@@ -197,9 +219,9 @@ def worker(role, idx, gpu, common_env):
         args += [
             "--enable_prefix_cache=" + os.getenv("DECODE_CACHE", "true"),
             "--max_cache_size=19327352832",
-            "--max_linear_state_cache_slots=16",
+            f"--max_linear_state_cache_slots={os.getenv('DECODE_LINEAR_SLOTS', '24' if TOPOLOGY == '3+1' else '16')}",
             "--max_tokens_per_chunk_for_prefill=10240",
-            f"--max_seqs_per_batch={len(GPUS['decode'])*12}",
+            f"--max_seqs_per_batch={os.getenv('DECODE_MAX_SEQS', str(max(24, len(GPUS['decode'])*12)) if TOPOLOGY == '3+1' else str(len(GPUS['decode'])*12))}",
             "--max_encoder_cache_size=0",
         ]
     return args, env
