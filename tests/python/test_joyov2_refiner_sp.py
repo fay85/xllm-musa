@@ -30,6 +30,112 @@ def joyov2_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return joyo_v2
 
 
+def test_mega_moe_ec_checkpoint_reload(joyov2_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.kernels_npu.moe import pack_expert_weight_nz
+
+    monkeypatch.setattr(joyov2_module.kernels, "pack_expert_weight_nz", pack_expert_weight_nz, raising=False)
+    weights = {
+        "gate.weight": torch.randn(16, 32),
+        "experts.w1": torch.randn(16, 32, 32),
+        "experts.w2": torch.randn(16, 32, 16),
+        "shared_expert.w1.weight": torch.randn(64, 32),
+        "shared_expert.w2.weight": torch.randn(32, 32),
+        "shared_expert.gate.weight": torch.randn(1, 32),
+    }
+    shard = SimpleNamespace(has=weights.__contains__, get_tensor=weights.__getitem__)
+    for nz in (False, True):
+        ff = joyov2_module.JoyOV2MoEFeedForward(32, 16, 16, 0.125, 32, 1.0, expert_weight_nz=nz, mega_moe_ec_ep=2)
+        ff.bfloat16()
+        ff.load_weights([shard], 0, 1)
+        gate = torch.nn.functional.pad(weights["shared_expert.gate.weight"].bfloat16(), (0, 0, 0, 15))
+        expected = pack_expert_weight_nz(gate.unsqueeze(0))[0] if nz else gate
+        assert torch.equal(ff.shared_gate.weight, expected)
+        saved = [p.detach().clone() for p in ff.parameters()]
+        ff.load_weights([shard], 0, 1)
+        assert all(torch.equal(a, b) for a, b in zip(saved, ff.parameters(), strict=True))
+        original = weights.pop("shared_expert.gate.weight")
+        weights["gate.weight"].neg_()
+        with pytest.raises(RuntimeError, match="shared_expert.gate"):
+            ff.load_weights([shard], 0, 1)
+        assert all(torch.equal(a, b) for a, b in zip(saved, ff.parameters(), strict=True))
+        weights["shared_expert.gate.weight"] = original
+        ff._mega_moe_ec_rolling = True
+        with pytest.raises(RuntimeError, match="rolling slots"):
+            ff.load_weights([shard], 0, 1)
+
+
+def test_mega_moe_ec_topology(joyov2_module: ModuleType) -> None:
+    validate = joyov2_module._validate_mega_moe_ec_topology
+    # A standalone host may lack SuperPod IDs but must have distinct physical devices.
+    validate([[-1, -1, -1, 0, 17], [-1, -1, -1, 1, 17]], 2)
+    with pytest.raises(RuntimeError, match="server"):
+        validate([[-1, -1, -1, 0, 17], [-1, -1, -1, 1, 18]], 2)
+    with pytest.raises(RuntimeError, match="server"):
+        validate([[2, 1, -1, 0, 17], [3, 2, -1, 1, 17]], 2)
+    with pytest.raises(RuntimeError, match="SuperPod"):
+        validate([[2, 1, 0, 0, 17], [3, 1, 1, 1, 17]], 1)
+    with pytest.raises(RuntimeError, match="physical NPU"):
+        validate([[2, 1, 0, 0, 17], [2, 1, 0, 0, 17]], 2)
+    with pytest.raises(RuntimeError, match="host-local"):
+        validate([[2, 1, 0, 0, 17], [2, 2, 1, 1, 18]], 2)
+
+
+@torch.no_grad()
+def test_mega_moe_ec_peer_failure_and_reset(joyov2_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from contextlib import ExitStack
+    from threading import Lock
+    from unittest.mock import Mock
+
+    j = joyov2_module
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    monkeypatch.setattr(j.collectives, "named_group", lambda *_: group)
+    model = SimpleNamespace(
+        training=False,
+        sp_size=2,
+        sp_group="dit_sp",
+        top_p=0.5,
+        routed_scaling_factor=1.0,
+        use_mega_moe_ec=True,
+        _mega_moe_ec_shape=(2, 16, 32, 16, 32),
+        _mega_moe_ec_nz=True,
+        _mega_moe_ec_lock=Lock(),
+        _mega_moe_ec_group=group,
+        _mega_moe_ec_window=None,
+    )
+    ids = torch.zeros(4, dtype=torch.long)
+    mix = j.AttentionMeta((4,), ids, 2, ids, ids, (0, 4))
+    meta = j.PackedAttentionMeta(mix, mix, None, mix)
+    window = SimpleNamespace(missing_peer=-1, close=Mock())
+    mismatch = True
+
+    def reduce(values: torch.Tensor, **kwargs: object) -> None:
+        values[0] = 1  # Another rank requested a rebuild.
+        if mismatch:
+            values[1] += 1
+
+    def gather(output: torch.Tensor, local: torch.Tensor, **kwargs: object) -> None:
+        output.copy_(local.new_tensor([-1, 0]))  # Only the other rank lacks a mapping.
+
+    def open_window(*args: object) -> object:
+        agree = args[-2]
+        assert callable(agree) and agree((2, 16, 16, 1024), False)
+        return window
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
+    api = SimpleNamespace(open=open_window)
+    monkeypatch.setitem(sys.modules, "xllm_runtime", SimpleNamespace(MegaMoEECWindow=api))
+    prepare = j.JoyOV2Transformer3DModel.prepare_mega_moe_ec
+    with pytest.raises(RuntimeError, match="same model"), ExitStack() as stack:
+        prepare(model, meta, stack)
+    mismatch = False
+    with pytest.raises(RuntimeError, match="rank 1 to peer 0"), ExitStack() as stack:
+        prepare(model, meta, stack)
+    window.close.assert_called_once()
+    assert model._mega_moe_ec_window is None
+
+
 def test_ulysses_rejects_kv_heads_not_divisible_by_sp(
     joyov2_module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:

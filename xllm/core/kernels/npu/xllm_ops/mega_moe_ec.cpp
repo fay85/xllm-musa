@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Own the request's SHMEM window and launch the three EC kernels on xLLM's
+// Own the model's SHMEM window and launch the three EC kernels on xLLM's
 // current NPU stream.
 #include <pybind11/pybind11.h>
 
@@ -121,8 +121,7 @@ aclTensor* nd_view(void* data, aclDataType dtype, torch::IntArrayRef shape) {
   return view;
 }
 
-// SHMEM admits one active window per process. The Python request owns it.
-// The three kernels borrow it only while holding this lock.
+// One model owns the symmetric heap. Only an active request may launch kernels.
 std::mutex window_mutex;
 
 class Window final {
@@ -149,13 +148,36 @@ class Window final {
     return true;
   }
 
-  static std::unique_ptr<Window> open(const Geometry& shape,
+  // Report failed queries to every rank before any rank enters SHMEM init.
+  static std::array<int64_t, 4> topology() {
+    const auto device = c10_npu::getCurrentNPUStream().device_index();
+    const auto query = [device](aclrtDevAttr attr) -> int64_t {
+      int64_t value = -1;
+      if (aclrtGetDeviceInfo(device, attr, &value) != ACL_SUCCESS ||
+          value == UINT32_MAX) {
+        return -1;
+      }
+      return value;
+    };
+    int32_t physical = -1;
+    if (aclrtGetPhyDevIdByLogicDevId(device, &physical) != ACL_SUCCESS) {
+      physical = -1;
+    }
+    return {query(ACL_DEV_ATTR_SUPER_POD_ID),
+            query(ACL_DEV_ATTR_SUPER_POD_SERVER_ID),
+            query(ACL_DEV_ATTR_SUPER_POD_DEVICE_ID),
+            physical};
+  }
+
+  static std::shared_ptr<Window> open(const Geometry& shape,
                                       uint32_t tokens,
                                       uint32_t capacity,
                                       float scale,
                                       bool nz,
                                       int32_t rank,
                                       uint32_t edp,
+                                      const std::shared_ptr<Window>& cached,
+                                      const py::function& agree,
                                       const py::function& exchange) {
     auto request = model(shape);
     request.validTokens = tokens;
@@ -169,10 +191,50 @@ class Window final {
     const int32_t ep = static_cast<int32_t>(request.epSize);
     const int32_t world = ep * static_cast<int32_t>(edp);
     TORCH_CHECK_VALUE(rank >= 0 && rank < world, "Invalid MegaMoE EC rank");
+    const auto stream = c10_npu::getCurrentNPUStream();
+    const auto offsets = py::make_tuple(
+        layout.rows, layout.stride, layout.pitch, layout.windowBytes);
+    bool needs_heap = true;
+    if (cached) {
+      py::gil_scoped_release release;
+      std::lock_guard<std::mutex> lock(window_mutex);
+      if (active_ == cached.get()) {
+        TORCH_CHECK_VALUE(!cached->in_use_, "MegaMoE EC window is busy");
+        TORCH_CHECK_VALUE(
+            stream.device_index() == cached->stream_->device_index(),
+            "MegaMoE EC window cannot migrate between devices");
+        // The agreement collective must follow the old stream on every rank.
+        if (cached->stream_ != stream) {
+          cached->drain();
+        }
+        needs_heap = cached->rank_ != rank || cached->edp_ != edp ||
+                     cached->request_.epSize != request.epSize ||
+                     cached->weight_nz_ != nz ||
+                     layout.windowBytes > cached->allocated_bytes_;
+      }
+    }
+    const bool rebuild = agree(offsets, needs_heap).cast<bool>();
+    if (cached && !rebuild) {
+      std::lock_guard<std::mutex> lock(window_mutex);
+      TORCH_CHECK_VALUE(
+          !needs_heap && active_ == cached.get() && !cached->in_use_,
+          "MegaMoE EC window is incompatible, closed or busy");
+      cached->stream_ = stream;
+      cached->request_ = request;
+      cached->layout_ = layout;
+      cached->in_use_ = true;
+      return cached;
+    }
+    if (cached) {
+      py::gil_scoped_release release;
+      cached->close();
+    }
     // Reserve before the collective. Never hold a native mutex across Python.
-    auto owner = std::make_unique<Window>();
+    auto owner = std::make_shared<Window>();
     {
       std::lock_guard<std::mutex> lock(window_mutex);
+      TORCH_CHECK_VALUE(!orphaned_,
+                        "An unclosed SHMEM session requires worker restart");
       TORCH_CHECK_VALUE(!active_, "MegaMoE EC window already active");
       active_ = owner.get();
     }
@@ -182,24 +244,27 @@ class Window final {
       CHECK_EQ(api.unique_id(&id), 0);
     }
     const auto wire = py::bytes(reinterpret_cast<const char*>(&id), sizeof(id));
-    const auto offsets = py::make_tuple(
-        layout.rows, layout.stride, layout.pitch, layout.windowBytes);
-    const auto uid = exchange(wire, offsets).cast<std::string>();
+    const auto uid = exchange(wire).cast<std::string>();
     TORCH_CHECK_VALUE(uid.size() == sizeof(id), "Invalid SHMEM unique ID");
     std::memcpy(&id, uid.data(), sizeof(id));
 
     py::gil_scoped_release release;
     std::lock_guard<std::mutex> lock(window_mutex);
-    const auto stream = c10_npu::getCurrentNPUStream();
     owner->request_ = request;
     owner->layout_ = layout;
+    owner->allocated_bytes_ = layout.windowBytes;
     owner->weight_nz_ = nz;
     aclshmemx_init_attr_t attr{};
     attr.option_attr.data_op_engine_type = ACLSHMEM_DATA_OP_MTE;
     CHECK_EQ(api.set_args(
                  rank, world, layout.windowBytes + kHeapReserve, &id, &attr),
              0);
-    CHECK_EQ(api.init(ACLSHMEMX_INIT_WITH_UNIQUEID, &attr), 0);
+    const auto status = api.init(ACLSHMEMX_INIT_WITH_UNIQUEID, &attr);
+    TORCH_CHECK_VALUE(status == 0,
+                      "MegaMoE EC SHMEM MTE init failed on rank ",
+                      rank,
+                      " with status ",
+                      status);
     owner->stream_ = stream;
     owner->rank_ = rank;
     owner->edp_ = edp;
@@ -217,12 +282,22 @@ class Window final {
     owner->window_ = static_cast<uint8_t*>(api.allocate(layout.windowBytes));
     CHECK(owner->window_ != nullptr)
         << "SHMEM allocation failed for " << layout.windowBytes << " bytes";
-    for (int32_t peer = 0; peer < world; ++peer) {
-      CHECK(api.ptr(owner->window_, peer) != nullptr)
-          << "Missing SHMEM mapping for rank " << peer;
-    }
     CHECK_NE(api.sync(), 0);
+    // Report failures without unwinding locally: SHMEM free is collective.
+    for (int32_t peer = 0; peer < world; ++peer) {
+      if (!api.ptr(owner->window_, peer)) {
+        owner->missing_peer_ = peer;
+        break;
+      }
+    }
+    owner->in_use_ = owner->missing_peer_ < 0;
     return owner;
+  }
+
+  void finish() {
+    std::lock_guard<std::mutex> lock(window_mutex);
+    // K3 fences its peer reads. Reuse on the same stream needs no host wait.
+    in_use_ = false;
   }
 
   void close() {
@@ -230,12 +305,9 @@ class Window final {
     if (active_ != this) {
       return;
     }
-    active_ = nullptr;
+    int32_t status = 0;
     if (stream_) {
-      // Submit pending torch_npu work before waiting for the last device read
-      // from SHMEM. Only drain the queue once, when closing the request.
-      CHECK_EQ(aclrtSynchronizeStream(stream_->stream(/*need_empty=*/true)),
-               ACL_SUCCESS);
+      drain();
       if (replicas_ != ACLSHMEM_TEAM_INVALID) {
         comm().destroy(replicas_);
       }
@@ -245,14 +317,30 @@ class Window final {
       if (window_) {
         comm().release(window_);
       }
-      CHECK_EQ(comm().finalize(), 0);
+      window_ = nullptr;
+      status = comm().finalize();
+      stream_.reset();
+    }
+    active_ = nullptr;
+    in_use_ = false;
+    allocated_bytes_ = 0;
+    orphaned_ = status != 0;
+    TORCH_CHECK_VALUE(
+        status == 0, "MegaMoE EC SHMEM finalize failed: ", status);
+  }
+
+  ~Window() {
+    // GC and interpreter shutdown are not collective. Never touch ACL here.
+    std::lock_guard<std::mutex> lock(window_mutex);
+    if (active_ == this) {
+      active_ = nullptr;
+      orphaned_ = orphaned_ || stream_.has_value();
     }
   }
-  ~Window() { close(); }
 
   static const Window& current() {
     const auto stream = c10_npu::getCurrentNPUStream();
-    TORCH_CHECK_VALUE(active_ && active_->window_ && active_->stream_ == stream,
+    TORCH_CHECK_VALUE(active_ && active_->in_use_ && active_->stream_ == stream,
                       "MegaMoE EC requires its active request stream");
     return *active_;
   }
@@ -314,9 +402,21 @@ class Window final {
   int64_t edp_ = 1;
   aclshmem_team_t team_ = ACLSHMEM_TEAM_WORLD;
   int64_t weight_nz_ = 0;
+  int32_t missing_peer_ = -1;
 
  private:
+  void drain() const {
+    const auto status =
+        aclrtSynchronizeStream(stream_->stream(/*need_empty=*/true));
+    TORCH_CHECK_VALUE(status == ACL_SUCCESS,
+                      "MegaMoE EC stream synchronization failed: ",
+                      status);
+  }
+
   static inline Window* active_ = nullptr;
+  static inline bool orphaned_ = false;
+  uint64_t allocated_bytes_ = 0;
+  bool in_use_ = false;
   aclshmem_team_t replicas_ = ACLSHMEM_TEAM_INVALID;
   uint8_t* window_ = nullptr;
   std::optional<c10_npu::NPUStream> stream_;
@@ -324,9 +424,12 @@ class Window final {
 }  // namespace
 
 void bind_mega_moe_ec_window(py::module_& module) {
-  py::class_<Window>(module, "MegaMoEECWindow")
+  py::class_<Window, std::shared_ptr<Window>>(module, "MegaMoEECWindow")
       .def_static("supports", &Window::supports)
+      .def_static("topology", &Window::topology)
       .def_static("open", &Window::open)
+      .def_readonly("missing_peer", &Window::missing_peer_)
+      .def("finish", &Window::finish, py::call_guard<py::gil_scoped_release>())
       .def("close", &Window::close, py::call_guard<py::gil_scoped_release>());
 }
 #else

@@ -116,6 +116,12 @@ class DiTPipelineExecutor:
     def create(cls, config: dict) -> DiTPipelineExecutor:
         return cls(config)
 
+    def close(self) -> None:
+        """Collectively release model communication resources before process-group teardown."""
+        transformer = getattr(self.pipeline, "transformer", None)
+        if getattr(transformer, "use_mega_moe_ec", False):
+            transformer.close_mega_moe_ec()
+
     @torch.inference_mode()
     def execute(self, request: DiTForwardInput) -> DiTForwardOutput:
         """Pass one bound C++ request to the pipeline without a dict conversion."""
