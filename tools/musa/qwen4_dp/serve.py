@@ -98,6 +98,7 @@ def environment():
         FLASHINFER_OPS_PATH=str(ROOT / "ops"),
         XLLM_QWEN4_FUSED_PLE="0",
         XLLM_QWEN4_FAST_PD_PLE=os.getenv("XLLM_QWEN4_FAST_PD_PLE", "0"),
+        XLLM_QWEN4_ASYNC_PLE=os.getenv("XLLM_QWEN4_ASYNC_PLE", "0"),
         XLLM_QWEN4_HC_FUSED_MAX_ROWS="8",
         XLLM_PREFILL_SEND_THREADS="4",
     )
@@ -194,6 +195,7 @@ def worker(role, idx, gpu, common_env):
             XLLM_QWEN4_DP_KEEP_ONE=os.getenv("DP_KEEP", "1"),
             XLLM_QWEN4_DP_SCORE=os.getenv("DP_SCORE", "1"),
             XLLM_QWEN4_ASYNC_PREFILL_DP=os.getenv("DP_ASYNC", "1"),
+            XLLM_QWEN4_DP_BALANCE_IDLE=os.getenv("XLLM_QWEN4_DP_BALANCE_IDLE", "1"),
             XLLM_QWEN4_DP_B2=os.getenv("DP_B2", "1"),
             XLLM_QWEN4_DP_PREFIX_WAIT_MS=os.getenv("DP_WAIT", "1200"),
             XLLM_GDN_SINGLEPASS_CKPT="0",
