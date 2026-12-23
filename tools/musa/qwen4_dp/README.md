@@ -16,7 +16,7 @@ build.sh 的 prepare.sh 根据校验和向 Mooncake 和 minja 源码应用补丁
 
 默认 1P(DP5)1D(DP3)，P 用卡 0、1、2、4、5，D 用卡 3、6、7。设置 TOPOLOGY=2+2 可仅使用 0 至 3 卡。默认端口 25100。启动脚本独占 qwen4-state/start.lock，前台运行，Ctrl-C 停止本次启动的进程。等待 READY 后发请求。日志在 /workspace/qwen4-state/current/logs。启动脚本检查两个 worker 组入口、router 和 coordinator 的 LinkInstance 以及 /readyz。
 
-默认双侧前缀缓存、MTP K=2、Prefill piecewise graph、FA3 Decode 8 splits、官方模板和 qwen3_coder 解析器。TRANSPORT=mtlink 强制 MUSA IPC，TRANSPORT=auto 使用 Mooncake 的设备探测。不同传输或 Decode 缓存策略须单独标注。KV_DIAGNOSTICS=1 记录槽位和传输诊断。PROMPT_PROBE=1 会记录输入末尾及首个输出的 token ID，只供本地授权诊断，日志按请求数据保护。
+默认双侧前缀缓存、MTP K=2、Prefill piecewise graph、FA3 Decode 8 splits、官方模板和 qwen3_coder 解析器。默认 TRANSPORT=mtlink 强制 MUSA IPC，使用 musaMemcpyBatchAsync，关闭实验性的 XLLM_MUSA_PD_IPC_ROWS。TRANSPORT=auto 使用 Mooncake 的设备探测。不同传输或 Decode 缓存策略须单独标注。KV_DIAGNOSTICS=1 记录槽位和传输诊断。PROMPT_PROBE=1 会记录输入末尾及首个输出的 token ID，只供本地授权诊断，日志按请求数据保护。
 
 ### PLE 诊断
 

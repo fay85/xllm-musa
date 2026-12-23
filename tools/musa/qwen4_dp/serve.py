@@ -81,7 +81,9 @@ def environment():
         raise ValueError("Choose mtlink or auto")
     if mode == "mtlink":
         env["MC_FORCE_MUSA"] = "1"
-        env["XLLM_MUSA_PD_IPC_ROWS"] = os.getenv("XLLM_MUSA_PD_IPC_ROWS", "1")
+        # The custom row kernel can perturb concurrent HC graph results on MUSA 4.3.10.
+        # Keep peer IPC and let Mooncake use musaMemcpyBatchAsync.
+        env["XLLM_MUSA_PD_IPC_ROWS"] = os.getenv("XLLM_MUSA_PD_IPC_ROWS", "0")
     else:
         env.pop("MC_FORCE_MUSA", None)
     return env
