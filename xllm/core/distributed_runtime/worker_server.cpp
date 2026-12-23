@@ -480,6 +480,9 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   LoadConfig::get_instance().append_config_json(worker_config);
   MultimodalConfig::get_instance().append_config_json(worker_config);
   ModelConfig::get_instance().append_config_json(worker_config);
+  if (!ModelConfig::get_instance().model().empty()) {
+    worker_config["model"] = ModelConfig::get_instance().model();
+  }
   KVCacheConfig::get_instance().append_config_json(worker_config);
   SchedulerConfig::get_instance().append_config_json(worker_config);
   ServiceConfig::get_instance().append_config_json(worker_config);

@@ -108,16 +108,28 @@ class Dsv41MusaCustomAllReduce final {
   bool disable_custom_ar_ = false;
   bool enabled_ = false;
   bool enable_tp_allreduce_ = false;
-  bool allow_custom_ar_in_graph_ = false;
   bool enable_graph_two_shot_ = false;
   bool fully_connected_ = true;
-  int64_t max_size_bytes_ = 8 * 1024 * 1024;
+  int64_t max_size_bytes_ = 32 * 1024 * 1024;
+  int32_t agreed_mp_count_ = 56;
   int64_t custom_ar_handle_ = 0;
   std::vector<int64_t> meta_ptrs_;
   std::vector<int64_t> buffer_ptrs_;
   torch::Tensor rank_data_;
   int64_t graph_capture_generation_ = 0;
 };
+
+// Detects DeepSeek-V4 / V4.1 checkpoints from config.json model_type (even on
+// 1P1D Prefill nodes that omit speculative decoding config), falling back to
+// SpeculativeConfig when the model directory is unavailable.
+bool should_use_dsv41_custom_all_reduce();
+
+// Selects Dsv41MusaCustomAllReduce vs MusaCustomAllReduce and verifies
+// cross-rank consensus via store_ before either backend allocates IPC buffers.
+bool verify_and_select_dsv41_tp_custom_ar(
+    const c10::intrusive_ptr<c10d::Store>& store,
+    int32_t rank,
+    int32_t rank_size);
 
 std::optional<torch::Tensor> dsv41_allreduce_tp_custom(
     ProcessGroup* process_group,

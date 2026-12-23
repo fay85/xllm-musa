@@ -37,7 +37,18 @@ namespace xllm::kernel::musa::dsv41 {
 constexpr int32_t kMaxCustomCollectiveRanks = 16;
 constexpr int32_t kMaxBlocks = 512;
 constexpr int32_t kMaxThreadsPerBlock = 1024;
-inline constexpr int32_t kDefaultBlockLimit = 60;
+// Conservative fallback matching 56-MP S5000 parts when attribute query fails.
+inline constexpr int32_t kDefaultBlockLimit = 56;
+
+enum class IpcFlushMode : int32_t {
+  kNone = 0,
+  kBypassPre = 1,
+  kBypassPrePost = 2,
+  kSystemFence = 3,
+  kBypassPreOnly = 4,
+};
+inline constexpr int32_t kDefaultIpcFlushMode =
+    static_cast<int32_t>(IpcFlushMode::kSystemFence);
 
 #define DSV41_CUDACHECK(cmd)                                       \
   do {                                                             \
@@ -224,7 +235,7 @@ DSV41_DINLINE P ld_vec128_cv(const P* src) {
   return out;
 }
 
-template <int ngpus, int FlushMode = 2>
+template <int ngpus, int FlushMode = kDefaultIpcFlushMode>
 DSV41_DINLINE void barrier_at_start_release(const RankSignals& sg,
                                             Signal* self_sg,
                                             int32_t rank) {

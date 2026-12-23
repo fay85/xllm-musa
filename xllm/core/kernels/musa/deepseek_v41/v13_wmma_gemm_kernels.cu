@@ -34,30 +34,12 @@ limitations under the License.
 #include "core/kernels/musa/musa_fp8_quant_utils.cuh"
 #include "core/kernels/musa/musa_kernel_utils.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
-#include "core/util/env_var.h"
 
 namespace xllm::kernel::musa {
 
 using namespace v13_detail;
 
 namespace {
-
-int32_t gate_mp_count(const c10::Device& device) {
-  const int32_t index = device.index();
-  thread_local int32_t cached_index = -1;
-  thread_local int32_t cached_count = 0;
-  if (cached_index != index || cached_count == 0) {
-    int32_t count = 0;
-    if (musaDeviceGetAttribute(&count, musaDevAttrMultiProcessorCount, index) !=
-            musaSuccess ||
-        count <= 0) {
-      return 60;
-    }
-    cached_count = count;
-    cached_index = index;
-  }
-  return cached_count;
-}
 
 __device__ __forceinline__ uint16_t w5p_f32_to_bf16_raw(float f) {
   __mt_bfloat16 b = __float2bfloat16_rn(f);
@@ -1105,140 +1087,6 @@ __global__ void __launch_bounds__(256)
 
 template <int Warps, int NumM16, int TileM = (NumM16 == 1 ? 16 : 24)>
 __global__ void __launch_bounds__(Warps * 32)
-    w9j_hw_fp8_n64_bf16_kernel(const uint8_t* __restrict__ A_fp8,
-                               const float* __restrict__ A_sc,
-                               const uint8_t* __restrict__ W_fp8,
-                               const float* __restrict__ W_sc,
-                               c10::BFloat16* __restrict__ O,
-                               int32_t M,
-                               int32_t N,
-                               int32_t K) {
-  const int32_t n_base = static_cast<int32_t>(blockIdx.x) * 64;
-  const int32_t m_base = static_cast<int32_t>(blockIdx.z) * TileM;
-  const int32_t m_rem = min(TileM, M - m_base);
-  if (m_rem <= 0) return;
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t warp = tid >> 5;
-  const int32_t lane = tid & 31;
-  const int32_t k_blks = K >> 5;
-  const float* w_sc_row0 = W_sc + static_cast<int64_t>(n_base >> 5) * k_blks;
-  const float* w_sc_row1 = w_sc_row0 + k_blks;
-  const int32_t r_in16 = lane >> 3;
-  const int32_t col8 = lane & 7;
-
-  float acc0[NumM16][8], acc1[NumM16][8], acc2[NumM16][8], acc3[NumM16][8];
-#pragma unroll
-  for (int m = 0; m < NumM16; ++m) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      acc0[m][i] = 0.0f;
-      acc1[m][i] = 0.0f;
-      acc2[m][i] = 0.0f;
-      acc3[m][i] = 0.0f;
-    }
-  }
-  const int32_t zero_c[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-  for (int32_t ks = warp; ks < k_blks; ks += Warps) {
-    const float sw0 = __ldg(w_sc_row0 + ks);
-    const float sw1 = __ldg(w_sc_row1 + ks);
-    int32_t fb0[4], fb1[4], fb2[4], fb3[4];
-    w6m_ld_16x32_e4m3(
-        fb0, W_fp8 + static_cast<int64_t>(n_base + 0) * K + ks * 32, K);
-    w6m_ld_16x32_e4m3(
-        fb1, W_fp8 + static_cast<int64_t>(n_base + 16) * K + ks * 32, K);
-    w6m_ld_16x32_e4m3(
-        fb2, W_fp8 + static_cast<int64_t>(n_base + 32) * K + ks * 32, K);
-    w6m_ld_16x32_e4m3(
-        fb3, W_fp8 + static_cast<int64_t>(n_base + 48) * K + ks * 32, K);
-#pragma unroll
-    for (int m = 0; m < NumM16; ++m) {
-      int32_t fa[4], td[8];
-      w6m_ld_16x32_e4m3(
-          fa, A_fp8 + static_cast<int64_t>(m_base + m * 16) * K + ks * 32, K);
-      const int32_t mr = m_base + m * 16 + r_in16;
-      const float a0 = __ldg(A_sc + (mr + 0) * k_blks + ks);
-      const float a1 = __ldg(A_sc + (mr + 4) * k_blks + ks);
-      const float a2 = __ldg(A_sc + (mr + 8) * k_blks + ks);
-      const float a3 = __ldg(A_sc + (mr + 12) * k_blks + ks);
-      const float s00 = sw0 * a0, s01 = sw0 * a1, s02 = sw0 * a2,
-                  s03 = sw0 * a3;
-      const float s10 = sw1 * a0, s11 = sw1 * a1, s12 = sw1 * a2,
-                  s13 = sw1 * a3;
-
-      w6m_mma_e4m3_m16n16k32(td, fa, fb0, zero_c);
-      acc0[m][0] += __int_as_float(td[0]) * s00;
-      acc0[m][1] += __int_as_float(td[1]) * s00;
-      acc0[m][2] += __int_as_float(td[2]) * s01;
-      acc0[m][3] += __int_as_float(td[3]) * s01;
-      acc0[m][4] += __int_as_float(td[4]) * s02;
-      acc0[m][5] += __int_as_float(td[5]) * s02;
-      acc0[m][6] += __int_as_float(td[6]) * s03;
-      acc0[m][7] += __int_as_float(td[7]) * s03;
-
-      w6m_mma_e4m3_m16n16k32(td, fa, fb1, zero_c);
-      acc1[m][0] += __int_as_float(td[0]) * s00;
-      acc1[m][1] += __int_as_float(td[1]) * s00;
-      acc1[m][2] += __int_as_float(td[2]) * s01;
-      acc1[m][3] += __int_as_float(td[3]) * s01;
-      acc1[m][4] += __int_as_float(td[4]) * s02;
-      acc1[m][5] += __int_as_float(td[5]) * s02;
-      acc1[m][6] += __int_as_float(td[6]) * s03;
-      acc1[m][7] += __int_as_float(td[7]) * s03;
-
-      w6m_mma_e4m3_m16n16k32(td, fa, fb2, zero_c);
-      acc2[m][0] += __int_as_float(td[0]) * s10;
-      acc2[m][1] += __int_as_float(td[1]) * s10;
-      acc2[m][2] += __int_as_float(td[2]) * s11;
-      acc2[m][3] += __int_as_float(td[3]) * s11;
-      acc2[m][4] += __int_as_float(td[4]) * s12;
-      acc2[m][5] += __int_as_float(td[5]) * s12;
-      acc2[m][6] += __int_as_float(td[6]) * s13;
-      acc2[m][7] += __int_as_float(td[7]) * s13;
-
-      w6m_mma_e4m3_m16n16k32(td, fa, fb3, zero_c);
-      acc3[m][0] += __int_as_float(td[0]) * s10;
-      acc3[m][1] += __int_as_float(td[1]) * s10;
-      acc3[m][2] += __int_as_float(td[2]) * s11;
-      acc3[m][3] += __int_as_float(td[3]) * s11;
-      acc3[m][4] += __int_as_float(td[4]) * s12;
-      acc3[m][5] += __int_as_float(td[5]) * s12;
-      acc3[m][6] += __int_as_float(td[6]) * s13;
-      acc3[m][7] += __int_as_float(td[7]) * s13;
-    }
-  }
-
-  __shared__ float s_out[Warps][TileM][64];
-#pragma unroll
-  for (int m = 0; m < NumM16; ++m) {
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      const int32_t r = m * 16 + r_in16 + p * 4;
-      if (r < m_rem) {
-        s_out[warp][r][col8] = acc0[m][p * 2];
-        s_out[warp][r][col8 + 8] = acc0[m][p * 2 + 1];
-        s_out[warp][r][col8 + 16] = acc1[m][p * 2];
-        s_out[warp][r][col8 + 24] = acc1[m][p * 2 + 1];
-        s_out[warp][r][col8 + 32] = acc2[m][p * 2];
-        s_out[warp][r][col8 + 40] = acc2[m][p * 2 + 1];
-        s_out[warp][r][col8 + 48] = acc3[m][p * 2];
-        s_out[warp][r][col8 + 56] = acc3[m][p * 2 + 1];
-      }
-    }
-  }
-  __syncthreads();
-  for (int32_t idx = tid; idx < m_rem * 64; idx += Warps * 32) {
-    const int32_t r = idx >> 6;
-    const int32_t c = idx & 63;
-    float s = 0.0f;
-#pragma unroll
-    for (int w = 0; w < Warps; ++w) s += s_out[w][r][c];
-    O[static_cast<int64_t>(m_base + r) * N + n_base + c] = w5l_to_bf16(s);
-  }
-}
-
-template <int Warps, int NumM16, int TileM = (NumM16 == 1 ? 16 : 24)>
-__global__ void __launch_bounds__(Warps * 32)
     w6m_hw_fp8_n32_bf16_kernel(const uint8_t* __restrict__ A_fp8,
                                const float* __restrict__ A_sc,
                                const uint8_t* __restrict__ W_fp8,
@@ -1431,15 +1279,16 @@ int32_t v13_gate_split_k(int32_t requested, int32_t mp_count) {
   if (requested >= 0) {
     return requested;
   }
-  if (mp_count >= 60) {
+  if (mp_count >= kS5000FullMpCount) {
     return 10;
   }
-  return requested == -2 ? 9 : 4;
+  // K=5120 splits cleanly into 8 chunks of 640 on 56-MP parts.
+  return requested == -2 ? 9 : 8;
 }
 
 namespace {
 int64_t get_w9q_gate_max_m(const c10::Device& device) {
-  return gate_mp_count(device) >= 60 ? 128 : 48;
+  return get_musa_mp_count(device) >= kS5000FullMpCount ? 128 : 48;
 }
 
 bool is_aot_matrix_compatible(const torch::Tensor& input,
@@ -1502,10 +1351,7 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
   const auto* w_ptr =
       reinterpret_cast<const __mt_bfloat16*>(wc.data_ptr<c10::BFloat16>());
 
-  static const int w6r_gate_sk = []() {
-    const char* e = std::getenv("XLLM_DSV41_W6R_GATE_PAR_SPLITK");
-    return (e && e[0]) ? std::atoi(e) : 0;
-  }();
+  const int32_t split_k = v13_gate_split_k(-1, get_musa_mp_count(xc.device()));
   torch::Tensor weights = torch::empty({M, 6}, f32_opts);
   torch::Tensor indices = torch::empty({M, 6}, i64_opts);
   const bool has_vis = vision_bias.defined() && input_ids.defined();
@@ -1538,7 +1384,6 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
         int64_t{6},
         normalize,
         scale);
-    LOG_FIRST_N(INFO, 2) << "V41_W9Q_SQMMA_GATE_TOPK6_ACTIVE M=" << M;
     return {weights, indices};
   }
 
@@ -1611,10 +1456,6 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
 
   // The partial sums depend on the number of K partitions. Keep the same
   // accumulation order as native routing for each device class.
-  const int32_t split_k =
-      w6r_gate_sk < 0
-          ? v13_gate_split_k(w6r_gate_sk, gate_mp_count(xc.device()))
-          : w6r_gate_sk;
   if (split_k == 4) {
     launch_parallel(std::integral_constant<int32_t, 4>{});
   } else if (split_k == 5) {
@@ -1930,47 +1771,7 @@ torch::Tensor v13_w6m_hw_fp8_gemm_bf16(const torch::Tensor& a_fp8,
   const auto* w_ptr = reinterpret_cast<const uint8_t*>(w_fp8.data_ptr());
   const auto* ws_ptr = w_sc.data_ptr<float>();
   auto* o_ptr = out.data_ptr<c10::BFloat16>();
-  static const bool w9j_n64_ob = []() {
-    const char* e = std::getenv("XLLM_DSV41_W9J_FP8_N64");
-    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
-  }();
-  if (w9j_n64_ob && (N % 64) == 0) {
-    if (M <= 16) {
-      w9j_hw_fp8_n64_bf16_kernel<4, 1, 16>
-          <<<dim3(static_cast<uint32_t>(N / 64), 1u, 1u), 128, 0, stream>>>(
-              a_ptr,
-              as_ptr,
-              w_ptr,
-              ws_ptr,
-              o_ptr,
-              static_cast<int32_t>(M),
-              static_cast<int32_t>(N),
-              static_cast<int32_t>(K));
-    } else if (M <= 24) {
-      w9j_hw_fp8_n64_bf16_kernel<4, 2, 24>
-          <<<dim3(static_cast<uint32_t>(N / 64), 1u, 1u), 128, 0, stream>>>(
-              a_ptr,
-              as_ptr,
-              w_ptr,
-              ws_ptr,
-              o_ptr,
-              static_cast<int32_t>(M),
-              static_cast<int32_t>(N),
-              static_cast<int32_t>(K));
-    } else {
-      const uint32_t gz = static_cast<uint32_t>((M + 31) / 32);
-      w9j_hw_fp8_n64_bf16_kernel<4, 2, 32>
-          <<<dim3(static_cast<uint32_t>(N / 64), 1u, gz), 128, 0, stream>>>(
-              a_ptr,
-              as_ptr,
-              w_ptr,
-              ws_ptr,
-              o_ptr,
-              static_cast<int32_t>(M),
-              static_cast<int32_t>(N),
-              static_cast<int32_t>(K));
-    }
-  } else if (M <= 16) {
+  if (M <= 16) {
     w6m_hw_fp8_n32_bf16_kernel<8, 1, 16>
         <<<dim3(static_cast<uint32_t>(N / 32), 1u, 1u), 256, 0, stream>>>(
             a_ptr,
@@ -2278,6 +2079,57 @@ __global__ void __launch_bounds__(256) mk_bf16_to_rowwise_fp8_pad16_kernel(
   }
 }
 
+__global__ void __launch_bounds__(256) bf16_to_rowwise_fp8_pad16_1pass_kernel(
+    const torch::BFloat16* __restrict__ x,
+    c10::Float8_e4m3fn* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    int64_t M,
+    int64_t K) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int64_t k8 = K >> 3;
+  uint2* dst8 = reinterpret_cast<uint2*>(out_fp8 + row * K);
+  if (row >= M) {
+    if (tid == 0) {
+      out_scale[row] = 1.0f;
+    }
+    const uint2 z = make_uint2(0u, 0u);
+    for (int64_t c = tid; c < k8; c += 256) {
+      dst8[c] = z;
+    }
+    return;
+  }
+  const uint4* src8 = reinterpret_cast<const uint4*>(x + row * K);
+  uint4 raw[3];
+  int32_t n_ch = 0;
+  float local_max = 0.0f;
+  for (int64_t c = tid; c < k8 && n_ch < 3; c += 256) {
+    const uint4 r = src8[c];
+    raw[n_ch++] = r;
+    const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&r);
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      local_max = fmaxf(local_max, fabsf(w5l_to_f32(b[i])));
+    }
+  }
+  const float bmax = mk_w2_block_max(local_max);
+  const float scale = fmaxf(bmax / 448.0f, 1.0e-12f);
+  const float inv_s = 1.0f / scale;
+  if (tid == 0) {
+    out_scale[row] = scale;
+  }
+  for (int32_t ch = 0; ch < n_ch; ++ch) {
+    const torch::BFloat16* b =
+        reinterpret_cast<const torch::BFloat16*>(&raw[ch]);
+    float vals[8];
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      vals[i] = w5l_to_f32(b[i]);
+    }
+    dst8[tid + static_cast<int64_t>(ch) * 256] = mk_w2_pack8_fp8(vals, inv_s);
+  }
+}
+
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
@@ -2288,25 +2140,42 @@ std::tuple<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
   const int64_t M = xc.size(0);
   const int64_t K = xc.size(1);
   CHECK_EQ(K % 8, 0);
+  constexpr int64_t kFp8RowwiseBlockThreads = 256;
+  constexpr int64_t kFp8RowwiseChunksPerThread = 3;
+  constexpr int64_t kFp8RowwiseMaxVec8PerRow =
+      kFp8RowwiseBlockThreads * kFp8RowwiseChunksPerThread;
   const int64_t M_pad = ((M + 15) / 16) * 16;
   c10::DeviceGuard guard(xc.device());
-  auto out_fp8 =
+  torch::Tensor out_fp8 =
       torch::empty({M_pad, K}, xc.options().dtype(torch::kFloat8_e4m3fn));
-  auto out_scale =
+  torch::Tensor out_scale =
       torch::empty({M_pad, 1}, xc.options().dtype(torch::kFloat32));
   if (M_pad == 0) {
     return {std::move(out_fp8), std::move(out_scale)};
   }
   const auto stream = current_musa_stream(xc.device());
-  mk_bf16_to_rowwise_fp8_pad16_kernel<<<static_cast<uint32_t>(M_pad),
-                                        256,
-                                        0,
-                                        stream>>>(
-      xc.data_ptr<torch::BFloat16>(),
-      out_fp8.data_ptr<c10::Float8_e4m3fn>(),
-      out_scale.data_ptr<float>(),
-      M,
-      K);
+  const int64_t k8 = K >> 3;
+  if (k8 > kFp8RowwiseBlockThreads && k8 <= kFp8RowwiseMaxVec8PerRow) {
+    bf16_to_rowwise_fp8_pad16_1pass_kernel<<<static_cast<uint32_t>(M_pad),
+                                             kFp8RowwiseBlockThreads,
+                                             0,
+                                             stream>>>(
+        xc.data_ptr<torch::BFloat16>(),
+        out_fp8.data_ptr<c10::Float8_e4m3fn>(),
+        out_scale.data_ptr<float>(),
+        M,
+        K);
+  } else {
+    mk_bf16_to_rowwise_fp8_pad16_kernel<<<static_cast<uint32_t>(M_pad),
+                                          kFp8RowwiseBlockThreads,
+                                          0,
+                                          stream>>>(
+        xc.data_ptr<torch::BFloat16>(),
+        out_fp8.data_ptr<c10::Float8_e4m3fn>(),
+        out_scale.data_ptr<float>(),
+        M,
+        K);
+  }
   check_musa_kernel_launch("v13_mk_bf16_to_rowwise_fp8_pad16");
   return {std::move(out_fp8), std::move(out_scale)};
 }
@@ -2412,6 +2281,108 @@ __global__ void __launch_bounds__(256) mk_swiglu_rowwise_fp8_pad16_kernel(
       av[i] = (g / (1.0f + expf(-g))) * u;
     }
     dst8[c] = mk_w2_pack8_fp8(av, inv_s);
+  }
+}
+
+__device__ __forceinline__ float block_max_var_warps(float v,
+                                                     int32_t num_warps) {
+  constexpr uint32_t kMask = 0xffffffffu;
+#pragma unroll
+  for (int32_t delta = 16; delta > 0; delta >>= 1) {
+    v = fmaxf(v, __shfl_xor_sync(kMask, v, delta));
+  }
+  __shared__ float s_max[16];
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  if (lane == 0) {
+    s_max[warp] = v;
+  }
+  __syncthreads();
+  float bmax = (lane < num_warps) ? s_max[lane] : 0.0f;
+#pragma unroll
+  for (int32_t delta = 8; delta > 0; delta >>= 1) {
+    bmax = fmaxf(bmax, __shfl_xor_sync(kMask, bmax, delta));
+  }
+  if (threadIdx.x == 0) {
+    s_max[0] = bmax;
+  }
+  __syncthreads();
+  return s_max[0];
+}
+
+// Single-iteration SwiGLU + rowwise FP8 quant for (I >> 3) <= 320 (e.g. I=2304
+// -> 288 threads = 9 warps). Uses block_max_var_warps (s_max[16]) and avoids
+// taking addresses of local uint4 temporaries.
+__global__ void __launch_bounds__(320) swiglu_rowwise_fp8_pad16_1iter_kernel(
+    const torch::BFloat16* __restrict__ gate_up,
+    c10::Float8_e4m3fn* __restrict__ out_fp8,
+    float* __restrict__ out_scale,
+    int64_t valid_rows,
+    int64_t I,
+    float limit) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t i8 = static_cast<int32_t>(I >> 3);
+  uint2* const dst8 = reinterpret_cast<uint2*>(out_fp8 + row * I);
+  if (row >= valid_rows) {
+    if (tid == 0) {
+      out_scale[row] = 1.0f;
+    }
+    if (tid < i8) {
+      dst8[tid] = make_uint2(0u, 0u);
+    }
+    return;
+  }
+  float act[8];
+  float lmax = 0.0f;
+  if (tid < i8) {
+    const uint4* const g8 =
+        reinterpret_cast<const uint4*>(gate_up + row * (2 * I));
+    const uint4* const u8 =
+        reinterpret_cast<const uint4*>(gate_up + row * (2 * I) + I);
+    const uint4 gr = __ldg(g8 + tid);
+    const uint4 ur = __ldg(u8 + tid);
+    const float g_vals[8] = {
+        __uint_as_float(gr.x << 16),
+        __uint_as_float(gr.x & 0xffff0000u),
+        __uint_as_float(gr.y << 16),
+        __uint_as_float(gr.y & 0xffff0000u),
+        __uint_as_float(gr.z << 16),
+        __uint_as_float(gr.z & 0xffff0000u),
+        __uint_as_float(gr.w << 16),
+        __uint_as_float(gr.w & 0xffff0000u),
+    };
+    const float u_vals[8] = {
+        __uint_as_float(ur.x << 16),
+        __uint_as_float(ur.x & 0xffff0000u),
+        __uint_as_float(ur.y << 16),
+        __uint_as_float(ur.y & 0xffff0000u),
+        __uint_as_float(ur.z << 16),
+        __uint_as_float(ur.z & 0xffff0000u),
+        __uint_as_float(ur.w << 16),
+        __uint_as_float(ur.w & 0xffff0000u),
+    };
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      float g = g_vals[i];
+      float u = u_vals[i];
+      if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+      }
+      const float a = (g / (1.0f + __expf(-g))) * u;
+      act[i] = a;
+      lmax = fmaxf(lmax, fabsf(a));
+    }
+  }
+  const float scale = fmaxf(
+      block_max_var_warps(lmax, static_cast<int32_t>(blockDim.x) >> 5) / 448.0f,
+      1.0e-12f);
+  if (tid == 0) {
+    out_scale[row] = scale;
+  }
+  if (tid < i8) {
+    dst8[tid] = mk_w2_pack8_fp8(act, 1.0f / scale);
   }
 }
 
@@ -2534,26 +2505,42 @@ std::tuple<torch::Tensor, torch::Tensor> v13_mk_swiglu_rowwise_fp8_pad16(
   CHECK_EQ(I * 2, gc.size(1));
   CHECK_EQ(I % 8, 0);
   CHECK_LE(valid_rows, gc.size(0));
+  constexpr int64_t kSwigluOneIterMaxVec8 = 320;
   const int64_t M_pad = ((valid_rows + 15) / 16) * 16;
   c10::DeviceGuard guard(gc.device());
-  auto out_fp8 =
+  torch::Tensor out_fp8 =
       torch::empty({M_pad, I}, gc.options().dtype(torch::kFloat8_e4m3fn));
-  auto out_scale =
+  torch::Tensor out_scale =
       torch::empty({M_pad, 1}, gc.options().dtype(torch::kFloat32));
   if (M_pad == 0) {
     return {std::move(out_fp8), std::move(out_scale)};
   }
   const auto stream = current_musa_stream(gc.device());
-  mk_swiglu_rowwise_fp8_pad16_kernel<<<static_cast<uint32_t>(M_pad),
-                                       256,
-                                       0,
-                                       stream>>>(
-      gc.data_ptr<torch::BFloat16>(),
-      out_fp8.data_ptr<c10::Float8_e4m3fn>(),
-      out_scale.data_ptr<float>(),
-      valid_rows,
-      I,
-      static_cast<float>(limit));
+  const int64_t i8 = I >> 3;
+  if ((I & 7) == 0 && i8 > 0 && i8 <= kSwigluOneIterMaxVec8) {
+    const uint32_t threads = static_cast<uint32_t>(((i8 + 31) / 32) * 32);
+    swiglu_rowwise_fp8_pad16_1iter_kernel<<<static_cast<uint32_t>(M_pad),
+                                            threads,
+                                            0,
+                                            stream>>>(
+        gc.data_ptr<torch::BFloat16>(),
+        out_fp8.data_ptr<c10::Float8_e4m3fn>(),
+        out_scale.data_ptr<float>(),
+        valid_rows,
+        I,
+        static_cast<float>(limit));
+  } else {
+    mk_swiglu_rowwise_fp8_pad16_kernel<<<static_cast<uint32_t>(M_pad),
+                                         256,
+                                         0,
+                                         stream>>>(
+        gc.data_ptr<torch::BFloat16>(),
+        out_fp8.data_ptr<c10::Float8_e4m3fn>(),
+        out_scale.data_ptr<float>(),
+        valid_rows,
+        I,
+        static_cast<float>(limit));
+  }
   check_musa_kernel_launch("v13_mk_swiglu_rowwise_fp8_pad16");
   return {std::move(out_fp8), std::move(out_scale)};
 }

@@ -156,6 +156,11 @@ void set_algorithm(int64_t handle, int64_t algorithm) {
       static_cast<int32_t>(algorithm));
 }
 
+void set_mp_count(int64_t handle, int64_t mp_count) {
+  reinterpret_cast<CustomAllreduce*>(handle)->set_mp_count(
+      static_cast<int32_t>(mp_count));
+}
+
 void register_buffer(int64_t handle,
                      const std::vector<int64_t>& fake_ipc_ptrs) {
   auto* collective = reinterpret_cast<CustomAllreduce*>(handle);
@@ -525,6 +530,7 @@ TORCH_LIBRARY(_C_dsv41_custom_ar, m) {
   m.def("close_mem_handle(int ptr) -> ()");
   m.def("free_shared_buffer(int ptr) -> ()");
   m.def("set_algorithm(int fa, int algorithm) -> ()");
+  m.def("set_mp_count(int fa, int mp_count) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_C_dsv41_custom_ar, PrivateUse1, m) {
@@ -551,4 +557,5 @@ TORCH_LIBRARY_IMPL(_C_dsv41_custom_ar, CompositeExplicitAutograd, m) {
   m.impl("close_mem_handle", close_mem_handle);
   m.impl("free_shared_buffer", free_shared_buffer);
   m.impl("set_algorithm", set_algorithm);
+  m.impl("set_mp_count", set_mp_count);
 }

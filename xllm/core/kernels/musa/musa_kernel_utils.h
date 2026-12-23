@@ -23,6 +23,8 @@ limitations under the License.
 
 #include <type_traits>
 
+#include "core/kernels/musa/musa_device_utils.h"
+
 namespace xllm::kernel::musa {
 
 using XLLMDeviceGuard = c10::DeviceGuard;

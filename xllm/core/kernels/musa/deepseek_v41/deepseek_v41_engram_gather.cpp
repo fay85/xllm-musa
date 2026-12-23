@@ -10,9 +10,12 @@ SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -422,12 +425,321 @@ void dequant_engram_single_layer_parallel(const int32_t* hashes_i32,
   }
 }
 
-struct EngramLutCache {
-  torch::Tensor h_pin;
-  std::array<torch::Tensor, 4> lut_pin;
-  musaEvent_t d2h_event = nullptr;
-  uint32_t seq = 0;
+class EngramSmallPool final {
+ public:
+  static EngramSmallPool& instance() {
+    // Intentionally immortal: MUSA driver teardown may precede atexit().
+    static EngramSmallPool* const pool = new EngramSmallPool();
+    return *pool;
+  }
+
+  ~EngramSmallPool() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+      ++gen_;
+    }
+    cv_start_.notify_all();
+    for (std::thread& worker : workers_) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  }
+
+  void run(int32_t num_threads, const std::function<void(int32_t)>& fn) {
+    if (num_threads <= 1) {
+      fn(0);
+      return;
+    }
+    const int32_t clamped = std::min<int32_t>(num_threads, kMaxWorkers + 1);
+    std::lock_guard<std::mutex> run_lock(run_mu_);
+    ensure_workers(clamped - 1);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      task_ = &fn;
+      active_workers_ = clamped - 1;
+      remaining_.store(clamped - 1, std::memory_order_relaxed);
+      ++gen_;
+    }
+    cv_start_.notify_all();
+    fn(0);
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_done_.wait(lock, [this]() {
+      return remaining_.load(std::memory_order_acquire) == 0;
+    });
+    task_ = nullptr;
+  }
+
+ private:
+  static constexpr int32_t kMaxWorkers = 7;
+
+  void ensure_workers(int32_t need) {
+    while (static_cast<int32_t>(workers_.size()) < need) {
+      const int32_t worker_id = static_cast<int32_t>(workers_.size()) + 1;
+      workers_.emplace_back([this, worker_id]() { worker_loop(worker_id); });
+    }
+  }
+
+  void worker_loop(int32_t worker_id) {
+    uint64_t seen_gen = 0;
+    while (true) {
+      const std::function<void(int32_t)>* task = nullptr;
+      bool should_run = false;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_start_.wait(
+            lock, [this, seen_gen]() { return stop_ || gen_ != seen_gen; });
+        if (stop_) {
+          return;
+        }
+        seen_gen = gen_;
+        if (worker_id <= active_workers_ && task_ != nullptr) {
+          task = task_;
+          should_run = true;
+        }
+      }
+      if (should_run) {
+        (*task)(worker_id);
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          std::lock_guard<std::mutex> lock(mu_);
+          cv_done_.notify_one();
+        }
+      }
+    }
+  }
+
+  std::mutex run_mu_;
+  std::mutex mu_;
+  std::condition_variable cv_start_;
+  std::condition_variable cv_done_;
+  std::vector<std::thread> workers_;
+  const std::function<void(int32_t)>* task_ = nullptr;
+  int32_t active_workers_ = 0;
+  std::atomic<int32_t> remaining_{0};
+  uint64_t gen_ = 0;
+  bool stop_ = false;
 };
+
+void dequant_engram_1layer_decode_into(const int32_t* hashes_i32,
+                                       int64_t q_rows,
+                                       int64_t layer_idx,
+                                       int64_t local_heads,
+                                       const torch::Tensor& weight,
+                                       const torch::Tensor& scales,
+                                       int64_t row_start,
+                                       uint16_t* dst_u16,
+                                       bool enable_decode_parallel) {
+  constexpr int64_t kDecodeParMinRows = 32;  // 2 * kDecodeParRowsPerThread
+  constexpr int64_t kDecodeParMaxThreads = 8;
+  constexpr int64_t kDecodeParRowsPerThread = 16;
+  constexpr int64_t kFullParallelMinRows = 256;
+  if (q_rows <= 64 && (!enable_decode_parallel || q_rows < kDecodeParMinRows)) {
+    prefetch_engram_layer_rows(
+        hashes_i32, q_rows, layer_idx, local_heads, weight, scales, row_start);
+  }
+  if (enable_decode_parallel && q_rows >= kDecodeParMinRows) {
+    const int64_t par_threads = std::min<int64_t>(
+        kDecodeParMaxThreads,
+        std::max<int64_t>(1, q_rows / kDecodeParRowsPerThread));
+    if (par_threads > 1) {
+      const int64_t chunk = (q_rows + par_threads - 1) / par_threads;
+      EngramSmallPool::instance().run(
+          static_cast<int32_t>(par_threads), [&](int32_t slice_idx) {
+            const int64_t q_begin = static_cast<int64_t>(slice_idx) * chunk;
+            if (q_begin >= q_rows) {
+              return;
+            }
+            const int64_t q_end = std::min(q_rows, q_begin + chunk);
+            dequant_engram_layer_i32_range(hashes_i32,
+                                           q_begin,
+                                           q_end,
+                                           layer_idx,
+                                           local_heads,
+                                           weight,
+                                           scales,
+                                           row_start,
+                                           dst_u16);
+          });
+      return;
+    }
+  }
+  if (q_rows >= kFullParallelMinRows) {
+    dequant_engram_single_layer_parallel(hashes_i32,
+                                         q_rows,
+                                         layer_idx,
+                                         local_heads,
+                                         weight,
+                                         scales,
+                                         row_start,
+                                         dst_u16);
+    return;
+  }
+  dequant_engram_layer_i32_range(hashes_i32,
+                                 /*q_begin=*/0,
+                                 q_rows,
+                                 layer_idx,
+                                 local_heads,
+                                 weight,
+                                 scales,
+                                 row_start,
+                                 dst_u16);
+}
+
+constexpr size_t kAsyncRingSlots = 4;
+constexpr int64_t kMinHashPinElems = 24 * 2 * 24;
+constexpr int64_t kMinLutPinRows = 48;
+
+bool is_engram_stream_capturing(musaStream_t stream) {
+  musaStreamCaptureStatus status = musaStreamCaptureStatusNone;
+  return musaStreamIsCapturing(stream, &status) == musaSuccess &&
+         status != musaStreamCaptureStatusNone;
+}
+
+struct EngramLutCache {
+  std::mutex mu;
+  std::array<torch::Tensor, kAsyncRingSlots> h_pin;
+  std::array<torch::Tensor, kAsyncRingSlots> lut_pin;
+  std::array<musaEvent_t, kAsyncRingSlots> d2h_events{};
+  std::array<musaEvent_t, kAsyncRingSlots> slot_done_events{};
+  std::array<musaEvent_t, kAsyncRingSlots> seq_done_events{};
+  std::array<musaEvent_t, kAsyncRingSlots> status_done_events{};
+  std::array<bool, kAsyncRingSlots> status_pending{};
+  musaEvent_t prev_replay_done = nullptr;
+  musaStream_t h2d_stream = nullptr;
+  torch::Tensor seq_pin;
+  torch::Tensor status_pin;
+  uint32_t seq = 0;
+  int32_t async_seq = 0;
+  int64_t pending_q_rows = 0;
+  int64_t pending_local_heads = 0;
+  int32_t pending_seq = 0;
+  size_t pending_slot = 0;
+  bool pending_active = false;
+};
+
+void check_completed_engram_wait_status(EngramLutCache& cache,
+                                        bool sync_slot,
+                                        size_t slot_to_sync) {
+  if (!cache.status_pin.defined()) {
+    return;
+  }
+  const int32_t* status_ptr = cache.status_pin.data_ptr<int32_t>();
+  for (size_t s = 0; s < kAsyncRingSlots; ++s) {
+    if (!cache.status_pending[s]) {
+      continue;
+    }
+    CHECK(cache.status_done_events[s] != nullptr);
+    musaError_t st = musaSuccess;
+    if (sync_slot && s == slot_to_sync) {
+      st = musaEventSynchronize(cache.status_done_events[s]);
+      CHECK_EQ(st, musaSuccess);
+    } else {
+      st = musaEventQuery(cache.status_done_events[s]);
+      if (st == musaErrorNotReady) {
+        continue;
+      }
+      CHECK_EQ(st, musaSuccess);
+    }
+    cache.status_pending[s] = false;
+    const int32_t f0 = status_ptr[s * 2];
+    const int32_t f1 = status_ptr[s * 2 + 1];
+    CHECK(f0 != -2 && f1 != -2)
+        << "DSV4.1 async Engram wait_ready timed out on GPU (ready_flags=["
+        << f0 << ", " << f1 << "])";
+  }
+}
+
+EngramLutCache& get_engram_lut_cache(int32_t dev_idx) {
+  // Intentionally immortal: MUSA driver teardown may precede atexit().
+  static std::mutex* const mu = new std::mutex();
+  static auto* const caches = new std::unordered_map<int32_t, EngramLutCache>();
+  std::lock_guard<std::mutex> lock(*mu);
+  return (*caches)[dev_idx];
+}
+
+void enqueue_engram_hash_d2h_and_refresh(
+    EngramLutCache& cache,
+    size_t slot,
+    musaStream_t stream,
+    const torch::Tensor& hashes,
+    const torch::Tensor& ids,
+    torch::Tensor dst_tokens,
+    const torch::Tensor& positions,
+    torch::Tensor dst_positions,
+    const torch::Tensor& src_swa_table,
+    torch::Tensor dst_swa_table,
+    int64_t prev_swa_cols,
+    const std::optional<torch::Tensor>& src_comp0_table,
+    const std::optional<torch::Tensor>& dst_comp0_table,
+    int64_t prev_comp0_cols,
+    const std::optional<torch::Tensor>& src_comp1_table,
+    const std::optional<torch::Tensor>& dst_comp1_table,
+    int64_t prev_comp1_cols) {
+  const int64_t q_rows = hashes.size(0);
+  const int64_t local_heads = hashes.size(2);
+  const int64_t h_elems = hashes.numel();
+  if (q_rows > 0 && local_heads > 0) {
+    torch::Tensor& h_pin = cache.h_pin[slot];
+    if (!h_pin.defined() || h_pin.numel() < h_elems) {
+      h_pin = torch::empty({std::max<int64_t>(h_elems, kMinHashPinElems)},
+                           torch::TensorOptions()
+                               .device(torch::kCPU)
+                               .dtype(torch::kInt32)
+                               .pinned_memory(true));
+    }
+    CHECK_EQ(musaMemcpyAsync(h_pin.data_ptr<int32_t>(),
+                             hashes.data_ptr<int32_t>(),
+                             static_cast<size_t>(h_elems) * sizeof(int32_t),
+                             musaMemcpyDeviceToHost,
+                             stream),
+             musaSuccess);
+    if (cache.d2h_events[slot] == nullptr) {
+      CHECK_EQ(musaEventCreateWithFlags(&cache.d2h_events[slot],
+                                        musaEventDisableTiming),
+               musaSuccess);
+    }
+    CHECK_EQ(musaEventRecord(cache.d2h_events[slot], stream), musaSuccess);
+  }
+  v13_w6r_q6_refresh_inputs(ids,
+                            std::move(dst_tokens),
+                            positions,
+                            std::move(dst_positions),
+                            src_swa_table,
+                            std::move(dst_swa_table),
+                            prev_swa_cols,
+                            src_comp0_table,
+                            dst_comp0_table,
+                            prev_comp0_cols,
+                            src_comp1_table,
+                            dst_comp1_table,
+                            prev_comp1_cols);
+}
+
+void wait_engram_d2h_event(musaEvent_t d2h_event, int64_t q_rows) {
+  const int64_t spin_us = engram_bounded_spin_us(q_rows);
+  musaError_t query_status = musaEventQuery(d2h_event);
+  if (query_status == musaErrorNotReady && spin_us > 0) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+    uint32_t spin_iters = 0;
+    while (query_status == musaErrorNotReady) {
+      if ((++spin_iters & 63u) == 0u &&
+          std::chrono::steady_clock::now() >= deadline) {
+        break;
+      }
+#if defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+      query_status = musaEventQuery(d2h_event);
+    }
+  }
+  if (query_status == musaErrorNotReady) {
+    CHECK_EQ(musaEventSynchronize(d2h_event), musaSuccess);
+  } else {
+    CHECK_EQ(query_status, musaSuccess);
+  }
+}
 
 struct AsyncEngramSlot {
   torch::Tensor h_pin;
@@ -547,36 +859,43 @@ void deepseek_v41_engram_cpu_lut_gather_2layers(const torch::Tensor& hashes,
   const int32_t dev_idx = static_cast<int32_t>(out0.device().index());
   const musaStream_t stream = c10::musa::getCurrentMUSAStream(dev_idx).stream();
 
-  static thread_local std::unordered_map<int32_t, EngramLutCache> caches;
-  EngramLutCache& cache = caches[dev_idx];
+  EngramLutCache& cache = get_engram_lut_cache(dev_idx);
+  std::lock_guard<std::mutex> cache_lock(cache.mu);
+  const size_t slot =
+      static_cast<size_t>((cache.seq++) & (kAsyncRingSlots - 1));
+  if (cache.slot_done_events[slot] != nullptr) {
+    CHECK_EQ(musaEventSynchronize(cache.slot_done_events[slot]), musaSuccess);
+  }
 
   const int64_t h_elems = hashes.numel();
-  if (!cache.h_pin.defined() || cache.h_pin.numel() < h_elems) {
-    cache.h_pin = torch::empty({std::max<int64_t>(h_elems, 24 * 2 * 24)},
-                               torch::TensorOptions()
-                                   .device(torch::kCPU)
-                                   .dtype(torch::kInt32)
-                                   .pinned_memory(true));
+  torch::Tensor& h_pin = cache.h_pin[slot];
+  if (!h_pin.defined() || h_pin.numel() < h_elems) {
+    h_pin = torch::empty({std::max<int64_t>(h_elems, 24 * 2 * 24)},
+                         torch::TensorOptions()
+                             .device(torch::kCPU)
+                             .dtype(torch::kInt32)
+                             .pinned_memory(true));
   }
-  CHECK_EQ(musaMemcpyAsync(cache.h_pin.data_ptr<int32_t>(),
+  CHECK_EQ(musaMemcpyAsync(h_pin.data_ptr<int32_t>(),
                            hashes.data_ptr<int32_t>(),
                            static_cast<size_t>(h_elems) * sizeof(int32_t),
                            musaMemcpyDeviceToHost,
                            stream),
            musaSuccess);
-  if (cache.d2h_event == nullptr) {
-    CHECK_EQ(musaEventCreateWithFlags(&cache.d2h_event, musaEventDisableTiming),
+  if (cache.d2h_events[slot] == nullptr) {
+    CHECK_EQ(musaEventCreateWithFlags(&cache.d2h_events[slot],
+                                      musaEventDisableTiming),
              musaSuccess);
   }
-  CHECK_EQ(musaEventRecord(cache.d2h_event, stream), musaSuccess);
-  while (musaEventQuery(cache.d2h_event) == musaErrorNotReady) {
+  CHECK_EQ(musaEventRecord(cache.d2h_events[slot], stream), musaSuccess);
+  while (musaEventQuery(cache.d2h_events[slot]) == musaErrorNotReady) {
 #if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
 #endif
   }
 
   const int64_t need_rows = std::max<int64_t>(2 * q_rows, 48);
-  torch::Tensor& pin = cache.lut_pin[static_cast<size_t>((cache.seq++) & 3u)];
+  torch::Tensor& pin = cache.lut_pin[slot];
   if (!pin.defined() || pin.size(0) < need_rows || pin.size(1) != local_cols) {
     pin = torch::empty({need_rows, local_cols},
                        torch::TensorOptions()
@@ -584,7 +903,7 @@ void deepseek_v41_engram_cpu_lut_gather_2layers(const torch::Tensor& hashes,
                            .dtype(torch::kBFloat16)
                            .pinned_memory(true));
   }
-  const int32_t* hptr = cache.h_pin.data_ptr<int32_t>();
+  const int32_t* hptr = h_pin.data_ptr<int32_t>();
   uint16_t* dst = reinterpret_cast<uint16_t*>(pin.data_ptr());
   dequant_engram_2layers_i32_into(hptr,
                                   q_rows,
@@ -618,6 +937,12 @@ void deepseek_v41_engram_cpu_lut_gather_2layers(const torch::Tensor& hashes,
                              stream),
              musaSuccess);
   }
+  if (cache.slot_done_events[slot] == nullptr) {
+    CHECK_EQ(musaEventCreateWithFlags(&cache.slot_done_events[slot],
+                                      musaEventDisableTiming),
+             musaSuccess);
+  }
+  CHECK_EQ(musaEventRecord(cache.slot_done_events[slot], stream), musaSuccess);
 }
 
 int64_t deepseek_v41_engram_cpu_lut_gather_2layers_start(
@@ -1030,78 +1355,42 @@ void deepseek_v41_w6r_q6_replay_prepare(
   const int32_t dev_idx = static_cast<int32_t>(out0.device().index());
   const musaStream_t stream = c10::musa::getCurrentMUSAStream(dev_idx).stream();
 
-  static thread_local std::unordered_map<int32_t, EngramLutCache> caches;
-  EngramLutCache& cache = caches[dev_idx];
-
-  const int64_t h_elems = hashes.numel();
-  if (q_rows > 0 && local_heads > 0) {
-    if (!cache.h_pin.defined() || cache.h_pin.numel() < h_elems) {
-      cache.h_pin = torch::empty({std::max<int64_t>(h_elems, 24 * 2 * 24)},
-                                 torch::TensorOptions()
-                                     .device(torch::kCPU)
-                                     .dtype(torch::kInt32)
-                                     .pinned_memory(true));
-    }
-    CHECK_EQ(musaMemcpyAsync(cache.h_pin.data_ptr<int32_t>(),
-                             hashes.data_ptr<int32_t>(),
-                             static_cast<size_t>(h_elems) * sizeof(int32_t),
-                             musaMemcpyDeviceToHost,
-                             stream),
-             musaSuccess);
-    if (cache.d2h_event == nullptr) {
-      CHECK_EQ(
-          musaEventCreateWithFlags(&cache.d2h_event, musaEventDisableTiming),
-          musaSuccess);
-    }
-    CHECK_EQ(musaEventRecord(cache.d2h_event, stream), musaSuccess);
+  EngramLutCache& cache = get_engram_lut_cache(dev_idx);
+  std::lock_guard<std::mutex> cache_lock(cache.mu);
+  const size_t slot =
+      static_cast<size_t>((cache.seq++) & (kAsyncRingSlots - 1));
+  if (q_rows > 0 && local_heads > 0 &&
+      cache.slot_done_events[slot] != nullptr) {
+    CHECK_EQ(musaEventSynchronize(cache.slot_done_events[slot]), musaSuccess);
   }
 
-  // 2. Queue static Q6 buffer & page-table copies on stream BEFORE syncing the
-  // D2H event so the GPU runs them concurrently with CPU wake-up and dequant.
-  v13_w6r_q6_refresh_inputs(ids,
-                            std::move(dst_tokens),
-                            positions,
-                            std::move(dst_positions),
-                            src_swa_table,
-                            std::move(dst_swa_table),
-                            prev_swa_cols,
-                            src_c1_table,
-                            dst_c1_table,
-                            prev_c1_cols,
-                            src_c2_table,
-                            dst_c2_table,
-                            prev_c2_cols);
+  enqueue_engram_hash_d2h_and_refresh(cache,
+                                      slot,
+                                      stream,
+                                      hashes,
+                                      ids,
+                                      std::move(dst_tokens),
+                                      positions,
+                                      std::move(dst_positions),
+                                      src_swa_table,
+                                      std::move(dst_swa_table),
+                                      prev_swa_cols,
+                                      src_c1_table,
+                                      dst_c1_table,
+                                      prev_c1_cols,
+                                      src_c2_table,
+                                      dst_c2_table,
+                                      prev_c2_cols);
 
   if (q_rows == 0 || local_heads == 0) {
     return;
   }
 
-  // 3. Wait only for the Engram hash D2H event, not the input refresh kernel.
-  const int64_t spin_us = engram_bounded_spin_us(q_rows);
-  musaError_t query_status = musaEventQuery(cache.d2h_event);
-  if (query_status == musaErrorNotReady && spin_us > 0) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
-    uint32_t spin_iters = 0;
-    while (query_status == musaErrorNotReady) {
-      if ((++spin_iters & 63u) == 0u &&
-          std::chrono::steady_clock::now() >= deadline) {
-        break;
-      }
-#if defined(__x86_64__) || defined(__i386__)
-      __builtin_ia32_pause();
-#endif
-      query_status = musaEventQuery(cache.d2h_event);
-    }
-  }
-  if (query_status == musaErrorNotReady) {
-    CHECK_EQ(musaEventSynchronize(cache.d2h_event), musaSuccess);
-  } else {
-    CHECK_EQ(query_status, musaSuccess);
-  }
+  // Wait only for the Engram hash D2H event, not the input refresh kernel.
+  wait_engram_d2h_event(cache.d2h_events[slot], q_rows);
 
-  const int64_t need_rows = std::max<int64_t>(2 * q_rows, 48);
-  torch::Tensor& pin = cache.lut_pin[static_cast<size_t>((cache.seq++) & 3u)];
+  const int64_t need_rows = std::max<int64_t>(2 * q_rows, kMinLutPinRows);
+  torch::Tensor& pin = cache.lut_pin[slot];
   if (!pin.defined() || pin.size(0) < need_rows || pin.size(1) != local_cols) {
     pin = torch::empty({need_rows, local_cols},
                        torch::TensorOptions()
@@ -1109,7 +1398,7 @@ void deepseek_v41_w6r_q6_replay_prepare(
                            .dtype(torch::kBFloat16)
                            .pinned_memory(true));
   }
-  const int32_t* hptr = cache.h_pin.data_ptr<int32_t>();
+  const int32_t* hptr = cache.h_pin[slot].data_ptr<int32_t>();
   uint16_t* dst = reinterpret_cast<uint16_t*>(pin.data_ptr());
   const size_t layer_bytes =
       static_cast<size_t>(q_rows * local_cols) * sizeof(uint16_t);
@@ -1157,35 +1446,381 @@ void deepseek_v41_w6r_q6_replay_prepare(
                              musaMemcpyHostToDevice,
                              stream),
              musaSuccess);
+  } else {
+    dequant_engram_2layers_i32_into(hptr,
+                                    q_rows,
+                                    local_heads,
+                                    weight0,
+                                    scales0,
+                                    row_start0,
+                                    weight1,
+                                    scales1,
+                                    row_start1,
+                                    dst,
+                                    dst + q_rows * local_cols);
+    if (out1_ptr == out0_ptr + q_rows * local_cols) {
+      CHECK_EQ(
+          musaMemcpyAsync(
+              out0_ptr, dst, layer_bytes * 2, musaMemcpyHostToDevice, stream),
+          musaSuccess);
+    } else {
+      CHECK_EQ(musaMemcpyAsync(
+                   out0_ptr, dst, layer_bytes, musaMemcpyHostToDevice, stream),
+               musaSuccess);
+      CHECK_EQ(musaMemcpyAsync(out1_ptr,
+                               dst + q_rows * local_cols,
+                               layer_bytes,
+                               musaMemcpyHostToDevice,
+                               stream),
+               musaSuccess);
+    }
+  }
+  if (cache.slot_done_events[slot] == nullptr) {
+    CHECK_EQ(musaEventCreateWithFlags(&cache.slot_done_events[slot],
+                                      musaEventDisableTiming),
+             musaSuccess);
+  }
+  CHECK_EQ(musaEventRecord(cache.slot_done_events[slot], stream), musaSuccess);
+}
+
+void deepseek_v41_engram_decode_prepare_async_start(
+    const torch::Tensor& ids,
+    torch::Tensor dst_tokens,
+    const torch::Tensor& positions,
+    torch::Tensor dst_positions,
+    const torch::Tensor& src_swa_table,
+    torch::Tensor dst_swa_table,
+    int64_t prev_swa_cols,
+    const std::optional<torch::Tensor>& src_comp0_table,
+    const std::optional<torch::Tensor>& dst_comp0_table,
+    int64_t prev_comp0_cols,
+    const std::optional<torch::Tensor>& src_comp1_table,
+    const std::optional<torch::Tensor>& dst_comp1_table,
+    int64_t prev_comp1_cols,
+    const torch::Tensor& history,
+    const torch::Tensor& token_map,
+    const torch::Tensor& multipliers,
+    const torch::Tensor& primes,
+    const torch::Tensor& offsets,
+    const std::optional<torch::Tensor>& lookback,
+    const std::optional<torch::Tensor>& lookback_positions,
+    int64_t pad_id,
+    int64_t head_start,
+    int64_t page_size,
+    torch::Tensor hashes,
+    torch::Tensor active,
+    torch::Tensor mapped,
+    torch::Tensor slots,
+    torch::Tensor expected_seq,
+    bool fuse_branch_a_history) {
+  CHECK(hashes.defined() && expected_seq.defined());
+  CHECK_EQ(hashes.dim(), 3);
+  CHECK_EQ(hashes.size(1), 2);
+  CHECK_EQ(hashes.scalar_type(), torch::kInt32);
+  CHECK(hashes.is_contiguous());
+  CHECK(hashes.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(expected_seq.device(), hashes.device());
+  CHECK(expected_seq.is_contiguous());
+  CHECK_EQ(expected_seq.scalar_type(), torch::kInt32);
+  CHECK_GE(expected_seq.numel(), 1);
+
+  const int64_t q_rows = hashes.size(0);
+  const int64_t local_heads = hashes.size(2);
+  torch::DeviceGuard guard(hashes.device());
+  const int32_t dev_idx = static_cast<int32_t>(hashes.device().index());
+  const musaStream_t stream = c10::musa::getCurrentMUSAStream(dev_idx).stream();
+  CHECK(!is_engram_stream_capturing(stream))
+      << "deepseek_v41_engram_decode_prepare_async_start cannot run during "
+         "MUSA stream capture";
+
+  EngramLutCache& cache = get_engram_lut_cache(dev_idx);
+  std::lock_guard<std::mutex> cache_lock(cache.mu);
+  check_completed_engram_wait_status(cache, /*sync_slot=*/false, 0);
+  CHECK(!cache.pending_active && cache.pending_seq == 0)
+      << "Unpaired async Engram prepare start on device=" << dev_idx
+      << " (pending_seq=" << cache.pending_seq << ")";
+
+  v13_w6r_engram_tree_q6_hash(ids,
+                              positions,
+                              src_swa_table,
+                              history,
+                              token_map,
+                              multipliers,
+                              primes,
+                              offsets,
+                              lookback,
+                              lookback_positions,
+                              pad_id,
+                              head_start,
+                              page_size,
+                              hashes,
+                              std::move(active),
+                              std::move(mapped),
+                              std::move(slots),
+                              fuse_branch_a_history);
+
+  if (!cache.seq_pin.defined() ||
+      cache.seq_pin.numel() < static_cast<int64_t>(kAsyncRingSlots)) {
+    cache.seq_pin = torch::empty({static_cast<int64_t>(kAsyncRingSlots)},
+                                 torch::TensorOptions()
+                                     .device(torch::kCPU)
+                                     .dtype(torch::kInt32)
+                                     .pinned_memory(true));
+  }
+  const size_t slot =
+      static_cast<size_t>((cache.seq++) & (kAsyncRingSlots - 1));
+  if (cache.slot_done_events[slot] != nullptr) {
+    CHECK_EQ(musaEventSynchronize(cache.slot_done_events[slot]), musaSuccess);
+  }
+  if (cache.seq_done_events[slot] != nullptr) {
+    CHECK_EQ(musaEventSynchronize(cache.seq_done_events[slot]), musaSuccess);
+  }
+  check_completed_engram_wait_status(cache, /*sync_slot=*/true, slot);
+
+  enqueue_engram_hash_d2h_and_refresh(cache,
+                                      slot,
+                                      stream,
+                                      hashes,
+                                      ids,
+                                      std::move(dst_tokens),
+                                      positions,
+                                      std::move(dst_positions),
+                                      src_swa_table,
+                                      std::move(dst_swa_table),
+                                      prev_swa_cols,
+                                      src_comp0_table,
+                                      dst_comp0_table,
+                                      prev_comp0_cols,
+                                      src_comp1_table,
+                                      dst_comp1_table,
+                                      prev_comp1_cols);
+
+  int32_t seq = 0;
+  if (q_rows > 0 && local_heads > 0) {
+    ++cache.async_seq;
+    if (cache.async_seq <= 0) {
+      cache.async_seq = 1;
+    }
+    seq = cache.async_seq;
+  }
+  cache.seq_pin.data_ptr<int32_t>()[slot] = seq;
+  CHECK_EQ(musaMemcpyAsync(expected_seq.data_ptr<int32_t>(),
+                           cache.seq_pin.data_ptr<int32_t>() + slot,
+                           sizeof(int32_t),
+                           musaMemcpyHostToDevice,
+                           stream),
+           musaSuccess);
+  if (cache.seq_done_events[slot] == nullptr) {
+    CHECK_EQ(musaEventCreateWithFlags(&cache.seq_done_events[slot],
+                                      musaEventDisableTiming),
+             musaSuccess);
+  }
+  CHECK_EQ(musaEventRecord(cache.seq_done_events[slot], stream), musaSuccess);
+  cache.pending_q_rows = q_rows;
+  cache.pending_local_heads = local_heads;
+  cache.pending_seq = seq;
+  cache.pending_slot = slot;
+  cache.pending_active = true;
+}
+
+void deepseek_v41_engram_decode_prepare_async_finish(
+    const torch::Tensor& weight0,
+    const torch::Tensor& scales0,
+    int64_t row_start0,
+    const torch::Tensor& weight1,
+    const torch::Tensor& scales1,
+    int64_t row_start1,
+    torch::Tensor out0,
+    torch::Tensor out1,
+    torch::Tensor ready_flags,
+    bool enable_decode_parallel) {
+  CHECK(weight0.defined() && scales0.defined() && weight1.defined() &&
+        scales1.defined() && out0.defined() && out1.defined() &&
+        ready_flags.defined());
+  CHECK(weight0.is_cpu() && scales0.is_cpu() && weight1.is_cpu() &&
+        scales1.is_cpu());
+  CHECK_EQ(weight0.scalar_type(), torch::kUInt8);
+  CHECK_EQ(scales0.scalar_type(), torch::kUInt8);
+  CHECK_EQ(weight1.scalar_type(), torch::kUInt8);
+  CHECK_EQ(scales1.scalar_type(), torch::kUInt8);
+  CHECK(weight0.is_contiguous() && scales0.is_contiguous() &&
+        weight1.is_contiguous() && scales1.is_contiguous());
+  CHECK_EQ(weight0.dim(), 2);
+  CHECK_EQ(weight1.dim(), 2);
+  const int64_t cols = weight0.size(1);
+  CHECK_GT(cols, 0);
+  CHECK_EQ(cols % 32, 0);
+  CHECK_EQ(weight1.size(1), cols);
+  CHECK_EQ(scales0.sizes(), torch::IntArrayRef({weight0.size(0), cols / 32}));
+  CHECK_EQ(scales1.sizes(), torch::IntArrayRef({weight1.size(0), cols / 32}));
+  CHECK_EQ(out0.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(out1.scalar_type(), torch::kBFloat16);
+  CHECK(out0.is_contiguous() && out1.is_contiguous());
+  CHECK(out0.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(out0.device(), out1.device());
+  CHECK_EQ(ready_flags.device(), out0.device());
+  CHECK(ready_flags.is_contiguous());
+  CHECK_EQ(ready_flags.scalar_type(), torch::kInt32);
+  CHECK_GE(ready_flags.numel(), 2);
+
+  torch::DeviceGuard guard(out0.device());
+  const int32_t dev_idx = static_cast<int32_t>(out0.device().index());
+  const musaStream_t compute_stream =
+      c10::musa::getCurrentMUSAStream(dev_idx).stream();
+  CHECK(!is_engram_stream_capturing(compute_stream))
+      << "deepseek_v41_engram_decode_prepare_async_finish cannot run during "
+         "MUSA stream capture";
+  EngramLutCache& cache = get_engram_lut_cache(dev_idx);
+  std::lock_guard<std::mutex> cache_lock(cache.mu);
+  check_completed_engram_wait_status(cache, /*sync_slot=*/false, 0);
+  CHECK(cache.pending_active)
+      << "deepseek_v41_engram_decode_prepare_async_finish called without "
+         "matching start on device="
+      << dev_idx;
+  const int64_t q_rows = cache.pending_q_rows;
+  const int64_t local_heads = cache.pending_local_heads;
+  const int32_t seq = cache.pending_seq;
+  const size_t slot = cache.pending_slot;
+  cache.pending_active = false;
+  cache.pending_seq = 0;
+  cache.pending_q_rows = 0;
+  cache.pending_local_heads = 0;
+  if (q_rows == 0 || local_heads == 0) {
     return;
   }
-  dequant_engram_2layers_i32_into(hptr,
-                                  q_rows,
-                                  local_heads,
-                                  weight0,
-                                  scales0,
-                                  row_start0,
-                                  weight1,
-                                  scales1,
-                                  row_start1,
-                                  dst,
-                                  dst + q_rows * local_cols);
-  if (out1_ptr == out0_ptr + q_rows * local_cols) {
+  CHECK_GT(seq, 0);
+  const int64_t local_cols = local_heads * cols;
+  CHECK_EQ(out0.sizes(), torch::IntArrayRef({q_rows, local_cols}));
+  CHECK_EQ(out1.sizes(), torch::IntArrayRef({q_rows, local_cols}));
+  CHECK(cache.d2h_events[slot] != nullptr);
+
+  wait_engram_d2h_event(cache.d2h_events[slot], q_rows);
+
+  if (cache.h2d_stream == nullptr) {
     CHECK_EQ(
-        musaMemcpyAsync(
-            out0_ptr, dst, layer_bytes * 2, musaMemcpyHostToDevice, stream),
+        musaStreamCreateWithFlags(&cache.h2d_stream, musaStreamNonBlocking),
         musaSuccess);
-  } else {
-    CHECK_EQ(musaMemcpyAsync(
-                 out0_ptr, dst, layer_bytes, musaMemcpyHostToDevice, stream),
-             musaSuccess);
-    CHECK_EQ(musaMemcpyAsync(out1_ptr,
-                             dst + q_rows * local_cols,
-                             layer_bytes,
-                             musaMemcpyHostToDevice,
-                             stream),
+  }
+  if (cache.prev_replay_done != nullptr) {
+    CHECK_EQ(musaStreamWaitEvent(cache.h2d_stream, cache.prev_replay_done, 0),
              musaSuccess);
   }
+
+  const int64_t need_rows = std::max<int64_t>(2 * q_rows, kMinLutPinRows);
+  torch::Tensor& pin = cache.lut_pin[slot];
+  if (!pin.defined() || pin.size(0) < need_rows || pin.size(1) != local_cols) {
+    pin = torch::empty({need_rows, local_cols},
+                       torch::TensorOptions()
+                           .device(torch::kCPU)
+                           .dtype(torch::kBFloat16)
+                           .pinned_memory(true));
+  }
+  const int32_t* hptr = cache.h_pin[slot].data_ptr<int32_t>();
+  uint16_t* dst0 = reinterpret_cast<uint16_t*>(pin.data_ptr());
+  uint16_t* dst1 = dst0 + q_rows * local_cols;
+  const int32_t* seq_ptr = cache.seq_pin.data_ptr<int32_t>() + slot;
+  int32_t* flags_ptr = ready_flags.data_ptr<int32_t>();
+  const size_t layer_bytes =
+      static_cast<size_t>(q_rows * local_cols) * sizeof(uint16_t);
+
+  dequant_engram_1layer_decode_into(hptr,
+                                    q_rows,
+                                    /*layer_idx=*/0,
+                                    local_heads,
+                                    weight0,
+                                    scales0,
+                                    row_start0,
+                                    dst0,
+                                    enable_decode_parallel);
+  CHECK_EQ(musaMemcpyAsync(out0.data_ptr(),
+                           dst0,
+                           layer_bytes,
+                           musaMemcpyHostToDevice,
+                           cache.h2d_stream),
+           musaSuccess);
+  CHECK_EQ(musaMemcpyAsync(flags_ptr,
+                           seq_ptr,
+                           sizeof(int32_t),
+                           musaMemcpyHostToDevice,
+                           cache.h2d_stream),
+           musaSuccess);
+
+  dequant_engram_1layer_decode_into(hptr,
+                                    q_rows,
+                                    /*layer_idx=*/1,
+                                    local_heads,
+                                    weight1,
+                                    scales1,
+                                    row_start1,
+                                    dst1,
+                                    enable_decode_parallel);
+  CHECK_EQ(musaMemcpyAsync(out1.data_ptr(),
+                           dst1,
+                           layer_bytes,
+                           musaMemcpyHostToDevice,
+                           cache.h2d_stream),
+           musaSuccess);
+  CHECK_EQ(musaMemcpyAsync(flags_ptr + 1,
+                           seq_ptr,
+                           sizeof(int32_t),
+                           musaMemcpyHostToDevice,
+                           cache.h2d_stream),
+           musaSuccess);
+
+  if (cache.slot_done_events[slot] == nullptr) {
+    CHECK_EQ(musaEventCreateWithFlags(&cache.slot_done_events[slot],
+                                      musaEventDisableTiming),
+             musaSuccess);
+  }
+  CHECK_EQ(musaEventRecord(cache.slot_done_events[slot], cache.h2d_stream),
+           musaSuccess);
+
+  // Read back ready_flags on compute_stream after graph replay and before
+  // prev_replay_done lets h2d_stream overwrite ready_flags on the next step.
+  if (!cache.status_pin.defined() ||
+      cache.status_pin.numel() < static_cast<int64_t>(kAsyncRingSlots * 2)) {
+    cache.status_pin = torch::zeros({static_cast<int64_t>(kAsyncRingSlots * 2)},
+                                    torch::TensorOptions()
+                                        .device(torch::kCPU)
+                                        .dtype(torch::kInt32)
+                                        .pinned_memory(true));
+  }
+  CHECK_EQ(musaMemcpyAsync(cache.status_pin.data_ptr<int32_t>() + slot * 2,
+                           flags_ptr,
+                           2 * sizeof(int32_t),
+                           musaMemcpyDeviceToHost,
+                           compute_stream),
+           musaSuccess);
+  if (cache.status_done_events[slot] == nullptr) {
+    CHECK_EQ(musaEventCreateWithFlags(&cache.status_done_events[slot],
+                                      musaEventDisableTiming),
+             musaSuccess);
+  }
+  CHECK_EQ(musaEventRecord(cache.status_done_events[slot], compute_stream),
+           musaSuccess);
+  cache.status_pending[slot] = true;
+
+  if (cache.prev_replay_done == nullptr) {
+    CHECK_EQ(musaEventCreateWithFlags(&cache.prev_replay_done,
+                                      musaEventDisableTiming),
+             musaSuccess);
+  }
+  CHECK_EQ(musaEventRecord(cache.prev_replay_done, compute_stream),
+           musaSuccess);
+}
+
+void deepseek_v41_engram_decode_prepare_async_abort(
+    const torch::Tensor& expected_seq) {
+  CHECK(expected_seq.defined());
+  CHECK(expected_seq.device().type() == torch::kPrivateUse1);
+  const int32_t dev_idx = static_cast<int32_t>(expected_seq.device().index());
+  EngramLutCache& cache = get_engram_lut_cache(dev_idx);
+  std::lock_guard<std::mutex> cache_lock(cache.mu);
+  check_completed_engram_wait_status(cache, /*sync_slot=*/false, 0);
+  cache.pending_active = false;
+  cache.pending_seq = 0;
+  cache.pending_q_rows = 0;
+  cache.pending_local_heads = 0;
 }
 
 }  // namespace xllm::kernel::musa

@@ -15,6 +15,9 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
+
 #include "core/kernels/musa/dsv41_ar_mhc_kernels.cuh"
 #include "core/kernels/musa/dsv41_collective_common.cuh"
 #include "core/kernels/musa/dsv41_w4a8_ar_mhc_kernels.cuh"
@@ -383,6 +386,11 @@ class CustomAllreduce final {
   }
 
   void set_algorithm(int algorithm) { algorithm_ = algorithm; }
+  void set_mp_count(int mp_count) {
+    if (mp_count > 0) {
+      mp_count_ = mp_count;
+    }
+  }
 
   std::pair<std::string, std::vector<int64_t>> get_graph_buffer_ipc_meta() {
     auto num_buffers = graph_unreg_buffers_.size();
@@ -491,47 +499,11 @@ class CustomAllreduce final {
    * only take a small amount of SMs. Not quite sure the underlying reason,
    * but my guess is that too many SMs will cause contention on NVLink bus.
    */
-  static int get_custom_flush_mode() {
-    static const int flush_mode = []() {
-      const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_FLUSH_MODE");
-      int v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : 2;
-      if (v == 5)
-        v = 3;  // Upgrade unsafe device-only fence (5) to system fence (3)
-      return (v >= 0 && v <= 4) ? v : 2;
-    }();
-    return flush_mode;
-  }
-
-  static int get_custom_small_threads() {
-    static const int small_threads = []() {
-      const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_SMALL_THREADS");
-      int v = (e != nullptr && e[0] != '\0') ? std::atoi(e) : 256;
-      return (v == 32 || v == 64 || v == 128 || v == 256 || v == 512) ? v : 256;
-    }();
-    return small_threads;
-  }
-
-  template <typename Fn>
-  static void dispatch_flush_mode(int fm, Fn&& fn) {
-    switch (fm) {
-      case 0:
-        fn(std::integral_constant<int, 0>{});
-        break;
-      case 1:
-        fn(std::integral_constant<int, 1>{});
-        break;
-      case 3:
-      case 5:
-        fn(std::integral_constant<int, 3>{});
-        break;
-      case 4:
-        fn(std::integral_constant<int, 4>{});
-        break;
-      default:
-        fn(std::integral_constant<int, 2>{});
-        break;
-    }
-  }
+  static constexpr int32_t kSmallArThreads = 64;
+  static constexpr int32_t kPush1sMaxRows = 24;
+  static constexpr int32_t kOnePassMinRows = 24;
+  static constexpr int32_t kMhcFusedMaxRows = 128;
+  static constexpr int32_t kMhcFusedHidden = 5120;
 
   template <typename T>
   void allreduce_fused_1barrier(cudaStream_t stream,
@@ -542,7 +514,9 @@ class CustomAllreduce final {
                                 int size,
                                 int threads = 512,
                                 int block_limit = -1) {
-    if (block_limit <= 0) block_limit = mp_count_;
+    if (block_limit <= 0) {
+      block_limit = mp_count_;
+    }
     auto d = packed_t<T>::P::size;
     CHECK_EQ(size % d, 0) << "fused 1barrier AR requires 16B alignment";
     auto reg_it = buffers_.find(registered_base);
@@ -557,9 +531,8 @@ class CustomAllreduce final {
                  ? static_cast<size_t>(std::stoull(e))
                  : size_t{65536};
     }();
-    const int small_threads = get_custom_small_threads();
-    if (bytes <= small_max_bytes && threads > small_threads) {
-      threads = small_threads;
+    if (bytes <= small_max_bytes && threads > kSmallArThreads) {
+      threads = kSmallArThreads;
     }
     static const int small_max_blocks = []() {
       const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BLOCKS");
@@ -574,53 +547,50 @@ class CustomAllreduce final {
     const size_t base_slot_bytes = registered_bytes / 2;
     const size_t slot_stride_bytes = registered_bytes / 8;
     const uint32_t slot_id = (++fused_slot_seq_) & 3u;
-    dispatch_flush_mode(get_custom_flush_mode(), [&](auto fm_tag) {
-      constexpr int kFM = decltype(fm_tag)::value;
-      switch (world_size_) {
-        case 2:
-          cross_device_reduce_1stage_fused_1barrier<T, 2, kFM>
-              <<<blocks, threads, 0, stream>>>(ptrs,
-                                               sg_,
-                                               self_sg_,
-                                               raw_input,
-                                               output,
-                                               rank_,
-                                               size,
-                                               base_slot_bytes,
-                                               slot_stride_bytes,
-                                               slot_id);
-          break;
-        case 4:
-          cross_device_reduce_1stage_fused_1barrier<T, 4, kFM>
-              <<<blocks, threads, 0, stream>>>(ptrs,
-                                               sg_,
-                                               self_sg_,
-                                               raw_input,
-                                               output,
-                                               rank_,
-                                               size,
-                                               base_slot_bytes,
-                                               slot_stride_bytes,
-                                               slot_id);
-          break;
-        case 8:
-          cross_device_reduce_1stage_fused_1barrier<T, 8, kFM>
-              <<<blocks, threads, 0, stream>>>(ptrs,
-                                               sg_,
-                                               self_sg_,
-                                               raw_input,
-                                               output,
-                                               rank_,
-                                               size,
-                                               base_slot_bytes,
-                                               slot_stride_bytes,
-                                               slot_id);
-          break;
-        default:
-          LOG(FATAL) << "unsupported world_size for fused 1barrier AR: "
-                     << world_size_;
-      }
-    });
+    switch (world_size_) {
+      case 2:
+        cross_device_reduce_1stage_fused_1barrier<T, 2, kDefaultIpcFlushMode>
+            <<<blocks, threads, 0, stream>>>(ptrs,
+                                             sg_,
+                                             self_sg_,
+                                             raw_input,
+                                             output,
+                                             rank_,
+                                             size,
+                                             base_slot_bytes,
+                                             slot_stride_bytes,
+                                             slot_id);
+        break;
+      case 4:
+        cross_device_reduce_1stage_fused_1barrier<T, 4, kDefaultIpcFlushMode>
+            <<<blocks, threads, 0, stream>>>(ptrs,
+                                             sg_,
+                                             self_sg_,
+                                             raw_input,
+                                             output,
+                                             rank_,
+                                             size,
+                                             base_slot_bytes,
+                                             slot_stride_bytes,
+                                             slot_id);
+        break;
+      case 8:
+        cross_device_reduce_1stage_fused_1barrier<T, 8, kDefaultIpcFlushMode>
+            <<<blocks, threads, 0, stream>>>(ptrs,
+                                             sg_,
+                                             self_sg_,
+                                             raw_input,
+                                             output,
+                                             rank_,
+                                             size,
+                                             base_slot_bytes,
+                                             slot_stride_bytes,
+                                             slot_id);
+        break;
+      default:
+        LOG(FATAL) << "unsupported world_size for fused 1barrier AR: "
+                   << world_size_;
+    }
   }
 
   template <typename T>
@@ -646,9 +616,8 @@ class CustomAllreduce final {
     auto bytes = size * sizeof(typename packed_t<T>::P);
     // Wave 5B-3: use smaller thread count for <=256KB payloads to double
     // SM/MTLink block parallelism.
-    const int small_threads = get_custom_small_threads();
-    if (bytes <= 256 * 1024 && threads > small_threads) {
-      threads = small_threads;
+    if (bytes <= 256 * 1024 && threads > kSmallArThreads) {
+      threads = kSmallArThreads;
     }
     int blocks = std::min(block_limit, (size + threads - 1) / threads);
 
@@ -778,9 +747,8 @@ class CustomAllreduce final {
         << "registered_base not found for fused 1barrier AG";
     RankData* ptrs = reg_it->second;
     const int vecs_per_rank = static_cast<int>(bytes_per_rank / 16);
-    const int small_threads = get_custom_small_threads();
-    if (bytes_per_rank <= 256 * 1024 && threads > small_threads) {
-      threads = small_threads;
+    if (bytes_per_rank <= 256 * 1024 && threads > kSmallArThreads) {
+      threads = kSmallArThreads;
     }
     static const int ag_small_max_blocks = []() {
       const char* e = std::getenv("XLLM_MUSA_CUSTOM_AR_SMALL_MAX_BLOCKS");
@@ -795,56 +763,53 @@ class CustomAllreduce final {
     const size_t base_slot_bytes = registered_bytes / 2;
     const size_t slot_stride_bytes = registered_bytes / 8;
     const uint32_t slot_id = (++fused_slot_seq_) & 3u;
-    dispatch_flush_mode(get_custom_flush_mode(), [&](auto fm_tag) {
-      constexpr int kFM = decltype(fm_tag)::value;
-      switch (world_size_) {
-        case 2:
-          cross_device_allgather_1stage_fused_1barrier<2, kFM>
-              <<<blocks, threads, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  reinterpret_cast<const uint4*>(raw_input),
-                  reinterpret_cast<uint4*>(output),
-                  rank_,
-                  vecs_per_rank,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-          break;
-        case 4:
-          cross_device_allgather_1stage_fused_1barrier<4, kFM>
-              <<<blocks, threads, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  reinterpret_cast<const uint4*>(raw_input),
-                  reinterpret_cast<uint4*>(output),
-                  rank_,
-                  vecs_per_rank,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-          break;
-        case 8:
-          cross_device_allgather_1stage_fused_1barrier<8, kFM>
-              <<<blocks, threads, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  reinterpret_cast<const uint4*>(raw_input),
-                  reinterpret_cast<uint4*>(output),
-                  rank_,
-                  vecs_per_rank,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-          break;
-        default:
-          LOG(FATAL) << "unsupported world_size for fused 1barrier AG: "
-                     << world_size_;
-      }
-    });
+    switch (world_size_) {
+      case 2:
+        cross_device_allgather_1stage_fused_1barrier<2, kDefaultIpcFlushMode>
+            <<<blocks, threads, 0, stream>>>(
+                ptrs,
+                sg_,
+                self_sg_,
+                reinterpret_cast<const uint4*>(raw_input),
+                reinterpret_cast<uint4*>(output),
+                rank_,
+                vecs_per_rank,
+                base_slot_bytes,
+                slot_stride_bytes,
+                slot_id);
+        break;
+      case 4:
+        cross_device_allgather_1stage_fused_1barrier<4, kDefaultIpcFlushMode>
+            <<<blocks, threads, 0, stream>>>(
+                ptrs,
+                sg_,
+                self_sg_,
+                reinterpret_cast<const uint4*>(raw_input),
+                reinterpret_cast<uint4*>(output),
+                rank_,
+                vecs_per_rank,
+                base_slot_bytes,
+                slot_stride_bytes,
+                slot_id);
+        break;
+      case 8:
+        cross_device_allgather_1stage_fused_1barrier<8, kDefaultIpcFlushMode>
+            <<<blocks, threads, 0, stream>>>(
+                ptrs,
+                sg_,
+                self_sg_,
+                reinterpret_cast<const uint4*>(raw_input),
+                reinterpret_cast<uint4*>(output),
+                rank_,
+                vecs_per_rank,
+                base_slot_bytes,
+                slot_stride_bytes,
+                slot_id);
+        break;
+      default:
+        LOG(FATAL) << "unsupported world_size for fused 1barrier AG: "
+                   << world_size_;
+    }
   }
 
   void allreduce_mhc_post_norm_1barrier(cudaStream_t stream,
@@ -871,293 +836,224 @@ class CustomAllreduce final {
     const uint32_t slot_id = (++fused_slot_seq_) & 3u;
     const bool do_norm =
         (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
-    // Wave 9F: Hardware-verified Push1s (M<=24) + Pull2s_FM6 Flat (M<=120)
-    // Fused AR+mHC!
-    static const int w9f_ar_mode = []() {
-      const char* e = std::getenv("XLLM_DSV41_W9F_AR_MHC_MODE");
-      return (e && e[0]) ? std::atoi(e) : 0;
-    }();
-    if (w9f_ar_mode > 0 && world_size_ == 8 && mhc_psq_ != nullptr && M >= 1 &&
-        M <= 128 && hidden == 5120) {
+    if (world_size_ == 8 && mhc_psq_ != nullptr && M >= 1 &&
+        M <= kMhcFusedMaxRows && hidden == kMhcFusedHidden) {
       float* psq20 = mhc_psq_ + 4096 + static_cast<size_t>(slot_id & 3u) * 2560;
-      const int do_norm_i = do_norm ? 1 : 0;
-      const int total_vecs = M * 640;
-      const int chunk = (((total_vecs + 7) / 8) + 31) & ~31;
+      const int32_t do_norm_i = do_norm ? 1 : 0;
+      const int32_t total_vecs = M * 640;
+      const int32_t chunk = (((total_vecs + 7) / 8) + 31) & ~31;
       const size_t push1s_need =
           static_cast<size_t>(8) * static_cast<size_t>(total_vecs) * 16;
       const size_t push2s_half_need =
           static_cast<size_t>(8) * static_cast<size_t>(chunk) * 16;
-      static const int w9l_1pass_min_m = []() {
-        const char* e = std::getenv("XLLM_DSV41_W9L_1PASS_MIN_M");
-        return (e && e[0]) ? std::atoi(e) : 24;
-      }();
-      static const int w9m_1pass_max_m = []() {
-        const char* e = std::getenv("XLLM_DSV41_W9M_1PASS_MAX_M");
-        return (e && e[0]) ? std::atoi(e) : 56;
-      }();
       const size_t row_1pass_need = static_cast<size_t>(M) * 640 * 16;
-      const bool w9l_prefer_1pass =
-          (w9l_1pass_min_m > 0 && M >= w9l_1pass_min_m &&
-           M <= w9m_1pass_max_m && row_1pass_need <= (slot_stride_bytes >> 1));
-      if (!w9l_prefer_1pass && (M <= 24 || w9f_ar_mode == 2) &&
+      const bool prefer_1pass = (M >= kOnePassMinRows && M <= mp_count_ &&
+                                 row_1pass_need <= (slot_stride_bytes >> 1));
+      if (!prefer_1pass && M <= kPush1sMaxRows && M * 2 <= mp_count_ &&
           push1s_need <= slot_stride_bytes) {
-        static const int w9o_push1s_bpr_max_m = []() {
-          const char* e = std::getenv("XLLM_DSV41_W9O_PUSH1S_BPR_MAX_M");
-          return (e && e[0]) ? std::atoi(e) : 24;
-        }();
-        if (w9o_push1s_bpr_max_m > 0 && M <= w9o_push1s_bpr_max_m && M <= 24) {
-          uint32_t* done_base = reinterpret_cast<uint32_t*>(mhc_psq_ + 14336) +
-                                static_cast<size_t>(slot_id & 3u) * 256;
-          if (mp_count_ >= 60) {
-            if (M <= 6) {
-              w9o_push1s_bpr_1kernel_mhc_kernel<64, 10>
-                  <<<static_cast<uint32_t>(M * 10), 64, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      raw_input,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 0 * 64,
-                      rank_,
-                      M,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else if (M <= 12) {
-              w9o_push1s_bpr_1kernel_mhc_kernel<128, 5>
-                  <<<static_cast<uint32_t>(M * 5), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      raw_input,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 1 * 64,
-                      rank_,
-                      M,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else if (M <= 15) {
-              w9o_push1s_bpr_1kernel_mhc_kernel<128, 4>
-                  <<<static_cast<uint32_t>(M * 4), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      raw_input,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 2 * 64,
-                      rank_,
-                      M,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else {
-              w9o_push1s_bpr_1kernel_mhc_kernel<128, 2>
-                  <<<static_cast<uint32_t>(M * 2), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      raw_input,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 3 * 64,
-                      rank_,
-                      M,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            }
-          } else {
-            // 28-core / 56-MP (mp_count_ < 60): each Bpr uses its own done_base
-            // slot
-            // (+0*64 exclusively Bpr=8, +1*64 Bpr=5, +2*64 Bpr=4, +3*64 Bpr=2)
-            // so ticket % Bpr never collides.
-            if (M * 8 <= mp_count_) {
-              w9o_push1s_bpr_1kernel_mhc_kernel<128, 8>
-                  <<<static_cast<uint32_t>(M * 8), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      raw_input,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 0 * 64,
-                      rank_,
-                      M,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else if (M * 5 <= mp_count_) {
-              w9o_push1s_bpr_1kernel_mhc_kernel<128, 5>
-                  <<<static_cast<uint32_t>(M * 5), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      raw_input,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 1 * 64,
-                      rank_,
-                      M,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else if (M * 4 <= mp_count_) {
-              w9o_push1s_bpr_1kernel_mhc_kernel<128, 4>
-                  <<<static_cast<uint32_t>(M * 4), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      raw_input,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 2 * 64,
-                      rank_,
-                      M,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else {
-              w9o_push1s_bpr_1kernel_mhc_kernel<128, 2>
-                  <<<static_cast<uint32_t>(M * 2), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      raw_input,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 3 * 64,
-                      rank_,
-                      M,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            }
+        uint32_t* done_base = reinterpret_cast<uint32_t*>(mhc_psq_ + 14336) +
+                              static_cast<size_t>(slot_id & 3u) * 256;
+        if (mp_count_ >= 60) {
+          if (M <= 6) {
+            w9o_push1s_bpr_1kernel_mhc_kernel<64, 10>
+                <<<static_cast<uint32_t>(M * 10), 64, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    raw_input,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 0 * 64,
+                    rank_,
+                    M,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M <= 12) {
+            w9o_push1s_bpr_1kernel_mhc_kernel<128, 5>
+                <<<static_cast<uint32_t>(M * 5), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    raw_input,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 1 * 64,
+                    rank_,
+                    M,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M <= 15) {
+            w9o_push1s_bpr_1kernel_mhc_kernel<128, 4>
+                <<<static_cast<uint32_t>(M * 4), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    raw_input,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 2 * 64,
+                    rank_,
+                    M,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M * 2 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_mhc_kernel<128, 2>
+                <<<static_cast<uint32_t>(M * 2), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    raw_input,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 3 * 64,
+                    rank_,
+                    M,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
           }
-          return;
+        } else {
+          // 28-core / 56-MP (mp_count_ < 60): each Bpr uses its own done_base
+          // slot
+          // (+0*64 exclusively Bpr=8, +1*64 Bpr=5, +2*64 Bpr=4, +3*64 Bpr=2)
+          // so ticket % Bpr never collides.
+          if (M * 8 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_mhc_kernel<128, 8>
+                <<<static_cast<uint32_t>(M * 8), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    raw_input,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 0 * 64,
+                    rank_,
+                    M,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M * 5 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_mhc_kernel<128, 5>
+                <<<static_cast<uint32_t>(M * 5), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    raw_input,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 1 * 64,
+                    rank_,
+                    M,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M * 4 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_mhc_kernel<128, 4>
+                <<<static_cast<uint32_t>(M * 4), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    raw_input,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 2 * 64,
+                    rank_,
+                    M,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M * 2 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_mhc_kernel<128, 2>
+                <<<static_cast<uint32_t>(M * 2), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    raw_input,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 3 * 64,
+                    rank_,
+                    M,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          }
         }
-        w9h_push1s_uint4_mhc_kernel<128>
-            <<<static_cast<uint32_t>(mp_count_), 128, 0, stream>>>(
-                ptrs,
-                sg_,
-                self_sg_,
-                raw_input,
-                opt_addend,
-                residual,
-                h_post,
-                h_comb,
-                h_pre,
-                res1_out,
-                norm_out,
-                psq20,
-                rank_,
-                M,
-                do_norm_i,
-                base_slot_bytes,
-                slot_stride_bytes,
-                slot_id);
-        if (do_norm) {
-          w9j_launch_fin20(norm_out, psq20, norm_w, M, eps, stream, mp_count_);
-        }
-        return;
-      }
-      if (mp_count_ >= 60 && M > mp_count_ && M <= 128 &&
-          row_1pass_need <= (slot_stride_bytes >> 1)) {
-        w9l_fused_push2s_1pass_mhc_kernel<128>
-            <<<static_cast<uint32_t>(M), 128, 0, stream>>>(ptrs,
-                                                           sg_,
-                                                           self_sg_,
-                                                           raw_input,
-                                                           opt_addend,
-                                                           residual,
-                                                           h_post,
-                                                           h_comb,
-                                                           h_pre,
-                                                           res1_out,
-                                                           norm_out,
-                                                           norm_w,
-                                                           rank_,
-                                                           M,
-                                                           do_norm_i,
-                                                           eps,
-                                                           base_slot_bytes,
-                                                           slot_stride_bytes,
-                                                           slot_id);
         return;
       }
       if (M > mp_count_ && M <= std::min(3 * mp_count_, 128) &&
@@ -1188,127 +1084,64 @@ class CustomAllreduce final {
             slot_id);
         return;
       }
-      if (w9l_prefer_1pass) {
-        // W9R_1PASS_256_MAX_M_CAP
-        static const bool w9q_1pass_256 = []() {
-          const char* e = std::getenv("XLLM_DSV41_W9Q_1PASS_256");
-          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
-        }();
-        static const int w9q_1pass_256_max_m = []() {
-          const char* e = std::getenv("XLLM_DSV41_W9Q_1PASS_256_MAX_M");
-          return (e && e[0]) ? std::atoi(e) : 56;
-        }();
-        const int g1p = (M <= mp_count_) ? M
-                                         : ((M <= 2 * mp_count_) ? ((M + 1) / 2)
-                                                                 : mp_count_);
-        if (w9q_1pass_256 && M <= w9q_1pass_256_max_m && M <= mp_count_) {
-          w9q_fused_push2s_1pass_256_mhc_kernel<<<static_cast<uint32_t>(M),
-                                                  256,
-                                                  0,
-                                                  stream>>>(ptrs,
-                                                            sg_,
-                                                            self_sg_,
-                                                            raw_input,
-                                                            opt_addend,
-                                                            residual,
-                                                            h_post,
-                                                            h_comb,
-                                                            h_pre,
-                                                            res1_out,
-                                                            norm_out,
-                                                            norm_w,
-                                                            rank_,
-                                                            M,
-                                                            do_norm_i,
-                                                            eps,
-                                                            base_slot_bytes,
-                                                            slot_stride_bytes,
-                                                            slot_id);
-        } else {
-          w9l_fused_push2s_1pass_mhc_kernel<128>
-              <<<static_cast<uint32_t>(g1p), 128, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  raw_input,
-                  opt_addend,
-                  residual,
-                  h_post,
-                  h_comb,
-                  h_pre,
-                  res1_out,
-                  norm_out,
-                  norm_w,
-                  rank_,
-                  M,
-                  do_norm_i,
-                  eps,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-        }
+      if (prefer_1pass) {
+        w9q_fused_push2s_1pass_256_mhc_kernel<<<static_cast<uint32_t>(M),
+                                                256,
+                                                0,
+                                                stream>>>(ptrs,
+                                                          sg_,
+                                                          self_sg_,
+                                                          raw_input,
+                                                          opt_addend,
+                                                          residual,
+                                                          h_post,
+                                                          h_comb,
+                                                          h_pre,
+                                                          res1_out,
+                                                          norm_out,
+                                                          norm_w,
+                                                          rank_,
+                                                          M,
+                                                          do_norm_i,
+                                                          eps,
+                                                          base_slot_bytes,
+                                                          slot_stride_bytes,
+                                                          slot_id);
         return;
       }
       if (push2s_half_need <= (slot_stride_bytes >> 1)) {
-        static const bool w9k_push2s_256 = []() {
-          const char* e = std::getenv("XLLM_DSV41_W9K_PUSH2S_THR256");
-          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
-        }();
-        if (w9k_push2s_256) {
-          w9g_fused_push2s_sb_mhc_kernel<256>
-              <<<static_cast<uint32_t>(mp_count_), 256, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  raw_input,
-                  opt_addend,
-                  residual,
-                  h_post,
-                  h_comb,
-                  h_pre,
-                  res1_out,
-                  norm_out,
-                  psq20,
-                  rank_,
-                  M,
-                  do_norm_i,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-        } else {
-          w9g_fused_push2s_sb_mhc_kernel<128>
-              <<<static_cast<uint32_t>(mp_count_), 128, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  raw_input,
-                  opt_addend,
-                  residual,
-                  h_post,
-                  h_comb,
-                  h_pre,
-                  res1_out,
-                  norm_out,
-                  psq20,
-                  rank_,
-                  M,
-                  do_norm_i,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-        }
+        w9g_fused_push2s_sb_mhc_kernel<256>
+            <<<static_cast<uint32_t>(mp_count_), 256, 0, stream>>>(
+                ptrs,
+                sg_,
+                self_sg_,
+                raw_input,
+                opt_addend,
+                residual,
+                h_post,
+                h_comb,
+                h_pre,
+                res1_out,
+                norm_out,
+                psq20,
+                rank_,
+                M,
+                do_norm_i,
+                base_slot_bytes,
+                slot_stride_bytes,
+                slot_id);
         if (do_norm) {
           w9j_launch_fin20(norm_out, psq20, norm_w, M, eps, stream, mp_count_);
         }
         return;
       }
     }
-    const int blocks = std::min(M, 32);
+    const int32_t blocks = std::min(M, 32);
     const size_t smem =
         do_norm ? static_cast<size_t>((hidden + 8) * sizeof(float)) : 0;
     switch (world_size_) {
       case 2:
-        cross_device_ar_mhc_post_norm_1barrier<2, 2>
+        cross_device_ar_mhc_post_norm_1barrier<2, kDefaultIpcFlushMode>
             <<<blocks, 256, smem, stream>>>(ptrs,
                                             sg_,
                                             self_sg_,
@@ -1330,7 +1163,7 @@ class CustomAllreduce final {
                                             slot_id);
         break;
       case 4:
-        cross_device_ar_mhc_post_norm_1barrier<4, 2>
+        cross_device_ar_mhc_post_norm_1barrier<4, kDefaultIpcFlushMode>
             <<<blocks, 256, smem, stream>>>(ptrs,
                                             sg_,
                                             self_sg_,
@@ -1351,49 +1184,28 @@ class CustomAllreduce final {
                                             slot_stride_bytes,
                                             slot_id);
         break;
-      case 8: {
-        // W5W_POSTNORM_FM_LAUNCH
-        static const int w5w_pn_fm = []() {
-          const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-          return (e && e[0]) ? std::atoi(e) : 2;
-        }();
-        auto launch_pn8 = [&](auto fm_tag) {
-          constexpr int kFM = decltype(fm_tag)::value;
-          cross_device_ar_mhc_post_norm_1barrier<8, kFM>
-              <<<blocks, 256, smem, stream>>>(ptrs,
-                                              sg_,
-                                              self_sg_,
-                                              raw_input,
-                                              opt_addend,
-                                              residual,
-                                              h_post,
-                                              h_comb,
-                                              h_pre,
-                                              norm_w,
-                                              res1_out,
-                                              norm_out,
-                                              rank_,
-                                              M,
-                                              hidden,
-                                              eps,
-                                              base_slot_bytes,
-                                              slot_stride_bytes,
-                                              slot_id);
-        };
-        if (w5w_pn_fm == 0)
-          launch_pn8(std::integral_constant<int, 0>{});
-        else if (w5w_pn_fm == 1)
-          launch_pn8(std::integral_constant<int, 1>{});
-        else if (w5w_pn_fm == 3)
-          launch_pn8(std::integral_constant<int, 3>{});
-        else if (w5w_pn_fm == 4)
-          launch_pn8(std::integral_constant<int, 4>{});
-        else if (w5w_pn_fm == 5)
-          launch_pn8(std::integral_constant<int, 3>{});
-        else
-          launch_pn8(std::integral_constant<int, 2>{});
+      case 8:
+        cross_device_ar_mhc_post_norm_1barrier<8, kDefaultIpcFlushMode>
+            <<<blocks, 256, smem, stream>>>(ptrs,
+                                            sg_,
+                                            self_sg_,
+                                            raw_input,
+                                            opt_addend,
+                                            residual,
+                                            h_post,
+                                            h_comb,
+                                            h_pre,
+                                            norm_w,
+                                            res1_out,
+                                            norm_out,
+                                            rank_,
+                                            M,
+                                            hidden,
+                                            eps,
+                                            base_slot_bytes,
+                                            slot_stride_bytes,
+                                            slot_id);
         break;
-      }
       default:
         LOG(FATAL) << "unsupported world_size for fused AR+mHC: "
                    << world_size_;
@@ -1417,62 +1229,62 @@ class CustomAllreduce final {
     const size_t slot_stride_bytes = (registered_bytes - base_slot_bytes) / 4;
     const uint32_t slot_id = (++fused_slot_seq_) & 3u;
     const int blocks = std::min(B, kMaxBlocks);
-    dispatch_flush_mode(get_custom_flush_mode(), [&](auto fm_tag) {
-      constexpr int kFM = decltype(fm_tag)::value;
-      switch (world_size_) {
-        case 2:
-          cross_device_ag_argmax_1barrier<2, kFM><<<blocks, 32, 0, stream>>>(
-              ptrs,
-              sg_,
-              self_sg_,
-              reinterpret_cast<const uint4*>(packed_in),
-              prev_out,
-              tokens_out,
-              rank_,
-              B,
-              n_spec,
-              step_col,
-              base_slot_bytes,
-              slot_stride_bytes,
-              slot_id);
-          break;
-        case 4:
-          cross_device_ag_argmax_1barrier<4, kFM><<<blocks, 32, 0, stream>>>(
-              ptrs,
-              sg_,
-              self_sg_,
-              reinterpret_cast<const uint4*>(packed_in),
-              prev_out,
-              tokens_out,
-              rank_,
-              B,
-              n_spec,
-              step_col,
-              base_slot_bytes,
-              slot_stride_bytes,
-              slot_id);
-          break;
-        case 8:
-          cross_device_ag_argmax_1barrier<8, kFM><<<blocks, 32, 0, stream>>>(
-              ptrs,
-              sg_,
-              self_sg_,
-              reinterpret_cast<const uint4*>(packed_in),
-              prev_out,
-              tokens_out,
-              rank_,
-              B,
-              n_spec,
-              step_col,
-              base_slot_bytes,
-              slot_stride_bytes,
-              slot_id);
-          break;
-        default:
-          LOG(FATAL) << "unsupported world_size for fused AG+argmax: "
-                     << world_size_;
-      }
-    });
+    switch (world_size_) {
+      case 2:
+        cross_device_ag_argmax_1barrier<2, kDefaultIpcFlushMode>
+            <<<blocks, 32, 0, stream>>>(
+                ptrs,
+                sg_,
+                self_sg_,
+                reinterpret_cast<const uint4*>(packed_in),
+                prev_out,
+                tokens_out,
+                rank_,
+                B,
+                n_spec,
+                step_col,
+                base_slot_bytes,
+                slot_stride_bytes,
+                slot_id);
+        break;
+      case 4:
+        cross_device_ag_argmax_1barrier<4, kDefaultIpcFlushMode>
+            <<<blocks, 32, 0, stream>>>(
+                ptrs,
+                sg_,
+                self_sg_,
+                reinterpret_cast<const uint4*>(packed_in),
+                prev_out,
+                tokens_out,
+                rank_,
+                B,
+                n_spec,
+                step_col,
+                base_slot_bytes,
+                slot_stride_bytes,
+                slot_id);
+        break;
+      case 8:
+        cross_device_ag_argmax_1barrier<8, kDefaultIpcFlushMode>
+            <<<blocks, 32, 0, stream>>>(
+                ptrs,
+                sg_,
+                self_sg_,
+                reinterpret_cast<const uint4*>(packed_in),
+                prev_out,
+                tokens_out,
+                rank_,
+                B,
+                n_spec,
+                step_col,
+                base_slot_bytes,
+                slot_stride_bytes,
+                slot_id);
+        break;
+      default:
+        LOG(FATAL) << "unsupported world_size for fused AG+argmax: "
+                   << world_size_;
+    }
   }
 
   void w4a8_combine_ar_mhc_1barrier(cudaStream_t stream,
@@ -1504,355 +1316,272 @@ class CustomAllreduce final {
     const uint32_t slot_id = (++fused_slot_seq_) & 3u;
     const bool do_norm =
         (norm_w != nullptr && norm_out != nullptr && h_pre != nullptr);
-    // Wave 9F: Hardware-verified Push1s (M<=24) + Pull2s_FM6 Flat (M<=120)
-    // Fused W4A8 Combine+AR+mHC!
-    static const int w9f_w4_ar_mode = []() {
-      const char* e = std::getenv("XLLM_DSV41_W9F_AR_MHC_MODE");
-      return (e && e[0]) ? std::atoi(e) : 0;
-    }();
-    if (w9f_w4_ar_mode > 0 && world_size_ == 8 && mhc_psq_ != nullptr &&
-        M >= 1 && M <= 128 && hidden == 5120) {
+    if (world_size_ == 8 && mhc_psq_ != nullptr && M >= 1 &&
+        M <= kMhcFusedMaxRows && hidden == kMhcFusedHidden) {
       float* psq20 = mhc_psq_ + 4096 + static_cast<size_t>(slot_id & 3u) * 2560;
-      const int do_norm_i = do_norm ? 1 : 0;
-      const int total_vecs = M * 640;
-      const int chunk = (((total_vecs + 7) / 8) + 31) & ~31;
+      const int32_t do_norm_i = do_norm ? 1 : 0;
+      const int32_t total_vecs = M * 640;
+      const int32_t chunk = (((total_vecs + 7) / 8) + 31) & ~31;
       const size_t push1s_need =
           static_cast<size_t>(8) * static_cast<size_t>(total_vecs) * 16;
       const size_t push2s_half_need =
           static_cast<size_t>(8) * static_cast<size_t>(chunk) * 16;
-      static const int w9l_w4_1pass_min_m = []() {
-        const char* e = std::getenv("XLLM_DSV41_W9L_1PASS_MIN_M");
-        return (e && e[0]) ? std::atoi(e) : 24;
-      }();
-      static const int w9m_w4_1pass_max_m = []() {
-        const char* e = std::getenv("XLLM_DSV41_W9M_1PASS_MAX_M");
-        return (e && e[0]) ? std::atoi(e) : 56;
-      }();
       const size_t row_w4_1pass_need = static_cast<size_t>(M) * 640 * 16;
-      const bool w9l_w4_prefer_1pass =
-          (w9l_w4_1pass_min_m > 0 && M >= w9l_w4_1pass_min_m &&
-           M <= w9m_w4_1pass_max_m &&
-           row_w4_1pass_need <= (slot_stride_bytes >> 1));
-      if (!w9l_w4_prefer_1pass && (M <= 24 || w9f_w4_ar_mode == 2) &&
+      const bool prefer_1pass = (M >= kOnePassMinRows && M <= mp_count_ &&
+                                 row_w4_1pass_need <= (slot_stride_bytes >> 1));
+      if (!prefer_1pass && M <= kPush1sMaxRows && M * 2 <= mp_count_ &&
           push1s_need <= slot_stride_bytes) {
-        static const int w9o_w4_push1s_bpr_max_m = []() {
-          const char* e = std::getenv("XLLM_DSV41_W9O_PUSH1S_BPR_MAX_M");
-          return (e && e[0]) ? std::atoi(e) : 24;
-        }();
-        if (w9o_w4_push1s_bpr_max_m > 0 && M <= w9o_w4_push1s_bpr_max_m &&
-            M <= 24) {
-          uint32_t* done_base = reinterpret_cast<uint32_t*>(mhc_psq_ + 14336) +
-                                static_cast<size_t>(slot_id & 3u) * 256;
-          if (mp_count_ >= 60) {
-            if (M <= 6) {
-              w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<64, 10>
-                  <<<static_cast<uint32_t>(M * 10), 64, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      expert_output,
-                      expert_ids,
-                      route_rows,
-                      route_weights,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 0 * 64,
-                      rank_,
-                      M,
-                      topk,
-                      first_expert,
-                      capacity,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else if (M <= 12) {
-              w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 5>
-                  <<<static_cast<uint32_t>(M * 5), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      expert_output,
-                      expert_ids,
-                      route_rows,
-                      route_weights,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 1 * 64,
-                      rank_,
-                      M,
-                      topk,
-                      first_expert,
-                      capacity,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else if (M <= 15) {
-              w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 4>
-                  <<<static_cast<uint32_t>(M * 4), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      expert_output,
-                      expert_ids,
-                      route_rows,
-                      route_weights,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 2 * 64,
-                      rank_,
-                      M,
-                      topk,
-                      first_expert,
-                      capacity,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else {
-              w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 2>
-                  <<<static_cast<uint32_t>(M * 2), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      expert_output,
-                      expert_ids,
-                      route_rows,
-                      route_weights,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 3 * 64,
-                      rank_,
-                      M,
-                      topk,
-                      first_expert,
-                      capacity,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            }
-          } else {
-            // 28-core / 56-MP (mp_count_ < 60): each Bpr uses its own done_base
-            // slot
-            // (+0*64 exclusively Bpr=8, +1*64 Bpr=5, +2*64 Bpr=4, +3*64 Bpr=2)
-            // so ticket % Bpr never collides.
-            if (M * 8 <= mp_count_) {
-              w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 8>
-                  <<<static_cast<uint32_t>(M * 8), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      expert_output,
-                      expert_ids,
-                      route_rows,
-                      route_weights,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 0 * 64,
-                      rank_,
-                      M,
-                      topk,
-                      first_expert,
-                      capacity,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else if (M * 5 <= mp_count_) {
-              w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 5>
-                  <<<static_cast<uint32_t>(M * 5), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      expert_output,
-                      expert_ids,
-                      route_rows,
-                      route_weights,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 1 * 64,
-                      rank_,
-                      M,
-                      topk,
-                      first_expert,
-                      capacity,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else if (M * 4 <= mp_count_) {
-              w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 4>
-                  <<<static_cast<uint32_t>(M * 4), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      expert_output,
-                      expert_ids,
-                      route_rows,
-                      route_weights,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 2 * 64,
-                      rank_,
-                      M,
-                      topk,
-                      first_expert,
-                      capacity,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            } else {
-              w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 2>
-                  <<<static_cast<uint32_t>(M * 2), 128, 0, stream>>>(
-                      ptrs,
-                      sg_,
-                      self_sg_,
-                      expert_output,
-                      expert_ids,
-                      route_rows,
-                      route_weights,
-                      opt_addend,
-                      residual,
-                      h_post,
-                      h_comb,
-                      h_pre,
-                      res1_out,
-                      norm_out,
-                      norm_w,
-                      psq20,
-                      done_base + 3 * 64,
-                      rank_,
-                      M,
-                      topk,
-                      first_expert,
-                      capacity,
-                      do_norm_i,
-                      eps,
-                      base_slot_bytes,
-                      slot_stride_bytes,
-                      slot_id);
-            }
+        uint32_t* done_base = reinterpret_cast<uint32_t*>(mhc_psq_ + 14336) +
+                              static_cast<size_t>(slot_id & 3u) * 256;
+        if (mp_count_ >= 60) {
+          if (M <= 6) {
+            w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<64, 10>
+                <<<static_cast<uint32_t>(M * 10), 64, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    expert_output,
+                    expert_ids,
+                    route_rows,
+                    route_weights,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 0 * 64,
+                    rank_,
+                    M,
+                    topk,
+                    first_expert,
+                    capacity,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M <= 12) {
+            w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 5>
+                <<<static_cast<uint32_t>(M * 5), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    expert_output,
+                    expert_ids,
+                    route_rows,
+                    route_weights,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 1 * 64,
+                    rank_,
+                    M,
+                    topk,
+                    first_expert,
+                    capacity,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M <= 15) {
+            w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 4>
+                <<<static_cast<uint32_t>(M * 4), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    expert_output,
+                    expert_ids,
+                    route_rows,
+                    route_weights,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 2 * 64,
+                    rank_,
+                    M,
+                    topk,
+                    first_expert,
+                    capacity,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M * 2 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 2>
+                <<<static_cast<uint32_t>(M * 2), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    expert_output,
+                    expert_ids,
+                    route_rows,
+                    route_weights,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 3 * 64,
+                    rank_,
+                    M,
+                    topk,
+                    first_expert,
+                    capacity,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
           }
-          return;
+        } else {
+          // 28-core / 56-MP (mp_count_ < 60): each Bpr uses its own done_base
+          // slot
+          // (+0*64 exclusively Bpr=8, +1*64 Bpr=5, +2*64 Bpr=4, +3*64 Bpr=2)
+          // so ticket % Bpr never collides.
+          if (M * 8 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 8>
+                <<<static_cast<uint32_t>(M * 8), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    expert_output,
+                    expert_ids,
+                    route_rows,
+                    route_weights,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 0 * 64,
+                    rank_,
+                    M,
+                    topk,
+                    first_expert,
+                    capacity,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M * 5 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 5>
+                <<<static_cast<uint32_t>(M * 5), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    expert_output,
+                    expert_ids,
+                    route_rows,
+                    route_weights,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 1 * 64,
+                    rank_,
+                    M,
+                    topk,
+                    first_expert,
+                    capacity,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M * 4 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 4>
+                <<<static_cast<uint32_t>(M * 4), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    expert_output,
+                    expert_ids,
+                    route_rows,
+                    route_weights,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 2 * 64,
+                    rank_,
+                    M,
+                    topk,
+                    first_expert,
+                    capacity,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          } else if (M * 2 <= mp_count_) {
+            w9o_push1s_bpr_1kernel_w4a8_combine_mhc_kernel<128, 2>
+                <<<static_cast<uint32_t>(M * 2), 128, 0, stream>>>(
+                    ptrs,
+                    sg_,
+                    self_sg_,
+                    expert_output,
+                    expert_ids,
+                    route_rows,
+                    route_weights,
+                    opt_addend,
+                    residual,
+                    h_post,
+                    h_comb,
+                    h_pre,
+                    res1_out,
+                    norm_out,
+                    norm_w,
+                    psq20,
+                    done_base + 3 * 64,
+                    rank_,
+                    M,
+                    topk,
+                    first_expert,
+                    capacity,
+                    do_norm_i,
+                    eps,
+                    base_slot_bytes,
+                    slot_stride_bytes,
+                    slot_id);
+          }
         }
-        w9h_push1s_uint4_w4a8_combine_mhc_kernel<128>
-            <<<static_cast<uint32_t>(mp_count_), 128, 0, stream>>>(
-                ptrs,
-                sg_,
-                self_sg_,
-                expert_output,
-                expert_ids,
-                route_rows,
-                route_weights,
-                opt_addend,
-                residual,
-                h_post,
-                h_comb,
-                h_pre,
-                res1_out,
-                norm_out,
-                psq20,
-                rank_,
-                M,
-                topk,
-                first_expert,
-                capacity,
-                do_norm_i,
-                base_slot_bytes,
-                slot_stride_bytes,
-                slot_id);
-        if (do_norm) {
-          w9j_launch_fin20(norm_out, psq20, norm_w, M, eps, stream, mp_count_);
-        }
-        return;
-      }
-      if (mp_count_ >= 60 && M > mp_count_ && M <= 128 &&
-          row_w4_1pass_need <= (slot_stride_bytes >> 1)) {
-        w9l_fused_push2s_1pass_w4a8_combine_mhc_kernel<128>
-            <<<static_cast<uint32_t>(M), 128, 0, stream>>>(ptrs,
-                                                           sg_,
-                                                           self_sg_,
-                                                           expert_output,
-                                                           expert_ids,
-                                                           route_rows,
-                                                           route_weights,
-                                                           opt_addend,
-                                                           residual,
-                                                           h_post,
-                                                           h_comb,
-                                                           h_pre,
-                                                           res1_out,
-                                                           norm_out,
-                                                           norm_w,
-                                                           rank_,
-                                                           M,
-                                                           topk,
-                                                           first_expert,
-                                                           capacity,
-                                                           do_norm_i,
-                                                           eps,
-                                                           base_slot_bytes,
-                                                           slot_stride_bytes,
-                                                           slot_id);
         return;
       }
       if (M > mp_count_ && M <= std::min(3 * mp_count_, 128) &&
@@ -1889,151 +1618,77 @@ class CustomAllreduce final {
                       slot_id);
         return;
       }
-      if (w9l_w4_prefer_1pass) {
-        static const bool w9q_w4_1pass_256 = []() {
-          const char* e = std::getenv("XLLM_DSV41_W9Q_1PASS_256");
-          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
-        }();
-        static const int w9q_w4_1pass_256_max_m = []() {
-          const char* e = std::getenv("XLLM_DSV41_W9Q_1PASS_256_MAX_M");
-          return (e && e[0]) ? std::atoi(e) : 56;
-        }();
-        const int g1p = (M <= mp_count_) ? M
-                                         : ((M <= 2 * mp_count_) ? ((M + 1) / 2)
-                                                                 : mp_count_);
-        if (w9q_w4_1pass_256 && M <= w9q_w4_1pass_256_max_m && M <= mp_count_) {
-          w9q_fused_push2s_1pass_256_w4a8_combine_mhc_kernel<<<
-              static_cast<uint32_t>(M),
-              256,
-              0,
-              stream>>>(ptrs,
-                        sg_,
-                        self_sg_,
-                        expert_output,
-                        expert_ids,
-                        route_rows,
-                        route_weights,
-                        opt_addend,
-                        residual,
-                        h_post,
-                        h_comb,
-                        h_pre,
-                        res1_out,
-                        norm_out,
-                        norm_w,
-                        rank_,
-                        M,
-                        topk,
-                        first_expert,
-                        capacity,
-                        do_norm_i,
-                        eps,
-                        base_slot_bytes,
-                        slot_stride_bytes,
-                        slot_id);
-        } else {
-          w9l_fused_push2s_1pass_w4a8_combine_mhc_kernel<128>
-              <<<static_cast<uint32_t>(g1p), 128, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  expert_output,
-                  expert_ids,
-                  route_rows,
-                  route_weights,
-                  opt_addend,
-                  residual,
-                  h_post,
-                  h_comb,
-                  h_pre,
-                  res1_out,
-                  norm_out,
-                  norm_w,
-                  rank_,
-                  M,
-                  topk,
-                  first_expert,
-                  capacity,
-                  do_norm_i,
-                  eps,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-        }
+      if (prefer_1pass) {
+        w9q_fused_push2s_1pass_256_w4a8_combine_mhc_kernel<<<
+            static_cast<uint32_t>(M),
+            256,
+            0,
+            stream>>>(ptrs,
+                      sg_,
+                      self_sg_,
+                      expert_output,
+                      expert_ids,
+                      route_rows,
+                      route_weights,
+                      opt_addend,
+                      residual,
+                      h_post,
+                      h_comb,
+                      h_pre,
+                      res1_out,
+                      norm_out,
+                      norm_w,
+                      rank_,
+                      M,
+                      topk,
+                      first_expert,
+                      capacity,
+                      do_norm_i,
+                      eps,
+                      base_slot_bytes,
+                      slot_stride_bytes,
+                      slot_id);
         return;
       }
       if (push2s_half_need <= (slot_stride_bytes >> 1)) {
-        static const bool w9k_w4_push2s_256 = []() {
-          const char* e = std::getenv("XLLM_DSV41_W9K_PUSH2S_THR256");
-          return e == nullptr || !(e[0] == '0' && e[1] == '\0');
-        }();
-        if (w9k_w4_push2s_256) {
-          w9g_fused_push2s_sb_w4a8_combine_mhc_kernel<256>
-              <<<static_cast<uint32_t>(mp_count_), 256, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  expert_output,
-                  expert_ids,
-                  route_rows,
-                  route_weights,
-                  opt_addend,
-                  residual,
-                  h_post,
-                  h_comb,
-                  h_pre,
-                  res1_out,
-                  norm_out,
-                  psq20,
-                  rank_,
-                  M,
-                  topk,
-                  first_expert,
-                  capacity,
-                  do_norm_i,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-        } else {
-          w9g_fused_push2s_sb_w4a8_combine_mhc_kernel<128>
-              <<<static_cast<uint32_t>(mp_count_), 128, 0, stream>>>(
-                  ptrs,
-                  sg_,
-                  self_sg_,
-                  expert_output,
-                  expert_ids,
-                  route_rows,
-                  route_weights,
-                  opt_addend,
-                  residual,
-                  h_post,
-                  h_comb,
-                  h_pre,
-                  res1_out,
-                  norm_out,
-                  psq20,
-                  rank_,
-                  M,
-                  topk,
-                  first_expert,
-                  capacity,
-                  do_norm_i,
-                  base_slot_bytes,
-                  slot_stride_bytes,
-                  slot_id);
-        }
+        w9g_fused_push2s_sb_w4a8_combine_mhc_kernel<256>
+            <<<static_cast<uint32_t>(mp_count_), 256, 0, stream>>>(
+                ptrs,
+                sg_,
+                self_sg_,
+                expert_output,
+                expert_ids,
+                route_rows,
+                route_weights,
+                opt_addend,
+                residual,
+                h_post,
+                h_comb,
+                h_pre,
+                res1_out,
+                norm_out,
+                psq20,
+                rank_,
+                M,
+                topk,
+                first_expert,
+                capacity,
+                do_norm_i,
+                base_slot_bytes,
+                slot_stride_bytes,
+                slot_id);
         if (do_norm) {
           w9j_launch_fin20(norm_out, psq20, norm_w, M, eps, stream, mp_count_);
         }
         return;
       }
     }
-    const int blocks = std::min(M, 32);
+    const int32_t blocks = std::min(M, 32);
     const size_t smem =
         do_norm ? static_cast<size_t>((hidden + 8) * sizeof(float)) : 0;
     switch (world_size_) {
       case 2:
-        cross_device_w4a8_combine_ar_mhc_1barrier<2, 2>
+        cross_device_w4a8_combine_ar_mhc_1barrier<2, kDefaultIpcFlushMode>
             <<<blocks, 256, smem, stream>>>(ptrs,
                                             sg_,
                                             self_sg_,
@@ -2061,7 +1716,7 @@ class CustomAllreduce final {
                                             slot_id);
         break;
       case 4:
-        cross_device_w4a8_combine_ar_mhc_1barrier<4, 2>
+        cross_device_w4a8_combine_ar_mhc_1barrier<4, kDefaultIpcFlushMode>
             <<<blocks, 256, smem, stream>>>(ptrs,
                                             sg_,
                                             self_sg_,
@@ -2088,54 +1743,34 @@ class CustomAllreduce final {
                                             slot_stride_bytes,
                                             slot_id);
         break;
-      case 8: {
-        static const int w5x_w4b_fm = []() {
-          const char* e = std::getenv("XLLM_DSV41_W5V_AR_MHC_FLUSH_MODE");
-          return (e && e[0]) ? std::atoi(e) : 2;
-        }();
-        auto launch_w4b = [&](auto fm_tag) {
-          constexpr int kFM = decltype(fm_tag)::value;
-          cross_device_w4a8_combine_ar_mhc_1barrier<8, kFM>
-              <<<blocks, 256, smem, stream>>>(ptrs,
-                                              sg_,
-                                              self_sg_,
-                                              expert_output,
-                                              expert_ids,
-                                              route_rows,
-                                              route_weights,
-                                              opt_addend,
-                                              residual,
-                                              h_post,
-                                              h_comb,
-                                              h_pre,
-                                              norm_w,
-                                              res1_out,
-                                              norm_out,
-                                              rank_,
-                                              M,
-                                              hidden,
-                                              topk,
-                                              first_expert,
-                                              capacity,
-                                              eps,
-                                              base_slot_bytes,
-                                              slot_stride_bytes,
-                                              slot_id);
-        };
-        if (w5x_w4b_fm == 0)
-          launch_w4b(std::integral_constant<int, 0>{});
-        else if (w5x_w4b_fm == 1)
-          launch_w4b(std::integral_constant<int, 1>{});
-        else if (w5x_w4b_fm == 3)
-          launch_w4b(std::integral_constant<int, 3>{});
-        else if (w5x_w4b_fm == 4)
-          launch_w4b(std::integral_constant<int, 4>{});
-        else if (w5x_w4b_fm == 5)
-          launch_w4b(std::integral_constant<int, 3>{});
-        else
-          launch_w4b(std::integral_constant<int, 2>{});
+      case 8:
+        cross_device_w4a8_combine_ar_mhc_1barrier<8, kDefaultIpcFlushMode>
+            <<<blocks, 256, smem, stream>>>(ptrs,
+                                            sg_,
+                                            self_sg_,
+                                            expert_output,
+                                            expert_ids,
+                                            route_rows,
+                                            route_weights,
+                                            opt_addend,
+                                            residual,
+                                            h_post,
+                                            h_comb,
+                                            h_pre,
+                                            norm_w,
+                                            res1_out,
+                                            norm_out,
+                                            rank_,
+                                            M,
+                                            hidden,
+                                            topk,
+                                            first_expert,
+                                            capacity,
+                                            eps,
+                                            base_slot_bytes,
+                                            slot_stride_bytes,
+                                            slot_id);
         break;
-      }
       default:
         LOG(FATAL) << "unsupported world_size for w4a8_ar_mhc: " << world_size_;
     }

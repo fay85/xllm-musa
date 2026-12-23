@@ -12,10 +12,12 @@ SPDX-License-Identifier: Apache-2.0
 #include <array>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
 #include "core/kernels/musa/musa_aot_config.h"
 #include "core/kernels/musa/musa_aot_kernel.h"
+#include "core/kernels/musa/musa_device_utils.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 
 namespace xllm::kernel::musa {
@@ -268,7 +270,9 @@ torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
     const torch::Tensor& cand_mask,
     int64_t num_reqs,
     const torch::Tensor& out_opt) {
-  constexpr int64_t kSqmmaN2MinQ = 2;
+  // At >=24 total queries (e.g. decode B>=4 with Q=6), pairing 2 queries per
+  // SQMMA group yields >=12 groups while halving KV-page traffic per wave.
+  constexpr int64_t kSqmmaN2MinQ = 24;
   if (!is_musa_operator_built(aot::kDsv41Bf16PagedMqaUri) || !query.defined() ||
       !index_cache.defined() || !block_table.defined() ||
       !head_weights.defined() || !positions.defined() || query.dim() != 3 ||
@@ -304,15 +308,29 @@ torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
                          cand_mask.scalar_type() == torch::kUInt8) &&
                         cand_mask.dim() == 2 && cand_mask.size(0) == total_q &&
                         cand_mask.size(1) == committed;
-  static thread_local torch::Tensor dummy_cand;
   torch::Tensor cc;
   if (has_cand) {
     cc = cand_mask.contiguous();
   } else {
-    if (!dummy_cand.defined() || dummy_cand.device() != qc.device()) {
-      dummy_cand = torch::empty({1, 1}, qc.options().dtype(torch::kUInt8));
+    const int32_t dev_idx = static_cast<int32_t>(qc.device().index());
+    if (dev_idx >= 0 && dev_idx < kMaxCachedMusaDevices) {
+      // Intentionally immortal: MUSA driver teardown may precede atexit().
+      static std::mutex* const dummy_mu = new std::mutex();
+      static auto* const dummy_by_dev =
+          new std::array<torch::Tensor, kMaxCachedMusaDevices>{};
+      std::lock_guard<std::mutex> lock(*dummy_mu);
+      if ((*dummy_by_dev)[dev_idx].defined()) {
+        cc = (*dummy_by_dev)[dev_idx];
+      } else if (is_stream_capturing()) {
+        cc = torch::empty({1, 1}, qc.options().dtype(torch::kUInt8));
+      } else {
+        (*dummy_by_dev)[dev_idx] =
+            torch::empty({1, 1}, qc.options().dtype(torch::kUInt8));
+        cc = (*dummy_by_dev)[dev_idx];
+      }
+    } else {
+      cc = torch::empty({1, 1}, qc.options().dtype(torch::kUInt8));
     }
-    cc = dummy_cand;
   }
 
   torch::Tensor out =
@@ -323,18 +341,7 @@ torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
           : torch::empty({total_q, committed},
                          qc.options().dtype(torch::kFloat32));
 
-  static thread_local int32_t cached_dev = -1;
-  static thread_local int32_t cached_mps = 60;
-  if (cached_dev != qc.device().index()) {
-    int mps = 60;
-    if (musaDeviceGetAttribute(&mps,
-                               musaDevAttrMultiProcessorCount,
-                               qc.device().index()) == musaSuccess &&
-        mps > 0) {
-      cached_mps = static_cast<int32_t>(mps);
-    }
-    cached_dev = qc.device().index();
-  }
+  const int32_t mp_count = get_musa_mp_count(qc.device());
 
   const ffi::Function run =
       get_function(aot::kDsv41Bf16PagedMqaUri, "dsv41_bf16_paged_mqa");
@@ -352,14 +359,8 @@ torch::Tensor deepseek_v41_sqmma_indexer_score_paged(
       static_cast<int64_t>(pos_is_i64 ? 1 : 0),
       static_cast<int64_t>(bt_is_i64 ? 1 : 0),
       static_cast<int64_t>(groups_per_req),
-      static_cast<int64_t>(cached_mps),
+      static_cast<int64_t>(mp_count),
       static_cast<int64_t>(use_n2 ? 2 : 1));
-
-  LOG_FIRST_N(INFO, 6) << "V41_W8K_SQMMA_IDX_ACTIVE total_q=" << total_q
-                       << " num_reqs=" << num_reqs << " committed=" << committed
-                       << " next_n=" << (use_n2 ? 2 : 1)
-                       << " cand=" << (has_cand ? 1 : 0)
-                       << " mps=" << cached_mps;
   return out;
 }
 

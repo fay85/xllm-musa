@@ -104,22 +104,6 @@ __device__ __forceinline__ int64_t verify_write_slot_t(const TableT* table,
   return block * block_size + position % block_size;
 }
 
-int64_t get_musa_mp_count_cached(int32_t device_index) {
-  static thread_local int32_t cached_dev = -1;
-  static thread_local int64_t cached_mps = 56;
-  if (cached_dev != device_index) {
-    int mp_count = 56;
-    if (musaDeviceGetAttribute(&mp_count,
-                               musaDevAttrMultiProcessorCount,
-                               device_index) == musaSuccess &&
-        mp_count > 0) {
-      cached_mps = static_cast<int64_t>(mp_count);
-    }
-    cached_dev = device_index;
-  }
-  return cached_mps;
-}
-
 __device__ __forceinline__ void copy_bf16_row_warp(
     const c10::BFloat16* __restrict__ source,
     c10::BFloat16* __restrict__ dst_row,
@@ -1947,16 +1931,25 @@ deepseek_v41_swa_verify_read_tree_paged(
   const torch::Tensor side_c = side_slots->contiguous();
   const torch::Tensor extra_c = extra_picks->contiguous();
   const int64_t max_extra = kQueries * extra_cols;
-  const int64_t mp_count = get_musa_mp_count_cached(swa_cache.device().index());
+  const int64_t mp_count =
+      static_cast<int64_t>(get_musa_mp_count(swa_cache.device()));
   const int64_t raw_gx = (rows_per_req + 3) / 4;
   const int64_t cap_gx =
       std::max<int64_t>(8, (4 * mp_count) / std::max<int64_t>(1, num_reqs));
   const dim3 copy_grid(static_cast<uint32_t>(std::min<int64_t>(raw_gx, cap_gx)),
                        static_cast<uint32_t>(num_reqs),
                        1);
-  const bool use_hash_dedup = max_extra > 0 && max_extra <= 3072;
-  const bool use_bitmap_dedup =
-      !use_hash_dedup && (committed + tail_rows) <= 65536 && max_extra <= 65535;
+  // Shared-memory bitmap covers up to 64K KV rows (8 KiB) and fits extra
+  // pick counts in uint16_t; beyond that fall back to the bounded hash table.
+  constexpr int64_t kBitmapDedupMaxRows = 65536;
+  constexpr int64_t kBitmapDedupMaxExtra = 65535;
+  constexpr int64_t kHashDedupMaxExtra = 3072;
+  const bool use_bitmap_dedup = committed >= 0 && tail_rows >= 0 &&
+                                tail_rows <= kBitmapDedupMaxRows &&
+                                committed <= kBitmapDedupMaxRows - tail_rows &&
+                                max_extra <= kBitmapDedupMaxExtra;
+  const bool use_hash_dedup =
+      !use_bitmap_dedup && max_extra > 0 && max_extra <= kHashDedupMaxExtra;
 
   const auto launch_comp = [&](auto extra_tag,
                                auto swa_t_tag,

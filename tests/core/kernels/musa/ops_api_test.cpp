@@ -22,12 +22,14 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -48,6 +50,7 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #include "core/util/env_var.h"
+#include "torch_musa/csrc/aten/musa/MUSAGraph.h"
 
 namespace xllm {
 void register_dsv41_custom_all_reduce_kernel();
@@ -186,30 +189,31 @@ TEST(MusaOpsApiTest, Dsv41BuiltinSqmmaAndIndexerAotMatchReference) {
   }
 
   const auto query_cpu =
-      (torch::randn({16, 32, 128}) * 0.2).to(torch::kBFloat16);
+      (torch::randn({24, 32, 128}) * 0.2).to(torch::kBFloat16);
   const auto keys_cpu = (torch::randn({256, 128}) * 0.2).to(torch::kBFloat16);
-  const auto hw_cpu = torch::rand({16, 32}).to(torch::kBFloat16);
+  const auto hw_cpu = torch::rand({24, 32}).to(torch::kBFloat16);
   const auto positions = torch::full({16}, 191, torch::kInt32).to(dev);
-  const auto score = musa::deepseek_v41_indexer_score(query_cpu.to(dev),
-                                                      keys_cpu.to(dev),
-                                                      hw_cpu.to(dev),
-                                                      positions,
-                                                      192,
-                                                      1,
-                                                      "")
+  const auto score = musa::deepseek_v41_indexer_score(
+                         query_cpu.narrow(0, 0, 16).contiguous().to(dev),
+                         keys_cpu.to(dev),
+                         hw_cpu.narrow(0, 0, 16).contiguous().to(dev),
+                         positions,
+                         192,
+                         1,
+                         "")
                          .cpu();
   const auto ref_scores =
       (torch::relu(
-           torch::matmul(query_cpu.to(torch::kFloat32),
+           torch::matmul(query_cpu.narrow(0, 0, 16).to(torch::kFloat32),
                          keys_cpu.narrow(0, 0, 192).to(torch::kFloat32).t())) *
-       hw_cpu.to(torch::kFloat32).unsqueeze(-1))
+       hw_cpu.narrow(0, 0, 16).to(torch::kFloat32).unsqueeze(-1))
           .sum(1);
   EXPECT_TRUE(torch::allclose(score.narrow(1, 0, 192), ref_scores, 0.12, 0.12));
   EXPECT_TRUE(torch::isneginf(score.narrow(1, 192, 64)).all().item<bool>());
 
   const auto cache = keys_cpu.view({4, 64, 128}).to(dev);
   const auto blocks = torch::tensor({{0, 1}, {2, 3}}, torch::kInt32).to(dev);
-  for (const int64_t per_req : {1, 2}) {
+  for (const int64_t per_req : {1, 2, 12}) {
     SCOPED_TRACE(per_req);
     const int64_t rows = per_req * 2;
     const auto actual = musa::deepseek_v41_sqmma_indexer_score_paged(
@@ -376,6 +380,140 @@ TEST(MusaOpsApiTest, Dsv41BuiltinW4a8MaskedAndRaggedAotMatchReference) {
   }
 }
 
+TEST(MusaOpsApiTest, DeepseekV41W4a8DecodeRaggedMultiGraphCaptureMatchesEager) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Requires MUSA";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const torch::Device dev = device.unwrap();
+
+  constexpr int64_t kExperts = 16;
+  constexpr int64_t kWidth = 256;
+  constexpr int64_t kInner = 256;
+  constexpr int64_t kTopk = 3;
+  constexpr double kLimit = 64.0;
+
+  auto make_weight = [&](int64_t n, int64_t k) {
+    torch::Tensor packed = torch::full({kExperts, n, k / 2}, 17, torch::kInt8);
+    for (int64_t e = 1; e < kExperts; e += 2) {
+      packed.select(0, e).fill_(-1);
+    }
+    return packed.to(dev);
+  };
+  auto make_scales = [&](int64_t n, int64_t k) {
+    return torch::arange(1, kExperts + 1, torch::kFloat32)
+        .view({kExperts, 1, 1})
+        .expand({kExperts, n, k / 128})
+        .contiguous()
+        .to(torch::kBFloat16)
+        .to(dev);
+  };
+
+  const torch::Tensor gate_up = make_weight(kInner * 2, kWidth);
+  const torch::Tensor gate_scale = make_scales(kInner * 2, kWidth);
+  const torch::Tensor down = make_weight(kWidth, kInner);
+  const torch::Tensor down_scale = make_scales(kWidth, kInner);
+
+  auto run_step = [&](const torch::Tensor& input,
+                      const torch::Tensor& expert_ids,
+                      const torch::Tensor& route_weights,
+                      double in_scale,
+                      double act_scale) {
+    auto [projected, route_rows, mapped_ids, first_expert] =
+        musa::deepseek_v41_w4a8_forward_raw_ragged_decode(input,
+                                                          expert_ids,
+                                                          gate_up,
+                                                          gate_scale,
+                                                          down,
+                                                          down_scale,
+                                                          /*first_expert=*/0,
+                                                          in_scale,
+                                                          act_scale,
+                                                          kLimit);
+    torch::Tensor combined =
+        musa::deepseek_v41_w4a8_combine(projected,
+                                        mapped_ids,
+                                        route_rows,
+                                        route_weights,
+                                        first_expert,
+                                        /*output_bf16=*/true);
+    return std::make_pair(combined, mapped_ids);
+  };
+
+  const std::array<std::tuple<bool, double, double>, 2> cases = {{
+      {false, 0.137, 0.271},
+      {true, 0.193, 0.317},
+  }};
+  for (const auto& [prewarm, in_scale, act_scale] : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "prewarm=" << prewarm << " in_scale=" << in_scale
+                 << " act_scale=" << act_scale);
+    if (prewarm) {
+      musa::deepseek_v41_w4a8_prewarm_const_scale(dev, in_scale);
+      musa::deepseek_v41_w4a8_prewarm_const_scale(dev, act_scale);
+    }
+    const int64_t m1 = 8;
+    const int64_t m2 = 6;
+    const torch::Tensor x1 =
+        torch::full({m1, kWidth}, 0.25f, torch::kBFloat16).to(dev);
+    const torch::Tensor ids1 =
+        (torch::arange(m1 * kTopk, torch::kInt64) % kExperts)
+            .view({m1, kTopk})
+            .to(dev);
+    const torch::Tensor w1 =
+        torch::full({m1, kTopk}, 1.0f / kTopk, torch::kFloat32).to(dev);
+
+    const torch::Tensor x2 =
+        torch::full({m2, kWidth}, 0.25f, torch::kBFloat16).to(dev);
+    const torch::Tensor ids2 =
+        (torch::arange(m2 * kTopk, torch::kInt64) % kExperts)
+            .view({m2, kTopk})
+            .to(dev);
+    const torch::Tensor w2 =
+        torch::full({m2, kTopk}, 1.0f / kTopk, torch::kFloat32).to(dev);
+
+    const c10::musa::MUSAStream graph_stream = c10::musa::getStreamFromPool();
+    const c10::musa::MempoolId_t pool = at::musa::graph_pool_handle();
+    at::musa::MUSAGraph g1;
+    at::musa::MUSAGraph g2;
+    std::pair<torch::Tensor, torch::Tensor> g1_out;
+    std::pair<torch::Tensor, torch::Tensor> g2_out;
+    device.synchronize_default_stream();
+    {
+      const c10::musa::MUSAStreamGuard guard(graph_stream);
+      g1.capture_begin(pool, musaStreamCaptureModeThreadLocal);
+      g1_out = run_step(x1, ids1, w1, in_scale, act_scale);
+      g1.capture_end();
+
+      g2.capture_begin(pool, musaStreamCaptureModeThreadLocal);
+      g2_out = run_step(x2, ids2, w2, in_scale, act_scale);
+      g2.capture_end();
+    }
+    graph_stream.synchronize();
+
+    // Replay ONLY g2 to ensure g2 did not alias uninitialized g1 pool tensors.
+    g2.replay();
+    graph_stream.synchronize();
+
+    // Run eager reference after capture for the un-prewarmed case so capture
+    // truly exercises the cold cache-miss path under is_stream_capturing().
+    const auto [eager_out, eager_ids] =
+        run_step(x2, ids2, w2, in_scale, act_scale);
+    const torch::Tensor eager_f32 = eager_out.cpu().to(torch::kFloat32);
+    ASSERT_TRUE(torch::isfinite(eager_f32).all().item<bool>());
+    ASSERT_GT(eager_f32.abs().max().item<float>(), 0.0f);
+    ASSERT_EQ(eager_ids.cpu().abs().sum().item<int64_t>(), 0);
+
+    const torch::Tensor g2_f32 = g2_out.first.cpu().to(torch::kFloat32);
+    EXPECT_TRUE(torch::isfinite(g2_f32).all().item<bool>());
+    EXPECT_TRUE(torch::allclose(g2_f32, eager_f32, 1e-2, 1e-2))
+        << "max_abs=" << (g2_f32 - eager_f32).abs().max().item<float>();
+    EXPECT_EQ(g2_out.second.cpu().abs().sum().item<int64_t>(), 0);
+  }
+}
+
 TEST(MusaOpsApiTest, Dsv41Vec8RopePreservesMidpoints) {
   if (Platform::device_count() == 0) {
     GTEST_SKIP() << "Requires MUSA";
@@ -463,7 +601,8 @@ TEST(MusaOpsApiTest, Dsv41IndexProjectionHandlesPartialTiles) {
 }
 
 TEST(MusaOpsApiTest, Dsv41GateSplitKMatchesDeviceCapacity) {
-  EXPECT_EQ(musa::v13_gate_split_k(-1, 56), 4);
+  // K=5120 splits cleanly into 8 chunks of 640 on 56-MP devices.
+  EXPECT_EQ(musa::v13_gate_split_k(-1, 56), 8);
   EXPECT_EQ(musa::v13_gate_split_k(-2, 56), 9);
   EXPECT_EQ(musa::v13_gate_split_k(-1, 60), 10);
   EXPECT_EQ(musa::v13_gate_split_k(-2, 64), 10);
@@ -1858,6 +1997,78 @@ TEST(MusaOpsApiTest, Dsv41Q6UnifiedPrepAndCommitOpsMatchReference) {
                              current.narrow(0, 0, 4).cpu()));
     EXPECT_TRUE(torch::equal(cache_refresh[4].narrow(0, 0, 6).cpu(),
                              current.narrow(0, 6, 6).cpu()));
+
+    {
+      SCOPED_TRACE("swa_tree_paged_comp_bitmap_dedup_and_tail_rows");
+      constexpr int64_t kCommitted = 16;
+      const torch::Tensor comp_cache =
+          torch::arange(500, 500 + kBlocks * kPage, bf16_opts)
+              .view({kBlocks, kPage, 1})
+              .expand({kBlocks, kPage, kWidth})
+              .contiguous();
+      const torch::Tensor comp_table =
+          torch::tensor({{1, 2}, {3, 4}}, torch::kInt32).to(device.unwrap());
+      const torch::Tensor tail_keys = torch::arange(1000, 1006, bf16_opts)
+                                          .view({kBatch, 3, 1})
+                                          .expand({kBatch, 3, kWidth})
+                                          .contiguous();
+      const torch::Tensor side_slots =
+          torch::tensor({5, 6}, torch::kInt32).to(device.unwrap());
+      torch::Tensor extra_cpu = torch::zeros({kBatch * 6, 4}, torch::kInt32);
+      for (int64_t req = 0; req < kBatch; ++req) {
+        const int32_t s_slot = req == 0 ? 5 : 6;
+        for (int64_t q = 0; q < 6; ++q) {
+          extra_cpu[req * 6 + q][0] = 3;
+          extra_cpu[req * 6 + q][1] = 3;       // duplicate committed pick
+          extra_cpu[req * 6 + q][2] = 8;       // m = start >> 1 -> tail row 0
+          extra_cpu[req * 6 + q][3] = s_slot;  // tail row 2 when q >= 4
+        }
+      }
+      torch::Tensor cache_comp = init_cache.clone();
+      const auto [rows_comp, picks_comp, slots_comp] =
+          musa::deepseek_v41_swa_verify_read_tree_paged(
+              cache_comp,
+              current,
+              swa_table,
+              positions,
+              kWindow,
+              comp_cache,
+              comp_table,
+              tail_keys,
+              side_slots,
+              extra_cpu.to(device.unwrap()),
+              /*ratio=*/2,
+              kCommitted,
+              /*fuse_branch_a_scatter=*/false);
+      (void)slots_comp;
+      const torch::Tensor rows_cpu = rows_comp.cpu();
+      const torch::Tensor picks_cpu = picks_comp.cpu();
+      const torch::Tensor comp_cpu = comp_cache.cpu();
+      const torch::Tensor tail_cpu = tail_keys.cpu();
+      for (int64_t q = 0; q < 6; ++q) {
+        const int32_t p0 = picks_cpu[q][kWindow + 0].item<int32_t>();
+        const int32_t p1 = picks_cpu[q][kWindow + 1].item<int32_t>();
+        const int32_t p2 = picks_cpu[q][kWindow + 2].item<int32_t>();
+        const int32_t p3 = picks_cpu[q][kWindow + 3].item<int32_t>();
+        EXPECT_EQ(p0, p1);
+        EXPECT_NE(p0, p2);
+        EXPECT_TRUE(torch::equal(rows_cpu[p0], comp_cpu[1][3]));
+        EXPECT_TRUE(torch::equal(rows_cpu[p2], tail_cpu[0][0]));
+        if (q >= 4) {
+          EXPECT_TRUE(torch::equal(rows_cpu[p3], tail_cpu[0][2]));
+        } else {
+          EXPECT_TRUE(torch::equal(rows_cpu[p3], comp_cpu[1][5]));
+        }
+      }
+      const int32_t r1_p0 = picks_cpu[6][kWindow + 0].item<int32_t>();
+      const int32_t r1_p1 = picks_cpu[6][kWindow + 1].item<int32_t>();
+      const int32_t r1_p2 = picks_cpu[6][kWindow + 2].item<int32_t>();
+      const int32_t r1_p3 = picks_cpu[10][kWindow + 3].item<int32_t>();
+      EXPECT_EQ(r1_p0, r1_p1);
+      EXPECT_TRUE(torch::equal(rows_cpu[r1_p0], comp_cpu[3][3]));
+      EXPECT_TRUE(torch::equal(rows_cpu[r1_p2], tail_cpu[1][0]));
+      EXPECT_TRUE(torch::equal(rows_cpu[r1_p3], tail_cpu[1][2]));
+    }
   }
 
   {
@@ -2635,6 +2846,9 @@ TEST(MusaOpsApiTest,
           torch::full(
               {kLocalExperts, kWidth, kMInner / 128}, 0.01f, torch::kBFloat16)
               .to(device.unwrap());
+      musa::DeepseekV41RaggedMetadata ref_meta =
+          musa::deepseek_v41_prefill_ragged_metadata_begin(
+              ids_dev, kFirst, kLocalExperts, kWidth, kMInner);
       const torch::Tensor ref_out =
           musa::deepseek_v41_prefill_ragged_experts(x_dev,
                                                     ids_dev,
@@ -2648,7 +2862,8 @@ TEST(MusaOpsApiTest,
                                                     /*b_scale=*/0.05,
                                                     /*scale=*/10.0,
                                                     ragged_dir,
-                                                    /*output_bf16=*/true);
+                                                    /*output_bf16=*/true,
+                                                    &ref_meta);
       const torch::Tensor prep_out =
           musa::deepseek_v41_prefill_ragged_experts_prepared(
               x_dev,
@@ -3257,6 +3472,755 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
         torch::allclose(x2_gpu.cpu().to(torch::kFloat32), sf2, 1e-2, 1e-2));
     EXPECT_TRUE(
         torch::allclose(out_a.to(torch::kFloat32), rms2_ref, 2e-2, 2e-2));
+  }
+}
+
+TEST(MusaOpsApiTest, Dsv41OptKernelsRowwiseSwigluPenaltyAndMarkovMatchRef) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const torch::Device dev = device.unwrap();
+  torch::manual_seed(20261222);
+
+  {
+    SCOPED_TRACE("l8c_fp8_rowwise_1pass_k6k");
+    const torch::Tensor x =
+        (torch::randn({5, 5120}, torch::kFloat32) * 0.5f).to(torch::kBFloat16);
+    auto [fp8, scale] = musa::v13_mk_bf16_to_rowwise_fp8_pad16(x.to(dev));
+    EXPECT_EQ(fp8.sizes(), torch::IntArrayRef({16, 5120}));
+    const torch::Tensor deq = fp8.cpu().narrow(0, 0, 5).to(torch::kFloat32) *
+                              scale.cpu().narrow(0, 0, 5);
+    EXPECT_TRUE(torch::allclose(deq, x.to(torch::kFloat32), 0.15, 0.05));
+    EXPECT_EQ(fp8.cpu()
+                  .narrow(0, 5, 11)
+                  .to(torch::kFloat32)
+                  .abs()
+                  .max()
+                  .item<float>(),
+              0.0f);
+  }
+  {
+    SCOPED_TRACE("l8h_swiglu_rowwise_fp8_1iter");
+    const torch::Tensor gu =
+        (torch::randn({16, 4608}, torch::kFloat32) * 0.4f).to(torch::kBFloat16);
+    auto [fp8, scale] = musa::v13_mk_swiglu_rowwise_fp8_pad16(
+        gu.to(dev), /*valid_rows=*/5, /*limit=*/7.0);
+    EXPECT_EQ(fp8.sizes(), torch::IntArrayRef({16, 2304}));
+    const torch::Tensor g = gu.narrow(0, 0, 5)
+                                .narrow(1, 0, 2304)
+                                .to(torch::kFloat32)
+                                .clamp_max(7.0);
+    const torch::Tensor u = gu.narrow(0, 0, 5)
+                                .narrow(1, 2304, 2304)
+                                .to(torch::kFloat32)
+                                .clamp(-7.0, 7.0);
+    const torch::Tensor ref = torch::silu(g) * u;
+    const torch::Tensor deq = fp8.cpu().narrow(0, 0, 5).to(torch::kFloat32) *
+                              scale.cpu().narrow(0, 0, 5);
+    EXPECT_TRUE(torch::allclose(deq, ref, 0.15, 0.05));
+  }
+  {
+    SCOPED_TRACE("l9b_fast_penalty_topk_with_ties");
+    constexpr int64_t kV = 4096;
+    constexpr int64_t kOut = 8;
+    torch::Tensor logits_cpu = torch::full({1, kV}, -2.0f, torch::kBFloat16);
+    logits_cpu[0][10] = 5.0f;  // penalized by 3*0.5 -> 3.5f
+    logits_cpu[0][20] = 4.0f;
+    logits_cpu[0][30] = 4.0f;
+    logits_cpu[0][40] = 4.0f;
+    logits_cpu[0][50] = 3.0f;
+    logits_cpu[0][60] = 3.0f;
+    logits_cpu[0][70] = 3.0f;
+    logits_cpu[0][80] = 3.0f;
+    logits_cpu[0][90] = 3.2f;  // penalized by 3*0.5 -> 1.7f (must drop out)
+    torch::Tensor pen_cpu = torch::zeros({2, kV}, torch::kInt16);
+    pen_cpu[0][10] = 3;
+    pen_cpu[0][90] = 3;
+    torch::Tensor logits_dev = logits_cpu.to(dev);
+    torch::Tensor packed =
+        torch::empty({1, kOut, 2}, logits_dev.options().dtype(torch::kInt32));
+    auto i32_dev = logits_dev.options().dtype(torch::kInt32);
+    auto f32_dev = logits_dev.options().dtype(torch::kFloat32);
+    musa::v13_local_penalty_topk_table_bf16_out(logits_dev,
+                                                /*vocab_offset=*/100,
+                                                kOut,
+                                                pen_cpu.to(dev),
+                                                torch::tensor({0}, i32_dev),
+                                                torch::tensor({0.5f}, f32_dev),
+                                                torch::tensor({0.5f}, f32_dev),
+                                                torch::tensor({1.0f}, f32_dev),
+                                                torch::tensor({1.0f}, f32_dev),
+                                                /*B=*/1,
+                                                /*Q=*/1,
+                                                packed);
+    const torch::Tensor p_cpu = packed.cpu().reshape({kOut, 2});
+    std::vector<std::pair<int32_t, float>> pairs;
+    std::vector<int32_t> ids;
+    std::vector<float> scores;
+    for (int64_t i = 0; i < kOut; ++i) {
+      const int32_t bits = p_cpu[i][0].item<int32_t>();
+      float score = 0.0f;
+      std::memcpy(&score, &bits, sizeof(score));
+      const int32_t id = p_cpu[i][1].item<int32_t>();
+      pairs.emplace_back(id, score);
+      ids.push_back(id);
+      scores.push_back(score);
+    }
+    std::sort(ids.begin(), ids.end());
+    EXPECT_EQ(ids,
+              (std::vector<int32_t>{110, 120, 130, 140, 150, 160, 170, 180}));
+    std::sort(scores.begin(), scores.end(), std::greater<float>());
+    EXPECT_EQ(
+        scores,
+        (std::vector<float>{4.0f, 4.0f, 4.0f, 3.5f, 3.0f, 3.0f, 3.0f, 3.0f}));
+    for (const auto& [id, score] : pairs) {
+      if (id == 110) {
+        EXPECT_FLOAT_EQ(score, 3.5f);
+      } else if (id == 120 || id == 130 || id == 140) {
+        EXPECT_FLOAT_EQ(score, 4.0f);
+      } else {
+        EXPECT_FLOAT_EQ(score, 3.0f);
+      }
+    }
+  }
+  {
+    SCOPED_TRACE("l9a_markov_top2_split_and_unaligned");
+    const std::array<std::tuple<int64_t, int64_t, int64_t>, 3> cases{{
+        {8, 4096, 1000},   // exercises split-4 on both 56-MP and 60-MP
+        {10, 4096, 1000},  // split-4 on 60-MP, w8o fallback on 56-MP
+        {4, 4097, 3},      // odd v_local + unaligned slice scalar fallback
+    }};
+    for (const auto& [kB, kV, vocab_offset] : cases) {
+      SCOPED_TRACE(testing::Message()
+                   << "B=" << kB << " V=" << kV << " off=" << vocab_offset);
+      const bool use_unaligned_slice = (kV & 7) != 0;
+      const torch::Tensor bl_full =
+          (torch::randn({kB, kV + (use_unaligned_slice ? 1 : 0)},
+                        torch::kFloat32) *
+           0.5f)
+              .to(torch::kBFloat16);
+      const torch::Tensor bl =
+          use_unaligned_slice ? bl_full.narrow(1, 1, kV).contiguous() : bl_full;
+      const torch::Tensor prev = torch::randint(0, 64, {kB}, torch::kInt64);
+      const torch::Tensor emb =
+          (torch::randn({64, 256}, torch::kFloat32) * 0.1f)
+              .to(torch::kBFloat16);
+      const torch::Tensor head =
+          (torch::randn({kV, 256}, torch::kFloat32) * 0.1f)
+              .to(torch::kBFloat16);
+      torch::Tensor packed = torch::empty(
+          {kB, 4}, torch::TensorOptions().device(dev).dtype(torch::kInt32));
+      musa::v13_w8o_dspark_markov_local_pack_top2(bl.to(dev),
+                                                  prev.to(dev),
+                                                  emb.to(dev),
+                                                  head.to(dev),
+                                                  vocab_offset,
+                                                  /*fp32_logits=*/false,
+                                                  packed);
+      const torch::Tensor bias_cpu =
+          torch::linear(torch::embedding(emb, prev), head);
+      const torch::Tensor ref_logits =
+          (bl.to(torch::kFloat32) + bias_cpu.to(torch::kFloat32))
+              .to(torch::kBFloat16)
+              .to(torch::kFloat32);
+      const auto [ref_vals, ref_idx] = ref_logits.topk(2, -1);
+      const torch::Tensor got = packed.cpu();
+      for (int64_t b = 0; b < kB; ++b) {
+        const int32_t bits0 = got[b][0].item<int32_t>();
+        const int32_t bits1 = got[b][2].item<int32_t>();
+        float val0 = 0.0f;
+        float val1 = 0.0f;
+        std::memcpy(&val0, &bits0, sizeof(val0));
+        std::memcpy(&val1, &bits1, sizeof(val1));
+        EXPECT_FLOAT_EQ(val0, ref_vals[b][0].item<float>());
+        EXPECT_FLOAT_EQ(val1, ref_vals[b][1].item<float>());
+        EXPECT_EQ(got[b][1].item<int32_t>(),
+                  ref_idx[b][0].item<int32_t>() + vocab_offset);
+        EXPECT_EQ(got[b][3].item<int32_t>(),
+                  ref_idx[b][1].item<int32_t>() + vocab_offset);
+      }
+    }
+  }
+}
+
+TEST(MusaOpsApiTest, Dsv41AsyncQ6EngramOverlapAndDecodeParMatchSync) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const torch::Device dev = device.unwrap();
+  torch::manual_seed(20261223);
+  constexpr int64_t kRows = 36;
+  constexpr int64_t kVocab = 128;
+  constexpr int64_t kCols = 32;
+  const auto bf16_opts =
+      torch::TensorOptions().device(dev).dtype(torch::kBFloat16);
+  const auto i32_opts = torch::TensorOptions().device(dev).dtype(torch::kInt32);
+  const auto i64_opts = torch::TensorOptions().device(dev).dtype(torch::kInt64);
+  const torch::Tensor src_tokens = torch::arange(1, kRows + 1, i32_opts);
+  const torch::Tensor src_pos = torch::arange(0, 6, i64_opts).repeat({6});
+  const torch::Tensor src_swa =
+      torch::tensor({{0, 1}, {2, 3}, {0, 1}, {2, 3}, {0, 1}, {2, 3}}, i32_opts);
+  const torch::Tensor eng_history = torch::zeros({64}, i32_opts);
+  const torch::Tensor token_map = torch::arange(0, 64, i64_opts);
+  const torch::Tensor mults =
+      torch::tensor({{3, 5, 7, 11}, {13, 17, 19, 23}}, i64_opts);
+  const torch::Tensor primes = torch::full({2, 3, 8}, kVocab, i64_opts);
+  torch::Tensor eng_offsets = torch::zeros({2, 24}, i64_opts);
+  eng_offsets[1].fill_(8);
+  const torch::Tensor w0 =
+      torch::randint(0, 120, {kVocab, kCols}, torch::kUInt8);
+  const torch::Tensor s0 = torch::randint(100, 140, {kVocab, 1}, torch::kUInt8);
+  const torch::Tensor w1 =
+      torch::randint(0, 120, {kVocab, kCols}, torch::kUInt8);
+  const torch::Tensor s1 = torch::randint(100, 140, {kVocab, 1}, torch::kUInt8);
+  constexpr int64_t kRowStart1 = 8;
+  torch::Tensor ref0 = torch::empty({kRows, 3 * kCols}, bf16_opts);
+  torch::Tensor ref1 = torch::empty({kRows, 3 * kCols}, bf16_opts);
+  musa::deepseek_v41_w6r_q6_replay_prepare(
+      src_tokens,
+      torch::zeros({kRows}, i64_opts),
+      src_pos,
+      torch::zeros({kRows}, i64_opts),
+      src_swa,
+      torch::full({6, 3}, 9, i32_opts),
+      2,
+      std::nullopt,
+      std::nullopt,
+      0,
+      std::nullopt,
+      std::nullopt,
+      0,
+      eng_history,
+      token_map,
+      mults,
+      primes,
+      eng_offsets,
+      std::nullopt,
+      std::nullopt,
+      0,
+      0,
+      16,
+      w0,
+      s0,
+      0,
+      w1,
+      s1,
+      kRowStart1,
+      torch::zeros({kRows, 2, 3}, i32_opts),
+      torch::zeros({kRows}, i32_opts.dtype(torch::kBool)),
+      torch::zeros({kRows}, i32_opts),
+      torch::zeros({kRows}, i64_opts),
+      ref0,
+      ref1,
+      false);
+  const auto stream = c10::musa::getCurrentMUSAStream(dev.index());
+  stream.synchronize();
+  ASSERT_GT(ref0.cpu().to(torch::kFloat32).abs().sum().item<float>(), 0.0f);
+  ASSERT_GT(ref1.cpu().to(torch::kFloat32).abs().sum().item<float>(), 0.0f);
+  EXPECT_FALSE(torch::equal(ref0.cpu().view(torch::kInt16),
+                            ref1.cpu().view(torch::kInt16)));
+
+  for (const bool par : {false, true}) {
+    SCOPED_TRACE(par ? "decode_par_true" : "decode_par_false");
+    torch::Tensor out0 = torch::zeros({kRows, 3 * kCols}, bf16_opts);
+    torch::Tensor out1 = torch::zeros({kRows, 3 * kCols}, bf16_opts);
+    torch::Tensor ready = torch::zeros({2}, i32_opts);
+    torch::Tensor expected = torch::zeros({1}, i32_opts);
+    const auto t0 = std::chrono::steady_clock::now();
+    musa::deepseek_v41_engram_decode_prepare_async_start(
+        src_tokens,
+        torch::zeros({kRows}, i64_opts),
+        src_pos,
+        torch::zeros({kRows}, i64_opts),
+        src_swa,
+        torch::full({6, 3}, 9, i32_opts),
+        /*prev_swa_cols=*/2,
+        /*src_comp0_table=*/std::nullopt,
+        /*dst_comp0_table=*/std::nullopt,
+        /*prev_comp0_cols=*/0,
+        /*src_comp1_table=*/std::nullopt,
+        /*dst_comp1_table=*/std::nullopt,
+        /*prev_comp1_cols=*/0,
+        eng_history,
+        token_map,
+        mults,
+        primes,
+        eng_offsets,
+        /*lookback=*/std::nullopt,
+        /*lookback_positions=*/std::nullopt,
+        /*pad_id=*/0,
+        /*head_start=*/0,
+        /*page_size=*/16,
+        torch::zeros({kRows, 2, 3}, i32_opts),
+        torch::zeros({kRows}, i32_opts.dtype(torch::kBool)),
+        torch::zeros({kRows}, i32_opts),
+        torch::zeros({kRows}, i64_opts),
+        expected,
+        /*fuse_branch_a_history=*/false);
+    musa::deepseek_v41_engram_wait_ready(ready, expected, /*layer_idx=*/0);
+    musa::deepseek_v41_engram_wait_ready(ready, expected, /*layer_idx=*/1);
+    musa::deepseek_v41_engram_decode_prepare_async_finish(w0,
+                                                          s0,
+                                                          /*row_start0=*/0,
+                                                          w1,
+                                                          s1,
+                                                          kRowStart1,
+                                                          out0,
+                                                          out1,
+                                                          ready,
+                                                          par);
+    // Back-to-back second step without host stream sync exercises
+    // prev_replay_done cross-step ordering.
+    torch::Tensor out0_s2 = torch::zeros({kRows, 3 * kCols}, bf16_opts);
+    torch::Tensor out1_s2 = torch::zeros({kRows, 3 * kCols}, bf16_opts);
+    torch::Tensor expected_s2 = torch::zeros({1}, i32_opts);
+    musa::deepseek_v41_engram_decode_prepare_async_start(
+        src_tokens,
+        torch::zeros({kRows}, i64_opts),
+        src_pos,
+        torch::zeros({kRows}, i64_opts),
+        src_swa,
+        torch::full({6, 3}, 9, i32_opts),
+        /*prev_swa_cols=*/2,
+        /*src_comp0_table=*/std::nullopt,
+        /*dst_comp0_table=*/std::nullopt,
+        /*prev_comp0_cols=*/0,
+        /*src_comp1_table=*/std::nullopt,
+        /*dst_comp1_table=*/std::nullopt,
+        /*prev_comp1_cols=*/0,
+        eng_history,
+        token_map,
+        mults,
+        primes,
+        eng_offsets,
+        /*lookback=*/std::nullopt,
+        /*lookback_positions=*/std::nullopt,
+        /*pad_id=*/0,
+        /*head_start=*/0,
+        /*page_size=*/16,
+        torch::zeros({kRows, 2, 3}, i32_opts),
+        torch::zeros({kRows}, i32_opts.dtype(torch::kBool)),
+        torch::zeros({kRows}, i32_opts),
+        torch::zeros({kRows}, i64_opts),
+        expected_s2,
+        /*fuse_branch_a_history=*/false);
+    musa::deepseek_v41_engram_wait_ready(ready, expected_s2, /*layer_idx=*/0);
+    musa::deepseek_v41_engram_wait_ready(ready, expected_s2, /*layer_idx=*/1);
+    musa::deepseek_v41_engram_decode_prepare_async_finish(w0,
+                                                          s0,
+                                                          /*row_start0=*/0,
+                                                          w1,
+                                                          s1,
+                                                          kRowStart1,
+                                                          out0_s2,
+                                                          out1_s2,
+                                                          ready,
+                                                          par);
+    stream.synchronize();
+    const double elapsed_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_s, 5.0);
+    const int32_t exp1 = expected.cpu().item<int32_t>();
+    const int32_t exp2 = expected_s2.cpu().item<int32_t>();
+    const torch::Tensor ready_cpu = ready.cpu();
+    EXPECT_GT(exp1, 0);
+    EXPECT_GT(exp2, exp1);
+    EXPECT_EQ(ready_cpu[0].item<int32_t>(), exp2);
+    EXPECT_EQ(ready_cpu[1].item<int32_t>(), exp2);
+    EXPECT_TRUE(torch::equal(out0.cpu().view(torch::kInt16),
+                             ref0.cpu().view(torch::kInt16)));
+    EXPECT_TRUE(torch::equal(out1.cpu().view(torch::kInt16),
+                             ref1.cpu().view(torch::kInt16)));
+    EXPECT_TRUE(torch::equal(out0_s2.cpu().view(torch::kInt16),
+                             ref0.cpu().view(torch::kInt16)));
+    EXPECT_TRUE(torch::equal(out1_s2.cpu().view(torch::kInt16),
+                             ref1.cpu().view(torch::kInt16)));
+  }
+
+  // Verify explicit Torch schema default arg (9 args) and async_abort reset.
+  ensure_xllm_ops_registered();
+  const auto finish_op = c10::Dispatcher::singleton().findSchemaOrThrow(
+      "xllm_ops::deepseek_v41_engram_decode_prepare_async_finish", "");
+  ASSERT_EQ(finish_op.schema().arguments().size(), 10u);
+  ASSERT_TRUE(finish_op.schema().arguments()[9].default_value().has_value());
+  EXPECT_FALSE(finish_op.schema().arguments()[9].default_value()->toBool());
+  torch::Tensor abort_out0 = torch::zeros({kRows, 3 * kCols}, bf16_opts);
+  torch::Tensor abort_out1 = torch::zeros({kRows, 3 * kCols}, bf16_opts);
+  torch::Tensor abort_ready = torch::zeros({2}, i32_opts);
+  torch::Tensor abort_expected = torch::zeros({1}, i32_opts);
+  musa::deepseek_v41_engram_decode_prepare_async_start(
+      src_tokens,
+      torch::zeros({kRows}, i64_opts),
+      src_pos,
+      torch::zeros({kRows}, i64_opts),
+      src_swa,
+      torch::full({6, 3}, 9, i32_opts),
+      2,
+      std::nullopt,
+      std::nullopt,
+      0,
+      std::nullopt,
+      std::nullopt,
+      0,
+      eng_history,
+      token_map,
+      mults,
+      primes,
+      eng_offsets,
+      std::nullopt,
+      std::nullopt,
+      0,
+      0,
+      16,
+      torch::zeros({kRows, 2, 3}, i32_opts),
+      torch::zeros({kRows}, i32_opts.dtype(torch::kBool)),
+      torch::zeros({kRows}, i32_opts),
+      torch::zeros({kRows}, i64_opts),
+      abort_expected,
+      false);
+  musa::deepseek_v41_engram_decode_prepare_async_abort(abort_expected);
+  musa::deepseek_v41_engram_decode_prepare_async_start(
+      src_tokens,
+      torch::zeros({kRows}, i64_opts),
+      src_pos,
+      torch::zeros({kRows}, i64_opts),
+      src_swa,
+      torch::full({6, 3}, 9, i32_opts),
+      2,
+      std::nullopt,
+      std::nullopt,
+      0,
+      std::nullopt,
+      std::nullopt,
+      0,
+      eng_history,
+      token_map,
+      mults,
+      primes,
+      eng_offsets,
+      std::nullopt,
+      std::nullopt,
+      0,
+      0,
+      16,
+      torch::zeros({kRows, 2, 3}, i32_opts),
+      torch::zeros({kRows}, i32_opts.dtype(torch::kBool)),
+      torch::zeros({kRows}, i32_opts),
+      torch::zeros({kRows}, i64_opts),
+      abort_expected,
+      false);
+  musa::deepseek_v41_engram_wait_ready(abort_ready, abort_expected, 0);
+  musa::deepseek_v41_engram_wait_ready(abort_ready, abort_expected, 1);
+  std::vector<torch::IValue> finish_stack{w0,
+                                          s0,
+                                          int64_t{0},
+                                          w1,
+                                          s1,
+                                          kRowStart1,
+                                          abort_out0,
+                                          abort_out1,
+                                          abort_ready,
+                                          false};
+  finish_op.callBoxed(&finish_stack);
+  stream.synchronize();
+  EXPECT_TRUE(torch::equal(abort_out0.cpu().view(torch::kInt16),
+                           ref0.cpu().view(torch::kInt16)));
+  EXPECT_TRUE(torch::equal(abort_out1.cpu().view(torch::kInt16),
+                           ref1.cpu().view(torch::kInt16)));
+}
+
+TEST(MusaOpsApiTest, Dsv41EngramWaitReadyExitsOnNegativeAbortFlag) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const auto dev = device.unwrap();
+  const auto i32_opts = torch::TensorOptions().device(dev).dtype(torch::kInt32);
+  torch::Tensor ready_abort = torch::tensor({-1, 0}, i32_opts);
+  torch::Tensor expected_pos = torch::tensor({5}, i32_opts);
+  torch::Tensor ready_zero = torch::tensor({0, 0}, i32_opts);
+  torch::Tensor expected_abort = torch::tensor({-1}, i32_opts);
+  torch::Tensor ready_met = torch::tensor({5, 7}, i32_opts);
+  torch::Tensor ready_poisoned = torch::tensor({-2, 0}, i32_opts);
+  const auto t0 = std::chrono::steady_clock::now();
+  musa::deepseek_v41_engram_wait_ready(
+      ready_abort, expected_pos, /*layer_idx=*/0);
+  musa::deepseek_v41_engram_wait_ready(
+      ready_zero, expected_abort, /*layer_idx=*/1);
+  musa::deepseek_v41_engram_wait_ready(
+      ready_met, expected_pos, /*layer_idx=*/0);
+  musa::deepseek_v41_engram_wait_ready(
+      ready_met, expected_pos, /*layer_idx=*/1);
+  musa::deepseek_v41_engram_wait_ready(
+      ready_poisoned, expected_pos, /*layer_idx=*/0);
+  c10::musa::getCurrentMUSAStream(dev.index()).synchronize();
+  const double elapsed_s =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+          .count();
+  EXPECT_LT(elapsed_s, 5.0);
+  EXPECT_EQ(ready_abort.cpu()[0].item<int32_t>(), -1);
+  EXPECT_EQ(ready_abort.cpu()[1].item<int32_t>(), 0);
+  EXPECT_EQ(ready_zero.cpu()[0].item<int32_t>(), 0);
+  EXPECT_EQ(ready_zero.cpu()[1].item<int32_t>(), 0);
+  EXPECT_EQ(ready_poisoned.cpu()[0].item<int32_t>(), -2);
+
+  // Verify capturing engram_wait_ready across many MUSA graphs does not bloat
+  // driver-side HBM allocations outside PyTorch's caching allocator.
+  size_t free_before = 0;
+  size_t total_mem = 0;
+  ASSERT_EQ(musaMemGetInfo(&free_before, &total_mem), musaSuccess);
+  auto stream =
+      c10::musa::getStreamFromPool(/*isHighPriority=*/false, dev.index());
+  const auto pool = at::musa::graph_pool_handle();
+  std::vector<std::unique_ptr<at::musa::MUSAGraph>> graphs;
+  graphs.reserve(80);
+  for (int i = 0; i < 80; ++i) {
+    auto g = std::make_unique<at::musa::MUSAGraph>();
+    {
+      c10::musa::MUSAStreamGuard guard(stream);
+      g->capture_begin(pool, musaStreamCaptureModeThreadLocal);
+      musa::deepseek_v41_engram_wait_ready(ready_met, expected_pos, 0);
+      musa::deepseek_v41_engram_wait_ready(ready_met, expected_pos, 1);
+      g->capture_end();
+    }
+    graphs.emplace_back(std::move(g));
+    if ((i + 1) % 20 == 0) {
+      size_t free_now = 0;
+      size_t total_now = 0;
+      ASSERT_EQ(musaMemGetInfo(&free_now, &total_now), musaSuccess);
+      const double delta_mib =
+          static_cast<double>(free_before - free_now) / (1024.0 * 1024.0);
+      std::cout << "[EngramWaitReadyGraphMem] graphs=" << (i + 1)
+                << " delta_mib=" << delta_mib << std::endl;
+    }
+  }
+  size_t free_after = 0;
+  size_t total_after = 0;
+  ASSERT_EQ(musaMemGetInfo(&free_after, &total_after), musaSuccess);
+  const double total_delta_mib =
+      (free_before >= free_after)
+          ? static_cast<double>(free_before - free_after) / (1024.0 * 1024.0)
+          : 0.0;
+  // S5000 baseline without __trap() is ~380 MiB (~4.0 MiB/graph + ~59 MiB
+  // initial pool); with __trap() this jumped to 5609.7 MiB (~68.1 MiB/graph).
+  EXPECT_LT(total_delta_mib, 512.0) << "80-graph wait_ready HBM delta MiB";
+  for (auto& g : graphs) {
+    g->reset();
+  }
+  stream.synchronize();
+}
+
+TEST(MusaOpsApiTest, Dsv41PrefillRaggedExpertsOutputRowAlign) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const auto dev = device.unwrap();
+  torch::manual_seed(20261223);
+  constexpr int64_t kRows = 5;
+  constexpr int64_t kTopK = 6;
+  constexpr int64_t kLocalExperts = 48;
+  constexpr int64_t kWidth = 5120;
+  constexpr int64_t kInner = 2304;
+  const torch::Tensor x_dev =
+      torch::randn({kRows, kWidth},
+                   torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
+  const torch::Tensor ids_dev =
+      torch::arange(kRows * kTopK,
+                    torch::TensorOptions().device(dev).dtype(torch::kInt64))
+          .remainder(kLocalExperts)
+          .view({kRows, kTopK});
+  const torch::Tensor w_dev =
+      torch::full({kRows, kTopK},
+                  1.0f / static_cast<float>(kTopK),
+                  torch::TensorOptions().device(dev).dtype(torch::kFloat32));
+  const torch::Tensor gu_dev =
+      torch::randint(-8,
+                     8,
+                     {kLocalExperts, 2 * kInner, kWidth / 2},
+                     torch::TensorOptions().device(dev).dtype(torch::kInt8));
+  const torch::Tensor gs_dev =
+      torch::full({kLocalExperts, 2 * kInner, kWidth / 128},
+                  0.01f,
+                  torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
+  const torch::Tensor dn_dev =
+      torch::randint(-8,
+                     8,
+                     {kLocalExperts, kWidth, kInner / 2},
+                     torch::TensorOptions().device(dev).dtype(torch::kInt8));
+  const torch::Tensor ds_dev =
+      torch::full({kLocalExperts, kWidth, kInner / 128},
+                  0.01f,
+                  torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
+
+  for (const bool out_bf16 : {true, false}) {
+    SCOPED_TRACE(out_bf16 ? "output_bf16_true" : "output_bf16_false");
+    const auto expect_dtype = out_bf16 ? torch::kBFloat16 : torch::kFloat32;
+    const torch::Tensor empty_unaligned =
+        musa::deepseek_v41_prefill_ragged_experts(x_dev,
+                                                  ids_dev,
+                                                  w_dev,
+                                                  gu_dev,
+                                                  gs_dev,
+                                                  dn_dev,
+                                                  ds_dev,
+                                                  /*first=*/kLocalExperts,
+                                                  /*input_scale=*/0.05,
+                                                  /*activation_scale=*/0.05,
+                                                  /*limit=*/10.0,
+                                                  /*directory=*/"",
+                                                  out_bf16,
+                                                  /*metadata=*/nullptr,
+                                                  /*output_row_align=*/1);
+    EXPECT_EQ(empty_unaligned.sizes(), torch::IntArrayRef({kRows, kWidth}));
+    EXPECT_EQ(empty_unaligned.scalar_type(), expect_dtype);
+    const torch::Tensor empty_aligned =
+        musa::deepseek_v41_prefill_ragged_experts(x_dev,
+                                                  ids_dev,
+                                                  w_dev,
+                                                  gu_dev,
+                                                  gs_dev,
+                                                  dn_dev,
+                                                  ds_dev,
+                                                  /*first=*/kLocalExperts,
+                                                  /*input_scale=*/0.05,
+                                                  /*activation_scale=*/0.05,
+                                                  /*limit=*/10.0,
+                                                  /*directory=*/"",
+                                                  out_bf16,
+                                                  /*metadata=*/nullptr,
+                                                  /*output_row_align=*/8);
+    EXPECT_EQ(empty_aligned.sizes(), torch::IntArrayRef({8, kWidth}));
+    EXPECT_EQ(empty_aligned.scalar_type(), expect_dtype);
+    EXPECT_EQ(empty_aligned.narrow(0, kRows, 8 - kRows)
+                  .to(torch::kFloat32)
+                  .abs()
+                  .sum()
+                  .item<float>(),
+              0.0f);
+
+    if (musa::is_musa_operator_built(musa::aot::kDsv41W4a8RaggedGuSwigluUri) &&
+        musa::is_musa_operator_built(musa::aot::kDsv41W4a8RaggedDnUri)) {
+      const torch::Tensor out_unaligned =
+          musa::deepseek_v41_prefill_ragged_experts(x_dev,
+                                                    ids_dev,
+                                                    w_dev,
+                                                    gu_dev,
+                                                    gs_dev,
+                                                    dn_dev,
+                                                    ds_dev,
+                                                    /*first=*/0,
+                                                    /*input_scale=*/0.05,
+                                                    /*activation_scale=*/0.05,
+                                                    /*limit=*/10.0,
+                                                    /*directory=*/"",
+                                                    out_bf16,
+                                                    /*metadata=*/nullptr,
+                                                    /*output_row_align=*/1);
+      EXPECT_EQ(out_unaligned.sizes(), torch::IntArrayRef({kRows, kWidth}));
+      EXPECT_EQ(out_unaligned.scalar_type(), expect_dtype);
+      ASSERT_GT(
+          out_unaligned.cpu().to(torch::kFloat32).abs().sum().item<float>(),
+          0.0f);
+      const torch::Tensor out_aligned =
+          musa::deepseek_v41_prefill_ragged_experts(x_dev,
+                                                    ids_dev,
+                                                    w_dev,
+                                                    gu_dev,
+                                                    gs_dev,
+                                                    dn_dev,
+                                                    ds_dev,
+                                                    /*first=*/0,
+                                                    /*input_scale=*/0.05,
+                                                    /*activation_scale=*/0.05,
+                                                    /*limit=*/10.0,
+                                                    /*directory=*/"",
+                                                    out_bf16,
+                                                    /*metadata=*/nullptr,
+                                                    /*output_row_align=*/8);
+      EXPECT_EQ(out_aligned.sizes(), torch::IntArrayRef({8, kWidth}));
+      EXPECT_EQ(out_aligned.scalar_type(), expect_dtype);
+      EXPECT_TRUE(torch::equal(out_aligned.narrow(0, 0, kRows).cpu(),
+                               out_unaligned.cpu()));
+      EXPECT_EQ(out_aligned.narrow(0, kRows, 8 - kRows)
+                    .cpu()
+                    .to(torch::kFloat32)
+                    .abs()
+                    .sum()
+                    .item<float>(),
+                0.0f);
+      const char* ragged_dir =
+          std::getenv("XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR");
+      if (out_bf16 && ragged_dir != nullptr && ragged_dir[0] != '\0') {
+        auto [counts, offsets, links, meta_handle] =
+            musa::deepseek_v41_prefill_ragged_metadata_begin_handle(
+                ids_dev, /*first=*/0, kLocalExperts, kWidth, kInner);
+        const int64_t total =
+            musa::deepseek_v41_prefill_ragged_metadata_finish_handle(
+                meta_handle);
+        const torch::Tensor out_prepared_unaligned =
+            musa::deepseek_v41_prefill_ragged_experts_prepared(
+                x_dev,
+                ids_dev,
+                w_dev,
+                gu_dev,
+                gs_dev,
+                dn_dev,
+                ds_dev,
+                /*first=*/0,
+                /*input_scale=*/0.05,
+                /*activation_scale=*/0.05,
+                /*limit=*/10.0,
+                ragged_dir,
+                /*output_bf16=*/true,
+                counts,
+                offsets,
+                links,
+                total,
+                /*output_row_align=*/1);
+        const torch::Tensor out_prepared =
+            musa::deepseek_v41_prefill_ragged_experts_prepared(
+                x_dev,
+                ids_dev,
+                w_dev,
+                gu_dev,
+                gs_dev,
+                dn_dev,
+                ds_dev,
+                /*first=*/0,
+                /*input_scale=*/0.05,
+                /*activation_scale=*/0.05,
+                /*limit=*/10.0,
+                ragged_dir,
+                /*output_bf16=*/true,
+                counts,
+                offsets,
+                links,
+                total,
+                /*output_row_align=*/8);
+        EXPECT_EQ(out_prepared.sizes(), torch::IntArrayRef({8, kWidth}));
+        EXPECT_TRUE(torch::equal(out_prepared.narrow(0, 0, kRows).cpu(),
+                                 out_prepared_unaligned.cpu()));
+        EXPECT_EQ(out_prepared.narrow(0, kRows, 8 - kRows)
+                      .cpu()
+                      .to(torch::kFloat32)
+                      .abs()
+                      .sum()
+                      .item<float>(),
+                  0.0f);
+      }
+    }
   }
 }
 

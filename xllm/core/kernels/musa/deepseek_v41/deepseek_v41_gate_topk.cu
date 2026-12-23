@@ -386,19 +386,20 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
   if (logits.size(0) == 0) {
     return {weights, ids};
   }
-  const bool block_gate =
-      util::get_bool_env("XLLM_DSV41_PARALLEL_GATE_TOPK", false);
+  constexpr int64_t kSmallBatchGateMaxRows = 48;
+  constexpr int64_t kDsv41RoutedExperts = 384;
+  constexpr int64_t kDsv41TargetTopK = 6;
+  constexpr int64_t kBlockGateMaxExperts = 512;
   const bool merge_routes =
-      block_gate && logits.size(0) > 1 && logits.size(0) <= 48 &&
-      logits.size(1) == 384 && topk == 6 &&
-      util::get_bool_env("XLLM_DSV41_VERIFY_MERGE_GATE_ROUTES", false);
-  // Resolve the optional modality pair. The warp-per-token path
-  // selects the per-row bias in-kernel; the legacy small-batch dispatches
-  // keep the materialized where(eq(...)) plane. Either arm selects the
-  // same fp32 rows, so the routed output is bit-exact.
-  const bool legacy_dispatch =
-      merge_routes ||
-      (block_gate && logits.size(0) <= 48 && logits.size(1) <= 512);
+      logits.size(0) > 1 && logits.size(0) <= kSmallBatchGateMaxRows &&
+      logits.size(1) == kDsv41RoutedExperts && topk == kDsv41TargetTopK;
+  // Resolve the optional modality pair. The warp-per-token path selects the
+  // per-row bias in-kernel; the small-batch block/merge dispatches keep the
+  // materialized where(eq(...)) plane. Either arm selects the same fp32 rows,
+  // so the routed output is bit-exact.
+  const bool use_block_gate = logits.size(0) <= kSmallBatchGateMaxRows &&
+                              logits.size(1) <= kBlockGateMaxExperts;
+  const bool use_materialized_bias = merge_routes || use_block_gate;
   torch::Tensor bias_arg = bias;
   torch::Tensor flat_ids;
   torch::Tensor vision_bias_contig;
@@ -414,7 +415,7 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
     if (flat_ids.scalar_type() != torch::kInt64 || !flat_ids.is_contiguous()) {
       flat_ids = flat_ids.to(torch::kInt64).contiguous();
     }
-    if (!legacy_dispatch && bias.dim() == 1 &&
+    if (!use_materialized_bias && bias.dim() == 1 &&
         vision_bias_contig.sizes() == bias.sizes()) {
       vision_bias_ptr = vision_bias_contig.data_ptr<float>();
       vision_ids_ptr = flat_ids.data_ptr<int64_t>();
@@ -427,7 +428,7 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
   }
   if (merge_routes) {
     v41_gate_merge_six_kernel<<<dim3(static_cast<uint32_t>(logits.size(0))),
-                                dim3(384),
+                                dim3(kDsv41RoutedExperts),
                                 0,
                                 current_musa_stream(logits.device())>>>(
         logits.data_ptr<float>(),
@@ -437,22 +438,21 @@ std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_gate_topk(
         bias_arg.dim() == 2,
         normalize,
         static_cast<float>(scale));
-    LOG_FIRST_N(INFO, 1) << "Native V4.1 merges six verify gate routes: rows="
-                         << logits.size(0);
-  } else if (block_gate && logits.size(0) <= 48 && logits.size(1) <= 512) {
-    v41_gate_block_kernel<512><<<dim3(static_cast<uint32_t>(logits.size(0))),
-                                 dim3(512),
-                                 0,
-                                 current_musa_stream(logits.device())>>>(
-        logits.data_ptr<float>(),
-        bias_arg.data_ptr<float>(),
-        weights.data_ptr<float>(),
-        ids.data_ptr<int64_t>(),
-        static_cast<int32_t>(logits.size(1)),
-        static_cast<int32_t>(topk),
-        bias_arg.dim() == 2,
-        normalize,
-        static_cast<float>(scale));
+  } else if (use_block_gate) {
+    v41_gate_block_kernel<kBlockGateMaxExperts>
+        <<<dim3(static_cast<uint32_t>(logits.size(0))),
+           dim3(kBlockGateMaxExperts),
+           0,
+           current_musa_stream(logits.device())>>>(
+            logits.data_ptr<float>(),
+            bias_arg.data_ptr<float>(),
+            weights.data_ptr<float>(),
+            ids.data_ptr<int64_t>(),
+            static_cast<int32_t>(logits.size(1)),
+            static_cast<int32_t>(topk),
+            bias_arg.dim() == 2,
+            normalize,
+            static_cast<float>(scale));
   } else if (logits.size(1) <= 128) {
     launch_gate<4>(logits,
                    bias_arg,

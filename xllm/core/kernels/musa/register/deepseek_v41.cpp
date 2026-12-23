@@ -267,7 +267,8 @@ torch::Tensor ds_v41_prefill_ragged_experts(const torch::Tensor& input,
                                             double activation_scale,
                                             double limit,
                                             const std::string& directory,
-                                            bool output_bf16) {
+                                            bool output_bf16,
+                                            int64_t output_row_align) {
   return deepseek_v41_prefill_ragged_experts(input,
                                              ids,
                                              weights,
@@ -280,7 +281,9 @@ torch::Tensor ds_v41_prefill_ragged_experts(const torch::Tensor& input,
                                              activation_scale,
                                              limit,
                                              directory,
-                                             output_bf16);
+                                             output_bf16,
+                                             /*metadata=*/nullptr,
+                                             output_row_align);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> ds_v41_swiglu_quant(
@@ -649,14 +652,23 @@ void register_deepseek_v41_def(torch::Library& registry) {
       "int topk, Tensor? candidates=None, int pos_ratio=0) -> Tensor");
 
   registry.def("deepseek_v41_w4a8_dispatch", &deepseek_v41_w4a8_dispatch);
-  registry.def("deepseek_v41_prefill_ragged_experts",
-               &ds_v41_prefill_ragged_experts);
+  registry.def(
+      "deepseek_v41_prefill_ragged_experts(Tensor input, Tensor ids, Tensor "
+      "weights, Tensor gate_up, Tensor gate_scale, Tensor down, Tensor "
+      "down_scale, int first_expert, float input_scale, float "
+      "activation_scale, float limit, str directory, bool output_bf16=False, "
+      "int output_row_align=1) -> Tensor");
   registry.def("deepseek_v41_prefill_ragged_metadata_begin",
                &deepseek_v41_prefill_ragged_metadata_begin_handle);
   registry.def("deepseek_v41_prefill_ragged_metadata_finish",
                &deepseek_v41_prefill_ragged_metadata_finish_handle);
-  registry.def("deepseek_v41_prefill_ragged_experts_prepared",
-               &deepseek_v41_prefill_ragged_experts_prepared);
+  registry.def(
+      "deepseek_v41_prefill_ragged_experts_prepared(Tensor input, Tensor ids, "
+      "Tensor weights, Tensor gate_up, Tensor gate_scale, Tensor down, Tensor "
+      "down_scale, int first, float input_scale, float activation_scale, "
+      "float limit, str directory, bool output_bf16, Tensor counts, Tensor "
+      "offsets, Tensor links, int precomputed_total, int output_row_align=1) "
+      "-> Tensor");
   registry.def("deepseek_v41_w4a8_swiglu_quant", &ds_v41_swiglu_quant);
   registry.def("deepseek_v41_w4a8_prewarm_const_scale",
                &ds_v41_w4a8_prewarm_const_scale);
@@ -681,6 +693,18 @@ void register_deepseek_v41_def(torch::Library& registry) {
                &deepseek_v41_w6r_engram_tree_q6_refresh);
   registry.def("deepseek_v41_w6r_q6_replay_prepare",
                &deepseek_v41_w6r_q6_replay_prepare);
+  registry.def("deepseek_v41_engram_decode_prepare_async_start",
+               &deepseek_v41_engram_decode_prepare_async_start);
+  registry.def(
+      "deepseek_v41_engram_decode_prepare_async_finish(Tensor weight0, "
+      "Tensor scales0, int row_start0, Tensor weight1, Tensor scales1, "
+      "int row_start1, Tensor out0, Tensor out1, Tensor ready_flags, "
+      "bool enable_decode_parallel=False) -> ()");
+  registry.def(
+      "deepseek_v41_engram_decode_prepare_async_abort(Tensor expected_seq) -> "
+      "()");
+  registry.def("deepseek_v41_engram_wait_ready",
+               &deepseek_v41_engram_wait_ready);
   registry.def("deepseek_v41_gate_topk", &deepseek_v41_gate_topk);
   registry.def("deepseek_v41_gate_topk3_wmma",
                &v13_w6l_wmma_gate_topk3_vbias_bf16);
@@ -865,8 +889,16 @@ void register_deepseek_v41_impl(torch::Library& registry) {
                 TORCH_FN(deepseek_v41_indexer_candidates_native));
   registry.impl("deepseek_v41_indexer_select_native",
                 TORCH_FN(deepseek_v41_indexer_select_native));
+  registry.impl("deepseek_v41_prefill_ragged_experts",
+                TORCH_FN(ds_v41_prefill_ragged_experts));
+  registry.impl("deepseek_v41_prefill_ragged_experts_prepared",
+                TORCH_FN(deepseek_v41_prefill_ragged_experts_prepared));
   registry.impl("deepseek_v41_indexer_select_bf16_native",
                 TORCH_FN(deepseek_v41_indexer_select_bf16_native));
+  registry.impl("deepseek_v41_engram_decode_prepare_async_finish",
+                TORCH_FN(deepseek_v41_engram_decode_prepare_async_finish));
+  registry.impl("deepseek_v41_engram_decode_prepare_async_abort",
+                TORCH_FN(deepseek_v41_engram_decode_prepare_async_abort));
 }
 
 }  // namespace xllm::kernel::musa

@@ -200,6 +200,8 @@ int main(int argc, char* argv[]) {
     xllm::ServiceConfig::get_instance().from_json(worker_config);
     xllm::DisaggPDConfig::get_instance().from_json(worker_config);
     xllm::ModelConfig::get_instance().from_json(worker_config);
+    xllm::ModelConfig::get_instance().model(worker_config.value_or<std::string>(
+        "model", xllm::ModelConfig::get_instance().model()));
     xllm::SpeculativeConfig::get_instance().from_json(worker_config);
     xllm::LoRAConfig::get_instance().from_json(worker_config);
   }

@@ -134,6 +134,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   deepseek_v41/v13_musa_kernels.h
   gdn_ops.h
   skinny_gemm.cuh
+  musa_device_utils.h
   musa_kernel_utils.h
   all_reduce_norm.h
   mrope.h

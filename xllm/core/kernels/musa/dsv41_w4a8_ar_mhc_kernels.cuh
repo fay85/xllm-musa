@@ -19,7 +19,7 @@ limitations under the License.
 
 namespace xllm::kernel::musa::dsv41 {
 
-template <int ngpus, int FlushMode = 2>
+template <int ngpus, int FlushMode = kDefaultIpcFlushMode>
 __global__ void __launch_bounds__(256, 1)
     cross_device_w4a8_combine_ar_mhc_1barrier(
         RankData* _dp,

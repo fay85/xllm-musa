@@ -53,6 +53,9 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
 void deepseek_v41_w4a8_prewarm_const_scale(const torch::Device& device,
                                            double scale_val);
 
+void deepseek_v41_w4a8_prewarm_ragged_const_scale(const torch::Device& device,
+                                                  double scale_val);
+
 std::optional<std::pair<torch::Tensor, torch::Tensor>>
 deepseek_v41_w4a8_masked_gemm_swiglu_fp8(const torch::Tensor& input,
                                          const torch::Tensor& input_scale,
@@ -161,7 +164,8 @@ torch::Tensor deepseek_v41_prefill_ragged_experts_prepared(
     const torch::Tensor& counts,
     const torch::Tensor& offsets,
     const torch::Tensor& links,
-    int64_t precomputed_total);
+    int64_t precomputed_total,
+    int64_t output_row_align = 1);
 
 torch::Tensor deepseek_v41_prefill_ragged_experts(
     const torch::Tensor& input,
@@ -177,7 +181,8 @@ torch::Tensor deepseek_v41_prefill_ragged_experts(
     double limit,
     const std::string& directory,
     bool output_bf16 = false,
-    DeepseekV41RaggedMetadata* metadata = nullptr);
+    DeepseekV41RaggedMetadata* metadata = nullptr,
+    int64_t output_row_align = 1);
 
 // Bitwise-exact in-place BF16 + BF16 -> BF16 with FP32 register accumulation:
 // dst[i] = bf16(float(dst[i]) + float(addend[i])).

@@ -10,45 +10,19 @@ SPDX-License-Identifier: Apache-2.0
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
 #include "core/kernels/musa/musa_aot_config.h"
+#include "core/kernels/musa/musa_device_utils.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/util/env_var.h"
 
 namespace xllm::kernel::musa {
-
-namespace {
-
-int32_t get_w4a8_mp_count(int32_t device_index) {
-  if (device_index < 0) {
-    int cur = 0;
-    if (musaGetDevice(&cur) == musaSuccess && cur >= 0) {
-      device_index = cur;
-    } else {
-      return 60;
-    }
-  }
-  static thread_local int32_t cached_dev = -1;
-  static thread_local int32_t cached_mps = 60;
-  if (cached_dev != device_index) {
-    int mps = 60;
-    if (musaDeviceGetAttribute(&mps,
-                               musaDevAttrMultiProcessorCount,
-                               device_index) == musaSuccess &&
-        mps > 0) {
-      cached_mps = mps;
-    }
-    cached_dev = device_index;
-  }
-  return cached_mps;
-}
-
-}  // namespace
 
 torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                             const torch::Tensor& input_scale,
@@ -91,12 +65,6 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   // Both full-model shapes have an even number of K128 scale blocks. Reject
   // an unsupported shape before launch instead of silently changing strides.
   CHECK_EQ(weight_scale.size(2) % 2, 0);
-  static const bool py_small_tile_en =
-      util::get_bool_env("XLLM_DSV41_PY_W4A8_SMALL_TILE", true);
-  static const bool w6s_draft_small_tile = []() {
-    const char* e = std::getenv("XLLM_DSV41_W6S_DRAFT_W4A8_SMALL_TILE");
-    return (e != nullptr && e[0] == '1');
-  }();
   const bool is_gate_up =
       (input.size(2) == 5120 &&
        (weight.size(1) == 4608 ||
@@ -104,7 +72,7 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   const bool is_down = (weight.size(1) == 5120 &&
                         (input.size(2) == 2304 ||
                          (input.size(2) >= 512 && (input.size(2) % 256) == 0)));
-  const bool is_draft_e16 = (w6s_draft_small_tile && input.size(0) == 16);
+  const bool is_draft_e16 = (input.size(0) == 16);
   int64_t variant_id = 0;
   if (small_tile_mode == 2) {
     variant_id = 1;
@@ -128,7 +96,7 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
                              (w7g_small_tile_max_cap <= 0 ||
                               input.size(1) <= w7g_small_tile_max_cap));
   const bool use_small_tile =
-      py_small_tile_en && allow_small_tile &&
+      allow_small_tile &&
       is_musa_operator_built(aot::kDsv41W4a8MaskedGemmUri) && per_token_scale &&
       ((input.size(0) >= 48 && input.size(0) <= 96) || input.size(0) == 192 ||
        is_draft_e16) &&
@@ -176,17 +144,12 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
       torch::empty({input.size(0), input.size(1), weight.size(1)},
                    input.options().dtype(torch::kBFloat16));
   const int64_t sm_cnt =
-      static_cast<int64_t>(get_w4a8_mp_count(input.get_device()));
+      static_cast<int64_t>(get_musa_mp_count(input.device()));
   CHECK(use_small_tile || (input.size(1) % 128) == 0)
       << "Non-small-tile W4A8 kernel requires capacity % 128 == 0, got "
       << input.size(1);
   if (use_small_tile) {
     TvmffiStreamGuard stream_guard(input.device());
-    LOG_FIRST_N(INFO, 4) << "V41_W6H_W4_SMALL_TILE_ACTIVE K=" << input.size(2)
-                         << " N=" << weight.size(1)
-                         << " capacity=" << input.size(1)
-                         << " groups=" << input.size(0)
-                         << " variant=" << variant_id;
     get_function(aot::kDsv41W4a8MaskedGemmUri, "dsv41_w4a8_masked_gemm")(
         to_ffi_tensor(input),
         to_ffi_tensor(input_scale),
@@ -217,62 +180,104 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
 }
 
 namespace {
-class W9pConstScaleKey final {
+class ConstScaleKey final {
  public:
-  W9pConstScaleKey(int32_t device_index, uint32_t scale_bits)
+  ConstScaleKey(int32_t device_index, uint32_t scale_bits)
       : device_index_(device_index), scale_bits_(scale_bits) {}
 
-  bool operator<(const W9pConstScaleKey& o) const {
-    if (device_index_ != o.device_index_) {
-      return device_index_ < o.device_index_;
-    }
-    return scale_bits_ < o.scale_bits_;
+  bool operator==(const ConstScaleKey& o) const {
+    return device_index_ == o.device_index_ && scale_bits_ == o.scale_bits_;
   }
+
+  int32_t device_index() const { return device_index_; }
+  uint32_t scale_bits() const { return scale_bits_; }
 
  private:
   int32_t device_index_;
   uint32_t scale_bits_;
 };
 
-std::mutex& w9p_const_scale_mutex() {
-  static std::mutex mu;
-  return mu;
+struct ConstScaleKeyHash {
+  size_t operator()(const ConstScaleKey& key) const {
+    const uint64_t combined =
+        (static_cast<uint64_t>(static_cast<uint32_t>(key.device_index()))
+         << 32) |
+        key.scale_bits();
+    return std::hash<uint64_t>{}(combined);
+  }
+};
+
+std::mutex& const_scale_mutex() {
+  // Intentionally immortal: MUSA driver teardown may precede atexit().
+  static std::mutex* const mu = new std::mutex();
+  return *mu;
 }
 
-std::map<W9pConstScaleKey, torch::Tensor>& w9p_const_scale_cache() {
-  static std::map<W9pConstScaleKey, torch::Tensor> cache;
-  return cache;
+std::unordered_map<ConstScaleKey, torch::Tensor, ConstScaleKeyHash>&
+const_scale_cache() {
+  // Intentionally immortal: MUSA driver teardown may precede atexit().
+  static auto* const cache =
+      new std::unordered_map<ConstScaleKey, torch::Tensor, ConstScaleKeyHash>();
+  return *cache;
 }
 
-torch::Tensor w9p_get_const_scale_3d(const torch::Device& device,
-                                     double scale_val,
-                                     int64_t groups,
-                                     int64_t cap) {
+torch::Tensor get_const_scale_3d(const torch::Device& device,
+                                 double scale_val,
+                                 int64_t groups,
+                                 int64_t cap) {
+  const torch::DeviceGuard guard(device);
   const float fval = static_cast<float>(scale_val);
   uint32_t bits = 0;
   std::memcpy(&bits, &fval, sizeof(bits));
   const int64_t need = groups * cap;
-  const W9pConstScaleKey key{static_cast<int32_t>(device.index()), bits};
-  std::lock_guard<std::mutex> lock(w9p_const_scale_mutex());
-  auto& buf = w9p_const_scale_cache()[key];
-  if (!buf.defined() || buf.numel() < need) {
-    torch::DeviceGuard guard(device);
-    const int64_t alloc = std::max<int64_t>(65536, need);
-    buf = torch::full(
-        {alloc},
-        fval,
-        torch::TensorOptions().dtype(torch::kFloat32).device(device));
+  const ConstScaleKey key{static_cast<int32_t>(device.index()), bits};
+  // Intentionally immortal: MUSA driver teardown may precede atexit().
+  static auto* const retired_scales = new std::vector<torch::Tensor>();
+  {
+    std::lock_guard<std::mutex> lock(const_scale_mutex());
+    auto& cache = const_scale_cache();
+    auto it = cache.find(key);
+    if (it != cache.end() && it->second.defined() &&
+        it->second.numel() >= need) {
+      return it->second.narrow(0, 0, need).view({groups, cap, 1});
+    }
   }
-  return buf.narrow(0, 0, need).view({groups, cap, 1});
+  const torch::TensorOptions opts =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device);
+  if (is_stream_capturing()) {
+    return torch::full({need}, fval, opts).view({groups, cap, 1});
+  }
+  const int64_t alloc = std::max<int64_t>(65536, need);
+  torch::Tensor fresh = torch::full({alloc}, fval, opts);
+  sync_current_stream(device);
+  std::lock_guard<std::mutex> lock(const_scale_mutex());
+  auto& cache = const_scale_cache();
+  auto it = cache.find(key);
+  if (it != cache.end() && it->second.defined()) {
+    if (it->second.numel() >= need) {
+      return it->second.narrow(0, 0, need).view({groups, cap, 1});
+    }
+    // Keep replaced tensor alive so captured MUSA graphs never UAF.
+    retired_scales->emplace_back(std::move(it->second));
+    it->second = fresh;
+  } else {
+    cache[key] = fresh;
+  }
+  return fresh.narrow(0, 0, need).view({groups, cap, 1});
 }
 }  // namespace
 
 void deepseek_v41_w4a8_prewarm_const_scale(const torch::Device& device,
                                            double scale_val) {
-  if (scale_val <= 0.0) {
+  if (scale_val <= 0.0 || !std::isfinite(scale_val)) {
     return;
   }
-  (void)w9p_get_const_scale_3d(device, scale_val, 64, 512);
+  const torch::DeviceGuard guard(device);
+  if (is_stream_capturing()) {
+    return;
+  }
+  (void)get_const_scale_3d(device, scale_val, 64, 512);
+  deepseek_v41_w4a8_prewarm_ragged_const_scale(device, scale_val);
 }
 
 std::optional<std::pair<torch::Tensor, torch::Tensor>>
@@ -326,13 +331,9 @@ deepseek_v41_w4a8_masked_gemm_swiglu_fp8(const torch::Tensor& input,
 
   torch::DeviceGuard guard(input.device());
   const int64_t sm_cnt =
-      static_cast<int64_t>(get_w4a8_mp_count(input.get_device()));
+      static_cast<int64_t>(get_musa_mp_count(input.device()));
   torch::Tensor output = torch::empty(
       {groups, cap, n_dim / 2}, input.options().dtype(torch::kFloat8_e4m3fn));
-  LOG_FIRST_N(INFO, 6) << "V41_W9P_FUSED_GU_SWIGLU_ACTIVE G=" << groups
-                       << " cap=" << cap << " K=" << k_dim << " N=" << n_dim
-                       << " mode=" << small_tile_mode << " sm=" << sm_cnt
-                       << " variant=" << variant_id;
   const ffi::Function run = get_function(aot::kDsv41W4a8MaskedGuSwigluUri,
                                          "dsv41_w4a8_masked_gu_swiglu");
   TvmffiStreamGuard stream_guard(input.device());
@@ -348,7 +349,7 @@ deepseek_v41_w4a8_masked_gemm_swiglu_fp8(const torch::Tensor& input,
       1.0 / down_input_scale,
       variant_id);
   torch::Tensor out_scale =
-      w9p_get_const_scale_3d(input.device(), down_input_scale, groups, cap);
+      get_const_scale_3d(input.device(), down_input_scale, groups, cap);
   return std::make_pair(std::move(output), std::move(out_scale));
 }
 
@@ -378,7 +379,7 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
   const int64_t variant_id = alignment == 32 ? 2 : (use_gu16_small ? 0 : 1);
   torch::DeviceGuard guard(input.device());
   const int64_t base_sm =
-      static_cast<int64_t>(get_w4a8_mp_count(input.get_device()));
+      static_cast<int64_t>(get_musa_mp_count(input.device()));
   static const int64_t w10b_gu16_sm_mult = std::max<int64_t>(
       1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_GU_16_SM_MULT", 3));
   constexpr int64_t kW10bRagged16MaxPadded = 1360;
@@ -442,7 +443,7 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
     const int64_t variant_id = alignment == 16 ? 0 : 1;
     torch::DeviceGuard guard(input.device());
     const int64_t base_sm =
-        static_cast<int64_t>(get_w4a8_mp_count(input.get_device()));
+        static_cast<int64_t>(get_musa_mp_count(input.device()));
     static const int64_t w10b_dn16_sm_mult = std::max<int64_t>(
         1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_DN_16_SM_MULT", 2));
     constexpr int64_t kW10bRagged16MaxPadded = 1360;

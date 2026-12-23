@@ -1220,7 +1220,9 @@ __global__ void v13_local_penalty_topk_bf16_smem16k_kernel(
   }
 
   for (int64_t base = 0; base < V_local; base += 256) {
-    if (s_eq_written >= need_ties) break;
+    if (s_eq_written >= need_ties) {
+      break;
+    }
     const int64_t c = base + tid;
     int32_t match = 0;
     uint16_t b = 0u;
@@ -1463,7 +1465,9 @@ __global__ void v13_local_penalty_topk_bf16_kernel(
   // Pass 3b: Collect first `need_ties` elements with ord == thresh_ord in
   // strictly ascending global token ID order via deterministic SMEM scan.
   for (int64_t base = 0; base < V_local; base += 256) {
-    if (s_eq_written >= need_ties) break;
+    if (s_eq_written >= need_ties) {
+      break;
+    }
     const int64_t c = base + tid;
     int32_t match = 0;
     uint16_t b = 0u;
@@ -1591,6 +1595,374 @@ w5_apply_pen_and_temp_bf16(uint16_t b,
     b = ng_f32_to_bf16_bits(ng_bf16_bits_to_f32(b) / temp);
   }
   return b;
+}
+
+__device__ __forceinline__ uint16_t
+apply_penalty_and_temp_bf16(uint16_t b,
+                            uint16_t e,
+                            bool row_has_pen,
+                            bool row_has_fp,
+                            bool row_has_rep,
+                            float fp,
+                            float pp,
+                            float rp,
+                            bool apply_temp,
+                            float temp) {
+  if (row_has_pen && e > 0u) {
+    float s = ng_bf16_bits_to_f32(b);
+    if (row_has_fp && e >= 2u) {
+      const int32_t cnt = static_cast<int32_t>(e) - 1;
+      const float c_fp = ng_bf16_bits_to_f32(
+          ng_f32_to_bf16_bits(static_cast<float>(cnt) * fp));
+      s = ng_bf16_bits_to_f32(ng_f32_to_bf16_bits(s - c_fp));
+      s = ng_bf16_bits_to_f32(ng_f32_to_bf16_bits(s - pp));
+    }
+    if (row_has_rep) {
+      s = (s < 0.0f) ? (s * rp) : (s / rp);
+      s = ng_bf16_bits_to_f32(ng_f32_to_bf16_bits(s));
+    }
+    b = ng_f32_to_bf16_bits(s);
+  }
+  if (apply_temp) {
+    b = ng_f32_to_bf16_bits(ng_bf16_bits_to_f32(b) / temp);
+  }
+  return b;
+}
+
+__global__ void __launch_bounds__(256)
+    local_penalty_topk_table_bf16_fast_kernel(
+        uint16_t* __restrict__ local_logits,
+        int32_t* __restrict__ out_packed,
+        int64_t B,
+        int64_t Q,
+        int64_t V_local,
+        int64_t vocab_offset,
+        int32_t k_out,
+        const uint16_t* __restrict__ penalty_table,
+        int64_t max_slots,
+        const int32_t* __restrict__ slot_ids_b,
+        const float* __restrict__ freq_pen_b,
+        const float* __restrict__ pres_pen_b,
+        const float* __restrict__ rep_pen_b,
+        const void* __restrict__ temps,
+        bool temp_bf16) {
+  const int64_t M = B * Q;
+  const int64_t r = static_cast<int64_t>(blockIdx.x);
+  if (r >= M) {
+    return;
+  }
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+  const int64_t seq = r / Q;
+  const int64_t vec_v = V_local >> 3;
+  uint16_t* row = local_logits + r * V_local;
+  uint4* row_v = reinterpret_cast<uint4*>(row);
+  int32_t* out_row = out_packed + r * static_cast<int64_t>(k_out) * 2;
+
+  __shared__ uint32_t s_hist4[4][256];
+  __shared__ uint32_t s_hist[256];
+  __shared__ uint32_t s_warp_cnt[2][8];
+  __shared__ uint32_t s_hi_bin;
+  __shared__ uint32_t s_lo_bin;
+  __shared__ uint32_t s_gt_count;
+  __shared__ uint32_t s_need_ties;
+  __shared__ uint32_t s_gt_cursor;
+
+  const int32_t slot =
+      (slot_ids_b != nullptr && seq < B) ? slot_ids_b[seq] : -1;
+  const bool valid_slot = (penalty_table != nullptr && slot >= 0 &&
+                           static_cast<int64_t>(slot) < max_slots);
+  const float fp =
+      (valid_slot && freq_pen_b != nullptr) ? freq_pen_b[seq] : 0.0f;
+  const float pp =
+      (valid_slot && pres_pen_b != nullptr) ? pres_pen_b[seq] : 0.0f;
+  const float rp = (valid_slot && rep_pen_b != nullptr) ? rep_pen_b[seq] : 1.0f;
+  const bool row_has_fp = valid_slot && (fp != 0.0f || pp != 0.0f);
+  const bool row_has_rep = valid_slot && (rp != 1.0f);
+  const bool row_has_pen = row_has_fp || row_has_rep;
+  const uint4* pen_v =
+      row_has_pen ? reinterpret_cast<const uint4*>(
+                        penalty_table + static_cast<int64_t>(slot) * V_local)
+                  : nullptr;
+
+  float temp = 1.0f;
+  if (temps != nullptr) {
+    const float t = ng_read_param_f32(temps, r, temp_bf16);
+    temp = (t == 0.0f) ? 1.0f : t;
+  }
+  const bool apply_temp = (temps != nullptr && temp != 1.0f);
+  const bool mutate_row = row_has_pen || apply_temp;
+
+  // Pass 1: 4-bank histogram + optional vectorized penalty/temp update.
+  s_hist4[0][tid] = 0u;
+  s_hist4[1][tid] = 0u;
+  s_hist4[2][tid] = 0u;
+  s_hist4[3][tid] = 0u;
+  __syncthreads();
+  uint32_t* my_hist = s_hist4[tid & 3];
+  for (int64_t c = tid; c < vec_v; c += 256) {
+    const uint4 rv = row_v[c];
+    uint4 pv = make_uint4(0u, 0u, 0u, 0u);
+    if (row_has_pen) {
+      pv = __ldg(pen_v + c);
+    }
+    uint16_t b0 = static_cast<uint16_t>(rv.x & 0xffffu);
+    uint16_t b1 = static_cast<uint16_t>(rv.x >> 16);
+    uint16_t b2 = static_cast<uint16_t>(rv.y & 0xffffu);
+    uint16_t b3 = static_cast<uint16_t>(rv.y >> 16);
+    uint16_t b4 = static_cast<uint16_t>(rv.z & 0xffffu);
+    uint16_t b5 = static_cast<uint16_t>(rv.z >> 16);
+    uint16_t b6 = static_cast<uint16_t>(rv.w & 0xffffu);
+    uint16_t b7 = static_cast<uint16_t>(rv.w >> 16);
+    if (mutate_row) {
+      b0 = apply_penalty_and_temp_bf16(b0,
+                                       static_cast<uint16_t>(pv.x & 0xffffu),
+                                       row_has_pen,
+                                       row_has_fp,
+                                       row_has_rep,
+                                       fp,
+                                       pp,
+                                       rp,
+                                       apply_temp,
+                                       temp);
+      b1 = apply_penalty_and_temp_bf16(b1,
+                                       static_cast<uint16_t>(pv.x >> 16),
+                                       row_has_pen,
+                                       row_has_fp,
+                                       row_has_rep,
+                                       fp,
+                                       pp,
+                                       rp,
+                                       apply_temp,
+                                       temp);
+      b2 = apply_penalty_and_temp_bf16(b2,
+                                       static_cast<uint16_t>(pv.y & 0xffffu),
+                                       row_has_pen,
+                                       row_has_fp,
+                                       row_has_rep,
+                                       fp,
+                                       pp,
+                                       rp,
+                                       apply_temp,
+                                       temp);
+      b3 = apply_penalty_and_temp_bf16(b3,
+                                       static_cast<uint16_t>(pv.y >> 16),
+                                       row_has_pen,
+                                       row_has_fp,
+                                       row_has_rep,
+                                       fp,
+                                       pp,
+                                       rp,
+                                       apply_temp,
+                                       temp);
+      b4 = apply_penalty_and_temp_bf16(b4,
+                                       static_cast<uint16_t>(pv.z & 0xffffu),
+                                       row_has_pen,
+                                       row_has_fp,
+                                       row_has_rep,
+                                       fp,
+                                       pp,
+                                       rp,
+                                       apply_temp,
+                                       temp);
+      b5 = apply_penalty_and_temp_bf16(b5,
+                                       static_cast<uint16_t>(pv.z >> 16),
+                                       row_has_pen,
+                                       row_has_fp,
+                                       row_has_rep,
+                                       fp,
+                                       pp,
+                                       rp,
+                                       apply_temp,
+                                       temp);
+      b6 = apply_penalty_and_temp_bf16(b6,
+                                       static_cast<uint16_t>(pv.w & 0xffffu),
+                                       row_has_pen,
+                                       row_has_fp,
+                                       row_has_rep,
+                                       fp,
+                                       pp,
+                                       rp,
+                                       apply_temp,
+                                       temp);
+      b7 = apply_penalty_and_temp_bf16(b7,
+                                       static_cast<uint16_t>(pv.w >> 16),
+                                       row_has_pen,
+                                       row_has_fp,
+                                       row_has_rep,
+                                       fp,
+                                       pp,
+                                       rp,
+                                       apply_temp,
+                                       temp);
+      uint4 st;
+      st.x = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+      st.y = static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16);
+      st.z = static_cast<uint32_t>(b4) | (static_cast<uint32_t>(b5) << 16);
+      st.w = static_cast<uint32_t>(b6) | (static_cast<uint32_t>(b7) << 16);
+      row_v[c] = st;
+    }
+    atomicAdd(&my_hist[ng_bf16_to_ordered_u16(b0) >> 8], 1u);
+    atomicAdd(&my_hist[ng_bf16_to_ordered_u16(b1) >> 8], 1u);
+    atomicAdd(&my_hist[ng_bf16_to_ordered_u16(b2) >> 8], 1u);
+    atomicAdd(&my_hist[ng_bf16_to_ordered_u16(b3) >> 8], 1u);
+    atomicAdd(&my_hist[ng_bf16_to_ordered_u16(b4) >> 8], 1u);
+    atomicAdd(&my_hist[ng_bf16_to_ordered_u16(b5) >> 8], 1u);
+    atomicAdd(&my_hist[ng_bf16_to_ordered_u16(b6) >> 8], 1u);
+    atomicAdd(&my_hist[ng_bf16_to_ordered_u16(b7) >> 8], 1u);
+  }
+  __syncthreads();
+  s_hist[tid] =
+      s_hist4[0][tid] + s_hist4[1][tid] + s_hist4[2][tid] + s_hist4[3][tid];
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t acc = 0u;
+    uint32_t hb = 0u;
+    for (int32_t b = 255; b >= 0; --b) {
+      const uint32_t cnt = s_hist[b];
+      if (acc + cnt >= static_cast<uint32_t>(k_out)) {
+        hb = static_cast<uint32_t>(b);
+        break;
+      }
+      acc += cnt;
+    }
+    s_hi_bin = hb;
+    s_gt_count = acc;
+  }
+  __syncthreads();
+
+  // Pass 2: low-byte histogram inside s_hi_bin (plain global reads coherent
+  // with Pass 1).
+  const uint32_t hi_bin = s_hi_bin;
+  s_hist[tid] = 0u;
+  __syncthreads();
+  for (int64_t c = tid; c < vec_v; c += 256) {
+    const uint4 rv = row_v[c];
+    const uint16_t o0 =
+        ng_bf16_to_ordered_u16(static_cast<uint16_t>(rv.x & 0xffffu));
+    const uint16_t o1 =
+        ng_bf16_to_ordered_u16(static_cast<uint16_t>(rv.x >> 16));
+    const uint16_t o2 =
+        ng_bf16_to_ordered_u16(static_cast<uint16_t>(rv.y & 0xffffu));
+    const uint16_t o3 =
+        ng_bf16_to_ordered_u16(static_cast<uint16_t>(rv.y >> 16));
+    const uint16_t o4 =
+        ng_bf16_to_ordered_u16(static_cast<uint16_t>(rv.z & 0xffffu));
+    const uint16_t o5 =
+        ng_bf16_to_ordered_u16(static_cast<uint16_t>(rv.z >> 16));
+    const uint16_t o6 =
+        ng_bf16_to_ordered_u16(static_cast<uint16_t>(rv.w & 0xffffu));
+    const uint16_t o7 =
+        ng_bf16_to_ordered_u16(static_cast<uint16_t>(rv.w >> 16));
+    if (static_cast<uint32_t>(o0 >> 8) == hi_bin)
+      atomicAdd(&s_hist[o0 & 0xffu], 1u);
+    if (static_cast<uint32_t>(o1 >> 8) == hi_bin)
+      atomicAdd(&s_hist[o1 & 0xffu], 1u);
+    if (static_cast<uint32_t>(o2 >> 8) == hi_bin)
+      atomicAdd(&s_hist[o2 & 0xffu], 1u);
+    if (static_cast<uint32_t>(o3 >> 8) == hi_bin)
+      atomicAdd(&s_hist[o3 & 0xffu], 1u);
+    if (static_cast<uint32_t>(o4 >> 8) == hi_bin)
+      atomicAdd(&s_hist[o4 & 0xffu], 1u);
+    if (static_cast<uint32_t>(o5 >> 8) == hi_bin)
+      atomicAdd(&s_hist[o5 & 0xffu], 1u);
+    if (static_cast<uint32_t>(o6 >> 8) == hi_bin)
+      atomicAdd(&s_hist[o6 & 0xffu], 1u);
+    if (static_cast<uint32_t>(o7 >> 8) == hi_bin)
+      atomicAdd(&s_hist[o7 & 0xffu], 1u);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t acc = s_gt_count;
+    uint32_t lb = 0u;
+    for (int32_t b = 255; b >= 0; --b) {
+      const uint32_t cnt = s_hist[b];
+      if (acc + cnt >= static_cast<uint32_t>(k_out)) {
+        lb = static_cast<uint32_t>(b);
+        break;
+      }
+      acc += cnt;
+    }
+    s_lo_bin = lb;
+    s_gt_count = acc;
+    s_need_ties = static_cast<uint32_t>(k_out) - acc;
+    s_gt_cursor = 0u;
+  }
+  __syncthreads();
+
+  const uint16_t thresh_ord = static_cast<uint16_t>((hi_bin << 8) | s_lo_bin);
+  const uint32_t gt_count = s_gt_count;
+  const int32_t need_ties = static_cast<int32_t>(s_need_ties);
+
+  // Pass 3: collect all elements strictly greater than threshold.
+  if (gt_count > 0u) {
+    for (int64_t c = tid; c < vec_v; c += 256) {
+      const uint4 rv = row_v[c];
+      const int64_t base_col = c << 3;
+      const uint16_t vals[8] = {
+          static_cast<uint16_t>(rv.x & 0xffffu),
+          static_cast<uint16_t>(rv.x >> 16),
+          static_cast<uint16_t>(rv.y & 0xffffu),
+          static_cast<uint16_t>(rv.y >> 16),
+          static_cast<uint16_t>(rv.z & 0xffffu),
+          static_cast<uint16_t>(rv.z >> 16),
+          static_cast<uint16_t>(rv.w & 0xffffu),
+          static_cast<uint16_t>(rv.w >> 16),
+      };
+#pragma unroll
+      for (int32_t i = 0; i < 8; ++i) {
+        if (ng_bf16_to_ordered_u16(vals[i]) > thresh_ord) {
+          const uint32_t pos = atomicAdd(&s_gt_cursor, 1u);
+          if (pos < gt_count) {
+            out_row[pos * 2] = __float_as_int(ng_bf16_bits_to_f32(vals[i]));
+            out_row[pos * 2 + 1] =
+                static_cast<int32_t>(vocab_offset + base_col + i);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Pass 4: deterministic ascending-ID tie collection via warp ballot +
+  // double-buffered counts.
+  const uint32_t lane_mask_lt = (1u << lane) - 1u;
+  int32_t eq_written = 0;
+  int32_t iter = 0;
+  for (int64_t base = 0; base < V_local && eq_written < need_ties;
+       base += 256, ++iter) {
+    const int64_t c = base + tid;
+    const uint16_t b = (c < V_local) ? row[c] : 0u;
+    const bool match =
+        (c < V_local) && (ng_bf16_to_ordered_u16(b) == thresh_ord);
+    const uint32_t mask = __ballot_sync(0xffffffffu, match);
+    const int32_t buf = iter & 1;
+    if (lane == 0) {
+      s_warp_cnt[buf][warp] = static_cast<uint32_t>(__popc(mask));
+    }
+    __syncthreads();
+    int32_t warp_off = 0;
+    int32_t chunk_tot = 0;
+#pragma unroll
+    for (int32_t w = 0; w < 8; ++w) {
+      const int32_t wc = static_cast<int32_t>(s_warp_cnt[buf][w]);
+      if (w < warp) {
+        warp_off += wc;
+      }
+      chunk_tot += wc;
+    }
+    if (chunk_tot > 0 && match) {
+      const int32_t local_rank = warp_off + __popc(mask & lane_mask_lt);
+      if (eq_written + local_rank < need_ties) {
+        const int32_t pos =
+            static_cast<int32_t>(gt_count) + eq_written + local_rank;
+        out_row[pos * 2] = __float_as_int(ng_bf16_bits_to_f32(b));
+        out_row[pos * 2 + 1] = static_cast<int32_t>(vocab_offset + c);
+      }
+    }
+    eq_written += chunk_tot;
+  }
 }
 
 __global__ void v13_local_penalty_topk_table_bf16_kernel(
@@ -3065,18 +3437,35 @@ torch::Tensor v13_local_penalty_topk_bf16(
 
   const int64_t max_unique =
       (uid.defined() && uid.dim() == 2) ? uid.size(1) : 0;
-  if (fpen.defined())
+  if (uid.defined()) {
+    CHECK_GE(uid.size(0), M);
+  }
+  if (ucnt.defined()) {
+    CHECK_GE(ucnt.size(0), M);
+  }
+  if (ulen.defined()) {
+    CHECK_GE(ulen.size(0), M);
+  }
+  if (fpen.defined()) {
+    CHECK_GE(fpen.size(0), M);
     CHECK(fpen.scalar_type() == torch::kBFloat16 ||
           fpen.scalar_type() == torch::kFloat32);
-  if (ppen.defined())
+  }
+  if (ppen.defined()) {
+    CHECK_GE(ppen.size(0), M);
     CHECK(ppen.scalar_type() == torch::kBFloat16 ||
           ppen.scalar_type() == torch::kFloat32);
-  if (rpen.defined())
+  }
+  if (rpen.defined()) {
+    CHECK_GE(rpen.size(0), M);
     CHECK(rpen.scalar_type() == torch::kBFloat16 ||
           rpen.scalar_type() == torch::kFloat32);
-  if (tvec.defined())
+  }
+  if (tvec.defined()) {
+    CHECK_GE(tvec.size(0), M);
     CHECK(tvec.scalar_type() == torch::kBFloat16 ||
           tvec.scalar_type() == torch::kFloat32);
+  }
 
   const auto stream = current_musa_stream(local_logits.device());
   if (V_local <= 16384 && V_local > k_out && k_out <= 64 && M >= 4 &&
@@ -3242,9 +3631,20 @@ v13_merge_topk_topp_sample(const torch::Tensor& gathered,
       do_sample.defined() ? do_sample.contiguous() : torch::Tensor();
   const torch::Tensor ur =
       uniform_rand.defined() ? uniform_rand.contiguous() : torch::Tensor();
-  if (tp.defined())
+  if (tk.defined()) {
+    CHECK_GE(tk.size(0), M);
+  }
+  if (tp.defined()) {
+    CHECK_GE(tp.size(0), M);
     CHECK(tp.scalar_type() == torch::kBFloat16 ||
           tp.scalar_type() == torch::kFloat32);
+  }
+  if (ds.defined()) {
+    CHECK_GE(ds.size(0), M);
+  }
+  if (ur.defined()) {
+    CHECK_GE(ur.size(0), M);
+  }
 
   int32_t P = 1;
   while (P < static_cast<int32_t>(world * k_in)) P <<= 1;
@@ -3757,6 +4157,32 @@ void v13_local_penalty_topk_table_bf16_out(torch::Tensor& local_logits,
   const bool has_temps = temperatures.defined() && temperatures.numel() >= M;
   const bool temp_bf16 =
       has_temps && (temperatures.scalar_type() == torch::kBFloat16);
+  if (V_local > k_out && (V_local & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(local_logits.data_ptr()) & 15) == 0) &&
+      ((reinterpret_cast<uintptr_t>(penalty_table.data_ptr()) & 15) == 0)) {
+    local_penalty_topk_table_bf16_fast_kernel<<<static_cast<uint32_t>(M),
+                                                256,
+                                                0,
+                                                current_musa_stream(dev)>>>(
+        reinterpret_cast<uint16_t*>(local_logits.data_ptr<c10::BFloat16>()),
+        packed_out.data_ptr<int32_t>(),
+        B,
+        Q,
+        V_local,
+        vocab_offset,
+        static_cast<int32_t>(k_out),
+        reinterpret_cast<const uint16_t*>(
+            penalty_table.const_data_ptr<int16_t>()),
+        penalty_table.size(0),
+        has_slots ? slot_ids_b.const_data_ptr<int32_t>() : nullptr,
+        has_fp ? freq_pen_b.const_data_ptr<float>() : nullptr,
+        has_pp ? pres_pen_b.const_data_ptr<float>() : nullptr,
+        has_rp ? rep_pen_b.const_data_ptr<float>() : nullptr,
+        has_temps ? temperatures.data_ptr() : nullptr,
+        temp_bf16);
+    check_musa_kernel_launch("local_penalty_topk_table_bf16_fast");
+    return;
+  }
   v13_local_penalty_topk_table_bf16_kernel<<<static_cast<uint32_t>(M),
                                              256,
                                              0,

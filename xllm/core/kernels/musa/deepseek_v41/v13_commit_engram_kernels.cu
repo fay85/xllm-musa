@@ -2310,6 +2310,75 @@ void v13_w6r_q6_refresh_inputs(const torch::Tensor& src_tokens,
   v13_check_musa_kernel_launch("v13_w6r_q6_refresh_inputs");
 }
 
+namespace {
+
+// Wait for the host dequant worker to publish target sequence for layer_idx.
+// expected_seq == 0 is a zero-row no-op; expected_seq < 0 or ready_flags < 0
+// signals explicit host abort (aborted launches must not consume out0/out1).
+// On safety timeout (~30s at 1.5 GHz), poison ready_flags[layer_idx] = -2 and
+// return so the host async D2H status check fails loudly on the next step.
+// Avoid __trap() here: on MTT S5000 (driver 3.3.8), capturing __trap() inside
+// MUSA Graphs allocates ~34 MiB/node outside PyTorch's caching allocator
+// (~5.6 GiB for 80 2-layer graphs), exhausting HBM during Q6 precapture.
+__global__ void engram_wait_ready_kernel(int32_t* ready_flags,
+                                         const int32_t* expected_seq,
+                                         int32_t layer_idx) {
+  const volatile int32_t* v_expected = expected_seq;
+  const int32_t target = *v_expected;
+  if (target == 0) {
+    return;
+  }
+  if (target < 0) {
+    return;
+  }
+  volatile int32_t* v_flag = ready_flags + layer_idx;
+  // Preserve sticky timeout poison across layer 0 -> layer 1.
+  if (*v_flag == -2) {
+    return;
+  }
+  constexpr int64_t kWaitTimeoutCycles = 45000000000LL;
+  constexpr int32_t kBackoffIterations = 64;
+  const int64_t start = clock64();
+  while (true) {
+    const int32_t flag = *v_flag;
+    if (flag < 0 || static_cast<int32_t>(flag - target) >= 0) {
+      break;
+    }
+    if (clock64() - start >= kWaitTimeoutCycles) {
+      *v_flag = -2;
+      __threadfence_system();
+      return;
+    }
+    for (int32_t i = 0; i < kBackoffIterations; ++i) {
+      __threadfence_block();
+    }
+  }
+  __threadfence_system();
+}
+
+}  // namespace
+
+void deepseek_v41_engram_wait_ready(torch::Tensor ready_flags,
+                                    const torch::Tensor& expected_seq,
+                                    int64_t layer_idx) {
+  CHECK(ready_flags.defined() && expected_seq.defined());
+  CHECK(ready_flags.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(ready_flags.device(), expected_seq.device());
+  CHECK(ready_flags.is_contiguous() && expected_seq.is_contiguous());
+  CHECK_EQ(ready_flags.scalar_type(), torch::kInt32);
+  CHECK_EQ(expected_seq.scalar_type(), torch::kInt32);
+  CHECK_GE(ready_flags.numel(), 2);
+  CHECK_GE(expected_seq.numel(), 1);
+  CHECK(layer_idx == 0 || layer_idx == 1);
+  torch::DeviceGuard guard(ready_flags.device());
+  const musaStream_t stream = v13_current_musa_stream(ready_flags.device());
+  engram_wait_ready_kernel<<<1, 1, 0, stream>>>(
+      ready_flags.data_ptr<int32_t>(),
+      expected_seq.data_ptr<int32_t>(),
+      static_cast<int32_t>(layer_idx));
+  v13_check_musa_kernel_launch("deepseek_v41_engram_wait_ready");
+}
+
 void v13_w6s_draft_kv_norm_rope_qdq_scatter_3L(
     const torch::Tensor& kv_all,
     const torch::Tensor& norm_weights_3l,

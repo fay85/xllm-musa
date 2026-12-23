@@ -21,17 +21,25 @@ limitations under the License.
 #include <musa_runtime_api.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <unordered_set>
 
+#include "core/framework/config/model_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce_policy.h"
 #include "core/framework/parallel_state/musa_process_group.h"
+#include "core/kernels/musa/musa_device_utils.h"
 #include "core/util/env_var.h"
+#include "core/util/utils.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm {
@@ -40,8 +48,11 @@ void register_dsv41_custom_all_reduce_kernel();
 
 namespace {
 
+constexpr int64_t kSharedBufferAlignBytes = 8 * 1024 * 1024;
 constexpr int64_t kMinSharedBufferBytes = 8 * 1024 * 1024;
+constexpr int64_t kDefaultSharedBufferBytes = 32 * 1024 * 1024;
 constexpr int64_t kMaxSharedBufferBytes = 128 * 1024 * 1024;
+constexpr int64_t kPingPongBufferStages = 2;
 constexpr int64_t kRankDataBufferBytes = 8 * 1024 * 1024;
 constexpr int64_t kMaxFusedSlotBytes = 2 * 1024 * 1024;
 constexpr std::chrono::seconds kInitStoreTimeout{120};
@@ -72,6 +83,106 @@ void exchange_store_byte(const c10::intrusive_ptr<c10d::Store>& store,
         << rank << " selected=" << static_cast<int32_t>(selected)
         << " peer=" << peer;
   }
+}
+
+void write_u64_le(uint8_t* dst, uint64_t val) {
+  for (int32_t i = 0; i < 8; ++i) {
+    dst[i] = static_cast<uint8_t>((val >> (i * 8)) & 0xffu);
+  }
+}
+
+uint64_t read_u64_le(const uint8_t* src) {
+  uint64_t val = 0;
+  for (int32_t i = 0; i < 8; ++i) {
+    val |= static_cast<uint64_t>(src[i]) << (i * 8);
+  }
+  return val;
+}
+
+void write_u32_le(uint8_t* dst, uint32_t val) {
+  for (int32_t i = 0; i < 4; ++i) {
+    dst[i] = static_cast<uint8_t>((val >> (i * 8)) & 0xffu);
+  }
+}
+
+uint32_t read_u32_le(const uint8_t* src) {
+  uint32_t val = 0;
+  for (int32_t i = 0; i < 4; ++i) {
+    val |= static_cast<uint32_t>(src[i]) << (i * 8);
+  }
+  return val;
+}
+
+int32_t exchange_dsv41_policy(const c10::intrusive_ptr<c10d::Store>& store,
+                              int32_t rank,
+                              int32_t world_size,
+                              bool enabled,
+                              int64_t max_size_bytes,
+                              int32_t local_mp_count,
+                              std::chrono::seconds timeout) {
+  constexpr size_t kPayloadBytes = 16;
+  std::vector<uint8_t> local_payload(kPayloadBytes, 0);
+  local_payload[0] = enabled ? 1u : 0u;
+  write_u64_le(local_payload.data() + 4, static_cast<uint64_t>(max_size_bytes));
+  write_u32_le(local_payload.data() + 12,
+               static_cast<uint32_t>(local_mp_count));
+
+  const std::string prefix = "xllm_custom_ar/tp_group/dsv41_policy/";
+  std::vector<std::string> keys;
+  keys.reserve(static_cast<size_t>(world_size));
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    keys.emplace_back(prefix + std::to_string(peer));
+  }
+  store->set(keys[rank], local_payload);
+  store->wait(keys, timeout);
+
+  int32_t agreed_mp_count = local_mp_count;
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    const std::vector<uint8_t> peer_payload = store->get(keys[peer]);
+    CHECK_EQ(peer_payload.size(), kPayloadBytes)
+        << "DSV4.1 TP custom-allreduce policy payload size mismatch on peer="
+        << peer;
+    const bool peer_enabled = peer_payload[0] != 0u;
+    const int64_t peer_max_bytes =
+        static_cast<int64_t>(read_u64_le(peer_payload.data() + 4));
+    const int32_t peer_mp_count =
+        static_cast<int32_t>(read_u32_le(peer_payload.data() + 12));
+    CHECK_EQ(peer_enabled, enabled)
+        << "DSV4.1 TP custom-allreduce enabled flag mismatch: rank=" << rank
+        << " enabled=" << enabled << " peer=" << peer
+        << " peer_enabled=" << peer_enabled;
+    CHECK_EQ(peer_max_bytes, max_size_bytes)
+        << "DSV4.1 TP custom-allreduce max_size_bytes mismatch: rank=" << rank
+        << " max_bytes=" << max_size_bytes << " peer=" << peer
+        << " peer_max_bytes=" << peer_max_bytes;
+    CHECK_GT(peer_mp_count, 0)
+        << "Invalid peer mp_count=" << peer_mp_count << " on peer=" << peer;
+    agreed_mp_count = std::min(agreed_mp_count, peer_mp_count);
+  }
+  return agreed_mp_count;
+}
+
+bool extract_model_type(const nlohmann::json& config_json,
+                        std::string* model_type_out) {
+  if (!config_json.is_object()) {
+    return false;
+  }
+  if (config_json.contains("model_type") &&
+      config_json["model_type"].is_string()) {
+    *model_type_out = config_json["model_type"].get<std::string>();
+    return true;
+  }
+  for (const char* nested_key : {"transformer_layer_config", "text_config"}) {
+    if (config_json.contains(nested_key) &&
+        config_json[nested_key].is_object()) {
+      const nlohmann::json& nested = config_json[nested_key];
+      if (nested.contains("model_type") && nested["model_type"].is_string()) {
+        *model_type_out = nested["model_type"].get<std::string>();
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 int64_t op_meta_size() {
@@ -148,6 +259,14 @@ void op_set_algorithm(int64_t custom_ar_handle, int64_t algorithm) {
           .findSchemaOrThrow("_C_dsv41_custom_ar::set_algorithm", "")
           .typed<void(int64_t, int64_t)>();
   op.call(custom_ar_handle, algorithm);
+}
+
+void op_set_mp_count(int64_t custom_ar_handle, int64_t mp_count) {
+  static auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow("_C_dsv41_custom_ar::set_mp_count", "")
+          .typed<void(int64_t, int64_t)>();
+  op.call(custom_ar_handle, mp_count);
 }
 
 void op_register_buffer(int64_t custom_ar_handle,
@@ -377,18 +496,90 @@ bool is_16_byte_aligned(const torch::Tensor& tensor) {
 int64_t parse_max_shared_buffer_bytes() {
   const char* env_max = std::getenv("XLLM_MUSA_CUSTOM_AR_MAX_BYTES");
   if (env_max == nullptr || env_max[0] == '\0') {
-    return kMinSharedBufferBytes;
+    return kDefaultSharedBufferBytes;
   }
-  const int64_t requested = std::stoll(env_max);
-  if (requested >= kMinSharedBufferBytes &&
-      (requested % kMinSharedBufferBytes) == 0 &&
+  errno = 0;
+  char* end = nullptr;
+  const long long requested = std::strtoll(env_max, &end, 10);
+  if (errno == 0 && end != env_max && *end == '\0' &&
+      requested >= kMinSharedBufferBytes &&
+      (requested % kSharedBufferAlignBytes) == 0 &&
       requested <= kMaxSharedBufferBytes) {
-    return requested;
+    return static_cast<int64_t>(requested);
   }
-  return kMinSharedBufferBytes;
+  LOG(WARNING) << "Invalid XLLM_MUSA_CUSTOM_AR_MAX_BYTES=" << env_max
+               << "; expected multiple of " << kSharedBufferAlignBytes
+               << " in [" << kMinSharedBufferBytes << ", "
+               << kMaxSharedBufferBytes << "]. Falling back to "
+               << kDefaultSharedBufferBytes;
+  return kDefaultSharedBufferBytes;
 }
 
 }  // namespace
+
+bool should_use_dsv41_custom_all_reduce() {
+  const std::string& model_path = ModelConfig::get_instance().model();
+  if (!model_path.empty()) {
+    const std::filesystem::path cfg_path =
+        std::filesystem::path(model_path) / "config.json";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(cfg_path, ec)) {
+      LOG(WARNING) << "config.json not found or not a regular file at "
+                   << cfg_path.string() << " (ec=" << ec.message()
+                   << "); falling back to SpeculativeConfig for DSV4.1 custom "
+                      "all-reduce selection";
+    } else {
+      std::ifstream config_stream(cfg_path);
+      if (!config_stream.good()) {
+        LOG(WARNING) << "Failed to open " << cfg_path.string()
+                     << "; falling back to SpeculativeConfig for DSV4.1 custom "
+                        "all-reduce selection";
+      } else {
+        const nlohmann::json config_json = nlohmann::json::parse(
+            config_stream, /*cb=*/nullptr, /*allow_exceptions=*/false);
+        std::string model_type;
+        if (!config_json.is_object()) {
+          LOG(WARNING) << "Failed to parse JSON object from "
+                       << cfg_path.string()
+                       << "; falling back to SpeculativeConfig for DSV4.1 "
+                          "custom all-reduce selection";
+        } else if (extract_model_type(config_json, &model_type)) {
+          return util::is_deepseek_v4_model_type(model_type) ||
+                 util::is_deepseek_v41_family_model_type(model_type);
+        } else {
+          LOG(WARNING) << "Missing model_type in " << cfg_path.string()
+                       << "; falling back to SpeculativeConfig for DSV4.1 "
+                          "custom all-reduce selection";
+        }
+      }
+    }
+  }
+  const bool fallback = SpeculativeConfig::is_dspark_algorithm(
+      SpeculativeConfig::get_instance().speculative_algorithm());
+  LOG_FIRST_N(INFO, 1)
+      << "DSV4.1 custom all-reduce selection fell back to SpeculativeConfig: "
+      << fallback;
+  return fallback;
+}
+
+bool verify_and_select_dsv41_tp_custom_ar(
+    const c10::intrusive_ptr<c10d::Store>& store,
+    int32_t rank,
+    int32_t rank_size) {
+  const bool use_dsv41 = should_use_dsv41_custom_all_reduce();
+  if (rank_size > 1) {
+    CHECK(store != nullptr);
+    const uint8_t backend_kind = use_dsv41 ? 2u : 1u;
+    exchange_store_byte(store,
+                        rank,
+                        rank_size,
+                        "xllm_custom_ar/tp_group/backend_kind/",
+                        backend_kind,
+                        kInitStoreTimeout,
+                        "TP custom-allreduce backend kind");
+  }
+  return use_dsv41;
+}
 
 std::optional<torch::Tensor> dsv41_allreduce_tp_custom(
     ProcessGroup* process_group,
@@ -500,33 +691,27 @@ Dsv41MusaCustomAllReduce::Dsv41MusaCustomAllReduce(
   const bool graph_two_shot = util::get_bool_env(
       "XLLM_DSV4_GRAPH_TP_BF16_TWO_SHOT", /*default_value=*/false);
   enable_graph_two_shot_ = (group_name_ == "tp_group" && graph_two_shot);
-  const char* custom_ar_in_graph_env =
-      std::getenv("XLLM_MUSA_CUSTOM_AR_IN_GRAPH");
-  const bool env_is_one = (custom_ar_in_graph_env != nullptr &&
-                           std::strcmp(custom_ar_in_graph_env, "1") == 0);
-  const bool env_is_zero = (custom_ar_in_graph_env != nullptr &&
-                            std::strcmp(custom_ar_in_graph_env, "0") == 0);
-  allow_custom_ar_in_graph_ =
-      env_is_one || (!env_is_zero && enable_graph_two_shot_);
 
   if (group_name_ != "tp_group") {
     return;
   }
+  agreed_mp_count_ =
+      kernel::musa::get_musa_mp_count(static_cast<int32_t>(device_.index()));
   if (world_size_ > 1) {
     CHECK(store_ != nullptr);
-    const uint8_t selected = enable_tp_allreduce_ ? 1 : 0;
-    exchange_store_byte(store_,
-                        rank_,
-                        world_size_,
-                        "xllm_custom_ar/tp_group/generic_policy/",
-                        selected,
-                        kInitStoreTimeout,
-                        "DSV4.1 TP custom-allreduce policy");
+    agreed_mp_count_ = exchange_dsv41_policy(store_,
+                                             rank_,
+                                             world_size_,
+                                             enable_tp_allreduce_,
+                                             max_size_bytes_,
+                                             agreed_mp_count_,
+                                             kInitStoreTimeout);
     LOG(INFO) << "[MUSA_TP_REDUCE_POLICY] group=" << group_name_
               << ", rank=" << rank_ << ", world_size=" << world_size_
               << ", enabled=" << enable_tp_allreduce_
               << ", disabled_by_env=" << disable_custom_ar_
-              << ", max_bytes=" << max_size_bytes_;
+              << ", max_bytes=" << max_size_bytes_
+              << ", agreed_mp_count=" << agreed_mp_count_;
   }
   if (disable_custom_ar_ || !enable_tp_allreduce_) {
     return;
@@ -586,6 +771,7 @@ void Dsv41MusaCustomAllReduce::init() {
     custom_ar_handle_ =
         op_init_custom_ar(meta_ptrs_, rank_data_, rank_, fully_connected_);
     op_set_algorithm(custom_ar_handle_, algorithm);
+    op_set_mp_count(custom_ar_handle_, agreed_mp_count_);
     op_register_buffer(custom_ar_handle_, buffer_ptrs_);
     enabled_ = true;
   } catch (const std::exception& exc) {
@@ -680,10 +866,7 @@ bool Dsv41MusaCustomAllReduce::should_use(const torch::Tensor& input) const {
   if (input_bytes % 16 != 0) {
     return false;
   }
-  const int64_t limit = (max_size_bytes_ >= kMinSharedBufferBytes)
-                            ? (max_size_bytes_ / 2)
-                            : max_size_bytes_;
-  return input_bytes <= limit;
+  return input_bytes <= (max_size_bytes_ / kPingPongBufferStages);
 }
 
 std::optional<torch::Tensor> Dsv41MusaCustomAllReduce::allreduce(
@@ -691,18 +874,6 @@ std::optional<torch::Tensor> Dsv41MusaCustomAllReduce::allreduce(
     const std::optional<torch::Tensor>& output_workspace) {
   if (!should_use(input)) {
     return std::nullopt;
-  }
-  if (!allow_custom_ar_in_graph_) {
-    musaStreamCaptureStatus capture_status = musaStreamCaptureStatusNone;
-    const musaError_t capture_err = musaStreamIsCapturing(
-        c10::musa::getCurrentMUSAStream(device_.index()), &capture_status);
-    CHECK_EQ(static_cast<int32_t>(capture_err),
-             static_cast<int32_t>(musaSuccess))
-        << "musaStreamIsCapturing failed; cannot confirm the stream is not "
-           "capturing, refusing the custom all-reduce";
-    if (capture_status != musaStreamCaptureStatusNone) {
-      return std::nullopt;
-    }
   }
   torch::Tensor output = output_workspace.has_value()
                              ? *output_workspace

@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/platform/musa/musa_watchdog_capture_guard.h"
-#include "core/util/env_var.h"
 
 namespace xllm {
 
@@ -54,8 +53,7 @@ class ProcessGroupImpl : public ProcessGroup {
     // constructor; other groups (world_group, moe_tp_group, ...) would only
     // waste the IPC shared memory and store keys that init() allocates.
     if (group_name == "tp_group") {
-      if (util::get_bool_env("XLLM_DSV41_DSPARK_NATIVE",
-                             /*default_value=*/false)) {
+      if (verify_and_select_dsv41_tp_custom_ar(store, rank, rank_size)) {
         dsv41_custom_all_reduce_ = std::make_unique<Dsv41MusaCustomAllReduce>(
             rank, rank_size, group_name, device, store);
       } else {

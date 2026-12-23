@@ -317,6 +317,10 @@ void v13_w6r_q6_refresh_inputs(const torch::Tensor& src_tokens,
                                const std::optional<torch::Tensor>& dst_c2_table,
                                int64_t prev_c2_cols);
 
+void deepseek_v41_engram_wait_ready(torch::Tensor ready_flags,
+                                    const torch::Tensor& expected_seq,
+                                    int64_t layer_idx);
+
 void v13_w6s_draft_kv_norm_rope_qdq_scatter_3L(
     const torch::Tensor& kv_all,
     const torch::Tensor& norm_weights_3l,
