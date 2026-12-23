@@ -184,6 +184,30 @@ TEST(DecodeInputBuilderTest, ValidateInputsNonAtbExpansion) {
             std::vector<int32_t>({2, 3, 4, 2, 3, 4}));
 }
 
+TEST(DecodeInputBuilderTest, DraftCountsFollowExpandedRowsAndKeepEmptyShards) {
+  ParallelInput parallel;
+  parallel.dp_global_token_nums = {2};
+  parallel.raw_dp_global_token_nums = {2};
+  constexpr int32_t kMixedRows = 3;
+  constexpr int32_t kUniformWidth = 2;
+  update_draft_token_counts(parallel, kMixedRows, kUniformWidth);
+  EXPECT_EQ(parallel.dp_global_token_nums, std::vector<int32_t>({3}));
+  EXPECT_EQ(parallel.raw_dp_global_token_nums, std::vector<int32_t>({3}));
+
+  parallel.dp_global_token_nums = {1};
+  parallel.raw_dp_global_token_nums = {0};
+  update_draft_token_counts(parallel, kUniformWidth, kUniformWidth);
+  EXPECT_EQ(parallel.dp_global_token_nums, std::vector<int32_t>({2}));
+  EXPECT_EQ(parallel.raw_dp_global_token_nums, std::vector<int32_t>({0}));
+
+  parallel.dp_global_token_nums = {2, 1};
+  parallel.raw_dp_global_token_nums = {2, 0};
+  constexpr int32_t kLocalRows = 4;
+  update_draft_token_counts(parallel, kLocalRows, kUniformWidth);
+  EXPECT_EQ(parallel.dp_global_token_nums, std::vector<int32_t>({4, 2}));
+  EXPECT_EQ(parallel.raw_dp_global_token_nums, std::vector<int32_t>({4, 0}));
+}
+
 TEST(DecodeInputBuilderTest, UpdatesVariableValidateExecutionBatchMetadata) {
   ModelInputParams params;
   params.execution_batch.num_reqs = 3;

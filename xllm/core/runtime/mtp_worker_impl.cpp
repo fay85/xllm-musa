@@ -2637,16 +2637,7 @@ void MTPWorkerImpl::prepare_draft_replay_inputs(
   input_params.attention.rebuild_device_buffer(device_);
   input_params.embedding.input_embedding = torch::cat(embeddings);
 
-  for (auto* counts : {&input_params.parallel.dp_global_token_nums,
-                       &input_params.parallel.raw_dp_global_token_nums}) {
-    if (dp_enabled) {
-      for (int32_t& count : *counts) {
-        count *= uniform_width;
-      }
-    } else if (counts->size() == 1) {
-      counts->front() = num_rows;
-    }
-  }
+  update_draft_token_counts(input_params.parallel, num_rows, uniform_width);
   auto& mask = input_params.expert.eplb_decode_token_mask;
   mask = eplb::expand_decode_token_mask(mask, uniform_width);
   if (mask_padding) {
@@ -2827,15 +2818,10 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
   check_draft_input_embedding(input_params.embedding.input_embedding,
                               "decode extend");
 
-  if (!input_params.parallel.dp_global_token_nums.empty()) {
-    if (dp_enabled) {
-      constexpr int32_t num_extend_tokens = 2;
-      scale_parallel_token_counts(input_params.parallel, num_extend_tokens);
-    } else if (input_params.parallel.dp_global_token_nums.size() == 1) {
-      input_params.parallel.dp_global_token_nums[0] =
-          static_cast<int32_t>(buf.out_positions.size());
-    }
-  }
+  constexpr int32_t kUniformExtendWidth = 2;
+  update_draft_token_counts(input_params.parallel,
+                            static_cast<int32_t>(buf.out_positions.size()),
+                            kUniformExtendWidth);
   input_params.expert.eplb_decode_token_mask = eplb::expand_decode_token_mask(
       input_params.expert.eplb_decode_token_mask,
       static_cast<int32_t>(buf.out_positions.size()) / num_sequences);
