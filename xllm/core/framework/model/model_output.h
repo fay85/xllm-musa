@@ -41,6 +41,12 @@ struct ModelOutput {
   torch::Tensor aux_hidden_restore_index;
   // Optional rows of the returned embeddings with live draft context KV.
   torch::Tensor draft_context_rows;
+  // Optional greedy token IDs produced via local sharded LM head inside
+  // forward.
+  torch::Tensor precomputed_greedy_tokens;
+  // Optional local-shard LM-head logits [M, vocab_local] BF16 captured inside
+  // decode graph to eliminate duplicate lm_head GEMM on non-greedy verify.
+  torch::Tensor precomputed_local_logits;
   // Backend-neutral state emitted for the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
 

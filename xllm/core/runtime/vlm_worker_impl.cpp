@@ -51,6 +51,7 @@ limitations under the License.
 #include "util/scope_guard.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
+#include "util/utils.h"
 
 namespace xllm {
 
@@ -585,6 +586,12 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   torch::Tensor selected_hidden_from_lm_head;
   torch::Tensor selected_aux_hidden;
   torch::Tensor selected_hidden_for_target_cache;
+  torch::Tensor fast_greedy_next_tokens;
+  torch::Tensor fast_topk_next_tokens;
+  torch::Tensor fast_sparse_target_ids;
+  torch::Tensor fast_sparse_target_probs;
+  torch::Tensor deferred_local_logits;
+  bool deferred_local_logits_is_static = false;
   if (sampling_params.selected_token_idxes.defined()) {
     lm_head_selected_token_idxes = choose_lm_head_selected_token_idxes(
         sampling_params.selected_token_idxes,
@@ -592,13 +599,176 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         context_.get_parallel_args(),
         model_output.hidden_states.size(0),
         model_output.hidden_states.device());
+    const bool is_decode_step =
+        input.input_params.meta.batch_forward_type.is_decode();
+    const bool is_verify_or_decode_step =
+        is_decode_step || input.input_params.has_verification_queries() ||
+        input.input_params.dsv41_tree_verify;
+    const bool is_target_prefill = !is_verify_or_decode_step && !is_spec_draft_;
+#if defined(USE_MUSA)
+    if (is_target_prefill && util::is_deepseek_v41_model_type(
+                                 context_.get_model_args().model_type())) {
+      lm_head_selected_token_idxes = remap_dsv41_prefill_tail_selected_idxes(
+          lm_head_selected_token_idxes,
+          input.input_params,
+          context_.get_model_args().window_size(),
+          model_output.hidden_states.size(0));
+    }
+#endif
+    const bool is_fast_tree_verify =
+        input.input_params.dsv41_tree_verify && Platform::is_musa();
+    const bool sample_idxes_compatible =
+        !sampling_params.sample_idxes.defined() ||
+        sampling_params.sample_idxes.numel() ==
+            lm_head_selected_token_idxes.numel();
+    const bool can_zero_ag_greedy =
+        !is_spec_draft_ &&
+        (!options_.enable_speculative_decode() || !is_verify_or_decode_step ||
+         Platform::is_musa()) &&
+        (!input.skip_sampling_for_logits_only || is_fast_tree_verify) &&
+        sampling_params.sampling_mode == SamplingMode::GREEDY &&
+        !sampling_params.logprobs && !sampling_params.use_beam_search &&
+        !sampling_params.is_embeddings && sample_idxes_compatible &&
+        !sampling_params.filter_bitmask.defined() &&
+        !sampling_params.filter_mask.defined() &&
+        !sampling_params.frequency_penalties.defined() &&
+        !sampling_params.presence_penalties.defined() &&
+        !sampling_params.repetition_penalties.defined();
+    if (can_zero_ag_greedy) {
+      if (model_output.precomputed_greedy_tokens.defined() &&
+          is_verify_or_decode_step && has_aux_hidden_states &&
+          lm_head_selected_token_idxes.numel() ==
+              model_output.precomputed_greedy_tokens.size(0)) {
+        fast_greedy_next_tokens = model_output.precomputed_greedy_tokens;
+      } else {
+        fast_greedy_next_tokens =
+            model_->greedy_tokens(model_output.hidden_states,
+                                  lm_head_selected_token_idxes,
+                                  selected_hidden_from_lm_head);
+      }
+    } else {
+      const bool allow_fast_topk_logits_only =
+          options_.enable_speculative_decode() && is_verify_or_decode_step;
+      const bool can_fast_topk_sampling =
+          Platform::is_musa() &&
+          util::is_deepseek_v41_model_type(
+              context_.get_model_args().model_type()) &&
+          !is_spec_draft_ &&
+          (!input.skip_sampling_for_logits_only ||
+           allow_fast_topk_logits_only) &&
+          !sampling_params.logprobs && !sampling_params.use_beam_search &&
+          !sampling_params.is_embeddings &&
+          !sampling_params.logprob_token_ids.defined() &&
+          !sampling_params.filter_bitmask.defined() &&
+          !sampling_params.filter_mask.defined() && sample_idxes_compatible &&
+          sampling_params.top_k.defined() &&
+          sampling_params.all_valid_small_topk &&
+          sampling_params.max_top_k >= 1 && sampling_params.max_top_k <= 256 &&
+          sampling_params.do_sample.defined();
+      if (can_fast_topk_sampling) {
+        const bool identity_verify_rows =
+            is_verify_or_decode_step && has_aux_hidden_states &&
+            lm_head_selected_token_idxes.defined() &&
+            lm_head_selected_token_idxes.numel() ==
+                model_output.hidden_states.size(0);
+        const torch::Tensor precomp_local =
+            (model_output.precomputed_local_logits.defined() &&
+             is_verify_or_decode_step && has_aux_hidden_states &&
+             lm_head_selected_token_idxes.numel() ==
+                 model_output.precomputed_local_logits.size(0))
+                ? model_output.precomputed_local_logits
+                : torch::Tensor();
+        const bool gpu_penalty_table_active =
+            sampling_params.penalty_slot_ids.defined();
+        if (input.defer_fast_topk_to_spec_verify && precomp_local.defined() &&
+            precomp_local.is_contiguous() && precomp_local.dim() == 2 &&
+            precomp_local.scalar_type() == torch::kBFloat16 &&
+            (gpu_penalty_table_active ||
+             (!sampling_params.unique_token_ids.defined() &&
+              !sampling_params.frequency_penalties.defined() &&
+              !sampling_params.presence_penalties.defined() &&
+              !sampling_params.repetition_penalties.defined()))) {
+          deferred_local_logits = precomp_local;
+          deferred_local_logits_is_static = true;
+        } else if (input.defer_fast_topk_to_spec_verify &&
+                   gpu_penalty_table_active) {
+          torch::Tensor full_logits =
+              model_->logits(model_output.hidden_states,
+                             lm_head_selected_token_idxes,
+                             selected_hidden_from_lm_head);
+          const auto* tp_group = context_.get_parallel_args().tp_group_;
+          const int64_t world =
+              (tp_group != nullptr && tp_group->world_size() > 1)
+                  ? tp_group->world_size()
+                  : int64_t{1};
+          const int64_t rank = (world > 1) ? tp_group->rank() : int64_t{0};
+          if (full_logits.defined() && full_logits.dim() == 2 &&
+              full_logits.size(1) % world == 0) {
+            const int64_t v_local = full_logits.size(1) / world;
+            torch::Tensor shard =
+                (world > 1) ? full_logits.narrow(1, rank * v_local, v_local)
+                            : full_logits;
+            if (shard.scalar_type() != torch::kBFloat16) {
+              shard = shard.to(torch::kBFloat16);
+            }
+            deferred_local_logits = shard.contiguous();
+            deferred_local_logits_is_static = false;
+          }
+        } else {
+          const torch::Tensor fast_topk_idxes =
+              identity_verify_rows ? torch::Tensor()
+                                   : lm_head_selected_token_idxes;
+          if (!model_->fast_topk_sample(model_output.hidden_states,
+                                        fast_topk_idxes,
+                                        sampling_params,
+                                        sampling_params.max_top_k,
+                                        selected_hidden_from_lm_head,
+                                        fast_topk_next_tokens,
+                                        fast_sparse_target_ids,
+                                        fast_sparse_target_probs)) {
+            fast_topk_next_tokens = torch::Tensor();
+            fast_sparse_target_ids = torch::Tensor();
+            fast_sparse_target_probs = torch::Tensor();
+          }
+        }
+      }
+      if (input.defer_fast_topk_to_spec_verify &&
+          sampling_params.penalty_slot_ids.defined()) {
+        CHECK(deferred_local_logits.defined())
+            << "V41_PENALTY_TABLE_DEFER_MISS: failed to materialize "
+               "deferred local logits for GPU penalty table batch "
+               "(can_fast_topk="
+            << can_fast_topk_sampling << ")";
+      }
+    }
     if (options_.enable_speculative_decode()) {
-      logits = model_->logits(model_output.hidden_states,
-                              lm_head_selected_token_idxes,
-                              selected_hidden_from_lm_head);
-      if (has_aux_hidden_states) {
-        selected_aux_hidden = select_hidden_rows(model_output.aux_hidden_states,
-                                                 lm_head_selected_token_idxes);
+      if (fast_greedy_next_tokens.defined()) {
+        logits = torch::empty({fast_greedy_next_tokens.size(0), 0},
+                              model_output.hidden_states.options());
+      } else if (fast_topk_next_tokens.defined()) {
+        logits = torch::empty({fast_topk_next_tokens.size(0), 0},
+                              model_output.hidden_states.options());
+      } else if (deferred_local_logits.defined()) {
+        logits = torch::empty({deferred_local_logits.size(0), 0},
+                              model_output.hidden_states.options());
+      } else {
+        logits = model_->logits(model_output.hidden_states,
+                                lm_head_selected_token_idxes,
+                                selected_hidden_from_lm_head);
+      }
+      if (has_aux_hidden_states && !is_target_prefill) {
+        const bool zero_copy_aux_ready =
+            (fast_greedy_next_tokens.defined() &&
+             model_output.precomputed_greedy_tokens.defined()) ||
+            fast_topk_next_tokens.defined() || deferred_local_logits.defined();
+        if (zero_copy_aux_ready && is_verify_or_decode_step &&
+            lm_head_selected_token_idxes.numel() ==
+                model_output.aux_hidden_states.size(0)) {
+          selected_aux_hidden = model_output.aux_hidden_states;
+        } else {
+          selected_aux_hidden = select_hidden_rows(
+              model_output.aux_hidden_states, lm_head_selected_token_idxes);
+        }
       } else if (selected_hidden_from_lm_head.defined()) {
         selected_hidden_for_target_cache = selected_hidden_from_lm_head;
       } else if (!input.input_params.meta.batch_forward_type.is_decode() &&
@@ -606,6 +776,12 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         selected_hidden_for_target_cache = select_hidden_rows(
             model_output.hidden_states, lm_head_selected_token_idxes);
       }
+    } else if (fast_greedy_next_tokens.defined()) {
+      logits = torch::empty({fast_greedy_next_tokens.size(0), 0},
+                            model_output.hidden_states.options());
+    } else if (fast_topk_next_tokens.defined()) {
+      logits = torch::empty({fast_topk_next_tokens.size(0), 0},
+                            model_output.hidden_states.options());
     } else {
       logits = model_->logits(model_output.hidden_states,
                               lm_head_selected_token_idxes);
@@ -628,7 +804,25 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
 
   ForwardOutput output;
   if (sampling_params.selected_token_idxes.defined()) {
-    if (!input.skip_sampling_for_logits_only) {
+    if (fast_greedy_next_tokens.defined()) {
+      output.sample_output.next_tokens = fast_greedy_next_tokens;
+      if (!input.skip_sampling_for_logits_only) {
+        synchronize_sampled_tokens_for_schedule_overlap(
+            output.sample_output.next_tokens, sampling_params);
+      }
+    } else if (fast_topk_next_tokens.defined()) {
+      output.sample_output.next_tokens = std::move(fast_topk_next_tokens);
+      output.sparse_target_ids = std::move(fast_sparse_target_ids);
+      output.sparse_target_probs = std::move(fast_sparse_target_probs);
+      if (!input.skip_sampling_for_logits_only) {
+        synchronize_sampled_tokens_for_schedule_overlap(
+            output.sample_output.next_tokens, sampling_params);
+      }
+    } else if (deferred_local_logits.defined()) {
+      output.precomputed_local_logits = std::move(deferred_local_logits);
+      output.precomputed_local_logits_is_static =
+          deferred_local_logits_is_static;
+    } else if (!input.skip_sampling_for_logits_only) {
       output.sample_output = sample(logits, sampling_params);
       synchronize_sampled_tokens_for_schedule_overlap(
           output.sample_output.next_tokens, sampling_params);

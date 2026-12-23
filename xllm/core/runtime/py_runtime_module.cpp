@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "core/framework/model/model_sampling_input.h"
@@ -41,6 +42,7 @@ limitations under the License.
 
 #include <shared_mutex>
 
+#include "core/framework/parallel_state/musa/dsv41_custom_all_reduce.h"
 #include "core/platform/cuda/device_capture_lock.h"
 #include "core/platform/musa/musa_layer_synchronizer.h"
 #endif
@@ -56,6 +58,9 @@ limitations under the License.
 namespace xllm::kernel::npu {
 void bind_mega_moe_ec_window(pybind11::module_& module);
 }
+#endif
+#if defined(USE_MUSA)
+#include "core/platform/musa/musa_watchdog_capture_guard.h"
 #endif
 
 namespace py = pybind11;
@@ -76,14 +81,38 @@ class DeviceCaptureGuard final {
               std::defer_lock) {
   }
 
-  void acquire() { lock_.lock(); }
-  void release() { lock_.unlock(); }
+  ~DeviceCaptureGuard() { release(); }
+
+  void acquire() {
+    lock_.lock();
+#if defined(USE_MUSA)
+    if (!watchdog_guard_active_) {
+      musa_capture_guard::enter_graph_capture();
+      watchdog_guard_active_ = true;
+    }
+#endif
+  }
+
+  void release() {
+#if defined(USE_MUSA)
+    if (watchdog_guard_active_) {
+      watchdog_guard_active_ = false;
+      musa_capture_guard::exit_graph_capture();
+    }
+#endif
+    if (lock_.owns_lock()) {
+      lock_.unlock();
+    }
+  }
 
  private:
 #if defined(USE_NPU)
   std::unique_lock<std::mutex> lock_;
 #else
   std::unique_lock<std::shared_mutex> lock_;
+#endif
+#if defined(USE_MUSA)
+  bool watchdog_guard_active_ = false;
 #endif
 };
 #endif
@@ -230,6 +259,118 @@ void register_xllm_runtime_module(py::module_& m) {
     py_causal_lm->moe_ep_all_reduce(tensor);
     return py::cast(tensor);
   });
+#if defined(USE_MUSA)
+  m.def("dsv41_b4q6_moe_ep_ipc_sum", [](torch::Tensor tensor) {
+    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    CHECK(py_causal_lm != nullptr)
+        << "Fixed B4/Q6 EP sum requires an active worker";
+    py_causal_lm->dsv41_b4q6_moe_ep_ipc_sum(tensor);
+  });
+  m.def("dsv41_b4q6_indexer_ipc_gather", [](torch::Tensor picks) {
+    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    CHECK(py_causal_lm != nullptr);
+    return py_causal_lm->dsv41_b4q6_indexer_ipc_gather(picks);
+  });
+  m.def("dsv41_allreduce_mhc_post_norm",
+        [](torch::Tensor input,
+           std::optional<torch::Tensor> opt_addend,
+           torch::Tensor residual,
+           torch::Tensor h_post,
+           torch::Tensor h_comb,
+           std::optional<torch::Tensor> h_pre,
+           std::optional<torch::Tensor> norm_w,
+           double eps) -> py::object {
+          PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+          if (py_causal_lm == nullptr) {
+            return py::none();
+          }
+          const std::optional<std::pair<torch::Tensor, torch::Tensor>> result =
+              py_causal_lm->dsv41_allreduce_mhc_post_norm(input,
+                                                          opt_addend,
+                                                          residual,
+                                                          h_post,
+                                                          h_comb,
+                                                          h_pre,
+                                                          norm_w,
+                                                          eps);
+          if (!result.has_value()) {
+            return py::none();
+          }
+          py::object norm_obj =
+              result->second.defined() ? py::cast(result->second) : py::none();
+          return py::make_tuple(py::cast(result->first), norm_obj);
+        });
+  m.def("dsv41_w4a8_combine_ar_mhc",
+        [](torch::Tensor expert_output,
+           torch::Tensor expert_ids,
+           torch::Tensor route_rows,
+           torch::Tensor route_weights,
+           int64_t first_expert,
+           std::optional<torch::Tensor> opt_addend,
+           torch::Tensor residual,
+           torch::Tensor h_post,
+           torch::Tensor h_comb,
+           std::optional<torch::Tensor> h_pre,
+           std::optional<torch::Tensor> norm_w,
+           double eps) -> py::object {
+          PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+          if (py_causal_lm == nullptr) {
+            return py::none();
+          }
+          const std::optional<std::pair<torch::Tensor, torch::Tensor>> result =
+              py_causal_lm->dsv41_w4a8_combine_ar_mhc(expert_output,
+                                                      expert_ids,
+                                                      route_rows,
+                                                      route_weights,
+                                                      first_expert,
+                                                      opt_addend,
+                                                      residual,
+                                                      h_post,
+                                                      h_comb,
+                                                      h_pre,
+                                                      norm_w,
+                                                      eps);
+          if (!result.has_value()) {
+            return py::none();
+          }
+          py::object norm_obj =
+              result->second.defined() ? py::cast(result->second) : py::none();
+          return py::make_tuple(py::cast(result->first), norm_obj);
+        });
+  m.def("dsv41_allgather_argmax",
+        [](torch::Tensor packed_in,
+           torch::Tensor prev_out,
+           torch::Tensor tokens_out,
+           int64_t step_col) -> bool {
+          PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+          if (py_causal_lm == nullptr) {
+            return false;
+          }
+          return py_causal_lm->dsv41_allgather_argmax(
+              packed_in, prev_out, tokens_out, step_col);
+        });
+  m.def("dsv41_allreduce_tp", [](torch::Tensor input) -> py::object {
+    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    if (py_causal_lm == nullptr) {
+      return py::none();
+    }
+    std::optional<torch::Tensor> reduced =
+        py_causal_lm->dsv41_allreduce_tp(input);
+    return reduced.has_value() ? py::cast(*reduced) : py::none();
+  });
+  m.def("dsv41_allgather", [](torch::Tensor input) -> py::object {
+    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+    if (py_causal_lm == nullptr) {
+      return py::none();
+    }
+    std::optional<torch::Tensor> gathered =
+        py_causal_lm->dsv41_allgather(input);
+    return gathered.has_value() ? py::cast(*gathered) : py::none();
+  });
+  m.def("finalize_dsv41_custom_allreduce_graphs",
+        &finalize_dsv41_custom_allreduce_graphs,
+        py::call_guard<py::gil_scoped_release>());
+#endif
   // The C++ side owns the MoE EP process group on the V4-family Python path
   // (they manage their own TP/moe_tp/EP splits), so expose its HCCL
   // communicator name for the MC2 guard. An empty string means unavailable.

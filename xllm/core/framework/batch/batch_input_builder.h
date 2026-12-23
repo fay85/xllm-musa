@@ -96,6 +96,7 @@ class BatchInputBuilder {
  private:
   bool commit_sequence_state_ = true;
   int32_t block_table_padding_ = 0;
+  bool dsv41_local_suffix_enabled_ = false;
 
   // Core building methods
   void process_sequences_multithreaded();
@@ -128,6 +129,9 @@ class BatchInputBuilder {
     std::vector<std::vector<int64_t>> unique_token_ids_vec;
     std::vector<std::vector<int32_t>> unique_token_counts_vec;
     std::vector<int32_t> unique_token_lens_vec;
+    // GPU-resident penalty table slot ids + one-shot init mask.
+    std::vector<int32_t> penalty_slot_ids;
+    std::vector<uint8_t> penalty_init_mask;
 
     // Sequence metadata
     BatchForwardType batch_forward_type;
@@ -164,6 +168,7 @@ class BatchInputBuilder {
     std::vector<std::string> sequence_attach_ids;
     std::vector<int32_t> extra_token_ids;
     std::vector<int32_t> engram_history;
+    std::vector<int32_t> local_suffix_draft_tokens;
     std::vector<int32_t> eplb_decode_token_mask;
     std::vector<int32_t> mtp_bootstrap_row_idxes;
     std::vector<torch::Tensor> mtp_bootstrap_embeddings;
@@ -202,6 +207,9 @@ class BatchInputBuilder {
 
   void handle_sampling_parameters(Sequence* sequence,
                                   BuilderState* state_ptr = nullptr);
+  void init_musa_gpu_penalty_table();
+  void populate_gpu_penalty_table_entry(Sequence* sequence,
+                                        BuilderState& state);
   // Turns the sequence's full request-scoped PD mapping into this step's
   // chunk and queues it when it carries blocks to push.
   void append_pd_transfer(Sequence* sequence,
@@ -233,7 +241,9 @@ class BatchInputBuilder {
   bool enable_json_object_output_ = true;
   bool use_mrope_ = false;
   uint32_t num_sequences_ = 0;
-  bool need_unique_tokens_ = true;
+  bool need_unique_tokens_ = false;
+  bool use_gpu_penalty_table_ = false;
+  std::vector<uint64_t> protected_penalty_uids_;
   bool build_eplb_decode_token_mask_ = false;
   int32_t cp_size_ = 1;
 

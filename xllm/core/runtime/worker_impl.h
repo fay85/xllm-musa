@@ -207,6 +207,10 @@ class WorkerImpl {
       Stream& compute_stream,
       bool record_ready_event = true);
 
+  // Finish the native DSV4.1 verify checkpoint before scheduler publication.
+  void finish_target_verify(const std::vector<std::string>& request_ids,
+                            const torch::Tensor& accepted_tokens);
+
   virtual void process_group_test();
 
   virtual ForwardInput update_input_by_last_step_output(ForwardInput& inputs);

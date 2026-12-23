@@ -108,7 +108,8 @@ std::optional<std::string_view> swa_prefix_replay_unsupported_reason(
     const ModelArgs& args,
     const CacheBlockCounts& hbm) {
   if (!uses_dsv41_swa_compaction(args.model_type())) {
-    return "requires DeepSeek-V4.1 bounded replay on Python NPU or native MLU";
+    return "requires DeepSeek-V4.1 bounded replay on Python NPU, MUSA "
+           "python_v2, or native MLU";
   }
   if (runtime_options.task_type() != "generate") {
     return "requires autoregressive generation";

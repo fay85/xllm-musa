@@ -19,6 +19,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -86,6 +87,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
     }
     this->commit_pending_context();
     prepare_decode_input(input);
+    ForwardOutput suffix_draft;
+    if (try_run_local_suffix_tree_verify(input, validate_input, suffix_draft)) {
+      return suffix_draft;
+    }
     return run_decode_draft(input, validate_input);
   }();
 
@@ -111,7 +116,8 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
     const ForwardInput& input,
     ForwardInput query_input,
     bool prepared,
-    ForwardInput* validate_input) {
+    ForwardInput* validate_input,
+    const LocalSuffixProposal* suffix_proposal) {
   Timer draft_timer;
   const int32_t batch_size = input.input_params.meta.num_sequences;
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
@@ -120,10 +126,19 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
   ForwardInput processed_input;
   if (prepared) {
     processed_input = std::move(query_input);
+  } else if (should_use_dsv41_single_stream_draft_prepare()) {
+    draft_impl_->prepare_work_before_execute_on_stream(
+        query_input,
+        processed_input,
+        *compute_stream_,
+        /*record_ready_event=*/false,
+        /*wait_for_compute=*/false);
   } else {
     draft_impl_->prepare_work_before_execute_on_stream(
         query_input, processed_input, *prepare_stream_);
   }
+  const bool request_tree_proposal = configure_dsv41_draft_proposal_mode(
+      input, prepared, validate_input != nullptr, processed_input);
   // Take the draft sampling params before any move: clear the sequence-level
   // constraint mask from input.sampling_params (it does not model the expanded
   // draft positions) while keeping every other setting.
@@ -145,10 +160,22 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
                                              /*record_ready_event=*/false);
   CHECK(draft_output.has_value())
       << "DSpark draft forward must return an output.";
+  const bool verify_tree = check_fused_tree_draft_output(
+      request_tree_proposal, batch_size, *draft_output);
   if (validate_input != nullptr) {
-    prepare_validate_inputs(input, *validate_input);
+    prepare_validate_inputs(input, *validate_input, verify_tree);
   }
-
+  if (verify_tree) {
+    assemble_fused_tree_draft_output(input,
+                                     suffix_proposal,
+                                     batch_size,
+                                     num_speculative_tokens,
+                                     validate_input,
+                                     *draft_output);
+    COUNTER_ADD(speculative_execution_latency_seconds_draft,
+                draft_timer.elapsed_seconds());
+    return std::move(*draft_output);
+  }
   if (!draft_output->draft_token_ids.defined()) {
     torch::Tensor base_logits = draft_output->logits.view(
         {batch_size, num_speculative_tokens, draft_output->logits.size(-1)});
@@ -200,6 +227,9 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
     draft_output->draft_token_ids = std::move(draft_token_ids);
     draft_output->draft_logits = std::move(draft_logits);
     draft_output->logits.reset();
+  } else {
+    maybe_validate_python_v2_draft_tokens(num_speculative_tokens,
+                                          *draft_output);
   }
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
               draft_timer.elapsed_seconds());
@@ -246,6 +276,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
   this->commit_pending_context();
   std::optional<ForwardOutput> output = DFlashWorkerImpl::step_prefill(input);
   consumed_context_tensors_.clear();
+  maybe_release_low_memory_cache_after_prefill();
   return output;
 }
 

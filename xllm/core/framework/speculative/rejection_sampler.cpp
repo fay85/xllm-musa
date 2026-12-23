@@ -280,10 +280,12 @@ SampleOutput rejection_sample(
                  ? values.repeat_interleave(verify_width, /*dim=*/0)
                  : values;
     };
-    apply_top_k_top_p(flat_logits,
-                      expand(params.top_k),
-                      expand(params.top_p),
-                      params.use_top_p_gather);
+    apply_top_k_top_p(
+        flat_logits,
+        expand(params.top_k),
+        expand(params.top_p),
+        params.use_top_p_gather,
+        params.all_valid_small_topk ? params.max_top_k : int64_t{-1});
   }
   grouped_logits = flat_logits.view({num_sequences, verify_width, vocab_size});
   const auto synthetic_accepted =

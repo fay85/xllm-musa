@@ -143,7 +143,8 @@ void apply_top_k_top_p_torch_impl(torch::Tensor& logits,
 void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& top_k,
                        const torch::Tensor& top_p,
-                       bool use_top_p_gather) {
+                       bool use_top_p_gather,
+                       int64_t host_max_top_k) {
   if (!top_k.defined() && !top_p.defined()) {
     return;
   }
@@ -176,6 +177,32 @@ void apply_top_k_top_p(torch::Tensor& logits,
     return;
   }
 #endif
+#if defined(USE_MUSA)
+  if (!logits.device().is_cpu() && top_k.defined() && host_max_top_k >= 1 &&
+      host_max_top_k <= 256 && host_max_top_k < logits.size(-1)) {
+    const float filter_value = -std::numeric_limits<float>::infinity();
+    auto [topk_vals, topk_idx] = logits.topk(
+        host_max_top_k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
+    auto rank_idx = torch::arange(host_max_top_k, topk_vals.device())
+                        .unsqueeze(/*dim=*/0)
+                        .expand_as(topk_vals);
+    auto mask_k = rank_idx >= top_k.unsqueeze(/*dim=*/1);
+    topk_vals.masked_fill_(mask_k, filter_value);
+    if (top_p.defined()) {
+      const torch::Tensor probs =
+          topk_vals.softmax(/*dim=*/-1, /*dtype=*/torch::kFloat32);
+      const torch::Tensor probs_sum = probs.cumsum(/*dim=*/-1);
+      const torch::Tensor mask_p =
+          (probs_sum - probs) > top_p.unsqueeze(/*dim=*/1);
+      topk_vals.masked_fill_(mask_p, filter_value);
+    }
+    logits.fill_(filter_value);
+    logits.scatter_(/*dim=*/-1,
+                    /*index=*/topk_idx,
+                    /*src=*/topk_vals.to(logits.scalar_type()));
+    return;
+  }
+#endif
   apply_top_k_top_p_torch_impl(logits, top_k, top_p, use_top_p_gather);
 }
 
@@ -183,11 +210,12 @@ void apply_logits_transforms(torch::Tensor& logits,
                              const torch::Tensor& temperatures,
                              const torch::Tensor& top_k,
                              const torch::Tensor& top_p,
-                             bool use_top_p_gather) {
+                             bool use_top_p_gather,
+                             int64_t host_max_top_k) {
   if (temperatures.defined()) {
     apply_temperatures(logits, temperatures);
   }
-  apply_top_k_top_p(logits, top_k, top_p, use_top_p_gather);
+  apply_top_k_top_p(logits, top_k, top_p, use_top_p_gather, host_max_top_k);
 }
 
 void apply_token_bitmask_inplace(torch::Tensor& logits,
@@ -248,6 +276,9 @@ void apply_token_bitmask_inplace(torch::Tensor& logits,
 torch::Tensor process_logits(torch::Tensor& logits,
                              const SamplingParameters& params,
                              const torch::Tensor& filter_mask) {
+  if (logits.is_inference()) {
+    logits = logits.clone();
+  }
   const torch::Tensor& effective_filter_mask =
       filter_mask.defined() ? filter_mask : params.filter_mask;
   apply_sampling_penalties(logits, params);

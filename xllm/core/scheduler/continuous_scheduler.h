@@ -645,6 +645,7 @@ class ContinuousScheduler : public Scheduler {
   // Accepted receive requests the scheduler thread has not routed yet.
   RequestHandoffQueue embedding_routing_;
   RequestHandoffQueue embedding_admission_;
+  int64_t mem_metrics_step_ = 0;
 };
 
 // Resolves the BatchMode from the scheduler options and global configs.

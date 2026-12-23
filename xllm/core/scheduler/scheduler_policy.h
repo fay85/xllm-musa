@@ -353,6 +353,19 @@ class SchedulerPolicy {
   bool has_blocked_decode(const SchedulerState& state) const;
 
   // ===== Helpers =====
+  // Helpers for policy-specific schedule bounds resolved from platform/model.
+  struct ModelScheduleHints {
+    size_t packed_prefill_max_tokens = 0;
+    size_t packed_prefill_max_reqs = 0;
+    size_t min_final_prefill_tail_tokens = 0;
+    size_t prefill_chunk_cap_with_decode = 0;
+    int64_t long_decode_isolate_thresh = 0;
+    int64_t long_decode_max_defer = 0;
+    int64_t chunk_interleave_decode_steps = 0;
+  };
+  ModelScheduleHints resolve_model_schedule_hints(
+      const SchedulerState& state) const;
+
   void cache_in_batch_prefix(const std::vector<Sequence*>& sequences,
                              const std::vector<size_t>& token_budgets,
                              SchedulerState& state);
@@ -392,6 +405,7 @@ class SchedulerPolicy {
   // The decode the last decode pass could not give blocks to. Freed blocks go
   // to it before any restore starts.
   std::weak_ptr<Request> blocked_decode_;
+  int64_t long_decode_defer_streak_ = 0;
 
  private:
   // Owned between drain and reset_batch_state. collect_finished checks these
@@ -420,6 +434,9 @@ class PrefillFirstPolicy : public SchedulerPolicy {
                                          double& latency_budget,
                                          bool for_prefill,
                                          const SchedulerState& state) override;
+
+ private:
+  int64_t consec_decode_steps_ = 0;
 };
 
 // DecodeFirstPolicy: mixed batch mode with fcfs/priority/deadline.

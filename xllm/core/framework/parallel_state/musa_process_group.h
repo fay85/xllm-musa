@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/framework/parallel_state/musa/dsv41_custom_all_reduce.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/framework/parallel_state/process_group.h"
+#include "core/platform/musa/musa_watchdog_capture_guard.h"
 #include "core/util/env_var.h"
 
 namespace xllm {
@@ -211,6 +212,7 @@ class ProcessGroupImpl : public ProcessGroup {
     (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 7)
     pg_options->group_name = group_name;
 #endif
+    musa_capture_guard::ensure_linked();
     auto store = create_tcp_store(host, port, local_rank);
     pg_ = std::make_unique<c10d::ProcessGroupMCCL>(
         store, local_rank, rank_size, pg_options);

@@ -25,6 +25,9 @@ limitations under the License.
 #include <unordered_set>
 #include <vector>
 
+#if defined(USE_MUSA)
+#include "core/framework/config/kv_cache_config.h"
+#endif
 #include "core/util/json_reader.h"
 #include "models/model_registry.h"
 
@@ -124,6 +127,10 @@ inline void validate_deepseek_v41_args(const ModelArgs& args,
         << args.engram_max_ngram_size()
         << ", window_size=" << args.window_size();
   }
+#if defined(USE_MUSA)
+  CHECK_EQ(KVCacheConfig::get_instance().block_size(), 128)
+      << "DeepSeek V4.1 MUSA requires 128-token cache blocks";
+#endif
   CHECK_GT(args.n_routed_experts(), 0)
       << "deepseek_v41 config n_routed_experts must be > 0, got "
       << args.n_routed_experts();
@@ -267,6 +274,10 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
               "text_config.num_experts_per_tok",
               args->n_activated_experts());
   LOAD_ARG_OR(n_shared_experts, "text_config.n_shared_experts", 1);
+#if defined(USE_MUSA)
+  LOAD_ARG_OR(first_k_dense_replace, "text_config.first_k_dense_replace", 0);
+  LOAD_ARG_OR(moe_layer_freq, "text_config.moe_layer_freq", 1);
+#endif
   LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 2304);
   LOAD_ARG_OR(routed_scaling_factor, "text_config.routed_scaling_factor", 1.5f);
   LOAD_ARG_OR(scoring_func, "text_config.scoring_func", "sqrtsoftplus");

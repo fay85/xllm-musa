@@ -362,7 +362,8 @@ bool uses_dsv41_swa_compaction(std::string_view model_type) {
          util::is_deepseek_v41_family_model_type(model_type) &&
          ((Platform::is_mlu() && !python) ||
           (Platform::is_npu() && python &&
-           !ModelConfig::is_python_v2_model_impl(impl)));
+           !ModelConfig::is_python_v2_model_impl(impl)) ||
+          (Platform::is_musa() && ModelConfig::is_python_v2_model_impl(impl)));
 }
 
 HostCachePlan build_host_cache_plan(const std::vector<KVCache>& caches,

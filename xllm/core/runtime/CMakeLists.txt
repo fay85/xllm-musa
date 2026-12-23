@@ -118,6 +118,8 @@ cc_library(
     dflash2_worker_impl.cpp
     $<$<BOOL:${USE_MLU}>:dflash/mlu_fused_sampling.cpp>
     $<$<NOT:$<BOOL:${USE_MLU}>>:dflash/default_fused_sampling.cpp>
+    $<$<BOOL:${USE_MUSA}>:dflash/musa_dsv41_spec_ops.cpp>
+    $<$<NOT:$<BOOL:${USE_MUSA}>>:dflash/default_dsv41_spec_ops.cpp>
     dspark_worker_impl.cpp
     forward_params.cpp
     forward_shared_memory_manager.cpp

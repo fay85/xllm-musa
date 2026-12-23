@@ -5305,4 +5305,134 @@ TEST(BatchTest, SwaPrefixReplayPushSkipsDecodeSharedKvAndSentinelSwa) {
   EXPECT_EQ(c2_swa.remote_ids, (std::vector<uint64_t>{206, 207}));
 }
 
+TEST(BatchTest, PenaltySlotAllocatorAndSamplingParamsPropagate) {
+  auto& allocator = PenaltySlotAllocator::instance();
+  std::vector<std::pair<int32_t, uint64_t>> leased;
+  absl::Cleanup release_all = [&]() {
+    for (const auto& [slot, uid] : leased) {
+      allocator.release(slot, uid);
+    }
+  };
+
+  // Fill all 256 slots and confirm reuse skips re-init when already synced.
+  std::vector<uint64_t> protected_uids;
+  for (int32_t i = 0; i < PenaltySlotAllocator::kMaxSlots; ++i) {
+    const uint64_t uid = PenaltySlotAllocator::next_seq_uid();
+    const auto alloc = allocator.acquire_or_reuse(
+        uid, -1, false, nullptr, /*num_protected=*/0);
+    ASSERT_GE(alloc.slot_id, 0);
+    EXPECT_TRUE(alloc.needs_init);
+    leased.emplace_back(alloc.slot_id, uid);
+    if (i == 0) {
+      const auto reused = allocator.acquire_or_reuse(
+          uid, alloc.slot_id, /*table_synced=*/true, nullptr, 0);
+      EXPECT_EQ(reused.slot_id, alloc.slot_id);
+      EXPECT_FALSE(reused.needs_init);
+      protected_uids.push_back(uid);
+    }
+  }
+
+  // LRU eviction must skip the protected slot and reuse an unprotected slot.
+  const uint64_t newcomer_uid = PenaltySlotAllocator::next_seq_uid();
+  const auto evicted = allocator.acquire_or_reuse(
+      newcomer_uid, -1, false, protected_uids.data(), protected_uids.size());
+  ASSERT_GE(evicted.slot_id, 0);
+  EXPECT_NE(evicted.slot_id, leased.front().first);
+  EXPECT_TRUE(evicted.needs_init);
+  leased.emplace_back(evicted.slot_id, newcomer_uid);
+
+#if defined(USE_MUSA)
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available for pinned CPU tensors";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+#endif
+
+  // Verify SamplingParameters preserves penalty slot metadata and small top-k.
+  RequestSamplingParam req_sp;
+  req_sp.top_k = 32;
+  req_sp.top_p = 0.9F;
+  req_sp.temperature = 0.7F;
+  SamplingParameters params;
+  params.init({&req_sp}, {0}, {0}, {}, {}, {}, {}, {7}, {1});
+  SamplingParameters moved = params.to(torch::kCPU, torch::kFloat32);
+  ASSERT_TRUE(moved.penalty_slot_ids.defined());
+  ASSERT_TRUE(moved.penalty_init_mask.defined());
+  EXPECT_EQ(moved.penalty_slot_ids.item<int32_t>(), 7);
+  EXPECT_EQ(moved.penalty_init_mask.item<uint8_t>(), 1u);
+  EXPECT_EQ(moved.max_top_k, 32);
+  EXPECT_TRUE(moved.all_valid_small_topk);
+
+#if defined(USE_MUSA)
+  {
+    SCOPED_TRACE("SyntheticAcceptanceRatesBypassPenaltySlotOverTwoDecodeSteps");
+    SpeculativeConfig& spec_cfg = SpeculativeConfig::get_instance();
+    const SpeculativeConfig saved_spec = spec_cfg;
+    ServiceConfig& service_cfg = ServiceConfig::get_instance();
+    const ServiceConfig saved_service = service_cfg;
+    absl::Cleanup restore_cfg = [&]() {
+      spec_cfg = saved_spec;
+      service_cfg = saved_service;
+    };
+    service_cfg.structured_output_backend("auto");
+    spec_cfg.speculative_algorithm("dspark")
+        .num_speculative_tokens(5)
+        .acceptance_rate_per_pos({0.9, 0.8, 0.7, 0.6, 0.5});
+
+    ModelArgs dsv41_args;
+    dsv41_args.model_type("deepseek_v41");
+    RequestSamplingParam pen_sp;
+    pen_sp.do_sample = true;
+    pen_sp.temperature = 0.8F;
+    pen_sp.top_k = 32;
+    pen_sp.frequency_penalty = 0.5F;
+    BlockManager::Options kv_opts;
+    kv_opts.num_blocks(8).kv_block_size(4);
+    BlockManagerImpl kv_mgr(kv_opts);
+    Sequence seq = make_basic_sequence(
+        {10, 11, 12, 13}, /*index=*/0, nullptr, "dsv41-penalty-synth", &pen_sp);
+    seq.kv_state().add_blocks(BlockType::KV, kv_mgr.allocate(3));
+    seq.kv_state().set_kv_cache_tokens_num(seq.num_prompt_tokens());
+    auto step = [&](uint64_t bid, int32_t tok) -> ForwardInput {
+      seq.append_token(tok);
+      std::vector<Sequence*> seqs = {&seq};
+      std::vector<uint32_t> budget = {1};
+      return BatchInputBuilder(seqs,
+                               budget,
+                               {},
+                               {},
+                               nullptr,
+                               bid,
+                               &dsv41_args,
+                               BatchForwardType::DECODE,
+                               1,
+                               nullptr,
+                               true,
+                               "dspark")
+          .build_forward_input(/*num_decoding_tokens=*/1, 0);
+    };
+    for (uint64_t bid : {1ULL, 2ULL}) {
+      const ForwardInput in = step(bid, static_cast<int32_t>(13 + bid));
+      EXPECT_FALSE(in.sampling_params.penalty_slot_ids.defined());
+      ASSERT_TRUE(in.sampling_params.unique_token_ids.defined());
+      ASSERT_TRUE(in.sampling_params.unique_token_counts.defined());
+      EXPECT_GT(in.sampling_params.unique_token_ids.numel(), 0);
+    }
+    // Without synthetic rates, step 1 emits init=1; step 2 reuses slot & omits
+    // unique_token_ids.
+    spec_cfg.acceptance_rate_per_pos({});
+    const ForwardInput fast1 = step(3, 16);
+    ASSERT_TRUE(fast1.sampling_params.penalty_slot_ids.defined());
+    EXPECT_EQ(fast1.sampling_params.penalty_init_mask.item<uint8_t>(), 1u);
+    ASSERT_TRUE(fast1.sampling_params.unique_token_ids.defined());
+    const ForwardInput fast2 = step(4, 17);
+    ASSERT_TRUE(fast2.sampling_params.penalty_slot_ids.defined());
+    EXPECT_EQ(fast2.sampling_params.penalty_init_mask.item<uint8_t>(), 0u);
+    EXPECT_FALSE(fast2.sampling_params.unique_token_ids.defined());
+  }
+#endif
+}
+
 }  // namespace xllm

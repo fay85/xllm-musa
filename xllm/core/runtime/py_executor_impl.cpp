@@ -463,6 +463,24 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
       py::arg("adapter_ids") = py_adapter_ids,
       py::arg("q_seq_lens") = py_q_seq_lens,
       **execution_kwargs);
+#if defined(USE_MUSA)
+  if (ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl())) {
+    if (util::is_deepseek_v41_dspark_model_type(args_.model_type())) {
+      LOG_FIRST_N(INFO, 1) << "DSV41_PURE_PYTHON_STAGE stage=draft_proposal";
+    } else if (util::is_deepseek_v41_model_type(args_.model_type())) {
+      if (params.has_verification_queries()) {
+        LOG_FIRST_N(INFO, 1) << "DSV41_PURE_PYTHON_STAGE stage=target_verify";
+      } else if (attn_metadata->is_prefill ||
+                 attn_metadata->is_chunked_prefill) {
+        LOG_FIRST_N(INFO, 1) << "DSV41_PURE_PYTHON_STAGE stage=target_prefill";
+        if (!multimodal_inputs.is_none()) {
+          LOG_FIRST_N(INFO, 1) << "DSV41_PURE_PYTHON_STAGE stage=target_vision";
+        }
+      }
+    }
+  }
+#endif
   if (local_weight_forward) {
     local_weight_forward->finish(true);
   }
@@ -477,6 +495,12 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     output.residual = tensor("residual");
     output.aux_hidden_states = tensor("aux_hidden_states");
     output.aux_hidden_restore_index = tensor("aux_hidden_restore_index");
+    if (py::hasattr(py_output, "precomputed_greedy_tokens")) {
+      output.precomputed_greedy_tokens = tensor("precomputed_greedy_tokens");
+    }
+    if (py::hasattr(py_output, "precomputed_local_logits")) {
+      output.precomputed_local_logits = tensor("precomputed_local_logits");
+    }
     output.draft_token_ids = tensor(/*name=*/"draft_token_ids");
     output.draft_logits = tensor(/*name=*/"draft_logits");
     output.draft_confidence_probs = tensor("draft_confidence_probs");

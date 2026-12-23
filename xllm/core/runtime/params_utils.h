@@ -71,6 +71,17 @@ torch::Tensor choose_lm_head_selected_token_idxes(
     int64_t hidden_num_rows,
     const torch::Device& device);
 
+bool is_dsv41_compact_prefill_tail(const ModelInputParams& input_params,
+                                   int64_t replay_window,
+                                   int64_t output_rows,
+                                   int64_t* full_rows_out = nullptr);
+
+torch::Tensor remap_dsv41_prefill_tail_selected_idxes(
+    const torch::Tensor& selected_token_idxes,
+    const ModelInputParams& input_params,
+    int64_t replay_window,
+    int64_t output_rows);
+
 bool forward_input_to_packed_proto(
     const ForwardInput& input,
     proto::PackedForwardInput* packed_forward_input);

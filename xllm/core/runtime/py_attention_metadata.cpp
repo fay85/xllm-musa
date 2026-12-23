@@ -19,6 +19,7 @@ limitations under the License.
 #include <torch/python.h>
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -108,6 +109,8 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly("typed_block_tables",
                              &PyAttentionMetadataView::typed_block_tables)
       .def("block_table_for", &PyAttentionMetadataView::block_table_for)
+      .def("device_block_table_for",
+           &PyAttentionMetadataView::device_block_table_for)
       .def_property_readonly("multi_block_tables",
                              &PyAttentionMetadataView::multi_block_tables)
       .def_property_readonly("engram_history",
@@ -178,6 +181,14 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly("is_mixed", &PyAttentionMetadataView::is_mixed)
       .def_property_readonly("is_spec_verify",
                              &PyAttentionMetadataView::is_spec_verify)
+      .def_property_readonly("dsv41_tree_verify",
+                             &PyAttentionMetadataView::dsv41_tree_verify)
+      .def_property_readonly("dsv41_cache_only_prefill",
+                             &PyAttentionMetadataView::dsv41_cache_only_prefill)
+      .def_property_readonly("dsv41_fused_linear_draft",
+                             &PyAttentionMetadataView::dsv41_fused_linear_draft)
+      .def_property_readonly("spec_verify_request_ids",
+                             &PyAttentionMetadataView::spec_verify_request_ids)
       .def_property_readonly(
           "keep_cp_aux_in_gather_order",
           &PyAttentionMetadataView::keep_cp_aux_in_gather_order)
@@ -251,6 +262,12 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   CHECK_GT(dummy_token_count, 0);
   keep_cp_aux_in_gather_order_ = params.keep_cp_aux_in_gather_order;
   uses_windowed_kv_cache_ = params.uses_windowed_kv_cache;
+  dsv41_tree_verify_ = params.dsv41_tree_verify;
+  dsv41_cache_only_prefill_ = params.dsv41_cache_only_prefill;
+  dsv41_fused_linear_draft_ = params.dsv41_fused_linear_draft;
+  if (params.has_verification_queries()) {
+    spec_verify_request_ids_ = params.embedding.request_ids;
+  }
   new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
   // Host twin of has_initial_states, populated only when the materialized
   // device tensor exists and carries exactly one row per validity entry --
@@ -269,6 +286,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
       typed_block_tables_.set(entry.block_type, entry.table);
     }
   }
+  device_typed_block_tables_ = params.device_block_tables;
   engram_history_ = params.embedding.engram_history;
   linear_state_indices_ = params.embedding.linear_state_indices;
   linear_state_write_ids_host_values_ = params.embedding.linear_state_ids;
@@ -298,14 +316,41 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     lookback_values.insert(lookback_values.end(),
                            params.execution_batch.num_computed_tokens.begin(),
                            params.execution_batch.num_computed_tokens.end());
-    torch::Tensor lookback = torch::tensor(lookback_values, torch::kInt32);
-    if (!metadata_->slot_mapping.device().is_cpu()) {
-      // Retain the pinned source for the asynchronous H2D copy.
-      engram_lookback_host_staging_ = lookback.pin_memory();
-      lookback = engram_lookback_host_staging_;
-    }
     const torch::Device& device = metadata_->slot_mapping.device();
-    torch::Tensor payload = lookback.to(device, /*non_blocking=*/true);
+    torch::Tensor payload;
+#if defined(USE_MUSA)
+    if (!device.is_cpu() && lookback_values.size() <= 1024) {
+      struct LookbackPinRing {
+        torch::Tensor slots[8];
+        uint32_t seq = 0;
+      };
+      static thread_local LookbackPinRing ring;
+      torch::Tensor& pin = ring.slots[(ring.seq++) & 7u];
+      if (!pin.defined()) {
+        pin = torch::empty({1024},
+                           torch::TensorOptions()
+                               .dtype(torch::kInt32)
+                               .device(torch::kCPU)
+                               .pinned_memory(true));
+      }
+      const int64_t n = static_cast<int64_t>(lookback_values.size());
+      std::memcpy(pin.data_ptr<int32_t>(),
+                  lookback_values.data(),
+                  static_cast<size_t>(n) * sizeof(int32_t));
+      engram_lookback_host_staging_ = pin;
+      payload = pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/n)
+                    .to(device, /*non_blocking=*/true);
+    } else
+#endif
+    {
+      torch::Tensor lookback = torch::tensor(lookback_values, torch::kInt32);
+      if (!device.is_cpu()) {
+        // Retain the pinned source for the asynchronous H2D copy.
+        engram_lookback_host_staging_ = lookback.pin_memory();
+        lookback = engram_lookback_host_staging_;
+      }
+      payload = lookback.to(device, /*non_blocking=*/true);
+    }
     engram_lookback_token_ids_ =
         payload.slice(/*dim=*/0, /*start=*/0, history_size)
             .reshape({params.execution_batch.num_reqs, -1});
@@ -540,6 +585,13 @@ py::object PyAttentionMetadataView::block_table_for(int32_t block_type) const {
   return table == nullptr ? py::none() : optional_tensor(*table);
 }
 
+py::object PyAttentionMetadataView::device_block_table_for(
+    int32_t block_type) const {
+  const torch::Tensor* table =
+      device_typed_block_tables_.find(static_cast<BlockType>(block_type));
+  return table == nullptr ? py::none() : optional_tensor(*table);
+}
+
 py::list PyAttentionMetadataView::multi_block_tables() const {
   py::list tables;
   if (!typed_block_tables_.contains(BlockType::SWA)) {
@@ -647,6 +699,23 @@ bool PyAttentionMetadataView::is_mixed() const { return metadata_->is_mixed; }
 
 bool PyAttentionMetadataView::is_spec_verify() const {
   return has_verification_queries(*metadata_);
+}
+
+const std::vector<std::string>&
+PyAttentionMetadataView::spec_verify_request_ids() const {
+  return spec_verify_request_ids_;
+}
+
+bool PyAttentionMetadataView::dsv41_tree_verify() const {
+  return dsv41_tree_verify_;
+}
+
+bool PyAttentionMetadataView::dsv41_cache_only_prefill() const {
+  return dsv41_cache_only_prefill_;
+}
+
+bool PyAttentionMetadataView::dsv41_fused_linear_draft() const {
+  return dsv41_fused_linear_draft_;
 }
 
 bool PyAttentionMetadataView::keep_cp_aux_in_gather_order() const {

@@ -144,11 +144,13 @@ SampleOutput sample(torch::Tensor& logits,
   }
 
   // apply temperatures, top-k and top-p
-  apply_logits_transforms(sample_logits,
-                          sample_temperatures,
-                          sample_top_k,
-                          sample_top_p,
-                          params.use_top_p_gather);
+  apply_logits_transforms(
+      sample_logits,
+      sample_temperatures,
+      sample_top_k,
+      sample_top_p,
+      params.use_top_p_gather,
+      params.all_valid_small_topk ? params.max_top_k : int64_t{-1});
   publish_logits(logits, sample_logits, params);
 
   torch::Tensor sample_indices;

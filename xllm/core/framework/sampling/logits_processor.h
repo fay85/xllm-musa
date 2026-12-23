@@ -32,13 +32,15 @@ void apply_temperatures(torch::Tensor& logits,
 void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& top_k,
                        const torch::Tensor& top_p,
-                       bool use_top_p_gather = false);
+                       bool use_top_p_gather = false,
+                       int64_t host_max_top_k = -1);
 
 void apply_logits_transforms(torch::Tensor& logits,
                              const torch::Tensor& temperatures,
                              const torch::Tensor& top_k,
                              const torch::Tensor& top_p,
-                             bool use_top_p_gather = false);
+                             bool use_top_p_gather = false,
+                             int64_t host_max_top_k = -1);
 
 torch::Tensor apply_sampling_mask(torch::Tensor sample_logits,
                                   const torch::Tensor& effective_filter_mask,

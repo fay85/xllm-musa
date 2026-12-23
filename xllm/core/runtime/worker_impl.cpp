@@ -540,6 +540,13 @@ CausalLM* WorkerImpl::get_causal_lm() const { return model_.get(); }
 
 WorkerImpl::~WorkerImpl() = default;
 
+void WorkerImpl::finish_target_verify(
+    const std::vector<std::string>& request_ids,
+    const torch::Tensor& accepted_tokens) {
+  CHECK(model_ != nullptr);
+  model_->finish_target_verify(request_ids, accepted_tokens);
+}
+
 folly::SemiFuture<EmbeddingDeliveryAcceptance>
 WorkerImpl::accept_embedding_delivery_async(EmbeddingDeliveryPlan /*plan*/) {
   return folly::makeSemiFuture(EmbeddingDeliveryAcceptance{

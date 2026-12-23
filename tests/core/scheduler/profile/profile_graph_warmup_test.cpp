@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/mtp_utils.h"
 #include "core/framework/request/incremental_decoder.h"
 #include "core/framework/request/sequence.h"
@@ -101,17 +102,20 @@ class RecordingProfileEngine final : public Engine {
       InstanceRole role = InstanceRole::DEFAULT,
       int32_t num_speculative_tokens = 0,
       bool enable_prefix_cache = false,
-      std::optional<bool> ple_history = std::nullopt)
+      std::optional<bool> ple_history = std::nullopt,
+      std::string model_type = "",
+      int32_t kv_blocks = 64,
+      int32_t max_pos = 16)
       : linear_attention_(linear_attention),
         num_speculative_tokens_(num_speculative_tokens) {
     BlockManagerPool::Options options;
-    options.num_blocks(/*num_blocks=*/64)
+    options.num_blocks(kv_blocks)
         .kv_block_size(/*block_size=*/4)
         .enable_prefix_cache(enable_prefix_cache)
         .num_speculative_tokens(static_cast<uint32_t>(num_speculative_tokens))
         .instance_is_decode(role == InstanceRole::DECODE);
     options.kv_block_size(4);
-    options.block_pools()[BlockType::KV] = 64;
+    options.block_pools()[BlockType::KV] = kv_blocks;
     if (linear_attention) {
       options.block_pools()[BlockType::LINEAR] = 16;
     }
@@ -121,7 +125,7 @@ class RecordingProfileEngine final : public Engine {
     block_manager_ = std::make_unique<BlockManagerPool>(options);
     model_args_.vocab_size(128)
         .eos_token_id(2)
-        .max_position_embeddings(16)
+        .max_position_embeddings(max_pos)
         .hidden_size(8);
     if (linear_attention) {
       model_args_.model_type("qwen3_5_moe_text")
@@ -133,6 +137,9 @@ class RecordingProfileEngine final : public Engine {
       if (*ple_history) {
         model_args_.ple_layer_ids({1});
       }
+    }
+    if (!model_type.empty()) {
+      model_args_.model_type(std::move(model_type)).hc_mult(4);
     }
   }
 
@@ -744,6 +751,46 @@ TEST(GraphWarmupTest, RunsEachConfiguredBatchOnlyWhenWarmupIsEnabled) {
   config = saved;
   model_config = saved_model;
 }
+
+#if defined(USE_MUSA)
+TEST(DeepSeekV41ProfileWarmupTest, PythonV2SkipsPrefillAndWarmsUpDecode) {
+  ModelConfig& model_config = ModelConfig::get_instance();
+  const ModelConfig saved_model = model_config;
+  model_config.model_impl() = "python_v2";
+  ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+  const ExecutionConfig saved_execution = execution_config;
+  execution_config.enable_graph(true).disable_graph_warmup(false);
+  SpeculativeConfig& spec_config = SpeculativeConfig::get_instance();
+  const SpeculativeConfig saved_spec = spec_config;
+  auto run =
+      [](InstanceRole role, int32_t k, int32_t b, int32_t p, int32_t m = 4) {
+        RecordingProfileEngine e(
+            false, role, k, false, std::nullopt, "deepseek_v41", b, p);
+        ProfileManager::Options o;
+        o.instance_role(role).max_tokens_per_batch(10).max_seqs_per_batch(m);
+        ProfileManager manager(&e, o);
+        EXPECT_TRUE(e.prefill_batches().empty());
+        return e.decode_batch_sizes();
+      };
+  for (InstanceRole role :
+       {InstanceRole::DEFAULT, InstanceRole::PREFILL, InstanceRole::DECODE}) {
+    EXPECT_EQ(!run(role, 0, 64, 16).empty(), role != InstanceRole::PREFILL);
+  }
+  execution_config.disable_graph_warmup(true);
+  EXPECT_TRUE(run(InstanceRole::DECODE, 0, 64, 16).empty());
+  execution_config.disable_graph_warmup(false);
+  spec_config.speculative_algorithm("DSpark").num_speculative_tokens(5);
+  EXPECT_EQ(run(InstanceRole::DECODE, 5, 13, 16384),
+            (std::vector<int32_t>{2, 1}));
+  EXPECT_TRUE(run(InstanceRole::DECODE, 5, 2, 16384).empty());
+  EXPECT_EQ(run(InstanceRole::DECODE, 5, 128, 16384, 16).size(), 15u);
+  execution_config.enable_graph(false);
+  EXPECT_EQ(run(InstanceRole::DECODE, 5, 128, 16384, 16).size(), 15u);
+  spec_config = saved_spec;
+  execution_config = saved_execution;
+  model_config = saved_model;
+}
+#endif
 
 TEST(DecodeGraphWarmupPlanTest, ConvertsPerRankCaptureSizesToGlobalRequests) {
   if (kCaptureSizeUnit == GraphCaptureSizeUnit::UNSUPPORTED) {

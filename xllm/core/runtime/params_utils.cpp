@@ -99,6 +99,106 @@ torch::Tensor choose_lm_head_selected_token_idxes(
   return (remapped + dp_offset).to(remapped.scalar_type()).contiguous();
 }
 
+bool is_dsv41_compact_prefill_tail(const ModelInputParams& input_params,
+                                   int64_t replay_window,
+                                   int64_t output_rows,
+                                   int64_t* full_rows_out) {
+  if (replay_window <= 0 || output_rows <= 0) {
+    return false;
+  }
+  const int32_t num_seqs = input_params.meta.num_sequences;
+  const std::vector<int32_t>& q_cu = input_params.attention.host.q_seq_lens;
+  if (num_seqs < 1 || q_cu.size() != static_cast<size_t>(num_seqs + 1)) {
+    return false;
+  }
+  const int64_t full_total = static_cast<int64_t>(q_cu.back());
+  int64_t tail_total = 0;
+  for (int32_t seq = 0; seq < num_seqs; ++seq) {
+    const int64_t q_len = static_cast<int64_t>(q_cu[seq + 1] - q_cu[seq]);
+    if (q_len <= 0) {
+      return false;
+    }
+    tail_total += std::min(q_len, replay_window);
+  }
+  if (tail_total < full_total && output_rows == tail_total) {
+    if (full_rows_out != nullptr) {
+      *full_rows_out = full_total;
+    }
+    return true;
+  }
+  return false;
+}
+
+torch::Tensor remap_dsv41_prefill_tail_selected_idxes(
+    const torch::Tensor& selected_token_idxes,
+    const ModelInputParams& input_params,
+    int64_t replay_window,
+    int64_t output_rows) {
+  if (!selected_token_idxes.defined() || selected_token_idxes.numel() == 0) {
+    return selected_token_idxes;
+  }
+  int64_t full_total = 0;
+  if (!is_dsv41_compact_prefill_tail(
+          input_params, replay_window, output_rows, &full_total)) {
+    return selected_token_idxes;
+  }
+  const int32_t num_seqs = input_params.meta.num_sequences;
+  if (num_seqs == 1) {
+    const int64_t offset = full_total - output_rows;
+    return (selected_token_idxes - offset)
+        .to(selected_token_idxes.scalar_type())
+        .contiguous();
+  }
+  const std::vector<int32_t>& q_cu = input_params.attention.host.q_seq_lens;
+  const bool use_pinned = !selected_token_idxes.is_cpu();
+  torch::Tensor table_cpu = torch::empty({2, static_cast<int64_t>(num_seqs)},
+                                         torch::TensorOptions()
+                                             .dtype(torch::kInt64)
+                                             .device(torch::kCPU)
+                                             .pinned_memory(use_pinned));
+  int64_t* ends_ptr = table_cpu.data_ptr<int64_t>();
+  int64_t* skips_ptr = ends_ptr + num_seqs;
+  int64_t tail_start = 0;
+  for (int32_t seq = 0; seq < num_seqs; ++seq) {
+    const int64_t q_start = static_cast<int64_t>(q_cu[seq]);
+    const int64_t q_end = static_cast<int64_t>(q_cu[seq + 1]);
+    const int64_t q_len = q_end - q_start;
+    const int64_t tail_len = std::min(q_len, replay_window);
+    ends_ptr[seq] = q_end;
+    skips_ptr[seq] = q_start + (q_len - tail_len) - tail_start;
+    tail_start += tail_len;
+  }
+  if (selected_token_idxes.is_cpu()) {
+    torch::Tensor idx_i64 = selected_token_idxes.to(torch::kInt64).contiguous();
+    const int64_t count = idx_i64.numel();
+    torch::Tensor out_i64 = torch::empty_like(idx_i64);
+    const int64_t* src = idx_i64.data_ptr<int64_t>();
+    int64_t* dst = out_i64.data_ptr<int64_t>();
+    for (int64_t i = 0; i < count; ++i) {
+      const int64_t idx = src[i];
+      int32_t seq = 0;
+      while (seq + 1 < num_seqs && idx >= ends_ptr[seq]) {
+        ++seq;
+      }
+      dst[i] = idx - skips_ptr[seq];
+    }
+    return out_i64.to(selected_token_idxes.scalar_type()).contiguous();
+  }
+  torch::Tensor table_dev =
+      table_cpu.to(selected_token_idxes.device(), /*non_blocking=*/true);
+  torch::Tensor ends_dev = table_dev.select(/*dim=*/0, /*index=*/0);
+  torch::Tensor skips_dev = table_dev.select(/*dim=*/0, /*index=*/1);
+  torch::Tensor idx_i64 = selected_token_idxes.to(torch::kInt64);
+  torch::Tensor seq_ids =
+      (idx_i64.unsqueeze(/*dim=*/1) >= ends_dev.unsqueeze(/*dim=*/0))
+          .sum(/*dim=*/1)
+          .clamp_max(static_cast<int64_t>(num_seqs - 1));
+  torch::Tensor seq_skips = skips_dev.index_select(/*dim=*/0, seq_ids);
+  return (idx_i64 - seq_skips)
+      .to(selected_token_idxes.scalar_type())
+      .contiguous();
+}
+
 void proto_to_forward_output(const proto::ForwardOutput& pb_output,
                              RawForwardOutput& raw_forward_output) {
   Timer timer;

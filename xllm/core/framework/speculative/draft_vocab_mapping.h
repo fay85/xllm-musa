@@ -33,6 +33,7 @@ class DraftVocabMapping final {
                     int64_t target_vocab_size,
                     const torch::Device& device);
 
+  bool has_mapping() const { return draft_to_target_ids_.defined(); }
   void remap(SampleOutput& output) const;
 
  private:

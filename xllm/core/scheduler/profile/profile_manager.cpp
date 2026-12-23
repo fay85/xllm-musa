@@ -21,6 +21,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -33,6 +34,7 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/mtp_utils.h"
+#include "core/util/env_var.h"
 #include "framework/batch/batch_factory.h"
 #include "framework/request/request_state.h"
 #include "platform/platform.h"
@@ -94,6 +96,25 @@ ProfileManager::ProfileManager(Engine* engine, const Options& options)
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU) || \
     defined(USE_MUSA)
   const auto& execution_config = ::xllm::ExecutionConfig::get_instance();
+#if defined(USE_MUSA)
+  const bool is_dsv41_python_v2 =
+      ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl()) &&
+      util::is_deepseek_v41_family_model_type(
+          engine_->model_args().model_type());
+  if (is_dsv41_python_v2) {
+    if (options_.instance_role() == InstanceRole::DEFAULT ||
+        options_.instance_role() == InstanceRole::DECODE) {
+      if (execution_config.disable_graph_warmup()) {
+        LOG(INFO) << "MUSA graph warmup disabled; decode will use eager "
+                     "execution";
+      } else {
+        warmup_decode_for_graph();
+      }
+    }
+    return;
+  }
+#endif
   const bool collect_only = execution_config.enable_static_kernel() &&
                             execution_config.enable_graph() &&
                             execution_config.disable_graph_warmup() &&
@@ -709,6 +730,130 @@ void ProfileManager::warmup_unified_for_graph() {
 
 void ProfileManager::warmup_decode_for_graph() {
   auto& model_args = engine_->model_args();
+#if defined(USE_MUSA)
+  if (util::is_deepseek_v41_model_type(model_args.model_type()) &&
+      SpeculativeConfig::is_dspark_algorithm(
+          SpeculativeConfig::get_instance().speculative_algorithm()) &&
+      decode_graph_warmup_config_.num_speculative_tokens == 5 &&
+      options_.dp_size() == 1 &&
+      (!DisaggPDConfig::get_instance().enable_disagg_pd() ||
+       options_.instance_role() == InstanceRole::DECODE) &&
+      !options_.enable_schedule_overlap() &&
+      ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl())) {
+    // The static graph uses a separate capacity from the synthetic requests.
+    // Keep their combined page reservation within the startup allocator budget.
+    constexpr int32_t kDefaultDsv41ContextLen = 500;
+    constexpr int32_t kFallbackDsv41ContextLen = 16;
+    constexpr int32_t kMaxGraphBatch = 16;
+    const int32_t verify_width =
+        decode_graph_warmup_config_.num_speculative_tokens + 1;
+    // run_graph_decode_request uses lengths context_len + (request % 2), so
+    // batch > 1 reaches context_len + 1 plus verify_width decode slots.
+    const int32_t max_supported_context_len =
+        model_args.max_position_embeddings() - verify_width - 1;
+    if (max_supported_context_len < 2 || model_args.vocab_size() <= 2) {
+      LOG(WARNING) << "Skipping DSV4.1 Q6 graph startup warmup: "
+                   << "max_position_embeddings="
+                   << model_args.max_position_embeddings()
+                   << ", vocab_size=" << model_args.vocab_size();
+      return;
+    }
+    const int32_t batch_limit =
+        std::min(kMaxGraphBatch, options_.max_seqs_per_batch());
+    if (batch_limit <= 0) {
+      return;
+    }
+    std::vector<int32_t> warmup_batches;
+    if (const auto buckets_env =
+            util::get_optional_string_env("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS");
+        buckets_env.has_value() && !buckets_env->empty()) {
+      const char* p = buckets_env->c_str();
+      while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t') {
+          ++p;
+        }
+        if (*p == '\0') {
+          break;
+        }
+        char* end = nullptr;
+        const long val = std::strtol(p, &end, 10);
+        if (end == p) {
+          break;
+        }
+        if (val >= 1 && val <= batch_limit) {
+          warmup_batches.emplace_back(static_cast<int32_t>(val));
+        }
+        p = end;
+      }
+      // Capture largest batch first so the shared graph pool allocates its
+      // high-water mark once without fragmentation.
+      std::sort(warmup_batches.begin(),
+                warmup_batches.end(),
+                std::greater<int32_t>());
+      warmup_batches.erase(
+          std::unique(warmup_batches.begin(), warmup_batches.end()),
+          warmup_batches.end());
+    }
+    if (warmup_batches.empty()) {
+      const int32_t default_limit = std::min(int32_t{16}, batch_limit);
+      warmup_batches.reserve(static_cast<size_t>(default_limit));
+      for (int32_t batch = default_limit; batch >= 1; --batch) {
+        warmup_batches.emplace_back(batch);
+      }
+    }
+    int32_t context_len =
+        std::min(kDefaultDsv41ContextLen, max_supported_context_len);
+    const int32_t max_requested_batch = warmup_batches.front();
+    auto probe_capacity = [&](int32_t len) -> int32_t {
+      const int32_t probe_len = max_requested_batch > 1 ? len + 1 : len;
+      const int32_t multi_cap =
+          measure_graph_decode_capacity(max_requested_batch, probe_len);
+      if (multi_cap > 0 || max_requested_batch == 1) {
+        return multi_cap;
+      }
+      return measure_graph_decode_capacity(/*configured_max_seqs=*/1, len);
+    };
+    int32_t allocatable_sequences = probe_capacity(context_len);
+    if (allocatable_sequences < max_requested_batch) {
+      const int32_t fallback_len =
+          std::min(kFallbackDsv41ContextLen, max_supported_context_len);
+      if (fallback_len < context_len) {
+        const int32_t fallback_cap = probe_capacity(fallback_len);
+        if (fallback_cap > allocatable_sequences) {
+          context_len = fallback_len;
+          allocatable_sequences = fallback_cap;
+        }
+      }
+    }
+    const size_t requested_bucket_count = warmup_batches.size();
+    warmup_batches.erase(std::remove_if(warmup_batches.begin(),
+                                        warmup_batches.end(),
+                                        [allocatable_sequences](int32_t batch) {
+                                          return batch > allocatable_sequences;
+                                        }),
+                         warmup_batches.end());
+    if (warmup_batches.size() < requested_bucket_count) {
+      LOG(WARNING) << "DSV4.1 Q6 graph startup warmup capacity limited: "
+                   << "context_len=" << context_len
+                   << ", allocatable_sequences=" << allocatable_sequences
+                   << ", requested_max_batch=" << max_requested_batch
+                   << ", warming=" << warmup_batches.size() << "/"
+                   << requested_bucket_count << " buckets.";
+    }
+    for (const int32_t batch : warmup_batches) {
+      std::vector<int32_t> lengths;
+      lengths.reserve(static_cast<size_t>(batch));
+      for (int32_t request = 0; request < batch; ++request) {
+        lengths.emplace_back(context_len + request % 2);
+      }
+      LOG(INFO) << "DSV4.1 Q6 graph startup warmup: batch=" << batch
+                << ", context_len=" << context_len
+                << ", latency_ms=" << run_graph_decode_request(lengths);
+    }
+    return;
+  }
+#endif
   int32_t max_context_len = model_args.max_position_embeddings();
   int32_t max_decode_batch_size = options_.max_seqs_per_batch();
   const int32_t max_concurrent_requests =

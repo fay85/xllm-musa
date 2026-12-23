@@ -185,6 +185,15 @@ BatchInputBuilder::BatchInputBuilder(
       block_table_padding_(
           SpeculativeConfig::is_dflash2_algorithm(speculative_algorithm) ? -1
                                                                          : 0),
+#if defined(USE_MUSA)
+      dsv41_local_suffix_enabled_(
+          args != nullptr &&
+          util::is_deepseek_v41_model_type(args->model_type()) &&
+          (SpeculativeConfig::is_dspark_algorithm(speculative_algorithm) ||
+           (speculative_algorithm.empty() &&
+            SpeculativeConfig::is_dspark_algorithm(
+                SpeculativeConfig::get_instance().speculative_algorithm())))),
+#endif
       sequences_(sequences),
       allowed_max_tokens_(allowed_max_tokens),
       input_embeddings_vec_(input_embeddings_vec),
@@ -235,6 +244,70 @@ BatchInputBuilder::BatchInputBuilder(
     state_.flatten_positions_vec.reserve(reserve_size);
   }
   state_.batch_forward_type = batch_forward_type;
+  need_unique_tokens_ = false;
+  for (Sequence* seq : sequences_) {
+    if (seq == nullptr) {
+      continue;
+    }
+    const auto* sp = seq->sampling_param();
+    if (seq->check_need_unique_tokens() ||
+        (sp != nullptr &&
+         (sp->frequency_penalty != 0.0f || sp->presence_penalty != 0.0f ||
+          sp->repetition_penalty != 1.0f))) {
+      need_unique_tokens_ = true;
+      break;
+    }
+  }
+  init_musa_gpu_penalty_table();
+}
+
+void BatchInputBuilder::init_musa_gpu_penalty_table() {
+#if defined(USE_MUSA)
+  const SpeculativeConfig& spec_cfg = SpeculativeConfig::get_instance();
+  const bool is_block_diffusion =
+      SpeculativeConfig::is_block_diffusion_algorithm(speculative_algorithm_) ||
+      (speculative_algorithm_.empty() &&
+       SpeculativeConfig::is_block_diffusion_algorithm(
+           spec_cfg.speculative_algorithm()));
+  bool all_eligible =
+      state_.batch_forward_type.is_decode() && is_block_diffusion &&
+      spec_cfg.num_speculative_tokens() == 5 &&
+      !spec_cfg.enable_probabilistic_draft() &&
+      spec_cfg.acceptance_rate_per_pos().empty() && args_ != nullptr &&
+      util::is_deepseek_v41_model_type(args_->model_type()) &&
+      !sequences_.empty() && sequences_.size() <= 16;
+  bool any_random_sample_seq = false;
+  for (Sequence* seq : sequences_) {
+    if (seq == nullptr) {
+      all_eligible = false;
+      continue;
+    }
+    const auto* sp = seq->sampling_param();
+    if (seq->is_graph_warmup()) {
+      all_eligible = false;
+    }
+    if (sp != nullptr && (sp->do_sample || sp->temperature != 0.0f ||
+                          sp->top_p != 1.0f || sp->top_k > 0)) {
+      any_random_sample_seq = true;
+    }
+    if (all_eligible &&
+        (sp == nullptr || seq->enable_schedule_overlap() ||
+         seq->json_constraint_state().initialized() || sp->json_object ||
+         sp->logprobs || sp->top_logprobs > 0 ||
+         !sp->logprob_token_ids.empty() || sp->beam_width > 1 ||
+         sp->is_embeddings || sp->top_k < 1 || sp->top_k > 256)) {
+      all_eligible = false;
+    }
+  }
+  use_gpu_penalty_table_ =
+      all_eligible && need_unique_tokens_ && any_random_sample_seq;
+  if (use_gpu_penalty_table_) {
+    protected_penalty_uids_.reserve(sequences_.size());
+    for (Sequence* seq : sequences_) {
+      protected_penalty_uids_.push_back(seq->penalty_seq_uid());
+    }
+  }
+#endif
 }
 
 ForwardInput PreparedForwardInput::commit_sequence_updates() && {
@@ -563,6 +636,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   size_t total_paged_indices = 0;
   size_t total_engram_history = 0;
   size_t total_engram_lookback = 0;
+  size_t total_local_suffix_draft_tokens = 0;
   size_t total_multimodal_slots = 0;
   std::vector<BlockType> merged_block_types;
   for (const auto& state : thread_builder_states) {
@@ -572,6 +646,7 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     total_paged_indices += state.paged_kv_indices.size();
     total_engram_history += state.engram_history.size();
     total_engram_lookback += state.engram_lookback_token_ids.size();
+    total_local_suffix_draft_tokens += state.local_suffix_draft_tokens.size();
     total_multimodal_slots += state.scheduled_mm_data_vec.size();
     for (const auto& [block_type, rows] : state.typed_block_tables) {
       if (!rows.empty() && std::find(merged_block_types.begin(),
@@ -604,6 +679,9 @@ void BatchInputBuilder::process_sequences_multithreaded() {
   state_.extra_token_ids.reserve(total_seqs);
   state_.engram_history.reserve(total_engram_history);
   state_.engram_lookback_token_ids.reserve(total_engram_lookback);
+  if (total_local_suffix_draft_tokens > 0) {
+    state_.local_suffix_draft_tokens.reserve(total_local_suffix_draft_tokens);
+  }
   state_.scheduled_mm_data_vec.reserve(total_multimodal_slots);
   state_.paged_kv_indices.reserve(total_paged_indices);
   state_.paged_kv_indptr.reserve(total_seqs + 1);
@@ -668,6 +746,16 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.unique_token_lens_vec.insert(state_.unique_token_lens_vec.end(),
                                         state.unique_token_lens_vec.begin(),
                                         state.unique_token_lens_vec.end());
+    if (!state.penalty_slot_ids.empty()) {
+      state_.penalty_slot_ids.insert(state_.penalty_slot_ids.end(),
+                                     state.penalty_slot_ids.begin(),
+                                     state.penalty_slot_ids.end());
+    }
+    if (!state.penalty_init_mask.empty()) {
+      state_.penalty_init_mask.insert(state_.penalty_init_mask.end(),
+                                      state.penalty_init_mask.begin(),
+                                      state.penalty_init_mask.end());
+    }
     state_.max_seq_len = std::max(state_.max_seq_len, state.max_seq_len);
     state_.q_max_seq_len = std::max(state_.q_max_seq_len, state.q_max_seq_len);
     state_.num_scheduled_tokens.insert(state_.num_scheduled_tokens.end(),
@@ -758,6 +846,12 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.engram_history.insert(state_.engram_history.end(),
                                  state.engram_history.begin(),
                                  state.engram_history.end());
+    if (!state.local_suffix_draft_tokens.empty()) {
+      state_.local_suffix_draft_tokens.insert(
+          state_.local_suffix_draft_tokens.end(),
+          state.local_suffix_draft_tokens.begin(),
+          state.local_suffix_draft_tokens.end());
+    }
     state_.eplb_decode_token_mask.insert(state_.eplb_decode_token_mask.end(),
                                          state.eplb_decode_token_mask.begin(),
                                          state.eplb_decode_token_mask.end());
@@ -977,6 +1071,17 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
     auto& emb_rows = state.typed_block_tables[BlockType::EMBEDDING];
     emb_rows.push_back({sequence->last_block_id(BlockType::EMBEDDING)});
     state.request_ids.emplace_back(sequence->request_id());
+    if (state.batch_forward_type.is_decode() && dsv41_local_suffix_enabled_) {
+      constexpr int32_t kSuffixLen = 9;
+      constexpr int32_t kSuffixMinMatch = 3;
+      std::array<int32_t, kSuffixLen> suffix_buf{};
+      (void)sequence->speculate_local_suffix(
+          kSuffixLen, kSuffixMinMatch, suffix_buf.data());
+      state.local_suffix_draft_tokens.insert(
+          state.local_suffix_draft_tokens.end(),
+          suffix_buf.begin(),
+          suffix_buf.end());
+    }
     torch::Tensor mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
     if (state.batch_forward_type.is_decode() && mtp_bootstrap.defined()) {
       CHECK_LT(n_kv_cache_tokens, seq_len)
@@ -1048,7 +1153,15 @@ void BatchInputBuilder::handle_sampling_parameters(Sequence* sequence,
   state.sample_idxes.push_back(
       static_cast<int32_t>(state.selected_token_idxes.size() - 1));
 
-  // Process unique tokens
+  // Process unique tokens (GPU penalty table fast path vs legacy).
+  if (use_gpu_penalty_table_) {
+    populate_gpu_penalty_table_entry(sequence, state);
+    return;
+  }
+  if (sequence->penalty_table_synced()) {
+    apply_or_defer(state,
+                   [sequence]() { sequence->invalidate_penalty_table(); });
+  }
   if (need_unique_tokens_) {
     const auto& seq_token_counts = sequence->token_to_count_map();
     auto& ids = state.unique_token_ids_vec.emplace_back();
@@ -1065,6 +1178,46 @@ void BatchInputBuilder::handle_sampling_parameters(Sequence* sequence,
 
     state.unique_token_lens_vec.push_back(static_cast<int32_t>(ids.size()));
   }
+}
+
+void BatchInputBuilder::populate_gpu_penalty_table_entry(Sequence* sequence,
+                                                         BuilderState& state) {
+  const auto* sp = sequence->sampling_param();
+  const bool seq_has_penalty =
+      sequence->check_need_unique_tokens() ||
+      (sp != nullptr &&
+       (sp->frequency_penalty != 0.0f || sp->presence_penalty != 0.0f ||
+        sp->repetition_penalty != 1.0f));
+  auto& ids = state.unique_token_ids_vec.emplace_back();
+  auto& counts = state.unique_token_counts_vec.emplace_back();
+  if (seq_has_penalty) {
+    const auto alloc = PenaltySlotAllocator::instance().acquire_or_reuse(
+        sequence->penalty_seq_uid(),
+        sequence->penalty_slot_id(),
+        sequence->penalty_table_synced(),
+        protected_penalty_uids_.data(),
+        protected_penalty_uids_.size());
+    state.penalty_slot_ids.push_back(alloc.slot_id);
+    state.penalty_init_mask.push_back(alloc.needs_init ? uint8_t{1}
+                                                       : uint8_t{0});
+    if (alloc.needs_init) {
+      const auto& seq_token_counts = sequence->token_to_count_map();
+      ids.reserve(seq_token_counts.size());
+      counts.reserve(seq_token_counts.size());
+      for (const auto& [token_id, count] : seq_token_counts) {
+        CHECK(count >= 0) << "token count should be greater than 0";
+        ids.push_back(token_id);
+        counts.push_back(count);
+      }
+    }
+    apply_or_defer(state, [sequence, slot_id = alloc.slot_id]() {
+      sequence->mark_penalty_slot_synced(slot_id);
+    });
+  } else {
+    state.penalty_slot_ids.push_back(-1);
+    state.penalty_init_mask.push_back(uint8_t{0});
+  }
+  state.unique_token_lens_vec.push_back(static_cast<int32_t>(ids.size()));
 }
 
 torch::Tensor BatchInputBuilder::get_mrope_positions(Sequence* sequence,
@@ -1417,6 +1570,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
       std::move(state_.sequence_attach_ids);
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
   input_params.embedding.engram_history = std::move(state_.engram_history);
+  input_params.embedding.local_suffix_draft_tokens =
+      std::move(state_.local_suffix_draft_tokens);
   if (!state_.mtp_bootstrap_embeddings.empty()) {
     CHECK_EQ(state_.mtp_bootstrap_row_idxes.size(),
              state_.mtp_bootstrap_embeddings.size());
@@ -1444,15 +1599,35 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
   CHECK_EQ(state_.sampling_params.size(), state_.selected_token_idxes.size());
   // Setup sampling parameters
   if (!state_.selected_token_idxes.empty()) {
-    util::pad_2d_vector<int64_t>(state_.unique_token_ids_vec, /*pad_value=*/0);
-    util::pad_2d_vector(state_.unique_token_counts_vec, /*pad_value=*/0);
+    bool any_penalty_init = false;
+    if (use_gpu_penalty_table_) {
+      any_penalty_init = std::any_of(state_.penalty_init_mask.begin(),
+                                     state_.penalty_init_mask.end(),
+                                     [](uint8_t m) { return m != 0; });
+    }
+    if (need_unique_tokens_ && (!use_gpu_penalty_table_ || any_penalty_init)) {
+      util::pad_2d_vector<int64_t>(state_.unique_token_ids_vec,
+                                   /*pad_value=*/0);
+      util::pad_2d_vector(state_.unique_token_counts_vec, /*pad_value=*/0);
+    }
+    if (use_gpu_penalty_table_ && !any_penalty_init) {
+      state_.unique_token_ids_vec.clear();
+      state_.unique_token_counts_vec.clear();
+      state_.unique_token_lens_vec.clear();
+    }
 
-    forward_input.sampling_params.init(state_.sampling_params,
-                                       state_.selected_token_idxes,
-                                       state_.sample_idxes,
-                                       state_.unique_token_ids_vec,
-                                       state_.unique_token_counts_vec,
-                                       state_.unique_token_lens_vec);
+    forward_input.sampling_params.init(
+        state_.sampling_params,
+        state_.selected_token_idxes,
+        state_.sample_idxes,
+        state_.unique_token_ids_vec,
+        state_.unique_token_counts_vec,
+        state_.unique_token_lens_vec,
+        /*filter_mask_rows=*/{},
+        use_gpu_penalty_table_ ? state_.penalty_slot_ids
+                               : std::vector<int32_t>{},
+        use_gpu_penalty_table_ ? state_.penalty_init_mask
+                               : std::vector<uint8_t>{});
     if (!enable_json_object_output_ && !enable_xgrammar_output_) {
       return forward_input;
     }
@@ -1545,13 +1720,13 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
           });
       constraint_state_transport::ConstraintStateConsumerSignals
           consumer_signals =
-          constraint_state_transport::master_consumer_signals(
-              SchedulerConfig::get_instance().enable_schedule_overlap(),
-              any_sequence_overlap,
-              speculative_configured,
-              config_num_speculative_tokens,
-              config_block_diffusion_algorithm ||
-                  builder_block_diffusion_algorithm);
+              constraint_state_transport::master_consumer_signals(
+                  SchedulerConfig::get_instance().enable_schedule_overlap(),
+                  any_sequence_overlap,
+                  speculative_configured,
+                  config_num_speculative_tokens,
+                  config_block_diffusion_algorithm ||
+                      builder_block_diffusion_algorithm);
       if (runtime_options_ != nullptr) {
         const runtime::Options& options = *runtime_options_;
         constraint_state_transport::EngineConstraintConsumerOptions
@@ -1569,9 +1744,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
         engine_options.block_diffusion_algorithm =
             SpeculativeConfig::is_block_diffusion_algorithm(
                 options.speculative_algorithm());
-        engine_options.non_mtp_algorithm =
-            !SpeculativeConfig::is_mtp_algorithm(
-                options.speculative_algorithm());
+        engine_options.non_mtp_algorithm = !SpeculativeConfig::is_mtp_algorithm(
+            options.speculative_algorithm());
         consumer_signals = constraint_state_transport::merge_consumer_signals(
             consumer_signals,
             constraint_state_transport::
@@ -1606,8 +1780,8 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
                 supports_spec_snapshot,
                 has_per_request_grammar);
         JsonObjectGrammarSnapshot entry;
-        if (action == constraint_state_transport::
-                          ConstraintSnapshotRowAction::kSerializeSnapshot) {
+        if (action == constraint_state_transport::ConstraintSnapshotRowAction::
+                          kSerializeSnapshot) {
           entry = to_grammar_snapshot(json_state.snapshot());
         } else if (action ==
                    constraint_state_transport::ConstraintSnapshotRowAction::

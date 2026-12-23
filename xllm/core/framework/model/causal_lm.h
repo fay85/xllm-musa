@@ -51,6 +51,8 @@ limitations under the License.
 
 namespace xllm {
 
+class SamplingParameters;
+
 namespace layer {
 struct AttentionMetadata;
 }
@@ -138,6 +140,28 @@ class CausalLM : public torch::nn::Module {
     return torch::Tensor();
   }
 
+  // Optional sharded local greedy LM-head projection returning token IDs
+  // directly without gathering full-vocabulary logits across TP ranks.
+  virtual torch::Tensor greedy_tokens(const torch::Tensor& /*hidden_states*/,
+                                      const torch::Tensor& /*seleted_idxes*/,
+                                      torch::Tensor& /*out_hidden*/) {
+    return torch::Tensor();
+  }
+
+  // Optional sharded non-greedy fused penalty + top-K + top-P sampling
+  // returning sampled tokens and sparse top-K distributions without gathering
+  // full-vocabulary logits across TP ranks.
+  virtual bool fast_topk_sample(const torch::Tensor& /*hidden_states*/,
+                                const torch::Tensor& /*selected_idxes*/,
+                                const SamplingParameters& /*sampling_params*/,
+                                int64_t /*max_top_k*/,
+                                torch::Tensor& /*out_hidden*/,
+                                torch::Tensor& /*out_next_tokens*/,
+                                torch::Tensor& /*out_sparse_ids*/,
+                                torch::Tensor& /*out_sparse_probs*/) {
+    return false;
+  }
+
   virtual void load_model(std::unique_ptr<ModelLoader> loader) = 0;
 
   virtual torch::Device device() const = 0;
@@ -207,6 +231,29 @@ class CausalLM : public torch::nn::Module {
                                        const ModelInputParams& input_params) {
     NOT_IMPLEMENTED();
     return {};
+  }
+
+  // Restore rejected speculative rows before the worker releases this step's
+  // cache leases. The sampler tensor is a CPU [requests, width] int64 prefix.
+  virtual void finish_target_verify(
+      const std::vector<std::string>& /*request_ids*/,
+      const torch::Tensor& /*accepted_tokens*/) {
+    NOT_IMPLEMENTED();
+  }
+
+  // Requires grouped tree attention and transactional target cache updates.
+  virtual bool supports_dsv41_tree_verify() const { return false; }
+
+  // Commit the accepted branch and restore rejected cache rows before the
+  // worker writes the accepted target hidden states into the draft cache.
+  // accepted_tokens is CPU int64 [B, Q], includes the bonus token, and ends
+  // with -1 padding. branch_wins is CPU int64 [B]; 0 means main or linear,
+  // 2/3 mean depth-0 rescue, and 13/14 mean depth-1 rescue.
+  virtual void finish_dsv41_tree_verify(
+      const std::vector<std::string>& /*request_ids*/,
+      const torch::Tensor& /*accepted_tokens*/,
+      const torch::Tensor& /*branch_wins*/) {
+    NOT_IMPLEMENTED();
   }
 
   virtual DFlash2CandidateOutput dflash2_candidates(

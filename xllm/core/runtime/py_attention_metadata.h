@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "core/framework/model/model_input_params.h"
@@ -92,6 +93,7 @@ class PyAttentionMetadataView final {
   pybind11::object q_seq_lens_host() const;
   pybind11::dict typed_block_tables() const;
   pybind11::object block_table_for(int32_t block_type) const;
+  pybind11::object device_block_table_for(int32_t block_type) const;
   pybind11::list multi_block_tables() const;
   const std::vector<int32_t>& engram_history() const;
   pybind11::object block_table() const;
@@ -129,6 +131,10 @@ class PyAttentionMetadataView final {
   bool is_chunked_prefill() const;
   bool is_mixed() const;
   bool is_spec_verify() const;
+  bool dsv41_tree_verify() const;
+  bool dsv41_cache_only_prefill() const;
+  bool dsv41_fused_linear_draft() const;
+  const std::vector<std::string>& spec_verify_request_ids() const;
   bool keep_cp_aux_in_gather_order() const;
   bool use_dflash_proposal_attention() const;
   int64_t block_query_width() const;
@@ -152,6 +158,7 @@ class PyAttentionMetadataView final {
   std::vector<int32_t> linear_state_write_ids_host_values_;
   std::vector<int64_t> linear_state_validity_host_values_;
   TypedBlockTables typed_block_tables_;
+  TypedBlockTables device_typed_block_tables_;
   std::vector<int32_t> engram_history_;
   torch::Tensor linear_state_indices_;
   torch::Tensor linear_state_read_indices_;
@@ -175,6 +182,10 @@ class PyAttentionMetadataView final {
   bool dsa_graph_mode_ = false;
   bool keep_cp_aux_in_gather_order_ = false;
   bool uses_windowed_kv_cache_ = false;
+  bool dsv41_tree_verify_ = false;
+  bool dsv41_cache_only_prefill_ = false;
+  bool dsv41_fused_linear_draft_ = false;
+  std::vector<std::string> spec_verify_request_ids_;
 };
 
 }  // namespace xllm

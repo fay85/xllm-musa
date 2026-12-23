@@ -36,7 +36,9 @@ void SamplingParameters::init(
     const std::vector<std::vector<int64_t>>& unique_token_ids_vec,
     const std::vector<std::vector<int32_t>>& unique_token_counts_vec,
     const std::vector<int32_t>& unique_token_lens_vec,
-    const std::vector<torch::Tensor>& filter_mask_rows) {
+    const std::vector<torch::Tensor>& filter_mask_rows,
+    const std::vector<int32_t>& penalty_slot_ids_vec,
+    const std::vector<uint8_t>& penalty_init_mask_vec) {
   CHECK_EQ(req_sampling_params.size(), selected_token_idxes.size());
   CHECK_GE(req_sampling_params.size(), sample_idxes.size());
 
@@ -99,6 +101,21 @@ void SamplingParameters::init(
   if (std::any_of(
           top_k.begin(), top_k.end(), [](int64_t t) { return t > 0; })) {
     this->top_k = make_pinned_cpu_tensor(top_k);
+    int64_t max_k = -1;
+    bool all_small = !top_k.empty();
+    for (int64_t t : top_k) {
+      if (t < 1 || t > 256) {
+        all_small = false;
+      }
+      if (t > max_k) {
+        max_k = t;
+      }
+    }
+    this->max_top_k = max_k;
+    this->all_valid_small_topk = all_small;
+  } else {
+    this->max_top_k = -1;
+    this->all_valid_small_topk = false;
   }
   if (std::any_of(
           top_p.begin(), top_p.end(), [](float t) { return t != 1.0; })) {
@@ -146,13 +163,30 @@ void SamplingParameters::init(
         json_object_mask_batch_build_latency_microseconds,
         static_cast<int64_t>(mask_batch_timer.elapsed_microseconds()));
   }
-  if (need_token_stats) {
+  const bool has_penalty_slots = !penalty_slot_ids_vec.empty();
+  if (has_penalty_slots) {
+    CHECK_EQ(req_sampling_params.size(), penalty_slot_ids_vec.size());
+    this->penalty_slot_ids = make_pinned_cpu_tensor(penalty_slot_ids_vec);
+    if (!penalty_init_mask_vec.empty()) {
+      CHECK_EQ(req_sampling_params.size(), penalty_init_mask_vec.size());
+      this->penalty_init_mask = make_pinned_cpu_tensor(penalty_init_mask_vec);
+    }
+  }
+  if (need_token_stats &&
+      (!has_penalty_slots || !unique_token_ids_vec.empty())) {
     CHECK_EQ(req_sampling_params.size(), unique_token_ids_vec.size());
     CHECK_EQ(req_sampling_params.size(), unique_token_counts_vec.size());
     CHECK_EQ(req_sampling_params.size(), unique_token_lens_vec.size());
-    this->unique_token_ids = create_2d_tensor(unique_token_ids_vec);
-    this->unique_token_counts = create_2d_tensor(unique_token_counts_vec);
-    this->unique_token_ids_lens = make_pinned_cpu_tensor(unique_token_lens_vec);
+    const bool any_unique_elems =
+        std::any_of(unique_token_ids_vec.begin(),
+                    unique_token_ids_vec.end(),
+                    [](const std::vector<int64_t>& v) { return !v.empty(); });
+    if (any_unique_elems || !has_penalty_slots) {
+      this->unique_token_ids = create_2d_tensor(unique_token_ids_vec);
+      this->unique_token_counts = create_2d_tensor(unique_token_counts_vec);
+      this->unique_token_ids_lens =
+          make_pinned_cpu_tensor(unique_token_lens_vec);
+    }
   }
 
   const size_t sample_count = sample_idxes.size();
@@ -248,6 +282,8 @@ SamplingParameters SamplingParameters::to(const torch::Device& device,
   params.unique_token_ids = safe_to(unique_token_ids, device, true);
   params.unique_token_counts = safe_to(unique_token_counts, device, true);
   params.unique_token_ids_lens = safe_to(unique_token_ids_lens, device, true);
+  params.penalty_slot_ids = safe_to(penalty_slot_ids, device, true);
+  params.penalty_init_mask = safe_to(penalty_init_mask, device, true);
 
   params.sample_idxes = sample_idxes.defined()
                             ? safe_to(sample_idxes, device).contiguous()
@@ -262,6 +298,26 @@ SamplingParameters SamplingParameters::to(const torch::Device& device,
   params.num_return_sequences = num_return_sequences;
 
   params.use_beam_search = use_beam_search;
+  params.max_top_k = max_top_k;
+  params.all_valid_small_topk = all_valid_small_topk;
+  if (top_k.defined() && top_k.device().is_cpu() && top_k.numel() > 0 &&
+      top_k.scalar_type() == torch::kInt64) {
+    const torch::Tensor tk_c = top_k.contiguous();
+    const int64_t* ptr = tk_c.const_data_ptr<int64_t>();
+    const int64_t n = tk_c.numel();
+    int64_t max_k = -1;
+    bool all_small = true;
+    for (int64_t i = 0; i < n; ++i) {
+      if (ptr[i] < 1 || ptr[i] > 256) {
+        all_small = false;
+      }
+      if (ptr[i] > max_k) {
+        max_k = ptr[i];
+      }
+    }
+    params.max_top_k = max_k;
+    params.all_valid_small_topk = all_small;
+  }
   return params;
 }
 
@@ -300,6 +356,10 @@ void SamplingParameters::concat(const SamplingParameters& param) {
       safe_concat(this->unique_token_counts, param.unique_token_counts, 0);
   this->unique_token_ids_lens =
       safe_concat(this->unique_token_ids_lens, param.unique_token_ids_lens, 0);
+  this->penalty_slot_ids =
+      safe_concat(this->penalty_slot_ids, param.penalty_slot_ids, 0);
+  this->penalty_init_mask =
+      safe_concat(this->penalty_init_mask, param.penalty_init_mask, 0);
   this->do_sample = safe_concat(this->do_sample, param.do_sample, 0);
   if (this->logprob_token_ids.defined() || param.logprob_token_ids.defined()) {
     const int64_t width = std::max(
@@ -376,6 +436,14 @@ void SamplingParameters::concat(const SamplingParameters& param) {
       std::max(this->max_top_logprobs, param.max_top_logprobs);
   this->num_return_sequences =
       std::max(this->num_return_sequences, param.num_return_sequences);
+  if (original_sample_rows == 0) {
+    this->max_top_k = param.max_top_k;
+    this->all_valid_small_topk = param.all_valid_small_topk;
+  } else if (param.sample_idxes.defined() && param.sample_idxes.numel() > 0) {
+    this->max_top_k = std::max(this->max_top_k, param.max_top_k);
+    this->all_valid_small_topk =
+        this->all_valid_small_topk && param.all_valid_small_topk;
+  }
   return;
 }
 

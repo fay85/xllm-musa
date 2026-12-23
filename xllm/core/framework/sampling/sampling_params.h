@@ -183,6 +183,9 @@ struct SamplingDistribution {
   torch::Tensor temperatures;
   torch::Tensor top_p;
   torch::Tensor top_k;
+  // Host-cached top_k bounds for zero-sync fast fused sampling dispatch.
+  int64_t max_top_k = -1;
+  bool all_valid_small_topk = false;
 };
 
 struct SamplingPenalties {
@@ -192,6 +195,10 @@ struct SamplingPenalties {
   torch::Tensor unique_token_ids;
   torch::Tensor unique_token_counts;
   torch::Tensor unique_token_ids_lens;
+  // Master-assigned GPU penalty table slots [num_seqs] Int32
+  // (-1 = unpenalized) and one-shot init mask [num_seqs] UInt8.
+  torch::Tensor penalty_slot_ids;
+  torch::Tensor penalty_init_mask;
 };
 
 struct SamplingConstraints {
@@ -221,7 +228,9 @@ class SamplingParameters final : public SamplingSelection,
             const std::vector<std::vector<int64_t>>& unique_token_ids_vec,
             const std::vector<std::vector<int32_t>>& unique_token_counts_vec,
             const std::vector<int32_t>& unique_token_lens_vec,
-            const std::vector<torch::Tensor>& filter_mask_rows = {});
+            const std::vector<torch::Tensor>& filter_mask_rows = {},
+            const std::vector<int32_t>& penalty_slot_ids_vec = {},
+            const std::vector<uint8_t>& penalty_init_mask_vec = {});
 
   SamplingParameters to(const torch::Device& device,
                         torch::ScalarType dtype) const;

@@ -131,6 +131,8 @@ bool add_sampling_to_plan(const SamplingParameters& source,
          plan.add(source.unique_token_counts, &target.unique_token_counts) &&
          plan.add(source.unique_token_ids_lens,
                   &target.unique_token_ids_lens) &&
+         plan.add(source.penalty_slot_ids, &target.penalty_slot_ids) &&
+         plan.add(source.penalty_init_mask, &target.penalty_init_mask) &&
          plan.add(source.sample_idxes, &target.sample_idxes) &&
          plan.add(source.do_sample, &target.do_sample) &&
          plan.add(source.filter_mask, &target.filter_mask) &&
@@ -239,6 +241,7 @@ namespace {
 void copy_input_metadata(const ForwardInput& source, ForwardInput& inputs) {
   inputs.transfer_kv_infos = source.transfer_kv_infos;
   inputs.skip_sampling_for_logits_only = source.skip_sampling_for_logits_only;
+  inputs.defer_fast_topk_to_spec_verify = source.defer_fast_topk_to_spec_verify;
   inputs.return_selected_hidden = source.return_selected_hidden;
   inputs.runtime_ = source.runtime_;
   inputs.sample_sequence_ids = source.sample_sequence_ids;

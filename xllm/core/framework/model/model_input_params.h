@@ -48,6 +48,7 @@ limitations under the License.
 
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/model/mtp_topk_state.h"
+#include "core/framework/model/musa_pinned_staging.h"
 #include "core/framework/model/typed_block_tables.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/platform/platform.h"
@@ -298,6 +299,18 @@ struct AttentionInput {
       return true;
     }
 
+    if (musa_pinned_staging::try_stage_attention_entries(
+            entries,
+            total_bytes,
+            reuse_policy == BufferReusePolicy::FIXED_CAPACITY,
+            target_device,
+            attention_host_buffer,
+            attention_device_buffer,
+            attention_buffer_capacity,
+            attention_buffer_bytes,
+            [this]() { detach_attention_buffer_if_shared(); })) {
+      return true;
+    }
     if (reuse_policy == BufferReusePolicy::COPY_ON_WRITE) {
       detach_attention_buffer_if_shared();
     }
@@ -618,6 +631,10 @@ class ModelEmbeddingInput {
   // Engram history is Python-owned and is not part of the transferred KV.
   std::vector<int32_t> engram_history;
 
+  // Per-sequence local suffix speculative candidates [num_seqs * k_stride],
+  // padded with -1 when fewer than k_stride tokens match.
+  std::vector<int32_t> local_suffix_draft_tokens;
+
   // Pending PD handoff bootstrap rows for the first MTP decode step.
   std::vector<int32_t> mtp_bootstrap_row_idxes;
   torch::Tensor mtp_bootstrap_embeddings;
@@ -638,6 +655,7 @@ class ModelEmbeddingInput {
     out.input_token_ids_host = input_token_ids_host;
     out.extra_token_ids = extra_token_ids;
     out.engram_history = engram_history;
+    out.local_suffix_draft_tokens = local_suffix_draft_tokens;
     out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
     out.mtp_bootstrap_embeddings =
         safe_to(mtp_bootstrap_embeddings, device, true);
@@ -1004,6 +1022,9 @@ class ModelInputParams final {
     params.linear_state_validity_mask = linear_state_validity_mask;
     params.linear_state_validity_mask_tensor =
         safe_to(linear_state_validity_mask_tensor, device, true);
+    params.dsv41_tree_verify = dsv41_tree_verify;
+    params.dsv41_cache_only_prefill = dsv41_cache_only_prefill;
+    params.dsv41_fused_linear_draft = dsv41_fused_linear_draft;
     params.use_dflash_proposal_attention = use_dflash_proposal_attention;
     params.uses_windowed_kv_cache = uses_windowed_kv_cache;
     params.num_accepted_tokens = safe_to(num_accepted_tokens, device, true);
@@ -1207,6 +1228,14 @@ class ModelInputParams final {
             meta.batch_forward_type.is_chunked_prefill() ||
             num_accepted_tokens.defined());
   }
+
+  // Local DSpark verify. Rotary positions may repeat while physical cache
+  // slots follow the scheduler's grouped decode layout.
+  bool dsv41_tree_verify = false;
+  // Intermediate chunked prefill skipping late layers past replay boundary.
+  bool dsv41_cache_only_prefill = false;
+  // Local DSpark fused greedy linear draft proposal (no tree branch-B).
+  bool dsv41_fused_linear_draft = false;
   // Set after input preparation for the local DFlash2 target prefill.
   bool keep_cp_aux_in_gather_order = false;
   // Selects the DFlash-family (DFlash2/DSpark) proposal attention path for this

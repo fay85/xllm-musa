@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "core/common/instance_role_util.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/util/utils.h"
 #include "framework/request/priority_comparator.h"
 #include "scheduler/scheduler_policy.h"
 
@@ -96,6 +97,7 @@ void PrefillFirstPolicy::schedule(
       }
     }
   }
+  const bool prev_step_prefill = state.last_step_prefill;
   reset_batch_state(state);
 
   // Requeue / MPMC drain can shuffle FCFS order. Sort waiting prefill
@@ -120,17 +122,32 @@ void PrefillFirstPolicy::schedule(
                                     /*for_prefill=*/true,
                                     state);
 
-  // Schedule chunked prefill continuations first (they already have partial
-  // KV).
+  // Interleave decode steps between consecutive chunked-prefill steps so long
+  // or cold prompts do not starve active decoding.
+  const ModelScheduleHints hints = resolve_model_schedule_hints(state);
+  const int64_t interleave_steps = hints.chunk_interleave_decode_steps;
+  const bool enable_chunk_decode_interleave = interleave_steps > 0;
+  if (enable_chunk_decode_interleave && prev_step_prefill) {
+    consec_decode_steps_ = 0;
+  }
+  const bool defer_prefill_for_decode =
+      enable_chunk_decode_interleave && !state.chunk_queue.empty() &&
+      !state.decode_queue.empty() && consec_decode_steps_ < interleave_steps;
+
+  // Schedule chunked prefill continuations first (unless interleaving decode).
   std::vector<size_t> reserved_full_footprint(
       static_cast<size_t>(state.options.dp_size()), 0);
-  schedule_prefill_from_queue(
-      &state.chunk_queue, state, budget, finished, reserved_full_footprint);
+  if (!defer_prefill_for_decode) {
+    schedule_prefill_from_queue(
+        &state.chunk_queue, state, budget, finished, reserved_full_footprint);
+  }
   // Then host restores, after in-flight restores in chunk_queue progressed.
   schedule_decode_restore(state, budget);
   // Then new prefill requests.
-  schedule_prefill_from_queue(
-      &state.prefill_queue, state, budget, finished, reserved_full_footprint);
+  if (!defer_prefill_for_decode) {
+    schedule_prefill_from_queue(
+        &state.prefill_queue, state, budget, finished, reserved_full_footprint);
+  }
 
   if (!state.running_sequences.empty()) {
     state.last_step_prefill = true;
@@ -145,6 +162,20 @@ void PrefillFirstPolicy::schedule(
                                       /*for_prefill=*/false,
                                       state);
     schedule_decode_from_queue(&state.decode_queue, state, budget, finished);
+  }
+
+  if (enable_chunk_decode_interleave) {
+    if (state.last_step_prefill) {
+      consec_decode_steps_ = 0;
+    } else if (!state.running_sequences.empty()) {
+      if (consec_decode_steps_ < interleave_steps) {
+        ++consec_decode_steps_;
+      }
+    } else if (defer_prefill_for_decode) {
+      // Decode could not admit any sequence when prefill was deferred; release
+      // the interleave guard so chunked prefill can make progress next step.
+      consec_decode_steps_ = interleave_steps;
+    }
   }
 }
 

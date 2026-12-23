@@ -32,10 +32,12 @@ limitations under the License.
 #include "core/common/instance_role_util.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/observability/batch_observation.h"
+#include "core/platform/platform.h"
 #include "core/util/log_field.h"
 #include "framework/batch/batch_factory.h"
 #include "framework/lora/lora_config.h"
@@ -829,10 +831,33 @@ void SchedulerPolicy::schedule_prefill_from_queue(
       options_.enable_disagg_pd() && options_.dp_size() > 1 &&
       options_.instance_role() == InstanceRole::PREFILL &&
       util::is_deepseek_v41_model_type(state.model_args.model_type());
+  const ModelScheduleHints hints = resolve_model_schedule_hints(state);
+  const bool has_packed_prefill_cap = hints.packed_prefill_max_tokens > 0;
 
   while (!queue->empty() && budget.remaining_seq_budget > 0 &&
          budget.remaining_token_budget > 0 &&
          budget.latency_budget > budget.estimate_latency) {
+    size_t packed_remaining_tokens = budget.remaining_token_budget;
+    if (has_packed_prefill_cap) {
+      size_t scheduled_tokens = 0;
+      for (size_t seq_budget : state.running_sequences_budgets) {
+        scheduled_tokens += seq_budget;
+      }
+      if (!state.running_sequences.empty() &&
+          (state.running_sequences.size() >= hints.packed_prefill_max_reqs ||
+           scheduled_tokens >= hints.packed_prefill_max_tokens)) {
+        break;
+      }
+      const size_t packed_cap =
+          scheduled_tokens < hints.packed_prefill_max_tokens
+              ? hints.packed_prefill_max_tokens - scheduled_tokens
+              : 0;
+      packed_remaining_tokens =
+          std::min(budget.remaining_token_budget, packed_cap);
+      if (packed_remaining_tokens == 0) {
+        break;
+      }
+    }
     // Memory-utilization short-circuit.
     if (!options_.enable_disagg_pd() &&
         state.kv_cache_manager->kv_cache_utilization() >=
@@ -1043,6 +1068,19 @@ void SchedulerPolicy::schedule_prefill_from_queue(
 
       size_t remaining = budget.remaining_token_budget - allocated_tokens;
       size_t group_remaining = std::numeric_limits<size_t>::max();
+      if (has_packed_prefill_cap && !state.running_sequences.empty() &&
+          state.running_sequences.size() + allocated_seqs >=
+              hints.packed_prefill_max_reqs) {
+        can_schedule = false;
+        budget_exhausted = true;
+        break;
+      }
+      if (has_packed_prefill_cap) {
+        remaining = allocated_tokens < packed_remaining_tokens
+                        ? std::min(remaining,
+                                   packed_remaining_tokens - allocated_tokens)
+                        : 0;
+      }
       if (!budget.dp_group_token_caps.empty()) {
         const int32_t dp_rank = prefill_sequence->dp_rank();
         CHECK(dp_rank >= 0 &&
@@ -1206,6 +1244,71 @@ void SchedulerPolicy::schedule_prefill_from_queue(
   restore_skipped_requests(queue, skipped);
 }
 
+namespace {
+size_t maybe_trim_for_skip_intermediate_ced(size_t cached_tokens,
+                                            size_t total_tokens,
+                                            size_t chunk_tokens,
+                                            size_t min_final_tail_tokens,
+                                            const SchedulerState& state) {
+  if (min_final_tail_tokens == 0 || total_tokens <= cached_tokens) {
+    return chunk_tokens;
+  }
+  const size_t remaining_in_seq = total_tokens - cached_tokens;
+  if (chunk_tokens < remaining_in_seq) {
+    const size_t rem_after = remaining_in_seq - chunk_tokens;
+    if (rem_after < min_final_tail_tokens &&
+        remaining_in_seq > min_final_tail_tokens) {
+      const size_t block_size =
+          (state.kv_cache_manager != nullptr &&
+           state.kv_cache_manager->block_size() > 0)
+              ? static_cast<size_t>(state.kv_cache_manager->block_size())
+              : size_t{1};
+      const size_t raw_trimmed = remaining_in_seq - min_final_tail_tokens;
+      const size_t aligned_end =
+          ((cached_tokens + raw_trimmed) / block_size) * block_size;
+      if (aligned_end > cached_tokens) {
+        const size_t trimmed = aligned_end - cached_tokens;
+        if (trimmed > 0 && trimmed < chunk_tokens) {
+          return trimmed;
+        }
+      }
+    }
+  }
+  return chunk_tokens;
+}
+}  // namespace
+
+SchedulerPolicy::ModelScheduleHints
+SchedulerPolicy::resolve_model_schedule_hints(
+    const SchedulerState& state) const {
+  ModelScheduleHints hints;
+  if (!Platform::is_musa() ||
+      !util::is_deepseek_v41_model_type(state.model_args.model_type())) {
+    return hints;
+  }
+  const bool dsv41_dspark_native =
+      ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl()) &&
+      !batch_mode_.enable_mix_batch && state.options.dp_size() == 1 &&
+      SpeculativeConfig::is_dspark_algorithm(options_.speculative_algorithm());
+  if (dsv41_dspark_native) {
+    // Bound packed multi-request prefill admission to W4A8_RAGGED_MAX_ROWS and
+    // the late TP8 tail row limit.
+    hints.packed_prefill_max_tokens = 16384;
+    hints.packed_prefill_max_reqs = 4;
+  }
+  if (ModelConfig::get_instance().enable_swa_bounded_replay()) {
+    hints.min_final_prefill_tail_tokens = 256;
+  }
+  if (!state.options.enable_disagg_pd()) {
+    hints.prefill_chunk_cap_with_decode = 4096;
+    hints.chunk_interleave_decode_steps = 2;
+  }
+  hints.long_decode_isolate_thresh = 65536;
+  hints.long_decode_max_defer = 5;
+  return hints;
+}
+
 size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
                                                size_t remaining_budget,
                                                const SchedulerState& state) {
@@ -1215,8 +1318,12 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
   }
 
   // Chunked prefill: compute min(remaining, max_chunk, budget).
-  const size_t max_tokens_per_chunk =
-      options_.max_tokens_per_chunk_for_prefill();
+  const ModelScheduleHints hints = resolve_model_schedule_hints(state);
+  size_t max_tokens_per_chunk = options_.max_tokens_per_chunk_for_prefill();
+  if (hints.prefill_chunk_cap_with_decode > 0 && !state.decode_queue.empty()) {
+    max_tokens_per_chunk =
+        std::min(max_tokens_per_chunk, hints.prefill_chunk_cap_with_decode);
+  }
   size_t num_tokens = seq->num_tokens();
   size_t assume_max = std::min(max_tokens_per_chunk, remaining_budget);
   num_tokens = std::min(assume_max, num_tokens);
@@ -1233,8 +1340,14 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
                                            state.kv_cache_manager->block_size(),
                                            remaining_in_seq);
 
-  return maybe_cap_linear_state_prefill_chunk(
+  num_tokens = maybe_cap_linear_state_prefill_chunk(
       kv_cache_tokens_num, num_tokens, state, seq);
+  return maybe_trim_for_skip_intermediate_ced(
+      kv_cache_tokens_num,
+      seq->num_tokens(),
+      num_tokens,
+      hints.min_final_prefill_tail_tokens,
+      state);
 }
 
 SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
@@ -1252,10 +1365,17 @@ SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
   if (!batch_mode_.enable_chunked_prefill) {
     target_tokens = cached_tokens + seq->num_need_compute_tokens();
   } else {
+    const ModelScheduleHints hints = resolve_model_schedule_hints(state);
     // Shared prefix matching can advance cached tokens after the chunk budget
     // was computed. Recap so the chunk still ends on a linear checkpoint.
     token_budget = maybe_cap_linear_state_prefill_chunk(
         cached_tokens, token_budget, state, seq);
+    token_budget = maybe_trim_for_skip_intermediate_ced(
+        cached_tokens,
+        seq->num_tokens(),
+        token_budget,
+        hints.min_final_prefill_tail_tokens,
+        state);
     target_tokens = std::min(cached_tokens + token_budget, seq->num_tokens());
     CHECK_GT(target_tokens, cached_tokens);
   }
@@ -1765,287 +1885,427 @@ void SchedulerPolicy::schedule_decode_from_queue(
   std::vector<std::shared_ptr<Request>> deferred;
   // Put deferred requests back on every exit path (the loop below has early
   // returns); the priority queue re-heapifies on push, so order is preserved.
-  struct DeferredRestore {
+  const ModelScheduleHints hints = resolve_model_schedule_hints(state);
+  const int64_t long_isolate_thresh = hints.long_decode_isolate_thresh;
+  const int64_t long_max_defer = hints.long_decode_max_defer;
+  auto is_long_decode_req = [&](const std::shared_ptr<Request>& req) -> bool {
+    if (long_isolate_thresh <= 0 || !req) {
+      return false;
+    }
+    for (const auto& seq : req->sequences()) {
+      if (seq && !seq->finished() &&
+          static_cast<int64_t>(seq->num_tokens() +
+                               state.min_speculative_tokens_required) >
+              long_isolate_thresh) {
+        return true;
+      }
+    }
+    return false;
+  };
+  int8_t batch_polarity = 0;
+  bool forced_long_pass = false;
+  bool forced_short_pass = false;
+  if (long_isolate_thresh > 0) {
+    if (long_decode_defer_streak_ >= long_max_defer) {
+      batch_polarity = int8_t{1};
+      forced_long_pass = true;
+    } else {
+      batch_polarity = int8_t{-1};
+      forced_short_pass = true;
+    }
+  }
+  bool deferred_any_long = false;
+  bool admitted_any_long = false;
+  const size_t initial_running_reqs = state.running_requests.size();
+
+  class DeferredRestore final {
+   public:
+    DeferredRestore(RequestPriorityQueue* q,
+                    std::vector<std::shared_ptr<Request>>* d,
+                    int64_t* streak,
+                    bool* admitted,
+                    bool* deferred_flag)
+        : queue(q),
+          deferred(d),
+          defer_streak(streak),
+          admitted_long(admitted),
+          deferred_long(deferred_flag) {}
+    ~DeferredRestore() {
+      for (auto& r : *deferred) {
+        queue->push(r);
+      }
+      if (*admitted_long) {
+        *defer_streak = 0;
+      } else if (*deferred_long) {
+        ++(*defer_streak);
+      } else {
+        *defer_streak = 0;
+      }
+    }
+
+   private:
     RequestPriorityQueue* queue;
     std::vector<std::shared_ptr<Request>>* deferred;
-    ~DeferredRestore() {
-      for (auto& r : *deferred) queue->push(r);
-    }
-  } deferred_restore{queue, &deferred};
+    int64_t* defer_streak;
+    bool* admitted_long;
+    bool* deferred_long;
+  } deferred_restore(queue,
+                     &deferred,
+                     &long_decode_defer_streak_,
+                     &admitted_any_long,
+                     &deferred_any_long);
 
-  while (!queue->empty() &&
-         budget.remaining_token_budget >
-             static_cast<size_t>(state.min_speculative_tokens_required) &&
-         budget.latency_budget > budget.estimate_latency &&
-         budget.remaining_seq_budget > 0) {
-    std::shared_ptr<Request> request = queue->top();
-    if (collect_terminal(request, state, finished)) {
-      queue->pop_top();
-      continue;
-    }
-
-    // Adapter-affinity gate: skip requests that would over-diversify the
-    // batch. The wait is bounded by wall-clock age, so a request cannot be
-    // deferred forever.
-    if (gate.enabled) {
-      const uint64_t aid =
-          !request->sequences().empty() && request->sequences()[0]
-              ? request->sequences()[0]->adapter_id()
-              : 0;
-      request->set_elapsed_time_ms();
-      const AffinityGate::Decision decision =
-          gate.decide(aid, request->get_elapsed_time_ms());
-      if (decision == AffinityGate::DEFER) {
-        queue->pop_top();
-        deferred.emplace_back(request);
-        LoRAMetrics::instance().inc_affinity_deferred("deferred");
-        continue;
-      }
-      if (decision == AffinityGate::FORCE_ADMIT) {
-        LoRAMetrics::instance().inc_affinity_deferred("forced_admit");
-      }
-    }
-
-    const size_t num_sequences = request->sequences().size();
-    std::vector<Sequence*> candidate_sequences;
-    std::vector<size_t> candidate_token_budgets;
-    candidate_sequences.reserve(num_sequences);
-    candidate_token_budgets.reserve(num_sequences);
-
-    bool has_enough_budget = true;
-    bool has_enough_blocks = true;
-    const char* allocation_trigger = "beam_headroom";
-    bool terminal = false;
-    size_t allocated_tokens = 0;
-    size_t allocated_seqs = 0;
-    double allocated_estimate_latency = 0;
-
-    if (request->check_beam_search()) {
-      // Beam search path.
-      std::vector<Sequence*> active_sequences;
-      active_sequences.reserve(num_sequences);
-      for (auto& seq : request->sequences()) {
-        if (!seq->finished()) {
-          active_sequences.emplace_back(seq.get());
-        }
-      }
-      if (active_sequences.empty()) {
+  for (int32_t pass = 0; pass < 2; ++pass) {
+    while (!queue->empty() &&
+           budget.remaining_token_budget >
+               static_cast<size_t>(state.min_speculative_tokens_required) &&
+           budget.latency_budget > budget.estimate_latency &&
+           budget.remaining_seq_budget > 0) {
+      std::shared_ptr<Request> request = queue->top();
+      if (collect_terminal(request, state, finished)) {
         queue->pop_top();
         continue;
       }
 
-      const size_t decode_step_tokens =
-          state.min_speculative_tokens_required + 1;
-      if (decode_step_tokens * active_sequences.size() >
-              budget.remaining_token_budget ||
-          active_sequences.size() > budget.remaining_seq_budget) {
-        has_enough_budget = false;
-      }
-
-      if (has_enough_budget && options_.enable_latency_aware_schedule() &&
-          !(options_.instance_role().has_value() &&
-            options_.instance_role().value() == InstanceRole::PREFILL)) {
-        for (auto* sequence : active_sequences) {
-          const double seq_latency =
-              state.profile_manager->predict_step_time(sequence, false);
-          if (budget.estimate_latency + allocated_estimate_latency +
-                  seq_latency >
-              budget.latency_budget) {
-            has_enough_budget = false;
-            break;
-          }
-          allocated_estimate_latency += seq_latency;
-        }
-      }
-      allocated_estimate_latency = 0.0;
-
-      if (has_enough_budget) {
-        const size_t block_size = state.kv_cache_manager->block_size();
-        size_t needed_blocks = 0;
-        for (auto* sequence : active_sequences) {
-          const size_t updated_num_tokens =
-              sequence->num_tokens() + state.min_speculative_tokens_required;
-          needed_blocks += estimate_decode_extra_blocks(
-              sequence, updated_num_tokens, block_size);
-        }
-        const int32_t dp_rank = active_sequences.front()->dp_rank();
-        const size_t free_blocks =
-            get_sequence_free_blocks_for_rank(state.kv_cache_manager, dp_rank);
-        if (needed_blocks > free_blocks) {
-          has_enough_blocks = false;
-        }
-      }
-
-      if (has_enough_budget && has_enough_blocks) {
-        bool allocate_failed = false;
-        for (auto* sequence : active_sequences) {
-          const size_t updated_num_tokens =
-              sequence->num_tokens() + state.min_speculative_tokens_required;
-          if (!state.kv_cache_manager->allocate(sequence, updated_num_tokens)) {
-            allocate_failed = true;
-            break;
-          }
-          if (sequence->if_cache_block_for_prefill()) {
-            state.kv_cache_manager->cache(sequence);
-          }
-          candidate_sequences.emplace_back(sequence);
-          candidate_token_budgets.emplace_back(decode_step_tokens);
-          allocated_tokens += decode_step_tokens;
-          allocated_seqs += 1;
-        }
-
-        if (allocate_failed) {
-          LOG(ERROR) << "Beam strict scheduling allocation failed. "
-                     << "request_id=" << request->request_id()
-                     << ", beam=" << request->check_beam_search();
+      if (long_isolate_thresh > 0) {
+        const bool req_is_long = is_long_decode_req(request);
+        if ((batch_polarity > 0) != req_is_long) {
           queue->pop_top();
-          if (fail_preempted_pd_decode(
-                  request, state, /*requester=*/nullptr, "beam_allocate")) {
-            ++budget.num_preempted_requests;
+          deferred.emplace_back(request);
+          if (req_is_long) {
+            deferred_any_long = true;
+            LOG_FIRST_N(INFO, 4)
+                << "V41_DECODE_LONG_ISOLATED thresh=" << long_isolate_thresh
+                << " defer_streak=" << long_decode_defer_streak_;
+          }
+          continue;
+        }
+      }
+
+      // Adapter-affinity gate: skip requests that would over-diversify the
+      // batch. The wait is bounded by wall-clock age, so a request cannot be
+      // deferred forever.
+      if (gate.enabled) {
+        const uint64_t aid =
+            !request->sequences().empty() && request->sequences()[0]
+                ? request->sequences()[0]->adapter_id()
+                : 0;
+        request->set_elapsed_time_ms();
+        const AffinityGate::Decision decision =
+            gate.decide(aid, request->get_elapsed_time_ms());
+        if (decision == AffinityGate::DEFER) {
+          queue->pop_top();
+          deferred.emplace_back(request);
+          LoRAMetrics::instance().inc_affinity_deferred("deferred");
+          continue;
+        }
+        if (decision == AffinityGate::FORCE_ADMIT) {
+          LoRAMetrics::instance().inc_affinity_deferred("forced_admit");
+        }
+      }
+
+      const size_t num_sequences = request->sequences().size();
+      std::vector<Sequence*> candidate_sequences;
+      std::vector<size_t> candidate_token_budgets;
+      candidate_sequences.reserve(num_sequences);
+      candidate_token_budgets.reserve(num_sequences);
+
+      bool has_enough_budget = true;
+      bool has_enough_blocks = true;
+      const char* allocation_trigger = "beam_headroom";
+      bool terminal = false;
+      size_t allocated_tokens = 0;
+      size_t allocated_seqs = 0;
+      double allocated_estimate_latency = 0;
+
+      if (request->check_beam_search()) {
+        // Beam search path.
+        std::vector<Sequence*> active_sequences;
+        active_sequences.reserve(num_sequences);
+        for (auto& seq : request->sequences()) {
+          if (!seq->finished()) {
+            active_sequences.emplace_back(seq.get());
+          }
+        }
+        if (active_sequences.empty()) {
+          queue->pop_top();
+          continue;
+        }
+
+        const size_t decode_step_tokens =
+            state.min_speculative_tokens_required + 1;
+        if (decode_step_tokens * active_sequences.size() >
+                budget.remaining_token_budget ||
+            active_sequences.size() > budget.remaining_seq_budget) {
+          has_enough_budget = false;
+        }
+
+        if (has_enough_budget && options_.enable_latency_aware_schedule() &&
+            !(options_.instance_role().has_value() &&
+              options_.instance_role().value() == InstanceRole::PREFILL)) {
+          for (auto* sequence : active_sequences) {
+            const double seq_latency =
+                state.profile_manager->predict_step_time(sequence, false);
+            if (budget.estimate_latency + allocated_estimate_latency +
+                    seq_latency >
+                budget.latency_budget) {
+              has_enough_budget = false;
+              break;
+            }
+            allocated_estimate_latency += seq_latency;
+          }
+        }
+        allocated_estimate_latency = 0.0;
+
+        if (has_enough_budget) {
+          const size_t block_size = state.kv_cache_manager->block_size();
+          size_t needed_blocks = 0;
+          for (auto* sequence : active_sequences) {
+            const size_t updated_num_tokens =
+                sequence->num_tokens() + state.min_speculative_tokens_required;
+            needed_blocks += estimate_decode_extra_blocks(
+                sequence, updated_num_tokens, block_size);
+          }
+          const int32_t dp_rank = active_sequences.front()->dp_rank();
+          const size_t free_blocks = get_sequence_free_blocks_for_rank(
+              state.kv_cache_manager, dp_rank);
+          if (needed_blocks > free_blocks) {
+            has_enough_blocks = false;
+          }
+        }
+
+        if (has_enough_budget && has_enough_blocks) {
+          bool allocate_failed = false;
+          for (auto* sequence : active_sequences) {
+            const size_t updated_num_tokens =
+                sequence->num_tokens() + state.min_speculative_tokens_required;
+            if (!state.kv_cache_manager->allocate(sequence,
+                                                  updated_num_tokens)) {
+              allocate_failed = true;
+              break;
+            }
+            if (sequence->if_cache_block_for_prefill()) {
+              state.kv_cache_manager->cache(sequence);
+            }
+            candidate_sequences.emplace_back(sequence);
+            candidate_token_budgets.emplace_back(decode_step_tokens);
+            allocated_tokens += decode_step_tokens;
+            allocated_seqs += 1;
+          }
+
+          if (allocate_failed) {
+            LOG(ERROR) << "Beam strict scheduling allocation failed. "
+                       << "request_id=" << request->request_id()
+                       << ", beam=" << request->check_beam_search();
+            queue->pop_top();
+            if (fail_preempted_pd_decode(
+                    request, state, /*requester=*/nullptr, "beam_allocate")) {
+              ++budget.num_preempted_requests;
+              continue;
+            }
+            state.kv_cache_manager->deallocate(request.get());
+            request->set_preempted(PreemptionReason::BEAM_ALLOCATE_FAILED);
+            mark_dp_waiting(request, state);
+            state.prefill_queue.push(request);
             continue;
           }
-          state.kv_cache_manager->deallocate(request.get());
-          request->set_preempted(PreemptionReason::BEAM_ALLOCATE_FAILED);
-          mark_dp_waiting(request, state);
-          state.prefill_queue.push(request);
-          continue;
-        }
 
-        if (options_.enable_latency_aware_schedule() &&
-            !(options_.instance_role().has_value() &&
-              options_.instance_role().value() == InstanceRole::PREFILL)) {
-          for (auto* sequence : candidate_sequences) {
-            allocated_estimate_latency +=
-                state.profile_manager->predict_step_time(sequence, false);
+          if (options_.enable_latency_aware_schedule() &&
+              !(options_.instance_role().has_value() &&
+                options_.instance_role().value() == InstanceRole::PREFILL)) {
+            for (auto* sequence : candidate_sequences) {
+              allocated_estimate_latency +=
+                  state.profile_manager->predict_step_time(sequence, false);
+            }
           }
         }
-      }
-    } else {
-      // Non-beam-search decode path.
-      for (auto& sequence : request->sequences()) {
-        if (sequence->finished()) {
-          continue;
-        }
-        const bool is_prefill = sequence->is_prefill_stage();
-        const bool started_empty = is_prefill && !sequence->has_any_blocks();
-        const size_t remaining_tokens =
-            budget.remaining_token_budget - allocated_tokens;
-        size_t num_tokens = state.min_speculative_tokens_required + 1;
-        if (is_prefill) {
-          allocate_shared_blocks_for(sequence.get(), state);
-          num_tokens = std::min(
-              compute_prefill_tokens(sequence.get(), remaining_tokens, state),
-              sequence->num_need_compute_tokens());
-        }
-        if (num_tokens == 0 || num_tokens > remaining_tokens ||
-            allocated_seqs >= budget.remaining_seq_budget) {
-          if (started_empty && sequence->has_any_blocks()) {
-            sequence->reset();
+      } else {
+        // Non-beam-search decode path.
+        for (auto& sequence : request->sequences()) {
+          if (sequence->finished()) {
+            continue;
           }
-          has_enough_budget = false;
-          break;
-        }
-        double seq_estimate_latency = 0;
-        if (options_.enable_latency_aware_schedule() &&
-            !(options_.instance_role().has_value() &&
-              options_.instance_role().value() == InstanceRole::PREFILL)) {
-          seq_estimate_latency =
-              is_prefill ? state.profile_manager->predict_step_time(
-                               sequence->kv_cache_tokens_num() + num_tokens,
-                               sequence->kv_cache_tokens_num(),
-                               false)
-                         : state.profile_manager->predict_step_time(
-                               sequence.get(), false);
-          if (budget.estimate_latency + allocated_estimate_latency +
-                  seq_estimate_latency >
-              budget.latency_budget) {
+          const bool is_prefill = sequence->is_prefill_stage();
+          const bool started_empty = is_prefill && !sequence->has_any_blocks();
+          const size_t remaining_tokens =
+              budget.remaining_token_budget - allocated_tokens;
+          size_t num_tokens = state.min_speculative_tokens_required + 1;
+          if (is_prefill) {
+            allocate_shared_blocks_for(sequence.get(), state);
+            num_tokens = std::min(
+                compute_prefill_tokens(sequence.get(), remaining_tokens, state),
+                sequence->num_need_compute_tokens());
+          }
+          if (num_tokens == 0 || num_tokens > remaining_tokens ||
+              allocated_seqs >= budget.remaining_seq_budget) {
             if (started_empty && sequence->has_any_blocks()) {
               sequence->reset();
             }
             has_enough_budget = false;
             break;
           }
-        }
-        PrefillAllocation allocation = PrefillAllocation::ALLOCATED;
-        if (is_prefill) {
-          allocation = allocate_for_prefill(sequence.get(),
-                                            num_tokens,
-                                            &num_tokens,
-                                            state,
-                                            /*skip_shared=*/true);
-        } else if (!state.kv_cache_manager->allocate(
-                       sequence.get(),
-                       sequence->num_tokens() +
-                           state.min_speculative_tokens_required)) {
-          allocation = PrefillAllocation::NO_BLOCKS;
-        }
-        if (allocation == PrefillAllocation::WAIT_EMBEDDING) {
-          // Every live request in the decode queue has the embeddings
-          // needed by any sibling still in prefill.
-          terminal = collect_terminal(request, state, finished);
-          CHECK(terminal) << "decode queue prefill waits for input, "
-                          << "request_id=" << request->request_id();
-          break;
-        }
-        if (allocation == PrefillAllocation::NO_BLOCKS) {
-          allocation_trigger =
-              is_prefill ? "prefill_allocate" : "decode_allocate";
-          if (started_empty && sequence->has_any_blocks()) {
-            sequence->reset();
+          double seq_estimate_latency = 0;
+          if (options_.enable_latency_aware_schedule() &&
+              !(options_.instance_role().has_value() &&
+                options_.instance_role().value() == InstanceRole::PREFILL)) {
+            seq_estimate_latency =
+                is_prefill ? state.profile_manager->predict_step_time(
+                                 sequence->kv_cache_tokens_num() + num_tokens,
+                                 sequence->kv_cache_tokens_num(),
+                                 false)
+                           : state.profile_manager->predict_step_time(
+                                 sequence.get(), false);
+            if (budget.estimate_latency + allocated_estimate_latency +
+                    seq_estimate_latency >
+                budget.latency_budget) {
+              if (started_empty && sequence->has_any_blocks()) {
+                sequence->reset();
+              }
+              has_enough_budget = false;
+              break;
+            }
           }
-          has_enough_blocks = false;
-          break;
+          PrefillAllocation allocation = PrefillAllocation::ALLOCATED;
+          if (is_prefill) {
+            allocation = allocate_for_prefill(sequence.get(),
+                                              num_tokens,
+                                              &num_tokens,
+                                              state,
+                                              /*skip_shared=*/true);
+          } else if (!state.kv_cache_manager->allocate(
+                         sequence.get(),
+                         sequence->num_tokens() +
+                             state.min_speculative_tokens_required)) {
+            allocation = PrefillAllocation::NO_BLOCKS;
+          }
+          if (allocation == PrefillAllocation::WAIT_EMBEDDING) {
+            // Every live request in the decode queue has the embeddings
+            // needed by any sibling still in prefill.
+            terminal = collect_terminal(request, state, finished);
+            CHECK(terminal) << "decode queue prefill waits for input, "
+                            << "request_id=" << request->request_id();
+            break;
+          }
+          if (allocation == PrefillAllocation::NO_BLOCKS) {
+            allocation_trigger =
+                is_prefill ? "prefill_allocate" : "decode_allocate";
+            if (started_empty && sequence->has_any_blocks()) {
+              sequence->reset();
+            }
+            has_enough_blocks = false;
+            break;
+          }
+          if (sequence->if_cache_block_for_prefill()) {
+            state.kv_cache_manager->cache(sequence.get());
+          }
+          allocated_tokens += num_tokens;
+          allocated_seqs += 1;
+          allocated_estimate_latency += seq_estimate_latency;
+          candidate_sequences.emplace_back(sequence.get());
+          candidate_token_budgets.emplace_back(num_tokens);
         }
-        if (sequence->if_cache_block_for_prefill()) {
-          state.kv_cache_manager->cache(sequence.get());
+      }
+
+      if (terminal) {
+        queue->pop_top();
+        continue;
+      }
+      if (has_enough_budget && has_enough_blocks) {
+        if (blocked_decode_.lock() == request) {
+          blocked_decode_.reset();
         }
-        allocated_tokens += num_tokens;
-        allocated_seqs += 1;
-        allocated_estimate_latency += seq_estimate_latency;
-        candidate_sequences.emplace_back(sequence.get());
-        candidate_token_budgets.emplace_back(num_tokens);
+        queue->pop_top();
+        request->record_first_batched_time();
+        request->mark_first_scheduled(state.scheduled_timestamp);
+        state.running_requests.emplace_back(request);
+        if (long_isolate_thresh > 0 && batch_polarity > 0) {
+          admitted_any_long = true;
+        }
+        mark_dp_running(request, state);
+        if (gate.enabled) {
+          const uint64_t admitted_aid =
+              !request->sequences().empty() && request->sequences()[0]
+                  ? request->sequences()[0]->adapter_id()
+                  : 0;
+          gate.record_admit(admitted_aid);
+        }
+        state.running_sequences.insert(state.running_sequences.end(),
+                                       candidate_sequences.begin(),
+                                       candidate_sequences.end());
+        state.running_sequences_budgets.insert(
+            state.running_sequences_budgets.end(),
+            candidate_token_budgets.begin(),
+            candidate_token_budgets.end());
+        budget.remaining_token_budget -= allocated_tokens;
+        budget.remaining_seq_budget -= allocated_seqs;
+        budget.estimate_latency += allocated_estimate_latency;
+        continue;
       }
-    }
 
-    if (terminal) {
-      queue->pop_top();
-      continue;
-    }
-    if (has_enough_budget && has_enough_blocks) {
-      if (blocked_decode_.lock() == request) {
-        blocked_decode_.reset();
+      budget.candidate_exceeded_budget |= !has_enough_budget;
+      budget.candidate_lacked_blocks |= !has_enough_blocks;
+      // Budget exhausted: partial schedule or fail.
+      if (!has_enough_budget) {
+        // handle_abnormal_decode_request commits a partial schedule when
+        // candidate sequences exist; count that request as admitted.
+        if (gate.enabled && !candidate_sequences.empty() &&
+            !request->check_beam_search()) {
+          const uint64_t admitted_aid =
+              !request->sequences().empty() && request->sequences()[0]
+                  ? request->sequences()[0]->adapter_id()
+                  : 0;
+          gate.record_admit(admitted_aid);
+        }
+        handle_abnormal_decode_request(queue,
+                                       state,
+                                       budget,
+                                       request,
+                                       candidate_sequences,
+                                       candidate_token_budgets,
+                                       allocated_tokens,
+                                       allocated_seqs,
+                                       allocated_estimate_latency,
+                                       /*budget_exhausted=*/true);
+        break;
       }
-      queue->pop_top();
-      request->record_first_batched_time();
-      request->mark_first_scheduled(state.scheduled_timestamp);
-      state.running_requests.emplace_back(request);
-      mark_dp_running(request, state);
-      if (gate.enabled) {
-        const uint64_t admitted_aid =
-            !request->sequences().empty() && request->sequences()[0]
-                ? request->sequences()[0]->adapter_id()
-                : 0;
-        gate.record_admit(admitted_aid);
-      }
-      state.running_sequences.insert(state.running_sequences.end(),
-                                     candidate_sequences.begin(),
-                                     candidate_sequences.end());
-      state.running_sequences_budgets.insert(
-          state.running_sequences_budgets.end(),
-          candidate_token_budgets.begin(),
-          candidate_token_budgets.end());
-      budget.remaining_token_budget -= allocated_tokens;
-      budget.remaining_seq_budget -= allocated_seqs;
-      budget.estimate_latency += allocated_estimate_latency;
-      continue;
-    }
 
-    budget.candidate_exceeded_budget |= !has_enough_budget;
-    budget.candidate_lacked_blocks |= !has_enough_blocks;
-    // Budget exhausted: partial schedule or fail.
-    if (!has_enough_budget) {
-      // handle_abnormal_decode_request commits a partial schedule when
-      // candidate sequences exist; count that request as admitted.
+      // Blocks exhausted: wait for an in-flight async release before selecting
+      // another victim. The released blocks remain unavailable until the
+      // transfer completes. The mark clears once the request gets its blocks.
+      blocked_decode_ = request;
+      if (state.pending_async_block_release()) {
+        return;
+      }
+
+      // First try preempting from chunk_queue (has KV blocks to free), then
+      // from the decode queue's lowest priority. A preempted in-flight restore
+      // goes back to the head of the restore queue to keep FIFO order.
+      if (!has_enough_blocks && !state.chunk_queue.empty()) {
+        std::shared_ptr<Request> request_to_preempt = state.chunk_queue.back();
+        ++budget.num_preempted_requests;
+        state.chunk_queue.pop_back();
+        requeue_preempted(
+            request_to_preempt, state, request.get(), allocation_trigger);
+        if (state.pending_async_block_release()) {
+          return;
+        }
+        continue;
+      }
+      if (!has_enough_blocks && queue->size() > 1) {
+        std::shared_ptr<Request> request_to_preempt = queue->back();
+        if (request_to_preempt.get() != request.get()) {
+          ++budget.num_preempted_requests;
+          queue->pop_back();
+          requeue_preempted(
+              request_to_preempt, state, request.get(), allocation_trigger);
+          if (state.pending_async_block_release()) {
+            return;
+          }
+          continue;
+        }
+      }
+
+      // Cannot preempt or single request left.
       if (gate.enabled && !candidate_sequences.empty() &&
           !request->check_beam_search()) {
         const uint64_t admitted_aid =
@@ -2063,65 +2323,33 @@ void SchedulerPolicy::schedule_decode_from_queue(
                                      allocated_tokens,
                                      allocated_seqs,
                                      allocated_estimate_latency,
-                                     /*budget_exhausted=*/true);
+                                     /*budget_exhausted=*/false);
       break;
     }
-
-    // Blocks exhausted: wait for an in-flight async release before selecting
-    // another victim. The released blocks remain unavailable until the
-    // transfer completes. The mark clears once the request gets its blocks.
-    blocked_decode_ = request;
-    if (state.pending_async_block_release()) {
-      return;
-    }
-
-    // First try preempting from chunk_queue (has KV blocks to free), then
-    // from the decode queue's lowest priority. A preempted in-flight restore
-    // goes back to the head of the restore queue to keep FIFO order.
-    if (!has_enough_blocks && !state.chunk_queue.empty()) {
-      std::shared_ptr<Request> request_to_preempt = state.chunk_queue.back();
-      ++budget.num_preempted_requests;
-      state.chunk_queue.pop_back();
-      requeue_preempted(
-          request_to_preempt, state, request.get(), allocation_trigger);
-      if (state.pending_async_block_release()) {
-        return;
+    if (forced_long_pass && !admitted_any_long &&
+        state.running_requests.size() == initial_running_reqs &&
+        !deferred.empty()) {
+      for (auto& r : deferred) {
+        queue->push(r);
       }
+      deferred.clear();
+      forced_long_pass = false;
+      batch_polarity = int8_t{-1};
+      long_decode_defer_streak_ = 0;
       continue;
     }
-    if (!has_enough_blocks && queue->size() > 1) {
-      std::shared_ptr<Request> request_to_preempt = queue->back();
-      if (request_to_preempt.get() != request.get()) {
-        ++budget.num_preempted_requests;
-        queue->pop_back();
-        requeue_preempted(
-            request_to_preempt, state, request.get(), allocation_trigger);
-        if (state.pending_async_block_release()) {
-          return;
-        }
-        continue;
+    if (forced_short_pass &&
+        state.running_requests.size() == initial_running_reqs &&
+        !deferred.empty()) {
+      for (auto& r : deferred) {
+        queue->push(r);
       }
+      deferred.clear();
+      forced_short_pass = false;
+      batch_polarity = int8_t{1};
+      deferred_any_long = false;
+      continue;
     }
-
-    // Cannot preempt or single request left.
-    if (gate.enabled && !candidate_sequences.empty() &&
-        !request->check_beam_search()) {
-      const uint64_t admitted_aid =
-          !request->sequences().empty() && request->sequences()[0]
-              ? request->sequences()[0]->adapter_id()
-              : 0;
-      gate.record_admit(admitted_aid);
-    }
-    handle_abnormal_decode_request(queue,
-                                   state,
-                                   budget,
-                                   request,
-                                   candidate_sequences,
-                                   candidate_token_budgets,
-                                   allocated_tokens,
-                                   allocated_seqs,
-                                   allocated_estimate_latency,
-                                   /*budget_exhausted=*/false);
     break;
   }
 

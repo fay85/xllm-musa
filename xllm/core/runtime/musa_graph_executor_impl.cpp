@@ -45,6 +45,7 @@ limitations under the License.
 #include "core/layers/musa/flashinfer_attention.h"
 #include "core/platform/cuda/device_capture_lock.h"
 #include "core/platform/device.h"
+#include "core/platform/musa/musa_watchdog_capture_guard.h"
 #include "core/platform/shared_vmm_allocator.h"
 #include "core/platform/vmm_torch_allocator.h"
 #include "core/runtime/decode_graph_bucket.h"
@@ -1279,6 +1280,7 @@ bool MusaGraph::capture(CausalLM* model,
         ffi_capture_stream_guard;
     ffi_capture_stream_guard.emplace(persistent_param_.device(),
                                      capture_stream_handle);
+    musa_capture_guard::ScopedGraphCaptureGuard watchdog_capture_guard;
     graph_.capture_begin(pool, musaStreamCaptureModeThreadLocal);
 
     xllm::kernel::musa::begin_ffi_alloc_replay(&recorded_ffi_allocs_);
@@ -1298,6 +1300,7 @@ bool MusaGraph::capture(CausalLM* model,
 
     // End graph capture
     graph_.capture_end();
+    watchdog_capture_guard.release();
     ffi_capture_stream_guard.reset();
     xllm::kernel::musa::end_ffi_alloc_replay();
     if (snapshot_linear_state) {

@@ -31,6 +31,9 @@ limitations under the License.
 #include "core/runtime/draft_model_spec_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/util/utils.h"
+#if defined(USE_MUSA)
+#include "core/runtime/dsv41_sample_verify_graph.h"
+#endif
 
 namespace xllm {
 
@@ -48,6 +51,9 @@ inline SamplingParameters make_draft_sampling_params(
   out.filter_mask = torch::Tensor();
   return out;
 }
+
+torch::Tensor cpu_int_vec_to_device(const std::vector<int32_t>& values,
+                                    const Device& device);
 
 }  // namespace dflash_detail
 
@@ -133,7 +139,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   void prepare_query_inputs(const ForwardInput& input,
                             ForwardInput& query_input);
   void prepare_validate_inputs(const ForwardInput& input,
-                               ForwardInput& validate_input);
+                               ForwardInput& validate_input,
+                               bool dsv41_tree_verify = false);
   std::optional<ForwardOutput> run_validate(const ForwardInput& input,
                                             ForwardInput& validate_input,
                                             ForwardOutput& draft_output,
@@ -146,6 +153,10 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   // draft's flat cache index (logical_block * kv_split + page_in_block).
   // No-op when the draft follows the target's kv_split sharding.
   void expand_draft_block_tables(ModelInputParams& input_params) const;
+
+  // Mirrors sampled tokens to rank 0 when configured so every rank commits
+  // the same prefix. No-op for a single rank.
+  void maybe_broadcast_spec_tokens(torch::Tensor& tokens);
 
   struct PendingContext {
     std::vector<int32_t> embedding_ids;
@@ -187,10 +198,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                : BatchForwardType::CHUNKED_PREFILL;
   }
 
-  // Mirrors sampled tokens to rank 0 under schedule-overlap so every rank
-  // commits the same prefix. No-op for a single rank.
-  void maybe_broadcast_spec_tokens(torch::Tensor& tokens);
-
   void update_decode_step_input(
       ForwardInput& input,
       const std::vector<EmbeddingCache::DecodeState>& last_states) const;
@@ -221,6 +228,103 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   int64_t expected_context_hidden_size_ = 0;
 
   bool uses_block_parallel_draft_decode() const;
+
+  // Backend-isolated DeepSeek-V4.1 MUSA speculative helpers (implemented in
+  // dflash/musa_dsv41_spec_ops.cpp; no-op stubs in
+  // dflash/default_dsv41_spec_ops.cpp).
+  bool use_single_stream_spec_prepare() const;
+  bool should_use_cache_only_prefill(const ForwardInput& input) const;
+  bool should_skip_unused_dsv41_embedding_cache() const;
+  bool try_narrow_dsv41_prefill_context_tail(
+      const ForwardInput& processed_target_input,
+      const torch::Tensor& embeddings,
+      const torch::Tensor& restore_index,
+      const torch::Tensor& draft_context_rows,
+      int64_t& full_prefill_tokens,
+      bool& is_compact_prefill_tail,
+      torch::Tensor& wkv_emb,
+      torch::Tensor& wkv_pos,
+      torch::Tensor& context_cache_slots);
+  void maybe_remap_prefill_bootstrap_idxes(
+      bool is_compact_prefill_tail,
+      const ModelInputParams& params,
+      int64_t embeddings_rows,
+      torch::Tensor& selected_for_bootstrap) const;
+  bool should_use_per_request_spec_verify(const ForwardInput& input,
+                                          bool dsv41_tree_verify) const;
+  void strip_redundant_penalty_history_for_validate(
+      ForwardInput& prepared_input) const;
+  bool should_expand_dsv41_verify_sampling(
+      const ForwardInput& validate_input) const;
+  bool try_fast_dspark_query_prepare(const ForwardInput& input,
+                                     ForwardInput& query_input) const;
+  void configure_deferred_sample_verify_gate(
+      const ForwardInput& input,
+      ForwardInput& validate_input,
+      const ForwardOutput& draft_output,
+      const torch::Tensor& draft_token_ids,
+      int64_t num_sequences,
+      int64_t num_verify_tokens,
+      bool async_output,
+      bool has_json_states) const;
+  bool try_run_dsv41_deferred_sample_verify(
+      const ForwardInput& input,
+      const ForwardInput& validate_input,
+      const ForwardOutput& draft_output,
+      const torch::Tensor& verify_draft_token_ids,
+      ForwardOutput& target_output,
+      int64_t num_sequences,
+      int64_t num_verify_tokens,
+      bool async_output,
+      bool has_json_states,
+      SampleOutput& val_output,
+      torch::Tensor& branch_wins);
+  void maybe_update_gpu_penalty_table_accepted(const SampleOutput& val_output,
+                                               int64_t num_sequences);
+  bool maybe_finish_dsv41_validate_output(const ForwardInput& validate_input,
+                                          SampleOutput& val_output,
+                                          const torch::Tensor& branch_wins,
+                                          int64_t num_sequences,
+                                          int64_t num_verify_tokens,
+                                          bool async_output);
+  bool try_stage_accepted_context_fast(
+      const torch::Tensor& flat_embeddings,
+      const std::vector<int64_t>& accepted_idxes,
+      const std::vector<int32_t>& positions,
+      const std::vector<int32_t>& new_cache_slots,
+      int64_t batch_size,
+      torch::Tensor& context_hidden,
+      torch::Tensor& positions_device,
+      torch::Tensor& new_cache_slots_device);
+
+#if defined(USE_MUSA)
+  struct AcceptedCtxPinRing final {
+    torch::Tensor idx_slots[8];
+    torch::Tensor ps_slots[8];
+    uint32_t seq = 0;
+  };
+  bool can_preslice_tp8_verify_hidden(const torch::Tensor& hidden,
+                                      int64_t rows) const;
+  torch::Tensor preslice_tp8_verify_embeddings(
+      const torch::Tensor& target_hidden,
+      int64_t num_sequences,
+      int64_t num_verify_tokens,
+      const torch::Tensor& flat_rows = torch::Tensor(),
+      bool clone_fallback = true,
+      bool allow_preslice = true) const;
+  torch::Tensor prepare_gpu_penalty_table_for_step(const SamplingParameters& sp,
+                                                   int64_t batch_size,
+                                                   int64_t v_local,
+                                                   int64_t vocab_offset,
+                                                   const torch::Device& dev);
+  DeepseekV41SampleVerifyGraph sample_verify_graph_;
+  bool last_step_deferred_emb_copy_ = false;
+  torch::Tensor penalty_table_;
+  torch::Tensor last_step_penalty_slots_dev_;
+  torch::Tensor next_tokens_pin_;
+  torch::Tensor branch_wins_pin_;
+  AcceptedCtxPinRing accepted_ctx_pin_ring_;
+#endif
 
  private:
   int32_t draft_query_width_ = 0;

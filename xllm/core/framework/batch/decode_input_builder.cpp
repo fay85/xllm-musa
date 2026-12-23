@@ -19,10 +19,12 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <utility>
 
 #include "core/framework/model/model_input_params.h"
+#include "core/framework/model/musa_pinned_staging.h"
 #include "core/runtime/forward_params.h"
 #include "core/util/seq_lens.h"
 #include "core/util/tensor_helper.h"
@@ -699,6 +701,15 @@ void set_token_position_tensors(ForwardInput& input,
                                 const std::vector<int32_t>& positions) {
   input.runtime_.input_host_buffer_has_layout = false;
   input.runtime_.device_tensors_ready = false;
+  if (musa_pinned_staging::try_stage_packed_int32_pair(token_ids,
+                                                       positions,
+                                                       input.token_ids_host,
+                                                       input.positions_host,
+                                                       input.token_ids,
+                                                       input.positions)) {
+    input.runtime_.device_tensors_ready = true;
+    return;
+  }
   input.token_ids_host = make_pinned_cpu_tensor(token_ids);
   input.positions_host = make_pinned_cpu_tensor(positions);
   input.token_ids =

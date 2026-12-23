@@ -118,10 +118,13 @@ bool supports_block_diffusion_draft(std::string_view algorithm,
             util::is_deepseek_v41_model_type(model_type));
   }
   if (Platform::is_musa()) {
-    return SpeculativeConfig::is_dflash2_algorithm(algorithm) &&
-           model_type == "qwen3" &&
-           ModelConfig::is_python_v2_model_impl(
-               ModelConfig::get_instance().model_impl());
+    const bool is_python_v2 = ModelConfig::is_python_v2_model_impl(
+        ModelConfig::get_instance().model_impl());
+    return is_python_v2 &&
+           ((SpeculativeConfig::is_dspark_algorithm(algorithm) &&
+             util::is_deepseek_v41_model_type(model_type)) ||
+            (SpeculativeConfig::is_dflash2_algorithm(algorithm) &&
+             model_type == "qwen3"));
   }
   return false;
 }

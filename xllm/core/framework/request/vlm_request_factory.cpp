@@ -490,7 +490,13 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
     return nullptr;
   }
 
-  const int32_t max_context_len = model_args_->max_position_embeddings();
+  int32_t max_context_len = model_args_->max_position_embeddings();
+#if defined(USE_MUSA)
+  if (util::is_deepseek_v41_model_type(model_args_->model_type())) {
+    constexpr int32_t kDsv41RopeMaxPos = 163840;
+    max_context_len = std::min(max_context_len, kDsv41RopeMaxPos);
+  }
+#endif
   int32_t prompt_token_limit = max_context_len;
   if (!options_->enable_chunked_prefill()) {
     prompt_token_limit =

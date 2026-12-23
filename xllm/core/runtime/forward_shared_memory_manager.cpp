@@ -14,6 +14,9 @@ limitations under the License.
 #include "forward_shared_memory_manager.h"
 
 #include <gflags/gflags.h>
+#if defined(USE_MUSA) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/scheduler_config.h"
 #if defined(USE_MUSA)
 #include "core/layers/common/attention_metadata_builder.h"
 #include "layers/common/attention_metadata.h"
@@ -110,8 +114,7 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // self-description), so the tag MUST bump with every descriptor change --
 // a mixed-version master/worker pair now fails this check loudly instead of
 // misparsing the tail of every TransferKVInfo.
-// v3: embedding.engram_history follows extra_token_ids and precedes the
-// root and embedding mtp_shifted_token_ids tensors.
+// v3: embedding.engram_history follows extra_token_ids.
 // v4: V4.1 request lookback ids precede extra_token_ids and engram_history.
 // v5: per-seq adapter_ids follows execution_batch.is_prefilling in the
 // descriptor section (multi-tenant LoRA routing).
@@ -146,7 +149,8 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // v21: explicit default KV attention selection.
 // v22: each PD transfer declares whether its SWA group is replicated.
 // v23: remove precomputed MTP shift tensors.
-constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000017ULL;
+// v24: add local suffix tokens, split MMData arena, and sampling penalties.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000018ULL;
 
 // The forward output payload is also a hard-coded field list with no length
 // self-description. Tag its head and carry the payload length so a reader
@@ -171,6 +175,7 @@ struct RawInputLayoutHeader final {
   uint64_t descriptor_bytes = 0;
   uint64_t tensor_arena_offset = 0;
   uint64_t tensor_arena_bytes = 0;
+  uint64_t device_tensor_arena_bytes = 0;
 };
 
 struct RawInputSectionCursor final {
@@ -181,6 +186,7 @@ struct RawInputSectionCursor final {
 struct RawInputSerializeContext final {
   RawInputSectionCursor descriptor;
   RawInputSectionCursor tensor_arena;
+  uint64_t device_tensor_arena_bytes = 0;
 };
 
 inline size_t get_string_size(const std::string& str) {
@@ -977,6 +983,7 @@ struct ReadContext final {
   const char* tensor_cursor;
   DeviceBufferSession* device_session = nullptr;
   const char* descriptor_end = nullptr;
+  bool host_buffer_pinned = true;
 };
 
 inline bool has_device_buffer(const ReadContext& context) {
@@ -1194,7 +1201,7 @@ inline void read_tensor(ReadContext& context,
         torch::TensorOptions()
             .dtype(meta.dtype)
             .device(torch::kCPU)
-            .pinned_memory(true));
+            .pinned_memory(context.host_buffer_pinned));
   }
   advance_tensor_cursors(context,
                          get_aligned_tensor_arena_bytes(meta.data_bytes));
@@ -1215,7 +1222,7 @@ inline void read_tensor_and_host(ReadContext& context,
       torch::TensorOptions()
           .dtype(meta.dtype)
           .device(torch::kCPU)
-          .pinned_memory(true));
+          .pinned_memory(context.host_buffer_pinned));
   if (has_device_buffer(context)) {
     tensor = materialize_tensor_from_current_cursor(
         meta, *context.device_session, stream);
@@ -1332,7 +1339,7 @@ inline void read_tensor_and_vector(ReadContext& context,
         torch::TensorOptions()
             .dtype(meta.dtype)
             .device(torch::kCPU)
-            .pinned_memory(true));
+            .pinned_memory(context.host_buffer_pinned));
   }
   if (meta.data_bytes > 0) {
     std::memcpy(vec.data(), context.tensor_cursor, meta.data_bytes);
@@ -1975,16 +1982,47 @@ inline void initialize_device_buffer_session(ReadContext& context,
       existing_host_buffer.data_ptr() == payload_base &&
       existing_host_buffer.is_pinned();
   if (!can_reuse_payload) {
-    auto host_buffer = torch::empty({static_cast<int64_t>(payload_size)},
-                                    torch::TensorOptions()
-                                        .dtype(torch::kUInt8)
-                                        .device(torch::kCPU)
-                                        .pinned_memory(/*pinned_memory=*/true));
+    torch::Tensor host_buffer;
+#if defined(USE_MUSA)
+    // Generic MUSA optimization: reuse a 4-slot thread-local pinned staging
+    // ring for all MUSA models. Safe because deserialize_forward_input_payload
+    // synchronizes in finalize_device_buffer_session before returning and we
+    // require use_count() == 1 before reusing a slot.
+    static thread_local torch::Tensor pin_ring[4];
+    static thread_local uint32_t pin_index = 0;
+    torch::Tensor& backing = pin_ring[pin_index++ & 3u];
+    const bool can_reuse_ring =
+        stream != nullptr && payload_size <= (32ULL << 20) &&
+        (!backing.defined() || backing.storage().use_count() == 1);
+    if (can_reuse_ring) {
+      if (!backing.defined() ||
+          static_cast<uint64_t>(backing.numel()) < payload_size) {
+        uint64_t capacity = 262144ULL;
+        while (capacity < payload_size) {
+          capacity <<= 1;
+        }
+        backing = torch::empty({static_cast<int64_t>(capacity)},
+                               torch::TensorOptions()
+                                   .dtype(torch::kUInt8)
+                                   .device(torch::kCPU)
+                                   .pinned_memory(/*pinned_memory=*/true));
+      }
+      host_buffer = backing.narrow(0, 0, static_cast<int64_t>(payload_size));
+    }
+#endif
+    if (!host_buffer.defined()) {
+      host_buffer = torch::empty({static_cast<int64_t>(payload_size)},
+                                 torch::TensorOptions()
+                                     .dtype(torch::kUInt8)
+                                     .device(torch::kCPU)
+                                     .pinned_memory(/*pinned_memory=*/true));
+    }
     std::memcpy(host_buffer.data_ptr(), payload_base, payload_size);
     forward_input.runtime_.input_host_buffer = std::move(host_buffer);
   }
   const torch::Tensor& host_input_buffer =
       forward_input.runtime_.input_host_buffer;
+  context.host_buffer_pinned = host_input_buffer.is_pinned();
   context.tensor_cursor =
       static_cast<const char*>(host_input_buffer.data_ptr()) +
       tensor_arena_offset;
@@ -2054,7 +2092,8 @@ inline void deserialize_forward_input_payload(
     Stream* stream,
     bool materialize_device_buffer = true,
     bool stabilize_dit_host_tensors = false,
-    bool non_blocking_device_upload = false) {
+    bool non_blocking_device_upload = false,
+    bool allow_zero_copy_host_mm = false) {
   const char* payload_base = buffer;
   // Bound the payload before the first field: read_data() does not check.
   CHECK_GE(buffer_size, sizeof(RawInputLayoutHeader))
@@ -2067,6 +2106,7 @@ inline void deserialize_forward_input_payload(
   read_data(buffer, layout.descriptor_bytes);
   read_data(buffer, layout.tensor_arena_offset);
   read_data(buffer, layout.tensor_arena_bytes);
+  read_data(buffer, layout.device_tensor_arena_bytes);
   // Bound each term by subtraction: untrusted header fields must not wrap these
   // checks before the pointer arithmetic below consumes them.
   CHECK_LE(layout.descriptor_bytes, buffer_size - sizeof(RawInputLayoutHeader))
@@ -2078,8 +2118,23 @@ inline void deserialize_forward_input_payload(
       << "raw input tensor arena offset overflow";
   CHECK_LE(layout.tensor_arena_bytes, buffer_size - layout.tensor_arena_offset)
       << "raw input layout overflow";
+  CHECK_LE(layout.device_tensor_arena_bytes, layout.tensor_arena_bytes)
+      << "raw input device tensor arena overflow";
   CHECK_EQ(layout.tensor_arena_offset % kRawInputTensorArenaAlignment, 0)
       << "raw input tensor arena offset is not aligned";
+
+#if defined(USE_MUSA)
+  const bool split_host_mm =
+      allow_zero_copy_host_mm && !non_blocking_device_upload &&
+      layout.device_tensor_arena_bytes < layout.tensor_arena_bytes;
+#else
+  (void)allow_zero_copy_host_mm;
+  constexpr bool split_host_mm = false;
+#endif
+  const uint64_t device_payload_size =
+      split_host_mm
+          ? (layout.tensor_arena_offset + layout.device_tensor_arena_bytes)
+          : buffer_size;
 
   DeviceBufferSession device_session;
   const char* descriptor_base = buffer;
@@ -2092,7 +2147,7 @@ inline void deserialize_forward_input_payload(
                                    forward_input,
                                    device,
                                    payload_base,
-                                   buffer_size,
+                                   device_payload_size,
                                    layout.tensor_arena_offset,
                                    stream,
                                    materialize_device_buffer,
@@ -2173,6 +2228,7 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.embedding.engram_lookback_token_ids);
   read_vector(context, input_params.embedding.extra_token_ids);
   read_vector(context, input_params.embedding.engram_history);
+  read_vector(context, input_params.embedding.local_suffix_draft_tokens);
   read_vector(context, input_params.embedding.mtp_bootstrap_row_idxes);
   read_tensor(context, input_params.embedding.mtp_bootstrap_embeddings, stream);
   read_swap_blocks(context, input_params.block_copy.swap_blocks);
@@ -2181,7 +2237,6 @@ inline void deserialize_forward_input_payload(
   read_tensor(context, input_params.block_copy.src_block_indices, stream);
   read_tensor(context, input_params.block_copy.dst_block_indices, stream);
   read_tensor(context, input_params.block_copy.cum_sum, stream);
-  read_mm_batch_data(context, input_params.multimodal.mm_data);
   read_tensor_and_vector(context,
                          input_params.attention.device.kv_cache_tokens_nums,
                          input_params.attention.host.kv_cache_tokens_nums,
@@ -2205,6 +2260,8 @@ inline void deserialize_forward_input_payload(
     read_tensor(context, sampling_params.unique_token_ids, stream);
     read_tensor(context, sampling_params.unique_token_counts, stream);
     read_tensor(context, sampling_params.unique_token_ids_lens, stream);
+    read_tensor(context, sampling_params.penalty_slot_ids, stream);
+    read_tensor(context, sampling_params.penalty_init_mask, stream);
     read_tensor(context, sampling_params.sample_idxes, stream);
     read_tensor(context, sampling_params.do_sample, stream);
     read_data(context, sampling_params.sampling_mode);
@@ -2212,6 +2269,8 @@ inline void deserialize_forward_input_payload(
     read_data(context, sampling_params.max_top_logprobs);
     read_data(context, sampling_params.num_return_sequences);
     read_data(context, sampling_params.use_beam_search);
+    read_data(context, sampling_params.max_top_k);
+    read_data(context, sampling_params.all_valid_small_topk);
   }
   // Encoder chunks need their mode even when no token is selected for sampling.
   read_data(context, forward_input.sampling_params.is_embeddings);
@@ -2357,6 +2416,16 @@ inline void deserialize_forward_input_payload(
     read_dit_forward_input(
         context, dit_forward_input, stabilize_dit_host_tensors);
   }
+
+  if (split_host_mm) {
+    // Zero-copy host-only MMData directly from SHM (avoids 8x GPU DMA of
+    // pixel_values).
+    context.device_session = nullptr;
+    context.tensor_cursor = payload_base + layout.tensor_arena_offset +
+                            layout.device_tensor_arena_bytes;
+    context.host_buffer_pinned = false;
+  }
+  read_mm_batch_data(context, input_params.multimodal.mm_data);
 
   finalize_device_buffer_session(device_session, stream);
   forward_input.runtime_.input_host_buffer_has_layout = true;
@@ -2839,6 +2908,8 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor, input_params.embedding.extra_token_ids);
   write_vector(context.descriptor, input_params.embedding.engram_history);
   write_vector(context.descriptor,
+               input_params.embedding.local_suffix_draft_tokens);
+  write_vector(context.descriptor,
                input_params.embedding.mtp_bootstrap_row_idxes);
   write_tensor(context, input_params.embedding.mtp_bootstrap_embeddings);
   write_swap_blocks(context, input_params.block_copy.swap_blocks);
@@ -2847,7 +2918,6 @@ inline void serialize_forward_input_sections(
   write_tensor(context, input_params.block_copy.src_block_indices);
   write_tensor(context, input_params.block_copy.dst_block_indices);
   write_tensor(context, input_params.block_copy.cum_sum);
-  write_mm_batch_data(context, input_params.multimodal.mm_data);
   write_host_vector_or_tensor(
       context,
       input_params.attention.host.kv_cache_tokens_nums,
@@ -2873,6 +2943,8 @@ inline void serialize_forward_input_sections(
     write_tensor(context, sampling_params.unique_token_ids);
     write_tensor(context, sampling_params.unique_token_counts);
     write_tensor(context, sampling_params.unique_token_ids_lens);
+    write_tensor(context, sampling_params.penalty_slot_ids);
+    write_tensor(context, sampling_params.penalty_init_mask);
     write_tensor(context, sampling_params.sample_idxes);
     write_tensor(context, sampling_params.do_sample);
     write_data(context.descriptor, sampling_params.sampling_mode);
@@ -2880,6 +2952,8 @@ inline void serialize_forward_input_sections(
     write_data(context.descriptor, sampling_params.max_top_logprobs);
     write_data(context.descriptor, sampling_params.num_return_sequences);
     write_data(context.descriptor, sampling_params.use_beam_search);
+    write_data(context.descriptor, sampling_params.max_top_k);
+    write_data(context.descriptor, sampling_params.all_valid_small_topk);
   }
 
   write_data(context.descriptor, sampling_params.is_embeddings);
@@ -2923,6 +2997,8 @@ inline void serialize_forward_input_sections(
   if (has_dit_forward_input) {
     write_dit_forward_input(context, *input_params.dit_forward_input);
   }
+  context.device_tensor_arena_bytes = context.tensor_arena.size;
+  write_mm_batch_data(context, input_params.multimodal.mm_data);
 }
 
 inline RawInputLayoutHeader calculate_forward_input_layout(
@@ -2935,7 +3011,8 @@ inline RawInputLayoutHeader calculate_forward_input_layout(
   return RawInputLayoutHeader{kRawInputFormatTag,
                               context.descriptor.size,
                               tensor_arena_offset,
-                              context.tensor_arena.size};
+                              context.tensor_arena.size,
+                              context.device_tensor_arena_bytes};
 }
 
 inline void serialize_forward_input(const ForwardInput& input,
@@ -2946,15 +3023,18 @@ inline void serialize_forward_input(const ForwardInput& input,
   write_data(buffer, layout.descriptor_bytes);
   write_data(buffer, layout.tensor_arena_offset);
   write_data(buffer, layout.tensor_arena_bytes);
+  write_data(buffer, layout.device_tensor_arena_bytes);
 
   RawInputSerializeContext context{
-      {buffer, 0}, {payload_base + layout.tensor_arena_offset, 0}};
+      {buffer, 0}, {payload_base + layout.tensor_arena_offset, 0}, 0};
   serialize_forward_input_sections(input, context);
 
   CHECK_EQ(context.descriptor.size, layout.descriptor_bytes)
       << "forward input descriptor size mismatch";
   CHECK_EQ(context.tensor_arena.size, layout.tensor_arena_bytes)
       << "forward input tensor arena size mismatch";
+  CHECK_EQ(context.device_tensor_arena_bytes, layout.device_tensor_arena_bytes)
+      << "forward input device tensor arena size mismatch";
 
   const uint64_t padding_bytes =
       layout.tensor_arena_offset -
@@ -3313,6 +3393,13 @@ bool ForwardSharedMemoryManager::input_read(
     const torch::Device& device,
     InputDeviceMaterializationPolicy policy,
     const std::atomic<bool>* stop_requested) {
+#if defined(USE_MUSA)
+  constexpr int64_t kMusaShmSpinUs = 80000;
+  bool spinning = true;
+  const auto spin_deadline = std::chrono::steady_clock::now() +
+                             std::chrono::microseconds(kMusaShmSpinUs);
+  uint32_t spin_iters = 0;
+#endif
   while (true) {
     if (cancelled() ||
         (stop_requested && stop_requested->load(std::memory_order_relaxed))) {
@@ -3323,6 +3410,19 @@ bool ForwardSharedMemoryManager::input_read(
       std::atomic_thread_fence(std::memory_order_acquire);
       break;
     }
+#if defined(USE_MUSA)
+    if (spinning) {
+      if ((++spin_iters & 63u) == 0u &&
+          std::chrono::steady_clock::now() >= spin_deadline) {
+        spinning = false;
+      } else {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+        continue;
+      }
+    }
+#endif
     std::this_thread::sleep_for(std::chrono::nanoseconds(kNumWaitNanoseconds));
   }
 
@@ -3355,13 +3455,21 @@ bool ForwardSharedMemoryManager::input_read(
         static_cast<const char*>(input.runtime_.input_host_buffer.data_ptr());
   }
 #endif
+  // Zero-copy host MMData returns non-owning views into SHM; enable only when
+  // schedule overlap is off so the master cannot overwrite pixel_values while
+  // the previous step is still reading them on other MUSA VLMs (e.g. Qwen).
+  const bool allow_zero_copy_host_mm =
+      policy == InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ &&
+      !::xllm::SchedulerConfig::get_instance().enable_schedule_overlap();
   deserialize_forward_input_payload(data_ptr,
                                     total_size,
                                     input,
                                     device,
                                     stream_.get(),
                                     materialize_device_buffer,
-                                    /*stabilize_dit_host_tensors=*/true);
+                                    /*stabilize_dit_host_tensors=*/true,
+                                    /*non_blocking_device_upload=*/false,
+                                    allow_zero_copy_host_mm);
 
   return true;
 }
@@ -3453,7 +3561,15 @@ bool ForwardSharedMemoryManager::raw_output_read(
     RawForwardOutput& output,
     std::chrono::milliseconds timeout,
     const ForwardSharedMemoryManager* input_manager) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto start_tp = std::chrono::steady_clock::now();
+  const auto deadline = start_tp + timeout;
+#if defined(USE_MUSA)
+  constexpr int64_t kMusaShmSpinUs = 80000;
+  bool spinning = true;
+  const auto spin_deadline =
+      start_tp + std::chrono::microseconds(kMusaShmSpinUs);
+  uint32_t spin_iters = 0;
+#endif
   while (true) {
     if (cancelled() ||
         (input_manager != nullptr && input_manager->cancelled())) {
@@ -3464,6 +3580,26 @@ bool ForwardSharedMemoryManager::raw_output_read(
       std::atomic_thread_fence(std::memory_order_acquire);
       break;
     }
+#if defined(USE_MUSA)
+    if (spinning) {
+      if ((++spin_iters & 63u) == 0u) {
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp >= deadline) {
+          LOG(ERROR) << "Timed out waiting for worker shared memory output";
+          return false;
+        }
+        if (now_tp >= spin_deadline) {
+          spinning = false;
+        }
+      }
+      if (spinning) {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+        continue;
+      }
+    }
+#endif
     if (std::chrono::steady_clock::now() >= deadline) {
       LOG(ERROR) << "Timed out waiting for worker shared memory output";
       return false;

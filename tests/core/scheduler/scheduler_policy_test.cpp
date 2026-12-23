@@ -123,6 +123,9 @@ class FakeEngine : public Engine {
     return fake_block_manager_.get();
   }
   const ModelArgs& model_args() const override { return model_args_; }
+  void set_model_type(const std::string& model_type) {
+    model_args_.model_type(model_type);
+  }
   const TokenizerArgs& tokenizer_args() const { NOT_IMPLEMENTED(); }
   std::vector<int64_t> get_active_activation_memory() const { return {0}; }
   bool init() override { return true; }
@@ -3704,6 +3707,9 @@ class RestoreHarness final {
   }
 
   SchedulerState& state() { return state_; }
+  void set_model_type(const std::string& model_type) {
+    model_args_.model_type(model_type);
+  }
   DecodeAdmission& admission() { return admission_; }
   DequeQueue& decode_queue() { return decode_queue_; }
   DequeQueue& chunk_queue() { return chunk_queue_; }
@@ -5421,5 +5427,72 @@ TEST(SchedulerPolicyTest, ContextParallelSupportsChunkedEmbeddingReceive) {
   multi_node.nnodes(2);
   EXPECT_FALSE(supports_chunked_embedding_receive(chunked, multi_node));
 }
+
+#if defined(USE_MUSA)
+TEST(SchedulerPolicyTest, LongDecodeIsolationDefersThenAdmits) {
+  FakeEngine engine(/*num_blocks=*/72, /*block_size=*/1024);
+  engine.set_model_type("deepseek_v41");
+  auto options = create_scheduler_options(72, 1024, 0, 1024, 1);
+  PrefillFirstPolicy policy(BatchMode{.enable_chunked_prefill = true}, options);
+  RestoreHarness harness(engine.block_manager_pool(), options);
+  harness.set_model_type("deepseek_v41");
+
+  auto long_req =
+      generate_request({65600}, {8}, std::nullopt, std::nullopt, 131072)
+          .front();
+  auto short_req =
+      generate_request({128}, {8}, std::nullopt, std::nullopt, 131072).front();
+  for (const auto& req : {long_req, short_req}) {
+    Sequence* seq = req->sequences().front().get();
+    ASSERT_TRUE(engine.block_manager_pool()->allocate(seq));
+    seq->kv_state().set_kv_cache_tokens_num(seq->num_tokens());
+    seq->append_token(Token(1));
+  }
+
+  auto& st = harness.state();
+  auto clear_step = [&]() {
+    st.running_requests.clear();
+    st.running_sequences.clear();
+    st.running_sequences_budgets.clear();
+    while (!st.decode_queue.empty()) {
+      st.decode_queue.pop_top();
+    }
+  };
+  for (int32_t step = 0; step < 5; ++step) {
+    st.decode_queue.push(long_req, /*if_back=*/true);
+    st.decode_queue.push(short_req, /*if_back=*/true);
+    harness.schedule(policy, /*token_budget=*/1024);
+    ASSERT_EQ(st.running_requests.size(), 1u) << step;
+    EXPECT_EQ(st.running_requests.front(), short_req) << step;
+    clear_step();
+  }
+  st.decode_queue.push(long_req, /*if_back=*/true);
+  st.decode_queue.push(short_req, /*if_back=*/true);
+  harness.schedule(policy, /*token_budget=*/1024);
+  ASSERT_EQ(st.running_requests.size(), 1u);
+  EXPECT_EQ(st.running_requests.front(), long_req);
+  // Multi-cycle chunk/decode interleave must reset after each prefill chunk.
+  clear_step();
+  auto chunk_req =
+      generate_request({2048}, {4}, std::nullopt, std::nullopt, 65536).front();
+  PrefillFirstPolicy interleave(BatchMode{.enable_chunked_prefill = true},
+                                options);
+  st.chunk_queue.push(chunk_req, /*if_back=*/true);
+  st.decode_queue.push(short_req, /*if_back=*/true);
+  for (int32_t step = 0; step < 6; ++step) {
+    harness.schedule(interleave, /*token_budget=*/512);
+    const bool p = (step % 3 == 2);
+    EXPECT_EQ(st.last_step_prefill, p) << step;
+    ASSERT_EQ(st.running_requests.size(), 1u) << step;
+    EXPECT_EQ(st.running_requests.front(), p ? chunk_req : short_req) << step;
+    if (p) {
+      harness.advance();
+    }
+  }
+  for (const auto& req : {chunk_req, long_req, short_req}) {
+    engine.block_manager_pool()->deallocate(req.get());
+  }
+}
+#endif
 
 }  // namespace xllm

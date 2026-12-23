@@ -37,14 +37,20 @@ limitations under the License.
 #include "core/framework/model_loader.h"
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
+#include "core/framework/sampling/sampling_params.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/weight_streaming/weight_stream_runtime.h"
 #include "core/platform/platform.h"
+#include "core/util/env_var.h"
 #include "core/util/pybind_helper.h"
 #include "core/util/scope_guard.h"
 #include "core/util/utils.h"
 #include "models/llm/lora_bootstrap.h"
 #include "models/py_model_helper.h"
+
+#if defined(USE_MUSA)
+#include "core/framework/parallel_state/musa/dsv41_custom_all_reduce.h"
+#endif
 
 #if defined(USE_NPU)
 #include "core/framework/parallel_state/context_parallel_topology.h"
@@ -334,8 +340,14 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
     }
   }
 #endif
+  // The MUSA Python target and draft use Python TP and EP collectives.
+  const bool uses_musa_v41_python =
+      Platform::is_musa() &&
+      ModelConfig::is_python_v2_model_impl(
+          ModelConfig::get_instance().model_impl()) &&
+      util::is_deepseek_v41_family_model_type(model_args_.model_type());
   const bool uses_v41_python_collectives =
-      uses_v41_flashcomm1 || uses_v41_eplv2;
+      uses_v41_flashcomm1 || uses_v41_eplv2 || uses_musa_v41_python;
   const bool needs_python_process_group = !is_deepseek_v4 ||
                                           uses_v41_python_collectives ||
                                           dp_size_ > 1 || cp_size_ > 1;
@@ -632,6 +644,17 @@ py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
       SchedulerConfig::get_instance().max_seqs_per_batch();
   d["max_tokens_per_batch"] =
       SchedulerConfig::get_instance().max_tokens_per_batch();
+  if (util::is_deepseek_v41_model_type(model_args_.model_type())) {
+    d["dsv41_target_sparse_attention_path"] =
+        util::get_string_env("XLLM_DSV41_TARGET_MATE_SPARSE_SO");
+    d["dsv41_replicated_attention"] = true;
+    d["dsv41_engram_hash_state_path"] =
+        util::get_string_env("XLLM_DSV41_ENGRAM_HASH_STATE");
+  }
+  if (util::is_deepseek_v41_dspark_model_type(model_args_.model_type())) {
+    d["dspark_sparse_attention_path"] =
+        util::get_string_env("XLLM_DSV41_MATE_SPARSE_SO");
+  }
 #endif
   d["enable_disagg_pd"] = DisaggPDConfig::get_instance().enable_disagg_pd();
   d["instance_role"] = DisaggPDConfig::get_instance().instance_role();
@@ -868,12 +891,128 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
   return logits(hidden_states, seleted_idxes);
 }
 
+torch::Tensor PyCausalLM::greedy_tokens(const torch::Tensor& hidden_states,
+                                        const torch::Tensor& seleted_idxes,
+                                        torch::Tensor& out_hidden) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  if (!py::hasattr(py_model_, "project_greedy_tokens")) {
+    return torch::Tensor();
+  }
+  if (seleted_idxes.defined()) {
+    torch::Tensor idxes = seleted_idxes.to(
+        torch::dtype(torch::kLong).device(hidden_states.device()));
+    out_hidden = hidden_states.index_select(/*dim=*/0, idxes);
+  } else {
+    out_hidden = hidden_states;
+  }
+  PyCausalLM* previous_instance = PyCausalLM::active_instance();
+  PyCausalLM::set_active_instance(this);
+  class ActiveInstanceGuard final {
+   public:
+    explicit ActiveInstanceGuard(PyCausalLM* previous) : previous_(previous) {}
+    ~ActiveInstanceGuard() { PyCausalLM::set_active_instance(previous_); }
+
+   private:
+    PyCausalLM* previous_;
+  } instance_guard(previous_instance);
+  py::object out = py_model_.attr("project_greedy_tokens")(out_hidden);
+  if (out.is_none()) {
+    return torch::Tensor();
+  }
+  return out.cast<torch::Tensor>();
+}
+
+bool PyCausalLM::fast_topk_sample(const torch::Tensor& hidden_states,
+                                  const torch::Tensor& selected_idxes,
+                                  const SamplingParameters& sampling_params,
+                                  int64_t max_top_k,
+                                  torch::Tensor& out_hidden,
+                                  torch::Tensor& out_next_tokens,
+                                  torch::Tensor& out_sparse_ids,
+                                  torch::Tensor& out_sparse_probs) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  if (!py::hasattr(py_model_, "project_fast_topk_sample")) {
+    return false;
+  }
+  if (selected_idxes.defined()) {
+    torch::Tensor idxes = selected_idxes.to(
+        torch::dtype(torch::kLong).device(hidden_states.device()));
+    out_hidden = hidden_states.index_select(/*dim=*/0, idxes);
+  } else {
+    out_hidden = hidden_states;
+  }
+  PyCausalLM* previous_instance = PyCausalLM::active_instance();
+  PyCausalLM::set_active_instance(this);
+  class ActiveInstanceGuard final {
+   public:
+    explicit ActiveInstanceGuard(PyCausalLM* previous) : previous_(previous) {}
+    ~ActiveInstanceGuard() { PyCausalLM::set_active_instance(previous_); }
+
+   private:
+    PyCausalLM* previous_;
+  } instance_guard(previous_instance);
+  py::object out = py_model_.attr("project_fast_topk_sample")(
+      out_hidden,
+      max_top_k,
+      optional_tensor(sampling_params.unique_token_ids),
+      optional_tensor(sampling_params.unique_token_counts),
+      optional_tensor(sampling_params.unique_token_ids_lens),
+      optional_tensor(sampling_params.frequency_penalties),
+      optional_tensor(sampling_params.presence_penalties),
+      optional_tensor(sampling_params.repetition_penalties),
+      optional_tensor(sampling_params.temperatures),
+      optional_tensor(sampling_params.top_k),
+      optional_tensor(sampling_params.top_p),
+      optional_tensor(sampling_params.do_sample));
+  if (out.is_none()) {
+    return false;
+  }
+  py::tuple result = out.cast<py::tuple>();
+  if (result.size() != 3) {
+    return false;
+  }
+  out_next_tokens = result[0].cast<torch::Tensor>();
+  out_sparse_ids = result[1].cast<torch::Tensor>();
+  out_sparse_probs = result[2].cast<torch::Tensor>();
+  return out_next_tokens.defined() && out_sparse_ids.defined() &&
+         out_sparse_probs.defined();
+}
+
 torch::Tensor PyCausalLM::dspark_markov_bias(
     const torch::Tensor& previous_token_ids) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
   return py_model_.attr("dspark_markov_bias")(previous_token_ids)
       .cast<torch::Tensor>();
+}
+
+void PyCausalLM::finish_target_verify(
+    const std::vector<std::string>& request_ids,
+    const torch::Tensor& accepted_tokens) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  py_model_.attr("finish_target_verify")(request_ids, accepted_tokens);
+}
+
+bool PyCausalLM::supports_dsv41_tree_verify() const {
+#if defined(USE_MUSA)
+  py::gil_scoped_acquire gil;
+  return py::hasattr(py_model_, "finish_dsv41_tree_verify");
+#else
+  return false;
+#endif
+}
+
+void PyCausalLM::finish_dsv41_tree_verify(
+    const std::vector<std::string>& request_ids,
+    const torch::Tensor& accepted_tokens,
+    const torch::Tensor& branch_wins) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  py_model_.attr("finish_dsv41_tree_verify")(
+      request_ids, accepted_tokens, branch_wins);
 }
 
 DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
@@ -1017,6 +1156,132 @@ void PyCausalLM::moe_ep_all_reduce(torch::Tensor& tensor) {
     moe_ep_group_->allreduce(tensor);
   }
 }
+
+#if defined(USE_MUSA)
+void PyCausalLM::dsv41_b4q6_moe_ep_ipc_sum(torch::Tensor& tensor) {
+  // The private replay fixes one full eight-rank TP/EP domain on one host.
+  CHECK(tp_group_ != nullptr && moe_ep_group_ != nullptr);
+  CHECK_EQ(dp_size_, 1);
+  CHECK_EQ(cp_size_, 1);
+  CHECK_EQ(moe_tp_size_, 1);
+  CHECK_EQ(tp_group_->world_size(), 8);
+  CHECK_EQ(moe_ep_group_->world_size(), tp_group_->world_size());
+  CHECK_EQ(moe_ep_group_->rank(), tp_group_->rank());
+  CHECK(tensor.device() == device_);
+  CHECK(tensor.is_contiguous());
+  CHECK_EQ(tensor.scalar_type(), torch::kFloat32);
+  CHECK_EQ(tensor.dim(), 2);
+  CHECK_GE(tensor.size(0), 1);
+  CHECK_LE(tensor.size(0), 160);
+  CHECK_EQ(tensor.size(1), model_args_.hidden_size());
+  const std::optional<torch::Tensor> reduced =
+      dsv41_allreduce_tp_custom(tp_group_, tensor);
+  CHECK(reduced.has_value()) << "Fixed B4/Q6 EP sum requires TP8 IPC";
+  tensor.copy_(*reduced);
+}
+
+torch::Tensor PyCausalLM::dsv41_b4q6_indexer_ipc_gather(torch::Tensor& picks) {
+  CHECK(tp_group_ != nullptr);
+  CHECK_EQ(dp_size_, 1);
+  CHECK_EQ(cp_size_, 1);
+  CHECK_EQ(tp_group_->world_size(), 8);
+  CHECK(picks.device() == device_);
+  CHECK(picks.is_contiguous());
+  CHECK_EQ(picks.scalar_type(), torch::kInt32);
+  CHECK_EQ(picks.dim(), 2);
+  CHECK_GE(picks.size(0), 1);
+  CHECK_LE(picks.size(0), 32);
+  const std::optional<torch::Tensor> gathered =
+      dsv41_allgather_custom(tp_group_, picks);
+  CHECK(gathered.has_value()) << "Fixed B4/Q6 indexer gather requires TP8 IPC";
+  return gathered->view({8 * picks.size(0), picks.size(1)});
+}
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+PyCausalLM::dsv41_allreduce_mhc_post_norm(
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& opt_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  if (tp_group_ == nullptr) {
+    return std::nullopt;
+  }
+  return dsv41_allreduce_mhc_post_norm_custom(tp_group_,
+                                              input,
+                                              opt_addend,
+                                              residual,
+                                              h_post,
+                                              h_comb,
+                                              h_pre,
+                                              norm_w,
+                                              eps);
+}
+
+std::optional<std::pair<torch::Tensor, torch::Tensor>>
+PyCausalLM::dsv41_w4a8_combine_ar_mhc(
+    const torch::Tensor& expert_output,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& route_rows,
+    const torch::Tensor& route_weights,
+    int64_t first_expert,
+    const std::optional<torch::Tensor>& opt_addend,
+    const torch::Tensor& residual,
+    const torch::Tensor& h_post,
+    const torch::Tensor& h_comb,
+    const std::optional<torch::Tensor>& h_pre,
+    const std::optional<torch::Tensor>& norm_w,
+    double eps) {
+  if (tp_group_ == nullptr || moe_ep_group_ == nullptr || dp_size_ != 1 ||
+      cp_size_ != 1 || moe_tp_size_ != 1 ||
+      moe_ep_group_->world_size() != tp_group_->world_size() ||
+      moe_ep_group_->rank() != tp_group_->rank()) {
+    return std::nullopt;
+  }
+  return dsv41_w4a8_combine_ar_mhc_custom(tp_group_,
+                                          expert_output,
+                                          expert_ids,
+                                          route_rows,
+                                          route_weights,
+                                          first_expert,
+                                          opt_addend,
+                                          residual,
+                                          h_post,
+                                          h_comb,
+                                          h_pre,
+                                          norm_w,
+                                          eps);
+}
+
+bool PyCausalLM::dsv41_allgather_argmax(torch::Tensor& packed_in,
+                                        torch::Tensor& prev_out,
+                                        torch::Tensor& tokens_out,
+                                        int64_t step_col) {
+  if (tp_group_ == nullptr) {
+    return false;
+  }
+  return dsv41_allgather_argmax_custom(
+      tp_group_, packed_in, prev_out, tokens_out, step_col);
+}
+
+std::optional<torch::Tensor> PyCausalLM::dsv41_allreduce_tp(
+    torch::Tensor& input) {
+  if (tp_group_ == nullptr) {
+    return std::nullopt;
+  }
+  return dsv41_allreduce_tp_custom(tp_group_, input);
+}
+
+std::optional<torch::Tensor> PyCausalLM::dsv41_allgather(torch::Tensor& input) {
+  if (tp_group_ == nullptr) {
+    return std::nullopt;
+  }
+  return dsv41_allgather_custom(tp_group_, input);
+}
+#endif
 
 std::string PyCausalLM::moe_ep_comm_name() {
   // Callers probe this to decide whether the MC2 all-to-all kernels can run;

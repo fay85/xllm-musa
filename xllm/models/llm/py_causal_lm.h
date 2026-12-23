@@ -21,9 +21,11 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/framework/model/causal_lm.h"
@@ -92,6 +94,19 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                        const torch::Tensor& seleted_idxes,
                        torch::Tensor& out_hidden) override;
 
+  torch::Tensor greedy_tokens(const torch::Tensor& hidden_states,
+                              const torch::Tensor& seleted_idxes,
+                              torch::Tensor& out_hidden) override;
+
+  bool fast_topk_sample(const torch::Tensor& hidden_states,
+                        const torch::Tensor& selected_idxes,
+                        const SamplingParameters& sampling_params,
+                        int64_t max_top_k,
+                        torch::Tensor& out_hidden,
+                        torch::Tensor& out_next_tokens,
+                        torch::Tensor& out_sparse_ids,
+                        torch::Tensor& out_sparse_probs) override;
+
   DFlash2CandidateOutput dflash2_candidates(
       const torch::Tensor& hidden_states,
       const torch::Tensor& unary_logits,
@@ -99,6 +114,14 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
 
   torch::Tensor dspark_markov_bias(
       const torch::Tensor& previous_token_ids) override;
+
+  void finish_target_verify(const std::vector<std::string>& request_ids,
+                            const torch::Tensor& accepted_tokens) override;
+
+  bool supports_dsv41_tree_verify() const override;
+  void finish_dsv41_tree_verify(const std::vector<std::string>& request_ids,
+                                const torch::Tensor& accepted_tokens,
+                                const torch::Tensor& branch_wins) override;
 
   void load_model(std::unique_ptr<ModelLoader> loader) override;
 
@@ -122,6 +145,38 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
       const std::vector<int32_t>& execution_token_counts);
   void moe_tp_all_reduce(torch::Tensor& tensor);
   void moe_ep_all_reduce(torch::Tensor& tensor);
+#if defined(USE_MUSA)
+  void dsv41_b4q6_moe_ep_ipc_sum(torch::Tensor& tensor);
+  torch::Tensor dsv41_b4q6_indexer_ipc_gather(torch::Tensor& picks);
+  std::optional<std::pair<torch::Tensor, torch::Tensor>>
+  dsv41_allreduce_mhc_post_norm(torch::Tensor& input,
+                                const std::optional<torch::Tensor>& opt_addend,
+                                const torch::Tensor& residual,
+                                const torch::Tensor& h_post,
+                                const torch::Tensor& h_comb,
+                                const std::optional<torch::Tensor>& h_pre,
+                                const std::optional<torch::Tensor>& norm_w,
+                                double eps);
+  std::optional<std::pair<torch::Tensor, torch::Tensor>>
+  dsv41_w4a8_combine_ar_mhc(const torch::Tensor& expert_output,
+                            const torch::Tensor& expert_ids,
+                            const torch::Tensor& route_rows,
+                            const torch::Tensor& route_weights,
+                            int64_t first_expert,
+                            const std::optional<torch::Tensor>& opt_addend,
+                            const torch::Tensor& residual,
+                            const torch::Tensor& h_post,
+                            const torch::Tensor& h_comb,
+                            const std::optional<torch::Tensor>& h_pre,
+                            const std::optional<torch::Tensor>& norm_w,
+                            double eps);
+  bool dsv41_allgather_argmax(torch::Tensor& packed_in,
+                              torch::Tensor& prev_out,
+                              torch::Tensor& tokens_out,
+                              int64_t step_col);
+  std::optional<torch::Tensor> dsv41_allreduce_tp(torch::Tensor& input);
+  std::optional<torch::Tensor> dsv41_allgather(torch::Tensor& input);
+#endif
 
   // HCCL communicator name of the MoE EP group, or an empty string when the
   // group is absent. The MC2 dispatch/combine kernels take this raw name

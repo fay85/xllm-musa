@@ -129,9 +129,11 @@ limitations under the License.
 #include "llm/qwen3.h"      // IWYU pragma: keep
 #include "llm/qwen3_moe.h"  // IWYU pragma: keep
 #elif defined(USE_MUSA)
+#include "llm/deepseek_v41.h"      // IWYU pragma: keep
 #include "llm/musa/qwen3_5_mtp.h"  // IWYU pragma: keep
 #include "llm/qwen3_5.h"           // IWYU pragma: keep
 #include "llm/qwen3_next.h"        // IWYU pragma: keep
+#include "vlm/deepseek_v41_vlm.h"  // IWYU pragma: keep
 #include "vlm/musa/qwen4.h"        // IWYU pragma: keep
 #include "vlm/qwen3_5.h"           // IWYU pragma: keep
 #elif defined(USE_CUDA)

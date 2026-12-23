@@ -1119,13 +1119,20 @@ std::string dsv41_ops_path(const std::string& uri) {
         uri.find('/') == std::string::npos &&
         uri.find('\\') == std::string::npos);
   const char* root = std::getenv("XLLM_DSV41_B045_OPS_PATH");
-  CHECK(root != nullptr && root[0] != '\0')
-      << "DSV4.1 requires the verified B045 operator pack";
-  return std::string(root) + "/" + uri + "/" + uri + ".so";
+  if (root != nullptr && root[0] != '\0') {
+    return std::string(root) + "/" + uri + "/" + uri + ".so";
+  }
+  return path_to_uri_so_lib(uri);
 }
 
 ffi::Module dsv41_module(const std::string& uri) {
-  return dsv41_module_from_file(dsv41_ops_path(uri));
+  const char* root = std::getenv("XLLM_DSV41_B045_OPS_PATH");
+  if (root != nullptr && root[0] != '\0') {
+    return dsv41_module_from_file(dsv41_ops_path(uri));
+  }
+  // Use get_module() for the bundled musa_ops path so bundle checksum checks
+  // run and non-TileLang modules (e.g. gemm_ops) do not require libtilelang.
+  return get_module(uri);
 }
 
 ffi::Function get_function_from_file(const std::string& so_path,

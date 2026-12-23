@@ -880,9 +880,8 @@ TEST(MusaOpsApiTest, Dsv41Bf16MhcNormalizesAllMixingChannels) {
 }
 
 TEST(MusaOpsApiTest, Dsv41GateOrdersDefaultStreamProducersAndConsumers) {
-  if (Platform::device_count() == 0 ||
-      !std::getenv("XLLM_DSV41_B045_OPS_PATH")) {
-    GTEST_SKIP() << "Requires a MUSA device and the DSV4.1 B045 operator pack";
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Requires a MUSA device";
   }
   Device device(/*device_index=*/0);
   device.set_device();

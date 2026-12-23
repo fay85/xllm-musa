@@ -62,6 +62,7 @@ limitations under the License.
 #include "platform/platform.h"
 #include "runtime/options.h"
 #include "speculative_engine.h"
+#include "util/env_var.h"
 #include "util/model_config_utils.h"
 #include "util/scope_guard.h"
 #include "util/timer.h"
@@ -462,13 +463,36 @@ Master::Master(const Options& options, EngineType type)
             global_world_size, options_.dp_size(), kv_split_size);
     CHECK(!dcp_topology_error.has_value()) << dcp_topology_error.value();
   }
+  const bool use_python_v2 = ModelConfig::is_python_v2_model_impl(
+      ModelConfig::get_instance().model_impl());
   std::string model_type;
   if (options_.backend() == "llm" || native_qwen_dcp_requested ||
       (options_.cp_size() > 1 && Platform::uses_model_cp_sharding()) ||
       (ModelConfig::is_python_model_impl(
            ModelConfig::get_instance().model_impl()) &&
-       options_.num_speculative_tokens() > 0)) {
+       options_.num_speculative_tokens() > 0) ||
+      (Platform::is_musa() && use_python_v2 && options_.backend() == "vlm")) {
     model_type = util::get_model_type(model_path, options_.backend());
+  }
+  // Keep the validated shared-device Python v2 route within its qualified
+  // single-node or 1P1D disaggregated TP8/EP8/DP1 DSpark configuration.
+  if (Platform::is_musa() && use_python_v2 &&
+      util::is_deepseek_v41_model_type(model_type)) {
+    CHECK_EQ(options_.backend(), "vlm");
+    CHECK_EQ(global_world_size, 8);
+    CHECK_EQ(options_.ep_size(), 8);
+    CHECK_EQ(options_.dp_size(), 1);
+    CHECK_EQ(options_.cp_size(), 1);
+    CHECK_EQ(kv_split_size, 1);
+    CHECK_EQ(options_.num_speculative_tokens(), 5);
+    CHECK_EQ(options_.speculative_algorithm(), "DSpark");
+    CHECK(!options_.enable_schedule_overlap() &&
+          (!options_.enable_disagg_pd() ||
+           options_.instance_role() == InstanceRole::PREFILL ||
+           options_.instance_role() == InstanceRole::DECODE) &&
+          !options_.enable_kvcache_store() && !options_.host_cache_enabled())
+        << "DSV4.1 Python v2 requires the qualified DSpark private-graph "
+           "configuration without adaptive pruning or scheduler overlap";
   }
   // Reject unsupported speculative combinations before creating workers.
   if (util::is_deepseek_v41_model_type(model_type)) {

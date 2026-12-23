@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/observability/request_observation_collector.h"
+#include "core/platform/platform.h"
 #include "core/util/log_field.h"
 #include "core/util/verbose_trace_logger.h"
 #if defined(USE_NPU)
@@ -1503,6 +1504,13 @@ void ContinuousScheduler::update_memory_metrics(
     std::vector<Sequence*>& sequences) {
   if (sequences.empty()) {
     return;
+  }
+  if constexpr (Platform::is_musa()) {
+    constexpr int64_t kDsv41MemMetricsStride = 64;
+    if (util::is_deepseek_v41_model_type(engine_->model_args().model_type()) &&
+        ((mem_metrics_step_++) % kDsv41MemMetricsStride) != 0) {
+      return;
+    }
   }
   std::vector<int64_t> num_occupied_slots = get_num_occupied_slots(sequences);
   std::vector<int64_t> active_activation_size_in_bytes =

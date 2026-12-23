@@ -55,6 +55,41 @@ namespace xllm {
 
 namespace {
 constexpr char kEmptyLogprobsFinishReason[] = "empty_logprobs";
+constexpr uint32_t kSuffixHashSize = 32768u;
+constexpr uint32_t kSuffixHashMask = kSuffixHashSize - 1u;
+constexpr size_t kSuffixRecentWindow = 2048;
+constexpr int32_t kSuffixOldMinMatch = 4;
+
+struct SuffixCandidate final {
+  int32_t token_id = -1;
+  int32_t first_pos = -1;
+  int32_t votes = 0;
+};
+
+uint32_t hash_trigram(int32_t tok_a, int32_t tok_b, int32_t tok_c) {
+  uint64_t hash_val = static_cast<uint64_t>(static_cast<uint32_t>(tok_a)) *
+                      0x9e3779b97f4a7c15ULL;
+  hash_val ^= static_cast<uint64_t>(static_cast<uint32_t>(tok_b)) *
+              0xbf58476d1ce4e5b9ULL;
+  hash_val ^= static_cast<uint64_t>(static_cast<uint32_t>(tok_c)) *
+              0x94d049bb133111ebULL;
+  return static_cast<uint32_t>((hash_val ^ (hash_val >> 32)) & kSuffixHashMask);
+}
+
+void record_candidate_vote(SuffixCandidate* cands,
+                           int32_t* num_cands,
+                           int32_t next_tok,
+                           int32_t match_pos) {
+  for (int32_t cand_idx = 0; cand_idx < *num_cands; ++cand_idx) {
+    if (cands[cand_idx].token_id == next_tok) {
+      ++cands[cand_idx].votes;
+      return;
+    }
+  }
+  if (*num_cands < 8) {
+    cands[(*num_cands)++] = SuffixCandidate{next_tok, match_pos, 1};
+  }
+}
 
 uint64_t next_host_kv_sequence_id() {
   if (KVCacheConfig::get_instance().decode_dsa_host_memory_gb() == 0) {
@@ -65,6 +100,73 @@ uint64_t next_host_kv_sequence_id() {
 }
 
 }  // namespace
+
+PenaltySlotAllocator& PenaltySlotAllocator::instance() {
+  static PenaltySlotAllocator inst;
+  return inst;
+}
+
+uint64_t PenaltySlotAllocator::next_seq_uid() {
+  static std::atomic<uint64_t> counter{1};
+  return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+PenaltySlotAllocator::Allocation PenaltySlotAllocator::acquire_or_reuse(
+    uint64_t seq_uid,
+    int32_t current_slot,
+    bool table_synced,
+    const uint64_t* protected_uids,
+    size_t num_protected) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const uint64_t now = ++tick_;
+  if (current_slot >= 0 && current_slot < kMaxSlots &&
+      owner_uid_[static_cast<size_t>(current_slot)] == seq_uid) {
+    last_use_tick_[static_cast<size_t>(current_slot)] = now;
+    return Allocation{current_slot, !table_synced};
+  }
+  for (int32_t i = 0; i < kMaxSlots; ++i) {
+    if (owner_uid_[static_cast<size_t>(i)] == 0) {
+      owner_uid_[static_cast<size_t>(i)] = seq_uid;
+      last_use_tick_[static_cast<size_t>(i)] = now;
+      return Allocation{i, true};
+    }
+  }
+  auto is_protected = [&](uint64_t uid) {
+    for (size_t k = 0; k < num_protected; ++k) {
+      if (protected_uids[k] == uid) {
+        return true;
+      }
+    }
+    return false;
+  };
+  int32_t victim = -1;
+  uint64_t oldest_tick = UINT64_MAX;
+  for (int32_t i = 0; i < kMaxSlots; ++i) {
+    const uint64_t uid = owner_uid_[static_cast<size_t>(i)];
+    if (is_protected(uid)) {
+      continue;
+    }
+    if (last_use_tick_[static_cast<size_t>(i)] < oldest_tick) {
+      oldest_tick = last_use_tick_[static_cast<size_t>(i)];
+      victim = i;
+    }
+  }
+  if (victim >= 0) {
+    owner_uid_[static_cast<size_t>(victim)] = seq_uid;
+    last_use_tick_[static_cast<size_t>(victim)] = now;
+    return Allocation{victim, true};
+  }
+  return Allocation{-1, false};
+}
+
+void PenaltySlotAllocator::release(int32_t slot_id, uint64_t seq_uid) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (slot_id >= 0 && slot_id < kMaxSlots &&
+      owner_uid_[static_cast<size_t>(slot_id)] == seq_uid) {
+    owner_uid_[static_cast<size_t>(slot_id)] = 0;
+    last_use_tick_[static_cast<size_t>(slot_id)] = 0;
+  }
+}
 
 Sequence::Sequence(size_t index,
                    const std::vector<int32_t>& prompt_token_ids,
@@ -604,6 +706,7 @@ void Sequence::update_token(size_t index, const Token& token) {
   if (need_unique_tokens_) {
     --token_to_count_map_[origin_token_id];
     ++token_to_count_map_[token_id];
+    invalidate_penalty_table();
   }
   update_query_logprobs(index, token);
   // update logprobs if needed
@@ -1140,6 +1243,7 @@ uint32_t Sequence::num_rescheduled(PreemptionReason reason) const {
 
 void Sequence::reset() {
   is_engram_history_restored_ = false;
+  invalidate_penalty_table();
   kv_state_.reset();
   host_kv_state_.reset();
   pending_host_restore_tokens_.reset();
@@ -1318,6 +1422,168 @@ void Sequence::reset_finish_state_for_beam_search() {
   matched_stop_token_count_ = 0;
   finish_status_invalidated_ = true;
   finished();
+}
+
+struct Sequence::LocalSuffixIndex final {
+  std::vector<int32_t> head;
+  std::vector<int32_t> prev_same;
+  size_t indexed_len = 0;
+};
+
+Sequence::LocalSuffixHolder::LocalSuffixHolder() = default;
+Sequence::LocalSuffixHolder::~LocalSuffixHolder() = default;
+Sequence::LocalSuffixHolder::LocalSuffixHolder(const LocalSuffixHolder&) {}
+Sequence::LocalSuffixHolder& Sequence::LocalSuffixHolder::operator=(
+    const LocalSuffixHolder&) {
+  index_.reset();
+  return *this;
+}
+Sequence::LocalSuffixHolder::LocalSuffixHolder(LocalSuffixHolder&&) noexcept =
+    default;
+Sequence::LocalSuffixHolder& Sequence::LocalSuffixHolder::operator=(
+    LocalSuffixHolder&&) noexcept = default;
+
+Sequence::LocalSuffixIndex& Sequence::LocalSuffixHolder::ensure_index() {
+  if (!index_) {
+    index_ = std::make_unique<LocalSuffixIndex>();
+    index_->head.assign(kSuffixHashSize, -1);
+  }
+  return *index_;
+}
+
+namespace {
+
+void extend_trigram_index(const int32_t* token_data,
+                          size_t limit_len,
+                          std::vector<int32_t>* head,
+                          std::vector<int32_t>* prev_same,
+                          size_t* indexed_len) {
+  if (prev_same->size() < limit_len) {
+    prev_same->resize(std::max<size_t>(limit_len + 128, prev_same->size() * 2),
+                      -1);
+  }
+  for (size_t pos = std::max<size_t>(2, *indexed_len); pos < limit_len; ++pos) {
+    const int32_t tok_a = token_data[pos - 2];
+    const int32_t tok_b = token_data[pos - 1];
+    const int32_t tok_c = token_data[pos];
+    if (tok_a < 0 || tok_b < 0 || tok_c < 0) {
+      continue;
+    }
+    if (tok_a == tok_b && tok_b == tok_c && (pos + 1 < limit_len) &&
+        token_data[pos + 1] == tok_c) {
+      continue;
+    }
+    const uint32_t hash_val = hash_trigram(tok_a, tok_b, tok_c);
+    (*prev_same)[pos] = (*head)[hash_val];
+    (*head)[hash_val] = static_cast<int32_t>(pos);
+  }
+  *indexed_len = limit_len;
+}
+
+}  // namespace
+
+int32_t Sequence::speculate_local_suffix(int32_t max_spec,
+                                         int32_t min_match,
+                                         int32_t* out_toks) const {
+  if (max_spec <= 0 || out_toks == nullptr) {
+    return 0;
+  }
+  for (int32_t offset = 0; offset < max_spec; ++offset) {
+    out_toks[offset] = -1;
+  }
+  const size_t num_valid = num_valid_tokens();
+  const int32_t eff_min = std::max<int32_t>(3, min_match);
+  if (num_valid < static_cast<size_t>(eff_min) + 2) {
+    return 0;
+  }
+  const int32_t* token_data = tokens_.data();
+  LocalSuffixIndex& index = local_suffix_holder_.ensure_index();
+  extend_trigram_index(token_data,
+                       num_valid - 1,
+                       &index.head,
+                       &index.prev_same,
+                       &index.indexed_len);
+
+  const int32_t query_a = token_data[num_valid - 3];
+  const int32_t query_b = token_data[num_valid - 2];
+  const int32_t query_c = token_data[num_valid - 1];
+  if (query_a < 0 || query_b < 0 || query_c < 0) {
+    return 0;
+  }
+  int32_t cand_pos = index.head[hash_trigram(query_a, query_b, query_c)];
+
+  int32_t best_len = 0;
+  int32_t total_at_best = 0;
+  SuffixCandidate cands[8];
+  int32_t num_cands = 0;
+  int32_t steps = 0;
+  while (cand_pos >= 2 && steps < 64) {
+    ++steps;
+    const int32_t prev_pos = index.prev_same[static_cast<size_t>(cand_pos)];
+    if (token_data[cand_pos] == query_c &&
+        token_data[cand_pos - 1] == query_b &&
+        token_data[cand_pos - 2] == query_a &&
+        static_cast<size_t>(cand_pos + 1) < num_valid) {
+      const int32_t next_tok = token_data[cand_pos + 1];
+      if (next_tok >= 0) {
+        int32_t mlen = 3;
+        const int32_t max_back = std::min<int32_t>(
+            64,
+            std::min<int32_t>(cand_pos + 1, static_cast<int32_t>(num_valid)));
+        while (mlen < max_back && token_data[cand_pos - mlen] ==
+                                      token_data[num_valid - 1 - mlen]) {
+          ++mlen;
+        }
+        if (mlen > best_len) {
+          best_len = mlen;
+          total_at_best = 1;
+          num_cands = 1;
+          cands[0] = SuffixCandidate{next_tok, cand_pos, 1};
+        } else if (mlen == best_len) {
+          ++total_at_best;
+          record_candidate_vote(cands, &num_cands, next_tok, cand_pos);
+        }
+      }
+    }
+    cand_pos = prev_pos;
+  }
+  if (num_cands == 0 || best_len < eff_min) {
+    return 0;
+  }
+  int32_t winner_idx = 0;
+  for (int32_t cand_idx = 1; cand_idx < num_cands; ++cand_idx) {
+    if (cands[cand_idx].votes > cands[winner_idx].votes) {
+      winner_idx = cand_idx;
+    }
+  }
+  const int32_t best_pos = cands[winner_idx].first_pos;
+  const int32_t win_votes = cands[winner_idx].votes;
+
+  if (best_len < kSuffixOldMinMatch) {
+    const bool is_recent =
+        (static_cast<size_t>(best_pos) >= num_prompt_tokens_) ||
+        ((num_valid - 1 - static_cast<size_t>(best_pos)) <=
+         kSuffixRecentWindow);
+    const bool is_repeated = (win_votes >= 2 && win_votes * 2 >= total_at_best);
+    const bool majority_ok =
+        (total_at_best == 1) || (win_votes * 2 >= total_at_best);
+    if ((!is_recent && !is_repeated) || !majority_ok) {
+      return 0;
+    }
+  }
+  const int32_t avail =
+      static_cast<int32_t>((num_valid - 1) - static_cast<size_t>(best_pos));
+  const int32_t take = std::min<int32_t>(max_spec, avail);
+  int32_t actual = 0;
+  for (int32_t offset = 0; offset < take; ++offset) {
+    const int32_t tok = token_data[best_pos + 1 + offset];
+    if (tok < 0) {
+      break;
+    }
+    out_toks[offset] = tok;
+    ++actual;
+  }
+  return actual;
 }
 
 }  // namespace xllm
