@@ -23,28 +23,32 @@ from __future__ import annotations
 from functools import lru_cache
 
 import torch
+import torch.distributed as dist
 
 from xllm.python.distributed import collectives
 from xllm.python.parallel.vae_parallel import vae_extent
 
-# Keep the native module name from the pinned xllm-ops package at the binding boundary.
+ops = torch.ops.xllm_ops
+
 try:
     import torch_npu
-    import xllm_xvae_a3 as ops
 except (ImportError, OSError):
-    ops = None
+    torch_npu = None
 
 
-def supports_grid(rows: int, cols: int) -> bool:
-    supports = getattr(ops, "supports_tile", None)
+def supports_grid(rows: int, cols: int, height: int, width: int) -> bool:
+    available = getattr(ops, "xvae_available", None)
     return (
-        cols in (4, 8)
-        and supports is not None
-        and all(supports(vae_extent(68, i, rows)[1], 120 // cols) for i in range(rows))
+        available is not None
+        and available()
+        and cols in (4, 8)
+        and width % (16 * cols) == 0
+        and 6 <= width // (16 * cols) <= 30
+        and all(3 <= vae_extent(height // 16, i, rows)[1] <= 34 for i in range(rows))
     )
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=9)  # Three upsampling stages per resolution.
 def get_maps(device, w, r):
     row = torch.arange((w + 2) * 16, dtype=torch.int32).view(-1, 16)
     ix = row.repeat_interleave(2, dim=0).repeat(2, 1) * 2
@@ -88,11 +92,12 @@ def add(x, y, r):
     frames = (t - 1) * r + 1
     _, idx = get_maps(x.device, w, r)
     z = alloc((1, c // 2, frames, 2 * h, 2 * w), x)
-    ops.phase_add(x, y, z, idx, c, t, h, w, r)
+    ops.xvae_phase_add(x, y, z, idx, r)
     return z
 
 
-def rgb_index(device, width=240):
+@lru_cache(maxsize=3)
+def rgb_index(device: torch.device, width: int) -> torch.Tensor:
     pixels = torch.arange(width * 12, dtype=torch.int32).view(2, width, 2, 3)
     # per row, 12 active channels out of each 16
     iy = torch.arange(2, dtype=torch.int32).view(2, 1, 1, 1)
@@ -105,29 +110,26 @@ def rgb(x, idx):
     if not is_packed(x):
         x = torch_npu.npu_format_cast(x, 32)
     y = torch.empty((t, x.size(3) * 2, x.size(4) * 2, 3), device=x.device, dtype=torch.uint8)
-    ops.pack_rgb(x, y, idx)
+    ops.xvae_pack_rgb(x, y, idx)
     return y
 
 
-def neighbors(m, lo, hi, axis):
+def neighbors(m, lo: torch.Tensor, hi: torch.Tensor, axis: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exchange both edges concurrently. Height still follows width for corners."""
     left, right, prev_rank, next_rank = m._neighbors(lo.device, axis)
-    row, col, *_ = m._coords(lo.device)
-    low = high = None
-    if (col if axis == "w" else row) % 2 == 0:
-        if right:
-            collectives.send(hi, next_rank, m.vae_group)
-            high = collectives.recv(hi, next_rank, m.vae_group)
-        if left:
-            collectives.send(lo, prev_rank, m.vae_group)
-            low = collectives.recv(lo, prev_rank, m.vae_group)
-    else:
-        if left:
-            low = collectives.recv(lo, prev_rank, m.vae_group)
-            collectives.send(lo, prev_rank, m.vae_group)
-        if right:
-            high = collectives.recv(hi, next_rank, m.vae_group)
-            collectives.send(hi, next_rank, m.vae_group)
-    return low if left else torch.zeros_like(lo), high if right else torch.zeros_like(hi)
+    group = collectives.named_group(m.vae_group, lo.device)
+    low = torch.empty_like(lo) if left else torch.zeros_like(lo)
+    high = torch.empty_like(hi) if right else torch.zeros_like(hi)
+    works = []
+    if left:
+        works.append(dist.irecv(low, group=group, group_src=prev_rank))
+        works.append(dist.isend(lo, group=group, group_dst=prev_rank))
+    if right:
+        works.append(dist.isend(hi, group=group, group_dst=next_rank))
+        works.append(dist.irecv(high, group=group, group_src=next_rank))
+    for work in works:
+        work.wait()
+    return low, high
 
 
 def one_border(m, x, axis):
@@ -157,7 +159,7 @@ def fused_input(x, op, scale, cache, masks):
     m = masks[h, w]
     out = torch_npu.empty_with_format([1, c, t + 2, h, w], dtype=x.dtype, device=x.device, acl_format=32)
     old = cache.get(op)
-    ops.masked_norm(x, out, scale, m, old)
+    ops.xvae_masked_norm(x, out, scale, m, old)
     cache[op] = out
     return out
 
@@ -173,13 +175,13 @@ def edge_input(x, p, op, gamma, cache, kind):
     # Separate, contiguous mailboxes. Only the two outside rows or columns take part in HCCL.
     lr = torch.empty((2, t, c // 16, h, r, 16), device=x.device, dtype=x.dtype)
     tb = torch.empty((2, t, c // 16, r, w, 16), device=x.device, dtype=x.dtype)
-    ops.residual_halo(x, padded, skip, saved, gamma, lr, tb, old, r)
+    ops.xvae_residual_halo(x, padded, skip, saved, gamma, lr, tb, old, r)
     lft, rgt = neighbors(op, lr[0], lr[1], "w")
     # Send full upper and lower strips with corners from the width exchange.
     top = torch.cat((lft[:, :, :r], tb[0], rgt[:, :, :r]), 3)
     bottom = torch.cat((lft[:, :, -r:], tb[1], rgt[:, :, -r:]), 3)
     up, down = neighbors(op, top, bottom, "h")
-    ops.fill_halo(padded, lft, rgt, up, down, r)
+    ops.xvae_fill_halo(padded, lft, rgt, up, down, r)
     cache[op] = padded
     if kind == "a":
         p.skip = saved

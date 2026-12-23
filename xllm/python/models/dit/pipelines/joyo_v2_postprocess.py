@@ -12,11 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Postprocessing for 1920x1088, 241-frame video at 24 fps.
+"""Postprocessing for 241-frame video at 24 fps.
 
 The output VAE group exchanges RGB tiles within each host and joins stripes
 on the first host before chroma subsampling. Its ranks share about 721 MiB
-of /dev/shm. The packed decoder is optional.
+of /dev/shm. The packed decoder requires the A3 XVAE ACLNN package on
+every worker. Missing kernels select the streaming fallback for the group.
+
+For multi-host VAE, set XLLM_XVAE_NV12_TRANSFER=1 on every worker to
+halve stripe traffic using DVPP before transfer. The default keeps full-frame
+swscale chroma filtering for pixel compatibility.
+
+For one process per NPU with independent launchers, assign disjoint HCCL
+listener ranges before exec. Use the local process index on the host, even
+when every worker reports local_rank=0. For example, after reserving a free
+range of 64 ports per process, use the following in the launch loop.
+
+    export HCCL_IF_BASE_PORT=$((hccl_base + 64 * i))
+    export ACL_OP_COMPILER_CACHE_MODE=enable
+    export ACL_OP_COMPILER_CACHE_DIR="$cache_root/$soc/$cann_version"
+
+Warm up each requested size once. The packed kernels use runtime tile
+dimensions, but the remaining framework Conv3DV2 ops can still compile on
+first use. Keep the cache on a writable volume across service restarts.
 
 Optional encoder build, with the same environment as the main NPU build:
 
@@ -57,8 +75,7 @@ from xllm.python.parallel.vae_parallel import vae_extent
 if TYPE_CHECKING:
     from xllm_dit_runtime import DiTForwardOutput
 
-_FRAME_BYTES = 1920 * 1088 * 3 // 2
-_SIZE = 241 * _FRAME_BYTES
+_MAX_PIXELS = max(h * w for h, w in streaming.DEVICE_SIZES)
 
 
 @cache
@@ -73,7 +90,7 @@ def _encoder_type(default: type) -> type:
     return default
 
 
-def _open_encoder(default: type):
+def _open_encoder(default: type, width: int, height: int):
     # This dedicated thread exits with the request. Never change the CPU mask
     # or memory policy of a model worker or a shared executor.
     cpus = os.environ.get("XLLM_XVAE_ENCODER_CPUS")
@@ -82,7 +99,7 @@ def _open_encoder(default: type):
         if not selected.issubset(os.sched_getaffinity(0)):
             raise ValueError("Video encoder CPU list exceeds the allowed CPU set")
         os.sched_setaffinity(0, selected)
-    return _encoder_type(default)(1920, 1088, 24, 44100)
+    return _encoder_type(default)(width, height, 24, 44100)
 
 
 class _Frames:
@@ -91,8 +108,10 @@ class _Frames:
     _notice = struct.Struct("<QB")
 
     def __init__(self, device, rank, chunks, group, convert_rgb):
+        size = sum(chunks) * _MAX_PIXELS * 3 // 2
         self.convert_rgb = convert_rgb
         self.generation = 0
+        self.warmed_sizes: set[tuple[int, int]] = set()
         self.rank = rank
         self.ready = set()
         self.pipe = None
@@ -111,7 +130,7 @@ class _Frames:
                     fd = os.open(prefix, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
                     created = True
                     try:
-                        os.posix_fallocate(fd, 0, _SIZE)
+                        os.posix_fallocate(fd, 0, size)
                     finally:
                         os.close(fd)
                     os.mkfifo(notify, 0o600)
@@ -126,8 +145,8 @@ class _Frames:
             try:
                 if rank:
                     self.pipe = os.fdopen(os.open(notify, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0)
-                self.frames = torch.from_file(str(prefix), shared=True, size=_SIZE, dtype=torch.uint8).view(
-                    241, 1632, 1920
+                self.frames = torch.from_file(str(prefix), shared=True, size=size, dtype=torch.uint8).view(
+                    sum(chunks), -1
                 )
             except (OSError, RuntimeError):
                 ok.zero_()
@@ -147,16 +166,24 @@ class _Frames:
                 if start < offset + count:
                     self.frames[start : min(start + width, offset + count)].zero_()
                 offset += count
+            self.storage = self.frames.view(-1)
             dist.barrier(group=group)
 
-    def begin(self) -> None:
+    def begin(self, height: int, width: int) -> None:
+        # Reuse a single mapping and FIFO across resolutions. Frames must be
+        # tightly packed for both swscale and x264, without a max-size stride.
+        self.frames = self.storage[: 241 * height * width * 3 // 2].view(241, height * 3 // 2, width)
         # Each rank enters encode once per request. A failed encoder can leave
         # both cached ranges and unread notifications from the previous video.
+        self.timeout = 25 if (height, width) in self.warmed_sizes else 1200
         self.generation += 1
         self.ready.clear()
 
     def publish(self, rgb: torch.Tensor, start: int) -> None:
         self.convert_rgb(rgb, self.frames[start : start + len(rgb)])
+        self.notify(start)
+
+    def notify(self, start: int) -> None:
         # One atomic write below PIPE_BUF, even with multiple publishers.
         os.write(self.pipe.fileno(), self._notice.pack(self.generation, start))
 
@@ -165,7 +192,7 @@ class _Frames:
         for start in range(base, base + count, 4):
             stop = min(start + 4, base + count)
             while index < stop:
-                deadline = time.monotonic() + 25
+                deadline = time.monotonic() + self.timeout
                 while index not in self.ready:
                     timeout = deadline - time.monotonic()
                     if timeout <= 0 or not select.select([self.pipe], [], [], timeout)[0]:
@@ -266,8 +293,9 @@ def _host_width(ranks, cols):
     return width
 
 
-def _stripe_heights(rows, local_rows, balanced):
-    length, scale = (68, 16) if balanced else (34, 32)
+def _stripe_heights(height: int, rows: int, local_rows: int, balanced: bool) -> tuple[int, ...]:
+    scale = 16 if balanced else 32
+    length = height // scale
     return tuple(
         scale * (vae_extent(length, i + local_rows, rows)[0] - vae_extent(length, i, rows)[0])
         for i in range(0, rows, local_rows)
@@ -296,6 +324,7 @@ class VideoPostprocess:
         self.packed = False
         self.buffer = None
         self.color = None
+        self.host_rgb = None
         if not self.active or not ranks:
             return
         # Both MP4 paths expect stereo. The packed decoder also uses fixed block
@@ -335,17 +364,25 @@ class VideoPostprocess:
         if eligible and not self.root_only:
             from xllm.python.models.dit.autoencoders.xvae_packed_kernels import supports_grid
 
-            packed = supports_grid(rows, cols)
+            packed = all(supports_grid(rows, cols, h, w) for h, w in streaming.DEVICE_SIZES)
         color = supported and not self.multi_host and (rows, cols) == (4, 4) and backend.ColorConverter is not None
-        ok = torch.tensor([eligible, packed, color], device=device, dtype=torch.int32)
+        nv12 = (
+            packed
+            and self.multi_host
+            and backend.ColorConverter is not None
+            and os.getenv("XLLM_XVAE_NV12_TRANSFER") == "1"
+        )
+        ok = torch.tensor([eligible, packed, color, nv12], device=device, dtype=torch.int32)
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-        eligible, packed, color = ok.tolist()
+        eligible, packed, color, nv12 = ok.tolist()
         if not (eligible or color):
             return
         self.transfer = torch.npu.Stream(device=device)
         if eligible:
             self._setup(model, device, ranks, group, rows, cols, bool(packed))
-        if self.buffer is None and color:
+        if self.streaming and nv12:
+            self.color = backend.ColorConverter()
+        elif self.buffer is None and color:
             self.color = backend.ColorConverter()
             self.audio_vae = model.audio_vae
 
@@ -374,7 +411,9 @@ class VideoPostprocess:
         self.local_group = None
         if self.multi_host and not self.root_only:
             self.local_group = local
-            self.heights = _stripe_heights(rows, size // cols, packed or (rows, cols) == (4, 4))
+            self.rows = rows
+            self.local_rows = size // cols
+            self.balanced = rows > 1 and cols in (4, 8) and rows <= 8
             self.cross = dist.new_group(ranks[self.rank % size :: size], use_local_synchronization=True)
         self.packed = packed
         if packed:
@@ -391,9 +430,10 @@ class VideoPostprocess:
         else:
             result = self.encode_frames(latent, audio_latents)
         logger.info(
-            "[joyo-dvpp] packed=%s vae_size=%d frames=241 time=%.3f s",
+            "[joyo-dvpp] packed=%s vae_size=%d frames=241 nv12_transfer=%s time=%.3f s",
             self.packed,
             self.vae_size,
+            self.multi_host and self.color is not None,
             time.perf_counter() - start,
         )
         return result
@@ -404,7 +444,8 @@ class VideoPostprocess:
 
         result = DiTForwardOutput()
         group = self.vae.vae_group
-        writer = self.encoder(1920, 1088, 24, self.audio_vae.sampling_rate) if self._output_rank else None
+        height, width = (dim * self.vae.scale_factor_spatial for dim in latent.shape[-2:])
+        writer = self.encoder(width, height, 24, self.audio_vae.sampling_rate) if self._output_rank else None
         pending = deque()
         frames = 0
         device = latent.device
@@ -455,21 +496,47 @@ class VideoPostprocess:
                 result.encoded_video = True
         return result
 
-    def _gather_rgb(self, rgb: torch.Tensor) -> torch.Tensor | None:
+    def _publish_stripes(self, rgb: torch.Tensor, start: int) -> None:
         if not self.multi_host or self.root_only:
-            return rgb.cpu()
+            self.buffer.publish(rgb.cpu(), start)
+            return
+        if self.color is not None:
+            # DVPP runs outside the torch stream. Only wait for this batch.
+            self.transfer.synchronize()
+            local = self.color.convert(rgb)
+        else:
+            local = rgb
         if self.remote:
-            dist.send(rgb, group=self.cross, group_dst=0)
-            return None
+            dist.send(local, group=self.cross, group_dst=0)
+            return
 
-        # A full frame is needed before 4:2:0 filtering. Keep the device
-        # buffers stripe-sized and join the rows on the output host.
-        frames = [rgb.cpu()]
+        # Post both receives before copying the output host's own rows.
+        received = []
         for host, height in enumerate(self.heights[1:], 1):
-            stripe = rgb.new_empty((len(rgb), height, 1920, 3))
-            dist.recv(stripe, group=self.cross, group_src=host)
-            frames.append(stripe.cpu())
-        return torch.cat(frames, dim=1)
+            rows = height * 3 // 2 if self.color is not None else height
+            stripe = local.new_empty((len(local), rows, *local.shape[2:]))
+            received.append((stripe, dist.irecv(stripe, group=self.cross, group_src=host)))
+
+        if self.color is None:
+            frames = self.host_rgb[: len(local)]
+        else:
+            frames = self.buffer.frames[start : start + len(local)]
+        offset = 0
+        for height, (stripe, work) in zip(self.heights, [(local, None), *received], strict=True):
+            if work is not None:
+                work.wait()
+            for dst, src in zip(frames, stripe, strict=True):
+                dst[offset : offset + height].copy_(src[:height], non_blocking=True)
+                if self.color is not None:
+                    # NV12 stores all Y rows before the interleaved UV plane.
+                    uv = sum(self.heights) + offset // 2
+                    dst[uv : uv + height // 2].copy_(src[height:], non_blocking=True)
+            offset += height
+        self.transfer.synchronize()
+        if self.color is None:
+            self.buffer.publish(frames, start)
+        else:
+            self.buffer.notify(start)
 
     def encode(self, latent, audio_latents):
         from xllm_dit_runtime import DiTForwardOutput
@@ -477,8 +544,14 @@ class VideoPostprocess:
         device = latent.device
         main = torch.npu.current_stream(device)
         side = vae_audio_stream(device)
+        height, width = (dim * self.vae.scale_factor_spatial for dim in latent.shape[-2:])
         if self.buffer is not None:
-            self.buffer.begin()
+            self.buffer.begin(height, width)
+        if self.local_group is not None and not self.remote:
+            self.heights = _stripe_heights(height, self.rows, self.local_rows, self.balanced)
+            if self.color is None and (self.host_rgb is None or self.host_rgb.shape[1:3] != (height, width)):
+                batch = math.ceil(max(self.chunks) / self.local_size)
+                self.host_rgb = torch.empty((batch, height, width, 3), dtype=torch.uint8, pin_memory=True)
         driver = self.rank == 0
         transfers, pending = deque(), deque()
 
@@ -503,17 +576,14 @@ class VideoPostprocess:
             with torch.inference_mode(), torch.npu.stream(self.transfer):
                 self.transfer.wait_event(ready)
                 rgb.record_stream(self.transfer)
-                frames = self._gather_rgb(rgb[: n - loc])
-                if frames is None:
-                    return
-                self.buffer.publish(frames, base + loc)
+                self._publish_stripes(rgb[: n - loc], base + loc)
             if driver:
                 if len(pending) == 3:
                     pending.popleft().result()
                 pending.append(video.submit(self.buffer.consume, created.result(), base, n, width))
 
         with ThreadPoolExecutor(1) as video, ThreadPoolExecutor(1) as audio, ThreadPoolExecutor(1) as io:
-            created = video.submit(_open_encoder, self.encoder) if driver else None
+            created = video.submit(_open_encoder, self.encoder, width, height) if driver else None
             aac = None
 
             def launch():
@@ -548,5 +618,6 @@ class VideoPostprocess:
             result = DiTForwardOutput()
             if driver:
                 result.tensors = [video.submit(created.result().finish).result()]
+                self.buffer.warmed_sizes.add((height, width))
                 result.encoded_video = True
             return result

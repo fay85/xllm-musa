@@ -791,6 +791,31 @@ void ensure_xllm_ops_registered() {
 // Schema declarations (device-agnostic). Identical to cuda_ops_library.cpp —
 // compiled only under USE_NPU (mutually exclusive with USE_CUDA).
 TORCH_LIBRARY(xllm_ops, m) {
+  m.def("xvae_available() -> bool",
+        TORCH_FN(xllm::kernel::npu::xvae_available));
+  m.def(
+      "xvae_residual_halo(Tensor x, Tensor(a!) y, Tensor? skip, Tensor(b!) "
+      "saved, Tensor gamma, Tensor(c!) lr, Tensor(d!) tb, Tensor? old, int "
+      "radius) -> ()");
+  m.def(
+      "xvae_fill_halo(Tensor(a!) padded, Tensor left, Tensor right, Tensor "
+      "top, Tensor bottom, int radius) -> ()");
+  m.def(
+      "xvae_masked_norm(Tensor x, Tensor(a!) out, Tensor scale, Tensor? mask, "
+      "Tensor? old) -> ()");
+  m.def("xvae_repeat_rows(Tensor x, Tensor(a!) y, Tensor index) -> ()");
+  m.def(
+      "xvae_phase_add(Tensor x, Tensor y, Tensor(a!) out, Tensor index, int "
+      "rate) -> ()");
+  m.def("xvae_pack_rgb(Tensor x, Tensor(a!) y, Tensor index) -> ()");
+  m.def(
+      "xvae_copy_planes(Tensor src, int start, Tensor(a!) dst, int offset, int "
+      "count) -> ()");
+  m.def(
+      "xvae_residual_add(Tensor x, Tensor y, Tensor(a!) out, int offset) -> "
+      "()");
+  m.def("xvae_conv(Tensor x, Tensor w, Tensor b, Tensor(a!) y) -> ()");
+
   m.def(
       "mega_moe_ec(Tensor x, Tensor router, Tensor offsets, Tensor columns, "
       "Tensor w1, Tensor w2, Tensor sw1, Tensor sw2, Tensor gate) -> Tensor");
@@ -1263,6 +1288,16 @@ TORCH_LIBRARY(xllm_ops, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
+  m.impl("xvae_residual_halo", TORCH_FN(xllm::kernel::npu::xvae_residual_halo));
+  m.impl("xvae_fill_halo", TORCH_FN(xllm::kernel::npu::xvae_fill_halo));
+  m.impl("xvae_masked_norm", TORCH_FN(xllm::kernel::npu::xvae_masked_norm));
+  m.impl("xvae_repeat_rows", TORCH_FN(xllm::kernel::npu::xvae_repeat_rows));
+  m.impl("xvae_phase_add", TORCH_FN(xllm::kernel::npu::xvae_phase_add));
+  m.impl("xvae_pack_rgb", TORCH_FN(xllm::kernel::npu::xvae_pack_rgb));
+  m.impl("xvae_copy_planes", TORCH_FN(xllm::kernel::npu::xvae_copy_planes));
+  m.impl("xvae_residual_add", TORCH_FN(xllm::kernel::npu::xvae_residual_add));
+  m.impl("xvae_conv", TORCH_FN(xllm::kernel::npu::xvae_conv));
+
   m.impl("mega_moe_ec", TORCH_FN(xllm::kernel::npu::mega_moe_ec));
   m.impl("dsa_kv_offloading_update_nope_out",
          TORCH_FN(xllm::kernel::npu::dsa_kv_offloading_update_nope_out));

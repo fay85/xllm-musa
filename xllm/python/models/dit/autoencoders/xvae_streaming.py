@@ -26,6 +26,8 @@ from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import CausalConv3d
 from xllm.python.npu_streams import vae_video_stream
 from xllm.python.parallel.vae_parallel import vae_extent
 
+DEVICE_SIZES = ((1088, 1920), (704, 1280), (448, 768))
+
 
 def _with_history(op, x: torch.Tensor, history: dict[CausalConv3d, torch.Tensor]) -> torch.Tensor:
     """Keep exactly two causal inputs, including exchanged spatial borders."""
@@ -125,27 +127,32 @@ def upsample(block: UpsampleBlock, x: torch.Tensor) -> torch.Tensor:
     return block.trim_halo(hidden, per_side=2) + shortcut
 
 
-def balance_rows(x: torch.Tensor, block: UpsampleBlock) -> torch.Tensor:
+def balance_spatial(x: torch.Tensor, block: UpsampleBlock, height: int, width: int) -> torch.Tensor:
+    """Move excess rows/columns to the next tile after the first 2x upsample."""
     rank = block._rank(x.device)
-    row, _, rows, cols = block._coords(x.device)
+    row, col, rows, cols = block._coords(x.device)
+    for axis, length, index, parts, stride in ((3, height, row, rows, cols), (4, width, col, cols, 1)):
+        if length % parts == 0:
+            continue
+        # These grids need at most one adjacent transfer per boundary.
+        start, count = vae_extent(length, index, parts)
+        target, size = vae_extent(2 * length, index, parts)
+        receive = 2 * start - target
+        send = receive + 2 * count - size
+        if send:
+            keep = x.size(axis) - send
+            collectives.send(x.narrow(axis, keep, send).contiguous(), rank + stride, block.vae_group)
+            x = x.narrow(axis, 0, keep)
+        if receive:
+            shape = list(x.shape)
+            shape[axis] = receive
+            edge = collectives.recv(x.new_empty(shape), rank - stride, block.vae_group)
+            x = torch.cat((edge, x), dim=axis)
+        x = x.contiguous()
+    return x
 
-    # Redistribute the doubled latent rows to the balanced 68-row grid.
-    def delta(i: int) -> int:
-        return 2 * vae_extent(34, i, rows)[0] - vae_extent(68, i, rows)[0]
 
-    send_rows = delta(row + 1)
-    recv_rows = delta(row)
-    if send_rows:
-        collectives.send(x[:, :, :, -send_rows:].contiguous(), rank + cols, block.vae_group)
-        x = x[:, :, :, :-send_rows]
-    if recv_rows:
-        buf = x.new_empty((*x.shape[:3], recv_rows, x.size(4)))
-        top = collectives.recv(buf, rank - cols, block.vae_group)
-        return torch.cat((top, x), dim=3)
-    return x.contiguous()
-
-
-def _head(decoder, z, rebalance):
+def _head(decoder, z, spatial):
     x = conv(decoder.conv_in, z)
     for block in decoder.mid_blocks:
         x = residual(block, x) if isinstance(block, ResidualBlock) else block(x)
@@ -154,9 +161,9 @@ def _head(decoder, z, rebalance):
             x = residual(block, x)
         else:
             x = upsample(block, x)
-            if rebalance:
-                x = balance_rows(x, block)
-                rebalance = False
+            if spatial:
+                x = balance_spatial(x, block, *spatial)
+                spatial = None
     return x
 
 
@@ -179,7 +186,8 @@ def supports_device_frames(vae, device: torch.device, height: int, width: int, f
     """The decoder grid belongs to the VAE group, independently of the DiT mesh."""
     _, _, rows, cols = vae._coords(device)
     return (
-        (height, width, frames, fps) == (1088, 1920, 241, 24)
+        (height, width) in DEVICE_SIZES
+        and (frames, fps) == (241, 24)
         and (vae.scale_factor_spatial, vae.scale_factor_temporal) == (32, 4)
         and vae.decoder.tail_start is not None
         and rows <= height // vae.scale_factor_spatial
@@ -194,8 +202,8 @@ def assemble_frames(vae, tile, latent, local_group=None, *, balanced=False, root
     count, height, width, channels = tile.shape
     scale = vae.scale_factor_spatial
     if balanced:
-        heights = [vae_extent(68, i, rows)[1] * 16 for i in range(rows)]
-        widths = [width] * cols
+        heights = [vae_extent(2 * latent.size(-2), i, rows)[1] * (scale // 2) for i in range(rows)]
+        widths = [vae_extent(2 * latent.size(-1), i, cols)[1] * (scale // 2) for i in range(cols)]
     else:
         heights = [vae_extent(latent.size(-2), i, rows)[1] * scale for i in range(rows)]
         widths = [vae_extent(latent.size(-1), i, cols)[1] * scale for i in range(cols)]
@@ -248,8 +256,9 @@ def decode_rgb_frames(
     decoder = vae.decoder
     z = vae.split(latent.to(vae.compute_dtype))
     rows, cols = vae._coords(z.device)[2:]
-    balance_rows = latent.size(-2) == 34 and (rows, cols) == (4, 4)
-    h = _head(decoder, z, balance_rows) if rows > 1 else decoder.forward_head(z)
+    balanced = rows > 1 and cols in (4, 8) and rows <= 8
+    spatial = latent.shape[-2:] if balanced else None
+    h = _head(decoder, z, spatial) if rows > 1 else decoder.forward_head(z)
     if after_head_callback is not None:
         after_head_callback()
     history: dict[CausalConv3d, torch.Tensor] = {}
@@ -262,4 +271,4 @@ def decode_rgb_frames(
         patch = vae.patch_size
         rgb = pixels.view(patch, patch, 3, frames, height, width)
         rgb = rgb.permute(3, 4, 0, 5, 1, 2).contiguous().view(frames, height * patch, width * patch, 3)
-        yield assemble_frames(vae, rgb, latent, local_group, balanced=balance_rows, root_only=root_only)
+        yield assemble_frames(vae, rgb, latent, local_group, balanced=balanced, root_only=root_only)

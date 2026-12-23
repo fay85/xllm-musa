@@ -8,6 +8,7 @@ cc_library(
     ../utils.h
   SRCS
     replace_token.cpp
+    xvae.cpp
     dsa_kv_offloading.cpp
     kda_replayssm.cpp
     laser_attention.cpp

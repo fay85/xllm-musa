@@ -43,23 +43,26 @@ void require(bool ok, const char* message) {
 // Match the host encoder's full-frame chroma filtering at stripe boundaries.
 // NV12 only changes how the two chroma planes are stored.
 void Nv12Mp4Encoder::convert_rgb(const torch::Tensor& rgb, torch::Tensor nv12) {
-  constexpr int32_t kWidth = 1920;
-  constexpr int32_t kHeight = 1088;
-  constexpr int32_t kPixels = kWidth * kHeight;
   require(rgb.device().is_cpu() && rgb.scalar_type() == torch::kUInt8 &&
-              rgb.is_contiguous() && rgb.dim() == 4 && rgb.size(1) == kHeight &&
-              rgb.size(2) == kWidth && rgb.size(3) == 3 &&
-              nv12.device().is_cpu() && nv12.scalar_type() == torch::kUInt8 &&
-              nv12.is_contiguous() && nv12.dim() == 3 &&
-              nv12.size(0) == rgb.size(0) && nv12.size(1) == kHeight * 3 / 2 &&
-              nv12.size(2) == kWidth,
-          "Expected contiguous CPU uint8 RGB and NV12 frames at 1920x1088");
+              rgb.is_contiguous() && rgb.dim() == 4 && rgb.size(3) == 3 &&
+              rgb.size(1) > 0 && rgb.size(2) > 0 && rgb.size(1) % 2 == 0 &&
+              rgb.size(2) % 2 == 0 && rgb.size(1) <= INT32_MAX &&
+              rgb.size(2) <= INT32_MAX / 3 && nv12.device().is_cpu() &&
+              nv12.scalar_type() == torch::kUInt8 && nv12.is_contiguous() &&
+              nv12.dim() == 3 && nv12.size(0) == rgb.size(0) &&
+              nv12.size(1) == rgb.size(1) * 3 / 2 &&
+              nv12.size(2) == rgb.size(2),
+          "Expected matching, even-sized, contiguous CPU uint8 RGB and NV12 "
+          "frames");
+  const int32_t width = static_cast<int32_t>(rgb.size(2));
+  const int32_t height = static_cast<int32_t>(rgb.size(1));
+  const int64_t pixels = rgb.size(1) * rgb.size(2);
   std::unique_ptr<SwsContext, decltype(&sws_freeContext)> context(
-      sws_getContext(kWidth,
-                     kHeight,
+      sws_getContext(width,
+                     height,
                      AV_PIX_FMT_RGB24,
-                     kWidth,
-                     kHeight,
+                     width,
+                     height,
                      AV_PIX_FMT_NV12,
                      SWS_BILINEAR,
                      nullptr,
@@ -67,16 +70,16 @@ void Nv12Mp4Encoder::convert_rgb(const torch::Tensor& rgb, torch::Tensor nv12) {
                      nullptr),
       sws_freeContext);
   require(context != nullptr, "Cannot initialize RGB to NV12 conversion");
-  const int32_t src_stride[4] = {3 * kWidth};
-  const int32_t dst_stride[4] = {kWidth, kWidth};
+  const int32_t src_stride[4] = {3 * width};
+  const int32_t dst_stride[4] = {width, width};
   for (int64_t i = 0; i < rgb.size(0); ++i) {
-    const uint8_t* src[4] = {rgb.data_ptr<uint8_t>() + i * 3 * kPixels};
-    uint8_t* y = nv12.data_ptr<uint8_t>() + i * 3 * kPixels / 2;
-    uint8_t* dst[4] = {y, y + kPixels};
-    require(sws_scale(
-                context.get(), src, src_stride, 0, kHeight, dst, dst_stride) ==
-                kHeight,
-            "Incomplete RGB to NV12 conversion");
+    const uint8_t* src[4] = {rgb.data_ptr<uint8_t>() + i * 3 * pixels};
+    uint8_t* y = nv12.data_ptr<uint8_t>() + i * 3 * pixels / 2;
+    uint8_t* dst[4] = {y, y + pixels};
+    require(
+        sws_scale(context.get(), src, src_stride, 0, height, dst, dst_stride) ==
+            height,
+        "Incomplete RGB to NV12 conversion");
   }
 }
 

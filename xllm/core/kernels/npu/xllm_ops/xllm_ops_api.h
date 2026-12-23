@@ -886,4 +886,50 @@ void dsa_kv_offloading_serve_rope_planned_out(torch::Tensor& host,
                                               torch::Tensor& selection,
                                               torch::Tensor& selection_rope);
 
+bool xvae_available();
+void xvae_residual_halo(const at::Tensor& x,
+                        const at::Tensor& y,
+                        const std::optional<at::Tensor>& skip,
+                        const at::Tensor& saved,
+                        const at::Tensor& gamma,
+                        const at::Tensor& lr,
+                        const at::Tensor& tb,
+                        const std::optional<at::Tensor>& old,
+                        int64_t radius);
+void xvae_fill_halo(const at::Tensor& padded,
+                    const at::Tensor& left,
+                    const at::Tensor& right,
+                    const at::Tensor& top,
+                    const at::Tensor& bottom,
+                    int64_t radius);
+void xvae_masked_norm(const at::Tensor& x,
+                      const at::Tensor& out,
+                      const at::Tensor& scale,
+                      const std::optional<at::Tensor>& mask,
+                      const std::optional<at::Tensor>& old);
+void xvae_repeat_rows(const at::Tensor& x,
+                      const at::Tensor& y,
+                      const at::Tensor& index);
+void xvae_phase_add(const at::Tensor& x,
+                    const at::Tensor& y,
+                    const at::Tensor& out,
+                    const at::Tensor& index,
+                    int64_t rate);
+void xvae_pack_rgb(const at::Tensor& x,
+                   const at::Tensor& y,
+                   const at::Tensor& index);
+void xvae_copy_planes(const at::Tensor& src,
+                      int64_t start,
+                      const at::Tensor& dst,
+                      int64_t offset,
+                      int64_t count);
+void xvae_residual_add(const at::Tensor& x,
+                       const at::Tensor& y,
+                       const at::Tensor& out,
+                       int64_t offset);
+void xvae_conv(const at::Tensor& x,
+               const at::Tensor& w,
+               const at::Tensor& b,
+               const at::Tensor& y);
+
 }  // namespace xllm::kernel::npu

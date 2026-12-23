@@ -99,7 +99,7 @@ class MediaRuntime:
 
         if not VideoPostprocess.supports_request(model, height, width, frames, fps):
             return None
-        # The supported video shape, rate and model fix the audio length.
+        # All supported sizes have the same duration and audio length.
         # Cache group resources, never a request's writer or encoded bytes.
         if self._encoder is None:
             self._encoder = VideoPostprocess(model, audio_length, self._backend)

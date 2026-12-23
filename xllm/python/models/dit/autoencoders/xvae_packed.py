@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections import deque
+from functools import lru_cache
 from itertools import accumulate
 
 import torch
@@ -89,13 +90,13 @@ def merge_up(op, x, skip, weight, cube, p):
     if not (kernels.is_packed(x) and kernels.is_packed(skip)):
         raise ValueError("Unsupported XVAE tensor layout in merge_up")
     y = torch.empty((t, c // 16, h, w, 16), dtype=x.dtype, device=x.device)
-    kernels.ops.residual_add(x, skip, y, 0)
+    kernels.ops.xvae_residual_add(x, skip, y, 0)
     padded = kernels.one_border(op, kernels.one_border(op, y, "w"), "h")
     if not (padded.is_contiguous()):
         raise ValueError("Unsupported XVAE tensor layout in merge_up")
     enlarged = kernels.alloc((1, c, t, 2 * h + 4, 2 * w + 4), x)
     row, ph = kernels.get_maps(x.device, w, 1)
-    kernels.ops.repeat_rows(padded, enlarged, row)
+    kernels.ops.xvae_repeat_rows(padded, enlarged, row)
     main = torch.npu.current_stream(x.device)
     cube.wait_event(main.record_event())
     with torch.npu.stream(cube):
@@ -111,12 +112,15 @@ def merge_up(op, x, skip, weight, cube, p):
 def finish_spatial(v, state):
     y, ph, c, t, h, w = state
     out = kernels.alloc((1, c // 2, t, 2 * h, 2 * w), v)
-    kernels.ops.phase_add(y, v, out, ph, c, t, h, w, 1)
+    kernels.ops.xvae_phase_add(y, v, out, ph, 1)
     return out
 
 
-def _kv_layout(device: torch.device, rows: int, cols: int) -> tuple[torch.Tensor, int, int]:
-    """Index the unpadded 34x60 K/V grid in the rank-major gather buffer."""
+@lru_cache(maxsize=3)
+def _kv_layout(
+    device: torch.device, rows: int, cols: int, frames: int, h: int, w: int
+) -> tuple[torch.Tensor, int, int]:
+    """Index the unpadded K/V grid in the rank-major gather buffer."""
 
     def locations(length: int, parts: int) -> tuple[torch.Tensor, torch.Tensor, int]:
         sizes = [vae_extent(length, i, parts)[1] for i in range(parts)]
@@ -124,10 +128,10 @@ def _kv_layout(device: torch.device, rows: int, cols: int) -> tuple[torch.Tensor
         local = torch.arange(length) - torch.tensor([0, *accumulate(sizes)])[owner]
         return owner, local, sizes[0]
 
-    row, y, height = locations(34, rows)
-    col, x, width = locations(60, cols)
+    row, y, height = locations(h, rows)
+    col, x, width = locations(w, cols)
     rank = row[:, None] * cols + col
-    plane = rank * 122 + torch.arange(122)[:, None, None]
+    plane = rank * (2 * frames) + torch.arange(2 * frames)[:, None, None]
     index = (plane * height + y[:, None]) * width + x
     return index.flatten().to(device=device, dtype=torch.int32), height, width
 
@@ -140,7 +144,7 @@ def _pack_kv(k: torch.Tensor, v: torch.Tensor, h: int, w: int) -> torch.Tensor:
 
 
 def take(merged, indices):
-    return merged.view(-1, 1280).index_select(0, indices).view(2, 61, 1, 2040, 1280)
+    return merged.view(-1, 1280).index_select(0, indices).view(2, 61, 1, -1, 1280)
 
 
 def spatial_attention(m, x, layout):
@@ -166,30 +170,11 @@ def scale_for(norm):
     return values.view(-1, 16).t().reshape(-1, 1).expand(-1, 8).contiguous()
 
 
-def _balance_columns(x, block):
-    # Shift the boundaries of 16/16/16/16/14/14/14/14 to 15 columns.
-    rank = block._rank(x.device)
-    col = rank % 8
-    right = min(col + 1, 7 - col)
-    left = min(col, 8 - col)
-    if right:
-        collectives.send(x[..., -right:].contiguous(), rank + 1, block.vae_group)
-        x = x[..., :-right]
-    if left:
-        edge = collectives.recv(x.new_empty((*x.shape[:-1], left)), rank - 1, block.vae_group)
-        x = torch.cat((edge, x), dim=-1)
-    return x.contiguous()
-
-
 class PackedXVAEDecoder:
     def __init__(self, vae, device, local_group=None):
         self.vae = vae
         self.cube = vae_video_stream(device)
         self.local_group = local_group
-        rows, cols = vae._coords(device)[2:]
-        self.kv_layout = _kv_layout(device, rows, cols)
-        self.width = 120 // cols
-        self.pixel_index = kernels.rgb_index(device, 8 * self.width)
         dec = vae.decoder
 
         def residual_ops(blocks):
@@ -220,11 +205,11 @@ class PackedXVAEDecoder:
 
     def _conv(self, x, w, b):
         bias = self.bias.get(id(w))
-        if bias is None or x.size(2) != 26:
+        if bias is None or x.size(2) not in (26, 10, 3):
             return F.conv3d(x, w, b)
-        _, c, _, h, width = x.shape
-        out = kernels.alloc((1, c, 24, h - 2, width - 2), x)
-        kernels.ops.conv24(x, w, bias, out)
+        _, c, t, h, width = x.shape
+        out = kernels.alloc((1, c, t - 2, h - 2, width - 2), x)
+        kernels.ops.xvae_conv(x, w, bias, out)
         return out
 
     def decode(self, latent, schedule_audio):
@@ -243,23 +228,24 @@ class PackedXVAEDecoder:
         dec = vae.decoder
         cube = self.cube
         main = torch.npu.current_stream(latent.device)
+        rows, cols = vae._coords(latent.device)[2:]
+        layout = _kv_layout(latent.device, rows, cols, *latent.shape[-3:])
         latent_part = vae.split(latent.to(vae.compute_dtype))
         x = streaming.conv(dec.conv_in, latent_part)
         for layer in dec.mid_blocks:
             x = (
                 streaming.residual(layer, x)
                 if isinstance(layer, ResidualBlock)
-                else spatial_attention(layer, x, self.kv_layout)
+                else spatial_attention(layer, x, layout)
             )
         for layer in dec.up_blocks[:3]:
             x = streaming.residual(layer, x)
         up3 = dec.up_blocks[3]
-        x = streaming.balance_rows(streaming.upsample(up3, x), up3)
-        if self.width == 15:
-            x = _balance_columns(x, up3)
+        x = streaming.balance_spatial(streaming.upsample(up3, x), up3, *latent.shape[-2:])
         h1 = x.size(3)
         h2, h3 = 2 * h1, 4 * h1
-        w1 = self.width
+        w1 = 2 * latent.size(-1) // cols
+        pixel_index = kernels.rgb_index(latent.device, 8 * w1)
         w2, w3 = 2 * w1, 4 * w1
         if x.shape != (1, 1280, 61, h1, w1):
             raise ValueError("Unsupported XVAE tensor layout in decode")
@@ -291,7 +277,7 @@ class PackedXVAEDecoder:
         plane1, plane2, plane3 = 1280 * h1 * w1, 640 * h2 * w2, 320 * h3 * w3
 
         def copy(src, si, dst, di, n, plane):
-            kernels.ops.copy_planes(src, si * plane, dst, di * plane, n * plane)
+            kernels.ops.xvae_copy_planes(src, si * plane, dst, di * plane, n * plane)
 
         def submit(p, pad, w, b, padding=0):
             cube.wait_event(main.record_event())
@@ -356,7 +342,7 @@ class PackedXVAEDecoder:
                         raise ValueError("Unsupported XVAE tensor layout in decode")
                     doubled = kernels.alloc((1, 1280, length, h2 + 4, w2 + 4), seed)
                     row, _ = kernels.get_maps(seed.device, w1, 2)
-                    kernels.ops.repeat_rows(padded, doubled, row)
+                    kernels.ops.xvae_repeat_rows(padded, doubled, row)
                     submit(local, doubled, self.zoom[7], up7.spatial[1].bias)
                 else:
                     v = kernels.packed(wait(local))
@@ -400,7 +386,7 @@ class PackedXVAEDecoder:
                         v = kernels.packed(wait(q))
                         if not (v.shape == q.skip.shape and v.size(2) == widths[ix]):
                             raise ValueError("Unsupported XVAE tensor layout in decode")
-                        kernels.ops.residual_add(v, q.skip, planes, place * plane2)
+                        kernels.ops.xvae_residual_add(v, q.skip, planes, place * plane2)
                         place += widths[ix]
                         q.value = q.skip = None
                     if not (place == starts[k + 1]):
@@ -429,7 +415,7 @@ class PackedXVAEDecoder:
                         raise ValueError("Unsupported XVAE tensor layout in decode")
                     doubled = kernels.alloc((1, 640, count, h3 + 4, w3 + 4), planes)
                     row, _ = kernels.get_maps(planes.device, w2, 2)
-                    kernels.ops.repeat_rows(padded, doubled, row)
+                    kernels.ops.xvae_repeat_rows(padded, doubled, row)
                     submit(p, doubled, self.zoom[11], up.spatial[1].bias)
                 else:
                     v = kernels.packed(wait(p))
@@ -461,7 +447,7 @@ class PackedXVAEDecoder:
                 copy(joined, stops[batch], p.value, 0, n, plane3)
             x = wait(p)
             if j == 14:
-                tile = kernels.rgb(x, self.pixel_index)
+                tile = kernels.rgb(x, pixel_index)
                 p.value = None
                 yield streaming.assemble_frames(vae, tile, latent, self.local_group, balanced=True)
                 continue

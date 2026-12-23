@@ -68,32 +68,38 @@ class DvppVideoColorConverter final : public VideoFrameConverter {
   torch::Tensor convert(const torch::Tensor& rgb) override {
     if (!(open_ && rgb.device().type() == torch::DeviceType::PrivateUse1 &&
           rgb.get_device() == device_ && rgb.scalar_type() == torch::kUInt8 &&
-          rgb.is_contiguous() && rgb.dim() == 4 && rgb.size(1) == kHeight &&
-          rgb.size(2) == kWidth && rgb.size(3) == 3)) {
+          rgb.is_contiguous() && rgb.dim() == 4 && rgb.size(1) > 0 &&
+          rgb.size(1) <= kHeight && rgb.size(1) % 2 == 0 && rgb.size(2) > 0 &&
+          rgb.size(2) <= kWidth && rgb.size(2) % 16 == 0 && rgb.size(3) == 3)) {
       throw std::invalid_argument(
-          "Expected contiguous NPU RGB frames [T,1088,1920,3]");
+          "Expected contiguous NPU RGB frames [T,H,W,3] with even H and "
+          "16-aligned W");
     }
+    const uint32_t width = static_cast<uint32_t>(rgb.size(2));
+    const uint32_t height = static_cast<uint32_t>(rgb.size(1));
+    const uint32_t rgb_bytes = height * width * 3;
+    const uint32_t nv12_bytes = rgb_bytes / 2;
     torch::Tensor output =
-        torch::empty({rgb.size(0), kHeight * 3 / 2, kWidth}, rgb.options());
+        torch::empty({rgb.size(0), height * 3 / 2, width}, rgb.options());
     hi_vpc_pic_info src{rgb_.get(),
-                        kRgbBytes,
-                        kWidth,
-                        kHeight,
-                        kWidth * 3,
-                        kHeight,
+                        rgb_bytes,
+                        width,
+                        height,
+                        width * 3,
+                        height,
                         HI_PIXEL_FORMAT_RGB_888};
     hi_vpc_pic_info dst{nv12_.get(),
-                        kNv12Bytes,
-                        kWidth,
-                        kHeight,
-                        kWidth,
-                        kHeight,
+                        nv12_bytes,
+                        width,
+                        height,
+                        width,
+                        height,
                         HI_PIXEL_FORMAT_YUV_SEMIPLANAR_420};
     for (int64_t i = 0; i < rgb.size(0); ++i) {
       check_dvpp(aclrtMemcpy(rgb_.get(),
-                             kRgbBytes,
-                             rgb.data_ptr<uint8_t>() + i * kRgbBytes,
-                             kRgbBytes,
+                             rgb_bytes,
+                             rgb.data_ptr<uint8_t>() + i * rgb_bytes,
+                             rgb_bytes,
                              ACL_MEMCPY_DEVICE_TO_DEVICE),
                  "Copy RGB");
       uint32_t task = 0;
@@ -102,10 +108,10 @@ class DvppVideoColorConverter final : public VideoFrameConverter {
                  "Convert RGB to NV12");
       check_dvpp(hi_mpi_vpc_get_process_result(device_, task, kTimeoutMs),
                  "Wait for NV12");
-      check_dvpp(aclrtMemcpy(output.data_ptr<uint8_t>() + i * kNv12Bytes,
-                             kNv12Bytes,
+      check_dvpp(aclrtMemcpy(output.data_ptr<uint8_t>() + i * nv12_bytes,
+                             nv12_bytes,
                              nv12_.get(),
-                             kNv12Bytes,
+                             nv12_bytes,
                              ACL_MEMCPY_DEVICE_TO_DEVICE),
                  "Copy NV12");
     }
