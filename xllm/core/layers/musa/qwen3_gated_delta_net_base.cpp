@@ -1143,6 +1143,14 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       qkvz_padded =
           qkvz.view({hidden_states.values.size(0), -1, qkvz.size(-1)});
     }
+  } else if (use_packed_multiseq_prefill && pcp_context == nullptr &&
+             synchronize_mate_prefill && uses_contiguous_qkvzba_layout() &&
+             tp_size_ == 1) {
+    // Match the single-sequence PD projection, including BF16 rounding
+    // of the gates. Keep the packed time dimension and strided columns.
+    auto [qkvz, ba] = project_flat_inputs(hidden_states);
+    qkvz_padded = qkvz.unsqueeze(0);
+    ba_padded = ba.unsqueeze(0);
   } else if (pcp_context != nullptr || use_packed_multiseq_prefill) {
     const torch::Tensor qkvz = project_qkvz(hidden_states);
     if (pcp_context != nullptr) {
