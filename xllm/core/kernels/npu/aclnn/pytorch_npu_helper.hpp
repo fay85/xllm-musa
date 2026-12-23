@@ -256,7 +256,8 @@ inline void* get_op_api_func_addr(const char* api_name) {
       std::string cust_opapi_lib =
           real_path(it + "/" + get_cust_op_api_lib_name());
       if (cust_opapi_lib.empty()) {
-        break;
+        // Other providers may add entries without an op API library.
+        continue;
       }
       void* cust_op_api_handler =
           get_op_api_lib_handler(cust_opapi_lib.c_str());
@@ -277,7 +278,8 @@ inline void* get_op_api_func_addr(const char* api_name) {
       std::string default_cust_opapi_lib =
           real_path(it + "/" + get_cust_op_api_lib_name());
       if (default_cust_opapi_lib.empty()) {
-        break;
+        // Other providers may add entries without an op API library.
+        continue;
       }
       void* cust_op_api_handler =
           get_op_api_lib_handler(default_cust_opapi_lib.c_str());

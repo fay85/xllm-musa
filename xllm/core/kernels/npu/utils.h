@@ -44,6 +44,8 @@ void check_tensor_shapes_equal(const torch::Tensor& a,
                                const std::string& func_name = "");
 bool is_ascend950();
 bool is_ascend_a2();
+// Queries the current device without caching the process's first SoC.
+bool is_current_device_ascend_a2();
 bool is_ascend_a3();
 torch::Tensor expand_kv_heads(const torch::Tensor& tensor,
                               int64_t num_heads,

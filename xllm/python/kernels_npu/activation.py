@@ -20,6 +20,7 @@ import torch
 import torch_npu
 
 silu_and_mul = torch.ops.xllm_ops.silu_and_mul
+try_sigmoid_mul = torch.ops.xllm_ops.try_sigmoid_mul
 _DEQUANT_SWIGLU_QUANT = torch_npu.npu_dequant_swiglu_quant
 
 
@@ -46,5 +47,6 @@ def dequant_swiglu_quant(
 
 __all__ = [
     "silu_and_mul",
+    "try_sigmoid_mul",
     "dequant_swiglu_quant",
 ]

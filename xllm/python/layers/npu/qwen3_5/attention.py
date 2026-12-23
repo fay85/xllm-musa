@@ -31,12 +31,19 @@ from xllm.python.layers.qwen3_5.common import (
 )
 from xllm.python.layers.sequence_parallel import sp_row_parallel_projection
 from xllm.python.layers.sequence_parallel_metadata import SpMetadata
-from xllm.python.model_executor.forward_context import get_execution_context, get_forward_context_or_none
+from xllm.python.model_executor.forward_context import (
+    get_execution_context,
+    get_forward_context,
+    get_forward_context_or_none,
+    in_acl_graph,
+)
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
     load_gqa_fused_attention,
 )
+
+_FIA_SIGMOID_MUL_DECODE_SHAPE = (16, 2048)
 
 
 class NpuQwen3_5Attention(nn.Module):
@@ -60,6 +67,12 @@ class NpuQwen3_5Attention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         rotary_dim = int(self.head_dim * cfg.partial_rotary_factor)
         is_npu = device.type in ("npu", "privateuseone")
+        self._sigmoid_mul_enabled = (
+            is_npu
+            and dtype == torch.bfloat16
+            and cfg.attn_output_gate
+            and self.q_size == _FIA_SIGMOID_MUL_DECODE_SHAPE[1]
+        )
         self._fused_qkv_enabled = (
             is_npu
             and dtype == torch.bfloat16
@@ -208,6 +221,27 @@ class NpuQwen3_5Attention(nn.Module):
             return sp_row_parallel_projection(self.o_proj, output, sp_layout)
         return self.o_proj(output)
 
+    def _apply_output_gate(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        # Only the validated Qwen3.5 bucket uses the fused output gate.
+        if (
+            self._sigmoid_mul_enabled
+            and output.shape == _FIA_SIGMOID_MUL_DECODE_SHAPE
+            and gate.shape == _FIA_SIGMOID_MUL_DECODE_SHAPE
+            and in_acl_graph()
+        ):
+            metadata = get_forward_context().metadata
+            if not (
+                metadata.is_prefill
+                or metadata.is_chunked_prefill
+                or metadata.is_mixed
+                or metadata.is_spec_verify
+                or metadata.use_dflash_proposal_attention
+            ):
+                fused = kernels.try_sigmoid_mul(output, gate)
+                if fused is not None:
+                    return fused
+        return output * torch.sigmoid(gate)
+
     def _forward_standard(
         self,
         positions: torch.Tensor,
@@ -235,7 +269,7 @@ class NpuQwen3_5Attention(nn.Module):
         k = self.rotary(positions, k).reshape(-1, self.kv_size)
         output = self.attn(q, k, v)
         if gate is not None:
-            output = output * torch.sigmoid(gate.reshape(-1, self.q_size))
+            output = self._apply_output_gate(output, gate.reshape(-1, self.q_size))
         return self._project_output(output)
 
     def forward(
@@ -265,5 +299,5 @@ class NpuQwen3_5Attention(nn.Module):
             key.view(num_tokens, self.kv_size),
             value.view(num_tokens, self.kv_size),
         )
-        output = output * torch.sigmoid(gate.view(num_tokens, self.q_size))
+        output = self._apply_output_gate(output, gate.view(num_tokens, self.q_size))
         return self._project_output(output)

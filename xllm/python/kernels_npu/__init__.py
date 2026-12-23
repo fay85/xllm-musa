@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from .dsa import sparse_flash_mla_swa, sparse_flash_mla_swa_metadata, supports_sparse_flash_mla_swa
 
 _EXPORTS = {
-    "activation": ("silu_and_mul",),
+    "activation": ("silu_and_mul", "try_sigmoid_mul"),
     "attention": (
         "batch_matmul_transpose",
         "fusion_attention_bsnd",
@@ -204,6 +204,7 @@ __all__ = [
     "rms_norm_sigmoid_gated",
     "fused_eh_norm",
     "silu_and_mul",
+    "try_sigmoid_mul",
     "rms_norm_channels",
     "supports_rms_norm_channels",
     "dequant_swiglu_quant",

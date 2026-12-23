@@ -976,6 +976,7 @@ TORCH_LIBRARY(xllm_ops, m) {
       "bool gqa_expand, bool layout_bnsd, bool kv_interleaved) -> "
       "(Tensor, Tensor, Tensor)");
   m.def("silu_and_mul(Tensor input) -> Tensor");
+  m.def("try_sigmoid_mul(Tensor input, Tensor gate) -> Tensor?");
   m.def("has_dispatch_ffn_combine() -> bool");
   m.def(
       "dispatch_ffn_combine(Tensor input, Tensor weight1, Tensor weight2, "
@@ -1310,6 +1311,7 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("split_qkv_norm_rope",
          TORCH_FN(xllm::kernel::npu::split_qkv_norm_rope));
   m.impl("silu_and_mul", TORCH_FN(xllm::silu_and_mul_npu));
+  m.impl("try_sigmoid_mul", TORCH_FN(xllm::kernel::npu::try_npu_sigmoid_mul));
   m.impl("dispatch_ffn_combine", TORCH_FN(xllm::dispatch_ffn_combine_npu));
   m.impl("mega_moe", TORCH_FN(xllm::mega_moe_npu));
   m.impl("inplace_partial_rotary_mul",

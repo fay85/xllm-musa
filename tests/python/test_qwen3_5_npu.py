@@ -1965,3 +1965,79 @@ def test_can_fuse_moe_tp_reductions_rejects_context_parallel() -> None:
 
     cfg = SimpleNamespace(dp_size=1, cp_size=2, tp_size=4, moe_tp_size=1, ep_size=4)
     assert can_fuse_moe_tp_reductions(cfg) is False
+
+
+@torch.inference_mode()
+def test_fia_output_gate_sigmoid_mul_acl_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch_npu = pytest.importorskip("torch_npu")
+    if not torch_npu.npu.is_available() or not hasattr(torch.ops.xllm_ops, "try_sigmoid_mul"):
+        pytest.skip("requires an NPU with the native xLLM SigmoidMul registration")
+
+    device = torch.device("npu", torch_npu.npu.current_device())
+    output = torch.linspace(-2, 2, 16 * 2048).view(16, 2048).to(device, torch.bfloat16)
+    gate_values = torch.tensor([-128.0, -16.0, -4.0, -1.0, 0.0, 1.0, 4.0, 128.0], device=device)
+    gate = gate_values.to(torch.bfloat16).repeat(16, 256)
+    native = torch.ops.xllm_ops.try_sigmoid_mul
+    other_bucket = native(output[:8], gate[:8])
+    assert other_bucket is not None
+    torch.testing.assert_close(other_bucket, output[:8] * torch.sigmoid(gate[:8]), rtol=1 / 64, atol=1e-6)
+    assert native(output[:8], gate) is None
+    assert native(output[:, :127].contiguous(), gate[:, :127].contiguous()) is None
+    assert native(output.float(), gate.float()) is None
+    assert native(output, gate.t().contiguous().t()) is None
+
+    attention = NpuQwen3_5Attention.__new__(NpuQwen3_5Attention)
+    torch.nn.Module.__init__(attention)
+    attention._sigmoid_mul_enabled = True
+    metadata = SimpleNamespace(
+        is_prefill=False,
+        is_chunked_prefill=False,
+        is_mixed=False,
+        is_spec_verify=False,
+        use_dflash_proposal_attention=False,
+    )
+    context = ForwardContext(None, device, metadata, [], execution_state=AclGraphExecutionState({}))
+
+    monkeypatch.setattr(kernels, "try_sigmoid_mul", lambda *_: None, raising=False)
+    with forward_context(context):
+        torch.testing.assert_close(attention._apply_output_gate(output, gate), output * torch.sigmoid(gate))
+
+    fused_calls = []
+
+    def record_fusion(value: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        fused = native(value, logits)
+        assert fused is not None, "the test must exercise the native fused path"
+        fused_calls.append(fused)
+        return fused
+
+    monkeypatch.setattr(kernels, "try_sigmoid_mul", record_fusion)
+    with forward_context(context):
+        torch.testing.assert_close(
+            attention._apply_output_gate(output[:8], gate[:8]),
+            output[:8] * torch.sigmoid(gate[:8]),
+        )
+    assert not fused_calls
+
+    metadata.is_spec_verify = True
+    with forward_context(context):
+        torch.testing.assert_close(attention._apply_output_gate(output, gate), output * torch.sigmoid(gate))
+    assert not fused_calls
+    metadata.is_spec_verify = False
+
+    with forward_context(context):
+        attention._apply_output_gate(output, gate)
+    torch_npu.npu.synchronize()
+    fused_calls.clear()
+
+    graph = torch_npu.npu.NPUGraph()
+    with torch_npu.npu.graph(graph), forward_context(context):
+        actual = attention._apply_output_gate(output, gate)
+    assert len(fused_calls) == 1 and fused_calls[0] is actual
+
+    for flip_gate in (False, True):
+        if flip_gate:
+            gate.neg_()
+        expected = output * torch.sigmoid(gate)
+        graph.replay()
+        torch_npu.npu.synchronize()
+        torch.testing.assert_close(actual, expected, rtol=1 / 64, atol=1e-6)

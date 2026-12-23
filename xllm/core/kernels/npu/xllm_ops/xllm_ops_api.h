@@ -328,6 +328,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
 
 bool supports_sparse_flash_mla_swa();
 
+std::optional<torch::Tensor> try_npu_sigmoid_mul(const torch::Tensor& input,
+                                                 const torch::Tensor& gate);
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 sparse_flash_mla_swa_metadata(const torch::Tensor& cu_seqlens_q,
                               const torch::Tensor& kv_seq_lens,

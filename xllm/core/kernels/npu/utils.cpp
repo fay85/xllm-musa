@@ -128,13 +128,15 @@ bool is_ascend950() {
          std::string(soc_name).find("Ascend950") != std::string::npos;
 }
 
+bool is_current_device_ascend_a2() {
+  const std::string soc_name = normalized_soc_name();
+  return soc_name.find("910") != std::string::npos &&
+         soc_name.find("910C") == std::string::npos &&
+         soc_name.find("910_93") == std::string::npos;
+}
+
 bool is_ascend_a2() {
-  static const bool kIsAscendA2 = []() {
-    const std::string soc_name = normalized_soc_name();
-    return soc_name.find("910") != std::string::npos &&
-           soc_name.find("910C") == std::string::npos &&
-           soc_name.find("910_93") == std::string::npos;
-  }();
+  static const bool kIsAscendA2 = is_current_device_ascend_a2();
   return kIsAscendA2;
 }
 
