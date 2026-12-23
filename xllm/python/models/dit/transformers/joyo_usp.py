@@ -279,6 +279,19 @@ def ring_all_gather_kv(packed: torch.Tensor) -> torch.Tensor:
     return gathered.unsqueeze(0) if squeeze else gathered
 
 
+def pack_ring_kv(k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Keep the transport row count for short HCCL transfers, but store K then V as dense planes."""
+    batch, tokens, heads, width = k.shape
+    return torch.stack((k, v), dim=1).view(batch, tokens, 2 * heads, width)
+
+
+def ring_kv_views(packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recover K and V without copying a received block."""
+    batch, tokens, channels, width = packed.shape
+    k, v = packed.view(batch, 2, tokens, channels // 2, width).unbind(dim=1)
+    return k, v
+
+
 def launch_ring_kv_gather(packed: torch.Tensor) -> Callable[[], torch.Tensor]:
     """Queue the ring packed-KV all-gather with ``async_op`` so Q Ulysses can hide it."""
     dist = torch.distributed
@@ -349,19 +362,20 @@ def merge_attn_lse(out_a: torch.Tensor, lse_a: torch.Tensor, out_b: torch.Tensor
 
 
 def lse_to_ring_stats(lse: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Turn an LSE ``[T, H]`` into RingAttentionMerge ``row_max`` / ``row_sum``."""
+    """Use LSE as the log-weight, with zero mass for non-finite entries."""
     finite = torch.isfinite(lse)
     row_max = torch.where(finite, lse.float(), torch.full_like(lse, float("-inf"), dtype=torch.float32))
-    row_sum = torch.where(finite, torch.ones_like(row_max), torch.zeros_like(row_max))
-    return row_max, row_sum
+    return row_max, finite.float()
 
 
-def merge_attn_lse_blocks_eager(outs: Sequence[torch.Tensor], lses: Sequence[torch.Tensor]) -> torch.Tensor:
+def merge_attn_lse_blocks_eager(
+    outs: Sequence[torch.Tensor] | torch.Tensor, lses: Sequence[torch.Tensor] | torch.Tensor
+) -> torch.Tensor:
     """One-shot LSE merge of ``R`` TND partials. Matches the fused kernel formula."""
-    if len(outs) != len(lses) or not outs:
+    if len(outs) != len(lses) or len(outs) == 0:
         raise ValueError("LSE merge needs one output and one LSE per ring block")
-    stacked_out = torch.stack([out.float() for out in outs], dim=0)
-    stacked_lse = torch.stack([lse.float() for lse in lses], dim=0)
+    stacked_out = (outs if isinstance(outs, torch.Tensor) else torch.stack(tuple(outs))).float()
+    stacked_lse = (lses if isinstance(lses, torch.Tensor) else torch.stack(tuple(lses))).float()
     top = stacked_lse.amax(dim=0).clamp_min(_LSE_FLOOR)
     weight = torch.exp(stacked_lse - top)
     weight = torch.where(torch.isfinite(stacked_lse), weight, torch.zeros_like(weight))
@@ -407,7 +421,7 @@ def ring_merge_library_paths() -> list[str]:
 
 
 class _RingMergeOp:
-    """aclnnRingAttentionMerge: one-shot merge of ``[blocks, heads, rows, D]`` partials."""
+    """aclnnRingAttentionMerge: one-shot merge of aligned output and statistics rows."""
 
     def __init__(self) -> None:
         library = None
@@ -510,24 +524,22 @@ def _ring_merge_op() -> _RingMergeOp | None:
 
 
 def _merge_attn_lse_blocks_fused(
-    operator: _RingMergeOp, outs: Sequence[torch.Tensor], lses: Sequence[torch.Tensor]
+    operator: _RingMergeOp, partials: torch.Tensor, lses: torch.Tensor
 ) -> torch.Tensor:
-    partials = []
-    row_max = []
-    row_sum = []
-    for out, lse in zip(outs, lses, strict=True):
-        stats_max, stats_sum = lse_to_ring_stats(lse)
-        partials.append(out.transpose(0, 1).contiguous())
-        row_max.append(stats_max.transpose(0, 1).contiguous())
-        row_sum.append(stats_sum.transpose(0, 1).contiguous())
-    partial_out = torch.stack(partials, dim=0).contiguous()
-    merged = torch.empty(partials[0].shape, dtype=torch.bfloat16, device=outs[0].device)
-    operator(partial_out, torch.stack(row_max, dim=0), torch.stack(row_sum, dim=0), merged)
-    return merged.transpose(0, 1).contiguous()
+    # RingAttentionMerge flattens its two middle axes. Keep [R, T, H, D]
+    # throughout, with the same [T, H] row order for the statistics.
+    row_max, row_sum = lse_to_ring_stats(lses)
+    merged = torch.empty_like(partials[0])
+    operator(partials, row_max, row_sum, merged)
+    return merged
 
 
-def merge_attn_lse_blocks(outs: Sequence[torch.Tensor], lses: Sequence[torch.Tensor]) -> torch.Tensor:
+def merge_attn_lse_blocks(
+    outs: Sequence[torch.Tensor] | torch.Tensor, lses: Sequence[torch.Tensor] | torch.Tensor
+) -> torch.Tensor:
     """Merge ring partials with RingAttentionMerge when the package provides it."""
+    if len(outs) != len(lses) or len(outs) == 0:
+        raise ValueError("LSE merge needs one output and one LSE per ring block")
     if len(outs) == 1:
         return outs[0]
     operator = _ring_merge_op()
@@ -547,7 +559,9 @@ def merge_attn_lse_blocks(outs: Sequence[torch.Tensor], lses: Sequence[torch.Ten
     if not can_fuse:
         return merge_attn_lse_blocks_eager(outs, lses)
     try:
-        return _merge_attn_lse_blocks_fused(operator, outs, lses)
+        partials = outs if isinstance(outs, torch.Tensor) else torch.stack(tuple(outs))
+        stats = lses if isinstance(lses, torch.Tensor) else torch.stack(tuple(lses))
+        return _merge_attn_lse_blocks_fused(operator, partials.contiguous(), stats.contiguous())
     except RuntimeError as exc:
         global _MERGE_OP, _MERGE_OP_MISSING
         _MERGE_OP = None
@@ -666,39 +680,44 @@ def packed_attn_lse(
     q_counts: tuple[int, ...],
     kv_counts: tuple[int, ...],
     laser_min_rows: int = HCCL_AICPU_MIN_ROWS,
+    *,
+    output: torch.Tensor | None = None,
+    stats: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run per-sample Laser or FA and return TND output plus LSE ``[T, H]``."""
-    query = q.squeeze(0)
-    key = k.squeeze(0)
-    value = v.squeeze(0)
+    """Write one ring partial and its [tokens, heads] LSE in packed sample order."""
+    query, key, value = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+    if output is None:
+        output = torch.empty_like(query, dtype=torch.float32 if q.dtype == torch.float16 else q.dtype)
+    if stats is None:
+        stats = query.new_empty(query.shape[:2], dtype=torch.float32)
     q_off = kv_off = 0
-    outputs: list[torch.Tensor] = []
-    lses: list[torch.Tensor] = []
     for q_rows, kv_rows in zip(q_counts, kv_counts, strict=True):
-        if q_rows <= 0:
-            kv_off += kv_rows
-            continue
-        chunk_q = query[q_off : q_off + q_rows].contiguous()
-        if kv_rows <= 0:
-            outputs.append(torch.zeros_like(chunk_q))
-            lses.append(chunk_q.new_full((q_rows, chunk_q.size(1)), float("-inf"), dtype=torch.float32))
-            q_off += q_rows
-            continue
-        chunk_k = key[kv_off : kv_off + kv_rows].contiguous()
-        chunk_v = value[kv_off : kv_off + kv_rows].contiguous()
-        if q_rows >= laser_min_rows and kv_rows >= laser_min_rows:
-            out, lse = kernels.laser_attention_tnd_rect_lse(chunk_q, chunk_k, chunk_v)
-        else:
-            out, lse = kernels.fusion_attention_lse(chunk_q, chunk_k, chunk_v)
-        outputs.append(out)
-        lses.append(lse)
-        q_off += q_rows
-        kv_off += kv_rows
+        q_end, kv_end = q_off + q_rows, kv_off + kv_rows
+        if q_rows:
+            dst = output[q_off:q_end]
+            lse = stats[q_off:q_end]
+            if not kv_rows:
+                dst.zero_()
+                lse.fill_(float("-inf"))
+            else:
+                chunk_q = query[q_off:q_end].contiguous()
+                chunk_k = key[kv_off:kv_end].contiguous()
+                chunk_v = value[kv_off:kv_end].contiguous()
+                laser = min(q_rows, kv_rows) >= laser_min_rows
+                if laser and q.dtype == torch.bfloat16:
+                    log_sum = kernels.laser_attention_bsnd_out(
+                        chunk_q, chunk_k, chunk_v, dst.unsqueeze(0), return_lse=True
+                    )
+                else:
+                    attend = kernels.laser_attention_tnd_rect_lse if laser else kernels.fusion_attention_lse
+                    part, log_sum = attend(chunk_q, chunk_k, chunk_v)
+                    dst.copy_(part)
+                lse.copy_(log_sum)
+        q_off, kv_off = q_end, kv_end
     if q_off < query.size(0):
-        pad = query.size(0) - q_off
-        outputs.append(query.new_zeros((pad, query.size(1), query.size(2))))
-        lses.append(query.new_zeros((pad, query.size(1)), dtype=torch.float32))
-    return torch.cat(outputs, dim=0).unsqueeze(0), torch.cat(lses, dim=0)
+        output[q_off:].zero_()
+        stats[q_off:].fill_(float("-inf"))
+    return output.unsqueeze(0), stats
 
 
 def run_usp_ring_laser(
@@ -721,52 +740,43 @@ def run_usp_ring_laser(
     r_size = collectives.named_group_size(USP_R_GROUP, q.device)
     q_start = r_rank * host_len
     q_counts = packed_window_counts(lengths, q_start, q_start + host_len)
-    outs: list[torch.Tensor] = []
-    lses: list[torch.Tensor] = []
+    # Laser writes each block into the final merge buffer. Only the small
+    # per-head LSE view changes layout, never the [T, H, D] partials.
+    dtype = torch.float32 if q.dtype == torch.float16 else q.dtype
+    partials = q.new_empty((r_size, *q.shape[1:]), dtype=dtype)
+    stats = q.new_empty(partials.shape[:-1], dtype=torch.float32)
 
-    def _attend(peer: int, peer_k: torch.Tensor, peer_v: torch.Tensor) -> None:
+    def _attend(block: int, peer: int, peer_k: torch.Tensor, peer_v: torch.Tensor) -> None:
         start = peer * host_len
         kv_counts = packed_window_counts(lengths, start, start + host_len)
-        out, lse = packed_attn_lse(q, peer_k, peer_v, q_counts, kv_counts, laser_min_rows)
-        outs.append(out.squeeze(0))
-        lses.append(lse)
+        packed_attn_lse(
+            q, peer_k, peer_v, q_counts, kv_counts, laser_min_rows, output=partials[block], stats=stats[block]
+        )
 
     if usp_ring_p2p_enabled(r_size):
-        packed = torch.cat((k, v), dim=2).contiguous()
+        packed = pack_ring_kv(k, v)
         exchange = RingP2PExchange(packed)
-        current_packed = packed
         for step in range(r_size):
-            peer = (r_rank - step) % r_size
             if step + 1 < r_size:
-                exchange.start(exchange.payload if step == 0 else _prepare_ring_payload(current_packed)[0])
-            peer_k, peer_v = current_packed.chunk(2, dim=2)
-            _attend(peer, peer_k.contiguous(), peer_v.contiguous())
+                exchange.start(exchange.payload if step == 0 else _prepare_ring_payload(packed)[0])
+            _attend(step, (r_rank - step) % r_size, *ring_kv_views(packed))
             if step + 1 < r_size:
-                current_packed = exchange.wait()
-        return merge_attn_lse_blocks(outs, lses).unsqueeze(0)
-
-    local_kv_counts = packed_window_counts(lengths, q_start, q_start + host_len)
-    local_out, local_lse = packed_attn_lse(q, k, v, q_counts, local_kv_counts, laser_min_rows)
-    outs.append(local_out.squeeze(0))
-    lses.append(local_lse)
-    if wait_ring is None:
-        raise RuntimeError("USP ring Laser missing pending ring KV gather")
-    current = torch.npu.current_stream(q.device)
-    if comm is not None:
-        current.wait_stream(comm)
-    full = wait_ring()
-    full.record_stream(current)
-    gathered_k, gathered_v = full.chunk(2, dim=2)
-    for peer in range(r_size):
-        if peer == r_rank:
-            continue
-        start = peer * host_len
-        _attend(
-            peer,
-            gathered_k[:, start : start + host_len].contiguous(),
-            gathered_v[:, start : start + host_len].contiguous(),
-        )
-    return merge_attn_lse_blocks(outs, lses).unsqueeze(0)
+                packed = exchange.wait()
+    else:
+        _attend(0, r_rank, k, v)
+        if wait_ring is None:
+            raise RuntimeError("USP ring Laser missing pending ring KV gather")
+        current = torch.npu.current_stream(q.device)
+        if comm is not None:
+            current.wait_stream(comm)
+        full = wait_ring()
+        full.record_stream(current)
+        block = 1
+        for peer, packed in enumerate(full.split(host_len, dim=1)):
+            if peer != r_rank:
+                _attend(block, peer, *ring_kv_views(packed))
+                block += 1
+    return merge_attn_lse_blocks(partials, stats).unsqueeze(0)
 
 
 def cross_host_te_role(sp_mode: str, device: torch.device) -> str | None:

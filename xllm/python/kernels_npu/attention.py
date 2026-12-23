@@ -70,9 +70,11 @@ def fusion_attention_lse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> t
     return out, lse
 
 
-def laser_attention_bsnd_out(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, output: torch.Tensor) -> None:
-    """Write dense packed-GQA output to a contiguous BSND slice."""
-    torch.ops.xllm_ops.laser_attention_bsnd_out(q, k, v, output)
+def laser_attention_bsnd_out(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, output: torch.Tensor, return_lse: bool = False
+) -> torch.Tensor | None:
+    """Write BSND directly, optionally returning a strided FP32 [tokens, heads] LSE view."""
+    return torch.ops.xllm_ops.laser_attention_bsnd_out(q, k, v, output, return_lse)
 
 
 def vision_fusion_attention(

@@ -1251,7 +1251,7 @@ TORCH_LIBRARY(xllm_ops, m) {
       "(Tensor, Tensor)");
   m.def(
       "laser_attention_bsnd_out(Tensor query, Tensor key, Tensor value, "
-      "Tensor(a!) output) -> ()");
+      "Tensor(a!) output, bool return_lse=False) -> Tensor?");
   m.def("batch_expert_matmul_nz(Tensor input, Tensor weight) -> Tensor");
   // Engram host-offload int8 lookup: a pure host CPU kernel whose four
   // operands are all contiguous CPU tensors (see the CPU TORCH_LIBRARY_IMPL

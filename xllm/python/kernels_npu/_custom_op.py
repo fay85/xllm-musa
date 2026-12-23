@@ -473,9 +473,14 @@ def _laser_attention_tnd_rect_lse_fake(
 
 
 def _laser_attention_bsnd_out_fake(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, output: torch.Tensor
-) -> None:
-    del query, key, value, output
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, output: torch.Tensor, return_lse: bool = False
+) -> torch.Tensor | None:
+    del key, value, output
+    if not return_lse:
+        return None
+    tokens, heads = query.shape[:2]
+    padded = (tokens + 255) // 256 * 256
+    return query.new_empty((heads, padded), dtype=torch.float32)[:, :tokens].transpose(0, 1)
 
 
 def _batch_expert_matmul_nz_fake(input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

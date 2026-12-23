@@ -69,9 +69,11 @@ from xllm.python.models.dit.transformers.joyo_usp import (
     is_ulysses_mode,
     is_usp_mode,
     launch_ring_kv_gather,
+    pack_ring_kv,
     parse_named_sp_mode,
     parse_usp_mode,
     ring_all_gather_kv,
+    ring_kv_views,
     ring_side_stream,
     run_usp_ring_laser,
     usp_ring_p2p_enabled,
@@ -1519,7 +1521,6 @@ class JoyOV2Attention(nn.Module):
         self._ring_kv_p2p = False
         self._laser_min_rows = 8192
         self._laser_bsnd = enable_laser_bsnd
-        self._laser_bsnd_min_rows = 8192
         self._fuse_qkv_frontend = enable_qkv_frontend and (
             hidden_size,
             self.local_heads,
@@ -1681,12 +1682,13 @@ class JoyOV2Attention(nn.Module):
         packed = torch.cat((k, v), dim=-1)
         packed = collectives.all_to_all_4D(packed, 2, 1, group_name)
         k, v = packed.chunk(2, dim=-1)
-        return k.contiguous(), v.contiguous()
+        # The ring pack materializes both planes together.
+        return k, v
 
     def _reshard_usp_overlap(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        """Ulysses on KV, ring-gather KV on a side stream, Ulysses on Q, then one rectangular Laser."""
+        """Overlap the ring KV exchange with query sharding or local attention."""
         k, v = self._ulysses_exchange_kv(k, v, self._ulysses_group)
         r_size = collectives.named_group_size(USP_R_GROUP, q.device)
         self._ring_kv_p2p = usp_ring_p2p_enabled(r_size)
@@ -1696,7 +1698,7 @@ class JoyOV2Attention(nn.Module):
             self._ring_kv_wait = None
             self._ring_kv_comm = None
             return q, k, v, 0
-        packed = torch.cat((k, v), dim=2).contiguous()
+        packed = pack_ring_kv(k, v)
         comm = ring_side_stream(q.device)
         current = torch.npu.current_stream(q.device)
         comm.wait_stream(current)
@@ -1707,6 +1709,7 @@ class JoyOV2Attention(nn.Module):
         packed.record_stream(current)
         self._ring_kv_wait = wait_ring
         self._ring_kv_comm = comm
+        k, v = ring_kv_views(packed)
         return q, k, v, 0
 
     def _reshard_qkv(
@@ -1780,22 +1783,22 @@ class JoyOV2Attention(nn.Module):
         shard: int,
         sp_size: int,
     ) -> tuple[int, ...] | None:
-        """Host token bounds for the SP16 Laser-BSND path, or None if ineligible.
+        """Host token bounds for the Ulysses Laser-BSND path, or None if ineligible.
 
         CFG packed requests have two samples; positive-only Prague has one.
         Either is valid as long as every sample is large enough for Laser.
         """
         if not (
             self._laser_bsnd
-            and sp_size == 16
+            and sp_size > 1
             and q.device.type == "npu"
             and q.dtype == torch.bfloat16
-            and q.shape == (1, shard * sp_size, 3, 128)
-            and k.shape == v.shape == (1, shard * sp_size, 1, 128)
+            and q.shape == (1, shard * sp_size, self.local_heads // sp_size, 128)
+            and k.shape == v.shape == (1, shard * sp_size, self.local_kv_heads // sp_size, 128)
         ):
             return None
         lengths = attn_meta.lengths
-        if not lengths or not all(rows >= self._laser_bsnd_min_rows for rows in lengths):
+        if not lengths or not all(rows >= self._laser_min_rows for rows in lengths):
             return None
         bounds = attn_meta.cu_host
         if len(bounds) != len(lengths) + 1 or bounds[0] != 0 or bounds[-1] > q.size(1):
@@ -1843,7 +1846,10 @@ class JoyOV2Attention(nn.Module):
             length = end - start
             send = q.new_empty((1, prefix + length + suffix, heads, width))
             send[:, :prefix].zero_()
-            kernels.laser_attention_bsnd_out(q[0, start:end], k[0, start:end], v[0, start:end], send[:, prefix:])
+            send[:, prefix + length :].zero_()
+            kernels.laser_attention_bsnd_out(
+                q[0, start:end], k[0, start:end], v[0, start:end], send[:, prefix : prefix + length]
+            )
             send_splits = [max(1, count) for count in counts]
             rows = send_splits[rank]
             recv = q.new_empty((world * rows, heads, width))

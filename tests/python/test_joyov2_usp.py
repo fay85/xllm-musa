@@ -141,6 +141,18 @@ def test_packed_window_counts_keep_zero_samples() -> None:
     assert packed_window_counts((124000, 440), 62224, 124448) == (61776, 440)
 
 
+def test_ring_kv_planes_are_dense_views_after_gather() -> None:
+    blocks = torch.arange(3 * 5 * 2 * 8).view(3, 5, 2, 8)
+    packed = [joyo_usp_mod.pack_ring_kv(*block.chunk(2, dim=-1)) for block in blocks.split(1)]
+    gathered = torch.cat(packed, dim=1)
+    for peer, block in enumerate(gathered.split(5, dim=1)):
+        k, v = joyo_usp_mod.ring_kv_views(block)
+        assert k.is_contiguous() and v.is_contiguous()
+        assert k.data_ptr() == block.data_ptr()
+        assert v.data_ptr() == block.data_ptr() + k.numel() * k.element_size()
+        torch.testing.assert_close(torch.cat((k, v), dim=-1), blocks[peer : peer + 1])
+
+
 def test_merge_attn_lse_prefers_finite_side() -> None:
     out_a = torch.ones(2, 3, 4)
     out_b = torch.full((2, 3, 4), 5.0)
@@ -161,6 +173,7 @@ def test_merge_attn_lse_blocks_matches_pairwise_for_three_shards() -> None:
     merged = merge_attn_lse_blocks_eager(outs, lses)
     torch.testing.assert_close(merged, pairwise, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(merge_attn_lse_blocks(outs, lses), merged)
+    torch.testing.assert_close(merge_attn_lse_blocks(torch.stack(outs), torch.stack(lses)), merged)
 
 
 def test_merge_attn_lse_blocks_keeps_empty_rows_at_zero() -> None:
