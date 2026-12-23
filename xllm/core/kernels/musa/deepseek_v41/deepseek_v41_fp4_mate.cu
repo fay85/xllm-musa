@@ -391,18 +391,43 @@ __global__ void __launch_bounds__(256) fp4_per_token_quant_fp8_kernel(
   }
 }
 
-// Per-token dynamic FP8 quant packed into 16B-aligned UInt8 [M, K + 16]:
-// bytes [0..K) = Float8_e4m3fn, bytes [K..K+4) = float32 scale, [K+4..K+16) = 0.
-// Bit-exact with fp4_per_token_quant_fp8_kernel; cuts prefill EP AllGather bytes 2x.
-__global__ void __launch_bounds__(256) fp4_pack_gather_fp8_kernel(
+struct Fp4GateLayout {
+  int64_t w_off;
+  int64_t id_off;
+  int64_t row_stride;
+};
+
+Fp4GateLayout fp4_gate_layout(int64_t hidden, int64_t topk) {
+  CHECK_GT(hidden, 0);
+  CHECK_LE(hidden, INT32_MAX);
+  CHECK_EQ(hidden % 16, 0);
+  CHECK_GT(topk, 0);
+  CHECK_LE(topk, 32);
+  const auto align16 = [](int64_t bytes) { return (bytes + 15) / 16 * 16; };
+  const int64_t w_off = align16(hidden + 16);
+  const int64_t id_off = align16(w_off + topk * 4);
+  return {w_off, id_off, align16(id_off + topk * 4)};
+}
+
+bool is_valid_fp4_packed_u8_2d(const torch::Tensor& t) {
+  return t.dim() == 2 && t.scalar_type() == torch::kUInt8 &&
+         (t.size(0) == 0 ||
+          (t.stride(1) == 1 && t.stride(0) >= t.size(1) &&
+           t.stride(0) % 16 == 0 &&
+           reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0));
+}
+
+// Both packers write the same row prefix of K FP8 bytes, a float scale and
+// 12 zero bytes. Return the row start for optional gate stores.
+__device__ __forceinline__ uint8_t* fp4_pack_gather_fp8_row(
     const c10::BFloat16* __restrict__ input,
     uint8_t* __restrict__ packed,
+    int64_t row_stride,
     int32_t k_dim) {
   __shared__ float s_red[8];
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t vec8 = k_dim >> 3;
-  const int64_t row_stride = static_cast<int64_t>(k_dim) + 16;
   const uint4* src_v =
       reinterpret_cast<const uint4*>(input + static_cast<int64_t>(row) * k_dim);
   uint8_t* dst_row = packed + static_cast<int64_t>(row) * row_stride;
@@ -448,7 +473,7 @@ __global__ void __launch_bounds__(256) fp4_pack_gather_fp8_kernel(
     if (c0 < vec8) store_vec8(c0, r0);
     if (c1 < vec8) store_vec8(c1, r1);
     if (c2 < vec8) store_vec8(c2, r2);
-    return;
+    return dst_row;
   }
 
   float amax = 0.0f;
@@ -485,6 +510,64 @@ __global__ void __launch_bounds__(256) fp4_pack_gather_fp8_kernel(
         __uint_as_float(iv.w & 0xffff0000u) * inv_s);
     dst_v[c] = ov;
   }
+  return dst_row;
+}
+
+__global__ void __launch_bounds__(256)
+    fp4_pack_gather_fp8_kernel(const c10::BFloat16* __restrict__ input,
+                               uint8_t* __restrict__ packed,
+                               int32_t k_dim) {
+  const int64_t row_stride = static_cast<int64_t>(k_dim) + 16;
+  fp4_pack_gather_fp8_row(input, packed, row_stride, k_dim);
+}
+
+__global__ void __launch_bounds__(256)
+    fp4_pack_gather_fp8_gate_u8_kernel(const c10::BFloat16* __restrict__ input,
+                                       const float* __restrict__ route_weights,
+                                       const int64_t* __restrict__ expert_ids,
+                                       uint8_t* __restrict__ packed,
+                                       int32_t hidden,
+                                       int32_t topk,
+                                       Fp4GateLayout layout) {
+  uint8_t* dst_row =
+      fp4_pack_gather_fp8_row(input, packed, layout.row_stride, hidden);
+
+  // The activation registers are dead here. Each lane owns one word in both
+  // metadata fields, including the zero padding up to the next 16B boundary.
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tid >= (layout.id_off - layout.w_off) / 4) {
+    return;
+  }
+  float weight = 0.0f;
+  int32_t id = 0;
+  if (tid < topk) {
+    const int64_t index = static_cast<int64_t>(blockIdx.x) * topk + tid;
+    id = static_cast<int32_t>(expert_ids[index]);
+    weight = route_weights[index];
+  }
+  reinterpret_cast<float*>(dst_row + layout.w_off)[tid] = weight;
+  reinterpret_cast<int32_t*>(dst_row + layout.id_off)[tid] = id;
+}
+
+__global__ void __launch_bounds__(256) fp4_unpack_gate_from_packed_u8_kernel(
+    const uint8_t* __restrict__ packed_all,
+    float* __restrict__ weights,
+    int64_t* __restrict__ indices,
+    int64_t rows,
+    int32_t topk,
+    Fp4GateLayout layout) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + (tid >> 5);
+  const int32_t lane = tid & 31;
+  if (row >= rows || lane >= topk) {
+    return;
+  }
+  const uint8_t* src = packed_all + row * layout.row_stride;
+  const int64_t index = row * topk + lane;
+  weights[index] =
+      __ldg(reinterpret_cast<const float*>(src + layout.w_off) + lane);
+  indices[index] = static_cast<int64_t>(
+      __ldg(reinterpret_cast<const int32_t*>(src + layout.id_off) + lane));
 }
 
 // Deterministic 1-block masked route counter for decode/verify (E <= 64, routes <= 1024).
@@ -866,6 +949,7 @@ __global__ void __launch_bounds__(256) fp4_masked_scatter_pre_kernel(
 // Coalesced uint4 scatter directly from 16B-aligned packed UInt8 [M, H + 16] tokens.
 __global__ void __launch_bounds__(256) fp4_masked_scatter_packed_u8_kernel(
     const uint8_t* __restrict__ packed_tok,
+    int64_t row_stride,
     const int64_t* __restrict__ expert_ids,
     const int32_t* __restrict__ route_rows,
     c10::Float8_e4m3fn* __restrict__ output,
@@ -883,8 +967,7 @@ __global__ void __launch_bounds__(256) fp4_masked_scatter_packed_u8_kernel(
   if (local_e < 0 || local_e >= local_experts) return;
   const int32_t token = route / topk;
   const int64_t dst_row = local_e * static_cast<int64_t>(capacity) + row;
-  const uint8_t* row_ptr =
-      packed_tok + static_cast<int64_t>(token) * (static_cast<int64_t>(hidden) + 16);
+  const uint8_t* row_ptr = packed_tok + token * row_stride;
   if (threadIdx.x == 0) {
     out_scales[dst_row] = *reinterpret_cast<const float*>(row_ptr + hidden);
   }
@@ -940,6 +1023,7 @@ __global__ void __launch_bounds__(256) fp4_masked_scatter_atomic_kernel(
 // General atomicAdd masked scatter directly from packed UInt8 [M, H + 16].
 __global__ void __launch_bounds__(256) fp4_masked_scatter_atomic_packed_u8_kernel(
     const uint8_t* __restrict__ packed_tok,
+    int64_t row_stride,
     const int64_t* __restrict__ expert_ids,
     c10::Float8_e4m3fn* __restrict__ output,
     float* __restrict__ out_scales,
@@ -959,8 +1043,7 @@ __global__ void __launch_bounds__(256) fp4_masked_scatter_atomic_packed_u8_kerne
   }
   __shared__ int32_t s_row;
   const int32_t token = route / topk;
-  const uint8_t* row_ptr =
-      packed_tok + static_cast<int64_t>(token) * (static_cast<int64_t>(hidden) + 16);
+  const uint8_t* row_ptr = packed_tok + token * row_stride;
   if (threadIdx.x == 0) {
     const int32_t r = atomicAdd(counts + local_e, 1);
     s_row = r;
@@ -1263,6 +1346,7 @@ __global__ void __launch_bounds__(256) fp4_ragged_scatter_tokens_kernel(
 // Ragged scatter directly from 16B-aligned packed UInt8 [M, width + 16] tokens.
 __global__ void __launch_bounds__(256) fp4_ragged_scatter_packed_u8_kernel(
     const uint8_t* __restrict__ packed_tok,
+    int64_t row_stride,
     const int64_t* __restrict__ ids,
     const int32_t* __restrict__ offsets,
     int32_t* __restrict__ links,
@@ -1278,8 +1362,7 @@ __global__ void __launch_bounds__(256) fp4_ragged_scatter_packed_u8_kernel(
   __shared__ int32_t s_dst[32];
   __shared__ int32_t s_n;
 
-  const uint8_t* tok_ptr =
-      packed_tok + static_cast<int64_t>(token) * (static_cast<int64_t>(width) + 16);
+  const uint8_t* tok_ptr = packed_tok + token * row_stride;
 
   if (tid == 0) {
     int32_t n = 0;
@@ -1600,6 +1683,84 @@ torch::Tensor deepseek_v41_fp4_pack_gather_fp8(const torch::Tensor& input) {
   return packed;
 }
 
+torch::Tensor deepseek_v41_fp4_pack_gather_fp8_gate_u8(
+    const torch::Tensor& input,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& expert_ids) {
+  CHECK(input.defined() && route_weights.defined() && expert_ids.defined());
+  CHECK_EQ(input.device().type(), torch::kPrivateUse1);
+  CHECK_EQ(route_weights.device(), input.device());
+  CHECK_EQ(expert_ids.device(), input.device());
+  CHECK_EQ(input.scalar_type(), torch::kBFloat16);
+  CHECK_EQ(route_weights.scalar_type(), torch::kFloat32);
+  CHECK_EQ(expert_ids.scalar_type(), torch::kInt64);
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(route_weights.dim(), 2);
+  CHECK_EQ(route_weights.size(0), input.size(0));
+  CHECK_EQ(expert_ids.sizes(), route_weights.sizes());
+  CHECK(input.is_contiguous() && route_weights.is_contiguous() &&
+        expert_ids.is_contiguous());
+  const int64_t rows = input.size(0);
+  CHECK_LE(rows, INT32_MAX);
+  const int64_t hidden = input.size(1);
+  const int64_t topk = route_weights.size(1);
+  const Fp4GateLayout layout = fp4_gate_layout(hidden, topk);
+  torch::DeviceGuard guard(input.device());
+  torch::Tensor packed = torch::empty({rows, layout.row_stride},
+                                      input.options().dtype(torch::kUInt8));
+  if (rows > 0) {
+    CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
+    const musaStream_t stream = current_musa_stream(input.device());
+    fp4_pack_gather_fp8_gate_u8_kernel<<<static_cast<uint32_t>(rows),
+                                         256,
+                                         0,
+                                         stream>>>(
+        input.data_ptr<torch::BFloat16>(),
+        route_weights.data_ptr<float>(),
+        expert_ids.data_ptr<int64_t>(),
+        packed.data_ptr<uint8_t>(),
+        static_cast<int32_t>(hidden),
+        static_cast<int32_t>(topk),
+        layout);
+    check_musa_kernel_launch("V4.1 FP4 pack gather FP8 + gate");
+  }
+  return packed;
+}
+
+std::pair<torch::Tensor, torch::Tensor>
+deepseek_v41_fp4_unpack_gate_from_packed_u8(const torch::Tensor& packed_all,
+                                            int64_t hidden,
+                                            int64_t topk) {
+  CHECK(packed_all.defined() &&
+        packed_all.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(packed_all.dim(), 2);
+  CHECK_EQ(packed_all.scalar_type(), torch::kUInt8);
+  CHECK(packed_all.is_contiguous());
+  const Fp4GateLayout layout = fp4_gate_layout(hidden, topk);
+  CHECK_EQ(packed_all.size(1), layout.row_stride);
+  const int64_t rows = packed_all.size(0);
+  CHECK_LE(rows, INT32_MAX);
+  torch::DeviceGuard guard(packed_all.device());
+  torch::Tensor weights =
+      torch::empty({rows, topk}, packed_all.options().dtype(torch::kFloat32));
+  torch::Tensor indices =
+      torch::empty({rows, topk}, packed_all.options().dtype(torch::kInt64));
+  if (rows > 0) {
+    CHECK_EQ(reinterpret_cast<uintptr_t>(packed_all.data_ptr()) % 4, 0);
+    const musaStream_t stream = current_musa_stream(packed_all.device());
+    const uint32_t blocks = static_cast<uint32_t>((rows + 7) / 8);
+    fp4_unpack_gate_from_packed_u8_kernel<<<blocks, 256, 0, stream>>>(
+        packed_all.data_ptr<uint8_t>(),
+        weights.data_ptr<float>(),
+        indices.data_ptr<int64_t>(),
+        rows,
+        static_cast<int32_t>(topk),
+        layout);
+    check_musa_kernel_launch("V4.1 FP4 unpack gathered gate");
+  }
+  return {weights, indices};
+}
+
 DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch(
     const torch::Tensor& input,
     const torch::Tensor& expert_ids,
@@ -1615,7 +1776,8 @@ DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch(
   CHECK_EQ(input.dim(), 2);
   CHECK_EQ(expert_ids.dim(), 2);
   CHECK_EQ(expert_ids.size(0), input.size(0));
-  CHECK(input.is_contiguous() && expert_ids.is_contiguous());
+  CHECK(is_packed ? is_valid_fp4_packed_u8_2d(input) : input.is_contiguous());
+  CHECK(expert_ids.is_contiguous());
   CHECK_GT(local_experts, 0);
   CHECK_GE(first_expert, 0);
   CHECK(cap_align == 16 || cap_align == 32 || cap_align == 128 ||
@@ -1729,6 +1891,7 @@ DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch(
       fp4_masked_scatter_packed_u8_kernel<<<static_cast<uint32_t>(num_routes),
                                             256, 0, stream>>>(
           input.data_ptr<uint8_t>(),
+          input.stride(0),
           expert_ids.data_ptr<int64_t>(),
           route_rows.data_ptr<int32_t>(),
           output.data_ptr<c10::Float8_e4m3fn>(),
@@ -1744,6 +1907,7 @@ DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch(
       fp4_masked_scatter_atomic_packed_u8_kernel<<<
           static_cast<uint32_t>(num_routes), 256, 0, stream>>>(
           input.data_ptr<uint8_t>(),
+          input.stride(0),
           expert_ids.data_ptr<int64_t>(),
           output.data_ptr<c10::Float8_e4m3fn>(),
           out_scales.data_ptr<float>(),
@@ -1816,7 +1980,10 @@ std::optional<DeepseekV41Fp4Dispatch> deepseek_v41_fp4_dispatch_compact(
   const bool is_packed = (input.scalar_type() == torch::kUInt8);
   CHECK(is_packed || input.scalar_type() == torch::kBFloat16);
   CHECK_EQ(expert_ids.scalar_type(), torch::kInt64);
-  CHECK(input.is_contiguous() && expert_ids.is_contiguous());
+  CHECK(is_packed ? is_valid_fp4_packed_u8_2d(input) : input.is_contiguous());
+  CHECK(expert_ids.is_contiguous());
+  CHECK_EQ(input.size(0), expert_ids.size(0));
+  CHECK_EQ(input.device(), expert_ids.device());
   CHECK(cap_align == 16 || cap_align == 32 || cap_align == 128 ||
         cap_align == 256);
   const int64_t rows = input.size(0);
@@ -1871,6 +2038,7 @@ std::optional<DeepseekV41Fp4Dispatch> deepseek_v41_fp4_dispatch_compact(
       fp4_masked_scatter_packed_u8_kernel<<<static_cast<uint32_t>(num_routes),
                                             256, 0, stream>>>(
           input.data_ptr<uint8_t>(),
+          input.stride(0),
           expert_ids.data_ptr<int64_t>(),
           route_rows.data_ptr<int32_t>(),
           output.data_ptr<c10::Float8_e4m3fn>(),
@@ -2048,7 +2216,8 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
   CHECK_EQ(weights.scalar_type(), torch::kFloat32);
   CHECK_EQ(ids.size(0), input.size(0));
   CHECK_EQ(weights.sizes(), ids.sizes());
-  CHECK(input.is_contiguous() && ids.is_contiguous() && weights.is_contiguous());
+  CHECK(is_packed ? is_valid_fp4_packed_u8_2d(input) : input.is_contiguous());
+  CHECK(ids.is_contiguous() && weights.is_contiguous());
 
   const int64_t rows = input.size(0);
   const int64_t width = is_packed ? (input.size(1) - 16) : input.size(1);
@@ -2113,6 +2282,7 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
     fp4_ragged_scatter_packed_u8_kernel<<<static_cast<uint32_t>(rows), 256, 0,
                                           stream>>>(
         input.data_ptr<uint8_t>(),
+        input.stride(0),
         ids.data_ptr<int64_t>(),
         offsets.data_ptr<int32_t>(),
         links.data_ptr<int32_t>(),

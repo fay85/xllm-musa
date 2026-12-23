@@ -29,6 +29,19 @@ std::pair<torch::Tensor, torch::Tensor> deepseek_v41_fp4_per_token_quant_fp8(
 // prefill EP AllGather + zero redundant post-AG quantization.
 torch::Tensor deepseek_v41_fp4_pack_gather_fp8(const torch::Tensor& input);
 
+// Append FP32 weights and Int32 expert IDs, each padded to 16 bytes.
+// Dispatch accepts the [M, H + 16] prefix with the full row stride.
+torch::Tensor deepseek_v41_fp4_pack_gather_fp8_gate_u8(
+    const torch::Tensor& input,
+    const torch::Tensor& route_weights,
+    const torch::Tensor& expert_ids);
+
+// Read only the gate metadata, returning FP32 weights and Int64 expert IDs.
+std::pair<torch::Tensor, torch::Tensor>
+deepseek_v41_fp4_unpack_gate_from_packed_u8(const torch::Tensor& packed_all,
+                                            int64_t hidden,
+                                            int64_t topk);
+
 // Graph-safe masked dispatch + per-token dynamic FP8 quantization.
 // Accepts BF16 [M, H] or pre-quantized packed UInt8 [M, H + 16].
 // Allocates fixed capacity = align_up(M, cap_align) with zero D2H sync.
