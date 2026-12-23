@@ -1484,14 +1484,18 @@ void NpuDeepseekV32DecoderLayerImpl::build_node_variant_pack(
       !input_params.enable_graph && input_params.meta.num_sequences == 0;
   // Empty graph shards execute padded queries with persistent cumulative
   // lengths. A scalar placeholder cannot describe a multi-row graph bucket.
-  const bool use_q_cu_seq_lens =
-      !empty_eager_batch &&
-      input_params.attention.device.q_cu_seq_lens.defined() &&
-      input_params.attention.device.q_cu_seq_lens.numel() != 0;
-  if (use_q_cu_seq_lens) {
+  const auto& q_cu_seq_lens = input_params.attention.device.q_cu_seq_lens;
+  if (!empty_eager_batch && q_cu_seq_lens.defined() &&
+      q_cu_seq_lens.numel() != 0) {
+    // Speculative decode includes a leading zero. ATB expects one cumulative
+    // query end per sequence for LightningIndexer and SparseFlashAttention.
+    const bool has_leading_zero =
+        !is_prefill &&
+        q_cu_seq_lens.numel() == input_params.meta.num_sequences + 1;
     node.variantPack.inTensors.at(WEIGHT_COUNT_PER_LAYER + 31) =
         atb_speed::Utils::AtTensor2Tensor(
-            input_params.attention.device.q_cu_seq_lens);
+            has_leading_zero ? q_cu_seq_lens.slice(/*dim=*/0, /*start=*/1)
+                             : q_cu_seq_lens);
   } else {
     node.variantPack.inTensors.at(WEIGHT_COUNT_PER_LAYER + 31) =
         atb_speed::Utils::AtTensor2Tensor(int_tensor_placeholder_);
