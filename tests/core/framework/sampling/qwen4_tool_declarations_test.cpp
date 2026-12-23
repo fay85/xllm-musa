@@ -86,20 +86,14 @@ TEST(Qwen4ToolDeclarationsTest, RejectMismatchedWireShape) {
   }
 }
 
-TEST(Qwen4ToolDeclarationsTest, OnlyResumeCommittedUnclosedCall) {
-  constexpr int32_t kOpen = 248058;
-  constexpr int32_t kClose = 248059;
+TEST(Qwen4ToolDeclarationsTest, RestoreOnlyCommittedGeneratedBytes) {
   const std::vector<int32_t> generated = {
-      19, kOpen, 10, kClose, 44, kOpen, 20, 21, -1, -2};
+      19, 248058, 10, 248059, 44, 27, 13766, 13042, 29, -1, -2};
   EXPECT_TRUE(open_tool_suffix(generated, 0).empty());
-  EXPECT_EQ(open_tool_suffix(generated, 2), (std::vector<int32_t>{kOpen}));
-  EXPECT_TRUE(open_tool_suffix(generated, 4).empty());
-  EXPECT_TRUE(open_tool_suffix(generated, 5).empty());
-  EXPECT_EQ(open_tool_suffix(generated, 8),
-            (std::vector<int32_t>{kOpen, 20, 21}));
-  const std::vector<int32_t> next = {
-      19, kOpen, 10, kClose, 44, kOpen, 20, 21, kClose, -2};
-  EXPECT_TRUE(open_tool_suffix(next, 9).empty());
+  for (size_t n : {1, 4, 5, 8, 9}) {
+    EXPECT_EQ(open_tool_suffix(generated, n),
+              (std::vector<int32_t>(generated.begin(), generated.begin() + n)));
+  }
 }
 
 }  // namespace

@@ -31,7 +31,7 @@ using Ids = Grammar::Tokens;
 
 // Minimal Qwen4 vocabulary fixture for these headers. Encode complete pieces
 // before falling back to a distinct token per byte. No model, device or Torch.
-Ids encode(const std::string& text, bool merged_newlines = false) {
+const auto& fixture() {
   static const std::vector<std::pair<std::string_view, int32_t>> pieces{
       {"<tool_call>", 248058},
       {"</tool_call>", 248059},
@@ -54,6 +54,31 @@ Ids encode(const std::string& text, bool merged_newlines = false) {
       {"\n", 198},
       {" ", 220},
       {"2", 17}};
+  return pieces;
+}
+
+std::shared_ptr<const Grammar::Vocabulary> vocabulary() {
+  static auto v = [] {
+    std::vector<std::string> decoded(248060);
+    for (const auto& [s, id] : fixture()) decoded[id] = s;
+    for (int i = 0; i < 256; ++i) decoded[i + 1000] = std::string(1, char(i));
+    decoded[50001] = "\n</";
+    decoded[50002] = ">\n";
+    decoded[13766] = "tool";
+    decoded[13042] = "_call";
+    decoded[60638] = "<t";
+    decoded[1687] = "ool";
+    decoded[1671] = "par";
+    decoded[308] = "am";
+    decoded[1356] = "eter";
+    decoded[80001] = ">>";
+    return std::make_shared<Grammar::Vocabulary>(std::move(decoded));
+  }();
+  return v;
+}
+
+Ids encode(const std::string& text, bool merged_newlines = false) {
+  const auto& pieces = fixture();
   std::string_view in(text);
   Ids out;
   while (!in.empty()) {
@@ -90,7 +115,8 @@ Ids encode(const std::string& text, bool merged_newlines = false) {
 Grammar make_grammar(bool merge = false) {
   return Grammar(
       {{"e", {"name", "name2"}}, {"read_file", {"path"}}, {"ping", {}}},
-      [merge](const std::string& s) { return encode(s, merge); });
+      [merge](const std::string& s) { return encode(s, merge); },
+      vocabulary());
 }
 
 bool mask_permits(const Grammar& g, int32_t token) {
@@ -112,6 +138,51 @@ bool feed(Grammar& g, const Ids& ids) {
   return true;
 }
 
+TEST(Qwen4ToolGrammarTest, OrdinaryBpeOpenerAcrossDraftBranches) {
+  auto g = make_grammar();
+  ASSERT_TRUE(feed(g, {27, 13766, 13042}));
+  EXPECT_FALSE(feed(g, {80001}));
+  EXPECT_FALSE(feed(g, {1419}));
+  auto draft = g;
+  ASSERT_TRUE(feed(draft, {1721}));
+  EXPECT_FALSE(feed(draft, {13766}));
+  ASSERT_TRUE(feed(draft, {1628, 39054, 1419, 1628, 29, 248059}));
+  EXPECT_FALSE(draft.active());
+  ASSERT_TRUE(feed(g, {29}));
+  EXPECT_FALSE(feed(g, {248059}));
+  EXPECT_FALSE(feed(g, {248058}));
+  ASSERT_TRUE(feed(g, {27, 1628}));
+  EXPECT_FALSE(feed(g, {37943}));
+  ASSERT_TRUE(feed(g, {39054, 1419, 1628, 29, 248059}));
+  ASSERT_TRUE(feed(g, {60638, 1687, 13042, 29}));
+  EXPECT_FALSE(feed(g, {248059}));
+}
+
+TEST(Qwen4ToolGrammarTest, SplitValueTerminatorAndImplicitSeparators) {
+  auto g = make_grammar();
+  ASSERT_TRUE(feed(g, {248058, 27, 1628, 39054, 1721, 15704, 37943, 29}));
+  auto duplicate = g;
+  EXPECT_FALSE(feed(duplicate, {27, 1671, 308, 1356, 37943, 29}));
+  ASSERT_TRUE(feed(g, {510, 1671, 308, 1356}));
+  EXPECT_FALSE(feed(g, {80001}));
+  auto adjacent = g;
+  ASSERT_TRUE(feed(adjacent, {1419, 1628, 29, 248059}));
+  ASSERT_TRUE(feed(g, {29}));
+  EXPECT_FALSE(feed(g, {27, 13766, 13042, 29}));
+}
+
+TEST(Qwen4ToolGrammarTest, MarkdownAndPartialMarkersRemainOrdinaryText) {
+  auto g = make_grammar();
+  const auto tick = 1000 + 96;
+  ASSERT_TRUE(feed(g, {tick, 27, 13766, 13042, 29, 248059, tick, 220}));
+  ASSERT_TRUE(feed(
+      g, {tick, tick, tick, 198, 248058, 248059, 198, tick, tick, tick, 198}));
+  ASSERT_TRUE(feed(g, {27, 13766, 13042, 220, 29, 248059}));
+  EXPECT_FALSE(g.active());
+  ASSERT_TRUE(feed(g, {361, 13766, 13042, 29}));
+  EXPECT_FALSE(feed(g, {248059}));
+}
+
 TEST(Qwen4ToolGrammarTest, IdleAndEmptyTools) {
   auto g = make_grammar();
   EXPECT_TRUE(feed(g, encode("ordinary <function=e> text")));
@@ -122,7 +193,8 @@ TEST(Qwen4ToolGrammarTest, IdleAndEmptyTools) {
   EXPECT_TRUE(g.accept_token(248058));
   EXPECT_TRUE(g.active());
   EXPECT_FALSE(g.accept_token(248058));
-  Grammar empty({}, [](const auto& s) { return encode(s); });
+  Grammar empty(
+      {}, [](const auto& s) { return encode(s); }, vocabulary());
   EXPECT_TRUE(empty.accept_token(248058));
   EXPECT_FALSE(empty.active());
 }

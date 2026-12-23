@@ -20,6 +20,7 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -34,12 +35,31 @@ class Qwen4ToolGrammar final {
   using Tools = std::vector<std::pair<std::string, std::vector<std::string>>>;
   using Encode = std::function<Tokens(const std::string&)>;
 
+  // Read once per worker. The same byte string can have many valid BPE
+  // segmentations. Neither the API parser nor the template sees token IDs.
+  struct Vocabulary {
+    std::vector<std::string> pieces;
+    Tokens greater, equal;
+
+    explicit Vocabulary(std::vector<std::string> decoded)
+        : pieces(std::move(decoded)) {
+      for (size_t i = 0; i < pieces.size(); ++i) {
+        if (pieces[i].empty()) continue;
+        if (pieces[i][0] == '>') greater.push_back(i);
+        if (pieces[i][0] == '=') equal.push_back(i);
+      }
+    }
+  };
+
   Qwen4ToolGrammar() = default;
 
   // Encode without BOS/EOS. The callback is used only during construction.
-  Qwen4ToolGrammar(const Tools& tools, const Encode& encode) {
-    if (tools.empty() || !encode) return;
+  Qwen4ToolGrammar(const Tools& tools,
+                   const Encode& encode,
+                   std::shared_ptr<const Vocabulary> vocab) {
+    if (tools.empty() || !encode || !vocab) return;
     auto rules = std::make_shared<Rules>();
+    rules->vocab = std::move(vocab);
     const auto root = rules->add_node();
     const auto finish = rules->add_node();
     rules->add_edge(finish, {kClose}, Action::Done);
@@ -108,43 +128,12 @@ class Qwen4ToolGrammar final {
         rules->adjacent.emplace(joint.front(), std::move(pieces));
       }
     }
-    // In compact XML a literal or JSON value can end in punctuation fused
-    // with the next tag opener, e.g. "}</" or "]</". For delimiter matching
-    // only, remember the opener rather than the arbitrary preceding value.
-    for (const auto* open : {"<", "</"}) {
-      const auto opener = encode(open);
-      if (opener.size() != 1) continue;
-      for (const auto* punctuation :
-           {"}", "]", "}}", "]}", ")]", ")", "()", "。", ".", "...", ",", ":",
-            ";", "!", "?",  "\"", "'",  "-", "*",  "+",  "%", " ",   "\n"}) {
-        auto fused = encode(std::string(punctuation) + open);
-        if (fused.size() == 1) {
-          rules->value_opener.emplace(fused.front(), opener.front());
-        }
-      }
-    }
-    // Keep only the longest suffix needed by any delimiter. Include merged
-    // "\n</" and ">\n" forms when the tokenizer provides them.
-    for (const auto* prefix : {"", "\n", " "}) {
-      for (const auto* suffix : {"", "\n"}) {
-        auto ids = encode(std::string(prefix) + "</parameter>" + suffix);
-        if (ids.empty()) continue;
-        rules->keep = std::max(rules->keep, ids.size());
-        unique_push(rules->closes, ids);
-      }
-      // The streaming parser also recognizes an implicit parameter boundary.
-      // Reserve the structural names following a tag opener in value mode.
-      for (const auto* tag : {"<parameter", "<function", "</function"}) {
-        auto ids = encode(std::string(prefix) + tag);
-        if (ids.empty()) continue;
-        rules->keep = std::max(rules->keep, ids.size());
-        unique_push(rules->reserved, ids);
-      }
-    }
-    if (!rules->closes.empty()) rules_ = std::move(rules);
+    rules_ = std::move(rules);
   }
 
-  bool active() const { return node_ != kIdle; }
+  // A partial opener never selects tool mode. Only mask tokens which
+  // would finish the marker AND append an invalid suffix in the same BPE.
+  bool active() const { return node_ != kIdle || marker_ == kOpenPrefix; }
 
   // A nonempty list means allow only these ids. Empty means unconstrained
   // except for blocked_tokens(), e.g. free text inside a parameter.
@@ -163,25 +152,28 @@ class Qwen4ToolGrammar final {
   }
 
   Tokens blocked_tokens() const {
-    if (node_ != kValue) return {};
     Tokens out;
-    out.reserve(40);
-    // End-of-text, chat boundaries, wrapper and reasoning markers cannot
-    // terminate a parameter in lieu of </parameter>.
-    for (int32_t id = 248044; id <= 248076; ++id) out.push_back(id);
-    for (const auto& ids : rules_->reserved) {
-      if (ends_with(tail_, ids, ids.size() - 1)) unique_push(out, ids.back());
+    if (node_ == kValue) {
+      for (int32_t id = 248044; id <= 248076; ++id) out.push_back(id);
     }
-    if (!tail_.empty()) {
-      for (const auto& entry : rules_->adjacent) {
-        if (!can_accept_token(entry.first)) unique_push(out, entry.first);
-      }
+    if (!active()) return out;
+    // With the Qwen4 vocabulary the final '>' or '=' of each delimiter
+    // starts a new piece, possibly merged with following punctuation.
+    if (marker_ == kOpenPrefix || marker_ == kParamEnd ||
+        marker_ == "</function") {
+      for (auto id : rules_->vocab->greater)
+        if (!can_accept_token(id)) out.push_back(id);
+    }
+    if (marker_ == "<parameter" || marker_ == "<function") {
+      const auto& ids = rules_->vocab->equal;
+      out.insert(out.end(), ids.begin(), ids.end());
     }
     return out;
   }
 
   bool can_accept_token(int32_t token) const {
-    if (!active()) return token >= 0;
+    if (token < 0) return false;
+    if (!active()) return true;
     auto it = rules_->adjacent.find(token);
     if (it == rules_->adjacent.end()) return can_accept_part(token);
     auto trial = *this;
@@ -208,16 +200,75 @@ class Qwen4ToolGrammar final {
     return true;
   }
 
+  static constexpr std::string_view kOpenPrefix = "<tool_call";
+  static constexpr std::string_view kParamEnd = "</parameter";
+
+  std::string_view piece(int32_t id) const {
+    if (id == kOpen) return "<tool_call>";
+    if (id == kClose) return "</tool_call>";
+    const auto& pieces = rules_->vocab->pieces;
+    if (static_cast<size_t>(id) >= pieces.size()) return {};
+    return pieces[id];
+  }
+
+  // Match the gateway's equal-length backtick delimiters across delta
+  // boundaries. A tool example inside inline or fenced code is just text.
+  bool in_code(char c) {
+    if (c == 96) {
+      ++ticks_;
+      return true;
+    }
+    if (ticks_) {
+      if (!code_)
+        code_ = ticks_;
+      else if (ticks_ == code_)
+        code_ = 0;
+      ticks_ = 0;
+    }
+    return code_ != 0;
+  }
+
+  void consume_text(std::string_view bytes) {
+    for (char c : bytes) {
+      if (node_ == kIdle && in_code(c)) {
+        marker_.clear();
+        continue;
+      }
+      if (c == '<') {
+        marker_ = "<";
+      } else if (!marker_.empty()) {
+        if (c == '>' && (marker_ == kOpenPrefix || marker_ == kParamEnd)) {
+          node_ = node_ == kIdle ? 0 : body_;
+          marker_.clear();
+          return;
+        }
+        marker_ += c;
+        auto matches = [&](std::string_view prefix) {
+          return prefix.substr(0, marker_.size()) == marker_;
+        };
+        if (node_ == kIdle ? !matches(kOpenPrefix)
+                           : !(matches(kParamEnd) || matches("<parameter") ||
+                               matches("<function") || matches("</function")))
+          marker_.clear();
+      }
+    }
+  }
+
   bool can_accept_part(int32_t token) const {
     if (token < 0) return false;
-    if (node_ == kIdle) return true;
-    if (node_ == kValue) {
-      if (token >= 248044 && token <= 248076) return false;
-      for (const auto& ids : rules_->reserved) {
-        if (token == ids.back() && ends_with(tail_, ids, ids.size() - 1))
-          return false;
-      }
-      return true;
+    if (node_ == kIdle || node_ == kValue) {
+      if (!rules_) return true;
+      if (node_ == kValue && token >= 248044 && token <= 248076) return false;
+      if (marker_.empty()) return true;
+      const auto bytes = piece(token);
+      if (bytes.empty()) return true;
+      if (bytes.front() == '=')
+        return marker_ != "<parameter" && marker_ != "<function";
+      if (bytes.front() != '>') return true;
+      if (marker_ == "</function") return false;
+      if (marker_ != kOpenPrefix && marker_ != kParamEnd) return true;
+      // Adjacent tags are checked atomically by accept_parts().
+      return bytes.find_first_not_of(" \t\n\r", 1) == std::string_view::npos;
     }
     if (boundary() && contains(rules_->space, token)) return true;
     const auto& edges = rules_->nodes[node_].edges;
@@ -227,22 +278,8 @@ class Qwen4ToolGrammar final {
 
   bool accept_part(int32_t token) {
     if (!can_accept_part(token)) return false;
-    if (node_ == kIdle) {
-      if (rules_ && token == kOpen) node_ = 0;
-      return true;
-    }
-    if (node_ == kValue) {
-      if (tail_.size() == rules_->keep) tail_.erase(tail_.begin());
-      const auto opener = rules_->value_opener.find(token);
-      tail_.push_back(opener == rules_->value_opener.end() ? token
-                                                           : opener->second);
-      for (const auto& ids : rules_->closes) {
-        if (ends_with(tail_, ids, ids.size())) {
-          node_ = body_;
-          tail_.clear();
-          break;
-        }
-      }
+    if (node_ == kIdle || node_ == kValue) {
+      if (rules_) consume_text(piece(token));
       return true;
     }
     if (boundary() && contains(rules_->space, token)) return true;
@@ -288,10 +325,8 @@ class Qwen4ToolGrammar final {
   struct Rules {
     std::vector<Node> nodes;
     Tokens space;
-    std::vector<Tokens> closes, reserved;
+    std::shared_ptr<const Vocabulary> vocab;
     std::unordered_map<int32_t, Tokens> adjacent;
-    std::unordered_map<int32_t, int32_t> value_opener;
-    size_t keep = 0;
 
     int add_node() {
       nodes.emplace_back();
@@ -348,16 +383,13 @@ class Qwen4ToolGrammar final {
            std::equal(prefix.begin(), prefix.end(), v.begin());
   }
 
-  static bool ends_with(const Tokens& v, const Tokens& pattern, size_t n) {
-    return v.size() >= n &&
-           std::equal(pattern.begin(), pattern.begin() + n, v.end() - n);
-  }
-
   std::shared_ptr<const Rules> rules_;
   int node_ = kIdle;
   int body_ = kIdle;
   std::vector<int> used_;
-  Tokens tail_;
+  std::string marker_;
+  size_t ticks_ = 0;
+  size_t code_ = 0;
 };
 
 }  // namespace xllm

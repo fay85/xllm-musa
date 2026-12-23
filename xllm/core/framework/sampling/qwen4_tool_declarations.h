@@ -110,25 +110,14 @@ inline bool has_tool_rows(const std::vector<std::string>& rows) {
   });
 }
 
-// Qwen4 emits these markers as individual tokens. A pending overlap row is
-// negative until the previous step publishes its accepted tokens. Never
-// replay that placeholder, or any tool-like text from the prompt, into a
-// worker's constraint state.
+// Only the generated, committed bytes can restore the worker cursor after a
+// slot change. A special-token-only search loses both ordinary BPE openers
+// and Markdown fences. The host has no tokenizer to distinguish these cases.
 inline std::vector<int32_t> open_tool_suffix(Slice<int32_t> ids,
                                              size_t committed) {
-  constexpr int32_t kToolOpen = 248058;
-  constexpr int32_t kToolClose = 248059;
   CHECK_LE(committed, ids.size());
-  for (size_t i = committed; i > 0; --i) {
-    const int32_t token = ids[i - 1];
-    if (token == kToolClose || token < 0) {
-      break;
-    }
-    if (token == kToolOpen) {
-      return std::vector<int32_t>(ids.data() + i - 1, ids.data() + committed);
-    }
-  }
-  return {};
+  if (!committed) return {};
+  return {ids.data(), ids.data() + committed};
 }
 
 }  // namespace xllm::qwen4_tools

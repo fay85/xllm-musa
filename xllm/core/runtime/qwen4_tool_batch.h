@@ -42,6 +42,7 @@ class Qwen4ToolBatch {
     std::string request_id;
     std::string names;
   };
+  std::shared_ptr<const Grammar::Vocabulary> vocab_bytes_;
   std::unordered_map<std::string, Grammar> cache_;
   // Sibling sequences share a request ID but have distinct live slots.
   std::unordered_map<int32_t, Cursor> committed_;
@@ -60,11 +61,20 @@ class Qwen4ToolBatch {
     for (auto item = obj.begin(); item != obj.end(); ++item) {
       tools.emplace_back(item.key(), item->get<std::vector<std::string>>());
     }
-    Grammar g(tools, [&](const std::string& tag) {
-      std::vector<int32_t> ids;
-      tokenizer.encode(tag, &ids, /*add_special_tokens=*/false);
-      return ids;
-    });
+    if (!vocab_bytes_) {
+      std::vector<std::string> pieces(tokenizer.vocab_size());
+      for (size_t i = 0; i < pieces.size(); ++i)
+        pieces[i] = tokenizer.decode_token(i);
+      vocab_bytes_ = std::make_shared<Grammar::Vocabulary>(std::move(pieces));
+    }
+    Grammar g(
+        tools,
+        [&](const std::string& tag) {
+          std::vector<int32_t> ids;
+          tokenizer.encode(tag, &ids, /*add_special_tokens=*/false);
+          return ids;
+        },
+        vocab_bytes_);
     if (cache_.size() >= 64) cache_.clear();
     cache_.emplace(names, g);
     return g;
