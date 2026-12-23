@@ -76,16 +76,8 @@ def environment():
         XLLM_QWEN4_HC_FUSED_MAX_ROWS="8",
         XLLM_PREFILL_SEND_THREADS="4",
     )
-    mode = os.environ.get("TRANSPORT", "mtlink")
-    if mode not in ("mtlink", "auto"):
-        raise ValueError("Choose mtlink or auto")
-    if mode == "mtlink":
-        env["MC_FORCE_MUSA"] = "1"
-        # The custom row kernel can perturb concurrent HC graph results on MUSA 4.3.10.
-        # Keep peer IPC and let Mooncake use musaMemcpyBatchAsync.
-        env["XLLM_MUSA_PD_IPC_ROWS"] = os.getenv("XLLM_MUSA_PD_IPC_ROWS", "0")
-    else:
-        env.pop("MC_FORCE_MUSA", None)
+    # Single-host Qwen4 PD always uses the Mooncake MUSA IPC transport.
+    env["MC_FORCE_MUSA"] = "1"
     return env
 
 

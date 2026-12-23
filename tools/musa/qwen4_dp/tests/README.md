@@ -57,13 +57,13 @@ python3 -B compare6.py --scores --ref bf16.jsonl --candidate fp8.jsonl --out ./s
 
 ```bash
 source /workspace/musa4310_1202/activate.sh
-out=$(mktemp -d)
+out=$(mktemp -d /workspace/qwen4-test.XXXXXXXX)
 "$MUSA_HOME"/bin/mcc -x musa --offload-arch=mp_31 -O3 -fPIC -shared \
-  xllm/core/kernels/musa/mtlink_pull.cu -o "$out/rows.so" -lmusart
+  tools/musa/qwen4_dp/tests/mtlink_pull.cu -o "$out/rows.so" -lmusart
 IPC_SRC_GPU=0 IPC_DST_GPU=3 IPC_TEST_LIB="$out/rows.so" \
   python3 -B tools/musa/qwen4_dp/tests/ipc_rows.py
 ```
 
 测试用独立进程共享 IPC 句柄，随机排列 8192 个目标区间。校验整个目标缓冲区，包括非对齐地址、不完整向量和未写入区域的保护字节。另用 ipc_offset.py 验证导出子分配的段内偏移。测业务搬运时还需先在真实服务上加载多轮请求使 KV 碎片化，串行对照冷、热 28257 token 请求，确认 Decode 的 PDTransfer 记录中 packed_regions、bytes、move_ms、success 和三个 rank 的实际路径。
 
-启动脚本的 mtlink 模式默认设置 MC_FORCE_MUSA=1 和 XLLM_MUSA_PD_IPC_ROWS=0，保留 MTLink 的常规批拷贝。MUSA 4.3.10 上，实验性分行内核与独立的 HC 图并行时曾出现计算结果不一致。单独校验传输目标不能覆盖这个问题。只在隔离对照时显式设置 XLLM_MUSA_PD_IPC_ROWS=1。切换前停止配对的两端，保持 Mooncake 版本一致。
+此处的分行内核只供离线对照。MUSA 4.3.10 上，它与独立的 HC 图并行时曾出现计算结果不一致。主树引擎不再链接该内核，Qwen4 同机 PD 启动脚本固定选择 MTLink 的批拷贝。

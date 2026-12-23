@@ -36,7 +36,6 @@ set(_TORCH_MUSA_KERNEL_SRCS
   causal_conv1d.cu
   gemma_norm.cu
   activation.cu
-  mtlink_pull.cu
   custom_all_reduce_ops.cu
   rope.cu
   qwen4_qsa_sparse_attention.cu

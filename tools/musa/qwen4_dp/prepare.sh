@@ -10,8 +10,11 @@ apply_once() {
    patch -s -F0 -p1 --batch --forward < "$patch_file")
 }
 if ! (cd third_party/Mooncake && sha256sum -c --quiet "$pkg/mooncake.sha256" >/dev/null 2>&1); then
-  if (cd third_party/Mooncake && sha256sum -c --quiet "$pkg/mooncake-v1.sha256" >/dev/null 2>&1); then
-    apply_once third_party/Mooncake "$pkg/mooncake-v1-to-v2.patch"
+  if (cd third_party/Mooncake && sha256sum -c --quiet "$pkg/mooncake-v2.sha256" >/dev/null 2>&1); then
+    # Upgrade an existing row-copy checkout back to the batch-only transport.
+    (cd third_party/Mooncake
+     patch -s -R -F0 -p1 --dry-run --batch < "$pkg/mooncake-v1-to-v2.patch"
+     patch -s -R -F0 -p1 --batch < "$pkg/mooncake-v1-to-v2.patch")
   else
     apply_once third_party/Mooncake "$pkg/mooncake-mtlink.patch"
   fi
