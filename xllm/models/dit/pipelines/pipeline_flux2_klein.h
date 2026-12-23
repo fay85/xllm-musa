@@ -18,8 +18,10 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/dit_cache/dit_cache.h"
@@ -29,6 +31,7 @@ limitations under the License.
 #include "core/framework/tokenizer/tokenizer.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
+#include "core/platform/device.h"
 #include "core/util/json_reader.h"
 #include "models/dit/autoencoders/autoencoder_kl_flux2.h"
 #include "models/dit/pipelines/pipeline_flux2_base.h"
@@ -56,7 +59,25 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
 
     flux2_image_processor_ = Flux2ImageProcessor(
         context.get_model_context("vae"), vae_scale_factor_ * 2);
-    vae_ = AutoencoderKLFlux2(context.get_model_context("vae"));
+    const ModelContext vae_context = context.get_model_context("vae");
+    if (DiTConfig::get_instance().dit_enable_vae_tiling()) {
+      ParallelArgs local_vae_args = vae_context.get_parallel_args();
+      ProcessGroup* tile_group = nullptr;
+      if (local_vae_args.vae_size() > 1) {
+        tile_group = local_vae_args.dit_vae_group_;
+        CHECK(tile_group != nullptr)
+            << "FLUX.2 VAE tiling requires a VAE group";
+      }
+      // The tile scheduler uses the group, and VAE layers compute local tiles.
+      local_vae_args.vae_size(1);
+      local_vae_args.dit_vae_group_ = nullptr;
+      vae_ = AutoencoderKLFlux2(
+          vae_context.with_parallel_args(std::move(local_vae_args)),
+          /*tiling_enabled=*/true,
+          tile_group);
+    } else {
+      vae_ = AutoencoderKLFlux2(vae_context);
+    }
     pos_embed_ = register_module(
         "pos_embed",
         Flux2PosEmbed(context.get_model_args("transformer").rope_theta(),
@@ -582,7 +603,12 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
           ids.narrow(/*dim=*/0, /*start=*/0, /*length=*/1);
       auto [cos, sin] =
           pos_embed_->forward(torch::cat({first_ids, image_ids}, /*dim=*/1));
-      return torch::stack({cos, sin}, /*dim=*/0);
+      torch::Tensor frequencies = torch::stack({cos, sin}, /*dim=*/0);
+#if defined(USE_NPU)
+      // Flux2PosEmbed already repeats frequencies for adjacent channel pairs.
+      frequencies = frequencies.unsqueeze(/*dim=*/1).unsqueeze(/*dim=*/3);
+#endif
+      return frequencies;
     };
     const torch::Tensor image_rotary_emb = make_rotary_emb(text_ids);
     torch::Tensor negative_rotary_emb = image_rotary_emb;
@@ -600,17 +626,33 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
     torch::Tensor timestep =
         torch::empty({prepared_latents.size(0)}, prepared_latents.options());
 
-    for (int64_t i = 0; i < timesteps.numel(); ++i) {
+    torch::Tensor conditioned_input;
+    torch::Tensor generated_input;
+    if (image_latents.defined()) {
+      conditioned_input =
+          torch::cat({prepared_latents, image_latents}, /*dim=*/1)
+              .to(options_.dtype());
+      generated_input = conditioned_input.narrow(
+          /*dim=*/1, /*start=*/0, prepared_latents.size(/*dim=*/1));
+    }
+    // These projections belong to this request and are filled on first use.
+    torch::Tensor positive_context_projection;
+    torch::Tensor negative_context_projection;
+    const int64_t step_count = timesteps.numel();
+    for (int64_t i = 0; i < step_count; ++i) {
       torch::Tensor t = timesteps[i].unsqueeze(0);
-      timestep.fill_(t.item<float>())
+      timestep.copy_(t.expand_as(timestep), /*non_blocking=*/true)
           .to(prepared_latents.dtype())
           .div_(1000.0f);
 
-      // Build model input: noise latents [+ optional image condition tokens].
-      torch::Tensor latent_model_input = prepared_latents.to(options_.dtype());
-      if (image_latents.defined()) {
-        latent_model_input = torch::cat({prepared_latents, image_latents}, 1)
-                                 .to(options_.dtype());
+      torch::Tensor latent_model_input;
+      if (conditioned_input.defined()) {
+        if (i > 0) {
+          generated_input.copy_(prepared_latents);
+        }
+        latent_model_input = conditioned_input;
+      } else {
+        latent_model_input = prepared_latents.to(options_.dtype());
       }
 
       torch::Tensor noise_pred;
@@ -623,6 +665,9 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
               is_positive ? encoded_prompt_embeds : neg_prompt_embeds;
           const torch::Tensor& rotary_emb =
               is_positive ? image_rotary_emb : negative_rotary_emb;
+          torch::Tensor& context_projection = is_positive
+                                                  ? positive_context_projection
+                                                  : negative_context_projection;
           torch::Tensor pred =
               transformer_->forward(latent_model_input,
                                     embeds,
@@ -630,7 +675,9 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
                                     /*guidance=*/torch::Tensor(),
                                     rotary_emb,
                                     /*step_idx=*/i + 1,
-                                    /*use_cfg_cache=*/!is_positive);
+                                    /*use_cfg_cache=*/!is_positive,
+                                    /*enable_stage_sp=*/true,
+                                    &context_projection);
           // Truncate to noise-latent tokens (exclude image condition tokens).
           if (image_latents.defined()) {
             pred = pred.narrow(1, 0, prepared_latents.size(1));
@@ -650,7 +697,10 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
                                            timestep,
                                            /*guidance=*/torch::Tensor(),
                                            image_rotary_emb,
-                                           /*step_idx=*/i + 1);
+                                           /*step_idx=*/i + 1,
+                                           /*use_cfg_cache=*/false,
+                                           /*enable_stage_sp=*/true,
+                                           &positive_context_projection);
 
         // Truncate to noise-latent tokens (exclude image condition tokens).
         if (image_latents.defined()) {
@@ -671,12 +721,31 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
           prepared_latents.dtype() != latents.value().dtype()) {
         prepared_latents = prepared_latents.to(latents.value().dtype());
       }
+
+#if defined(USE_NPU)
+      // Bound the work queued across steps while the timestep stays on device.
+      if (i + 1 < step_count && options_.device().is_privateuseone()) {
+        CHECK_EQ(Device(options_.device()).synchronize_default_stream(), 0)
+            << "Failed to synchronize FLUX.2 before the next denoising step";
+      }
+#endif
     }
 
-    torch::Tensor unpacked_latents = unpack_latents_with_ids(prepared_latents,
-                                                             latent_image_ids,
-                                                             latent_height / 2,
-                                                             latent_width / 2);
+    torch::Tensor unpacked_latents;
+    if (latents.has_value()) {
+      unpacked_latents = unpack_latents_with_ids(prepared_latents,
+                                                 latent_image_ids,
+                                                 latent_height / 2,
+                                                 latent_width / 2);
+    } else {
+      // Invert the row-major pack_latents layout for generated latents.
+      unpacked_latents = prepared_latents
+                             .reshape({prepared_latents.size(/*dim=*/0),
+                                       latent_height / 2,
+                                       latent_width / 2,
+                                       prepared_latents.size(/*dim=*/2)})
+                             .permute({0, 3, 1, 2});
+    }
     auto latents_bn_mean =
         vae_->get_bn_running_mean()
             .view({1, -1, 1, 1})

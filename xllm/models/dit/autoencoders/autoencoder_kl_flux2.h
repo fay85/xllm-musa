@@ -15,12 +15,15 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
 #include <torch/nn/modules/conv.h>
 #include <torch/nn/modules/dropout.h>
 #include <torch/nn/modules/linear.h>
 #include <torch/nn/modules/normalization.h>
 #include <torch/torch.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -28,12 +31,14 @@ limitations under the License.
 
 #include "core/framework/dit_model_loader.h"
 #include "core/framework/model/model_input_params.h"
+#include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/layers/common/add_matmul.h"
 #include "framework/model_context.h"
 #include "models/dit/autoencoders/autoencoder_kl.h"
 #include "models/dit/utils/diagonal_gaussian_distribution.h"
 #include "models/dit/utils/dit_parallel_mixin.h"
+#include "models/dit/utils/minimax_h3_vae_tile.h"
 #include "models/dit/utils/util.h"
 #include "models/model_registry.h"
 
@@ -970,8 +975,20 @@ TORCH_MODULE(Flux2VaeDecoder);
 class AutoencoderKLFlux2Impl final : public torch::nn::Module,
                                      public dit::VaeParallelMixin {
  public:
-  explicit AutoencoderKLFlux2Impl(const ModelContext& context)
-      : dit::VaeParallelMixin(context), args_(context.get_model_args()) {
+  explicit AutoencoderKLFlux2Impl(const ModelContext& context,
+                                  bool tiling_enabled = false,
+                                  ProcessGroup* tile_group = nullptr)
+      : dit::VaeParallelMixin(context),
+        args_(context.get_model_args()),
+        spatial_scale_(int64_t{1} << (args_.block_out_channels().size() - 1)),
+        tiling_enabled_(tiling_enabled),
+        tile_group_(tile_group) {
+    if (tiling_enabled_) {
+      CHECK(!vae_parallel_enabled())
+          << "FLUX.2 VAE tile layers require a local model context";
+      CHECK_EQ(kTileOverlap % spatial_scale_, 0)
+          << "FLUX.2 VAE tile overlap must align to the spatial scale";
+    }
     encoder_ = register_module("encoder", Flux2VaeEncoder(context));
     decoder_ = register_module("decoder", Flux2VaeDecoder(context));
 
@@ -1015,24 +1032,40 @@ class AutoencoderKLFlux2Impl final : public torch::nn::Module,
   }
 
   torch::Tensor encode(const torch::Tensor& images, int64_t /*seed*/) {
-    auto x = vae_parallel_split(images);
-    auto enc = encoder_->forward(x);
-    if (args_.use_quant_conv()) {
-      enc = quant_conv_(enc);
+    const auto run_encoder = [this](const torch::Tensor& input) {
+      torch::Tensor moments = encoder_->forward(input);
+      if (args_.use_quant_conv()) {
+        moments = quant_conv_(moments);
+      }
+      return moments;
+    };
+
+    torch::Tensor moments;
+    if (tiling_enabled_ && (images.size(/*dim=*/2) > kTileSize ||
+                            images.size(/*dim=*/3) > kTileSize)) {
+      moments = tiled_forward(
+          images, /*input_divisor=*/1, spatial_scale_, run_encoder);
+    } else {
+      moments = vae_parallel_merge(run_encoder(vae_parallel_split(images)));
     }
-    enc = vae_parallel_merge(enc);
-    auto posterior = DiagonalGaussianDistribution(enc);
-    return posterior.mode();
+    return DiagonalGaussianDistribution(moments).mode();
   }
 
   torch::Tensor decode(const torch::Tensor& latents) {
-    auto z = vae_parallel_split(latents);
-    if (args_.use_post_quant_conv()) {
-      z = post_quant_conv_(z);
+    const auto run_decoder = [this](torch::Tensor input) {
+      if (args_.use_post_quant_conv()) {
+        input = post_quant_conv_(input);
+      }
+      return decoder_->forward(input);
+    };
+
+    const int64_t latent_tile_size = kTileSize / spatial_scale_;
+    if (tiling_enabled_ && (latents.size(/*dim=*/2) > latent_tile_size ||
+                            latents.size(/*dim=*/3) > latent_tile_size)) {
+      return tiled_forward(
+          latents, spatial_scale_, /*output_divisor=*/1, run_decoder);
     }
-    auto dec = decoder_->forward(z);
-    dec = vae_parallel_merge(dec);
-    return dec;
+    return vae_parallel_merge(run_decoder(vae_parallel_split(latents)));
   }
 
   void load_model(std::unique_ptr<DiTFolderLoader> loader) {
@@ -1101,6 +1134,70 @@ class AutoencoderKLFlux2Impl final : public torch::nn::Module,
   float get_batch_norm_eps() const { return args_.batch_norm_eps(); }
 
  private:
+  static constexpr int64_t kTileSize = 256;
+  static constexpr int64_t kTileOverlap = 64;
+  static constexpr int64_t kTileBatchSize = 8;
+
+  template <typename RunTile>
+  torch::Tensor tiled_forward(const torch::Tensor& input,
+                              int64_t input_divisor,
+                              int64_t output_divisor,
+                              const RunTile& run_tile) {
+    using minimax_h3_vae_tile::TileAxisLayout;
+    if (tile_group_ != nullptr) {
+      // All-gather packs same-shaped tiles. Klein aligns pixels before encode.
+      const int64_t alignment = spatial_scale_ / input_divisor;
+      CHECK_EQ(input.size(/*dim=*/2) % alignment, 0);
+      CHECK_EQ(input.size(/*dim=*/3) % alignment, 0);
+    }
+    const auto plan_axis = [&](int64_t size) {
+      TileAxisLayout layout = minimax_h3_vae_tile::plan_tile_axis_layout(
+          size * input_divisor, kTileSize, kTileOverlap, spatial_scale_);
+      for (int64_t& overlap : layout.overlaps) {
+        overlap /= output_divisor;
+      }
+      return layout;
+    };
+    const TileAxisLayout height = plan_axis(input.size(/*dim=*/2));
+    const TileAxisLayout width = plan_axis(input.size(/*dim=*/3));
+
+    const int64_t batch_size = input.size(/*dim=*/0);
+    std::vector<torch::Tensor> outputs;
+    outputs.reserve(static_cast<size_t>(batch_size));
+    for (int64_t sample = 0; sample < batch_size; ++sample) {
+      const torch::Tensor image = input.narrow(/*dim=*/0, sample, /*length=*/1);
+      const auto get_tile = [&](size_t row, size_t column) {
+        const int64_t top = height.starts[row];
+        const int64_t left = width.starts[column];
+        return image
+            .slice(/*dim=*/2,
+                   top / input_divisor,
+                   (top + height.lengths[row]) / input_divisor)
+            .slice(/*dim=*/3,
+                   left / input_divisor,
+                   (left + width.lengths[column]) / input_divisor)
+            .contiguous();
+      };
+      // Keep each tile batch within one image, even for multi-image outputs.
+      const minimax_h3_vae_tile::TileGrid tiles =
+          minimax_h3_vae_tile::forward_tile_grid(
+              height.starts.size(),
+              width.starts.size(),
+              {.tile_batch_size = kTileBatchSize, .pad_small_grid = true},
+              tile_group_,
+              get_tile,
+              run_tile);
+      outputs.emplace_back(minimax_h3_vae_tile::stitch_spatial_tiles(
+                               tiles,
+                               height.overlaps,
+                               width.overlaps,
+                               /*blend_dtype=*/torch::kFloat32,
+                               /*write_direct=*/true)
+                               .to(tiles.front().front().scalar_type()));
+    }
+    return batch_size == 1 ? outputs.front() : torch::cat(outputs, /*dim=*/0);
+  }
+
   Flux2VaeEncoder encoder_{nullptr};
   Flux2VaeDecoder decoder_{nullptr};
   torch::nn::Conv2d quant_conv_{nullptr};
@@ -1114,6 +1211,10 @@ class AutoencoderKLFlux2Impl final : public torch::nn::Module,
   bool is_bn_running_mean_ = false;
   bool is_bn_running_var_ = false;
   ModelArgs args_;
+  const int64_t spatial_scale_;
+  const bool tiling_enabled_;
+  // Non-owning; the DiT communicator owns the group for the model lifetime.
+  ProcessGroup* const tile_group_;
 };
 TORCH_MODULE(AutoencoderKLFlux2);
 

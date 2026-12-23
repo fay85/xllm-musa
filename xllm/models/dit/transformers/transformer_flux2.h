@@ -19,13 +19,16 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/dit_model_loader.h"
@@ -44,6 +47,7 @@ limitations under the License.
 #include "models/dit/utils/dit_parallel_mixin.h"
 #include "models/model_registry.h"
 #if defined(USE_NPU)
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "torch_npu/csrc/aten/CustomFunctions.h"
 #endif
 
@@ -53,6 +57,17 @@ namespace {
 
 torch::Tensor apply_flux2_rotary_emb_fp32(const torch::Tensor& x,
                                           const torch::Tensor& freqs_cis) {
+#if defined(USE_NPU)
+  // Klein prepares [2, 1, S, 1, D] once for the full unpadded sequence.
+  if (freqs_cis.dim() == 5) {
+    return at_npu::native::custom_ops::npu_rotary_mul(
+               x.to(torch::kFloat32),
+               freqs_cis[0],
+               freqs_cis[1],
+               /*rotary_mode=*/"interleave")
+        .to(x.scalar_type());
+  }
+#endif
   torch::Tensor cos =
       freqs_cis[0].unsqueeze(0).unsqueeze(2).to(torch::kFloat32);
   torch::Tensor sin =
@@ -460,6 +475,7 @@ class Flux2AttentionImpl final : public torch::nn::Module,
     auto query1 = torch::cat({encoder_hidden_states_query_proj, query}, 1);
     auto key1 = torch::cat({encoder_hidden_states_key_proj, key}, 1);
     auto value1 = torch::cat({encoder_hidden_states_value_proj, value}, 1);
+
     if (image_rotary_emb.defined()) {
       query1 = apply_flux2_rotary_emb_fp32(query1, image_rotary_emb);
       key1 = apply_flux2_rotary_emb_fp32(key1, image_rotary_emb);
@@ -470,23 +486,33 @@ class Flux2AttentionImpl final : public torch::nn::Module,
     int64_t local_heads = query1.size(2);
 
 #if defined(USE_NPU)
-    int64_t head_num_ = query1.size(2);
-    int64_t head_dim_ = query1.size(-1);
-    auto results =
-        at_npu::native::custom_ops::npu_fusion_attention(query1,
-                                                         key1,
-                                                         value1,
-                                                         local_heads,
-                                                         "BSND",
-                                                         torch::nullopt,
-                                                         torch::nullopt,
-                                                         torch::nullopt,
-                                                         pow(head_dim_, -0.5),
-                                                         1.0,
-                                                         65535,
-                                                         65535);
-    auto attn_output = std::get<0>(results);
-
+    const double scale =
+        std::pow(static_cast<double>(query1.size(/*dim=*/-1)), -0.5);
+    torch::Tensor attn_output;
+    if (DiTConfig::get_instance().dit_laser_attention_enabled()) {
+      attn_output = kernel::npu::laser_attention(
+          query1.transpose(/*dim0=*/1, /*dim1=*/2).contiguous(),
+          key1.transpose(/*dim0=*/1, /*dim1=*/2).contiguous(),
+          value1.transpose(/*dim0=*/1, /*dim1=*/2).contiguous(),
+          scale,
+          local_heads);
+      attn_output = attn_output.transpose(/*dim0=*/1, /*dim1=*/2).contiguous();
+    } else {
+      attn_output =
+          std::get<0>(at_npu::native::custom_ops::npu_fusion_attention(
+              query1,
+              key1,
+              value1,
+              local_heads,
+              /*input_layout=*/"BSND",
+              /*pse=*/torch::nullopt,
+              /*padding_mask=*/torch::nullopt,
+              /*atten_mask=*/torch::nullopt,
+              scale,
+              /*keep_prob=*/1.0,
+              /*pre_tockens=*/65535,
+              /*next_tockens=*/65535));
+    }
     attn_output = attn_output.reshape({batch_size, -1, local_heads * head_dim});
 
 #elif defined(USE_CUDA)
@@ -1121,23 +1147,33 @@ class Flux2ParallelSelfAttentionImpl final : public torch::nn::Module,
     int64_t local_heads = q.size(2);
 
 #if defined(USE_NPU)
-    int64_t head_num_ = q.size(2);
-    int64_t head_dim_ = q.size(-1);
-    auto results =
-        at_npu::native::custom_ops::npu_fusion_attention(q,
-                                                         k,
-                                                         v,
-                                                         local_heads,
-                                                         "BSND",
-                                                         torch::nullopt,
-                                                         torch::nullopt,
-                                                         torch::nullopt,
-                                                         pow(head_dim_, -0.5),
-                                                         1.0,
-                                                         65535,
-                                                         65535);
-    auto attn_output = std::get<0>(results);
-
+    const double scale =
+        std::pow(static_cast<double>(q.size(/*dim=*/-1)), -0.5);
+    torch::Tensor attn_output;
+    if (DiTConfig::get_instance().dit_laser_attention_enabled()) {
+      attn_output = kernel::npu::laser_attention(
+          q.transpose(/*dim0=*/1, /*dim1=*/2).contiguous(),
+          k.transpose(/*dim0=*/1, /*dim1=*/2).contiguous(),
+          v.transpose(/*dim0=*/1, /*dim1=*/2).contiguous(),
+          scale,
+          local_heads);
+      attn_output = attn_output.transpose(/*dim0=*/1, /*dim1=*/2).contiguous();
+    } else {
+      attn_output =
+          std::get<0>(at_npu::native::custom_ops::npu_fusion_attention(
+              q,
+              k,
+              v,
+              local_heads,
+              /*input_layout=*/"BSND",
+              /*pse=*/torch::nullopt,
+              /*padding_mask=*/torch::nullopt,
+              /*atten_mask=*/torch::nullopt,
+              scale,
+              /*keep_prob=*/1.0,
+              /*pre_tockens=*/65535,
+              /*next_tockens=*/65535));
+    }
     attn_output = attn_output.reshape({batch_size, -1, local_heads * head_dim});
 
 #elif defined(USE_CUDA)
@@ -1441,10 +1477,20 @@ class Flux2Transformer2DModelImpl final : public torch::nn::Module,
                         const torch::Tensor& guidance,
                         const torch::Tensor& image_rotary_emb,
                         int64_t step_idx = 0,
-                        bool use_cfg_cache = false) {
+                        bool use_cfg_cache = false,
+                        bool enable_stage_sp = false,
+                        torch::Tensor* context_projection = nullptr) {
     torch::Tensor hidden_states = x_embedder_->forward(hidden_states_input);
-    torch::Tensor encoder_hidden_states =
-        context_embedder_->forward(encoder_hidden_states_input);
+    torch::Tensor encoder_hidden_states;
+    if (context_projection != nullptr && context_projection->defined()) {
+      encoder_hidden_states = *context_projection;
+    } else {
+      encoder_hidden_states =
+          context_embedder_->forward(encoder_hidden_states_input);
+      if (context_projection != nullptr) {
+        *context_projection = encoder_hidden_states;
+      }
+    }
 
     auto timestep_scaled = timestep.to(hidden_states.dtype()) * 1000.0f;
     auto guidance_scaled = guidance.defined()
@@ -1460,6 +1506,74 @@ class Flux2Transformer2DModelImpl final : public torch::nn::Module,
         static_cast<int64_t>(transformer_block_layers_.size());
     const int64_t num_single =
         static_cast<int64_t>(single_transformer_block_layers_.size());
+
+    const auto run_double_block = [&](int64_t index,
+                                      const torch::Tensor& image,
+                                      const torch::Tensor& text) {
+      return transformer_block_layers_[index]->forward(image,
+                                                       text,
+                                                       double_stream_mod_img,
+                                                       double_stream_mod_txt,
+                                                       image_rotary_emb);
+    };
+    const auto run_single_block = [&](int64_t index,
+                                      const torch::Tensor& input) {
+      return single_transformer_block_layers_[index]->forward(
+          input,
+          single_stream_mod,
+          image_rotary_emb,
+          /*split_hidden_states=*/false,
+          /*text_seq_len=*/0);
+    };
+    const auto project_output = [&](const torch::Tensor& input) {
+      return proj_out_->forward(norm_out_->forward(input, temb));
+    };
+
+    if (enable_stage_sp && process_group_ != nullptr &&
+        process_group_->world_size() > 1 &&
+        DiTConfig::get_instance().dit_cache_policy() == "None") {
+      using dit::SequenceParallelTensorMap;
+      const int64_t text_length = encoder_hidden_states.size(/*dim=*/1);
+      {
+        const auto double_outputs = sequence_parallel_forward(
+            {{"hidden_states", {hidden_states, /*sequence_dim=*/1}},
+             {"encoder_hidden_states",
+              {encoder_hidden_states, /*sequence_dim=*/1}}},
+            [&](const SequenceParallelTensorMap& inputs) {
+              torch::Tensor local_image = inputs.at("hidden_states").first;
+              torch::Tensor local_text =
+                  inputs.at("encoder_hidden_states").first;
+              for (int64_t i = 0; i < num_double; ++i) {
+                std::tie(local_text, local_image) =
+                    run_double_block(i, local_image, local_text);
+              }
+              return SequenceParallelTensorMap{
+                  {"hidden_states", {local_image, /*sequence_dim=*/1}},
+                  {"encoder_hidden_states", {local_text, /*sequence_dim=*/1}}};
+            });
+
+        // Gather the streams separately before repartitioning [text, image].
+        hidden_states =
+            torch::cat({double_outputs.at("encoder_hidden_states").first,
+                        double_outputs.at("hidden_states").first},
+                       /*dim=*/1);
+      }
+
+      const auto single_outputs = sequence_parallel_forward(
+          {{"hidden_states", {hidden_states, /*sequence_dim=*/1}}},
+          [&](const SequenceParallelTensorMap& inputs) {
+            torch::Tensor local_hidden = inputs.at("hidden_states").first;
+            for (int64_t i = 0; i < num_single; ++i) {
+              local_hidden = run_single_block(i, local_hidden);
+            }
+            torch::Tensor prediction = project_output(local_hidden);
+            return SequenceParallelTensorMap{
+                {"hidden_states", {prediction, /*sequence_dim=*/1}}};
+          });
+      const torch::Tensor& prediction =
+          single_outputs.at("hidden_states").first;
+      return prediction.slice(/*dim=*/1, text_length);
+    }
 
     torch::Tensor original_hidden_states = hidden_states;
     torch::Tensor original_encoder_hidden_states = encoder_hidden_states;
@@ -1482,13 +1596,10 @@ class Flux2Transformer2DModelImpl final : public torch::nn::Module,
                     {{"hidden_states", {h, /*sequence_dim=*/1}},
                      {"encoder_hidden_states", {eh, /*sequence_dim=*/1}}},
                     [&](const xllm::dit::SequenceParallelTensorMap& inputs) {
-                      auto [new_encoder_hidden, new_hidden] =
-                          transformer_block_layers_[i]->forward(
-                              inputs.at("hidden_states").first,
-                              inputs.at("encoder_hidden_states").first,
-                              double_stream_mod_img,
-                              double_stream_mod_txt,
-                              image_rotary_emb);
+                      auto [new_encoder_hidden, new_hidden] = run_double_block(
+                          i,
+                          inputs.at("hidden_states").first,
+                          inputs.at("encoder_hidden_states").first);
                       return xllm::dit::SequenceParallelTensorMap{
                           {"hidden_states", {new_hidden, /*sequence_dim=*/1}},
                           {"encoder_hidden_states",
@@ -1513,12 +1624,7 @@ class Flux2Transformer2DModelImpl final : public torch::nn::Module,
                     {{"hidden_states", {h, /*sequence_dim=*/1}}},
                     [&](const xllm::dit::SequenceParallelTensorMap& inputs) {
                       torch::Tensor new_hidden =
-                          single_transformer_block_layers_[i]->forward(
-                              inputs.at("hidden_states").first,
-                              single_stream_mod,
-                              image_rotary_emb,
-                              /*split_hidden_states=*/false,
-                              /*text_seq_len=*/0);
+                          run_single_block(i, inputs.at("hidden_states").first);
                       return xllm::dit::SequenceParallelTensorMap{
                           {"hidden_states", {new_hidden, /*sequence_dim=*/1}}};
                     });
@@ -1534,11 +1640,7 @@ class Flux2Transformer2DModelImpl final : public torch::nn::Module,
         },
         use_cfg_cache);
 
-    auto output_hidden_final = norm_out_->forward(hidden_states, temb);
-
-    auto final_output = proj_out_->forward(output_hidden_final);
-
-    return final_output;
+    return project_output(hidden_states);
   }
 
   void load_model(std::unique_ptr<DiTFolderLoader> loader) {
@@ -1633,7 +1735,9 @@ class Flux2DiTModelImpl : public torch::nn::Module {
                         const torch::Tensor& guidance,
                         const torch::Tensor& image_rotary_emb,
                         int64_t step_idx = 0,
-                        bool use_cfg_cache = false) {
+                        bool use_cfg_cache = false,
+                        bool enable_stage_sp = false,
+                        torch::Tensor* context_projection = nullptr) {
     torch::Tensor output =
         flux2_transformer_2d_model_->forward(hidden_states_input,
                                              encoder_hidden_states_input,
@@ -1641,7 +1745,9 @@ class Flux2DiTModelImpl : public torch::nn::Module {
                                              guidance,
                                              image_rotary_emb,
                                              step_idx,
-                                             use_cfg_cache);
+                                             use_cfg_cache,
+                                             enable_stage_sp,
+                                             context_projection);
     return output;
   }
   int64_t in_channels() { return flux2_transformer_2d_model_->in_channels(); }
