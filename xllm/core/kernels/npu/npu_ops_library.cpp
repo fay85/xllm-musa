@@ -32,6 +32,7 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
+#include "core/kernels/npu/joyo_attn_tail_fusion.h"
 #include "core/kernels/npu/joyo_expert_bmm_nz.h"
 #include "core/kernels/npu/joyo_laser_attention.h"
 #include "core/kernels/npu/joyo_qkv_frontend_fusion.h"
@@ -781,6 +782,42 @@ torch::Tensor sfa_dcp_remap_out_npu(const torch::Tensor& topk_indices,
   return out;
 }
 
+void attn_tail_alltoall_gate_matmul_rmsnorm_npu(const torch::Tensor& x1,
+                                                const torch::Tensor& x2,
+                                                const torch::Tensor& gate,
+                                                const torch::Tensor& residual,
+                                                const torch::Tensor& norm_weight,
+                                                const torch::Tensor& gate_table,
+                                                const torch::Tensor& next_weight,
+                                                const torch::Tensor& scale,
+                                                const torch::Tensor& shift,
+                                                const torch::Tensor& ids,
+                                                const std::string& hcom,
+                                                int64_t heads_per_rank,
+                                                int64_t head_dim,
+                                                double eps,
+                                                torch::Tensor& y,
+                                                torch::Tensor& h,
+                                                torch::Tensor& ffn_in) {
+  xllm::joyo_v2::attn_tail_alltoall_gate_matmul_rmsnorm(x1,
+                                                       x2,
+                                                       gate,
+                                                       residual,
+                                                       norm_weight,
+                                                       gate_table,
+                                                       next_weight,
+                                                       scale,
+                                                       shift,
+                                                       ids,
+                                                       hcom,
+                                                       heads_per_rank,
+                                                       head_dim,
+                                                       eps,
+                                                       y,
+                                                       h,
+                                                       ffn_in);
+}
+
 void ensure_xllm_ops_registered() {
   // Intentionally empty — referencing this symbol prevents the linker from
   // stripping the TORCH_LIBRARY static initializers below.
@@ -1267,6 +1304,17 @@ TORCH_LIBRARY(xllm_ops, m) {
       "q_gamma, Tensor k_gamma, Tensor rope, int q_heads, int kv_heads) -> "
       "(Tensor, Tensor, Tensor, Tensor)");
   m.def(
+      "qkv_projection_rmsnorm_rope_gate_alltoall(Tensor input, Tensor weight, "
+      "Tensor q_gamma, Tensor k_gamma, Tensor rope, str hcom, int world_size, "
+      "int call_tag, int q_heads, int kv_heads) -> "
+      "(Tensor, Tensor, Tensor, Tensor)");
+  m.def(
+      "attn_tail_alltoall_gate_matmul_rmsnorm(Tensor x1, Tensor x2, Tensor gate, "
+      "Tensor residual, Tensor norm_weight, Tensor gate_table, Tensor "
+      "next_weight, Tensor scale, Tensor shift, Tensor ids, str hcom, "
+      "int heads_per_rank, int head_dim, float eps, Tensor(a!) y, Tensor(a!) h, "
+      "Tensor(a!) ffn_in) -> ()");
+  m.def(
       "laser_attention_tnd(Tensor query, Tensor key, Tensor value, int[] "
       "query_ends, int[]? kv_ends=None) -> Tensor");
   m.def(
@@ -1402,6 +1450,10 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("sfa_dcp_remap_out", TORCH_FN(xllm::sfa_dcp_remap_out_npu));
   m.impl("qkv_projection_rmsnorm_rope_gate",
          TORCH_FN(xllm::joyo_v2::qkv_projection_rmsnorm_rope_gate));
+  m.impl("qkv_projection_rmsnorm_rope_gate_alltoall",
+         TORCH_FN(xllm::joyo_v2::qkv_projection_rmsnorm_rope_gate_alltoall));
+  m.impl("attn_tail_alltoall_gate_matmul_rmsnorm",
+         TORCH_FN(xllm::attn_tail_alltoall_gate_matmul_rmsnorm_npu));
   m.impl("laser_attention_tnd", TORCH_FN(xllm::joyo_v2::laser_attention_tnd));
   m.impl("laser_attention_tnd_split",
          TORCH_FN(xllm::joyo_v2::laser_attention_tnd_split));

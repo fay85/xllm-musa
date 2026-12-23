@@ -374,6 +374,28 @@ def _qkv_projection_rmsnorm_rope_gate_fake(
     )
 
 
+def _qkv_projection_rmsnorm_rope_gate_alltoall_fake(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    rope: torch.Tensor,
+    hcom: str,
+    world_size: int,
+    call_tag: int,
+    q_heads: int,
+    kv_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    del weight, q_gamma, k_gamma, rope, hcom, call_tag
+    batch, rows, _ = input.shape
+    return (
+        input.new_empty((rows * world_size, q_heads // world_size, 128)),
+        input.new_empty((rows * world_size, kv_heads // world_size, 128)),
+        input.new_empty((rows * world_size, kv_heads // world_size, 128)),
+        input.new_empty((batch, rows, q_heads)),
+    )
+
+
 # LaserAttention limits of xllm/core/kernels/npu/joyo_laser_attention.h.
 _LASER_MIN_SEQ_LEN = 8192
 
@@ -1696,6 +1718,9 @@ def _kda_replayssm_correction_fold_fake(
 
 
 register_fake("xllm_ops::qkv_projection_rmsnorm_rope_gate", _qkv_projection_rmsnorm_rope_gate_fake)
+register_fake(
+    "xllm_ops::qkv_projection_rmsnorm_rope_gate_alltoall", _qkv_projection_rmsnorm_rope_gate_alltoall_fake
+)
 register_fake("xllm_ops::laser_attention_tnd", _laser_attention_tnd_fake)
 register_fake("xllm_ops::laser_attention_tnd_split", _laser_attention_tnd_split_fake)
 register_fake("xllm_ops::laser_attention_tnd_rect_lse", _laser_attention_tnd_rect_lse_fake)
@@ -1853,3 +1878,32 @@ register_fake(
 register_fake("xllm_ops::dsa_kv_offloading_serve_rope_planned_out", _dsa_kv_offloading_serve_rope_planned_out_fake)
 register_fake("xllm_ops::kda_replayssm_verify_record", _kda_replayssm_verify_record_fake)
 register_fake("xllm_ops::kda_replayssm_correction_fold", _kda_replayssm_correction_fold_fake)
+
+
+def _attn_tail_alltoall_gate_matmul_rmsnorm_fake(
+    x1: torch.Tensor,
+    x2: torch.Tensor,
+    gate: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    gate_table: torch.Tensor,
+    next_weight: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    ids: torch.Tensor,
+    hcom: str,
+    heads_per_rank: int,
+    head_dim: int,
+    eps: float,
+    y: torch.Tensor,
+    h: torch.Tensor,
+    ffn_in: torch.Tensor,
+) -> None:
+    del x1, x2, gate, residual, norm_weight, gate_table, next_weight, scale, shift, ids, hcom
+    del heads_per_rank, head_dim, eps
+    return None
+
+
+register_fake(
+    "xllm_ops::attn_tail_alltoall_gate_matmul_rmsnorm", _attn_tail_alltoall_gate_matmul_rmsnorm_fake
+)

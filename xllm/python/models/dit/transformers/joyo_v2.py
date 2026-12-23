@@ -109,6 +109,112 @@ _HAS_TRITON = find_spec("triton") is not None
 _SHARED_EXPERT_STREAMS = threading.local()
 _MOE_PREP_STREAMS = threading.local()
 _EC_BF16_BLOCK = 16
+# XLLM_JOYO_QKV_ALLTOALL=1 folds the Ulysses head all-to-all that follows the fused QKV frontend
+# into the operator (xllm-ops QkvProjectionRmsnormRopeGateAlltoall).
+_QKV_ALLTOALL_ENABLED = os.environ.get("XLLM_JOYO_QKV_ALLTOALL", "0") == "1"
+_QKV_ALLTOALL_WORLD_SIZES = (2, 4, 8, 16)
+# HCCL name, session number and number of calls so far of the sequence-parallel groups whose QKV
+# all-to-all runs inside the operator, keyed by (group, device).
+_QKV_ALLTOALL_DOMAINS: dict[tuple[str, str], tuple[str, int, int]] = {}
+
+
+def _qkv_alltoall_domain(sp_group: str | None, device: torch.device | None) -> bool:
+    """Bring the group's communicator up for the fused QKV all-to-all; whether it can serve it.
+
+    The operator exchanges its data through the communicator's HCCL window, which the communicator
+    offers only after its first collective, and labels its handshakes with a per-process number.
+    One broadcast hands that number to every rank of the group and is that first collective.
+    """
+    if sp_group is None or device is None or device.type != "npu":
+        return False
+    hcom = collectives.named_group_hccl_name(sp_group, device)
+    if hcom is None:
+        return False
+    session = torch.empty(1, dtype=torch.int64, device=device)
+    if collectives.named_group_rank(sp_group, device) == 0:
+        session.random_(1, 65536)
+    collectives.broadcast_(session, 0, sp_group)
+    _QKV_ALLTOALL_DOMAINS[(sp_group, str(device))] = (hcom, int(session.item()), 0)
+    return True
+
+
+def _qkv_alltoall_tag(sp_group: str | None, device: torch.device) -> tuple[str, int]:
+    """Communicator name and handshake label of the group's next fused QKV all-to-all.
+
+    The label is the session number in its low 16 bits with the number of earlier calls, wrapped
+    to 15 bits, above them. Every rank issues the same sequence of calls, so the labels agree, and
+    they differ from one call to the next, so a token that the previous call left in the recycled
+    window is never taken for the current one.
+    """
+    key = (str(sp_group), str(device))
+    hcom, session, calls = _QKV_ALLTOALL_DOMAINS[key]
+    _QKV_ALLTOALL_DOMAINS[key] = (hcom, session, (calls + 1) & 0x7FFF)
+    return hcom, session | (calls << 16)
+
+
+# XLLM_JOYO_ATTN_TAIL_FUSION=1 folds the tail of a modulated block's attention into one operator
+# (xllm-ops AlltoallGateMatmulRmsnormGateAdd): the Ulysses all-to-all of the attention output, the
+# per-head gate, the to_out projection and the two norms that follow them in the block, which makes
+# the block's h and ffn_in outputs of the same call.
+_ATTN_TAIL_FUSION_ENABLED = os.environ.get("XLLM_JOYO_ATTN_TAIL_FUSION", "0") == "1"
+_ATTN_TAIL_WORLD_SIZES = (2, 4, 8, 16)
+# HCCL names of the sequence-parallel groups whose attention tails run inside the operator.
+_ATTN_TAIL_HCOMS: dict[tuple[str, str], str | None] = {}
+# The operator's three outputs (y, h, ffn_in), one shared slot each: layers run one after another
+# on one stream and each tail's h and ffn_in are consumed (FFN, residual add) before the next
+# layer's tail rewrites them. A slot per layer would pin about 50 x 3 x [s, hidden] bf16, more
+# than 9 GB at SP16 shapes.
+_ATTN_TAIL_BUFS: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+# One log line per process for the first fused tail and for the first call that had to do without.
+_ATTN_TAIL_LOGGED = False
+_ATTN_TAIL_UNSUPPORTED_LOGGED = False
+
+
+def _attn_tail_unsupported() -> None:
+    """Report once that a block asked for the fused tail and the call could not use it."""
+    global _ATTN_TAIL_UNSUPPORTED_LOGGED
+    if not _ATTN_TAIL_UNSUPPORTED_LOGGED:
+        _ATTN_TAIL_UNSUPPORTED_LOGGED = True
+        logger.warning("joyo_v2: the fused attention tail is enabled but this call cannot use it; using the existing path")
+
+
+class AttnTailNorm(NamedTuple):
+    """The norms that follow the attention in a modulated block, for the fused attention tail.
+
+    ``residual`` is the block input [B, S, H]; the tables are [N, H] with the row of each token
+    selected by ``ids`` [S]; ``eps`` is the epsilon of both norms.
+    """
+
+    residual: torch.Tensor
+    norm_weight: torch.Tensor
+    gate_table: torch.Tensor
+    next_weight: torch.Tensor
+    scale: torch.Tensor
+    shift: torch.Tensor
+    ids: torch.Tensor
+    eps: float
+
+
+def _attn_tail_hcom(sp_group: str, device: torch.device) -> str | None:
+    """HCCL name of the sequence-parallel group's communicator, resolved once per process."""
+    key = (sp_group, str(device))
+    if key not in _ATTN_TAIL_HCOMS:
+        _ATTN_TAIL_HCOMS[key] = collectives.named_group_hccl_name(sp_group, device)
+    return _ATTN_TAIL_HCOMS[key]
+
+
+def _attn_tail_bufs(
+    shape: tuple[int, int], dtype: torch.dtype, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The shared y, h and ffn_in buffers of the fused attention tail for one row count."""
+    key = (shape, dtype, device)
+    bufs = _ATTN_TAIL_BUFS.get(key)
+    if bufs is None:
+        # Keep only the latest live shape: a slot of another sequence length would stay pinned.
+        _ATTN_TAIL_BUFS.clear()
+        bufs = tuple(torch.empty(shape, dtype=dtype, device=device) for _ in range(3))
+        _ATTN_TAIL_BUFS[key] = bufs
+    return bufs
 
 
 def _moe_side_stream(device: torch.device, pool: threading.local) -> torch.Stream:
@@ -1558,6 +1664,8 @@ class JoyOV2Attention(nn.Module):
         a3_attention: bool = False,
         enable_qkv_frontend: bool = False,
         enable_split_qkv_rope: bool = False,
+        enable_qkv_alltoall: bool = False,
+        enable_attn_tail_fusion: bool = False,
         interleave_laser_a2a: bool = False,
         enable_laser_bsnd: bool = False,
     ) -> None:
@@ -1583,6 +1691,21 @@ class JoyOV2Attention(nn.Module):
         self._ulysses_group = USP_U_GROUP if usp else sp_group
         self._attention_backend = "laser_auto"
         self._a3_attention = a3_attention
+        # The fused frontend with its Ulysses head all-to-all inside the operator (opt-in).
+        self._fuse_qkv_alltoall = enable_qkv_alltoall
+        # The attention tail (all-to-all, gate, to_out and the block's two norms) in one operator
+        # (opt-in). The operator takes power-of-two groups, packs a row of heads into 32-byte
+        # blocks, and normalises [rows, N] with N a multiple of 64 no larger than 8192. tp_size
+        # must be 1: the all-reduce of a row-parallel projection cannot follow the fused call.
+        self._fuse_attn_tail = (
+            enable_attn_tail_fusion
+            and tp_size == 1
+            and head_dim % 8 == 0
+            and 256 % head_dim == 0
+            and hidden_size % 64 == 0
+            and hidden_size <= 8192
+        )
+        self._attn_tail_hcom: str | None = None
         self._interleave_laser_a2a = interleave_laser_a2a
         self._ring_kv_wait: Callable[[], torch.Tensor] | None = None
         self._ring_kv_comm = None
@@ -1780,6 +1903,32 @@ class JoyOV2Attention(nn.Module):
         k, v = ring_kv_views(packed)
         return q, k, v, 0
 
+    def _reshard_usp_fused(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Start the ring K/V exchange for q, k, v the fused QKV operator already Ulysses-resharded.
+
+        The same two ring modes as `_reshard_usp_overlap`, without its overlap: the operator
+        exchanges Q, K and V together, so the K/V gather starts after it returns. The gathered
+        block is unpacked by `ring_kv_views`, so it is packed with `pack_ring_kv`: all of K, then
+        all of V.
+        """
+        r_size = collectives.named_group_size(USP_R_GROUP, q.device)
+        self._ring_kv_p2p = usp_ring_p2p_enabled(r_size)
+        self._ring_kv_wait = None
+        self._ring_kv_comm = None
+        if not self._ring_kv_p2p:
+            packed = pack_ring_kv(k, v)
+            comm = ring_side_stream(q.device)
+            current = torch.npu.current_stream(q.device)
+            comm.wait_stream(current)
+            packed.record_stream(comm)
+            with torch.npu.stream(comm):
+                self._ring_kv_wait = launch_ring_kv_gather(packed)
+            packed.record_stream(current)
+            self._ring_kv_comm = comm
+        return q, k, v, 0
+
     def _reshard_qkv(
         self,
         q: torch.Tensor,
@@ -1876,8 +2025,21 @@ class JoyOV2Attention(nn.Module):
         return bounds
 
     def _run_laser_bsnd_ulysses(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bounds: tuple[int, ...], shard: int, world: int
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        bounds: tuple[int, ...],
+        shard: int,
+        world: int,
+        reshard: bool = True,
     ) -> torch.Tensor:
+        """Laser-BSND over the packed samples; the output resharded over ``sp_group``.
+
+        ``reshard`` false returns the output in the head-shard layout for the fused attention
+        tail, which reshardes it inside the operator. Only the plain variant can do that: the
+        interleaved one transfers between its Laser steps.
+        """
         if not self._interleave_laser_a2a:
             output = torch.empty_like(q)
             for start, end in zip(bounds[:-1], bounds[1:], strict=True):
@@ -1885,6 +2047,8 @@ class JoyOV2Attention(nn.Module):
                     q[0, start:end], k[0, start:end], v[0, start:end], output[:, start:end]
                 )
             output[:, bounds[-1] :].zero_()
+            if not reshard:
+                return output
             return collectives.all_to_all_4D(output, 1, 2, self.sp_group)
 
         group = collectives.named_group(self.sp_group, q.device)
@@ -2137,21 +2301,54 @@ class JoyOV2Attention(nn.Module):
         x: torch.Tensor,  # [B, S, H]
         rope: RopeInput,
         attn_meta: AttentionMeta,
-    ) -> torch.Tensor:
-        """Run gated attention over one SP-local sequence shard."""
+        tail_norm: AttnTailNorm | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run gated attention over one SP-local sequence shard.
+
+        With ``tail_norm`` and a call the fused tail supports, the reshard, gate, ``to_out``
+        projection and the block's two norms run in one operator, and the block's ``h`` and
+        ``ffn_in`` come back in place of the projection.
+        """
         sp_size = attn_meta.sp_size
         reshard_mode = self._reshard_mode(sp_size)
         b, s = x.size(0), x.size(1)
         use_gate_stream = False
-
-        if (
+        fuse_frontend = (
             self._fuse_qkv_frontend
             and x.device.type == "npu"
             and x.dtype == torch.bfloat16
             and b == 1
             and 0 < s <= 2**31 - 1
             and len(rope) == 3
-        ):
+        )
+        # With the all-to-all fused too, q, k and v come back in the head-sharded layout of the
+        # Ulysses reshard, exchanged over the Ulysses group: the whole SP group, or its U-group
+        # under ulysses{U}ring{R}. `_reshard_qkv` is then skipped; a ring mode still starts its
+        # K/V exchange afterwards.
+        ulysses_size = self._usp_u_size if reshard_mode == "usp" else sp_size
+        fused_alltoall = (
+            fuse_frontend
+            and self._fuse_qkv_alltoall
+            and ulysses_size in _QKV_ALLTOALL_WORLD_SIZES
+        )
+
+        if fused_alltoall:
+            hcom, tag = _qkv_alltoall_tag(self._ulysses_group, x.device)
+            q, k, v, gate = kernels.qkv_projection_rmsnorm_rope_gate_alltoall(
+                x.contiguous(),
+                self.to_qkv.linear.weight,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                rope[2],
+                hcom,
+                ulysses_size,
+                tag,
+                self.local_heads,
+                self.local_kv_heads,
+            )
+            q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+            gate_s = gate.unsqueeze(-1)
+        elif fuse_frontend:
             q, k, v, gate = kernels.qkv_projection_rmsnorm_rope_gate(
                 x.contiguous(),
                 self.to_qkv.linear.weight,
@@ -2180,19 +2377,47 @@ class JoyOV2Attention(nn.Module):
             else:
                 gate_s = self._project_gate(x)
             q, k, v = self._split_qkv_rope(qkv, rope)
-        q, k, v, query_offset = self._reshard_qkv(q, k, v, sp_size, reshard_mode)
+        if fused_alltoall and reshard_mode == "usp":
+            q, k, v, query_offset = self._reshard_usp_fused(q, k, v)
+        elif fused_alltoall:
+            query_offset = 0
+        else:
+            q, k, v, query_offset = self._reshard_qkv(q, k, v, sp_size, reshard_mode)
 
+        # The fused tail reshardes the attention output itself, so a block that asked for it
+        # gets the output before that step and the reshard runs after the tail only when the
+        # fused tail could not serve the call.
+        fused_tail = tail_norm is not None and self._fuse_attn_tail
         if self._usp and reshard_mode == "usp" and (self._ring_kv_wait is not None or self._ring_kv_p2p):
             out = self._run_usp_ring_laser(q, k, v, attn_meta)
+            # The fused tail does the U-group all-to-all of the output itself.
+            if fused_tail and self._attn_tail_ready(out, gate_s, s, reshard_mode, ulysses_size):
+                if use_gate_stream:
+                    cur.wait_stream(gs)
+                return self._fused_attn_tail(out, gate_s, b, s, tail_norm)
+            if tail_norm is not None:
+                _attn_tail_unsupported()
             out = collectives.all_to_all_4D(out, 1, 2, USP_U_GROUP)
         else:
             bsnd_bounds = (
                 self._laser_bsnd_ulysses_bounds(q, k, v, attn_meta, s, sp_size) if reshard_mode == "ulysses" else None
             )
+            # Laser-BSND reshardes its output itself unless the fused tail is to take it; the
+            # interleaved variant transfers between its Laser steps and cannot hold it back.
+            bsnd_reshards = bsnd_bounds is not None and (not fused_tail or self._interleave_laser_a2a)
             if bsnd_bounds is not None:
-                out = self._run_laser_bsnd_ulysses(q, k, v, bsnd_bounds, s, sp_size)
+                out = self._run_laser_bsnd_ulysses(q, k, v, bsnd_bounds, s, sp_size, reshard=bsnd_reshards)
             else:
                 out = self._run_attention(q, k, v, attn_meta, query_offset, reshard_mode)
+
+            if fused_tail and not bsnd_reshards and self._attn_tail_ready(out, gate_s, s, reshard_mode, sp_size):
+                if use_gate_stream:
+                    cur.wait_stream(gs)
+                return self._fused_attn_tail(out, gate_s, b, s, tail_norm)
+            if tail_norm is not None:
+                _attn_tail_unsupported()
+
+            if not bsnd_reshards:
                 if reshard_mode == "ulysses":
                     out = collectives.all_to_all_4D(out, 1, 2, self.sp_group)
                 elif reshard_mode == "usp":
@@ -2203,6 +2428,74 @@ class JoyOV2Attention(nn.Module):
         out = out.reshape(b, out.size(1), self.local_heads, self.head_dim)
         out.mul_(gate_s)
         return self.to_out(out.reshape(b, s, self.local_q_size))
+
+    def _attn_tail_ready(
+        self, out: torch.Tensor, gate_s: torch.Tensor, s: int, reshard_mode: str, sp_size: int
+    ) -> bool:
+        """Whether the fused tail can serve this call; resolves the communicator it needs.
+
+        Inference only: the operator is not differentiable and writes reused buffers. ``b`` must be
+        1: the operator reads each sender's tokens as one contiguous row block of the flattened
+        [b, S] row space, which is the chunking of ``all_to_all_4D`` only for one packed batch.
+        """
+        if not self._fuse_attn_tail or torch.is_grad_enabled() or out.size(0) != 1:
+            return False
+        if out.device.type != "npu" or out.dtype != torch.bfloat16:
+            return False
+        # ``sp_size`` is the number of ranks of the Ulysses group the output is exchanged over.
+        if reshard_mode not in ("ulysses", "usp") or sp_size not in _ATTN_TAIL_WORLD_SIZES:
+            return False
+        # The head shard of the reshard is the TP-local heads split evenly over those ranks, and
+        # the rows each rank receives are the s tokens of its gate rows.
+        if self.local_heads != out.size(-2) * sp_size or out.size(-1) != self.head_dim:
+            return False
+        if out.size(1) != s * sp_size or gate_s.numel() != s * self.local_heads:
+            return False
+        self._attn_tail_hcom = _attn_tail_hcom(self._ulysses_group, out.device)
+        return self._attn_tail_hcom is not None
+
+    def _fused_attn_tail(
+        self, out: torch.Tensor, gate_s: torch.Tensor, b: int, s: int, tail_norm: AttnTailNorm
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reshard, gate, project and normalise in one operator; the block's h and ffn_in."""
+        global _ATTN_TAIL_LOGGED
+        hidden = self.to_out.linear.out_features
+        heads_per_rank = out.size(-2)
+        # x1 is the attention output in head-shard layout [S_full, HL * D]: chunk r of the reshard
+        # is source rank r's rows and its columns run r * HL * D + h * D + d, the layout the
+        # operator reads. The gate is this rank's [s, local_heads].
+        x1 = out.reshape(out.size(1), heads_per_rank * self.head_dim)
+        gate = gate_s.reshape(s, self.local_heads)
+        if not _ATTN_TAIL_LOGGED:
+            _ATTN_TAIL_LOGGED = True
+            logger.info(
+                "joyo_v2: fused attention tail (AlltoallGateMatmulRmsnormGateAdd) on %s: x1 %s, gate %s, x2 %s",
+                out.device,
+                tuple(x1.shape),
+                tuple(gate.shape),
+                tuple(self.to_out.linear.weight.shape),
+            )
+        y, h, ffn_in = _attn_tail_bufs((s, hidden), out.dtype, out.device)
+        kernels.attn_tail_alltoall_gate_matmul_rmsnorm(
+            x1,
+            self.to_out.linear.weight,
+            gate,
+            tail_norm.residual.contiguous().view(s, hidden),
+            tail_norm.norm_weight,
+            tail_norm.gate_table.contiguous(),
+            tail_norm.next_weight,
+            tail_norm.scale.contiguous(),
+            tail_norm.shift.contiguous(),
+            tail_norm.ids.to(torch.int64),
+            self._attn_tail_hcom,
+            heads_per_rank,
+            self.head_dim,
+            tail_norm.eps,
+            y,
+            h,
+            ffn_in,
+        )
+        return h.view(b, s, hidden), ffn_in.view(b, s, hidden)
 
     def load_weights(self, state_dicts: list, rank: int, world: int) -> None:
         self.to_qkv.load_full(state_dicts, "to_qkv", rank, world)
@@ -2267,6 +2560,8 @@ class JoyOV2TransformerBlock(nn.Module):
         a3_attention: bool = False,
         enable_qkv_frontend: bool = False,
         enable_split_qkv_rope: bool = False,
+        enable_qkv_alltoall: bool = False,
+        enable_attn_tail_fusion: bool = False,
         ada_rms_norm: Callable[..., torch.Tensor] | None = None,
         interleave_laser_a2a: bool = False,
         use_npu_ops: bool = False,
@@ -2281,6 +2576,7 @@ class JoyOV2TransformerBlock(nn.Module):
         self.use_moe = use_moe
         self.tp_size = tp_size
         self._fuse_rms = hidden_size == 6144 and norm_eps == 1e-6
+        self._fuse_attn_tail = enable_attn_tail_fusion
         self._ada_rms_norm = ada_rms_norm
 
         self.norm1 = RMSNorm(hidden_size, norm_eps)
@@ -2302,6 +2598,8 @@ class JoyOV2TransformerBlock(nn.Module):
             a3_attention=a3_attention,
             enable_qkv_frontend=enable_qkv_frontend,
             enable_split_qkv_rope=enable_split_qkv_rope,
+            enable_qkv_alltoall=enable_qkv_alltoall,
+            enable_attn_tail_fusion=enable_attn_tail_fusion,
             interleave_laser_a2a=interleave_laser_a2a,
             enable_laser_bsnd=enable_laser_bsnd,
         )
@@ -2379,9 +2677,24 @@ class JoyOV2TransformerBlock(nn.Module):
             attn_in = self._rms_norm_modulate(x, self.norm1, expand(scale_msa), expand(shift_msa))
         else:
             attn_in = self.norm1(x)
-        attn_out = self.attn(attn_in, rope, attn_meta)
-
-        if use_fused_rms and self.sandwich_norm:
+        # The fused attention tail does the work of the modulated
+        # `indexed_rmsnorm_gate_add_rmsnorm_modulate` below, so it only replaces that path.
+        tail_norm = None
+        if modulated and use_fused_rms and self.sandwich_norm and self._fuse_attn_tail:
+            tail_norm = AttnTailNorm(
+                residual=x,
+                norm_weight=self.norm1_post.weight,
+                gate_table=gate_msa,
+                next_weight=self.norm2.weight,
+                scale=scale_mlp,
+                shift=shift_mlp,
+                ids=sample_ids,
+                eps=self.norm1_post.eps,
+            )
+        attn_out = self.attn(attn_in, rope, attn_meta, tail_norm=tail_norm)
+        if isinstance(attn_out, tuple):
+            h, ffn_in = attn_out
+        elif use_fused_rms and self.sandwich_norm:
             if modulated:
                 h, ffn_in = ops.indexed_rmsnorm_gate_add_rmsnorm_modulate(
                     attn_out.contiguous(),
@@ -2603,6 +2916,40 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         self.sp_mode = sp_mode
         if not is_ulysses_mode(self.sp_mode) and not is_usp_mode(self.sp_mode):
             raise ValueError(f"Unsupported JoyOV2 sequence mode: {self.sp_mode}")
+        # Both fused operators exchange the attention heads over the Ulysses group: the whole SP
+        # group of `ulysses` and ulysses{U}ring1, or the U-group of ulysses{U}ring{R}, which the
+        # lines above have just created. The ring exchange that follows in the ring modes is not
+        # part of them. The operators take groups of 2, 4, 8 or 16 ranks, so a U of 1 has nothing
+        # to fuse.
+        fused_group = USP_U_GROUP if is_usp_mode(self.sp_mode) else sp_group
+        fused_comm_mode = (
+            sp_group is not None
+            and collectives.named_group_size(fused_group, device) in _QKV_ALLTOALL_WORLD_SIZES
+        )
+        if (_QKV_ALLTOALL_ENABLED or _ATTN_TAIL_FUSION_ENABLED) and not fused_comm_mode:
+            logger.warning(
+                "joyo_v2: XLLM_JOYO_QKV_ALLTOALL and XLLM_JOYO_ATTN_TAIL_FUSION are ignored under %s: "
+                "the Ulysses group must have 2, 4, 8 or 16 ranks",
+                self.sp_mode,
+            )
+        # Opt-in: the Ulysses head all-to-all of the fused frontend runs inside the operator. The
+        # group's communicator is brought up here, once per process.
+        self._qkv_alltoall_enabled = (
+            _QKV_ALLTOALL_ENABLED
+            and fused_comm_mode
+            and self._native_qkv_enabled
+            and kernels.supports_qkv_projection_rmsnorm_rope_gate_alltoall(device)
+            and _qkv_alltoall_domain(fused_group, device)
+        )
+        # Opt-in: the tail of the attention (all-to-all, gate, to_out and the block's two norms)
+        # runs inside the operator, which then also returns the block's h and ffn_in.
+        self._attn_tail_fusion_enabled = (
+            _ATTN_TAIL_FUSION_ENABLED
+            and fused_comm_mode
+            and use_npu_ops
+            and collectives.named_group_size(fused_group, device) in _ATTN_TAIL_WORLD_SIZES
+            and kernels.supports_attn_tail_alltoall_gate_matmul_rmsnorm(device)
+        )
         named = parse_named_sp_mode(self.sp_mode)
         if named is not None and named.r_size == 1:
             if tp_size != 1:
@@ -2686,6 +3033,8 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 mega_moe_ec_ep=self._mega_moe_ec_shape[0] if self.use_mega_moe_ec else 0,
                 a3_attention=a3_attention,
                 enable_qkv_frontend=self._native_qkv_enabled,
+                enable_qkv_alltoall=self._qkv_alltoall_enabled,
+                enable_attn_tail_fusion=self._attn_tail_fusion_enabled,
                 enable_split_qkv_rope=fused_split_qkv,
                 ada_rms_norm=ada_rms_norm,
                 interleave_laser_a2a=interleave_laser_a2a,

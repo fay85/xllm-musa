@@ -705,6 +705,25 @@ def moe_ep_all_reduce(x: torch.Tensor) -> None:
     all_reduce_(x, "moe_ep")
 
 
+def named_group_hccl_name(group_name: str, device: torch.device | str) -> str | None:
+    """HCCL communicator name of the named group, or None when it cannot serve MC2 kernels.
+
+    Kernels that address their communication domain by name (the fused QKV all-to-all) take this
+    string. ``_get_backend`` is the only handle torch gives on the HCCL wrapper; a backend
+    without the accessor, or an unregistered group, is reported as ``None`` so that the caller can
+    take its portable path.
+    """
+    group = named_group(group_name, device)
+    if group is None:
+        return None
+    device_obj = torch.device(device)
+    get_comm_name = getattr(group._get_backend(device_obj), "get_hccl_comm_name", None)
+    if get_comm_name is None:
+        return None
+    comm_name = get_comm_name(_hccl_device_index(device_obj))
+    return comm_name if isinstance(comm_name, str) and comm_name else None
+
+
 def moe_ep_hccl_info(device: torch.device | str) -> tuple[str, int, int]:
     """Return the initialized expert group's HCCL name, rank and size."""
     device_obj = torch.device(device)

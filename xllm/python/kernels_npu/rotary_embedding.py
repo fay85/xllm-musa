@@ -40,6 +40,42 @@ def qkv_projection_rmsnorm_rope_gate(
     return torch.ops.xllm_ops.qkv_projection_rmsnorm_rope_gate(value, weight, q_gamma, k_gamma, rope, q_heads, kv_heads)
 
 
+def supports_qkv_projection_rmsnorm_rope_gate_alltoall(device: torch.device) -> bool:
+    """Whether the fused QKV + all-to-all operator is bound and built for this NPU.
+
+    The operator package itself is supplied separately (``ASCEND_CUSTOM_OPP_PATH``); a missing
+    package shows up as a runtime error on the first call, not here.
+    """
+    if device.type != "npu" or not hasattr(torch.ops.xllm_ops, "qkv_projection_rmsnorm_rope_gate_alltoall"):
+        return False
+    soc = torch.npu.get_device_name(device).upper()
+    return "910_93" in soc
+
+
+def qkv_projection_rmsnorm_rope_gate_alltoall(
+    value: torch.Tensor,
+    weight: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    rope: torch.Tensor,
+    hcom: str,
+    world_size: int,
+    call_tag: int,
+    q_heads: int,
+    kv_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project packed Q/K/V and gate weights, apply RMSNorm and RoPE, and scatter the heads.
+
+    The heads of ``hcom``'s ``world_size`` ranks are exchanged inside the operator: q comes back
+    as [rows * world_size, q_heads / world_size, 128] and k, v likewise with the KV heads, which
+    is the layout of the Ulysses QKV reshard. The gate stays local, [1, rows, q_heads]. Every
+    rank of the group must pass the same ``call_tag`` (1..2**31-1) for one call.
+    """
+    return torch.ops.xllm_ops.qkv_projection_rmsnorm_rope_gate_alltoall(
+        value, weight, q_gamma, k_gamma, rope, hcom, world_size, call_tag, q_heads, kv_heads
+    )
+
+
 def split_qkv_norm_rope(
     qkv: torch.Tensor,
     cos: torch.Tensor,

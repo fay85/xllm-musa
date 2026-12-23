@@ -31,6 +31,10 @@ if TYPE_CHECKING:
 
 _EXPORTS = {
     "activation": ("silu_and_mul", "try_sigmoid_mul"),
+    "alltoall": (
+        "attn_tail_alltoall_gate_matmul_rmsnorm",
+        "supports_attn_tail_alltoall_gate_matmul_rmsnorm",
+    ),
     "attention": (
         "batch_matmul_transpose",
         "fusion_attention_bsnd",
@@ -140,6 +144,8 @@ _EXPORTS = {
         "rope_siso",
         "qkv_projection_rmsnorm_rope_gate",
         "supports_qkv_projection_rmsnorm_rope_gate",
+        "qkv_projection_rmsnorm_rope_gate_alltoall",
+        "supports_qkv_projection_rmsnorm_rope_gate_alltoall",
         "split_qkv_norm_rope",
         "supports_split_qkv_norm_rope",
         "split_qkv_rmsnorm_mrope",
@@ -219,6 +225,8 @@ __all__ = [
     "laser_attention_tnd_split",
     "packed_infer_attention",
     "batch_matmul_transpose",
+    "attn_tail_alltoall_gate_matmul_rmsnorm",
+    "supports_attn_tail_alltoall_gate_matmul_rmsnorm",
     "fused_qk_norm_rope",
     "build_split_qkv_rmsnorm_mrope_gather_pattern",
     "has_split_qkv_rmsnorm_mrope_specialization",
@@ -230,6 +238,8 @@ __all__ = [
     "rope_siso",
     "qkv_projection_rmsnorm_rope_gate",
     "supports_qkv_projection_rmsnorm_rope_gate",
+    "qkv_projection_rmsnorm_rope_gate_alltoall",
+    "supports_qkv_projection_rmsnorm_rope_gate_alltoall",
     "split_qkv_norm_rope",
     "supports_split_qkv_norm_rope",
     "split_qkv_rmsnorm_mrope",
