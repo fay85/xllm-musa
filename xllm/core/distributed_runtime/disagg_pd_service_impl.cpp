@@ -32,6 +32,9 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/sampling/json_object_grammar.h"
+#if defined(USE_MUSA)
+#include "core/framework/sampling/qwen4_tool_declarations.h"
+#endif
 #include "distributed_runtime/llm_engine.h"
 #include "framework/request/request_output.h"
 #include "scheduler/disagg_pd_scheduler.h"
@@ -169,6 +172,17 @@ std::shared_ptr<Request> DisaggPDServiceImpl::generate_request(
   sampling_param.top_logprobs = req.top_logprobs();
   sampling_param.is_embeddings = req.is_embeddings();
   sampling_param.json_object = req.json_object();
+#if defined(USE_MUSA)
+  if (req.has_qwen4_tool_names()) {
+    if (engine_->model_args().model_type() != "qwen4_moe" ||
+        !qwen4_tools::valid_declarations(req.qwen4_tool_names())) {
+      LOG(ERROR) << "Invalid Qwen4 tool declarations, request_id="
+                 << req.req_id();
+      return nullptr;
+    }
+    sampling_param.qwen4_tool_names = req.qwen4_tool_names();
+  }
+#endif
   const bool json_object = sampling_param.json_object;
 
   SchedulerParam scheduler_param;

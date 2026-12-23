@@ -126,6 +126,13 @@ class BatchInputBuilder {
     std::vector<int32_t> linear_state_ids;
     std::vector<int32_t> linear_state_read_ids;
     std::vector<std::string> request_ids;
+#if defined(USE_MUSA)
+    // Decode metadata follows request_ids, with empty entries for plain rows.
+    // The suffix starts at an unmatched <tool_call> and excludes placeholders.
+    std::vector<std::string> qwen4_tool_names;
+    std::vector<std::vector<int32_t>> qwen4_tool_suffix_ids;
+    std::vector<int32_t> qwen4_committed_lengths;
+#endif
     std::vector<int32_t> extra_token_ids;
     std::vector<int32_t> mtp_shifted_token_ids;
     std::vector<int32_t> eplb_decode_token_mask;

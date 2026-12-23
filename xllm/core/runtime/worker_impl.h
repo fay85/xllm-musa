@@ -253,6 +253,8 @@ class WorkerImpl {
 
   torch::ScalarType dtype() const { return dtype_; }
 
+  Tokenizer* tokenizer() const { return tokenizer_.get(); }
+
   int32_t hidden_size() const {
     return context_.get_model_args().hidden_size();
   }

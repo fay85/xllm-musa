@@ -7,6 +7,8 @@ cc_test(
     rejection_sampler_test.cpp
     "${PROJECT_SOURCE_DIR}/xllm/core/framework/sampling/rejection_sampler.cpp"
     sampling_params_test.cpp
+    qwen4_tool_declarations_test.cpp
+    qwen4_tool_grammar_test.cpp
   DEPS
     absl::strings
     GTest::gtest_main

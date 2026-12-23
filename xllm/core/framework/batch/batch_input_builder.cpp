@@ -42,6 +42,7 @@ limitations under the License.
 #include "framework/sampling/sampling_params.h"
 #if defined(USE_MUSA)
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
+#include "core/framework/sampling/qwen4_tool_declarations.h"
 #include "layers/common/attention_metadata.h"
 #endif
 #include "models/vlm/mposition/mposition.h"
@@ -675,6 +676,17 @@ void BatchInputBuilder::process_sequences_multithreaded() {
     state_.request_ids.insert(state_.request_ids.end(),
                               state.request_ids.begin(),
                               state.request_ids.end());
+#if defined(USE_MUSA)
+    state_.qwen4_tool_names.insert(state_.qwen4_tool_names.end(),
+                                   state.qwen4_tool_names.begin(),
+                                   state.qwen4_tool_names.end());
+    state_.qwen4_tool_suffix_ids.insert(state_.qwen4_tool_suffix_ids.end(),
+                                        state.qwen4_tool_suffix_ids.begin(),
+                                        state.qwen4_tool_suffix_ids.end());
+    state_.qwen4_committed_lengths.insert(state_.qwen4_committed_lengths.end(),
+                                          state.qwen4_committed_lengths.begin(),
+                                          state.qwen4_committed_lengths.end());
+#endif
     state_.extra_token_ids.insert(state_.extra_token_ids.end(),
                                   state.extra_token_ids.begin(),
                                   state.extra_token_ids.end());
@@ -869,6 +881,25 @@ void BatchInputBuilder::extract_tokens_and_positions(Sequence* sequence,
     state.extra_token_ids.emplace_back(-1);
     state.embedding_ids.emplace_back(sequence->get_embedding_block_id());
     state.request_ids.emplace_back(sequence->request_id());
+#if defined(USE_MUSA)
+    if (state.batch_forward_type.is_decode() && args_ != nullptr &&
+        args_->model_type() == "qwen4_moe") {
+      const auto* sampling = sequence->sampling_param();
+      const size_t committed = sequence->num_committed_generated_tokens();
+      state.qwen4_committed_lengths.emplace_back(
+          static_cast<int32_t>(committed));
+      if (sampling != nullptr && !sampling->qwen4_tool_names.empty()) {
+        state.qwen4_tool_names.emplace_back(sampling->qwen4_tool_names);
+        state.qwen4_tool_suffix_ids.emplace_back(qwen4_tools::open_tool_suffix(
+            sequence->get_generated_tokens(), committed));
+      } else {
+        // Retain row identity in a mixed batch. Removing empty rows would
+        // shift another sequence's whitelist onto a plain-text request.
+        state.qwen4_tool_names.emplace_back();
+        state.qwen4_tool_suffix_ids.emplace_back();
+      }
+    }
+#endif
     torch::Tensor mtp_bootstrap = sequence->get_mtp_bootstrap_embedding();
     if (state.batch_forward_type.is_decode() && mtp_bootstrap.defined()) {
       CHECK_LT(n_kv_cache_tokens, seq_len)
@@ -1292,6 +1323,18 @@ ForwardInput BatchInputBuilder::state_to_forward_input() {
         input_params.embedding.linear_state_read_ids, torch::kInt);
   }
   input_params.embedding.request_ids = std::move(state_.request_ids);
+#if defined(USE_MUSA)
+  if (qwen4_tools::has_tool_rows(state_.qwen4_tool_names)) {
+    CHECK_EQ(input_params.embedding.request_ids.size(),
+             state_.qwen4_tool_names.size());
+    input_params.embedding.qwen4_tool_names =
+        std::move(state_.qwen4_tool_names);
+    input_params.embedding.qwen4_tool_suffix_ids =
+        std::move(state_.qwen4_tool_suffix_ids);
+    input_params.embedding.qwen4_committed_lengths =
+        std::move(state_.qwen4_committed_lengths);
+  }
+#endif
   input_params.embedding.extra_token_ids = std::move(state_.extra_token_ids);
   if (!state_.mtp_shifted_token_ids.empty()) {
     // Write both the upstream "root" path (consumed by non-CP MTP code paths

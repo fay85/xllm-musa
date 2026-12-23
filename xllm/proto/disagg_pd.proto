@@ -100,6 +100,8 @@ message DisaggRequest {
   string reservation_id = 42;
   optional uint64 service_attempt_seq = 43;
   repeated MultimodalPrefixIdentity multimodal_prefix_identities = 44;
+  // Qwen4 name-to-parameter whitelist, omitted for ordinary requests.
+  optional string qwen4_tool_names = 45;
 }
 
 // response for DisaggRequests from decode instance.

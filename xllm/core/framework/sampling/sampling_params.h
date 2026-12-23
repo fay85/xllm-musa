@@ -39,6 +39,10 @@ struct RequestSamplingParam {
   bool do_sample = false;
   bool is_embeddings = false;
   bool json_object = false;
+#if defined(USE_MUSA)
+  // Owned once per request, shared by its sequences.
+  std::string qwen4_tool_names;
+#endif
   int32_t beam_width = 0;
   int32_t num_return_sequences = 0;
 

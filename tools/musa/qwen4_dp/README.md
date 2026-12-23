@@ -69,3 +69,9 @@ PORT_BASE=27100 TOPOLOGY=5+3 DP_SPLITS=8 DECODE_CACHE=true \
 # 另一个终端，确认 READY、8 个 MTLink 初始化记录及两个实例均已注册
 PORT_BASE=27100 bash tools/musa/qwen4_dp/bench.sh /workspace/poc-nine-new sweep
 ```
+
+### Qwen4 工具调用的生成约束
+
+MUSA 多副本 PULL 分离服务在 K=2、固定长度校验、greedy draft 下，根据请求的工具声明自动启用生成约束。目标模型仍使用请求的采样参数。未声明工具或指定 `tool_choice=none` 时不安装约束。普通内容可以自由生成，生成 `<tool_call>` 后才在两个 draft 步及 target 的三个校验位置按当前分支限制函数名、参数名和结构标签。请求之间按序列槽和请求 ID 区分状态，只有实际接受的 token 才推进下一轮状态。严格流式解析仍由网关负责。该机制不判断是否应当调用工具、参数语义、必填字段和整段正文格式。
+
+更新时将 Prefill、Decode 的主进程和所有 worker 一起换成同一构建。MUSA 共享内存描述符已更新至 v4，PD 通过 DisaggRequest 第 45 号字段传递每个请求的工具声明。不要把新旧 worker 混用。可以在 Decode 日志中查看 `[QWEN4_TOOL_MASK]` 的 step 0、1、2，分别对应两步草稿与目标验证。仅出现 `[QWEN4_TOOL]` 批次计数不足以确认实际进入过工具块。

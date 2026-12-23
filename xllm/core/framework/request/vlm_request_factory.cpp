@@ -34,6 +34,9 @@ limitations under the License.
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
+#if defined(USE_MUSA)
+#include "core/framework/sampling/qwen4_tool_declarations.h"
+#endif
 #include "core/util/hash_util.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "util/scope_guard.h"
@@ -240,6 +243,25 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
   const size_t best_of = sp.best_of.value_or(sp.n);
 
   RequestSamplingParam sampling_param = sp.to_sampling_param(best_of);
+#if defined(USE_MUSA)
+  // This descriptor is consumed only by the Qwen4 DP MTP K=2 decode path.
+  // No tool declarations means normal sampling, including tool_choice=none.
+  if (!sp.tools.empty() && sp.tool_choice != "none" &&
+      model_args_->model_type() == "qwen4_moe" &&
+      options_->enable_disagg_pd() && options_->dp_size() > 1 &&
+      options_->instance_role() == InstanceRole::PREFILL &&
+      options_->kv_cache_transfer_mode() == "PULL" &&
+      options_->num_speculative_tokens() == 2) {
+    auto names = qwen4_tools::encode_declarations(sp.tools);
+    if (!names.has_value()) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Qwen4 requires unique function names and valid "
+                          "parameter declarations.");
+      return nullptr;
+    }
+    sampling_param.qwen4_tool_names = std::move(*names);
+  }
+#endif
   // Model-aware complement to verify_params' 2000 cap: an oversized top-k
   // would throw inside the sampler and take the whole batch down with it.
   if (const auto error =

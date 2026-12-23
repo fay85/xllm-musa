@@ -68,6 +68,8 @@ limitations under the License.
 #include "core/layers/common/dsa_topk_share_plan.h"
 #if defined(USE_MUSA)
 #include <musa.h>
+#include "core/runtime/qwen4_tool_batch.h"
+#include "core/framework/sampling/sampler.h"
 
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
 #include "core/kernels/musa/musa_ops_api.h"
@@ -2340,6 +2342,17 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
   }
   // Adaptive is enabled only after profile completes (registry has predictor),
   // ensuring profiling warmup never triggers the adaptive HCCL broadcast.
+#if defined(USE_MUSA)
+  // The compact draft fallback represents a point mass. Never replace
+  // a probabilistic proposal without also changing its distribution.
+  const bool tool_batch =
+      !input.input_params.embedding.qwen4_tool_names.empty() &&
+      num_speculative_tokens == 2 &&
+      draft_sampling_mode_ == DraftSamplingMode::GREEDY && !adaptive_enabled();
+  if (tool_batch && !qwen4_tools_) {
+    qwen4_tools_ = std::make_unique<Qwen4ToolBatch>();
+  }
+#endif
   const bool use_adaptive_speculative_decode =
       adaptive_enabled() &&
       SpeculativeProfileRegistry::get_instance()
@@ -2632,6 +2645,11 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
     if (reuse_mtp_topk_state) {
       current_draft_input.input_params.mtp_topk_state = mtp_topk_state;
     }
+#if defined(USE_MUSA)
+    // Only sample after the actual accepted history is known. In particular
+    // a prelaunched first draft may just have crossed a tool boundary.
+    if (tool_batch) current_draft_input.skip_sampling_for_logits_only = true;
+#endif
     std::optional<ForwardOutput> draft_output_opt;
     if (use_prelaunched_first_draft && draft_idx == 0) {
       draft_output_opt = std::move(pending_draft_context_.output);
@@ -2740,6 +2758,24 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
         draft_prepared[draft_idx].sampling_params;
     {
       c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+#if defined(USE_MUSA)
+      if (tool_batch) {
+        if (draft_idx == 0) {
+          qwen4_tools_->begin(input.input_params.embedding,
+                              *impl_->tokenizer(),
+                              context_.get_model_args().vocab_size());
+        }
+        auto params = draft_sampling_params;
+        params.filter_bitmask = Qwen4ToolBatch::combine(
+            params.filter_bitmask,
+            qwen4_tools_->mask(draft_idx, device_.unwrap()));
+        auto& out = draft_outputs.back();
+        auto sample = Sampler().forward(out.logits, params);
+        out.sample_output.next_tokens = std::move(sample.next_tokens);
+        out.sample_output.probs = std::move(sample.probs);
+        qwen4_tools_->advance(draft_idx, out.sample_output.next_tokens);
+      }
+#endif
       if (reuse_mtp_topk_state) {
         mtp_topk_state = specBuilder::select_mtp_topk_state_for_next_step(
             draft_outputs.back().mtp_topk_state, draft_sampling_params);
@@ -2846,6 +2882,13 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
     return run_adaptive_validate(
         input, draft_outputs, validate_input, num_speculative_tokens);
   }
+#if defined(USE_MUSA)
+  if (tool_batch) {
+    c10::StreamGuard guard = compute_stream_->set_stream_guard();
+    validate_input.sampling_params.filter_bitmask =
+        qwen4_tools_->mask(/*target=*/2, device_.unwrap());
+  }
+#endif
   return run_validate(input,
                       draft_outputs,
                       validate_input,
@@ -2888,10 +2931,13 @@ void MTPWorkerImpl::fill_validate_input_from_draft_outputs(
         input.json_object_states,
         *json_scratch,
         validate_input.json_object_invalid_draft);
-    validate_input.sampling_params.filter_bitmask =
-        build_json_object_filter_bitmask(validate_input.json_object_states,
-                                         device_,
-                                         JsonObjectMaskBuildPhase::TARGET);
+    auto json_bitmask = build_json_object_filter_bitmask(
+        validate_input.json_object_states, device_, JsonObjectMaskBuildPhase::TARGET);
+#if defined(USE_MUSA)
+    json_bitmask = Qwen4ToolBatch::combine(
+        json_bitmask, validate_input.sampling_params.filter_bitmask);
+#endif
+    validate_input.sampling_params.filter_bitmask = std::move(json_bitmask);
     validate_input.sampling_params.filter_mask = torch::Tensor();
   }
 
@@ -3639,6 +3685,11 @@ void MTPWorkerImpl::flush_pending_target_context() {
       << "MTP validation output width mismatch";
   const torch::Tensor output_tokens =
       accepted_tokens.view({-1, num_validation_tokens});
+#if defined(USE_MUSA)
+  if (qwen4_tools_) {
+    qwen4_tools_->commit(pending_target_context_.request_ids, output_tokens);
+  }
+#endif
   if (!pending_target_context_.json_constrained_rows.empty()) {
     CHECK_EQ(pending_target_context_.json_constrained_rows.size(),
              static_cast<size_t>(output_tokens.size(0)))
@@ -3955,6 +4006,12 @@ void MTPWorkerImpl::prepare_next_first_draft_template(
                               /*force_two_rows=*/true,
                               /*wait_for_compute_stream=*/false);
   combined_input.skip_sampling_for_logits_only = false;
+#if defined(USE_MUSA)
+  combined_input.skip_sampling_for_logits_only =
+      !input.input_params.embedding.qwen4_tool_names.empty() &&
+      options_.num_speculative_tokens() == 2 &&
+      draft_sampling_mode_ == DraftSamplingMode::GREEDY && !adaptive_enabled();
+#endif
 }
 
 void MTPWorkerImpl::enqueue_next_first_draft(

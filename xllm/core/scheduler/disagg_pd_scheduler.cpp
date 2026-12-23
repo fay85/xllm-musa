@@ -20,6 +20,7 @@ limitations under the License.
 #include <brpc/server.h>
 #include <butil/endpoint.h>
 #include <glog/logging.h>
+#include <xxHash/xxhash.h>
 
 #include <algorithm>
 #include <iomanip>
@@ -756,6 +757,23 @@ void DisaggPDScheduler::dispatch_requests() {
         req->set_service_attempt_seq(*requests[i]->v2_attempt_seq());
       }
       req->set_source_xservice_addr(requests[i]->source_xservice_addr());
+      // Compare the exact expanded IDs handed to Decode against an offline
+      // reference. A gateway estimate omits media spans. Keep prompt text and
+      // token values out of the log, including on the pretokenized path.
+      if (VLOG_IS_ON(1)) {
+        const auto& state = requests[i]->state();
+        const XXH128_hash_t ids_hash =
+            XXH3_128bits_withSeed(state.prompt_tokens.data(),
+                                  state.prompt_tokens.size() * sizeof(int32_t),
+                                  /*seed=*/0);
+        const XXH128_hash_t text_hash = XXH3_128bits_withSeed(
+            state.prompt.data(), state.prompt.size(), /*seed=*/0);
+        VLOG(1) << "[PD_PROMPT_XXH3] request=" << requests[i]->request_id()
+                << " tokens=" << state.prompt_tokens.size()
+                << " ids=" << ids_hash.high64 << "," << ids_hash.low64
+                << " bytes=" << state.prompt.size()
+                << " text=" << text_hash.high64 << "," << text_hash.low64;
+      }
       req->set_tokens_num(requests[i]->state().prompt_tokens.size());
       req->set_prompt(requests[i]->state().prompt);
       ADD_VECTOR_TO_PROTO(req->mutable_prompt_tokens(),
@@ -823,6 +841,12 @@ void DisaggPDScheduler::dispatch_requests() {
       req->set_include_stop_str_in_output(
           requests[i]->state().include_stop_str_in_output);
       req->set_json_object(requests[i]->state().sampling_param.json_object);
+#if defined(USE_MUSA)
+      const auto& names = requests[i]->state().sampling_param.qwen4_tool_names;
+      if (!names.empty()) {
+        req->set_qwen4_tool_names(names);
+      }
+#endif
       req->set_json_reasoning_enabled(
           requests[i]->state().json_reasoning_enabled);
       //*reqs.mutable_reqs()->Add() = req;

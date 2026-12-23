@@ -820,6 +820,13 @@ struct ModelEmbeddingInput {
 
   // request ids of each sequence, used by suffix decoding request identity
   std::vector<std::string> request_ids;
+#if defined(USE_MUSA)
+  // Decode metadata follows request_ids, with empty entries for plain rows.
+  // The suffix starts at an unmatched <tool_call> and excludes placeholders.
+  std::vector<std::string> qwen4_tool_names;
+  std::vector<std::vector<int32_t>> qwen4_tool_suffix_ids;
+  std::vector<int32_t> qwen4_committed_lengths;
+#endif
 
   // chunked prefill case of speculative decoding
   // extra token ids for each sequence, and -1 for last chunk
@@ -843,6 +850,11 @@ struct ModelEmbeddingInput {
     out.linear_state_read_indices =
         safe_to(linear_state_read_indices, device, true);
     out.request_ids = request_ids;
+#if defined(USE_MUSA)
+    out.qwen4_tool_names = qwen4_tool_names;
+    out.qwen4_tool_suffix_ids = qwen4_tool_suffix_ids;
+    out.qwen4_committed_lengths = qwen4_committed_lengths;
+#endif
     out.extra_token_ids = extra_token_ids;
     out.mtp_shifted_token_ids = safe_to(mtp_shifted_token_ids, device, true);
     out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;

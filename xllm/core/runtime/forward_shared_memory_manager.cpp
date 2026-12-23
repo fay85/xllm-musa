@@ -114,7 +114,12 @@ inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
 // self-description), so the tag MUST bump with every descriptor change --
 // a mixed-version master/worker pair now fails this check loudly instead of
 // misparsing the tail of every TransferKVInfo.
+#if defined(USE_MUSA)
+// v4: Qwen4 tool declarations and committed output metadata follow request IDs.
+constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000004ULL;
+#else
 constexpr uint64_t kRawInputFormatTag = 0x584C4C4D00000003ULL;
+#endif
 
 struct RawInputLayoutHeader final {
   uint64_t format_tag = kRawInputFormatTag;
@@ -2654,6 +2659,24 @@ inline void deserialize_forward_input_payload(
     }
   }
   read_string_vector(context, input_params.embedding.request_ids);
+#if defined(USE_MUSA)
+  // One row per sequence, not per MTP candidate. Empty means no tool mode.
+  auto& tool_rows = input_params.embedding;
+  read_string_vector(context, tool_rows.qwen4_tool_names);
+  if (!tool_rows.qwen4_tool_names.empty()) {
+    CHECK_EQ(tool_rows.qwen4_tool_names.size(), tool_rows.request_ids.size());
+    read_vector(context, tool_rows.qwen4_committed_lengths);
+    CHECK_EQ(tool_rows.qwen4_committed_lengths.size(),
+             tool_rows.request_ids.size());
+    tool_rows.qwen4_tool_suffix_ids.resize(tool_rows.request_ids.size());
+    for (auto& suffix : tool_rows.qwen4_tool_suffix_ids) {
+      read_vector(context, suffix);
+    }
+  } else {
+    tool_rows.qwen4_committed_lengths.clear();
+    tool_rows.qwen4_tool_suffix_ids.clear();
+  }
+#endif
   read_vector(context, input_params.embedding.extra_token_ids);
   // Keep upstream's root mtp_shifted_token_ids serialization (consumed by
   // non-CP MTP paths + minimax / qwen3-next models). The CP path additionally
@@ -3183,6 +3206,21 @@ inline void serialize_forward_input_sections(
         input_params.embedding.linear_state_read_indices);
   }
   write_string_vector(context.descriptor, input_params.embedding.request_ids);
+#if defined(USE_MUSA)
+  const auto& tool_rows = input_params.embedding;
+  write_string_vector(context.descriptor, tool_rows.qwen4_tool_names);
+  if (!tool_rows.qwen4_tool_names.empty()) {
+    CHECK_EQ(tool_rows.qwen4_tool_names.size(), tool_rows.request_ids.size());
+    CHECK_EQ(tool_rows.qwen4_committed_lengths.size(),
+             tool_rows.request_ids.size());
+    CHECK_EQ(tool_rows.qwen4_tool_suffix_ids.size(),
+             tool_rows.request_ids.size());
+    write_vector(context.descriptor, tool_rows.qwen4_committed_lengths);
+    for (const auto& suffix : tool_rows.qwen4_tool_suffix_ids) {
+      write_vector(context.descriptor, suffix);
+    }
+  }
+#endif
   write_vector(context.descriptor, input_params.embedding.extra_token_ids);
   // Mirror the read_* layout: write root + embedding mtp paths so the
   // deserializer sees both fields. Order MUST match the read_* sequence.

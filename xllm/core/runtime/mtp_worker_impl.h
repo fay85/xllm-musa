@@ -31,6 +31,10 @@ limitations under the License.
 
 namespace xllm {
 
+#if defined(USE_MUSA)
+class Qwen4ToolBatch;
+#endif
+
 #if defined(USE_NPU)
 namespace detail {
 class NpuJsonDraftTokenHandoff;
@@ -313,6 +317,9 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // that state device-resident so the next overlap task can be fully enqueued
   // without waiting for target verification to finish.
   PendingTargetContext pending_target_context_;
+#if defined(USE_MUSA)
+  std::unique_ptr<Qwen4ToolBatch> qwen4_tools_;
+#endif
   std::vector<int32_t> device_context_ready_embedding_ids_;
   std::vector<std::string> device_context_ready_request_ids_;
   // A single persistent pinned destination is sufficient for accepted-token

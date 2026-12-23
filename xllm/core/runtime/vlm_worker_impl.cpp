@@ -260,6 +260,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     output.logits = logits;
     if (!input.skip_sampling_for_logits_only) {
       output.sample_output = sampler_->forward(logits, sampling_params);
+      output.filter_bitmask_applied_to_logits =
+          sampling_params.filter_bitmask.defined();
     }
     COUNTER_ADD(execution_latency_seconds_sampling, timer.elapsed_seconds());
 
