@@ -453,3 +453,149 @@ def test_usp_padded_all_gather_keeps_bf16_unrepresentable_lengths(monkeypatch: p
     gathered = all_gather_with_fixed_pad(left, 0, 2, group, min_rows=min_rows)
     assert gathered.shape[0] == local + peer
     torch.testing.assert_close(gathered[:local].float(), left.float())
+
+
+@pytest.mark.parametrize(("u_size", "r_size"), [(16, 2), (16, 3)])
+def test_sync_cross_host_prompt_embeds_writes_once_per_sp_cohort(
+    monkeypatch: pytest.MonkeyPatch, u_size: int, r_size: int
+) -> None:
+    store = _MemStore()
+    set_calls: list[str] = []
+    orig_set = store.set
+
+    def tracked_set(key: str, value: bytes | str) -> None:
+        set_calls.append(key)
+        orig_set(key, value)
+
+    monkeypatch.setattr(store, "set", tracked_set)
+    monkeypatch.setattr(joyo_usp_mod, "_default_store", lambda: store)
+    monkeypatch.setattr(joyo_usp_mod, "_cross_host_te_tick", lambda: 7)
+
+    sp_ranks = tuple(range(u_size * r_size))
+    u_groups, r_groups = usp_memberships(sp_ranks, u_size, r_size)
+    seqlens = torch.tensor([3, 5], dtype=torch.int32)
+    payload = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+    state = {"rank": 0}
+
+    def fake_group(name: str, _device: torch.device) -> object | None:
+        if name == joyo_usp_mod.USP_U_GROUP:
+            return _FakeGroup(state["rank"] % u_size, u_size)
+        if name == USP_R_GROUP:
+            return _FakeGroup(state["rank"] // u_size, r_size)
+        return None
+
+    def fake_ranks(name: str, _device: torch.device) -> tuple[int, ...]:
+        rank = state["rank"]
+        if name == "dit_sp":
+            return sp_ranks
+        if name == joyo_usp_mod.USP_U_GROUP:
+            return tuple(u_groups[rank // u_size])
+        if name == USP_R_GROUP:
+            return tuple(r_groups[rank % u_size])
+        return ()
+
+    def fake_size(name: str, _device: torch.device) -> int:
+        if name == joyo_usp_mod.USP_U_GROUP:
+            return u_size
+        if name == USP_R_GROUP:
+            return r_size
+        return len(sp_ranks)
+
+    def fake_rank(name: str, _device: torch.device) -> int:
+        rank = state["rank"]
+        if name == joyo_usp_mod.USP_U_GROUP:
+            return rank % u_size
+        if name == USP_R_GROUP:
+            return rank // u_size
+        return rank
+
+    monkeypatch.setattr(collectives, "named_group", fake_group)
+    monkeypatch.setattr(collectives, "named_group_ranks", fake_ranks)
+    monkeypatch.setattr(collectives, "named_group_size", fake_size)
+    monkeypatch.setattr(collectives, "named_group_rank", fake_rank)
+
+    # All host-0 ranks return their local tensors without copy-back; only rank 0 writes.
+    for host0_rank in range(u_size):
+        state["rank"] = host0_rank
+        if host0_rank > 0:
+            monkeypatch.setattr(
+                joyo_usp_mod,
+                "_default_store",
+                MagicMock(side_effect=AssertionError("non-leader host-0 rank must not touch TCPStore")),
+            )
+        else:
+            monkeypatch.setattr(joyo_usp_mod, "_default_store", lambda: store)
+        owner_embeds, owner_seqlens = sync_cross_host_prompt_embeds(
+            payload, seqlens, torch.device("cpu"), torch.float32, 8
+        )
+        assert owner_embeds.data_ptr() == payload.data_ptr()
+        assert owner_seqlens.data_ptr() == seqlens.data_ptr()
+
+    assert len(set_calls) == 2
+    assert set_calls == [
+        f"xllm/joyo/usp/enc/sp-0-{u_size * r_size - 1}/7/seqlens",
+        f"xllm/joyo/usp/enc/sp-0-{u_size * r_size - 1}/7/embeds",
+    ]
+
+    # Remote replicas read the single shared key; only the last replica retires it.
+    monkeypatch.setattr(joyo_usp_mod, "_default_store", lambda: store)
+    replicas = range(u_size, u_size * r_size)
+    for idx, replica_rank in enumerate(replicas):
+        state["rank"] = replica_rank
+        replica_embeds, replica_seqlens = sync_cross_host_prompt_embeds(
+            None, torch.zeros(2, dtype=torch.int32), torch.device("cpu"), torch.float32, 8
+        )
+        assert torch.equal(replica_embeds, payload)
+        assert replica_seqlens.tolist() == [3, 5]
+        if idx < u_size * (r_size - 1) - 1:
+            assert store.data
+    assert store.data == {}
+
+
+def test_sync_cross_host_prompt_embeds_isolates_cfg_cohorts(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _MemStore()
+    monkeypatch.setattr(joyo_usp_mod, "_default_store", lambda: store)
+    monkeypatch.setattr(joyo_usp_mod, "_cross_host_te_tick", lambda: 1)
+
+    u_size, r_size = 4, 2
+    cohorts = [
+        (tuple(range(0, 8)), torch.tensor([2], dtype=torch.int32), torch.ones(2, 4)),
+        (tuple(range(8, 16)), torch.tensor([3], dtype=torch.int32), torch.full((3, 4), 2.0)),
+    ]
+    state: dict[str, object] = {}
+
+    monkeypatch.setattr(
+        collectives,
+        "named_group",
+        lambda name, _d: _FakeGroup(0, u_size) if name == joyo_usp_mod.USP_U_GROUP else _FakeGroup(0, r_size),
+    )
+    monkeypatch.setattr(
+        collectives,
+        "named_group_ranks",
+        lambda name, _d: state["sp"] if name == "dit_sp" else state["r_ranks"],
+    )
+    monkeypatch.setattr(
+        collectives,
+        "named_group_size",
+        lambda name, _d: u_size if name == joyo_usp_mod.USP_U_GROUP else r_size,
+    )
+    monkeypatch.setattr(
+        collectives,
+        "named_group_rank",
+        lambda name, _d: state["u_rank"] if name == joyo_usp_mod.USP_U_GROUP else state["r_rank"],
+    )
+
+    # Publish both cohorts before either cohort reads.
+    for sp_ranks, seqlens, payload in cohorts:
+        state.update(sp=sp_ranks, r_ranks=(sp_ranks[0], sp_ranks[u_size]), u_rank=0, r_rank=0)
+        sync_cross_host_prompt_embeds(payload, seqlens, torch.device("cpu"), torch.float32, 4)
+
+    for sp_ranks, seqlens, payload in cohorts:
+        for u_rank in range(u_size):
+            state.update(sp=sp_ranks, r_ranks=(sp_ranks[u_rank], sp_ranks[u_size + u_rank]), u_rank=u_rank, r_rank=1)
+            embeds, got_lens = sync_cross_host_prompt_embeds(
+                None, torch.zeros(1, dtype=torch.int32), torch.device("cpu"), torch.float32, 4
+            )
+            assert torch.equal(embeds, payload)
+            assert got_lens.tolist() == seqlens.tolist()
+    assert store.data == {}

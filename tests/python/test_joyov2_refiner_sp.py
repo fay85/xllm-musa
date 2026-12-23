@@ -424,8 +424,15 @@ def test_rolling_refiner_cache_and_audio_residency(joyov2_module: ModuleType, ha
 
 
 def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: str) -> None:
-    from xllm.python.models.dit.transformers import joyo_v2
+    # The fresh Gloo worker uses the CPU reference kernels.
+    import xllm.python
+
+    xllm.python.kernels = None
+    from xllm.python.models.dit.transformers import common, joyo_v2
     from xllm.python.parallel import sequence_parallel
+
+    common._kernels_checked = True
+    common._kernels_module = None
 
     torch.set_num_threads(1)
     torch.manual_seed(31)
@@ -472,7 +479,38 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
     }
 
     class GatherBeforeProjection(joyo_v2.JoyOV2Transformer3DModel):
-        """Reference the original output head without a production toggle."""
+        """Reference the original SP-refiner and gather-before-projection path."""
+
+        def _refiner_meta(
+            self, meta: joyo_v2.AttentionMeta, *, allow_local: bool
+        ) -> tuple[joyo_v2.AttentionMeta, bool]:
+            return meta, meta.sp_size == 1
+
+        def _pack_refiner_outputs(
+            self,
+            streams: list[torch.Tensor],
+            source_lengths: list[tuple[int, ...]],
+            lengths: list[tuple[int, ...]],
+            attn_meta: joyo_v2.AttentionMeta,
+            source_replicated: tuple[bool, ...] | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            # Reconstruct the original full gather/pack/scatter as an oracle.
+            replicated = source_replicated if source_replicated is not None else (False,) * len(streams)
+            full = [
+                value[: sum(lens)]
+                if is_rep
+                else joyo_v2.collectives.gather(value.contiguous(), 0, attn_meta.sp_size, self.sp_group)[: sum(lens)]
+                for value, lens, is_rep in zip(streams, source_lengths, replicated, strict=True)
+            ]
+            packed = self._pack_modalities(full, lengths)
+            self._padding_lengths.clear()
+            expected = self._scatter(packed, "x", 0).unsqueeze(0)
+            freqs = self._scatter(attn_meta.freqs, "freqs", 0)
+            ids = self._scatter(attn_meta.sample_ids, "sample_ids", 0)
+            actual = super()._pack_refiner_outputs(streams, source_lengths, lengths, attn_meta, source_replicated)
+            for value, wanted in zip(actual, (expected, freqs, ids), strict=True):
+                torch.testing.assert_close(value, wanted, rtol=0, atol=0)
+            return expected, freqs, ids
 
         def _project_sp_output(
             self,
@@ -542,6 +580,17 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
                 for result, wanted in zip(actual, expected, strict=True):
                     assert result.shape == wanted.shape
                     torch.testing.assert_close(result, wanted, rtol=2e-4, atol=1e-5)
+                layout = optimized._refiner_mix_layout
+                assert layout is not None and layout.source_replicated == (True, False, True)
+                assert all(
+                    piece.stream == 1 for pieces in (*layout.send_pieces, *layout.recv_pieces) for piece in pieces
+                )
+                cache = optimized._mix_rope_cache
+                assert cache is not None and cache[0] is layout._metadata[0]
+                if step == 0:
+                    cached_rope = cache[3]
+                else:
+                    assert cache[3] is cached_rope
                 if cfg_group is not None:
                     expected_cfg = joyo_v2.collectives.all_gather(expected[0], 0, 2, "dit_cfg")
                     actual_cfg = joyo_v2.collectives.all_gather(actual[0], 0, 2, "dit_cfg")
@@ -562,6 +611,8 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
                 timestep = torch.full((1,), 0.4)
                 expected = reference(pixel, text, timestep, video_attention)
                 actual = optimized(pixel, text, timestep, video_attention)
+                assert optimized._refiner_mix_layout.source_replicated == (True, False)
+                assert optimized._mix_rope_cache[3] is not cached_rope
                 assert actual[1] is None and expected[1] is None
                 torch.testing.assert_close(actual[0], expected[0], rtol=2e-4, atol=1e-5)
     finally:
@@ -570,10 +621,208 @@ def _check_local_model_projection(rank: int, world: int, rendezvous: str, mode: 
 
 @pytest.mark.parametrize("mode", ["no_cfg", "packed_cfg", "cfg_parallel"])
 def test_local_sp_projection_matches_reference_model(tmp_path: Path, joyov2_module: ModuleType, mode: str) -> None:
-    mp.start_processes(
+    mp.spawn(
         _check_local_model_projection,
         args=(4, (tmp_path / "local_layout_rendezvous").as_uri(), mode),
         nprocs=4,
         join=True,
-        start_method="fork",
+    )
+
+
+def test_joyo_sp_layout_replicated_streams_skip_remote_pieces(joyov2_module: ModuleType) -> None:
+    from xllm.python.models.dit.transformers.joyo_sp_layout import JoyoSPLayout
+
+    # Packed CFG with replicated text/audio and SP-sharded pixel.
+    source_lengths = ((5, 3), (13,), (3,))
+    target_lengths = ((5, 3), (13, 13), (3, 3))
+    world = 4
+    text = torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4)
+    pixel = torch.arange(13 * 4, dtype=torch.float32).reshape(13, 4) + 100.0
+    audio = torch.arange(3 * 4, dtype=torch.float32).reshape(3, 4) + 200.0
+    expected = joyov2_module.JoyOV2Transformer3DModel._pack_modalities(
+        [text, pixel, audio], [list(lens) for lens in target_lengths]
+    )
+
+    for rank in range(world):
+        mixed = JoyoSPLayout(source_lengths, target_lengths, world, rank, source_replicated=(True, False, True))
+        assert mixed.source_rows == (8, 4, 3)
+        assert mixed._initial_transport.needs_all_to_all
+        assert mixed._step_transport.needs_all_to_all
+        for pieces in (*mixed.send_pieces, *mixed.recv_pieces):
+            assert all(piece.stream == 1 for piece in pieces)
+
+        # All-replicated layout performs pure local copies with zero all-to-all.
+        local_only = JoyoSPLayout(source_lengths, target_lengths, world, rank, source_replicated=(True, True, True))
+        assert not local_only._initial_transport.needs_all_to_all
+        assert not local_only._step_transport.needs_all_to_all
+        with patch.object(dist, "all_to_all_single", side_effect=AssertionError("unexpected all_to_all")):
+            out0 = local_only.pack([text, pixel, audio], group=None)
+            shard = local_only.shard_rows
+            start = rank * shard
+            valid = local_only.valid_rows
+            torch.testing.assert_close(out0[0, :valid], expected[start : start + valid], rtol=0, atol=0)
+            assert torch.count_nonzero(out0[0, valid:]) == 0
+
+            # Step 1 updates pixel/audio while preserving step-0 cached text rows.
+            pixel2 = pixel + 50.0
+            audio2 = audio + 70.0
+            expected2 = joyov2_module.JoyOV2Transformer3DModel._pack_modalities(
+                [text, pixel2, audio2], [list(lens) for lens in target_lengths]
+            )
+            out1 = local_only.pack([text, pixel2, audio2], group=None)
+            torch.testing.assert_close(out1[0, :valid], expected2[start : start + valid], rtol=0, atol=0)
+            assert torch.count_nonzero(out1[0, valid:]) == 0
+
+
+def _check_usp_local_short_refiners(rank: int, world: int, rendezvous: str, packed_cfg: bool) -> None:
+    # The fresh Gloo worker uses the CPU reference kernels.
+    import xllm.python
+
+    xllm.python.kernels = None
+    from xllm.python.models.dit.transformers import common, joyo_usp, joyo_v2
+    from xllm.python.parallel import sequence_parallel
+
+    common._kernels_checked = True
+    common._kernels_module = None
+
+    torch.set_num_threads(1)
+    torch.manual_seed(43)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world, timeout=timedelta(seconds=120))
+    u_groups = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+    r_groups = [dist.new_group([0, 2]), dist.new_group([1, 3])]
+    for module in {joyo_v2.collectives, joyo_usp.collectives, sequence_parallel.collectives}:
+        module._groups[("dit_sp", "cpu")] = dist.group.WORLD
+        module._group_members[("dit_sp", "cpu")] = list(range(world))
+        module._groups[("dit_ep", "cpu")] = dist.group.WORLD
+        module._group_members[("dit_ep", "cpu")] = list(range(world))
+        module._groups[("dit_usp_u", "cpu")] = u_groups[rank // 2]
+        module._group_members[("dit_usp_u", "cpu")] = [rank // 2 * 2, rank // 2 * 2 + 1]
+        module._groups[("dit_usp_r", "cpu")] = r_groups[rank % 2]
+        module._group_members[("dit_usp_r", "cpu")] = [rank % 2, rank % 2 + 2]
+    config = {
+        "hidden_size": 32,
+        "text_dim": 16,
+        "latent_channels": 4,
+        "num_attention_heads": 8,
+        "num_kv_heads": 4,
+        "head_dim": 4,
+        "num_encoder_layers": 1,
+        "num_layers": 1,
+        "ffn_hidden_size": 64,
+        "moe_hidden_size": 16,
+        "share_expert_dim": 16,
+        "num_experts": 4,
+    }
+
+    class ReferenceUSP(joyo_v2.JoyOV2Transformer3DModel):
+        def _refiner_meta(
+            self, meta: joyo_v2.AttentionMeta, *, allow_local: bool
+        ) -> tuple[joyo_v2.AttentionMeta, bool]:
+            return meta, meta.sp_size == 1
+
+        def _pack_refiner_outputs(
+            self,
+            streams: list[torch.Tensor],
+            source_lengths: list[tuple[int, ...]],
+            lengths: list[tuple[int, ...]],
+            attn_meta: joyo_v2.AttentionMeta,
+            source_replicated: tuple[bool, ...] | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            full = [
+                joyo_v2.collectives.gather(value.contiguous(), 0, attn_meta.sp_size, self.sp_group)[: sum(lens)]
+                for value, lens in zip(streams, source_lengths, strict=True)
+            ]
+            packed = self._pack_modalities(full, lengths)
+            self._padding_lengths.clear()
+            return (
+                self._scatter(packed, "x", 0).unsqueeze(0),
+                self._scatter(attn_meta.freqs, "freqs", 0),
+                self._scatter(attn_meta.sample_ids, "sample_ids", 0),
+            )
+
+        def _project_sp_output(
+            self,
+            hidden: torch.Tensor,
+            layout: joyo_v2.JoyoSPOutputLayout,
+            lengths: list[tuple[int, ...]],
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            full = joyo_v2.collectives.gather(hidden.contiguous(), 1, layout.world_size, self.sp_group)[
+                :, : layout.total
+            ]
+            pixel, audio = self._unpack_modalities(full, lengths)
+            pixel = self.proj_out_linear(self.proj_out_norm(pixel))
+            if audio is not None:
+                audio = self.audio_proj_out_linear(self.audio_proj_out_norm(audio))
+            return pixel, audio
+
+    sp_mode = "ulysses2ring2"
+    reference = ReferenceUSP(
+        config, sp_group="dit_sp", sp_mode=sp_mode, device=torch.device("cpu"), dtype=torch.float32
+    )
+    optimized = joyo_v2.JoyOV2Transformer3DModel(
+        config, sp_group="dit_sp", sp_mode=sp_mode, device=torch.device("cpu"), dtype=torch.float32
+    )
+    with torch.no_grad():
+        for parameter in reference.parameters():
+            parameter.uniform_(-0.2, 0.2)
+        optimized.load_state_dict(reference.state_dict())
+
+    observed_sp: dict[str, list[int]] = {"text": [], "pixel": [], "audio": []}
+    handles = [
+        optimized.context_text_refiner[0].register_forward_pre_hook(
+            lambda _m, args: observed_sp["text"].append(args[3].sp_size)
+        ),
+        optimized.noise_refiner[0].register_forward_pre_hook(
+            lambda _m, args: observed_sp["pixel"].append(args[3].sp_size)
+        ),
+        optimized.audio_refiner[0].register_forward_pre_hook(
+            lambda _m, args: observed_sp["audio"].append(args[3].sp_size)
+        ),
+    ]
+
+    text_lens = (5, 3) if packed_cfg else (5,)
+    pixel_lens = (13,) * len(text_lens)
+    audio_lens = (3,) * len(text_lens)
+    text = torch.randn(sum(text_lens), 16)
+    pixel = torch.randn(13, 4).repeat(len(text_lens), 1)
+    audio = torch.randn(3, 4).repeat(len(text_lens), 1)
+
+    def meta(lengths: tuple[int, ...]) -> joyo_v2.RopeMeta:
+        return joyo_v2.RopeMeta(
+            torch.tensor(lengths, dtype=torch.int32), torch.zeros(3, sum(lengths), dtype=torch.int32), lens=lengths
+        )
+
+    mix_lens = tuple(t + p + a for t, p, a in zip(text_lens, pixel_lens, audio_lens))
+    rope_meta = joyo_v2.PackedRopeMeta(meta(text_lens), meta(pixel_lens), meta(audio_lens), meta(mix_lens))
+    attention = joyo_v2.build_packed_attention_meta(rope_meta, world, optimized.compute_freqs_cis)
+    try:
+        with torch.inference_mode():
+            for step in range(2):
+                timestep = torch.full((len(text_lens),), 0.25 + step * 0.1)
+                expected = reference(pixel + step * 0.01, text, timestep, attention, audio + step * 0.02)
+                actual = optimized(pixel + step * 0.01, text, timestep, attention, audio + step * 0.02)
+                for result, wanted in zip(actual, expected, strict=True):
+                    assert result.shape == wanted.shape
+                    torch.testing.assert_close(result, wanted, rtol=2e-4, atol=1e-5)
+            # Short text/audio refiners stay sp_size=1 (text runs once), noise stays SP4 USP.
+            assert observed_sp["text"] == [1]
+            assert observed_sp["audio"] == [1, 1]
+            assert observed_sp["pixel"] == [world, world]
+            assert optimized._refiner_mix_layout is not None
+            assert optimized._refiner_mix_layout.source_replicated == (True, False, True)
+    finally:
+        for handle in handles:
+            handle.remove()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("packed_cfg", [False, True])
+def test_usp_local_short_refiners_match_reference_model(
+    tmp_path: Path, joyov2_module: ModuleType, packed_cfg: bool
+) -> None:
+    mp.spawn(
+        _check_usp_local_short_refiners,
+        args=(4, (tmp_path / "usp_refiner_rendezvous").as_uri(), packed_cfg),
+        nprocs=4,
+        join=True,
     )

@@ -17,10 +17,11 @@
 Port of ``xllm/models/dit/transformers/transformer_joyo_v2.h``. The 200B
 checkpoint cannot fit on a single device. Embeddings and dense FFNs retain
 the C++ ``dit_tp`` shards. Attention uses ``dit_sp`` for Ulysses or USP.
-Refiners retain their full-output gathers. The final mix output
-stays SP-sharded through the token-wise output heads; only projected
-velocities are gathered. Routed experts use ``dit_ep``; expert matrices and
-shared experts use ``dit_moe_tp`` within each CFG cohort. SP and EP must have
+SP refiner outputs are redistributed directly to sample-major mix shards.
+The final mix output stays SP-sharded through the token-wise output heads;
+only projected velocities are gathered. Routed experts use ``dit_ep``; expert
+matrices and shared experts use ``dit_moe_tp`` within each CFG cohort. SP and
+EP must have
 identical ordered members for EP ReduceScatter to return SP shards. With
 ``--sp_mode=ulysses{U}ring{R}`` (for example ``ulysses16ring2``,
 ``ulysses16ring3``, or ``ulysses8ring2``), attention is Ulysses-U plus an
@@ -60,6 +61,7 @@ from xllm.python.distributed import collectives
 from xllm.python.models.dit.dit_component_base import DiTComponentBase, prefixed, require_loaded
 from xllm.python.models.dit.transformers.common import RMSNorm
 from xllm.python.models.dit.transformers.joyo_rolling_weights import JoyORollingWeights
+from xllm.python.models.dit.transformers.joyo_sp_layout import JoyoSPLayout
 from xllm.python.models.dit.transformers.joyo_sp_output_layout import JoyoSPOutputLayout
 from xllm.python.models.dit.transformers.joyo_usp import (
     USP_R_GROUP,
@@ -289,6 +291,24 @@ class PackedAttentionMeta(NamedTuple):
     pixel: AttentionMeta
     audio: AttentionMeta | None
     mix: AttentionMeta
+
+
+# Short text/audio refiners are weight-bandwidth bound and, under USP,
+# trigger 8192-row Ring KV padding plus host syncs. Running them locally
+# (sp_size=1, replicated) removes all refiner collectives and lets
+# JoyoSPLayout copy their rows into mix shards with zero communication.
+_LOCAL_REFINER_MAX_TOKENS = 4096
+
+
+def _local_refiner_meta(meta: AttentionMeta) -> AttentionMeta:
+    """Return an unsharded (sp_size=1) view of ``meta`` for short refiners."""
+    if meta.sp_size == 1:
+        return meta
+    return replace(
+        meta,
+        sp_size=1,
+        cu_seqlens=meta.cu_seqlens[: len(meta.lengths) + 1],
+    )
 
 
 def _first_cfg_refiner_meta(meta: AttentionMeta) -> AttentionMeta | None:
@@ -2471,8 +2491,14 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         self._cached_text_input: torch.Tensor | None = None
         self._cached_text_emb: torch.Tensor | None = None
         self._sp_output_layout: JoyoSPOutputLayout | None = None
+        self._refiner_mix_layout: JoyoSPLayout | None = None
+        self._mix_rope_cache: tuple[torch.Tensor, torch.dtype, bool, RopeInput] | None = None
         self._cfg_pixel_meta: AttentionMeta | None = None
         self._cfg_audio_meta: AttentionMeta | None = None
+        self._text_refiner_meta: AttentionMeta | None = None
+        self._text_refiner_local = False
+        self._audio_refiner_meta: AttentionMeta | None = None
+        self._audio_refiner_local = False
         use_npu_ops = device is not None and device.type == "npu"
         self._native_qkv_enabled = use_npu_ops and kernels.supports_qkv_projection_rmsnorm_rope_gate(device)
         # Fused operators ship per SoC. Resolve them once here; the blocks
@@ -2993,8 +3019,18 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             self._cached_text_input = text_embeddings
             self._cached_text_emb = None
             self._sp_output_layout = None
+            self._refiner_mix_layout = None
+            self._mix_rope_cache = None
             self._cfg_pixel_meta = _first_cfg_refiner_meta(attn_meta.pixel)
             self._cfg_audio_meta = _first_cfg_refiner_meta(attn_meta.audio) if attn_meta.audio is not None else None
+            self._text_refiner_meta, self._text_refiner_local = self._refiner_meta(attn_meta.text, allow_local=True)
+            raw_audio_meta = self._cfg_audio_meta if self._cfg_audio_meta is not None else attn_meta.audio
+            if raw_audio_meta is not None:
+                self._audio_refiner_meta, self._audio_refiner_local = self._refiner_meta(
+                    raw_audio_meta, allow_local=True
+                )
+            else:
+                self._audio_refiner_meta, self._audio_refiner_local = None, False
 
         # Text conditioning is invariant across denoise steps. Cache both the
         # projection and the complete refiner output once per request.
@@ -3004,20 +3040,23 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 self.context_text_refiner,
                 text_embeddings,
                 None,
-                attn_meta.text,
+                self._text_refiner_meta,
                 embedder=lambda value: self.context_embedder_proj(self.context_embedder_norm(value)),
                 needs_sample_ids=False,
+                gather_output=attn_meta.mix.sp_size == 1,
             )
             self._cached_text_emb = text_emb
 
         pixel_meta = self._cfg_pixel_meta
+        pixel_source_meta = pixel_meta if pixel_meta is not None else attn_meta.pixel
         pixel_input = hidden_states[: pixel_lens[0]] if pixel_meta is not None else hidden_states
         pixel_emb = self._run_sp_stage(
             self.noise_refiner,
             pixel_input,
             timestep_emb,
-            pixel_meta if pixel_meta is not None else attn_meta.pixel,
+            pixel_source_meta,
             embedder=self.x_embedder,
+            gather_output=attn_meta.mix.sp_size == 1,
         )
 
         audio_emb = None
@@ -3029,19 +3068,27 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 self.audio_refiner,
                 audio_input,
                 audio_timestep_emb,
-                self._cfg_audio_meta if self._cfg_audio_meta is not None else audio_meta,
+                self._audio_refiner_meta,
                 embedder=self.audio_embedder,
+                gather_output=attn_meta.mix.sp_size == 1,
             )
         lengths = [text_lens, pixel_lens]
         streams = [text_emb.squeeze(0), pixel_emb.squeeze(0)]
         if audio_emb is not None:
             lengths.append(audio_lens)
             streams.append(audio_emb.squeeze(0))
-        x = self._pack_modalities(streams, lengths)
-        del streams, text_emb, pixel_emb, audio_emb
         if attn_meta.mix.sp_size > 1:
-            # Refiners keep their original full-output gathers. Only the final
-            # mix output stays local until the token-wise prediction heads.
+            if attn_meta.mix.sample_ids is None:
+                raise ValueError("SP attention metadata is missing sample ids")
+            source_lengths = [text_lens, pixel_source_meta.lengths]
+            source_replicated = [self._text_refiner_local, pixel_source_meta.sp_size == 1]
+            if has_audio:
+                source_lengths.append(self._audio_refiner_meta.lengths)
+                source_replicated.append(self._audio_refiner_local)
+            x, freqs, sample_ids = self._pack_refiner_outputs(
+                streams, source_lengths, lengths, attn_meta.mix, tuple(source_replicated)
+            )
+            del streams, text_emb, pixel_emb, audio_emb
             if self._sp_output_layout is None:
                 self._sp_output_layout = JoyoSPOutputLayout.from_lengths(
                     lengths,
@@ -3051,14 +3098,19 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             layout = self._sp_output_layout
             if layout.total != attn_meta.mix.valid_length:
                 raise ValueError(f"stream length {layout.total} != real length {attn_meta.mix.valid_length}")
-            x = self._run_sp_stage(
+            x = self._run_stage_locally(
                 self.transformer_blocks,
                 x,
+                freqs,
                 timestep_emb,
                 attn_meta.mix,
-                gather_output=False,
+                sample_ids,
+                embedder=None,
+                cache_rope=True,
             )
             return self._project_sp_output(x, layout, lengths)
+        x = self._pack_modalities(streams, lengths)
+        del streams, text_emb, pixel_emb, audio_emb
         x = self._run_sp_stage(self.transformer_blocks, x, timestep_emb, attn_meta.mix)
         pixel_hidden, audio_hidden = self._unpack_modalities(x, lengths)
         pixel_vel = self.proj_out_linear(self.proj_out_norm(pixel_hidden))
@@ -3066,6 +3118,39 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         if audio_hidden is not None:
             audio_vel = self.audio_proj_out_linear(self.audio_proj_out_norm(audio_hidden))
         return pixel_vel, audio_vel
+
+    def _refiner_meta(self, meta: AttentionMeta, *, allow_local: bool) -> tuple[AttentionMeta, bool]:
+        """Select local (sp_size=1) or SP-sharded execution for a refiner stream."""
+        if allow_local and meta.sp_size > 1 and meta.valid_length <= _LOCAL_REFINER_MAX_TOKENS:
+            return _local_refiner_meta(meta), True
+        return meta, meta.sp_size == 1
+
+    def _pack_refiner_outputs(
+        self,
+        streams: list[torch.Tensor],
+        source_lengths: list[tuple[int, ...]],
+        lengths: list[tuple[int, ...]],
+        attn_meta: AttentionMeta,
+        source_replicated: tuple[bool, ...] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Redistribute refiner shards to the exact original mix-SP ownership."""
+        if self._refiner_mix_layout is None:
+            self._refiner_mix_layout = JoyoSPLayout(
+                tuple(source_lengths),
+                tuple(lengths),
+                attn_meta.sp_size,
+                collectives.named_group_rank(self.sp_group, streams[0].device),
+                source_replicated=source_replicated,
+            )
+        plan = self._refiner_mix_layout
+        if plan.total != attn_meta.valid_length:
+            raise ValueError(f"layout length {plan.total} != mix length {attn_meta.valid_length}")
+        x = plan.pack(streams, collectives.named_group(self.sp_group, streams[0].device))
+        freqs, sample_ids = plan.local_metadata(attn_meta.freqs, attn_meta.sample_ids)
+        self._padding_lengths.clear()
+        padding = (-plan.total) % plan.world_size
+        self._padding_lengths.update(x=padding, freqs=padding, sample_ids=padding)
+        return x, freqs, sample_ids
 
     def _project_sp_output(
         self,
@@ -3138,14 +3223,31 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         token_sample_ids: torch.Tensor | None,
         *,
         embedder: Callable[[torch.Tensor], torch.Tensor] | None,
+        cache_rope: bool = False,
     ) -> torch.Tensor:
         """Embed and run one stage on a full or SP-local sequence shard."""
         embedded = embedder(x) if embedder is not None else x
         if embedded.dim() == 2:
             embedded = embedded.unsqueeze(0)
-        rope = _build_rope_tables(freqs, embedded.dtype)
-        if self._native_qkv_enabled:
-            rope = (*rope, freqs.contiguous())
+        if cache_rope:
+            cached = self._mix_rope_cache
+            key_matches = (
+                cached is not None
+                and cached[0] is freqs
+                and cached[1] == embedded.dtype
+                and cached[2] == self._native_qkv_enabled
+            )
+            if key_matches:
+                rope = cached[3]
+            else:
+                rope = _build_rope_tables(freqs, embedded.dtype)
+                if self._native_qkv_enabled:
+                    rope = (*rope, freqs.contiguous())
+                self._mix_rope_cache = (freqs, embedded.dtype, self._native_qkv_enabled, rope)
+        else:
+            rope = _build_rope_tables(freqs, embedded.dtype)
+            if self._native_qkv_enabled:
+                rope = (*rope, freqs.contiguous())
         rolling = self._rolling_weights
         if rolling is not None and layers is self.audio_refiner:
             rolling = None

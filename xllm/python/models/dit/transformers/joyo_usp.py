@@ -850,6 +850,31 @@ def _tensor_from_bytes(payload: bytes) -> torch.Tensor:
     return tensor.reshape(shape).clone()
 
 
+def _cross_host_prompt_sync_scope(device: torch.device) -> tuple[str, int, bool, int]:
+    """Return ``(scope_id, r_rank, is_writer, expected_readers)`` for prompt sync.
+
+    When full USP groups (``dit_sp``, ``dit_usp_u``, ``dit_usp_r``) are active,
+    all ranks in an SP cohort share one store key: only ``u_rank == 0`` on
+    host 0 serializes and publishes once, host 0 peers return their local
+    tensors without touching the store, and all ``u_size * (r_size - 1)``
+    remote replicas read that shared entry. When only ``dit_usp_r`` is present,
+    fall back to the ring-pair key.
+    """
+    pair = collectives.named_group_ranks(USP_R_GROUP, device)
+    r_size = collectives.named_group_size(USP_R_GROUP, device)
+    if len(pair) != r_size or r_size < 2:
+        raise RuntimeError(f"cross-host text-encoder sync requires dit_usp_r ranks {r_size}, got {pair}")
+    r_rank = collectives.named_group_rank(USP_R_GROUP, device)
+    u_group = collectives.named_group(USP_U_GROUP, device)
+    if u_group is not None:
+        u_size = collectives.named_group_size(USP_U_GROUP, device)
+        sp_ranks = collectives.named_group_ranks("dit_sp", device)
+        if u_size > 1 and len(sp_ranks) == u_size * r_size:
+            u_rank = collectives.named_group_rank(USP_U_GROUP, device)
+            return f"sp-{sp_ranks[0]}-{sp_ranks[-1]}", r_rank, (r_rank == 0 and u_rank == 0), u_size * (r_size - 1)
+    return "-".join(str(rank) for rank in pair), r_rank, r_rank == 0, r_size - 1
+
+
 def sync_cross_host_prompt_embeds(
     embeds: torch.Tensor | None,
     seqlens: torch.Tensor,
@@ -857,41 +882,49 @@ def sync_cross_host_prompt_embeds(
     dtype: torch.dtype,
     text_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Copy host-A prompt embeds onto the ring partners via TCPStore.
+    """Copy host-A prompt embeds onto remote USP hosts via TCPStore.
 
     ``seqlens`` is known-size on both sides (one entry per prompt). Host-B HCCL
     AICPU allgather/broadcast dies with RankID:-1 on ring pairs, and Gloo
     connectFullMesh times out on IPv6 link-local addresses. The Python world
     already has a cross-host TCPStore from process-group init.
 
-    Each tick uses a fresh prefix. Replicas copy both values, then the last
-    replica deletes ``seqlens``, ``embeds`` and the reader counter. ulysses16ring3 waits
-    for both replicas before that cleanup.
+    Each tick uses a fresh prefix shared across the SP cohort so only host-0
+    ``u_rank == 0`` writes once and host-0 ranks keep their local device
+    tensors directly. Replicas copy both values, then the last replica deletes
+    ``seqlens``, ``embeds`` and the reader counter.
     """
     if seqlens.dim() != 1 or seqlens.numel() == 0:
         raise ValueError(f"cross-host text-encoder seqlens must be a nonempty 1-D tensor, got {tuple(seqlens.shape)}")
     n_prompts = int(seqlens.numel())
-    pair = collectives.named_group_ranks(USP_R_GROUP, device)
-    r_size = collectives.named_group_size(USP_R_GROUP, device)
-    if len(pair) != r_size or r_size < 2:
-        raise RuntimeError(f"cross-host text-encoder sync requires dit_usp_r ranks {r_size}, got {pair}")
+    scope, r_rank, is_writer, expected_readers = _cross_host_prompt_sync_scope(device)
     tick = _cross_host_te_tick()
-    prefix = f"xllm/joyo/usp/enc/{'-'.join(str(rank) for rank in pair)}/{tick}"
-    store = _default_store()
-    if collectives.named_group_rank(USP_R_GROUP, device) == 0:
+    prefix = f"xllm/joyo/usp/enc/{scope}/{tick}"
+    if r_rank == 0:
         if embeds is None:
             raise ValueError("cross-host text-encoder owner must provide prompt embeds")
-        seq_cpu = seqlens.detach().to(device="cpu", dtype=torch.int32).contiguous()
-        emb_cpu = embeds.detach().to(device="cpu", dtype=dtype).contiguous()
-        total = int(seq_cpu.sum().item())
-        if emb_cpu.shape != (total, text_dim):
-            raise ValueError(
-                f"cross-host text-encoder embeds must be [{total}, {text_dim}], got {tuple(emb_cpu.shape)}"
-            )
-        store.set(f"{prefix}/seqlens", _tensor_to_bytes(seq_cpu))
-        store.set(f"{prefix}/embeds", _tensor_to_bytes(emb_cpu))
-        return emb_cpu.to(device=device, dtype=dtype), seq_cpu.to(device=device, dtype=torch.int32)
+        if embeds.ndim != 2 or embeds.shape[1] != text_dim:
+            raise ValueError(f"cross-host text-encoder embeds must be [T, {text_dim}], got {tuple(embeds.shape)}")
+        local_embeds = embeds.detach()
+        if local_embeds.device != device or local_embeds.dtype != dtype:
+            local_embeds = local_embeds.to(device=device, dtype=dtype)
+        local_seqlens = seqlens.detach()
+        if local_seqlens.device != device or local_seqlens.dtype != torch.int32:
+            local_seqlens = local_seqlens.to(device=device, dtype=torch.int32)
+        if is_writer:
+            seq_cpu = local_seqlens.to(device="cpu", dtype=torch.int32).contiguous()
+            emb_cpu = local_embeds.to(device="cpu", dtype=dtype).contiguous()
+            total = int(seq_cpu.sum().item())
+            if emb_cpu.shape != (total, text_dim):
+                raise ValueError(
+                    f"cross-host text-encoder embeds must be [{total}, {text_dim}], got {tuple(emb_cpu.shape)}"
+                )
+            store = _default_store()
+            store.set(f"{prefix}/seqlens", _tensor_to_bytes(seq_cpu))
+            store.set(f"{prefix}/embeds", _tensor_to_bytes(emb_cpu))
+        return local_embeds, local_seqlens
 
+    store = _default_store()
     store.wait([f"{prefix}/seqlens", f"{prefix}/embeds"])
     seq_cpu = _tensor_from_bytes(store.get(f"{prefix}/seqlens"))
     emb_cpu = _tensor_from_bytes(store.get(f"{prefix}/embeds"))
@@ -904,7 +937,7 @@ def sync_cross_host_prompt_embeds(
     # The last replica retires this tick only after every partner has copied
     # both payloads. Tick-specific keys let the next request start immediately.
     readers_key = f"{prefix}/readers"
-    if store.add(readers_key, 1) == r_size - 1:
+    if store.add(readers_key, 1) == expected_readers:
         store.delete_key(f"{prefix}/seqlens")
         store.delete_key(f"{prefix}/embeds")
         store.delete_key(readers_key)
