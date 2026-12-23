@@ -9,6 +9,7 @@ cc_library(
   SRCS
     replace_token.cpp
     xvae.cpp
+    rejection_sample.cpp
     dsa_kv_offloading.cpp
     kda_replayssm.cpp
     laser_attention.cpp

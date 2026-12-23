@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/kernels/musa/sampling.h"
 #elif defined(USE_NPU)
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #endif
 
 namespace xllm {
@@ -323,6 +324,20 @@ SampleOutput rejection_sample(
         params.sampling_mode,
         params.sampling_mode == SamplingMode::MIXED ? params.do_sample
                                                     : torch::Tensor());
+  }
+#elif defined(USE_NPU)
+  const torch::Tensor do_sample = params.sampling_mode == SamplingMode::MIXED
+                                      ? params.do_sample
+                                      : torch::Tensor();
+  if (synthetic_acceptance_rates.empty() &&
+      kernel::npu::supports_rejection_sample(
+          grouped_logits, draft_token_ids, draft_logits, do_sample)) {
+    output.next_tokens = kernel::npu::rejection_sample(
+        grouped_logits,
+        draft_token_ids,
+        draft_logits,
+        params.sampling_mode != SamplingMode::GREEDY,
+        do_sample);
   }
 #endif
   if (!output.next_tokens.defined()) {

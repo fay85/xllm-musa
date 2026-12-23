@@ -108,6 +108,17 @@ torch::Tensor laser_attention(const torch::Tensor& q_bnsd,
                               double scale_value,
                               int64_t head_num);
 
+bool supports_rejection_sample(const torch::Tensor& target_logits,
+                               const torch::Tensor& draft_ids,
+                               const torch::Tensor& draft_logits,
+                               const torch::Tensor& do_sample);
+
+torch::Tensor rejection_sample(const torch::Tensor& target_logits,
+                               const torch::Tensor& draft_ids,
+                               const torch::Tensor& draft_logits,
+                               bool random,
+                               const torch::Tensor& do_sample);
+
 at::Tensor quant_matmul(const at::Tensor& x1,
                         const at::Tensor& x2,
                         const bool transpose2,
