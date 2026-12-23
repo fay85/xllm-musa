@@ -666,6 +666,9 @@ class DeepseekV41Moe final {
   torch::Tensor profile_w4a8(const torch::Tensor& input,
                              const torch::Tensor& indices,
                              const torch::Tensor& route_weights) {
+    if (fp4_ != nullptr) {
+      return fp4_->forward(input, indices, route_weights, /*output_bf16=*/true);
+    }
     return forward_w4a8(input, indices, route_weights, /*output_bf16=*/true);
   }
 
