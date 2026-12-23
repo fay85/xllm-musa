@@ -13,7 +13,11 @@
 # limitations under the License.
 
 from xllm.python_v2.model_executor.execution_pipeline import create_single_model_pipeline
+from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import (
+    DeepseekV41AttentionMetadataBuilder,
+)
 from xllm.python_v2.platforms.musa.execution_metadatas.dflash2_candidate_metadata import DFlash2CandidateMetadataBuilder
+from xllm.python_v2.platforms.musa.execution_metadatas.dspark_swa_metadata import DsparkSwaMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder, Qwen4GdnMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import MtpDraftMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadataBuilder
@@ -22,13 +26,18 @@ from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_m
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.ple_metadata import PleMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import QsaMetadataBuilder
+from xllm.python_v2.platforms.musa.models.deepseek_v41 import DeepseekV41ForCausalLM
 from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5ForCausalLM
 from xllm.python_v2.platforms.musa.models.qwen3_5_vl import Qwen3_5ForConditionalGeneration
 from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4ForCausalLM, Qwen4ForConditionalGeneration
+from xllm.python_v2.platforms.musa.models.speculative.deepseek_v41_dspark import (
+    DeepseekV41DsparkForCausalLM,
+)
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
 from xllm.python_v2.platforms.musa.models.speculative.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from xllm.python_v2.platforms.musa.models.speculative.qwen4_mtp import Qwen4MtpForCausalLM
 from xllm.python_v2.platforms.musa.pipelines.dflash2_pipeline import create_dflash2_pipeline
+from xllm.python_v2.platforms.musa.pipelines.dspark_pipeline import create_dspark_pipeline
 from xllm.python_v2.platforms.musa.pipelines.qwen3_5_mtp_pipeline import create_qwen3_5_mtp_pipeline
 from xllm.python_v2.platforms.musa.pipelines.qwen4_mtp_pipeline import Qwen4MtpExecutionPipeline
 from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
@@ -99,6 +108,32 @@ DFLASH2_REGISTRATION = PipelineRegistration(
     backend_factory=MusaRunnerBackendFactory,
     pipeline_factory=create_dflash2_pipeline,
 )
+DEEPSEEK_V41_REGISTRATION = PipelineRegistration(
+    model_types=("deepseek_v41", "DeepseekV41ForCausalLM"),
+    models=(
+        ModelResource(
+            name="main",
+            model_class=DeepseekV41ForCausalLM,
+            metadata_builder_classes=(DeepseekV41AttentionMetadataBuilder,),
+        ),
+    ),
+    metadata_builder_classes=(),
+    backend_factory=MusaRunnerBackendFactory,
+    pipeline_factory=create_single_model_pipeline,
+)
+DEEPSEEK_V41_DSPARK_REGISTRATION = PipelineRegistration(
+    model_types=("deepseek_v41_dspark", "DeepseekV41DsparkForCausalLM"),
+    models=(
+        ModelResource(
+            name="draft",
+            model_class=DeepseekV41DsparkForCausalLM,
+            metadata_builder_classes=(DsparkSwaMetadataBuilder,),
+        ),
+    ),
+    metadata_builder_classes=(),
+    backend_factory=MusaRunnerBackendFactory,
+    pipeline_factory=create_dspark_pipeline,
+)
 MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
     *(
         PipelineRegistration(
@@ -129,6 +164,8 @@ MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
     QWEN3_5_MTP_REGISTRATION,
     QWEN4_MTP_REGISTRATION,
     DFLASH2_REGISTRATION,
+    DEEPSEEK_V41_REGISTRATION,
+    DEEPSEEK_V41_DSPARK_REGISTRATION,
 )
 
 __all__ = ["MUSA_REGISTRATIONS"]

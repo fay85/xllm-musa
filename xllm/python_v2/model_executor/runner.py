@@ -82,6 +82,12 @@ class Runner:
         self.last_graph_rows: int | None = None
         self._graph_warmup_used = False
 
+    def warmup_jit_kernels(self) -> None:
+        """Compile model-owned JIT kernels before anything captures a graph."""
+        warmup = getattr(self.model, "warmup_jit_kernels", None)
+        if warmup is not None:
+            warmup()
+
     @torch.inference_mode()
     def warmup(self, inputs: ModelInput) -> StageOutput:
         self.execution_mode = None

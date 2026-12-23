@@ -46,3 +46,7 @@ class ModelOutput:
     mtp_topk_indices: torch.Tensor | None = None
     # Maps packed token rows to padded CP gather rows in aux_hidden_states.
     aux_hidden_restore_index: torch.Tensor | None = None
+    # Optional greedy token IDs from local sharded LM head inside forward.
+    precomputed_greedy_tokens: torch.Tensor | None = None
+    # Optional local-shard BF16 logits from inside decode graph for SampleVerifyGraph.
+    precomputed_local_logits: torch.Tensor | None = None

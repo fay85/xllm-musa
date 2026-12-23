@@ -96,6 +96,14 @@ class PyModelBase(nn.Module):
         """
         raise NotImplementedError
 
+    def warmup_jit_kernels(self) -> None:
+        """Compile every JIT kernel this model can launch at runtime.
+
+        Called once before the execution pipeline starts capturing graphs, so a
+        capture never pays for a compilation. Models without JIT kernels keep
+        the no-op default.
+        """
+
     def supports_device_only_decode_inputs(self, kv_page_size: int) -> bool:
         """Declare whether the complete decode path needs no unready Host inputs.
 

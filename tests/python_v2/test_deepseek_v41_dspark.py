@@ -1,0 +1,412 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""DSpark draft contract for the DSV4.1 python_v2 route."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+from xllm.python_v2.model_executor.input_batch import InputBatch
+from xllm.python_v2.platforms.musa.execution_metadatas.dspark_swa_metadata import DsparkSwaMetadataBuilder
+from xllm.python_v2.platforms.musa.models.speculative import deepseek_v41_dspark as dspark
+from xllm.python_v2.platforms.musa.pipelines.dspark_pipeline import DsparkDraftStage
+
+_BASE = {
+    "hidden_size": 256,
+    "n_layers": 1,
+    "n_heads": 4,
+    "o_groups": 4,
+    "o_lora_rank": 32,
+    "head_dim": 64,
+    "vocab_size": 32,
+    "dspark_n_routed_experts": 8,
+    "dspark_markov_rank": 8,
+    "moe_intermediate_size": 128,
+    "q_lora_rank": 64,
+    "kv_lora_rank": 64,
+    "proposal_width": 3,
+    "n_draft_layers": 1,
+}
+
+
+def _config(**overrides: object) -> dspark.DeepseekV41DsparkConfig:
+    payload = dict(_BASE)
+    payload.update(overrides)
+    cfg = dspark.DeepseekV41DsparkConfig.from_dict(payload)
+    cfg.validate()
+    return cfg
+
+
+def test_proposal_width_drives_the_query_width() -> None:
+    assert _config().proposal_width == 3
+
+
+@pytest.mark.parametrize("width", [0, 6])
+def test_rejects_out_of_range_proposal_width(width: int) -> None:
+    with pytest.raises(ValueError, match="proposal width"):
+        _config(proposal_width=width)
+
+
+def test_rejects_zero_draft_layers() -> None:
+    with pytest.raises(ValueError, match="draft layer"):
+        _config(n_draft_layers=0)
+
+
+def test_draft_model_exposes_the_query_width() -> None:
+    model = dspark.DeepseekV41DsparkForCausalLM(_BASE, dtype=torch.bfloat16, device="cpu")
+    assert model.draft_query_width == 3
+
+
+def test_load_weights_uses_model_tp_rank_and_size() -> None:
+    config = {**_BASE, "n_heads": 8, "o_groups": 8, "tp_size": 8, "tp_rank": 3}
+    model = dspark.DeepseekV41DsparkForCausalLM(config, dtype=torch.bfloat16, device="cpu")
+    embedding = torch.arange(32 * 256, dtype=torch.bfloat16).reshape(32, 256)
+    with pytest.raises(KeyError, match="main_proj"):
+        model.load_weights([{"embed.weight": embedding}])
+    torch.testing.assert_close(model.model.embed_tokens.weight, embedding[:, 96:128])
+
+
+def test_forward_rejects_misaligned_token_and_position_rows() -> None:
+    model = dspark.DeepseekV41DsparkForCausalLM(_BASE, dtype=torch.bfloat16, device="cpu")
+    with pytest.raises(ValueError, match="token and position vectors"):
+        model.forward(torch.zeros(4, dtype=torch.int64), torch.zeros(3, dtype=torch.int64))
+
+
+def test_uses_only_draft_swa_and_keeps_context_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = dspark.DeepseekV41DsparkForCausalLM(_BASE, device="cpu")
+    cfg = model.cfg
+    tokens = torch.arange(6, dtype=torch.int32)
+    positions = torch.tensor([41, 42, 43, 315, 316, 317], dtype=torch.int32)
+    batch = InputBatch(tokens, positions, 2, 6, (3, 3), (41, 315), (0, 3, 6), (False, False), 6)
+    cache = torch.zeros(4, 128, 1, cfg.head_dim, dtype=torch.bfloat16)
+    slots = (None,) * 5 + (cache,) + (None,) * 6
+    table = torch.tensor([[2], [1]], dtype=torch.int32)
+    builder = DsparkSwaMetadataBuilder(cfg)
+    builder.bind_kv_caches((slots,))
+    metadata = builder.build(
+        batch,
+        SimpleNamespace(
+            slot_mapping=tokens,
+            use_dflash_proposal_attention=True,
+            multi_block_tables=(table,),
+        ),
+    )
+    assert metadata.caches[0].data_ptr() == cache.data_ptr()
+    assert metadata.block_table is table
+    assert metadata.query_width == 3
+    assert metadata.previous_contexts.tolist() == [41, 315]
+
+    expected_hidden = torch.randn(6, cfg.hidden_size, dtype=torch.bfloat16)
+
+    def forward(
+        input_ids: torch.Tensor,
+        pos: torch.Tensor,
+        step_metadata: dspark.DsparkSwaMetadata,
+    ) -> torch.Tensor:
+        assert input_ids is tokens and pos is positions and step_metadata is metadata
+        return expected_hidden
+
+    monkeypatch.setattr(model, "_loaded", True)
+    monkeypatch.setattr(model.model, "forward", forward)
+    with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: metadata})):
+        output = DsparkDraftStage(model)(tokens, positions)
+
+    assert output.hidden_states is expected_hidden
+    assert output.draft_proposal is None
+
+
+def test_long_context_commit_uses_latest_value_for_duplicate_slots() -> None:
+    cache = torch.zeros((2, 4, 1), dtype=torch.bfloat16)
+    slots = torch.tensor([1, 5, 1, -1, 8] * 104, dtype=torch.int32)
+    values = torch.arange(slots.numel(), dtype=torch.bfloat16)[:, None]
+    dspark._commit_context(cache, slots, values)
+    expected = torch.zeros(8, dtype=values.dtype)
+    expected[1] = values[-3, 0]
+    expected[5] = values[-4, 0]
+    torch.testing.assert_close(cache.flatten(), expected)
+
+
+def test_draft_dense_weight_uses_checkpoint_scale_before_tp_slice() -> None:
+    weight = torch.ones((32, 64), dtype=torch.float8_e4m3fn)
+    scale = torch.tensor([[127, 128]], dtype=torch.uint8)
+    shards = ({"mtp.0.main_proj.weight": weight.view(torch.uint8)}, {"mtp.0.main_proj.scale": scale})
+    destination = torch.empty(32, 32, dtype=torch.bfloat16)
+    dspark._DraftWeightLoader(shards, rank=1, world=2).copy_dense(destination, "mtp.0.main_proj", shard_dim=1)
+    torch.testing.assert_close(destination, torch.full_like(destination, 2))
+
+
+def test_p03_dspark_draft_stage_routes_fused_tree_proposal() -> None:
+    expected_tree = torch.arange(16, dtype=torch.int64).view(2, 8)
+
+    class _FakeFusedDraft(torch.nn.Module):
+        draft_query_width = 5
+
+        def can_propose_tree_fused(self, input_ids: torch.Tensor, metadata: dspark.DsparkSwaMetadata) -> bool:
+            del input_ids
+            return metadata.tree_verify
+
+        def forward_tree_2b(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, metadata: dspark.DsparkSwaMetadata
+        ) -> torch.Tensor:
+            del input_ids, positions, metadata
+            return expected_tree
+
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            del positions, input_embedding
+            return torch.zeros((input_ids.numel(), 16), dtype=torch.bfloat16)
+
+    tokens = torch.arange(10, dtype=torch.int64)
+    positions = torch.arange(10, dtype=torch.int64)
+    meta_tree = dspark.DsparkSwaMetadata((), torch.zeros((2, 4), dtype=torch.int64), torch.zeros(2), 5, True)
+    meta_plain = dspark.DsparkSwaMetadata((), torch.zeros((2, 4), dtype=torch.int64), torch.zeros(2), 5, False)
+    stage = DsparkDraftStage(_FakeFusedDraft())
+    with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_tree})):
+        out_tree = stage(tokens, positions)
+    assert out_tree.draft_proposal is not None
+    torch.testing.assert_close(out_tree.draft_proposal.token_ids, expected_tree)
+    assert out_tree.hidden_states is None
+    with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_plain})):
+        out_plain = stage(tokens, positions)
+    assert out_plain.draft_proposal is None
+    assert out_plain.hidden_states is not None and out_plain.hidden_states.shape == (10, 16)
+
+
+def test_p1f_write_context_kv_accepts_presliced_tp8_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    assert [dspark._wctx_bucket_rows(rows, 128) for rows in (51, 64, 65, 96, 97)] == [64, 64, 96, 96, 128]
+
+    cfg = _config(hidden_size=16, n_heads=8, o_groups=8, target_layer_ids=(0, 1, 2, 3), tp_size=8, tp_rank=2)
+    model = dspark.DeepseekV41DsparkModel(cfg, torch.device("cpu"), "")
+    model._w5t_tp8_wctx = True
+    k_loc = model.main_projection.in_features // 8
+    model._main_proj_shard = model.main_projection.weight.narrow(1, cfg.tp_rank * k_loc, k_loc).contiguous()
+    recorded: list[tuple[int, int]] = []
+
+    def _fake_fast_wctx(
+        cap_in: torch.Tensor, pos_in: torch.Tensor, sl_in: torch.Tensor, swa_caches: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        del pos_in, sl_in, swa_caches
+        recorded.append((cap_in.size(0), cap_in.size(1)))
+        return torch.zeros((cap_in.size(0), cfg.hidden_size), dtype=cap_in.dtype)
+
+    monkeypatch.setattr(model, "_run_fast_wctx", _fake_fast_wctx)
+    cache = torch.zeros((2, 4, cfg.head_dim), dtype=torch.bfloat16)
+    caches = [(None,) * 5 + (cache,) + (None,) * 6 for _ in range(cfg.n_draft_layers)]
+    out = model.write_context_kv(
+        torch.zeros((3, k_loc), dtype=torch.bfloat16), torch.arange(3), torch.arange(3), caches, None
+    )
+    assert out.shape == (3, cfg.hidden_size)
+    assert recorded == [(3, k_loc)]
+    with pytest.raises(ValueError, match="accepted-context"):
+        model.write_context_kv(
+            torch.zeros((3, k_loc + 1), dtype=torch.bfloat16), torch.arange(3), torch.arange(3), caches, None
+        )
+
+    def _fake_hidden(rows: int, width: int) -> SimpleNamespace:
+        return SimpleNamespace(ndim=2, dtype=torch.bfloat16, device=SimpleNamespace(type="musa"), size=lambda dim: (rows, width)[dim])
+
+    model._wctx_graph_enabled = model._w6s_fast_wctx = True
+    model._kv3_weight = object()
+
+    def _fail_capture(*args: object, **kwargs: object) -> object:
+        raise AssertionError("presliced TP8 bucket 128 must use eager WCTX")
+
+    monkeypatch.setattr(model, "_capture_wctx_bucket", _fail_capture)
+    model.write_context_kv(_fake_hidden(97, k_loc), torch.arange(97), torch.arange(97), caches, None)
+    assert recorded[-1] == (97, k_loc)
+
+    model._wctx_graphs = SimpleNamespace(get=recorded.append)
+    monkeypatch.setattr(torch, "musa", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+    with pytest.raises(AssertionError):
+        model.write_context_kv(
+            _fake_hidden(3, model.main_projection.in_features), torch.arange(3), torch.arange(3), caches, None
+        )
+    assert recorded[-1] == (6, model.main_projection.in_features, torch.bfloat16, torch.int64, torch.int64)
+
+
+def test_p1f_dspark_metadata_accepts_raw_fast_qprep_metadata() -> None:
+    from types import SimpleNamespace
+
+    cfg = _config(proposal_width=5, window_size=8)
+    swa_table = torch.zeros((1, 2), dtype=torch.int64)
+    raw_meta = SimpleNamespace(
+        slot_mapping=torch.arange(1, dtype=torch.int64),
+        multi_block_tables=(swa_table,),
+        use_dflash_proposal_attention=True,
+        dsv41_tree_verify=True,
+    )
+    builder = DsparkSwaMetadataBuilder(cfg)
+    cache = torch.zeros((2, 4, cfg.head_dim), dtype=torch.bfloat16)
+    builder.bind_kv_caches([(None,) * 5 + (cache,) + (None,) * 6])
+    batch = InputBatch(
+        num_reqs=1,
+        num_tokens=5,
+        input_ids=torch.arange(5, dtype=torch.int64),
+        positions=torch.arange(5, dtype=torch.int64),
+        num_scheduled_tokens=(5,),
+        query_start_loc=(0, 5),
+        num_computed_tokens=(0,),
+        is_prefilling=(False,),
+        num_tokens_after_padding=5,
+    )
+    built = builder.build(batch, raw_meta)
+    assert built.tree_verify is True
+    assert built.block_table.shape == (1, 2)
+    with pytest.raises(NotImplementedError, match="DCP"):
+        builder.build(batch, SimpleNamespace(use_dflash_proposal_attention=True, has_kv_shard=True))
+
+
+def test_layer_events_record_after_attention_once_for_real_and_stub_layers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.models import deepseek_v41 as dsv41
+
+    events: list[str] = []
+
+    def _fake_record(layer_id: int) -> None:
+        events.append(f"event:{layer_id}")
+
+    monkeypatch.setattr(dsv41, "record_layer_event", _fake_record)
+
+    layer = object.__new__(dsv41.DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.layer_id = 3
+    layer._wmma_max_rows = 0
+    layer._mhc_meta_overlap = False
+    layer._tail_norm = False
+    layer._use_fused_ar_mhc = False
+    layer._fused_ar_max_m = 0
+    layer._tail_fast_mhc_max_rows = 0
+    layer.hc_attn_fn = layer.hc_attn_scale = layer.hc_attn_base = layer.hc_attn_bf16 = layer.hc_attn_wmma = None
+    layer.hc_ffn_fn = layer.hc_ffn_scale = layer.hc_ffn_base = layer.hc_ffn_bf16 = layer.hc_ffn_wmma = None
+    layer._hc_metadata = lambda hidden, *args, **kwargs: (
+        torch.ones((hidden.size(0), 1)),
+        torch.ones((hidden.size(0), 1)),
+        torch.zeros((hidden.size(0), 1, 1)),
+    )
+    layer.input_norm = lambda value: value
+    layer.ffn_norm = lambda value: value
+    def _attention(value, *args, **kwargs):
+        del args, kwargs
+        events.append("attention")
+        return value
+
+    _attention.compress_ratio = 0
+    layer.attention = _attention
+
+    class _StopAfterPost(RuntimeError):
+        pass
+
+    def _stop_post(value, hidden, *args, **kwargs):
+        del value, hidden, args, kwargs
+        events.append("post")
+        raise _StopAfterPost
+
+    layer._post = _stop_post
+    state = SimpleNamespace(
+        is_spec_verify=False,
+        shard=None,
+        query_lengths=(2,),
+        verify=None,
+        tree=None,
+    )
+    with pytest.raises(_StopAfterPost):
+        dsv41.DeepseekV41DecoderLayer._forward_layer(
+            layer,
+            torch.zeros((2, 1, 4)),
+            torch.ones((2, 1)),
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros((2, 4)),
+            state,
+            0,
+            record_after_attn=True,
+        )
+    assert events == ["attention", "event:3", "post"]
+
+    layer._post = lambda value, hidden, *args, **kwargs: hidden
+    layer.moe = lambda value, *args, **kwargs: value
+    events.clear()
+
+    def _run_model(model_layer: object) -> None:
+        model = object.__new__(dsv41.DeepseekV41Model)
+        torch.nn.Module.__init__(model)
+        model.cfg = SimpleNamespace(hc_mult=1, engram_layer_ids=(), layers_to_capture=())
+        model.layers = [model_layer]
+        model.engram = None
+        model.norm = lambda value: value
+        model._partition_end = 0
+        model._replay_layer = -1
+        model._mk_late_l39_last1 = False
+        model._mk_late_cross_layer_norm = False
+        dsv41.DeepseekV41Model.forward(
+            model,
+            torch.zeros(2, dtype=torch.int64),
+            torch.arange(2, dtype=torch.int64),
+            (torch.zeros((2, 1)), torch.zeros((2, 1))),
+            torch.zeros((2, 4)),
+            -1,
+        )
+
+    monkeypatch.setattr(
+        dsv41,
+        "get_execution_context",
+        lambda cls: state if cls is dsv41.DeepseekV41AttentionStep else None,
+    )
+    _run_model(layer)
+    assert events == ["attention", "event:3"]
+
+    events.clear()
+    stub = SimpleNamespace(
+        attention=SimpleNamespace(compress_ratio=0),
+        _forward_layer=lambda hidden, carried_pre, *args, **kwargs: (hidden, carried_pre, None),
+    )
+    _run_model(stub)
+    assert events == ["event:0"]
+
+
+def test_dspark_pd_prefill_disables_wctx_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[bool] = []
+
+    class _FakeDraftModel(torch.nn.Module):
+        def __init__(
+            self,
+            cfg: object,
+            device: torch.device,
+            sparse_path: str,
+            *,
+            enable_wctx_graph: bool = True,
+        ) -> None:
+            super().__init__()
+            captured.append(enable_wctx_graph)
+            self._wctx_graph_enabled = device.type == "musa" and enable_wctx_graph
+
+    monkeypatch.setattr(dspark, "DeepseekV41DsparkModel", _FakeDraftModel)
+    base_cfg = {**_BASE, "dtype": "bfloat16"}
+    dspark.DeepseekV41DsparkForCausalLM(
+        {**base_cfg, "enable_disagg_pd": True, "instance_role": "PREFILL"}, device="cpu"
+    )
+    dspark.DeepseekV41DsparkForCausalLM(
+        {**base_cfg, "enable_disagg_pd": True, "instance_role": "DECODE"}, device="cpu"
+    )
+    assert captured == [False, True]

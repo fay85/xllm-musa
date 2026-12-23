@@ -70,7 +70,10 @@ class ExecutionPipeline:
         return runner
 
     def warmup(self, inputs: WarmupInputs) -> None:
-        for model_input in _iter_warmup_inputs(inputs):
+        warmup_inputs = _iter_warmup_inputs(inputs)
+        for runner in self.runners:
+            runner.warmup_jit_kernels()
+        for model_input in warmup_inputs:
             self._warmup_one(model_input)
         self.validate_graph_capture()
 

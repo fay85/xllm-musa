@@ -136,6 +136,9 @@ def _trim_graph_output(
             draft_proposal=proposal,
             draft_confidence_probs=_trim_tensor(output.draft_confidence_probs, request_count),
             hidden_states=_trim_tensor(output.hidden_states, token_count),
+            aux_hidden_states=_trim_tensor(output.aux_hidden_states, token_count),
+            precomputed_greedy_tokens=_trim_tensor(output.precomputed_greedy_tokens, token_count),
+            precomputed_local_logits=_trim_tensor(output.precomputed_local_logits, token_count),
         )
     if isinstance(output, tuple):
         return tuple(value[:token_count] for value in output)

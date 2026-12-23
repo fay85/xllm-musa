@@ -27,11 +27,14 @@ from xllm.python_v2.model_executor.executor import ModelExecutor
 from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.model_executor.model_input import DpExecutionContext, ModelInput
 from xllm.python_v2.model_executor.runtime_input import RequestStates, RuntimeInput
+from xllm.python_v2.platforms.musa._b4q6_replay import allow_startup_q6_capture
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.registrations import (
+    DEEPSEEK_V41_DSPARK_REGISTRATION,
+    DEEPSEEK_V41_REGISTRATION,
     DFLASH2_REGISTRATION,
     QWEN3_5_MTP_REGISTRATION,
     QWEN4_MTP_REGISTRATION,
@@ -198,21 +201,23 @@ class MusaExecutor:
         is_draft = bool(config.get("is_draft_engine", False))
         model_type = str(config.get("model_type"))
         is_dflash2 = model_type in DFLASH2_REGISTRATION.model_types
+        is_dspark = model_type in DEEPSEEK_V41_DSPARK_REGISTRATION.model_types
+        block_draft = is_dflash2 or is_dspark
         is_mtp = model_type in QWEN3_5_MTP_REGISTRATION.model_types or model_type in QWEN4_MTP_REGISTRATION.model_types
-        if is_draft and not (is_dflash2 or is_mtp):
+        if is_draft and not (block_draft or is_mtp):
             raise NotImplementedError("Unsupported python_v2 MUSA draft model")
         if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
             raise NotImplementedError("python_v2 MUSA base supports TP with replicated KV caches only")
-        default_width = model.draft_query_width if is_dflash2 else (1 if is_draft else speculative_tokens + 1)
+        default_width = model.draft_query_width if block_draft else (1 if is_draft else speculative_tokens + 1)
         query_width = int(
             config.get(
                 "decode_tokens_per_req", config.get("query_width", config.get("draft_query_width", default_width))
             )
         )
-        if query_width <= 0 or (is_draft and not is_dflash2 and query_width != 1):
+        if query_width <= 0 or (is_draft and not block_draft and query_width != 1):
             raise ValueError("MTP drafts require single-token decode; target query width must be positive")
-        if is_dflash2 and (not is_draft or query_width != model.draft_query_width):
-            raise ValueError("DFlash2 requires a draft engine with the model's complete query block")
+        if block_draft and (not is_draft or query_width != model.draft_query_width):
+            raise ValueError("Block-diffusion requires a draft engine with the model's complete query block")
         config["query_width"] = query_width
         device_type = str(config["device"]).split(":", 1)[0]
         if device_type not in ("cpu", "musa"):
@@ -231,9 +236,16 @@ class MusaExecutor:
                 raise ValueError("MUSA TP process group does not match the model configuration")
         self.model = model
         self._is_draft = is_draft
-        if is_draft:
+        self._dsv41_target = str(config.get("model_type")) in DEEPSEEK_V41_REGISTRATION.model_types
+        self._is_dspark = is_dspark
+        if self._dsv41_target:
+            # C1/C2 and request-local compressor state need an eager step builder.
+            config.update(enable_graph=False, disable_graph_warmup=True)
+        if is_dspark:
+            config.update(n_layers=model.cfg.n_draft_layers, enable_graph=False)
+        elif is_draft:
             config.update(n_layers=model.cfg.n_layers, layer_types=model.cfg.layer_types)
-        self._graph_enabled = bool(config.get("enable_graph", False))
+        self._graph_enabled = bool(config.get("enable_graph", False)) and not self._dsv41_target
         self._graph_warmup_pending = False
         self._cache_type: type[LayerCache] = getattr(model, "layer_cache_type", LayerCache)
         self._cache_binding: tuple[object, ...] | None = None
@@ -265,6 +277,14 @@ class MusaExecutor:
     def bind_kv_caches(self, kv_caches: Sequence[object], *, request_states: RequestStates | None = None) -> None:
         if request_states and not self.supports_request_state_binding():
             raise ValueError("Model does not accept additional request state")
+        if self._dsv41_target or self._is_dspark:
+            # DSV4.1 uses the framework's SWA and grouped cache slots directly.
+            if self._dsv41_target:
+                self.model.q6_graphs.reset()
+            elif self._is_dspark and hasattr(self.model, "reset_graphs"):
+                self.model.reset_graphs()
+            self.executor.bind_kv_caches(kv_caches)
+            return
         caches = normalize_layer_caches(kv_caches, cache_type=self._cache_type, request_states=request_states)
         binding = tuple(
             None
@@ -301,6 +321,10 @@ class MusaExecutor:
             raise NotImplementedError("python_v2 MUSA base requires ready host batch metadata")
 
     def reset_graphs(self) -> None:
+        if self._dsv41_target:
+            self.model.q6_graphs.reset()
+        elif self._is_dspark and hasattr(self.model, "reset_graphs"):
+            self.model.reset_graphs()
         self.executor.reset_graphs()
         self._graph_warmup_pending = False
 
@@ -310,6 +334,9 @@ class MusaExecutor:
 
     def _warmup_attention(self) -> None:
         if self._attention_warmed_up:
+            return
+        if self._dsv41_target or self._is_dspark:
+            self._attention_warmed_up = True
             return
         if self._is_draft:
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -436,14 +463,27 @@ class MusaExecutor:
             positions=request.positions,
             input_batch=batch,
             input_embedding=input_embedding,
-            metadata=_attention_metadata_view(request.metadata),
+            metadata=(
+                request.metadata
+                if (self._dsv41_target or self._is_dspark)
+                else _attention_metadata_view(request.metadata)
+            ),
             dp_context=_dp_execution_context(request.metadata),
             layer_synchronizer=request.layer_synchronizer,
             layer_load_context=load_context,
         )
         if request.is_graph_warmup:
             self._warmup_attention()
-            warmup_output = self.executor.warmup_one(model_input)
+            if (
+                self._dsv41_target
+                and self.model.q6_graphs.enabled
+                and bool(getattr(request.metadata, "dsv41_tree_verify", False))
+            ):
+                self.executor.pipeline.runner.warmup_jit_kernels()
+                with allow_startup_q6_capture():
+                    warmup_output = self.executor.warmup_one(model_input)
+            else:
+                warmup_output = self.executor.warmup_one(model_input)
             self._graph_warmup_pending = self._graph_enabled
             return warmup_output
         if self._graph_warmup_pending:

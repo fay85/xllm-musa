@@ -22,8 +22,11 @@ import pytest
 import torch
 import torch.nn as nn
 
+from xllm.python import distributed as legacy_distributed
+from xllm.python import registry as legacy_registry
+from xllm.python.distributed import collectives
 from xllm.python.model_executor.model_output import ModelOutput
-from xllm.python_v2 import python_v2_executor
+from xllm.python_v2 import python_v2_executor, registry, runtime
 from xllm.python_v2.model_executor.model_output import DraftProposal
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
 from xllm.python_v2.model_executor.runtime_input import RuntimeInput
@@ -138,6 +141,36 @@ def _runtime_input(*, metadata: object | None = None) -> RuntimeInput:
         metadata=_metadata() if metadata is None else metadata,
         input_batch_metadata=_input_batch_metadata(),
     )
+
+
+def test_model_registry_uses_the_embedded_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    detect_device = Mock(side_effect=AssertionError("embedded runtime already selected a platform"))
+    initialize_runtime = Mock()
+    resolve_class = Mock(return_value=nn.Identity)
+    monkeypatch.setattr(legacy_registry.current_platform, "device_type", detect_device)
+    monkeypatch.setattr(runtime, "initialize_runtime", initialize_runtime)
+    monkeypatch.setattr(registry, "get_model_class", resolve_class)
+    monkeypatch.setitem(sys.modules, "xllm_runtime", SimpleNamespace(platform="musa"))
+
+    assert legacy_registry.get_model_class("deepseek_v41", "python_v2") is nn.Identity
+    initialize_runtime.assert_called_once_with("musa")
+    resolve_class.assert_called_once_with("musa", "deepseek_v41")
+    detect_device.assert_not_called()
+
+
+def test_musa_runtime_bridge_exposes_named_moe_ep(monkeypatch: pytest.MonkeyPatch) -> None:
+    tp, dp, ep = object(), object(), object()
+    monkeypatch.setattr(legacy_distributed, "tp_group", lambda _device: tp)
+    monkeypatch.setattr(collectives, "named_group", lambda name, _device: {"dp": dp, "moe_ep": ep}[name])
+    assert python_v2_executor._runtime_distributed_groups({"platform": "musa", "device": "musa:0"}) == {
+        "tp": tp,
+        "dp": dp,
+        "moe_ep": ep,
+    }
+    assert python_v2_executor._runtime_distributed_groups({"platform": "npu", "device": "npu:0"}) == {
+        "tp": tp,
+        "dp": dp,
+    }
 
 
 def test_common_executor_preserves_opaque_data_and_delegates(monkeypatch: pytest.MonkeyPatch) -> None:

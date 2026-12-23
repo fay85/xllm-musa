@@ -20,6 +20,7 @@ class by the model's architecture (or model_type) string.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
@@ -97,7 +98,8 @@ def get_model_class(name: str, model_impl: str = "python") -> type[nn.Module]:
         from xllm.python_v2.registry import get_model_class as get_v2_model_class
         from xllm.python_v2.runtime import initialize_runtime
 
-        platform = current_platform.device_type()
+        native_platform = getattr(sys.modules.get("xllm_runtime"), "platform", None)
+        platform = native_platform or current_platform.device_type()
         initialize_runtime(platform)
         return get_v2_model_class(platform, name)
     if name not in _REGISTRY:

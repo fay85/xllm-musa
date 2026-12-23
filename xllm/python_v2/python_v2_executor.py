@@ -55,6 +55,8 @@ def _legacy_output(output: object) -> object:
             aux_hidden_states=getattr(output, "aux_hidden_states", None),
             mtp_topk_indices=getattr(output, "mtp_topk_indices", None),
             aux_hidden_restore_index=getattr(output, "aux_hidden_restore_index", None),
+            precomputed_greedy_tokens=getattr(output, "precomputed_greedy_tokens", None),
+            precomputed_local_logits=getattr(output, "precomputed_local_logits", None),
         )
     if isinstance(output, tuple):
         return tuple(_legacy_output(value) for value in output)
@@ -76,6 +78,8 @@ def _runtime_distributed_groups(config: dict[str, object]) -> dict[str, object]:
             ("moe_ep", lambda: named_group("moe_ep", device)),
             ("moe_tp", lambda: named_group("moe_tp", device)),
         )
+    if config.get("platform") == "musa":
+        accessors += (("moe_ep", lambda: named_group("moe_ep", device)),)
     groups: dict[str, object] = {}
     for name, accessor in accessors:
         try:
@@ -136,6 +140,7 @@ class PythonV2Executor:
             self.executor.bind_kv_caches(kv_caches)
         self._layer_caches = kv_caches
 
+    @torch.inference_mode()
     def write_context_kv(
         self,
         target_hidden: torch.Tensor,
@@ -163,6 +168,7 @@ class PythonV2Executor:
     def reset_graphs(self) -> None:
         self.executor.reset_graphs()
 
+    @torch.inference_mode()
     def warmup(self, inputs: ModelInput) -> None:
         self.executor.warmup(inputs)
 

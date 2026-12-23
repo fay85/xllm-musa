@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import sys
+from types import ModuleType
 from typing import Callable
 
 import torch
@@ -22,6 +23,7 @@ import torch.distributed as dist
 
 _GROUPS: dict[tuple[str, str], dist.ProcessGroup] = {}
 _TP_REDUCERS: dict[tuple[str, dist.ProcessGroup], Callable[[torch.Tensor], bool]] = {}
+IPC_ALLGATHER_MAX_BYTES = 2 * 1024 * 1024
 
 
 def register_tp_reducer(
@@ -38,7 +40,7 @@ def _device_key(device: torch.device | str) -> str:
 
 
 def register_group(name: str, group: dist.ProcessGroup, *, device: torch.device | str) -> None:
-    if name not in {"tp", "dp"}:
+    if name not in {"tp", "dp", "moe_ep"}:
         raise ValueError(f"Unsupported MUSA group: {name}")
     key = (name, _device_key(device))
     if key in _GROUPS and _GROUPS[key] is not group:
@@ -57,7 +59,7 @@ def _group(name: str, device: torch.device | str) -> dist.ProcessGroup:
     return _GROUPS[key]
 
 
-def _all_reduce_norm_module():
+def _all_reduce_norm_module() -> ModuleType | None:
     return sys.modules.get("xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm")
 
 
@@ -178,6 +180,38 @@ def tp_all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Te
     return all_gather(value, dim=dim, world_size=world_size)
 
 
+def try_ipc_allgather(
+    value: torch.Tensor,
+    *,
+    world_size: int = 8,
+    max_bytes: int = IPC_ALLGATHER_MAX_BYTES,
+) -> torch.Tensor | None:
+    """Gather rank-local tensors via 1-barrier MTLink IPC within the rotating slot bound."""
+    if (
+        world_size != 8
+        or value.device.type != "musa"
+        or value.nbytes <= 0
+        or value.nbytes > max_bytes
+        or (value.nbytes % 16) != 0
+    ):
+        return None
+    custom_ag = getattr(sys.modules.get("xllm_runtime"), "dsv41_allgather", None)
+    if custom_ag is None:
+        return None
+    src = value.contiguous()
+    if (src.data_ptr() % 16) != 0:
+        src = src.clone()
+    return custom_ag(src)
+
+
+def tp_broadcast(value: torch.Tensor, *, src_rank: int) -> None:
+    group = _group("tp", value.device)
+    if not 0 <= src_rank < group.size():
+        raise ValueError(f"Invalid TP broadcast source rank {src_rank} for world size {group.size()}")
+    global_src = dist.get_global_rank(group, src_rank) if dist.is_initialized() else src_rank
+    dist.broadcast(value, src=global_src, group=group)
+
+
 def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
     """Exchange local score bits and IDs instead of the full vocabulary."""
     if logits.ndim != 2 or logits.shape[1] == 0 or world_size < 1:
@@ -274,3 +308,12 @@ def dp_all_true(value: bool, *, device: torch.device | str, world_size: int) -> 
     decision = torch.tensor(int(value), dtype=torch.int32, device=device)
     dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=group)
     return bool(decision.item())
+
+
+def moe_ep_all_reduce(value: torch.Tensor) -> None:
+    """Sum expert contributions in place on the active model's EP group."""
+    # The embedded runtime returns None when this thread has no active model.
+    native_reduce = getattr(sys.modules.get("xllm_runtime"), "moe_ep_all_reduce", None)
+    if native_reduce is not None and native_reduce(value) is not None:
+        return
+    dist.all_reduce(value, group=_group("moe_ep", value.device))
