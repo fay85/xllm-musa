@@ -75,6 +75,82 @@ bool use_fa3_prefill(const torch::Tensor& query,
   return fa3_setting < 0 ? fa3_shape_supported : fa3_setting == 1;
 }
 
+// Keep a short cached query on its own FA3 layout when another request
+// would change the batch maximum. Q and output remain in their real row
+// order. Both calls use the original KV storage and one page-table row.
+bool split_short_qwen4_prefill(const AttentionMetadata& m,
+                               const torch::Tensor& query,
+                               const torch::Tensor& k_cache,
+                               const torch::Tensor& v_cache,
+                               int64_t window,
+                               double scale,
+                               torch::Tensor& output) {
+  static const bool enabled =
+      util::get_bool_env("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH", false) &&
+      !util::get_bool_env("XLLM_QWEN4_QSA_PAGED", false);
+  const auto& q = m.q_seq_lens_vec;
+  const auto& kv = m.kv_seq_lens_vec;
+  if (!enabled || m.is_spec_verify || m.is_mixed || m.pcp_context ||
+      m.expanded_decode.enabled || m.attn_mask.defined() ||
+      xllm::kernel::musa::has_padded_piecewise_rows() || window != -1 ||
+      query.scalar_type() != torch::kBFloat16 || query.size(1) != 16 ||
+      query.size(2) != 256 || k_cache.scalar_type() != torch::kBFloat16 ||
+      k_cache.size(-2) != 2 || k_cache.size(-1) != 256 || q.size() != 2 ||
+      kv.size() != 2 || q[0] <= 0 || q[1] <= 0 ||
+      q[0] + q[1] != query.size(0) || std::min(q[0], q[1]) >= 64 ||
+      std::max(q[0], q[1]) < 64 || kv[0] < q[0] || kv[1] < q[1] ||
+      m.block_table.size(0) != 2 || m.kv_seq_lens.numel() != 2 ||
+      m.q_cu_seq_lens.numel() != 3 || m.kv_cu_seq_lens.numel() != 3) {
+    return false;
+  }
+  LOG_FIRST_N(INFO, 1) << "[QWEN4_PD_FA3] split queries " << q[0] << "+"
+                       << q[1];
+  for (int i = 0; i < 2; ++i) {
+    const int64_t offset = i ? q[0] : 0;
+    auto qi = query.narrow(0, offset, q[i]).contiguous();
+    auto oi = output.narrow(0, offset, q[i]);
+    auto used = m.kv_seq_lens.narrow(0, i, 1).to(torch::kInt32).contiguous();
+    auto page = m.block_table.narrow(0, i, 1).contiguous();
+    auto local_cu = [i](const torch::Tensor& cu) {
+      auto view = cu.narrow(0, i, 2);
+      return i == 0 ? view.contiguous() : view - view.narrow(0, 0, 1);
+    };
+    auto cq = local_cu(m.q_cu_seq_lens);
+    auto ck = local_cu(m.kv_cu_seq_lens);
+    auto plan = xllm::kernel::musa::fa3_prefill_scheduler_metadata(
+        query.device(),
+        1,
+        16,
+        2,
+        256,
+        256,
+        q[i],
+        kv[i],
+        window,
+        0,
+        cq,
+        ck,
+        used,
+        k_cache.scalar_type());
+    auto lse = torch::empty({16, q[i]}, query.options().dtype(torch::kFloat32));
+    xllm::kernel::musa::fa3_prefill_paged(qi,
+                                          k_cache,
+                                          v_cache,
+                                          cq,
+                                          ck,
+                                          used,
+                                          page,
+                                          plan,
+                                          q[i],
+                                          window,
+                                          0,
+                                          scale,
+                                          oi,
+                                          lse);
+  }
+  return true;
+}
+
 // The Qwen4 CP1 graph key admits one full, unpadded target chunk and
 // separates cold chunks from continuation. update_prefill refreshes its
 // persistent slots, cumulative lengths and full-width page table per replay.
@@ -794,6 +870,15 @@ void FlashInferAttentionImpl::prefill_forward(
                attn_metadata.kv_seq_lens.numel())
           << "FA3 paged prefill batch metadata mismatch";
 
+      if (!output_lse.has_value() && split_short_qwen4_prefill(attn_metadata,
+                                                               query,
+                                                               k_cache,
+                                                               v_cache,
+                                                               sliding_window_,
+                                                               scale_,
+                                                               output)) {
+        return;
+      }
       torch::Tensor seqused_k = attn_metadata.kv_seq_lens;
       if (seqused_k.scalar_type() != torch::kInt32) {
         seqused_k = seqused_k.to(torch::kInt32);
@@ -1008,6 +1093,15 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
         attn_metadata.kv_cu_seq_lens.defined())
       << "MUSA FA3 chunked prefill requires cumulative sequence lengths";
 
+  if (!output_lse.has_value() && split_short_qwen4_prefill(attn_metadata,
+                                                           query,
+                                                           k_cache,
+                                                           v_cache,
+                                                           sliding_window_,
+                                                           scale_,
+                                                           output)) {
+    return;
+  }
   torch::Tensor seqused_k = attn_metadata.kv_seq_lens;
   if (seqused_k.scalar_type() != torch::kInt32) {
     seqused_k = seqused_k.to(torch::kInt32);
