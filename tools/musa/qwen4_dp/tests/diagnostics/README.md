@@ -13,3 +13,5 @@ python3 -B routes.py "$RUN" after
 ```
 
 k2_report.py 仅用于 focus 和 burst 两组重放带 results.jsonl 的独立运行。未匹配的在线请求归入 c24，应在其他重放之前保存结果。脚本用请求标识在内存中关联，输出没有请求正文、标识或生成 token。
+
+设置 `XLLM_QWEN4_STAGE_DIAG=1` 对 K=2 的目标模型逐层检查 BF16 输入、PLE、注意力、MoE 及层输出。在没有新请求时运行 `python3 -B stages.py "$RUN" "$RUN/after.json"`。每个 Decode 进程按阶段独立保留第一次观察到的非有限值。层、行、列、批内序列号从 0 开始。step 从 1 开始，包含热身和先前请求，按测试前后的差值计数。同一个 kernel 中多个线程同时发现异常时只记录首个完成登记的样本。形状和计数要与日志核对。诊断会改变执行时序，不能用于发布性能验收。

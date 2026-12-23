@@ -22,6 +22,7 @@ limitations under the License.
 #include "util/env_var.h"
 namespace xllm::kernel::musa {
 void register_qwen4_route_probe(const void*, int);
+void trace_qwen4_stage(const void*, const torch::Tensor&, int);
 }
 
 namespace {
@@ -157,7 +158,8 @@ Qwen4DecoderLayerImpl::Qwen4DecoderLayerImpl(const ModelContext& context,
                                          quant_args,
                                          parallel_args,
                                          options));
-  if (util::get_bool_env("XLLM_QWEN4_ROUTE_DIAG", false) &&
+  if ((util::get_bool_env("XLLM_QWEN4_ROUTE_DIAG", false) ||
+       util::get_bool_env("XLLM_QWEN4_STAGE_DIAG", false)) &&
       args.model_type() != "qwen4_moe_mtp") {
     kernel::musa::register_qwen4_route_probe(moe_.get(), layer_id_);
   }
@@ -208,6 +210,12 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
   const auto& cu = input_params.attention.host.q_cu_seq_lens;
   musa_pcp::Context* pcp = attn_metadata.pcp_context;
   const bool pcp_rows = pcp != nullptr && x.size(0) != pcp->row_offsets.back();
+  static const bool diag = util::get_bool_env("XLLM_QWEN4_STAGE_DIAG", false);
+  const bool verify_diag = diag && input_params.is_spec_verify;
+  auto trace_stage = [&](const torch::Tensor& t, int stage) {
+    if (verify_diag) kernel::musa::trace_qwen4_stage(moe_.get(), t, stage);
+  };
+  trace_stage(x, 0);
   const bool prof_on = qwen4_prof_active(x.device(), input_params);
   musaStream_t prof_stream =
       prof_on ? c10::musa::getCurrentMUSAStream(x.device().index()).stream()
@@ -359,7 +367,9 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
     p.ple_ms += p.elapsed(prof_stream);
     musaEventRecord(p.e0, prof_stream);
   }
+  if (ple_) trace_stage(x, 1);
   auto attention = attn_hc_->mix(x);
+  trace_stage(attention.block_input, 2);
   if (prof_on) {
     auto& p = qwen4_prof();
     p.hc_ms += p.elapsed(prof_stream);
@@ -480,6 +490,7 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
     }
     musaEventRecord(p.e0, prof_stream);
   }
+  trace_stage(attention_out, full_attention_ ? 4 : 3);
   auto mlp = mlp_hc_->combine_and_mix(
       attention.streams, attention_out, attention.injection);
   if (prof_on) {
@@ -487,7 +498,9 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
     p.hc_ms += p.elapsed(prof_stream);
     musaEventRecord(p.e0, prof_stream);
   }
+  trace_stage(mlp.block_input, 5);
   auto mlp_out = moe_->forward(mlp.block_input, input_params);
+  trace_stage(mlp_out, 6);
   if (prof_on) {
     auto& p = qwen4_prof();
     p.moe_ms += p.elapsed(prof_stream);
@@ -517,6 +530,7 @@ torch::Tensor Qwen4DecoderLayerImpl::forward(
       p.gdn_cnt = p.qsa_cnt = 0;
     }
   }
+  trace_stage(x, 7);
   return x;
 }
 

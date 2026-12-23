@@ -34,6 +34,7 @@ constexpr int kSlots = 128;
 constexpr int kLayers = 40;
 struct ProbeFile {
   int32_t* device = nullptr;
+  int32_t* step = nullptr;
   std::unordered_map<const void*, int> layers;
 };
 ProbeFile& route_file() {
@@ -95,7 +96,71 @@ __global__ void route_snapshot(const uint16_t* hidden,
     if (i == 0) row[4] = serial;
   }
 }
+// One GPU counter per worker. Graph replay orders these kernels on the target
+// stream. Reserve header words 64..127 for counts and 128..511 for first hits.
+// Never overwrite the first nonfinite observation of a stage, even after a
+// route ring wraps. No host-side synchronization or tensor allocation.
+__global__ void qwen4_trace_step(int* state, int* host, int bs) {
+  host[64] = ++state[0];
+  host[80 + bs] = ++state[16 + bs];
+}
+__global__ void qwen4_trace_stage_kernel(const uint16_t* x,
+                                         int rows,
+                                         int width,
+                                         int stage,
+                                         int layer,
+                                         int* state,
+                                         int* host) {
+  const int row = blockIdx.x;
+  if (row == 0 && threadIdx.x == 0) {
+    host[96 + stage] = ++state[1 + stage];
+  }
+  int first = width;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    const uint16_t v = x[row * width + j];
+    if ((v & 0x7f80) == 0x7f80) {
+      first = j;
+      break;
+    }
+  }
+  if (first < width && atomicCAS(state + 32 + stage, 0, 1) == 0) {
+    int* hit = host + 128 + stage * 12;
+    hit[1] = layer;
+    hit[2] = rows;
+    hit[3] = row;
+    hit[4] = first;
+    const auto bits = x[row * width + first];
+    hit[5] = (bits & 127) != 0 ? 1 : ((bits & 0x8000) ? 3 : 2);
+    hit[6] = stage;
+    hit[0] = state[0];
+  }
+}
 }  // namespace
+void trace_qwen4_stage(const void* module, const torch::Tensor& x, int stage) {
+  auto& f = route_file();
+  const auto it = f.layers.find(module);
+  if (it == f.layers.end() || stage < 0 || stage >= 8) return;
+  if (x.scalar_type() != torch::kBFloat16 || !x.is_contiguous() ||
+      x.dim() < 2 || x.size(0) < 3 || x.size(0) > 39 || x.size(0) % 3 != 0) {
+    LOG_FIRST_N(WARNING, 4)
+        << "[QWEN4_STAGE_DIAG] unsupported stage=" << stage
+        << " shape=" << x.sizes() << " dtype=" << x.scalar_type()
+        << " contiguous=" << x.is_contiguous();
+    return;
+  }
+  const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
+  if (stage == 0 && it->second == 0)
+    qwen4_trace_step<<<1, 1, 0, stream>>>(f.step, f.device, x.size(0) / 3);
+  qwen4_trace_stage_kernel<<<x.size(0), 256, 0, stream>>>(
+      reinterpret_cast<const uint16_t*>(x.data_ptr()),
+      x.size(0),
+      x.numel() / x.size(0),
+      stage,
+      it->second,
+      f.step,
+      f.device);
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
 
 void register_qwen4_route_probe(const void* module, int layer) {
   if (layer < 0 || layer >= kLayers) return;
@@ -118,6 +183,9 @@ void register_qwen4_route_probe(const void* module, int layer) {
     CHECK_EQ(musaHostGetDevicePointer(&mapped, host, 0), musaSuccess);
     // Graph nodes retain the mapping until worker exit.
     f.device = static_cast<int*>(mapped);
+    CHECK_EQ(musaMalloc(reinterpret_cast<void**>(&f.step), 64 * sizeof(int)),
+             musaSuccess);
+    CHECK_EQ(musaMemset(f.step, 0, 64 * sizeof(int)), musaSuccess);
     LOG(INFO) << "[QWEN4_ROUTE_DIAG] mapped " << path;
   }
   f.layers.emplace(module, layer);

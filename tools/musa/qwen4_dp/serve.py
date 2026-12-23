@@ -102,6 +102,9 @@ def worker(role, idx, gpu, common_env):
         MC_MIN_RPC_PORT=str(mc_min),
         MC_MAX_RPC_PORT=str(mc_min + 25),
     )
+    if pf:
+        for key in ("XLLM_QWEN4_STAGE_DIAG", "XLLM_QWEN4_ROUTE_DIAG", "XLLM_QWEN4_K2_DIAG"):
+            env.pop(key, None)
     if os.getenv("TOOL_DIAGNOSTICS") == "1":
         env["GLOG_vmodule"] = "fast_tokenizer=1"
     # This MUSA build defaults to graph mode on, piecewise prefill off and VMM on.
