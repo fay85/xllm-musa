@@ -18,7 +18,10 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "kernels/musa/musa_ops_api.h"
-
+#include "util/env_var.h"
+namespace xllm::kernel::musa {
+void trace_qwen4_stage(const void*, const torch::Tensor&, int);
+}
 namespace xllm {
 namespace layer {
 namespace {
@@ -122,6 +125,11 @@ Qwen4GatedResidualOut Qwen4GatedResidualImpl::mix(
     normed = normalize(streams);
   }
   const bool fused = can_use_fused_hc(normed, hidden_size_);
+  static const bool diag = util::get_bool_env("XLLM_QWEN4_STAGE_DIAG", false);
+  auto trace_hc = [&](const torch::Tensor& t, int stage) {
+    if (diag && t.defined()) kernel::musa::trace_qwen4_stage(this, t, stage);
+  };
+  trace_hc(normed, 8);
   Qwen4GatedResidualOut out;
   out.streams = streams;
   torch::Tensor lowrank;
@@ -153,16 +161,20 @@ Qwen4GatedResidualOut Qwen4GatedResidualImpl::mix(
       out.injection = apply_weight(normed, inject_weight_);
     }
   }
+  trace_hc(lowrank, 9);
+  trace_hc(out.injection, 10);
   if (fused && xllm::kernel::musa::qwen4_hc_up_gate_mix_supported(
                    lowrank, up_weight_, normed, hc_count_)) {
     out.block_input = xllm::kernel::musa::qwen4_hc_up_gate_mix(
         lowrank, up_weight_, normed, hc_count_);
   } else {
     auto gate = apply_weight(lowrank, up_weight_);
+    trace_hc(gate, 12);
     out.block_input = fused ? xllm::kernel::musa::qwen4_hc_gate_mix(
                                   normed, gate, hc_count_)
                             : hc_gate_mix_ref(normed, gate, hc_count_);
   }
+  trace_hc(normed, 11);
   return out;
 }
 

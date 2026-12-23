@@ -162,6 +162,8 @@ Qwen4DecoderLayerImpl::Qwen4DecoderLayerImpl(const ModelContext& context,
        util::get_bool_env("XLLM_QWEN4_STAGE_DIAG", false)) &&
       args.model_type() != "qwen4_moe_mtp") {
     kernel::musa::register_qwen4_route_probe(moe_.get(), layer_id_);
+    if (layer_id_ == 0 && util::get_bool_env("XLLM_QWEN4_STAGE_DIAG", false))
+      kernel::musa::register_qwen4_route_probe(attn_hc_.get(), layer_id_);
   }
 }
 

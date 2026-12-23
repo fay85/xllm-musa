@@ -25,6 +25,7 @@ limitations under the License.
 #include "kernels/musa/musa_ops_api.h"
 
 namespace xllm::kernel::musa {
+void trace_qwen4_stage(const void*, const torch::Tensor&, int);
 void record_qwen4_route(const void*,
                         const torch::Tensor&,
                         const torch::Tensor&,
@@ -546,6 +547,12 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
       topk_weights = std::get<0>(topk_result);
       topk_ids = std::get<1>(topk_result).to(torch::kInt32);
       topk_weights = topk_weights / topk_weights.sum(-1, true);
+    }
+    static const bool stages =
+        util::get_bool_env("XLLM_QWEN4_STAGE_DIAG", false);
+    if (stages && is_qwen4_moe_ && is_decode) {
+      kernel::musa::trace_qwen4_stage(this, router_logits, 13);
+      kernel::musa::trace_qwen4_stage(this, topk_ids, 14);
     }
     if (probe)
       kernel::musa::record_qwen4_route(
@@ -1103,6 +1110,12 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(
           topk_ids = std::get<1>(topk_result).to(torch::kInt32);
           topk_weights = topk_weights / topk_weights.sum(-1, true);
         }
+        static const bool stages =
+            util::get_bool_env("XLLM_QWEN4_STAGE_DIAG", false);
+        if (stages && input_params.is_spec_verify) {
+          kernel::musa::trace_qwen4_stage(this, router_logits, 13);
+          kernel::musa::trace_qwen4_stage(this, topk_ids, 14);
+        }
         auto ids_contig = topk_ids.contiguous();
         auto weights_contig = topk_weights.contiguous();
         auto activated = torch::empty({num_tokens * topk_, intermediate_size_},
@@ -1130,6 +1143,12 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward(
           topk_weights = std::get<0>(topk_result);
           topk_ids = std::get<1>(topk_result).to(torch::kInt32);
           topk_weights = topk_weights / topk_weights.sum(-1, true);
+        }
+        static const bool stages =
+            util::get_bool_env("XLLM_QWEN4_STAGE_DIAG", false);
+        if (stages && input_params.is_spec_verify) {
+          kernel::musa::trace_qwen4_stage(this, router_logits, 13);
+          kernel::musa::trace_qwen4_stage(this, topk_ids, 14);
         }
         auto ids_contig = topk_ids.contiguous();
         auto weights_contig = topk_weights.contiguous();

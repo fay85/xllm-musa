@@ -104,6 +104,65 @@ __global__ void qwen4_trace_step(int* state, int* host, int bs) {
   host[64] = ++state[0];
   host[80 + bs] = ++state[16 + bs];
 }
+// L0 only. Freeze row statistics for the whole first affected forward.
+// Header words [320,1920) hold ten slots of 160 words (39 rows max).
+__global__ void qwen4_trace_hc(const uint16_t* x,
+                               int rows,
+                               int width,
+                               int stage,
+                               int slot,
+                               int* state,
+                               int* host) {
+  const int step = state[0];
+  const int frozen = atomicAdd(state + 48, 0);
+  if (frozen && frozen != step) return;
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ int bad, largest, unequal, nans;
+  if (!tid) {
+    bad = 0;
+    largest = 0;
+    unequal = 0;
+    nans = 0;
+  }
+  __syncthreads();
+  int n = 0, m = 0, d = 0, nan_count = 0;
+  for (int j = tid; j < width; j += blockDim.x) {
+    int idx = r * width + j;
+    if (stage == 14) {
+      int id = reinterpret_cast<const int*>(x)[idx];
+      n += (id < 0 || id >= 256);
+      m = id > m ? id : m;
+    } else {
+      int v = x[idx] & 0x7fff;
+      if (v >= 0x7f80) {
+        ++n;
+        nan_count += (v > 0x7f80);
+      } else
+        m = v > m ? v : m;
+      if (stage == 0 && width == 8192) d += (x[idx] != x[r * width + j % 2048]);
+    }
+  }
+  if (n) atomicAdd(&bad, n);
+  if (nan_count) atomicAdd(&nans, nan_count);
+  if (d) atomicAdd(&unequal, d);
+  atomicMax(&largest, m);
+  __syncthreads();
+  if (tid == 0) {
+    int* p = host + 320 + 160 * slot;
+    if (!r) {
+      p[0] = step;
+      p[1] = rows;
+      p[2] = width;
+      p[3] = stage;
+    }
+    p[4 + 4 * r] = bad;
+    p[5 + 4 * r] = largest;
+    p[6 + 4 * r] = unequal;
+    p[7 + 4 * r] = nans;
+    if (bad && atomicCAS(state + 48, 0, step) == 0) host[120] = step;
+  }
+}
 __global__ void qwen4_trace_stage_kernel(const uint16_t* x,
                                          int rows,
                                          int width,
@@ -139,9 +198,11 @@ __global__ void qwen4_trace_stage_kernel(const uint16_t* x,
 void trace_qwen4_stage(const void* module, const torch::Tensor& x, int stage) {
   auto& f = route_file();
   const auto it = f.layers.find(module);
-  if (it == f.layers.end() || stage < 0 || stage >= 8) return;
-  if (x.scalar_type() != torch::kBFloat16 || !x.is_contiguous() ||
-      x.dim() < 2 || x.size(0) < 3 || x.size(0) > 39 || x.size(0) % 3 != 0) {
+  if (it == f.layers.end() || stage < 0 || stage >= 15) return;
+  if (stage >= 8 && it->second != 0) return;
+  if (x.scalar_type() != (stage == 14 ? torch::kInt32 : torch::kBFloat16) ||
+      !x.is_contiguous() || x.dim() < 2 || x.size(0) < 3 || x.size(0) > 39 ||
+      x.size(0) % 3 != 0) {
     LOG_FIRST_N(WARNING, 4)
         << "[QWEN4_STAGE_DIAG] unsupported stage=" << stage
         << " shape=" << x.sizes() << " dtype=" << x.scalar_type()
@@ -151,6 +212,19 @@ void trace_qwen4_stage(const void* module, const torch::Tensor& x, int stage) {
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
   if (stage == 0 && it->second == 0)
     qwen4_trace_step<<<1, 1, 0, stream>>>(f.step, f.device, x.size(0) / 3);
+  constexpr int slots[] = {0, -1, 6, -1, -1, 7, -1, -1, 1, 2, 3, 5, 4, 8, 9};
+  if (it->second == 0 && slots[stage] >= 0) {
+    qwen4_trace_hc<<<x.size(0), 256, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(x.data_ptr()),
+        x.size(0),
+        x.numel() / x.size(0),
+        stage,
+        slots[stage],
+        f.step,
+        f.device);
+    CHECK_EQ(musaGetLastError(), musaSuccess);
+  }
+  if (stage >= 8) return;
   qwen4_trace_stage_kernel<<<x.size(0), 256, 0, stream>>>(
       reinterpret_cast<const uint16_t*>(x.data_ptr()),
       x.size(0),
