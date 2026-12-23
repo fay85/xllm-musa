@@ -1348,11 +1348,17 @@ PrefillLayerwiseLayout build_prefill_layerwise_layout(
   // The busiest circular window (wrapping from the tail layers of one batch
   // into the leading layers of the next batch) determines how many banks each
   // kind needs so cross-batch overlap also maintains a full reuse_window gap.
+  int64_t total_linear_layers = 0;
   for (int64_t layer = 0; layer < layers; ++layer) {
-    layout.layer_is_linear[static_cast<size_t>(layer)] =
+    const bool is_linear =
         enable_linear_attention &&
         is_linear_attention_layer(layer, full_attention_interval, layer_types);
+    layout.layer_is_linear[static_cast<size_t>(layer)] = is_linear ? 1 : 0;
+    if (is_linear) {
+      ++total_linear_layers;
+    }
   }
+  const int64_t total_full_layers = layers - total_linear_layers;
   const int64_t window = std::min<int64_t>(reuse_window, layers);
   int64_t linear_in_window = 0;
   for (int64_t step = 0; step < layers + window - 1; ++step) {
@@ -1367,6 +1373,21 @@ PrefillLayerwiseLayout build_prefill_layerwise_layout(
           std::max(layout.physical_linear_buffers, linear_in_window);
       layout.physical_full_buffers =
           std::max(layout.physical_full_buffers, window - linear_in_window);
+    }
+  }
+  // When pipelined reuse is enabled (reuse_window >= 2), guarantee at least
+  // two physical buffers (double buffering) for every attention kind that has
+  // at least two layers in the model. Sparse attention kinds (e.g. DSA layers
+  // in a 3 KDA + 1 DSA schedule with reuse_window=4) otherwise collapse to one
+  // bank and serialize H2D prefetch/chunk-continuation against D2H/PD PUSH.
+  if (reuse_window >= 2) {
+    if (total_full_layers >= 2) {
+      layout.physical_full_buffers =
+          std::max<int64_t>(layout.physical_full_buffers, 2);
+    }
+    if (total_linear_layers >= 2) {
+      layout.physical_linear_buffers =
+          std::max<int64_t>(layout.physical_linear_buffers, 2);
     }
   }
   std::vector<int64_t> last_full_owner(

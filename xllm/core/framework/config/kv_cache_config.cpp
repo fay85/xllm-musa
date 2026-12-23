@@ -77,7 +77,9 @@ DEFINE_int32(
     0,
     "Minimum distance in model layers between successive uses of the same "
     "device KV buffer in one forward. The peak count of each attention kind "
-    "in a window determines how many buffers it gets. 0 disables offload; "
+    "in a window determines how many buffers it gets (at least 2 when "
+    "reuse_window >= 2 and the model has at least 2 layers of that kind). 0 "
+    "disables offload; "
     "positive values require task=generate, NPU TORCH PREFILL-only/PUSH on "
     "glm_moe_dsa, glm5_next, or glm5_3_flash. Each DP replica has its own "
     "Host KV pool. KV split "

@@ -2054,16 +2054,47 @@ TEST(KVCacheEstimationTest,
 
   // Circular wrap-around window [8, 0, 1, 2] contains 4 consecutive linear
   // layers across the batch boundary, so 4 linear buffers preserve the full
-  // reuse_window=4 gap during cross-batch overlap.
+  // reuse_window=4 gap during cross-batch overlap. Full layers appear only
+  // once per 4-layer window, but reuse_window >= 2 with >= 2 full layers still
+  // allocates 2 full buffers for double-buffered H2D/compute/D2H overlap.
   EXPECT_EQ(layout.physical_linear_buffers, 4);
-  EXPECT_EQ(layout.physical_full_buffers, 1);
-  EXPECT_EQ(layout.physical_index_buffers, 1);
+  EXPECT_EQ(layout.physical_full_buffers, 2);
+  EXPECT_EQ(layout.physical_index_buffers, 2);
   EXPECT_EQ(layout.buffer_index,
-            (std::vector<int64_t>{0, 1, 2, 0, 3, 0, 1, 0, 2}));
+            (std::vector<int64_t>{0, 1, 2, 0, 3, 0, 1, 1, 2}));
   EXPECT_EQ(layout.previous_owner_layer,
-            (std::vector<int64_t>{-1, -1, -1, -1, -1, 0, 1, 3, 2}));
+            (std::vector<int64_t>{-1, -1, -1, -1, -1, 0, 1, -1, 2}));
   EXPECT_EQ(layout.shared_layer_ordinal,
             (std::vector<int64_t>{-1, -1, -1, 0, -1, -1, -1, 1, -1}));
+
+  {
+    SCOPED_TRACE("single_layer_of_kind_stays_at_one_buffer");
+    const PrefillLayerwiseLayout single_full = build_prefill_layerwise_layout(
+        /*layers=*/5,
+        /*reuse_window=*/4,
+        /*enable_linear_attention=*/true,
+        /*full_attention_interval=*/4,
+        /*layer_types=*/{},
+        /*has_index_cache=*/true,
+        /*indexer_layer_mask=*/{false, false, false, true, false});
+    EXPECT_EQ(single_full.physical_linear_buffers, 4);
+    EXPECT_EQ(single_full.physical_full_buffers, 1);
+    EXPECT_EQ(single_full.physical_index_buffers, 1);
+  }
+  {
+    SCOPED_TRACE("reuse_window_one_keeps_single_bank_per_kind");
+    const PrefillLayerwiseLayout single_bank = build_prefill_layerwise_layout(
+        /*layers=*/9,
+        /*reuse_window=*/1,
+        /*enable_linear_attention=*/true,
+        /*full_attention_interval=*/4,
+        /*layer_types=*/{},
+        /*has_index_cache=*/true,
+        index_mask);
+    EXPECT_EQ(single_bank.physical_linear_buffers, 1);
+    EXPECT_EQ(single_bank.physical_full_buffers, 1);
+    EXPECT_EQ(single_bank.physical_index_buffers, 1);
+  }
 }
 
 TEST(KVCacheEstimationTest, PrefillLayerwiseLayoutUsesSlidingWindows) {
