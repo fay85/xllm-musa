@@ -380,6 +380,15 @@ TransferKVInfo build_step_transfer_info(
     step_mapping.remote_shared_num = full_mapping.remote_shared_num;
     if (block_type.value() == BlockType::LINEAR ||
         block_type.value() == BlockType::EMBEDDING) {
+      if (block_type.value() == BlockType::LINEAR &&
+          seq_len < sequence.num_tokens()) {
+        // Non-final prefill chunk: Decode only consumes the final recurrent
+        // linear state after the prompt finishes. Skipping intermediate LINEAR
+        // pushes avoids redundant RDMA transfers and prevents NPU/RDMA races on
+        // the shared linear state slot across overlapped prefill chunks.
+        info.mappings.emplace_back(std::move(step_mapping));
+        continue;
+      }
       const int32_t local_id = sequence.last_block_id(block_type.value());
       if (local_id < 0 || full_mapping.remote_ids.empty()) {
         info.mappings.emplace_back(std::move(step_mapping));

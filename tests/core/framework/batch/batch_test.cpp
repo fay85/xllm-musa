@@ -693,6 +693,90 @@ TEST(BatchInputBuilderTest, DSV4LaterChunkSkipsExpiredSWABlocks) {
             4u);
 }
 
+TEST(BatchInputBuilderTest,
+     LinearStateSkippedOnNonFinalPrefillChunkAndSentOnFinalChunk) {
+  BlockManager::Options options;
+  options.num_blocks(8).kv_block_size(16);
+  BlockManagerImpl manager(options);
+  std::vector<Block> kv_blocks = manager.allocate(4);
+  std::vector<Block> linear_blocks = manager.allocate(1);
+  const uint64_t linear_local_id = static_cast<uint64_t>(linear_blocks[0].id());
+  const std::vector<uint64_t> kv_ids = block_ids(kv_blocks);
+
+  Sequence sequence = make_basic_sequence(std::vector<int32_t>(50, 7),
+                                          /*index=*/0,
+                                          /*timing=*/nullptr,
+                                          /*request_id=*/"req_0");
+  sequence.kv_state().add_blocks(BlockType::KV, std::move(kv_blocks));
+  sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(linear_blocks));
+
+  TransferKVInfo full_info = make_info({100, 101, 102, 103}, BlockType::KV);
+  full_info.mappings.emplace_back(make_mapping(BlockType::LINEAR, {200}));
+
+  // Chunk 1 (non-final: seq_len=32 < num_tokens=50) pushes KV only, skipping
+  // intermediate LINEAR state.
+  const TransferKVInfo chunk1 =
+      build_transfer_input(full_info, &sequence, /*num_tokens=*/32);
+  expect_mapping(chunk1, BlockType::KV, {kv_ids[0], kv_ids[1]}, {100, 101});
+  expect_mapping(chunk1, BlockType::LINEAR, {}, {});
+
+  // Chunk 2 (final: seq_len=50 == num_tokens=50) pushes remaining KV + LINEAR.
+  sequence.kv_state().set_kv_cache_tokens_num(32);
+  const TransferKVInfo chunk2 =
+      build_transfer_input(full_info, &sequence, /*num_tokens=*/18);
+  expect_mapping(chunk2, BlockType::KV, {kv_ids[2], kv_ids[3]}, {102, 103});
+  expect_mapping(chunk2, BlockType::LINEAR, {linear_local_id}, {200});
+}
+
+TEST(BatchInputBuilderTest,
+     NonFinalChunkCoveredByRemoteSharedPrefixSkipsLinearAndTransfer) {
+  BlockManager::Options options;
+  options.num_blocks(8).kv_block_size(16);
+  BlockManagerImpl manager(options);
+  std::vector<Block> kv_blocks = manager.allocate(4);
+  std::vector<Block> linear_blocks = manager.allocate(1);
+  const uint64_t linear_local_id = static_cast<uint64_t>(linear_blocks[0].id());
+  const std::vector<uint64_t> kv_ids = block_ids(kv_blocks);
+
+  Sequence sequence = make_basic_sequence(std::vector<int32_t>(50, 7),
+                                          /*index=*/0,
+                                          /*timing=*/nullptr,
+                                          /*request_id=*/"req_0");
+  sequence.kv_state().add_blocks(BlockType::KV, std::move(kv_blocks));
+  sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(linear_blocks));
+
+  TransferKVInfo full_info = make_info({102, 103}, BlockType::KV);
+  full_info.mappings[0].remote_shared_num = 2;
+  full_info.mappings.emplace_back(make_mapping(BlockType::LINEAR, {200}));
+  sequence.kv_state().set_next_transfer_block_idx(2);
+  sequence.kv_state().transfer_kv_info() = full_info;
+
+  // Chunk 1 (seq_len=32 < 50): KV blocks 0..1 are already held by Decode
+  // (remote_shared_num=2) and LINEAR is skipped -> no transfer emitted at all.
+  const std::vector<Sequence*> sequences = {&sequence};
+  const std::vector<uint32_t> chunk1_budgets = {32};
+  const std::vector<torch::Tensor> embeddings;
+  const std::vector<MMData> mm_data;
+  BatchInputBuilder chunk1_builder(sequences,
+                                   chunk1_budgets,
+                                   embeddings,
+                                   mm_data,
+                                   /*swap_block_transfer_infos=*/nullptr,
+                                   /*batch_id=*/0,
+                                   /*args=*/nullptr,
+                                   BatchForwardType::PREFILL);
+  const ForwardInput chunk1_input = chunk1_builder.build_forward_input(
+      /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0);
+  EXPECT_TRUE(chunk1_input.transfer_kv_infos.empty());
+
+  // Chunk 2 (final: seq_len=50 == 50) transfers remaining KV + LINEAR once.
+  sequence.kv_state().set_kv_cache_tokens_num(32);
+  const TransferKVInfo chunk2 =
+      build_transfer_input(full_info, &sequence, /*num_tokens=*/18);
+  expect_mapping(chunk2, BlockType::KV, {kv_ids[2], kv_ids[3]}, {102, 103});
+  expect_mapping(chunk2, BlockType::LINEAR, {linear_local_id}, {200});
+}
+
 TEST(BatchInputBuilderTest, DSV4PartialBlockIsRepeatedOnNextChunk) {
   BlockManager::Options options;
   options.num_blocks(8).kv_block_size(16).block_type(BlockType::SWA);
