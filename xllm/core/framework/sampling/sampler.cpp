@@ -20,6 +20,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "common/global_flags.h"
 #include "core/framework/config/model_config.h"
@@ -275,13 +276,33 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
   // top_k<=32 and no top_p: sample inside the window. Full-vocab softmax and
   // cumsum only renormalize k finite logits. Scatter the window probs back so
   // MTP rejection still sees a dense distribution.
-  if (topk_window.values.defined() && params.all_random_sample &&
-      !params.logprobs) {
+  static const bool fast_sampling_musa = []() {
+    const char* env = std::getenv("XLLM_MUSA_FAST_SAMPLING");
+    return env == nullptr || env[0] != '0';
+  }();
+  if (topk_window.values.defined() && !params.logprobs &&
+      (params.all_random_sample || fast_sampling_musa)) {
     auto window_probs = torch::softmax(
         topk_window.values, /*dim=*/-1, /*dtype=*/torch::kFloat32);
-    auto picks = random_sample(window_probs);
-    auto next_tokens =
-        topk_window.indices.gather(/*dim=*/-1, picks.view({-1, 1})).view({-1});
+    torch::Tensor next_tokens;
+    if (params.all_random_sample) {
+      auto picks = random_sample(window_probs);
+      next_tokens =
+          topk_window.indices.gather(/*dim=*/-1, picks.view({-1, 1})).view({-1});
+    } else if (params.all_greedy_sample) {
+      auto picks = topk_window.values.argmax(/*dim=*/-1, /*keepdim=*/true);
+      next_tokens = topk_window.indices.gather(/*dim=*/-1, picks).view({-1});
+    } else {
+      auto r_picks = random_sample(window_probs);
+      auto g_picks = topk_window.values.argmax(/*dim=*/-1);
+      auto r_tok =
+          topk_window.indices.gather(/*dim=*/-1, r_picks.view({-1, 1}))
+              .view({-1});
+      auto g_tok =
+          topk_window.indices.gather(/*dim=*/-1, g_picks.view({-1, 1}))
+              .view({-1});
+      next_tokens = torch::where(params.do_sample, r_tok, g_tok);
+    }
     if (params.return_probs) {
       auto probs = torch::zeros({sample_logits.size(0), sample_logits.size(1)},
                                 torch::TensorOptions()
@@ -290,6 +311,10 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
       probs.scatter_(
           /*dim=*/-1, /*index=*/topk_window.indices, /*src=*/window_probs);
       output.probs = probs;
+    }
+    if (fast_sampling_musa && !use_sample_indices) {
+      output.topk_values = topk_window.values;
+      output.topk_indices = topk_window.indices;
     }
     output.next_tokens = next_tokens.to(torch::kLong);
     return output;

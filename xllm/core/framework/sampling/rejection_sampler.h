@@ -41,7 +41,9 @@ class RejectionSampler final {
   SampleOutput forward(const DraftProposal& draft_proposal,
                        const torch::Tensor& target_logits,
                        const torch::Tensor& bonus_token_ids,
-                       bool mask_out_rejected_tokens = false) const;
+                       bool mask_out_rejected_tokens = false,
+                       const torch::Tensor& target_topk_values = {},
+                       const torch::Tensor& target_topk_indices = {}) const;
 
   // build mask from accepted matrix
   // for example: [[1, 1, 0, 1],   ->   [[1, 1, 1, 0, 0],

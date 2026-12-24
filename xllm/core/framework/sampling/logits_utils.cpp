@@ -21,6 +21,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -142,7 +143,22 @@ void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& top_k,
                        const torch::Tensor& top_p,
                        TopKSampleWindow* sample_window) {
-  if (temperatures.defined()) {
+  static const bool fast_sampling_musa = []() {
+    const char* env = std::getenv("XLLM_MUSA_FAST_SAMPLING");
+    return env == nullptr || env[0] != '0';
+  }();
+  bool defer_temperatures = false;
+#if defined(USE_MUSA)
+  if (fast_sampling_musa && temperatures.defined() && top_k.defined() &&
+      logits.scalar_type() == torch::kBFloat16) {
+    const int64_t hint = lookup_top_k_max_hint(top_k);
+    if (hint >= 1 && hint <= 64) {
+      defer_temperatures = true;
+    }
+  }
+#endif
+  // apply temperatures (deferred to the top-k window when T >= 0 preserves order)
+  if (temperatures.defined() && !defer_temperatures) {
     apply_temperatures(logits, temperatures);
   }
   if (!top_k.defined() && !top_p.defined()) {
@@ -191,6 +207,19 @@ void apply_top_k_top_p(torch::Tensor& logits,
     if (!sorted.defined()) {
       std::tie(sorted, idx) =
           logits.topk(k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
+    }
+    if (defer_temperatures) {
+      auto t = temperatures.unsqueeze(1).to(torch::kFloat32);
+      static thread_local torch::Tensor one_scalar_fp32;
+      if (!one_scalar_fp32.defined() ||
+          one_scalar_fp32.device() != t.device()) {
+        one_scalar_fp32 = torch::full(
+            {},
+            1.0f,
+            torch::TensorOptions().dtype(torch::kFloat32).device(t.device()));
+      }
+      t = torch::where(t == 0.0f, one_scalar_fp32, t);
+      sorted = sorted.to(torch::kFloat32).div(t);
     }
     if (top_k.defined()) {
       auto k_vals = top_k.clamp(1, vocab).unsqueeze(-1).to(torch::kLong);

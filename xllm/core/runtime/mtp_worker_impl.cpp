@@ -5582,6 +5582,8 @@ SampleOutput MTPWorkerImpl::validate(
   torch::Tensor target_next_tokens = target_output.sample_output.next_tokens;
   torch::Tensor target_logits;
   torch::Tensor target_embeddings = target_output.sample_output.embeddings;
+  torch::Tensor target_topk_values = target_output.sample_output.topk_values;
+  torch::Tensor target_topk_indices = target_output.sample_output.topk_indices;
   if (step_major_validate_layout) {
     target_next_tokens = target_next_tokens.view({num_val_tokens, batch_size})
                              .transpose(/*dim0=*/0, /*dim1=*/1)
@@ -5595,6 +5597,17 @@ SampleOutput MTPWorkerImpl::validate(
       target_embeddings =
           target_embeddings
               .view({num_val_tokens, batch_size, target_embeddings.size(-1)})
+              .permute({1, 0, 2})
+              .contiguous();
+    }
+    if (target_topk_values.defined() && target_topk_indices.defined()) {
+      const int64_t k = target_topk_values.size(-1);
+      target_topk_values =
+          target_topk_values.view({num_val_tokens, batch_size, k})
+              .permute({1, 0, 2})
+              .contiguous();
+      target_topk_indices =
+          target_topk_indices.view({num_val_tokens, batch_size, k})
               .permute({1, 0, 2})
               .contiguous();
     }
@@ -5665,13 +5678,21 @@ SampleOutput MTPWorkerImpl::validate(
     }
     DraftProposal validation_proposal(std::move(validation_draft_token_ids),
                                       draft_proposal.draft_probs());
+    ForwardOutput rejection_target_output = target_output;
+    if (target_filter_mask.defined()) {
+      rejection_target_output.sample_output.topk_values = torch::Tensor();
+      rejection_target_output.sample_output.topk_indices = torch::Tensor();
+    } else {
+      rejection_target_output.sample_output.topk_values = target_topk_values;
+      rejection_target_output.sample_output.topk_indices = target_topk_indices;
+    }
     sample_output = spec_verify::run_rejection_sampling(
         {.do_sample = sampling_params.do_sample,
          .all_random_sample = sampling_params.all_random_sample,
          .all_greedy_sample = sampling_params.all_greedy_sample},
         validation_proposal,
         target_logits,
-        target_output,
+        rejection_target_output,
         bonus_token_ids,
         enable_fused_kernel_);
 

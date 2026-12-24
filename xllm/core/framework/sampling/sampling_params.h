@@ -202,6 +202,11 @@ struct SampleOutput {
   // [num_seq, ...] FloatTensor
   torch::Tensor probs;
 
+  // Optional sparse top-k window [num_seq, k] saved on MUSA so
+  // RejectionSampler can avoid full-vocab softmax when non-topk entries are -inf.
+  torch::Tensor topk_values;
+  torch::Tensor topk_indices;
+
   // [num_seq, ...] FloatTensor
   torch::Tensor logprobs;
 

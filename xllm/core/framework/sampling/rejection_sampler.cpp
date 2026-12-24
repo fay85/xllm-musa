@@ -238,10 +238,13 @@ RejectionSampler::RejectionSampler(const torch::Tensor& do_sample,
   do_sample_ = do_sample.unsqueeze(/*dim=*/-1);
 }
 
-SampleOutput RejectionSampler::forward(const DraftProposal& draft_proposal,
-                                       const torch::Tensor& target_logits,
-                                       const torch::Tensor& bonus_token_ids,
-                                       bool mask_out_rejected_tokens) const {
+SampleOutput RejectionSampler::forward(
+    const DraftProposal& draft_proposal,
+    const torch::Tensor& target_logits,
+    const torch::Tensor& bonus_token_ids,
+    bool mask_out_rejected_tokens,
+    const torch::Tensor& target_topk_values,
+    const torch::Tensor& target_topk_indices) const {
   const int64_t expected_batch_size = do_sample_.size(0);
   const int64_t expected_vocab_size = target_logits.size(-1);
   const int64_t expected_n_spec = target_logits.size(1) - 1;
@@ -265,6 +268,95 @@ SampleOutput RejectionSampler::forward(const DraftProposal& draft_proposal,
         /*expected_num_speculative_tokens=*/expected_n_spec);
   }
   const torch::Tensor& draft_token_ids = draft_proposal.token_ids();
+
+  // Sparse top-k fast path: when all non-topk logits are -inf, softmax and
+  // rejection sampling over the [B, S, K] window are mathematically identical
+  // to dense [B, S, V] without allocating/scanning 28 MB FP32 tensors.
+  const std::optional<torch::Tensor>& opt_draft_probs =
+      draft_proposal.draft_probs();
+  const bool can_use_sparse_target =
+      !logprobs_ && target_topk_values.defined() &&
+      target_topk_indices.defined() && target_topk_values.dim() == 3 &&
+      target_topk_indices.dim() == 3 &&
+      target_topk_values.size(0) == expected_batch_size &&
+      target_topk_values.size(1) == expected_n_spec + 1 &&
+      target_topk_values.sizes() == target_topk_indices.sizes() &&
+      (!opt_draft_probs.has_value() ||
+       is_packed_sparse_draft_probs(*opt_draft_probs, expected_vocab_size));
+  if (can_use_sparse_target) {
+    const torch::Tensor t_vals = target_topk_values.slice(
+        /*dim=*/1, /*start=*/0, /*end=*/expected_n_spec);
+    const torch::Tensor t_idx = target_topk_indices.slice(
+        /*dim=*/1, /*start=*/0, /*end=*/expected_n_spec);
+    torch::Tensor accepted_token_ids;
+    torch::Tensor masked_accepted_token_ids;
+    auto sparse_greedy = [&]() -> std::tuple<torch::Tensor, torch::Tensor> {
+      auto picks = t_vals.argmax(/*dim=*/-1, /*keepdim=*/true);
+      auto target_ids = t_idx.gather(/*dim=*/-1, picks).squeeze(/*dim=*/-1);
+      return greedy_sample_from_token_ids(
+          draft_token_ids, target_ids, bonus_token_ids, mask_out_rejected_tokens);
+    };
+    auto sparse_random = [&]() -> std::tuple<torch::Tensor, torch::Tensor> {
+      const auto t_probs =
+          torch::softmax(t_vals, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+      const auto match = (t_idx == draft_token_ids.unsqueeze(/*dim=*/-1));
+      const auto selected_target_probs =
+          (t_probs * match.to(torch::kFloat32)).sum(/*dim=*/-1);
+      torch::Tensor acceptance_probs;
+      torch::Tensor recovered_probs;
+      if (opt_draft_probs.has_value()) {
+        const torch::Tensor& packed = *opt_draft_probs;
+        const int64_t kd = (packed.size(-1) - 1) / 2;
+        const auto selected_draft_probs = packed.select(/*dim=*/-1, /*index=*/0);
+        acceptance_probs =
+            selected_target_probs / selected_draft_probs.clamp_min(1e-12f);
+        const auto cand_ids =
+            packed.narrow(/*dim=*/-1, /*start=*/1, /*length=*/kd)
+                .to(torch::kLong);
+        const auto cand_probs =
+            packed.narrow(/*dim=*/-1, /*start=*/1 + kd, /*length=*/kd);
+        const auto cand_match =
+            (t_idx.unsqueeze(/*dim=*/-1) == cand_ids.unsqueeze(/*dim=*/-2));
+        const auto aligned_draft =
+            (cand_match.to(torch::kFloat32) * cand_probs.unsqueeze(/*dim=*/-2))
+                .sum(/*dim=*/-1);
+        recovered_probs = (t_probs - aligned_draft).clamp_min_(0.0f);
+      } else {
+        acceptance_probs = selected_target_probs;
+        recovered_probs = t_probs.masked_fill(match, 0.0f);
+      }
+      const auto uniform_rand =
+          torch::rand(draft_token_ids.sizes(), t_probs.options());
+      const auto accepted = (uniform_rand < acceptance_probs);
+      const auto pick =
+          Sampler::random_sample(normalize_recovered_probs(recovered_probs));
+      const auto recovered_token_ids =
+          t_idx.gather(/*dim=*/-1, pick.unsqueeze(/*dim=*/-1))
+              .squeeze(/*dim=*/-1);
+      return finalize_random_sample(accepted,
+                                    recovered_token_ids,
+                                    draft_token_ids,
+                                    bonus_token_ids,
+                                    mask_out_rejected_tokens);
+    };
+    if (all_greedy_sample_) {
+      std::tie(accepted_token_ids, masked_accepted_token_ids) = sparse_greedy();
+    } else if (all_random_sample_) {
+      std::tie(accepted_token_ids, masked_accepted_token_ids) = sparse_random();
+    } else {
+      auto [random, masked_random] = sparse_random();
+      auto [greedy, masked_greedy] = sparse_greedy();
+      accepted_token_ids = torch::where(do_sample_, random, greedy);
+      if (mask_out_rejected_tokens) {
+        masked_accepted_token_ids =
+            torch::where(do_sample_, masked_random, masked_greedy);
+      }
+    }
+    SampleOutput out;
+    out.next_tokens =
+        mask_out_rejected_tokens ? masked_accepted_token_ids : accepted_token_ids;
+    return out;
+  }
 
   // The bonus row is sampled by the target worker and does not participate in
   // random rejection sampling, so drop it before scoring draft positions.

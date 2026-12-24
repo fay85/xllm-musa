@@ -36,11 +36,31 @@ SampleOutput run_rejection_sampling(const SamplerPolicy& policy,
                                          target_output.max_top_logprobs,
                                          enable_fused_kernel);
 
+  torch::Tensor topk_values;
+  torch::Tensor topk_indices;
+  const auto& t_so = target_output.sample_output;
+  if (!target_output.logprobs && t_so.topk_values.defined() &&
+      t_so.topk_indices.defined()) {
+    const int64_t b = target_logits.size(0);
+    const int64_t v = target_logits.size(1);
+    if (t_so.topk_values.dim() == 3 && t_so.topk_values.size(0) == b &&
+        t_so.topk_values.size(1) == v) {
+      topk_values = t_so.topk_values;
+      topk_indices = t_so.topk_indices;
+    } else if (t_so.topk_values.dim() == 2 &&
+               t_so.topk_values.size(0) == b * v) {
+      const int64_t k = t_so.topk_values.size(1);
+      topk_values = t_so.topk_values.view({b, v, k});
+      topk_indices = t_so.topk_indices.view({b, v, k});
+    }
+  }
   SampleOutput sample_output =
       rejection_sampler->forward(draft_proposal.coerce_to(bonus_token_ids),
                                  target_logits,
                                  bonus_token_ids,
-                                 /*mask_out_rejected_tokens=*/true);
+                                 /*mask_out_rejected_tokens=*/true,
+                                 topk_values,
+                                 topk_indices);
 
   const torch::Tensor& embeddings = target_output.sample_output.embeddings;
   sample_output.embeddings = embeddings.view(

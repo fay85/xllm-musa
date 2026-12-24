@@ -171,9 +171,64 @@ __global__ void __launch_bounds__(kThreads)
   const __mt_bfloat16* row_logits = logits + row * row_stride;
   TopKList list;
   init_list(list);
-  for (int32_t i = begin + static_cast<int32_t>(threadIdx.x); i < end;
-       i += kThreads) {
-    insert(list, __bfloat162float(row_logits[i]), i);
+  const int32_t count = end - begin;
+  const uint16_t* chunk_bits =
+      reinterpret_cast<const uint16_t*>(row_logits + begin);
+  if (count > 0 && (reinterpret_cast<uintptr_t>(chunk_bits) & 15u) == 0u &&
+      (count & 7) == 0) {
+    const int32_t vec_count = count >> 3;
+    const uint4* vec_in = reinterpret_cast<const uint4*>(chunk_bits);
+    uint16_t tail_key = 0u;
+    for (int32_t v = static_cast<int32_t>(threadIdx.x); v < vec_count;
+         v += kThreads) {
+      const uint4 raw = vec_in[v];
+      const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+      const int32_t col_base = begin + (v << 3);
+#pragma unroll
+      for (int32_t j = 0; j < 4; ++j) {
+        const uint16_t b0 = static_cast<uint16_t>(w[j] & 0xffffu);
+        const uint16_t b1 = static_cast<uint16_t>(w[j] >> 16);
+        const uint16_t k0 = ((b0 & 0x7f80u) == 0x7f80u && (b0 & 0x007fu) != 0u)
+                                ? 0xffffu
+                                : ((b0 & 0x8000u)
+                                       ? static_cast<uint16_t>(~b0)
+                                       : static_cast<uint16_t>(b0 ^ 0x8000u));
+        if (k0 >= tail_key) {
+          insert(list,
+                 __uint_as_float(static_cast<uint32_t>(b0) << 16),
+                 col_base + 2 * j);
+          const uint16_t tb = static_cast<uint16_t>(
+              __float_as_uint(list.values[kMaxTopK - 1]) >> 16);
+          tail_key = ((tb & 0x7f80u) == 0x7f80u && (tb & 0x007fu) != 0u)
+                         ? 0xffffu
+                         : ((tb & 0x8000u)
+                                ? static_cast<uint16_t>(~tb)
+                                : static_cast<uint16_t>(tb ^ 0x8000u));
+        }
+        const uint16_t k1 = ((b1 & 0x7f80u) == 0x7f80u && (b1 & 0x007fu) != 0u)
+                                ? 0xffffu
+                                : ((b1 & 0x8000u)
+                                       ? static_cast<uint16_t>(~b1)
+                                       : static_cast<uint16_t>(b1 ^ 0x8000u));
+        if (k1 >= tail_key) {
+          insert(list,
+                 __uint_as_float(static_cast<uint32_t>(b1) << 16),
+                 col_base + 2 * j + 1);
+          const uint16_t tb = static_cast<uint16_t>(
+              __float_as_uint(list.values[kMaxTopK - 1]) >> 16);
+          tail_key = ((tb & 0x7f80u) == 0x7f80u && (tb & 0x007fu) != 0u)
+                         ? 0xffffu
+                         : ((tb & 0x8000u)
+                                ? static_cast<uint16_t>(~tb)
+                                : static_cast<uint16_t>(tb ^ 0x8000u));
+        }
+      }
+    }
+  } else {
+    for (int32_t i = begin + static_cast<int32_t>(threadIdx.x); i < end;
+         i += kThreads) {
+      insert(list, __bfloat162float(row_logits[i]), i);
+    }
   }
   select_block_top_k(
       list,
@@ -386,12 +441,24 @@ __device__ __forceinline__ void find_kth_key_2pass(const uint16_t* s_keys,
                                                    uint32_t* hist,
                                                    uint16_t* kth_key,
                                                    int32_t* eq_budget) {
+  __shared__ uint32_t warp_hist[8][256];
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  hist[tid] = 0u;
+  const int32_t warp = tid >> 5;
+#pragma unroll
+  for (int32_t w = 0; w < 8; ++w) {
+    warp_hist[w][tid] = 0u;
+  }
   __syncthreads();
   for (int32_t i = tid; i < count; i += 256) {
-    atomicAdd(&hist[s_keys[i] >> 8], 1u);
+    atomicAdd(&warp_hist[warp][s_keys[i] >> 8], 1u);
   }
+  __syncthreads();
+  uint32_t hsum = 0u;
+#pragma unroll
+  for (int32_t w = 0; w < 8; ++w) {
+    hsum += warp_hist[w][tid];
+  }
+  hist[tid] = hsum;
   __syncthreads();
   __shared__ int32_t s_hi;
   __shared__ int32_t s_need;
@@ -412,15 +479,25 @@ __device__ __forceinline__ void find_kth_key_2pass(const uint16_t* s_keys,
     s_hi = hi;
   }
   __syncthreads();
-  hist[tid] = 0u;
+#pragma unroll
+  for (int32_t w = 0; w < 8; ++w) {
+    warp_hist[w][tid] = 0u;
+  }
   __syncthreads();
   const uint32_t target_hi = static_cast<uint32_t>(s_hi);
   for (int32_t i = tid; i < count; i += 256) {
     const uint16_t key = s_keys[i];
     if ((key >> 8) == target_hi) {
-      atomicAdd(&hist[key & 0xffu], 1u);
+      atomicAdd(&warp_hist[warp][key & 0xffu], 1u);
     }
   }
+  __syncthreads();
+  uint32_t lsum = 0u;
+#pragma unroll
+  for (int32_t w = 0; w < 8; ++w) {
+    lsum += warp_hist[w][tid];
+  }
+  hist[tid] = lsum;
   __syncthreads();
   if (tid == 0) {
     int32_t acc = 0;
