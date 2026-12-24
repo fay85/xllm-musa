@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "jinja_chat_template.h"
 
+#include "framework/chat_template/qwen4_segments.h"
+
 #include <glog/logging.h>
 #include <unistd.h>
 
@@ -187,6 +189,17 @@ std::optional<std::string> JinjaChatTemplate::apply(
   }
   // apply the template
   return apply(messages_json, tools_json, chat_template_kwargs);
+}
+
+std::optional<std::vector<ChatSegment>> JinjaChatTemplate::apply_segments(
+    const ChatMessages& messages,
+    const std::vector<xllm::JsonTool>& json_tools,
+    const nlohmann::ordered_json& chat_template_kwargs) const {
+  if (!qwen4_detail::is_qwen4_chat_template(args_.chat_template())) {
+    return std::nullopt;
+  }
+  return qwen4_detail::build_qwen4_segments(
+      messages, json_tools, chat_template_kwargs, /*add_generation_prompt=*/true);
 }
 
 std::optional<std::string> JinjaChatTemplate::apply(

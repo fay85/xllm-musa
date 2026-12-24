@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/framework/config/multimodal_config.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "framework/chat_template/qwen4_segments.h"
 #include "core/framework/multimodal/mm_input.h"
 #if defined(USE_MUSA)
 #include "core/framework/sampling/qwen4_tool_declarations.h"
@@ -436,6 +437,7 @@ std::shared_ptr<Request> VLMRequestFactory::create(
 
   Timer timer;
   std::optional<std::string> prompt;
+  std::optional<std::vector<ChatSegment>> segments;
   if (use_prompt_as_is) {
     // The request hands in a final prompt that is already assembled with
     // the chat template; reuse it as-is to avoid double assembly.
@@ -452,12 +454,18 @@ std::shared_ptr<Request> VLMRequestFactory::create(
     // the CTC region follows --use_ctc, so the rendered prompt and the
     // embedding injection cannot disagree. A request kwarg of the same name
     // is overridden on purpose.
-    nlohmann::json chat_template_kwargs = sp.chat_template_kwargs;
+    nlohmann::ordered_json chat_template_kwargs = sp.chat_template_kwargs;
     if (model_args_->audio_token_id() != 0) {
       chat_template_kwargs["use_ctc"] =
           MultimodalConfig::get_instance().use_ctc();
     }
-    prompt = chat_template_->apply(messages, sp.tools, chat_template_kwargs);
+    segments =
+        chat_template_->apply_segments(messages, sp.tools, chat_template_kwargs);
+    if (segments.has_value()) {
+      prompt = qwen4_detail::join_segments_text(*segments);
+    } else {
+      prompt = chat_template_->apply(messages, sp.tools, chat_template_kwargs);
+    }
   }
   if (!prompt.has_value()) {
     std::string error_message = "Failed to construct prompt from messages";
@@ -471,12 +479,42 @@ std::shared_ptr<Request> VLMRequestFactory::create(
   // <|image_pad|> per image) with LRU caching and expand visual token spans in
   // vector memory instead of duplicating thousands of "<|image_pad|>" strings.
   if (model_args_->audio_token_id() == 0 && !prompt->empty()) {
-    const XXH3Key prompt_key = hash_string(*prompt);
+    std::string key_material;
+    if (segments.has_value()) {
+      key_material.reserve(prompt->size() + segments->size() * 8 + 1);
+      key_material.push_back('S');
+      qwen4_detail::append_segments_cache_key(*segments, &key_material);
+    }
+    const XXH3Key prompt_key =
+        hash_string(segments.has_value() ? key_material : *prompt);
     std::optional<std::vector<int32_t>> base_tokens =
         CompactPromptTokenCache::instance().lookup(prompt_key);
     if (!base_tokens.has_value()) {
       std::vector<int32_t> encoded;
-      if (tokenizer_->encode(*prompt, &encoded) && !encoded.empty()) {
+      bool ok = false;
+      if (segments.has_value()) {
+        ok = true;
+        std::vector<int32_t> seg_ids;
+        for (const auto& seg : *segments) {
+          if (seg.text.empty()) {
+            continue;
+          }
+          seg_ids.clear();
+          const bool seg_ok = seg.allow_special
+                                  ? tokenizer_->encode(seg.text,
+                                                       &seg_ids,
+                                                       /*add_special_tokens=*/false)
+                                  : tokenizer_->encode_plain(seg.text, &seg_ids);
+          if (!seg_ok) {
+            ok = false;
+            break;
+          }
+          encoded.insert(encoded.end(), seg_ids.begin(), seg_ids.end());
+        }
+      } else {
+        ok = tokenizer_->encode(*prompt, &encoded);
+      }
+      if (ok && !encoded.empty()) {
         CompactPromptTokenCache::instance().insert(prompt_key, encoded);
         base_tokens = std::move(encoded);
       }

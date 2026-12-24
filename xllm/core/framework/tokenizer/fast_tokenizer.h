@@ -16,6 +16,8 @@ limitations under the License.
 
 #pragma once
 
+#include <mutex>
+
 #include "tokenizer.h"
 #include "tokenizer_args.h"
 #include "tokenizers/tokenizers.h"
@@ -32,6 +34,9 @@ class FastTokenizer : public Tokenizer {
               std::vector<int32_t>* ids,
               bool add_special_tokens = true) const override;
 
+  bool encode_plain(const std::string_view& text,
+                    std::vector<int32_t>* ids) const override;
+
   std::string decode(const Slice<int32_t>& ids,
                      bool skip_special_tokens) const override;
 
@@ -47,12 +52,16 @@ class FastTokenizer : public Tokenizer {
   std::unique_ptr<Tokenizer> clone() const override;
 
  private:
+  void ensure_plain_handle() const;
   std::string decode_span(const Slice<int32_t>& ids,
                           bool skip_special_tokens) const;
   std::vector<SpecialToken> visible_special_tokens_;
   TokenizerArgs tokenizer_args_;
   bool byte_level_decoder_ = false;
   TokenizerHandle handle_ = nullptr;
+  mutable std::once_flag plain_init_once_;
+  mutable TokenizerHandle plain_handle_ = nullptr;
+  mutable bool plain_uses_handle_ = false;
 };
 
 }  // namespace xllm

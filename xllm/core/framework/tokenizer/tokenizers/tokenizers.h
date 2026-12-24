@@ -17,6 +17,8 @@ typedef struct {
   size_t len;
 } TokenizerEncodeResult;
 
+TokenizerHandle tokenizers_new_from_str(const char* data, size_t len);
+
 TokenizerHandle tokenizers_new_from_path(const char* path);
 
 void tokenizers_encode(TokenizerHandle handle,

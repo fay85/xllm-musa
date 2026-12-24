@@ -36,6 +36,11 @@ bool TokenizerProxy::encode(const std::string_view& text,
   return get_tls_tokenizer()->encode(text, ids, add_special_tokens);
 }
 
+bool TokenizerProxy::encode_plain(const std::string_view& text,
+                                  std::vector<int32_t>* ids) const {
+  return get_tls_tokenizer()->encode_plain(text, ids);
+}
+
 bool TokenizerProxy::encode(int64_t item_id,
                             std::vector<int32_t>* token_ids) const {
   return get_tls_tokenizer()->encode(item_id, token_ids);

@@ -17,12 +17,14 @@ limitations under the License.
 #include "fast_tokenizer.h"
 
 #include <glog/logging.h>
+#include <sys/stat.h>
 
 #include <cstdint>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string_view>
+#include <unordered_map>
 
 namespace xllm {
 
@@ -174,7 +176,81 @@ std::unique_ptr<Tokenizer> FastTokenizer::clone() const {
   return std::make_unique<FastTokenizer>(tokenizer_args_);
 }
 
-FastTokenizer::~FastTokenizer() { tokenizers_free(handle_); }
+namespace {
+
+std::optional<std::string> get_plain_tokenizer_json(const std::string& path) {
+  struct stat st {};
+  std::string cache_key = path;
+  if (::stat(path.c_str(), &st) == 0) {
+    cache_key.push_back('|');
+    cache_key.append(std::to_string(st.st_size));
+    cache_key.push_back('|');
+    cache_key.append(std::to_string(st.st_mtim.tv_sec));
+    cache_key.push_back('|');
+    cache_key.append(std::to_string(st.st_mtim.tv_nsec));
+  }
+  static std::mutex cache_mu;
+  static std::unordered_map<std::string, std::optional<std::string>> cache;
+  {
+    std::lock_guard<std::mutex> lock(cache_mu);
+    auto it = cache.find(cache_key);
+    if (it != cache.end()) {
+      return it->second;
+    }
+  }
+  std::ifstream input(path);
+  CHECK(input.is_open()) << "Failed to open tokenizer json: " << path;
+  nlohmann::json parsed = nlohmann::json::parse(input, nullptr, false);
+  CHECK(!parsed.is_discarded() && parsed.is_object())
+      << "Failed to parse tokenizer json: " << path;
+  std::optional<std::string> stripped;
+  const auto added = parsed.find("added_tokens");
+  if (added != parsed.end() && added->is_array() && !added->empty()) {
+    parsed["added_tokens"] = nlohmann::json::array();
+    stripped = parsed.dump();
+  }
+  std::lock_guard<std::mutex> lock(cache_mu);
+  auto [it, inserted] = cache.emplace(std::move(cache_key), std::move(stripped));
+  return it->second;
+}
+
+}  // namespace
+
+FastTokenizer::~FastTokenizer() {
+  if (plain_handle_ != nullptr) {
+    tokenizers_free(plain_handle_);
+  }
+  tokenizers_free(handle_);
+}
+
+void FastTokenizer::ensure_plain_handle() const {
+  std::call_once(plain_init_once_, [this]() {
+    const std::optional<std::string> stripped =
+        get_plain_tokenizer_json(tokenizer_args_.vocab_file());
+    if (!stripped.has_value()) {
+      plain_uses_handle_ = true;
+      return;
+    }
+    plain_handle_ =
+        tokenizers_new_from_str(stripped->data(), stripped->size());
+    CHECK(plain_handle_ != nullptr)
+        << "Failed to build plain tokenizer from: "
+        << tokenizer_args_.vocab_file();
+  });
+}
+
+bool FastTokenizer::encode_plain(const std::string_view& text,
+                                 std::vector<int32_t>* ids) const {
+  ensure_plain_handle();
+  const TokenizerHandle target = plain_uses_handle_ ? handle_ : plain_handle_;
+  TokenizerEncodeResult result{nullptr, 0};
+  tokenizers_encode(target, text.data(), text.size(), 0, &result);
+  ids->assign(result.token_ids, result.token_ids + result.len);
+  if (result.token_ids != nullptr && result.len > 0) {
+    tokenizers_free_encode_results(&result, 1);
+  }
+  return true;
+}
 
 namespace {
 // Helper function to add a special token to the beginning or end of ids

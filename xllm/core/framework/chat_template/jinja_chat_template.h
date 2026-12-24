@@ -41,6 +41,11 @@ class JinjaChatTemplate : public ChatTemplate {
       const std::vector<xllm::JsonTool>& json_tools,
       const nlohmann::ordered_json& chat_template_kwargs) const override;
 
+  std::optional<std::vector<ChatSegment>> apply_segments(
+      const ChatMessages& messages,
+      const std::vector<xllm::JsonTool>& json_tools,
+      const nlohmann::ordered_json& chat_template_kwargs) const override;
+
  protected:
   // apply the template to the values in the json object
   std::optional<std::string> apply(nlohmann::ordered_json& messages) const;

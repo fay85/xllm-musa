@@ -29,6 +29,9 @@ class TokenizerProxy : public Tokenizer {
               std::vector<int32_t>* ids,
               bool add_special_tokens = true) const override;
 
+  bool encode_plain(const std::string_view& text,
+                    std::vector<int32_t>* ids) const override;
+
   bool encode(int64_t item_id, std::vector<int32_t>* token_ids) const override;
 
   std::string decode(const Slice<int32_t>& ids,

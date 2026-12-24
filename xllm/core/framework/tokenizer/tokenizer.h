@@ -35,6 +35,12 @@ class Tokenizer {
     return false;
   }
 
+  // Encodes data text without matching added/special token strings.
+  virtual bool encode_plain(const std::string_view& text,
+                            std::vector<int32_t>* ids) const {
+    return encode(text, ids, /*add_special_tokens=*/false);
+  }
+
   virtual bool batch_encode(const std::vector<std::string>& texts,
                             std::vector<std::vector<int32_t>>* ids) const {
     for (const auto& text : texts) {

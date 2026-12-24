@@ -36,6 +36,11 @@ enum class ChatTemplateGenerationMode : uint8_t {
   UNKNOWN = 2,
 };
 
+struct ChatSegment {
+  std::string text;
+  bool allow_special = false;
+};
+
 struct ChatTemplateRenderResult final {
   std::string prompt;
   ChatTemplateGenerationMode generation_mode =
@@ -53,6 +58,13 @@ class ChatTemplate {
       const ChatMessages& messages,
       const std::vector<xllm::JsonTool>& json_tools,
       const nlohmann::ordered_json& chat_template_kwargs) const = 0;
+
+  virtual std::optional<std::vector<ChatSegment>> apply_segments(
+      const ChatMessages& messages,
+      const std::vector<xllm::JsonTool>& json_tools,
+      const nlohmann::ordered_json& chat_template_kwargs) const {
+    return std::nullopt;
+  }
 
   std::optional<ChatTemplateRenderResult> apply_with_generation_mode(
       const ChatMessages& messages,

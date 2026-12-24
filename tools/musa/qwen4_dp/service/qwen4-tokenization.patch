@@ -1,0 +1,979 @@
+--- a/xllm_service/chat_template/chat_template.h
++++ b/xllm_service/chat_template/chat_template.h
+@@ -27,6 +27,11 @@
+ struct Message;
+ using ChatMessages = std::vector<Message>;
+ 
++struct ChatSegment {
++  std::string text;
++  bool allow_special = false;
++};
++
+ // Renders messages/tools into a prompt.
+ class ChatTemplate {
+  public:
+@@ -37,6 +42,16 @@
+       const std::vector<JsonTool>& json_tools,
+       const nlohmann::ordered_json& chat_template_kwargs) const = 0;
+ 
++  // Returns structured segments separating protocol scaffolding
++  // (allow_special=true) from data text (allow_special=false). Empty optional
++  // means the template does not implement segmented encoding.
++  virtual std::optional<std::vector<ChatSegment>> apply_segments(
++      const ChatMessages& messages,
++      const std::vector<JsonTool>& json_tools,
++      const nlohmann::ordered_json& chat_template_kwargs) const {
++    return std::nullopt;
++  }
++
+   // Whether the tokenizer should add special tokens when encoding the prompt.
+   virtual bool encode_add_special_tokens() const = 0;
+ };
+--- a/xllm_service/chat_template/jinja_chat_template.h
++++ b/xllm_service/chat_template/jinja_chat_template.h
+@@ -100,6 +100,11 @@
+       const std::vector<xllm_service::JsonTool>& json_tools,
+       const nlohmann::ordered_json& chat_template_kwargs) const override;
+ 
++  std::optional<std::vector<ChatSegment>> apply_segments(
++      const ChatMessages& messages,
++      const std::vector<xllm_service::JsonTool>& json_tools,
++      const nlohmann::ordered_json& chat_template_kwargs) const override;
++
+   // expose this function for testing
+   // apply the template to the values in the json object
+   std::optional<std::string> apply(nlohmann::ordered_json& messages) const;
+--- a/xllm_service/chat_template/jinja_chat_template.cpp
++++ b/xllm_service/chat_template/jinja_chat_template.cpp
+@@ -15,6 +15,8 @@
+ 
+ #include "jinja_chat_template.h"
+ 
++#include "chat_template/qwen4_segments.h"
++
+ #include <glog/logging.h>
+ #include <unistd.h>
+ 
+@@ -356,6 +358,17 @@
+   return prompt;
+ }
+ 
++std::optional<std::vector<ChatSegment>> JinjaChatTemplate::apply_segments(
++    const ChatMessages& messages,
++    const std::vector<xllm_service::JsonTool>& json_tools,
++    const nlohmann::ordered_json& chat_template_kwargs) const {
++  if (!qwen4_detail::is_qwen4_chat_template(args_.chat_template())) {
++    return std::nullopt;
++  }
++  return qwen4_detail::build_qwen4_segments(
++      messages, json_tools, chat_template_kwargs, /*add_generation_prompt=*/true);
++}
++
+ std::optional<std::string> JinjaChatTemplate::apply(
+     nlohmann::ordered_json& messages,
+     const nlohmann::ordered_json& tools) const {
+--- a/xllm_service/tokenizer/tokenizer.h
++++ b/xllm_service/tokenizer/tokenizer.h
+@@ -33,6 +33,12 @@
+                       std::vector<int32_t>* ids,
+                       bool add_special_tokens = true) const = 0;
+ 
++  // Encodes data text without matching added/special token strings.
++  virtual bool encode_plain(const std::string_view& text,
++                            std::vector<int32_t>* ids) const {
++    return encode(text, ids, /*add_special_tokens=*/false);
++  }
++
+   virtual std::string decode(const Slice<int32_t>& ids,
+                              bool skip_special_tokens) const = 0;
+ 
+--- a/xllm_service/tokenizer/fast_tokenizer.h
++++ b/xllm_service/tokenizer/fast_tokenizer.h
+@@ -16,6 +16,8 @@
+ 
+ #pragma once
+ 
++#include <mutex>
++
+ #include "tokenizer.h"
+ #include "tokenizers/tokenizers.h"
+ 
+@@ -31,6 +33,9 @@
+               std::vector<int32_t>* ids,
+               bool add_special_tokens = true) const override;
+ 
++  bool encode_plain(const std::string_view& text,
++                    std::vector<int32_t>* ids) const override;
++
+   std::string decode(const Slice<int32_t>& ids,
+                      bool skip_special_tokens) const override;
+ 
+@@ -44,9 +49,14 @@
+   std::unique_ptr<Tokenizer> clone() const override;
+ 
+  private:
++  void ensure_plain_handle() const;
++
+   std::string tokenizer_json_path_;
+ 
+   TokenizerHandle handle_ = nullptr;
++  mutable std::once_flag plain_init_once_;
++  mutable TokenizerHandle plain_handle_ = nullptr;
++  mutable bool plain_uses_handle_ = false;
+ };
+ 
+ }  // namespace xllm_service
+--- a/xllm_service/tokenizer/fast_tokenizer.cpp
++++ b/xllm_service/tokenizer/fast_tokenizer.cpp
+@@ -16,7 +16,11 @@
+ #include "fast_tokenizer.h"
+ 
+ #include <glog/logging.h>
++#include <sys/stat.h>
+ 
++#include <fstream>
++#include <nlohmann/json.hpp>
++#include <unordered_map>
+ #include <type_traits>
+ 
+ namespace xllm_service {
+@@ -52,6 +56,44 @@
+ static_assert(!std::is_move_constructible_v<TokenizerEncodeResultOwner>);
+ static_assert(!std::is_move_assignable_v<TokenizerEncodeResultOwner>);
+ 
++// Builds and caches tokenizer.json with "added_tokens": [] so data segments
++// never match special/added tokens while preserving normal BPE behavior.
++std::optional<std::string> get_plain_tokenizer_json(const std::string& path) {
++  struct stat st {};
++  std::string cache_key = path;
++  if (::stat(path.c_str(), &st) == 0) {
++    cache_key.push_back('|');
++    cache_key.append(std::to_string(st.st_size));
++    cache_key.push_back('|');
++    cache_key.append(std::to_string(st.st_mtim.tv_sec));
++    cache_key.push_back('|');
++    cache_key.append(std::to_string(st.st_mtim.tv_nsec));
++  }
++  static std::mutex cache_mu;
++  static std::unordered_map<std::string, std::optional<std::string>> cache;
++  {
++    std::lock_guard<std::mutex> lock(cache_mu);
++    auto it = cache.find(cache_key);
++    if (it != cache.end()) {
++      return it->second;
++    }
++  }
++  std::ifstream input(path);
++  CHECK(input.is_open()) << "Failed to open tokenizer json: " << path;
++  nlohmann::json parsed = nlohmann::json::parse(input, nullptr, false);
++  CHECK(!parsed.is_discarded() && parsed.is_object())
++      << "Failed to parse tokenizer json: " << path;
++  std::optional<std::string> stripped;
++  const auto added = parsed.find("added_tokens");
++  if (added != parsed.end() && added->is_array() && !added->empty()) {
++    parsed["added_tokens"] = nlohmann::json::array();
++    stripped = parsed.dump();
++  }
++  std::lock_guard<std::mutex> lock(cache_mu);
++  auto [it, inserted] = cache.emplace(std::move(cache_key), std::move(stripped));
++  return it->second;
++}
++
+ }  // namespace
+ 
+ FastTokenizer::FastTokenizer(const std::string& tokenizer_json_path)
+@@ -65,7 +107,38 @@
+   return std::make_unique<FastTokenizer>(tokenizer_json_path_);
+ }
+ 
+-FastTokenizer::~FastTokenizer() { tokenizers_free(handle_); }
++FastTokenizer::~FastTokenizer() {
++  if (plain_handle_ != nullptr) {
++    tokenizers_free(plain_handle_);
++  }
++  tokenizers_free(handle_);
++}
++
++void FastTokenizer::ensure_plain_handle() const {
++  std::call_once(plain_init_once_, [this]() {
++    const std::optional<std::string> stripped =
++        get_plain_tokenizer_json(tokenizer_json_path_);
++    if (!stripped.has_value()) {
++      plain_uses_handle_ = true;
++      return;
++    }
++    plain_handle_ =
++        tokenizers_new_from_str(stripped->data(), stripped->size());
++    CHECK(plain_handle_ != nullptr)
++        << "Failed to build plain tokenizer from: " << tokenizer_json_path_;
++  });
++}
++
++bool FastTokenizer::encode_plain(const std::string_view& text,
++                                 std::vector<int32_t>* ids) const {
++  ensure_plain_handle();
++  const TokenizerHandle target = plain_uses_handle_ ? handle_ : plain_handle_;
++  TokenizerEncodeResultOwner result_owner;
++  tokenizers_encode(target, text.data(), text.size(), 0, result_owner.get());
++  const TokenizerEncodeResult& result = result_owner.result();
++  ids->assign(result.token_ids, result.token_ids + result.len);
++  return true;
++}
+ 
+ bool FastTokenizer::encode(const std::string_view& text,
+                            std::vector<int32_t>* ids,
+--- a/xllm_service/model/native_model_catalog.cpp
++++ b/xllm_service/model/native_model_catalog.cpp
+@@ -32,6 +32,7 @@
+ #include "chat_template/deepseek_v4_cpp_chat_template.h"
+ #include "chat_template/jinja_chat_template.h"
+ #include "chat_template/model_type.h"
++#include "chat_template/qwen4_segments.h"
+ #include "tokenizer/tokenizer_args.h"
+ #include "tokenizer/tokenizer_factory.h"
+ 
+@@ -461,6 +462,49 @@
+   return chat_template_->apply(messages, tools, chat_template_kwargs);
+ }
+ 
++namespace {
++
++constexpr size_t kMaxTokenizeCacheEntries = 512;
++
++struct SharedTokenizeCache {
++  std::mutex mu;
++  std::list<std::string> lru;
++  std::unordered_map<
++      std::string,
++      std::pair<std::vector<int32_t>, std::list<std::string>::iterator>>
++      map;
++};
++
++SharedTokenizeCache& shared_tokenize_cache() {
++  static SharedTokenizeCache s_cache;
++  return s_cache;
++}
++
++bool encode_segments_with_tokenizer(const Tokenizer* tokenizer,
++                                    const std::vector<ChatSegment>& segments,
++                                    std::vector<int32_t>* token_ids) {
++  token_ids->clear();
++  std::vector<int32_t> seg_ids;
++  for (const auto& seg : segments) {
++    if (seg.text.empty()) {
++      continue;
++    }
++    seg_ids.clear();
++    const bool ok = seg.allow_special
++                        ? tokenizer->encode(seg.text,
++                                            &seg_ids,
++                                            /*add_special_tokens=*/false)
++                        : tokenizer->encode_plain(seg.text, &seg_ids);
++    if (!ok) {
++      return false;
++    }
++    token_ids->insert(token_ids->end(), seg_ids.begin(), seg_ids.end());
++  }
++  return true;
++}
++
++}  // namespace
++
+ bool NativeModelRuntimeContext::render_and_tokenize(
+     const ChatMessages& messages,
+     const std::vector<JsonTool>& tools,
+@@ -470,13 +514,96 @@
+   if (chat_template_ == nullptr || prompt == nullptr || token_ids == nullptr) {
+     return false;
+   }
+-  const std::optional<std::string> rendered =
+-      render_chat(messages, tools, chat_template_kwargs);
+-  if (!rendered.has_value()) {
++  std::optional<std::vector<ChatSegment>> segments;
++  {
++    std::lock_guard<std::mutex> lock(chat_template_mutex_);
++    segments =
++        chat_template_->apply_segments(messages, tools, chat_template_kwargs);
++  }
++  if (!segments.has_value()) {
++    const std::optional<std::string> rendered =
++        render_chat(messages, tools, chat_template_kwargs);
++    if (!rendered.has_value()) {
++      return false;
++    }
++    *prompt = *rendered;
++    return tokenize(*prompt, token_ids);
++  }
++
++  *prompt = qwen4_detail::join_segments_text(*segments);
++  std::string cache_key;
++  if (prompt->size() <= 512 * 1024) {
++    cache_key.reserve(prompt->size() + segments->size() * 8 + 24);
++    cache_key.push_back('S');
++    cache_key.append(std::to_string(context_id_));
++    cache_key.push_back(':');
++    qwen4_detail::append_segments_cache_key(*segments, &cache_key);
++  }
++
++  auto& s_cache = shared_tokenize_cache();
++  if (!cache_key.empty()) {
++    std::lock_guard<std::mutex> lock(s_cache.mu);
++    auto it = s_cache.map.find(cache_key);
++    if (it != s_cache.map.end()) {
++      s_cache.lru.splice(s_cache.lru.end(), s_cache.lru, it->second.second);
++      *token_ids = it->second.first;
++      return true;
++    }
++  }
++
++  token_ids->clear();
++  auto pool = PrewarmedTokenizerRegistry::instance().get_pool(context_id_);
++  bool encoded = false;
++  bool handled = false;
++  if (pool != nullptr) {
++    const size_t start = pool->rr.fetch_add(1, std::memory_order_relaxed);
++    for (size_t off = 0; off < PrewarmedTokenizerPool::kSlots; ++off) {
++      auto& slot = pool->slots[(start + off) % PrewarmedTokenizerPool::kSlots];
++      std::unique_lock<std::mutex> lk(slot.mu, std::try_to_lock);
++      if (lk.owns_lock() && slot.tok != nullptr) {
++        encoded = encode_segments_with_tokenizer(slot.tok.get(), *segments, token_ids);
++        handled = true;
++        break;
++      }
++    }
++    if (!handled) {
++      auto& slot = pool->slots[start % PrewarmedTokenizerPool::kSlots];
++      std::lock_guard<std::mutex> lk(slot.mu);
++      if (slot.tok != nullptr) {
++        encoded = encode_segments_with_tokenizer(slot.tok.get(), *segments, token_ids);
++        handled = true;
++      }
++    }
++  }
++  if (!handled) {
++    Tokenizer* tokenizer = thread_tokenizer();
++    if (tokenizer == nullptr) {
++      return false;
++    }
++    encoded = encode_segments_with_tokenizer(tokenizer, *segments, token_ids);
++  }
++  if (!encoded) {
+     return false;
+   }
+-  *prompt = *rendered;
+-  return tokenize(*prompt, token_ids);
++
++  if (!cache_key.empty()) {
++    std::lock_guard<std::mutex> lock(s_cache.mu);
++    auto it = s_cache.map.find(cache_key);
++    if (it != s_cache.map.end()) {
++      s_cache.lru.splice(s_cache.lru.end(), s_cache.lru, it->second.second);
++    } else {
++      while (s_cache.map.size() >= kMaxTokenizeCacheEntries &&
++             !s_cache.lru.empty()) {
++        s_cache.map.erase(s_cache.lru.front());
++        s_cache.lru.pop_front();
++      }
++      s_cache.lru.push_back(cache_key);
++      s_cache.map.emplace(
++          std::move(cache_key),
++          std::make_pair(*token_ids, std::prev(s_cache.lru.end())));
++    }
++  }
++  return true;
+ }
+ 
+ bool NativeModelRuntimeContext::tokenize(
+--- a/xllm_service/chat_template/qwen4_segments.h
++++ b/xllm_service/chat_template/qwen4_segments.h
+@@ -0,0 +1,579 @@
++/* Copyright 2026 The xLLM Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#pragma once
++
++#include <glog/logging.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <nlohmann/json.hpp>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <variant>
++#include <vector>
++
++#include "chat_template/chat_template.h"
++#include "common/types.h"
++
++namespace xllm_service {
++namespace qwen4_detail {
++
++inline bool is_qwen4_chat_template(std::string_view tmpl) {
++  return tmpl.find("Qwen4 Jinja chat template") != std::string_view::npos;
++}
++
++inline void canonicalize_schema_numbers(nlohmann::ordered_json& value) {
++  if (value.is_structured()) {
++    for (auto& item : value) {
++      canonicalize_schema_numbers(item);
++    }
++  } else if (value.is_number_float()) {
++    const double n = value.get<double>();
++    if (std::abs(n) < 0x1p53 && std::trunc(n) == n &&
++        !(n == 0.0 && std::signbit(n))) {
++      value = static_cast<int64_t>(n);
++    }
++  }
++}
++
++inline void dump_json_py(const nlohmann::ordered_json& value,
++                         std::string* out) {
++  if (value.is_object()) {
++    out->push_back('{');
++    bool first = true;
++    for (auto it = value.begin(); it != value.end(); ++it) {
++      if (!first) {
++        out->append(", ");
++      }
++      first = false;
++      out->append(nlohmann::ordered_json(it.key()).dump());
++      out->append(": ");
++      dump_json_py(it.value(), out);
++    }
++    out->push_back('}');
++    return;
++  }
++  if (value.is_array()) {
++    out->push_back('[');
++    for (size_t i = 0; i < value.size(); ++i) {
++      if (i > 0) {
++        out->append(", ");
++      }
++      dump_json_py(value[i], out);
++    }
++    out->push_back(']');
++    return;
++  }
++  out->append(value.dump());
++}
++
++inline std::string json_dumps_py(const nlohmann::ordered_json& value) {
++  std::string out;
++  dump_json_py(value, &out);
++  return out;
++}
++
++inline bool is_ascii_ws(unsigned char c) {
++  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' ||
++         c == '\f';
++}
++
++inline size_t leading_ws_len(std::string_view s) {
++  size_t i = 0;
++  while (i < s.size()) {
++    const unsigned char c = static_cast<unsigned char>(s[i]);
++    if (is_ascii_ws(c)) {
++      ++i;
++    } else if (i + 1 < s.size() && c == 0xC2 &&
++               static_cast<unsigned char>(s[i + 1]) == 0xA0) {
++      i += 2;
++    } else if (i + 2 < s.size() && c == 0xE3 &&
++               static_cast<unsigned char>(s[i + 1]) == 0x80 &&
++               static_cast<unsigned char>(s[i + 2]) == 0x80) {
++      i += 3;
++    } else {
++      break;
++    }
++  }
++  return i;
++}
++
++inline size_t trailing_ws_start(std::string_view s) {
++  size_t end = s.size();
++  while (end > 0) {
++    const unsigned char c = static_cast<unsigned char>(s[end - 1]);
++    if (is_ascii_ws(c)) {
++      --end;
++    } else if (end >= 2 && static_cast<unsigned char>(s[end - 2]) == 0xC2 &&
++               c == 0xA0) {
++      end -= 2;
++    } else if (end >= 3 && static_cast<unsigned char>(s[end - 3]) == 0xE3 &&
++               static_cast<unsigned char>(s[end - 2]) == 0x80 && c == 0x80) {
++      end -= 3;
++    } else {
++      break;
++    }
++  }
++  return end;
++}
++
++inline void ltrim_in_place(std::string* s) {
++  const size_t n = leading_ws_len(*s);
++  if (n > 0) {
++    s->erase(0, n);
++  }
++}
++
++inline void rtrim_in_place(std::string* s) {
++  const size_t n = trailing_ws_start(*s);
++  if (n < s->size()) {
++    s->resize(n);
++  }
++}
++
++inline std::string trim_copy(std::string_view s) {
++  const size_t start = leading_ws_len(s);
++  if (start >= s.size()) {
++    return std::string();
++  }
++  const size_t end = trailing_ws_start(s.substr(start));
++  return std::string(s.substr(start, end));
++}
++
++inline void append_seg(std::vector<ChatSegment>* segs, std::string text,
++                       bool allow_special) {
++  if (!text.empty()) {
++    segs->push_back(ChatSegment{std::move(text), allow_special});
++  }
++}
++
++inline void append_sp(std::vector<ChatSegment>* segs, std::string text) {
++  append_seg(segs, std::move(text), true);
++}
++
++inline void append_dt(std::vector<ChatSegment>* segs, std::string text) {
++  append_seg(segs, std::move(text), false);
++}
++
++inline bool is_valid_effort(std::string_view effort) {
++  return effort == "xhigh" || effort == "high" || effort == "low" ||
++         effort == "off";
++}
++
++inline bool normalize_thinking_controls(const nlohmann::ordered_json& kwargs,
++                                        std::string* effective_effort,
++                                        bool* preserve_thinking) {
++  std::optional<bool> enable_thinking;
++  if (kwargs.is_object() && kwargs.contains("enable_thinking") &&
++      !kwargs["enable_thinking"].is_null()) {
++    if (!kwargs["enable_thinking"].is_boolean()) {
++      LOG(ERROR) << "Unsupported enable_thinking value in Qwen4 chat kwargs";
++      return false;
++    }
++    enable_thinking = kwargs["enable_thinking"].get<bool>();
++  }
++
++  std::optional<std::string> reasoning_effort;
++  if (kwargs.is_object() && kwargs.contains("reasoning_effort") &&
++      !kwargs["reasoning_effort"].is_null()) {
++    if (!kwargs["reasoning_effort"].is_string()) {
++      LOG(ERROR) << "Unsupported reasoning_effort type in Qwen4 chat kwargs";
++      return false;
++    }
++    const std::string val = kwargs["reasoning_effort"].get<std::string>();
++    if (!is_valid_effort(val)) {
++      LOG(ERROR) << "Unsupported reasoning_effort value: " << val;
++      return false;
++    }
++    reasoning_effort = val;
++  }
++
++  if (!enable_thinking.has_value()) {
++    *effective_effort = reasoning_effort.value_or("high");
++  } else if (*enable_thinking) {
++    if (reasoning_effort.has_value() && *reasoning_effort == "off") {
++      LOG(ERROR) << "Conflicting thinking settings: enable_thinking=true with "
++                    "reasoning_effort=off";
++      return false;
++    }
++    *effective_effort = reasoning_effort.value_or("high");
++  } else {
++    if (reasoning_effort.has_value() && *reasoning_effort != "off") {
++      LOG(ERROR) << "Conflicting thinking settings: enable_thinking=false with "
++                    "reasoning_effort="
++                 << *reasoning_effort;
++      return false;
++    }
++    *effective_effort = "off";
++  }
++
++  *preserve_thinking = true;
++  if (kwargs.is_object() && kwargs.contains("preserve_thinking") &&
++      !kwargs["preserve_thinking"].is_null()) {
++    if (!kwargs["preserve_thinking"].is_boolean()) {
++      LOG(ERROR) << "Unsupported preserve_thinking value in Qwen4 chat kwargs";
++      return false;
++    }
++    *preserve_thinking = kwargs["preserve_thinking"].get<bool>();
++  }
++  return true;
++}
++
++inline bool message_has_non_text_media(const Message& msg) {
++  if (!std::holds_alternative<Message::MMContentVec>(msg.content)) {
++    return false;
++  }
++  for (const auto& part : std::get<Message::MMContentVec>(msg.content)) {
++    if (part.type != "text") {
++      return true;
++    }
++  }
++  return false;
++}
++
++inline bool render_content_segments(const Message& msg,
++                                    std::vector<ChatSegment>* out) {
++  if (std::holds_alternative<std::string>(msg.content)) {
++    append_dt(out, std::get<std::string>(msg.content));
++    return true;
++  }
++  if (std::holds_alternative<Message::MMContentVec>(msg.content)) {
++    for (const auto& part : std::get<Message::MMContentVec>(msg.content)) {
++      if (part.type == "text") {
++        append_dt(out, part.text);
++      } else if (part.type == "image" || part.type == "image_url") {
++        append_sp(out, "<|vision_start|><|image_pad|><|vision_end|>");
++      } else if (part.type == "video" || part.type == "video_url") {
++        append_sp(out, "<|vision_start|><|video_pad|><|vision_end|>");
++      } else if (part.type == "audio" || part.type == "audio_url") {
++        append_sp(out, "<|audio_start|><|audio_pad|><|audio_end|>");
++      } else if (part.type == "thinking") {
++        append_dt(out, std::string("<think>") + part.thinking + "</think>");
++      } else {
++        LOG(ERROR) << "Unsupported Qwen4 content part type: " << part.type;
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++inline void append_tool_arg_pairs(const nlohmann::ordered_json& obj,
++                                  std::string* body) {
++  for (auto it = obj.begin(); it != obj.end(); ++it) {
++    body->append("<parameter=");
++    body->append(it.key());
++    body->append(">\n");
++    if (it.value().is_string()) {
++      body->append(it.value().get<std::string>());
++    } else {
++      dump_json_py(it.value(), body);
++    }
++    body->append("\n</parameter>\n");
++  }
++}
++
++inline void render_tool_call_segments(const Message::ToolCall& tc,
++                                      std::vector<ChatSegment>* segs) {
++  append_sp(segs, "<tool_call>\n");
++  std::string body;
++  body.reserve(64 + tc.function.name.size() + tc.function.arguments.size());
++  body.append("<function=");
++  body.append(tc.function.name);
++  body.append(">\n");
++  const std::string trimmed_args = trim_copy(tc.function.arguments);
++  if (!trimmed_args.empty()) {
++    try {
++      const nlohmann::ordered_json parsed =
++          nlohmann::ordered_json::parse(trimmed_args);
++      if (parsed.is_object()) {
++        append_tool_arg_pairs(parsed, &body);
++      } else if (parsed.is_array()) {
++        for (const auto& elem : parsed) {
++          if (elem.is_object()) {
++            append_tool_arg_pairs(elem, &body);
++          }
++        }
++      } else {
++        LOG(WARNING) << "Tool-call arguments are not a JSON object, rendering "
++                        "empty args: "
++                     << tc.function.arguments;
++      }
++    } catch (const nlohmann::json::exception& e) {
++      LOG(WARNING) << "Failed to parse tool-call arguments, rendering empty "
++                      "args: "
++                   << e.what();
++    }
++  }
++  body.append("</function>\n");
++  // Keep the entire inner XML-ish call body as one data segment so BPE merges
++  // across `=`, name, and `>` match encoding_qwen4.py exactly.
++  append_dt(segs, std::move(body));
++  append_sp(segs, "</tool_call>");
++}
++
++inline void render_tools_block(const std::vector<JsonTool>& tools,
++                               std::vector<ChatSegment>* segs) {
++  append_sp(segs,
++            "# Tools\n\n"
++            "You may call one or more functions to assist with the user "
++            "query.\n\n"
++            "You are provided with function signatures within "
++            "<tools></tools> XML tags:\n"
++            "<tools>\n");
++  for (const auto& tool : tools) {
++    nlohmann::ordered_json tool_json;
++    tool_json["type"] = tool.type.empty() ? "function" : tool.type;
++    nlohmann::ordered_json function_json;
++    function_json["name"] = tool.function.name;
++    function_json["description"] = tool.function.description;
++    function_json["parameters"] = tool.function.parameters;
++    canonicalize_schema_numbers(function_json["parameters"]);
++    tool_json["function"] = std::move(function_json);
++    append_dt(segs, json_dumps_py(tool_json));
++    append_sp(segs, "\n");
++  }
++  append_sp(segs,
++            "</tools>\n\nIf you choose to call a function, use exactly this "
++            "format:\n");
++  append_sp(segs, "<tool_call>\n");
++  append_dt(segs,
++            "<function={function-name}>\n"
++            "<parameter={parameter-name}>\n"
++            "{parameter-value}\n"
++            "</parameter>\n"
++            "</function>\n");
++  append_sp(segs, "</tool_call>");
++}
++
++inline std::vector<const Message*> reorder_tool_results(
++    const ChatMessages& messages) {
++  static const std::string kEmpty;
++  std::vector<const Message*> ordered;
++  ordered.reserve(messages.size());
++  std::vector<std::string> call_ids;
++  struct PendingTool {
++    size_t pos = 0;
++    size_t orig = 0;
++    const Message* msg = nullptr;
++  };
++  std::vector<PendingTool> pending;
++  bool unresolved = false;
++
++  auto flush_pending = [&]() {
++    if (pending.empty()) {
++      return;
++    }
++    if (!unresolved) {
++      std::stable_sort(pending.begin(), pending.end(),
++                       [](const PendingTool& a, const PendingTool& b) {
++                         if (a.pos != b.pos) {
++                           return a.pos < b.pos;
++                         }
++                         return a.orig < b.orig;
++                       });
++    }
++    for (const auto& item : pending) {
++      ordered.push_back(item.msg);
++    }
++    pending.clear();
++    unresolved = false;
++  };
++
++  for (size_t i = 0; i < messages.size(); ++i) {
++    const Message& msg = messages[i];
++    if (msg.role != "tool") {
++      flush_pending();
++      if (msg.role == "assistant") {
++        call_ids.clear();
++        if (msg.tool_calls.has_value()) {
++          for (const auto& tc : *msg.tool_calls) {
++            if (!tc.id.empty()) {
++              call_ids.push_back(tc.id);
++            }
++          }
++        }
++      }
++      ordered.push_back(&msg);
++      continue;
++    }
++    if (message_has_non_text_media(msg)) {
++      unresolved = true;
++    }
++    const std::string& cid = msg.tool_call_id;
++    std::optional<size_t> matched_pos;
++    if (!cid.empty()) {
++      for (size_t j = 0; j < call_ids.size(); ++j) {
++        if (call_ids[j] == cid) {
++          matched_pos = j;
++          break;
++        }
++      }
++    }
++    if (!matched_pos.has_value()) {
++      unresolved = true;
++    }
++    pending.push_back(
++        PendingTool{matched_pos.value_or(0), pending.size(), &msg});
++  }
++  flush_pending();
++  return ordered;
++}
++
++inline std::optional<std::vector<ChatSegment>> build_qwen4_segments(
++    const ChatMessages& messages, const std::vector<JsonTool>& json_tools,
++    const nlohmann::ordered_json& chat_template_kwargs,
++    bool add_generation_prompt = true) {
++  std::string effort;
++  bool preserve_thinking = true;
++  if (!normalize_thinking_controls(chat_template_kwargs, &effort,
++                                   &preserve_thinking)) {
++    return std::nullopt;
++  }
++
++  const std::vector<const Message*> ordered = reorder_tool_results(messages);
++  int64_t last_user = -1;
++  if (!preserve_thinking) {
++    for (size_t i = 0; i < ordered.size(); ++i) {
++      if (ordered[i]->role == "user") {
++        last_user = static_cast<int64_t>(i);
++      }
++    }
++  }
++
++  std::vector<ChatSegment> segs;
++  segs.reserve(ordered.size() * 4 + json_tools.size() * 2 + 12);
++
++  // Synthetic system message carrying reasoning effort and optional tool specs.
++  append_sp(&segs, "<|im_start|>system\n");
++  append_dt(&segs, "Reasoning effort is set to " + effort + ".");
++  if (!json_tools.empty()) {
++    append_sp(&segs, "\n\n");
++    render_tools_block(json_tools, &segs);
++  }
++  append_sp(&segs, "<|im_end|>\n");
++
++  for (size_t i = 0; i < ordered.size(); ++i) {
++    const Message& msg = *ordered[i];
++    const std::string role =
++        msg.role == "developer" ? std::string("system") : msg.role;
++    if (role == "system" || role == "user") {
++      append_sp(&segs, "<|im_start|>" + role + "\n");
++      if (!render_content_segments(msg, &segs)) {
++        return std::nullopt;
++      }
++      append_sp(&segs, "<|im_end|>\n");
++    } else if (role == "tool") {
++      append_sp(&segs, "<|im_start|>tool\n");
++      if (!render_content_segments(msg, &segs)) {
++        return std::nullopt;
++      }
++      append_sp(&segs, "\n<|im_end|>\n");
++    } else if (role == "assistant") {
++      append_sp(&segs, "<|im_start|>assistant\n");
++      std::string reasoning;
++      if (!(!preserve_thinking && static_cast<int64_t>(i) < last_user) &&
++          msg.reasoning_content.has_value()) {
++        reasoning = trim_copy(*msg.reasoning_content);
++      }
++      append_sp(&segs, "<think>");
++      append_dt(&segs, std::move(reasoning));
++      append_sp(&segs, "</think>");
++
++      std::vector<ChatSegment> content_segs;
++      if (!render_content_segments(msg, &content_segs)) {
++        return std::nullopt;
++      }
++      for (auto& seg : content_segs) {
++        if (seg.text.empty()) {
++          continue;
++        }
++        if (seg.allow_special) {
++          break;
++        }
++        ltrim_in_place(&seg.text);
++        if (!seg.text.empty()) {
++          break;
++        }
++      }
++      for (auto it = content_segs.rbegin(); it != content_segs.rend(); ++it) {
++        if (it->text.empty()) {
++          continue;
++        }
++        if (it->allow_special) {
++          break;
++        }
++        rtrim_in_place(&it->text);
++        if (!it->text.empty()) {
++          break;
++        }
++      }
++      for (auto& seg : content_segs) {
++        if (!seg.text.empty()) {
++          segs.push_back(std::move(seg));
++        }
++      }
++      if (msg.tool_calls.has_value()) {
++        for (const auto& tc : *msg.tool_calls) {
++          render_tool_call_segments(tc, &segs);
++        }
++      }
++      append_sp(&segs, "<|im_end|>");
++      append_sp(&segs, "\n");
++    } else {
++      LOG(ERROR) << "Unexpected message role for Qwen4 template: " << msg.role;
++      return std::nullopt;
++    }
++  }
++
++  if (add_generation_prompt) {
++    append_sp(&segs, "<|im_start|>assistant\n");
++    append_sp(&segs, "<think>");
++    if (effort == "off") {
++      append_sp(&segs, "</think>");
++    }
++  }
++  return segs;
++}
++
++inline std::string join_segments_text(const std::vector<ChatSegment>& segs) {
++  size_t total = 0;
++  for (const auto& seg : segs) {
++    total += seg.text.size();
++  }
++  std::string out;
++  out.reserve(total);
++  for (const auto& seg : segs) {
++    out.append(seg.text);
++  }
++  return out;
++}
++
++inline void append_segments_cache_key(const std::vector<ChatSegment>& segs,
++                                      std::string* key) {
++  for (const auto& seg : segs) {
++    key->push_back(seg.allow_special ? '\x01' : '\x02');
++    key->append(std::to_string(seg.text.size()));
++    key->push_back(':');
++    key->append(seg.text);
++  }
++}
++
++}  // namespace qwen4_detail
++}  // namespace xllm_service
+--- a/xllm_service/tokenizer/tokenizers/tokenizers.h
++++ b/xllm_service/tokenizer/tokenizers/tokenizers.h
+@@ -17,6 +17,8 @@
+   size_t len;
+ } TokenizerEncodeResult;
+ 
++TokenizerHandle tokenizers_new_from_str(const char* data, size_t len);
++
+ TokenizerHandle tokenizers_new_from_path(const char* path);
+ 
+ void tokenizers_encode(TokenizerHandle handle,
