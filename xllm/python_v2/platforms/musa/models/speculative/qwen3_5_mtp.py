@@ -22,6 +22,9 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
+from xllm.python_v2.model_executor.forward_context import get_execution_context
+from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
+from xllm.python_v2.platforms.musa.execution_metadatas.pcp_metadata import PcpMetadata
 from xllm.python_v2.platforms.musa.models.base import lookup_state_tensor
 from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
@@ -67,7 +70,28 @@ class Qwen3_5MtpModel(Qwen3_5Model):
 
     def forward(
         self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | V2ModelOutput:
+        pcp_meta = get_execution_context(PcpMetadata) if self.cfg.cp_size > 1 else None
+        if pcp_meta is not None:
+            local_ids = pcp_meta.shard_rows(input_ids, dim=0)
+            embedding = self.embed_tokens(local_ids)
+            if pcp_meta.sharded_input_embedding is not None:
+                if input_embedding is not None:
+                    raise ValueError("Qwen3.5 MTP received both full and sharded input embeddings")
+                carried_hidden = pcp_meta.sharded_input_embedding.tensor
+            elif input_embedding is None:
+                carried_hidden = embedding
+            else:
+                carried_hidden = pcp_meta.shard_rows(input_embedding, dim=0)
+            if carried_hidden.shape != embedding.shape:
+                raise ValueError("Qwen3.5 MTP carried hidden must match token embeddings")
+            hidden = self.fc(
+                torch.cat(
+                    (self.pre_fc_norm_embedding(embedding), self.pre_fc_norm_hidden(carried_hidden)),
+                    dim=-1,
+                )
+            )
+            return super().forward(input_ids, positions, hidden, pre_sharded_input=True)
         embedding = self.embed_tokens(input_ids)
         carried_hidden = embedding if input_embedding is None else input_embedding
         if carried_hidden.shape != embedding.shape:

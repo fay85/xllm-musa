@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "speculative_worker_impl.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "common/global_flags.h"
@@ -23,6 +24,7 @@ limitations under the License.
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/model/mtp_utils.h"
+#include "core/platform/platform.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/vlm_worker_impl.h"
 #include "util/slice.h"
@@ -246,6 +248,66 @@ void SpeculativeWorkerImpl::synchronize_speculative_tokens(
   } else if (broadcast) {
     broadcast_sampled_tokens(tokens, tp ? tp : parallel_args_.process_group_);
   }
+}
+
+torch::Tensor SpeculativeWorkerImpl::synchronize_prefill_speculative_tokens(
+    torch::Tensor& tokens,
+    bool broadcast,
+    Stream& compute_stream) {
+  auto* tp_group = parallel_args_.tp_group_;
+  auto* cp_group = parallel_args_.cp_group_;
+  const bool need_cp_sync = parallel_args_.cp_size() > 1 &&
+                            tp_group != nullptr && cp_group != nullptr &&
+                            tp_group != cp_group;
+  const bool has_tp_peer = parallel_args_.tp_size() == 2 &&
+                           tp_group != nullptr && tp_group->world_size() == 2;
+  if ((broadcast || need_cp_sync) && Platform::is_musa() &&
+      (parallel_args_.tp_size() == 1 || has_tp_peer) &&
+      parallel_args_.cp_size() == 2 && cp_group != nullptr &&
+      cp_group != tp_group && tokens.defined() && tokens.numel() > 0) {
+    constexpr int32_t kRootRank = 0;
+    const bool is_tp_root = !has_tp_peer || tp_group->rank() == kRootRank;
+    const bool is_cp_root = cp_group->rank() == kRootRank;
+    const bool is_root = is_tp_root && is_cp_root;
+    torch::Tensor host_tokens;
+    if (is_root && tokens.dim() == 1 && tokens.numel() <= 64 &&
+        (tokens.scalar_type() == torch::kInt64 ||
+         tokens.scalar_type() == torch::kInt32)) {
+      thread_local torch::Tensor prefill_tok_bcast_i64;
+      thread_local torch::Tensor prefill_tok_bcast_i32;
+      torch::Tensor& pool = tokens.scalar_type() == torch::kInt64
+                                ? prefill_tok_bcast_i64
+                                : prefill_tok_bcast_i32;
+      if (!pool.defined() || pool.numel() < tokens.numel()) {
+        pool = torch::empty(
+            {std::max<int64_t>(64, tokens.numel())},
+            tokens.options().device(torch::kCPU).pinned_memory(true));
+      }
+      host_tokens = pool.narrow(0, 0, tokens.numel());
+    } else {
+      host_tokens = torch::empty(
+          tokens.sizes(),
+          tokens.options().device(torch::kCPU).pinned_memory(true));
+    }
+    if (is_root) {
+      host_tokens.copy_(tokens, /*non_blocking=*/true);
+      // Sync only compute_stream on global root so TCPStore broadcast never
+      // stalls behind async checkpoints or non-root rank tails.
+      compute_stream.synchronize();
+    }
+    const bool tp_ok = !has_tp_peer || tp_group->try_broadcast_host_metadata(
+                                           host_tokens, kRootRank);
+    const bool cp_ok =
+        tp_ok && cp_group->try_broadcast_host_metadata(host_tokens, kRootRank);
+    if (cp_ok) {
+      if (!is_root) {
+        tokens.copy_(host_tokens, /*non_blocking=*/true);
+      }
+      return host_tokens;
+    }
+  }
+  synchronize_speculative_tokens(tokens, broadcast);
+  return torch::Tensor();
 }
 
 }  // namespace xllm

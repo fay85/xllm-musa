@@ -48,6 +48,7 @@ limitations under the License.
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/request.h"
 #include "core/framework/speculative/draft_config.h"
+#include "core/platform/platform.h"
 #include "core/runtime/forward_shared_memory_manager.h"
 #include "distributed_runtime/embedding_receive_coordinator.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
@@ -870,6 +871,35 @@ folly::SemiFuture<std::vector<uint8_t>> VLMEngine::probe_from_storage(
 void VLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,
                                std::vector<std::string>& addrs,
                                std::vector<uint16_t>& ports) {
+  // Prefill context parallelism leaves the complete KV cache (and the final
+  // recurrent state) on the last CP rank of each DP replica; publish one worker
+  // per DP x (last CP rank x TP) so peers transfer with a full-KV owner.
+  const bool kv_complete_on_last_cp_rank =
+      Platform::is_cp_kv_complete_on_last_rank(
+          static_cast<int32_t>(cp_size_),
+          ::xllm::ParallelConfig::get_instance().kv_split_size_effective());
+  if (kv_complete_on_last_cp_rank) {
+    const uint32_t dp_local_tp_size = dp_local_size_ / cp_size_;
+    const size_t published_workers = worker_clients_num_ / cp_size_;
+    cluster_ids.reserve(published_workers);
+    addrs.reserve(published_workers);
+    ports.reserve(published_workers);
+    for (uint32_t dp_rank = 0; dp_rank < dp_size_; ++dp_rank) {
+      const uint32_t base_worker =
+          dp_rank * dp_local_size_ + (cp_size_ - 1) * dp_local_tp_size;
+      for (uint32_t tp_rank = 0; tp_rank < dp_local_tp_size; ++tp_rank) {
+        const size_t worker_rank = base_worker + tp_rank;
+        uint64_t cluster_id = 0;
+        std::string addr;
+        uint16_t port = 0;
+        worker_clients_[worker_rank]->get_cache_info(cluster_id, addr, port);
+        cluster_ids.emplace_back(cluster_id);
+        addrs.emplace_back(std::move(addr));
+        ports.emplace_back(port);
+      }
+    }
+    return;
+  }
   cluster_ids.reserve(worker_clients_num_);
   addrs.reserve(worker_clients_num_);
   ports.reserve(worker_clients_num_);

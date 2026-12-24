@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/weight_streaming/weight_stream_runtime.h"
+#include "core/platform/platform.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache_transfer/kv_transfer_completion.h"
 #include "framework/model/model_args.h"
@@ -270,9 +271,14 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     }
 #endif
   };
+  const auto& parallel_args = context_.get_parallel_args();
+  const bool skip_non_last_cp_push =
+      Platform::is_cp_kv_complete_on_last_rank(
+          parallel_args.cp_size(), parallel_args.kv_split_size_effective()) &&
+      parallel_args.cp_rank() != parallel_args.cp_size() - 1;
   auto fail_aborted_push = [&]() {
     abort_push();
-    if (options_.kv_cache_transfer_mode() == "PUSH" &&
+    if (options_.kv_cache_transfer_mode() == "PUSH" && !skip_non_last_cp_push &&
         !canonical_request_ids.empty()) {
       KVTransferTaskResult result;
       result.request_ids = canonical_request_ids;
@@ -290,7 +296,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     }
   });
 
-  if (options_.kv_cache_transfer_mode() == "PUSH" &&
+  if (options_.kv_cache_transfer_mode() == "PUSH" && !skip_non_last_cp_push &&
       !input.transfer_kv_infos.empty()) {
     push_stream = device_.current_stream();
 #if defined(USE_NPU)
@@ -653,6 +659,10 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
           !is_spec_draft_) {
         // Target prefill passes all context rows to the draft KV writer.
         output.sample_output.embeddings = embeddings;
+        output.hidden_layout = std::move(model_output.hidden_layout);
+        if (selected_hidden.defined()) {
+          output.sample_output.selected_embeddings = selected_hidden;
+        }
         output.draft_context_rows = std::move(model_output.draft_context_rows);
         output.aux_hidden_restore_index =
             std::move(model_output.aux_hidden_restore_index);
@@ -693,7 +703,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     if (enable_schedule_overlap()) {
       if (kv_transfers->has_pending() ||
           (options_.kv_cache_transfer_mode() == "PUSH" &&
-           !canonical_request_ids.empty())) {
+           !skip_non_last_cp_push && !canonical_request_ids.empty())) {
         output.pending_kv_transfers.push_back(PendingKVTransfer{
             std::move(kv_transfers),
             canonical_request_ids,

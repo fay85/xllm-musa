@@ -63,6 +63,7 @@ def _legacy_output(output: object) -> object:
             aux_hidden_restore_index=getattr(output, "aux_hidden_restore_index", None),
             precomputed_greedy_tokens=getattr(output, "precomputed_greedy_tokens", None),
             precomputed_local_logits=getattr(output, "precomputed_local_logits", None),
+            hidden_layout=getattr(output, "hidden_layout", None),
         )
     if isinstance(output, tuple):
         return tuple(_legacy_output(value) for value in output)
@@ -78,6 +79,7 @@ def _runtime_distributed_groups(config: dict[str, object]) -> dict[str, object]:
     accessors = (
         ("tp", lambda: legacy_distributed.tp_group(device)),
         ("dp", lambda: named_group("dp", device)),
+        ("cp", lambda: named_group("cp", device)),
     )
     if device.split(":")[0] in ("npu", "privateuseone") and int(config.get("num_experts") or 0) > 0:
         accessors += (
@@ -191,6 +193,7 @@ class PythonV2Executor:
         mtp_draft_step: int = 0,
         adapter_ids: object | None = None,
         q_seq_lens: object | None = None,
+        pcp_step_info: object | None = None,
     ) -> object:
         request = RuntimeInput(
             input_ids=input_ids,
@@ -210,6 +213,7 @@ class PythonV2Executor:
             mtp_draft_step=mtp_draft_step,
             adapter_ids=adapter_ids,
             q_seq_lens=q_seq_lens,
+            pcp_step_info=pcp_step_info,
         )
         return _legacy_output(self.executor.execute(request))
 

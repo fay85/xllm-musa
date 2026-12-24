@@ -45,6 +45,12 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
  protected:
   void synchronize_speculative_tokens(torch::Tensor& tokens, bool broadcast);
+  // Synchronize prefill sampled tokens across TP/CP groups. Returns a
+  // host-pinned copy when the host-metadata fast path succeeds, or an
+  // undefined tensor after falling back to synchronize_speculative_tokens.
+  torch::Tensor synchronize_prefill_speculative_tokens(torch::Tensor& tokens,
+                                                       bool broadcast,
+                                                       Stream& compute_stream);
 
   KVCacheCapacity profile_cache_capacity() override;
   const WorkerImpl& cache_layout_worker() const override { return *impl_; }

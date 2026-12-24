@@ -476,15 +476,21 @@ std::optional<std::string> validate_model_cp(const Options& options,
   }
 
   if (Platform::is_musa()) {
-    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
-      return "MUSA CP supports only LLM/SSM engine generation";
+    const std::string& model_impl = ModelConfig::get_instance().model_impl();
+    const bool is_python_v2 = ModelConfig::is_python_v2_model_impl(model_impl);
+    if (ModelConfig::is_python_model_impl(model_impl) && !is_python_v2) {
+      return "MUSA CP supports only native or python_v2 model_impl, got "
+             "model_impl=" +
+             model_impl;
     }
     if (options.task_type() != "generate") {
       return "MUSA CP supports only the generate task";
     }
-    if (!is_musa_model_cp_capable(model_type)) {
-      return "MUSA CP supports only Qwen3.5-family targets, got model_type=" +
-             model_type;
+    if (options.num_speculative_tokens() > 0 &&
+        !SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm())) {
+      return "MUSA CP speculative decoding supports only MTP, got "
+             "speculative_algorithm=" +
+             options.speculative_algorithm();
     }
     if (options.cp_size() != 2 || options.dp_size() < 1 ||
         global_world_size != options.dp_size() * options.cp_size()) {
@@ -499,17 +505,31 @@ std::optional<std::string> validate_model_cp(const Options& options,
         options.instance_role() != InstanceRole::PREFILL) {
       return "MUSA CP supports only DEFAULT or PREFILL roles";
     }
-    // PUSH is not yet adapted for MUSA context parallelism: the complete KV
-    // cache lives only on the last CP rank, so a per-rank PUSH would ship the
-    // earlier ranks' incomplete halves. PULL serves from the last-rank owner
-    // (see LLMEngine::get_cache_info) and is supported; require it until PUSH
-    // is adapted.
+    if (is_python_v2) {
+      if (engine_type != EngineType::LLM && engine_type != EngineType::SSM &&
+          engine_type != EngineType::VLM && engine_type != EngineType::VLMSSM) {
+        return "MUSA python_v2 CP supports only LLM/SSM/VLM/VLMSSM engine "
+               "generation";
+      }
+      if (model_type != "qwen3_5" && model_type != "qwen3_5_text") {
+        return "MUSA python_v2 CP supports only dense Qwen3.5 targets "
+               "(qwen3_5, qwen3_5_text), got model_type=" +
+               model_type;
+      }
+      return std::nullopt;
+    }
+    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
+      return "MUSA CP supports only LLM/SSM engine generation";
+    }
+    if (!is_musa_model_cp_capable(model_type)) {
+      return "MUSA CP supports only Qwen3.5-family targets, got model_type=" +
+             model_type;
+    }
     if (options.enable_disagg_pd() &&
         options.kv_cache_transfer_mode() == "PUSH") {
-      return "MUSA CP disaggregated PD supports only "
-             "kv_cache_transfer_mode=PULL; PUSH is not yet adapted for MUSA "
-             "context parallelism (the complete KV cache lives only on the "
-             "last CP rank)";
+      return "MUSA native CP disaggregated PD supports only "
+             "kv_cache_transfer_mode=PULL; PUSH is supported only with "
+             "model_impl=python_v2";
     }
     return std::nullopt;
   }

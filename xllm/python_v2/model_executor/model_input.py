@@ -63,6 +63,44 @@ class DpExecutionContext:
 
 
 @dataclass(frozen=True)
+class PcpHiddenLayout:
+    """Actual row layout of hidden states across context-parallel ranks."""
+
+    kind: str = "FULL"
+    global_rows: int = 0
+    row_offsets: tuple[int, ...] = ()
+
+    @property
+    def is_sharded(self) -> bool:
+        return self.kind == "SHARDED"
+
+
+@dataclass(frozen=True)
+class ShardedEmbedding:
+    """Explicitly tagged pre-sharded input embedding carrying its PCP layout."""
+
+    tensor: torch.Tensor
+    global_rows: int
+    row_offsets: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if self.tensor.ndim < 2:
+            raise ValueError("Sharded input embedding must be at least rank-2")
+        if self.global_rows <= 0 or len(self.row_offsets) < 2:
+            raise ValueError("Sharded input embedding requires valid global_rows and row_offsets")
+
+
+@dataclass(frozen=True)
+class PcpStepInfo:
+    """Per-step PCP execution hints passed from the runtime worker."""
+
+    allow_skip_gather: bool = False
+    defer_state_sync: bool = False
+    is_final_prefill_chunk: bool = False
+    selected_token_idxes: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class ModelInput:
     input_ids: torch.Tensor
     positions: torch.Tensor
@@ -72,6 +110,8 @@ class ModelInput:
     dp_context: DpExecutionContext | None = None
     layer_synchronizer: LayerSynchronizer | None = None
     layer_load_context: LayerLoadContext | None = None
+    sharded_input_embedding: ShardedEmbedding | None = None
+    pcp_step_info: PcpStepInfo | None = None
 
     def __post_init__(self) -> None:
         if self.input_ids is not self.input_batch.input_ids or self.positions is not self.input_batch.positions:
@@ -83,11 +123,18 @@ class ModelInput:
             raise ValueError("Token IDs and positions must use integer tensors")
         if self.input_ids.device != self.positions.device:
             raise ValueError("Token IDs and positions must be on the same device")
+        if self.input_embedding is not None and self.sharded_input_embedding is not None:
+            raise ValueError("ModelInput cannot specify both full and sharded input embeddings")
         if self.input_embedding is not None and (
             self.input_embedding.ndim < 2
             or self.input_embedding.shape[0] != self.input_ids.numel()
             or self.input_embedding.device != self.input_ids.device
         ):
             raise ValueError("Intermediate features must be token-aligned and on the input device")
+        if self.sharded_input_embedding is not None:
+            if self.sharded_input_embedding.tensor.device != self.input_ids.device:
+                raise ValueError("Sharded input embedding must be on the input device")
+            if self.sharded_input_embedding.global_rows != self.input_ids.numel():
+                raise ValueError("Sharded input embedding global_rows must match input_ids length")
         if isinstance(self.metadata, ModelInputMetadata):
             self.metadata.validate_for_batch(self.input_batch)

@@ -42,6 +42,7 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/kv_shard_batch_metadata.h"
+#include "core/platform/platform.h"
 #include "core/runtime/decode_graph_bucket.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/runtime/py_input_batch.h"
@@ -443,6 +444,41 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   if (decode_host_kv_blocks_ > 0 && !sequence_ids.empty()) {
     execution_kwargs["dsa_offload_sequence_ids"] = py::cast(sequence_ids);
   }
+  auto make_layout_dict = [](const PcpHiddenLayout& layout) {
+    py::dict d;
+    d["kind"] = layout.is_sharded() ? "SHARDED" : "FULL";
+    d["global_rows"] = layout.global_rows;
+    d["row_offsets"] = py::cast(layout.row_offsets);
+    return d;
+  };
+  if (params.parallel.pcp_step_info.has_value()) {
+    const auto& info = *params.parallel.pcp_step_info;
+    py::dict py_info;
+    py_info["allow_skip_gather"] = info.allow_skip_gather;
+    py_info["defer_state_sync"] = info.defer_state_sync;
+    py_info["is_final_prefill_chunk"] = info.is_final_prefill_chunk;
+    py_info["selected_token_idxes"] = py::cast(info.selected_token_idxes_host);
+    py_info["input_embedding_layout"] =
+        make_layout_dict(info.input_embedding_layout);
+    execution_kwargs["pcp_step_info"] = std::move(py_info);
+  } else if (Platform::is_musa() && py_causal_lm_->cp_size() > 1 &&
+             !params.meta.is_graph_warmup) {
+    const auto& extra_token_ids = params.embedding.extra_token_ids;
+    const bool all_final =
+        params.meta.num_sequences > 0 &&
+        extra_token_ids.size() ==
+            static_cast<size_t>(params.meta.num_sequences) &&
+        std::all_of(extra_token_ids.begin(),
+                    extra_token_ids.end(),
+                    [](int32_t token_id) { return token_id == -1; });
+    py::dict py_info;
+    py_info["allow_skip_gather"] = false;
+    py_info["defer_state_sync"] = false;
+    py_info["is_final_prefill_chunk"] = all_final;
+    py_info["selected_token_idxes"] = py::list();
+    py_info["input_embedding_layout"] = make_layout_dict(PcpHiddenLayout{});
+    execution_kwargs["pcp_step_info"] = std::move(py_info);
+  }
   py::object py_output = py_executor_.attr("execute")(
       execution_tokens,
       positions_arg,
@@ -503,6 +539,19 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     output.draft_token_ids = tensor(/*name=*/"draft_token_ids");
     output.draft_logits = tensor(/*name=*/"draft_logits");
     output.draft_confidence_probs = tensor("draft_confidence_probs");
+    if (py::hasattr(py_output, "hidden_layout")) {
+      py::object py_layout = py_output.attr("hidden_layout");
+      if (!py_layout.is_none()) {
+        const std::string kind = py_layout.attr("kind").cast<std::string>();
+        if (kind == "SHARDED") {
+          output.hidden_layout.kind = PcpHiddenLayoutKind::SHARDED;
+          output.hidden_layout.global_rows =
+              py_layout.attr("global_rows").cast<int64_t>();
+          output.hidden_layout.row_offsets =
+              py_layout.attr("row_offsets").cast<std::vector<int64_t>>();
+        }
+      }
+    }
     return output;
   }
   if (py::isinstance<py::tuple>(py_output)) {

@@ -92,6 +92,7 @@ ModelContext ModelContext::with_parallel_args(
     ParallelArgs parallel_args) const {
   ModelContext derived = *this;
   derived.parallel_args_ = std::move(parallel_args);
+  derived.derive_optimization_config();
   return derived;
 }
 
@@ -123,6 +124,12 @@ void ModelContext::derive_optimization_config() {
     // Unify speculative sampling results across TP ranks to guard against
     // per-rank RNG divergence.
     optimization_config_.enable_spec_token_broadcast = true;
+  } else if (Platform::is_musa()) {
+    // Unify speculative sampling results when context parallelism is active
+    // to prevent rank divergence without adding blocking broadcasts to
+    // non-PCP TP>1 paths (such as DFlash2 or CP1 MTP decode).
+    optimization_config_.enable_spec_token_broadcast =
+        parallel_args_.cp_size() > 1;
   }
 }
 

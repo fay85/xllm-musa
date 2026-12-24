@@ -67,6 +67,17 @@ class Platform final {
     return is_mlu() || is_npu() || is_musa();
   }
 
+  // Prefill context parallelism leaves the complete KV cache and final
+  // recurrent state on the last CP rank of each DP replica when kv_split is
+  // not active, so only the last CP rank publishes and transfers KV as a CP1
+  // worker.
+  static constexpr bool cp_kv_complete_on_last_rank() { return is_musa(); }
+
+  static constexpr bool is_cp_kv_complete_on_last_rank(int32_t cp_size,
+                                                       int32_t kv_split_size) {
+    return cp_kv_complete_on_last_rank() && cp_size > 1 && kv_split_size == 1;
+  }
+
   // KPool stores compressed index pages with a separate per-request tail.
   static constexpr bool uses_compressed_kpool_cache() { return is_mlu(); }
 

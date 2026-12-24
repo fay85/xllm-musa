@@ -21,9 +21,16 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.nn as nn
 
-from xllm.python_v2.model_executor.forward_context import get_execution_context, record_layer_event, wait_for_layer_load
+from xllm.python_v2.model_executor.forward_context import (
+    get_execution_context,
+    record_layer_event,
+    wait_for_layer_load,
+)
 from xllm.python_v2.model_executor.model_input import ModelInput
+from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+from xllm.python_v2.platforms.musa.execution_metadatas.pcp_metadata import PcpMetadata
 from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
     PlannedPagedAttentionMetadata,
 )
@@ -37,6 +44,7 @@ from xllm.python_v2.platforms.musa.ops.attention.fa3_fp8_gate_quant import (
 from xllm.python_v2.platforms.musa.ops.attention.gdn import Qwen3_5GatedDeltaNet
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import MusaAllReduceNorm, get_tp_all_reduce_norm
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_exchange import PcpExchange
 from xllm.python_v2.platforms.musa.ops.embedding import HiddenParallelEmbedding
 from xllm.python_v2.platforms.musa.ops.fp8_linear import (
     MusaFP8ColumnParallelLinear,
@@ -138,6 +146,10 @@ class Qwen3_5Config:
     tp_rank: int = 0
     dp_size: int = 1
     dp_rank: int = 0
+    cp_size: int = 1
+    cp_rank: int = 0
+    instance_role: str = "DEFAULT"
+    enable_prefix_cache: bool = False
     layers_to_capture: tuple[int, ...] = ()
     jev_prompt_attention: str = "causal"
     weight_quant_method: str = ""
@@ -147,8 +159,11 @@ class Qwen3_5Config:
         d = merge_text_config(config)
         if int(d.get("num_experts", d.get("n_routed_experts", 0))) > 0:
             raise NotImplementedError("This migration supports dense Qwen3.5 models only")
-        if any(int(d.get(name, 1)) != 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size", "pp_size")):
-            raise NotImplementedError("MUSA python_v2 Qwen3.5 requires replicated KV and no CP or PP")
+        cp_size = int(d.get("cp_size", 1))
+        if cp_size not in (1, 2):
+            raise NotImplementedError("MUSA python_v2 Qwen3.5 supports cp_size 1 or 2 only")
+        if any(int(d.get(name, 1)) != 1 for name in ("kv_split_size", "layerwise_split_size", "pp_size")):
+            raise NotImplementedError("MUSA python_v2 Qwen3.5 requires replicated KV and no PP")
         quantization = d.get("quantization_config") or {}
         if not isinstance(quantization, Mapping):
             raise TypeError("quantization_config must be an object")
@@ -205,6 +220,10 @@ class Qwen3_5Config:
             tp_rank=int(d.get("tp_rank", 0)),
             dp_size=dp,
             dp_rank=int(d.get("dp_rank", 0)),
+            cp_size=cp_size,
+            cp_rank=int(d.get("cp_rank", 0)),
+            instance_role=str(d.get("instance_role", "DEFAULT")),
+            enable_prefix_cache=bool(d.get("enable_prefix_cache", False)),
             layers_to_capture=tuple(d.get("layers_to_capture", ())),
             jev_prompt_attention=str(d.get("jev_prompt_attention", "causal")),
             weight_quant_method=quant_method,
@@ -218,10 +237,12 @@ class Qwen3_5Config:
         if (
             self.tp_size <= 0
             or self.dp_size <= 0
+            or self.cp_size not in (1, 2)
             or (not 0 <= self.tp_rank < self.tp_size)
             or (not 0 <= self.dp_rank < self.dp_size)
+            or (not 0 <= self.cp_rank < self.cp_size)
         ):
-            raise ValueError("Invalid Qwen3.5 TP/DP topology")
+            raise ValueError("Invalid Qwen3.5 TP/DP/CP topology")
         if len(self.layer_types) != self.n_layers or any(
             kind not in ("full_attention", "linear_attention") for kind in self.layer_types
         ):
@@ -445,10 +466,10 @@ class Qwen3_5Attention(nn.Module):
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
         k_head_offset: int,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         cfg = self.cfg
         mrope_section = list(cfg.rope_scaling_mrope_section) if positions.ndim == 2 else []
-        q_fp8, _ = torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(
+        q_fp8, kv_fp8_packed = torch.ops.xllm_ops.fused_qk_norm_partial_mrope_fp8(
             qkv,
             self.num_heads,
             self.num_kv_heads,
@@ -466,7 +487,7 @@ class Qwen3_5Attention(nn.Module):
             value_cache,
             metadata.slot_mapping,
         )
-        return q_fp8.view(-1, self.num_heads, self.head_dim)
+        return q_fp8.view(-1, self.num_heads, self.head_dim), kv_fp8_packed
 
     def _prepare_bf16_qkv(
         self,
@@ -616,17 +637,37 @@ class Qwen3_5Attention(nn.Module):
 
         k_head_offset = (2 * self.num_heads) if self.cfg.attn_output_gate else self.num_heads
         metadata = get_execution_context(PagedAttentionMetadata) or get_execution_context(PlannedPagedAttentionMetadata)
+        pcp_exchange = get_execution_context(PcpExchange)
         key_cache, value_cache = self._resolve_layer_kv_cache(metadata)
+        if pcp_exchange is not None and key_cache is not None:
+            pcp_exchange.expect_prefix_kv(
+                self.num_kv_heads,
+                self.head_dim,
+                qkv.dtype,
+                key_cache.dtype,
+                qkv.device,
+            )
         can_musa_fused = (
             hidden.device.type == "musa" and qkv.dtype == torch.bfloat16 and qkv.is_contiguous() and qkv.shape[0] > 0
         )
 
         if self._can_use_fp8_kv_path(qkv, positions, metadata, key_cache, value_cache, can_musa_fused):
-            assert metadata is not None and key_cache is not None and value_cache is not None
+            if metadata is None or key_cache is None or value_cache is None:
+                raise RuntimeError("FP8 KV path requires attention metadata and KV caches")
             gate = qkv[:, self.q_size : 2 * self.q_size] if self.cfg.attn_output_gate else None
-            q = self._run_fp8_kv_qk_rope(qkv, positions, metadata, key_cache, value_cache, k_head_offset)
+            q, kv_fp8_packed = self._run_fp8_kv_qk_rope(qkv, positions, metadata, key_cache, value_cache, k_head_offset)
+            if pcp_exchange is not None:
+                pcp_exchange.exchange_kv_fp8(
+                    kv_fp8_packed,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    key_cache,
+                    value_cache,
+                    local_kv_written=True,
+                )
             if self._can_use_contiguous_fp8_prefill(metadata, key_cache, gate):
-                assert gate is not None
+                if gate is None:
+                    raise RuntimeError("Contiguous FP8 prefill requires attention output gate")
                 k_contig, v_contig = torch.ops.xllm_ops.gather_fp8_paged_kv_contiguous(
                     key_cache, value_cache, metadata.block_table, metadata.kv_seq_lens
                 )
@@ -646,6 +687,17 @@ class Qwen3_5Attention(nn.Module):
             q, gate, k, v, kv_cache_written = self._prepare_bf16_qkv(
                 qkv, positions, metadata, key_cache, value_cache, k_head_offset, can_musa_fused
             )
+            if pcp_exchange is not None and key_cache is not None and value_cache is not None:
+                pcp_exchange.exchange_kv(
+                    k,
+                    v,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    key_cache,
+                    value_cache,
+                    local_kv_written=kv_cache_written,
+                )
+                kv_cache_written = True
 
         attn_output = self.attn.execute(q, k, v, self, kv_cache_written=kv_cache_written)
         return self._project_output(attn_output, gate, output)
@@ -792,6 +844,10 @@ class Qwen3_5DecoderLayer(nn.Module):
 
 
 class Qwen3_5Model(nn.Module):
+    _last_pcp_selected_hidden: torch.Tensor | None = None
+    _last_pcp_selected_idxes: tuple[int, ...] | None = None
+    _last_pcp_output_sharded: bool = False
+
     def __init__(self, cfg: Qwen3_5Config, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
         self.cfg = cfg
@@ -813,17 +869,96 @@ class Qwen3_5Model(nn.Module):
             Qwen3_5DecoderLayer(cfg, i, dtype, device, self.rotary) for i in range(cfg.n_layers)
         )
         self.norm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
+        self._last_pcp_selected_hidden: torch.Tensor | None = None
+        self._last_pcp_selected_idxes: tuple[int, ...] | None = None
+        self._last_pcp_output_sharded: bool = False
+
+    def pop_last_pcp_selected_hidden(self) -> torch.Tensor | None:
+        selected = getattr(self, "_last_pcp_selected_hidden", None)
+        if selected is not None:
+            self._last_pcp_selected_hidden = None
+        self._last_pcp_selected_idxes = None
+        self._last_pcp_output_sharded = False
+        return selected
+
+    def pop_last_pcp_selection(self) -> tuple[torch.Tensor | None, tuple[int, ...] | None, bool]:
+        selected = getattr(self, "_last_pcp_selected_hidden", None)
+        idxes = getattr(self, "_last_pcp_selected_idxes", None)
+        sharded = bool(getattr(self, "_last_pcp_output_sharded", False))
+        if selected is not None:
+            self._last_pcp_selected_hidden = None
+        if idxes is not None:
+            self._last_pcp_selected_idxes = None
+        if sharded:
+            self._last_pcp_output_sharded = False
+        return selected, idxes, sharded
 
     def forward(
-        self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embedding: torch.Tensor | None = None,
+        *,
+        pre_sharded_input: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | V2ModelOutput:
         if positions.ndim != 1 and (
             positions.ndim != 2 or positions.shape[0] != 3 or not self.cfg.rope_scaling_mrope_section
         ):
             raise ValueError("Qwen3.5 mRoPE positions require [3, tokens] and three configured sections")
+        self._last_pcp_selected_hidden = None
+        self._last_pcp_selected_idxes = None
+        self._last_pcp_output_sharded = False
+        pcp_meta = get_execution_context(PcpMetadata) if self.cfg.cp_size > 1 else None
+        pcp_exchange = get_execution_context(PcpExchange) if pcp_meta is not None else None
+        if pcp_meta is not None and pcp_exchange is None:
+            raise RuntimeError("PcpMetadata requires an active PcpExchange in ForwardContext")
+        global_rows = positions.shape[-1]
+        if not pre_sharded_input:
+            expected_rows = input_ids.shape[0] if input_embedding is None else input_embedding.shape[0]
+            if global_rows != expected_rows:
+                raise ValueError("Qwen3.5 positions and embeddings must share token rows")
+        if input_embedding is not None and input_embedding.ndim != 2:
+            raise ValueError("Qwen3.5 embeddings must be rank-2")
+        if pcp_meta is None and pre_sharded_input:
+            raise RuntimeError("Qwen3.5 received pre-sharded PCP input without an active PcpMetadata")
+        if pcp_meta is not None and pcp_exchange is not None:
+            if pre_sharded_input:
+                if input_embedding is None:
+                    raise RuntimeError("Qwen3.5 pre-sharded PCP input requires input_embedding")
+                expected_local_rows = pcp_meta.rows_of(pcp_meta.cp_rank)
+                if input_embedding.shape[0] != expected_local_rows:
+                    raise ValueError(
+                        f"Qwen3.5 pre-sharded PCP embedding rows ({input_embedding.shape[0]}) "
+                        f"do not match rank {pcp_meta.cp_rank} rows ({expected_local_rows})"
+                    )
+                hidden = input_embedding
+            elif input_embedding is None:
+                hidden = self.embed_tokens(pcp_meta.shard_rows(input_ids, dim=0))
+            else:
+                hidden = pcp_meta.shard_rows(input_embedding, dim=0)
+            local_positions = pcp_meta.shard_rows(positions, dim=-1)
+            hidden, auxiliary = self._run_layers(hidden, local_positions)
+            if pcp_meta.allow_skip_gather and not pcp_meta.is_batch:
+                self._last_pcp_output_sharded = True
+                if pcp_meta.selected_token_idxes:
+                    self._last_pcp_selected_idxes = pcp_meta.selected_token_idxes
+                    self._last_pcp_selected_hidden = pcp_exchange.gather_selected_rows(
+                        hidden, self._last_pcp_selected_idxes
+                    )
+                hidden = pcp_exchange.finish_state_only(hidden, defer_sync=pcp_meta.defer_state_sync)
+                if auxiliary is not None:
+                    auxiliary = pcp_exchange.gather_rows(auxiliary)
+                return V2ModelOutput(
+                    hidden_states=hidden,
+                    aux_hidden_states=auxiliary,
+                    hidden_layout=pcp_meta.to_sharded_layout(),
+                )
+            hidden = pcp_exchange.finish(hidden)
+            if auxiliary is not None:
+                auxiliary = pcp_exchange.gather_rows(auxiliary)
+            return hidden if auxiliary is None else (hidden, auxiliary)
+
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
-        if hidden.ndim != 2 or positions.shape[-1] != hidden.shape[0]:
-            raise ValueError("Qwen3.5 positions and embeddings must share token rows")
         hidden, auxiliary = self._run_layers(hidden, positions)
         return hidden if auxiliary is None else (hidden, auxiliary)
 
@@ -1151,6 +1286,37 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(input_ids, positions, input_embedding)
+
+    def select_hidden_rows(self, hidden: torch.Tensor, selected_idxes: torch.Tensor) -> torch.Tensor:
+        pop_selection = getattr(self.model, "pop_last_pcp_selection", None)
+        if pop_selection is not None:
+            cached, cached_idxes, output_is_sharded = pop_selection()
+        else:
+            pop_cached = getattr(self.model, "pop_last_pcp_selected_hidden", None)
+            cached = pop_cached() if pop_cached is not None else None
+            cached_idxes = None
+            output_is_sharded = False
+        if cached is not None:
+            req_count = selected_idxes.numel()
+            idx_matches = cached.shape[0] == req_count and (cached_idxes is None or len(cached_idxes) == req_count)
+            if idx_matches and selected_idxes.device.type == "cpu" and cached_idxes is not None:
+                req_idxes = tuple(int(x) for x in selected_idxes.to(torch.long).reshape(-1).tolist())
+                idx_matches = req_idxes == cached_idxes
+            if idx_matches:
+                return cached
+            if output_is_sharded:
+                raise ValueError("PCP cached selected hidden does not match requested selected_idxes")
+        if output_is_sharded:
+            raise RuntimeError("Cannot index_select global selected_idxes on sharded PCP hidden states")
+        idxes = selected_idxes.to(dtype=torch.long, device=hidden.device)
+        return hidden.index_select(0, idxes)
+
+    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
+        if selected_idxes is not None and selected_idxes.numel() > 0:
+            hidden = self.select_hidden_rows(hidden, selected_idxes)
+        if self.lm_head is None:
+            raise RuntimeError("LM head must be loaded or shared before computing logits")
+        return self.lm_head(hidden)
 
     def initialize_tp_norm(self, config: RunnerConfig) -> None:
         if self.cfg.attention_bias:

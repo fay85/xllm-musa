@@ -25,13 +25,19 @@ import torch.nn as nn
 from scripts.logger import logger
 from xllm.python_v2.model_executor.executor import ModelExecutor
 from xllm.python_v2.model_executor.input_batch import InputBatch
-from xllm.python_v2.model_executor.model_input import DpExecutionContext, ModelInput
+from xllm.python_v2.model_executor.model_input import (
+    DpExecutionContext,
+    ModelInput,
+    PcpStepInfo,
+    ShardedEmbedding,
+)
 from xllm.python_v2.model_executor.runtime_input import RequestStates, RuntimeInput
 from xllm.python_v2.platforms.musa._b4q6_replay import allow_startup_q6_capture
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_exchange import drain_pending_deferred_sync
 from xllm.python_v2.platforms.musa.registrations import (
     DEEPSEEK_V41_DSPARK_REGISTRATION,
     DEEPSEEK_V41_REGISTRATION,
@@ -206,8 +212,11 @@ class MusaExecutor:
         is_mtp = model_type in QWEN3_5_MTP_REGISTRATION.model_types or model_type in QWEN4_MTP_REGISTRATION.model_types
         if is_draft and not (block_draft or is_mtp):
             raise NotImplementedError("Unsupported python_v2 MUSA draft model")
-        if any(int(config.get(name, 1)) > 1 for name in ("cp_size", "kv_split_size", "layerwise_split_size")):
-            raise NotImplementedError("python_v2 MUSA base supports TP with replicated KV caches only")
+        cp_size = int(config.get("cp_size", 1))
+        if cp_size not in (1, 2):
+            raise NotImplementedError("python_v2 MUSA supports cp_size 1 or 2 only")
+        if any(int(config.get(name, 1)) > 1 for name in ("kv_split_size", "layerwise_split_size")):
+            raise NotImplementedError("python_v2 MUSA base supports replicated KV caches only")
         default_width = model.draft_query_width if block_draft else (1 if is_draft else speculative_tokens + 1)
         query_width = int(
             config.get(
@@ -234,8 +243,13 @@ class MusaExecutor:
             group = distributed.tp_group(str(config["device"]))
             if group.size() != tp_size or group.rank() != int(config.get("tp_rank", 0)):
                 raise ValueError("MUSA TP process group does not match the model configuration")
+        if cp_size > 1:
+            cp_group = distributed.cp_group(str(config["device"]))
+            if cp_group.size() != cp_size or cp_group.rank() != int(config.get("cp_rank", 0)):
+                raise ValueError("MUSA CP process group does not match the model configuration")
         self.model = model
         self._is_draft = is_draft
+        self._cp_size = cp_size
         self._dsv41_target = str(config.get("model_type")) in DEEPSEEK_V41_REGISTRATION.model_types
         self._is_dspark = is_dspark
         if self._dsv41_target:
@@ -458,6 +472,29 @@ class MusaExecutor:
             else:
                 load_context.synchronize_event(request.draft_load_event_index)
             load_context = None
+        pcp_step_info = None
+        sharded_input_embedding = None
+        raw_pcp_info = request.pcp_step_info
+        if isinstance(raw_pcp_info, Mapping):
+            raw_selected = raw_pcp_info.get("selected_token_idxes") or ()
+            pcp_step_info = PcpStepInfo(
+                allow_skip_gather=bool(raw_pcp_info.get("allow_skip_gather", False)),
+                defer_state_sync=bool(raw_pcp_info.get("defer_state_sync", False)),
+                is_final_prefill_chunk=bool(raw_pcp_info.get("is_final_prefill_chunk", False)),
+                selected_token_idxes=tuple(int(x) for x in raw_selected),
+            )
+            raw_layout = raw_pcp_info.get("input_embedding_layout")
+            if isinstance(raw_layout, Mapping) and str(raw_layout.get("kind", "FULL")) == "SHARDED":
+                if input_embedding is None:
+                    raise RuntimeError("SHARDED input_embedding_layout requires input_embedding tensor")
+                row_offsets = tuple(int(x) for x in raw_layout.get("row_offsets", ()))
+                global_rows = int(raw_layout.get("global_rows", 0))
+                sharded_input_embedding = ShardedEmbedding(
+                    tensor=input_embedding,
+                    global_rows=global_rows,
+                    row_offsets=row_offsets,
+                )
+                input_embedding = None
         model_input = ModelInput(
             input_ids=request.input_ids,
             positions=request.positions,
@@ -471,6 +508,8 @@ class MusaExecutor:
             dp_context=_dp_execution_context(request.metadata),
             layer_synchronizer=request.layer_synchronizer,
             layer_load_context=load_context,
+            sharded_input_embedding=sharded_input_embedding,
+            pcp_step_info=pcp_step_info,
         )
         if request.is_graph_warmup:
             self._warmup_attention()
@@ -489,6 +528,14 @@ class MusaExecutor:
         if self._graph_warmup_pending:
             self.executor.validate_graph_capture()
             self._graph_warmup_pending = False
+        if self._cp_size > 1 and not self._is_draft:
+            drain_pending_deferred_sync()
+            return self.executor.execute_model(model_input)
+        if self._cp_size > 1 and self._is_draft:
+            try:
+                return self.executor.execute_model(model_input)
+            finally:
+                drain_pending_deferred_sync()
         return self.executor.execute_model(model_input)
 
 

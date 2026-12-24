@@ -25,16 +25,35 @@ from xllm.python_v2.model_executor.execution_context import ExecutionMetadataBui
 from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import StageOutput
+from xllm.python_v2.model_executor.runner import RunnerConfig
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
+from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+from xllm.python_v2.platforms.musa.execution_metadatas.pcp_metadata import (
+    PcpMetadata,
+    build_pcp_metadata,
+    validate_sharded_embedding_for_metadata,
+)
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_exchange import PcpExchange, drain_pending_deferred_sync
 
 
 class EagerRunner:
     last_graph_rows: int | None = None
 
-    def __init__(self, model: nn.Module, builders: Sequence[ExecutionMetadataBuilder]) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        builders: Sequence[ExecutionMetadataBuilder],
+        config: RunnerConfig | None = None,
+    ) -> None:
         self.model = model
         self.builders = tuple(builders)
         self._short_prefill_warmed_up = False
+        model_cfg = config.model_config if config is not None else {}
+        self._cp_size = int(model_cfg.get("cp_size", 1))
+        self._cp_rank = int(model_cfg.get("cp_rank", 0))
+        self._instance_role = str(model_cfg.get("instance_role", "DEFAULT"))
+        self._enable_prefix_cache = bool(model_cfg.get("enable_prefix_cache", False))
 
     def can_execute(self, inputs: ModelInput) -> bool:
         return True
@@ -100,7 +119,40 @@ class EagerRunner:
             value = builder.build(inputs.input_batch, inputs.metadata)
             validate_metadata(builder, value)
             contexts[builder.metadata_type] = value
+        pcp_exchange: PcpExchange | None = None
+        if self._cp_size > 1:
+            paged_meta = contexts.get(PagedAttentionMetadata)
+            gdn_meta = contexts.get(GdnMetadata)
+            pcp_meta = build_pcp_metadata(
+                num_rows=int(inputs.positions.shape[-1]),
+                cp_size=self._cp_size,
+                cp_rank=self._cp_rank,
+                instance_role=self._instance_role,
+                enable_prefix_cache=self._enable_prefix_cache,
+                paged_metadata=paged_meta if isinstance(paged_meta, PagedAttentionMetadata) else None,
+                gdn_metadata=gdn_meta if isinstance(gdn_meta, GdnMetadata) else None,
+                step_info=inputs.pcp_step_info,
+            )
+            if inputs.sharded_input_embedding is not None:
+                validate_sharded_embedding_for_metadata(inputs.sharded_input_embedding, pcp_meta)
+                if pcp_meta is not None:
+                    pcp_meta.sharded_input_embedding = inputs.sharded_input_embedding
+            if pcp_meta is not None:
+                pcp_exchange = PcpExchange(pcp_meta)
+                contexts[PagedAttentionMetadata] = pcp_meta.local_paged_metadata
+                if pcp_meta.local_gdn_metadata is not None:
+                    contexts[GdnMetadata] = pcp_meta.local_gdn_metadata
+                contexts[PcpMetadata] = pcp_meta
+                contexts[PcpExchange] = pcp_exchange
+        elif inputs.sharded_input_embedding is not None:
+            raise RuntimeError("Received sharded PCP input embedding when cp_size == 1")
         context = ForwardContext(contexts, inputs.layer_synchronizer, inputs.layer_load_context)
-        with set_forward_context(context):
-            output = self.model(inputs.input_ids, inputs.positions, inputs.input_embedding)
+        try:
+            with set_forward_context(context):
+                output = self.model(inputs.input_ids, inputs.positions, inputs.input_embedding)
+        except BaseException:
+            if pcp_exchange is not None:
+                pcp_exchange.abort()
+            drain_pending_deferred_sync()
+            raise
         return cast(StageOutput, output)

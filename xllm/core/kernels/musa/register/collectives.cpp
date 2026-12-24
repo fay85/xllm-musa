@@ -15,14 +15,34 @@ limitations under the License.
 
 #include <torch/library.h>
 
+#include <vector>
+
 #include "core/kernels/musa/all_reduce_norm.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/register/builtin.h"
 
 namespace xllm {
+namespace {
+
+bool multi_tensor_pack_bytes_op(const std::vector<torch::Tensor>& srcs,
+                                torch::Tensor packed_dst) {
+  return kernel::musa::multi_tensor_pack_bytes(srcs, packed_dst);
+}
+
+bool multi_tensor_unpack_bytes_op(const torch::Tensor& packed_src,
+                                  const std::vector<torch::Tensor>& dsts) {
+  return kernel::musa::multi_tensor_unpack_bytes(packed_src, dsts);
+}
+
+}  // namespace
 
 void register_collectives_schemas(torch::Library& m) {
   m.def("tp_norm_signal_size() -> int");
+  m.def(
+      "multi_tensor_pack_bytes(Tensor[] srcs, Tensor(a!) packed_dst) -> bool");
+  m.def(
+      "multi_tensor_unpack_bytes(Tensor packed_src, Tensor(a!)[] dsts) -> "
+      "bool");
   m.def(
       "tp_all_reduce(Tensor rank_data, Tensor partial_pointers, Tensor "
       "signal_pointers, Tensor(a!) input, "
@@ -47,6 +67,9 @@ void register_collectives_schemas(torch::Library& m) {
 
 void register_collectives_musa(torch::Library& m) {
   m.impl("tp_all_reduce", TORCH_FN(xllm::kernel::musa::tp_all_reduce));
+  m.impl("multi_tensor_pack_bytes", TORCH_FN(xllm::multi_tensor_pack_bytes_op));
+  m.impl("multi_tensor_unpack_bytes",
+         TORCH_FN(xllm::multi_tensor_unpack_bytes_op));
   m.impl("tp_all_reduce_gemma_rms_norm",
          TORCH_FN(xllm::kernel::musa::tp_all_reduce_gemma_rms_norm));
   m.impl("tp_all_reduce_gemma_rms_norm_quant_out",

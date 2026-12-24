@@ -135,6 +135,12 @@ class ProcessGroup {
 
   virtual std::string hccl_comm_name(bool init_comm = true);
 
+  // Optional fast-path hook overridden by platform ProcessGroup subclasses.
+  virtual bool try_broadcast_host_metadata(torch::Tensor& /*tensor*/,
+                                           int32_t /*root_rank*/) {
+    return false;
+  }
+
 #if defined(USE_NPU)
   // Initialize the HCCL point-to-point communicators for every peer while
   // device memory is still available. Runs at most once per process group.

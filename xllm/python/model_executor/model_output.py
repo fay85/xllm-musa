@@ -50,3 +50,5 @@ class ModelOutput:
     precomputed_greedy_tokens: torch.Tensor | None = None
     # Optional local-shard BF16 logits from inside decode graph for SampleVerifyGraph.
     precomputed_local_logits: torch.Tensor | None = None
+    # Actual row layout of hidden_states returned by context-parallel forward.
+    hidden_layout: object | None = None

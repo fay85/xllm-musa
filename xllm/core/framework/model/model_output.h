@@ -18,11 +18,27 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "core/framework/model/mtp_topk_state.h"
 
 namespace xllm {
+
+enum class PcpHiddenLayoutKind : int8_t {
+  FULL = 0,
+  SHARDED = 1,
+};
+
+struct PcpHiddenLayout {
+  PcpHiddenLayoutKind kind = PcpHiddenLayoutKind::FULL;
+  int64_t global_rows = 0;
+  std::vector<int64_t> row_offsets;
+
+  bool is_sharded() const { return kind == PcpHiddenLayoutKind::SHARDED; }
+};
+
 struct ModelOutput {
   // A complete draft proposal lets callers skip LM-head projection and
   // sampling; hidden_states may be undefined. Otherwise, use the existing
@@ -49,6 +65,8 @@ struct ModelOutput {
   torch::Tensor precomputed_local_logits;
   // Backend-neutral state emitted for the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
+  // Actual layout of hidden_states returned by the model forward.
+  PcpHiddenLayout hidden_layout;
 
   ModelOutput() = default;
 

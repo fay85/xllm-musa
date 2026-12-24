@@ -844,6 +844,7 @@ struct NativeTopology {
 std::optional<NativeTopology> validate_native_topology(
     const InstanceInfo& instance_info,
     size_t device_count,
+    bool last_cp_rank_only,
     std::string* error) {
   const ParallelConfig& parallel = ParallelConfig::get_instance();
   if (parallel.tp_size() <= 0 || parallel.dp_size() <= 0 ||
@@ -857,8 +858,25 @@ std::optional<NativeTopology> validate_native_topology(
     set_error("Native V2 runtime and registered DP topology disagree", error);
     return std::nullopt;
   }
-  const uint64_t dp_cp_size = static_cast<uint64_t>(parallel.dp_size()) *
-                              static_cast<uint64_t>(parallel.cp_size());
+  const uint32_t dp = static_cast<uint32_t>(parallel.dp_size());
+  if (last_cp_rank_only) {
+    const uint64_t expected_device_count =
+        static_cast<uint64_t>(dp) * static_cast<uint64_t>(parallel.tp_size());
+    if (device_count == 0 ||
+        device_count > std::numeric_limits<uint32_t>::max() ||
+        device_count != expected_device_count) {
+      set_error("Native V2 observed worker topology is invalid", error);
+      return std::nullopt;
+    }
+    return NativeTopology{
+        .tp = static_cast<uint32_t>(parallel.tp_size()),
+        .dp = dp,
+        .cp = 1,
+        .ep = static_cast<uint32_t>(parallel.ep_size()),
+    };
+  }
+  const uint32_t cp = static_cast<uint32_t>(parallel.cp_size());
+  const uint64_t dp_cp_size = static_cast<uint64_t>(dp) * cp;
   if (device_count == 0 ||
       device_count > std::numeric_limits<uint32_t>::max() ||
       device_count % dp_cp_size != 0) {
@@ -867,8 +885,8 @@ std::optional<NativeTopology> validate_native_topology(
   }
   return NativeTopology{
       .tp = static_cast<uint32_t>(device_count / dp_cp_size),
-      .dp = static_cast<uint32_t>(parallel.dp_size()),
-      .cp = static_cast<uint32_t>(parallel.cp_size()),
+      .dp = dp,
+      .cp = cp,
       .ep = static_cast<uint32_t>(parallel.ep_size()),
   };
 }
@@ -1018,8 +1036,12 @@ collect_native_provider_descriptor_config(
   const size_t device_count = aggregated
                                   ? static_cast<size_t>(configured_device_count)
                                   : instance_info.cluster_ids.size();
-  const std::optional<NativeTopology> topology =
-      validate_native_topology(instance_info, device_count, error);
+  const bool last_cp_rank_only =
+      !aggregated &&
+      Platform::is_cp_kv_complete_on_last_rank(
+          parallel.cp_size(), parallel.kv_split_size_effective());
+  const std::optional<NativeTopology> topology = validate_native_topology(
+      instance_info, device_count, last_cp_rank_only, error);
   if (!topology.has_value()) {
     return std::nullopt;
   }
@@ -1136,8 +1158,8 @@ collect_encoder_provider_descriptor_config(const InstanceInfo& instance_info,
     return std::nullopt;
   }
   const size_t device_count = engine.device_count();
-  const std::optional<NativeTopology> topology =
-      validate_native_topology(instance_info, device_count, error);
+  const std::optional<NativeTopology> topology = validate_native_topology(
+      instance_info, device_count, /*last_cp_rank_only=*/false, error);
   if (!topology.has_value()) {
     return std::nullopt;
   }

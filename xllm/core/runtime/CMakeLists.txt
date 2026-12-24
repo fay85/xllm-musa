@@ -112,6 +112,8 @@ cc_library(
     json_object_decode_adapter.cpp
     speculative_worker_impl.cpp
     mtp_worker_impl.cpp
+    $<$<BOOL:${USE_MUSA}>:musa_mtp_prefill.cpp>
+    $<$<NOT:$<BOOL:${USE_MUSA}>>:default_mtp_prefill.cpp>
     suffix_worker_impl.cpp
     eagle3_worker_impl.cpp
     dflash_worker_impl.cpp

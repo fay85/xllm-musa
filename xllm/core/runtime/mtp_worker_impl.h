@@ -58,6 +58,9 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // MTP composite: leaves own model-specific NPU input preparation.
   bool owns_npu_parallel_input_prepare() const override;
 
+  void prepare_work_before_execute(const ForwardInput& input,
+                                   ForwardInput& processed_input) override;
+
   std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
   std::optional<ForwardOutput> step_decode(const ForwardInput& inputs) override;
   std::optional<ForwardOutput> step_empty(const ForwardInput& inputs) override;
@@ -179,6 +182,22 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void prepare_draft_from_pending_target(
       ForwardInput& draft_input,
       const ForwardInput& block_table_source);
+
+ private:
+  struct PrefillPcpPlan {
+    std::optional<ForwardInput> target_input;
+    bool active = false;
+    bool allow_skip_gather = false;
+    bool is_final_prefill_chunk = false;
+    std::vector<int64_t> selected_token_idxes_host;
+  };
+
+  void populate_prefill_pcp_selected_idxes(const ForwardInput& input,
+                                           ForwardInput& processed_input) const;
+  PrefillPcpPlan prepare_prefill_pcp_target(const ForwardInput& input) const;
+  void apply_prefill_pcp_draft(const PrefillPcpPlan& plan,
+                               const PcpHiddenLayout& target_hidden_layout,
+                               ForwardInput& prefill_input) const;
 
  protected:
   // Rejection sampling produces accepted state on the compute stream.  Keep

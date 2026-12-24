@@ -49,6 +49,7 @@ class ModelOutput:
     aux_hidden_states: torch.Tensor | None = None
     precomputed_greedy_tokens: torch.Tensor | None = None
     precomputed_local_logits: torch.Tensor | None = None
+    hidden_layout: object | None = None
 
 
 StageOutput = torch.Tensor | tuple[torch.Tensor, ...] | DraftDecoderOutput | ModelOutput

@@ -30,6 +30,7 @@ limitations under the License.
 #include <variant>
 
 #include "common/types.h"
+#include "core/framework/model/model_output.h"
 #include "framework/block/block.h"
 #include "framework/eplb/eplb_info.h"
 #include "platform/layer_synchronizer.h"
@@ -717,6 +718,14 @@ struct MultiModalInput {
   }
 };
 
+struct PcpStepInfo {
+  bool allow_skip_gather = false;
+  bool defer_state_sync = false;
+  bool is_final_prefill_chunk = false;
+  std::vector<int64_t> selected_token_idxes_host;
+  PcpHiddenLayout input_embedding_layout;
+};
+
 struct ParallelInput {
   // num tokens of all workers, mainly used for dp case
   std::vector<int32_t> dp_global_token_nums;
@@ -741,6 +750,7 @@ struct ParallelInput {
 
   DpEpPaddingData dp_ep_padding_data;
   NpuCpPlan cp_plan;
+  std::optional<PcpStepInfo> pcp_step_info;
   // int8 active-token mask for aclnnMegaMoe, length = padded token count.
   // Only set by the ACL graph executor (persistent buffer) so captured
   // mega graphs can replay with per-step real token counts; eager mode
@@ -780,6 +790,7 @@ struct ParallelInput {
     out.dp_ep_padding_data = dp_ep_padding_data;
     out.mega_active_mask = mega_active_mask;
     out.cp_plan = cp_plan.to(device);
+    out.pcp_step_info = pcp_step_info;
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
     defined(USE_MUSA)
     out.layer_synchronizer = layer_synchronizer;

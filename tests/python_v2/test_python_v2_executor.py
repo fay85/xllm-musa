@@ -161,7 +161,7 @@ def test_model_registry_uses_the_embedded_platform(monkeypatch: pytest.MonkeyPat
 def test_musa_runtime_bridge_exposes_named_moe_ep(monkeypatch: pytest.MonkeyPatch) -> None:
     tp, dp, ep = object(), object(), object()
     monkeypatch.setattr(legacy_distributed, "tp_group", lambda _device: tp)
-    monkeypatch.setattr(collectives, "named_group", lambda name, _device: {"dp": dp, "moe_ep": ep}[name])
+    monkeypatch.setattr(collectives, "named_group", lambda name, _device: {"dp": dp, "moe_ep": ep}.get(name))
     assert python_v2_executor._runtime_distributed_groups({"platform": "musa", "device": "musa:0"}) == {
         "tp": tp,
         "dp": dp,

@@ -46,6 +46,7 @@ class RuntimeInput:
     mtp_draft_step: int = 0
     adapter_ids: object | None = None
     q_seq_lens: object | None = None
+    pcp_step_info: object | None = None
 
 
 class PlatformExecutor(Protocol):

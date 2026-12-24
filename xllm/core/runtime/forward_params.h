@@ -234,6 +234,8 @@ struct ForwardOutput {
   std::vector<std::optional<EncoderResult>> encoder_results;
   // Optional rows of the returned embeddings with live draft context KV.
   torch::Tensor draft_context_rows;
+  // Actual layout of sample_output.embeddings returned by target prefill.
+  PcpHiddenLayout hidden_layout;
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<std::string> failed_request_ids;
   // Requests whose PUSH transfer ended without proof that the destination

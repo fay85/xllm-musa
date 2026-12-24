@@ -149,6 +149,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
 set(_TORCH_MUSA_KERNEL_SRCS
   attention_decode.cpp
   fp8_query_cast.cu
+  multi_tensor_copy.cu
   gdn_decode.cu
   gdn_gate_projection.cu
   gdn_prefill.cpp

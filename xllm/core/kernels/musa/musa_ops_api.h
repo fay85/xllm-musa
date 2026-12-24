@@ -554,6 +554,11 @@ std::tuple<torch::Tensor, torch::Tensor> fused_qk_norm_partial_mrope_fp8(
 
 torch::Tensor query_cast_fp8_e4m3(const torch::Tensor& query);
 
+bool multi_tensor_pack_bytes(const std::vector<torch::Tensor>& srcs,
+                             torch::Tensor& packed_dst);
+bool multi_tensor_unpack_bytes(const torch::Tensor& packed_src,
+                               const std::vector<torch::Tensor>& dsts);
+
 std::pair<torch::Tensor, torch::Tensor> gather_fp8_paged_kv_contiguous(
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache,

@@ -40,7 +40,7 @@ class MusaRunnerBackendFactory:
     ) -> tuple[ExecutionBackend, ExecutionBackend | None]:
         if isinstance(model, _TpNormInitializable):
             model.initialize_tp_norm(config)
-        eager = EagerRunner(model, builders)
+        eager = EagerRunner(model, builders, config)
         graph = (
             MusaGraphRunner(model, builders, config, self._capture)
             if config.enable_graph

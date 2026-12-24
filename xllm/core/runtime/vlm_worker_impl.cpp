@@ -41,6 +41,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/sampling/sampler.h"
+#include "core/platform/platform.h"
 #include "core/runtime/py_multimodal_executor.h"
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/model/model_input_params.h"
@@ -454,9 +455,14 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     }
 #endif
   };
+  const auto& parallel_args = context_.get_parallel_args();
+  const bool skip_non_last_cp_push =
+      Platform::is_cp_kv_complete_on_last_rank(
+          parallel_args.cp_size(), parallel_args.kv_split_size_effective()) &&
+      parallel_args.cp_rank() != parallel_args.cp_size() - 1;
   auto fail_aborted_push = [&]() {
     abort_push();
-    if (options_.kv_cache_transfer_mode() == "PUSH" &&
+    if (options_.kv_cache_transfer_mode() == "PUSH" && !skip_non_last_cp_push &&
         !canonical_request_ids.empty()) {
       KVTransferTaskResult result;
       result.request_ids = canonical_request_ids;
@@ -474,7 +480,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       kv_transfers->wait();
     }
   });
-  if (options_.kv_cache_transfer_mode() == "PUSH" &&
+  if (options_.kv_cache_transfer_mode() == "PUSH" && !skip_non_last_cp_push &&
       !input.transfer_kv_infos.empty()) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU) || \
     defined(USE_MUSA)
@@ -865,6 +871,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     if (!input.input_params.meta.batch_forward_type.is_decode() &&
         !is_spec_draft_) {
       output.sample_output.embeddings = embeddings;
+      output.hidden_layout = std::move(model_output.hidden_layout);
       if (selected_hidden_for_target_cache.defined()) {
         output.sample_output.selected_embeddings =
             selected_hidden_for_target_cache;
@@ -885,7 +892,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     if (enable_schedule_overlap()) {
       if (kv_transfers->has_pending() ||
           (options_.kv_cache_transfer_mode() == "PUSH" &&
-           !canonical_request_ids.empty())) {
+           !skip_non_last_cp_push && !canonical_request_ids.empty())) {
         output.pending_kv_transfers.push_back(PendingKVTransfer{
             std::move(kv_transfers),
             canonical_request_ids,

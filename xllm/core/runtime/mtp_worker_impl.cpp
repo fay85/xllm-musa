@@ -658,6 +658,12 @@ void MTPWorkerImpl::on_draft_model_loaded(const std::string&) {
 #endif
 }
 
+void MTPWorkerImpl::prepare_work_before_execute(const ForwardInput& input,
+                                                ForwardInput& processed_input) {
+  SpeculativeWorkerImpl::prepare_work_before_execute(input, processed_input);
+  populate_prefill_pcp_selected_idxes(input, processed_input);
+}
+
 bool MTPWorkerImpl::owns_npu_parallel_input_prepare() const { return false; }
 
 void MTPWorkerImpl::drain_pending_draft_contexts() {
@@ -794,9 +800,13 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   ForwardInput target_prepared;
   ForwardInput draft_prepared;
 
+  PrefillPcpPlan pcp_plan = prepare_prefill_pcp_target(input);
+  const ForwardInput& target_run_input =
+      pcp_plan.target_input.has_value() ? *pcp_plan.target_input : input;
   // run the target model to get first token and hidden states
   ForwardOutput output =
-      run_forward(*impl_, input, *prepare_stream_, target_prepared).value();
+      run_forward(*impl_, target_run_input, *prepare_stream_, target_prepared)
+          .value();
   COUNTER_ADD(speculative_execution_latency_seconds_target,
               target_timer.elapsed_seconds());
   if (!output.sample_output.embeddings.defined() &&
@@ -808,22 +818,38 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   check_draft_input_embedding(embeddings, /*phase=*/"prefill");
   ForwardInput prefill_input;
   prepare_prefill_inputs(input, prefill_input);
+
+  const bool has_selected_tokens =
+      input.sampling_params.selected_token_idxes.defined();
+  torch::Tensor sampled_tokens_host;
   torch::Tensor sampled_ids;
   {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    prefill_input.wait_for_metadata(*compute_stream_);
     // Target prefill seeds the MTP decode cache. Under orthogonal CP x TP each
     // CP shard samples independently unless this token is synchronized across
     // both axes; caching divergent tokens makes the first decode input disagree
     // with the non-driver CP shard's DecodeState.
-    synchronize_speculative_tokens(
-        output.sample_output.next_tokens,
+    const bool broadcast_sampled =
         get_optimization_config().enable_spec_token_broadcast &&
-            input.sampling_params.sampling_mode != SamplingMode::GREEDY);
+        input.sampling_params.sampling_mode != SamplingMode::GREEDY;
+    sampled_tokens_host = synchronize_prefill_speculative_tokens(
+        output.sample_output.next_tokens, broadcast_sampled, *compute_stream_);
+    const bool has_selected_target_hidden =
+        output.sample_output.selected_embeddings.defined() ||
+        output.selected_hidden.defined();
     if (embeddings.defined()) {
-      prefill_input.input_params.embedding.input_embedding = embeddings.clone();
+      const bool need_clone =
+          !Platform::is_musa() ||
+          (has_selected_tokens && !has_selected_target_hidden);
+      prefill_input.input_params.embedding.input_embedding =
+          need_clone ? embeddings.clone() : std::move(embeddings);
     }
+    apply_prefill_pcp_draft(pcp_plan, output.hidden_layout, prefill_input);
     if (output.sample_output.next_tokens.defined()) {
-      sampled_ids = to_cpu_contiguous(output.sample_output.next_tokens,
+      sampled_ids = to_cpu_contiguous(sampled_tokens_host.defined()
+                                          ? sampled_tokens_host
+                                          : output.sample_output.next_tokens,
                                       /*dtype=*/torch::kLong);
       const auto replacements = tensor_slice<int64_t>(sampled_ids);
       auto* tokens = prefill_input.token_ids_host.data_ptr<int32_t>();
@@ -857,10 +883,19 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
 
   if (input.sampling_params.selected_token_idxes.defined()) {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    const bool has_selected_target_hidden =
+        output.sample_output.selected_embeddings.defined() ||
+        output.selected_hidden.defined();
+    if (output.hidden_layout.is_sharded()) {
+      CHECK(has_selected_target_hidden)
+          << "MUSA sharded PCP output requires gathered selected target hidden "
+             "states before writing EmbeddingCache";
+    }
     const torch::Tensor& target_hidden =
         output.sample_output.selected_embeddings.defined()
             ? output.sample_output.selected_embeddings
-            : embeddings;
+            : (output.selected_hidden.defined() ? output.selected_hidden
+                                                : embeddings);
     output.sample_output.embeddings =
         embedding_cache_
             ->write_prefill_target_context(
