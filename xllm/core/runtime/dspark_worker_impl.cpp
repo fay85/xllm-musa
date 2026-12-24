@@ -24,14 +24,39 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
+#include "core/common/instance_role_util.h"
 #include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/sampling/sampler.h"
+#include "core/platform/device.h"
+#include "core/platform/platform.h"
 #include "framework/parallel_state/process_group.h"
 #include "runtime/llm_worker_impl.h"
 #include "util/timer.h"
 
 namespace xllm {
+namespace {
+
+bool has_tree_incompatible_sampling(const SamplingParameters& sampling) {
+  if (sampling.sampling_mode != SamplingMode::GREEDY) {
+    const bool ng_supported =
+        !sampling.use_beam_search && !sampling.logprobs &&
+        !sampling.logprob_token_ids.defined() &&
+        !sampling.filter_mask.defined() && !sampling.filter_bitmask.defined() &&
+        sampling.top_k.defined() && sampling.all_valid_small_topk &&
+        sampling.max_top_k >= 1 && sampling.max_top_k <= 256 &&
+        sampling.do_sample.defined();
+    return !ng_supported;
+  }
+  return sampling.sampling_mode != SamplingMode::GREEDY ||
+         sampling.use_beam_search || sampling.frequency_penalties.defined() ||
+         sampling.presence_penalties.defined() ||
+         sampling.repetition_penalties.defined() ||
+         sampling.unique_token_ids.defined() ||
+         sampling.filter_mask.defined() || sampling.filter_bitmask.defined();
+}
+
+}  // namespace
 
 DSparkWorkerImpl::DSparkWorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
@@ -87,10 +112,6 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
     }
     this->commit_pending_context();
     prepare_decode_input(input);
-    ForwardOutput suffix_draft;
-    if (try_run_local_suffix_tree_verify(input, validate_input, suffix_draft)) {
-      return suffix_draft;
-    }
     return run_decode_draft(input, validate_input);
   }();
 
@@ -112,12 +133,35 @@ ForwardOutput DSparkWorkerImpl::run_decode_draft(const ForwardInput& input,
                              &validate_input);
 }
 
+bool DSparkWorkerImpl::can_request_tree_proposal(
+    const ForwardInput& input,
+    bool prepared,
+    bool has_validate_input) const {
+  if (!has_validate_input || prepared || !Platform::is_musa() ||
+      options_.num_speculative_tokens() != 5 ||
+      (options_.enable_disagg_pd() &&
+       options_.instance_role() != InstanceRole::DECODE) ||
+      enable_schedule_overlap() || target_is_hybrid_recurrent_ ||
+      options_.enable_probabilistic_draft() || draft_vocab_.has_mapping() ||
+      !options_.synthetic_acceptance_rates().empty() ||
+      options_.backend() != "vlm" || parallel_args_.dp_size() != 1 ||
+      parallel_args_.cp_size() != 1 ||
+      parallel_args_.kv_split_size_effective() != 1 ||
+      input.input_params.meta.num_sequences <= 0 ||
+      input.input_params.meta.num_sequences > 16 ||
+      !input.json_object_states.empty() ||
+      has_tree_incompatible_sampling(input.sampling_params)) {
+    return false;
+  }
+  const CausalLM* target = impl_->get_causal_lm();
+  return target != nullptr && target->supports_tree_verify();
+}
+
 ForwardOutput DSparkWorkerImpl::execute_draft_query(
     const ForwardInput& input,
     ForwardInput query_input,
     bool prepared,
-    ForwardInput* validate_input,
-    const LocalSuffixProposal* suffix_proposal) {
+    ForwardInput* validate_input) {
   Timer draft_timer;
   const int32_t batch_size = input.input_params.meta.num_sequences;
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
@@ -126,7 +170,7 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
   ForwardInput processed_input;
   if (prepared) {
     processed_input = std::move(query_input);
-  } else if (should_use_dsv41_single_stream_draft_prepare()) {
+  } else if (this->use_single_stream_spec_prepare()) {
     draft_impl_->prepare_work_before_execute_on_stream(
         query_input,
         processed_input,
@@ -137,8 +181,6 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
     draft_impl_->prepare_work_before_execute_on_stream(
         query_input, processed_input, *prepare_stream_);
   }
-  const bool request_tree_proposal = configure_dsv41_draft_proposal_mode(
-      input, prepared, validate_input != nullptr, processed_input);
   // Take the draft sampling params before any move: clear the sequence-level
   // constraint mask from input.sampling_params (it does not model the expanded
   // draft positions) while keeping every other setting.
@@ -152,6 +194,10 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
   sampling.return_draft_logits =
       options_.enable_probabilistic_draft() &&
       sampling.parameters.sampling_mode != SamplingMode::GREEDY;
+  sampling.enable_probabilistic_draft = options_.enable_probabilistic_draft();
+  const bool requested_tree =
+      can_request_tree_proposal(input, prepared, validate_input != nullptr);
+  sampling.allow_tree_proposal = requested_tree;
   processed_input.input_params.sampling = std::move(sampling);
 
   std::optional<ForwardOutput> draft_output =
@@ -160,21 +206,50 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
                                              /*record_ready_event=*/false);
   CHECK(draft_output.has_value())
       << "DSpark draft forward must return an output.";
-  const bool verify_tree = check_fused_tree_draft_output(
-      request_tree_proposal, batch_size, *draft_output);
+  CHECK(!draft_output->draft_tree_verify || requested_tree)
+      << "DSpark draft returned draft_tree_verify=true without "
+         "allow_tree_proposal.";
+  const bool verify_tree =
+      (validate_input != nullptr) && draft_output->draft_tree_verify;
+  if (verify_tree) {
+    CHECK(draft_output->draft_token_ids.defined() &&
+          draft_output->draft_token_ids.dim() == 2 &&
+          draft_output->draft_token_ids.size(/*dim=*/0) == batch_size &&
+          draft_output->draft_token_ids.size(/*dim=*/1) ==
+              num_speculative_tokens)
+        << "DSpark tree verify requires defined [B, num_speculative_tokens] "
+           "draft_token_ids.";
+    if (draft_output->draft_verify_positions.defined()) {
+      const int64_t expected_verify_positions =
+          static_cast<int64_t>(batch_size) *
+          static_cast<int64_t>(num_speculative_tokens + 1);
+      CHECK(draft_output->draft_verify_positions.dim() == 1 &&
+            (draft_output->draft_verify_positions.scalar_type() ==
+                 torch::kInt32 ||
+             draft_output->draft_verify_positions.scalar_type() ==
+                 torch::kInt64) &&
+            draft_output->draft_verify_positions.numel() ==
+                expected_verify_positions)
+          << "DSpark draft_verify_positions must be 1-D int32/int64 of length "
+             "B * (num_speculative_tokens + 1).";
+    }
+  }
   if (validate_input != nullptr) {
     prepare_validate_inputs(input, *validate_input, verify_tree);
-  }
-  if (verify_tree) {
-    assemble_fused_tree_draft_output(input,
-                                     suffix_proposal,
-                                     batch_size,
-                                     num_speculative_tokens,
-                                     validate_input,
-                                     *draft_output);
-    COUNTER_ADD(speculative_execution_latency_seconds_draft,
-                draft_timer.elapsed_seconds());
-    return std::move(*draft_output);
+    if (verify_tree && draft_output->draft_verify_positions.defined()) {
+      CHECK_EQ(validate_input->positions.dim(), 1)
+          << "DSpark tree verify requires 1-D validate_input.positions.";
+      c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+      if (validate_input->runtime_.metadata_ready_event != nullptr) {
+        CHECK(compute_stream_->wait_event(
+            validate_input->runtime_.metadata_ready_event));
+      }
+      torch::Tensor src = draft_output->draft_verify_positions.to(
+          validate_input->positions.options());
+      CHECK_EQ(validate_input->positions.numel(), src.numel())
+          << "DSpark verify position length mismatch.";
+      validate_input->positions.copy_(src, /*non_blocking=*/true);
+    }
   }
   if (!draft_output->draft_token_ids.defined()) {
     torch::Tensor base_logits = draft_output->logits.view(
@@ -228,8 +303,14 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
     draft_output->draft_logits = std::move(draft_logits);
     draft_output->logits.reset();
   } else {
-    maybe_validate_python_v2_draft_tokens(num_speculative_tokens,
-                                          *draft_output);
+    CHECK_EQ(draft_output->draft_token_ids.dim(), 2)
+        << "DSpark draft_token_ids must be 2-D [B, num_speculative_tokens].";
+    CHECK_EQ(draft_output->draft_token_ids.size(/*dim=*/0), batch_size)
+        << "DSpark draft_token_ids batch size must equal num_sequences.";
+    CHECK_EQ(draft_output->draft_token_ids.size(/*dim=*/1),
+             num_speculative_tokens)
+        << "DSpark draft_token_ids width must equal num_speculative_tokens.";
+    draft_output->logits.reset();
   }
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
               draft_timer.elapsed_seconds());
@@ -276,7 +357,19 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
   this->commit_pending_context();
   std::optional<ForwardOutput> output = DFlashWorkerImpl::step_prefill(input);
   consumed_context_tensors_.clear();
-  maybe_release_low_memory_cache_after_prefill();
+  if (Platform::is_musa() && !device_.unwrap().is_cpu()) {
+    constexpr int64_t kLowMemThresholdBytes = static_cast<int64_t>(4608) << 20;
+    device_.set_device();
+    const int64_t free_bytes = device_.free_memory();
+    if (free_bytes >= 0 && free_bytes < kLowMemThresholdBytes) {
+      Device::empty_cache(device_.index());
+      const int64_t free_after_bytes = device_.free_memory();
+      LOG_FIRST_N(INFO, 16)
+          << "DSV4.1 prefill low-memory cache release: free_before_mb="
+          << (free_bytes >> 20) << " free_after_mb=" << (free_after_bytes >> 20)
+          << " threshold_mb=4608";
+    }
+  }
   return output;
 }
 

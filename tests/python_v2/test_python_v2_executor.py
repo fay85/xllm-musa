@@ -419,3 +419,59 @@ def test_npu_executor_rejects_active_adapter_routing(monkeypatch: pytest.MonkeyP
     )
     with pytest.raises(NotImplementedError, match="LoRA routing"):
         executor.execute(request)
+
+
+def test_legacy_output_forwards_draft_tree_verify_contract() -> None:
+    tokens = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64)
+    verify_positions = torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.int64)
+
+    tree_out = python_v2_executor._legacy_output(
+        V2ModelOutput(
+            draft_proposal=DraftProposal(
+                token_ids=tokens,
+                verify_positions=verify_positions,
+                tree_verify=True,
+            )
+        )
+    )
+    assert isinstance(tree_out, ModelOutput)
+    assert tree_out.draft_tree_verify is True
+    assert tree_out.draft_verify_positions is verify_positions
+    assert tree_out.draft_token_ids is tokens
+
+    linear_out = python_v2_executor._legacy_output(
+        V2ModelOutput(
+            draft_proposal=DraftProposal(
+                token_ids=tokens,
+                verify_positions=None,
+                tree_verify=False,
+            )
+        )
+    )
+    assert isinstance(linear_out, ModelOutput)
+    assert linear_out.draft_tree_verify is None
+    assert linear_out.draft_verify_positions is None
+
+    plain_out = python_v2_executor._legacy_output(V2ModelOutput(hidden_states=torch.zeros((1, 4))))
+    assert isinstance(plain_out, ModelOutput)
+    assert plain_out.draft_tree_verify is None
+    assert plain_out.draft_verify_positions is None
+
+
+def test_musa_graph_trims_verify_positions_to_verify_width() -> None:
+    from xllm.python_v2.platforms.musa.runners.musa_graph import _trim_graph_output
+
+    output = V2ModelOutput(
+        draft_proposal=DraftProposal(
+            token_ids=torch.arange(20, dtype=torch.int64).view(4, 5),
+            verify_positions=torch.arange(24, dtype=torch.int64),
+            tree_verify=True,
+        )
+    )
+    inputs = SimpleNamespace(input_batch=SimpleNamespace(num_tokens=10, num_reqs=2, is_dummy=False))
+    trimmed = _trim_graph_output(output, inputs, query_width=5)
+    assert isinstance(trimmed, V2ModelOutput)
+    assert trimmed.draft_proposal is not None
+    assert trimmed.draft_proposal.token_ids.shape == (2, 5)
+    assert trimmed.draft_proposal.verify_positions is not None
+    assert trimmed.draft_proposal.verify_positions.tolist() == list(range(12))

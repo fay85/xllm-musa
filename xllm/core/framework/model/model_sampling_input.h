@@ -26,6 +26,8 @@ struct ModelSamplingInput {
   int32_t num_draft_steps = 1;
   bool return_draft_logits = false;
   bool return_confidence = false;
+  bool allow_tree_proposal = false;
+  bool enable_probabilistic_draft = false;
   torch::Tensor gumbel_noise;
 };
 

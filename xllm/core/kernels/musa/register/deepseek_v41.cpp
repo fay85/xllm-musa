@@ -19,6 +19,8 @@ limitations under the License.
 #include <torch/library.h>
 #include <torch/torch.h>
 
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -626,6 +628,822 @@ std::tuple<torch::Tensor, torch::Tensor> ds_v41_paged_engram_hash_native(
                                    : std::nullopt);
 }
 
+void check_musa_tensor(const torch::Tensor& tensor,
+                       const torch::Device& device,
+                       torch::ScalarType dtype,
+                       bool require_contiguous,
+                       const char* name) {
+  CHECK(tensor.defined()) << name << " must be defined.";
+  CHECK_EQ(tensor.device().type(), torch::kPrivateUse1)
+      << name << " must reside on a MUSA device.";
+  CHECK_EQ(tensor.device(), device)
+      << name << " must reside on the same MUSA device.";
+  CHECK_EQ(tensor.scalar_type(), dtype) << name << " has unexpected dtype.";
+  if (require_contiguous) {
+    CHECK(tensor.is_contiguous()) << name << " must be contiguous.";
+  }
+}
+
+void check_optional_float_or_bf16(const std::optional<torch::Tensor>& opt,
+                                  const torch::Device& device,
+                                  bool require_contiguous,
+                                  const char* name) {
+  if (!opt.has_value() || !opt->defined() || opt->numel() == 0) {
+    return;
+  }
+  CHECK_EQ(opt->device().type(), torch::kPrivateUse1)
+      << name << " must reside on a MUSA device.";
+  CHECK_EQ(opt->device(), device)
+      << name << " must reside on the same MUSA device.";
+  CHECK(opt->scalar_type() == torch::kFloat32 ||
+        opt->scalar_type() == torch::kBFloat16)
+      << name << " must be float32 or bfloat16.";
+  if (require_contiguous) {
+    CHECK(opt->is_contiguous()) << name << " must be contiguous.";
+  }
+}
+
+void check_sparse_verify_shapes(const torch::Tensor& draft_tokens,
+                                const torch::Tensor& sparse_ids,
+                                const torch::Tensor& sparse_probs,
+                                int64_t expected_query_width) {
+  CHECK_EQ(sparse_ids.size(0), draft_tokens.size(0))
+      << "sparse_ids batch size must match draft_tokens.";
+  CHECK_EQ(sparse_ids.size(1), expected_query_width)
+      << "sparse_ids query width mismatch.";
+  CHECK_LE(sparse_ids.size(2), 256)
+      << "sparse_ids sparse width must be <= 256.";
+  CHECK_EQ(sparse_probs.sizes(), sparse_ids.sizes())
+      << "sparse_probs shape must match sparse_ids.";
+}
+
+void check_optional_typed(const std::optional<torch::Tensor>& opt,
+                          const torch::Device& device,
+                          torch::ScalarType dtype,
+                          bool require_contiguous,
+                          const char* name) {
+  if (!opt.has_value() || !opt->defined() || opt->numel() == 0) {
+    return;
+  }
+  check_musa_tensor(*opt, device, dtype, require_contiguous, name);
+}
+
+void check_verify_positions_tensor(const torch::Tensor& positions,
+                                   const torch::Device& device,
+                                   int64_t expected_cols,
+                                   const char* name) {
+  CHECK(positions.defined()) << name << " must be defined.";
+  CHECK_EQ(positions.device().type(), torch::kPrivateUse1)
+      << name << " must reside on a MUSA device.";
+  CHECK_EQ(positions.device(), device)
+      << name << " must reside on the same MUSA device.";
+  CHECK(positions.scalar_type() == torch::kInt32 ||
+        positions.scalar_type() == torch::kInt64)
+      << name << " must be int32 or int64.";
+  CHECK(positions.dim() == 1 || positions.dim() == 2)
+      << name << " must be 1-D [B*Q] or 2-D [axes, B*Q].";
+  CHECK_EQ(positions.size(-1), expected_cols)
+      << name << " trailing dimension must equal B * Q.";
+  CHECK(positions.is_contiguous()) << name << " must be contiguous.";
+}
+
+uint32_t checked_u32(int64_t value, const char* name) {
+  CHECK_GE(value, 0) << name << " must be non-negative.";
+  CHECK_LE(value, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+      << name << " exceeds uint32_t range.";
+  return static_cast<uint32_t>(value);
+}
+
+int32_t checked_i32(int64_t value, const char* name) {
+  CHECK_GE(value, static_cast<int64_t>(std::numeric_limits<int32_t>::min()))
+      << name << " is below int32_t range.";
+  CHECK_LE(value, static_cast<int64_t>(std::numeric_limits<int32_t>::max()))
+      << name << " exceeds int32_t range.";
+  return static_cast<int32_t>(value);
+}
+
+void ds_v41_dspark_assemble_tree_step(
+    const torch::Tensor& dspark_tree,
+    const std::optional<torch::Tensor>& suffix_tokens,
+    const std::optional<torch::Tensor>& suffix_mode,
+    torch::Tensor out_draft_tokens,
+    torch::Tensor positions_inout,
+    int64_t num_spec_tokens,
+    bool always_tree) {
+  CHECK(dspark_tree.defined() && dspark_tree.dim() == 2)
+      << "dspark_tree must be a defined 2-D tensor.";
+  const torch::Device dev = dspark_tree.device();
+  check_musa_tensor(dspark_tree,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/false,
+                    "dspark_tree");
+  const int64_t batch_size = dspark_tree.size(0);
+  CHECK_GE(batch_size, 1) << "dspark_assemble_tree_step requires batch >= 1.";
+  CHECK(num_spec_tokens == 5 || num_spec_tokens == 7 || num_spec_tokens == 9)
+      << "dspark_assemble_tree_step only supports num_spec_tokens in {5, 7, "
+         "9}.";
+  const int64_t min_dspark_cols = (num_spec_tokens == 9) ? 10 : 7;
+  CHECK_GE(dspark_tree.size(1), min_dspark_cols)
+      << "dspark_tree must have at least " << min_dspark_cols << " columns.";
+  const int64_t query_width = num_spec_tokens + 1;
+  check_musa_tensor(out_draft_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "out_draft_tokens");
+  CHECK(out_draft_tokens.dim() == 2 && out_draft_tokens.size(0) == batch_size &&
+        out_draft_tokens.size(1) == num_spec_tokens)
+      << "out_draft_tokens must have shape [B, num_spec_tokens].";
+  check_verify_positions_tensor(
+      positions_inout, dev, batch_size * query_width, "positions_inout");
+  check_optional_typed(suffix_tokens,
+                       dev,
+                       torch::kInt64,
+                       /*require_contiguous=*/true,
+                       "suffix_tokens");
+  if (suffix_tokens.has_value() && suffix_tokens->defined() &&
+      suffix_tokens->numel() > 0) {
+    CHECK(suffix_tokens->dim() == 2 && suffix_tokens->size(0) == batch_size &&
+          suffix_tokens->size(1) >= 1)
+        << "suffix_tokens must have shape [B, >= 1].";
+  }
+  check_optional_typed(suffix_mode,
+                       dev,
+                       torch::kInt32,
+                       /*require_contiguous=*/true,
+                       "suffix_mode");
+  if (suffix_mode.has_value() && suffix_mode->defined() &&
+      suffix_mode->numel() > 0) {
+    CHECK(suffix_mode->dim() == 1 && suffix_mode->size(0) == batch_size)
+        << "suffix_mode must have shape [B].";
+  }
+  const torch::Tensor empty;
+  v13_w8r_assemble_tree_step(dspark_tree,
+                             suffix_tokens.value_or(empty),
+                             suffix_mode.value_or(empty),
+                             out_draft_tokens,
+                             positions_inout,
+                             num_spec_tokens,
+                             always_tree);
+}
+
+void ds_v41_tree_2b_greedy_verify(
+    const torch::Tensor& draft_tokens,
+    const torch::Tensor& target_tokens,
+    const torch::Tensor& positions,
+    const torch::Tensor& out_tokens,
+    const torch::Tensor& out_branch_wins,
+    const std::optional<torch::Tensor>& embeddings_inout,
+    const std::optional<torch::Tensor>& out_target_rows) {
+  CHECK(draft_tokens.defined() && draft_tokens.dim() == 2)
+      << "draft_tokens must be a defined 2-D tensor.";
+  CHECK(target_tokens.defined() && target_tokens.dim() == 2)
+      << "target_tokens must be a defined 2-D tensor.";
+  const torch::Device dev = draft_tokens.device();
+  const int64_t batch_size = draft_tokens.size(0);
+  const int64_t num_spec = draft_tokens.size(1);
+  const int64_t query_width = target_tokens.size(1);
+  CHECK_GE(num_spec, 2) << "tree_2b_greedy_verify requires K >= 2.";
+  CHECK_EQ(target_tokens.size(0), batch_size);
+  CHECK_EQ(query_width, num_spec + 1);
+  check_musa_tensor(draft_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "draft_tokens");
+  check_musa_tensor(target_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "target_tokens");
+  check_verify_positions_tensor(
+      positions, dev, batch_size * query_width, "positions");
+  check_musa_tensor(out_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "out_tokens");
+  CHECK_GE(out_tokens.numel(), batch_size * query_width);
+  check_musa_tensor(out_branch_wins,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "out_branch_wins");
+  CHECK_GE(out_branch_wins.numel(), batch_size);
+  if (embeddings_inout.has_value() && embeddings_inout->defined() &&
+      embeddings_inout->numel() > 0) {
+    CHECK_EQ(embeddings_inout->device().type(), torch::kPrivateUse1);
+    CHECK_EQ(embeddings_inout->device(), dev);
+    CHECK(embeddings_inout->is_contiguous());
+  }
+  check_optional_typed(out_target_rows,
+                       dev,
+                       torch::kInt64,
+                       /*require_contiguous=*/true,
+                       "out_target_rows");
+  const torch::Tensor empty;
+  deepseek_v4_tree_2b_greedy_verify_tokens(draft_tokens,
+                                           target_tokens,
+                                           positions,
+                                           out_tokens,
+                                           out_branch_wins,
+                                           embeddings_inout.value_or(empty),
+                                           out_target_rows.value_or(empty));
+}
+
+torch::Tensor ds_v41_sparse_rejection_verify(
+    const torch::Tensor& draft_tokens,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& bonus_tokens,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& u_acc,
+    const torch::Tensor& u_rec,
+    const std::optional<torch::Tensor>& draft_sparse_ids,
+    const std::optional<torch::Tensor>& draft_sparse_probs) {
+  CHECK(draft_tokens.defined() && draft_tokens.dim() == 2);
+  CHECK(sparse_ids.defined() && sparse_ids.dim() == 3);
+  CHECK(sparse_probs.defined() && sparse_probs.dim() == 3);
+  const torch::Device dev = sparse_ids.device();
+  const int64_t num_spec = draft_tokens.size(1);
+  CHECK_GE(num_spec, 1);
+  check_sparse_verify_shapes(
+      draft_tokens, sparse_ids, sparse_probs, num_spec + 1);
+  check_musa_tensor(draft_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/false,
+                    "draft_tokens");
+  check_musa_tensor(sparse_ids,
+                    dev,
+                    torch::kInt32,
+                    /*require_contiguous=*/false,
+                    "sparse_ids");
+  check_musa_tensor(sparse_probs,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/false,
+                    "sparse_probs");
+  check_musa_tensor(bonus_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/false,
+                    "bonus_tokens");
+  check_musa_tensor(
+      do_sample, dev, torch::kBool, /*require_contiguous=*/false, "do_sample");
+  check_musa_tensor(
+      u_acc, dev, torch::kFloat32, /*require_contiguous=*/false, "u_acc");
+  check_musa_tensor(
+      u_rec, dev, torch::kFloat32, /*require_contiguous=*/false, "u_rec");
+  check_optional_typed(draft_sparse_ids,
+                       dev,
+                       torch::kInt32,
+                       /*require_contiguous=*/false,
+                       "draft_sparse_ids");
+  check_optional_typed(draft_sparse_probs,
+                       dev,
+                       torch::kFloat32,
+                       /*require_contiguous=*/false,
+                       "draft_sparse_probs");
+  const torch::Tensor empty;
+  return v13_sparse_rejection_verify(draft_tokens,
+                                     sparse_ids,
+                                     sparse_probs,
+                                     bonus_tokens,
+                                     do_sample,
+                                     u_acc,
+                                     u_rec,
+                                     draft_sparse_ids.value_or(empty),
+                                     draft_sparse_probs.value_or(empty));
+}
+
+torch::Tensor ds_v41_sparse_tree_2b_rejection_verify(
+    const torch::Tensor& draft_tokens,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& positions,
+    const std::optional<torch::Tensor>& do_sample,
+    const std::optional<torch::Tensor>& u_acc,
+    const std::optional<torch::Tensor>& u_rec,
+    torch::Tensor out_branch_wins,
+    torch::Tensor embeddings_inout,
+    int64_t tree_2l_override,
+    int64_t rng_seed) {
+  CHECK(draft_tokens.defined() && draft_tokens.dim() == 2);
+  CHECK(sparse_ids.defined() && sparse_ids.dim() == 3);
+  CHECK(sparse_probs.defined() && sparse_probs.dim() == 3);
+  const torch::Device dev = sparse_ids.device();
+  const int64_t batch_size = draft_tokens.size(0);
+  const int64_t num_spec = draft_tokens.size(1);
+  const int64_t query_width = sparse_ids.size(1);
+  CHECK_GE(num_spec, 2);
+  check_sparse_verify_shapes(
+      draft_tokens, sparse_ids, sparse_probs, num_spec + 1);
+  check_musa_tensor(draft_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/false,
+                    "draft_tokens");
+  check_musa_tensor(sparse_ids,
+                    dev,
+                    torch::kInt32,
+                    /*require_contiguous=*/false,
+                    "sparse_ids");
+  check_musa_tensor(sparse_probs,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/false,
+                    "sparse_probs");
+  check_verify_positions_tensor(
+      positions, dev, batch_size * query_width, "positions");
+  check_optional_typed(
+      do_sample, dev, torch::kBool, /*require_contiguous=*/false, "do_sample");
+  check_optional_typed(
+      u_acc, dev, torch::kFloat32, /*require_contiguous=*/false, "u_acc");
+  check_optional_typed(
+      u_rec, dev, torch::kFloat32, /*require_contiguous=*/false, "u_rec");
+  check_musa_tensor(out_branch_wins,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "out_branch_wins");
+  CHECK_EQ(out_branch_wins.numel(), batch_size);
+  if (embeddings_inout.defined() && embeddings_inout.numel() > 0) {
+    CHECK_EQ(embeddings_inout.device().type(), torch::kPrivateUse1);
+    CHECK_EQ(embeddings_inout.device(), dev);
+    CHECK(embeddings_inout.is_contiguous());
+  }
+  const torch::Tensor empty;
+  return v13_sparse_tree_2b_rejection_verify(
+      draft_tokens,
+      sparse_ids,
+      sparse_probs,
+      positions,
+      do_sample.value_or(empty),
+      u_acc.value_or(empty),
+      u_rec.value_or(empty),
+      out_branch_wins,
+      embeddings_inout,
+      checked_i32(tree_2l_override, "tree_2l_override"),
+      static_cast<uint64_t>(rng_seed));
+}
+
+void ds_v41_local_topk_temp_bf16_out(
+    torch::Tensor local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const std::optional<torch::Tensor>& temperatures,
+    torch::Tensor packed_out) {
+  CHECK(local_logits.defined() && local_logits.dim() == 2);
+  const torch::Device dev = local_logits.device();
+  check_musa_tensor(local_logits,
+                    dev,
+                    torch::kBFloat16,
+                    /*require_contiguous=*/true,
+                    "local_logits");
+  check_musa_tensor(packed_out,
+                    dev,
+                    torch::kInt32,
+                    /*require_contiguous=*/true,
+                    "packed_out");
+  check_optional_float_or_bf16(
+      temperatures, dev, /*require_contiguous=*/true, "temperatures");
+  CHECK_GE(k_out, 1);
+  CHECK_LE(k_out, 256);
+  CHECK_GE(packed_out.numel(), local_logits.size(0) * k_out * 2);
+  const torch::Tensor empty;
+  v13_local_topk_temp_bf16_out(local_logits,
+                               vocab_offset,
+                               k_out,
+                               temperatures.value_or(empty),
+                               packed_out);
+}
+
+void ds_v41_penalty_table_init_slots(
+    torch::Tensor penalty_table,
+    const torch::Tensor& slot_ids,
+    const torch::Tensor& init_mask,
+    const std::optional<torch::Tensor>& unique_token_ids,
+    const std::optional<torch::Tensor>& unique_token_counts,
+    const std::optional<torch::Tensor>& unique_token_ids_lens,
+    int64_t batch_size,
+    int64_t vocab_offset) {
+  CHECK(penalty_table.defined() && penalty_table.dim() == 2);
+  const torch::Device dev = penalty_table.device();
+  check_musa_tensor(penalty_table,
+                    dev,
+                    torch::kInt16,
+                    /*require_contiguous=*/true,
+                    "penalty_table");
+  check_musa_tensor(
+      slot_ids, dev, torch::kInt32, /*require_contiguous=*/true, "slot_ids");
+  check_musa_tensor(
+      init_mask, dev, torch::kUInt8, /*require_contiguous=*/true, "init_mask");
+  check_optional_typed(unique_token_ids,
+                       dev,
+                       torch::kInt64,
+                       /*require_contiguous=*/true,
+                       "unique_token_ids");
+  check_optional_typed(unique_token_counts,
+                       dev,
+                       torch::kInt32,
+                       /*require_contiguous=*/true,
+                       "unique_token_counts");
+  check_optional_typed(unique_token_ids_lens,
+                       dev,
+                       torch::kInt32,
+                       /*require_contiguous=*/true,
+                       "unique_token_ids_lens");
+  const torch::Tensor empty;
+  v13_w5_penalty_table_init_slots(penalty_table,
+                                  slot_ids,
+                                  init_mask,
+                                  unique_token_ids.value_or(empty),
+                                  unique_token_counts.value_or(empty),
+                                  unique_token_ids_lens.value_or(empty),
+                                  batch_size,
+                                  vocab_offset);
+}
+
+void ds_v41_local_penalty_topk_table_bf16_out(
+    torch::Tensor local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids,
+    const std::optional<torch::Tensor>& freq_penalties,
+    const std::optional<torch::Tensor>& pres_penalties,
+    const std::optional<torch::Tensor>& rep_penalties,
+    const std::optional<torch::Tensor>& temperatures,
+    int64_t batch_size,
+    int64_t query_width,
+    torch::Tensor packed_out) {
+  CHECK(local_logits.defined() && local_logits.dim() == 2);
+  const torch::Device dev = local_logits.device();
+  check_musa_tensor(local_logits,
+                    dev,
+                    torch::kBFloat16,
+                    /*require_contiguous=*/true,
+                    "local_logits");
+  check_musa_tensor(penalty_table,
+                    dev,
+                    torch::kInt16,
+                    /*require_contiguous=*/true,
+                    "penalty_table");
+  check_musa_tensor(
+      slot_ids, dev, torch::kInt32, /*require_contiguous=*/true, "slot_ids");
+  check_musa_tensor(packed_out,
+                    dev,
+                    torch::kInt32,
+                    /*require_contiguous=*/true,
+                    "packed_out");
+  check_optional_typed(freq_penalties,
+                       dev,
+                       torch::kFloat32,
+                       /*require_contiguous=*/true,
+                       "freq_penalties");
+  check_optional_typed(pres_penalties,
+                       dev,
+                       torch::kFloat32,
+                       /*require_contiguous=*/true,
+                       "pres_penalties");
+  check_optional_typed(rep_penalties,
+                       dev,
+                       torch::kFloat32,
+                       /*require_contiguous=*/true,
+                       "rep_penalties");
+  check_optional_float_or_bf16(
+      temperatures, dev, /*require_contiguous=*/true, "temperatures");
+  const torch::Tensor empty;
+  v13_local_penalty_topk_table_bf16_out(local_logits,
+                                        vocab_offset,
+                                        k_out,
+                                        penalty_table,
+                                        slot_ids,
+                                        freq_penalties.value_or(empty),
+                                        pres_penalties.value_or(empty),
+                                        rep_penalties.value_or(empty),
+                                        temperatures.value_or(empty),
+                                        batch_size,
+                                        query_width,
+                                        packed_out);
+}
+
+void ds_v41_penalty_table_update_accepted(torch::Tensor penalty_table,
+                                          const torch::Tensor& slot_ids,
+                                          const torch::Tensor& next_tokens_2d,
+                                          int64_t batch_size,
+                                          int64_t query_width,
+                                          int64_t vocab_offset) {
+  CHECK(penalty_table.defined() && penalty_table.dim() == 2);
+  const torch::Device dev = penalty_table.device();
+  check_musa_tensor(penalty_table,
+                    dev,
+                    torch::kInt16,
+                    /*require_contiguous=*/true,
+                    "penalty_table");
+  check_musa_tensor(
+      slot_ids, dev, torch::kInt32, /*require_contiguous=*/true, "slot_ids");
+  check_musa_tensor(next_tokens_2d,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "next_tokens_2d");
+  v13_w5_penalty_table_update_accepted(penalty_table,
+                                       slot_ids,
+                                       next_tokens_2d,
+                                       batch_size,
+                                       query_width,
+                                       vocab_offset);
+}
+
+void ds_v41_sample_verify_pack_params(
+    const std::optional<torch::Tensor>& top_k_b,
+    const std::optional<torch::Tensor>& top_p_b,
+    const std::optional<torch::Tensor>& temps_b,
+    const std::optional<torch::Tensor>& do_sample_b,
+    const std::optional<torch::Tensor>& freq_b,
+    const std::optional<torch::Tensor>& pres_b,
+    const std::optional<torch::Tensor>& rep_b,
+    const std::optional<torch::Tensor>& slot_b,
+    int64_t batch_size,
+    int64_t query_width,
+    int64_t k_pad,
+    int64_t pen_max_slots,
+    int64_t seed_lo,
+    int64_t seed_hi,
+    int64_t step_lo,
+    int64_t step_hi,
+    int64_t is_tree_2l,
+    torch::Tensor out_top_k,
+    torch::Tensor out_top_p,
+    torch::Tensor out_temps,
+    torch::Tensor out_rng_meta,
+    torch::Tensor out_ds_m,
+    torch::Tensor out_ds_b,
+    torch::Tensor out_freq_b,
+    torch::Tensor out_pres_b,
+    torch::Tensor out_rep_b,
+    torch::Tensor out_slot_b) {
+  CHECK_GE(batch_size, 1);
+  CHECK_GE(query_width, 1);
+  const int64_t total_rows = batch_size * query_width;
+  CHECK(out_top_k.defined());
+  const torch::Device dev = out_top_k.device();
+  check_musa_tensor(
+      out_top_k, dev, torch::kInt64, /*require_contiguous=*/true, "out_top_k");
+  check_musa_tensor(out_top_p,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/true,
+                    "out_top_p");
+  check_musa_tensor(out_temps,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/true,
+                    "out_temps");
+  check_musa_tensor(out_rng_meta,
+                    dev,
+                    torch::kInt32,
+                    /*require_contiguous=*/true,
+                    "out_rng_meta");
+  check_musa_tensor(
+      out_ds_m, dev, torch::kBool, /*require_contiguous=*/true, "out_ds_m");
+  check_musa_tensor(
+      out_ds_b, dev, torch::kBool, /*require_contiguous=*/true, "out_ds_b");
+  check_musa_tensor(out_freq_b,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/true,
+                    "out_freq_b");
+  check_musa_tensor(out_pres_b,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/true,
+                    "out_pres_b");
+  check_musa_tensor(out_rep_b,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/true,
+                    "out_rep_b");
+  check_musa_tensor(out_slot_b,
+                    dev,
+                    torch::kInt32,
+                    /*require_contiguous=*/true,
+                    "out_slot_b");
+  CHECK_GE(out_top_k.numel(), total_rows);
+  CHECK_GE(out_top_p.numel(), total_rows);
+  CHECK_GE(out_temps.numel(), total_rows);
+  CHECK_GE(out_ds_m.numel(), total_rows);
+  CHECK_GE(out_rng_meta.numel(), 8);
+  CHECK_GE(out_ds_b.numel(), batch_size);
+  CHECK_GE(out_freq_b.numel(), batch_size);
+  CHECK_GE(out_pres_b.numel(), batch_size);
+  CHECK_GE(out_rep_b.numel(), batch_size);
+  CHECK_GE(out_slot_b.numel(), batch_size);
+  if (top_k_b.has_value() && top_k_b->defined() && top_k_b->numel() > 0) {
+    CHECK_EQ(top_k_b->device().type(), torch::kPrivateUse1)
+        << "top_k_b must reside on a MUSA device.";
+    CHECK_EQ(top_k_b->device(), dev)
+        << "top_k_b must reside on the same MUSA device.";
+    CHECK(top_k_b->scalar_type() == torch::kInt32 ||
+          top_k_b->scalar_type() == torch::kInt64)
+        << "top_k_b must be int32 or int64.";
+  }
+  check_optional_float_or_bf16(
+      top_p_b, dev, /*require_contiguous=*/false, "top_p_b");
+  check_optional_float_or_bf16(
+      temps_b, dev, /*require_contiguous=*/false, "temps_b");
+  check_optional_float_or_bf16(
+      freq_b, dev, /*require_contiguous=*/false, "freq_b");
+  check_optional_float_or_bf16(
+      pres_b, dev, /*require_contiguous=*/false, "pres_b");
+  check_optional_float_or_bf16(
+      rep_b, dev, /*require_contiguous=*/false, "rep_b");
+  check_optional_typed(do_sample_b,
+                       dev,
+                       torch::kBool,
+                       /*require_contiguous=*/false,
+                       "do_sample_b");
+  check_optional_typed(
+      slot_b, dev, torch::kInt32, /*require_contiguous=*/false, "slot_b");
+  const uint32_t seed_lo_u32 = checked_u32(seed_lo, "seed_lo");
+  const uint32_t seed_hi_u32 = checked_u32(seed_hi, "seed_hi");
+  const uint32_t step_lo_u32 = checked_u32(step_lo, "step_lo");
+  const uint32_t step_hi_u32 = checked_u32(step_hi, "step_hi");
+  const int32_t is_tree_2l_i32 = checked_i32(is_tree_2l, "is_tree_2l");
+  const torch::Tensor empty;
+  v13_w5_svg_pack_params(top_k_b.value_or(empty),
+                         top_p_b.value_or(empty),
+                         temps_b.value_or(empty),
+                         do_sample_b.value_or(empty),
+                         freq_b.value_or(empty),
+                         pres_b.value_or(empty),
+                         rep_b.value_or(empty),
+                         slot_b.value_or(empty),
+                         batch_size,
+                         query_width,
+                         k_pad,
+                         pen_max_slots,
+                         seed_lo_u32,
+                         seed_hi_u32,
+                         step_lo_u32,
+                         step_hi_u32,
+                         is_tree_2l_i32,
+                         out_top_k,
+                         out_top_p,
+                         out_temps,
+                         out_rng_meta,
+                         out_ds_m,
+                         out_ds_b,
+                         out_freq_b,
+                         out_pres_b,
+                         out_rep_b,
+                         out_slot_b);
+}
+
+void ds_v41_merge_topk_topp_sample_philox_out(const torch::Tensor& gathered,
+                                              const torch::Tensor& top_k,
+                                              const torch::Tensor& top_p,
+                                              const torch::Tensor& do_sample,
+                                              const torch::Tensor& rng_meta,
+                                              torch::Tensor out_next_tokens,
+                                              torch::Tensor out_sparse_ids,
+                                              torch::Tensor out_sparse_probs) {
+  CHECK(gathered.defined() && gathered.dim() == 4);
+  const torch::Device dev = gathered.device();
+  const int64_t rows = gathered.size(1);
+  const int64_t k_in = gathered.size(2);
+  check_musa_tensor(
+      gathered, dev, torch::kInt32, /*require_contiguous=*/true, "gathered");
+  check_musa_tensor(
+      rng_meta, dev, torch::kInt32, /*require_contiguous=*/true, "rng_meta");
+  CHECK_GE(rng_meta.numel(), 5);
+  check_musa_tensor(out_next_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "out_next_tokens");
+  check_musa_tensor(out_sparse_ids,
+                    dev,
+                    torch::kInt32,
+                    /*require_contiguous=*/true,
+                    "out_sparse_ids");
+  check_musa_tensor(out_sparse_probs,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/true,
+                    "out_sparse_probs");
+  if (top_k.defined() && top_k.numel() > 0) {
+    check_musa_tensor(
+        top_k, dev, torch::kInt64, /*require_contiguous=*/true, "top_k");
+  }
+  if (do_sample.defined() && do_sample.numel() > 0) {
+    check_musa_tensor(
+        do_sample, dev, torch::kBool, /*require_contiguous=*/true, "do_sample");
+  }
+  if (top_p.defined() && top_p.numel() > 0) {
+    CHECK_EQ(top_p.device().type(), torch::kPrivateUse1);
+    CHECK_EQ(top_p.device(), dev);
+    CHECK(top_p.scalar_type() == torch::kFloat32 ||
+          top_p.scalar_type() == torch::kBFloat16);
+    CHECK(top_p.is_contiguous()) << "top_p must be contiguous.";
+  }
+  CHECK_GE(out_next_tokens.numel(), rows);
+  CHECK_GE(out_sparse_ids.numel(), rows * k_in);
+  CHECK_GE(out_sparse_probs.numel(), rows * k_in);
+  v13_merge_topk_topp_sample_philox_out(gathered,
+                                        top_k,
+                                        top_p,
+                                        do_sample,
+                                        rng_meta,
+                                        out_next_tokens,
+                                        out_sparse_ids,
+                                        out_sparse_probs);
+}
+
+void ds_v41_sparse_tree_2b_rejection_verify_philox_out(
+    const torch::Tensor& draft_tokens,
+    const torch::Tensor& sparse_ids,
+    const torch::Tensor& sparse_probs,
+    const torch::Tensor& positions,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& rng_meta,
+    torch::Tensor out_next_tokens,
+    torch::Tensor out_branch_wins) {
+  CHECK(draft_tokens.defined() && draft_tokens.dim() == 2);
+  CHECK(sparse_ids.defined() && sparse_ids.dim() == 3);
+  CHECK(sparse_probs.defined() && sparse_probs.dim() == 3);
+  const torch::Device dev = sparse_ids.device();
+  const int64_t batch_size = draft_tokens.size(0);
+  const int64_t num_spec = draft_tokens.size(1);
+  const int64_t query_width = sparse_ids.size(1);
+  CHECK_GE(num_spec, 2);
+  check_sparse_verify_shapes(
+      draft_tokens, sparse_ids, sparse_probs, num_spec + 1);
+  check_musa_tensor(draft_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "draft_tokens");
+  check_musa_tensor(sparse_ids,
+                    dev,
+                    torch::kInt32,
+                    /*require_contiguous=*/true,
+                    "sparse_ids");
+  check_musa_tensor(sparse_probs,
+                    dev,
+                    torch::kFloat32,
+                    /*require_contiguous=*/true,
+                    "sparse_probs");
+  check_verify_positions_tensor(
+      positions, dev, batch_size * query_width, "positions");
+  if (do_sample.defined() && do_sample.numel() > 0) {
+    check_musa_tensor(
+        do_sample, dev, torch::kBool, /*require_contiguous=*/true, "do_sample");
+  }
+  check_musa_tensor(
+      rng_meta, dev, torch::kInt32, /*require_contiguous=*/true, "rng_meta");
+  CHECK_GE(rng_meta.numel(), 5);
+  check_musa_tensor(out_next_tokens,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "out_next_tokens");
+  check_musa_tensor(out_branch_wins,
+                    dev,
+                    torch::kInt64,
+                    /*require_contiguous=*/true,
+                    "out_branch_wins");
+  CHECK_GE(out_next_tokens.numel(), batch_size * query_width);
+  CHECK_GE(out_branch_wins.numel(), batch_size);
+  v13_sparse_tree_2b_rejection_verify_philox_out(draft_tokens,
+                                                 sparse_ids,
+                                                 sparse_probs,
+                                                 positions,
+                                                 do_sample,
+                                                 rng_meta,
+                                                 out_next_tokens,
+                                                 out_branch_wins);
+}
+
+void ds_v41_apply_tree_2b_emb_copy(torch::Tensor embeddings_inout,
+                                   const torch::Tensor& branch_wins,
+                                   int64_t query_width) {
+  if (!embeddings_inout.defined() || !branch_wins.defined()) {
+    return;
+  }
+  CHECK_EQ(embeddings_inout.device().type(), torch::kPrivateUse1);
+  CHECK_EQ(branch_wins.device(), embeddings_inout.device());
+  CHECK_EQ(embeddings_inout.dim(), 3);
+  CHECK(embeddings_inout.is_contiguous());
+  CHECK_EQ(branch_wins.scalar_type(), torch::kInt64);
+  CHECK_GE(branch_wins.numel(), embeddings_inout.size(0));
+  v13_apply_tree_2b_emb_copy(
+      embeddings_inout, branch_wins, checked_i32(query_width, "query_width"));
+}
+
 }  // namespace
 
 void register_deepseek_v41_def(torch::Library& registry) {
@@ -868,6 +1686,72 @@ void register_deepseek_v41_def(torch::Library& registry) {
                &ds_v41_local_penalty_topk_bf16);
   registry.def("deepseek_v41_merge_topk_topp_sample",
                &ds_v41_merge_topk_topp_sample);
+  registry.def(
+      "deepseek_v41_dspark_assemble_tree_step("
+      "Tensor dspark_tree, Tensor? suffix_tokens, Tensor? suffix_mode, "
+      "Tensor(a!) out_draft_tokens, Tensor(b!) positions_inout, "
+      "int num_spec_tokens, bool always_tree) -> ()");
+  registry.def(
+      "deepseek_v41_tree_2b_greedy_verify("
+      "Tensor draft_tokens, Tensor target_tokens, Tensor positions, "
+      "Tensor(a!) out_tokens, Tensor(b!) out_branch_wins, "
+      "Tensor(c!)? embeddings_inout=None, Tensor(d!)? out_target_rows=None) -> "
+      "()");
+  registry.def(
+      "deepseek_v41_sparse_rejection_verify("
+      "Tensor draft_tokens, Tensor sparse_ids, Tensor sparse_probs, "
+      "Tensor bonus_tokens, Tensor do_sample, Tensor u_acc, Tensor u_rec, "
+      "Tensor? draft_sparse_ids=None, Tensor? draft_sparse_probs=None) -> "
+      "Tensor");
+  registry.def(
+      "deepseek_v41_sparse_tree_2b_rejection_verify("
+      "Tensor draft_tokens, Tensor sparse_ids, Tensor sparse_probs, "
+      "Tensor positions, Tensor? do_sample, Tensor? u_acc, Tensor? u_rec, "
+      "Tensor(a!) out_branch_wins, Tensor(b!) embeddings_inout, "
+      "int tree_2l_override=-1, int rng_seed=0) -> Tensor");
+  registry.def(
+      "deepseek_v41_local_topk_temp_bf16_out("
+      "Tensor(a!) local_logits, int vocab_offset, int k_out, "
+      "Tensor? temperatures, Tensor(b!) packed_out) -> ()");
+  registry.def(
+      "deepseek_v41_penalty_table_init_slots("
+      "Tensor(a!) penalty_table, Tensor slot_ids, Tensor init_mask, "
+      "Tensor? unique_token_ids, Tensor? unique_token_counts, "
+      "Tensor? unique_token_ids_lens, int batch_size, int vocab_offset) -> ()");
+  registry.def(
+      "deepseek_v41_local_penalty_topk_table_bf16_out("
+      "Tensor(a!) local_logits, int vocab_offset, int k_out, "
+      "Tensor penalty_table, Tensor slot_ids, Tensor? freq_penalties, "
+      "Tensor? pres_penalties, Tensor? rep_penalties, Tensor? temperatures, "
+      "int batch_size, int query_width, Tensor(b!) packed_out) -> ()");
+  registry.def(
+      "deepseek_v41_penalty_table_update_accepted("
+      "Tensor(a!) penalty_table, Tensor slot_ids, Tensor next_tokens_2d, "
+      "int batch_size, int query_width, int vocab_offset) -> ()");
+  registry.def(
+      "deepseek_v41_sample_verify_pack_params("
+      "Tensor? top_k_b, Tensor? top_p_b, Tensor? temps_b, Tensor? do_sample_b, "
+      "Tensor? freq_b, Tensor? pres_b, Tensor? rep_b, Tensor? slot_b, "
+      "int batch_size, int query_width, int k_pad, int pen_max_slots, "
+      "int seed_lo, int seed_hi, int step_lo, int step_hi, int is_tree_2l, "
+      "Tensor(a!) out_top_k, Tensor(b!) out_top_p, Tensor(c!) out_temps, "
+      "Tensor(d!) out_rng_meta, Tensor(e!) out_ds_m, Tensor(f!) out_ds_b, "
+      "Tensor(g!) out_freq_b, Tensor(h!) out_pres_b, Tensor(i!) out_rep_b, "
+      "Tensor(j!) out_slot_b) -> ()");
+  registry.def(
+      "deepseek_v41_merge_topk_topp_sample_philox_out("
+      "Tensor gathered, Tensor top_k, Tensor top_p, Tensor do_sample, "
+      "Tensor rng_meta, Tensor(a!) out_next_tokens, "
+      "Tensor(b!) out_sparse_ids, Tensor(c!) out_sparse_probs) -> ()");
+  registry.def(
+      "deepseek_v41_sparse_tree_2b_rejection_verify_philox_out("
+      "Tensor draft_tokens, Tensor sparse_ids, Tensor sparse_probs, "
+      "Tensor positions, Tensor do_sample, Tensor rng_meta, "
+      "Tensor(a!) out_next_tokens, Tensor(b!) out_branch_wins) -> ()");
+  registry.def(
+      "deepseek_v41_apply_tree_2b_emb_copy("
+      "Tensor(a!) embeddings_inout, Tensor branch_wins, int query_width) -> "
+      "()");
   registry.def("deepseek_v4_gate_bf16_fp32", &deepseek_v4_gate_bf16_fp32);
   registry.def("deepseek_v4_hc_post", &deepseek_v4_hc_post);
   registry.def("deepseek_v4_hc_pre_combine", &deepseek_v4_hc_pre_combine);
@@ -899,6 +1783,30 @@ void register_deepseek_v41_impl(torch::Library& registry) {
                 TORCH_FN(deepseek_v41_engram_decode_prepare_async_finish));
   registry.impl("deepseek_v41_engram_decode_prepare_async_abort",
                 TORCH_FN(deepseek_v41_engram_decode_prepare_async_abort));
+  registry.impl("deepseek_v41_dspark_assemble_tree_step",
+                TORCH_FN(ds_v41_dspark_assemble_tree_step));
+  registry.impl("deepseek_v41_tree_2b_greedy_verify",
+                TORCH_FN(ds_v41_tree_2b_greedy_verify));
+  registry.impl("deepseek_v41_sparse_rejection_verify",
+                TORCH_FN(ds_v41_sparse_rejection_verify));
+  registry.impl("deepseek_v41_sparse_tree_2b_rejection_verify",
+                TORCH_FN(ds_v41_sparse_tree_2b_rejection_verify));
+  registry.impl("deepseek_v41_local_topk_temp_bf16_out",
+                TORCH_FN(ds_v41_local_topk_temp_bf16_out));
+  registry.impl("deepseek_v41_penalty_table_init_slots",
+                TORCH_FN(ds_v41_penalty_table_init_slots));
+  registry.impl("deepseek_v41_local_penalty_topk_table_bf16_out",
+                TORCH_FN(ds_v41_local_penalty_topk_table_bf16_out));
+  registry.impl("deepseek_v41_penalty_table_update_accepted",
+                TORCH_FN(ds_v41_penalty_table_update_accepted));
+  registry.impl("deepseek_v41_sample_verify_pack_params",
+                TORCH_FN(ds_v41_sample_verify_pack_params));
+  registry.impl("deepseek_v41_merge_topk_topp_sample_philox_out",
+                TORCH_FN(ds_v41_merge_topk_topp_sample_philox_out));
+  registry.impl("deepseek_v41_sparse_tree_2b_rejection_verify_philox_out",
+                TORCH_FN(ds_v41_sparse_tree_2b_rejection_verify_philox_out));
+  registry.impl("deepseek_v41_apply_tree_2b_emb_copy",
+                TORCH_FN(ds_v41_apply_tree_2b_emb_copy));
 }
 
 }  // namespace xllm::kernel::musa

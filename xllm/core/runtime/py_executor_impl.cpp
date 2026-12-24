@@ -538,6 +538,23 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     }
     output.draft_token_ids = tensor(/*name=*/"draft_token_ids");
     output.draft_logits = tensor(/*name=*/"draft_logits");
+    if (py::hasattr(py_output, "draft_verify_positions")) {
+      output.draft_verify_positions = tensor("draft_verify_positions");
+      if (output.draft_verify_positions.defined()) {
+        CHECK(output.draft_verify_positions.dim() == 1 &&
+              (output.draft_verify_positions.scalar_type() == torch::kInt32 ||
+               output.draft_verify_positions.scalar_type() == torch::kInt64))
+            << "draft_verify_positions must be a 1-D integer tensor.";
+        output.draft_verify_positions =
+            output.draft_verify_positions.contiguous();
+      }
+    }
+    if (py::hasattr(py_output, "draft_tree_verify")) {
+      py::object tree_verify = py_output.attr("draft_tree_verify");
+      if (!tree_verify.is_none()) {
+        output.draft_tree_verify = tree_verify.cast<bool>();
+      }
+    }
     output.draft_confidence_probs = tensor("draft_confidence_probs");
     if (py::hasattr(py_output, "hidden_layout")) {
       py::object py_layout = py_output.attr("hidden_layout");

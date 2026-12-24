@@ -39,6 +39,8 @@ class DraftDecoderOutput:
 class ModelOutput:
     draft_token_ids: torch.Tensor | None = None
     draft_logits: torch.Tensor | None = None
+    draft_verify_positions: torch.Tensor | None = None
+    draft_tree_verify: bool | None = None
     draft_confidence_probs: torch.Tensor | None = None
     hidden_states: torch.Tensor | None = None
     residual: torch.Tensor | None = None

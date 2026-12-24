@@ -315,5 +315,106 @@ with (
            globals);
 }
 
+TEST_F(PyRuntimeModuleTest, ExposesDraftTreeProposalMetadataAndSamplingFlags) {
+  py::gil_scoped_acquire gil;
+  py::module_::import("xllm.python._npu_bootstrap");
+  ensure_xllm_runtime_module();
+  ModelInputParams params;
+  params.meta.is_graph_warmup = true;
+  params.embedding.local_suffix_draft_tokens = {11, 12, 13, 14, 15};
+  auto metadata = std::make_shared<layer::AttentionMetadata>();
+  PyAttentionMetadataView view(metadata, params);
+  EXPECT_TRUE(view.is_graph_warmup());
+  EXPECT_EQ(view.suffix_draft_tokens(),
+            (std::vector<int32_t>{11, 12, 13, 14, 15}));
+
+  ModelSamplingInput sampling;
+  sampling.allow_tree_proposal = true;
+  sampling.enable_probabilistic_draft = true;
+  py::object py_sampling = py::cast(sampling);
+  EXPECT_TRUE(py_sampling.attr("allow_tree_proposal").cast<bool>());
+  EXPECT_TRUE(py_sampling.attr("enable_probabilistic_draft").cast<bool>());
+
+  py::dict globals;
+  globals["initialize_runtime"] = py::cpp_function(&ensure_python_interpreter);
+  globals["check_round_trip"] =
+      py::cpp_function([](bool tree_verify, bool with_positions) {
+        torch::Device device(torch::kCPU);
+        ProcessGroup tp_group(/*rank=*/0, /*world_size=*/1, device);
+        ParallelArgs parallel_args(/*rank=*/0, /*world_size=*/1, &tp_group);
+        parallel_args.tp_group_ = &tp_group;
+        parallel_args.moe_tp_group_ = &tp_group;
+        parallel_args.python_rendezvous_host_ = "localhost";
+        parallel_args.python_rendezvous_port_ = 1;
+        ModelArgs model_args;
+        model_args.model_type("qwen3");
+        ModelContext context(
+            parallel_args,
+            model_args,
+            QuantArgs{},
+            torch::TensorOptions().device(device).dtype(torch::kFloat32),
+            /*context=*/nullptr);
+        PyCausalLM model(context, /*is_vlm=*/false);
+        runtime::Options options;
+        PyExecutorImpl executor(&model, model_args, device, options);
+        ModelInputParams run_params;
+        run_params.meta.is_graph_warmup = true;
+        run_params.embedding.local_suffix_draft_tokens = {11, 12, 13, 14, 15};
+        run_params.attn_metadata = std::make_shared<layer::AttentionMetadata>();
+        const torch::Tensor tokens = torch::zeros({1}, torch::kLong);
+        run_params.attn_metadata->slot_mapping = tokens;
+        run_params.sampling = ModelSamplingInput{};
+        run_params.sampling->allow_tree_proposal = tree_verify;
+        run_params.sampling->enable_probabilistic_draft = with_positions;
+        EXPECT_FALSE(model.supports_tree_verify());
+        std::vector<KVCache> caches;
+        ModelOutput output = executor.run(tokens, tokens, caches, run_params);
+        EXPECT_EQ(output.draft_tree_verify, tree_verify);
+        EXPECT_EQ(output.draft_verify_positions.defined(), with_positions);
+        if (with_positions) {
+          EXPECT_EQ(output.draft_verify_positions.dim(), 1);
+          EXPECT_EQ(output.draft_verify_positions.numel(), 6);
+          EXPECT_TRUE(output.draft_verify_positions.is_contiguous());
+        }
+      });
+  py::exec(R"(
+import torch
+from types import SimpleNamespace
+from unittest.mock import patch
+from xllm.python.model_executor.model_output import ModelOutput
+
+with patch("xllm.python.platform.current_platform.is_npu", return_value=True):
+    initialize_runtime()
+
+def _run(tree_verify, with_positions):
+    pos = torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.int64) if with_positions else None
+    def _exec(_tokens, _positions, metadata, *_args, sampling_input=None, **_kwargs):
+        assert bool(metadata.is_graph_warmup) is True
+        assert list(metadata.suffix_draft_tokens) == [11, 12, 13, 14, 15]
+        assert sampling_input is not None
+        assert bool(sampling_input.allow_tree_proposal) is tree_verify
+        assert bool(sampling_input.enable_probabilistic_draft) is with_positions
+        return ModelOutput(
+            draft_token_ids=torch.zeros((1, 5), dtype=torch.int64),
+            draft_verify_positions=pos,
+            draft_tree_verify=True if tree_verify else None,
+        )
+    with (
+        patch("xllm.python.distributed.init_process_group"),
+        patch("xllm.python.registry.get_model_class", return_value=lambda _: torch.nn.Identity()),
+        patch("xllm.python.model_executor.executor.ModelExecutor", return_value=SimpleNamespace(
+            bind_kv_caches=lambda _: None,
+            execute=_exec,
+        )),
+    ):
+        check_round_trip(tree_verify, with_positions)
+
+_run(True, True)
+_run(True, False)
+_run(False, False)
+)",
+           globals);
+}
+
 }  // namespace
 }  // namespace xllm

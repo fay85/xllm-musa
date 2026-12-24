@@ -49,62 +49,19 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
       const ForwardInput& input) const override;
 
  private:
-  struct LocalSuffixProposal final {
-    std::vector<int64_t> tokens;
-    std::vector<int32_t> avail;
-    int32_t k_stride = 0;
-    int32_t rows_with_hit = 0;
-    int32_t rows_full_hit = 0;
-  };
-
   bool can_prelaunch_draft_for_init(bool supports_device_inputs) const;
-  ForwardOutput execute_draft_query(
-      const ForwardInput& input,
-      ForwardInput query,
-      bool prepared,
-      ForwardInput* validate_input = nullptr,
-      const LocalSuffixProposal* suffix_proposal = nullptr);
+  bool can_request_tree_proposal(const ForwardInput& input,
+                                 bool prepared,
+                                 bool has_validate_input) const;
+  ForwardOutput execute_draft_query(const ForwardInput& input,
+                                    ForwardInput query,
+                                    bool prepared,
+                                    ForwardInput* validate_input = nullptr);
 
   std::pair<torch::Tensor, torch::Tensor> sample_block(
       const torch::Tensor& base_logits,
       const torch::Tensor& anchor_token_ids,
       const SamplingParameters& sampling_params) const;
-
-  // Backend-isolated DeepSeek-V4.1 MUSA helpers (implemented in
-  // dflash/musa_dsv41_spec_ops.cpp; no-op stubs in
-  // dflash/default_dsv41_spec_ops.cpp).
-  bool try_run_local_suffix_tree_verify(const ForwardInput& input,
-                                        ForwardInput& validate_input,
-                                        ForwardOutput& draft_output);
-  bool should_use_dsv41_single_stream_draft_prepare() const;
-  bool configure_dsv41_draft_proposal_mode(const ForwardInput& input,
-                                           bool prepared,
-                                           bool has_validate_input,
-                                           ForwardInput& processed_input) const;
-  bool check_fused_tree_draft_output(bool request_tree_proposal,
-                                     int32_t batch_size,
-                                     const ForwardOutput& draft_output) const;
-  void assemble_fused_tree_draft_output(
-      const ForwardInput& input,
-      const LocalSuffixProposal* suffix_proposal,
-      int32_t batch_size,
-      int32_t num_speculative_tokens,
-      ForwardInput* validate_input,
-      ForwardOutput& draft_output);
-  void maybe_validate_python_v2_draft_tokens(int32_t num_speculative_tokens,
-                                             ForwardOutput& draft_output) const;
-  void maybe_release_low_memory_cache_after_prefill() const;
-  bool can_verify_tree(const ForwardInput& input) const;
-
-#if defined(USE_MUSA)
-  torch::Tensor skip_pin_suf_;
-  StreamEventPtr skip_copy_done_;
-  torch::Tensor suffix_merge_pin_tokens_;
-  torch::Tensor suffix_merge_pin_mode_;
-  StreamEventPtr suffix_merge_copy_done_;
-  torch::Tensor suffix_merge_dev_tokens_;
-  torch::Tensor suffix_merge_dev_mode_;
-#endif
 
   void synchronize_sampled_token_ids(
       torch::Tensor& sampled_token_ids,

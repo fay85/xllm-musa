@@ -45,6 +45,12 @@ struct ModelOutput {
   // hidden-state path.
   torch::Tensor draft_token_ids;
   torch::Tensor draft_logits;
+  // Local-only speculative tree-verify metadata (not serialized via proto/SHM).
+  // When defined, draft_verify_positions must be a 1-D contiguous int32/int64
+  // tensor of length B * (num_speculative_tokens + 1); full-suffix skip may
+  // leave it undefined while draft_tree_verify is true.
+  torch::Tensor draft_verify_positions;
+  bool draft_tree_verify = false;
   // Optional probabilities emitted by a draft model's confidence head.
   torch::Tensor draft_confidence_probs;
   // [num_tokens, hidden_size]

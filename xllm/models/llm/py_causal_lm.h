@@ -118,6 +118,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   void finish_target_verify(const std::vector<std::string>& request_ids,
                             const torch::Tensor& accepted_tokens) override;
 
+  bool supports_tree_verify() const override;
   bool supports_dsv41_tree_verify() const override;
   void finish_dsv41_tree_verify(const std::vector<std::string>& request_ids,
                                 const torch::Tensor& accepted_tokens,

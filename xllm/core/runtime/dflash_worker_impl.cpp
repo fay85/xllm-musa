@@ -599,15 +599,15 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     bool narrowed_wkv_tail = false;
     if (!restore_index.defined()) {
       narrowed_wkv_tail =
-          try_narrow_dsv41_prefill_context_tail(processed_target_input,
-                                                embeddings,
-                                                restore_index,
-                                                output.draft_context_rows,
-                                                full_prefill_tokens,
-                                                is_compact_prefill_tail,
-                                                wkv_emb,
-                                                wkv_pos,
-                                                context_cache_slots);
+          try_align_compact_swa_prefill_tail(processed_target_input,
+                                             embeddings,
+                                             restore_index,
+                                             output.draft_context_rows,
+                                             full_prefill_tokens,
+                                             is_compact_prefill_tail,
+                                             wkv_emb,
+                                             wkv_pos,
+                                             context_cache_slots);
     }
     const int64_t num_context_tokens =
         restore_index.defined() ? restore_index.numel() : full_prefill_tokens;
@@ -646,15 +646,15 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
       context_cache_slots =
           processed_target_input.input_params.attention.device.new_cache_slots;
       narrowed_wkv_tail =
-          try_narrow_dsv41_prefill_context_tail(processed_target_input,
-                                                embeddings,
-                                                restore_index,
-                                                output.draft_context_rows,
-                                                full_prefill_tokens,
-                                                is_compact_prefill_tail,
-                                                wkv_emb,
-                                                wkv_pos,
-                                                context_cache_slots);
+          try_align_compact_swa_prefill_tail(processed_target_input,
+                                             embeddings,
+                                             restore_index,
+                                             output.draft_context_rows,
+                                             full_prefill_tokens,
+                                             is_compact_prefill_tail,
+                                             wkv_emb,
+                                             wkv_pos,
+                                             context_cache_slots);
     }
 
     Slice<int32_t> positions = {
@@ -721,7 +721,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
   const bool target_prefill_failed =
       !embeddings.defined() && !output.failed_request_ids.empty();
   if (!target_prefill_failed && !is_pd_prefill_role(options_) &&
-      !should_skip_unused_dsv41_embedding_cache() &&
+      !should_skip_unused_target_embedding_cache() &&
       input.sampling_params.selected_token_idxes.defined()) {
     const auto& embedding_ids = input.input_params.embedding.embedding_ids;
     torch::Tensor bootstrap_embeddings = embeddings;
@@ -1242,7 +1242,7 @@ DFlashWorkerImpl::prepare_pending_draft_query(
 }
 
 void DFlashWorkerImpl::prepare_decode_input(ForwardInput& input) {
-  if (should_skip_unused_dsv41_embedding_cache()) {
+  if (should_skip_unused_target_embedding_cache()) {
     return;
   }
   CHECK(embedding_cache_ != nullptr)
@@ -1990,7 +1990,7 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
   }
   KvPushFailureIds failures = write_context_kv(
       draft_input, context_hidden, positions_device, new_cache_slots_device);
-  if (should_skip_unused_dsv41_embedding_cache()) {
+  if (should_skip_unused_target_embedding_cache()) {
     return failures;
   }
   CHECK(!input.input_params.embedding.embedding_ids.empty())
@@ -2001,6 +2001,278 @@ KvPushFailureIds DFlashWorkerImpl::write_target_context_to_cache(
       validate_output.next_tokens,
       validate_output.embeddings);
   return failures;
+}
+
+bool DFlashWorkerImpl::should_skip_unused_target_embedding_cache() const {
+  return Platform::is_musa() && !enable_schedule_overlap() &&
+         SpeculativeConfig::is_dspark_algorithm(
+             options_.speculative_algorithm()) &&
+         ModelConfig::is_python_v2_model_impl(
+             ModelConfig::get_instance().model_impl());
+}
+
+bool DFlashWorkerImpl::try_align_compact_swa_prefill_tail(
+    const ForwardInput& processed_target_input,
+    const torch::Tensor& embeddings,
+    const torch::Tensor& restore_index,
+    const torch::Tensor& draft_context_rows,
+    int64_t& full_prefill_tokens,
+    bool& is_compact_prefill_tail,
+    torch::Tensor& wkv_emb,
+    torch::Tensor& wkv_pos,
+    torch::Tensor& context_cache_slots) {
+  if (!Platform::is_musa() ||
+      !SpeculativeConfig::is_dspark_algorithm(
+          options_.speculative_algorithm()) ||
+      restore_index.defined() || !embeddings.defined() ||
+      embeddings.size(0) <= 0) {
+    return false;
+  }
+  const ModelInputParams& wkv_params = processed_target_input.input_params;
+  const bool has_swa_slots =
+      draft_swa_cache_enabled_ ||
+      (wkv_params.has_swa_block_table() &&
+       !wkv_params.attention.host.block_tables.defined());
+  if (!has_swa_slots) {
+    return false;
+  }
+  const int64_t window_size = impl_->context_.get_model_args().window_size();
+  if (window_size <= 0) {
+    return false;
+  }
+  is_compact_prefill_tail = is_dsv41_compact_prefill_tail(
+      wkv_params, window_size, embeddings.size(0), &full_prefill_tokens);
+  if (draft_context_rows.defined() ||
+      !processed_target_input.positions.defined() ||
+      processed_target_input.positions.dim() != 1 ||
+      processed_target_input.positions.size(0) != full_prefill_tokens) {
+    return false;
+  }
+  const int32_t num_wkv_sequences = wkv_params.meta.num_sequences;
+  const std::vector<int32_t>& wkv_q_seq_lens =
+      wkv_params.attention.host.q_seq_lens;
+  if (num_wkv_sequences < 1 ||
+      wkv_q_seq_lens.size() != static_cast<size_t>(num_wkv_sequences + 1) ||
+      (static_cast<int64_t>(wkv_q_seq_lens.back()) != embeddings.size(0) &&
+       !is_compact_prefill_tail)) {
+    return false;
+  }
+  bool any_longer = false;
+  for (int32_t seq_idx = 0; seq_idx < num_wkv_sequences; ++seq_idx) {
+    if (static_cast<int64_t>(wkv_q_seq_lens[seq_idx + 1] -
+                             wkv_q_seq_lens[seq_idx]) > window_size) {
+      any_longer = true;
+      break;
+    }
+  }
+  if (!any_longer) {
+    return false;
+  }
+  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+  const bool use_swa_slots = wkv_params.has_swa_block_table();
+  std::vector<int32_t> grouped_swa_slots;
+  if (use_swa_slots) {
+    grouped_swa_slots = build_grouped_prefill_swa_slots(
+        processed_target_input,
+        draft_swa_cache_enabled_ ? block_size() : options_.block_size(),
+        draft_swa_cache_enabled_);
+    CHECK_EQ(static_cast<int64_t>(grouped_swa_slots.size()),
+             full_prefill_tokens);
+  }
+  if (num_wkv_sequences == 1) {
+    const int64_t seq_len = full_prefill_tokens;
+    const int64_t tail_len = std::min(seq_len, window_size);
+    const int64_t tail_offset = seq_len - tail_len;
+    wkv_emb =
+        is_compact_prefill_tail
+            ? embeddings
+            : embeddings.narrow(/*dim=*/0, tail_offset, tail_len).contiguous();
+    wkv_pos = processed_target_input.positions
+                  .narrow(/*dim=*/0, tail_offset, tail_len)
+                  .contiguous();
+    if (use_swa_slots) {
+      std::vector<int32_t> tail_slots(grouped_swa_slots.begin() + tail_offset,
+                                      grouped_swa_slots.end());
+      context_cache_slots =
+          dflash_detail::cpu_int_vec_to_device(tail_slots, device_);
+    } else {
+      CHECK(context_cache_slots.defined());
+      context_cache_slots =
+          context_cache_slots.narrow(/*dim=*/0, tail_offset, tail_len)
+              .contiguous();
+    }
+  } else {
+    std::vector<torch::Tensor> emb_parts;
+    std::vector<torch::Tensor> pos_parts;
+    std::vector<torch::Tensor> slot_parts;
+    std::vector<int32_t> tail_slots;
+    emb_parts.reserve(static_cast<size_t>(num_wkv_sequences));
+    pos_parts.reserve(static_cast<size_t>(num_wkv_sequences));
+    if (use_swa_slots) {
+      tail_slots.reserve(static_cast<size_t>(num_wkv_sequences) *
+                         static_cast<size_t>(window_size));
+    } else {
+      CHECK(context_cache_slots.defined());
+      slot_parts.reserve(static_cast<size_t>(num_wkv_sequences));
+    }
+    for (int32_t seq_idx = 0; seq_idx < num_wkv_sequences; ++seq_idx) {
+      const int64_t seq_start = static_cast<int64_t>(wkv_q_seq_lens[seq_idx]);
+      const int64_t seq_len =
+          static_cast<int64_t>(wkv_q_seq_lens[seq_idx + 1]) - seq_start;
+      const int64_t tail_len = std::min(seq_len, window_size);
+      const int64_t tail_offset = seq_start + seq_len - tail_len;
+      if (!is_compact_prefill_tail) {
+        emb_parts.emplace_back(
+            embeddings.narrow(/*dim=*/0, tail_offset, tail_len));
+      }
+      pos_parts.emplace_back(processed_target_input.positions.narrow(
+          /*dim=*/0, tail_offset, tail_len));
+      if (use_swa_slots) {
+        tail_slots.insert(tail_slots.end(),
+                          grouped_swa_slots.begin() + tail_offset,
+                          grouped_swa_slots.begin() + tail_offset + tail_len);
+      } else {
+        slot_parts.emplace_back(
+            context_cache_slots.narrow(/*dim=*/0, tail_offset, tail_len));
+      }
+    }
+    wkv_emb = is_compact_prefill_tail
+                  ? embeddings
+                  : torch::cat(emb_parts, /*dim=*/0).contiguous();
+    wkv_pos = torch::cat(pos_parts, /*dim=*/0).contiguous();
+    if (use_swa_slots) {
+      context_cache_slots =
+          dflash_detail::cpu_int_vec_to_device(tail_slots, device_);
+    } else {
+      context_cache_slots = torch::cat(slot_parts, /*dim=*/0).contiguous();
+    }
+  }
+  return true;
+}
+
+void DFlashWorkerImpl::maybe_remap_prefill_bootstrap_idxes(
+    bool is_compact_prefill_tail,
+    const ModelInputParams& params,
+    int64_t embeddings_rows,
+    torch::Tensor& selected_for_bootstrap) const {
+  if (!is_compact_prefill_tail) {
+    return;
+  }
+  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+  selected_for_bootstrap = remap_dsv41_prefill_tail_selected_idxes(
+      selected_for_bootstrap,
+      params,
+      impl_->context_.get_model_args().window_size(),
+      embeddings_rows);
+}
+
+bool DFlashWorkerImpl::can_preslice_tp8_verify_hidden(
+    const torch::Tensor& hidden,
+    int64_t rows) const {
+  constexpr int64_t kMaxSliceRows = 96;
+  return Platform::is_musa() &&
+         SpeculativeConfig::is_dspark_algorithm(
+             options_.speculative_algorithm()) &&
+         ModelConfig::is_python_v2_model_impl(
+             ModelConfig::get_instance().model_impl()) &&
+         !enable_schedule_overlap() &&
+         (!options_.enable_disagg_pd() ||
+          options_.instance_role() == InstanceRole::DECODE) &&
+         parallel_args_.tp_group_ != nullptr &&
+         parallel_args_.tp_group_->world_size() == 8 && hidden.defined() &&
+         hidden.dim() == 2 && hidden.scalar_type() == torch::kBFloat16 &&
+         expected_context_hidden_size_ > 0 &&
+         expected_context_hidden_size_ % 8 == 0 &&
+         hidden.size(1) == expected_context_hidden_size_ &&
+         rows <= kMaxSliceRows;
+}
+
+bool DFlashWorkerImpl::try_stage_accepted_context_fast(
+    const torch::Tensor& flat_embeddings,
+    const std::vector<int64_t>& accepted_idxes,
+    const std::vector<int32_t>& positions,
+    const std::vector<int32_t>& new_cache_slots,
+    int64_t batch_size,
+    torch::Tensor& context_hidden,
+    torch::Tensor& positions_device,
+    torch::Tensor& new_cache_slots_device) {
+  constexpr size_t kMaxFastAcceptedRows = 256;
+  constexpr uint32_t kSlotRingMask = 7u;
+  if (!Platform::is_musa() || device_.unwrap().is_cpu() ||
+      accepted_idxes.empty() || accepted_idxes.size() > kMaxFastAcceptedRows) {
+    return false;
+  }
+  bool is_contig_prefix = batch_size == 1 && accepted_idxes.size() <= 16;
+  if (is_contig_prefix) {
+    for (size_t idx = 0; idx < accepted_idxes.size(); ++idx) {
+      if (accepted_idxes[idx] != static_cast<int64_t>(idx)) {
+        is_contig_prefix = false;
+        break;
+      }
+    }
+  }
+  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+  const int64_t num_accepted = static_cast<int64_t>(accepted_idxes.size());
+  const uint32_t slot = (accepted_ctx_pin_ring_.seq++) & kSlotRingMask;
+  torch::Tensor& pos_slot_pin = accepted_ctx_pin_ring_.ps_slots[slot];
+  if (!pos_slot_pin.defined()) {
+    pos_slot_pin = torch::empty({512},
+                                torch::TensorOptions()
+                                    .dtype(torch::kInt32)
+                                    .device(torch::kCPU)
+                                    .pinned_memory(true));
+  }
+  int32_t* packed_ptr = pos_slot_pin.data_ptr<int32_t>();
+  std::memcpy(packed_ptr,
+              positions.data(),
+              static_cast<size_t>(num_accepted) * sizeof(int32_t));
+  std::memcpy(packed_ptr + num_accepted,
+              new_cache_slots.data(),
+              static_cast<size_t>(num_accepted) * sizeof(int32_t));
+  if (is_contig_prefix) {
+    context_hidden =
+        flat_embeddings.narrow(/*dim=*/0, /*start=*/0, num_accepted);
+    torch::Tensor packed_dev =
+        pos_slot_pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/2 * num_accepted)
+            .to(device_.unwrap(), /*non_blocking=*/true);
+    positions_device =
+        packed_dev.narrow(/*dim=*/0, /*start=*/0, /*length=*/num_accepted);
+    new_cache_slots_device =
+        packed_dev.narrow(/*dim=*/0, /*start=*/num_accepted, num_accepted);
+    return true;
+  }
+  torch::Tensor& idx_pin = accepted_ctx_pin_ring_.idx_slots[slot];
+  if (!idx_pin.defined()) {
+    idx_pin = torch::empty({256},
+                           torch::TensorOptions()
+                               .dtype(torch::kInt64)
+                               .device(torch::kCPU)
+                               .pinned_memory(true));
+  }
+  std::memcpy(idx_pin.data_ptr<int64_t>(),
+              accepted_idxes.data(),
+              static_cast<size_t>(num_accepted) * sizeof(int64_t));
+  torch::Tensor idx_dev = idx_pin.narrow(/*dim=*/0, /*start=*/0, num_accepted)
+                              .to(device_.unwrap(), /*non_blocking=*/true);
+  torch::Tensor pos_slot_dev =
+      pos_slot_pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/2 * num_accepted)
+          .to(device_.unwrap(), /*non_blocking=*/true);
+  if (can_preslice_tp8_verify_hidden(flat_embeddings, num_accepted)) {
+    const int64_t local_hidden_size = expected_context_hidden_size_ / 8;
+    const int64_t slice_offset =
+        static_cast<int64_t>(parallel_args_.tp_group_->rank()) *
+        local_hidden_size;
+    context_hidden =
+        flat_embeddings.narrow(/*dim=*/1, slice_offset, local_hidden_size)
+            .index_select(/*dim=*/0, idx_dev);
+  } else {
+    context_hidden = flat_embeddings.index_select(/*dim=*/0, idx_dev);
+  }
+  positions_device =
+      pos_slot_dev.narrow(/*dim=*/0, /*start=*/0, /*length=*/num_accepted);
+  new_cache_slots_device =
+      pos_slot_dev.narrow(/*dim=*/0, /*start=*/num_accepted, num_accepted);
+  return true;
 }
 
 }  // namespace xllm

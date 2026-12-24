@@ -49,12 +49,18 @@ def _legacy_output(output: object) -> object:
         proposal = output.draft_proposal
         draft_token_ids = output.draft_token_ids if hasattr(output, "draft_token_ids") else None
         draft_logits = output.draft_logits if hasattr(output, "draft_logits") else None
+        draft_verify_positions: torch.Tensor | None = None
+        draft_tree_verify: bool | None = None
         if isinstance(proposal, V2DraftProposal):
             draft_token_ids = proposal.token_ids
             draft_logits = proposal.draft_probs
+            draft_verify_positions = proposal.verify_positions
+            draft_tree_verify = True if proposal.tree_verify else None
         return ModelOutput(
             draft_token_ids=draft_token_ids,
             draft_logits=draft_logits,
+            draft_verify_positions=draft_verify_positions,
+            draft_tree_verify=draft_tree_verify,
             draft_confidence_probs=output.draft_confidence_probs,
             hidden_states=output.hidden_states,
             residual=getattr(output, "residual", None),

@@ -242,7 +242,11 @@ class CausalLM : public torch::nn::Module {
   }
 
   // Requires grouped tree attention and transactional target cache updates.
-  virtual bool supports_dsv41_tree_verify() const { return false; }
+  virtual bool supports_tree_verify() const { return false; }
+
+  virtual bool supports_dsv41_tree_verify() const {
+    return supports_tree_verify();
+  }
 
   // Commit the accepted branch and restore rejected cache rows before the
   // worker writes the accepted target hidden states into the draft cache.

@@ -130,6 +130,7 @@ def _trim_graph_output(
                 proposal,
                 token_ids=proposal.token_ids[:request_count],
                 draft_probs=_trim_tensor(proposal.draft_probs, request_count),
+                verify_positions=_trim_tensor(proposal.verify_positions, request_count * (query_width + 1)),
             )
         return replace(
             output,

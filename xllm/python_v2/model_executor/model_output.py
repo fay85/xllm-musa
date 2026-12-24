@@ -23,6 +23,8 @@ import torch
 class DraftProposal:
     token_ids: torch.Tensor
     draft_probs: torch.Tensor | None = None
+    verify_positions: torch.Tensor | None = None
+    tree_verify: bool = False
 
 
 @dataclass

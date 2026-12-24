@@ -543,6 +543,9 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   if (model_output.draft_token_ids.defined()) {
     output.draft_token_ids = std::move(model_output.draft_token_ids);
     output.draft_logits = std::move(model_output.draft_logits);
+    output.draft_verify_positions =
+        std::move(model_output.draft_verify_positions);
+    output.draft_tree_verify = model_output.draft_tree_verify;
     output.draft_confidence_probs =
         std::move(model_output.draft_confidence_probs);
   } else {

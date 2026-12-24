@@ -3782,6 +3782,8 @@ torch::Tensor v13_sparse_tree_2b_rejection_verify(
   const torch::Tensor d = draft_token_ids.to(dev, torch::kInt64).contiguous();
   const torch::Tensor sids = sparse_ids.contiguous();
   const torch::Tensor sprobs = sparse_probs.contiguous();
+  CHECK(positions.dim() == 1 || positions.dim() == 2);
+  CHECK_EQ(positions.size(-1), B * Q);
   const torch::Tensor pos_c =
       (positions.dim() == 2 ? positions.select(0, 0) : positions)
           .to(dev)
@@ -3874,6 +3876,9 @@ __global__ void v13_apply_tree_2b_emb_copy_kernel(
   const int64_t src_b = static_cast<int64_t>(Q - 2);
   uint8_t* base = embeddings + r * Q * emb_row_bytes;
   auto copy_row = [&](int64_t src_slot, int64_t dst_slot) {
+    if (src_slot < 0 || src_slot >= Q || dst_slot < 0 || dst_slot >= Q) {
+      return;
+    }
     const uint8_t* src = base + src_slot * emb_row_bytes;
     uint8_t* dst = base + dst_slot * emb_row_bytes;
     if ((emb_row_bytes & 15) == 0 &&
@@ -3891,7 +3896,23 @@ __global__ void v13_apply_tree_2b_emb_copy_kernel(
       }
     }
   };
-  if (bwin == 23) {
+  if (bwin >= 256) {
+    const int64_t w_src = static_cast<int64_t>(bwin >> 8) * 2;
+    const int32_t w_low = bwin & 0xFF;
+    if (w_low >= 2) {
+      if (w_low < 10) {
+        copy_row(w_src, 1);
+        if (w_low >= 3) {
+          copy_row(w_src + 1, 2);
+        }
+      } else {
+        copy_row(w_src, 2);
+        if (w_low >= 14) {
+          copy_row(w_src + 1, 3);
+        }
+      }
+    }
+  } else if (bwin == 23) {
     copy_row(src_b + 1, 2);
   } else if (bwin < 10) {
     copy_row(src_b, 1);
@@ -3966,8 +3987,7 @@ __global__ void v13_w5_svg_pack_params_kernel(
     int32_t* __restrict__ out_slot_b) {
   const int tid = static_cast<int>(threadIdx.x);
   const int64_t M = B * Q;
-  if (tid < B) {
-    const int64_t b = static_cast<int64_t>(tid);
+  for (int64_t b = static_cast<int64_t>(tid); b < B; b += blockDim.x) {
     const bool dsv =
         (ds_b != nullptr && ds_len > 0) ? ds_b[(b < ds_len) ? b : 0] : true;
     out_ds_b[b] = dsv;
@@ -4320,22 +4340,28 @@ void v13_sparse_tree_2b_rejection_verify_philox_out(
   const int32_t K_s = static_cast<int32_t>(sparse_ids.size(2));
   CHECK_EQ(Q, K + 1);
   CHECK_LE(Q, 12);
+  CHECK_EQ(sparse_ids.size(0), B);
+  CHECK_EQ(sparse_probs.sizes(), sparse_ids.sizes());
   if (B == 0) {
     return;
   }
+  CHECK(positions.dim() == 1 || positions.dim() == 2);
+  CHECK_EQ(positions.size(-1), B * Q);
+  const torch::Tensor pos_c =
+      (positions.dim() == 2 ? positions.select(0, 0) : positions).contiguous();
   const auto dev = sparse_ids.device();
   torch::DeviceGuard guard(dev);
   const bool has_ds = do_sample.defined() && do_sample.numel() >= B;
   const auto stream = current_musa_stream(dev);
   const uint32_t* rng_ptr =
       reinterpret_cast<const uint32_t*>(rng_meta.data_ptr<int32_t>());
-  if (positions.scalar_type() == torch::kInt64) {
+  if (pos_c.scalar_type() == torch::kInt64) {
     v13_sparse_tree_2b_rejection_verify_kernel<int64_t>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             draft_token_ids.data_ptr<int64_t>(),
             sparse_ids.data_ptr<int32_t>(),
             sparse_probs.data_ptr<float>(),
-            positions.data_ptr<int64_t>(),
+            pos_c.data_ptr<int64_t>(),
             has_ds ? do_sample.data_ptr<bool>() : nullptr,
             nullptr,
             nullptr,
@@ -4355,7 +4381,7 @@ void v13_sparse_tree_2b_rejection_verify_philox_out(
             draft_token_ids.data_ptr<int64_t>(),
             sparse_ids.data_ptr<int32_t>(),
             sparse_probs.data_ptr<float>(),
-            positions.data_ptr<int32_t>(),
+            pos_c.data_ptr<int32_t>(),
             has_ds ? do_sample.data_ptr<bool>() : nullptr,
             nullptr,
             nullptr,

@@ -115,6 +115,8 @@ void register_attention_metadata_views(py::module_& module) {
                              &PyAttentionMetadataView::multi_block_tables)
       .def_property_readonly("engram_history",
                              &PyAttentionMetadataView::engram_history)
+      .def_property_readonly("suffix_draft_tokens",
+                             &PyAttentionMetadataView::suffix_draft_tokens)
       .def_property_readonly("block_table",
                              &PyAttentionMetadataView::block_table)
       .def_property_readonly("kv_seq_lens",
@@ -199,6 +201,8 @@ void register_attention_metadata_views(py::module_& module) {
                              &PyAttentionMetadataView::block_query_width)
       .def_property_readonly("uses_windowed_kv_cache",
                              &PyAttentionMetadataView::uses_windowed_kv_cache)
+      .def_property_readonly("is_graph_warmup",
+                             &PyAttentionMetadataView::is_graph_warmup)
       .def_property_readonly(/*name=*/"num_speculative_tokens",
                              &PyAttentionMetadataView::num_speculative_tokens)
       .def_property_readonly("is_dummy", &PyAttentionMetadataView::is_dummy);
@@ -265,6 +269,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   dsv41_tree_verify_ = params.dsv41_tree_verify;
   dsv41_cache_only_prefill_ = params.dsv41_cache_only_prefill;
   dsv41_fused_linear_draft_ = params.dsv41_fused_linear_draft;
+  is_graph_warmup_ = params.meta.is_graph_warmup;
   if (params.has_verification_queries()) {
     spec_verify_request_ids_ = params.embedding.request_ids;
   }
@@ -288,6 +293,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   }
   device_typed_block_tables_ = params.device_block_tables;
   engram_history_ = params.embedding.engram_history;
+  suffix_draft_tokens_ = params.embedding.local_suffix_draft_tokens;
   linear_state_indices_ = params.embedding.linear_state_indices;
   linear_state_write_ids_host_values_ = params.embedding.linear_state_ids;
   if ((metadata_->is_prefill || metadata_->is_chunked_prefill) &&
@@ -610,6 +616,11 @@ const std::vector<int32_t>& PyAttentionMetadataView::engram_history() const {
   return engram_history_;
 }
 
+const std::vector<int32_t>& PyAttentionMetadataView::suffix_draft_tokens()
+    const {
+  return suffix_draft_tokens_;
+}
+
 py::object PyAttentionMetadataView::expanded_decode_metadata() const {
   if (!metadata_->expanded_decode.block_table.defined()) {
     return py::none();
@@ -734,6 +745,10 @@ int64_t PyAttentionMetadataView::block_query_width() const {
 
 bool PyAttentionMetadataView::uses_windowed_kv_cache() const {
   return uses_windowed_kv_cache_;
+}
+
+bool PyAttentionMetadataView::is_graph_warmup() const {
+  return is_graph_warmup_;
 }
 
 bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }

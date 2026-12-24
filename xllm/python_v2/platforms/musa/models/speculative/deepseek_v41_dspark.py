@@ -124,6 +124,8 @@ class DsparkSwaMetadata:
     query_width: int
     tree_verify: bool = False
     fused_linear_draft: bool = False
+    suffix_draft_tokens: tuple[int, ...] = ()
+    is_graph_warmup: bool = False
 
 
 def bind_dspark_swa_caches(caches: Sequence[object], count: int, head_dim: int) -> tuple[torch.Tensor, ...]:

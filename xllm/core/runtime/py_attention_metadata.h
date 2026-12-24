@@ -96,6 +96,7 @@ class PyAttentionMetadataView final {
   pybind11::object device_block_table_for(int32_t block_type) const;
   pybind11::list multi_block_tables() const;
   const std::vector<int32_t>& engram_history() const;
+  const std::vector<int32_t>& suffix_draft_tokens() const;
   pybind11::object block_table() const;
   pybind11::object kv_seq_lens() const;
   pybind11::object linear_state_indices() const;
@@ -139,6 +140,7 @@ class PyAttentionMetadataView final {
   bool use_dflash_proposal_attention() const;
   int64_t block_query_width() const;
   bool uses_windowed_kv_cache() const;
+  bool is_graph_warmup() const;
   bool is_dummy() const;
   // Rows per logical sequence of a NON-expanded spec-verify batch (1 = plain
   // decode / expanded verify). Exported so the graph runner can key and admit
@@ -160,6 +162,7 @@ class PyAttentionMetadataView final {
   TypedBlockTables typed_block_tables_;
   TypedBlockTables device_typed_block_tables_;
   std::vector<int32_t> engram_history_;
+  std::vector<int32_t> suffix_draft_tokens_;
   torch::Tensor linear_state_indices_;
   torch::Tensor linear_state_read_indices_;
   torch::Tensor num_accepted_tokens_;
@@ -185,6 +188,7 @@ class PyAttentionMetadataView final {
   bool dsv41_tree_verify_ = false;
   bool dsv41_cache_only_prefill_ = false;
   bool dsv41_fused_linear_draft_ = false;
+  bool is_graph_warmup_ = false;
   std::vector<std::string> spec_verify_request_ids_;
 };
 

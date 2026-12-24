@@ -1009,6 +1009,9 @@ class DeepseekV41ForCausalLM(PyModelBase):
         self._last_graph_local_logits = None
         return self.model(input_ids, positions, self._rope_tables(), input_embedding, self.image_token_id)
 
+    def supports_tree_verify(self) -> bool:
+        return True
+
     @torch.inference_mode()
     def finish_target_verify(self, request_ids: Sequence[str], accepted: torch.Tensor) -> None:
         self.model.finish_target_verify(request_ids, accepted)

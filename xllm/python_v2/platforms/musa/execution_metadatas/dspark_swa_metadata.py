@@ -74,13 +74,31 @@ class DsparkSwaMetadataBuilder:
                 raise ValueError("DSV4.1 DSpark SWA cache device or page geometry does not match the proposal")
         # The C++ row builder's first query position is the context length before this anchor/noise block.
         previous = positions.view(-1, widths[0])[:, 0].to(torch.int64).contiguous()
+        sampling = input_batch.sampling
+        allow_tree = bool(getattr(sampling, "allow_tree_proposal", False))
+        tree_verify = allow_tree or bool(getattr(metadata, "dsv41_tree_verify", False))
+        return_draft_logits = bool(getattr(sampling, "return_draft_logits", False)) if sampling is not None else False
+        enable_probabilistic_draft = (
+            bool(getattr(sampling, "enable_probabilistic_draft", False)) if sampling is not None else False
+        )
+        fused_linear_draft = (
+            not tree_verify
+            and sampling is not None
+            and not return_draft_logits
+            and not enable_probabilistic_draft
+        ) or bool(getattr(metadata, "dsv41_fused_linear_draft", False))
+        raw_suffix = getattr(metadata, "suffix_draft_tokens", None) or ()
+        suffix_draft_tokens = tuple(int(value) for value in raw_suffix)
+        is_graph_warmup = bool(getattr(metadata, "is_graph_warmup", False))
         return DsparkSwaMetadata(
             self._caches,
             table.to(positions.device, non_blocking=True).contiguous(),
             previous,
             widths[0],
-            bool(getattr(metadata, "dsv41_tree_verify", False)),
-            bool(getattr(metadata, "dsv41_fused_linear_draft", False)),
+            tree_verify,
+            fused_linear_draft,
+            suffix_draft_tokens,
+            is_graph_warmup,
         )
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> object:

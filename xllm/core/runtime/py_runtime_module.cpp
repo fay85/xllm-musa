@@ -163,6 +163,10 @@ void register_xllm_runtime_module(py::module_& m) {
       .def_readonly("gumbel_noise", &ModelSamplingInput::gumbel_noise)
       .def_readonly(/*name=*/"return_draft_logits",
                     &ModelSamplingInput::return_draft_logits)
+      .def_readonly(/*name=*/"allow_tree_proposal",
+                    &ModelSamplingInput::allow_tree_proposal)
+      .def_readonly(/*name=*/"enable_probabilistic_draft",
+                    &ModelSamplingInput::enable_probabilistic_draft)
       .def_property_readonly("is_unconstrained_greedy",
                              &is_unconstrained_greedy);
   m.def("sampling_parameters_to",

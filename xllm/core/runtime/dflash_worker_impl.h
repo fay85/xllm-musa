@@ -234,8 +234,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   // dflash/default_dsv41_spec_ops.cpp).
   bool use_single_stream_spec_prepare() const;
   bool should_use_cache_only_prefill(const ForwardInput& input) const;
-  bool should_skip_unused_dsv41_embedding_cache() const;
-  bool try_narrow_dsv41_prefill_context_tail(
+  bool should_skip_unused_target_embedding_cache() const;
+  bool try_align_compact_swa_prefill_tail(
       const ForwardInput& processed_target_input,
       const torch::Tensor& embeddings,
       const torch::Tensor& restore_index,
@@ -287,6 +287,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                                           int64_t num_sequences,
                                           int64_t num_verify_tokens,
                                           bool async_output);
+  bool can_preslice_tp8_verify_hidden(const torch::Tensor& hidden,
+                                      int64_t rows) const;
   bool try_stage_accepted_context_fast(
       const torch::Tensor& flat_embeddings,
       const std::vector<int64_t>& accepted_idxes,
@@ -297,14 +299,14 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
       torch::Tensor& positions_device,
       torch::Tensor& new_cache_slots_device);
 
-#if defined(USE_MUSA)
   struct AcceptedCtxPinRing final {
     torch::Tensor idx_slots[8];
     torch::Tensor ps_slots[8];
     uint32_t seq = 0;
   };
-  bool can_preslice_tp8_verify_hidden(const torch::Tensor& hidden,
-                                      int64_t rows) const;
+  AcceptedCtxPinRing accepted_ctx_pin_ring_;
+
+#if defined(USE_MUSA)
   torch::Tensor preslice_tp8_verify_embeddings(
       const torch::Tensor& target_hidden,
       int64_t num_sequences,
@@ -323,7 +325,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   torch::Tensor last_step_penalty_slots_dev_;
   torch::Tensor next_tokens_pin_;
   torch::Tensor branch_wins_pin_;
-  AcceptedCtxPinRing accepted_ctx_pin_ring_;
 #endif
 
  private:

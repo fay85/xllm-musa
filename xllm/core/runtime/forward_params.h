@@ -274,6 +274,12 @@ struct ForwardOutput {
   bool precomputed_local_logits_is_static = false;
   torch::Tensor draft_token_ids;
   torch::Tensor draft_logits;
+  // Local-only speculative tree-verify metadata (not serialized via proto/SHM).
+  // When defined, draft_verify_positions is 1-D contiguous int32/int64 of
+  // length B * (num_speculative_tokens + 1); full-suffix skip may leave it
+  // undefined with draft_tree_verify == true.
+  torch::Tensor draft_verify_positions;
+  bool draft_tree_verify = false;
   torch::Tensor draft_confidence_probs;
   torch::Tensor embedding;
   // Selected hidden states matching `logits` layout: [num_selected,

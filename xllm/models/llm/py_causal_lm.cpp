@@ -1013,13 +1013,19 @@ void PyCausalLM::finish_target_verify(
   py_model_.attr("finish_target_verify")(request_ids, accepted_tokens);
 }
 
-bool PyCausalLM::supports_dsv41_tree_verify() const {
-#if defined(USE_MUSA)
+bool PyCausalLM::supports_tree_verify() const {
+  if (!Platform::is_musa()) {
+    return false;
+  }
   py::gil_scoped_acquire gil;
+  if (py::hasattr(py_model_, "supports_tree_verify")) {
+    return py_model_.attr("supports_tree_verify")().cast<bool>();
+  }
   return py::hasattr(py_model_, "finish_dsv41_tree_verify");
-#else
-  return false;
-#endif
+}
+
+bool PyCausalLM::supports_dsv41_tree_verify() const {
+  return supports_tree_verify();
 }
 
 void PyCausalLM::finish_dsv41_tree_verify(

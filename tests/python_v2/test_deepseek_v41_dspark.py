@@ -180,12 +180,124 @@ def test_p03_dspark_draft_stage_routes_fused_tree_proposal() -> None:
     with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_tree})):
         out_tree = stage(tokens, positions)
     assert out_tree.draft_proposal is not None
-    torch.testing.assert_close(out_tree.draft_proposal.token_ids, expected_tree)
+    assert out_tree.draft_proposal.tree_verify is True
+    expected_draft = torch.tensor([[0, 1, 2, 5, 6], [8, 9, 10, 13, 14]], dtype=torch.int64)
+    expected_pos = torch.tensor([0, 1, 2, 3, 2, 3, 5, 6, 7, 8, 7, 8], dtype=torch.int64)
+    torch.testing.assert_close(out_tree.draft_proposal.token_ids, expected_draft)
+    assert out_tree.draft_proposal.verify_positions is not None
+    torch.testing.assert_close(out_tree.draft_proposal.verify_positions, expected_pos)
     assert out_tree.hidden_states is None
     with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_plain})):
         out_plain = stage(tokens, positions)
     assert out_plain.draft_proposal is None
     assert out_plain.hidden_states is not None and out_plain.hidden_states.shape == (10, 16)
+
+
+def test_dspark_draft_stage_full_suffix_hit_skips_model_forward() -> None:
+    class _ForbiddenFusedDraft(torch.nn.Module):
+        draft_query_width = 5
+
+        def can_propose_tree_fused(self, input_ids: torch.Tensor, metadata: dspark.DsparkSwaMetadata) -> bool:
+            del input_ids, metadata
+            raise AssertionError("full suffix hit must skip model proposal")
+
+        def forward_tree_2b(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, metadata: dspark.DsparkSwaMetadata
+        ) -> torch.Tensor:
+            del input_ids, positions, metadata
+            raise AssertionError("full suffix hit must not invoke forward_tree_2b")
+
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            del input_ids, positions, input_embedding
+            raise AssertionError("full suffix hit must not invoke forward")
+
+    tokens = torch.arange(10, dtype=torch.int64)
+    positions = torch.arange(10, dtype=torch.int64)
+    suffix = (11, 12, 13, 14, 15, 21, 22, 23, 24, 25)
+    meta = dspark.DsparkSwaMetadata(
+        (),
+        torch.zeros((2, 4), dtype=torch.int64),
+        torch.zeros(2),
+        5,
+        tree_verify=True,
+        suffix_draft_tokens=suffix,
+    )
+    out = None
+    with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta})):
+        out = DsparkDraftStage(_ForbiddenFusedDraft())(tokens, positions)
+    assert out.draft_proposal is not None
+    assert out.draft_proposal.tree_verify is True
+    assert out.draft_proposal.verify_positions is None
+    torch.testing.assert_close(
+        out.draft_proposal.token_ids,
+        torch.tensor([[11, 12, 13, 14, 15], [21, 22, 23, 24, 25]], dtype=torch.int64),
+    )
+
+
+def test_dspark_draft_stage_partial_suffix_rescue_and_warmup_zero_flags() -> None:
+    raw_tree = torch.tensor([[10, 11, 12, 13, 14, 50, 51, 3]], dtype=torch.int64)
+
+    class _FakeDraft(torch.nn.Module):
+        draft_query_width = 5
+
+        def can_propose_tree_fused(self, input_ids: torch.Tensor, metadata: dspark.DsparkSwaMetadata) -> bool:
+            del input_ids
+            return metadata.tree_verify
+
+        def forward_tree_2b(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, metadata: dspark.DsparkSwaMetadata
+        ) -> torch.Tensor:
+            del input_ids, positions, metadata
+            return raw_tree
+
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            del positions, input_embedding
+            return torch.zeros((input_ids.numel(), 16), dtype=torch.bfloat16)
+
+    tokens = torch.arange(5, dtype=torch.int64)
+    positions = torch.tensor([20, 21, 22, 23, 24], dtype=torch.int64)
+    stage = DsparkDraftStage(_FakeDraft())
+    meta_partial = dspark.DsparkSwaMetadata(
+        (),
+        torch.zeros((1, 4), dtype=torch.int64),
+        torch.zeros(1),
+        5,
+        tree_verify=True,
+        suffix_draft_tokens=(99, 98, -1, -1, -1),
+        is_graph_warmup=False,
+    )
+    with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_partial})):
+        out_partial = stage(tokens, positions)
+    assert out_partial.draft_proposal is not None
+    torch.testing.assert_close(out_partial.draft_proposal.token_ids, torch.tensor([[99, 98, 12, 10, 11]]))
+    assert out_partial.draft_proposal.verify_positions is not None
+    torch.testing.assert_close(
+        out_partial.draft_proposal.verify_positions,
+        torch.tensor([20, 21, 22, 23, 21, 22], dtype=torch.int64),
+    )
+
+    meta_warmup = dspark.DsparkSwaMetadata(
+        (),
+        torch.zeros((1, 4), dtype=torch.int64),
+        torch.zeros(1),
+        5,
+        tree_verify=True,
+        suffix_draft_tokens=(99, 98, 97, 96, 95),
+        is_graph_warmup=True,
+    )
+    with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_warmup})):
+        out_warmup = stage(tokens, positions)
+    assert out_warmup.draft_proposal is not None
+    torch.testing.assert_close(out_warmup.draft_proposal.token_ids, torch.tensor([[10, 11, 12, 13, 14]]))
+    assert out_warmup.draft_proposal.verify_positions is not None
+    torch.testing.assert_close(
+        out_warmup.draft_proposal.verify_positions,
+        torch.tensor([20, 21, 22, 23, 24, 25], dtype=torch.int64),
+    )
 
 
 def test_p1f_write_context_kv_accepts_presliced_tp8_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -410,3 +522,353 @@ def test_dspark_pd_prefill_disables_wctx_graph(monkeypatch: pytest.MonkeyPatch) 
         {**base_cfg, "enable_disagg_pd": True, "instance_role": "DECODE"}, device="cpu"
     )
     assert captured == [False, True]
+
+
+def test_dspark_draft_stage_depth1_rescue_mixed_batch_and_bad_shape() -> None:
+    raw_tree = torch.tensor(
+        [
+            [10, 11, 12, 13, 14, 50, 51, 3],
+            [20, 21, 22, 23, 24, 60, 61, 0],
+        ],
+        dtype=torch.int64,
+    )
+
+    class _FakeDraft(torch.nn.Module):
+        draft_query_width = 5
+
+        def __init__(self, output: torch.Tensor) -> None:
+            super().__init__()
+            self._output = output
+
+        def can_propose_tree_fused(self, input_ids: torch.Tensor, metadata: dspark.DsparkSwaMetadata) -> bool:
+            del input_ids
+            return metadata.tree_verify
+
+        def forward_tree_2b(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, metadata: dspark.DsparkSwaMetadata
+        ) -> torch.Tensor:
+            del input_ids, positions, metadata
+            return self._output
+
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            del positions, input_embedding
+            return torch.zeros((input_ids.numel(), 16), dtype=torch.bfloat16)
+
+    tokens = torch.arange(10, dtype=torch.int64)
+    positions = torch.tensor([20, 21, 22, 23, 24, 30, 31, 32, 33, 34], dtype=torch.int64)
+    stage = DsparkDraftStage(_FakeDraft(raw_tree))
+    # Row 0: full suffix hit (mode=2). Row 1: od[0]==ds[0] and od[1]!=ds[1] (depth-1 rescue, mode=1).
+    meta_mixed = dspark.DsparkSwaMetadata(
+        (),
+        torch.zeros((2, 4), dtype=torch.int64),
+        torch.zeros(2),
+        5,
+        tree_verify=True,
+        suffix_draft_tokens=(91, 92, 93, 94, 95, 20, 98, -1, -1, -1),
+        is_graph_warmup=False,
+    )
+    with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_mixed})):
+        out_mixed = stage(tokens, positions)
+    assert out_mixed.draft_proposal is not None
+    torch.testing.assert_close(
+        out_mixed.draft_proposal.token_ids,
+        torch.tensor([[91, 92, 93, 94, 95], [20, 98, 22, 21, 22]], dtype=torch.int64),
+    )
+    assert out_mixed.draft_proposal.verify_positions is not None
+    torch.testing.assert_close(
+        out_mixed.draft_proposal.verify_positions,
+        torch.tensor([20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 32, 33], dtype=torch.int64),
+    )
+
+    # Bad k_stride / rows_with_hit == 0 must ignore suffix safely and fall back to model tree.
+    meta_bad_suffix = dspark.DsparkSwaMetadata(
+        (),
+        torch.zeros((2, 4), dtype=torch.int64),
+        torch.zeros(2),
+        5,
+        tree_verify=True,
+        suffix_draft_tokens=(1, 2, 3),
+        is_graph_warmup=False,
+    )
+    with set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_bad_suffix})):
+        out_fallback = stage(tokens, positions)
+    assert out_fallback.draft_proposal is not None
+    torch.testing.assert_close(
+        out_fallback.draft_proposal.token_ids,
+        torch.tensor([[10, 11, 12, 50, 51], [20, 21, 22, 23, 24]], dtype=torch.int64),
+    )
+
+    bad_stage = DsparkDraftStage(_FakeDraft(torch.zeros((2, 7), dtype=torch.int64)))
+    with (
+        set_forward_context(ForwardContext({dspark.DsparkSwaMetadata: meta_bad_suffix})),
+        pytest.raises(ValueError, match=r"\[B, 8\]"),
+    ):
+        bad_stage(tokens, positions)
+
+
+def test_dspark_swa_metadata_gates_probabilistic_fused_linear_draft() -> None:
+    from types import SimpleNamespace
+
+    cfg = _config(proposal_width=5, window_size=8)
+    swa_table = torch.zeros((1, 2), dtype=torch.int64)
+    raw_meta = SimpleNamespace(
+        slot_mapping=torch.arange(1, dtype=torch.int64),
+        multi_block_tables=(swa_table,),
+        use_dflash_proposal_attention=True,
+    )
+    builder = DsparkSwaMetadataBuilder(cfg)
+    cache = torch.zeros((2, 4, cfg.head_dim), dtype=torch.bfloat16)
+    builder.bind_kv_caches([(None,) * 5 + (cache,) + (None,) * 6])
+
+    def _build(sampling: object) -> dspark.DsparkSwaMetadata:
+        batch = InputBatch(
+            num_reqs=1,
+            num_tokens=5,
+            input_ids=torch.arange(5, dtype=torch.int64),
+            positions=torch.arange(5, dtype=torch.int64),
+            num_scheduled_tokens=(5,),
+            query_start_loc=(0, 5),
+            num_computed_tokens=(0,),
+            is_prefilling=(False,),
+            num_tokens_after_padding=5,
+            sampling=sampling,
+        )
+        return builder.build(batch, raw_meta)
+
+    prob_greedy = _build(
+        SimpleNamespace(
+            allow_tree_proposal=False,
+            return_draft_logits=False,
+            enable_probabilistic_draft=True,
+        )
+    )
+    assert prob_greedy.fused_linear_draft is False
+
+    non_prob_greedy = _build(
+        SimpleNamespace(
+            allow_tree_proposal=False,
+            return_draft_logits=False,
+            enable_probabilistic_draft=False,
+        )
+    )
+    assert non_prob_greedy.fused_linear_draft is True
+
+    tree_meta = _build(
+        SimpleNamespace(
+            allow_tree_proposal=True,
+            return_draft_logits=False,
+            enable_probabilistic_draft=False,
+        )
+    )
+    assert tree_meta.tree_verify is True
+    assert tree_meta.fused_linear_draft is False
+
+
+def test_dsv41_cpu_verify_reference_bounds_and_mrope_positions() -> None:
+    from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
+
+    # F10 + F11: Q=10, K=9, pb=p0+2 takes depth-1 (not tree3b) and default tree_2l_override=-1 works.
+    draft_10 = torch.tensor([[10, 11, 12, 13, 14, 15, 16, 77, 88]], dtype=torch.int64)
+    sparse_ids_10 = torch.full((1, 10, 1), -1, dtype=torch.int32)
+    sparse_ids_10[0, :, 0] = torch.tensor([50, 51, 52, 53, 54, 55, 56, 57, 77, 88], dtype=torch.int32)
+    sparse_probs_10 = torch.ones((1, 10, 1), dtype=torch.float32)
+    pos_10 = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 2, 3], dtype=torch.int64)
+    bwin_10 = torch.zeros((1,), dtype=torch.int64)
+    emb_10 = torch.arange(10, dtype=torch.float32).view(1, 10, 1)
+    out_10 = ops.deepseek_v41_sparse_tree_2b_rejection_verify(
+        draft_10,
+        sparse_ids_10,
+        sparse_probs_10,
+        pos_10,
+        torch.tensor([False]),
+        None,
+        None,
+        bwin_10,
+        emb_10,
+    )
+    assert bwin_10.item() == 0
+    assert out_10[0, 0].item() == 50
+    assert out_10[0, 1].item() == -1
+
+    # F11: wide rejection Q=12, pb=p0+2 fails loudly instead of silently degrading to linear.
+    draft_12 = torch.zeros((1, 11), dtype=torch.int64)
+    sparse_ids_12 = torch.zeros((1, 12, 1), dtype=torch.int32)
+    sparse_probs_12 = torch.ones((1, 12, 1), dtype=torch.float32)
+    pos_12 = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3], dtype=torch.int64)
+    with pytest.raises(NotImplementedError, match="wide-rejection"):
+        ops.deepseek_v41_sparse_tree_2b_rejection_verify(
+            draft_12,
+            sparse_ids_12,
+            sparse_probs_12,
+            pos_12,
+            torch.tensor([False]),
+            None,
+            None,
+            torch.zeros((1,), dtype=torch.int64),
+            torch.zeros((1, 12, 1), dtype=torch.float32),
+        )
+
+    # F12: 2-D MRoPE [3, B*Q] succeeds while batched [B, Q] raises ValueError.
+    pos_mrope = pos_10.unsqueeze(0).expand(3, -1).contiguous()
+    bwin_mrope = torch.zeros((1,), dtype=torch.int64)
+    out_mrope = ops.deepseek_v41_sparse_tree_2b_rejection_verify(
+        draft_10,
+        sparse_ids_10,
+        sparse_probs_10,
+        pos_mrope,
+        torch.tensor([False]),
+        None,
+        None,
+        bwin_mrope,
+        torch.zeros((1, 10, 1), dtype=torch.float32),
+    )
+    torch.testing.assert_close(out_mrope, out_10)
+
+    with pytest.raises(ValueError, match=r"\[axes, 12\]"):
+        ops.deepseek_v41_tree_2b_greedy_verify(
+            torch.zeros((2, 5), dtype=torch.int64),
+            torch.zeros((2, 6), dtype=torch.int64),
+            torch.zeros((2, 6), dtype=torch.int64),
+            torch.zeros((2, 6), dtype=torch.int64),
+            torch.zeros((2,), dtype=torch.int64),
+        )
+
+
+def test_dsv41_forward_does_not_probe_low_memory_empty_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.models import deepseek_v41 as dsv41
+
+    assert not hasattr(dsv41, "_try_get_attention_step")
+    model = object.__new__(dsv41.DeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.q6_graphs = SimpleNamespace(enabled=False)
+    model._last_graph_local_logits = None
+    model._rope_tables = lambda: (torch.zeros(1), torch.zeros(1))
+    model.image_token_id = -1
+    model.model = lambda *args: torch.zeros((1, 4))
+    probed: list[str] = []
+    monkeypatch.setattr(
+        torch,
+        "musa",
+        SimpleNamespace(
+            mem_get_info=lambda *_a: probed.append("mem_get_info"),
+            empty_cache=lambda: probed.append("empty_cache"),
+        ),
+        raising=False,
+    )
+    out = model.forward(torch.zeros((1,), dtype=torch.int64), torch.zeros((1,), dtype=torch.int64))
+    assert out.shape == (1, 4)
+    assert probed == []
+
+
+def test_dsv41_assemble_tree_step_rejects_unsupported_k_and_bad_shapes() -> None:
+    from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
+
+    dspark_tree = torch.zeros((2, 8), dtype=torch.int64)
+    out_5 = torch.full((2, 5), -99, dtype=torch.int64)
+    pos_5 = torch.zeros((2 * 6,), dtype=torch.int64)
+
+    with pytest.raises(ValueError, match="Unsupported num_spec_tokens=6"):
+        ops.deepseek_v41_dspark_assemble_tree_step(
+            dspark_tree,
+            None,
+            None,
+            torch.full((2, 6), -99, dtype=torch.int64),
+            torch.zeros((2 * 7,), dtype=torch.int64),
+            6,
+            False,
+        )
+
+    with pytest.raises(ValueError, match="at least 10 columns"):
+        ops.deepseek_v41_dspark_assemble_tree_step(
+            dspark_tree,
+            None,
+            None,
+            torch.full((2, 9), -99, dtype=torch.int64),
+            torch.zeros((2 * 10,), dtype=torch.int64),
+            9,
+            False,
+        )
+
+    with pytest.raises(ValueError, match="out_draft_tokens must have shape"):
+        ops.deepseek_v41_dspark_assemble_tree_step(
+            dspark_tree,
+            None,
+            None,
+            torch.full((2, 6), -99, dtype=torch.int64),
+            pos_5,
+            5,
+            False,
+        )
+
+    with pytest.raises(ValueError, match="suffix_tokens must have shape"):
+        ops.deepseek_v41_dspark_assemble_tree_step(
+            dspark_tree,
+            torch.zeros((10,), dtype=torch.int64),
+            None,
+            out_5,
+            pos_5,
+            5,
+            False,
+        )
+
+    with pytest.raises(ValueError, match="suffix_tokens must have shape"):
+        ops.deepseek_v41_dspark_assemble_tree_step(
+            dspark_tree,
+            torch.zeros((1, 5), dtype=torch.int64),
+            None,
+            out_5,
+            pos_5,
+            5,
+            False,
+        )
+
+    with pytest.raises(ValueError, match="suffix_mode must have shape"):
+        ops.deepseek_v41_dspark_assemble_tree_step(
+            dspark_tree,
+            None,
+            torch.zeros((1,), dtype=torch.int32),
+            out_5,
+            pos_5,
+            5,
+            False,
+        )
+
+
+def test_dsv41_delayed_emb_copy_matches_inplace_and_decodes_wide_tree() -> None:
+    from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
+
+    # Wide-tree Q=12 encodings: (win_grp << 8) | w_low.
+    emb_wide = torch.arange(12, dtype=torch.float32).view(1, 12, 1).repeat(2, 1, 1)
+    bw_wide = torch.tensor([(3 << 8) | 3, (5 << 8) | 14], dtype=torch.int64)
+    ops.deepseek_v41_apply_tree_2b_emb_copy(emb_wide, bw_wide, query_width=12)
+    assert emb_wide[0, 1].item() == 6.0
+    assert emb_wide[0, 2].item() == 7.0
+    assert emb_wide[0, 3].item() == 3.0
+    assert emb_wide[1, 2].item() == 10.0
+    assert emb_wide[1, 3].item() == 11.0
+    assert emb_wide[1, 1].item() == 1.0
+
+    # Q=6 inplace greedy verify vs delayed apply_tree_2b_emb_copy across depth-0 (bwin=3) and depth-1 (bwin=14).
+    draft = torch.tensor([[10, 11, 12, 20, 21], [10, 11, 12, 20, 21]], dtype=torch.int64)
+    target = torch.tensor([[20, 99, 99, 99, 21, 30], [10, 20, 99, 99, 21, 31]], dtype=torch.int64)
+    positions = torch.tensor([0, 1, 2, 3, 1, 2, 0, 1, 2, 3, 2, 3], dtype=torch.int64)
+    emb_base = torch.arange(12, dtype=torch.float32).view(2, 6, 1)
+    emb_inplace = emb_base.clone()
+    emb_delayed = emb_base.clone()
+    out_inplace = torch.full((2, 6), -1, dtype=torch.int64)
+    out_delayed = torch.full((2, 6), -1, dtype=torch.int64)
+    bw_inplace = torch.zeros((2,), dtype=torch.int64)
+    bw_delayed = torch.zeros((2,), dtype=torch.int64)
+
+    ops.deepseek_v41_tree_2b_greedy_verify(draft, target, positions, out_inplace, bw_inplace, emb_inplace, None)
+    ops.deepseek_v41_tree_2b_greedy_verify(draft, target, positions, out_delayed, bw_delayed, None, None)
+    ops.deepseek_v41_apply_tree_2b_emb_copy(emb_delayed, bw_delayed, query_width=6)
+
+    assert bw_inplace.tolist() == [3, 14]
+    torch.testing.assert_close(bw_delayed, bw_inplace)
+    torch.testing.assert_close(out_delayed, out_inplace)
+    torch.testing.assert_close(emb_delayed, emb_inplace)

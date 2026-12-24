@@ -153,6 +153,18 @@ __all__ = [
     "deepseek_v41_prefill_unpack_fp8_gate_u8",
     "deepseek_v41_w5u_wmma_bf16_gemm",
     "deepseek_v41_w6t_wctx_stage_inputs",
+    "deepseek_v41_dspark_assemble_tree_step",
+    "deepseek_v41_tree_2b_greedy_verify",
+    "deepseek_v41_sparse_rejection_verify",
+    "deepseek_v41_sparse_tree_2b_rejection_verify",
+    "deepseek_v41_local_topk_temp_bf16_out",
+    "deepseek_v41_penalty_table_init_slots",
+    "deepseek_v41_local_penalty_topk_table_bf16_out",
+    "deepseek_v41_penalty_table_update_accepted",
+    "deepseek_v41_sample_verify_pack_params",
+    "deepseek_v41_merge_topk_topp_sample_philox_out",
+    "deepseek_v41_sparse_tree_2b_rejection_verify_philox_out",
+    "deepseek_v41_apply_tree_2b_emb_copy",
 ]
 
 
@@ -1692,3 +1704,721 @@ def deepseek_v41_prefill_unpack_fp8_gate_u8(
     topk: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return torch.ops.xllm_ops.deepseek_v41_prefill_unpack_fp8_gate_u8(packed_all, hidden, topk)
+
+
+def _assemble_tree_step_cpu(
+    dspark_tree: torch.Tensor,
+    suffix_tokens: torch.Tensor | None,
+    suffix_mode: torch.Tensor | None,
+    out_draft_tokens: torch.Tensor,
+    positions_inout: torch.Tensor,
+    num_spec_tokens: int,
+    always_tree: bool,
+) -> None:
+    """CPU reference matching w8r_assemble_tree_step_kernel for unit tests."""
+    if dspark_tree.ndim != 2 or int(dspark_tree.size(0)) < 1:
+        raise ValueError(f"Expected 2-D non-empty dspark_tree, got shape {tuple(dspark_tree.shape)}")
+    if num_spec_tokens not in (5, 7, 9):
+        raise ValueError(f"Unsupported num_spec_tokens={num_spec_tokens}; expected one of (5, 7, 9)")
+    batch_size = int(dspark_tree.size(0))
+    dsp_cols = int(dspark_tree.size(1))
+    min_dspark_cols = 10 if num_spec_tokens == 9 else 7
+    if dsp_cols < min_dspark_cols:
+        raise ValueError(
+            f"dspark_tree requires at least {min_dspark_cols} columns for num_spec_tokens={num_spec_tokens}, "
+            f"got {dsp_cols}"
+        )
+    if tuple(out_draft_tokens.shape) != (batch_size, num_spec_tokens):
+        raise ValueError(
+            f"out_draft_tokens must have shape ({batch_size}, {num_spec_tokens}), got {tuple(out_draft_tokens.shape)}"
+        )
+    query_width = num_spec_tokens + 1
+    expected_pos = batch_size * query_width
+    if positions_inout.ndim == 1:
+        if positions_inout.numel() != expected_pos:
+            raise ValueError(f"positions_inout must have length {expected_pos}, got {positions_inout.numel()}")
+    elif positions_inout.ndim == 2:
+        if int(positions_inout.size(1)) != expected_pos:
+            raise ValueError(
+                f"2-D positions_inout must have shape [axes, {expected_pos}], got {tuple(positions_inout.shape)}"
+            )
+    else:
+        raise ValueError(f"Expected 1-D or 2-D positions_inout, got shape {tuple(positions_inout.shape)}")
+    if suffix_tokens is not None and suffix_tokens.numel() > 0:
+        if suffix_tokens.ndim != 2 or int(suffix_tokens.size(0)) != batch_size or int(suffix_tokens.size(1)) < 1:
+            raise ValueError(
+                f"suffix_tokens must have shape ({batch_size}, >= 1), got {tuple(suffix_tokens.shape)}"
+            )
+    if suffix_mode is not None and suffix_mode.numel() > 0:
+        if suffix_mode.ndim != 1 or int(suffix_mode.size(0)) != batch_size:
+            raise ValueError(f"suffix_mode must have shape ({batch_size},), got {tuple(suffix_mode.shape)}")
+    suf_cols = int(suffix_tokens.size(1)) if (suffix_tokens is not None and suffix_tokens.numel() > 0) else 0
+    b_draft = num_spec_tokens - 2
+    b_slot = query_width - 2
+    is_3b = num_spec_tokens == 9 and query_width == 10 and dsp_cols >= 10
+    pos_2d = positions_inout.ndim == 2
+    pos_axes = int(positions_inout.size(0)) if pos_2d else 1
+    pos_flat = positions_inout.view(pos_axes, batch_size, query_width)
+    for r in range(batch_size):
+        ds = dspark_tree[r]
+        od = out_draft_tokens[r]
+        mode = int(suffix_mode[r].item()) if suffix_mode is not None else 0
+        flags = int(ds[7].item()) if (not is_3b and dsp_cols >= 8) else 1
+        low_conf = (flags & 1) != 0
+        dsp_depth = 1 if (flags & 2) != 0 else 0
+        tree_depth = -1
+        if mode == 2 and suffix_tokens is not None:
+            sf = suffix_tokens[r]
+            for t in range(num_spec_tokens):
+                v = int(sf[t].item()) if t < suf_cols else -1
+                od[t] = v if v >= 0 else int(ds[t if t < 5 else 0].item())
+            tree_depth = -1
+        elif is_3b:
+            if mode == 1 and suffix_tokens is not None:
+                sf = suffix_tokens[r]
+                for t in range(5):
+                    v = int(sf[t].item()) if t < suf_cols else -1
+                    od[t] = v if v >= 0 else int(ds[t].item())
+                if int(od[0].item()) != int(ds[0].item()):
+                    od[5], od[6], od[7], od[8] = ds[0], ds[1], ds[7], ds[8]
+                elif int(od[1].item()) != int(ds[1].item()):
+                    od[5], od[6], od[7], od[8] = ds[5], ds[6], ds[1], ds[2]
+                else:
+                    od[5], od[6], od[7], od[8] = ds[5], ds[6], ds[7], ds[8]
+            else:
+                od[:9].copy_(ds[:9])
+            tree_depth = 2
+        elif mode == 1 and suffix_tokens is not None:
+            sf = suffix_tokens[r]
+            for t in range(b_draft):
+                v = int(sf[t].item()) if t < suf_cols else -1
+                od[t] = v if v >= 0 else int(ds[t].item())
+            if int(od[0].item()) != int(ds[0].item()):
+                od[b_draft], od[b_draft + 1] = ds[0], ds[1]
+                tree_depth = 0
+            elif int(od[1].item()) != int(ds[1].item()):
+                od[b_draft], od[b_draft + 1] = ds[1], ds[2]
+                tree_depth = 1
+            else:
+                od[b_draft], od[b_draft + 1] = ds[5], ds[6]
+                tree_depth = dsp_depth
+        elif num_spec_tokens == 7:
+            od[:7].copy_(ds[:7])
+            tree_depth = dsp_depth
+        elif always_tree or low_conf:
+            od[0], od[1], od[2] = ds[0], ds[1], ds[2]
+            od[3], od[4] = ds[5], ds[6]
+            tree_depth = dsp_depth
+        else:
+            od[:5].copy_(ds[:5])
+            tree_depth = -1
+        if tree_depth == 2:
+            for ax in range(pos_axes):
+                base = int(pos_flat[ax, r, 0].item())
+                pos_flat[ax, r, 6] = base + 1
+                pos_flat[ax, r, 7] = base + 2
+                pos_flat[ax, r, 8] = base + 2
+                pos_flat[ax, r, 9] = base + 3
+        elif tree_depth >= 0:
+            for ax in range(pos_axes):
+                base = int(pos_flat[ax, r, 0].item())
+                pos_flat[ax, r, b_slot] = base + 1 + tree_depth
+                pos_flat[ax, r, b_slot + 1] = base + 2 + tree_depth
+
+
+def deepseek_v41_dspark_assemble_tree_step(
+    dspark_tree: torch.Tensor,
+    suffix_tokens: torch.Tensor | None,
+    suffix_mode: torch.Tensor | None,
+    out_draft_tokens: torch.Tensor,
+    positions_inout: torch.Tensor,
+    num_spec_tokens: int,
+    always_tree: bool = False,
+) -> None:
+    if dspark_tree.device.type == "cpu":
+        _assemble_tree_step_cpu(
+            dspark_tree,
+            suffix_tokens,
+            suffix_mode,
+            out_draft_tokens,
+            positions_inout,
+            num_spec_tokens,
+            always_tree,
+        )
+        return
+    torch.ops.xllm_ops.deepseek_v41_dspark_assemble_tree_step(
+        dspark_tree,
+        suffix_tokens,
+        suffix_mode,
+        out_draft_tokens,
+        positions_inout,
+        num_spec_tokens,
+        always_tree,
+    )
+
+
+def _normalize_verify_positions(positions: torch.Tensor, batch_size: int, query_width: int) -> torch.Tensor:
+    expected = batch_size * query_width
+    if positions.ndim == 1:
+        if positions.numel() != expected:
+            raise ValueError(f"Expected verify positions length {expected}, got {positions.numel()}")
+        return positions.reshape(batch_size, query_width)
+    if positions.ndim == 2:
+        if positions.size(1) != expected:
+            raise ValueError(
+                f"Expected 2-D MRoPE verify positions with shape [axes, {expected}], got {tuple(positions.shape)}"
+            )
+        return positions[0].reshape(batch_size, query_width)
+    raise ValueError(f"Expected 1-D or 2-D verify positions, got shape {tuple(positions.shape)}")
+
+
+def _tree_2b_greedy_verify_cpu(
+    draft_tokens: torch.Tensor,
+    target_tokens: torch.Tensor,
+    positions: torch.Tensor,
+    out_tokens: torch.Tensor,
+    out_branch_wins: torch.Tensor,
+    embeddings_inout: torch.Tensor | None,
+    out_target_rows: torch.Tensor | None,
+    *,
+    allow_tree3b: bool = True,
+) -> None:
+    """CPU reference matching dsv4_tree_2b_greedy_verify_kernel for unit tests."""
+    batch_size, num_spec = int(draft_tokens.size(0)), int(draft_tokens.size(1))
+    query_width = int(target_tokens.size(1))
+    b_slot = query_width - 2
+    b_draft = num_spec - 2
+    pos_flat = _normalize_verify_positions(positions, batch_size, query_width)
+    for row in range(batch_size):
+        d = draft_tokens[row]
+        t = target_tokens[row]
+        o = out_tokens[row]
+        p0 = int(pos_flat[row, 0].item())
+        pb = int(pos_flat[row, b_slot].item())
+        is_tree3b = allow_tree3b and query_width == 10 and pb == p0 + 2
+        if is_tree3b:
+            branch_depth = 2
+        elif query_width in (6, 8, 10):
+            branch_depth = 0 if pb == p0 + 1 else (1 if pb == p0 + 2 else -1)
+        else:
+            branch_depth = -1
+        bwin = 0
+        o.fill_(-1)
+        if branch_depth == 2:
+            t0 = int(t[0].item())
+            if t0 != int(d[0].item()):
+                if t0 == int(d[5].item()):
+                    o[0] = t0
+                    o[1] = t[6]
+                    if int(t[6].item()) == int(d[6].item()):
+                        o[2] = t[7]
+                        bwin = 3
+                    else:
+                        bwin = 2
+                else:
+                    o[0] = t0
+            elif int(t[1].item()) == int(d[1].item()):
+                first_rej = 5
+                for i in range(2, 5):
+                    if int(d[i].item()) != int(t[i].item()):
+                        first_rej = i
+                        break
+                o[: first_rej + 1].copy_(t[: first_rej + 1])
+            elif int(t[1].item()) == int(d[7].item()):
+                o[0] = t0
+                o[1] = t[1]
+                o[2] = t[8]
+                if int(t[8].item()) == int(d[8].item()):
+                    o[3] = t[9]
+                    bwin = 14
+                else:
+                    bwin = 13
+            else:
+                o[0] = t0
+                o[1] = t[1]
+        elif branch_depth < 0:
+            first_rej = num_spec
+            for i in range(num_spec):
+                if int(d[i].item()) != int(t[i].item()):
+                    first_rej = i
+                    break
+            end = min(query_width, first_rej + 1)
+            o[:end].copy_(t[:end])
+        elif branch_depth == 0:
+            t0 = int(t[0].item())
+            if t0 == int(d[0].item()):
+                first_rej = b_draft
+                for i in range(1, b_draft):
+                    if int(d[i].item()) != int(t[i].item()):
+                        first_rej = i
+                        break
+                o[: first_rej + 1].copy_(t[: first_rej + 1])
+            elif t0 == int(d[b_draft].item()):
+                o[0] = t0
+                o[1] = t[b_slot]
+                if int(t[b_slot].item()) == int(d[b_draft + 1].item()):
+                    o[2] = t[b_slot + 1]
+                    bwin = 3
+                else:
+                    bwin = 2
+            else:
+                o[0] = t0
+        else:
+            t0 = int(t[0].item())
+            if t0 != int(d[0].item()):
+                o[0] = t0
+            elif int(t[1].item()) == int(d[1].item()):
+                first_rej = b_draft
+                for i in range(2, b_draft):
+                    if int(d[i].item()) != int(t[i].item()):
+                        first_rej = i
+                        break
+                o[: first_rej + 1].copy_(t[: first_rej + 1])
+            elif int(t[1].item()) == int(d[b_draft].item()):
+                o[0] = t0
+                o[1] = t[1]
+                o[2] = t[b_slot]
+                if int(t[b_slot].item()) == int(d[b_draft + 1].item()):
+                    o[3] = t[b_slot + 1]
+                    bwin = 14
+                else:
+                    bwin = 13
+            else:
+                o[0] = t0
+                o[1] = t[1]
+        out_branch_wins[row] = bwin
+        first_branch = bwin < 10
+        src_branch = 6 if (is_tree3b and first_branch) else b_slot
+        dst_branch = 1 if first_branch else 2
+        branch_rows = (2 if bwin in (3, 14) else 1) if bwin >= 2 else 0
+        if out_target_rows is not None:
+            for tid in range(query_width):
+                offset = tid - dst_branch
+                source = src_branch + offset if 0 <= offset < branch_rows else tid
+                out_target_rows[row, tid] = row * query_width + source
+        if branch_rows > 0 and embeddings_inout is not None and embeddings_inout.numel() > 0:
+            emb_3d = embeddings_inout.view(batch_size, query_width, -1)
+            for offset in range(branch_rows):
+                emb_3d[row, dst_branch + offset].copy_(emb_3d[row, src_branch + offset])
+
+
+def deepseek_v41_tree_2b_greedy_verify(
+    draft_tokens: torch.Tensor,
+    target_tokens: torch.Tensor,
+    positions: torch.Tensor,
+    out_tokens: torch.Tensor,
+    out_branch_wins: torch.Tensor,
+    embeddings_inout: torch.Tensor | None = None,
+    out_target_rows: torch.Tensor | None = None,
+) -> None:
+    if draft_tokens.device.type == "cpu":
+        _tree_2b_greedy_verify_cpu(
+            draft_tokens,
+            target_tokens,
+            positions,
+            out_tokens,
+            out_branch_wins,
+            embeddings_inout,
+            out_target_rows,
+        )
+        return
+    torch.ops.xllm_ops.deepseek_v41_tree_2b_greedy_verify(
+        draft_tokens,
+        target_tokens,
+        positions,
+        out_tokens,
+        out_branch_wins,
+        embeddings_inout,
+        out_target_rows,
+    )
+
+
+def deepseek_v41_sparse_rejection_verify(
+    draft_tokens: torch.Tensor,
+    sparse_ids: torch.Tensor,
+    sparse_probs: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    do_sample: torch.Tensor,
+    u_acc: torch.Tensor,
+    u_rec: torch.Tensor,
+    draft_sparse_ids: torch.Tensor | None = None,
+    draft_sparse_probs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops.xllm_ops.deepseek_v41_sparse_rejection_verify(
+        draft_tokens,
+        sparse_ids,
+        sparse_probs,
+        bonus_tokens,
+        do_sample,
+        u_acc,
+        u_rec,
+        draft_sparse_ids,
+        draft_sparse_probs,
+    )
+
+
+def _sparse_tree_2b_rejection_verify_cpu(
+    draft_tokens: torch.Tensor,
+    sparse_ids: torch.Tensor,
+    sparse_probs: torch.Tensor,
+    positions: torch.Tensor,
+    do_sample: torch.Tensor | None,
+    out_branch_wins: torch.Tensor,
+    embeddings_inout: torch.Tensor | None,
+    tree_2l_override: int,
+) -> torch.Tensor:
+    """CPU reference for deterministic greedy/top-0 sparse Tree-2B verify in tests."""
+    batch_size = int(draft_tokens.size(0))
+    query_width = int(sparse_ids.size(1))
+    out = torch.full((batch_size, query_width), -1, dtype=torch.int64)
+    pos_flat = _normalize_verify_positions(positions, batch_size, query_width)
+    for r in range(batch_size):
+        sample_row = True if do_sample is None else bool(do_sample[r].item())
+        if sample_row:
+            raise NotImplementedError("CPU sparse tree rejection verify fallback supports do_sample=False only")
+        p0 = int(pos_flat[r, 0].item())
+        pb = int(pos_flat[r, query_width - 2].item())
+        if query_width in (12, 16) and pb == p0 + 2:
+            raise NotImplementedError(
+                "CPU sparse tree rejection verify fallback does not implement wide-rejection tree shapes"
+            )
+        target_tokens = torch.zeros((1, query_width), dtype=torch.int64)
+        for s in range(query_width):
+            valid = sparse_ids[r, s][sparse_ids[r, s] >= 0]
+            target_tokens[0, s] = int(valid[0].item()) if valid.numel() > 0 else 0
+        if tree_2l_override > 0:
+            raise NotImplementedError("CPU sparse tree rejection verify fallback does not implement tree_2l")
+        row_out = out[r : r + 1]
+        row_bwin = out_branch_wins[r : r + 1]
+        row_emb = embeddings_inout.view(batch_size, query_width, -1)[r : r + 1] if embeddings_inout is not None and embeddings_inout.numel() > 0 else None
+        _tree_2b_greedy_verify_cpu(
+            draft_tokens[r : r + 1],
+            target_tokens,
+            pos_flat[r : r + 1],
+            row_out,
+            row_bwin,
+            row_emb,
+            None,
+            allow_tree3b=False,
+        )
+    return out
+
+
+def deepseek_v41_sparse_tree_2b_rejection_verify(
+    draft_tokens: torch.Tensor,
+    sparse_ids: torch.Tensor,
+    sparse_probs: torch.Tensor,
+    positions: torch.Tensor,
+    do_sample: torch.Tensor | None,
+    u_acc: torch.Tensor | None,
+    u_rec: torch.Tensor | None,
+    out_branch_wins: torch.Tensor,
+    embeddings_inout: torch.Tensor,
+    tree_2l_override: int = -1,
+    rng_seed: int = 0,
+) -> torch.Tensor:
+    if draft_tokens.device.type == "cpu":
+        return _sparse_tree_2b_rejection_verify_cpu(
+            draft_tokens,
+            sparse_ids,
+            sparse_probs,
+            positions,
+            do_sample,
+            out_branch_wins,
+            embeddings_inout,
+            tree_2l_override,
+        )
+    return torch.ops.xllm_ops.deepseek_v41_sparse_tree_2b_rejection_verify(
+        draft_tokens,
+        sparse_ids,
+        sparse_probs,
+        positions,
+        do_sample,
+        u_acc,
+        u_rec,
+        out_branch_wins,
+        embeddings_inout,
+        tree_2l_override,
+        rng_seed,
+    )
+
+
+def deepseek_v41_local_topk_temp_bf16_out(
+    local_logits: torch.Tensor,
+    vocab_offset: int,
+    k_out: int,
+    temperatures: torch.Tensor | None,
+    packed_out: torch.Tensor,
+) -> None:
+    torch.ops.xllm_ops.deepseek_v41_local_topk_temp_bf16_out(
+        local_logits,
+        vocab_offset,
+        k_out,
+        temperatures,
+        packed_out,
+    )
+
+
+def deepseek_v41_penalty_table_init_slots(
+    penalty_table: torch.Tensor,
+    slot_ids: torch.Tensor,
+    init_mask: torch.Tensor,
+    unique_token_ids: torch.Tensor | None,
+    unique_token_counts: torch.Tensor | None,
+    unique_token_ids_lens: torch.Tensor | None,
+    batch_size: int,
+    vocab_offset: int,
+) -> None:
+    if penalty_table.device.type == "cpu":
+        max_slots, v_local = int(penalty_table.size(0)), int(penalty_table.size(1))
+        for b in range(batch_size):
+            if int(init_mask[b].item()) == 0:
+                continue
+            slot = int(slot_ids[b].item())
+            if not 0 <= slot < max_slots:
+                continue
+            penalty_table[slot].zero_()
+            if unique_token_ids is None or unique_token_ids.numel() == 0:
+                continue
+            max_unique = int(unique_token_ids.size(1))
+            u_len = max_unique
+            if unique_token_ids_lens is not None:
+                u_len = max(0, min(u_len, int(unique_token_ids_lens[b].item())))
+            for j in range(u_len):
+                tok = int(unique_token_ids[b, j].item())
+                if vocab_offset <= tok < vocab_offset + v_local:
+                    cnt = int(unique_token_counts[b, j].item()) if unique_token_counts is not None else 0
+                    enc = 1 if cnt <= 0 else (65535 if cnt >= 65534 else 1 + cnt)
+                    # Stored as int16 bit-pattern matching uint16 kernel view.
+                    penalty_table[slot, tok - vocab_offset] = enc if enc < 32768 else enc - 65536
+        return
+    torch.ops.xllm_ops.deepseek_v41_penalty_table_init_slots(
+        penalty_table,
+        slot_ids,
+        init_mask,
+        unique_token_ids,
+        unique_token_counts,
+        unique_token_ids_lens,
+        batch_size,
+        vocab_offset,
+    )
+
+
+def deepseek_v41_local_penalty_topk_table_bf16_out(
+    local_logits: torch.Tensor,
+    vocab_offset: int,
+    k_out: int,
+    penalty_table: torch.Tensor,
+    slot_ids: torch.Tensor,
+    freq_penalties: torch.Tensor | None,
+    pres_penalties: torch.Tensor | None,
+    rep_penalties: torch.Tensor | None,
+    temperatures: torch.Tensor | None,
+    batch_size: int,
+    query_width: int,
+    packed_out: torch.Tensor,
+) -> None:
+    torch.ops.xllm_ops.deepseek_v41_local_penalty_topk_table_bf16_out(
+        local_logits,
+        vocab_offset,
+        k_out,
+        penalty_table,
+        slot_ids,
+        freq_penalties,
+        pres_penalties,
+        rep_penalties,
+        temperatures,
+        batch_size,
+        query_width,
+        packed_out,
+    )
+
+
+def deepseek_v41_penalty_table_update_accepted(
+    penalty_table: torch.Tensor,
+    slot_ids: torch.Tensor,
+    next_tokens_2d: torch.Tensor,
+    batch_size: int,
+    query_width: int,
+    vocab_offset: int,
+) -> None:
+    if penalty_table.device.type == "cpu":
+        max_slots, v_local = int(penalty_table.size(0)), int(penalty_table.size(1))
+        for b in range(batch_size):
+            slot = int(slot_ids[b].item())
+            if not 0 <= slot < max_slots:
+                continue
+            for q in range(query_width):
+                tok = int(next_tokens_2d[b, q].item())
+                if tok < 0 or not (vocab_offset <= tok < vocab_offset + v_local):
+                    continue
+                col = tok - vocab_offset
+                cur = int(penalty_table[slot, col].item()) & 0xFFFF
+                nxt = 2 if cur == 0 else (cur + 1 if cur < 65535 else 65535)
+                penalty_table[slot, col] = nxt if nxt < 32768 else nxt - 65536
+        return
+    torch.ops.xllm_ops.deepseek_v41_penalty_table_update_accepted(
+        penalty_table,
+        slot_ids,
+        next_tokens_2d,
+        batch_size,
+        query_width,
+        vocab_offset,
+    )
+
+
+def deepseek_v41_sample_verify_pack_params(
+    top_k_b: torch.Tensor | None,
+    top_p_b: torch.Tensor | None,
+    temps_b: torch.Tensor | None,
+    do_sample_b: torch.Tensor | None,
+    freq_b: torch.Tensor | None,
+    pres_b: torch.Tensor | None,
+    rep_b: torch.Tensor | None,
+    slot_b: torch.Tensor | None,
+    batch_size: int,
+    query_width: int,
+    k_pad: int,
+    pen_max_slots: int,
+    seed_lo: int,
+    seed_hi: int,
+    step_lo: int,
+    step_hi: int,
+    is_tree_2l: int,
+    out_top_k: torch.Tensor,
+    out_top_p: torch.Tensor,
+    out_temps: torch.Tensor,
+    out_rng_meta: torch.Tensor,
+    out_ds_m: torch.Tensor,
+    out_ds_b: torch.Tensor,
+    out_freq_b: torch.Tensor,
+    out_pres_b: torch.Tensor,
+    out_rep_b: torch.Tensor,
+    out_slot_b: torch.Tensor,
+) -> None:
+    torch.ops.xllm_ops.deepseek_v41_sample_verify_pack_params(
+        top_k_b,
+        top_p_b,
+        temps_b,
+        do_sample_b,
+        freq_b,
+        pres_b,
+        rep_b,
+        slot_b,
+        batch_size,
+        query_width,
+        k_pad,
+        pen_max_slots,
+        seed_lo,
+        seed_hi,
+        step_lo,
+        step_hi,
+        is_tree_2l,
+        out_top_k,
+        out_top_p,
+        out_temps,
+        out_rng_meta,
+        out_ds_m,
+        out_ds_b,
+        out_freq_b,
+        out_pres_b,
+        out_rep_b,
+        out_slot_b,
+    )
+
+
+def deepseek_v41_merge_topk_topp_sample_philox_out(
+    gathered: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    do_sample: torch.Tensor,
+    rng_meta: torch.Tensor,
+    out_next_tokens: torch.Tensor,
+    out_sparse_ids: torch.Tensor,
+    out_sparse_probs: torch.Tensor,
+) -> None:
+    torch.ops.xllm_ops.deepseek_v41_merge_topk_topp_sample_philox_out(
+        gathered,
+        top_k,
+        top_p,
+        do_sample,
+        rng_meta,
+        out_next_tokens,
+        out_sparse_ids,
+        out_sparse_probs,
+    )
+
+
+def deepseek_v41_sparse_tree_2b_rejection_verify_philox_out(
+    draft_tokens: torch.Tensor,
+    sparse_ids: torch.Tensor,
+    sparse_probs: torch.Tensor,
+    positions: torch.Tensor,
+    do_sample: torch.Tensor,
+    rng_meta: torch.Tensor,
+    out_next_tokens: torch.Tensor,
+    out_branch_wins: torch.Tensor,
+) -> None:
+    torch.ops.xllm_ops.deepseek_v41_sparse_tree_2b_rejection_verify_philox_out(
+        draft_tokens,
+        sparse_ids,
+        sparse_probs,
+        positions,
+        do_sample,
+        rng_meta,
+        out_next_tokens,
+        out_branch_wins,
+    )
+
+
+def deepseek_v41_apply_tree_2b_emb_copy(
+    embeddings_inout: torch.Tensor,
+    branch_wins: torch.Tensor,
+    query_width: int,
+) -> None:
+    if embeddings_inout.device.type == "cpu":
+        batch_size = int(branch_wins.size(0))
+        src_b = query_width - 2
+        emb_3d = embeddings_inout.view(batch_size, query_width, -1)
+
+        def _copy_emb_row(row_idx: int, src_slot: int, dst_slot: int) -> None:
+            if not (0 <= src_slot < query_width and 0 <= dst_slot < query_width):
+                raise ValueError(
+                    f"Embedding copy slot out of range for query_width={query_width}: "
+                    f"src_slot={src_slot}, dst_slot={dst_slot}"
+                )
+            emb_3d[row_idx, dst_slot].copy_(emb_3d[row_idx, src_slot])
+
+        for r in range(batch_size):
+            bwin = int(branch_wins[r].item())
+            if bwin < 2:
+                continue
+            if bwin >= 256:
+                w_src = (bwin >> 8) * 2
+                w_low = bwin & 0xFF
+                if w_low < 2:
+                    continue
+                if w_low < 10:
+                    _copy_emb_row(r, w_src, 1)
+                    if w_low >= 3:
+                        _copy_emb_row(r, w_src + 1, 2)
+                else:
+                    _copy_emb_row(r, w_src, 2)
+                    if w_low >= 14:
+                        _copy_emb_row(r, w_src + 1, 3)
+            elif bwin == 23:
+                _copy_emb_row(r, src_b + 1, 2)
+            elif bwin < 10:
+                _copy_emb_row(r, src_b, 1)
+                if bwin >= 3:
+                    _copy_emb_row(r, src_b + 1, 2)
+            else:
+                _copy_emb_row(r, src_b, 2)
+                if bwin >= 14:
+                    _copy_emb_row(r, src_b + 1, 3)
+        return
+    torch.ops.xllm_ops.deepseek_v41_apply_tree_2b_emb_copy(
+        embeddings_inout,
+        branch_wins,
+        query_width,
+    )
