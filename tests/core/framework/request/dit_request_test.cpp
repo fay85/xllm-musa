@@ -24,9 +24,9 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/metrics.h"
+#include "core/framework/multimodal/mm_codec.h"
 #ifdef USE_NPU
 #include "core/framework/multimodal/ffmpeg/nv12_mp4_encoder.h"
-#include "core/framework/multimodal/mm_codec.h"
 #endif
 
 namespace xllm {
@@ -196,6 +196,84 @@ TEST(DiTRequestTest, GeneratesImageOutputsAndRecordsOneMetricSample) {
   EXPECT_EQ(output.outputs[0].index, 0);
   EXPECT_EQ(output.outputs[1].index, 1);
   EXPECT_EQ(output.outputs[0].image, output.outputs[1].image);
+}
+
+TEST(DiTRequestTest, GeneratesImageAndVideoOutputsFromUInt8Tensors) {
+  {
+    SCOPED_TRACE("image_uint8");
+    DiTGenerationParams params;
+    params.num_images_per_prompt = 2;
+    DiTRequest request = create_request(DiTRequestKind::kImage, params);
+    const torch::Tensor batch =
+        torch::tensor(
+            {10,  20,  30,  40,  50,  60,  70,  80,  90,  100, 110, 120,
+             130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240},
+            torch::dtype(torch::kUInt8))
+            .reshape({2, 3, 2, 2});
+    request.handle_forward_output(batch);
+
+    const DiTRequestOutput output = request.generate_output();
+
+    ASSERT_EQ(output.outputs.size(), 2u);
+    OpenCVImageDecoder decoder;
+    for (size_t index = 0; index < output.outputs.size(); ++index) {
+      EXPECT_TRUE(output.outputs[index].video.empty());
+      EXPECT_TRUE(output.outputs[index].audio.empty());
+      EXPECT_EQ(output.outputs[index].index, index);
+      torch::Tensor decoded;
+      ASSERT_TRUE(decoder.decode(output.outputs[index].image, decoded));
+      EXPECT_TRUE(torch::equal(decoded, batch[static_cast<int64_t>(index)]));
+    }
+  }
+
+  {
+    SCOPED_TRACE("image_rgba_uint8");
+    DiTRequest request = create_request(DiTRequestKind::kImage);
+    const torch::Tensor rgba =
+        torch::tensor(
+            {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26},
+            torch::dtype(torch::kUInt8))
+            .reshape({1, 4, 2, 2});
+    request.handle_forward_output(rgba);
+
+    const DiTRequestOutput output = request.generate_output();
+
+    ASSERT_EQ(output.outputs.size(), 1u);
+    OpenCVImageDecoder decoder;
+    torch::Tensor decoded;
+    ASSERT_TRUE(decoder.decode(output.outputs[0].image,
+                               decoded,
+                               /*preserve_alpha=*/true));
+    EXPECT_TRUE(torch::equal(decoded, rgba[0]));
+  }
+
+  {
+    SCOPED_TRACE("video_uint8");
+    DiTGenerationParams params;
+    params.num_videos_per_prompt = 1;
+    params.video_fps = 8.0;
+    DiTRequest request = create_request(DiTRequestKind::kVideo, params);
+    const torch::Tensor video =
+        torch::full({1, 2, 3, 16, 16}, 128, torch::kUInt8);
+    request.handle_forward_output(video);
+
+    const DiTRequestOutput output = request.generate_output();
+
+    ASSERT_EQ(output.outputs.size(), 1u);
+    EXPECT_FALSE(output.outputs[0].video.empty());
+    EXPECT_TRUE(output.outputs[0].image.empty());
+    EXPECT_TRUE(output.outputs[0].audio.empty());
+    EXPECT_EQ(output.outputs[0].num_frames, 2);
+    EXPECT_EQ(output.outputs[0].height, 16);
+    EXPECT_EQ(output.outputs[0].width, 16);
+    EXPECT_DOUBLE_EQ(output.outputs[0].video_fps, 8.0);
+    FFmpegVideoDecoder decoder;
+    torch::Tensor frames;
+    VideoMetadata metadata;
+    ASSERT_TRUE(decoder.decode(output.outputs[0].video, frames, metadata));
+    EXPECT_EQ(frames.sizes(), (std::vector<int64_t>{2, 3, 16, 16}));
+    EXPECT_NEAR(frames.to(torch::kFloat32).mean().item<float>(), 128.0f, 16.0f);
+  }
 }
 
 }  // namespace

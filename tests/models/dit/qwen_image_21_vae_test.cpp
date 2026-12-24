@@ -653,5 +653,25 @@ TEST(QwenImage21VaeParallel, InvalidWidthAndTilingCombinationRejected) {
   EXPECT_DEATH(vae->decode(torch::zeros({1, 2, 1, 2, 1})), "aligned column");
 }
 
+TEST(QwenImage21VaePostprocess, ConvertsDecodedRgbaToUInt8) {
+  const torch::Tensor expected =
+      torch::tensor({0, 0, 64, 96, 128, 191, 255, 255},
+                    torch::dtype(torch::kUInt8))
+          .reshape({1, 4, 1, 2});
+  const torch::Tensor values =
+      torch::tensor({-1.5f, -1.0f, -0.5f, -0.25f, 0.0f, 0.5f, 1.0f, 1.5f},
+                    torch::dtype(torch::kFloat32))
+          .reshape({1, 4, 1, 2});
+  for (const torch::ScalarType dtype : {torch::kFloat32, torch::kBFloat16}) {
+    SCOPED_TRACE(dtype == torch::kFloat32 ? "float32" : "bfloat16");
+    const torch::Tensor decoded = values.to(dtype);
+    const torch::Tensor actual = qwen_image_21::decoded_rgba_to_uint8(decoded);
+    EXPECT_EQ(actual.scalar_type(), torch::kUInt8);
+    EXPECT_TRUE(actual.device().is_cpu());
+    EXPECT_TRUE(actual.is_contiguous());
+    EXPECT_TRUE(torch::equal(actual, expected));
+  }
+}
+
 }  // namespace
 }  // namespace xllm

@@ -219,5 +219,75 @@ TEST(FFmpegVideoDecoderTest, RejectsShapeChangesInUnselectedFrames) {
   EXPECT_FALSE(frames.defined());
 }
 
+TEST(OpenCVImageEncoderTest, EncodesUInt8AndFloat32WithoutMutatingInput) {
+  OpenCVImageEncoder encoder;
+  OpenCVImageDecoder decoder;
+
+  {
+    SCOPED_TRACE("uint8_rgb");
+    const torch::Tensor rgb =
+        torch::tensor({10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120},
+                      torch::dtype(torch::kUInt8))
+            .reshape({3, 2, 2});
+    std::string encoded;
+    torch::Tensor decoded;
+    ASSERT_TRUE(encoder.encode(rgb, encoded));
+    ASSERT_TRUE(decoder.decode(encoded, decoded));
+    EXPECT_TRUE(torch::equal(decoded, rgb));
+  }
+
+  {
+    SCOPED_TRACE("uint8_rgba_non_contiguous");
+    const torch::Tensor rgba =
+        torch::tensor(
+            {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26},
+            torch::dtype(torch::kUInt8))
+            .reshape({4, 2, 2})
+            .transpose(1, 2);
+    ASSERT_FALSE(rgba.is_contiguous());
+    std::string encoded;
+    torch::Tensor decoded;
+    ASSERT_TRUE(encoder.encode(rgba, encoded));
+    ASSERT_TRUE(decoder.decode(encoded, decoded, /*preserve_alpha=*/true));
+    EXPECT_TRUE(torch::equal(decoded, rgba.contiguous()));
+  }
+
+  {
+    SCOPED_TRACE("uint8_1x1_preserves_input");
+    const torch::Tensor pixel =
+        torch::tensor({12, 34, 56}, torch::dtype(torch::kUInt8))
+            .reshape({3, 1, 1});
+    const torch::Tensor expected = pixel.clone();
+    std::string encoded;
+    torch::Tensor decoded;
+    ASSERT_TRUE(encoder.encode(pixel, encoded));
+    EXPECT_TRUE(torch::equal(pixel, expected));
+    ASSERT_TRUE(decoder.decode(encoded, decoded));
+    EXPECT_TRUE(torch::equal(decoded, expected));
+  }
+
+  {
+    SCOPED_TRACE("float32_rgb");
+    const torch::Tensor rgb =
+        torch::tensor({0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+                      torch::dtype(torch::kFloat32))
+            .reshape({3, 1, 2});
+    const torch::Tensor expected =
+        torch::tensor({0, 255, 255, 0, 0, 255}, torch::dtype(torch::kUInt8))
+            .reshape({3, 1, 2});
+    std::string encoded;
+    torch::Tensor decoded;
+    ASSERT_TRUE(encoder.encode(rgb, encoded));
+    ASSERT_TRUE(decoder.decode(encoded, decoded));
+    EXPECT_TRUE(torch::equal(decoded, expected));
+  }
+
+  std::string invalid_encoded;
+  EXPECT_FALSE(
+      encoder.encode(torch::zeros({3, 2, 2}, torch::kInt32), invalid_encoded));
+  EXPECT_FALSE(
+      encoder.encode(torch::zeros({3, 0, 2}, torch::kUInt8), invalid_encoded));
+}
+
 }  // namespace
 }  // namespace xllm

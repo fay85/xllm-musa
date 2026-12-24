@@ -86,6 +86,7 @@ class OpenCVImageEncoder {
   OpenCVImageEncoder() = default;
   ~OpenCVImageEncoder() = default;
 
+  // Encode CPU RGB/RGBA [C, H, W]: float32 in [0, 1] or uint8 in [0, 255].
   bool encode(const torch::Tensor& t, std::string& raw_data);
 
  private:

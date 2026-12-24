@@ -255,6 +255,21 @@ inline torch::Tensor spatial_attention(const torch::Tensor& q,
                                              /*is_causal=*/false);
 }
 
+// Convert VAE-decoded [-1, 1] RGBA [B, 4, H, W] to contiguous CPU uint8
+// [0, 255]. Scale and round in FP32 on the source device so D2H and IPC carry
+// uint8 directly (4x smaller than FP32) without BF16 quantization drift.
+inline torch::Tensor decoded_rgba_to_uint8(const torch::Tensor& decoded) {
+  CHECK(decoded.defined());
+  CHECK_EQ(decoded.dim(), 4);
+  CHECK_EQ(decoded.size(1), 4);
+  return (decoded.to(torch::kFloat32) * 127.5f + 127.5f)
+      .clamp(0.0f, 255.0f)
+      .round()
+      .to(torch::kUInt8)
+      .to(torch::kCPU)
+      .contiguous();
+}
+
 }  // namespace xllm::qwen_image_21
 
 namespace xllm {

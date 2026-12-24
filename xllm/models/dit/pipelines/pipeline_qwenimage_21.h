@@ -1111,13 +1111,8 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
     if (!is_driver_) {
       return {};
     }
-    auto image = (decoded / 2.0 + 0.5)
-                     .clamp(0.0, 1.0)
-                     .to(torch::kCPU, torch::kFloat32)
-                     .contiguous();
-    CHECK_EQ(image.size(1), 4);
     DiTForwardOutput result;
-    result.tensors.emplace_back(std::move(image));
+    result.tensors.emplace_back(qwen_image_21::decoded_rgba_to_uint8(decoded));
     return result;
   }
 
@@ -1151,10 +1146,10 @@ class QwenImage21PipelineImpl final : public torch::nn::Module,
       }
       // Images are already resized jointly with the VLM. Never resize them
       // again here: the resized dimensions and slot grid are a contract.
-      auto pixels =
-          (image.to(options_.dtype(torch::kFloat32)) / 255.0 * 2.0 - 1.0)
-              .unsqueeze(2)
-              .to(vae_dtype_);
+      // Transfer condition images to device as uint8 before FP32 normalization.
+      torch::Tensor pixels =
+          image.to(options_.device(), torch::kUInt8).to(torch::kFloat32);
+      pixels = (pixels / 255.0 * 2.0 - 1.0).unsqueeze(2).to(vae_dtype_);
       auto latent = vae_->normalize_latents(vae_->encode_mode(pixels));
       encoded.emplace_back(qwen_image_21::pack_latents(latent).to(options_));
     }

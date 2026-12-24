@@ -1495,17 +1495,33 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
     return false;
   }
 
-  auto img = t.permute({1, 2, 0}).contiguous();
   const int32_t channels = static_cast<int32_t>(t.size(0));
-  cv::Mat mat(static_cast<int32_t>(img.size(0)),
-              static_cast<int32_t>(img.size(1)),
-              CV_MAKETYPE(CV_32F, channels),
-              img.data_ptr<float>());
-
+  const int32_t height = static_cast<int32_t>(t.size(1));
+  const int32_t width = static_cast<int32_t>(t.size(2));
   cv::Mat mat_8u;
-  mat.convertTo(mat_8u, CV_MAKETYPE(CV_8U, channels), 255.0);
-  cv::cvtColor(
-      mat_8u, mat_8u, channels == 4 ? cv::COLOR_RGBA2BGRA : cv::COLOR_RGB2BGR);
+  if (t.scalar_type() == torch::kUInt8) {
+    const torch::Tensor contig = t.is_contiguous() ? t : t.contiguous();
+    const int64_t plane_size =
+        static_cast<int64_t>(height) * static_cast<int64_t>(width);
+    uint8_t* data_ptr = const_cast<uint8_t*>(contig.const_data_ptr<uint8_t>());
+    std::array<cv::Mat, 4> bgr_planes = {
+        cv::Mat(height, width, CV_8UC1, data_ptr + 2 * plane_size),
+        cv::Mat(height, width, CV_8UC1, data_ptr + plane_size),
+        cv::Mat(height, width, CV_8UC1, data_ptr),
+        channels == 4
+            ? cv::Mat(height, width, CV_8UC1, data_ptr + 3 * plane_size)
+            : cv::Mat(),
+    };
+    cv::merge(bgr_planes.data(), static_cast<size_t>(channels), mat_8u);
+  } else {
+    torch::Tensor img = t.permute({1, 2, 0}).contiguous();
+    cv::Mat mat(
+        height, width, CV_MAKETYPE(CV_32F, channels), img.data_ptr<float>());
+    mat.convertTo(mat_8u, CV_MAKETYPE(CV_8U, channels), /*alpha=*/255.0);
+    cv::cvtColor(mat_8u,
+                 mat_8u,
+                 channels == 4 ? cv::COLOR_RGBA2BGRA : cv::COLOR_RGB2BGR);
+  }
 
   std::vector<uchar> data;
   if (!cv::imencode(".png", mat_8u, data)) {
@@ -1518,13 +1534,21 @@ bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
 }
 
 bool OpenCVImageEncoder::valid(const torch::Tensor& t) {
-  if (t.dim() != 3 || (t.size(0) != 3 && t.size(0) != 4)) {
+  if (!t.defined() || t.dim() != 3 || (t.size(0) != 3 && t.size(0) != 4)) {
     LOG(ERROR) << "input tensor must be RGB/RGBA CHW tensor";
     return false;
   }
 
-  if (t.scalar_type() != torch::kFloat32 || !t.device().is_cpu()) {
-    LOG(ERROR) << "tensor must be cpu float32";
+  if (t.size(1) <= 0 || t.size(2) <= 0 ||
+      t.size(1) > std::numeric_limits<int32_t>::max() ||
+      t.size(2) > std::numeric_limits<int32_t>::max()) {
+    LOG(ERROR) << "input tensor must have positive image dimensions";
+    return false;
+  }
+
+  if (!t.device().is_cpu() || (t.scalar_type() != torch::kFloat32 &&
+                               t.scalar_type() != torch::kUInt8)) {
+    LOG(ERROR) << "tensor must be cpu float32 or uint8";
     return false;
   }
 
