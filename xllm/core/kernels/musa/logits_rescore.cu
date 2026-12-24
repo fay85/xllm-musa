@@ -20,7 +20,9 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <type_traits>
 
 #include "core/kernels/musa/musa_ops_api.h"
 
@@ -324,6 +326,404 @@ void rescore_top_logits(const torch::Tensor& input,
       static_cast<int32_t>(hidden),
       k);
   C10_CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+constexpr int32_t kFastTopKChunks = 64;
+constexpr int32_t kFastTopKMaxK = 64;
+constexpr int32_t kFastTopKMaxChunkLen = 4096;
+
+// Each warp scans 4 words per step so grid.x stays compact (<= 243 for 248K).
+template <typename Scalar, typename WordT>
+__global__ void __launch_bounds__(256)
+    apply_token_bitmask_inplace_grid_kernel(Scalar* __restrict__ logits,
+                                            const WordT* __restrict__ bitmask,
+                                            int32_t vocab,
+                                            int32_t words,
+                                            float mask_f) {
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t warps_per_block = static_cast<int32_t>(blockDim.x) >> 5;
+  const int32_t step = warps_per_block * 4;
+  const int32_t base = static_cast<int32_t>(blockIdx.x) * step + warp;
+  const int64_t bm_row = static_cast<int64_t>(row) * words;
+  const int64_t log_row = static_cast<int64_t>(row) * vocab;
+  const Scalar mask_val = static_cast<Scalar>(mask_f);
+  const float mask_val_f = static_cast<float>(mask_val);
+#pragma unroll
+  for (int32_t it = 0; it < 4; ++it) {
+    const int32_t w_idx = base + it * warps_per_block;
+    if (w_idx >= words) {
+      return;
+    }
+    const uint32_t word =
+        static_cast<uint32_t>(__ldg(&bitmask[bm_row + w_idx]));
+    if (word == 0xffffffffu) {
+      continue;
+    }
+    const int32_t col = (w_idx << 5) + lane;
+    if (col < vocab && ((word >> lane) & 1u) == 0u) {
+      const int64_t off = log_row + col;
+      logits[off] =
+          static_cast<Scalar>(static_cast<float>(logits[off]) + mask_val_f);
+    }
+  }
+}
+
+__device__ __forceinline__ uint16_t bf16_bits_to_key(uint16_t bits) {
+  if ((bits & 0x7f80u) == 0x7f80u && (bits & 0x007fu) != 0u) {
+    return 0xffffu;
+  }
+  return (bits & 0x8000u) ? static_cast<uint16_t>(~bits)
+                          : static_cast<uint16_t>(bits ^ 0x8000u);
+}
+
+__device__ __forceinline__ void find_kth_key_2pass(const uint16_t* s_keys,
+                                                   int32_t count,
+                                                   int32_t k,
+                                                   uint32_t* hist,
+                                                   uint16_t* kth_key,
+                                                   int32_t* eq_budget) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  hist[tid] = 0u;
+  __syncthreads();
+  for (int32_t i = tid; i < count; i += 256) {
+    atomicAdd(&hist[s_keys[i] >> 8], 1u);
+  }
+  __syncthreads();
+  __shared__ int32_t s_hi;
+  __shared__ int32_t s_need;
+  __shared__ int32_t s_lo;
+  __shared__ int32_t s_eq;
+  if (tid == 0) {
+    int32_t acc = 0;
+    int32_t hi = 0;
+    for (int32_t b = 255; b >= 0; --b) {
+      const int32_t c = static_cast<int32_t>(hist[b]);
+      if (acc + c >= k) {
+        hi = b;
+        s_need = k - acc;
+        break;
+      }
+      acc += c;
+    }
+    s_hi = hi;
+  }
+  __syncthreads();
+  hist[tid] = 0u;
+  __syncthreads();
+  const uint32_t target_hi = static_cast<uint32_t>(s_hi);
+  for (int32_t i = tid; i < count; i += 256) {
+    const uint16_t key = s_keys[i];
+    if ((key >> 8) == target_hi) {
+      atomicAdd(&hist[key & 0xffu], 1u);
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int32_t acc = 0;
+    int32_t lo = 0;
+    for (int32_t b = 255; b >= 0; --b) {
+      const int32_t c = static_cast<int32_t>(hist[b]);
+      if (acc + c >= s_need) {
+        lo = b;
+        s_eq = s_need - acc;
+        break;
+      }
+      acc += c;
+    }
+    s_lo = lo;
+  }
+  __syncthreads();
+  *kth_key = static_cast<uint16_t>((s_hi << 8) | s_lo);
+  *eq_budget = s_eq;
+}
+
+__global__ void __launch_bounds__(256)
+    bf16_topk_stage1_kernel(const uint16_t* __restrict__ logits_bits,
+                            int32_t vocab,
+                            int32_t k,
+                            uint16_t* __restrict__ chunk_raw,
+                            int32_t* __restrict__ chunk_idx) {
+  __shared__ uint16_t s_raw[kFastTopKMaxChunkLen];
+  __shared__ uint16_t s_keys[kFastTopKMaxChunkLen];
+  __shared__ uint32_t hist[256];
+  __shared__ uint32_t out_gt;
+  __shared__ uint32_t out_eq;
+
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  const int32_t chunk = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t chunk_len = (vocab + kFastTopKChunks - 1) / kFastTopKChunks;
+  const int32_t begin = chunk * chunk_len;
+  const int32_t end = min(vocab, begin + chunk_len);
+  const int32_t count = end - begin;
+  const int64_t out_base =
+      (static_cast<int64_t>(row) * kFastTopKChunks + chunk) * k;
+  if (count <= 0) {
+    for (int32_t i = tid; i < k; i += 256) {
+      chunk_raw[out_base + i] = 0xff80u;
+      chunk_idx[out_base + i] = -1;
+    }
+    return;
+  }
+  const uint16_t* row_bits =
+      logits_bits + static_cast<int64_t>(row) * vocab + begin;
+
+  if ((reinterpret_cast<uintptr_t>(row_bits) & 15u) == 0u && (count & 7) == 0) {
+    const int32_t vec_count = count >> 3;
+    const uint4* vec_in = reinterpret_cast<const uint4*>(row_bits);
+    for (int32_t v = tid; v < vec_count; v += 256) {
+      const uint4 raw = vec_in[v];
+      const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+      const int32_t base = v << 3;
+#pragma unroll
+      for (int32_t j = 0; j < 4; ++j) {
+        const uint16_t r0 = static_cast<uint16_t>(w[j] & 0xffffu);
+        const uint16_t r1 = static_cast<uint16_t>(w[j] >> 16);
+        s_raw[base + 2 * j] = r0;
+        s_raw[base + 2 * j + 1] = r1;
+        s_keys[base + 2 * j] = bf16_bits_to_key(r0);
+        s_keys[base + 2 * j + 1] = bf16_bits_to_key(r1);
+      }
+    }
+  } else {
+    for (int32_t i = tid; i < count; i += 256) {
+      const uint16_t r = row_bits[i];
+      s_raw[i] = r;
+      s_keys[i] = bf16_bits_to_key(r);
+    }
+  }
+
+  const int32_t out_k = min(k, count);
+  uint16_t kth_key = 0;
+  int32_t eq_budget = 0;
+  find_kth_key_2pass(s_keys, count, out_k, hist, &kth_key, &eq_budget);
+  if (tid == 0) {
+    out_gt = 0u;
+    out_eq = 0u;
+  }
+  __syncthreads();
+
+  const int32_t eq_offset = out_k - eq_budget;
+  for (int32_t i = tid; i < count; i += 256) {
+    const uint16_t key = s_keys[i];
+    if (key > kth_key) {
+      const uint32_t pos = atomicAdd(&out_gt, 1u);
+      chunk_raw[out_base + pos] = s_raw[i];
+      chunk_idx[out_base + pos] = begin + i;
+    } else if (key == kth_key) {
+      const uint32_t pos = atomicAdd(&out_eq, 1u);
+      if (static_cast<int32_t>(pos) < eq_budget) {
+        chunk_raw[out_base + eq_offset + pos] = s_raw[i];
+        chunk_idx[out_base + eq_offset + pos] = begin + i;
+      }
+    }
+  }
+  if (out_k < k) {
+    for (int32_t i = out_k + tid; i < k; i += 256) {
+      chunk_raw[out_base + i] = 0xff80u;
+      chunk_idx[out_base + i] = -1;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    bf16_topk_stage2_kernel(const uint16_t* __restrict__ chunk_raw,
+                            const int32_t* __restrict__ chunk_idx,
+                            int32_t k,
+                            int32_t num_cands,
+                            uint16_t* __restrict__ out_raw,
+                            int64_t* __restrict__ out_idx) {
+  __shared__ uint16_t s_raw[kFastTopKMaxChunkLen];
+  __shared__ uint16_t s_keys[kFastTopKMaxChunkLen];
+  __shared__ int32_t s_idx[kFastTopKMaxChunkLen];
+  __shared__ uint32_t hist[256];
+  __shared__ uint32_t out_gt;
+  __shared__ uint32_t out_eq;
+  __shared__ uint16_t win_raw[kFastTopKMaxK];
+  __shared__ uint16_t win_key[kFastTopKMaxK];
+  __shared__ int32_t win_idx[kFastTopKMaxK];
+
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int64_t in_base = static_cast<int64_t>(row) * num_cands;
+  for (int32_t i = tid; i < num_cands; i += 256) {
+    const int32_t idx = chunk_idx[in_base + i];
+    const uint16_t raw = chunk_raw[in_base + i];
+    s_idx[i] = idx;
+    s_raw[i] = raw;
+    s_keys[i] = (idx >= 0) ? bf16_bits_to_key(raw) : 0u;
+  }
+
+  uint16_t kth_key = 0;
+  int32_t eq_budget = 0;
+  find_kth_key_2pass(s_keys, num_cands, k, hist, &kth_key, &eq_budget);
+  if (tid == 0) {
+    out_gt = 0u;
+    out_eq = 0u;
+  }
+  __syncthreads();
+
+  const int32_t eq_offset = k - eq_budget;
+  for (int32_t i = tid; i < num_cands; i += 256) {
+    const int32_t idx = s_idx[i];
+    if (idx < 0) {
+      continue;
+    }
+    const uint16_t key = s_keys[i];
+    if (key > kth_key) {
+      const uint32_t pos = atomicAdd(&out_gt, 1u);
+      win_raw[pos] = s_raw[i];
+      win_key[pos] = key;
+      win_idx[pos] = idx;
+    } else if (key == kth_key) {
+      const uint32_t pos = atomicAdd(&out_eq, 1u);
+      if (static_cast<int32_t>(pos) < eq_budget) {
+        win_raw[eq_offset + pos] = s_raw[i];
+        win_key[eq_offset + pos] = key;
+        win_idx[eq_offset + pos] = idx;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tid < k) {
+    const uint16_t my_key = win_key[tid];
+    const int32_t my_idx = win_idx[tid];
+    int32_t rank = 0;
+    for (int32_t j = 0; j < k; ++j) {
+      const uint16_t ok = win_key[j];
+      const int32_t oi = win_idx[j];
+      if (ok > my_key || (ok == my_key && oi < my_idx)) {
+        ++rank;
+      }
+    }
+    const int64_t out_off = static_cast<int64_t>(row) * k + rank;
+    out_raw[out_off] = win_raw[tid];
+    out_idx[out_off] = static_cast<int64_t>(my_idx);
+  }
+}
+
+}  // namespace
+
+bool apply_token_bitmask_inplace_musa(torch::Tensor& logits,
+                                      const torch::Tensor& bitmask,
+                                      float disallowed_mask) {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_MUSA_FUSED_BITMASK");
+    return env == nullptr || env[0] != '0';
+  }();
+  if (!enabled || !logits.defined() || !bitmask.defined() ||
+      logits.dim() != 2 || bitmask.dim() != 2 || !logits.is_contiguous() ||
+      !bitmask.is_contiguous() || logits.device() != bitmask.device() ||
+      !(logits.is_cuda() || logits.is_privateuseone()) ||
+      logits.size(0) != bitmask.size(0)) {
+    return false;
+  }
+  const int64_t batch = logits.size(0);
+  const int64_t vocab = logits.size(1);
+  const int64_t words = (vocab + 31) / 32;
+  if (batch == 0 || vocab == 0 || bitmask.size(1) != words) {
+    return false;
+  }
+  if (bitmask.scalar_type() != torch::kInt32 &&
+      bitmask.scalar_type() != torch::kInt64) {
+    return false;
+  }
+  if (logits.scalar_type() != torch::kBFloat16 &&
+      logits.scalar_type() != torch::kFloat16 &&
+      logits.scalar_type() != torch::kFloat32) {
+    return false;
+  }
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(logits));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  constexpr int32_t kWordsPerBlock = 32;  // 8 warps * 4 words/warp
+  const dim3 grid(
+      static_cast<uint32_t>((words + kWordsPerBlock - 1) / kWordsPerBlock),
+      static_cast<uint32_t>(batch));
+  auto launch_typed = [&](auto* lptr) {
+    using Scalar = std::remove_pointer_t<decltype(lptr)>;
+    if (bitmask.scalar_type() == torch::kInt32) {
+      apply_token_bitmask_inplace_grid_kernel<Scalar, int32_t>
+          <<<grid, 256, 0, stream>>>(lptr,
+                                     bitmask.data_ptr<int32_t>(),
+                                     static_cast<int32_t>(vocab),
+                                     static_cast<int32_t>(words),
+                                     disallowed_mask);
+    } else {
+      apply_token_bitmask_inplace_grid_kernel<Scalar, int64_t>
+          <<<grid, 256, 0, stream>>>(lptr,
+                                     bitmask.data_ptr<int64_t>(),
+                                     static_cast<int32_t>(vocab),
+                                     static_cast<int32_t>(words),
+                                     disallowed_mask);
+    }
+  };
+  if (logits.scalar_type() == torch::kBFloat16) {
+    launch_typed(
+        reinterpret_cast<__mt_bfloat16*>(logits.data_ptr<at::BFloat16>()));
+  } else if (logits.scalar_type() == torch::kFloat16) {
+    launch_typed(reinterpret_cast<__half*>(logits.data_ptr<at::Half>()));
+  } else {
+    launch_typed(logits.data_ptr<float>());
+  }
+  C10_CUDA_CHECK(cudaGetLastError());
+  return true;
+}
+
+std::pair<torch::Tensor, torch::Tensor> bf16_top_k_musa(
+    const torch::Tensor& logits,
+    int64_t top_k) {
+  static const bool enabled = []() {
+    const char* env = std::getenv("XLLM_MUSA_FAST_BF16_TOPK");
+    return env == nullptr || env[0] != '0';
+  }();
+  if (!enabled || !logits.defined() || logits.dim() != 2 ||
+      !logits.is_contiguous() ||
+      !(logits.is_cuda() || logits.is_privateuseone()) ||
+      logits.scalar_type() != torch::kBFloat16 || top_k < 1 ||
+      top_k > kFastTopKMaxK) {
+    return {};
+  }
+  const int64_t rows = logits.size(0);
+  const int64_t vocab = logits.size(1);
+  if (rows == 0 || vocab < kFastTopKChunks * top_k ||
+      (vocab + kFastTopKChunks - 1) / kFastTopKChunks > kFastTopKMaxChunkLen ||
+      kFastTopKChunks * top_k > kFastTopKMaxChunkLen) {
+    return {};
+  }
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(logits));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const int32_t k = static_cast<int32_t>(top_k);
+  const int32_t num_cands = kFastTopKChunks * k;
+  auto chunk_raw = torch::empty({rows, num_cands}, logits.options());
+  auto chunk_idx =
+      torch::empty({rows, num_cands}, logits.options().dtype(torch::kInt32));
+  auto out_vals = torch::empty({rows, top_k}, logits.options());
+  auto out_idx =
+      torch::empty({rows, top_k}, logits.options().dtype(torch::kInt64));
+
+  bf16_topk_stage1_kernel<<<dim3(kFastTopKChunks, static_cast<uint32_t>(rows)),
+                            256,
+                            0,
+                            stream>>>(
+      reinterpret_cast<const uint16_t*>(logits.data_ptr<at::BFloat16>()),
+      static_cast<int32_t>(vocab),
+      k,
+      reinterpret_cast<uint16_t*>(chunk_raw.data_ptr<at::BFloat16>()),
+      chunk_idx.data_ptr<int32_t>());
+  bf16_topk_stage2_kernel<<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
+      reinterpret_cast<const uint16_t*>(chunk_raw.data_ptr<at::BFloat16>()),
+      chunk_idx.data_ptr<int32_t>(),
+      k,
+      num_cands,
+      reinterpret_cast<uint16_t*>(out_vals.data_ptr<at::BFloat16>()),
+      out_idx.data_ptr<int64_t>());
+  C10_CUDA_CHECK(cudaGetLastError());
+  return {out_vals, out_idx};
 }
 
 }  // namespace xllm::kernel::musa

@@ -14,6 +14,9 @@ limitations under the License.
 ==============================================================================*/
 
 #include "framework/sampling/logits_utils.h"
+#if defined(USE_MUSA)
+#include "core/kernels/musa/musa_ops_api.h"
+#endif
 
 #include <torch/torch.h>
 
@@ -182,8 +185,13 @@ void apply_top_k_top_p(torch::Tensor& logits,
     }
     k = std::clamp(k, static_cast<int64_t>(1), vocab);
 
-    auto [sorted, idx] =
-        logits.topk(k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
+    torch::Tensor sorted;
+    torch::Tensor idx;
+    std::tie(sorted, idx) = xllm::kernel::musa::bf16_top_k_musa(logits, k);
+    if (!sorted.defined()) {
+      std::tie(sorted, idx) =
+          logits.topk(k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
+    }
     if (top_k.defined()) {
       auto k_vals = top_k.clamp(1, vocab).unsqueeze(-1).to(torch::kLong);
       static thread_local torch::Tensor cached_k_arange;

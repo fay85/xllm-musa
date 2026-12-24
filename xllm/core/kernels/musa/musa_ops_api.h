@@ -394,6 +394,19 @@ void rescore_top_logits(const torch::Tensor& input,
                         torch::Tensor& logits,
                         int64_t top_k);
 
+// Applies packed int32/int64 token bitmask [batch, (vocab + 31) / 32] to
+// contiguous 2-D logits [batch, vocab] in-place, adding `disallowed_mask`
+// only where a bit is zero. Returns false if inputs are unsupported.
+bool apply_token_bitmask_inplace_musa(torch::Tensor& logits,
+                                      const torch::Tensor& bitmask,
+                                      float disallowed_mask);
+
+// Exact 2-stage radix top-k for contiguous 2-D BF16 logits [rows, vocab]
+// with 1 <= k <= 64 and vocab <= 262144. Returns {values_bf16, indices_i64}.
+std::pair<torch::Tensor, torch::Tensor> bf16_top_k_musa(
+    const torch::Tensor& logits,
+    int64_t top_k);
+
 // torch::argmax over the last dim of large BF16 rows: int64 index of the first
 // maximal entry, where NaN ranks above every number. A row with several NaNs
 // returns the first one, which muDNN does not guarantee.

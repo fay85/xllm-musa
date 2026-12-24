@@ -72,7 +72,16 @@ torch::Tensor Sampler::apply_logits_processors(
   }
 
   if (sample_filter_bitmask.defined()) {
+#if defined(USE_MUSA)
+    if (!xllm::kernel::musa::apply_token_bitmask_inplace_musa(
+            sample_logits,
+            sample_filter_bitmask,
+            /*disallowed_mask=*/-1.0e9F)) {
+      apply_token_bitmask_inplace(sample_logits, sample_filter_bitmask);
+    }
+#else
     apply_token_bitmask_inplace(sample_logits, sample_filter_bitmask);
+#endif
   } else if (effective_filter_mask.defined()) {
     CHECK_EQ(effective_filter_mask.dim(), 2)
         << "filter_mask must be 2-D, dim=" << effective_filter_mask.dim();
