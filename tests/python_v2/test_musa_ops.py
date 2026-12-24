@@ -2351,35 +2351,51 @@ def test_gdn_verify_swap_hazard_bounds_and_aot_recipes() -> None:
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
-def test_rescore_top_logits() -> None:
-    torch.manual_seed(42)
+def test_target_lm_head_exact_bf16_on_rescore_counterexample() -> None:
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import quantize_weight_block_fp8
+    from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
+
     device = torch.device("musa")
-    hidden_dim = 5120
-    vocab = 4096
-    weight = torch.randn(vocab, hidden_dim, dtype=torch.bfloat16, device=device) * 0.02
-    rescore_op = torch.ops.xllm_ops.rescore_top_logits
+    hidden = torch.zeros(1, 5120, dtype=torch.bfloat16, device=device)
+    hidden[0, 0] = 1.0
+    weight = torch.zeros(256, 5120, dtype=torch.bfloat16, device=device)
+    weight[0, 0] = 1.0234375
+    weight[1:8, 0] = 1.015625
+    weight[128, 0] = 1.0
+    weight[10, 1] = 1.046875
+    weight[129, 1] = 1.03125
 
-    # Empty batch is a no-op.
-    empty_h = torch.empty((0, hidden_dim), dtype=torch.bfloat16, device=device)
-    empty_l = torch.empty((0, vocab), dtype=torch.bfloat16, device=device)
-    rescore_op(empty_h, weight, empty_l, 8)
+    # Sanity check: the reviewer's counterexample triggers an inversion under raw FP8.
+    w_fp8, w_scale = quantize_weight_block_fp8(weight)
+    raw_fp8 = w_fp8[:, 0].float() * w_scale[:, 0].repeat_interleave(128)
+    assert raw_fp8[0].item() == raw_fp8[7].item()
+    assert raw_fp8[128].item() > weight[0, 0].float().item()
 
-    for rows in (1, 16, 64):
-        hidden = torch.randn(rows, hidden_dim, dtype=torch.bfloat16, device=device)
-        exact_logits = (hidden.float() @ weight.float().T).to(torch.bfloat16)
-        perturbed = exact_logits.clone()
-        # Inject small noise and pick exact top-8 indices that remain top-8 after perturbation.
-        top_vals, top_idx = torch.topk(exact_logits.float(), k=8, dim=-1)
-        noise = torch.randn_like(perturbed) * 0.01
-        perturbed = (perturbed.float() + noise).to(torch.bfloat16)
-        # Ensure the planted winners are strictly in top-8 of perturbed logits before rescoring.
-        row_arange = torch.arange(rows, device=device)[:, None]
-        perturbed[row_arange, top_idx] = (top_vals + 10.0).to(torch.bfloat16)
-        rescore_op(hidden, weight, perturbed, 8)
-        rescored_vals = perturbed.gather(1, top_idx)
-        expected_vals = exact_logits.gather(1, top_idx)
-        torch.testing.assert_close(rescored_vals, expected_vals, rtol=0, atol=0)
-        torch.testing.assert_close(perturbed.argmax(dim=-1), exact_logits.argmax(dim=-1))
+    # Exact BF16 target LM head selects token 0, never token 128.
+    model = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 5120,
+            "intermediate_size": 5120,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 256,
+            "layer_types": ["full_attention"],
+            "weight_quant_method": "fp8",
+        }
+    )
+    model.lm_head = ColumnParallelLinear(5120, 256, 1, gather_output=True, dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        model.lm_head.weight.copy_(weight)
+        model.lm_head.weight.data = prepare_column_parallel_weight(model.lm_head.weight.data)
+
+    logits = model.compute_logits(hidden, None)
+    assert logits.argmax(dim=-1).item() == 0
+    assert model.tp_greedy_tokens(hidden).item() == 0
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
@@ -2406,7 +2422,6 @@ def test_row_argmax_and_greedy_spec_accept() -> None:
         got_idx = row_argmax(logits)
         torch.testing.assert_close(got_idx, expected_idx)
 
-        # Verify tie-break and NaN specifically (torch.argmax may agree on ties/NaN).
         assert got_idx[1].item() == 100
         assert got_idx[2].item() == 200
         assert got_idx[3].item() == cols - 1
@@ -2447,39 +2462,111 @@ def test_row_argmax_and_greedy_spec_accept() -> None:
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
-def test_fp8_lm_head_target_and_draft() -> None:
-    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import (
-        MusaFP8DraftLMHead,
-        MusaFP8TargetLMHead,
-    )
+def test_fp8_draft_lm_head() -> None:
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
 
     torch.manual_seed(123)
     device = torch.device("musa")
     hidden_dim = 5120
     local_vocab = 2048
     weight = torch.randn(local_vocab, hidden_dim, dtype=torch.bfloat16, device=device) * 0.02
-    target_head = MusaFP8TargetLMHead(weight, tp_size=1, rescore_top_k=8)
-    draft_head = MusaFP8DraftLMHead.from_target_head(target_head)
-    assert draft_head.weight_fp8.data_ptr() == target_head.weight_fp8.data_ptr()
-    assert draft_head.weight_scale.data_ptr() == target_head.weight_scale.data_ptr()
+    draft_head = MusaFP8DraftLMHead.from_bf16_weight(weight, tp_size=1)
 
     empty_h = torch.empty((0, hidden_dim), dtype=torch.bfloat16, device=device)
-    assert target_head(empty_h).shape == (0, local_vocab)
     assert draft_head.greedy_tokens(empty_h).shape == (0,)
 
     hidden = torch.randn(32, hidden_dim, dtype=torch.bfloat16, device=device)
     ref_logits = torch.nn.functional.linear(hidden, weight)
-    fp8_logits = target_head(hidden, skip_gather=True)
-    assert fp8_logits.dtype == torch.bfloat16
-    assert fp8_logits.shape == ref_logits.shape
-    match_rate = (fp8_logits.argmax(dim=-1) == ref_logits.argmax(dim=-1)).float().mean().item()
-    assert match_rate >= 0.95, f"FP8 target LM head greedy match rate too low: {match_rate}"
-
     draft_tokens = draft_head.greedy_tokens(hidden)
     assert draft_tokens.shape == (32,)
     assert draft_tokens.dtype == torch.int64
     draft_match = (draft_tokens == ref_logits.argmax(dim=-1)).float().mean().item()
     assert draft_match >= 0.9, f"FP8 draft LM head greedy match rate too low: {draft_match}"
+
+    global_ids = torch.arange(local_vocab, dtype=torch.int64, device=device) * 3 + 5
+    mapped_head = MusaFP8DraftLMHead.from_bf16_weight(weight, tp_size=1, global_ids=global_ids)
+    torch.testing.assert_close(mapped_head.greedy_tokens(hidden), global_ids.index_select(0, draft_tokens))
+
+
+def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+
+    def _make_draft(*, shared: bool, vocab: int = 256, hidden: int = 128, tp_size: int = 2) -> Qwen3_5MtpForCausalLM:
+        draft = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+        torch.nn.Module.__init__(draft)
+        draft.device = torch.device("cpu")
+        draft.cfg = Qwen3_5Config.from_dict(
+            {
+                "hidden_size": hidden,
+                "intermediate_size": 256,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": vocab,
+                "tp_size": tp_size,
+                "layer_types": ["full_attention"],
+                "weight_quant_method": "fp8",
+            }
+        )
+        draft.lm_head = SimpleNamespace(
+            weight=torch.ones(vocab // tp_size, hidden, dtype=torch.bfloat16),
+            tp_size=tp_size,
+        )
+        draft._shared_vocab_lm_head = shared
+        draft._fp8_draft_lm_head = SimpleNamespace(tag="draft_fp8")
+        return draft
+
+    # Case A: Same shape, independent draft-owned weights -> preserve both BF16 and FP8.
+    draft_owned = _make_draft(shared=False)
+    orig_bf16 = draft_owned.lm_head
+    orig_fp8 = draft_owned._fp8_draft_lm_head
+    source_same_shape = SimpleNamespace(
+        get_lm_head=lambda: SimpleNamespace(weight=torch.full((128, 128), 2.0, dtype=torch.bfloat16), tp_size=2),
+        cfg=SimpleNamespace(tp_size=2, weight_quant_method="fp8"),
+    )
+    draft_owned.share_lm_head(source_same_shape)
+    assert draft_owned.lm_head is orig_bf16
+    assert draft_owned._fp8_draft_lm_head is orig_fp8
+
+    # Case B: Same TP, different vocab shape -> reject sharing and preserve both BF16 and FP8.
+    draft_diff_shape = _make_draft(shared=True)
+    orig_bf16 = draft_diff_shape.lm_head
+    orig_fp8 = draft_diff_shape._fp8_draft_lm_head
+    source_diff_shape = SimpleNamespace(
+        get_lm_head=lambda: SimpleNamespace(weight=torch.full((256, 128), 3.0, dtype=torch.bfloat16), tp_size=2),
+        cfg=SimpleNamespace(tp_size=2, weight_quant_method="fp8"),
+    )
+    draft_diff_shape.share_lm_head(source_diff_shape)
+    assert draft_diff_shape.lm_head is orig_bf16
+    assert draft_diff_shape._fp8_draft_lm_head is orig_fp8
+
+    # Case C: Switching shared draft to a BF16 source -> update BF16 head and clear FP8 head.
+    draft_switch = _make_draft(shared=True)
+    bf16_source_head = SimpleNamespace(weight=torch.full((128, 128), 4.0, dtype=torch.bfloat16), tp_size=2)
+    source_bf16 = SimpleNamespace(
+        get_lm_head=lambda: bf16_source_head,
+        cfg=SimpleNamespace(tp_size=2, weight_quant_method=""),
+    )
+    draft_switch.share_lm_head(source_bf16)
+    assert draft_switch.lm_head is bf16_source_head
+    assert draft_switch._fp8_draft_lm_head is None
+
+    # Case D: Shared FP8 source updates both BF16 head and FP8 draft head together.
+    draft_fp8 = _make_draft(shared=True)
+    sentinel_fp8 = SimpleNamespace(tag="new_fp8")
+    monkeypatch.setattr(draft_fp8, "_maybe_build_fp8_draft_lm_head", lambda w: sentinel_fp8)
+    fp8_source_head = SimpleNamespace(weight=torch.full((128, 128), 5.0, dtype=torch.bfloat16), tp_size=2)
+    source_fp8 = SimpleNamespace(
+        get_lm_head=lambda: fp8_source_head,
+        cfg=SimpleNamespace(tp_size=2, weight_quant_method="fp8"),
+    )
+    draft_fp8.share_lm_head(source_fp8)
+    assert draft_fp8.lm_head is fp8_source_head
+    assert draft_fp8._fp8_draft_lm_head is sentinel_fp8
 
 
 def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
@@ -2506,10 +2593,8 @@ def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
                 torch.manual_seed(900 + cols + rank)
                 shard = torch.randn(16, cols, dtype=torch.bfloat16, device=device)
                 if cols == 124160:
-                    # Cross-rank tie: rank 0 must win.
                     shard[2].fill_(0.0)
                     shard[2, 100] = 9.0
-                    # NaN on rank 1 must beat finite on rank 0.
                     if rank == 1:
                         shard[3, 50] = float("nan")
                 got = distributed.tp_argmax(shard, 2)
@@ -2534,7 +2619,31 @@ def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
             dist.all_gather(ag_peers, ag_in)
             torch.testing.assert_close(ag_got, torch.cat(ag_peers, dim=-1), rtol=0, atol=0)
 
-            # 3. MUSA Graph capture + replay for TP2 IPC argmax.
+            # 3. Asymmetric storage_offset (rank 0 aligned % 16 == 0, rank 1 unaligned % 16 == 2):
+            #    both ranks must still take the IPC all-gather path in eager and Graph replay.
+            backing = torch.randn(16385, dtype=torch.bfloat16, device=device)
+            offset_in = backing[0:16384].view(1, 16384) if rank == 0 else backing[1:16385].view(1, 16384)
+            assert offset_in.is_contiguous()
+            assert (offset_in.data_ptr() % 16) == (0 if rank == 0 else 2)
+            offset_got = distributed.tp_all_gather(offset_in, dim=-1, world_size=2)
+            offset_peers = [torch.empty_like(offset_in) for _ in range(2)]
+            dist.all_gather(offset_peers, offset_in.contiguous())
+            torch.testing.assert_close(offset_got, torch.cat(offset_peers, dim=-1), rtol=0, atol=0)
+
+            with prepare_tp_norm_inputs() as registration:
+                distributed.tp_all_gather(offset_in, dim=-1, world_size=2)
+            ag_graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(ag_graph, stream=stream, capture_error_mode="relaxed"):
+                ag_graph_out = distributed.tp_all_gather(offset_in, dim=-1, world_size=2)
+            registration.bind()
+            for step in range(2):
+                torch.manual_seed(3000 + step * 10 + rank)
+                offset_in.normal_()
+                ag_graph.replay()
+                dist.all_gather(offset_peers, offset_in.contiguous())
+                torch.testing.assert_close(ag_graph_out, torch.cat(offset_peers, dim=-1), rtol=0, atol=0)
+
+            # 4. MUSA Graph capture + replay for TP2 IPC argmax.
             shard = torch.zeros(16, 124160, dtype=torch.bfloat16, device=device)
             with prepare_tp_norm_inputs() as registration:
                 distributed.tp_argmax(shard, 2)
@@ -2561,4 +2670,16 @@ def test_tp2_ipc_argmax_and_all_gather_graph_replay() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    mp.spawn(_tp2_ipc_lm_head_worker, args=(port,), nprocs=2, join=True)
+    import time
+
+    ctx = mp.spawn(_tp2_ipc_lm_head_worker, args=(port,), nprocs=2, join=False)
+    deadline = time.monotonic() + 60.0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            for process in ctx.processes:
+                if process.is_alive():
+                    process.terminate()
+            raise AssertionError("TP2 IPC argmax/all-gather test timed out")
+        if ctx.join(timeout=remaining):
+            break

@@ -516,22 +516,25 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             or not hasattr(torch.ops.xllm_ops, "tp_ipc_all_gather_last_dim")
             or value.device != self.device
             or value.ndim != 2
-            or not value.is_contiguous()
             or value.shape[0] <= 0
             or value.shape[1] <= 0
-            or value.data_ptr() % 16 != 0
         ):
             return None
         local_row_bytes = value.shape[1] * value.element_size()
         if local_row_bytes % 16 != 0 or local_row_bytes > gather_max_bytes:
             return None
-        output = torch.empty((value.shape[0], value.shape[1] * 2), dtype=value.dtype, device=value.device)
+        src = value.contiguous()
+        if src.data_ptr() % 16 != 0:
+            src = src.clone()
+        if src.data_ptr() % 16 != 0:
+            raise RuntimeError("MUSA IPC all-gather requires 16-byte aligned input")
+        output = torch.empty((src.shape[0], src.shape[1] * 2), dtype=src.dtype, device=src.device)
         if output.data_ptr() % 16 != 0:
-            return None
+            raise RuntimeError("MUSA IPC all-gather requires 16-byte aligned output")
         torch.ops.xllm_ops.tp_ipc_all_gather_last_dim(
             gather_bufs,
             gather_signals,
-            value,
+            src,
             output,
             self.rank,
             self.world_size,

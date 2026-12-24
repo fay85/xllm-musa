@@ -22,12 +22,19 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
+from scripts.logger import logger
 from xllm.python_v2.model_executor.forward_context import get_execution_context
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
 from xllm.python_v2.platforms.musa.execution_metadatas.pcp_metadata import PcpMetadata
 from xllm.python_v2.platforms.musa.models.base import PyModelBase, lookup_state_tensor
-from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
+from xllm.python_v2.platforms.musa.models.qwen3_5 import (
+    Qwen3_5Config,
+    Qwen3_5ForCausalLM,
+    Qwen3_5Model,
+    _resolve_language_model_root,
+)
 from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
+from xllm.python_v2.platforms.musa.ops.linear import prepare_column_parallel_weight
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
 from xllm.python_v2.utils.utils import merge_text_config
 
@@ -125,14 +132,45 @@ class Qwen3_5MtpModel(Qwen3_5Model):
 class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
     model_class = Qwen3_5MtpModel
 
+    def _maybe_build_fp8_draft_lm_head(self, weight: torch.Tensor) -> MusaFP8DraftLMHead | None:
+        if (
+            self.device.type == "musa"
+            and self.cfg.weight_quant_method == "fp8"
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and weight.shape[0] > 0
+            and weight.shape[1] > 0
+            and weight.shape[0] % 128 == 0
+            and weight.shape[1] % 128 == 0
+        ):
+            return MusaFP8DraftLMHead.from_bf16_weight(weight.contiguous(), tp_size=self.cfg.tp_size)
+        return None
+
     def share_lm_head(self, source: PyModelBase) -> None:
         source_head = source.get_lm_head()
-        if source_head is not None and (self.lm_head is None or self.lm_head.weight.shape == source_head.weight.shape):
-            self.lm_head = source_head
-        source_fp8 = getattr(source, "_fp8_target_lm_head", None)
-        if source_fp8 is not None and source_fp8.tp_size == self.cfg.tp_size:
-            self._fp8_target_lm_head = source_fp8
-            self._fp8_draft_lm_head = MusaFP8DraftLMHead.from_target_head(source_fp8)
+        if source_head is None:
+            return
+        can_share = self.lm_head is None or bool(getattr(self, "_shared_vocab_lm_head", False))
+        if not can_share:
+            return
+        expected_shape = (self.cfg.vocab_size // self.cfg.tp_size, self.cfg.hidden_size)
+        source_weight = getattr(source_head, "weight", None)
+        source_tp = getattr(source_head, "tp_size", None)
+        source_cfg = getattr(source, "cfg", None)
+        source_cfg_tp = getattr(source_cfg, "tp_size", self.cfg.tp_size)
+        if (
+            source_weight is None
+            or tuple(source_weight.shape) != expected_shape
+            or (source_tp is not None and source_tp != self.cfg.tp_size)
+            or source_cfg_tp != self.cfg.tp_size
+        ):
+            return
+        self.lm_head = source_head
+        self._shared_vocab_lm_head = True
+        if source_cfg is not None and getattr(source_cfg, "weight_quant_method", "") != "fp8":
+            self._fp8_draft_lm_head = None
+        else:
+            self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
 
     def draft_greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor | None:
         draft_head = getattr(self, "_fp8_draft_lm_head", None)
@@ -151,9 +189,34 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
         self,
         state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict],
     ) -> None:
-        super().load_weights(state_dicts)
-        if self._fp8_target_lm_head is not None:
-            self._fp8_draft_lm_head = MusaFP8DraftLMHead.from_target_head(self._fp8_target_lm_head)
+        self.model.load_weights(state_dicts)
+        rank, world = self.cfg.tp_rank, self.cfg.tp_size
+        mtp_state = _MtpStateDict(state_dicts)
+        draft_head = mtp_state.get_tensor("lm_head.weight")
+        if draft_head is not None:
+            head = draft_head
+            self._shared_vocab_lm_head = False
+        else:
+            root = _resolve_language_model_root(state_dicts) or ""
+            head = lookup_state_tensor(state_dicts, "lm_head.weight")
+            if head is None and self.cfg.tie_word_embeddings:
+                head = lookup_state_tensor(state_dicts, root + "embed_tokens.weight")
+            if head is None:
+                raise KeyError("Qwen3.5 checkpoint output-head weight 'lm_head.weight' not found")
+            self._shared_vocab_lm_head = True
+        if tuple(head.shape) != (self.cfg.vocab_size, self.cfg.hidden_size):
+            raise ValueError("Qwen3.5 LM-head weight shape mismatch")
+        rows = self.cfg.vocab_size // world
+        self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
+        self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(self.lm_head.weight.data)
+        if self._fp8_draft_lm_head is not None:
+            logger.info(
+                "[MUSA_DRAFT_FP8_LM_HEAD] rank=%d local_rows=%d hidden=%d",
+                rank,
+                self.lm_head.weight.shape[0],
+                self.lm_head.weight.shape[1],
+            )
+        self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
 
     def precompile_draft_kernels(self) -> None:
         if self.cfg.weight_quant_method == "fp8":
@@ -180,6 +243,7 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
         config.update(
             n_layers=layers, num_hidden_layers=layers, layer_types=("full_attention",) * layers, layers_to_capture=()
         )
+        self._shared_vocab_lm_head = False
         self._fp8_draft_lm_head: MusaFP8DraftLMHead | None = None
         super().__init__(config, state_dicts=state_dicts)
 

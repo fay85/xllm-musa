@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.nn as nn
 
-from scripts.logger import logger
 from xllm.python_v2.model_executor.forward_context import (
     get_execution_context,
     record_layer_event,
@@ -61,7 +60,6 @@ from xllm.python_v2.platforms.musa.ops.fp8_linear import (
     MusaMixedGDNProjection,
     reserve_fp8_weight_storage,
 )
-from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8TargetLMHead
 from xllm.python_v2.platforms.musa.ops.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -1295,7 +1293,6 @@ class Qwen3_5ForCausalLM(PyModelBase):
             dtype=self.dtype,
             device=self.device,
         )
-        self._fp8_target_lm_head: MusaFP8TargetLMHead | None = None
         if state_dicts is not None:
             self.load_weights(state_dicts)
 
@@ -1331,18 +1328,11 @@ class Qwen3_5ForCausalLM(PyModelBase):
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         if selected_idxes is not None and selected_idxes.numel() > 0:
             hidden = self.select_hidden_rows(hidden, selected_idxes)
-        fp8_head = getattr(self, "_fp8_target_lm_head", None)
-        if fp8_head is not None:
-            return fp8_head(hidden)
         if self.lm_head is None:
             raise RuntimeError("LM head must be loaded or shared before computing logits")
         return self.lm_head(hidden)
 
     def tp_greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor:
-        fp8_head = getattr(self, "_fp8_target_lm_head", None)
-        if fp8_head is not None:
-            local_logits = fp8_head(hidden, skip_gather=True)
-            return distributed.tp_argmax(local_logits, fp8_head.tp_size)
         if self.lm_head is None:
             raise RuntimeError("LM head must be loaded or shared before computing greedy tokens")
         local_logits = torch.nn.functional.linear(hidden, self.lm_head.weight, self.lm_head.bias)
@@ -1396,24 +1386,8 @@ class Qwen3_5ForCausalLM(PyModelBase):
             raise ValueError("Qwen3.5 LM-head weight shape mismatch")
         rows = self.cfg.vocab_size // world
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
-        if (
-            self.device.type == "musa"
-            and self.cfg.weight_quant_method == "fp8"
-            and self.lm_head.weight.dtype == torch.bfloat16
-            and self.lm_head.weight.shape[0] % 128 == 0
-            and self.lm_head.weight.shape[1] % 128 == 0
-        ):
-            self._fp8_target_lm_head = MusaFP8TargetLMHead(self.lm_head.weight.data, tp_size=world)
-            logger.info(
-                "[MUSA_TARGET_FP8_LM_HEAD] rank=%d local_rows=%d hidden=%d topk=%d",
-                rank,
-                self.lm_head.weight.shape[0],
-                self.lm_head.weight.shape[1],
-                self._fp8_target_lm_head.rescore_top_k,
-            )
-        else:
-            self._fp8_target_lm_head = None
-            self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
+
+        self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
 
     def _precompile_fp8_gemm(self) -> None:
         from mate.jit.gemm_ops import get_gemm_ops_module

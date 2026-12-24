@@ -247,7 +247,7 @@ def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tenso
     if _is_musa_device(value.device) and value.ndim == 2 and dim in (-1, 1) and world_size == 2:
         communicator, _ = _ipc_tp_reducer(value.device, group)
         if communicator is not None and hasattr(communicator, "ipc_all_gather_last_dim"):
-            gathered = communicator.ipc_all_gather_last_dim(value.contiguous())
+            gathered = communicator.ipc_all_gather_last_dim(value)
             if gathered is not None:
                 return gathered
     outputs = [torch.empty_like(value) for _ in range(world_size)]

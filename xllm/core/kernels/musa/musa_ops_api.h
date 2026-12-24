@@ -826,11 +826,6 @@ torch::Tensor moe_combine_result(const torch::Tensor& gemm2,
                                  int64_t N,
                                  int32_t topk);
 
-void rescore_top_logits(const torch::Tensor& input,
-                        const torch::Tensor& weight,
-                        torch::Tensor& logits,
-                        int64_t top_k = 8);
-
 bool row_argmax_supported(const torch::Tensor& input);
 
 torch::Tensor row_argmax(const torch::Tensor& input,

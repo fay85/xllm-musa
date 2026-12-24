@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MUSA 128x128 block-FP8 target and draft LM heads."""
+"""MUSA 128x128 block-FP8 draft LM head."""
 
 from __future__ import annotations
 
@@ -54,48 +54,6 @@ def quantize_weight_block_fp8(
     return q_weight, q_scales
 
 
-class MusaFP8TargetLMHead(nn.Module):
-    """FP8 GEMM LM head with Top-K BF16 rescoring on the active target shard."""
-
-    def __init__(
-        self,
-        bf16_weight: torch.Tensor,
-        *,
-        tp_size: int,
-        rescore_top_k: int = 8,
-    ) -> None:
-        super().__init__()
-        if bf16_weight.ndim != 2 or bf16_weight.dtype != torch.bfloat16 or not bf16_weight.is_contiguous():
-            raise ValueError("MusaFP8TargetLMHead requires a contiguous BF16 [local_vocab, hidden] weight")
-        self.tp_size = tp_size
-        self.rescore_top_k = rescore_top_k
-        # Borrow the model's loaded BF16 lm_head.weight without duplicating it.
-        self.register_buffer("bf16_weight", bf16_weight, persistent=False)
-        weight_fp8, weight_scale = quantize_weight_block_fp8(bf16_weight)
-        self.register_buffer("weight_fp8", weight_fp8)
-        self.register_buffer("weight_scale", weight_scale)
-
-    def forward(self, hidden: torch.Tensor, *, skip_gather: bool = False) -> torch.Tensor:
-        if hidden.shape[0] == 0:
-            cols = self.weight_fp8.shape[0] * (self.tp_size if self.tp_size > 1 and not skip_gather else 1)
-            return hidden.new_empty((0, cols))
-        hidden = hidden.contiguous()
-        logits = fp8_linear(hidden, self.weight_fp8, self.weight_scale)
-        if (
-            self.rescore_top_k > 0
-            and logits.device.type == "musa"
-            and hidden.dtype == torch.bfloat16
-            and logits.shape[1] >= 32 * self.rescore_top_k
-            and hidden.data_ptr() % 16 == 0
-            and self.bf16_weight.data_ptr() % 16 == 0
-            and hasattr(torch.ops.xllm_ops, "rescore_top_logits")
-        ):
-            torch.ops.xllm_ops.rescore_top_logits(hidden, self.bf16_weight, logits, self.rescore_top_k)
-        if self.tp_size > 1 and not skip_gather:
-            logits = distributed.tp_all_gather(logits, dim=-1, world_size=self.tp_size)
-        return logits
-
-
 class MusaFP8DraftLMHead(nn.Module):
     """Sharded FP8 draft LM head for greedy argmax, optionally mapped to global IDs."""
 
@@ -115,20 +73,6 @@ class MusaFP8DraftLMHead(nn.Module):
             self.register_buffer("global_ids", global_ids.contiguous(), persistent=False)
         else:
             self.global_ids = None
-
-    @classmethod
-    def from_target_head(
-        cls,
-        target_head: MusaFP8TargetLMHead,
-        *,
-        global_ids: torch.Tensor | None = None,
-    ) -> MusaFP8DraftLMHead:
-        return cls(
-            target_head.weight_fp8,
-            target_head.weight_scale,
-            tp_size=target_head.tp_size,
-            global_ids=global_ids,
-        )
 
     @classmethod
     def from_bf16_weight(

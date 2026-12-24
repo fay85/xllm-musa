@@ -705,48 +705,52 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                                   lm_head_selected_token_idxes,
                                   selected_hidden_from_lm_head);
       }
-    } else if ((Platform::is_npu() || Platform::is_musa()) &&
-               options_.enable_speculative_decode()) {
-      fast_greedy_next_tokens =
-          try_mtp_greedy_tokens(input,
-                                model_output.hidden_states,
-                                lm_head_selected_token_idxes,
-                                selected_hidden_from_lm_head);
     } else {
-      const bool can_fast_topk_sampling =
-          Platform::is_musa() &&
-          util::is_deepseek_v41_model_type(
-              context_.get_model_args().model_type()) &&
-          !is_spec_draft_ && !input.skip_sampling_for_logits_only &&
-          !sampling_params.logprobs && !sampling_params.use_beam_search &&
-          !sampling_params.is_embeddings &&
-          !sampling_params.logprob_token_ids.defined() &&
-          !sampling_params.filter_bitmask.defined() &&
-          !sampling_params.filter_mask.defined() && sample_idxes_compatible &&
-          sampling_params.top_k.defined() &&
-          sampling_params.all_valid_small_topk &&
-          sampling_params.max_top_k >= 1 && sampling_params.max_top_k <= 256 &&
-          sampling_params.do_sample.defined();
-      if (can_fast_topk_sampling) {
-        const bool identity_verify_rows =
-            is_verify_or_decode_step && has_aux_hidden_states &&
-            lm_head_selected_token_idxes.defined() &&
-            lm_head_selected_token_idxes.numel() ==
-                model_output.hidden_states.size(0);
-        const torch::Tensor fast_topk_idxes =
-            identity_verify_rows ? torch::Tensor()
-                                 : lm_head_selected_token_idxes;
-        torch::Tensor fast_sparse_target_ids;
-        torch::Tensor fast_sparse_target_probs;
-        if (!model_->fast_topk_sample(model_output.hidden_states,
-                                      fast_topk_idxes,
-                                      sampling_params,
-                                      sampling_params.max_top_k,
-                                      selected_hidden_from_lm_head,
-                                      fast_topk_next_tokens,
-                                      fast_sparse_target_ids,
-                                      fast_sparse_target_probs)) {
-          fast_topk_next_tokens = torch::Tensor();
+      if ((Platform::is_npu() || Platform::is_musa()) &&
+          options_.enable_speculative_decode()) {
+        fast_greedy_next_tokens =
+            try_mtp_greedy_tokens(input,
+                                  model_output.hidden_states,
+                                  lm_head_selected_token_idxes,
+                                  selected_hidden_from_lm_head);
+      }
+      if (!fast_greedy_next_tokens.defined()) {
+        const bool can_fast_topk_sampling =
+            Platform::is_musa() &&
+            util::is_deepseek_v41_model_type(
+                context_.get_model_args().model_type()) &&
+            !is_spec_draft_ && !input.skip_sampling_for_logits_only &&
+            !sampling_params.logprobs && !sampling_params.use_beam_search &&
+            !sampling_params.is_embeddings &&
+            !sampling_params.logprob_token_ids.defined() &&
+            !sampling_params.filter_bitmask.defined() &&
+            !sampling_params.filter_mask.defined() && sample_idxes_compatible &&
+            sampling_params.top_k.defined() &&
+            sampling_params.all_valid_small_topk &&
+            sampling_params.max_top_k >= 1 &&
+            sampling_params.max_top_k <= 256 &&
+            sampling_params.do_sample.defined();
+        if (can_fast_topk_sampling) {
+          const bool identity_verify_rows =
+              is_verify_or_decode_step && has_aux_hidden_states &&
+              lm_head_selected_token_idxes.defined() &&
+              lm_head_selected_token_idxes.numel() ==
+                  model_output.hidden_states.size(0);
+          const torch::Tensor fast_topk_idxes =
+              identity_verify_rows ? torch::Tensor()
+                                   : lm_head_selected_token_idxes;
+          torch::Tensor fast_sparse_target_ids;
+          torch::Tensor fast_sparse_target_probs;
+          if (!model_->fast_topk_sample(model_output.hidden_states,
+                                        fast_topk_idxes,
+                                        sampling_params,
+                                        sampling_params.max_top_k,
+                                        selected_hidden_from_lm_head,
+                                        fast_topk_next_tokens,
+                                        fast_sparse_target_ids,
+                                        fast_sparse_target_probs)) {
+            fast_topk_next_tokens = torch::Tensor();
+          }
         }
       }
     }

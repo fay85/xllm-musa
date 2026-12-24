@@ -191,13 +191,6 @@ torch::Tensor fp8_block_gemm_nt_op(const torch::Tensor& a,
       a, b, a_scale, b_scale, out.scalar_type(), out);
 }
 
-void rescore_top_logits_op(const torch::Tensor& input,
-                           const torch::Tensor& weight,
-                           torch::Tensor logits,
-                           int64_t top_k) {
-  kernel::musa::rescore_top_logits(input, weight, logits, top_k);
-}
-
 torch::Tensor row_argmax_op(const torch::Tensor& input,
                             const std::optional<torch::Tensor>& column_ids) {
   return kernel::musa::row_argmax(
@@ -239,9 +232,6 @@ void register_qwen38_def(torch::Library& m) {
   m.def(
       "fp8_block_gemm_nt(Tensor a, Tensor a_scale, Tensor b, Tensor b_scale, "
       "Tensor(a!) out) -> Tensor(a!)");
-  m.def(
-      "rescore_top_logits(Tensor input, Tensor weight, Tensor(a!) logits, "
-      "int top_k=8) -> ()");
   m.def("row_argmax(Tensor input, Tensor? column_ids=None) -> Tensor");
   m.def(
       "row_argmax_with_values(Tensor input, Tensor? column_ids=None) -> "
@@ -258,7 +248,6 @@ void register_qwen38_impl(torch::Library& m) {
   m.impl("fp8_block_gemm_nt", TORCH_FN(xllm::fp8_block_gemm_nt_op));
   m.impl("per_token_group_quant_fp8",
          TORCH_FN(xllm::kernel::musa::per_token_group_quant_fp8));
-  m.impl("rescore_top_logits", TORCH_FN(xllm::rescore_top_logits_op));
   m.impl("row_argmax", TORCH_FN(xllm::row_argmax_op));
   m.impl("row_argmax_with_values", TORCH_FN(xllm::row_argmax_with_values_op));
   m.impl("greedy_spec_accept",
