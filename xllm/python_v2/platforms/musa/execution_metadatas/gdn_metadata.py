@@ -80,6 +80,7 @@ class GdnMetadata:
 class GdnSpecVerifyMetadata(GdnMetadata):
     query_width: int
     checkpoint_read_indices: torch.Tensor  # int32 physical rows for MATE recurrence.
+    checkpoint_write_indices: torch.Tensor  # int32 [requests, width] checkpoint slots.
     conv_state_indices: torch.Tensor  # int64 slot IDs for native Conv.
     conv_num_accepted_tokens: torch.Tensor  # int64 counts for native Conv.
     conv_state_indices_i32: torch.Tensor | None = None
@@ -114,6 +115,8 @@ def _spec_verify_metadata(
     has_initial = read > 0
     active = write > 0
     checkpoint_read = torch.where(active, torch.where(has_initial, read * width + accepted - 1, 0), -1)
+    offsets = torch.arange(width, device=read.device, dtype=torch.int32).unsqueeze(0)
+    checkpoint_write = torch.where(active.unsqueeze(1), write.unsqueeze(1) * width + offsets, -1)
     return GdnSpecVerifyMetadata(
         state_caches=caches,
         read_state_indices=read,
@@ -123,6 +126,7 @@ def _spec_verify_metadata(
         is_prefill=False,
         query_width=width,
         checkpoint_read_indices=checkpoint_read,
+        checkpoint_write_indices=checkpoint_write,
         conv_state_indices=torch.where(active, write, -1).to(torch.int64),
         conv_num_accepted_tokens=accepted.to(torch.int64),
         conv_state_indices_i32=torch.where(active, write, -1).to(torch.int32),
@@ -154,7 +158,16 @@ class GdnMetadataBuilder:
         self._ssm_shape = (value_heads, value_dim, key_dim)
         self._caches: dict[int, GdnStateCache] = {}
         self._cache_device: torch.device | None = None
+        self._verify_offsets_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
         self._int32_scalar_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+    def _verify_offsets(self, device: torch.device, width: int) -> torch.Tensor:
+        key = (device, width)
+        offsets = self._verify_offsets_cache.get(key)
+        if offsets is None:
+            offsets = torch.arange(width, device=device, dtype=torch.int32).unsqueeze(0)
+            self._verify_offsets_cache[key] = offsets
+        return offsets
 
     def _int32_scalar(self, device: torch.device, value: int) -> torch.Tensor:
         key = (device, value)
@@ -363,6 +376,7 @@ class GdnMetadataBuilder:
                     persistent_metadata.read_state_indices.zero_()
                 persistent_metadata.has_initial_state.zero_()
                 persistent_metadata.checkpoint_read_indices.fill_(-1)
+                persistent_metadata.checkpoint_write_indices.fill_(-1)
                 persistent_metadata.conv_state_indices.fill_(-1)
                 if persistent_metadata.conv_state_indices_i32 is not None:
                     persistent_metadata.conv_state_indices_i32.fill_(-1)
@@ -394,6 +408,7 @@ class GdnMetadataBuilder:
                     persistent_metadata.conv_state_indices,
                     persistent_metadata.conv_num_accepted_tokens,
                     persistent_metadata.conv_state_indices_i32,
+                    persistent_metadata.checkpoint_write_indices,
                 )
                 return
             r_dst = persistent_metadata.read_state_indices[:requests]
@@ -409,6 +424,13 @@ class GdnMetadataBuilder:
             minus_one = self._int32_scalar(device, -1)
             ckpt_read_src = torch.where(init_dst, r_dst * width + accepted_i32 - 1, zero)
             torch.where(active, ckpt_read_src, minus_one, out=persistent_metadata.checkpoint_read_indices[:requests])
+            offsets = self._verify_offsets(device, width)
+            torch.where(
+                active.unsqueeze(1),
+                w_dst.unsqueeze(1) * width + offsets,
+                minus_one,
+                out=persistent_metadata.checkpoint_write_indices[:requests],
+            )
             conv_i32_dst = (
                 persistent_metadata.conv_state_indices_i32[:requests]
                 if persistent_metadata.conv_state_indices_i32 is not None
@@ -426,6 +448,7 @@ class GdnMetadataBuilder:
                     persistent_metadata.read_state_indices[requests:].zero_()
                 persistent_metadata.has_initial_state[requests:].zero_()
                 persistent_metadata.checkpoint_read_indices[requests:].fill_(-1)
+                persistent_metadata.checkpoint_write_indices[requests:].fill_(-1)
                 persistent_metadata.conv_state_indices[requests:].fill_(-1)
                 if persistent_metadata.conv_state_indices_i32 is not None:
                     persistent_metadata.conv_state_indices_i32[requests:].fill_(-1)

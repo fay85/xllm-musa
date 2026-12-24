@@ -376,7 +376,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
 #endif
   }
   bool reads_distinct_state = false;
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA)
   reads_distinct_state = params.embedding.linear_state_read_indices.defined() &&
                          !params.embedding.linear_state_read_indices.is_same(
                              params.embedding.linear_state_indices);

@@ -105,6 +105,26 @@ struct MateGatedDeltaRuleDecodeParams {
   std::optional<torch::Tensor> decode_output = std::nullopt;
 };
 
+struct MateGatedDeltaRuleMtpParams {
+  torch::Tensor q;
+  torch::Tensor k;
+  torch::Tensor v;
+  torch::Tensor A_log;
+  torch::Tensor a;
+  torch::Tensor dt_bias;
+  torch::Tensor b;
+  torch::Tensor state;
+  torch::Tensor state_indices;
+  torch::Tensor checkpoint_state_indices;
+  torch::Tensor intermediate;
+  torch::Tensor output;
+  int64_t num_k_heads = 0;
+  int64_t num_v_heads = 0;
+  int64_t head_k_dim = 0;
+  int64_t head_v_dim = 0;
+  double scale = 0.0;
+};
+
 // MUSA-only extensions for graph-capture-safe persistent output buffers and
 // contiguous QKVZ/BA layout. Kept out of core/kernels/param.h so common
 // backend params stay unchanged.
@@ -181,6 +201,13 @@ bool mate_gdn_prefill_supported(const MateGatedDeltaRulePrefillParams& params);
 
 torch::Tensor mate_gated_delta_rule_decode(
     MateGatedDeltaRuleDecodeParams& params);
+
+torch::Tensor mate_gated_delta_rule_mtp(MateGatedDeltaRuleMtpParams& params);
+
+bool mate_gdn_mtp_checkpoint_module_available(int64_t num_q_heads,
+                                              int64_t num_v_heads,
+                                              torch::ScalarType dtype,
+                                              int64_t seq_len);
 
 // True when the Mate decode module that this batch would load is in the build
 // and its shared library is readable. Batches above 2 accept only the direct

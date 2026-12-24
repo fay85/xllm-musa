@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv12_24_32_48_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_sqmma_indexer"
+PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv12_24_32_48_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_sqmma_indexer_gdn_mtp_ckpt"
 SCHEMA_VERSION = 7
 # MATE 0.2.8.post2: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
 # selects min(ceil(batch / 31), 32). data/include/mate/attention/fmha/metadata.hpp
@@ -132,6 +132,7 @@ FFI_SIGNATURES = {
     "gdn_prefill": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 12]},
     "gdn_kkt_fixed": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 3, _INT]},
     "gdn_kkt_varlen": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 4]},
+    "gdn_mtp_ckpt": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 7, _FLOAT, *[_TENSOR] * 4]},
     "gemma_rmsnorm_fp8": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 6, _FLOAT]},
     "qsa_prefill": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 5]},
     "bmm": {
@@ -390,6 +391,22 @@ def _operator_recipes() -> list[dict[str, Any]]:
                     "arity": 12,
                 }
             )
+        for seq_len in (2, 3, 4):
+            for bucket_suffix, rep_batch, bucket_const in (
+                ("", 1, ""),
+                ("_b2", 2, "B2"),
+                ("_b4", 4, "B4"),
+            ):
+                recipes.append(
+                    {
+                        "name": f"mate_gdn_mtp_checkpoint_hq{q_heads}_hv{value_heads}_bf16_t{seq_len}{bucket_suffix}",
+                        "constant": f"kGdnMtpCkptUriHq{q_heads}Hv{value_heads}T{seq_len}{bucket_const}",
+                        "function": "main",
+                        "kind": "gdn_mtp_ckpt",
+                        "config": {"Hg": q_heads, "H": value_heads, "seq_len": seq_len, "rep_batch": rep_batch},
+                        "arity": 12,
+                    }
+                )
     for has_residual in (False, True):
         for write_normed in (False, True):
             r_flag = 1 if has_residual else 0
@@ -563,6 +580,7 @@ TILELANG_OPERATOR_KINDS = (
     "gdn_prefill",
     "gdn_kkt_fixed",
     "gdn_kkt_varlen",
+    "gdn_mtp_ckpt",
     "gemma_rmsnorm_fp8",
     "qsa_prefill",
 )

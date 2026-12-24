@@ -15,7 +15,6 @@ limitations under the License.
 
 #include <algorithm>
 
-#include "core/framework/config/scheduler_config.h"
 #include "core/platform/platform.h"
 #include "core/runtime/mtp_worker_impl.h"
 
@@ -89,15 +88,12 @@ MTPWorkerImpl::PrefillPcpPlan MTPWorkerImpl::prepare_prefill_pcp_target(
     copy_host_selected_token_idxes(input.sampling_params.selected_token_idxes,
                                    &plan.selected_token_idxes_host);
   }
-  const int64_t max_chunk_tokens = ::xllm::SchedulerConfig::get_instance()
-                                       .max_tokens_per_chunk_for_prefill();
   const bool can_skip_selected = has_selected_tokens &&
                                  input.input_params.meta.num_sequences == 1 &&
                                  !plan.selected_token_idxes_host.empty();
   plan.allow_skip_gather =
       (!has_selected_tokens && input.input_params.meta.num_sequences == 1 &&
-       max_chunk_tokens > 0 && input.token_ids.defined() &&
-       input.token_ids.numel() == max_chunk_tokens) ||
+       input.token_ids.defined() && input.token_ids.numel() > 0) ||
       can_skip_selected;
   plan.is_final_prefill_chunk = is_all_final_prefill_chunk(input.input_params);
 

@@ -760,6 +760,7 @@ class Qwen3_5DecoderLayer(nn.Module):
                     norm_in.eps,
                     keep_hidden=self.layer_type == "linear_attention",
                     skip_end_barrier=True,
+                    reuse_scratch=True,
                 )
                 if normalized_hidden is not None:
                     hidden = normalized_hidden
@@ -807,7 +808,12 @@ class Qwen3_5DecoderLayer(nn.Module):
                 and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
             ):
                 quantized, scales, residual, _ = self._tp_norm.forward_quantized(
-                    hidden, residual, norm.weight, norm.eps, skip_end_barrier=can_defer_mlp
+                    hidden,
+                    residual,
+                    norm.weight,
+                    norm.eps,
+                    skip_end_barrier=can_defer_mlp,
+                    reuse_scratch=True,
                 )
                 mlp_quantized = True
             elif self._tp_norm.can_fuse(hidden):

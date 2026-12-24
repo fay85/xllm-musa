@@ -211,6 +211,30 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
                     torch.ops.xllm_ops.tp_norm_staging_view(slot, self.rank, max_rows, hidden, self.device)
                     for slot in self._staging_slots
                 ]
+                if eager_staging:
+                    self._scratch_max_rows = min(256, max_rows)
+                    self._norm_q_scratch = (
+                        torch.empty((self._scratch_max_rows, hidden), dtype=torch.float8_e4m3fn, device=self.device)
+                        if hidden % 128 == 0
+                        else None
+                    )
+                    self._norm_s_scratch = (
+                        torch.empty((self._scratch_max_rows, hidden // 128), dtype=torch.float32, device=self.device)
+                        if hidden % 128 == 0
+                        else None
+                    )
+                    self._norm_bf16_scratch = torch.empty(
+                        (self._scratch_max_rows, hidden), dtype=torch.bfloat16, device=self.device
+                    )
+                    self._residual_scratch = torch.empty(
+                        (self._scratch_max_rows, hidden), dtype=torch.bfloat16, device=self.device
+                    )
+                else:
+                    self._scratch_max_rows = 0
+                    self._norm_q_scratch = None
+                    self._norm_s_scratch = None
+                    self._norm_bf16_scratch = None
+                    self._residual_scratch = None
         except Exception:
             self._rollback_buffers()
             raise
@@ -226,15 +250,43 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
     def _staging(self) -> torch.Tensor:
         return self._staging_slots[self._staging_slot]
 
+    @_staging.setter
+    def _staging(self, value: torch.Tensor) -> None:
+        self._staging_slots = (value,)
+        self._staging_slot = 0
+
+    def reset_staging_slot(self) -> None:
+        self._staging_slot = 0
+
+    def _uses_ping_pong(self, x: torch.Tensor, slot: int) -> bool:
+        input_buffers = getattr(self, "_input_buffers", None)
+        staging_slots = getattr(self, "_staging_slots", None)
+        return (
+            self.world_size == 2
+            and bool(input_buffers)
+            and bool(staging_slots)
+            and slot < len(input_buffers)
+            and slot < len(staging_slots)
+            and x.data_ptr() == int(input_buffers[slot].data_ptr())
+        )
+
     def projection_output(self, rows: int) -> torch.Tensor | None:
         """Borrow the active ping-pong staging slot until the next fused reduction.
 
-        Captured GEMMs keep their graph-pool outputs and registered addresses.
+        TP2 keeps fixed IPC ping-pong buffers inside MUSA graphs; TP4 captured GEMMs
+        keep their graph-pool outputs and registered addresses.
         The reduction's start barriers across ping-pong slots protect reuse.
         """
-        if not self._input_buffers or not 0 < rows <= self.max_rows or is_graph_capture_active():
+        input_buffers = getattr(self, "_input_buffers", None)
+        if input_buffers is None:
+            input_buffer = getattr(self, "_input_buffer", None)
+            if input_buffer is None:
+                return None
+            input_buffers = (input_buffer,)
+        world_size = getattr(self, "world_size", 0)
+        if not input_buffers or not 0 < rows <= self.max_rows or (world_size != 2 and is_graph_capture_active()):
             return None
-        return self._input_buffers[self._staging_slot][:rows]
+        return input_buffers[getattr(self, "_staging_slot", 0)][:rows]
 
     def can_fuse(self, x: torch.Tensor) -> bool:
         return (
@@ -312,7 +364,11 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
         self._validate_inputs(x, residual, weight)
         registration = _graph_input_registration.get()
         slot = self._staging_slot
-        rank_data = self._staging_slots[slot] if registration is None else registration.record(self, x)
+        uses_ping_pong = self._uses_ping_pong(x, slot)
+        if uses_ping_pong or registration is None:
+            rank_data = self._staging_slots[slot]
+        else:
+            rank_data = registration.record(self, x)
         staging_ptr = int(self._staging_slots[slot][self.rank]) if rank_data.device.type == "cpu" else 0
         output, residual_out, _ = torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm(
             rank_data,
@@ -328,8 +384,7 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             False,
             skip_end_barrier,
         )
-        # Graph capture replays a fixed slot pointer table; toggle only in eager mode.
-        if registration is None or not registration.capturing:
+        if uses_ping_pong or registration is None or not registration.capturing:
             self._staging_slot = slot ^ 1
         return output, residual_out
 
@@ -342,6 +397,7 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
         *,
         keep_hidden: bool = False,
         skip_end_barrier: bool = False,
+        reuse_scratch: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Preserve BF16 norm rounding, then emit FP8 groups and optional normed BF16."""
         if self.hidden % 128:
@@ -349,13 +405,24 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
         self._validate_inputs(x, residual, weight)
         registration = _graph_input_registration.get()
         slot = self._staging_slot
-        rank_data = self._staging_slots[slot] if registration is None else registration.record(self, x)
+        uses_ping_pong = self._uses_ping_pong(x, slot)
+        if uses_ping_pong or registration is None:
+            rank_data = self._staging_slots[slot]
+        else:
+            rank_data = registration.record(self, x)
         staging_ptr = int(self._staging_slots[slot][self.rank]) if rank_data.device.type == "cpu" else 0
         rows = x.shape[0]
-        output_q = torch.empty((rows, self.hidden), dtype=torch.float8_e4m3fn, device=x.device)
-        output_s = torch.empty((rows, self.hidden // 128), dtype=torch.float32, device=x.device)
-        residual_out = torch.empty_like(x)
-        normed_bf16 = torch.empty_like(x) if keep_hidden else None
+        norm_q_scratch = getattr(self, "_norm_q_scratch", None)
+        if reuse_scratch and norm_q_scratch is not None and rows <= getattr(self, "_scratch_max_rows", 0):
+            output_q = norm_q_scratch[:rows]
+            output_s = self._norm_s_scratch[:rows]
+            residual_out = self._residual_scratch[:rows]
+            normed_bf16 = self._norm_bf16_scratch[:rows] if keep_hidden else None
+        else:
+            output_q = torch.empty((rows, self.hidden), dtype=torch.float8_e4m3fn, device=x.device)
+            output_s = torch.empty((rows, self.hidden // 128), dtype=torch.float32, device=x.device)
+            residual_out = torch.empty_like(x)
+            normed_bf16 = torch.empty_like(x) if keep_hidden else None
         torch.ops.xllm_ops.tp_all_reduce_gemma_rms_norm_quant_out(
             rank_data,
             self._partials,
@@ -373,8 +440,7 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             eps,
             skip_end_barrier,
         )
-        # Graph capture replays a fixed slot pointer table; toggle only in eager mode.
-        if registration is None or not registration.capturing:
+        if uses_ping_pong or registration is None or not registration.capturing:
             self._staging_slot = slot ^ 1
         return output_q, output_s, residual_out, normed_bf16
 
@@ -416,6 +482,7 @@ class _GraphInputRegistration:
     def capture(self) -> Iterator[None]:
         if _graph_input_registration.get() is not None or self._rank_data:
             raise RuntimeError("MUSA TP normalization registration requires a fresh capture context")
+        _reset_tp2_staging_slots()
         # Keep pointer tables outside the shared graph pool. Allocating them
         # inside a GEMM/MCCL graph produces invalid addresses on MUSA replay.
         self._rank_data = {
@@ -470,11 +537,18 @@ def is_graph_capture_active() -> bool:
     return registration is not None and registration._capturing
 
 
+def _reset_tp2_staging_slots() -> None:
+    for communicator in _communicators.values():
+        if getattr(communicator, "world_size", 0) == 2 and hasattr(communicator, "reset_staging_slot"):
+            communicator.reset_staging_slot()
+
+
 @contextmanager
 def prepare_tp_norm_inputs() -> Iterator[_GraphInputRegistration]:
     """Count one real eager warmup so graph pointer tables have exact sizes."""
     if _graph_input_registration.get() is not None:
         raise RuntimeError("MUSA TP normalization graph registration cannot be nested")
+    _reset_tp2_staging_slots()
     registration = _GraphInputRegistration()
     token = _graph_input_registration.set(registration)
     try:

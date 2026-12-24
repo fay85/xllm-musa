@@ -224,7 +224,8 @@ void register_qwen4_def(torch::Library& registry) {
       "gdn_update_verify_metadata(Tensor read, Tensor write, Tensor accepted, "
       "int width, Tensor(a!) out_read, Tensor(b!) out_write, Tensor(c!) "
       "out_has_init, Tensor(d!) out_ckpt_read, Tensor(e!) out_conv_i64, "
-      "Tensor(f!) out_conv_acc_i64, Tensor(g!)? out_conv_i32=None) -> ()");
+      "Tensor(f!) out_conv_acc_i64, Tensor(g!)? out_conv_i32=None, "
+      "Tensor(h!)? out_ckpt_write=None) -> ()");
 }
 
 void register_qwen4_impl(torch::Library& registry) {

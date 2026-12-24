@@ -591,6 +591,44 @@ def _tp2_worker(rank: int, world_size: int, port: int) -> None:
         torch.testing.assert_close(grend, er, rtol=0, atol=0)
         torch.testing.assert_close(gq.float(), eq.float(), rtol=0, atol=0)
         torch.testing.assert_close(gs, es, rtol=0, atol=0)
+
+        # TP2 ping-pong direct-write inside MUSA graph capture + reuse_scratch=True
+        def run_pingpong_step():
+            p0 = comm.projection_output(rows)
+            assert p0 is not None
+            p0.copy_(gx0)
+            q, s, r_mid, hb = comm.forward_quantized(
+                p0, gres, w, 1e-6, keep_hidden=True, skip_end_barrier=True, reuse_scratch=True
+            )
+            assert q.data_ptr() == comm._norm_q_scratch[:rows].data_ptr()
+            assert s.data_ptr() == comm._norm_s_scratch[:rows].data_ptr()
+            assert r_mid.data_ptr() == comm._residual_scratch[:rows].data_ptr()
+            assert hb is not None and hb.data_ptr() == comm._norm_bf16_scratch[:rows].data_ptr()
+            p1 = comm.projection_output(rows)
+            assert p1 is not None and p1.data_ptr() != p0.data_ptr()
+            p1.copy_(gx1)
+            bf, r_end = comm.forward(p1, r_mid, w, 1e-6, skip_end_barrier=False)
+            return q, s, hb, bf, r_end
+
+        stream.wait_stream(torch.musa.current_stream(device))
+        with torch.musa.stream(stream):
+            with prepare_tp_norm_inputs() as registration:
+                run_pingpong_step()
+            pp_graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(pp_graph, stream=stream):
+                pq, ps, phb, pbf, prend = run_pingpong_step()
+            registration.bind()
+            gx0.mul_(1.25)
+            gx1.mul_(0.75)
+            pp_graph.replay()
+        stream.synchronize()
+        comm.reset_staging_slot()
+        epq, eps, ephb, epbf, eprend = run_pingpong_step()
+        torch.testing.assert_close(pbf, epbf, rtol=0, atol=0)
+        torch.testing.assert_close(prend, eprend, rtol=0, atol=0)
+        torch.testing.assert_close(pq.float(), epq.float(), rtol=0, atol=0)
+        torch.testing.assert_close(ps, eps, rtol=0, atol=0)
+        torch.testing.assert_close(phb, ephb, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 
@@ -1807,3 +1845,99 @@ def test_musa_gdn_prefill_mask_clears_nan_inf_initial_state() -> None:
     assert torch.isnan(bad_init_2[1, ..., 2]).all()
     torch.testing.assert_close(out_2, ref_out_2, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(final_2, ref_final_2.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_gdn_update_verify_metadata_ckpt_write_and_mtp_verify_ckpt() -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import (
+        gated_delta_rule_spec_verify,
+    )
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import (
+        publish_gdn_verify_checkpoints,
+    )
+
+    device = torch.device("musa", 0)
+    width = 4
+    # 1) Verify gdn_update_verify_metadata writes optional out_ckpt_write including padding rows.
+    src_read = torch.tensor([0, 2, -1], dtype=torch.int32, device=device)
+    src_write = torch.tensor([3, 1, -1], dtype=torch.int32, device=device)
+    src_acc = torch.tensor([1, 3, 2], dtype=torch.int32, device=device)
+    cap = 5
+    out_read = torch.empty(cap, dtype=torch.int32, device=device)
+    out_write = torch.empty(cap, dtype=torch.int32, device=device)
+    out_init = torch.empty(cap, dtype=torch.bool, device=device)
+    out_ckpt_read = torch.empty(cap, dtype=torch.int32, device=device)
+    out_conv_i64 = torch.empty(cap, dtype=torch.int64, device=device)
+    out_conv_acc = torch.empty(cap, dtype=torch.int64, device=device)
+    out_conv_i32 = torch.empty(cap, dtype=torch.int32, device=device)
+    out_ckpt_write = torch.empty((cap, width), dtype=torch.int32, device=device)
+    torch.ops.xllm_ops.gdn_update_verify_metadata(
+        src_read,
+        src_write,
+        src_acc,
+        width,
+        out_read,
+        out_write,
+        out_init,
+        out_ckpt_read,
+        out_conv_i64,
+        out_conv_acc,
+        out_conv_i32,
+        out_ckpt_write,
+    )
+    assert out_ckpt_write.tolist() == [
+        [12, 13, 14, 15],
+        [4, 5, 6, 7],
+        [-1, -1, -1, -1],
+        [-1, -1, -1, -1],
+        [-1, -1, -1, -1],
+    ]
+
+    # 2) Verify musa_gdn_mtp_ckpt_available + numerical accuracy across batch buckets.
+    hq, hv, d = 8, 24, 128
+    assert torch.ops.xllm_ops.musa_gdn_mtp_ckpt_available(hq, hv, width)
+    scale = d**-0.5
+    qkv_dim = (2 * hq + hv) * d
+    torch.manual_seed(2026)
+    a_log = torch.randn(hv, dtype=torch.float32, device=device) * 0.2 - 1.0
+    dt_bias = torch.randn(hv, dtype=torch.float32, device=device) * 0.1
+    offsets = torch.arange(width, dtype=torch.int32, device=device).unsqueeze(0)
+
+    for requests in (1, 4, 8, 15, 16):
+        pool_slots = (requests + 3) * width
+        mixed_qkv = torch.randn(requests, width, qkv_dim, dtype=torch.bfloat16, device=device) * 0.1
+        a = torch.randn(requests, width, hv, dtype=torch.bfloat16, device=device) * 0.1
+        b = torch.randn(requests, width, hv, dtype=torch.bfloat16, device=device) * 0.1
+        base_state = torch.randn(pool_slots, hv, d, d, dtype=torch.float32, device=device) * 0.05
+        base_state[0].zero_()
+
+        read_slots = torch.arange(1, requests + 1, dtype=torch.int32, device=device)
+        if requests >= 4:
+            read_slots[0] = 0  # exercise initial-zero read slot
+        write_slots = torch.arange(1, requests + 1, dtype=torch.int32, device=device)
+        if requests >= 4:
+            write_slots[-1] = -1  # exercise inactive/padded request
+        active = write_slots > 0
+        ckpt_read = torch.where(active, torch.where(read_slots > 0, read_slots * width + 1, 0), -1)
+        ckpt_write = torch.where(active.unsqueeze(1), write_slots.unsqueeze(1) * width + offsets, -1)
+
+        ref_state = base_state.clone()
+        ref_out, ref_inter = gated_delta_rule_spec_verify(mixed_qkv, a, b, a_log, dt_bias, ref_state, ckpt_read, scale)
+        publish_gdn_verify_checkpoints(ref_inter, ref_state, write_slots)
+
+        got_state = base_state.clone()
+        got_out = torch.ops.xllm_ops.musa_gdn_mtp_verify_ckpt(
+            mixed_qkv, a, b, a_log, dt_bias, got_state, ckpt_read, ckpt_write, scale
+        )
+        torch.testing.assert_close(got_out.reshape(-1, hv, d), ref_out, rtol=1e-2, atol=1e-2)
+        active_ckpts = ckpt_write[ckpt_write >= 0].to(torch.long)
+        torch.testing.assert_close(
+            got_state.index_select(0, active_ckpts),
+            ref_state.index_select(0, active_ckpts),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        # Ensure inactive slots are untouched
+        inactive_mask = torch.ones(pool_slots, dtype=torch.bool, device=device)
+        inactive_mask[active_ckpts] = False
+        torch.testing.assert_close(got_state[inactive_mask], base_state[inactive_mask], rtol=0, atol=0)
