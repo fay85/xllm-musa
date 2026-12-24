@@ -1477,6 +1477,12 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
   reads_distinct_state = args.model_type() == "qwen4_exp" ||
                          (is_glm5_next_target_model(args) && is_prefill &&
                           !params.has_verification_queries());
+#elif defined(USE_MUSA)
+  const ModelArgs& args = context_.get_model_args();
+  const bool is_python_v2 = ModelConfig::is_python_v2_model_impl(
+      ModelConfig::get_instance().model_impl());
+  reads_distinct_state =
+      is_python_v2 && is_qwen3_5_target_model_type(args.model_type());
 #endif
   if (is_prefill && params.has_host_restore()) {
     (void)submit_host_kv_load_async(params);
@@ -1524,10 +1530,16 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
                              reads_distinct_state,
                              accepted_rows,
                              conv_history_len);
-#if defined(USE_NPU) || defined(USE_MLU)
-  if (!reads_distinct_state) {
-    // Restore has copied the source state into the live slot. Kernels now
-    // read that slot; keep the original host ids for cache bookkeeping.
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
+  if (!reads_distinct_state
+#if defined(USE_MUSA)
+      || (!read_ids.empty() && read_ids == write_ids)
+#endif
+  ) {
+    // Restore has copied the source state into the live slot (or on MUSA host
+    // read/write ids are already identical). Alias the tensors so downstream
+    // kernels skip no-op row copies; keep the original host ids for cache
+    // bookkeeping.
     params.embedding.linear_state_read_indices =
         params.embedding.linear_state_indices;
   }

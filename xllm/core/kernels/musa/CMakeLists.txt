@@ -54,6 +54,7 @@ add_custom_command(OUTPUT "${_MUSA_OPS_STAMP}"
     deepseek_v41/aot/dsv41_bf16_sqmma_woa.mu
     deepseek_v41/aot/dsv41_bf16_sqmma_ob.mu
     deepseek_v41/aot/dsv41_bf16_sqmma_qkva_norm_rope.mu
+    aot_builders/build_mate_gdn_mtp_ckpt.py
     aot_builders/build_mate_gemma_rmsnorm_fp8.py
     "${CMAKE_SOURCE_DIR}/xllm/python_v2/platforms/musa/ops/tilelang/gated_delta_net.py"
     "${_MUSA_OPS_ENV}"

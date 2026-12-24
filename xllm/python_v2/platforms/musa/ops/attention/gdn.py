@@ -440,6 +440,35 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         fused_norm = self._supports_fused_verify_norm()
         if (
+            metadata.allow_inplace_verify
+            and fused_norm
+            and mixed_qkv.device.type == "musa"
+            and mixed_qkv.dtype == torch.bfloat16
+            and cache.ssm_state.dtype == torch.float32
+            and cache.ssm_state.is_contiguous()
+            and self.key_head_dim == 128
+            and self.value_head_dim == 128
+            and hasattr(torch.ops.xllm_ops, "musa_gdn_mtp_ckpt_available")
+            and torch.ops.xllm_ops.musa_gdn_mtp_ckpt_available(self.num_k_heads, self.num_v_heads, width)
+        ):
+            output = torch.ops.xllm_ops.musa_gdn_mtp_verify_ckpt(
+                mixed_qkv,
+                a.reshape(requests, width, self.num_v_heads),
+                b.reshape(requests, width, self.num_v_heads),
+                self.A_log,
+                self.dt_bias,
+                cache.ssm_state,
+                metadata.checkpoint_read_indices,
+                metadata.checkpoint_write_indices,
+                self.key_head_dim**-0.5,
+            )
+            output = output.reshape(-1, self.num_v_heads, self.value_head_dim)
+            if isinstance(self.out_proj, MusaFP8RowParallelLinear) and self.value_head_dim == 128:
+                quantized, scales = fast_rms_norm_gated_fp8(output, z, self.norm_weight, self.cfg.rms_norm_eps)
+                return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
+            output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)
+            return self.out_proj(output.reshape(-1, self.value_dim), output=projection_output)
+        if (
             fused_norm
             and isinstance(self.out_proj, MusaFP8RowParallelLinear)
             and can_fuse_gdn_verify_norm_fp8(

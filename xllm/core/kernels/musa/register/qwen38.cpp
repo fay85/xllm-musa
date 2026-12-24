@@ -123,6 +123,65 @@ bool musa_gdn_prefill_supported_op(int64_t num_q_heads, int64_t num_v_heads) {
       num_q_heads, num_v_heads, torch::kBFloat16);
 }
 
+bool musa_gdn_mtp_ckpt_available_op(int64_t num_k_heads,
+                                    int64_t num_v_heads,
+                                    int64_t seq_len) {
+  return kernel::musa::mate_gdn_mtp_checkpoint_module_available(
+      num_k_heads, num_v_heads, torch::kBFloat16, seq_len);
+}
+
+torch::Tensor musa_gdn_mtp_verify_ckpt_op(
+    const torch::Tensor& mixed_qkv,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& a_log,
+    const torch::Tensor& dt_bias,
+    const torch::Tensor& ssm_state,
+    const torch::Tensor& checkpoint_read_indices,
+    const torch::Tensor& checkpoint_write_indices,
+    double scale) {
+  CHECK_EQ(a.dim(), 3);
+  CHECK_EQ(ssm_state.dim(), 4);
+  CHECK_GE(mixed_qkv.dim(), 2);
+  const int64_t requests = a.size(0);
+  const int64_t width = a.size(1);
+  const int64_t num_v_heads = a.size(2);
+  const int64_t head_v_dim = ssm_state.size(2);
+  const int64_t head_k_dim = ssm_state.size(3);
+  CHECK_GT(head_v_dim, 0);
+  CHECK_GT(head_k_dim, 0);
+  const int64_t v_cols = num_v_heads * head_v_dim;
+  const int64_t qkv_cols = mixed_qkv.size(-1);
+  CHECK_GT(qkv_cols, v_cols);
+  CHECK_EQ((qkv_cols - v_cols) % (2 * head_k_dim), 0);
+  const int64_t qk_cols = (qkv_cols - v_cols) / 2;
+  const int64_t num_k_heads = qk_cols / head_k_dim;
+  const torch::Tensor flat = mixed_qkv.reshape({requests, width, -1});
+  kernel::musa::MateGatedDeltaRuleMtpParams params;
+  params.q = flat.narrow(/*dim=*/2, /*start=*/0, qk_cols)
+                 .view({requests, width, num_k_heads, head_k_dim});
+  params.k = flat.narrow(/*dim=*/2, /*start=*/qk_cols, qk_cols)
+                 .view({requests, width, num_k_heads, head_k_dim});
+  params.v =
+      flat.narrow(/*dim=*/2, /*start=*/2 * qk_cols, num_v_heads * head_v_dim)
+          .view({requests, width, num_v_heads, head_v_dim});
+  params.A_log = a_log;
+  params.a = a;
+  params.dt_bias = dt_bias;
+  params.b = b;
+  params.state = ssm_state;
+  params.state_indices = checkpoint_read_indices;
+  params.checkpoint_state_indices = checkpoint_write_indices;
+  params.output = torch::empty({requests, width, num_v_heads, head_v_dim},
+                               mixed_qkv.options());
+  params.num_k_heads = num_k_heads;
+  params.num_v_heads = num_v_heads;
+  params.head_k_dim = head_k_dim;
+  params.head_v_dim = head_v_dim;
+  params.scale = scale;
+  return kernel::musa::mate_gated_delta_rule_mtp(params);
+}
+
 torch::Tensor fp8_block_gemm_nt_op(const torch::Tensor& a,
                                    const torch::Tensor& a_scale,
                                    const torch::Tensor& b,
@@ -140,6 +199,15 @@ void register_qwen38_def(torch::Library& m) {
   m.def("musa_gdn_prefill_supported(int num_q_heads, int num_v_heads) -> bool",
         TORCH_FN(xllm::musa_gdn_prefill_supported_op));
   m.def(
+      "musa_gdn_mtp_ckpt_available(int num_k_heads, int num_v_heads, "
+      "int seq_len) -> bool",
+      TORCH_FN(xllm::musa_gdn_mtp_ckpt_available_op));
+  m.def(
+      "musa_gdn_mtp_verify_ckpt(Tensor mixed_qkv, Tensor a, Tensor b, "
+      "Tensor a_log, Tensor dt_bias, Tensor(a!) ssm_state, "
+      "Tensor checkpoint_read_indices, Tensor checkpoint_write_indices, "
+      "float scale) -> Tensor");
+  m.def(
       "musa_gdn_prefill(Tensor q, Tensor k, Tensor v, Tensor g, "
       "Tensor beta, Tensor? initial_state, Tensor? has_initial_state, "
       "Tensor cu_seqlens, int[] cu_seqlens_host, bool qk_normalized, "
@@ -154,6 +222,8 @@ void register_qwen38_def(torch::Library& m) {
 
 void register_qwen38_impl(torch::Library& m) {
   m.impl("musa_gdn_prefill", TORCH_FN(xllm::musa_gdn_prefill_op));
+  m.impl("musa_gdn_mtp_verify_ckpt",
+         TORCH_FN(xllm::musa_gdn_mtp_verify_ckpt_op));
   m.impl("fp8_block_gemm_nt", TORCH_FN(xllm::fp8_block_gemm_nt_op));
   m.impl("per_token_group_quant_fp8",
          TORCH_FN(xllm::kernel::musa::per_token_group_quant_fp8));

@@ -380,7 +380,8 @@ void gdn_update_verify_metadata(
     torch::Tensor& out_ckpt_read,
     torch::Tensor& out_conv_i64,
     torch::Tensor& out_conv_acc_i64,
-    const std::optional<torch::Tensor>& out_conv_i32);
+    const std::optional<torch::Tensor>& out_conv_i32,
+    const std::optional<torch::Tensor>& out_ckpt_write = std::nullopt);
 
 bool fused_moe_aot_available(int64_t num_tokens);
 bool fused_moe_bf16_aot_available(int64_t num_tokens);

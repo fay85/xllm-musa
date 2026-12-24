@@ -29,6 +29,7 @@ limitations under the License.
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "core/common/macros.h"
@@ -2577,7 +2578,110 @@ void launch(const torch::Tensor& mixed_qkv,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+std::string get_mate_gdn_mtp_checkpoint_uri(int64_t num_q_heads,
+                                            int64_t num_v_heads,
+                                            torch::ScalarType dtype,
+                                            int64_t seq_len) {
+  CHECK_GT(seq_len, 0);
+  CHECK(dtype == torch::kBFloat16 || dtype == torch::kFloat16);
+  const char* suffix = dtype == torch::kBFloat16 ? "bf16" : "f16";
+  std::ostringstream uri;
+  uri << "mate_gdn_mtp_checkpoint_hq" << num_q_heads << "_hv" << num_v_heads
+      << "_" << suffix << "_t" << seq_len;
+  return uri.str();
+}
+
+// Optional "_b2" / "_b4" artifacts carry tile configs tuned for verify
+// batches of 2-3 and >= 4 sequences; the base artifact covers the rest.
+std::string select_mate_gdn_mtp_checkpoint_uri(int64_t num_q_heads,
+                                               int64_t num_v_heads,
+                                               torch::ScalarType dtype,
+                                               int64_t seq_len,
+                                               int64_t batch_size) {
+  const std::string base_uri =
+      get_mate_gdn_mtp_checkpoint_uri(num_q_heads, num_v_heads, dtype, seq_len);
+  if (batch_size < 2) {
+    return base_uri;
+  }
+  const std::string bucket_uri = base_uri + (batch_size >= 4 ? "_b4" : "_b2");
+  return mate_module_available(bucket_uri) ? bucket_uri : base_uri;
+}
+
 }  // namespace
+
+bool mate_gdn_mtp_checkpoint_module_available(int64_t num_q_heads,
+                                              int64_t num_v_heads,
+                                              torch::ScalarType dtype,
+                                              int64_t seq_len) {
+  if (dtype != torch::kBFloat16) {
+    return false;
+  }
+  return mate_module_available(get_mate_gdn_mtp_checkpoint_uri(
+      num_q_heads, num_v_heads, dtype, seq_len));
+}
+
+torch::Tensor mate_gated_delta_rule_mtp(
+    musa::MateGatedDeltaRuleMtpParams& params) {
+  CHECK(params.checkpoint_state_indices.defined())
+      << "mate_gated_delta_rule_mtp requires checkpoint_state_indices";
+  const auto& q = params.q;
+  const auto& k = params.k;
+  const auto& v = params.v;
+  CHECK(q.dim() == 4 && k.sizes() == q.sizes());
+  CHECK(v.dim() == 4 && q.size(0) == v.size(0) && q.size(1) == v.size(1));
+  CHECK(q.scalar_type() == torch::kBFloat16 &&
+        k.scalar_type() == q.scalar_type() &&
+        v.scalar_type() == q.scalar_type());
+  CHECK_EQ(q.size(2), params.num_k_heads);
+  CHECK_EQ(v.size(2), params.num_v_heads);
+  CHECK_EQ(q.size(3), params.head_k_dim);
+  CHECK_EQ(v.size(3), params.head_v_dim);
+  const auto& a = params.a;
+  const auto& b = params.b;
+  CHECK(a.dim() == 3 && b.sizes() == a.sizes() && a.size(0) == q.size(0) &&
+        a.size(1) == q.size(1) && a.size(2) == params.num_v_heads);
+  CHECK(a.scalar_type() == q.scalar_type() &&
+        b.scalar_type() == q.scalar_type());
+  const auto& A_log = params.A_log;
+  const auto& dt_bias = params.dt_bias;
+  CHECK(A_log.scalar_type() == torch::kFloat32 && A_log.is_contiguous() &&
+        dt_bias.scalar_type() == torch::kFloat32 && dt_bias.is_contiguous());
+  const auto& state = params.state;
+  CHECK(state.dim() == 4 && state.scalar_type() == torch::kFloat32 &&
+        state.is_contiguous() && state.size(1) == params.num_v_heads &&
+        state.size(2) == params.head_v_dim &&
+        state.size(3) == params.head_k_dim);
+  const auto& state_indices = params.state_indices;
+  const auto& checkpoint_indices = params.checkpoint_state_indices;
+  CHECK(state_indices.dim() == 1 && state_indices.size(0) == q.size(0) &&
+        state_indices.scalar_type() == torch::kInt32);
+  CHECK(checkpoint_indices.dim() == 2 &&
+        checkpoint_indices.size(0) == q.size(0) &&
+        checkpoint_indices.size(1) == q.size(1) &&
+        checkpoint_indices.scalar_type() == torch::kInt32 &&
+        checkpoint_indices.is_contiguous());
+  CHECK(params.output.defined());
+  const std::string uri = select_mate_gdn_mtp_checkpoint_uri(params.num_k_heads,
+                                                             params.num_v_heads,
+                                                             q.scalar_type(),
+                                                             q.size(1),
+                                                             q.size(0));
+  auto run = get_function(uri, "main");
+  TvmffiStreamGuard stream_guard(q.device());
+  run(to_ffi_tensor(q),
+      to_ffi_tensor(k),
+      to_ffi_tensor(v),
+      to_ffi_tensor(A_log),
+      to_ffi_tensor(a),
+      to_ffi_tensor(dt_bias),
+      to_ffi_tensor(b),
+      static_cast<float>(params.scale),
+      to_ffi_tensor(state),
+      to_ffi_tensor(state_indices),
+      to_ffi_tensor(checkpoint_indices),
+      to_ffi_tensor(params.output));
+  return params.output;
+}
 
 torch::Tensor fused_gated_delta_rule_decode(
     musa::MateGatedDeltaRuleDecodeParams& params) {

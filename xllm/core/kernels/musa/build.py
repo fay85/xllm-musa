@@ -219,6 +219,7 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
                         "fmha_fwd_fp8_contig_gqa6_gate_quant.mu",
                     )
                 },
+                "build_mate_gdn_mtp_ckpt.py": Path(__file__).parent / "aot_builders/build_mate_gdn_mtp_ckpt.py",
                 "build_mate_gemma_rmsnorm_fp8.py": Path(__file__).parent
                 / "aot_builders/build_mate_gemma_rmsnorm_fp8.py",
                 "gated_delta_net.py": Path(__file__).resolve().parents[3]
@@ -368,6 +369,27 @@ def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]
             ht_dtype=torch.float32,
             o_dtype=torch.bfloat16,
             use_state_indices=False,
+        )
+    elif kind == "gdn_mtp_ckpt":
+        from mate.gdn_kernels.tilelang import gdn_mtp
+
+        from xllm.core.kernels.musa.aot_builders.build_mate_gdn_mtp_ckpt import build_gdn_mtp_ckpt_kernel
+
+        tile_v, _, ilp_rows = gdn_mtp._get_mtp_config(
+            batch_size=cfg["rep_batch"],
+            seq_len=cfg["seq_len"],
+            num_v_heads=cfg["H"],
+            v_dim=128,
+            cache_intermediate_states=True,
+            state_dtype="float32",
+        )
+        kernel = build_gdn_mtp_ckpt_kernel(
+            seq_len=cfg["seq_len"],
+            qk_head=cfg["Hg"],
+            head=cfg["H"],
+            tile_v=tile_v,
+            ilp_rows=ilp_rows,
+            target=json.loads(os.environ["TILELANG_DEFAULT_TARGET"]),
         )
     elif kind == "gemma_rmsnorm_fp8":
         from xllm.core.kernels.musa.aot_builders.build_mate_gemma_rmsnorm_fp8 import build_gemma_rmsnorm_fp8_kernel

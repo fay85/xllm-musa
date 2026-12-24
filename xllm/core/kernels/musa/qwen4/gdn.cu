@@ -338,7 +338,8 @@ __global__ void __launch_bounds__(kThreads)
                                       int32_t* __restrict__ out_ckpt_read,
                                       int64_t* __restrict__ out_conv_i64,
                                       int64_t* __restrict__ out_conv_acc_i64,
-                                      int32_t* __restrict__ out_conv_i32) {
+                                      int32_t* __restrict__ out_conv_i32,
+                                      int32_t* __restrict__ out_ckpt_write) {
   const int64_t request =
       static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
   if (request >= capacity) {
@@ -347,7 +348,9 @@ __global__ void __launch_bounds__(kThreads)
   const bool valid = request < requests;
   const int32_t read = valid ? src_read[request] : 0;
   const int32_t write = valid ? src_write[request] : 0;
-  const int32_t accepted = valid ? src_accepted[request] : 1;
+  const int32_t raw_accepted = valid ? src_accepted[request] : 1;
+  const int32_t accepted =
+      raw_accepted < 1 ? 1 : (raw_accepted > width ? width : raw_accepted);
   const int32_t checkpoint = read > 0 ? read * width + (accepted - 1) : 0;
   const int32_t conv_slot = write > 0 ? write : -1;
   if (out_read != nullptr) {
@@ -360,6 +363,12 @@ __global__ void __launch_bounds__(kThreads)
   out_conv_acc_i64[request] = accepted;
   if (out_conv_i32 != nullptr) {
     out_conv_i32[request] = conv_slot;
+  }
+  if (out_ckpt_write != nullptr) {
+    const int64_t base = request * width;
+    for (int32_t j = 0; j < width; ++j) {
+      out_ckpt_write[base + j] = write > 0 ? (write * width + j) : -1;
+    }
   }
 }
 
@@ -1049,7 +1058,8 @@ void gdn_update_verify_metadata(
     torch::Tensor& out_ckpt_read,
     torch::Tensor& out_conv_i64,
     torch::Tensor& out_conv_acc_i64,
-    const std::optional<torch::Tensor>& out_conv_i32) {
+    const std::optional<torch::Tensor>& out_conv_i32,
+    const std::optional<torch::Tensor>& out_ckpt_write) {
   const int64_t requests = read.numel();
   const int64_t capacity = out_read.numel();
   CHECK_LE(requests, capacity);
@@ -1077,6 +1087,15 @@ void gdn_update_verify_metadata(
   if (out_conv_i32.has_value() && out_conv_i32->defined()) {
     check_output(*out_conv_i32);
     conv_i32_ptr = out_conv_i32->data_ptr<int32_t>();
+  }
+  int32_t* ckpt_write_ptr = nullptr;
+  if (out_ckpt_write.has_value() && out_ckpt_write->defined()) {
+    CHECK_EQ(out_ckpt_write->device(), device);
+    CHECK(out_ckpt_write->dim() == 2 && out_ckpt_write->size(0) == capacity &&
+          out_ckpt_write->size(1) == width &&
+          out_ckpt_write->scalar_type() == torch::kInt32 &&
+          out_ckpt_write->is_contiguous());
+    ckpt_write_ptr = out_ckpt_write->data_ptr<int32_t>();
   }
   if (capacity == 0) {
     return;
@@ -1112,7 +1131,8 @@ void gdn_update_verify_metadata(
       out_ckpt_read.data_ptr<int32_t>(),
       out_conv_i64.data_ptr<int64_t>(),
       out_conv_acc_i64.data_ptr<int64_t>(),
-      conv_i32_ptr);
+      conv_i32_ptr,
+      ckpt_write_ptr);
   CHECK_EQ(musaGetLastError(), musaSuccess);
 }
 

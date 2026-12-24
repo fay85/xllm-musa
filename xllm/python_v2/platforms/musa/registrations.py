@@ -19,7 +19,10 @@ from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_me
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.dflash2_candidate_metadata import DFlash2CandidateMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.dspark_swa_metadata import DsparkSwaMetadataBuilder
-from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadataBuilder, Qwen4GdnMetadataBuilder
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
+    InplaceVerifyGdnMetadataBuilder,
+    Qwen4GdnMetadataBuilder,
+)
 from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import MtpDraftMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadataBuilder
 from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
@@ -51,7 +54,7 @@ QWEN3_5_REGISTRATION = PipelineRegistration(
         ModelResource(
             name="main",
             model_class=Qwen3_5ForCausalLM,
-            metadata_builder_classes=(PagedAttentionMetadataBuilder, GdnMetadataBuilder),
+            metadata_builder_classes=(PagedAttentionMetadataBuilder, InplaceVerifyGdnMetadataBuilder),
         ),
     ),
     metadata_builder_classes=(),
@@ -64,7 +67,7 @@ QWEN3_5_VL_REGISTRATION = PipelineRegistration(
         ModelResource(
             name="main",
             model_class=Qwen3_5ForConditionalGeneration,
-            metadata_builder_classes=(PagedAttentionMetadataBuilder, GdnMetadataBuilder),
+            metadata_builder_classes=(PagedAttentionMetadataBuilder, InplaceVerifyGdnMetadataBuilder),
         ),
     ),
     metadata_builder_classes=(),

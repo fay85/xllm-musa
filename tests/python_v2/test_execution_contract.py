@@ -152,6 +152,7 @@ def test_tp_projection_output_reuses_storage_outside_graph_capture() -> None:
     from xllm.python_v2.platforms.musa.ops.linear import RowParallelLinear
 
     communicator = MusaAllReduceNorm.__new__(MusaAllReduceNorm)
+    communicator.world_size = 4
     communicator.max_rows = 4
     communicator._staging_slot = 0
     communicator._input_buffers = [torch.empty(4, 8, dtype=torch.bfloat16) for _ in range(2)]
@@ -177,6 +178,48 @@ def test_tp_projection_output_reuses_storage_outside_graph_capture() -> None:
             assert captured.data_ptr() != actual.data_ptr()
             torch.testing.assert_close(captured, expected, rtol=0, atol=0)
         assert communicator.projection_output(2).data_ptr() == actual.data_ptr()
+
+    # TP2 keeps fixed IPC ping-pong buffers during capture and only resets touched communicators.
+    from xllm.python_v2.platforms.musa.ops.distributed import all_reduce_norm
+
+    tp2_active = MusaAllReduceNorm.__new__(MusaAllReduceNorm)
+    tp2_active.world_size = 2
+    tp2_active.max_rows = 4
+    tp2_active._staging_slot = 0
+    tp2_active._staging_slots = [torch.zeros(2, dtype=torch.int64) for _ in range(2)]
+    tp2_active._input_buffers = [torch.empty(4, 8, dtype=torch.bfloat16) for _ in range(2)]
+
+    tp2_other = MusaAllReduceNorm.__new__(MusaAllReduceNorm)
+    tp2_other.world_size = 2
+    tp2_other.max_rows = 4
+    tp2_other._staging_slot = 1
+    tp2_other._staging_slots = [torch.zeros(2, dtype=torch.int64) for _ in range(2)]
+    tp2_other._input_buffers = [torch.empty(4, 8, dtype=torch.bfloat16) for _ in range(2)]
+
+    orig_comms = dict(all_reduce_norm._communicators)
+    try:
+        all_reduce_norm._communicators = {("a", object()): tp2_active, ("b", object()): tp2_other}
+        with prepare_tp_norm_inputs() as registration:
+            p_warm = tp2_active.projection_output(2)
+            assert p_warm is not None and p_warm.data_ptr() == tp2_active._input_buffers[0].data_ptr()
+            tp2_active._staging_slot = 1
+        with registration.capture():
+            assert tp2_active._staging_slot == 0
+            assert tp2_other._staging_slot == 1
+            p_cap = tp2_active.projection_output(2)
+            assert p_cap is not None and p_cap.data_ptr() == tp2_active._input_buffers[0].data_ptr()
+        # Odd-count capture ending with skip_end_barrier=True must be rejected.
+        with prepare_tp_norm_inputs() as registration:
+            registration.track_ping_pong_warmup(tp2_active)
+        with pytest.raises(RuntimeError, match="odd call count"), registration.capture():
+            registration.record_ping_pong_capture(tp2_active, skip_end_barrier=True)
+        # Odd-count capture ending with skip_end_barrier=False is allowed.
+        with prepare_tp_norm_inputs() as registration:
+            registration.track_ping_pong_warmup(tp2_active)
+        with registration.capture():
+            registration.record_ping_pong_capture(tp2_active, skip_end_barrier=False)
+    finally:
+        all_reduce_norm._communicators = orig_comms
 
 
 def test_tp_norm_cache_incompatible_capacity_keeps_unfused_path(monkeypatch: pytest.MonkeyPatch) -> None:

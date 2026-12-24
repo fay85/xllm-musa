@@ -28,7 +28,11 @@ from xllm.python_v2.model_executor.forward_context import (
 )
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
-from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
+from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
+    GdnMetadata,
+    InplaceVerifyGdnMetadataBuilder,
+)
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
 from xllm.python_v2.platforms.musa.execution_metadatas.pcp_metadata import PcpMetadata
 from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
@@ -760,6 +764,7 @@ class Qwen3_5DecoderLayer(nn.Module):
                     norm_in.eps,
                     keep_hidden=self.layer_type == "linear_attention",
                     skip_end_barrier=True,
+                    reuse_scratch=True,
                 )
                 if normalized_hidden is not None:
                     hidden = normalized_hidden
@@ -807,7 +812,12 @@ class Qwen3_5DecoderLayer(nn.Module):
                 and isinstance(self.mlp.gate_up_proj, MusaFP8ColumnParallelLinear)
             ):
                 quantized, scales, residual, _ = self._tp_norm.forward_quantized(
-                    hidden, residual, norm.weight, norm.eps, skip_end_barrier=can_defer_mlp
+                    hidden,
+                    residual,
+                    norm.weight,
+                    norm.eps,
+                    skip_end_barrier=can_defer_mlp,
+                    reuse_scratch=True,
                 )
                 mlp_quantized = True
             elif self._tp_norm.can_fuse(hidden):
@@ -1344,7 +1354,13 @@ class Qwen3_5ForCausalLM(PyModelBase):
     def can_execute_graph(self, inputs: ModelInput) -> bool:
         """Model operator constraints; MusaGraphRunner owns batch and capture policy."""
         metadata = inputs.metadata
-        return (inputs.positions.ndim == 1 or bool(self.cfg.rope_scaling_mrope_section)) and metadata is not None
+        return (
+            (inputs.positions.ndim == 1 or bool(self.cfg.rope_scaling_mrope_section))
+            and metadata is not None
+            and (
+                not isinstance(metadata, AttentionMetadataView) or InplaceVerifyGdnMetadataBuilder.can_capture(metadata)
+            )
+        )
 
     @torch.no_grad()
     def load_weights(
