@@ -21,6 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -37,6 +38,115 @@ constexpr int32_t kBf16PerVector = 8;
 constexpr int64_t kTargetBlocks = 512;
 constexpr int64_t kMinCols = 16384;
 constexpr int64_t kNoIndex = std::numeric_limits<int64_t>::max();
+constexpr int64_t kFastTargetBlocks = 1024;
+
+// Branchless order-preserving uint16_t key matching torch::argmax on BF16:
+// NaN (any sign/payload) -> 0xffff (ties keep lower index), -0.0 == +0.0 -> 0x8000.
+__device__ __forceinline__ uint16_t bf16_argmax_key(uint16_t u) {
+  uint32_t k = (u & 0x8000u) ? (~u & 0xffffu) : (u | 0x8000u);
+  k = ((u & 0x7fffu) > 0x7f80u) ? 0xffffu : k;
+  k = (u == 0x8000u) ? 0x8000u : k;
+  return static_cast<uint16_t>(k);
+}
+
+__device__ __forceinline__ uint64_t warp_max_packed_u64(uint64_t v) {
+#pragma unroll
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    const uint32_t lo = static_cast<uint32_t>(v);
+    const uint32_t hi = static_cast<uint32_t>(v >> 32);
+    const uint32_t olo = __shfl_down_sync(0xffffffffu, lo, off);
+    const uint32_t ohi = __shfl_down_sync(0xffffffffu, hi, off);
+    const uint64_t ov = (static_cast<uint64_t>(ohi) << 32) | olo;
+    if (ov > v) {
+      v = ov;
+    }
+  }
+  return v;
+}
+
+__global__ void __launch_bounds__(kThreads)
+    chunk_argmax_bf16_fast_kernel(const __mt_bfloat16* __restrict__ input,
+                                  int32_t cols,
+                                  int32_t chunk_vectors,
+                                  uint64_t* __restrict__ chunk_packed) {
+  __shared__ uint64_t warp_best[kThreads / 32];
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  const int32_t chunk = static_cast<int32_t>(blockIdx.x);
+  const int32_t vectors = cols >> 3;
+  const int32_t begin = chunk * chunk_vectors;
+  const int32_t end =
+      begin + chunk_vectors < vectors ? begin + chunk_vectors : vectors;
+  const uint4* row_input =
+      reinterpret_cast<const uint4*>(input + static_cast<int64_t>(row) * cols);
+  uint16_t best_key = 0u;
+  uint32_t best_idx = 0xffffffffu;
+  // Indices visited by each thread are strictly increasing, so strict '>' keeps
+  // the lowest index on ties.
+  for (int32_t vector = begin + static_cast<int32_t>(threadIdx.x);
+       vector < end;
+       vector += kThreads) {
+    const uint4 raw = row_input[vector];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+    const int32_t base = vector << 3;
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      const uint16_t k0 = bf16_argmax_key(static_cast<uint16_t>(words[i] & 0xffffu));
+      if (k0 > best_key) {
+        best_key = k0;
+        best_idx = static_cast<uint32_t>(base + 2 * i);
+      }
+      const uint16_t k1 = bf16_argmax_key(static_cast<uint16_t>(words[i] >> 16));
+      if (k1 > best_key) {
+        best_key = k1;
+        best_idx = static_cast<uint32_t>(base + 2 * i + 1);
+      }
+    }
+  }
+  uint64_t packed =
+      (static_cast<uint64_t>(best_key) << 32) | static_cast<uint32_t>(~best_idx);
+  packed = warp_max_packed_u64(packed);
+  if ((threadIdx.x & 31) == 0) {
+    warp_best[threadIdx.x >> 5] = packed;
+  }
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    uint64_t q = (threadIdx.x < (kThreads / 32)) ? warp_best[threadIdx.x] : 0ULL;
+    q = warp_max_packed_u64(q);
+    if (threadIdx.x == 0) {
+      chunk_packed[static_cast<int64_t>(row) * gridDim.x + chunk] = q;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+    merge_argmax_fast_kernel(const uint64_t* __restrict__ chunk_packed,
+                             int32_t chunks,
+                             const int64_t* __restrict__ column_ids,
+                             int64_t* __restrict__ output) {
+  __shared__ uint64_t warp_best[kThreads / 32];
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  uint64_t packed = (static_cast<int32_t>(threadIdx.x) < chunks)
+                        ? chunk_packed[static_cast<int64_t>(row) * chunks +
+                                       static_cast<int32_t>(threadIdx.x)]
+                        : 0ULL;
+  packed = warp_max_packed_u64(packed);
+  if ((threadIdx.x & 31) == 0) {
+    warp_best[threadIdx.x >> 5] = packed;
+  }
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    uint64_t q = (threadIdx.x < (kThreads / 32)) ? warp_best[threadIdx.x] : 0ULL;
+    q = warp_max_packed_u64(q);
+    if (threadIdx.x == 0) {
+      const uint32_t inv_idx = static_cast<uint32_t>(q);
+      const int64_t winner =
+          (inv_idx == 0u) ? kNoIndex : static_cast<int64_t>(~inv_idx);
+      output[row] =
+          (column_ids != nullptr && winner != kNoIndex) ? column_ids[winner]
+                                                        : winner;
+    }
+  }
+}
 
 // torch::argmax order: NaN ranks above every number and ties keep the lower
 // index.
@@ -273,34 +383,62 @@ torch::Tensor row_argmax(const torch::Tensor& input,
                                           input.sizes().end() - 1);
   torch::Tensor output =
       torch::empty(output_sizes, input.options().dtype(torch::kLong));
+  static const bool fast_argmax = []() {
+    const char* env = std::getenv("XLLM_MUSA_FAST_ARGMAX");
+    return env == nullptr || env[0] != '0';
+  }();
   const int64_t vectors = cols / kBf16PerVector;
-  const int64_t wanted_chunks =
-      std::clamp<int64_t>(kTargetBlocks / rows, 1, kThreads);
-  const int64_t chunk_vectors = (vectors + wanted_chunks - 1) / wanted_chunks;
-  const int64_t chunks = (vectors + chunk_vectors - 1) / chunk_vectors;
-  torch::Tensor chunk_values =
-      torch::empty({rows, chunks}, input.options().dtype(torch::kFloat));
-  torch::Tensor chunk_indices =
-      torch::empty({rows, chunks}, input.options().dtype(torch::kLong));
-
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  chunk_argmax_bf16_kernel<<<dim3(static_cast<uint32_t>(chunks),
-                                  static_cast<uint32_t>(rows)),
-                             kThreads,
-                             0,
-                             stream>>>(
-      reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
-      cols,
-      chunk_vectors,
-      chunk_values.data_ptr<float>(),
-      chunk_indices.data_ptr<int64_t>());
-  merge_argmax_kernel<<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
-      chunk_values.data_ptr<float>(),
-      chunk_indices.data_ptr<int64_t>(),
-      static_cast<int32_t>(chunks),
-      column_ids_ptr,
-      output.data_ptr<int64_t>());
+  if (fast_argmax && cols <= std::numeric_limits<int32_t>::max()) {
+    const int64_t wanted_chunks =
+        std::clamp<int64_t>(kFastTargetBlocks / rows, 1, kThreads);
+    const int64_t chunk_vectors = (vectors + wanted_chunks - 1) / wanted_chunks;
+    const int64_t chunks = (vectors + chunk_vectors - 1) / chunk_vectors;
+    torch::Tensor chunk_packed =
+        torch::empty({rows, chunks}, input.options().dtype(torch::kLong));
+    uint64_t* packed_ptr =
+        reinterpret_cast<uint64_t*>(chunk_packed.data_ptr<int64_t>());
+    chunk_argmax_bf16_fast_kernel<<<dim3(static_cast<uint32_t>(chunks),
+                                         static_cast<uint32_t>(rows)),
+                                    kThreads,
+                                    0,
+                                    stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
+        static_cast<int32_t>(cols),
+        static_cast<int32_t>(chunk_vectors),
+        packed_ptr);
+    merge_argmax_fast_kernel<<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+        packed_ptr,
+        static_cast<int32_t>(chunks),
+        column_ids_ptr,
+        output.data_ptr<int64_t>());
+  } else {
+    const int64_t wanted_chunks =
+        std::clamp<int64_t>(kTargetBlocks / rows, 1, kThreads);
+    const int64_t chunk_vectors = (vectors + wanted_chunks - 1) / wanted_chunks;
+    const int64_t chunks = (vectors + chunk_vectors - 1) / chunk_vectors;
+    torch::Tensor chunk_values =
+        torch::empty({rows, chunks}, input.options().dtype(torch::kFloat));
+    torch::Tensor chunk_indices =
+        torch::empty({rows, chunks}, input.options().dtype(torch::kLong));
+    chunk_argmax_bf16_kernel<<<dim3(static_cast<uint32_t>(chunks),
+                                    static_cast<uint32_t>(rows)),
+                               kThreads,
+                               0,
+                               stream>>>(
+        reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
+        cols,
+        chunk_vectors,
+        chunk_values.data_ptr<float>(),
+        chunk_indices.data_ptr<int64_t>());
+    merge_argmax_kernel<<<static_cast<uint32_t>(rows), kThreads, 0, stream>>>(
+        chunk_values.data_ptr<float>(),
+        chunk_indices.data_ptr<int64_t>(),
+        static_cast<int32_t>(chunks),
+        column_ids_ptr,
+        output.data_ptr<int64_t>());
+  }
   C10_CUDA_CHECK(cudaGetLastError());
   return output;
 }

@@ -159,9 +159,12 @@ class Sequence final {
            mrope_positions_.size(1) == static_cast<int64_t>(num_tokens_);
   }
 
-  // get token ids to count map
-  const std::unordered_map<int32_t, int32_t>& token_to_count_map() const {
-    return token_to_count_map_;
+  // Flat contiguous unique-token storage avoids per-step hash iteration.
+  const std::vector<int64_t>& unique_token_ids() const {
+    return unique_token_ids_;
+  }
+  const std::vector<int32_t>& unique_token_counts() const {
+    return unique_token_counts_;
   }
 
   // check if in prefill stage
@@ -673,8 +676,13 @@ class Sequence final {
   // number of tokens in the sequence
   size_t num_tokens_ = 0;
 
-  // the count of each token id
-  std::unordered_map<int32_t, int32_t> token_to_count_map_;
+  void set_unique_token_zero(int32_t token_id);
+  void add_unique_token_count(int32_t token_id, int32_t delta);
+
+  // Flat unique-token vectors indexed by token_to_unique_idx_.
+  std::vector<int64_t> unique_token_ids_;
+  std::vector<int32_t> unique_token_counts_;
+  std::unordered_map<int32_t, uint32_t> token_to_unique_idx_;
   bool need_unique_tokens_ = false;
 
   // the length of the prompt tokens

@@ -977,22 +977,13 @@ void BatchInputBuilder::handle_sampling_parameters(Sequence* sequence,
   state.sample_idxes.push_back(
       static_cast<int32_t>(state.selected_token_idxes.size() - 1));
 
-  // Process unique tokens
+  // Process unique tokens via flat contiguous storage on Sequence.
   if (need_unique_tokens_) {
-    const auto& seq_token_counts = sequence->token_to_count_map();
-    auto& ids = state.unique_token_ids_vec.emplace_back();
-    auto& counts = state.unique_token_counts_vec.emplace_back();
-
-    ids.reserve(seq_token_counts.size());
-    counts.reserve(seq_token_counts.size());
-
-    for (const auto& [token_id, count] : seq_token_counts) {
-      CHECK(count >= 0) << "token count should be greater than 0";
-      ids.push_back(token_id);
-      counts.push_back(count);
-    }
-
-    state.unique_token_lens_vec.push_back(static_cast<int32_t>(ids.size()));
+    const auto& seq_ids = sequence->unique_token_ids();
+    const auto& seq_counts = sequence->unique_token_counts();
+    state.unique_token_ids_vec.push_back(seq_ids);
+    state.unique_token_counts_vec.push_back(seq_counts);
+    state.unique_token_lens_vec.push_back(static_cast<int32_t>(seq_ids.size()));
   }
 }
 

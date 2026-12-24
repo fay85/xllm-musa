@@ -208,6 +208,29 @@ void apply_top_k_top_p(torch::Tensor& logits,
       std::tie(sorted, idx) =
           logits.topk(k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
     }
+    if (k <= 64 && fast_sampling_musa) {
+      auto [fused_vals, fused_probs] =
+          xllm::kernel::musa::apply_topk_temp_topp_window_musa(
+              sorted,
+              defer_temperatures ? temperatures : torch::Tensor(),
+              top_k,
+              top_p);
+      if (fused_vals.defined()) {
+        if (sample_window != nullptr && top_k.defined()) {
+          sample_window->values = fused_vals;
+          sample_window->indices = idx.to(torch::kLong);
+          sample_window->probs = fused_probs;
+          if (sample_window->skip_logits_scatter) {
+            return;
+          }
+        }
+        logits.fill_(ninf);
+        logits.scatter_(/*dim=*/-1,
+                        /*index=*/idx,
+                        /*src=*/fused_vals.to(logits.scalar_type()));
+        return;
+      }
+    }
     if (defer_temperatures) {
       auto t = temperatures.unsqueeze(1).to(torch::kFloat32);
       static thread_local torch::Tensor one_scalar_fp32;
@@ -248,6 +271,9 @@ void apply_top_k_top_p(torch::Tensor& logits,
     if (sample_window != nullptr && top_k.defined() && k <= 64) {
       sample_window->values = sorted;
       sample_window->indices = idx.to(torch::kLong);
+      if (sample_window->skip_logits_scatter) {
+        return;
+      }
     }
     logits.fill_(ninf);
     logits.scatter_(/*dim=*/-1,

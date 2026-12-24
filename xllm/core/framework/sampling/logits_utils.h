@@ -44,6 +44,8 @@ void apply_temperatures(torch::Tensor& logits,
 struct TopKSampleWindow {
   torch::Tensor values;   // [rows, k], logit dtype, masked with -inf
   torch::Tensor indices;  // [rows, k], int64 vocab ids
+  torch::Tensor probs;    // optional [rows, k] fp32 softmax(values)
+  bool skip_logits_scatter = false;  // caller guarantees dense logits are unread
 };
 
 void apply_top_k_top_p(torch::Tensor& logits,

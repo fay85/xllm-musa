@@ -152,7 +152,7 @@ void Sequence::init_onerec_sequence(
   tokens_.resize(capacity);
   for (size_t i = 0; i < num_prompt_tokens_; ++i) {
     tokens_[num_tokens_++] = sequence_params_.bos_token_id;
-    token_to_count_map_[sequence_params_.bos_token_id]++;
+    add_unique_token_count(sequence_params_.bos_token_id, 1);
   }
   volatile_num_prompt_tokens_ = num_prompt_tokens_;
   input_embedding_ = std::move(input_embedding);
@@ -307,14 +307,18 @@ Sequence::Sequence(size_t index,
   }
 
   // The prompt tokens were already copied into tokens_ above; only walk them
-  // again to seed the unique-token map when a penalty actually needs it.
+  // again to seed the unique-token storage when a penalty actually needs it.
   if (need_unique_tokens_) {
+    const size_t reserve_n = std::min<size_t>(prompt_token_ids.size(), 8192);
+    token_to_unique_idx_.reserve(reserve_n);
+    unique_token_ids_.reserve(reserve_n);
+    unique_token_counts_.reserve(reserve_n);
     for (const auto token_id : prompt_token_ids) {
-      token_to_count_map_[token_id] = 0;
+      set_unique_token_zero(token_id);
     }
   }
   // need one token to padding even dont need token count
-  token_to_count_map_[prompt_token_ids.back()] = 0;
+  set_unique_token_zero(prompt_token_ids.back());
   input_embedding_ = input_embedding;
   cur_generated_token_idx_ = num_prompt_tokens_;
 }
@@ -346,7 +350,9 @@ Sequence::Sequence(const Sequence& other, size_t index)
       output_embedding_(other.output_embedding_),
       mtp_bootstrap_embedding_(other.mtp_bootstrap_embedding_),
       num_tokens_(other.num_tokens_),
-      token_to_count_map_(other.token_to_count_map_),
+      unique_token_ids_(other.unique_token_ids_),
+      unique_token_counts_(other.unique_token_counts_),
+      token_to_unique_idx_(other.token_to_unique_idx_),
       num_prompt_tokens_(other.num_prompt_tokens_),
       block_hashes_by_stride_(other.block_hashes_by_stride_),
       hash_block_size_(other.hash_block_size_),
@@ -514,7 +520,7 @@ void Sequence::append_token(const Token& token) {
   // A real token was committed (overlap-fake placeholders returned above).
   ++generated_tokens_since_latency_;
   if (need_unique_tokens_) {
-    token_to_count_map_[token_id]++;
+    add_unique_token_count(token_id, 1);
   }
   // update logprobs if needed
   if (sequence_params_.sampling_param->logprobs) {
@@ -574,7 +580,7 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
   invalidate_block_hashes_from(cur_generated_token_idx_);
   invalidate_linear_state_hashes_from(cur_generated_token_idx_);
   if (need_unique_tokens_) {
-    token_to_count_map_[token_id]++;
+    add_unique_token_count(token_id, 1);
   }
   // update logprobs if needed
   if (sequence_params_.sampling_param->logprobs) {
@@ -589,6 +595,28 @@ void Sequence::update_last_step_token(const Token& token, size_t token_offset) {
   updated_since_last_beam_search_ = true;
 }
 
+void Sequence::set_unique_token_zero(int32_t token_id) {
+  auto [it, inserted] = token_to_unique_idx_.emplace(
+      token_id, static_cast<uint32_t>(unique_token_ids_.size()));
+  if (inserted) {
+    unique_token_ids_.push_back(static_cast<int64_t>(token_id));
+    unique_token_counts_.push_back(0);
+  } else {
+    unique_token_counts_[it->second] = 0;
+  }
+}
+
+void Sequence::add_unique_token_count(int32_t token_id, int32_t delta) {
+  auto [it, inserted] = token_to_unique_idx_.emplace(
+      token_id, static_cast<uint32_t>(unique_token_ids_.size()));
+  if (inserted) {
+    unique_token_ids_.push_back(static_cast<int64_t>(token_id));
+    unique_token_counts_.push_back(delta);
+  } else {
+    unique_token_counts_[it->second] += delta;
+  }
+}
+
 void Sequence::update_token(size_t index, const Token& token) {
   // TODO: not record in non-disagg pd mode.
   record_first_token(token);
@@ -601,8 +629,8 @@ void Sequence::update_token(size_t index, const Token& token) {
   invalidate_block_hashes_from(index);
   invalidate_linear_state_hashes_from(index);
   if (need_unique_tokens_) {
-    --token_to_count_map_[origin_token_id];
-    ++token_to_count_map_[token_id];
+    add_unique_token_count(origin_token_id, -1);
+    add_unique_token_count(token_id, 1);
   }
   // update logprobs if needed
   if (sequence_params_.sampling_param->logprobs) {

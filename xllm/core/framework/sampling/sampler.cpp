@@ -45,19 +45,35 @@ torch::Tensor Sampler::apply_logits_processors(
     const torch::Tensor& filter_mask) {
   const torch::Tensor& effective_filter_mask =
       filter_mask.defined() ? filter_mask : params.filter_mask;
-  // apply frequency and presence penalties
-  if (params.frequency_penalties.defined()) {
-    apply_frequency_presence_penalties(logits,
-                                       params.unique_token_ids,
-                                       params.unique_token_counts,
-                                       params.frequency_penalties,
-                                       params.presence_penalties);
+  bool penalties_applied = false;
+#if defined(USE_MUSA)
+  if (params.frequency_penalties.defined() ||
+      params.repetition_penalties.defined()) {
+    penalties_applied = xllm::kernel::musa::apply_penalties_fused_musa(
+        logits,
+        params.unique_token_ids,
+        params.unique_token_counts,
+        params.unique_token_ids_lens,
+        params.frequency_penalties,
+        params.presence_penalties,
+        params.repetition_penalties);
   }
+#endif
+  if (!penalties_applied) {
+    // apply frequency and presence penalties
+    if (params.frequency_penalties.defined()) {
+      apply_frequency_presence_penalties(logits,
+                                         params.unique_token_ids,
+                                         params.unique_token_counts,
+                                         params.frequency_penalties,
+                                         params.presence_penalties);
+    }
 
-  // apply repetition penalties
-  if (params.repetition_penalties.defined()) {
-    apply_repetition_penalties(
-        logits, params.unique_token_ids, params.repetition_penalties);
+    // apply repetition penalties
+    if (params.repetition_penalties.defined()) {
+      apply_repetition_penalties(
+          logits, params.unique_token_ids, params.repetition_penalties);
+    }
   }
 
   torch::Tensor sample_logits = logits;
@@ -262,8 +278,16 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
     return output;
   }
 
+  static const bool fast_sampling_musa = []() {
+    const char* env = std::getenv("XLLM_MUSA_FAST_SAMPLING");
+    return env == nullptr || env[0] != '0';
+  }();
   // apply temperatures, top-k and top-p
   TopKSampleWindow topk_window;
+  topk_window.skip_logits_scatter =
+      !params.logprobs && !params.return_probs && !use_sample_indices &&
+      !filter_mask.defined() && !params.filter_mask.defined() &&
+      (params.all_random_sample || fast_sampling_musa);
   apply_top_k_top_p(sample_logits,
                     sample_temperatures,
                     sample_top_k,
@@ -273,17 +297,16 @@ SampleOutput Sampler::forward(torch::Tensor& logits,
     logits.index_copy_(/*dim=*/0, params.sample_idxes, sample_logits);
   }
 
-  // top_k<=32 and no top_p: sample inside the window. Full-vocab softmax and
-  // cumsum only renormalize k finite logits. Scatter the window probs back so
-  // MTP rejection still sees a dense distribution.
-  static const bool fast_sampling_musa = []() {
-    const char* env = std::getenv("XLLM_MUSA_FAST_SAMPLING");
-    return env == nullptr || env[0] != '0';
-  }();
+  // top_k<=64: sample inside the window. Full-vocab softmax and cumsum only
+  // renormalize k finite logits. Skip dense fill_/scatter_ when caller uses
+  // sparse topk_values/topk_indices and does not need return_probs.
   if (topk_window.values.defined() && !params.logprobs &&
       (params.all_random_sample || fast_sampling_musa)) {
-    auto window_probs = torch::softmax(
-        topk_window.values, /*dim=*/-1, /*dtype=*/torch::kFloat32);
+    auto window_probs =
+        topk_window.probs.defined()
+            ? topk_window.probs
+            : torch::softmax(
+                  topk_window.values, /*dim=*/-1, /*dtype=*/torch::kFloat32);
     torch::Tensor next_tokens;
     if (params.all_random_sample) {
       auto picks = random_sample(window_probs);

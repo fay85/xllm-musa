@@ -233,14 +233,17 @@ void RecMultiRoundBatchInputBuilder::extract_tokens_and_positions(
     state.sampling_params.push_back(sequence->sampling_param());
 
     // Process unique tokens
-    const auto& seq_token_counts = sequence->token_to_count_map();
+    const auto& seq_ids = sequence->unique_token_ids();
+    const auto& seq_counts = sequence->unique_token_counts();
     auto& ids = state.unique_token_ids_vec.emplace_back();
     auto& counts = state.unique_token_counts_vec.emplace_back();
 
-    ids.reserve(seq_token_counts.size());
-    counts.reserve(seq_token_counts.size());
+    ids.reserve(seq_ids.size());
+    counts.reserve(seq_ids.size());
 
-    for (const auto& [tok_id, count] : seq_token_counts) {
+    for (size_t idx = 0; idx < seq_ids.size(); ++idx) {
+      const int32_t tok_id = static_cast<int32_t>(seq_ids[idx]);
+      const int32_t count = seq_counts[idx];
       const auto it = adjusted_token_to_count_map.find(tok_id);
       const auto adjust_count =
           (it != adjusted_token_to_count_map.end()) ? it->second : 0;

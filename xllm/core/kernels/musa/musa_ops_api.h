@@ -401,11 +401,31 @@ bool apply_token_bitmask_inplace_musa(torch::Tensor& logits,
                                       const torch::Tensor& bitmask,
                                       float disallowed_mask);
 
+// Applies frequency, presence, and repetition penalties in a single kernel
+// pass over valid unique token columns (`col < unique_token_lens[row]`).
+// Returns false if inputs are unsupported.
+bool apply_penalties_fused_musa(torch::Tensor& logits,
+                                const torch::Tensor& unique_token_ids,
+                                const torch::Tensor& unique_token_counts,
+                                const torch::Tensor& unique_token_lens,
+                                const torch::Tensor& frequency_penalties,
+                                const torch::Tensor& presence_penalties,
+                                const torch::Tensor& repetition_penalties);
+
 // Exact 2-stage radix top-k for contiguous 2-D BF16 logits [rows, vocab]
 // with 1 <= k <= 64 and vocab <= 262144. Returns {values_bf16, indices_i64}.
 std::pair<torch::Tensor, torch::Tensor> bf16_top_k_musa(
     const torch::Tensor& logits,
     int64_t top_k);
+
+// Fused post-top-k window transform (temperature + top_k + top_p + softmax)
+// for contiguous 2-D BF16/FP32 windows [rows, k] with 1 <= k <= 64.
+// Returns {masked_values_fp32, probs_fp32}, or empty tensors if unsupported.
+std::pair<torch::Tensor, torch::Tensor> apply_topk_temp_topp_window_musa(
+    const torch::Tensor& sorted_vals,
+    const torch::Tensor& temperatures,
+    const torch::Tensor& top_k,
+    const torch::Tensor& top_p);
 
 // torch::argmax over the last dim of large BF16 rows: int64 index of the first
 // maximal entry, where NaN ranks above every number. A row with several NaNs
