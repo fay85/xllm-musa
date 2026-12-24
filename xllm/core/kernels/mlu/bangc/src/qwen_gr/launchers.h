@@ -29,12 +29,6 @@ void launch_gr_norm(cnrtQueue_t queue,
                     bool shared_scale,
                     void* output,
                     int32_t core_count);
-void launch_gr_down_inject(cnrtQueue_t queue,
-                           const void* n,
-                           const void* packed,
-                           void* low,
-                           void* a,
-                           int64_t num_tokens);
 void launch_gr_mix(cnrtQueue_t queue,
                    int64_t rows,
                    int64_t streams,

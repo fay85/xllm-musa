@@ -34,6 +34,12 @@ enum class MegaGateScoring : int32_t {
   SOFTMAX = 1,
 };
 
+// Checks device capability and router gate geometry.
+bool supports_mega_gate(torch::Device device,
+                        int64_t hidden_size,
+                        int64_t num_total_experts,
+                        int64_t topk);
+
 // Checks device capability and the routed expert geometry.
 bool supports_mega_moe(torch::Device device,
                        int64_t hidden_size,
@@ -59,12 +65,6 @@ torch::Tensor mega_gate_forward(
     bool norm_topk_prob,
     float route_scale,
     bool quantized);
-
-// Checks device capability and router geometry for mega_gate_direct.
-bool supports_mega_gate(torch::Device device,
-                        int64_t hidden_size,
-                        int64_t num_experts,
-                        int64_t topk);
 
 // Direct routing keeps the original input and needs no AllGather payload.
 struct MegaGateRoutes {
@@ -116,7 +116,8 @@ torch::Tensor shared_expert_forward(
     const std::optional<torch::Tensor>& sh_input_smooth,
     const std::optional<torch::Tensor>& sh_act_smooth,
     const std::optional<torch::Tensor>& sh_gate_w,
-    bool quantized);
+    bool quantized,
+    bool concurrent_allreduce = false);
 
 struct MegaMoeForwardParams {
   // Local input tokens [T_local, D] BF16 (may have T_local == 0).

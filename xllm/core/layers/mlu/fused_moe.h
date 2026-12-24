@@ -84,6 +84,12 @@ class FusedMoEImpl : public torch::nn::Module {
     }
     return experts_->input_smooth().select(0, 0);
   }
+  bool are_experts_loaded() const { return experts_->are_weights_loaded(); }
+  void verify_shared_weights(const std::string& prefix) const {
+    if (shared_.mlp) {
+      shared_.mlp->verify_loaded_weights(prefix);
+    }
+  }
   // Each row carries H signed bytes followed by the four bytes of its FP32
   // scale.
   torch::Tensor pack_quantized_input(const torch::Tensor& rows,

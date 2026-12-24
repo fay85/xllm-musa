@@ -42,6 +42,8 @@ namespace layer {
 
 namespace {
 
+constexpr int64_t kQwen4MegaMoeMaxDirectRows = 16;
+
 struct TokenShard {
   int64_t offset;
   int64_t valid_rows;
@@ -325,12 +327,16 @@ torch::Tensor FusedMoEImpl::forward_quantized_experts(
 
 torch::Tensor FusedMoEImpl::forward_quantized_rows(const torch::Tensor& rows,
                                                    const RouteInfo& route) {
+  experts_->ensure_weights_verified();
+  if (experts_->can_fuse_quant_expand(rows, route.expert_id)) {
+    return experts_->forward(
+        rows, route, rows.scalar_type(), /*input_scale=*/std::nullopt);
+  }
   auto* replicas = replicated_group();
   if (replicas && replicas->world_size() > 1) {
     return forward_packed_input(
         pack_quantized_input(rows, replicas), route, rows.scalar_type());
   }
-  experts_->ensure_weights_verified();
   auto [values, scales] = experts_->quantize_rows(rows);
   return experts_->forward(values, route, rows.scalar_type(), scales);
 }
@@ -426,8 +432,18 @@ torch::Tensor FusedMoEImpl::forward_shared(const torch::Tensor& hidden_states) {
   if (!shared_.mlp) {
     return {};
   }
+  const int64_t num_rows =
+      hidden_size_ > 0 ? hidden_states.numel() / hidden_size_ : 0;
+  // In TP+EP AllReduce mode, mega_->forward_shared Union8 kernels serialize
+  // with large-batch CNCL Ring AllReduce (> 16). Launch the cluster-independent
+  // Union4 shared expert kernel so it overlaps concurrently with Ring
+  // AllReduce for both BF16 and W8A8 decode batches.
+  const bool overlap_allreduce =
+      is_qwen4_model_ && parallel_args_.dp_size() == 1 &&
+      parallel_args_.ep_size() > 1 && num_rows > kQwen4MegaMoeMaxDirectRows;
   if (mega_) {
-    return mega_->forward_shared(hidden_states, shared_);
+    return mega_->forward_shared(
+        hidden_states, shared_, /*concurrent_allreduce=*/overlap_allreduce);
   }
   return weight_shared_output(
       shared_, hidden_states, shared_.mlp(hidden_states));
@@ -449,7 +465,12 @@ std::optional<torch::Tensor> FusedMoEImpl::try_forward_direct(
   if (!mega_) {
     return std::nullopt;
   }
-  auto rows = hidden_states.reshape({-1, hidden_size_});
+  torch::Tensor rows = hidden_states.reshape({-1, hidden_size_});
+  if (is_qwen4_model_ && parallel_args_.dp_size() == 1 &&
+      parallel_args_.ep_size() > 1 &&
+      rows.size(0) > kQwen4MegaMoeMaxDirectRows) {
+    return std::nullopt;
+  }
   if (route) {
     check_route(rows, *route);
   }

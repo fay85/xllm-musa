@@ -28,6 +28,8 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
+#include "kernels/mlu/bangc/include/w8a8_linear.h"
+
 namespace xllm::kernel::mlu::bangc {
 namespace {
 
@@ -1032,6 +1034,166 @@ TEST_F(BangcGdnTest, MluGraphCaptureAndDynamicPaddingReplay) {
                 .max()
                 .item<float>(),
             0.0f);
+}
+
+TEST_F(BangcGdnTest, W8a8InprojAndRecurrenceQuantWithSlotConflict) {
+  constexpr int64_t kHidden = 2048, kHk = 8, kHv = 16, kBatch = 32;
+  constexpr int64_t kConvCh = (2 * kHk + kHv) * kHeadDim,
+                    kValSize = kHv * kHeadDim;
+  const auto f32_mlu =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device_);
+  const auto bf16_mlu =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device_);
+  const auto i64_mlu =
+      torch::TensorOptions().dtype(torch::kInt64).device(device_);
+  torch::manual_seed(20261222);
+
+  // 1. Fused W8A8 in_proj_qkvz + in_proj_ba for T=1 and T=20 (exercises mp==0).
+  const torch::Tensor w_qkvz =
+      torch::randint(-64, 64, {kConvCh + kValSize, kHidden}, torch::kInt32)
+          .to(torch::kInt8)
+          .to(device_)
+          .contiguous();
+  const torch::Tensor w_scale =
+      (torch::rand({kConvCh + kValSize}, torch::kFloat32) * 0.005f + 0.002f)
+          .to(device_);
+  const torch::Tensor in_smooth =
+      (torch::rand({kHidden}, torch::kFloat32) + 0.5f).to(device_);
+  const torch::Tensor w_ba =
+      (torch::randn({2 * kHv, kHidden}, torch::kFloat32) * 0.02f).to(bf16_mlu);
+  for (const int64_t rows : {1, 20}) {
+    SCOPED_TRACE(::testing::Message() << "inproj_rows=" << rows);
+    const torch::Tensor x =
+        (torch::randn({rows, kHidden}, torch::kFloat32) * 0.5f).to(bf16_mlu);
+    ASSERT_TRUE(supports_gdn_w8a8_inproj(x, w_qkvz, w_scale, in_smooth, w_ba));
+    auto [got_qkvz, got_ba] =
+        gdn_w8a8_inproj_forward(x, w_qkvz, w_scale, in_smooth, w_ba);
+    Sync();
+    const torch::Tensor x_sm =
+        x.cpu().to(torch::kFloat32) * in_smooth.cpu().unsqueeze(0);
+    const torch::Tensor x_sc =
+        std::get<0>(x_sm.abs().max(/*dim=*/1, /*keepdim=*/true)) / 127.0f;
+    const torch::Tensor ref_qkvz =
+        torch::matmul(torch::round(x_sm / x_sc).clamp(-127.0f, 127.0f),
+                      w_qkvz.cpu().to(torch::kFloat32).t()) *
+        x_sc * w_scale.cpu().unsqueeze(0);
+    const torch::Tensor ref_ba = torch::matmul(
+        x.cpu().to(torch::kFloat32), w_ba.cpu().to(torch::kFloat32).t());
+    EXPECT_LT(relative_l2_error(got_qkvz, ref_qkvz), 0.02);
+    EXPECT_LT(relative_l2_error(got_ba, ref_ba), 0.02);
+  }
+
+  // 2. Fused GDN decode recurrence + INT8 quant with cyclic slot conflict.
+  RawWeights raw = make_weights(kHidden, kHk, kHv, device_, /*seed=*/20261223);
+  GdnCommWeights packed = pack_gdn_recurrence_weights(raw.conv_w,
+                                                      raw.a_log,
+                                                      raw.dt_bias,
+                                                      raw.norm_w,
+                                                      kHidden,
+                                                      kHk,
+                                                      kHv,
+                                                      GdnGateType::SILU);
+  const torch::Tensor qkv =
+      (torch::randn({kBatch, kConvCh}, torch::kFloat32) * 0.25f).to(bf16_mlu);
+  const torch::Tensor z =
+      (torch::randn({kBatch, kValSize}, torch::kFloat32) * 0.25f).to(bf16_mlu);
+  const torch::Tensor b =
+      (torch::randn({kBatch, kHv}, torch::kFloat32) * 0.25f).to(bf16_mlu);
+  const torch::Tensor a =
+      (torch::randn({kBatch, kHv}, torch::kFloat32) * 0.25f).to(bf16_mlu);
+  const torch::Tensor out_smooth =
+      (torch::rand({kValSize}, torch::kFloat32) + 0.5f).to(f32_mlu);
+  std::vector<int64_t> rv(kBatch), wv(kBatch);
+  for (int64_t i = 0; i < kBatch; ++i) {
+    rv[i] = i + 1;
+    wv[i] = (i + 1) % kBatch + 1;
+  }
+  const torch::Tensor reads = torch::tensor(rv, i64_mlu),
+                      writes = torch::tensor(wv, i64_mlu);
+  torch::Tensor conv_ref =
+      (torch::randn({34, 3, kConvCh}, torch::kFloat32) * 0.2f).to(bf16_mlu);
+  torch::Tensor ssm_ref =
+      (torch::randn({34, kHv, kHeadDim, kHeadDim}, torch::kFloat32) * 0.1f)
+          .to(f32_mlu);
+  torch::Tensor conv_q = conv_ref.clone(), ssm_q = ssm_ref.clone();
+  GdnDecodePlan ref_plan, quant_plan;
+  const torch::Tensor ref_reads =
+      ref_plan.prepare(reads, writes, conv_ref, ssm_ref);
+  const torch::Tensor y_ref = gdn_recurrence_forward(qkv,
+                                                     z,
+                                                     b,
+                                                     a,
+                                                     packed,
+                                                     conv_ref,
+                                                     ssm_ref,
+                                                     writes,
+                                                     writes,
+                                                     std::nullopt,
+                                                     std::nullopt,
+                                                     std::nullopt,
+                                                     GdnPhase::DECODE,
+                                                     /*fixed_query=*/1,
+                                                     std::nullopt,
+                                                     ref_reads);
+  ASSERT_TRUE(supports_gdn_recurrence_quant(
+      packed, kBatch, GdnPhase::DECODE, /*fixed_query=*/1, out_smooth));
+  auto [eff_reads, conflict_flag] = quant_plan.prepare_inline(reads, writes);
+  auto [y_q, y_scale] = gdn_recurrence_quant_forward(qkv,
+                                                     z,
+                                                     b,
+                                                     a,
+                                                     packed,
+                                                     conv_q,
+                                                     ssm_q,
+                                                     writes,
+                                                     writes,
+                                                     std::nullopt,
+                                                     std::nullopt,
+                                                     out_smooth,
+                                                     eff_reads,
+                                                     conflict_flag);
+  Sync();
+  EXPECT_EQ(conflict_flag.cpu().item<int32_t>(), 1);
+  EXPECT_LT(relative_l2_error(conv_q, conv_ref), 1e-4);
+  EXPECT_LT(relative_l2_error(ssm_q, ssm_ref), 1e-4);
+  const torch::Tensor ref_sm =
+      y_ref.cpu().to(torch::kFloat32) * out_smooth.cpu().unsqueeze(0);
+  const torch::Tensor ref_scale =
+      std::get<0>(ref_sm.abs().max(/*dim=*/1)) / 127.0f;
+  const torch::Tensor ref_q =
+      torch::round(ref_sm / ref_scale.unsqueeze(1)).clamp(-127.0f, 127.0f);
+  EXPECT_TRUE(
+      torch::allclose(y_scale.cpu(), ref_scale, /*rtol=*/1e-2, /*atol=*/1e-4));
+  EXPECT_LT(relative_l2_error(
+                y_q.cpu().to(torch::kFloat32) * y_scale.cpu().unsqueeze(1),
+                ref_q * ref_scale.unsqueeze(1)),
+            0.01);
+
+  // 3. Fused W8A8 output linear (single-token and multi-token).
+  const torch::Tensor lin_w =
+      torch::randint(-120, 121, {256, kHidden}, torch::kInt8).to(device_);
+  const torch::Tensor lin_ws =
+      (torch::rand({256}, torch::kFloat32) * 0.02f + 0.005f).to(f32_mlu);
+  const torch::Tensor lin_sm =
+      (torch::rand({kHidden}, torch::kFloat32) + 0.5f).to(f32_mlu);
+  for (const int64_t rows : {1, 16}) {
+    SCOPED_TRACE(rows);
+    const torch::Tensor lx =
+        (torch::randn({rows, kHidden}, torch::kFloat32) * 0.5f).to(bf16_mlu);
+    ASSERT_TRUE(supports_w8a8_fused_linear(lx, lin_w, lin_ws, lin_sm));
+    const torch::Tensor got =
+        w8a8_fused_linear_forward(lx, lin_w, lin_ws, lin_sm);
+    Sync();
+    const torch::Tensor lx_sm =
+        lx.cpu().to(torch::kFloat32) * lin_sm.cpu().unsqueeze(0);
+    const torch::Tensor lx_sc =
+        std::get<0>(lx_sm.abs().max(/*dim=*/1, /*keepdim=*/true)) / 127.0f;
+    const torch::Tensor ref =
+        torch::matmul(torch::round(lx_sm / lx_sc).clamp(-127.0f, 127.0f),
+                      lin_w.cpu().to(torch::kFloat32).t()) *
+        lx_sc * lin_ws.cpu().unsqueeze(0);
+    EXPECT_LT(relative_l2_error(got, ref), 0.02);
+  }
 }
 
 }  // namespace

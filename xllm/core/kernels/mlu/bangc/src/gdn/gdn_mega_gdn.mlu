@@ -137,7 +137,12 @@ __mlu_func__ __attribute__((always_inline)) void mega_conv1d_silu_chunk_f32(
 // ============================================================================
 // KERNEL 1: 1-Kernel Mega-GDN Decode (h1: q4_dec_1x1, q38_dec_1x1)
 // ============================================================================
-template <int GATE_TYPE, bool IsT1 = false, bool SingleWave = false, bool WideD = false, typename IndexType>
+template <int GATE_TYPE,
+          bool IsT1 = false,
+          bool SingleWave = false,
+          bool WideD = false,
+          bool UseRawRm = false,
+          typename IndexType>
 __mlu_global__ void gdn_mega_dec_h1_kernel(
     bfloat16_t *__restrict__ out_final,
     bfloat16_t *__restrict__ residual_out,
@@ -154,6 +159,9 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
     const bfloat16_t *__restrict__ w_b_packed,
     const bfloat16_t *__restrict__ w_a_packed,
     const bfloat16_t *__restrict__ w_o_packed,
+    const bfloat16_t *__restrict__ w_qkvz_rm,
+    const bfloat16_t *__restrict__ w_ba_rm,
+    const bfloat16_t *__restrict__ w_o_rm,
     const IndexType *__restrict__ conv_indices,
     const IndexType *__restrict__ slots,
     const int32_t *__restrict__ accepted,
@@ -294,7 +302,7 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
   };
 
   // PHASE 1: GemmaRMSNorm+Residual + in_proj_all + overlapped Phase-2 prologue + __sync_all_ipu()!
-  run_ln_inproj_prologue<IsT1, WideD>(
+  run_ln_inproj_prologue<IsT1, WideD, UseRawRm>(
       reinterpret_cast<char *>(state_fp32),
       static_cast<int32_t>(sizeof(state_fp32)),
       reinterpret_cast<char *>(wram_pool),
@@ -304,7 +312,8 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
       x, residual, in_norm_w,
       w_qkvz_packed, w_b_packed, w_a_packed,
       B, D, N_qkvz, k_blk, eps, in_nw_f32, ba_combined,
-      issue_p2_meta_io0, issue_p2_job0_io0_and_finalize);
+      issue_p2_meta_io0, issue_p2_job0_io0_and_finalize,
+      w_qkvz_rm, w_ba_rm);
 
   // PHASE 2: GDN Decode (h1) — job_start's ssm_state + conv_cache + conv_w ALREADY IN FLIGHT on io0!
   bool tile0_prefetched = false;
@@ -422,11 +431,11 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
             pref_hv = nxt_job / B;
             pref_hk = pref_hv / group_size;
           } else if (can_w23) {
-            oproj_prefetch_w23_io0(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim);
+            oproj_prefetch_w23_io0<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
             w23_prefetched = true;
           }
         } else {
-          oproj_prefetch_w23_io0(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim);
+          oproj_prefetch_w23_io0<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
           w23_prefetched = true;
         }
 
@@ -533,7 +542,7 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
         }
         __sync_io0_io1_move_compute<false, false, false, true, false, true, false, false>();
         if (!has_next) {
-          oproj_prefetch_w01_io0(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim);
+          oproj_prefetch_w01_io0<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
           tile0_prefetched = true;
         }
         if (valid_slot) {
@@ -574,6 +583,13 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
           wait_io1_lock_mv(b, store_pending[b]);
         }
       }
+    } else if constexpr (WideD) {
+      if (can_w23) {
+        oproj_prefetch_w23_io0_sync<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
+        w23_prefetched = true;
+      }
+      oproj_prefetch_w01_io0<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
+      tile0_prefetched = true;
     }
     {
       bool final_io1 = false;
@@ -587,12 +603,12 @@ __mlu_global__ void gdn_mega_dec_h1_kernel(
 
   // PHASE 3: Fused 4-slot WRAM o_proj_local with W_o[0..3] ALREADY IN WRAM!
   // Note: For WideD=false, fast_t1 (IsT1=true) guarantees can_w23_host==true!
-  run_fused_oproj_epilogue<IsT1, IsT1, IsT1>(
+  run_fused_oproj_epilogue<IsT1, IsT1, (!WideD && IsT1), UseRawRm>(
       out_final, y_ws, w_o_packed,
       reinterpret_cast<float *>(g_mega_sram),
       reinterpret_cast<char *>(state_fp32),
       reinterpret_cast<char *>(wram_pool),
-      B, D, V_dim, tile0_prefetched, w23_prefetched);
+      B, D, V_dim, tile0_prefetched, w23_prefetched, w_o_rm);
 
   // Zero-read, race-free Q/K conv_cache writeback on io0 (overlapped with out_final store on io1!)
   if (__is_ipu()) {
@@ -3333,532 +3349,6 @@ __mlu_global__ void gdn_mega_ver2s_gh_kernel(
 }
 
 
-template <int GATE_TYPE, bool IsT1 = false, bool UseRawRm = false, typename IndexType>
-__mlu_global__ void gdn_mega_dec_h1_wide_kernel(
-    bfloat16_t *__restrict__ out_final,
-    bfloat16_t *__restrict__ residual_out,
-    bfloat16_t *__restrict__ qkvz_ws,
-    bfloat16_t *__restrict__ b_ws,
-    bfloat16_t *__restrict__ a_ws,
-    bfloat16_t *__restrict__ y_ws,
-    bfloat16_t *__restrict__ conv_cache,
-    float *__restrict__ state_cache,
-    const bfloat16_t *__restrict__ x,
-    const bfloat16_t *__restrict__ residual,
-    const void *__restrict__ in_norm_w,
-    const bfloat16_t *__restrict__ w_qkvz_packed,
-    const bfloat16_t *__restrict__ w_b_packed,
-    const bfloat16_t *__restrict__ w_a_packed,
-    const bfloat16_t *__restrict__ w_o_packed,
-    const bfloat16_t *__restrict__ w_qkvz_rm,
-    const bfloat16_t *__restrict__ w_ba_rm,
-    const bfloat16_t *__restrict__ w_o_rm,
-    const IndexType *__restrict__ conv_indices,
-    const IndexType *__restrict__ slots,
-    const int32_t *__restrict__ accepted,
-    const int8_t *__restrict__ initial,
-    const bfloat16_t *__restrict__ conv_w,
-    const void *__restrict__ A_log,
-    const void *__restrict__ dt_bias,
-    const void *__restrict__ norm_w,
-    int B_arg, int D, int Hk, int Hv, int k_blk,
-    float eps, int in_nw_f32, int ba_combined, int weight_dtype_flags,
-    int64_t conv_stride0, int64_t state_stride0, int64_t slots_stride0) {
-  constexpr int kInSlotBytes = 2 * kLtChunkF32;  // 64 KiB
-  constexpr int kMaxQkSave = 4;
-  constexpr bool SingleWave = false;
-  constexpr bool WideD = true;
-  const int B = IsT1 ? 1 : B_arg;
-  __wram__ float wram_pool[kWramBytes / sizeof(float)];
-  __nram__ float state_fp32[kMegaStoreBanks][kStateElems + 64];  // 385.5 KiB (reused by Phase 1 & 3!)
-  __nram__ bfloat16_t out_raw[kMegaStoreBanks][kDim];
-  __nram__ bfloat16_t conv_v_wr[kMegaStoreBanks][3 * kDim];
-  __nram__ bfloat16_t conv_qk_save[kMaxQkSave][6 * kDim];  // 6 KiB: race-free post-barrier Q/K conv_cache store!
-
-  __nram__ bfloat16_t win_q_raw[2][4 * kDim];
-  __nram__ bfloat16_t win_k_raw[2][4 * kDim];
-  __nram__ bfloat16_t win_v_raw[2][4 * kDim];
-  __nram__ bfloat16_t z_raw[2][kDim];
-  __nram__ bfloat16_t ga_raw[2][2];
-  __nram__ bfloat16_t gb_raw[2][2];
-  __nram__ bfloat16_t cw_raw[2][3 * 512];
-
-  __nram__ float cw_q[4 * kDim];
-  __nram__ float cw_k[4 * kDim];
-  __nram__ float cw_v[4 * kDim];
-
-  __nram__ float win_f32[4 * kDim];
-  __nram__ float qk_f32[2 * kDim];
-  __nram__ float qk_work[2 * kDim];
-  __nram__ float v_f32[kDim];
-  __nram__ float zg_f32[kDim];
-  __nram__ float proj[2 * kDim];
-  __nram__ float delta_div[kDim];
-  __nram__ float o_f32[kDim];
-  __nram__ float norms_buf[32];
-  __nram__ float dummy_nram[16];
-
-  __nram__ float norm_w_f32[kDim];
-  __nram__ float neg_exp_a_cache[64];
-  __nram__ float dt_bias_cache[64];
-  __nram__ bfloat16_t w_raw_prolog[256];
-  __nram__ IndexType cidx_cache[kMegaCachedReqs];
-  __nram__ IndexType wslot_cache[kMegaCachedReqs];
-  __nram__ int32_t acc_cache[kMegaCachedReqs];
-  __nram__ int8_t init_cache[kMegaCachedReqs];
-
-  const int C = (2 * Hk + Hv) * kDim;
-  const int V_dim = Hv * kDim;
-  const int N_qkvz = C + V_dim;
-  const int group_size = Hv / Hk;
-  const int64_t C_bytes = (int64_t)C * sizeof(bfloat16_t);
-  const int64_t qkv_stride = (int64_t)N_qkvz;
-  const int64_t z_stride = (int64_t)N_qkvz;
-  const int64_t b_stride = 64;
-  const int64_t a_stride = 64;
-  const bfloat16_t *const qkv = qkvz_ws;
-  const bfloat16_t *const z = qkvz_ws + C;
-  const bfloat16_t *const b_in = b_ws;
-  const bfloat16_t *const a_in = ba_combined ? (b_ws + Hv) : a_ws;
-
-  const int a_is_f32 = (weight_dtype_flags & GDN_WDTYPE_A_F32) != 0;
-  const int dt_is_f32 = (weight_dtype_flags & GDN_WDTYPE_DT_F32) != 0;
-  const int norm_is_f32 = (weight_dtype_flags & GDN_WDTYPE_NORM_F32) != 0;
-
-  if (__is_ipu()) {
-    dummy_nram[0] = 0.0f;
-  }
-
-  const int total_jobs = Hv * B;
-  const int job_start = SingleWave ? taskId : (__is_ipu() ? ((total_jobs * taskId) / taskDim) : 0);
-  const int job_end = SingleWave ? (taskId + 1) : (__is_ipu() ? ((total_jobs * (taskId + 1)) / taskDim) : 0);
-  const int my_waves = SingleWave ? 1 : (job_end - job_start);
-
-  char *const wram_base_c = reinterpret_cast<char *>(wram_pool);
-
-  auto get_meta = [&](int req, int64_t &cidx, int64_t &lslot, int64_t &wslot,
-                      int32_t &acc, bool &init_f) {
-    cidx = cidx_cache[req];
-    wslot = wslot_cache[req];
-    acc = acc_cache[req] - 1;
-    lslot = (acc <= 0 || wslot <= 0) ? wslot : __load_gdram(slots + (int64_t)req * slots_stride0 + acc);
-    init_f = (cidx > 0 && wslot > 0 && lslot > 0) && (init_cache[req] != 0);
-  };
-
-  auto issue_p2_meta_io0 = [&]() {
-    issue_weights_io0_async(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
-                            norm_w, A_log, dt_bias, Hv, norm_is_f32, a_is_f32, dt_is_f32);
-    __memcpy_io0_async(cidx_cache, conv_indices, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
-    __memcpy_io0_async(acc_cache, accepted, (size_t)B * sizeof(int32_t), GDRAM2NRAM);
-    __memcpy_io0_async(init_cache, initial, (size_t)B * sizeof(int8_t), GDRAM2NRAM);
-    if (slots_stride0 == 1) {
-      __memcpy_io0_async(wslot_cache, slots, (size_t)B * sizeof(IndexType), GDRAM2NRAM);
-    } else {
-      __memcpy_io0_async(wslot_cache, slots, sizeof(IndexType), GDRAM2NRAM,
-                         sizeof(IndexType), slots_stride0 * sizeof(IndexType), B - 1);
-    }
-  };
-
-  auto issue_p2_job0_io0_and_finalize = [&]() {
-    if (my_waves > 0) {
-      const int hv = job_start / B;
-      const int req = job_start - hv * B;
-      const int hk = hv / group_size;
-      const int q_ch = hk * kDim;
-      const int k_ch = (Hk + hk) * kDim;
-      const int v_ch = (2 * Hk + hv) * kDim;
-      int64_t cidx, lslot, wslot;
-      int32_t acc;
-      bool init_f;
-      get_meta(req, cidx, lslot, wslot, acc, init_f);
-      if (init_f) {
-        const float *src_s = state_cache + lslot * state_stride0 + (int64_t)hv * kStateElems;
-        load_state_map16_f32<1, kDim>(reinterpret_cast<float *>(wram_base_c), src_s);
-        const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
-        __memcpy_io0_async(win_q_raw[0], c_base + q_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
-                           kDim * sizeof(bfloat16_t), C_bytes, 2);
-        __memcpy_io0_async(win_k_raw[0], c_base + k_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
-                           kDim * sizeof(bfloat16_t), C_bytes, 2);
-        __memcpy_io0_async(win_v_raw[0], c_base + v_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
-                           kDim * sizeof(bfloat16_t), C_bytes, 2);
-      }
-      __memcpy_io0_async(cw_raw[0], conv_w + (int64_t)q_ch * 4,
-                         512 * sizeof(bfloat16_t), GDRAM2NRAM);
-      __memcpy_io0_async(cw_raw[0] + 512, conv_w + (int64_t)k_ch * 4,
-                         512 * sizeof(bfloat16_t), GDRAM2NRAM);
-      __memcpy_io0_async(cw_raw[0] + 1024, conv_w + (int64_t)v_ch * 4,
-                         512 * sizeof(bfloat16_t), GDRAM2NRAM);
-      mega_finalize_weights_f32(norm_w_f32, neg_exp_a_cache, dt_bias_cache, w_raw_prolog,
-                                hv, ((job_end - 1) / B) + 1,
-                                norm_is_f32, a_is_f32, dt_is_f32);
-    }
-  };
-
-  // PHASE 1: GemmaRMSNorm+Residual + in_proj_all + overlapped Phase-2 prologue + __sync_all_ipu()!
-  run_ln_inproj_prologue<IsT1, WideD, UseRawRm>(
-      reinterpret_cast<char *>(state_fp32),
-      static_cast<int32_t>(sizeof(state_fp32)),
-      reinterpret_cast<char *>(wram_pool),
-      reinterpret_cast<char *>(g_mega_sram),
-      dummy_nram,
-      qkvz_ws, b_ws, a_ws, residual_out,
-      x, residual, in_norm_w,
-      w_qkvz_packed, w_b_packed, w_a_packed,
-      B, D, N_qkvz, k_blk, eps, in_nw_f32, ba_combined,
-      issue_p2_meta_io0, issue_p2_job0_io0_and_finalize,
-      w_qkvz_rm, w_ba_rm);
-
-  // PHASE 2: GDN Decode (h1) — job_start's ssm_state + conv_cache + conv_w ALREADY IN FLIGHT on io0!
-  bool tile0_prefetched = false;
-  bool w23_prefetched = false;
-  const bool can_w23 = oproj_can_prefetch_w23(D, V_dim);
-  const bool inline_qk_ok = IsT1 || ((total_jobs + taskDim - 1) / taskDim <= kMaxQkSave);
-  int qk_save_n = 0;
-  int64_t qk_save_cidx[kMaxQkSave];
-  int qk_save_hk[kMaxQkSave];
-  if (__is_ipu()) {
-    float *const wram_k_outer = reinterpret_cast<float *>(wram_base_c + 2 * kInSlotBytes);
-    const bool need_state_locks = IsT1 ? false : (my_waves > kMegaStoreBanks);
-    bool store_pending[kMegaStoreBanks] = {};
-
-    if (my_waves > 0) {
-      auto prefetch_job = [&](int job, int bank, int prev_hv, int prev_hk) {
-        const int hv = job / B;
-        const int req = job - hv * B;
-        const int hk = hv / group_size;
-        const int q_ch = hk * kDim;
-        const int k_ch = (Hk + hk) * kDim;
-        const int v_ch = (2 * Hk + hv) * kDim;
-        int64_t cidx, lslot, wslot;
-        int32_t acc;
-        bool init_f;
-        get_meta(req, cidx, lslot, wslot, acc, init_f);
-        if (init_f) {
-          const float *src_s = state_cache + lslot * state_stride0 + (int64_t)hv * kStateElems;
-          load_state_map16_f32<1, kDim>(
-              reinterpret_cast<float *>(wram_base_c + bank * kInSlotBytes), src_s);
-          const bfloat16_t *c_base = conv_cache + cidx * conv_stride0 + (int64_t)acc * C;
-          __memcpy_io0_async(win_q_raw[bank], c_base + q_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
-                             kDim * sizeof(bfloat16_t), C_bytes, 2);
-          __memcpy_io0_async(win_k_raw[bank], c_base + k_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
-                             kDim * sizeof(bfloat16_t), C_bytes, 2);
-          __memcpy_io0_async(win_v_raw[bank], c_base + v_ch, kDim * sizeof(bfloat16_t), GDRAM2NRAM,
-                             kDim * sizeof(bfloat16_t), C_bytes, 2);
-        }
-        const bfloat16_t *qkv_row = qkv + (int64_t)req * qkv_stride;
-        __memcpy_io0_async(win_q_raw[bank] + 3 * kDim, qkv_row + q_ch,
-                           kDim * sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(win_k_raw[bank] + 3 * kDim, qkv_row + k_ch,
-                           kDim * sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(win_v_raw[bank] + 3 * kDim, qkv_row + v_ch,
-                           kDim * sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(z_raw[bank], z + (int64_t)req * z_stride + (int64_t)hv * kDim,
-                           kDim * sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(ga_raw[bank], a_in + (int64_t)req * a_stride + hv,
-                           sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(gb_raw[bank], b_in + (int64_t)req * b_stride + hv,
-                           sizeof(bfloat16_t), GDRAM2NRAM);
-        if (hk != prev_hk) {
-          __memcpy_io0_async(cw_raw[bank], conv_w + (int64_t)q_ch * 4,
-                             512 * sizeof(bfloat16_t), GDRAM2NRAM);
-          __memcpy_io0_async(cw_raw[bank] + 512, conv_w + (int64_t)k_ch * 4,
-                             512 * sizeof(bfloat16_t), GDRAM2NRAM);
-        }
-        if (hv != prev_hv) {
-          __memcpy_io0_async(cw_raw[bank] + 1024, conv_w + (int64_t)v_ch * 4,
-                             512 * sizeof(bfloat16_t), GDRAM2NRAM);
-        }
-      };
-
-      // Append ONLY tiny qkv/z/a/b for job_start (now visible in L2!) onto io0!
-      {
-        const int hv0 = job_start / B;
-        const int req0 = job_start - hv0 * B;
-        const int hk0 = hv0 / group_size;
-        const int q_ch = hk0 * kDim;
-        const int k_ch = (Hk + hk0) * kDim;
-        const int v_ch = (2 * Hk + hv0) * kDim;
-        const bfloat16_t *qkv_row = qkv + (int64_t)req0 * qkv_stride;
-        __memcpy_io0_async(win_q_raw[0] + 3 * kDim, qkv_row + q_ch,
-                           kDim * sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(win_k_raw[0] + 3 * kDim, qkv_row + k_ch,
-                           kDim * sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(win_v_raw[0] + 3 * kDim, qkv_row + v_ch,
-                           kDim * sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(z_raw[0], z + (int64_t)req0 * z_stride + (int64_t)hv0 * kDim,
-                           kDim * sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(ga_raw[0], a_in + (int64_t)req0 * a_stride + hv0,
-                           sizeof(bfloat16_t), GDRAM2NRAM);
-        __memcpy_io0_async(gb_raw[0], b_in + (int64_t)req0 * b_stride + hv0,
-                           sizeof(bfloat16_t), GDRAM2NRAM);
-      }
-
-      int io_bank = 0;
-      int st_rot = 0;
-      int pref_hv = job_start / B;
-      int pref_hk = pref_hv / group_size;
-      int unp_hv = -1, unp_hk = -1;
-      int qk_cached_hk = -1, qk_cached_req = -1;
-      float dot_cached = 0.0f;
-
-      for (int w = 0; w < my_waves; ++w) {
-        const int job = job_start + w;
-        const int hv = job / B;
-        const int req = job - hv * B;
-        const int hk = hv / group_size;
-        const int v_ch = (2 * Hk + hv) * kDim;
-        int64_t cidx, lslot, wslot;
-        int32_t acc;
-        bool init_f;
-        get_meta(req, cidx, lslot, wslot, acc, init_f);
-        const bool valid_slot = (cidx > 0 && wslot > 0 && lslot > 0);
-
-        const bool has_next = SingleWave ? false : (w + 1 < my_waves);
-        const int next_io = SingleWave ? 0 : (io_bank ^ 1);
-
-        __sync_io0_io1_move_compute<true, false, false, false, false, false, true, true>();
-        if constexpr (!SingleWave) {
-          if (has_next) {
-            const int nxt_job = job + 1;
-            prefetch_job(nxt_job, next_io, pref_hv, pref_hk);
-            pref_hv = nxt_job / B;
-            pref_hk = pref_hv / group_size;
-          } else if (can_w23) {
-            oproj_prefetch_w23_io0<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
-            w23_prefetched = true;
-          }
-        } else {
-          oproj_prefetch_w23_io0<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
-          w23_prefetched = true;
-        }
-
-        if (hk != unp_hk) {
-          unp_hk = hk;
-          unpack_conv_w_128x4(cw_q, cw_raw[io_bank], win_f32);
-          unpack_conv_w_128x4(cw_k, cw_raw[io_bank] + 512, win_f32);
-        }
-        if (hv != unp_hv) {
-          unp_hv = hv;
-          unpack_conv_w_128x4(cw_v, cw_raw[io_bank] + 1024, win_f32);
-        }
-
-        const int cur_b = st_rot;
-        st_rot = (cur_b + 1 == kMegaStoreBanks) ? 0 : (cur_b + 1);
-        float *const s_cur = state_fp32[cur_b];
-        bfloat16_t *const out_cur = out_raw[cur_b];
-        bfloat16_t *const cv_cur = conv_v_wr[cur_b];
-
-        const float *const wram_cur =
-            reinterpret_cast<const float *>(wram_base_c + io_bank * kInSlotBytes);
-        if (need_state_locks) wait_io1_lock_mv(cur_b, store_pending[cur_b]);
-        if (init_f) {
-          unpack_state_map16_f32<kDim>(s_cur, wram_cur);
-        }
-
-        if (!init_f) {
-          __bang_write_value(win_q_raw[io_bank], 3 * kDim, (bfloat16_t)0.0f);
-          __bang_write_value(win_k_raw[io_bank], 3 * kDim, (bfloat16_t)0.0f);
-          __bang_write_value(win_v_raw[io_bank], 3 * kDim, (bfloat16_t)0.0f);
-        }
-
-        const bool same_qk = SingleWave ? false : (init_f && (hk == qk_cached_hk) && (req == qk_cached_req));
-        float dot_val;
-        if (same_qk) {
-          dot_val = dot_cached;
-        } else {
-          mega_conv1d_chunk_only_f32(qk_f32, win_q_raw[io_bank], cw_q, win_f32, 1, kDim);
-          mega_conv1d_chunk_only_f32(qk_f32 + kDim, win_k_raw[io_bank], cw_k, win_f32, 1, kDim);
-          vec_silu_fast_f32(qk_f32, qk_f32, win_f32, 2 * kDim);
-          __bang_mul(qk_work, qk_f32, qk_f32, 2 * kDim);
-          row_sums_f32(norms_buf, qk_work, 2, kDim);
-          __bang_add_scalar(norms_buf, norms_buf, GDN_EPS, 16);
-          __bang_rsqrt(norms_buf, norms_buf, 16);
-          __sync_compute();
-          __bang_mul_scalar(qk_f32, qk_f32, GDN_INV_SQRT_128 * __load_nram(norms_buf), kDim);
-          __bang_mul_scalar(qk_f32 + kDim, qk_f32 + kDim, __load_nram(norms_buf + 1), kDim);
-          __bang_mul(qk_work, qk_f32, qk_f32 + kDim, kDim);
-          row_sums_f32(norms_buf + 2, qk_work, 1, kDim);
-
-          __sync_io0_io1_move_compute<false, false, false, true, false, false, true, false>();
-          __bang_load_matrix_async(wram_k_outer, qk_f32 + kDim, NRAM2WRAM, kDim, 1, sizeof(float), false);
-        }
-        conv1d_silu_1tok_f32(v_f32, win_v_raw[io_bank], cw_v, win_f32, qk_work);
-        __bang_bfloat162float(zg_f32, z_raw[io_bank], kDim);
-        vec_output_gate_fast_f32<GATE_TYPE>(zg_f32, zg_f32, win_f32, kDim);
-        __bang_mul(zg_f32, zg_f32, norm_w_f32, kDim);
-
-        float decay, inv_decay, beta;
-        compute_gates_with_inv_592(decay, inv_decay, beta, __load_nram(ga_raw[io_bank]),
-                                   __load_nram(gb_raw[io_bank]),
-                                   dt_bias_cache[hv], neg_exp_a_cache[hv]);
-        if (!same_qk) {
-          __sync_compute();
-          dot_val = __load_nram(norms_buf + 2);
-          dot_cached = dot_val;
-          qk_cached_hk = hk;
-          qk_cached_req = req;
-        }
-
-        float *const delta = proj + kDim;
-        const bool normal_decay = (decay > 1e-3f);
-        if (__builtin_expect(init_f, 1)) {
-          conv_mul_scalar_f32(proj, qk_f32, wram_cur, decay, 2, kDim, kDim);
-          __bang_fusion(FUSION_FSM, delta, v_f32, delta, beta, kDim, kDim);
-          if (__builtin_expect(normal_decay, 1)) {
-            __bang_mul_scalar(delta_div, delta, inv_decay, kDim);
-          }
-        }
-        __sync_io0_io1_move_compute<false, false, true, false, false, false, false, true>();
-        __bang_move(cv_cur, win_v_raw[io_bank] + kDim, 3 * kDim * sizeof(bfloat16_t));
-        if (valid_slot && inline_qk_ok && (hv == hk * group_size)) {
-          __bang_move(conv_qk_save[qk_save_n], win_q_raw[io_bank] + kDim, 3 * kDim * sizeof(bfloat16_t));
-          __bang_move(conv_qk_save[qk_save_n] + 3 * kDim, win_k_raw[io_bank] + kDim, 3 * kDim * sizeof(bfloat16_t));
-          qk_save_cidx[qk_save_n] = cidx;
-          qk_save_hk[qk_save_n] = hk;
-          ++qk_save_n;
-        }
-        if (has_next) {
-          __sync_io0_io1_move_compute<false, false, true, true, true, false, false, false>();
-        }
-        if (__builtin_expect(init_f, 1)) {
-          if (__builtin_expect(normal_decay, 1)) {
-            conv_outer_add_mul_f32(s_cur, delta_div, wram_k_outer, kDim, s_cur, decay);
-          } else if (decay > 1e-12f) {
-            __bang_mul_scalar(delta_div, delta, 1.0f / decay, kDim);
-            conv_outer_add_mul_f32(s_cur, delta_div, wram_k_outer, kDim, s_cur, decay);
-          } else {
-            conv_outer_only_f32(s_cur, delta, wram_k_outer, kDim);
-          }
-        } else {
-          __bang_mul_scalar(delta_div, v_f32, beta, kDim);
-          conv_outer_only_f32(s_cur, delta_div, wram_k_outer, kDim);
-        }
-        __sync_io0_io1_move_compute<false, false, false, true, false, true, false, false>();
-        if (!has_next) {
-          oproj_prefetch_w01_io0<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
-          tile0_prefetched = true;
-        }
-        if (valid_slot) {
-          __memcpy_io1_async(state_cache + wslot * state_stride0 + (int64_t)hv * kStateElems,
-                             s_cur, kStateElems * sizeof(float), NRAM2GDRAM);
-          __memcpy_io1_async(conv_cache + cidx * conv_stride0 + v_ch,
-                             cv_cur, kDim * sizeof(bfloat16_t), NRAM2GDRAM,
-                             C_bytes, kDim * sizeof(bfloat16_t), 2);
-        }
-        if (__builtin_expect(init_f, 1)) {
-          __bang_fusion(FUSION_FMA, o_f32, delta, dot_val, proj, kDim, kDim);
-        } else {
-          __bang_mul_scalar(o_f32, delta_div, dot_val, kDim);
-        }
-
-        __bang_square(qk_work, o_f32, kDim);
-        row_sums_f32(norms_buf + 16, qk_work, 1, kDim);
-        __bang_fusion(FUSION_FMA, norms_buf + 16, norms_buf + 16, 1.0f / 128.0f, GDN_EPS, 16);
-        __bang_rsqrt(norms_buf + 16, norms_buf + 16, 16);
-        __sync_compute();
-        __bang_mul_scalar(o_f32, o_f32, __load_nram(norms_buf + 16), kDim);
-        __bang_mul(o_f32, o_f32, zg_f32, kDim);
-        if (valid_slot) {
-          __bang_float2bfloat16_rn(out_cur, o_f32, kDim);
-        } else {
-          __bang_write_value(out_cur, kDim, (bfloat16_t)0.0f);
-        }
-        __sync_io0_io1_move_compute<false, false, false, true, false, true, false, false>();
-        __memcpy_io1_async(y_ws + ((int64_t)req * Hv + hv) * kDim,
-                           out_cur, kDim * sizeof(bfloat16_t), NRAM2GDRAM);
-        if (need_state_locks) mark_io1_lock(cur_b, store_pending[cur_b]);
-
-        io_bank = next_io;
-      }
-
-      if (need_state_locks) {
-        for (int b = 0; b < kMegaStoreBanks; ++b) {
-          wait_io1_lock_mv(b, store_pending[b]);
-        }
-      }
-    } else {
-      if (can_w23) {
-        oproj_prefetch_w23_io0_sync<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
-        w23_prefetched = true;
-      }
-      oproj_prefetch_w01_io0<UseRawRm>(reinterpret_cast<char *>(wram_pool), w_o_packed, D, V_dim, w_o_rm);
-      tile0_prefetched = true;
-    }
-    {
-      bool final_io1 = false;
-      mark_io1_lock(15, final_io1);
-      wait_io1_lock_mv(15, final_io1);
-      __memcpy_async(dummy_nram + 8, dummy_nram, 32, NRAM2NRAM);
-      __sync_move();
-    }
-    __sync_all_ipu();
-  }
-
-  // PHASE 3: Fused 4-slot WRAM o_proj_local with W_o[0..3] ALREADY IN WRAM!
-  run_fused_oproj_epilogue<IsT1, IsT1, false, UseRawRm>(
-      out_final, y_ws, w_o_packed,
-      reinterpret_cast<float *>(g_mega_sram),
-      reinterpret_cast<char *>(state_fp32),
-      reinterpret_cast<char *>(wram_pool),
-      B, D, V_dim, tile0_prefetched, w23_prefetched, w_o_rm);
-
-  // Zero-read, race-free Q/K conv_cache writeback on io0 (overlapped with out_final store on io1!)
-  if (__is_ipu()) {
-    if (inline_qk_ok) {
-      for (int q = 0; q < qk_save_n; ++q) {
-        bfloat16_t *conv_base = conv_cache + qk_save_cidx[q] * conv_stride0;
-        const int q_ch = qk_save_hk[q] * kDim;
-        const int k_ch = (Hk + qk_save_hk[q]) * kDim;
-        __memcpy_io0_async(conv_base + q_ch, conv_qk_save[q],
-                           kDim * sizeof(bfloat16_t), NRAM2GDRAM,
-                           C_bytes, kDim * sizeof(bfloat16_t), 2);
-        __memcpy_io0_async(conv_base + k_ch, conv_qk_save[q] + 3 * kDim,
-                           kDim * sizeof(bfloat16_t), NRAM2GDRAM,
-                           C_bytes, kDim * sizeof(bfloat16_t), 2);
-      }
-    } else if constexpr (!IsT1) {
-      const int qk_ch = 2 * Hk * kDim;
-      const int chunks_per_req = (taskDim + B - 1) / B;
-      const int num_128 = 2 * Hk;
-      int blocks_per_chunk = (num_128 + chunks_per_req - 1) / chunks_per_req;
-      if (blocks_per_chunk < 1) blocks_per_chunk = 1;
-      int chunk_w = blocks_per_chunk * kDim;
-      if (chunk_w > 8192) chunk_w = 8192;
-      const int cpr = (qk_ch + chunk_w - 1) / chunk_w;
-      const int total_qk_tasks = B * cpr;
-      bfloat16_t *const qk_buf = reinterpret_cast<bfloat16_t *>(state_fp32[kMegaStoreBanks - 1]);
-      for (int idx = taskId; idx < total_qk_tasks; idx += taskDim) {
-        const int req = idx / cpr;
-        const int ck = idx - req * cpr;
-        const int ch_off = ck * chunk_w;
-        const int w = (ch_off + chunk_w <= qk_ch) ? chunk_w : (qk_ch - ch_off);
-        const size_t row_bytes = (size_t)w * sizeof(bfloat16_t);
-        const int64_t cidx = cidx_cache[req];
-        if (cidx <= 0) continue;
-        const int32_t acc = acc_cache[req] - 1;
-        const bool init_f = (init_cache[req] != 0);
-        bfloat16_t *conv_base = conv_cache + cidx * conv_stride0 + ch_off;
-        if (init_f) {
-          __memcpy_io0_async(qk_buf, conv_base + (int64_t)(acc + 1) * C, row_bytes, GDRAM2NRAM,
-                             row_bytes, C_bytes, 1);
-        } else {
-          __bang_write_value(qk_buf, 2 * w, (bfloat16_t)0.0f);
-          __sync_compute();
-        }
-        __memcpy_io0_async(qk_buf + 2 * w, qkv + (int64_t)req * qkv_stride + ch_off,
-                           row_bytes, GDRAM2NRAM);
-        __sync_io0_io1_move_compute<true, false, false, false, false, true, false, false>();
-        __memcpy_io1_async(conv_base, qk_buf, row_bytes, NRAM2GDRAM, C_bytes, row_bytes, 2);
-        if (idx + taskDim < total_qk_tasks) {
-          __sync_io0_io1_move_compute<false, true, false, false, true, false, false, true>();
-        }
-      }
-    }
-    __sync_io();
-  }
-}
-
-
 template <int GATE_TYPE, bool UseRawRm = false, int StepChunk = kMegaVerStepChunk, typename IndexType>
 __mlu_global__ void gdn_mega_ver_h1_wide_kernel(
     bfloat16_t *__restrict__ out_final,
@@ -4737,38 +4227,23 @@ extern "C" bool try_launch_gdn_mega_dec_592(
     return true;
   }
 
-  auto launch_h1 = [&](auto gate_tag, auto t1_tag, auto sw_tag) {
+  auto launch_h1 = [&](auto gate_tag, auto t1_tag, auto sw_tag, auto wide_tag, auto raw_tag) {
     constexpr int kGate = decltype(gate_tag)::value;
     constexpr bool kT1 = decltype(t1_tag)::value;
     constexpr bool kSw = decltype(sw_tag)::value;
-    dispatch_mega_indices(indices_i32, conv_indices, slots, [&](const auto* conv_ids, const auto* slot_ids) {
-      gdn_mega_dec_h1_kernel<kGate, kT1, kSw, false><<<dim, ft, queue>>>(
-          (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
-          (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
-          (bfloat16_t *)conv_cache, (float *)state_cache,
-          (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
-          (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
-          (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
-          conv_ids, slot_ids,
-          (const int32_t *)accepted, (const int8_t *)initial,
-          (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
-          B, D, Hk, Hv, k_blk, eps, in_nw_f32, ba_combined, weight_dtype_flags,
-          conv_stride0, state_stride0, slots_stride0);
-    });
-  };
-  auto launch_h1_wide = [&](auto gate_tag, auto t1_tag, auto raw_tag) {
-    constexpr int kGate = decltype(gate_tag)::value;
-    constexpr bool kT1 = decltype(t1_tag)::value;
+    constexpr bool kWide = decltype(wide_tag)::value;
     constexpr bool kRaw = decltype(raw_tag)::value;
     dispatch_mega_indices(indices_i32, conv_indices, slots, [&](const auto* conv_ids, const auto* slot_ids) {
-      gdn_mega_dec_h1_wide_kernel<kGate, kT1, kRaw><<<dim, ft, queue>>>(
+      gdn_mega_dec_h1_kernel<kGate, kT1, kSw, kWide, kRaw><<<dim, ft, queue>>>(
           (bfloat16_t *)out_final, (bfloat16_t *)residual_out,
           (bfloat16_t *)qkvz_ws, (bfloat16_t *)b_ws, (bfloat16_t *)a_ws, (bfloat16_t *)y_ws,
           (bfloat16_t *)conv_cache, (float *)state_cache,
           (const bfloat16_t *)x, (const bfloat16_t *)residual, in_norm_w,
           (const bfloat16_t *)w_qkvz_packed, (const bfloat16_t *)w_b_packed,
           (const bfloat16_t *)w_a_packed, (const bfloat16_t *)w_o_packed,
-          use_raw_rm ? (const bfloat16_t *)w_qkvz_rm : nullptr, (const bfloat16_t *)w_ba_rm, (const bfloat16_t *)w_o_rm,
+          kRaw ? (const bfloat16_t *)w_qkvz_rm : nullptr,
+          kRaw ? (const bfloat16_t *)w_ba_rm : nullptr,
+          kRaw ? (const bfloat16_t *)w_o_rm : nullptr,
           conv_ids, slot_ids,
           (const int32_t *)accepted, (const int8_t *)initial,
           (const bfloat16_t *)conv_w, A_log, dt_bias, norm_w,
@@ -4778,18 +4253,18 @@ extern "C" bool try_launch_gdn_mega_dec_592(
   };
   if (!need_wide_d) {
     if (output_gate_type == GDN_GATE_SILU) {
-      if (single_wave)  launch_h1(std::integral_constant<int, GDN_GATE_SILU>{}, std::true_type{}, std::true_type{});
-      else if (fast_t1) launch_h1(std::integral_constant<int, GDN_GATE_SILU>{}, std::true_type{}, std::false_type{});
-      else              launch_h1(std::integral_constant<int, GDN_GATE_SILU>{}, std::false_type{}, std::false_type{});
+      if (single_wave)  launch_h1(std::integral_constant<int, GDN_GATE_SILU>{}, std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+      else if (fast_t1) launch_h1(std::integral_constant<int, GDN_GATE_SILU>{}, std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+      else              launch_h1(std::integral_constant<int, GDN_GATE_SILU>{}, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{});
     } else {
-      if (single_wave)  launch_h1(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::true_type{}, std::true_type{});
-      else if (fast_t1) launch_h1(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::true_type{}, std::false_type{});
-      else              launch_h1(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::false_type{}, std::false_type{});
+      if (single_wave)  launch_h1(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+      else if (fast_t1) launch_h1(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+      else              launch_h1(std::integral_constant<int, GDN_GATE_SIGMOID>{}, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{});
     }
   } else {
     auto dispatch_raw = [&](auto gate_tag, auto t1_tag) {
-      if (!use_raw_rm) launch_h1_wide(gate_tag, t1_tag, std::false_type{});
-      else             launch_h1_wide(gate_tag, t1_tag, std::true_type{});
+      if (!use_raw_rm) launch_h1(gate_tag, t1_tag, std::false_type{}, std::true_type{}, std::false_type{});
+      else             launch_h1(gate_tag, t1_tag, std::false_type{}, std::true_type{}, std::true_type{});
     };
     if (output_gate_type == GDN_GATE_SILU) {
       if (fast_t1) dispatch_raw(std::integral_constant<int, GDN_GATE_SILU>{}, std::true_type{});

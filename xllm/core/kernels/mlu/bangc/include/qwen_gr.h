@@ -23,13 +23,6 @@ torch::Tensor gr_group_norm(const torch::Tensor& x,
                             int64_t streams,
                             double eps);
 
-// Returns an undefined tensor outside the supported BF16 MLU weight shapes.
-torch::Tensor pack_gr_down_inject(const torch::Tensor& down,
-                                  const torch::Tensor& inject);
-std::tuple<torch::Tensor, torch::Tensor> gr_down_inject(
-    const torch::Tensor& normed,
-    const torch::Tensor& packed);
-
 // The up projection is retained by the caller. Sigmoid and product both
 // preserve the original BF16 rounding boundaries before the stream mean.
 torch::Tensor gr_mix(const torch::Tensor& normed,

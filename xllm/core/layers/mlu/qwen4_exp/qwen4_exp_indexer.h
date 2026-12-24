@@ -53,11 +53,7 @@ class Qwen4ExpIndexerImpl final : public torch::nn::Module {
                               const torch::Tensor& sin) const;
   void load_state_dict(const StateDict& dict);
   void verify_loaded_weights(const std::string& prefix) const;
-  const torch::Tensor& query_norm_weight() const { return q_norm_weight_; }
   const torch::Tensor& key_norm_weight() const { return k_norm_weight_; }
-  const torch::Tensor& key_norm_bf16_weight() const {
-    return k_norm_weight_bf16_;
-  }
   const qwen4_exp::GroupedNorm& key_norm() const { return k_norm_; }
   const torch::Tensor& projection_weight() const { return qk_weight_; }
   const qwen4_exp::GroupedNorm& query_norm() const { return q_norm_; }
@@ -66,7 +62,7 @@ class Qwen4ExpIndexerImpl final : public torch::nn::Module {
   qwen4_exp::GroupedNorm q_norm_, k_norm_;
   ModelArgs args_;
   torch::TensorOptions options_;
-  torch::Tensor qk_weight_, q_norm_weight_, k_norm_weight_, k_norm_weight_bf16_;
+  torch::Tensor qk_weight_, q_norm_weight_, k_norm_weight_;
 };
 TORCH_MODULE(Qwen4ExpIndexer);
 }  // namespace xllm::layer

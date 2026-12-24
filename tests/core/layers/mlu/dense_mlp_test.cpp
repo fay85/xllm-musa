@@ -26,6 +26,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 
+#include "framework/lora/lora_context.h"
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
@@ -228,6 +229,77 @@ TEST_F(DenseMLPTest, SharedExpertSmoothQuantHonorsModelLimit) {
 
 TEST_F(DenseMLPTest, SmoothQuantSharedExpertWithoutDownSmooth) {
   verify_shared_expert(quant_args_, /*down_smooth=*/false);
+}
+
+TEST_F(DenseMLPTest, CompressedW8A8SharedExpertWeightsRequiresSmooth) {
+  constexpr int64_t kHidden = 128;
+  constexpr int64_t kIntermediate = 256;
+  for (const bool with_smooth : {false, true}) {
+    SCOPED_TRACE(with_smooth ? "with_smooth" : "without_smooth");
+    QuantArgs quant;
+    quant.quant_method() = "compressed-tensors";
+    quant.bits() = 8;
+    quant.is_sym() = true;
+    quant.is_compressed_tensors_w8a8_dynamic() = true;
+    quant.preserve_smooth() = with_smooth;
+    MluDenseMLP mlp(kHidden,
+                    kIntermediate,
+                    /*is_gated=*/true,
+                    /*has_bias=*/false,
+                    "silu",
+                    /*enable_result_reduction=*/false,
+                    quant,
+                    parallel_args_.tp_group_,
+                    options_,
+                    "",
+                    /*swiglu_limit=*/0.0,
+                    /*apply_fc1_sequence_parallel=*/false,
+                    /*shared_expert=*/true);
+    std::unordered_map<std::string, torch::Tensor> weights;
+    for (const std::pair<const char*, float>& spec :
+         {std::pair{"gate_proj.", 0.25f},
+          std::pair{"up_proj.", 0.5f},
+          std::pair{"down_proj.", 0.75f}}) {
+      const std::string name(spec.first);
+      const bool down = name == "down_proj.";
+      const int64_t in = down ? kIntermediate : kHidden;
+      const int64_t out = down ? kHidden : kIntermediate;
+      weights[name + "weight"] =
+          torch::ones({out, in}, options_.dtype(torch::kInt8));
+      weights[name + "weight_scale"] =
+          torch::full({out, 1}, spec.second, options_.dtype(torch::kFloat32));
+      if (with_smooth) {
+        weights[name + "smooth"] =
+            torch::ones({in}, options_.dtype(torch::kFloat32));
+      }
+    }
+    mlp->load_state_dict(StateDict(std::move(weights)));
+    const auto packed = mlp->shared_expert_weights(/*quantized=*/true);
+    EXPECT_EQ(packed.has_value(), with_smooth);
+    if (with_smooth) {
+      ASSERT_TRUE(packed.has_value());
+      EXPECT_TRUE(packed->input_smooth.has_value());
+      EXPECT_TRUE(packed->act_smooth.has_value());
+      ASSERT_TRUE(packed->gate_up_scale.has_value());
+      ASSERT_TRUE(packed->down_scale.has_value());
+      EXPECT_EQ(packed->gate_up_scale->sizes(),
+                torch::IntArrayRef({2 * kIntermediate}));
+      EXPECT_EQ(packed->down_scale->sizes(), torch::IntArrayRef({kHidden}));
+      EXPECT_NEAR(packed->gate_up_scale->cpu()[0].item<float>(), 0.25f, 1e-6f);
+      EXPECT_NEAR(packed->gate_up_scale->cpu()[kIntermediate].item<float>(),
+                  0.5f,
+                  1e-6f);
+      EXPECT_NEAR(packed->down_scale->cpu()[0].item<float>(), 0.75f, 1e-6f);
+      // Active LoRA adapters must bypass fused shared_expert_weights.
+      const std::vector<uint64_t> adapter_ids = {1};
+      const std::vector<int32_t> seq_lens = {1};
+      LoRAContextFrame frame;
+      frame.adapter_ids = &adapter_ids;
+      frame.q_seq_lens_vec = &seq_lens;
+      LoRAScope scope(std::move(frame));
+      EXPECT_FALSE(mlp->shared_expert_weights(/*quantized=*/true).has_value());
+    }
+  }
 }
 #endif
 

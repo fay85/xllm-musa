@@ -98,6 +98,7 @@ class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
                             const prefill_cp::Context& context);
 
  private:
+  bool is_quantized() const;
   void ensure_packed_weights() const;
 
   std::tuple<torch::Tensor, std::optional<torch::Tensor>> run_fused_gdn(
@@ -124,6 +125,7 @@ class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
   int64_t num_v_heads_ = 0;
   int64_t head_k_dim_ = 0;
   int64_t head_v_dim_ = 0;
+  int64_t hidden_size_ = 0;
   int64_t k_size_ = 0;
   int64_t v_size_ = 0;
   int64_t tp_size_ = 1;
@@ -143,6 +145,10 @@ class Qwen3_5GatedDeltaNetImpl final : public torch::nn::Module {
   RmsNormGated norm_{nullptr};
 
   mutable xllm::kernel::mlu::bangc::GdnCommWeights packed_weights_;
+  mutable torch::Tensor fused_qkvz_w_;
+  mutable torch::Tensor fused_qkvz_scale_;
+  mutable torch::Tensor fused_qkvz_smooth_;
+  mutable torch::Tensor fused_ba_w_;
   mutable torch::Tensor decode_accepted_;
   mutable torch::Tensor decode_initial_;
 

@@ -23,6 +23,9 @@ enum class QsaProjectionCacheMode : int8_t { PAGED = 0, DENSE = 1 };
 struct QsaProjectionInput {
   torch::Tensor input;
   torch::Tensor qkv_weight;
+  // Optional W8A8 dynamic quantization parameters for INT8 qkv_weight.
+  torch::Tensor qkv_weight_scale;
+  torch::Tensor qkv_input_smooth;
   torch::Tensor index_weight;
   torch::Tensor q_gamma;
   torch::Tensor k_gamma;
@@ -70,5 +73,12 @@ QsaProjectionOutput qwen_qsa_cp_local_projection(
 void qwen_qsa_cp_restore_cache(const torch::Tensor& gathered,
                                const torch::Tensor& restore,
                                const QsaProjectionInput& input);
+
+// Returns an undefined tensor for an unsupported index query layout.
+torch::Tensor try_qsa_index_query(const torch::Tensor& query,
+                                  const torch::Tensor& scale,
+                                  const torch::Tensor& cos,
+                                  const torch::Tensor& sin,
+                                  double eps);
 
 }  // namespace xllm::kernel::mlu::bangc

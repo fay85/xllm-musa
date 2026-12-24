@@ -15,8 +15,8 @@ limitations under the License.
 #include <climits>
 #include <cstdint>
 
-#include "kernels/mlu/bangc/src/qwen_flash_next/device_topology.h"
-#include "kernels/mlu/bangc/src/qwen_flash_next/launchers.h"
+#include "kernels/mlu/bangc/src/common/device_topology.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/launchers.h"
 
 namespace xllm::kernel::mlu::bangc {
 
@@ -24,9 +24,6 @@ namespace {
 
 constexpr int32_t kTileTokens = 4096;
 constexpr int32_t kTileMeta = 2048;
-constexpr int32_t kTinyUniformLimit = 64;
-constexpr int32_t kSmallRaggedTokens = 512;
-constexpr int32_t kSmallRaggedMeta = 24;
 constexpr int32_t kSimdRampThresh = 16;
 constexpr int32_t kSimdZeroThresh = 16;
 constexpr int32_t kSimdReduceThresh = 16;
@@ -37,6 +34,7 @@ __mlu_func__ inline int32_t reduce_max_i32_nram(int32_t* buf, int32_t n) {
   while (n > 16) {
     int32_t half_n = n >> 1;
     __bang_maxequal(buf, buf, buf + half_n, static_cast<uint32_t>(half_n));
+    __sync_compute();
     if (n & 1) {
       int32_t last = __load_nram(buf + n - 1);
       int32_t first = __load_nram(buf);
@@ -46,6 +44,7 @@ __mlu_func__ inline int32_t reduce_max_i32_nram(int32_t* buf, int32_t n) {
     }
     n = half_n;
   }
+  __sync_compute();
   int32_t m = __load_nram(buf);
   for (int32_t i = 1; i < n; ++i) {
     int32_t x = __load_nram(buf + i);
@@ -205,340 +204,6 @@ __mlu_func__ inline int32_t load_qo_cached_nram(const int32_t* kv,
   ensure_slot_window_nram(
       kv, qo, nram_kv, nram_qo, slots, s, cache_s0, cache_s1);
   return __load_nram(nram_qo + (s - cache_s0));
-}
-
-template <bool kWithBounds, bool kPow2>
-__mlu_global__ void qsa_metadata_uniform_tiny_kernel(const int32_t* kv,
-                                                     const int32_t* valid,
-                                                     int32_t slots,
-                                                     int32_t capacity,
-                                                     int32_t groups,
-                                                     int32_t span,
-                                                     int32_t score_span,
-                                                     int32_t slots_per_group,
-                                                     int32_t pool,
-                                                     uint32_t pool_shift,
-                                                     int32_t* visible,
-                                                     int32_t* offsets,
-                                                     int32_t* bounds) {
-  __nram__ int32_t nram_kv[kTinyUniformLimit + 1];
-  __nram__ int32_t nram_vis[kTinyUniformLimit];
-  __nram__ int32_t nram_valid[1];
-
-  // Overlap kv (IO0) and valid (IO1) DMA transfers across dual IO channels.
-  __memcpy_async(nram_kv,
-                 kv,
-                 static_cast<uint32_t>(slots + 1) * sizeof(int32_t),
-                 GDRAM2NRAM);
-  __memcpy_io1_async(nram_valid, valid, sizeof(int32_t), GDRAM2NRAM);
-  sync_io_to_compute();
-
-  int32_t v = __load_nram(nram_valid);
-  if (v < 0) {
-    v = 0;
-  } else if (v > capacity) {
-    v = capacity;
-  }
-
-  if (span == 1) {
-    if (v > 0) {
-      __bang_sub(nram_vis, nram_kv + 1, nram_kv, static_cast<uint32_t>(v));
-    }
-    if (v < capacity) {
-      __bang_write_value(nram_vis + v, static_cast<uint32_t>(capacity - v), 0);
-    }
-  } else if (v == 0) {
-    __bang_write_value(nram_vis, static_cast<uint32_t>(capacity), 0);
-  } else {
-    int32_t q0 = 0;
-    for (int32_t i = 0; i < slots; ++i) {
-      int32_t q1 = q0 + span;
-      if (q0 >= v) {
-        __bang_write_value(
-            nram_vis + q0, static_cast<uint32_t>(capacity - q0), 0);
-        break;
-      }
-      int32_t base =
-          __load_nram(nram_kv + i + 1) - __load_nram(nram_kv + i) - span + 1;
-      int32_t v_end = q1 < v ? q1 : v;
-      for (int32_t j = q0; j < v_end; ++j) {
-        __store_nram(nram_vis + j, base + (j - q0));
-      }
-      if (v_end < q1) {
-        __bang_write_value(
-            nram_vis + v_end, static_cast<uint32_t>(capacity - v_end), 0);
-        break;
-      }
-      q0 = q1;
-    }
-  }
-
-  if (!kWithBounds) {
-    __memcpy(visible,
-             nram_vis,
-             static_cast<uint32_t>(capacity) * sizeof(int32_t),
-             NRAM2GDRAM);
-    return;
-  }
-
-  sync_compute_to_io();
-  __memcpy_async(visible,
-                 nram_vis,
-                 static_cast<uint32_t>(capacity) * sizeof(int32_t),
-                 NRAM2GDRAM);
-
-  {
-    __nram__ int32_t nram_off[kTinyUniformLimit + 1];
-    __nram__ int32_t nram_bnd[kTinyUniformLimit * 2];
-    int32_t a = 0;
-    for (int32_t r = 0; r < groups; ++r) {
-      __store_nram(nram_off + r, a);
-      int32_t b = a + score_span;
-      if (a >= v) {
-        __store_nram(nram_bnd + 2 * r, 0);
-        __store_nram(nram_bnd + 2 * r + 1, 0);
-      } else if (slots_per_group == 1) {
-        int32_t kv_len =
-            __load_nram(nram_kv + r + 1) - __load_nram(nram_kv + r);
-        int32_t first_val = kv_len - span + 1;
-        int32_t v_end = b < v ? b : v;
-        int32_t last_val = kv_len - span + (v_end - a);
-        if (v_end < b && last_val < 0) {
-          last_val = 0;
-        }
-        int32_t f = first_val - 1;
-        if (f < 0) {
-          f = 0;
-        }
-        __store_nram(nram_bnd + 2 * r,
-                     floor_div_nonneg<kPow2>(
-                         f, static_cast<uint32_t>(pool), pool_shift));
-        __store_nram(nram_bnd + 2 * r + 1,
-                     floor_div_i32<kPow2>(last_val, pool, pool_shift));
-      } else {
-        int32_t s0 = r * slots_per_group;
-        int32_t s1 = s0 + slots_per_group;
-        int32_t first_val = 0;
-        int32_t max_val = 0;
-        bool has_max = false;
-        int32_t sq0 = a;
-        for (int32_t i = s0; i < s1; ++i) {
-          int32_t sq1 = sq0 + span;
-          if (sq0 >= v) {
-            if (!has_max || max_val < 0) {
-              max_val = 0;
-            }
-            break;
-          }
-          int32_t kv_len =
-              __load_nram(nram_kv + i + 1) - __load_nram(nram_kv + i);
-          int32_t v_end = sq1 < v ? sq1 : v;
-          if (!has_max) {
-            first_val = kv_len - span + 1;
-          }
-          int32_t slot_max = kv_len - span + (v_end - sq0);
-          if (v_end < sq1 && slot_max < 0) {
-            slot_max = 0;
-          }
-          if (!has_max || slot_max > max_val) {
-            max_val = slot_max;
-            has_max = true;
-          }
-          if (v_end == v) {
-            if (sq1 < b && max_val < 0) {
-              max_val = 0;
-            }
-            break;
-          }
-          sq0 = sq1;
-        }
-        int32_t f = first_val - 1;
-        if (f < 0) {
-          f = 0;
-        }
-        __store_nram(nram_bnd + 2 * r,
-                     floor_div_nonneg<kPow2>(
-                         f, static_cast<uint32_t>(pool), pool_shift));
-        __store_nram(nram_bnd + 2 * r + 1,
-                     floor_div_i32<kPow2>(max_val, pool, pool_shift));
-      }
-      a = b;
-    }
-    __store_nram(nram_off + groups, capacity);
-    sync_compute_to_io();
-    __memcpy_io1_async(offsets,
-                       nram_off,
-                       static_cast<uint32_t>(groups + 1) * sizeof(int32_t),
-                       NRAM2GDRAM);
-    __memcpy_async(bounds,
-                   nram_bnd,
-                   static_cast<uint32_t>(groups * 2) * sizeof(int32_t),
-                   NRAM2GDRAM);
-  }
-  sync_io_to_compute();
-}
-
-template <bool kWithBounds, bool kPow2>
-__mlu_global__ void qsa_metadata_ragged_tiny_kernel(const int32_t* kv,
-                                                    const int32_t* valid,
-                                                    int32_t slots,
-                                                    int32_t capacity,
-                                                    int32_t groups,
-                                                    const int32_t* qo,
-                                                    const int32_t* go,
-                                                    int32_t pool,
-                                                    uint32_t pool_shift,
-                                                    int32_t* visible,
-                                                    int32_t* offsets,
-                                                    int32_t* bounds) {
-  __nram__ int32_t nram_kv[kSmallRaggedMeta + 1];
-  __nram__ int32_t nram_qo[kSmallRaggedMeta + 1];
-  __nram__ int32_t nram_go[kSmallRaggedMeta + 1];
-  __nram__ int32_t nram_vis[kSmallRaggedTokens];
-  __nram__ int32_t nram_ramp[kSmallRaggedTokens];
-  __nram__ int32_t nram_valid[1];
-
-  // Split input DMAs across dual channels: kv/go on IO0, qo/valid on IO1.
-  __memcpy_async(nram_kv,
-                 kv,
-                 static_cast<uint32_t>(slots + 1) * sizeof(int32_t),
-                 GDRAM2NRAM);
-  __memcpy_io1_async(nram_qo,
-                     qo,
-                     static_cast<uint32_t>(slots + 1) * sizeof(int32_t),
-                     GDRAM2NRAM);
-  if (kWithBounds) {
-    __memcpy_async(nram_go,
-                   go,
-                   static_cast<uint32_t>(groups + 1) * sizeof(int32_t),
-                   GDRAM2NRAM);
-  }
-  __memcpy_io1_async(nram_valid, valid, sizeof(int32_t), GDRAM2NRAM);
-  sync_io_to_compute();
-
-  int32_t v = __load_nram(nram_valid);
-  if (v < 0) {
-    v = 0;
-  } else if (v > capacity) {
-    v = capacity;
-  }
-
-  int32_t ramp_built = 0;
-  if (v == 0) {
-    __bang_write_value(nram_vis, static_cast<uint32_t>(capacity), 0);
-  } else {
-    int32_t q0 = __load_nram(nram_qo);
-    for (int32_t i = 0; i < slots; ++i) {
-      int32_t q1 = __load_nram(nram_qo + i + 1);
-      int32_t q_len = q1 - q0;
-      if (q_len > 0) {
-        if (q0 >= v) {
-          __bang_write_value(
-              nram_vis + q0, static_cast<uint32_t>(capacity - q0), 0);
-          break;
-        }
-        int32_t base =
-            __load_nram(nram_kv + i + 1) - __load_nram(nram_kv + i) - q_len + 1;
-        int32_t v_end = q1 < v ? q1 : v;
-        fill_ramp_nram(nram_vis + q0, base, v_end - q0, nram_ramp, ramp_built);
-        if (v_end < q1) {
-          __bang_write_value(
-              nram_vis + v_end, static_cast<uint32_t>(capacity - v_end), 0);
-          break;
-        }
-      }
-      q0 = q1;
-    }
-  }
-
-  if (!kWithBounds) {
-    __memcpy(visible,
-             nram_vis,
-             static_cast<uint32_t>(capacity) * sizeof(int32_t),
-             NRAM2GDRAM);
-    return;
-  }
-
-  sync_compute_to_io();
-  __memcpy_async(visible,
-                 nram_vis,
-                 static_cast<uint32_t>(capacity) * sizeof(int32_t),
-                 NRAM2GDRAM);
-
-  {
-    __nram__ int32_t nram_off[kSmallRaggedMeta + 1];
-    __nram__ int32_t nram_bnd[kSmallRaggedMeta * 2];
-    for (int32_t r = 0; r < groups; ++r) {
-      int32_t s0 = __load_nram(nram_go + r);
-      int32_t s1 = __load_nram(nram_go + r + 1);
-      int32_t a = __load_nram(nram_qo + s0);
-      int32_t b = __load_nram(nram_qo + s1);
-      __store_nram(nram_off + r, a);
-      if (a == b || a >= v) {
-        __store_nram(nram_bnd + 2 * r, 0);
-        __store_nram(nram_bnd + 2 * r + 1, 0);
-      } else {
-        int32_t first_val = 0;
-        int32_t max_val = 0;
-        bool has_max = false;
-        int32_t sq0 = a;
-        for (int32_t i = s0; i < s1; ++i) {
-          int32_t sq1 = __load_nram(nram_qo + i + 1);
-          int32_t q_len = sq1 - sq0;
-          if (q_len > 0) {
-            if (sq0 >= v) {
-              if (!has_max || max_val < 0) {
-                max_val = 0;
-              }
-              break;
-            }
-            int32_t kv_len =
-                __load_nram(nram_kv + i + 1) - __load_nram(nram_kv + i);
-            int32_t v_end = sq1 < v ? sq1 : v;
-            if (!has_max) {
-              first_val = kv_len - q_len + 1;
-            }
-            int32_t slot_max = kv_len - q_len + (v_end - sq0);
-            if (v_end < sq1 && slot_max < 0) {
-              slot_max = 0;
-            }
-            if (!has_max || slot_max > max_val) {
-              max_val = slot_max;
-              has_max = true;
-            }
-            if (v_end == v) {
-              if (sq1 < b && max_val < 0) {
-                max_val = 0;
-              }
-              break;
-            }
-          }
-          sq0 = sq1;
-        }
-        int32_t f = first_val - 1;
-        if (f < 0) {
-          f = 0;
-        }
-        __store_nram(nram_bnd + 2 * r,
-                     floor_div_nonneg<kPow2>(
-                         f, static_cast<uint32_t>(pool), pool_shift));
-        __store_nram(nram_bnd + 2 * r + 1,
-                     floor_div_i32<kPow2>(max_val, pool, pool_shift));
-      }
-    }
-    int32_t last_s = __load_nram(nram_go + groups);
-    __store_nram(nram_off + groups, __load_nram(nram_qo + last_s));
-    sync_compute_to_io();
-    __memcpy_io1_async(offsets,
-                       nram_off,
-                       static_cast<uint32_t>(groups + 1) * sizeof(int32_t),
-                       NRAM2GDRAM);
-    __memcpy_async(bounds,
-                   nram_bnd,
-                   static_cast<uint32_t>(groups * 2) * sizeof(int32_t),
-                   NRAM2GDRAM);
-  }
-  sync_io_to_compute();
 }
 
 template <bool kWithBounds, bool kPow2>
@@ -725,7 +390,7 @@ __mlu_global__ void qsa_metadata_uniform_kernel(const int32_t* kv,
                      static_cast<uint32_t>(groups * 2) * sizeof(int32_t),
                      NRAM2GDRAM);
     }
-    sync_io_to_compute();
+    __sync_io();
     return;
   }
 
@@ -930,7 +595,7 @@ __mlu_global__ void qsa_metadata_uniform_kernel(const int32_t* kv,
                nram_off,
                static_cast<uint32_t>(gn) * sizeof(int32_t),
                NRAM2GDRAM);
-      __memcpy(bounds + cur_g * 2,
+      __memcpy(bounds + static_cast<int64_t>(cur_g) * 2,
                nram_bnd,
                static_cast<uint32_t>(gn * 2) * sizeof(int32_t),
                NRAM2GDRAM);
@@ -989,7 +654,7 @@ __mlu_global__ void qsa_metadata_ragged_kernel(const int32_t* kv,
                  nram_off,
                  static_cast<uint32_t>(gn) * sizeof(int32_t),
                  NRAM2GDRAM);
-        __memcpy(bounds + cur_g * 2,
+        __memcpy(bounds + static_cast<int64_t>(cur_g) * 2,
                  nram_bnd,
                  static_cast<uint32_t>(gn * 2) * sizeof(int32_t),
                  NRAM2GDRAM);
@@ -1135,7 +800,7 @@ __mlu_global__ void qsa_metadata_ragged_kernel(const int32_t* kv,
                      static_cast<uint32_t>(groups * 2) * sizeof(int32_t),
                      NRAM2GDRAM);
     }
-    sync_io_to_compute();
+    __sync_io();
     return;
   }
 
@@ -1461,7 +1126,7 @@ __mlu_global__ void qsa_metadata_ragged_kernel(const int32_t* kv,
                          nram_off,
                          static_cast<uint32_t>(gn) * sizeof(int32_t),
                          NRAM2GDRAM);
-      __memcpy_async(bounds + cur_g * 2,
+      __memcpy_async(bounds + static_cast<int64_t>(cur_g) * 2,
                      nram_bnd,
                      static_cast<uint32_t>(gn * 2) * sizeof(int32_t),
                      NRAM2GDRAM);
@@ -1546,81 +1211,6 @@ void launch_qsa_uniform_metadata(cnrtQueue_t queue,
   uint32_t pool_shift = 0;
   const bool pow2 = is_power_of_two(pool, &pool_shift);
   const int32_t spg = static_cast<int32_t>(score_span / span);
-
-  if (capacity > 0 && capacity <= kTinyUniformLimit &&
-      slots <= kTinyUniformLimit && groups <= kTinyUniformLimit) {
-    cnrtDim3_t tiny_dim = {1, 1, 1};
-    if (with_bounds) {
-      if (pow2) {
-        qsa_metadata_uniform_tiny_kernel<true, true>
-            <<<tiny_dim, cnrtFuncTypeBlock, queue>>>(
-                kv,
-                valid,
-                static_cast<int32_t>(slots),
-                static_cast<int32_t>(capacity),
-                static_cast<int32_t>(groups),
-                static_cast<int32_t>(span),
-                static_cast<int32_t>(score_span),
-                spg,
-                pool,
-                pool_shift,
-                visible,
-                offsets,
-                bounds);
-      } else {
-        qsa_metadata_uniform_tiny_kernel<true, false>
-            <<<tiny_dim, cnrtFuncTypeBlock, queue>>>(
-                kv,
-                valid,
-                static_cast<int32_t>(slots),
-                static_cast<int32_t>(capacity),
-                static_cast<int32_t>(groups),
-                static_cast<int32_t>(span),
-                static_cast<int32_t>(score_span),
-                spg,
-                pool,
-                pool_shift,
-                visible,
-                offsets,
-                bounds);
-      }
-    } else {
-      if (pow2) {
-        qsa_metadata_uniform_tiny_kernel<false, true>
-            <<<tiny_dim, cnrtFuncTypeBlock, queue>>>(
-                kv,
-                valid,
-                static_cast<int32_t>(slots),
-                static_cast<int32_t>(capacity),
-                static_cast<int32_t>(groups),
-                static_cast<int32_t>(span),
-                static_cast<int32_t>(score_span),
-                spg,
-                pool,
-                pool_shift,
-                visible,
-                offsets,
-                bounds);
-      } else {
-        qsa_metadata_uniform_tiny_kernel<false, false>
-            <<<tiny_dim, cnrtFuncTypeBlock, queue>>>(
-                kv,
-                valid,
-                static_cast<int32_t>(slots),
-                static_cast<int32_t>(capacity),
-                static_cast<int32_t>(groups),
-                static_cast<int32_t>(span),
-                static_cast<int32_t>(score_span),
-                spg,
-                pool,
-                pool_shift,
-                visible,
-                offsets,
-                bounds);
-      }
-    }
-    return;
-  }
 
   if (with_bounds) {
     if (pow2) {
@@ -1708,77 +1298,6 @@ void launch_qsa_ragged_metadata(cnrtQueue_t queue,
   const bool with_bounds = (offsets != nullptr);
   uint32_t pool_shift = 0;
   const bool pow2 = is_power_of_two(pool, &pool_shift);
-
-  if (capacity > 0 && capacity <= kSmallRaggedTokens &&
-      slots <= kSmallRaggedMeta && groups <= kSmallRaggedMeta) {
-    cnrtDim3_t tiny_dim = {1, 1, 1};
-    if (with_bounds) {
-      if (pow2) {
-        qsa_metadata_ragged_tiny_kernel<true, true>
-            <<<tiny_dim, cnrtFuncTypeBlock, queue>>>(
-                kv,
-                valid,
-                static_cast<int32_t>(slots),
-                static_cast<int32_t>(capacity),
-                static_cast<int32_t>(groups),
-                qo,
-                go,
-                pool,
-                pool_shift,
-                visible,
-                offsets,
-                bounds);
-      } else {
-        qsa_metadata_ragged_tiny_kernel<true, false>
-            <<<tiny_dim, cnrtFuncTypeBlock, queue>>>(
-                kv,
-                valid,
-                static_cast<int32_t>(slots),
-                static_cast<int32_t>(capacity),
-                static_cast<int32_t>(groups),
-                qo,
-                go,
-                pool,
-                pool_shift,
-                visible,
-                offsets,
-                bounds);
-      }
-    } else {
-      if (pow2) {
-        qsa_metadata_ragged_tiny_kernel<false, true>
-            <<<tiny_dim, cnrtFuncTypeBlock, queue>>>(
-                kv,
-                valid,
-                static_cast<int32_t>(slots),
-                static_cast<int32_t>(capacity),
-                static_cast<int32_t>(groups),
-                qo,
-                go,
-                pool,
-                pool_shift,
-                visible,
-                offsets,
-                bounds);
-      } else {
-        qsa_metadata_ragged_tiny_kernel<false, false>
-            <<<tiny_dim, cnrtFuncTypeBlock, queue>>>(
-                kv,
-                valid,
-                static_cast<int32_t>(slots),
-                static_cast<int32_t>(capacity),
-                static_cast<int32_t>(groups),
-                qo,
-                go,
-                pool,
-                pool_shift,
-                visible,
-                offsets,
-                bounds);
-      }
-    }
-    return;
-  }
 
   if (with_bounds) {
     if (pow2) {

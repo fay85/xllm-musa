@@ -38,7 +38,7 @@ constexpr int32_t kMaxD = 2560;
 constexpr int32_t kMaxI = 768;
 
 // Split gate GEMMs use the packed buffer as temporary logits storage.
-constexpr int32_t kGateSplitPrefillMinRows = 64;
+constexpr int32_t kGateSplitPrefillMinRows = 129;
 constexpr int32_t kGateSplitPrefillMaxRows = 1024;
 
 constexpr int32_t kDirectSmallRows = 64;
@@ -274,7 +274,8 @@ void launch_shared_expert(const bfloat16_t* x_local,
                           int32_t I_sh,
                           int32_t quantized,
                           int32_t has_shared_gate,
-                          cnrtQueue_t stream);
+                          cnrtQueue_t stream,
+                          int32_t max_clusters = 8);
 
 void launch_mega_wire_unpack(const float* gathered_bg,
                              const float* packed_local,

@@ -15,10 +15,6 @@ limitations under the License.
 
 #include "kernels/mlu/bangc/include/qwen_moe_decode.h"
 
-#include <glog/logging.h>
-
-#include "kernels/mlu/bangc/src/qwen_moe_decode/shared.h"
-
 namespace xllm::kernel::mlu::bangc {
 
 bool supports_qwen_moe_decode(int32_t ordinal) {
@@ -49,22 +45,6 @@ bool supports_qwen_moe_decode(int32_t ordinal) {
   return supported;
 }
 
-bool supports_qwen_moe_topk(int64_t rows,
-                            int64_t num_experts,
-                            int64_t hidden_size,
-                            int64_t topk,
-                            int64_t ep_size,
-                            int32_t ordinal) {
-  const bool small = rows == 1 || rows == 2 || rows == 4 || rows == 96;
-  const bool qwen38 = num_experts == 512 && hidden_size == 2560 && topk == 10 &&
-                      ep_size == 8 &&
-                      (small || rows == 8 || rows == 16 || rows == 32 ||
-                       rows == 48 || rows == 64);
-  const bool qwen4 = num_experts == 256 && hidden_size == 2048 && topk == 8 &&
-                     ep_size == 2 && small;
-  return (qwen38 || qwen4) && supports_qwen_moe_decode(ordinal);
-}
-
 bool supports_qwen_moe_expand(int64_t rows,
                               int64_t num_experts,
                               int64_t local_experts,
@@ -73,90 +53,40 @@ bool supports_qwen_moe_expand(int64_t rows,
                               int64_t ep_size,
                               int32_t ordinal) {
   const bool qwen38 = ep_size == 8 && local_experts == 64 &&
-                      num_experts == 512 && topk == 10 && hidden_size == 2560;
+                      num_experts == 512 && topk == 10 && hidden_size == 2560 &&
+                      (rows == 32 || rows == 48 || rows == 64 || rows == 96);
   const bool qwen4 = ep_size == 2 && local_experts == 128 &&
-                     num_experts == 256 && topk == 8 && hidden_size == 2048;
-  const bool common = rows == 1 || rows == 2 || rows == 4 || rows == 8 ||
-                      rows == 48 || rows == 96;
-  const bool supported = (common && (qwen38 || qwen4)) ||
-                         (qwen38 && (rows == 16 || rows == 32 || rows == 64));
-  return supported && supports_qwen_moe_decode(ordinal);
-}
-
-bool supports_qwen_moe_shared_add(int64_t rows,
-                                  int64_t hidden_size,
-                                  int64_t topk,
-                                  int64_t num_experts,
-                                  int64_t ep_size,
-                                  int64_t world_size,
-                                  int32_t ordinal) {
-  const bool tp2 = hidden_size == 2048 && topk == 8 && num_experts == 256 &&
-                   ep_size == 2 && world_size == 2 && (rows == 1 || rows == 96);
-  const bool tp8 = hidden_size == 2560 && topk == 10 && num_experts == 512 &&
-                   ep_size == 8 && world_size == 8 && (rows == 8 || rows == 96);
-  return (tp2 || tp8) && supports_qwen_moe_decode(ordinal);
-}
-
-bool supports_qwen_moe_swiglu_down(int64_t rows,
-                                   int64_t num_experts,
-                                   int64_t local_experts,
-                                   int64_t topk,
-                                   int64_t hidden_size,
-                                   int64_t intermediate_size,
-                                   int64_t ep_size,
-                                   int32_t ordinal) {
-  const bool small = rows == 1 || rows == 2 || rows == 4;
-  const bool qwen38 = (small || rows == 8) && local_experts == 64 &&
-                      topk == 10 && num_experts == 512 && hidden_size == 2560 &&
-                      intermediate_size == 640 && ep_size == 8;
-  const bool qwen4 = small && local_experts == 128 && topk == 8 &&
-                     num_experts == 256 && hidden_size == 2048 &&
-                     intermediate_size == 512 && ep_size == 2;
+                     num_experts == 256 && topk == 8 && hidden_size == 2048 &&
+                     (rows == 48 || rows == 96);
   return (qwen38 || qwen4) && supports_qwen_moe_decode(ordinal);
 }
 
-bool supports_qwen_moe_single_token(int64_t rows,
+bool supports_qwen_moe_quant_expand(int64_t rows,
                                     int64_t num_experts,
                                     int64_t local_experts,
                                     int64_t topk,
                                     int64_t hidden_size,
-                                    int64_t intermediate_size,
                                     int64_t ep_size,
                                     int32_t ordinal) {
-  return rows == 1 && local_experts == 128 && topk == 8 && num_experts == 256 &&
-         hidden_size == 2048 && intermediate_size == 512 && ep_size == 2 &&
-         supports_qwen_moe_decode(ordinal);
+  const bool valid_batch =
+      (rows == 32 || rows == 48 || rows == 64 || rows == 96);
+  const bool qwen38 = ep_size == 8 && local_experts == 64 &&
+                      num_experts == 512 && topk == 10 && hidden_size == 2560 &&
+                      valid_batch;
+  const bool qwen4 = ep_size == 2 && local_experts == 128 &&
+                     num_experts == 256 && topk == 8 && hidden_size == 2048 &&
+                     valid_batch;
+  return (qwen38 || qwen4) && supports_qwen_moe_decode(ordinal);
 }
 
-bool supports_qwen_moe_silu96(int64_t rows,
-                              int64_t num_experts,
-                              int64_t local_experts,
-                              int64_t topk,
-                              int64_t hidden_size,
-                              int64_t intermediate_size,
-                              int64_t ep_size,
-                              int32_t ordinal) {
-  return rows == 96 && local_experts == 64 && topk == 10 &&
-         num_experts == 512 && hidden_size == 2560 &&
-         intermediate_size == 640 && ep_size == 8 &&
-         supports_qwen_moe_decode(ordinal);
-}
-
-void qwen_moe_shared_add(cnrtQueue_t queue,
-                         const void* gate,
-                         const void* shared,
-                         void* result,
-                         int32_t rows,
-                         int32_t hidden) {
-  CHECK(gate != nullptr);
-  CHECK(shared != nullptr);
-  CHECK(result != nullptr);
-  const bool valid_shape = (rows == 1 && hidden == 2048) ||
-                           (rows == 8 && hidden == 2560) ||
-                           (rows == 96 && (hidden == 2048 || hidden == 2560));
-  CHECK(valid_shape) << "Unsupported qwen_moe_shared_add shape: rows=" << rows
-                     << ", hidden=" << hidden;
-  launch_qwen_moe_shared_add(queue, gate, shared, result, rows, hidden);
+bool supports_qwen_moe_silu(int64_t rows,
+                            int64_t local_experts,
+                            int64_t intermediate_size,
+                            int32_t ordinal) {
+  // Small-batch decode fast path; large prefill batches are faster in TMO.
+  return rows > 0 && rows <= 96 && local_experts > 0 && local_experts <= 512 &&
+         intermediate_size > 0 && intermediate_size <= 2048 &&
+         intermediate_size % 64 == 0 && supports_qwen_moe_decode(ordinal);
 }
 
 }  // namespace xllm::kernel::mlu::bangc

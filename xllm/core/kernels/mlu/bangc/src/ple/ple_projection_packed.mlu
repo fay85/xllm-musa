@@ -17,8 +17,12 @@ limitations under the License.
 #include <cnrt.h>
 
 #include <cstdint>
+
+#include "kernels/mlu/bangc/src/ple/ple_launchers.h"
+
 namespace {
-constexpr int32_t kH = 2560, kN = 12800, kTileN = 1600, kTileK = 256;
+constexpr int32_t kTileK = 256;
+
 __mlu_func__ void load_weight_cached(bfloat16_t* dst,
                                      const bfloat16_t* src,
                                      int32_t bytes,
@@ -33,6 +37,7 @@ __mlu_func__ void load_weight_cached(bfloat16_t* dst,
     __memcpy_async(dst, src, bytes, GDRAM2SRAM);
   }
 }
+
 __mlu_func__ void final_conv_bf16(bfloat16_t* dst,
                                   const bfloat16_t* a,
                                   const bfloat16_t* w,
@@ -52,14 +57,17 @@ __mlu_func__ void final_conv_bf16(bfloat16_t* dst,
       [n] "r"(n)
       : "memory");
 }
-template <int32_t RowsTile, int32_t SplitN, bool CacheInput>
+
+template <int32_t kH, int32_t RowsTile, int32_t SplitN, bool CacheInput>
 __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
                                           const bfloat16_t* w,
                                           bfloat16_t* out,
                                           int32_t rows) {
-  constexpr int32_t kRowsPerCore = RowsTile / (4 / SplitN),
-                    kColsPerCore = kTileN / SplitN,
-                    kWeightCols = ((kColsPerCore + 63) / 64) * 64;
+  constexpr int32_t kN = 5 * kH;
+  constexpr int32_t kTileN = kN / 8;  // 1280 (H=2048) or 1600 (H=2560)
+  constexpr int32_t kRowsPerCore = RowsTile / (4 / SplitN);
+  constexpr int32_t kColsPerCore = kTileN / SplitN;
+  constexpr int32_t kWeightCols = ((kColsPerCore + 63) / 64) * 64;
   __mlu_shared__ bfloat16_t
       sa[CacheInput ? RowsTile * kH : 2 * RowsTile * kTileK];
   __mlu_shared__ bfloat16_t sb[2 * kTileN * kTileK];
@@ -68,11 +76,12 @@ __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
   __nram__ bfloat16_t result[kRowsPerCore * kColsPerCore];
   __wram__ bfloat16_t right[512 * 1024 / sizeof(bfloat16_t)];
   const int32_t nj = (kN / kTileN - taskIdY + taskDimY - 1) / taskDimY;
-  const int32_t kChunks = kH / kTileK, stages = nj * kChunks;
+  const int32_t kChunks = kH / kTileK;
+  const int32_t stages = nj * kChunks;
   const int32_t k_phase = taskIdY % kChunks;
-  const int32_t mi = coreId / SplitN * kRowsPerCore,
-                ni = coreId % SplitN * kColsPerCore,
-                cm = rows - mi < kRowsPerCore ? rows - mi : kRowsPerCore;
+  const int32_t mi = coreId / SplitN * kRowsPerCore;
+  const int32_t ni = coreId % SplitN * kColsPerCore;
+  const int32_t cm = rows - mi < kRowsPerCore ? rows - mi : kRowsPerCore;
   if (__is_mpu()) {
     if constexpr (CacheInput) {
       __memcpy_async(sa, e, rows * kH * sizeof(bfloat16_t), GDRAM2SRAM);
@@ -95,14 +104,16 @@ __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
   for (int32_t stage = 0; stage < stages + 1; ++stage) {
     const int32_t parity = stage % 2;
     if (__is_mpu() && stage + 1 < stages) {
-      int32_t next = stage + 1, nj = (next / kChunks) * taskDimY + taskIdY,
-              ko = ((next % kChunks + k_phase) % kChunks) * kTileK;
+      int32_t next = stage + 1;
+      int32_t next_nj = (next / kChunks) * taskDimY + taskIdY;
+      int32_t ko = ((next % kChunks + k_phase) % kChunks) * kTileK;
       load_weight_cached(
           sb + (1 - parity) * kTileN * kTileK,
-          w + (((next % kChunks + k_phase) % kChunks) * (kN / kTileN) + nj) *
+          w + (((next % kChunks + k_phase) % kChunks) * (kN / kTileN) +
+               next_nj) *
                   kTileN * kTileK,
           kTileN * kTileK * sizeof(bfloat16_t),
-          nj * kTileN >= 4 * kH);
+          next_nj * kTileN >= 4 * kH);
       if constexpr (!CacheInput) {
         __memcpy_async(sa + (1 - parity) * RowsTile * kTileK,
                        e + ko,
@@ -115,7 +126,6 @@ __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
     }
     if (__is_ipu() && cm > 0) {
       if (stage < stages) {
-        int32_t ko = stage % kChunks * kTileK;
         asm volatile("sync.psimd.cmv;" ::: "memory");
         if constexpr (CacheInput) {
           __memcpy_async(
@@ -132,12 +142,13 @@ __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
                          cm * kTileK * sizeof(bfloat16_t),
                          SRAM2NRAM);
         }
-        constexpr int32_t kGroups = kColsPerCore / 64,
-                          kExtra = (kColsPerCore % 64) / 4;
+        constexpr int32_t kGroups = kColsPerCore / 64;
+        constexpr int32_t kExtra = (kColsPerCore % 64) / 4;
         bfloat16_t* dst = right + parity * kWeightCols * kTileK / 16;
-        const bfloat16_t* src = sb + parity * kTileN * kTileK +
-                                (coreId % SplitN) * (kGroups + 1) * 4 * kTileK;
-        if (kExtra > 0) {
+        if constexpr (kExtra > 0) {
+          const bfloat16_t* src =
+              sb + parity * kTileN * kTileK +
+              (coreId % SplitN) * (kGroups + 1) * 4 * kTileK;
           __memcpy_async(
               dst,
               src,
@@ -147,7 +158,7 @@ __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
               SplitN * (kGroups + 1) * 4 * kTileK * sizeof(bfloat16_t),
               kExtra - 1);
         }
-        if (kExtra < 16 && kGroups > 0) {
+        if constexpr (kExtra < 16 && kGroups > 0) {
           __memcpy_async(reinterpret_cast<char*>(dst) + kExtra * 32768,
                          sb + parity * kTileN * kTileK +
                              kExtra * SplitN * (kGroups + 1) * 4 * kTileK +
@@ -160,7 +171,9 @@ __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
         }
       }
       if (stage > 0) {
-        const int32_t prev = stage - 1, pp = 1 - parity, pk = prev % kChunks;
+        const int32_t prev = stage - 1;
+        const int32_t pp = 1 - parity;
+        const int32_t pk = prev % kChunks;
         if (pk == kChunks - 1) {
           final_conv_bf16(result,
                           left + pp * kRowsPerCore * kTileK,
@@ -197,7 +210,6 @@ __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
         }
         if (pk == kChunks - 1) {
           __sync();
-          const int32_t no = ((prev / kChunks) * taskDimY + taskIdY) * kTileN;
           // Weight stage buffers are dead after the final Move. Gather each
           // core's result into one contiguous MPU output stripe.
           __memcpy_async(sb + mi * kTileN + ni,
@@ -227,7 +239,11 @@ __mlu_global__ void ple_projection_packed(const bfloat16_t* e,
   }
   __sync_cluster();
 }
+
+template <int32_t kH>
 __mlu_global__ void pack_bf16(const bfloat16_t* w, bfloat16_t* p) {
+  constexpr int32_t kN = 5 * kH;
+  constexpr int32_t kTileN = kN / 8;
   __nram__ bfloat16_t tmp[4 * kTileK];
   if (!__is_ipu()) {
     return;
@@ -235,11 +251,13 @@ __mlu_global__ void pack_bf16(const bfloat16_t* w, bfloat16_t* p) {
   constexpr int32_t kChunks = kH / kTileK;
   for (int32_t task = taskId; task < (kN / kTileN) * kChunks * (kTileN / 4);
        task += taskDim) {
-    int32_t group = task % (kTileN / 4), tile = task / (kTileN / 4),
-            ni = tile / kChunks, ki = tile % kChunks;
-    constexpr int32_t kPerCore = kTileN / 4 / 4, kChannelsPerCore = kTileN / 4,
-                      kBase = kChannelsPerCore / 64,
-                      kExtra = kChannelsPerCore % 64 / 4;
+    int32_t group = task % (kTileN / 4);
+    int32_t tile = task / (kTileN / 4);
+    int32_t ni = tile / kChunks;
+    int32_t ki = tile % kChunks;
+    constexpr int32_t kChannelsPerCore = kTileN / 4;
+    constexpr int32_t kBase = kChannelsPerCore / 64;
+    constexpr int32_t kExtra = kChannelsPerCore % 64 / 4;
     const bool is_long = group < kExtra * 4 * (kBase + 1);
     const int32_t adjusted = is_long ? group : group - kExtra * 4 * (kBase + 1);
     const int32_t width = is_long ? kBase + 1 : kBase;
@@ -262,32 +280,62 @@ __mlu_global__ void pack_bf16(const bfloat16_t* w, bfloat16_t* p) {
         NRAM2GDRAM);
   }
 }
-}  // namespace
-extern "C" void launch_projection_packed_bf16(void* q,
-                                              const void* e,
-                                              const void* w,
-                                              void* out,
-                                              int32_t rows) {
-  cnrtDim3_t d = {4, 8, 1};
+
+template <int32_t kH>
+void dispatch_projection_packed(cnrtQueue_t q_stream,
+                                const void* e,
+                                const void* w,
+                                void* out,
+                                int32_t rows) {
+  const cnrtDim3_t d = {4, 8, 1};
   if (rows <= 64) {
-    ple_projection_packed<64, 4, true>
-        <<<d, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(q)>>>(
-            static_cast<const bfloat16_t*>(e),
-            static_cast<const bfloat16_t*>(w),
-            static_cast<bfloat16_t*>(out),
-            rows);
+    ple_projection_packed<kH, 64, 4, true>
+        <<<d, cnrtFuncTypeUnion1, q_stream>>>(static_cast<const bfloat16_t*>(e),
+                                              static_cast<const bfloat16_t*>(w),
+                                              static_cast<bfloat16_t*>(out),
+                                              rows);
   } else {
-    ple_projection_packed<128, 4, false>
-        <<<d, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(q)>>>(
-            static_cast<const bfloat16_t*>(e),
-            static_cast<const bfloat16_t*>(w),
-            static_cast<bfloat16_t*>(out),
-            rows);
+    ple_projection_packed<kH, 128, 4, false>
+        <<<d, cnrtFuncTypeUnion1, q_stream>>>(static_cast<const bfloat16_t*>(e),
+                                              static_cast<const bfloat16_t*>(w),
+                                              static_cast<bfloat16_t*>(out),
+                                              rows);
   }
 }
 
-extern "C" void launch_pack_projection_bf16(void* q, const void* w, void* p) {
-  cnrtDim3_t d = {4, 8, 1};
-  pack_bf16<<<d, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(q)>>>(
-      static_cast<const bfloat16_t*>(w), static_cast<bfloat16_t*>(p));
+}  // namespace
+
+extern "C" bool launch_projection_packed_bf16(void* q,
+                                              const void* e,
+                                              const void* w,
+                                              void* out,
+                                              int32_t rows,
+                                              int32_t hidden_size) {
+  auto q_stream = static_cast<cnrtQueue_t>(q);
+  if (hidden_size == 2048) {
+    dispatch_projection_packed<2048>(q_stream, e, w, out, rows);
+  } else if (hidden_size == 2560) {
+    dispatch_projection_packed<2560>(q_stream, e, w, out, rows);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+extern "C" bool launch_pack_projection_bf16(void* q,
+                                            const void* w,
+                                            void* p,
+                                            int32_t hidden_size) {
+  const cnrtDim3_t d = {4, 8, 1};
+  auto q_stream = static_cast<cnrtQueue_t>(q);
+  if (hidden_size == 2048) {
+    pack_bf16<2048><<<d, cnrtFuncTypeUnion1, q_stream>>>(
+        static_cast<const bfloat16_t*>(w), static_cast<bfloat16_t*>(p));
+  } else if (hidden_size == 2560) {
+    pack_bf16<2560><<<d, cnrtFuncTypeUnion1, q_stream>>>(
+        static_cast<const bfloat16_t*>(w), static_cast<bfloat16_t*>(p));
+  } else {
+    return false;
+  }
+  return true;
 }

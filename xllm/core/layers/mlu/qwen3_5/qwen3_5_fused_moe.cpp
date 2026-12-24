@@ -71,8 +71,15 @@ void Qwen3_5FusedMoEImpl::load_state_dict(const StateDict& state_dict) {
   if (has_shared()) {
     shared_.mlp->load_state_dict(
         state_dict.get_dict_with_prefix("shared_expert."));
+    CHECK(!state_dict.has("shared_expert_gate.weight_scale") &&
+          !state_dict.has("shared_expert_gate.qweight"))
+        << "Qwen3_5FusedMoE does not support quantized shared_expert_gate";
     auto weight = state_dict.get_tensor("shared_expert_gate.weight");
     if (weight.defined()) {
+      CHECK(weight.is_floating_point())
+          << "Qwen3_5FusedMoE does not support quantized "
+             "shared_expert_gate.weight with dtype "
+          << weight.scalar_type();
       weight = weight.reshape({weight.size(0), -1});
       DCHECK_EQ(shared_.gate->weight.sizes(), weight.sizes())
           << "proj weight size mismatch for " << name();

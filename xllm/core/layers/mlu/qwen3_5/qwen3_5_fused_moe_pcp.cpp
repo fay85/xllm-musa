@@ -20,6 +20,7 @@ namespace xllm::layer {
 torch::Tensor Qwen3_5FusedMoEImpl::forward_pcp(
     const torch::Tensor& input,
     const prefill_cp::Context& context) {
+  experts_->ensure_weights_verified();
   if (parallel_args().ep_size() == 1) {
     return forward_experts(input, /*enable_all2all_communication=*/false);
   }
@@ -51,7 +52,13 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_pcp(
   auto gathered = parallel_state::finish_gather(std::move(pending));
   gathered.record_stream(current_stream->get_stream()->unwrap());
   const auto route = prep_route(gathered);
-  auto routed = experts_->forward(gathered, route, gathered.scalar_type());
+  torch::Tensor routed;
+  if (has_shared_input_smooth()) {
+    auto [values, scales] = experts_->quantize_rows(gathered);
+    routed = experts_->forward(values, route, gathered.scalar_type(), scales);
+  } else {
+    routed = experts_->forward(gathered, route, gathered.scalar_type());
+  }
   routed = parallel_state::reduce(routed, parallel_args().tp_group_);
   const int64_t max_rows =
       *std::max_element(context.geometry.tokens_per_rank.begin(),

@@ -264,7 +264,8 @@ torch::Tensor causal_conv1d_update_decode(
       dim % 64 == 0 && activation && !bias_opt && x_input.stride(1) == 1 &&
       conv_state.stride(1) == 1 && conv_state.stride(2) >= dim &&
       weight_input.is_contiguous() && seqlen <= 4 &&
-      ((packed && accepted.defined() && x_input.stride(0) >= dim) ||
+      ((packed && accepted.defined() && x_input.stride(0) >= dim &&
+        (dim <= 1280 || batch <= 16)) ||
        (!packed && !accepted.defined() && seqlen == 1)) &&
       state_len <= conv_state.size(2) &&
       x_input.size(0) <= std::numeric_limits<int32_t>::max() &&

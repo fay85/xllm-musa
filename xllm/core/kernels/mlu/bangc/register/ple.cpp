@@ -28,14 +28,8 @@ TORCH_LIBRARY_FRAGMENT(xllm_mlu, m) {
       "Tensor query_scale, Tensor conv_scale, Tensor(a!) packed_weight, "
       "Tensor(b!) affine_pair) -> ()");
   m.def(
-      "ple_projection_out(Tensor embedding, Tensor packed_weight, "
-      "Tensor(a!) kv) -> ()");
-  m.def(
       "ple_head_out(Tensor kv, Tensor hidden, Tensor affine_pair, "
       "Tensor(a!) values, Tensor(b!) normalized) -> ()");
-  m.def(
-      "ple_tail_out(Tensor values, Tensor normalized, Tensor(a!) history, "
-      "Tensor taps, Tensor hidden, Tensor(b!) output) -> ()");
   m.def(
       "ple_forward_out(Tensor embedding, Tensor hidden, Tensor packed_weight, "
       "Tensor affine_pair, Tensor taps, Tensor(a!) history, Tensor(b!) kv, "
@@ -58,10 +52,7 @@ TORCH_LIBRARY_IMPL(xllm_mlu, PrivateUse1, m) {
          TORCH_FN(xllm::kernel::mlu::bangc::ple_prepare_head_out));
   m.impl("ple_prepare_weights_out",
          TORCH_FN(xllm::kernel::mlu::bangc::ple_prepare_weights_out));
-  m.impl("ple_projection_out",
-         TORCH_FN(xllm::kernel::mlu::bangc::ple_projection_out));
   m.impl("ple_head_out", TORCH_FN(xllm::kernel::mlu::bangc::ple_head_out));
-  m.impl("ple_tail_out", TORCH_FN(xllm::kernel::mlu::bangc::ple_tail_out));
   m.impl("ple_forward_out",
          TORCH_FN(xllm::kernel::mlu::bangc::ple_forward_out));
 

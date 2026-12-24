@@ -13,9 +13,10 @@ limitations under the License.
 #include <mlu.h>
 
 #include <algorithm>
-#include <cmath>
+#include <cstdint>
 
 #include "kernels/mlu/bangc/src/qwen_gr/launchers.h"
+
 namespace xllm::kernel::mlu::bangc {
 namespace {
 #include "kernels/mlu/bangc/src/qwen_gr/device_utils.h"
@@ -34,7 +35,8 @@ __mlu_global__ void gr_mix_generic(int64_t rows,
   __nram__ float acc[kFeatureTile];
   for (int64_t row = taskId; row < rows; row += taskDim) {
     for (int64_t start = 0; start < width; start += kFeatureTile) {
-      const int32_t count = std::min<int64_t>(width - start, kFeatureTile);
+      const int32_t count =
+          static_cast<int32_t>(std::min<int64_t>(width - start, kFeatureTile));
       __bang_write_value(acc, count, 0.0f);
       for (int64_t stream = 0; stream < streams; ++stream) {
         load_bf16(bx, x, row, stream * width + start, count);
@@ -46,7 +48,7 @@ __mlu_global__ void gr_mix_generic(int64_t rows,
         __bang_bfloat162float(fx, by, count);
         __bang_add(acc, acc, fx, count);
       }
-      __bang_mul_scalar(acc, acc, 1.0f / streams, count);
+      __bang_mul_scalar(acc, acc, 1.0f / static_cast<float>(streams), count);
       __bang_float2bfloat16_rn(by, acc, count);
       __memcpy(output + row * width + start,
                by,
@@ -55,273 +57,8 @@ __mlu_global__ void gr_mix_generic(int64_t rows,
     }
   }
 }
-constexpr int32_t kMixElements = 32768;
-constexpr int32_t kMixOutputElements = 8192;
-constexpr int32_t kMixSlots = 2;
-__mlu_func__ void gr_mix_pipeline_load(bfloat16_t* nx,
-                                       bfloat16_t* lx,
-                                       int64_t task,
-                                       int64_t rows,
-                                       int64_t streams,
-                                       int64_t width,
-                                       GrView x,
-                                       GrView y,
-                                       int32_t br,
-                                       int32_t bf) {
-  const int64_t features = (width + bf - 1) / bf;
-  const int64_t row = task / features * br, feature = task % features * bf;
-  const int32_t nr = std::min<int64_t>(br, rows - row),
-                fc = std::min<int64_t>(bf, width - feature);
-  const int64_t b = sizeof(bfloat16_t), count = nr * fc;
-  __memcpy_io0_async(
-      nx,
-      static_cast<const bfloat16_t*>(x.data) + row * x.stride0 + feature,
-      fc * b,
-      GDRAM2NRAM,
-      fc * b,
-      nr - 1,
-      count * b,
-      streams - 1,
-      x.stride0 * b,
-      nr - 1,
-      width * b,
-      streams - 1);
-  __memcpy_io0_async(
-      lx,
-      static_cast<const bfloat16_t*>(y.data) + row * y.stride0 + feature,
-      fc * b,
-      GDRAM2NRAM,
-      fc * b,
-      nr - 1,
-      count * b,
-      streams - 1,
-      y.stride0 * b,
-      nr - 1,
-      width * b,
-      streams - 1);
-}
-__mlu_func__ void gr_mix_pipeline_store(bfloat16_t* output,
-                                        bfloat16_t* src,
-                                        int64_t task,
-                                        int64_t rows,
-                                        int64_t width,
-                                        int32_t br,
-                                        int32_t bf) {
-  const int64_t features = (width + bf - 1) / bf;
-  const int64_t row = task / features * br, feature = task % features * bf;
-  const int32_t nr = std::min<int64_t>(br, rows - row),
-                fc = std::min<int64_t>(bf, width - feature);
-  __memcpy_io1_async(output + row * width + feature,
-                     src,
-                     fc * sizeof(bfloat16_t),
-                     NRAM2GDRAM,
-                     width * sizeof(bfloat16_t),
-                     fc * sizeof(bfloat16_t),
-                     nr - 1);
-}
-__mlu_global__ void gr_mix_pipeline_device(int64_t rows,
-                                           int64_t streams,
-                                           int64_t width,
-                                           GrView normed,
-                                           GrView logits,
-                                           bfloat16_t* output,
-                                           int32_t br,
-                                           int32_t bf,
-                                           bool power_of_two_streams) {
-  __nram__ bfloat16_t nx[kMixSlots * kMixElements];
-  __nram__ bfloat16_t lx[kMixSlots * kMixElements];
-  __nram__ float values[kMixElements];
-  __nram__ float reduced[kMixOutputElements];
-  const int64_t ft = (width + bf - 1) / bf, tasks = ((rows + br - 1) / br) * ft;
-  if (taskId >= tasks) {
-    return;
-  }
-  gr_mix_pipeline_load(
-      nx, lx, taskId, rows, streams, width, normed, logits, br, bf);
-  int32_t slot = 0, last_slot = 0;
-  int64_t last_task = taskId;
-  for (int64_t task = taskId; task < tasks; task += taskDim) {
-    __sync();
-    if (task > taskId) {
-      auto* previous = lx + (1 - slot) * kMixElements;
-      gr_mix_pipeline_store(
-          output, previous, task - taskDim, rows, width, br, bf);
-    }
-    asm volatile("sync.pio1.cio0;" ::: "memory");
-    if (task + taskDim < tasks) {
-      gr_mix_pipeline_load(nx + (1 - slot) * kMixElements,
-                           lx + (1 - slot) * kMixElements,
-                           task + taskDim,
-                           rows,
-                           streams,
-                           width,
-                           normed,
-                           logits,
-                           br,
-                           bf);
-    }
-    const int64_t row = task / ft * br, feature = task % ft * bf;
-    const int32_t nr = std::min<int64_t>(br, rows - row),
-                  fc = std::min<int64_t>(bf, width - feature);
-    const int32_t out_count = nr * fc, count = streams * out_count;
-    auto* input = nx + slot * kMixElements;
-    auto* gates = lx + slot * kMixElements;
-    auto* destination = gates;
-    __bang_bfloat162float(values, gates, count);
-    __cn_vector_fast_sigmoid_f32(count, values, values);
-    __bang_float2bfloat16_rn(gates, values, count);
-    __bang_mul(gates, input, gates, count);
-    __bang_bfloat162float(values, gates, count);
-    __bang_sumpool(
-        reduced, values, out_count, 1, streams, 1, streams, streams, 1);
-    auto* acc = reduced;
-    // Host derives this metadata predicate; this backend cannot select
-    // ctpop for either integer width in a device power-of-two idiom.
-    if (power_of_two_streams) {
-      const float reciprocal = 1.f / streams;
-      asm volatile("mult.scalar.nram.rn.crn.bf16.f32 [%0], [%1], %2, %3;" ::"r"(
-                       destination),
-                   "r"(acc),
-                   "r"(reciprocal),
-                   "r"(out_count)
-                   : "memory");
-    } else {
-      const float divisor = static_cast<float>(streams);
-      asm volatile("div.scalar.nram.rn.f32 [%0], [%0], %1, %2;" ::"r"(acc),
-                   "r"(divisor),
-                   "r"(out_count)
-                   : "memory");
-      __bang_float2bfloat16_rn(destination, acc, out_count);
-    }
-    last_slot = slot;
-    last_task = task;
-    slot = 1 - slot;
-  }
-  __sync();
-  auto* last_output = lx + last_slot * kMixElements;
-  gr_mix_pipeline_store(output, last_output, last_task, rows, width, br, bf);
-  __sync();
-}
-
-// Small-wave tasks use one synchronous slot; a deep pipeline has no useful
-// overlap window here. Pack [stream,row,feature] and reduce along stream.
-__mlu_global__ void gr_mix_sync_device(int64_t rows,
-                                       int64_t streams,
-                                       int64_t width,
-                                       GrView normed,
-                                       GrView logits,
-                                       bfloat16_t* output,
-                                       int32_t br,
-                                       int32_t bf,
-                                       bool power_of_two_streams) {
-  __nram__ bfloat16_t input[kMixElements];
-  __nram__ bfloat16_t gates[kMixElements];
-  __nram__ float values[kMixElements];
-  __nram__ float reduced[kMixOutputElements];
-  const int64_t ft = (width + bf - 1) / bf;
-  const int64_t tasks = ((rows + br - 1) / br) * ft;
-  for (int64_t task = taskId; task < tasks; task += taskDim) {
-    const int64_t row = task / ft * br, feature = task % ft * bf;
-    const int32_t nr = std::min<int64_t>(br, rows - row);
-    const int32_t fc = std::min<int64_t>(bf, width - feature);
-    const int32_t out_count = nr * fc, count = streams * out_count;
-    const int64_t bytes = sizeof(bfloat16_t), panel = out_count * bytes;
-    __memcpy(input,
-             static_cast<const bfloat16_t*>(normed.data) +
-                 row * normed.stride0 + feature,
-             fc * bytes,
-             GDRAM2NRAM,
-             fc * bytes,
-             nr - 1,
-             panel,
-             streams - 1,
-             normed.stride0 * bytes,
-             nr - 1,
-             width * bytes,
-             streams - 1);
-    __memcpy(gates,
-             static_cast<const bfloat16_t*>(logits.data) +
-                 row * logits.stride0 + feature,
-             fc * bytes,
-             GDRAM2NRAM,
-             fc * bytes,
-             nr - 1,
-             panel,
-             streams - 1,
-             logits.stride0 * bytes,
-             nr - 1,
-             width * bytes,
-             streams - 1);
-    __bang_bfloat162float(values, gates, count);
-    __cn_vector_fast_sigmoid_f32(count, values, values);
-    __bang_float2bfloat16_rn(gates, values, count);
-    __bang_mul(gates, input, gates, count);
-    __bang_bfloat162float(values, gates, count);
-    __bang_sumpool(
-        reduced, values, out_count, 1, streams, 1, streams, streams, 1);
-    if (power_of_two_streams) {
-      const float reciprocal = 1.f / streams;
-      asm volatile(
-          "mult.scalar.nram.rn.crn.bf16.f32 [%0], [%1], %2, %3;" ::"r"(gates),
-          "r"(reduced),
-          "r"(reciprocal),
-          "r"(out_count)
-          : "memory");
-    } else {
-      const float divisor = static_cast<float>(streams);
-      asm volatile("div.scalar.nram.rn.f32 [%0], [%0], %1, %2;" ::"r"(reduced),
-                   "r"(divisor),
-                   "r"(out_count)
-                   : "memory");
-      __bang_float2bfloat16_rn(gates, reduced, out_count);
-    }
-    __memcpy(output + row * width + feature,
-             gates,
-             fc * bytes,
-             NRAM2GDRAM,
-             width * bytes,
-             fc * bytes,
-             nr - 1);
-  }
-}
-
-constexpr int32_t kMixVectorElements = 16384;
-__mlu_global__ void gr_mix_vector_device(int64_t rows,
-                                         int64_t streams,
-                                         int64_t width,
-                                         GrView normed,
-                                         GrView logits,
-                                         bfloat16_t* output) {
-  __nram__ bfloat16_t input[kMixVectorElements];
-  __nram__ bfloat16_t gates[kMixVectorElements];
-  __nram__ float products[kMixVectorElements];
-  __nram__ float activation[kMixVectorElements];
-  const int32_t count = static_cast<int32_t>(streams * width);
-  for (int64_t row = taskId; row < rows; row += taskDim) {
-    load_bf16(input, normed, row, 0, count);
-    load_bf16(gates, logits, row, 0, count);
-    __bang_bfloat162float(products, gates, count);
-    __cn_vector_fast_sigmoid_f32(count, activation, products);
-    __bang_float2bfloat16_rn(gates, activation, count);
-    __bang_mul(gates, input, gates, count);
-    __bang_bfloat162float(products, gates, count);
-    // Preserve the reference's stream addition order and two BF16 boundaries.
-    __bang_write_value(activation, static_cast<int32_t>(width), 0.0f);
-    for (int64_t stream = 0; stream < streams; ++stream) {
-      __bang_add(activation,
-                 activation,
-                 products + stream * width,
-                 static_cast<int32_t>(width));
-    }
-    __bang_mul_scalar(
-        activation, activation, 1.0f / streams, static_cast<int32_t>(width));
-    __bang_float2bfloat16_rn(gates, activation, static_cast<int32_t>(width));
-    __memcpy(
-        output + row * width, gates, width * sizeof(bfloat16_t), NRAM2GDRAM);
-  }
-}
-
 }  // namespace
+
 void launch_gr_mix(cnrtQueue_t queue,
                    int64_t rows,
                    int64_t streams,
@@ -333,77 +70,7 @@ void launch_gr_mix(cnrtQueue_t queue,
   if (rows == 0) {
     return;
   }
-  cnrtDim3_t grid = {static_cast<uint32_t>(core_count), 1, 1};
-  constexpr int64_t kMax2dSourceElements = INT32_MAX / sizeof(bfloat16_t);
-  // Contiguous high-wave rows use batched IO and two alternating input slots.
-  // All tile sizes come from the bounded NRAM footprint and runtime dimensions.
-  if (x.stride1 == 1 && y.stride1 == 1 && width > 0 && streams > 0 &&
-      streams <= 65536 && streams <= kMixElements &&
-      width <= kMax2dSourceElements && x.stride0 <= kMax2dSourceElements &&
-      y.stride0 <= kMax2dSourceElements) {
-    const int64_t cores = core_count;
-    // FP32 pooling C must be 128-byte aligned. Other widths retain the
-    // existing native vector/bounded path; no dimensions are discarded.
-    constexpr int64_t kPoolAlignment = 128 / sizeof(float);
-    if (rows <= 4 * cores && width % kPoolAlignment == 0) {
-      int64_t row_tile =
-          std::max<int64_t>(1, std::min<int64_t>(4, rows / cores));
-      while (row_tile > 1 &&
-             kMixElements / (streams * row_tile) < kPoolAlignment) {
-        row_tile /= 2;
-      }
-      const int64_t row_tasks = (rows + row_tile - 1) / row_tile;
-      const int64_t feature_groups =
-          std::max<int64_t>(1, (cores + row_tasks - 1) / row_tasks);
-      const int64_t target_features =
-          (width + feature_groups - 1) / feature_groups;
-      const int64_t aligned_features = (target_features + kPoolAlignment - 1) /
-                                       kPoolAlignment * kPoolAlignment;
-      const int64_t capacity = std::min<int64_t>(
-          kMixElements / (streams * row_tile), kMixOutputElements / row_tile);
-      const int64_t feature_tile =
-          std::min<int64_t>(std::min<int64_t>(width, aligned_features),
-                            capacity / kPoolAlignment * kPoolAlignment);
-      if (feature_tile >= kPoolAlignment) {
-        gr_mix_sync_device<<<grid, cnrtFuncTypeBlock, queue>>>(
-            rows,
-            streams,
-            width,
-            x,
-            y,
-            static_cast<bfloat16_t*>(output),
-            static_cast<int32_t>(row_tile),
-            static_cast<int32_t>(feature_tile),
-            (streams & (streams - 1)) == 0);
-        return;
-      }
-    }
-    if (rows > 4 * cores) {
-      const int32_t feature_tile = static_cast<int32_t>(std::min<int64_t>(
-          512, std::min<int64_t>(width, kMixElements / streams)));
-      const int32_t row_tile = static_cast<int32_t>(std::min<int64_t>(
-          16,
-          std::min<int64_t>(kMixElements / (streams * feature_tile),
-                            kMixOutputElements / feature_tile)));
-      gr_mix_pipeline_device<<<grid, cnrtFuncTypeBlock, queue>>>(
-          rows,
-          streams,
-          width,
-          x,
-          y,
-          static_cast<bfloat16_t*>(output),
-          row_tile,
-          feature_tile,
-          (streams & (streams - 1)) == 0);
-      return;
-    }
-  }
-  if (width > 0 && streams <= kMixVectorElements / width) {
-    gr_mix_vector_device<<<grid, cnrtFuncTypeBlock, queue>>>(
-        rows, streams, width, x, y, static_cast<bfloat16_t*>(output));
-    return;
-  }
-
+  const cnrtDim3_t grid = {static_cast<uint32_t>(core_count), 1, 1};
   gr_mix_generic<<<grid, cnrtFuncTypeBlock, queue>>>(
       rows, streams, width, x, y, static_cast<bfloat16_t*>(output));
 }

@@ -15,7 +15,6 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -23,424 +22,49 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/framework/model/graph_eager_context.h"
 #include "core/framework/parallel_state/parallel_state.h"
-#include "core/kernels/mlu/bangc/include/qwen_qsa.h"
 #include "core/kernels/mlu/bangc/include/qwen_qsa_pool_attention.h"
 #include "core/kernels/mlu/bangc/include/qwen_qsa_pool_score.h"
 #include "core/kernels/mlu/bangc/include/qwen_qsa_projection.h"
+#include "core/kernels/mlu/bangc/include/w8a8_linear.h"
 #include "core/kernels/ops_api.h"
 #include "core/layers/mlu/qwen4_exp/qwen4_exp_ops.h"
-#include "kernels/mlu/bangc/include/qwen_flash_next.h"
 
 namespace xllm::layer::qwen4_exp {
 
-namespace {
+struct PreparedQsaPoolSelection {
+  torch::Tensor table;
+  torch::Tensor ids;
+  int64_t batch = 0;
+  int64_t block_size = 0;
+};
 
-std::vector<int32_t> decode_host_lengths(const std::vector<int32_t>& lengths,
-                                         int32_t num_sequences) {
-  if (lengths.size() == static_cast<size_t>(num_sequences + 1)) {
-    CHECK_EQ(lengths.front(), 0);
-    std::vector<int32_t> counts;
-    counts.reserve(static_cast<size_t>(num_sequences));
-    for (size_t i = 1; i < lengths.size(); ++i) {
-      counts.emplace_back(lengths[i] - lengths[i - 1]);
-    }
-    return counts;
-  }
-  CHECK_EQ(lengths.size(), static_cast<size_t>(num_sequences));
-  return lengths;
-}
-
-}  // namespace
-
-void reset_qsa_m34_step_state(QsaM34StepState& state,
-                              const torch::Tensor& pos,
-                              const torch::Tensor& freqs,
-                              const ModelInputParams& params,
-                              int64_t total_rows) {
-  state.q_seq_lens = params.attention.host.q_seq_lens;
-  state.kv_seq_lens = params.attention.host.kv_seq_lens;
-  state.kpool_query_lens = params.attention.host.kpool_query_lens;
-  state.host_new_cache_slots = params.attention.host.new_cache_slots;
-  state.linear_state_ids = params.embedding.linear_state_ids;
-  state.positions = pos;
-  state.block_tables = params.attention.device.block_tables;
-  state.device_kv_seq_lens = params.attention.device.kv_seq_lens;
-  state.device_new_cache_slots = params.attention.device.new_cache_slots;
-  state.frequencies = freqs;
-  state.num_sequences = params.meta.num_sequences;
-  state.actual_num_sequences = params.meta.actual_num_sequences;
-  state.rows = static_cast<int32_t>(total_rows);
-  state.built = false;
-}
-
-bool is_qsa_m34_cache(const KVCache& cache, const ModelArgs& args) {
-  const torch::Tensor key_cache = cache.get_k_cache();
-  const torch::Tensor value_cache = cache.get_v_cache();
-  const torch::Tensor index_cache = cache.get_index_cache();
-  const auto& mrope_section = args.rope_scaling_mrope_section();
-  const bool mrope_ok = mrope_section.empty() ||
-                        (mrope_section.size() >= 3 && mrope_section[0] == 11 &&
-                         mrope_section[1] == 11 && mrope_section[2] == 10);
-  return mrope_ok && args.rope_scaling_factor() == 0.0f &&
-         key_cache.defined() && value_cache.defined() &&
-         index_cache.defined() && key_cache.device().is_privateuseone() &&
-         kernel::mlu::bangc::supports_qwen_qsa_m34(key_cache.get_device()) &&
-         key_cache.dim() == 4 && key_cache.size(1) == 2 &&
-         key_cache.size(3) == 256 && key_cache.size(2) >= 16 &&
-         key_cache.size(2) % 4 == 0 &&
-         value_cache.sizes() == key_cache.sizes() && index_cache.dim() == 4 &&
-         index_cache.size(1) == 1 && index_cache.size(2) == key_cache.size(2) &&
-         index_cache.size(3) == 256 &&
-         key_cache.scalar_type() == torch::kBFloat16 &&
-         value_cache.scalar_type() == torch::kBFloat16 &&
-         index_cache.scalar_type() == torch::kBFloat16 &&
-         (args.n_heads() == 16 || args.n_heads() == 24) &&
-         std::abs(args.partial_rotary_factor() - 0.25f) < 1e-6f &&
-         args.head_dim() == 256 && args.qsa_head_dim() == 128 &&
-         args.index_n_heads() == 4 && args.index_topk() == 2048 &&
-         args.index_kpool() == 4;
-}
-
-void ensure_qsa_m34_metadata(QsaM34StepState& state,
-                             const torch::Tensor& key_cache) {
-  if (state.built) {
-    return;
-  }
-  state.built = true;
-  state.metadata = QsaM34StepMetadata{};
-  state.metadata.rows = state.rows;
-  if (state.num_sequences <= 0 || state.rows <= 0) {
-    return;
-  }
-
-  const int64_t page_size = key_cache.size(2);
-  const torch::Device device = key_cache.device();
-
-  std::vector<int32_t> attn_q_lens =
-      decode_host_lengths(state.q_seq_lens, state.num_sequences);
-  std::vector<int32_t> host_kv_lens = state.kv_seq_lens;
-  if (host_kv_lens.empty() && state.device_kv_seq_lens.defined()) {
-    torch::Tensor kv_cpu =
-        state.device_kv_seq_lens.to(torch::kCPU, torch::kInt32).contiguous();
-    const int32_t* kv_ptr = kv_cpu.data_ptr<int32_t>();
-    host_kv_lens.assign(kv_ptr, kv_ptr + kv_cpu.numel());
-  }
-  std::vector<int32_t> attn_kv_lens =
-      decode_host_lengths(host_kv_lens, state.num_sequences);
-
-  std::vector<int32_t> logical_q_lens;
-  std::vector<int32_t> logical_kv_lens;
-  std::vector<int64_t> first_attn_rows;
-  if (!state.kpool_query_lens.empty()) {
-    logical_q_lens.reserve(state.kpool_query_lens.size());
-    logical_kv_lens.reserve(state.kpool_query_lens.size());
-    first_attn_rows.reserve(state.kpool_query_lens.size());
-    size_t attn_row = 0;
-    for (int32_t span : state.kpool_query_lens) {
-      CHECK_GT(span, 0);
-      first_attn_rows.emplace_back(static_cast<int64_t>(attn_row));
-      int32_t tokens = 0;
-      while (tokens < span) {
-        CHECK_LT(attn_row, attn_q_lens.size());
-        CHECK_GT(attn_q_lens[attn_row], 0);
-        tokens += attn_q_lens[attn_row++];
-      }
-      CHECK_EQ(tokens, span);
-      logical_q_lens.emplace_back(span);
-      logical_kv_lens.emplace_back(attn_kv_lens[attn_row - 1]);
-    }
-    CHECK_EQ(attn_row, attn_q_lens.size());
-  } else {
-    logical_q_lens = std::move(attn_q_lens);
-    logical_kv_lens = std::move(attn_kv_lens);
-    first_attn_rows.reserve(logical_q_lens.size());
-    for (size_t i = 0; i < logical_q_lens.size(); ++i) {
-      first_attn_rows.emplace_back(static_cast<int64_t>(i));
-    }
-  }
-
-  size_t live_reqs = 0;
-  if (state.linear_state_ids.empty()) {
-    // Full-attention MTP drafts have no recurrent slots. Graph padding is
-    // measured in attention rows, including expanded replay spans.
-    const int32_t live_rows = state.actual_num_sequences > 0
-                                  ? state.actual_num_sequences
-                                  : state.num_sequences;
-    CHECK_LE(live_rows, state.num_sequences);
-    while (live_reqs < first_attn_rows.size() &&
-           first_attn_rows[live_reqs] < live_rows) {
-      ++live_reqs;
-    }
-    if (live_reqs < first_attn_rows.size()) {
-      CHECK_EQ(first_attn_rows[live_reqs], live_rows)
-          << "QSA padding splits a logical request";
-    }
-  } else {
-    CHECK_EQ(state.linear_state_ids.size(), logical_q_lens.size());
-    while (live_reqs < state.linear_state_ids.size() &&
-           state.linear_state_ids[live_reqs] > kPaddingLinearStateId) {
-      ++live_reqs;
-    }
-    for (size_t r = live_reqs; r < state.linear_state_ids.size(); ++r) {
-      CHECK_LE(state.linear_state_ids[r], kPaddingLinearStateId)
-          << "Non-contiguous padding in linear_state_ids";
-    }
-  }
-  if (live_reqs == 0) {
-    return;
-  }
-
-  int64_t valid = 0;
-  for (size_t r = 0; r < live_reqs; ++r) {
-    valid += logical_q_lens[r];
-  }
-  CHECK_GT(valid, 0);
-  CHECK_LE(valid, state.rows);
-
-  std::vector<int32_t> host_slots;
-  const int32_t* slots_ptr = nullptr;
-  if (state.host_new_cache_slots.size() >= static_cast<size_t>(valid)) {
-    slots_ptr = state.host_new_cache_slots.data();
-  } else {
-    CHECK(state.device_new_cache_slots.defined());
-    torch::Tensor slots_cpu = state.device_new_cache_slots.narrow(0, 0, valid)
-                                  .to(torch::kCPU, torch::kInt32)
-                                  .contiguous();
-    const int32_t* p = slots_cpu.data_ptr<int32_t>();
-    host_slots.assign(p, p + valid);
-    slots_ptr = host_slots.data();
-  }
-  const bool use_mrope_3d = state.positions.defined() &&
-                            state.positions.dim() == 2 &&
-                            state.positions.size(0) == 3;
-  const bool use_device_1d_positions = !use_mrope_3d &&
-                                       state.positions.defined() &&
-                                       state.positions.numel() >= valid;
-
-  std::vector<int32_t> i32_pack;
-  i32_pack.reserve(static_cast<size_t>(
-      (use_mrope_3d || use_device_1d_positions) ? valid : valid * 4));
-  std::vector<int64_t> req_h;
-  req_h.reserve(static_cast<size_t>(valid));
-  std::vector<int64_t> main_slot_h;
-  main_slot_h.reserve(static_cast<size_t>(valid));
-  int64_t max_kv_len = 0;
-  int32_t max_visible = 0;
-  int32_t num_runs = 0;
-  int64_t origin = 0;
-  bool has_any_placeholder = false;
-  auto is_placeholder = [&](int64_t tok) -> bool {
-    return slots_ptr[tok] <= 0;
-  };
-
-  for (size_t r = 0; r < live_reqs; ++r) {
-    const int64_t q = logical_q_lens[r];
-    const int64_t total = logical_kv_lens[r];
-    const int64_t base_pos = total - q;
-    max_kv_len = std::max(max_kv_len, total);
-    max_visible =
-        std::max<int32_t>(max_visible, static_cast<int32_t>(total / 4));
-    num_runs += static_cast<int32_t>((q + 15) / 16);
-
-    for (int64_t k = 0; k < q; ++k) {
-      const int64_t tok = origin + k;
-      const bool ph = is_placeholder(tok);
-      if (ph) {
-        has_any_placeholder = true;
-        i32_pack.emplace_back(0);
-        req_h.emplace_back(static_cast<int64_t>(r));
-        main_slot_h.emplace_back(-1);
-        continue;
-      }
-      const int64_t pos_k = base_pos + k;
-      CHECK_GE(pos_k, 0);
-      i32_pack.emplace_back(static_cast<int32_t>(pos_k));
-      req_h.emplace_back(static_cast<int64_t>(r));
-      main_slot_h.emplace_back(static_cast<int64_t>(slots_ptr[tok]));
-    }
-    origin += q;
-  }
-
-  if (!use_mrope_3d && !use_device_1d_positions) {
-    for (int64_t i = 0; i < valid; ++i) {
-      const int32_t p = i32_pack[static_cast<size_t>(i)];
-      i32_pack.emplace_back(p);
-      i32_pack.emplace_back(p);
-      i32_pack.emplace_back(p);
-    }
-  }
-
-  auto upload_async = [&](const void* src,
-                          int64_t count,
-                          size_t elem_bytes,
-                          torch::ScalarType dtype,
-                          std::array<torch::Tensor, 4>& host_ring,
-                          std::array<torch_mlu::MLUEvent, 4>& host_events,
-                          std::array<bool, 4>& event_recorded,
-                          torch::Tensor& dev_stage,
-                          uint32_t slot_idx) -> torch::Tensor {
-    constexpr int64_t kMaxCachedElems = 65536;
-    if (count > kMaxCachedElems) {
-      torch::Tensor h = torch::empty({count},
-                                     torch::TensorOptions()
-                                         .dtype(dtype)
-                                         .device(torch::kCPU)
-                                         .pinned_memory(true));
-      std::memcpy(h.data_ptr(), src, static_cast<size_t>(count) * elem_bytes);
-      torch::Tensor d = torch::empty(
-          {count}, torch::TensorOptions().dtype(dtype).device(device));
-      d.copy_(h, /*non_blocking=*/true);
-      return d;
-    }
-    if (event_recorded[slot_idx]) {
-      host_events[slot_idx].synchronize();
-    }
-    torch::Tensor& h = host_ring[slot_idx];
-    if (!h.defined() || h.numel() < count) {
-      const int64_t cap = std::min<int64_t>(kMaxCachedElems,
-                                            std::max<int64_t>(count * 2, 1024));
-      h = torch::empty({cap},
-                       torch::TensorOptions()
-                           .dtype(dtype)
-                           .device(torch::kCPU)
-                           .pinned_memory(true));
-    }
-    if (!dev_stage.defined() || dev_stage.numel() < count ||
-        dev_stage.device() != device) {
-      const int64_t cap = std::min<int64_t>(kMaxCachedElems,
-                                            std::max<int64_t>(count * 2, 1024));
-      dev_stage = torch::empty(
-          {cap}, torch::TensorOptions().dtype(dtype).device(device));
-    }
-    std::memcpy(h.data_ptr(), src, static_cast<size_t>(count) * elem_bytes);
-    torch::Tensor d_view = dev_stage.narrow(0, 0, count);
-    d_view.copy_(h.narrow(0, 0, count), /*non_blocking=*/true);
-    host_events[slot_idx].place(torch_mlu::getCurrentMLUStream(device.index()));
-    event_recorded[slot_idx] = true;
-    return d_view;
-  };
-  const uint32_t slot_idx = state.stage_slot;
-  state.stage_slot = (state.stage_slot + 1u) & 3u;
-
-  const int64_t i32_elems = static_cast<int64_t>(i32_pack.size());
-  const int64_t i32_i64_slots = (i32_elems + 1) / 2;
-  std::vector<int64_t> i64_pack;
-  i64_pack.reserve(static_cast<size_t>(i32_i64_slots + valid * 2));
-  i64_pack.resize(static_cast<size_t>(i32_i64_slots), 0);
-  if (i32_elems > 0) {
-    std::memcpy(i64_pack.data(),
-                i32_pack.data(),
-                static_cast<size_t>(i32_elems) * sizeof(int32_t));
-  }
-  const int64_t off_req = static_cast<int64_t>(i64_pack.size());
-  i64_pack.insert(i64_pack.end(), req_h.begin(), req_h.end());
-  const int64_t off_main_slot = static_cast<int64_t>(i64_pack.size());
-  i64_pack.insert(i64_pack.end(), main_slot_h.begin(), main_slot_h.end());
-  torch::Tensor i64_dev = upload_async(i64_pack.data(),
-                                       static_cast<int64_t>(i64_pack.size()),
-                                       sizeof(int64_t),
-                                       torch::kInt64,
-                                       state.host_i64_ring,
-                                       state.host_i64_events,
-                                       state.host_i64_event_recorded,
-                                       state.dev_i64_stage,
-                                       slot_idx);
-  torch::Tensor i32_dev =
-      i64_dev.narrow(0, 0, i32_i64_slots).view(torch::kInt32);
-  QsaM34StepMetadata& meta = state.metadata;
-  meta.position = i32_dev.narrow(0, 0, valid);
-  meta.request = i64_dev.narrow(0, off_req, valid);
-  meta.main_slot = i64_dev.narrow(0, off_main_slot, valid);
-  if (use_mrope_3d) {
-    meta.rope_pos = state.positions.narrow(1, 0, valid)
-                        .transpose(0, 1)
-                        .to(torch::kInt32)
-                        .contiguous();
-  } else if (use_device_1d_positions) {
-    meta.rope_pos = state.positions.reshape({-1})
-                        .narrow(0, 0, valid)
-                        .to(device, torch::kInt32)
-                        .unsqueeze(1)
-                        .expand({valid, 3})
-                        .contiguous();
-  } else {
-    meta.rope_pos = i32_dev.narrow(0, valid, valid * 3).view({valid, 3});
-  }
-
-  const int64_t live_cols = std::clamp<int64_t>(
-      (max_kv_len + page_size - 1) / page_size, 1, state.block_tables.size(1));
-  bool uniform_stride = true;
-  int64_t stride = 1;
-  if (live_reqs > 1) {
-    stride = first_attn_rows[1] - first_attn_rows[0];
-    if (stride <= 0 || first_attn_rows[0] != 0) {
-      uniform_stride = false;
-    } else {
-      for (size_t r = 1; r < live_reqs; ++r) {
-        if (first_attn_rows[r] != static_cast<int64_t>(r) * stride) {
-          uniform_stride = false;
-          break;
-        }
-      }
-    }
-  } else if (first_attn_rows[0] != 0) {
-    uniform_stride = false;
-  }
-
-  if (uniform_stride) {
-    meta.table =
-        state.block_tables
-            .slice(0, 0, static_cast<int64_t>(live_reqs) * stride, stride)
-            .narrow(1, 0, live_cols)
-            .to(torch::kInt64)
-            .contiguous();
-  } else {
-    torch::Tensor rows_dev =
-        torch::tensor(std::vector<int64_t>(first_attn_rows.begin(),
-                                           first_attn_rows.begin() + live_reqs),
-                      torch::TensorOptions().dtype(torch::kInt64))
-            .to(device);
-    meta.table = state.block_tables.index_select(0, rows_dev)
-                     .narrow(1, 0, live_cols)
-                     .to(torch::kInt64)
-                     .contiguous();
-  }
-
-  meta.valid = static_cast<int32_t>(valid);
-  meta.max_visible = max_visible;
-  meta.single_h0 = !has_any_placeholder && live_reqs == 1 &&
-                   (logical_kv_lens[0] - logical_q_lens[0]) == 0;
-  meta.num_runs = num_runs;
-}
-
-torch::Tensor qsa_attention(const torch::Tensor& query,
-                            const torch::Tensor& index_query,
-                            const KVCache& cache,
-                            const torch::Tensor& block_table,
-                            const torch::Tensor& visible,
-                            const torch::Tensor& norm_weight,
-                            const ModelArgs& args,
-                            int64_t eager_visible,
-                            bool pooled_cache,
-                            GraphEagerContext* eager_context,
-                            std::function<torch::Tensor()> prepare_index_query,
-                            const torch::Tensor& query_offsets,
-                            const torch::Tensor& commit_bounds,
-                            std::function<void()> maintain_dense_cache,
-                            const torch::Tensor& output_gate) {
+PreparedQsaPoolSelection prepare_qsa_pool_selection(
+    const torch::Tensor& query,
+    const torch::Tensor& index_query,
+    const KVCache& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& visible,
+    const torch::Tensor& norm_weight,
+    const ModelArgs& args,
+    int64_t eager_visible,
+    bool pooled_cache,
+    GraphEagerContext* eager_context,
+    std::function<torch::Tensor()> prepare_index_query,
+    const torch::Tensor& query_offsets,
+    const torch::Tensor& commit_bounds,
+    std::function<void()> maintain_dense_cache) {
   CHECK_EQ(visible.scalar_type(), torch::kInt32);
   CHECK_EQ(block_table.scalar_type(), torch::kInt32);
   const auto& key_cache = cache.get_k_cache();
-  const auto& value_cache = cache.get_v_cache();
   const auto& index_cache = cache.get_index_cache();
   const int64_t block_size = key_cache.size(2);
   const int64_t batch = block_table.dim() == 1 ? 1 : block_table.size(0);
   CHECK_GT(batch, 0);
   CHECK_EQ(query.size(0) % batch, 0);
-  auto table = block_table.reshape({batch, -1});
+  torch::Tensor table = block_table.reshape({batch, -1});
   if (eager_visible >= 0) {
     const int64_t columns = (eager_visible + block_size - 1) / block_size;
-    table = table.slice(-1, 0, columns);
+    table = table.slice(/*dim=*/-1, /*start=*/0, /*end=*/columns);
   }
   torch::Tensor ids;
   if (eager_context != nullptr) {
@@ -470,16 +94,17 @@ torch::Tensor qsa_attention(const torch::Tensor& query,
           const torch::Tensor prepared_query = sparse && prepare_index_query
                                                    ? prepare_index_query()
                                                    : index_query;
-          ids.copy_(select_qsa_ids(prepared_query,
-                                   index_cache,
-                                   table.slice(-1, 0, columns),
-                                   visible,
-                                   norm_weight,
-                                   args,
-                                   history,
-                                   pooled_cache,
-                                   query_offsets,
-                                   commit_bounds));
+          ids.copy_(select_qsa_ids(
+              prepared_query,
+              index_cache,
+              table.slice(/*dim=*/-1, /*start=*/0, /*end=*/columns),
+              visible,
+              norm_weight,
+              args,
+              history,
+              pooled_cache,
+              query_offsets,
+              commit_bounds));
         });
   } else {
     const int64_t history =
@@ -495,17 +120,51 @@ torch::Tensor qsa_attention(const torch::Tensor& query,
                          query_offsets,
                          commit_bounds);
   }
-  return kernel::mlu::bangc::qwen_qsa_pool_attention(query,
-                                                     key_cache,
-                                                     value_cache,
-                                                     ids,
-                                                     visible,
-                                                     table,
-                                                     query.size(0) / batch,
-                                                     block_size,
-                                                     args.index_topk(),
-                                                     args.index_kpool(),
-                                                     output_gate);
+  return {std::move(table), std::move(ids), batch, block_size};
+}
+
+torch::Tensor qsa_attention(const torch::Tensor& query,
+                            const torch::Tensor& index_query,
+                            const KVCache& cache,
+                            const torch::Tensor& block_table,
+                            const torch::Tensor& visible,
+                            const torch::Tensor& norm_weight,
+                            const ModelArgs& args,
+                            int64_t eager_visible,
+                            bool pooled_cache,
+                            GraphEagerContext* eager_context,
+                            std::function<torch::Tensor()> prepare_index_query,
+                            const torch::Tensor& query_offsets,
+                            const torch::Tensor& commit_bounds,
+                            std::function<void()> maintain_dense_cache,
+                            const torch::Tensor& output_gate) {
+  PreparedQsaPoolSelection selection =
+      prepare_qsa_pool_selection(query,
+                                 index_query,
+                                 cache,
+                                 block_table,
+                                 visible,
+                                 norm_weight,
+                                 args,
+                                 eager_visible,
+                                 pooled_cache,
+                                 eager_context,
+                                 std::move(prepare_index_query),
+                                 query_offsets,
+                                 commit_bounds,
+                                 std::move(maintain_dense_cache));
+  return kernel::mlu::bangc::qwen_qsa_pool_attention(
+      query,
+      cache.get_k_cache(),
+      cache.get_v_cache(),
+      selection.ids,
+      visible,
+      selection.table,
+      query.size(0) / selection.batch,
+      selection.block_size,
+      args.index_topk(),
+      args.index_kpool(),
+      output_gate);
 }
 }  // namespace xllm::layer::qwen4_exp
 namespace xllm::layer {
@@ -549,6 +208,9 @@ void Qwen4ExpQSAImpl::load_state_dict(const StateDict& dict) {
                               {"k_norm.weight", &k_norm_weight_}}) {
     auto value = dict.get_tensor(name);
     if (value.defined()) {
+      CHECK(value.is_floating_point())
+          << "Qwen4ExpQSA does not support quantized weight " << name
+          << " with dtype " << value.scalar_type();
       *weight = value.to(options_).clone();
       if (weight == &q_norm_weight_) {
         q_norm_.load_weight(*weight, args_.head_dim(), args_.rms_norm_eps());
@@ -565,177 +227,6 @@ void Qwen4ExpQSAImpl::verify_loaded_weights(const std::string& prefix) const {
   CHECK(k_norm_weight_.defined()) << prefix << "k_norm.weight";
   indexer_->verify_loaded_weights(prefix + "indexer.");
 }
-torch::Tensor Qwen4ExpQSAImpl::forward_m34(
-    const torch::Tensor& x,
-    KVCache& cache,
-    const ModelInputParams& params,
-    qwen4_exp::QsaM34StepState* qsa_m34_state) {
-  CHECK(qsa_m34_state != nullptr)
-      << "QSA m34 cache requires QsaM34StepState from Qwen4ExpModelImpl";
-  const torch::Tensor key_cache = cache.get_k_cache();
-  const torch::Tensor index_cache = cache.get_index_cache();
-  const torch::Tensor value_cache = cache.get_v_cache();
-  const int32_t local_q_heads =
-      static_cast<int32_t>(args_.n_heads() / tp_group_->world_size());
-  const int32_t local_kv_heads = static_cast<int32_t>(key_cache.size(1));
-  const int64_t z_cols = static_cast<int64_t>(local_q_heads) * 512 +
-                         static_cast<int64_t>(local_kv_heads) * 512;
-  const int64_t o_cols = static_cast<int64_t>(local_q_heads) * 256;
-  const int64_t hidden_size = x.size(1);
-  // Capture static S1a/S1b/S6 GEMMs inside MLU Graph whenever the small-M fused
-  // dual-projection kernel would not trigger (e.g. TP1 35B with z_cols=9216,
-  // o_cols=4096), avoiding eager CNNL launches per QSA layer.
-  const bool graph_capture_projs =
-      params.graph.eager_context != nullptr &&
-      (o_cols > 2048 || (z_cols + 640) * hidden_size > 12582912);
-
-  if (graph_capture_projs) {
-    torch::Tensor x_in = x.contiguous();
-    const int64_t rows = x_in.size(0);
-    const int64_t proj_cols = indexer_->projection_weight().size(0);
-    const bool use_shared_graph_buf =
-        qsa_m34_state->graph_z_buf.defined() &&
-        qsa_m34_state->graph_proj_buf.defined() &&
-        qsa_m34_state->graph_attn_buf.defined() &&
-        rows <= qsa_m34_state->graph_z_buf.size(0) &&
-        qsa_m34_state->graph_z_buf.size(1) == z_cols &&
-        qsa_m34_state->graph_proj_buf.size(1) == proj_cols &&
-        qsa_m34_state->graph_attn_buf.size(1) == o_cols;
-    torch::Tensor z_buf;
-    torch::Tensor proj_buf;
-    torch::Tensor attn_out;
-    if (use_shared_graph_buf) {
-      z_buf = qsa_m34_state->graph_z_buf.narrow(0, 0, rows);
-      proj_buf = qsa_m34_state->graph_proj_buf.narrow(0, 0, rows);
-      attn_out = qsa_m34_state->graph_attn_buf.narrow(0, 0, rows);
-      if (!kernel::mlu::bangc::try_qwen_qsa_m34_dual_proj_out(
-              x_in,
-              qkv_proj_->weight(),
-              indexer_->projection_weight(),
-              z_buf,
-              proj_buf)) {
-        torch::mm_out(z_buf, x_in, qkv_proj_->weight().t());
-        torch::mm_out(proj_buf, x_in, indexer_->projection_weight().t());
-      }
-    } else {
-      z_buf = torch::empty({rows, z_cols}, x_in.options());
-      proj_buf = torch::empty({rows, proj_cols}, x_in.options());
-      if (!kernel::mlu::bangc::try_qwen_qsa_m34_dual_proj_out(
-              x_in,
-              qkv_proj_->weight(),
-              indexer_->projection_weight(),
-              z_buf,
-              proj_buf)) {
-        torch::mm_out(z_buf, x_in, qkv_proj_->weight().t());
-        torch::mm_out(proj_buf, x_in, indexer_->projection_weight().t());
-      }
-      attn_out = torch::empty({rows, o_cols}, x_in.options());
-    }
-    auto run_core = [this,
-                     z_buf,
-                     proj_buf,
-                     attn_out,
-                     key_cache,
-                     index_cache,
-                     value_cache,
-                     local_q_heads,
-                     hidden_size,
-                     qsa_m34_state](int64_t /*unused*/) mutable {
-      qwen4_exp::ensure_qsa_m34_metadata(*qsa_m34_state, key_cache);
-      const qwen4_exp::QsaM34StepMetadata& meta = qsa_m34_state->metadata;
-      kernel::mlu::bangc::QsaM34Inputs inputs;
-      inputs.hidden_size = static_cast<int32_t>(hidden_size);
-      inputs.precomputed_z = z_buf;
-      inputs.precomputed_proj = proj_buf;
-      inputs.attn_output = attn_out;
-      inputs.wq = q_norm_weight_;
-      inputs.wk = k_norm_weight_;
-      inputs.wiq = indexer_->query_norm_weight();
-      inputs.wik = indexer_->key_norm_bf16_weight();
-      inputs.position = meta.position;
-      inputs.rope_pos = meta.rope_pos;
-      inputs.frequencies = qsa_m34_state->frequencies;
-      inputs.request = meta.request;
-      inputs.table = meta.table;
-      inputs.ctable = meta.table;
-      inputs.main_slot = meta.main_slot;
-      inputs.cache = key_cache;
-      inputs.comp = index_cache;
-      inputs.value_cache = value_cache;
-      inputs.valid = meta.valid;
-      inputs.num_q_heads = local_q_heads;
-      inputs.max_visible = meta.max_visible;
-      inputs.is_reuse = false;
-      inputs.single_h0 = meta.single_h0;
-      inputs.num_runs = meta.num_runs;
-      inputs.eps = static_cast<float>(args_.rms_norm_eps());
-      kernel::mlu::bangc::qwen_qsa_m34_forward(inputs);
-    };
-    params.graph.eager_context->run_eager(std::move(run_core));
-    torch::Tensor out = torch::linear(attn_out, o_proj_->weight());
-    if (tp_group_->world_size() > 1) {
-      return parallel_state::reduce(out, tp_group_);
-    }
-    return out;
-  }
-
-  auto run_m34 = [this,
-                  x_in = x.contiguous(),
-                  key_cache,
-                  index_cache,
-                  value_cache,
-                  local_q_heads,
-                  qsa_m34_state](const torch::Tensor& out_buf) {
-    qwen4_exp::ensure_qsa_m34_metadata(*qsa_m34_state, key_cache);
-    const qwen4_exp::QsaM34StepMetadata& meta = qsa_m34_state->metadata;
-    kernel::mlu::bangc::QsaM34Inputs inputs;
-    inputs.x = x_in;
-    inputs.wqkv = qkv_proj_->weight();
-    inputs.wo = o_proj_->weight();
-    inputs.wi = indexer_->projection_weight();
-    inputs.wq = q_norm_weight_;
-    inputs.wk = k_norm_weight_;
-    inputs.wiq = indexer_->query_norm_weight();
-    inputs.wik = indexer_->key_norm_bf16_weight();
-    inputs.position = meta.position;
-    inputs.rope_pos = meta.rope_pos;
-    inputs.frequencies = qsa_m34_state->frequencies;
-    inputs.request = meta.request;
-    inputs.table = meta.table;
-    inputs.ctable = meta.table;
-    inputs.main_slot = meta.main_slot;
-    inputs.cache = key_cache;
-    inputs.comp = index_cache;
-    inputs.value_cache = value_cache;
-    inputs.output = out_buf;
-    inputs.valid = meta.valid;
-    inputs.num_q_heads = local_q_heads;
-    inputs.max_visible = meta.max_visible;
-    inputs.is_reuse = false;
-    inputs.single_h0 = meta.single_h0;
-    inputs.num_runs = meta.num_runs;
-    inputs.eps = static_cast<float>(args_.rms_norm_eps());
-    torch::Tensor result = kernel::mlu::bangc::qwen_qsa_m34_forward(inputs);
-    if (tp_group_->world_size() > 1) {
-      torch::Tensor reduced = parallel_state::reduce(result, tp_group_);
-      if (out_buf.defined() && !reduced.is_same(out_buf)) {
-        out_buf.copy_(reduced);
-        return out_buf;
-      }
-      return reduced;
-    }
-    return result;
-  };
-
-  if (params.graph.eager_context != nullptr) {
-    torch::Tensor out = torch::empty(x.sizes(), x.options());
-    params.graph.eager_context->run_eager(
-        [run_m34 = std::move(run_m34), out](int64_t) mutable { run_m34(out); });
-    return out;
-  }
-  return run_m34(torch::Tensor());
-}
-
 namespace {
 
 bool supports_cp_projection(
@@ -763,7 +254,14 @@ kernel::mlu::bangc::QsaProjectionOutput project_cp(
   return local;
 }
 
-torch::Tensor single_token_attention(
+struct SingleTokenSelection {
+  torch::Tensor table;
+  torch::Tensor visible;
+  torch::Tensor ids;
+  int64_t page_size = 0;
+};
+
+SingleTokenSelection select_single_token_pool_ids(
     const kernel::mlu::bangc::QsaProjectionOutput& prepared,
     const KVCache& cache,
     const ModelInputParams& params,
@@ -772,10 +270,11 @@ torch::Tensor single_token_attention(
   const auto& device = params.attention.device;
   const int64_t batch = prepared.query.size(0);
   const int64_t page_size = cache.get_k_cache().size(2);
-  const auto table = device.block_tables.reshape({batch, -1});
-  auto visible = torch::empty({batch}, table.options().dtype(torch::kInt32));
-  auto ids = torch::empty({batch, args.index_topk() / args.index_kpool()},
-                          visible.options());
+  const torch::Tensor table = device.block_tables.reshape({batch, -1});
+  torch::Tensor visible =
+      torch::empty({batch}, table.options().dtype(torch::kInt32));
+  torch::Tensor ids = torch::empty(
+      {batch, args.index_topk() / args.index_kpool()}, visible.options());
   // Keep the graph outputs at fixed addresses. Select the scoring path from
   // the live history at replay, including the first step across the dense
   // limit.
@@ -791,8 +290,10 @@ torch::Tensor single_token_attention(
        page_size,
        visible,
        ids](int64_t history) {
-        const auto live_table =
-            table.slice(-1, 0, (history + page_size - 1) / page_size);
+        const torch::Tensor live_table = table.slice(
+            /*dim=*/-1,
+            /*start=*/0,
+            /*end=*/(history + page_size - 1) / page_size);
         const auto& weight = indexer->key_norm_weight();
         const int64_t groups = history / args.index_kpool();
         if (kernel::mlu::bangc::try_qwen_qsa_decode_indexer_out(
@@ -808,8 +309,13 @@ torch::Tensor single_token_attention(
                 args.rms_norm_eps())) {
           return;
         }
-        auto metadata = kernel::mlu::bangc::qsa_uniform_metadata(
-            kv_lens, valid, 1, 1, args.index_kpool(), true);
+        kernel::mlu::bangc::QsaRequestMetadata metadata =
+            kernel::mlu::bangc::qsa_uniform_metadata(kv_lens,
+                                                     valid,
+                                                     /*span=*/1,
+                                                     /*score_span=*/1,
+                                                     args.index_kpool(),
+                                                     /*with_bounds=*/true);
         visible.copy_(metadata.visible);
         if (groups <= ids.size(1)) {
           qwen4_exp::update_qsa_pooled_cache(
@@ -828,14 +334,25 @@ torch::Tensor single_token_attention(
                                             metadata.score_offsets,
                                             metadata.commit_bounds));
       });
+  return {table, visible, ids, page_size};
+}
+
+torch::Tensor single_token_attention(
+    const kernel::mlu::bangc::QsaProjectionOutput& prepared,
+    const KVCache& cache,
+    const ModelInputParams& params,
+    const Qwen4ExpIndexer& indexer,
+    const ModelArgs& args) {
+  SingleTokenSelection selection =
+      select_single_token_pool_ids(prepared, cache, params, indexer, args);
   return kernel::mlu::bangc::qwen_qsa_pool_attention(prepared.query,
                                                      cache.get_k_cache(),
                                                      cache.get_v_cache(),
-                                                     ids,
-                                                     visible,
-                                                     table,
+                                                     selection.ids,
+                                                     selection.visible,
+                                                     selection.table,
                                                      /*span=*/1,
-                                                     page_size,
+                                                     selection.page_size,
                                                      args.index_topk(),
                                                      args.index_kpool(),
                                                      prepared.gate);
@@ -843,18 +360,12 @@ torch::Tensor single_token_attention(
 
 }  // namespace
 
-torch::Tensor Qwen4ExpQSAImpl::forward(
-    const torch::Tensor& x,
-    const torch::Tensor& cos,
-    const torch::Tensor& sin,
-    KVCache& cache,
-    const ModelInputParams& params,
-    const prefill_cp::Context* cp,
-    qwen4_exp::QsaM34StepState* qsa_m34_state) {
-  if (cp == nullptr && qsa_m34_state != nullptr &&
-      qwen4_exp::is_qsa_m34_cache(cache, args_)) {
-    return forward_m34(x, cache, params, qsa_m34_state);
-  }
+torch::Tensor Qwen4ExpQSAImpl::forward(const torch::Tensor& x,
+                                       const torch::Tensor& cos,
+                                       const torch::Tensor& sin,
+                                       KVCache& cache,
+                                       const ModelInputParams& params,
+                                       const prefill_cp::Context* cp) {
   const int64_t count = x.size(0);
   const int64_t dim = args_.head_dim();
   const bool graph_decode =
@@ -873,9 +384,21 @@ torch::Tensor Qwen4ExpQSAImpl::forward(
   auto key_cache = cache.get_k_cache();
   auto value_cache = cache.get_v_cache();
   auto index_cache = cache.get_index_cache();
+  const bool qkv_quantized = qkv_proj_->is_weight_scale_loaded() &&
+                             qkv_proj_->weight().scalar_type() == torch::kInt8;
+  const std::optional<torch::Tensor> o_weight_scale =
+      o_proj_->dynamic_int8_weight_scale();
+  const bool o_quantized = o_weight_scale.has_value();
   kernel::mlu::bangc::QsaProjectionInput projection_input;
   projection_input.input = x;
   projection_input.qkv_weight = qkv_proj_->weight();
+  if (qkv_quantized) {
+    projection_input.qkv_weight_scale = qkv_proj_->weight_scale();
+    if (std::optional<torch::Tensor> smooth = qkv_proj_->smooth();
+        smooth.has_value()) {
+      projection_input.qkv_input_smooth = *smooth;
+    }
+  }
   projection_input.index_weight = indexer_->projection_weight();
   projection_input.q_gamma = q_norm_.scale();
   projection_input.k_gamma = k_norm_.scale();
@@ -896,14 +419,105 @@ torch::Tensor Qwen4ExpQSAImpl::forward(
                     : kernel::mlu::bangc::QsaProjectionCacheMode::DENSE;
   auto project_output = [&](const torch::Tensor& output) {
     // The attention kernel has already applied the output gate.
-    auto projected = torch::linear(output.flatten(1), o_proj_->weight());
+    torch::Tensor flat = output.flatten(1);
+    if (o_quantized) {
+      if (!o_proj_->bias().has_value() &&
+          kernel::mlu::bangc::supports_w8a8_fused_linear(
+              flat,
+              o_proj_->weight(),
+              *o_weight_scale,
+              o_proj_->smooth().value_or(torch::Tensor()))) {
+        torch::Tensor projected = kernel::mlu::bangc::w8a8_fused_linear_forward(
+            flat,
+            o_proj_->weight(),
+            *o_weight_scale,
+            o_proj_->smooth().value_or(torch::Tensor()));
+        return tp_group_->world_size() > 1
+                   ? parallel_state::reduce(projected, tp_group_)
+                   : projected;
+      }
+      return o_proj_->forward(flat);
+    }
+    torch::Tensor projected = torch::linear(flat, o_proj_->weight());
     return tp_group_->world_size() > 1
                ? parallel_state::reduce(projected, tp_group_)
                : projected;
   };
+  auto project_quantized_output = [&](const torch::Tensor& y_q,
+                                      const torch::Tensor& y_scale) {
+    kernel::ScaledMatmulParams mm_params;
+    mm_params.a = y_q;
+    mm_params.b = o_proj_->weight();
+    mm_params.a_scale = y_scale;
+    mm_params.b_scale = *o_weight_scale;
+    mm_params.output_dtype = x.scalar_type();
+    mm_params.a_quant_bit_size = 8;
+    mm_params.beta = 0.0;
+    torch::Tensor projected = kernel::scaled_matmul(mm_params);
+    return tp_group_->world_size() > 1
+               ? parallel_state::reduce(projected, tp_group_)
+               : projected;
+  };
+  const torch::Tensor o_smooth =
+      o_quantized ? o_proj_->smooth().value_or(torch::Tensor())
+                  : torch::Tensor();
+  // For small decode batches (<= 16) with in_features == 2048, the fused
+  // single-kernel W8A8 linear outperforms quantizing attention output into a
+  // separate scaled_matmul launch.
+  const bool prefer_quant_prefuse =
+      o_quantized && !o_proj_->bias().has_value() &&
+      !(count <= 16 && o_proj_->weight().size(1) == 2048);
   const bool pooled_cache =
       qwen4_exp::supports_qsa_pooled_cache(index_cache, args_);
   const auto& spans = params.attention.host.kpool_query_lens;
+  auto project_pool_attention_quant = [&](const torch::Tensor& query_t,
+                                          const torch::Tensor& gate_t,
+                                          const torch::Tensor& ids_t,
+                                          const torch::Tensor& visible_t,
+                                          const torch::Tensor& table_t,
+                                          int64_t span_val,
+                                          int64_t block_size_val) {
+    if (kernel::mlu::bangc::supports_qwen_qsa_pool_attention_quant(
+            query_t,
+            key_cache,
+            value_cache,
+            ids_t,
+            visible_t,
+            table_t,
+            span_val,
+            block_size_val,
+            args_.index_topk(),
+            args_.index_kpool(),
+            gate_t,
+            o_smooth)) {
+      auto [y_q, y_scale] =
+          kernel::mlu::bangc::qwen_qsa_pool_attention_quant(query_t,
+                                                            key_cache,
+                                                            value_cache,
+                                                            ids_t,
+                                                            visible_t,
+                                                            table_t,
+                                                            span_val,
+                                                            block_size_val,
+                                                            args_.index_topk(),
+                                                            args_.index_kpool(),
+                                                            gate_t,
+                                                            o_smooth);
+      return project_quantized_output(y_q, y_scale);
+    }
+    return project_output(
+        kernel::mlu::bangc::qwen_qsa_pool_attention(query_t,
+                                                    key_cache,
+                                                    value_cache,
+                                                    ids_t,
+                                                    visible_t,
+                                                    table_t,
+                                                    span_val,
+                                                    block_size_val,
+                                                    args_.index_topk(),
+                                                    args_.index_kpool(),
+                                                    gate_t));
+  };
   if (graph_decode && piecewise && cp == nullptr &&
       !params.has_verification_queries() &&
       count == params.meta.num_sequences && pooled_cache &&
@@ -914,12 +528,24 @@ torch::Tensor Qwen4ExpQSAImpl::forward(
           projection_input)) {
     auto prepared =
         kernel::mlu::bangc::qwen_qsa_decode_projection(projection_input);
+    if (prefer_quant_prefuse) {
+      SingleTokenSelection selection = select_single_token_pool_ids(
+          prepared, cache, params, indexer_, args_);
+      return project_pool_attention_quant(prepared.query,
+                                          prepared.gate,
+                                          selection.ids,
+                                          selection.visible,
+                                          selection.table,
+                                          /*span_val=*/1,
+                                          selection.page_size);
+    }
     return project_output(
         single_token_attention(prepared, cache, params, indexer_, args_));
   }
-  const bool fused_cp =
-      cp != nullptr && supports_cp_projection(*cp, projection_input);
+  const bool fused_cp = !qkv_quantized && cp != nullptr &&
+                        supports_cp_projection(*cp, projection_input);
   const bool fused_projection =
+      !qkv_quantized &&
       kernel::mlu::bangc::supports_qwen_qsa_projection(projection_input);
   const bool cache_written = fused_cp || (fused_projection && cp == nullptr);
   torch::Tensor q, gate, index_q, k, v, packed;
@@ -935,7 +561,10 @@ torch::Tensor Qwen4ExpQSAImpl::forward(
     packed = std::move(prepared.packed_index);
   } else {
     const int64_t q_width = 2 * args_.n_heads() * dim / tp_group_->world_size();
-    auto projected = torch::linear(x, qkv_proj_->weight());
+    torch::Tensor projected =
+        (qkv_quantized || qkv_proj_->weight().scalar_type() != x.scalar_type())
+            ? qkv_proj_->forward(x)
+            : torch::linear(x, qkv_proj_->weight());
     const int64_t kv_width = (projected.size(1) - q_width) / 2;
     auto qg = projected.slice(1, 0, q_width)
                   .reshape({count, -1, 2 * dim})
@@ -1033,6 +662,32 @@ torch::Tensor Qwen4ExpQSAImpl::forward(
       prepare_index_query = [indexer = indexer_, index_q, cos, sin]() {
         return indexer->prepare_query(index_q, cos, sin);
       };
+    }
+    if (prefer_quant_prefuse && !params.has_verification_queries() &&
+        span == 1) {
+      qwen4_exp::PreparedQsaPoolSelection selection =
+          qwen4_exp::prepare_qsa_pool_selection(
+              q,
+              index_q,
+              cache,
+              params.attention.device.block_tables,
+              metadata.visible,
+              indexer_->key_norm_weight(),
+              args_,
+              /*eager_visible=*/-1,
+              pooled_cache,
+              params.graph.eager_context,
+              std::move(prepare_index_query),
+              metadata.score_offsets,
+              metadata.commit_bounds,
+              std::move(maintain_dense_cache));
+      return project_pool_attention_quant(q,
+                                          gate,
+                                          selection.ids,
+                                          metadata.visible,
+                                          selection.table,
+                                          span,
+                                          selection.block_size);
     }
     auto output = qwen4_exp::qsa_attention(q,
                                            index_q,

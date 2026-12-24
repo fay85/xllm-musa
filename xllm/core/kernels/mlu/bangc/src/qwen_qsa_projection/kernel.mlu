@@ -86,6 +86,7 @@ __mlu_func__ void store_cache_rows(bfloat16_t* destination,
                                    int32_t rows);
 
 #include "kernels/mlu/bangc/src/qwen_qsa_projection/short_queries.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_projection/w8a8_decode.h"
 #include "kernels/mlu/bangc/src/qwen_qsa_projection/wide_prefill.h"
 
 // CoreCapacity bounds scratch allocation. It does not set the physical grid:
@@ -846,6 +847,29 @@ void launch_cp_tile(cnrtQueue_t queue, const QsaProjectionParams& p) {
 
 bool launch_qsa_decode_projection(cnrtQueue_t queue,
                                   const QsaProjectionParams& p) {
+  if (p.qkv_quantized) {
+    if (p.hidden != kW8A8DecodeHidden || p.dim != 256 || p.index_dim != 128 ||
+        p.rotary_dim != 64 || p.rows <= 0 || p.rows > kW8A8DecodeMaxRows ||
+        p.qkv_weight_scale == nullptr ||
+        (p.rows > 1 && p.iq_gamma == nullptr)) {
+      return false;
+    }
+    const int32_t qkv_clusters = (2 * (p.q_heads + p.kv_heads) + 3) / 4;
+    const int32_t idx_clusters = (p.index_heads + 1 + 3) / 4;
+    const int32_t total_clusters = qkv_clusters + idx_clusters;
+    if (total_clusters > 8) {
+      return false;
+    }
+    cnrtDim3_t grid = {4, static_cast<uint32_t>(total_clusters), 1};
+    if (p.rows == 1) {
+      projection_prepare_w8a8_decode<false>
+          <<<grid, cnrtFuncTypeUnion1, queue>>>(p, qkv_clusters);
+    } else {
+      projection_prepare_w8a8_decode<true>
+          <<<grid, cnrtFuncTypeUnion1, queue>>>(p, qkv_clusters);
+    }
+    return true;
+  }
   if (p.hidden == 2048) {
     const int64_t heads = 2 * p.q_heads + p.index_heads + 3;
     if (p.rows == 1 && p.q_heads == 8 && p.dim == 256 && p.index_dim == 128) {

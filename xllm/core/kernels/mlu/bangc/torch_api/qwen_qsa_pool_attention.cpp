@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/launchers.h"
 #include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/qsa_fast_1tile.h"
-#include "kernels/mlu/bangc/src/qwen_qsa_pool_attention/qsa_fast_opt.h"
 #include "kernels/mlu/bangc/torch_api/common/tensor_view.h"
 
 namespace xllm::kernel::mlu::bangc {
@@ -49,7 +48,8 @@ constexpr int32_t kMaximumOffsetShift = 16;
 // Causal prefill spans history_bound - span + 1 through history_bound.
 double shared_dense_expansion(int64_t history_bound,
                               int64_t span,
-                              int64_t selected_tokens) {
+                              int64_t selected_tokens,
+                              int32_t cohort_rows) {
   const double mean_history = std::max(1.0, history_bound - 0.5 * (span - 1));
   const double coverage =
       std::min(1.0, std::max<int64_t>(selected_tokens, 1) / mean_history);
@@ -58,7 +58,7 @@ double shared_dense_expansion(int64_t history_bound,
   }
   // U / selected = (1 - (1 - coverage)^cohort_rows) / coverage.
   // log1p/expm1 retain precision when the selected fraction is small.
-  return -std::expm1(kSharedLongQueryRows * std::log1p(-coverage)) / coverage;
+  return -std::expm1(cohort_rows * std::log1p(-coverage)) / coverage;
 }
 
 bool power_of_two(int64_t value) {
@@ -157,6 +157,56 @@ int32_t choose_parts(int64_t owners, int64_t candidates, int64_t cores) {
   }
   return static_cast<int32_t>(best);
 }
+struct DeviceTopo {
+  int32_t cluster_cores = 0;
+  int32_t clusters = 0;
+  cnrtFunctionType_t union_type = cnrtFuncTypeBlock;
+  bool valid = false;
+};
+
+bool query_device_topo(DeviceTopo* out) {
+  int32_t ordinal = 0;
+  if (cnrtGetDevice(&ordinal) != cnrtSuccess) {
+    return false;
+  }
+  static thread_local DeviceTopo topo_cache[64];
+  if (ordinal >= 0 && ordinal < 64 && topo_cache[ordinal].valid) {
+    *out = topo_cache[ordinal];
+    return true;
+  }
+  int32_t cluster_cores = 0;
+  int32_t clusters = 0;
+  if (cnrtDeviceGetAttribute(
+          &cluster_cores, cnrtAttrMcorePerCluster, ordinal) != cnrtSuccess ||
+      cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, ordinal) !=
+          cnrtSuccess ||
+      cluster_cores <= 0 || clusters <= 0 ||
+      int64_t{cluster_cores} * clusters > std::numeric_limits<int32_t>::max()) {
+    return false;
+  }
+  cnrtFunctionType_t union_type = cnrtFuncTypeBlock;
+  switch (clusters) {
+    case 1:
+      union_type = cnrtFuncTypeUnion1;
+      break;
+    case 2:
+      union_type = cnrtFuncTypeUnion2;
+      break;
+    case 4:
+      union_type = cnrtFuncTypeUnion4;
+      break;
+    case 8:
+      union_type = cnrtFuncTypeUnion8;
+      break;
+  }
+  DeviceTopo topo{cluster_cores, clusters, union_type, true};
+  if (ordinal >= 0 && ordinal < 64) {
+    topo_cache[ordinal] = topo;
+  }
+  *out = topo;
+  return true;
+}
+
 }  // namespace
 
 torch::Tensor qwen_qsa_pool_attention(const torch::Tensor& query,
@@ -223,50 +273,11 @@ torch::Tensor qwen_qsa_pool_attention(const torch::Tensor& query,
     return output;
   }
 
-  int32_t ordinal = 0;
-  CHECK_EQ(cnrtGetDevice(&ordinal), cnrtSuccess);
-  struct DeviceTopo {
-    int32_t cluster_cores = 0;
-    int32_t clusters = 0;
-    cnrtFunctionType_t union_type = cnrtFuncTypeBlock;
-    bool valid = false;
-  };
-  static thread_local DeviceTopo topo_cache[64];
-  int32_t cluster_cores = 0;
-  int32_t clusters = 0;
-  cnrtFunctionType_t union_type = cnrtFuncTypeBlock;
-  if (ordinal >= 0 && ordinal < 64 && topo_cache[ordinal].valid) {
-    cluster_cores = topo_cache[ordinal].cluster_cores;
-    clusters = topo_cache[ordinal].clusters;
-    union_type = topo_cache[ordinal].union_type;
-  } else {
-    CHECK_EQ(cnrtDeviceGetAttribute(
-                 &cluster_cores, cnrtAttrMcorePerCluster, ordinal),
-             cnrtSuccess);
-    CHECK_EQ(cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, ordinal),
-             cnrtSuccess);
-    CHECK_GT(cluster_cores, 0);
-    CHECK_GT(clusters, 0);
-    CHECK_LE(int64_t{cluster_cores} * clusters,
-             std::numeric_limits<int32_t>::max());
-    switch (clusters) {
-      case 1:
-        union_type = cnrtFuncTypeUnion1;
-        break;
-      case 2:
-        union_type = cnrtFuncTypeUnion2;
-        break;
-      case 4:
-        union_type = cnrtFuncTypeUnion4;
-        break;
-      case 8:
-        union_type = cnrtFuncTypeUnion8;
-        break;
-    }
-    if (ordinal >= 0 && ordinal < 64) {
-      topo_cache[ordinal] = {cluster_cores, clusters, union_type, true};
-    }
-  }
+  DeviceTopo topo{};
+  CHECK(query_device_topo(&topo));
+  const int32_t cluster_cores = topo.cluster_cores;
+  const int32_t clusters = topo.clusters;
+  const cnrtFunctionType_t union_type = topo.union_type;
   const int32_t cores = cluster_cores * clusters;
   const bool has_gate = gate.defined();
   if (has_gate) {
@@ -387,20 +398,26 @@ torch::Tensor qwen_qsa_pool_attention(const torch::Tensor& query,
   // long histories where redundant dense work erases that saving. A smaller
   // key pass keeps the wider accumulator inside the same NRAM budget.
   // The request span still indexes the page table.
+  const int32_t long_cohort_rows =
+      group <= kSharedLongColumnCapacity / kSharedLongQueryRows
+          ? kSharedLongQueryRows
+          : (group <= 8 ? 8 : 0);
   const bool long_cohort =
-      history_bound > kSharedMinHistory && span >= kSharedLongQueryRows &&
-      span % kSharedLongQueryRows == 0 &&
-      group <= kSharedLongColumnCapacity / kSharedLongQueryRows &&
+      long_cohort_rows > 0 && history_bound > kSharedMinHistory &&
+      span >= long_cohort_rows && span % long_cohort_rows == 0 &&
       shared_dense_expansion(history_bound,
                              span,
-                             ids.has_value() ? token_budget : history_bound) <=
-          kSharedMaxDenseExpansion;
-  const int32_t cohort_rows = long_cohort ? kSharedLongQueryRows
+                             ids.has_value() ? token_budget : history_bound,
+                             long_cohort_rows) <= kSharedMaxDenseExpansion;
+  const int32_t cohort_rows = long_cohort                  ? long_cohort_rows
                               : span >= 4 && span % 4 == 0 ? 4
                                                            : 0;
   const bool cohort_shared =
       cohort_rows > 0 && group <= 8 &&
-      cohort_rows * group <= (long_cohort ? kSharedLongColumnCapacity : 64);
+      cohort_rows * group <=
+          (long_cohort && long_cohort_rows == kSharedLongQueryRows
+               ? kSharedLongColumnCapacity
+               : 64);
   const bool original_shared = span >= 8 && span <= 16 && group <= 4;
   const int64_t shared_rows = cohort_shared ? cohort_rows : span;
   const int64_t shared_owners = rows / shared_rows * key.size(1);
@@ -435,47 +452,30 @@ torch::Tensor qwen_qsa_pool_attention(const torch::Tensor& query,
   // Dispatch predicate depends ONLY on static geometry/strides/span/candidates,
   // never on batch (owners) or table_columns, preserving Graph-padding
   // invariance.
-  const bool use_opt =
-      args.dim == 256 && group <= 4 && args.pool_shift == 2 &&
+  const bool use_fast_1tile =
+      args.dim == 256 && group <= 8 && args.pool_shift == 2 &&
       args.page_shift == 4 && args.offset_shift == 0 && same_kv &&
       query.stride(2) == 1 && table.stride(1) == 1 && visible.stride(0) == 1 &&
       (!ids.has_value() || ids->stride(1) == 1) &&
       (!has_gate || (gate.stride(2) == 1 && gate.stride(1) <= INT32_MAX / 2)) &&
       cluster_cores == 4 && clusters == 8 && args.candidates >= 128 &&
-      (args.candidates <= 512 || args.span <= 4);
-  if (use_opt) {
-    // All span <= 4 && candidates <= 512 use the ultra-lean 1-tile-per-part
-    // (parts=16) engine: owners 1..2 -> Union4/Union8 global (1 tile/core),
+      args.candidates <= 512;
+  if (use_fast_1tile) {
+    // All candidates <= 512 use the 1-tile-per-part (parts=16) engine:
+    // owners 1..2 -> Union4/Union8 global (1 tile/core),
     // owners 3..8 -> Union1 SRAM 4 cores/row, 9..16 -> 2 cores/row, >16 -> 1
     // core/row.
-    if (args.candidates <= 512) {
-      args.parts = 16;
-      const int64_t scratch_floats = fast_1tile_scratch_floats(args);
-      torch::Tensor scratch;
-      if (scratch_floats > 0) {
-        scratch = torch::empty({scratch_floats},
-                               query.options().dtype(torch::kFloat32));
-      }
-      launch_fast_1tile(
-          queue,
-          args,
-          output.data_ptr(),
-          scratch.defined() ? scratch.data_ptr<float>() : nullptr);
-      return output;
-    }
-    // span == 2 keeps parts=4 (verify-k1 32-core 1-wave); span 3..4 uses
-    // parts=2 (verify-k2 24-core 1-wave, verify-k3 32-core 1-wave).
-    args.parts = args.span <= 2 ? 4 : 2;
-    const int64_t scratch_floats = fast_opt_scratch_floats(args);
+    args.parts = 16;
+    const int64_t scratch_floats = fast_1tile_scratch_floats(args);
     torch::Tensor scratch;
     if (scratch_floats > 0) {
       scratch = torch::empty({scratch_floats},
                              query.options().dtype(torch::kFloat32));
     }
-    launch_fast_opt(queue,
-                    args,
-                    output.data_ptr(),
-                    scratch.defined() ? scratch.data_ptr<float>() : nullptr);
+    launch_fast_1tile(queue,
+                      args,
+                      output.data_ptr(),
+                      scratch.defined() ? scratch.data_ptr<float>() : nullptr);
     return output;
   }
   torch::Tensor scratch;
@@ -490,5 +490,210 @@ torch::Tensor qwen_qsa_pool_attention(const torch::Tensor& query,
               output.data_ptr(),
               scratch.defined() ? scratch.data_ptr<float>() : nullptr);
   return output;
+}
+
+namespace {
+
+bool try_build_fast_1tile_quant_args(const torch::Tensor& query,
+                                     const torch::Tensor& key,
+                                     const torch::Tensor& value,
+                                     const std::optional<torch::Tensor>& ids,
+                                     const torch::Tensor& visible,
+                                     const torch::Tensor& table,
+                                     int64_t span,
+                                     int64_t block_size,
+                                     int64_t token_budget,
+                                     int64_t pool_size,
+                                     const torch::Tensor& gate,
+                                     const torch::Tensor& smooth,
+                                     QsaFusedArgs& args) {
+  if (span <= 0 || span > 16 || pool_size != 4 || block_size != 16 ||
+      token_budget < 512 || token_budget > 2048 || !query.defined() ||
+      !key.defined() || !value.defined() || !visible.defined() ||
+      !table.defined() || query.dim() != 3 || key.dim() != 4 ||
+      value.dim() != 4 || visible.dim() != 1 || table.dim() != 2 ||
+      !query.device().is_privateuseone() ||
+      query.scalar_type() != torch::kBFloat16 ||
+      key.scalar_type() != torch::kBFloat16 ||
+      value.scalar_type() != torch::kBFloat16 ||
+      visible.scalar_type() != torch::kInt32 ||
+      table.scalar_type() != torch::kInt32 || key.device() != query.device() ||
+      value.device() != query.device() || visible.device() != query.device() ||
+      table.device() != query.device()) {
+    return false;
+  }
+  const int64_t rows = visible.numel();
+  const int64_t heads = query.size(1);
+  const int64_t dim = query.size(2);
+  const int64_t kv_heads = key.size(1);
+  if (rows <= 0 || query.size(0) != rows || rows % span != 0 ||
+      table.size(0) != rows / span || key.size(0) <= 0 || dim != 256 ||
+      (kv_heads != 1 && kv_heads != 2) || key.sizes() != value.sizes() ||
+      key.size(2) != block_size || key.size(3) != dim || heads <= 0 ||
+      heads % kv_heads != 0 || heads / kv_heads > 8 ||
+      table.size(1) > std::numeric_limits<int32_t>::max()) {
+    return false;
+  }
+  const int64_t candidates = token_budget / pool_size;
+  if (candidates < 128 || candidates > 512) {
+    return false;
+  }
+  if (ids.has_value()) {
+    if (!ids->defined() || ids->dim() != 2 ||
+        ids->scalar_type() != torch::kInt32 ||
+        ids->device() != query.device() || ids->size(0) != rows ||
+        ids->size(1) > candidates || ids->stride(0) <= 0 ||
+        ids->stride(1) != 1) {
+      return false;
+    }
+  }
+  const bool has_gate = gate.defined();
+  if (has_gate) {
+    if (gate.sizes() != query.sizes() || gate.device() != query.device() ||
+        gate.scalar_type() != torch::kBFloat16 || gate.stride(0) < 0 ||
+        gate.stride(1) < 0 ||
+        gate.stride(1) > std::numeric_limits<int32_t>::max() / 2 ||
+        gate.stride(2) != 1) {
+      return false;
+    }
+  }
+  if (smooth.defined()) {
+    if (smooth.device() != query.device() ||
+        smooth.scalar_type() != torch::kFloat32 || !smooth.is_contiguous() ||
+        smooth.numel() != heads * dim) {
+      return false;
+    }
+  }
+  if (query.stride(0) < 0 || query.stride(1) < 0 ||
+      query.stride(1) > std::numeric_limits<int32_t>::max() / 2 ||
+      query.stride(2) != 1 || visible.stride(0) != 1 || table.stride(0) <= 0 ||
+      table.stride(1) != 1 || key.stride(0) < 0 || key.stride(1) < 0 ||
+      key.stride(3) != 1 || value.stride(3) != 1 || key.stride(2) != dim ||
+      value.stride(2) != dim || key.stride(0) != value.stride(0) ||
+      key.stride(1) != value.stride(1) || key.stride(2) != value.stride(2) ||
+      !fits_u32(table)) {
+    return false;
+  }
+  const int64_t key_bytes = tensor_span_bytes(key);
+  const int64_t value_bytes = tensor_span_bytes(value);
+  if (!fits_units(key_bytes, /*shift=*/0) ||
+      !fits_units(value_bytes, /*shift=*/0)) {
+    return false;
+  }
+
+  const torch::DeviceGuard guard(query.device());
+  DeviceTopo topo{};
+  if (!query_device_topo(&topo) || topo.cluster_cores != 4 ||
+      topo.clusters != 8) {
+    return false;
+  }
+  const int32_t cluster_cores = topo.cluster_cores;
+  const int32_t clusters = topo.clusters;
+
+  args = QsaFusedArgs{};
+  if (has_gate) {
+    args.gate = view_of(gate);
+  }
+  args.launch_cores = cluster_cores * clusters;
+  args.cluster_cores = cluster_cores;
+  args.union_type = cnrtFuncTypeUnion8;
+  args.query = view_of(query);
+  args.key = view_of(key);
+  args.value = view_of(value);
+  args.ids = ids.has_value() ? view_of(*ids) : view_of(visible);
+  args.visible = view_of(visible);
+  args.table = view_of(table);
+  args.rows = rows;
+  args.table_columns = table.size(1);
+  args.heads = static_cast<int32_t>(heads);
+  args.kv_heads = static_cast<int32_t>(kv_heads);
+  args.dim = static_cast<int32_t>(dim);
+  args.span = static_cast<int32_t>(span);
+  args.page_shift = log2_exact(block_size);
+  args.pool_shift = log2_exact(pool_size);
+  args.candidates = static_cast<int32_t>(candidates);
+  args.id_columns = ids.has_value() ? static_cast<int32_t>(ids->size(1)) : 0;
+  args.parts = 16;
+  args.offset_shift = 0;
+  args.scale_log2 = static_cast<float>(1.4426950408889634 /
+                                       std::sqrt(static_cast<double>(dim)));
+  return supports_fast_1tile_quant(args);
+}
+
+}  // namespace
+
+bool supports_qwen_qsa_pool_attention_quant(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const std::optional<torch::Tensor>& ids,
+    const torch::Tensor& visible,
+    const torch::Tensor& table,
+    int64_t span,
+    int64_t block_size,
+    int64_t token_budget,
+    int64_t pool_size,
+    const torch::Tensor& gate,
+    const torch::Tensor& smooth) {
+  QsaFusedArgs args{};
+  return try_build_fast_1tile_quant_args(query,
+                                         key,
+                                         value,
+                                         ids,
+                                         visible,
+                                         table,
+                                         span,
+                                         block_size,
+                                         token_budget,
+                                         pool_size,
+                                         gate,
+                                         smooth,
+                                         args);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> qwen_qsa_pool_attention_quant(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const std::optional<torch::Tensor>& ids,
+    const torch::Tensor& visible,
+    const torch::Tensor& table,
+    int64_t span,
+    int64_t block_size,
+    int64_t token_budget,
+    int64_t pool_size,
+    const torch::Tensor& gate,
+    const torch::Tensor& smooth) {
+  QsaFusedArgs args{};
+  CHECK(try_build_fast_1tile_quant_args(query,
+                                        key,
+                                        value,
+                                        ids,
+                                        visible,
+                                        table,
+                                        span,
+                                        block_size,
+                                        token_budget,
+                                        pool_size,
+                                        gate,
+                                        smooth,
+                                        args))
+      << "qwen_qsa_pool_attention_quant called with unsupported geometry";
+  const torch::DeviceGuard guard(query.device());
+  const torch::Device device = query.device();
+  torch::Tensor y_q =
+      torch::empty({args.rows, static_cast<int64_t>(args.heads) * args.dim},
+                   torch::TensorOptions().dtype(torch::kInt8).device(device));
+  torch::Tensor y_scale = torch::empty(
+      {args.rows},
+      torch::TensorOptions().dtype(torch::kFloat32).device(device));
+  cnrtQueue_t queue = torch_mlu::getCurMLUStream();
+  launch_fast_1tile_quant(
+      queue,
+      args,
+      y_q.data_ptr(),
+      y_scale.data_ptr<float>(),
+      smooth.defined() ? smooth.const_data_ptr<float>() : nullptr);
+  return {y_q, y_scale};
 }
 }  // namespace xllm::kernel::mlu::bangc

@@ -58,7 +58,6 @@ class Qwen4ExpDecoderLayerImpl final : public torch::nn::Module {
                         const ModelInputParams& params,
                         Qwen4ExpPLEImpl::DecodeState* ple_state = nullptr,
                         const prefill_cp::Context* cp = nullptr,
-                        qwen4_exp::QsaM34StepState* qsa_m34_state = nullptr,
                         kernel::mlu::bangc::GdnDecodePlan* gdn_plan = nullptr);
   HcDeferredOutput forward_hc_bw(
       torch::Tensor x,
@@ -71,21 +70,15 @@ class Qwen4ExpDecoderLayerImpl final : public torch::nn::Module {
       KVCache& cache,
       const ModelInputParams& params,
       Qwen4ExpPLEImpl::DecodeState* ple_state = nullptr,
-      qwen4_exp::QsaM34StepState* qsa_m34_state = nullptr,
       kernel::mlu::bangc::GdnDecodePlan* gdn_plan = nullptr);
 
  private:
   std::tuple<torch::Tensor, torch::Tensor> read(
       const torch::Tensor& x,
-      const std::string& prefix,
-      const torch::Tensor& packed) const;
-  void prepare_down_inject(const StateDict& dict,
-                           const std::string& prefix,
-                           torch::Tensor& packed);
+      const std::string& prefix) const;
   void prepare_hc_bw(const StateDict& dict,
                      const std::string& prefix,
                      kernel::mlu::bangc::HcBwPackedWeights& packed);
-  torch::Tensor attn_down_inject_, mlp_down_inject_;
   kernel::mlu::bangc::HcBwPackedWeights attn_hc_bw_, mlp_hc_bw_;
   ModelArgs args_;
   ParallelArgs parallel_args_;

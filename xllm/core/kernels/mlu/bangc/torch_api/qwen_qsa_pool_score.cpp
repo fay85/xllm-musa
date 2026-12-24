@@ -87,6 +87,31 @@ bool has_tensor_overlap(const torch::Tensor& a, const torch::Tensor& b) {
   return a_begin < b_end && b_begin < a_end;
 }
 
+QsaRequestMetadata allocate_qsa_metadata(const torch::Tensor& kv,
+                                         const torch::Tensor& valid,
+                                         int64_t capacity,
+                                         int64_t requests,
+                                         int64_t pool,
+                                         bool with_bounds) {
+  CHECK(kv.device().is_privateuseone() && is_contiguous_int32(kv, kv.device()));
+  CHECK_EQ(kv.dim(), 1);
+  CHECK_GT(kv.numel(), 0);
+  CHECK(is_contiguous_int32(valid, kv.device()) && valid.numel() == 1);
+  CHECK_GE(capacity, 0);
+  CHECK_LE(capacity, INT32_MAX);
+  CHECK_GE(requests, 0);
+  CHECK_LE(requests, INT32_MAX / 2);
+  CHECK_GT(pool, 0);
+  CHECK_LE(pool, INT32_MAX);
+  QsaRequestMetadata result;
+  result.visible = torch::empty({capacity}, kv.options());
+  if (with_bounds) {
+    result.score_offsets = torch::empty({requests + 1}, kv.options());
+    result.commit_bounds = torch::empty({requests, 2}, kv.options());
+  }
+  return result;
+}
+
 }  // namespace
 
 bool can_use_qwen_qsa_decode_indexer(const torch::Tensor& index_q,
@@ -312,4 +337,80 @@ torch::Tensor qwen_qsa_pool_score(const torch::Tensor& query,
                     topology.wram_bytes);
   return scores;
 }
+
+QsaRequestMetadata qsa_uniform_metadata(const torch::Tensor& kv,
+                                        const torch::Tensor& valid,
+                                        int64_t span,
+                                        int64_t score_span,
+                                        int64_t pool,
+                                        bool with_bounds) {
+  CHECK(kv.defined() && kv.device().is_privateuseone() && kv.dim() == 1 &&
+        kv.numel() > 0);
+  CHECK_GT(span, 0);
+  CHECK_LE(span, INT32_MAX);
+  CHECK_GT(score_span, 0);
+  CHECK_LE(score_span, INT32_MAX);
+  CHECK_EQ(score_span % span, 0);
+  const int64_t slots = kv.numel() - 1;
+  CHECK_LE(slots, INT32_MAX / span);
+  const int64_t capacity = slots * span;
+  CHECK_EQ(capacity % score_span, 0);
+  const int64_t requests = capacity / score_span;
+  const torch::DeviceGuard guard(kv.device());
+  QsaRequestMetadata out =
+      allocate_qsa_metadata(kv, valid, capacity, requests, pool, with_bounds);
+  launch_qsa_uniform_metadata(
+      torch_mlu::getCurMLUStream(),
+      kv.data_ptr<int32_t>(),
+      valid.data_ptr<int32_t>(),
+      slots,
+      capacity,
+      requests,
+      span,
+      score_span,
+      static_cast<int32_t>(pool),
+      out.visible.data_ptr<int32_t>(),
+      with_bounds ? out.score_offsets.data_ptr<int32_t>() : nullptr,
+      with_bounds ? out.commit_bounds.data_ptr<int32_t>() : nullptr);
+  return out;
+}
+
+QsaRequestMetadata qsa_ragged_metadata(const torch::Tensor& kv,
+                                       const torch::Tensor& valid,
+                                       const torch::Tensor& q_offsets,
+                                       const torch::Tensor& group_offsets,
+                                       int64_t capacity,
+                                       int64_t pool,
+                                       bool with_bounds) {
+  CHECK(kv.defined() && kv.device().is_privateuseone() && kv.dim() == 1 &&
+        kv.numel() > 0);
+  CHECK(q_offsets.defined() && q_offsets.sizes() == kv.sizes() &&
+        is_contiguous_int32(q_offsets, kv.device()));
+  CHECK(group_offsets.defined() && group_offsets.dim() == 1 &&
+        group_offsets.numel() > 0 &&
+        is_contiguous_int32(group_offsets, kv.device()));
+  const int64_t slots = kv.numel() - 1;
+  CHECK_LE(slots, INT32_MAX);
+  CHECK(capacity == 0 || slots > 0)
+      << "positive capacity requires at least one slot";
+  const int64_t requests = group_offsets.numel() - 1;
+  const torch::DeviceGuard guard(kv.device());
+  QsaRequestMetadata out =
+      allocate_qsa_metadata(kv, valid, capacity, requests, pool, with_bounds);
+  launch_qsa_ragged_metadata(
+      torch_mlu::getCurMLUStream(),
+      kv.data_ptr<int32_t>(),
+      valid.data_ptr<int32_t>(),
+      slots,
+      capacity,
+      requests,
+      q_offsets.data_ptr<int32_t>(),
+      group_offsets.data_ptr<int32_t>(),
+      static_cast<int32_t>(pool),
+      out.visible.data_ptr<int32_t>(),
+      with_bounds ? out.score_offsets.data_ptr<int32_t>() : nullptr,
+      with_bounds ? out.commit_bounds.data_ptr<int32_t>() : nullptr);
+  return out;
+}
+
 }  // namespace xllm::kernel::mlu::bangc

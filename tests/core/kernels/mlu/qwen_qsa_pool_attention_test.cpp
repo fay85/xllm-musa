@@ -24,7 +24,8 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
-#include "kernels/mlu/bangc/include/qwen_flash_next.h"
+#include "kernels/mlu/bangc/include/qwen_qsa_pool_score.h"
+#include "kernels/mlu/bangc/include/qwen_qsa_projection.h"
 #include "platform/platform.h"
 
 namespace xllm::kernel::mlu::bangc {
@@ -472,6 +473,156 @@ TEST(QwenQsaPoolTest, RejectsInt64Metadata) {
         forward(input);
       },
       "int32");
+}
+
+TEST(QwenQsaPoolTest, QuantizedPoolAttentionMatchesSeparateQuant) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261222);
+  constexpr int64_t kSpan = 1, kBlock = 16, kBudget = 2048, kPool = 4;
+  Inputs in = make_inputs(/*batch=*/32,
+                          kSpan,
+                          /*heads=*/8,
+                          /*kv_heads=*/1,
+                          /*dim=*/256,
+                          /*visible_tokens=*/2100);
+  // Mix sparse, short-dense, tail-only (<= 3), and padded (0) rows.
+  std::vector<int32_t> vis_host(32, 2100);
+  for (const auto& [idx, val] :
+       std::initializer_list<std::pair<int32_t, int32_t>>{
+           {0, 3}, {1, 48}, {4, 2}, {5, 0}, {16, 1}, {17, 64}}) {
+    vis_host[idx] = val;
+  }
+  in.visible.copy_(
+      torch::tensor(vis_host, torch::kInt32).to(in.visible.device()));
+  const torch::Tensor gate = torch::randn_like(in.query);
+  const torch::Tensor smooth =
+      (torch::rand({8 * 256}, in.query.options().dtype(torch::kFloat32)) + 0.5f)
+          .contiguous();
+  ASSERT_TRUE(supports_qwen_qsa_pool_attention_quant(in.query,
+                                                     in.key,
+                                                     in.value,
+                                                     in.ids,
+                                                     in.visible,
+                                                     in.table,
+                                                     kSpan,
+                                                     kBlock,
+                                                     kBudget,
+                                                     kPool,
+                                                     gate,
+                                                     smooth));
+  auto [y_q, y_scale] = qwen_qsa_pool_attention_quant(in.query,
+                                                      in.key,
+                                                      in.value,
+                                                      in.ids,
+                                                      in.visible,
+                                                      in.table,
+                                                      kSpan,
+                                                      kBlock,
+                                                      kBudget,
+                                                      kPool,
+                                                      gate,
+                                                      smooth);
+  const torch::Tensor ref_bf16 = qwen_qsa_pool_attention(in.query,
+                                                         in.key,
+                                                         in.value,
+                                                         in.ids,
+                                                         in.visible,
+                                                         in.table,
+                                                         kSpan,
+                                                         kBlock,
+                                                         kBudget,
+                                                         kPool,
+                                                         gate);
+  const torch::Tensor ref_f32 =
+      ref_bf16.flatten(1).cpu().to(torch::kFloat32) * smooth.cpu().unsqueeze(0);
+  const torch::Tensor ref_scale =
+      std::get<0>(ref_f32.abs().max(/*dim=*/1)) / 127.0f;
+  const torch::Tensor got_scale = y_scale.cpu();
+  const torch::Tensor got_f32 =
+      y_q.cpu().to(torch::kFloat32) * got_scale.unsqueeze(1);
+  EXPECT_TRUE(
+      torch::allclose(got_scale, ref_scale, /*rtol=*/1e-2, /*atol=*/1e-4));
+  EXPECT_TRUE(torch::allclose(got_f32, ref_f32, /*rtol=*/3e-2, /*atol=*/5e-2));
+  EXPECT_EQ(got_f32[5].abs().max().item<float>(), 0.0f);
+}
+
+TEST(QwenQsaPoolTest, W8a8DecodeProjectionMatchesReference) {
+  torch::NoGradGuard no_grad;
+  torch::manual_seed(20261223);
+  const torch::Device dev(torch::kPrivateUse1, 0);
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
+  const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
+  constexpr int64_t kH = 2048, kQHeads = 8, kIHeads = 4, kDim = 256;
+  constexpr int64_t kQkvOut = (2 * kQHeads + 2) * kDim;
+  const torch::Tensor qkv_w_i8 =
+      torch::randint(-120, 121, {kQkvOut, kH}, torch::kInt8).to(dev);
+  const torch::Tensor qkv_ws =
+      (torch::rand({kQkvOut}, torch::kFloat32) * 0.01f + 0.002f).to(f32);
+  const torch::Tensor qkv_sm =
+      (torch::rand({kH}, torch::kFloat32) + 0.5f).to(f32);
+  const torch::Tensor qkv_w_bf16 =
+      (qkv_w_i8.to(torch::kFloat32) * qkv_ws.unsqueeze(1) * qkv_sm.unsqueeze(0))
+          .to(torch::kBFloat16)
+          .contiguous();
+  const torch::Tensor idx_w =
+      (torch::randn({kIHeads * 128 + 128, kH}, torch::kFloat32) * 0.05f)
+          .to(bf16);
+  const torch::Tensor q_g =
+      (torch::randn({kDim}, torch::kFloat32) * 0.1f + 1.0f).to(f32);
+  const torch::Tensor k_g =
+      (torch::randn({kDim}, torch::kFloat32) * 0.1f + 1.0f).to(f32);
+  const torch::Tensor iq_g =
+      (torch::randn({128}, torch::kFloat32) * 0.1f + 1.0f).to(f32);
+  for (const int64_t rows : {1, 96}) {
+    SCOPED_TRACE(rows);
+    const torch::Tensor x =
+        (torch::randn({rows, kH}, torch::kFloat32) * 0.5f).to(bf16);
+    const torch::Tensor angles = torch::randn({rows, 64}, torch::kFloat32);
+    const torch::Tensor cos = torch::cos(angles).to(bf16);
+    const torch::Tensor sin = torch::sin(angles).to(bf16);
+    const torch::Tensor slots = torch::arange(
+        rows, torch::TensorOptions().dtype(torch::kInt32).device(dev));
+    auto make_in = [&](bool quant) {
+      QsaProjectionInput in;
+      in.input = x;
+      in.qkv_weight = quant ? qkv_w_i8 : qkv_w_bf16;
+      if (quant) {
+        in.qkv_weight_scale = qkv_ws;
+        in.qkv_input_smooth = qkv_sm;
+      }
+      in.index_weight = idx_w;
+      in.q_gamma = q_g;
+      in.k_gamma = k_g;
+      in.index_gamma = iq_g;
+      in.cosine = cos;
+      in.sine = sin;
+      in.slots = slots;
+      in.key_cache = torch::zeros({8, 1, 16, kDim}, bf16);
+      in.value_cache = torch::zeros({8, 1, 16, kDim}, bf16);
+      in.index_cache = torch::zeros({8, 1, 16, 256}, bf16);
+      in.query_heads = kQHeads;
+      in.index_heads = kIHeads;
+      in.prepare_index_query = false;
+      return in;
+    };
+    QsaProjectionInput q_in = make_in(/*quant=*/true);
+    QsaProjectionInput r_in = make_in(/*quant=*/false);
+    ASSERT_TRUE(supports_qwen_qsa_decode_projection(q_in));
+    ASSERT_TRUE(supports_qwen_qsa_decode_projection(r_in));
+    QsaProjectionOutput got = qwen_qsa_decode_projection(q_in);
+    QsaProjectionOutput ref = qwen_qsa_decode_projection(r_in);
+    auto rel_l2 = [](const torch::Tensor& a, const torch::Tensor& b) {
+      const torch::Tensor af = a.cpu().to(torch::kFloat32);
+      const torch::Tensor bf = b.cpu().to(torch::kFloat32);
+      return ((af - bf).norm() / (bf.norm() + 1e-6f)).item<float>();
+    };
+    EXPECT_LT(rel_l2(got.query, ref.query), 0.03f);
+    EXPECT_LT(rel_l2(got.gate, ref.gate), 0.03f);
+    EXPECT_LT(rel_l2(got.index_query, ref.index_query), 0.01f);
+    EXPECT_LT(rel_l2(q_in.key_cache, r_in.key_cache), 0.03f);
+    EXPECT_LT(rel_l2(q_in.value_cache, r_in.value_cache), 0.03f);
+    EXPECT_LT(rel_l2(q_in.index_cache, r_in.index_cache), 0.01f);
+  }
 }
 }  // namespace
 }  // namespace xllm::kernel::mlu::bangc

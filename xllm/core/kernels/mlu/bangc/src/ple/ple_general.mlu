@@ -22,47 +22,43 @@ limitations under the License.
 
 #include "kernels/mlu/bangc/src/ple/ple_launchers.h"
 
-// Shared head for decode and prefill.
 namespace {
-constexpr int32_t kHiddenSize = 2560;
+
 constexpr int32_t kTileRows = 2;
 constexpr int32_t kClusterCount = 8;
-template <bool Prepared>
+
+// Shared head for decode and prefill, templated on hidden size (2048 / 2560).
+template <int32_t kHiddenSize>
 __mlu_global__ void head(const bfloat16_t* keys,
                          const bfloat16_t* vals,
                          const bfloat16_t* hidden,
                          const float* ks,
                          const float* qs,
                          const float* cs,
-                         const bfloat16_t* packed,
                          float* values,
                          float* norm,
                          int64_t rows) {
+  constexpr float kInvH = 1.0f / static_cast<float>(kHiddenSize);
+  constexpr float kInvSqrtH =
+      (kHiddenSize == 2560) ? 0.01976423537605237f : 0.02209708691207961f;
   __nram__ bfloat16_t inputs[6 * kHiddenSize * kTileRows],
-      narrow[3 * kHiddenSize], dot_scale[2 * kHiddenSize];
+      narrow[3 * kHiddenSize];
   __nram__ float f[3 * kHiddenSize], square[3 * kHiddenSize],
       scale[3 * kHiddenSize], outputs[4 * kHiddenSize];
   if (!__is_ipu()) {
     return;
   }
   const int32_t hc = taskId % 4;
-  if constexpr (Prepared) {
-    __memcpy_io1_async(dot_scale,
-                       packed + hc * 2 * kHiddenSize,
-                       2 * kHiddenSize * sizeof(bfloat16_t),
-                       GDRAM2NRAM);
-  } else {
-    __memcpy_io1_async(
-        scale, ks + hc * kHiddenSize, kHiddenSize * sizeof(float), GDRAM2NRAM);
-    __memcpy_io1_async(scale + kHiddenSize,
-                       qs + hc * kHiddenSize,
-                       kHiddenSize * sizeof(float),
-                       GDRAM2NRAM);
-    __memcpy_async(scale + 2 * kHiddenSize,
-                   cs + hc * kHiddenSize,
-                   kHiddenSize * sizeof(float),
-                   GDRAM2NRAM);
-  }
+  __memcpy_io1_async(
+      scale, ks + hc * kHiddenSize, kHiddenSize * sizeof(float), GDRAM2NRAM);
+  __memcpy_io1_async(scale + kHiddenSize,
+                     qs + hc * kHiddenSize,
+                     kHiddenSize * sizeof(float),
+                     GDRAM2NRAM);
+  __memcpy_async(scale + 2 * kHiddenSize,
+                 cs + hc * kHiddenSize,
+                 kHiddenSize * sizeof(float),
+                 GDRAM2NRAM);
   if (taskId < rows * 4) {
     int32_t count = (rows * 4 - taskId + taskDim - 1) / taskDim;
     count = count < kTileRows ? count : kTileRows;
@@ -91,12 +87,6 @@ __mlu_global__ void head(const bfloat16_t* keys,
         : "memory");
   }
   __asm__ volatile("sync.pio1.csimd;" ::: "memory");
-  if constexpr (Prepared) {
-    __bang_bfloat162float(
-        scale + 2 * kHiddenSize, dot_scale + kHiddenSize, kHiddenSize);
-  } else {
-    __bang_mul(dot_scale, scale, scale + kHiddenSize, kHiddenSize);
-  }
   int32_t iteration = 0;
   int32_t tile_iteration = 0;
   for (int64_t first = taskId; first < rows * 4;
@@ -139,12 +129,6 @@ __mlu_global__ void head(const bfloat16_t* keys,
       bfloat16_t* input =
           inputs + ((tile_iteration % 2) * kTileRows + slot) * 3 * kHiddenSize;
       float* output = outputs + (iteration % 2) * 2 * kHiddenSize;
-      if constexpr (!Prepared) {
-        if (iteration == 0) {
-          __bang_float2bfloat16_rn(
-              dot_scale + kHiddenSize, scale + 2 * kHiddenSize, kHiddenSize);
-        }
-      }
       __bang_bfloat162float(f, input, 3 * kHiddenSize);
       __bang_mul(square, f, f, 2 * kHiddenSize);
       float key_sum, query_sum;
@@ -157,8 +141,8 @@ __mlu_global__ void head(const bfloat16_t* keys,
           : [out] "=r"(query_sum)
           : [src] "r"(square + kHiddenSize), [count] "r"(kHiddenSize)
           : "memory");
-      const float ki = 1.0f / sqrtf(key_sum * 0.000390625f + 1e-6f);
-      const float qi = 1.0f / sqrtf(query_sum * 0.000390625f + 1e-6f);
+      const float ki = 1.0f / sqrtf(key_sum * kInvH + 1e-6f);
+      const float qi = 1.0f / sqrtf(query_sum * kInvH + 1e-6f);
       __bang_mul_scalar(square, f, ki, kHiddenSize);
       __bang_mul(square, square, scale, kHiddenSize);
       __bang_float2bfloat16_rn(narrow, square, kHiddenSize);
@@ -179,8 +163,8 @@ __mlu_global__ void head(const bfloat16_t* keys,
           : "memory");
       const float rounded_dot =
           static_cast<float>(static_cast<bfloat16_t>(raw_dot));
-      const float divided = static_cast<float>(
-          static_cast<bfloat16_t>(rounded_dot * 0.01976423537605237f));
+      const float divided =
+          static_cast<float>(static_cast<bfloat16_t>(rounded_dot * kInvSqrtH));
       const float threshold =
           static_cast<float>(static_cast<bfloat16_t>(1e-6f));
       const float mag = static_cast<float>(
@@ -213,7 +197,7 @@ __mlu_global__ void head(const bfloat16_t* keys,
           : [out] "=r"(u_sum)
           : [src] "r"(square + 2 * kHiddenSize), [count] "r"(kHiddenSize)
           : "memory");
-      float inv = 1.0f / sqrtf(u_sum * 0.000390625f + 1e-6f);
+      float inv = 1.0f / sqrtf(u_sum * kInvH + 1e-6f);
       __bang_mul_scalar(output + kHiddenSize, output, inv, kHiddenSize);
       __bang_mul(output + kHiddenSize,
                  output + kHiddenSize,
@@ -228,47 +212,17 @@ __mlu_global__ void head(const bfloat16_t* keys,
   }
   __sync();
 }
-}  // namespace
-
-extern "C" void launch_head_separate(void* queue,
-                                     const void* keys,
-                                     const void* vals,
-                                     const void* hidden,
-                                     const void* ks,
-                                     const void* qs,
-                                     const void* cs,
-                                     void* values,
-                                     void* norm,
-                                     int64_t rows) {
-  cnrtDim3_t grid = {4, kClusterCount, 1};
-  head<false><<<grid, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(queue)>>>(
-      static_cast<const bfloat16_t*>(keys),
-      static_cast<const bfloat16_t*>(vals),
-      static_cast<const bfloat16_t*>(hidden),
-      static_cast<const float*>(ks),
-      static_cast<const float*>(qs),
-      static_cast<const float*>(cs),
-      nullptr,
-      static_cast<float*>(values),
-      static_cast<float*>(norm),
-      rows);
-}
 
 // Generic tail, including multi-token decode and prefill.
-#define BLOCK 1024
-#define TILE_Q 12
-#define CLUSTERS 8
-#define TAP_MODE 1
-#define JOB_ORDER 1
-#define SIGMOID_MODE 1
-#define CACHE_TAPS 1
-#define EARLY_RESIDUAL 1
-namespace {
-constexpr int32_t kWidth = 10240;
+constexpr int32_t kTailBlock = 1024;
+constexpr int32_t kTileQ = 12;
+
 __mlu_func__ void round_bf16(float* value, bfloat16_t* narrow, int32_t count) {
   __bang_float2bfloat16_rn(narrow, value, count);
   __bang_bfloat162float(value, narrow, count);
 }
+
+template <int32_t kWidth>
 __mlu_global__ void tail_general(const float* values,
                                  const float* normalized,
                                  bfloat16_t* history,
@@ -277,77 +231,61 @@ __mlu_global__ void tail_general(const float* values,
                                  bfloat16_t* output,
                                  int32_t batch,
                                  int32_t q) {
-  __nram__ bfloat16_t window[(TILE_Q + 9) * BLOCK];
-  __nram__ float loaded[(TILE_Q + 9) * BLOCK];
-  __nram__ float taps[4 * BLOCK];
-  __nram__ bfloat16_t narrow_taps[4 * BLOCK];
-  __nram__ float source[TILE_Q * BLOCK];
-  __nram__ float accum[TILE_Q * BLOCK];
-  __nram__ float temporary[TILE_Q * BLOCK];
-  __nram__ bfloat16_t narrow[TILE_Q * BLOCK];
-#if EARLY_RESIDUAL
-  __nram__ float residual[TILE_Q * BLOCK];
-  __nram__ bfloat16_t outer[TILE_Q * BLOCK];
-#endif
+  __nram__ bfloat16_t window[(kTileQ + 9) * kTailBlock];
+  __nram__ float loaded[(kTileQ + 9) * kTailBlock];
+  __nram__ float taps[4 * kTailBlock];
+  __nram__ bfloat16_t narrow_taps[4 * kTailBlock];
+  __nram__ float source[kTileQ * kTailBlock];
+  __nram__ float accum[kTileQ * kTailBlock];
+  __nram__ float temporary[kTileQ * kTailBlock];
+  __nram__ bfloat16_t narrow[kTileQ * kTailBlock];
+  __nram__ float residual[kTileQ * kTailBlock];
+  __nram__ bfloat16_t outer[kTileQ * kTailBlock];
   int32_t previous_channel = -1;
   if (!__is_ipu()) {
     return;
   }
-  const int32_t channels = (kWidth + BLOCK - 1) / BLOCK;
-  const int32_t tiles = (q - 1) / TILE_Q + 1;
+  const int32_t channels = (kWidth + kTailBlock - 1) / kTailBlock;
+  const int32_t tiles = (q - 1) / kTileQ + 1;
   const int64_t jobs = static_cast<int64_t>(batch) * tiles * channels;
   for (int64_t job = taskId; job < jobs; job += taskDim) {
-#if JOB_ORDER == 0
-    const int32_t channel = static_cast<int32_t>(job % channels) * BLOCK;
-    const int32_t request =
-        static_cast<int32_t>(job / (static_cast<int64_t>(channels) * tiles));
-    const int32_t first = static_cast<int32_t>(job / channels % tiles) * TILE_Q;
-#else
     const int32_t channel =
-        static_cast<int32_t>(job / tiles % channels) * BLOCK;
+        static_cast<int32_t>(job / tiles % channels) * kTailBlock;
     const int32_t request =
         static_cast<int32_t>(job / (static_cast<int64_t>(channels) * tiles));
-    const int32_t first = static_cast<int32_t>(job % tiles) * TILE_Q;
-#endif
-    const int32_t rows = q - first < TILE_Q ? q - first : TILE_Q;
-    const int32_t width = kWidth - channel < BLOCK ? kWidth - channel : BLOCK;
-    const int32_t count = rows * BLOCK;
+    const int32_t first = static_cast<int32_t>(job % tiles) * kTileQ;
+    const int32_t rows = q - first < kTileQ ? q - first : kTileQ;
+    const int32_t width =
+        kWidth - channel < kTailBlock ? kWidth - channel : kTailBlock;
+    const int32_t count = rows * kTailBlock;
     const int64_t row_base = static_cast<int64_t>(request) * q;
     const int64_t history_base =
         static_cast<int64_t>(request) * (static_cast<int64_t>(q) + 9);
-#if CACHE_TAPS
     if (previous_channel != channel) {
-#endif
       __memcpy(taps,
                weights + channel,
                width * sizeof(float),
                GDRAM2NRAM,
-               BLOCK * sizeof(float),
+               kTailBlock * sizeof(float),
                kWidth * sizeof(float),
                3);
-#if TAP_MODE == 1
-      __bang_float2bfloat16_rn(narrow_taps, taps, 4 * BLOCK);
-#endif
-#if CACHE_TAPS
+      __bang_float2bfloat16_rn(narrow_taps, taps, 4 * kTailBlock);
     }
     previous_channel = channel;
-#endif
-#if EARLY_RESIDUAL
     __memcpy_io1_async(residual,
                        values + (row_base + first) * kWidth + channel,
                        width * sizeof(float),
                        GDRAM2NRAM,
-                       BLOCK * sizeof(float),
+                       kTailBlock * sizeof(float),
                        kWidth * sizeof(float),
                        rows - 1);
     __memcpy_io1_async(outer,
                        hidden + (row_base + first) * kWidth + channel,
                        width * sizeof(bfloat16_t),
                        GDRAM2NRAM,
-                       BLOCK * sizeof(bfloat16_t),
+                       kTailBlock * sizeof(bfloat16_t),
                        kWidth * sizeof(bfloat16_t),
                        rows - 1);
-#endif
     const int32_t old_rows =
         first < 9 ? (9 - first < rows + 9 ? 9 - first : rows + 9) : 0;
     const int32_t new_rows = rows + 9 - old_rows;
@@ -356,7 +294,7 @@ __mlu_global__ void tail_general(const float* values,
                      history + (history_base + first) * kWidth + channel,
                      width * sizeof(bfloat16_t),
                      GDRAM2NRAM,
-                     BLOCK * sizeof(bfloat16_t),
+                     kTailBlock * sizeof(bfloat16_t),
                      kWidth * sizeof(bfloat16_t),
                      old_rows - 1);
     }
@@ -365,73 +303,42 @@ __mlu_global__ void tail_general(const float* values,
         normalized + (row_base + first + old_rows - 9) * kWidth + channel,
         width * sizeof(float),
         GDRAM2NRAM,
-        BLOCK * sizeof(float),
+        kTailBlock * sizeof(float),
         kWidth * sizeof(float),
         new_rows - 1);
     __sync_io();
     __bang_float2bfloat16_rn(
-        window + old_rows * BLOCK, loaded, new_rows * BLOCK);
+        window + old_rows * kTailBlock, loaded, new_rows * kTailBlock);
     __memcpy(history + (history_base + first + 9) * kWidth + channel,
-             window + 9 * BLOCK,
+             window + 9 * kTailBlock,
              width * sizeof(bfloat16_t),
              NRAM2GDRAM,
              kWidth * sizeof(bfloat16_t),
-             BLOCK * sizeof(bfloat16_t),
+             kTailBlock * sizeof(bfloat16_t),
              rows - 1);
     __bang_write_value(accum, count, 0.0f);
     for (int32_t tap = 0; tap < 4; ++tap) {
-#if TAP_MODE == 1
       asm volatile("mult.cycle.nram.f32.bf16 [%0], [%1], [%2], %3, %4;"
                    :
                    : "r"(temporary),
-                     "r"(window + 3 * tap * BLOCK),
-                     "r"(narrow_taps + tap * BLOCK),
+                     "r"(window + 3 * tap * kTailBlock),
+                     "r"(narrow_taps + tap * kTailBlock),
                      "r"(count),
-                     "r"(BLOCK)
+                     "r"(kTailBlock)
                    : "memory");
-#else
-      __bang_bfloat162float(source, window + 3 * tap * BLOCK, count);
-      __bang_cycle_mul(temporary, source, taps + tap * BLOCK, count, BLOCK);
-#endif
       __bang_add(accum, accum, temporary, count);
     }
     round_bf16(accum, narrow, count);
-#if SIGMOID_MODE == 0
-    __bang_active_sigmoid(temporary, accum, count);
-#else
     __bang_mul_scalar(temporary, accum, -1.4426950408889634f, count);
     __bang_pow2(temporary, temporary, count);
     __bang_add_scalar(temporary, temporary, 1.0f, count);
     __bang_recip(temporary, temporary, count);
-#endif
     __bang_mul(accum, accum, temporary, count);
     round_bf16(accum, narrow, count);
-#if EARLY_RESIDUAL
     asm volatile("sync.pio1.csimd;" : : : "memory");
     __bang_add(accum, accum, residual, count);
-#else
-    __memcpy(source,
-             values + (row_base + first) * kWidth + channel,
-             width * sizeof(float),
-             GDRAM2NRAM,
-             BLOCK * sizeof(float),
-             kWidth * sizeof(float),
-             rows - 1);
-    __bang_add(accum, accum, source, count);
-#endif
     round_bf16(accum, narrow, count);
-#if EARLY_RESIDUAL
     __bang_bfloat162float(source, outer, count);
-#else
-    __memcpy(narrow,
-             hidden + (row_base + first) * kWidth + channel,
-             width * sizeof(bfloat16_t),
-             GDRAM2NRAM,
-             BLOCK * sizeof(bfloat16_t),
-             kWidth * sizeof(bfloat16_t),
-             rows - 1);
-    __bang_bfloat162float(source, narrow, count);
-#endif
     __bang_add(accum, accum, source, count);
     __bang_float2bfloat16_rn(narrow, accum, count);
     __memcpy(output + (row_base + first) * kWidth + channel,
@@ -439,44 +346,95 @@ __mlu_global__ void tail_general(const float* values,
              width * sizeof(bfloat16_t),
              NRAM2GDRAM,
              kWidth * sizeof(bfloat16_t),
-             BLOCK * sizeof(bfloat16_t),
+             kTailBlock * sizeof(bfloat16_t),
              rows - 1);
   }
 }
-}  // namespace
-extern "C" void launch_tail_parameterized(void* queue,
-                                          const void* values,
-                                          const void* normalized,
-                                          void* history,
-                                          const void* weights,
-                                          const void* hidden,
-                                          void* output,
-                                          int32_t batch,
-                                          int32_t q) {
-  const cnrtDim3_t grid = {4, CLUSTERS, 1};
-  tail_general<<<grid, cnrtFuncTypeUnion1, static_cast<cnrtQueue_t>(queue)>>>(
-      static_cast<const float*>(values),
-      static_cast<const float*>(normalized),
-      static_cast<bfloat16_t*>(history),
-      static_cast<const float*>(weights),
-      static_cast<const bfloat16_t*>(hidden),
-      static_cast<bfloat16_t*>(output),
-      batch,
-      q);
+
+bool launch_tail_parameterized(void* queue,
+                               const void* values,
+                               const void* normalized,
+                               void* history,
+                               const void* weights,
+                               const void* hidden,
+                               void* output,
+                               int32_t batch,
+                               int32_t q,
+                               int32_t width) {
+  const cnrtDim3_t grid = {4, kClusterCount, 1};
+  auto q_stream = static_cast<cnrtQueue_t>(queue);
+  if (width == 8192) {
+    tail_general<8192><<<grid, cnrtFuncTypeUnion1, q_stream>>>(
+        static_cast<const float*>(values),
+        static_cast<const float*>(normalized),
+        static_cast<bfloat16_t*>(history),
+        static_cast<const float*>(weights),
+        static_cast<const bfloat16_t*>(hidden),
+        static_cast<bfloat16_t*>(output),
+        batch,
+        q);
+  } else if (width == 10240) {
+    tail_general<10240><<<grid, cnrtFuncTypeUnion1, q_stream>>>(
+        static_cast<const float*>(values),
+        static_cast<const float*>(normalized),
+        static_cast<bfloat16_t*>(history),
+        static_cast<const float*>(weights),
+        static_cast<const bfloat16_t*>(hidden),
+        static_cast<bfloat16_t*>(output),
+        batch,
+        q);
+  } else {
+    return false;
+  }
+  return true;
 }
 
-#undef BLOCK
-#undef TILE_Q
-#undef CLUSTERS
-#undef TAP_MODE
-#undef JOB_ORDER
-#undef SIGMOID_MODE
-#undef CACHE_TAPS
-#undef EARLY_RESIDUAL
+}  // namespace
+
+extern "C" bool launch_head_separate(void* queue,
+                                     const void* keys,
+                                     const void* vals,
+                                     const void* hidden,
+                                     const void* ks,
+                                     const void* qs,
+                                     const void* cs,
+                                     void* values,
+                                     void* norm,
+                                     int64_t rows,
+                                     int32_t hidden_size) {
+  const cnrtDim3_t grid = {4, kClusterCount, 1};
+  auto q_stream = static_cast<cnrtQueue_t>(queue);
+  if (hidden_size == 2048) {
+    head<2048><<<grid, cnrtFuncTypeUnion1, q_stream>>>(
+        static_cast<const bfloat16_t*>(keys),
+        static_cast<const bfloat16_t*>(vals),
+        static_cast<const bfloat16_t*>(hidden),
+        static_cast<const float*>(ks),
+        static_cast<const float*>(qs),
+        static_cast<const float*>(cs),
+        static_cast<float*>(values),
+        static_cast<float*>(norm),
+        rows);
+  } else if (hidden_size == 2560) {
+    head<2560><<<grid, cnrtFuncTypeUnion1, q_stream>>>(
+        static_cast<const bfloat16_t*>(keys),
+        static_cast<const bfloat16_t*>(vals),
+        static_cast<const bfloat16_t*>(hidden),
+        static_cast<const float*>(ks),
+        static_cast<const float*>(qs),
+        static_cast<const float*>(cs),
+        static_cast<float*>(values),
+        static_cast<float*>(norm),
+        rows);
+  } else {
+    return false;
+  }
+  return true;
+}
 
 // Shape-based dispatch also allows short prefill tails to reuse decode
 // schedules.
-extern "C" void launch_tail_general(void* queue,
+extern "C" bool launch_tail_general(void* queue,
                                     const void* values,
                                     const void* normalized,
                                     void* history,
@@ -484,21 +442,50 @@ extern "C" void launch_tail_general(void* queue,
                                     const void* hidden,
                                     void* output,
                                     int32_t batch,
-                                    int32_t q) {
+                                    int32_t q,
+                                    int32_t width) {
+  if (width != 8192 && width != 10240) {
+    return false;
+  }
   // Fused schedules address elements with int32. The equivalent guard is
-  // B * (9 + Q) * 10240 <= INT32_MAX; division avoids overflow for large Q.
-  const int64_t history_stride = (static_cast<int64_t>(q) + 9) * 10240;
+  // B * (9 + Q) * width <= INT32_MAX; division avoids overflow for large Q.
+  const int64_t history_stride =
+      (static_cast<int64_t>(q) + 9) * static_cast<int64_t>(width);
   const bool fused_offsets_safe =
       static_cast<int64_t>(batch) <=
       std::numeric_limits<int32_t>::max() / history_stride;
   if (q == 1 && fused_offsets_safe) {
-    launch_tail_q1(
-        queue, values, normalized, history, weights, hidden, output, batch, q);
-  } else if (q == 4 && fused_offsets_safe) {
-    launch_tail_q4(
-        queue, values, normalized, history, weights, hidden, output, batch, q);
-  } else {
-    launch_tail_parameterized(
-        queue, values, normalized, history, weights, hidden, output, batch, q);
+    return launch_tail_q1(queue,
+                          values,
+                          normalized,
+                          history,
+                          weights,
+                          hidden,
+                          output,
+                          batch,
+                          q,
+                          width);
   }
+  if (q == 4 && fused_offsets_safe) {
+    return launch_tail_q4(queue,
+                          values,
+                          normalized,
+                          history,
+                          weights,
+                          hidden,
+                          output,
+                          batch,
+                          q,
+                          width);
+  }
+  return launch_tail_parameterized(queue,
+                                   values,
+                                   normalized,
+                                   history,
+                                   weights,
+                                   hidden,
+                                   output,
+                                   batch,
+                                   q,
+                                   width);
 }

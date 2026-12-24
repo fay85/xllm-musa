@@ -83,4 +83,30 @@ void launch_pool_score(cnrtQueue_t queue,
                        int32_t sram_bytes,
                        int32_t nram_bytes,
                        int32_t wram_bytes);
+
+void launch_qsa_uniform_metadata(cnrtQueue_t queue,
+                                 const int32_t* kv,
+                                 const int32_t* valid,
+                                 int64_t slots,
+                                 int64_t capacity,
+                                 int64_t groups,
+                                 int64_t span,
+                                 int64_t score_span,
+                                 int32_t pool,
+                                 int32_t* visible,
+                                 int32_t* offsets,
+                                 int32_t* bounds);
+
+void launch_qsa_ragged_metadata(cnrtQueue_t queue,
+                                const int32_t* kv,
+                                const int32_t* valid,
+                                int64_t slots,
+                                int64_t capacity,
+                                int64_t groups,
+                                const int32_t* qo,
+                                const int32_t* go,
+                                int32_t pool,
+                                int32_t* visible,
+                                int32_t* offsets,
+                                int32_t* bounds);
 }  // namespace xllm::kernel::mlu::bangc

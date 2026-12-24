@@ -28,4 +28,17 @@ void launch_fast_1tile(cnrtQueue_t queue,
                        void* output,
                        float* scratch);
 
+// Returns true if launch_fast_1tile_quant can fuse per-token symmetric INT8
+// quantization into the cluster 1-tile-per-part attention kernel.
+bool supports_fast_1tile_quant(const QsaFusedArgs& args);
+
+// Fused 1-tile-per-part cluster attention + per-token symmetric INT8
+// quantization (optional FP32 smooth). Outputs y_q [rows, heads * dim] int8
+// and y_scale [rows] fp32.
+void launch_fast_1tile_quant(cnrtQueue_t queue,
+                             const QsaFusedArgs& args,
+                             void* y_q,
+                             float* y_scale,
+                             const float* smooth);
+
 }  // namespace xllm::kernel::mlu::bangc

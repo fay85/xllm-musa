@@ -38,15 +38,10 @@ extern "C" int hc_final_launch(
     int j_stride,
     int packed) {
   cnrtQueue_t q = reinterpret_cast<cnrtQueue_t>(stream);
+  if (packed != 0) {
+    return -1;
+  }
   if (H == 2560 && R == 320) {
-    if (packed) {
-      return hc_bw::launch_scene_typed<2560, 320, true, true, true, false, true, false>(
-          q, (const bfloat16_t *)X, (const bfloat16_t *)B, (const bfloat16_t *)J_prev,
-          (const float *)norm_w_f32, (const bfloat16_t *)W_down_packed,
-          nullptr, (const bfloat16_t *)W_up_packed,
-          (bfloat16_t *)Y, (bfloat16_t *)U, nullptr,
-          (float *)ws_sumsq, (float *)ws_down, nullptr, M, j_stride);
-    }
     return hc_bw::launch_scene_typed<2560, 320, true, true, true, false, false, false>(
         q, (const bfloat16_t *)X, (const bfloat16_t *)B, (const bfloat16_t *)J_prev,
         (const float *)norm_w_f32, (const bfloat16_t *)W_down_packed,
@@ -55,14 +50,6 @@ extern "C" int hc_final_launch(
         (float *)ws_sumsq, (float *)ws_down, nullptr, M, j_stride);
   }
   if (H == 2048 && R == 256) {
-    if (packed) {
-      return hc_bw::launch_scene_typed<2048, 256, true, true, true, false, true, false>(
-          q, (const bfloat16_t *)X, (const bfloat16_t *)B, (const bfloat16_t *)J_prev,
-          (const float *)norm_w_f32, (const bfloat16_t *)W_down_packed,
-          nullptr, (const bfloat16_t *)W_up_packed,
-          (bfloat16_t *)Y, (bfloat16_t *)U, nullptr,
-          (float *)ws_sumsq, (float *)ws_down, nullptr, M, j_stride);
-    }
     return hc_bw::launch_scene_typed<2048, 256, true, true, true, false, false, false>(
         q, (const bfloat16_t *)X, (const bfloat16_t *)B, (const bfloat16_t *)J_prev,
         (const float *)norm_w_f32, (const bfloat16_t *)W_down_packed,

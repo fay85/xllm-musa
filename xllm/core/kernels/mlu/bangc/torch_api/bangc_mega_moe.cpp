@@ -258,35 +258,39 @@ torch::Tensor mega_gate_impl(const torch::Tensor& x_local,
 
   const cnrtQueue_t stream = torch_mlu::getCurMLUStream();
 
-  // Allocate split-K logits workspace sized to k_splits = 32 / (E / 64)
-  // (covers E=64 -> 32 splits, E=128 -> 16 splits, E>=256 -> <=8 splits).
+  // Allocate split-K logits workspace sized to k_splits = 32 / (E / 64) for
+  // T_local <= 32, or k_groups = max(k_splits / 4, 1) for 32 < T_local <= 96
+  // (cluster-SRAM 4-way split-K reduction). Both mega_gate_forward and
+  // mega_gate_direct go through this exact dispatch for bit-exact parity.
+  constexpr int64_t kMaxFastDecodeT = 96;
   bool launched = false;
-  if (t_local > 0 && t_local <= 32) {
+  if (t_local > 0 && t_local <= kMaxFastDecodeT && (e & 63) == 0) {
     const int64_t n_eblocks = e >> 6;
-    const int64_t k_splits =
-        (n_eblocks > 0 && (32 % n_eblocks) == 0) ? (32 / n_eblocks) : 8;
-    auto ws_logits =
-        torch::empty({std::max<int64_t>(k_splits, 8) * t_local * e},
-                     x_local.options().dtype(torch::kFloat32));
-    launched = xllm66::try_launch_mega_gate_decode_fast(
-        reinterpret_cast<const bfloat16_t*>(x_local.data_ptr()),
-        reinterpret_cast<const bfloat16_t*>(gate_w.data_ptr()),
-        bias_ptr,
-        smooth_ptr,
-        packed_out.defined() ? packed_out.data_ptr<float>() : nullptr,
-        direct_rw,
-        direct_eid,
-        ws_logits.data_ptr<float>(),
-        static_cast<int32_t>(t_local),
-        static_cast<int32_t>(t_pad),
-        static_cast<int32_t>(d),
-        static_cast<int32_t>(e),
-        static_cast<int32_t>(topk),
-        static_cast<int32_t>(scoring),
-        norm_topk_prob ? 1 : 0,
-        route_scale,
-        quantized ? 1 : 0,
-        stream);
+    if (n_eblocks > 0 && (32 % n_eblocks) == 0) {
+      const int64_t k_splits = 32 / n_eblocks;
+      const int64_t ws_splits =
+          (t_local <= 32) ? k_splits : std::max<int64_t>(k_splits >> 2, 1);
+      torch::Tensor ws_logits = torch::empty({ws_splits * t_local * e}, fp32);
+      launched = xllm66::try_launch_mega_gate_decode_fast(
+          reinterpret_cast<const bfloat16_t*>(x_local.data_ptr()),
+          reinterpret_cast<const bfloat16_t*>(gate_w.data_ptr()),
+          bias_ptr,
+          smooth_ptr,
+          packed_out.defined() ? packed_out.data_ptr<float>() : nullptr,
+          direct_rw,
+          direct_eid,
+          ws_logits.data_ptr<float>(),
+          static_cast<int32_t>(t_local),
+          static_cast<int32_t>(t_pad),
+          static_cast<int32_t>(d),
+          static_cast<int32_t>(e),
+          static_cast<int32_t>(topk),
+          static_cast<int32_t>(scoring),
+          norm_topk_prob ? 1 : 0,
+          route_scale,
+          quantized ? 1 : 0,
+          stream);
+    }
   }
   if (!launched) {
     torch::Tensor scratch =
@@ -535,7 +539,8 @@ torch::Tensor shared_expert_forward(
     const std::optional<torch::Tensor>& sh_input_smooth,
     const std::optional<torch::Tensor>& sh_act_smooth,
     const std::optional<torch::Tensor>& sh_gate_w,
-    bool quantized) {
+    bool quantized,
+    bool concurrent_allreduce) {
   CHECK(detail::check_tensor(x_local, torch::kBFloat16));
   const auto device = x_local.device();
   CHECK(detail::supports_mtp592_union8(device));
@@ -544,6 +549,9 @@ torch::Tensor shared_expert_forward(
 
   const int64_t t_local = x_local.size(0);
   const int64_t d = x_local.size(1);
+  CHECK_GT(d, 0);
+  CHECK_LE(d, xllm66::kMaxD);
+  CHECK_EQ(d % 64, 0);
   auto out = torch::empty({t_local, d}, x_local.options());
   if (t_local == 0) {
     return out;
@@ -557,6 +565,9 @@ torch::Tensor shared_expert_forward(
   CHECK_EQ(sh_w13.size(1), d);
   CHECK_EQ(sh_w2.size(0), d);
   const int64_t i_sh = sh_w2.size(1);
+  CHECK_GT(i_sh, 0);
+  CHECK_LE(i_sh, xllm66::kMaxI);
+  CHECK_EQ(i_sh % 64, 0);
   CHECK_EQ(sh_w13.size(0), 2 * i_sh);
 
   const bool has_sh_gate =
@@ -597,7 +608,8 @@ torch::Tensor shared_expert_forward(
       static_cast<int32_t>(i_sh),
       quantized ? 1 : 0,
       has_sh_gate ? 1 : 0,
-      stream);
+      stream,
+      /*max_clusters=*/concurrent_allreduce ? 4 : 8);
   CHECK_EQ(cnrtGetLastError(), cnrtSuccess);
   return out;
 }
@@ -870,17 +882,12 @@ torch::Tensor mega_moe_forward(const MegaMoeForwardParams& p) {
       CHECK(p.sh_w2_scale.has_value() &&
             detail::check_tensor(*p.sh_w2_scale, torch::kFloat32, device));
       CHECK_EQ(p.sh_w2_scale->numel(), d);
-      if (p.sh_input_smooth.has_value() && p.sh_input_smooth->defined() &&
-          p.sh_input_smooth->numel() > 0) {
-        CHECK(
+      CHECK(p.sh_input_smooth.has_value() &&
             detail::check_tensor(*p.sh_input_smooth, torch::kFloat32, device));
-        CHECK_EQ(p.sh_input_smooth->numel(), d);
-      }
-      if (p.sh_act_smooth.has_value() && p.sh_act_smooth->defined() &&
-          p.sh_act_smooth->numel() > 0) {
-        CHECK(detail::check_tensor(*p.sh_act_smooth, torch::kFloat32, device));
-        CHECK_EQ(p.sh_act_smooth->numel(), i_sh);
-      }
+      CHECK_EQ(p.sh_input_smooth->numel(), d);
+      CHECK(p.sh_act_smooth.has_value() &&
+            detail::check_tensor(*p.sh_act_smooth, torch::kFloat32, device));
+      CHECK_EQ(p.sh_act_smooth->numel(), i_sh);
     }
     has_shared_gate = p.sh_gate_w.has_value() && p.sh_gate_w->defined() &&
                       p.sh_gate_w->numel() > 0;

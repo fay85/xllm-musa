@@ -208,7 +208,8 @@ std::optional<MegaMoeExecutor::DirectOutput> MegaMoeExecutor::try_direct(
 }
 
 torch::Tensor MegaMoeExecutor::forward_shared(const torch::Tensor& rows,
-                                              SharedExpert& shared) const {
+                                              SharedExpert& shared,
+                                              bool concurrent_allreduce) const {
   if (rows.numel() > 0 && rows.scalar_type() == torch::kBFloat16 &&
       rows.numel() / config_.hidden_size <= kMaxSharedRows) {
     if (auto w = shared_weights(shared)) {
@@ -221,7 +222,8 @@ torch::Tensor MegaMoeExecutor::forward_shared(const torch::Tensor& rows,
                  w->input_smooth,
                  w->act_smooth,
                  gate_weight(shared),
-                 config_.weight_bits != 16)
+                 config_.weight_bits != 16,
+                 concurrent_allreduce)
           .reshape(rows.sizes());
     }
   }

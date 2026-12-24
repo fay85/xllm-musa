@@ -13,7 +13,6 @@ limitations under the License.
 
 #include "core/kernels/mlu/bangc/include/qwen_gr.h"
 #include "core/kernels/ops_api.h"
-#include "kernels/mlu/bangc/include/qwen_flash_next.h"
 
 namespace xllm::layer::qwen4_exp {
 namespace {
@@ -101,30 +100,22 @@ std::tuple<torch::Tensor, torch::Tensor> read_residual(
     const torch::Tensor& down,
     const torch::Tensor& up,
     const torch::Tensor& inject,
-    int64_t streams,
-    const torch::Tensor& packed_down_inject) {
+    int64_t streams) {
   const int64_t width = x.size(-1) / streams;
   auto normed = norm.forward_gr_2d(x, streams);
-  torch::Tensor low, weights;
-  if (packed_down_inject.defined()) {
-    std::tie(low, weights) =
-        kernel::mlu::bangc::gr_down_inject(normed, packed_down_inject);
+  auto low = torch::silu(torch::linear(normed, down) / streams);
+  auto up_logits = torch::linear(low, up);
+  torch::Tensor mixed;
+  if (supports_gr_activation(normed)) {
+    mixed = kernel::mlu::bangc::gr_mix(normed, up_logits, streams);
   } else {
-    low = torch::silu(torch::linear(normed, down) / streams);
+    auto gate = torch::sigmoid(up_logits);
+    mixed = (gate.reshape({-1, streams, width}) *
+             normed.reshape({-1, streams, width}))
+                .mean(1);
   }
-  auto mixed = kernel::mlu::bangc::try_gr_up_mix(low, up, normed, streams);
-  if (!mixed.defined()) {
-    auto up_logits = torch::linear(low, up);
-    if (supports_gr_activation(normed)) {
-      mixed = kernel::mlu::bangc::gr_mix(normed, up_logits, streams);
-    } else {
-      auto gate = torch::sigmoid(up_logits);
-      mixed = (gate.reshape({-1, streams, width}) *
-               normed.reshape({-1, streams, width}))
-                  .mean(1);
-    }
-  }
-  if (inject.defined() && !packed_down_inject.defined()) {
+  torch::Tensor weights;
+  if (inject.defined()) {
     weights = 2 * torch::sigmoid(torch::linear(normed, inject) / streams);
   }
   return {mixed, weights};

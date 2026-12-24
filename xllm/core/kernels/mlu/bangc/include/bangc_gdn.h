@@ -99,6 +99,17 @@ void check_gdn_spec_metadata(const torch::Tensor& tokens_tensor,
                              const torch::Tensor& cu_seqlens,
                              const torch::Tensor& num_accepted);
 
+// Packs only the Conv1D / GDN recurrence / gated-norm weights needed when
+// in_proj and out_proj are executed externally (e.g. W8A8 quantized linear).
+GdnCommWeights pack_gdn_recurrence_weights(const torch::Tensor& conv1d_w,
+                                           const torch::Tensor& a_log,
+                                           const torch::Tensor& dt_bias,
+                                           const torch::Tensor& norm_w,
+                                           int64_t hidden_size,
+                                           int64_t key_heads,
+                                           int64_t value_heads,
+                                           GdnGateType gate_type);
+
 // Offline packs sharded GDN layer weights into mtp_592-optimal layouts.
 // input_norm_w is intentionally passed dynamically to gdn_comm_forward so the
 // GDN module does not need to duplicate the decoder layer's input_layernorm.
@@ -129,6 +140,13 @@ class GdnDecodePlan final {
                         const torch::Tensor& writes,
                         torch::Tensor& conv,
                         torch::Tensor& state);
+
+  // Ensures device conflict detection is prepared without launching the
+  // standalone staging kernel. Used by decode kernels that stage conflicts
+  // inline in their prologue.
+  std::tuple<torch::Tensor, torch::Tensor> prepare_inline(
+      const torch::Tensor& reads,
+      const torch::Tensor& writes);
 
  private:
   torch::Tensor reads_;
@@ -163,6 +181,68 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> gdn_comm_forward(
     int32_t fixed_query = 0,
     const std::optional<torch::Tensor>& starts_cpu = std::nullopt,
     const torch::Tensor& decode_read_indices = {});
+
+// Executes BangC GDN stages 3 -> 5 (Conv1D + SiLU + GDN recurrence + gated
+// RMSNorm) on pre-projected BF16 [T, *] tensors and returns BF16 y [T, V].
+torch::Tensor gdn_recurrence_forward(
+    const torch::Tensor& qkv,
+    const torch::Tensor& z,
+    const torch::Tensor& b,
+    const torch::Tensor& a,
+    const GdnCommWeights& weights,
+    torch::Tensor conv_cache,
+    torch::Tensor ssm_cache,
+    const torch::Tensor& conv_indices,
+    const torch::Tensor& slots,
+    const std::optional<torch::Tensor>& starts,
+    const std::optional<torch::Tensor>& accepted,
+    const std::optional<torch::Tensor>& initial,
+    GdnPhase phase,
+    int32_t fixed_query = 0,
+    const std::optional<torch::Tensor>& starts_cpu = std::nullopt,
+    const torch::Tensor& decode_read_indices = {});
+
+// Returns true if gdn_recurrence_quant_forward can execute the fused decode
+// recurrence + per-token symmetric INT8 quantization kernel.
+bool supports_gdn_recurrence_quant(const GdnCommWeights& weights,
+                                   int64_t batch_size,
+                                   GdnPhase phase,
+                                   int32_t fixed_query,
+                                   const torch::Tensor& smooth);
+
+// Executes BangC GDN decode stages 3 -> 5 fused with per-token symmetric INT8
+// quantization (optional FP32 smooth) and returns {y_q [B, V] int8, y_scale
+// [B] fp32}. When conflict_flag is defined, stages any read/write slot
+// conflicts inline without a separate staging kernel launch.
+std::tuple<torch::Tensor, torch::Tensor> gdn_recurrence_quant_forward(
+    const torch::Tensor& qkv,
+    const torch::Tensor& z,
+    const torch::Tensor& b,
+    const torch::Tensor& a,
+    const GdnCommWeights& weights,
+    torch::Tensor conv_cache,
+    torch::Tensor ssm_cache,
+    const torch::Tensor& conv_indices,
+    const torch::Tensor& slots,
+    const std::optional<torch::Tensor>& accepted,
+    const std::optional<torch::Tensor>& initial,
+    const torch::Tensor& smooth,
+    const torch::Tensor& decode_read_indices = {},
+    const torch::Tensor& conflict_flag = {});
+
+// Fused W8A8 in_proj_qkvz (INT8) + in_proj_ba (BF16) for decode batches.
+bool supports_gdn_w8a8_inproj(const torch::Tensor& x,
+                              const torch::Tensor& w_qkvz,
+                              const torch::Tensor& w_qkvz_scale,
+                              const torch::Tensor& smooth,
+                              const torch::Tensor& w_ba);
+
+std::tuple<torch::Tensor, torch::Tensor> gdn_w8a8_inproj_forward(
+    const torch::Tensor& x,
+    const torch::Tensor& w_qkvz,
+    const torch::Tensor& w_qkvz_scale,
+    const torch::Tensor& smooth,
+    const torch::Tensor& w_ba);
 
 // CP transposes projected heads before the fused convolution and recurrence.
 torch::Tensor gdn_prefill_heads(const torch::Tensor& qkv,

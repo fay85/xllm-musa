@@ -745,6 +745,51 @@ __mlu_func__ inline void trans_unit_f32_to_row_f32_async(float* dst_row,
   }
 }
 
+// Single-stream FP32 NRAM transpose [64, m_src_stride] -> [m_len, 4, 64] at
+// dst_row_s (= unit_row + stream_idx * 64) for Qwen4 (H_c == 64, K_c == 256).
+__mlu_func__ inline void trans_unit_1stream_qwen4_async(float* dst_row_s,
+                                                        const float* src_unit_s,
+                                                        int32_t m_len,
+                                                        int32_t m_src_stride) {
+  constexpr int32_t kKc = 256;
+  const int32_t ss1 = m_src_stride * 4;
+  const int32_t ss3 = 16 * ss1;
+  constexpr int32_t kDs1 = kKc * 4;
+  constexpr int32_t kD16 = 16 * kDs1;
+  const int32_t nf = m_len >> 4;
+  const int32_t mr = m_len & 15;
+  if (nf > 0) {
+    __asm__ volatile(
+        "trans.tiling.async.nram.nram.b32 [%[d]], [%[s]], "
+        "64, 16, %[ss1], 1, 0, 4, %[ss3], 1, 0, %[kb], 64, "
+        "64, 16, %[ds1], 1, 0, 4, 64, 1, 0, %[kb], %[d16];\n\t" ::[d] "r"(
+            dst_row_s),
+        [s] "r"(src_unit_s),
+        [ss1] "r"(ss1),
+        [ss3] "r"(ss3),
+        [kb] "r"(nf),
+        [ds1] "r"(kDs1),
+        [d16] "r"(kD16)
+        : "memory");
+  }
+  if (mr > 0) {
+    const int32_t mo = nf << 4;
+    const int32_t ssz = mr * 4;
+    __asm__ volatile(
+        "trans.tiling.async.nram.nram.b32 [%[d]], [%[s]], "
+        "%[ssz], 16, %[ss1], 1, 0, 4, %[ss3], 1, 0, 1, 0, "
+        "64, %[ml], %[ds1], 1, 0, 4, 64, 1, 0, 1, 0;\n\t" ::[d] "r"(dst_row_s +
+                                                                    mo * kKc),
+        [s] "r"(src_unit_s + mo),
+        [ssz] "r"(ssz),
+        [ss1] "r"(ss1),
+        [ss3] "r"(ss3),
+        [ml] "r"(mr),
+        [ds1] "r"(kDs1)
+        : "memory");
+  }
+}
+
 // ---------- MLISA MPU & IPU IO & Sync primitives ----------
 
 __mlu_func__ inline void mpu_ld_sram_1d_io1(void* dst,

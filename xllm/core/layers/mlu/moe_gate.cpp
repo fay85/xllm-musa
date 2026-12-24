@@ -20,8 +20,6 @@ limitations under the License.
 #include "core/kernels/mlu/bangc/include/bangc_mega_moe.h"
 #include "core/layers/mlu/mega_moe_plan.h"
 #include "core/util/utils.h"
-#include "framework/core/MLUStream.h"
-#include "kernels/mlu/bangc/include/qwen_moe_decode.h"
 #include "kernels/ops_api.h"
 
 namespace xllm {
@@ -85,7 +83,8 @@ std::tuple<torch::Tensor, torch::Tensor> MoEGateImpl::forward(
       return std::move(fused.value());
     }
   }
-  if (enable_mega_moe_ && hidden_states.scalar_type() == torch::kBFloat16 &&
+  if ((enable_mega_moe_ || qwen_decode_ep_size_ > 0) &&
+      hidden_states.scalar_type() == torch::kBFloat16 &&
       hidden_states.is_contiguous()) {
     const auto rows_2d = hidden_states.reshape({-1, hidden_states.size(-1)});
     const int64_t num_rows = rows_2d.size(0);
@@ -122,38 +121,6 @@ std::tuple<torch::Tensor, torch::Tensor> MoEGateImpl::forward(
     CHECK(e_score_correction_bias_is_loaded_)
         << "Missing e_score_correction_bias";
     e_score_correction_bias = e_score_correction_bias_;
-  }
-
-  const int64_t rows = router_logits_2d.size(0);
-  if (qwen_decode_ep_size_ > 0 && router_logits_2d.size(1) == num_experts_ &&
-      num_expert_group_ == -1 && topk_group_ == 0 && renormalize_ == 1 &&
-      scoring_func_ == "softmax" && route_scale_ == 1.0 &&
-      !e_score_correction_bias.has_value() &&
-      router_logits_2d.device().type() == torch::kPrivateUse1 &&
-      router_logits_2d.scalar_type() == torch::kBFloat16 &&
-      router_logits_2d.is_contiguous() &&
-      kernel::mlu::bangc::supports_qwen_moe_topk(
-          rows,
-          num_experts_,
-          hidden_size_,
-          topk_,
-          qwen_decode_ep_size_,
-          router_logits_2d.get_device())) {
-    const auto options = router_logits_2d.options();
-    torch::Tensor weights =
-        torch::empty({rows, topk_}, options.dtype(torch::kFloat32));
-    torch::Tensor ids =
-        torch::empty({rows, topk_}, options.dtype(torch::kInt32));
-    if (kernel::mlu::bangc::try_qwen_moe_topk(
-            torch_mlu::getCurrentMLUStream(router_logits_2d.get_device())
-                .stream(),
-            router_logits_2d.data_ptr(),
-            weights.data_ptr<float>(),
-            ids.data_ptr<int32_t>(),
-            static_cast<int32_t>(rows),
-            static_cast<int32_t>(num_experts_))) {
-      return {weights, ids};
-    }
   }
 
   xllm::kernel::MoeFusedTopkParams moe_active_topk_params;

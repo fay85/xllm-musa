@@ -44,32 +44,27 @@ class Qwen4ExpGraphMetadataState final : public ModelGraphMetadataState {
   std::vector<std::shared_ptr<layer::Qwen4ExpPLEImpl::DecodeState>>& ple() {
     return ple_;
   }
-  std::shared_ptr<layer::qwen4_exp::QsaM34StepState>& qsa_m34_state() {
-    if (!qsa_m34_state_) {
-      qsa_m34_state_ = std::make_shared<layer::qwen4_exp::QsaM34StepState>();
-    }
-    return qsa_m34_state_;
-  }
 
  private:
   std::vector<layer::Qwen4ExpDecoderLayer>* blocks_ = nullptr;
   std::vector<std::shared_ptr<layer::Qwen4ExpPLEImpl::DecodeState>> ple_;
-  std::shared_ptr<layer::qwen4_exp::QsaM34StepState> qsa_m34_state_;
 };
 class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
  public:
   explicit Qwen4ExpModelImpl(const ModelContext& context)
       : args_(context.get_model_args()),
         is_mtp_(args_.model_type() == "qwen4_exp_mtp") {
-    CHECK(context.get_quant_args().quant_method().empty())
-        << "Qwen4Exp currently supports unquantized weights";
+    const QuantArgs& quant_args = context.get_quant_args();
+    CHECK(quant_args.quant_method().empty() ||
+          quant_args.is_compressed_tensors_w8a8_dynamic())
+        << "Qwen4Exp currently supports unquantized or compressed-tensors W8A8 "
+           "weights";
     CHECK(context.get_parallel_args().dp_size() == 1 ||
           context.get_parallel_args().cp_size() == 1)
         << "Qwen4Exp DP currently requires CP=1";
     cp_group_ = context.get_parallel_args().cp_group_;
     cp_size_ = context.get_parallel_args().cp_size();
     cp_rank_ = context.get_parallel_args().cp_rank();
-    tp_size_ = context.get_parallel_args().tp_group_->world_size();
     CHECK(cp_size_ == 1 || cp_group_ != nullptr);
     if (!is_mtp_) {
       const int64_t tp = context.get_parallel_args().tp_group_->world_size();
@@ -147,41 +142,6 @@ class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
     params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(
             params, false, {}, positions.device()));
-    const int64_t total_rows =
-        positions.dim() == 2 ? positions.size(1) : positions.size(0);
-    if (tp_size_ == 1 && cp_size_ == 1 &&
-        !DisaggPDConfig::get_instance().enable_disagg_pd() &&
-        first_qsa_layer_ < blocks_.size()) {
-      auto& m34_state = graph_state_->qsa_m34_state();
-      layer::qwen4_exp::reset_qsa_m34_step_state(
-          *m34_state, positions, inv_freq_, params, total_rows);
-      const int64_t local_q_heads = args_.n_heads() / tp_size_;
-      const int64_t kv_heads = args_.n_kv_heads().value_or(args_.n_heads());
-      const int64_t local_kv_heads = std::max<int64_t>(1, kv_heads / tp_size_);
-      const int64_t z_cols = local_q_heads * 512 + local_kv_heads * 512;
-      const int64_t o_cols = local_q_heads * 256;
-      const int64_t hidden_size = args_.hidden_size();
-      const bool need_shared_graph_buf =
-          args_.head_dim() == 256 && args_.qsa_head_dim() == 128 &&
-          args_.index_n_heads() == 4 && args_.index_head_dim() == 256 &&
-          args_.index_kpool() == 4 && args_.index_topk() == 2048 &&
-          local_q_heads > 0 && local_q_heads <= 32 &&
-          local_q_heads % local_kv_heads == 0 &&
-          (local_q_heads / local_kv_heads) <= 12 &&
-          (o_cols > 2048 || (z_cols + 640) * hidden_size > 12582912);
-      if (need_shared_graph_buf && !m34_graph_z_buf_.defined()) {
-        constexpr int64_t kMaxSharedGraphRows = 512;
-        const int64_t cap_rows =
-            std::max<int64_t>(kMaxSharedGraphRows, total_rows);
-        auto opts = options_.dtype(torch::kBFloat16);
-        m34_graph_z_buf_ = torch::empty({cap_rows, z_cols}, opts);
-        m34_graph_proj_buf_ = torch::empty({cap_rows, 640}, opts);
-        m34_graph_attn_buf_ = torch::empty({cap_rows, o_cols}, opts);
-      }
-      m34_state->graph_z_buf = m34_graph_z_buf_;
-      m34_state->graph_proj_buf = m34_graph_proj_buf_;
-      m34_state->graph_attn_buf = m34_graph_attn_buf_;
-    }
     auto& ple = graph_state_->ple();
     if (ple.empty()) {
       ple.reserve(blocks_.size());
@@ -233,51 +193,32 @@ class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
                         options_)
                   : embed_(tokens);
     }
-    const bool use_qsa_m34 =
-        tp_size_ == 1 && cp_size_ == 1 &&
-        !DisaggPDConfig::get_instance().enable_disagg_pd() &&
-        first_qsa_layer_ < blocks_.size() &&
-        layer::qwen4_exp::is_qsa_m34_cache(caches[first_qsa_layer_], args_);
-    layer::qwen4_exp::QsaM34StepState* qsa_m34_state_ptr = nullptr;
-    if (use_qsa_m34) {
-      if (params.enable_graph && graph_state_ != nullptr) {
-        qsa_m34_state_ptr = graph_state_->qsa_m34_state().get();
-      } else {
-        layer::qwen4_exp::reset_qsa_m34_step_state(
-            eager_qsa_m34_state_, positions, inv_freq_, params, tokens.numel());
-        qsa_m34_state_ptr = &eager_qsa_m34_state_;
-      }
-    }
     auto metadata = params.attn_metadata
                         ? *params.attn_metadata
                         : layer::AttentionMetadataBuilder::build(
                               params, false, {}, x.device());
     layer::AttentionMetadataBuilder::build_linear_prefill(metadata, 64);
     const bool cp_active = cp_size_gt_one_active(params, metadata);
-    torch::Tensor cos;
-    torch::Tensor sin;
-    if (!use_qsa_m34 || cp_active) {
-      auto position_streams =
-          positions.reshape({-1, tokens.numel()}).to(torch::kFloat32);
-      auto grid_freqs = position_streams.unsqueeze(-1) * inv_freq_;
-      auto frequencies = grid_freqs[0];
-      if (position_streams.size(0) == 3) {
-        for (int64_t axis = 1; axis < 3; ++axis) {
-          const int64_t end = args_.rope_scaling_mrope_section().at(axis) * 3;
-          frequencies.slice(-1, axis, end, 3)
-              .copy_(grid_freqs[axis].slice(-1, axis, end, 3));
-        }
+    auto position_streams =
+        positions.reshape({-1, tokens.numel()}).to(torch::kFloat32);
+    auto grid_freqs = position_streams.unsqueeze(-1) * inv_freq_;
+    auto frequencies = grid_freqs[0];
+    if (position_streams.size(0) == 3) {
+      for (int64_t axis = 1; axis < 3; ++axis) {
+        const int64_t end = args_.rope_scaling_mrope_section().at(axis) * 3;
+        frequencies.slice(-1, axis, end, 3)
+            .copy_(grid_freqs[axis].slice(-1, axis, end, 3));
       }
-      frequencies = torch::cat({frequencies, frequencies}, -1);
-      torch::Tensor cos_fp32 = frequencies.cos();
-      torch::Tensor sin_fp32 = frequencies.sin();
-      if (rope_magnitude_ != 1.0f) {
-        cos_fp32 = cos_fp32 * rope_magnitude_;
-        sin_fp32 = sin_fp32 * rope_magnitude_;
-      }
-      cos = cos_fp32.to(x.scalar_type());
-      sin = sin_fp32.to(x.scalar_type());
     }
+    frequencies = torch::cat({frequencies, frequencies}, -1);
+    torch::Tensor cos_fp32 = frequencies.cos();
+    torch::Tensor sin_fp32 = frequencies.sin();
+    if (rope_magnitude_ != 1.0f) {
+      cos_fp32 = cos_fp32 * rope_magnitude_;
+      sin_fp32 = sin_fp32 * rope_magnitude_;
+    }
+    torch::Tensor cos = cos_fp32.to(x.scalar_type());
+    torch::Tensor sin = sin_fp32.to(x.scalar_type());
     kernel::mlu::bangc::GdnDecodePlan gdn_plan;
     const bool use_hc_bw =
         !cp_active && params.meta.num_sequences > 0 &&
@@ -336,7 +277,6 @@ class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
                                                   caches[i],
                                                   params,
                                                   ple,
-                                                  qsa_m34_state_ptr,
                                                   &gdn_plan);
         attn_input = torch::Tensor();
         attn_inject = torch::Tensor();
@@ -426,7 +366,6 @@ class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
                               params,
                               ple,
                               cp.has_value() ? &*cp : nullptr,
-                              qsa_m34_state_ptr,
                               &gdn_plan);
       if (!params.record_layer(static_cast<uint32_t>(i), x.device())) {
         return ModelOutput();
@@ -451,19 +390,42 @@ class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
     return ModelOutput(
         mixed, torch::Tensor(), emit_mtp_state ? x : torch::Tensor());
   }
+  static void check_unquantized_weight_dict(const StateDict& dict,
+                                            std::string_view label) {
+    CHECK(!dict.has("weight_scale") && !dict.has("qweight"))
+        << "Qwen4Exp " << label << " does not support quantized weights";
+    torch::Tensor weight = dict.get_tensor("weight");
+    if (weight.defined()) {
+      CHECK(weight.is_floating_point())
+          << "Qwen4Exp " << label << " does not support quantized weight with "
+          << "dtype " << weight.scalar_type();
+    }
+  }
   void load_state_dict(const StateDict& dict) override {
-    embed_->load_state_dict(dict.get_dict_with_prefix("embed_tokens."));
+    auto embed_dict = dict.get_dict_with_prefix("embed_tokens.");
+    check_unquantized_weight_dict(embed_dict, "embed_tokens");
+    embed_->load_state_dict(embed_dict);
     for (size_t i = 0; i < blocks_.size(); ++i) {
       blocks_[i]->load_state_dict(
           dict.get_dict_with_prefix("layers." + std::to_string(i) + "."));
     }
     if (is_mtp_) {
+      constexpr std::string_view kWeightSuffix = ".weight";
       for (const std::string& name : {"pre_fc_norm_embedding.weight",
                                       "pre_fc_norm_hidden.weight",
                                       "fc_embedding.weight",
                                       "fc_hidden.weight"}) {
+        CHECK(name.ends_with(kWeightSuffix));
+        const std::string prefix =
+            name.substr(0, name.size() - kWeightSuffix.size());
+        CHECK(!dict.has(prefix + ".weight_scale") &&
+              !dict.has(prefix + ".qweight"))
+            << "Qwen4Exp MTP does not support quantized weight " << prefix;
         auto value = dict.get_tensor(name);
         if (value.defined()) {
+          CHECK(value.is_floating_point())
+              << "Qwen4Exp MTP does not support quantized weight " << name
+              << " with dtype " << value.scalar_type();
           mtp_weights_[name] = value.to(options_).clone();
           if (name == "pre_fc_norm_embedding.weight") {
             mtp_embedding_norm_.load_weight(mtp_weights_.at(name),
@@ -479,7 +441,16 @@ class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
     }
     auto mixer = dict.get_dict_with_prefix("hyper_connection_mixer.");
     for (const auto& [key, unused] : mixer) {
-      mixer_[key] = mixer.get_tensor(key).to(options_).clone();
+      CHECK(!key.ends_with(".weight_scale") && !key.ends_with(".qweight"))
+          << "Qwen4Exp hyper_connection_mixer does not support quantized "
+             "weight "
+          << key;
+      torch::Tensor value = mixer.get_tensor(key);
+      CHECK(value.is_floating_point())
+          << "Qwen4Exp hyper_connection_mixer does not support quantized "
+             "weight "
+          << key << " with dtype " << value.scalar_type();
+      mixer_[key] = value.to(options_).clone();
       if (key == "hc_norm.weight") {
         mixer_norm_.load_weight(
             mixer_.at(key), args_.hidden_size(), args_.rms_norm_eps());
@@ -563,7 +534,6 @@ class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
   size_t first_qsa_layer_ = 0;
   int32_t cp_size_ = 1;
   int32_t cp_rank_ = 0;
-  int64_t tp_size_ = 1;
   ModelArgs args_;
   bool is_mtp_;
   std::unordered_map<std::string, torch::Tensor> mtp_weights_;
@@ -579,10 +549,6 @@ class Qwen4ExpModelImpl final : public Qwen3HybridModelModule {
   kernel::mlu::bangc::HcBwDraftPackedWeights draft_hc_bw_;
   // Non-owning: the executor owns each state until its executable is destroyed.
   Qwen4ExpGraphMetadataState* graph_state_ = nullptr;
-  layer::qwen4_exp::QsaM34StepState eager_qsa_m34_state_;
-  torch::Tensor m34_graph_z_buf_;
-  torch::Tensor m34_graph_proj_buf_;
-  torch::Tensor m34_graph_attn_buf_;
 };
 class Qwen4ExpForCausalLMImpl final : public Qwen3HybridForCausalLMImplBase {
  public:
@@ -621,18 +587,26 @@ class Qwen4ExpForCausalLMImpl final : public Qwen3HybridForCausalLMImplBase {
       model_->load_state_dict(dict->get_dict_with_prefix(
           is_mtp_ ? "mtp." : "model.language_model."));
       if (is_mtp_) {
-        model_->get_word_embedding()->load_state_dict(
-            dict->get_dict_with_prefix("model.language_model.embed_tokens."));
+        auto embed_dict =
+            dict->get_dict_with_prefix("model.language_model.embed_tokens.");
+        Qwen4ExpModelImpl::check_unquantized_weight_dict(embed_dict,
+                                                         "embed_tokens");
+        model_->get_word_embedding()->load_state_dict(embed_dict);
       }
-      lm_head_->load_state_dict(dict->get_dict_with_prefix("lm_head."));
+      auto lm_dict = dict->get_dict_with_prefix("lm_head.");
+      Qwen4ExpModelImpl::check_unquantized_weight_dict(lm_dict, "lm_head");
+      lm_head_->load_state_dict(lm_dict);
     }
     if (!is_mtp_) {
       CHECK(model_->get_word_embedding()->is_weight_loaded())
           << "Missing model.language_model.embed_tokens.weight";
       if (tie_word_embeddings_ && !lm_head_->is_weight_loaded()) {
         for (const auto& dict : state_dicts) {
-          lm_head_->load_state_dict(
-              dict->get_dict_with_prefix("model.language_model.embed_tokens."));
+          auto embed_dict =
+              dict->get_dict_with_prefix("model.language_model.embed_tokens.");
+          Qwen4ExpModelImpl::check_unquantized_weight_dict(embed_dict,
+                                                           "tied lm_head");
+          lm_head_->load_state_dict(embed_dict);
         }
       }
       CHECK(lm_head_->is_weight_loaded()) << "Missing lm_head.weight";

@@ -58,7 +58,8 @@ class MegaMoeExecutor final {
                                       const std::vector<int32_t>& counts,
                                       SharedExpert& shared) const;
   torch::Tensor forward_shared(const torch::Tensor& rows,
-                               SharedExpert& shared) const;
+                               SharedExpert& shared,
+                               bool concurrent_allreduce = false) const;
 
  private:
   using Params = kernel::mlu::bangc::MegaMoeForwardParams;

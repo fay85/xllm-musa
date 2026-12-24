@@ -1240,6 +1240,607 @@ __mlu_global__ void hc_bw_decode_small_kernel(
 }
 
 // ============================================================================
+// KERNEL 2b: Qwen4 Midrange Single-Tile Decode (H=2048, R=256, 32 <= M <= 128)
+//   - All W_down on IO0 at launch, all MPU activation loads on IO1 (zero
+//     IO0/IO1 contention); early W_up IO1 launch immediately after ws_sumsq.
+//   - Zero-bubble long-vector Stage 1 combine (replaces 256 short fusor calls).
+//   - 1-stream-at-a-time Stage 2b (cycle_mul(s+1) || trans(s)) + 32-row
+//     pipelined stream-3 transpose || 1-pass affine + single-call Down GEMM.
+//   - Sharded 32-core Stage 4b + deferred J_new + dual-IO ws_lr load overlapped
+//     with b2f(N) + 1-shot Stage 5 Up GEMM + Sigmoid + Readout (exact
+//     BF16/FP32).
+// ============================================================================
+template <bool kHasB,
+          bool kHasJ,
+          bool kWriteY,
+          bool kHasInject,
+          bool kPacked,
+          bool kFirst,
+          bool kEarlyDownBf16>
+__mlu_global__ void hc_bw_qwen4_mid_kernel(
+    const bfloat16_t* __restrict__ X,
+    const bfloat16_t* __restrict__ B,
+    const bfloat16_t* __restrict__ J_prev,
+    const float* __restrict__ norm_w_f32,
+    const bfloat16_t* __restrict__ W_down_packed,
+    const bfloat16_t* __restrict__ W_inj_core,
+    const bfloat16_t* __restrict__ W_up_packed,
+    bfloat16_t* __restrict__ Y,
+    bfloat16_t* __restrict__ U,
+    bfloat16_t* __restrict__ J_new,
+    float* __restrict__ ws_sumsq,
+    float* __restrict__ ws_down,
+    float* __restrict__ ws_j,
+    int32_t M,
+    int32_t j_stride) {
+  constexpr int32_t kH = 2048;
+  constexpr int32_t kR = 256;
+  constexpr int32_t kBm = 128;
+  constexpr int32_t kHc = 64;
+  constexpr int32_t kHcl = 256;
+  constexpr int32_t kKc = 256;
+  constexpr int32_t kRsub = 64;
+  constexpr int32_t kWdownChunk =
+      (kR / 16) * kKc * static_cast<int32_t>(sizeof(bfloat16_t));
+  constexpr int32_t kWinjBytes =
+      4 * kKc * static_cast<int32_t>(sizeof(bfloat16_t));
+  constexpr int32_t kWupChunk =
+      (kKc / 16) * kR * static_cast<int32_t>(sizeof(bfloat16_t));
+  constexpr float kInvH = 1.0f / static_cast<float>(kH);
+  constexpr int32_t kUStride = kPacked ? (5 * kH) : kH;
+  constexpr int32_t kWsLrBaseFloats = 16 * 256 * kR;
+
+  const int32_t cl = clusterId;
+  constexpr int32_t kInBase = 8192;
+  constexpr int32_t kSramXBytes =
+      kFirst ? (kBm * kHcl * 2) : (kBm * 4 * kHcl * 2);
+  constexpr int32_t kSramBBytes = kHasB ? (kBm * kHcl * 2) : 0;
+  constexpr int32_t kSramJBytes = kHasJ ? 4096 : 0;
+  constexpr int32_t kInSlotBytes =
+      (kSramXBytes + kSramBBytes + kSramJBytes + 1023) & ~1023;
+  constexpr int32_t kYOff = kInBase + kInSlotBytes;
+  constexpr int32_t kYBytes = (kWriteY && !kFirst) ? (kBm * 4 * kHcl * 2) : 0;
+  constexpr int32_t kPOff = kYOff + kYBytes;
+  constexpr int32_t kPBytes = 3 * kBm * kR * 4;
+  constexpr int32_t kIntraBase = kPOff + kPBytes;
+  constexpr int32_t kIntraSlot = 16384;
+  static_assert(kIntraBase + 2 * kIntraSlot <= 1984 * 1024,
+                "Qwen4 mid SRAM overflow");
+
+  float* sram_norm_w = reinterpret_cast<float*>(sram_buf + 0);
+  bfloat16_t* sram_X = reinterpret_cast<bfloat16_t*>(sram_buf + kInBase);
+  bfloat16_t* sram_B =
+      reinterpret_cast<bfloat16_t*>(sram_buf + kInBase + kSramXBytes);
+  bfloat16_t* sram_J_in = reinterpret_cast<bfloat16_t*>(
+      sram_buf + kInBase + kSramXBytes + kSramBBytes);
+  bfloat16_t* sram_Y = reinterpret_cast<bfloat16_t*>(sram_buf + kYOff);
+  float* sram_P = reinterpret_cast<float*>(sram_buf + kPOff);
+  float* sram_sumsq_local = reinterpret_cast<float*>(sram_buf + kIntraBase);
+  float* sram_J = reinterpret_cast<float*>(sram_buf + kIntraBase + kIntraSlot);
+
+  if (__is_mpu()) {
+    const int32_t m_deal = M;
+    const int32_t rows4 = 4 * m_deal;
+    const bfloat16_t* x_cl = X + cl * kHcl;
+    mpu_ld_sram_1d_io1(sram_norm_w,
+                       norm_w_f32 + (cl * 4) * kKc,
+                       4 * kKc * static_cast<int32_t>(sizeof(float)));
+    if constexpr (kFirst) {
+      mpu_ld_sram_2d_io1<false>(
+          sram_X, x_cl, kHcl * 2, kHcl * 2, kH * 2, m_deal - 1);
+      barrier_arrive_local_pio1_5(20);
+      __sync_io();
+      mpu_st_first_Y_tile<kH, kHcl, false>(Y + cl * kHcl, sram_X, m_deal);
+      __sync_io();
+      return;
+    } else if constexpr (!kHasB) {
+      mpu_ld_sram_2d_io1<false>(
+          sram_X, x_cl, kHcl * 2, kHcl * 2, kH * 2, rows4 - 1);
+      barrier_arrive_local_pio1_5(20);
+      __sync_io();
+      return;
+    } else {
+      mpu_ld_sram_2d_io1<false>(
+          sram_B, B + cl * kHcl, kHcl * 2, kHcl * 2, kH * 2, m_deal - 1);
+      if constexpr (kHasJ) {
+        mpu_ld_sram_2d_io1<false>(
+            sram_J_in, J_prev, 8, 8, j_stride * 2, m_deal - 1);
+      }
+      mpu_ld_sram_2d_io1<false>(
+          sram_X, x_cl, kHcl * 2, kHcl * 2, kH * 2, rows4 - 1);
+      barrier_arrive_local_pio1_5(20);
+      if constexpr (kWriteY) {
+        barrier_sync_local_cio0_cio1_5(24);
+        mpu_st_Y_tile<kH, kHcl, false, kPacked>(Y + cl * kHcl, sram_Y, m_deal);
+      }
+      __sync_io();
+      return;
+    }
+  }
+
+  const int32_t cid = coreId;
+  const int32_t gcore = cl * 4 + cid;
+  const int32_t m_deal = M;
+  const int32_t ms = (m_deal + 15) & ~15;
+  const int32_t rows4 = 4 * m_deal;
+  const int32_t rows4_pad = (rows4 + 15) & ~15;
+  const int32_t sumsq_rows = kFirst ? ms : (4 * ms);
+  const int32_t h_elems = ms * kHc;
+  const int32_t n_elems = m_deal * kKc;
+  const int32_t flat_total = m_deal * kR;
+  const int32_t f_own = m_deal * kRsub;
+  const int32_t f_off = cid * f_own;
+
+  // NRAM layout (peak 482 KiB <= 496 KiB for M <= 128):
+  //   Header [0..18K), YT/N_bf16 [18K..82K) (64K),
+  //   S1+2: V_f32 [82K..210K), tmp01/unit_row [210K..274K/338K),
+  //         tmp23 [274K..338K), sq2 [338K..402K), BT/sumsq_8 [402K..434K),
+  //         nw_tile(32x) [434K..466K)
+  //   S3+4a: P_f32 [82K..210K), J_pad64 [210K..242K), red_3 [242K..290K),
+  //          j_4 [290K..306K)
+  //   S4b+5: N_f32 [82K..210K), red_8 [210K..242K), A_sub [242K..246K),
+  //          j_8 [466K..482K), A_full [210K..274K), up_full [274K..402K),
+  //          U_f32 [402K..434K), U_bf16 [434K..450K)
+  float* nram_norm_w = reinterpret_cast<float*>(nram_buf + 0);
+  float* nram_gainT = reinterpret_cast<float*>(nram_buf + 3072);
+  float* nram_local_sumsq = reinterpret_cast<float*>(nram_buf + 7168);
+  float* nram_rstd = reinterpret_cast<float*>(nram_buf + 11264);
+  bfloat16_t* nram_jout_bf16 = reinterpret_cast<bfloat16_t*>(nram_buf + 15360);
+
+  bfloat16_t* nram_YT_bf16 = reinterpret_cast<bfloat16_t*>(nram_buf + 18432);
+  bfloat16_t* nram_N_bf16 = reinterpret_cast<bfloat16_t*>(nram_buf + 18432);
+
+  float* nram_V_f32 = reinterpret_cast<float*>(nram_buf + 83968);
+  float* tmp01 = reinterpret_cast<float*>(nram_buf + 215040);
+  float* tmp23 = reinterpret_cast<float*>(nram_buf + 280576);
+  float* sq2 = reinterpret_cast<float*>(nram_buf + 346112);
+  float* nram_BT_f32 = reinterpret_cast<float*>(nram_buf + 411648);
+  float* nram_sumsq_8 = reinterpret_cast<float*>(nram_buf + 411648);
+  float* nw_tile = reinterpret_cast<float*>(nram_buf + 444416);
+  float* unit_row = reinterpret_cast<float*>(nram_buf + 215040);
+
+  float* nram_P_f32 = reinterpret_cast<float*>(nram_buf + 83968);
+  float* nram_J_pad64 = reinterpret_cast<float*>(nram_buf + 215040);
+  float* nram_red_3 = reinterpret_cast<float*>(nram_buf + 247808);
+  float* nram_j_4 = reinterpret_cast<float*>(nram_buf + 296960);
+
+  float* nram_N_f32_perm = reinterpret_cast<float*>(nram_buf + 83968);
+  float* nram_red_8 = reinterpret_cast<float*>(nram_buf + 215040);
+  bfloat16_t* nram_A_sub_bf16 =
+      reinterpret_cast<bfloat16_t*>(nram_buf + 247808);
+  float* nram_j_8 = reinterpret_cast<float*>(nram_buf + 477184);
+
+  bfloat16_t* nram_A_full = reinterpret_cast<bfloat16_t*>(nram_buf + 215040);
+  float* nram_up_full = reinterpret_cast<float*>(nram_buf + 280576);
+  float* nram_U_f32 = reinterpret_cast<float*>(nram_buf + 411648);
+  bfloat16_t* nram_U_bf16 = reinterpret_cast<bfloat16_t*>(nram_buf + 444416);
+
+  bfloat16_t* wram_wdown = reinterpret_cast<bfloat16_t*>(wram_buf);
+  bfloat16_t* wram_winj = reinterpret_cast<bfloat16_t*>(wram_buf + kWdownChunk);
+  bfloat16_t* wram_wup =
+      reinterpret_cast<bfloat16_t*>(wram_buf + kWramUpOffset);
+
+  const bfloat16_t* w_down_core =
+      W_down_packed + static_cast<int64_t>(gcore) * 16 * (kWdownChunk / 2);
+  const bfloat16_t* w_up_core =
+      W_up_packed + static_cast<int64_t>(gcore) * 16 * (kWupChunk / 2);
+
+  ld_wram_lt16_io0(wram_wdown, w_down_core, kWdownChunk);
+  if constexpr (kHasInject) {
+    const bfloat16_t* w_inj_core =
+        W_inj_core + static_cast<int64_t>(gcore) * (4 * kKc);
+    ld_wram_lt0_io0(wram_winj, w_inj_core, kWinjBytes);
+  }
+
+  barrier_sync_local_cmv_5(20);
+  __memcpy_async(
+      nram_norm_w, sram_norm_w + cid * kKc, kKc * sizeof(float), SRAM2NRAM);
+
+  // Stage 1: Load + Long-Vector Combine + Exact BF16(Y) + sumsq
+  if constexpr (kFirst) {
+    trans_sramB_to_BT_f32_async<kHc, 0>(
+        nram_V_f32, sram_X + cid * kHc, m_deal, ms, cid & 1);
+    sync_pmv_csimd();
+    __bang_mul(sq2, nram_V_f32, nram_V_f32, h_elems);
+    __bang_sumpool(nram_local_sumsq, sq2, ms, 1, kHc, 1, kHc, kHc, 1);
+  } else if constexpr (!kHasB) {
+    trans_sramX_2streams_f32_async<kHc, 0>(
+        nram_V_f32, sram_X + cid * kHc, m_deal, ms, cid & 1);
+    sync_pmv_csimd();
+    trans_sramX_2streams_f32_async<kHc, 0>(nram_V_f32 + 2 * h_elems,
+                                           sram_X + 2 * kHcl + cid * kHc,
+                                           m_deal,
+                                           ms,
+                                           cid & 1);
+    __bang_mul(sq2, nram_V_f32, nram_V_f32, 2 * h_elems);
+    __bang_sumpool(nram_local_sumsq + 0 * ms, sq2, ms, 2, kHc, 1, kHc, kHc, 1);
+    sync_pmv_csimd();
+    __bang_mul(
+        sq2, nram_V_f32 + 2 * h_elems, nram_V_f32 + 2 * h_elems, 2 * h_elems);
+    __bang_sumpool(nram_local_sumsq + 2 * ms, sq2, ms, 2, kHc, 1, kHc, kHc, 1);
+  } else if constexpr (kHasJ) {
+    trans_sramJ_to_gainT_f32_async<0>(nram_gainT, sram_J_in, m_deal, ms);
+    sync_pmv_csimd();
+    trans_sramB_to_BT_f32_async<kHc, 0>(
+        nram_BT_f32, sram_B + cid * kHc, m_deal, ms, cid & 1);
+    compute_gain_f32(nram_gainT, 4 * ms);
+    sync_pmv_csimd();
+    trans_sramX_2streams_f32_async<kHc, 0>(
+        nram_V_f32, sram_X + cid * kHc, m_deal, ms, cid & 1);
+    __bang_cycle_mul(
+        tmp01 + 0 * h_elems, nram_BT_f32, nram_gainT + 0 * ms, h_elems, ms);
+    __bang_cycle_mul(
+        tmp01 + 1 * h_elems, nram_BT_f32, nram_gainT + 1 * ms, h_elems, ms);
+    __bang_cycle_mul(
+        tmp23 + 0 * h_elems, nram_BT_f32, nram_gainT + 2 * ms, h_elems, ms);
+    __bang_cycle_mul(
+        tmp23 + 1 * h_elems, nram_BT_f32, nram_gainT + 3 * ms, h_elems, ms);
+    sync_pmv_csimd();
+    trans_sramX_2streams_f32_async<kHc, 0>(nram_V_f32 + 2 * h_elems,
+                                           sram_X + 2 * kHcl + cid * kHc,
+                                           m_deal,
+                                           ms,
+                                           cid & 1);
+    bang::experimental::fusor<float>(nram_YT_bf16, tmp01, 2 * h_elems)
+        .mul(1.0f)
+        .add(nram_V_f32)
+        .cvt_rn<bfloat16_t>();
+    __bang_bfloat162float(nram_V_f32, nram_YT_bf16, 2 * h_elems);
+    __bang_mul(sq2, nram_V_f32, nram_V_f32, 2 * h_elems);
+    __bang_sumpool(nram_local_sumsq + 0 * ms, sq2, ms, 2, kHc, 1, kHc, kHc, 1);
+    sync_pmv_csimd();
+    if constexpr (kWriteY) {
+      sync_psimd_cmv();
+      trans_YT_bf16_to_sramY_bf16_async<kHc, 2>(
+          sram_Y + cid * kHc, nram_YT_bf16, m_deal, ms);
+    }
+    bang::experimental::fusor<float>(
+        nram_YT_bf16 + 2 * h_elems, tmp23, 2 * h_elems)
+        .mul(1.0f)
+        .add(nram_V_f32 + 2 * h_elems)
+        .cvt_rn<bfloat16_t>();
+    if constexpr (kWriteY) {
+      sync_psimd_cmv();
+      trans_YT_bf16_to_sramY_bf16_async<kHc, 2>(sram_Y + 2 * kHcl + cid * kHc,
+                                                nram_YT_bf16 + 2 * h_elems,
+                                                m_deal,
+                                                ms);
+      barrier_arrive_local_pmv_5(24);
+    }
+    __bang_bfloat162float(
+        nram_V_f32 + 2 * h_elems, nram_YT_bf16 + 2 * h_elems, 2 * h_elems);
+    __bang_mul(
+        sq2, nram_V_f32 + 2 * h_elems, nram_V_f32 + 2 * h_elems, 2 * h_elems);
+    __bang_sumpool(nram_local_sumsq + 2 * ms, sq2, ms, 2, kHc, 1, kHc, kHc, 1);
+  } else {
+    trans_sramB_to_BT_f32_async<kHc, 0>(
+        nram_BT_f32, sram_B + cid * kHc, m_deal, ms, cid & 1);
+    trans_sramX_2streams_f32_async<kHc, 0>(
+        nram_V_f32, sram_X + cid * kHc, m_deal, ms, cid & 1);
+    sync_pmv_csimd();
+    trans_sramX_2streams_f32_async<kHc, 0>(nram_V_f32 + 2 * h_elems,
+                                           sram_X + 2 * kHcl + cid * kHc,
+                                           m_deal,
+                                           ms,
+                                           cid & 1);
+    bang::experimental::fusor<float>(
+        nram_YT_bf16 + 0 * h_elems, nram_BT_f32, h_elems)
+        .mul(1.0f)
+        .add(nram_V_f32 + 0 * h_elems)
+        .cvt_rn<bfloat16_t>();
+    bang::experimental::fusor<float>(
+        nram_YT_bf16 + 1 * h_elems, nram_BT_f32, h_elems)
+        .mul(1.0f)
+        .add(nram_V_f32 + 1 * h_elems)
+        .cvt_rn<bfloat16_t>();
+    __bang_bfloat162float(nram_V_f32, nram_YT_bf16, 2 * h_elems);
+    __bang_mul(sq2, nram_V_f32, nram_V_f32, 2 * h_elems);
+    __bang_sumpool(nram_local_sumsq + 0 * ms, sq2, ms, 2, kHc, 1, kHc, kHc, 1);
+    sync_pmv_csimd();
+    if constexpr (kWriteY) {
+      sync_psimd_cmv();
+      trans_YT_bf16_to_sramY_bf16_async<kHc, 2>(
+          sram_Y + cid * kHc, nram_YT_bf16, m_deal, ms);
+    }
+    bang::experimental::fusor<float>(
+        nram_YT_bf16 + 2 * h_elems, nram_BT_f32, h_elems)
+        .mul(1.0f)
+        .add(nram_V_f32 + 2 * h_elems)
+        .cvt_rn<bfloat16_t>();
+    bang::experimental::fusor<float>(
+        nram_YT_bf16 + 3 * h_elems, nram_BT_f32, h_elems)
+        .mul(1.0f)
+        .add(nram_V_f32 + 3 * h_elems)
+        .cvt_rn<bfloat16_t>();
+    if constexpr (kWriteY) {
+      sync_psimd_cmv();
+      trans_YT_bf16_to_sramY_bf16_async<kHc, 2>(sram_Y + 2 * kHcl + cid * kHc,
+                                                nram_YT_bf16 + 2 * h_elems,
+                                                m_deal,
+                                                ms);
+      barrier_arrive_local_pmv_5(24);
+    }
+    __bang_bfloat162float(
+        nram_V_f32 + 2 * h_elems, nram_YT_bf16 + 2 * h_elems, 2 * h_elems);
+    __bang_mul(
+        sq2, nram_V_f32 + 2 * h_elems, nram_V_f32 + 2 * h_elems, 2 * h_elems);
+    __bang_sumpool(nram_local_sumsq + 2 * ms, sq2, ms, 2, kHc, 1, kHc, kHc, 1);
+  }
+
+  // Stage 2a: Global FP32 sumsq reduction -> rstd + early W_up IO1 launch
+  const int32_t n_rep = (m_deal < 32) ? m_deal : 32;
+  sync_psimd_cmv();
+  if (cid != 0) {
+    __memcpy_async(sram_sumsq_local + cid * sumsq_rows,
+                   nram_local_sumsq,
+                   sumsq_rows * sizeof(float),
+                   NRAM2SRAM);
+  }
+  barrier_local_pmv_cmv_4(2);
+  if (cid == 0) {
+    __memcpy_async(nram_sumsq_8,
+                   sram_sumsq_local + sumsq_rows,
+                   3 * sumsq_rows * sizeof(float),
+                   SRAM2NRAM);
+    sync_pmv_csimd();
+    addadd_nram_f32(nram_sumsq_8,
+                    nram_local_sumsq,
+                    nram_sumsq_8,
+                    nram_sumsq_8 + sumsq_rows,
+                    sumsq_rows);
+    __bang_add(
+        nram_sumsq_8, nram_sumsq_8, nram_sumsq_8 + 2 * sumsq_rows, sumsq_rows);
+    sync_psimd_cio1();
+    st_nram_1d_io1(ws_sumsq + cl * sumsq_rows,
+                   nram_sumsq_8,
+                   sumsq_rows * static_cast<int32_t>(sizeof(float)));
+  }
+  __memcpy_async(nw_tile,
+                 nram_norm_w,
+                 kKc * sizeof(float),
+                 NRAM2NRAM,
+                 kKc * sizeof(float),
+                 0,
+                 n_rep - 1);
+  barrier_global_io1_only(4);
+  ld_nram_1d_io1(nram_sumsq_8,
+                 ws_sumsq,
+                 8 * sumsq_rows * static_cast<int32_t>(sizeof(float)));
+  sync_pio1_csimd();
+  ld_wram_lt16_io1(wram_wup, w_up_core, kWupChunk);
+  reduce8_inplace_f32(nram_sumsq_8, sumsq_rows);
+  bang::experimental::fusor<float>(nram_rstd, nram_sumsq_8, sumsq_rows)
+      .mul(kInvH)
+      .add(1e-6f)
+      .rsqrt();
+
+  // Stage 2b: 1-stream-at-a-time cycle_mul(s+1) || trans(s) + 32-row pipelined
+  // stream-3 transpose || 1-pass affine
+  const float* src_s3 = nullptr;
+  if constexpr (kFirst) {
+    __bang_cycle_mul(nram_V_f32, nram_V_f32, nram_rstd, h_elems, ms);
+    sync_psimd_cmv();
+    trans_unit_1stream_qwen4_async(unit_row + 0 * 64, nram_V_f32, m_deal, ms);
+    trans_unit_1stream_qwen4_async(unit_row + 1 * 64, nram_V_f32, m_deal, ms);
+    trans_unit_1stream_qwen4_async(unit_row + 2 * 64, nram_V_f32, m_deal, ms);
+    src_s3 = nram_V_f32;
+  } else {
+    __bang_cycle_mul(nram_V_f32, nram_V_f32, nram_rstd, h_elems, ms);
+    sync_psimd_cmv();
+    trans_unit_1stream_qwen4_async(
+        unit_row + 0 * 64, nram_V_f32 + 0 * h_elems, m_deal, ms);
+    __bang_cycle_mul(nram_V_f32 + 1 * h_elems,
+                     nram_V_f32 + 1 * h_elems,
+                     nram_rstd + 1 * ms,
+                     h_elems,
+                     ms);
+    sync_psimd_cmv();
+    trans_unit_1stream_qwen4_async(
+        unit_row + 1 * 64, nram_V_f32 + 1 * h_elems, m_deal, ms);
+    __bang_cycle_mul(nram_V_f32 + 2 * h_elems,
+                     nram_V_f32 + 2 * h_elems,
+                     nram_rstd + 2 * ms,
+                     h_elems,
+                     ms);
+    sync_psimd_cmv();
+    trans_unit_1stream_qwen4_async(
+        unit_row + 2 * 64, nram_V_f32 + 2 * h_elems, m_deal, ms);
+    __bang_cycle_mul(nram_V_f32 + 3 * h_elems,
+                     nram_V_f32 + 3 * h_elems,
+                     nram_rstd + 3 * ms,
+                     h_elems,
+                     ms);
+    sync_psimd_cmv();
+    src_s3 = nram_V_f32 + 3 * h_elems;
+  }
+  const int32_t m_first = (m_deal < 32) ? m_deal : 32;
+  trans_unit_1stream_qwen4_async(unit_row + 3 * 64, src_s3, m_first, ms);
+  sync_pmv_csimd();
+  for (int32_t r = 0; r < m_deal; r += 32) {
+    const int32_t rm = (m_deal - r < 32) ? (m_deal - r) : 32;
+    const int32_t r_next = r + 32;
+    if (r_next < m_deal) {
+      const int32_t rm_next = (m_deal - r_next < 32) ? (m_deal - r_next) : 32;
+      trans_unit_1stream_qwen4_async(
+          unit_row + r_next * kKc + 3 * 64, src_s3 + r_next, rm_next, ms);
+    }
+    bang::experimental::fusor<float>(
+        nram_N_bf16 + r * kKc, unit_row + r * kKc, rm * kKc)
+        .mul(nw_tile)
+        .add(unit_row + r * kKc)
+        .cvt_rn<bfloat16_t>();
+    if (r_next < m_deal) {
+      sync_pmv_csimd();
+    }
+  }
+
+  // Stage 3: Single-call Down GEMM + Compact 3-slot sram_P + Injection GEMM
+  sync_pio0_csimd();
+  conv_nram_bf16_f32_auto2d(
+      nram_P_f32, nram_N_bf16, wram_wdown, kKc, m_deal, kR);
+  sync_psimd_cmv();
+  for (int32_t d = 0; d < 4; ++d) {
+    if (d != cid) {
+      const int32_t slot = (cid < d) ? cid : (cid - 1);
+      __memcpy_async(sram_P + (d * 3 + slot) * f_own,
+                     nram_P_f32 + d * f_own,
+                     f_own * sizeof(float),
+                     NRAM2SRAM);
+    }
+  }
+  if constexpr (kHasInject) {
+    conv_nram_bf16_f32_auto2d(
+        nram_J_pad64, nram_N_bf16, wram_winj, kKc, m_deal, 64);
+    sync_psimd_cmv();
+    __memcpy_async(sram_J + cid * rows4_pad,
+                   nram_J_pad64,
+                   4 * sizeof(float),
+                   NRAM2SRAM,
+                   4 * sizeof(float),
+                   64 * sizeof(float),
+                   m_deal - 1);
+  }
+  barrier_local_pmv_cmv_4(6);
+
+  // Stage 4a: Double-buffered streaming 4-core FP32 Reduce-Scatter
+  float* ws_dn_cur = ws_down + cid * 8 * f_own;
+  constexpr int32_t kRedChunk = 2048;
+  constexpr int32_t kRedSlotFloats = 3 * kRedChunk;
+  const int32_t n_red = (f_own + kRedChunk - 1) / kRedChunk;
+  auto issue_red_mv = [&](int32_t c, int32_t slot) {
+    const int32_t off = c * kRedChunk;
+    const int32_t len = (f_own - off < kRedChunk) ? (f_own - off) : kRedChunk;
+    float* dst = nram_red_3 + slot * kRedSlotFloats;
+    __memcpy_async(dst + 0 * kRedChunk,
+                   sram_P + (cid * 3 + 0) * f_own + off,
+                   len * sizeof(float),
+                   SRAM2NRAM);
+    __memcpy_async(dst + 1 * kRedChunk,
+                   sram_P + (cid * 3 + 1) * f_own + off,
+                   len * sizeof(float),
+                   SRAM2NRAM);
+    __memcpy_async(dst + 2 * kRedChunk,
+                   sram_P + (cid * 3 + 2) * f_own + off,
+                   len * sizeof(float),
+                   SRAM2NRAM);
+  };
+  issue_red_mv(0, 0);
+  for (int32_t c = 0; c < n_red; ++c) {
+    const int32_t rcur = c & 1;
+    const int32_t rnxt = rcur ^ 1;
+    const int32_t off = c * kRedChunk;
+    const int32_t len = (f_own - off < kRedChunk) ? (f_own - off) : kRedChunk;
+    sync_pmv_csimd();
+    if (c + 1 < n_red) {
+      if (c >= 1) {
+        sync_psimd_cmv();
+      }
+      issue_red_mv(c + 1, rnxt);
+    } else if constexpr (kHasInject) {
+      if (cid == 3) {
+        __memcpy_async(
+            nram_j_4, sram_J, 4 * rows4_pad * sizeof(float), SRAM2NRAM);
+      }
+    }
+    float* src = nram_red_3 + rcur * kRedSlotFloats;
+    float* own_ptr = nram_P_f32 + f_off + off;
+    addadd_nram_f32(
+        own_ptr, own_ptr, src + 0 * kRedChunk, src + 1 * kRedChunk, len);
+    __bang_add(own_ptr, own_ptr, src + 2 * kRedChunk, len);
+    sync_psimd_cio0();
+    st_nram_1d_io0(ws_dn_cur + cl * f_own + off,
+                   own_ptr,
+                   len * static_cast<int32_t>(sizeof(float)));
+  }
+  if constexpr (kHasInject) {
+    if (cid == 3) {
+      sync_pmv_csimd();
+      reduce4_inplace_f32(nram_j_4, rows4_pad);
+      sync_psimd_cio0();
+      st_nram_1d_io0(ws_j + cl * rows4_pad,
+                     nram_j_4,
+                     rows4_pad * static_cast<int32_t>(sizeof(float)));
+    }
+  }
+  barrier_global_io0_only(8);
+
+  // Stage 4b: 32-core sharded Reduce-Scatter -> ws_lr BF16
+  if constexpr (kHasInject) {
+    if (cl == 0 && cid == 2) {
+      ld_nram_1d_io0(
+          nram_j_8, ws_j, 8 * rows4_pad * static_cast<int32_t>(sizeof(float)));
+    }
+  }
+  bfloat16_t* ws_lr_cur =
+      reinterpret_cast<bfloat16_t*>(ws_down + kWsLrBaseFloats);
+  {
+    const int32_t f_shard = ((f_own + 255) >> 8) << 5;
+    const int32_t my_off = cl * f_shard;
+    const int32_t my_len =
+        (my_off < f_own)
+            ? ((f_own - my_off < f_shard) ? (f_own - my_off) : f_shard)
+            : 0;
+    if (my_len > 0) {
+      ld_nram_2d_io0(nram_red_8,
+                     ws_dn_cur + my_off,
+                     my_len * static_cast<int32_t>(sizeof(float)),
+                     my_len * static_cast<int32_t>(sizeof(float)),
+                     f_own * static_cast<int32_t>(sizeof(float)),
+                     7);
+      sync_pio0_csimd();
+      reduce8_inplace_f32(nram_red_8, my_len);
+      if constexpr (kEarlyDownBf16) {
+        __bang_float2bfloat16_rn(nram_A_sub_bf16, nram_red_8, my_len);
+        __bang_bfloat162float(nram_red_8, nram_A_sub_bf16, my_len);
+      }
+      float* nram_sig_tmp = nram_red_8 + my_len;
+      sigmoid_f32_hp_qtr_div4(nram_sig_tmp, nram_red_8, my_len);
+      mult_nram_bf16_f32(nram_A_sub_bf16, nram_red_8, nram_sig_tmp, my_len);
+      sync_psimd_cio0();
+      st_nram_1d_io0(ws_lr_cur + f_off + my_off,
+                     nram_A_sub_bf16,
+                     my_len * static_cast<int32_t>(sizeof(bfloat16_t)));
+    } else if constexpr (kHasInject) {
+      if (cl == 0 && cid == 2) {
+        sync_pio0_csimd();
+      }
+    }
+    barrier_global_pio0_cio0_cio1(10);
+  }
+
+  // Stage 5: Dual-IO ws_lr load overlapped with b2f(N) + deferred J_new +
+  // 1-shot Up GEMM + Sigmoid + Readout -> BF16 U
+  const int32_t half_a = (m_deal >> 1) * kR;
+  ld_nram_1d_io0(nram_A_full,
+                 ws_lr_cur,
+                 half_a * static_cast<int32_t>(sizeof(bfloat16_t)));
+  ld_nram_1d_io1(
+      nram_A_full + half_a,
+      ws_lr_cur + half_a,
+      (flat_total - half_a) * static_cast<int32_t>(sizeof(bfloat16_t)));
+  __bang_bfloat162float(nram_N_f32_perm, nram_N_bf16, n_elems);
+  if constexpr (kHasInject) {
+    if (cl == 0 && cid == 2) {
+      reduce8_inplace_f32(nram_j_8, rows4_pad);
+      __bang_float2bfloat16_rn(nram_jout_bf16, nram_j_8, rows4_pad);
+      sync_psimd_cio1();
+      st_nram_1d_io1(J_new,
+                     nram_jout_bf16,
+                     rows4 * static_cast<int32_t>(sizeof(bfloat16_t)));
+    }
+  }
+  sync_pio0_csimd();
+  sync_pio1_csimd();
+  conv_nram_bf16_f32_auto2d(
+      nram_up_full, nram_A_full, wram_wup, kR, m_deal, kKc);
+  sigmoid_f32_hp_qtr(nram_up_full, nram_up_full, n_elems);
+  __bang_mul(nram_up_full, nram_up_full, nram_N_f32_perm, n_elems);
+  readout_reduce_and_store<kH, kHc, kUStride, false, false>(
+      U + gcore * kHc, nram_U_bf16, nram_U_f32, nram_up_full, m_deal, cid);
+  __sync_io();
+}
+
+// ============================================================================
 // KERNEL 3: Persistent Tiled Prefill / Midrange Kernel v2 (M >= 65)
 //   - BM = 192 (Flash) / BM = 256 (Qwen4)
 //   - 1-buf sram_X/B/J + dedicated sram_Y (full-duplex IO0 st Y || IO1 ld next
@@ -2311,947 +2912,6 @@ __mlu_global__ void hc_bw_prefill_kernel(
   }
   __sync_io();
 }
-
-// ============================================================================
-// KERNEL 3b: Flash BM=256 Persistent Tiled Kernel (H=2560, R=320, M > 192)
-//   - Cuts Flash M=225/256 from 2 tiles -> 1 tile and M=512 from 3 tiles -> 2
-//   tiles!
-//   - 2-stream-pair Stage 1+2 (fits 256 rows in 496 KiB NRAM) + 2 half-tile
-//   (128-row)
-//     Stage 3+4 (compact 3-slot 480 KiB sram_P -> total 1964 KiB <= 1984 KiB
-//     SRAM!)
-//   - Full-duplex MPU (st Y || ld next X/B/J) + double-buffered Stage 5 (ld A
-//   || st U)!
-// ============================================================================
-template <bool kHasB,
-          bool kHasJ,
-          bool kWriteY,
-          bool kHasInject,
-          bool kPacked,
-          bool kFirst,
-          bool kEarlyDownBf16>
-__mlu_global__ void hc_bw_prefill_flash256_kernel(
-    const bfloat16_t* __restrict__ X,
-    const bfloat16_t* __restrict__ B,
-    const bfloat16_t* __restrict__ J_prev,
-    const float* __restrict__ norm_w_f32,
-    const bfloat16_t* __restrict__ W_down_packed,
-    const bfloat16_t* __restrict__ W_inj_core,
-    const bfloat16_t* __restrict__ W_up_packed,
-    bfloat16_t* __restrict__ Y,
-    bfloat16_t* __restrict__ U,
-    bfloat16_t* __restrict__ J_new,
-    float* __restrict__ ws_sumsq,
-    float* __restrict__ ws_down,
-    float* __restrict__ ws_j,
-    int M,
-    int j_stride) {
-  constexpr int H = 2560;
-  constexpr int R = 320;
-  constexpr int BM = 256;
-  constexpr int H_c = 80;
-  constexpr int H_cl = 320;
-  constexpr int K_c = 320;
-  constexpr int R_sub = 80;
-  constexpr int WDOWN_CHUNK = (R / 16) * K_c * (int)sizeof(bfloat16_t);
-  constexpr int WINJ_BYTES = 4 * K_c * (int)sizeof(bfloat16_t);
-  constexpr int WUP_CHUNK = (K_c / 16) * R * (int)sizeof(bfloat16_t);
-  constexpr float kInvH = 1.0f / (float)H;
-  constexpr int kUStride = kPacked ? (5 * H) : H;
-  constexpr int kYRowElems = kPacked ? (5 * H) : (4 * H);
-  constexpr bool kTransientU = false;
-  constexpr int kWsSumsqSlot = 8 * BM * 4;
-  constexpr int kWsDownSlot = 8 * BM * R;
-  constexpr int kWsJSlot = 8 * BM * 4;
-  constexpr int kWsLrBaseFloats = 16 * BM * R;
-
-  const int cl = clusterId;
-  const int num_tiles = (int)(((uint32_t)(M + BM - 1)) >> 8);
-  constexpr int tile_step = BM;
-
-  // SRAM Layout (total <= 1964 KiB <= 1984 KiB):
-  constexpr int kSramXBytes = kFirst ? (BM * H_cl * 2) : (BM * 4 * H_cl * 2);
-  constexpr int kSramBBytes = kHasB ? (BM * H_cl * 2) : 0;
-  constexpr int kSramJBytes = kHasJ ? 4096 : 0;
-  constexpr int kInSlotBytes =
-      (kSramXBytes + kSramBBytes + kSramJBytes + 1023) & ~1023;
-  constexpr int kInBase = 8192;
-  constexpr int kYOff = kInBase + kInSlotBytes;
-  constexpr int kYBytes = (kWriteY && !kFirst) ? (BM * 4 * H_cl * 2) : 0;
-  constexpr int kPOff = kYOff + kYBytes;
-  constexpr int kPBytes = 3 * 128 * R * 4;  // 480 KiB half-tile 3-slot mailbox!
-  constexpr int kIntraBase = kPOff + kPBytes;
-  constexpr int kIntraSlot = 16384;
-  static_assert(kIntraBase + 2 * kIntraSlot <= 1984 * 1024,
-                "Flash BM=256 SRAM overflow");
-
-  float* sram_norm_w = reinterpret_cast<float*>(sram_buf + 0);
-  bfloat16_t* sram_X = reinterpret_cast<bfloat16_t*>(sram_buf + kInBase);
-  bfloat16_t* sram_B =
-      reinterpret_cast<bfloat16_t*>(sram_buf + kInBase + kSramXBytes);
-  bfloat16_t* sram_J_in = reinterpret_cast<bfloat16_t*>(
-      sram_buf + kInBase + kSramXBytes + kSramBBytes);
-  bfloat16_t* sram_Y = reinterpret_cast<bfloat16_t*>(sram_buf + kYOff);
-  float* sram_P = reinterpret_cast<float*>(sram_buf + kPOff);
-  bfloat16_t* sram_A = reinterpret_cast<bfloat16_t*>(sram_buf + kPOff);
-  float* sram_sumsq_local = reinterpret_cast<float*>(sram_buf + kIntraBase);
-  float* sram_J = reinterpret_cast<float*>(sram_buf + kIntraBase + kIntraSlot);
-
-  if (__is_mpu()) {
-    auto load_tile_dualio = [&](int t) {
-      const int m_base = t * tile_step;
-      const int m_deal = (M - m_base < tile_step) ? (M - m_base) : tile_step;
-      const int rows4 = 4 * m_deal;
-      if constexpr (kFirst) {
-        const bfloat16_t* E_cl = X + (int64_t)m_base * H + cl * H_cl;
-        const int r0 = m_deal >> 1;
-        const int r1 = m_deal - r0;
-        if (r0 > 0) {
-          mpu_ld_sram_2d_io0<true>(
-              sram_X, E_cl, H_cl * 2, H_cl * 2, H * 2, r0 - 1);
-        }
-        mpu_ld_sram_2d_io1<true>(sram_X + r0 * H_cl,
-                                 E_cl + (int64_t)r0 * H,
-                                 H_cl * 2,
-                                 H_cl * 2,
-                                 H * 2,
-                                 r1 - 1);
-      } else {
-        const bfloat16_t* X_cl = X + (int64_t)m_base * 4 * H + cl * H_cl;
-        if constexpr (kHasB) {
-          mpu_ld_sram_2d_io1<true>(sram_B,
-                                   B + (int64_t)m_base * H + cl * H_cl,
-                                   H_cl * 2,
-                                   H_cl * 2,
-                                   H * 2,
-                                   m_deal - 1);
-        }
-        if constexpr (kHasJ) {
-          mpu_ld_sram_2d_io1<true>(sram_J_in,
-                                   J_prev + (int64_t)m_base * j_stride,
-                                   8,
-                                   8,
-                                   j_stride * 2,
-                                   m_deal - 1);
-        }
-        const int r0 = (rows4 * 5) >> 3;
-        const int r1 = rows4 - r0;
-        if (r0 > 0) {
-          mpu_ld_sram_2d_io0<true>(
-              sram_X, X_cl, H_cl * 2, H_cl * 2, H * 2, r0 - 1);
-        }
-        mpu_ld_sram_2d_io1<true>(sram_X + r0 * H_cl,
-                                 X_cl + (int64_t)r0 * H,
-                                 H_cl * 2,
-                                 H_cl * 2,
-                                 H * 2,
-                                 r1 - 1);
-      }
-    };
-    auto load_tile_io1 = [&](int t) {
-      const int m_base = t * tile_step;
-      const int m_deal = (M - m_base < tile_step) ? (M - m_base) : tile_step;
-      const int rows4 = 4 * m_deal;
-      const bfloat16_t* X_cl = X + (int64_t)m_base * 4 * H + cl * H_cl;
-      if constexpr (kHasB) {
-        mpu_ld_sram_2d_io1<true>(sram_B,
-                                 B + (int64_t)m_base * H + cl * H_cl,
-                                 H_cl * 2,
-                                 H_cl * 2,
-                                 H * 2,
-                                 m_deal - 1);
-      }
-      if constexpr (kHasJ) {
-        mpu_ld_sram_2d_io1<true>(sram_J_in,
-                                 J_prev + (int64_t)m_base * j_stride,
-                                 8,
-                                 8,
-                                 j_stride * 2,
-                                 m_deal - 1);
-      }
-      mpu_ld_sram_2d_io1<true>(
-          sram_X, X_cl, H_cl * 2, H_cl * 2, H * 2, rows4 - 1);
-    };
-
-    mpu_ld_sram_1d_io1(
-        sram_norm_w, norm_w_f32 + (cl * 4) * K_c, 4 * K_c * (int)sizeof(float));
-    load_tile_dualio(0);
-    barrier_arrive_local_pio0_pio1_5(20);
-
-    for (int t = 0; t < num_tiles; ++t) {
-      const int cur = t & 1;
-      const int nxt = cur ^ 1;
-      const int m_base = t * BM;
-      const int m_deal = (M - m_base < BM) ? (M - m_base) : BM;
-      if constexpr (kFirst) {
-        __sync_io();
-        mpu_st_first_Y_tile<H, H_cl, true>(
-            Y + (int64_t)m_base * 4 * H + cl * H_cl, sram_X, m_deal);
-        if (t + 1 < num_tiles) {
-          __sync_io();
-          barrier_sync_local_cio0_cio1_5(22 + cur);
-          load_tile_dualio(t + 1);
-          barrier_arrive_local_pio0_pio1_5(20 + nxt);
-        }
-      } else if constexpr (kWriteY) {
-        barrier_sync_local_cio0_cio1_5(24 + cur);
-        if (t + 1 < num_tiles) {
-          mpu_st_Y_tile_io0<H, H_cl, true, kPacked>(
-              Y + (int64_t)m_base * kYRowElems + cl * H_cl, sram_Y, m_deal);
-          load_tile_io1(t + 1);
-          barrier_arrive_local_pio0_pio1_5(20 + nxt);
-        } else {
-          mpu_st_Y_tile<H, H_cl, true, kPacked>(
-              Y + (int64_t)m_base * kYRowElems + cl * H_cl, sram_Y, m_deal);
-        }
-      } else {
-        if (t + 1 < num_tiles) {
-          barrier_sync_local_cio0_cio1_5(22 + cur);
-          load_tile_dualio(t + 1);
-          barrier_arrive_local_pio0_pio1_5(20 + nxt);
-        }
-      }
-    }
-    __sync_io();
-    return;
-  }
-
-  const int cid = coreId;
-  const int gcore = cl * 4 + cid;
-
-  // Permanent NRAM Header [0 .. 18 KiB)
-  float* nram_norm_w = reinterpret_cast<float*>(nram_buf + 0);
-  float* nram_norm_w_raw = reinterpret_cast<float*>(nram_buf + 1536);
-  float* nram_gainT = reinterpret_cast<float*>(nram_buf + 3072);
-  float* nram_local_sumsq = reinterpret_cast<float*>(nram_buf + 7168);
-  float* nram_rstd = reinterpret_cast<float*>(nram_buf + 11264);
-  bfloat16_t* nram_jout_bf16 = reinterpret_cast<bfloat16_t*>(nram_buf + 15360);
-
-  // Stage 1: YT [18K..178K) (160K), BT [178K..258K) (80K), V 2-streams
-  // [258K..418K) (160K)
-  bfloat16_t* nram_YT_bf16 = reinterpret_cast<bfloat16_t*>(nram_buf + 18432);
-  float* nram_first_E_f32 =
-      reinterpret_cast<float*>(nram_buf + 18432);  // 80K [18K..98K)
-  bfloat16_t* nram_first_NT_b =
-      reinterpret_cast<bfloat16_t*>(nram_buf + 100352);  // 40K [98K..138K)
-  float* nram_BT_f32 =
-      reinterpret_cast<float*>(nram_buf + 182272);  // 80K [178K..258K)
-  float* nram_sumsq_8 =
-      reinterpret_cast<float*>(nram_buf + 182272);  // 32K [178K..210K)
-  float* nram_V_f32 =
-      reinterpret_cast<float*>(nram_buf + 264192);  // 160K [258K..418K)
-
-  // Stage 2b..5 permanent N_bf16 [178K..338K) (160K)!
-  bfloat16_t* nram_N_bf16 =
-      reinterpret_cast<bfloat16_t*>(nram_buf + 182272);  // 160K [178K..338K)
-  float* nram_unit_s =
-      reinterpret_cast<float*>(nram_buf + 346112);  // 80K  [338K..418K)
-  bfloat16_t* nram_NT_a =
-      reinterpret_cast<bfloat16_t*>(nram_buf + 428032);  // 40K  [418K..458K)
-  bfloat16_t* nram_NT_b = reinterpret_cast<bfloat16_t*>(
-      nram_buf + 18432);  // 40K  [18K..58K) aliases dead YT[0]
-
-  // Stage 3+4a: P_f32 [18K..178K) (160K), red_3 DB [338K..458K) (2 * 60K =
-  // 120K), J_pad64 [338K..402K) (64K), j_4 [458K..474K) (16K)
-  float* nram_P_f32 =
-      reinterpret_cast<float*>(nram_buf + 18432);  // 160K [18K..178K)
-  float* nram_red_3 = reinterpret_cast<float*>(
-      nram_buf + 346112);  // 120K DB [338K..458K) (2 * 3 * 5120 f32)
-  float* nram_J_pad64 =
-      reinterpret_cast<float*>(nram_buf + 346112);  // 64K  [338K..402K)
-  float* nram_j_4 =
-      reinterpret_cast<float*>(nram_buf + 468992);  // 16K  [458K..474K)
-
-  // Stage 4b: red_8 [18K..146K) (128K = 8*4096*4), sig_tmp [146K..162K) (16K),
-  // A_sub [162K..170K) (8K), j_8 [346K..378K) (32K)
-  float* nram_red_8 = reinterpret_cast<float*>(nram_buf + 18432);
-  float* nram_sig_tmp = reinterpret_cast<float*>(nram_buf + 149504);
-  bfloat16_t* nram_A_sub_bf16 =
-      reinterpret_cast<bfloat16_t*>(nram_buf + 165888);
-  float* nram_j_8 = reinterpret_cast<float*>(nram_buf + 346112);
-
-  // Stage 5: A_bf16_0/1 [18K..98K) (40K+40K), up_f32 [98K..178K) (80K), N_f32
-  // [338K..418K) (80K), U_f32 [418K..438K) (20K)
-  bfloat16_t* nram_A_bf16_0 = reinterpret_cast<bfloat16_t*>(nram_buf + 18432);
-  bfloat16_t* nram_A_bf16_1 = reinterpret_cast<bfloat16_t*>(nram_buf + 59392);
-  float* nram_up_f32 = reinterpret_cast<float*>(nram_buf + 100352);
-  float* nram_N_f32 = reinterpret_cast<float*>(nram_buf + 346112);
-  float* nram_U_f32 = reinterpret_cast<float*>(nram_buf + 428032);
-  // Permanent Stage 5 U buffers [474K..494K)
-  bfloat16_t* nram_U_bf16_0 = reinterpret_cast<bfloat16_t*>(nram_buf + 485376);
-  bfloat16_t* nram_U_bf16_1 = reinterpret_cast<bfloat16_t*>(nram_buf + 495616);
-
-  bfloat16_t* wram_wdown = reinterpret_cast<bfloat16_t*>(wram_buf);
-  bfloat16_t* wram_winj = reinterpret_cast<bfloat16_t*>(wram_buf + WDOWN_CHUNK);
-  bfloat16_t* wram_wup =
-      reinterpret_cast<bfloat16_t*>(wram_buf + kWramUpOffset);
-  const bfloat16_t* w_down_core =
-      W_down_packed + (int64_t)gcore * 16 * (WDOWN_CHUNK / 2);
-  const bfloat16_t* w_up_core =
-      W_up_packed + (int64_t)gcore * 16 * (WUP_CHUNK / 2);
-
-  ld_wram_ltN_io0<11>(wram_wdown, w_down_core, WDOWN_CHUNK);
-  if constexpr (kHasInject) {
-    const bfloat16_t* w_inj_core = W_inj_core + (int64_t)gcore * (4 * K_c);
-    ld_wram_lt0_io0(wram_winj, w_inj_core, WINJ_BYTES);
-  }
-
-  for (int t = 0; t < num_tiles; ++t) {
-    const int cur = t & 1;
-    const int m_base = t * tile_step;
-    const int m_deal = (M - m_base < tile_step) ? (M - m_base) : tile_step;
-    const int ms = (m_deal + 15) & ~15;
-    const int rows4 = 4 * m_deal;
-    const int rows4_pad = (rows4 + 15) & ~15;
-    const int sumsq_rows = kFirst ? ms : (4 * ms);
-    const int h_elems = ms * H_c;
-    const int m_h0 = (m_deal > 128) ? 128 : m_deal;
-    const int m_h1 = m_deal - m_h0;
-    const int f_own_0 = m_h0 * R_sub;
-    const int f_own_1 = m_h1 * R_sub;
-    const bool use_sharded_lr = ((m_h0 & 31) == 0) && ((m_h1 & 31) == 0);
-
-    barrier_sync_local_cmv_5(20 + cur);
-    if (t == 0) {
-      __memcpy_async(nram_norm_w_raw,
-                     sram_norm_w + cid * K_c,
-                     K_c * sizeof(float),
-                     SRAM2NRAM);
-    }
-
-    // Stage 1: 2-stream-pair Combine -> BF16 Y -> Long-Vector sumsq
-    if constexpr (kFirst) {
-      trans_sramB_to_BT_f32_async<H_c, 0>(
-          nram_first_E_f32, sram_X + cid * H_c, m_deal, ms, cid & 1);
-      if (t + 1 < num_tiles) {
-        barrier_arrive_local_pmv_5(22 + cur);
-      }
-      sync_pmv_csimd();
-      __bang_mul(nram_V_f32, nram_first_E_f32, nram_first_E_f32, h_elems);
-      __bang_sumpool(nram_local_sumsq, nram_V_f32, ms, 1, H_c, 1, H_c, H_c, 1);
-    } else if constexpr (!kHasB) {
-      // Zero-conversion & ZERO-RELOAD ready path: keep ALL 4 streams FP32 live
-      // into Stage 2b! Fixed offsets (100% safe for any ms <= 256): X0
-      // [18K..98K), X1 [98K..178K), V0 [258K..338K), V1=unit_s [338K..418K)
-      float* nram_X0 = reinterpret_cast<float*>(nram_buf + 18432);
-      float* nram_X1 = reinterpret_cast<float*>(nram_buf + 100352);
-      float* nram_V0 = nram_V_f32;
-      float* nram_V1 = nram_unit_s;
-      trans_sramX_1stream_f32_async<H_c, 0>(
-          nram_X0, sram_X + 0 * H_cl + cid * H_c, m_deal, ms, cid & 1);
-      sync_pmv_csimd();
-      trans_sramX_1stream_f32_async<H_c, 0>(
-          nram_X1, sram_X + 1 * H_cl + cid * H_c, m_deal, ms, cid & 1);
-      __bang_mul(nram_BT_f32, nram_X0, nram_X0, h_elems);
-      __bang_sumpool(
-          nram_local_sumsq + 0 * ms, nram_BT_f32, ms, 1, H_c, 1, H_c, H_c, 1);
-      sync_pmv_csimd();
-      trans_sramX_1stream_f32_async<H_c, 0>(
-          nram_V0, sram_X + 2 * H_cl + cid * H_c, m_deal, ms, cid & 1);
-      __bang_mul(nram_BT_f32, nram_X1, nram_X1, h_elems);
-      __bang_sumpool(
-          nram_local_sumsq + 1 * ms, nram_BT_f32, ms, 1, H_c, 1, H_c, H_c, 1);
-      sync_pmv_csimd();
-      trans_sramX_1stream_f32_async<H_c, 0>(
-          nram_V1, sram_X + 3 * H_cl + cid * H_c, m_deal, ms, cid & 1);
-      if (t + 1 < num_tiles) {
-        barrier_arrive_local_pmv_5(22 + cur);
-      }
-      __bang_mul(nram_BT_f32, nram_V0, nram_V0, h_elems);
-      __bang_sumpool(
-          nram_local_sumsq + 2 * ms, nram_BT_f32, ms, 1, H_c, 1, H_c, H_c, 1);
-      sync_pmv_csimd();
-      __bang_mul(nram_BT_f32, nram_V1, nram_V1, h_elems);
-      __bang_sumpool(
-          nram_local_sumsq + 3 * ms, nram_BT_f32, ms, 1, H_c, 1, H_c, H_c, 1);
-    } else {
-      if constexpr (kHasJ) {
-        // Overlap compute_gain_f32 WITH trans_sramX(0,1) MV!
-        trans_sramJ_to_gainT_f32_async<0>(nram_gainT, sram_J_in, m_deal, ms);
-        trans_sramB_to_BT_f32_async<H_c, 0>(
-            nram_BT_f32, sram_B + cid * H_c, m_deal, ms, cid & 1);
-        sync_pmv_csimd();
-        trans_sramX_2streams_f32_async<H_c, 0>(
-            nram_V_f32, sram_X + cid * H_c, m_deal, ms, cid & 1);
-        compute_gain_f32(nram_gainT, 4 * ms);
-        sync_pmv_csimd();
-        fuse_stream_combine_to_bf16_u4<H_c>(nram_YT_bf16 + 0 * h_elems,
-                                            nram_V_f32 + 0 * h_elems,
-                                            nram_BT_f32,
-                                            nram_gainT + 0 * ms,
-                                            ms);
-        fuse_stream_combine_to_bf16_u4<H_c>(nram_YT_bf16 + 1 * h_elems,
-                                            nram_V_f32 + 1 * h_elems,
-                                            nram_BT_f32,
-                                            nram_gainT + 1 * ms,
-                                            ms);
-      } else {
-        trans_sramB_to_BT_f32_async<H_c, 0>(
-            nram_BT_f32, sram_B + cid * H_c, m_deal, ms, cid & 1);
-        trans_sramX_2streams_f32_async<H_c, 0>(
-            nram_V_f32, sram_X + cid * H_c, m_deal, ms, cid & 1);
-        sync_pmv_csimd();
-        bang::experimental::fusor<float>(
-            nram_YT_bf16 + 0 * h_elems, nram_BT_f32, h_elems)
-            .mul(1.0f)
-            .add(nram_V_f32 + 0 * h_elems)
-            .cvt_rn<bfloat16_t>();
-        bang::experimental::fusor<float>(
-            nram_YT_bf16 + 1 * h_elems, nram_BT_f32, h_elems)
-            .mul(1.0f)
-            .add(nram_V_f32 + 1 * h_elems)
-            .cvt_rn<bfloat16_t>();
-      }
-      if constexpr (kWriteY) {
-        sync_psimd_cmv();
-        trans_YT_bf16_to_sramY_bf16_async<H_c, 2>(
-            sram_Y + cid * H_c, nram_YT_bf16, m_deal, ms);
-      } else {
-        sync_psimd_cmv();
-      }
-      // Hide trans_sramX(s=2) into V1 (fixed nram_unit_s [338K..418K)) behind
-      // s=0,1 sumsq in V0 [258K..338K)!
-      float* nram_V0 = nram_V_f32;
-      float* nram_V1 = nram_unit_s;  // fixed [338K..418K) regardless of ms!
-      trans_sramX_1stream_f32_async<H_c, 0>(
-          nram_V1, sram_X + 2 * H_cl + cid * H_c, m_deal, ms, cid & 1);
-      __bang_bfloat162float(nram_V0, nram_YT_bf16 + 0 * h_elems, h_elems);
-      __bang_mul(nram_V0, nram_V0, nram_V0, h_elems);
-      __bang_sumpool(
-          nram_local_sumsq + 0 * ms, nram_V0, ms, 1, H_c, 1, H_c, H_c, 1);
-      __bang_bfloat162float(nram_V0, nram_YT_bf16 + 1 * h_elems, h_elems);
-      __bang_mul(nram_V0, nram_V0, nram_V0, h_elems);
-      __bang_sumpool(
-          nram_local_sumsq + 1 * ms, nram_V0, ms, 1, H_c, 1, H_c, H_c, 1);
-      sync_pmv_csimd();
-      sync_psimd_cmv();
-      // Hide trans_sramX(s=3) into V0 [258K..338K) behind s=2 combine!
-      trans_sramX_1stream_f32_async<H_c, 0>(
-          nram_V0, sram_X + 3 * H_cl + cid * H_c, m_deal, ms, cid & 1);
-      if constexpr (!kWriteY) {
-        if (t + 1 < num_tiles) {
-          barrier_arrive_local_pmv_5(22 + cur);
-        }
-      }
-      if constexpr (kHasJ) {
-        fuse_stream_combine_to_bf16_u4<H_c>(nram_YT_bf16 + 2 * h_elems,
-                                            nram_V1,
-                                            nram_BT_f32,
-                                            nram_gainT + 2 * ms,
-                                            ms);
-      } else {
-        bang::experimental::fusor<float>(
-            nram_YT_bf16 + 2 * h_elems, nram_BT_f32, h_elems)
-            .mul(1.0f)
-            .add(nram_V1)
-            .cvt_rn<bfloat16_t>();
-      }
-      sync_pmv_csimd();
-      if constexpr (kHasJ) {
-        fuse_stream_combine_to_bf16_u4<H_c>(nram_YT_bf16 + 3 * h_elems,
-                                            nram_V0,
-                                            nram_BT_f32,
-                                            nram_gainT + 3 * ms,
-                                            ms);
-      } else {
-        bang::experimental::fusor<float>(
-            nram_YT_bf16 + 3 * h_elems, nram_BT_f32, h_elems)
-            .mul(1.0f)
-            .add(nram_V0)
-            .cvt_rn<bfloat16_t>();
-      }
-      if constexpr (kWriteY) {
-        sync_psimd_cmv();
-        trans_YT_bf16_to_sramY_bf16_async<H_c, 2>(sram_Y + 2 * H_cl + cid * H_c,
-                                                  nram_YT_bf16 + 2 * h_elems,
-                                                  m_deal,
-                                                  ms);
-        barrier_arrive_local_pmv_5(24 + cur);
-      }
-      // Keep BOTH s=2 (nram_V0 [258K..338K)) AND s=3 (nram_V1=nram_unit_s
-      // [338K..418K)) FP32 live into Stage 2b!
-      __bang_bfloat162float(nram_V0, nram_YT_bf16 + 2 * h_elems, h_elems);
-      __bang_mul(nram_BT_f32, nram_V0, nram_V0, h_elems);
-      __bang_sumpool(
-          nram_local_sumsq + 2 * ms, nram_BT_f32, ms, 1, H_c, 1, H_c, H_c, 1);
-      __bang_bfloat162float(nram_V1, nram_YT_bf16 + 3 * h_elems, h_elems);
-      __bang_mul(nram_BT_f32, nram_V1, nram_V1, h_elems);
-      __bang_sumpool(
-          nram_local_sumsq + 3 * ms, nram_BT_f32, ms, 1, H_c, 1, H_c, H_c, 1);
-    }
-
-    // Stage 2a: Global FP32 sumsq reduction -> rstd (overlap norm_w
-    // un-permutation behind global barrier!)
-    sync_psimd_cmv();
-    if (cid != 0) {
-      __memcpy_async(sram_sumsq_local + cid * sumsq_rows,
-                     nram_local_sumsq,
-                     sumsq_rows * sizeof(float),
-                     NRAM2SRAM);
-    }
-    barrier_local_pmv_cmv_4(2 + cur);
-    float* ws_sum_cur = ws_sumsq + cur * kWsSumsqSlot;
-    if (cid == 0) {
-      __memcpy_async(nram_sumsq_8,
-                     sram_sumsq_local + sumsq_rows,
-                     3 * sumsq_rows * sizeof(float),
-                     SRAM2NRAM);
-      sync_pmv_csimd();
-      addadd_nram_f32(nram_sumsq_8,
-                      nram_local_sumsq,
-                      nram_sumsq_8,
-                      nram_sumsq_8 + sumsq_rows,
-                      sumsq_rows);
-      __bang_add(nram_sumsq_8,
-                 nram_sumsq_8,
-                 nram_sumsq_8 + 2 * sumsq_rows,
-                 sumsq_rows);
-      sync_psimd_cio1();
-      st_nram_1d_io1(ws_sum_cur + cl * sumsq_rows,
-                     nram_sumsq_8,
-                     sumsq_rows * (int)sizeof(float));
-    }
-    if (t == 0) {
-      const int off64 = (cid & 1) ? 16 : 0;
-      const int off16 = (cid & 1) ? 0 : 64;
-      __memcpy_async(nram_norm_w + off64,
-                     nram_norm_w_raw,
-                     64 * sizeof(float),
-                     NRAM2NRAM,
-                     80 * sizeof(float),
-                     64 * sizeof(float),
-                     3);
-      __memcpy_async(nram_norm_w + off16,
-                     nram_norm_w_raw + 256,
-                     16 * sizeof(float),
-                     NRAM2NRAM,
-                     80 * sizeof(float),
-                     16 * sizeof(float),
-                     3);
-    }
-    barrier_global_io1_only(4 + cur);
-    ld_nram_1d_io1(
-        nram_sumsq_8, ws_sum_cur, 8 * sumsq_rows * (int)sizeof(float));
-    sync_pio1_csimd();
-    if (t == 0) {
-      ld_wram_ltN_io1<3>(wram_wdown + 12 * (kWramLtStride / 2),
-                         w_down_core + 12 * (WDOWN_CHUNK / 2),
-                         WDOWN_CHUNK);
-    }
-    reduce8_inplace_f32(nram_sumsq_8, sumsq_rows);
-    bang::experimental::fusor<float>(nram_rstd, nram_sumsq_8, sumsq_rows)
-        .mul(kInvH)
-        .add(1e-6f)
-        .rsqrt();
-
-    // Stage 2b: Stream-by-stream double-buffered .b16 transpose -> nram_N_bf16
-    // [178K..338K)!
-    if constexpr (kFirst) {
-      __bang_cycle_mul(
-          nram_first_E_f32, nram_first_E_f32, nram_rstd, h_elems, ms);
-      if (t == 0) sync_pmv_csimd();
-      for (int s = 0; s < 4; ++s) {
-        bfloat16_t* nt_cur = (s & 1) ? nram_first_NT_b : nram_NT_a;
-        if (s >= 2) sync_pmv_csimd();
-        fuse_stream_affine_bf16<H_c>(
-            nt_cur, nram_unit_s, nram_first_E_f32, nram_norm_w + s * H_c, ms);
-        sync_psimd_cmv();
-        trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + s * 64,
-                                              nram_N_bf16 + 256 + s * 16,
-                                              nt_cur,
-                                              m_deal,
-                                              ms,
-                                              cid);
-      }
-      sync_pmv_csimd();
-    } else if constexpr (!kHasB) {
-      // ALL 4 streams ALREADY FP32 in NRAM (X0 [18K..98K), X1 [98K..178K), V0
-      // [258K..338K), unit_s [338K..418K)) -> ZERO SRAM reloads! Order: 2 -> 0
-      // -> 1 -> 3! (s=2 consumes V0 before trans_NT writes N_bf16 [178K..338K);
-      // after s=0, dead X0 [18K..58K) == NT_b!)
-      if (t == 0) sync_pmv_csimd();
-      float* nram_X0 = reinterpret_cast<float*>(nram_buf + 18432);
-      float* nram_X1 = reinterpret_cast<float*>(nram_buf + 100352);
-      // s=2 -> nram_NT_a
-      __bang_cycle_mul(nram_V_f32, nram_V_f32, nram_rstd + 2 * ms, h_elems, ms);
-      fuse_stream_affine_bf16<H_c>(
-          nram_NT_a, nram_V_f32, nram_V_f32, nram_norm_w + 2 * H_c, ms);
-      sync_psimd_cmv();
-      trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + 2 * 64,
-                                            nram_N_bf16 + 256 + 2 * 16,
-                                            nram_NT_a,
-                                            m_deal,
-                                            ms,
-                                            cid);
-      // Overlap s=0 cycle_mul behind s=2 MV, then wait for NT_a before writing
-      // s=0 -> NT_a
-      __bang_cycle_mul(nram_X0, nram_X0, nram_rstd + 0 * ms, h_elems, ms);
-      sync_pmv_csimd();
-      fuse_stream_affine_bf16<H_c>(
-          nram_NT_a, nram_X0, nram_X0, nram_norm_w + 0 * H_c, ms);
-      sync_psimd_cmv();
-      trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + 0 * 64,
-                                            nram_N_bf16 + 256 + 0 * 16,
-                                            nram_NT_a,
-                                            m_deal,
-                                            ms,
-                                            cid);
-      // Now X0 [18K..98K) is DEAD -> nram_NT_b [18K..58K) is 100% disjoint from
-      // X1 [98K..178K)!
-      __bang_cycle_mul(nram_X1, nram_X1, nram_rstd + 1 * ms, h_elems, ms);
-      fuse_stream_affine_bf16<H_c>(
-          nram_NT_b, nram_X1, nram_X1, nram_norm_w + 1 * H_c, ms);
-      sync_psimd_cmv();
-      trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + 1 * 64,
-                                            nram_N_bf16 + 256 + 1 * 16,
-                                            nram_NT_b,
-                                            m_deal,
-                                            ms,
-                                            cid);
-      // s=3 -> nram_NT_a (wait for s=0 MV to finish reading NT_a!)
-      __bang_cycle_mul(
-          nram_unit_s, nram_unit_s, nram_rstd + 3 * ms, h_elems, ms);
-      sync_pmv_csimd();
-      fuse_stream_affine_bf16<H_c>(
-          nram_NT_a, nram_unit_s, nram_unit_s, nram_norm_w + 3 * H_c, ms);
-      sync_psimd_cmv();
-      trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + 3 * 64,
-                                            nram_N_bf16 + 256 + 3 * 16,
-                                            nram_NT_a,
-                                            m_deal,
-                                            ms,
-                                            cid);
-      sync_pmv_csimd();
-    } else {
-      // BOTH s=2 (nram_V_f32 [258K..338K)) AND s=3 (nram_unit_s [338K..418K))
-      // are ALREADY FP32! YT[2] [18K + 2*h_elems*2 ..) is DEAD -> use it as
-      // nt_b (ZERO alias with YT[0]/YT[1])! Order: 2, 3, 0, 1!
-      bfloat16_t* nt_b = nram_YT_bf16 + 2 * h_elems;
-      if (t == 0) sync_pmv_csimd();
-      // s=2 MUST run first before trans_NT writes nram_N_bf16 [178K..338K)!
-      __bang_cycle_mul(nram_V_f32, nram_V_f32, nram_rstd + 2 * ms, h_elems, ms);
-      fuse_stream_affine_bf16<H_c>(
-          nram_NT_a, nram_V_f32, nram_V_f32, nram_norm_w + 2 * H_c, ms);
-      sync_psimd_cmv();
-      trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + 2 * 64,
-                                            nram_N_bf16 + 256 + 2 * 16,
-                                            nram_NT_a,
-                                            m_deal,
-                                            ms,
-                                            cid);
-      // s=3 (ZERO b2f!) -> nt_b, overlaps s=2 MV!
-      __bang_cycle_mul(
-          nram_unit_s, nram_unit_s, nram_rstd + 3 * ms, h_elems, ms);
-      fuse_stream_affine_bf16<H_c>(
-          nt_b, nram_unit_s, nram_unit_s, nram_norm_w + 3 * H_c, ms);
-      sync_psimd_cmv();
-      trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + 3 * 64,
-                                            nram_N_bf16 + 256 + 3 * 16,
-                                            nt_b,
-                                            m_deal,
-                                            ms,
-                                            cid);
-      // s=0 -> nram_NT_a (wait for s=2 MV to finish reading nram_NT_a!)
-      __bang_bfloat162float(nram_unit_s, nram_YT_bf16 + 0 * h_elems, h_elems);
-      __bang_cycle_mul(
-          nram_unit_s, nram_unit_s, nram_rstd + 0 * ms, h_elems, ms);
-      sync_pmv_csimd();
-      fuse_stream_affine_bf16<H_c>(
-          nram_NT_a, nram_unit_s, nram_unit_s, nram_norm_w + 0 * H_c, ms);
-      sync_psimd_cmv();
-      trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + 0 * 64,
-                                            nram_N_bf16 + 256 + 0 * 16,
-                                            nram_NT_a,
-                                            m_deal,
-                                            ms,
-                                            cid);
-      // s=1 -> nt_b (wait for s=3 MV to finish reading nt_b!)
-      __bang_bfloat162float(nram_unit_s, nram_YT_bf16 + 1 * h_elems, h_elems);
-      __bang_cycle_mul(
-          nram_unit_s, nram_unit_s, nram_rstd + 1 * ms, h_elems, ms);
-      sync_pmv_csimd();
-      fuse_stream_affine_bf16<H_c>(
-          nt_b, nram_unit_s, nram_unit_s, nram_norm_w + 1 * H_c, ms);
-      sync_psimd_cmv();
-      trans_NT_bf16_to_N_bf16_async<H_c, 1>(nram_N_bf16 + 1 * 64,
-                                            nram_N_bf16 + 256 + 1 * 16,
-                                            nt_b,
-                                            m_deal,
-                                            ms,
-                                            cid);
-      sync_pmv_csimd();
-    }
-
-    // Stage 3 + 4a: Half-tile Down GEMM + 4-core reduce -> ws_down (1 global
-    // barrier for BOTH halves!)
-    if (t == 0) {
-      sync_pio0_csimd();
-      sync_pio1_csimd();
-      ld_wram_lt16_io1(wram_wup, w_up_core, WUP_CHUNK);
-    }
-    float* ws_dn_tile = ws_down + cur * kWsDownSlot;
-    float* ws_dn_0 = ws_dn_tile + cid * 8 * f_own_0;
-    float* ws_dn_1 = ws_dn_tile + 8 * m_h0 * R + cid * 8 * f_own_1;
-
-    auto run_half_down = [&](int row_off,
-                             int m_h,
-                             int f_own_h,
-                             float* ws_dn_h,
-                             bool do_inj) {
-      const int f_off_h = cid * f_own_h;
-      conv_nram_bf16_f32_auto2d(
-          nram_P_f32, nram_N_bf16 + row_off * K_c, wram_wdown, K_c, m_h, R);
-      sync_psimd_cmv();
-      for (int d = 0; d < 4; ++d) {
-        if (d != cid) {
-          const int slot = (cid < d) ? cid : (cid - 1);
-          __memcpy_async(sram_P + (d * 3 + slot) * f_own_h,
-                         nram_P_f32 + d * f_own_h,
-                         f_own_h * sizeof(float),
-                         NRAM2SRAM);
-        }
-      }
-      if constexpr (kHasInject) {
-        if (do_inj) {
-          conv_nram_bf16_f32(
-              nram_J_pad64, nram_N_bf16, wram_winj, K_c, m_deal, 64);
-          sync_psimd_cmv();
-          __memcpy_async(sram_J + cid * rows4_pad,
-                         nram_J_pad64,
-                         4 * sizeof(float),
-                         NRAM2SRAM,
-                         4 * sizeof(float),
-                         64 * sizeof(float),
-                         m_deal - 1);
-        }
-      }
-      barrier_local_pmv_cmv_4(6 + cur);
-      constexpr int kRedChunk = 5120;  // 3 * 5120 * 4 = 60 KiB/slot -> 2 slots
-                                       // = 120 KiB in [338K..458K)
-      constexpr int kRedSlotFloats = 3 * kRedChunk;
-      const int n_red = (f_own_h + kRedChunk - 1) / kRedChunk;
-      auto issue_red_mv = [&](int c, int slot) {
-        const int off = c * kRedChunk;
-        const int len =
-            (f_own_h - off < kRedChunk) ? (f_own_h - off) : kRedChunk;
-        float* dst = nram_red_3 + slot * kRedSlotFloats;
-        __memcpy_async(dst + 0 * kRedChunk,
-                       sram_P + (cid * 3 + 0) * f_own_h + off,
-                       len * sizeof(float),
-                       SRAM2NRAM);
-        __memcpy_async(dst + 1 * kRedChunk,
-                       sram_P + (cid * 3 + 1) * f_own_h + off,
-                       len * sizeof(float),
-                       SRAM2NRAM);
-        __memcpy_async(dst + 2 * kRedChunk,
-                       sram_P + (cid * 3 + 2) * f_own_h + off,
-                       len * sizeof(float),
-                       SRAM2NRAM);
-      };
-      issue_red_mv(0, 0);
-      for (int c = 0; c < n_red; ++c) {
-        const int rcur = c & 1;
-        const int rnxt = rcur ^ 1;
-        const int off = c * kRedChunk;
-        const int len =
-            (f_own_h - off < kRedChunk) ? (f_own_h - off) : kRedChunk;
-        sync_pmv_csimd();
-        if (c + 1 < n_red) {
-          if (c >= 1) sync_psimd_cmv();
-          issue_red_mv(c + 1, rnxt);
-        }
-        float* src = nram_red_3 + rcur * kRedSlotFloats;
-        float* own_ptr = nram_P_f32 + f_off_h + off;
-        addadd_nram_f32(
-            own_ptr, own_ptr, src + 0 * kRedChunk, src + 1 * kRedChunk, len);
-        __bang_add(own_ptr, own_ptr, src + 2 * kRedChunk, len);
-        sync_psimd_cio0();
-        st_nram_1d_io0(
-            ws_dn_h + cl * f_own_h + off, own_ptr, len * (int)sizeof(float));
-      }
-    };
-
-    run_half_down(0, m_h0, f_own_0, ws_dn_0, (m_h1 == 0));
-    if (m_h1 > 0) {
-      if constexpr (kHasInject) {
-        // Overlap conv(J) + sram_J MV behind ws_dn_0 IO0 store & barrier 12!
-        conv_nram_bf16_f32(
-            nram_J_pad64, nram_N_bf16, wram_winj, K_c, m_deal, 64);
-        sync_psimd_cmv();
-        __memcpy_async(sram_J + cid * rows4_pad,
-                       nram_J_pad64,
-                       4 * sizeof(float),
-                       NRAM2SRAM,
-                       4 * sizeof(float),
-                       64 * sizeof(float),
-                       m_deal - 1);
-      }
-      barrier_local_pmv_cmv_4(12 + cur);
-      sync_pio0_csimd();
-      run_half_down(m_h0, m_h1, f_own_1, ws_dn_1, false);
-    }
-    if constexpr (kHasInject) {
-      if (cid == 3) {
-        __memcpy_async(
-            nram_j_4, sram_J, 4 * rows4_pad * sizeof(float), SRAM2NRAM);
-        sync_pmv_csimd();
-        reduce4_inplace_f32(nram_j_4, rows4_pad);
-        sync_psimd_cio0();
-        st_nram_1d_io0(ws_j + cur * kWsJSlot + cl * rows4_pad,
-                       nram_j_4,
-                       rows4_pad * (int)sizeof(float));
-      }
-    }
-    barrier_global_io0_only(8 + cur);
-
-    // Stage 4b: Universal 32-core Sharded Reduce-Scatter -> ws_lr BF16 (ALL M,
-    // including M=225!)
-    if constexpr (kHasInject) {
-      if (cl == 0 && cid == 2) {
-        ld_nram_1d_io0(nram_j_8,
-                       ws_j + cur * kWsJSlot,
-                       8 * rows4_pad * (int)sizeof(float));
-      }
-    }
-    bfloat16_t* ws_lr_cur =
-        reinterpret_cast<bfloat16_t*>(ws_down + kWsLrBaseFloats) +
-        cur * (BM * R);
-    {
-      // Overlapped dual-half Stage 4b: issue BOTH half-0 and half-1 loads
-      // back-to-back on IO0!
-      const int f_sh0 = ((f_own_0 + 255) >> 8) << 5;
-      const int off0 = cl * f_sh0;
-      const int len0 =
-          (off0 < f_own_0)
-              ? ((f_own_0 - off0 < f_sh0) ? (f_own_0 - off0) : f_sh0)
-              : 0;
-      const int f_sh1 = (m_h1 > 0) ? (((f_own_1 + 255) >> 8) << 5) : 0;
-      const int off1 = cl * f_sh1;
-      const int len1 =
-          (m_h1 > 0 && off1 < f_own_1)
-              ? ((f_own_1 - off1 < f_sh1) ? (f_own_1 - off1) : f_sh1)
-              : 0;
-
-      float* red8_0 = nram_red_8;
-      float* red8_1 = nram_red_8 + 8 * len0;
-      if (len0 > 0) {
-        ld_nram_2d_io0(red8_0,
-                       ws_dn_0 + off0,
-                       len0 * (int)sizeof(float),
-                       len0 * (int)sizeof(float),
-                       f_own_0 * (int)sizeof(float),
-                       7);
-      }
-      if (len1 > 0) {
-        ld_nram_2d_io0(red8_1,
-                       ws_dn_1 + off1,
-                       len1 * (int)sizeof(float),
-                       len1 * (int)sizeof(float),
-                       f_own_1 * (int)sizeof(float),
-                       7);
-      }
-      sync_pio0_csimd();
-
-      auto finish_half = [&](int row_off,
-                             int f_own_h,
-                             int off_h,
-                             int len_h,
-                             float* buf8,
-                             bfloat16_t* outA) {
-        if (len_h <= 0) return;
-        reduce8_inplace_f32(buf8, len_h);
-        if constexpr (kEarlyDownBf16) {
-          __bang_float2bfloat16_rn(outA, buf8, len_h);
-          __bang_bfloat162float(buf8, outA, len_h);
-        }
-        sigmoid_f32_hp_qtr_div4(nram_sig_tmp, buf8, len_h);
-        mult_nram_bf16_f32(outA, buf8, nram_sig_tmp, len_h);
-        sync_psimd_cio0();
-        st_nram_1d_io0(ws_lr_cur + row_off * R + cid * f_own_h + off_h,
-                       outA,
-                       len_h * (int)sizeof(bfloat16_t));
-      };
-      finish_half(0, f_own_0, off0, len0, red8_0, nram_A_sub_bf16);
-      finish_half(m_h0, f_own_1, off1, len1, red8_1, nram_A_sub_bf16 + 2048);
-      if constexpr (kHasInject) {
-        if (cl == 0 && cid == 2) {
-          reduce8_inplace_f32(nram_j_8, rows4_pad);
-          __bang_float2bfloat16_rn(nram_jout_bf16, nram_j_8, rows4_pad);
-          sync_psimd_cio1();
-          st_nram_1d_io1(J_new + (int64_t)m_base * 4,
-                         nram_jout_bf16,
-                         rows4 * (int)sizeof(bfloat16_t));
-        }
-      }
-      barrier_global_pio0_cio0_cio1(10 + cur);
-    }
-
-    // Stage 5: Double-buffered full-duplex A load from ws_lr + Up+b2f(N)
-    // LTU||VPU overlap + Sigmoid+Readout + U store!
-    if (t == 0) {
-      sync_pio1_csimd();
-    }
-    const int n_chunks = (m_deal + 63) >> 6;
-    auto get_nA = [&](int s) { return s ? nram_A_bf16_1 : nram_A_bf16_0; };
-    auto issue_A_load = [&](int c) {
-      const int mo = c * 64;
-      const int mc = (m_deal - mo < 64) ? (m_deal - mo) : 64;
-      const int abuf = c & 1;
-      if (abuf == 0) {
-        ld_nram_1d_io0(
-            get_nA(0), ws_lr_cur + mo * R, mc * R * (int)sizeof(bfloat16_t));
-      } else {
-        ld_nram_1d_io1(
-            get_nA(1), ws_lr_cur + mo * R, mc * R * (int)sizeof(bfloat16_t));
-      }
-    };
-    issue_A_load(0);
-    for (int c = 0; c < n_chunks; ++c) {
-      const int mo = c * 64;
-      const int mc = (m_deal - mo < 64) ? (m_deal - mo) : 64;
-      const int abuf = c & 1;
-      if (abuf == 0)
-        sync_pio0_csimd();
-      else
-        sync_pio1_csimd();
-      if (c + 1 < n_chunks) {
-        if (c >= 1) {
-          if (abuf == 0)
-            sync_psimd_cio1();
-          else
-            sync_psimd_cio0();
-        }
-        issue_A_load(c + 1);
-      }
-
-      conv_nram_bf16_f32_auto2d(
-          nram_up_f32, get_nA(abuf), wram_wup, R, mc, K_c);
-      __bang_bfloat162float(nram_N_f32, nram_N_bf16 + mo * K_c, mc * K_c);
-      sigmoid_f32_hp_qtr(nram_up_f32, nram_up_f32, mc * K_c);
-      __bang_mul(nram_up_f32, nram_up_f32, nram_N_f32, mc * K_c);
-      if (abuf == 0) {
-        readout_reduce_and_store<H, H_c, kUStride, kTransientU, false>(
-            U + (int64_t)(m_base + mo) * kUStride + gcore * H_c,
-            nram_U_bf16_0,
-            nram_U_f32,
-            nram_up_f32,
-            mc,
-            cid);
-      } else {
-        readout_reduce_and_store<H, H_c, kUStride, kTransientU, true>(
-            U + (int64_t)(m_base + mo) * kUStride + gcore * H_c,
-            nram_U_bf16_1,
-            nram_U_f32,
-            nram_up_f32,
-            mc,
-            cid);
-      }
-    }
-    sync_psimd_cmv();
-  }
-  __sync_io();
-}
-
 // Unified launcher helper for any scene
 template <int H,
           int R,
@@ -3307,6 +2967,33 @@ inline int launch_scene_typed(cnrtQueue_t queue,
                                              ws_down,
                                              ws_j);
     return 0;
+  }
+  if constexpr (H == 2048 && R == 256) {
+    if (M >= 32 && M <= 128) {
+      hc_bw_qwen4_mid_kernel<kHasB,
+                             kHasJ,
+                             kWriteY,
+                             kHasInject,
+                             kPacked,
+                             kFirst,
+                             kIsFinal>
+          <<<dim, cnrtFuncTypeUnion8, queue>>>(X,
+                                               B,
+                                               J_prev,
+                                               norm_w_f32,
+                                               W_down_packed,
+                                               W_inj_core,
+                                               W_up_packed,
+                                               Y,
+                                               U,
+                                               J_new,
+                                               ws_sumsq,
+                                               ws_down,
+                                               ws_j,
+                                               M,
+                                               j_stride);
+      return 0;
+    }
   }
   if (M <= 64) {
     auto launch_s = [&](auto e_tag) {
@@ -3430,58 +3117,6 @@ inline int launch_scene_typed(cnrtQueue_t queue,
                                                ws_j,
                                                M,
                                                j_stride);
-      return 0;
-    }
-  }
-  if constexpr (H == 2560) {
-    if ((M > 192 && M <= 256) || (M > 384 && M <= 512)) {
-      if constexpr (kIsFinal) {
-        hc_bw_prefill_flash256_kernel<kHasB,
-                                      kHasJ,
-                                      kWriteY,
-                                      kHasInject,
-                                      kPacked,
-                                      kFirst,
-                                      true>
-            <<<dim, cnrtFuncTypeUnion8, queue>>>(X,
-                                                 B,
-                                                 J_prev,
-                                                 norm_w_f32,
-                                                 W_down_packed,
-                                                 W_inj_core,
-                                                 W_up_packed,
-                                                 Y,
-                                                 U,
-                                                 J_new,
-                                                 ws_sumsq,
-                                                 ws_down,
-                                                 ws_j,
-                                                 M,
-                                                 j_stride);
-      } else {
-        hc_bw_prefill_flash256_kernel<kHasB,
-                                      kHasJ,
-                                      kWriteY,
-                                      kHasInject,
-                                      kPacked,
-                                      kFirst,
-                                      false>
-            <<<dim, cnrtFuncTypeUnion8, queue>>>(X,
-                                                 B,
-                                                 J_prev,
-                                                 norm_w_f32,
-                                                 W_down_packed,
-                                                 W_inj_core,
-                                                 W_up_packed,
-                                                 Y,
-                                                 U,
-                                                 J_new,
-                                                 ws_sumsq,
-                                                 ws_down,
-                                                 ws_j,
-                                                 M,
-                                                 j_stride);
-      }
       return 0;
     }
   }

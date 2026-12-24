@@ -15,17 +15,21 @@ limitations under the License.
 
 #pragma once
 
-#include <cnrt.h>
-
-#include <cstdint>
+#include <torch/types.h>
 
 namespace xllm::kernel::mlu::bangc {
 
-void launch_qwen_moe_shared_add(cnrtQueue_t queue,
-                                const void* gate,
-                                const void* shared,
-                                void* result,
-                                int32_t rows,
-                                int32_t hidden);
+// Single-kernel fused W8A8 Linear (smooth-quant + INT8 GEMM + dequant) for
+// small decode batches (1 <= T <= 16, 0 < D <= 4096, D % 128 == 0,
+// N % 64 == 0).
+bool supports_w8a8_fused_linear(const torch::Tensor& x,
+                                const torch::Tensor& w,
+                                const torch::Tensor& w_scale,
+                                const torch::Tensor& smooth);
+
+torch::Tensor w8a8_fused_linear_forward(const torch::Tensor& x,
+                                        const torch::Tensor& w,
+                                        const torch::Tensor& w_scale,
+                                        const torch::Tensor& smooth);
 
 }  // namespace xllm::kernel::mlu::bangc

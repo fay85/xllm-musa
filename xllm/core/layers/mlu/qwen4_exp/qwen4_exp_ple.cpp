@@ -174,6 +174,13 @@ void Qwen4ExpPLEImpl::load_state_dict(const StateDict& dict) {
       continue;
     }
     const bool host = name.starts_with("ple_embedding.");
+    if (!host) {
+      CHECK(!name.ends_with(".weight_scale") && !name.ends_with(".qweight"))
+          << "Qwen4ExpPLE does not support quantized weight " << name;
+      CHECK(value.is_floating_point())
+          << "Qwen4ExpPLE does not support quantized weight " << name
+          << " with dtype " << value.scalar_type();
+    }
     weights_[name] = value
                          .to(host ? torch::TensorOptions()
                                         .device(torch::kCPU)
@@ -195,8 +202,10 @@ void Qwen4ExpPLEImpl::load_state_dict(const StateDict& dict) {
     }
   }
   ++weight_version_;
-  const bool supported = args_.hidden_size() == 2560 && args_.hc_mult() == 4 &&
-                         args_.ngram_size() == 3 &&
+  const int64_t hidden = args_.hidden_size();
+  const int64_t width = args_.hc_mult() * hidden;
+  const bool supported = (hidden == 2560 || hidden == 2048) &&
+                         args_.hc_mult() == 4 && args_.ngram_size() == 3 &&
                          args_.ple_conv_kernel_size() == 4 &&
                          static_cast<float>(args_.rms_norm_eps()) == 1.0e-6f &&
                          options_.dtype() == torch::kBFloat16 &&
@@ -220,8 +229,8 @@ void Qwen4ExpPLEImpl::load_state_dict(const StateDict& dict) {
     return;
   }
   // Other embedding widths continue through the existing model implementation.
-  if (key_weight.sizes() != torch::IntArrayRef({10240, 2560}) ||
-      value_weight.sizes() != torch::IntArrayRef({2560, 2560})) {
+  if (key_weight.sizes() != torch::IntArrayRef({width, hidden}) ||
+      value_weight.sizes() != torch::IntArrayRef({hidden, hidden})) {
     bangc_projection_weight_ = torch::Tensor();
     bangc_head_scales_ = torch::Tensor();
     return;
@@ -240,12 +249,12 @@ void Qwen4ExpPLEImpl::load_state_dict(const StateDict& dict) {
       norms_.contains("norm_query.weight") &&
       norms_.contains("norm_conv.weight")) {
     bangc_head_scales_ = torch::Tensor();
-    if (norms_.at("norm_key.weight").scale().numel() != 10240 ||
-        norms_.at("norm_query.weight").scale().numel() != 10240 ||
-        norms_.at("norm_conv.weight").scale().numel() != 10240) {
+    if (norms_.at("norm_key.weight").scale().numel() != width ||
+        norms_.at("norm_query.weight").scale().numel() != width ||
+        norms_.at("norm_conv.weight").scale().numel() != width) {
       return;
     }
-    bangc_head_scales_ = torch::empty({4, 2, 2560}, key_weight.options());
+    bangc_head_scales_ = torch::empty({4, 2, hidden}, key_weight.options());
     kernel::mlu::bangc::ple_prepare_head_out(
         norms_.at("norm_key.weight").scale(),
         norms_.at("norm_query.weight").scale(),
@@ -990,7 +999,8 @@ Qwen4ExpPLEImpl::create_ple_decode_state(const ModelInputParams& params,
       ple.bangc_projection_weight_ = bangc_projection_weight_;
       ple.bangc_head_scales_ = bangc_head_scales_;
       ple.bangc_tap_weights_ = conv_weight_;
-      ple.bangc_projection_ = torch::empty({tokens, 12800}, options_);
+      ple.bangc_projection_ =
+          torch::empty({tokens, 5 * args_.hidden_size()}, options_);
       ple.bangc_values_ = torch::empty({tokens, width}, options_);
       ple.bangc_normalized_ = torch::empty({tokens, width}, options_);
       ple.bangc_output_ = torch::empty({tokens, width}, options_);

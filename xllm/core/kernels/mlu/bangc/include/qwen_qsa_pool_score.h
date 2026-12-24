@@ -61,4 +61,27 @@ torch::Tensor qwen_qsa_pool_score(const torch::Tensor& query,
                                   double eps,
                                   bool historical_summaries);
 
+struct QsaRequestMetadata {
+  torch::Tensor visible;
+  torch::Tensor score_offsets;
+  torch::Tensor commit_bounds;
+};
+
+// valid is a device-resident count of the valid prefix within the graph bucket.
+QsaRequestMetadata qsa_uniform_metadata(const torch::Tensor& kv,
+                                        const torch::Tensor& valid,
+                                        int64_t span,
+                                        int64_t score_span,
+                                        int64_t pool,
+                                        bool with_bounds);
+
+// q_offsets indexes token rows. group_offsets indexes attention slots.
+QsaRequestMetadata qsa_ragged_metadata(const torch::Tensor& kv,
+                                       const torch::Tensor& valid,
+                                       const torch::Tensor& q_offsets,
+                                       const torch::Tensor& group_offsets,
+                                       int64_t capacity,
+                                       int64_t pool,
+                                       bool with_bounds);
+
 }  // namespace xllm::kernel::mlu::bangc

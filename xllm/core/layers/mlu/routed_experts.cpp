@@ -427,8 +427,6 @@ torch::Tensor RoutedExperts::forward_expanded(
                                hidden_states_dtype,
                                gemm_workspace);
   const int64_t expert_size = w13_.size(0);
-  // A single token selects eight distinct experts. Preserve the prefix
-  // ordering, local offset and BF16 rounding of the two projections.
   const auto& prefix = selected_expert_info.cusum_token_count;
   const bool qwen_common =
       !use_a8_quant_ && quant_args_.quant_method().empty() &&
@@ -446,57 +444,12 @@ torch::Tensor RoutedExperts::forward_expanded(
                                 w2_,
                                 selected_expert_info.token_count_slice,
                                 *prefix);
-  const bool use_qwen_single_token =
-      qwen_common && kernel::mlu::bangc::supports_qwen_moe_single_token(
-                         group_gemm_max_dim,
-                         num_total_experts_,
-                         expert_size,
-                         topk_,
-                         hidden_size_,
-                         intermediate_size_,
-                         qwen_decode_ep_size_,
-                         gemm1_out.get_device());
-  const bool use_qwen_swiglu_down =
-      qwen_common &&
-      kernel::mlu::bangc::supports_qwen_moe_swiglu_down(group_gemm_max_dim,
-                                                        num_total_experts_,
-                                                        expert_size,
-                                                        topk_,
-                                                        hidden_size_,
-                                                        intermediate_size_,
-                                                        qwen_decode_ep_size_,
-                                                        gemm1_out.get_device());
-  const bool use_qwen_silu96 =
-      qwen_common &&
-      kernel::mlu::bangc::supports_qwen_moe_silu96(group_gemm_max_dim,
-                                                   num_total_experts_,
-                                                   expert_size,
-                                                   topk_,
-                                                   hidden_size_,
-                                                   intermediate_size_,
-                                                   qwen_decode_ep_size_,
-                                                   gemm1_out.get_device());
-  if (use_qwen_single_token &&
-      expand_hidden_states.device() == gemm1_out.device() &&
-      w13_.is_contiguous() &&
-      w13_.sizes() == torch::IntArrayRef({128, 1024, 2048}) &&
-      w13_.scalar_type() == torch::kBFloat16 &&
-      w13_.device() == gemm1_out.device() &&
-      expand_hidden_states.scalar_type() == torch::kBFloat16 &&
-      expand_hidden_states.is_contiguous() &&
-      expand_hidden_states.sizes() == torch::IntArrayRef({8, 2048})) {
-    auto output = torch::empty({8, 2048}, gemm1_out.options());
-    kernel::mlu::bangc::launch_qwen_moe_single_token(
-        torch_mlu::getCurrentMLUStream(gemm1_out.get_device()).stream(),
-        expand_hidden_states.data_ptr(),
-        w13_.data_ptr(),
-        w2_.data_ptr(),
-        prefix->data_ptr<int32_t>() + start_expert_id_,
-        gemm1_out.data_ptr(),
-        output.data_ptr());
-    selected_expert_info.input_scale.reset();
-    return output;
-  }
+  const bool use_qwen_silu =
+      qwen_decode_ep_size_ > 0 && qwen_common &&
+      kernel::mlu::bangc::supports_qwen_moe_silu(group_gemm_max_dim,
+                                                 expert_size,
+                                                 intermediate_size_,
+                                                 gemm1_out.get_device());
   {
     xllm::kernel::GroupGemmParams group_gemm_params;
     torch::ScalarType a_dtype =
@@ -529,26 +482,6 @@ torch::Tensor RoutedExperts::forward_expanded(
                                  selected_expert_info.token_count_slice);
   }
 
-  // Fuse the local gate activation into the down projection for small batches.
-  // For 96 tokens, only the activation is specialized.
-  if (use_qwen_swiglu_down) {
-    auto output = torch::empty({group_gemm_max_dim * topk_, hidden_size_},
-                               gemm1_out.options());
-    auto queue =
-        torch_mlu::getCurrentMLUStream(gemm1_out.get_device()).stream();
-    const auto* local_prefix = prefix->data_ptr<int32_t>() + start_expert_id_;
-    kernel::mlu::bangc::launch_qwen_moe_swiglu_down(
-        queue,
-        gemm1_out.data_ptr(),
-        w2_.data_ptr(),
-        local_prefix,
-        output.data_ptr(),
-        static_cast<int32_t>(intermediate_size_),
-        static_cast<int32_t>(group_gemm_max_dim));
-    selected_expert_info.input_scale.reset();
-    return output;
-  }
-
   torch::Tensor act_out;
   torch::Tensor act_out_scale;
   if (use_a8_quant_) {
@@ -574,11 +507,13 @@ torch::Tensor RoutedExperts::forward_expanded(
   } else {
     act_out =
         is_gated_ ? gemm1_out.slice(1, 0, gemm1_out.size(1) / 2) : gemm1_out;
-    if (use_qwen_silu96) {
-      kernel::mlu::bangc::launch_qwen_moe_silu96(
+    if (use_qwen_silu) {
+      CHECK(kernel::mlu::bangc::launch_qwen_moe_silu(
           torch_mlu::getCurrentMLUStream(gemm1_out.get_device()).stream(),
           gemm1_out.data_ptr(),
-          prefix->data_ptr<int32_t>() + start_expert_id_);
+          prefix->data_ptr<int32_t>() + start_expert_id_,
+          static_cast<int32_t>(expert_size),
+          static_cast<int32_t>(intermediate_size_)));
     } else {
       xllm::kernel::ActivationParams activation_params;
       activation_params.input = gemm1_out;
@@ -637,6 +572,38 @@ std::tuple<torch::Tensor, torch::Tensor> RoutedExperts::quantize_rows(
   return kernel::scaled_quantize(params);
 }
 
+bool RoutedExperts::can_fuse_quant_expand(
+    const torch::Tensor& rows,
+    const torch::Tensor& expert_id) const {
+  if (!use_a8_quant_ || !shared_input_smooth_ || !w13_.defined()) {
+    return false;
+  }
+  const int64_t expert_size = w13_.size(0);
+  if (rows.dim() != 2 || rows.size(1) != hidden_size_ ||
+      rows.scalar_type() != torch::kBFloat16 ||
+      rows.device().type() != torch::kPrivateUse1 || !rows.is_contiguous() ||
+      expert_id.dim() != 2 || expert_id.size(0) != rows.size(0) ||
+      expert_id.size(1) != topk_ || expert_id.scalar_type() != torch::kInt32 ||
+      !expert_id.is_contiguous() || expert_id.device() != rows.device()) {
+    return false;
+  }
+  if (input_smooth_.defined() &&
+      (input_smooth_.device() != rows.device() ||
+       input_smooth_.scalar_type() != torch::kFloat32 ||
+       !input_smooth_.is_contiguous() || input_smooth_.dim() < 2 ||
+       input_smooth_.size(1) != hidden_size_)) {
+    return false;
+  }
+  return kernel::mlu::bangc::supports_qwen_moe_quant_expand(
+      rows.size(0),
+      num_total_experts_,
+      expert_size,
+      topk_,
+      hidden_size_,
+      qwen_decode_ep_size_,
+      rows.get_device());
+}
+
 torch::Tensor RoutedExperts::select_experts_base(
     const torch::Tensor& hidden_states_2d,
     const torch::Tensor& reduce_weight,
@@ -693,8 +660,54 @@ torch::Tensor RoutedExperts::select_experts_base(
       selected_expert_info.reduce_weight = reduce_weight;
       selected_expert_info.combine_idx = combine;
       selected_expert_info.token_count_slice =
-          count.narrow(0, start_expert_id_, expert_size);
+          count.narrow(/*dim=*/0, start_expert_id_, expert_size);
       selected_expert_info.cusum_token_count = prefix;
+      return expanded;
+    }
+  }
+
+  if (use_a8_quant_ && !input_scale.has_value() &&
+      reduce_weight.sizes() == expert_id.sizes() &&
+      reduce_weight.scalar_type() == torch::kFloat32 &&
+      reduce_weight.device() == hidden_states_2d.device() &&
+      can_fuse_quant_expand(hidden_states_2d, expert_id)) {
+    const int32_t batch = static_cast<int32_t>(hidden_states_2d.size(0));
+    const int64_t routes = batch * topk_;
+    torch::Tensor combine = torch::empty({routes}, expert_id.options());
+    torch::Tensor count =
+        torch::empty({num_total_experts_}, expert_id.options());
+    torch::Tensor prefix =
+        torch::empty({num_total_experts_ + 1}, expert_id.options());
+    torch::Tensor expanded = torch::empty(
+        {routes, hidden_size_}, hidden_states_2d.options().dtype(torch::kChar));
+    const int64_t scale_buf_elems = ((routes + 63) / 64) * 64 + 128;
+    torch::Tensor expanded_scale_buf = torch::empty(
+        {scale_buf_elems}, hidden_states_2d.options().dtype(torch::kFloat32));
+    const float* smooth_ptr = input_smooth_.defined()
+                                  ? input_smooth_.select(0, 0).data_ptr<float>()
+                                  : nullptr;
+    if (kernel::mlu::bangc::try_qwen_moe_quant_expand(
+            torch_mlu::getCurrentMLUStream(hidden_states_2d.get_device())
+                .stream(),
+            expert_id.data_ptr<int32_t>(),
+            hidden_states_2d.data_ptr(),
+            smooth_ptr,
+            combine.data_ptr<int32_t>(),
+            count.data_ptr<int32_t>(),
+            prefix.data_ptr<int32_t>(),
+            expanded.data_ptr(),
+            expanded_scale_buf.data_ptr<float>(),
+            batch,
+            static_cast<int32_t>(num_total_experts_),
+            static_cast<int32_t>(expert_size),
+            static_cast<int32_t>(start_expert_id_))) {
+      selected_expert_info.reduce_weight = reduce_weight;
+      selected_expert_info.combine_idx = combine;
+      selected_expert_info.token_count_slice =
+          count.narrow(/*dim=*/0, start_expert_id_, expert_size);
+      selected_expert_info.cusum_token_count = prefix;
+      selected_expert_info.input_scale =
+          expanded_scale_buf.narrow(/*dim=*/0, /*start=*/0, routes);
       return expanded;
     }
   }

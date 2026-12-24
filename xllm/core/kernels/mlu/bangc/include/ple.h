@@ -29,11 +29,11 @@ namespace xllm::kernel::mlu::bangc {
 // caller-owned, immutable layouts; source weight updates require preparation
 // again and recapture of graphs that retain the previous prepared buffers.
 
-// Lossless BF16 [12800,2560] projection layout preparation.
+// Lossless BF16 [5*H, H] projection layout preparation (H in {2048, 2560}).
 void ple_pack_projection_out(const torch::Tensor& weight,
                              torch::Tensor& packed_weight);
 
-// FP32 scales[10240] -> BF16 affine_pair[4,2,2560]. Its two HC-local rows
+// FP32 scales[4*H] -> BF16 affine_pair[4, 2, H]. Its two HC-local rows
 // contain the rounded key*query product and rounded convolution scale.
 void ple_prepare_head_out(const torch::Tensor& key_scale,
                           const torch::Tensor& query_scale,
@@ -48,12 +48,7 @@ void ple_prepare_weights_out(const torch::Tensor& weight,
                              torch::Tensor& packed_weight,
                              torch::Tensor& affine_pair);
 
-// BF16 embedding[rows,2560] -> BF16 kv[rows,12800].
-void ple_projection_out(const torch::Tensor& embedding,
-                        const torch::Tensor& packed_weight,
-                        torch::Tensor& kv);
-
-// BF16 kv/hidden -> BF16 values/normalized[rows,10240], using the explicitly
+// BF16 kv/hidden -> BF16 values/normalized[rows, 4*H], using the explicitly
 // prepared affine_pair. The B1 cooperative and larger-B paths share this ABI.
 void ple_head_out(const torch::Tensor& kv,
                   const torch::Tensor& hidden,
@@ -61,18 +56,8 @@ void ple_head_out(const torch::Tensor& kv,
                   torch::Tensor& values,
                   torch::Tensor& normalized);
 
-// FP32 taps[4,10240], BF16 history[B,13,10240]. Only history rows9..12
-// change, to the same-round normalized values; old9 rows remain unchanged.
-// Accepted-prefix selection remains the caller's subsequent state operation.
-void ple_tail_out(const torch::Tensor& values,
-                  const torch::Tensor& normalized,
-                  torch::Tensor& history,
-                  const torch::Tensor& taps,
-                  const torch::Tensor& hidden,
-                  torch::Tensor& output);
-
 // Three compute launches, with every argument checked before the first launch.
-// kv/values/normalized are caller-supplied scratch and output is [rows,10240].
+// kv/values/normalized are caller-supplied scratch and output is [rows, 4*H].
 void ple_forward_out(const torch::Tensor& embedding,
                      const torch::Tensor& hidden,
                      const torch::Tensor& packed_weight,
@@ -86,14 +71,14 @@ void ple_forward_out(const torch::Tensor& embedding,
 
 // General head and tail API.
 
-// H2560, HC4, epsilon=1e-6. Inputs and caller-owned scratch are
-// contiguous on one MLU device; mutated buffers never alias inputs or each
-// other. Both functions enqueue on the caller's current stream, without
+// H in {2048, 2560}, HC4 (width=4*H), epsilon=1e-6. Inputs and caller-owned
+// scratch are contiguous on one MLU device; mutated buffers never alias inputs
+// or each other. Both functions enqueue on the caller's current stream, without
 // allocation or synchronization. Projection continues using the existing TMO
 // operator; the previously prepared Q4 three-kernel pipeline remains separate.
 
-// BF16 key[rows,10240], value[rows,2560], hidden[rows,10240]; FP32
-// key/query/conv scales[10240]. Both outputs are FP32[rows,10240]. The
+// BF16 key[rows, 4*H], value[rows, H], hidden[rows, 4*H]; FP32
+// key/query/conv scales[4*H]. Both outputs are FP32[rows, 4*H]. The
 // values stores the model's BF16-rounded gate/value result in FP32 scratch;
 // normalized already includes conv_scale. No row bucket is required.
 void ple_head_general_out(const torch::Tensor& key,
@@ -105,10 +90,10 @@ void ple_head_general_out(const torch::Tensor& key,
                           torch::Tensor& values,
                           torch::Tensor& normalized);
 
-// FP32 values/normalized[B*Q,10240] produced by ple_head_general_out (including
-// its BF16-rounded values), FP32 taps[4,10240] converted from the
+// FP32 values/normalized[B*Q, 4*H] produced by ple_head_general_out (including
+// its BF16-rounded values), FP32 taps[4, 4*H] converted from the
 // model's BF16 checkpoint weights, BF16 hidden/output
-// [B*Q,10240], BF16 history[B,9+Q,10240]. Appends every candidate normalized
+// [B*Q, 4*H], BF16 history[B, 9+Q, 4*H]. Appends every candidate normalized
 // token to history, preserving the committed first nine rows. Accepted-prefix
 // commit is a later model-state operation. Q and B are positive runtime values,
 // with no batch-128 or Q4 limit. Ragged callers can pass one request at a time.
@@ -141,7 +126,7 @@ bool try_ple_commit_decode(const torch::Tensor& history,
                            const std::vector<int32_t>& totals);
 
 // Append one normalized row and fuse the four-tap convolution and residuals
-// for width 8192. The first nine rows of history are preserved.
+// for width in {8192, 10240}. The first nine rows of history are preserved.
 bool try_ple_update_decode(const torch::Tensor& values,
                            const torch::Tensor& normalized,
                            torch::Tensor& history,

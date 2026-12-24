@@ -44,8 +44,7 @@ std::tuple<torch::Tensor, torch::Tensor> read_residual(
     const torch::Tensor& down,
     const torch::Tensor& up,
     const torch::Tensor& inject,
-    int64_t streams,
-    const torch::Tensor& packed_down_inject = {});
+    int64_t streams);
 torch::Tensor write_residual(const torch::Tensor& residual,
                              const torch::Tensor& sublayer,
                              const torch::Tensor& inject,

@@ -22,12 +22,6 @@ limitations under the License.
 namespace xllm::kernel::mlu::bangc {
 
 bool supports_qwen_moe_decode(int32_t ordinal);
-bool supports_qwen_moe_topk(int64_t rows,
-                            int64_t num_experts,
-                            int64_t hidden_size,
-                            int64_t topk,
-                            int64_t ep_size,
-                            int32_t ordinal);
 bool supports_qwen_moe_expand(int64_t rows,
                               int64_t num_experts,
                               int64_t local_experts,
@@ -35,45 +29,19 @@ bool supports_qwen_moe_expand(int64_t rows,
                               int64_t hidden_size,
                               int64_t ep_size,
                               int32_t ordinal);
-bool supports_qwen_moe_shared_add(int64_t rows,
-                                  int64_t hidden_size,
-                                  int64_t topk,
-                                  int64_t num_experts,
-                                  int64_t ep_size,
-                                  int64_t world_size,
-                                  int32_t ordinal);
-bool supports_qwen_moe_swiglu_down(int64_t rows,
-                                   int64_t num_experts,
-                                   int64_t local_experts,
-                                   int64_t topk,
-                                   int64_t hidden_size,
-                                   int64_t intermediate_size,
-                                   int64_t ep_size,
-                                   int32_t ordinal);
-bool supports_qwen_moe_single_token(int64_t rows,
+bool supports_qwen_moe_quant_expand(int64_t rows,
                                     int64_t num_experts,
                                     int64_t local_experts,
                                     int64_t topk,
                                     int64_t hidden_size,
-                                    int64_t intermediate_size,
                                     int64_t ep_size,
                                     int32_t ordinal);
-bool supports_qwen_moe_silu96(int64_t rows,
-                              int64_t num_experts,
-                              int64_t local_experts,
-                              int64_t topk,
-                              int64_t hidden_size,
-                              int64_t intermediate_size,
-                              int64_t ep_size,
-                              int32_t ordinal);
+bool supports_qwen_moe_silu(int64_t rows,
+                            int64_t local_experts,
+                            int64_t intermediate_size,
+                            int32_t ordinal);
 
-// The two routing kernels decline unsupported shapes before writing outputs.
-bool try_qwen_moe_topk(cnrtQueue_t queue,
-                       const void* logits,
-                       float* weights,
-                       int32_t* ids,
-                       int32_t rows,
-                       int32_t experts);
+// The expand kernel declines unsupported shapes before writing outputs.
 bool try_qwen_moe_expand(cnrtQueue_t queue,
                          const int32_t* ids,
                          const void* x,
@@ -86,36 +54,30 @@ bool try_qwen_moe_expand(cnrtQueue_t queue,
                          int32_t local_experts,
                          int32_t start);
 
-// Prefix points to the current rank's slice of the global expert offsets.
-// Single-token kernel requires BF16 [8, 2048] input, [128, 1024, 2048] up,
-// [128, 2048, 512] down, [8, 1024] scratch, and [8, 2048] output.
-void launch_qwen_moe_single_token(cnrtQueue_t queue,
-                                  const void* input,
-                                  const void* up,
-                                  const void* down,
-                                  const int32_t* prefix,
-                                  void* scratch,
-                                  void* output);
-// Supports BF16 (intermediate=512, hidden=2048, local=128, rows in {1,2,4})
-// and (intermediate=640, hidden=2560, local=64, rows in {1,2,4,8}).
-void launch_qwen_moe_swiglu_down(cnrtQueue_t queue,
-                                 const void* raw,
-                                 const void* weight,
-                                 const int32_t* prefix,
-                                 void* result,
-                                 int32_t intermediate,
-                                 int32_t rows);
-// Supports BF16 [960, 1280] in-place activation with 64 local experts.
-void launch_qwen_moe_silu96(cnrtQueue_t queue,
-                            void* in_place,
-                            const int32_t* prefix);
+// Fused per-token INT8 dynamic quantization + MoE gen_idx + expand for BF16
+// inputs with optional shared FP32 smooth vector.
+// `expanded_scale` must hold at least `((rows * topk + 63) / 64) * 64 + 128`
+// floats (trailing 128 floats are used as cluster-aligned scratch).
+bool try_qwen_moe_quant_expand(cnrtQueue_t queue,
+                               const int32_t* ids,
+                               const void* x,
+                               const float* smooth,
+                               int32_t* combine,
+                               int32_t* counts,
+                               int32_t* prefix,
+                               void* expanded_q,
+                               float* expanded_scale,
+                               int32_t rows,
+                               int32_t experts,
+                               int32_t local_experts,
+                               int32_t start);
 
-// Supports BF16 (rows, hidden) in {(1,2048), (8,2560), (96,2048), (96,2560)}.
-void qwen_moe_shared_add(cnrtQueue_t queue,
-                         const void* gate,
-                         const void* shared,
-                         void* result,
-                         int32_t rows,
-                         int32_t hidden);
+// Prefix points to the current rank's slice of the global expert offsets.
+// Supports BF16 [total_routed, 2 * intermediate_size] in-place gated SiLU.
+bool launch_qwen_moe_silu(cnrtQueue_t queue,
+                          void* in_place,
+                          const int32_t* prefix,
+                          int32_t local_experts,
+                          int32_t intermediate_size);
 
 }  // namespace xllm::kernel::mlu::bangc

@@ -22,8 +22,10 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/kernels/mlu/bangc/include/w8a8_linear.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/state_dict/utils.h"
+#include "kernels/ops_api.h"
 
 namespace xllm {
 namespace layer {
@@ -66,6 +68,35 @@ bangc::GdnGateType parse_output_gate_type(const std::string& gate_name) {
   LOG(FATAL) << "Unsupported Qwen3.5/Qwen4 MLU GDN linear_output_gate: "
              << gate_name;
   return bangc::GdnGateType::SILU;
+}
+
+void rebind_linear_weight_storage(
+    const ColumnParallelLinear& linear,
+    const torch::Tensor& weight_view,
+    const std::optional<torch::Tensor>& weight_scale_view = std::nullopt) {
+  CHECK(linear && linear->is_weight_loaded())
+      << "rebind_linear_weight_storage requires a loaded linear.";
+  CHECK(weight_scale_view.has_value() == linear->uses_w8a8_dynamic_quant())
+      << "weight_scale_view presence must match uses_w8a8_dynamic_quant().";
+  torch::Tensor weight = linear->weight();
+  CHECK(weight.defined());
+  CHECK(weight_view.defined() && weight_view.sizes() == weight.sizes() &&
+        weight_view.scalar_type() == weight.scalar_type() &&
+        weight_view.device() == weight.device() && weight_view.is_contiguous());
+  torch::Tensor weight_scale;
+  if (weight_scale_view.has_value()) {
+    weight_scale = linear->w8a8_dynamic_weight_scale();
+    CHECK(weight_scale_view->defined() &&
+          weight_scale_view->sizes() == weight_scale.sizes() &&
+          weight_scale_view->scalar_type() == weight_scale.scalar_type() &&
+          weight_scale_view->device() == weight_scale.device() &&
+          weight_scale_view->is_contiguous());
+  }
+  torch::NoGradGuard no_grad;
+  weight.set_(weight_view);
+  if (weight_scale_view.has_value()) {
+    weight_scale.set_(*weight_scale_view);
+  }
 }
 
 }  // namespace
@@ -128,7 +159,6 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
     const QuantArgs& quant_args,
     const ParallelArgs& parallel_args,
     const torch::TensorOptions& options) {
-  (void)quant_args;
   tp_group_ = parallel_args.tp_group_;
   tp_size_ = tp_group_->world_size();
   rank_ = tp_group_->rank();
@@ -136,6 +166,7 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
   num_v_heads_ = args.linear_num_value_heads();
   head_k_dim_ = args.linear_key_head_dim();
   head_v_dim_ = args.linear_value_head_dim();
+  hidden_size_ = args.hidden_size();
   rms_norm_eps_ = args.rms_norm_eps();
   output_gate_type_ = parse_output_gate_type(args.linear_output_gate());
 
@@ -151,9 +182,13 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
   v_size_ = num_v_heads_ * head_v_dim_;
   conv_kernel_size_ = args.linear_conv_kernel_dim();
 
-  // The gated delta net (linear_attn) projections are kept in high precision
-  // and are NOT quantized in W8A8/SmoothQuant checkpoints for now.
+  // Compressed-tensors W8A8 checkpoints quantize selected linear projections
+  // (resolved per-module during load_state_dict against ignored_modules),
+  // whereas legacy SmoothQuant checkpoints keep GDN unquantized.
   const QuantArgs no_quant_args{};
+  const QuantArgs& linear_quant_args =
+      quant_args.is_compressed_tensors_w8a8_dynamic() ? quant_args
+                                                      : no_quant_args;
 
   conv1d_ = register_module("conv1d",
                             ColumnParallelLinear(args.linear_conv_kernel_dim(),
@@ -169,7 +204,7 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
                                                       k_size_ * 2 + v_size_,
                                                       /*bias=*/false,
                                                       /*gather_output=*/false,
-                                                      no_quant_args,
+                                                      linear_quant_args,
                                                       tp_group_,
                                                       options));
 
@@ -178,7 +213,7 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
                                                     v_size_,
                                                     /*bias=*/false,
                                                     /*gather_output=*/false,
-                                                    no_quant_args,
+                                                    linear_quant_args,
                                                     tp_group_,
                                                     options));
 
@@ -187,7 +222,7 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
                                                     num_v_heads_,
                                                     /*bias=*/false,
                                                     /*gather_output=*/false,
-                                                    no_quant_args,
+                                                    linear_quant_args,
                                                     tp_group_,
                                                     options));
 
@@ -196,7 +231,7 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
                                                     num_v_heads_,
                                                     /*bias=*/false,
                                                     /*gather_output=*/false,
-                                                    no_quant_args,
+                                                    linear_quant_args,
                                                     tp_group_,
                                                     options));
 
@@ -218,7 +253,7 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
                                               /*bias=*/false,
                                               /*input_is_parallelized=*/true,
                                               /*enable_result_reduction=*/true,
-                                              no_quant_args,
+                                              linear_quant_args,
                                               tp_group_,
                                               options));
 
@@ -228,6 +263,10 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
 
 void Qwen3_5GatedDeltaNetImpl::load_state_dict(const StateDict& state_dict) {
   packed_weights_ = bangc::GdnCommWeights{};
+  fused_qkvz_w_ = torch::Tensor();
+  fused_qkvz_scale_ = torch::Tensor();
+  fused_qkvz_smooth_ = torch::Tensor();
+  fused_ba_w_ = torch::Tensor();
 
   const int32_t shard_tensor_count = 3;
   const std::vector<int64_t> shard_sizes = {
@@ -280,10 +319,18 @@ void Qwen3_5GatedDeltaNetImpl::load_state_dict(const StateDict& state_dict) {
                               A_log_is_loaded_);
 }
 
+bool Qwen3_5GatedDeltaNetImpl::is_quantized() const {
+  return in_proj_qkv_->uses_w8a8_dynamic_quant() ||
+         in_proj_z_->uses_w8a8_dynamic_quant() ||
+         in_proj_b_->uses_w8a8_dynamic_quant() ||
+         in_proj_a_->uses_w8a8_dynamic_quant() ||
+         o_proj_->dynamic_int8_weight_scale().has_value();
+}
+
 void Qwen3_5GatedDeltaNetImpl::ensure_packed_weights() const {
   const torch::Tensor qkv_w = in_proj_qkv_->weight();
-  if (packed_weights_.in_proj_all_w.defined() &&
-      packed_weights_.in_proj_all_w.device() == qkv_w.device()) {
+  if (packed_weights_.conv_w.defined() &&
+      packed_weights_.conv_w.device() == qkv_w.device()) {
     return;
   }
   const int64_t num_k_heads_per_shard = num_k_heads_ / tp_size_;
@@ -295,6 +342,63 @@ void Qwen3_5GatedDeltaNetImpl::ensure_packed_weights() const {
       torch::ones({kMaxDecodeBatch}, qkv_w.options().dtype(torch::kInt32));
   decode_initial_ =
       torch::ones({kMaxDecodeBatch}, qkv_w.options().dtype(torch::kBool));
+  if (is_quantized()) {
+    packed_weights_ = bangc::pack_gdn_recurrence_weights(conv1d_->weight(),
+                                                         A_log_,
+                                                         dt_bias_,
+                                                         norm_->weight(),
+                                                         hidden_size_,
+                                                         num_k_heads_per_shard,
+                                                         num_v_heads_per_shard,
+                                                         output_gate_type_);
+    if (in_proj_qkv_->uses_w8a8_dynamic_quant() &&
+        in_proj_z_->uses_w8a8_dynamic_quant()) {
+      const std::optional<torch::Tensor> qkv_smooth = in_proj_qkv_->smooth();
+      const std::optional<torch::Tensor> z_smooth = in_proj_z_->smooth();
+      const bool same_smooth =
+          (!qkv_smooth.has_value() && !z_smooth.has_value()) ||
+          (qkv_smooth.has_value() && z_smooth.has_value() &&
+           torch::equal(*qkv_smooth, *z_smooth));
+      if (same_smooth) {
+        const int64_t qkv_rows = in_proj_qkv_->weight().size(0);
+        const int64_t z_rows = in_proj_z_->weight().size(0);
+        fused_qkvz_w_ =
+            torch::cat({in_proj_qkv_->weight(), in_proj_z_->weight()},
+                       /*dim=*/0)
+                .contiguous();
+        fused_qkvz_scale_ = torch::cat({in_proj_qkv_->weight_scale(),
+                                        in_proj_z_->weight_scale()},
+                                       /*dim=*/0)
+                                .contiguous();
+        fused_qkvz_smooth_ =
+            qkv_smooth.has_value() ? *qkv_smooth : torch::Tensor();
+        // Rebind original linear weights onto contiguous slices of the fused
+        // storage so independent projection paths (e.g. Prefill/PCP) remain
+        // valid without retaining a duplicate copy of QKV+Z weights.
+        rebind_linear_weight_storage(
+            in_proj_qkv_,
+            fused_qkvz_w_.narrow(/*dim=*/0, /*start=*/0, qkv_rows),
+            fused_qkvz_scale_.narrow(/*dim=*/0, /*start=*/0, qkv_rows));
+        rebind_linear_weight_storage(
+            in_proj_z_,
+            fused_qkvz_w_.narrow(/*dim=*/0, /*start=*/qkv_rows, z_rows),
+            fused_qkvz_scale_.narrow(/*dim=*/0, /*start=*/qkv_rows, z_rows));
+      }
+    }
+    if (!in_proj_b_->uses_w8a8_dynamic_quant() &&
+        !in_proj_a_->uses_w8a8_dynamic_quant()) {
+      const int64_t b_rows = in_proj_b_->weight().size(0);
+      const int64_t a_rows = in_proj_a_->weight().size(0);
+      fused_ba_w_ =
+          torch::cat({in_proj_b_->weight(), in_proj_a_->weight()}, /*dim=*/0)
+              .contiguous();
+      rebind_linear_weight_storage(
+          in_proj_b_, fused_ba_w_.narrow(/*dim=*/0, /*start=*/0, b_rows));
+      rebind_linear_weight_storage(
+          in_proj_a_, fused_ba_w_.narrow(/*dim=*/0, /*start=*/b_rows, a_rows));
+    }
+    return;
+  }
   packed_weights_ = bangc::pack_gdn_comm_weights(qkv_w,
                                                  in_proj_z_->weight(),
                                                  in_proj_b_->weight(),
@@ -326,6 +430,9 @@ void Qwen3_5GatedDeltaNetImpl::verify_loaded_weights(
   CHECK(in_proj_a_ && in_proj_a_->is_weight_loaded())
       << "Missing required weight after all shards loaded: " << prefix
       << "in_proj_a.weight";
+  CHECK(o_proj_ && o_proj_->is_weight_loaded())
+      << "Missing required weight after all shards loaded: " << prefix
+      << "out_proj.weight";
   CHECK(dt_bias_is_loaded_)
       << "Missing required weight after all shards loaded: " << prefix
       << "dt_bias";
@@ -560,13 +667,31 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
 
   ensure_packed_weights();
   torch::Tensor decode_reads;
+  torch::Tensor conflict_flag;
   const int64_t batch = logical_state_indices.numel();
+  const std::optional<torch::Tensor> o_proj_weight_scale =
+      o_proj_->dynamic_int8_weight_scale();
+  const torch::Tensor o_proj_smooth =
+      o_proj_->smooth().value_or(torch::Tensor());
+  const bool use_quant_recurrence =
+      is_quantized() && o_proj_weight_scale.has_value() &&
+      !o_proj_->bias().has_value() && checkpoint_stride == 1 &&
+      hidden_states.size(0) == batch &&
+      (!input_norm_weight.has_value() || !input_norm_weight->defined()) &&
+      slots.dim() == 1 &&
+      bangc::supports_gdn_recurrence_quant(
+          packed_weights_, batch, phase, fixed_query, o_proj_smooth);
   if (reads.defined() && direct_decode && batch > 0 &&
       batch <= decode_accepted_.numel()) {
     accepted = decode_accepted_.narrow(0, 0, batch);
     initial = decode_initial_.narrow(0, 0, batch);
-    decode_reads =
-        plan->prepare(reads, io.copy_destinations, conv_cache, ssm_cache);
+    if (use_quant_recurrence) {
+      std::tie(decode_reads, conflict_flag) =
+          plan->prepare_inline(reads, io.copy_destinations);
+    } else {
+      decode_reads =
+          plan->prepare(reads, io.copy_destinations, conv_cache, ssm_cache);
+    }
   } else if (reads.defined()) {
     const auto& dst = io.copy_destinations;
     const auto& src = reads;
@@ -577,6 +702,188 @@ Qwen3_5GatedDeltaNetImpl::run_fused_gdn(
                                  head_v_dim_,
                                  head_k_dim_});
     state.index_copy_(0, dst, state.index_select(0, src));
+  }
+
+  if (is_quantized()) {
+    torch::Tensor proj_input = hidden_states;
+    std::optional<torch::Tensor> residual_out = std::nullopt;
+    if (input_norm_weight.has_value() && input_norm_weight->defined()) {
+      if (hidden_states.size(0) == 0) {
+        residual_out = (residual.has_value() && residual->defined())
+                           ? *residual
+                           : hidden_states;
+      } else {
+        kernel::GemmaRMSNormParams norm_params;
+        norm_params.x = hidden_states;
+        norm_params.gamma = *input_norm_weight;
+        norm_params.epsilon = input_norm_eps;
+        if (residual.has_value() && residual->defined()) {
+          norm_params.residual = *residual;
+          norm_params.residual_out = torch::empty_like(hidden_states);
+        }
+        kernel::gemma_rms_norm(norm_params);
+        proj_input = std::move(norm_params.norm_out);
+        residual_out = norm_params.residual_out.has_value()
+                           ? std::move(norm_params.residual_out)
+                           : std::optional<torch::Tensor>(hidden_states);
+      }
+    }
+
+    if (proj_input.size(0) == 0) {
+      const torch::TensorOptions bf16_opts =
+          proj_input.options().dtype(torch::kBFloat16);
+      torch::Tensor empty_qkv =
+          torch::empty({0, packed_weights_.conv_channels}, bf16_opts);
+      torch::Tensor empty_z =
+          torch::empty({0, packed_weights_.value_size}, bf16_opts);
+      torch::Tensor empty_ba =
+          torch::empty({0, num_v_heads_per_shard}, bf16_opts);
+      (void)bangc::gdn_recurrence_forward(empty_qkv,
+                                          empty_z,
+                                          empty_ba,
+                                          empty_ba,
+                                          packed_weights_,
+                                          conv_cache,
+                                          ssm_cache,
+                                          logical_state_indices,
+                                          slots,
+                                          starts,
+                                          accepted,
+                                          initial,
+                                          phase,
+                                          fixed_query,
+                                          std::nullopt,
+                                          decode_reads);
+      return {torch::empty({0, hidden_size_}, proj_input.options()),
+              residual_out};
+    }
+
+    torch::Tensor qkv;
+    torch::Tensor z;
+    torch::Tensor qkvz_holder;
+    torch::Tensor b;
+    torch::Tensor a;
+    torch::Tensor ba_holder;
+    if (fused_qkvz_w_.defined() && fused_ba_w_.defined() &&
+        bangc::supports_gdn_w8a8_inproj(proj_input,
+                                        fused_qkvz_w_,
+                                        fused_qkvz_scale_,
+                                        fused_qkvz_smooth_,
+                                        fused_ba_w_)) {
+      std::tie(qkvz_holder, ba_holder) =
+          bangc::gdn_w8a8_inproj_forward(proj_input,
+                                         fused_qkvz_w_,
+                                         fused_qkvz_scale_,
+                                         fused_qkvz_smooth_,
+                                         fused_ba_w_);
+      qkv = qkvz_holder.narrow(/*dim=*/1,
+                               /*start=*/0,
+                               packed_weights_.conv_channels);
+      z = qkvz_holder.narrow(/*dim=*/1,
+                             /*start=*/packed_weights_.conv_channels,
+                             packed_weights_.value_size);
+      b = ba_holder.narrow(/*dim=*/1, /*start=*/0, num_v_heads_per_shard);
+      a = ba_holder.narrow(
+          /*dim=*/1, /*start=*/num_v_heads_per_shard, num_v_heads_per_shard);
+    } else {
+      if (fused_qkvz_w_.defined()) {
+        kernel::ScaledQuantizeParams quant_params;
+        quant_params.x = proj_input;
+        if (fused_qkvz_smooth_.defined()) {
+          quant_params.smooth = fused_qkvz_smooth_;
+        }
+        auto [x_q, x_scale] = kernel::scaled_quantize(quant_params);
+        kernel::ScaledMatmulParams mm_params;
+        mm_params.a = x_q;
+        mm_params.b = fused_qkvz_w_;
+        mm_params.a_scale = x_scale;
+        mm_params.b_scale = fused_qkvz_scale_;
+        mm_params.output_dtype = proj_input.scalar_type();
+        mm_params.a_quant_bit_size = 8;
+        mm_params.beta = 0.0;
+        qkvz_holder = kernel::scaled_matmul(mm_params);
+        qkv = qkvz_holder.narrow(/*dim=*/1,
+                                 /*start=*/0,
+                                 packed_weights_.conv_channels);
+        z = qkvz_holder.narrow(/*dim=*/1,
+                               /*start=*/packed_weights_.conv_channels,
+                               packed_weights_.value_size);
+      } else {
+        qkv = in_proj_qkv_->forward(proj_input);
+        z = in_proj_z_->forward(proj_input);
+      }
+
+      if (fused_ba_w_.defined()) {
+        ba_holder = torch::linear(proj_input, fused_ba_w_);
+        b = ba_holder.narrow(/*dim=*/1, /*start=*/0, num_v_heads_per_shard);
+        a = ba_holder.narrow(
+            /*dim=*/1, /*start=*/num_v_heads_per_shard, num_v_heads_per_shard);
+      } else {
+        b = in_proj_b_->forward(proj_input);
+        a = in_proj_a_->forward(proj_input);
+      }
+    }
+
+    if (use_quant_recurrence) {
+      auto [y_q, y_scale] =
+          bangc::gdn_recurrence_quant_forward(qkv,
+                                              z,
+                                              b,
+                                              a,
+                                              packed_weights_,
+                                              conv_cache,
+                                              ssm_cache,
+                                              logical_state_indices,
+                                              slots,
+                                              accepted,
+                                              initial,
+                                              o_proj_smooth,
+                                              decode_reads,
+                                              conflict_flag);
+      kernel::ScaledMatmulParams mm_params;
+      mm_params.a = y_q;
+      mm_params.b = o_proj_->weight();
+      mm_params.a_scale = y_scale;
+      mm_params.b_scale = *o_proj_weight_scale;
+      mm_params.output_dtype = proj_input.scalar_type();
+      mm_params.a_quant_bit_size = 8;
+      mm_params.beta = 0.0;
+      torch::Tensor output = kernel::scaled_matmul(mm_params);
+      if (tp_size_ > 1) {
+        output = parallel_state::reduce(output, tp_group_);
+      }
+      return {output, residual_out};
+    }
+
+    torch::Tensor y = bangc::gdn_recurrence_forward(qkv,
+                                                    z,
+                                                    b,
+                                                    a,
+                                                    packed_weights_,
+                                                    conv_cache,
+                                                    ssm_cache,
+                                                    logical_state_indices,
+                                                    slots,
+                                                    starts,
+                                                    accepted,
+                                                    initial,
+                                                    phase,
+                                                    fixed_query,
+                                                    std::nullopt,
+                                                    decode_reads);
+    torch::Tensor output;
+    if (o_proj_weight_scale.has_value() && !o_proj_->bias().has_value() &&
+        bangc::supports_w8a8_fused_linear(
+            y, o_proj_->weight(), *o_proj_weight_scale, o_proj_smooth)) {
+      output = bangc::w8a8_fused_linear_forward(
+          y, o_proj_->weight(), *o_proj_weight_scale, o_proj_smooth);
+      if (tp_size_ > 1) {
+        output = parallel_state::reduce(output, tp_group_);
+      }
+    } else {
+      output = o_proj_->forward(y);
+    }
+    return {output, residual_out};
   }
 
   auto [output, residual_out] = bangc::gdn_comm_forward(hidden_states,

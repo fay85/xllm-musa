@@ -27,6 +27,7 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "kernels/mlu/bangc/include/qwen_moe_decode.h"
 #include "kernels/mlu/bangc/torch_api/tensor_checks.h"
 
 namespace xllm::kernel::mlu::bangc {
@@ -1701,6 +1702,100 @@ TEST(BangcMegaMoeTest, MegaGateDispatchA2A) {
       torch::equal(g1.combine_idx.cpu(), torch::tensor({0, 1}, torch::kInt32)));
   EXPECT_EQ(g1.token_count.sum().item<int64_t>(), 2);
   EXPECT_EQ(g1.token_count.max().item<int64_t>(), 1);
+}
+
+TEST(BangcMegaMoeTest, QwenMoeQuantExpandNonZeroEpRank) {
+  const torch::Device dev = mlu_device();
+  if (!detail::supports_mtp592_union8(dev)) {
+    GTEST_SKIP() << "Requires MLU590 (mtp_592) with >= 8 clusters";
+  }
+  torch::manual_seed(20261222);
+  constexpr int32_t kExperts = 256, kLocal = 128, kStart = 128, kTopK = 8,
+                    kHidden = 2048;
+  const auto opts = torch::TensorOptions().device(dev);
+  const torch::Tensor smooth =
+      (torch::rand({kHidden}, opts.dtype(torch::kFloat32)) + 0.5f).contiguous();
+  for (const int32_t rows : {64, 96}) {
+    SCOPED_TRACE(::testing::Message() << "rows=" << rows);
+    ASSERT_TRUE(supports_qwen_moe_quant_expand(
+        rows, kExperts, kLocal, kTopK, kHidden, /*ep_size=*/2, dev.index()));
+    const int32_t total = rows * kTopK, padded = ((total + 63) / 64) * 64;
+    std::vector<int32_t> id_host(total), ref_counts(kExperts, 0),
+        ref_prefix(kExperts + 1, 0);
+    for (int32_t t = 0; t < rows; ++t) {
+      for (int32_t k = 0; k < kTopK; ++k) {
+        const int32_t eid = (k < 6) ? (kStart + ((t * 7 + k * 13) % kLocal))
+                                    : ((t * 5 + k * 11) % kStart);
+        id_host[t * kTopK + k] = eid;
+        ++ref_counts[eid];
+      }
+    }
+    for (int32_t e = 0; e < kExperts; ++e) {
+      ref_prefix[e + 1] = ref_prefix[e] + ref_counts[e];
+    }
+    std::vector<int32_t> cursor = ref_prefix, ref_combine(total);
+    for (int32_t r = 0; r < total; ++r) {
+      ref_combine[r] = cursor[id_host[r]]++;
+    }
+    const torch::Tensor ids =
+        torch::tensor(id_host, torch::kInt32).reshape({rows, kTopK}).to(dev);
+    const torch::Tensor x =
+        (torch::randn({rows, kHidden}, torch::kFloat32) * 0.5f)
+            .to(opts.dtype(torch::kBFloat16));
+    torch::Tensor combine =
+        torch::empty({rows, kTopK}, opts.dtype(torch::kInt32));
+    torch::Tensor counts = torch::empty({kExperts}, opts.dtype(torch::kInt32));
+    torch::Tensor prefix =
+        torch::empty({kExperts + 1}, opts.dtype(torch::kInt32));
+    torch::Tensor exp_q =
+        torch::empty({total, kHidden}, opts.dtype(torch::kInt8));
+    torch::Tensor exp_sc =
+        torch::empty({padded + 128}, opts.dtype(torch::kFloat32));
+    ASSERT_TRUE(try_qwen_moe_quant_expand(torch_mlu::getCurMLUStream(),
+                                          ids.data_ptr<int32_t>(),
+                                          x.data_ptr(),
+                                          smooth.data_ptr<float>(),
+                                          combine.data_ptr<int32_t>(),
+                                          counts.data_ptr<int32_t>(),
+                                          prefix.data_ptr<int32_t>(),
+                                          exp_q.data_ptr(),
+                                          exp_sc.data_ptr<float>(),
+                                          rows,
+                                          kExperts,
+                                          kLocal,
+                                          kStart));
+    ASSERT_EQ(cnrtQueueSync(torch_mlu::getCurMLUStream()), cnrtSuccess);
+    EXPECT_TRUE(
+        torch::equal(counts.cpu(), torch::tensor(ref_counts, torch::kInt32)));
+    EXPECT_TRUE(
+        torch::equal(prefix.cpu(), torch::tensor(ref_prefix, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(combine.cpu().flatten(),
+                             torch::tensor(ref_combine, torch::kInt32)));
+    const torch::Tensor x_sm =
+        x.cpu().to(torch::kFloat32) * smooth.cpu().unsqueeze(0);
+    const torch::Tensor ref_sc =
+        std::get<0>(x_sm.abs().max(/*dim=*/1)) / 127.0f;
+    const torch::Tensor ref_xq = torch::round(x_sm / ref_sc.unsqueeze(1))
+                                     .clamp(-127.0f, 127.0f)
+                                     .to(torch::kInt8);
+    const torch::Tensor got_q = exp_q.cpu(), got_sc = exp_sc.cpu();
+    const int32_t base = ref_prefix[kStart];
+    if (rows == 96) {
+      ASSERT_GT(ref_prefix[kStart + kLocal] - base, 512);
+    }
+    for (int32_t r = 0; r < total; ++r) {
+      if (id_host[r] < kStart || id_host[r] >= kStart + kLocal) {
+        continue;
+      }
+      const int32_t li = ref_combine[r] - base, t = r / kTopK;
+      EXPECT_NEAR(got_sc[li].item<float>(), ref_sc[t].item<float>(), 1e-4f);
+      EXPECT_LE((got_q[li].to(torch::kInt32) - ref_xq[t].to(torch::kInt32))
+                    .abs()
+                    .max()
+                    .item<int32_t>(),
+                1);
+    }
+  }
 }
 
 }  // namespace

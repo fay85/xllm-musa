@@ -77,14 +77,18 @@ class MluDenseMLPImpl final : public torch::nn::Module {
  private:
   torch::Tensor forward_clamped_shared(torch::Tensor gate_up);
   void load_down_proj(const StateDict& state_dict);
+  void capture_ct_gate_up_scales(const StateDict& state_dict,
+                                 const std::vector<std::string>& gate_up_name);
 
   bool is_gated_;
   int64_t intermediate_size_;
   ProcessGroup* process_group_;
+  torch::Device device_ = torch::kCPU;
   LoRAColumnParallelLinear gate_up_proj_{nullptr};
   LoRARowParallelLinear down_proj_{nullptr};
   Activation act_{nullptr};
   bool is_smoothquant_;
+  bool capture_ct_scales_ = false;
   RowParallelLinear shared_down_proj_{nullptr};
   std::optional<float> clamp_limit_;
   bool apply_fc1_sequence_parallel_ = true;
@@ -92,6 +96,12 @@ class MluDenseMLPImpl final : public torch::nn::Module {
   // a partial fused load reports the exact missing projection.
   bool gate_proj_weight_seen_ = false;
   bool up_proj_weight_seen_ = false;
+  // Cached replicated compressed-tensors weight_scale tensors for world_size=1
+  // shared_expert_weights() without widening common LoRA Linear interfaces.
+  torch::Tensor ct_gate_scale_;
+  torch::Tensor ct_up_scale_;
+  torch::Tensor ct_gate_up_scale_;
+  torch::Tensor ct_down_scale_;
 };
 TORCH_MODULE(MluDenseMLP);
 

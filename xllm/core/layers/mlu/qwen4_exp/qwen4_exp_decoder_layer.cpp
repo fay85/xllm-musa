@@ -12,7 +12,6 @@ limitations under the License.
 #include "core/layers/mlu/qwen4_exp/qwen4_exp_decoder_layer.h"
 
 #include "core/framework/config/eplb_config.h"
-#include "core/kernels/mlu/bangc/include/qwen_gr.h"
 #include "core/layers/common/dp_utils.h"
 #include "core/layers/mlu/qwen4_exp/qwen4_exp_ops.h"
 namespace xllm::layer {
@@ -34,10 +33,16 @@ Qwen4ExpDecoderLayerImpl::Qwen4ExpDecoderLayerImpl(const ModelContext& context,
   CHECK_NE(EPLBConfig::get_instance().expert_parallel_degree(), 2)
       << "Qwen4Exp initial implementation uses TP MoE; deep EP is not enabled.";
   const auto& streams = context.stream_registry();
+  const std::string layer_prefix =
+      (args_.model_type() == "qwen4_exp_mtp" ? "mtp.layers."
+                                             : "model.language_model.layers.") +
+      std::to_string(layer_id);
   moe_ = register_module(
       "mlp",
       Qwen3_5FusedMoE(args_,
-                      FusedMoEArgs{.is_gated = true},
+                      FusedMoEArgs{.is_gated = true,
+                                   .module_prefix = layer_prefix + ".mlp",
+                                   .enable_mega_moe = true},
                       context.get_quant_args(),
                       context.get_parallel_args(),
                       options_,
@@ -75,27 +80,20 @@ void Qwen4ExpDecoderLayerImpl::load_state_dict(const StateDict& dict) {
         name.starts_with("ple.")) {
       continue;
     }
+    CHECK(!name.ends_with(".weight_scale") && !name.ends_with(".qweight"))
+        << "Qwen4ExpDecoderLayer does not support quantized weight " << name;
     auto value = dict.get_tensor(name);
+    CHECK(value.is_floating_point())
+        << "Qwen4ExpDecoderLayer does not support quantized weight " << name
+        << " with dtype " << value.scalar_type();
     weights_[name] = value.to(options_).clone();
     if (name.ends_with("hc_norm.weight")) {
       norms_[name].load_weight(
           weights_.at(name), args_.hidden_size(), args_.rms_norm_eps());
     }
   }
-  // Check both keys after each relevant shard; Down and Inject may arrive
-  // separately.
   prepare_hc_bw(dict, "attn_hyper_connection.", attn_hc_bw_);
   prepare_hc_bw(dict, "mlp_hyper_connection.", mlp_hc_bw_);
-  if (kernel::mlu::bangc::is_valid(attn_hc_bw_)) {
-    attn_down_inject_ = torch::Tensor();
-  } else {
-    prepare_down_inject(dict, "attn_hyper_connection.", attn_down_inject_);
-  }
-  if (kernel::mlu::bangc::is_valid(mlp_hc_bw_)) {
-    mlp_down_inject_ = torch::Tensor();
-  } else {
-    prepare_down_inject(dict, "mlp_hyper_connection.", mlp_down_inject_);
-  }
 }
 
 void Qwen4ExpDecoderLayerImpl::prepare_hc_bw(
@@ -142,33 +140,12 @@ void Qwen4ExpDecoderLayerImpl::prepare_hc_bw(
   }
 }
 
-void Qwen4ExpDecoderLayerImpl::prepare_down_inject(const StateDict& dict,
-                                                   const std::string& prefix,
-                                                   torch::Tensor& packed) {
-  if (args_.hc_mult() != 4 || args_.hidden_size() != 2560) {
-    return;
-  }
-  const std::string down_key = prefix + "input_mix_weight_down.weight";
-  const std::string inject_key = prefix + "block_inject_weight.weight";
-  if ((!dict.has(down_key) && !dict.has(inject_key)) ||
-      !weights_.contains(down_key) || !weights_.contains(inject_key)) {
-    return;
-  }
-  auto& down = weights_.at(down_key);
-  auto& inject = weights_.at(inject_key);
-  packed = kernel::mlu::bangc::pack_gr_down_inject(down, inject);
-  if (packed.defined()) {
-    // Keep the individual row views without duplicating the stored weights.
-    down = packed.narrow(0, 0, down.size(0));
-    inject = packed.narrow(0, down.size(0), inject.size(0));
-  }
-}
 void Qwen4ExpDecoderLayerImpl::verify_loaded_weights(
     const std::string& prefix) const {
   moe_->verify_loaded_weights();
-  for (const std::string& name : {"experts.gate_up_proj",
-                                  "experts.down_proj",
-                                  "gate.weight",
+  moe_->verify_shared_weights(prefix + "mlp.shared_expert.");
+  CHECK(moe_->are_experts_loaded()) << prefix << "mlp.experts";
+  for (const std::string& name : {"gate.weight",
                                   "shared_expert.gate_proj.weight",
                                   "shared_expert.up_proj.weight",
                                   "shared_expert.down_proj.weight",
@@ -200,16 +177,14 @@ void Qwen4ExpDecoderLayerImpl::verify_loaded_weights(
 }
 std::tuple<torch::Tensor, torch::Tensor> Qwen4ExpDecoderLayerImpl::read(
     const torch::Tensor& x,
-    const std::string& prefix,
-    const torch::Tensor& packed) const {
+    const std::string& prefix) const {
   return qwen4_exp::read_residual(
       x,
       norms_.at(prefix + "hc_norm.weight"),
       weights_.at(prefix + "input_mix_weight_down.weight"),
       weights_.at(prefix + "input_mix_weight_up.weight"),
       weights_.at(prefix + "block_inject_weight.weight"),
-      args_.hc_mult(),
-      packed);
+      args_.hc_mult());
 }
 torch::Tensor Qwen4ExpDecoderLayerImpl::forward(
     torch::Tensor x,
@@ -221,7 +196,6 @@ torch::Tensor Qwen4ExpDecoderLayerImpl::forward(
     const ModelInputParams& params,
     Qwen4ExpPLEImpl::DecodeState* ple_state,
     const prefill_cp::Context* cp,
-    qwen4_exp::QsaM34StepState* qsa_m34_state,
     kernel::mlu::bangc::GdnDecodePlan* gdn_plan) {
   // Idle DP shards must join MoE collectives without reading or writing
   // request caches. Their dummy rows are discarded by the worker.
@@ -234,21 +208,20 @@ torch::Tensor Qwen4ExpDecoderLayerImpl::forward(
     auto [attn_input, attn_inject] =
         kernel::mlu::bangc::is_valid(attn_hc_bw_)
             ? kernel::mlu::bangc::qwen4_hc_bw_ready(x, attn_hc_bw_)
-            : read(x, "attn_hyper_connection.", attn_down_inject_);
+            : read(x, "attn_hyper_connection.");
     auto attended =
         gdn_
             ? (cp != nullptr
                    ? gdn_->forward_pcp(attn_input, metadata, cache, params, *cp)
                    : gdn_->forward(
                          attn_input, metadata, cache, params, gdn_plan))
-            : qsa_->forward(
-                  attn_input, cos, sin, cache, params, cp, qsa_m34_state);
+            : qsa_->forward(attn_input, cos, sin, cache, params, cp);
     x = qwen4_exp::write_residual(x, attended, attn_inject, args_.hc_mult());
   }
   auto [input, inject] =
       kernel::mlu::bangc::is_valid(mlp_hc_bw_)
           ? kernel::mlu::bangc::qwen4_hc_bw_ready(x, mlp_hc_bw_)
-          : read(x, "mlp_hyper_connection.", mlp_down_inject_);
+          : read(x, "mlp_hyper_connection.");
   const bool gather_dp =
       need_dp_moe_gather(parallel_args_, /*enable_moe_all2all=*/false);
   if (gather_dp) {
@@ -284,7 +257,6 @@ Qwen4ExpDecoderLayerImpl::forward_hc_bw(
     KVCache& cache,
     const ModelInputParams& params,
     Qwen4ExpPLEImpl::DecodeState* ple_state,
-    qwen4_exp::QsaM34StepState* qsa_m34_state,
     kernel::mlu::bangc::GdnDecodePlan* gdn_plan) {
   CHECK_GT(params.meta.num_sequences, 0);
   if (!precomputed_attn_input.defined()) {
@@ -302,8 +274,7 @@ Qwen4ExpDecoderLayerImpl::forward_hc_bw(
                            sin,
                            cache,
                            params,
-                           /*cp=*/nullptr,
-                           qsa_m34_state);
+                           /*cp=*/nullptr);
   auto [x_mid, input, inject] = kernel::mlu::bangc::qwen4_hc_bw_regular(
       x, attended, precomputed_attn_inject, mlp_hc_bw_);
   const bool gather_dp =

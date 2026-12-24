@@ -26,7 +26,6 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "kernels/mlu/bangc/include/qwen_flash_next.h"
 #include "kernels/mlu/bangc/include/qwen_qsa_pool_score.h"
 #include "kernels/mlu/kpool.h"
 #include "platform/platform.h"

@@ -45,6 +45,7 @@ MluDenseMLPImpl::MluDenseMLPImpl(int64_t hidden_size,
     : is_gated_(is_gated),
       intermediate_size_(intermediate_size),
       process_group_(process_group),
+      device_(options.device()),
       apply_fc1_sequence_parallel_(apply_fc1_sequence_parallel) {
   // Check if using w8a8 smoothquant quantization
   is_smoothquant_ = quant_args.quant_method() == kQuantMethodSmoothquant;
@@ -53,6 +54,9 @@ MluDenseMLPImpl::MluDenseMLPImpl(int64_t hidden_size,
       xllm::has_effective_swiglu_limit(swiglu_limit)) {
     clamp_limit_ = static_cast<float>(swiglu_limit);
   }
+  capture_ct_scales_ = !is_smoothquant_ && !clamp_limit_ &&
+                       quant_args.is_compressed_tensors_w8a8_dynamic() &&
+                       (!process_group_ || process_group_->world_size() == 1);
   if (is_smoothquant_ &&
       (quant_args.bits() != 8 || !quant_args.activation_dynamic())) {
     LOG(FATAL) << "MluDenseMLP w8a8 mode only supports w8a8 smoothquant "
@@ -124,7 +128,6 @@ std::optional<MluDenseMLPImpl::SharedWeights>
 MluDenseMLPImpl::shared_expert_weights(bool quantized) const {
   if (!gate_up_proj_ || !down_proj_ || !gate_up_proj_->is_weight_loaded() ||
       !down_proj_->is_weight_loaded() || clamp_limit_ ||
-      is_smoothquant_ != quantized ||
       (process_group_ && process_group_->world_size() != 1)) {
     return std::nullopt;
   }
@@ -133,6 +136,15 @@ MluDenseMLPImpl::shared_expert_weights(bool quantized) const {
       std::any_of(ctx->adapter_ids->begin(),
                   ctx->adapter_ids->end(),
                   [](uint64_t id) { return id != 0; })) {
+    return std::nullopt;
+  }
+  const bool is_ct_w8a8 =
+      !is_smoothquant_ && ct_gate_up_scale_.defined() &&
+      ct_down_scale_.defined() && gate_up_proj_->uses_w8a8_dynamic_quant() &&
+      gate_up_proj_->weight().scalar_type() == torch::kInt8 &&
+      down_proj_->weight().scalar_type() == torch::kInt8;
+  const bool is_quantized = is_smoothquant_ || is_ct_w8a8;
+  if (is_quantized != quantized) {
     return std::nullopt;
   }
   SharedWeights weights{.gate_up = gate_up_proj_->weight(),
@@ -145,10 +157,27 @@ MluDenseMLPImpl::shared_expert_weights(bool quantized) const {
     }
   }
   if (quantized) {
-    weights.gate_up_scale = gate_up_proj_->per_channel_scale();
-    weights.down_scale = down_proj_->per_channel_scale();
+    weights.gate_up_scale =
+        is_ct_w8a8 ? ct_gate_up_scale_ : gate_up_proj_->per_channel_scale();
+    weights.down_scale =
+        is_ct_w8a8 ? ct_down_scale_ : down_proj_->per_channel_scale();
     weights.input_smooth = gate_up_proj_->smooth();
     weights.act_smooth = down_proj_->smooth();
+    if (!weights.gate_up_scale.has_value() ||
+        !weights.gate_up_scale->defined() ||
+        weights.gate_up_scale->scalar_type() != torch::kFloat32 ||
+        !weights.gate_up_scale->is_contiguous() ||
+        weights.gate_up_scale->dim() != 1 ||
+        weights.gate_up_scale->size(0) != weights.gate_up.size(0) ||
+        !weights.down_scale.has_value() || !weights.down_scale->defined() ||
+        weights.down_scale->scalar_type() != torch::kFloat32 ||
+        !weights.down_scale->is_contiguous() ||
+        weights.down_scale->dim() != 1 ||
+        weights.down_scale->size(0) != weights.down.size(0) ||
+        !weights.input_smooth.has_value() || !weights.input_smooth->defined() ||
+        !weights.act_smooth.has_value() || !weights.act_smooth->defined()) {
+      return std::nullopt;
+    }
   }
   return weights;
 }
@@ -227,7 +256,43 @@ torch::Tensor MluDenseMLPImpl::forward_clamped_shared(torch::Tensor gate_up) {
   return shared_down_proj_->forward(activated);
 }
 
+void MluDenseMLPImpl::capture_ct_gate_up_scales(
+    const StateDict& state_dict,
+    const std::vector<std::string>& gate_up_name) {
+  if (!capture_ct_scales_) {
+    return;
+  }
+  auto load_scale = [&](const std::string& key) {
+    return state_dict.get_tensor(key)
+        .to(device_, torch::kFloat32)
+        .reshape({-1})
+        .contiguous();
+  };
+  if (is_gated_) {
+    if (state_dict.has(gate_up_name[0] + "weight_scale")) {
+      ct_gate_scale_ = load_scale(gate_up_name[0] + "weight_scale");
+    }
+    if (state_dict.has(gate_up_name[1] + "weight_scale")) {
+      ct_up_scale_ = load_scale(gate_up_name[1] + "weight_scale");
+    }
+    if (ct_gate_scale_.defined() && ct_up_scale_.defined()) {
+      ct_gate_up_scale_ =
+          torch::cat({ct_gate_scale_, ct_up_scale_}, /*dim=*/0).contiguous();
+      ct_gate_scale_ = torch::Tensor();
+      ct_up_scale_ = torch::Tensor();
+    }
+  } else if (state_dict.has(gate_up_name[0] + "weight_scale")) {
+    ct_gate_up_scale_ = load_scale(gate_up_name[0] + "weight_scale");
+  }
+}
+
 void MluDenseMLPImpl::load_down_proj(const StateDict& state_dict) {
+  if (capture_ct_scales_ && state_dict.has("weight_scale")) {
+    ct_down_scale_ = state_dict.get_tensor("weight_scale")
+                         .to(device_, torch::kFloat32)
+                         .reshape({-1})
+                         .contiguous();
+  }
   if (shared_down_proj_) {
     shared_down_proj_->load_state_dict(state_dict);
   } else {
@@ -240,6 +305,7 @@ void MluDenseMLPImpl::load_state_dict(const StateDict& state_dict) {
       gate_proj_weight_seen_ || state_dict.has("gate_proj.weight");
   up_proj_weight_seen_ =
       up_proj_weight_seen_ || state_dict.has("up_proj.weight");
+  capture_ct_gate_up_scales(state_dict, {"gate_proj.", "up_proj."});
   gate_up_proj_->load_state_dict(state_dict, {"gate_proj.", "up_proj."});
   load_down_proj(state_dict.get_dict_with_prefix("down_proj."));
 }
@@ -254,11 +320,13 @@ void MluDenseMLPImpl::load_state_dict(
         gate_proj_weight_seen_ || state_dict.has(gate_up_name[0] + "weight");
     up_proj_weight_seen_ =
         up_proj_weight_seen_ || state_dict.has(gate_up_name[1] + "weight");
+    capture_ct_gate_up_scales(state_dict, gate_up_name);
     gate_up_proj_->load_state_dict(state_dict, gate_up_name);
   } else {
     CHECK_EQ(gate_up_name.size(), 1);
     up_proj_weight_seen_ =
         up_proj_weight_seen_ || state_dict.has(gate_up_name[0] + "weight");
+    capture_ct_gate_up_scales(state_dict, gate_up_name);
     gate_up_proj_->load_state_dict(
         state_dict.get_dict_with_prefix(gate_up_name[0]));
   }

@@ -13,7 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "common_592.mluh"
+#include "kernels/mlu/bangc/src/mega_moe/common.h"
+#include "kernels/mlu/bangc/src/mega_moe/common_592.mluh"
 
 namespace xllm66 {
 
@@ -22,31 +23,32 @@ __nram__ int8_t g_nram[448 * 1024];
 __wram__ int8_t g_wram[512 * 1024];
 __mlu_shared__ int8_t g_sram[1984 * 1024];
 
+constexpr int32_t kVarDecode = 1;
+constexpr int32_t kVarDecodeBatch = 2;
+constexpr int32_t kMaxFastDecodeT = 96;
 
-constexpr int kVarDecode = 1;
-
-__mlu_func__ inline void argmax_f32_gpr(
-    const float* ptr, int n, float& out_val, uint32_t& out_idx) {
-  __asm__ volatile(
-      "argmax.nram.f32 %0, %1, [%2], %3;\n\t"
-      : "=r"(out_val), "=r"(out_idx)
-      : "r"(ptr), "r"(n)
-      : "memory");
+__mlu_func__ inline void argmax_f32_gpr(const float* ptr,
+                                        int n,
+                                        float& out_val,
+                                        uint32_t& out_idx) {
+  __asm__ volatile("argmax.nram.f32 %0, %1, [%2], %3;\n\t"
+                   : "=r"(out_val), "=r"(out_idx)
+                   : "r"(ptr), "r"(n)
+                   : "memory");
 }
 
-__mlu_func__ inline void argmax_val_f32_gpr(
-    const float* ptr, int n, float& out_val) {
-  __asm__ volatile(
-      "argmax.value.nram.f32 %0, [%1], %2;\n\t"
-      : "=r"(out_val)
-      : "r"(ptr), "r"(n)
-      : "memory");
+__mlu_func__ inline void argmax_val_f32_gpr(const float* ptr,
+                                            int n,
+                                            float& out_val) {
+  __asm__ volatile("argmax.value.nram.f32 %0, [%1], %2;\n\t"
+                   : "=r"(out_val)
+                   : "r"(ptr), "r"(n)
+                   : "memory");
 }
 
-
-
-// Shared decode Stage-2 token frontend: load split-K logits, optional 1D-smooth quantize
-// (or BF16 copy into n_wire), reduce logits, score (sigmoid/softmax), and TopK into rw_out/eid_out.
+// Shared decode Stage-2 token frontend: load split-K logits, optional 1D-smooth
+// quantize (or BF16 copy into n_wire), reduce logits, score (sigmoid/softmax),
+// and TopK into rw_out/eid_out.
 template <int QCfg, int SMCfg>
 __mlu_func__ inline void decode_gate_token_frontend(
     const float* ws_logits_split,
@@ -87,12 +89,18 @@ __mlu_func__ inline void decode_gate_token_frontend(
   float* n_tmpmax = reinterpret_cast<float*>(g_nram + 32 * 1024);
 
   if (k_splits > 1) {
-    __memcpy_async(n_parts, ws_logits_split + static_cast<int64_t>(t) * E,
-                   E * sizeof(float), GDRAM2NRAM,
-                   E * sizeof(float), static_cast<int64_t>(T_local) * E * sizeof(float), k_splits - 1);
+    __memcpy_async(n_parts,
+                   ws_logits_split + static_cast<int64_t>(t) * E,
+                   E * sizeof(float),
+                   GDRAM2NRAM,
+                   E * sizeof(float),
+                   static_cast<int64_t>(T_local) * E * sizeof(float),
+                   k_splits - 1);
   } else {
-    __memcpy_async(n_parts, ws_logits_split + static_cast<int64_t>(t) * E,
-                   E * sizeof(float), GDRAM2NRAM);
+    __memcpy_async(n_parts,
+                   ws_logits_split + static_cast<int64_t>(t) * E,
+                   E * sizeof(float),
+                   GDRAM2NRAM);
   }
   if constexpr (has_bias) {
     __memcpy_async(n_bias, s_bias, E * sizeof(float), SRAM2NRAM);
@@ -197,29 +205,27 @@ __mlu_func__ inline void decode_gate_token_frontend(
 }
 
 template <int Variant, int QCfg, int SMCfg>
-__mlu_global__ void mega_gate_union8_kernel(
-    const bfloat16_t* x_local,
-    const bfloat16_t* gate_w,
-    const float* score_bias,
-    const float* input_smooth,
-    float* packed_out,
-    float* direct_rw,
-    int32_t* direct_eid,
-    float* ws_logits_split,
-    int T_local,
-    int T_pad,
-    int D,
-    int E,
-    int K,
-    int scoring_mode_rt,
-    int norm_topk,
-    float route_scale,
-    int quantized_rt,
-    int hidden_words,
-    int wire_cols) {
+__mlu_global__ void mega_gate_union8_kernel(const bfloat16_t* x_local,
+                                            const bfloat16_t* gate_w,
+                                            const float* score_bias,
+                                            const float* input_smooth,
+                                            float* packed_out,
+                                            float* direct_rw,
+                                            int32_t* direct_eid,
+                                            float* ws_logits_split,
+                                            int T_local,
+                                            int T_pad,
+                                            int D,
+                                            int E,
+                                            int K,
+                                            int scoring_mode_rt,
+                                            int norm_topk,
+                                            float route_scale,
+                                            int quantized_rt,
+                                            int hidden_words,
+                                            int wire_cols) {
   const uint32_t tid = static_cast<uint32_t>(taskId);
   const uint32_t tdim = static_cast<uint32_t>(taskDim);
-
 
   const int tail_rows = T_pad - T_local;
   const uint32_t u_E = static_cast<uint32_t>(E);
@@ -263,24 +269,39 @@ __mlu_global__ void mega_gate_union8_kernel(
     float* n_sm = reinterpret_cast<float*>(g_nram + 76 * 1024);
     bfloat16_t* w_b = reinterpret_cast<bfloat16_t*>(g_wram);
 
-    __memcpy_async(n_x, x_local + ks * k_chunk,
-                   k_chunk * sizeof(bfloat16_t), GDRAM2NRAM,
-                   k_chunk * sizeof(bfloat16_t), D * sizeof(bfloat16_t), T_local - 1);
+    __memcpy_async(n_x,
+                   x_local + ks * k_chunk,
+                   k_chunk * sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   k_chunk * sizeof(bfloat16_t),
+                   D * sizeof(bfloat16_t),
+                   T_local - 1);
     load_wram_map16_gdram_async(
-        w_b, gate_w + static_cast<int64_t>(eb * 64) * D + ks * k_chunk,
-        64, k_chunk * sizeof(bfloat16_t), D * sizeof(bfloat16_t));
+        w_b,
+        gate_w + static_cast<int64_t>(eb * 64) * D + ks * k_chunk,
+        64,
+        k_chunk * sizeof(bfloat16_t),
+        D * sizeof(bfloat16_t));
     __sync();
 
     __bang_matmul(n_part, n_x, w_b, T_local, k_chunk, 64);
     if (direct_rw == nullptr && static_cast<int>(tid) < T_local) {
-      __memcpy_async(n_xrow, x_local + static_cast<int64_t>(tid) * D,
-                     D * sizeof(bfloat16_t), GDRAM2NRAM);
+      __memcpy_async(n_xrow,
+                     x_local + static_cast<int64_t>(tid) * D,
+                     D * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
     }
     __sync_compute();
 
-    float* ws_dst = ws_logits_split + static_cast<int64_t>(ks * T_local) * E + eb * 64;
-    __memcpy(ws_dst, n_part, 64 * sizeof(float), NRAM2GDRAM,
-             E * sizeof(float), 64 * sizeof(float), T_local - 1);
+    float* ws_dst =
+        ws_logits_split + static_cast<int64_t>(ks * T_local) * E + eb * 64;
+    __memcpy(ws_dst,
+             n_part,
+             64 * sizeof(float),
+             NRAM2GDRAM,
+             E * sizeof(float),
+             64 * sizeof(float),
+             T_local - 1);
     __sync_io();
 
     __sync_all();
@@ -293,26 +314,53 @@ __mlu_global__ void mega_gate_union8_kernel(
       float* n_qabs = reinterpret_cast<float*>(g_nram + 128 * 1024);
       float* rw_out = nullptr;
       int32_t* eid_out = nullptr;
-      decode_gate_token_frontend<QCfg, SMCfg>(
-          ws_logits_split, s_bias, s_sm, input_smooth, n_xrow, n_bias, n_sm,
-          n_wire, n_xf32, n_qwork, n_qabs, t, T_local, D, E, K, k_splits, n_eblocks,
-          norm_topk, route_scale, direct_rw == nullptr, true, hidden_words, rw_out, eid_out);
+      decode_gate_token_frontend<QCfg, SMCfg>(ws_logits_split,
+                                              s_bias,
+                                              s_sm,
+                                              input_smooth,
+                                              n_xrow,
+                                              n_bias,
+                                              n_sm,
+                                              n_wire,
+                                              n_xf32,
+                                              n_qwork,
+                                              n_qabs,
+                                              t,
+                                              T_local,
+                                              D,
+                                              E,
+                                              K,
+                                              k_splits,
+                                              n_eblocks,
+                                              norm_topk,
+                                              route_scale,
+                                              direct_rw == nullptr,
+                                              true,
+                                              hidden_words,
+                                              rw_out,
+                                              eid_out);
       if (direct_rw != nullptr) {
         __memcpy(direct_rw + t * K, rw_out, K * sizeof(float), NRAM2GDRAM);
         __memcpy(direct_eid + t * K, eid_out, K * sizeof(int32_t), NRAM2GDRAM);
         return;
       }
       __memcpy(packed_out + static_cast<int64_t>(t) * wire_cols,
-               n_wire, wire_cols * sizeof(float), NRAM2GDRAM);
+               n_wire,
+               wire_cols * sizeof(float),
+               NRAM2GDRAM);
 
       if (tail_rows > 0 && T_local == static_cast<int>(tdim)) {
         float* zrow = reinterpret_cast<float*>(g_nram + 152 * 1024);
         int zlen = (wire_cols + 63) & ~63;
         __bang_write_value(zrow, zlen, 0.0f);
         __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
-        for (int r = static_cast<int>(tid); r < tail_rows; r += static_cast<int>(tdim)) {
-          __memcpy_async(packed_out + static_cast<int64_t>(T_local + r) * wire_cols,
-                         zrow, wire_cols * sizeof(float), NRAM2GDRAM);
+        for (int r = static_cast<int>(tid); r < tail_rows;
+             r += static_cast<int>(tdim)) {
+          __memcpy_async(
+              packed_out + static_cast<int64_t>(T_local + r) * wire_cols,
+              zrow,
+              wire_cols * sizeof(float),
+              NRAM2GDRAM);
         }
         __sync_io();
       }
@@ -324,38 +372,558 @@ __mlu_global__ void mega_gate_union8_kernel(
       __bang_write_value(zrow, zlen, 0.0f);
       __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
       for (int r = helper_id; r < tail_rows; r += n_helpers) {
-        __memcpy_async(packed_out + static_cast<int64_t>(T_local + r) * wire_cols,
-                       zrow, wire_cols * sizeof(float), NRAM2GDRAM);
+        __memcpy_async(
+            packed_out + static_cast<int64_t>(T_local + r) * wire_cols,
+            zrow,
+            wire_cols * sizeof(float),
+            NRAM2GDRAM);
       }
       __sync_io();
     }
     return;
   }
+
+  // ---------------- Path B: Decode Batch (32 < T_local <= 96) ----------------
+  // 1.0x gate_w HBM across all 32 IPUs + cluster-SRAM 4-way split-K reduction +
+  // 100% vectorized SIMD Top-K/Exp/Norm/Pack + cluster-coalesced direct store.
+  if constexpr (Variant == kVarDecodeBatch) {
+    constexpr bool quantized = (QCfg != 0);
+    constexpr int32_t scoring_mode = (SMCfg > 0) ? 1 : 0;
+    constexpr bool has_bias = (SMCfg == 2);
+    constexpr bool use_mpu = quantized || has_bias;
+
+    float* s_sm = reinterpret_cast<float*>(g_sram + 128 * 1024);
+    float* s_bias = reinterpret_cast<float*>(g_sram + 144 * 1024);
+    if (__is_mpu()) {
+      if constexpr (use_mpu) {
+        if constexpr (quantized) {
+          if (input_smooth != nullptr) {
+            __memcpy_async(s_sm, input_smooth, D * sizeof(float), GDRAM2SRAM);
+          }
+        }
+        if constexpr (has_bias) {
+          __memcpy_async(s_bias, score_bias, E * sizeof(float), GDRAM2SRAM);
+        }
+        __sync_io();
+        __sync_all();
+      }
+      return;
+    }
+
+    const uint32_t cid = static_cast<uint32_t>(clusterId);
+    const uint32_t lid = static_cast<uint32_t>(coreId);
+    const uint32_t tid = (cid << 2) | (lid & 3u);
+    const uint32_t tdim = 32u;
+
+    const uint32_t k_splits_u = tdim / n_eblocks_u;
+    const uint32_t k_chunk_u = u_D / k_splits_u;
+    const int32_t k_splits = static_cast<int32_t>(k_splits_u);
+    const int32_t k_chunk = static_cast<int32_t>(k_chunk_u);
+    // 1 (E=512), 2 (E=256), 4 (E=128), 8 (E=64)
+    const int32_t k_groups = k_splits >> 2;
+
+    const int32_t eb = static_cast<int32_t>(cid % n_eblocks_u);
+    const int32_t kg = static_cast<int32_t>(cid / n_eblocks_u);
+    const int32_t ks = (kg << 2) | static_cast<int32_t>(lid);
+
+    // Contiguous token range owned by this IPU in Phase 2 (my_cnt in 1..3).
+    const uint32_t t_base = static_cast<uint32_t>(T_local) >> 5;
+    const uint32_t t_rem = static_cast<uint32_t>(T_local) & 31u;
+    const int32_t my_cnt =
+        static_cast<int32_t>(t_base + (tid < t_rem ? 1u : 0u));
+    const int32_t t_begin =
+        static_cast<int32_t>(tid * t_base + (tid < t_rem ? tid : t_rem));
+
+    bfloat16_t* n_x = reinterpret_cast<bfloat16_t*>(g_nram);
+    float* n_part = reinterpret_cast<float*>(g_nram + 256 * 1024);
+    bfloat16_t* n_xrows = reinterpret_cast<bfloat16_t*>(g_nram + 384 * 1024);
+    float* n_bias = reinterpret_cast<float*>(g_nram + 416 * 1024);
+    float* n_sm = reinterpret_cast<float*>(g_nram + 420 * 1024);
+    bfloat16_t* w_b = reinterpret_cast<bfloat16_t*>(g_wram);
+
+    __memcpy_async(n_x,
+                   x_local + ks * k_chunk,
+                   k_chunk * sizeof(bfloat16_t),
+                   GDRAM2NRAM,
+                   k_chunk * sizeof(bfloat16_t),
+                   D * sizeof(bfloat16_t),
+                   T_local - 1);
+    load_wram_map16_gdram_async(
+        w_b,
+        gate_w + static_cast<int64_t>(eb * 64) * D + ks * k_chunk,
+        64,
+        k_chunk * sizeof(bfloat16_t),
+        D * sizeof(bfloat16_t));
+    __sync_io();
+
+    __bang_conv(n_part, n_x, w_b, k_chunk, T_local, 1, 1, 1, 1, 1, 64);
+    if (direct_rw == nullptr) {
+      __memcpy_async(n_xrows,
+                     x_local + static_cast<int64_t>(t_begin) * D,
+                     static_cast<size_t>(my_cnt) * D * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+    }
+    __sync_compute();
+
+    // Cluster-SRAM 4-way split-K reduction (each IPU keeps its own slice in
+    // n_part, reducing SRAM reads from 4 slices to 3 slices).
+    float* sram_part = reinterpret_cast<float*>(g_sram);
+    const int32_t p_elems = T_local * 64;
+    __memcpy_async(sram_part + static_cast<int64_t>(lid) * p_elems,
+                   n_part,
+                   static_cast<size_t>(p_elems) * sizeof(float),
+                   NRAM2SRAM);
+    __sync_move();
+    __sync_all_ipu_within_cluster();
+
+    const uint32_t r_base = static_cast<uint32_t>(T_local) >> 2;
+    const uint32_t r_rem = static_cast<uint32_t>(T_local) & 3u;
+    const int32_t mr = static_cast<int32_t>(r_base + (lid < r_rem ? 1u : 0u));
+    const int32_t r0 =
+        static_cast<int32_t>(lid * r_base + (lid < r_rem ? lid : r_rem));
+
+    const int32_t elems = mr * 64;
+    const int32_t slice_bytes =
+        (elems * static_cast<int32_t>(sizeof(float)) + 127) & ~127;
+    float* s0 = reinterpret_cast<float*>(g_nram);
+    float* s1 = reinterpret_cast<float*>(g_nram + slice_bytes);
+    float* s2 = reinterpret_cast<float*>(g_nram + 2 * slice_bytes);
+    float* own = n_part + static_cast<int64_t>(r0) * 64;
+
+    float* p[4];
+    float* slots[3] = {s0, s1, s2};
+    int32_t slot_idx = 0;
+    for (uint32_t c = 0; c < 4u; ++c) {
+      if (c == lid) {
+        p[c] = own;
+      } else {
+        p[c] = slots[slot_idx++];
+        __memcpy_async(p[c],
+                       sram_part + static_cast<int64_t>(c) * p_elems +
+                           static_cast<int64_t>(r0) * 64,
+                       static_cast<size_t>(elems) * sizeof(float),
+                       SRAM2NRAM);
+      }
+    }
+    __sync_move();
+
+    float* p_out = reinterpret_cast<float*>(g_nram + 3 * slice_bytes);
+    float* p_tmp = reinterpret_cast<float*>(g_nram + 4 * slice_bytes);
+    __bang_add(p_out, p[0], p[1], elems);
+    __bang_add(p_tmp, p[2], p[3], elems);
+    __bang_add(p_out, p_out, p_tmp, elems);
+
+    if (k_groups == 1) {
+      bfloat16_t* out_bf = reinterpret_cast<bfloat16_t*>(p_tmp);
+      __bang_float2bfloat16_rn(out_bf, p_out, elems);
+      __sync_compute();
+      bfloat16_t* ws_bf = reinterpret_cast<bfloat16_t*>(ws_logits_split) +
+                          static_cast<int64_t>(r0) * E + eb * 64;
+      __memcpy_async(ws_bf,
+                     out_bf,
+                     64 * sizeof(bfloat16_t),
+                     NRAM2GDRAM,
+                     E * sizeof(bfloat16_t),
+                     64 * sizeof(bfloat16_t),
+                     mr - 1);
+    } else {
+      __sync_compute();
+      float* ws_dst = ws_logits_split +
+                      static_cast<int64_t>(kg * T_local + r0) * E + eb * 64;
+      __memcpy_async(ws_dst,
+                     p_out,
+                     64 * sizeof(float),
+                     NRAM2GDRAM,
+                     E * sizeof(float),
+                     64 * sizeof(float),
+                     mr - 1);
+    }
+    __sync_io();
+
+    if constexpr (use_mpu) {
+      __sync_all();
+    } else {
+      __sync_all_ipu();
+    }
+
+    // ---------------- Phase 2 (Vectorized SIMD Top-K + Norm + Pack)
+    // ---------------- Strictly disjoint NRAM layout (< 384 KB, preserves
+    // n_xrows/n_bias/n_sm >= 384 KB):
+    //   [0, 8 KB)      : n_parts   [k_groups, my_cnt, E] f32 (<= 6 KB)
+    //   [8, 12 KB)     : n_bf      [my_cnt, E] bf16          (<= 3 KB)
+    //   [12, 20 KB)    : n_scores  [my_cnt, E] f32           (<= 6 KB)
+    //   [20, 28 KB)    : n_sel     [my_cnt, E] f32           (<= 6 KB)
+    //   [28, 36 KB)    : n_work    [my_cnt, E] f32           (<= 6 KB)
+    //   [36, 52 KB)    : nr_tp     [K * 16, 32] u16 / [K * 16, 16] f32 (<= 16
+    //   KB) [52, 68 KB)    : nr_t1     [32, K * 16] u16 / [16, K * 16] f32 (<=
+    //   16 KB) [68, 72 KB)    : nr_t2     [16, 2 * K] f32           (<= 2 KB)
+    //   [72, 76 KB)    : nr_sum64 / nr_inv64 / n_tmpmax
+    //   [80, 112 KB)   : n_wire    [my_cnt, wire_cols] f32   (<= 25 KB)
+    //   [112, 160 KB)  : n_xf32    [my_cnt, D] f32           (<= 48 KB)
+    //   [160, 208 KB)  : n_qwork   [my_cnt, D] f32           (<= 48 KB)
+    //   [208, 256 KB)  : n_qabs    [my_cnt, D] f32           (<= 48 KB)
+    //   [256, 272 KB)  : n_qi8     [my_cnt, D] i8            (<= 12 KB)
+    //   [272, 288 KB)  : n_cl_rw / n_cl_eid / zrow
+    float* n_parts = reinterpret_cast<float*>(g_nram);
+    bfloat16_t* n_bf = reinterpret_cast<bfloat16_t*>(g_nram + 8 * 1024);
+    float* n_scores = reinterpret_cast<float*>(g_nram + 12 * 1024);
+    float* n_sel = reinterpret_cast<float*>(g_nram + 20 * 1024);
+    float* n_work = reinterpret_cast<float*>(g_nram + 28 * 1024);
+    float* nr_tp = reinterpret_cast<float*>(g_nram + 36 * 1024);
+    float* nr_t1 = reinterpret_cast<float*>(g_nram + 52 * 1024);
+    float* nr_t2 = reinterpret_cast<float*>(g_nram + 68 * 1024);
+    float* nr_sum64 = reinterpret_cast<float*>(g_nram + 72 * 1024);
+    float* nr_inv64 = reinterpret_cast<float*>(g_nram + 72 * 1024 + 256);
+    float* n_tmpmax = reinterpret_cast<float*>(g_nram + 72 * 1024 + 512);
+    float* n_wire = reinterpret_cast<float*>(g_nram + 80 * 1024);
+    float* n_xf32 = reinterpret_cast<float*>(g_nram + 112 * 1024);
+    float* n_qwork = reinterpret_cast<float*>(g_nram + 160 * 1024);
+    float* n_qabs = reinterpret_cast<float*>(g_nram + 208 * 1024);
+    int8_t* n_qi8 = reinterpret_cast<int8_t*>(g_nram + 256 * 1024);
+
+    const int32_t total_e = my_cnt * E;
+    const int32_t total_d = my_cnt * D;
+    const int32_t wire_bytes = wire_cols * static_cast<int32_t>(sizeof(float));
+
+    // Issue logits GDRAM2NRAM first so input quantization / packing overlaps.
+    if (k_groups == 1) {
+      __memcpy_async(n_bf,
+                     reinterpret_cast<const bfloat16_t*>(ws_logits_split) +
+                         static_cast<int64_t>(t_begin) * E,
+                     static_cast<size_t>(total_e) * sizeof(bfloat16_t),
+                     GDRAM2NRAM);
+    } else {
+      __memcpy_async(n_parts,
+                     ws_logits_split + static_cast<int64_t>(t_begin) * E,
+                     static_cast<size_t>(total_e) * sizeof(float),
+                     GDRAM2NRAM,
+                     static_cast<size_t>(total_e) * sizeof(float),
+                     static_cast<int64_t>(T_local) * E * sizeof(float),
+                     k_groups - 1);
+    }
+
+    if constexpr (has_bias) {
+      __memcpy_async(n_bias, s_bias, E * sizeof(float), SRAM2NRAM);
+    }
+    if constexpr (quantized) {
+      if (input_smooth != nullptr) {
+        __memcpy_async(n_sm, s_sm, D * sizeof(float), SRAM2NRAM);
+      }
+      __bang_bfloat162float(n_xf32, n_xrows, total_d);
+      if (input_smooth != nullptr) {
+        __sync_move();
+      }
+      float* q_src = n_xf32;
+      if (input_smooth != nullptr) {
+        __bang_cycle_mul(n_qwork, n_xf32, n_sm, total_d, D);
+        q_src = n_qwork;
+      }
+      __bang_abs(n_qabs, q_src, total_d);
+      for (int32_t r = 0; r < my_cnt; ++r) {
+        float max_abs = 0.0f;
+        argmax_val_f32_gpr(n_qabs + r * D, D, max_abs);
+        float scale = (max_abs > 0.0f) ? (max_abs * (1.0f / 127.0f)) : 1.0f;
+        float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+        __bang_mul_scalar(n_qwork + r * D, q_src + r * D, inv_scale, D);
+        __store_nram(n_wire + r * wire_cols + (u_D >> 2), scale);
+      }
+      __bang_float2int8_rn(n_qi8, n_qwork, total_d, 0);
+      __sync_compute();
+      if (my_cnt == 1) {
+        __memcpy_async(n_wire, n_qi8, static_cast<size_t>(D), NRAM2NRAM);
+      } else {
+        __memcpy_async(n_wire,
+                       n_qi8,
+                       static_cast<size_t>(D),
+                       NRAM2NRAM,
+                       wire_bytes,
+                       D,
+                       my_cnt - 1);
+      }
+    } else if (direct_rw == nullptr) {
+      if (my_cnt == 1) {
+        __memcpy_async(n_wire, n_xrows, D * sizeof(bfloat16_t), NRAM2NRAM);
+      } else {
+        __memcpy_async(n_wire,
+                       n_xrows,
+                       D * sizeof(bfloat16_t),
+                       NRAM2NRAM,
+                       wire_bytes,
+                       D * static_cast<int32_t>(sizeof(bfloat16_t)),
+                       my_cnt - 1);
+      }
+    }
+
+    __sync_io();
+    if constexpr (has_bias) {
+      __sync_move();
+    }
+
+    float* n_logits = n_parts;
+    if (k_groups > 1) {
+      if (k_groups == 2) {
+        __bang_add(n_logits, n_parts, n_parts + total_e, total_e);
+      } else if (k_groups == 4) {
+        __bang_add(n_logits, n_parts, n_parts + 2 * total_e, 2 * total_e);
+        __bang_add(n_logits, n_logits, n_logits + total_e, total_e);
+      } else {
+        __bang_add(n_logits, n_parts, n_parts + 4 * total_e, 4 * total_e);
+        __bang_add(n_logits, n_logits, n_logits + 2 * total_e, 2 * total_e);
+        __bang_add(n_logits, n_logits, n_logits + total_e, total_e);
+      }
+      __bang_float2bfloat16_rn(n_bf, n_logits, total_e);
+    }
+
+    float* vals = nullptr;
+    const bool fast_softmax_norm = (scoring_mode == 0 && norm_topk != 0);
+    if (fast_softmax_norm) {
+      // Native BF16 __bang_argmax directly into nr_tp[K, 16, 32] -> transpose
+      // -> 100% SIMD exp/sum/recip/scale.
+      bfloat16_t* tp_bf = reinterpret_cast<bfloat16_t*>(nr_tp);
+      uint16_t* sel_u16 = reinterpret_cast<uint16_t*>(n_bf);
+      __bang_write_value(reinterpret_cast<uint16_t*>(tp_bf),
+                         static_cast<uint32_t>(K * 512),
+                         static_cast<uint16_t>(0));
+      for (int32_t k = 0; k < K; ++k) {
+        bfloat16_t* kb = tp_bf + k * 512;
+        for (int32_t r = 0; r < my_cnt; ++r) {
+          __bang_argmax(kb + r * 32, n_bf + r * E, E);
+        }
+        __sync_compute();
+        uint16_t* kb_u16 = reinterpret_cast<uint16_t*>(kb);
+        const bool mask_next = (k + 1 < K);
+        for (int32_t r = 0; r < my_cnt; ++r) {
+          uint32_t idx = __load_nram(kb_u16 + r * 32 + 1);
+          if (__builtin_expect(idx >= u_E, 0)) {
+            idx = 0u;
+            __store_nram(kb_u16 + r * 32 + 1, static_cast<uint16_t>(0u));
+          }
+          if (mask_next) {
+            __store_nram(sel_u16 + r * E + idx, static_cast<uint16_t>(0xFF80u));
+          }
+        }
+        __asm__ volatile("sync.psimd.csimd;\n\t" ::: "memory");
+      }
+      uint16_t* t1_u16 = reinterpret_cast<uint16_t*>(nr_t1);
+      __bang_transpose(t1_u16,
+                       reinterpret_cast<const uint16_t*>(tp_bf),
+                       static_cast<uint32_t>(K * 16),
+                       32u);
+      vals = n_scores;
+      int32_t* eids = reinterpret_cast<int32_t*>(n_scores + K * 16);
+      __bang_bfloat162float(vals,
+                            reinterpret_cast<const bfloat16_t*>(t1_u16),
+                            static_cast<uint32_t>(K * 16));
+      __bang_uint162int32(
+          eids, t1_u16 + K * 16, static_cast<uint32_t>(K * 16), 0, 0);
+      __bang_mul_scalar(nr_inv64, vals, 1.0f, 16);
+      __bang_cycle_sub(
+          vals, vals, nr_inv64, static_cast<uint32_t>(K * 16), 16u);
+      __bang_mul_scalar(
+          vals, vals, 1.4426950408889634f, static_cast<uint32_t>(K * 16));
+      __bang_pow2(vals, vals, static_cast<uint32_t>(K * 16));
+    } else {
+      __bang_bfloat162float(n_logits, n_bf, total_e);
+      __bang_write_value(nr_tp, static_cast<uint32_t>(K * 256), 0.0f);
+      float* sel_base = n_scores;
+      if constexpr (scoring_mode == 1) {
+        __bang_mul_scalar(n_work, n_logits, -1.4426950408889634f, total_e);
+        __bang_pow2(n_work, n_work, total_e);
+        __bang_add_scalar(n_work, n_work, 1.0f, total_e);
+        __bang_recip(n_scores, n_work, total_e);
+        if constexpr (has_bias) {
+          __bang_cycle_add(n_sel, n_scores, n_bias, total_e, E);
+          sel_base = n_sel;
+        }
+      } else {
+        for (int32_t r = 0; r < my_cnt; ++r) {
+          float* lg_r = n_logits + r * E;
+          float* wk_r = n_work + r * E;
+          float* sc_r = n_scores + r * E;
+          float max_v = 0.0f;
+          argmax_val_f32_gpr(lg_r, E, max_v);
+          __bang_sub_scalar(wk_r, lg_r, max_v, E);
+          __bang_mul_scalar(wk_r, wk_r, 1.4426950408889634f, E);
+          __bang_pow2(sc_r, wk_r, E);
+          __bang_sumpool(n_tmpmax, sc_r, 64, 1, n_eblocks, 1, n_eblocks, 1, 1);
+          __bang_sumpool(n_tmpmax + 64, n_tmpmax, 16, 1, 4, 1, 4, 1, 1);
+          __sync_compute();
+          float sum_e = 0.0f;
+          for (int32_t i = 0; i < 16; ++i) {
+            sum_e += __load_nram(n_tmpmax + 64 + i);
+          }
+          __bang_mul_scalar(sc_r, sc_r, 1.0f / sum_e, E);
+        }
+      }
+
+      for (int32_t k = 0; k < K; ++k) {
+        float* kb = nr_tp + k * 256;
+        for (int32_t r = 0; r < my_cnt; ++r) {
+          __bang_argmax(kb + r * 16, sel_base + r * E, E);
+        }
+        __sync_compute();
+        uint32_t* kb_u32 = reinterpret_cast<uint32_t*>(kb);
+        const bool mask_next = (k + 1 < K);
+        for (int32_t r = 0; r < my_cnt; ++r) {
+          uint32_t idx = __load_nram(kb_u32 + r * 16 + 1);
+          if (__builtin_expect(idx >= u_E, 0)) {
+            idx = 0u;
+            __store_nram(kb_u32 + r * 16 + 1, 0u);
+          }
+          if constexpr (has_bias) {
+            __store_nram(kb + r * 16, __load_nram(n_scores + r * E + idx));
+          }
+          if (mask_next) {
+            __store_nram(sel_base + r * E + idx, -__builtin_inff());
+          }
+        }
+        __asm__ volatile("sync.psimd.csimd;\n\t" ::: "memory");
+      }
+      __bang_transpose(nr_t1, nr_tp, static_cast<uint32_t>(K * 16), 16u);
+      vals = nr_t1;
+    }
+
+    // 100% Vectorized SIMD Normalization & Scaling.
+    if (norm_topk) {
+      __bang_write_value(nr_sum64, 64, 1.0f);
+      if (K == 1) {
+        __bang_mul_scalar(nr_sum64, vals, 1.0f, 16);
+      } else {
+        __bang_add(nr_sum64, vals, vals + 16, 16);
+        for (int32_t k = 2; k < K; ++k) {
+          __bang_add(nr_sum64, nr_sum64, vals + k * 16, 16);
+        }
+      }
+      __bang_add_scalar(nr_sum64, nr_sum64, 1e-20f, 64);
+      __bang_recip(nr_inv64, nr_sum64, 64);
+      __bang_mul_scalar(nr_inv64, nr_inv64, route_scale, 64);
+      __bang_cycle_mul(
+          vals, vals, nr_inv64, static_cast<uint32_t>(K * 16), 16u);
+    } else if (route_scale != 1.0f) {
+      __bang_mul_scalar(vals, vals, route_scale, static_cast<uint32_t>(K * 16));
+    }
+
+    if (direct_rw != nullptr) {
+      const int32_t plane = K * 16;
+      __bang_transpose(nr_t2, vals, static_cast<uint32_t>(K), 16u);
+      __bang_transpose(
+          nr_t2 + plane, vals + plane, static_cast<uint32_t>(K), 16u);
+      __sync_compute();
+
+      // Coalesce 4 IPUs per cluster in SRAM -> IPU0 stages to NRAM -> 1D
+      // NRAM2GDRAM to eliminate inter-cluster sub-cacheline false sharing.
+      float* s_rw = reinterpret_cast<float*>(g_sram + 512 * 1024);
+      int32_t* s_eid = reinterpret_cast<int32_t*>(g_sram + 528 * 1024);
+      const uint32_t tid0 = cid << 2;
+      const int32_t cl_t0 =
+          static_cast<int32_t>(tid0 * t_base + (tid0 < t_rem ? tid0 : t_rem));
+      const int32_t rel_t = t_begin - cl_t0;
+      __memcpy_async(s_rw + rel_t * K,
+                     nr_t2,
+                     static_cast<size_t>(my_cnt * K) * sizeof(float),
+                     NRAM2SRAM);
+      __memcpy_async(s_eid + rel_t * K,
+                     reinterpret_cast<int32_t*>(nr_t2 + plane),
+                     static_cast<size_t>(my_cnt * K) * sizeof(int32_t),
+                     NRAM2SRAM);
+      __sync_move();
+      __sync_all_ipu_within_cluster();
+      if (lid == 0u) {
+        const uint32_t tid_end = tid0 + 4u;
+        const int32_t cl_tend = static_cast<int32_t>(
+            tid_end * t_base + (tid_end < t_rem ? tid_end : t_rem));
+        const int32_t cl_cnt = cl_tend - cl_t0;
+        float* n_cl_rw = reinterpret_cast<float*>(g_nram + 272 * 1024);
+        int32_t* n_cl_eid = reinterpret_cast<int32_t*>(g_nram + 276 * 1024);
+        __memcpy_async(n_cl_rw,
+                       s_rw,
+                       static_cast<size_t>(cl_cnt * K) * sizeof(float),
+                       SRAM2NRAM);
+        __memcpy_async(n_cl_eid,
+                       s_eid,
+                       static_cast<size_t>(cl_cnt * K) * sizeof(int32_t),
+                       SRAM2NRAM);
+        __sync_move();
+        __memcpy_async(direct_rw + static_cast<int64_t>(cl_t0) * K,
+                       n_cl_rw,
+                       static_cast<size_t>(cl_cnt * K) * sizeof(float),
+                       NRAM2GDRAM);
+        __memcpy_async(direct_eid + static_cast<int64_t>(cl_t0) * K,
+                       n_cl_eid,
+                       static_cast<size_t>(cl_cnt * K) * sizeof(int32_t),
+                       NRAM2GDRAM);
+        __sync_io();
+      }
+      return;
+    }
+
+    // Packed mode: transpose [2*K, 16] -> [16, 2*K] and copy into n_wire.
+    __bang_transpose(nr_t2, vals, static_cast<uint32_t>(2 * K), 16u);
+    __sync_compute();
+    if (my_cnt == 1) {
+      __memcpy_async(n_wire + hidden_words,
+                     nr_t2,
+                     static_cast<size_t>(2 * K) * sizeof(float),
+                     NRAM2NRAM);
+    } else {
+      __memcpy_async(n_wire + hidden_words,
+                     nr_t2,
+                     static_cast<size_t>(2 * K) * sizeof(float),
+                     NRAM2NRAM,
+                     wire_bytes,
+                     2 * K * static_cast<int32_t>(sizeof(float)),
+                     my_cnt - 1);
+    }
+    __sync_move();
+    __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+
+    if (tail_rows > 0) {
+      __memcpy_async(packed_out + static_cast<int64_t>(t_begin) * wire_cols,
+                     n_wire,
+                     static_cast<size_t>(my_cnt) * wire_bytes,
+                     NRAM2GDRAM);
+      float* zrow = reinterpret_cast<float*>(g_nram + 272 * 1024);
+      int32_t zlen = (wire_cols + 63) & ~63;
+      __bang_write_value(zrow, zlen, 0.0f);
+      __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
+      for (int32_t r = static_cast<int32_t>(tid); r < tail_rows;
+           r += static_cast<int32_t>(tdim)) {
+        __memcpy_async(
+            packed_out + static_cast<int64_t>(T_local + r) * wire_cols,
+            zrow,
+            static_cast<size_t>(wire_bytes),
+            NRAM2GDRAM);
+      }
+      __sync_io();
+    } else {
+      __memcpy(packed_out + static_cast<int64_t>(t_begin) * wire_cols,
+               n_wire,
+               static_cast<size_t>(my_cnt) * wire_bytes,
+               NRAM2GDRAM);
+    }
+    return;
+  }
 }
 
-
-
-
 template <int QCfg, int SMCfg>
-__mlu_global__ void mega_gate_dispatch_decode_kernel(
-    const bfloat16_t* x_local,
-    const bfloat16_t* gate_w,
-    const float* score_bias,
-    const float* input_smooth,
-    int8_t* out_dispatch,
-    float* out_rw,
-    int32_t* out_combine_idx,
-    int32_t* out_token_count,
-    float* ws_logits_split,
-    int32_t* eid_scratch,
-    int32_t T_local,
-    int32_t D,
-    int32_t E,
-    int32_t K,
-    int32_t norm_topk,
-    float route_scale,
-    int32_t smooth_per_expert,
-    int32_t hidden_words) {
+__mlu_global__ void mega_gate_dispatch_decode_kernel(const bfloat16_t* x_local,
+                                                     const bfloat16_t* gate_w,
+                                                     const float* score_bias,
+                                                     const float* input_smooth,
+                                                     int8_t* out_dispatch,
+                                                     float* out_rw,
+                                                     int32_t* out_combine_idx,
+                                                     int32_t* out_token_count,
+                                                     float* ws_logits_split,
+                                                     int32_t* eid_scratch,
+                                                     int32_t T_local,
+                                                     int32_t D,
+                                                     int32_t E,
+                                                     int32_t K,
+                                                     int32_t norm_topk,
+                                                     float route_scale,
+                                                     int32_t smooth_per_expert,
+                                                     int32_t hidden_words) {
   constexpr bool quantized = (QCfg != 0);
   constexpr int scoring_mode = (SMCfg > 0) ? 1 : 0;
   constexpr bool has_bias = (SMCfg == 2);
@@ -399,24 +967,39 @@ __mlu_global__ void mega_gate_dispatch_decode_kernel(
   float* n_sm = reinterpret_cast<float*>(g_nram + 76 * 1024);
   bfloat16_t* w_b = reinterpret_cast<bfloat16_t*>(g_wram);
 
-  __memcpy_async(n_x, x_local + ks * k_chunk,
-                 k_chunk * sizeof(bfloat16_t), GDRAM2NRAM,
-                 k_chunk * sizeof(bfloat16_t), D * sizeof(bfloat16_t), T_local - 1);
+  __memcpy_async(n_x,
+                 x_local + ks * k_chunk,
+                 k_chunk * sizeof(bfloat16_t),
+                 GDRAM2NRAM,
+                 k_chunk * sizeof(bfloat16_t),
+                 D * sizeof(bfloat16_t),
+                 T_local - 1);
   load_wram_map16_gdram_async(
-      w_b, gate_w + static_cast<int64_t>(eb * 64) * D + ks * k_chunk,
-      64, k_chunk * sizeof(bfloat16_t), D * sizeof(bfloat16_t));
+      w_b,
+      gate_w + static_cast<int64_t>(eb * 64) * D + ks * k_chunk,
+      64,
+      k_chunk * sizeof(bfloat16_t),
+      D * sizeof(bfloat16_t));
   __sync();
 
   __bang_matmul(n_part, n_x, w_b, T_local, k_chunk, 64);
   if (static_cast<int>(tid) < T_local) {
-    __memcpy_async(n_xrow, x_local + static_cast<int64_t>(tid) * D,
-                   D * sizeof(bfloat16_t), GDRAM2NRAM);
+    __memcpy_async(n_xrow,
+                   x_local + static_cast<int64_t>(tid) * D,
+                   D * sizeof(bfloat16_t),
+                   GDRAM2NRAM);
   }
   __sync_compute();
 
-  float* ws_dst = ws_logits_split + static_cast<int64_t>(ks * T_local) * E + eb * 64;
-  __memcpy(ws_dst, n_part, 64 * sizeof(float), NRAM2GDRAM,
-           E * sizeof(float), 64 * sizeof(float), T_local - 1);
+  float* ws_dst =
+      ws_logits_split + static_cast<int64_t>(ks * T_local) * E + eb * 64;
+  __memcpy(ws_dst,
+           n_part,
+           64 * sizeof(float),
+           NRAM2GDRAM,
+           E * sizeof(float),
+           64 * sizeof(float),
+           T_local - 1);
   __sync_io();
 
   __sync_all();  // Barrier 1
@@ -430,52 +1013,89 @@ __mlu_global__ void mega_gate_dispatch_decode_kernel(
     const int t = static_cast<int>(tid);
     float* rw_out = nullptr;
     int32_t* eid_out = nullptr;
-    decode_gate_token_frontend<QCfg, SMCfg>(
-        ws_logits_split, s_bias, s_sm, input_smooth, n_xrow, n_bias, n_sm,
-        n_wire, n_xf32, n_qwork, n_qabs, t, T_local, D, E, K, k_splits, n_eblocks,
-        norm_topk, route_scale, true, !smooth_per_expert, hidden_words, rw_out, eid_out);
-    __memcpy_async(out_rw + static_cast<int64_t>(t) * K, rw_out, K * sizeof(float), NRAM2GDRAM);
-    __memcpy_async(eid_scratch + static_cast<int64_t>(t) * K, eid_out, K * sizeof(int32_t), NRAM2GDRAM);
+    decode_gate_token_frontend<QCfg, SMCfg>(ws_logits_split,
+                                            s_bias,
+                                            s_sm,
+                                            input_smooth,
+                                            n_xrow,
+                                            n_bias,
+                                            n_sm,
+                                            n_wire,
+                                            n_xf32,
+                                            n_qwork,
+                                            n_qabs,
+                                            t,
+                                            T_local,
+                                            D,
+                                            E,
+                                            K,
+                                            k_splits,
+                                            n_eblocks,
+                                            norm_topk,
+                                            route_scale,
+                                            true,
+                                            !smooth_per_expert,
+                                            hidden_words,
+                                            rw_out,
+                                            eid_out);
+    __memcpy_async(out_rw + static_cast<int64_t>(t) * K,
+                   rw_out,
+                   K * sizeof(float),
+                   NRAM2GDRAM);
+    __memcpy_async(eid_scratch + static_cast<int64_t>(t) * K,
+                   eid_out,
+                   K * sizeof(int32_t),
+                   NRAM2GDRAM);
     __sync_io();
   }
 
   // Barrier 2: all IPUs finished writing eid_scratch[0..T_local*K)
   __sync_all();
 
-  // Stage 3: Vectorized 32-IPU parallel gen_idx + direct scatter into out_dispatch!
+  // Stage 3: Vectorized 32-IPU parallel gen_idx + direct scatter into
+  // out_dispatch!
   {
     const int32_t S = T_local * K;
     const int32_t S_pad = (S + 63) & ~63;
-    const int32_t e_chunk = static_cast<int32_t>(u_E >> 5);  // E is multiple of 64 -> >= 2
+    const int32_t e_chunk =
+        static_cast<int32_t>(u_E >> 5);  // E is multiple of 64 -> >= 2
 
-    int32_t* nr_eid_i   = reinterpret_cast<int32_t*>(g_nram + 160 * 1024);
-    float*   nr_eid_f   = reinterpret_cast<float*>(g_nram + 164 * 1024);
-    int32_t* nr_pref_i  = reinterpret_cast<int32_t*>(g_nram + 168 * 1024);
-    float*   nr_pref_f  = reinterpret_cast<float*>(g_nram + 172 * 1024);
-    float*   nr_mask    = reinterpret_cast<float*>(g_nram + 176 * 1024);
-    int32_t* nr_my_cnt  = reinterpret_cast<int32_t*>(g_nram + 180 * 1024);
-    int32_t* nr_my_pos  = reinterpret_cast<int32_t*>(g_nram + 182 * 1024);
-    int32_t* nr_cnt_i   = reinterpret_cast<int32_t*>(g_nram + 200 * 1024);
-    int32_t* nr_off     = reinterpret_cast<int32_t*>(g_nram + 204 * 1024);
-    float*   ps_scratch = reinterpret_cast<float*>(g_nram + 208 * 1024);
+    int32_t* nr_eid_i = reinterpret_cast<int32_t*>(g_nram + 160 * 1024);
+    float* nr_eid_f = reinterpret_cast<float*>(g_nram + 164 * 1024);
+    int32_t* nr_pref_i = reinterpret_cast<int32_t*>(g_nram + 168 * 1024);
+    float* nr_pref_f = reinterpret_cast<float*>(g_nram + 172 * 1024);
+    float* nr_mask = reinterpret_cast<float*>(g_nram + 176 * 1024);
+    int32_t* nr_my_cnt = reinterpret_cast<int32_t*>(g_nram + 180 * 1024);
+    int32_t* nr_my_pos = reinterpret_cast<int32_t*>(g_nram + 182 * 1024);
+    int32_t* nr_cnt_i = reinterpret_cast<int32_t*>(g_nram + 200 * 1024);
+    int32_t* nr_off = reinterpret_cast<int32_t*>(g_nram + 204 * 1024);
+    float* ps_scratch = reinterpret_cast<float*>(g_nram + 208 * 1024);
 
-    // Phase 3a: All 32 IPUs load eid_scratch and count their E/32 experts in SIMD.
+    // Phase 3a: All 32 IPUs load eid_scratch and count their E/32 experts in
+    // SIMD.
     __bang_write_value(nr_eid_i, S_pad, -1);
     __sync_compute();
-    __memcpy(nr_eid_i, eid_scratch, static_cast<size_t>(S) * sizeof(int32_t), GDRAM2NRAM);
+    __memcpy(nr_eid_i,
+             eid_scratch,
+             static_cast<size_t>(S) * sizeof(int32_t),
+             GDRAM2NRAM);
     __bang_int322float(nr_eid_f, nr_eid_i, S_pad, 0);
 
     const int32_t e_base = static_cast<int32_t>(tid) * e_chunk;
     for (int32_t j = 0; j < e_chunk; ++j) {
-      __bang_eq_scalar(nr_mask, nr_eid_f, static_cast<float>(e_base + j), S_pad);
+      __bang_eq_scalar(
+          nr_mask, nr_eid_f, static_cast<float>(e_base + j), S_pad);
       const int32_t c = static_cast<int32_t>(__bang_count(nr_mask, S_pad));
       __store_nram(nr_my_cnt + j, c);
     }
     __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
-    __memcpy_async(out_token_count + e_base, nr_my_cnt,
-                   static_cast<size_t>(e_chunk) * sizeof(int32_t), NRAM2GDRAM);
+    __memcpy_async(out_token_count + e_base,
+                   nr_my_cnt,
+                   static_cast<size_t>(e_chunk) * sizeof(int32_t),
+                   NRAM2GDRAM);
 
-    // Simultaneously, active token IPUs compute their own K intra-expert ranks before sync!
+    // Simultaneously, active token IPUs compute their own K intra-expert ranks
+    // before sync!
     int32_t my_ek[16];
     int32_t my_rank[16];
     if (static_cast<int>(tid) < T_local) {
@@ -485,7 +1105,10 @@ __mlu_global__ void mega_gate_dispatch_decode_kernel(
         const int32_t pref_pad = (pref + 63) & ~63;
         __bang_write_value(nr_pref_i, pref_pad, -1);
         __sync_compute();
-        __memcpy(nr_pref_i, nr_eid_i, static_cast<size_t>(pref) * sizeof(int32_t), NRAM2NRAM);
+        __memcpy(nr_pref_i,
+                 nr_eid_i,
+                 static_cast<size_t>(pref) * sizeof(int32_t),
+                 NRAM2NRAM);
         __bang_int322float(nr_pref_f, nr_pref_i, pref_pad, 0);
         for (int32_t k = 0; k < K; ++k) {
           int32_t ek = __load_nram(nr_eid_i + pref + k);
@@ -495,7 +1118,8 @@ __mlu_global__ void mega_gate_dispatch_decode_kernel(
             ek = E - 1;
           }
           my_ek[k] = ek;
-          __bang_eq_scalar(nr_mask, nr_pref_f, static_cast<float>(ek), pref_pad);
+          __bang_eq_scalar(
+              nr_mask, nr_pref_f, static_cast<float>(ek), pref_pad);
           int32_t rk = static_cast<int32_t>(__bang_count(nr_mask, pref_pad));
           for (int32_t k2 = 0; k2 < k; ++k2) {
             if (my_ek[k2] == ek) {
@@ -524,14 +1148,19 @@ __mlu_global__ void mega_gate_dispatch_decode_kernel(
       }
     }
     __sync_io();
-    __sync_all_ipu();  // Barrier 3: out_token_count[0..E-1] complete across all 32 IPUs
+    __sync_all_ipu();  // Barrier 3: out_token_count[0..E-1] complete across all
+                       // 32 IPUs
 
-    // Phase 3b: Active token IPUs compute vectorized prefix sum + write combine_idx + scatter!
+    // Phase 3b: Active token IPUs compute vectorized prefix sum + write
+    // combine_idx + scatter!
     if (static_cast<int>(tid) < T_local) {
       const int32_t t = static_cast<int32_t>(tid);
       __bang_write_value(nr_cnt_i, 512, 0);
       __sync_compute();
-      __memcpy(nr_cnt_i, out_token_count, static_cast<size_t>(E) * sizeof(int32_t), GDRAM2NRAM);
+      __memcpy(nr_cnt_i,
+               out_token_count,
+               static_cast<size_t>(E) * sizeof(int32_t),
+               GDRAM2NRAM);
       vec_exclusive_prefix_sum_512(nr_off, nr_cnt_i, ps_scratch);
       __sync_compute();
 
@@ -540,15 +1169,19 @@ __mlu_global__ void mega_gate_dispatch_decode_kernel(
         __store_nram(nr_my_pos + k, pos);
       }
       __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
-      __memcpy_async(out_combine_idx + t * K, nr_my_pos,
-                     static_cast<size_t>(K) * sizeof(int32_t), NRAM2GDRAM);
+      __memcpy_async(out_combine_idx + t * K,
+                     nr_my_pos,
+                     static_cast<size_t>(K) * sizeof(int32_t),
+                     NRAM2GDRAM);
 
       const int64_t disp_bytes = quantized ? (D + 4) : (D * 2);
       if (!quantized || !smooth_per_expert) {
         for (int32_t k = 0; k < K; ++k) {
           const int32_t pos = __load_nram(nr_my_pos + k);
           __memcpy_async(out_dispatch + static_cast<int64_t>(pos) * disp_bytes,
-                         n_wire, static_cast<size_t>(disp_bytes), NRAM2GDRAM);
+                         n_wire,
+                         static_cast<size_t>(disp_bytes),
+                         NRAM2GDRAM);
         }
       } else {
         for (int32_t k = 0; k < K; ++k) {
@@ -557,9 +1190,12 @@ __mlu_global__ void mega_gate_dispatch_decode_kernel(
           if (k >= 2) {
             __sync_io();
           }
-          float* cur_pack = reinterpret_cast<float*>(g_nram + ((k & 1) ? 192 : 184) * 1024);
-          __memcpy(n_sm, input_smooth + static_cast<int64_t>(e) * D,
-                   static_cast<size_t>(D) * sizeof(float), GDRAM2NRAM);
+          float* cur_pack =
+              reinterpret_cast<float*>(g_nram + ((k & 1) ? 192 : 184) * 1024);
+          __memcpy(n_sm,
+                   input_smooth + static_cast<int64_t>(e) * D,
+                   static_cast<size_t>(D) * sizeof(float),
+                   GDRAM2NRAM);
           __bang_mul(n_qwork, n_xf32, n_sm, D);
           __bang_abs(n_qabs, n_qwork, D);
           float max_abs = 0.0f;
@@ -567,16 +1203,176 @@ __mlu_global__ void mega_gate_dispatch_decode_kernel(
           float scale = (max_abs > 0.0f) ? (max_abs * (1.0f / 127.0f)) : 1.0f;
           float inv_scale = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
           __bang_mul_scalar(n_qwork, n_qwork, inv_scale, D);
-          __bang_float2int8_rn(reinterpret_cast<int8_t*>(cur_pack), n_qwork, D, 0);
+          __bang_float2int8_rn(
+              reinterpret_cast<int8_t*>(cur_pack), n_qwork, D, 0);
           __store_nram(cur_pack + (u_D >> 2), scale);
           __sync_compute();
           __asm__ volatile("sync.psimd.cio;\n\t" ::: "memory");
           __memcpy_async(out_dispatch + static_cast<int64_t>(pos) * disp_bytes,
-                         cur_pack, static_cast<size_t>(disp_bytes), NRAM2GDRAM);
+                         cur_pack,
+                         static_cast<size_t>(disp_bytes),
+                         NRAM2GDRAM);
         }
       }
       __sync_io();
     }
+  }
+}
+
+}  // namespace
+
+namespace {
+
+template <int32_t Variant>
+void launch_mega_gate_variant(const bfloat16_t* x_local,
+                              const bfloat16_t* gate_w,
+                              const float* score_bias,
+                              const float* input_smooth,
+                              float* packed_out,
+                              float* direct_rw,
+                              int32_t* direct_eid,
+                              float* ws_logits_split,
+                              int32_t T_local,
+                              int32_t T_pad,
+                              int32_t D,
+                              int32_t E,
+                              int32_t K,
+                              int32_t m60_scoring_mode,
+                              int32_t norm_topk,
+                              float route_scale,
+                              int32_t quantized,
+                              int32_t hidden_words,
+                              int32_t wire_cols,
+                              int32_t q,
+                              int32_t sm,
+                              cnrtQueue_t queue) {
+  cnrtDim3_t dim = {32, 1, 1};
+  if (q == 0 && sm == 0) {
+    mega_gate_union8_kernel<Variant, 0, 0>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             packed_out,
+                                             direct_rw,
+                                             direct_eid,
+                                             ws_logits_split,
+                                             T_local,
+                                             T_pad,
+                                             D,
+                                             E,
+                                             K,
+                                             m60_scoring_mode,
+                                             norm_topk,
+                                             route_scale,
+                                             quantized,
+                                             hidden_words,
+                                             wire_cols);
+  } else if (q == 0 && sm == 1) {
+    mega_gate_union8_kernel<Variant, 0, 1>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             packed_out,
+                                             direct_rw,
+                                             direct_eid,
+                                             ws_logits_split,
+                                             T_local,
+                                             T_pad,
+                                             D,
+                                             E,
+                                             K,
+                                             m60_scoring_mode,
+                                             norm_topk,
+                                             route_scale,
+                                             quantized,
+                                             hidden_words,
+                                             wire_cols);
+  } else if (q == 0 && sm == 2) {
+    mega_gate_union8_kernel<Variant, 0, 2>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             packed_out,
+                                             direct_rw,
+                                             direct_eid,
+                                             ws_logits_split,
+                                             T_local,
+                                             T_pad,
+                                             D,
+                                             E,
+                                             K,
+                                             m60_scoring_mode,
+                                             norm_topk,
+                                             route_scale,
+                                             quantized,
+                                             hidden_words,
+                                             wire_cols);
+  } else if (q == 1 && sm == 0) {
+    mega_gate_union8_kernel<Variant, 1, 0>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             packed_out,
+                                             direct_rw,
+                                             direct_eid,
+                                             ws_logits_split,
+                                             T_local,
+                                             T_pad,
+                                             D,
+                                             E,
+                                             K,
+                                             m60_scoring_mode,
+                                             norm_topk,
+                                             route_scale,
+                                             quantized,
+                                             hidden_words,
+                                             wire_cols);
+  } else if (q == 1 && sm == 1) {
+    mega_gate_union8_kernel<Variant, 1, 1>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             packed_out,
+                                             direct_rw,
+                                             direct_eid,
+                                             ws_logits_split,
+                                             T_local,
+                                             T_pad,
+                                             D,
+                                             E,
+                                             K,
+                                             m60_scoring_mode,
+                                             norm_topk,
+                                             route_scale,
+                                             quantized,
+                                             hidden_words,
+                                             wire_cols);
+  } else {
+    mega_gate_union8_kernel<Variant, 1, 2>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             packed_out,
+                                             direct_rw,
+                                             direct_eid,
+                                             ws_logits_split,
+                                             T_local,
+                                             T_pad,
+                                             D,
+                                             E,
+                                             K,
+                                             m60_scoring_mode,
+                                             norm_topk,
+                                             route_scale,
+                                             quantized,
+                                             hidden_words,
+                                             wire_cols);
   }
 }
 
@@ -601,19 +1397,32 @@ bool try_launch_mega_gate_decode_fast(
     float route_scale,
     int32_t quantized,
     cnrtQueue_t queue) {
-  if (T_local <= 0 || T_local > 32 || ws_logits_split == nullptr) return false;
+  if (T_local <= 0 || T_local > kMaxFastDecodeT || ws_logits_split == nullptr) {
+    return false;
+  }
   const uint32_t u_E = static_cast<uint32_t>(E);
   const uint32_t u_D = static_cast<uint32_t>(D);
+  if ((u_E & 63u) != 0u) {
+    return false;
+  }
   const uint32_t n_eblocks_u = u_E >> 6;
-  const uint32_t k_splits_u = (n_eblocks_u > 0 && (32u % n_eblocks_u == 0u)) ? (32u / n_eblocks_u) : 0u;
+  const uint32_t k_splits_u = (n_eblocks_u > 0u && (32u % n_eblocks_u == 0u))
+                                  ? (32u / n_eblocks_u)
+                                  : 0u;
   const uint32_t k_chunk_u = (k_splits_u > 0u) ? (u_D / k_splits_u) : 0u;
+  const int64_t x_nram_limit = (T_local <= 32) ? (48 * 1024) : (256 * 1024);
+  const bool k_chunk_ok =
+      (T_local <= 32) ? ((k_chunk_u & 31u) == 0u) : ((k_chunk_u & 63u) == 0u);
   const bool use_path_a =
-      (k_splits_u > 0u) && (u_D % k_splits_u == 0u) &&
-      (D <= 4096) && (E <= 512) &&
-      (static_cast<int64_t>(k_splits_u) * T_local * E <= 65536) &&
-      (static_cast<int64_t>(T_local) * k_chunk_u * sizeof(bfloat16_t) <= 48 * 1024) &&
+      (k_splits_u > 0u) && (u_D % k_splits_u == 0u) && k_chunk_ok &&
+      (D <= 4096) && (E <= 512) && (K <= 16) &&
+      (T_local <= 32 || (k_splits_u & 3u) == 0u) &&
+      (static_cast<int64_t>(T_local) * k_chunk_u * sizeof(bfloat16_t) <=
+       x_nram_limit) &&
       (static_cast<int64_t>(64) * k_chunk_u * sizeof(bfloat16_t) <= 256 * 1024);
-  if (!use_path_a) return false;
+  if (!use_path_a) {
+    return false;
+  }
 
   const int32_t payload_bytes = quantized ? (D + 4) : (D * 2);
   const int32_t hidden_words = (payload_bytes + 3) >> 2;
@@ -622,78 +1431,95 @@ bool try_launch_mega_gate_decode_fast(
   const int32_t m60_scoring_mode = (m19_scoring_mode == 0) ? 1 : 0;
   // Direct mode quantizes the original input in the expert kernel.
   const int32_t q = quantized && direct_rw == nullptr ? 1 : 0;
-  const int sm = (m60_scoring_mode == 1) ? ((score_bias != nullptr) ? 2 : 1) : 0;
-  cnrtDim3_t dim = {32, 1, 1};
+  const int32_t sm =
+      (m60_scoring_mode == 1) ? ((score_bias != nullptr) ? 2 : 1) : 0;
 
-  if (q == 0 && sm == 0) {
-    mega_gate_union8_kernel<kVarDecode, 0, 0><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
-        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
-        norm_topk, route_scale, quantized, hidden_words, wire_cols);
-  } else if (q == 0 && sm == 1) {
-    mega_gate_union8_kernel<kVarDecode, 0, 1><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
-        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
-        norm_topk, route_scale, quantized, hidden_words, wire_cols);
-  } else if (q == 0 && sm == 2) {
-    mega_gate_union8_kernel<kVarDecode, 0, 2><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
-        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
-        norm_topk, route_scale, quantized, hidden_words, wire_cols);
-  } else if (q == 1 && sm == 0) {
-    mega_gate_union8_kernel<kVarDecode, 1, 0><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
-        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
-        norm_topk, route_scale, quantized, hidden_words, wire_cols);
-  } else if (q == 1 && sm == 1) {
-    mega_gate_union8_kernel<kVarDecode, 1, 1><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
-        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
-        norm_topk, route_scale, quantized, hidden_words, wire_cols);
+  if (T_local <= 32) {
+    launch_mega_gate_variant<kVarDecode>(x_local,
+                                         gate_w,
+                                         score_bias,
+                                         input_smooth,
+                                         packed_out,
+                                         direct_rw,
+                                         direct_eid,
+                                         ws_logits_split,
+                                         T_local,
+                                         T_pad,
+                                         D,
+                                         E,
+                                         K,
+                                         m60_scoring_mode,
+                                         norm_topk,
+                                         route_scale,
+                                         quantized,
+                                         hidden_words,
+                                         wire_cols,
+                                         q,
+                                         sm,
+                                         queue);
   } else {
-    mega_gate_union8_kernel<kVarDecode, 1, 2><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, packed_out, direct_rw, direct_eid,
-        ws_logits_split, T_local, T_pad, D, E, K, m60_scoring_mode,
-        norm_topk, route_scale, quantized, hidden_words, wire_cols);
+    launch_mega_gate_variant<kVarDecodeBatch>(x_local,
+                                              gate_w,
+                                              score_bias,
+                                              input_smooth,
+                                              packed_out,
+                                              direct_rw,
+                                              direct_eid,
+                                              ws_logits_split,
+                                              T_local,
+                                              T_pad,
+                                              D,
+                                              E,
+                                              K,
+                                              m60_scoring_mode,
+                                              norm_topk,
+                                              route_scale,
+                                              quantized,
+                                              hidden_words,
+                                              wire_cols,
+                                              q,
+                                              sm,
+                                              queue);
   }
   return true;
 }
 
-
-bool try_launch_gate_dispatch_fast(
-    const bfloat16_t* x_local,
-    const bfloat16_t* gate_w,
-    const float* score_bias,
-    const float* input_smooth,
-    int8_t* out_dispatch,
-    float* out_rw,
-    int32_t* out_combine_idx,
-    int32_t* out_token_count,
-    float* ws_logits_split,
-    int32_t* eid_scratch,
-    int32_t T_local,
-    int32_t D,
-    int32_t E,
-    int32_t K,
-    int32_t m19_scoring_mode,
-    int32_t norm_topk,
-    float route_scale,
-    int32_t quantized,
-    int32_t smooth_per_expert,
-    cnrtQueue_t queue) {
-  if (T_local <= 0 || T_local > 32 || ws_logits_split == nullptr || eid_scratch == nullptr) {
+bool try_launch_gate_dispatch_fast(const bfloat16_t* x_local,
+                                   const bfloat16_t* gate_w,
+                                   const float* score_bias,
+                                   const float* input_smooth,
+                                   int8_t* out_dispatch,
+                                   float* out_rw,
+                                   int32_t* out_combine_idx,
+                                   int32_t* out_token_count,
+                                   float* ws_logits_split,
+                                   int32_t* eid_scratch,
+                                   int32_t T_local,
+                                   int32_t D,
+                                   int32_t E,
+                                   int32_t K,
+                                   int32_t m19_scoring_mode,
+                                   int32_t norm_topk,
+                                   float route_scale,
+                                   int32_t quantized,
+                                   int32_t smooth_per_expert,
+                                   cnrtQueue_t queue) {
+  if (T_local <= 0 || T_local > 32 || ws_logits_split == nullptr ||
+      eid_scratch == nullptr) {
     return false;
   }
   const uint32_t u_E = static_cast<uint32_t>(E);
   const uint32_t u_D = static_cast<uint32_t>(D);
   const uint32_t n_eblocks_u = u_E >> 6;
-  const uint32_t k_splits_u = (n_eblocks_u > 0 && (32u % n_eblocks_u == 0u)) ? (32u / n_eblocks_u) : 0u;
+  const uint32_t k_splits_u =
+      (n_eblocks_u > 0 && (32u % n_eblocks_u == 0u)) ? (32u / n_eblocks_u) : 0u;
   const uint32_t k_chunk_u = (k_splits_u > 0u) ? (u_D / k_splits_u) : 0u;
   const bool use_path_a =
       (k_splits_u > 0u) && (u_D % k_splits_u == 0u) &&
-      (D <= 2560) && (E <= 512) && (K <= 16) &&
+      ((k_chunk_u & 31u) == 0u) && (D <= 2560) && (E <= 512) && (K <= 16) &&
       (static_cast<int64_t>(k_splits_u) * T_local * E <= 65536) &&
-      (static_cast<int64_t>(T_local) * k_chunk_u * sizeof(bfloat16_t) <= 48 * 1024) &&
+      (static_cast<int64_t>(T_local) * k_chunk_u * sizeof(bfloat16_t) <=
+       48 * 1024) &&
       (static_cast<int64_t>(64) * k_chunk_u * sizeof(bfloat16_t) <= 256 * 1024);
   if (!use_path_a) return false;
 
@@ -701,39 +1527,130 @@ bool try_launch_gate_dispatch_fast(
   const int32_t hidden_words = (payload_bytes + 3) >> 2;
   const int32_t m60_scoring_mode = (m19_scoring_mode == 0) ? 1 : 0;
   const int q = quantized ? 1 : 0;
-  const int sm = (m60_scoring_mode == 1) ? ((score_bias != nullptr) ? 2 : 1) : 0;
+  const int sm =
+      (m60_scoring_mode == 1) ? ((score_bias != nullptr) ? 2 : 1) : 0;
   cnrtDim3_t dim = {32, 1, 1};
 
   if (q == 0 && sm == 0) {
-    mega_gate_dispatch_decode_kernel<0, 0><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, out_dispatch, out_rw,
-        out_combine_idx, out_token_count, ws_logits_split, eid_scratch,
-        T_local, D, E, K, norm_topk, route_scale, smooth_per_expert, hidden_words);
+    mega_gate_dispatch_decode_kernel<0, 0>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             out_dispatch,
+                                             out_rw,
+                                             out_combine_idx,
+                                             out_token_count,
+                                             ws_logits_split,
+                                             eid_scratch,
+                                             T_local,
+                                             D,
+                                             E,
+                                             K,
+                                             norm_topk,
+                                             route_scale,
+                                             smooth_per_expert,
+                                             hidden_words);
   } else if (q == 0 && sm == 1) {
-    mega_gate_dispatch_decode_kernel<0, 1><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, out_dispatch, out_rw,
-        out_combine_idx, out_token_count, ws_logits_split, eid_scratch,
-        T_local, D, E, K, norm_topk, route_scale, smooth_per_expert, hidden_words);
+    mega_gate_dispatch_decode_kernel<0, 1>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             out_dispatch,
+                                             out_rw,
+                                             out_combine_idx,
+                                             out_token_count,
+                                             ws_logits_split,
+                                             eid_scratch,
+                                             T_local,
+                                             D,
+                                             E,
+                                             K,
+                                             norm_topk,
+                                             route_scale,
+                                             smooth_per_expert,
+                                             hidden_words);
   } else if (q == 0 && sm == 2) {
-    mega_gate_dispatch_decode_kernel<0, 2><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, out_dispatch, out_rw,
-        out_combine_idx, out_token_count, ws_logits_split, eid_scratch,
-        T_local, D, E, K, norm_topk, route_scale, smooth_per_expert, hidden_words);
+    mega_gate_dispatch_decode_kernel<0, 2>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             out_dispatch,
+                                             out_rw,
+                                             out_combine_idx,
+                                             out_token_count,
+                                             ws_logits_split,
+                                             eid_scratch,
+                                             T_local,
+                                             D,
+                                             E,
+                                             K,
+                                             norm_topk,
+                                             route_scale,
+                                             smooth_per_expert,
+                                             hidden_words);
   } else if (q == 1 && sm == 0) {
-    mega_gate_dispatch_decode_kernel<1, 0><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, out_dispatch, out_rw,
-        out_combine_idx, out_token_count, ws_logits_split, eid_scratch,
-        T_local, D, E, K, norm_topk, route_scale, smooth_per_expert, hidden_words);
+    mega_gate_dispatch_decode_kernel<1, 0>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             out_dispatch,
+                                             out_rw,
+                                             out_combine_idx,
+                                             out_token_count,
+                                             ws_logits_split,
+                                             eid_scratch,
+                                             T_local,
+                                             D,
+                                             E,
+                                             K,
+                                             norm_topk,
+                                             route_scale,
+                                             smooth_per_expert,
+                                             hidden_words);
   } else if (q == 1 && sm == 1) {
-    mega_gate_dispatch_decode_kernel<1, 1><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, out_dispatch, out_rw,
-        out_combine_idx, out_token_count, ws_logits_split, eid_scratch,
-        T_local, D, E, K, norm_topk, route_scale, smooth_per_expert, hidden_words);
+    mega_gate_dispatch_decode_kernel<1, 1>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             out_dispatch,
+                                             out_rw,
+                                             out_combine_idx,
+                                             out_token_count,
+                                             ws_logits_split,
+                                             eid_scratch,
+                                             T_local,
+                                             D,
+                                             E,
+                                             K,
+                                             norm_topk,
+                                             route_scale,
+                                             smooth_per_expert,
+                                             hidden_words);
   } else {
-    mega_gate_dispatch_decode_kernel<1, 2><<<dim, cnrtFuncTypeUnion8, queue>>>(
-        x_local, gate_w, score_bias, input_smooth, out_dispatch, out_rw,
-        out_combine_idx, out_token_count, ws_logits_split, eid_scratch,
-        T_local, D, E, K, norm_topk, route_scale, smooth_per_expert, hidden_words);
+    mega_gate_dispatch_decode_kernel<1, 2>
+        <<<dim, cnrtFuncTypeUnion8, queue>>>(x_local,
+                                             gate_w,
+                                             score_bias,
+                                             input_smooth,
+                                             out_dispatch,
+                                             out_rw,
+                                             out_combine_idx,
+                                             out_token_count,
+                                             ws_logits_split,
+                                             eid_scratch,
+                                             T_local,
+                                             D,
+                                             E,
+                                             K,
+                                             norm_topk,
+                                             route_scale,
+                                             smooth_per_expert,
+                                             hidden_words);
   }
   return true;
 }

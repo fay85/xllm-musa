@@ -23,7 +23,6 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
-#include "kernels/mlu/bangc/include/qwen_flash_next.h"
 #include "platform/platform.h"
 
 namespace xllm::kernel::mlu::bangc {
@@ -236,51 +235,6 @@ TEST(QwenGrTest, NumericalContractPreservesLayoutsAndEmptyDimensions) {
       }
       expect_inputs_equal(before, input);
     }
-  }
-}
-
-TEST(QwenGrTest, DownInjectMatchesSeparateProjectionsAcrossRowTiles) {
-  torch::NoGradGuard no_grad;
-  torch::manual_seed(42);
-  const auto options = torch::TensorOptions().dtype(torch::kBFloat16);
-  const torch::Device device(Platform::type_torch(), 0);
-  const auto down = (torch::randn({320, 10240}, options) * 0.02).to(device);
-  const auto inject = (torch::randn({4, 10240}, options) * 0.02).to(device);
-  const auto packed = pack_gr_down_inject(down, inject);
-  ASSERT_TRUE(packed.defined());
-  // Empty, single-row, small verification batch, and a partial second tile.
-  for (const int64_t rows : {0, 1, 4, 2049}) {
-    SCOPED_TRACE(rows);
-    const auto x = torch::randn({rows, 10240}, options).to(device);
-    const auto [low, a] = gr_down_inject(x, packed);
-    const auto expected_low = torch::silu(torch::linear(x, down) / 4);
-    const auto expected_a = 2 * torch::sigmoid(torch::linear(x, inject) / 4);
-    ASSERT_EQ(low.sizes(), expected_low.sizes());
-    ASSERT_EQ(a.sizes(), expected_a.sizes());
-    EXPECT_TRUE(
-        torch::allclose(low, expected_low, /*rtol=*/0.02, /*atol=*/0.002));
-    EXPECT_TRUE(torch::allclose(a, expected_a, /*rtol=*/0.02, /*atol=*/0.002));
-  }
-}
-
-TEST(QwenGrTest, UpMixPreservesSigmoidAtNegativeTableBoundary) {
-  torch::NoGradGuard no_grad;
-  const torch::Device device(Platform::type_torch(), 0);
-  const auto options =
-      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
-  const auto up = torch::zeros({10240, 320}, options);
-  up.select(1, 0).fill_(-7.75);
-  for (const int64_t rows : {1, 65}) {
-    SCOPED_TRACE(rows);
-    const auto low = torch::zeros({rows, 320}, options);
-    low.select(1, 0).fill_(1);
-    const auto normed = torch::full({rows, 10240}, 32, options);
-    const auto mixed = try_gr_up_mix(low, up, normed, /*streams=*/4);
-    const auto expected =
-        torch::full({rows, 2560}, -7.75, options).sigmoid() * 32;
-    ASSERT_TRUE(mixed.defined());
-    EXPECT_TRUE(
-        torch::allclose(mixed, expected, /*rtol=*/0.02, /*atol=*/0.002));
   }
 }
 

@@ -16,26 +16,26 @@ limitations under the License.
 #include <climits>
 #include <cstdint>
 
-#include "kernels/mlu/bangc/src/qwen_flash_next/device_topology.h"
-#include "kernels/mlu/bangc/src/qwen_flash_next/launchers.h"
+#include "kernels/mlu/bangc/src/common/device_topology.h"
+#include "kernels/mlu/bangc/src/qwen_qsa_projection/launchers.h"
 
 namespace xllm::kernel::mlu::bangc {
 
 namespace {
 
-constexpr int kHeads = 4;
-constexpr int kHeadDim = 128;
-constexpr int kRopeDim = 64;
-constexpr int kHalfRope = 32;
-constexpr int kRowElems = kHeads * kHeadDim;  // 512
-constexpr int kTileRows = 32;
-constexpr int kCorePerCluster = 4;
+constexpr int32_t kHeads = 4;
+constexpr int32_t kHeadDim = 128;
+constexpr int32_t kRopeDim = 64;
+constexpr int32_t kHalfRope = 32;
+constexpr int32_t kRowElems = kHeads * kHeadDim;  // 512
+constexpr int32_t kTileRows = 32;
+constexpr int32_t kCorePerCluster = 4;
 constexpr float kInvHeadDim = 1.0f / static_cast<float>(kHeadDim);
 
 __mlu_func__ void load_query_tile_io0(bfloat16_t* dst,
                                       const bfloat16_t* query,
                                       int64_t row_start,
-                                      int n_rows,
+                                      int32_t n_rows,
                                       int64_t query_row_stride) {
   const bfloat16_t* src = query + row_start * query_row_stride;
   constexpr uint32_t kRowBytes =
@@ -56,7 +56,7 @@ __mlu_func__ void load_query_tile_io0(bfloat16_t* dst,
                        static_cast<int32_t>(src_stride_bytes),
                        static_cast<uint32_t>(n_rows - 1));
   } else {
-    for (int r = 0; r < n_rows; ++r) {
+    for (int32_t r = 0; r < n_rows; ++r) {
       __memcpy_io0_async(dst + r * kRowElems,
                          src + r * query_row_stride,
                          kRowBytes,
@@ -72,7 +72,7 @@ __mlu_func__ void load_tile_io0(bfloat16_t* q_dst,
                                 const bfloat16_t* cos,
                                 const bfloat16_t* sin,
                                 int64_t row_start,
-                                int n_rows,
+                                int32_t n_rows,
                                 int64_t query_row_stride) {
   load_query_tile_io0(q_dst, query, row_start, n_rows, query_row_stride);
   const uint32_t trig_bytes =

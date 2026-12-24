@@ -18,7 +18,6 @@ limitations under the License.
 #include <utility>
 
 #include "framework/core/MLUStream.h"
-#include "kernels/mlu/bangc/include/qwen_flash_next.h"
 #include "kernels/mlu/bangc/src/qwen_qsa_projection/launchers.h"
 #include "kernels/mlu/bangc/torch_api/common/tensor_view.h"
 
@@ -77,11 +76,12 @@ bool supports_resources(const ProjectionResources& resources) {
          resources.wram >= kWramBytes && resources.nram >= kNramBytes;
 }
 
-bool is_bf16_row_view(const torch::Tensor& tensor,
-                      const torch::Device& device) {
+bool is_typed_row_view(const torch::Tensor& tensor,
+                       const torch::Device& device,
+                       torch::ScalarType dtype) {
   if (!tensor.defined() || tensor.device() != device ||
-      tensor.scalar_type() != torch::kBFloat16 || tensor.dim() < 1 ||
-      tensor.dim() > 4 || tensor.stride(-1) != 1) {
+      tensor.scalar_type() != dtype || tensor.dim() < 1 || tensor.dim() > 4 ||
+      tensor.stride(-1) != 1) {
     return false;
   }
   for (int64_t axis = 0; axis < tensor.dim(); ++axis) {
@@ -90,6 +90,11 @@ bool is_bf16_row_view(const torch::Tensor& tensor,
     }
   }
   return true;
+}
+
+bool is_bf16_row_view(const torch::Tensor& tensor,
+                      const torch::Device& device) {
+  return is_typed_row_view(tensor, device, torch::kBFloat16);
 }
 
 bool has_representable_source_stride(const torch::Tensor& tensor) {
@@ -111,16 +116,16 @@ View dense_cache_view(const torch::Tensor& tensor) {
   return view;
 }
 
-}  // namespace
-
-bool supports_qwen_qsa_projection(const QsaProjectionInput& input) {
+bool supports_qsa_projection_common(const QsaProjectionInput& input,
+                                    bool allow_w8a8_qkv) {
   if (!input.input.defined() || input.input.dim() != 2 ||
       !input.input.device().is_privateuseone()) {
     return false;
   }
   const torch::Device device = input.input.device();
+  const bool qkv_quantized = allow_w8a8_qkv && input.qkv_weight.defined() &&
+                             input.qkv_weight.scalar_type() == torch::kInt8;
   for (const auto& tensor : {input.input,
-                             input.qkv_weight,
                              input.index_weight,
                              input.cosine,
                              input.sine,
@@ -130,6 +135,13 @@ bool supports_qwen_qsa_projection(const QsaProjectionInput& input) {
     if (!is_bf16_row_view(tensor, device)) {
       return false;
     }
+  }
+  if (qkv_quantized) {
+    if (!is_typed_row_view(input.qkv_weight, device, torch::kInt8)) {
+      return false;
+    }
+  } else if (!is_bf16_row_view(input.qkv_weight, device)) {
+    return false;
   }
   if (input.qkv_weight.dim() != 2 || input.index_weight.dim() != 2 ||
       input.cosine.dim() != 2 || input.sine.sizes() != input.cosine.sizes() ||
@@ -141,6 +153,22 @@ bool supports_qwen_qsa_projection(const QsaProjectionInput& input) {
   for (const auto& tensor : {input.q_gamma, input.k_gamma, input.index_gamma}) {
     if (!tensor.defined() || tensor.device() != device ||
         tensor.scalar_type() != torch::kFloat32 || !tensor.is_contiguous()) {
+      return false;
+    }
+  }
+  if (qkv_quantized) {
+    if (!input.qkv_weight_scale.defined() ||
+        input.qkv_weight_scale.device() != device ||
+        input.qkv_weight_scale.scalar_type() != torch::kFloat32 ||
+        !input.qkv_weight_scale.is_contiguous() ||
+        input.qkv_weight_scale.numel() != input.qkv_weight.size(0)) {
+      return false;
+    }
+    if (input.qkv_input_smooth.defined() &&
+        (input.qkv_input_smooth.device() != device ||
+         input.qkv_input_smooth.scalar_type() != torch::kFloat32 ||
+         !input.qkv_input_smooth.is_contiguous() ||
+         input.qkv_input_smooth.numel() != input.input.size(1))) {
       return false;
     }
   }
@@ -194,6 +222,12 @@ bool supports_qwen_qsa_projection(const QsaProjectionInput& input) {
   return supports_resources(projection_resources());
 }
 
+}  // namespace
+
+bool supports_qwen_qsa_projection(const QsaProjectionInput& input) {
+  return supports_qsa_projection_common(input, /*allow_w8a8_qkv=*/false);
+}
+
 namespace {
 
 constexpr int32_t kCpFieldWidth = 256;
@@ -201,14 +235,31 @@ constexpr int32_t kCpRecordWidth = 3 * kCpFieldWidth;
 
 // The standalone IndexQ kernel partitions rows across 32 IPUs. Decode must
 // match that reduction order, and the CP branch uses the same 8-cluster grid.
-bool supports_local_projection(const QsaProjectionInput& input) {
-  if (!supports_qwen_qsa_projection(input)) {
+bool supports_local_projection(const QsaProjectionInput& input,
+                               bool allow_w8a8_qkv = false) {
+  if (!supports_qsa_projection_common(input, allow_w8a8_qkv)) {
     return false;
   }
   const int64_t hidden = input.input.size(1);
-  if (!((hidden == 2048 && input.query_heads == 8) ||
-        (hidden == 2560 && input.query_heads == 3)) ||
-      input.index_heads != 4 || input.index_gamma.numel() != 128 ||
+  const bool qkv_quantized = input.qkv_weight.scalar_type() == torch::kInt8;
+  if (qkv_quantized) {
+    const int64_t qkv_clusters = (2 * (input.query_heads + 1) + 3) / 4;
+    const int64_t idx_clusters = (input.index_heads + 1 + 3) / 4;
+    auto fits_w8a8_wram_stride = [](const torch::Tensor& tensor) -> bool {
+      return tensor.size(0) <= 1 ||
+             tensor.stride(0) <= std::numeric_limits<int32_t>::max() /
+                                     (4 * tensor.element_size());
+    };
+    if (hidden != 2048 || qkv_clusters + idx_clusters > 8 ||
+        !fits_w8a8_wram_stride(input.qkv_weight) ||
+        !fits_w8a8_wram_stride(input.index_weight)) {
+      return false;
+    }
+  } else if (!((hidden == 2048 && input.query_heads == 8) ||
+               (hidden == 2560 && input.query_heads == 3))) {
+    return false;
+  }
+  if (input.index_heads != 4 || input.index_gamma.numel() != 128 ||
       input.cosine.size(1) != 64 || input.key_cache.size(1) != 1 ||
       input.key_cache.size(2) != 16 || input.key_cache.size(3) != 256 ||
       static_cast<float>(input.eps) != 1e-6F) {
@@ -248,6 +299,13 @@ QsaProjectionParams projection_params(const QsaProjectionInput& input) {
   params.q_gamma = input.q_gamma.data_ptr<float>();
   params.k_gamma = input.k_gamma.data_ptr<float>();
   params.iq_gamma = input.index_gamma.data_ptr<float>();
+  params.qkv_quantized = input.qkv_weight.scalar_type() == torch::kInt8;
+  params.qkv_weight_scale =
+      params.qkv_quantized ? input.qkv_weight_scale.data_ptr<float>() : nullptr;
+  params.qkv_input_smooth =
+      params.qkv_quantized && input.qkv_input_smooth.defined()
+          ? input.qkv_input_smooth.data_ptr<float>()
+          : nullptr;
   params.rows = rows;
   params.hidden = input.input.size(1);
   params.cache_pages = dense_cache ? 1 : input.key_cache.size(0);
@@ -323,7 +381,8 @@ QsaProjectionOutput qwen_qsa_projection(const QsaProjectionInput& input) {
 
 bool supports_qwen_qsa_decode_projection(const QsaProjectionInput& input) {
   if (input.cache_mode != QsaProjectionCacheMode::PAGED ||
-      input.prepare_index_query || !supports_local_projection(input)) {
+      input.prepare_index_query ||
+      !supports_local_projection(input, /*allow_w8a8_qkv=*/true)) {
     return false;
   }
   if (needs_separate_index_query(input)) {
@@ -438,6 +497,47 @@ void qwen_qsa_cp_restore_cache(const torch::Tensor& gathered,
                         input.index_cache.data_ptr(),
                         static_cast<int32_t>(rows),
                         static_cast<int32_t>(capacity));
+}
+
+torch::Tensor try_qsa_index_query(const torch::Tensor& query,
+                                  const torch::Tensor& scale,
+                                  const torch::Tensor& cos,
+                                  const torch::Tensor& sin,
+                                  double eps) {
+  if (!query.defined() || !std::isfinite(eps) ||
+      static_cast<float>(eps) <= 0.0f) {
+    return {};
+  }
+  const auto is_contiguous_typed = [](const torch::Tensor& x,
+                                      const torch::Device& device,
+                                      torch::ScalarType type) {
+    return x.defined() && x.device() == device && x.scalar_type() == type &&
+           x.is_contiguous();
+  };
+  const torch::Device device = query.device();
+  if (!device.is_privateuseone() || query.scalar_type() != torch::kBFloat16 ||
+      query.dim() != 3 || query.size(1) != 4 || query.size(2) != 128 ||
+      query.stride(0) < 512 || query.stride(1) != 128 || query.stride(2) != 1 ||
+      !is_contiguous_typed(scale, device, torch::kFloat32) ||
+      scale.sizes() != torch::IntArrayRef({128}) ||
+      !is_contiguous_typed(cos, device, torch::kBFloat16) ||
+      !is_contiguous_typed(sin, device, torch::kBFloat16) ||
+      cos.sizes() != torch::IntArrayRef({query.size(0), 64}) ||
+      cos.sizes() != sin.sizes()) {
+    return {};
+  }
+  const torch::DeviceGuard guard(device);
+  torch::Tensor out = torch::empty(query.sizes(), query.options());
+  launch_qsa_index_query(torch_mlu::getCurMLUStream(),
+                         query.size(0),
+                         query.stride(0),
+                         query.data_ptr(),
+                         scale.data_ptr<float>(),
+                         cos.data_ptr(),
+                         sin.data_ptr(),
+                         static_cast<float>(eps),
+                         out.data_ptr());
+  return out;
 }
 
 }  // namespace xllm::kernel::mlu::bangc

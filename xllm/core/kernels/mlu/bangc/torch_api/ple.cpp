@@ -30,10 +30,19 @@ limitations under the License.
 
 namespace xllm::kernel::mlu::bangc {
 namespace {
-constexpr int64_t kH = 2560;
-constexpr int64_t kD = 10240;
-constexpr int64_t kN = 12800;
 constexpr int64_t kQueries = 4;
+
+int32_t checked_hidden(int64_t hidden, const char* name) {
+  CHECK(hidden == 2048 || hidden == 2560)
+      << name << " hidden_size must be 2048 or 2560, got " << hidden;
+  return static_cast<int32_t>(hidden);
+}
+
+int32_t checked_width(int64_t width, const char* name) {
+  CHECK(width == 8192 || width == 10240)
+      << name << " width must be 8192 or 10240, got " << width;
+  return static_cast<int32_t>(width);
+}
 
 struct TensorArgument {
   const torch::Tensor* tensor;
@@ -72,153 +81,173 @@ void check_disjoint(std::initializer_list<TensorArgument> mutated,
   }
 }
 
-void check_projection_weights(const torch::Tensor& weight,
-                              const torch::Tensor& packed_weight) {
+int32_t check_projection_weights(const torch::Tensor& weight,
+                                 const torch::Tensor& packed_weight) {
   CHECK(detail::check_tensor(weight, torch::kBFloat16))
       << "weight must have the expected dtype/device and be contiguous";
-  CHECK(weight.sizes() == torch::IntArrayRef({kN, kH}))
+  CHECK_EQ(weight.dim(), 2) << "weight must be a matrix";
+  const int32_t hidden = checked_hidden(weight.size(1), "weight");
+  const int64_t n = 5 * static_cast<int64_t>(hidden);
+  CHECK(weight.sizes() == torch::IntArrayRef({n, hidden}))
       << "weight has an unexpected shape";
   const torch::Device device = weight.device();
   CHECK(detail::check_tensor(packed_weight, torch::kBFloat16, device))
       << "packed_weight must have the expected dtype/device and be contiguous";
-  CHECK(packed_weight.sizes() == torch::IntArrayRef({kN, kH}))
+  CHECK(packed_weight.sizes() == torch::IntArrayRef({n, hidden}))
       << "packed_weight has an unexpected shape";
   check_disjoint({{&packed_weight, "packed_weight"}}, {{&weight, "weight"}});
+  return hidden;
 }
 
-void check_head_weights(const torch::Tensor& key_scale,
-                        const torch::Tensor& query_scale,
-                        const torch::Tensor& conv_scale,
-                        const torch::Tensor& affine_pair) {
+int32_t check_head_weights(const torch::Tensor& key_scale,
+                           const torch::Tensor& query_scale,
+                           const torch::Tensor& conv_scale,
+                           const torch::Tensor& affine_pair) {
   CHECK(detail::check_tensor(key_scale, torch::kFloat32))
       << "key_scale must have the expected dtype/device and be contiguous";
-  CHECK(key_scale.sizes() == torch::IntArrayRef({kD}))
-      << "key_scale has an unexpected shape";
+  CHECK_EQ(key_scale.dim(), 1) << "key_scale must be 1D";
+  const int32_t width = checked_width(key_scale.size(0), "key_scale");
+  const int64_t hidden = width / 4;
   const torch::Device device = key_scale.device();
   CHECK(detail::check_tensor(query_scale, torch::kFloat32, device))
       << "query_scale must have the expected dtype/device and be contiguous";
-  CHECK(query_scale.sizes() == torch::IntArrayRef({kD}))
+  CHECK(query_scale.sizes() == torch::IntArrayRef({width}))
       << "query_scale has an unexpected shape";
   CHECK(detail::check_tensor(conv_scale, torch::kFloat32, device))
       << "conv_scale must have the expected dtype/device and be contiguous";
-  CHECK(conv_scale.sizes() == torch::IntArrayRef({kD}))
+  CHECK(conv_scale.sizes() == torch::IntArrayRef({width}))
       << "conv_scale has an unexpected shape";
   CHECK(detail::check_tensor(affine_pair, torch::kBFloat16, device))
       << "affine_pair must have the expected dtype/device and be contiguous";
-  CHECK(affine_pair.sizes() == torch::IntArrayRef({4, 2, kH}))
+  CHECK(affine_pair.sizes() == torch::IntArrayRef({4, 2, hidden}))
       << "affine_pair has an unexpected shape";
   check_disjoint({{&affine_pair, "affine_pair"}},
                  {{&key_scale, "key_scale"},
                   {&query_scale, "query_scale"},
                   {&conv_scale, "conv_scale"}});
+  return width;
 }
 
-int32_t check_projection(const torch::Tensor& embedding,
-                         const torch::Tensor& packed_weight,
-                         const torch::Tensor& kv) {
-  const int32_t rows = checked_rows(embedding, kH, "embedding");
+std::pair<int32_t, int32_t> check_projection(const torch::Tensor& embedding,
+                                             const torch::Tensor& packed_weight,
+                                             const torch::Tensor& kv) {
+  CHECK(embedding.defined() && embedding.dim() == 2)
+      << "embedding must be a matrix";
+  const int32_t hidden = checked_hidden(embedding.size(1), "embedding");
+  const int64_t n = 5 * static_cast<int64_t>(hidden);
+  const int32_t rows = checked_rows(embedding, hidden, "embedding");
   const torch::Device device = embedding.device();
   CHECK(detail::check_tensor(packed_weight, torch::kBFloat16, device))
       << "packed_weight must have the expected dtype/device and be contiguous";
-  CHECK(packed_weight.sizes() == torch::IntArrayRef({kN, kH}))
+  CHECK(packed_weight.sizes() == torch::IntArrayRef({n, hidden}))
       << "packed_weight has an unexpected shape";
   CHECK(detail::check_tensor(kv, torch::kBFloat16, device))
       << "kv must have the expected dtype/device and be contiguous";
-  CHECK(kv.sizes() == torch::IntArrayRef({rows, kN}))
+  CHECK(kv.sizes() == torch::IntArrayRef({rows, n}))
       << "kv has an unexpected shape";
   check_disjoint(
       {{&kv, "kv"}},
       {{&embedding, "embedding"}, {&packed_weight, "packed_weight"}});
-  return rows;
+  return {rows, hidden};
 }
 
-int32_t check_head(const torch::Tensor& kv,
-                   const torch::Tensor& hidden,
-                   const torch::Tensor& affine_pair,
-                   const torch::Tensor& values,
-                   const torch::Tensor& normalized) {
-  const int32_t rows = checked_rows(kv, kN, "kv");
+std::pair<int32_t, int32_t> check_head(const torch::Tensor& kv,
+                                       const torch::Tensor& hidden,
+                                       const torch::Tensor& affine_pair,
+                                       const torch::Tensor& values,
+                                       const torch::Tensor& normalized) {
+  CHECK(detail::check_tensor(affine_pair, torch::kBFloat16))
+      << "affine_pair must have the expected dtype/device and be contiguous";
+  CHECK_EQ(affine_pair.dim(), 3) << "affine_pair must be 3D";
+  const int32_t h = checked_hidden(affine_pair.size(2), "affine_pair");
+  const int64_t d = 4 * static_cast<int64_t>(h);
+  const int64_t n = 5 * static_cast<int64_t>(h);
+  const int32_t rows = checked_rows(kv, n, "kv");
   const torch::Device device = kv.device();
   CHECK(detail::check_tensor(hidden, torch::kBFloat16, device))
       << "hidden must have the expected dtype/device and be contiguous";
-  CHECK(hidden.sizes() == torch::IntArrayRef({rows, kD}))
+  CHECK(hidden.sizes() == torch::IntArrayRef({rows, d}))
       << "hidden has an unexpected shape";
   CHECK(detail::check_tensor(affine_pair, torch::kBFloat16, device))
       << "affine_pair must have the expected dtype/device and be contiguous";
-  CHECK(affine_pair.sizes() == torch::IntArrayRef({4, 2, kH}))
+  CHECK(affine_pair.sizes() == torch::IntArrayRef({4, 2, h}))
       << "affine_pair has an unexpected shape";
   CHECK(detail::check_tensor(values, torch::kBFloat16, device))
       << "values must have the expected dtype/device and be contiguous";
-  CHECK(values.sizes() == torch::IntArrayRef({rows, kD}))
+  CHECK(values.sizes() == torch::IntArrayRef({rows, d}))
       << "values has an unexpected shape";
   CHECK(detail::check_tensor(normalized, torch::kBFloat16, device))
       << "normalized must have the expected dtype/device and be contiguous";
-  CHECK(normalized.sizes() == torch::IntArrayRef({rows, kD}))
+  CHECK(normalized.sizes() == torch::IntArrayRef({rows, d}))
       << "normalized has an unexpected shape";
   check_disjoint(
       {{&values, "values"}, {&normalized, "normalized"}},
       {{&kv, "kv"}, {&hidden, "hidden"}, {&affine_pair, "affine_pair"}});
-  return rows;
+  return {rows, h};
 }
 
-int32_t check_tail(const torch::Tensor& values,
-                   const torch::Tensor& normalized,
-                   const torch::Tensor& history,
-                   const torch::Tensor& taps,
-                   const torch::Tensor& hidden,
-                   const torch::Tensor& output) {
-  const int32_t rows = checked_rows(values, kD, "values");
+std::pair<int32_t, int32_t> check_tail(const torch::Tensor& values,
+                                       const torch::Tensor& normalized,
+                                       const torch::Tensor& history,
+                                       const torch::Tensor& taps,
+                                       const torch::Tensor& hidden,
+                                       const torch::Tensor& output) {
+  CHECK(values.defined() && values.dim() == 2) << "values must be a matrix";
+  const int32_t d = checked_width(values.size(1), "values");
+  const int32_t rows = checked_rows(values, d, "values");
   const torch::Device device = values.device();
   CHECK(detail::check_tensor(normalized, torch::kBFloat16, device))
       << "normalized must have the expected dtype/device and be contiguous";
-  CHECK(normalized.sizes() == torch::IntArrayRef({rows, kD}))
+  CHECK(normalized.sizes() == torch::IntArrayRef({rows, d}))
       << "normalized has an unexpected shape";
   CHECK(detail::check_tensor(history, torch::kBFloat16, device))
       << "history must have the expected dtype/device and be contiguous";
-  CHECK(history.sizes() == torch::IntArrayRef({rows / kQueries, 13, kD}))
+  CHECK(history.sizes() == torch::IntArrayRef({rows / kQueries, 13, d}))
       << "history has an unexpected shape";
   CHECK(detail::check_tensor(taps, torch::kFloat32, device))
       << "taps must have the expected dtype/device and be contiguous";
-  CHECK(taps.sizes() == torch::IntArrayRef({4, kD}))
+  CHECK(taps.sizes() == torch::IntArrayRef({4, d}))
       << "taps has an unexpected shape";
   CHECK(detail::check_tensor(hidden, torch::kBFloat16, device))
       << "hidden must have the expected dtype/device and be contiguous";
-  CHECK(hidden.sizes() == torch::IntArrayRef({rows, kD}))
+  CHECK(hidden.sizes() == torch::IntArrayRef({rows, d}))
       << "hidden has an unexpected shape";
   CHECK(detail::check_tensor(output, torch::kBFloat16, device))
       << "output must have the expected dtype/device and be contiguous";
-  CHECK(output.sizes() == torch::IntArrayRef({rows, kD}))
+  CHECK(output.sizes() == torch::IntArrayRef({rows, d}))
       << "output has an unexpected shape";
   check_disjoint({{&history, "history"}, {&output, "output"}},
                  {{&values, "values"},
                   {&normalized, "normalized"},
                   {&taps, "taps"},
                   {&hidden, "hidden"}});
-  return rows;
+  return {rows, d};
 }
 }  // namespace
 
 void ple_pack_projection_out(const torch::Tensor& weight,
                              torch::Tensor& packed_weight) {
-  check_projection_weights(weight, packed_weight);
+  const int32_t hidden = check_projection_weights(weight, packed_weight);
   const torch::DeviceGuard guard(weight.device());
-  launch_pack_projection_bf16(torch_mlu::getCurMLUStream(),
-                              weight.data_ptr(),
-                              packed_weight.data_ptr());
+  CHECK(launch_pack_projection_bf16(torch_mlu::getCurMLUStream(),
+                                    weight.data_ptr(),
+                                    packed_weight.data_ptr(),
+                                    hidden));
 }
 
 void ple_prepare_head_out(const torch::Tensor& key_scale,
                           const torch::Tensor& query_scale,
                           const torch::Tensor& conv_scale,
                           torch::Tensor& affine_pair) {
-  check_head_weights(key_scale, query_scale, conv_scale, affine_pair);
+  const int32_t width =
+      check_head_weights(key_scale, query_scale, conv_scale, affine_pair);
   const torch::DeviceGuard guard(key_scale.device());
   launch_prepare_head_scale_packed_hc(torch_mlu::getCurMLUStream(),
                                       key_scale.data_ptr(),
                                       query_scale.data_ptr(),
                                       conv_scale.data_ptr(),
                                       affine_pair.data_ptr(),
-                                      static_cast<int32_t>(kD));
+                                      width);
 }
 
 void ple_prepare_weights_out(const torch::Tensor& weight,
@@ -227,8 +256,10 @@ void ple_prepare_weights_out(const torch::Tensor& weight,
                              const torch::Tensor& conv_scale,
                              torch::Tensor& packed_weight,
                              torch::Tensor& affine_pair) {
-  check_projection_weights(weight, packed_weight);
-  check_head_weights(key_scale, query_scale, conv_scale, affine_pair);
+  const int32_t hidden = check_projection_weights(weight, packed_weight);
+  const int32_t width =
+      check_head_weights(key_scale, query_scale, conv_scale, affine_pair);
+  CHECK_EQ(width, 4 * hidden) << "PLE weight hidden sizes must match";
   CHECK(weight.device() == key_scale.device())
       << "All PLE weights must share one MLU device";
   check_disjoint(
@@ -239,26 +270,14 @@ void ple_prepare_weights_out(const torch::Tensor& weight,
        {&conv_scale, "conv_scale"}});
   const torch::DeviceGuard guard(weight.device());
   const cnrtQueue_t queue = torch_mlu::getCurMLUStream();
-  launch_pack_projection_bf16(
-      queue, weight.data_ptr(), packed_weight.data_ptr());
+  CHECK(launch_pack_projection_bf16(
+      queue, weight.data_ptr(), packed_weight.data_ptr(), hidden));
   launch_prepare_head_scale_packed_hc(queue,
                                       key_scale.data_ptr(),
                                       query_scale.data_ptr(),
                                       conv_scale.data_ptr(),
                                       affine_pair.data_ptr(),
-                                      static_cast<int32_t>(kD));
-}
-
-void ple_projection_out(const torch::Tensor& embedding,
-                        const torch::Tensor& packed_weight,
-                        torch::Tensor& kv) {
-  const int32_t rows = check_projection(embedding, packed_weight, kv);
-  const torch::DeviceGuard guard(embedding.device());
-  launch_projection_packed_bf16(torch_mlu::getCurMLUStream(),
-                                embedding.data_ptr(),
-                                packed_weight.data_ptr(),
-                                kv.data_ptr(),
-                                rows);
+                                      width);
 }
 
 void ple_head_out(const torch::Tensor& kv,
@@ -266,34 +285,17 @@ void ple_head_out(const torch::Tensor& kv,
                   const torch::Tensor& affine_pair,
                   torch::Tensor& values,
                   torch::Tensor& normalized) {
-  const int32_t rows = check_head(kv, hidden, affine_pair, values, normalized);
+  const auto [rows, h] =
+      check_head(kv, hidden, affine_pair, values, normalized);
   const torch::DeviceGuard guard(kv.device());
-  launch_head_prepared_packed_hc(torch_mlu::getCurMLUStream(),
-                                 kv.data_ptr(),
-                                 hidden.data_ptr(),
-                                 affine_pair.data_ptr(),
-                                 values.data_ptr(),
-                                 normalized.data_ptr(),
-                                 rows);
-}
-
-void ple_tail_out(const torch::Tensor& values,
-                  const torch::Tensor& normalized,
-                  torch::Tensor& history,
-                  const torch::Tensor& taps,
-                  const torch::Tensor& hidden,
-                  torch::Tensor& output) {
-  const int32_t rows =
-      check_tail(values, normalized, history, taps, hidden, output);
-  const torch::DeviceGuard guard(values.device());
-  launch_tail(torch_mlu::getCurMLUStream(),
-              values.data_ptr(),
-              normalized.data_ptr(),
-              history.data_ptr(),
-              taps.data_ptr(),
-              hidden.data_ptr(),
-              output.data_ptr(),
-              rows / static_cast<int32_t>(kQueries));
+  CHECK(launch_head_prepared_packed_hc(torch_mlu::getCurMLUStream(),
+                                       kv.data_ptr(),
+                                       hidden.data_ptr(),
+                                       affine_pair.data_ptr(),
+                                       values.data_ptr(),
+                                       normalized.data_ptr(),
+                                       rows,
+                                       h));
 }
 
 void ple_forward_out(const torch::Tensor& embedding,
@@ -306,9 +308,15 @@ void ple_forward_out(const torch::Tensor& embedding,
                      torch::Tensor& values,
                      torch::Tensor& normalized,
                      torch::Tensor& output) {
-  const int32_t rows = check_projection(embedding, packed_weight, kv);
-  check_head(kv, hidden, affine_pair, values, normalized);
-  check_tail(values, normalized, history, taps, hidden, output);
+  const auto [rows, h] = check_projection(embedding, packed_weight, kv);
+  const auto [head_rows, head_h] =
+      check_head(kv, hidden, affine_pair, values, normalized);
+  const auto [tail_rows, tail_width] =
+      check_tail(values, normalized, history, taps, hidden, output);
+  CHECK_EQ(rows, head_rows);
+  CHECK_EQ(rows, tail_rows);
+  CHECK_EQ(h, head_h);
+  CHECK_EQ(4 * h, tail_width);
   check_disjoint({{&history, "history"},
                   {&kv, "kv"},
                   {&values, "values"},
@@ -321,26 +329,29 @@ void ple_forward_out(const torch::Tensor& embedding,
                   {&taps, "taps"}});
   const torch::DeviceGuard guard(embedding.device());
   const cnrtQueue_t queue = torch_mlu::getCurMLUStream();
-  launch_projection_packed_bf16(queue,
-                                embedding.data_ptr(),
-                                packed_weight.data_ptr(),
-                                kv.data_ptr(),
-                                rows);
-  launch_head_prepared_packed_hc(queue,
-                                 kv.data_ptr(),
-                                 hidden.data_ptr(),
-                                 affine_pair.data_ptr(),
-                                 values.data_ptr(),
-                                 normalized.data_ptr(),
-                                 rows);
-  launch_tail(queue,
-              values.data_ptr(),
-              normalized.data_ptr(),
-              history.data_ptr(),
-              taps.data_ptr(),
-              hidden.data_ptr(),
-              output.data_ptr(),
-              rows / static_cast<int32_t>(kQueries));
+  CHECK(launch_projection_packed_bf16(queue,
+                                      embedding.data_ptr(),
+                                      packed_weight.data_ptr(),
+                                      kv.data_ptr(),
+                                      rows,
+                                      h));
+  CHECK(launch_head_prepared_packed_hc(queue,
+                                       kv.data_ptr(),
+                                       hidden.data_ptr(),
+                                       affine_pair.data_ptr(),
+                                       values.data_ptr(),
+                                       normalized.data_ptr(),
+                                       rows,
+                                       h));
+  CHECK(launch_tail(queue,
+                    values.data_ptr(),
+                    normalized.data_ptr(),
+                    history.data_ptr(),
+                    taps.data_ptr(),
+                    hidden.data_ptr(),
+                    output.data_ptr(),
+                    rows / static_cast<int32_t>(kQueries),
+                    tail_width));
 }
 
 namespace {
@@ -389,31 +400,36 @@ void ple_head_general_out(const torch::Tensor& key,
                           torch::Tensor& normalized) {
   CHECK(key.defined());
   CHECK_EQ(key.dim(), 2);
+  CHECK(value.defined());
+  CHECK_EQ(value.dim(), 2);
   const int64_t rows = key.size(0);
   CHECK_GT(rows, 0);
+  const int32_t hidden_size = checked_hidden(value.size(1), "value");
+  const int64_t width = 4 * static_cast<int64_t>(hidden_size);
   const torch::Device device = key.device();
-  check_general_tensor(key, {rows, kWidth}, torch::kBFloat16, device);
-  check_general_tensor(value, {rows, kHidden}, torch::kBFloat16, device);
-  check_general_tensor(hidden, {rows, kWidth}, torch::kBFloat16, device);
-  check_general_tensor(key_scale, {kWidth}, torch::kFloat32, device);
-  check_general_tensor(query_scale, {kWidth}, torch::kFloat32, device);
-  check_general_tensor(conv_scale, {kWidth}, torch::kFloat32, device);
-  check_general_tensor(values, {rows, kWidth}, torch::kFloat32, device);
-  check_general_tensor(normalized, {rows, kWidth}, torch::kFloat32, device);
+  check_general_tensor(key, {rows, width}, torch::kBFloat16, device);
+  check_general_tensor(value, {rows, hidden_size}, torch::kBFloat16, device);
+  check_general_tensor(hidden, {rows, width}, torch::kBFloat16, device);
+  check_general_tensor(key_scale, {width}, torch::kFloat32, device);
+  check_general_tensor(query_scale, {width}, torch::kFloat32, device);
+  check_general_tensor(conv_scale, {width}, torch::kFloat32, device);
+  check_general_tensor(values, {rows, width}, torch::kFloat32, device);
+  check_general_tensor(normalized, {rows, width}, torch::kFloat32, device);
   check_general_disjoint(
       {&values, &normalized},
       {&key, &value, &hidden, &key_scale, &query_scale, &conv_scale});
   const torch::DeviceGuard guard(device);
-  launch_head_separate(torch_mlu::getCurMLUStream(),
-                       key.data_ptr(),
-                       value.data_ptr(),
-                       hidden.data_ptr(),
-                       key_scale.data_ptr(),
-                       query_scale.data_ptr(),
-                       conv_scale.data_ptr(),
-                       values.data_ptr(),
-                       normalized.data_ptr(),
-                       rows);
+  CHECK(launch_head_separate(torch_mlu::getCurMLUStream(),
+                             key.data_ptr(),
+                             value.data_ptr(),
+                             hidden.data_ptr(),
+                             key_scale.data_ptr(),
+                             query_scale.data_ptr(),
+                             conv_scale.data_ptr(),
+                             values.data_ptr(),
+                             normalized.data_ptr(),
+                             rows,
+                             hidden_size));
 }
 
 void ple_tail_general_out(const torch::Tensor& values,
@@ -426,6 +442,7 @@ void ple_tail_general_out(const torch::Tensor& values,
   CHECK_EQ(history.dim(), 3);
   const int64_t batch = history.size(0);
   const int64_t queries = history.size(1) - kHistory;
+  const int32_t width = checked_width(history.size(2), "history");
   CHECK_GT(batch, 0);
   CHECK_GT(queries, 0);
   CHECK_LE(batch, std::numeric_limits<int32_t>::max());
@@ -433,24 +450,25 @@ void ple_tail_general_out(const torch::Tensor& values,
   const int64_t rows = batch * queries;
   const torch::Device device = history.device();
   check_general_tensor(
-      history, {batch, kHistory + queries, kWidth}, torch::kBFloat16, device);
-  check_general_tensor(values, {rows, kWidth}, torch::kFloat32, device);
-  check_general_tensor(normalized, {rows, kWidth}, torch::kFloat32, device);
-  check_general_tensor(taps, {4, kWidth}, torch::kFloat32, device);
-  check_general_tensor(hidden, {rows, kWidth}, torch::kBFloat16, device);
-  check_general_tensor(output, {rows, kWidth}, torch::kBFloat16, device);
+      history, {batch, kHistory + queries, width}, torch::kBFloat16, device);
+  check_general_tensor(values, {rows, width}, torch::kFloat32, device);
+  check_general_tensor(normalized, {rows, width}, torch::kFloat32, device);
+  check_general_tensor(taps, {4, width}, torch::kFloat32, device);
+  check_general_tensor(hidden, {rows, width}, torch::kBFloat16, device);
+  check_general_tensor(output, {rows, width}, torch::kBFloat16, device);
   check_general_disjoint({&history, &output},
                          {&values, &normalized, &taps, &hidden});
   const torch::DeviceGuard guard(device);
-  launch_tail_general(torch_mlu::getCurMLUStream(),
-                      values.data_ptr(),
-                      normalized.data_ptr(),
-                      history.data_ptr(),
-                      taps.data_ptr(),
-                      hidden.data_ptr(),
-                      output.data_ptr(),
-                      static_cast<int32_t>(batch),
-                      static_cast<int32_t>(queries));
+  CHECK(launch_tail_general(torch_mlu::getCurMLUStream(),
+                            values.data_ptr(),
+                            normalized.data_ptr(),
+                            history.data_ptr(),
+                            taps.data_ptr(),
+                            hidden.data_ptr(),
+                            output.data_ptr(),
+                            static_cast<int32_t>(batch),
+                            static_cast<int32_t>(queries),
+                            width));
 }
 
 namespace {
@@ -566,18 +584,20 @@ bool try_ple_update_decode(const torch::Tensor& values,
                            const torch::Tensor& weights,
                            const torch::Tensor& hidden,
                            torch::Tensor& output) {
-  if (!detail::check_tensor(hidden, torch::kBFloat16) || hidden.dim() != 2 ||
-      hidden.size(1) != kDecodeWidth) {
+  if (!detail::check_tensor(hidden, torch::kBFloat16) || hidden.dim() != 2) {
+    return false;
+  }
+  const int64_t width = hidden.size(1);
+  if (width != kDecodeWidth && width != kWidth) {
     return false;
   }
   const int64_t batch = hidden.size(0);
   const torch::Device device = hidden.device();
   if (batch < 1 || batch > kMaxDecodeBatch ||
       !detail::check_tensor(history, torch::kBFloat16, device) ||
-      history.sizes() !=
-          torch::IntArrayRef({batch, kHistory + 1, kDecodeWidth}) ||
+      history.sizes() != torch::IntArrayRef({batch, kHistory + 1, width}) ||
       !detail::check_tensor(weights, torch::kFloat32, device) ||
-      weights.sizes() != torch::IntArrayRef({4, kDecodeWidth}) ||
+      weights.sizes() != torch::IntArrayRef({4, width}) ||
       !supports_ple_union8(device)) {
     return false;
   }
@@ -591,15 +611,15 @@ bool try_ple_update_decode(const torch::Tensor& values,
   check_general_disjoint({&history, &output},
                          {&values, &normalized, &weights, &hidden});
   const torch::DeviceGuard guard(device);
-  launch_ple_update_q1(torch_mlu::getCurMLUStream(),
-                       values.data_ptr(),
-                       normalized.data_ptr(),
-                       history.data_ptr(),
-                       weights.data_ptr<float>(),
-                       hidden.data_ptr(),
-                       output.data_ptr(),
-                       static_cast<uint32_t>(batch));
-  return true;
+  return launch_ple_update_q1(torch_mlu::getCurMLUStream(),
+                              values.data_ptr(),
+                              normalized.data_ptr(),
+                              history.data_ptr(),
+                              weights.data_ptr<float>(),
+                              hidden.data_ptr(),
+                              output.data_ptr(),
+                              static_cast<uint32_t>(batch),
+                              static_cast<int32_t>(width));
 }
 
 }  // namespace xllm::kernel::mlu::bangc

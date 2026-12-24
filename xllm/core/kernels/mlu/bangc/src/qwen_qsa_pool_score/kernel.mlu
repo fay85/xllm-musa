@@ -591,7 +591,6 @@ __mlu_global__ void pool_score_device(PoolScoreParams p, int64_t tasks) {
   }
 }
 #include "kernels/mlu/bangc/src/qwen_qsa_pool_score/causal_mask.h"
-#include "kernels/mlu/bangc/src/qwen_qsa_pool_score/short_history_device.h"
 #include "kernels/mlu/bangc/src/qwen_qsa_pool_score/wide_device.h"
 #include "kernels/mlu/bangc/src/qwen_qsa_pool_score/wide_shared_device.h"
 
@@ -687,125 +686,6 @@ void launch_wide_pool_score(cnrtQueue_t queue,
       <<<grid, cnrtFuncTypeBlock, queue>>>(wide, tasks, plan);
 }
 
-// Runtime cost proxy limits padded K work while reducing serial owner waves.
-// The additional64 rows are one tensor output-channel block, not theory work.
-int32_t choose_short_history_pools(const PoolScoreParams& p,
-                                   int32_t cores,
-                                   int32_t nram_bytes,
-                                   int32_t wram_bytes) {
-  int64_t minimum_rows = INT64_MAX;
-  int32_t selected = 0;
-  int64_t best_waves = INT64_MAX;
-  int64_t best_rows = INT64_MAX;
-  const auto admissible = [&](int32_t pools) {
-    const int64_t key =
-        int64_t{pools} * ShortHistoricalGeometry::kDim * sizeof(bfloat16_t);
-    const int64_t preparation = key + ShortHistoricalGeometry::kFreshPools *
-                                          ShortHistoricalGeometry::kDim * 24;
-    const int64_t scoring = 2 * ShortHistoricalGeometry::kQueryColumns *
-                                ShortHistoricalGeometry::kDim *
-                                sizeof(bfloat16_t) +
-                            int64_t{pools} *
-                                (ShortHistoricalGeometry::kQueryColumns +
-                                 ShortHistoricalGeometry::kQueryRows) *
-                                sizeof(float);
-    return std::max(preparation, scoring) +
-                   ShortHistoricalGeometry::kAuxiliaryReserve +
-                   ShortHistoricalGeometry::kStackReserve <=
-               nram_bytes &&
-           key <= wram_bytes;
-  };
-  constexpr int32_t kMaxShortPools = 1344;
-  // Include the original32-column baseline in the work floor, but retain its
-  // original implementation if it wins. New leaves are64-column aligned.
-  for (int32_t pools = 32; pools <= kMaxShortPools;
-       pools = pools == 32 ? 64 : pools + 64) {
-    if (!admissible(pools)) continue;
-    const int64_t owners = p.batch * ((p.groups + pools - 1) / pools);
-    const int64_t waves = (owners + cores - 1) / cores;
-    minimum_rows = std::min(minimum_rows, waves * pools);
-  }
-  for (int32_t pools = 32; pools <= kMaxShortPools;
-       pools = pools == 32 ? 64 : pools + 64) {
-    if (!admissible(pools)) continue;
-    const int64_t owners = p.batch * ((p.groups + pools - 1) / pools);
-    const int64_t waves = (owners + cores - 1) / cores;
-    const int64_t rows = waves * pools;
-    if (rows > minimum_rows + ShortHistoricalGeometry::kTensorColumns) continue;
-    if (waves < best_waves || (waves == best_waves && rows < best_rows)) {
-      selected = pools;
-      best_waves = waves;
-      best_rows = rows;
-    }
-  }
-  return selected;
-}
-
-template <int32_t Pools>
-void launch_short_history_leaf(cnrtQueue_t queue,
-                               const PoolScoreParams& params,
-                               int32_t cores) {
-  PoolScoreParams p = params;
-  p.query_tile =
-      std::min<int32_t>(ShortHistoricalGeometry::kQueryRows,
-                        ShortHistoricalGeometry::kQueryColumns / p.heads);
-  const int64_t tasks = p.batch * ((p.groups + Pools - 1) / Pools);
-  cnrtDim3_t grid = {
-      static_cast<uint32_t>(std::min<int64_t>(tasks, cores)), 1, 1};
-  const int64_t pool_tiles = (p.groups + Pools - 1) / Pools;
-  // Every request's full set of tiles lies in one task wave. This makes
-  // rotating its tile indices a bijection, including a partial final wave.
-  if (pool_tiles > 1 && (pool_tiles & (pool_tiles - 1)) == 0 &&
-      cores % pool_tiles == 0 && tasks > cores) {
-    pool_score_device_short_history<Pools, true>
-        <<<grid, cnrtFuncTypeBlock, queue>>>(p, tasks);
-    return;
-  }
-  pool_score_device_short_history<Pools, false>
-      <<<grid, cnrtFuncTypeBlock, queue>>>(p, tasks);
-}
-
-bool launch_short_history_score(cnrtQueue_t queue,
-                                const PoolScoreParams& p,
-                                int32_t cores,
-                                int32_t nram_bytes,
-                                int32_t wram_bytes) {
-  if (p.heads > ShortHistoricalGeometry::kQueryColumns || cores <= 0 ||
-      nram_bytes <= 0 || wram_bytes <= 0)
-    return false;
-  const int32_t pools =
-      choose_short_history_pools(p, cores, nram_bytes, wram_bytes);
-#define QSA_SHORT_POOL_CASE(P)                     \
-  case P:                                          \
-    launch_short_history_leaf<P>(queue, p, cores); \
-    return true;
-  switch (pools) {
-    QSA_SHORT_POOL_CASE(64)
-    QSA_SHORT_POOL_CASE(128)
-    QSA_SHORT_POOL_CASE(192)
-    QSA_SHORT_POOL_CASE(256)
-    QSA_SHORT_POOL_CASE(320)
-    QSA_SHORT_POOL_CASE(384)
-    QSA_SHORT_POOL_CASE(448)
-    QSA_SHORT_POOL_CASE(512)
-    QSA_SHORT_POOL_CASE(576)
-    QSA_SHORT_POOL_CASE(640)
-    QSA_SHORT_POOL_CASE(704)
-    QSA_SHORT_POOL_CASE(768)
-    QSA_SHORT_POOL_CASE(832)
-    QSA_SHORT_POOL_CASE(896)
-    QSA_SHORT_POOL_CASE(960)
-    QSA_SHORT_POOL_CASE(1024)
-    QSA_SHORT_POOL_CASE(1088)
-    QSA_SHORT_POOL_CASE(1152)
-    QSA_SHORT_POOL_CASE(1216)
-    QSA_SHORT_POOL_CASE(1280)
-    QSA_SHORT_POOL_CASE(1344)
-    default:
-      return false;
-  }
-#undef QSA_SHORT_POOL_CASE
-}
 }  // namespace
 
 template <bool Historical>
@@ -838,12 +718,6 @@ void launch_pool_score_impl(cnrtQueue_t queue,
                                       cores_per_cluster,
                                       nram_bytes,
                                       wram_bytes)) {
-      return;
-    }
-    if (params.dim <= ShortHistoricalGeometry::kDim &&
-        params.max_queries < 64 &&
-        launch_short_history_score(
-            queue, params, hardware_cores, nram_bytes, wram_bytes)) {
       return;
     }
   }

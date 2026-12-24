@@ -72,6 +72,8 @@ struct QsaProjectionParams {
   const float* q_gamma;
   const float* k_gamma;
   const float* iq_gamma;
+  const float* qkv_weight_scale;
+  const float* qkv_input_smooth;
   void* query;
   void* gate;
   void* index_query;
@@ -89,6 +91,7 @@ struct QsaProjectionParams {
   float eps;
   bool prepare_index_query;
   bool dense_cache;
+  bool qkv_quantized;
 };
 void launch_qsa_projection(cnrtQueue_t queue,
                            const QsaProjectionParams& p,
@@ -113,5 +116,14 @@ void launch_qsa_cp_restore(cnrtQueue_t queue,
                            void* index,
                            int32_t rows,
                            int32_t capacity);
+void launch_qsa_index_query(cnrtQueue_t queue,
+                            int64_t rows,
+                            int64_t query_row_stride,
+                            const void* query,
+                            const float* scale,
+                            const void* cos,
+                            const void* sin,
+                            float eps,
+                            void* out);
 
 }  // namespace xllm::kernel::mlu::bangc

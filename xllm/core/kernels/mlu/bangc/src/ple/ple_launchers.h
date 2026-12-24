@@ -20,35 +20,41 @@ limitations under the License.
 // Non-owning pointers use the current MLU queue. Tensor validation belongs to
 // the public tensor API; buffers must outlive queued kernel completion.
 extern "C" {
-void launch_pack_projection_bf16(void* queue, const void* weight, void* packed);
-void launch_projection_packed_bf16(void* queue,
+bool launch_pack_projection_bf16(void* queue,
+                                 const void* weight,
+                                 void* packed,
+                                 int32_t hidden_size);
+bool launch_projection_packed_bf16(void* queue,
                                    const void* embedding,
                                    const void* packed,
                                    void* kv,
-                                   int32_t rows);
+                                   int32_t rows,
+                                   int32_t hidden_size);
 void launch_prepare_head_scale_packed_hc(void* queue,
                                          const void* key_scale,
                                          const void* query_scale,
                                          const void* conv_scale,
                                          void* affine_pair_bf16,
                                          int32_t count);
-void launch_head_prepared_packed_hc(void* queue,
+bool launch_head_prepared_packed_hc(void* queue,
                                     const void* kv,
                                     const void* hidden,
                                     const void* affine_pair_bf16,
                                     void* values,
                                     void* normalized,
-                                    int32_t rows);
-void launch_tail(void* queue,
+                                    int32_t rows,
+                                    int32_t hidden_size);
+bool launch_tail(void* queue,
                  const void* values,
                  const void* normalized,
                  void* history,
                  const void* taps,
                  const void* hidden,
                  void* output,
-                 int32_t batch);
+                 int32_t batch,
+                 int32_t width);
 
-void launch_head_separate(void* queue,
+bool launch_head_separate(void* queue,
                           const void* key,
                           const void* value,
                           const void* hidden,
@@ -57,18 +63,18 @@ void launch_head_separate(void* queue,
                           const void* conv_scale,
                           void* values,
                           void* normalized,
-                          int64_t rows);
+                          int64_t rows,
+                          int32_t hidden_size);
 
-// Model-internal ABI: contiguous values/normalized FP32[B,Q,10240]. Values come
+// Model-internal ABI: contiguous values/normalized FP32[B,Q,width]. Values come
 // from ple_head_general_out (strict HEAD v054): BF16-rounded u stored as FP32.
 // This rounding contract is required for exact output agreement across Q.
-// Normalized already includes conv_scale. History BF16[B,9+Q,10240] holds an
+// Normalized already includes conv_scale. History BF16[B,9+Q,width] holds an
 // immutable committed prefix followed by all Q candidate checkpoints.
-// Taps FP32[4,10240] are widened from the model's BF16 checkpoint weights;
-// hidden/output are BF16[B,Q,10240]. All pointers are non-owning. Parent owns
-// accepted-prefix commit: history[:,accepted:accepted+9]. Arbitrary FP32 u is
-// only dynamically validated; it is outside the exact cross-Q model contract.
-void launch_tail_general(void* queue,
+// Taps FP32[4,width] are widened from the model's BF16 checkpoint weights;
+// hidden/output are BF16[B,Q,width]. All pointers are non-owning. Parent owns
+// accepted-prefix commit: history[:,accepted:accepted+9].
+bool launch_tail_general(void* queue,
                          const void* values,
                          const void* normalized,
                          void* history,
@@ -76,10 +82,10 @@ void launch_tail_general(void* queue,
                          const void* hidden,
                          void* output,
                          int32_t batch,
-                         int32_t q);
+                         int32_t q,
+                         int32_t width);
 
-// Q=4 specialization. ABI matches general; q must equal4 before calling.
-void launch_tail_q4(void* queue,
+bool launch_tail_q4(void* queue,
                     const void* values,
                     const void* normalized,
                     void* history,
@@ -87,10 +93,10 @@ void launch_tail_q4(void* queue,
                     const void* hidden,
                     void* output,
                     int32_t batch,
-                    int32_t q);
+                    int32_t q,
+                    int32_t width);
 
-// Q=1 specialization. ABI matches general; q must equal1 before calling.
-void launch_tail_q1(void* queue,
+bool launch_tail_q1(void* queue,
                     const void* values,
                     const void* normalized,
                     void* history,
@@ -98,17 +104,8 @@ void launch_tail_q1(void* queue,
                     const void* hidden,
                     void* output,
                     int32_t batch,
-                    int32_t q);
-
-void launch_tail_parameterized(void* queue,
-                               const void* values,
-                               const void* normalized,
-                               void* history,
-                               const void* weights,
-                               const void* hidden,
-                               void* output,
-                               int32_t batch,
-                               int32_t q);
+                    int32_t q,
+                    int32_t width);
 
 // Single-token decode uses host slot descriptors copied into the launch.
 bool launch_ple_commit_q1(void* stream,
@@ -133,12 +130,13 @@ bool launch_ple_prepare_q1(void* stream,
                            int32_t batch,
                            int32_t width,
                            int32_t capacity);
-void launch_ple_update_q1(void* stream,
+bool launch_ple_update_q1(void* stream,
                           const void* values,
                           const void* normalized,
                           void* history,
                           const float* weights,
                           const void* hidden,
                           void* output,
-                          uint32_t batch);
+                          uint32_t batch,
+                          int32_t width);
 }

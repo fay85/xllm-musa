@@ -23,15 +23,27 @@ limitations under the License.
 
 namespace xllm::kernel::mlu::bangc {
 namespace {
-__mlu_global__ void qwen_moe_silu96(bfloat16_t* a, const int32_t* prefix) {
+
+constexpr int32_t kMaxLocalExperts = 512;
+constexpr int32_t kMaxTileElems = 32 * 640;
+
+__mlu_global__ void qwen_moe_silu_kernel(bfloat16_t* a,
+                                         const int32_t* prefix,
+                                         int32_t local_experts,
+                                         int32_t intermediate_size) {
   if (__is_mpu()) {
     return;
   }
-  __nram__ int32_t off[96];
-  __nram__ float x[32 * 640], temp[32 * 640];
-  __nram__ bfloat16_t gate[32 * 640], up[32 * 640];
-  __memcpy(off, prefix, 65 * 4, GDRAM2NRAM);
-  const int32_t total = off[64] - off[0];
+  __nram__ int32_t off[kMaxLocalExperts + 32];
+  __nram__ float x[kMaxTileElems];
+  __nram__ float temp[kMaxTileElems];
+  __nram__ bfloat16_t gate[kMaxTileElems];
+  __nram__ bfloat16_t up[kMaxTileElems];
+  __memcpy(off,
+           prefix,
+           static_cast<size_t>(local_experts + 1) * sizeof(int32_t),
+           GDRAM2NRAM);
+  const int32_t total = off[local_experts] - off[0];
   if (total <= 0) {
     return;
   }
@@ -39,29 +51,65 @@ __mlu_global__ void qwen_moe_silu96(bfloat16_t* a, const int32_t* prefix) {
   const uint32_t tid = static_cast<uint32_t>(taskId);
   const uint32_t first = total_u * tid / 32u;
   const uint32_t end = total_u * (tid + 1u) / 32u;
-  for (uint32_t pos = first; pos < end; pos += 32u) {
-    const uint32_t n = (end - pos < 32u) ? (end - pos) : 32u;
-    const int64_t row_off = static_cast<int64_t>(pos) * 1280;
-    __memcpy_async(gate, a + row_off, 1280, GDRAM2NRAM, 1280, 2560, n - 1);
-    __memcpy_io1_async(
-        up, a + row_off + 640, 1280, GDRAM2NRAM, 1280, 2560, n - 1);
+  uint32_t max_tile = static_cast<uint32_t>(kMaxTileElems / intermediate_size);
+  if (max_tile > 32u) {
+    max_tile = 32u;
+  }
+  const int64_t row_stride = static_cast<int64_t>(intermediate_size) * 2;
+  const size_t half_bytes =
+      static_cast<size_t>(intermediate_size) * sizeof(bfloat16_t);
+  const size_t row_bytes = half_bytes * 2;
+  for (uint32_t pos = first; pos < end; pos += max_tile) {
+    const uint32_t n = (end - pos < max_tile) ? (end - pos) : max_tile;
+    const int64_t row_off = static_cast<int64_t>(pos) * row_stride;
+    const int32_t elems = static_cast<int32_t>(n) * intermediate_size;
+    __memcpy_async(gate,
+                   a + row_off,
+                   half_bytes,
+                   GDRAM2NRAM,
+                   half_bytes,
+                   row_bytes,
+                   n - 1);
+    __memcpy_io1_async(up,
+                       a + row_off + intermediate_size,
+                       half_bytes,
+                       GDRAM2NRAM,
+                       half_bytes,
+                       row_bytes,
+                       n - 1);
     __sync();
-    __bang_bfloat162float(x, gate, n * 640);
-    __bang_active_sigmoid(temp, x, n * 640);
-    __bang_mul(temp, temp, x, n * 640);
-    __bang_float2bfloat16_rn(gate, temp, n * 640);
-    __bang_mul(gate, gate, up, n * 640);
+    __bang_bfloat162float(x, gate, elems);
+    __bang_active_sigmoid(temp, x, elems);
+    __bang_mul(temp, temp, x, elems);
+    __bang_float2bfloat16_rn(gate, temp, elems);
+    __bang_mul(gate, gate, up, elems);
     __sync();
-    __memcpy(a + row_off, gate, 1280, NRAM2GDRAM, 2560, 1280, n - 1);
+    __memcpy(a + row_off,
+             gate,
+             half_bytes,
+             NRAM2GDRAM,
+             row_bytes,
+             half_bytes,
+             n - 1);
   }
 }
+
 }  // namespace
-void launch_qwen_moe_silu96(cnrtQueue_t queue,
-                            void* in_place,
-                            const int32_t* prefix) {
-  cnrtDim3_t grid = {4, 8, 1};
-  auto* a = static_cast<bfloat16_t*>(in_place);
-  qwen_moe_silu96<<<grid, cnrtFuncTypeUnion1, queue>>>(a, prefix);
+
+bool launch_qwen_moe_silu(cnrtQueue_t queue,
+                          void* in_place,
+                          const int32_t* prefix,
+                          int32_t local_experts,
+                          int32_t intermediate_size) {
+  if (local_experts <= 0 || local_experts > kMaxLocalExperts ||
+      intermediate_size <= 0 || intermediate_size > kMaxTileElems) {
+    return false;
+  }
+  const cnrtDim3_t grid = {4, 8, 1};
+  bfloat16_t* a = static_cast<bfloat16_t*>(in_place);
+  qwen_moe_silu_kernel<<<grid, cnrtFuncTypeUnion1, queue>>>(
+      a, prefix, local_experts, intermediate_size);
+  return true;
 }
 
 }  // namespace xllm::kernel::mlu::bangc

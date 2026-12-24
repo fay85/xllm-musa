@@ -15,11 +15,11 @@ limitations under the License.
 #include <cmath>
 
 #include "core/kernels/mlu/bangc/include/qwen_qsa_pool_score.h"
+#include "core/kernels/mlu/bangc/include/qwen_qsa_projection.h"
 #include "core/kernels/mlu/bangc/include/qwen_qsa_score.h"
 #include "core/kernels/mlu/bangc/include/qwen_qsa_topk.h"
 #include "core/kernels/ops_api.h"
 #include "core/layers/mlu/qwen4_exp/qwen4_exp_ops.h"
-#include "kernels/mlu/bangc/include/qwen_flash_next.h"
 namespace xllm::layer::qwen4_exp {
 bool supports_qsa_pooled_cache(const torch::Tensor& cache,
                                const ModelArgs& args) {
@@ -209,19 +209,23 @@ namespace xllm::layer {
 Qwen4ExpIndexerImpl::Qwen4ExpIndexerImpl(const ModelContext& context)
     : args_(context.get_model_args()), options_(context.get_tensor_options()) {}
 void Qwen4ExpIndexerImpl::load_state_dict(const StateDict& dict) {
+  for (const auto& [name, unused] : dict) {
+    CHECK(!name.ends_with(".weight_scale") && !name.ends_with(".qweight"))
+        << "Qwen4ExpIndexer does not support quantized weight " << name;
+  }
   for (auto [name, weight] : {std::pair{"index_qk_proj.weight", &qk_weight_},
                               {"q_layernorm.weight", &q_norm_weight_},
                               {"k_layernorm.weight", &k_norm_weight_}}) {
     auto value = dict.get_tensor(name);
     if (value.defined()) {
+      CHECK(value.is_floating_point())
+          << "Qwen4ExpIndexer does not support quantized weight " << name
+          << " with dtype " << value.scalar_type();
       *weight = value.to(options_).clone();
       if (weight == &q_norm_weight_) {
         q_norm_.load_weight(
             *weight, args_.qsa_head_dim(), args_.rms_norm_eps());
       } else if (weight == &k_norm_weight_) {
-        // Keep the original model-dtype copy for BangC m34 prepare_fused while
-        // preserving the FP32 copy for the legacy fused pool scorer.
-        k_norm_weight_bf16_ = k_norm_weight_;
         k_norm_weight_ = k_norm_weight_.to(torch::kFloat32);
         k_norm_.load_weight(
             *weight, args_.qsa_head_dim(), args_.rms_norm_eps());

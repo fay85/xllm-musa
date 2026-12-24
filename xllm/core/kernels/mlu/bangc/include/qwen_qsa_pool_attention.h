@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
+#include <tuple>
 
 namespace xllm::kernel::mlu::bangc {
 // Request-major BF16 queries share one int32 page table per span. Pool IDs
@@ -37,4 +38,36 @@ torch::Tensor qwen_qsa_pool_attention(const torch::Tensor& query,
                                       int64_t token_budget,
                                       int64_t pool_size,
                                       const torch::Tensor& gate = {});
+
+// Returns true if qwen_qsa_pool_attention_quant can fuse per-token symmetric
+// INT8 quantization (optional FP32 smooth) into the 1-tile cluster kernel.
+bool supports_qwen_qsa_pool_attention_quant(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const std::optional<torch::Tensor>& ids,
+    const torch::Tensor& visible,
+    const torch::Tensor& table,
+    int64_t span,
+    int64_t block_size,
+    int64_t token_budget,
+    int64_t pool_size,
+    const torch::Tensor& gate = {},
+    const torch::Tensor& smooth = {});
+
+// Fused QSA pool attention + per-token symmetric INT8 quantization.
+// Returns {y_q [N, Hq * D] int8, y_scale [N] fp32}.
+std::tuple<torch::Tensor, torch::Tensor> qwen_qsa_pool_attention_quant(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const std::optional<torch::Tensor>& ids,
+    const torch::Tensor& visible,
+    const torch::Tensor& table,
+    int64_t span,
+    int64_t block_size,
+    int64_t token_budget,
+    int64_t pool_size,
+    const torch::Tensor& gate = {},
+    const torch::Tensor& smooth = {});
 }  // namespace xllm::kernel::mlu::bangc

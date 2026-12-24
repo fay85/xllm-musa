@@ -76,6 +76,7 @@ class RoutedExperts final {
       bool pack = true);
   void verify_loaded_weights() const;
   void ensure_weights_verified();
+  bool are_weights_loaded() const { return w13_is_loaded_ && w2_is_loaded_; }
   bool has_shared_input_smooth() const { return shared_input_smooth_; }
   bool input_smooth_checked() const { return input_smooth_checked_; }
   torch::Tensor input_smooth() const { return input_smooth_; }
@@ -86,6 +87,8 @@ class RoutedExperts final {
       const torch::Tensor& rows,
       const std::optional<torch::Tensor>& output = std::nullopt,
       const std::optional<torch::Tensor>& scale = std::nullopt) const;
+  bool can_fuse_quant_expand(const torch::Tensor& rows,
+                             const torch::Tensor& expert_id) const;
   torch::Tensor forward(
       const torch::Tensor& hidden_states_2d,
       const RouteInfo& route,
