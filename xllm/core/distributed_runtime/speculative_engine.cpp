@@ -221,18 +221,16 @@ template <typename TargetEngine>
 void SpeculativeEngineBase<TargetEngine>::prefetch_from_storage(
     const uint32_t dp_rank,
     std::shared_ptr<const StoragePrefetchRequest> request,
-    PrefetchResult::StopPredicate stop_requested,
     PrefetchResult::DoneCallback done) {
-  engine_->prefetch_from_storage(
-      dp_rank, std::move(request), std::move(stop_requested), std::move(done));
+  engine_->prefetch_from_storage(dp_rank, std::move(request), std::move(done));
 }
 
 template <typename TargetEngine>
-folly::SemiFuture<std::vector<uint8_t>>
+folly::SemiFuture<StorageProbeResult>
 SpeculativeEngineBase<TargetEngine>::probe_from_storage(
     const uint32_t dp_rank,
-    const std::vector<BlockTransferInfo>& blocks) {
-  return engine_->probe_from_storage(dp_rank, blocks);
+    const StorageProbeRequest& probe) {
+  return engine_->probe_from_storage(dp_rank, probe);
 }
 
 template <typename TargetEngine>

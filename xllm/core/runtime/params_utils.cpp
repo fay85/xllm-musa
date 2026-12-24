@@ -748,6 +748,184 @@ bool proto_to_storage_prefetch_request(
   return request->valid();
 }
 
+void prefetch_worker_stats_to_proto(const PrefetchWorkerStats& stats,
+                                    proto::PrefetchStats* proto_stats) {
+  if (proto_stats == nullptr) {
+    return;
+  }
+  proto_stats->set_requested_blocks(stats.requested_blocks);
+  proto_stats->set_hit_blocks(stats.hit_blocks);
+  proto_stats->set_read_bytes(stats.get.read_bytes);
+  proto_stats->set_memory_objects(stats.get.memory_objects);
+  proto_stats->set_memory_bytes(stats.get.memory_bytes);
+  proto_stats->set_disk_objects(stats.get.disk_objects);
+  proto_stats->set_disk_bytes(stats.get.disk_bytes);
+  proto_stats->set_local_objects(stats.get.local_objects);
+  proto_stats->set_local_bytes(stats.get.local_bytes);
+  proto_stats->set_remote_objects(stats.get.remote_objects);
+  proto_stats->set_remote_bytes(stats.get.remote_bytes);
+  proto_stats->set_location_unknown_objects(stats.get.location_unknown_objects);
+  proto_stats->set_prefetch_queue_wait_us(stats.prefetch_queue_wait_us);
+  proto_stats->set_mooncake_get_us(stats.mooncake_get_us);
+  proto_stats->set_mooncake_query_us(stats.get.mooncake_query_us);
+  proto_stats->set_total_us(stats.total_us);
+}
+
+PrefetchWorkerStats proto_to_prefetch_worker_stats(
+    const proto::PrefetchStats& proto_stats) {
+  PrefetchWorkerStats stats;
+  stats.requested_blocks = proto_stats.requested_blocks();
+  stats.hit_blocks = proto_stats.hit_blocks();
+  stats.get.read_bytes = proto_stats.read_bytes();
+  stats.get.memory_objects = proto_stats.memory_objects();
+  stats.get.memory_bytes = proto_stats.memory_bytes();
+  stats.get.disk_objects = proto_stats.disk_objects();
+  stats.get.disk_bytes = proto_stats.disk_bytes();
+  stats.get.local_objects = proto_stats.local_objects();
+  stats.get.local_bytes = proto_stats.local_bytes();
+  stats.get.remote_objects = proto_stats.remote_objects();
+  stats.get.remote_bytes = proto_stats.remote_bytes();
+  stats.get.location_unknown_objects = proto_stats.location_unknown_objects();
+  stats.prefetch_queue_wait_us = proto_stats.prefetch_queue_wait_us();
+  stats.mooncake_get_us = proto_stats.mooncake_get_us();
+  stats.get.mooncake_query_us = proto_stats.mooncake_query_us();
+  stats.total_us = proto_stats.total_us();
+  return stats;
+}
+
+bool storage_probe_request_to_proto(const StorageProbeRequest& probe,
+                                    proto::ProbeStorageRequest* proto_request) {
+  if (proto_request == nullptr || !probe.valid()) {
+    return false;
+  }
+  proto_request->clear_keys_by_type();
+  for (const auto& [block_type, group] : probe.keys) {
+    proto::BlockTypeProbeKeys* entry = proto_request->add_keys_by_type();
+    entry->set_block_type(
+        static_cast<proto::BlockType>(static_cast<int8_t>(block_type)));
+    entry->mutable_hash_keys()->Reserve(
+        static_cast<int32_t>(group.hash_keys.size()));
+    for (const XXH3Key& key : group.hash_keys) {
+      entry->add_hash_keys(key.data, XXH3_128BITS_HASH_VALUE_LEN);
+    }
+    if (!group.pinned.empty()) {
+      entry->set_pinned(group.pinned.data(), group.pinned.size());
+    }
+  }
+  proto_request->mutable_boundaries()->Assign(probe.boundaries.begin(),
+                                              probe.boundaries.end());
+  proto_request->set_swa_width(static_cast<uint32_t>(probe.swa_width));
+  proto_request->set_swa_stride(static_cast<uint32_t>(probe.swa_stride));
+  return true;
+}
+
+bool proto_to_storage_probe_request(
+    const proto::ProbeStorageRequest& proto_request,
+    StorageProbeRequest* probe) {
+  if (probe == nullptr) {
+    return false;
+  }
+  StorageProbeRequest parsed;
+  for (const proto::BlockTypeProbeKeys& entry : proto_request.keys_by_type()) {
+    if (!proto::BlockType_IsValid(entry.block_type())) {
+      return false;
+    }
+    const BlockType block_type = static_cast<BlockType>(entry.block_type());
+    StorageProbeKeys group;
+    group.hash_keys.reserve(static_cast<size_t>(entry.hash_keys_size()));
+    for (const std::string& raw_key : entry.hash_keys()) {
+      if (raw_key.size() != XXH3_128BITS_HASH_VALUE_LEN) {
+        return false;
+      }
+      group.hash_keys.emplace_back(
+          reinterpret_cast<const uint8_t*>(raw_key.data()));
+    }
+    const std::string& raw_pinned = entry.pinned();
+    if (!raw_pinned.empty()) {
+      group.pinned.reserve(raw_pinned.size());
+      for (const char byte : raw_pinned) {
+        group.pinned.emplace_back(static_cast<uint8_t>(byte));
+      }
+    }
+    if (!parsed.keys.emplace(block_type, std::move(group)).second) {
+      return false;
+    }
+  }
+  parsed.boundaries.assign(proto_request.boundaries().begin(),
+                           proto_request.boundaries().end());
+  parsed.swa_width = proto_request.swa_width();
+  parsed.swa_stride = proto_request.swa_stride();
+  if (!parsed.valid()) {
+    return false;
+  }
+  *probe = std::move(parsed);
+  return true;
+}
+
+void storage_probe_result_to_proto(
+    const StorageProbeResult& result,
+    proto::ProbeStorageResponse* proto_response) {
+  if (proto_response == nullptr) {
+    return;
+  }
+  proto_response->clear_hits_by_type();
+  for (const auto& [block_type, block_hits] : result.hits) {
+    proto::BlockTypeHits* entry = proto_response->add_hits_by_type();
+    entry->set_block_type(
+        static_cast<proto::BlockType>(static_cast<int8_t>(block_type)));
+    if (!block_hits.empty()) {
+      entry->set_hits(block_hits.data(), block_hits.size());
+    }
+  }
+  proto_response->set_ok(true);
+}
+
+bool proto_to_storage_probe_result(
+    const proto::ProbeStorageResponse& proto_response,
+    const std::map<BlockType, size_t>& expected_sizes,
+    StorageProbeResult* result,
+    std::string* error_message) {
+  auto fail = [&](const std::string& reason) {
+    if (error_message != nullptr) {
+      *error_message = reason;
+    }
+    return false;
+  };
+  if (result == nullptr) {
+    return fail("Null StorageProbeResult output");
+  }
+  if (!proto_response.ok()) {
+    return fail("Store probe failed");
+  }
+  StorageProbeResult parsed;
+  for (const proto::BlockTypeHits& entry : proto_response.hits_by_type()) {
+    if (!proto::BlockType_IsValid(entry.block_type())) {
+      return fail("Store probe returned invalid BlockType");
+    }
+    const BlockType block_type = static_cast<BlockType>(entry.block_type());
+    const std::string& raw = entry.hits();
+    std::vector<uint8_t> block_hits;
+    block_hits.reserve(raw.size());
+    for (const char byte : raw) {
+      block_hits.emplace_back(static_cast<uint8_t>(byte));
+    }
+    if (!parsed.hits.emplace(block_type, std::move(block_hits)).second) {
+      return fail("Store probe returned duplicate BlockType");
+    }
+  }
+  if (parsed.hits.size() != expected_sizes.size()) {
+    return fail("Store probe returned mismatched BlockType count");
+  }
+  for (const auto& [block_type, expected_size] : expected_sizes) {
+    const auto it = parsed.hits.find(block_type);
+    if (it == parsed.hits.end() || it->second.size() != expected_size) {
+      return fail("Store probe returned mismatched hits size");
+    }
+  }
+  *result = std::move(parsed);
+  return true;
+}
+
 namespace {
 
 std::vector<std::string> store_probe_bytes_from_proto(

@@ -38,6 +38,7 @@ limitations under the License.
 #include "framework/kv_cache_transfer/host_transfer/transfer.h"
 #include "framework/kv_cache_transfer/kv_cache_store.h"
 #include "framework/kv_cache_transfer/kv_transfer_types.h"
+#include "framework/kv_cache_transfer/storage_probe.h"
 #include "framework/model/model_input_params.h"
 #include "platform/device.h"
 #include "util/threadpool.h"
@@ -131,8 +132,8 @@ class HierarchyKVCacheTransfer final {
   std::vector<uint8_t> prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info,
       StoreGetStats* stats);
-  std::vector<uint8_t> probe_kv_blocks(
-      Slice<BlockTransferInfo>& block_transfer_info);
+  std::optional<StorageProbeResult> probe_storage(
+      const StorageProbeRequest& probe);
 
   bool owns_canonical_store() const;
   StoreProbeKeyGroups store_key_prefixes() const;

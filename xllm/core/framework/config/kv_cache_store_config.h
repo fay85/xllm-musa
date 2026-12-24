@@ -41,9 +41,7 @@ class KVCacheStoreConfig final {
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
         "KV CACHE STORE OPTIONS",
-        {"prefetch_timeout",
-         "prefetch_batch_size",
-         "layers_wise_copy_batchs",
+        {"layers_wise_copy_batchs",
          "max_host_memory_utilization",
          "enable_kvcache_store",
          "encoder_host_cache_ratio",
@@ -55,11 +53,6 @@ class KVCacheStoreConfig final {
          "store_local_hostname"}};
     return kOptionCategory;
   }
-
-  PROPERTY(uint32_t, prefetch_timeout) = 120000;
-
-  // initialize() stores max(1, value).
-  PROPERTY(uint32_t, prefetch_batch_size) = 2;
 
   // Eager mode copies this many layers per H2D event. initialize() stores 1
   // when graph execution is enabled.

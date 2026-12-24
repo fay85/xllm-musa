@@ -285,11 +285,15 @@ DEFINE_HISTOGRAM(store_prefetch_master_latency_microseconds,
                  "Master prefetch session duration including tier queries");
 DEFINE_COUNTER(store_prefetch_probe_failed_total,
                "Failed Store ProbeStorage RPCs in Master prefetch sessions");
+DEFINE_MULTI_COUNTER(
+    store_prefetch_allocate_failed_total,
+    "block_type",
+    "Store prefetch aborted due to Host block allocation failure");
 DEFINE_MULTI_COUNTER(store_prefetch_worker_sessions_total,
                      "status",
                      "Measured Worker sessions: completed or failed");
 DEFINE_COUNTER(store_prefetch_worker_requested_blocks_total,
-               "Logical blocks requested in executed GET batches");
+               "Logical blocks requested by Store prefetch");
 DEFINE_COUNTER(store_prefetch_worker_hit_blocks_total,
                "Logical block GET hits, not reusable prefix tokens");
 DEFINE_HISTOGRAM(store_prefetch_worker_hit_blocks_per_session,
@@ -309,15 +313,9 @@ bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_store_prefetch_worker_read_tier_bytes_total(
         "store_prefetch_worker_read_tier_bytes_total",
         {"tier"});
-DEFINE_COUNTER(store_prefetch_worker_batches_total,
-               "GET batches executed in measured Worker sessions");
 DEFINE_MULTI_HISTOGRAM(store_prefetch_worker_latency_microseconds,
                        "stage",
-                       "Per-session queue_wait/get/tier_query/control_wait/"
-                       "total duration; total ends at stream closure");
-DEFINE_MULTI_COUNTER(store_prefetch_worker_probe_sessions_total,
-                     "status",
-                     "Get coverage: complete, partial or skipped");
+                       "Per-request queue_wait/get/tier_query/total duration");
 bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_store_prefetch_worker_read_source_objects_total(
         "store_prefetch_worker_read_source_objects_total",
@@ -326,11 +324,6 @@ bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total(
         "store_prefetch_worker_read_source_bytes_total",
         {"source"});
-DEFINE_COUNTER(
-    store_prefetch_worker_probed_blocks_total,
-    "Returned blocks from the first miss onward");
-DEFINE_COUNTER(store_prefetch_worker_probed_present_blocks_total,
-               "Get hits after the first miss on this rank");
 
 DEFINE_COUNTER(allocate_blocks_latency_seconds,
                "Latency of blocks allocation in seconds");

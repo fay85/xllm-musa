@@ -93,8 +93,6 @@ For deployments that relied on the previous 8 GiB default, set `--prefill_layerw
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `prefetch_timeout` | `uint32` | `0` | Stops issuing new KV Cache Store streaming prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely for streaming KV, while async `ProbeStorage` RPC still defaults to a 120000 ms safety timeout. |
-| `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. |
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
 | `max_host_memory_utilization` | `double` | `0.0` | Memory utilization ceiling in [0, 1] for Host cache and Store. Uses finite cgroup limits. Host memory sizing requires an unlimited hierarchy, verified through `memory.stat` on cgroup v1 or full hierarchy visibility on cgroup v2. A positive value enables Host cache. |
 | `enable_kvcache_store` | `bool` | `false` | Connect to Mooncake Store backed by standalone clients. Requires Host cache. |

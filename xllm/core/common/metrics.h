@@ -436,6 +436,7 @@ DECLARE_COUNTER(store_prefetch_master_target_tokens_total);
 DECLARE_COUNTER(store_prefetch_master_fetched_tokens_total);
 DECLARE_HISTOGRAM(store_prefetch_master_latency_microseconds);
 DECLARE_COUNTER(store_prefetch_probe_failed_total);
+DECLARE_MULTI_COUNTER(store_prefetch_allocate_failed_total);
 DECLARE_MULTI_COUNTER(store_prefetch_worker_sessions_total);
 DECLARE_COUNTER(store_prefetch_worker_requested_blocks_total);
 DECLARE_COUNTER(store_prefetch_worker_hit_blocks_total);
@@ -452,11 +453,7 @@ extern bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_store_prefetch_worker_read_source_objects_total;
 extern bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total;
-DECLARE_COUNTER(store_prefetch_worker_batches_total);
 DECLARE_MULTI_HISTOGRAM(store_prefetch_worker_latency_microseconds);
-DECLARE_MULTI_COUNTER(store_prefetch_worker_probe_sessions_total);
-DECLARE_COUNTER(store_prefetch_worker_probed_blocks_total);
-DECLARE_COUNTER(store_prefetch_worker_probed_present_blocks_total);
 DECLARE_COUNTER(allocate_blocks_latency_seconds);
 
 // Scheduler-to-worker dispatch metrics by transport (shm or brpc).

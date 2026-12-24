@@ -246,7 +246,7 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
       get_keys, all_buffers, all_sizes, /*prefer_same_node=*/true);
   const auto& results = read.results;
   if (stats != nullptr) {
-    stats->tier_query_us += read.query_us;
+    stats->mooncake_query_us += read.query_us;
   }
   if (results.size() != get_keys.size()) {
     LOG(ERROR) << "Mooncake batch Get result count mismatch: batch_size="

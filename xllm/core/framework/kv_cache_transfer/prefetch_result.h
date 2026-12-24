@@ -18,36 +18,24 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "core/framework/kv_cache_transfer/kv_transfer_types.h"
 #include "framework/model/model_input_params.h"
-#include "util/timer.h"
 
 namespace xllm {
-
-enum class PrefetchControl : uint8_t {
-  CONTINUE = 0,
-  STOP = 1,
-};
 
 class StoragePrefetchRequest final {
  public:
   // Identifies the owning request in worker-side prefetch logs.
   std::string request_id;
   std::vector<BlockTransferInfo> blocks;
-  // Optional Master-side dynamic upper bound (in blocks) updated asynchronously
-  // by parallel auxiliary (LINEAR/SWA) Store probing. PrefetchResult stops
-  // scheduling any batch starting at or beyond this bound. Not serialized.
-  std::shared_ptr<std::atomic<size_t>> max_useful_blocks;
 
   bool valid() const {
     return !blocks.empty() &&
@@ -58,296 +46,90 @@ class StoragePrefetchRequest final {
   }
 
   size_t block_count() const { return blocks.size(); }
-
-  size_t batch_count(size_t batch_size) const {
-    CHECK_GT(batch_size, 0u);
-    return (blocks.size() + batch_size - 1) / batch_size;
-  }
-
-  size_t batch_block_begin(size_t batch_index, size_t batch_size) const {
-    CHECK_LT(batch_index, batch_count(batch_size));
-    return batch_index * batch_size;
-  }
-
-  // Number of real blocks in the batch. The worker still returns batch_size
-  // bytes on the wire and pads the remainder with zeroes.
-  size_t batch_block_count(size_t batch_index, size_t batch_size) const {
-    const size_t begin = batch_block_begin(batch_index, batch_size);
-    return std::min(batch_size, blocks.size() - begin);
-  }
 };
-
-enum class PrefetchStopReason : uint8_t {
-  COMPLETE = 0,
-  // A block missed in at least one worker.
-  MISS = 1,
-  TIMEOUT = 2,
-  // The owning request finished or was cancelled.
-  CANCELLED = 3,
-  WORKER_FAILED = 4,
-  // Stopped early because parallel auxiliary probing capped max_useful_blocks.
-  CAPPED = 5,
-};
-
-inline const char* prefetch_stop_reason_name(PrefetchStopReason reason) {
-  switch (reason) {
-    case PrefetchStopReason::COMPLETE:
-      return "complete";
-    case PrefetchStopReason::MISS:
-      return "miss";
-    case PrefetchStopReason::TIMEOUT:
-      return "timeout";
-    case PrefetchStopReason::CANCELLED:
-      return "cancelled";
-    case PrefetchStopReason::WORKER_FAILED:
-      return "worker_failed";
-    case PrefetchStopReason::CAPPED:
-      return "capped";
-  }
-  return "unknown";
-}
 
 struct PrefetchSummary final {
-  // Per-block hit mask (0 or 1): 1 only when every worker completed the block.
-  // A failed worker leaves its unconfirmed blocks as 0.
-  std::vector<uint8_t> hits;
+  size_t prefix = 0;
   bool unconfirmed_writes = false;
 
   // Measurement fields, valid even when a worker failed.
   PrefetchStopReason stop_reason = PrefetchStopReason::COMPLETE;
   double latency_ms = 0.0;
+  PrefetchWorkerStats worker_stats;
+  size_t worker_count = 0;
 };
 
 class PrefetchResult final {
  public:
-  using StopPredicate = std::function<bool()>;
   using DoneCallback = std::function<void(PrefetchSummary)>;
 
-  PrefetchResult(size_t worker_count,
-                 const StoragePrefetchRequest& request,
-                 size_t batch_size,
-                 int64_t timeout_ms,
-                 StopPredicate stop_requested,
-                 DoneCallback done)
-      : workers_(worker_count),
-        remaining_workers_(worker_count),
-        request_(request),
-        batch_size_(batch_size),
-        timeout_ms_(timeout_ms),
-        stop_requested_(std::move(stop_requested)),
-        done_(std::move(done)),
-        miss_upper_bound_(request.block_count()) {
+  PrefetchResult(size_t worker_count, size_t block_count, DoneCallback done)
+      : remaining_(worker_count),
+        block_count_(block_count),
+        done_(std::move(done)) {
     CHECK_GT(worker_count, 0u);
-    CHECK_GT(batch_size_, 0u);
-    CHECK(request_.valid());
-    CHECK(timeout_ms_ == -1 || timeout_ms_ > 0);
-    CHECK(stop_requested_ != nullptr);
-    CHECK(done_ != nullptr);
-    for (WorkerProgress& worker : workers_) {
-      worker.hits.assign(request_.block_count(), 0);
-    }
+    CHECK_GT(block_count, 0u);
+    CHECK(done_);
+    summary_.prefix = block_count;
   }
 
-  size_t worker_count() const { return workers_.size(); }
-  size_t batch_wire_size() const { return batch_size_; }
-  size_t batch_count() const { return request_.batch_count(batch_size_); }
-  void mark_worker_failed() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    failed_ = true;
-    hard_stop_ = true;
-  }
-
-  size_t batch_block_count(size_t worker_index) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    CHECK_LT(worker_index, workers_.size());
-    return request_.batch_block_count(workers_[worker_index].batch_index,
-                                      batch_size_);
-  }
-
-  // The wire response always has batch_size bytes, including zero padding for
-  // a short final batch. Only the first real block_count bytes are committed to
-  // the aggregate summary.
-  std::optional<PrefetchControl> record_batch_result(
-      size_t worker_index,
-      const std::vector<uint8_t>& block_hits) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (worker_index >= workers_.size()) {
-      hard_stop_ = true;
-      return std::nullopt;
-    }
-    WorkerProgress& worker = workers_[worker_index];
-    if (worker.state != WorkerState::WAITING_RESULT ||
-        worker.batch_index >= batch_count() ||
-        block_hits.size() != batch_size_) {
-      hard_stop_ = true;
-      return std::nullopt;
-    }
-    const size_t begin =
-        request_.batch_block_begin(worker.batch_index, batch_size_);
-    const size_t count =
-        request_.batch_block_count(worker.batch_index, batch_size_);
-    std::copy(block_hits.begin(),
-              block_hits.begin() + static_cast<std::ptrdiff_t>(count),
-              worker.hits.begin() + static_cast<std::ptrdiff_t>(begin));
-
-    size_t first_miss = count;
-    for (size_t index = 0; index < count; ++index) {
-      if (block_hits[index] == 0) {
-        first_miss = index;
-        break;
-      }
-    }
-    const bool batch_complete = first_miss == count;
-    if (!batch_complete) {
-      miss_upper_bound_ = std::min(miss_upper_bound_, begin + first_miss);
-    }
-
-    const bool has_more_batches = worker.batch_index + 1 < batch_count();
-    const size_t next_block_begin =
-        has_more_batches
-            ? request_.batch_block_begin(worker.batch_index + 1, batch_size_)
-            : request_.block_count();
-    const size_t block_limit =
-        request_.max_useful_blocks != nullptr
-            ? request_.max_useful_blocks->load(std::memory_order_acquire)
-            : request_.block_count();
-    const bool stopped_by_miss_bound =
-        has_more_batches && next_block_begin >= miss_upper_bound_;
-    const bool capped_by_limit = has_more_batches && !stopped_by_miss_bound &&
-                                 next_block_begin >= block_limit;
-    const bool has_next_batch =
-        has_more_batches && !stopped_by_miss_bound && !capped_by_limit;
-    if (should_continue_prefetch(
-            batch_complete, has_next_batch, capped_by_limit)) {
-      ++worker.batch_index;
-      return PrefetchControl::CONTINUE;
-    }
-    worker.state = WorkerState::WAITING_CLOSE;
-    return PrefetchControl::STOP;
-  }
-
-  std::optional<PrefetchControl> record_batch_result(
-      size_t worker_index,
-      uint8_t prefix_hit_blocks) {
-    const size_t count = batch_block_count(worker_index);
-    std::vector<uint8_t> block_hits(batch_size_, 0);
-    std::fill(block_hits.begin(),
-              block_hits.begin() + std::min<size_t>(prefix_hit_blocks, count),
-              1);
-    return record_batch_result(worker_index, block_hits);
-  }
-
-  void mark_worker_ended(size_t worker_index,
-                         bool worker_ok = true,
-                         bool may_have_started = true) {
+  void complete(size_t prefix,
+                bool worker_ok = true,
+                bool unconfirmed_writes = false,
+                const PrefetchWorkerStats& worker_stats = {}) {
     DoneCallback done;
-    PrefetchSummary summary;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      CHECK_LT(worker_index, workers_.size());
-      WorkerProgress& worker = workers_[worker_index];
-      if (worker.state == WorkerState::ENDED) {
+      CHECK_GT(remaining_, 0u);
+      if (!worker_ok || prefix > block_count_ || unconfirmed_writes) {
+        summary_.stop_reason = PrefetchStopReason::WORKER_FAILED;
+        summary_.unconfirmed_writes |= unconfirmed_writes;
+        prefix = 0;
+      } else if (prefix < block_count_ &&
+                 summary_.stop_reason == PrefetchStopReason::COMPLETE) {
+        summary_.stop_reason = PrefetchStopReason::MISS;
+      }
+      summary_.prefix = std::min(summary_.prefix, prefix);
+      PrefetchWorkerStats& agg = summary_.worker_stats;
+      const bool first_worker = summary_.worker_count == 0;
+      ++summary_.worker_count;
+      agg.requested_blocks =
+          std::max(agg.requested_blocks, worker_stats.requested_blocks);
+      agg.hit_blocks = first_worker
+                           ? worker_stats.hit_blocks
+                           : std::min(agg.hit_blocks, worker_stats.hit_blocks);
+      agg.prefetch_queue_wait_us = std::max(
+          agg.prefetch_queue_wait_us, worker_stats.prefetch_queue_wait_us);
+      agg.mooncake_get_us =
+          std::max(agg.mooncake_get_us, worker_stats.mooncake_get_us);
+      agg.total_us = std::max(agg.total_us, worker_stats.total_us);
+      agg.get.read_bytes += worker_stats.get.read_bytes;
+      agg.get.memory_objects += worker_stats.get.memory_objects;
+      agg.get.memory_bytes += worker_stats.get.memory_bytes;
+      agg.get.disk_objects += worker_stats.get.disk_objects;
+      agg.get.disk_bytes += worker_stats.get.disk_bytes;
+      agg.get.local_objects += worker_stats.get.local_objects;
+      agg.get.local_bytes += worker_stats.get.local_bytes;
+      agg.get.remote_objects += worker_stats.get.remote_objects;
+      agg.get.remote_bytes += worker_stats.get.remote_bytes;
+      agg.get.location_unknown_objects +=
+          worker_stats.get.location_unknown_objects;
+      agg.get.mooncake_query_us = std::max(agg.get.mooncake_query_us,
+                                           worker_stats.get.mooncake_query_us);
+      if (--remaining_ != 0) {
         return;
       }
-      const bool stopped = worker.state == WorkerState::WAITING_CLOSE;
-      if (!stopped) {
-        LOG_EVERY_N(WARNING, 32)
-            << "PREFILL_DIAG event=prefetch_worker_unacknowledged_close"
-            << " request_tag=" << std::hash<std::string>{}(request_.request_id)
-            << " worker=" << worker_index
-            << " worker_state=" << static_cast<uint32_t>(worker.state)
-            << " remaining_workers=" << remaining_workers_
-            << " may_have_started=" << may_have_started;
-        if (may_have_started) {
-          worker.unconfirmed_batch = worker.batch_index;
-        }
-      }
-      if (!stopped || !worker_ok) {
-        failed_ = true;
-        hard_stop_ = true;
-      }
-      worker.state = WorkerState::ENDED;
-      CHECK_GT(remaining_workers_, 0u);
-      --remaining_workers_;
-      if (remaining_workers_ == 0) {
-        const size_t block_count = request_.block_count();
-        summary.hits.assign(block_count, 1);
-        for (const WorkerProgress& progress : workers_) {
-          for (size_t index = 0; index < block_count; ++index) {
-            summary.hits[index] &= progress.hits[index] != 0;
-          }
-          if (progress.unconfirmed_batch.has_value()) {
-            summary.unconfirmed_writes = true;
-          }
-        }
-        fill_measurement(&summary);
-        done = std::move(done_);
-      }
+      done = std::move(done_);
     }
-    if (done != nullptr) {
-      done(std::move(summary));
-    }
+    done(std::move(summary_));
   }
 
  private:
-  enum class WorkerState : uint8_t {
-    WAITING_RESULT = 0,
-    WAITING_CLOSE = 1,
-    ENDED = 2,
-  };
-
-  struct WorkerProgress {
-    size_t batch_index = 0;
-    WorkerState state = WorkerState::WAITING_RESULT;
-    std::optional<size_t> unconfirmed_batch;
-    std::vector<uint8_t> hits;
-  };
-
-  bool should_continue_prefetch(bool batch_complete,
-                                bool has_next_batch,
-                                bool capped_by_limit = false) {
-    const bool timed_out =
-        timeout_ms_ > 0 && timer_.elapsed_milliseconds() >= timeout_ms_;
-    const bool stop_requested = stop_requested_();
-    if (timed_out || stop_requested) {
-      hard_stop_ = true;
-    }
-    // Only a stop that leaves blocks unfetched is recorded; the first recorded
-    // reason wins across workers.
-    if (stop_reason_ == PrefetchStopReason::COMPLETE) {
-      if (!batch_complete) {
-        stop_reason_ = PrefetchStopReason::MISS;
-      } else if (has_next_batch && timed_out) {
-        stop_reason_ = PrefetchStopReason::TIMEOUT;
-      } else if (has_next_batch && stop_requested) {
-        stop_reason_ = PrefetchStopReason::CANCELLED;
-      } else if (capped_by_limit) {
-        stop_reason_ = PrefetchStopReason::CAPPED;
-      }
-    }
-    return batch_complete && has_next_batch && !hard_stop_;
-  }
-
-  // Requires mutex_.
-  void fill_measurement(PrefetchSummary* summary) const {
-    summary->stop_reason =
-        failed_ ? PrefetchStopReason::WORKER_FAILED : stop_reason_;
-    summary->latency_ms = timer_.elapsed_milliseconds();
-  }
-
-  mutable std::mutex mutex_;
-  std::vector<WorkerProgress> workers_;
-  size_t remaining_workers_ = 0;
-  StoragePrefetchRequest request_;
-  size_t batch_size_ = 0;
-  int64_t timeout_ms_ = -1;
-  StopPredicate stop_requested_;
+  std::mutex mutex_;
+  size_t remaining_;
+  const size_t block_count_;
   DoneCallback done_;
-  Timer timer_;
-  bool failed_ = false;
-  PrefetchStopReason stop_reason_ = PrefetchStopReason::COMPLETE;
-  bool hard_stop_ = false;
-  size_t miss_upper_bound_ = 0;
+  PrefetchSummary summary_;
 };
 
 }  // namespace xllm

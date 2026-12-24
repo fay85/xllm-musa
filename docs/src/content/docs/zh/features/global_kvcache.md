@@ -129,7 +129,9 @@ sequenceDiagram
         Scheduler->>BlockMgr: HierarchyBlockManagerPool::prefetch_from_storage()
         BlockMgr->>BlockMgr: CompositeBlockManager::probe_prefix_cache()
         BlockMgr->>BlockMgr: BlockManager::allocate_for_prefetch()
-        BlockMgr->>BlockMgr: build_prefetch_request()
+        BlockMgr->>Engine: ProbeStorage(KV, LINEAR, SWA)
+        Engine-->>BlockMgr: StorageProbeResult
+        BlockMgr->>BlockMgr: PrefetchTask::select_prefix()
         Note right of BlockMgr: Host 命中直接保留；holes 预留为 G2H 目标
 
         Note over BlockMgr,Store: 若 Host 已覆盖全部 prefix，则跳过 Store RPC
@@ -140,24 +142,14 @@ sequenceDiagram
             Engine->>Remote: RemoteWorker::prefetch_from_storage()
             Remote->>Channel: CommChannel::prefetch_from_storage()
             Channel->>Service: WorkerService::PrefetchFromStorage()
-            loop WorkerPrefetchSession 的每个 batch
-                Service->>Service: WorkerPrefetchSession::run_batch()
-                Service->>Worker: WorkerImpl::prefetch_kv_blocks()
-                Worker->>Worker: HierarchyKVCacheTransfer::prefetch_kv_blocks()
-                Worker->>Store: KVCacheStore::batch_get_with_status()
-                Store-->>Worker: std::vector<uint8_t>
-                Worker-->>Service: std::vector<uint8_t> logical_hits
-                Service-->>Channel: 必需与可选 unit 的命中状态 (brpc stream)
-                Channel->>Result: PrefetchResult::record_batch_result()
-                Result-->>Channel: PrefetchControl
-                Channel-->>Service: PrefetchControl (brpc stream)
-            end
-            Service-->>Channel: brpc::StreamClose()
-            Channel->>Result: PrefetchResult::mark_worker_ended()
+            Service->>Worker: WorkerImpl::prefetch_kv_blocks()
+            Worker->>Store: KVCacheStore::batch_get_with_status()
+            Store-->>Worker: hits
+            Worker-->>Service: hits
+            Service-->>Channel: PrefetchResponse(prefix)
+            Channel->>Result: PrefetchResult::complete()
         end
-
-        Result-->>BlockMgr: DoneCallback(common_hit_units)
-        Note right of Result: ClientStreamReceiver 在调度进程调用 PrefetchResult；<br/>common_hit_units 是所有参与 Worker 连续命中 unit 数的最小值
+        Result-->>BlockMgr: min(prefix)
         BlockMgr->>BlockMgr: finalize_prefetch()
         Note right of BlockMgr: publish 命中 blocks，释放 miss blocks，mount Host state
         BlockMgr-->>Scheduler: PrefetchDoneCallback(request)
@@ -343,9 +335,8 @@ sequenceDiagram
         PWorker->>PWorker: HierarchyKVCacheTransfer::prefetch_kv_blocks()
         PWorker->>Store: KVCacheStore::batch_get_with_status()
         Store-->>PWorker: std::vector<uint8_t>
-        PWorker-->>PRemote: 必需与可选 unit 的命中状态 (brpc stream)
-        PRemote->>PResult: PrefetchResult::record_batch_result()
-        PRemote->>PResult: PrefetchResult::mark_worker_ended()
+        PWorker-->>PRemote: PrefetchResponse(prefix)
+        PRemote->>PResult: PrefetchResult::complete()
         PResult-->>PBlock: DoneCallback(common_hit_units)
         PBlock->>PBlock: finalize_prefetch()
         PBlock-->>PSched: PrefetchDoneCallback(request)
@@ -612,9 +603,7 @@ mooncake_client \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:12345 \
-  --prefetch_batch_size=8 \
-  --prefetch_timeout=30000
+  --store_local_hostname=127.0.0.1:12345
 ```
 
 `store_local_hostname` 是 Transfer Engine 基础 endpoint。未配置端口时默认使用 `127.0.0.1:12345`；每个 Worker 使用 `base_port + worker_rank`，因此整个端口区间都必须空闲且网络可达。Prefill 和 Decode、或同一节点上的多个 xLLM 实例，必须使用不重叠的基础端口区间。
@@ -625,26 +614,7 @@ mooncake_client \
 
 ### 预取测量日志
 
-设置 `XLLM_STORE_PREFETCH_STATS=true` 可以开启 Store 预取测量，默认关闭。
-开关仅控制诊断输出。两种模式均复用 GET 内部的副本查询，按成功读取的对象统计所选副本层级。
-`tier_query_time` 记录 GET 内部的元数据查询耗时，计入 `total`，计算 `get_time` 和 `get_bw` 时扣除。
-
-master 输出 `request_id`、`dp_rank`、`prompt_tokens`、`host_hit_tokens`、
-`target_tokens`、`fetched_tokens`、`stop_reason` 和 `prefetch_latency`。
-各 worker 使用相同的 `request_id` 输出本 rank 的读取量、tier 分桶、
-`queue_wait`、`get_time`、`tier_query_time`、`control_wait`、`total` 和 `get_bw`。
-master 不聚合各 worker 的读取量或带宽。
-
-worker 的 `blocks` 依次表示命中块数、已提交 Get 的块数和该 worker 收到的请求块数。
-`status` 为 `completed` 或 `failed`；失败时保留已完成 Get 的统计，包括
-stream 关闭时仍在执行、随后完成的 Get。
-`total` 截止到关闭 stream，失败日志可能在当前 Get 完成后才输出。
-
-`probed_blocks` 和 `probed_present_blocks` 分别统计 Get 返回结果中从首次未命中开始的块数和其中的命中数。
-`unread_blocks` 单独记录未读块数。`probe_status` 在全部读取、提前停止或失败时分别为 `complete`、`partial` 或 `skipped`。
-混合模型的 KV 初筛遇到缺块时，`KVProbe` 日志中的 `tail_blocks` 和 `tail_present_blocks`
-来自截断前的完整探测结果。纯 KV 模型只执行流式 Get，未读块的存在性未知。
-缺块可能由多种原因导致，仅凭这些计数无法确定驱逐次数。
+设置 `XLLM_STORE_PREFETCH_STATS=true` 开启统计。Master 的 `fetched_tokens` 是实际可恢复的增量。Worker 日志中 `requested_blocks` 是 Get 清单长度，`hit_blocks` 包含断点后的命中，`prefix_blocks` 仅统计连续前缀。`queue_wait_us`、`get_us` 和 `total_us` 分别记录排队、读取和总耗时，`read_bytes` 记录读取量。
 
 ### PD 分离示例
 
@@ -689,16 +659,15 @@ Decode 使用不同的本地 endpoint 区间开启 Store：
   --store_local_hostname=127.0.0.1:13345
 ```
 
-所有 `KVCacheStoreConfig` 参数参见 [CLI 参数说明](/zh/cli_reference/)。`prefetch_batch_size` 控制连续 Store unit 的批次大小；每个 Worker 在某个批次遇到首个 miss 后会停止继续申请后续批次，最终命中长度由所有 Worker 的公共前缀决定。`layers_wise_copy_batchs` 控制 Host↔Device 拷贝按层分组时每个同步事件覆盖的层数。
+每个 Worker 对 Probe 选中的完整清单执行一次 BatchGet，返回首个失败块之前的连续命中长度。纯 KV 使用所有 Worker 中最短的连续前缀。含 LINEAR 或 SWA 时，任一必需块未读到就保留原 Host 前缀，不重试。 `layers_wise_copy_batchs` 控制 Host↔Device 拷贝按层分组时每个同步事件覆盖的层数。
 
 ## 正确性与运维说明
 
 - Store 命中采用两级完整性判定：单个 Worker 内必须成功读取该 `BlockType` 的全部注册缓存域，随后本次 DP rank 的本地 Worker group 还必须同时报告命中，Block 才会 mount 到 Host Prefix Cache。启用 KV split 时，不同 `kv_split_rank` 的 shard 必须分别命中。
-- `prefetch_timeout` 到期后会停止下发新的预取 batch，但请求准入仍会等待所有在途 Worker batch 完成；`0` 表示无限等待。
+- Prefetch 不设应用层超时。取消时等待所有 Worker 完成写入再释放 Host 块。
 - H2D registration 不等待物理拷贝。Forward 通过 `batch_id` 挂载 `LayerSynchronizer`，并在对应计算层等待；Scheduler 不会收到 H2D-complete 回调。
 - 写回时，Host Prefix 是否发布只取决于所有参与 Worker 的 D2H 是否成功。Mooncake `BatchPut` 是 best-effort；Store 部分写入失败只记录日志，不会使已经成功的 Host copy 失效。
 - `BatchPut` 会先按对象键去重；Mooncake 返回“对象已存在”时视为成功，不覆盖已有对象。同一批次内的重复对象只写一次；一个逻辑 Block 只有在全部缓存域对象已存在或写入成功时才计入 Store 成功数。
 - Store 键编码缓存布局和缓存域。canonical schema 使用完整逻辑块，排除 Host 块数、机器归属和本机槽位。
 - 权重内容本身不会自动进入对象键。每次主模型或 Draft 模型权重、量化方式或其他可能影响 KV 数值的配置变化时，都应使用新的 `model_id`，并按需轮换或清理旧 Store namespace。
 - PD 场景中，Prefill 和 Decode 都需要开启 Store。两个角色会复用 Worker Rank，并且每个 Worker 会绑定 `base_port + worker_rank`，因此必须使用不重叠的 `store_local_hostname` 基础端口区间。
-- `FLAT_KV_LINEAR` 的 Store 预取以 KV block 作为前缀门控，并在对应已提交的 LINEAR checkpoint 存在时恢复该状态。若 checkpoint 缺失，可复用前缀会回退到命中向量和写入状态共同确认的最后一个 checkpoint。

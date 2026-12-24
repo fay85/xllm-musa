@@ -32,6 +32,7 @@ limitations under the License.
 #include "framework/block/hierarchy_block_manager_pool.h"
 #include "framework/config/kv_cache_config.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
+#include "framework/kv_cache_transfer/storage_probe.h"
 #include "framework/model/model_args.h"
 #include "framework/tokenizer/tokenizer.h"
 #include "framework/tokenizer/tokenizer_args.h"
@@ -172,17 +173,16 @@ class Engine {
   virtual void prefetch_from_storage(
       const uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,
-      PrefetchResult::StopPredicate stop_requested,
       PrefetchResult::DoneCallback done) {
     NOT_IMPLEMENTED();
   };
 
-  virtual folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+  virtual folly::SemiFuture<StorageProbeResult> probe_from_storage(
       const uint32_t dp_rank,
-      const std::vector<BlockTransferInfo>& blocks) {
+      const StorageProbeRequest& probe) {
     (void)dp_rank;
-    (void)blocks;
-    return folly::makeSemiFuture(std::vector<uint8_t>{});
+    (void)probe;
+    return folly::makeSemiFuture(StorageProbeResult{});
   }
 
   virtual void get_cache_info(std::vector<uint64_t>& cluster_ids,

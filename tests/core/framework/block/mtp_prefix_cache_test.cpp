@@ -77,30 +77,38 @@ class CacheTransferEngine final : public Engine {
     return {0};
   }
 
-  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
-      uint32_t /*dp_rank*/,
-      const std::vector<BlockTransferInfo>& blocks) override {
-    if (blocks.front().block_type != BlockType::KV) {
-      probed_.insert(probed_.end(), blocks.begin(), blocks.end());
+  folly::SemiFuture<StorageProbeResult> probe_from_storage(
+      uint32_t,
+      const StorageProbeRequest& probe) override {
+    for (const BlockType type : {BlockType::LINEAR, BlockType::SWA}) {
+      const auto it = probe.keys.find(type);
+      if (it == probe.keys.end()) {
+        continue;
+      }
+      for (const XXH3Key& key : it->second.hash_keys) {
+        probed_.emplace_back(/*src_block_id=*/-1,
+                             /*dst_block_id=*/-1,
+                             key.data,
+                             TransferType::G2H,
+                             type);
+      }
     }
-    return folly::makeSemiFuture(std::vector<uint8_t>(blocks.size(), 1));
+    StorageProbeResult result;
+    for (const auto& [block_type, count] : probe.expected_hit_counts()) {
+      result.hits.emplace(block_type, std::vector<uint8_t>(count, 1));
+    }
+    return folly::makeSemiFuture(std::move(result));
   }
 
   void prefetch_from_storage(
       uint32_t /*dp_rank*/,
       std::shared_ptr<const StoragePrefetchRequest> request,
-      PrefetchResult::StopPredicate stop_requested,
       PrefetchResult::DoneCallback done) override {
     request_ = std::move(request);
     queries_.insert(
         queries_.end(), request_->blocks.begin(), request_->blocks.end());
     result_ = std::make_shared<PrefetchResult>(
-        /*worker_count=*/1,
-        *request_,
-        /*batch_size=*/2,
-        /*timeout_ms=*/-1,
-        std::move(stop_requested),
-        std::move(done));
+        1, request_->block_count(), std::move(done));
   }
 
   HostTransferDispatch transfer_kv_blocks(
@@ -114,21 +122,8 @@ class CacheTransferEngine final : public Engine {
     return {1, std::move(results)};
   }
   void finish_prefetch() {
-    ASSERT_NE(result_, nullptr);
-    while (result_ != nullptr) {
-      auto req = request_;
-      auto res = std::move(result_);
-      for (size_t batch_index = 0; batch_index < req->batch_count(2);
-           ++batch_index) {
-        const auto control = res->record_batch_result(
-            /*worker_index=*/0,
-            static_cast<uint8_t>(req->batch_block_count(batch_index, 2)));
-        ASSERT_TRUE(control.has_value());
-        if (*control == PrefetchControl::STOP) {
-          break;
-        }
-      }
-      res->mark_worker_ended(/*worker_index=*/0, /*worker_ok=*/true);
+    if (auto result = std::move(result_)) {
+      result->complete(request_->block_count());
     }
   }
   const std::vector<BlockTransferInfo>& queries() const { return queries_; }
@@ -760,7 +755,7 @@ TEST(TypedMtpPrefixCacheTest, StoreQueriesOnlyCompleteDependencyUnits) {
   const size_t swa_window_blocks = std::min<size_t>(
       options.swa_blocks_per_seq(), unit_tokens / options.swa_block_size());
   EXPECT_EQ(engine.probed().size(), options.swa_blocks_per_seq());
-  EXPECT_EQ(engine.queries().size(), 1u);
+  EXPECT_EQ(engine.queries().size(), 1u + swa_window_blocks);
   EXPECT_FALSE(ready_done);
   engine.finish_prefetch();
   ASSERT_TRUE(ready_done);

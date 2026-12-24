@@ -129,15 +129,24 @@ class CoordinatorTestEngine final : public Engine {
     return reply;
   }
 
+  folly::SemiFuture<StorageProbeResult> probe_from_storage(
+      uint32_t,
+      const StorageProbeRequest& probe) override {
+    StorageProbeResult result;
+    for (const auto& [block_type, count] : probe.expected_hit_counts()) {
+      result.hits.emplace(block_type, std::vector<uint8_t>(count, 1));
+    }
+    return folly::makeSemiFuture(std::move(result));
+  }
+
   void prefetch_from_storage(
       const uint32_t /*dp_rank*/,
-      std::shared_ptr<const StoragePrefetchRequest> request,
-      PrefetchResult::StopPredicate /*stop_requested*/,
+      std::shared_ptr<const StoragePrefetchRequest>,
       PrefetchResult::DoneCallback on_complete) override {
     std::lock_guard<std::mutex> lock(mutex_);
     ++prefetch_calls_;
     PrefetchSummary summary;
-    summary.hits.assign(request->blocks.size(), 0);
+    summary.stop_reason = PrefetchStopReason::MISS;
     if (!defer_prefetches_) {
       on_complete(std::move(summary));
       return;

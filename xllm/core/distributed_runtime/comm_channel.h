@@ -19,6 +19,7 @@ limitations under the License.
 #include <brpc/controller.h>
 #include <folly/futures/Future.h>
 
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
+#include "framework/kv_cache_transfer/storage_probe.h"
 #include "runtime/forward_params.h"
 #include "runtime/params_utils.h"
 #include "util/timer.h"
@@ -93,12 +95,10 @@ class CommChannel {
       folly::Promise<uint32_t>& promise);
 
   virtual void prefetch_from_storage(const StoragePrefetchRequest& request,
-                                     std::shared_ptr<PrefetchResult> result,
-                                     size_t worker_index);
+                                     std::shared_ptr<PrefetchResult> result);
 
-  virtual void probe_from_storage(const std::vector<BlockTransferInfo>& blocks,
-                                  folly::Promise<std::vector<uint8_t>>& promise,
-                                  uint32_t timeout_ms = 0);
+  virtual void probe_from_storage(const StorageProbeRequest& probe,
+                                  folly::Promise<StorageProbeResult>& promise);
 
   virtual bool get_last_step_result_async(
       folly::Promise<std::optional<RawForwardOutput>>& promise);
@@ -201,11 +201,11 @@ class TransferBlocksClosure : public google::protobuf::Closure {
 
 class ProbeStorageClosure : public google::protobuf::Closure {
  public:
-  void Run();
+  void Run() override;
 
   proto::ProbeStorageResponse response;
   brpc::Controller cntl;
-  folly::Promise<std::vector<uint8_t>> promise;
-  size_t expected_size = 0;
+  std::map<BlockType, size_t> expected_sizes;
+  folly::Promise<StorageProbeResult> promise;
 };
 }  // namespace xllm

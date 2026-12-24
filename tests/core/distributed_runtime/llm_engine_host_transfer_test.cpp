@@ -21,7 +21,9 @@ limitations under the License.
 #include <cstdint>
 #include <cstdlib>
 #include <iterator>
+#include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@ limitations under the License.
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
+#include "core/runtime/params_utils.h"
 #include "core/runtime/worker_client.h"
 #include "framework/config/execution_config.h"
 
@@ -126,15 +129,14 @@ TEST(DraftEngineCacheTest, PreservesDecodeAndNonBlockDiffusionLayouts) {
 
 class RecordingWorker final : public WorkerClient {
  public:
-  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
-      const std::vector<BlockTransferInfo>& blocks,
-      uint32_t timeout_ms = 0) override {
+  folly::SemiFuture<StorageProbeResult> probe_from_storage(
+      const StorageProbeRequest& probe) override {
     ++probe_count_;
-    probe_timeout_ms_ = timeout_ms;
-    if (probe_reply_.has_value()) {
-      return folly::makeSemiFuture(*probe_reply_);
+    StorageProbeResult result;
+    for (const auto& [block_type, count] : probe.expected_hit_counts()) {
+      result.hits.emplace(block_type, std::vector<uint8_t>(count, 1));
     }
-    return folly::makeSemiFuture(std::vector<uint8_t>(blocks.size(), 1));
+    return folly::makeSemiFuture(std::move(result));
   }
 
   folly::SemiFuture<uint32_t> transfer_kv_blocks(
@@ -146,8 +148,6 @@ class RecordingWorker final : public WorkerClient {
 
   uint32_t offload_count_ = 0;
   uint32_t probe_count_ = 0;
-  uint32_t probe_timeout_ms_ = 0;
-  std::optional<std::vector<uint8_t>> probe_reply_;
   std::vector<BlockTransferInfo> offload_infos_;
 };
 
@@ -318,8 +318,7 @@ TEST(EngineHostTransferRoutingTest,
   }
 }
 
-TEST(EngineHostTransferRoutingTest,
-     DispatchStorageProbeIntersectsStoreWorkers) {
+TEST(EngineHostTransferRoutingTest, DispatchStorageProbeUsesOneStoreWorker) {
   std::vector<std::shared_ptr<WorkerClient>> clients;
   std::vector<std::shared_ptr<RecordingWorker>> workers;
   for (int i = 0; i < 3; ++i) {
@@ -327,29 +326,16 @@ TEST(EngineHostTransferRoutingTest,
     clients.emplace_back(worker);
     workers.emplace_back(std::move(worker));
   }
-  workers[0]->probe_reply_ = std::vector<uint8_t>{1, 1, 0};
-  workers[2]->probe_reply_ = std::vector<uint8_t>{1, 0, 1};
-
-  BlockTransferInfo b0(-1, -1);
-  b0.block_type = BlockType::LINEAR;
-  std::vector<BlockTransferInfo> blocks = {b0, b0, b0};
-
-  // Single store worker forwards directly without querying other workers.
-  auto single = dispatch_storage_probe(clients, {0}, blocks).get();
-  EXPECT_EQ(single, (std::vector<uint8_t>{1, 1, 0}));
-  EXPECT_EQ(workers[0]->probe_count_, 1U);
+  StorageProbeRequest probe;
+  probe.keys[BlockType::KV].hash_keys.resize(3);
+  auto single = dispatch_storage_probe(clients, {2}, probe).get();
+  ASSERT_TRUE(single.hits.contains(BlockType::KV));
+  EXPECT_EQ(single.hits.at(BlockType::KV), std::vector<uint8_t>({1, 1, 1}));
+  EXPECT_EQ(workers[0]->probe_count_, 0U);
   EXPECT_EQ(workers[1]->probe_count_, 0U);
-  EXPECT_EQ(workers[2]->probe_count_, 0U);
-
-  // Multiple store workers intersect per-block presence with logical AND.
-  auto multi =
-      dispatch_storage_probe(clients, {0, 2}, blocks, /*timeout_ms=*/45000)
-          .get();
-  EXPECT_EQ(multi, (std::vector<uint8_t>{1, 0, 0}));
-  EXPECT_EQ(workers[0]->probe_count_, 2U);
   EXPECT_EQ(workers[2]->probe_count_, 1U);
-  EXPECT_EQ(workers[0]->probe_timeout_ms_, 45000U);
-  EXPECT_EQ(workers[2]->probe_timeout_ms_, 45000U);
+  EXPECT_THROW(dispatch_storage_probe(clients, {0, 2}, probe).get(),
+               std::runtime_error);
 }
 
 TEST(EngineHostTransferRoutingTest,
@@ -511,6 +497,134 @@ TEST(EngineHostTransferTest, CrossNodeBroadcastsD2HAndH2GToOwners) {
   for (size_t r : {1U, 2U, 3U, 5U, 6U, 7U}) {
     EXPECT_EQ(workers[r]->offload_count_, 0U);
   }
+}
+
+TEST(StorageProbeProtoCodecTest, RoundTripsMixedBlockTypeHitsMap) {
+  auto make_key = [](uint8_t tag) {
+    XXH3Key key{};
+    key.data[0] = tag;
+    return key;
+  };
+
+  StorageProbeRequest request;
+  request.boundaries = {2, 4};
+  request.swa_width = 2;
+  request.swa_stride = 1;
+  request.keys[BlockType::KV] = {
+      {make_key(1), make_key(2), make_key(3), make_key(4)}, {}};
+  request.keys[BlockType::LINEAR] = {{make_key(10), make_key(11)}, {0, 1}};
+  request.keys[BlockType::SWA] = {{make_key(20), make_key(21), make_key(22)},
+                                  {1, 0, 0}};
+  ASSERT_TRUE(request.valid());
+
+  proto::ProbeStorageRequest proto_request;
+  ASSERT_TRUE(storage_probe_request_to_proto(request, &proto_request));
+  ASSERT_EQ(proto_request.keys_by_type_size(), 3);
+  StorageProbeRequest decoded_request;
+  ASSERT_TRUE(proto_to_storage_probe_request(proto_request, &decoded_request));
+  EXPECT_EQ(decoded_request.boundaries, request.boundaries);
+  EXPECT_EQ(decoded_request.swa_width, request.swa_width);
+  EXPECT_EQ(decoded_request.swa_stride, request.swa_stride);
+  ASSERT_EQ(decoded_request.keys.size(), request.keys.size());
+  for (const auto& [block_type, expected_group] : request.keys) {
+    ASSERT_TRUE(decoded_request.keys.contains(block_type));
+    const StorageProbeKeys& actual_group = decoded_request.keys.at(block_type);
+    EXPECT_EQ(actual_group.hash_keys, expected_group.hash_keys);
+    EXPECT_EQ(actual_group.pinned, expected_group.pinned);
+  }
+
+  StorageProbeResult result;
+  result.hits[BlockType::KV] = {1, 1, 1, 0};
+  result.hits[BlockType::LINEAR] = {1, 0};
+  result.hits[BlockType::SWA] = {1, 1, 0};
+
+  proto::ProbeStorageResponse proto_response;
+  storage_probe_result_to_proto(result, &proto_response);
+  ASSERT_TRUE(proto_response.ok());
+  ASSERT_EQ(proto_response.hits_by_type_size(), 3);
+
+  StorageProbeResult decoded_result;
+  std::string error_message;
+  ASSERT_TRUE(proto_to_storage_probe_result(proto_response,
+                                            request.expected_hit_counts(),
+                                            &decoded_result,
+                                            &error_message))
+      << error_message;
+  EXPECT_EQ(decoded_result.hits, result.hits);
+}
+
+TEST(StorageProbeProtoCodecTest, RejectsMalformedProbeResponses) {
+  const std::map<BlockType, size_t> expected = {
+      {BlockType::KV, 2}, {BlockType::LINEAR, 1}, {BlockType::SWA, 2}};
+  StorageProbeResult decoded;
+  std::string error;
+
+  // ok=false rejected.
+  proto::ProbeStorageResponse not_ok;
+  not_ok.set_ok(false);
+  EXPECT_FALSE(
+      proto_to_storage_probe_result(not_ok, expected, &decoded, &error));
+
+  // Missing BlockType rejected.
+  proto::ProbeStorageResponse missing_type;
+  missing_type.set_ok(true);
+  auto* kv_only = missing_type.add_hits_by_type();
+  kv_only->set_block_type(proto::BlockType::KV);
+  kv_only->set_hits("\x01\x01", 2);
+  EXPECT_FALSE(
+      proto_to_storage_probe_result(missing_type, expected, &decoded, &error));
+
+  // Duplicate BlockType rejected.
+  proto::ProbeStorageResponse duplicate;
+  duplicate.set_ok(true);
+  for (int32_t i = 0; i < 2; ++i) {
+    auto* entry = duplicate.add_hits_by_type();
+    entry->set_block_type(proto::BlockType::KV);
+    entry->set_hits("\x01\x01", 2);
+  }
+  EXPECT_FALSE(
+      proto_to_storage_probe_result(duplicate, expected, &decoded, &error));
+
+  // Mismatched length rejected.
+  proto::ProbeStorageResponse bad_len;
+  bad_len.set_ok(true);
+  auto* kv = bad_len.add_hits_by_type();
+  kv->set_block_type(proto::BlockType::KV);
+  kv->set_hits("\x01\x01", 2);
+  auto* lin = bad_len.add_hits_by_type();
+  lin->set_block_type(proto::BlockType::LINEAR);
+  lin->set_hits("\x01", 1);
+  auto* swa = bad_len.add_hits_by_type();
+  swa->set_block_type(proto::BlockType::SWA);
+  swa->set_hits("\x01", 1);  // expected 2
+  EXPECT_FALSE(
+      proto_to_storage_probe_result(bad_len, expected, &decoded, &error));
+
+  // Invalid enum value rejected.
+  proto::ProbeStorageResponse bad_enum;
+  bad_enum.set_ok(true);
+  auto* bad = bad_enum.add_hits_by_type();
+  bad->set_block_type(static_cast<proto::BlockType>(99));
+  bad->set_hits("\x01", 1);
+  EXPECT_FALSE(
+      proto_to_storage_probe_result(bad_enum, expected, &decoded, &error));
+
+  // Malformed ProbeStorageRequest rejected (bad hash_key length & duplicate
+  // BlockType).
+  StorageProbeRequest decoded_req;
+  proto::ProbeStorageRequest bad_key_len;
+  auto* kv_entry = bad_key_len.add_keys_by_type();
+  kv_entry->set_block_type(proto::BlockType::KV);
+  kv_entry->add_hash_keys("short", 5);
+  EXPECT_FALSE(proto_to_storage_probe_request(bad_key_len, &decoded_req));
+
+  proto::ProbeStorageRequest dup_req;
+  for (int32_t i = 0; i < 2; ++i) {
+    auto* entry = dup_req.add_keys_by_type();
+    entry->set_block_type(proto::BlockType::KV);
+    entry->add_hash_keys(std::string(XXH3_128BITS_HASH_VALUE_LEN, '\x01'));
+  }
+  EXPECT_FALSE(proto_to_storage_probe_request(dup_req, &decoded_req));
 }
 
 }  // namespace

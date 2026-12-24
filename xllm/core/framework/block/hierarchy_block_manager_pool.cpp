@@ -831,6 +831,10 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
     VLOG(1) << "[HBMCache][PrefixHit] request_id=" << sequence->request_id()
             << " dp_rank=" << dp_rank
             << " hbm_hit_tokens=" << hbm_state.prefix_cached_tokens();
+    if (auto info = sequence->take_store_prefetch_log_info();
+        info.has_value()) {
+      log_store_prefetch_summary(*info, hbm_state.prefix_cached_tokens());
+    }
   }
 }
 

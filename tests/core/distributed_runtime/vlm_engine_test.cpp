@@ -468,8 +468,7 @@ class RejectPrematurePrefetchWorker final : public WorkerClient {
  public:
   void prefetch_from_storage(
       const std::shared_ptr<const StoragePrefetchRequest>& /*request*/,
-      std::shared_ptr<PrefetchResult> /*result*/,
-      size_t /*worker_index*/) override {
+      std::shared_ptr<PrefetchResult> /*result*/) override {
     LOG(FATAL) << "Prefetch dispatched before bounds validation";
   }
 };
@@ -482,14 +481,10 @@ TEST(EngineUtilsTest, RejectsPrefetchIndicesBeforeAnyWorkerDispatch) {
   info.transfer_type = TransferType::G2H;
   request->blocks.emplace_back(info);
   // Index 0 is valid: the sentinel must not be contacted before index 1 fails.
-  EXPECT_DEATH(dispatch_storage_prefetch(
-                   clients,
-                   std::vector<uint32_t>{0, 1},
-                   request,
-                   /*batch_size=*/1,
-                   /*configured_timeout_ms=*/0,
-                   [] { return false; },
-                   [](PrefetchSummary /*unused*/) {}),
+  EXPECT_DEATH(dispatch_storage_prefetch(clients,
+                                         std::vector<uint32_t>{0, 1},
+                                         request,
+                                         [](PrefetchSummary /*unused*/) {}),
                "Prefetch worker index exceeds client count");
 }
 

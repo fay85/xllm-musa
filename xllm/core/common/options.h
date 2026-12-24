@@ -322,12 +322,6 @@ class Options {
   // if the model supports multiple version or there are multiple models.
   PROPERTY(int64_t, server_idx) = 0;
 
-  // Prefetch timeout for prefetch from kv cache store
-  PROPERTY(uint32_t, prefetch_timeout) = 120000;
-
-  // Prefetch from kvcache store copy batch size
-  PROPERTY(uint32_t, prefetch_batch_size) = 2;
-
   // Host KV layer-wise copy batches.
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;
 

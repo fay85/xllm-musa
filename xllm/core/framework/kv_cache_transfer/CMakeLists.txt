@@ -93,6 +93,7 @@ cc_library(
     host_transfer/basic_transfer.h
     host_transfer/compact_transfer.h
     prefetch_result.h
+    storage_probe.h
     hierarchy_kv_cache_transfer.h
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_transfer_engine.h>
     $<$<OR:$<BOOL:${USE_NPU}>,$<BOOL:${USE_MLU}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:mooncake_kv_cache_transfer.h>

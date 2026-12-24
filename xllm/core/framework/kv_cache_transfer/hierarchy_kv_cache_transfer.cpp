@@ -1335,16 +1335,16 @@ std::vector<uint8_t> HierarchyKVCacheTransfer::prefetch_kv_blocks(
   return hits;
 }
 
-std::vector<uint8_t> HierarchyKVCacheTransfer::probe_kv_blocks(
-    Slice<BlockTransferInfo>& block_transfer_info) {
+std::optional<StorageProbeResult> HierarchyKVCacheTransfer::probe_storage(
+    const StorageProbeRequest& probe) {
   CHECK(registration_finalized_)
       << "Hierarchy KV cache registration is not finalized.";
   CHECK(!shutdown_) << "Hierarchy KV cache transfer is shut down.";
   device_.set_device();
   if (kv_cache_store_ == nullptr) {
-    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
+    return std::nullopt;
   }
-  return kv_cache_store_->batch_exist(block_transfer_info);
+  return kv_cache_store_->probe_storage(probe);
 }
 
 HostCacheStoreIndex HierarchyKVCacheTransfer::build_host_cache_store_index()

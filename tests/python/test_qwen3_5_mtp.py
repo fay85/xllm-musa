@@ -368,7 +368,9 @@ def test_mtp_dense_sp_forward_runs_without_moe_metadata() -> None:
         execution_contexts={SpMetadata: layout},
     )
     with (
-        patch.object(layer.self_attn, "forward", side_effect=lambda _positions, hidden: hidden[: layout.local_rows]),
+        patch.object(
+            layer.self_attn, "forward", side_effect=lambda _positions, hidden: hidden[: layout.local_rows]
+        ) as attention,
         patch.object(kernels, "gemma_rms_norm", gemma_rms_norm, create=True),
         patch.object(
             kernels,
@@ -394,4 +396,10 @@ def test_mtp_dense_sp_forward_runs_without_moe_metadata() -> None:
         forward_context(ctx),
     ):
         output = Qwen3_5MtpModel.forward(model, ids, positions, carried)
+        mrope_positions = torch.tensor([[0, 1, 1], [0, 1, 2], [0, 2, 1]])
+        multimodal = Qwen3_5MtpModel.forward(model, ids, mrope_positions, carried)
+        torch.testing.assert_close(attention.call_args.args[0], mrope_positions)
+        with pytest.raises(ValueError, match="token-aligned"):
+            Qwen3_5MtpModel.forward(model, ids, mrope_positions[:, :-1], carried)
     assert output.shape == carried.shape
+    assert multimodal.shape == carried.shape

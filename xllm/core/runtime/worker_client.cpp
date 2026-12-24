@@ -132,17 +132,13 @@ folly::SemiFuture<uint32_t> WorkerClient::transfer_kv_blocks(
 
 void WorkerClient::prefetch_from_storage(
     const std::shared_ptr<const StoragePrefetchRequest>& request,
-    std::shared_ptr<PrefetchResult> result,
-    size_t worker_index) {
+    std::shared_ptr<PrefetchResult> result) {
   NOT_IMPLEMENTED();
 }
 
-folly::SemiFuture<std::vector<uint8_t>> WorkerClient::probe_from_storage(
-    const std::vector<BlockTransferInfo>& blocks,
-    uint32_t timeout_ms) {
-  (void)blocks;
-  (void)timeout_ms;
-  return folly::makeSemiFuture(std::vector<uint8_t>{});
+folly::SemiFuture<StorageProbeResult> WorkerClient::probe_from_storage(
+    const StorageProbeRequest&) {
+  return folly::makeSemiFuture(StorageProbeResult{});
 }
 
 folly::SemiFuture<bool> WorkerClient::sleep_async(MasterStatus master_status) {

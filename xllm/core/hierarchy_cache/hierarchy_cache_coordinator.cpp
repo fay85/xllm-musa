@@ -20,11 +20,10 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <iomanip>
 #include <limits>
-#include <mutex>
+#include <numeric>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -62,24 +61,6 @@ class HierarchyCacheCoordinator::OffloadTask final {
   std::vector<BlockType> host_block_types_;
   std::vector<Block> device_blocks_;
   std::vector<Block> host_blocks_;
-};
-
-class HierarchyCacheCoordinator::PrefetchTask final {
- public:
-  using DoneCallback = HierarchyCacheCoordinator::PrefetchDoneCallback;
-
-  static size_t compute_target_tokens(const CompositeBlockManager& host_manager,
-                                      const BlockManagerOptions& options,
-                                      const Sequence& sequence);
-
-  static void start(Engine* engine,
-                    CompositeBlockManager* host_manager,
-                    const BlockManagerOptions& options,
-                    int32_t dp_rank,
-                    size_t base_tokens,
-                    size_t target_tokens,
-                    std::shared_ptr<Request> request,
-                    DoneCallback done);
 };
 
 namespace {
@@ -240,51 +221,14 @@ void record_store_prefetch_master_metrics(size_t prompt_tokens,
                     prefetch_duration_from_ms(latency_ms));
 }
 
-void log_prefetch_summary(const Request& request,
-                          const Sequence& sequence,
-                          int32_t dp_rank,
-                          size_t host_hit_tokens,
-                          size_t target_tokens,
-                          size_t fetched_tokens,
-                          const PrefetchSummary& summary) {
-  LOG(INFO) << "[StorePrefetch] request_id: " << request.request_id()
-            << ", dp_rank: " << dp_rank
-            << ", prompt_tokens: " << sequence.num_prompt_tokens()
-            << ", host_hit_tokens: " << host_hit_tokens
-            << ", target_tokens: " << target_tokens
-            << ", fetched_tokens: " << fetched_tokens << ", stop_reason: "
-            << prefetch_stop_reason_name(summary.stop_reason) << std::fixed
-            << std::setprecision(2) << ", latency: " << summary.latency_ms
-            << "ms";
-}
-
-// Store data a read targets; a probe names its target the same way.
-enum class StoreReadKind { KV, LINEAR, SWA, LINEAR_SWA };
-
-// Named fields keep the two adjacent sizes from being swapped at the call site.
 struct StoreReadContext {
-  StoreReadKind kind = StoreReadKind::KV;
   bool probe = false;
   size_t base_tokens = 0;
   size_t target_tokens = 0;
-  size_t store_blocks = 0;
+  size_t kv = 0;
+  size_t linear = 0;
+  size_t swa = 0;
 };
-
-// Shares the block-type spelling so the label has one owner.
-const char* store_read_kind_label(StoreReadKind kind) {
-  switch (kind) {
-    case StoreReadKind::KV:
-      return block_type_label(BlockType::KV);
-    case StoreReadKind::LINEAR:
-      return block_type_label(BlockType::LINEAR);
-    case StoreReadKind::SWA:
-      return block_type_label(BlockType::SWA);
-    case StoreReadKind::LINEAR_SWA:
-      return "linear+swa";
-  }
-  // Log-only caller: a value not covered here must not stop the service.
-  return "unhandled";
-}
 
 // Logged before the read is submitted so a stall is visible before completion.
 void log_store_start(const Request& request,
@@ -299,8 +243,9 @@ void log_store_start(const Request& request,
           << " dp_rank=" << dp_rank << " host_hit_tokens=" << read.base_tokens
           << " target_tokens=" << read.target_tokens
           << " operation=" << operation
-          << " read_type=" << store_read_kind_label(read.kind)
-          << " store_blocks=" << read.store_blocks;
+          << " store_blocks=" << read.kv + read.linear + read.swa
+          << " kv_blocks=" << read.kv << " linear_blocks=" << read.linear
+          << " swa_blocks=" << read.swa;
 }
 
 bool has_prefix_leaf(const CompositeBlockManager::LeafMap& leaves,
@@ -321,64 +266,18 @@ size_t prefetch_align_size(const CompositeBlockManager::LeafMap& leaves,
   return kv_leaf->second.leaf->block_size();
 }
 
-size_t valid_block_size(const Slice<Block>& blocks) {
-  for (const Block& block : blocks) {
-    if (block.is_valid()) {
-      return block.size();
-    }
-  }
-  return 0;
-}
-
-struct FlatKvPrefetchPlan {
-  StoragePrefetchRequest request;
-  size_t host_kv_block_size = 0;
-  size_t base_kv_blocks = 0;
-};
-
-FlatKvPrefetchPlan build_flat_kv_prefetch_request(
-    const Sequence* sequence,
-    const BlockManagerOptions& options) {
-  CHECK(sequence != nullptr);
-  const KVCacheState& host_state = sequence->host_kv_state();
-  const Slice<Block> kv_blocks = host_state.blocks(BlockType::KV);
-  const size_t host_kv_block_size = valid_block_size(kv_blocks);
-  if (host_kv_block_size == 0 || kv_blocks.empty()) {
-    return {};
-  }
-  const size_t unit_size = options.kv_block_size() > 0
-                               ? static_cast<size_t>(options.kv_block_size())
-                               : host_kv_block_size;
-  CHECK_GT(host_kv_block_size, 0u);
-  CHECK_EQ(unit_size % host_kv_block_size, 0u);
-  const size_t kv_split = unit_size / host_kv_block_size;
-  const size_t base_kv_blocks =
-      host_state.prefix_cached_tokens() / host_kv_block_size;
-  if (base_kv_blocks >= kv_blocks.size()) {
-    return {};
-  }
-
-  FlatKvPrefetchPlan plan;
-  plan.host_kv_block_size = host_kv_block_size;
-  plan.base_kv_blocks = base_kv_blocks;
-  plan.request.blocks.reserve(kv_blocks.size() - base_kv_blocks);
-  for (size_t block_index = base_kv_blocks; block_index < kv_blocks.size();
-       ++block_index) {
-    if (!kv_blocks[block_index].is_valid()) {
-      break;
-    }
-    BlockTransferInfo info(
-        /*src_id=*/-1,
-        /*dst_id=*/kv_blocks[block_index].id(),
-        kv_blocks[block_index].get_immutable_hash_value(),
-        TransferType::G2H,
-        BlockType::KV);
-    if (kv_split > 1) {
-      info.token_stripe = static_cast<int32_t>(block_index % kv_split);
-    }
-    plan.request.blocks.emplace_back(std::move(info));
-  }
-  return plan;
+void record_prefetch_allocate_failure(const Request& request,
+                                      int32_t dp_rank,
+                                      BlockType block_type,
+                                      size_t base_tokens,
+                                      size_t target_tokens) {
+  MULTI_COUNTER_ADD(
+      store_prefetch_allocate_failed_total, block_type_label(block_type), 1);
+  LOG(WARNING) << "[StorePrefetch] Host block allocation failed for request_id="
+               << request.request_id() << ", dp_rank=" << dp_rank
+               << ", block_type=" << block_type_label(block_type)
+               << ", base_tokens=" << base_tokens
+               << ", target_tokens=" << target_tokens;
 }
 
 void finalize_kv_and_commit(Sequence* sequence,
@@ -419,602 +318,527 @@ void finalize_kv_and_commit(Sequence* sequence,
   host_state.set_prefix_cache_matched();
 }
 
-size_t contiguous_hit_blocks(const PrefetchSummary& summary) {
-  size_t hits = 0;
-  while (hits < summary.hits.size() && summary.hits[hits] != 0) {
-    ++hits;
-  }
-  return hits;
-}
+}  // namespace
 
-struct LinearProbeCandidate {
-  size_t tokens = 0;
-  size_t checkpoint_index = 0;
-  bool host_present = false;
-  size_t probe_index = 0;
-};
-
-struct SwaProbePlan {
-  size_t probe_offset = 0;
-  size_t swa_block_size = 0;
-  size_t swa_blocks_per_seq = 0;
-  size_t min_idx = 0;
-  std::vector<uint8_t> host_present;
-};
-
-class ParallelAuxSession final
-    : public std::enable_shared_from_this<ParallelAuxSession> {
+class HierarchyCacheCoordinator::PrefetchTask final
+    : public std::enable_shared_from_this<
+          HierarchyCacheCoordinator::PrefetchTask> {
  public:
-  Engine* engine = nullptr;
-  CompositeBlockManager* host_manager = nullptr;
-  std::shared_ptr<Request> request;
-  Sequence* sequence = nullptr;
-  int32_t dp_rank = 0;
-  size_t base_tokens = 0;
-  size_t base_aligned = 0;
-  size_t base_kv_tokens = 0;
-  size_t host_kv_block_size = 0;
-  size_t target_tokens = 0;
-  size_t align_tokens = 0;
-  size_t kv_dispatched_blocks = 0;
-  std::vector<BlockTransferInfo> probe_blocks;
-  bool has_linear = false;
-  std::shared_ptr<std::atomic<size_t>> max_useful_blocks;
-  std::vector<LinearProbeCandidate> linear_candidates;
-  SwaProbePlan swa_plan;
-  HierarchyCacheCoordinator::PrefetchDoneCallback done;
-  Timer timer;
+  using DoneCallback = HierarchyCacheCoordinator::PrefetchDoneCallback;
 
-  std::mutex mutex;
-  bool kv_done = false;
-  bool probe_done = false;
-  PrefetchSummary kv_summary;
-  std::vector<uint8_t> store_probe_hits;
+  static size_t compute_target_tokens(const CompositeBlockManager& host_manager,
+                                      const BlockManagerOptions& options,
+                                      const Sequence& sequence);
 
-  void start(StoragePrefetchRequest kv_request);
+  static void start(Engine* engine,
+                    CompositeBlockManager* host_manager,
+                    const BlockManagerOptions& options,
+                    int32_t dp_rank,
+                    size_t base_tokens,
+                    size_t target_tokens,
+                    std::shared_ptr<Request> request,
+                    DoneCallback done);
 
-  void complete_probe(std::vector<uint8_t> hits) {
-    bool ready = false;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      store_probe_hits = std::move(hits);
-      const size_t cap = max_useful_blocks->load(std::memory_order_acquire);
-      max_useful_blocks->store(compute_max_useful_blocks(cap),
-                               std::memory_order_release);
-      probe_done = true;
-      ready = kv_done;
-    }
-    if (ready) {
-      run_phase2_or_finalize();
-    }
+  PrefetchTask(Engine* engine,
+               CompositeBlockManager* manager,
+               BlockManager* kv,
+               int32_t rank,
+               size_t base,
+               size_t target,
+               size_t block_size,
+               size_t base_blocks,
+               size_t kv_split,
+               std::shared_ptr<Request> request,
+               HierarchyCacheCoordinator::PrefetchDoneCallback done,
+               StorageProbeKeys kv_keys)
+      : engine_(engine),
+        manager_(manager),
+        kv_(kv),
+        rank_(rank),
+        base_(base),
+        target_(target),
+        request_(std::move(request)),
+        sequence_(request_->sequences().front().get()),
+        done_(std::move(done)),
+        block_size_(block_size),
+        base_blocks_(base_blocks),
+        kv_split_(kv_split),
+        kv_count_(kv_keys.hash_keys.size()) {
+    probe_.keys.emplace(BlockType::KV, std::move(kv_keys));
   }
 
-  void probe_failed() {
-    COUNTER_ADD(store_prefetch_probe_failed_total, 1);
-    LOG(WARNING) << "[StorePrefetch] ProbeStorage failed for request_id="
-                 << request->request_id() << ", dp_rank=" << dp_rank;
-    complete_probe({});
-  }
-
-  void select_candidate(size_t limit) {
-    if (request->finished() || request->cancelled()) {
-      complete_probe({});
-      return;
+  void start(const BlockManagerOptions& options) {
+    const auto& leaves = manager_->leaf_entries();
+    if (has_prefix_leaf(leaves, BlockType::LINEAR)) {
+      linear_ = leaves.at(BlockType::LINEAR).leaf.get();
     }
-    const size_t max_tokens = base_kv_tokens + limit * host_kv_block_size;
-    size_t count = probe_blocks.size();
-    size_t tokens = 0;
-    if (has_linear) {
-      count = linear_candidates.size();
-      while (count && linear_candidates[count - 1].tokens > max_tokens) {
-        --count;
+    if (leaves.contains(BlockType::SWA)) {
+      swa_ = leaves.at(BlockType::SWA).leaf.get();
+    }
+    if (linear_ || swa_) {
+      build_candidates(options);
+      if (probe_.boundaries.empty()) {
+        probe_status_ = "skipped";
+        summary_.stop_reason = PrefetchStopReason::COMPLETE;
+        finish(base_);
+        return;
       }
-      if (count > 0) {
-        tokens = linear_candidates[count - 1].tokens;
-      }
-    } else {
-      const size_t available =
-          (swa_plan.min_idx + count) * swa_plan.swa_block_size;
-      tokens = std::min(max_tokens, available) / align_tokens * align_tokens;
     }
-    if (tokens <= base_kv_tokens || tokens <= base_aligned) {
-      complete_probe({});
-      return;
-    }
-    const size_t cap = (tokens - base_kv_tokens) / host_kv_block_size;
-    max_useful_blocks->store(cap, std::memory_order_release);
-    size_t padding = 0;
-    if (!has_linear) {
-      const size_t end = tokens / swa_plan.swa_block_size;
-      count = end - swa_plan.min_idx;
-      const size_t first_end =
-          (base_aligned + align_tokens) / swa_plan.swa_block_size;
-      padding = swa_plan.swa_blocks_per_seq -
-                swa_tail_blocks(first_end, swa_plan.swa_blocks_per_seq);
-    }
-    if (has_linear && swa_plan.swa_block_size > 0) {
-      // Trim checkpoints before shifting the SWA bitmap to its new offset.
-      probe_blocks.erase(probe_blocks.begin() + count,
-                         probe_blocks.begin() + swa_plan.probe_offset);
-      linear_candidates.resize(count);
-      swa_plan.probe_offset = count;
-      count += std::min(tokens / swa_plan.swa_block_size - swa_plan.min_idx,
-                        swa_plan.host_present.size());
-    }
-    probe_blocks.erase(probe_blocks.begin() + count, probe_blocks.end());
-    log_aux_probe(tokens, count);
-    // Every short window already requires the first block. Repeat it only
-    // in the wire request so a short KV read can reuse the original indices.
-    std::vector<BlockTransferInfo> padded;
-    if (padding) {
-      padded.reserve(padding + count);
-      padded.assign(padding, probe_blocks.front());
-      padded.insert(padded.end(), probe_blocks.begin(), probe_blocks.end());
-    }
-    engine->probe_from_storage(dp_rank, padding ? padded : probe_blocks)
-        .via(&folly::InlineExecutor::instance())
-        .thenTry([self = shared_from_this(), count, padding](
-                     folly::Try<std::vector<uint8_t>> result) {
-          if (!result.hasValue() || result.value().size() != count + padding) {
-            self->probe_failed();
-            return;
-          }
-          auto& hits = result.value();
-          hits.erase(hits.begin(), hits.begin() + padding);
-          self->complete_probe(std::move(hits));
-        });
-  }
-
-  void on_kv_done(PrefetchSummary summary) {
-    bool ready = false;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      kv_summary = std::move(summary);
-      kv_done = true;
-      ready = probe_done;
-    }
-    if (ready) {
-      run_phase2_or_finalize();
-    }
+    probe();
   }
 
  private:
-  void log_aux_probe(size_t tokens, size_t count) const {
-    log_store_start(
-        *request,
-        dp_rank,
-        {.kind = has_linear && swa_plan.swa_block_size > 0
-                     ? StoreReadKind::LINEAR_SWA
-                     : (has_linear ? StoreReadKind::LINEAR : StoreReadKind::SWA),
-         .probe = true,
-         .base_tokens = base_tokens,
-         .target_tokens = tokens,
-         .store_blocks = count});
+  size_t tokens(size_t count) const {
+    return count ? (base_blocks_ + count) * block_size_ : base_;
   }
 
-  bool store_hit(size_t index) const {
-    return index < store_probe_hits.size() && store_probe_hits[index] != 0;
+  bool cancelled() const {
+    return request_->finished() || request_->cancelled();
   }
 
-  bool window_available(size_t tokens) const {
-    if (swa_plan.swa_block_size == 0) {
-      return true;
+  void build_candidates(const BlockManagerOptions& options) {
+    size_t step = prefetch_align_size(manager_->leaf_entries(), options);
+    size_t limit = std::min(target_, tokens(kv_count_));
+    LeafBlockHashes linear_hashes;
+    Slice<XXH3Key> pages;
+    if (linear_ != nullptr) {
+      const size_t alignment =
+          SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
+              step);
+      step = std::lcm(std::lcm(step, alignment),
+                      static_cast<size_t>(linear_->block_size()));
+      linear_hashes = compute_leaf_block_hashes(*sequence_, *linear_);
+      limit =
+          std::min(limit, linear_hashes.slice().size() * linear_->block_size());
     }
-    const size_t end = tokens / swa_plan.swa_block_size;
-    const size_t begin =
-        end - swa_tail_blocks(end, swa_plan.swa_blocks_per_seq);
-    if (begin < swa_plan.min_idx ||
-        end - swa_plan.min_idx > swa_plan.host_present.size()) {
+    if (swa_ != nullptr) {
+      pages = sequence_->block_hashes(swa_->block_size(),
+                                      swa_->options().num_lookahead_tokens());
+      limit = std::min(limit, pages.size() * swa_->block_size());
+      CHECK_EQ(step % swa_->block_size(), 0u);
+    }
+    const size_t first = (base_ / step + 1) * step;
+    if (first > limit) {
+      return;
+    }
+    StorageProbeKeys linear_keys;
+    for (size_t position = first; position <= limit; position += step) {
+      probe_.boundaries.push_back(position / block_size_ - base_blocks_);
+      if (linear_ != nullptr) {
+        const size_t index = position / linear_->block_size() - 1;
+        linear_keys.hash_keys.emplace_back(linear_hashes.slice()[index]);
+      }
+    }
+    if (swa_ != nullptr && linear_ != nullptr) {
+      PrefixCacheAdapterIdScope scope(sequence_->adapter_id());
+      std::vector<Block> shared =
+          linear_->allocate_shared(sequence_->hash_tokens(),
+                                   /*existed_shared_blocks=*/{},
+                                   sequence_->mm_data(),
+                                   linear_hashes.slice());
+      for (size_t count = probe_.boundaries.size(); count > 0; --count) {
+        const size_t index =
+            tokens(probe_.boundaries[count - 1]) / linear_->block_size() - 1;
+        if (index < shared.size() && shared[index].is_valid()) {
+          pinned_linear_ = std::move(shared[index]);
+          linear_keys.pinned.assign(probe_.boundaries.size(), 0);
+          linear_keys.pinned[count - 1] = 1;
+          break;
+        }
+      }
+    }
+    if (linear_ != nullptr) {
+      probe_.keys.emplace(BlockType::LINEAR, std::move(linear_keys));
+    }
+    if (swa_ == nullptr) {
+      return;
+    }
+    probe_.swa_width = options.swa_blocks_per_seq();
+    probe_.swa_stride = step / swa_->block_size();
+    const size_t first_end = first / swa_->block_size();
+    const size_t last_end =
+        tokens(probe_.boundaries.back()) / swa_->block_size();
+    const auto existing = sequence_->host_kv_state().blocks(BlockType::SWA);
+    const size_t slot_count = last_end + probe_.swa_width - first_end;
+    StorageProbeKeys swa_keys;
+    swa_keys.hash_keys.reserve(slot_count);
+    swa_keys.pinned.reserve(slot_count);
+    for (size_t slot = first_end; slot < last_end + probe_.swa_width; ++slot) {
+      const bool padding = slot < probe_.swa_width;
+      const size_t index = padding ? 0 : slot - probe_.swa_width;
+      swa_keys.hash_keys.emplace_back(pages[index]);
+      swa_keys.pinned.push_back(
+          padding || (index < existing.size() && existing[index].is_valid()));
+    }
+    probe_.keys.emplace(BlockType::SWA, std::move(swa_keys));
+  }
+
+  void probe() {
+    if (cancelled()) {
+      probe_status_ = "cancelled";
+      summary_.stop_reason = PrefetchStopReason::CANCELLED;
+      finish(base_);
+      return;
+    }
+    log_store_start(*request_,
+                    rank_,
+                    {.probe = true,
+                     .base_tokens = base_,
+                     .target_tokens = tokens(kv_count_),
+                     .kv = kv_count_,
+                     .linear = probe_.block_count(BlockType::LINEAR),
+                     .swa = probe_.block_count(BlockType::SWA)});
+    probe_timer_.reset();
+    engine_->probe_from_storage(rank_, probe_)
+        .via(&folly::InlineExecutor::instance())
+        .thenTry(
+            [self = shared_from_this()](folly::Try<StorageProbeResult> result) {
+              self->on_probe_done(std::move(result));
+            });
+  }
+
+  std::optional<size_t> select_prefix(const StorageProbeResult& result) {
+    const auto kv_it = result.hits.find(BlockType::KV);
+    if (kv_it == result.hits.end() || kv_it->second.size() != kv_count_) {
+      return std::nullopt;
+    }
+    const std::vector<uint8_t>& kv_hits = kv_it->second;
+    const size_t prefix = static_cast<size_t>(
+        std::find(kv_hits.begin(), kv_hits.end(), 0) - kv_hits.begin());
+    probe_kv_hit_ = prefix;
+    const auto& boundaries = probe_.boundaries;
+    if (boundaries.empty()) {
+      return prefix;
+    }
+    const std::vector<uint8_t>* linear_hits = nullptr;
+    if (linear_ != nullptr) {
+      const auto it = result.hits.find(BlockType::LINEAR);
+      if (it == result.hits.end() ||
+          it->second.size() != probe_.block_count(BlockType::LINEAR)) {
+        return std::nullopt;
+      }
+      linear_hits = &it->second;
+      size_t linear_hit_count = 0;
+      for (size_t i = 0; i < linear_hits->size(); ++i) {
+        if (probe_.is_pinned(BlockType::LINEAR, i) || (*linear_hits)[i] != 0) {
+          ++linear_hit_count;
+        }
+      }
+      probe_linear_hit_ = linear_hit_count;
+    }
+    const std::vector<uint8_t>* swa_hits = nullptr;
+    if (swa_ != nullptr) {
+      const auto it = result.hits.find(BlockType::SWA);
+      if (it == result.hits.end() ||
+          it->second.size() != probe_.block_count(BlockType::SWA)) {
+        return std::nullopt;
+      }
+      swa_hits = &it->second;
+      size_t swa_hit_count = 0;
+      for (size_t i = 0; i < swa_hits->size(); ++i) {
+        if (probe_.is_pinned(BlockType::SWA, i) || (*swa_hits)[i] != 0) {
+          ++swa_hit_count;
+        }
+      }
+      probe_swa_hit_ = swa_hit_count;
+    }
+    for (size_t count = boundaries.size(); count > 0; --count) {
+      const size_t index = count - 1;
+      if (boundaries[index] > prefix) {
+        continue;
+      }
+      if (linear_hits != nullptr &&
+          !probe_.is_pinned(BlockType::LINEAR, index) &&
+          (*linear_hits)[index] == 0) {
+        continue;
+      }
+      if (swa_hits != nullptr) {
+        const size_t swa_begin = index * probe_.swa_stride;
+        bool window_ready = true;
+        for (size_t page = 0; page < probe_.swa_width; ++page) {
+          if (!probe_.is_pinned(BlockType::SWA, swa_begin + page) &&
+              (*swa_hits)[swa_begin + page] == 0) {
+            window_ready = false;
+            break;
+          }
+        }
+        if (!window_ready) {
+          continue;
+        }
+      }
+      return boundaries[index];
+    }
+    return 0;
+  }
+
+  void on_probe_done(folly::Try<StorageProbeResult> reply) {
+    probe_rpc_ms_ = probe_timer_.elapsed_milliseconds();
+    if (cancelled()) {
+      probe_status_ = "cancelled";
+      summary_.stop_reason = PrefetchStopReason::CANCELLED;
+      finish(base_);
+      return;
+    }
+    if (!reply.hasValue()) {
+      probe_status_ = "failed";
+      summary_.stop_reason = PrefetchStopReason::WORKER_FAILED;
+      if (reply.hasException()) {
+        COUNTER_ADD(store_prefetch_probe_failed_total, 1);
+        LOG(WARNING) << "Store probe failed for " << request_->request_id()
+                     << ": " << reply.exception().what();
+      }
+      finish(base_);
+      return;
+    }
+    const std::optional<size_t> selected = select_prefix(reply.value());
+    if (!selected.has_value()) {
+      probe_status_ = "invalid";
+      summary_.stop_reason = PrefetchStopReason::WORKER_FAILED;
+      COUNTER_ADD(store_prefetch_probe_failed_total, 1);
+      LOG(WARNING) << "Store probe returned invalid result for "
+                   << request_->request_id();
+      finish(base_);
+      return;
+    }
+    selected_ = *selected;
+    if (selected_ == 0) {
+      probe_status_ = "miss";
+      summary_.stop_reason = PrefetchStopReason::MISS;
+      finish(base_);
+      return;
+    }
+    probe_status_ = "hit";
+    PrefixCacheAdapterIdScope scope(sequence_->adapter_id());
+    auto read = std::make_shared<StoragePrefetchRequest>();
+    read->request_id = request_->request_id();
+    if (!allocate_and_build_read(*read)) {
+      summary_.stop_reason = PrefetchStopReason::ALLOC_FAILED;
+      finish(base_);
+      return;
+    }
+    if (cancelled()) {
+      summary_.stop_reason = PrefetchStopReason::CANCELLED;
+      finish(base_);
+      return;
+    }
+    prefetch(std::move(read));
+  }
+
+  bool allocate_and_build_read(StoragePrefetchRequest& read) {
+    const size_t position = tokens(selected_);
+    auto& state = sequence_->host_kv_state();
+    auto append = [&](BlockType type, const Block& block, int32_t stripe = -1) {
+      BlockTransferInfo info(/*src_id=*/-1,
+                             block.id(),
+                             block.get_immutable_hash_value(),
+                             TransferType::G2H,
+                             type);
+      info.token_stripe = stripe;
+      read.blocks.emplace_back(std::move(info));
+    };
+
+    if (!kv_->allocate_for_prefetch(sequence_, position)) {
+      record_prefetch_allocate_failure(
+          *request_, rank_, BlockType::KV, base_, position);
       return false;
     }
-    for (size_t index = begin; index < end; ++index) {
-      const size_t offset = index - swa_plan.min_idx;
-      if (!swa_plan.host_present[offset] &&
-          !store_hit(swa_plan.probe_offset + offset)) {
+    const Slice<Block> kv_blocks = state.blocks(BlockType::KV);
+    CHECK_GE(kv_blocks.size(), base_blocks_ + selected_);
+    read.blocks.reserve(selected_ + (linear_ != nullptr ? 1u : 0u) +
+                        probe_.swa_width);
+    for (size_t offset = 0; offset < selected_; ++offset) {
+      const size_t block_index = base_blocks_ + offset;
+      CHECK(kv_blocks[block_index].is_valid());
+      const int32_t stripe =
+          kv_split_ > 1 ? static_cast<int32_t>(block_index % kv_split_) : -1;
+      append(BlockType::KV, kv_blocks[block_index], stripe);
+    }
+
+    if (linear_ != nullptr) {
+      const auto& boundaries = probe_.boundaries;
+      const size_t candidate = static_cast<size_t>(
+          std::lower_bound(boundaries.begin(), boundaries.end(), selected_) -
+          boundaries.begin());
+      CHECK_LT(candidate, boundaries.size());
+      CHECK_EQ(boundaries[candidate], selected_);
+      if (!probe_.is_pinned(BlockType::LINEAR, candidate)) {
+        pinned_linear_ = Block();
+        const size_t checkpoint_index = position / linear_->block_size() - 1;
+        const LeafBlockHashes linear_hashes =
+            compute_leaf_block_hashes(*sequence_, *linear_);
+        std::vector<Block> shared =
+            linear_->allocate_shared(sequence_->hash_tokens(),
+                                     /*existed_shared_blocks=*/{},
+                                     sequence_->mm_data(),
+                                     linear_hashes.slice());
+        if (checkpoint_index < shared.size() &&
+            shared[checkpoint_index].is_valid()) {
+          pinned_linear_ = std::move(shared[checkpoint_index]);
+        } else {
+          if (!linear_->allocate_for_prefetch(sequence_, position)) {
+            record_prefetch_allocate_failure(
+                *request_, rank_, BlockType::LINEAR, base_, position);
+            return false;
+          }
+          allocated_linear_ = true;
+          append(BlockType::LINEAR,
+                 state.blocks(BlockType::LINEAR)[checkpoint_index]);
+        }
+      }
+    }
+    if (swa_ != nullptr) {
+      const size_t end = position / swa_->block_size();
+      const size_t begin = end - swa_tail_blocks(end, probe_.swa_width);
+      const Slice<Block> existing = state.blocks(BlockType::SWA);
+      std::vector<size_t> missing;
+      missing.reserve(end - begin);
+      for (size_t index = begin; index < end; ++index) {
+        if (index >= existing.size() || !existing[index].is_valid()) {
+          missing.push_back(index);
+        }
+      }
+      if (!swa_->allocate_for_prefetch(sequence_, position)) {
+        record_prefetch_allocate_failure(
+            *request_, rank_, BlockType::SWA, base_, position);
         return false;
+      }
+      allocated_swa_ = true;
+      const Slice<Block> pages = state.blocks(BlockType::SWA);
+      for (const size_t index : missing) {
+        append(BlockType::SWA, pages[index]);
       }
     }
     return true;
   }
 
-  size_t find_deepest_swa_tokens(size_t max_tokens) const {
-    // Mooncake returns only the selected window. Validate its entire tail
-    // before using it, including for a KV transfer that stopped early.
-    const auto last = std::find(store_probe_hits.rbegin(),
-                                store_probe_hits.rend(),
-                                uint8_t{1});
-    if (last == store_probe_hits.rend()) {
-      return 0;
-    }
-    const size_t count = last.base() - store_probe_hits.begin();
-    const size_t end = swa_plan.min_idx + count;
-    const size_t tokens = end * swa_plan.swa_block_size;
-    const size_t width = swa_tail_blocks(end, swa_plan.swa_blocks_per_seq);
-    if (tokens > max_tokens || tokens <= base_aligned ||
-        tokens % align_tokens != 0 || count < width ||
-        std::find(last.base() - width, last.base(), 0) != last.base()) {
-      return 0;
-    }
-    return tokens;
+  void prefetch(std::shared_ptr<StoragePrefetchRequest> read) {
+    expected_ = read->blocks.size();
+    CHECK(read->valid());
+    log_store_start(*request_,
+                    rank_,
+                    {.base_tokens = base_,
+                     .target_tokens = tokens(selected_),
+                     .kv = selected_,
+                     .linear = static_cast<size_t>(allocated_linear_),
+                     .swa = expected_ - selected_ - allocated_linear_});
+    get_timer_.reset();
+    engine_->prefetch_from_storage(
+        rank_,
+        std::move(read),
+        [self = shared_from_this()](PrefetchSummary summary) {
+          self->on_prefetch_done(std::move(summary));
+        });
   }
 
-  size_t compute_max_useful_blocks(size_t max_blocks) const {
-    const size_t max_tokens = base_kv_tokens + max_blocks * host_kv_block_size;
-    size_t best_tokens = 0;
-    if (has_linear) {
-      for (const auto& c : linear_candidates) {
-        if (c.tokens <= max_tokens &&
-            (c.host_present || store_hit(c.probe_index)) &&
-            window_available(c.tokens)) {
-          best_tokens = std::max(best_tokens, c.tokens);
-        }
+  void on_prefetch_done(PrefetchSummary summary) {
+    prefetch_ms_ = get_timer_.elapsed_milliseconds();
+    CHECK(!summary.unconfirmed_writes)
+        << "G2H completion unknown for request " << request_->request_id();
+    summary_ = std::move(summary);
+    fetched_ = std::min(summary_.prefix, selected_);
+    const bool complete = summary_.prefix == expected_;
+    finish(probe_.boundaries.empty() || complete ? tokens(fetched_) : base_);
+  }
+
+  void finish(size_t accepted) {
+    const bool publish = !cancelled();
+    PrefixCacheAdapterIdScope scope(sequence_->adapter_id());
+    if (publish) {
+      if (allocated_swa_) {
+        swa_->trim_prefetch_blocks(sequence_, accepted);
       }
-    } else {
-      best_tokens = find_deepest_swa_tokens(max_tokens);
+      if (allocated_linear_) {
+        linear_->trim_prefetch_blocks(sequence_, accepted);
+      } else if (accepted > base_ && pinned_linear_.is_valid()) {
+        sequence_->host_kv_state().replace_composite_blocks(
+            BlockType::LINEAR, {std::move(pinned_linear_)}, 0);
+      }
     }
-    return best_tokens <= base_kv_tokens
-               ? 0
-               : (best_tokens - base_kv_tokens) / host_kv_block_size;
-  }
-
-  void finish(size_t kv_publish_tokens,
-              size_t final_tokens,
-              bool publish,
-              PrefetchStopReason stop_reason,
-              bool record_metrics) {
-    if (record_metrics) {
-      const double latency_ms = timer.elapsed_milliseconds();
-      const size_t fetched_tokens =
-          publish ? final_tokens - std::min(final_tokens, base_tokens) : 0;
-      request->record_store_prefetch(fetched_tokens, latency_ms);
-      record_store_prefetch_master_metrics(sequence->num_prompt_tokens(),
-                                           base_tokens,
-                                           target_tokens,
+    if (!publish) {
+      summary_.stop_reason = PrefetchStopReason::CANCELLED;
+    }
+    summary_.latency_ms = timer_.elapsed_milliseconds();
+    const size_t fetched_tokens =
+        publish ? accepted - std::min(accepted, base_) : 0;
+    request_->record_store_prefetch(fetched_tokens, summary_.latency_ms);
+    if (expected_) {
+      record_store_prefetch_master_metrics(sequence_->num_prompt_tokens(),
+                                           base_,
+                                           target_,
                                            fetched_tokens,
-                                           latency_ms,
-                                           stop_reason);
-      if (util::store_prefetch_stats_enabled()) {
-        PrefetchSummary logged = kv_summary;
-        logged.stop_reason = stop_reason;
-        logged.latency_ms = latency_ms;
-        log_prefetch_summary(*request,
-                             *sequence,
-                             dp_rank,
-                             base_tokens,
-                             target_tokens,
-                             fetched_tokens,
-                             logged);
+                                           summary_.latency_ms,
+                                           summary_.stop_reason);
+    }
+    if (util::store_prefetch_stats_enabled()) {
+      StorePrefetchLogInfo info;
+      info.request_id = request_->request_id();
+      info.dp_rank = rank_;
+      info.prompt_tokens = sequence_->num_prompt_tokens();
+      info.target_tokens = target_;
+      info.host_hit_tokens = base_;
+      info.store_hit_tokens = fetched_tokens;
+      info.probe_status = probe_status_;
+      info.probe_kv_hit = probe_kv_hit_;
+      info.probe_kv_total = kv_count_;
+      info.has_linear = linear_ != nullptr;
+      info.probe_linear_hit = probe_linear_hit_;
+      info.probe_linear_total = probe_.block_count(BlockType::LINEAR);
+      info.has_swa = swa_ != nullptr;
+      info.probe_swa_hit = probe_swa_hit_;
+      info.probe_swa_total = probe_.block_count(BlockType::SWA);
+      info.probe_selected_blocks = selected_;
+      info.probe_rpc_ms = probe_rpc_ms_;
+      info.get_expected_blocks = expected_;
+      info.get_prefix_blocks = summary_.prefix;
+      info.prefetch_ms = prefetch_ms_;
+      info.total_ms = summary_.latency_ms;
+      info.stop_reason = summary_.stop_reason;
+      info.worker_stats = summary_.worker_stats;
+      info.worker_count = summary_.worker_count;
+      if (!publish) {
+        log_store_prefetch_summary(info, /*hbm_hit_tokens=*/0);
+      } else {
+        sequence_->set_store_prefetch_log_info(std::move(info));
       }
     }
     finalize_kv_and_commit(
-        sequence, host_manager, kv_publish_tokens, final_tokens, publish);
-    done(std::move(request));
+        sequence_, manager_, tokens(fetched_), accepted, publish);
+    done_(std::move(request_));
   }
 
-  void run_phase2_linear(size_t kv_hit_tokens) {
-    BlockManager& linear_leaf =
-        *host_manager->leaf_entries().at(BlockType::LINEAR).leaf;
-    std::optional<std::vector<Block>> host_matched_linear;
-    for (auto it = linear_candidates.rbegin(); it != linear_candidates.rend();
-         ++it) {
-      const LinearProbeCandidate& cand = *it;
-      if (cand.tokens > kv_hit_tokens || !window_available(cand.tokens)) {
-        continue;
-      }
-      Block matched;
-      if (cand.host_present) {
-        if (!host_matched_linear.has_value()) {
-          const LeafBlockHashes owned_hashes =
-              compute_leaf_block_hashes(*sequence, linear_leaf);
-          host_matched_linear =
-              linear_leaf.allocate_shared(sequence->hash_tokens(),
-                                          {},
-                                          sequence->mm_data(),
-                                          owned_hashes.slice());
-        }
-        if (cand.checkpoint_index < host_matched_linear->size() &&
-            (*host_matched_linear)[cand.checkpoint_index].is_valid()) {
-          matched = std::move((*host_matched_linear)[cand.checkpoint_index]);
-        }
-      }
-      if (!matched.is_valid() && !store_hit(cand.probe_index)) {
-        continue;
-      }
-      StoragePrefetchRequest phase2_req;
-      phase2_req.request_id = request->request_id();
-      if (!matched.is_valid()) {
-        if (!linear_leaf.allocate_for_prefetch(sequence, cand.tokens)) {
-          break;
-        }
-        const auto blocks = sequence->host_kv_state().blocks(BlockType::LINEAR);
-        CHECK_GT(blocks.size(), cand.checkpoint_index);
-        const Block& tail = blocks[cand.checkpoint_index];
-        CHECK(tail.is_valid());
-        phase2_req.blocks.emplace_back(-1,
-                                       tail.id(),
-                                       tail.get_immutable_hash_value(),
-                                       TransferType::G2H,
-                                       BlockType::LINEAR);
-      }
-      if (swa_plan.swa_block_size > 0) {
-        auto& window = *host_manager->leaf_entries().at(BlockType::SWA).leaf;
-        if (!window.allocate_for_prefetch(sequence, cand.tokens)) {
-          if (!matched.is_valid()) {
-            linear_leaf.trim_prefetch_blocks(sequence, base_tokens);
-          }
-          break;
-        }
-        const auto blocks = sequence->host_kv_state().blocks(BlockType::SWA);
-        const size_t end = cand.tokens / swa_plan.swa_block_size;
-        const size_t begin =
-            end - swa_tail_blocks(end, swa_plan.swa_blocks_per_seq);
-        for (size_t index = begin; index < end; ++index) {
-          if (!swa_plan.host_present[index - swa_plan.min_idx]) {
-            const Block& page = blocks[index];
-            phase2_req.blocks.emplace_back(-1,
-                                           page.id(),
-                                           page.get_immutable_hash_value(),
-                                           TransferType::G2H,
-                                           BlockType::SWA);
-          }
-        }
-      }
-      if (phase2_req.blocks.empty()) {
-        sequence->host_kv_state().replace_composite_blocks(
-            BlockType::LINEAR, {std::move(matched)}, 0);
-        finish(kv_hit_tokens, cand.tokens, true, kv_summary.stop_reason, true);
-        return;
-      }
-      const size_t expected = phase2_req.blocks.size();
-      auto phase2_req_ptr =
-          std::make_shared<const StoragePrefetchRequest>(std::move(phase2_req));
-      auto self = shared_from_this();
-      // A probe hit submits this second read after the KV stream; log it so
-      // the request's I/O sequence is complete when one of them stalls.
-      log_store_start(
-          *request,
-          dp_rank,
-          {.kind = swa_plan.swa_block_size > 0 ? StoreReadKind::LINEAR_SWA
-                                               : StoreReadKind::LINEAR,
-           .base_tokens = base_tokens,
-           .target_tokens = cand.tokens,
-           .store_blocks = phase2_req_ptr->blocks.size()});
-      engine->prefetch_from_storage(
-          dp_rank,
-          phase2_req_ptr,
-          [req = request]() { return req->finished() || req->cancelled(); },
-          [self = std::move(self),
-           kv_hit_tokens,
-           cand,
-           expected,
-           matched = std::move(matched)](PrefetchSummary p2_summary) mutable {
-            CHECK(!p2_summary.unconfirmed_writes)
-                << "Phase 2 LINEAR G2H completion unknown for request "
-                << self->request->request_id();
-            if (self->request->finished() || self->request->cancelled()) {
-              self->finish(/*kv_publish_tokens=*/0,
-                           /*final_tokens=*/0,
-                           /*publish=*/false,
-                           PrefetchStopReason::CANCELLED,
-                           /*record_metrics=*/true);
-              return;
-            }
-            PrefixCacheAdapterIdScope adapter_scope(
-                self->sequence->adapter_id());
-            BlockManager& leaf =
-                *self->host_manager->leaf_entries().at(BlockType::LINEAR).leaf;
-            const bool p2_hit = contiguous_hit_blocks(p2_summary) == expected;
-            const size_t accepted = p2_hit ? cand.tokens : self->base_tokens;
-            if (self->swa_plan.swa_block_size > 0) {
-              self->host_manager->leaf_entries()
-                  .at(BlockType::SWA)
-                  .leaf->trim_prefetch_blocks(self->sequence, accepted);
-            }
-            if (!matched.is_valid()) {
-              leaf.trim_prefetch_blocks(self->sequence, accepted);
-            } else if (p2_hit) {
-              self->sequence->host_kv_state().replace_composite_blocks(
-                  BlockType::LINEAR, {std::move(matched)}, 0);
-            }
-            if (p2_hit) {
-              self->finish(kv_hit_tokens,
-                           cand.tokens,
-                           /*publish=*/true,
-                           self->kv_summary.stop_reason,
-                           /*record_metrics=*/true);
-              return;
-            }
-            self->finish(kv_hit_tokens,
-                         self->base_tokens,
-                         /*publish=*/true,
-                         p2_summary.stop_reason,
-                         /*record_metrics=*/true);
-          });
-      return;
-    }
-    finish(kv_hit_tokens,
-           base_tokens,
-           /*publish=*/true,
-           kv_summary.stop_reason,
-           /*record_metrics=*/true);
-  }
-
-  void run_phase2_swa(size_t kv_hit_tokens) {
-    BlockManager& swa_leaf =
-        *host_manager->leaf_entries().at(BlockType::SWA).leaf;
-    const Slice<Block> existing_swa =
-        sequence->host_kv_state().blocks(BlockType::SWA);
-    const size_t tokens = find_deepest_swa_tokens(kv_hit_tokens);
-    if (tokens != 0) {
-      const size_t swa_end = tokens / swa_plan.swa_block_size;
-      const size_t swa_begin =
-          swa_end - swa_tail_blocks(swa_end, swa_plan.swa_blocks_per_seq);
-      std::vector<Block> target_swa(swa_end);
-      std::vector<size_t> missing_indices;
-      for (size_t idx = swa_begin; idx < swa_end; ++idx) {
-        if (idx < existing_swa.size() && existing_swa[idx].is_valid()) {
-          target_swa[idx] = existing_swa[idx];
-        } else {
-          missing_indices.push_back(idx);
-        }
-      }
-
-      if (missing_indices.empty()) {
-        PrefixCacheAdapterIdScope adapter_scope(sequence->adapter_id());
-        sequence->host_kv_state().replace_composite_blocks(
-            BlockType::SWA, std::move(target_swa), swa_end);
-        swa_leaf.trim_prefetch_blocks(sequence, tokens);
-        finish(kv_hit_tokens,
-               tokens,
-               /*publish=*/true,
-               kv_summary.stop_reason,
-               /*record_metrics=*/true);
-        return;
-      }
-
-      const size_t cached_swa =
-          sequence->host_kv_state().prefix_cached_tokens() /
-          swa_plan.swa_block_size;
-      for (size_t idx = 0; idx < existing_swa.size() && idx < target_swa.size();
-           ++idx) {
-        if (!target_swa[idx].is_valid() && existing_swa[idx].is_valid()) {
-          target_swa[idx] = existing_swa[idx];
-        }
-      }
-      sequence->host_kv_state().replace_composite_blocks(
-          BlockType::SWA, std::move(target_swa), cached_swa);
-      if (!swa_leaf.allocate_for_prefetch(sequence, tokens)) {
-        swa_leaf.trim_prefetch_blocks(sequence, base_tokens);
-        finish(kv_hit_tokens,
-               base_tokens,
-               /*publish=*/true,
-               kv_summary.stop_reason,
-               /*record_metrics=*/true);
-        return;
-      }
-
-      const Slice<Block> swa_blocks =
-          sequence->host_kv_state().blocks(BlockType::SWA);
-      StoragePrefetchRequest phase2_req;
-      phase2_req.request_id = request->request_id();
-      phase2_req.blocks.reserve(missing_indices.size());
-      for (const size_t idx : missing_indices) {
-        CHECK_LT(idx, swa_blocks.size());
-        CHECK(swa_blocks[idx].is_valid());
-        phase2_req.blocks.emplace_back(
-            /*src_id=*/-1,
-            /*dst_id=*/swa_blocks[idx].id(),
-            swa_blocks[idx].get_immutable_hash_value(),
-            TransferType::G2H,
-            BlockType::SWA);
-      }
-      const size_t missing_count = missing_indices.size();
-      auto phase2_req_ptr =
-          std::make_shared<const StoragePrefetchRequest>(std::move(phase2_req));
-      auto self = shared_from_this();
-      // The probed SWA window is a separate read from the KV stream; log it
-      // with the window depth so a partial prefetch is traceable per request.
-      log_store_start(*request,
-                      dp_rank,
-                      {.kind = StoreReadKind::SWA,
-                       .base_tokens = base_tokens,
-                       .target_tokens = tokens,
-                       .store_blocks = phase2_req_ptr->blocks.size()});
-      engine->prefetch_from_storage(
-          dp_rank,
-          phase2_req_ptr,
-          [req = request]() { return req->finished() || req->cancelled(); },
-          [self = std::move(self), kv_hit_tokens, tokens, missing_count](
-              PrefetchSummary p2_summary) mutable {
-            CHECK(!p2_summary.unconfirmed_writes)
-                << "Phase 2 SWA G2H completion unknown for request "
-                << self->request->request_id();
-            if (self->request->finished() || self->request->cancelled()) {
-              self->finish(/*kv_publish_tokens=*/0,
-                           /*final_tokens=*/0,
-                           /*publish=*/false,
-                           PrefetchStopReason::CANCELLED,
-                           /*record_metrics=*/true);
-              return;
-            }
-            PrefixCacheAdapterIdScope adapter_scope(
-                self->sequence->adapter_id());
-            BlockManager& leaf =
-                *self->host_manager->leaf_entries().at(BlockType::SWA).leaf;
-            const bool p2_hit =
-                contiguous_hit_blocks(p2_summary) == missing_count;
-            if (p2_hit) {
-              leaf.trim_prefetch_blocks(self->sequence, tokens);
-              self->finish(kv_hit_tokens,
-                           tokens,
-                           /*publish=*/true,
-                           self->kv_summary.stop_reason,
-                           /*record_metrics=*/true);
-              return;
-            }
-            leaf.trim_prefetch_blocks(self->sequence, self->base_tokens);
-            self->finish(kv_hit_tokens,
-                         self->base_tokens,
-                         /*publish=*/true,
-                         p2_summary.stop_reason,
-                         /*record_metrics=*/true);
-          });
-      return;
-    }
-
-    finish(kv_hit_tokens,
-           base_tokens,
-           /*publish=*/true,
-           kv_summary.stop_reason,
-           /*record_metrics=*/true);
-  }
-
-  void run_phase2_or_finalize() {
-    CHECK(!kv_summary.unconfirmed_writes)
-        << "G2H completion unknown for request " << request->request_id()
-        << " at dp_rank=" << dp_rank;
-    const bool kv_transfer_ok = kv_dispatched_blocks == 0 ||
-                                kv_summary.hits.size() == kv_dispatched_blocks;
-    const bool cancelled = request->finished() || request->cancelled();
-    if (!kv_transfer_ok || cancelled) {
-      finish(/*kv_publish_tokens=*/0,
-             /*final_tokens=*/0,
-             /*publish=*/false,
-             kv_summary.stop_reason,
-             /*record_metrics=*/kv_dispatched_blocks > 0);
-      return;
-    }
-
-    const size_t kv_hit_blocks = contiguous_hit_blocks(kv_summary);
-    const size_t kv_hit_tokens =
-        kv_hit_blocks == 0
-            ? base_tokens
-            : std::max(base_tokens,
-                       base_kv_tokens + kv_hit_blocks * host_kv_block_size);
-    if (kv_hit_blocks == 0) {
-      finish(base_tokens,
-             base_tokens,
-             /*publish=*/true,
-             kv_summary.stop_reason,
-             /*record_metrics=*/kv_dispatched_blocks > 0);
-      return;
-    }
-
-    // Only LINEAR can re-lease a shallower checkpoint after a short read.
-    if (has_linear && swa_plan.swa_block_size == 0 &&
-        kv_hit_blocks < max_useful_blocks->load(std::memory_order_acquire)) {
-      select_candidate(kv_hit_blocks);
-      return;
-    }
-    if (has_linear) {
-      run_phase2_linear(kv_hit_tokens);
-    } else {
-      run_phase2_swa(kv_hit_tokens);
-    }
-  }
+  Engine* engine_;
+  CompositeBlockManager* manager_;
+  BlockManager* kv_;
+  int32_t rank_;
+  size_t base_;
+  size_t target_;
+  std::shared_ptr<Request> request_;
+  Sequence* sequence_;
+  HierarchyCacheCoordinator::PrefetchDoneCallback done_;
+  size_t block_size_;
+  size_t base_blocks_;
+  size_t kv_split_;
+  size_t kv_count_;
+  BlockManager* linear_ = nullptr;
+  BlockManager* swa_ = nullptr;
+  Block pinned_linear_;
+  StorageProbeRequest probe_;
+  size_t selected_ = 0;
+  size_t fetched_ = 0;
+  size_t expected_ = 0;
+  bool allocated_linear_ = false;
+  bool allocated_swa_ = false;
+  std::string probe_status_ = "skipped";
+  size_t probe_kv_hit_ = 0;
+  size_t probe_linear_hit_ = 0;
+  size_t probe_swa_hit_ = 0;
+  double probe_rpc_ms_ = 0.0;
+  double prefetch_ms_ = 0.0;
+  PrefetchSummary summary_;
+  Timer timer_;
+  Timer probe_timer_;
+  Timer get_timer_;
 };
-
-}  // namespace
 
 size_t HierarchyCacheCoordinator::PrefetchTask::compute_target_tokens(
     const CompositeBlockManager& host_manager,
@@ -1042,280 +866,57 @@ void HierarchyCacheCoordinator::PrefetchTask::start(
   CHECK(sequence != nullptr);
   const CompositeBlockManager::LeafMap& host_leaves =
       host_manager->leaf_entries();
-  const size_t align_tokens = prefetch_align_size(host_leaves, options);
-
-  const bool has_kv = has_prefix_leaf(host_leaves, BlockType::KV);
-  const bool has_linear = has_prefix_leaf(host_leaves, BlockType::LINEAR);
-  const bool has_swa = host_leaves.contains(BlockType::SWA);
-
-  auto finish_without_store = [&](size_t final_tokens) {
-    finalize_kv_and_commit(
-        sequence, host_manager, final_tokens, final_tokens, /*publish=*/true);
-    done(std::move(request));
-  };
-
-  if (!has_kv) {
-    finish_without_store(base_tokens);
-    return;
-  }
-
-  // Allocate Host KV destinations first. Auxiliary leaves (LINEAR / SWA) are
-  // NOT pre-allocated up front: they are probed in parallel with KV streaming
-  // and allocated only for the winning checkpoint / trailing window.
-  host_leaves.at(BlockType::KV)
-      .leaf->allocate_for_prefetch(sequence, target_tokens);
-
-  FlatKvPrefetchPlan kv_plan =
-      build_flat_kv_prefetch_request(sequence, options);
-  StoragePrefetchRequest kv_request = std::move(kv_plan.request);
-  kv_request.request_id = request->request_id();
-  if (kv_request.blocks.empty()) {
-    finish_without_store(base_tokens);
-    return;
-  }
-
-  CHECK(engine != nullptr) << "Mooncake prefetch requires an Engine.";
-  const size_t host_kv_block_size = kv_plan.host_kv_block_size;
-  const size_t base_kv_tokens = kv_plan.base_kv_blocks * host_kv_block_size;
-
-  // Fast single-phase path for pure KV models (no LINEAR, no SWA).
-  if (!has_linear && !has_swa) {
-    auto storage_request_ptr =
-        std::make_shared<const StoragePrefetchRequest>(std::move(kv_request));
-    auto finalize = [host_manager,
-                     request,
-                     sequence,
-                     dp_rank,
-                     base_tokens,
-                     base_kv_tokens,
-                     host_kv_block_size,
-                     target_tokens,
-                     storage_request_ptr,
-                     done = std::move(done)](PrefetchSummary summary) mutable {
-      CHECK(!summary.unconfirmed_writes)
-          << "G2H completion unknown for request " << request->request_id()
-          << " at dp_rank=" << dp_rank;
-      const bool transfer_ok =
-          summary.hits.size() == storage_request_ptr->blocks.size();
-      const bool publish =
-          transfer_ok && !request->finished() && !request->cancelled();
-      const size_t hit_blocks = contiguous_hit_blocks(summary);
-      const size_t final_tokens =
-          hit_blocks == 0
-              ? base_tokens
-              : std::max(base_tokens,
-                         base_kv_tokens + hit_blocks * host_kv_block_size);
-      const size_t fetched_tokens =
-          publish ? final_tokens - std::min(final_tokens, base_tokens) : 0;
-      request->record_store_prefetch(fetched_tokens, summary.latency_ms);
-      record_store_prefetch_master_metrics(sequence->num_prompt_tokens(),
-                                           base_tokens,
-                                           target_tokens,
-                                           fetched_tokens,
-                                           summary.latency_ms,
-                                           summary.stop_reason);
-      if (util::store_prefetch_stats_enabled()) {
-        log_prefetch_summary(*request,
-                             *sequence,
-                             dp_rank,
-                             base_tokens,
-                             target_tokens,
-                             fetched_tokens,
-                             summary);
-      }
-      finalize_kv_and_commit(
-          sequence, host_manager, final_tokens, final_tokens, publish);
-      done(std::move(request));
-    };
-
-    CHECK(storage_request_ptr->valid());
-    log_store_start(*request,
-                    dp_rank,
-                    {.kind = StoreReadKind::KV,
-                     .base_tokens = base_tokens,
-                     .target_tokens = target_tokens,
-                     .store_blocks = storage_request_ptr->blocks.size()});
-    engine->prefetch_from_storage(
-        dp_rank,
-        storage_request_ptr,
-        [request]() { return request->finished() || request->cancelled(); },
-        std::move(finalize));
-    return;
-  }
-
-  // Parallel two-phase path for KV + LINEAR or KV + SWA.
-  const size_t base_aligned = (base_tokens / align_tokens) * align_tokens;
-  const size_t kv_blocks = kv_request.blocks.size();
-  const size_t kv_max_tokens = base_kv_tokens + kv_blocks * host_kv_block_size;
-
-  std::vector<BlockTransferInfo> probe_blocks;
-  std::vector<LinearProbeCandidate> linear_candidates;
-  SwaProbePlan swa_plan;
-
-  if (has_linear) {
-    BlockManager& linear_leaf = *host_leaves.at(BlockType::LINEAR).leaf;
-    const size_t linear_bs = linear_leaf.block_size();
-    CHECK_GT(linear_bs, 0u);
-    const size_t align_size =
-        SchedulerConfig::get_instance().resolve_linear_checkpoint_align_size(
-            align_tokens);
-    const LeafBlockHashes owned_hashes =
-        compute_leaf_block_hashes(*sequence, linear_leaf);
-    const Slice<XXH3Key> linear_hashes = owned_hashes.slice();
-    const auto host_hits = has_swa ? linear_leaf.probe_prefix_hits(linear_hashes)
-                                   : std::vector<uint8_t>{};
-    for (size_t tokens = base_aligned + align_tokens; tokens <= kv_max_tokens;
-         tokens += align_tokens) {
-      if (tokens <= base_tokens || tokens % linear_bs != 0 ||
-          tokens % align_size != 0) {
-        continue;
-      }
-      const size_t checkpoint_index = tokens / linear_bs - 1;
-      if (checkpoint_index >= linear_hashes.size()) {
-        break;
-      }
-      const XXH3Key hash = linear_hashes[checkpoint_index];
-      const size_t probe_idx = probe_blocks.size();
-      probe_blocks.emplace_back(
-          /*src_id=*/-1,
-          /*dst_id=*/-1,
-          hash.data,
-          TransferType::G2H,
-          BlockType::LINEAR);
-      linear_candidates.push_back(LinearProbeCandidate{
-          tokens,
-          checkpoint_index,
-          checkpoint_index < host_hits.size() && host_hits[checkpoint_index],
-          probe_idx});
-    }
-    if (linear_candidates.empty()) {
-      finish_without_store(base_tokens);
+  if (has_prefix_leaf(host_leaves, BlockType::KV)) {
+    BlockManager* kv = host_leaves.at(BlockType::KV).leaf.get();
+    const size_t block_size = kv->block_size();
+    CHECK_GT(block_size, 0u);
+    const size_t unit_size = options.kv_block_size() > 0
+                                 ? static_cast<size_t>(options.kv_block_size())
+                                 : block_size;
+    CHECK_EQ(unit_size % block_size, 0u);
+    const size_t kv_split = unit_size / block_size;
+    const size_t base_blocks = base_tokens / block_size;
+    const Slice<XXH3Key> kv_hashes =
+        sequence->block_hashes(static_cast<uint32_t>(block_size),
+                               kv->options().num_lookahead_tokens());
+    const size_t target_blocks =
+        std::min(target_tokens / block_size, kv_hashes.size());
+    if (target_blocks > base_blocks) {
+      CHECK(engine != nullptr);
+      StorageProbeKeys kv_keys;
+      kv_keys.hash_keys.assign(kv_hashes.begin() + base_blocks,
+                               kv_hashes.begin() + target_blocks);
+      std::make_shared<PrefetchTask>(engine,
+                                     host_manager,
+                                     kv,
+                                     dp_rank,
+                                     base_tokens,
+                                     target_tokens,
+                                     block_size,
+                                     base_blocks,
+                                     kv_split,
+                                     std::move(request),
+                                     std::move(done),
+                                     std::move(kv_keys))
+          ->start(options);
       return;
     }
   }
-  if (has_swa) {
-    swa_plan.probe_offset = probe_blocks.size();
-    BlockManager& swa_leaf = *host_leaves.at(BlockType::SWA).leaf;
-    swa_plan.swa_block_size = static_cast<size_t>(options.swa_block_size());
-    swa_plan.swa_blocks_per_seq =
-        static_cast<size_t>(options.swa_blocks_per_seq());
-    CHECK_GT(swa_plan.swa_block_size, 0u);
-    CHECK_EQ(align_tokens % swa_plan.swa_block_size, 0u);
-    const Slice<XXH3Key> swa_hashes =
-        sequence->block_hashes(static_cast<uint32_t>(swa_plan.swa_block_size),
-                               swa_leaf.options().num_lookahead_tokens());
-    const size_t first_swa_end =
-        (base_aligned + align_tokens) / swa_plan.swa_block_size;
-    swa_plan.min_idx =
-        first_swa_end -
-        swa_tail_blocks(first_swa_end, swa_plan.swa_blocks_per_seq);
-    const size_t max_aligned = (kv_max_tokens / align_tokens) * align_tokens;
-    const size_t max_idx =
-        std::min(max_aligned / swa_plan.swa_block_size, swa_hashes.size());
-    if (max_idx <= swa_plan.min_idx) {
-      finish_without_store(base_tokens);
-      return;
-    }
-    const Slice<Block> existing_swa =
-        sequence->host_kv_state().blocks(BlockType::SWA);
-    const size_t count = max_idx - swa_plan.min_idx;
-    if (has_linear) {
-      swa_plan.host_present.reserve(count);
-    }
-    probe_blocks.reserve(probe_blocks.size() + count);
-    for (size_t idx = swa_plan.min_idx; idx < max_idx; ++idx) {
-      if (has_linear) {
-        swa_plan.host_present.push_back(
-            idx < existing_swa.size() && existing_swa[idx].is_valid());
-      }
-      probe_blocks.emplace_back(
-          /*src_id=*/-1,
-          /*dst_id=*/-1,
-          swa_hashes[idx].data,
-          TransferType::G2H,
-          BlockType::SWA);
-    }
+  if (util::store_prefetch_stats_enabled()) {
+    StorePrefetchLogInfo info;
+    info.request_id = request->request_id();
+    info.dp_rank = dp_rank;
+    info.prompt_tokens = sequence->num_prompt_tokens();
+    info.target_tokens = target_tokens;
+    info.host_hit_tokens = base_tokens;
+    info.store_hit_tokens = 0;
+    info.probe_status = "skipped";
+    info.stop_reason = PrefetchStopReason::COMPLETE;
+    sequence->set_store_prefetch_log_info(std::move(info));
   }
-
-  auto session = std::make_shared<ParallelAuxSession>();
-  session->engine = engine;
-  session->host_manager = host_manager;
-  session->request = request;
-  session->sequence = sequence;
-  session->dp_rank = dp_rank;
-  session->base_tokens = base_tokens;
-  session->base_aligned = base_aligned;
-  session->base_kv_tokens = base_kv_tokens;
-  session->host_kv_block_size = host_kv_block_size;
-  session->target_tokens = target_tokens;
-  session->align_tokens = align_tokens;
-  session->probe_blocks = std::move(probe_blocks);
-  session->has_linear = has_linear;
-  session->max_useful_blocks = std::make_shared<std::atomic<size_t>>(kv_blocks);
-  session->linear_candidates = std::move(linear_candidates);
-  session->swa_plan = std::move(swa_plan);
-  session->done = std::move(done);
-
-  log_store_start(*request,
-                  dp_rank,
-                  {.kind = StoreReadKind::KV,
-                   .probe = true,
-                   .base_tokens = base_tokens,
-                   .target_tokens = target_tokens,
-                   .store_blocks = kv_blocks});
-  auto probe = engine->probe_from_storage(dp_rank, kv_request.blocks);
-  std::move(probe)
-      .via(&folly::InlineExecutor::instance())
-      .thenTry([session, kv = std::move(kv_request)](
-                   folly::Try<std::vector<uint8_t>> result) mutable {
-        if (!result.hasValue() || result.value().size() != kv.blocks.size()) {
-          session->probe_failed();
-          session->on_kv_done(PrefetchSummary{});
-          return;
-        }
-        const auto& hits = result.value();
-        const auto first_miss = std::find(hits.begin(), hits.end(), 0);
-        if (util::store_prefetch_stats_enabled() && first_miss != hits.end()) {
-          LOG(INFO) << "[StorePrefetch][KVProbe] request_id: "
-                    << session->request->request_id()
-                    << ", tail_blocks: " << hits.end() - first_miss
-                    << ", tail_present_blocks: "
-                    << std::count(first_miss, hits.end(), 1);
-        }
-        kv.blocks.erase(kv.blocks.begin() + (first_miss - hits.begin()),
-                        kv.blocks.end());
-        session->start(std::move(kv));
-      });
-}
-
-void ParallelAuxSession::start(StoragePrefetchRequest kv_request) {
-  const size_t limit = kv_request.blocks.size();
-  kv_request.max_useful_blocks = max_useful_blocks;
-  select_candidate(limit);
-  const size_t cap = max_useful_blocks->load(std::memory_order_acquire);
-  if (cap == 0) {
-    on_kv_done(PrefetchSummary{});
-    return;
-  }
-  kv_request.blocks.erase(kv_request.blocks.begin() + cap,
-                          kv_request.blocks.end());
-  kv_dispatched_blocks = kv_request.blocks.size();
-  auto kv_request_ptr =
-      std::make_shared<const StoragePrefetchRequest>(std::move(kv_request));
-  CHECK(kv_request_ptr->valid());
-  log_store_start(*request,
-                  dp_rank,
-                  {.kind = StoreReadKind::KV,
-                   .base_tokens = base_tokens,
-                   .target_tokens = target_tokens,
-                   .store_blocks = kv_request_ptr->blocks.size()});
-  engine->prefetch_from_storage(
-      dp_rank,
-      kv_request_ptr,
-      [req = request]() { return req->finished() || req->cancelled(); },
-      [self = shared_from_this()](PrefetchSummary summary) {
-        self->on_kv_done(std::move(summary));
-      });
+  finalize_kv_and_commit(
+      sequence, host_manager, base_tokens, base_tokens, true);
+  done(std::move(request));
 }
 
 HierarchyCacheCoordinator::HierarchyCacheCoordinator(
@@ -1443,6 +1044,18 @@ void HierarchyCacheCoordinator::prefetch(std::shared_ptr<Request> request,
   VLOG(1) << "[HostCache][PrefetchHit] request_id=" << request->request_id()
           << " dp_rank=" << dp_rank << " host_hit_tokens=" << base_tokens;
   if (base_tokens >= target_tokens) {
+    if (util::store_prefetch_stats_enabled()) {
+      StorePrefetchLogInfo info;
+      info.request_id = request->request_id();
+      info.dp_rank = dp_rank;
+      info.prompt_tokens = sequence->num_prompt_tokens();
+      info.target_tokens = target_tokens;
+      info.host_hit_tokens = base_tokens;
+      info.store_hit_tokens = 0;
+      info.probe_status = "skipped";
+      info.stop_reason = PrefetchStopReason::COMPLETE;
+      sequence->set_store_prefetch_log_info(std::move(info));
+    }
     pool_->apply_host_swa_prefix_replay_cursor(static_cast<size_t>(dp_rank),
                                                sequence);
     done(std::move(request));

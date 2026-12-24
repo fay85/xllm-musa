@@ -60,6 +60,8 @@ limitations under the License.
 #include "layers/npu/loader/rolling_load_manager.h"
 #endif
 
+#include "framework/kv_cache_transfer/storage_probe.h"
+
 namespace xllm {
 
 struct EmbeddingDeliveryAcceptance;
@@ -288,8 +290,8 @@ class WorkerImpl {
       StoreGetStats* stats);
 
   // Metadata-only Store existence check for each logical block.
-  virtual std::vector<uint8_t> probe_kv_blocks(
-      Slice<BlockTransferInfo>& block_transfer_info);
+  virtual std::optional<StorageProbeResult> probe_storage(
+      const StorageProbeRequest& probe);
 
   // Run the model on the given input. async call
   // the future returns a successful status with no meaningful value

@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "forward_params.h"
 #include "framework/kv_cache/kv_cache_shape.h"
+#include "framework/kv_cache_transfer/storage_probe.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_input_params.h"
@@ -132,8 +133,8 @@ class Worker {
       StoreGetStats* stats);
 
   // Metadata-only Store existence check for each logical block.
-  virtual std::vector<uint8_t> probe_kv_blocks(
-      Slice<BlockTransferInfo>& block_transfer_info);
+  virtual std::optional<StorageProbeResult> probe_storage(
+      const StorageProbeRequest& probe);
 
   // Run the model on the given input. async call
   // the future returns a successful status with no meaningful value

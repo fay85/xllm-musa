@@ -853,9 +853,6 @@ void dispatch_storage_prefetch(
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
     const std::vector<uint32_t>& worker_indices,
     std::shared_ptr<const StoragePrefetchRequest> request,
-    uint32_t batch_size,
-    uint32_t configured_timeout_ms,
-    PrefetchResult::StopPredicate stop_requested,
     PrefetchResult::DoneCallback done) {
   CHECK(request != nullptr);
   CHECK(request->valid());
@@ -864,67 +861,23 @@ void dispatch_storage_prefetch(
   CHECK_LT(*std::max_element(worker_indices.begin(), worker_indices.end()),
            worker_clients.size())
       << "Prefetch worker index exceeds client count";
-  // The configured timeout is unsigned; 0 means no deadline for both engines.
-  const int64_t timeout_ms = configured_timeout_ms == 0
-                                 ? -1
-                                 : static_cast<int64_t>(configured_timeout_ms);
-  auto result = std::make_shared<PrefetchResult>(worker_indices.size(),
-                                                 *request,
-                                                 batch_size,
-                                                 timeout_ms,
-                                                 std::move(stop_requested),
-                                                 std::move(done));
-  for (size_t local_rank = 0; local_rank < worker_indices.size();
-       ++local_rank) {
-    const uint32_t worker_rank = worker_indices[local_rank];
-    worker_clients[worker_rank]->prefetch_from_storage(
-        request, result, local_rank);
+  auto result = std::make_shared<PrefetchResult>(
+      worker_indices.size(), request->block_count(), std::move(done));
+  for (const uint32_t rank : worker_indices) {
+    worker_clients[rank]->prefetch_from_storage(request, result);
   }
 }
 
-folly::SemiFuture<std::vector<uint8_t>> dispatch_storage_probe(
+folly::SemiFuture<StorageProbeResult> dispatch_storage_probe(
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
     const std::vector<uint32_t>& worker_indices,
-    const std::vector<BlockTransferInfo>& blocks,
-    uint32_t timeout_ms) {
-  if (blocks.empty() || worker_indices.empty()) {
-    return folly::makeSemiFuture(std::vector<uint8_t>{});
+    const StorageProbeRequest& probe) {
+  if (worker_indices.size() != 1 ||
+      worker_indices.front() >= worker_clients.size()) {
+    return folly::makeSemiFuture<StorageProbeResult>(
+        std::runtime_error("Expected one Store probe worker"));
   }
-  CHECK_LT(*std::max_element(worker_indices.begin(), worker_indices.end()),
-           worker_clients.size())
-      << "Probe worker index exceeds client count";
-  if (worker_indices.size() == 1) {
-    return worker_clients[worker_indices.front()]->probe_from_storage(
-        blocks, timeout_ms);
-  }
-  const size_t expected_size = blocks.size();
-  std::vector<folly::SemiFuture<std::vector<uint8_t>>> futures;
-  futures.reserve(worker_indices.size());
-  for (const uint32_t worker_rank : worker_indices) {
-    futures.emplace_back(
-        worker_clients[worker_rank]->probe_from_storage(blocks, timeout_ms));
-  }
-  return folly::collectAll(std::move(futures))
-      .deferValue([expected_size](
-                      std::vector<folly::Try<std::vector<uint8_t>>> results) {
-        std::vector<uint8_t> combined(expected_size, 1);
-        for (const auto& item : results) {
-          if (item.hasException()) {
-            item.throwUnlessValue();
-          }
-          if (item.value().size() != expected_size) {
-            throw std::runtime_error(
-                "ProbeStorage returned mismatched hits size: got " +
-                std::to_string(item.value().size()) + ", expected " +
-                std::to_string(expected_size));
-          }
-          const auto& hits = item.value();
-          for (size_t i = 0; i < expected_size; ++i) {
-            combined[i] = (combined[i] != 0 && hits[i] != 0) ? 1 : 0;
-          }
-        }
-        return combined;
-      });
+  return worker_clients[worker_indices.front()]->probe_from_storage(probe);
 }
 
 int32_t fold_kv_cache_block_size(int32_t block_size, int32_t kv_split_size) {

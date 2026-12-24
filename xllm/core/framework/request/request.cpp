@@ -813,6 +813,13 @@ std::string Request::token_diagnostic_fields() const {
 void Request::log_terminal_statistic(RequestTerminalOutcome outcome,
                                      const Status& status,
                                      double total_latency) {
+  if (!sequences().empty() && sequences().front() != nullptr) {
+    if (auto info = sequences().front()->take_store_prefetch_log_info();
+        info.has_value()) {
+      log_store_prefetch_summary(
+          *info, sequences().front()->kv_state().prefix_cached_tokens());
+    }
+  }
   // Client-side cancellation can leave the output status OK. Normalize the
   // terminal log without changing the status sent to the caller.
   const Status logged_status =

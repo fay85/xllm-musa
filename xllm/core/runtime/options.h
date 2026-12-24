@@ -244,12 +244,6 @@ class Options {
   //  value used if port is not included)
   PROPERTY(std::string, store_local_hostname) = "";
 
-  // Prefetch from kvcache store copy batch size
-  PROPERTY(uint32_t, prefetch_batch_size) = 2;
-
-  // Maximum idle time for a Store prefetch stream. Zero disables the timeout.
-  PROPERTY(uint32_t, prefetch_timeout) = 120000;
-
   // Layer wise H2D copy batchs
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;
 

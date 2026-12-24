@@ -23,15 +23,6 @@ limitations under the License.
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/execution_config.h"
 
-DEFINE_uint32(prefetch_timeout,
-              120000,
-              "Stop submitting Store prefetch batches after this timeout in "
-              "milliseconds.");
-
-DEFINE_uint32(prefetch_batch_size,
-              2,
-              "Prefetch from kvcache store copy batch size.");
-
 DEFINE_uint32(layers_wise_copy_batchs,
               4,
               "Layer wise H2D copy batches. Graph mode waits for every copy "
@@ -81,18 +72,6 @@ DEFINE_string(store_local_hostname,
 namespace xllm {
 namespace {
 
-// prefetch_batch_size is max(1, value).
-void normalize_prefetch_batch_shape() {
-  const uint32_t requested_batch = FLAGS_prefetch_batch_size;
-  const uint32_t batch_size = std::max(requested_batch, 1u);
-  if (batch_size != requested_batch) {
-    LOG(WARNING) << "prefetch_batch_size=" << requested_batch
-                 << " is below 1; using max(1, prefetch_batch_size)="
-                 << batch_size << ".";
-    FLAGS_prefetch_batch_size = batch_size;
-  }
-}
-
 // Graph replay cannot wait between layers. One event covers the whole H2D
 // copy, and both the Python and C++ graph paths wait for it before replay.
 void normalize_layers_wise_copy_batchs() {
@@ -112,8 +91,6 @@ void normalize_layers_wise_copy_batchs() {
 }  // namespace
 
 void KVCacheStoreConfig::from_flags() {
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(prefetch_timeout);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(prefetch_batch_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(layers_wise_copy_batchs);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_host_memory_utilization);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_kvcache_store);
@@ -127,8 +104,6 @@ void KVCacheStoreConfig::from_flags() {
 }
 
 void KVCacheStoreConfig::from_json(const JsonReader& json) {
-  XLLM_CONFIG_ASSIGN_FROM_JSON(prefetch_timeout);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(prefetch_batch_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(layers_wise_copy_batchs);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_host_memory_utilization);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_kvcache_store);
@@ -144,10 +119,6 @@ void KVCacheStoreConfig::from_json(const JsonReader& json) {
 void KVCacheStoreConfig::append_config_json(
     nlohmann::ordered_json& config_json) const {
   const KVCacheStoreConfig default_config;
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, prefetch_timeout);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, prefetch_batch_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, layers_wise_copy_batchs);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -176,7 +147,6 @@ KVCacheStoreConfig& KVCacheStoreConfig::get_instance() {
 }
 
 void KVCacheStoreConfig::initialize() {
-  normalize_prefetch_batch_shape();
   normalize_layers_wise_copy_batchs();
   from_flags();
   if (const auto& json_config = config::get_parsed_json_config()) {

@@ -104,12 +104,10 @@ class RemoteWorker : public WorkerClient {
 
   void prefetch_from_storage(
       const std::shared_ptr<const StoragePrefetchRequest>& request,
-      std::shared_ptr<PrefetchResult> result,
-      size_t worker_index) override;
+      std::shared_ptr<PrefetchResult> result) override;
 
-  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
-      const std::vector<BlockTransferInfo>& blocks,
-      uint32_t timeout_ms = 0) override;
+  folly::SemiFuture<StorageProbeResult> probe_from_storage(
+      const StorageProbeRequest& probe) override;
 
   // Run the model and return the output.
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(

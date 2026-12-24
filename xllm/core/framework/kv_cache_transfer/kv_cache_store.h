@@ -29,6 +29,7 @@ limitations under the License.
 #include "framework/kv_cache/kv_cache.h"
 #include "framework/kv_cache_transfer/kv_cache_store_transport.h"
 #include "framework/kv_cache_transfer/kv_transfer_types.h"
+#include "framework/kv_cache_transfer/storage_probe.h"
 #include "framework/model/model_input_params.h"
 #include "util/slice.h"
 
@@ -115,9 +116,14 @@ class KVCacheStore final {
   // An unrepresentable or oversized layout is omitted, never truncated.
   StoreProbeKeyGroups store_key_prefixes() const;
 
-  // Check readability, optionally leasing a complete recovery candidate.
   std::vector<uint8_t> batch_exist(
-      Slice<BlockTransferInfo>& block_transfer_info);
+      const std::vector<StorageProbeKey>& probe_keys,
+      size_t group_size = 1,
+      size_t window = 0,
+      size_t stride = 0);
+
+  std::optional<StorageProbeResult> probe_storage(
+      const StorageProbeRequest& probe);
 
  private:
   struct StorePlane {
@@ -131,7 +137,6 @@ class KVCacheStore final {
   enum class StoreOp : uint8_t {
     PUT = 0,
     GET = 1,
-    EXIST = 2,
   };
 
   struct StoreEntry {
@@ -182,8 +187,7 @@ class KVCacheStore final {
   std::string build_key_prefix(const std::string& key_component,
                                BlockType block_type,
                                const std::string& schema_hash) const;
-  std::string build_key(const StoreEntry& entry,
-                        const BlockTransferInfo& block_info) const;
+  std::string build_key(const StoreEntry& entry, const uint8_t* hash_key) const;
   static bool matches_entry_for_op(const StoreEntry& entry,
                                    const BlockTransferInfo& block_info,
                                    StoreOp op);

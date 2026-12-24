@@ -92,8 +92,8 @@ class Qwen3_5MtpModel(Qwen3_5Model):
             self.layers[0].validate_ep_level2(self._comm_policy, force_mc2=self.cfg.eplv2_comm_mode == "mc2")
         sp_layout: SpMetadata | None = None
         if self.cfg.sequence_parallel_enabled:
-            if input_ids.ndim != 1 or positions.shape != input_ids.shape:
-                raise ValueError("Qwen3.5 MTP SP requires flattened, token-aligned positions")
+            if input_ids.ndim != 1 or positions.shape not in (input_ids.shape, (3, input_ids.size(0))):
+                raise ValueError("Qwen3.5 MTP SP requires flat input IDs and token-aligned [T] or [3, T] positions")
             sp_layout = get_execution_context(SpMetadata)
             if sp_layout is None:
                 raise RuntimeError("Qwen3.5 MTP SP layout metadata is unavailable")

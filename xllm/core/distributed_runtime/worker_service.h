@@ -29,8 +29,6 @@ limitations under the License.
 
 namespace xllm {
 
-class WorkerPrefetchSession;
-
 class WorkerService : public proto::DistributeWorker {
  public:
   WorkerService(runtime::Options options, const torch::Device& device);
@@ -96,11 +94,11 @@ class WorkerService : public proto::DistributeWorker {
 
   void PrefetchFromStorage(google::protobuf::RpcController* controller,
                            const proto::PrefetchRequest* req,
-                           proto::Status* resp,
+                           proto::PrefetchResponse* resp,
                            google::protobuf::Closure* done) override;
 
   void ProbeStorage(google::protobuf::RpcController* controller,
-                    const proto::BlockTransferInfos* req,
+                    const proto::ProbeStorageRequest* req,
                     proto::ProbeStorageResponse* resp,
                     google::protobuf::Closure* done) override;
 
@@ -247,9 +245,6 @@ class WorkerService : public proto::DistributeWorker {
 
   std::atomic<bool> stop_polling_{false};
   std::unique_ptr<std::thread> polling_thread_;
-
-  std::mutex prefetch_mutex_;
-  std::vector<std::weak_ptr<WorkerPrefetchSession>> prefetch_sessions_;
 
   void init_threadpools();
 

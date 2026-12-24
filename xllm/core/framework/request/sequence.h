@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/framework/constraint/json_object_grammar.h"
 #include "core/framework/constraint/state_machine.h"
 #include "core/framework/embedding_transfer/embedding_receive_state.h"
+#include "core/framework/kv_cache_transfer/kv_transfer_types.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/request/reasoning_splitter.h"
@@ -695,6 +696,16 @@ class Sequence final {
   KVCacheState& host_kv_state() { return host_kv_state_; }
   const KVCacheState& host_kv_state() const { return host_kv_state_; }
 
+  void set_store_prefetch_log_info(StorePrefetchLogInfo info) {
+    store_prefetch_log_info_ = std::move(info);
+  }
+  std::optional<StorePrefetchLogInfo> take_store_prefetch_log_info() {
+    std::optional<StorePrefetchLogInfo> info =
+        std::move(store_prefetch_log_info_);
+    store_prefetch_log_info_.reset();
+    return info;
+  }
+
   // for generated tokens
   float get_acc_logprob();
   // Returns the beam base score: accumulated logprob excluding last token.
@@ -801,6 +812,8 @@ class Sequence final {
   KVCacheState kv_state_;
 
   KVCacheState host_kv_state_;
+
+  std::optional<StorePrefetchLogInfo> store_prefetch_log_info_;
 
   // Replay-adjusted scheduling cursor for a pending Host H2D restore before
   // collect_load_pairs() runs. Keeps host_kv_state_.kv_cache_tokens_num_ pure.

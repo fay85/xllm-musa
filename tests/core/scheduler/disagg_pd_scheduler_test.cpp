@@ -2090,7 +2090,6 @@ TEST(DisaggPDSchedulerTest, OversizedPromptSkipsStorePrefetch) {
     void prefetch_from_storage(
         const uint32_t /*dp_rank*/,
         std::shared_ptr<const StoragePrefetchRequest> /*request*/,
-        PrefetchResult::StopPredicate /*stop_requested*/,
         PrefetchResult::DoneCallback on_complete) override {
       ++prefetch_calls;
       on_complete(PrefetchSummary{});

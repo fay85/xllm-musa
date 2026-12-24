@@ -213,23 +213,20 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
 
 void RemoteWorker::prefetch_from_storage(
     const std::shared_ptr<const StoragePrefetchRequest>& request,
-    std::shared_ptr<PrefetchResult> result,
-    size_t worker_index) {
+    std::shared_ptr<PrefetchResult> result) {
   copy_threadpool_.schedule(
-      [this, request, result = std::move(result), worker_index]() mutable {
-        channel_->prefetch_from_storage(
-            *request, std::move(result), worker_index);
+      [this, request, result = std::move(result)]() mutable {
+        channel_->prefetch_from_storage(*request, std::move(result));
       });
 }
 
-folly::SemiFuture<std::vector<uint8_t>> RemoteWorker::probe_from_storage(
-    const std::vector<BlockTransferInfo>& blocks,
-    uint32_t timeout_ms) {
-  folly::Promise<std::vector<uint8_t>> promise;
+folly::SemiFuture<StorageProbeResult> RemoteWorker::probe_from_storage(
+    const StorageProbeRequest& probe) {
+  folly::Promise<StorageProbeResult> promise;
   auto future = promise.getSemiFuture();
   probe_threadpool_.schedule(
-      [this, blocks, timeout_ms, promise = std::move(promise)]() mutable {
-        channel_->probe_from_storage(blocks, promise, timeout_ms);
+      [this, probe, promise = std::move(promise)]() mutable {
+        channel_->probe_from_storage(probe, promise);
       });
   return future;
 }

@@ -17,16 +17,17 @@ limitations under the License.
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 #include <brpc/errno.pb.h>
-#include <brpc/stream.h>
 #include <folly/executors/InlineExecutor.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <array>
 #include <boost/algorithm/string.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,7 +41,6 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/types.h"
 #include "core/distributed_runtime/comm_channel.h"
-#include "core/distributed_runtime/worker_prefetch_session.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/embedding_transfer/embedding_transfer.h"
 #include "core/framework/embedding_transfer/embedding_transfer_codec.h"
@@ -52,6 +52,8 @@ limitations under the License.
 #include "core/runtime/params_utils.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/kv_cache_transfer/hierarchy_kv_cache_transfer.h"
+#include "framework/kv_cache_transfer/kv_transfer_types.h"
+#include "framework/kv_cache_transfer/prefetch_result.h"
 #include "framework/model/model_input_params.h"
 #include "framework/request/sequence.h"
 #include "framework/sampling/sampling_params.h"
@@ -112,6 +114,93 @@ void stabilize_schedule_overlap_host_views(ForwardInput& input) {
     input.input_params.attention.host.block_tables =
         clone_cpu_tensor_view(input.input_params.attention.host.block_tables);
   }
+}
+
+void add_store_prefetch_tier_counter(
+    bvar::MultiDimension<bvar::Adder<uint64_t>>& metric,
+    const char* tier,
+    uint64_t value) {
+  bvar::Adder<uint64_t>* counter = metric.get_stats({tier});
+  if (counter != nullptr) {
+    *counter << value;
+  }
+}
+
+int64_t prefetch_metric_value(uint64_t value) {
+  return static_cast<int64_t>(std::min(
+      value, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+}
+
+void record_store_prefetch_worker_metrics(const PrefetchWorkerStats& stats,
+                                          bool valid,
+                                          bool diagnostics_enabled) {
+  MULTI_COUNTER_ADD(
+      store_prefetch_worker_sessions_total, !valid ? "failed" : "completed", 1);
+  COUNTER_ADD(store_prefetch_worker_requested_blocks_total,
+              stats.requested_blocks);
+  COUNTER_ADD(store_prefetch_worker_hit_blocks_total, stats.hit_blocks);
+  HISTOGRAM_OBSERVE(store_prefetch_worker_hit_blocks_per_session,
+                    prefetch_metric_value(stats.hit_blocks));
+  if (stats.requested_blocks > 0) {
+    const int64_t rate_basis_points = static_cast<int64_t>(
+        static_cast<long double>(stats.hit_blocks) * 10000.0L /
+        static_cast<long double>(stats.requested_blocks));
+    HISTOGRAM_OBSERVE(store_prefetch_worker_block_hit_rate_basis_points,
+                      rate_basis_points);
+  }
+  const std::array<std::pair<const char*, uint64_t>, 3> base_durations = {{
+      {"queue_wait", stats.prefetch_queue_wait_us},
+      {"get", stats.mooncake_get_us},
+      {"total", stats.total_us},
+  }};
+  for (const auto& [stage, duration] : base_durations) {
+    MULTI_HISTOGRAM_OBSERVE(store_prefetch_worker_latency_microseconds,
+                            stage,
+                            prefetch_metric_value(duration));
+  }
+  if (!diagnostics_enabled) {
+    return;
+  }
+  COUNTER_ADD(store_prefetch_worker_read_bytes_total, stats.get.read_bytes);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_tier_objects_total,
+      "memory",
+      stats.get.memory_objects);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_tier_objects_total,
+      "disk",
+      stats.get.disk_objects);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_tier_bytes_total,
+      "memory",
+      stats.get.memory_bytes);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_tier_bytes_total,
+      "disk",
+      stats.get.disk_bytes);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_objects_total,
+      "local",
+      stats.get.local_objects);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_objects_total,
+      "remote",
+      stats.get.remote_objects);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_objects_total,
+      "unknown",
+      stats.get.location_unknown_objects);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total,
+      "local",
+      stats.get.local_bytes);
+  add_store_prefetch_tier_counter(
+      MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total,
+      "remote",
+      stats.get.remote_bytes);
+  MULTI_HISTOGRAM_OBSERVE(store_prefetch_worker_latency_microseconds,
+                          "tier_query",
+                          prefetch_metric_value(stats.get.mooncake_query_us));
 }
 
 // Keep diagnostic reporting off the copy pool.
@@ -179,19 +268,6 @@ WorkerService::~WorkerService() {
     polling_thread_->join();
   }
 
-  std::vector<std::shared_ptr<WorkerPrefetchSession>> sessions;
-  {
-    std::lock_guard<std::mutex> lock(prefetch_mutex_);
-    sessions.reserve(prefetch_sessions_.size());
-    for (const auto& weak_session : prefetch_sessions_) {
-      if (auto session = weak_session.lock()) {
-        sessions.emplace_back(std::move(session));
-      }
-    }
-  }
-  for (const auto& session : sessions) {
-    session->shutdown();
-  }
   threadpool_.reset();
   copy_threadpool_.reset();
   probe_threadpool_.reset();
@@ -647,95 +723,76 @@ void WorkerService::TransferBlocks(
   return;
 }
 
-void WorkerService::PrefetchFromStorage(
-    google::protobuf::RpcController* controller,
-    const proto::PrefetchRequest* req,
-    proto::Status* resp,
-    google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  brpc::Controller* cntl = static_cast<brpc::Controller*>(controller);
-
-  StoragePrefetchRequest request;
-  if (!proto_to_storage_prefetch_request(*req, &request)) {
-    resp->set_ok(false);
-    LOG(ERROR) << "Invalid Mooncake prefetch request.";
-    return;
-  }
-
-  PrefetchSessionCallbacks callbacks;
-  callbacks.get = [worker = worker_.get()](Slice<BlockTransferInfo>& blocks,
-                                           StoreGetStats* stats) {
-    return worker->prefetch_kv_blocks(blocks, stats);
-  };
-  auto session =
-      std::make_shared<WorkerPrefetchSession>(copy_threadpool_.get(),
-                                              prefetch_stats_threadpool_.get(),
-                                              std::move(request),
-                                              options_.prefetch_batch_size(),
-                                              options_.server_idx(),
-                                              std::move(callbacks));
-
-  {
-    std::lock_guard<std::mutex> lock(prefetch_mutex_);
-    prefetch_sessions_.erase(std::remove_if(prefetch_sessions_.begin(),
-                                            prefetch_sessions_.end(),
-                                            [](const auto& weak_session) {
-                                              return weak_session.expired();
-                                            }),
-                             prefetch_sessions_.end());
-    prefetch_sessions_.emplace_back(session);
-  }
-
-  brpc::StreamId stream_id;
-  brpc::StreamOptions stream_options;
-  stream_options.idle_timeout_ms = -1;
-  stream_options.handler = session.get();
-  session->retain();
-  if (brpc::StreamAccept(&stream_id, *cntl, &stream_options) != 0) {
-    session->release();
-    resp->set_ok(false);
-    LOG(ERROR) << "Failed to accept stream!";
-    return;
-  }
-
-  resp->set_ok(true);
-  if (google::protobuf::Closure* response_done = done_guard.release()) {
-    response_done->Run();
-  }
-  session->start(stream_id);
+void WorkerService::PrefetchFromStorage(google::protobuf::RpcController*,
+                                        const proto::PrefetchRequest* req,
+                                        proto::PrefetchResponse* resp,
+                                        google::protobuf::Closure* done) {
+  const auto submitted = std::chrono::steady_clock::now();
+  copy_threadpool_->schedule([this, req, resp, done, submitted]() {
+    brpc::ClosureGuard done_guard(done);
+    StoragePrefetchRequest request;
+    if (!worker_ || !proto_to_storage_prefetch_request(*req, &request)) {
+      LOG(ERROR) << "Invalid Store prefetch request";
+      return;
+    }
+    PrefetchWorkerStats stats;
+    stats.requested_blocks = request.blocks.size();
+    Slice<BlockTransferInfo> blocks(request.blocks.data(),
+                                    request.blocks.size());
+    const auto started = std::chrono::steady_clock::now();
+    const auto hits = worker_->prefetch_kv_blocks(blocks, &stats.get);
+    const auto ended = std::chrono::steady_clock::now();
+    stats.prefetch_queue_wait_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(started -
+                                                              submitted)
+            .count();
+    stats.total_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(ended - submitted)
+            .count();
+    const auto elapsed = stats.total_us - stats.prefetch_queue_wait_us;
+    stats.mooncake_get_us =
+        elapsed - std::min<uint64_t>(elapsed, stats.get.mooncake_query_us);
+    const bool valid = hits.size() == stats.requested_blocks;
+    const size_t prefix =
+        valid ? std::find(hits.begin(), hits.end(), 0) - hits.begin() : 0;
+    stats.hit_blocks = std::count(hits.begin(), hits.end(), 1);
+    resp->set_prefix(prefix);
+    resp->set_ok(valid);
+    prefetch_worker_stats_to_proto(stats, resp->mutable_stats());
+    if (prefetch_stats_threadpool_) {
+      prefetch_stats_threadpool_->schedule([stats, valid] {
+        record_store_prefetch_worker_metrics(stats, valid, true);
+      });
+    } else {
+      record_store_prefetch_worker_metrics(stats, valid, false);
+    }
+  });
 }
 
 void WorkerService::ProbeStorage(
     google::protobuf::RpcController* /*controller*/,
-    const proto::BlockTransferInfos* req,
+    const proto::ProbeStorageRequest* req,
     proto::ProbeStorageResponse* resp,
     google::protobuf::Closure* done) {
-  probe_threadpool_->schedule([this, req, resp, done]() mutable {
+  probe_threadpool_->schedule([this, req, resp, done]() {
     brpc::ClosureGuard done_guard(done);
-    if (req == nullptr || resp == nullptr || worker_ == nullptr) {
+    if (worker_ == nullptr || req == nullptr || resp == nullptr) {
       if (resp != nullptr) {
         resp->set_ok(false);
       }
       return;
     }
-    for (int i = 0; i < req->transfer_infos_size(); ++i) {
-      if (req->transfer_infos(i).hash_key().size() !=
-          XXH3_128BITS_HASH_VALUE_LEN) {
-        LOG(ERROR) << "Invalid ProbeStorage hash_key length.";
-        resp->set_ok(false);
-        return;
-      }
-    }
-    std::vector<BlockTransferInfo> blocks;
-    proto_to_block_transfer_info(*req, blocks);
-    Slice<BlockTransferInfo> slice(blocks);
-    const std::vector<uint8_t> hits = worker_->probe_kv_blocks(slice);
-    if (hits.size() != blocks.size()) {
+    StorageProbeRequest probe;
+    if (!proto_to_storage_probe_request(*req, &probe)) {
       resp->set_ok(false);
       return;
     }
-    resp->set_hits(reinterpret_cast<const char*>(hits.data()), hits.size());
-    resp->set_ok(true);
+    std::optional<StorageProbeResult> result = worker_->probe_storage(probe);
+    if (!result.has_value()) {
+      resp->set_ok(false);
+      return;
+    }
+    storage_probe_result_to_proto(*result, resp);
   });
 }
 

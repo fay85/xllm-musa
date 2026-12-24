@@ -164,21 +164,64 @@ message BlockTransferInfos {
 }
 
 message PrefetchRequest {
-  // Ordered blocks to prefetch from storage. Workers execute them in
-  // fixed-size batches and stop as soon as any block misses.
   repeated BlockTransferInfo blocks = 4;
   // Owning request id, used only to correlate prefetch logs.
   string request_id = 2;
   reserved 1, 3;
 }
 
+message PrefetchStats {
+  uint64 requested_blocks = 1;
+  uint64 hit_blocks = 2;
+  uint64 read_bytes = 3;
+  uint64 memory_objects = 4;
+  uint64 memory_bytes = 5;
+  uint64 disk_objects = 6;
+  uint64 disk_bytes = 7;
+  uint64 local_objects = 8;
+  uint64 local_bytes = 9;
+  uint64 remote_objects = 10;
+  uint64 remote_bytes = 11;
+  uint64 location_unknown_objects = 12;
+  uint64 prefetch_queue_wait_us = 13;
+  uint64 mooncake_get_us = 14;
+  uint64 mooncake_query_us = 15;
+  uint64 total_us = 16;
+}
+
+message PrefetchResponse {
+  bool ok = 1;
+  uint64 prefix = 2;
+  PrefetchStats stats = 3;
+}
+
 message TransferStatus {
  uint32 success_cnt = 1;
 }
 
+message BlockTypeProbeKeys {
+  BlockType block_type = 1;
+  repeated bytes hash_keys = 2;
+  // Optional per-key pinned bitmap (0 or 1); empty means none pinned.
+  bytes pinned = 3;
+}
+
+message ProbeStorageRequest {
+  repeated BlockTypeProbeKeys keys_by_type = 1;
+  repeated uint32 boundaries = 2;
+  uint32 swa_width = 3;
+  uint32 swa_stride = 4;
+}
+
+message BlockTypeHits {
+  BlockType block_type = 1;
+  bytes hits = 2;
+}
+
 message ProbeStorageResponse {
   bool ok = 1;
-  bytes hits = 2;
+  reserved 2;
+  repeated BlockTypeHits hits_by_type = 3;
 }
 
 message CacheInfo {
@@ -446,8 +489,8 @@ service DistributeWorker {
   rpc GetLastStepResult (Empty) returns (ForwardOutput);
   rpc GetActiveActivationMemory (Empty) returns (ActivationMemory);
   rpc TransferBlocks(BlockTransferInfos) returns (TransferStatus) {}
-  rpc PrefetchFromStorage(PrefetchRequest) returns (Status) {}
-  rpc ProbeStorage(BlockTransferInfos) returns (ProbeStorageResponse) {}
+  rpc PrefetchFromStorage(PrefetchRequest) returns (PrefetchResponse) {}
+  rpc ProbeStorage(ProbeStorageRequest) returns (ProbeStorageResponse) {}
   rpc Sleep (SleepRequest)  returns (Status);
   rpc Wakeup (WakeupRequest) returns (Status);
   rpc UpdateWeights (UpdateWeightsRequest) returns (Status);

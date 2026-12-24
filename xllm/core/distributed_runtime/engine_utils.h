@@ -29,6 +29,7 @@ limitations under the License.
 #include "framework/kv_cache/host_cache_plane_layout.h"
 #include "framework/kv_cache/kv_cache_capacity.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
+#include "framework/kv_cache_transfer/storage_probe.h"
 #include "framework/model/model_args.h"
 
 namespace xllm {
@@ -171,22 +172,16 @@ HostTransferDispatch dispatch_host_transfer(
     const HostCacheTopology& topology,
     const std::vector<BlockTransferInfo>& blocks);
 
-// Shares request validation, timeout (0 means no deadline), result aggregation,
-// and local worker ordinals between text and multimodal engines.
 void dispatch_storage_prefetch(
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
     const std::vector<uint32_t>& worker_indices,
     std::shared_ptr<const StoragePrefetchRequest> request,
-    uint32_t batch_size,
-    uint32_t configured_timeout_ms,
-    PrefetchResult::StopPredicate stop_requested,
     PrefetchResult::DoneCallback done);
 
-folly::SemiFuture<std::vector<uint8_t>> dispatch_storage_probe(
+folly::SemiFuture<StorageProbeResult> dispatch_storage_probe(
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
     const std::vector<uint32_t>& worker_indices,
-    const std::vector<BlockTransferInfo>& blocks,
-    uint32_t timeout_ms = 0);
+    const StorageProbeRequest& probe);
 
 // Logical block-manager width for kv-split caches; tensor allocation keeps
 // its physical width. Shared by text and multimodal engine setup.

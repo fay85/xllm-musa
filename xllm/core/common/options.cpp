@@ -112,8 +112,6 @@ std::string Options::to_string() const {
      << ", enable_online_preempt_offline: " << enable_online_preempt_offline()
      << ", max_host_memory_utilization: " << max_host_memory_utilization()
      << ", enable_kvcache_store: " << enable_kvcache_store()
-     << ", prefetch_timeout: " << prefetch_timeout()
-     << ", prefetch_batch_size: " << prefetch_batch_size()
      << ", layers_wise_copy_batchs: " << layers_wise_copy_batchs()
      << ", store_protocol: " << store_protocol()
      << ", store_rdma_devices: " << store_rdma_devices()

@@ -42,7 +42,6 @@ cc_library(
     remote_worker.h
     worker_server.h
     worker_service.h
-    worker_prefetch_session.h
     comm_channel.h
     shm_channel.h
   SRCS
@@ -86,7 +85,6 @@ cc_library(
     :collective_service
     :hierarchy_cache_coordinator
     :spawned_worker_shutdown
-    :worker_prefetch_session
 )
 
 cc_library(
@@ -104,23 +102,7 @@ cc_library(
     glog::glog
     proto::xllm_proto
     :platform
-    :worker_prefetch_session
     :runtime
-)
-
-cc_library(
-  NAME
-    worker_prefetch_session
-  HDRS
-    worker_prefetch_session.h
-  SRCS
-    worker_prefetch_session.cpp
-  DEPS
-    :common
-    :util
-    torch
-    brpc
-    glog::glog
 )
 
 cc_library(

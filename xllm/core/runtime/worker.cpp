@@ -192,9 +192,9 @@ std::vector<uint8_t> Worker::prefetch_kv_blocks(
   return impl_->prefetch_kv_blocks(block_transfer_info, stats);
 }
 
-std::vector<uint8_t> Worker::probe_kv_blocks(
-    Slice<BlockTransferInfo>& block_transfer_info) {
-  return impl_->probe_kv_blocks(block_transfer_info);
+std::optional<StorageProbeResult> Worker::probe_storage(
+    const StorageProbeRequest& probe) {
+  return impl_->probe_storage(probe);
 }
 
 const torch::Device& Worker::device() const { return impl_->device(); }

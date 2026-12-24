@@ -293,10 +293,9 @@ std::string KVCacheStore::build_key_prefix(
 }
 
 std::string KVCacheStore::build_key(const StoreEntry& entry,
-                                    const BlockTransferInfo& block_info) const {
-  CHECK(entry.block_type == block_info.block_type);
+                                    const uint8_t* hash_key) const {
   std::string key = entry.key_prefix;
-  key.append(reinterpret_cast<const char*>(block_info.hash_key),
+  key.append(reinterpret_cast<const char*>(hash_key),
              XXH3_128BITS_HASH_VALUE_LEN);
   return key;
 }
@@ -304,11 +303,6 @@ std::string KVCacheStore::build_key(const StoreEntry& entry,
 bool KVCacheStore::matches_entry_for_op(const StoreEntry& entry,
                                         const BlockTransferInfo& block_info,
                                         StoreOp op) {
-  if (op == StoreOp::EXIST) {
-    // ProbeStorage runs on a single store worker and must
-    // verify presence of every object across all roles and stripes.
-    return true;
-  }
   if (block_info.token_stripe < 0) {
     return op == StoreOp::PUT ? entry.owns_unsplit_put : true;
   }
@@ -343,8 +337,8 @@ KVCacheStore::BuiltRequests KVCacheStore::build_requests(
       if (!matches_entry_for_op(entry, block_info, op)) {
         continue;
       }
-      built.requests.emplace_back(
-          PhysicalRequest{logical_index, &entry, build_key(entry, block_info)});
+      built.requests.emplace_back(PhysicalRequest{
+          logical_index, &entry, build_key(entry, block_info.hash_key)});
       ++matched_entries;
     }
     if (matched_entries == 0 && !entries_it->second.empty()) {
@@ -537,36 +531,144 @@ std::vector<uint8_t> KVCacheStore::batch_get_with_status(
 }
 
 std::vector<uint8_t> KVCacheStore::batch_exist(
-    Slice<BlockTransferInfo>& block_transfer_info) {
-  if (!is_initialized_ || block_transfer_info.empty() ||
-      transport_ == nullptr) {
-    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
+    const std::vector<StorageProbeKey>& probe_keys,
+    size_t group_size,
+    size_t window,
+    size_t stride) {
+  const size_t count = probe_keys.size();
+  if (!is_initialized_ || transport_ == nullptr || count == 0 ||
+      group_size == 0 || count % group_size != 0) {
+    return {};
   }
-  const BuiltRequests built =
-      build_requests(block_transfer_info, StoreOp::EXIST);
-  const std::vector<PhysicalRequest>& requests = built.requests;
-  const auto& first = block_transfer_info[0];
-  const size_t count = block_transfer_info.size();
+  std::vector<PhysicalRequest> requests;
+  requests.reserve(count * max_entries_per_type_);
+  std::vector<uint8_t> skipped_by_ownership(count, /*value=*/0);
   std::vector<std::string> keys;
-  keys.reserve(requests.size());
-  for (const PhysicalRequest& request : requests) {
-    keys.emplace_back(request.key);
+  keys.reserve(count * max_entries_per_type_);
+  for (size_t logical_index = 0; logical_index < count; ++logical_index) {
+    const StorageProbeKey& item = probe_keys[logical_index];
+    const auto entries_it = store_index_.find(item.block_type);
+    if (entries_it == store_index_.end()) {
+      LOG(ERROR) << "KVCacheStore has no entry for BlockType "
+                 << static_cast<int32_t>(item.block_type) << ".";
+      continue;
+    }
+    for (const StoreEntry& entry : entries_it->second) {
+      requests.emplace_back(PhysicalRequest{logical_index, &entry, {}});
+      keys.emplace_back(item.pinned ? std::string{}
+                                    : build_key(entry, item.hash_key.data));
+    }
   }
-  // Joint requests append SWA blocks after LINEAR checkpoints. Use the KV
-  // all-hit policy so the coordinator can intersect both sets of hits.
-  const bool joint = first.block_type == BlockType::LINEAR &&
-                     block_transfer_info[count - 1].block_type == BlockType::SWA;
-  const auto hits = transport_->batch_probe(
-      keys,
-      joint ? BlockType::KV : first.block_type,
-      count,
-      config_.swa_width,
-      config_.swa_stride);
-  CHECK_EQ(hits.size(), keys.size());
-  return aggregate_results(block_transfer_info.size(),
-                           requests,
-                           hits,
-                           built.skipped_by_ownership);
+  const BlockType recovery_type =
+      window > 0 ? BlockType::SWA : probe_keys[0].block_type;
+  const std::vector<uint8_t> hits =
+      transport_->batch_probe(keys,
+                              recovery_type,
+                              count / group_size,
+                              window > 0 ? window : config_.swa_width,
+                              stride > 0 ? stride : config_.swa_stride);
+  if (hits.size() != keys.size()) {
+    return {};
+  }
+  return aggregate_results(count, requests, hits, skipped_by_ownership);
+}
+
+std::optional<StorageProbeResult> KVCacheStore::probe_storage(
+    const StorageProbeRequest& probe) {
+  if (!is_initialized_ || transport_ == nullptr || !probe.valid()) {
+    return std::nullopt;
+  }
+  const StorageProbeKeys& kv_group = probe.keys.at(BlockType::KV);
+  const size_t kv_count = kv_group.hash_keys.size();
+  std::vector<StorageProbeKey> kv_keys;
+  kv_keys.reserve(kv_count);
+  for (const XXH3Key& key : kv_group.hash_keys) {
+    kv_keys.emplace_back(StorageProbeKey{BlockType::KV, key, /*pinned=*/false});
+  }
+  std::vector<uint8_t> kv_hits = batch_exist(kv_keys);
+  if (kv_hits.size() != kv_count) {
+    return std::nullopt;
+  }
+
+  StorageProbeResult result;
+  const size_t linear = probe.block_count(BlockType::LINEAR);
+  const size_t swa = probe.block_count(BlockType::SWA);
+  result.hits.emplace(BlockType::KV, std::move(kv_hits));
+  if (linear > 0) {
+    result.hits.emplace(BlockType::LINEAR, std::vector<uint8_t>(linear, 0));
+  }
+  if (swa > 0) {
+    result.hits.emplace(BlockType::SWA, std::vector<uint8_t>(swa, 0));
+  }
+  const std::vector<uint8_t>& kv_bitmap = result.hits.at(BlockType::KV);
+  size_t eligible = 0;
+  for (size_t index = 0; index < kv_count && kv_bitmap[index] != 0; ++index) {
+    if (eligible < probe.boundaries.size() &&
+        probe.boundaries[eligible] == index + 1) {
+      ++eligible;
+    }
+  }
+  if (eligible == 0) {
+    return result;
+  }
+
+  const size_t width = probe.swa_width;
+  const size_t stride = probe.swa_stride;
+  if (linear == 0 || width == 0) {
+    const BlockType aux_type = linear > 0 ? BlockType::LINEAR : BlockType::SWA;
+    const StorageProbeKeys& aux_group = probe.keys.at(aux_type);
+    const size_t count =
+        linear > 0 ? eligible : width + (eligible - 1) * stride;
+    std::vector<StorageProbeKey> aux_keys;
+    aux_keys.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+      // Fixed-size LastHitOnly mode (width == 0) does not skip empty keys.
+      const bool pinned = width > 0 && probe.is_pinned(aux_type, index);
+      aux_keys.emplace_back(
+          StorageProbeKey{aux_type, aux_group.hash_keys[index], pinned});
+    }
+    const std::vector<uint8_t> hits =
+        batch_exist(aux_keys, /*group_size=*/1, width, stride);
+    if (hits.size() != count) {
+      return std::nullopt;
+    }
+    std::vector<uint8_t>& target = result.hits.at(aux_type);
+    std::copy(hits.begin(), hits.end(), target.begin());
+    return result;
+  }
+
+  const StorageProbeKeys& linear_group = probe.keys.at(BlockType::LINEAR);
+  const StorageProbeKeys& swa_group = probe.keys.at(BlockType::SWA);
+  std::vector<StorageProbeKey> groups;
+  groups.reserve(eligible * (1 + width));
+  for (size_t index = 0; index < eligible; ++index) {
+    const size_t swa_begin = index * stride;
+    groups.emplace_back(
+        StorageProbeKey{BlockType::LINEAR,
+                        linear_group.hash_keys[index],
+                        probe.is_pinned(BlockType::LINEAR, index)});
+    for (size_t page = 0; page < width; ++page) {
+      groups.emplace_back(
+          StorageProbeKey{BlockType::SWA,
+                          swa_group.hash_keys[swa_begin + page],
+                          probe.is_pinned(BlockType::SWA, swa_begin + page)});
+    }
+  }
+  const std::vector<uint8_t> hits =
+      batch_exist(groups, /*group_size=*/1 + width, /*window=*/1, /*stride=*/1);
+  if (hits.size() != groups.size()) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t>& linear_hits = result.hits.at(BlockType::LINEAR);
+  std::vector<uint8_t>& swa_hits = result.hits.at(BlockType::SWA);
+  for (size_t index = 0; index < eligible; ++index) {
+    const size_t offset = index * (1 + width);
+    linear_hits[index] = hits[offset];
+    for (size_t page = 0; page < width; ++page) {
+      swa_hits[index * stride + page] |= hits[offset + 1 + page];
+    }
+  }
+  return result;
 }
 
 std::optional<MultiBuffer> KVCacheStore::build_multi_buffer(

@@ -3781,12 +3781,12 @@ std::vector<uint8_t> WorkerImpl::prefetch_kv_blocks(
                                                           stats);
 }
 
-std::vector<uint8_t> WorkerImpl::probe_kv_blocks(
-    Slice<BlockTransferInfo>& block_transfer_info) {
+std::optional<StorageProbeResult> WorkerImpl::probe_storage(
+    const StorageProbeRequest& probe) {
   if (hierarchy_kv_cache_transfer_ == nullptr) {
-    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
+    return std::nullopt;
   }
-  return hierarchy_kv_cache_transfer_->probe_kv_blocks(block_transfer_info);
+  return hierarchy_kv_cache_transfer_->probe_storage(probe);
 }
 
 int64_t WorkerImpl::get_active_activation_memory() {

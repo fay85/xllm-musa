@@ -427,27 +427,20 @@ HostTransferDispatch LLMEngine::transfer_kv_blocks(
 void LLMEngine::prefetch_from_storage(
     const uint32_t dp_rank,
     std::shared_ptr<const StoragePrefetchRequest> request,
-    PrefetchResult::StopPredicate stop_requested,
     PrefetchResult::DoneCallback done) {
   const auto worker_indices = storage_worker_indices(
       dp_rank, worker_clients_.size(), host_cache_topology_);
-  dispatch_storage_prefetch(worker_clients_,
-                            worker_indices,
-                            std::move(request),
-                            options_.prefetch_batch_size(),
-                            options_.prefetch_timeout(),
-                            std::move(stop_requested),
-                            std::move(done));
+  dispatch_storage_prefetch(
+      worker_clients_, worker_indices, std::move(request), std::move(done));
 }
 
-folly::SemiFuture<std::vector<uint8_t>> LLMEngine::probe_from_storage(
+folly::SemiFuture<StorageProbeResult> LLMEngine::probe_from_storage(
     const uint32_t dp_rank,
-    const std::vector<BlockTransferInfo>& blocks) {
+    const StorageProbeRequest& probe) {
   (void)dp_rank;
   const auto worker_indices = probe_storage_worker_indices(
       worker_clients_.size(), host_cache_topology_);
-  return dispatch_storage_probe(
-      worker_clients_, worker_indices, blocks, options_.prefetch_timeout());
+  return dispatch_storage_probe(worker_clients_, worker_indices, probe);
 }
 
 void LLMEngine::get_cache_info(std::vector<uint64_t>& cluster_ids,

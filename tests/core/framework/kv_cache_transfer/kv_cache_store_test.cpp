@@ -32,6 +32,7 @@ limitations under the License.
 #include <vector>
 
 #include "framework/kv_cache_transfer/mooncake_store_backend.h"
+#include "framework/kv_cache_transfer/storage_probe.h"
 #include "provider.pb.h"
 #include "tests/core/common/scoped_environment_variable.h"
 #include "tests/core/framework/kv_cache_transfer/kv_cache_store_test_utils.h"
@@ -78,13 +79,12 @@ class MemoryStoreTransport final : public KVCacheStoreTransport {
     }
     return results;
   }
-  std::vector<uint8_t> batch_get(
-      const std::vector<std::string>& keys,
-      const std::vector<MultiBuffer>& buffers,
-      StoreGetStats* stats) override {
+  std::vector<uint8_t> batch_get(const std::vector<std::string>& keys,
+                                 const std::vector<MultiBuffer>& buffers,
+                                 StoreGetStats* stats) override {
     ++batch_get_calls_;
     if (stats != nullptr) {
-      stats->tier_query_us += 17;
+      stats->mooncake_query_us += 17;
     }
     std::vector<uint8_t> results(keys.size(), /*value=*/0);
     for (size_t index = 0; index < keys.size(); ++index) {
@@ -121,12 +121,12 @@ class MemoryStoreTransport final : public KVCacheStoreTransport {
     }
     return results;
   }
-  std::vector<uint8_t> batch_probe(
-      const std::vector<std::string>& keys,
-      BlockType recovery_type,
-      size_t block_count,
-      size_t swa_width,
-      size_t swa_stride) override {
+  std::vector<uint8_t> batch_probe(const std::vector<std::string>& keys,
+                                   BlockType recovery_type,
+                                   size_t block_count,
+                                   size_t swa_width,
+                                   size_t swa_stride) override {
+    ++probe_calls_;
     last_swa_width_ = swa_width;
     last_swa_stride_ = swa_stride;
     last_recovery_type_ = recovery_type;
@@ -135,12 +135,14 @@ class MemoryStoreTransport final : public KVCacheStoreTransport {
     std::vector<uint8_t> hits;
     hits.reserve(keys.size());
     for (const auto& key : keys) {
-      hits.push_back(objects_->count(key) != 0);
+      hits.push_back((key.empty() && recovery_type == BlockType::SWA) ||
+                     objects_->count(key) != 0);
     }
     return hits;
   }
 
   std::vector<std::string> last_put_keys_;
+  size_t probe_calls_ = 0;
   std::vector<std::string> last_probe_keys_;
   std::optional<BlockType> last_recovery_type_;
   size_t last_block_count_ = 0;
@@ -191,10 +193,20 @@ void use_transport(KVCacheStore* store,
   backend_transports.at(store_backends.at(store)) = std::move(transport);
 }
 
+std::vector<StorageProbeKey> to_probe_keys(
+    const std::vector<BlockTransferInfo>& infos) {
+  std::vector<StorageProbeKey> probe_keys;
+  probe_keys.reserve(infos.size());
+  for (const BlockTransferInfo& info : infos) {
+    probe_keys.emplace_back(StorageProbeKey{
+        info.block_type, XXH3Key(info.hash_key), /*pinned=*/false});
+  }
+  return probe_keys;
+}
+
 std::vector<std::string> observe_keys(KVCacheStore& store,
                                       std::vector<BlockTransferInfo> infos) {
-  Slice<BlockTransferInfo> slice(infos);
-  store.batch_exist(slice);
+  store.batch_exist(to_probe_keys(infos));
   return transport_for(store).last_probe_keys_;
 }
 
@@ -598,13 +610,192 @@ TEST(KVCacheStoreTest, ObjectPresenceRequiresEveryComponentObject) {
   for (size_t i = 0; i < 3; ++i) {
     (*objects)[keys[i]] = {};
   }
-  std::vector<BlockTransferInfo> infos = block_info;
-  Slice<BlockTransferInfo> slice(infos);
-  EXPECT_EQ(store.batch_exist(slice), std::vector<uint8_t>({1, 0, 0}));
+  EXPECT_EQ(store.batch_exist(to_probe_keys(block_info)),
+            std::vector<uint8_t>({1, 0, 0}));
   EXPECT_EQ(transport_for(store).last_probe_keys_, keys);
   EXPECT_EQ(transport_for(store).batch_get_calls_, 0);
   EXPECT_EQ(transport_for(store).last_recovery_type_, BlockType::KV);
   EXPECT_EQ(transport_for(store).last_block_count_, 3u);
+}
+
+TEST(KVCacheStoreTest, GroupedProbeReturnsLogicalHitsAndSkipsEmptySlots) {
+  KVCache cache = make_attention_cache(4, 8);
+  KVCache linear = make_linear_cache(4, 8);
+  KVCacheStore store;
+  initialize_store(
+      &store,
+      make_store_config(),
+      {{BlockType::KV,
+        {{0, "main", {canonical_store_group(cache, BlockType::KV)}}}},
+       {BlockType::LINEAR,
+        {{0, "main", {canonical_store_group(linear, BlockType::LINEAR)}}}},
+       {BlockType::SWA,
+        {{0, "main", {canonical_store_group(cache, BlockType::KV)}}}}});
+  std::vector<BlockTransferInfo> groups = {
+      make_block_info(3, BlockType::LINEAR),
+      make_block_info(2, BlockType::SWA),
+      make_block_info(3, BlockType::SWA),
+      make_block_info(4, BlockType::LINEAR),
+      make_block_info(3, BlockType::SWA),
+      make_block_info(4, BlockType::SWA)};
+  auto objects = std::make_shared<StoreObjects>();
+  for (const size_t index : {0, 2, 3}) {
+    for (const auto& key : observe_keys(store, {groups[index]})) {
+      (*objects)[key] = {};
+    }
+  }
+  use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
+  const auto& transport = transport_for(store);
+  std::vector<StorageProbeKey> probe_groups = to_probe_keys(groups);
+  probe_groups[1].pinned = true;
+  EXPECT_EQ(store.batch_exist(probe_groups,
+                              /*group_size=*/3,
+                              /*window=*/1,
+                              /*stride=*/1),
+            std::vector<uint8_t>({1, 1, 1, 1, 1, 0}));
+  EXPECT_EQ(transport.probe_calls_, 1u);
+  EXPECT_EQ(transport.last_recovery_type_, BlockType::SWA);
+  EXPECT_EQ(transport.last_block_count_, 2u);
+  EXPECT_EQ(transport.last_swa_width_, 1u);
+  EXPECT_EQ(transport.last_swa_stride_, 1u);
+  ASSERT_EQ(transport.last_probe_keys_.size(), 6u);
+  EXPECT_TRUE(transport.last_probe_keys_[1].empty());
+}
+
+TEST(KVCacheStoreTest, ExecuteStorageProbeReturnsPerBlockTypeHitMaps) {
+  KVCache kv_cache = make_attention_cache(4, 8);
+  KVCache linear_cache = make_linear_cache(4, 8);
+  KVCache swa_cache = make_attention_cache(4, 8);
+  KVCacheStore store;
+  initialize_store(
+      &store,
+      make_store_config(),
+      {{BlockType::KV,
+        {{0, "main", {canonical_store_group(kv_cache, BlockType::KV)}}}},
+       {BlockType::LINEAR,
+        {{0,
+          "main",
+          {canonical_store_group(linear_cache, BlockType::LINEAR)}}}},
+       {BlockType::SWA,
+        {{0, "main", {canonical_store_group(swa_cache, BlockType::KV)}}}}});
+
+  auto run_probe = [&](const StorageProbeRequest& probe) {
+    return store.probe_storage(probe);
+  };
+
+  auto make_key = [](int32_t seed) {
+    const BlockTransferInfo info = make_block_info(seed, BlockType::KV);
+    return XXH3Key(info.hash_key);
+  };
+
+  // Pure KV: single metadata query, only BlockType::KV in result map.
+  {
+    auto objects = std::make_shared<StoreObjects>();
+    StorageProbeRequest probe;
+    probe.keys[BlockType::KV].hash_keys = {
+        make_key(1), make_key(2), make_key(3)};
+    for (const auto& key : observe_keys(store,
+                                        {make_block_info(1, BlockType::KV),
+                                         make_block_info(2, BlockType::KV)})) {
+      (*objects)[key] = {};
+    }
+    use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
+    const auto result = run_probe(probe);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(transport_for(store).probe_calls_, 1u);
+    EXPECT_EQ(result->hits.size(), 1u);
+    EXPECT_EQ(result->hits.at(BlockType::KV), std::vector<uint8_t>({1, 1, 0}));
+  }
+
+  // KV + LINEAR + SWA mixed: KV miss before boundary 0 skips aux query.
+  {
+    auto objects = std::make_shared<StoreObjects>();
+    StorageProbeRequest probe;
+    probe.boundaries = {2, 4};
+    probe.swa_width = 2;
+    probe.swa_stride = 1;
+    probe.keys[BlockType::KV].hash_keys = {
+        make_key(1), make_key(2), make_key(3), make_key(4)};
+    probe.keys[BlockType::LINEAR] = {{make_key(10), make_key(11)}, {0, 0}};
+    probe.keys[BlockType::SWA] = {{make_key(20), make_key(21), make_key(22)},
+                                  {1, 0, 0}};
+    for (const auto& key :
+         observe_keys(store, {make_block_info(1, BlockType::KV)})) {
+      (*objects)[key] = {};
+    }
+    use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
+    const auto result = run_probe(probe);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(transport_for(store).probe_calls_, 1u);
+    EXPECT_EQ(result->hits.at(BlockType::KV),
+              std::vector<uint8_t>({1, 0, 0, 0}));
+    EXPECT_EQ(result->hits.at(BlockType::LINEAR), std::vector<uint8_t>({0, 0}));
+    EXPECT_EQ(result->hits.at(BlockType::SWA), std::vector<uint8_t>({0, 0, 0}));
+  }
+
+  // KV + LINEAR + SWA mixed: KV covers boundary 0 only (prefix=3), truncating
+  // aux probe to candidate 0 with pinned SWA slot skipped as empty key.
+  {
+    auto objects = std::make_shared<StoreObjects>();
+    StorageProbeRequest probe;
+    probe.boundaries = {2, 4};
+    probe.swa_width = 2;
+    probe.swa_stride = 1;
+    probe.keys[BlockType::KV].hash_keys = {
+        make_key(1), make_key(2), make_key(3), make_key(4)};
+    probe.keys[BlockType::LINEAR] = {{make_key(10), make_key(11)}, {0, 0}};
+    probe.keys[BlockType::SWA] = {{make_key(20), make_key(21), make_key(22)},
+                                  {1, 0, 0}};
+    for (const BlockTransferInfo& info :
+         {make_block_info(1, BlockType::KV),
+          make_block_info(2, BlockType::KV),
+          make_block_info(3, BlockType::KV),
+          make_block_info(10, BlockType::LINEAR),
+          make_block_info(11, BlockType::LINEAR),
+          make_block_info(21, BlockType::SWA),
+          make_block_info(22, BlockType::SWA)}) {
+      for (const auto& key : observe_keys(store, {info})) {
+        (*objects)[key] = {};
+      }
+    }
+    use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
+    const auto result = run_probe(probe);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(transport_for(store).probe_calls_, 2u);
+    EXPECT_EQ(transport_for(store).last_block_count_, 1u);
+    EXPECT_EQ(result->hits.at(BlockType::KV),
+              std::vector<uint8_t>({1, 1, 1, 0}));
+    EXPECT_EQ(result->hits.at(BlockType::LINEAR), std::vector<uint8_t>({1, 0}));
+    EXPECT_EQ(result->hits.at(BlockType::SWA), std::vector<uint8_t>({1, 1, 0}));
+  }
+
+  // LINEAR-only: fixed-size mode does not send empty keys even if pinned set.
+  {
+    auto objects = std::make_shared<StoreObjects>();
+    StorageProbeRequest probe;
+    probe.boundaries = {1, 2};
+    probe.keys[BlockType::KV].hash_keys = {make_key(1), make_key(2)};
+    probe.keys[BlockType::LINEAR] = {{make_key(10), make_key(11)}, {1, 0}};
+    for (const BlockTransferInfo& info :
+         {make_block_info(1, BlockType::KV),
+          make_block_info(2, BlockType::KV),
+          make_block_info(10, BlockType::LINEAR),
+          make_block_info(11, BlockType::LINEAR)}) {
+      for (const auto& key : observe_keys(store, {info})) {
+        (*objects)[key] = {};
+      }
+    }
+    use_transport(&store, std::make_unique<MemoryStoreTransport>(objects));
+    const auto result = run_probe(probe);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(transport_for(store).probe_calls_, 2u);
+    EXPECT_EQ(transport_for(store).last_recovery_type_, BlockType::LINEAR);
+    for (const std::string& key : transport_for(store).last_probe_keys_) {
+      EXPECT_FALSE(key.empty());
+    }
+    EXPECT_EQ(result->hits.at(BlockType::LINEAR), std::vector<uint8_t>({1, 1}));
+    EXPECT_FALSE(result->hits.contains(BlockType::SWA));
+  }
 }
 
 TEST(KVCacheStoreTest, RecordsGetVolumePerReplicaTier) {
@@ -629,7 +820,7 @@ TEST(KVCacheStoreTest, RecordsGetVolumePerReplicaTier) {
   ASSERT_EQ(store.batch_get_with_status(slice, &stats),
             std::vector<uint8_t>({1, 1, 0}));
   EXPECT_EQ(transport_for(store).batch_get_calls_, 1);
-  EXPECT_EQ(stats.tier_query_us, 17U);
+  EXPECT_EQ(stats.mooncake_query_us, 17U);
   const uint64_t object_bytes =
       cache.get_k_cache()[0].nbytes() + cache.get_v_cache()[0].nbytes();
   EXPECT_EQ(stats.read_bytes, 2 * object_bytes);
@@ -837,7 +1028,8 @@ TEST(KVCacheStoreTest, RestoresRoleBytesAndRequiresEveryRegisteredShard) {
       /*hash_value=*/44, BlockType::KV, /*destination_block_id=*/2)};
   Slice<BlockTransferInfo> get_slice(get_info);
   EXPECT_EQ(store.batch_get_with_status(get_slice), std::vector<uint8_t>({1}));
-  EXPECT_EQ(store.batch_exist(get_slice), std::vector<uint8_t>({1}));
+  const std::vector<StorageProbeKey> exist_keys = to_probe_keys(get_info);
+  EXPECT_EQ(store.batch_exist(exist_keys), std::vector<uint8_t>({1}));
   StoreGetStats stats;
   EXPECT_EQ(store.batch_get_with_status(get_slice, &stats),
             std::vector<uint8_t>({1}));
@@ -866,10 +1058,10 @@ TEST(KVCacheStoreTest, RestoresRoleBytesAndRequiresEveryRegisteredShard) {
   EXPECT_EQ(draft.get_k_cache()[2].count_nonzero().item<int64_t>(), 0);
   transport_ptr->failed_puts_.emplace(draft_key);
   EXPECT_EQ(store.batch_put(put_info), 0U);
-  EXPECT_EQ(store.batch_exist(get_slice), std::vector<uint8_t>({0}));
+  EXPECT_EQ(store.batch_exist(exist_keys), std::vector<uint8_t>({0}));
   transport_ptr->failed_puts_.clear();
   EXPECT_EQ(store.batch_put(put_info), 1U);
-  EXPECT_EQ(store.batch_exist(get_slice), std::vector<uint8_t>({1}));
+  EXPECT_EQ(store.batch_exist(exist_keys), std::vector<uint8_t>({1}));
   EXPECT_EQ(store.batch_get_with_status(get_slice), std::vector<uint8_t>({1}));
 }
 
@@ -984,7 +1176,9 @@ TEST(KVCacheStoreTest, RoleGroupSplitFiltersPutGetButNotExist) {
 
   // batch_exist on node0 ignores ownership and checks BOTH data and index for
   // stripe 1. Evicting stripe 1's data object must make node0 batch_exist miss!
-  EXPECT_EQ(node0_store.batch_exist(get_slice), (std::vector<uint8_t>{1, 1}));
+  const std::vector<StorageProbeKey> both_exist_keys = to_probe_keys(get_both);
+  EXPECT_EQ(node0_store.batch_exist(both_exist_keys),
+            (std::vector<uint8_t>{1, 1}));
   std::string stripe1_data_key;
   for (const auto& [k, v] : *objects) {
     (void)v;
@@ -999,7 +1193,8 @@ TEST(KVCacheStoreTest, RoleGroupSplitFiltersPutGetButNotExist) {
   }
   ASSERT_FALSE(stripe1_data_key.empty());
   objects->erase(stripe1_data_key);
-  EXPECT_EQ(node0_store.batch_exist(get_slice), (std::vector<uint8_t>{1, 0}));
+  EXPECT_EQ(node0_store.batch_exist(both_exist_keys),
+            (std::vector<uint8_t>{1, 0}));
   // Node 0 still sees stripe 1's INDEX, but Node 1 misses stripe 1's DATA ->
   // cross-node intersection marks stripe 1 as a miss.
   EXPECT_EQ(node0_store.batch_get_with_status(get_slice),

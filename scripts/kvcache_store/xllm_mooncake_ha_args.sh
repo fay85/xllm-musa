@@ -54,8 +54,6 @@ configure_xllm_mooncake_ha_args() {
     "--store_master_server_address=$MOONCAKE_HA_ENTRY"
     "--store_metadata_server=${XLLM_STORE_METADATA_SERVER:-P2PHANDSHAKE}"
     "--store_local_hostname=$XLLM_STORE_LOCAL_HOSTNAME"
-    "--prefetch_batch_size=${XLLM_PREFETCH_BATCH_SIZE:-8}"
-    "--prefetch_timeout=${XLLM_PREFETCH_TIMEOUT:-30000}"
   )
 }
 

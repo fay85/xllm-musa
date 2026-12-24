@@ -17,11 +17,14 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <map>
 #include <optional>
+#include <string>
 
 #include "common/store_probe_types.h"
 #include "core/framework/encoder_result.h"
 #include "framework/kv_cache_transfer/prefetch_result.h"
+#include "framework/kv_cache_transfer/storage_probe.h"
 #include "framework/model/model_input_params.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/request/sequence.h"
@@ -145,6 +148,28 @@ bool storage_prefetch_request_to_proto(const StoragePrefetchRequest& request,
 bool proto_to_storage_prefetch_request(
     const proto::PrefetchRequest& proto_request,
     StoragePrefetchRequest* request);
+
+void prefetch_worker_stats_to_proto(const PrefetchWorkerStats& stats,
+                                    proto::PrefetchStats* proto_stats);
+
+PrefetchWorkerStats proto_to_prefetch_worker_stats(
+    const proto::PrefetchStats& proto_stats);
+
+bool storage_probe_request_to_proto(const StorageProbeRequest& probe,
+                                    proto::ProbeStorageRequest* proto_request);
+
+bool proto_to_storage_probe_request(
+    const proto::ProbeStorageRequest& proto_request,
+    StorageProbeRequest* probe);
+
+void storage_probe_result_to_proto(const StorageProbeResult& result,
+                                   proto::ProbeStorageResponse* proto_response);
+
+bool proto_to_storage_probe_result(
+    const proto::ProbeStorageResponse& proto_response,
+    const std::map<BlockType, size_t>& expected_sizes,
+    StorageProbeResult* result,
+    std::string* error_message = nullptr);
 
 // Worker RPC StoreProbe codec. Grouped reports take precedence over the legacy
 // flat field; ambiguous responses decode to empty metadata.

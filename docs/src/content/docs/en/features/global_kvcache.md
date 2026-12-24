@@ -129,7 +129,9 @@ sequenceDiagram
         Scheduler->>BlockMgr: HierarchyBlockManagerPool::prefetch_from_storage()
         BlockMgr->>BlockMgr: CompositeBlockManager::probe_prefix_cache()
         BlockMgr->>BlockMgr: BlockManager::allocate_for_prefetch()
-        BlockMgr->>BlockMgr: build_prefetch_request()
+        BlockMgr->>Engine: ProbeStorage(KV, LINEAR, SWA)
+        Engine-->>BlockMgr: StorageProbeResult
+        BlockMgr->>BlockMgr: PrefetchTask::select_prefix()
         Note right of BlockMgr: Retain Host hits and reserve holes as G2H destinations
 
         Note over BlockMgr,Store: If Host already covers the prefix, Store RPCs are skipped
@@ -140,24 +142,14 @@ sequenceDiagram
             Engine->>Remote: RemoteWorker::prefetch_from_storage()
             Remote->>Channel: CommChannel::prefetch_from_storage()
             Channel->>Service: WorkerService::PrefetchFromStorage()
-            loop Each WorkerPrefetchSession batch
-                Service->>Service: WorkerPrefetchSession::run_batch()
-                Service->>Worker: WorkerImpl::prefetch_kv_blocks()
-                Worker->>Worker: HierarchyKVCacheTransfer::prefetch_kv_blocks()
-                Worker->>Store: KVCacheStore::batch_get_with_status()
-                Store-->>Worker: std::vector<uint8_t>
-                Worker-->>Service: std::vector<uint8_t> logical_hits
-                Service-->>Channel: gated and optional unit hits (brpc stream)
-                Channel->>Result: PrefetchResult::record_batch_result()
-                Result-->>Channel: PrefetchControl
-                Channel-->>Service: PrefetchControl (brpc stream)
-            end
-            Service-->>Channel: brpc::StreamClose()
-            Channel->>Result: PrefetchResult::mark_worker_ended()
+            Service->>Worker: WorkerImpl::prefetch_kv_blocks()
+            Worker->>Store: KVCacheStore::batch_get_with_status()
+            Store-->>Worker: hits
+            Worker-->>Service: hits
+            Service-->>Channel: PrefetchResponse(prefix)
+            Channel->>Result: PrefetchResult::complete()
         end
-
-        Result-->>BlockMgr: DoneCallback(common_hit_units)
-        Note right of Result: ClientStreamReceiver invokes PrefetchResult in the scheduling process;<br/>common_hit_units is the minimum contiguous hit count across participating Workers
+        Result-->>BlockMgr: min(prefix)
         BlockMgr->>BlockMgr: finalize_prefetch()
         Note right of BlockMgr: Publish hit blocks, release miss blocks, and mount Host state
         BlockMgr-->>Scheduler: PrefetchDoneCallback(request)
@@ -343,9 +335,8 @@ sequenceDiagram
         PWorker->>PWorker: HierarchyKVCacheTransfer::prefetch_kv_blocks()
         PWorker->>Store: KVCacheStore::batch_get_with_status()
         Store-->>PWorker: std::vector<uint8_t>
-        PWorker-->>PRemote: gated and optional unit hits (brpc stream)
-        PRemote->>PResult: PrefetchResult::record_batch_result()
-        PRemote->>PResult: PrefetchResult::mark_worker_ended()
+        PWorker-->>PRemote: PrefetchResponse(prefix)
+        PRemote->>PResult: PrefetchResult::complete()
         PResult-->>PBlock: DoneCallback(common_hit_units)
         PBlock->>PBlock: finalize_prefetch()
         PBlock-->>PSched: PrefetchDoneCallback(request)
@@ -612,9 +603,7 @@ This step is required for service routing and disaggregated PD, but not for a st
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:12345 \
-  --prefetch_batch_size=8 \
-  --prefetch_timeout=30000
+  --store_local_hostname=127.0.0.1:12345
 ```
 
 `store_local_hostname` is a base Transfer Engine endpoint. When no port is configured, it defaults to `127.0.0.1:12345`. Each worker uses `base_port + worker_rank`, so the entire port range must be free and reachable. Prefill and Decode, or multiple xLLM instances on the same node, must use disjoint base-port ranges.
@@ -625,31 +614,7 @@ Speculative decoding does not require a separate draft Store namespace. xLLM aut
 
 ### Prefetch Measurement Logs
 
-Set `XLLM_STORE_PREFETCH_STATS=true` to enable Store prefetch measurements;
-they are disabled by default. Both modes use the same GET and collect the
-selected replica tier for each successful read. `tier_query_time` measures the
-metadata lookup inside GET. The worker includes it in `total` and excludes it
-from `get_time` and the denominator of `get_bw`.
-
-The master logs `request_id`, `dp_rank`, `prompt_tokens`, `host_hit_tokens`,
-`target_tokens`, `fetched_tokens`, `stop_reason`, and `prefetch_latency`.
-Workers use the same `request_id` to log per-rank read volume, tier breakdowns,
-`queue_wait`, `get_time`, `tier_query_time`, `control_wait`, `total`, and `get_bw`.
-The master does not aggregate worker read volume or bandwidth.
-
-Worker `blocks` reports hits, blocks submitted for Get, and total blocks in the worker request.
-`status` is `completed` or `failed`. Failure reports retain completed Get
-statistics, including a Get that was still running when the stream closed.
-`total` ends at stream closure. A failure report may
-be emitted later, after the running Get returns.
-
-`probed_blocks` counts returned blocks from the first Get miss onward and
-`probed_present_blocks` counts hits among them. `unread_blocks` counts blocks
-never read. `probe_status` is `complete`, `partial` for early stops, or `skipped`
-on failure. On a hybrid model's first KV miss, the `KVProbe` log derives
-`tail_blocks` and `tail_present_blocks` from the full result before prefix
-truncation. Pure KV models stream Get directly, so unread blocks have unknown
-presence. These counts alone cannot identify evictions.
+Set `XLLM_STORE_PREFETCH_STATS=true` to enable measurements. Master `fetched_tokens` counts newly reusable tokens. Worker `requested_blocks` counts submitted blocks, `hit_blocks` includes hits after a gap, and `prefix_blocks` counts only the contiguous prefix. `queue_wait_us`, `get_us`, `total_us`, and `read_bytes` report queue time, Get time, total time, and bytes read.
 
 ### Disaggregated PD Example
 
@@ -694,16 +659,15 @@ Enable Store on Decode with a different local endpoint range:
   --store_local_hostname=127.0.0.1:13345
 ```
 
-See the [CLI Reference](/en/cli_reference/) for all `KVCacheStoreConfig` parameters. `prefetch_batch_size` controls the batch size for contiguous Store units. After a Worker encounters the first miss in a batch, it stops requesting later batches; the final hit length is the common prefix across all Workers. `layers_wise_copy_batchs` controls how many layers each synchronization event covers when Host-to-Device or Device-to-Host copies are grouped by layer.
+Each Worker issues one BatchGet for the list selected after Probe. Pure KV uses the shortest contiguous prefix across Workers. With LINEAR or SWA, any missing required block leaves the original Host prefix unchanged. There is no retry. `layers_wise_copy_batchs` controls how many layers each synchronization event covers when Host-to-Device or Device-to-Host copies are grouped by layer.
 
 ## Correctness and Operational Notes
 
 - Store hits use two levels of completeness checks: each Worker must successfully read every registered cache domain for the `BlockType`, and the local Worker group for the current DP rank must then report a hit before the block is mounted into the Host Prefix Cache. With KV split enabled, each `kv_split_rank` shard must hit independently.
-- `prefetch_timeout` stops issuing new prefetch batches after the timeout, but admission still waits for every in-flight Worker batch to finish. `0` waits indefinitely.
+- Prefetch has no application deadline. Cancellation waits for all Workers to retire writes before releasing Host blocks.
 - H2D registration does not wait for the physical copy. Forward attaches a `LayerSynchronizer` using `batch_id` and waits at the corresponding layers. The Scheduler receives no H2D-complete callback.
 - Host Prefix publication depends only on successful D2H completion from every participating Worker. Mooncake `BatchPut` is best-effort; a partial Store write failure is logged but does not invalidate an already successful Host copy.
 - `BatchPut` first deduplicates object keys. Mooncake's "object already exists" result counts as success and does not overwrite the existing object. Duplicate objects in one batch are written only once. A logical block counts as a Store success only when every cache-domain object already exists or is written successfully.
 - Store keys encode the cache layout and domain. The canonical schema uses the full logical block and excludes Host-block capacity, machine placement, and physical slots.
 - Weight contents are not automatically encoded in object keys. Use a new `model_id` whenever target or draft weights, quantization, or any other setting that can change KV values is updated, and rotate or clean the old Store namespace as needed.
 - In PD, Prefill and Decode both enable Store. They must use disjoint `store_local_hostname` base-port ranges because both roles reuse worker ranks and each worker binds `base_port + worker_rank`.
-- `FLAT_KV_LINEAR` Store prefetch uses KV blocks as its prefix gate and restores the corresponding committed linear checkpoint when present. A missing checkpoint limits the reusable prefix to the last checkpoint confirmed by the prefetch hit and write-status vectors.

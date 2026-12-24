@@ -104,12 +104,11 @@ class SpeculativeEngineBase final : public Engine {
   void prefetch_from_storage(
       const uint32_t dp_rank,
       std::shared_ptr<const StoragePrefetchRequest> request,
-      PrefetchResult::StopPredicate stop_requested,
       PrefetchResult::DoneCallback done) override;
 
-  folly::SemiFuture<std::vector<uint8_t>> probe_from_storage(
+  folly::SemiFuture<StorageProbeResult> probe_from_storage(
       const uint32_t dp_rank,
-      const std::vector<BlockTransferInfo>& blocks) override;
+      const StorageProbeRequest& probe) override;
 
   void get_cache_info(std::vector<uint64_t>& cluster_ids,
                       std::vector<std::string>& addrs,
