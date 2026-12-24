@@ -302,6 +302,38 @@ def test_qwen4_qsa_select_slots_keeps_earliest_ties_and_tail() -> None:
         means = (sums / valid.sum(dim=1).clamp_min(1)).bfloat16()
         torch.testing.assert_close(output.cpu(), means[:, None, None].expand_as(output), rtol=0, atol=0)
 
+    dots = torch.zeros(3, 4, 12289, dtype=torch.bfloat16)
+    dots[0, 0, :1024] = 4.21875
+    dots[0, 0, 512:1024] = 64
+    dots[1, 0, :1024] = 1
+    dots[1, 1, 512:1024] = 1 / 1024
+    keys = (torch.arange(2048) * 37) % 2048 + 1
+    dots[2, 0, :2048] = 1
+    dots[2, 1, :2048] = (keys >> 8) * 2**-15
+    dots[2, 2, :2048] = ((keys >> 4) & 15) * 2**-19
+    dots[2, 3, :2048] = (keys & 15) * 2**-23
+    lengths = torch.tensor([4096, 4096, 8192], device=device, dtype=torch.int32)
+    pages = torch.arange(64, device=device, dtype=torch.int32).repeat(3, 1)
+    slots = torch.empty(3, 513, device=device, dtype=torch.int32)
+    reference = dots.float().sum(1).topk(513)
+    assert (reference.values[:, 511] > reference.values[:, 512]).all()
+    expected = reference.indices[:, :512].sort().values.int() * 4 + 3
+    for scores in (dots[:, :, :2048], dots):
+        torch.ops.xllm_ops.qwen4_qsa_mqa_topk_map_slots(
+            scores.contiguous().to(device),
+            torch.empty(3, scores.size(-1), device=device, dtype=torch.float32),
+            torch.zeros_like(lengths),
+            pages,
+            lengths,
+            lengths // 4,
+            None,
+            slots,
+            128,
+            4,
+        )
+        torch.testing.assert_close(slots.cpu()[:, :512].sort().values, expected, rtol=0, atol=0)
+        assert (slots[:, 512] == -1).all()
+
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_qwen4_fp8_moe_ragged_expert_tiles() -> None:
@@ -569,6 +601,132 @@ def test_tp2_dual_pingpong_and_musa_graph_replay() -> None:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     mp.spawn(_tp2_worker, args=(2, port), nprocs=2, join=True)
+
+
+def _qwen4_tp_hc_worker(rank: int, world_size: int, port: int) -> None:
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+    from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import (
+        get_tp_all_reduce_norm,
+        prepare_tp_norm_inputs,
+    )
+    from xllm.python_v2.platforms.musa.ops.hyper_connection import HyperConnection
+
+    torch.musa.set_device(rank)
+    device = torch.device("musa", rank)
+    dist.init_process_group("mccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size)
+    distributed.register_group("tp", dist.group.WORLD, device=device)
+    try:
+        comm = get_tp_all_reduce_norm(device, hidden=2048, tp_size=world_size, max_rows=4097, eager_staging=False)
+        assert comm is not None and not comm._staging_slots and not comm._input_buffers
+        torch.manual_seed(1234)
+        stream = torch.musa.Stream(device=device)
+        with torch.musa.stream(stream):
+            config = SimpleNamespace(hidden_size=2048, hc_count=4, hc_lowrank=256, rms_norm_eps=1e-6)
+            hc = HyperConnection(config, torch.bfloat16, device)
+            hc.tp_norm = comm
+            weight = torch.randn(8192, dtype=torch.bfloat16).to(device)
+            with torch.no_grad():
+                hc.hc_norm.weight.copy_(weight)
+            hc_rows = (4, 30, 31, 121) if world_size == 2 else (40, 41)
+            for rows in hc_rows:
+                streams = torch.randn(rows, 4, 2048, dtype=torch.bfloat16).to(device)
+                injection = torch.randn(rows, 4, dtype=torch.bfloat16).to(device)
+                original = streams.clone()
+                local = torch.zeros(rows, 2048, dtype=torch.bfloat16, device=device)
+                routed = torch.zeros_like(local)
+                with prepare_tp_norm_inputs() as registration:
+                    hc.combine_and_norm(streams, local, injection)
+                    comm.reduce(routed)
+                graph = torch.musa.MUSAGraph()
+                with registration.capture(), torch.musa.graph(graph, stream=stream, capture_error_mode="relaxed"):
+                    mixed, normed = hc.combine_and_norm(streams, local, injection)
+                    reduced = comm.reduce(routed)
+                resources = registration.bind()
+                assert resources
+                for _ in range(2):
+                    projections = torch.randn(world_size, rows, 2048, dtype=torch.bfloat16)
+                    local.copy_(projections[rank])
+                    routed.copy_(-projections[rank])
+                    graph.replay()
+                    total = sum(projections.float().unbind()).bfloat16().to(device)
+                    reference = torch.ops.xllm_ops.qwen4_hc_combine_and_norm(original, total, injection, weight, 1e-6)
+                    torch.testing.assert_close(mixed, reference[0], rtol=0, atol=0)
+                    torch.testing.assert_close(normed, reference[1], rtol=0, atol=0)
+                    torch.testing.assert_close(reduced, -total, rtol=0, atol=0)
+                    torch.testing.assert_close(local, projections[rank].to(device), rtol=0, atol=0)
+                    torch.testing.assert_close(streams, original, rtol=0, atol=0)
+                    assert torch.isfinite(normed).all()
+            if world_size == 4:
+                torch.manual_seed(1234 + rank)
+                for rows in (2048, 2049, 4096, 4097):
+                    shard = torch.zeros(rows, 512, device=device, dtype=torch.bfloat16)
+                    with prepare_tp_norm_inputs() as registration:
+                        distributed.tp_all_gather(shard, dim=-1, world_size=world_size)
+                        distributed.tp_argmax(shard, world_size)
+                    graph = torch.musa.MUSAGraph()
+                    with registration.capture(), torch.musa.graph(graph, stream=stream, capture_error_mode="relaxed"):
+                        gathered = distributed.tp_all_gather(shard, dim=-1, world_size=world_size)
+                        tokens = distributed.tp_argmax(shard, world_size)
+                    resources = registration.bind()
+                    assert resources
+                    peers = [torch.empty_like(shard) for _ in range(world_size)]
+                    for _ in range(2):
+                        shard.normal_()
+                        graph.replay()
+                        dist.all_gather(peers, shard)
+                        expected = torch.cat(peers, dim=-1)
+                        torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
+                        torch.testing.assert_close(tokens, expected.argmax(-1))
+        stream.synchronize()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
+def test_qwen4_tp_hc_graph_replay() -> None:
+    for world_size in (2, 4) if torch.musa.device_count() >= 4 else (2,):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        mp.spawn(_qwen4_tp_hc_worker, args=(world_size, port), nprocs=world_size, join=True)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen4_moe_bf16_topk_and_assignment_order() -> None:
+    torch.manual_seed(1234)
+    decode = torch.ops.xllm_ops.qwen4_moe_decode_fused
+    gemv = torch.ops.xllm_ops.qwen4_moe_gemv
+    hidden = torch.randn(64, 256, dtype=torch.bfloat16, device="musa")
+    for experts in (17, 256):
+        gate_up = torch.randn(experts, 256, 256, dtype=torch.bfloat16, device="musa") * 0.02
+        down = torch.randn(experts, 256, 128, dtype=torch.bfloat16, device="musa") * 0.02
+        logits = torch.randn(8, experts, dtype=torch.bfloat16)
+        logits[0, ::2] = -0.0
+        logits[0, 1::2] = 0.0
+        logits[1].copy_(-logits[1].abs())
+        logits[2, ::2] = 4.0
+        logits = logits.to("musa")
+        for rows in (1, 8):
+            result = decode(hidden[:rows], logits[:rows], gate_up, None, down, None)
+            reference = decode(hidden[:rows], logits[:rows].float(), gate_up, None, down, None)
+            assert torch.isfinite(result).all()
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+    ids = torch.randint(0, 16, (64, 8), dtype=torch.int32, device="musa")
+    weights = torch.rand(64, 8, dtype=torch.float32, device="musa")
+    for rows in (9, 64):
+        result = gemv(hidden[:rows], ids[:rows], weights[:rows], gate_up, None, down, None)
+        expected = torch.cat(
+            [
+                gemv(row, choices, scores, gate_up, None, down, None)
+                for row, choices, scores in zip(hidden[:rows].split(1), ids[:rows].split(1), weights[:rows].split(1))
+            ]
+        )
+        assert torch.isfinite(result).all()
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")

@@ -21,6 +21,7 @@ from torch.nn import functional as F
 from xllm.python_v2.model_executor.forward_context import get_execution_context
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
 
+from .distributed.all_reduce_norm import MusaAllReduceNorm
 from .distributed.communication import tp_all_reduce
 from .linear import ColumnParallelLinear
 
@@ -47,6 +48,7 @@ class Qwen4MoE(nn.Module):
     def __init__(self, cfg, dtype, device):
         super().__init__()
         self.cfg = cfg
+        self.tp_norm: MusaAllReduceNorm | None = None
         hidden = cfg.hidden_size
         local = cfg.moe_intermediate_size // cfg.tp_size
         shared = cfg.shared_expert_intermediate_size
@@ -231,6 +233,13 @@ class Qwen4MoE(nn.Module):
                 result[mask] = F.linear(F.silu(gate) * up, weight("down"))
         return result.index_select(0, order.argsort()).view(*ids.shape, -1)
 
+    def _reduce_routed(self, routed: torch.Tensor) -> torch.Tensor:
+        if self.tp_norm is not None:
+            return self.tp_norm.reduce(routed)
+        if self.cfg.tp_size > 1:
+            tp_all_reduce(routed)
+        return routed
+
     def forward(self, hidden):
         metadata = get_execution_context(PagedAttentionMetadata) if hidden.device.type == "musa" else None
         small_decode = (
@@ -299,7 +308,7 @@ class Qwen4MoE(nn.Module):
                     None,
                     None,
                 )
-                tp_all_reduce(routed)
+                routed = self._reduce_routed(routed)
                 return torch.ops.xllm_ops.qwen4_moe_shared_w2_gate_add(
                     activated, shared.down_proj.weight, shared_gate_logits, routed
                 )
@@ -344,8 +353,7 @@ class Qwen4MoE(nn.Module):
             routed = self._routed_prefill_musa(hidden, ids, weights)
         else:
             routed = (self.routed(hidden, ids).float() * weights.unsqueeze(-1)).sum(1).to(hidden.dtype)
-        if self.cfg.tp_size > 1:
-            tp_all_reduce(routed)
+        routed = self._reduce_routed(routed)
         if use_cpp_shared:
             return torch.ops.xllm_ops.qwen4_moe_shared_w2_gate_add(
                 activated, shared.down_proj.weight, shared_gate_logits, routed

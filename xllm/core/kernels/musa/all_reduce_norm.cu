@@ -13,10 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// IPC counter barriers and packed row reduction are adapted from SGLang's
-// MUSA custom_all_reduce_rmsnorm.mu (Apache-2.0), based on vLLM custom AR.
-// Copyright contributors to the vLLM and SGLang projects.
-
 #include <c10/cuda/CUDAGuard.h>
 #include <glog/logging.h>
 #include <musa_bf16.h>
@@ -29,35 +25,13 @@ limitations under the License.
 #include <cstdint>
 #include <type_traits>
 
+#include "core/kernels/musa/all_reduce_common.cuh"
 #include "core/kernels/musa/all_reduce_norm.h"
 #include "core/kernels/musa/norm_utils.cuh"
 
 namespace xllm::kernel::musa {
+using namespace tp_detail;
 namespace {
-
-constexpr int32_t kMaxRanks = 8;
-constexpr int32_t kMaxBlocks = 120;
-constexpr int32_t kTp2NormBlocks = 120;
-constexpr int32_t kTp4NormBlocks = 40;
-static_assert(kTp2NormBlocks <= kMaxBlocks && kTp4NormBlocks <= kMaxBlocks);
-constexpr int32_t kPack = 8;
-
-struct alignas(128) Signal final {
-  alignas(128) uint32_t self_counter[kMaxBlocks][kMaxRanks];
-  alignas(128) uint32_t peer_counter[2][kMaxBlocks][kMaxRanks];
-};
-
-struct alignas(16) RankData final {
-  const __mt_bfloat16* pointers[kMaxRanks];
-};
-
-struct alignas(16) RankSignals final {
-  Signal* pointers[kMaxRanks];
-};
-
-struct alignas(16) Packet final {
-  __mt_bfloat16 values[kPack];
-};
 
 struct alignas(8) Fp8Packet final {
   __mt_fp8_e4m3 values[kPack];
@@ -69,37 +43,6 @@ struct Fp8Output final {
   __mt_bfloat16* normed_bf16;
 };
 
-struct alignas(32) FloatPacket final {
-  float values[kPack];
-};
-
-struct alignas(16) RankPartials final {
-  __mt_bfloat16* pointers[kMaxRanks];
-};
-
-template <int32_t Ranks, bool Start>
-__device__ __forceinline__ void barrier(const RankSignals& signals,
-                                        Signal* self,
-                                        int32_t rank) {
-  if constexpr (!Start) {
-    // All reads of peer inputs must finish before a peer may overwrite them.
-    __syncthreads_lm();
-  }
-  if (threadIdx.x < Ranks) {
-    const uint32_t flag =
-        atomicAdd(&self->self_counter[blockIdx.x][threadIdx.x], 1) + 1;
-    uint32_t* peer = &signals.pointers[threadIdx.x]
-                          ->peer_counter[flag & 1][blockIdx.x][rank];
-    uint32_t* local = &self->peer_counter[flag & 1][blockIdx.x][threadIdx.x];
-    atomicExch(peer, flag);
-    while (atomicAdd(local, 0) != flag) {
-    }
-  }
-  if constexpr (Start) {
-    __syncthreads_lm();
-  }
-}
-
 template <int32_t Ranks>
 __global__ void __launch_bounds__(256) all_reduce_kernel(const RankData* data,
                                                          RankSignals signals,
@@ -110,22 +53,7 @@ __global__ void __launch_bounds__(256) all_reduce_kernel(const RankData* data,
   barrier<Ranks, true>(signals, self, rank);
   for (int32_t index = blockIdx.x * blockDim.x + threadIdx.x; index < packets;
        index += gridDim.x * blockDim.x) {
-    FloatPacket sum{};
-#pragma unroll
-    for (int32_t peer = 0; peer < Ranks; ++peer) {
-      const Packet input =
-          reinterpret_cast<const Packet*>(data->pointers[peer])[index];
-#pragma unroll
-      for (int32_t element = 0; element < kPack; ++element) {
-        sum.values[element] += __bfloat162float(input.values[element]);
-      }
-    }
-    Packet result;
-#pragma unroll
-    for (int32_t element = 0; element < kPack; ++element) {
-      result.values[element] = __float2bfloat16(sum.values[element]);
-    }
-    output[index] = result;
+    output[index] = reduce_packet<Ranks>(*data, index);
   }
   barrier<Ranks, false>(signals, self, rank);
 }
@@ -150,22 +78,8 @@ __global__ void __launch_bounds__(256)
        index += gridDim.x * blockDim.x) {
     const int32_t row = (index / packed_hidden) * Ranks + rank;
     const int32_t source = row * packed_hidden + index % packed_hidden;
-    FloatPacket sum{};
-#pragma unroll
-    for (int32_t peer = 0; peer < Ranks; ++peer) {
-      const Packet input =
-          reinterpret_cast<const Packet*>(data.pointers[peer])[source];
-#pragma unroll
-      for (int32_t element = 0; element < kPack; ++element) {
-        sum.values[element] += __bfloat162float(input.values[element]);
-      }
-    }
-    Packet reduced;
-#pragma unroll
-    for (int32_t element = 0; element < kPack; ++element) {
-      reduced.values[element] = __float2bfloat16(sum.values[element]);
-    }
-    reinterpret_cast<Packet*>(partials.pointers[rank])[index] = reduced;
+    reinterpret_cast<Packet*>(partials.pointers[rank])[index] =
+        reduce_packet<Ranks>(data, source);
   }
   // Publish every thread's shard writes before peers can gather them.
   __musa_barrier_slc();
@@ -437,14 +351,12 @@ __global__ void __launch_bounds__(320)
 
 }  // namespace
 
-int64_t tp_norm_signal_size() { return sizeof(Signal); }
-
-torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
-                            const torch::Tensor& partial_pointers,
-                            const torch::Tensor& signal_pointers,
-                            const torch::Tensor& input,
-                            int64_t rank,
-                            int64_t world_size) {
+RankSignals tp_detail::graph_signals(const torch::Tensor& rank_data,
+                                     const torch::Tensor& partial_pointers,
+                                     const torch::Tensor& signal_pointers,
+                                     const torch::Tensor& input,
+                                     int64_t rank,
+                                     int64_t world_size) {
   CHECK(world_size == 2 || world_size == 4);
   CHECK(rank >= 0 && rank < world_size);
   CHECK(input.device().type() == torch::kPrivateUse1);
@@ -462,11 +374,54 @@ torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
   CHECK(signal_pointers.device().type() == torch::kCPU);
   CHECK(partial_pointers.device().type() == torch::kCPU);
   CHECK(rank_data.device() == input.device());
+  CHECK_EQ(
+      reinterpret_cast<uintptr_t>(rank_data.data_ptr()) % alignof(RankData), 0);
   RankSignals signals{};
   const int64_t* pointers = signal_pointers.data_ptr<int64_t>();
   for (int32_t peer = 0; peer < world_size; ++peer) {
+    CHECK(pointers[peer] != 0 && pointers[peer] % alignof(Signal) == 0);
     signals.pointers[peer] = reinterpret_cast<Signal*>(pointers[peer]);
   }
+  return signals;
+}
+
+RankPartials tp_detail::scatter_tp4(const RankData* data,
+                                    const torch::Tensor& partial_pointers,
+                                    RankSignals signals,
+                                    int32_t rank,
+                                    int32_t rows,
+                                    int32_t packed_hidden,
+                                    int32_t blocks,
+                                    musaStream_t stream) {
+  RankPartials partials{};
+  const int64_t* shard_pointers = partial_pointers.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < 4; ++peer) {
+    CHECK(shard_pointers[peer] != 0 && shard_pointers[peer] % 16 == 0);
+    partials.pointers[peer] =
+        reinterpret_cast<__mt_bfloat16*>(shard_pointers[peer]);
+  }
+  reduce_scatter_kernel<4><<<blocks, 256, 0, stream>>>(RankData{},
+                                                       data,
+                                                       partials,
+                                                       signals,
+                                                       signals.pointers[rank],
+                                                       rank,
+                                                       rows,
+                                                       packed_hidden);
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+  return partials;
+}
+
+int64_t tp_norm_signal_size() { return sizeof(Signal); }
+
+torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
+                            const torch::Tensor& partial_pointers,
+                            const torch::Tensor& signal_pointers,
+                            const torch::Tensor& input,
+                            int64_t rank,
+                            int64_t world_size) {
+  const RankSignals signals = graph_signals(
+      rank_data, partial_pointers, signal_pointers, input, rank, world_size);
   const c10::cuda::CUDAGuard guard(input.device());
   const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   const int32_t packets = static_cast<int32_t>(input.numel() / kPack);
@@ -493,24 +448,16 @@ torch::Tensor tp_all_reduce(const torch::Tensor& rank_data,
                                      static_cast<int32_t>(rank),
                                      packets);
   } else {
-    RankPartials partials{};
-    const int64_t* shard_pointers = partial_pointers.data_ptr<int64_t>();
-    for (int32_t peer = 0; peer < world_size; ++peer) {
-      CHECK(shard_pointers[peer] != 0 && shard_pointers[peer] % 16 == 0);
-      partials.pointers[peer] =
-          reinterpret_cast<__mt_bfloat16*>(shard_pointers[peer]);
-    }
     const int32_t rows = static_cast<int32_t>(input.size(0));
     const int32_t packed_hidden = static_cast<int32_t>(input.size(1) / kPack);
-    reduce_scatter_kernel<4>
-        <<<blocks, 256, 0, stream>>>(RankData{},
-                                     data,
-                                     partials,
-                                     signals,
-                                     signals.pointers[rank],
-                                     static_cast<int32_t>(rank),
-                                     rows,
-                                     packed_hidden);
+    const auto partials = scatter_tp4(data,
+                                      partial_pointers,
+                                      signals,
+                                      rank,
+                                      rows,
+                                      packed_hidden,
+                                      blocks,
+                                      stream);
     gather_kernel<4>
         <<<blocks, 256, 0, stream>>>(partials,
                                      signals,

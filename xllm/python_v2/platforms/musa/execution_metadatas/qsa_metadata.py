@@ -25,8 +25,8 @@ class QsaMetadata:
         return length > budget if self.sparse is None else self.sparse
 
     def prepare_decode(self, attention: PagedAttentionMetadata) -> None:
-        """Build token-level QSA inputs once per forward, inside the captured graph."""
-        if not self.sparse:
+        """Build token-level inputs shared by all sparse decode layers in this forward."""
+        if self.sparse is False:
             return
         attention.graph_scheduler = None
         lengths = attention.kv_seq_lens

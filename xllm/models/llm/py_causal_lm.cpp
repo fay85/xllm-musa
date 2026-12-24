@@ -51,6 +51,7 @@ limitations under the License.
 
 #if defined(USE_MUSA)
 #include "core/framework/parallel_state/musa/dsv41_custom_all_reduce.h"
+#include "core/framework/parallel_state/musa/independent_dp.h"
 #endif
 
 #if defined(USE_NPU)
@@ -635,10 +636,8 @@ py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
   d["device"] = c10::str(device_);
 #if defined(USE_MUSA)
   d["platform"] = Platform::type_str();
-  d["independent_dp"] = parallel_state::supports_independent_dense_dp(
-      context.get_parallel_args(),
-      model_args_.n_routed_experts(),
-      EPLBConfig::get_instance().enable_eplb());
+  d["independent_dp"] =
+      musa::supports_independent_dp(context, context.get_parallel_args());
   d["kv_page_size"] = KVCacheConfig::get_instance().block_size();
   d["kv_cache_dtype"] = KVCacheConfig::get_instance().kv_cache_dtype();
   d["max_seqs_per_batch"] =

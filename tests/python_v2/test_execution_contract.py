@@ -185,7 +185,7 @@ def test_tp_norm_cache_incompatible_capacity_keeps_unfused_path(monkeypatch: pyt
     device = SimpleNamespace(type="musa", index=0)
     group = Mock()
     group.size.return_value = 2
-    cached = SimpleNamespace(hidden=128, max_rows=4, _reduce_inplace=Mock())
+    cached = SimpleNamespace(hidden=128, max_rows=4, _staging_slots=[1, 2], _reduce_inplace=Mock())
     register_reducer = Mock()
     monkeypatch.setattr(all_reduce_norm, "_communicators", {(str(device), group): cached})
     monkeypatch.setattr(all_reduce_norm, "tp_group", lambda device: group)
@@ -194,6 +194,8 @@ def test_tp_norm_cache_incompatible_capacity_keeps_unfused_path(monkeypatch: pyt
     assert all_reduce_norm.get_tp_all_reduce_norm(device, 128, 2, 4) is cached
     assert all_reduce_norm.get_tp_all_reduce_norm(device, 256, 2, 4) is None
     assert all_reduce_norm.get_tp_all_reduce_norm(device, 128, 2, 5) is None
+    cached._staging_slots = []
+    assert all_reduce_norm.get_tp_all_reduce_norm(device, 128, 2, 4) is None
     assert list(all_reduce_norm._communicators.values()) == [cached]
     register_reducer.assert_called_once_with(device, group, cached._reduce_inplace)
 
@@ -986,7 +988,7 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
     communicator.hidden = 16
     communicator.max_rows = 4
     communicator._staging_slot = 0
-    communicator._staging_slots = [torch.zeros(8, dtype=torch.int64) for _ in range(2)]
+    communicator._staging_slots = []
     communicator._partials = torch.zeros(8, dtype=torch.int64)
     communicator._signals = torch.zeros(8, dtype=torch.int64)
     monkeypatch.setattr(communication, "_TP_REDUCERS", {("cpu", group): communicator._reduce_inplace})
@@ -999,8 +1001,15 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
         rank: int,
         world_size: int,
     ) -> torch.Tensor:
-        del rank_data, partials, signals, rank, world_size
+        del rank_data, partials, signals, rank
         out = x.clone()
+        if world_size == 4:
+            if out[:, 5:512].any():
+                out[:, 512:] = out[:, :512].repeat(1, 3)
+            else:
+                out[:, 15:20] = out[:, :5]
+                out[:, 15] += 1
+            return out
         # Simulate rank 1 contribution for shard gather (all ones in cols 0..7) vs argmax.
         if torch.equal(out[:, :8], torch.ones_like(out[:, :8])):
             out[:, 8:] = out[:, :8] + 2
@@ -1047,14 +1056,21 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
             communication.tp_argmax(torch.ones((5, 4), dtype=torch.bfloat16), 2)
 
     communicator.world_size = 4
-    communicator.hidden = 4 * 1024 * 1024
-    communicator.max_rows = 4
+    communicator.hidden = 2048
+    communicator.max_rows = 2049
     group.size.return_value = 4
-    with (
-        all_reduce_norm.prepare_tp_norm_inputs(),
-        pytest.raises(RuntimeError, match="tp_argmax requires IPC TP reduction support"),
-    ):
-        communication.tp_argmax(torch.ones((2, 4), dtype=torch.bfloat16), 4)
+    wide_shard = torch.arange(1, 2050, dtype=torch.bfloat16)[:, None].expand(-1, 512)
+    wide_logits = logits.repeat(1025, 1)[:2049]
+    with all_reduce_norm.prepare_tp_norm_inputs() as registration:
+        communication.all_gather(wide_shard, dim=-1, world_size=4)
+        communication.tp_argmax(wide_logits, 4)
+    all_gather_fallback.reset_mock()
+    with registration.capture():
+        gathered = communication.all_gather(wide_shard, dim=-1, world_size=4)
+        tokens = communication.tp_argmax(wide_logits, 4)
+    torch.testing.assert_close(gathered, wide_shard.repeat(1, 4))
+    torch.testing.assert_close(tokens, 3 * wide_logits.shape[1] + wide_logits.argmax(-1))
+    all_gather_fallback.assert_not_called()
     all_reduce_fallback.assert_not_called()
 
     # 3. Registered reducer returning False must not fall back to dist.all_reduce,

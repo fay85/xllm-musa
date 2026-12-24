@@ -93,6 +93,7 @@ limitations under the License.
 #include "platform/torch_profiler.h"
 #endif
 #if defined(USE_MUSA)
+#include "core/framework/parallel_state/musa/independent_dp.h"
 #include "kernels/musa/musa_ops_api.h"
 #elif defined(USE_CUDA) || defined(USE_DCU)
 #include "kernels/cuda/cuda_ops_api.h"
@@ -1936,17 +1937,15 @@ void WorkerImpl::prepare_dp_ep_padding_on_stream(ModelInputParams& input_params,
 }
 #endif
 
-bool skip_dense_idle_forward(const ParallelArgs& parallel_args,
-                             const ModelArgs& model_args,
-                             bool is_graph_warmup) {
+bool skip_idle_forward(const ParallelArgs& parallel_args,
+                       const ModelContext& context,
+                       bool is_graph_warmup) {
 #if defined(USE_MUSA)
-  return !is_graph_warmup && parallel_state::supports_independent_dense_dp(
-                                 parallel_args,
-                                 model_args.n_routed_experts(),
-                                 EPLBConfig::get_instance().enable_eplb());
+  return !is_graph_warmup &&
+         musa::supports_independent_dp(context, parallel_args);
 #else
   (void)parallel_args;
-  (void)model_args;
+  (void)context;
   (void)is_graph_warmup;
   return false;
 #endif
@@ -2159,10 +2158,8 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
     const bool idle_block_input =
         input_params.meta.num_sequences == 0 && dummy_token_count > 1;
     const ParallelArgs& parallel_args = context_.get_parallel_args();
-    const bool skip_idle =
-        skip_dense_idle_forward(parallel_args,
-                                context_.get_model_args(),
-                                input_params.meta.is_graph_warmup);
+    const bool skip_idle = skip_idle_forward(
+        parallel_args, context_, input_params.meta.is_graph_warmup);
     const bool need_cross_dp_fake_input =
         parallel_args.ep_size() > 1 || !parallel_args.mapping_data().empty() ||
         (parallel_args.dp_size() > 1 && !skip_idle);

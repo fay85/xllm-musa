@@ -458,9 +458,8 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       input.input_params.meta.num_sequences == 0 &&
       (!input.token_ids.defined() || input.token_ids.numel() == 0);
   if (empty_shard &&
-      skip_dense_idle_forward(parallel_args_,
-                              context_.get_model_args(),
-                              input.input_params.meta.is_graph_warmup)) {
+      skip_idle_forward(
+          parallel_args_, context_, input.input_params.meta.is_graph_warmup)) {
     // A skipped forward cannot produce the layer events awaited by PUSH.
     if (layer_synchronizer != nullptr) {
       abort_push();

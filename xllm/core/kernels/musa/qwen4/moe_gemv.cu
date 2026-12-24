@@ -20,7 +20,6 @@ limitations under the License.
 #include <torch_musa/csrc/core/MUSAStream.h>
 
 #include <cstdint>
-#include <cub/block/block_radix_sort.cuh>
 #include <type_traits>
 
 #include "core/kernels/musa/musa_ops_api.h"
@@ -71,6 +70,51 @@ __device__ __forceinline__ bool topk_better(float va,
                                             float vb,
                                             int32_t ib) {
   return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ bool try_bf16_topk8(const float* vals,
+                                               const int32_t* idxs,
+                                               float* top_v,
+                                               int32_t* top_i) {
+  uint32_t keys[8];
+  bool has_nan = false;
+#pragma unroll
+  for (int32_t index = 0; index < 8; ++index) {
+    uint32_t bits = __float_as_uint(vals[index]) >> 16;
+    has_nan |= (bits & 0x7fffu) > 0x7f80u;
+    if (bits == 0x8000u) {
+      bits = 0;
+    }
+    const uint32_t score = bits ^ ((bits & 0x8000u) ? 0xffffu : 0x8000u);
+    keys[index] = (score << 16) | (0xffffu - idxs[index]);
+  }
+  if (__any_sync(0xffffffffu, has_nan)) {
+    return false;
+  }
+#pragma unroll
+  for (int32_t choice = 0; choice < kTopK; ++choice) {
+    uint32_t best = keys[0];
+#pragma unroll
+    for (int32_t index = 1; index < 8; ++index) {
+      best = max(best, keys[index]);
+    }
+#pragma unroll
+    for (int32_t off = kWarpSize / 2; off > 0; off >>= 1) {
+      best = max(best, __shfl_xor_sync(0xffffffffu, best, off, kWarpSize));
+    }
+    top_i[choice] = 0xffffu - (best & 0xffffu);
+    const uint32_t score = best >> 16;
+    const uint32_t bits = score ^ ((score & 0x8000u) ? 0x8000u : 0xffffu);
+    top_v[choice] = __uint_as_float(bits << 16);
+    constexpr uint32_t kNegInfScore = 0xffffu ^ 0xff80u;
+#pragma unroll
+    for (int32_t index = 0; index < 8; ++index) {
+      if (keys[index] == best) {
+        keys[index] = (kNegInfScore << 16) | (0xffffu - idxs[index]);
+      }
+    }
+  }
+  return true;
 }
 
 // Single-CTA warp-per-row softmax + topk=8 + renorm + expert-ID sort for L2
@@ -128,31 +172,38 @@ __global__ void moe_softmax_topk8_kernel(
 
     float top_v[kTopK];
     int32_t top_i[kTopK];
+    bool selected = false;
+    if constexpr (std::is_same_v<logit_t, Bf16>) {
+      selected = try_bf16_topk8(vals, idxs, top_v, top_i);
+    }
+    if (!selected) {
 #pragma unroll
-    for (int32_t k = 0; k < kTopK; ++k) {
-      float best_v = vals[0];
-      int32_t best_i = idxs[0];
+      for (int32_t choice = 0; choice < kTopK; ++choice) {
+        float best_v = vals[0];
+        int32_t best_i = idxs[0];
 #pragma unroll
-      for (int32_t i = 1; i < 8; ++i) {
-        if (topk_better(vals[i], idxs[i], best_v, best_i)) {
-          best_v = vals[i];
-          best_i = idxs[i];
+        for (int32_t index = 1; index < 8; ++index) {
+          if (topk_better(vals[index], idxs[index], best_v, best_i)) {
+            best_v = vals[index];
+            best_i = idxs[index];
+          }
         }
-      }
 #pragma unroll
-      for (int32_t off = kWarpSize / 2; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off, kWarpSize);
-        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off, kWarpSize);
-        if (topk_better(ov, oi, best_v, best_i)) {
-          best_v = ov;
-          best_i = oi;
+        for (int32_t off = kWarpSize / 2; off > 0; off >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, best_v, off, kWarpSize);
+          const int32_t oi =
+              __shfl_xor_sync(0xffffffffu, best_i, off, kWarpSize);
+          if (topk_better(ov, oi, best_v, best_i)) {
+            best_v = ov;
+            best_i = oi;
+          }
         }
+        if ((best_i >> 3) == lane) {
+          vals[best_i & 7] = -INFINITY;
+        }
+        top_v[choice] = best_v;
+        top_i[choice] = best_i;
       }
-      if ((best_i >> 3) == lane) {
-        vals[best_i & 7] = -INFINITY;
-      }
-      top_v[k] = best_v;
-      top_i[k] = best_i;
     }
 
     if (lane == 0) {
@@ -167,11 +218,12 @@ __global__ void moe_softmax_topk8_kernel(
       const float inv_sum = 1.0f / sum_w;
       const int32_t base = warp * kTopK;
 #pragma unroll
-      for (int32_t k = 0; k < kTopK; ++k) {
-        topk_weights[base + k] = w[k] * inv_sum;
-        topk_ids[base + k] = top_i[k];
+      for (int32_t choice = 0; choice < kTopK; ++choice) {
+        topk_weights[base + choice] = w[choice] * inv_sum;
+        topk_ids[base + choice] = top_i[choice];
         if constexpr (kSortAssignments) {
-          s_ids[base + k] = top_i[k];
+          s_ids[base + choice] =
+              (top_i[choice] << kSortedAsgnBits) | (base + choice);
         }
       }
     }
@@ -182,18 +234,13 @@ __global__ void moe_softmax_topk8_kernel(
     const int32_t total_assign = num_tokens * kTopK;
     const int32_t assignment = static_cast<int32_t>(threadIdx.x);
     if (assignment < total_assign) {
-      const int32_t expert = s_ids[assignment];
+      const int32_t key = s_ids[assignment];
       int32_t rank = 0;
-      for (int32_t other = 0; other < total_assign; ++other) {
-        const int32_t other_expert = s_ids[other];
-        if (other_expert < expert ||
-            (other_expert == expert && other < assignment)) {
-          ++rank;
-        }
+#pragma unroll 8
+      for (int32_t other_index = 0; other_index < total_assign; ++other_index) {
+        rank += s_ids[other_index] < key;
       }
-      sorted_assignments[rank] = static_cast<int32_t>(
-          (static_cast<uint32_t>(expert) << kSortedAsgnBits) |
-          static_cast<uint32_t>(assignment));
+      sorted_assignments[rank] = key;
     }
   }
 }
@@ -528,7 +575,7 @@ __global__ void moe_w2_bf16_gemv_kernel(
 }
 
 constexpr int32_t kMaxGemvTokens = 64;
-constexpr int32_t kMaxGemvAssignments = kMaxGemvTokens * kTopK;  // 512
+static_assert(kMaxGemvTokens * kTopK <= kSortedAsgnMask + 1);
 
 template <bool kApplyWeights, bool kFuseShared = false>
 __global__ void moe_route_combine_vec8_kernel(
@@ -994,35 +1041,31 @@ void launch_shared_w2_combine(const torch::Tensor& shared_activated,
 #undef LAUNCH_SHARED_W2_COMBINE
 }
 
-__global__ void __launch_bounds__(128)
+constexpr int32_t kSortWarps = 4;
+constexpr int32_t kSortThreads = kSortWarps * kWarpSize;
+static_assert(kTopK % kSortWarps == 0);
+
+__global__ void __launch_bounds__(kSortThreads)
     moe_sort_assignments_by_expert_kernel(const int32_t* __restrict__ ids,
                                           int32_t* __restrict__ sorted_asgn,
                                           int32_t assignments) {
-  using Sort = cub::BlockRadixSort<int32_t, 128, 4, int32_t>;
-  __shared__ typename Sort::TempStorage temp_storage;
-  int32_t keys[4];
-  int32_t vals[4];
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-#pragma unroll
-  for (int32_t i = 0; i < 4; ++i) {
-    const int32_t idx = tid * 4 + i;
-    if (idx < assignments) {
-      keys[i] = ids[idx];
-      vals[i] = idx;
-    } else {
-      keys[i] = 0x7fffffff;
-      vals[i] = idx;
-    }
+  const int32_t assignment = blockIdx.x * kSortWarps + threadIdx.x / kWarpSize;
+  const int32_t lane = threadIdx.x % kWarpSize;
+  const int32_t expert = ids[assignment];
+  int32_t rank = 0;
+#pragma unroll 4
+  for (int32_t base = 0; base < assignments; base += kWarpSize) {
+    const int32_t other_index = base + lane;
+    const int32_t other =
+        other_index < assignments ? ids[other_index] : INT32_MAX;
+    const bool before =
+        other < expert || (other == expert && other_index < assignment);
+    rank += __popc(__ballot_sync(0xffffffffu, before));
   }
-  Sort(temp_storage).Sort(keys, vals);
-#pragma unroll
-  for (int32_t i = 0; i < 4; ++i) {
-    const int32_t idx = tid * 4 + i;
-    if (idx < assignments) {
-      sorted_asgn[idx] = static_cast<int32_t>(
-          (static_cast<uint32_t>(keys[i]) << kSortedAsgnBits) |
-          static_cast<uint32_t>(vals[i]));
-    }
+  if (lane == 0) {
+    sorted_asgn[rank] = static_cast<int32_t>(
+        (static_cast<uint32_t>(expert) << kSortedAsgnBits) |
+        static_cast<uint32_t>(assignment));
   }
 }
 
@@ -1117,7 +1160,10 @@ torch::Tensor qwen4_moe_gemv(
   if (tokens > 1) {
     sorted_asgn = torch::empty({assignments}, ids.options());
     sorted_asgn_ptr = sorted_asgn.data_ptr<int32_t>();
-    moe_sort_assignments_by_expert_kernel<<<1, 128, 0, stream>>>(
+    moe_sort_assignments_by_expert_kernel<<<assignments / kSortWarps,
+                                            kSortThreads,
+                                            0,
+                                            stream>>>(
         ids.data_ptr<int32_t>(),
         sorted_asgn_ptr,
         static_cast<int32_t>(assignments));

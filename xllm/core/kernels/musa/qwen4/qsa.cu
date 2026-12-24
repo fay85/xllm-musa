@@ -2312,7 +2312,13 @@ torch::Tensor qwen4_qsa_topk_map_slots(
 
 namespace {
 
-constexpr int32_t kFastHistBins = 2048;
+constexpr int32_t kHistBits = 11;
+constexpr int32_t kFastHistBins = 1 << kHistBits;
+constexpr int32_t kBf16LowBits = 15 - kHistBits;
+constexpr int32_t kFloatLowBits = 31 - kHistBits;
+constexpr int32_t kBf16SubBins = 1 << kBf16LowBits;
+constexpr uint32_t kFloatLowMask = (1u << kFloatLowBits) - 1u;
+static_assert(kFastHistBins == 8 * kSelectThreads);
 constexpr int32_t kMaxEqBuf = 1024;
 
 __device__ __forceinline__ float bf16_relu_lo(uint32_t w) {
@@ -2493,14 +2499,14 @@ __global__ void __launch_bounds__(kSelectThreads)
               ++zero_cnt;
             } else {
               q16[p * 2] = static_cast<uint16_t>(u0);
-              atomicAdd(&smem.hist[min(u0 >> 3, 2047u)], 1u);
+              atomicAdd(&smem.hist[u0 >> kBf16LowBits], 1u);
             }
             if (u1 == 0u || (u1 & 0x8000u)) {
               q16[p * 2 + 1] = 0u;
               ++zero_cnt;
             } else {
               q16[p * 2 + 1] = static_cast<uint16_t>(u1);
-              atomicAdd(&smem.hist[min(u1 >> 3, 2047u)], 1u);
+              atomicAdd(&smem.hist[u1 >> kBf16LowBits], 1u);
             }
           }
           reinterpret_cast<uint4*>(smem_scores_u16 + base_k)[0] =
@@ -2536,7 +2542,7 @@ __global__ void __launch_bounds__(kSelectThreads)
             if (!(sv > 0.0f)) {
               ++zero_cnt;
             } else {
-              atomicAdd(&smem.hist[min(__float_as_uint(sv) >> 19, 2047u)], 1u);
+              atomicAdd(&smem.hist[__float_as_uint(sv) >> kFloatLowBits], 1u);
             }
           }
         }
@@ -2551,7 +2557,7 @@ __global__ void __launch_bounds__(kSelectThreads)
           ++zero_cnt;
         } else {
           smem_scores_u16[k] = raw;
-          atomicAdd(&smem.hist[min(u >> 3, 2047u)], 1u);
+          atomicAdd(&smem.hist[u >> kBf16LowBits], 1u);
         }
       } else {
         const float sv =
@@ -2561,7 +2567,7 @@ __global__ void __launch_bounds__(kSelectThreads)
         if (!(sv > 0.0f)) {
           ++zero_cnt;
         } else {
-          atomicAdd(&smem.hist[min(__float_as_uint(sv) >> 19, 2047u)], 1u);
+          atomicAdd(&smem.hist[__float_as_uint(sv) >> kFloatLowBits], 1u);
         }
       }
     }
@@ -2614,7 +2620,7 @@ __global__ void __launch_bounds__(kSelectThreads)
             } else {
               const uint32_t u = __float_as_uint(sv) >> 16;
               q16[j] = static_cast<uint16_t>(u);
-              const uint32_t bin = min(u >> 3, 2047u);
+              const uint32_t bin = u >> kBf16LowBits;
               atomicAdd(&smem.hist[bin], 1u);
             }
           }
@@ -2645,7 +2651,7 @@ __global__ void __launch_bounds__(kSelectThreads)
             if (!(sv > 0.0f)) {
               ++zero_cnt;
             } else {
-              const uint32_t bin = min(__float_as_uint(sv) >> 19, 2047u);
+              const uint32_t bin = __float_as_uint(sv) >> kFloatLowBits;
               atomicAdd(&smem.hist[bin], 1u);
             }
           }
@@ -2683,7 +2689,7 @@ __global__ void __launch_bounds__(kSelectThreads)
             } else {
               const uint32_t u = __float_as_uint(sv) >> 16;
               q16[j] = static_cast<uint16_t>(u);
-              const uint32_t bin = min(u >> 3, 2047u);
+              const uint32_t bin = u >> kBf16LowBits;
               atomicAdd(&smem.hist[bin], 1u);
             }
           }
@@ -2708,7 +2714,7 @@ __global__ void __launch_bounds__(kSelectThreads)
             if (!(sv > 0.0f)) {
               ++zero_cnt;
             } else {
-              const uint32_t bin = min(__float_as_uint(sv) >> 19, 2047u);
+              const uint32_t bin = __float_as_uint(sv) >> kFloatLowBits;
               atomicAdd(&smem.hist[bin], 1u);
             }
           }
@@ -2729,7 +2735,7 @@ __global__ void __launch_bounds__(kSelectThreads)
         } else {
           const uint32_t u = __float_as_uint(sv) >> 16;
           smem_scores_u16[k] = static_cast<uint16_t>(u);
-          const uint32_t bin = min(u >> 3, 2047u);
+          const uint32_t bin = u >> kBf16LowBits;
           atomicAdd(&smem.hist[bin], 1u);
         }
       } else {
@@ -2737,7 +2743,7 @@ __global__ void __launch_bounds__(kSelectThreads)
         if (!(sv > 0.0f)) {
           ++zero_cnt;
         } else {
-          const uint32_t bin = min(__float_as_uint(sv) >> 19, 2047u);
+          const uint32_t bin = __float_as_uint(sv) >> kFloatLowBits;
           atomicAdd(&smem.hist[bin], 1u);
         }
       }
@@ -2757,7 +2763,7 @@ __global__ void __launch_bounds__(kSelectThreads)
   uint32_t local_sum = 0u;
 #pragma unroll
   for (int32_t j = 0; j < 8; ++j) {
-    local_sum += smem.hist[2047 - thread * 8 - j];
+    local_sum += smem.hist[kFastHistBins - 1 - thread * 8 - j];
   }
   uint32_t warp_scan = local_sum;
 #pragma unroll
@@ -2793,7 +2799,7 @@ __global__ void __launch_bounds__(kSelectThreads)
       incl_after >= static_cast<uint32_t>(kTopK)) {
     uint32_t acc = excl_before;
     for (int32_t j = 0; j < 8; ++j) {
-      const int32_t b = 2047 - thread * 8 - j;
+      const int32_t b = kFastHistBins - 1 - thread * 8 - j;
       const uint32_t c = smem.hist[b];
       if (acc + c >= static_cast<uint32_t>(kTopK)) {
         thresh_bin = static_cast<uint32_t>(b);
@@ -2810,6 +2816,22 @@ __global__ void __launch_bounds__(kSelectThreads)
   const int32_t need = kTopK - gt_base;
   const uint32_t lane_mask_lt = (1u << lane) - 1u;
 
+  const auto full_score_key = [&](int32_t group) {
+    if (use_u16_smem) {
+      const auto* dots = raw_dots +
+                         static_cast<int64_t>(row) * kHeads * num_cols + start +
+                         group;
+      float sum = 0.0f;
+#pragma unroll
+      for (int32_t head = 0; head < kHeads; ++head) {
+        sum += fmaxf(__bfloat162float(dots[head * num_cols]), 0.0f);
+      }
+      return __float_as_uint(sum);
+    }
+    const float score = row_scratch[group];
+    return score > 0.0f ? __float_as_uint(score) : 0u;
+  };
+
   // Pass 2: warp-aggregated collection (1 atomicAdd per warp instead of 32).
   for (int32_t k_base = 0; k_base < max_valid; k_base += kSelectThreads) {
     const int32_t k = k_base + thread;
@@ -2820,13 +2842,16 @@ __global__ void __launch_bounds__(kSelectThreads)
       uint32_t bin = 0u;
       if (use_u16_smem) {
         const uint32_t u = static_cast<uint32_t>(smem_scores_u16[k]);
-        bin = min(u >> 3, 2047u);
-        sub_key = u & 7u;
+        bin = u >> kBf16LowBits;
+        if constexpr (SingleHead) {
+          sub_key = u & (kBf16SubBins - 1u);
+        } else if (bin == tb) {
+          sub_key = full_score_key(k) & kFloatLowMask;
+        }
       } else {
-        const float sv = row_scratch[k];
-        const uint32_t key = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
-        bin = min(key >> 19, 2047u);
-        sub_key = key & 0x7ffffu;
+        const uint32_t key = full_score_key(k);
+        bin = key >> kFloatLowBits;
+        sub_key = key & kFloatLowMask;
       }
       is_gt = (bin > tb);
       is_eq = (bin == tb);
@@ -2856,11 +2881,7 @@ __global__ void __launch_bounds__(kSelectThreads)
       wbase = __shfl_sync(0xffffffffu, wbase, leader);
       if (is_eq) {
         const int32_t pos = wbase + __popc(eq_mask & lane_mask_lt);
-        if (tb == 0u) {
-          if (pos < need && gt_base + pos < kTopK) {
-            best_group[gt_base + pos] = k;
-          }
-        } else if (pos < kMaxEqBuf) {
+        if (pos < kMaxEqBuf) {
           eq_keys[pos] = sub_key;
           eq_idx[pos] = k;
         }
@@ -2869,8 +2890,7 @@ __global__ void __launch_bounds__(kSelectThreads)
   }
   __syncthreads();
 
-  // Exact refinement inside threshold bucket (when tb > 0).
-  if (tb > 0u && need > 0) {
+  if (need > 0) {
     const int32_t eq_cnt = eq_pos;
     if (eq_cnt <= need) {
       for (int32_t i = thread; i < eq_cnt; i += kSelectThreads) {
@@ -2879,13 +2899,13 @@ __global__ void __launch_bounds__(kSelectThreads)
         }
       }
       __syncthreads();
-    } else if (use_u16_smem && eq_cnt <= kMaxEqBuf) {
-      __shared__ uint32_t sub_hist_s[8];
+    } else if (SingleHead && use_u16_smem && eq_cnt <= kMaxEqBuf) {
+      __shared__ uint32_t sub_hist_s[kBf16SubBins];
       __shared__ uint32_t sub_tb_s;
       __shared__ int32_t sub_gt_base_s;
       __shared__ int32_t sub_gt_pos_s;
       __shared__ int32_t sub_eq_pos_s;
-      if (thread < 8) {
+      if (thread < kBf16SubBins) {
         sub_hist_s[thread] = 0u;
       }
       if (thread == 0) {
@@ -2901,10 +2921,10 @@ __global__ void __launch_bounds__(kSelectThreads)
       __syncthreads();
       if (thread == 0) {
         int32_t acc = 0;
-        for (int32_t b = 7; b >= 0; --b) {
-          const int32_t c = static_cast<int32_t>(sub_hist_s[b]);
+        for (int32_t bin = kBf16SubBins - 1; bin >= 0; --bin) {
+          const int32_t c = static_cast<int32_t>(sub_hist_s[bin]);
           if (acc + c >= need) {
-            sub_tb_s = static_cast<uint32_t>(b);
+            sub_tb_s = static_cast<uint32_t>(bin);
             sub_gt_base_s = acc;
             break;
           }
@@ -2955,8 +2975,8 @@ __global__ void __launch_bounds__(kSelectThreads)
     } else if (eq_cnt <= kMaxEqBuf) {
       uint32_t rkeys[4];
       int32_t rvals[4];
-      constexpr uint32_t inv_base = 0x7ffffu;
-      constexpr uint32_t inv_pad = 0xfffffu;
+      constexpr uint32_t inv_base = kFloatLowMask;
+      constexpr uint32_t inv_pad = 1u << kFloatLowBits;
 #pragma unroll
       for (int32_t i = 0; i < 4; ++i) {
         const int32_t idx = thread * 4 + i;
@@ -2968,7 +2988,7 @@ __global__ void __launch_bounds__(kSelectThreads)
           rvals[i] = kInvalidGroup;
         }
       }
-      SortEq(smem.sort_eq).Sort(rkeys, rvals, 0, 20);
+      SortEq(smem.sort_eq).Sort(rkeys, rvals, 0, kFloatLowBits + 1);
 #pragma unroll
       for (int32_t i = 0; i < 4; ++i) {
         const int32_t pos = thread * 4 + i;
@@ -2977,13 +2997,13 @@ __global__ void __launch_bounds__(kSelectThreads)
         }
       }
       __syncthreads();
-    } else if (use_u16_smem) {
-      __shared__ uint32_t sub_hist[8];
+    } else if (SingleHead && use_u16_smem) {
+      __shared__ uint32_t sub_hist[kBf16SubBins];
       __shared__ int32_t sub_gt_pos;
       __shared__ int32_t sub_eq_pos;
       __shared__ uint32_t sub_tb;
       __shared__ int32_t sub_gt_base;
-      if (thread < 8) {
+      if (thread < kBf16SubBins) {
         sub_hist[thread] = 0u;
       }
       if (thread == 0) {
@@ -2995,17 +3015,17 @@ __global__ void __launch_bounds__(kSelectThreads)
       __syncthreads();
       for (int32_t k = thread; k < max_valid; k += kSelectThreads) {
         const uint32_t u = static_cast<uint32_t>(smem_scores_u16[k]);
-        if (min(u >> 3, 2047u) == tb) {
-          atomicAdd(&sub_hist[u & 7u], 1u);
+        if ((u >> kBf16LowBits) == tb) {
+          atomicAdd(&sub_hist[u & (kBf16SubBins - 1u)], 1u);
         }
       }
       __syncthreads();
       if (thread == 0) {
         int32_t acc = 0;
-        for (int32_t b = 7; b >= 0; --b) {
-          const int32_t c = static_cast<int32_t>(sub_hist[b]);
+        for (int32_t bin = kBf16SubBins - 1; bin >= 0; --bin) {
+          const int32_t c = static_cast<int32_t>(sub_hist[bin]);
           if (acc + c >= need) {
-            sub_tb = static_cast<uint32_t>(b);
+            sub_tb = static_cast<uint32_t>(bin);
             sub_gt_base = acc;
             break;
           }
@@ -3018,8 +3038,8 @@ __global__ void __launch_bounds__(kSelectThreads)
       const int32_t sneed = need - sgt;
       for (int32_t k = thread; k < max_valid; k += kSelectThreads) {
         const uint32_t u = static_cast<uint32_t>(smem_scores_u16[k]);
-        if (min(u >> 3, 2047u) == tb) {
-          const uint32_t sb = u & 7u;
+        if ((u >> kBf16LowBits) == tb) {
+          const uint32_t sb = u & (kBf16SubBins - 1u);
           if (sb > stb) {
             const int32_t p = atomicAdd(&sub_gt_pos, 1);
             if (gt_base + p < kTopK) {
@@ -3044,8 +3064,8 @@ __global__ void __launch_bounds__(kSelectThreads)
       __shared__ int32_t f_gt_pos;
       __shared__ int32_t f_eq_pos;
       if (thread == 0) {
-        f_prefix = tb << 19;
-        f_mask = 0xfff80000u;
+        f_prefix = tb << kFloatLowBits;
+        f_mask = ~kFloatLowMask;
         f_rem = need;
         f_gt = 0;
         f_done = 0;
@@ -3053,7 +3073,7 @@ __global__ void __launch_bounds__(kSelectThreads)
         f_eq_pos = 0;
       }
       __syncthreads();
-      const int32_t shifts[3] = {11, 3, 0};
+      const int32_t shifts[3] = {kFloatLowBits - 8, kFloatLowBits - 16, 0};
       for (int32_t pass = 0; pass < 3; ++pass) {
         if (f_done) {
           break;
@@ -3064,8 +3084,7 @@ __global__ void __launch_bounds__(kSelectThreads)
         const uint32_t cp = f_prefix;
         const uint32_t cm = f_mask;
         for (int32_t k = thread; k < max_valid; k += kSelectThreads) {
-          const float sv = row_scratch[k];
-          const uint32_t key = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
+          const uint32_t key = full_score_key(k);
           if ((key & cm) == cp) {
             atomicAdd(&f_hist[(key >> sh) & 0xffu], 1u);
           }
@@ -3086,9 +3105,8 @@ __global__ void __launch_bounds__(kSelectThreads)
       const int32_t f_gt_base = gt_base + f_gt;
       const int32_t f_eq_need = f_rem;
       for (int32_t k = thread; k < max_valid; k += kSelectThreads) {
-        const float sv = row_scratch[k];
-        const uint32_t key = (sv > 0.0f) ? __float_as_uint(sv) : 0u;
-        if (min(key >> 19, 2047u) == tb) {
+        const uint32_t key = full_score_key(k);
+        if ((key >> kFloatLowBits) == tb) {
           const uint32_t masked = key & fm;
           if (masked > fp) {
             const int32_t p = atomicAdd(&f_gt_pos, 1);

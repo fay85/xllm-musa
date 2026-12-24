@@ -104,6 +104,11 @@ void register_qwen4_def(torch::Library& registry) {
       "qwen4_hc_combine(Tensor streams, Tensor block_output, Tensor? "
       "injection) -> Tensor");
   registry.def(
+      "tp_all_reduce_qwen4_hc_norm(Tensor rank_data, Tensor partial_pointers, "
+      "Tensor signal_pointers, Tensor input, Tensor streams, Tensor injection, "
+      "Tensor weight, int rank, int world_size, float eps) -> (Tensor, "
+      "Tensor)");
+  registry.def(
       "qwen4_hc_combine_and_norm(Tensor streams, Tensor block_output, Tensor? "
       "injection, Tensor norm_weight, float eps) -> (Tensor, Tensor)");
   registry.def(
@@ -236,6 +241,8 @@ void register_qwen4_impl(torch::Library& registry) {
   registry.impl("qwen4_hc_grouped_gemma_rms_norm",
                 TORCH_FN(qwen4_hc_grouped_gemma_rms_norm));
   registry.impl("qwen4_hc_combine", TORCH_FN(qwen4_hc_combine));
+  registry.impl("tp_all_reduce_qwen4_hc_norm",
+                TORCH_FN(tp_all_reduce_qwen4_hc_norm));
   registry.impl("qwen4_hc_combine_and_norm",
                 TORCH_FN(qwen4_hc_combine_and_norm));
   registry.impl("qwen4_hc_split_silu_scale",

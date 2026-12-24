@@ -136,6 +136,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   skinny_gemm.cuh
   musa_device_utils.h
   musa_kernel_utils.h
+  all_reduce_common.cuh
   all_reduce_norm.h
   mrope.h
   llm_decode_metadata_update.h
@@ -175,6 +176,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   qwen4/moe_gemv.cu
   qwen4/qsa.cu
   qwen4/hc.cu
+  qwen4/hc_all_reduce.cu
   qwen4/ple.cu
   qwen4/moe.cu
   qwen4/attention.cu

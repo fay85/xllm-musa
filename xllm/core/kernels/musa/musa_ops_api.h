@@ -126,6 +126,18 @@ torch::Tensor qwen4_hc_combine(const torch::Tensor& streams,
                                const torch::Tensor& block_output,
                                const std::optional<torch::Tensor>& injection);
 
+std::tuple<torch::Tensor, torch::Tensor> tp_all_reduce_qwen4_hc_norm(
+    const torch::Tensor& rank_data,
+    const torch::Tensor& partial_pointers,
+    const torch::Tensor& signal_pointers,
+    const torch::Tensor& input,
+    const torch::Tensor& streams,
+    const torch::Tensor& injection,
+    const torch::Tensor& weight,
+    int64_t rank,
+    int64_t world_size,
+    double eps);
+
 std::tuple<torch::Tensor, torch::Tensor> qwen4_hc_combine_and_norm(
     const torch::Tensor& streams,
     const torch::Tensor& block_output,

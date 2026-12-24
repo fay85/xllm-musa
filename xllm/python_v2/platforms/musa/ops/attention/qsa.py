@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import nn
@@ -23,11 +23,11 @@ def _supports_final_qsa_keys(cfg) -> bool:
 
 
 def supports_sparse_qsa_decode(cfg, device: torch.device, dtype: torch.dtype) -> bool:
+    heads, kv_heads = cfg.head_split()
     return (
         device.type == "musa"
         and dtype == torch.bfloat16
-        and cfg.n_heads // cfg.n_kv_heads <= 16
-        and cfg.tp_size == 1
+        and heads <= 16 * kv_heads
         and cfg.indexer_n_heads == 4
         and cfg.head_dim == 256
         and cfg.indexer_budget == 2048
@@ -58,6 +58,10 @@ def hybrid_qsa_prefill(
     assert table is not None
     key_cache, value_cache = metadata.caches[layer_id]
     keys, values = key_cache.flatten(0, 1), value_cache.flatten(0, 1)
+    use_aot = query.size(1) == 16 and keys.size(1) == 2 and hasattr(torch.ops.xllm_ops, "qwen4_qsa_prefill")
+    if not use_aot:
+        from mate.qsa_interface import qsa_sparse_attention
+
     output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
     start = 0
     host_lengths = metadata.resolve_kv_lengths()
@@ -66,7 +70,10 @@ def hybrid_qsa_prefill(
         dense = min(width, max(0, budget - prefix))
         if dense:
             rows = slice(start, start + dense)
-            boundaries = torch.tensor([0, dense], device=query.device, dtype=torch.int32)
+            boundary_key = ("qsa_dense", dense)
+            if boundary_key not in metadata.schedulers:
+                metadata.schedulers[boundary_key] = torch.tensor([0, dense], device=query.device, dtype=torch.int32)
+            boundaries = metadata.schedulers[boundary_key]
             if prefix == 0:
                 output[rows] = fa3_kernels.packed_prefill_attention(
                     query[rows], key[rows], value[rows], boundaries, dense, scale, True
@@ -99,7 +106,12 @@ def hybrid_qsa_prefill(
                 lengths,
                 lengths // ratio,
             )
-            torch.ops.xllm_ops.qwen4_qsa_prefill(query[rows].contiguous(), keys, values, slots, output[rows])
+            if use_aot:
+                torch.ops.xllm_ops.qwen4_qsa_prefill(query[rows].contiguous(), keys, values, slots, output[rows])
+            else:
+                qsa_sparse_attention(
+                    query[rows].contiguous(), keys, values, selected_kv_indices=slots, scale=scale, out=output[rows]
+                )
         start += width
     return output
 
@@ -110,7 +122,6 @@ class QsaProjection:
     index_cache: torch.Tensor
     pooled: bool
     final: bool
-    single_token: bool
 
 
 class QsaIndexer(nn.Module):
@@ -250,11 +261,10 @@ class QsaIndexer(nn.Module):
         ratio = cfg.indexer_compress_ratio
         use_pooled_index = raw.device.type == "musa" and index_cache.size(1) % ratio == 0
         use_final_index = use_pooled_index and _supports_final_qsa_keys(cfg)
-        single_token = all(width == 1 for width in meta.query_lengths)
         if raw.device.type == "musa":
             from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import store_paged_index_cache
 
-            independent = single_token and not qsa.may_share_request
+            independent = not qsa.may_share_request and meta.max_query_len == 1
             if not use_final_index or not independent:
                 store_paged_index_cache(
                     meta.slot_mapping,
@@ -280,14 +290,14 @@ class QsaIndexer(nn.Module):
             index_cache.view(-1, dim).index_copy_(0, meta.slot_mapping[active].long(), raw[active])
         if not qsa.requires_sparse(meta.max_seq_len, cfg.indexer_budget):
             return None
-        return QsaProjection(projected, index_cache, use_pooled_index, use_final_index, single_token)
+        return QsaProjection(projected, index_cache, use_pooled_index, use_final_index)
 
     def forward(
         self,
         positions: torch.Tensor,
         meta: PagedAttentionMetadata,
         projection: QsaProjection,
-        complete: torch.Tensor | None,
+        qsa: QsaMetadata,
         qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         *,
         kv_cache_written: bool = False,
@@ -300,16 +310,18 @@ class QsaIndexer(nn.Module):
         if not kv_cache_written:
             reshape_paged_cache(meta.slot_mapping, key, value, keys, values)
         if (
-            complete is None
+            qsa.complete is None
             and not meta.is_prefill
-            and projection.single_token
             and positions.ndim == 1
             and meta.block_table is not None
             and projection.final
+            and all(width == meta.max_query_len for width in meta.query_lengths)
             and supports_sparse_qsa_decode(cfg, projected.device, projected.dtype)
         ):
-            complete = torch.div(meta.kv_seq_lens, ratio, rounding_mode="floor")
-        if complete is not None:
+            qsa.prepare_decode(meta)
+        if qsa.complete is not None:
+            if qsa.row_lengths is not None:
+                meta = replace(meta, kv_seq_lens=qsa.row_lengths, block_table=qsa.row_table)
             index_query = torch.ops.xllm_ops.qwen4_qsa_index_q_norm_rope(
                 projected[:, :-dim].view(-1, cfg.indexer_n_heads, dim),
                 self.q_layernorm.weight,
@@ -321,19 +333,16 @@ class QsaIndexer(nn.Module):
                 0,
                 False,
             )
-            return self._sparse_decode(query, index_query, index_cache, meta, complete, gate)
+            return self._sparse_decode(query, index_query, index_cache, meta, qsa.complete, gate)
         index_query = self.index_rotary(
             positions, self.q_layernorm(projected[:, :-dim].contiguous().view(-1, cfg.indexer_n_heads, dim))
         )
         if meta.is_prefill and projection.final and meta.block_table is not None:
             if (
                 supports_sparse_qsa_decode(cfg, query.device, query.dtype)
-                and query.shape[1:] == (16, 256)
-                and keys.shape[2:] == (2, 256)
                 and keys.dtype == values.dtype == query.dtype
                 and keys.is_contiguous()
                 and values.is_contiguous()
-                and hasattr(torch.ops.xllm_ops, "qwen4_qsa_prefill")
             ):
                 output = hybrid_qsa_prefill(
                     query,

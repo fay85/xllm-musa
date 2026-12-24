@@ -19,6 +19,7 @@ from torch import nn
 
 from xllm.python_v2.model_executor.forward_context import get_execution_context, record_layer_event, wait_for_layer_load
 from xllm.python_v2.model_executor.model_input import ModelInput
+from xllm.python_v2.model_executor.runner import RunnerConfig
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.utils.utils import merge_text_config
 
@@ -29,6 +30,7 @@ from ..execution_metadatas.qsa_metadata import QsaMetadata
 from ..ops.attention.gdn import Qwen4GatedDeltaNet
 from ..ops.attention.qsa import QsaIndexer, supports_sparse_qsa_decode
 from ..ops.cache import Qwen4LayerCache
+from ..ops.distributed.all_reduce_norm import get_tp_all_reduce_norm, tp_graph_rows
 from ..ops.embedding import HiddenParallelEmbedding
 from ..ops.hyper_connection import HyperConnection
 from ..ops.ple import PLE
@@ -139,9 +141,7 @@ class Qwen4Attention(Qwen3_5Attention):
         if projection is None:
             return super().forward(positions, hidden)
         qkv, kv_cache_written = self._project_sparse_qkv(positions, hidden, meta)
-        if qsa.row_lengths is not None:
-            meta = replace(meta, kv_seq_lens=qsa.row_lengths, block_table=qsa.row_table)
-        output = self.indexer(positions, meta, projection, qsa.complete, qkv, kv_cache_written=kv_cache_written)
+        output = self.indexer(positions, meta, projection, qsa, qkv, kv_cache_written=kv_cache_written)
         return self.o_proj(output.flatten(1))
 
 
@@ -213,7 +213,7 @@ class Qwen4Model(Qwen3_5Model):
         self, input_ids: torch.Tensor, positions: torch.Tensor, streams: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         qsa = get_execution_context(QsaMetadata)
-        if qsa is not None:
+        if qsa is not None and qsa.sparse:
             qsa.prepare_decode(get_execution_context(PagedAttentionMetadata))
         if streams.device.type == "musa" and streams.size(0) <= 32:
             streams = streams.contiguous()
@@ -303,8 +303,25 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
     model_class = Qwen4Model
     layer_cache_type = Qwen4LayerCache
 
-    def initialize_tp_norm(self, config):
-        return None
+    def initialize_tp_norm(self, config: RunnerConfig) -> None:
+        if not config.enable_graph or self.cfg.tp_size == 1:
+            return
+        communicator = get_tp_all_reduce_norm(
+            self.device, self.cfg.hidden_size, self.cfg.tp_size, tp_graph_rows(config), eager_staging=False
+        )
+        if communicator is None:
+            return
+        for layer in self.model.layers:
+            layer.mlp.tp_norm = communicator
+            projection = layer.self_attn.o_proj if hasattr(layer, "self_attn") else layer.linear_attn.out_proj
+            if (
+                self.dtype == torch.bfloat16
+                and self.cfg.hidden_size == 2048
+                and self.cfg.hc_count == 4
+                and projection.bias is None
+            ):
+                projection.reduce_results = False
+                layer.mlp_hyper_connection.tp_norm = communicator
 
     def supports_unscaled_fp8_kv_cache(self) -> bool:
         return False
@@ -345,7 +362,6 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
         return (
             inputs.positions.ndim == 1
             and int(self._warmup_config.get("kv_page_size", 128)) % self.cfg.indexer_compress_ratio == 0
-            and (inputs.dp_context is None or len(inputs.dp_context.token_counts) == 1)
             and self.cfg.max_position_embeddings > self.cfg.indexer_budget
             and supports_sparse_qsa_decode(self.cfg, self.device, self.dtype)
         )

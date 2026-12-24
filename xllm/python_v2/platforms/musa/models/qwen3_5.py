@@ -43,7 +43,11 @@ from xllm.python_v2.platforms.musa.ops.attention.fa3_fp8_gate_quant import (
 )
 from xllm.python_v2.platforms.musa.ops.attention.gdn import Qwen3_5GatedDeltaNet
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
-from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import MusaAllReduceNorm, get_tp_all_reduce_norm
+from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import (
+    MusaAllReduceNorm,
+    get_tp_all_reduce_norm,
+    tp_communicator_rows,
+)
 from xllm.python_v2.platforms.musa.ops.distributed.pcp_exchange import PcpExchange
 from xllm.python_v2.platforms.musa.ops.embedding import HiddenParallelEmbedding
 from xllm.python_v2.platforms.musa.ops.fp8_linear import (
@@ -1321,13 +1325,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
     def initialize_tp_norm(self, config: RunnerConfig) -> None:
         if self.cfg.attention_bias:
             return
-        max_rows = max(
-            (
-                int(config.model_config.get("max_tokens_per_batch", 2048)),
-                config.max_seqs_per_batch * config.query_width,
-                *config.graph_capture_sizes,
-            )
-        )
+        max_rows = tp_communicator_rows(config)
         communicator = get_tp_all_reduce_norm(self.device, self.cfg.hidden_size, self.cfg.tp_size, max_rows)
         if communicator is None:
             return

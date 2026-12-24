@@ -4,6 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .distributed.all_reduce_norm import MusaAllReduceNorm
 from .linear import ColumnParallelLinear
 from .normalization import GemmaRMSNorm, grouped_norm, supports_fused_grouped_norm
 
@@ -13,6 +14,7 @@ class HyperConnection(nn.Module):
         super().__init__()
         width = cfg.hc_count * cfg.hidden_size
         self.hc_norm = GemmaRMSNorm(width, cfg.rms_norm_eps, dtype, device)
+        self.tp_norm: MusaAllReduceNorm | None = None
         self.lowrank = cfg.hc_lowrank
         self.inject_channels = 0 if final else cfg.hc_count
         channels = self.lowrank + self.inject_channels
@@ -24,15 +26,35 @@ class HyperConnection(nn.Module):
     def forward(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         return self._mix(streams, grouped_norm(streams, self.hc_norm).flatten(1))
 
+    def combine_and_norm(
+        self, streams: torch.Tensor, output: torch.Tensor, inject: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        weight, eps = self.hc_norm.weight, self.hc_norm.eps
+        if self.tp_norm is not None:
+            inputs = self.tp_norm.capture_reduce_inputs(output)
+            if inputs is not None:
+                return torch.ops.xllm_ops.tp_all_reduce_qwen4_hc_norm(
+                    *inputs,
+                    output,
+                    streams.contiguous(),
+                    inject.contiguous(),
+                    weight,
+                    self.tp_norm.rank,
+                    self.tp_norm.world_size,
+                    eps,
+                )
+            output = self.tp_norm.reduce(output)
+        return torch.ops.xllm_ops.qwen4_hc_combine_and_norm(streams, output, inject, weight, eps)
+
     def combine_and_mix(
         self, streams: torch.Tensor, output: torch.Tensor, inject: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if _supports_native_hc(streams):
-            streams, normed = torch.ops.xllm_ops.qwen4_hc_combine_and_norm(
-                streams, output, inject, self.hc_norm.weight, self.hc_norm.eps
-            )
+            streams, normed = self.combine_and_norm(streams, output, inject)
             mixed, next_inject = self._mix(streams, normed)
         else:
+            if self.tp_norm is not None:
+                output = self.tp_norm.reduce(output)
             streams = self.combine(streams, output, inject)
             mixed, next_inject = self(streams)
         return streams, mixed, next_inject

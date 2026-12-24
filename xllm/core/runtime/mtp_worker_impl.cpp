@@ -693,9 +693,8 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
     const ForwardInput& input) {
   const bool use_prelaunched_first_draft = reuse_prelaunched_first_draft(input);
   flush_pending_target_context();
-  if (skip_dense_idle_forward(parallel_args_,
-                              context_.get_model_args(),
-                              input.input_params.meta.is_graph_warmup) &&
+  if (skip_idle_forward(
+          parallel_args_, context_, input.input_params.meta.is_graph_warmup) &&
       input.transfer_kv_infos.empty()) {
     drain_pending_draft_contexts();
     ForwardOutput output;
@@ -2330,8 +2329,7 @@ parallel_state::GatherAsyncCtx MTPWorkerImpl::launch_draft_counts(
     bool warmup) const {
   const auto& draft = draft_impl_->get_parallel_args();
   if (draft_impl_->get_options().enable_graph() || draft.dp_size() == 1 ||
-      skip_dense_idle_forward(
-          parallel_args_, context_.get_model_args(), warmup)) {
+      skip_idle_forward(parallel_args_, context_, warmup)) {
     return {};
   }
   c10::StreamGuard guard = compute_stream_->set_stream_guard();

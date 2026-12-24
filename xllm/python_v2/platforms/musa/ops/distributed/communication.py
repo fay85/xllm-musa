@@ -182,18 +182,22 @@ def _try_ipc_tp_reduce(
 ) -> bool:
     capturing = _is_graph_capturing(buf.device)
     warmup = _is_graph_warmup()
-    if not _supports_ipc_tp_reduce(communicator, buf, world_size=world_size):
-        if capturing or warmup:
-            raise RuntimeError(
-                f"MUSA {op_name} requires IPC TP reduction support before graph capture: "
-                f"shape={tuple(buf.shape)}, dtype={buf.dtype}, world_size={world_size}"
-            )
-        return False
-    if reducer(buf):
-        return True
-    if capturing:
-        raise RuntimeError(f"MUSA {op_name} IPC TP reducer rejected call during graph capture")
-    return False
+    limit = getattr(communicator, "graph_reduce_rows", communicator.max_rows)
+    chunks = buf.split(limit) if (capturing or warmup) and 0 < limit < buf.size(0) <= communicator.max_rows else (buf,)
+    reduced = True
+    for chunk in chunks:
+        if not _supports_ipc_tp_reduce(communicator, chunk, world_size=world_size):
+            if capturing or warmup:
+                raise RuntimeError(
+                    f"MUSA {op_name} requires IPC TP reduction support before graph capture: "
+                    f"shape={tuple(buf.shape)}, dtype={buf.dtype}, world_size={world_size}"
+                )
+            return False
+        if not reducer(chunk):
+            if capturing:
+                raise RuntimeError(f"MUSA {op_name} IPC TP reducer rejected call during graph capture")
+            reduced = False
+    return reduced
 
 
 def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tensor:

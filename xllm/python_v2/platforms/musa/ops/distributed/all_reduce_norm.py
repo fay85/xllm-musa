@@ -25,19 +25,37 @@ import ctypes
 import socket
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 import torch
 import torch.distributed as dist
 
 from scripts.logger import logger
 
-from .communication import register_tp_reducer, tp_group
+from .communication import register_tp_reducer, tp_all_reduce, tp_group
 
-# Must match kMaxRanks in xllm/core/kernels/musa/all_reduce_norm.cu.
+if TYPE_CHECKING:
+    from xllm.python_v2.model_executor.runner import RunnerConfig
+
+# Must match kMaxRanks in xllm/core/kernels/musa/all_reduce_common.cuh.
 _MAX_TP_RANKS = 8
 _MAX_TP4_GRAPH_REDUCE_BYTES = 8 * 1024 * 1024
 _communicators: dict[tuple[str, dist.ProcessGroup], MusaAllReduceNorm] = {}
+
+
+def tp_communicator_rows(config: RunnerConfig) -> int:
+    return max(
+        int(config.model_config.get("max_tokens_per_batch", 2048)),
+        config.max_seqs_per_batch * config.query_width,
+        *config.graph_capture_sizes,
+    )
+
+
+def tp_graph_rows(config: RunnerConfig) -> int:
+    rows = max(config.graph_capture_sizes, default=config.max_seqs_per_batch * config.query_width)
+    if config.model_config.get("is_draft_engine", False):
+        rows *= int(config.model_config.get("num_draft_steps", 1)) + 1
+    return rows
 
 
 def _pad_rank_pointers(pointers: list[int]) -> list[int]:
@@ -153,7 +171,14 @@ class _MusaIpcCommunicator:
 
 class MusaAllReduceNorm(_MusaIpcCommunicator):
     def __init__(
-        self, device: torch.device, group: dist.ProcessGroup, host_group: dist.ProcessGroup, hidden: int, max_rows: int
+        self,
+        device: torch.device,
+        group: dist.ProcessGroup,
+        host_group: dist.ProcessGroup,
+        hidden: int,
+        max_rows: int,
+        *,
+        eager_staging: bool = True,
     ) -> None:
         if max_rows <= 0:
             raise ValueError("MUSA TP normalization row capacity must be positive")
@@ -164,16 +189,19 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             # IPC allocations must bind the model device on embedded worker threads.
             with torch.musa.device(self.device):
                 self._signals = self._shared_buffer(torch.ops.xllm_ops.tp_norm_signal_size())
-                # Dual ping-pong staging buffers make skip_end_barrier=True race-free in eager
-                # mode: while peers may not have crossed the previous barrier yet, the next
-                # projection writes into the alternate slot before waiting at its start barrier.
-                self._staging_slots = [
-                    self._shared_buffer(max_rows * hidden * 2),
-                    self._shared_buffer(max_rows * hidden * 2),
-                ]
+                self._staging_slots: list[torch.Tensor] = []
+                if eager_staging:
+                    # Dual ping-pong staging buffers make skip_end_barrier=True race-free in eager
+                    # mode: while peers may not have crossed the previous barrier yet, the next
+                    # projection writes into the alternate slot before waiting at its start barrier.
+                    self._staging_slots = [
+                        self._shared_buffer(max_rows * hidden * 2),
+                        self._shared_buffer(max_rows * hidden * 2),
+                    ]
                 self._staging_slot = 0
                 # TP4 stores the complete FP32 reduction at the existing BF16 rounding boundary.
-                shard_rows = (max_rows + self.world_size - 1) // self.world_size
+                partial_rows = max_rows if eager_staging else self.graph_reduce_rows
+                shard_rows = (partial_rows + self.world_size - 1) // self.world_size
                 self._partials = (
                     self._shared_buffer(shard_rows * hidden * 2)
                     if self.world_size == 4
@@ -204,8 +232,7 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
         Captured GEMMs keep their graph-pool outputs and registered addresses.
         The reduction's start barriers across ping-pong slots protect reuse.
         """
-        registration = _graph_input_registration.get()
-        if not 0 < rows <= self.max_rows or (registration is not None and registration.capturing):
+        if not self._input_buffers or not 0 < rows <= self.max_rows or is_graph_capture_active():
             return None
         return self._input_buffers[self._staging_slot][:rows]
 
@@ -220,35 +247,53 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
             and x.data_ptr() % 16 == 0
         )
 
+    @property
+    def graph_reduce_rows(self) -> int:
+        if self.world_size == 4:
+            return min(self.max_rows, _MAX_TP4_GRAPH_REDUCE_BYTES // (self.hidden * torch.bfloat16.itemsize))
+        return self.max_rows
+
     def can_reduce_in_graph(self, x: torch.Tensor) -> bool:
-        return (
-            _graph_input_registration.get() is not None
-            and self.can_fuse(x)
-            and not (self.world_size == 4 and x.numel() * x.element_size() > _MAX_TP4_GRAPH_REDUCE_BYTES)
-        )
+        return _graph_input_registration.get() is not None and self.can_fuse(x) and x.shape[0] <= self.graph_reduce_rows
+
+    def capture_reduce_inputs(self, value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        registration = _graph_input_registration.get()
+        if registration is None or not registration.capturing or not self.can_reduce_in_graph(value):
+            return None
+        return registration.record(self, value), self._partials, self._signals
+
+    def _reduce_registered(self, value: torch.Tensor) -> torch.Tensor | None:
+        inputs = self.capture_reduce_inputs(value)
+        if inputs is None:
+            return None
+        return torch.ops.xllm_ops.tp_all_reduce(*inputs, value, self.rank, self.world_size)
 
     def _reduce_inplace(self, x: torch.Tensor) -> bool:
         registration = _graph_input_registration.get()
-        if registration is None or not self.can_reduce_in_graph(x):
+        if registration is None:
             return False
-        rank_data = registration.record(self, x)
         if not registration.capturing:
+            if self.can_reduce_in_graph(x):
+                registration.record_warmup(self, x)
             return False
-        output = torch.ops.xllm_ops.tp_all_reduce(
-            rank_data,
-            self._partials,
-            self._signals,
-            x,
-            self.rank,
-            self.world_size,
-        )
+        output = self._reduce_registered(x)
+        if output is None:
+            return False
         # Peer reads finish before any rank overwrites its original input.
         if output.data_ptr() != x.data_ptr():
             x.copy_(output)
         return True
 
+    def reduce(self, value: torch.Tensor) -> torch.Tensor:
+        """Consume a local projection without copying a separate graph result back."""
+        output = self._reduce_registered(value)
+        if output is not None:
+            return output
+        tp_all_reduce(value)
+        return value
+
     def _validate_inputs(self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor) -> None:
-        if not self.can_fuse(x) or residual.shape != x.shape or not residual.is_contiguous():
+        if not self._staging_slots or not self.can_fuse(x) or residual.shape != x.shape or not residual.is_contiguous():
             raise ValueError("MUSA fused TP normalization received unsupported inputs")
         if residual.dtype != x.dtype or residual.device != x.device or weight.shape != (self.hidden,):
             raise ValueError("MUSA fused TP normalization requires matching residual and weight")
@@ -352,9 +397,12 @@ class _GraphInputRegistration:
     def capturing(self) -> bool:
         return self._capturing
 
+    def record_warmup(self, communicator: MusaAllReduceNorm, x: torch.Tensor) -> None:
+        self._shapes.setdefault(communicator, []).append(tuple(x.shape))
+
     def record(self, communicator: MusaAllReduceNorm, x: torch.Tensor) -> torch.Tensor:
         if not self._capturing:
-            self._shapes.setdefault(communicator, []).append(tuple(x.shape))
+            self.record_warmup(communicator, x)
             return communicator._staging
         inputs = self._inputs.setdefault(communicator, [])
         shapes = self._shapes.get(communicator, ())
@@ -435,7 +483,9 @@ def prepare_tp_norm_inputs() -> Iterator[_GraphInputRegistration]:
         _graph_input_registration.reset(token)
 
 
-def get_tp_all_reduce_norm(device: torch.device, hidden: int, tp_size: int, max_rows: int) -> MusaAllReduceNorm | None:
+def get_tp_all_reduce_norm(
+    device: torch.device, hidden: int, tp_size: int, max_rows: int, *, eager_staging: bool = True
+) -> MusaAllReduceNorm | None:
     if device.type != "musa" or tp_size not in (2, 4) or not 0 < hidden <= 8192 or hidden % 8:
         return None
     if max_rows <= 0:
@@ -455,7 +505,9 @@ def get_tp_all_reduce_norm(device: torch.device, hidden: int, tp_size: int, max_
             with torch.inference_mode(False):
                 dist.all_gather_object(hosts, socket.gethostname(), group=host_group)
             communicator = (
-                MusaAllReduceNorm(device, group, host_group, hidden, max_rows) if len(set(hosts)) == 1 else None
+                MusaAllReduceNorm(device, group, host_group, hidden, max_rows, eager_staging=eager_staging)
+                if len(set(hosts)) == 1
+                else None
             )
         except Exception:
             try:
@@ -469,6 +521,8 @@ def get_tp_all_reduce_norm(device: torch.device, hidden: int, tp_size: int, max_
         _communicators[key] = communicator
     communicator = _communicators[key]
     if communicator.hidden != hidden or communicator.max_rows < max_rows:
+        return None
+    if eager_staging and not communicator._staging_slots:
         return None
     register_tp_reducer(device, group, communicator._reduce_inplace)
     return communicator

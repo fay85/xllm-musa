@@ -22,6 +22,7 @@ import torch
 
 from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
 from xllm.python_v2.model_executor.input_batch import InputBatch
+from xllm.python_v2.model_executor.model_input import DpExecutionContext, ModelInput
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
     MtpDraftMetadata,
@@ -33,7 +34,8 @@ from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata 
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import QsaMetadata, QsaMetadataBuilder
 from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config, Qwen4Model
-from xllm.python_v2.platforms.musa.ops.attention.qsa import QsaIndexer
+from xllm.python_v2.platforms.musa.models.speculative.qwen4_mtp import Qwen4MtpForCausalLM
+from xllm.python_v2.platforms.musa.ops.attention.qsa import QsaIndexer, hybrid_qsa_prefill
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, Qwen4LayerCache
 from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
 
@@ -135,6 +137,40 @@ def test_mtp_graph_keeps_a_scheduler_for_each_later_step() -> None:
     assert captured.draft_step_schedulers[1].tolist() == [11, 1]
 
 
+def test_qwen4_tp_draft_selects_sparse_graph_with_idle_dp_peer() -> None:
+    if not hasattr(torch, "musa") or not torch.musa.is_available():
+        pytest.skip("MUSA device required")
+    pytest.importorskip("xllm_export")
+    model = Qwen4MtpForCausalLM(
+        {
+            "device": "musa:0",
+            "dtype": "bfloat16",
+            "hidden_size": 256,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "num_experts": 8,
+            "vocab_size": 128,
+            "max_position_embeddings": 4096,
+            "tp_size": 2,
+            "dp_size": 2,
+        }
+    )
+    lengths = (2044, 2045, 2046, 2047)
+    batch = _batch(MtpDraftMetadata(torch.tensor([3]), 3), lengths)
+    inputs = ModelInput(
+        batch.input_ids,
+        batch.positions,
+        batch,
+        metadata=_view(lengths),
+        dp_context=DpExecutionContext((4, 0), (True, False)),
+    )
+    assert model.graph_warmup_variants(inputs) == (0, 1)
+    assert model.can_execute_graph(inputs) and model.graph_variant(inputs) == 1
+    single = replace(inputs, input_batch=replace(batch, sampling=None))
+    assert model.can_execute_graph(single) and model.graph_variant(single) == 0
+
+
 def _qsa_indexer(device: torch.device, dtype: torch.dtype) -> QsaIndexer:
     cfg = Qwen4Config(
         hidden_size=128,
@@ -176,10 +212,10 @@ def test_qsa_recursive_decode_uses_selected_lengths_across_sparse_boundary() -> 
     qsa = QsaMetadata({0: torch.zeros(34, 128, 1, 128)}, 4)
     projection = indexer.update_cache(torch.zeros(2, 128), meta, qsa)
     query = torch.zeros(2, 1, 256)
-    output = indexer(lengths - 1, meta, projection, None, (query, query, torch.ones_like(query), query))
+    output = indexer(lengths - 1, meta, projection, qsa, (query, query, torch.ones_like(query), query))
     assert meta.kv_lengths == (11, 2049)
     torch.testing.assert_close(output, torch.full_like(query, 0.5))
-    cached = indexer(lengths - 1, meta, projection, None, (query, query, query, query), kv_cache_written=True)
+    cached = indexer(lengths - 1, meta, projection, qsa, (query, query, query, query), kv_cache_written=True)
     torch.testing.assert_close(cached, output)
     assert values.flatten(0, 1)[meta.slot_mapping].eq(1).all()
 
@@ -242,6 +278,45 @@ def test_qsa_draft_prefix_finalizes_like_serial_writes() -> None:
         assert model(slot.new_zeros(1), slot).isfinite().all()
         write.assert_not_called()
     assert qsa.complete.tolist() == [512] and keys[-1, 0].any() and values[-1, 0].any()
+
+    positions = torch.arange(2046, 2050, device=device, dtype=torch.int32)
+    verify = replace(
+        meta,
+        slot_mapping=positions,
+        kv_seq_lens=slot.new_tensor([2050]),
+        cu_seqlens=slot.new_tensor([0, 4]),
+        query_lengths=(4,),
+        max_query_len=4,
+        max_seq_len=2050,
+    )
+    eager = QsaMetadata(qsa.index, 4)
+    with set_forward_context(ForwardContext({PagedAttentionMetadata: verify, QsaMetadata: eager})):
+        result = model(torch.zeros_like(positions), positions)
+    torch.testing.assert_close(eager.row_lengths, positions + 1)
+    assert eager.complete.tolist() == [511, 512, 512, 512]
+    graph = QsaMetadata(qsa.index, 4, sparse=True)
+    with set_forward_context(ForwardContext({PagedAttentionMetadata: verify, QsaMetadata: graph})):
+        expected = model(torch.zeros_like(positions), positions)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    prefix_keys = cache.new_zeros(17, 128, 1, 256)
+    prefix_values = torch.zeros_like(prefix_keys)
+    prefix_values.flatten(0, 1)[2046:2050] = 2048
+    prefill = replace(verify, caches={0: (prefix_keys, prefix_values)}, is_prefill=True, schedulers={})
+    mixed = hybrid_qsa_prefill(
+        cache.new_zeros(4, 8, 256),
+        prefix_keys.flatten(0, 1)[2046:2050],
+        prefix_values.flatten(0, 1)[2046:2050],
+        cache.new_zeros(4, 4, 128),
+        qsa.index[0],
+        prefill,
+        0,
+        budget=2048,
+        ratio=4,
+        scale=0.0625,
+    )
+    expected_means = (2048 * torch.arange(1, 5) / torch.arange(2047, 2051)).bfloat16()
+    torch.testing.assert_close(mixed.cpu(), expected_means[:, None, None].expand_as(mixed), rtol=0, atol=0)
 
     lengths = torch.arange(5, 13, device=device, dtype=torch.int32)
     table = lengths[:, None].repeat(1, 3)
