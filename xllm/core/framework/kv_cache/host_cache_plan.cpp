@@ -333,25 +333,14 @@ int64_t host_cache_groups_for_budget(
   return low;
 }
 
-HostCacheBudget plan_host_cache_budget(double host_utilization,
-                                       double store_utilization,
-                                       size_t base_bytes) {
+size_t plan_host_cache_budget(double host_utilization, size_t base_bytes) {
   CHECK_GT(host_utilization, 0.0);
   CHECK_LE(host_utilization, 1.0);
-  CHECK_GE(store_utilization, 0.0);
-  CHECK_LT(store_utilization, 1.0);
+  // The standalone Store client is already included in current memory usage.
   const size_t available = detail::available_host_cache_bytes(
       host_utilization, "/proc", "/sys/fs/cgroup");
   CHECK_GE(available, base_bytes) << "Insufficient memory for base Host cache.";
-  constexpr size_t kGiB = 1024ULL * 1024 * 1024;
-  const size_t remaining = available - base_bytes;
-  const size_t store_bytes =
-      static_cast<size_t>(static_cast<long double>(remaining) *
-                          store_utilization) /
-      kGiB * kGiB;
-  CHECK(store_utilization == 0.0 || store_bytes >= kGiB)
-      << "Mooncake Store contribution must be at least 1 GiB.";
-  return {available - store_bytes, store_bytes};
+  return available;
 }
 
 bool uses_dsv41_swa_compaction(std::string_view model_type) {

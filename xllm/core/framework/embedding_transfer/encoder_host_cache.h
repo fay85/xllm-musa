@@ -47,10 +47,7 @@ class EncoderHostCache final {
   static size_t min_bytes();
   bool init_store(const MooncakeStoreBackendConfig& config);
   void attach_store(MooncakeStoreBackend* store) { store_ = store; }
-  void report_capacity(int32_t rank,
-                       size_t contributed_bytes,
-                       bool owner,
-                       const std::string& protocol);
+  void report_capacity(int32_t rank, bool owner, const std::string& protocol);
   bool store_enabled() const { return store_ != nullptr; }
   bool store_io_enabled() const;
   struct LookupInfo {

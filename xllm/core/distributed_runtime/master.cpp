@@ -109,10 +109,9 @@ VlmPdTransferSupport vlm_speculative_pd_transfer_support(
 
 void apply_runtime_kv_cache_options(const Options& source,
                                     runtime::Options& destination) {
-  CHECK(!source.cache_store_enabled() || source.host_cache_enabled())
+  CHECK(!source.enable_kvcache_store() || source.host_cache_enabled())
       << "KV cache Store requires Host cache capacity.";
   destination.max_host_memory_utilization(source.max_host_memory_utilization())
-      .store_memory_utilization(source.store_memory_utilization())
       .encoder_host_cache_ratio(source.encoder_host_cache_ratio())
       .enable_kvcache_store(source.enable_kvcache_store())
       .store_protocol(source.store_protocol())
@@ -577,7 +576,7 @@ Master::Master(const Options& options, EngineType type)
         !options_.enable_eplb().value_or(false) &&
         options_.expert_parallel_degree().value_or(0) <= 1 &&
         options_.is_local() && options_.rank_tablefile().value_or("").empty() &&
-        !options_.host_cache_enabled() && !options_.cache_store_enabled() &&
+        !options_.host_cache_enabled() && !options_.enable_kvcache_store() &&
         !options_.enable_disagg_pd() &&
         options_.instance_role() == InstanceRole::DEFAULT &&
         options_.draft_model_path().value_or("").empty() &&

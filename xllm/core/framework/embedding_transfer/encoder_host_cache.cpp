@@ -388,7 +388,6 @@ class EncoderHostCache::Occupancy final {
 };
 
 void EncoderHostCache::report_capacity(int32_t rank,
-                                       size_t contributed_bytes,
                                        bool owner,
                                        const std::string& protocol) {
   const std::string label = std::to_string(rank);
@@ -399,18 +398,13 @@ void EncoderHostCache::report_capacity(int32_t rank,
   }
   if (store_) {
     store_->enable_encoder_metrics(rank);
-    MULTI_GAUGE_SET_2_LABELS(encoder_cache_capacity_bytes,
-                             "store_segment",
-                             label,
-                             contributed_bytes);
   }
   LOG(INFO) << "[EncoderCacheInit] rank=" << rank << " host_owner=" << owner
             << " host_capacity=" << readable_size(max_entry_bytes_) << " store="
             << (owned_store_ ? "dedicated"
                 : store_     ? "shared"
                              : "off")
-            << " protocol=" << (store_ ? protocol : "off")
-            << " store_segment=" << readable_size(contributed_bytes);
+            << " protocol=" << (store_ ? protocol : "off");
 }
 
 EncoderHostCache::EncoderHostCache(std::string instance_key,

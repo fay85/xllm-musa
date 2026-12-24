@@ -266,7 +266,7 @@ TEST(EncoderExecutorTest, SharesHostEmbeddingAcrossReplicas) {
                           /*local_rank=*/0,
                           /*local_world_size=*/2,
                           /*bytes=*/256 * 1024);
-  writer.report_capacity(0, 0, /*owner=*/true, "");
+  writer.report_capacity(0, /*owner=*/true, "");
   EXPECT_EQ(bvar::Variable::describe_exposed("encoder_cache_host_used_bytes"),
             "0");
   EncoderHostCache reader(name,

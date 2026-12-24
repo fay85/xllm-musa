@@ -45,7 +45,7 @@ class KVCacheStoreConfig final {
          "prefetch_batch_size",
          "layers_wise_copy_batchs",
          "max_host_memory_utilization",
-         "store_memory_utilization",
+         "enable_kvcache_store",
          "encoder_host_cache_ratio",
          "decode_store_memory_only",
          "store_protocol",
@@ -66,7 +66,7 @@ class KVCacheStoreConfig final {
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;
 
   PROPERTY(double, max_host_memory_utilization) = 0.0;
-  PROPERTY(double, store_memory_utilization) = 0.0;
+  PROPERTY(bool, enable_kvcache_store) = false;
   PROPERTY(double, encoder_host_cache_ratio) = 0.0;
   PROPERTY(bool, decode_store_memory_only) = false;
 

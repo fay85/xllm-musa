@@ -299,7 +299,7 @@ Normal non-speculative inference still registers only the `main` cache domain an
 
 In disaggregated PD, Mooncake Store admission and Host-to-HBM restore run on the **Prefill** instance. The Decode instance allocates destination Device blocks before Prefill starts and only probes its Device Prefix Cache during admission; it does not mount Host aliases, fetch a prefix from Mooncake, or schedule Host-to-Device restoration. Decode still enables Store and Host cache capacity for its write-back path.
 
-On Ascend, Python GLM DSA Decode with PD PUSH can set both `--decode_dsa_host_memory_gb` and `--max_host_memory_utilization`. The first allocates per-rank Host memory for live latent/RoPE KV. The second budgets the node-shared Host Prefix Cache. Write-back copies latent/RoPE from the live Host pool and copies the index and separate draft KV from HBM. With `--store_memory_utilization` enabled, Decode can publish complete blocks to Mooncake Store for Prefill to restore.
+On Ascend, Python GLM DSA Decode with PD PUSH can set both `--decode_dsa_host_memory_gb` and `--max_host_memory_utilization`. The first allocates per-rank Host memory for live latent/RoPE KV. The second budgets the node-shared Host Prefix Cache. Write-back copies latent/RoPE from the live Host pool and copies the index and separate draft KV from HBM. With `--enable_kvcache_store` enabled, Decode can publish complete blocks to Mooncake Store for Prefill to restore.
 
 When enabling Decode Host KV on CANN 9.1, set the following environment variable before launching both **Prefill and Decode** so that Mooncake PD PUSH uses the ADXL staging buffer pool.
 
@@ -499,7 +499,8 @@ The scheduler supports both `PUSH` and `PULL` through `kv_cache_transfer_mode`. 
 - Build and install [xLLM](/en/getting_started/quick_start/).
 - Install [xLLM Service](https://github.com/xLLM-AI/xllm-service) when service routing or disaggregated PD is required.
 - Build or install the Mooncake Store `mooncake_master` and `mooncake_client` binaries.
-- Reserve enough space in `/dev/shm` for the Host cache pool. With finite cgroup limits, each level contributes a budget of `limit × max_host_memory_utilization − usage`, and the smallest budget applies. When the entire hierarchy is unlimited, xLLM uses `MemTotal × max_host_memory_utilization − (MemTotal − MemAvailable)` from `/proc/meminfo`. Negative budgets count as zero. The startup log reports `budget_source=cgroup` or `budget_source=host`. A positive `--max_host_memory_utilization` enables Host cache. Mooncake Store also requires a positive `--store_memory_utilization` and `--enable_prefix_cache=true`. The Store contribution rounds down to whole GiB and must be at least 1 GiB.
+- Reserve enough space in `/dev/shm` for the Host cache pool. With finite cgroup limits, each level contributes a budget of `limit × max_host_memory_utilization − usage`, and the smallest budget applies. When the entire hierarchy is unlimited, xLLM uses `MemTotal × max_host_memory_utilization − (MemTotal − MemAvailable)` from `/proc/meminfo`. Negative budgets count as zero. The startup log reports `budget_source=cgroup` or `budget_source=host`. A positive `--max_host_memory_utilization` enables Host cache. Enable Store with `--enable_kvcache_store=true`. Prefix caching is required except for standalone encoders.
+- Start the master and standalone client first. Set the client capacity with `MOONCAKE_GLOBAL_SEGMENT_SIZE`. Start xLLM after allocation and registration so usage in the same cgroup includes Store. LLMs and standalone encoders reserve their base Host KV and Host Encoder cache respectively, then use the surplus for that cache. Colocated VLMs reserve both base caches and allocate `--encoder_host_cache_ratio` of the surplus to the encoder and the rest to KV.
 - If no finite limit is visible, xLLM checks `hierarchical_memory_limit` in `memory.stat` on cgroup v1. On cgroup v2, the full hierarchy must be visible. If xLLM cannot confirm that the hierarchy is unlimited, startup fails. Set a finite memory limit for the container to enable automatic sizing.
 - When running multiple instances on one host, give each instance its own cgroup with a finite memory limit. With `budget_source=host`, instances starting at the same time can each budget the same available memory.
 - For DeepSeek-V4 compressed cache, Host capacity is allocated independently for `SWA`, `C4`, and `C128`. With linear attention, `KV` and `LINEAR` also consume separate Host block pools. Do not estimate Host memory from ordinary KV blocks alone.
@@ -515,7 +516,7 @@ cmake --build build/cmake.linux-aarch64-cpython-311 \
 
 The utilization-based CLI path currently requires the NPU shared arena. On MLU, the per-worker transfer path accepts explicit block counts from in-process callers.
 
-When upgrading, replace `--host_blocks_factor` and `--enable_kvcache_store` in launch scripts and JSON configuration with the two memory utilization settings. Upgrade the engine and all workers of an instance together. The cache allocation RPC and transfer types changed. The canonical Store namespace starts cold and fills as the new workers publish blocks.
+When upgrading, replace `--host_blocks_factor` with `--max_host_memory_utilization` in launch scripts and JSON configuration. Upgrade the engine and all workers of an instance together. The cache allocation RPC and transfer types changed. The canonical Store namespace starts cold and fills as the new workers publish blocks.
 
 ### Start a Minimal Mooncake Store
 
@@ -535,7 +536,7 @@ Start at least one resource-owning Store client:
 mooncake_client \
   --host=0.0.0.0:50053 \
   --port=50052 \
-  --global_segment_size=4GB \
+  --global_segment_size="${MOONCAKE_GLOBAL_SEGMENT_SIZE:-4GB}" \
   --master_server_address=127.0.0.1:50051 \
   --metadata_server=P2PHANDSHAKE \
   --protocol=tcp
@@ -564,7 +565,7 @@ MOONCAKE_HA_ENTRY='etcd://10.0.0.1:2379;10.0.0.2:2379;10.0.0.3:2379'
 mooncake_client \
   --host=0.0.0.0:50053 \
   --port=50052 \
-  --global_segment_size=4GB \
+  --global_segment_size="${MOONCAKE_GLOBAL_SEGMENT_SIZE:-4GB}" \
   --master_server_address="${MOONCAKE_HA_ENTRY}" \
   --metadata_server=P2PHANDSHAKE \
   --protocol=tcp
@@ -572,7 +573,7 @@ mooncake_client \
 /path/to/xllm \
   --enable_prefix_cache=true \
   --max_host_memory_utilization=0.8 \
-  --store_memory_utilization=0.2 \
+  --enable_kvcache_store=true \
   --store_protocol=tcp \
   --store_master_server_address="${MOONCAKE_HA_ENTRY}" \
   --store_metadata_server=P2PHANDSHAKE \
@@ -607,7 +608,7 @@ This step is required for service routing and disaggregated PD, but not for a st
   --model_id=my-model-revision-v1 \
   --enable_prefix_cache=true \
   --max_host_memory_utilization=0.8 \
-  --store_memory_utilization=0.2 \
+  --enable_kvcache_store=true \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -661,7 +662,7 @@ Use the normal [Disaggregated PD](/en/features/disagg_pd/) flags and enable Stor
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
   --max_host_memory_utilization=0.8 \
-  --store_memory_utilization=0.2 \
+  --enable_kvcache_store=true \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -686,7 +687,7 @@ Enable Store on Decode with a different local endpoint range:
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
   --max_host_memory_utilization=0.8 \
-  --store_memory_utilization=0.2 \
+  --enable_kvcache_store=true \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \

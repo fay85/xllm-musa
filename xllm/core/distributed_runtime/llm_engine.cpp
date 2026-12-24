@@ -363,7 +363,7 @@ bool LLMEngine::initialize_kv_cache(int32_t swa_window_size) {
           options_.is_draft_engine()))
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
-      .enable_kvcache_store(options_.cache_store_enabled())
+      .enable_kvcache_store(options_.enable_kvcache_store())
       .model_id(options_.model_id())
       .server_idx(options_.server_idx())
       .instance_is_decode(options_.instance_role() == InstanceRole::DECODE)

@@ -388,7 +388,7 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
         /*independent=*/false,
         supported ? options_.encoder_cache_bytes() : 0,
         supported && options_.vlm_encoder_host_cache_enabled(),
-        options_.cache_store_enabled());
+        options_.enable_kvcache_store());
   }
   return true;
 }

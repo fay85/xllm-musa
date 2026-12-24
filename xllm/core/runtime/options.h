@@ -210,7 +210,6 @@ class Options {
   PROPERTY(bool, enable_online_preempt_offline) = true;
 
   PROPERTY(double, max_host_memory_utilization) = 0.0;
-  PROPERTY(double, store_memory_utilization) = 0.0;
   PROPERTY(double, encoder_host_cache_ratio) = 0.0;
 
   // Explicit capacities for in-process callers with pre-sized Host pools.
@@ -226,9 +225,6 @@ class Options {
     return max_host_memory_utilization() > 0.0 &&
            encoder_host_cache_ratio() > 0.0 && backend() == "vlm" &&
            task_type() == "generate" && instance_role() != InstanceRole::DECODE;
-  }
-  bool cache_store_enabled() const {
-    return store_memory_utilization() > 0.0 || enable_kvcache_store();
   }
 
   // store transfer protocol.

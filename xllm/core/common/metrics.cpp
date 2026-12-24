@@ -153,11 +153,10 @@ DEFINE_MULTI_HISTOGRAM(encoder_cache_latency_microseconds,
 bvar::MultiDimension<bvar::Adder<uint64_t>>
     MULTI_COUNTER_encoder_cache_io_bytes_total("encoder_cache_io_bytes_total",
                                                {"operation"});
-DEFINE_MULTI_GAUGE_2_LABELS(
-    encoder_cache_capacity_bytes,
-    "tier",
-    "rank",
-    "HBM budget, Host payload or contributed Store segment");
+DEFINE_MULTI_GAUGE_2_LABELS(encoder_cache_capacity_bytes,
+                            "tier",
+                            "rank",
+                            "HBM budget or Host payload");
 DEFINE_MULTI_GAUGE(encoder_cache_hbm_used_bytes, "rank", "Charged HBM bytes");
 DEFINE_MULTI_GAUGE(encoder_cache_hbm_entries, "rank", "Resident HBM entries");
 DEFINE_MULTI_GAUGE(encoder_store_io_enabled,
@@ -198,8 +197,6 @@ void xllm::report_encoder_cache_init(int32_t rank,
   MULTI_GAUGE_SET(encoder_cache_hbm_entries, label, 0);
   MULTI_GAUGE_SET(encoder_store_io_enabled, label, 0);
   MULTI_GAUGE_SET_2_LABELS(encoder_cache_capacity_bytes, "host", label, 0);
-  MULTI_GAUGE_SET_2_LABELS(
-      encoder_cache_capacity_bytes, "store_segment", label, 0);
   LOG(INFO) << "[EncoderCacheInit] mode=" << (independent ? "epd" : "colocated")
             << " rank=" << rank << " hbm_capacity=" << readable_size(budget)
             << " host_requested=" << host_requested

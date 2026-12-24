@@ -1125,6 +1125,22 @@ TEST(ConfigJsonTest, MalformedJsonFileKeepsFlagDefaults) {
   std::filesystem::remove(config_path);
 }
 
+TEST(ConfigJsonTest, HostBudgetAndExternalStoreAreIndependent) {
+  google::FlagSaver flag_saver;
+  KVCacheStoreConfig config;
+  config.from_json(config::parse_json_string(
+      R"({"max_host_memory_utilization":0.8,"encoder_host_cache_ratio":0.25})"));
+  EXPECT_FALSE(config.enable_kvcache_store());
+  config.from_json(
+      config::parse_json_string(R"({"enable_kvcache_store":true})"));
+  EXPECT_TRUE(config.enable_kvcache_store());
+  EXPECT_DOUBLE_EQ(config.max_host_memory_utilization(), 0.8);
+  EXPECT_DOUBLE_EQ(config.encoder_host_cache_ratio(), 0.25);
+  nlohmann::ordered_json json;
+  config.append_config_json(json);
+  EXPECT_EQ(json.at("enable_kvcache_store"), true);
+}
+
 TEST(ConfigJsonTest, MissingJsonFileKeepsFlagDefaults) {
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() /

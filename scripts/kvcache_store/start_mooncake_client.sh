@@ -182,6 +182,8 @@ RUNTIME_LIBRARY_PATH="$CLIENT_BIN_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 FORCE_TCP="${MC_FORCE_TCP:-}"
 if [[ "$PROTOCOL" == "tcp" && -z "$FORCE_TCP" ]]; then
   FORCE_TCP=1
+elif [[ "$PROTOCOL" == "ascend" ]]; then
+  export ASCEND_USE_SHMEM=1
 fi
 
 if [[ "$ACTION" == "run" ]]; then

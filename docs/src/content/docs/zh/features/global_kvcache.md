@@ -299,7 +299,7 @@ sequenceDiagram
 
 在 PD 分离场景中，Mooncake Store 准入和 Host→HBM 恢复发生在 **Prefill** 实例。Decode 会在 Prefill 开始前预分配目标 Device Block，并且在请求准入时只探测 Device Prefix Cache；Decode 不会 mount Host alias、从 Mooncake 获取 prefix 或调度 Host→Device 恢复。Decode 仍需开启 Store 并配置 Host Cache 容量，用于自身的写回流程。
 
-在 Ascend 上，Python GLM DSA 的 PD PUSH Decode 可同时设置 `--decode_dsa_host_memory_gb` 和 `--max_host_memory_utilization`。前者为每个 Decode rank 的活跃 latent/RoPE KV 分配 Host 内存，后者为节点共享的 Host Prefix Cache 分配容量。写回时，latent/RoPE 从活跃 Host 池复制，index 和独立 draft KV 从 HBM 复制。设置 `--store_memory_utilization` 后，Decode 可以把完整块发布到 Mooncake Store，供 Prefill 恢复。
+在 Ascend 上，Python GLM DSA 的 PD PUSH Decode 可同时设置 `--decode_dsa_host_memory_gb` 和 `--max_host_memory_utilization`。前者为每个 Decode rank 的活跃 latent/RoPE KV 分配 Host 内存，后者为节点共享的 Host Prefix Cache 分配容量。写回时，latent/RoPE 从活跃 Host 池复制，index 和独立 draft KV 从 HBM 复制。设置 `--enable_kvcache_store` 后，Decode 可以把完整块发布到 Mooncake Store，供 Prefill 恢复。
 
 在 CANN 9.1 上启用 Decode Host KV 时，在启动 **Prefill 和 Decode** 的进程环境中均设置以下变量，让 Mooncake PD PUSH 使用 ADXL 中转缓冲池。
 
@@ -499,7 +499,8 @@ sequenceDiagram
 - 编译并安装 [xLLM](/zh/getting_started/quick_start/)。
 - 使用服务路由或 PD 分离时，安装 [xLLM Service](https://github.com/xLLM-AI/xllm-service)。
 - 编译或安装 Mooncake Store 的 `mooncake_master` 和 `mooncake_client`。
-- 为 Host cache 池预留足够的 `/dev/shm`。存在有限的 cgroup 上限时，各层按 `限额 × max_host_memory_utilization − 当前用量` 计算预算，取最小值。确认整个 cgroup 层级均无限额时，从 `/proc/meminfo` 读取宿主机数据，按 `MemTotal × max_host_memory_utilization − (MemTotal − MemAvailable)` 计算预算。负值按零处理。启动日志通过 `budget_source=cgroup` 或 `budget_source=host` 标明来源。设置 `--max_host_memory_utilization` 为正值启用 Host cache。启用 Mooncake Store 还需设置 `--store_memory_utilization` 为正值和 `--enable_prefix_cache=true`。Store 贡献容量向下取整到整 GiB，至少需要 1 GiB。
+- 为 Host cache 池预留足够的 `/dev/shm`。存在有限的 cgroup 上限时，各层按 `限额 × max_host_memory_utilization − 当前用量` 计算预算，取最小值。确认整个 cgroup 层级均无限额时，从 `/proc/meminfo` 读取宿主机数据，按 `MemTotal × max_host_memory_utilization − (MemTotal − MemAvailable)` 计算预算。负值按零处理。启动日志通过 `budget_source=cgroup` 或 `budget_source=host` 标明来源。设置 `--max_host_memory_utilization` 为正值启用 Host cache。使用 Store 时设置 `--enable_kvcache_store=true`，除独立 E 外还需启用 Prefix Cache。
+- 先启动 Master 和独立 Client，通过 `MOONCAKE_GLOBAL_SEGMENT_SIZE` 指定 Client 容量。待内存分配并注册后再启动 xLLM。同一 cgroup 内的 Store 占用已计入当前用量。LLM 预留基础 Host KV，独立 E 预留基础 Host Encoder，余量分别用于扩充对应缓存。E 与 P 合设时，预留两项基础缓存后，按 `--encoder_host_cache_ratio` 将余量分给 Encoder，其余用于 KV。
 - 如果可见层级均无限额，xLLM 在 cgroup v1 下会检查 `memory.stat` 中的 `hierarchical_memory_limit`，在 cgroup v2 下要求整个层级可见。若无法确认整个层级均无限额，启动会失败。此时请为容器设置有限的内存上限。
 - 同机部署多个实例时，为每个实例分配独立的 cgroup，并分别设置内存上限。使用 `budget_source=host` 时，同时启动的多个实例可能将同一份可用内存计入各自的预算。
 - 使用 DeepSeek-V4 压缩缓存时，Host 容量按 `SWA`、`C4`、`C128` 分别分配；使用线性注意力时，`KV` 和 `LINEAR` 也分别占用 Host block 池。Host 内存不能只按普通 KV block 数估算。
@@ -515,7 +516,7 @@ cmake --build build/cmake.linux-aarch64-cpython-311 \
 
 当前按利用率预算的 CLI 路径依赖 NPU 共享 arena。MLU 的逐 Worker 传输入口支持进程内调用方显式传入 block 数。
 
-升级时，将启动参数和 JSON 配置中的 `host_blocks_factor` 和 `enable_kvcache_store` 迁移到上述两个内存利用率参数。同一实例的 Engine 和全部 Worker 需同时升级，因为 cache 分配 RPC 和传输类型已变更。新版使用独立的全量 Host Store 命名空间，首次启动后随 block 写入重新预热。
+升级时，将启动参数和 JSON 配置中的 `host_blocks_factor` 替换为 `max_host_memory_utilization`。同一实例的 Engine 和全部 Worker 需同时升级，因为 cache 分配 RPC 和传输类型已变更。新版使用独立的全量 Host Store 命名空间，首次启动后随 block 写入重新预热。
 
 ### 启动最小 Mooncake Store
 
@@ -535,7 +536,7 @@ mooncake_master \
 mooncake_client \
   --host=0.0.0.0:50053 \
   --port=50052 \
-  --global_segment_size=4GB \
+  --global_segment_size="${MOONCAKE_GLOBAL_SEGMENT_SIZE:-4GB}" \
   --master_server_address=127.0.0.1:50051 \
   --metadata_server=P2PHANDSHAKE \
   --protocol=tcp
@@ -564,7 +565,7 @@ MOONCAKE_HA_ENTRY='etcd://10.0.0.1:2379;10.0.0.2:2379;10.0.0.3:2379'
 mooncake_client \
   --host=0.0.0.0:50053 \
   --port=50052 \
-  --global_segment_size=4GB \
+  --global_segment_size="${MOONCAKE_GLOBAL_SEGMENT_SIZE:-4GB}" \
   --master_server_address="${MOONCAKE_HA_ENTRY}" \
   --metadata_server=P2PHANDSHAKE \
   --protocol=tcp
@@ -572,7 +573,7 @@ mooncake_client \
 /path/to/xllm \
   --enable_prefix_cache=true \
   --max_host_memory_utilization=0.8 \
-  --store_memory_utilization=0.2 \
+  --enable_kvcache_store=true \
   --store_protocol=tcp \
   --store_master_server_address="${MOONCAKE_HA_ENTRY}" \
   --store_metadata_server=P2PHANDSHAKE \
@@ -607,7 +608,7 @@ mooncake_client \
   --model_id=my-model-revision-v1 \
   --enable_prefix_cache=true \
   --max_host_memory_utilization=0.8 \
-  --store_memory_utilization=0.2 \
+  --enable_kvcache_store=true \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -656,7 +657,7 @@ stream 关闭时仍在执行、随后完成的 Get。
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
   --max_host_memory_utilization=0.8 \
-  --store_memory_utilization=0.2 \
+  --enable_kvcache_store=true \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \
@@ -681,7 +682,7 @@ Decode 使用不同的本地 endpoint 区间开启 Store：
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
   --max_host_memory_utilization=0.8 \
-  --store_memory_utilization=0.2 \
+  --enable_kvcache_store=true \
   --store_protocol=tcp \
   --store_master_server_address=127.0.0.1:50051 \
   --store_metadata_server=P2PHANDSHAKE \

@@ -139,7 +139,7 @@ TEST_F(KVCacheStoreIntegrationTest, EncoderStoreHitFillsHostOnlyOnce) {
                           /*local_world_size=*/1,
                           /*bytes=*/256 * 1024);
   ASSERT_TRUE(writer.init_store(backend_config()));
-  writer.report_capacity(0, 0, /*owner=*/true, config_.protocol);
+  writer.report_capacity(0, /*owner=*/true, config_.protocol);
   EXPECT_EQ(MULTI_GAUGE_encoder_store_io_enabled.get_stats({"0"})->get_value(),
             1);
   EncoderHostCache::LookupInfo info;
@@ -290,6 +290,7 @@ TEST_F(KVCacheStoreIntegrationTest, RestoresIndexScaleWithoutAliasing) {
       ":" + std::to_string(getpid()) + ":" +
       ::testing::UnitTest::GetInstance()->current_test_info()->name();
   config.master_server_address = config_.master_server_address;
+  config.protocol = config_.protocol;
   config.metadata_server = config_.metadata_server;
   ASSERT_TRUE(store.init(config, std::move(index)));
 

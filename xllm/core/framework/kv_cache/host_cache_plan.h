@@ -41,11 +41,6 @@ size_t available_host_cache_bytes(double utilization,
                                   const std::filesystem::path& cgroup_root);
 }  // namespace detail
 
-struct HostCacheBudget {
-  size_t payload_bytes = 0;
-  size_t store_bytes = 0;
-};
-
 CacheBlockCounts host_cache_block_ratios(const HostCachePlan& target,
                                          int64_t kv_width,
                                          int64_t prefill_chunk);
@@ -55,9 +50,7 @@ int64_t host_cache_groups_for_budget(
     size_t budget,
     int64_t base_groups,
     const std::function<size_t(int64_t)>& bytes_for_groups);
-HostCacheBudget plan_host_cache_budget(double host_utilization,
-                                       double store_utilization,
-                                       size_t base_bytes);
+size_t plan_host_cache_budget(double host_utilization, size_t base_bytes);
 
 bool uses_dsv41_swa_compaction(std::string_view model_type);
 

@@ -97,7 +97,7 @@ CLI 和 JSON 配置中的 `prefill_layerwise_num_buffers` 需替换为 `prefill_
 | `prefetch_batch_size` | `uint32` | `2` | 从 KV Cache Store 预取并拷贝的 batch size。 |
 | `layers_wise_copy_batchs` | `uint32` | `4` | 按层执行 H2D 拷贝的 batch 数。 |
 | `max_host_memory_utilization` | `double` | `0.0` | Host cache 与 Store 的内存使用率上限，取值 [0, 1]。优先使用 cgroup 限额。仅在确认整个层级均无限额时使用宿主机内存。cgroup v1 通过 `memory.stat` 确认，v2 要求整个层级可见。大于 0 时启用 Host cache。 |
-| `store_memory_utilization` | `double` | `0.0` | 基础 Host cache 之外的预算中用于贡献给 Mooncake Store 的比例，取值 [0, 1)。大于 0 时启用 Store。 |
+| `enable_kvcache_store` | `bool` | `false` | 连接 Mooncake Store。由独立 Client 提供容量，需启用 Host cache。 |
 | `encoder_host_cache_ratio` | `double` | `0.0` | E 与 P 合设时，扣除基础缓存和 Store 后的 Host 富余预算中分给 Encoder Cache 的比例，取值 [0, 1)。0 关闭 Encoder Host Cache。独立 E 忽略此参数。 |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store 协议，例如 `tcp`、`rdma`。 |
 | `store_rdma_devices` | `string` | `""` | xLLM Worker 内嵌 Store client 使用的 RDMA HCA 列表，多个设备以逗号分隔；空值表示由 Mooncake 自动发现。 |

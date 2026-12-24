@@ -193,7 +193,6 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
                 << ", block_tokens=" << entry.block_size
                 << ", host_blocks=" << host_blocks
                 << ", bytes_per_object=" << object_bytes
-                << ", local_segment_bytes=" << config_.global_segment_size
                 << ", key_prefix_hash=" << hash_string(key_prefix).to_hex();
       store_entries.emplace_back(StoreEntry{entry.cache_handle,
                                             std::move(entry.key_component),

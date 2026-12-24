@@ -971,8 +971,8 @@ TEST_F(LoadAwareRoutingTest, BeamAndBestOfKeepOriginalPlacement) {
 }
 
 TEST_F(LoadAwareRoutingTest, HostAndStoreDoNotDisableLoadAwareRouting) {
-  ScopedConfigValue<double> store_guard(
-      KVCacheStoreConfig::get_instance().store_memory_utilization(), 0.5);
+  ScopedConfigValue<bool> store_guard(
+      KVCacheStoreConfig::get_instance().enable_kvcache_store(), true);
   pool_.host_restore = true;
   add_request(0);
   auto incoming = add_request();
@@ -983,8 +983,8 @@ TEST_F(LoadAwareRoutingTest, HostAndStoreDoNotDisableLoadAwareRouting) {
 
 TEST_F(LoadAwareRoutingTest,
        PrefetchAssignedRankRemainsPinnedWithStoreEnabled) {
-  ScopedConfigValue<double> store_guard(
-      KVCacheStoreConfig::get_instance().store_memory_utilization(), 0.5);
+  ScopedConfigValue<bool> store_guard(
+      KVCacheStoreConfig::get_instance().enable_kvcache_store(), true);
   pool_.host_restore = true;
   add_request(0);
   auto prefetched = add_request(0);

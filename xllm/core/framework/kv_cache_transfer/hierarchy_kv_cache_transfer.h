@@ -82,7 +82,6 @@ class HierarchyKVCacheTransfer final {
     PROPERTY(int32_t, kv_split_full_domain_size) = 1;
     PROPERTY(int32_t, kv_split_size) = 1;
     PROPERTY(double, max_host_memory_utilization) = 0.0;
-    PROPERTY(double, store_memory_utilization) = 0.0;
     PROPERTY(double, encoder_host_cache_ratio) = 0.0;
     PROPERTY(int64_t, encoder_cache_bytes) = 0;
     PROPERTY(CacheBlockCounts, host_block_counts);

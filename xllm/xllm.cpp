@@ -311,8 +311,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
           scheduler_config.enable_online_preempt_offline())
       .max_host_memory_utilization(
           kv_cache_store_config.max_host_memory_utilization())
-      .store_memory_utilization(
-          kv_cache_store_config.store_memory_utilization())
+      .enable_kvcache_store(kv_cache_store_config.enable_kvcache_store())
       .encoder_host_cache_ratio(
           kv_cache_store_config.encoder_host_cache_ratio())
       .prefetch_timeout(kv_cache_store_config.prefetch_timeout())
@@ -575,7 +574,7 @@ void validate_config(const std::string& model_type) {
                          scheduler_config,
                          speculative_config);
 
-  if (kv_cache_store_config.store_memory_utilization() > 0.0 &&
+  if (kv_cache_store_config.enable_kvcache_store() &&
       disagg_pd_config.instance_role() != "ENCODER") {
     CHECK(kv_cache_config.enable_prefix_cache())
         << "KV cache Store requires --enable_prefix_cache=true.";

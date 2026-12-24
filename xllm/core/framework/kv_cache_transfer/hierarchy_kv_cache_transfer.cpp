@@ -298,7 +298,6 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     CHECK_GT(count, 0);
     CHECK_LE(count, std::numeric_limits<int32_t>::max());
   }
-  size_t store_bytes = 0;
 
   const Stream* producer_stream = cache_domains_.front().producer_stream;
   for (const CacheDomain& domain : cache_domains_) {
@@ -592,11 +591,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
         CHECK_GE(base_bytes, base_kv_bytes);
         CHECK_GE(base_bytes, base_encoder_bytes);
         CHECK_GE(base_bytes, headers);
-        const HostCacheBudget budget =
-            plan_host_cache_budget(options_.max_host_memory_utilization(),
-                                   options_.store_memory_utilization(),
-                                   base_bytes);
-        const size_t host_payload = budget.payload_bytes - headers;
+        const size_t budget = plan_host_cache_budget(
+            options_.max_host_memory_utilization(), base_bytes);
+        const size_t host_payload = budget - headers;
         CHECK_GE(host_payload, base_kv_bytes + base_encoder_bytes);
         const size_t host_extra =
             host_payload - base_kv_bytes - base_encoder_bytes;
@@ -606,7 +603,6 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
         groups = host_cache_groups_for_budget(
             host_payload - encoder_bytes, base_groups, bytes_for_groups);
         payload_bytes = bytes_for_groups(groups);
-        store_bytes = budget.store_bytes;
       }
       host_cache_arena_ = std::make_shared<HostCacheSharedArena>(
           options_.host_cache_instance_key() + ":canonical",
@@ -724,7 +720,6 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
         break;
       }
     }
-    store_config.global_segment_size = store_bytes;
     const std::string store_local_hostname =
         make_store_local_hostname(options_.store_local_hostname(),
                                   options_.store_worker_id(),
@@ -748,13 +743,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     if (encoder_host_cache_ &&
         options_.store_worker_id() % options_.kv_split_full_domain_size() ==
             0) {
-      // Use the same endpoint for this rank's Store segment and Encoder I/O.
+      // Share the Store endpoint for KV and Encoder I/O.
       encoder_host_cache_->attach_store(kv_cache_store_->mooncake_backend());
     }
-    LOG(INFO) << "[KVCacheInit] component=worker tier=store event=capacity"
-              << " worker_rank=" << options_.store_worker_id()
-              << " endpoint=" << store_local_hostname << " contributed_gb="
-              << store_config.global_segment_size / kBytesPerGB;
     LOG(INFO) << "[Mooncake][StoreEngine] ready, endpoint="
               << store_local_hostname << ", protocol=" << store_config.protocol
               << ", worker_rank=" << options_.store_worker_id()
@@ -780,7 +771,6 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
   }
   if (encoder_host_cache_) {
     encoder_host_cache_->report_capacity(options_.store_worker_id(),
-                                         store_bytes,
                                          options_.host_cache_local_rank() == 0,
                                          options_.store_protocol());
   }

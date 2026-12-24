@@ -110,20 +110,16 @@ bool EncoderWorkerImpl::init_model(const std::string& model_weights_path,
                             /*independent=*/true,
                             encoder_cache_bytes_,
                             use_host_cache,
-                            options_.cache_store_enabled());
+                            options_.enable_kvcache_store());
   if (driver_ && use_host_cache) {
     const size_t page_size = host_page_size();
-    const size_t base_bytes = options_.cache_store_enabled()
+    const size_t base_bytes = options_.enable_kvcache_store()
                                   ? EncoderHostCache::min_bytes() + page_size
                                   : 0;
-    const HostCacheBudget budget =
-        plan_host_cache_budget(options_.max_host_memory_utilization(),
-                               options_.store_memory_utilization(),
-                               base_bytes);
+    const size_t budget = plan_host_cache_budget(
+        options_.max_host_memory_utilization(), base_bytes);
     const size_t encoder_bytes =
-        budget.payload_bytes > page_size
-            ? (budget.payload_bytes - page_size) / page_size * page_size
-            : 0;
+        budget > page_size ? (budget - page_size) / page_size * page_size : 0;
     if (encoder_bytes < EncoderHostCache::min_bytes()) {
       LOG(WARNING)
           << "Insufficient Host budget for Encoder Cache; using HBM only.";
@@ -135,17 +131,16 @@ bool EncoderWorkerImpl::init_model(const std::string& model_weights_path,
           /*local_rank=*/0,
           /*local_world_size=*/1,
           encoder_bytes);
-      if (options_.cache_store_enabled()) {
+      if (options_.enable_kvcache_store()) {
         CHECK(encoder_host_cache_->init_store(
             {.localhost_name = options_.store_local_hostname(),
              .protocol = options_.store_protocol(),
              .rdma_devices = options_.store_rdma_devices(),
              .metadata_server = options_.store_metadata_server(),
              .master_server_address = options_.store_master_server_address(),
-             .global_segment_size = budget.store_bytes}));
+             .global_segment_size = 0}));
       }
       encoder_host_cache_->report_capacity(parallel_args_.rank(),
-                                           budget.store_bytes,
                                            /*owner=*/true,
                                            options_.store_protocol());
     }

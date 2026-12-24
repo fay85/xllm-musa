@@ -110,7 +110,7 @@ source scripts/kvcache_store/xllm_mooncake_ha_args.sh
 ```text
 --enable_prefix_cache=true
 --max_host_memory_utilization=0.8
---store_memory_utilization=0.2
+--enable_kvcache_store=true
 --store_protocol=tcp
 --store_rdma_devices=
 --store_master_server_address=etcd://10.0.0.1:2379;10.0.0.2:2379;10.0.0.3:2379
@@ -125,7 +125,7 @@ source scripts/kvcache_store/xllm_mooncake_ha_args.sh
 | 环境变量 | 默认值 | 对应 xLLM 参数 |
 | --- | --- | --- |
 | `XLLM_MAX_HOST_MEMORY_UTILIZATION` | `0.8` | `max_host_memory_utilization` |
-| `XLLM_STORE_MEMORY_UTILIZATION` | `0.2` | `store_memory_utilization` |
+| `XLLM_ENABLE_KVCACHE_STORE` | `true` | `enable_kvcache_store` |
 | `XLLM_STORE_PROTOCOL` | `tcp` | `store_protocol` |
 | `XLLM_STORE_RDMA_DEVICES` | 空 | `store_rdma_devices` |
 | `XLLM_STORE_METADATA_SERVER` | `P2PHANDSHAKE` | `store_metadata_server` |
@@ -158,7 +158,7 @@ Prefill 和 Decode 都需要使用上一节的 Store 参数，并额外配置：
 ```
 
 Prefill 启用逐层 KV offload 时，使用上一节的 `--max_host_memory_utilization`、
-`--store_memory_utilization` 和 `--enable_prefix_cache=true` 配置 Host prefix cache 和 Store。
+`--enable_kvcache_store` 和 `--enable_prefix_cache=true` 配置 Host prefix cache 和 Store。
 `--prefill_layerwise_host_memory_gb` 控制逐层 Host KV 数据池，默认 `0` 时按设备侧 KV
 预算确定块数。正数作为每个 worker 可见的逐层数据池上限，必要时减小块数。
 部署时需为逐层 Host KV 池和层级缓存的 Host 层分别预留内存。

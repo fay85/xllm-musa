@@ -48,10 +48,9 @@ DEFINE_double(
     "Maximum memory utilization for Host cache and Store. Uses finite "
     "cgroup limits. Host memory sizing requires an unlimited hierarchy, "
     "verified via memory.stat on cgroup v1 or full visibility on cgroup v2.");
-DEFINE_double(
-    store_memory_utilization,
-    0.0,
-    "Fraction of the remaining Host cache budget contributed to Store.");
+DEFINE_bool(enable_kvcache_store,
+            false,
+            "Use Mooncake Store backed by independent storage clients.");
 
 DEFINE_bool(decode_store_memory_only,
             false,
@@ -117,7 +116,7 @@ void KVCacheStoreConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefetch_batch_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(layers_wise_copy_batchs);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_host_memory_utilization);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(store_memory_utilization);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_kvcache_store);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(encoder_host_cache_ratio);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(decode_store_memory_only);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_protocol);
@@ -132,7 +131,7 @@ void KVCacheStoreConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefetch_batch_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(layers_wise_copy_batchs);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_host_memory_utilization);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(store_memory_utilization);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_kvcache_store);
   XLLM_CONFIG_ASSIGN_FROM_JSON(encoder_host_cache_ratio);
   XLLM_CONFIG_ASSIGN_FROM_JSON(decode_store_memory_only);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_protocol);
@@ -154,7 +153,7 @@ void KVCacheStoreConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, max_host_memory_utilization);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, store_memory_utilization);
+      config_json, default_config, enable_kvcache_store);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, encoder_host_cache_ratio);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -185,12 +184,9 @@ void KVCacheStoreConfig::initialize() {
   }
   CHECK_GE(max_host_memory_utilization(), 0.0);
   CHECK_LE(max_host_memory_utilization(), 1.0);
-  CHECK_GE(store_memory_utilization(), 0.0);
-  CHECK_LT(store_memory_utilization(), 1.0);
   CHECK(encoder_host_cache_ratio() >= 0.0 && encoder_host_cache_ratio() < 1.0)
       << "encoder_host_cache_ratio must be in [0, 1) to leave Host KV space.";
-  CHECK(store_memory_utilization() == 0.0 ||
-        max_host_memory_utilization() > 0.0)
+  CHECK(!enable_kvcache_store() || max_host_memory_utilization() > 0.0)
       << "Store requires Host cache memory.";
 }
 

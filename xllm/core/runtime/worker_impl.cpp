@@ -3504,7 +3504,7 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
       .supports_host_kv_offload = Platform::supports_host_kv_offload(),
       .enable_prefix_cache = options_.enable_prefix_cache(),
       .enable_disagg_pd = options_.enable_disagg_pd(),
-      .enable_kvcache_store = options_.cache_store_enabled(),
+      .enable_kvcache_store = options_.enable_kvcache_store(),
       .instance_role = options_.instance_role(),
       .has_key_cache_shape =
           shape.has_key_cache_shape() && capacity.has_kv_cache(),
@@ -3633,7 +3633,6 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
       .kv_split_full_domain_size(static_cast<int32_t>(dp_local_size))
       .kv_split_size(parallel_args.kv_split_size_effective())
       .max_host_memory_utilization(options_.max_host_memory_utilization())
-      .store_memory_utilization(options_.store_memory_utilization())
       .encoder_host_cache_ratio(encoder_host_cache_enabled
                                     ? options_.encoder_host_cache_ratio()
                                     : 0.0)
@@ -3642,7 +3641,7 @@ WorkerImpl::create_hierarchy_kv_cache_transfer() {
       .host_block_counts(options_.host_block_counts())
       .instance_role(options_.instance_role())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-      .enable_kvcache_store(options_.cache_store_enabled())
+      .enable_kvcache_store(options_.enable_kvcache_store())
       .store_protocol(options_.store_protocol())
       .store_rdma_devices(options_.store_rdma_devices())
       .store_master_server_address(options_.store_master_server_address())
@@ -3794,7 +3793,7 @@ void WorkerImpl::init_hierarchy_kv_cache_transfer(
       << "Hierarchy KV cache transfer context is already initialized.";
   hierarchy_kv_cache_transfer_context_.emplace(
       HierarchyKVCacheTransferContext{kv_cache_shape, kv_cache_create_options});
-  if (options_.cache_store_enabled()) {
+  if (options_.enable_kvcache_store()) {
     CHECK(options_.host_cache_enabled())
         << "KV cache Store requires Host cache blocks.";
   }
