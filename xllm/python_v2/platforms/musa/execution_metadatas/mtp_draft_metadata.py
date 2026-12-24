@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import Protocol, cast
 
 import torch
 
@@ -24,8 +24,10 @@ from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 
-if TYPE_CHECKING:
-    from xllm.python.model_executor.sampling_metadata import ModelSamplingInput
+
+class _DraftSampling(Protocol):
+    is_unconstrained_greedy: bool
+    return_confidence: bool
 
 
 def mtp_draft_selection(input_batch: InputBatch) -> tuple[torch.Tensor, int] | None:
@@ -47,8 +49,10 @@ def mtp_draft_selection(input_batch: InputBatch) -> tuple[torch.Tensor, int] | N
     return selected, steps
 
 
-def mtp_step_kv_lengths(kv_seq_lens: torch.Tensor, selected_rows: torch.Tensor, step: int) -> torch.Tensor:
-    """KV lengths for one later draft step. Invalid rows stay at length 1."""
+def mtp_step_kv_lengths(
+    kv_seq_lens: torch.Tensor, selected_rows: torch.Tensor, step: int | torch.Tensor
+) -> torch.Tensor:
+    """KV lengths for one step or a column of draft offsets. Invalid rows stay at length 1."""
     valid = selected_rows >= 0
     base = kv_seq_lens.index_select(0, selected_rows.clamp_min(0))
     return torch.where(valid, base + step, 1)
@@ -83,7 +87,7 @@ class MtpDraftMetadataBuilder:
         self._page_size = key.shape[1]
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> MtpDraftMetadata:
-        sampling = cast("ModelSamplingInput | MtpDraftMetadata | None", input_batch.sampling)
+        sampling = cast("_DraftSampling | MtpDraftMetadata | None", input_batch.sampling)
         if sampling is None:
             return MtpDraftMetadata(None, 1)
         if not isinstance(sampling, MtpDraftMetadata) and (

@@ -14,9 +14,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from unittest.mock import patch
+
 import pytest
 import torch
 
+from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
 from xllm.python_v2.model_executor.input_batch import InputBatch
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
@@ -28,7 +32,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata 
     PagedAttentionMetadataBuilder,
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import QsaMetadata, QsaMetadataBuilder
-from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config
+from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config, Qwen4Model
 from xllm.python_v2.platforms.musa.ops.attention.qsa import QsaIndexer
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, Qwen4LayerCache
 from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
@@ -119,6 +123,16 @@ def test_mtp_graph_keeps_a_scheduler_for_each_later_step() -> None:
     assert captured.draft_step_schedulers[0].tolist() == [10, 1]
     assert captured.draft_step_schedulers[1].tolist() == [11, 1]
     torch.testing.assert_close(captured.graph_scheduler, torch.tensor(lengths, dtype=torch.int32))
+    step_addresses = [step.data_ptr() for step in captured.draft_step_lengths]
+
+    QsaMetadata({}, 4, sparse=True).prepare_decode(captured)
+    replay = _batch(_Sampling(torch.tensor([2, -1], dtype=torch.int32), 3), lengths)
+    builder.update_persistent(captured, replay, _view(lengths))
+
+    assert [step.tolist() for step in captured.draft_step_lengths] == [[9, 1], [10, 1]]
+    assert [step.data_ptr() for step in captured.draft_step_lengths] == step_addresses
+    assert captured.draft_step_schedulers[0].tolist() == [10, 1]
+    assert captured.draft_step_schedulers[1].tolist() == [11, 1]
 
 
 def _qsa_indexer(device: torch.device, dtype: torch.dtype) -> QsaIndexer:
@@ -165,6 +179,9 @@ def test_qsa_recursive_decode_uses_selected_lengths_across_sparse_boundary() -> 
     output = indexer(lengths - 1, meta, projection, None, (query, query, torch.ones_like(query), query))
     assert meta.kv_lengths == (11, 2049)
     torch.testing.assert_close(output, torch.full_like(query, 0.5))
+    cached = indexer(lengths - 1, meta, projection, None, (query, query, query, query), kv_cache_written=True)
+    torch.testing.assert_close(cached, output)
+    assert values.flatten(0, 1)[meta.slot_mapping].eq(1).all()
 
 
 @torch.no_grad()
@@ -205,3 +222,39 @@ def test_qsa_draft_prefix_finalizes_like_serial_writes() -> None:
     cache.zero_()
     store((2, 3))
     torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+    cfg = replace(indexer.cfg, hidden_size=2048, n_heads=16, n_kv_heads=2, num_experts=8)
+    model = Qwen4Model(cfg, cache.dtype, device)
+    for param in model.parameters():
+        param.fill_(0.01)
+    model.layers[0].mlp.gate_up.fill_(0.01)
+    model.layers[0].mlp.down.fill_(0.01)
+    keys = cache.new_zeros(17, 128, 2, 256)
+    values = torch.zeros_like(keys)
+    slot = torch.tensor([2048], device=device, dtype=torch.int32)
+    pages = torch.arange(17, device=device, dtype=torch.int32)[None]
+    meta = PagedAttentionMetadata(
+        {0: (keys, values)}, slot, pages, slot + 1, slot.new_tensor([0, 1]), (1,), None, 1, 2049, False
+    )
+    qsa = QsaMetadata({0: cache.new_zeros(17, 128, 1, 128)}, 4, sparse=True)
+    context = ForwardContext({PagedAttentionMetadata: meta, QsaMetadata: qsa})
+    with set_forward_context(context), patch(f"{QsaIndexer.__module__}.reshape_paged_cache") as write:
+        assert model(slot.new_zeros(1), slot).isfinite().all()
+        write.assert_not_called()
+    assert qsa.complete.tolist() == [512] and keys[-1, 0].any() and values[-1, 0].any()
+
+    lengths = torch.arange(5, 13, device=device, dtype=torch.int32)
+    table = lengths[:, None].repeat(1, 3)
+    pages, slots, held = torch.empty_like(table), torch.empty_like(lengths), torch.empty_like(lengths)
+    steps = lengths.new_empty(2, 2)
+    for rows in (8, 4):
+        torch.ops.xllm_ops.qwen4_update_paged_decode_metadata(
+            table[:rows], lengths[:rows] - 1, lengths[:rows], pages, slots, held, 1
+        )
+        selected = lengths.new_tensor([3, 6][: rows // 4])
+        torch.ops.xllm_ops.qwen4_update_mtp_draft_step_lengths(held, selected, steps)
+        assert steps.tolist() == ([[9, 12], [10, 13]] if rows == 8 else [[9, 1], [10, 1]])
+    assert held.tolist() == [5, 6, 7, 8, 1, 1, 1, 1]
+    assert slots.tolist() == [4, 5, 6, 7, -1, -1, -1, -1]
+    torch.testing.assert_close(pages[:4], table[:4])
+    assert pages[4:].count_nonzero() == 0

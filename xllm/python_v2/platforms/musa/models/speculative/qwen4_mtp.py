@@ -123,6 +123,7 @@ class Qwen4MtpForCausalLM(Qwen4ForCausalLM):
 
     def precompile_draft_kernels(self) -> None:
         self._precompile_tilelang(1)
+        self.warmup_jit_kernels()
 
     def __init__(
         self,

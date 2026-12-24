@@ -352,11 +352,14 @@ class MusaExecutor:
         if self._dsv41_target or self._is_dspark:
             self._attention_warmed_up = True
             return
-        if self._is_draft:
+        precompile = (
+            self._precompile_draft_kernels if self._is_draft else getattr(self.model, "warmup_jit_kernels", None)
+        )
+        if precompile is not None:
             with ThreadPoolExecutor(max_workers=1) as pool:
-                draft = pool.submit(self._precompile_draft_kernels)
+                kernels = pool.submit(precompile)
                 self._warmup_fa3()
-                draft.result()
+                kernels.result()
         else:
             self._warmup_fa3()
         self._attention_warmed_up = True

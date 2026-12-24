@@ -19,8 +19,10 @@ limitations under the License.
 #include <musa_bf16.h>
 #include <musa_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <limits>
 
 #include "core/kernels/musa/musa_ops_api.h"
@@ -71,6 +73,7 @@ struct QsaSelectParams {
   int32_t page_size;
   int32_t table_width;
   int32_t num_pages;
+  int32_t candidate_stride;
 };
 
 struct QsaStoreParams {
@@ -354,6 +357,7 @@ __device__ __forceinline__ void find_radix_bucket_256(const uint32_t hist[256],
                                                       int32_t& remaining,
                                                       int32_t& gt_total,
                                                       int32_t& done) {
+  const int32_t target = remaining;
   const int32_t bin = 255 - thread;
   const int32_t lane = thread & 31;
   const int32_t warp = thread >> 5;
@@ -388,7 +392,6 @@ __device__ __forceinline__ void find_radix_bucket_256(const uint32_t hist[256],
       warp > 0 ? static_cast<int32_t>(warp_sums[warp - 1]) : 0;
   const int32_t total_incl = warp_base + inclusive;
   const int32_t total_excl = total_incl - count;
-  const int32_t target = remaining;
   if (total_excl < target && total_incl >= target) {
     gt_total += total_excl;
     const int32_t new_remaining = target - total_excl;
@@ -408,7 +411,7 @@ __global__ void paged_qsa_select_candidates(QsaSelectParams params) {
   const int32_t thread = threadIdx.x;
   const int32_t complete = min(
       params.complete[row], params.table_width * (params.page_size / kRatio));
-  if (complete <= kTopK) {
+  if (complete <= 0) {
     return;
   }
   const int32_t lane = thread % kGroupThreads;
@@ -434,7 +437,8 @@ __global__ void paged_qsa_select_candidates(QsaSelectParams params) {
   const int32_t count = max(0, min(per_shard, complete - first));
 
   if (complete <= kMaxCandidates) {
-    const int64_t output = static_cast<int64_t>(row) * kMaxCandidates + first;
+    const int64_t output =
+        static_cast<int64_t>(row) * params.candidate_stride + first;
     for (int32_t base = 0; base < count; base += kGroupsPerBlock) {
       const int32_t local = base + local_group;
       const int32_t group = first + local;
@@ -471,19 +475,11 @@ __global__ void paged_qsa_select_candidates(QsaSelectParams params) {
     return;
   }
 
+  constexpr int32_t kItems = 2 * kTopK / kSelectThreads;
+  using ShardSort = cub::BlockRadixSort<float, kSelectThreads, kItems, int32_t>;
+  __shared__ typename ShardSort::TempStorage sort_storage;
   __shared__ float best_score[2 * kTopK];
   __shared__ int32_t best_group[2 * kTopK];
-  __shared__ float next_score[kTopK];
-  __shared__ int32_t next_group[kTopK];
-  __shared__ uint32_t hist[256];
-  __shared__ uint32_t warp_sums[8];
-  __shared__ uint32_t prefix;
-  __shared__ uint32_t mask;
-  __shared__ int32_t remaining;
-  __shared__ int32_t gt_total;
-  __shared__ int32_t gt_pos;
-  __shared__ int32_t eq_pos;
-  __shared__ int32_t done;
   for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
     best_score[index] = -INFINITY;
     best_group[index] = kInvalidGroup;
@@ -492,87 +488,30 @@ __global__ void paged_qsa_select_candidates(QsaSelectParams params) {
     for (int32_t base = 0; base < kTopK; base += kGroupsPerBlock) {
       const int32_t local = base + local_group;
       const int32_t group = first + tile + local;
-      const bool active = tile + local < count;
-      const float score =
-          score_group_vec(params, q_reg, row, group, lane, active);
+      const float score = score_group_vec(
+          params, q_reg, row, group, lane, tile + local < count);
       if (lane == 0) {
         best_score[kTopK + local] = score;
         best_group[kTopK + local] = score == -INFINITY ? kInvalidGroup : group;
       }
     }
-    if (thread == 0) {
-      prefix = 0u;
-      mask = 0u;
-      remaining = kTopK;
-      gt_total = 0;
-      gt_pos = 0;
-      eq_pos = 0;
-      done = 0;
-    }
     __syncthreads();
-    const uint32_t key0 = score_to_radix_key(best_score[thread]);
-    const uint32_t key1 = score_to_radix_key(best_score[thread + 256]);
-    const uint32_t key2 = score_to_radix_key(best_score[thread + 512]);
-    const uint32_t key3 = score_to_radix_key(best_score[thread + 768]);
-    for (int32_t shift = 24; shift >= 0; shift -= 8) {
-      if (done) {
-        break;
-      }
-      hist[thread] = 0u;
-      __syncthreads();
-      const uint32_t cur_prefix = prefix;
-      const uint32_t cur_mask = mask;
-      if ((key0 & cur_mask) == cur_prefix) {
-        atomicAdd(&hist[(key0 >> shift) & 0xffu], 1u);
-      }
-      if ((key1 & cur_mask) == cur_prefix) {
-        atomicAdd(&hist[(key1 >> shift) & 0xffu], 1u);
-      }
-      if ((key2 & cur_mask) == cur_prefix) {
-        atomicAdd(&hist[(key2 >> shift) & 0xffu], 1u);
-      }
-      if ((key3 & cur_mask) == cur_prefix) {
-        atomicAdd(&hist[(key3 >> shift) & 0xffu], 1u);
-      }
-      __syncthreads();
-      find_radix_bucket_256(hist,
-                            warp_sums,
-                            thread,
-                            shift,
-                            prefix,
-                            mask,
-                            remaining,
-                            gt_total,
-                            done);
+    float scores[kItems];
+    int32_t groups[kItems];
+#pragma unroll
+    for (int32_t item = 0; item < kItems; ++item) {
+      const int32_t index = thread * kItems + item;
+      scores[item] = best_score[index];
+      groups[item] = best_group[index];
     }
-    const uint32_t threshold = prefix;
-    const uint32_t thresh_mask = mask;
-    const int32_t gt_base = gt_total;
-    const int32_t eq_need = remaining;
-    auto emit_item = [&](uint32_t key, int32_t idx) {
-      const uint32_t masked = key & thresh_mask;
-      if (masked > threshold) {
-        const int32_t pos = atomicAdd(&gt_pos, 1);
-        if (pos < kTopK) {
-          next_score[pos] = best_score[idx];
-          next_group[pos] = best_group[idx];
-        }
-      } else if (masked == threshold) {
-        const int32_t pos = atomicAdd(&eq_pos, 1);
-        if (pos < eq_need && gt_base + pos < kTopK) {
-          next_score[gt_base + pos] = best_score[idx];
-          next_group[gt_base + pos] = best_group[idx];
-        }
+    ShardSort(sort_storage).SortDescending(scores, groups);
+#pragma unroll
+    for (int32_t item = 0; item < kItems; ++item) {
+      const int32_t index = thread * kItems + item;
+      if (index < kTopK) {
+        best_score[index] = scores[item];
+        best_group[index] = groups[item];
       }
-    };
-    emit_item(key0, thread);
-    emit_item(key1, thread + 256);
-    emit_item(key2, thread + 512);
-    emit_item(key3, thread + 768);
-    __syncthreads();
-    for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
-      best_score[index] = next_score[index];
-      best_group[index] = next_group[index];
     }
     __syncthreads();
   }
@@ -596,53 +535,101 @@ __global__ void __launch_bounds__(kSelectThreads)
     comp[r] = min(params.complete[row_base + r], max_groups);
     max_c = max(max_c, comp[r]);
   }
-  if (max_c <= kTopK) {
+  if (max_c <= 0) {
     return;
   }
 
-  // Fast path (<= 32k context): share compressed KV key loads across 4 MTP
-  // rows!
-  if (max_c <= kMaxCandidates) {
-    // 4 rows * 4 heads * 128 bf16 = 4 KB SMEM.
-    // 256 threads each load one 16B uint4 (8 bf16) -> 256 * 8 = 2048 bf16.
-    __shared__ uint4 s_q_u4[4 * kHeads * kDim / kWidth];
-    Bf16* s_q = reinterpret_cast<Bf16*>(s_q_u4);
-    s_q_u4[thread] = reinterpret_cast<const uint4*>(
-        params.query + static_cast<int64_t>(row_base) * kHeads * kDim)[thread];
-    __syncthreads();
+  // 4 rows * 4 heads * 128 bf16 = 4 KB SMEM.
+  // 256 threads each load one 16B uint4 (8 bf16) -> 256 * 8 = 2048 bf16.
+  __shared__ uint4 s_q_u4[4 * kHeads * kDim / kWidth];
+  Bf16* s_q = reinterpret_cast<Bf16*>(s_q_u4);
+  s_q_u4[thread] = reinterpret_cast<const uint4*>(
+      params.query + static_cast<int64_t>(row_base) * kHeads * kDim)[thread];
+  __syncthreads();
 
-    const int32_t lane = thread % kGroupThreads;
-    const int32_t local_group = thread / kGroupThreads;
-    constexpr int32_t kGroupsPerBlock = kSelectThreads / kGroupThreads;
+  const int32_t lane = thread % kGroupThreads;
+  const int32_t local_group = thread / kGroupThreads;
+  constexpr int32_t kGroupsPerBlock = kSelectThreads / kGroupThreads;
 
-    const int32_t per_shard = (max_c + kSelectShards - 1) / kSelectShards;
-    const int32_t first = shard * per_shard;
-    const int32_t count = max(0, min(per_shard, max_c - first));
-    const int32_t groups_per_page = params.page_size / kRatio;
+  const int32_t per_shard = (max_c + kSelectShards - 1) / kSelectShards;
+  const int32_t first = shard * per_shard;
+  const int32_t count = max(0, min(per_shard, max_c - first));
+  const int32_t groups_per_page = params.page_size / kRatio;
 
-    for (int32_t base = 0; base < count; base += kGroupsPerBlock) {
-      const int32_t local = base + local_group;
-      const int32_t group = first + local;
-      const bool active = local < count;
-      const int32_t page_idx = active ? (group / groups_per_page) : 0;
-      const int32_t slot =
-          active ? ((group % groups_per_page) * kRatio + kRatio - 1) : 0;
+  for (int32_t base = 0; base < count; base += kGroupsPerBlock) {
+    const int32_t local = base + local_group;
+    const int32_t group = first + local;
+    const bool active = local < count;
+    const int32_t page_idx = active ? (group / groups_per_page) : 0;
+    const int32_t slot =
+        active ? ((group % groups_per_page) * kRatio + kRatio - 1) : 0;
 
-      int32_t pages[4];
+    int32_t pages[4];
+#pragma unroll
+    for (int32_t r = 0; r < 4; ++r) {
+      pages[r] =
+          active ? params.table[(row_base + r) * params.table_width + page_idx]
+                 : -1;
+    }
+    const bool shared_valid =
+        active && pages[0] >= 0 && pages[0] < params.num_pages &&
+        pages[0] == pages[1] && pages[0] == pages[2] && pages[0] == pages[3];
+
+    if (shared_valid) {
+      const int64_t key_offset =
+          (static_cast<int64_t>(pages[0]) * params.page_size + slot) * kDim;
+      alignas(16) Bf16 key_buf[kWidth];
+      *reinterpret_cast<uint4*>(key_buf) = *reinterpret_cast<const uint4*>(
+          params.cache + key_offset + lane * kWidth);
+      float k_val[kWidth];
+#pragma unroll
+      for (int32_t item = 0; item < kWidth; ++item) {
+        k_val[item] = __bfloat162float(key_buf[item]);
+      }
 #pragma unroll
       for (int32_t r = 0; r < 4; ++r) {
-        pages[r] =
-            active
-                ? params.table[(row_base + r) * params.table_width + page_idx]
-                : -1;
+        const Bf16* q_row = s_q + r * kHeads * kDim;
+        float dots[kHeads];
+#pragma unroll
+        for (int32_t head = 0; head < kHeads; ++head) {
+          alignas(16) Bf16 q_buf[kWidth];
+          *reinterpret_cast<uint4*>(q_buf) = *reinterpret_cast<const uint4*>(
+              q_row + head * kDim + lane * kWidth);
+          float acc = 0.0f;
+#pragma unroll
+          for (int32_t item = 0; item < kWidth; ++item) {
+            acc = fmaf(k_val[item], __bfloat162float(q_buf[item]), acc);
+          }
+          dots[head] = acc;
+        }
+        float score = 0.0f;
+#pragma unroll
+        for (int32_t head = 0; head < kHeads; ++head) {
+#pragma unroll
+          for (int32_t shift = kGroupThreads / 2; shift > 0; shift >>= 1) {
+            dots[head] +=
+                __shfl_xor_sync(0xffffffffu, dots[head], shift, kGroupThreads);
+          }
+          score += fmaxf(dots[head], 0.0f);
+        }
+        if (lane == 0 && group < comp[r]) {
+          const int64_t out_idx =
+              static_cast<int64_t>(row_base + r) * params.candidate_stride +
+              group;
+          params.scores[out_idx] = score;
+          params.groups[out_idx] = group;
+        }
       }
-      const bool shared_valid =
-          active && pages[0] >= 0 && pages[0] < params.num_pages &&
-          pages[0] == pages[1] && pages[0] == pages[2] && pages[0] == pages[3];
-
-      if (shared_valid) {
+    } else if (active) {
+#pragma unroll
+      for (int32_t r = 0; r < 4; ++r) {
+        const bool r_valid =
+            (group < comp[r]) && pages[r] >= 0 && pages[r] < params.num_pages;
         const int64_t key_offset =
-            (static_cast<int64_t>(pages[0]) * params.page_size + slot) * kDim;
+            r_valid
+                ? (static_cast<int64_t>(pages[r]) * params.page_size + slot) *
+                      kDim
+                : 0;
         alignas(16) Bf16 key_buf[kWidth];
         *reinterpret_cast<uint4*>(key_buf) = *reinterpret_cast<const uint4*>(
             params.cache + key_offset + lane * kWidth);
@@ -651,265 +638,59 @@ __global__ void __launch_bounds__(kSelectThreads)
         for (int32_t item = 0; item < kWidth; ++item) {
           k_val[item] = __bfloat162float(key_buf[item]);
         }
+        const Bf16* q_row = s_q + r * kHeads * kDim;
+        float dots[kHeads];
 #pragma unroll
-        for (int32_t r = 0; r < 4; ++r) {
-          const Bf16* q_row = s_q + r * kHeads * kDim;
-          float dots[kHeads];
-#pragma unroll
-          for (int32_t head = 0; head < kHeads; ++head) {
-            alignas(16) Bf16 q_buf[kWidth];
-            *reinterpret_cast<uint4*>(q_buf) = *reinterpret_cast<const uint4*>(
-                q_row + head * kDim + lane * kWidth);
-            float acc = 0.0f;
-#pragma unroll
-            for (int32_t item = 0; item < kWidth; ++item) {
-              acc = fmaf(k_val[item], __bfloat162float(q_buf[item]), acc);
-            }
-            dots[head] = acc;
-          }
-          float score = 0.0f;
-#pragma unroll
-          for (int32_t head = 0; head < kHeads; ++head) {
-#pragma unroll
-            for (int32_t shift = kGroupThreads / 2; shift > 0; shift >>= 1) {
-              dots[head] += __shfl_xor_sync(
-                  0xffffffffu, dots[head], shift, kGroupThreads);
-            }
-            score += fmaxf(dots[head], 0.0f);
-          }
-          if (lane == 0 && group < comp[r]) {
-            const int64_t out_idx =
-                static_cast<int64_t>(row_base + r) * kMaxCandidates + group;
-            params.scores[out_idx] = score;
-            params.groups[out_idx] = group;
-          }
-        }
-      } else if (active) {
-#pragma unroll
-        for (int32_t r = 0; r < 4; ++r) {
-          const bool r_valid =
-              (group < comp[r]) && pages[r] >= 0 && pages[r] < params.num_pages;
-          const int64_t key_offset =
-              r_valid
-                  ? (static_cast<int64_t>(pages[r]) * params.page_size + slot) *
-                        kDim
-                  : 0;
-          alignas(16) Bf16 key_buf[kWidth];
-          *reinterpret_cast<uint4*>(key_buf) = *reinterpret_cast<const uint4*>(
-              params.cache + key_offset + lane * kWidth);
-          float k_val[kWidth];
+        for (int32_t head = 0; head < kHeads; ++head) {
+          alignas(16) Bf16 q_buf[kWidth];
+          *reinterpret_cast<uint4*>(q_buf) = *reinterpret_cast<const uint4*>(
+              q_row + head * kDim + lane * kWidth);
+          float acc = 0.0f;
 #pragma unroll
           for (int32_t item = 0; item < kWidth; ++item) {
-            k_val[item] = __bfloat162float(key_buf[item]);
+            acc = fmaf(k_val[item], __bfloat162float(q_buf[item]), acc);
           }
-          const Bf16* q_row = s_q + r * kHeads * kDim;
-          float dots[kHeads];
+          dots[head] = acc;
+        }
+        float score = 0.0f;
 #pragma unroll
-          for (int32_t head = 0; head < kHeads; ++head) {
-            alignas(16) Bf16 q_buf[kWidth];
-            *reinterpret_cast<uint4*>(q_buf) = *reinterpret_cast<const uint4*>(
-                q_row + head * kDim + lane * kWidth);
-            float acc = 0.0f;
+        for (int32_t head = 0; head < kHeads; ++head) {
 #pragma unroll
-            for (int32_t item = 0; item < kWidth; ++item) {
-              acc = fmaf(k_val[item], __bfloat162float(q_buf[item]), acc);
-            }
-            dots[head] = acc;
+          for (int32_t shift = kGroupThreads / 2; shift > 0; shift >>= 1) {
+            dots[head] +=
+                __shfl_xor_sync(0xffffffffu, dots[head], shift, kGroupThreads);
           }
-          float score = 0.0f;
-#pragma unroll
-          for (int32_t head = 0; head < kHeads; ++head) {
-#pragma unroll
-            for (int32_t shift = kGroupThreads / 2; shift > 0; shift >>= 1) {
-              dots[head] += __shfl_xor_sync(
-                  0xffffffffu, dots[head], shift, kGroupThreads);
-            }
-            score += fmaxf(dots[head], 0.0f);
-          }
-          if (lane == 0 && group < comp[r]) {
-            const int64_t out_idx =
-                static_cast<int64_t>(row_base + r) * kMaxCandidates + group;
-            params.scores[out_idx] = r_valid ? score : -INFINITY;
-            params.groups[out_idx] = r_valid ? group : kInvalidGroup;
-          }
+          score += fmaxf(dots[head], 0.0f);
+        }
+        if (lane == 0 && group < comp[r]) {
+          const int64_t out_idx =
+              static_cast<int64_t>(row_base + r) * params.candidate_stride +
+              group;
+          params.scores[out_idx] = r_valid ? score : -INFINITY;
+          params.groups[out_idx] = r_valid ? group : kInvalidGroup;
         }
       }
     }
-    return;
   }
+}
 
-  // Fallback for >32k context: run exact per-row shard top-k sequentially for
-  // the 4 rows.
-  const int32_t lane = thread % kGroupThreads;
-  const int32_t local_group = thread / kGroupThreads;
-  constexpr int32_t kGroupsPerBlock = kSelectThreads / kGroupThreads;
-  __shared__ float best_score[2 * kTopK];
-  __shared__ int32_t best_group[2 * kTopK];
-  __shared__ float next_score[kTopK];
-  __shared__ int32_t next_group[kTopK];
-  __shared__ uint32_t hist[256];
-  __shared__ uint32_t warp_sums[8];
-  __shared__ uint32_t prefix;
-  __shared__ uint32_t mask;
-  __shared__ int32_t remaining;
-  __shared__ int32_t gt_total;
-  __shared__ int32_t gt_pos;
-  __shared__ int32_t eq_pos;
-  __shared__ int32_t done;
-
-  for (int32_t r = 0; r < 4; ++r) {
-    const int32_t row = row_base + r;
-    const int32_t complete = comp[r];
-    if (complete <= kTopK) {
-      continue;
-    }
-    float q_reg[kHeads][kWidth];
-    const Bf16* query_row =
-        params.query + static_cast<int64_t>(row) * kHeads * kDim;
+__device__ __forceinline__ void sort_qsa_topk_descending(uint2* selected) {
+  static_assert(kTopK == 2 * kSelectThreads);
+  const int32_t thread = threadIdx.x;
 #pragma unroll
-    for (int32_t head = 0; head < kHeads; ++head) {
-      alignas(16) Bf16 q_buf[kWidth];
-      *reinterpret_cast<uint4*>(q_buf) = *reinterpret_cast<const uint4*>(
-          query_row + head * kDim + lane * kWidth);
+  for (int32_t width = 2; width <= kTopK; width *= 2) {
 #pragma unroll
-      for (int32_t item = 0; item < kWidth; ++item) {
-        q_reg[head][item] = __bfloat162float(q_buf[item]);
-      }
-    }
-    const int32_t per_shard = (complete + kSelectShards - 1) / kSelectShards;
-    const int32_t first = shard * per_shard;
-    const int32_t count = max(0, min(per_shard, complete - first));
-    if (complete <= kMaxCandidates) {
-      const int64_t output = static_cast<int64_t>(row) * kMaxCandidates + first;
-      for (int32_t base = 0; base < count; base += kGroupsPerBlock) {
-        const int32_t local = base + local_group;
-        const int32_t group = first + local;
-        const float score =
-            score_group_vec(params, q_reg, row, group, lane, local < count);
-        if (lane == 0 && local < count) {
-          params.scores[output + local] = score;
-          params.groups[output + local] =
-              score == -INFINITY ? kInvalidGroup : group;
-        }
-      }
-      continue;
-    }
-    const int64_t output =
-        (static_cast<int64_t>(row) * kSelectShards + shard) * kTopK;
-    if (count <= kTopK) {
-      for (int32_t local = thread + count; local < kTopK;
-           local += kSelectThreads) {
-        params.scores[output + local] = -INFINITY;
-        params.groups[output + local] = kInvalidGroup;
-      }
-      for (int32_t base = 0; base < count; base += kGroupsPerBlock) {
-        const int32_t local = base + local_group;
-        const int32_t group = first + local;
-        const float score =
-            score_group_vec(params, q_reg, row, group, lane, local < count);
-        if (lane == 0 && local < count) {
-          params.scores[output + local] = score;
-          params.groups[output + local] =
-              score == -INFINITY ? kInvalidGroup : group;
-        }
-      }
-      continue;
-    }
-    for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
-      best_score[index] = -INFINITY;
-      best_group[index] = kInvalidGroup;
-    }
-    for (int32_t tile = 0; tile < count; tile += kTopK) {
-      for (int32_t base = 0; base < kTopK; base += kGroupsPerBlock) {
-        const int32_t local = base + local_group;
-        const int32_t group = first + tile + local;
-        const bool active = tile + local < count;
-        const float score =
-            score_group_vec(params, q_reg, row, group, lane, active);
-        if (lane == 0) {
-          best_score[kTopK + local] = score;
-          best_group[kTopK + local] =
-              score == -INFINITY ? kInvalidGroup : group;
-        }
-      }
-      __syncthreads();
-      const uint32_t key0 = score_to_radix_key(best_score[thread]);
-      const uint32_t key1 = score_to_radix_key(best_score[thread + 256]);
-      const uint32_t key2 = score_to_radix_key(best_score[thread + 512]);
-      const uint32_t key3 = score_to_radix_key(best_score[thread + 768]);
-      if (thread == 0) {
-        prefix = 0u;
-        mask = 0u;
-        remaining = kTopK;
-        gt_total = 0;
-        gt_pos = 0;
-        eq_pos = 0;
-        done = 0;
-      }
-      __syncthreads();
-      for (int32_t shift = 24; shift >= 0; shift -= 8) {
-        if (done) {
-          break;
-        }
-        hist[thread] = 0u;
-        __syncthreads();
-        const uint32_t cur_prefix = prefix;
-        const uint32_t cur_mask = mask;
-        if ((key0 & cur_mask) == cur_prefix)
-          atomicAdd(&hist[(key0 >> shift) & 0xffu], 1u);
-        if ((key1 & cur_mask) == cur_prefix)
-          atomicAdd(&hist[(key1 >> shift) & 0xffu], 1u);
-        if ((key2 & cur_mask) == cur_prefix)
-          atomicAdd(&hist[(key2 >> shift) & 0xffu], 1u);
-        if ((key3 & cur_mask) == cur_prefix)
-          atomicAdd(&hist[(key3 >> shift) & 0xffu], 1u);
-        __syncthreads();
-        find_radix_bucket_256(hist,
-                              warp_sums,
-                              thread,
-                              shift,
-                              prefix,
-                              mask,
-                              remaining,
-                              gt_total,
-                              done);
-      }
-      const uint32_t threshold = prefix;
-      const uint32_t thresh_mask = mask;
-      const int32_t gt_base = gt_total;
-      const int32_t eq_need = remaining;
-      auto emit_item = [&](uint32_t key, int32_t idx) {
-        const uint32_t masked = key & thresh_mask;
-        if (masked > threshold) {
-          const int32_t pos = atomicAdd(&gt_pos, 1);
-          if (pos < kTopK) {
-            next_score[pos] = best_score[idx];
-            next_group[pos] = best_group[idx];
-          }
-        } else if (masked == threshold) {
-          const int32_t pos = atomicAdd(&eq_pos, 1);
-          if (pos < eq_need && gt_base + pos < kTopK) {
-            next_score[gt_base + pos] = best_score[idx];
-            next_group[gt_base + pos] = best_group[idx];
-          }
-        }
-      };
-      emit_item(key0, thread);
-      emit_item(key1, thread + 256);
-      emit_item(key2, thread + 512);
-      emit_item(key3, thread + 768);
-      __syncthreads();
-      for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
-        best_score[index] = next_score[index];
-        best_group[index] = next_group[index];
+    for (int32_t stride = width / 2; stride > 0; stride /= 2) {
+      const int32_t left = 2 * thread - (thread & (stride - 1));
+      const int32_t right = left + stride;
+      const uint2 first = selected[left];
+      const uint2 second = selected[right];
+      if ((first.x <= second.x) == ((left & width) == 0)) {
+        selected[left] = second;
+        selected[right] = first;
       }
       __syncthreads();
     }
-    for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
-      params.scores[output + index] = best_score[index];
-      params.groups[output + index] = best_group[index];
-    }
-    __syncthreads();
   }
 }
 
@@ -919,36 +700,35 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
   const int32_t complete = min(
       params.complete[row], params.table_width * (params.page_size / kRatio));
   const int32_t length = params.lengths[row];
-  __shared__ int32_t best_group[kTopK];
+  __shared__ uint2 selected[kTopK];
   __shared__ uint32_t hist[256];
   __shared__ uint32_t warp_sums[8];
   __shared__ uint32_t prefix;
   __shared__ uint32_t mask;
   __shared__ int32_t remaining;
   __shared__ int32_t gt_total;
-  __shared__ int32_t gt_pos;
-  __shared__ int32_t eq_pos;
   __shared__ int32_t done;
 
-  if (complete <= kTopK) {
+  const float* row_scores =
+      params.scores + static_cast<int64_t>(row) * params.candidate_stride;
+  const int32_t* row_groups =
+      params.groups + static_cast<int64_t>(row) * params.candidate_stride;
+  if (complete < kTopK) {
     for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
-      best_group[index] = index < complete ? index : kInvalidGroup;
+      selected[index] = index < complete
+                            ? make_uint2(score_to_radix_key(row_scores[index]),
+                                         row_groups[index])
+                            : make_uint2(0u, kInvalidGroup);
     }
     __syncthreads();
   } else {
     __shared__ uint16_t s_keys[kMaxCandidates];
     const int32_t total = min(complete, kMaxCandidates);
-    const float* row_scores =
-        params.scores + static_cast<int64_t>(row) * kMaxCandidates;
-    const int32_t* row_groups =
-        params.groups + static_cast<int64_t>(row) * kMaxCandidates;
     if (thread == 0) {
       prefix = 0u;
       mask = 0u;
       remaining = kTopK;
       gt_total = 0;
-      gt_pos = 0;
-      eq_pos = 0;
       done = 0;
     }
     hist[thread] = 0u;
@@ -966,31 +746,23 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
     find_radix_bucket_256(
         hist, warp_sums, thread, 24, prefix, mask, remaining, gt_total, done);
 
-    // Pass 1 (SMEM only): build second-byte histogram if needed.
-    if (!done) {
-      hist[thread] = 0u;
-      __syncthreads();
-      const uint32_t cur_hi = prefix >> 16;
-      const uint32_t cur_m16 = mask >> 16;
-      for (int32_t idx = thread; idx < total; idx += kSelectThreads) {
-        const uint32_t k16 = s_keys[idx];
-        if ((k16 & cur_m16) == cur_hi) {
-          atomicAdd(&hist[k16 & 0xffu], 1u);
-        }
+    hist[thread] = 0u;
+    __syncthreads();
+    const uint32_t cur_hi = prefix >> 16;
+    const uint32_t cur_m16 = mask >> 16;
+    for (int32_t idx = thread; idx < total; idx += kSelectThreads) {
+      const uint32_t k16 = s_keys[idx];
+      if ((k16 & cur_m16) == cur_hi) {
+        atomicAdd(&hist[k16 & 0xffu], 1u);
       }
-      __syncthreads();
-      find_radix_bucket_256(
-          hist, warp_sums, thread, 16, prefix, mask, remaining, gt_total, done);
     }
+    __syncthreads();
+    find_radix_bucket_256(
+        hist, warp_sums, thread, 16, prefix, mask, remaining, gt_total, done);
 
-    // Passes 2 & 3 (only on tiny 16-bit tie bucket!): exact 32-bit
-    // tie-breaking.
     const uint32_t hi16_prefix = prefix >> 16;
     const uint32_t hi16_mask = mask >> 16;
     for (int32_t shift = 8; shift >= 0; shift -= 8) {
-      if (done) {
-        break;
-      }
       hist[thread] = 0u;
       __syncthreads();
       const uint32_t cur_prefix = prefix;
@@ -1015,72 +787,43 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
                             done);
     }
 
-    // Emit pass: SMEM-filtered + warp-aggregated __ballot_sync!
     const uint32_t threshold = prefix;
-    const uint32_t thresh_mask = mask;
     const uint32_t thresh_hi16 = threshold >> 16;
-    const uint32_t mask_hi16 = thresh_mask >> 16;
-    const bool need_lo16 = (thresh_mask & 0xffffu) != 0u;
     const int32_t gt_base = gt_total;
     const int32_t eq_need = remaining;
-    const int32_t lane32 = thread & 31;
-    const uint32_t lower_mask = (1u << lane32) - 1u;
+    using RankScan = cub::BlockScan<uint32_t, kSelectThreads>;
+    __shared__ typename RankScan::TempStorage scan_storage;
+    constexpr uint32_t kEqualUnit = 1u << 16;
+    static_assert(kMaxCandidates < kEqualUnit);
+    uint32_t preceding = 0;
     for (int32_t base = 0; base < total; base += kSelectThreads) {
       const int32_t idx = base + thread;
-      bool is_gt = false;
-      bool is_eq = false;
-      if (idx < total) {
-        const uint32_t m16 = static_cast<uint32_t>(s_keys[idx]) & mask_hi16;
-        if (m16 > thresh_hi16) {
-          is_gt = true;
-        } else if (m16 == thresh_hi16) {
-          if (!need_lo16) {
-            is_eq = true;
-          } else {
-            const uint32_t masked =
-                score_to_radix_key(row_scores[idx]) & thresh_mask;
-            is_gt = (masked > threshold);
-            is_eq = (masked == threshold);
-          }
-        }
+      const bool candidate = idx < total && s_keys[idx] >= thresh_hi16;
+      const uint32_t key = candidate ? score_to_radix_key(row_scores[idx]) : 0u;
+      const bool is_gt = candidate && key > threshold;
+      const bool is_eq = candidate && key == threshold;
+      const uint32_t counts = is_gt ? 1u : (is_eq ? kEqualUnit : 0u);
+      uint32_t rank;
+      uint32_t block_total;
+      RankScan(scan_storage).ExclusiveSum(counts, rank, block_total);
+      rank += preceding;
+      preceding += block_total;
+      if (is_gt) {
+        selected[rank % kEqualUnit] = make_uint2(key, row_groups[idx]);
+      } else if (is_eq && rank / kEqualUnit < eq_need) {
+        selected[gt_base + rank / kEqualUnit] =
+            make_uint2(key, row_groups[idx]);
       }
-      const uint32_t gt_ballot = __ballot_sync(0xffffffffu, is_gt);
-      if (gt_ballot != 0u) {
-        int32_t warp_base = 0;
-        if (lane32 == 0) {
-          warp_base = atomicAdd(&gt_pos, __popc(gt_ballot));
-        }
-        warp_base = __shfl_sync(0xffffffffu, warp_base, 0);
-        if (is_gt) {
-          const int32_t pos = warp_base + __popc(gt_ballot & lower_mask);
-          if (pos < kTopK) {
-            best_group[pos] = row_groups[idx];
-          }
-        }
-      }
-      const uint32_t eq_ballot = __ballot_sync(0xffffffffu, is_eq);
-      if (eq_ballot != 0u) {
-        int32_t warp_base = 0;
-        if (lane32 == 0) {
-          warp_base = atomicAdd(&eq_pos, __popc(eq_ballot));
-        }
-        warp_base = __shfl_sync(0xffffffffu, warp_base, 0);
-        if (is_eq) {
-          const int32_t pos = warp_base + __popc(eq_ballot & lower_mask);
-          if (pos < eq_need && gt_base + pos < kTopK) {
-            best_group[gt_base + pos] = row_groups[idx];
-          }
-        }
-      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 
+  sort_qsa_topk_descending(selected);
   int32_t* out_slots = params.slots + static_cast<int64_t>(row) * kOutWidth;
   const int32_t* row_table =
       params.table + static_cast<int64_t>(row) * params.table_width;
   for (int32_t g_idx = thread; g_idx < kTopK; g_idx += kSelectThreads) {
-    const int32_t group = best_group[g_idx];
+    const int32_t group = selected[g_idx].y;
     int32_t base_phys = -1;
     if (group >= 0 && group < complete) {
       const int32_t logical = group * kRatio;
@@ -1108,7 +851,7 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
   if (thread < kRatio - 1) {
     const int32_t tail = complete * kRatio + thread;
     int32_t phys = -1;
-    if (tail < length) {
+    if (tail >= 0 && tail < length) {
       const int32_t page_idx = tail / params.page_size;
       if (page_idx < params.table_width) {
         const int32_t page = row_table[page_idx];
@@ -1286,10 +1029,13 @@ torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
     CHECK(tensor.is_contiguous() && tensor.device() == query.device());
   }
   const c10::cuda::CUDAGuard guard(query.device());
-  auto scores = torch::empty({rows, kMaxCandidates},
+  const int64_t max_groups = block_table.size(1) * (cache.size(1) / kRatio);
+  const int32_t candidate_stride =
+      static_cast<int32_t>(std::min<int64_t>(max_groups, kMaxCandidates));
+  auto scores = torch::empty({rows, candidate_stride},
                              query.options().dtype(torch::kFloat));
-  auto groups =
-      torch::empty({rows, kMaxCandidates}, query.options().dtype(torch::kInt));
+  auto groups = torch::empty({rows, candidate_stride},
+                             query.options().dtype(torch::kInt));
   auto slots =
       torch::empty({rows, kOutWidth}, query.options().dtype(torch::kInt));
   const auto bf16_ptr = [](const torch::Tensor& tensor) {
@@ -1305,9 +1051,12 @@ torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
                                slots.data_ptr<int32_t>(),
                                static_cast<int32_t>(cache.size(1)),
                                static_cast<int32_t>(block_table.size(1)),
-                               static_cast<int32_t>(cache.size(0))};
+                               static_cast<int32_t>(cache.size(0)),
+                               candidate_stride};
   const auto stream = at::cuda::getCurrentCUDAStream();
-  if (rows >= 4 && (rows % 4) == 0) {
+  constexpr int64_t kMinGroupedRows = 32;
+  if (rows >= kMinGroupedRows && rows % 4 == 0 &&
+      max_groups <= kMaxCandidates) {
     const dim3 grid(kSelectShards, static_cast<uint32_t>(rows / 4));
     paged_qsa_select_candidates_m4<<<grid, kSelectThreads, 0, stream>>>(params);
   } else {
@@ -1466,98 +1215,94 @@ __global__ void __launch_bounds__(
   const int32_t* index_row = indices + static_cast<int64_t>(row) * width;
   const int32_t num_tiles = (end - begin + kAttnTileK - 1) / kAttnTileK;
 
-  // Prologue: load tile 0 into buffer 0.
-  if constexpr (kFixedRepeat == 4) {
-    const int32_t j0 = begin + warp;
-    const int32_t s0 = (j0 < end) ? __ldg(index_row + j0) : -1;
-    const bool v0 = (s0 >= 0 && s0 < num_slots);
-    if (lane == 0) {
-      smem_valid[0][warp] = v0 ? 1u : 0u;
+  constexpr bool kPrefetchSlots = kSplit && kFixedRepeat == 8;
+  const int32_t slot_offset = warp & (kAttnTileK - 1);
+  const bool load_value = warp >= kAttnTileK;
+  const Bf16* cache = load_value ? value : key;
+  auto load_indices = [&](int32_t first_tile) {
+    const int32_t pos = begin + (first_tile + lane) * kAttnTileK + slot_offset;
+    return pos < end ? __ldg(index_row + pos) : -1;
+  };
+  int32_t prefetched_slot = kPrefetchSlots ? load_indices(0) : -1;
+  auto slot_at = [&](int32_t tile) {
+    if constexpr (kPrefetchSlots) {
+      const int32_t source = tile & (kAttnWarpSize - 1);
+      if (source == 0 && tile != 0) {
+        prefetched_slot = load_indices(tile);
+      }
+      return __shfl_sync(kFullWarp, prefetched_slot, source, kAttnWarpSize);
+    } else {
+      const int32_t pos = begin + tile * kAttnTileK + slot_offset;
+      return pos < end ? __ldg(index_row + pos) : -1;
     }
-    if (v0) {
-      const int64_t kv_base =
-          (static_cast<int64_t>(s0) * num_kv_heads + kv_head) * kAttnHeadDim;
-      smem_k[0][warp][lane] =
-          __ldg(reinterpret_cast<const uint4*>(key + kv_base) + lane);
-      smem_v[0][warp][lane] =
-          __ldg(reinterpret_cast<const uint4*>(value + kv_base) + lane);
-    }
-  } else if constexpr (kFixedRepeat == 8) {
-    const int32_t slot_t = warp & 3;
-    const bool load_v = (warp >= 4);
-    const Bf16* kv_src = load_v ? value : key;
-    const int32_t j0 = begin + slot_t;
-    const int32_t s0 = (j0 < end) ? __ldg(index_row + j0) : -1;
-    const bool v0 = (s0 >= 0 && s0 < num_slots);
-    if (!load_v && lane == 0) {
-      smem_valid[0][slot_t] = v0 ? 1u : 0u;
-    }
-    if (v0) {
-      const int64_t kv_base =
-          (static_cast<int64_t>(s0) * num_kv_heads + kv_head) * kAttnHeadDim;
-      const uint4 val =
-          __ldg(reinterpret_cast<const uint4*>(kv_src + kv_base) + lane);
-      if (load_v) {
-        smem_v[0][slot_t][lane] = val;
-      } else {
-        smem_k[0][slot_t][lane] = val;
+  };
+
+  auto load_vectors = [&](int32_t tile, uint4& next_k, uint4& next_v) {
+    const int32_t slot = slot_at(tile);
+    const bool valid = slot >= 0 && slot < num_slots;
+    if (valid) {
+      const int64_t base =
+          (static_cast<int64_t>(slot) * num_kv_heads + kv_head) * kAttnHeadDim;
+      next_k = __ldg(reinterpret_cast<const uint4*>(cache + base) + lane);
+      if constexpr (kFixedRepeat == 4) {
+        next_v = __ldg(reinterpret_cast<const uint4*>(value + base) + lane);
       }
     }
-  } else {
-    for (int32_t t = warp; t < kAttnTileK; t += repeat) {
-      const int32_t j0 = begin + t;
-      const int32_t s0 = (j0 < end) ? __ldg(index_row + j0) : -1;
-      const bool v0 = (s0 >= 0 && s0 < num_slots);
+    return valid;
+  };
+  auto store_vectors =
+      [&](int32_t stage, bool valid, uint4 next_k, uint4 next_v) {
+        if (!load_value && lane == 0) {
+          smem_valid[stage][slot_offset] = valid;
+        }
+        if (valid) {
+          if (load_value) {
+            smem_v[stage][slot_offset][lane] = next_k;
+          } else {
+            smem_k[stage][slot_offset][lane] = next_k;
+          }
+          if constexpr (kFixedRepeat == 4) {
+            smem_v[stage][slot_offset][lane] = next_v;
+          }
+        }
+      };
+  auto load_generic = [&](int32_t stage, int32_t tile) {
+    for (int32_t token = warp; token < kAttnTileK; token += repeat) {
+      const int32_t pos = begin + tile * kAttnTileK + token;
+      const int32_t slot = pos < end ? __ldg(index_row + pos) : -1;
+      const bool valid = slot >= 0 && slot < num_slots;
       if (lane == 0) {
-        smem_valid[0][t] = v0 ? 1u : 0u;
+        smem_valid[stage][token] = valid;
       }
-      if (v0) {
-        const int64_t kv_base =
-            (static_cast<int64_t>(s0) * num_kv_heads + kv_head) * kAttnHeadDim;
-        smem_k[0][t][lane] =
-            __ldg(reinterpret_cast<const uint4*>(key + kv_base) + lane);
-        smem_v[0][t][lane] =
-            __ldg(reinterpret_cast<const uint4*>(value + kv_base) + lane);
+      if (valid) {
+        const int64_t base =
+            (static_cast<int64_t>(slot) * num_kv_heads + kv_head) *
+            kAttnHeadDim;
+        smem_k[stage][token][lane] =
+            __ldg(reinterpret_cast<const uint4*>(key + base) + lane);
+        smem_v[stage][token][lane] =
+            __ldg(reinterpret_cast<const uint4*>(value + base) + lane);
       }
     }
+  };
+  if constexpr (kFixedRepeat > 0) {
+    uint4 first_k{}, first_v{};
+    const bool valid = load_vectors(0, first_k, first_v);
+    store_vectors(0, valid, first_k, first_v);
+  } else {
+    load_generic(0, 0);
   }
   __syncthreads();
 
   for (int32_t tile = 0; tile < num_tiles; ++tile) {
     const int32_t cur = tile & 1;
     const int32_t nxt = cur ^ 1;
-    const bool has_next = (tile + 1 < num_tiles);
-
-    // Issue global loads for tile + 1 into registers while computing cur tile.
-    uint4 next_k, next_v;
+    const bool has_next = tile + 1 < num_tiles;
+    uint4 next_k{}, next_v{};
     bool next_valid = false;
-    if (has_next) {
-      if constexpr (kFixedRepeat == 4) {
-        const int32_t jn = begin + (tile + 1) * kAttnTileK + warp;
-        const int32_t sn = (jn < end) ? __ldg(index_row + jn) : -1;
-        next_valid = (sn >= 0 && sn < num_slots);
-        if (next_valid) {
-          const int64_t kv_base =
-              (static_cast<int64_t>(sn) * num_kv_heads + kv_head) *
-              kAttnHeadDim;
-          next_k = __ldg(reinterpret_cast<const uint4*>(key + kv_base) + lane);
-          next_v =
-              __ldg(reinterpret_cast<const uint4*>(value + kv_base) + lane);
-        }
-      } else if constexpr (kFixedRepeat == 8) {
-        const int32_t slot_t = warp & 3;
-        const bool load_v = (warp >= 4);
-        const Bf16* kv_src = load_v ? value : key;
-        const int32_t jn = begin + (tile + 1) * kAttnTileK + slot_t;
-        const int32_t sn = (jn < end) ? __ldg(index_row + jn) : -1;
-        next_valid = (sn >= 0 && sn < num_slots);
-        if (next_valid) {
-          const int64_t kv_base =
-              (static_cast<int64_t>(sn) * num_kv_heads + kv_head) *
-              kAttnHeadDim;
-          next_k =
-              __ldg(reinterpret_cast<const uint4*>(kv_src + kv_base) + lane);
-        }
+    if constexpr (kFixedRepeat > 0) {
+      if (has_next) {
+        next_valid = load_vectors(tile + 1, next_k, next_v);
       }
     }
 
@@ -1580,7 +1325,7 @@ __global__ void __launch_bounds__(
       const float tile_max = fmaxf(fmaxf(d0, d1), fmaxf(d2, d3));
       const float new_max =
           (running_sum > 0.0f) ? fmaxf(running_max, tile_max) : tile_max;
-      if (running_sum > 0.0f) {
+      if (running_sum > 0.0f && new_max > running_max) {
         const float corr = exp2f(running_max - new_max);
         running_sum *= corr;
 #pragma unroll
@@ -1612,45 +1357,10 @@ __global__ void __launch_bounds__(
     }
 
     if (has_next) {
-      if constexpr (kFixedRepeat == 4) {
-        if (lane == 0) {
-          smem_valid[nxt][warp] = next_valid ? 1u : 0u;
-        }
-        if (next_valid) {
-          smem_k[nxt][warp][lane] = next_k;
-          smem_v[nxt][warp][lane] = next_v;
-        }
-      } else if constexpr (kFixedRepeat == 8) {
-        const int32_t slot_t = warp & 3;
-        const bool load_v = (warp >= 4);
-        if (!load_v && lane == 0) {
-          smem_valid[nxt][slot_t] = next_valid ? 1u : 0u;
-        }
-        if (next_valid) {
-          if (load_v) {
-            smem_v[nxt][slot_t][lane] = next_k;
-          } else {
-            smem_k[nxt][slot_t][lane] = next_k;
-          }
-        }
+      if constexpr (kFixedRepeat > 0) {
+        store_vectors(nxt, next_valid, next_k, next_v);
       } else {
-        for (int32_t t = warp; t < kAttnTileK; t += repeat) {
-          const int32_t jn = begin + (tile + 1) * kAttnTileK + t;
-          const int32_t sn = (jn < end) ? __ldg(index_row + jn) : -1;
-          const bool vn = (sn >= 0 && sn < num_slots);
-          if (lane == 0) {
-            smem_valid[nxt][t] = vn ? 1u : 0u;
-          }
-          if (vn) {
-            const int64_t kv_base =
-                (static_cast<int64_t>(sn) * num_kv_heads + kv_head) *
-                kAttnHeadDim;
-            smem_k[nxt][t][lane] =
-                __ldg(reinterpret_cast<const uint4*>(key + kv_base) + lane);
-            smem_v[nxt][t][lane] =
-                __ldg(reinterpret_cast<const uint4*>(value + kv_base) + lane);
-          }
-        }
+        load_generic(nxt, tile + 1);
       }
       __syncthreads();
     }

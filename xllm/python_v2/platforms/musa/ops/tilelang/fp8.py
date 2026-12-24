@@ -18,6 +18,8 @@ from functools import lru_cache
 
 import torch
 
+_SQMMA_MAX_AVG_ASSIGNMENTS_PER_EXPERT = 6
+
 
 @lru_cache(maxsize=32)
 def _quantize_kernel(hidden_size: int, is_swiglu: bool = False, vector_width: int = 4) -> object:
@@ -204,3 +206,103 @@ def fp8_linear(
     quantized, scales = quantize_fp8(x.reshape(-1, x.shape[-1]))
     output = fp8_linear_quantized(quantized, scales, weight, weight_scales, output=output)
     return output.view(*x.shape[:-1], weight.shape[0])
+
+
+@lru_cache(maxsize=32)
+def _moe_fp8_sqmma_kernel(num_experts: int, out_features: int, in_features: int) -> object:
+    """One CTA per expert and output block, with FP32 accumulation across scale groups."""
+    import tilelang
+    import tilelang.language as T
+
+    assignments = T.dynamic("assignments")
+    tile_rows = 16
+    groups = in_features // 128
+    blocks = out_features // 128
+
+    @T.prim_func
+    def _moe_fp8_sqmma(
+        inputs: T.Tensor((assignments, in_features), "float8_e4m3fn"),
+        scales: T.Tensor((assignments, groups), "float32"),
+        weight: T.Tensor((num_experts, out_features, in_features), "float8_e4m3fn"),
+        weight_scales: T.Tensor((num_experts, blocks, groups), "float32"),
+        ends: T.Tensor((num_experts,), "int32"),
+        output: T.Tensor((assignments, out_features), "bfloat16"),
+    ) -> None:
+        with T.Kernel(blocks, num_experts, threads=256) as (block, expert):
+            start = T.if_then_else(expert > 0, ends[expert - 1], 0)
+            end = ends[expert]
+            column = block * 128
+            activations = T.alloc_shared((tile_rows, 128), "float8_e4m3fn")
+            weights = T.alloc_shared((128, 128), "float8_e4m3fn")
+            row_scales = T.alloc_shared((tile_rows,), "float32")
+            partial = T.alloc_fragment((tile_rows, 128), "float32")
+            total = T.alloc_fragment((tile_rows, 128), "float32")
+            result = T.alloc_shared((tile_rows, 128), "bfloat16")
+            for chunk in T.serial(T.ceildiv(end - start, tile_rows)):
+                base = start + chunk * tile_rows
+                T.clear(total)
+                for group in T.Pipelined(groups, num_stages=2):
+                    T.copy(weight[expert, column : column + 128, group * 128 : (group + 1) * 128], weights)
+                    for row, lane in T.Parallel(tile_rows, 128):
+                        activations[row, lane] = T.if_then_else(
+                            base + row < end, inputs[base + row, group * 128 + lane], T.cast(0, "float8_e4m3fn")
+                        )
+                    for row in T.Parallel(tile_rows):
+                        row_scales[row] = T.if_then_else(base + row < end, scales[base + row, group], 0.0)
+                    T.clear(partial)
+                    T.gemm(activations, weights, partial, transpose_B=True)
+                    weight_scale = weight_scales[expert, block, group]
+                    for row, lane in T.Parallel(tile_rows, 128):
+                        total[row, lane] += partial[row, lane] * (row_scales[row] * weight_scale)
+                T.copy(total, result)
+                for row, lane in T.Parallel(tile_rows, 128):
+                    if base + row < end:
+                        output[base + row, column + lane] = result[row, lane]
+
+    return tilelang.compile(
+        _moe_fp8_sqmma,
+        pass_configs={
+            tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
+            tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+            tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
+        },
+    )
+
+
+def _supports_moe_sqmma(experts: int, hidden: int, intermediate: int) -> bool:
+    """Both projections use int32 offsets; the packed gate/up weight is the larger one."""
+    return min(intermediate, hidden) >= 256 and experts * 2 * intermediate * hidden <= (1 << 31) - 1
+
+
+def precompile_fp8_moe(experts: int, hidden: int, intermediate: int) -> None:
+    for vector_width in (4, 8):
+        _quantize_kernel(hidden, vector_width=vector_width)
+        _quantize_kernel(intermediate, True, vector_width)
+    if _supports_moe_sqmma(experts, hidden, intermediate):
+        _moe_fp8_sqmma_kernel(experts, 2 * intermediate, hidden)
+        _moe_fp8_sqmma_kernel(experts, hidden, intermediate)
+
+
+def fp8_moe(
+    inputs: tuple[torch.Tensor, torch.Tensor],
+    gate_up: tuple[torch.Tensor, torch.Tensor],
+    down: tuple[torch.Tensor, torch.Tensor],
+    counts: torch.Tensor,
+    packed: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    """Reuse expert boundaries for both projections of compact, expert-sorted assignments."""
+    if packed.size(0) == 0:
+        return
+    experts, hidden, intermediate = down[0].shape
+    if packed.size(0) <= _SQMMA_MAX_AVG_ASSIGNMENTS_PER_EXPERT * experts and _supports_moe_sqmma(
+        experts, hidden, intermediate
+    ):
+        ends = counts.cumsum(0, dtype=torch.int32)
+        _moe_fp8_sqmma_kernel(experts, 2 * intermediate, hidden)(*inputs, *gate_up, ends, packed)
+        _moe_fp8_sqmma_kernel(experts, hidden, intermediate)(*quantize_swiglu_fp8(packed), *down, ends, output)
+        return
+    from mate.gemm import ragged_m_moe_gemm_8bit
+
+    ragged_m_moe_gemm_8bit(inputs, gate_up, counts, packed, gemm_mode="per_expert")
+    ragged_m_moe_gemm_8bit(quantize_swiglu_fp8(packed), down, counts, output, gemm_mode="per_expert")

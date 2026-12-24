@@ -146,7 +146,7 @@ class Qwen4MoE(nn.Module):
 
         from mate.gemm import ragged_m_moe_gemm_8bit, ragged_m_moe_gemm_16bit
 
-        from .tilelang.fp8 import quantize_fp8, quantize_swiglu_fp8
+        from .tilelang.fp8 import fp8_moe, quantize_fp8, quantize_swiglu_fp8
 
         if (
             self.cfg.fp8
@@ -154,16 +154,17 @@ class Qwen4MoE(nn.Module):
             and (hidden.size(1) // 128) * 32 <= 1024
             and hasattr(torch.ops.xllm_ops, "fused_moe_preprocess_fp8")
         ):
-            q_rows, s_rows, src_dst, counts = torch.ops.xllm_ops.fused_moe_preprocess_fp8(
+            quantized, scales, src_dst, counts = torch.ops.xllm_ops.fused_moe_preprocess_fp8(
                 hidden.contiguous(), ids.int().contiguous(), self.cfg.num_experts, 128
             )
-            num_assign = q_rows.size(0)
-            packed, result = _prefill_workspace(hidden, num_assign, self.gate_up.size(1))
-            ragged_m_moe_gemm_8bit(
-                (q_rows, s_rows), (self.gate_up, self.gate_up_scale), counts, packed, gemm_mode="per_expert"
-            )
-            ragged_m_moe_gemm_8bit(
-                quantize_swiglu_fp8(packed), (self.down, self.down_scale), counts, result, gemm_mode="per_expert"
+            packed, result = _prefill_workspace(hidden, quantized.size(0), self.gate_up.size(1))
+            fp8_moe(
+                (quantized, scales),
+                (self.gate_up, self.gate_up_scale),
+                (self.down, self.down_scale),
+                counts,
+                packed,
+                result,
             )
             return torch.ops.xllm_ops.moe_combine_result_indexed(
                 result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok, shared_out, shared_gate_logits

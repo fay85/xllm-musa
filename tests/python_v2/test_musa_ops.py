@@ -120,6 +120,8 @@ def test_query_cast_and_gather_fp8_paged_kv_contiguous() -> None:
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_fused_qk_norm_rope_and_fp8_mrope() -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.gemma_qk_norm_rope import fused_qk_norm_rope
+
     dev = torch.device("musa", 0)
     torch.manual_seed(2)
     t, nq, nkv, hd, rdim, eps = 6, 12, 2, 256, 64, 1e-6
@@ -169,6 +171,19 @@ def test_fused_qk_norm_rope_and_fp8_mrope() -> None:
     k_ref = ref_norm_rope(qkv[:, 2 * nq * hd : (2 * nq + nkv) * hd].view(t, nkv, hd), kw, pos1d)
     torch.testing.assert_close(qkv_bf16[:, : nq * hd].view(t, nq, hd), q_ref, rtol=1e-2, atol=2e-2)
     torch.testing.assert_close(k_slice, k_ref, rtol=1e-2, atol=2e-2)
+
+    expected, fused = qkv.clone(), qkv.clone()
+    fused_qk_norm_rope(expected, qw, kw, cos_sin, pos1d, nq, nkv, True, eps)
+    mapping = slots.clone()
+    mapping[1] = -1
+    keys, values = torch.zeros_like(kc_bf16), torch.zeros_like(vc_bf16)
+    assert fused_qk_norm_rope(fused, qw, kw, cos_sin, pos1d, nq, nkv, True, eps, paged_cache=(mapping, keys, values))
+    torch.testing.assert_close(fused, expected, rtol=0, atol=0)
+    for cache, source in zip((keys, values), expected[:, 2 * nq * hd :].chunk(2, dim=1), strict=True):
+        reference = torch.zeros_like(cache)
+        valid = mapping >= 0
+        reference.view(-1, nkv, hd)[mapping[valid].long()] = source[valid].view(-1, nkv, hd)
+        torch.testing.assert_close(cache, reference, rtol=0, atol=0)
 
     # 2D mRoPE FP8 with cache write
     pos2d = torch.randint(0, 32, (3, t), dtype=torch.int64, device=dev)
@@ -256,6 +271,93 @@ def test_fp8_quant_kernels_and_fa3_gate_quant() -> None:
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen4_qsa_select_slots_keeps_earliest_ties_and_tail() -> None:
+    device = torch.device("musa", 0)
+    for pages, lengths in ((32, [0, 2048, 2053, 4095] * 8), (513, [65539, 65540, 65541])):
+        table = torch.arange(pages - 1, -1, -1, dtype=torch.int32).repeat(len(lengths), 1)
+        cache = torch.zeros(pages, 128, 1, 128, dtype=torch.bfloat16, device=device)
+        query = torch.zeros(len(lengths), 4, 128, dtype=torch.bfloat16, device=device)
+        sizes = torch.tensor(lengths, device=device, dtype=torch.int32)
+        blocks = table.to(device)
+        actual = torch.ops.xllm_ops.qwen4_qsa_select_slots(query, cache, blocks, sizes, sizes // 4)
+        scores, candidates = torch.ops.xllm_ops.qwen4_qsa_candidates(query, cache, blocks, sizes // 4)
+        chosen = candidates.gather(1, scores.topk(512).indices)
+        ordered = torch.ops.xllm_ops.qwen4_qsa_map_slots(chosen, blocks, sizes, sizes // 4, None, 128, 4)
+        torch.testing.assert_close(actual, ordered, rtol=0, atol=0)
+        expected = torch.full((len(lengths), 2051), -1, dtype=torch.int32)
+        for row, length in enumerate(lengths):
+            complete = length - length % 4
+            logical = torch.cat((torch.arange(min(complete, 2048)), torch.arange(complete, length)))
+            expected[row, : len(logical)] = table[row, logical // 128] * 128 + (logical % 128).int()
+        torch.testing.assert_close(actual.cpu().sort().values, expected.sort().values, rtol=0, atol=0)
+
+        queries = torch.zeros(len(lengths), 8, 256, dtype=torch.bfloat16, device=device)
+        slot_values = torch.arange(pages * 128) % 17 - 8
+        values = slot_values.to(device=device, dtype=torch.bfloat16)[:, None, None].expand(-1, 1, 256).contiguous()
+        output = torch.ops.xllm_ops.qwen4_qsa_sparse_attention(
+            queries, torch.zeros_like(values), values, actual, 0.0625
+        )
+        valid = expected >= 0
+        sums = slot_values[expected].masked_fill(~valid, 0).sum(dim=1)
+        means = (sums / valid.sum(dim=1).clamp_min(1)).bfloat16()
+        torch.testing.assert_close(output.cpu(), means[:, None, None].expand_as(output), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen4_fp8_moe_ragged_expert_tiles() -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import _supports_moe_sqmma, fp8_moe, quantize_swiglu_fp8
+
+    assert _supports_moe_sqmma(256, 2048, 512)
+    assert not _supports_moe_sqmma(256, 4096, 1024)
+    device = torch.device("musa", 0)
+    torch.manual_seed(17)
+    boundary = [0, 15, 16, 0, 17, 0, 0, 0]
+
+    def quantized(*shape: int) -> tuple[torch.Tensor, torch.Tensor]:
+        values = torch.randn(*shape, device=device).to(torch.float8_e4m3fn)
+        scale_shape = (shape[0], *(width // 128 for width in shape[1:]))
+        return values, torch.rand(*scale_shape, device=device) * 0.25 + 0.01
+
+    def reference(
+        inputs: tuple[torch.Tensor, torch.Tensor], weights: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        rows = inputs[0].cpu().double() * inputs[1].cpu().double().repeat_interleave(128, 1)
+        scales = weights[1].cpu().double().repeat_interleave(128, 1).repeat_interleave(128, 2)
+        experts = weights[0].cpu().double() * scales
+        return torch.cat([part @ weight.T for part, weight in zip(rows.split(counts), experts, strict=True)])
+
+    compact = quantized(sum(boundary), 256)
+    gate_up = quantized(len(boundary), 512, 256)
+    down = quantized(len(boundary), 256, 256)
+    expanded = boundary.copy()
+    expanded[4] += 1
+    for counts in ([0] * len(boundary), boundary, expanded):
+        assignments = sum(counts)
+        inputs = tuple(torch.cat((part, part[-1:]))[:assignments] for part in compact)
+        packed = torch.full((assignments, 512), torch.nan, device=device, dtype=torch.bfloat16)
+        result = packed.new_full((assignments, 256), torch.nan)
+        routing = torch.tensor(counts, device=device, dtype=torch.int32)
+        fp8_moe(inputs, gate_up, down, routing, packed, result)
+        if not assignments:
+            continue
+        torch.testing.assert_close(packed.cpu().double(), reference(inputs, gate_up), rtol=0.005, atol=1e-5)
+        torch.testing.assert_close(
+            result.cpu().double(), reference(quantize_swiglu_fp8(packed), down), rtol=0.005, atol=1e-5
+        )
+        if counts == boundary:
+            graph = torch.musa.MUSAGraph()
+            with torch.musa.graph(graph):
+                fp8_moe(inputs, gate_up, down, routing, packed, result)
+            expected = result.clone()
+            routing[4] -= 1
+            packed.fill_(torch.nan)
+            result.fill_(torch.nan)
+            graph.replay()
+            torch.testing.assert_close(result[:-1], expected[:-1], rtol=0, atol=0)
+            assert packed[-1].isnan().all() and result[-1].isnan().all()
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_qwen4_gdn_verify_preserves_small_decay_and_slot_ownership() -> None:
     from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_direct import try_verify_in_place
 
@@ -283,12 +385,50 @@ def test_qwen4_gdn_verify_preserves_small_decay_and_slot_ownership() -> None:
         expected[4 + step].copy_(state.new_tensor([rate ** (step + 1) for rate in decay])[:, None, None])
     torch.testing.assert_close(state, expected, rtol=1e-6, atol=0)
 
+    slots = torch.arange(1, 258, device=device, dtype=torch.int32)
+    accepted = torch.full_like(slots, 3)
+    owners = slots.new_full((258,), -1)
+    checkpoints = torch.empty_like(owners)
+    initial = torch.empty_like(owners, dtype=torch.bool)
+    conv_slots = torch.empty_like(owners, dtype=torch.int64)
+    conv_accepted = torch.empty_like(conv_slots)
+    torch.ops.xllm_ops.gdn_update_verify_metadata(
+        slots, slots, accepted, 4, owners, owners, initial, checkpoints, conv_slots, conv_accepted
+    )
+    assert owners[-2:].tolist() == [257, 0]
+    assert initial[-2:].tolist() == [True, False]
+    assert checkpoints[-2:].tolist() == [1030, -1]
+    assert conv_slots[-2:].tolist() == [257, -1]
+    assert conv_accepted[-2:].tolist() == [3, 1]
+
+    read, write, conv_i32 = (torch.empty_like(owners[:4]) for _ in range(3))
+    sources, targets = slots.new_tensor([0, 2, -1]), slots.new_tensor([3, 1, -1])
+    outputs = (read, write, initial[:4], checkpoints[:4], conv_slots[:4], conv_accepted[:4], conv_i32)
+    torch.ops.xllm_ops.gdn_update_verify_metadata(sources, targets, accepted[:3], 4, *outputs)
+    assert read.tolist() == [0, 2, -1, 0] and write.tolist() == [3, 1, -1, 0]
+    assert initial[:4].tolist() == [False, True, False, False]
+    assert checkpoints[:4].tolist() == [0, 10, -1, -1]
+    assert conv_slots[:4].tolist() == conv_i32.tolist() == [3, 1, -1, -1]
+    history = qkv.new_ones(2, 32, 6)
+    verified = torch.ops.xllm_ops.causal_conv1d_spec_verify(
+        qkv.new_ones(2, 32, 4), qkv.new_ones(32, 4), history, slots.new_tensor([-1, 1]), slots.new_tensor([0, 4])
+    )
+    assert verified[0].count_nonzero() == 0 and verified[1].gt(0).all() and history[0].eq(1).all()
+
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_skinny_gemms_and_conv_verify_proj() -> None:
     dev = torch.device("musa", 0)
-    torch.manual_seed(4)
+    normed = torch.arange(3 * 4 * 2048, device=dev).view(3, 4, 2048).sin().bfloat16()
+    gate = normed.roll(7, dims=2)
+    mixed = torch.ops.xllm_ops.qwen4_hc_gate_mix(normed.flatten(1), gate.flatten(1), 4)
+    expected = (normed.cpu().double() * gate.cpu().double().sigmoid()).mean(1)
+    torch.testing.assert_close(mixed.cpu().double(), expected, rtol=0.005, atol=1e-6)
+    padded = [torch.nn.functional.pad(part, (0, 8)).flatten(1) for part in (normed, gate)]
+    generic = torch.ops.xllm_ops.qwen4_hc_gate_mix(*padded, 4)
+    torch.testing.assert_close(mixed, generic[:, :2048], rtol=0, atol=0)
 
+    torch.manual_seed(4)
     # BF16 skinny GEMM
     x = torch.randn(4, 5120, dtype=torch.bfloat16, device=dev) * 0.1
     w = torch.randn(48, 5120, dtype=torch.bfloat16, device=dev) * 0.1

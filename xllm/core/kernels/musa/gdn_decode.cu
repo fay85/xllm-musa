@@ -2736,6 +2736,33 @@ torch::Tensor fused_gated_delta_rule_decode(
 
 namespace {
 
+constexpr int32_t kConvVerifyCheckThreads = 64;
+
+__device__ __forceinline__ bool invalid_conv_verify_row(int64_t slot,
+                                                        int64_t accepted,
+                                                        int64_t num_state_slots,
+                                                        int64_t token_count) {
+  return slot >= num_state_slots || accepted < 1 || accepted > token_count;
+}
+
+__global__ void __launch_bounds__(kConvVerifyCheckThreads)
+    validate_conv_verify_rows(const int64_t* state_indices,
+                              const int64_t* accepted,
+                              int64_t batch,
+                              int64_t num_state_slots,
+                              int64_t token_count) {
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= batch) {
+    return;
+  }
+  const int64_t slot = state_indices[row];
+  if (slot >= 0 && invalid_conv_verify_row(
+                       slot, accepted[row], num_state_slots, token_count)) {
+    __trap();
+  }
+}
+
 template <typename Scalar, int32_t Width>
 __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
                                                const Scalar* weight,
@@ -2769,9 +2796,8 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
     }
     return;
   }
-  if (slot >= num_state_slots || accepted[row] < 1 ||
-      accepted[row] > token_count) {
-    __trap();
+  if (invalid_conv_verify_row(
+          slot, accepted[row], num_state_slots, token_count)) {
     return;
   }
   const int64_t state_offset =
@@ -3166,6 +3192,17 @@ torch::Tensor causal_conv1d_spec_verify(
       static_cast<uint32_t>((input.size(1) + kThreads - 1) / kThreads),
       static_cast<uint32_t>(input.size(0)));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const uint32_t check_blocks = static_cast<uint32_t>(
+      (input.size(0) + kConvVerifyCheckThreads - 1) / kConvVerifyCheckThreads);
+  validate_conv_verify_rows<<<check_blocks,
+                              kConvVerifyCheckThreads,
+                              0,
+                              stream>>>(indices.data_ptr<int64_t>(),
+                                        accepted.data_ptr<int64_t>(),
+                                        input.size(0),
+                                        state.size(0),
+                                        input.size(2));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   DISPATCH_HALF_TYPES(input.scalar_type(), "causal_conv1d_spec_verify", [&] {
     if (input.size(2) == 4) {
       launch_causal_conv_spec_verify<scalar_t, 4>(

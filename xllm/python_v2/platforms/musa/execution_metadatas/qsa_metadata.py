@@ -24,24 +24,37 @@ class QsaMetadata:
     def requires_sparse(self, length: int, budget: int) -> bool:
         return length > budget if self.sparse is None else self.sparse
 
-    def prepare_decode(self, attention: PagedAttentionMetadata, *, sparse: bool, width: int = 1) -> None:
-        self.sparse = sparse
-        if not sparse:
+    def prepare_decode(self, attention: PagedAttentionMetadata) -> None:
+        """Build token-level QSA inputs once per forward, inside the captured graph."""
+        if not self.sparse:
             return
         attention.graph_scheduler = None
         lengths = attention.kv_seq_lens
-        if width > 1:
-            table = attention.block_table
-            if self.row_lengths is None:
-                self.row_lengths = lengths.new_empty((lengths.numel(), width))
-                self.row_table = table.new_empty((lengths.numel(), width, table.size(1)))
-            offsets = torch.arange(1 - width, 1, device=lengths.device, dtype=lengths.dtype)
-            torch.add(lengths[:, None], offsets, out=self.row_lengths)
-            self.row_table.copy_(table[:, None, :])
-            lengths = self.row_lengths.flatten()
+        width = attention.max_query_len
+        rows = lengths.numel() * width
         if self.complete is None:
-            self.complete = torch.empty_like(lengths)
-        torch.div(lengths, self.compress_ratio, rounding_mode="floor", out=self.complete)
+            self.complete = lengths.new_empty(rows)
+        if width == 1:
+            torch.div(lengths, self.compress_ratio, rounding_mode="floor", out=self.complete)
+            return
+
+        table = attention.block_table
+        if table is None:
+            raise ValueError("Sparse QSA verification requires a block table")
+        if self.row_lengths is None:
+            self.row_lengths = lengths.new_empty(rows)
+            self.row_table = table.new_zeros((rows, table.size(1)))
+        prepare_rows = getattr(torch.ops.xllm_ops, "qwen4_qsa_prepare_graph_rows", None)
+        if lengths.device.type == "musa" and prepare_rows is not None:
+            page_size = next(iter(self.index.values())).size(1)
+            prepare_rows(
+                lengths, table, self.row_lengths, self.row_table, self.complete, width, self.compress_ratio, page_size
+            )
+            return
+        offsets = torch.arange(1 - width, 1, device=lengths.device, dtype=lengths.dtype)
+        torch.add(lengths[:, None], offsets, out=self.row_lengths.view(-1, width))
+        self.row_table.view(lengths.numel(), width, -1).copy_(table[:, None, :])
+        torch.div(self.row_lengths, self.compress_ratio, rounding_mode="floor", out=self.complete)
 
 
 class QsaMetadataBuilder:

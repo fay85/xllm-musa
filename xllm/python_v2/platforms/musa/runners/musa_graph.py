@@ -151,13 +151,10 @@ _SHARED_DEVICE_STREAMS: dict[int, object] = {}
 
 
 def _shared_musa_graph_stream(device: torch.device) -> object:
-    """Share one MUSA graph stream per device across serial target/draft runners.
+    """Share a warmup stream for the per-device MusaAllReduceNorm IPC buffer.
 
-    Serial target and MTP draft graphs share the per-device MusaAllReduceNorm
-    IPC signal buffer. Running them on separate streams with cross-stream
-    wait_stream chains can deadlock on multi-rank warmup/replay; sharing a
-    single per-device graph stream keeps all graph captures and replays
-    strictly FIFO without adding runtime synchronization overhead.
+    Each runner owns its capture pool. Normal replay stays on the caller's
+    stream with the input and metadata updates.
     """
     index = device.index if device.index is not None else torch.musa.current_device()
     with _SHARED_STREAM_LOCK:
@@ -321,8 +318,9 @@ class MusaGraphRunner:
                 yield
                 return
             if self._stream is None:
-                self._stream = _shared_musa_graph_stream(self.config.device)
-                self._pool = torch.musa.graph_pool_handle()
+                with torch.musa.device(self.config.device):
+                    self._stream = _shared_musa_graph_stream(self.config.device)
+                    self._pool = torch.musa.graph_pool_handle()
             caller = torch.musa.current_stream(self.config.device)
             with torch.musa.stream(self._stream):
                 self._stream.wait_stream(caller)

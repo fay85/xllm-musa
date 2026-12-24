@@ -97,7 +97,7 @@ class Qwen4Attention(Qwen3_5Attention):
         super().__init__(cfg, layer_id, dtype, device, rotary)
         self.indexer = QsaIndexer(cfg, layer_id, dtype, device, index_rotary)
 
-    def _project_sparse_qkv(self, positions, hidden):
+    def _project_sparse_qkv(self, positions, hidden, meta):
         qkv = self.qkv_proj(hidden)
         fused = (
             qkv.device.type == "musa"
@@ -105,10 +105,11 @@ class Qwen4Attention(Qwen3_5Attention):
             and self.head_dim == 256
             and self.rotary.rotary_dim == 64
         )
+        kv_cache_written = False
         if fused:
             from xllm.python_v2.platforms.musa.ops.tilelang.gemma_qk_norm_rope import fused_qk_norm_rope
 
-            fused_qk_norm_rope(
+            kv_cache_written = fused_qk_norm_rope(
                 qkv,
                 self.q_norm.weight,
                 self.k_norm.weight,
@@ -120,6 +121,7 @@ class Qwen4Attention(Qwen3_5Attention):
                 self.cfg.rms_norm_eps,
                 self.cfg.rope_scaling_mrope_section,
                 self.cfg.rope_scaling_mrope_interleaved,
+                paged_cache=None if meta.is_prefill else (meta.slot_mapping, *meta.caches[self.layer_id]),
             )
         query, gate, key, value = qkv.split((self.q_size, self.q_size, self.kv_size, self.kv_size), -1)
         query = query.view(-1, self.num_heads, self.head_dim)
@@ -128,7 +130,7 @@ class Qwen4Attention(Qwen3_5Attention):
         if not fused:
             query = self.rotary(positions, self.q_norm(query.contiguous()))
             key = self.rotary(positions, self.k_norm(key.contiguous()))
-        return query, key, value.view_as(key), gate
+        return (query, key, value.view_as(key), gate), kv_cache_written
 
     def forward(self, positions, hidden):
         meta = get_execution_context(PagedAttentionMetadata)
@@ -136,10 +138,10 @@ class Qwen4Attention(Qwen3_5Attention):
         projection = self.indexer.update_cache(hidden, meta, qsa)
         if projection is None:
             return super().forward(positions, hidden)
-        qkv = self._project_sparse_qkv(positions, hidden)
+        qkv, kv_cache_written = self._project_sparse_qkv(positions, hidden, meta)
         if qsa.row_lengths is not None:
-            meta = replace(meta, kv_seq_lens=qsa.row_lengths.flatten(), block_table=qsa.row_table.flatten(0, 1))
-        output = self.indexer(positions, meta, projection, qsa.complete, qkv)
+            meta = replace(meta, kv_seq_lens=qsa.row_lengths, block_table=qsa.row_table)
+        output = self.indexer(positions, meta, projection, qsa.complete, qkv, kv_cache_written=kv_cache_written)
         return self.o_proj(output.flatten(1))
 
 
@@ -210,6 +212,9 @@ class Qwen4Model(Qwen3_5Model):
     def _forward_streams_and_mix(
         self, input_ids: torch.Tensor, positions: torch.Tensor, streams: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        qsa = get_execution_context(QsaMetadata)
+        if qsa is not None:
+            qsa.prepare_decode(get_execution_context(PagedAttentionMetadata))
         if streams.device.type == "musa" and streams.size(0) <= 32:
             streams = streams.contiguous()
         pending = None
@@ -304,6 +309,27 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
     def supports_unscaled_fp8_kv_cache(self) -> bool:
         return False
 
+    def warmup_jit_kernels(self) -> None:
+        if self.device.type != "musa":
+            return
+        cfg = self.cfg
+        with torch.musa.device(self.device):
+            if cfg.fp8:
+                from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import precompile_fp8_moe
+
+                precompile_fp8_moe(cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size // cfg.tp_size)
+            if cfg.head_dim == 256 and int(cfg.head_dim * cfg.partial_rotary_factor) == 64:
+                from xllm.python_v2.platforms.musa.ops.tilelang.gemma_qk_norm_rope import _fused_qk_norm_rope_kernel
+
+                heads, kv_heads = cfg.head_split()
+                sections = cfg.rope_scaling_mrope_section
+                variants = ((), sections) if len(sections) == 3 and sum(sections) == 32 else ((),)
+                for section in variants:
+                    for position_dtype in ("int32", "int64"):
+                        _fused_qk_norm_rope_kernel(
+                            heads, kv_heads, True, section, cfg.rope_scaling_mrope_interleaved, position_dtype
+                        )
+
     def can_execute_graph(self, inputs: ModelInput) -> bool:
         metadata = inputs.metadata
         if not isinstance(metadata, AttentionMetadataView) or metadata.block_table is None:
@@ -368,8 +394,7 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
         return int(self._max_kv_length(inputs, metadata) > self.cfg.indexer_budget)
 
     def prepare_graph_inputs(self, tokens: torch.Tensor, contexts: dict[type[object], object], variant: int) -> None:
-        attention = contexts[PagedAttentionMetadata]
-        contexts[QsaMetadata].prepare_decode(attention, sparse=bool(variant), width=attention.max_query_len)
+        contexts[QsaMetadata].sparse = bool(variant)
         if PleMetadata not in contexts:
             return
         for index, state in contexts[PleMetadata].caches.items():

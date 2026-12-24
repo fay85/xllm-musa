@@ -32,8 +32,7 @@ def supports_sparse_qsa_decode(cfg, device: torch.device, dtype: torch.dtype) ->
         and cfg.head_dim == 256
         and cfg.indexer_budget == 2048
         and _supports_final_qsa_keys(cfg)
-        and hasattr(torch.ops.xllm_ops, "qwen4_qsa_candidates")
-        and hasattr(torch.ops.xllm_ops, "qwen4_qsa_map_slots")
+        and hasattr(torch.ops.xllm_ops, "qwen4_qsa_select_slots")
         and hasattr(torch.ops.xllm_ops, "qwen4_qsa_index_q_norm_rope")
         and hasattr(torch.ops.xllm_ops, "qwen4_qsa_sparse_attention")
     )
@@ -41,20 +40,6 @@ def supports_sparse_qsa_decode(cfg, device: torch.device, dtype: torch.dtype) ->
 
 _QSA_PREFILL_MAX_ROWS = 512
 _QSA_PREFILL_MAX_SCORES = 4 * 1024 * 1024
-
-
-def select_qsa_slots(
-    index_query: torch.Tensor,
-    index_cache: torch.Tensor,
-    table: torch.Tensor,
-    lengths: torch.Tensor,
-    complete: torch.Tensor,
-    budget: int,
-    ratio: int,
-) -> torch.Tensor:
-    scores, candidates = torch.ops.xllm_ops.qwen4_qsa_candidates(index_query.contiguous(), index_cache, table, complete)
-    chosen = candidates.gather(1, scores.topk(budget // ratio).indices)
-    return torch.ops.xllm_ops.qwen4_qsa_map_slots(chosen, table, lengths, complete, None, index_cache.size(1), ratio)
 
 
 def hybrid_qsa_prefill(
@@ -107,14 +92,12 @@ def hybrid_qsa_prefill(
             end = min(width, begin + _QSA_PREFILL_MAX_ROWS)
             rows = slice(start + begin, start + end)
             lengths = torch.arange(prefix + begin + 1, prefix + end + 1, device=query.device, dtype=torch.int32)
-            slots = select_qsa_slots(
-                index_query[rows],
+            slots = torch.ops.xllm_ops.qwen4_qsa_select_slots(
+                index_query[rows].contiguous(),
                 index_cache,
                 table[request].expand(end - begin, -1).contiguous(),
                 lengths,
                 lengths // ratio,
-                budget,
-                ratio,
             )
             torch.ops.xllm_ops.qwen4_qsa_prefill(query[rows].contiguous(), keys, values, slots, output[rows])
         start += width
@@ -178,14 +161,12 @@ class QsaIndexer(nn.Module):
         complete: torch.Tensor,
         gate: torch.Tensor,
     ) -> torch.Tensor:
-        physical = select_qsa_slots(
-            index_query,
+        physical = torch.ops.xllm_ops.qwen4_qsa_select_slots(
+            index_query.contiguous(),
             index_cache,
             meta.block_table,
             meta.kv_seq_lens,
             complete,
-            self.cfg.indexer_budget,
-            self.cfg.indexer_compress_ratio,
         )
         keys, values = meta.caches[self.layer_id]
         return torch.ops.xllm_ops.qwen4_qsa_sparse_attention(
@@ -308,13 +289,16 @@ class QsaIndexer(nn.Module):
         projection: QsaProjection,
         complete: torch.Tensor | None,
         qkv: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        kv_cache_written: bool = False,
     ) -> torch.Tensor:
         cfg = self.cfg
         dim, ratio = cfg.indexer_head_dim, cfg.indexer_compress_ratio
         projected, index_cache = projection.projected, projection.index_cache
         query, key, value, gate = qkv
         keys, values = meta.caches[self.layer_id]
-        reshape_paged_cache(meta.slot_mapping, key, value, keys, values)
+        if not kv_cache_written:
+            reshape_paged_cache(meta.slot_mapping, key, value, keys, values)
         if (
             complete is None
             and not meta.is_prefill

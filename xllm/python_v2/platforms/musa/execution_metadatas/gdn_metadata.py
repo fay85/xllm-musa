@@ -376,6 +376,26 @@ class GdnMetadataBuilder:
                 raise ValueError("GDN verify state indices and acceptance must be request-scoped")
             if shared_rw and not same_state_indices(read, write):
                 raise ValueError("In-place GDN verify graphs require shared read and write slots")
+            update_verify = getattr(torch.ops.xllm_ops, "gdn_update_verify_metadata", None)
+            if (
+                device.type == "musa"
+                and update_verify is not None
+                and read.device == write.device == accepted.device == device
+            ):
+                update_verify(
+                    read,
+                    write,
+                    accepted,
+                    width,
+                    persistent_metadata.read_state_indices,
+                    persistent_metadata.write_state_indices,
+                    persistent_metadata.has_initial_state,
+                    persistent_metadata.checkpoint_read_indices,
+                    persistent_metadata.conv_state_indices,
+                    persistent_metadata.conv_num_accepted_tokens,
+                    persistent_metadata.conv_state_indices_i32,
+                )
+                return
             r_dst = persistent_metadata.read_state_indices[:requests]
             w_dst = persistent_metadata.write_state_indices[:requests]
             init_dst = persistent_metadata.has_initial_state[:requests]

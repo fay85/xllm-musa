@@ -16,6 +16,7 @@ limitations under the License.
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <musa_bf16.h>
 #include <torch/all.h>
 
 #include "core/kernels/musa/gdn_ops.h"
@@ -48,7 +49,7 @@ __device__ __forceinline__ float _unpack_bf16(uint16_t value) {
 }
 
 __device__ __forceinline__ uint16_t _pack_bf16(float value) {
-  return static_cast<torch::BFloat16>(value).x;
+  return __builtin_bit_cast(uint16_t, __float2bfloat16_rn(value));
 }
 
 template <int32_t BlockTokens>
@@ -137,7 +138,7 @@ __global__ void _gdn_conv_prefill_kernel(GdnConvPrefillParams params) {
     taps[element] = params.weight[channel + element];
   }
   const bool normalize_head = channel < params.key_channels * 2;
-#pragma unroll 1
+#pragma unroll 2
   for (int32_t token = 0; token < segment_length; ++token) {
     const Bf16Pack row = load_row(offset + token);
     Bf16Pack rounded;
@@ -157,18 +158,20 @@ __global__ void _gdn_conv_prefill_kernel(GdnConvPrefillParams params) {
       // One warp owns a 128-wide head. Each eight-lane group reconstructs
       // the same 32 serial products as local packing, then XOR 2/1 across
       // its four partial sums (XOR 16/8 in this pack4 lane layout).
-      const int32_t chunk_base = (static_cast<int32_t>(threadIdx.x) & 31) & ~7;
+      const uint2 pairs = __builtin_bit_cast(uint2, rounded);
       float sum = 0.0f;
 #pragma unroll
       for (int32_t source = 0; source < 8; ++source) {
-#pragma unroll
-        for (int32_t element = 0; element < 4; ++element) {
-          const float value = __shfl_sync(0xffffffffu,
-                                          _unpack_bf16(rounded[element]),
-                                          chunk_base + source,
-                                          32);
-          sum += value * value;
-        }
+        const uint32_t low = __shfl_sync(0xffffffffu, pairs.x, source, 8);
+        const uint32_t high = __shfl_sync(0xffffffffu, pairs.y, source, 8);
+        const float first = __uint_as_float(low << 16);
+        const float second = __uint_as_float(low & 0xffff0000u);
+        const float third = __uint_as_float(high << 16);
+        const float fourth = __uint_as_float(high & 0xffff0000u);
+        sum += first * first;
+        sum += second * second;
+        sum += third * third;
+        sum += fourth * fourth;
       }
       sum += __shfl_xor_sync(0xffffffffu, sum, 16, 32);
       sum += __shfl_xor_sync(0xffffffffu, sum, 8, 32);

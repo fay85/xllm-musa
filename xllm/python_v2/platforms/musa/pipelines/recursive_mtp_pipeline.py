@@ -78,33 +78,32 @@ class RecursiveMtpDraftStage(nn.Module, ABC):
         metadata = get_execution_context(PagedAttentionMetadata)
         if draft is None or draft.selected_rows is None or metadata is None or input_embedding is None:
             raise ValueError("Recursive MTP requires row selection, paged attention and carried hidden states")
-        valid = draft.selected_rows >= 0
         selected = draft.selected_rows.clamp_min(0)
         hidden, carried = self._step(input_ids, positions, input_embedding, selected)
         tokens = self._greedy(hidden)
+        if draft.num_steps == 1:
+            return ModelOutput(draft_proposal=DraftProposal(tokens[:, None]))
         proposals = [tokens]
         base_positions = positions.index_select(-1, selected)
         table = metadata.block_table.index_select(0, selected)
         page_size = next(iter(metadata.caches.values()))[0].shape[1]
+        lengths = metadata.draft_step_lengths_buffer
+        if lengths is None:
+            steps = torch.arange(1, draft.num_steps, device=input_ids.device, dtype=metadata.kv_seq_lens.dtype)
+            lengths = mtp_step_kv_lengths(metadata.kv_seq_lens, draft.selected_rows, steps[:, None])
+        cache_positions = lengths - 1
+        blocks = table.T.gather(0, (cache_positions // page_size).long())
+        slots = torch.where(draft.selected_rows >= 0, blocks * page_size + cache_positions % page_size, -1).int()
+        cu_seqlens = torch.arange(tokens.numel() + 1, device=input_ids.device, dtype=torch.int32)
         context = get_forward_context()
-        for step in range(1, draft.num_steps):
-            # Persistent lengths are the tensor the step's scheduler was built from.
-            # Eager draft steps still derive them here.
-            if metadata.draft_step_lengths:
-                lengths = metadata.draft_step_lengths[step - 1]
-            else:
-                lengths = mtp_step_kv_lengths(metadata.kv_seq_lens, draft.selected_rows, step)
-            cache_positions = lengths - 1
-            blocks = table.gather(1, (cache_positions // page_size).long()[:, None]).flatten()
-            step_scheduler = None
-            if metadata.draft_step_schedulers:
-                step_scheduler = metadata.draft_step_schedulers[step - 1]
+        for index, (step_lengths, step_slots) in enumerate(zip(lengths.unbind(), slots.unbind(), strict=True)):
+            step_scheduler = metadata.draft_step_schedulers[index] if metadata.draft_step_schedulers else None
             later = replace(
                 metadata,
-                slot_mapping=torch.where(valid, blocks * page_size + cache_positions % page_size, -1).int(),
-                kv_seq_lens=lengths,
+                slot_mapping=step_slots,
+                kv_seq_lens=step_lengths,
                 block_table=table,
-                cu_seqlens=torch.arange(tokens.numel() + 1, device=input_ids.device, dtype=torch.int32),
+                cu_seqlens=cu_seqlens,
                 query_lengths=(1,) * tokens.numel(),
                 kv_lengths=None,
                 max_query_len=1,
@@ -116,7 +115,7 @@ class RecursiveMtpDraftStage(nn.Module, ABC):
             with set_forward_context(
                 replace(context, execution_contexts=self._step_contexts(context.execution_contexts, later))
             ):
-                hidden, carried = self._step(tokens, base_positions + step, carried)
+                hidden, carried = self._step(tokens, base_positions + (index + 1), carried)
             tokens = self._greedy(hidden)
             proposals.append(tokens)
         return ModelOutput(draft_proposal=DraftProposal(torch.stack(proposals, dim=1)))

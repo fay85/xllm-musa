@@ -505,17 +505,36 @@ def test_musa_request_state_caches_are_shared_but_graph_inputs_are_private() -> 
     dense = qsa.allocate_persistent(batch, None)
     sparse = qsa.allocate_persistent(batch, None)
     assert dense.index[1] is sparse.index[1] is index
-    attention = SimpleNamespace(kv_seq_lens=torch.tensor([2049, 16]), graph_scheduler=object())
-    dense.prepare_decode(attention, sparse=False)
+    attention = SimpleNamespace(kv_seq_lens=torch.tensor([2049, 16]), graph_scheduler=object(), max_query_len=1)
+    dense.sparse = False
+    sparse.sparse = True
+    dense.prepare_decode(attention)
     assert attention.graph_scheduler is not None and dense.complete is None
-    sparse.prepare_decode(attention, sparse=True)
+    sparse.prepare_decode(attention)
     assert attention.graph_scheduler is None and sparse.complete.tolist() == [512, 4]
     complete = sparse.complete
     attention.kv_seq_lens.add_(4)
-    sparse.prepare_decode(attention, sparse=True)
+    sparse.prepare_decode(attention)
     assert sparse.complete is complete and complete.tolist() == [513, 5]
     assert not dense.requires_sparse(4096, 2048)
     assert sparse.requires_sparse(1, 2048)
+
+    verify = qsa.allocate_persistent(batch, None)
+    verify.sparse = True
+    attention.max_query_len = 3
+    attention.block_table = torch.tensor([[3, 2], [1, 0]], dtype=torch.int32)
+    attention.kv_seq_lens = torch.tensor([9, 3], dtype=torch.int32)
+    verify.prepare_decode(attention)
+    lengths, table, groups = verify.row_lengths, verify.row_table, verify.complete
+    assert lengths.tolist() == [7, 8, 9, 1, 2, 3]
+    assert groups.tolist() == [1, 2, 2, 0, 0, 0]
+    assert table.tolist() == [[3, 2]] * 3 + [[1, 0]] * 3
+    attention.kv_seq_lens.copy_(torch.tensor([3, 10]))
+    attention.block_table.copy_(torch.tensor([[0, 1], [2, 3]]))
+    verify.prepare_decode(attention)
+    assert lengths.tolist() == [1, 2, 3, 8, 9, 10]
+    assert groups.tolist() == [0, 0, 0, 2, 2, 2]
+    assert table.tolist() == [[0, 1]] * 3 + [[2, 3]] * 3
 
 
 def test_musa_qwen4_graph_masks_warmup_but_not_replay() -> None:
@@ -639,6 +658,44 @@ def test_unwarmed_graph_execution_falls_back_to_eager() -> None:
     runner.execute(inputs)
     assert runner.execution_mode == "graph"
     assert model.calls == 3
+
+
+def test_musa_draft_output_survives_target_replay_and_reset() -> None:
+    if not hasattr(torch, "musa") or not torch.musa.is_available():
+        pytest.skip("MUSA device unavailable")
+    pytest.importorskip("xllm_export")
+    from xllm.python_v2.model_executor.model_output import DraftProposal, ModelOutput
+    from xllm.python_v2.platforms.musa.runners.musa_graph import MusaGraphRunner
+
+    class Draft(nn.Module):
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
+        ) -> ModelOutput:
+            return ModelOutput(draft_proposal=DraftProposal((input_ids + positions)[:, None]))
+
+    device = torch.device("musa", 0)
+    config = RunnerConfig(device, enable_graph=True, max_seqs_per_batch=2)
+    target = MusaGraphRunner(_Model(), (), config)
+    draft = MusaGraphRunner(Draft(), (), config)
+    inputs = _inputs(requests=2, width=1)
+    tokens = inputs.input_ids.to(device)
+    positions = inputs.positions.to(device)
+    batch = replace(inputs.input_batch, input_ids=tokens, positions=positions)
+    inputs = replace(inputs, input_ids=tokens, positions=positions, input_batch=batch)
+
+    target.warmup(inputs)
+    draft.warmup(inputs)
+    target_graph = next(iter(target._entries.values())).graph
+    draft_graph = next(iter(draft._entries.values())).graph
+    assert target_graph.pool() != draft_graph.pool()
+    expected = tokens + positions
+    proposal = draft.execute(inputs).draft_proposal.token_ids
+    tokens.add_(7)
+    torch.testing.assert_close(target.execute(inputs), tokens + positions)
+    torch.testing.assert_close(proposal[:, 0], expected)
+    target.reset_graphs()
+    torch.testing.assert_close(draft.execute(inputs).draft_proposal.token_ids[:, 0], tokens + positions)
+    draft.reset_graphs()
 
 
 def test_graph_host_load_precedes_capture_and_replay() -> None:

@@ -51,10 +51,9 @@ class Qwen4MtpDraftStage(RecursiveMtpDraftStage):
         self, contexts: Mapping[type[object], object], metadata: PagedAttentionMetadata
     ) -> dict[type[object], object]:
         result = super()._step_contexts(contexts, metadata)
-        qsa = replace(cast("QsaMetadata", contexts[QsaMetadata]), complete=None, may_share_request=False)
-        if qsa.sparse:
-            qsa.prepare_decode(metadata, sparse=True)
-        result[QsaMetadata] = qsa
+        result[QsaMetadata] = replace(
+            cast("QsaMetadata", contexts[QsaMetadata]), complete=None, may_share_request=False
+        )
         return result
 
 

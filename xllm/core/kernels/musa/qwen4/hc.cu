@@ -464,14 +464,16 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+template <bool kHc4H2048>
 __global__ void __launch_bounds__(kThreads)
     qwen4_hc_gate_mix_kernel(const Bf16* __restrict__ normed,
                              const Bf16* __restrict__ gate,
                              Bf16* __restrict__ out,
                              int32_t rows,
-                             int32_t hc_count,
+                             int32_t channels,
                              int32_t hidden_size) {
-  const int32_t vectors_per_h = hidden_size / kBf16PerVec;
+  const int32_t hc_count = kHc4H2048 ? 4 : channels;
+  const int32_t vectors_per_h = (kHc4H2048 ? 2048 : hidden_size) / kBf16PerVec;
   const int64_t total_vectors = static_cast<int64_t>(rows) * vectors_per_h;
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1002,13 +1004,23 @@ torch::Tensor qwen4_hc_gate_mix(const torch::Tensor& normed,
   const int64_t total_vectors = rows * (hidden / kBf16PerVec);
   const int32_t blocks =
       static_cast<int32_t>((total_vectors + kThreads - 1) / kThreads);
-  qwen4_hc_gate_mix_kernel<<<blocks, kThreads, 0, stream>>>(
-      reinterpret_cast<const Bf16*>(n_flat.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<const Bf16*>(g_flat.data_ptr<c10::BFloat16>()),
-      reinterpret_cast<Bf16*>(out.data_ptr<c10::BFloat16>()),
-      static_cast<int32_t>(rows),
-      static_cast<int32_t>(hc_count),
-      static_cast<int32_t>(hidden));
+  const auto* normed_ptr =
+      reinterpret_cast<const Bf16*>(n_flat.data_ptr<c10::BFloat16>());
+  const auto* gate_ptr =
+      reinterpret_cast<const Bf16*>(g_flat.data_ptr<c10::BFloat16>());
+  auto* out_ptr = reinterpret_cast<Bf16*>(out.data_ptr<c10::BFloat16>());
+  if (hc_count == 4 && hidden == 2048) {
+    qwen4_hc_gate_mix_kernel<true><<<blocks, kThreads, 0, stream>>>(
+        normed_ptr, gate_ptr, out_ptr, static_cast<int32_t>(rows), 4, 2048);
+  } else {
+    qwen4_hc_gate_mix_kernel<false>
+        <<<blocks, kThreads, 0, stream>>>(normed_ptr,
+                                          gate_ptr,
+                                          out_ptr,
+                                          static_cast<int32_t>(rows),
+                                          static_cast<int32_t>(hc_count),
+                                          static_cast<int32_t>(hidden));
+  }
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return out;
 }

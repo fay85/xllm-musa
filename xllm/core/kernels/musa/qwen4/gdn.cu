@@ -22,6 +22,7 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -324,13 +325,12 @@ __global__ void __launch_bounds__(kThreads)
 
 // Single-CTA update of all persistent GdnSpecVerifyMetadata tensors in one
 // kernel launch (replaces ~20 Python GPU tensor ops + fills + copies per step).
-template <typename ReadIndexT, typename WriteIndexT, typename AccIndexT>
-__global__ void __launch_bounds__(256)
-    gdn_update_verify_metadata_kernel(const ReadIndexT* __restrict__ src_read,
-                                      const WriteIndexT* __restrict__ src_write,
-                                      const AccIndexT* __restrict__ src_acc,
-                                      int32_t active_rows,
-                                      int32_t capacity,
+__global__ void __launch_bounds__(kThreads)
+    gdn_update_verify_metadata_kernel(const int32_t* __restrict__ src_read,
+                                      const int32_t* __restrict__ src_write,
+                                      const int32_t* __restrict__ src_accepted,
+                                      int64_t requests,
+                                      int64_t capacity,
                                       int32_t width,
                                       int32_t* __restrict__ out_read,
                                       int32_t* __restrict__ out_write,
@@ -339,36 +339,27 @@ __global__ void __launch_bounds__(256)
                                       int64_t* __restrict__ out_conv_i64,
                                       int64_t* __restrict__ out_conv_acc_i64,
                                       int32_t* __restrict__ out_conv_i32) {
-  const int32_t i = static_cast<int32_t>(threadIdx.x);
-  if (i >= capacity) {
+  const int64_t request =
+      static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (request >= capacity) {
     return;
   }
-  if (i < active_rows) {
-    const int32_t r = static_cast<int32_t>(src_read[i]);
-    const int32_t w = static_cast<int32_t>(src_write[i]);
-    const int32_t a = static_cast<int32_t>(src_acc[i]);
-    const bool active = (w > 0);
-    const bool has_init = (r > 0);
-    out_read[i] = r;
-    out_write[i] = w;
-    out_has_init[i] = has_init;
-    out_ckpt_read[i] = active ? (has_init ? (r * width + (a - 1)) : 0) : -1;
-    const int32_t conv_slot = active ? w : -1;
-    out_conv_i64[i] = static_cast<int64_t>(conv_slot);
-    out_conv_acc_i64[i] = static_cast<int64_t>(a);
-    if (out_conv_i32 != nullptr) {
-      out_conv_i32[i] = conv_slot;
-    }
-  } else {
-    out_read[i] = 0;
-    out_write[i] = 0;
-    out_has_init[i] = false;
-    out_ckpt_read[i] = -1;
-    out_conv_i64[i] = -1;
-    out_conv_acc_i64[i] = 1;
-    if (out_conv_i32 != nullptr) {
-      out_conv_i32[i] = -1;
-    }
+  const bool valid = request < requests;
+  const int32_t read = valid ? src_read[request] : 0;
+  const int32_t write = valid ? src_write[request] : 0;
+  const int32_t accepted = valid ? src_accepted[request] : 1;
+  const int32_t checkpoint = read > 0 ? read * width + (accepted - 1) : 0;
+  const int32_t conv_slot = write > 0 ? write : -1;
+  if (out_read != nullptr) {
+    out_read[request] = read;
+  }
+  out_write[request] = write;
+  out_has_init[request] = read > 0;
+  out_ckpt_read[request] = write > 0 ? checkpoint : -1;
+  out_conv_i64[request] = conv_slot;
+  out_conv_acc_i64[request] = accepted;
+  if (out_conv_i32 != nullptr) {
+    out_conv_i32[request] = conv_slot;
   }
 }
 
@@ -1059,61 +1050,69 @@ void gdn_update_verify_metadata(
     torch::Tensor& out_conv_i64,
     torch::Tensor& out_conv_acc_i64,
     const std::optional<torch::Tensor>& out_conv_i32) {
-  auto r_c = read.contiguous();
-  auto w_c = write.contiguous();
-  auto a_c = accepted.contiguous();
-  const int64_t active_rows = r_c.numel();
+  const int64_t requests = read.numel();
   const int64_t capacity = out_read.numel();
-  CHECK_LE(active_rows, capacity);
-  CHECK_LE(capacity, 256);
-  CHECK_EQ(w_c.numel(), active_rows);
-  CHECK_EQ(a_c.numel(), active_rows);
+  CHECK_LE(requests, capacity);
+  CHECK_GT(width, 0);
+  CHECK_LE(width, std::numeric_limits<int32_t>::max());
+  const auto device = out_read.device();
+  for (const auto* source : {&read, &write, &accepted}) {
+    CHECK_EQ(source->device(), device);
+    CHECK_EQ(source->numel(), requests);
+  }
+  const auto check_output = [&](const torch::Tensor& output) {
+    CHECK_EQ(output.device(), device);
+    CHECK_EQ(output.numel(), capacity);
+    CHECK(output.is_contiguous());
+  };
+  for (const auto* output : {&out_read,
+                             &out_write,
+                             &out_has_init,
+                             &out_ckpt_read,
+                             &out_conv_i64,
+                             &out_conv_acc_i64}) {
+    check_output(*output);
+  }
+  int32_t* conv_i32_ptr = nullptr;
+  if (out_conv_i32.has_value() && out_conv_i32->defined()) {
+    check_output(*out_conv_i32);
+    conv_i32_ptr = out_conv_i32->data_ptr<int32_t>();
+  }
   if (capacity == 0) {
     return;
   }
 
   const c10::musa::OptionalMUSAGuard device_guard(device_of(out_read));
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
-  int32_t* conv_i32_ptr = (out_conv_i32.has_value() && out_conv_i32->defined())
-                              ? out_conv_i32->data_ptr<int32_t>()
-                              : nullptr;
-
-  if (r_c.scalar_type() == torch::kInt32 &&
-      w_c.scalar_type() == torch::kInt32 &&
-      a_c.scalar_type() == torch::kInt32) {
-    gdn_update_verify_metadata_kernel<int32_t, int32_t, int32_t>
-        <<<1, 256, 0, stream>>>(r_c.data_ptr<int32_t>(),
-                                w_c.data_ptr<int32_t>(),
-                                a_c.data_ptr<int32_t>(),
-                                static_cast<int32_t>(active_rows),
-                                static_cast<int32_t>(capacity),
-                                static_cast<int32_t>(width),
-                                out_read.data_ptr<int32_t>(),
-                                out_write.data_ptr<int32_t>(),
-                                out_has_init.data_ptr<bool>(),
-                                out_ckpt_read.data_ptr<int32_t>(),
-                                out_conv_i64.data_ptr<int64_t>(),
-                                out_conv_acc_i64.data_ptr<int64_t>(),
-                                conv_i32_ptr);
-  } else {
-    auto r32 = r_c.to(torch::kInt32);
-    auto w32 = w_c.to(torch::kInt32);
-    auto a32 = a_c.to(torch::kInt32);
-    gdn_update_verify_metadata_kernel<int32_t, int32_t, int32_t>
-        <<<1, 256, 0, stream>>>(r32.data_ptr<int32_t>(),
-                                w32.data_ptr<int32_t>(),
-                                a32.data_ptr<int32_t>(),
-                                static_cast<int32_t>(active_rows),
-                                static_cast<int32_t>(capacity),
-                                static_cast<int32_t>(width),
-                                out_read.data_ptr<int32_t>(),
-                                out_write.data_ptr<int32_t>(),
-                                out_has_init.data_ptr<bool>(),
-                                out_ckpt_read.data_ptr<int32_t>(),
-                                out_conv_i64.data_ptr<int64_t>(),
-                                out_conv_acc_i64.data_ptr<int64_t>(),
-                                conv_i32_ptr);
+  const bool shared = read.data_ptr() == write.data_ptr() &&
+                      read.scalar_type() == write.scalar_type() &&
+                      read.sizes() == write.sizes() &&
+                      read.strides() == write.strides();
+  const auto read_indices = read.to(torch::kInt32).contiguous();
+  const auto write_indices =
+      shared ? read_indices : write.to(torch::kInt32).contiguous();
+  const auto accepted_counts = accepted.to(torch::kInt32).contiguous();
+  int32_t* read_ptr = out_read.data_ptr<int32_t>();
+  int32_t* write_ptr = out_write.data_ptr<int32_t>();
+  if (read_ptr == write_ptr) {
+    CHECK(shared) << "In-place GDN verify requires shared read and write slots";
+    read_ptr = nullptr;
   }
+  const int64_t blocks = (capacity + kThreads - 1) / kThreads;
+  gdn_update_verify_metadata_kernel<<<blocks, kThreads, 0, stream>>>(
+      read_indices.data_ptr<int32_t>(),
+      write_indices.data_ptr<int32_t>(),
+      accepted_counts.data_ptr<int32_t>(),
+      requests,
+      capacity,
+      static_cast<int32_t>(width),
+      read_ptr,
+      write_ptr,
+      out_has_init.data_ptr<bool>(),
+      out_ckpt_read.data_ptr<int32_t>(),
+      out_conv_i64.data_ptr<int64_t>(),
+      out_conv_acc_i64.data_ptr<int64_t>(),
+      conv_i32_ptr);
   CHECK_EQ(musaGetLastError(), musaSuccess);
 }
 
