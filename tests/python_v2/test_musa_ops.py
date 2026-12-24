@@ -2348,3 +2348,217 @@ def test_gdn_verify_swap_hazard_bounds_and_aot_recipes() -> None:
                 linear_state_write_ids_host_values=(2, 1, 0, 0),
             ),
         )
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_rescore_top_logits() -> None:
+    torch.manual_seed(42)
+    device = torch.device("musa")
+    hidden_dim = 5120
+    vocab = 4096
+    weight = torch.randn(vocab, hidden_dim, dtype=torch.bfloat16, device=device) * 0.02
+    rescore_op = torch.ops.xllm_ops.rescore_top_logits
+
+    # Empty batch is a no-op.
+    empty_h = torch.empty((0, hidden_dim), dtype=torch.bfloat16, device=device)
+    empty_l = torch.empty((0, vocab), dtype=torch.bfloat16, device=device)
+    rescore_op(empty_h, weight, empty_l, 8)
+
+    for rows in (1, 16, 64):
+        hidden = torch.randn(rows, hidden_dim, dtype=torch.bfloat16, device=device)
+        exact_logits = (hidden.float() @ weight.float().T).to(torch.bfloat16)
+        perturbed = exact_logits.clone()
+        # Inject small noise and pick exact top-8 indices that remain top-8 after perturbation.
+        top_vals, top_idx = torch.topk(exact_logits.float(), k=8, dim=-1)
+        noise = torch.randn_like(perturbed) * 0.01
+        perturbed = (perturbed.float() + noise).to(torch.bfloat16)
+        # Ensure the planted winners are strictly in top-8 of perturbed logits before rescoring.
+        row_arange = torch.arange(rows, device=device)[:, None]
+        perturbed[row_arange, top_idx] = (top_vals + 10.0).to(torch.bfloat16)
+        rescore_op(hidden, weight, perturbed, 8)
+        rescored_vals = perturbed.gather(1, top_idx)
+        expected_vals = exact_logits.gather(1, top_idx)
+        torch.testing.assert_close(rescored_vals, expected_vals, rtol=0, atol=0)
+        torch.testing.assert_close(perturbed.argmax(dim=-1), exact_logits.argmax(dim=-1))
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_row_argmax_and_greedy_spec_accept() -> None:
+    torch.manual_seed(7)
+    device = torch.device("musa")
+    row_argmax = torch.ops.xllm_ops.row_argmax
+    row_argmax_with_values = torch.ops.xllm_ops.row_argmax_with_values
+    greedy_spec_accept = torch.ops.xllm_ops.greedy_spec_accept
+
+    for cols in (16384, 124160):
+        logits = torch.randn(8, cols, dtype=torch.bfloat16, device=device)
+        # Tie-breaking: lower index must win.
+        logits[1].fill_(0.0)
+        logits[1, 100] = 5.0
+        logits[1, 5000] = 5.0
+        # NaN ranks above finite values; lower NaN index wins.
+        logits[2, 200] = float("nan")
+        logits[2, 9000] = float("nan")
+        logits[3].fill_(float("-inf"))
+        logits[3, cols - 1] = 1.0
+
+        expected_idx = logits.argmax(dim=-1)
+        got_idx = row_argmax(logits)
+        torch.testing.assert_close(got_idx, expected_idx)
+
+        # Verify tie-break and NaN specifically (torch.argmax may agree on ties/NaN).
+        assert got_idx[1].item() == 100
+        assert got_idx[2].item() == 200
+        assert got_idx[3].item() == cols - 1
+
+        got_vals, got_idx2 = row_argmax_with_values(logits)
+        torch.testing.assert_close(got_idx2, got_idx)
+        finite_rows = torch.tensor([0, 1, 3, 4, 5, 6, 7], device=device)
+        torch.testing.assert_close(
+            got_vals.index_select(0, finite_rows),
+            logits.index_select(0, finite_rows).max(dim=-1).values.float(),
+            rtol=0,
+            atol=0,
+        )
+        assert torch.isnan(got_vals[2]).item()
+
+        col_ids = torch.arange(cols, dtype=torch.int64, device=device) * 2 + 1
+        mapped_idx = row_argmax(logits, col_ids)
+        torch.testing.assert_close(mapped_idx, col_ids.index_select(0, got_idx))
+
+    target_ids = torch.tensor(
+        [[10, 20, 30, 40], [1, 2, 3, 4], [7, 8, 9, 10], [5, 6, 7, 8]],
+        dtype=torch.int64,
+        device=device,
+    )
+    for draft_dtype in (torch.int32, torch.int64):
+        draft_ids = torch.tensor(
+            [[10, 20, 30], [1, 99, 3], [0, 8, 9], [5, 6, 0]],
+            dtype=draft_dtype,
+            device=device,
+        )
+        expected = torch.tensor(
+            [[10, 20, 30, 40], [1, 2, -1, -1], [7, -1, -1, -1], [5, 6, 7, -1]],
+            dtype=torch.int64,
+            device=device,
+        )
+        got = greedy_spec_accept(target_ids.reshape(-1), draft_ids)
+        torch.testing.assert_close(got, expected)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fp8_lm_head_target_and_draft() -> None:
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import (
+        MusaFP8DraftLMHead,
+        MusaFP8TargetLMHead,
+    )
+
+    torch.manual_seed(123)
+    device = torch.device("musa")
+    hidden_dim = 5120
+    local_vocab = 2048
+    weight = torch.randn(local_vocab, hidden_dim, dtype=torch.bfloat16, device=device) * 0.02
+    target_head = MusaFP8TargetLMHead(weight, tp_size=1, rescore_top_k=8)
+    draft_head = MusaFP8DraftLMHead.from_target_head(target_head)
+    assert draft_head.weight_fp8.data_ptr() == target_head.weight_fp8.data_ptr()
+    assert draft_head.weight_scale.data_ptr() == target_head.weight_scale.data_ptr()
+
+    empty_h = torch.empty((0, hidden_dim), dtype=torch.bfloat16, device=device)
+    assert target_head(empty_h).shape == (0, local_vocab)
+    assert draft_head.greedy_tokens(empty_h).shape == (0,)
+
+    hidden = torch.randn(32, hidden_dim, dtype=torch.bfloat16, device=device)
+    ref_logits = torch.nn.functional.linear(hidden, weight)
+    fp8_logits = target_head(hidden, skip_gather=True)
+    assert fp8_logits.dtype == torch.bfloat16
+    assert fp8_logits.shape == ref_logits.shape
+    match_rate = (fp8_logits.argmax(dim=-1) == ref_logits.argmax(dim=-1)).float().mean().item()
+    assert match_rate >= 0.95, f"FP8 target LM head greedy match rate too low: {match_rate}"
+
+    draft_tokens = draft_head.greedy_tokens(hidden)
+    assert draft_tokens.shape == (32,)
+    assert draft_tokens.dtype == torch.int64
+    draft_match = (draft_tokens == ref_logits.argmax(dim=-1)).float().mean().item()
+    assert draft_match >= 0.9, f"FP8 draft LM head greedy match rate too low: {draft_match}"
+
+
+def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
+    import torch.distributed as dist
+
+    from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+    from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import (
+        get_tp_all_reduce_norm,
+        prepare_tp_norm_inputs,
+    )
+
+    torch.musa.set_device(rank)
+    device = torch.device("musa", rank)
+    dist.init_process_group("mccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    distributed.register_group("tp", dist.group.WORLD, device=device)
+    try:
+        comm = get_tp_all_reduce_norm(device, hidden=5120, tp_size=2, max_rows=256)
+        assert comm is not None
+        assert comm._argmax_bufs is not None and comm._gather_bufs is not None
+        stream = torch.musa.Stream(device=device)
+        with torch.musa.stream(stream):
+            # 1. Eager tp_argmax on large (row_argmax_with_values) and small (torch.max) vocab shards.
+            for cols in (124160, 512):
+                torch.manual_seed(900 + cols + rank)
+                shard = torch.randn(16, cols, dtype=torch.bfloat16, device=device)
+                if cols == 124160:
+                    # Cross-rank tie: rank 0 must win.
+                    shard[2].fill_(0.0)
+                    shard[2, 100] = 9.0
+                    # NaN on rank 1 must beat finite on rank 0.
+                    if rank == 1:
+                        shard[3, 50] = float("nan")
+                got = distributed.tp_argmax(shard, 2)
+                peers = [torch.empty_like(shard) for _ in range(2)]
+                dist.all_gather(peers, shard)
+                full = torch.cat(peers, dim=-1)
+                if cols == 124160:
+                    assert got[2].item() == 100
+                    assert got[3].item() == cols + 50
+                    finite_rows = torch.tensor([0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], device=device)
+                    torch.testing.assert_close(
+                        got.index_select(0, finite_rows), full.index_select(0, finite_rows).argmax(-1)
+                    )
+                else:
+                    torch.testing.assert_close(got, full.argmax(-1))
+
+            # 2. Eager tp_all_gather via ipc_all_gather_last_dim.
+            torch.manual_seed(1234 + rank)
+            ag_in = torch.randn(8, 16384, dtype=torch.bfloat16, device=device)
+            ag_got = distributed.tp_all_gather(ag_in, dim=-1, world_size=2)
+            ag_peers = [torch.empty_like(ag_in) for _ in range(2)]
+            dist.all_gather(ag_peers, ag_in)
+            torch.testing.assert_close(ag_got, torch.cat(ag_peers, dim=-1), rtol=0, atol=0)
+
+            # 3. MUSA Graph capture + replay for TP2 IPC argmax.
+            shard = torch.zeros(16, 124160, dtype=torch.bfloat16, device=device)
+            with prepare_tp_norm_inputs() as registration:
+                distributed.tp_argmax(shard, 2)
+            graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(graph, stream=stream, capture_error_mode="relaxed"):
+                graph_tokens = distributed.tp_argmax(shard, 2)
+            registration.bind()
+            peers = [torch.empty_like(shard) for _ in range(2)]
+            for step in range(3):
+                torch.manual_seed(2000 + step * 10 + rank)
+                shard.normal_()
+                graph.replay()
+                dist.all_gather(peers, shard)
+                expected = torch.cat(peers, dim=-1).argmax(-1)
+                torch.testing.assert_close(graph_tokens, expected)
+        stream.synchronize()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
+def test_tp2_ipc_argmax_and_all_gather_graph_replay() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    mp.spawn(_tp2_ipc_lm_head_worker, args=(port,), nprocs=2, join=True)

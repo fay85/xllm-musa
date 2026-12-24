@@ -65,4 +65,21 @@ void tp_all_reduce_gemma_rms_norm_quant_out(
     double eps,
     bool skip_end_barrier = false);
 
+void tp_ipc_all_gather_last_dim(const torch::Tensor& buffer_ptrs_cpu,
+                                const torch::Tensor& signal_ptrs_cpu,
+                                const torch::Tensor& input,
+                                torch::Tensor& output,
+                                int64_t rank,
+                                int64_t world_size,
+                                int64_t max_chunk_bytes);
+
+void tp_ipc_argmax_reduce(const torch::Tensor& buf_pointers,
+                          const torch::Tensor& signal_pointers,
+                          const torch::Tensor& local_values,
+                          const torch::Tensor& local_indices,
+                          torch::Tensor& global_indices,
+                          int64_t id_offset,
+                          int64_t rank,
+                          int64_t world_size);
+
 }  // namespace xllm::kernel::musa

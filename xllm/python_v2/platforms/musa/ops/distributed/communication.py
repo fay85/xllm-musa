@@ -200,6 +200,19 @@ def _try_ipc_tp_reduce(
     return reduced
 
 
+def _can_use_row_argmax(logits: torch.Tensor) -> bool:
+    return (
+        logits.device.type == "musa"
+        and logits.dtype == torch.bfloat16
+        and logits.is_contiguous()
+        and logits.ndim >= 1
+        and logits.shape[-1] >= 16384
+        and logits.shape[-1] % 8 == 0
+        and logits.numel() > 0
+        and logits.data_ptr() % 16 == 0
+    )
+
+
 def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tensor:
     group = _group("tp", value.device)
     if group.size() != world_size:
@@ -231,6 +244,12 @@ def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tenso
                     op_name="all_gather",
                 ):
                     return full
+    if _is_musa_device(value.device) and value.ndim == 2 and dim in (-1, 1) and world_size == 2:
+        communicator, _ = _ipc_tp_reducer(value.device, group)
+        if communicator is not None and hasattr(communicator, "ipc_all_gather_last_dim"):
+            gathered = communicator.ipc_all_gather_last_dim(value.contiguous())
+            if gathered is not None:
+                return gathered
     outputs = [torch.empty_like(value) for _ in range(world_size)]
     dist.all_gather(outputs, value.contiguous(), group=group)
     return torch.cat(outputs, dim=dim)
@@ -288,6 +307,8 @@ def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
     if logits.ndim != 2 or logits.shape[1] == 0 or world_size < 1:
         raise ValueError("TP argmax requires a nonempty local vocabulary matrix")
     if world_size == 1:
+        if _can_use_row_argmax(logits) and hasattr(torch.ops.xllm_ops, "row_argmax"):
+            return torch.ops.xllm_ops.row_argmax(logits)
         return logits.argmax(-1)
     if logits.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("TP argmax requires floating-point logits")
@@ -297,6 +318,16 @@ def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
         group = _group("tp", logits.device)
         communicator, reducer = _ipc_tp_reducer(logits.device, group)
         if communicator is not None and reducer is not None:
+            if world_size == 2 and hasattr(communicator, "ipc_argmax_reduce") and 0 < logits.shape[0] <= 256:
+                if _can_use_row_argmax(logits) and hasattr(torch.ops.xllm_ops, "row_argmax_with_values"):
+                    local_values, local_indices = torch.ops.xllm_ops.row_argmax_with_values(logits)
+                else:
+                    values, indices = logits.max(-1)
+                    local_values = values.to(torch.float32).contiguous()
+                    local_indices = indices.to(torch.int64).contiguous()
+                reduced = communicator.ipc_argmax_reduce(local_values, local_indices, logits.shape[1])
+                if reduced is not None:
+                    return reduced
             capturing = _is_graph_capturing(logits.device)
             warmup = _is_graph_warmup()
             ipc_compatible = (

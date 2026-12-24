@@ -826,6 +826,23 @@ torch::Tensor moe_combine_result(const torch::Tensor& gemm2,
                                  int64_t N,
                                  int32_t topk);
 
+void rescore_top_logits(const torch::Tensor& input,
+                        const torch::Tensor& weight,
+                        torch::Tensor& logits,
+                        int64_t top_k = 8);
+
+bool row_argmax_supported(const torch::Tensor& input);
+
+torch::Tensor row_argmax(const torch::Tensor& input,
+                         const torch::Tensor& column_ids = torch::Tensor());
+
+std::pair<torch::Tensor, torch::Tensor> row_argmax_with_values(
+    const torch::Tensor& input,
+    const torch::Tensor& column_ids = torch::Tensor());
+
+torch::Tensor greedy_spec_accept(const torch::Tensor& global_argmax,
+                                 const torch::Tensor& draft_token_ids);
+
 }  // namespace xllm::kernel::musa
 
 #include "core/kernels/musa/gdn_ops.h"

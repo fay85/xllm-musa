@@ -705,7 +705,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                                   lm_head_selected_token_idxes,
                                   selected_hidden_from_lm_head);
       }
-    } else if (Platform::is_npu() && options_.enable_speculative_decode()) {
+    } else if ((Platform::is_npu() || Platform::is_musa()) &&
+               options_.enable_speculative_decode()) {
       fast_greedy_next_tokens =
           try_mtp_greedy_tokens(input,
                                 model_output.hidden_states,

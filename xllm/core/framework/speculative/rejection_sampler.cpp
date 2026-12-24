@@ -27,6 +27,7 @@ limitations under the License.
 #ifdef USE_MLU
 #include "kernels/mlu/bangc/include/rejection_sample.h"
 #elif defined(USE_MUSA)
+#include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/sampling.h"
 #elif defined(USE_NPU)
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
@@ -163,6 +164,13 @@ torch::Tensor commit_greedy_prefix(const torch::Tensor& draft_token_ids,
   if (target_token_ids.device().is_privateuseone()) {
     return kernel::npu::tilelang::greedy_prefix_verify(draft_token_ids,
                                                        target_token_ids);
+  }
+#elif defined(USE_MUSA)
+  if (target_token_ids.device().is_privateuseone() &&
+      target_token_ids.scalar_type() == torch::kLong &&
+      (draft_token_ids.scalar_type() == torch::kInt32 ||
+       draft_token_ids.scalar_type() == torch::kLong)) {
+    return kernel::musa::greedy_spec_accept(target_token_ids, draft_token_ids);
   }
 #endif
   const auto accepted = draft_token_ids.eq(
