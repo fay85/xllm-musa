@@ -23,6 +23,7 @@ limitations under the License.
 namespace xllm::thinking_mode {
 
 inline constexpr char kDeepseekV4ReasoningParser[] = "deepseek-v4";
+inline constexpr char kQwen4ReasoningParser[] = "qwen4";
 
 // Keep response parsing and the string-prompt JSON grammar fallback aligned.
 // For rendered chat messages, the template's generation mode is authoritative.
@@ -31,6 +32,16 @@ inline bool is_enabled(const nlohmann::json& kwargs,
   if (reasoning_parser_format == kDeepseekV4ReasoningParser) {
     return deepseek_v4::resolve_thinking_mode(kwargs) ==
            deepseek_v4::kThinkingModeThinking;
+  }
+
+  if (reasoning_parser_format == kQwen4ReasoningParser) {
+    // The Qwen4 template opens <think> by default and closes it for "off".
+    const auto enabled = kwargs.find("enable_thinking");
+    if (enabled != kwargs.end() && enabled->is_boolean()) {
+      return enabled->get<bool>();
+    }
+    const auto effort = kwargs.find("reasoning_effort");
+    return effort == kwargs.end() || *effort != "off";
   }
 
   // Other parsers retain the legacy OR semantics for explicit bool flags.

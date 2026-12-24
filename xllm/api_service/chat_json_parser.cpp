@@ -20,10 +20,33 @@ limitations under the License.
 #include <nlohmann/json.hpp>
 #include <string_view>
 
+#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/framework/chat_template/tool_call_arguments.h"
+#include "core/framework/config/model_config.h"
 
 namespace xllm {
 namespace {
+
+Status normalize_reasoning_effort(nlohmann::json* json, bool* modified) {
+  const auto kwargs = json->find("chat_template_kwargs");
+  if (kwargs != json->end() && !kwargs->is_null() && !kwargs->is_object()) {
+    return Status::invalid_parameter(
+        "chat_template_kwargs must be an object or null.",
+        "chat_template_kwargs");
+  }
+  const auto effort = json->find("reasoning_effort");
+  if (effort == json->end() || !effort->is_string()) {
+    return Status();
+  }
+  // An explicit string in the template context takes precedence.
+  if (kwargs != json->end() && kwargs->contains("reasoning_effort") &&
+      kwargs->at("reasoning_effort").is_string()) {
+    return Status();
+  }
+  (*json)["chat_template_kwargs"]["reasoning_effort"] = *effort;
+  *modified = true;
+  return Status();
+}
 
 Status normalize_tool_choice(nlohmann::json* json, bool* modified) {
   Status arguments_status = validate_wire_tool_call_arguments(*json);
@@ -89,7 +112,7 @@ size_t skip_ascii_whitespace(std::string_view s, size_t pos) {
   return pos;
 }
 
-bool vlm_json_needs_preprocess(std::string_view s) {
+bool vlm_json_needs_preprocess(std::string_view s, bool forward_effort) {
   constexpr std::string_view kAsciiWhitespace = " \t\r\n";
   const size_t first = s.find_first_not_of(kAsciiWhitespace);
   if (first == std::string_view::npos) {
@@ -102,7 +125,9 @@ bool vlm_json_needs_preprocess(std::string_view s) {
     return true;
   }
 
-  if (s.find("\"tool_calls\"") != std::string_view::npos ||
+  if ((forward_effort &&
+       s.find("\"reasoning_effort\"") != std::string_view::npos) ||
+      s.find("\"tool_calls\"") != std::string_view::npos ||
       s.find("\"tool_choice\"") != std::string_view::npos ||
       s.find("<img>") != std::string_view::npos ||
       s.find("\\u") != std::string_view::npos) {
@@ -160,7 +185,9 @@ const ChatJsonParser& ChatJsonParser::anthropic() {
 
 std::pair<Status, std::string> VlmChatJsonParser::preprocess(
     std::string json_str) const {
-  if (!vlm_json_needs_preprocess(json_str)) {
+  const bool forward_effort = ModelConfig::get_instance().reasoning_parser() ==
+                              thinking_mode::kQwen4ReasoningParser;
+  if (!vlm_json_needs_preprocess(json_str, forward_effort)) {
     return {Status(), std::move(json_str)};
   }
   try {
@@ -169,6 +196,13 @@ std::pair<Status, std::string> VlmChatJsonParser::preprocess(
     Status status = normalize_tool_choice(&json, &modified);
     if (!status.ok()) {
       return {status, ""};
+    }
+
+    if (forward_effort && json.contains("reasoning_effort")) {
+      status = normalize_reasoning_effort(&json, &modified);
+      if (!status.ok()) {
+        return {status, ""};
+      }
     }
 
     if (!json.contains("messages") || !json["messages"].is_array()) {
@@ -217,33 +251,9 @@ std::pair<Status, std::string> LlmChatJsonParser::preprocess(
       return {status, ""};
     }
 
-    // Validate the Struct field independently of top-level reasoning_effort.
-    const auto kwargs_it = json.find("chat_template_kwargs");
-    if (kwargs_it != json.end() && !kwargs_it->is_null() &&
-        !kwargs_it->is_object()) {
-      return {Status::invalid_parameter(
-                  "chat_template_kwargs must be an object or null.",
-                  "chat_template_kwargs"),
-              ""};
-    }
-
-    // Forward top-level effort into the template context without overriding an
-    // explicitly supplied string value in chat_template_kwargs. The template
-    // decides whether to use it (DeepSeek-V4 reads it here).
-    const auto effort_it = json.find("reasoning_effort");
-    if (effort_it != json.end() && effort_it->is_string()) {
-      const std::string effort = effort_it->get<std::string>();
-      if (kwargs_it == json.end() || kwargs_it->is_null()) {
-        json["chat_template_kwargs"] = {{"reasoning_effort", effort}};
-        modified = true;
-      } else {
-        // An invalid nested value does not override a valid top-level effort.
-        const auto nested_effort = kwargs_it->find("reasoning_effort");
-        if (nested_effort == kwargs_it->end() || !nested_effort->is_string()) {
-          json["chat_template_kwargs"]["reasoning_effort"] = effort;
-          modified = true;
-        }
-      }
+    status = normalize_reasoning_effort(&json, &modified);
+    if (!status.ok()) {
+      return {status, ""};
     }
 
     if (!json.contains("messages") || !json["messages"].is_array()) {

@@ -62,6 +62,8 @@ struct DetectorRegistration {
 const std::unordered_map<std::string, std::string> auto_paser_map = {
     // {"deepseek_v3", "deepseek-v3"},
     // {"qwen3", "qwen3"},
+    {"qwen4_moe", "qwen4"},
+    {"qwen4_moe_text", "qwen4"},
     {"glm4_moe", "glm45"},
     {"deepseek_v32", "deepseekv32"},
     {"kimi_k2", "kimi"},
@@ -98,6 +100,14 @@ const std::unordered_map<std::string, DetectorRegistration> paser_factories = {
       /*default_forces_reasoning=*/false}},
     REGISTER_DETECTOR("qwen3", "<think>", "</think>"),
     REGISTER_DETECTOR("qwen35", "<think>", "</think>"),
+    {"qwen4",
+     {[](bool stream, bool force) {
+        return std::make_unique<ReasoningDetector>(
+            "<think>", "</think>", force, stream);
+      },
+      /*prompt_opens_think=*/true,
+      "</think>",
+      /*default_forces_reasoning=*/false}},
     REGISTER_DETECTOR_DEFAULT_FORCE("qwen3-thinking",
                                     "<think>",
                                     "</think>",

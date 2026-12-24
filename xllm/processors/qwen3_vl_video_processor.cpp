@@ -114,7 +114,8 @@ Qwen3VLVideoProcessor::Qwen3VLVideoProcessor(const ModelArgs& args,
   temporal_patch_size_ = args.mm_image_temporal_patch_size();
   merge_size_ = args.mm_image_merge_size();
   size_ = {{"longest_edge", 12845056}, {"shortest_edge", 3136}};
-  match_hf_preprocessing_ = args.model_type() == "qwen4_exp";
+  match_hf_preprocessing_ =
+      args.model_type() == "qwen4_exp" || args.model_type() == "qwen4_moe";
   if (match_hf_preprocessing_) {
     CHECK_GT(args.mm_video_patch_size(), 0);
     CHECK_GT(args.mm_video_temporal_patch_size(), 0);

@@ -253,6 +253,20 @@ TEST(MultimodalProcessorTest,
                    *expected.get<torch::Tensor>("pixel_values_videos")));
 }
 
+TEST(MultimodalProcessorTest, Qwen4MoeUsesVideoPixelBudget) {
+  ModelArgs args = pixel_dtype_args();
+  args.model_type("qwen4_moe")
+      .mm_image_patch_size(16)
+      .mm_video_patch_size(16)
+      .mm_video_shortest_edge(4096)
+      .mm_video_longest_edge(25165824);
+  const auto item = Qwen3VLVideoProcessor(args).compute_metadata(
+      MediaHeader{.width = 1024, .height = 1024, .frames = 192, .fps = 24.0});
+  ASSERT_TRUE(item.has_value());
+  EXPECT_TRUE(torch::equal(*item->get<torch::Tensor>("video_grid_thw"),
+                           torch::tensor({{8, 64, 64}})));
+}
+
 TEST(MultimodalProcessorTest, Qwen3VLPreselectedVideoMatchesLegacyOutput) {
   ModelArgs args = pixel_dtype_args();
   args.model_type("qwen3_vl")

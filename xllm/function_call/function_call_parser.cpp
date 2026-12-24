@@ -39,7 +39,8 @@ namespace {
 const std::unordered_map<std::string, std::vector<std::string>> auto_paser_map =
     {
         {"qwen25", {"qwen2", "qwen3"}},
-        {"qwen3_coder", {"qwen3_coder", "qwen35"}},
+        {"qwen3_coder",
+         {"qwen3_coder", "qwen35", "qwen4_moe", "qwen4_moe_text"}},
         {"kimi_k2", {"kimi_k2", "kimi_k25"}},
         {"kimi_k3", {"kimi_k3"}},
         {"deepseekv3", {"deepseek_v3"}},
@@ -115,7 +116,7 @@ std::string FunctionCallParser::get_parser_auto(const std::string& parser,
     if (parser == "qwen2" || parser == "qwen3") {
       return "qwen25";
     }
-    if (parser == "qwen35") {
+    if (parser == "qwen35" || parser == "qwen4") {
       return "qwen3_coder";
     }
     if (detector_factories.find(parser) != detector_factories.end()) {
