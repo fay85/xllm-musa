@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/framework/block/block.h"
 #include "core/framework/block/block_utils.h"
 #include "core/framework/block/composite_block_manager.h"
-#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/kv_cache_transfer/prefetch_result.h"
 #include "core/framework/prefix_cache/block_hasher.h"
@@ -927,11 +926,6 @@ HierarchyCacheCoordinator::HierarchyCacheCoordinator(
   CHECK(engine_ != nullptr) << "HierarchyCacheCoordinator requires an Engine.";
   CHECK(pool_ != nullptr)
       << "HierarchyCacheCoordinator requires a HierarchyBlockManagerPool.";
-  const BlockManagerPool::Options& opts = pool_->options();
-  write_store_ =
-      opts.enable_kvcache_store() &&
-      !(opts.enable_disagg_pd() && opts.instance_is_decode() &&
-        KVCacheStoreConfig::get_instance().decode_store_memory_only());
 }
 
 HierarchyCacheCoordinator::~HierarchyCacheCoordinator() { stop_ingress(); }
@@ -1153,8 +1147,10 @@ void HierarchyCacheCoordinator::flush_offload_for_dp(size_t dp_rank) {
   CHECK(host_manager != nullptr);
   auto completion = offload_transfers_.track();
   std::move(task)
-      .start(
-          *engine_, static_cast<uint32_t>(dp_rank), *host_manager, write_store_)
+      .start(*engine_,
+             static_cast<uint32_t>(dp_rank),
+             *host_manager,
+             pool_->options().enable_kvcache_store())
       .ensure([completion = std::move(completion)]() mutable {
         completion.reset();
       });

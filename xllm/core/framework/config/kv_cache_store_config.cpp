@@ -43,11 +43,6 @@ DEFINE_bool(enable_kvcache_store,
             false,
             "Use Mooncake Store backed by independent storage clients.");
 
-DEFINE_bool(decode_store_memory_only,
-            false,
-            "Skip Host-to-Store KV writeback on PD Decode without changing "
-            "Device-to-Host offload or Store memory allocation.");
-
 DEFINE_string(store_protocol,
               "tcp",
               "KV cache store protocol(e.g. tcp, rdma).");
@@ -95,7 +90,6 @@ void KVCacheStoreConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_host_memory_utilization);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_kvcache_store);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(encoder_host_cache_ratio);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(decode_store_memory_only);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_rdma_devices);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_master_server_address);
@@ -108,7 +102,6 @@ void KVCacheStoreConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_host_memory_utilization);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_kvcache_store);
   XLLM_CONFIG_ASSIGN_FROM_JSON(encoder_host_cache_ratio);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(decode_store_memory_only);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_rdma_devices);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_master_server_address);
@@ -127,8 +120,6 @@ void KVCacheStoreConfig::append_config_json(
       config_json, default_config, enable_kvcache_store);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, encoder_host_cache_ratio);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, decode_store_memory_only);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, store_protocol);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

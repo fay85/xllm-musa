@@ -98,7 +98,6 @@ class HierarchyCacheCoordinator final {
   Engine* engine_ = nullptr;
   HierarchyBlockManagerPool* pool_ = nullptr;
   Scheduler* scheduler_ = nullptr;
-  bool write_store_ = false;
   std::atomic<bool> stopping_{false};
   std::atomic<size_t> inflight_prefetches_{0};
 

@@ -91,6 +91,7 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
 
  private:
   mooncake::ReplicateConfig rep_config_;
+  mooncake::ExistOptions exist_options_;
   // Retain a possibly still registered buffer until the client is destroyed.
   torch::Tensor failed_blob_;
   std::shared_ptr<mooncake::RealClient> client_ptr_;

@@ -45,7 +45,6 @@ class KVCacheStoreConfig final {
          "max_host_memory_utilization",
          "enable_kvcache_store",
          "encoder_host_cache_ratio",
-         "decode_store_memory_only",
          "store_protocol",
          "store_rdma_devices",
          "store_master_server_address",
@@ -61,7 +60,6 @@ class KVCacheStoreConfig final {
   PROPERTY(double, max_host_memory_utilization) = 0.0;
   PROPERTY(bool, enable_kvcache_store) = false;
   PROPERTY(double, encoder_host_cache_ratio) = 0.0;
-  PROPERTY(bool, decode_store_memory_only) = false;
 
   PROPERTY(std::string, store_protocol) = "tcp";
 

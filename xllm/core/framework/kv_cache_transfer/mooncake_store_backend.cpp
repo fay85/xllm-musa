@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/kv_cache_transfer/kv_transfer_types.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend_internal.h"
 #include "core/framework/observability/encoder_trace.h"
+#include "core/util/env_var.h"
 #include "core/util/pretty_print.h"
 #include "core/util/scope_guard.h"
 
@@ -106,7 +107,9 @@ bool MooncakeStoreBackend::init(
   }
 
   client_ptr_ = mooncake::RealClient::create();
-  const int setup_result = client_ptr_->setup_real(
+  exist_options_.prefetch_to_memory = util::get_bool_env(
+      "MOONCAKE_ENABLE_SSD_PREFETCH", /*defaultValue=*/false);
+  const auto setup_result = client_ptr_->setup_internal(
       config.localhost_name,
       config.metadata_server,
       config.global_segment_size,
@@ -116,12 +119,18 @@ bool MooncakeStoreBackend::init(
       config.master_server_address,
       /*transfer_engine=*/nullptr,
       /*ipc_socket_path=*/"",
+      /*local_rpc_port=*/50052,
       /*enable_ssd_offload=*/false,
+      /*start_offload_rpc_server=*/true,
       /*ssd_offload_path=*/"",
-      /*tenant_id=*/"default");
-  if (setup_result != 0) {
+      /*tenant_id=*/"default",
+      /*enable_client_http_server=*/false,
+      mooncake::DEFAULT_CLIENT_HTTP_PORT,
+      /*enable_embedded_master=*/false,
+      /*enable_ssd_prefetch=*/exist_options_.prefetch_to_memory);
+  if (!setup_result) {
     LOG(ERROR) << "Failed to initialize Mooncake RealClient: result="
-               << setup_result;
+               << static_cast<int32_t>(setup_result.error());
     client_ptr_.reset();
     return false;
   }
@@ -282,7 +291,7 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_probe(
 
   std::vector<int> results;
   if (recovery_type == BlockType::KV) {
-    results = client_ptr_->batchIsExist(keys);
+    results = client_ptr_->batchIsExist(keys, exist_options_);
   } else if (recovery_type == BlockType::LINEAR ||
              recovery_type == BlockType::SWA) {
     if (keys.size() % block_count != 0) {

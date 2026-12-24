@@ -190,6 +190,8 @@ TEST_F(KVCacheStoreIntegrationTest, RestoresBatchBlocksWithIndependentMisses) {
       make_block_info(
           /*hash_value=*/95, BlockType::KV, /*destination_block_id=*/4)};
   Slice<BlockTransferInfo> destination_slice(destinations);
+  EXPECT_EQ(store.batch_exist(destination_slice),
+            std::vector<uint8_t>({0, 1, 0, 1}));
   EXPECT_EQ(store.batch_get_with_status(destination_slice),
             std::vector<uint8_t>({0, 1, 0, 1}));
   EXPECT_TRUE(torch::equal(cache.get_k_cache()[2], cache.get_k_cache()[0]));
