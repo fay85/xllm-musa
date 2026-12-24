@@ -1040,14 +1040,8 @@ class DeepseekV41Moe final {
       if (input.size(0) > 128) {
         static const int64_t fp4_compact_max_rows =
             util::get_int_env("XLLM_DSV41_FP4_COMPACT_PREFILL_MAX_ROWS", 8192);
-        if (input.size(0) <= fp4_compact_max_rows) {
-          routed = fp4_->forward_compact_prefill(
-              input, indices, route_weights, out_bf16);
-        }
-        if (!routed.defined()) {
-          routed = fp4_->forward_ragged(
-              input, indices, route_weights, out_bf16);
-        }
+        routed = fp4_->forward_prefill_auto(
+            input, indices, route_weights, out_bf16, fp4_compact_max_rows);
       } else {
         routed = fp4_->forward(input, indices, route_weights, out_bf16);
       }
@@ -1538,14 +1532,8 @@ class DeepseekV41Moe final {
       if (input.size(0) <= 128) {
         routed = fp4_->forward(input, indices, weights, direct_bf16_fp4);
       } else {
-        if (input.size(0) <= fp4_compact_max_rows) {
-          routed = fp4_->forward_compact_prefill(
-              input, indices, weights, direct_bf16_fp4);
-        }
-        if (!routed.defined()) {
-          routed = fp4_->forward_ragged(
-              input, indices, weights, direct_bf16_fp4);
-        }
+        routed = fp4_->forward_prefill_auto(
+            input, indices, weights, direct_bf16_fp4, fp4_compact_max_rows);
       }
     } else if (use_ragged && w8j_compact_pf_max_part > 0 &&
         input.size(0) >= w9f_compact_pf_min_rows && input.size(0) <= w8j_compact_pf_max_part) {
@@ -2477,13 +2465,17 @@ class DeepseekV41Moe final {
       }
       static const int64_t fp4_compact_max_rows =
           util::get_int_env("XLLM_DSV41_FP4_COMPACT_PREFILL_MAX_ROWS", 8192);
+      if (input.size(0) <= kDeepseekV41PrefillMaxRows) {
+        return fp4_->forward_prefill_auto(
+            input, indices, route_weights, output_bf16, fp4_compact_max_rows);
+      }
+      // Preserve compact eligibility when override exceeds chunk limit.
       if (input.size(0) <= fp4_compact_max_rows) {
         torch::Tensor res = fp4_->forward_compact_prefill(
             input, indices, route_weights, output_bf16);
-        if (res.defined()) return res;
-      }
-      if (input.size(0) <= kDeepseekV41PrefillMaxRows) {
-        return fp4_->forward_ragged(input, indices, route_weights, output_bf16);
+        if (res.defined()) {
+          return res;
+        }
       }
       std::vector<torch::Tensor> chunks;
       for (int64_t start = 0; start < input.size(0);
