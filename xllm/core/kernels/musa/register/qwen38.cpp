@@ -141,12 +141,20 @@ torch::Tensor musa_gdn_mtp_verify_ckpt_op(
     const torch::Tensor& checkpoint_write_indices,
     double scale) {
   CHECK_EQ(a.dim(), 3);
+  CHECK_EQ(ssm_state.dim(), 4);
+  CHECK_GE(mixed_qkv.dim(), 2);
   const int64_t requests = a.size(0);
   const int64_t width = a.size(1);
   const int64_t num_v_heads = a.size(2);
   const int64_t head_v_dim = ssm_state.size(2);
   const int64_t head_k_dim = ssm_state.size(3);
-  const int64_t qk_cols = (mixed_qkv.size(-1) - num_v_heads * head_v_dim) / 2;
+  CHECK_GT(head_v_dim, 0);
+  CHECK_GT(head_k_dim, 0);
+  const int64_t v_cols = num_v_heads * head_v_dim;
+  const int64_t qkv_cols = mixed_qkv.size(-1);
+  CHECK_GT(qkv_cols, v_cols);
+  CHECK_EQ((qkv_cols - v_cols) % (2 * head_k_dim), 0);
+  const int64_t qk_cols = (qkv_cols - v_cols) / 2;
   const int64_t num_k_heads = qk_cols / head_k_dim;
   const torch::Tensor flat = mixed_qkv.reshape({requests, width, -1});
   kernel::musa::MateGatedDeltaRuleMtpParams params;

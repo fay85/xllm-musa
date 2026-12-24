@@ -53,7 +53,7 @@ void tp_all_reduce_gemma_rms_norm_quant_out(
     const torch::Tensor& partial_pointers,
     const torch::Tensor& signal_pointers,
     const torch::Tensor& input,
-    torch::Tensor& residual,
+    const torch::Tensor& residual,
     torch::Tensor& residual_out,
     torch::Tensor& output_q,
     torch::Tensor& output_s,

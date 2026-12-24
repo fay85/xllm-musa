@@ -91,11 +91,12 @@ MTPWorkerImpl::PrefillPcpPlan MTPWorkerImpl::prepare_prefill_pcp_target(
   const bool can_skip_selected = has_selected_tokens &&
                                  input.input_params.meta.num_sequences == 1 &&
                                  !plan.selected_token_idxes_host.empty();
+  plan.is_final_prefill_chunk = is_all_final_prefill_chunk(input.input_params);
   plan.allow_skip_gather =
-      (!has_selected_tokens && input.input_params.meta.num_sequences == 1 &&
+      (!has_selected_tokens && !plan.is_final_prefill_chunk &&
+       input.input_params.meta.num_sequences == 1 &&
        input.token_ids.defined() && input.token_ids.numel() > 0) ||
       can_skip_selected;
-  plan.is_final_prefill_chunk = is_all_final_prefill_chunk(input.input_params);
 
   plan.target_input.emplace(input);
   PcpStepInfo step_info;
@@ -118,7 +119,7 @@ void MTPWorkerImpl::apply_prefill_pcp_draft(
   // Draft prefill does not need logit gathering under MUSA CP2.
   prefill_input.sampling_params.selected_token_idxes = torch::Tensor();
   PcpStepInfo step_info;
-  step_info.allow_skip_gather = plan.allow_skip_gather;
+  step_info.allow_skip_gather = target_hidden_layout.is_sharded();
   step_info.defer_state_sync = false;
   step_info.is_final_prefill_chunk = plan.is_final_prefill_chunk;
   step_info.input_embedding_layout = target_hidden_layout;

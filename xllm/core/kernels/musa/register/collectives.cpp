@@ -59,7 +59,7 @@ void register_collectives_schemas(torch::Library& m) {
   m.def(
       "tp_all_reduce_gemma_rms_norm_quant_out(Tensor rank_data, "
       "Tensor partial_pointers, Tensor signal_pointers, Tensor input, "
-      "Tensor(a!) residual, Tensor(b!) residual_out, Tensor(c!) output_q, "
+      "Tensor(a) residual, Tensor(a!) residual_out, Tensor(c!) output_q, "
       "Tensor(d!) output_s, Tensor(e!)? normed_bf16_out, Tensor weight, "
       "int staging_pointer, int rank, int world_size, float eps, "
       "bool skip_end_barrier=False) -> ()");

@@ -2604,13 +2604,7 @@ std::string select_mate_gdn_mtp_checkpoint_uri(int64_t num_q_heads,
     return base_uri;
   }
   const std::string bucket_uri = base_uri + (batch_size >= 4 ? "_b4" : "_b2");
-  static thread_local std::unordered_map<std::string, bool> availability;
-  auto it = availability.find(bucket_uri);
-  if (it == availability.end()) {
-    it = availability.emplace(bucket_uri, mate_module_available(bucket_uri))
-             .first;
-  }
-  return it->second ? bucket_uri : base_uri;
+  return mate_module_available(bucket_uri) ? bucket_uri : base_uri;
 }
 
 }  // namespace

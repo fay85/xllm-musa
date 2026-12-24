@@ -1531,9 +1531,15 @@ void WorkerImpl::prepare_linear_state_cache(ModelInputParams& params) {
                              accepted_rows,
                              conv_history_len);
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA)
-  if (!reads_distinct_state) {
-    // Restore has copied the source state into the live slot. Kernels now
-    // read that slot; keep the original host ids for cache bookkeeping.
+  if (!reads_distinct_state
+#if defined(USE_MUSA)
+      || (!read_ids.empty() && read_ids == write_ids)
+#endif
+  ) {
+    // Restore has copied the source state into the live slot (or on MUSA host
+    // read/write ids are already identical). Alias the tensors so downstream
+    // kernels skip no-op row copies; keep the original host ids for cache
+    // bookkeeping.
     params.embedding.linear_state_read_indices =
         params.embedding.linear_state_indices;
   }

@@ -531,7 +531,7 @@ def _tp2_worker(rank: int, world_size: int, port: int) -> None:
     dist.init_process_group(backend="mccl", rank=rank, world_size=world_size)
     distributed.register_group("tp", dist.group.WORLD, device=device)
     try:
-        comm = get_tp_all_reduce_norm(device, hidden=5120, tp_size=world_size, max_rows=32)
+        comm = get_tp_all_reduce_norm(device, hidden=5120, tp_size=world_size, max_rows=264)
         assert comm is not None
         assert len(comm._staging_slots) == 2
 
@@ -622,6 +622,10 @@ def _tp2_worker(rank: int, world_size: int, port: int) -> None:
             gx0.mul_(1.25)
             gx1.mul_(0.75)
             pp_graph.replay()
+            # Second consecutive replay without manual reset_staging_slot().
+            gx0.mul_(0.8)
+            gx1.mul_(1.2)
+            pp_graph.replay()
         stream.synchronize()
         # Snapshot replay views before eager reference runs on the same communicator.
         pq_snap = pq.clone()
@@ -679,6 +683,71 @@ def _tp2_worker(rank: int, world_size: int, port: int) -> None:
                 rtol=0,
                 atol=0,
             )
+
+        # Odd-count TP2 ping-pong graph: 2 consecutive replays without manual slot reset.
+        def run_odd_pingpong_step(*, skip_end_barrier: bool = False):
+            p0 = comm.projection_output(rows)
+            assert p0 is not None
+            p0.copy_(gx0)
+            return comm.forward(p0, gres, w, 1e-6, skip_end_barrier=skip_end_barrier)
+
+        stream.wait_stream(torch.musa.current_stream(device))
+        with torch.musa.stream(stream):
+            comm.reset_staging_slot()
+            with prepare_tp_norm_inputs() as registration:
+                run_odd_pingpong_step(skip_end_barrier=False)
+            odd_graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(odd_graph, stream=stream):
+                obf, orend = run_odd_pingpong_step(skip_end_barrier=False)
+            registration.bind()
+            gx0.mul_(1.05)
+            odd_graph.replay()
+            gx0.mul_(0.95)
+            odd_graph.replay()
+        stream.synchronize()
+        obf_snap, orend_snap = obf.clone(), orend.clone()
+        eobf, eorend = run_odd_pingpong_step(skip_end_barrier=False)
+        torch.testing.assert_close(obf_snap, eobf, rtol=0, atol=0)
+        torch.testing.assert_close(orend_snap, eorend, rtol=0, atol=0)
+
+        # Odd-count capture ending with skip_end_barrier=True must be rejected.
+        with torch.musa.stream(stream):
+            comm.reset_staging_slot()
+            with prepare_tp_norm_inputs() as registration:
+                run_odd_pingpong_step(skip_end_barrier=False)
+            bad_graph = torch.musa.MUSAGraph()
+            with (
+                pytest.raises(RuntimeError, match="odd call count"),
+                registration.capture(),
+                torch.musa.graph(bad_graph, stream=stream),
+            ):
+                run_odd_pingpong_step(skip_end_barrier=True)
+        stream.synchronize()
+        comm.reset_staging_slot()
+
+        # rows > 256 must fall back to fresh allocations instead of scratch buffers.
+        big_rows = 260
+        big_x = torch.randn(big_rows, 5120, dtype=torch.bfloat16, device=device) * 0.1
+        big_res = torch.randn(big_rows, 5120, dtype=torch.bfloat16, device=device) * 0.1
+        big_p = comm.projection_output(big_rows)
+        assert big_p is not None
+        big_p.copy_(big_x)
+        bq, bs, br, bh = comm.forward_quantized(
+            big_p, big_res, w, 1e-6, keep_hidden=True, skip_end_barrier=False, reuse_scratch=True
+        )
+        assert bq.data_ptr() != comm._norm_q_scratch.data_ptr()
+        assert br.data_ptr() != comm._residual_scratch.data_ptr()
+        assert bh is not None and bh.data_ptr() != comm._norm_bf16_scratch.data_ptr()
+        big_p_ref = comm.projection_output(big_rows)
+        assert big_p_ref is not None
+        big_p_ref.copy_(big_x)
+        ebq, ebs, ebr, ebh = comm.forward_quantized(
+            big_p_ref, big_res, w, 1e-6, keep_hidden=True, skip_end_barrier=False, reuse_scratch=False
+        )
+        torch.testing.assert_close(bq.float(), ebq.float(), rtol=0, atol=0)
+        torch.testing.assert_close(bs, ebs, rtol=0, atol=0)
+        torch.testing.assert_close(br, ebr, rtol=0, atol=0)
+        torch.testing.assert_close(bh, ebh, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 
@@ -1953,7 +2022,7 @@ def test_gdn_update_verify_metadata_ckpt_write_and_mtp_verify_ckpt() -> None:
     dt_bias = torch.randn(hv, dtype=torch.float32, device=device) * 0.1
     offsets = torch.arange(width, dtype=torch.int32, device=device).unsqueeze(0)
 
-    for requests in (1, 4, 8, 15, 16):
+    for requests in (1, 2, 3, 4, 8, 15, 16):
         pool_slots = (requests + 3) * width
         mixed_qkv = torch.randn(requests, width, qkv_dim, dtype=torch.bfloat16, device=device) * 0.1
         a = torch.randn(requests, width, hv, dtype=torch.bfloat16, device=device) * 0.1
@@ -1968,7 +2037,11 @@ def test_gdn_update_verify_metadata_ckpt_write_and_mtp_verify_ckpt() -> None:
         if requests >= 4:
             write_slots[-1] = -1  # exercise inactive/padded request
         active = write_slots > 0
-        ckpt_read = torch.where(active, torch.where(read_slots > 0, read_slots * width + 1, 0), -1)
+        read_offsets = torch.arange(requests, dtype=torch.int32, device=device) % width
+        if requests >= 2:
+            read_offsets[0 if requests < 4 else 1] = 0
+            read_offsets[requests - 1 if requests < 4 else requests - 2] = width - 1
+        ckpt_read = torch.where(active, torch.where(read_slots > 0, read_slots * width + read_offsets, 0), -1)
         ckpt_write = torch.where(active.unsqueeze(1), write_slots.unsqueeze(1) * width + offsets, -1)
 
         ref_state = base_state.clone()
@@ -1991,6 +2064,37 @@ def test_gdn_update_verify_metadata_ckpt_write_and_mtp_verify_ckpt() -> None:
         inactive_mask = torch.ones(pool_slots, dtype=torch.bool, device=device)
         inactive_mask[active_ckpts] = False
         torch.testing.assert_close(got_state[inactive_mask], base_state[inactive_mask], rtol=0, atol=0)
+
+    # Also verify width=2 (hq=8, hv=24) and (hq=4, hv=12, width=3) at requests=2.
+    for g_hq, g_hv, g_w in ((8, 24, 2), (4, 12, 3)):
+        assert torch.ops.xllm_ops.musa_gdn_mtp_ckpt_available(g_hq, g_hv, g_w)
+        g_req = 2
+        g_pool = (g_req + 2) * g_w
+        g_qkv_dim = (2 * g_hq + g_hv) * d
+        g_qkv = torch.randn(g_req, g_w, g_qkv_dim, dtype=torch.bfloat16, device=device) * 0.1
+        g_a = torch.randn(g_req, g_w, g_hv, dtype=torch.bfloat16, device=device) * 0.1
+        g_b = torch.randn(g_req, g_w, g_hv, dtype=torch.bfloat16, device=device) * 0.1
+        g_alog = torch.randn(g_hv, dtype=torch.float32, device=device) * 0.2 - 1.0
+        g_dt = torch.randn(g_hv, dtype=torch.float32, device=device) * 0.1
+        g_base = torch.randn(g_pool, g_hv, d, d, dtype=torch.float32, device=device) * 0.05
+        g_slots = torch.arange(1, g_req + 1, dtype=torch.int32, device=device)
+        g_read = torch.tensor([1 * g_w + 0, 2 * g_w + (g_w - 1)], dtype=torch.int32, device=device)
+        g_write = g_slots.unsqueeze(1) * g_w + torch.arange(g_w, dtype=torch.int32, device=device).unsqueeze(0)
+        g_ref_state = g_base.clone()
+        g_ref_out, g_ref_inter = gated_delta_rule_spec_verify(g_qkv, g_a, g_b, g_alog, g_dt, g_ref_state, g_read, scale)
+        publish_gdn_verify_checkpoints(g_ref_inter, g_ref_state, g_slots)
+        g_got_state = g_base.clone()
+        g_got_out = torch.ops.xllm_ops.musa_gdn_mtp_verify_ckpt(
+            g_qkv, g_a, g_b, g_alog, g_dt, g_got_state, g_read, g_write, scale
+        )
+        torch.testing.assert_close(g_got_out.reshape(-1, g_hv, d), g_ref_out, rtol=1e-2, atol=1e-2)
+        g_active = g_write.reshape(-1).to(torch.long)
+        torch.testing.assert_close(
+            g_got_state.index_select(0, g_active),
+            g_ref_state.index_select(0, g_active),
+            rtol=1e-3,
+            atol=1e-3,
+        )
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
