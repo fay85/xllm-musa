@@ -652,6 +652,7 @@ void WorkerService::AllocateKVCache(
       cache_block_counts_to_proto(allocation.host, response->mutable_host());
       store_probe_keys_to_worker_response(allocation.store_key_prefixes,
                                           response);
+      response->set_store_ready(allocation.store_ready);
     }
   });
 }

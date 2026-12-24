@@ -50,6 +50,7 @@ limitations under the License.
 #include "core/framework/speculative/draft_config.h"
 #include "core/platform/platform.h"
 #include "core/runtime/forward_shared_memory_manager.h"
+#include "core/util/env_var.h"
 #include "distributed_runtime/embedding_receive_coordinator.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
 #include "framework/kv_cache/kv_cache_shape.h"
@@ -257,6 +258,7 @@ bool VLMEngine::initialize_kv_cache() {
                                                             kv_split,
                                                             hbm);
   std::vector<CacheBlockCounts> host_by_rank;
+  std::vector<uint8_t> store_ready_by_rank;
   const std::span<const uint32_t> dp0_store_workers =
       host_cache_topology_.dp_topologies.empty()
           ? std::span<const uint32_t>{}
@@ -266,8 +268,14 @@ bool VLMEngine::initialize_kv_cache() {
                              hbm,
                              &host_by_rank,
                              dp0_store_workers,
-                             &store_key_prefixes_)) {
+                             &store_key_prefixes_,
+                             &store_ready_by_rank)) {
     return false;
+  }
+  if (options_.enable_kvcache_store()) {
+    configure_store_io_router(&host_cache_topology_,
+                              store_ready_by_rank,
+                              util::store_io_rr_enabled());
   }
   const int32_t folded_kv_block_size =
       fold_kv_cache_block_size(options_.block_size(), kv_split);
@@ -846,8 +854,17 @@ void VLMEngine::prefetch_from_storage(
     const uint32_t dp_rank,
     std::shared_ptr<const StoragePrefetchRequest> request,
     PrefetchResult::DoneCallback done) {
-  const auto worker_indices = storage_worker_indices(
-      dp_rank, worker_clients_.size(), host_cache_topology_);
+  const auto worker_indices = select_store_worker_indices(
+      dp_rank, worker_clients_.size(), host_cache_topology_, StoreIoOp::GET);
+  if (worker_indices.empty()) {
+    LOG(WARNING) << "No ready Store worker for prefetch, dp_rank=" << dp_rank;
+    PrefetchSummary summary;
+    summary.stop_reason = PrefetchStopReason::WORKER_FAILED;
+    if (done) {
+      done(std::move(summary));
+    }
+    return;
+  }
   dispatch_storage_prefetch(
       worker_clients_, worker_indices, std::move(request), std::move(done));
 }

@@ -233,6 +233,7 @@ CacheAllocation CommChannel::allocate_kv_cache(const CacheBlockCounts& hbm) {
   }
   allocation.store_key_prefixes =
       store_probe_keys_from_worker_response(response);
+  allocation.store_ready = response.store_ready();
   allocation.ok = true;
   return allocation;
 }

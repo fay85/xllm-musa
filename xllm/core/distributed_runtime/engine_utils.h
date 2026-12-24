@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -22,6 +23,7 @@ limitations under the License.
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "common/store_probe_types.h"
@@ -68,7 +70,8 @@ bool allocate_worker_cache(
     const CacheBlockCounts& hbm,
     std::vector<CacheBlockCounts>* host_by_rank,
     std::span<const uint32_t> store_worker_by_dp = {},
-    StoreProbeKeyGroups* store_key_prefixes = nullptr);
+    StoreProbeKeyGroups* store_key_prefixes = nullptr,
+    std::vector<uint8_t>* store_ready_by_rank = nullptr);
 
 struct HostCacheArenaInfo {
   int32_t machine_id = -1;
@@ -83,10 +86,36 @@ struct HostCacheDpTopology {
   std::vector<uint32_t> store_workers;
 };
 
+enum class StoreIoOp : uint8_t {
+  GET = 0,
+  PUT = 1,
+};
+
+struct StoreMachineRrState {
+  int32_t machine_id = -1;
+  uint32_t fallback_worker_rank = 0;
+  std::vector<uint32_t> candidate_ranks;
+  std::atomic<uint64_t> get_cursor{0};
+  std::atomic<uint64_t> put_cursor{0};
+};
+
+struct StoreIoRouter {
+  bool rr_enabled = true;
+  std::unordered_map<int32_t, std::unique_ptr<StoreMachineRrState>> machines;
+};
+
 struct HostCacheTopology {
   std::vector<HostCacheDpTopology> dp_topologies;
   uint32_t probe_worker_rank = 0;
+  // All Instance worker ranks grouped by machine_id (sorted, deduplicated).
+  std::unordered_map<int32_t, std::vector<uint32_t>> machine_ranks;
+  // Per-machine Get/Put round-robin router populated after cache allocation.
+  std::shared_ptr<StoreIoRouter> store_io_router;
 };
+
+void configure_store_io_router(HostCacheTopology* topology,
+                               std::span<const uint8_t> store_ready_by_rank,
+                               bool rr_enabled);
 
 HostCacheTopology build_host_cache_topology(
     uint32_t dp_size,
@@ -155,6 +184,12 @@ std::vector<uint32_t> dp_group_worker_indices(uint32_t dp_rank,
 std::vector<uint32_t> storage_worker_indices(uint32_t dp_rank,
                                              size_t worker_count,
                                              const HostCacheTopology& topology);
+
+std::vector<uint32_t> select_store_worker_indices(
+    uint32_t dp_rank,
+    size_t worker_count,
+    const HostCacheTopology& topology,
+    StoreIoOp op);
 
 std::vector<uint32_t> probe_storage_worker_indices(
     size_t worker_count,

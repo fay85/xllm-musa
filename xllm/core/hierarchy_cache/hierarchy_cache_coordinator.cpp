@@ -794,6 +794,7 @@ class HierarchyCacheCoordinator::PrefetchTask final
       info.stop_reason = summary_.stop_reason;
       info.worker_stats = summary_.worker_stats;
       info.worker_count = summary_.worker_count;
+      info.worker_ranks = summary_.worker_ranks;
       if (!publish) {
         log_store_prefetch_summary(info, /*hbm_hit_tokens=*/0);
       } else {

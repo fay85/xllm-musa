@@ -30,7 +30,9 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/framework/embedding_transfer/encoder_host_cache.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend.h"
+#include "core/util/env_var.h"
 #include "core/util/net.h"
+#include "core/util/timer.h"
 #include "core/util/utils.h"
 #include "framework/block/block_utils.h"
 #include "framework/config/scheduler_config.h"
@@ -701,8 +703,13 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     }
   }
 
-  if (options_.enable_kvcache_store() &&
-      options_.host_cache_local_rank() == 0) {
+  const bool arena_owner = options_.host_cache_local_rank() == 0;
+  const int32_t max_store_io_ranks = util::store_io_ranks_per_node();
+  const bool enable_store_io =
+      options_.enable_kvcache_store() &&
+      (arena_owner || max_store_io_ranks == 0 ||
+       options_.host_cache_local_rank() < max_store_io_ranks);
+  if (enable_store_io) {
     CHECK(use_budget || !explicit_counts.empty())
         << "Mooncake Store requires Host cache capacity.";
     HostCacheStoreIndex store_index = build_host_cache_store_index();
@@ -734,24 +741,52 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     LOG(INFO) << "[Mooncake][StoreEngine] initialize, endpoint="
               << store_local_hostname << ", protocol=" << store_config.protocol
               << ", worker_rank=" << options_.store_worker_id()
+              << ", local_rank=" << options_.host_cache_local_rank()
+              << ", device_id=" << device_.index()
+              << ", arena_owner=" << arena_owner
               << ", kv_split_full_domain_size="
               << options_.kv_split_full_domain_size()
               << ", kv_split_size=" << options_.kv_split_size();
+    Timer init_timer;
     kv_cache_store_ = std::make_unique<KVCacheStore>();
-    CHECK(kv_cache_store_->init(store_config, std::move(store_index)))
-        << "Failed to initialize Mooncake Store.";
-    if (encoder_host_cache_ &&
-        options_.store_worker_id() % options_.kv_split_full_domain_size() ==
-            0) {
-      // Share the Store endpoint for KV and Encoder I/O.
-      encoder_host_cache_->attach_store(kv_cache_store_->mooncake_backend());
+    const bool store_ok =
+        kv_cache_store_->init(store_config, std::move(store_index));
+    if (arena_owner) {
+      CHECK(store_ok) << "Failed to initialize Mooncake Store.";
+    } else if (!store_ok) {
+      LOG(WARNING) << "[Mooncake][StoreEngine] non-owner init failed, "
+                   << "excluding rank from Store I/O RR, endpoint="
+                   << store_local_hostname
+                   << ", worker_rank=" << options_.store_worker_id()
+                   << ", local_rank=" << options_.host_cache_local_rank()
+                   << ", device_id=" << device_.index();
+      kv_cache_store_.reset();
     }
-    LOG(INFO) << "[Mooncake][StoreEngine] ready, endpoint="
-              << store_local_hostname << ", protocol=" << store_config.protocol
-              << ", worker_rank=" << options_.store_worker_id()
-              << ", kv_split_full_domain_size="
-              << options_.kv_split_full_domain_size()
-              << ", kv_split_size=" << options_.kv_split_size();
+    if (kv_cache_store_ != nullptr) {
+      if (encoder_host_cache_ &&
+          options_.store_worker_id() % options_.kv_split_full_domain_size() ==
+              0) {
+        // Share the Store endpoint for KV and Encoder I/O.
+        encoder_host_cache_->attach_store(kv_cache_store_->mooncake_backend());
+      }
+      const double arena_mib =
+          host_cache_arena_ != nullptr
+              ? static_cast<double>(host_cache_arena_->payload_bytes()) /
+                    (1024.0 * 1024.0)
+              : 0.0;
+      LOG(INFO) << "[Mooncake][StoreEngine] ready, endpoint="
+                << store_local_hostname
+                << ", protocol=" << store_config.protocol
+                << ", worker_rank=" << options_.store_worker_id()
+                << ", local_rank=" << options_.host_cache_local_rank()
+                << ", device_id=" << device_.index()
+                << ", arena_owner=" << arena_owner
+                << ", arena_mib=" << arena_mib
+                << ", init_ms=" << init_timer.elapsed_milliseconds()
+                << ", kv_split_full_domain_size="
+                << options_.kv_split_full_domain_size()
+                << ", kv_split_size=" << options_.kv_split_size();
+    }
   }
   if (options_.enable_kvcache_store() && encoder_host_cache_ &&
       options_.store_worker_id() % options_.kv_split_full_domain_size() == 0 &&
@@ -1542,10 +1577,19 @@ uint32_t HierarchyKVCacheTransfer::put_to_store(
   if (kv_cache_store_ == nullptr) {
     return 0;
   }
+  Timer put_timer;
   const uint32_t put_count = kv_cache_store_->batch_put(block_transfer_info);
+  const double put_ms = put_timer.elapsed_milliseconds();
   if (put_count != block_transfer_info.size()) {
     LOG(WARNING) << "Mooncake BatchPut partially failed: " << put_count << "/"
                  << block_transfer_info.size();
+  }
+  if (util::store_prefetch_stats_enabled()) {
+    LOG(INFO) << "[StorePut] worker_rank: " << options_.store_worker_id()
+              << ", local_rank: " << options_.host_cache_local_rank()
+              << ", device_id: " << device_.index() << ", blocks: " << put_count
+              << "/" << block_transfer_info.size() << ", put_time: " << put_ms
+              << "ms";
   }
   VLOG(1) << "[Mooncake][OffloadPut] worker_rank=" << options_.store_worker_id()
           << ", kv_split_full_domain_size="

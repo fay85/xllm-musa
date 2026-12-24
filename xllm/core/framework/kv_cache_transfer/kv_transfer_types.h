@@ -141,6 +141,7 @@ struct StorePrefetchLogInfo final {
   PrefetchStopReason stop_reason = PrefetchStopReason::COMPLETE;
   PrefetchWorkerStats worker_stats;
   size_t worker_count = 0;
+  std::vector<uint32_t> worker_ranks;
 };
 
 inline double prefetch_bytes_to_mib(uint64_t bytes) {
@@ -164,8 +165,18 @@ inline std::string format_store_prefetch_log(const StorePrefetchLogInfo& info,
   std::ostringstream out;
   out << std::fixed << std::setprecision(2)
       << "[StorePrefetch] request_id: " << info.request_id
-      << ", dp_rank: " << info.dp_rank
-      << ", prompt_tokens: " << info.prompt_tokens
+      << ", dp_rank: " << info.dp_rank << ", io_ranks: ";
+  if (info.worker_ranks.empty()) {
+    out << "none";
+  } else {
+    for (size_t i = 0; i < info.worker_ranks.size(); ++i) {
+      if (i > 0) {
+        out << ',';
+      }
+      out << info.worker_ranks[i];
+    }
+  }
+  out << ", prompt_tokens: " << info.prompt_tokens
       << ", target_tokens: " << info.target_tokens
       << ", hbm_hit_tokens: " << hbm_hit_tokens
       << ", host_hit_tokens: " << info.host_hit_tokens

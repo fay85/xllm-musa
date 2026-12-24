@@ -40,6 +40,7 @@ struct CacheAllocation final {
   CacheBlockCounts hbm;
   CacheBlockCounts host;
   StoreProbeKeyGroups store_key_prefixes;  // Only set by a Store owner.
+  bool store_ready = false;
 };
 
 class KVCacheCapacity final {

@@ -57,13 +57,17 @@ struct PrefetchSummary final {
   double latency_ms = 0.0;
   PrefetchWorkerStats worker_stats;
   size_t worker_count = 0;
+  std::vector<uint32_t> worker_ranks;
 };
 
 class PrefetchResult final {
  public:
   using DoneCallback = std::function<void(PrefetchSummary)>;
 
-  PrefetchResult(size_t worker_count, size_t block_count, DoneCallback done)
+  PrefetchResult(size_t worker_count,
+                 size_t block_count,
+                 DoneCallback done,
+                 std::vector<uint32_t> worker_ranks = {})
       : remaining_(worker_count),
         block_count_(block_count),
         done_(std::move(done)) {
@@ -71,6 +75,7 @@ class PrefetchResult final {
     CHECK_GT(block_count, 0u);
     CHECK(done_);
     summary_.prefix = block_count;
+    summary_.worker_ranks = std::move(worker_ranks);
   }
 
   void complete(size_t prefix,

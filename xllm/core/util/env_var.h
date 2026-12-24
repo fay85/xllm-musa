@@ -48,6 +48,14 @@ int64_t get_process_group_test_timeout_seconds();
 // Both modes collect replica tiers from the same Mooncake GET.
 bool store_prefetch_stats_enabled();
 
+// Max local ranks per machine that initialize a zero-capacity Store client
+// and join Store Get/Put round-robin (env XLLM_STORE_IO_RANKS_PER_NODE).
+// 0 (default) = all local ranks on each machine; 1 = single-worker rollback.
+int32_t store_io_ranks_per_node();
+
+// Whether per-machine multi-rank Store Get/Put round-robin is enabled.
+bool store_io_rr_enabled();
+
 // Relative attention-pair and remote-KV-row costs, cached for all CP ranks.
 const std::array<double, 2>& get_musa_pcp_costs();
 

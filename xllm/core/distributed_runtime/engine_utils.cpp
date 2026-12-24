@@ -23,6 +23,7 @@ limitations under the License.
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -290,12 +291,17 @@ bool allocate_worker_cache(
     const CacheBlockCounts& hbm,
     std::vector<CacheBlockCounts>* host_by_rank,
     std::span<const uint32_t> store_worker_by_dp,
-    StoreProbeKeyGroups* store_key_prefixes) {
+    StoreProbeKeyGroups* store_key_prefixes,
+    std::vector<uint8_t>* store_ready_by_rank) {
   auto results = run_on_cache_workers(workers, [&](WorkerClient& worker) {
     return worker.allocate_kv_cache(hbm);
   });
   std::vector<CacheBlockCounts> host;
   host.reserve(workers.size());
+  std::vector<uint8_t> store_ready;
+  if (store_ready_by_rank != nullptr) {
+    store_ready.reserve(workers.size());
+  }
   for (size_t rank = 0; rank < results.size(); ++rank) {
     CacheAllocation& result = results[rank];
     if (!result.ok || result.hbm != hbm) {
@@ -305,6 +311,12 @@ bool allocate_worker_cache(
       return false;
     }
     host.emplace_back(std::move(result.host));
+    if (store_ready_by_rank != nullptr) {
+      store_ready.push_back(static_cast<uint8_t>(result.store_ready ? 1 : 0));
+    }
+  }
+  if (store_ready_by_rank != nullptr) {
+    *store_ready_by_rank = std::move(store_ready);
   }
   if (store_key_prefixes != nullptr) {
     // Report DP 0's mapped Store owner, not an agreement among replicas.
@@ -442,16 +454,19 @@ HostCacheTopology build_host_cache_topology(
   CHECK_LT(probe_worker_rank, worker_count);
 
   std::unordered_map<int32_t, uint32_t> first_worker_by_machine;
+  std::unordered_map<int32_t, std::vector<uint32_t>> ranks_by_machine;
   std::unordered_map<int32_t, std::unordered_set<uint32_t>> dps_by_machine;
   for (uint32_t rank = 0; rank < worker_count; ++rank) {
     const int32_t machine = machine_by_rank[rank];
     CHECK_GE(machine, 0);
     first_worker_by_machine.try_emplace(machine, rank);
+    ranks_by_machine[machine].emplace_back(rank);
     dps_by_machine[machine].insert(rank / dp_width);
   }
 
   HostCacheTopology topology;
   topology.probe_worker_rank = probe_worker_rank;
+  topology.machine_ranks = std::move(ranks_by_machine);
   topology.dp_topologies.reserve(dp_size);
 
   for (uint32_t dp = 0; dp < dp_size; ++dp) {
@@ -795,6 +810,82 @@ std::vector<uint32_t> storage_worker_indices(
   return workers;
 }
 
+void configure_store_io_router(HostCacheTopology* topology,
+                               std::span<const uint8_t> store_ready_by_rank,
+                               bool rr_enabled) {
+  CHECK(topology != nullptr);
+  auto router = std::make_shared<StoreIoRouter>();
+  router->rr_enabled = rr_enabled;
+  for (const auto& [machine_id, all_ranks] : topology->machine_ranks) {
+    if (all_ranks.empty()) {
+      continue;
+    }
+    std::vector<uint32_t> sorted = all_ranks;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    auto state = std::make_unique<StoreMachineRrState>();
+    state->machine_id = machine_id;
+    state->fallback_worker_rank = sorted.front();
+    const auto is_ready = [&](uint32_t rank) {
+      return rank < store_ready_by_rank.size() &&
+             store_ready_by_rank[rank] != 0;
+    };
+    if (rr_enabled) {
+      for (const uint32_t rank : sorted) {
+        if (is_ready(rank)) {
+          state->candidate_ranks.emplace_back(rank);
+        }
+      }
+    } else if (is_ready(state->fallback_worker_rank)) {
+      state->candidate_ranks.emplace_back(state->fallback_worker_rank);
+    }
+    std::ostringstream ranks_str;
+    for (size_t i = 0; i < state->candidate_ranks.size(); ++i) {
+      if (i > 0) {
+        ranks_str << ',';
+      }
+      ranks_str << state->candidate_ranks[i];
+    }
+    LOG(INFO) << "[StoreIoRouter] machine_id=" << machine_id
+              << ", rr_enabled=" << rr_enabled
+              << ", fallback_rank=" << state->fallback_worker_rank
+              << ", ready_candidates=[" << ranks_str.str() << "]";
+    router->machines.emplace(machine_id, std::move(state));
+  }
+  topology->store_io_router = std::move(router);
+}
+
+std::vector<uint32_t> select_store_worker_indices(
+    uint32_t dp_rank,
+    size_t worker_count,
+    const HostCacheTopology& topology,
+    StoreIoOp op) {
+  CHECK_LT(dp_rank, topology.dp_topologies.size());
+  if (topology.store_io_router == nullptr) {
+    return storage_worker_indices(dp_rank, worker_count, topology);
+  }
+  const HostCacheDpTopology& dp_topo = topology.dp_topologies[dp_rank];
+  CHECK(!dp_topo.arenas.empty());
+  std::vector<uint32_t> selected;
+  selected.reserve(dp_topo.arenas.size());
+  for (const HostCacheArenaInfo& arena : dp_topo.arenas) {
+    const auto it = topology.store_io_router->machines.find(arena.machine_id);
+    if (it == topology.store_io_router->machines.end() ||
+        it->second->candidate_ranks.empty()) {
+      return {};
+    }
+    StoreMachineRrState& state = *it->second;
+    const uint64_t ticket =
+        (op == StoreIoOp::GET ? state.get_cursor : state.put_cursor)
+            .fetch_add(1, std::memory_order_relaxed);
+    const uint32_t rank =
+        state.candidate_ranks[ticket % state.candidate_ranks.size()];
+    CHECK_LT(rank, worker_count);
+    selected.emplace_back(rank);
+  }
+  return selected;
+}
+
 std::vector<uint32_t> probe_storage_worker_indices(
     size_t worker_count,
     const HostCacheTopology& topology) {
@@ -836,8 +927,15 @@ HostTransferDispatch dispatch_host_transfer(
   const size_t worker_count = worker_clients.size();
   const std::vector<uint32_t> worker_indices =
       blocks.front().transfer_type == TransferType::H2G
-          ? storage_worker_indices(dp_rank, worker_count, topology)
+          ? select_store_worker_indices(
+                dp_rank, worker_count, topology, StoreIoOp::PUT)
           : dp_group_worker_indices(dp_rank, dp_size, dp_width, worker_count);
+  if (worker_indices.empty()) {
+    LOG(WARNING) << "No ready Store worker for H2G Put, dp_rank=" << dp_rank;
+    std::vector<folly::SemiFuture<uint32_t>> failed;
+    failed.emplace_back(folly::makeSemiFuture<uint32_t>(0U));
+    return {1U, std::move(failed), {blocks.size()}};
+  }
   std::vector<folly::SemiFuture<uint32_t>> futures;
   futures.reserve(worker_indices.size());
   for (const uint32_t worker_rank : worker_indices) {
@@ -861,8 +959,10 @@ void dispatch_storage_prefetch(
   CHECK_LT(*std::max_element(worker_indices.begin(), worker_indices.end()),
            worker_clients.size())
       << "Prefetch worker index exceeds client count";
-  auto result = std::make_shared<PrefetchResult>(
-      worker_indices.size(), request->block_count(), std::move(done));
+  auto result = std::make_shared<PrefetchResult>(worker_indices.size(),
+                                                 request->block_count(),
+                                                 std::move(done),
+                                                 worker_indices);
   for (const uint32_t rank : worker_indices) {
     worker_clients[rank]->prefetch_from_storage(request, result);
   }

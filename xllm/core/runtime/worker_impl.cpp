@@ -3557,6 +3557,7 @@ CacheAllocation WorkerImpl::allocate_kv_cache(const CacheBlockCounts& hbm) {
     if (transfer != nullptr) {
       result.host = transfer->host_block_counts();
       result.store_key_prefixes = transfer->store_key_prefixes();
+      result.store_ready = transfer->owns_canonical_store();
     }
   }
   return result;

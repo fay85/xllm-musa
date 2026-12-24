@@ -146,6 +146,15 @@ class RecordingWorker final : public WorkerClient {
     return folly::makeSemiFuture(static_cast<uint32_t>(infos.size()));
   }
 
+  CacheAllocation allocate_kv_cache(const CacheBlockCounts& hbm) override {
+    CacheAllocation alloc;
+    alloc.ok = true;
+    alloc.hbm = hbm;
+    alloc.store_ready = store_ready_;
+    return alloc;
+  }
+
+  bool store_ready_ = false;
   uint32_t offload_count_ = 0;
   uint32_t probe_count_ = 0;
   std::vector<BlockTransferInfo> offload_infos_;
@@ -625,6 +634,176 @@ TEST(StorageProbeProtoCodecTest, RejectsMalformedProbeResponses) {
     entry->add_hash_keys(std::string(XXH3_128BITS_HASH_VALUE_LEN, '\x01'));
   }
   EXPECT_FALSE(proto_to_storage_probe_request(dup_req, &decoded_req));
+}
+
+TEST(StoreIoRouterTest, CrossDpSharedNodeRoundRobinSeparatesGetAndPut) {
+  // 2 nodes, 8 ranks/node, DP=4, TP=4 (16 ranks total):
+  // Node 0: DP0 (0..3), DP1 (4..7)
+  // Node 1: DP2 (8..11), DP3 (12..15)
+  const std::vector<int32_t> machines = {
+      0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+  const std::vector<int32_t> stripes = {0, 0, 0, 0};
+  HostCacheTopology topo = build_host_cache_topology(
+      /*dp_size=*/4,
+      machines,
+      stripes,
+      /*kv_split_size=*/1,
+      /*probe_worker_rank=*/0);
+  const std::vector<uint8_t> all_ready(16, 1);
+  configure_store_io_router(&topo, all_ready, /*rr_enabled=*/true);
+
+  // Doc example: DP0, DP1, DP2, DP0 -> GET selects 0, 1, 8, 2.
+  EXPECT_EQ(select_store_worker_indices(0, 16, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{0}));
+  EXPECT_EQ(select_store_worker_indices(1, 16, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{1}));
+  EXPECT_EQ(select_store_worker_indices(2, 16, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{8}));
+  EXPECT_EQ(select_store_worker_indices(0, 16, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{2}));
+
+  // First PUT from DP1 still selects rank 0 on Node 0 (independent cursor).
+  EXPECT_EQ(select_store_worker_indices(1, 16, topo, StoreIoOp::PUT),
+            (std::vector<uint32_t>{0}));
+
+  // 8 consecutive GETs on DP0 cover all ranks 0..7 on Node 0 and never touch
+  // Node 1 (ranks 8..15).
+  std::map<uint32_t, int> counts;
+  for (int i = 0; i < 8; ++i) {
+    const auto picked =
+        select_store_worker_indices(0, 16, topo, StoreIoOp::GET);
+    ASSERT_EQ(picked.size(), 1U);
+    EXPECT_LT(picked[0], 8U);
+    ++counts[picked[0]];
+  }
+  EXPECT_EQ(counts.size(), 8U);
+  for (uint32_t r = 0; r < 8; ++r) {
+    EXPECT_EQ(counts[r], 1);
+  }
+
+  // H2G dispatch_host_transfer advances PUT cursor; D2H does not.
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 16; ++i) {
+    auto w = std::make_shared<RecordingWorker>();
+    workers.push_back(w);
+    clients.push_back(w);
+  }
+  BlockTransferInfo d2h_block(0, 0);
+  d2h_block.transfer_type = TransferType::D2H;
+  auto d2h = dispatch_host_transfer(clients, 0, 4, 4, topo, {d2h_block});
+  EXPECT_EQ(d2h.target_count, 4U);
+
+  BlockTransferInfo h2g_block(0, 0);
+  h2g_block.transfer_type = TransferType::H2G;
+  // PUT cursor on Node 0 was at 1 (after DP1's first PUT above), so next is 1,
+  // then 2.
+  auto h2g1 = dispatch_host_transfer(clients, 0, 4, 4, topo, {h2g_block});
+  auto h2g2 = dispatch_host_transfer(clients, 1, 4, 4, topo, {h2g_block});
+  EXPECT_EQ(h2g1.target_count, 1U);
+  EXPECT_EQ(h2g2.target_count, 1U);
+  EXPECT_EQ(workers[1]->offload_count_, 2U);  // 1 D2H + 1 H2G
+  EXPECT_EQ(workers[2]->offload_count_, 2U);  // 1 D2H + 1 H2G
+  EXPECT_EQ(workers[0]->offload_count_, 1U);  // 1 D2H only
+}
+
+TEST(StoreIoRouterTest, CrossNodeDpSelectsOneRankPerParticipatingMachine) {
+  const std::vector<int32_t> machines = {0, 0, 0, 0, 1, 1, 1, 1};
+  const std::vector<int32_t> stripes = {0, 0, 0, 0, 1, 1, 1, 1};
+  HostCacheTopology topo = build_host_cache_topology(
+      /*dp_size=*/1,
+      machines,
+      stripes,
+      /*kv_split_size=*/2,
+      /*probe_worker_rank=*/0);
+  const std::vector<uint8_t> all_ready(8, 1);
+  configure_store_io_router(&topo, all_ready, /*rr_enabled=*/true);
+
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{0, 4}));
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{1, 5}));
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{2, 6}));
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{3, 7}));
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{0, 4}));
+
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::PUT),
+            (std::vector<uint32_t>{0, 4}));
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::PUT),
+            (std::vector<uint32_t>{1, 5}));
+}
+
+TEST(StoreIoRouterTest,
+     FiltersUnreadyRanksSupportsRollbackAndEmptyFailsCleanly) {
+  const std::vector<int32_t> machines = {0, 0, 0, 0, 0, 0, 0, 0};
+  const std::vector<int32_t> stripes = {0, 0, 0, 0};
+  HostCacheTopology topo = build_host_cache_topology(
+      /*dp_size=*/2,
+      machines,
+      stripes,
+      /*kv_split_size=*/1,
+      /*probe_worker_rank=*/0);
+
+  // Only ranks 0, 2, 5 are ready.
+  const std::vector<uint8_t> partial_ready = {1, 0, 1, 0, 0, 1, 0, 0};
+  configure_store_io_router(&topo, partial_ready, /*rr_enabled=*/true);
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{0}));
+  EXPECT_EQ(select_store_worker_indices(1, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{2}));
+  EXPECT_EQ(select_store_worker_indices(0, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{5}));
+  EXPECT_EQ(select_store_worker_indices(1, 8, topo, StoreIoOp::GET),
+            (std::vector<uint32_t>{0}));
+
+  // Rollback mode (rr_enabled=false): pinned to fallback rank 0.
+  configure_store_io_router(&topo, partial_ready, /*rr_enabled=*/false);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(select_store_worker_indices(i % 2, 8, topo, StoreIoOp::GET),
+              (std::vector<uint32_t>{0}));
+    EXPECT_EQ(select_store_worker_indices(i % 2, 8, topo, StoreIoOp::PUT),
+              (std::vector<uint32_t>{0}));
+  }
+
+  // No ready candidates: select returns empty and H2G fails without
+  // dispatching.
+  const std::vector<uint8_t> none_ready(8, 0);
+  configure_store_io_router(&topo, none_ready, /*rr_enabled=*/true);
+  EXPECT_TRUE(select_store_worker_indices(0, 8, topo, StoreIoOp::GET).empty());
+
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  std::vector<std::shared_ptr<RecordingWorker>> workers;
+  for (int i = 0; i < 8; ++i) {
+    auto w = std::make_shared<RecordingWorker>();
+    workers.push_back(w);
+    clients.push_back(w);
+  }
+  BlockTransferInfo h2g_block(0, 0);
+  h2g_block.transfer_type = TransferType::H2G;
+  auto h2g = dispatch_host_transfer(clients, 0, 2, 4, topo, {h2g_block});
+  ASSERT_EQ(h2g.replies.size(), 1U);
+  EXPECT_EQ(std::move(h2g.replies[0]).get(), 0U);
+  for (const auto& w : workers) {
+    EXPECT_EQ(w->offload_count_, 0U);
+  }
+}
+
+TEST(StoreIoRouterTest, AllocateWorkerCacheReportsStoreReadyByRank) {
+  std::vector<std::shared_ptr<WorkerClient>> clients;
+  for (int i = 0; i < 4; ++i) {
+    auto w = std::make_shared<RecordingWorker>();
+    w->store_ready_ = (i != 2);
+    clients.push_back(w);
+  }
+  CacheBlockCounts hbm = {{BlockType::KV, 64}};
+  std::vector<CacheBlockCounts> host_by_rank;
+  std::vector<uint8_t> store_ready_by_rank;
+  ASSERT_TRUE(allocate_worker_cache(
+      clients, hbm, &host_by_rank, {}, nullptr, &store_ready_by_rank));
+  EXPECT_EQ(store_ready_by_rank, (std::vector<uint8_t>{1, 1, 0, 1}));
 }
 
 }  // namespace

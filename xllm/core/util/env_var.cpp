@@ -22,6 +22,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace xllm {
 namespace util {
@@ -131,6 +132,20 @@ bool store_prefetch_stats_enabled() {
       get_bool_env("XLLM_STORE_PREFETCH_STATS", /*defaultValue=*/false);
   return enabled;
 }
+
+int32_t store_io_ranks_per_node() {
+  const int64_t configured =
+      get_int_env("XLLM_STORE_IO_RANKS_PER_NODE", /*defaultValue=*/0);
+  if (configured <= 0) {
+    return 0;
+  }
+  if (configured > std::numeric_limits<int32_t>::max()) {
+    return std::numeric_limits<int32_t>::max();
+  }
+  return static_cast<int32_t>(configured);
+}
+
+bool store_io_rr_enabled() { return store_io_ranks_per_node() != 1; }
 
 }  // namespace util
 }  // namespace xllm

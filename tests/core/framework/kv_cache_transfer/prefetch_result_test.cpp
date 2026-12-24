@@ -59,7 +59,8 @@ TEST(PrefetchResultTest, AggregatesWorkerStatsAcrossWorkersAndFormatsLog) {
   std::optional<PrefetchSummary> summary;
   PrefetchResult result(/*worker_count=*/2,
                         /*block_count=*/8,
-                        [&](PrefetchSummary s) { summary = std::move(s); });
+                        [&](PrefetchSummary s) { summary = std::move(s); },
+                        /*worker_ranks=*/{2, 10});
 
   PrefetchWorkerStats w0;
   w0.requested_blocks = 8;
@@ -143,9 +144,11 @@ TEST(PrefetchResultTest, AggregatesWorkerStatsAcrossWorkersAndFormatsLog) {
   info.stop_reason = summary->stop_reason;
   info.worker_stats = summary->worker_stats;
   info.worker_count = summary->worker_count;
+  info.worker_ranks = summary->worker_ranks;
 
   const std::string line =
       format_store_prefetch_log(info, /*hbm_hit_tokens=*/256);
+  EXPECT_NE(line.find("io_ranks: 2,10"), std::string::npos);
   EXPECT_NE(line.find("hbm_hit_tokens: 256"), std::string::npos);
   EXPECT_NE(line.find("host_hit_tokens: 512"), std::string::npos);
   EXPECT_NE(line.find("store_hit_tokens: 768"), std::string::npos);
