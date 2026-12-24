@@ -653,7 +653,7 @@ def _capture_verify_graph(
                 if include_greedy_head or include_local_logits:
                     hidden_out = output[0] if isinstance(output, tuple) else output
                     aux_out = output[1] if isinstance(output, tuple) else None
-                    raw_local_logits = model._project_local_lm_head(hidden_out)
+                    raw_local_logits = model.project_local_lm_head(hidden_out)
                     if (
                         include_local_logits
                         and shared_local_logits is not None
@@ -864,6 +864,8 @@ def _capture_bucket(
         compressed_tables={ratio: table for ratio, table in static_tables.items() if ratio},
         context_lengths=state.context_lengths,
         tree=static_tree,
+        sampling=None,
+        is_graph_warmup=False,
     )
     last_table_cols = _refresh_tables(persistent, state, prev_cols={ratio: 0 for ratio in tables})
     shard_indexer = graphs.shard_indexer
@@ -878,7 +880,7 @@ def _capture_bucket(
         )
         if graphs.graph_greedy_head or graphs.reuse_graph_logits:
             warm_hidden = warm_out[0] if isinstance(warm_out, tuple) else warm_out
-            warm_local = model._project_local_lm_head(warm_hidden).contiguous()
+            warm_local = model.project_local_lm_head(warm_hidden).contiguous()
             if graphs.graph_greedy_head:
                 model.project_greedy_tokens_from_local(warm_local)
     caller.synchronize()

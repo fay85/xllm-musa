@@ -201,8 +201,6 @@ class ForwardInput final {
 
   // If true, skip sampler forward and only keep logits.
   bool skip_sampling_for_logits_only = false;
-  // Defer non-greedy fast_topk_sample to fused SampleVerifyGraph.
-  bool defer_fast_topk_to_spec_verify = false;
   // If true, populate ForwardOutput.selected_hidden with hidden states matching
   // the `logits` selection layout. Used by DSpark ConfidenceHead which needs
   // pre-lm_head hidden states of the draft tokens.
@@ -228,6 +226,7 @@ struct ForwardOutput {
   // max number of top logprobs in the batch
   int64_t max_top_logprobs = 0;
   SampleOutput sample_output;
+  bool has_verified_sample_output = false;
   torch::Tensor next_tokens_host;
   // Local DFlash2 prefill metadata consumed before RPC or SHM serialization.
   torch::Tensor aux_hidden_restore_index;
@@ -265,13 +264,6 @@ struct ForwardOutput {
   // Sampling publishes processed logits, possibly with a promoted dtype.
   // Logits-only execution returns raw model logits instead.
   torch::Tensor logits;
-  // Sparse top-K target distribution [M, K] (int32 ids, fp32 probs) from
-  // TP-sharded fused non-greedy sampling for sparse speculative verification.
-  torch::Tensor sparse_target_ids;
-  torch::Tensor sparse_target_probs;
-  // Zero-copy precomputed local vocab logits for SampleVerifyGraph.
-  torch::Tensor precomputed_local_logits;
-  bool precomputed_local_logits_is_static = false;
   torch::Tensor draft_token_ids;
   torch::Tensor draft_logits;
   // Local-only speculative tree-verify metadata (not serialized via proto/SHM).

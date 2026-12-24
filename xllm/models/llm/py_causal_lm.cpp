@@ -1020,21 +1020,7 @@ bool PyCausalLM::supports_tree_verify() const {
   if (py::hasattr(py_model_, "supports_tree_verify")) {
     return py_model_.attr("supports_tree_verify")().cast<bool>();
   }
-  return py::hasattr(py_model_, "finish_dsv41_tree_verify");
-}
-
-bool PyCausalLM::supports_dsv41_tree_verify() const {
-  return supports_tree_verify();
-}
-
-void PyCausalLM::finish_dsv41_tree_verify(
-    const std::vector<std::string>& request_ids,
-    const torch::Tensor& accepted_tokens,
-    const torch::Tensor& branch_wins) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  py_model_.attr("finish_dsv41_tree_verify")(
-      request_ids, accepted_tokens, branch_wins);
+  return false;
 }
 
 DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
@@ -1297,11 +1283,13 @@ std::optional<torch::Tensor> PyCausalLM::dsv41_allreduce_tp(
   return dsv41_allreduce_tp_custom(tp_group_, input);
 }
 
-std::optional<torch::Tensor> PyCausalLM::dsv41_allgather(torch::Tensor& input) {
+std::optional<torch::Tensor> PyCausalLM::dsv41_allgather(
+    torch::Tensor& input,
+    const std::optional<torch::Tensor>& output) {
   if (tp_group_ == nullptr) {
     return std::nullopt;
   }
-  return dsv41_allgather_custom(tp_group_, input);
+  return dsv41_allgather_custom(tp_group_, input, output);
 }
 #endif
 

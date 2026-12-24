@@ -244,22 +244,6 @@ class CausalLM : public torch::nn::Module {
   // Requires grouped tree attention and transactional target cache updates.
   virtual bool supports_tree_verify() const { return false; }
 
-  virtual bool supports_dsv41_tree_verify() const {
-    return supports_tree_verify();
-  }
-
-  // Commit the accepted branch and restore rejected cache rows before the
-  // worker writes the accepted target hidden states into the draft cache.
-  // accepted_tokens is CPU int64 [B, Q], includes the bonus token, and ends
-  // with -1 padding. branch_wins is CPU int64 [B]; 0 means main or linear,
-  // 2/3 mean depth-0 rescue, and 13/14 mean depth-1 rescue.
-  virtual void finish_dsv41_tree_verify(
-      const std::vector<std::string>& /*request_ids*/,
-      const torch::Tensor& /*accepted_tokens*/,
-      const torch::Tensor& /*branch_wins*/) {
-    NOT_IMPLEMENTED();
-  }
-
   virtual DFlash2CandidateOutput dflash2_candidates(
       const torch::Tensor& hidden_states,
       const torch::Tensor& unary_logits,

@@ -241,7 +241,6 @@ namespace {
 void copy_input_metadata(const ForwardInput& source, ForwardInput& inputs) {
   inputs.transfer_kv_infos = source.transfer_kv_infos;
   inputs.skip_sampling_for_logits_only = source.skip_sampling_for_logits_only;
-  inputs.defer_fast_topk_to_spec_verify = source.defer_fast_topk_to_spec_verify;
   inputs.return_selected_hidden = source.return_selected_hidden;
   inputs.runtime_ = source.runtime_;
   inputs.sample_sequence_ids = source.sample_sequence_ids;

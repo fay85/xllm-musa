@@ -1378,14 +1378,35 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
   if (async_output) {
     prepare_validate_output_async(input);
   }
-  configure_deferred_sample_verify_gate(input,
-                                        validate_input,
-                                        draft_output,
-                                        draft_token_ids,
-                                        num_sequences,
-                                        num_verify_tokens,
-                                        async_output,
-                                        has_json_states);
+  const bool python_verify_allowed =
+      is_musa_dsv41_dspark_python_v2_target() && !enable_schedule_overlap() &&
+      (!options_.enable_disagg_pd() ||
+       options_.instance_role() == InstanceRole::DECODE) &&
+      (!validate_input.input_params.meta.is_graph_warmup ||
+       validate_input.input_params.dsv41_tree_verify) &&
+      !async_output && !has_json_states &&
+      !draft_output.draft_logits.defined() &&
+      options_.synthetic_acceptance_rates().empty();
+  if (input.sampling_params.penalty_slot_ids.defined() &&
+      !python_verify_allowed) {
+    LOG(FATAL) << "V41_PENALTY_TABLE_GATE_MISMATCH: Master emitted "
+               << "penalty_slot_ids but Python verify was declined "
+               << "(overlap=" << enable_schedule_overlap()
+               << " warmup=" << validate_input.input_params.meta.is_graph_warmup
+               << " async=" << async_output << " json=" << has_json_states
+               << " draft_logits=" << draft_output.draft_logits.defined()
+               << " synthetic_rates="
+               << options_.synthetic_acceptance_rates().size() << ")";
+  }
+  CHECK(!validate_input.input_params.dsv41_tree_verify || python_verify_allowed)
+      << "dsv41_tree_verify requires python_verify_allowed";
+  if (python_verify_allowed) {
+    ModelSamplingInput verify_sampling;
+    verify_sampling.parameters = input.sampling_params;
+    verify_sampling.verify_draft_token_ids = draft_tokens_2d;
+    verify_sampling.verify_tree = validate_input.input_params.dsv41_tree_verify;
+    validate_input.input_params.sampling = std::move(verify_sampling);
+  }
   ForwardOutput target_output = run_forward(*impl_, validate_input).value();
   target_output.failed_request_ids.insert(
       target_output.failed_request_ids.end(),
@@ -1402,48 +1423,52 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_validate(
       JsonObjectDecodeAdapter::mask_invalid_draft_tokens(
           draft_token_ids, validate_input.json_object_invalid_draft);
   SampleOutput val_output;
-  torch::Tensor branch_wins;
-  if (!try_run_dsv41_deferred_sample_verify(input,
-                                            validate_input,
-                                            draft_output,
-                                            verify_draft_token_ids,
-                                            target_output,
-                                            num_sequences,
-                                            num_verify_tokens,
-                                            async_output,
-                                            has_json_states,
-                                            val_output,
-                                            branch_wins)) {
+  if (target_output.has_verified_sample_output) {
+    val_output = std::move(target_output.sample_output);
+    COUNTER_ADD(speculative_execution_latency_seconds_validation,
+                validation_timer.elapsed_seconds());
+  } else {
+    CHECK(!validate_input.input_params.dsv41_tree_verify)
+        << "dsv41_tree_verify requires Python verified sample output";
+    CHECK(!input.sampling_params.penalty_slot_ids.defined())
+        << "V41_PENALTY_TABLE_VALIDATE_MISS: penalty_slot_ids set without "
+           "Python verified sample output";
     val_output = rejection_sample(validate_input.sampling_params,
                                   verify_draft_token_ids,
                                   draft_output.draft_logits,
                                   target_output.logits,
                                   target_output.sample_output.embeddings,
                                   options_.synthetic_acceptance_rates());
-  }
-  COUNTER_ADD(speculative_execution_latency_seconds_validation,
-              validation_timer.elapsed_seconds());
-
-  // target forward and validate()'s reads share compute_stream_, so they
-  // serialize without a cross-stream wait; the sync below only makes the
-  // accepted tokens host-visible for the D2H copy and context-cache write.
-  if (!validate_input.input_params.dsv41_tree_verify) {
-    maybe_broadcast_spec_tokens(val_output.next_tokens);
-  }
-  maybe_update_gpu_penalty_table_accepted(val_output, num_sequences);
-  if (async_output) {
-    finalize_validate_output_async(input, std::move(val_output), target_output);
-    transfer_retained_inputs(target_output, draft_output);
-    return target_output;
-  }
-  if (!maybe_finish_dsv41_validate_output(validate_input,
-                                          val_output,
-                                          branch_wins,
-                                          num_sequences,
-                                          num_verify_tokens,
-                                          async_output)) {
+    COUNTER_ADD(speculative_execution_latency_seconds_validation,
+                validation_timer.elapsed_seconds());
+    // target forward and validate()'s reads share compute_stream_, so they
+    // serialize without a cross-stream wait; the sync below only makes the
+    // accepted tokens host-visible for the D2H copy and context-cache write.
+    if (!validate_input.input_params.dsv41_tree_verify) {
+      maybe_broadcast_spec_tokens(val_output.next_tokens);
+    }
+    if (async_output) {
+      finalize_validate_output_async(
+          input, std::move(val_output), target_output);
+      transfer_retained_inputs(target_output, draft_output);
+      return target_output;
+    }
     compute_stream_->synchronize();
     val_output.next_tokens = val_output.next_tokens.to(torch::kCPU);
+    if (is_musa_dsv41_dspark_python_v2_target() &&
+        !validate_input.input_params.meta.is_graph_warmup &&
+        !validate_input.input_params.dsv41_tree_verify) {
+      CHECK(!enable_schedule_overlap());
+      CHECK(!options_.enable_disagg_pd() ||
+            options_.instance_role() == InstanceRole::DECODE);
+      const auto& request_ids =
+          validate_input.input_params.embedding.request_ids;
+      CHECK_EQ(request_ids.size(), static_cast<size_t>(num_sequences));
+      const torch::Tensor accepted =
+          val_output.next_tokens.to(torch::kInt64).contiguous();
+      const c10::StreamGuard guard = compute_stream_->set_stream_guard();
+      impl_->finish_target_verify(request_ids, accepted);
+    }
   }
   KvPushFailureIds failures = write_target_context_to_cache(input, val_output);
   target_output.failed_request_ids.insert(
@@ -1489,6 +1514,96 @@ void DFlashWorkerImpl::maybe_broadcast_spec_tokens(torch::Tensor& tokens) {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     broadcast_sampled_tokens(tokens, sampling_process_group_);
   }
+}
+
+bool DFlashWorkerImpl::is_musa_dsv41_dspark_python_v2_target() const {
+  return Platform::is_musa() && options_.backend() == "vlm" &&
+         options_.dp_size() == 1 &&
+         SpeculativeConfig::is_dspark_algorithm(
+             options_.speculative_algorithm()) &&
+         util::is_deepseek_v41_model_type(
+             impl_->context_.get_model_args().model_type()) &&
+         ModelConfig::is_python_v2_model_impl(
+             ModelConfig::get_instance().model_impl());
+}
+
+bool DFlashWorkerImpl::use_single_stream_spec_prepare() const {
+  return Platform::is_musa() &&
+         util::is_deepseek_v41_model_type(
+             impl_->context_.get_model_args().model_type());
+}
+
+bool DFlashWorkerImpl::should_use_cache_only_prefill(
+    const ForwardInput& input) const {
+  if (!Platform::is_musa()) {
+    return false;
+  }
+  const ModelInputParams& params = input.input_params;
+  const std::vector<int32_t>& next_ids = params.embedding.extra_token_ids;
+  const bool has_next = next_ids.size() == 1 && next_ids.front() >= 0;
+  const bool has_samples = input.sampling_params.selected_token_idxes.defined();
+  const bool cache_only_prefill =
+      ModelConfig::get_instance().enable_swa_bounded_replay() &&
+      (options_.kv_cache_transfer_mode() != "PUSH" ||
+       input.transfer_kv_infos.empty()) &&
+      util::is_deepseek_v41_model_type(
+          impl_->context_.get_model_args().model_type()) &&
+      params.meta.num_sequences == 1 && has_next && !has_samples &&
+      input.token_ids.numel() > 512;
+  if (cache_only_prefill) {
+    LOG_FIRST_N(INFO, 4) << "V41_PY_CACHE_ONLY_PREFILL_ACTIVE tokens="
+                         << input.token_ids.numel();
+  }
+  return cache_only_prefill;
+}
+
+bool DFlashWorkerImpl::should_use_per_request_spec_verify(
+    const ForwardInput& input,
+    bool dsv41_tree_verify) const {
+  return target_is_hybrid_recurrent_ || dsv41_tree_verify ||
+         (is_musa_dsv41_dspark_python_v2_target() &&
+          !input.input_params.meta.is_graph_warmup);
+}
+
+void DFlashWorkerImpl::strip_redundant_penalty_history_for_validate(
+    ForwardInput& prepared_input) const {
+  if (Platform::is_musa() &&
+      prepared_input.sampling_params.penalty_slot_ids.defined()) {
+    prepared_input.sampling_params.unique_token_ids = torch::Tensor();
+    prepared_input.sampling_params.unique_token_counts = torch::Tensor();
+    prepared_input.sampling_params.unique_token_ids_lens = torch::Tensor();
+  }
+}
+
+bool DFlashWorkerImpl::should_expand_dsv41_verify_sampling(
+    const ForwardInput& validate_input) const {
+  return Platform::is_musa() &&
+         !validate_input.sampling_params.penalty_slot_ids.defined();
+}
+
+bool DFlashWorkerImpl::try_fast_dspark_query_prepare(
+    const ForwardInput& input,
+    ForwardInput& query_input) const {
+  if (!Platform::is_musa()) {
+    return false;
+  }
+  const bool fast_dspark_qprep =
+      util::is_deepseek_v41_model_type(
+          impl_->context_.get_model_args().model_type()) &&
+      !enable_schedule_overlap() && options_.num_speculative_tokens() == 5 &&
+      SpeculativeConfig::is_dspark_algorithm(
+          options_.speculative_algorithm()) &&
+      !input.input_params.meta.is_graph_warmup &&
+      input.json_object_states.empty() &&
+      (input.sampling_params.sampling_mode == SamplingMode::GREEDY ||
+       !options_.enable_probabilistic_draft()) &&
+      !input.sampling_params.use_beam_search && !input.sampling_params.logprobs;
+  if (!fast_dspark_qprep) {
+    return false;
+  }
+  force_greedy_draft_sampling(query_input.sampling_params);
+  query_input.runtime_.device_tensors_ready = true;
+  return true;
 }
 
 void DFlashWorkerImpl::update_decode_step_input(

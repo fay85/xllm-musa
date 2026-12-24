@@ -119,10 +119,6 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                             const torch::Tensor& accepted_tokens) override;
 
   bool supports_tree_verify() const override;
-  bool supports_dsv41_tree_verify() const override;
-  void finish_dsv41_tree_verify(const std::vector<std::string>& request_ids,
-                                const torch::Tensor& accepted_tokens,
-                                const torch::Tensor& branch_wins) override;
 
   void load_model(std::unique_ptr<ModelLoader> loader) override;
 
@@ -176,7 +172,9 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                               torch::Tensor& tokens_out,
                               int64_t step_col);
   std::optional<torch::Tensor> dsv41_allreduce_tp(torch::Tensor& input);
-  std::optional<torch::Tensor> dsv41_allgather(torch::Tensor& input);
+  std::optional<torch::Tensor> dsv41_allgather(
+      torch::Tensor& input,
+      const std::optional<torch::Tensor>& output = std::nullopt);
 #endif
 
   // HCCL communicator name of the MoE EP group, or an empty string when the

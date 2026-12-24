@@ -2298,23 +2298,37 @@ def test_p2a_try_ipc_allgather_bounds_and_alignment(monkeypatch: pytest.MonkeyPa
 
     from xllm.python_v2.platforms.musa.ops.distributed import communication
 
-    calls: list[tuple[int, int]] = []
+    calls: list[tuple[int, int, int | None]] = []
 
     class _FakeRuntime:
         @staticmethod
-        def dsv41_allgather(tensor: object) -> object:
-            calls.append((tensor.nbytes, tensor.data_ptr()))
-            return tensor
+        def dsv41_allgather(tensor: object, output: object | None = None) -> object:
+            calls.append((tensor.nbytes, tensor.data_ptr(), None if output is None else output.data_ptr()))
+            return tensor if output is None else output
 
     monkeypatch.setitem(sys.modules, "xllm_runtime", _FakeRuntime())
     cpu_tensor = torch.zeros((4, 8), dtype=torch.bfloat16)
     assert communication.try_ipc_allgather(cpu_tensor, world_size=8) is None
 
     class _FakeMusaTensor:
-        def __init__(self, nbytes: int, ptr: int) -> None:
-            self.device = SimpleNamespace(type="musa")
+        def __init__(
+            self,
+            nbytes: int,
+            ptr: int,
+            *,
+            shape: tuple[int, ...] = (4, 4),
+            dtype: torch.dtype = torch.bfloat16,
+            contiguous: bool = True,
+        ) -> None:
+            self.device = SimpleNamespace(type="musa", index=0)
             self.nbytes = nbytes
             self._ptr = ptr
+            self.shape = shape
+            self.dtype = dtype
+            self._contiguous = contiguous
+
+        def is_contiguous(self) -> bool:
+            return self._contiguous
 
         def contiguous(self) -> _FakeMusaTensor:
             return self
@@ -2323,16 +2337,24 @@ def test_p2a_try_ipc_allgather_bounds_and_alignment(monkeypatch: pytest.MonkeyPa
             return self._ptr
 
         def clone(self) -> _FakeMusaTensor:
-            return _FakeMusaTensor(self.nbytes, 0)
+            return _FakeMusaTensor(self.nbytes, 0, shape=self.shape, dtype=self.dtype)
 
-    assert communication.try_ipc_allgather(_FakeMusaTensor(16, 0), world_size=4) is None
+    assert communication.try_ipc_allgather(_FakeMusaTensor(16, 0), world_size=3) is None
+    assert communication.try_ipc_allgather(_FakeMusaTensor(16, 0), world_size=4) is not None
     assert communication.try_ipc_allgather(_FakeMusaTensor(12, 0), world_size=8) is None
     assert (
         communication.try_ipc_allgather(_FakeMusaTensor(communication.IPC_ALLGATHER_MAX_BYTES + 16, 0), world_size=8)
         is None
     )
     assert communication.try_ipc_allgather(_FakeMusaTensor(32, 4), world_size=8) is not None
-    assert calls == [(32, 0)]
+    src = _FakeMusaTensor(32, 0, shape=(4, 4))
+    good_out = _FakeMusaTensor(128, 64, shape=(4, 4, 4))
+    bad_shape_out = _FakeMusaTensor(256, 64, shape=(8, 4, 4))
+    bad_ptr_out = _FakeMusaTensor(128, 4, shape=(4, 4, 4))
+    assert communication.try_ipc_allgather(src, output=bad_shape_out, world_size=4) is None
+    assert communication.try_ipc_allgather(src, output=bad_ptr_out, world_size=4) is None
+    assert communication.try_ipc_allgather(src, output=good_out, world_size=4) is good_out
+    assert calls == [(16, 0, None), (32, 0, None), (32, 0, 64)]
 
 
 def test_dsv41_pd_role_disables_q6_graphs_only_on_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2635,3 +2657,626 @@ def test_engram_rejects_descending_layers_and_bounds_pinned_pool(monkeypatch: py
     )
     engram._ensure_history(step)
     assert engram._history_pinned_pool == {}
+
+
+def test_sample_verify_runner_greedy_tree_branch_b_preslices_tp8_and_commits() -> None:
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import DeepseekV41SampleVerifyRunner
+
+    committed: list[tuple[tuple[str, ...], list[list[int]], list[int]]] = []
+
+    class _FakeTarget:
+        cfg = SimpleNamespace(tp_rank=3, tp_size=8)
+        device = torch.device("cpu")
+
+        def finish_dsv41_tree_verify(
+            self, request_ids: tuple[str, ...], accepted: torch.Tensor, winners: torch.Tensor
+        ) -> None:
+            committed.append((tuple(request_ids), accepted.tolist(), winners.tolist()))
+
+        def project_greedy_tokens(self, _hidden: torch.Tensor) -> torch.Tensor:
+            # Draft is [10, 11, 12, 50, 51]; target rejects 10 -> picks 50 at pos 0, matches 51 at pos 4 -> bwin=3.
+            return torch.tensor([50, 99, 98, 97, 51, 77], dtype=torch.int64)
+
+    hidden = torch.zeros((6, 16), dtype=torch.bfloat16)
+    aux_hidden = torch.arange(6 * 15360, dtype=torch.float32).reshape(6, 15360)
+    positions = torch.tensor([100, 101, 102, 103, 101, 102], dtype=torch.int64)
+    draft_ids = torch.tensor([[10, 11, 12, 50, 51]], dtype=torch.int64)
+    sp = SimpleNamespace(sampling_mode=0, logprobs=False, use_beam_search=False, is_embeddings=False)
+    sampling_in = SimpleNamespace(parameters=sp, verify_draft_token_ids=draft_ids, verify_tree=True)
+    state = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=sampling_in,
+        query_lengths=(6,),
+        tree=SimpleNamespace(journal=SimpleNamespace(request_ids=("req-0",))),
+        verify=None,
+        is_graph_warmup=False,
+    )
+    runner = DeepseekV41SampleVerifyRunner()
+    out = runner.try_verify(_FakeTarget(), (hidden, aux_hidden), positions, state)
+    assert out is not None
+    assert out.verified_next_tokens is not None
+    assert out.verified_next_tokens.tolist() == [[50, 51, 77, -1, -1, -1]]
+    assert out.verified_embeddings is not None
+    assert out.verified_embeddings.shape == (1, 6, 1920)
+    col_off = 3 * 1920
+    torch.testing.assert_close(out.verified_embeddings[0, 1], aux_hidden[4, col_off : col_off + 1920])
+    torch.testing.assert_close(out.verified_embeddings[0, 2], aux_hidden[5, col_off : col_off + 1920])
+    assert committed == [(("req-0",), [[50, 51, 77, -1, -1, -1]], [3])]
+
+
+def test_sample_verify_runner_nongreedy_gpu_penalty_table_init_and_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import DeepseekV41SampleVerifyRunner
+
+    committed: list[tuple[tuple[str, ...], list[list[int]]]] = []
+
+    class _FakeTarget:
+        cfg = SimpleNamespace(tp_rank=0, tp_size=1)
+        device = torch.device("cpu")
+
+        def project_local_lm_head(self, _hidden: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((6, 32), dtype=torch.bfloat16)
+
+        def finish_target_verify(self, request_ids: tuple[str, ...], accepted: torch.Tensor) -> None:
+            committed.append((tuple(request_ids), accepted.tolist()))
+
+    def _fake_pen_topk(
+        _logits: torch.Tensor,
+        _v_off: int,
+        k_pad: int,
+        table: torch.Tensor,
+        slots: torch.Tensor,
+        freq: object,
+        pres: object,
+        rep: object,
+        temps: object,
+        bsz: int,
+        q: int,
+        packed_out: torch.Tensor,
+    ) -> None:
+        assert table.shape == (256, 32)
+        assert table.dtype == torch.int16
+        assert slots.tolist() == [3]
+        assert isinstance(freq, torch.Tensor) and freq.tolist() == pytest.approx([0.1])
+        assert isinstance(pres, torch.Tensor) and pres.tolist() == pytest.approx([0.0])
+        assert isinstance(rep, torch.Tensor) and rep.tolist() == pytest.approx([1.0])
+        assert isinstance(temps, torch.Tensor) and temps.shape == (6,)
+        assert temps.tolist() == pytest.approx([1.0] * 6)
+        assert (bsz, q) == (1, 6)
+        packed_out.zero_()
+        packed_out[:, :k_pad] = 0
+
+    def _fake_merge(
+        _gathered: torch.Tensor,
+        _top_k: object,
+        _top_p: object,
+        _do_sample: object,
+        _rng: object,
+        _seed: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ids = torch.full((6, 2), -1, dtype=torch.int32)
+        probs = torch.zeros((6, 2), dtype=torch.float32)
+        # Accept tokens 5 and 7, reject at index 2 with token 9.
+        for row, tok in enumerate((5, 7, 9, 11, 12, 13)):
+            ids[row, 0] = tok
+            probs[row, 0] = 1.0
+        return torch.tensor([5, 7, 9, 11, 12, 13], dtype=torch.int64), ids, probs
+
+    monkeypatch.setattr(ops, "deepseek_v41_local_penalty_topk_table_bf16_out", _fake_pen_topk)
+    monkeypatch.setattr(ops, "deepseek_v41_merge_topk_topp_sample", _fake_merge)
+
+    sp = SimpleNamespace(
+        sampling_mode=1,
+        logprobs=False,
+        use_beam_search=False,
+        is_embeddings=False,
+        all_valid_small_topk=True,
+        max_top_k=2,
+        top_k=torch.tensor([2], dtype=torch.int64),
+        top_p=torch.tensor([1.0], dtype=torch.float32),
+        temperatures=torch.tensor([1.0], dtype=torch.float32),
+        do_sample=torch.tensor([False], dtype=torch.bool),
+        frequency_penalties=torch.tensor([0.1], dtype=torch.float32),
+        presence_penalties=torch.tensor([0.0], dtype=torch.float32),
+        repetition_penalties=torch.tensor([1.0], dtype=torch.float32),
+        penalty_slot_ids=torch.tensor([3], dtype=torch.int32),
+        penalty_init_mask=torch.tensor([1], dtype=torch.uint8),
+        unique_token_ids=torch.tensor([[5, 4]], dtype=torch.int64),
+        unique_token_counts=torch.tensor([[2, 1]], dtype=torch.int32),
+        unique_token_ids_lens=torch.tensor([2], dtype=torch.int32),
+    )
+    draft_ids = torch.tensor([[5, 7, 8, 10, 12]], dtype=torch.int64)
+    positions = torch.arange(6, dtype=torch.int64)
+    state = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(parameters=sp, verify_draft_token_ids=draft_ids, verify_tree=False),
+        query_lengths=(6,),
+        tree=None,
+        verify=SimpleNamespace(request_ids=("req-pen",)),
+        is_graph_warmup=False,
+    )
+    runner = DeepseekV41SampleVerifyRunner()
+    out = runner.try_verify(_FakeTarget(), (torch.zeros((6, 8)), torch.zeros((6, 16))), positions, state)
+    assert out is not None
+    assert out.verified_next_tokens is not None
+    assert out.verified_next_tokens.tolist() == [[5, 7, 9, -1, -1, -1]]
+    assert runner._penalty_table is not None
+    assert runner._penalty_table.shape == (256, 32)
+    # Initial encoded counts: tok 5 -> 1+2=3, tok 4 -> 1+1=2; after accepting [5, 7, 9]: 5->4, 4->2, 7->2, 9->2.
+    assert int(runner._penalty_table[3, 5].item()) == 4
+    assert int(runner._penalty_table[3, 4].item()) == 2
+    assert int(runner._penalty_table[3, 7].item()) == 2
+    assert int(runner._penalty_table[3, 9].item()) == 2
+    assert committed == [(("req-pen",), [[5, 7, 9, -1, -1, -1]])]
+
+
+def test_sample_verify_runner_declines_constrained_or_large_topk_requests() -> None:
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import DeepseekV41SampleVerifyRunner
+
+    class _ForbiddenCommitTarget:
+        cfg = SimpleNamespace(tp_rank=0, tp_size=8)
+        device = torch.device("cpu")
+
+        def finish_dsv41_tree_verify(self, *_args: object) -> None:
+            raise AssertionError("declined request must not commit")
+
+        def finish_target_verify(self, *_args: object) -> None:
+            raise AssertionError("declined request must not commit")
+
+    draft_ids = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64)
+    positions = torch.arange(6, dtype=torch.int64)
+    raw = (torch.zeros((6, 8)), torch.zeros((6, 16)))
+    runner = DeepseekV41SampleVerifyRunner()
+    sp_constrained = SimpleNamespace(
+        sampling_mode=0,
+        logprobs=False,
+        use_beam_search=False,
+        is_embeddings=False,
+        filter_bitmask=torch.zeros((1, 4), dtype=torch.int32),
+    )
+    state_constrained = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(parameters=sp_constrained, verify_draft_token_ids=draft_ids, verify_tree=True),
+        query_lengths=(6,),
+        tree=SimpleNamespace(journal=SimpleNamespace(request_ids=("req-c",))),
+        verify=None,
+        is_graph_warmup=False,
+    )
+    assert runner.try_verify(_ForbiddenCommitTarget(), raw, positions, state_constrained) is None
+
+    sp_large_k = SimpleNamespace(
+        sampling_mode=1,
+        logprobs=False,
+        use_beam_search=False,
+        is_embeddings=False,
+        all_valid_small_topk=False,
+        max_top_k=512,
+        top_k=torch.tensor([512], dtype=torch.int64),
+        do_sample=torch.tensor([True], dtype=torch.bool),
+    )
+    state_large_k = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(parameters=sp_large_k, verify_draft_token_ids=draft_ids, verify_tree=False),
+        query_lengths=(6,),
+        tree=None,
+        verify=SimpleNamespace(request_ids=("req-k",)),
+        is_graph_warmup=False,
+    )
+    assert runner.try_verify(_ForbiddenCommitTarget(), raw, positions, state_large_k) is None
+
+
+def test_dsv41_forward_tree_decline_and_capture_bucket_clears_transient_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+    from xllm.python_v2.platforms.musa import _b4q6_replay as replay_mod
+    from xllm.python_v2.platforms.musa.models import deepseek_v41
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import DeepseekV41SampleVerifyRunner
+
+    model = object.__new__(deepseek_v41.DeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.q6_graphs = SimpleNamespace(enabled=False)
+    model._sample_verify_runner = SimpleNamespace(try_verify=lambda *_a, **_kw: None)
+    model.model = lambda *_a, **_kw: (torch.zeros((6, 8)), torch.zeros((6, 16)))
+    model._rope_tables = lambda: (torch.zeros(1), torch.zeros(1))
+    model.image_token_id = -1
+    model._last_graph_local_logits = None
+
+    positions = torch.tensor([10, 11, 12, 13, 11, 12], dtype=torch.int64)
+    tree = Dsv41TreeVerify(("req-t",), positions, (10,), (6,))
+    step = DeepseekV41AttentionStep(
+        caches=(SimpleNamespace(swa=torch.zeros((2, 8, 16), dtype=torch.bfloat16)),),
+        swa_table=torch.zeros((1, 2), dtype=torch.int32),
+        compressed_tables={},
+        query_lengths=(6,),
+        context_lengths=(16,),
+        is_spec_verify=True,
+        tree=tree,
+        sampling=SimpleNamespace(marker="transient"),
+        is_graph_warmup=True,
+    )
+    with (
+        set_forward_context(ForwardContext({DeepseekV41AttentionStep: step})),
+        pytest.raises(RuntimeError, match="dsv41_tree_verify declined"),
+    ):
+        model.forward(torch.zeros((6,), dtype=torch.int64), positions)
+
+    runner = DeepseekV41SampleVerifyRunner()
+    sp = SimpleNamespace(sampling_mode=0, logprobs=False, use_beam_search=False, is_embeddings=False)
+    draft_ids = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64)
+    mismatch_state = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(parameters=sp, verify_draft_token_ids=draft_ids, verify_tree=True),
+        query_lengths=(6,),
+        tree=None,
+        verify=None,
+        is_graph_warmup=False,
+    )
+    with pytest.raises(RuntimeError, match="dsv41_tree_verify mismatch"):
+        runner.try_verify(
+            SimpleNamespace(cfg=SimpleNamespace(tp_rank=0, tp_size=1), device=torch.device("cpu")),
+            (torch.zeros((6, 8)), torch.zeros((6, 16))),
+            positions,
+            mismatch_state,
+        )
+
+    fake_graphs = SimpleNamespace(
+        shard_indexer=False,
+        graph_greedy_head=False,
+        reuse_graph_logits=False,
+        _graph_stream=object(),
+        _graph_pool=object(),
+        entries={},
+        evict_lru_before_capture=lambda: None,
+    )
+    fake_model = SimpleNamespace(
+        cfg=SimpleNamespace(tp_rank=1),
+        model=lambda *_a, **_kw: torch.zeros((6, 8)),
+        _rope_tables=lambda: (torch.zeros(1), torch.zeros(1)),
+        image_token_id=-1,
+    )
+    monkeypatch.setattr(torch, "musa", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(replay_mod.PreparedEngram, "_prepare_with_history", lambda *_a, **_kw: (SimpleNamespace(), None))
+    monkeypatch.setattr(replay_mod, "_refresh_tables", lambda *_a, **_kw: {0: 2})
+    monkeypatch.setattr(replay_mod, "_ep_ipc", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(
+        replay_mod,
+        "_capture_verify_graph",
+        lambda *_a, **_kw: (object(), object(), torch.zeros((6, 8)), (), (), False, False),
+    )
+    entry, _ = replay_mod._capture_bucket(
+        fake_model,
+        fake_graphs,
+        torch.zeros((6,), dtype=torch.int64),
+        positions,
+        step,
+        {0: step.swa_table},
+        batch=1,
+        capacity=128,
+        columns=2,
+        stage_engram_in_journal=False,
+        caller=SimpleNamespace(synchronize=lambda: None),
+    )
+    assert entry.captured_step.sampling is None
+    assert entry.captured_step.is_graph_warmup is False
+
+
+def test_sample_verify_eager_high_bit_seed_and_boundary_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import (
+        EAGER_SEED_MIX,
+        DeepseekV41SampleVerifyRunner,
+    )
+
+    seen_seeds: list[tuple[str, int]] = []
+
+    def _fake_local_topk(
+        _logits: torch.Tensor,
+        _v_off: int,
+        k_pad: int,
+        *_args: object,
+    ) -> torch.Tensor:
+        return torch.zeros((6, k_pad * 2), dtype=torch.int32)
+
+    def _fake_merge(
+        _gathered: torch.Tensor,
+        _tk: object,
+        _tp: object,
+        _ds: object,
+        _rng: object,
+        seed: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        seen_seeds.append(("merge", seed))
+        return (
+            torch.zeros((6,), dtype=torch.int64),
+            torch.zeros((6, 2), dtype=torch.int32),
+            torch.full((6, 2), 0.5, dtype=torch.float32),
+        )
+
+    def _fake_tree_verify(
+        _draft: torch.Tensor,
+        _sids: torch.Tensor,
+        _sprobs: torch.Tensor,
+        _pos: torch.Tensor,
+        _ds: object,
+        _ua: object,
+        _ur: object,
+        _bwin: torch.Tensor,
+        _emb: torch.Tensor,
+        _override: int,
+        seed: int,
+    ) -> torch.Tensor:
+        seen_seeds.append(("verify", seed))
+        return torch.zeros((1, 6), dtype=torch.int64)
+
+    monkeypatch.setattr(ops, "deepseek_v41_local_penalty_topk_bf16", _fake_local_topk)
+    monkeypatch.setattr(ops, "deepseek_v41_merge_topk_topp_sample", _fake_merge)
+    monkeypatch.setattr(ops, "deepseek_v41_sparse_tree_2b_rejection_verify", _fake_tree_verify)
+
+    class _Target:
+        def __init__(self, tp_size: int = 1, logits_dtype: torch.dtype = torch.bfloat16) -> None:
+            self.cfg = SimpleNamespace(tp_rank=0, tp_size=tp_size)
+            self.device = torch.device("cpu")
+            self._logits_dtype = logits_dtype
+
+        def project_local_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((hidden.size(0), 16), dtype=self._logits_dtype)
+
+        def finish_target_verify(self, *_args: object) -> None:
+            return None
+
+    runner = DeepseekV41SampleVerifyRunner()
+    runner._svg._seed_ready = True
+    runner._svg._rng_seed = 1 << 63
+    base_sp = SimpleNamespace(
+        sampling_mode=1,
+        logprobs=False,
+        use_beam_search=False,
+        is_embeddings=False,
+        all_valid_small_topk=True,
+        max_top_k=2,
+        top_k=torch.tensor([2], dtype=torch.int64),
+        top_p=torch.tensor([1.0], dtype=torch.float32),
+        temperatures=torch.tensor([1.0], dtype=torch.float32),
+        do_sample=torch.tensor([True], dtype=torch.bool),
+    )
+    draft_ids = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64)
+    positions = torch.arange(6, dtype=torch.int64)
+    state = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(parameters=base_sp, verify_draft_token_ids=draft_ids, verify_tree=False),
+        query_lengths=(6,),
+        tree=None,
+        verify=SimpleNamespace(request_ids=("req-s",)),
+        is_graph_warmup=False,
+    )
+    out = runner.try_verify(_Target(), (torch.zeros((6, 8)), torch.zeros((6, 16))), positions, state)
+    assert out is not None
+    expected_u64 = (1 << 63) ^ 1
+    assert len(seen_seeds) == 2
+    for (name, got), exp_u64 in zip(
+        seen_seeds, (expected_u64, expected_u64 ^ EAGER_SEED_MIX), strict=True
+    ):
+        assert -(1 << 63) <= got < (1 << 63), f"{name} seed out of int64 range: {got}"
+        assert (got & 0xFFFFFFFFFFFFFFFF) == exp_u64
+
+    bad_slot_sp = SimpleNamespace(**vars(base_sp), penalty_slot_ids=torch.tensor([1], dtype=torch.int64))
+    bad_slot_state = SimpleNamespace(**vars(state))
+    bad_slot_state.sampling = SimpleNamespace(
+        parameters=bad_slot_sp, verify_draft_token_ids=draft_ids, verify_tree=False
+    )
+    with pytest.raises(RuntimeError, match="V41_PENALTY_TABLE_GATE_MISMATCH"):
+        runner.try_verify(_Target(), (torch.zeros((6, 8)), torch.zeros((6, 16))), positions, bad_slot_state)
+
+    # Eager boundary guards: Q != 6, world * k_pad > 2048, non-bf16 logits.
+    q8_draft = torch.zeros((1, 7), dtype=torch.int64)
+    q8_pos = torch.arange(8, dtype=torch.int64)
+    q8_state = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(parameters=base_sp, verify_draft_token_ids=q8_draft, verify_tree=False),
+        query_lengths=(8,),
+        tree=None,
+        verify=None,
+        is_graph_warmup=False,
+    )
+    assert runner.try_verify(_Target(), (torch.zeros((8, 8)), torch.zeros((8, 16))), q8_pos, q8_state) is None
+    wide_sp = SimpleNamespace(**{**vars(base_sp), "max_top_k": 256})
+    wide_state = SimpleNamespace(**vars(state))
+    wide_state.sampling = SimpleNamespace(parameters=wide_sp, verify_draft_token_ids=draft_ids, verify_tree=False)
+    assert (
+        runner.try_verify(_Target(tp_size=16), (torch.zeros((6, 8)), torch.zeros((6, 16))), positions, wide_state)
+        is None
+    )
+    assert (
+        runner.try_verify(
+            _Target(logits_dtype=torch.float32), (torch.zeros((6, 8)), torch.zeros((6, 16))), positions, state
+        )
+        is None
+    )
+    pen_sp_f32 = SimpleNamespace(**vars(base_sp), penalty_slot_ids=torch.tensor([0], dtype=torch.int32))
+    pen_state_f32 = SimpleNamespace(**vars(state))
+    pen_state_f32.sampling = SimpleNamespace(
+        parameters=pen_sp_f32, verify_draft_token_ids=draft_ids, verify_tree=False
+    )
+    with pytest.raises(RuntimeError, match="V41_PENALTY_TABLE_GATE_MISMATCH"):
+        runner.try_verify(
+            _Target(logits_dtype=torch.float32), (torch.zeros((6, 8)), torch.zeros((6, 16))), positions, pen_state_f32
+        )
+
+    # Invalid slot_id and penalty_init_mask must fail fast.
+    for bad_slot in (-1, 256):
+        with pytest.raises(ValueError, match="slot_id out of range"):
+            runner._prepare_penalty_table(
+                SimpleNamespace(penalty_slot_ids=torch.tensor([bad_slot], dtype=torch.int32)),
+                1,
+                16,
+                0,
+                torch.device("cpu"),
+            )
+    with pytest.raises(ValueError, match="penalty_init_mask"):
+        runner._prepare_penalty_table(
+            SimpleNamespace(
+                penalty_slot_ids=torch.tensor([0], dtype=torch.int32),
+                penalty_init_mask=torch.tensor([1], dtype=torch.int32),
+            ),
+            1,
+            16,
+            0,
+            torch.device("cpu"),
+        )
+
+
+def test_sample_verify_svg_capture_failure_rollback_and_counter_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import DeepseekV41SampleVerifyRunner
+
+    finalize_calls: list[int] = []
+
+    class _FakeStream:
+        def synchronize(self) -> None:
+            return None
+
+    class _FakeMusa:
+        @staticmethod
+        def current_device() -> int:
+            return 0
+
+        @staticmethod
+        def current_stream(_device: object) -> _FakeStream:
+            return _FakeStream()
+
+        @staticmethod
+        def Stream(device: object = None) -> _FakeStream:
+            del device
+            return _FakeStream()
+
+        @staticmethod
+        def graph_pool_handle() -> object:
+            return object()
+
+        @staticmethod
+        def device(_device: object) -> object:
+            return nullcontext()
+
+        @staticmethod
+        def stream(_stream: object) -> object:
+            return nullcontext()
+
+        @staticmethod
+        def graph(*_args: object, **_kwargs: object) -> object:
+            return nullcontext()
+
+        class MUSAGraph:
+            pass
+
+    class _FakeRuntime:
+        @staticmethod
+        def DeviceCaptureGuard(_dev_idx: int) -> object:
+            return nullcontext()
+
+        @staticmethod
+        def finalize_dsv41_custom_allreduce_graphs() -> None:
+            finalize_calls.append(1)
+
+    monkeypatch.setattr(torch, "musa", _FakeMusa(), raising=False)
+    monkeypatch.setitem(sys.modules, "xllm_runtime", _FakeRuntime())
+
+    runner = DeepseekV41SampleVerifyRunner()
+    entry = runner._svg._allocate_entry(torch.zeros((6, 16), dtype=torch.bfloat16), 1, 6, 2, 1, 0)
+    local_logits = torch.arange(6 * 16, dtype=torch.float32).reshape(6, 16).to(torch.bfloat16)
+    saved = local_logits.clone()
+
+    def _mutate_then_fail(_entry: object, logits: torch.Tensor, *_args: object) -> bool:
+        logits.fill_(7.0)
+        return False
+
+    monkeypatch.setattr(runner._svg, "_run_body", _mutate_then_fail)
+    assert runner._svg._capture(entry, local_logits, None, 1, 6, 2, 0, 1) is False
+    torch.testing.assert_close(local_logits, saved)
+    assert finalize_calls == []
+
+    def _mutate_then_raise(_entry: object, logits: torch.Tensor, *_args: object) -> bool:
+        logits.fill_(-3.0)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(runner._svg, "_run_body", _mutate_then_raise)
+    with pytest.raises(RuntimeError, match="boom"):
+        runner._svg._capture(entry, local_logits, None, 1, 6, 2, 0, 1)
+    torch.testing.assert_close(local_logits, saved)
+    assert finalize_calls == []
+
+    # Verify eager fallback uses _eager_rng_step and never bumps _svg._step_counter.
+    monkeypatch.setattr(
+        ops,
+        "deepseek_v41_local_penalty_topk_bf16",
+        lambda _l, _vo, k_pad, *_a: torch.zeros((6, k_pad * 2), dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        ops,
+        "deepseek_v41_merge_topk_topp_sample",
+        lambda *_a: (
+            torch.zeros((6,), dtype=torch.int64),
+            torch.zeros((6, 2), dtype=torch.int32),
+            torch.full((6, 2), 0.5, dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(
+        ops,
+        "deepseek_v41_sparse_tree_2b_rejection_verify",
+        lambda *_a: torch.zeros((1, 6), dtype=torch.int64),
+    )
+    runner._svg._seed_ready = True
+    runner._svg._rng_seed = 42
+
+    def _svg_fail_after_step(*_args: object, **_kwargs: object) -> None:
+        runner._svg.next_step()
+        return None
+
+    monkeypatch.setattr(runner._svg, "run", _svg_fail_after_step)
+    sp = SimpleNamespace(
+        sampling_mode=1,
+        logprobs=False,
+        use_beam_search=False,
+        is_embeddings=False,
+        all_valid_small_topk=True,
+        max_top_k=2,
+        top_k=torch.tensor([2], dtype=torch.int64),
+        top_p=torch.tensor([1.0], dtype=torch.float32),
+        temperatures=torch.tensor([1.0], dtype=torch.float32),
+        do_sample=torch.tensor([True], dtype=torch.bool),
+    )
+    state = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(
+            parameters=sp,
+            verify_draft_token_ids=torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64),
+            verify_tree=False,
+        ),
+        query_lengths=(6,),
+        tree=None,
+        verify=SimpleNamespace(request_ids=("req-c",)),
+        is_graph_warmup=False,
+    )
+    raw = V2ModelOutput(
+        hidden_states=torch.zeros((6, 8)),
+        aux_hidden_states=torch.zeros((6, 16)),
+        precomputed_local_logits=torch.zeros((6, 16), dtype=torch.bfloat16),
+    )
+    out = runner.try_verify(
+        SimpleNamespace(
+            cfg=SimpleNamespace(tp_rank=0, tp_size=1),
+            device=torch.device("cpu"),
+            finish_target_verify=lambda *_a: None,
+        ),
+        raw,
+        torch.arange(6, dtype=torch.int64),
+        state,
+        is_graph_output=True,
+    )
+    assert out is not None
+    assert runner._svg._step_counter == 1
+    assert runner._eager_rng_step == 1

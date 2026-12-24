@@ -66,9 +66,12 @@ struct ModelOutput {
   // Optional greedy token IDs produced via local sharded LM head inside
   // forward.
   torch::Tensor precomputed_greedy_tokens;
-  // Optional local-shard LM-head logits [M, vocab_local] BF16 captured inside
-  // decode graph to eliminate duplicate lm_head GEMM on non-greedy verify.
-  torch::Tensor precomputed_local_logits;
+  // Optional verified speculative sample output produced inside Python forward.
+  torch::Tensor verified_next_tokens;
+  torch::Tensor verified_embeddings;
+  torch::Tensor verified_logprobs;
+  torch::Tensor verified_top_logprobs;
+  torch::Tensor verified_top_tokens;
   // Backend-neutral state emitted for the next MTP draft step.
   MtpTopkStatePtr mtp_topk_state;
   // Actual layout of hidden_states returned by the model forward.

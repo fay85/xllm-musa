@@ -294,7 +294,10 @@ class MusaExecutor:
         if self._dsv41_target or self._is_dspark:
             # DSV4.1 uses the framework's SWA and grouped cache slots directly.
             if self._dsv41_target:
-                self.model.q6_graphs.reset()
+                if hasattr(self.model, "reset_graphs"):
+                    self.model.reset_graphs()
+                else:
+                    self.model.q6_graphs.reset()
             elif self._is_dspark and hasattr(self.model, "reset_graphs"):
                 self.model.reset_graphs()
             self.executor.bind_kv_caches(kv_caches)
@@ -336,7 +339,10 @@ class MusaExecutor:
 
     def reset_graphs(self) -> None:
         if self._dsv41_target:
-            self.model.q6_graphs.reset()
+            if hasattr(self.model, "reset_graphs"):
+                self.model.reset_graphs()
+            else:
+                self.model.q6_graphs.reset()
         elif self._is_dspark and hasattr(self.model, "reset_graphs"):
             self.model.reset_graphs()
         self.executor.reset_graphs()

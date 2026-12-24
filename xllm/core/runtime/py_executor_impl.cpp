@@ -533,8 +533,36 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     if (py::hasattr(py_output, "precomputed_greedy_tokens")) {
       output.precomputed_greedy_tokens = tensor("precomputed_greedy_tokens");
     }
-    if (py::hasattr(py_output, "precomputed_local_logits")) {
-      output.precomputed_local_logits = tensor("precomputed_local_logits");
+    if (py::hasattr(py_output, "verified_next_tokens")) {
+      output.verified_next_tokens = tensor("verified_next_tokens");
+    }
+    if (py::hasattr(py_output, "verified_embeddings")) {
+      output.verified_embeddings = tensor("verified_embeddings");
+    }
+    if (py::hasattr(py_output, "verified_logprobs")) {
+      output.verified_logprobs = tensor("verified_logprobs");
+    }
+    if (py::hasattr(py_output, "verified_top_logprobs")) {
+      output.verified_top_logprobs = tensor("verified_top_logprobs");
+    }
+    if (py::hasattr(py_output, "verified_top_tokens")) {
+      output.verified_top_tokens = tensor("verified_top_tokens");
+    }
+    const bool has_verified_aux = output.verified_embeddings.defined() ||
+                                  output.verified_logprobs.defined() ||
+                                  output.verified_top_logprobs.defined() ||
+                                  output.verified_top_tokens.defined();
+    CHECK(!has_verified_aux || output.verified_next_tokens.defined())
+        << "verified_* auxiliary outputs require verified_next_tokens.";
+    CHECK_EQ(output.verified_top_logprobs.defined(),
+             output.verified_top_tokens.defined())
+        << "verified_top_logprobs and verified_top_tokens must be paired.";
+    if (output.verified_next_tokens.defined()) {
+      CHECK(output.verified_next_tokens.is_cpu() &&
+            output.verified_next_tokens.dim() == 2 &&
+            output.verified_next_tokens.scalar_type() == torch::kInt64)
+          << "verified_next_tokens must be a 2-D CPU int64 tensor.";
+      output.verified_next_tokens = output.verified_next_tokens.contiguous();
     }
     output.draft_token_ids = tensor(/*name=*/"draft_token_ids");
     output.draft_logits = tensor(/*name=*/"draft_logits");

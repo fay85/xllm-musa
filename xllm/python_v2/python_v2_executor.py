@@ -68,8 +68,12 @@ def _legacy_output(output: object) -> object:
             mtp_topk_indices=getattr(output, "mtp_topk_indices", None),
             aux_hidden_restore_index=getattr(output, "aux_hidden_restore_index", None),
             precomputed_greedy_tokens=getattr(output, "precomputed_greedy_tokens", None),
-            precomputed_local_logits=getattr(output, "precomputed_local_logits", None),
             hidden_layout=getattr(output, "hidden_layout", None),
+            verified_next_tokens=getattr(output, "verified_next_tokens", None),
+            verified_embeddings=getattr(output, "verified_embeddings", None),
+            verified_logprobs=getattr(output, "verified_logprobs", None),
+            verified_top_logprobs=getattr(output, "verified_top_logprobs", None),
+            verified_top_tokens=getattr(output, "verified_top_tokens", None),
         )
     if isinstance(output, tuple):
         return tuple(_legacy_output(value) for value in output)

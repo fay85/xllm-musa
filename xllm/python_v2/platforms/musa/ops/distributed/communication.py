@@ -243,12 +243,13 @@ def tp_all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Te
 def try_ipc_allgather(
     value: torch.Tensor,
     *,
+    output: torch.Tensor | None = None,
     world_size: int = 8,
     max_bytes: int = IPC_ALLGATHER_MAX_BYTES,
 ) -> torch.Tensor | None:
     """Gather rank-local tensors via 1-barrier MTLink IPC within the rotating slot bound."""
     if (
-        world_size != 8
+        world_size not in (2, 4, 8)
         or value.device.type != "musa"
         or value.nbytes <= 0
         or value.nbytes > max_bytes
@@ -261,6 +262,16 @@ def try_ipc_allgather(
     src = value.contiguous()
     if (src.data_ptr() % 16) != 0:
         src = src.clone()
+    if output is not None:
+        if (
+            output.device != src.device
+            or not output.is_contiguous()
+            or (output.data_ptr() % 16) != 0
+            or output.dtype != src.dtype
+            or tuple(output.shape) != (world_size, *src.shape)
+        ):
+            return None
+        return custom_ag(src, output)
     return custom_ag(src)
 
 

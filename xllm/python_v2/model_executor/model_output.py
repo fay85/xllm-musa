@@ -52,6 +52,11 @@ class ModelOutput:
     precomputed_greedy_tokens: torch.Tensor | None = None
     precomputed_local_logits: torch.Tensor | None = None
     hidden_layout: object | None = None
+    verified_next_tokens: torch.Tensor | None = None
+    verified_embeddings: torch.Tensor | None = None
+    verified_logprobs: torch.Tensor | None = None
+    verified_top_logprobs: torch.Tensor | None = None
+    verified_top_tokens: torch.Tensor | None = None
 
 
 StageOutput = torch.Tensor | tuple[torch.Tensor, ...] | DraftDecoderOutput | ModelOutput

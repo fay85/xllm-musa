@@ -31,9 +31,6 @@ limitations under the License.
 #include "core/runtime/draft_model_spec_worker_impl.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/util/utils.h"
-#if defined(USE_MUSA)
-#include "core/runtime/dsv41_sample_verify_graph.h"
-#endif
 
 namespace xllm {
 
@@ -229,9 +226,9 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
 
   bool uses_block_parallel_draft_decode() const;
 
-  // Backend-isolated DeepSeek-V4.1 MUSA speculative helpers (implemented in
-  // dflash/musa_dsv41_spec_ops.cpp; no-op stubs in
-  // dflash/default_dsv41_spec_ops.cpp).
+  // Pre-Python speculative preparation helpers, including MUSA DSV4.1
+  // fast-path gates (implemented in dflash_worker_impl.cpp).
+  bool is_musa_dsv41_dspark_python_v2_target() const;
   bool use_single_stream_spec_prepare() const;
   bool should_use_cache_only_prefill(const ForwardInput& input) const;
   bool should_skip_unused_target_embedding_cache() const;
@@ -258,35 +255,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
       const ForwardInput& validate_input) const;
   bool try_fast_dspark_query_prepare(const ForwardInput& input,
                                      ForwardInput& query_input) const;
-  void configure_deferred_sample_verify_gate(
-      const ForwardInput& input,
-      ForwardInput& validate_input,
-      const ForwardOutput& draft_output,
-      const torch::Tensor& draft_token_ids,
-      int64_t num_sequences,
-      int64_t num_verify_tokens,
-      bool async_output,
-      bool has_json_states) const;
-  bool try_run_dsv41_deferred_sample_verify(
-      const ForwardInput& input,
-      const ForwardInput& validate_input,
-      const ForwardOutput& draft_output,
-      const torch::Tensor& verify_draft_token_ids,
-      ForwardOutput& target_output,
-      int64_t num_sequences,
-      int64_t num_verify_tokens,
-      bool async_output,
-      bool has_json_states,
-      SampleOutput& val_output,
-      torch::Tensor& branch_wins);
-  void maybe_update_gpu_penalty_table_accepted(const SampleOutput& val_output,
-                                               int64_t num_sequences);
-  bool maybe_finish_dsv41_validate_output(const ForwardInput& validate_input,
-                                          SampleOutput& val_output,
-                                          const torch::Tensor& branch_wins,
-                                          int64_t num_sequences,
-                                          int64_t num_verify_tokens,
-                                          bool async_output);
   bool can_preslice_tp8_verify_hidden(const torch::Tensor& hidden,
                                       int64_t rows) const;
   bool try_stage_accepted_context_fast(
@@ -305,27 +273,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
     uint32_t seq = 0;
   };
   AcceptedCtxPinRing accepted_ctx_pin_ring_;
-
-#if defined(USE_MUSA)
-  torch::Tensor preslice_tp8_verify_embeddings(
-      const torch::Tensor& target_hidden,
-      int64_t num_sequences,
-      int64_t num_verify_tokens,
-      const torch::Tensor& flat_rows = torch::Tensor(),
-      bool clone_fallback = true,
-      bool allow_preslice = true) const;
-  torch::Tensor prepare_gpu_penalty_table_for_step(const SamplingParameters& sp,
-                                                   int64_t batch_size,
-                                                   int64_t v_local,
-                                                   int64_t vocab_offset,
-                                                   const torch::Device& dev);
-  DeepseekV41SampleVerifyGraph sample_verify_graph_;
-  bool last_step_deferred_emb_copy_ = false;
-  torch::Tensor penalty_table_;
-  torch::Tensor last_step_penalty_slots_dev_;
-  torch::Tensor next_tokens_pin_;
-  torch::Tensor branch_wins_pin_;
-#endif
 
  private:
   int32_t draft_query_width_ = 0;

@@ -50,7 +50,11 @@ class ModelOutput:
     aux_hidden_restore_index: torch.Tensor | None = None
     # Optional greedy token IDs from local sharded LM head inside forward.
     precomputed_greedy_tokens: torch.Tensor | None = None
-    # Optional local-shard BF16 logits from inside decode graph for SampleVerifyGraph.
-    precomputed_local_logits: torch.Tensor | None = None
     # Actual row layout of hidden_states returned by context-parallel forward.
     hidden_layout: object | None = None
+    # Optional verified speculative outputs computed inside Python forward.
+    verified_next_tokens: torch.Tensor | None = None
+    verified_embeddings: torch.Tensor | None = None
+    verified_logprobs: torch.Tensor | None = None
+    verified_top_logprobs: torch.Tensor | None = None
+    verified_top_tokens: torch.Tensor | None = None

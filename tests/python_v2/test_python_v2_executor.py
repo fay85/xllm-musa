@@ -475,3 +475,31 @@ def test_musa_graph_trims_verify_positions_to_verify_width() -> None:
     assert trimmed.draft_proposal.token_ids.shape == (2, 5)
     assert trimmed.draft_proposal.verify_positions is not None
     assert trimmed.draft_proposal.verify_positions.tolist() == list(range(12))
+
+
+def test_legacy_output_forwards_verified_outputs_and_hidden_layout() -> None:
+    next_tokens = torch.tensor([[1, 2, 3, -1, -1, -1]], dtype=torch.int64)
+    embeddings = torch.zeros((1, 6, 8), dtype=torch.bfloat16)
+    logprobs = torch.zeros((1, 6), dtype=torch.float32)
+    top_logprobs = torch.zeros((1, 6, 2), dtype=torch.float32)
+    top_tokens = torch.zeros((1, 6, 2), dtype=torch.int64)
+    layout = SimpleNamespace(kind="SHARDED", global_rows=6, row_offsets=[0, 6])
+
+    legacy = python_v2_executor._legacy_output(
+        V2ModelOutput(
+            hidden_states=torch.zeros((6, 8)),
+            hidden_layout=layout,
+            verified_next_tokens=next_tokens,
+            verified_embeddings=embeddings,
+            verified_logprobs=logprobs,
+            verified_top_logprobs=top_logprobs,
+            verified_top_tokens=top_tokens,
+        )
+    )
+    assert isinstance(legacy, ModelOutput)
+    assert legacy.hidden_layout is layout
+    assert legacy.verified_next_tokens is next_tokens
+    assert legacy.verified_embeddings is embeddings
+    assert legacy.verified_logprobs is logprobs
+    assert legacy.verified_top_logprobs is top_logprobs
+    assert legacy.verified_top_tokens is top_tokens

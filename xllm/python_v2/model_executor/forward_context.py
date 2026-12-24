@@ -71,6 +71,16 @@ def get_execution_context(metadata_type: type[T]) -> T | None:
     return cast(T | None, value)
 
 
+def try_get_execution_context(metadata_type: type[T]) -> T | None:
+    context = _CURRENT.get()
+    if context is None:
+        return None
+    value = context.execution_contexts.get(metadata_type)
+    if value is not None and not isinstance(value, metadata_type):
+        raise TypeError(f"Invalid execution context for {metadata_type.__name__}")
+    return cast(T | None, value)
+
+
 def get_graph_capture_context() -> AclGraphCaptureContext | None:
     return get_forward_context().graph_capture_context
 

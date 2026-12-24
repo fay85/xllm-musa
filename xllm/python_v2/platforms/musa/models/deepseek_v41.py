@@ -33,7 +33,11 @@ import torch
 import torch.nn as nn
 
 from scripts.logger import logger
-from xllm.python_v2.model_executor.forward_context import get_execution_context, record_layer_event
+from xllm.python_v2.model_executor.forward_context import (
+    get_execution_context,
+    record_layer_event,
+    try_get_execution_context,
+)
 from xllm.python_v2.platforms.musa._b4q6_replay import (
     Dsv41Q6Graphs,
     PreparedEngram,
@@ -961,11 +965,17 @@ class DeepseekV41ForCausalLM(PyModelBase):
         if self.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
             raise NotImplementedError("MUSA DSV4.1 requires BF16 activations or FP8 weights")
         self.cfg = DeepseekV41Config.from_dict(merged)
-        self._fast_topk_rng_seq = 0x517CC1B727220A95
+        from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import (
+            EAGER_SEED_MIX,
+            DeepseekV41SampleVerifyRunner,
+        )
+
+        self._fast_topk_rng_seq = EAGER_SEED_MIX
         self._fast_topk_logged = 0
         self._last_graph_local_logits: tuple[int, torch.Tensor] | None = None
         self._reuse_graph_logits = True
         self._reuse_graph_logits_logged = 0
+        self._sample_verify_runner = DeepseekV41SampleVerifyRunner()
         library_path = library_path or str(merged.get("dsv41_target_sparse_attention_path", ""))
         engram_path = str(merged.get("dsv41_engram_hash_state_path", ""))
         self.enable_disagg_pd = bool(merged.get("enable_disagg_pd", False))
@@ -993,21 +1003,38 @@ class DeepseekV41ForCausalLM(PyModelBase):
         if state_dicts is not None:
             self.load_weights(state_dicts)
 
+    def reset_graphs(self) -> None:
+        self.q6_graphs.reset()
+        if hasattr(self, "_sample_verify_runner"):
+            self._sample_verify_runner.reset()
+
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         input_embedding: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> object:
         if positions.ndim == 2 and positions.size(0) == 3:
             positions = positions[0].contiguous()
-        if self.q6_graphs.enabled:
-            state = get_execution_context(DeepseekV41AttentionStep)
-            result = try_live_graph(self, input_ids, positions, input_embedding, state)
-            if result is not None:
-                return result
-        self._last_graph_local_logits = None
-        return self.model(input_ids, positions, self._rope_tables(), input_embedding, self.image_token_id)
+        state = try_get_execution_context(DeepseekV41AttentionStep)
+        is_graph_output = False
+        raw_output: object | None = None
+        if self.q6_graphs.enabled and state is not None:
+            raw_output = try_live_graph(self, input_ids, positions, input_embedding, state)
+            if raw_output is not None:
+                is_graph_output = True
+        if raw_output is None:
+            self._last_graph_local_logits = None
+            raw_output = self.model(input_ids, positions, self._rope_tables(), input_embedding, self.image_token_id)
+        if state is not None and state.is_spec_verify and hasattr(self, "_sample_verify_runner"):
+            verified = self._sample_verify_runner.try_verify(
+                self, raw_output, positions, state, is_graph_output=is_graph_output
+            )
+            if verified is not None:
+                return verified
+            if state.tree is not None:
+                raise RuntimeError("dsv41_tree_verify declined by Python sample_verify")
+        return raw_output
 
     def supports_tree_verify(self) -> bool:
         return True
@@ -1022,7 +1049,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
     ) -> None:
         self.model.finish_dsv41_tree_verify(request_ids, accepted, winners)
 
-    def _project_local_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+    def project_local_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
         rows = hidden.size(0)
         weight = self.lm_head.weight
         pad16_max_m = 16
@@ -1047,7 +1074,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
                         f"out of bounds for {hidden.size(0)} hidden rows"
                     )
             hidden = hidden.index_select(0, selected_idxes)
-        local = self._project_local_lm_head(hidden)
+        local = self.project_local_lm_head(hidden)
         if self.cfg.tp_size <= 1:
             return local
         return distributed.tp_all_gather(local, dim=-1, world_size=self.cfg.tp_size)
@@ -1093,7 +1120,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
         rows = hidden.size(0)
         if rows == 0:
             return torch.empty((0,), dtype=torch.int64, device=hidden.device)
-        local = self._project_local_lm_head(hidden)
+        local = self.project_local_lm_head(hidden)
         return self.project_greedy_tokens_from_local(local)
 
     @torch.no_grad()
@@ -1227,7 +1254,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 self._reuse_graph_logits_logged += 1
                 logger.info(f"V41_PY_MK_REUSE_GRAPH_LOGITS_ACTIVE rows={rows}")
         else:
-            local = self._project_local_lm_head(hidden).contiguous()
+            local = self.project_local_lm_head(hidden).contiguous()
         vocab_offset = (self.cfg.tp_rank * local.size(1)) if world > 1 else 0
         packed = ops.deepseek_v41_local_penalty_topk_bf16(
             local,

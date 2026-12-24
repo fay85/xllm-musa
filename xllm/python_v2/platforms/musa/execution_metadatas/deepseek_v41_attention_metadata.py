@@ -221,6 +221,8 @@ class DeepseekV41AttentionStep:
     shard: Dsv41PrefillShard | None = None
     cache_only_prefill: bool = False
     selected_token_idxes: torch.Tensor | None = None
+    sampling: object | None = None
+    is_graph_warmup: bool = False
     request_state: tuple[Dsv41RequestAttentionState, ...] = field(init=False)
     side_state: tuple[Dsv41RequestAttentionState, ...] = field(init=False, default=())
 
@@ -515,4 +517,6 @@ class DeepseekV41AttentionMetadataBuilder:
             tree=tree,
             cache_only_prefill=bool(getattr(metadata, "dsv41_cache_only_prefill", False)),
             selected_token_idxes=getattr(metadata, "selected_token_idxes", None),
+            sampling=input_batch.sampling,
+            is_graph_warmup=bool(getattr(metadata, "is_graph_warmup", False)),
         )

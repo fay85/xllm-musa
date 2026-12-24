@@ -28,6 +28,8 @@ struct ModelSamplingInput {
   bool return_confidence = false;
   bool allow_tree_proposal = false;
   bool enable_probabilistic_draft = false;
+  torch::Tensor verify_draft_token_ids;
+  bool verify_tree = false;
   torch::Tensor gumbel_noise;
 };
 

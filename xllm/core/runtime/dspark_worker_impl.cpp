@@ -38,6 +38,10 @@ namespace xllm {
 namespace {
 
 bool has_tree_incompatible_sampling(const SamplingParameters& sampling) {
+  if (sampling.is_embeddings ||
+      (!sampling.logprobs && sampling.max_top_logprobs > 0)) {
+    return true;
+  }
   if (sampling.sampling_mode != SamplingMode::GREEDY) {
     const bool ng_supported =
         !sampling.use_beam_search && !sampling.logprobs &&
@@ -147,6 +151,9 @@ bool DSparkWorkerImpl::can_request_tree_proposal(
       options_.backend() != "vlm" || parallel_args_.dp_size() != 1 ||
       parallel_args_.cp_size() != 1 ||
       parallel_args_.kv_split_size_effective() != 1 ||
+      // profile_manager.cpp DSV4.1 Q6 startup warmup requires
+      // allow_tree_proposal=true so Draft pre-captures tree=1 graphs and
+      // Target enters grouped dsv41_tree_verify Q6 capture.
       input.input_params.meta.num_sequences <= 0 ||
       input.input_params.meta.num_sequences > 16 ||
       !input.json_object_states.empty() ||

@@ -519,6 +519,43 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     push_finished = true;
     return failures;
   };
+  auto finalize_forward_output = [&](ForwardOutput output) -> ForwardOutput {
+    if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
+      if (enable_schedule_overlap()) {
+        if (kv_transfers->has_pending() ||
+            (options_.kv_cache_transfer_mode() == "PUSH" &&
+             !skip_non_last_cp_push && !canonical_request_ids.empty())) {
+          output.pending_kv_transfers.push_back(PendingKVTransfer{
+              std::move(kv_transfers),
+              canonical_request_ids,
+              options_.kv_cache_transfer_mode(),
+              options_.instance_role(),
+          });
+          push_finished = true;
+        }
+      } else {
+        KvPushFailureIds push_failures = finish_push();
+        output.failed_request_ids = std::move(push_failures.failed_request_ids);
+        output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
+      }
+      output.retained_inputs.emplace_back(
+          std::make_shared<ForwardInput>(input));
+      if (record_ready_event && enable_schedule_overlap()) {
+        output.ready_event = record_current_stream_event(device_);
+      }
+      return output;
+    }
+
+    KvPushFailureIds push_failures = finish_push();
+    output.failed_request_ids = std::move(push_failures.failed_request_ids);
+    output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
+    int32_t ret = device_.synchronize_default_stream();
+    CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+    COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
+    DeviceMonitor::get_instance().update_active_activation_memory(
+        device_.index());
+    return output;
+  };
   const bool empty_shard =
       input.input_params.meta.num_sequences == 0 &&
       (!input.token_ids.defined() || input.token_ids.numel() == 0);
@@ -585,6 +622,26 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     completed.ready_event = record_current_stream_event(device_);
     return completed;
   }
+  if (model_output.verified_next_tokens.defined()) {
+    ForwardOutput output;
+    output.encoder_traces =
+        std::move(input.input_params.multimodal.encoder_traces);
+    output.hidden_layout = model_output.hidden_layout;
+    output.sample_output.next_tokens =
+        std::move(model_output.verified_next_tokens);
+    output.sample_output.embeddings =
+        std::move(model_output.verified_embeddings);
+    output.sample_output.logprobs = std::move(model_output.verified_logprobs);
+    output.sample_output.top_logprobs =
+        std::move(model_output.verified_top_logprobs);
+    output.sample_output.top_tokens =
+        std::move(model_output.verified_top_tokens);
+    output.has_verified_sample_output = true;
+    output.do_sample = input.sampling_params.do_sample;
+    output.logprobs = input.sampling_params.logprobs;
+    output.max_top_logprobs = input.sampling_params.max_top_logprobs;
+    return finalize_forward_output(std::move(output));
+  }
   auto& sampling_params = input.sampling_params;
   const bool has_aux_hidden_states = model_output.aux_hidden_states.defined();
   torch::Tensor logits;
@@ -594,10 +651,6 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   torch::Tensor selected_hidden_for_target_cache;
   torch::Tensor fast_greedy_next_tokens;
   torch::Tensor fast_topk_next_tokens;
-  torch::Tensor fast_sparse_target_ids;
-  torch::Tensor fast_sparse_target_probs;
-  torch::Tensor deferred_local_logits;
-  bool deferred_local_logits_is_static = false;
   if (sampling_params.selected_token_idxes.defined()) {
     lm_head_selected_token_idxes = choose_lm_head_selected_token_idxes(
         sampling_params.selected_token_idxes,
@@ -659,15 +712,11 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                                 lm_head_selected_token_idxes,
                                 selected_hidden_from_lm_head);
     } else {
-      const bool allow_fast_topk_logits_only =
-          options_.enable_speculative_decode() && is_verify_or_decode_step;
       const bool can_fast_topk_sampling =
           Platform::is_musa() &&
           util::is_deepseek_v41_model_type(
               context_.get_model_args().model_type()) &&
-          !is_spec_draft_ &&
-          (!input.skip_sampling_for_logits_only ||
-           allow_fast_topk_logits_only) &&
+          !is_spec_draft_ && !input.skip_sampling_for_logits_only &&
           !sampling_params.logprobs && !sampling_params.use_beam_search &&
           !sampling_params.is_embeddings &&
           !sampling_params.logprob_token_ids.defined() &&
@@ -683,74 +732,21 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
             lm_head_selected_token_idxes.defined() &&
             lm_head_selected_token_idxes.numel() ==
                 model_output.hidden_states.size(0);
-        const torch::Tensor precomp_local =
-            (model_output.precomputed_local_logits.defined() &&
-             is_verify_or_decode_step && has_aux_hidden_states &&
-             lm_head_selected_token_idxes.numel() ==
-                 model_output.precomputed_local_logits.size(0))
-                ? model_output.precomputed_local_logits
-                : torch::Tensor();
-        const bool gpu_penalty_table_active =
-            sampling_params.penalty_slot_ids.defined();
-        if (input.defer_fast_topk_to_spec_verify && precomp_local.defined() &&
-            precomp_local.is_contiguous() && precomp_local.dim() == 2 &&
-            precomp_local.scalar_type() == torch::kBFloat16 &&
-            (gpu_penalty_table_active ||
-             (!sampling_params.unique_token_ids.defined() &&
-              !sampling_params.frequency_penalties.defined() &&
-              !sampling_params.presence_penalties.defined() &&
-              !sampling_params.repetition_penalties.defined()))) {
-          deferred_local_logits = precomp_local;
-          deferred_local_logits_is_static = true;
-        } else if (input.defer_fast_topk_to_spec_verify &&
-                   gpu_penalty_table_active) {
-          torch::Tensor full_logits =
-              model_->logits(model_output.hidden_states,
-                             lm_head_selected_token_idxes,
-                             selected_hidden_from_lm_head);
-          const auto* tp_group = context_.get_parallel_args().tp_group_;
-          const int64_t world =
-              (tp_group != nullptr && tp_group->world_size() > 1)
-                  ? tp_group->world_size()
-                  : int64_t{1};
-          const int64_t rank = (world > 1) ? tp_group->rank() : int64_t{0};
-          if (full_logits.defined() && full_logits.dim() == 2 &&
-              full_logits.size(1) % world == 0) {
-            const int64_t v_local = full_logits.size(1) / world;
-            torch::Tensor shard =
-                (world > 1) ? full_logits.narrow(1, rank * v_local, v_local)
-                            : full_logits;
-            if (shard.scalar_type() != torch::kBFloat16) {
-              shard = shard.to(torch::kBFloat16);
-            }
-            deferred_local_logits = shard.contiguous();
-            deferred_local_logits_is_static = false;
-          }
-        } else {
-          const torch::Tensor fast_topk_idxes =
-              identity_verify_rows ? torch::Tensor()
-                                   : lm_head_selected_token_idxes;
-          if (!model_->fast_topk_sample(model_output.hidden_states,
-                                        fast_topk_idxes,
-                                        sampling_params,
-                                        sampling_params.max_top_k,
-                                        selected_hidden_from_lm_head,
-                                        fast_topk_next_tokens,
-                                        fast_sparse_target_ids,
-                                        fast_sparse_target_probs)) {
-            fast_topk_next_tokens = torch::Tensor();
-            fast_sparse_target_ids = torch::Tensor();
-            fast_sparse_target_probs = torch::Tensor();
-          }
+        const torch::Tensor fast_topk_idxes =
+            identity_verify_rows ? torch::Tensor()
+                                 : lm_head_selected_token_idxes;
+        torch::Tensor fast_sparse_target_ids;
+        torch::Tensor fast_sparse_target_probs;
+        if (!model_->fast_topk_sample(model_output.hidden_states,
+                                      fast_topk_idxes,
+                                      sampling_params,
+                                      sampling_params.max_top_k,
+                                      selected_hidden_from_lm_head,
+                                      fast_topk_next_tokens,
+                                      fast_sparse_target_ids,
+                                      fast_sparse_target_probs)) {
+          fast_topk_next_tokens = torch::Tensor();
         }
-      }
-      if (input.defer_fast_topk_to_spec_verify &&
-          sampling_params.penalty_slot_ids.defined()) {
-        CHECK(deferred_local_logits.defined())
-            << "V41_PENALTY_TABLE_DEFER_MISS: failed to materialize "
-               "deferred local logits for GPU penalty table batch "
-               "(can_fast_topk="
-            << can_fast_topk_sampling << ")";
       }
     }
     if (options_.enable_speculative_decode()) {
@@ -759,9 +755,6 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
                               model_output.hidden_states.options());
       } else if (fast_topk_next_tokens.defined()) {
         logits = torch::empty({fast_topk_next_tokens.size(0), 0},
-                              model_output.hidden_states.options());
-      } else if (deferred_local_logits.defined()) {
-        logits = torch::empty({deferred_local_logits.size(0), 0},
                               model_output.hidden_states.options());
       } else {
         logits = model_->logits(model_output.hidden_states,
@@ -776,7 +769,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         const bool zero_copy_aux_ready =
             (fast_greedy_next_tokens.defined() &&
              model_output.precomputed_greedy_tokens.defined()) ||
-            fast_topk_next_tokens.defined() || deferred_local_logits.defined();
+            fast_topk_next_tokens.defined();
         if (zero_copy_aux_ready && is_verify_or_decode_step &&
             lm_head_selected_token_idxes.numel() ==
                 model_output.aux_hidden_states.size(0)) {
@@ -830,16 +823,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       }
     } else if (fast_topk_next_tokens.defined()) {
       output.sample_output.next_tokens = std::move(fast_topk_next_tokens);
-      output.sparse_target_ids = std::move(fast_sparse_target_ids);
-      output.sparse_target_probs = std::move(fast_sparse_target_probs);
       if (!input.skip_sampling_for_logits_only) {
         synchronize_sampled_tokens_for_schedule_overlap(
             output.sample_output.next_tokens, sampling_params);
       }
-    } else if (deferred_local_logits.defined()) {
-      output.precomputed_local_logits = std::move(deferred_local_logits);
-      output.precomputed_local_logits_is_static =
-          deferred_local_logits_is_static;
     } else if (!input.skip_sampling_for_logits_only) {
       output.sample_output = sample(logits, sampling_params);
       synchronize_sampled_tokens_for_schedule_overlap(
@@ -888,41 +875,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     }
   }
 
-  if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
-    if (enable_schedule_overlap()) {
-      if (kv_transfers->has_pending() ||
-          (options_.kv_cache_transfer_mode() == "PUSH" &&
-           !skip_non_last_cp_push && !canonical_request_ids.empty())) {
-        output.pending_kv_transfers.push_back(PendingKVTransfer{
-            std::move(kv_transfers),
-            canonical_request_ids,
-            options_.kv_cache_transfer_mode(),
-            options_.instance_role(),
-        });
-        push_finished = true;
-      }
-    } else {
-      KvPushFailureIds push_failures = finish_push();
-      output.failed_request_ids = std::move(push_failures.failed_request_ids);
-      output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
-    }
-    output.retained_inputs.emplace_back(std::make_shared<ForwardInput>(input));
-    if (record_ready_event && enable_schedule_overlap()) {
-      output.ready_event = record_current_stream_event(device_);
-    }
-    return output;
-  }
-
-  KvPushFailureIds push_failures = finish_push();
-  output.failed_request_ids = std::move(push_failures.failed_request_ids);
-  output.unsafe_request_ids = std::move(push_failures.unsafe_request_ids);
-
-  int32_t ret = device_.synchronize_default_stream();
-  CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
-  COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
-  DeviceMonitor::get_instance().update_active_activation_memory(
-      device_.index());
-  return output;
+  return finalize_forward_output(std::move(output));
 }
 
 std::optional<ForwardOutput> VLMWorkerImpl::step_for_schedule_overlap(

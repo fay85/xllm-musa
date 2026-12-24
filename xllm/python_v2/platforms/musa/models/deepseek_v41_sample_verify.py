@@ -1,0 +1,1128 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Python-side DSV4.1 speculative target verification, SVG, and penalty table."""
+
+from __future__ import annotations
+
+import secrets
+from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+import torch
+
+from scripts.logger import logger
+from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
+from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import (
+    DeepseekV41AttentionStep,
+)
+from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
+from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+
+_SAMPLING_MODE_GREEDY = 0
+_MAX_SVG_ENTRIES = 64
+_MAX_SVG_BATCH = 16
+_SVG_QUERY_WIDTH = 6
+_MAX_SMALL_TOP_K = 256
+_MAX_GATHERED_TOP_K = 2048
+_PENALTY_TABLE_MAX_SLOTS = 256
+_TP8_WORLD_SIZE = 8
+_DEFAULT_SEED = 0x9E3779B97F4A7C15
+EAGER_SEED_MIX = 0x517CC1B727220A95
+
+
+class _SampleVerifyTargetModel(Protocol):
+    cfg: object
+    device: torch.device
+
+    def project_local_lm_head(self, hidden: torch.Tensor) -> torch.Tensor: ...
+    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor: ...
+    def project_greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor | None: ...
+    def project_fast_topk_sample(
+        self,
+        hidden: torch.Tensor,
+        max_top_k: int,
+        unique_token_ids: torch.Tensor | None,
+        unique_token_counts: torch.Tensor | None,
+        unique_token_ids_lens: torch.Tensor | None,
+        frequency_penalties: torch.Tensor | None,
+        presence_penalties: torch.Tensor | None,
+        repetition_penalties: torch.Tensor | None,
+        temperatures: torch.Tensor | None,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+        do_sample: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None: ...
+    def finish_target_verify(self, request_ids: Sequence[str], accepted: torch.Tensor) -> None: ...
+    def finish_dsv41_tree_verify(
+        self, request_ids: Sequence[str], accepted: torch.Tensor, winners: torch.Tensor
+    ) -> None: ...
+
+
+def _opt_tensor(obj: object, name: str) -> torch.Tensor | None:
+    value = getattr(obj, name, None)
+    return value if isinstance(value, torch.Tensor) else None
+
+
+def _align16(value: int) -> int:
+    return (value + 15) & ~15
+
+
+def _ok_device(tensor: torch.Tensor | None, device: torch.device) -> bool:
+    return tensor is None or tensor.device.type == "cpu" or tensor.device == device
+
+
+def _u64_to_i64(value: int) -> int:
+    masked = value & 0xFFFFFFFFFFFFFFFF
+    return masked - (1 << 64) if masked >= (1 << 63) else masked
+
+
+def _to_device_nonblocking(tensor: torch.Tensor | None, device: torch.device) -> torch.Tensor | None:
+    if tensor is None:
+        return None
+    if tensor.device == device:
+        return tensor
+    return tensor.to(device=device, non_blocking=True)
+
+
+def _to_device_contiguous(tensor: torch.Tensor | None, device: torch.device) -> torch.Tensor | None:
+    if tensor is None:
+        return None
+    if tensor.device == device and tensor.is_contiguous():
+        return tensor
+    return tensor.to(device=device, non_blocking=True).contiguous()
+
+
+def _repeat_rows(tensor: torch.Tensor | None, repeats: int, device: torch.device) -> torch.Tensor | None:
+    if tensor is None:
+        return None
+    return tensor.to(device=device, non_blocking=True).repeat_interleave(repeats, dim=0).contiguous()
+
+
+def _to_device_f32_batch(
+    tensor: torch.Tensor | None, batch_size: int, device: torch.device
+) -> torch.Tensor | None:
+    if tensor is None or tensor.numel() < batch_size:
+        return None
+    return tensor.narrow(0, 0, batch_size).to(device=device, dtype=torch.float32, non_blocking=True).contiguous()
+
+
+def _can_preslice_tp8_hidden(
+    target_hidden: torch.Tensor,
+    total_rows: int,
+    tp_size: int,
+) -> bool:
+    return (
+        tp_size == _TP8_WORLD_SIZE
+        and target_hidden.ndim == 2
+        and target_hidden.size(0) == total_rows
+        and target_hidden.size(1) > 0
+        and target_hidden.size(1) % _TP8_WORLD_SIZE == 0
+    )
+
+
+def _preslice_tp8_verify_embeddings(
+    target_hidden: torch.Tensor,
+    batch_size: int,
+    query_width: int,
+    tp_rank: int,
+    tp_size: int,
+    *,
+    flat_rows: torch.Tensor | None = None,
+    clone_fallback: bool = False,
+    allow_preslice: bool = True,
+) -> torch.Tensor:
+    total_rows = batch_size * query_width
+    if allow_preslice and _can_preslice_tp8_hidden(target_hidden, total_rows, tp_size):
+        local_width = target_hidden.size(1) // _TP8_WORLD_SIZE
+        col_offset = tp_rank * local_width
+        sliced = target_hidden.narrow(1, col_offset, local_width)
+        if flat_rows is not None:
+            return sliced.index_select(0, flat_rows).reshape(batch_size, query_width, local_width)
+        return sliced.contiguous().view(batch_size, query_width, local_width)
+    if flat_rows is not None:
+        return target_hidden.index_select(0, flat_rows).reshape(batch_size, query_width, target_hidden.size(-1))
+    base = target_hidden.clone() if clone_fallback else target_hidden
+    return base.view(batch_size, query_width, target_hidden.size(-1))
+
+
+def _greedy_linear_verify(
+    draft_ids: torch.Tensor,
+    greedy_tokens_2d: torch.Tensor,
+) -> torch.Tensor:
+    num_spec = draft_ids.size(1)
+    matches = greedy_tokens_2d[:, :num_spec].eq(draft_ids)
+    prefix_ok = matches.to(torch.int64).cumprod(dim=1)
+    accepted_draft = prefix_ok.sum(dim=1)
+    col_idx = torch.arange(greedy_tokens_2d.size(1), dtype=torch.int64, device=greedy_tokens_2d.device).unsqueeze(0)
+    keep_mask = col_idx <= accepted_draft.unsqueeze(1)
+    return torch.where(keep_mask, greedy_tokens_2d, torch.full_like(greedy_tokens_2d, -1))
+
+
+@dataclass
+class _SvgEntry:
+    param_blob: torch.Tensor
+    top_k: torch.Tensor
+    top_p: torch.Tensor
+    temps: torch.Tensor
+    rng_meta: torch.Tensor
+    ds_m: torch.Tensor
+    ds_b: torch.Tensor
+    freq_b: torch.Tensor
+    pres_b: torch.Tensor
+    rep_b: torch.Tensor
+    slot_b: torch.Tensor
+    draft_ids: torch.Tensor
+    positions: torch.Tensor
+    packed_local: torch.Tensor
+    gathered_ws: torch.Tensor
+    out_sample_tokens: torch.Tensor
+    out_sparse_ids: torch.Tensor
+    out_sparse_probs: torch.Tensor
+    out_verify_tokens: torch.Tensor
+    out_bwin: torch.Tensor
+    graph: object | None = None
+
+
+@dataclass(frozen=True)
+class _SvgResult:
+    next_tokens: torch.Tensor
+    branch_b_wins: torch.Tensor
+    slot_ids_dev: torch.Tensor
+
+
+_SvgKey = tuple[int, int, int, int, int, int]
+
+
+class _SampleVerifyGraphCache:
+    """Static lightweight MUSA Graph cache for non-greedy speculative verify."""
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[_SvgKey, _SvgEntry] = OrderedDict()
+        self._capture_stream: object | None = None
+        self._pool: object | None = None
+        self._seed_ready = False
+        self._rng_seed = 0
+        self._step_counter = 0
+
+    def reset(self) -> None:
+        if self._entries and hasattr(torch, "musa"):
+            first_entry = next(iter(self._entries.values()))
+            if first_entry.top_k.device.type == "musa":
+                torch.musa.synchronize(first_entry.top_k.device)
+        for entry in self._entries.values():
+            if entry.graph is not None and hasattr(entry.graph, "reset"):
+                entry.graph.reset()
+        self._entries.clear()
+        self._capture_stream = None
+        self._pool = None
+
+    def ensure_seed(self, device: torch.device, tp_rank: int, tp_size: int) -> int:
+        if self._seed_ready:
+            return self._rng_seed
+        seed = 0
+        if tp_rank == 0:
+            seed = secrets.randbits(64) or _DEFAULT_SEED
+        if tp_size > 1 and device.type == "musa":
+            buf = torch.empty((2,), dtype=torch.int64, device=device)
+            if tp_rank == 0:
+                host = torch.tensor([seed & 0xFFFFFFFF, (seed >> 32) & 0xFFFFFFFF], dtype=torch.int64)
+                buf.copy_(host, non_blocking=False)
+            distributed.tp_broadcast(buf, src_rank=0)
+            host = buf.cpu()
+            seed = ((int(host[1].item()) & 0xFFFFFFFF) << 32) | (int(host[0].item()) & 0xFFFFFFFF)
+        elif seed == 0:
+            seed = _DEFAULT_SEED
+        self._rng_seed = seed
+        self._seed_ready = True
+        if tp_rank == 0:
+            logger.info(f"DSV4.1 sample verify RNG seed synced: world={tp_size} seed_lo=0x{seed & 0xFFFFFFFF:x}")
+        return seed
+
+    def next_step(self) -> int:
+        self._step_counter += 1
+        return self._step_counter
+
+    def _allocate_entry(
+        self,
+        local_logits: torch.Tensor,
+        batch_size: int,
+        query_width: int,
+        k_pad: int,
+        world_size: int,
+        pos_i32: int,
+    ) -> _SvgEntry:
+        num_rows = batch_size * query_width
+        num_spec = query_width - 1
+        device = local_logits.device
+        off = 0
+        specs: list[tuple[int, tuple[int, ...], torch.dtype]] = []
+        for size_bytes, shape, dtype in (
+            (num_rows * 8, (num_rows,), torch.int64),
+            (num_rows * 4, (num_rows,), torch.float32),
+            (num_rows * 4, (num_rows,), torch.float32),
+            (8 * 4, (8,), torch.int32),
+            (num_rows, (num_rows,), torch.bool),
+            (batch_size, (batch_size,), torch.bool),
+            (batch_size * 4, (batch_size,), torch.float32),
+            (batch_size * 4, (batch_size,), torch.float32),
+            (batch_size * 4, (batch_size,), torch.float32),
+            (batch_size * 4, (batch_size,), torch.int32),
+        ):
+            specs.append((off, shape, dtype))
+            off = _align16(off + size_bytes)
+        param_blob = torch.empty((off,), dtype=torch.uint8, device=device)
+        views = [
+            param_blob.narrow(0, start, shape[0] * torch.empty((), dtype=dtype).element_size())
+            .view(dtype)
+            .view(shape)
+            for start, shape, dtype in specs
+        ]
+        pos_dtype = torch.int32 if pos_i32 else torch.int64
+        return _SvgEntry(
+            param_blob=param_blob,
+            top_k=views[0],
+            top_p=views[1],
+            temps=views[2],
+            rng_meta=views[3],
+            ds_m=views[4],
+            ds_b=views[5],
+            freq_b=views[6],
+            pres_b=views[7],
+            rep_b=views[8],
+            slot_b=views[9],
+            draft_ids=torch.empty((batch_size, num_spec), dtype=torch.int64, device=device),
+            positions=torch.empty((num_rows,), dtype=pos_dtype, device=device),
+            packed_local=torch.empty((num_rows, k_pad * 2), dtype=torch.int32, device=device),
+            gathered_ws=torch.empty((world_size, num_rows, k_pad * 2), dtype=torch.int32, device=device),
+            out_sample_tokens=torch.empty((num_rows,), dtype=torch.int64, device=device),
+            out_sparse_ids=torch.empty((num_rows, k_pad), dtype=torch.int32, device=device),
+            out_sparse_probs=torch.empty((num_rows, k_pad), dtype=torch.float32, device=device),
+            out_verify_tokens=torch.empty((batch_size, query_width), dtype=torch.int64, device=device),
+            out_bwin=torch.empty((batch_size,), dtype=torch.int64, device=device),
+        )
+
+    def _run_body(
+        self,
+        entry: _SvgEntry,
+        local_logits: torch.Tensor,
+        penalty_table: torch.Tensor | None,
+        batch_size: int,
+        query_width: int,
+        k_pad: int,
+        tp_rank: int,
+        tp_size: int,
+    ) -> bool:
+        num_rows = batch_size * query_width
+        vocab_offset = tp_rank * local_logits.size(1) if tp_size > 1 else 0
+        if penalty_table is not None:
+            ops.deepseek_v41_local_penalty_topk_table_bf16_out(
+                local_logits,
+                vocab_offset,
+                k_pad,
+                penalty_table,
+                entry.slot_b,
+                entry.freq_b,
+                entry.pres_b,
+                entry.rep_b,
+                entry.temps,
+                batch_size,
+                query_width,
+                entry.packed_local,
+            )
+        else:
+            ops.deepseek_v41_local_topk_temp_bf16_out(
+                local_logits, vocab_offset, k_pad, entry.temps, entry.packed_local
+            )
+        if tp_size == 1:
+            gathered_4d = entry.packed_local.view(1, num_rows, k_pad, 2)
+        else:
+            gathered_raw = distributed.try_ipc_allgather(
+                entry.packed_local, output=entry.gathered_ws, world_size=tp_size
+            )
+            if gathered_raw is None:
+                return False
+            gathered_4d = gathered_raw.view(tp_size, num_rows, k_pad, 2)
+        ops.deepseek_v41_merge_topk_topp_sample_philox_out(
+            gathered_4d,
+            entry.top_k,
+            entry.top_p,
+            entry.ds_m,
+            entry.rng_meta,
+            entry.out_sample_tokens,
+            entry.out_sparse_ids,
+            entry.out_sparse_probs,
+        )
+        ops.deepseek_v41_sparse_tree_2b_rejection_verify_philox_out(
+            entry.draft_ids,
+            entry.out_sparse_ids.view(batch_size, query_width, k_pad),
+            entry.out_sparse_probs.view(batch_size, query_width, k_pad),
+            entry.positions,
+            entry.ds_b,
+            entry.rng_meta,
+            entry.out_verify_tokens,
+            entry.out_bwin,
+        )
+        return True
+
+    def run(
+        self,
+        local_logits: torch.Tensor,
+        draft_ids: torch.Tensor,
+        positions: torch.Tensor,
+        sp: object,
+        batch_size: int,
+        query_width: int,
+        max_top_k: int,
+        tp_rank: int,
+        tp_size: int,
+        penalty_table: torch.Tensor | None,
+    ) -> _SvgResult | None:
+        device = local_logits.device
+        if (
+            device.type != "musa"
+            or not hasattr(torch, "musa")
+            or not hasattr(torch.musa, "MUSAGraph")
+            or not (1 <= batch_size <= _MAX_SVG_BATCH)
+            or query_width != _SVG_QUERY_WIDTH
+            or not (1 <= max_top_k <= _MAX_SMALL_TOP_K)
+            or local_logits.dtype != torch.bfloat16
+            or not local_logits.is_contiguous()
+            or draft_ids.ndim != 2
+            or tuple(draft_ids.shape) != (batch_size, query_width - 1)
+            or draft_ids.dtype != torch.int64
+            or positions.numel() != batch_size * query_width
+            or positions.dtype not in (torch.int32, torch.int64)
+        ):
+            return None
+        k_pad = min(_MAX_SMALL_TOP_K, (max_top_k + 1) & ~1)
+        if tp_size * k_pad > _MAX_GATHERED_TOP_K:
+            return None
+        top_k = _opt_tensor(sp, "top_k")
+        top_p = _opt_tensor(sp, "top_p")
+        temps = _opt_tensor(sp, "temperatures")
+        do_sample = _opt_tensor(sp, "do_sample")
+        freq = _opt_tensor(sp, "frequency_penalties")
+        pres = _opt_tensor(sp, "presence_penalties")
+        rep = _opt_tensor(sp, "repetition_penalties")
+        slot_ids = _opt_tensor(sp, "penalty_slot_ids")
+        init_mask = _opt_tensor(sp, "penalty_init_mask")
+        if any(
+            not _ok_device(t, device) for t in (top_k, top_p, temps, do_sample, freq, pres, rep, slot_ids, init_mask)
+        ):
+            return None
+        if slot_ids is not None and (
+            penalty_table is None
+            or penalty_table.ndim != 2
+            or penalty_table.size(1) != local_logits.size(1)
+            or penalty_table.dtype != torch.int16
+            or not penalty_table.is_contiguous()
+            or penalty_table.device != device
+            or slot_ids.numel() < batch_size
+            or slot_ids.dtype != torch.int32
+        ):
+            return None
+
+        seed = self.ensure_seed(device, tp_rank, tp_size)
+        pos_i32 = 1 if positions.dtype == torch.int32 else 0
+        pen_ptr = penalty_table.data_ptr() if penalty_table is not None else 0
+        key: _SvgKey = (batch_size, query_width, k_pad, local_logits.data_ptr(), pos_i32, pen_ptr)
+        entry = self._entries.get(key)
+        if entry is None:
+            if len(self._entries) >= _MAX_SVG_ENTRIES:
+                return None
+            entry = self._allocate_entry(local_logits, batch_size, query_width, k_pad, tp_size, pos_i32)
+            self._entries[key] = entry
+        else:
+            self._entries.move_to_end(key)
+
+        step = self.next_step()
+        pen_max_slots = penalty_table.size(0) if penalty_table is not None else 0
+        ops.deepseek_v41_sample_verify_pack_params(
+            _to_device_nonblocking(top_k, device),
+            _to_device_nonblocking(top_p, device),
+            _to_device_nonblocking(temps, device),
+            _to_device_nonblocking(do_sample, device),
+            _to_device_nonblocking(freq, device),
+            _to_device_nonblocking(pres, device),
+            _to_device_nonblocking(rep, device),
+            _to_device_nonblocking(slot_ids, device),
+            batch_size,
+            query_width,
+            k_pad,
+            pen_max_slots,
+            seed & 0xFFFFFFFF,
+            (seed >> 32) & 0xFFFFFFFF,
+            step & 0xFFFFFFFF,
+            (step >> 32) & 0xFFFFFFFF,
+            0,
+            entry.top_k,
+            entry.top_p,
+            entry.temps,
+            entry.rng_meta,
+            entry.ds_m,
+            entry.ds_b,
+            entry.freq_b,
+            entry.pres_b,
+            entry.rep_b,
+            entry.slot_b,
+        )
+        draft_c = draft_ids.contiguous()
+        entry.draft_ids.copy_(draft_c, non_blocking=draft_c.device != device)
+        pos_c = positions.contiguous()
+        entry.positions.copy_(pos_c, non_blocking=pos_c.device != device)
+
+        if entry.graph is None:
+            try:
+                captured = self._capture(
+                    entry, local_logits, penalty_table, batch_size, query_width, k_pad, tp_rank, tp_size
+                )
+            except BaseException:
+                self._entries.pop(key, None)
+                raise
+            if not captured:
+                self._entries.pop(key, None)
+                return None
+
+        entry.graph.replay()
+        return _SvgResult(entry.out_verify_tokens, entry.out_bwin, entry.slot_b)
+
+    def _capture(
+        self,
+        entry: _SvgEntry,
+        local_logits: torch.Tensor,
+        penalty_table: torch.Tensor | None,
+        batch_size: int,
+        query_width: int,
+        k_pad: int,
+        tp_rank: int,
+        tp_size: int,
+    ) -> bool:
+        import xllm_runtime
+
+        device = local_logits.device
+        dev_idx = device.index if device.index is not None else torch.musa.current_device()
+        caller = torch.musa.current_stream(device)
+        saved_logits = local_logits.clone()
+        caller.synchronize()
+        if self._capture_stream is None:
+            self._capture_stream = torch.musa.Stream(device=device)
+        if self._pool is None:
+            self._pool = torch.musa.graph_pool_handle()
+        cap_stream = self._capture_stream
+        ok = True
+        with torch.musa.device(device), torch.musa.stream(cap_stream), xllm_runtime.DeviceCaptureGuard(dev_idx):
+            try:
+                for _ in range(2):
+                    local_logits.copy_(saved_logits)
+                    if not self._run_body(
+                        entry, local_logits, penalty_table, batch_size, query_width, k_pad, tp_rank, tp_size
+                    ):
+                        ok = False
+                        break
+                    cap_stream.synchronize()
+                if ok:
+                    local_logits.copy_(saved_logits)
+                    cap_stream.synchronize()
+                    graph = torch.musa.MUSAGraph()
+                    with torch.musa.graph(graph, pool=self._pool, stream=cap_stream, capture_error_mode="thread_local"):
+                        ok = self._run_body(
+                            entry, local_logits, penalty_table, batch_size, query_width, k_pad, tp_rank, tp_size
+                        )
+                    cap_stream.synchronize()
+                    if ok:
+                        finalize_fn = getattr(xllm_runtime, "finalize_dsv41_custom_allreduce_graphs", None)
+                        if callable(finalize_fn):
+                            finalize_fn()
+                        entry.graph = graph
+            finally:
+                local_logits.copy_(saved_logits)
+                cap_stream.synchronize()
+        if ok and tp_rank == 0:
+            logger.info(
+                f"DSV4.1 sample verify graph captured: batch={batch_size} q={query_width} k_pad={k_pad} "
+                f"world={tp_size} pen_tbl={int(penalty_table is not None)} entries={len(self._entries)}"
+            )
+        return ok
+
+
+class DeepseekV41SampleVerifyRunner:
+    """Runs DSV4.1 speculative verification and cache commit inside Python forward."""
+
+    def __init__(self) -> None:
+        self._svg = _SampleVerifyGraphCache()
+        self._penalty_table: torch.Tensor | None = None
+        self._next_tokens_pin: torch.Tensor | None = None
+        self._branch_wins_pin: torch.Tensor | None = None
+        self._logged_markers: dict[str, int] = {}
+        self._eager_rng_step = 0
+
+    def _next_eager_step(self) -> int:
+        self._eager_rng_step += 1
+        return self._eager_rng_step
+
+    def reset(self) -> None:
+        """Reset captured SVG graphs while retaining `_penalty_table`.
+
+        Master owns request slot IDs and reinitializes reused slots explicitly via
+        `penalty_init_mask`, so keeping the table avoids dropping active request counts.
+        """
+        self._svg.reset()
+
+    def _log_limited(self, key: str, msg: str, tp_rank: int, limit: int = 4) -> None:
+        if tp_rank != 0:
+            return
+        count = self._logged_markers.get(key, 0)
+        if count < limit:
+            self._logged_markers[key] = count + 1
+            logger.info(msg)
+
+    def _prepare_penalty_table(
+        self,
+        sp: object,
+        batch_size: int,
+        vocab_local: int,
+        vocab_offset: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        if (
+            self._penalty_table is None
+            or self._penalty_table.size(1) != vocab_local
+            or self._penalty_table.device != device
+        ):
+            if self._penalty_table is not None:
+                self._svg.reset()
+            self._penalty_table = torch.zeros(
+                (_PENALTY_TABLE_MAX_SLOTS, vocab_local), dtype=torch.int16, device=device
+            )
+            logger.info(
+                f"DSV4.1 penalty table allocated: slots={_PENALTY_TABLE_MAX_SLOTS} "
+                f"v_local={vocab_local} bytes={_PENALTY_TABLE_MAX_SLOTS * vocab_local * 2}"
+            )
+        slot_ids = _opt_tensor(sp, "penalty_slot_ids")
+        if slot_ids is None or slot_ids.numel() < batch_size:
+            return None
+        slot_slice = slot_ids.narrow(0, 0, batch_size)
+        if slot_slice.device.type == "cpu":
+            min_slot = int(slot_slice.min().item())
+            max_slot = int(slot_slice.max().item())
+            if min_slot < 0 or max_slot >= _PENALTY_TABLE_MAX_SLOTS:
+                raise ValueError(
+                    f"DSV4.1 penalty slot_id out of range [{min_slot}, {max_slot}] "
+                    f"for max_slots={_PENALTY_TABLE_MAX_SLOTS}"
+                )
+        slot_ids_dev = slot_slice.to(device=device, dtype=torch.int32, non_blocking=True).contiguous()
+        init_mask = _opt_tensor(sp, "penalty_init_mask")
+        if init_mask is None:
+            return slot_ids_dev
+        if init_mask.numel() < batch_size or init_mask.dtype != torch.uint8:
+            raise ValueError(
+                f"DSV4.1 penalty_init_mask must be uint8 with at least {batch_size} elements, "
+                f"got dtype={init_mask.dtype} numel={init_mask.numel()}"
+            )
+        init_mask_dev = init_mask.narrow(0, 0, batch_size).to(device=device, non_blocking=True).contiguous()
+        u_ids = _opt_tensor(sp, "unique_token_ids")
+        u_cnts = _opt_tensor(sp, "unique_token_counts")
+        u_lens = _opt_tensor(sp, "unique_token_ids_lens")
+        u_ids_dev = (
+            u_ids.to(device=device, non_blocking=True).contiguous()
+            if (u_ids is not None and u_ids.numel() > 0)
+            else None
+        )
+        u_cnts_dev = (
+            u_cnts.to(device=device, non_blocking=True).contiguous()
+            if (u_ids_dev is not None and u_cnts is not None)
+            else None
+        )
+        u_lens_dev = (
+            u_lens.to(device=device, non_blocking=True).contiguous()
+            if (u_ids_dev is not None and u_lens is not None)
+            else None
+        )
+        ops.deepseek_v41_penalty_table_init_slots(
+            self._penalty_table,
+            slot_ids_dev,
+            init_mask_dev,
+            u_ids_dev,
+            u_cnts_dev,
+            u_lens_dev,
+            batch_size,
+            vocab_offset,
+        )
+        return slot_ids_dev
+
+    def _update_penalty_table_accepted(
+        self,
+        slot_ids_dev: torch.Tensor | None,
+        next_tokens_dev: torch.Tensor,
+        batch_size: int,
+        vocab_offset: int,
+    ) -> None:
+        if (
+            slot_ids_dev is None
+            or self._penalty_table is None
+            or next_tokens_dev.ndim != 2
+            or next_tokens_dev.size(0) != batch_size
+            or next_tokens_dev.dtype != torch.int64
+        ):
+            return
+        ops.deepseek_v41_penalty_table_update_accepted(
+            self._penalty_table,
+            slot_ids_dev,
+            next_tokens_dev.contiguous(),
+            batch_size,
+            next_tokens_dev.size(1),
+            vocab_offset,
+        )
+
+    def _copy_outputs_to_cpu(
+        self,
+        next_tokens_dev: torch.Tensor,
+        branch_wins_dev: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if next_tokens_dev.device.type != "musa":
+            return next_tokens_dev.cpu(), (None if branch_wins_dev is None else branch_wins_dev.cpu())
+        next_elems = next_tokens_dev.numel()
+        if self._next_tokens_pin is None or self._next_tokens_pin.numel() < next_elems:
+            self._next_tokens_pin = torch.empty(
+                (max(256, next_elems),), dtype=torch.int64, device="cpu", pin_memory=True
+            )
+        next_pin_view = self._next_tokens_pin.narrow(0, 0, next_elems).view(next_tokens_dev.shape)
+        next_pin_view.copy_(next_tokens_dev, non_blocking=True)
+        win_pin_view: torch.Tensor | None = None
+        if branch_wins_dev is not None:
+            win_elems = branch_wins_dev.numel()
+            if self._branch_wins_pin is None or self._branch_wins_pin.numel() < win_elems:
+                self._branch_wins_pin = torch.empty(
+                    (max(64, win_elems),), dtype=torch.int64, device="cpu", pin_memory=True
+                )
+            win_pin_view = self._branch_wins_pin.narrow(0, 0, win_elems).view(branch_wins_dev.shape)
+            win_pin_view.copy_(branch_wins_dev, non_blocking=True)
+        torch.musa.current_stream(next_tokens_dev.device).synchronize()
+        return next_pin_view.clone(), (None if win_pin_view is None else win_pin_view.clone())
+
+    def try_verify(
+        self,
+        model: _SampleVerifyTargetModel,
+        raw_output: object,
+        positions: torch.Tensor,
+        state: DeepseekV41AttentionStep | None,
+        *,
+        is_graph_output: bool = False,
+    ) -> V2ModelOutput | None:
+        if state is None or not state.is_spec_verify or state.sampling is None:
+            return None
+        sampling_input = state.sampling
+        draft_ids = _opt_tensor(sampling_input, "verify_draft_token_ids")
+        if draft_ids is None or draft_ids.ndim != 2:
+            return None
+        sp = getattr(sampling_input, "parameters", None)
+        if sp is None:
+            return None
+        batch_size = int(draft_ids.size(0))
+        num_spec = int(draft_ids.size(1))
+        query_width = num_spec + 1
+        if batch_size <= 0 or state.query_lengths != (query_width,) * batch_size:
+            return None
+        total_rows = batch_size * query_width
+        if (
+            draft_ids.dtype != torch.int64
+            or positions.numel() != total_rows
+            or positions.dtype not in (torch.int32, torch.int64)
+        ):
+            return None
+        verify_tree = bool(getattr(sampling_input, "verify_tree", False))
+        if verify_tree != (state.tree is not None):
+            raise RuntimeError(
+                f"dsv41_tree_verify mismatch: verify_tree={verify_tree} state.tree={state.tree is not None}"
+            )
+        is_tree_mode = verify_tree
+
+        hidden: torch.Tensor | None = None
+        aux_hidden: torch.Tensor | None = None
+        precomp_greedy: torch.Tensor | None = None
+        precomp_local: torch.Tensor | None = None
+        if isinstance(raw_output, V2ModelOutput):
+            hidden = raw_output.hidden_states
+            aux_hidden = raw_output.aux_hidden_states
+            precomp_greedy = raw_output.precomputed_greedy_tokens
+            precomp_local = raw_output.precomputed_local_logits
+        elif isinstance(raw_output, tuple) and len(raw_output) == 2:
+            hidden, aux_hidden = raw_output
+        else:
+            return None
+        if hidden is None or aux_hidden is None or aux_hidden.ndim != 2 or aux_hidden.size(0) != total_rows:
+            return None
+
+        tp_rank = int(getattr(model.cfg, "tp_rank", 0))
+        tp_size = int(getattr(model.cfg, "tp_size", 1))
+        device = hidden.device
+
+        sampling_mode = int(getattr(sp, "sampling_mode", _SAMPLING_MODE_GREEDY))
+        logprobs = bool(getattr(sp, "logprobs", False))
+        use_beam_search = bool(getattr(sp, "use_beam_search", False))
+        is_embeddings = bool(getattr(sp, "is_embeddings", False))
+        all_valid_small_topk = bool(getattr(sp, "all_valid_small_topk", False))
+        max_top_k = int(getattr(sp, "max_top_k", -1))
+        top_k = _opt_tensor(sp, "top_k")
+        top_p = _opt_tensor(sp, "top_p")
+        temperatures = _opt_tensor(sp, "temperatures")
+        do_sample = _opt_tensor(sp, "do_sample")
+        freq = _opt_tensor(sp, "frequency_penalties")
+        pres = _opt_tensor(sp, "presence_penalties")
+        rep = _opt_tensor(sp, "repetition_penalties")
+        u_ids = _opt_tensor(sp, "unique_token_ids")
+        u_cnts = _opt_tensor(sp, "unique_token_counts")
+        u_lens = _opt_tensor(sp, "unique_token_ids_lens")
+        slot_ids = _opt_tensor(sp, "penalty_slot_ids")
+        init_mask = _opt_tensor(sp, "penalty_init_mask")
+        filter_mask = _opt_tensor(sp, "filter_mask")
+        filter_bitmask = _opt_tensor(sp, "filter_bitmask")
+        logprob_token_ids = _opt_tensor(sp, "logprob_token_ids")
+
+        use_gpu_penalty_table = (
+            slot_ids is not None
+            and _ok_device(slot_ids, device)
+            and slot_ids.numel() >= batch_size
+            and slot_ids.dtype == torch.int32
+            and _ok_device(init_mask, device)
+            and _ok_device(freq, device)
+            and _ok_device(pres, device)
+            and _ok_device(rep, device)
+        )
+        no_penalties = u_ids is None and freq is None and pres is None and rep is None
+        unsupported_common = (
+            use_beam_search or is_embeddings or filter_mask is not None or filter_bitmask is not None
+        )
+        if unsupported_common or (sampling_mode != _SAMPLING_MODE_GREEDY and logprob_token_ids is not None):
+            if slot_ids is not None:
+                raise RuntimeError(
+                    "V41_PENALTY_TABLE_GATE_MISMATCH: penalty_slot_ids set with unsupported sampling constraint"
+                )
+            return None
+
+        next_tokens_dev: torch.Tensor | None = None
+        branch_wins_dev: torch.Tensor | None = None
+        embeddings: torch.Tensor | None = None
+        out_logprobs: torch.Tensor | None = None
+        out_top_logprobs: torch.Tensor | None = None
+        out_top_tokens: torch.Tensor | None = None
+        slot_ids_dev: torch.Tensor | None = None
+        deferred_emb_copy = False
+        vocab_offset = 0
+
+        if sampling_mode != _SAMPLING_MODE_GREEDY:
+            small_topk_ok = (
+                not logprobs
+                and all_valid_small_topk
+                and 1 <= max_top_k <= _MAX_SMALL_TOP_K
+                and top_k is not None
+                and do_sample is not None
+                and all(_ok_device(t, device) for t in (top_k, top_p, temperatures, do_sample))
+            )
+            if not small_topk_ok:
+                if slot_ids is not None:
+                    raise RuntimeError(
+                        f"V41_PENALTY_TABLE_GATE_MISMATCH: max_top_k={max_top_k} "
+                        f"all_valid_small_topk={all_valid_small_topk} logprobs={logprobs}"
+                    )
+                return None
+
+            if slot_ids is not None and not use_gpu_penalty_table:
+                raise RuntimeError(
+                    "V41_PENALTY_TABLE_GATE_MISMATCH: penalty_slot_ids set but GPU penalty table gate failed"
+                )
+
+            if no_penalties or use_gpu_penalty_table:
+                if precomp_local is not None and precomp_local.ndim == 2 and precomp_local.size(0) == total_rows:
+                    is_static_local = is_graph_output and precomp_local.is_contiguous()
+                    local_logits = precomp_local if is_static_local else precomp_local.contiguous()
+                else:
+                    local_logits = model.project_local_lm_head(hidden).contiguous()
+                    is_static_local = False
+                k_pad = min(_MAX_SMALL_TOP_K, (max_top_k + 1) & ~1)
+                eager_supported = (
+                    query_width == _SVG_QUERY_WIDTH
+                    and tp_size * k_pad <= _MAX_GATHERED_TOP_K
+                    and local_logits.dtype == torch.bfloat16
+                    and device.type in ("musa", "cpu")
+                )
+                if not eager_supported:
+                    if slot_ids is not None:
+                        raise RuntimeError(
+                            f"V41_PENALTY_TABLE_GATE_MISMATCH: unsupported eager verify "
+                            f"(q={query_width} world={tp_size} k_pad={k_pad} "
+                            f"dtype={local_logits.dtype} device={device})"
+                        )
+                    return None
+                vocab_local = int(local_logits.size(1))
+                vocab_offset = tp_rank * vocab_local if tp_size > 1 else 0
+                if use_gpu_penalty_table:
+                    slot_ids_dev = self._prepare_penalty_table(sp, batch_size, vocab_local, vocab_offset, device)
+                svg_out = None
+                if is_static_local and not state.is_graph_warmup:
+                    svg_out = self._svg.run(
+                        local_logits,
+                        draft_ids,
+                        positions,
+                        sp,
+                        batch_size,
+                        query_width,
+                        max_top_k,
+                        tp_rank,
+                        tp_size,
+                        self._penalty_table if use_gpu_penalty_table else None,
+                    )
+                if svg_out is not None:
+                    next_tokens_dev = svg_out.next_tokens
+                    if is_tree_mode:
+                        branch_wins_dev = svg_out.branch_b_wins
+                    if use_gpu_penalty_table:
+                        slot_ids_dev = svg_out.slot_ids_dev
+                    embeddings = _preslice_tp8_verify_embeddings(
+                        aux_hidden,
+                        batch_size,
+                        query_width,
+                        tp_rank,
+                        tp_size,
+                        clone_fallback=False,
+                        allow_preslice=is_tree_mode,
+                    ).contiguous()
+                    deferred_emb_copy = is_tree_mode
+                    self._log_limited(
+                        "svg",
+                        f"DSV4.1 sample verify graph active: batch={batch_size} q={query_width} "
+                        f"max_k={max_top_k} pen_tbl={int(use_gpu_penalty_table)} tree={int(is_tree_mode)}",
+                        tp_rank,
+                    )
+                else:
+                    if use_gpu_penalty_table and self._penalty_table is not None and slot_ids_dev is not None:
+                        packed = torch.empty((total_rows, k_pad * 2), dtype=torch.int32, device=device)
+                        ops.deepseek_v41_local_penalty_topk_table_bf16_out(
+                            local_logits,
+                            vocab_offset,
+                            k_pad,
+                            self._penalty_table,
+                            slot_ids_dev,
+                            _to_device_f32_batch(freq, batch_size, device),
+                            _to_device_f32_batch(pres, batch_size, device),
+                            _to_device_f32_batch(rep, batch_size, device),
+                            _repeat_rows(temperatures, query_width, device),
+                            batch_size,
+                            query_width,
+                            packed,
+                        )
+                    else:
+                        packed = ops.deepseek_v41_local_penalty_topk_bf16(
+                            local_logits,
+                            vocab_offset,
+                            k_pad,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            _repeat_rows(temperatures, query_width, device),
+                        )
+                    if tp_size == 1:
+                        gathered = packed.view(1, total_rows, k_pad, 2)
+                    else:
+                        packed_2d = packed.view(total_rows, k_pad * 2)
+                        gathered_raw = distributed.try_ipc_allgather(packed_2d, world_size=tp_size)
+                        if gathered_raw is None:
+                            gathered_raw = distributed.tp_all_gather(packed_2d, dim=0, world_size=tp_size)
+                        gathered = gathered_raw.view(tp_size, total_rows, k_pad, 2)
+                    seed = self._svg.ensure_seed(device, tp_rank, tp_size) ^ self._next_eager_step()
+                    _, sparse_ids, sparse_probs = ops.deepseek_v41_merge_topk_topp_sample(
+                        gathered,
+                        _repeat_rows(top_k, query_width, device),
+                        _repeat_rows(top_p, query_width, device),
+                        _repeat_rows(do_sample, query_width, device),
+                        None,
+                        _u64_to_i64(seed),
+                    )
+                    embeddings = _preslice_tp8_verify_embeddings(
+                        aux_hidden,
+                        batch_size,
+                        query_width,
+                        tp_rank,
+                        tp_size,
+                        clone_fallback=True,
+                        allow_preslice=is_tree_mode,
+                    )
+                    bwin = torch.zeros((batch_size,), dtype=torch.int64, device=device)
+                    draft_ids_c = draft_ids.contiguous()
+                    positions_c = positions.contiguous()
+                    next_tokens_dev = ops.deepseek_v41_sparse_tree_2b_rejection_verify(
+                        draft_ids_c,
+                        sparse_ids.view(batch_size, query_width, k_pad),
+                        sparse_probs.view(batch_size, query_width, k_pad),
+                        positions_c,
+                        do_sample.to(device=device, non_blocking=True),
+                        None,
+                        None,
+                        bwin,
+                        embeddings,
+                        0,
+                        _u64_to_i64(seed ^ EAGER_SEED_MIX),
+                    )
+                    if is_tree_mode:
+                        branch_wins_dev = bwin
+            else:
+                if any(not _ok_device(t, device) for t in (u_ids, u_cnts, u_lens, freq, pres, rep)):
+                    return None
+                if is_tree_mode and query_width != _SVG_QUERY_WIDTH:
+                    return None
+                fast_out = model.project_fast_topk_sample(
+                    hidden,
+                    max_top_k,
+                    _to_device_contiguous(u_ids, device),
+                    _to_device_contiguous(u_cnts, device),
+                    _to_device_contiguous(u_lens, device),
+                    _to_device_contiguous(freq, device),
+                    _to_device_contiguous(pres, device),
+                    _to_device_contiguous(rep, device),
+                    _to_device_contiguous(temperatures, device),
+                    _to_device_contiguous(top_k, device),
+                    _to_device_contiguous(top_p, device),
+                    _to_device_contiguous(do_sample, device),
+                )
+                if fast_out is None:
+                    return None
+                sample_tokens, sparse_ids, sparse_probs = fast_out
+                sparse_k = int(sparse_ids.size(-1))
+                sparse_ids_3d = sparse_ids.view(batch_size, query_width, sparse_k)
+                sparse_probs_3d = sparse_probs.view(batch_size, query_width, sparse_k)
+                if is_tree_mode:
+                    embeddings = _preslice_tp8_verify_embeddings(
+                        aux_hidden, batch_size, query_width, tp_rank, tp_size
+                    )
+                    bwin = torch.zeros((batch_size,), dtype=torch.int64, device=device)
+                    seed = self._svg.ensure_seed(device, tp_rank, tp_size) ^ self._next_eager_step()
+                    draft_ids_c = draft_ids.contiguous()
+                    positions_c = positions.contiguous()
+                    next_tokens_dev = ops.deepseek_v41_sparse_tree_2b_rejection_verify(
+                        draft_ids_c,
+                        sparse_ids_3d,
+                        sparse_probs_3d,
+                        positions_c,
+                        do_sample.to(device=device, non_blocking=True),
+                        None,
+                        None,
+                        bwin,
+                        embeddings,
+                        0,
+                        _u64_to_i64(seed),
+                    )
+                    branch_wins_dev = bwin
+                else:
+                    bonus_tokens = sample_tokens.view(batch_size, query_width).select(1, num_spec)
+                    u_acc = torch.rand((batch_size, num_spec), dtype=torch.float32, device=device)
+                    u_rec = torch.rand((batch_size, num_spec), dtype=torch.float32, device=device)
+                    next_tokens_dev = ops.deepseek_v41_sparse_rejection_verify(
+                        draft_ids,
+                        sparse_ids_3d,
+                        sparse_probs_3d,
+                        bonus_tokens,
+                        do_sample.to(device=device, non_blocking=True),
+                        u_acc,
+                        u_rec,
+                    )
+                    embeddings = aux_hidden.view(batch_size, query_width, aux_hidden.size(-1))
+        else:
+            if not no_penalties:
+                return None
+            if is_tree_mode:
+                logits_full: torch.Tensor | None = None
+                if not logprobs and precomp_greedy is not None and precomp_greedy.numel() == total_rows:
+                    greedy_tokens = precomp_greedy.reshape(batch_size, query_width)
+                elif not logprobs:
+                    proj = model.project_greedy_tokens(hidden)
+                    if proj is None:
+                        proj = model.compute_logits(hidden, None).argmax(dim=-1).to(torch.int64)
+                    greedy_tokens = proj.reshape(batch_size, query_width)
+                else:
+                    logits_full = model.compute_logits(hidden, None)
+                    greedy_tokens = logits_full.argmax(dim=-1).to(torch.int64).reshape(batch_size, query_width)
+                next_tokens_dev = torch.empty_like(greedy_tokens)
+                branch_wins_dev = torch.empty((batch_size,), dtype=greedy_tokens.dtype, device=greedy_tokens.device)
+                target_rows = torch.empty_like(greedy_tokens)
+                draft_ids_c = draft_ids.contiguous()
+                greedy_tokens_c = greedy_tokens.contiguous()
+                positions_c = positions.contiguous()
+                ops.deepseek_v41_tree_2b_greedy_verify(
+                    draft_ids_c,
+                    greedy_tokens_c,
+                    positions_c,
+                    next_tokens_dev,
+                    branch_wins_dev,
+                    None,
+                    target_rows,
+                )
+                flat_rows = target_rows.flatten()
+                embeddings = _preslice_tp8_verify_embeddings(
+                    aux_hidden, batch_size, query_width, tp_rank, tp_size, flat_rows=flat_rows
+                )
+                if logprobs and logits_full is not None:
+                    log_probs_full = torch.log_softmax(logits_full, dim=-1, dtype=torch.float32)
+                    chosen_lp = log_probs_full.gather(1, greedy_tokens.reshape(-1, 1))
+                    out_logprobs = (
+                        chosen_lp.index_select(0, flat_rows)
+                        .reshape_as(next_tokens_dev)
+                        .masked_fill(next_tokens_dev.lt(0), 0.0)
+                    )
+                    max_top_lp = int(getattr(sp, "max_top_logprobs", 0))
+                    if max_top_lp > 0:
+                        top_vals, top_idx = log_probs_full.topk(max_top_lp, dim=-1)
+                        out_top_logprobs = top_vals.index_select(0, flat_rows).reshape(
+                            batch_size, query_width, max_top_lp
+                        )
+                        out_top_tokens = top_idx.index_select(0, flat_rows).reshape_as(out_top_logprobs)
+            else:
+                if logprobs:
+                    return None
+                if precomp_greedy is not None and precomp_greedy.numel() == total_rows:
+                    greedy_tokens = precomp_greedy.reshape(batch_size, query_width)
+                else:
+                    proj = model.project_greedy_tokens(hidden)
+                    if proj is None:
+                        proj = model.compute_logits(hidden, None).argmax(dim=-1).to(torch.int64)
+                    greedy_tokens = proj.reshape(batch_size, query_width)
+                next_tokens_dev = _greedy_linear_verify(draft_ids, greedy_tokens)
+                embeddings = aux_hidden.view(batch_size, query_width, aux_hidden.size(-1))
+
+        assert next_tokens_dev is not None
+        self._update_penalty_table_accepted(slot_ids_dev, next_tokens_dev, batch_size, vocab_offset)
+        next_tokens_cpu, branch_wins_cpu = self._copy_outputs_to_cpu(next_tokens_dev, branch_wins_dev)
+        if is_tree_mode and branch_wins_cpu is not None and branch_wins_dev is not None:
+            if not state.is_graph_warmup and deferred_emb_copy and embeddings is not None:
+                if any(int(val) >= 2 for val in branch_wins_cpu.tolist()):
+                    embeddings = embeddings.contiguous()
+                    ops.deepseek_v41_apply_tree_2b_emb_copy(embeddings, branch_wins_dev, query_width)
+            if state.tree is not None:
+                model.finish_dsv41_tree_verify(state.tree.journal.request_ids, next_tokens_cpu, branch_wins_cpu)
+        elif not state.is_graph_warmup and state.verify is not None:
+            model.finish_target_verify(state.verify.request_ids, next_tokens_cpu)
+
+        return V2ModelOutput(
+            hidden_states=hidden,
+            aux_hidden_states=aux_hidden,
+            verified_next_tokens=next_tokens_cpu,
+            verified_embeddings=embeddings,
+            verified_logprobs=out_logprobs,
+            verified_top_logprobs=out_top_logprobs,
+            verified_top_tokens=out_top_tokens,
+        )

@@ -153,7 +153,29 @@ void register_xllm_runtime_module(py::module_& m) {
       .def_readwrite("sample_idxes", &SamplingParameters::sample_idxes)
       .def_readwrite("logprobs", &SamplingParameters::logprobs)
       .def_readwrite("max_top_logprobs", &SamplingParameters::max_top_logprobs)
-      .def_readwrite("use_beam_search", &SamplingParameters::use_beam_search);
+      .def_readwrite("use_beam_search", &SamplingParameters::use_beam_search)
+      .def_readonly("top_k", &SamplingParameters::top_k)
+      .def_readonly("top_p", &SamplingParameters::top_p)
+      .def_readonly("all_valid_small_topk",
+                    &SamplingParameters::all_valid_small_topk)
+      .def_readonly("max_top_k", &SamplingParameters::max_top_k)
+      .def_readonly("frequency_penalties",
+                    &SamplingParameters::frequency_penalties)
+      .def_readonly("presence_penalties",
+                    &SamplingParameters::presence_penalties)
+      .def_readonly("repetition_penalties",
+                    &SamplingParameters::repetition_penalties)
+      .def_readonly("unique_token_ids", &SamplingParameters::unique_token_ids)
+      .def_readonly("unique_token_counts",
+                    &SamplingParameters::unique_token_counts)
+      .def_readonly("unique_token_ids_lens",
+                    &SamplingParameters::unique_token_ids_lens)
+      .def_readonly("penalty_slot_ids", &SamplingParameters::penalty_slot_ids)
+      .def_readonly("penalty_init_mask", &SamplingParameters::penalty_init_mask)
+      .def_readonly("filter_mask", &SamplingParameters::filter_mask)
+      .def_readonly("filter_bitmask", &SamplingParameters::filter_bitmask)
+      .def_readonly("logprob_token_ids", &SamplingParameters::logprob_token_ids)
+      .def_readonly("is_embeddings", &SamplingParameters::is_embeddings);
   py::class_<ModelSamplingInput, std::shared_ptr<ModelSamplingInput>>(
       m, "ModelSamplingInput")
       .def(py::init<const ModelSamplingInput&>())
@@ -167,6 +189,9 @@ void register_xllm_runtime_module(py::module_& m) {
                     &ModelSamplingInput::allow_tree_proposal)
       .def_readonly(/*name=*/"enable_probabilistic_draft",
                     &ModelSamplingInput::enable_probabilistic_draft)
+      .def_readonly(/*name=*/"verify_draft_token_ids",
+                    &ModelSamplingInput::verify_draft_token_ids)
+      .def_readonly(/*name=*/"verify_tree", &ModelSamplingInput::verify_tree)
       .def_property_readonly("is_unconstrained_greedy",
                              &is_unconstrained_greedy);
   m.def("sampling_parameters_to",
@@ -362,15 +387,28 @@ void register_xllm_runtime_module(py::module_& m) {
         py_causal_lm->dsv41_allreduce_tp(input);
     return reduced.has_value() ? py::cast(*reduced) : py::none();
   });
-  m.def("dsv41_allgather", [](torch::Tensor input) -> py::object {
-    PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
-    if (py_causal_lm == nullptr) {
-      return py::none();
-    }
-    std::optional<torch::Tensor> gathered =
-        py_causal_lm->dsv41_allgather(input);
-    return gathered.has_value() ? py::cast(*gathered) : py::none();
-  });
+  m.def(
+      "dsv41_allgather",
+      [](torch::Tensor input,
+         std::optional<torch::Tensor> output) -> py::object {
+        PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+        if (py_causal_lm == nullptr) {
+          return py::none();
+        }
+        if (output.has_value()) {
+          CHECK(output->defined() && output->is_contiguous() &&
+                output->device() == input.device() &&
+                output->scalar_type() == input.scalar_type() &&
+                !output->is_alias_of(input))
+              << "dsv41_allgather explicit output must be a distinct "
+                 "contiguous tensor matching input device and dtype";
+        }
+        std::optional<torch::Tensor> gathered =
+            py_causal_lm->dsv41_allgather(input, output);
+        return gathered.has_value() ? py::cast(*gathered) : py::none();
+      },
+      py::arg("input"),
+      py::arg("output") = std::nullopt);
   m.def("finalize_dsv41_custom_allreduce_graphs",
         &finalize_dsv41_custom_allreduce_graphs,
         py::call_guard<py::gil_scoped_release>());
