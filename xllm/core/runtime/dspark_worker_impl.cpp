@@ -251,8 +251,14 @@ ForwardOutput DSparkWorkerImpl::execute_draft_query(
         CHECK(compute_stream_->wait_event(
             validate_input->runtime_.metadata_ready_event));
       }
-      torch::Tensor src = draft_output->draft_verify_positions.to(
-          validate_input->positions.options());
+      const torch::Tensor src =
+          (draft_output->draft_verify_positions.scalar_type() ==
+               validate_input->positions.scalar_type() &&
+           draft_output->draft_verify_positions.device() ==
+               validate_input->positions.device())
+              ? draft_output->draft_verify_positions
+              : draft_output->draft_verify_positions.to(
+                    validate_input->positions.options());
       CHECK_EQ(validate_input->positions.numel(), src.numel())
           << "DSpark verify position length mismatch.";
       validate_input->positions.copy_(src, /*non_blocking=*/true);
@@ -366,15 +372,30 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
   consumed_context_tensors_.clear();
   if (Platform::is_musa() && !device_.unwrap().is_cpu()) {
     constexpr int64_t kLowMemThresholdBytes = static_cast<int64_t>(4608) << 20;
-    device_.set_device();
-    const int64_t free_bytes = device_.free_memory();
-    if (free_bytes >= 0 && free_bytes < kLowMemThresholdBytes) {
-      Device::empty_cache(device_.index());
-      const int64_t free_after_bytes = device_.free_memory();
-      LOG_FIRST_N(INFO, 16)
-          << "DSV4.1 prefill low-memory cache release: free_before_mb="
-          << (free_bytes >> 20) << " free_after_mb=" << (free_after_bytes >> 20)
-          << " threshold_mb=4608";
+    // Switch to per-step checks once free memory enters the 2x watch band so
+    // consecutive small prefills cannot drop below kLowMemThresholdBytes blind.
+    constexpr int64_t kLowMemWatchBytes = kLowMemThresholdBytes * 2;
+    constexpr int64_t kWidePrefillTokens = 1024;
+    constexpr uint64_t kMemCheckStrideMask = 7;
+    const int64_t num_tokens =
+        input.token_ids.defined() ? input.token_ids.numel() : int64_t{0};
+    if (num_tokens >= kWidePrefillTokens || prefill_low_mem_watch_ ||
+        (prefill_mem_check_step_++ & kMemCheckStrideMask) == 0) {
+      device_.set_device();
+      const int64_t free_bytes = device_.free_memory();
+      prefill_low_mem_watch_ =
+          (free_bytes >= 0 && free_bytes < kLowMemWatchBytes);
+      if (free_bytes >= 0 && free_bytes < kLowMemThresholdBytes) {
+        Device::empty_cache(device_.index());
+        const int64_t free_after_bytes = device_.free_memory();
+        prefill_low_mem_watch_ =
+            (free_after_bytes >= 0 && free_after_bytes < kLowMemWatchBytes);
+        LOG_FIRST_N(INFO, 16)
+            << "DSV4.1 prefill low-memory cache release: free_before_mb="
+            << (free_bytes >> 20)
+            << " free_after_mb=" << (free_after_bytes >> 20)
+            << " threshold_mb=" << (kLowMemThresholdBytes >> 20);
+      }
     }
   }
   return output;

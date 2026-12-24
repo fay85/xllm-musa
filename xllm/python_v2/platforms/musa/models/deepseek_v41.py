@@ -482,6 +482,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             if "MK_LATE_L39_LAST1" not in _LOGGED_OVERLAP_MARKERS:
                 _LOGGED_OVERLAP_MARKERS.add("MK_LATE_L39_LAST1")
                 logger.info(f"V41_PY_MK_LATE_L39_LAST1_ACTIVE orig_rows={orig_rows}")
+        ffn_local_fp8: torch.Tensor | None = None
+        ffn_local_fp8_scale: float | None = None
         if try_fuse_attn:
             fused_mid = fused_attn_ar_mhc_post_norm(
                 attended, hidden, attn_post, attn_comb, attn_pre, self.ffn_norm.weight, self.ffn_norm.eps
@@ -501,7 +503,29 @@ class DeepseekV41DecoderLayer(nn.Module):
             )
         else:
             hidden = self._post(attended, hidden, attn_post, attn_comb, state.shard is not None)
-            ffn_input = self.ffn_norm(_collapse_hc(hidden, attn_pre))
+            collapsed = _collapse_hc(hidden, attn_pre)
+            can_fuse_norm_fp8 = (
+                state.shard is not None
+                and collapsed.ndim == 2
+                and collapsed.size(0) > 0
+                and collapsed.dtype == torch.bfloat16
+                and self.ffn_norm.weight.dtype == torch.bfloat16
+                and (collapsed.size(1) % 8) == 0
+                and collapsed.size(1) <= 32768
+                and hasattr(torch.ops.xllm_ops, "rms_norm_quant_fp8_static")
+            )
+            fp8_scale_fn = getattr(self.moe, "partitioned_prefill_fp8_scale", None) if can_fuse_norm_fp8 else None
+            fp8_scale = fp8_scale_fn(state.shard, hidden.device) if fp8_scale_fn is not None else None
+            if fp8_scale is not None:
+                collapsed_c = collapsed if collapsed.is_contiguous() else collapsed.contiguous()
+                ffn_input = torch.empty_like(collapsed_c)
+                ffn_local_fp8 = torch.empty(collapsed_c.shape, dtype=torch.uint8, device=collapsed_c.device)
+                ffn_local_fp8_scale = fp8_scale
+                ops.rms_norm_quant_fp8_static(
+                    ffn_input, ffn_local_fp8, collapsed_c, self.ffn_norm.weight, self.ffn_norm.eps, fp8_scale
+                )
+            else:
+                ffn_input = self.ffn_norm(collapsed)
         ffn_meta_joined = True
         ffn_meta_join_ctx: tuple[object, object] | None = None
         if (
@@ -584,6 +608,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             shard=state.shard,
             is_spec_verify=state.is_spec_verify,
             full_prefill_window=full_window,
+            local_fp8=ffn_local_fp8,
+            local_fp8_scale=ffn_local_fp8_scale,
         )
         _join_ffn_meta()
         if full_window and next_norm_spec is not None and not last_row_only and selected_rows is None:
@@ -656,6 +682,10 @@ class DeepseekV41Model(nn.Module):
         self._zerocopy_prefill_tail = device.type == "musa"
         self._mk_late_l39_last1 = True
         self._mk_late_cross_layer_norm = True
+        self._capture_layer_set = frozenset(cfg.layers_to_capture)
+        self._engram_layer_set = frozenset(cfg.engram_layer_ids)
+        self._last_layer_idx = len(self.layers) - 1
+        self._has_init_mhc_hidden_pre = hasattr(torch.ops.xllm_ops, "deepseek_v41_draft_init_mhc_hidden_pre")
 
     def finish_target_verify(self, request_ids: Sequence[str], accepted: torch.Tensor) -> None:
         pending = self._pending_verify
@@ -725,7 +755,7 @@ class DeepseekV41Model(nn.Module):
             and embedding.dtype == torch.bfloat16
             and self.cfg.hc_mult == 4
             and (embedding.size(1) % 8) == 0
-            and hasattr(torch.ops.xllm_ops, "deepseek_v41_draft_init_mhc_hidden_pre")
+            and getattr(self, "_has_init_mhc_hidden_pre", False)
         ):
             hidden, carried_pre = ops.deepseek_v41_draft_init_mhc_hidden_pre(embedding)
         else:
@@ -740,6 +770,16 @@ class DeepseekV41Model(nn.Module):
         carried_norm: torch.Tensor | None = None
         l39_orig_rows = 0
         l39_row_idx: torch.Tensor | None = None
+        capture_set = getattr(self, "_capture_layer_set", None)
+        if capture_set is None:
+            capture_set = frozenset(self.cfg.layers_to_capture)
+        engram_set = getattr(self, "_engram_layer_set", None)
+        if engram_set is None:
+            engram_set = frozenset(self.cfg.engram_layer_ids)
+        last_layer_idx = getattr(self, "_last_layer_idx", len(self.layers) - 1)
+        mk_late_cross_layer_norm = getattr(self, "_mk_late_cross_layer_norm", False)
+        mk_late_l39_last1 = getattr(self, "_mk_late_l39_last1", False)
+        builtin_forward_layer = DeepseekV41DecoderLayer._forward_layer
         try:
             for index, layer in enumerate(self.layers):
                 if index == self._partition_end and index != self._replay_layer and state.shard is not None:
@@ -763,7 +803,7 @@ class DeepseekV41Model(nn.Module):
                                 f"V41_PY_CACHE_ONLY_EARLY_EXIT_ACTIVE rows={input_ids.numel()} completed_layers={index}"
                             )
                         empty_out = hidden.new_empty((0, self.cfg.hidden_size))
-                        if self.cfg.layers_to_capture:
+                        if capture_set:
                             empty_aux = hidden.new_empty(
                                 (0, self.cfg.hidden_size * len(self.cfg.layers_to_capture))
                             )
@@ -800,7 +840,7 @@ class DeepseekV41Model(nn.Module):
                             if (tail_positions.dtype == torch.int64 and tail_positions.is_contiguous())
                             else tail_positions.to(dtype=torch.int64).contiguous()
                         )
-                if index in self.cfg.layers_to_capture:
+                if index in capture_set:
                     # DSpark's configured layer IDs refer to the residual entering each layer.
                     values = hidden.mean(dim=1)
                     captured[index] = values if state.shard is None else state.shard.gather(values)
@@ -818,50 +858,50 @@ class DeepseekV41Model(nn.Module):
                     injection = self.engram._injections[self.engram._layer_index[index]]
                     hidden = injection(hidden, prepared.rows[index], prepared.active)
                     carried_norm = None
-                elif self.engram is not None and engram_step is not None and index in self.cfg.engram_layer_ids:
+                elif self.engram is not None and engram_step is not None and index in engram_set:
                     inject = self.engram.inject if state.shard is None else self.engram.inject_partitioned
                     hidden = inject(index, hidden, engram_step)
                     carried_norm = None
                 next_norm_spec: tuple[torch.Tensor, float] | None = None
-                if state.shard is None and (
-                    state.is_spec_verify or getattr(self, "_mk_late_cross_layer_norm", False)
-                ):
-                    if index + 1 < len(self.layers):
-                        if (index + 1) not in self.cfg.engram_layer_ids:
+                if state.shard is None and (state.is_spec_verify or mk_late_cross_layer_norm):
+                    if index < last_layer_idx:
+                        if (index + 1) not in engram_set:
                             next_layer = self.layers[index + 1]
                             next_norm_spec = (next_layer.input_norm.weight, next_layer.input_norm.eps)
                     else:
                         next_norm_spec = (self.norm.weight, self.norm.eps)
                 rope = rope_tables[int(layer.attention.compress_ratio > 0)]
-                l39_selected_ok = True
-                selected_idxes = getattr(state, "selected_token_idxes", None)
-                if selected_idxes is not None:
-                    if selected_idxes.device.type != "cpu" or selected_idxes.ndim != 1:
-                        l39_selected_ok = False
-                    else:
-                        expected_ends: list[int] = []
-                        cursor = 0
-                        for ql in state.query_lengths:
-                            cursor += ql
-                            expected_ends.append(cursor - 1)
-                        l39_selected_ok = selected_idxes.tolist() == expected_ends
-                l39_can_slice = (
-                    index == len(self.layers) - 1
-                    and getattr(self, "_mk_late_l39_last1", False)
+                l39_last1 = False
+                l39_multi = False
+                if (
+                    index == last_layer_idx
+                    and mk_late_l39_last1
                     and not state.is_spec_verify
                     and state.shard is None
-                    and l39_selected_ok
                     and len(state.query_lengths) >= 1
                     and all(ql > 0 for ql in state.query_lengths)
                     and sum(state.query_lengths) == hidden.size(0)
                     and hidden.size(0) > len(state.query_lengths)
-                )
-                l39_last1 = l39_can_slice and len(state.query_lengths) == 1
-                l39_multi = l39_can_slice and len(state.query_lengths) > 1
+                ):
+                    l39_selected_ok = True
+                    selected_idxes = getattr(state, "selected_token_idxes", None)
+                    if selected_idxes is not None:
+                        if selected_idxes.device.type != "cpu" or selected_idxes.ndim != 1:
+                            l39_selected_ok = False
+                        else:
+                            expected_ends: list[int] = []
+                            cursor = 0
+                            for ql in state.query_lengths:
+                                cursor += ql
+                                expected_ends.append(cursor - 1)
+                            l39_selected_ok = selected_idxes.tolist() == expected_ends
+                    if l39_selected_ok:
+                        l39_last1 = len(state.query_lengths) == 1
+                        l39_multi = not l39_last1
                 forward_layer = getattr(layer, "_forward_layer", None)
                 uses_builtin_layer_event = (
                     type(layer) is DeepseekV41DecoderLayer
-                    and getattr(forward_layer, "__func__", None) is DeepseekV41DecoderLayer._forward_layer
+                    and getattr(forward_layer, "__func__", None) is builtin_forward_layer
                 )
                 forward_layer_kwargs = {"record_after_attn": True} if uses_builtin_layer_event else {}
                 if l39_last1:

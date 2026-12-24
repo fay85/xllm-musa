@@ -872,3 +872,136 @@ def test_dsv41_delayed_emb_copy_matches_inplace_and_decodes_wide_tree() -> None:
     torch.testing.assert_close(bw_delayed, bw_inplace)
     torch.testing.assert_close(out_delayed, out_inplace)
     torch.testing.assert_close(emb_delayed, emb_inplace)
+
+
+def test_dspark_draft_stage_ring_wrap_reset_and_device_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.pipelines.dspark_pipeline import DsparkExecutionPipeline
+
+    events: list[object] = []
+    copy_log: list[str] = []
+    inject_fail = {"mode": False, "event_create": False}
+
+    class _FakeEvent:
+        def __init__(self, device: object = None) -> None:
+            if inject_fail["event_create"]:
+                raise RuntimeError("injected event creation failure")
+            self.device = device
+            self.sync_calls = 0
+            self.record_calls = 0
+            self.recorded_devices: list[object] = []
+            events.append(self)
+
+        def record(self, stream: object = None) -> None:
+            self.record_calls += 1
+            self.recorded_devices.append(stream)
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+
+    class _FakeMusa:
+        @staticmethod
+        def Event(device: object = None) -> _FakeEvent:
+            return _FakeEvent(device=device)
+
+        @staticmethod
+        def current_stream(device: object) -> object:
+            return device
+
+        @staticmethod
+        def device(_device: object) -> object:
+            return nullcontext()
+
+    class _FakeBuf:
+        def __init__(self, device: object, kind: str, slot_ref: dict[str, int]) -> None:
+            self.device = device
+            self.kind = kind
+            self.slot_ref = slot_ref
+
+        def numel(self) -> int:
+            return 256
+
+        def __getitem__(self, _idx: slice) -> _FakeBuf:
+            return self
+
+        def view(self, *_args: object) -> _FakeBuf:
+            return self
+
+        def copy_(self, _src: object, non_blocking: bool = False) -> None:
+            copy_log.append(f"{self.kind}:{non_blocking}")
+            if self.kind == "mode_dev" and inject_fail["mode"]:
+                raise RuntimeError("injected mode H2D failure")
+
+    orig_empty = torch.empty
+
+    def _fake_empty(*args: object, **kwargs: object) -> object:
+        dev = kwargs.get("device")
+        if hasattr(dev, "type") and dev.type == "musa":
+            return _FakeBuf(dev, "dev", {})
+        if kwargs.get("pin_memory"):
+            kwargs = {**kwargs, "pin_memory": False}
+        return orig_empty(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(torch, "musa", _FakeMusa(), raising=False)
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+
+    dev0 = SimpleNamespace(type="musa", index=0)
+    dev1 = SimpleNamespace(type="musa", index=1)
+    stage = DsparkDraftStage(SimpleNamespace(draft_query_width=5))  # type: ignore[arg-type]
+    for s in range(8):
+        stage._skip_dev_ring[s] = _FakeBuf(dev0, "skip_dev", {})  # type: ignore[assignment]
+        stage._merge_dev_tokens_ring[s] = _FakeBuf(dev0, "suf_dev", {})  # type: ignore[assignment]
+        stage._merge_dev_mode_ring[s] = _FakeBuf(dev0, "mode_dev", {})  # type: ignore[assignment]
+
+    # 1) Cold event creation failure must abort before emitting non_blocking H2D copy.
+    inject_fail["event_create"] = True
+    copy_log.clear()
+    with pytest.raises(RuntimeError, match="injected event creation failure"):
+        stage._stage_full_suffix_tokens([1, 2, 3, 4, 5], 5, 1, 5, dev0)  # type: ignore[arg-type]
+    assert all(not entry.endswith(":True") for entry in copy_log)
+    inject_fail["event_create"] = False
+
+    # 2) Wrap around 9 steps on _stage_full_suffix_tokens: slot 0 syncs prior event on step 9.
+    stage._skip_seq = 0
+    for _ in range(9):
+        stage._stage_full_suffix_tokens([1, 2, 3, 4, 5], 5, 1, 5, dev0)  # type: ignore[arg-type]
+    ev_slot0 = events[0]
+    assert ev_slot0.sync_calls == 1
+    assert ev_slot0.record_calls == 2
+
+    # 3) Switching dev0 -> dev1 on slot 1 rebuilds dev_buf and creates a NEW dev1 event.
+    old_slot1_ev = events[1]
+    stage._skip_seq = 1
+    stage._stage_full_suffix_tokens([1, 2, 3, 4, 5], 5, 1, 5, dev1)  # type: ignore[arg-type]
+    assert old_slot1_ev.sync_calls == 1
+    assert old_slot1_ev.record_calls == 1
+    new_slot1_ev = stage._skip_events[1]
+    assert new_slot1_ev is not old_slot1_ev
+    assert new_slot1_ev.device == dev1
+    assert new_slot1_ev.recorded_devices == [dev1]
+
+    # 4) Exception on mode_dev.copy_ after suf_dev.copy_ still records event in finally.
+    inject_fail["mode"] = True
+    with pytest.raises(RuntimeError, match="injected mode H2D failure"):
+        stage._stage_partial_suffix([1, 2, -1, -1, -1], [2], 5, 1, 5, dev0)  # type: ignore[arg-type]
+    inject_fail["mode"] = False
+    merge_ev = stage._merge_events[0]
+    assert merge_ev is not None
+    assert merge_ev.record_calls == 1
+
+    # 5) DsparkExecutionPipeline.reset_graphs() calls both stage.reset() and runner.reset_graphs().
+    runner_reset_calls: list[int] = []
+    pipe = object.__new__(DsparkExecutionPipeline)
+    pipe._draft_stage = stage
+    pipe._runners = [SimpleNamespace(reset_graphs=lambda: runner_reset_calls.append(1))]
+    pipe.reset_graphs()
+    assert runner_reset_calls == [1]
+    assert merge_ev.sync_calls == 1
+    assert all(e is None for e in stage._skip_events)
+    assert all(e is None for e in stage._merge_events)
+    assert all(d is None for d in stage._skip_event_devices)
+    assert all(d is None for d in stage._merge_event_devices)

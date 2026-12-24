@@ -165,7 +165,19 @@ __all__ = [
     "deepseek_v41_merge_topk_topp_sample_philox_out",
     "deepseek_v41_sparse_tree_2b_rejection_verify_philox_out",
     "deepseek_v41_apply_tree_2b_emb_copy",
+    "rms_norm_quant_fp8_static",
 ]
+
+
+def rms_norm_quant_fp8_static(
+    output: torch.Tensor,
+    fp8_output: torch.Tensor,
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    scale: float,
+) -> None:
+    torch.ops.xllm_ops.rms_norm_quant_fp8_static(output, fp8_output, input, weight, eps, scale)
 
 
 def deepseek_v41_bf16_add_fp32_inplace(dst: torch.Tensor, addend: torch.Tensor) -> torch.Tensor:

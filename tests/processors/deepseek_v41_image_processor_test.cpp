@@ -154,7 +154,11 @@ TEST(DeepseekV41ImageProcessorTest, PatchAlignedSquareKeepsGridAndShape) {
   EXPECT_EQ(out.pixel_values.size(1), 3);
   EXPECT_EQ(out.pixel_values.size(2), kPatch);
   EXPECT_EQ(out.pixel_values.size(3), kPatch);
+#if defined(USE_MUSA)
+  EXPECT_EQ(out.pixel_values.scalar_type(), torch::kUInt8);
+#else
   EXPECT_EQ(out.pixel_values.scalar_type(), torch::kBFloat16);
+#endif
 }
 
 TEST(DeepseekV41ImageProcessorTest, UpscalesToNextPatchMultiple) {
@@ -181,13 +185,114 @@ TEST(DeepseekV41ImageProcessorTest, PadsWithGreyAndCentersContent) {
   const double grey = normalize(127.0);
   // First patch: top row is padding, the row below is the (white) content.
   for (int64_t c = 0; c < 3; ++c) {
+#if defined(USE_MUSA)
+    EXPECT_EQ(out.pixel_values[0][c][0][0].item<uint8_t>(), 127);
+    EXPECT_EQ(out.pixel_values[0][c][1][0].item<uint8_t>(), 255);
+#else
     EXPECT_NEAR(out.pixel_values[0][c][0][0].item<float>(), grey, 2e-3);
     EXPECT_NEAR(out.pixel_values[0][c][1][0].item<float>(), 1.0, 2e-3);
+#endif
   }
   // Last patch: final row is padding again.
   for (int64_t c = 0; c < 3; ++c) {
+#if defined(USE_MUSA)
+    EXPECT_EQ(out.pixel_values[2][c][kPatch - 1][0].item<uint8_t>(), 127);
+#else
     EXPECT_NEAR(
         out.pixel_values[2][c][kPatch - 1][0].item<float>(), grey, 2e-3);
+#endif
+  }
+}
+
+TEST(DeepseekV41ImageProcessorTest, CopiesInteriorPatchAndPadsHorizontally) {
+  ModelArgs args;
+  const DeepseekV41ImageProcessor processor(args);
+  // 40x14 -> 42x14 (top=1, left=0): patch 1 hits the interior memcpy path.
+  const ImageOut vert = process_one(processor, ramp(40, 14));
+  ASSERT_EQ(vert.pixel_values.size(0), 3);
+  for (int64_t py = 0; py < 3; ++py) {
+    for (int64_t dy = 0; dy < kPatch; ++dy) {
+      const int64_t sy = py * kPatch + dy - 1;
+      for (int64_t dx = 0; dx < kPatch; ++dx) {
+        const uint8_t expected = (sy >= 0 && sy < 40)
+                                     ? static_cast<uint8_t>((sy * 2 + dx) % 256)
+                                     : uint8_t{127};
+#if defined(USE_MUSA)
+        EXPECT_EQ(vert.pixel_values[py][0][dy][dx].item<uint8_t>(), expected)
+            << "vert py=" << py << " dy=" << dy << " dx=" << dx;
+#else
+        EXPECT_NEAR(vert.pixel_values[py][0][dy][dx].item<float>(),
+                    normalize(static_cast<double>(expected)),
+                    2e-3)
+            << "vert py=" << py << " dy=" << dy << " dx=" << dx;
+#endif
+      }
+    }
+  }
+
+  // 42x12 -> 42x14 (top=0, left=1): every patch has 1-px grey left/right pad.
+  const ImageOut horiz = process_one(processor, ramp(42, 12));
+  ASSERT_EQ(horiz.pixel_values.size(0), 3);
+  for (int64_t py = 0; py < 3; ++py) {
+    for (int64_t dy = 0; dy < kPatch; ++dy) {
+      const int64_t sy = py * kPatch + dy;
+      for (int64_t dx = 0; dx < kPatch; ++dx) {
+        const int64_t sx = dx - 1;
+        const uint8_t expected = (sx >= 0 && sx < 12)
+                                     ? static_cast<uint8_t>((sy * 2 + sx) % 256)
+                                     : uint8_t{127};
+#if defined(USE_MUSA)
+        EXPECT_EQ(horiz.pixel_values[py][0][dy][dx].item<uint8_t>(), expected)
+            << "horiz py=" << py << " dy=" << dy << " dx=" << dx;
+#else
+        EXPECT_NEAR(horiz.pixel_values[py][0][dy][dx].item<float>(),
+                    normalize(static_cast<double>(expected)),
+                    2e-3)
+            << "horiz py=" << py << " dy=" << dy << " dx=" << dx;
+#endif
+      }
+    }
+  }
+
+  // 14x25 -> 14x28 (n_vit_w=2, top=0, left=1, right=2): exercises x0 - left
+  // != 0 on patch 1, asymmetric horizontal padding, and distinct channel
+  // strides.
+  torch::Tensor multi_col =
+      torch::empty({3, 14, 25}, torch::dtype(torch::kFloat32));
+  for (int64_t c = 0; c < 3; ++c) {
+    for (int64_t sy = 0; sy < 14; ++sy) {
+      for (int64_t sx = 0; sx < 25; ++sx) {
+        multi_col[c][sy][sx] =
+            static_cast<double>((c * 71 + sy * 5 + sx) % 256);
+      }
+    }
+  }
+  const ImageOut asym = process_one(processor, multi_col);
+  ASSERT_EQ(n_vit_h(asym), 1);
+  ASSERT_EQ(n_vit_w(asym), 2);
+  ASSERT_EQ(asym.pixel_values.size(0), 2);
+  for (int64_t px = 0; px < 2; ++px) {
+    const int64_t x0 = px * kPatch;
+    for (int64_t c = 0; c < 3; ++c) {
+      for (int64_t dy = 0; dy < kPatch; ++dy) {
+        for (int64_t dx = 0; dx < kPatch; ++dx) {
+          const int64_t sx = x0 + dx - 1;
+          const uint8_t expected =
+              (sx >= 0 && sx < 25)
+                  ? static_cast<uint8_t>((c * 71 + dy * 5 + sx) % 256)
+                  : uint8_t{127};
+#if defined(USE_MUSA)
+          EXPECT_EQ(asym.pixel_values[px][c][dy][dx].item<uint8_t>(), expected)
+              << "asym px=" << px << " c=" << c << " dy=" << dy << " dx=" << dx;
+#else
+          EXPECT_NEAR(asym.pixel_values[px][c][dy][dx].item<float>(),
+                      normalize(static_cast<double>(expected)),
+                      2e-3)
+              << "asym px=" << px << " c=" << c << " dy=" << dy << " dx=" << dx;
+#endif
+        }
+      }
+    }
   }
 }
 
@@ -199,9 +304,15 @@ TEST(DeepseekV41ImageProcessorTest, AcceptsUint8InputDirectly) {
   auto grey = torch::full({3, 28, 28}, 127, torch::dtype(torch::kUInt8));
   const ImageOut out = process_one(processor, grey);
   ASSERT_TRUE(out.pixel_values.defined());
+#if defined(USE_MUSA)
+  EXPECT_EQ(out.pixel_values.dtype(), torch::kUInt8);
+  EXPECT_EQ(out.pixel_values.min().item<uint8_t>(), 127);
+  EXPECT_EQ(out.pixel_values.max().item<uint8_t>(), 127);
+#else
   EXPECT_EQ(out.pixel_values.dtype(), torch::kBFloat16);
   EXPECT_NEAR(out.pixel_values.min().item<float>(), normalize(127.0), 2e-3);
   EXPECT_NEAR(out.pixel_values.max().item<float>(), normalize(127.0), 2e-3);
+#endif
 }
 
 TEST(DeepseekV41ImageProcessorTest, PatchOrderIsRowMajorOverGrid) {
@@ -212,6 +323,14 @@ TEST(DeepseekV41ImageProcessorTest, PatchOrderIsRowMajorOverGrid) {
   ASSERT_EQ(out.pixel_values.size(0), 4);  // 2x2 grid
   // Patch index = ih * n_vit_w + iw; each patch's [0][0] is its top-left
   // canvas pixel.
+#if defined(USE_MUSA)
+  EXPECT_EQ(out.pixel_values[0][0][0][0].item<uint8_t>(), 0);
+  EXPECT_EQ(out.pixel_values[1][0][0][0].item<uint8_t>(), 14);
+  EXPECT_EQ(out.pixel_values[2][0][0][0].item<uint8_t>(), 28);
+  // Bottom-right pixel of the last patch.
+  EXPECT_EQ(out.pixel_values[3][0][kPatch - 1][kPatch - 1].item<uint8_t>(),
+            static_cast<uint8_t>((27 * 2 + 27) % 256));
+#else
   EXPECT_NEAR(out.pixel_values[0][0][0][0].item<float>(), normalize(0.0), 2e-3);
   EXPECT_NEAR(
       out.pixel_values[1][0][0][0].item<float>(), normalize(14.0), 2e-3);
@@ -221,6 +340,7 @@ TEST(DeepseekV41ImageProcessorTest, PatchOrderIsRowMajorOverGrid) {
   EXPECT_NEAR(out.pixel_values[3][0][kPatch - 1][kPatch - 1].item<float>(),
               normalize(static_cast<double>((27 * 2 + 27) % 256)),
               2e-3);
+#endif
 }
 
 TEST(DeepseekV41ImageProcessorTest, MinPixelsUpscalesSmallImage) {
@@ -355,7 +475,11 @@ TEST(DeepseekV41ImageProcessorTest, ExtremeAspectRatiosKeepValidGrid) {
     EXPECT_EQ(out.pixel_values.size(0), c.expect_h * c.expect_w);
     EXPECT_EQ(out.pixel_values.size(2), kPatch);
     EXPECT_EQ(out.pixel_values.size(3), kPatch);
+#if defined(USE_MUSA)
+    EXPECT_EQ(out.pixel_values.scalar_type(), torch::kUInt8);
+#else
     EXPECT_TRUE(torch::isfinite(out.pixel_values).all().item<bool>());
+#endif
   }
 }
 
@@ -374,8 +498,12 @@ TEST(DeepseekV41ImageProcessorTest, MinimumTokenBudgetStaysWithinLimit) {
     EXPECT_GE(n_vit_h(out), 1) << h << "x" << w;
     EXPECT_GE(n_vit_w(out), 1) << h << "x" << w;
     EXPECT_LE(image_block_tokens(out) + pad_slots, 9) << h << "x" << w;
+#if defined(USE_MUSA)
+    EXPECT_EQ(out.pixel_values.scalar_type(), torch::kUInt8) << h << "x" << w;
+#else
     EXPECT_TRUE(torch::isfinite(out.pixel_values).all().item<bool>())
         << h << "x" << w;
+#endif
   }
 }
 

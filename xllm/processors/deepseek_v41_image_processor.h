@@ -73,6 +73,7 @@ class DeepseekV41ImageProcessor final : public ImageProcessor {
   int64_t max_n_token_ = 0;
   int64_t min_pixels_ = 0;
   bool use_compress_pad_layout_ = true;
+  bool keep_uint8_patches_ = false;
 };
 
 }  // namespace xllm

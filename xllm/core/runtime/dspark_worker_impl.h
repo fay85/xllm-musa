@@ -66,6 +66,9 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   void synchronize_sampled_token_ids(
       torch::Tensor& sampled_token_ids,
       const SamplingParameters& sampling_params) const;
+
+  uint64_t prefill_mem_check_step_ = 0;
+  bool prefill_low_mem_watch_ = false;
 };
 
 }  // namespace xllm

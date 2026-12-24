@@ -3280,3 +3280,456 @@ def test_sample_verify_svg_capture_failure_rollback_and_counter_isolation(
     assert out is not None
     assert runner._svg._step_counter == 1
     assert runner._eager_rng_step == 1
+
+
+def test_svg_pack_params_buffer_layout_matches_kernel_abi() -> None:
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import (
+        DeepseekV41SampleVerifyRunner,
+        _pack_params_into_buffer,
+    )
+
+    runner = DeepseekV41SampleVerifyRunner()
+    batch_size, query_width, k_pad, pen_max_slots = 3, 6, 4, 8
+    entry = runner._svg._allocate_entry(
+        torch.zeros((batch_size * query_width, 16), dtype=torch.bfloat16),
+        batch_size,
+        query_width,
+        k_pad,
+        1,
+        0,
+    )
+    buf = bytearray(entry.param_bytes)
+    seed = 0x11223344AABBCCDD
+    step = 0x0102030405060708
+    # Mix None defaults, length-1 broadcast, bf16/fp32 tensors, and out-of-range slots.
+    _pack_params_into_buffer(
+        buf,
+        entry.param_offsets,
+        top_k=torch.tensor([2], dtype=torch.int64),
+        top_p=torch.tensor([0.75, 0.5], dtype=torch.float32),
+        temps=torch.tensor([0.5, 1.5], dtype=torch.bfloat16),
+        do_sample=torch.tensor([False, True, True], dtype=torch.bool),
+        freq=torch.tensor([0.25], dtype=torch.float32),
+        pres=None,
+        rep=torch.tensor([1.0, 1.25, 1.5], dtype=torch.bfloat16),
+        slot_ids=torch.tensor([2, -1, 8], dtype=torch.int32),
+        batch_size=batch_size,
+        query_width=query_width,
+        k_pad=k_pad,
+        pen_max_slots=pen_max_slots,
+        seed=seed,
+        step=step,
+    )
+    # Copy packed bytes into entry.param_blob so every tensor view offset is verified end-to-end.
+    entry.param_blob.copy_(torch.frombuffer(buf, dtype=torch.uint8, count=entry.param_bytes))
+    assert entry.ds_b.tolist() == [False, True, True]
+    assert entry.freq_b.tolist() == pytest.approx([0.25, 0.25, 0.25])
+    assert entry.pres_b.tolist() == pytest.approx([0.0, 0.0, 0.0])
+    assert entry.rep_b.tolist() == pytest.approx([1.0, 1.25, 1.5])
+    assert entry.slot_b.tolist() == [2, -1, -1]
+    assert entry.top_k.tolist() == [2] * (batch_size * query_width)
+    assert entry.top_p.tolist() == pytest.approx(
+        [0.75] * query_width + [0.5] * query_width + [0.75] * query_width
+    )
+    assert entry.temps.tolist() == pytest.approx(
+        [0.5] * query_width + [1.5] * query_width + [0.5] * query_width
+    )
+    assert entry.ds_m.tolist() == [False] * query_width + [True] * (2 * query_width)
+    expected_rng = [
+        seed & 0xFFFFFFFF,
+        (seed >> 32) & 0xFFFFFFFF,
+        step & 0xFFFFFFFF,
+        (step >> 32) & 0xFFFFFFFF,
+        0,
+        0,
+        0,
+        0,
+    ]
+    assert [int(v) & 0xFFFFFFFF for v in entry.rng_meta.tolist()] == expected_rng
+
+    # Short slot_ids (len < batch_size) must fill -1 instead of broadcasting, and None fields use defaults.
+    buf2 = bytearray(entry.param_bytes)
+    _pack_params_into_buffer(
+        buf2,
+        entry.param_offsets,
+        top_k=None,
+        top_p=None,
+        temps=None,
+        do_sample=None,
+        freq=None,
+        pres=None,
+        rep=None,
+        slot_ids=torch.tensor([3, 4], dtype=torch.int32),
+        batch_size=batch_size,
+        query_width=query_width,
+        k_pad=k_pad,
+        pen_max_slots=pen_max_slots,
+        seed=7,
+        step=9,
+    )
+    entry.param_blob.copy_(torch.frombuffer(buf2, dtype=torch.uint8, count=entry.param_bytes))
+    assert entry.slot_b.tolist() == [-1, -1, -1]
+    assert entry.top_k.tolist() == [k_pad] * (batch_size * query_width)
+    assert entry.top_p.tolist() == pytest.approx([1.0] * (batch_size * query_width))
+    assert entry.temps.tolist() == pytest.approx([1.0] * (batch_size * query_width))
+    assert entry.ds_m.tolist() == [True] * (batch_size * query_width)
+    assert entry.ds_b.tolist() == [True, True, True]
+    assert entry.freq_b.tolist() == pytest.approx([0.0, 0.0, 0.0])
+    assert entry.pres_b.tolist() == pytest.approx([0.0, 0.0, 0.0])
+    assert entry.rep_b.tolist() == pytest.approx([1.0, 1.0, 1.0])
+
+
+def test_d2h_ring_syncs_previous_event_after_exception_wraparound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify as sv_mod
+    from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import (
+        DeepseekV41SampleVerifyRunner,
+        _SvgResult,
+    )
+
+    events: list[object] = []
+    inject = {"event_create": False, "win_copy": False}
+    copy_calls: list[str] = []
+
+    class _FakeEvent:
+        def __init__(self, device: object = None) -> None:
+            if inject["event_create"]:
+                raise RuntimeError("injected event init failure")
+            self.device = device
+            self.sync_calls = 0
+            self.record_calls = 0
+            self.fail_sync = False
+            self.idx = len(events)
+            events.append(self)
+
+        def record(self, _stream: object = None) -> None:
+            self.record_calls += 1
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+            if self.fail_sync:
+                raise RuntimeError("injected sync failure")
+
+    class _FakeMusa:
+        @staticmethod
+        def Event(device: object = None) -> _FakeEvent:
+            return _FakeEvent(device=device)
+
+        @staticmethod
+        def current_stream(_device: object) -> object:
+            return object()
+
+        @staticmethod
+        def device(_device: object) -> object:
+            return nullcontext()
+
+    monkeypatch.setattr(sv_mod, "_MUSA_EVENT_HAS_DEVICE", None)
+    monkeypatch.setattr(torch, "musa", _FakeMusa(), raising=False)
+
+    runner = DeepseekV41SampleVerifyRunner()
+    fake_dev = SimpleNamespace(type="musa", index=0)
+    fake_tokens = SimpleNamespace(device=fake_dev, numel=lambda: 6, shape=(1, 6))
+    fake_wins = SimpleNamespace(device=fake_dev, numel=lambda: 1, shape=(1,))
+    step_idx = [0]
+
+    class _FakePinnedBuf:
+        def __init__(self, slot: int, kind: str) -> None:
+            self.slot = slot
+            self.kind = kind
+
+        def numel(self) -> int:
+            return 256
+
+        def narrow(self, *_args: int) -> object:
+            return self
+
+        def view(self, *_args: object) -> object:
+            return self
+
+        def copy_(self, _src: object, non_blocking: bool = False) -> None:
+            assert non_blocking is True
+            copy_calls.append(f"{self.kind}:{self.slot}")
+            # When wrapping back to slot 0, its prior event must already be synced.
+            if self.kind == "next" and self.slot == 0 and step_idx[0] >= 8:
+                assert events[0].sync_calls >= 1
+            if self.kind == "win" and self.slot == 0 and inject["win_copy"]:
+                raise RuntimeError("injected win D2H failure")
+
+    for s in range(8):
+        runner._next_tokens_pin_ring[s] = _FakePinnedBuf(s, "next")  # type: ignore[assignment]
+        runner._branch_wins_pin_ring[s] = _FakePinnedBuf(s, "win")  # type: ignore[assignment]
+
+    # 1) Cold event creation failure must abort before emitting any non_blocking D2H copy.
+    inject["event_create"] = True
+    with pytest.raises(RuntimeError, match="injected event init failure"):
+        runner._enqueue_outputs_d2h(fake_tokens, fake_wins)  # type: ignore[arg-type]
+    assert copy_calls == []
+    assert runner._d2h_events[0] is None
+    inject["event_create"] = False
+
+    # 2) Exception on win copy after next copy still records event in finally and syncs on wraparound.
+    runner._d2h_seq = 0
+    inject["win_copy"] = True
+    with pytest.raises(RuntimeError, match="injected win D2H failure"):
+        runner._enqueue_outputs_d2h(fake_tokens, fake_wins)  # type: ignore[arg-type]
+    inject["win_copy"] = False
+    assert runner._d2h_events[0] is events[0]
+    assert events[0].record_calls == 1
+    assert events[0].sync_calls == 0
+
+    for i in range(1, 9):
+        step_idx[0] = i
+        runner._enqueue_outputs_d2h(fake_tokens, fake_wins)  # type: ignore[arg-type]
+    assert events[0].sync_calls == 1
+    assert events[0].record_calls == 2
+
+    # 3) try_verify() must synchronize d2h_event in finally if preslice raises,
+    #    and must NOT double-synchronize if d2h_event.synchronize() itself raises.
+    sp = SimpleNamespace(
+        sampling_mode=1,
+        logprobs=False,
+        use_beam_search=False,
+        is_embeddings=False,
+        all_valid_small_topk=True,
+        max_top_k=2,
+        top_k=torch.tensor([2], dtype=torch.int64),
+        top_p=torch.tensor([1.0], dtype=torch.float32),
+        temperatures=torch.tensor([1.0], dtype=torch.float32),
+        do_sample=torch.tensor([True], dtype=torch.bool),
+    )
+    state = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(
+            parameters=sp,
+            verify_draft_token_ids=torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64),
+            verify_tree=False,
+        ),
+        query_lengths=(6,),
+        tree=None,
+        verify=SimpleNamespace(request_ids=("req-exc",)),
+        is_graph_warmup=False,
+    )
+    raw = V2ModelOutput(
+        hidden_states=torch.zeros((6, 8)),
+        aux_hidden_states=torch.zeros((6, 16)),
+        precomputed_local_logits=torch.zeros((6, 16), dtype=torch.bfloat16),
+    )
+    target = SimpleNamespace(cfg=SimpleNamespace(tp_rank=0, tp_size=1), device=torch.device("cpu"))
+
+    runner2 = DeepseekV41SampleVerifyRunner()
+    d2h_ev = _FakeEvent()
+    monkeypatch.setattr(
+        runner2._svg,
+        "run",
+        lambda *_a, **_kw: _SvgResult(
+            next_tokens=torch.zeros((1, 6), dtype=torch.int64),
+            branch_b_wins=torch.zeros((1,), dtype=torch.int64),
+            slot_ids_dev=torch.zeros((1,), dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        runner2,
+        "_enqueue_outputs_d2h",
+        lambda *_a, **_kw: (torch.zeros((1, 6), dtype=torch.int64), None, d2h_ev),
+    )
+    monkeypatch.setattr(
+        sv_mod,
+        "_preslice_tp8_verify_embeddings",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected preslice failure")),
+    )
+    with pytest.raises(RuntimeError, match="injected preslice failure"):
+        runner2.try_verify(target, raw, torch.arange(6, dtype=torch.int64), state, is_graph_output=True)
+    assert d2h_ev.sync_calls == 1
+
+    d2h_ev2 = _FakeEvent()
+    d2h_ev2.fail_sync = True
+    monkeypatch.setattr(
+        runner2,
+        "_enqueue_outputs_d2h",
+        lambda *_a, **_kw: (torch.zeros((1, 6), dtype=torch.int64), None, d2h_ev2),
+    )
+    monkeypatch.setattr(
+        sv_mod,
+        "_preslice_tp8_verify_embeddings",
+        lambda aux, *_a, **_kw: aux,
+    )
+    with pytest.raises(RuntimeError, match="injected sync failure"):
+        runner2.try_verify(target, raw, torch.arange(6, dtype=torch.int64), state, is_graph_output=True)
+    assert d2h_ev2.sync_calls == 1
+
+    # 4) SVG-miss fallback must narrow penalty_slot_ids to batch_size and make it contiguous.
+    seen_slots: list[torch.Tensor] = []
+
+    def _fake_pen_topk_miss(
+        _logits: torch.Tensor,
+        _v_off: int,
+        k_pad: int,
+        _table: torch.Tensor,
+        slots: torch.Tensor,
+        *_args: object,
+    ) -> None:
+        assert slots.shape == (1,)
+        assert slots.is_contiguous()
+        assert slots.dtype == torch.int32
+        seen_slots.append(slots.clone())
+        _args[-1].zero_()  # type: ignore[union-attr]
+
+    monkeypatch.setattr(ops, "deepseek_v41_local_penalty_topk_table_bf16_out", _fake_pen_topk_miss)
+    monkeypatch.setattr(
+        ops,
+        "deepseek_v41_merge_topk_topp_sample",
+        lambda *_a: (
+            torch.zeros((6,), dtype=torch.int64),
+            torch.full((6, 2), -1, dtype=torch.int32),
+            torch.zeros((6, 2), dtype=torch.float32),
+        ),
+    )
+    runner3 = DeepseekV41SampleVerifyRunner()
+    monkeypatch.setattr(runner3._svg, "run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner3, "_prepare_penalty_table", lambda *_a, **_kw: None)
+    runner3._penalty_table = torch.zeros((256, 16), dtype=torch.int16)
+    wide_slots = torch.tensor([5, 99, 7, 88], dtype=torch.int32)[::2]  # non-contiguous, len=2 > B=1
+    assert not wide_slots.is_contiguous()
+    sp_miss = SimpleNamespace(
+        sampling_mode=1,
+        logprobs=False,
+        use_beam_search=False,
+        is_embeddings=False,
+        all_valid_small_topk=True,
+        max_top_k=2,
+        top_k=torch.tensor([2], dtype=torch.int64),
+        top_p=torch.tensor([1.0], dtype=torch.float32),
+        temperatures=torch.tensor([1.0], dtype=torch.float32),
+        do_sample=torch.tensor([False], dtype=torch.bool),
+        frequency_penalties=torch.tensor([0.1], dtype=torch.float32),
+        presence_penalties=torch.tensor([0.0], dtype=torch.float32),
+        repetition_penalties=torch.tensor([1.0], dtype=torch.float32),
+        penalty_slot_ids=wide_slots,
+        penalty_init_mask=torch.tensor([0], dtype=torch.uint8),
+    )
+    state_miss = SimpleNamespace(
+        is_spec_verify=True,
+        sampling=SimpleNamespace(
+            parameters=sp_miss,
+            verify_draft_token_ids=torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.int64),
+            verify_tree=False,
+        ),
+        query_lengths=(6,),
+        tree=None,
+        verify=SimpleNamespace(request_ids=("req-miss",)),
+        is_graph_warmup=False,
+    )
+    runner3.try_verify(
+        SimpleNamespace(
+            cfg=SimpleNamespace(tp_rank=0, tp_size=1),
+            device=torch.device("cpu"),
+            finish_target_verify=lambda *_a: None,
+        ),
+        raw,
+        torch.arange(6, dtype=torch.int64),
+        state_miss,
+        is_graph_output=True,
+    )
+    assert len(seen_slots) == 1
+    assert seen_slots[0].tolist() == [5]
+
+
+def test_moe_local_fp8_requires_matching_scale_and_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import xllm.python_v2.platforms.musa.models.deepseek_v41_moe as moe_mod
+
+    pack_calls: list[float] = []
+
+    def _fake_pack(_hidden: object, scale: float) -> object:
+        pack_calls.append(scale)
+        raise RuntimeError("pack_gather_fp8 called")
+
+    monkeypatch.setattr(moe_mod.ops, "deepseek_v41_pack_gather_fp8", _fake_pack)
+    monkeypatch.setattr(moe_mod, "_allgather_packed_fp8_gate", lambda *_a: (_ for _ in ()).throw(RuntimeError("used_local_fp8")))
+
+    musa0 = SimpleNamespace(type="musa", index=0)
+    musa1 = SimpleNamespace(type="musa", index=1)
+
+    class _FakeTensor:
+        def __init__(self, shape: tuple[int, ...], dtype: torch.dtype, device: object) -> None:
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.device = device
+
+        def size(self, dim: int) -> int:
+            return self.shape[dim]
+
+        def numel(self) -> int:
+            out = 1
+            for s in self.shape:
+                out *= s
+            return out
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def contiguous(self) -> _FakeTensor:
+            return self
+
+        def reshape(self, *_args: int) -> _FakeTensor:
+            return self
+
+    moe = object.__new__(moe_mod.DeepseekV41MoE)
+    moe.cfg = SimpleNamespace(hidden_size=16, tp_size=8)
+    moe._gate_up_input_scale = 0.25
+    moe._down_input_scale = 0.5
+    moe._ragged_provider = object()
+    moe._ragged_min_rows = 1
+    moe._prefill_bf16_reduce = False
+    moe._prefill_alloc_warmup = False
+    moe._prefill_fp8_ep_gather = True
+    moe._has_common_gather_scale = lambda _dev: True
+    moe._fuse_fp8_gate_ag = True
+    moe._has_pack_fp8_gate_u8 = True
+    moe._has_unpack_fp8_gate_u8 = True
+    moe._route = lambda *_a: (
+        _FakeTensor((1, 2), torch.float32, musa0),
+        _FakeTensor((1, 2), torch.int32, musa0),
+    )
+    monkeypatch.setattr(moe_mod.ops, "deepseek_v41_prefill_pack_fp8_gate_u8", lambda *_a: None)
+
+    hidden = _FakeTensor((1, 16), torch.bfloat16, musa0)
+    ids = _FakeTensor((1,), torch.int64, musa0)
+    shard = SimpleNamespace(world=8, count=1, pad=lambda t: t)
+
+    # Matching scale + device skips pack_gather_fp8 and reuses local_fp8 directly.
+    with pytest.raises(RuntimeError, match="used_local_fp8"):
+        moe.forward(
+            hidden,  # type: ignore[arg-type]
+            ids,  # type: ignore[arg-type]
+            shard=shard,  # type: ignore[arg-type]
+            local_fp8=_FakeTensor((1, 16), torch.uint8, musa0),  # type: ignore[arg-type]
+            local_fp8_scale=0.25,
+        )
+    assert pack_calls == []
+
+    # Scale mismatch forces fallback to pack_gather_fp8.
+    with pytest.raises(RuntimeError, match="pack_gather_fp8 called"):
+        moe.forward(
+            hidden,  # type: ignore[arg-type]
+            ids,  # type: ignore[arg-type]
+            shard=shard,  # type: ignore[arg-type]
+            local_fp8=_FakeTensor((1, 16), torch.uint8, musa0),  # type: ignore[arg-type]
+            local_fp8_scale=0.5,
+        )
+    assert pack_calls == [0.25]
+
+    # Device mismatch forces fallback to pack_gather_fp8.
+    with pytest.raises(RuntimeError, match="pack_gather_fp8 called"):
+        moe.forward(
+            hidden,  # type: ignore[arg-type]
+            ids,  # type: ignore[arg-type]
+            shard=shard,  # type: ignore[arg-type]
+            local_fp8=_FakeTensor((1, 16), torch.uint8, musa1),  # type: ignore[arg-type]
+            local_fp8_scale=0.25,
+        )
+    assert pack_calls == [0.25, 0.25]

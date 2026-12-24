@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
+#include "core/platform/platform.h"
 #include "processors/processor_cache.h"
 
 namespace xllm {
@@ -237,7 +238,20 @@ bool EncoderInputGatherVisitor::visit(MMDataItem& item) {
 
 bool EncoderInputGatherVisitor::finish(MMBatchData& mm_data) {
   MMDict dict;
-  for (const auto& pair : datas_) {
+  for (auto& pair : datas_) {
+    if (Platform::is_musa() && pair.first == "pixel_values" &&
+        pair.second.size() > 1 &&
+        std::all_of(pair.second.begin(),
+                    pair.second.end(),
+                    [](const torch::Tensor& tensor) {
+                      return tensor.defined() &&
+                             tensor.scalar_type() == torch::kUInt8;
+                    })) {
+      // Avoid concatenating multi-image uint8 pixel tensors for DSV4.1 MUSA
+      // while preserving single-tensor concat for other VLM encoders.
+      dict[pair.first] = std::move(pair.second);
+      continue;
+    }
     torch::Tensor tar;
     if (safe_concat(pair.second, tar)) {
       dict[pair.first] = tar;

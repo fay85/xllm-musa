@@ -789,6 +789,13 @@ void rms_norm(torch::Tensor output,
               torch::Tensor weight,
               double eps);
 
+void rms_norm_quant_fp8_static(torch::Tensor output,
+                               torch::Tensor fp8_output,
+                               torch::Tensor input,
+                               torch::Tensor weight,
+                               double eps,
+                               double scale);
+
 torch::Tensor deepseek_v4_shared_swiglu(const torch::Tensor& input,
                                         double swiglu_limit,
                                         const torch::Tensor& output);

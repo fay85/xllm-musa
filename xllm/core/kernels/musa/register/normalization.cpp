@@ -92,6 +92,9 @@ void register_normalization_schemas(torch::Library& m) {
       "weight, float eps) -> (Tensor, Tensor)");
   m.def("rms_norm(Tensor input, Tensor weight, float eps) -> Tensor");
   m.def(
+      "rms_norm_quant_fp8_static(Tensor(a!) output, Tensor(b!) fp8_output, "
+      "Tensor input, Tensor weight, float eps, float scale) -> ()");
+  m.def(
       "fused_add_rms_norm(Tensor(a!) input, Tensor(b!) residual, Tensor "
       "weight, float eps) -> (Tensor, Tensor)");
   m.def(
@@ -107,6 +110,8 @@ void register_normalization_musa(torch::Library& m) {
   m.impl("fused_add_gemma_rms_norm",
          TORCH_FN(xllm::fused_add_gemma_rms_norm_op));
   m.impl("rms_norm", TORCH_FN(xllm::rms_norm));
+  m.impl("rms_norm_quant_fp8_static",
+         TORCH_FN(xllm::kernel::musa::rms_norm_quant_fp8_static));
   m.impl("fused_add_rms_norm", TORCH_FN(xllm::fused_add_rms_norm));
   m.impl("fused_gated_rms_norm_quant_fp8",
          TORCH_FN(xllm::kernel::musa::fused_gated_rms_norm_quant_fp8));

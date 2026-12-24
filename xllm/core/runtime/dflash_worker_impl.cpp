@@ -1613,6 +1613,12 @@ void DFlashWorkerImpl::update_decode_step_input(
   CHECK_EQ(last_states.size(), static_cast<size_t>(num_sequences))
       << "DFlash decode context state count mismatch";
   const bool enable_cache_correction = enable_schedule_overlap();
+  if (Platform::is_musa() && !enable_cache_correction) {
+    // When schedule overlap is disabled, position_offset is always 0 and fake
+    // tokens are never rewritten, so avoid per-step pinned allocations and
+    // host vector rebuilds.
+    return;
+  }
   std::vector<int32_t> token_ids_vec;
   std::vector<int32_t> positions_vec;
   std::vector<int32_t> kv_seq_lens_vec;
@@ -1723,7 +1729,19 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   const bool use_per_request_spec_verify =
       should_use_per_request_spec_verify(input, dsv41_tree_verify);
   if (use_per_request_spec_verify && !target_is_hybrid_recurrent_) {
+    const bool skip_sampling_h2d =
+        dsv41_tree_verify && is_musa_dsv41_dspark_python_v2_target();
+    SamplingParameters saved_sampling_params;
+    if (skip_sampling_h2d) {
+      // Python tree verify consumes CPU input.sampling_params directly via a
+      // single pinned parameter blob; skip redundant per-tensor H2D uploads.
+      saved_sampling_params = std::move(prepared_input.sampling_params);
+      prepared_input.sampling_params = SamplingParameters();
+    }
     validate_input = prepared_input.to(device_, dtype_);
+    if (skip_sampling_h2d) {
+      validate_input.sampling_params = std::move(saved_sampling_params);
+    }
     validate_input.skip_sampling_for_logits_only = true;
     validate_input.runtime_.device_tensors_ready = false;
     const int32_t width = options_.num_speculative_tokens() + 1;
@@ -1737,7 +1755,8 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     validate_input.runtime_.metadata_ready_event.reset();
     params.attention.rebuild_device_buffer(device_);
     prepare_verify_sampling(validate_input);
-    if (should_expand_dsv41_verify_sampling(validate_input)) {
+    if (!skip_sampling_h2d &&
+        should_expand_dsv41_verify_sampling(validate_input)) {
       repeat_sampling_params(validate_input.sampling_params, width);
     }
     scale_speculative_parallel_token_counts(params, width);

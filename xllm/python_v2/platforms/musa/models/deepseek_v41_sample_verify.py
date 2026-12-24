@@ -15,11 +15,13 @@
 
 from __future__ import annotations
 
+import inspect
 import secrets
+import struct
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import torch
 
@@ -39,6 +41,7 @@ _MAX_SMALL_TOP_K = 256
 _MAX_GATHERED_TOP_K = 2048
 _PENALTY_TABLE_MAX_SLOTS = 256
 _TP8_WORLD_SIZE = 8
+_RING_SLOTS = 8
 _DEFAULT_SEED = 0x9E3779B97F4A7C15
 EAGER_SEED_MIX = 0x517CC1B727220A95
 
@@ -171,9 +174,45 @@ def _greedy_linear_verify(
     return torch.where(keep_mask, greedy_tokens_2d, torch.full_like(greedy_tokens_2d, -1))
 
 
+_MUSA_EVENT_HAS_DEVICE: bool | None = None
+
+
+def _new_device_event(device: torch.device) -> object:
+    global _MUSA_EVENT_HAS_DEVICE
+    if _MUSA_EVENT_HAS_DEVICE is None:
+        _MUSA_EVENT_HAS_DEVICE = "device" in inspect.signature(torch.musa.Event).parameters
+    with torch.musa.device(device):
+        if _MUSA_EVENT_HAS_DEVICE:
+            return torch.musa.Event(device=device)
+        return torch.musa.Event()
+
+
+def _record_device_event(event: object, device: torch.device) -> None:
+    current_stream = getattr(torch.musa, "current_stream", None)
+    if callable(current_stream):
+        event.record(current_stream(device))
+    else:
+        event.record()
+
+
+class _SvgParamOffsets(NamedTuple):
+    top_k: int
+    top_p: int
+    temps: int
+    rng_meta: int
+    ds_m: int
+    ds_b: int
+    freq_b: int
+    pres_b: int
+    rep_b: int
+    slot_b: int
+
+
 @dataclass
 class _SvgEntry:
     param_blob: torch.Tensor
+    param_offsets: _SvgParamOffsets
+    param_bytes: int
     top_k: torch.Tensor
     top_p: torch.Tensor
     temps: torch.Tensor
@@ -196,6 +235,94 @@ class _SvgEntry:
     graph: object | None = None
 
 
+def _read_cpu_f32(tensor: torch.Tensor | None) -> list[float]:
+    if tensor is None or tensor.numel() == 0:
+        return []
+    src = tensor if tensor.dtype == torch.float32 else tensor.to(dtype=torch.float32)
+    return src.reshape(-1).tolist()
+
+
+def _read_cpu_int(tensor: torch.Tensor | None) -> list[int]:
+    if tensor is None or tensor.numel() == 0:
+        return []
+    return tensor.reshape(-1).tolist()
+
+
+def _read_cpu_bool(tensor: torch.Tensor | None) -> list[bool]:
+    if tensor is None or tensor.numel() == 0:
+        return []
+    return [bool(v) for v in tensor.reshape(-1).tolist()]
+
+
+def _pack_params_into_buffer(
+    buf: bytearray,
+    offsets: _SvgParamOffsets,
+    top_k: torch.Tensor | None,
+    top_p: torch.Tensor | None,
+    temps: torch.Tensor | None,
+    do_sample: torch.Tensor | None,
+    freq: torch.Tensor | None,
+    pres: torch.Tensor | None,
+    rep: torch.Tensor | None,
+    slot_ids: torch.Tensor | None,
+    batch_size: int,
+    query_width: int,
+    k_pad: int,
+    pen_max_slots: int,
+    seed: int,
+    step: int,
+) -> None:
+    tk_vals = _read_cpu_int(top_k)
+    tp_vals = _read_cpu_f32(top_p)
+    tm_vals = _read_cpu_f32(temps)
+    ds_vals = _read_cpu_bool(do_sample)
+    fr_vals = _read_cpu_f32(freq)
+    pr_vals = _read_cpu_f32(pres)
+    rp_vals = _read_cpu_f32(rep)
+    sl_vals = _read_cpu_int(slot_ids)
+    tk_len = len(tk_vals)
+    tp_len = len(tp_vals)
+    tm_len = len(tm_vals)
+    ds_len = len(ds_vals)
+    fr_len = len(fr_vals)
+    pr_len = len(pr_vals)
+    rp_len = len(rp_vals)
+    sl_len = len(sl_vals)
+    for b in range(batch_size):
+        dsv = ds_vals[b if b < ds_len else 0] if ds_len > 0 else True
+        struct.pack_into("<?", buf, offsets.ds_b + b, dsv)
+        struct.pack_into("<f", buf, offsets.freq_b + b * 4, fr_vals[b if b < fr_len else 0] if fr_len > 0 else 0.0)
+        struct.pack_into("<f", buf, offsets.pres_b + b * 4, pr_vals[b if b < pr_len else 0] if pr_len > 0 else 0.0)
+        struct.pack_into("<f", buf, offsets.rep_b + b * 4, rp_vals[b if b < rp_len else 0] if rp_len > 0 else 1.0)
+        sl = sl_vals[b] if sl_len >= batch_size else -1
+        if sl < 0 or sl >= pen_max_slots:
+            sl = -1
+        struct.pack_into("<i", buf, offsets.slot_b + b * 4, sl)
+        row_tk = tk_vals[b if b < tk_len else 0] if tk_len > 0 else k_pad
+        row_tp = tp_vals[b if b < tp_len else 0] if tp_len > 0 else 1.0
+        row_tm = tm_vals[b if b < tm_len else 0] if tm_len > 0 else 1.0
+        row_base = b * query_width
+        for q in range(query_width):
+            m = row_base + q
+            struct.pack_into("<q", buf, offsets.top_k + m * 8, row_tk)
+            struct.pack_into("<f", buf, offsets.top_p + m * 4, row_tp)
+            struct.pack_into("<f", buf, offsets.temps + m * 4, row_tm)
+            struct.pack_into("<?", buf, offsets.ds_m + m, dsv)
+    struct.pack_into(
+        "<IIIIIIII",
+        buf,
+        offsets.rng_meta,
+        seed & 0xFFFFFFFF,
+        (seed >> 32) & 0xFFFFFFFF,
+        step & 0xFFFFFFFF,
+        (step >> 32) & 0xFFFFFFFF,
+        0,
+        0,
+        0,
+        0,
+    )
+
+
 @dataclass(frozen=True)
 class _SvgResult:
     next_tokens: torch.Tensor
@@ -216,12 +343,22 @@ class _SampleVerifyGraphCache:
         self._seed_ready = False
         self._rng_seed = 0
         self._step_counter = 0
+        self._param_pin_ring: list[torch.Tensor | None] = [None] * _RING_SLOTS
+        self._param_events: list[object | None] = [None] * _RING_SLOTS
+        self._param_event_devices: list[torch.device | None] = [None] * _RING_SLOTS
+        self._param_seq = 0
+        self._param_scratch = bytearray(2048)
 
     def reset(self) -> None:
         if self._entries and hasattr(torch, "musa"):
             first_entry = next(iter(self._entries.values()))
             if first_entry.top_k.device.type == "musa":
                 torch.musa.synchronize(first_entry.top_k.device)
+        for ev in self._param_events:
+            if ev is not None and hasattr(ev, "synchronize"):
+                ev.synchronize()
+        self._param_events = [None] * _RING_SLOTS
+        self._param_event_devices = [None] * _RING_SLOTS
         for entry in self._entries.values():
             if entry.graph is not None and hasattr(entry.graph, "reset"):
                 entry.graph.reset()
@@ -293,6 +430,8 @@ class _SampleVerifyGraphCache:
         pos_dtype = torch.int32 if pos_i32 else torch.int64
         return _SvgEntry(
             param_blob=param_blob,
+            param_offsets=_SvgParamOffsets(*(start for start, _, _ in specs)),
+            param_bytes=off,
             top_k=views[0],
             top_p=views[1],
             temps=views[2],
@@ -450,38 +589,87 @@ class _SampleVerifyGraphCache:
 
         step = self.next_step()
         pen_max_slots = penalty_table.size(0) if penalty_table is not None else 0
-        ops.deepseek_v41_sample_verify_pack_params(
-            _to_device_nonblocking(top_k, device),
-            _to_device_nonblocking(top_p, device),
-            _to_device_nonblocking(temps, device),
-            _to_device_nonblocking(do_sample, device),
-            _to_device_nonblocking(freq, device),
-            _to_device_nonblocking(pres, device),
-            _to_device_nonblocking(rep, device),
-            _to_device_nonblocking(slot_ids, device),
-            batch_size,
-            query_width,
-            k_pad,
-            pen_max_slots,
-            seed & 0xFFFFFFFF,
-            (seed >> 32) & 0xFFFFFFFF,
-            step & 0xFFFFFFFF,
-            (step >> 32) & 0xFFFFFFFF,
-            0,
-            entry.top_k,
-            entry.top_p,
-            entry.temps,
-            entry.rng_meta,
-            entry.ds_m,
-            entry.ds_b,
-            entry.freq_b,
-            entry.pres_b,
-            entry.rep_b,
-            entry.slot_b,
+        all_cpu = all(
+            t is None or t.device.type == "cpu" for t in (top_k, top_p, temps, do_sample, freq, pres, rep, slot_ids)
         )
-        draft_c = draft_ids.contiguous()
+        if all_cpu:
+            if len(self._param_scratch) < entry.param_bytes:
+                self._param_scratch = bytearray(entry.param_bytes)
+            _pack_params_into_buffer(
+                self._param_scratch,
+                entry.param_offsets,
+                top_k,
+                top_p,
+                temps,
+                do_sample,
+                freq,
+                pres,
+                rep,
+                slot_ids,
+                batch_size,
+                query_width,
+                k_pad,
+                pen_max_slots,
+                seed,
+                step,
+            )
+            slot = self._param_seq & (_RING_SLOTS - 1)
+            self._param_seq += 1
+            prev_ev = self._param_events[slot]
+            prev_dev = self._param_event_devices[slot]
+            if prev_ev is not None:
+                prev_ev.synchronize()
+            self._param_events[slot] = None
+            self._param_event_devices[slot] = None
+            pin_buf = self._param_pin_ring[slot]
+            if pin_buf is None or pin_buf.numel() < entry.param_bytes:
+                pin_buf = torch.empty((max(2048, entry.param_bytes),), dtype=torch.uint8, device="cpu", pin_memory=True)
+                self._param_pin_ring[slot] = pin_buf
+            ev = prev_ev if (prev_ev is not None and prev_dev == device) else _new_device_event(device)
+            pin_view = pin_buf.narrow(0, 0, entry.param_bytes)
+            pin_view.copy_(torch.frombuffer(self._param_scratch, dtype=torch.uint8, count=entry.param_bytes))
+            dma_enqueued = False
+            try:
+                entry.param_blob.copy_(pin_view, non_blocking=True)
+                dma_enqueued = True
+            finally:
+                if dma_enqueued:
+                    _record_device_event(ev, device)
+                    self._param_events[slot] = ev
+                    self._param_event_devices[slot] = device
+        else:
+            ops.deepseek_v41_sample_verify_pack_params(
+                _to_device_nonblocking(top_k, device),
+                _to_device_nonblocking(top_p, device),
+                _to_device_nonblocking(temps, device),
+                _to_device_nonblocking(do_sample, device),
+                _to_device_nonblocking(freq, device),
+                _to_device_nonblocking(pres, device),
+                _to_device_nonblocking(rep, device),
+                _to_device_nonblocking(slot_ids, device),
+                batch_size,
+                query_width,
+                k_pad,
+                pen_max_slots,
+                seed & 0xFFFFFFFF,
+                (seed >> 32) & 0xFFFFFFFF,
+                step & 0xFFFFFFFF,
+                (step >> 32) & 0xFFFFFFFF,
+                0,
+                entry.top_k,
+                entry.top_p,
+                entry.temps,
+                entry.rng_meta,
+                entry.ds_m,
+                entry.ds_b,
+                entry.freq_b,
+                entry.pres_b,
+                entry.rep_b,
+                entry.slot_b,
+            )
+        draft_c = draft_ids if draft_ids.is_contiguous() else draft_ids.contiguous()
         entry.draft_ids.copy_(draft_c, non_blocking=draft_c.device != device)
-        pos_c = positions.contiguous()
+        pos_c = positions if positions.is_contiguous() else positions.contiguous()
         entry.positions.copy_(pos_c, non_blocking=pos_c.device != device)
 
         if entry.graph is None:
@@ -564,8 +752,11 @@ class DeepseekV41SampleVerifyRunner:
     def __init__(self) -> None:
         self._svg = _SampleVerifyGraphCache()
         self._penalty_table: torch.Tensor | None = None
-        self._next_tokens_pin: torch.Tensor | None = None
-        self._branch_wins_pin: torch.Tensor | None = None
+        self._next_tokens_pin_ring: list[torch.Tensor | None] = [None] * _RING_SLOTS
+        self._branch_wins_pin_ring: list[torch.Tensor | None] = [None] * _RING_SLOTS
+        self._d2h_events: list[object | None] = [None] * _RING_SLOTS
+        self._d2h_event_devices: list[torch.device | None] = [None] * _RING_SLOTS
+        self._d2h_seq = 0
         self._logged_markers: dict[str, int] = {}
         self._eager_rng_step = 0
 
@@ -579,6 +770,11 @@ class DeepseekV41SampleVerifyRunner:
         Master owns request slot IDs and reinitializes reused slots explicitly via
         `penalty_init_mask`, so keeping the table avoids dropping active request counts.
         """
+        for ev in self._d2h_events:
+            if ev is not None and hasattr(ev, "synchronize"):
+                ev.synchronize()
+        self._d2h_events = [None] * _RING_SLOTS
+        self._d2h_event_devices = [None] * _RING_SLOTS
         self._svg.reset()
 
     def _log_limited(self, key: str, msg: str, tp_rank: int, limit: int = 4) -> None:
@@ -596,6 +792,8 @@ class DeepseekV41SampleVerifyRunner:
         vocab_local: int,
         vocab_offset: int,
         device: torch.device,
+        *,
+        need_slot_ids_dev: bool = True,
     ) -> torch.Tensor | None:
         if (
             self._penalty_table is None
@@ -616,22 +814,30 @@ class DeepseekV41SampleVerifyRunner:
             return None
         slot_slice = slot_ids.narrow(0, 0, batch_size)
         if slot_slice.device.type == "cpu":
-            min_slot = int(slot_slice.min().item())
-            max_slot = int(slot_slice.max().item())
+            slot_list = slot_slice.tolist()
+            min_slot = min(slot_list)
+            max_slot = max(slot_list)
             if min_slot < 0 or max_slot >= _PENALTY_TABLE_MAX_SLOTS:
                 raise ValueError(
                     f"DSV4.1 penalty slot_id out of range [{min_slot}, {max_slot}] "
                     f"for max_slots={_PENALTY_TABLE_MAX_SLOTS}"
                 )
-        slot_ids_dev = slot_slice.to(device=device, dtype=torch.int32, non_blocking=True).contiguous()
         init_mask = _opt_tensor(sp, "penalty_init_mask")
-        if init_mask is None:
-            return slot_ids_dev
-        if init_mask.numel() < batch_size or init_mask.dtype != torch.uint8:
-            raise ValueError(
-                f"DSV4.1 penalty_init_mask must be uint8 with at least {batch_size} elements, "
-                f"got dtype={init_mask.dtype} numel={init_mask.numel()}"
-            )
+        needs_init = False
+        if init_mask is not None:
+            if init_mask.numel() < batch_size or init_mask.dtype != torch.uint8:
+                raise ValueError(
+                    f"DSV4.1 penalty_init_mask must be uint8 with at least {batch_size} elements, "
+                    f"got dtype={init_mask.dtype} numel={init_mask.numel()}"
+                )
+            init_slice = init_mask.narrow(0, 0, batch_size)
+            needs_init = True if init_slice.device.type != "cpu" else any(init_slice.tolist())
+        if not needs_init:
+            if not need_slot_ids_dev:
+                return None
+            return slot_slice.to(device=device, dtype=torch.int32, non_blocking=True).contiguous()
+        slot_ids_dev = slot_slice.to(device=device, dtype=torch.int32, non_blocking=True).contiguous()
+        assert init_mask is not None
         init_mask_dev = init_mask.narrow(0, 0, batch_size).to(device=device, non_blocking=True).contiguous()
         u_ids = _opt_tensor(sp, "unique_token_ids")
         u_cnts = _opt_tensor(sp, "unique_token_counts")
@@ -687,31 +893,111 @@ class DeepseekV41SampleVerifyRunner:
             vocab_offset,
         )
 
+    def _enqueue_outputs_d2h(
+        self,
+        next_tokens_dev: torch.Tensor,
+        branch_wins_dev: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, object | None]:
+        """Copy verify outputs into the next pinned ring slot.
+
+        Returned CPU tensors are single-step borrowed views into the ring;
+        callers must finish consuming them before the ring wraps (serialized
+        under synchronous verify execution and `!enable_schedule_overlap()`).
+        """
+        if next_tokens_dev.device.type != "musa":
+            return next_tokens_dev.cpu(), (None if branch_wins_dev is None else branch_wins_dev.cpu()), None
+        device = next_tokens_dev.device
+        slot = self._d2h_seq & (_RING_SLOTS - 1)
+        self._d2h_seq += 1
+        prev_ev = self._d2h_events[slot]
+        prev_dev = self._d2h_event_devices[slot]
+        if prev_ev is not None:
+            prev_ev.synchronize()
+        self._d2h_events[slot] = None
+        self._d2h_event_devices[slot] = None
+        # Allocate pinned buffers and target-device Event before emitting any
+        # non_blocking D2H copy so an exception cannot leave DMA untracked.
+        next_elems = next_tokens_dev.numel()
+        next_buf = self._next_tokens_pin_ring[slot]
+        if next_buf is None or next_buf.numel() < next_elems:
+            next_buf = torch.empty((max(256, next_elems),), dtype=torch.int64, device="cpu", pin_memory=True)
+            self._next_tokens_pin_ring[slot] = next_buf
+        win_buf: torch.Tensor | None = None
+        win_elems = 0
+        if branch_wins_dev is not None:
+            win_elems = branch_wins_dev.numel()
+            win_buf = self._branch_wins_pin_ring[slot]
+            if win_buf is None or win_buf.numel() < win_elems:
+                win_buf = torch.empty((max(64, win_elems),), dtype=torch.int64, device="cpu", pin_memory=True)
+                self._branch_wins_pin_ring[slot] = win_buf
+        ev = prev_ev if (prev_ev is not None and prev_dev == device) else _new_device_event(device)
+        next_pin_view = next_buf.narrow(0, 0, next_elems).view(next_tokens_dev.shape)
+        win_pin_view: torch.Tensor | None = (
+            win_buf.narrow(0, 0, win_elems).view(branch_wins_dev.shape)
+            if (win_buf is not None and branch_wins_dev is not None)
+            else None
+        )
+        dma_enqueued = False
+        try:
+            next_pin_view.copy_(next_tokens_dev, non_blocking=True)
+            dma_enqueued = True
+            if win_pin_view is not None and branch_wins_dev is not None:
+                win_pin_view.copy_(branch_wins_dev, non_blocking=True)
+        finally:
+            if dma_enqueued:
+                _record_device_event(ev, device)
+                self._d2h_events[slot] = ev
+                self._d2h_event_devices[slot] = device
+        return next_pin_view, win_pin_view, ev
+
+    def _finalize_and_pack_output(
+        self,
+        model: _SampleVerifyTargetModel,
+        state: DeepseekV41AttentionStep,
+        hidden: torch.Tensor,
+        aux_hidden: torch.Tensor,
+        next_tokens_cpu: torch.Tensor,
+        branch_wins_cpu: torch.Tensor | None,
+        branch_wins_dev: torch.Tensor | None,
+        embeddings: torch.Tensor | None,
+        out_logprobs: torch.Tensor | None,
+        out_top_logprobs: torch.Tensor | None,
+        out_top_tokens: torch.Tensor | None,
+        *,
+        is_tree_mode: bool,
+        deferred_emb_copy: bool,
+        query_width: int,
+    ) -> V2ModelOutput:
+        if is_tree_mode and branch_wins_cpu is not None and branch_wins_dev is not None:
+            if not state.is_graph_warmup and deferred_emb_copy and embeddings is not None:
+                if any(int(val) >= 2 for val in branch_wins_cpu.tolist()):
+                    if not embeddings.is_contiguous():
+                        embeddings = embeddings.contiguous()
+                    ops.deepseek_v41_apply_tree_2b_emb_copy(embeddings, branch_wins_dev, query_width)
+            if state.tree is not None:
+                model.finish_dsv41_tree_verify(state.tree.journal.request_ids, next_tokens_cpu, branch_wins_cpu)
+        elif not state.is_graph_warmup and state.verify is not None:
+            model.finish_target_verify(state.verify.request_ids, next_tokens_cpu)
+        return V2ModelOutput(
+            hidden_states=hidden,
+            aux_hidden_states=aux_hidden,
+            # Single-step borrowed pinned view; valid until next verify step wraps the ring.
+            verified_next_tokens=next_tokens_cpu,
+            verified_embeddings=embeddings,
+            verified_logprobs=out_logprobs,
+            verified_top_logprobs=out_top_logprobs,
+            verified_top_tokens=out_top_tokens,
+        )
+
     def _copy_outputs_to_cpu(
         self,
         next_tokens_dev: torch.Tensor,
         branch_wins_dev: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if next_tokens_dev.device.type != "musa":
-            return next_tokens_dev.cpu(), (None if branch_wins_dev is None else branch_wins_dev.cpu())
-        next_elems = next_tokens_dev.numel()
-        if self._next_tokens_pin is None or self._next_tokens_pin.numel() < next_elems:
-            self._next_tokens_pin = torch.empty(
-                (max(256, next_elems),), dtype=torch.int64, device="cpu", pin_memory=True
-            )
-        next_pin_view = self._next_tokens_pin.narrow(0, 0, next_elems).view(next_tokens_dev.shape)
-        next_pin_view.copy_(next_tokens_dev, non_blocking=True)
-        win_pin_view: torch.Tensor | None = None
-        if branch_wins_dev is not None:
-            win_elems = branch_wins_dev.numel()
-            if self._branch_wins_pin is None or self._branch_wins_pin.numel() < win_elems:
-                self._branch_wins_pin = torch.empty(
-                    (max(64, win_elems),), dtype=torch.int64, device="cpu", pin_memory=True
-                )
-            win_pin_view = self._branch_wins_pin.narrow(0, 0, win_elems).view(branch_wins_dev.shape)
-            win_pin_view.copy_(branch_wins_dev, non_blocking=True)
-        torch.musa.current_stream(next_tokens_dev.device).synchronize()
-        return next_pin_view.clone(), (None if win_pin_view is None else win_pin_view.clone())
+        next_cpu, win_cpu, ev = self._enqueue_outputs_d2h(next_tokens_dev, branch_wins_dev)
+        if ev is not None:
+            ev.synchronize()
+        return next_cpu, win_cpu
 
     def try_verify(
         self,
@@ -869,10 +1155,13 @@ class DeepseekV41SampleVerifyRunner:
                     return None
                 vocab_local = int(local_logits.size(1))
                 vocab_offset = tp_rank * vocab_local if tp_size > 1 else 0
+                try_svg = is_static_local and not state.is_graph_warmup
                 if use_gpu_penalty_table:
-                    slot_ids_dev = self._prepare_penalty_table(sp, batch_size, vocab_local, vocab_offset, device)
+                    slot_ids_dev = self._prepare_penalty_table(
+                        sp, batch_size, vocab_local, vocab_offset, device, need_slot_ids_dev=not try_svg
+                    )
                 svg_out = None
-                if is_static_local and not state.is_graph_warmup:
+                if try_svg:
                     svg_out = self._svg.run(
                         local_logits,
                         draft_ids,
@@ -891,23 +1180,61 @@ class DeepseekV41SampleVerifyRunner:
                         branch_wins_dev = svg_out.branch_b_wins
                     if use_gpu_penalty_table:
                         slot_ids_dev = svg_out.slot_ids_dev
-                    embeddings = _preslice_tp8_verify_embeddings(
-                        aux_hidden,
-                        batch_size,
-                        query_width,
-                        tp_rank,
-                        tp_size,
-                        clone_fallback=False,
-                        allow_preslice=is_tree_mode,
-                    ).contiguous()
-                    deferred_emb_copy = is_tree_mode
+                    # Kick off async D2H immediately after SVG replay so host waits
+                    # on D2H completion while GPU finishes embedding preslice + penalty update.
+                    next_tokens_cpu, branch_wins_cpu, d2h_event = self._enqueue_outputs_d2h(
+                        next_tokens_dev, branch_wins_dev
+                    )
+                    d2h_synced = False
+                    try:
+                        embeddings = _preslice_tp8_verify_embeddings(
+                            aux_hidden,
+                            batch_size,
+                            query_width,
+                            tp_rank,
+                            tp_size,
+                            clone_fallback=False,
+                            allow_preslice=is_tree_mode,
+                        )
+                        if not embeddings.is_contiguous():
+                            embeddings = embeddings.contiguous()
+                        deferred_emb_copy = is_tree_mode
+                        self._update_penalty_table_accepted(slot_ids_dev, next_tokens_dev, batch_size, vocab_offset)
+                        if d2h_event is not None:
+                            d2h_synced = True
+                            d2h_event.synchronize()
+                    finally:
+                        if not d2h_synced and d2h_event is not None:
+                            d2h_event.synchronize()
                     self._log_limited(
                         "svg",
                         f"DSV4.1 sample verify graph active: batch={batch_size} q={query_width} "
                         f"max_k={max_top_k} pen_tbl={int(use_gpu_penalty_table)} tree={int(is_tree_mode)}",
                         tp_rank,
                     )
+                    return self._finalize_and_pack_output(
+                        model,
+                        state,
+                        hidden,
+                        aux_hidden,
+                        next_tokens_cpu,
+                        branch_wins_cpu,
+                        branch_wins_dev,
+                        embeddings,
+                        out_logprobs,
+                        out_top_logprobs,
+                        out_top_tokens,
+                        is_tree_mode=is_tree_mode,
+                        deferred_emb_copy=deferred_emb_copy,
+                        query_width=query_width,
+                    )
                 else:
+                    if use_gpu_penalty_table and slot_ids_dev is None and slot_ids is not None:
+                        slot_ids_dev = (
+                            slot_ids.narrow(0, 0, batch_size)
+                            .to(device=device, dtype=torch.int32, non_blocking=True)
+                            .contiguous()
+                        )
                     if use_gpu_penalty_table and self._penalty_table is not None and slot_ids_dev is not None:
                         packed = torch.empty((total_rows, k_pad * 2), dtype=torch.int32, device=device)
                         ops.deepseek_v41_local_penalty_topk_table_bf16_out(
@@ -1107,22 +1434,19 @@ class DeepseekV41SampleVerifyRunner:
         assert next_tokens_dev is not None
         self._update_penalty_table_accepted(slot_ids_dev, next_tokens_dev, batch_size, vocab_offset)
         next_tokens_cpu, branch_wins_cpu = self._copy_outputs_to_cpu(next_tokens_dev, branch_wins_dev)
-        if is_tree_mode and branch_wins_cpu is not None and branch_wins_dev is not None:
-            if not state.is_graph_warmup and deferred_emb_copy and embeddings is not None:
-                if any(int(val) >= 2 for val in branch_wins_cpu.tolist()):
-                    embeddings = embeddings.contiguous()
-                    ops.deepseek_v41_apply_tree_2b_emb_copy(embeddings, branch_wins_dev, query_width)
-            if state.tree is not None:
-                model.finish_dsv41_tree_verify(state.tree.journal.request_ids, next_tokens_cpu, branch_wins_cpu)
-        elif not state.is_graph_warmup and state.verify is not None:
-            model.finish_target_verify(state.verify.request_ids, next_tokens_cpu)
-
-        return V2ModelOutput(
-            hidden_states=hidden,
-            aux_hidden_states=aux_hidden,
-            verified_next_tokens=next_tokens_cpu,
-            verified_embeddings=embeddings,
-            verified_logprobs=out_logprobs,
-            verified_top_logprobs=out_top_logprobs,
-            verified_top_tokens=out_top_tokens,
+        return self._finalize_and_pack_output(
+            model,
+            state,
+            hidden,
+            aux_hidden,
+            next_tokens_cpu,
+            branch_wins_cpu,
+            branch_wins_dev,
+            embeddings,
+            out_logprobs,
+            out_top_logprobs,
+            out_top_tokens,
+            is_tree_mode=is_tree_mode,
+            deferred_emb_copy=deferred_emb_copy,
+            query_width=query_width,
         )

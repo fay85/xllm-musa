@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/Float8_e4m3fn.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <torch/cuda.h>
@@ -167,7 +168,7 @@ __device__ __forceinline__ float block_sum_4warps(float value,
   return warp_sums[0];
 }
 
-template <typename T, bool GEMMA, bool CACHE>
+template <typename T, bool GEMMA, bool CACHE, bool WRITE_FP8 = false>
 __global__ void __launch_bounds__(1024, 1)
     rmsnorm_vec8_kernel(const T* __restrict__ input,
                         const T* __restrict__ weight,
@@ -179,7 +180,9 @@ __global__ void __launch_bounds__(1024, 1)
                         int64_t input_row_stride,
                         int64_t out_row_stride,
                         float inv_hidden,
-                        float eps) {
+                        float eps,
+                        uint8_t* __restrict__ fp8_out = nullptr,
+                        float fp8_scale = 1.0f) {
   constexpr int kVec = 8;
   extern __shared__ __align__(16) float smem[];
   float* cached = smem;
@@ -236,6 +239,17 @@ __global__ void __launch_bounds__(1024, 1)
           gemma_from_float<T>(x_float.val.elem[i] * scale * weight_value);
     }
     *reinterpret_cast<Vec8<T>*>(out + out_base + col) = dst;
+    if constexpr (WRITE_FP8) {
+      // Match route_value() in deepseek_v41_w4a8.cu (clamp to +/-448 on the
+      // rounded BF16 output) instead of scaled_fp8_conversion().
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        const float value = gemma_to_float<T>(dst.val.elem[i]);
+        fp8_out[static_cast<int64_t>(row) * hidden + col + i] =
+            c10::Float8_e4m3fn(fminf(448.f, fmaxf(-448.f, value / fp8_scale)))
+                .x;
+      }
+    }
   }
 }
 
@@ -822,6 +836,78 @@ void rms_norm(torch::Tensor output,
     input = input.flatten(/*start_dim=*/0, /*end_dim=*/-2);
   }
   rms_norm_impl<false>(output, input, weight, eps);
+}
+
+void rms_norm_quant_fp8_static(torch::Tensor output,
+                               torch::Tensor fp8_output,
+                               torch::Tensor input,
+                               torch::Tensor weight,
+                               double eps,
+                               double scale) {
+  CHECK(input.is_contiguous() && output.is_contiguous() &&
+        weight.is_contiguous() && fp8_output.is_contiguous());
+  CHECK(input.scalar_type() == torch::kBFloat16 &&
+        output.scalar_type() == torch::kBFloat16 &&
+        weight.scalar_type() == torch::kBFloat16 &&
+        fp8_output.scalar_type() == torch::kUInt8);
+  CHECK(input.dim() == 2 && input.sizes() == output.sizes() &&
+        input.sizes() == fp8_output.sizes());
+  CHECK_GT(scale, 0.0);
+  const int32_t rows = static_cast<int32_t>(input.size(0));
+  const int32_t hidden = static_cast<int32_t>(input.size(1));
+  CHECK_GT(rows, 0);
+  CHECK(hidden % 8 == 0 && hidden <= 32768);
+  CHECK_EQ(weight.numel(), hidden);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const int32_t threads = rmsnorm_block_threads(rows, hidden);
+  const int32_t smem = cached_vec8_shared_bytes(hidden, threads, 8192);
+  const auto* input_ptr =
+      reinterpret_cast<const __nv_bfloat16*>(input.data_ptr<c10::BFloat16>());
+  const auto* weight_ptr =
+      reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<c10::BFloat16>());
+  auto* out_ptr =
+      reinterpret_cast<__nv_bfloat16*>(output.data_ptr<c10::BFloat16>());
+  CHECK(vec8_aligned(input_ptr, hidden) && vec8_aligned(weight_ptr, 0) &&
+        vec8_aligned(out_ptr, hidden));
+  if (hidden <= 8192) {
+    rmsnorm_vec8_kernel<__nv_bfloat16,
+                        /*GEMMA=*/false,
+                        /*CACHE=*/true,
+                        /*WRITE_FP8=*/true>
+        <<<rows, threads, smem, stream>>>(input_ptr,
+                                          weight_ptr,
+                                          out_ptr,
+                                          rows,
+                                          hidden,
+                                          rows,
+                                          0,
+                                          hidden,
+                                          hidden,
+                                          1.0f / hidden,
+                                          static_cast<float>(eps),
+                                          fp8_output.data_ptr<uint8_t>(),
+                                          static_cast<float>(scale));
+  } else {
+    rmsnorm_vec8_kernel<__nv_bfloat16,
+                        /*GEMMA=*/false,
+                        /*CACHE=*/false,
+                        /*WRITE_FP8=*/true>
+        <<<rows, threads, smem, stream>>>(input_ptr,
+                                          weight_ptr,
+                                          out_ptr,
+                                          rows,
+                                          hidden,
+                                          rows,
+                                          0,
+                                          hidden,
+                                          hidden,
+                                          1.0f / hidden,
+                                          static_cast<float>(eps),
+                                          fp8_output.data_ptr<uint8_t>(),
+                                          static_cast<float>(scale));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void fused_add_rms_norm(torch::Tensor& input,

@@ -501,6 +501,26 @@ class DeepseekV41MoE(nn.Module):
         self._common_gather_scale = bool(lo.item() == hi.item())
         return self._common_gather_scale
 
+    def _has_ragged_backend(self, rows: int, device: torch.device) -> bool:
+        return bool(self._ragged_provider) or (device.type == "musa" and rows <= _W4A8_BUILTIN_RAGGED_MAX_ROWS)
+
+    def partitioned_prefill_fp8_scale(
+        self, shard: Dsv41PrefillShard | None, device: torch.device
+    ) -> float | None:
+        if (
+            shard is None
+            or device.type != "musa"
+            or shard.world != 8
+            or not self._prefill_fp8_ep_gather
+            or not self._has_ragged_backend(shard.count, device)
+            or shard.count < self._ragged_min_rows
+            or shard.count > W4A8_RAGGED_MAX_ROWS
+            or self._gate_up_input_scale <= 0
+            or not self._has_common_gather_scale(device)
+        ):
+            return None
+        return self._gate_up_input_scale
+
     def forward(
         self,
         hidden: torch.Tensor,
@@ -510,6 +530,8 @@ class DeepseekV41MoE(nn.Module):
         shard: Dsv41PrefillShard | None = None,
         is_spec_verify: bool = False,
         full_prefill_window: bool = False,
+        local_fp8: torch.Tensor | None = None,
+        local_fp8_scale: float | None = None,
     ) -> torch.Tensor:
         if hidden.ndim != 2 or hidden.dtype != torch.bfloat16 or hidden.shape[1] != self.cfg.hidden_size:
             raise ValueError("DSV4.1 W4A8 experts require two-dimensional BF16 input with the model's hidden width")
@@ -526,9 +548,7 @@ class DeepseekV41MoE(nn.Module):
             raise RuntimeError("DSV4.1 W4A8 expert checkpoint weights and input scales must be loaded")
         if rows > W4A8_RAGGED_MAX_ROWS:
             raise ValueError(f"DSV4.1 W4A8 MoE supports at most {W4A8_RAGGED_MAX_ROWS} rows per step")
-        has_ragged_backend = bool(self._ragged_provider) or (
-            hidden.device.type == "musa" and rows <= _W4A8_BUILTIN_RAGGED_MAX_ROWS
-        )
+        has_ragged_backend = self._has_ragged_backend(rows, hidden.device)
         use_ragged = has_ragged_backend and rows >= self._ragged_min_rows
         if rows > W4A8_PADDED_MAX_ROWS and not has_ragged_backend:
             raise RuntimeError("DSV4.1 wide MoE prefill requires XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR")
@@ -546,7 +566,16 @@ class DeepseekV41MoE(nn.Module):
                 and self._has_common_gather_scale(hidden.device)
             )
             if use_fp8_gather:
-                to_send = ops.deepseek_v41_pack_gather_fp8(hidden, self._gate_up_input_scale)
+                if (
+                    local_fp8 is not None
+                    and local_fp8.shape == hidden.shape
+                    and local_fp8.dtype == torch.uint8
+                    and local_fp8.device == hidden.device
+                    and local_fp8_scale == self._gate_up_input_scale
+                ):
+                    to_send = local_fp8 if local_fp8.is_contiguous() else local_fp8.contiguous()
+                else:
+                    to_send = ops.deepseek_v41_pack_gather_fp8(hidden, self._gate_up_input_scale)
             else:
                 to_send = hidden
             if (

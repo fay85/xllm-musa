@@ -21,10 +21,12 @@ limitations under the License.
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/platform/platform.h"
 #include "core/util/threadpool.h"
 #include "core/util/utils.h"
 #include "processors/deepseek_v41_prompt_processor.h"
@@ -91,6 +93,81 @@ void copy_u8_patch_channel_to_bf16(const uint8_t* src_c,
   for (int64_t dy = dy_end; dy < patch_size; ++dy) {
     std::fill_n(dst_c + dy * patch_size, patch_size, pad_val);
   }
+}
+
+torch::Tensor patchify_u8_cpu(const torch::Tensor& resized,
+                              int64_t channels,
+                              int64_t n_vit_h,
+                              int64_t n_vit_w,
+                              int64_t patch_size,
+                              int64_t fit_h,
+                              int64_t fit_w,
+                              int64_t top,
+                              int64_t left) {
+  constexpr uint8_t kPadU8 = 127;
+  const torch::Tensor resized_contig = resized.contiguous();
+  const uint8_t* src = resized_contig.data_ptr<uint8_t>();
+  torch::Tensor pixel_values = torch::empty(
+      {n_vit_h * n_vit_w, channels, patch_size, patch_size},
+      torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+  uint8_t* dst = pixel_values.data_ptr<uint8_t>();
+  const int64_t c_stride_dst = patch_size * patch_size;
+  const int64_t patch_elems = channels * c_stride_dst;
+  const int64_t src_hw = fit_h * fit_w;
+  for (int64_t py = 0; py < n_vit_h; ++py) {
+    const int64_t y0 = py * patch_size;
+    const bool interior_y = (y0 >= top) && (y0 + patch_size <= top + fit_h);
+    for (int64_t px = 0; px < n_vit_w; ++px) {
+      const int64_t x0 = px * patch_size;
+      uint8_t* patch_dst = dst + (py * n_vit_w + px) * patch_elems;
+      if (interior_y && (x0 >= left) && (x0 + patch_size <= left + fit_w)) {
+        const int64_t base_off = (y0 - top) * fit_w + (x0 - left);
+        for (int64_t c = 0; c < channels; ++c) {
+          const uint8_t* src_c = src + c * src_hw + base_off;
+          uint8_t* dst_c = patch_dst + c * c_stride_dst;
+          for (int64_t dy = 0; dy < patch_size; ++dy) {
+            std::memcpy(dst_c + dy * patch_size,
+                        src_c + dy * fit_w,
+                        static_cast<size_t>(patch_size));
+          }
+        }
+        continue;
+      }
+      const int64_t dy_begin = std::clamp<int64_t>(top - y0, 0, patch_size);
+      const int64_t dy_end =
+          std::clamp<int64_t>(top + fit_h - y0, dy_begin, patch_size);
+      const int64_t dx_begin = std::clamp<int64_t>(left - x0, 0, patch_size);
+      const int64_t dx_end =
+          std::clamp<int64_t>(left + fit_w - x0, dx_begin, patch_size);
+      for (int64_t c = 0; c < channels; ++c) {
+        const uint8_t* src_c = src + c * src_hw;
+        uint8_t* dst_c = patch_dst + c * c_stride_dst;
+        for (int64_t dy = 0; dy < dy_begin; ++dy) {
+          std::memset(
+              dst_c + dy * patch_size, kPadU8, static_cast<size_t>(patch_size));
+        }
+        for (int64_t dy = dy_begin; dy < dy_end; ++dy) {
+          const int64_t sy = y0 + dy - top;
+          const uint8_t* src_row = src_c + sy * fit_w;
+          uint8_t* dst_row = dst_c + dy * patch_size;
+          std::memset(dst_row, kPadU8, static_cast<size_t>(dx_begin));
+          if (dx_end > dx_begin) {
+            std::memcpy(dst_row + dx_begin,
+                        src_row + (x0 + dx_begin - left),
+                        static_cast<size_t>(dx_end - dx_begin));
+          }
+          std::memset(dst_row + dx_end,
+                      kPadU8,
+                      static_cast<size_t>(patch_size - dx_end));
+        }
+        for (int64_t dy = dy_end; dy < patch_size; ++dy) {
+          std::memset(
+              dst_c + dy * patch_size, kPadU8, static_cast<size_t>(patch_size));
+        }
+      }
+    }
+  }
+  return pixel_values;
 }
 
 torch::Tensor normalize_u8_patches_to_bf16(const torch::Tensor& resized,
@@ -264,6 +341,7 @@ DeepseekV41ImageProcessor::DeepseekV41ImageProcessor(
       << "max_image_tokens must be 0 (disabled) or at least " << min_max_tokens
       << ", got " << max_n_token_;
   min_pixels_ = args.mm_image_min_pixels();
+  keep_uint8_patches_ = Platform::is_musa();
 }
 
 DeepseekV41ImageProcessor::Canvas DeepseekV41ImageProcessor::plan_canvas(
@@ -362,6 +440,13 @@ torch::Tensor DeepseekV41ImageProcessor::process_image(
   torch::Tensor resized = transforms::resize_pil_bicubic(image, fit_h, fit_w);
   const int64_t top = (best_height - fit_h) / 2;
   const int64_t left = (best_width - fit_w) / 2;
+  if (keep_uint8_patches_ && resized.device().is_cpu() &&
+      resized.scalar_type() == torch::kUInt8) {
+    // Keep uint8 patches on CPU so the MUSA vision encoder performs
+    // H2D + LUT normalization in one device pass.
+    return patchify_u8_cpu(
+        resized, channels, n_vit_h, n_vit_w, p, fit_h, fit_w, top, left);
+  }
   return normalize_u8_patches_to_bf16(
       resized, channels, n_vit_h, n_vit_w, p, fit_h, fit_w, top, left);
 }

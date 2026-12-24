@@ -87,8 +87,13 @@ class DsparkSwaMetadataBuilder:
             and not return_draft_logits
             and not enable_probabilistic_draft
         ) or bool(getattr(metadata, "dsv41_fused_linear_draft", False))
-        raw_suffix = getattr(metadata, "suffix_draft_tokens", None) or ()
-        suffix_draft_tokens = tuple(int(value) for value in raw_suffix)
+        raw_suffix = getattr(metadata, "suffix_draft_tokens", None)
+        if not raw_suffix:
+            suffix_draft_tokens: tuple[int, ...] = ()
+        elif isinstance(raw_suffix, tuple):
+            suffix_draft_tokens = raw_suffix
+        else:
+            suffix_draft_tokens = tuple(raw_suffix)
         is_graph_warmup = bool(getattr(metadata, "is_graph_warmup", False))
         return DsparkSwaMetadata(
             self._caches,

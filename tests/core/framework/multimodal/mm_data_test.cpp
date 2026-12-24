@@ -171,6 +171,70 @@ TEST(MMDataEncoderHandoffTest, GathersImagesAcrossSequenceWindows) {
                     torch::kBool)));
 }
 
+TEST(MMDataEncoderHandoffTest, EncoderInputGatherHandlesMultiImageUInt8Pixels) {
+  auto make_item = [](const torch::Tensor& pixels) {
+    MMDataItem item(MMType::IMAGE);
+    if (pixels.defined()) {
+      item.add("pixel_values", pixels);
+    } else {
+      item.mutable_data()["pixel_values"] = torch::Tensor();
+    }
+    return item;
+  };
+  const torch::Tensor p0 = torch::full({1, 3, 2, 2}, 10, torch::kUInt8);
+  const torch::Tensor p1 = torch::full({2, 3, 2, 2}, 20, torch::kUInt8);
+
+  // Multi-image uint8 pixel_values stay unconcatenated only on MUSA.
+  MMBatchData multi_u8(std::vector<MMData>{
+      MMData(MMType::IMAGE, MMItemVec{make_item(p0), make_item(p1)})});
+  EncoderInputGatherVisitor gather_multi_u8;
+  ASSERT_TRUE(multi_u8.foreach (gather_multi_u8));
+  ASSERT_TRUE(gather_multi_u8.finish(multi_u8));
+#if defined(USE_MUSA)
+  const auto vec_opt = multi_u8.get<std::vector<torch::Tensor>>("pixel_values");
+  ASSERT_TRUE(vec_opt.has_value());
+  ASSERT_EQ(vec_opt->size(), 2u);
+  EXPECT_TRUE(torch::equal((*vec_opt)[0], p0));
+  EXPECT_TRUE(torch::equal((*vec_opt)[1], p1));
+#else
+  const auto cat_opt = multi_u8.get<torch::Tensor>("pixel_values");
+  ASSERT_TRUE(cat_opt.has_value());
+  EXPECT_EQ(cat_opt->size(0), 3);
+#endif
+
+  // Single uint8 item concatenates cleanly into a single tensor.
+  MMBatchData single_u8(
+      std::vector<MMData>{MMData(MMType::IMAGE, MMItemVec{make_item(p0)})});
+  EncoderInputGatherVisitor gather_single_u8;
+  ASSERT_TRUE(single_u8.foreach (gather_single_u8));
+  ASSERT_TRUE(gather_single_u8.finish(single_u8));
+  ASSERT_TRUE(single_u8.get<torch::Tensor>("pixel_values").has_value());
+  EXPECT_TRUE(
+      torch::equal(single_u8.get<torch::Tensor>("pixel_values").value(), p0));
+
+  // Non-uint8 multi-image items still concatenate.
+  const torch::Tensor bf0 = torch::ones({1, 3, 2, 2}, torch::kBFloat16);
+  const torch::Tensor bf1 = torch::full({2, 3, 2, 2}, 2.0, torch::kBFloat16);
+  MMBatchData multi_bf16(std::vector<MMData>{
+      MMData(MMType::IMAGE, MMItemVec{make_item(bf0), make_item(bf1)})});
+  EncoderInputGatherVisitor gather_bf16;
+  ASSERT_TRUE(multi_bf16.foreach (gather_bf16));
+  ASSERT_TRUE(gather_bf16.finish(multi_bf16));
+  ASSERT_TRUE(multi_bf16.get<torch::Tensor>("pixel_values").has_value());
+  EXPECT_EQ(multi_bf16.get<torch::Tensor>("pixel_values").value().size(0), 3);
+
+  // Undefined tensor prevents concatenation and keeps vector form.
+  MMBatchData with_undef(std::vector<MMData>{
+      MMData(MMType::IMAGE, MMItemVec{make_item(p0), make_item({})})});
+  EncoderInputGatherVisitor gather_undef;
+  ASSERT_TRUE(with_undef.foreach (gather_undef));
+  ASSERT_TRUE(gather_undef.finish(with_undef));
+  const auto undef_vec =
+      with_undef.get<std::vector<torch::Tensor>>("pixel_values");
+  ASSERT_TRUE(undef_vec.has_value());
+  EXPECT_EQ(undef_vec->size(), 2u);
+}
+
 MMData make_codec_media() {
   MMDataItem item(MMType::IMAGE);
   item.mutable_data()["pixel_values"] = torch::arange(6).reshape({2, 3});
