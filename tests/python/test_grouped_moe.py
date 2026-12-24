@@ -395,10 +395,10 @@ def test_alltoall_unpermute_preserves_fp32_router_weights(
     )
     monkeypatch.setattr(torch.distributed, "all_to_all_single", lambda received, sent, **_kwargs: received.copy_(sent))
     monkeypatch.setattr(moe, "_alltoall_variable_rows", lambda value, *_args: value)
-    monkeypatch.setattr(moe, "_ep_grouped_w8a8", lambda *_args: torch.ones(2, 8, dtype=hidden_dtype))
+    monkeypatch.setattr(moe, "_grouped_a8_experts", lambda *_args: torch.ones(2, 8, dtype=hidden_dtype))
     unpermute = MagicMock(return_value=hidden)
     monkeypatch.setattr(moe.torch_npu, "npu_moe_token_unpermute", unpermute, raising=False)
-    result = moe._ep_moe_w8a8_alltoall_impl(
+    result = moe._ep_moe_quantized_alltoall_impl(
         hidden,
         weights,
         ids,
@@ -637,3 +637,38 @@ def test_megamoe_rejects_invalid_clamp_before_native_call(monkeypatch: pytest.Mo
             swiglu_limit=limit,
         )
     native.assert_not_called()
+
+
+def test_megamoe_forwards_both_packed_expert_biases(monkeypatch: pytest.MonkeyPatch) -> None:
+    moe = _load_npu_moe_module()
+    x = torch.ones(3, 16, dtype=torch.bfloat16)
+    w13 = torch.zeros(2, 16, 2, dtype=torch.int32)
+    w2 = torch.zeros(2, 8, 2, dtype=torch.int32)
+    scale = torch.ones(2, 1, 16, dtype=torch.int64)
+    bias = torch.arange(32, dtype=torch.float32).reshape(2, 16)
+    native = MagicMock(return_value=(x.clone(), None))
+    monkeypatch.setattr(torch.ops.xllm_ops, "mega_moe", native, raising=False)
+    args = (
+        torch.ones(8, dtype=torch.int32),
+        x,
+        torch.zeros(3, 1, dtype=torch.int32),
+        torch.ones(3, 1),
+        w13,
+        w2,
+        scale,
+        scale,
+        4,
+        2,
+        8192,
+        3,
+    )
+    with pytest.raises(ValueError, match="both projection biases"):
+        moe.mega_moe(*args, w13_scale_bias=bias)
+    with pytest.raises(ValueError, match="per-channel"):
+        moe.mega_moe(*args[:6], scale.expand(-1, 2, -1), *args[7:], w13_scale_bias=bias, w2_scale_bias=bias)
+    native.assert_not_called()
+    mask = torch.tensor([True, False, True])
+    result = moe.mega_moe(*args, x_active_mask=mask, w13_scale_bias=bias, w2_scale_bias=-bias)
+    torch.testing.assert_close(result, x * mask[:, None])
+    torch.testing.assert_close(torch.stack(native.call_args.args[-2]), bias)
+    torch.testing.assert_close(torch.stack(native.call_args.args[-1]), -bias)

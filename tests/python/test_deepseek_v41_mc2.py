@@ -252,6 +252,7 @@ def _make_moe(**overrides: Any) -> v41.DeepseekV41W8A8MoE:
     moe.layer_id = 0
     moe.hash_layer = False
     moe.w4a8_dynamic = False
+    moe._eplv2_mega_moe_enabled = False
     moe.moe_tp_size = 1
     moe.dp_size = 1
     moe.dp_rank = 0
@@ -1049,7 +1050,7 @@ def test_mc2_graph_mask_pads_extra_tp_lanes() -> None:
     assert torch.equal(mask, torch.tensor([False]))
 
 
-def test_mc2_dispatch_and_combine_share_graph_padding_mask(mc2: _Mc2Recorder) -> None:
+def test_mc2_dispatch_and_combine_share_graph_padding_mask(mc2: _Mc2Recorder, monkeypatch: pytest.MonkeyPatch) -> None:
     context = _capture_context()
     context.metadata.slot_mapping = torch.tensor([0, -1, -1], dtype=torch.int32)
     with forward_context(context):
@@ -1058,3 +1059,17 @@ def test_mc2_dispatch_and_combine_share_graph_padding_mask(mc2: _Mc2Recorder) ->
     combine = next(args for name, args in mc2.calls if name == "combine")
     assert dispatch["x_active_mask"] is combine["x_active_mask"]
     assert torch.equal(dispatch["x_active_mask"], torch.tensor([True, False, False]))
+
+    moe = _make_moe(w4a8_dynamic=True, _eplv2_mega_moe_enabled=True, _mega_moe_num_max_tokens_per_rank=3)
+    moe.experts_w13 = moe.experts_w13.int()
+    moe.experts_w2 = moe.experts_w2.int()
+    moe.experts_w13_scale_bias = moe.experts_w2_scale_bias = torch.zeros(1)
+    active = torch.tensor([True, True, False])
+    context.metadata.local_moe_active_mask = active
+    monkeypatch.setattr(moe, "_fixed_expert_dispatch", lambda x, ids, weights, mask, *a, **kw: x * mask[:, None])
+    monkeypatch.setattr(kernels, "mc2_w4a8_experts", lambda x, *args: x.bfloat16(), raising=False)
+    hidden = torch.ones_like(_mc2_hidden())
+    with forward_context(context):
+        torch.testing.assert_close(moe.forward(hidden), hidden * active[:, None] + 0.25)
+        moe._mega_moe_num_max_tokens_per_rank = 2
+        torch.testing.assert_close(moe.forward(hidden), torch.full_like(hidden, 0.75))

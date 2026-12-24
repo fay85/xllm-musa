@@ -359,6 +359,7 @@ class _StaticAttentionMetadata:
     is_prefill: bool = False
     is_chunked_prefill: bool = False
     mega_moe_token_mask: torch.Tensor | None = None
+    local_moe_active_mask: torch.Tensor | None = None
     is_mixed: bool = False
     is_spec_verify: bool = False
     # Verify group width baked into this captured graph (0 = plain decode).
@@ -2503,6 +2504,11 @@ class DecodeAclGraphRunner(BaseRunner):
             # One mask slot per padded row across all DP ranks. aclnnMegaMoe
             # dispatches the fixed graph shape over EP, so padded lanes must be
             # marked inactive or they are routed as real tokens.
+            local_moe_active_mask=(
+                torch.zeros(padded_batch_size, dtype=torch.bool, device=device)
+                if getattr(self.model, "needs_local_moe_mask", False)
+                else None
+            ),
             mega_moe_token_mask=(
                 torch.zeros(
                     padded_batch_size * self.dp_size,
@@ -2852,6 +2858,23 @@ class DecodeAclGraphRunner(BaseRunner):
             block_table,
             batch_size,
         )
+        local_mask = static_metadata.local_moe_active_mask
+        if local_mask is not None:
+            # DSA can synthesize slot 0 for both live and dummy rows. Refresh
+            # this buffer on every replay, independently of the KV write slots.
+            live = batch_size
+            raw = getattr(metadata, "raw_dp_execution_token_counts", None)
+            if static_metadata.is_dummy or (raw and raw[self.dp_rank] == 0):
+                live = 0
+            elif not static_metadata.is_spec_verify:
+                if raw:
+                    live = min(live, raw[self.dp_rank])
+                scheduled = _scheduled_token_widths(input_batch)
+                if scheduled:
+                    live = min(live, sum(scheduled))
+            torch.ge(static_metadata.slot_mapping, 0, out=local_mask)
+            if live < batch_size:
+                local_mask[live:].zero_()
         self._fill_mega_moe_token_mask(entry, metadata, batch_size)
         if self.execution_metadata_builders:
             graph_input_batch = self._build_padded_input_batch(

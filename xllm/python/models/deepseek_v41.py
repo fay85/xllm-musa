@@ -42,7 +42,7 @@ dequant, MXFP4 dequant):
     experts and one shared expert.
   * ``DeepseekV41ForCausalLM`` -- checkpoint-mode-aware construction and
     loading: ``fp8`` (official FP8-block/MXFP4 release, dequantized to bf16
-    at load), ``ascend`` (W8A8 export, existing kernel path) and ``none``.
+    at load), ``ascend`` (W8A8 or mixed W4A8 export) and ``none``.
 
 Vision and the DSpark draft model are out of scope here; their checkpoint
 tensors are simply not consumed. Engram IS implemented
@@ -87,7 +87,7 @@ from xllm.python.distributed import (
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
-from xllm.python.layers.moe_parallel import ep_apply_local, ep_gather_tokens, ep_reduce_scatter
+from xllm.python.layers.moe_parallel import dp_gather_tokens, ep_apply_local, ep_gather_tokens, ep_reduce_scatter
 from xllm.python.layers.sequence_parallel import sp_all_gather, sp_row_parallel_projection, sp_shard
 from xllm.python.layers.sequence_parallel_metadata import EpSpTokenLayout, SpMetadata, build_flashcomm1_layout
 from xllm.python.model_executor.forward_context import (
@@ -577,7 +577,7 @@ def _detect_v41_quant_mode(config: dict) -> str:
     ``quantization_config.quant_method == "fp8"`` selects the official
     FP8-block/MXFP4 release (dequantized to bf16 at load); a
     ``quant_model_description.json`` or ``quant_method == "ascend"`` selects
-    the W8A8 Eco-Tech export; anything else is bf16.
+    an Ascend export with W8A8 or packed W4A8 routed experts. Otherwise use bf16.
     """
     model_path = config.get("model_path")
     if not model_path:
@@ -959,11 +959,15 @@ def _moe_mc2_graph_active_mask(
     hidden: torch.Tensor,
     sp_metadata: SpMetadata | None,
 ) -> torch.Tensor | None:
-    """Drop ACL graph padding using the runner's replay-updated slot sentinel."""
+    """Slice the replay-updated local mask to the same TP owners as hidden."""
     if not in_acl_graph():
         return None
     context = get_forward_context_or_none()
-    slots = getattr(context.metadata, "slot_mapping", None) if context is not None else None
+    if context is None:
+        return None
+    slots = getattr(context.metadata, "local_moe_active_mask", None)
+    if slots is None:
+        slots = getattr(context.metadata, "slot_mapping", None)
     if slots is None:
         return None
     masks = context.layer_shared_cache.setdefault(_moe_mc2_graph_active_mask, {})
@@ -976,11 +980,11 @@ def _moe_mc2_graph_active_mask(
     if sp_metadata is not None:
         padding = sp_metadata.padded_rows - slots.numel()
         if padding:
-            slots = F.pad(slots, (0, padding), value=-1)
+            slots = F.pad(slots, (0, padding), value=False if slots.dtype == torch.bool else -1)
         slots = slots.narrow(0, sp_metadata.local_offset, sp_metadata.local_rows)
     if slots.numel() != hidden.shape[0]:
         raise ValueError("MC2 graph slot mapping must match the local token rows")
-    mask = slots >= 0
+    mask = slots if slots.dtype == torch.bool else slots >= 0
     # Retain the source slot tensor: temporary views must not reuse its key.
     masks[key] = (original_slots, mask)
     return mask
@@ -1010,10 +1014,7 @@ def _log_moe_mc2_active(ep_rank: int, ep_size: int) -> None:
     global _moe_mc2_active_logged
     if not _moe_mc2_active_logged:
         _moe_mc2_active_logged = True
-        logger.info(
-            f"MoE MC2 decode path active (ep_rank={ep_rank} ep_size={ep_size}, "
-            "chain=dispatch_v2_int8->grouped_matmul->dequant_swiglu_quant->grouped_matmul->combine_v2)"
-        )
+        logger.info(f"MoE MC2 decode path active (ep_rank={ep_rank} ep_size={ep_size})")
 
 
 def _log_moe_mc2_fallback(reason: str, enabled: bool) -> None:
@@ -2062,15 +2063,17 @@ class DeepseekV41MoE(nn.Module):
         input_ids: torch.Tensor | None = None,
         post_norm: nn.Module | None = None,
     ) -> torch.Tensor:
-        # The decoder layer delegates the FFN RMSNorm here when the MoE tier is
-        # used (``post_norm``), so the norm runs exactly once and the layer no
-        # longer pre-normalises. This path never gathers across DP, so the eager
-        # norm suffices: ``_selection_logits`` already re-derives the fp32
-        # routing input from the normalised activation.
         if post_norm is not None:
             hidden = post_norm(hidden)
         shape = hidden.shape
-        x = hidden.reshape(-1, self.cfg.hidden_size)
+        local = hidden.reshape(-1, self.cfg.hidden_size)
+        # DSpark ranks own different draft blocks (or one dummy token).
+        # Align tokens before EP reduction. The text-only draft ignores bias_vl.
+        x = local
+        scatter = None
+        if getattr(self, "_moe_is_dspark_draft", False) and self.ep_size > 1 and self.cfg.dp_size > 1:
+            x, scatter = dp_gather_tokens(local, self.cfg.dp_size, self.cfg.dp_rank)
+            input_ids = None
         logits, scores = self._selection_logits(x, input_ids)
         # The bias picks experts but does not scale them.
         indices = logits.topk(self.topk, dim=-1).indices
@@ -2116,7 +2119,9 @@ class DeepseekV41MoE(nn.Module):
             from xllm.python import distributed as _distributed
 
             _distributed.moe_ep_all_reduce(y)
-        y += self._shared_forward(x).float()
+        if scatter is not None:
+            y = scatter.scatter(y)
+        y += self._shared_forward(local).float()
         return y.type_as(x).view(shape)
 
     def _shared_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -2233,10 +2238,10 @@ class DeepseekV41SharedMLP(DeepseekV3MLP):
 
 
 class DeepseekV41W8A8MoE(DeepseekV4MoE):
-    """Ascend W8A8-export MoE (existing V4 kernel path, NPU-only).
+    """Ascend MoE with W8A8 shared experts and W8A8 or W4A8 routed experts.
 
     Keeps the bias-based ``moe_gating_top_k_hash`` routing and the grouped
-    W8A8 expert GEMMs; the visual-token ``bias_vl`` selection bias of the
+    expert GEMMs. The visual-token ``bias_vl`` selection bias of the
     official checkpoint is loaded but only applied by the torch MoE (the
     multimodal path lands with the vision phase).
 
@@ -2361,6 +2366,18 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         if getattr(self, "_fused_ep_weights_prepared", False):
             return
         super().process_weights_after_loading()
+        if self.w4a8_dynamic:
+            # V4 has already packed the weights in NZ and encoded the scales.
+            # DispatchFFNCombine only supports INT8. MegaMoE takes the same
+            # per-channel payloads as the W4A8 GMM, including the MSD biases.
+            self._eplv2_ffn_combine_enabled = False
+            if self._eplv2_mega_moe_enabled:
+                if self.experts_w13_scale.size(1) != 1 or self.experts_w2_scale.size(1) != 1:
+                    raise ValueError("V4.1 MegaMoE W4A8 requires per-channel scales")
+                self.mega_moe_w13_scale = self.experts_w13_scale
+                self.mega_moe_w2_scale = self.experts_w2_scale
+            self._fused_ep_weights_prepared = True
+            return
         if not (self._eplv2_mega_moe_enabled or self._eplv2_ffn_combine_enabled):
             return
         for parameter in (self.experts_w13, self.experts_w2):
@@ -2383,6 +2400,14 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         self._mega_moe_scales_encoded = True
         self._fused_ep_weights_prepared = True
 
+    def _log_decode_mega_bypass(self, reason: str) -> None:
+        if not in_acl_graph() or self.layer_id != 0 or not self.w4a8_dynamic or not self._eplv2_mega_moe_enabled:
+            return
+        if getattr(self, "_decode_mega_bypass_logged", False):
+            return
+        logger.info(f"W4A8 MegaMoE decode graph bypassed: {reason}")
+        self._decode_mega_bypass_logged = True
+
     def _mc2_ep_size(self) -> int:
         return self.cfg.ep_size if self.cfg.ep_size > 0 else self.cfg.tp_size
 
@@ -2396,11 +2421,14 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         """Decode-time MC2 expert path, or the portable base forward.
 
         ``--enable_fused_mc2`` (the C++ gflag bridged by
-        ``PyCausalLM::build_config_dict``; default off) replaces ONLY the decode
+        ``PyCausalLM::build_config_dict``; auto-enabled for EPLv2) replaces ONLY the decode
         expert step with the fused all-to-all dispatch/combine kernels and folds
         the EP reduction into ``combine_v2``. Every guard failure falls back to
         ``DeepseekV4MoE.forward`` verbatim, so OFF and every unsupported
         configuration stay bit-for-bit identical to the base path.
+
+        W4A8 MegaMoE decode shares MC2 admission, including the 256-row
+        per-rank DP limit. Its communication capacity is an additional bound.
 
         Under ``dp_size > 1`` the override runs on this replica's OWN rows, like
         the C++ mode-0 EP2 branch (``fused_moe.cpp:2853-2874``): no DP
@@ -2420,19 +2448,22 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
             if self.cfg.cp_size > 1:
                 return self._forward_cp_experts(hidden, post_norm)
             return self._forward_eplv2(hidden, post_norm, sp_metadata)
+        if not self.enable_fused_mc2:
+            self._log_decode_mega_bypass("fused MC2 disabled")
         if sp_metadata is not None:
             if self.enable_fused_mc2 and in_acl_graph() and self._mc2_guard_reason(hidden) is None:
                 # The decoder already owns disjoint TP rows; MC2 combines
                 # directly to those owners and keeps the residual stream local.
                 return self._forward_mc2_decode(hidden, post_norm, sp_metadata=sp_metadata)
+            self._log_decode_mega_bypass("FlashComm1 dispatch")
             return self._forward_flashcomm1(hidden, post_norm, sp_metadata)
         if self.enable_fused_mc2:
             reason = self._mc2_guard_reason(hidden)
             if reason is None:
                 ep_rank = self._mc2_ep_rank(hidden)
                 _log_moe_mc2_collective(ep_rank, self._mc2_ep_size())
-                _log_moe_mc2_active(ep_rank, self._mc2_ep_size())
                 return self._forward_mc2_decode(hidden, post_norm)
+            self._log_decode_mega_bypass(reason)
             # Pure logging: the draft owns its own one-shot latch so Fix-1's exit
             # is observable even after the target's latch was consumed. The
             # branch keys on the same predicate the guard used, so it never
@@ -2531,8 +2562,31 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                 self._mega_moe_num_max_tokens_per_rank,
                 x_active_mask=dispatch_mask,
                 swiglu_limit=self.cfg.swiglu_limit,
+                w13_scale_bias=self.experts_w13_scale_bias if self.w4a8_dynamic else None,
+                w2_scale_bias=self.experts_w2_scale_bias if self.w4a8_dynamic else None,
             )
         return routed[: normalized.shape[0]]
+
+    def _dispatch_alltoall(
+        self, normalized: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        return kernels.ep_moe_quantized_alltoall(
+            normalized,
+            weights,
+            indices.to(torch.int32),
+            self.experts_w13,
+            self.experts_w2,
+            self.experts_w13_scale,
+            self.experts_w2_scale,
+            ep_size=self.cfg.ep_size,
+            ep_rank=self.cfg.ep_rank,
+            num_experts=self.num_total_experts,
+            x_active_mask=mask,
+            swiglu_limit=self.cfg.swiglu_limit,
+            swiglu_mode=1,
+            w13_scale_bias=self.experts_w13_scale_bias if self.w4a8_dynamic else None,
+            w2_scale_bias=self.experts_w2_scale_bias if self.w4a8_dynamic else None,
+        )
 
     def _forward_cp_experts(self, hidden: torch.Tensor, post_norm: nn.Module | None) -> torch.Tensor:
         """Route CP-owned rows to their experts, including uneven and empty owners."""
@@ -2570,21 +2624,7 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                 cache[key] = int(extent.item())
             routed = self._bounded_ffn_dispatch(normalized, indices.int(), weights, mask, cache[key])
         else:
-            routed = kernels.ep_moe_w8a8_alltoall(
-                normalized,
-                weights,
-                indices.to(torch.int32),
-                self.experts_w13,
-                self.experts_w2,
-                self.experts_w13_scale,
-                self.experts_w2_scale,
-                ep_size=cfg.ep_size,
-                ep_rank=cfg.ep_rank,
-                num_experts=self.num_total_experts,
-                x_active_mask=mask,
-                swiglu_limit=cfg.swiglu_limit,
-                swiglu_mode=1,
-            )
+            routed = self._dispatch_alltoall(normalized, weights, indices, mask)
         if not getattr(self, "_cp_dispatch_logged", False):
             logger.info(
                 "EPLV2_PCP_ACTIVE ep_rank=%d cp_rank=%d source_rows=%d backend=%s",
@@ -2660,29 +2700,10 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         hidden: torch.Tensor,
         post_norm: nn.Module | None,
     ) -> torch.Tensor:
-        """Run V4.1 W8A8 routing and local experts before EP ReduceScatter.
-
-        The ordinary path retains DeepseekV4MoE.forward unchanged. FlashComm1
-        owns the EP token layout and reduction, so only its V4.1 bias-based
-        routing and grouped W8A8 expert calculation are performed here.
-        """
+        """Route gathered rows through the same local experts as the ordinary path."""
         hidden, topk_weights, topk_idx = self._w8a8_bias_topk(hidden, post_norm)
         topk_weights = self._ep_local_masked_weights(topk_weights, topk_idx)
-        return kernels.grouped_moe_with_selected_experts(
-            hidden,
-            topk_weights,
-            topk_idx.to(torch.int32),
-            self.experts_w13,
-            self.experts_w2,
-            self.experts_w13_scale,
-            self.experts_w2_scale,
-            self.experts_w13_offset,
-            self.experts_w2_offset,
-            self.num_total_experts,
-            self.start_expert_id,
-            self.num_experts_per_rank,
-            self.cfg.swiglu_limit,
-        )
+        return self._run_selected_experts(hidden, topk_weights, topk_idx)
 
     def _forward_eplv2(
         self, hidden: torch.Tensor, post_norm: nn.Module | None, sp_metadata: SpMetadata | None
@@ -2739,21 +2760,7 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                 active_rows_total=sum(metadata.raw_dp_execution_token_counts),
             )
         else:
-            routed = kernels.ep_moe_w8a8_alltoall(
-                normalized,
-                weights,
-                indices,
-                self.experts_w13,
-                self.experts_w2,
-                self.experts_w13_scale,
-                self.experts_w2_scale,
-                ep_size=self.cfg.ep_size,
-                ep_rank=self.cfg.ep_rank,
-                num_experts=self.num_total_experts,
-                x_active_mask=mask,
-                swiglu_limit=self.cfg.swiglu_limit,
-                swiglu_mode=1,
-            )
+            routed = self._dispatch_alltoall(normalized, weights, indices, mask)
         if shared_stream is not None:
             current.wait_stream(shared_stream)
             shared.record_stream(current)
@@ -2807,8 +2814,8 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
             return "not a (non-dummy) decode step"
         if self.hash_layer:
             return "hash-routed layer"
-        if self.w4a8_dynamic:
-            return "W4A8 expert path"
+        if self.w4a8_dynamic and self.experts_w13.dtype != torch.int32:
+            return "W4A8 expert weights are not packed"
         if self.moe_tp_size != 1:
             return f"moe_tp_size={self.moe_tp_size} (MC2 requires 1)"
         ep_size = self._mc2_ep_size()
@@ -2911,7 +2918,6 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         ``group_tp=""``/``tp_world_size=1`` requires ``moe_tp_size == 1``.
         """
         from xllm.python import distributed as _distributed
-        from xllm.python import kernels
 
         device = hidden.device
         ep_size = self._mc2_ep_size()
@@ -2926,7 +2932,6 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         # slice that device tensor to the same TP owners as the hidden rows.
         # Keep dispatch/combine capacities unchanged and pass the SAME mask to
         # both operators. Eager execution retains its existing unmasked layout.
-        global_bs = hidden.shape[0] * ep_size if self.dp_size == 1 else 0
         x_active_mask = _moe_mc2_graph_active_mask(hidden, sp_metadata)
 
         # 1-2) Normalize local rows and route with the same W8A8 bias top-k
@@ -2945,7 +2950,61 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
             with torch.npu.stream(shared_stream):
                 shared_out = self._run_gated_shared_experts(hidden)
 
-        # 3) Dispatch -> local grouped W8A8 experts -> combine, on this rank's
+        # EPLv2 owns one source per token at TP=1. Captured decode uses
+        # identical capacities on every rank and refreshes the padding mask
+        # on replay. Eager and non-eligible steps keep split MC2 dispatch.
+        if (
+            self.w4a8_dynamic
+            and self._eplv2_mega_moe_enabled
+            and self.cfg.tp_size == 1
+            and x_active_mask is not None
+            and hidden.shape[0] <= self._mega_moe_num_max_tokens_per_rank
+        ):
+            routed_out = self._fixed_expert_dispatch(
+                hidden, expert_ids, expert_scales, x_active_mask, hidden.shape[0], use_ffn_combine=False
+            )
+            if self.layer_id == 0 and not getattr(self, "_decode_mega_logged", False):
+                logger.info(f"W4A8 MegaMoE decode graph active ep_rank={ep_rank} rows={hidden.shape[0]}")
+                self._decode_mega_logged = True
+        else:
+            if self.w4a8_dynamic and self._eplv2_mega_moe_enabled:
+                if self.cfg.tp_size != 1:
+                    self._log_decode_mega_bypass(f"requires TP1, got TP{self.cfg.tp_size}")
+                elif x_active_mask is None:
+                    self._log_decode_mega_bypass("missing active mask")
+                else:
+                    self._log_decode_mega_bypass(
+                        f"{hidden.shape[0]} rows exceed capacity {self._mega_moe_num_max_tokens_per_rank}"
+                    )
+            _log_moe_mc2_active(ep_rank, ep_size)
+            routed_out = self._dispatch_mc2(
+                hidden, expert_ids, expert_scales, x_active_mask, ep_rank, ep_size, group_ep
+            )
+
+        # 4) Shared expert on the same local (post-norm) rows, then add. The
+        #    shared expert is per-row, so this matches the base class; the routed
+        #    partials were already scattered-and-accumulated by ``combine_v2`` and
+        #    the guard pins ``moe_tp_size == 1``, so no explicit reduction runs
+        #    here (doing so would double the routed contribution).
+        if shared_stream is None:
+            shared_out = self._run_gated_shared_experts(hidden)
+        else:
+            current.wait_stream(shared_stream)
+            shared_out.record_stream(current)
+        return routed_out + shared_out
+
+    def _dispatch_mc2(
+        self,
+        hidden: torch.Tensor,
+        expert_ids: torch.Tensor,
+        expert_scales: torch.Tensor,
+        x_active_mask: torch.Tensor | None,
+        ep_rank: int,
+        ep_size: int,
+        group_ep: str,
+    ) -> torch.Tensor:
+        global_bs = hidden.shape[0] * ep_size if self.dp_size == 1 else 0
+        # 3) Dispatch -> local grouped quantized experts -> combine, on this rank's
         #    own rows. ``expert_token_nums`` is the per-expert received count the
         #    operators derive themselves, so it stays consistent with
         #    ``global_bs=0`` without any Python capacity arithmetic; ``combine_v2``
@@ -3013,7 +3072,8 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                 f"num_experts_per_rank={self.num_experts_per_rank} "
                 f"(experts_w13 shape={tuple(self.experts_w13.shape)})"
             )
-        if not capturing_acl_graph():
+        # W4A8 validates and reuses the eager count in mc2_w4a8_experts.
+        if not self.w4a8_dynamic and not capturing_acl_graph():
             grouped_rows = int(group_list.sum())
             if grouped_rows > expand_x.shape[0]:
                 raise RuntimeError(
@@ -3022,44 +3082,58 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                     f"(num_experts_per_rank={self.num_experts_per_rank}); the grouped GEMM would "
                     "read past the dispatched rows"
                 )
-        gemm1_out = _moe_mc2_grouped_matmul(
-            x=[sorted_hidden_i8],
-            weight=[self.experts_w13],
-            scale=None,
-            per_token_scale=None,
-            split_item=2,
-            group_type=0,
-            group_list_type=1,
-            group_list=group_list,
-            output_dtype=torch.int32,
-        )
-        act_i8, act_pt = kernels.dequant_swiglu_quant(
-            x=gemm1_out,
-            weight_scale=self.experts_w13_scale,
-            activation_scale=pertoken_scale,
-            bias=None,
-            quant_scale=None,
-            quant_offset=None,
-            group_index=group_list,
-            activate_left=True,
-            quant_mode=1,
-            swiglu_mode=1,
-            clamp_limit=self.cfg.swiglu_limit,
-            glu_alpha=1.0,
-            glu_bias=0.0,
-        )
-        local_out = _moe_mc2_grouped_matmul(
-            x=[act_i8],
-            weight=[self.experts_w2],
-            scale=[self.experts_w2_scale],
-            per_token_scale=[act_pt],
-            split_item=2,
-            group_type=0,
-            group_list_type=1,
-            group_list=group_list,
-            output_dtype=hidden.dtype,
-        )
-        routed_out = _moe_mc2_combine(
+        if self.w4a8_dynamic:
+            local_out = kernels.mc2_w4a8_experts(
+                sorted_hidden_i8,
+                pertoken_scale,
+                group_list,
+                self.experts_w13,
+                self.experts_w2,
+                self.experts_w13_scale,
+                self.experts_w2_scale,
+                self.experts_w13_scale_bias,
+                self.experts_w2_scale_bias,
+                self.cfg.swiglu_limit,
+            )
+        else:
+            gemm1_out = _moe_mc2_grouped_matmul(
+                x=[sorted_hidden_i8],
+                weight=[self.experts_w13],
+                scale=None,
+                per_token_scale=None,
+                split_item=2,
+                group_type=0,
+                group_list_type=1,
+                group_list=group_list,
+                output_dtype=torch.int32,
+            )
+            act_i8, act_pt = kernels.dequant_swiglu_quant(
+                x=gemm1_out,
+                weight_scale=self.experts_w13_scale,
+                activation_scale=pertoken_scale,
+                bias=None,
+                quant_scale=None,
+                quant_offset=None,
+                group_index=group_list,
+                activate_left=True,
+                quant_mode=1,
+                swiglu_mode=1,
+                clamp_limit=self.cfg.swiglu_limit,
+                glu_alpha=1.0,
+                glu_bias=0.0,
+            )
+            local_out = _moe_mc2_grouped_matmul(
+                x=[act_i8],
+                weight=[self.experts_w2],
+                scale=[self.experts_w2_scale],
+                per_token_scale=[act_pt],
+                split_item=2,
+                group_type=0,
+                group_list_type=1,
+                group_list=group_list,
+                output_dtype=hidden.dtype,
+            )
+        return _moe_mc2_combine(
             expand_x=local_out,
             expert_ids=expert_ids,
             assist_info_for_combine=assist_info_for_combine,
@@ -3080,18 +3154,6 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
             shared_expert_rank_num=0,
             global_bs=global_bs,
         )
-
-        # 4) Shared expert on the same local (post-norm) rows, then add. The
-        #    shared expert is per-row, so this matches the base class; the routed
-        #    partials were already scattered-and-accumulated by ``combine_v2`` and
-        #    the guard pins ``moe_tp_size == 1``, so no explicit reduction runs
-        #    here (doing so would double the routed contribution).
-        if shared_stream is None:
-            shared_out = self._run_gated_shared_experts(hidden)
-        else:
-            current.wait_stream(shared_stream)
-            shared_out.record_stream(current)
-        return routed_out + shared_out
 
 
 # ---------------------------------------------------------------------------
@@ -3350,7 +3412,7 @@ class _EngramHashGraph:
 
 
 def _validate_eplv2(cfg: DeepseekV41Config, quant_mode: str, enable_eplb: bool = False) -> None:
-    """Keep source-owned AllToAllV on the supported static W8A8 expert layout."""
+    """Keep source-owned AllToAllV on the supported static Ascend expert layouts."""
     if cfg.expert_parallel_degree not in (0, 1, 2):
         raise ValueError("V4.1 expert_parallel_degree must be 0, 1 or 2")
     if cfg.expert_parallel_degree != 2:
@@ -3366,7 +3428,7 @@ def _validate_eplv2(cfg: DeepseekV41Config, quant_mode: str, enable_eplb: bool =
         or enable_eplb
     ):
         raise ValueError(
-            "V4.1 EPLv2 requires Ascend W8A8, CP=1 or CP with attention TP1 and MegaMoE off, MoE TP=1, "
+            "V4.1 EPLv2 requires Ascend W8A8 or W4A8, CP=1 or CP with attention TP1 and MegaMoE off, MoE TP=1, "
             "DP-major EP=DP*CP*TP>1, evenly partitioned experts and EPLB off"
         )
 
@@ -3406,7 +3468,7 @@ def _validate_flashcomm1(cfg: DeepseekV41Config, quant_mode: str) -> None:
         cfg.enable_flashcomm1 = False
         logger.warning(
             "V4.1 FlashComm1 disabled; falling back to the original execution path. "
-            "FlashComm1 requires Ascend W8A8, TP>1, CP=1, "
+            "FlashComm1 requires Ascend W8A8 or W4A8, TP>1, CP=1, "
             "all-MoE layers, MoE TP=1, DP-major EP=DP*TP and min prefill tokens>=2; got "
             f"quant={quant_mode}, TP={cfg.tp_size}, CP={cfg.cp_size}, DSA CP={cfg.enable_dsa_cp}, "
             f"MoE TP={cfg.moe_tp_size}, EP={cfg.ep_size}, DP={cfg.dp_size}, "
@@ -3465,6 +3527,7 @@ class DeepseekV41Model(nn.Module):
         )
         validate_swa_bounded_replay(cfg, self.csa2_plan)
         _validate_flashcomm1(cfg, quant_mode)
+        self.needs_local_moe_mask = cfg.enable_fused_mc2
         _validate_eplv2(cfg, quant_mode, bool((config or {}).get("enable_eplb", False)))
         # Engram layout (None when the checkpoint has no engram layers).
         self.engram_layout: EngramLayout | None = None
@@ -4155,7 +4218,7 @@ class DeepseekV41Model(nn.Module):
             if self.cfg.expert_parallel_degree not in (0, 2):
                 raise NotImplementedError("V4.1 PCP requires expert_parallel_degree 0 or 2")
             if self.cfg.ep_size > 1 and self.quant_mode != V41_QUANT_ASCEND:
-                raise NotImplementedError("V4.1 PCP with EP currently requires Ascend W8A8 weights")
+                raise NotImplementedError("V4.1 PCP with EP requires Ascend W8A8 or W4A8 weights")
             if self.cfg.enable_dsa_cp or self.cfg.enable_mega_moe:
                 raise NotImplementedError("V4.1 PCP does not yet support DSA CP or MegaMoE")
             if context.cp_context is None and (context.metadata.is_prefill or context.metadata.is_chunked_prefill):
@@ -5411,9 +5474,9 @@ class DeepseekV41ForCausalLM(PyModelBase):
         loader.copy_in(pm + "engram.k_weight", loader.load_tensor(ck + "engram.k_weight"))
 
     def _load_weights_ascend(self, loader: W8A8WeightLoader) -> None:
-        """W8A8 export loading (existing V4 W8A8DynamicLinear path).
+        """Load Ascend projections and infer the routed expert precision per layer.
 
-        The Eco-Tech W8A8 export ships the engram tables as symmetric int8 +
+        The Ascend export ships the engram tables as symmetric int8 +
         FP32 or UE8M0 group-32 scales and keeps engram wkv/q/k in bf16; the QuaRot
         trunk rotation is fully folded into the weights, so only the engram
         gate needs the runtime un-rotation (see Engram.forward).
@@ -5777,8 +5840,8 @@ class DeepseekV41ForCausalLM(PyModelBase):
         storage.mark_loaded()
 
     def _load_ascend_moe(self, loader: W8A8WeightLoader, ck: str, pm: str, layer_id: int) -> None:
-        """Ascend MoE: the V4 W8A8 staging plus the V4.1 ``gate.bias_vl``."""
-        # The W8A8 export stores the MoE block under either the native
+        """Ascend MoE: the V4 expert staging plus the V4.1 ``gate.bias_vl``."""
+        # The Ascend export stores the MoE block under either the native
         # ``ffn.`` or the legacy ``mlp.`` prefix; resolve it once here and
         # share it with the shared V4 loader and the V4.1-only ``bias_vl``.
         source_prefix = _find_checkpoint_prefix(

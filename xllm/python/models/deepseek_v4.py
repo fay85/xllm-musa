@@ -40,14 +40,6 @@ from typing import Any, Callable, Sequence
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-
-# CPU test environments (tests/python/conftest.py stubs the kernels package)
-# have no torch_npu; only the NPU kernel paths below need it.
-try:
-    import torch_npu  # noqa: F401
-except ImportError:
-    torch_npu = None  # type: ignore[assignment]
 
 from scripts.logger import logger
 from xllm.python.attention.csa_attention import (
@@ -61,7 +53,6 @@ from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.model_executor.forward_context import (
     capturing_acl_graph,
     get_forward_context,
-    in_acl_graph,
     record_layer_event,
     wait_for_layer_load,
 )
@@ -1312,13 +1303,6 @@ def _rotate_hadamard(x: torch.Tensor, hadamard: torch.Tensor, scale: float) -> t
 # ---------------------------------------------------------------------------
 
 
-def _silu_for_execution(gate: torch.Tensor) -> torch.Tensor:
-    """Use the graph-capturable ATen SiLU path during ACL Graph execution."""
-    if in_acl_graph():
-        return F.silu(gate)
-    return torch_npu.npu_silu(gate)
-
-
 def _record_stream(tensor: torch.Tensor, stream: object) -> None:
     """Record ``stream`` use of ``tensor`` when the tensor lives on a device."""
     if tensor.device.type != "cpu":
@@ -1740,94 +1724,8 @@ class DeepseekV4MoE(nn.Module):
                 self.num_experts_per_rank,
                 self.cfg.swiglu_limit,
             )
-        elif self.w4a8_dynamic:
-            # W4A8_DYNAMIC uses the same two grouped GEMMs as C++
-            # forward_expert: W4 GMM1 -> SwiGLU -> dynamic int8 -> W4 GMM2.
-            # Deferred import: torch_npu only exists on NPU builds.
-            import torch_npu
-
-            sorted_hidden, expanded_row_idx, group_list, per_token = torch_npu.npu_moe_init_routing_v2(
-                hidden,
-                topk_idx.to(torch.int32),
-                scale=None,
-                active_num=hidden.size(0) * topk_idx.size(-1),
-                expert_num=self.num_total_experts,
-                expert_tokens_num_type=1,
-                expert_tokens_num_flag=True,
-                active_expert_range=[self.start_expert_id, self.start_expert_id + self.num_experts_per_rank],
-                # Keep expanded activations in model dtype; C++ W4A8 path
-                # performs dynamic quantization explicitly after dispatch.
-                quant_mode=-1,
-            )
-            sorted_hidden_i8, input_scale = kernels.dynamic_quant(sorted_hidden)
-            group_list = group_list[: self.num_experts_per_rank].to(torch.int64)
-            gemm1 = torch.ops.npu.npu_grouped_matmul(
-                x=[sorted_hidden_i8],
-                weight=[self.experts_w13],
-                bias=[self.experts_w13_scale_bias],
-                scale=[self.experts_w13_scale],
-                per_token_scale=[input_scale],
-                split_item=2,
-                group_type=0,
-                group_list_type=1,
-                group_list=group_list,
-                output_dtype=torch.bfloat16,
-            )[0]
-            gate, up = gemm1.chunk(2, dim=-1)
-            # Match xllm::layer::Activation::swiglu_with_clamp: perform
-            # clamp/SILU/multiply in FP32, then cast back to GEMM1 dtype.
-            activation_dtype = gemm1.dtype
-            gate = gate.float()
-            up = up.float()
-            limit = self.cfg.swiglu_limit
-            if 0.0 < limit < 1_000_000.0:
-                gate = gate.clamp_max(limit)
-                up = up.clamp(min=-limit, max=limit)
-            act = (_silu_for_execution(gate) * up).to(activation_dtype)
-            # C++ FusedMoE normalizes the fused SwiGLU result to the dtype
-            # accepted by dynamic_quant before producing the W4A8 GEMM2
-            # activation scale. Keep this explicit so the Python path does
-            # not depend on the backend's implicit promotion rules.
-            if act.dtype != torch.bfloat16:
-                act = act.to(torch.bfloat16)
-            act_i8, act_scale = kernels.dynamic_quant(act)
-            gemm2 = torch.ops.npu.npu_grouped_matmul(
-                x=[act_i8],
-                weight=[self.experts_w2],
-                bias=[self.experts_w2_scale_bias],
-                scale=[self.experts_w2_scale],
-                per_token_scale=[act_scale],
-                split_item=2,
-                group_type=0,
-                group_list_type=1,
-                group_list=group_list,
-                output_dtype=hidden.dtype,
-            )[0]
-            local_mask = (topk_idx >= self.start_expert_id) & (
-                topk_idx < self.start_expert_id + self.num_experts_per_rank
-            )
-            routed_out = torch_npu.npu_moe_token_unpermute(
-                permuted_tokens=gemm2,
-                sorted_indices=expanded_row_idx.abs(),
-                probs=(topk_weights * local_mask).to(gemm2.dtype),
-            )
         else:
-            routed_out = kernels.grouped_moe_with_selected_experts(
-                hidden,
-                topk_weights,
-                topk_idx.to(torch.int32),
-                self.experts_w13,
-                self.experts_w2,
-                self.experts_w13_scale,
-                self.experts_w2_scale,
-                self.experts_w13_offset,
-                self.experts_w2_offset,
-                self.num_total_experts,
-                self.start_expert_id,
-                self.num_experts_per_rank,
-                self.cfg.swiglu_limit,
-                max_rows=2048 if getattr(self.cfg, "cp_size", 1) > 1 else None,
-            )
+            routed_out = self._run_selected_experts(hidden, topk_weights, topk_idx)
         # 4) Shared experts + C++-ordered TP/EP reductions.
         if shared_overlap_state is not None:
             shared_out = self._finish_shared_expert_overlap(shared_overlap_state)
@@ -1838,6 +1736,31 @@ class DeepseekV4MoE(nn.Module):
         if need_slice:
             output = output.narrow(0, output_offset, token_counts[self.dp_rank])
         return output
+
+    def _run_selected_experts(
+        self, hidden: torch.Tensor, topk_weights: torch.Tensor, topk_idx: torch.Tensor
+    ) -> torch.Tensor:
+        """Run this EP rank's W8A8 or packed W4A8 experts on already routed rows."""
+        from xllm.python import kernels
+
+        return kernels.grouped_moe_with_selected_experts(
+            hidden,
+            topk_weights,
+            topk_idx.to(torch.int32),
+            self.experts_w13,
+            self.experts_w2,
+            self.experts_w13_scale,
+            self.experts_w2_scale,
+            self.experts_w13_offset,
+            self.experts_w2_offset,
+            self.num_total_experts,
+            self.start_expert_id,
+            self.num_experts_per_rank,
+            self.cfg.swiglu_limit,
+            self.experts_w13_scale_bias if self.w4a8_dynamic else None,
+            self.experts_w2_scale_bias if self.w4a8_dynamic else None,
+            max_rows=2048 if getattr(self.cfg, "cp_size", 1) > 1 else None,
+        )
 
     def _run_gated_shared_experts(self, normalized: torch.Tensor) -> torch.Tensor:
         """Run shared experts and apply the gate only when its weights are loaded."""

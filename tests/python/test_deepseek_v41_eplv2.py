@@ -73,12 +73,93 @@ def test_unsupported_eplv2_fails_before_collectives(changes: dict[str, object]) 
         _validate_eplv2(replace(_config(), **changes), "ascend")
 
 
-def test_eplv2_requires_w8a8_and_static_experts() -> None:
+def test_eplv2_requires_ascend_and_static_experts() -> None:
     _validate_eplv2(_config(), "ascend")
     _validate_eplv2(replace(_config(), enable_dsa_cp=True), "ascend")
     for mode, eplb in (("none", False), ("fp8", False), ("ascend", True)):
         with pytest.raises(ValueError, match="V4.1 EPLv2"):
             _validate_eplv2(_config(), mode, eplb)
+
+
+def test_w4a8_idle_ep_rank_preserves_unpacked_hidden_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.kernels_npu import moe
+    from xllm.python.models.deepseek_v4 import DeepseekV4MoE
+
+    cfg = replace(_config(), hidden_size=16, moe_intermediate_size=8, n_activated_experts=2, n_hash_layers=0)
+    module = DeepseekV41W8A8MoE(cfg, 0, torch.bfloat16, torch.device("cpu"))
+    module.w4a8_dynamic = True
+    module.experts_w13.data = torch.empty(1, 16, 2, dtype=torch.int32)
+    module.experts_w2.data = torch.empty(1, 8, 2, dtype=torch.int32)
+    module.experts_w13_scale = torch.ones(1, 1, 16, dtype=torch.int64)
+    module.experts_w2_scale = torch.ones_like(module.experts_w13_scale)
+    module.experts_w13_scale_bias = torch.zeros(1, 16)
+    module.experts_w2_scale_bias = torch.zeros(1, 16)
+
+    # All peers are idle. Loop back only the transport padding, exercising
+    # the actual AllToAllV validation, empty expert computation and combine.
+    def loopback(out: torch.Tensor, value: torch.Tensor, **kwargs: object) -> None:
+        if value.dtype == torch.bfloat16:
+            assert value.shape == (cfg.ep_size, cfg.hidden_size)
+        out.copy_(value)
+
+    group = torch.distributed.ProcessGroup(cfg.ep_rank, cfg.ep_size)
+    monkeypatch.setattr(distributed, "moe_ep_group", lambda device: group, raising=False)
+    monkeypatch.setattr(kernels, "ep_moe_quantized_alltoall", moe.ep_moe_quantized_alltoall, raising=False)
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", loopback)
+    hidden = torch.ones(1, 16, dtype=torch.bfloat16)
+    weights = torch.tensor([[0.25, 0.75]])
+    indices = torch.tensor([[0, 3]])
+    mask = torch.tensor([False])
+    output = module._dispatch_alltoall(hidden, weights, indices, mask)
+    torch.testing.assert_close(output, torch.zeros_like(hidden))
+
+    # Simulate capacity beyond the counts. Only the valid prefix is written.
+    def gmm(**kwargs: torch.Tensor) -> torch.Tensor:
+        rows = kwargs["x"].shape[0]
+        result = torch.full((rows, 16), float("nan"), dtype=torch.bfloat16)
+        result[: int(kwargs["group_list"].sum())] = 12
+        return result
+
+    def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert torch.isfinite(x).all()
+        expected = torch.zeros_like(x)
+        expected[: int(counts.sum())] = torch.nn.functional.silu(torch.tensor(10.0)) * 10
+        torch.testing.assert_close(x, expected)
+        return x.to(torch.int8), torch.ones(x.shape[0])
+
+    monkeypatch.setattr(moe, "_group_gemm", gmm)
+    monkeypatch.setattr(moe.torch_npu, "npu_silu", torch.nn.functional.silu, raising=False)
+    monkeypatch.setattr(kernels, "dynamic_quant", quantize, raising=False)
+    params = (
+        module.experts_w13,
+        module.experts_w2,
+        module.experts_w13_scale,
+        module.experts_w2_scale,
+        module.experts_w13_scale_bias,
+        module.experts_w2_scale_bias,
+        10.0,
+    )
+    x = torch.zeros(3, 16, dtype=torch.int8)
+    scales = torch.ones(3)
+    counts = torch.tensor([1])
+    eager = moe.mc2_w4a8_experts(x, scales, counts, *params)
+    assert eager.shape == x.shape and eager.dtype == hidden.dtype
+    assert (eager[0] == 12).all() and not eager[1:].count_nonzero()
+    with forward_context(ForwardContext(None, x.device, SimpleNamespace(), [], execution_state=SimpleNamespace())):
+        torch.testing.assert_close(moe.mc2_w4a8_experts(x, scales, counts, *params), eager)
+        assert not moe.mc2_w4a8_experts(x, scales, counts.zero_(), *params).count_nonzero()
+    assert not moe.mc2_w4a8_experts(x, scales, counts, *params).count_nonzero()
+    assert moe.mc2_w4a8_experts(x[:0], scales[:0], counts, *params).shape == (0, cfg.hidden_size)
+
+    monkeypatch.setattr(DeepseekV4MoE, "process_weights_after_loading", lambda self: None)
+    module._eplv2_mega_moe_enabled = True
+    module.experts_w2_scale = module.experts_w2_scale.expand(-1, 2, -1)
+    with pytest.raises(ValueError, match="per-channel"):
+        module.process_weights_after_loading()
+    module.experts_w2_scale = params[3]
+    module.experts_w2_scale_bias = torch.zeros(1, 2)
+    with pytest.raises(ValueError, match="scale biases"):
+        module._dispatch_alltoall(hidden, weights, indices, mask)
 
 
 @pytest.mark.parametrize("rank", range(4))
@@ -141,6 +222,7 @@ def test_source_rows_are_dispatched_once_and_shared_expert_is_not_reduced(
     module.cfg = cfg
     module.layer_id = 0
     module.num_total_experts = 4
+    module.w4a8_dynamic = False
     module.topk = 2
     for name in ("experts_w13", "experts_w2", "experts_w13_scale", "experts_w2_scale"):
         setattr(module, name, torch.empty(0))
@@ -182,7 +264,7 @@ def test_source_rows_are_dispatched_once_and_shared_expert_is_not_reduced(
         assert mask.tolist() == [i < ep.active_rows for i in range(layout.local_rows)]
         return value * (0.25 + 0.75 * 4)
 
-    monkeypatch.setattr(kernels, "ep_moe_w8a8_alltoall", experts, raising=False)
+    monkeypatch.setattr(kernels, "ep_moe_quantized_alltoall", experts, raising=False)
 
     def mega_experts(
         context: torch.Tensor,
@@ -271,6 +353,7 @@ def test_cp_expert_dispatch_returns_only_owned_rows(
     nn.Module.__init__(module)
     module.cfg = cfg
     module.num_total_experts = 4
+    module.w4a8_dynamic = False
     module._eplv2_ffn_combine_enabled = fused
     for name in ("experts_w13", "experts_w2", "experts_w13_scale", "experts_w2_scale"):
         setattr(module, name, None)
@@ -287,7 +370,7 @@ def test_cp_expert_dispatch_returns_only_owned_rows(
         torch.testing.assert_close(h[x_active_mask], expected)
         return h * 2
 
-    monkeypatch.setattr(kernels, "ep_moe_w8a8_alltoall", dispatch, raising=False)
+    monkeypatch.setattr(kernels, "ep_moe_quantized_alltoall", dispatch, raising=False)
     monkeypatch.setattr(distributed, "moe_ep_group", lambda device: object(), raising=False)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda value, **kwargs: value.fill_(max(1, (rows + 1) // 2)))
     fused_rows = []

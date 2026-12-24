@@ -248,18 +248,22 @@ def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
     runner = _dsa_runner()
     input_ids = torch.tensor([1], dtype=torch.int32)
     positions = torch.zeros_like(input_ids)
-    metadata = runner._normalize_dsa_metadata(_dsa_metadata())
-
+    source = _dsa_metadata()
+    metadata = runner._normalize_dsa_metadata(source)
+    runner.model.needs_local_moe_mask = True
     entry = runner._allocate_entry(4, input_ids, metadata, expanded=None)
+    mask = entry.static_metadata.local_moe_active_mask
+    assert mask is not None
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
-        runner._fill_entry(
-            entry,
-            input_ids,
-            positions,
-            metadata,
-            input_embedding=None,
-            expanded=None,
-        )
+        runner._fill_entry(entry, input_ids, positions, metadata, input_embedding=None, expanded=None)
+        assert not mask.any()
+        source.is_dummy = False
+        source.raw_dp_execution_token_counts = (1, 1)
+        runner._fill_entry(entry, input_ids, positions, metadata, input_embedding=None, expanded=None)
+        assert mask.tolist() == [True, False, False, False]
+        source.raw_dp_execution_token_counts = (1, 0)
+        runner._fill_entry(entry, input_ids, positions, metadata, input_embedding=None, expanded=None)
+        assert not mask.any()
 
     for table in entry.static_metadata.multi_block_tables:
         assert torch.all(table == 0)

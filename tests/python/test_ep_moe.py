@@ -621,6 +621,8 @@ def test_alltoall_uses_canonical_quantizer_but_transports_int8(
     def experts(q: torch.Tensor, scale: torch.Tensor, groups: torch.Tensor, *args: Any) -> torch.Tensor:
         calls.append("experts")
         assert args[-1] == (1 if swiglu_mode is None else swiglu_mode)
+        if "w2_scale_bias" in inputs:
+            assert args[3] is inputs["w2_scale"] and args[3].dtype == torch.int64
         order = torch.tensor([0, 2, 1, 3])
         if has_active_source:
             torch.testing.assert_close(q, codes[order])
@@ -640,7 +642,7 @@ def test_alltoall_uses_canonical_quantizer_but_transports_int8(
     monkeypatch.setattr(kernels, "dynamic_quant", quantize, raising=False)
     monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange_counts)
     monkeypatch.setattr(moe, "_alltoall_variable_rows", exchange_rows)
-    monkeypatch.setattr(moe, "_ep_grouped_w8a8", experts)
+    monkeypatch.setattr(moe, "_grouped_a8_experts", experts)
     for name in ("group_ep", "global_bs"):
         inputs.pop(name)
     inputs.update(
@@ -652,13 +654,23 @@ def test_alltoall_uses_canonical_quantizer_but_transports_int8(
     )
     if swiglu_mode is not None:
         inputs["swiglu_mode"] = swiglu_mode
-    output = moe._ep_moe_w8a8_alltoall_impl(**inputs)
+    output = moe._ep_moe_quantized_alltoall_impl(**inputs)
     torch.testing.assert_close(output, torch.zeros_like(hidden))
     assert calls == (
         ["route", "quantize", "dispatch", "experts", "combine", "unpermute"]
         if has_active_source
         else ["dispatch", "experts", "combine"]
     )
+    if swiglu_mode == 1 and has_active_source:
+        inputs.update(
+            w13=torch.empty(4, 8, 2, dtype=torch.int32),
+            w2=torch.empty(4, 8, 1, dtype=torch.int32),
+            w13_scale=torch.ones(4, 1, 16, dtype=torch.int64),
+            w2_scale=torch.ones(4, 1, 8, dtype=torch.int64),
+            w13_scale_bias=torch.zeros(4, 16),
+            w2_scale_bias=torch.zeros(4, 8),
+        )
+        torch.testing.assert_close(moe._ep_moe_quantized_alltoall_impl(**inputs), output)
 
 
 @pytest.mark.parametrize("mode", (0, 1))

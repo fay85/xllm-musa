@@ -52,13 +52,14 @@ TEST(NpuMegaMoeValidation, RejectsExpertBiasBeforeBackendAccess) {
   for (const int64_t mode : {kernel::npu::kMegaMoeDispatchQuantModeNone,
                              kernel::npu::kMegaMoeDispatchQuantModeDynamic}) {
     auto invoke = [&](const std::optional<torch::TensorList>& bias1,
-                      const std::optional<torch::TensorList>& bias2) {
+                      const std::optional<torch::TensorList>& bias2,
+                      torch::TensorList weights = {}) {
       return kernel::npu::apply_npu_mega_moe(undefined,
                                              undefined,
                                              undefined,
                                              undefined,
-                                             {},
-                                             {},
+                                             weights,
+                                             weights,
                                              /*moe_expert_num=*/2,
                                              /*ep_world_size=*/2,
                                              /*ccl_buffer_size=*/1024,
@@ -70,6 +71,13 @@ TEST(NpuMegaMoeValidation, RejectsExpertBiasBeforeBackendAccess) {
                                              /*max_recv_token_num=*/0,
                                              mode);
     };
+    const std::vector<torch::Tensor> packed{
+        torch::empty({1, 64, 16}, torch::kInt32)};
+    EXPECT_THROW(invoke(std::nullopt, std::nullopt, packed), c10::Error);
+    if (mode == kernel::npu::kMegaMoeDispatchQuantModeNone) {
+      const torch::TensorList provided(nonempty_bias);
+      EXPECT_THROW(invoke(provided, provided, packed), c10::Error);
+    }
     try {
       invoke(std::nullopt, std::nullopt);
       FAIL() << "Undefined context was accepted.";

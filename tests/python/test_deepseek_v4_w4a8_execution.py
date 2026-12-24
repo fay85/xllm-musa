@@ -19,17 +19,18 @@ import pytest
 import torch
 
 from xllm.python.model_executor.forward_context import AclGraphExecutionState, ForwardContext, forward_context
-from xllm.python.models import deepseek_v4
 
 
 def test_graph_silu_uses_aten_path_without_changing_eager_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from xllm.python.kernels_npu import moe
+
     gate = torch.tensor([-2.0, 0.0, 2.0])
     native_silu = MagicMock(return_value=torch.full_like(gate, 7.0))
-    monkeypatch.setattr(deepseek_v4, "torch_npu", SimpleNamespace(npu_silu=native_silu))
+    monkeypatch.setattr(moe, "torch_npu", SimpleNamespace(npu_silu=native_silu))
 
-    eager = deepseek_v4._silu_for_execution(gate)
+    eager = moe._silu_for_execution(gate)
     context = ForwardContext(
         attention_backend=MagicMock(),
         device=torch.device("cpu"),
@@ -38,7 +39,7 @@ def test_graph_silu_uses_aten_path_without_changing_eager_execution(
         execution_state=AclGraphExecutionState(persistent_buffers={}),
     )
     with forward_context(context):
-        graph = deepseek_v4._silu_for_execution(gate)
+        graph = moe._silu_for_execution(gate)
 
     torch.testing.assert_close(eager, torch.full_like(gate, 7.0))
     torch.testing.assert_close(graph, torch.nn.functional.silu(gate))

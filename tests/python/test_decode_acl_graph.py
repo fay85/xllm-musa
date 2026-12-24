@@ -997,6 +997,7 @@ def test_host_dsa_fill_preserves_live_inputs_without_generic_paging(monkeypatch:
         )
         return metadata
 
+    runner.model.needs_local_moe_mask = True
     initial = source(4)
     entry = runner._allocate_entry(
         8,
@@ -1009,6 +1010,11 @@ def test_host_dsa_fill_preserves_live_inputs_without_generic_paging(monkeypatch:
     paging = entry.static_metadata.paged_kv_indices.clone()
     for rows, dummy in ((4, False), (2, False), (1, True), (4, False)):
         metadata = source(rows, dummy)
+        # Both a real block-zero slot and a scheduler padding row can contain zero.
+        live = 0 if dummy else (1 if rows == 2 else rows)
+        metadata.raw_dp_execution_token_counts = (live,)
+        if rows == 2:
+            metadata.slot_mapping.zero_()
         ids = torch.zeros(rows, dtype=torch.int64) if dummy else torch.arange(rows) + 100
         positions = metadata.kv_seq_lens - 1
         runner._fill_entry(
@@ -1025,6 +1031,7 @@ def test_host_dsa_fill_preserves_live_inputs_without_generic_paging(monkeypatch:
         assert torch.equal(entry.static_metadata.dsa_positions[:rows], positions.to(torch.int64))
         assert not entry.static_input_ids[rows:].any()
         assert not entry.static_positions[rows:].any()
+        assert torch.equal(entry.static_metadata.local_moe_active_mask, torch.arange(8) < live)
         assert torch.equal(entry.static_metadata.slot_mapping[:rows], metadata.slot_mapping)
         assert torch.all(entry.static_metadata.slot_mapping[rows:] == -1)
         assert entry.static_metadata.kv_seq_lens_host_values == metadata.kv_seq_lens_host_values + [1] * (8 - rows)

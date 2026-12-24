@@ -55,14 +55,20 @@ from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.layers.sequence_parallel import sp_all_gather, sp_shard
 from xllm.python.layers.sequence_parallel_metadata import build_flashcomm1_layout
 from xllm.python.model_executor.forward_context import LayerSynchronizer, get_forward_context
+from xllm.python.model_executor.model_input import ModelInput
 from xllm.python.model_loader import StateDictLike
-from xllm.python.model_loader.module_loaders import checkpoint_weight_is_quantized
+from xllm.python.model_loader.module_loaders import (
+    checkpoint_weight_is_quantized,
+    quant_description_weight_is_quantized,
+    read_quant_description,
+)
 from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM, DeepseekV4MoE
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
 from xllm.python.models.deepseek_v41 import (
     CSA2_MODE_SWA,
     V41_QUANT_ASCEND,
     V41_QUANT_FP8,
+    V41_QUANT_NONE,
     CSA2LayerMode,
     DeepseekV41Config,
     DeepseekV41DecoderLayer,
@@ -85,6 +91,43 @@ from xllm.python.models.weight_utils import W8A8WeightLoader
 DSPARK_DEFAULT_LAYERS = 3
 
 _DROPPED_DRAFT_TENSOR_LOGGED = False
+
+
+def _draft_quant_mode(config: dict, cfg: DeepseekV41DSparkConfig) -> str:
+    """Ascend W4A8 exports can leave the entire MTP subtree in floating point."""
+    mode = _detect_v41_quant_mode(config)
+    if mode != V41_QUANT_ASCEND:
+        return mode
+    description = read_quant_description(config.get("model_path"))
+    if not description:
+        return mode
+    # Older W8A8 descriptions may only list a few projections. A FLOAT
+    # main_proj alone says nothing about the routed experts.
+    experts = {
+        quant_description_weight_is_quantized(description, f"mtp.{stage}.ffn.experts.{expert}.w{proj}.weight")
+        for stage in range(cfg.num_draft_layers)
+        for expert in range(cfg.dspark_n_routed_experts)
+        for proj in (1, 2, 3)
+    }
+    if False not in experts:
+        return mode
+    if experts != {False} or any(
+        quant_description_weight_is_quantized(description, key.removeprefix("model.")) is not False
+        for key in description
+        if key.removeprefix("model.").startswith("mtp.")
+    ):
+        raise ValueError("DSpark: incomplete or mixed quantization for floating MTP experts")
+    return V41_QUANT_NONE
+
+
+class _FloatingDraftLoader(W8A8WeightLoader):
+    """Reject packed weights before copy_ can silently cast them to floating point."""
+
+    def load_tensor(self, name: str) -> torch.Tensor:
+        tensor = super().load_tensor(name)
+        if tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError(f"DSpark expected a floating tensor for {name}, got {tensor.dtype}")
+        return tensor
 
 
 def _main_proj_quantized(quant_mode: str, config: dict) -> bool:
@@ -331,6 +374,7 @@ class DeepseekV41DSparkModel(nn.Module):
         # routing. ``layer_cfg`` mirrors the checkpoint's mtp.* layout.
         self.layer_cfg = replace(
             cfg,
+            enable_flashcomm1=cfg.enable_flashcomm1 and quant_mode == V41_QUANT_ASCEND,
             n_layers=self.num_layers,
             compress_ratios=[0] * self.num_layers,
             kv_source_layer_ids=[],
@@ -396,6 +440,10 @@ class DeepseekV41DSparkModel(nn.Module):
             cfg.rope_theta,
             device,
         )
+
+    def can_execute_graph(self, inputs: ModelInput) -> bool:
+        # DeepseekV41MoE materializes per-expert segment sizes on the host.
+        return self.quant_mode == V41_QUANT_ASCEND
 
     @property
     def block_size(self) -> int:
@@ -525,7 +573,7 @@ class DeepseekV41DSparkForCausalLM(DSparkForCausalLMBase):
             raise ValueError("DeepSeek-V4.1 DSpark block attention requires CP=1")
         dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
-        quant_mode = _detect_v41_quant_mode(config)
+        quant_mode = _draft_quant_mode(config, cfg)
         backbone = DeepseekV41DSparkModel(cfg, dtype, device, quant_mode, config)
         super().__init__(
             backbone=backbone,
@@ -566,7 +614,8 @@ class DeepseekV41DSparkForCausalLM(DSparkForCausalLMBase):
         # The loader snapshots parameters at construction, so the optional
         # vocabulary head is resolved (and created) first.
         self._prepare_own_lm_head(state_dicts)
-        loader = W8A8WeightLoader(
+        loader_cls = _FloatingDraftLoader if self.quant_mode == V41_QUANT_NONE else W8A8WeightLoader
+        loader = loader_cls(
             self,
             state_dicts,
             name_aliases=self._head_aliases(),

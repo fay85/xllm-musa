@@ -25,11 +25,17 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+
+# Only spawned workers need to install the stubs. Pytest may have already
+# loaded conftest under a different package name during collection.
+if "xllm.python" not in sys.modules:
+    from . import conftest
 
 from tests.python.test_dspark_pipeline import _make_eager_pipeline, _pipeline_inputs
 from xllm.python import kernels
@@ -53,7 +59,7 @@ from xllm.python.models.deepseek_v41_dspark import (
     anchor_first_query_block,
     dspark_swa_mode,
 )
-from xllm.python.models.dspark_model import DSparkModel
+from xllm.python.models.dspark_model import DSparkDecoderModel, DSparkModel
 from xllm.python.registry import get_execution_metadata_builder_classes, get_model_class
 
 # Tiny draft geometry: hidden 32 / head_dim 64 (QDQ group 32) / rope 16 /
@@ -509,6 +515,84 @@ def test_no_hc_head_uses_the_last_block_pre_mix_collapse() -> None:
 
 def _write_quant_description(tmp_path, labels: dict[str, str]) -> None:
     (tmp_path / "quant_model_description.json").write_text(json.dumps(labels), encoding="utf-8")
+
+
+def test_ascend_w4a8_target_with_floating_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config_dict(model_path=str(tmp_path), dtype="bfloat16", enable_flashcomm1=True)
+    cfg = DeepseekV41DSparkConfig.from_dict(config)
+    torch.manual_seed(17)
+    tensors = _build_checkpoint(cfg, lambda key, shape: torch.randn(shape, dtype=torch.bfloat16) * 0.1)
+    labels = {key: "FLOAT" for key in tensors}
+    labels["layers.0.ffn.experts.0.w1.weight"] = "W4A8_DYNAMIC"
+    _write_quant_description(tmp_path, labels)
+    lm = DeepseekV41DSparkForCausalLM(config)
+    _load(lm, tensors)
+    _assert_loaded(lm, tensors)
+    assert dsp._detect_v41_quant_mode(config) == "ascend"
+    assert lm.quant_mode == "none"
+    assert not lm.model.backbone.layer_cfg.enable_flashcomm1
+    assert not lm.model.backbone.can_execute_graph(SimpleNamespace())
+    lm.model.lm_head = torch.nn.Identity()
+    assert not DSparkDecoderModel(lm.model).can_execute_graph(SimpleNamespace())
+    _with_patched_forward_context(monkeypatch, _DraftStubBackend())
+    block = lm.model.backbone.anchor_first_query_block(torch.tensor([5])).flatten()
+    hidden = lm.model.backbone(block, torch.arange(block.numel()))
+    assert hidden.shape == (cfg.num_speculative_tokens, cfg.hidden_size)
+    assert torch.isfinite(hidden).all()
+
+    key = "mtp.1.ffn.experts.2.w1.weight"
+    tensors[key] = tensors[key].to(torch.int8)
+    with pytest.raises(ValueError, match=key):
+        _load(lm, tensors)
+    labels[key] = "W8A8_DYNAMIC"
+    _write_quant_description(tmp_path, labels)
+    with pytest.raises(ValueError, match="mixed"):
+        DeepseekV41DSparkForCausalLM(config)
+
+
+def _check_floating_draft_ep(rank: int, rendezvous: str) -> None:
+    from .conftest import load_source_module
+
+    torch.set_num_threads(1)
+    dist = torch.distributed
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        # conftest substitutes single-rank collectives. Exercise the real gather
+        # and reduction on the same pair of peers as DP2/TP1/EP2.
+        path = Path(__file__).parents[2] / "xllm/python/distributed/collectives.py"
+        coll = load_source_module(path, "_xllm_collectives_under_test")
+        for name in ("dp", "moe_ep"):
+            coll._groups[(name, "cpu")] = dist.group.WORLD
+        dsp.distributed.gather_dp_execution_tokens = coll.gather_dp_execution_tokens
+        dsp.distributed.moe_ep_all_reduce = coll.moe_ep_all_reduce
+
+        torch.manual_seed(826)
+        reference = DeepseekV41DSparkForCausalLM(_config_dict())
+        sharded = DeepseekV41DSparkForCausalLM(_config_dict(dp_size=2, dp_rank=rank, ep_size=2, ep_rank=rank))
+        tensors = _build_checkpoint(reference.cfg, lambda key, shape: torch.randn(shape) * 0.1)
+        _load(reference, tensors)
+        _load(sharded, tensors)
+        with torch.inference_mode():
+            for counts in ((3, 3), (3, 1), (1, 6)):
+                hidden = torch.randn(sum(counts), reference.cfg.hidden_size)
+                ids = torch.arange(sum(counts))
+                norm = torch.nn.LayerNorm(hidden.size(-1)) if counts[0] != counts[1] else None
+                expected = reference.model.backbone.layers[0].mlp(hidden, ids, norm).split(counts)[rank]
+                metadata = SimpleNamespace(dp_execution_token_counts=counts)
+                with forward_context(ForwardContext(None, torch.device("cpu"), metadata, [])):
+                    actual = sharded.model.backbone.layers[0].mlp(
+                        hidden.split(counts)[rank], ids.split(counts)[rank], norm
+                    )
+                torch.testing.assert_close(actual, expected)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available() or sys.platform != "linux", reason="Linux Gloo test")
+def test_floating_draft_ep_aligns_uneven_dp_blocks(tmp_path: Path) -> None:
+    torch.multiprocessing.start_processes(
+        _check_floating_draft_ep, args=((tmp_path / "store").as_uri(),), nprocs=2, start_method="spawn"
+    )
 
 
 def _build_w8a8_checkpoint(cfg: DeepseekV41DSparkConfig, *, main_proj_float: bool = False) -> dict[str, torch.Tensor]:

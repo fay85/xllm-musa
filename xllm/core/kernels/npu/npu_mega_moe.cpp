@@ -103,7 +103,10 @@ aclTensor* create_packed_weight_view(const torch::Tensor& packed,
   CHECK_GE(expert_idx, 0) << "MegaMoe expert_idx must be >= 0.";
   CHECK_LT(expert_idx, local_expert_num)
       << "MegaMoe expert_idx must be < local_expert_num.";
-  const int64_t view_dims[2] = {packed.size(1), packed.size(2)};
+  // Each packed INT32 carries eight INT4 values in the NZ output dimension.
+  const bool int4 = packed.scalar_type() == torch::kInt32;
+  const int64_t view_dims[2] = {packed.size(1),
+                                packed.size(2) * (int4 ? 8 : 1)};
   int64_t strides[2];
   compact_strides(view_dims, 2, strides);
   const size_t expert_nbytes =
@@ -116,11 +119,10 @@ aclTensor* create_packed_weight_view(const torch::Tensor& packed,
     // Match convert_type(): keep FRACTAL_NZ as a format flag and pass 1-D
     // storage size in elements, letting ACL infer the block layout from
     // format + view.
-    const int64_t storage_dims[1] = {
-        static_cast<int64_t>(expert_nbytes / packed.itemsize())};
+    const int64_t storage_dims[1] = {view_dims[0] * view_dims[1]};
     return create_acl_tensor(view_dims,
                              2,
-                             ACL_INT8,
+                             int4 ? ACL_INT4 : ACL_INT8,
                              strides,
                              ACL_FORMAT_FRACTAL_NZ,
                              storage_dims,
@@ -177,6 +179,8 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
                            std::vector<aclTensor*> weight2_views,
                            std::vector<aclTensor*> scale1_views,
                            std::vector<aclTensor*> scale2_views,
+                           const std::optional<torch::TensorList>& bias1,
+                           const std::optional<torch::TensorList>& bias2,
                            const std::optional<torch::Tensor>& x_active_mask,
                            int64_t moe_expert_num,
                            int64_t ep_world_size,
@@ -231,6 +235,10 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
   aclTensorList* weight2 = create_acl_tensor_list(weight2_views);
   // Optional tensor lists must stay nullptr when absent.  An empty list is a
   // present-but-empty input and is rejected by the aclnn parameter checks.
+  aclTensorList* bias1_acl =
+      bias1 ? create_acl_tensor_list(convert_to_acl_views(bias1)) : nullptr;
+  aclTensorList* bias2_acl =
+      bias2 ? create_acl_tensor_list(convert_to_acl_views(bias2)) : nullptr;
   aclTensorList* weight_scales1 =
       scale1_views.empty() ? nullptr : create_acl_tensor_list(scale1_views);
   aclTensorList* weight_scales2 =
@@ -298,8 +306,8 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
                               weight2,
                               weight_scales1,
                               weight_scales2,
-                              /*bias1=*/nullptr,
-                              /*bias2=*/nullptr,
+                              bias1_acl,
+                              bias2_acl,
                               mask_acl,
                               /*scales=*/nullptr,
                               /*shared_weight1=*/nullptr,
@@ -363,6 +371,8 @@ void launch_aclnn_mega_moe(const torch::Tensor& context,
     aclnn::detail::release(weight2);
     aclnn::detail::release(weight_scales1);
     aclnn::detail::release(weight_scales2);
+    aclnn::detail::release(bias1_acl);
+    aclnn::detail::release(bias2_acl);
     destroy_float_array(activation_params);
     auto release_mem_func =
         reinterpret_cast<aclnn::detail::ReleaseHugeMemFn>(release_mem_addr);
@@ -423,11 +433,20 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     int64_t dispatch_quant_out_dtype,
     int64_t topo_type,
     int64_t rank_num_per_server) {
-  // These adapters accept BF16/INT8 weights; the A2/A3 operator requires INT4
-  // weights for bias. Reject it before backend access or resource allocation.
-  TORCH_CHECK(!bias1.has_value() && !bias2.has_value(),
+  const bool use_int4 = !weight1.empty() && weight1[0].defined() &&
+                        weight1[0].scalar_type() == torch::kInt32;
+  // Keep the existing non-INT4 error contract before any backend access.
+  TORCH_CHECK(use_int4 || (!bias1.has_value() && !bias2.has_value()),
               "MegaMoe BF16/INT8 paths do not accept expert bias; "
               "the operator requires INT4 weights for bias.");
+  if (use_int4) {
+    TORCH_CHECK(bias1.has_value() && bias2.has_value(),
+                "MegaMoe INT4 requires both projection biases.");
+    TORCH_CHECK(dispatch_quant_mode == kMegaMoeDispatchQuantModeDynamic,
+                "MegaMoe INT4 requires dynamic dispatch quantization and "
+                "encoded scales, got mode ",
+                dispatch_quant_mode);
+  }
   TORCH_CHECK(has_mega_moe(), "aclnnMegaMoe is not available in libopapi.");
   TORCH_CHECK(context.defined(), "MegaMoe expects a defined context tensor.");
   TORCH_CHECK(context.dim() == 1, "MegaMoe expects 1D context.");
@@ -478,8 +497,9 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
               "MegaMoe requires rank_num_per_server > 0.");
   const int64_t local_expert_num = moe_expert_num / ep_world_size;
   const int64_t hidden_size = x.size(1);
-  const bool use_w8a8 = dispatch_quant_mode == kMegaMoeDispatchQuantModeDynamic;
-  if (!use_w8a8) {
+  const bool quantized =
+      dispatch_quant_mode == kMegaMoeDispatchQuantModeDynamic;
+  if (!quantized) {
     TORCH_CHECK(static_cast<int64_t>(weight1.size()) == local_expert_num,
                 "MegaMoe A16W16 expects one weight pair per local expert: ",
                 local_expert_num,
@@ -522,47 +542,113 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     }
   } else {
     TORCH_CHECK(weight1.size() == 1 && weight2.size() == 1,
-                "MegaMoe W8A8 expects one packed weight tensor for each "
+                "MegaMoe quantized expects one packed weight tensor for each "
                 "projection.");
     const auto& w1 = weight1[0];
     const auto& w2 = weight2[0];
     TORCH_CHECK(w1.dim() == 3 && w2.dim() == 3,
-                "MegaMoe W8A8 packed weights must be 3D.");
-    TORCH_CHECK(w1.scalar_type() == at::kChar && w2.scalar_type() == at::kChar,
-                "MegaMoe W8A8 expects int8 packed weights.");
+                "MegaMoe quantized packed weights must be 3D.");
+    const auto weight_type = use_int4 ? torch::kInt32 : torch::kInt8;
+    TORCH_CHECK(
+        w1.scalar_type() == weight_type && w2.scalar_type() == weight_type,
+        "MegaMoe expected both packed weights to use ",
+        weight_type,
+        ", got ",
+        w1.scalar_type(),
+        " and ",
+        w2.scalar_type());
+    const int64_t packing = use_int4 ? 8 : 1;
+    const int64_t gate_up_size = w1.size(2) * packing;
+    if (use_int4) {
+      TORCH_CHECK(is_fractal_nz(w1) && is_fractal_nz(w2),
+                  "MegaMoe INT4 expects FRACTAL_NZ for both packed weights.");
+      TORCH_CHECK(w1.device() == x.device() && w2.device() == x.device(),
+                  "MegaMoe INT4 weights must be on ",
+                  x.device(),
+                  ", got ",
+                  w1.device(),
+                  " and ",
+                  w2.device());
+      TORCH_CHECK(hidden_size % 64 == 0 && w2.size(1) % 64 == 0,
+                  "MegaMoe INT4 hidden and intermediate sizes must be "
+                  "multiples of 64, got ",
+                  hidden_size,
+                  " and ",
+                  w2.size(1));
+      TORCH_CHECK(static_cast<int64_t>(bias1->size()) == local_expert_num &&
+                      static_cast<int64_t>(bias2->size()) == local_expert_num,
+                  "MegaMoe INT4 requires ",
+                  local_expert_num,
+                  " biases per projection, got ",
+                  bias1->size(),
+                  " and ",
+                  bias2->size());
+      const auto validate_bias = [&x](const torch::Tensor& bias,
+                                      int64_t width,
+                                      int64_t expert,
+                                      const char* projection) {
+        TORCH_CHECK(bias.defined() && bias.scalar_type() == torch::kFloat32 &&
+                        bias.device() == x.device() && bias.is_contiguous() &&
+                        bias.dim() == 1 && bias.numel() == width,
+                    "MegaMoe INT4 ",
+                    projection,
+                    " bias for local expert ",
+                    expert,
+                    " must be a contiguous FP32 vector of length ",
+                    width,
+                    " on ",
+                    x.device());
+      };
+      for (int64_t expert = 0; expert < local_expert_num; ++expert) {
+        validate_bias((*bias1)[expert], gate_up_size, expert, "W1");
+        validate_bias((*bias2)[expert], hidden_size, expert, "W2");
+      }
+    }
     TORCH_CHECK(
         w1.size(0) == local_expert_num && w2.size(0) == local_expert_num,
-        "MegaMoe W8A8 local expert dimension mismatch.");
-    TORCH_CHECK(w1.size(1) == hidden_size && w2.size(2) == hidden_size,
-                "MegaMoe W8A8 hidden dimension mismatch.");
-    TORCH_CHECK(w1.size(2) == 2 * w2.size(1),
-                "MegaMoe W8A8 intermediate dimension mismatch.");
+        "MegaMoe quantized local expert dimension mismatch.");
+    TORCH_CHECK(
+        w1.size(1) == hidden_size && w2.size(2) * packing == hidden_size,
+        "MegaMoe quantized hidden dimension mismatch.");
+    TORCH_CHECK(gate_up_size == 2 * w2.size(1),
+                "MegaMoe quantized intermediate dimension mismatch.");
     TORCH_CHECK(weight_scales1.has_value() && weight_scales2.has_value(),
-                "MegaMoe W8A8 requires encoded weight scales.");
+                "MegaMoe quantized requires encoded weight scales.");
     TORCH_CHECK(weight_scales1->size() == 1 && weight_scales2->size() == 1,
-                "MegaMoe W8A8 expects one packed scale tensor for each "
+                "MegaMoe quantized expects one packed scale tensor for each "
                 "projection.");
     const auto& scale1 = (*weight_scales1)[0];
     const auto& scale2 = (*weight_scales2)[0];
+    TORCH_CHECK(scale1.device() == x.device() && scale2.device() == x.device(),
+                "MegaMoe encoded scales must be on ",
+                x.device(),
+                ", got ",
+                scale1.device(),
+                " and ",
+                scale2.device());
+    TORCH_CHECK(
+        scale1.is_contiguous() && scale2.is_contiguous(),
+        "MegaMoe requires contiguous encoded scales for both projections.");
     TORCH_CHECK(
         scale1.scalar_type() == at::kLong && scale2.scalar_type() == at::kLong,
-        "MegaMoe W8A8 encoded scales must use int64 storage.");
-    TORCH_CHECK(scale1.numel() == local_expert_num * w1.size(2),
-                "MegaMoe W8A8 weight1 scale size mismatch.");
+        "MegaMoe quantized encoded scales must use int64 storage.");
+    TORCH_CHECK(scale1.numel() == local_expert_num * gate_up_size,
+                "MegaMoe quantized weight1 scale size mismatch.");
     TORCH_CHECK(scale2.numel() == local_expert_num * hidden_size,
-                "MegaMoe W8A8 weight2 scale size mismatch.");
+                "MegaMoe quantized weight2 scale size mismatch.");
     TORCH_CHECK(dispatch_quant_out_dtype == kMegaMoeDtypeInt8,
-                "MegaMoe W8A8 dispatch output dtype must be ACL_INT8.");
+                "MegaMoe quantized dispatch output dtype must be ACL_INT8.");
     if (x_active_mask.has_value() && x_active_mask->defined()) {
       TORCH_CHECK(x_active_mask->dim() == 1,
-                  "MegaMoe W8A8 expects 1D x_active_mask.");
-      TORCH_CHECK(x_active_mask->numel() == x.size(0),
-                  "MegaMoe W8A8 x_active_mask token count mismatch: expected ",
-                  x.size(0),
-                  ", got ",
-                  x_active_mask->numel());
+                  "MegaMoe quantized expects 1D x_active_mask.");
+      TORCH_CHECK(
+          x_active_mask->numel() == x.size(0),
+          "MegaMoe quantized x_active_mask token count mismatch: expected ",
+          x.size(0),
+          ", got ",
+          x_active_mask->numel());
       TORCH_CHECK(x_active_mask->scalar_type() == at::kChar,
-                  "MegaMoe W8A8 expects int8 x_active_mask, got ",
+                  "MegaMoe quantized expects int8 x_active_mask, got ",
                   c10::toString(x_active_mask->scalar_type()));
     }
   }
@@ -581,7 +667,7 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
           ? kMegaMoeDtypeBFloat16
           : dispatch_quant_out_dtype;
 
-  if (use_w8a8) {
+  if (quantized) {
     const auto& packed_w1 = weight1[0];
     const auto& packed_w2 = weight2[0];
     const auto& packed_s1 = (*weight_scales1)[0];
@@ -612,6 +698,8 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
                           std::move(w2_views),
                           std::move(s1_views),
                           std::move(s2_views),
+                          bias1,
+                          bias2,
                           x_active_mask,
                           moe_expert_num,
                           ep_world_size,
@@ -642,6 +730,8 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
                         convert_to_acl_views(weight2),
                         convert_to_acl_views(weight_scales1),
                         convert_to_acl_views(weight_scales2),
+                        bias1,
+                        bias2,
                         x_active_mask,
                         moe_expert_num,
                         ep_world_size,

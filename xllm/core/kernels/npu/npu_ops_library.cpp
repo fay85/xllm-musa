@@ -459,11 +459,13 @@ std::tuple<torch::Tensor, torch::Tensor> mega_moe_npu(
     int64_t ccl_buffer_size,
     int64_t num_max_tokens_per_rank,
     const std::optional<torch::Tensor>& x_active_mask,
-    double swiglu_limit) {
+    double swiglu_limit,
+    const std::optional<torch::TensorList>& bias1,
+    const std::optional<torch::TensorList>& bias2) {
   CHECK_EQ(weight_scales1.empty(), weight_scales2.empty())
       << "MegaMoe weight scales must be provided for both projections or "
          "neither.";
-  const bool use_w8a8 = !weight_scales1.empty();
+  const bool quantized = !weight_scales1.empty();
   CHECK(std::isfinite(swiglu_limit) && swiglu_limit >= 0 &&
         swiglu_limit <= std::numeric_limits<float>::max())
       << "MegaMoe SwiGLU limit must be finite, nonnegative and fit float32.";
@@ -477,24 +479,24 @@ std::tuple<torch::Tensor, torch::Tensor> mega_moe_npu(
       moe_expert_num,
       ep_world_size,
       ccl_buffer_size,
-      use_w8a8 ? std::optional<torch::TensorList>(weight_scales1)
-               : std::nullopt,
-      use_w8a8 ? std::optional<torch::TensorList>(weight_scales2)
-               : std::nullopt,
-      /*bias1=*/std::nullopt,
-      /*bias2=*/std::nullopt,
+      quantized ? std::optional<torch::TensorList>(weight_scales1)
+                : std::nullopt,
+      quantized ? std::optional<torch::TensorList>(weight_scales2)
+                : std::nullopt,
+      bias1,
+      bias2,
       x_active_mask,
       /*max_recv_token_num=*/0,
-      use_w8a8 ? xllm::kernel::npu::kMegaMoeDispatchQuantModeDynamic
-               : xllm::kernel::npu::kMegaMoeDispatchQuantModeNone,
+      quantized ? xllm::kernel::npu::kMegaMoeDispatchQuantModeDynamic
+                : xllm::kernel::npu::kMegaMoeDispatchQuantModeNone,
       xllm::kernel::npu::kMegaMoeCombineQuantModeNone,
       /*comm_alg=*/"",
       num_max_tokens_per_rank,
       /*activation=*/"swiglu",
       /*activation_clamp=*/swiglu_limit > 0 ? static_cast<float>(swiglu_limit)
                                             : std::numeric_limits<float>::max(),
-      use_w8a8 ? xllm::kernel::npu::kMegaMoeDtypeInt8
-               : xllm::kernel::npu::kMegaMoeDtypeBFloat16);
+      quantized ? xllm::kernel::npu::kMegaMoeDtypeInt8
+                : xllm::kernel::npu::kMegaMoeDtypeBFloat16);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> dispatch_ffn_combine_npu(
@@ -1050,7 +1052,8 @@ TORCH_LIBRARY(xllm_ops, m) {
       "topk_weights, Tensor[] weight1, Tensor[] weight2, Tensor[] "
       "weight_scales1, Tensor[] weight_scales2, int moe_expert_num, int "
       "ep_world_size, int ccl_buffer_size, int num_max_tokens_per_rank, "
-      "Tensor? x_active_mask=None, float swiglu_limit=0.) -> (Tensor, Tensor)");
+      "Tensor? x_active_mask=None, float swiglu_limit=0., Tensor[]? "
+      "bias1=None, Tensor[]? bias2=None) -> (Tensor, Tensor)");
   m.def(
       "inplace_partial_rotary_mul(Tensor(a!) input, Tensor cosine, Tensor "
       "sine, str rotary_mode, int[] partial_slice) -> ()");
