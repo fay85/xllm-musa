@@ -28,7 +28,11 @@ from xllm.python_v2.model_executor.forward_context import (
 )
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
-from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
+from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
+    GdnMetadata,
+    InplaceVerifyGdnMetadataBuilder,
+)
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
 from xllm.python_v2.platforms.musa.execution_metadatas.pcp_metadata import PcpMetadata
 from xllm.python_v2.platforms.musa.execution_metadatas.planned_paged_attention_metadata import (
@@ -1350,7 +1354,13 @@ class Qwen3_5ForCausalLM(PyModelBase):
     def can_execute_graph(self, inputs: ModelInput) -> bool:
         """Model operator constraints; MusaGraphRunner owns batch and capture policy."""
         metadata = inputs.metadata
-        return (inputs.positions.ndim == 1 or bool(self.cfg.rope_scaling_mrope_section)) and metadata is not None
+        return (
+            (inputs.positions.ndim == 1 or bool(self.cfg.rope_scaling_mrope_section))
+            and metadata is not None
+            and (
+                not isinstance(metadata, AttentionMetadataView) or InplaceVerifyGdnMetadataBuilder.can_capture(metadata)
+            )
+        )
 
     @torch.no_grad()
     def load_weights(

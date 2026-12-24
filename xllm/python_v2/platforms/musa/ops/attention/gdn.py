@@ -440,7 +440,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         fused_norm = self._supports_fused_verify_norm()
         if (
-            fused_norm
+            metadata.allow_inplace_verify
+            and fused_norm
             and mixed_qkv.device.type == "musa"
             and mixed_qkv.dtype == torch.bfloat16
             and cache.ssm_state.dtype == torch.float32

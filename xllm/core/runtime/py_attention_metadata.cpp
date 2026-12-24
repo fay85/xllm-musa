@@ -296,9 +296,9 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   suffix_draft_tokens_ = params.embedding.local_suffix_draft_tokens;
   linear_state_indices_ = params.embedding.linear_state_indices;
   linear_state_write_ids_host_values_ = params.embedding.linear_state_ids;
-  if ((metadata_->is_prefill || metadata_->is_chunked_prefill) &&
-      params.meta.batch_forward_type.no_decode() &&
-      !params.has_verification_queries()) {
+  if (params.has_verification_queries() ||
+      ((metadata_->is_prefill || metadata_->is_chunked_prefill) &&
+       params.meta.batch_forward_type.no_decode())) {
     linear_state_read_ids_host_values_ =
         !params.embedding.linear_state_read_ids.empty()
             ? params.embedding.linear_state_read_ids

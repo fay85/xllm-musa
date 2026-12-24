@@ -348,7 +348,9 @@ __global__ void __launch_bounds__(kThreads)
   const bool valid = request < requests;
   const int32_t read = valid ? src_read[request] : 0;
   const int32_t write = valid ? src_write[request] : 0;
-  const int32_t accepted = valid ? src_accepted[request] : 1;
+  const int32_t raw_accepted = valid ? src_accepted[request] : 1;
+  const int32_t accepted =
+      raw_accepted < 1 ? 1 : (raw_accepted > width ? width : raw_accepted);
   const int32_t checkpoint = read > 0 ? read * width + (accepted - 1) : 0;
   const int32_t conv_slot = write > 0 ? write : -1;
   if (out_read != nullptr) {

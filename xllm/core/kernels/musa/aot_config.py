@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv12_24_32_48_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_sqmma_indexer_gdn_mtp_ckpt"
+PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv12_24_32_48_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_sqmma_indexer_gdn_mtp_ckpt_v2"
 SCHEMA_VERSION = 7
 # MATE 0.2.8.post2: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
 # selects min(ceil(batch / 31), 32). data/include/mate/attention/fmha/metadata.hpp
@@ -391,12 +391,15 @@ def _operator_recipes() -> list[dict[str, Any]]:
                     "arity": 12,
                 }
             )
+        # Only emit distinct MATE 0.2.8.post2 _get_mtp_config tile buckets per (Hq, Hv).
+        if (q_heads, value_heads) == (16, 48):
+            mtp_buckets = (("", 1, ""), ("_b2", 2, "B2"), ("_b4", 4, "B4"))
+        elif (q_heads, value_heads) == (8, 24):
+            mtp_buckets = (("", 1, ""), ("_b4", 4, "B4"))
+        else:
+            mtp_buckets = (("", 1, ""),)
         for seq_len in (2, 3, 4):
-            for bucket_suffix, rep_batch, bucket_const in (
-                ("", 1, ""),
-                ("_b2", 2, "B2"),
-                ("_b4", 4, "B4"),
-            ):
+            for bucket_suffix, rep_batch, bucket_const in mtp_buckets:
                 recipes.append(
                     {
                         "name": f"mate_gdn_mtp_checkpoint_hq{q_heads}_hv{value_heads}_bf16_t{seq_len}{bucket_suffix}",

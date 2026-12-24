@@ -78,6 +78,7 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
         )
     is_prefill = bool(getattr(metadata, "is_prefill", False))
     is_chunked_prefill = bool(getattr(metadata, "is_chunked_prefill", False))
+    is_spec_verify = bool(getattr(metadata, "is_spec_verify", False))
     kv_seq_lens = _optional(getattr(metadata, "kv_seq_lens", None))
     q_cu_seq_lens = _optional(getattr(metadata, "q_cu_seq_lens", None))
     kv_seq_lens_host = _host_values(getattr(metadata, "kv_seq_lens_host_values", None))
@@ -89,6 +90,11 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
         linear_state_write_ids_host = _host_values(getattr(metadata, "linear_state_write_ids_host_values", None))
         raw_val = getattr(metadata, "linear_state_validity_host_values", None)
         linear_state_validity_host = None if not raw_val else tuple(bool(v) for v in raw_val)
+    elif is_spec_verify:
+        q_cu_seq_lens_host = None
+        linear_state_read_ids_host = _host_values(getattr(metadata, "linear_state_read_ids_host_values", None))
+        linear_state_write_ids_host = _host_values(getattr(metadata, "linear_state_write_ids_host_values", None))
+        linear_state_validity_host = None
     else:
         q_cu_seq_lens_host = None
         linear_state_read_ids_host = None
@@ -106,7 +112,7 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
         q_cu_seq_lens=q_cu_seq_lens,
         is_prefill=is_prefill,
         is_chunked_prefill=is_chunked_prefill,
-        is_spec_verify=bool(getattr(metadata, "is_spec_verify", False)),
+        is_spec_verify=is_spec_verify,
         use_dflash_proposal_attention=bool(getattr(metadata, "use_dflash_proposal_attention", False)),
         q_cu_seq_lens_host_values=q_cu_seq_lens_host,
         kv_seq_lens_host_values=kv_seq_lens_host,

@@ -155,7 +155,7 @@ def build_gdn_mtp_ckpt_kernel(
             a_log_reg[0] = T.cast(A_log[hid], accum_dtype)
             dt_bias_reg[0] = T.cast(dt_bias[hid], accum_dtype)
 
-            if state_slot >= 0:
+            if state_slot >= 0 and state_slot < pool_size:
                 T.tma_copy(
                     initial_state[state_slot, hid, global_v_base, 0],
                     state_smem[0, :, :],
@@ -263,7 +263,7 @@ def build_gdn_mtp_ckpt_kernel(
                                     for r in T.vectorized(ilp_rows):
                                         output_shared[t, row_idx + r] = T.cast(sum_hq[r], output_dtype)
                                 ckpt_slot = checkpoint_state_indices[bid, t]
-                                if ckpt_slot >= 0:
+                                if ckpt_slot >= seq_len and ckpt_slot < pool_size:
                                     for r in T.unroll(ilp_rows):
                                         global_row = global_v_base + row_idx + r
                                         for i in T.vectorized(vec_size):

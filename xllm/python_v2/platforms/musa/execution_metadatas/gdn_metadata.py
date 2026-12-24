@@ -84,6 +84,7 @@ class GdnSpecVerifyMetadata(GdnMetadata):
     conv_state_indices: torch.Tensor  # int64 slot IDs for native Conv.
     conv_num_accepted_tokens: torch.Tensor  # int64 counts for native Conv.
     conv_state_indices_i32: torch.Tensor | None = None
+    allow_inplace_verify: bool = False
 
 
 def _state_indices(metadata: AttentionMetadataView) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -104,16 +105,47 @@ def same_state_indices(read: torch.Tensor, write: torch.Tensor) -> bool:
     )
 
 
+def _host_slots_conflict_free(read_ids: Sequence[int], write_ids: Sequence[int]) -> bool:
+    if len(read_ids) != len(write_ids):
+        return False
+    write_owner: dict[int, int] = {}
+    for idx, slot in enumerate(write_ids):
+        if slot > 0:
+            if slot in write_owner:
+                return False
+            write_owner[slot] = idx
+    for idx, (r_slot, w_slot) in enumerate(zip(read_ids, write_ids, strict=True)):
+        if w_slot > 0 and r_slot > 0:
+            owner = write_owner.get(r_slot)
+            if owner is not None and owner != idx:
+                return False
+    return True
+
+
+def verify_slots_are_conflict_free(metadata: AttentionMetadataView) -> bool:
+    read, write = _state_indices(metadata)
+    if read is None or write is None:
+        return read is None and write is None
+    read_host = metadata.linear_state_read_ids_host_values
+    write_host = metadata.linear_state_write_ids_host_values
+    if read_host is not None and write_host is not None:
+        return _host_slots_conflict_free(read_host, write_host)
+    return same_state_indices(read, write)
+
+
 def _spec_verify_metadata(
     caches: Mapping[int, GdnStateCache],
     read: torch.Tensor,
     write: torch.Tensor,
     accepted: torch.Tensor,
     width: int,
+    *,
+    allow_inplace_verify: bool = False,
 ) -> GdnSpecVerifyMetadata:
     # Verify validity follows its checkpoint source; prefill uses the upstream warm/cold mask.
     has_initial = read > 0
     active = write > 0
+    accepted = accepted.clamp(1, width)
     checkpoint_read = torch.where(active, torch.where(has_initial, read * width + accepted - 1, 0), -1)
     offsets = torch.arange(width, device=read.device, dtype=torch.int32).unsqueeze(0)
     checkpoint_write = torch.where(active.unsqueeze(1), write.unsqueeze(1) * width + offsets, -1)
@@ -130,6 +162,7 @@ def _spec_verify_metadata(
         conv_state_indices=torch.where(active, write, -1).to(torch.int64),
         conv_num_accepted_tokens=accepted.to(torch.int64),
         conv_state_indices_i32=torch.where(active, write, -1).to(torch.int32),
+        allow_inplace_verify=allow_inplace_verify,
     )
 
 
@@ -314,7 +347,14 @@ class GdnMetadataBuilder:
         read = read.to(device=device, dtype=torch.int32).contiguous()
         write = read if shared else write.to(device=device, dtype=torch.int32).contiguous()
         accepted = accepted.to(device=device, dtype=torch.int32).contiguous()
-        return _spec_verify_metadata(self._caches, read, write, accepted, width)
+        return _spec_verify_metadata(
+            self._caches,
+            read,
+            write,
+            accepted,
+            width,
+            allow_inplace_verify=True if dummy else verify_slots_are_conflict_free(metadata),
+        )
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
         current = self.build(input_batch, metadata)
@@ -390,6 +430,8 @@ class GdnMetadataBuilder:
                 raise ValueError("GDN verify state indices and acceptance must be request-scoped")
             if shared_rw and not same_state_indices(read, write):
                 raise ValueError("In-place GDN verify graphs require shared read and write slots")
+            if persistent_metadata.allow_inplace_verify and not dummy and not verify_slots_are_conflict_free(metadata):
+                raise ValueError("In-place GDN verify graphs require conflict-free read and write slots")
             update_verify = getattr(torch.ops.xllm_ops, "gdn_update_verify_metadata", None)
             if (
                 device.type == "musa"
@@ -419,7 +461,9 @@ class GdnMetadataBuilder:
                 r_dst.copy_(read)
             torch.gt(r_dst, 0, out=init_dst)
             active = w_dst > 0
-            accepted_i32 = accepted if accepted.dtype == torch.int32 else accepted.to(dtype=torch.int32)
+            accepted_i32 = (accepted if accepted.dtype == torch.int32 else accepted.to(dtype=torch.int32)).clamp(
+                1, width
+            )
             zero = self._int32_scalar(device, 0)
             minus_one = self._int32_scalar(device, -1)
             ckpt_read_src = torch.where(init_dst, r_dst * width + accepted_i32 - 1, zero)
@@ -441,7 +485,7 @@ class GdnMetadataBuilder:
                 persistent_metadata.conv_state_indices[:requests].copy_(conv_i32_dst)
             else:
                 persistent_metadata.conv_state_indices[:requests].copy_(torch.where(active, w_dst, minus_one))
-            persistent_metadata.conv_num_accepted_tokens[:requests].copy_(accepted)
+            persistent_metadata.conv_num_accepted_tokens[:requests].copy_(accepted_i32)
             if requests < capacity:
                 persistent_metadata.write_state_indices[requests:].zero_()
                 if not shared_rw:
@@ -472,6 +516,22 @@ class GdnMetadataBuilder:
             if source_n < capacity:
                 destination[source_n:].zero_()
             destination[:source_n].copy_(source)
+
+
+class InplaceVerifyGdnMetadataBuilder(GdnMetadataBuilder):
+    """Verify graphs allow in-place checkpoints when read/write slots are conflict-free."""
+
+    @staticmethod
+    def can_capture(metadata: AttentionMetadataView) -> bool:
+        if not metadata.is_spec_verify:
+            return True
+        return verify_slots_are_conflict_free(metadata)
+
+    def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
+        persistent = super().allocate_persistent(input_batch, metadata)
+        if isinstance(persistent, GdnSpecVerifyMetadata):
+            return replace(persistent, allow_inplace_verify=True)
+        return persistent
 
 
 class Qwen4GdnMetadataBuilder(GdnMetadataBuilder):
