@@ -130,10 +130,19 @@ constexpr int64_t kMaxRaggedBf16DecodeTokens = 32;
 constexpr int64_t kFusedCombineMinTokens = 128;
 constexpr int64_t kContiguousBf16PrefillMinTokens = 4096;
 
+int64_t fused_moe_min_tokens() {
+  static const int64_t min_tokens =
+      std::clamp(util::get_int_env("XLLM_MUSA_FUSED_MOE_MIN_TOKENS",
+                                   kFusedCombineMinTokens),
+                 int64_t{1},
+                 kMaxChunkTokens);
+  return min_tokens;
+}
+
 bool use_fused_moe_preprocess(int64_t num_tokens) {
   static const bool enabled =
       util::get_bool_env("XLLM_MUSA_FUSED_MOE_PREPROCESS", true);
-  return enabled && num_tokens >= kFusedCombineMinTokens;
+  return enabled && num_tokens >= fused_moe_min_tokens();
 }
 
 bool use_contiguous_bf16_prefill_gemm(int64_t num_tokens) {
@@ -778,7 +787,7 @@ torch::Tensor Qwen3_5FusedMoEImpl::forward_chunk(
         token_counts_i32,
         hidden_states.scalar_type());
 
-    if (num_tokens >= kFusedCombineMinTokens) {
+    if (num_tokens >= fused_moe_min_tokens()) {
       return xllm::kernel::musa::moe_combine_result_indexed(
           down,
           src_to_dst,

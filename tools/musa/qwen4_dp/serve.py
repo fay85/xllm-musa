@@ -97,8 +97,8 @@ def environment():
         XDG_CACHE_HOME=str(ACTIVE / "cache"),
         FLASHINFER_OPS_PATH=str(ROOT / "ops"),
         XLLM_QWEN4_FUSED_PLE="0",
-        XLLM_QWEN4_FAST_PD_PLE=os.getenv("XLLM_QWEN4_FAST_PD_PLE", "0"),
-        XLLM_QWEN4_ASYNC_PLE=os.getenv("XLLM_QWEN4_ASYNC_PLE", "0"),
+        XLLM_QWEN4_FAST_PD_PLE=os.getenv("XLLM_QWEN4_FAST_PD_PLE", "1"),
+        XLLM_QWEN4_ASYNC_PLE=os.getenv("XLLM_QWEN4_ASYNC_PLE", "1"),
         XLLM_QWEN4_HC_FUSED_MAX_ROWS="8",
         XLLM_PREFILL_SEND_THREADS="4",
     )
@@ -218,6 +218,9 @@ def worker(role, idx, gpu, common_env):
         env.update(
             XLLM_MUSA_FA3_GQA8_DECODE_SPLITS=os.getenv("DP_SPLITS", "8"),
             XLLM_QWEN4_DP_COMBINED=os.getenv("DP_COMBINED", "1"),
+            XLLM_MUSA_FUSED_MOE_MIN_TOKENS=os.getenv(
+                "XLLM_MUSA_FUSED_MOE_MIN_TOKENS", "24"
+            ),
         )
         if os.getenv("KV_DIAGNOSTICS") == "1":
             env["GLOG_vmodule"] = ",".join(filter(None, (env.get("GLOG_vmodule"), "disagg_pd_scheduler=1,qwen4_ple=1")))
@@ -228,6 +231,10 @@ def worker(role, idx, gpu, common_env):
             "--max_tokens_per_chunk_for_prefill=10240",
             f"--max_seqs_per_batch={os.getenv('DECODE_MAX_SEQS', str(max(24, len(GPUS['decode'])*12)) if TOPOLOGY == '3+1' else str(len(GPUS['decode'])*12))}",
             "--max_encoder_cache_size=0",
+            "--enable_schedule_overlap="
+            + os.getenv(
+                "DECODE_OVERLAP", "false" if len(GPUS["decode"]) == 1 else "true"
+            ),
         ]
     return args, env
 
