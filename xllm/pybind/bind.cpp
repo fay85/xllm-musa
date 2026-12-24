@@ -196,6 +196,8 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("dit_h3_task_type", &Options::dit_h3_task_type_)
       .def_readwrite("dit_laser_attention_enabled",
                      &Options::dit_laser_attention_enabled_)
+      .def_readwrite("dit_attention_backend", &Options::dit_attention_backend_)
+      .def_readwrite("dit_laser_min_seq_len", &Options::dit_laser_min_seq_len_)
       .def_readwrite("enable_manual_loader", &Options::enable_manual_loader_)
       .def_readwrite("enable_rolling_load", &Options::enable_rolling_load_)
       .def_readwrite("rolling_load_num_cached_layers",

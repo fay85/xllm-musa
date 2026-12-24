@@ -15,6 +15,11 @@ limitations under the License.
 
 #include "core/framework/config/dit_config.h"
 
+#include <glog/logging.h>
+
+#include <algorithm>
+#include <cctype>
+
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
@@ -66,6 +71,15 @@ DEFINE_bool(dit_laser_attention_enabled,
             "whether to use the laser attention kernel (MindIE-SD, tuned for "
             "Wan2.2) for eligible WAN, MiniMax-H3 and Qwen Image attention, "
             "including unmasked Qwen Image 2.1 prefix-cache decode.");
+
+DEFINE_string(dit_attention_backend,
+              "laser_auto",
+              "Python JoyOV2 attention backend: laser_auto (Laser when a "
+              "sample is long enough, otherwise FA) or fa_tnd (always FA).");
+
+DEFINE_int64(dit_laser_min_seq_len,
+             8192,
+             "Python JoyOV2 Laser/FA cutoff in tokens. Must be >= 2048.");
 
 DEFINE_string(dit_h3_task_type,
               "fl2va",
@@ -186,6 +200,8 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sp_communication_overlap);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_attention_backend);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_min_seq_len);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
@@ -221,6 +237,8 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sp_communication_overlap);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_attention_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_attention_backend);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_min_seq_len);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
@@ -270,6 +288,10 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_laser_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_attention_backend);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_laser_min_seq_len);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_h3_task_type);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_generation_image_area_max);
@@ -317,6 +339,20 @@ void DiTConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  std::string backend = dit_attention_backend();
+  std::transform(
+      backend.begin(), backend.end(), backend.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+      });
+  if (backend == "fa") {
+    backend = "fa_tnd";
+  }
+  dit_attention_backend(backend);
+  CHECK(backend == "laser_auto" || backend == "fa_tnd")
+      << "dit_attention_backend must be laser_auto or fa_tnd, got "
+      << dit_attention_backend();
+  CHECK_GE(dit_laser_min_seq_len(), 2048)
+      << "dit_laser_min_seq_len must be >= 2048";
 }
 
 }  // namespace xllm

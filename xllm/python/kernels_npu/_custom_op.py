@@ -396,7 +396,7 @@ def _qkv_projection_rmsnorm_rope_gate_alltoall_fake(
     )
 
 
-# LaserAttention limits of xllm/core/kernels/npu/joyo_laser_attention.h.
+# LaserAttention default cutoff of xllm/core/kernels/npu/joyo_laser_attention.h.
 _LASER_MIN_SEQ_LEN = 8192
 
 

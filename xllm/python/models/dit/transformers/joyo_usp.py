@@ -523,9 +523,7 @@ def _ring_merge_op() -> _RingMergeOp | None:
     return _MERGE_OP
 
 
-def _merge_attn_lse_blocks_fused(
-    operator: _RingMergeOp, partials: torch.Tensor, lses: torch.Tensor
-) -> torch.Tensor:
+def _merge_attn_lse_blocks_fused(operator: _RingMergeOp, partials: torch.Tensor, lses: torch.Tensor) -> torch.Tensor:
     # RingAttentionMerge flattens its two middle axes. Keep [R, T, H, D]
     # throughout, with the same [T, H] row order for the statistics.
     row_max, row_sum = lse_to_ring_stats(lses)
@@ -683,6 +681,7 @@ def packed_attn_lse(
     *,
     output: torch.Tensor | None = None,
     stats: torch.Tensor | None = None,
+    force_fa: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Write one ring partial and its [tokens, heads] LSE in packed sample order."""
     query, key, value = q.squeeze(0), k.squeeze(0), v.squeeze(0)
@@ -703,7 +702,7 @@ def packed_attn_lse(
                 chunk_q = query[q_off:q_end].contiguous()
                 chunk_k = key[kv_off:kv_end].contiguous()
                 chunk_v = value[kv_off:kv_end].contiguous()
-                laser = min(q_rows, kv_rows) >= laser_min_rows
+                laser = (not force_fa) and min(q_rows, kv_rows) >= laser_min_rows
                 if laser and q.dtype == torch.bfloat16:
                     log_sum = kernels.laser_attention_bsnd_out(
                         chunk_q, chunk_k, chunk_v, dst.unsqueeze(0), return_lse=True
@@ -728,6 +727,8 @@ def run_usp_ring_laser(
     wait_ring: Callable[[], torch.Tensor] | None,
     comm: torch.Stream | None,
     laser_min_rows: int = HCCL_AICPU_MIN_ROWS,
+    *,
+    force_fa: bool = False,
 ) -> torch.Tensor:
     """Local shard overlapping the ring KV gather, then each remote shard + LSE merge.
 
@@ -750,7 +751,15 @@ def run_usp_ring_laser(
         start = peer * host_len
         kv_counts = packed_window_counts(lengths, start, start + host_len)
         packed_attn_lse(
-            q, peer_k, peer_v, q_counts, kv_counts, laser_min_rows, output=partials[block], stats=stats[block]
+            q,
+            peer_k,
+            peer_v,
+            q_counts,
+            kv_counts,
+            laser_min_rows,
+            output=partials[block],
+            stats=stats[block],
+            force_fa=force_fa,
         )
 
     if usp_ring_p2p_enabled(r_size):

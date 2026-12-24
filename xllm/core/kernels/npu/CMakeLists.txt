@@ -49,4 +49,5 @@ cc_library(
     nnopbase
     opapi
     platform_npu
+    :config
 )

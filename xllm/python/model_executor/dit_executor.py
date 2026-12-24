@@ -183,6 +183,10 @@ class DiTPipelineExecutor:
             parameters = inspect.signature(component_cls.__init__).parameters
             if "sp_mode" in parameters:
                 kwargs["sp_mode"] = self.config.get("sp_mode", "ulysses")
+            if "attention_backend" in parameters:
+                kwargs["attention_backend"] = self.config.get("dit_attention_backend", "laser_auto")
+            if "laser_min_seq_len" in parameters:
+                kwargs["laser_min_seq_len"] = int(self.config.get("dit_laser_min_seq_len", 8192))
         group_key = _PARALLEL_GROUP_KEY.get(name)
         if group_key is not None and group_key in self.config:
             kwargs["sp_group" if name == "transformer" else "vae_group"] = self.config[group_key]

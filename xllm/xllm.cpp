@@ -347,6 +347,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .dit_enable_text_encoder(dit_config.dit_enable_text_encoder())
       .dit_h3_task_type(dit_config.dit_h3_task_type())
       .dit_laser_attention_enabled(dit_config.dit_laser_attention_enabled())
+      .dit_attention_backend(dit_config.dit_attention_backend())
+      .dit_laser_min_seq_len(dit_config.dit_laser_min_seq_len())
       .enable_manual_loader(load_config.enable_manual_loader())
       .enable_rolling_load(load_config.enable_rolling_load())
       .rolling_load_num_cached_layers(

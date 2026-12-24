@@ -54,6 +54,8 @@ class DiTConfig final {
          "dit_sp_communication_overlap",
          "dit_debug_print",
          "dit_laser_attention_enabled",
+         "dit_attention_backend",
+         "dit_laser_min_seq_len",
          "dit_h3_task_type",
          "dit_generation_image_area_max",
          "dit_vae_image_size",
@@ -101,6 +103,10 @@ class DiTConfig final {
   PROPERTY(bool, dit_debug_print) = false;
 
   PROPERTY(bool, dit_laser_attention_enabled) = false;
+
+  PROPERTY(std::string, dit_attention_backend) = "laser_auto";
+
+  PROPERTY(int64_t, dit_laser_min_seq_len) = 8192;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
 

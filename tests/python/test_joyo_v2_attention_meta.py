@@ -49,6 +49,8 @@ from xllm.python.models.dit.transformers.joyo_v2 import (
     _transpose_expert_buckets,
     build_packed_attention_meta,
     expert_chosen_routing,
+    resolve_attention_backend,
+    resolve_laser_min_rows,
     sdpa_varlen,
 )
 
@@ -59,6 +61,26 @@ def _rope_meta(lengths: tuple[int, ...]) -> RopeMeta:
         seqlens=torch.tensor(lengths, dtype=torch.int32),
         position_id=torch.zeros((3, total), dtype=torch.int32),
     )
+
+
+def test_attention_backend_defaults_to_laser_auto() -> None:
+    assert resolve_attention_backend() == "laser_auto"
+    assert resolve_attention_backend("") == "laser_auto"
+    assert resolve_attention_backend("FA_TND") == "fa_tnd"
+    assert resolve_attention_backend("fa") == "fa_tnd"
+    assert resolve_attention_backend("fa_tnd") == "fa_tnd"
+    with pytest.raises(ValueError, match="Unsupported JoyOV2 attention backend"):
+        resolve_attention_backend("laser")
+
+
+def test_laser_min_rows_defaults_and_floor() -> None:
+    assert resolve_laser_min_rows() == 8192
+    assert resolve_laser_min_rows(4096) == 4096
+    assert resolve_laser_min_rows("4096") == 4096
+    with pytest.raises(ValueError, match=">= 2048"):
+        resolve_laser_min_rows("1024")
+    with pytest.raises(ValueError, match="must be an integer"):
+        resolve_laser_min_rows("abc")
 
 
 def test_attention_meta_keeps_real_lengths_with_sp_padding() -> None:

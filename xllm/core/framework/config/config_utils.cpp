@@ -230,6 +230,8 @@ void init_config_from_option(const Options& options,
       .dit_enable_text_encoder(options.dit_enable_text_encoder())
       .dit_h3_task_type(options.dit_h3_task_type())
       .dit_laser_attention_enabled(options.dit_laser_attention_enabled())
+      .dit_attention_backend(options.dit_attention_backend())
+      .dit_laser_min_seq_len(options.dit_laser_min_seq_len())
       .max_requests_per_batch(options.max_requests_per_batch());
   ParallelConfig::get_instance()
       .tp_size(options.tp_size())

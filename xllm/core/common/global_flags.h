@@ -405,6 +405,10 @@ DECLARE_int64(dit_sparse_attention_mask_refresh_steps);
 
 DECLARE_bool(dit_laser_attention_enabled);
 
+DECLARE_string(dit_attention_backend);
+
+DECLARE_int64(dit_laser_min_seq_len);
+
 DECLARE_string(dit_h3_task_type);
 
 DECLARE_bool(use_audio_in_video);

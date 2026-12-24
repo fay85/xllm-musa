@@ -69,6 +69,26 @@ TEST(DiTConfigTest, PreservesExplicitVaeDtypeAcrossWorkerStartup) {
   }
 }
 
+TEST(DiTConfigTest, PreservesAttentionBackendAcrossWorkerStartup) {
+  nlohmann::ordered_json payload = nlohmann::ordered_json::object();
+  {
+    google::FlagSaver parent_flags;
+    DiTConfig parent;
+    google::SetCommandLineOption("dit_attention_backend", "fa_tnd");
+    google::SetCommandLineOption("dit_laser_min_seq_len", "4096");
+    parent.from_flags();
+    parent.append_config_json(payload);
+  }
+  EXPECT_EQ(payload.at("dit_attention_backend"), "fa_tnd");
+  EXPECT_EQ(payload.at("dit_laser_min_seq_len"), 4096);
+  google::FlagSaver worker_flags;
+  DiTConfig worker;
+  worker.from_flags();
+  worker.from_json(config::parse_json_string(payload.dump()));
+  EXPECT_EQ(worker.dit_attention_backend(), "fa_tnd");
+  EXPECT_EQ(worker.dit_laser_min_seq_len(), 4096);
+}
+
 TEST(GraphCaptureConfigTest, DefaultAndFlagParsing) {
   google::FlagSaver flag_saver;
   EXPECT_TRUE(ExecutionConfig().graph_capture_sizes().empty());

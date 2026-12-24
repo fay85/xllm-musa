@@ -28,6 +28,7 @@ limitations under the License.
 #include <optional>
 #include <tuple>
 
+#include "core/framework/config/dit_config.h"
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/utils.h"
 
@@ -35,6 +36,11 @@ namespace xllm::joyo_v2 {
 
 inline constexpr double kLaserInputScale = 256.0;
 inline constexpr int64_t kLaserMinSequenceLength = 8192;
+
+inline int64_t laser_min_sequence_length() {
+  const int64_t rows = DiTConfig::get_instance().dit_laser_min_seq_len();
+  return rows > 0 ? rows : kLaserMinSequenceLength;
+}
 
 // The generated entry receives contiguous views. In particular, a BSND output
 // slice starts at its own data pointer, not at the start of its backing
@@ -250,7 +256,7 @@ inline torch::Tensor laser_attention_tnd(const torch::Tensor& query,
               std::is_sorted(keys.begin(), keys.end()));
   const bool laser_device = query.size(2) == 128 && kernel::npu::is_ascend_a3();
   auto can_use_laser = [&](int64_t q, int64_t kv) {
-    return laser_device && q > 0 && kv >= kLaserMinSequenceLength;
+    return laser_device && q > 0 && kv >= laser_min_sequence_length();
   };
   // The FP16 variant is served by Laser only, because the fused-attention
   // fallback below is BF16. Every attended segment must pass the Laser
@@ -263,7 +269,7 @@ inline torch::Tensor laser_attention_tnd(const torch::Tensor& query,
       TORCH_CHECK(q_rows == 0 || kv_rows == 0 || can_use_laser(q_rows, kv_rows),
                   "FP16 LaserAttention needs head dimension 128 on "
                   "Ascend910_93 with at least ",
-                  kLaserMinSequenceLength,
+                  laser_min_sequence_length(),
                   " key rows per attended segment; use BF16 for the "
                   "fused-attention fallback");
     }
@@ -360,7 +366,7 @@ inline std::tuple<torch::Tensor, torch::Tensor> laser_attention_tnd_rect_lse(
   CHECK_EQ(key.dim(), 3);
   CHECK(key.sizes() == value.sizes());
   CHECK(query.is_contiguous() && key.is_contiguous() && value.is_contiguous());
-  CHECK(query.size(0) > 0 && key.size(0) >= kLaserMinSequenceLength &&
+  CHECK(query.size(0) > 0 && key.size(0) >= laser_min_sequence_length() &&
         query.size(2) == 128 && kernel::npu::is_ascend_a3());
   if (query.scalar_type() == torch::kBFloat16) {
     auto output = torch::empty_like(query).unsqueeze(0);

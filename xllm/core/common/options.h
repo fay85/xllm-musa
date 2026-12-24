@@ -282,6 +282,10 @@ class Options {
 
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
+  PROPERTY(std::string, dit_attention_backend) = "laser_auto";
+
+  PROPERTY(int64_t, dit_laser_min_seq_len) = 8192;
+
   PROPERTY(bool, enable_manual_loader) = false;
 
   PROPERTY(bool, enable_rolling_load) = false;

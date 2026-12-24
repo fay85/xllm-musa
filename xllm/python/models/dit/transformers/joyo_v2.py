@@ -84,6 +84,45 @@ from xllm.python.npu_streams import gate_stream
 from xllm.python.parallel import SequenceParallelMixin
 from xllm.python.platform import current_platform
 
+_LASER_MIN_SEQ_FLOOR = 2048
+_DEFAULT_LASER_MIN_ROWS = 8192
+_ATTENTION_BACKEND_LOGGED = False
+
+
+def resolve_attention_backend(name: str | None = None) -> str:
+    """Return ``laser_auto`` or ``fa_tnd``.
+
+    Unset or empty keeps the production default ``laser_auto``. ``fa`` is an
+    alias of ``fa_tnd``.
+    """
+    raw = "laser_auto" if name is None else name
+    backend = raw.strip().lower()
+    if backend in ("", "laser_auto"):
+        return "laser_auto"
+    if backend in ("fa", "fa_tnd"):
+        return "fa_tnd"
+    raise ValueError(f"Unsupported JoyOV2 attention backend {raw!r}; use laser_auto, fa, or fa_tnd")
+
+
+def resolve_laser_min_rows(value: int | str | None = None) -> int:
+    """Laser/FA cutoff in tokens (default 8192, floor 2048)."""
+    raw = _DEFAULT_LASER_MIN_ROWS if value is None else value
+    try:
+        rows = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"dit_laser_min_seq_len must be an integer, got {raw!r}") from exc
+    if rows < _LASER_MIN_SEQ_FLOOR:
+        raise ValueError(f"dit_laser_min_seq_len must be >= {_LASER_MIN_SEQ_FLOOR}, got {rows}")
+    return rows
+
+
+def _log_attention_backend_once(backend: str, min_rows: int) -> None:
+    global _ATTENTION_BACKEND_LOGGED
+    if _ATTENTION_BACKEND_LOGGED:
+        return
+    _ATTENTION_BACKEND_LOGGED = True
+    logger.info("JoyOV2 attention backend=%s laser_min_rows=%s", backend, min_rows)
+
 
 @lru_cache(maxsize=1)
 def _ascend_a3() -> bool:
@@ -1668,6 +1707,8 @@ class JoyOV2Attention(nn.Module):
         enable_attn_tail_fusion: bool = False,
         interleave_laser_a2a: bool = False,
         enable_laser_bsnd: bool = False,
+        attention_backend: str = "laser_auto",
+        laser_min_seq_len: int = 8192,
     ) -> None:
         super().__init__()
         if not is_ulysses_mode(sp_mode) and not is_usp_mode(sp_mode):
@@ -1689,7 +1730,7 @@ class JoyOV2Attention(nn.Module):
         self._usp = usp
         self._usp_u_size = topology.u_size if topology is not None else 1
         self._ulysses_group = USP_U_GROUP if usp else sp_group
-        self._attention_backend = "laser_auto"
+        self._attention_backend = resolve_attention_backend(attention_backend)
         self._a3_attention = a3_attention
         # The fused frontend with its Ulysses head all-to-all inside the operator (opt-in).
         self._fuse_qkv_alltoall = enable_qkv_alltoall
@@ -1710,7 +1751,8 @@ class JoyOV2Attention(nn.Module):
         self._ring_kv_wait: Callable[[], torch.Tensor] | None = None
         self._ring_kv_comm = None
         self._ring_kv_p2p = False
-        self._laser_min_rows = 8192
+        self._laser_min_rows = resolve_laser_min_rows(laser_min_seq_len)
+        _log_attention_backend_once(self._attention_backend, self._laser_min_rows)
         self._laser_bsnd = enable_laser_bsnd
         self._fuse_qkv_frontend = enable_qkv_frontend and (
             hidden_size,
@@ -2007,6 +2049,7 @@ class JoyOV2Attention(nn.Module):
         """
         if not (
             self._laser_bsnd
+            and self._attention_backend == "laser_auto"
             and sp_size > 1
             and q.device.type == "npu"
             and q.dtype == torch.bfloat16
@@ -2110,7 +2153,16 @@ class JoyOV2Attention(nn.Module):
         self._ring_kv_wait = None
         self._ring_kv_comm = None
         self._ring_kv_p2p = False
-        return run_usp_ring_laser(q, k, v, attn_meta.lengths, wait_ring, comm, self._laser_min_rows)
+        return run_usp_ring_laser(
+            q,
+            k,
+            v,
+            attn_meta.lengths,
+            wait_ring,
+            comm,
+            self._laser_min_rows,
+            force_fa=self._attention_backend == "fa_tnd",
+        )
 
     def _run_attention(
         self,
@@ -2569,6 +2621,8 @@ class JoyOV2TransformerBlock(nn.Module):
         enable_laser_bsnd: bool = False,
         ep_group_name: str = EP_GROUP,
         host_local_ep: bool = False,
+        attention_backend: str = "laser_auto",
+        laser_min_seq_len: int = 8192,
     ) -> None:
         super().__init__()
         self.sandwich_norm = sandwich_norm
@@ -2602,6 +2656,8 @@ class JoyOV2TransformerBlock(nn.Module):
             enable_attn_tail_fusion=enable_attn_tail_fusion,
             interleave_laser_a2a=interleave_laser_a2a,
             enable_laser_bsnd=enable_laser_bsnd,
+            attention_backend=attention_backend,
+            laser_min_seq_len=laser_min_seq_len,
         )
         if use_moe:
             self.ff = JoyOV2MoEFeedForward(
@@ -2792,9 +2848,13 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
         sp_mode: str = "ulysses",
+        attention_backend: str = "laser_auto",
+        laser_min_seq_len: int = 8192,
     ) -> None:
         DiTComponentBase.__init__(self)
         SequenceParallelMixin.__init__(self, sp_group=sp_group)
+        self._attention_backend = resolve_attention_backend(attention_backend)
+        self._laser_min_seq_len = resolve_laser_min_rows(laser_min_seq_len)
         self._dtype = dtype if dtype is not None else torch.bfloat16
         self._device = device
         self._rolling_weights: JoyORollingWeights | None = None
@@ -3043,6 +3103,8 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 enable_laser_bsnd=enable_laser_bsnd,
                 ep_group_name=ep_group_name,
                 host_local_ep=host_local_ep,
+                attention_backend=self._attention_backend,
+                laser_min_seq_len=self._laser_min_seq_len,
             )
 
         self.noise_refiner = nn.ModuleList(

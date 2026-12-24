@@ -69,6 +69,8 @@ class DiT:
         dit_enable_text_encoder: bool = True,
         dit_h3_task_type: str = "fl2va",
         dit_laser_attention_enabled: bool = False,
+        dit_attention_backend: str = "laser_auto",
+        dit_laser_min_seq_len: int = 8192,
         enable_manual_loader: bool = False,
         enable_rolling_load: bool = False,
         rolling_load_num_cached_layers: int = 2,
@@ -114,6 +116,8 @@ class DiT:
             options.dit_enable_text_encoder = dit_enable_text_encoder
             options.dit_h3_task_type = dit_h3_task_type
             options.dit_laser_attention_enabled = dit_laser_attention_enabled
+            options.dit_attention_backend = dit_attention_backend
+            options.dit_laser_min_seq_len = dit_laser_min_seq_len
             options.enable_manual_loader = enable_manual_loader or enable_rolling_load
             options.enable_rolling_load = enable_rolling_load
             options.rolling_load_num_cached_layers = rolling_load_num_cached_layers
