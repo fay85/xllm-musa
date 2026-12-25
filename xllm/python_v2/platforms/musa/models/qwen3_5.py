@@ -1388,6 +1388,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
 
         self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
+        self.lm_head._weight_version = int(getattr(self.lm_head, "_weight_version", 0)) + 1
 
     def _precompile_fp8_gemm(self) -> None:
         from mate.jit.gemm_ops import get_gemm_ops_module

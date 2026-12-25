@@ -19,6 +19,32 @@ from functools import lru_cache
 import torch
 
 _SQMMA_MAX_AVG_ASSIGNMENTS_PER_EXPERT = 6
+_MP31_DEVICE_CACHE: dict[int, bool] = {}
+
+
+def is_mp31_device(device: torch.device) -> bool:
+    """Return True iff `device` is an MP31 (compute capability 3.1) MUSA GPU."""
+    if device.type != "musa":
+        return False
+    musa_mod = getattr(torch, "musa", None)
+    get_cap = getattr(musa_mod, "get_device_capability", None)
+    if not callable(get_cap):
+        return False
+    idx = device.index
+    if idx is None:
+        current_device = getattr(musa_mod, "current_device", None)
+        idx = int(current_device()) if callable(current_device) else 0
+    use_cache = getattr(get_cap, "__module__", "").startswith("torch_musa")
+    if use_cache and idx in _MP31_DEVICE_CACHE:
+        return _MP31_DEVICE_CACHE[idx]
+    try:
+        cap = tuple(get_cap(device))
+    except Exception:
+        return False
+    result = cap == (3, 1)
+    if use_cache:
+        _MP31_DEVICE_CACHE[idx] = result
+    return result
 
 
 @lru_cache(maxsize=32)
@@ -120,6 +146,10 @@ def _can_use_fp8_skinny_gemm(
     k_blocks = k // 128
     return (
         quantized.device.type == "musa"
+        and weight.device == quantized.device
+        and scales.device == quantized.device
+        and weight_scales.device == quantized.device
+        and output.device == quantized.device
         and quantized.dtype == torch.float8_e4m3fn
         and weight.dtype == torch.float8_e4m3fn
         and scales.dtype == torch.float32
@@ -139,6 +169,8 @@ def _can_use_fp8_skinny_gemm(
         and output.is_contiguous()
         and quantized.data_ptr() % 16 == 0
         and weight.data_ptr() % 16 == 0
+        and is_mp31_device(quantized.device)
+        and getattr(torch.ops.xllm_ops, "fp8_skinny_gemm", None) is not None
     )
 
 

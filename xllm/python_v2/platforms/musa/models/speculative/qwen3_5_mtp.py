@@ -36,6 +36,7 @@ from xllm.python_v2.platforms.musa.models.qwen3_5 import (
 from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
 from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
+from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import is_mp31_device
 from xllm.python_v2.utils.utils import merge_text_config
 
 if TYPE_CHECKING:
@@ -145,10 +146,30 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
                 return False
         return True
 
+    @staticmethod
+    def _same_device(a: torch.device, b: torch.device) -> bool:
+        if a.type != b.type:
+            return False
+        if a.index == b.index:
+            return True
+        if a.type == "musa" and (a.index is None or b.index is None):
+            current = int(torch.musa.current_device())
+            return (current if a.index is None else a.index) == (current if b.index is None else b.index)
+        return False
+
+    @staticmethod
+    def _lm_head_version_token(head: object, weight: torch.Tensor) -> tuple[int, int, int]:
+        return (
+            int(getattr(head, "_weight_version", 0)),
+            int(weight._version),
+            int(weight.data_ptr()),
+        )
+
     def _maybe_build_fp8_draft_lm_head(self, weight: torch.Tensor) -> MusaFP8DraftLMHead | None:
         if (
             self.device.type == "musa"
-            and weight.device.type == "musa"
+            and self._same_device(weight.device, self.device)
+            and is_mp31_device(self.device)
             and weight.dtype == torch.bfloat16
             and weight.ndim == 2
             and weight.shape[0] > 0
@@ -171,30 +192,38 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
         source_tp = getattr(source_head, "tp_size", None)
         if (
             source_weight is None
-            or source_weight.device != self.device
+            or not self._same_device(source_weight.device, self.device)
             or source_weight.dtype != self.dtype
             or tuple(source_weight.shape) != expected_shape
             or (source_tp is not None and source_tp != self.cfg.tp_size)
         ):
             return
+        source_version = self._lm_head_version_token(source_head, source_weight)
         if self.lm_head is None:
             self._fp8_draft_lm_head = None
             self.lm_head = source_head
             self._lm_head_is_aliased = True
+            self._aliased_lm_head_version = source_version
             self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
             return
         if bool(getattr(self, "_lm_head_is_aliased", False)):
-            if self.lm_head is source_head and getattr(self, "_fp8_draft_lm_head", None) is not None:
+            if (
+                self.lm_head is source_head
+                and getattr(self, "_fp8_draft_lm_head", None) is not None
+                and getattr(self, "_aliased_lm_head_version", None) == source_version
+            ):
                 return
             self._fp8_draft_lm_head = None
             self.lm_head = source_head
             self._lm_head_is_aliased = True
+            self._aliased_lm_head_version = source_version
             self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
             return
         own_weight = getattr(self.lm_head, "weight", None)
         if own_weight is not None and self._weights_equal_chunked(own_weight, source_weight):
             self.lm_head = source_head
             self._lm_head_is_aliased = True
+            self._aliased_lm_head_version = source_version
             if getattr(self, "_fp8_draft_lm_head", None) is None:
                 self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
 
@@ -241,6 +270,7 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
                 device=self.device,
             )
         self._lm_head_is_aliased = False
+        self._aliased_lm_head_version = None
         self._fp8_draft_lm_head = None
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
         self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(self.lm_head.weight.data)
@@ -252,6 +282,7 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
                 self.lm_head.weight.shape[1],
             )
         self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
+        self.lm_head._weight_version = int(getattr(self.lm_head, "_weight_version", 0)) + 1
 
     def precompile_draft_kernels(self) -> None:
         if self.cfg.weight_quant_method == "fp8" or self._fp8_draft_lm_head is not None:
