@@ -33,10 +33,9 @@ from xllm.python_v2.platforms.musa.models.qwen3_5 import (
     Qwen3_5Model,
     _resolve_language_model_root,
 )
-from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
+from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead, supports_fp8_draft_lm_head
 from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
-from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import is_mp31_device
 from xllm.python_v2.utils.utils import merge_text_config
 
 if TYPE_CHECKING:
@@ -158,25 +157,16 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
         return False
 
     @staticmethod
-    def _lm_head_version_token(head: object, weight: torch.Tensor) -> tuple[int, int, int]:
+    def _lm_head_version_token(head: object, weight: torch.Tensor) -> tuple[int, int | None, int]:
+        tensor_version = None if torch.is_inference(weight) else int(weight._version)
         return (
             int(getattr(head, "_weight_version", 0)),
-            int(weight._version),
+            tensor_version,
             int(weight.data_ptr()),
         )
 
     def _maybe_build_fp8_draft_lm_head(self, weight: torch.Tensor) -> MusaFP8DraftLMHead | None:
-        if (
-            self.device.type == "musa"
-            and self._same_device(weight.device, self.device)
-            and is_mp31_device(self.device)
-            and weight.dtype == torch.bfloat16
-            and weight.ndim == 2
-            and weight.shape[0] > 0
-            and weight.shape[1] > 0
-            and weight.shape[0] % 128 == 0
-            and weight.shape[1] % 128 == 0
-        ):
+        if self._same_device(weight.device, self.device) and supports_fp8_draft_lm_head(weight):
             return MusaFP8DraftLMHead.from_bf16_weight(weight, tp_size=self.cfg.tp_size)
         return None
 

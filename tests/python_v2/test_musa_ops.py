@@ -35,6 +35,10 @@ def _has_musa() -> bool:
     return hasattr(torch, "musa") and torch.musa.is_available()
 
 
+def _has_mp31_musa() -> bool:
+    return _has_musa() and tuple(torch.musa.get_device_capability()) == (3, 1)
+
+
 def test_python_v2_musa_has_no_legacy_xllm_python_imports() -> None:
     musa_root = Path(__file__).resolve().parents[2] / "xllm" / "python_v2" / "platforms" / "musa"
     offenders: list[str] = []
@@ -2559,8 +2563,11 @@ def test_fp8_draft_lm_head() -> None:
         }
     )
     auto_head = draft_bf16._maybe_build_fp8_draft_lm_head(weight)
-    assert isinstance(auto_head, MusaFP8DraftLMHead)
-    assert auto_head.global_ids is None
+    if _has_mp31_musa():
+        assert isinstance(auto_head, MusaFP8DraftLMHead)
+        assert auto_head.global_ids is None
+    else:
+        assert auto_head is None
 
 
 def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2780,17 +2787,71 @@ def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> 
     assert reload_builds == [7, 11, 19]
     assert draft_reload._fp8_draft_lm_head.col0_argmax == 19
 
+    # 6. Inference tensors do not track _version; share_lm_head must use explicit _weight_version without failing.
+    with torch.inference_mode():
+        inf_target = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
+        torch.nn.Module.__init__(inf_target)
+        inf_target.device = torch.device("cpu")
+        inf_target.dtype = torch.bfloat16
+        inf_target.cfg = real_target.cfg
+        inf_target.model = SimpleNamespace(load_weights=lambda _: None)
+        inf_target.lm_head = ColumnParallelLinear(
+            hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=inf_target.device
+        )
+        assert torch.is_inference(inf_target.lm_head.weight)
+        inf_target.load_weights([{"lm_head.weight": draft_weight}])
+        assert torch.is_inference(inf_target.lm_head.weight)
 
-@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+    draft_inf = _make_draft(tie_word_embeddings=False)
+    inf_builds: list[int] = []
+
+    def _build_inf(w: torch.Tensor):
+        inf_builds.append(int(w[:, 0].argmax().item()))
+        return SimpleNamespace(col0_argmax=inf_builds[-1])
+
+    monkeypatch.setattr(draft_inf, "_maybe_build_fp8_draft_lm_head", _build_inf)
+    draft_inf.share_lm_head(inf_target)
+    assert inf_builds == [7]
+    assert draft_inf.lm_head is inf_target.lm_head
+    assert draft_inf._fp8_draft_lm_head.col0_argmax == 7
+
+    # Repeated share at same explicit version must NOT rebuild.
+    draft_inf.share_lm_head(inf_target)
+    assert inf_builds == [7]
+
+    # Reloading inference target bumps _weight_version and refreshes Draft FP8 head.
+    with torch.inference_mode():
+        inf_target.load_weights([{"lm_head.weight": target_weight}])
+    draft_inf.share_lm_head(inf_target)
+    assert inf_builds == [7, 11]
+    assert draft_inf._fp8_draft_lm_head.col0_argmax == 11
+
+    draft_inf.share_lm_head(inf_target)
+    assert inf_builds == [7, 11]
+
+
 def test_non_mp31_device_disables_fp8_draft_lm_head_and_skinny_gemm(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
     from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
     from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
-    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
-    from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import _can_use_fp8_skinny_gemm, is_mp31_device
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead, supports_fp8_draft_lm_head
+    from xllm.python_v2.platforms.musa.ops.tilelang import fp8 as fp8_mod
 
     device = torch.device("musa", 0)
     cols, k = 124160, 5120
     k_blocks = k // 128
+
+    def _stub_tensor(shape: tuple[int, ...], dtype: torch.dtype, dev: torch.device = device):
+        return SimpleNamespace(
+            shape=shape,
+            ndim=len(shape),
+            dtype=dtype,
+            device=dev,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 64,
+        )
 
     draft = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
     torch.nn.Module.__init__(draft)
@@ -2811,30 +2872,85 @@ def test_non_mp31_device_disables_fp8_draft_lm_head_and_skinny_gemm(monkeypatch:
         }
     )
 
-    bf16_weight = torch.zeros(256, 256, dtype=torch.bfloat16, device=device)
-    fp8_weight = torch.empty((cols, k), dtype=torch.float8_e4m3fn, device=device)
-    fp8_w_scale = torch.ones((cols // 128, k_blocks), dtype=torch.float32, device=device)
+    bf16_weight = _stub_tensor((cols, k), torch.bfloat16)
+    fp8_weight = _stub_tensor((cols, k), torch.float8_e4m3fn)
+    fp8_w_scale = _stub_tensor((cols // 128, k_blocks), torch.float32)
 
-    # Simulate non-MP31 (3, 0): FP8 Draft LM head must stay disabled (BF16 fallback)
-    # and Skinny FP8 GEMM dispatch must reject both batch 1 and 8.
-    monkeypatch.setattr(torch.musa, "get_device_capability", lambda _dev=None: (3, 0))
-    assert not is_mp31_device(device)
-    assert draft._maybe_build_fp8_draft_lm_head(bf16_weight) is None
-    for rows in (1, 8):
-        q = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=device)
-        s = torch.ones((rows, k_blocks), dtype=torch.float32, device=device)
-        out = torch.empty((rows, cols), dtype=torch.bfloat16, device=device)
-        assert not _can_use_fp8_skinny_gemm(q, s, fp8_weight, fp8_w_scale, out)
+    built_heads: list[object] = []
+    monkeypatch.setattr(
+        MusaFP8DraftLMHead,
+        "from_bf16_weight",
+        staticmethod(lambda w, **kw: built_heads.append((w.shape, kw)) or SimpleNamespace(tag="fp8")),
+    )
+    if not hasattr(torch.ops.xllm_ops, "fp8_skinny_gemm"):
+        monkeypatch.setattr(torch.ops.xllm_ops, "fp8_skinny_gemm", lambda *a: None, raising=False)
+    if not hasattr(torch.ops.xllm_ops, "fp8_block_gemm_nt"):
+        monkeypatch.setattr(torch.ops.xllm_ops, "fp8_block_gemm_nt", lambda *a: None, raising=False)
 
-    # Simulate MP31 (3, 1): both paths are enabled.
-    monkeypatch.setattr(torch.musa, "get_device_capability", lambda _dev=None: (3, 1))
-    assert is_mp31_device(device)
-    assert isinstance(draft._maybe_build_fp8_draft_lm_head(bf16_weight), MusaFP8DraftLMHead)
-    for rows in (1, 8):
-        q = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=device)
-        s = torch.ones((rows, k_blocks), dtype=torch.float32, device=device)
-        out = torch.empty((rows, cols), dtype=torch.bfloat16, device=device)
-        assert _can_use_fp8_skinny_gemm(q, s, fp8_weight, fp8_w_scale, out)
+    musa_ns = getattr(torch, "musa", None)
+    if musa_ns is None:
+        musa_ns = SimpleNamespace(get_device_capability=lambda _d=None: (3, 0), current_device=lambda: 0)
+        monkeypatch.setattr(torch, "musa", musa_ns, raising=False)
+
+    fp8_mod._is_mp31_device_index.cache_clear()
+    try:
+        # Simulate non-MP31 (3, 0): FP8 Draft LM head stays disabled and Skinny GEMM rejects batch 1 and 8.
+        monkeypatch.setattr(musa_ns, "get_device_capability", lambda _dev=None: (3, 0))
+        assert not fp8_mod.is_mp31_device(device)
+        assert not supports_fp8_draft_lm_head(bf16_weight)
+        assert draft._maybe_build_fp8_draft_lm_head(bf16_weight) is None
+        assert built_heads == []
+        for rows in (1, 8):
+            q = _stub_tensor((rows, k), torch.float8_e4m3fn)
+            s = _stub_tensor((rows, k_blocks), torch.float32)
+            out = _stub_tensor((rows, cols), torch.bfloat16)
+            assert not fp8_mod._can_use_fp8_skinny_gemm(q, s, fp8_weight, fp8_w_scale, out)
+
+        # Simulate MP31 (3, 1): both paths are enabled.
+        fp8_mod._is_mp31_device_index.cache_clear()
+        monkeypatch.setattr(musa_ns, "get_device_capability", lambda _dev=None: (3, 1))
+        assert fp8_mod.is_mp31_device(device)
+        assert supports_fp8_draft_lm_head(bf16_weight)
+        assert draft._maybe_build_fp8_draft_lm_head(bf16_weight) is not None
+        assert len(built_heads) == 1
+        for rows in (1, 8):
+            q = _stub_tensor((rows, k), torch.float8_e4m3fn)
+            s = _stub_tensor((rows, k_blocks), torch.float32)
+            out = _stub_tensor((rows, cols), torch.bfloat16)
+            assert fp8_mod._can_use_fp8_skinny_gemm(q, s, fp8_weight, fp8_w_scale, out)
+
+        # Driver/init errors from get_device_capability must propagate, not be masked as False.
+        fp8_mod._is_mp31_device_index.cache_clear()
+
+        def _boom(_dev=None):
+            raise RuntimeError("driver query failed")
+
+        monkeypatch.setattr(musa_ns, "get_device_capability", _boom)
+        with pytest.raises(RuntimeError, match="driver query failed"):
+            fp8_mod.is_mp31_device(device)
+
+        # Public fp8_linear_quantized keeps fp8_block_gemm_nt routing for wide matrices (N=65536, K=128)
+        # unless the caller explicitly opts out (as MusaFP8DraftLMHead does for N >= 65536).
+        fp8_mod._is_mp31_device_index.cache_clear()
+        monkeypatch.setattr(musa_ns, "get_device_capability", lambda _dev=None: (3, 1))
+        calls: list[str] = []
+        monkeypatch.setattr(torch.ops.xllm_ops, "fp8_block_gemm_nt", lambda *a: calls.append("block"))
+        fake_mate = ModuleType("mate")
+        fake_deep_gemm = ModuleType("mate.deep_gemm")
+        fake_deep_gemm.fp8_gemm_nt = lambda *a, **kw: calls.append(f"mudnn:{kw.get('backend')}")
+        fake_mate.deep_gemm = fake_deep_gemm
+        monkeypatch.setitem(sys.modules, "mate", fake_mate)
+        monkeypatch.setitem(sys.modules, "mate.deep_gemm", fake_deep_gemm)
+        q128 = _stub_tensor((1, 128), torch.float8_e4m3fn)
+        s128 = _stub_tensor((1, 1), torch.float32)
+        w65536 = _stub_tensor((65536, 128), torch.float8_e4m3fn)
+        ws65536 = _stub_tensor((512, 1), torch.float32)
+        o65536 = _stub_tensor((1, 65536), torch.bfloat16)
+        fp8_mod.fp8_linear_quantized(q128, s128, w65536, ws65536, output=o65536)
+        fp8_mod.fp8_linear_quantized(q128, s128, w65536, ws65536, output=o65536, allow_block_gemm_nt=False)
+        assert calls == ["block", "mudnn:mudnn"]
+    finally:
+        fp8_mod._is_mp31_device_index.cache_clear()
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
@@ -2896,7 +3012,11 @@ def test_qwen3_5_mtp_share_lm_head_musa_col_major(monkeypatch: pytest.MonkeyPatc
             }
         ]
     )
-    assert isinstance(draft._fp8_draft_lm_head, MusaFP8DraftLMHead)
+    mp31 = _has_mp31_musa()
+    if mp31:
+        assert isinstance(draft._fp8_draft_lm_head, MusaFP8DraftLMHead)
+    else:
+        assert draft._fp8_draft_lm_head is None
     orig_fp8 = draft._fp8_draft_lm_head
     draft.share_lm_head(target)
     assert draft.lm_head is target_head
@@ -2919,8 +3039,12 @@ def test_qwen3_5_mtp_share_lm_head_musa_col_major(monkeypatch: pytest.MonkeyPatc
     draft_none.lm_head = None
     draft_none._fp8_draft_lm_head = None
     draft_none.share_lm_head(target)
-    assert seen_contiguous == [False]
-    assert isinstance(draft_none._fp8_draft_lm_head, MusaFP8DraftLMHead)
+    if mp31:
+        assert seen_contiguous == [False]
+        assert isinstance(draft_none._fp8_draft_lm_head, MusaFP8DraftLMHead)
+    else:
+        assert seen_contiguous == []
+        assert draft_none._fp8_draft_lm_head is None
 
 
 def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:

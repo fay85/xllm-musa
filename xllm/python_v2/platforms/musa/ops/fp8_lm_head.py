@@ -20,10 +20,24 @@ import torch
 import torch.nn as nn
 
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
-from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import fp8_linear
+from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import fp8_linear, is_mp31_device
 
 _BLOCK_SIZE = 128
 _FP8_E4M3_MAX = 448.0
+
+
+def supports_fp8_draft_lm_head(weight: torch.Tensor) -> bool:
+    """Return True iff `weight` can run on the MUSA 128x128 block-FP8 draft LM head."""
+    return (
+        weight.device.type == "musa"
+        and is_mp31_device(weight.device)
+        and weight.dtype == torch.bfloat16
+        and weight.ndim == 2
+        and weight.shape[0] > 0
+        and weight.shape[1] > 0
+        and weight.shape[0] % _BLOCK_SIZE == 0
+        and weight.shape[1] % _BLOCK_SIZE == 0
+    )
 
 
 @torch.no_grad()
@@ -88,7 +102,13 @@ class MusaFP8DraftLMHead(nn.Module):
     def greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor:
         if hidden.shape[0] == 0:
             return hidden.new_empty((0,), dtype=torch.int64)
-        logits = fp8_linear(hidden.contiguous(), self.weight_fp8, self.weight_scale)
+        # Wide draft vocab shards (N >= 65536) fall back to MATE muDNN when Skinny GEMM misses.
+        logits = fp8_linear(
+            hidden.contiguous(),
+            self.weight_fp8,
+            self.weight_scale,
+            allow_block_gemm_nt=self.weight_fp8.shape[0] < 65536,
+        )
         token_ids = distributed.tp_argmax(logits, self.tp_size)
         if self.global_ids is not None:
             return self.global_ids.index_select(0, token_ids)

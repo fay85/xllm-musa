@@ -19,32 +19,27 @@ from functools import lru_cache
 import torch
 
 _SQMMA_MAX_AVG_ASSIGNMENTS_PER_EXPERT = 6
-_MP31_DEVICE_CACHE: dict[int, bool] = {}
+
+
+@lru_cache(maxsize=64)
+def _is_mp31_device_index(device_index: int) -> bool:
+    musa_mod = getattr(torch, "musa", None)
+    get_cap = getattr(musa_mod, "get_device_capability", None)
+    if not callable(get_cap):
+        return False
+    return tuple(get_cap(device_index)) == (3, 1)
 
 
 def is_mp31_device(device: torch.device) -> bool:
     """Return True iff `device` is an MP31 (compute capability 3.1) MUSA GPU."""
     if device.type != "musa":
         return False
-    musa_mod = getattr(torch, "musa", None)
-    get_cap = getattr(musa_mod, "get_device_capability", None)
-    if not callable(get_cap):
-        return False
     idx = device.index
     if idx is None:
+        musa_mod = getattr(torch, "musa", None)
         current_device = getattr(musa_mod, "current_device", None)
         idx = int(current_device()) if callable(current_device) else 0
-    use_cache = getattr(get_cap, "__module__", "").startswith("torch_musa")
-    if use_cache and idx in _MP31_DEVICE_CACHE:
-        return _MP31_DEVICE_CACHE[idx]
-    try:
-        cap = tuple(get_cap(device))
-    except Exception:
-        return False
-    result = cap == (3, 1)
-    if use_cache:
-        _MP31_DEVICE_CACHE[idx] = result
-    return result
+    return _is_mp31_device_index(idx)
 
 
 @lru_cache(maxsize=32)
@@ -215,6 +210,7 @@ def fp8_linear_quantized(
     weight_scales: torch.Tensor,
     *,
     output: torch.Tensor | None = None,
+    allow_block_gemm_nt: bool = True,
 ) -> torch.Tensor:
     """Consume already quantized row groups using Skinny FP8 or MATE GEMM."""
     from mate.deep_gemm import fp8_gemm_nt
@@ -224,7 +220,7 @@ def fp8_linear_quantized(
     if _can_use_fp8_skinny_gemm(quantized, scales, weight, weight_scales, output):
         torch.ops.xllm_ops.fp8_skinny_gemm(quantized, weight, scales, weight_scales, output)
         return output
-    if weight.shape[0] < 65536 and _can_use_fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output):
+    if allow_block_gemm_nt and _can_use_fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output):
         torch.ops.xllm_ops.fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output)
         return output
     fp8_gemm_nt((quantized, scales), (weight, weight_scales), output, backend="mudnn")
@@ -232,11 +228,23 @@ def fp8_linear_quantized(
 
 
 def fp8_linear(
-    x: torch.Tensor, weight: torch.Tensor, weight_scales: torch.Tensor, *, output: torch.Tensor | None = None
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    *,
+    output: torch.Tensor | None = None,
+    allow_block_gemm_nt: bool = True,
 ) -> torch.Tensor:
     """Execute FP8 x FP8 GEMM, without materializing a BF16 weight matrix."""
     quantized, scales = quantize_fp8(x.reshape(-1, x.shape[-1]))
-    output = fp8_linear_quantized(quantized, scales, weight, weight_scales, output=output)
+    output = fp8_linear_quantized(
+        quantized,
+        scales,
+        weight,
+        weight_scales,
+        output=output,
+        allow_block_gemm_nt=allow_block_gemm_nt,
+    )
     return output.view(*x.shape[:-1], weight.shape[0])
 
 
