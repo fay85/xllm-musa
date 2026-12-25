@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 
 #include "core/distributed_runtime/master.h"
+#include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
@@ -397,6 +398,54 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
             std::optional<std::string>(
                 "Python CP requires kv_split_size effective value to be a "
                 "positive divisor of cp_size"));
+}
+
+TEST(NpuCpCapabilityTest, V41PcpMegaMoeRequiresPdPrefillAndUnsplitKv) {
+  auto& model = ModelConfig::get_instance();
+  auto& parallel = ParallelConfig::get_instance();
+  auto& kernel = KernelConfig::get_instance();
+  const std::string impl = model.model_impl();
+  const int32_t cp_size = parallel.cp_size();
+  const int32_t kv_split = parallel.kv_split_size();
+  const bool mega_moe = kernel.enable_mega_moe();
+  ScopeGuard restore([&] {
+    model.model_impl(impl);
+    parallel.cp_size(cp_size).kv_split_size(kv_split);
+    kernel.enable_mega_moe(mega_moe);
+  });
+  model.model_impl("python");
+  parallel.cp_size(4);
+  kernel.enable_mega_moe(true);
+
+  Options options;
+  options.task_type("generate")
+      .cp_size(4)
+      .dp_size(4)
+      .ep_size(16)
+      .expert_parallel_degree(2)
+      .enable_graph(false)
+      .enable_prefill_piecewise_graph(false)
+      .enable_disagg_pd(true)
+      .instance_role(InstanceRole::PREFILL);
+  const auto validate = [&] {
+    return validate_model_cp(options,
+                             EngineType::LLM,
+                             "deepseek_v41",
+                             /*global_world_size=*/16);
+  };
+  parallel.kv_split_size(1);
+  EXPECT_EQ(validate(), std::nullopt);
+  options.instance_role(InstanceRole::DEFAULT);
+  EXPECT_TRUE(validate().has_value());
+  options.instance_role(InstanceRole::PREFILL).enable_disagg_pd(false);
+  EXPECT_TRUE(validate().has_value());
+  options.enable_disagg_pd(true);
+  for (const int32_t split : {0, 2}) {
+    SCOPED_TRACE(split);
+    parallel.kv_split_size(split);
+    EXPECT_EQ(validate(),
+              "Python V4.1 PCP MegaMoE requires PD PREFILL and KV split 1");
+  }
 }
 
 TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {

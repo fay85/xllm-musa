@@ -359,6 +359,60 @@ def test_qwen35_bf16_grouped_moe_uses_native_layout(
         assert token_unpermute.call_args.kwargs["sorted_indices"] is row_ids
 
 
+def test_dspark_bf16_weights_precede_down_projection(monkeypatch: pytest.MonkeyPatch) -> None:
+    moe = _load_npu_moe_module()
+    x = torch.ones(3, 16, dtype=torch.bfloat16)
+    ids = torch.tensor([[3, 2], [0, 3], [0, 1]])
+    weights = torch.tensor([[0.7, 0.3], [0.2, 0.8], [0.4, 0.6]])
+    slots = torch.tensor([1, 0, -1, 2, -1, -1], dtype=torch.int32)
+    counts = torch.tensor([1, 2])
+    gate_up = x.new_full((6, 32), float("nan"))
+    gate_up[:3, :16], gate_up[:3, 16:] = -4, 5
+    gate_up[1, :16], gate_up[1, 16:] = 4, -5
+    output = x.new_full((6, 16), float("nan"))
+    output[:3] = torch.tensor([256, 1, 3])[:, None]
+    expanded = x.repeat_interleave(2, dim=0)
+    route = MagicMock(return_value=(expanded, slots, counts, None))
+    monkeypatch.setattr(moe.torch_npu, "npu_moe_init_routing_v2", route)
+    gmm = MagicMock(side_effect=(gate_up, output))
+    monkeypatch.setattr(moe, "_group_gemm", gmm)
+    w13, w2 = x.new_empty(2, 32, 16), x.new_empty(2, 16, 16)
+    y = moe.dspark_bf16_experts(x, weights, ids, w13, w2, 4, 2, 2.0)
+    assert route.call_args.args[0] is x
+    torch.testing.assert_close(route.call_args.args[1], ids.int())
+    assert route.call_args.kwargs == dict(
+        active_num=6,
+        expert_num=4,
+        expert_tokens_num_type=1,
+        expert_tokens_num_flag=True,
+        active_expert_range=[2, 4],
+        quant_mode=-1,
+        row_idx_type=0,
+    )
+    first, second = gmm.call_args_list
+    assert first.kwargs["x"] is expanded
+    for call, weight in ((first, w13), (second, w2)):
+        args = call.kwargs
+        assert args["weight"].is_set_to(weight.transpose(1, 2))
+        assert args["group_list"] is counts and args["group_list_type"] == 1
+        assert args["split_item"] == 2 and args["group_type"] == 0
+        assert args["output_dtype"] == x.dtype
+    gate = torch.tensor([-4.0, 2.0, -4.0, 0, 0, 0])
+    up = torch.tensor([2.0, -2.0, 2.0, 0, 0, 0])
+    scales = torch.tensor([0.3, 0.7, 0.8, 0, 0, 0])
+    expected = (torch.nn.functional.silu(gate) * up * scales).bfloat16()
+    torch.testing.assert_close(second.kwargs["x"], expected[:, None].expand(6, 16))
+    # Both terms are BF16 values, but 256 + 1 needs FP32 accumulation.
+    torch.testing.assert_close(y, torch.tensor([257.0, 3.0, 0.0])[:, None].expand(3, 16))
+
+    slots.fill_(-1)
+    counts.zero_()
+    gmm.side_effect = (gate_up.fill_(float("nan")), output.fill_(float("nan")))
+    remote = moe.dspark_bf16_experts(x, weights, ids % 2, w13, w2, 4, 2, 2.0)
+    assert not gmm.call_args.kwargs["x"].count_nonzero()
+    torch.testing.assert_close(remote, torch.zeros_like(x, dtype=torch.float32))
+
+
 @pytest.mark.parametrize("routing_dtype", (torch.float32, torch.bfloat16))
 @pytest.mark.parametrize("hidden_dtype", (torch.bfloat16, torch.float16))
 def test_alltoall_unpermute_preserves_fp32_router_weights(

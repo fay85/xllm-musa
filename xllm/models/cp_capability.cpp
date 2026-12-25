@@ -329,8 +329,11 @@ std::optional<std::string> validate_model_cp(const Options& options,
           return "Python V4.1 PCP EPLv2 requires world-wide EP";
         }
         const auto& kernel_config = KernelConfig::get_instance();
-        if (degree == 2 && kernel_config.enable_mega_moe()) {
-          return "Python V4.1 PCP EPLv2 requires MegaMoE off";
+        // The loader identifies W4A8 later, before PyCausalLM creates the
+        // MegaMoE communicator.
+        if (degree == 2 && kernel_config.enable_mega_moe() &&
+            (!is_pd_prefill_role(options) || kv_split != 1)) {
+          return "Python V4.1 PCP MegaMoE requires PD PREFILL and KV split 1";
         }
         if (kv_split > 1 &&
             (kv_split != options.cp_size() || !is_pd_prefill_role(options) ||

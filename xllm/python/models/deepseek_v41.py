@@ -406,6 +406,8 @@ class DeepseekV41Config(DeepseekV4Config):
     enable_flashcomm1: bool = False
     expert_parallel_degree: int = 0
     eplv2_shared_overlap: bool = True
+    quantize_type: str = ""
+    moe_weight_bits: int = 8
     enable_mega_moe: bool = False
     mega_moe_context: torch.Tensor | None = None
     mega_moe_ccl_buffer_size: int = 0
@@ -504,6 +506,8 @@ class DeepseekV41Config(DeepseekV4Config):
             enable_flashcomm1=bool(pick_config_value(merged, "enable_flashcomm1", default=False)),
             expert_parallel_degree=int(pick_config_value(topology, "expert_parallel_degree", default=0)),
             eplv2_shared_overlap=bool(pick_config_value(merged, "eplv2_shared_overlap", default=True)),
+            quantize_type=str(merged.get("quantize_type") or ""),
+            moe_weight_bits=int(pick_config_value(merged, "moe_weight_bits", default=8)),
             enable_mega_moe=bool(pick_config_value(merged, "enable_mega_moe", default=False)),
             mega_moe_context=pick_config_value(merged, "mega_moe_context", default=None),
             mega_moe_ccl_buffer_size=int(pick_config_value(merged, "mega_moe_ccl_buffer_size", default=0)),
@@ -1969,7 +1973,7 @@ def _swiglu_clamped(
 
 
 class DeepseekV41MoE(nn.Module):
-    """DeepSeek-V4.1 MoE for the fp8/none checkpoint modes (pure torch).
+    """DeepSeek-V4.1 floating experts with optional grouped BF16 DSpark execution.
 
     Routing (model.py:809-827): fp32 ``softplus(x @ W).sqrt()`` scores, top-k
     of ``scores + bias`` where image-span tokens use ``gate.bias_vl``
@@ -1984,6 +1988,8 @@ class DeepseekV41MoE(nn.Module):
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        grouped_draft: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -2020,19 +2026,18 @@ class DeepseekV41MoE(nn.Module):
         self.ep_size = ep_size
         self.num_experts_per_rank = cfg.n_routed_experts // ep_size
         self.start_expert_id = ep_rank * self.num_experts_per_rank
-        # Stacked dequantized experts (fp8 mode dequantizes at load).
-        self.experts_w1 = nn.Parameter(
-            torch.empty(self.num_experts_per_rank, inter, hidden, dtype=dtype, device=device),
-            requires_grad=False,
-        )
-        self.experts_w2 = nn.Parameter(
-            torch.empty(self.num_experts_per_rank, hidden, inter, dtype=dtype, device=device),
-            requires_grad=False,
-        )
-        self.experts_w3 = nn.Parameter(
-            torch.empty(self.num_experts_per_rank, inter, hidden, dtype=dtype, device=device),
-            requires_grad=False,
-        )
+
+        def expert_weight(out_dim: int, in_dim: int) -> nn.Parameter:
+            return nn.Parameter(
+                torch.empty(self.num_experts_per_rank, out_dim, in_dim, dtype=dtype, device=device),
+                requires_grad=False,
+            )
+
+        self.experts_w13 = expert_weight(2 * inter, hidden) if grouped_draft else None
+        if not grouped_draft:
+            self.experts_w1 = expert_weight(inter, hidden)
+            self.experts_w3 = expert_weight(inter, hidden)
+        self.experts_w2 = expert_weight(hidden, inter)
         # One shared expert every token goes through (no routing weight).
         self.shared_w1 = nn.Linear(hidden, inter, bias=False, dtype=dtype, device=device)
         self.shared_w2 = nn.Linear(inter, hidden, bias=False, dtype=dtype, device=device)
@@ -2081,7 +2086,31 @@ class DeepseekV41MoE(nn.Module):
         if self.norm_topk_prob and self.topk > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         weights = weights * self.routed_scaling
-        # This is the fp8/none serving path, not just a CPU reference.
+        if self.experts_w13 is not None:
+            from xllm.python.kernels_npu.moe import dspark_bf16_experts
+
+            y = dspark_bf16_experts(
+                x,
+                weights,
+                indices,
+                self.experts_w13,
+                self.experts_w2,
+                self.n_routed_experts,
+                self.start_expert_id,
+                self.swiglu_limit,
+            )
+        else:
+            y = self._torch_experts(x, weights, indices)
+        if self.ep_size > 1:
+            from xllm.python import distributed as _distributed
+
+            _distributed.moe_ep_all_reduce(y)
+        if scatter is not None:
+            y = scatter.scatter(y)
+        y += self._shared_forward(local).float()
+        return y.type_as(x).view(shape)
+
+    def _torch_experts(self, x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
         # Sort local routes once instead of scanning all routes for each expert.
         # Only active experts launch GEMMs; keep ascending expert order for the
         # fp32 accumulation, and stable token order within each expert.
@@ -2094,11 +2123,6 @@ class DeepseekV41MoE(nn.Module):
         sorted_rows = sorted_routes // self.topk
         sorted_weights = weights.reshape(-1)[sorted_routes]
         active_experts, counts = torch.unique_consecutive(sorted_experts, return_counts=True)
-        # Interim eager implementation: copy segment metadata to the host once,
-        # rather than synchronizing once per expert. Active experts still run
-        # serially; this is not graph-capturable or a final fused MoE path.
-        # A grouped GEMM replacement must preserve fp32 asymmetric SwiGLU and
-        # apply routing weights BEFORE the down projection (not at combine).
         segments = torch.stack((active_experts - self.start_expert_id, counts), dim=1).cpu().tolist()
         y = torch.zeros_like(x, dtype=torch.float32)
         offset = 0
@@ -2115,14 +2139,7 @@ class DeepseekV41MoE(nn.Module):
             )
             y.index_add_(0, rows, expert_out.float())
             offset += count
-        if self.ep_size > 1:
-            from xllm.python import distributed as _distributed
-
-            _distributed.moe_ep_all_reduce(y)
-        if scatter is not None:
-            y = scatter.scatter(y)
-        y += self._shared_forward(local).float()
-        return y.type_as(x).view(shape)
+        return y
 
     def _shared_forward(self, x: torch.Tensor) -> torch.Tensor:
         return _swiglu_clamped(x, self.shared_w1(x), self.shared_w3(x), self.shared_w2, self.swiglu_limit, None)
@@ -2365,6 +2382,8 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
     def process_weights_after_loading(self) -> None:
         if getattr(self, "_fused_ep_weights_prepared", False):
             return
+        if self._eplv2_mega_moe_enabled and self.cfg.cp_size > 1 and not self.w4a8_dynamic:
+            raise ValueError("V4.1 PCP MegaMoE requires W4A8 expert weights in every layer")
         super().process_weights_after_loading()
         if self.w4a8_dynamic:
             # V4 has already packed the weights in NZ and encoded the scales.
@@ -2474,7 +2493,7 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                 _log_moe_mc2_fallback(reason, self.enable_fused_mc2)
         return super().forward(hidden, input_ids, post_norm)
 
-    def _bounded_ffn_dispatch(
+    def _bounded_cp_dispatch(
         self,
         normalized: torch.Tensor,
         indices: torch.Tensor,
@@ -2482,21 +2501,19 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
         mask: torch.Tensor,
         dispatch_rows: int,
     ) -> torch.Tensor:
-        # This fused kernel reserves workspace proportional to source extent
-        # on every expert peer. All peers submit the same number of tiles.
-        # DP token totals count the whole prefill, not the active rows in each
-        # CP-owned tile. Keep the conservative per-tile capacity; a narrower
-        # bound needs per-tile occupancy known to every EP peer.
+        # All EP peers submit identical tiles, even after exhausting local
+        # tokens. DispatchFFNCombine keeps its existing workspace bound.
+        tile = 1024 if self._eplv2_ffn_combine_enabled else self._mega_moe_num_max_tokens_per_rank
         pieces = []
-        for start in range(0, dispatch_rows, 1024):
-            stop = min(start + 1024, dispatch_rows)
+        for start in range(0, dispatch_rows, tile):
+            stop = min(start + tile, dispatch_rows)
             piece = self._fixed_expert_dispatch(
                 normalized[start:stop],
                 indices[start:stop],
                 weights[start:stop],
                 mask[start:stop],
                 stop - start,
-                True,
+                self._eplv2_ffn_combine_enabled,
             )
             pieces.append(piece)
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=0)
@@ -2610,7 +2627,8 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
             active = 0
         normalized, weights, indices = self._w8a8_bias_topk(hidden, post_norm)
         mask = torch.arange(hidden.shape[0], device=hidden.device) < active
-        if self._eplv2_ffn_combine_enabled:
+        if self._eplv2_ffn_combine_enabled or self._eplv2_mega_moe_enabled:
+            backend = "dispatch_ffn_combine" if self._eplv2_ffn_combine_enabled else "megamoe"
             # PCP head/tail ownership can differ between requests and DP ranks.
             # All layers in a forward reuse the same global source extent.
             cache = get_forward_context().layer_shared_cache
@@ -2622,8 +2640,9 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                 extent = torch.tensor([hidden.shape[0]], dtype=torch.int32, device=hidden.device)
                 torch.distributed.all_reduce(extent, op=torch.distributed.ReduceOp.MAX, group=group)
                 cache[key] = int(extent.item())
-            routed = self._bounded_ffn_dispatch(normalized, indices.int(), weights, mask, cache[key])
+            routed = self._bounded_cp_dispatch(normalized, indices.int(), weights, mask, cache[key])
         else:
+            backend = "alltoallv"
             routed = self._dispatch_alltoall(normalized, weights, indices, mask)
         if not getattr(self, "_cp_dispatch_logged", False):
             logger.info(
@@ -2631,7 +2650,7 @@ class DeepseekV41W8A8MoE(DeepseekV4MoE):
                 cfg.ep_rank,
                 cfg.cp_rank,
                 hidden.shape[0],
-                "dispatch_ffn_combine" if self._eplv2_ffn_combine_enabled else "alltoallv",
+                backend,
             )
             self._cp_dispatch_logged = True
         output = (routed + self._run_gated_shared_experts(normalized)).masked_fill(~mask[:, None], 0)
@@ -3186,6 +3205,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         *,
         use_a3_engram_fusion: bool | None = None,
         weight_streaming_active: bool = False,
+        grouped_draft: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -3234,7 +3254,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         elif quant_mode == V41_QUANT_ASCEND:
             self.mlp = DeepseekV41W8A8MoE(cfg, layer_id, dtype, device)
         else:
-            self.mlp = DeepseekV41MoE(cfg, layer_id, dtype, device)
+            self.mlp = DeepseekV41MoE(cfg, layer_id, dtype, device, grouped_draft=grouped_draft)
 
     def weight_binding(self) -> LayerWeightBinding:
         """Declare immutable layer weights; engram and comm buffers stay resident."""
@@ -3415,11 +3435,25 @@ def _validate_eplv2(cfg: DeepseekV41Config, quant_mode: str, enable_eplb: bool =
     """Keep source-owned AllToAllV on the supported static Ascend expert layouts."""
     if cfg.expert_parallel_degree not in (0, 1, 2):
         raise ValueError("V4.1 expert_parallel_degree must be 0, 1 or 2")
+    if (
+        cfg.cp_size > 1
+        and cfg.enable_mega_moe
+        and (
+            cfg.expert_parallel_degree != 2
+            or cfg.quantize_type.lower() != "w4a8_dynamic"
+            or cfg.moe_weight_bits != 4
+            or cfg.weight_quant_method != "ascend_int4"
+            or cfg.dcp_size != 1
+            or cfg.enable_dsa_cp
+            or cfg.enable_flashcomm1
+        )
+    ):
+        raise ValueError("V4.1 PCP MegaMoE requires dynamic W4A8 EPLv2, KV split 1, DSA CP and FlashComm1 off")
     if cfg.expert_parallel_degree != 2:
         return
     if (
         quant_mode != V41_QUANT_ASCEND
-        or (cfg.cp_size > 1 and (cfg.tp_size != 1 or cfg.enable_mega_moe))
+        or (cfg.cp_size > 1 and cfg.tp_size != 1)
         or cfg.moe_tp_size != 1
         or cfg.ep_size <= 1
         or cfg.ep_size != cfg.tp_size * cfg.cp_size * cfg.dp_size
@@ -3428,7 +3462,7 @@ def _validate_eplv2(cfg: DeepseekV41Config, quant_mode: str, enable_eplb: bool =
         or enable_eplb
     ):
         raise ValueError(
-            "V4.1 EPLv2 requires Ascend W8A8 or W4A8, CP=1 or CP with attention TP1 and MegaMoE off, MoE TP=1, "
+            "V4.1 EPLv2 requires Ascend W8A8 or W4A8, CP=1 or CP with attention TP1, MoE TP=1, "
             "DP-major EP=DP*CP*TP>1, evenly partitioned experts and EPLB off"
         )
 
@@ -4219,8 +4253,8 @@ class DeepseekV41Model(nn.Module):
                 raise NotImplementedError("V4.1 PCP requires expert_parallel_degree 0 or 2")
             if self.cfg.ep_size > 1 and self.quant_mode != V41_QUANT_ASCEND:
                 raise NotImplementedError("V4.1 PCP with EP requires Ascend W8A8 or W4A8 weights")
-            if self.cfg.enable_dsa_cp or self.cfg.enable_mega_moe:
-                raise NotImplementedError("V4.1 PCP does not yet support DSA CP or MegaMoE")
+            if self.cfg.enable_dsa_cp:
+                raise NotImplementedError("V4.1 PCP does not yet support DSA CP")
             if context.cp_context is None and (context.metadata.is_prefill or context.metadata.is_chunked_prefill):
                 if not bool(getattr(context.metadata, "is_dummy", False)):
                     raise ValueError("V4.1 PCP prefill requires a native CpContext from the eager runner")
@@ -5398,13 +5432,11 @@ class DeepseekV41ForCausalLM(PyModelBase):
         if loader.has(ck + "ffn.gate.bias_vl"):
             loader.copy_in(pm + "mlp.gate_bias_vl", loader.load_tensor(ck + "ffn.gate.bias_vl"))
             mlp.gate_bias_vl_loaded = True
+        # Write directly into the two halves of the grouped gate/up matrix.
+        w1, w3 = mlp.experts_w13.chunk(2, dim=1) if mlp.experts_w13 is not None else (mlp.experts_w1, mlp.experts_w3)
         for local_slot in range(mlp.num_experts_per_rank):
             expert = mlp.start_expert_id + local_slot
-            for name, param in (
-                ("w1", mlp.experts_w1),
-                ("w2", mlp.experts_w2),
-                ("w3", mlp.experts_w3),
-            ):
+            for name, param in (("w1", w1), ("w2", mlp.experts_w2), ("w3", w3)):
                 prefix = ck + f"ffn.experts.{expert}.{name}"
                 if is_fp8:
                     weight = dequant_fp4_group(

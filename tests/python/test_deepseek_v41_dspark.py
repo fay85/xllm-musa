@@ -425,6 +425,19 @@ def test_checkpoint_loads_mtp_layout() -> None:
     _load(lm, tensors)
     _assert_loaded(lm, tensors)
 
+    # Exercise the packed draft loader on a nonzero EP shard without an NPU.
+    sharded = DeepseekV41DSparkForCausalLM(_config_dict(dp_size=2, dp_rank=1, ep_size=2, ep_rank=1, dtype="bfloat16"))
+    backbone = sharded.model.backbone
+    mlp = dsp.DeepseekV41MoE(backbone.layer_cfg, 0, torch.bfloat16, torch.device("cpu"), grouped_draft=True)
+    backbone.layers[0].mlp = mlp
+    _load(sharded, tensors)
+    assert mlp.start_expert_id == 2 and mlp.num_experts_per_rank == 2
+    for slot, expert in enumerate((2, 3)):
+        prefix = f"mtp.0.ffn.experts.{expert}."
+        w13 = torch.cat((tensors[prefix + "w1.weight"], tensors[prefix + "w3.weight"]))
+        torch.testing.assert_close(mlp.experts_w13[slot], w13.bfloat16())
+        torch.testing.assert_close(mlp.experts_w2[slot], tensors[prefix + "w2.weight"].bfloat16())
+
 
 def test_checkpoint_loads_shared_vocab_fallback() -> None:
     torch.manual_seed(4)

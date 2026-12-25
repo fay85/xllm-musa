@@ -21,6 +21,7 @@ limitations under the License.
 #include <torch/python.h>
 
 #include <algorithm>
+#include <boost/algorithm/string/predicate.hpp>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -38,6 +39,7 @@ limitations under the License.
 #include "core/framework/model_loader.h"
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
+#include "core/framework/quant_args.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/weight_streaming/weight_stream_runtime.h"
@@ -212,9 +214,25 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
                                    !eplb_config.enable_eplb();
   const bool enable_dsv41_mega_moe =
       kernel_config.enable_mega_moe() && is_dsv41_mega_moe_model &&
-      ep_size_ > 1 && ep_size_ == parallel_args.world_size() && cp_size_ == 1 &&
+      ep_size_ > 1 && ep_size_ == parallel_args.world_size() &&
       moe_tp_size_ == 1 && eplb_config.expert_parallel_degree() == 2 &&
       !eplb_config.enable_eplb();
+  const bool dsv41_pcp_mega_moe = enable_dsv41_mega_moe && cp_size_ > 1;
+  if (dsv41_pcp_mega_moe) {
+    const auto& quant = context.get_quant_args();
+    const bool is_a3 = kernel::npu::is_ascend_a3();
+    CHECK(is_a3) << "V4.1 PCP MegaMoE requires Ascend A3, is_ascend_a3="
+                 << is_a3;
+    CHECK_EQ(tp_size_, 1) << "V4.1 PCP MegaMoE requires attention TP1";
+    CHECK_EQ(kv_split_size_, 1) << "V4.1 PCP MegaMoE requires KV split 1";
+    CHECK(boost::iequals(quant.quantize_type(), kQuantMethodW4a8Dynamic))
+        << "V4.1 PCP MegaMoE requires dynamic W4A8, quantize_type="
+        << quant.quantize_type();
+    CHECK_EQ(quant.moe_weight_bits(), 4)
+        << "V4.1 PCP MegaMoE requires 4-bit routed experts";
+    CHECK_EQ(quant.quant_method(), kQuantMethodAscendInt4)
+        << "V4.1 PCP MegaMoE requires Ascend INT4 weights";
+  }
   const bool enable_qwen3_5_mega_moe =
       kernel_config.enable_mega_moe() && is_qwen3_5_mega_moe_model;
   if (kernel_config.enable_mega_moe() && !enable_glm_mega_moe &&
@@ -280,6 +298,10 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
       per_rank_rows =
           std::max(per_rank_rows, (cp_rows + tp_size_ - 1) / tp_size_);
       comm_spec.max_num_tokens_per_rank = per_rank_rows;
+    } else if (dsv41_pcp_mega_moe) {
+      // PCP tiles the EP-wide source extent, independent of the batch budget.
+      constexpr int64_t kPcpMegaMoeTileTokens = 2048;
+      comm_spec.max_num_tokens_per_rank = kPcpMegaMoeTileTokens;
     } else if (is_dsv41_mega_moe_model) {
       // EPLv2 routes the TP-local prefill rows through MegaMoE. The scheduler
       // token budget is global to the DP batch, so TP bounds each rank's source
@@ -303,6 +325,25 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
         moe_ep_group_->acquire_mega_moe_comm_resource(comm_spec);
     CHECK(mega_moe_comm_resource_ != nullptr)
         << "Failed to acquire Python MegaMoE communication resource.";
+    if (dsv41_pcp_mega_moe) {
+      // CANN arch22 A3 quantized dispatch uses two windows. Each holds
+      // expert counts, quantized inputs, BF16 results, scales and sync space.
+      constexpr int64_t kMiB = 1 << 20;
+      const int64_t counts =
+          int64_t{ep_size_} * (ep_size_ + 1) * 128 * sizeof(int32_t);
+      const int64_t payload =
+          comm_spec.max_num_tokens_per_rank *
+          model_args_.num_experts_per_tok() *
+          (3 * model_args_.hidden_size() + 512 + sizeof(float));
+      const int64_t window =
+          (counts + payload + kMiB / 2 + 10 * kMiB) / kMiB + 1;
+      const int64_t ccl_bytes = mega_moe_comm_resource_->ccl_buffer_size();
+      CHECK_GE(ccl_bytes, 2 * window * kMiB)
+          << "Insufficient HCCL buffer for V4.1 PCP MegaMoE.";
+      LOG(INFO) << "V4.1 W4A8 PCP MegaMoE tile_tokens="
+                << comm_spec.max_num_tokens_per_rank
+                << " ccl_bytes=" << ccl_bytes;
+    }
   }
 #endif
 
@@ -502,13 +543,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   py::module_ registry = py::module_::import("xllm.python.registry");
   py::object model_cls = registry.attr("get_model_class")(
       py::str(module_name), py::str(context.get_model_impl()));
-  // Publish the loader's authoritative quantization contract to Python models.
-  // Model construction must choose packed parameter dtypes before load_weights.
-  const auto& quant_args = context.get_quant_args();
-  model_config_["quantize_type"] = quant_args.quantize_type();
-  model_config_["quant_method"] = quant_args.quant_method();
-  model_config_["quant_group_size"] = quant_args.group_size();
-  model_config_["quant_version"] = quant_args.quant_version();
   model_config_["is_multimodal"] = is_vlm;
   model_config_["weight_streaming_active"] = false;
   if (const auto& streaming = context.weight_streaming_config()) {
@@ -630,9 +664,14 @@ py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
   PyDictVisitor visitor(d);
   visit_properties(model_args_, visitor);
   d["dtype"] = dtype_to_string(options_);
-  // quantization_config.quant_method from the shared quant-args load; Python
-  // models use it to select their weight-format path.
+  // Expose the loader's quantization contract before Python validates EPLv2.
+  const auto& quant_args = context.get_quant_args();
   d["weight_quant_method"] = weight_quant_method_;
+  d["quantize_type"] = quant_args.quantize_type();
+  d["quant_method"] = quant_args.quant_method();
+  d["moe_weight_bits"] = quant_args.moe_weight_bits();
+  d["quant_group_size"] = quant_args.group_size();
+  d["quant_version"] = quant_args.quant_version();
   d["device"] = c10::str(device_);
 #if defined(USE_MUSA)
   d["platform"] = Platform::type_str();

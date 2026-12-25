@@ -384,6 +384,68 @@ def _group_gemm(
     return outputs[0]
 
 
+def dspark_bf16_experts(
+    hidden: torch.Tensor,
+    weights: torch.Tensor,
+    indices: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    expert_num: int,
+    first_expert: int,
+    limit: float,
+) -> torch.Tensor:
+    """V4.1 draft experts with fixed routing capacity and FP32 accumulation."""
+    if hidden.shape[0] == 0:
+        return hidden.float()
+    local_experts = w13.shape[0]
+    expanded, slots, counts, _ = torch_npu.npu_moe_init_routing_v2(
+        hidden,
+        indices.int(),
+        active_num=indices.numel(),
+        expert_num=expert_num,
+        expert_tokens_num_type=1,
+        expert_tokens_num_flag=True,
+        active_expert_range=[first_expert, first_expert + local_experts],
+        quant_mode=-1,
+        row_idx_type=0,
+    )
+    # Each local route owns one unique slot. Remote routes (-1) share a
+    # discarded leading slot. Never read a count back from the device.
+    slots = slots.long() + 1
+    scales = weights.new_zeros(indices.numel() + 1)
+    scales.scatter_add_(0, slots, weights.flatten())
+    scales = scales[1:, None]
+
+    def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        return _group_gemm(
+            x=x,
+            weight=weight.transpose(1, 2),
+            scale=None,
+            per_token_scale=None,
+            group_list=counts,
+            split_item=2,
+            group_type=0,
+            group_list_type=1,
+            output_dtype=hidden.dtype,
+        )
+
+    # GMM only writes the local prefix. Keep unused rows finite, even if
+    # this rank received no routes. V4.1 applies the weight BEFORE w2.
+    gate_up = project(expanded, w13)
+    gate_up.masked_fill_(scales == 0, 0)
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    if 0.0 < limit < 1_000_000.0:
+        gate = gate.clamp_max(limit)
+        up = up.clamp(min=-limit, max=limit)
+    activated = (torch.nn.functional.silu(gate) * up * scales).to(hidden.dtype)
+    output = project(activated, w2)
+    # Restore routes in ascending expert order. Slot zero is always a
+    # real zero, so neither remote routes nor empty groups read the tail.
+    padded = torch.nn.functional.pad(output, (0, 0, 1, 0))
+    order = slots.view_as(indices).sort(dim=-1).values
+    return padded.index_select(0, order.flatten()).view(*indices.shape, -1).float().sum(dim=1)
+
+
 def grouped_moe_bf16_staged(
     hidden_states: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -2211,6 +2273,7 @@ def _moe_gmm2_combine_fake(
 
 
 __all__ = [
+    "dspark_bf16_experts",
     "grouped_moe_bf16",
     "grouped_moe_bf16_staged",
     "ep_moe_bf16_alltoall",

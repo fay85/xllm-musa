@@ -368,6 +368,12 @@ class DeepseekV41DSparkModel(nn.Module):
         self.device = device
         config = config or {}
         self.num_layers = cfg.num_draft_layers
+        self._grouped_draft = (
+            quant_mode == V41_QUANT_NONE
+            and dtype == torch.bfloat16
+            and device.type in ("npu", "privateuseone")
+            and cfg.weight_quant_method == "ascend_int4"
+        )
         tp = cfg.tp_size
         # Draft layers are full V4.1 MoE layers with the draft's own expert
         # geometry and pure SWA attention; they carry no engram and no hash
@@ -409,6 +415,7 @@ class DeepseekV41DSparkModel(nn.Module):
                     device,
                     dspark_swa_mode(layer_id),
                     quant_mode,
+                    grouped_draft=self._grouped_draft,
                 )
                 for layer_id in range(self.num_layers)
             ]
@@ -442,8 +449,8 @@ class DeepseekV41DSparkModel(nn.Module):
         )
 
     def can_execute_graph(self, inputs: ModelInput) -> bool:
-        # DeepseekV41MoE materializes per-expert segment sizes on the host.
-        return self.quant_mode == V41_QUANT_ASCEND
+        # Only the portable floating implementation reads counts on the host.
+        return self.quant_mode == V41_QUANT_ASCEND or self._grouped_draft
 
     @property
     def block_size(self) -> int:
