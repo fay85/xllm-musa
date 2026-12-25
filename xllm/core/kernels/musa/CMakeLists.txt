@@ -137,6 +137,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   musa_device_utils.h
   musa_kernel_utils.h
   all_reduce_common.cuh
+  gdn_int8_checkpoint.h
   all_reduce_norm.h
   mrope.h
   llm_decode_metadata_update.h
@@ -156,6 +157,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   gdn_prefill.cpp
   causal_conv1d.cu
   gdn_conv_prefill.cu
+  gdn_int8_checkpoint.cu
   gemma_norm.cu
   gemma_rms_norm_fp8.cu
   all_reduce_norm.cu

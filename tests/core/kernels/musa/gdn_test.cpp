@@ -19,9 +19,14 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
+#include "core/framework/kv_cache/kv_cache.h"
+#include "core/framework/kv_cache/kv_cache_utils.h"
+#include "core/kernels/musa/gdn_int8_checkpoint.h"
 #include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/param.h"
 #include "core/platform/device.h"
@@ -507,6 +512,192 @@ TEST(MusaGdnTest, SpecVerifyMatchesCheckpointRecurrenceAndConvHistory) {
       EXPECT_TRUE(torch::equal(captured.cpu(), expected.cpu()));
       EXPECT_TRUE(torch::equal(device_state_pool.cpu(), expected_state.cpu()));
     }
+  }
+}
+
+TEST(MusaGdnInt8CheckpointTest, StoreAndRestoreRoundTripsOneSlot) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "No MUSA device available";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const torch::Device target = device.unwrap();
+
+  constexpr int64_t kActiveSlots = 4;
+  constexpr int64_t kCkptSlots = 2;
+  constexpr int64_t kHeads = 2;
+  constexpr int64_t kHeadV = 8;
+  constexpr int64_t kHeadK = 16;
+  constexpr int64_t kConvHistory = 3;
+  constexpr int64_t kConvChannels = 12;
+  constexpr int64_t kConvElems = kConvHistory * kConvChannels;
+
+  struct DtypeCase {
+    const char* name;
+    torch::ScalarType dtype;
+    float extreme_val;
+  };
+  const std::vector<DtypeCase> cases = {
+      {"fp32", torch::kFloat32, 1.0e20f},
+      {"fp16_max_finite", torch::kFloat16, 65504.0f},
+      {"bf16_max_finite", torch::kBFloat16, 3.38953139e38f},
+  };
+
+  for (const DtypeCase& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    torch::manual_seed(0);
+    torch::Tensor ssm =
+        torch::zeros({kActiveSlots, kHeads, kHeadV, kHeadK}, tc.dtype)
+            .to(target);
+    torch::Tensor conv =
+        torch::zeros({kActiveSlots, kConvHistory, kConvChannels},
+                     torch::kBFloat16)
+            .to(target);
+
+    torch::Tensor src_ssm =
+        torch::randn({kHeads, kHeadV, kHeadK}, torch::kFloat32);
+    // Pin extreme positive/negative values into column 0 on CPU before moving
+    // to verify BF16 scale rounding never dequantizes finite inputs to Inf.
+    src_ssm.index_put_({0, 0, 0}, tc.extreme_val);
+    src_ssm.index_put_({0, 1, 0}, -tc.extreme_val);
+    ssm.select(0, 2).copy_(src_ssm.to(tc.dtype).to(target));
+    conv.select(0, 2).copy_(
+        torch::randn({kConvHistory, kConvChannels}, torch::kBFloat16)
+            .to(target));
+    const torch::Tensor original = ssm.select(0, 2).clone();
+    const torch::Tensor original_conv = conv.select(0, 2).clone();
+
+    GdnInt8CheckpointLayout layout;
+    layout.device = target;
+    layout.num_layers = 1;
+    layout.num_active_slots = kActiveSlots;
+    layout.ssm_checkpoint_stride = 1;
+    layout.num_ckpt_slots = kCkptSlots;
+    layout.num_heads = kHeads;
+    layout.head_v_dim = kHeadV;
+    layout.head_k_dim = kHeadK;
+    layout.conv_elems_per_slot = kConvElems;
+    layout.ssm_dtype = tc.dtype;
+    layout.qdata =
+        torch::empty({1, kCkptSlots, kHeads, kHeadV, kHeadK},
+                     torch::TensorOptions().dtype(torch::kInt8).device(target));
+    layout.scale = torch::empty(
+        {1, kCkptSlots, kHeads, kHeadK},
+        torch::TensorOptions().dtype(torch::kBFloat16).device(target));
+    layout.conv_ckpt = torch::empty(
+        {1, kCkptSlots, kConvElems},
+        torch::TensorOptions().dtype(torch::kBFloat16).device(target));
+    const int64_t ssm_ptr = reinterpret_cast<int64_t>(ssm.data_ptr());
+    const int64_t conv_ptr = reinterpret_cast<int64_t>(conv.data_ptr());
+    layout.d_ssm_ptrs =
+        torch::tensor({ssm_ptr}, torch::TensorOptions().dtype(torch::kLong))
+            .to(target);
+    layout.d_conv_ptrs =
+        torch::tensor({conv_ptr}, torch::TensorOptions().dtype(torch::kLong))
+            .to(target);
+
+    if (tc.dtype == torch::kFloat32) {
+      GdnInt8CheckpointLayout multi_row = layout;
+      multi_row.ssm_checkpoint_stride = 3;
+      EXPECT_FALSE(
+          GdnInt8CheckpointBuffers::create(std::move(multi_row)).has_value());
+
+      GdnInt8CheckpointLayout bad_ptrs = layout;
+      bad_ptrs.d_ssm_ptrs =
+          torch::tensor({ssm_ptr, ssm_ptr},
+                        torch::TensorOptions().dtype(torch::kLong))
+              .to(target);
+      EXPECT_FALSE(
+          GdnInt8CheckpointBuffers::create(std::move(bad_ptrs)).has_value());
+
+      GdnInt8CheckpointLayout bad_scale = layout;
+      bad_scale.scale = layout.scale.to(torch::kFloat32);
+      EXPECT_FALSE(
+          GdnInt8CheckpointBuffers::create(std::move(bad_scale)).has_value());
+
+      GdnInt8CheckpointLayout meta_layout = layout;
+      meta_layout.device = torch::Device(torch::kMeta);
+      const torch::TensorOptions meta_opts =
+          torch::TensorOptions().device(torch::kMeta);
+      meta_layout.qdata =
+          torch::empty(layout.qdata.sizes(), meta_opts.dtype(torch::kInt8));
+      meta_layout.scale =
+          torch::empty(layout.scale.sizes(), meta_opts.dtype(torch::kBFloat16));
+      meta_layout.conv_ckpt = torch::empty(layout.conv_ckpt.sizes(),
+                                           meta_opts.dtype(torch::kBFloat16));
+      meta_layout.d_ssm_ptrs = torch::empty(layout.d_ssm_ptrs.sizes(),
+                                            meta_opts.dtype(torch::kLong));
+      meta_layout.d_conv_ptrs = torch::empty(layout.d_conv_ptrs.sizes(),
+                                             meta_opts.dtype(torch::kLong));
+      EXPECT_FALSE(
+          GdnInt8CheckpointBuffers::create(std::move(meta_layout)).has_value());
+    }
+
+    const std::optional<GdnInt8CheckpointBuffers> buffers =
+        GdnInt8CheckpointBuffers::create(std::move(layout));
+    ASSERT_TRUE(buffers.has_value());
+
+    launch_gdn_int8_checkpoint_store(*buffers,
+                                     /*active_slot=*/2,
+                                     /*ckpt_slot=*/1);
+    ssm.zero_();
+    conv.zero_();
+    launch_gdn_int8_checkpoint_restore(*buffers,
+                                       /*active_slot=*/3,
+                                       /*ckpt_slot=*/1);
+
+    const torch::Tensor restored = ssm.select(0, 3);
+    EXPECT_TRUE(torch::all(torch::isfinite(restored)).item<bool>());
+    const torch::Tensor orig_f32 = original.to(torch::kFloat32);
+    const torch::Tensor rest_f32 = restored.to(torch::kFloat32);
+    const torch::Tensor tolerance =
+        orig_f32.abs().amax(/*dim=*/1) / 100.0 + 1e-4;
+    const torch::Tensor error = (rest_f32 - orig_f32).abs().amax(/*dim=*/1);
+    EXPECT_TRUE(torch::all(error <= tolerance).item<bool>());
+    EXPECT_TRUE(torch::equal(conv.select(0, 3), original_conv));
+    EXPECT_TRUE(
+        torch::equal(ssm.select(0, 2), torch::zeros_like(ssm.select(0, 2))));
+
+    // Inject mixed non-finite and finite values into column 1 of head 0 to
+    // verify non-finite entries restore as NaN without polluting finite
+    // siblings in the same K column.
+    torch::Tensor nonfinite_src = original.to(torch::kFloat32).cpu();
+    nonfinite_src.index_put_({0, 0, 1},
+                             std::numeric_limits<float>::quiet_NaN());
+    nonfinite_src.index_put_({0, 1, 1}, std::numeric_limits<float>::infinity());
+    nonfinite_src.index_put_({0, 2, 1},
+                             -std::numeric_limits<float>::infinity());
+    nonfinite_src.index_put_({0, 3, 1}, 1.0f);
+    nonfinite_src.index_put_({0, 4, 1}, 0.0f);
+    ssm.select(0, 2).copy_(nonfinite_src.to(tc.dtype).to(target));
+    const torch::Tensor nonfinite_orig = ssm.select(0, 2).clone();
+
+    launch_gdn_int8_checkpoint_store(*buffers,
+                                     /*active_slot=*/2,
+                                     /*ckpt_slot=*/0);
+    ssm.zero_();
+    launch_gdn_int8_checkpoint_restore(*buffers,
+                                       /*active_slot=*/3,
+                                       /*ckpt_slot=*/0);
+
+    const torch::Tensor restored_nf =
+        ssm.select(0, 3).to(torch::kFloat32).cpu();
+    const torch::Tensor orig_nf = nonfinite_orig.to(torch::kFloat32).cpu();
+    const torch::Tensor expected_nf_mask = ~torch::isfinite(orig_nf);
+    EXPECT_TRUE(torch::equal(torch::isnan(restored_nf), expected_nf_mask));
+    EXPECT_TRUE(torch::all(torch::isfinite(
+                               restored_nf.masked_select(~expected_nf_mask)))
+                    .item<bool>());
+    const torch::Tensor finite_orig =
+        torch::where(expected_nf_mask, torch::zeros_like(orig_nf), orig_nf);
+    const torch::Tensor finite_rest = torch::where(
+        expected_nf_mask, torch::zeros_like(restored_nf), restored_nf);
+    const torch::Tensor nf_tol =
+        finite_orig.abs().amax(/*dim=*/1) / 100.0 + 1e-4;
+    const torch::Tensor nf_err =
+        (finite_rest - finite_orig).abs().amax(/*dim=*/1);
+    EXPECT_TRUE(torch::all(nf_err <= nf_tol).item<bool>());
   }
 }
 
