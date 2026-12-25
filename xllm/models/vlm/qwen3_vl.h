@@ -15,9 +15,11 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <utility>
 
 #include "core/framework/model/model_output.h"
 #include "core/layers/common/lm_head.h"
@@ -383,42 +385,41 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
       auto w = grid_thw_cpu[idx][2].item<int64_t>();
       max_grid = std::max(max_grid, std::max(h, w));
 
-      const auto key = std::make_tuple(t, h, w);
+      const auto key = std::make_pair(h, w);
+      torch::Tensor frame_entry;
       {
         std::lock_guard<std::mutex> lock(pos_cache_mutex_);
         auto it = rot_pos_id_cache_.find(key);
         if (it != rot_pos_id_cache_.end() && it->second.device() == device) {
-          pos_ids_vec.push_back(it->second);
-          continue;
+          frame_entry = it->second;
         }
       }
+      if (!frame_entry.defined()) {
+        auto hpos_ids = torch::arange(h, options).unsqueeze(1).expand({-1, w});
+        hpos_ids = hpos_ids
+                       .reshape({h / spatial_merge_size_,
+                                 spatial_merge_size_,
+                                 w / spatial_merge_size_,
+                                 spatial_merge_size_})
+                       .permute({0, 2, 1, 3})
+                       .flatten();
 
-      auto hpos_ids = torch::arange(h, options).unsqueeze(1).expand({-1, w});
-      hpos_ids = hpos_ids
-                     .reshape({h / spatial_merge_size_,
-                               spatial_merge_size_,
-                               w / spatial_merge_size_,
-                               spatial_merge_size_})
-                     .permute({0, 2, 1, 3})
-                     .flatten();
+        auto wpos_ids = torch::arange(w, options).unsqueeze(0).expand({h, -1});
+        wpos_ids = wpos_ids
+                       .reshape({h / spatial_merge_size_,
+                                 spatial_merge_size_,
+                                 w / spatial_merge_size_,
+                                 spatial_merge_size_})
+                       .permute({0, 2, 1, 3})
+                       .flatten();
 
-      auto wpos_ids = torch::arange(w, options).unsqueeze(0).expand({h, -1});
-      wpos_ids = wpos_ids
-                     .reshape({h / spatial_merge_size_,
-                               spatial_merge_size_,
-                               w / spatial_merge_size_,
-                               spatial_merge_size_})
-                     .permute({0, 2, 1, 3})
-                     .flatten();
-
-      auto entry = torch::stack({hpos_ids, wpos_ids}, -1).repeat({t, 1});
-      {
+        frame_entry = torch::stack({hpos_ids, wpos_ids}, -1).contiguous();
         std::lock_guard<std::mutex> lock(pos_cache_mutex_);
-        if (rot_pos_id_cache_.size() < 256) {
-          rot_pos_id_cache_[key] = entry;
+        if (rot_pos_id_cache_.size() < 64) {
+          rot_pos_id_cache_[key] = frame_entry;
         }
       }
-      pos_ids_vec.push_back(std::move(entry));
+      pos_ids_vec.push_back(t == 1 ? frame_entry : frame_entry.repeat({t, 1}));
     }
 
     auto pos_ids = pos_ids_vec.size() == 1 ? pos_ids_vec[0]
@@ -447,14 +448,18 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
       int64_t h = grid_cpu[idx][1].item<int64_t>();
       int64_t w = grid_cpu[idx][2].item<int64_t>();
 
-      const auto key = std::make_tuple(t, h, w);
+      const auto key = std::make_pair(h, w);
+      torch::Tensor frame_embed;
       {
         std::lock_guard<std::mutex> lock(pos_cache_mutex_);
         auto it = pos_embed_cache_.find(key);
         if (it != pos_embed_cache_.end() && it->second.device() == device) {
-          outputs.push_back(it->second);
-          continue;
+          frame_embed = it->second;
         }
+      }
+      if (frame_embed.defined()) {
+        outputs.push_back(t == 1 ? frame_embed : frame_embed.repeat({t, 1}));
+        continue;
       }
 
       auto h_idxs =
@@ -509,35 +514,31 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
 
       auto combined = (embeds * weights).sum(0);  // [h*w, hidden_dim]
 
-      auto repeated = combined.unsqueeze(0).expand({t, -1, -1}).contiguous();
-      repeated = repeated.view(
-          {t, h / m_size, m_size, w / m_size, m_size, hidden_dim});
-      repeated = repeated.permute({0, 1, 3, 2, 4, 5}).reshape({-1, hidden_dim});
-
+      // Cache only 1 spatial frame (h*w, hidden_dim); caching t-expanded
+      // video tensors grew up to ~15 GB across 256 (t, h, w) entries.
+      frame_embed =
+          combined.view({h / m_size, m_size, w / m_size, m_size, hidden_dim})
+              .permute({0, 2, 1, 3, 4})
+              .reshape({h * w, hidden_dim})
+              .contiguous();
       {
         std::lock_guard<std::mutex> lock(pos_cache_mutex_);
-        if (pos_embed_cache_.size() < 256) {
-          pos_embed_cache_[key] = repeated;
+        if (pos_embed_cache_.size() < 64) {
+          pos_embed_cache_[key] = frame_embed;
         }
       }
-      outputs.push_back(std::move(repeated));
+      outputs.push_back(t == 1 ? frame_embed : frame_embed.repeat({t, 1}));
     }
 
     return outputs.size() == 1 ? outputs[0] : torch::cat(outputs, 0);
   }
 
-  torch::Tensor forward(torch::Tensor hidden_states,
-                        torch::Tensor grid_thw) {  // [batch,thw]
-    auto grid_cpu =
-        (grid_thw.is_cpu() ? grid_thw : grid_thw.to(torch::kCPU))
-            .contiguous()
-            .to(torch::kLong);
+  torch::Tensor forward_chunk(torch::Tensor hidden_states,
+                              const torch::Tensor& grid_cpu) {
     hidden_states = patch_embed_(hidden_states);
     auto pos_embeds = fast_pos_embed_interpolate(grid_cpu);
     hidden_states = hidden_states + pos_embeds;
-    //   compute position embedding
     auto rotary_pos_emb = rot_pos_emb(grid_cpu);
-    // compute cu_seqlens on CPU to avoid GPU sync + repeat_interleave overhead
     const int64_t grid_count = grid_cpu.size(0);
     std::vector<int32_t> cu_seqlens_vec;
     cu_seqlens_vec.reserve(grid_count + 1);
@@ -557,6 +558,8 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
                       torch::TensorOptions().dtype(torch::kInt32))
             .to(hidden_states.device());
 
+    torch::Tensor m_cos;
+    torch::Tensor m_sin;
 #if defined(USE_MUSA)
     // The MUSA vision attention applies rotary in fp32; bf16 tables blur the
     // 2-D patch positions that fine detail such as text depends on.
@@ -584,7 +587,6 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
             deepstack_merger_layers_[index](hidden_states));
       }
     }
-    // adapter
     hidden_states = merger_(hidden_states);
     std::vector<torch::Tensor> tensors;
     tensors.reserve(deepstack_feature_lists.size() + 1);
@@ -593,6 +595,50 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
                    deepstack_feature_lists.begin(),
                    deepstack_feature_lists.end());
     return torch::cat(tensors, /*dim=*/1);
+  }
+
+  torch::Tensor forward(torch::Tensor hidden_states,
+                        torch::Tensor grid_thw) {  // [batch,thw]
+    auto grid_cpu =
+        (grid_thw.is_cpu() ? grid_thw : grid_thw.to(torch::kCPU))
+            .contiguous()
+            .to(torch::kLong);
+    static const int64_t kMaxVitPatches = []() -> int64_t {
+      if (const char* v = std::getenv("XLLM_QWEN3_VIT_MAX_PATCHES")) {
+        return std::strtoll(v, nullptr, 10);
+      }
+      return 16384;
+    }();
+    const int64_t total_patches = hidden_states.size(0);
+    if (kMaxVitPatches <= 0 || total_patches <= kMaxVitPatches) {
+      return forward_chunk(hidden_states, grid_cpu);
+    }
+    // ViT attention and patch merging are strictly frame-independent
+    // (cu_seqlens splits every frame), so chunking along t is bit-exact and
+    // bounds transient activation VRAM on long videos.
+    std::vector<torch::Tensor> outputs;
+    int64_t offset = 0;
+    const int64_t count = grid_cpu.size(0);
+    for (int64_t idx = 0; idx < count; ++idx) {
+      const int64_t t = grid_cpu[idx][0].item<int64_t>();
+      const int64_t h = grid_cpu[idx][1].item<int64_t>();
+      const int64_t w = grid_cpu[idx][2].item<int64_t>();
+      const int64_t hw = h * w;
+      const int64_t t_step = std::max<int64_t>(1, kMaxVitPatches / hw);
+      for (int64_t ts = 0; ts < t; ts += t_step) {
+        const int64_t tc = std::min(t_step, t - ts);
+        const int64_t n_patches = tc * hw;
+        auto sub_grid =
+            torch::tensor({{tc, h, w}},
+                          torch::TensorOptions().dtype(torch::kLong));
+        outputs.push_back(forward_chunk(
+            hidden_states.slice(/*dim=*/0, offset, offset + n_patches),
+            sub_grid));
+        offset += n_patches;
+      }
+    }
+    CHECK_EQ(offset, total_patches);
+    return outputs.size() == 1 ? outputs[0] : torch::cat(outputs, 0);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -644,13 +690,9 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
   std::vector<Qwen3_VisionPatchMerger> deepstack_merger_layers_;
   Qwen3_VisionPatchMerger merger_{nullptr};
 
-  torch::Tensor m_cos;
-  torch::Tensor m_sin;
   std::mutex pos_cache_mutex_;
-  std::map<std::tuple<int64_t, int64_t, int64_t>, torch::Tensor>
-      pos_embed_cache_;
-  std::map<std::tuple<int64_t, int64_t, int64_t>, torch::Tensor>
-      rot_pos_id_cache_;
+  std::map<std::pair<int64_t, int64_t>, torch::Tensor> pos_embed_cache_;
+  std::map<std::pair<int64_t, int64_t>, torch::Tensor> rot_pos_id_cache_;
   int device_id = 0;
   bool is_emb_weight_loaded = false;
   torch::TensorOptions options_;

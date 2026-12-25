@@ -293,6 +293,7 @@ def run():
     route = [
         "--timeout_ms=60000",
         "--tool_call_parser=qwen3_coder",
+        "--reasoning_parser=qwen35",
         "--server_host=127.0.0.1",
         f"--etcd_addr={HOST}:{BASE+1}",
         f"--tokenizer_path={here}/tokenizer",

@@ -63,12 +63,13 @@ class Qwen3VLVideoProcessor final : public VideoProcessor {
   int32_t resample_ = 3;
   double rescale_factor_ = 0.00392156862745098;
 
-  std::unordered_map<std::string, int32_t> size_;
+  std::unordered_map<std::string, int64_t> size_;
   int32_t temporal_patch_size_ = 2;
 
   bool do_sample_frame_ = true;
   int32_t min_frames_ = 4;
   int32_t max_frames_ = 768;
+  double set_fps_ = 2.0;
 };
 
 }  // namespace xllm

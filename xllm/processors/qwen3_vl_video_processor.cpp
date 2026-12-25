@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <optional>
 #include <tuple>
 
@@ -33,8 +34,8 @@ std::optional<Size> smart_resize(int32_t num_frames,
                                  int32_t width,
                                  int32_t temporal_factor,
                                  int32_t factor,
-                                 int32_t min_pixels,
-                                 int32_t max_pixels) {
+                                 int64_t min_pixels,
+                                 int64_t max_pixels) {
   if (height < factor || width < factor) {
     LOG(ERROR) << "height:" << height << " or width:" << width
                << " must be larger than factor:" << factor;
@@ -98,7 +99,32 @@ Qwen3VLVideoProcessor::Qwen3VLVideoProcessor(const ModelArgs& args) {
   patch_size_ = args.mm_image_patch_size();
   temporal_patch_size_ = args.mm_image_temporal_patch_size();
   merge_size_ = args.mm_image_merge_size();
-  size_ = {{"longest_edge", 12845056}, {"shortest_edge", 3136}};
+  int64_t shortest_edge = args.mm_video_shortest_edge() > 0
+                              ? args.mm_video_shortest_edge()
+                              : int64_t{3136};
+  int64_t longest_edge = args.mm_video_longest_edge() > 0
+                             ? args.mm_video_longest_edge()
+                             : int64_t{12845056};
+  if (const char* v = std::getenv("XLLM_QWEN3VL_VIDEO_SHORTEST_EDGE")) {
+    const int64_t parsed = std::strtoll(v, nullptr, 10);
+    if (parsed > 0) shortest_edge = parsed;
+  }
+  if (const char* v = std::getenv("XLLM_QWEN3VL_VIDEO_LONGEST_EDGE")) {
+    const int64_t parsed = std::strtoll(v, nullptr, 10);
+    if (parsed > 0) longest_edge = parsed;
+  }
+  if (const char* v = std::getenv("XLLM_QWEN3VL_VIDEO_MAX_FRAMES")) {
+    const long parsed = std::strtol(v, nullptr, 10);
+    if (parsed >= min_frames_) max_frames_ = static_cast<int32_t>(parsed);
+  }
+  if (const char* v = std::getenv("XLLM_QWEN3VL_VIDEO_FPS")) {
+    const double parsed = std::strtod(v, nullptr);
+    if (parsed > 0.0) set_fps_ = parsed;
+  }
+  size_ = {{"longest_edge", longest_edge}, {"shortest_edge", shortest_edge}};
+  LOG(INFO) << "Qwen3VLVideoProcessor config: shortest_edge=" << shortest_edge
+            << " longest_edge=" << longest_edge << " fps=" << set_fps_
+            << " max_frames=" << max_frames_;
 
   if (do_rescale_ && do_normalize_) {
     image_mean_.mul_(1.0 / rescale_factor_);
@@ -183,7 +209,7 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
                             min_frames_,
                             max_frames_,
                             /*num_frames=*/-1,
-                            /*set_fps=*/2.0);
+                            /*set_fps=*/set_fps_);
   } else {
     indices = torch::arange(0,
                             static_cast<int64_t>(origin_video.size(0)),

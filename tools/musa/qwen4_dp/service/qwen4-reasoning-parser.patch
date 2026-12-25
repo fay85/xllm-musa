@@ -1,0 +1,69 @@
+--- a/xllm_service/http_service/service.cpp
++++ b/xllm_service/http_service/service.cpp
+@@ -2074,6 +2074,11 @@
+   // Stamp the return endpoint before text and multimodal dispatch diverge.
+   // Native preserves this address through typed image preparation/execution.
+   req_pb->set_source_xservice_addr(options_.service_name());
++  if (!options_.reasoning_parser().empty()) {
++    // Preserve parser-relevant special tokens (e.g. <think>, </think>) so
++    // the gateway reasoning parser can split reasoning_content from content.
++    req_pb->set_skip_special_tokens(false);
++  }
+ 
+   // Capability words for the canonical request: routing pre-filters candidates
+   // on them so a multimodal request never lands on a text-only Engine. The
+@@ -2361,6 +2366,9 @@
+     return;
+   }
+   req_pb->set_request_id(new_anthropic_id());
++  if (!options_.reasoning_parser().empty()) {
++    req_pb->set_skip_special_tokens(false);
++  }
+   service_request->suppress_reasoning_output =
+       anthropic_req_pb->has_thinking() &&
+       anthropic_req_pb->thinking().type() == "disabled";
+--- a/xllm_service/http_service/request_execution_context.h
++++ b/xllm_service/http_service/request_execution_context.h
+@@ -72,6 +72,9 @@
+   body["model"] = request.model;
+   body["max_tokens"] = request.canonical_request->effective_max_new_tokens();
+   body["stream"] = request.stream;
++  if (!request.reasoning_parser_preference.empty()) {
++    body["skip_special_tokens"] = false;
++  }
+   if (remote) {
+     body["routing"] = {{"prefill_name", request.routing.prefill_name},
+                        {"decode_name", request.routing.decode_name}};
+--- a/xllm_service/scheduler/xllm_chat_parse_bridge.cpp
++++ b/xllm_service/scheduler/xllm_chat_parse_bridge.cpp
+@@ -307,9 +307,11 @@
+   // convention that an explicit effort=none disables reasoning.
+   if (reasoning_parser_format !=
+           xllm::thinking_mode::kDeepseekV4ReasoningParser &&
+-      effort != chat_template_kwargs.end() && effort->is_string() &&
+-      effort->get_ref<const std::string&>() == "none") {
+-    return false;
++      effort != chat_template_kwargs.end() && effort->is_string()) {
++    const std::string& effort_str = effort->get_ref<const std::string&>();
++    if (effort_str == "none" || effort_str == "off") {
++      return false;
++    }
+   }
+   return xllm::thinking_mode::is_enabled(chat_template_kwargs,
+                                          reasoning_parser_format);
+--- a/xllm_service/http_service/chat_json_parser.cpp
++++ b/xllm_service/http_service/chat_json_parser.cpp
+@@ -411,9 +411,11 @@
+   const bool enabled = thinking["type"] == "enabled";
+   normalize_reasoning_effort(json);
+   if (enabled && kwargs.contains("reasoning_effort") &&
+-      kwargs["reasoning_effort"] == "none") {
++      (kwargs["reasoning_effort"] == "none" ||
++       kwargs["reasoning_effort"] == "off")) {
+     return json_error(
+-        "thinking.type=enabled conflicts with reasoning_effort=none.");
++        "thinking.type=enabled conflicts with reasoning_effort=" +
++        kwargs["reasoning_effort"].get<std::string>() + ".");
+   }
+   kwargs["thinking"] = enabled;
+   kwargs["enable_thinking"] = enabled;
