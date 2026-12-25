@@ -135,7 +135,6 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
     def _maybe_build_fp8_draft_lm_head(self, weight: torch.Tensor) -> MusaFP8DraftLMHead | None:
         if (
             self.device.type == "musa"
-            and self.cfg.weight_quant_method == "fp8"
             and weight.dtype == torch.bfloat16
             and weight.ndim == 2
             and weight.shape[0] > 0
@@ -167,10 +166,7 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
             return
         self.lm_head = source_head
         self._shared_vocab_lm_head = True
-        if source_cfg is not None and getattr(source_cfg, "weight_quant_method", "") != "fp8":
-            self._fp8_draft_lm_head = None
-        else:
-            self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
+        self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
 
     def draft_greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor | None:
         draft_head = getattr(self, "_fp8_draft_lm_head", None)
@@ -219,8 +215,12 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
         self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
 
     def precompile_draft_kernels(self) -> None:
-        if self.cfg.weight_quant_method == "fp8":
+        if self.cfg.weight_quant_method == "fp8" or self._fp8_draft_lm_head is not None:
             self._precompile_fp8_gemm()
+            from mate.gemm import _get_bmm_module
+
+            with torch.musa.device(self.device):
+                _get_bmm_module()
         head = self.lm_head
         if head is None or head.tp_size == 1:
             return

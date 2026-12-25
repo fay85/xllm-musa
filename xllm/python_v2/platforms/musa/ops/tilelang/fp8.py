@@ -192,7 +192,7 @@ def fp8_linear_quantized(
     if _can_use_fp8_skinny_gemm(quantized, scales, weight, weight_scales, output):
         torch.ops.xllm_ops.fp8_skinny_gemm(quantized, weight, scales, weight_scales, output)
         return output
-    if _can_use_fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output):
+    if weight.shape[0] < 65536 and _can_use_fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output):
         torch.ops.xllm_ops.fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output)
         return output
     fp8_gemm_nt((quantized, scales), (weight, weight_scales), output, backend="mudnn")

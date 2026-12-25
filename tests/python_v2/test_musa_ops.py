@@ -2487,6 +2487,31 @@ def test_fp8_draft_lm_head() -> None:
     mapped_head = MusaFP8DraftLMHead.from_bf16_weight(weight, tp_size=1, global_ids=global_ids)
     torch.testing.assert_close(mapped_head.greedy_tokens(hidden), global_ids.index_select(0, draft_tokens))
 
+    # Option A: BF16 Qwen3.5 MTP models also auto-enable full-vocab FP8 draft LM head on MUSA.
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+
+    draft_bf16 = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+    torch.nn.Module.__init__(draft_bf16)
+    draft_bf16.device = device
+    draft_bf16.cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": hidden_dim,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": local_vocab,
+            "tp_size": 1,
+            "layer_types": ["full_attention"],
+            "weight_quant_method": "",
+        }
+    )
+    auto_head = draft_bf16._maybe_build_fp8_draft_lm_head(weight)
+    assert isinstance(auto_head, MusaFP8DraftLMHead)
+    assert auto_head.global_ids is None
+
 
 def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
@@ -2544,7 +2569,8 @@ def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> 
     assert draft_diff_shape.lm_head is orig_bf16
     assert draft_diff_shape._fp8_draft_lm_head is orig_fp8
 
-    # Case C: Switching shared draft to a BF16 source -> update BF16 head and clear FP8 head.
+    # Case C: Switching shared draft to a BF16 source rebuilds FP8 draft head when supported,
+    # and clears it to None when unsupported (e.g. CPU / unaligned weight).
     draft_switch = _make_draft(shared=True)
     bf16_source_head = SimpleNamespace(weight=torch.full((128, 128), 4.0, dtype=torch.bfloat16), tp_size=2)
     source_bf16 = SimpleNamespace(
@@ -2554,6 +2580,13 @@ def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> 
     draft_switch.share_lm_head(source_bf16)
     assert draft_switch.lm_head is bf16_source_head
     assert draft_switch._fp8_draft_lm_head is None
+
+    draft_bf16_fp8 = _make_draft(shared=True)
+    bf16_sentinel_fp8 = SimpleNamespace(tag="bf16_fp8")
+    monkeypatch.setattr(draft_bf16_fp8, "_maybe_build_fp8_draft_lm_head", lambda w: bf16_sentinel_fp8)
+    draft_bf16_fp8.share_lm_head(source_bf16)
+    assert draft_bf16_fp8.lm_head is bf16_source_head
+    assert draft_bf16_fp8._fp8_draft_lm_head is bf16_sentinel_fp8
 
     # Case D: Shared FP8 source updates both BF16 head and FP8 draft head together.
     draft_fp8 = _make_draft(shared=True)
