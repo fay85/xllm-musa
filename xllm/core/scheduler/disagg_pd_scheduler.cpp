@@ -631,6 +631,8 @@ DisaggPDScheduler::~DisaggPDScheduler() {
     dispatch_thread_->join();
   }
 
+  // Join the RPC server before draining any remaining completion callbacks.
+  link_workers_.reset();
   shutdown_async_prefill_dp();
   if (options_.enable_schedule_overlap() && is_pd_prefill_role(options_)) {
     if (std::any_of(last_batch_.begin(), last_batch_.end(), [](const Batch& b) {
@@ -1416,11 +1418,6 @@ void DisaggPDScheduler::dispatch_requests() {
 
     // check reqs which can not dispatch to D instance,
     // and push back to prefill_request_queue_
-    // insert instance name to linked_instance_
-    {
-      std::lock_guard<std::mutex> lock(linked_instances_mutex_);
-      linked_instance_.emplace(selected_instance);
-    }
     for (size_t i = 0; i < requests.size(); ++i) {
       if (resps.resps()[i].status_code() != 200) {
         if (discard_cancelled_dispatch_request(requests[i])) {
@@ -3235,6 +3232,86 @@ void DisaggPDScheduler::get_latency_metrics(std::vector<int64_t>& ttft,
   tbt = std::move(recent_tbt_);
 }
 
+void DisaggPDScheduler::link_instance_async(
+    const proto::InstanceClusterInfo& request,
+    std::function<void(bool)> complete) {
+  constexpr size_t kMaxPeers = 64;
+  constexpr size_t kMaxWaitersPerPeer = 64;
+  constexpr auto kLinkStartBudget = std::chrono::seconds(4);
+  const auto& name = request.instance_name();
+  if (name.empty()) {
+    complete(false);
+    return;
+  }
+  const auto identity = request.SerializeAsString();
+  std::call_once(link_workers_init_, [this] {
+    link_workers_ = std::make_unique<MPMCThreadPool>(
+        4, false, __func__, __LINE__, "DisaggPDScheduler.link");
+  });
+  std::unique_lock<std::mutex> lock(decode_availability_mutex_);
+  const auto it = link_flights_.find(name);
+  if (!pending_unlinks_.contains(name)) {
+    if (it != link_flights_.end()) {
+      auto& flight = it->second;
+      if (flight.epoch == decode_link_epochs_[name] &&
+          flight.identity == identity &&
+          flight.waiters.size() < kMaxWaitersPerPeer) {
+        flight.waiters.push_back(std::move(complete));
+        return;
+      }
+    } else if (link_flights_.size() < kMaxPeers) {
+      const auto epoch = decode_link_epochs_[name];
+      const auto latest_start = LinkClock::now() + kLinkStartBudget;
+      link_flights_.emplace(
+          name,
+          LinkFlight{identity, epoch, latest_start, {std::move(complete)}});
+      link_workers_->schedule(
+          [this, request, epoch] { run_link(request, epoch); });
+      return;
+    }
+  }
+  lock.unlock();
+  LOG_EVERY_N(WARNING, 100) << "LinkInstance busy, peer=" << name;
+  complete(false);
+}
+
+void DisaggPDScheduler::run_link(const proto::InstanceClusterInfo& request,
+                                 uint64_t epoch) {
+  const auto& name = request.instance_name();
+  bool ok = false;
+  try {
+    ok = link_instance(request, epoch);
+  } catch (const std::exception& error) {
+    LOG(ERROR) << "LinkInstance failed, peer=" << name
+               << ", error=" << error.what();
+  }
+  std::vector<std::function<void(bool)>> waiters;
+  {
+    std::lock_guard<std::mutex> lock(decode_availability_mutex_);
+    auto& flight = link_flights_.at(name);
+    ok = ok && decode_link_epochs_[name] == flight.epoch;
+    waiters.swap(flight.waiters);
+    link_flights_.erase(name);
+  }
+  for (auto& done : waiters) {
+    done(ok);
+  }
+}
+
+bool DisaggPDScheduler::link_instance(const proto::InstanceClusterInfo& request,
+                                      std::optional<uint64_t> expected_epoch) {
+  return link_peer(
+      request.instance_name(),
+      LinkIdentity{{request.cluster_ids().begin(), request.cluster_ids().end()},
+                   {request.addrs().begin(), request.addrs().end()},
+                   {request.ports().begin(), request.ports().end()},
+                   request.dp_size(),
+                   request.kv_split_size(),
+                   request.incarnation_id(),
+                   request.registration_revision()},
+      expected_epoch);
+}
+
 bool DisaggPDScheduler::link_instance(const std::string& instance_name,
                                       const std::vector<uint64_t>& cluster_ids,
                                       const std::vector<std::string>& addrs,
@@ -3243,39 +3320,77 @@ bool DisaggPDScheduler::link_instance(const std::string& instance_name,
                                       const int32_t src_kv_split_size,
                                       const std::string& prefill_incarnation_id,
                                       int64_t prefill_registration_revision) {
-  if (!prefill_incarnation_id.empty() &&
-      (options_.instance_role() == InstanceRole::DECODE ||
-       options_.instance_role() == InstanceRole::MIX)) {
-    on_prefill_instance_up(
-        instance_name, prefill_incarnation_id, prefill_registration_revision);
-  }
-  std::lock_guard<std::mutex> lock(linked_instances_mutex_);
+  return link_peer(instance_name,
+                   LinkIdentity{cluster_ids,
+                                addrs,
+                                ports,
+                                dp_size,
+                                src_kv_split_size,
+                                prefill_incarnation_id,
+                                prefill_registration_revision},
+                   std::nullopt);
+}
+
+bool DisaggPDScheduler::link_peer(const std::string& instance_name,
+                                  LinkIdentity identity,
+                                  std::optional<uint64_t> expected_epoch) {
+  PeerLink* peer;
   uint64_t observed_epoch;
+  auto latest_start = LinkClock::time_point::max();
   {
     std::lock_guard<std::mutex> lock(decode_availability_mutex_);
+    peer = &peer_links_[instance_name];
     observed_epoch = decode_link_epochs_[instance_name];
+    if (expected_epoch) {
+      const auto it = link_flights_.find(instance_name);
+      if (it == link_flights_.end() || *expected_epoch != observed_epoch) {
+        return false;
+      }
+      latest_start = it->second.latest_start;
+    }
   }
-  // proto3's 0 means the peer's registration (or the service that served it)
-  // predates the kv_split_size field entirely. Such a peer never splits KV,
-  // so its effective TOPOLOGY width is 1 for the layout negotiation; the
-  // registration record keeps the verbatim 0 (see xservice_client) so the
-  // push plan still refuses to map a transfer against an undeclared width
-  // -- folding the 0 into the plan is what once made a decode intending
-  // dcp=4 silently take the 1:1 mapping path. Normalize only here, at the
-  // topology boundary, never in the record.
-  const int32_t topology_kv_split_size =
-      src_kv_split_size > 0 ? src_kv_split_size : 1;
-  if (!engine_->link_cluster(
-          cluster_ids, addrs, ports, dp_size, topology_kv_split_size)) {
-    LOG(ERROR) << "Link instance failed, instance_name: " << instance_name;
+  const bool check_incarnation =
+      !identity.incarnation.empty() &&
+      (options_.instance_role() == InstanceRole::DECODE ||
+       options_.instance_role() == InstanceRole::MIX);
+  // Registration resolution can issue etcd RPCs. Keep it outside the peer lock
+  // and revalidate the resulting identity before mutating connection state.
+  if (LinkClock::now() >= latest_start ||
+      (check_incarnation &&
+       !prepare_prefill_reservation(
+           instance_name, identity.incarnation, identity.revision))) {
     return false;
   }
-  LOG(INFO) << "Successfully linked instance, instance_name: " << instance_name
-            << ", prefill_kv_split_size: " << src_kv_split_size
-            << (src_kv_split_size > 0
-                    ? ""
-                    : " (undeclared; negotiated as 1 for legacy topology)");
-  linked_instance_.emplace(instance_name);
+  std::lock_guard<std::mutex> peer_lock(peer->mutex);
+  if (LinkClock::now() >= latest_start ||
+      (check_incarnation &&
+       !prefill_still_active(
+           instance_name, identity.incarnation, identity.revision))) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(decode_availability_mutex_);
+    if (pending_unlinks_.contains(instance_name) ||
+        observed_epoch != decode_link_epochs_[instance_name]) {
+      return false;
+    }
+    if (peer->ready &&
+        (peer->retire_pending || !peer->ready->same_session(identity))) {
+      unlinked_instances_.emplace(instance_name);
+      // During replacement an unlink may target the incoming session.
+      peer->admitted.reset();
+      observed_epoch = ++decode_link_epochs_[instance_name];
+      if (expected_epoch) {
+        link_flights_.at(instance_name).epoch = observed_epoch;
+      }
+    }
+  }
+  // The start budget only fences new work. Once ranks have started, their
+  // aggregate result owns the session even if a Router has stopped waiting.
+  if (!negotiate_peer(
+          instance_name, identity, *peer, check_incarnation, latest_start)) {
+    return false;
+  }
   {
     std::lock_guard<std::mutex> availability_lock(decode_availability_mutex_);
     // A queued unlink may have published down but not yet acquired the link
@@ -3283,10 +3398,85 @@ bool DisaggPDScheduler::link_instance(const std::string& instance_name,
     // succeeds.
     if (decode_link_epochs_[instance_name] == observed_epoch &&
         !pending_unlinks_.contains(instance_name)) {
+      peer->admitted = peer->ready;
       unlinked_instances_.erase(instance_name);
     }
   }
   return true;
+}
+
+bool DisaggPDScheduler::negotiate_peer(const std::string& name,
+                                       const LinkIdentity& identity,
+                                       PeerLink& peer,
+                                       bool check_incarnation,
+                                       LinkClock::time_point latest_start) {
+  if (peer.ready && !peer.retire_pending &&
+      peer.ready->same_session(identity)) {
+    // A second negotiation could roll back a session already in use.
+    return true;
+  }
+  if (peer.ready) {
+    peer.retire_pending = true;
+    const auto& old = *peer.ready;
+    if (!engine_->unlink_cluster(old.cluster_ids,
+                                 old.addrs,
+                                 old.ports,
+                                 old.dp_size,
+                                 std::max(1, old.kv_split_size))) {
+      LOG(WARNING) << "Cannot replace existing link, peer=" << name;
+      return false;
+    }
+    peer.ready.reset();
+  }
+  if (LinkClock::now() >= latest_start ||
+      (check_incarnation &&
+       !prefill_still_active(name, identity.incarnation, identity.revision))) {
+    return false;
+  }
+  // Legacy registrations omit the split width. Normalize only for topology
+  // negotiation, retaining the published value in the session identity.
+  const int32_t width = std::max(1, identity.kv_split_size);
+  if (!engine_->link_cluster(identity.cluster_ids,
+                             identity.addrs,
+                             identity.ports,
+                             identity.dp_size,
+                             width)) {
+    LOG(ERROR) << "Link instance failed, instance_name: " << name;
+    return false;
+  }
+  // Record transport ownership even if a concurrent registry change rejects
+  // this reply. A replacement must close it before opening the same peer.
+  peer.ready = std::make_shared<const LinkIdentity>(identity);
+  peer.retire_pending = false;
+  LOG(INFO) << "Successfully linked instance, instance_name: " << name
+            << ", prefill_kv_split_size: " << identity.kv_split_size;
+  return !check_incarnation ||
+         prefill_still_active(name, identity.incarnation, identity.revision);
+}
+
+bool DisaggPDScheduler::prefill_still_active(const std::string& name,
+                                             const std::string& incarnation,
+                                             int64_t revision) {
+  std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+  const auto it = active_prefill_incarnations_.find(name);
+  return it != active_prefill_incarnations_.end() &&
+         it->second.incarnation_id == incarnation &&
+         (revision <= 0 || it->second.revision <= revision);
+}
+
+bool DisaggPDScheduler::is_stale_prefill_unlink_locked(
+    const std::string& name,
+    const std::string& incarnation,
+    int64_t revision) const {
+  const auto active = active_prefill_incarnations_.find(name);
+  if (active == active_prefill_incarnations_.end()) {
+    return false;
+  }
+  return (active->second.revision > 0 &&
+          (incarnation.empty() || revision <= 0)) ||
+         (!incarnation.empty() &&
+          active->second.incarnation_id != incarnation) ||
+         (revision > 0 && active->second.revision > revision);
 }
 
 bool DisaggPDScheduler::unlink_instance(
@@ -3298,46 +3488,120 @@ bool DisaggPDScheduler::unlink_instance(
     const int32_t src_kv_split_size,
     const std::string& prefill_incarnation_id,
     int64_t prefill_registration_revision) {
-  // Publish down before any cleanup or unlink_cluster waits for workers; a
-  // slow worker must not block rejection of unscheduled reservations.
-  {
-    std::lock_guard<std::mutex> availability_lock(decode_availability_mutex_);
-    ++decode_link_epochs_[instance_name];
-    unlinked_instances_.emplace(instance_name);
-    ++pending_unlinks_[instance_name];
-  }
-  if (options_.instance_role() == InstanceRole::DECODE ||
-      options_.instance_role() == InstanceRole::MIX) {
-    on_prefill_instance_down(
-        instance_name, prefill_incarnation_id, prefill_registration_revision);
-  }
-
-  std::lock_guard<std::mutex> lock(linked_instances_mutex_);
   // Same normalization as link_instance: proto3's 0 means the peer never
   // declared a width, and the topology it was linked under is 1.
   // unlink_cluster validates src_kv_split_size > 0 exactly like
   // link_cluster, so passing the raw 0 for an undeclared peer would make
   // every unlink of that peer fail -- the linked edges would never close
-  // and linked_instance_ would never release the name.
   const int32_t topology_kv_split_size =
       src_kv_split_size > 0 ? src_kv_split_size : 1;
-  const bool unlinked = engine_->unlink_cluster(
-      cluster_ids, addrs, ports, dp_size, topology_kv_split_size);
+  const LinkIdentity identity{cluster_ids,
+                              addrs,
+                              ports,
+                              dp_size,
+                              topology_kv_split_size,
+                              prefill_incarnation_id,
+                              prefill_registration_revision};
+  PeerLink* peer;
+  uint64_t unlink_epoch;
+  bool was_available;
+  const bool check_prefill = options_.instance_role() == InstanceRole::DECODE ||
+                             options_.instance_role() == InstanceRole::MIX;
+  // Fence the exact generation before publishing down or waiting for workers.
+  {
+    std::scoped_lock lock(received_request_map_mutex_,
+                          decode_availability_mutex_);
+    if (check_prefill &&
+        is_stale_prefill_unlink_locked(instance_name,
+                                       prefill_incarnation_id,
+                                       prefill_registration_revision)) {
+      return true;
+    }
+    peer = &peer_links_[instance_name];
+    // A late unlink must not invalidate requests queued for a replacement.
+    // Keep the registration check below for Decode/Mix, where an active
+    // Prefill registration may need retiring even before transport switches.
+    if (!check_prefill && peer->admitted &&
+        !peer->admitted->same_session(identity)) {
+      return true;
+    }
+    peer->admitted.reset();
+    unlink_epoch = ++decode_link_epochs_[instance_name];
+    was_available = unlinked_instances_.emplace(instance_name).second;
+    ++pending_unlinks_[instance_name];
+  }
+  std::unique_lock<std::mutex> peer_lock(peer->mutex);
+  bool stale = false;
+  bool matches_active_prefill = false;
+  if (check_prefill) {
+    // A replacement may have registered while the unlink waited for its peer.
+    std::lock_guard<std::mutex> lock(received_request_map_mutex_);
+    stale = is_stale_prefill_unlink_locked(
+        instance_name, prefill_incarnation_id, prefill_registration_revision);
+    const auto active = active_prefill_incarnations_.find(instance_name);
+    matches_active_prefill =
+        active != active_prefill_incarnations_.end() &&
+        active->second.incarnation_id == prefill_incarnation_id;
+  }
+  const bool topology_matches =
+      !peer->ready || peer->ready->same_session(identity);
+  // AddNewRequests can register a new incarnation and reserve KV before
+  // LinkInstance replaces the old physical session. Retire that registration
+  // without closing the old session or discarding its cleanup state.
+  const bool retiring_prefill =
+      !stale && check_prefill && !prefill_incarnation_id.empty() &&
+      (topology_matches ||
+       (matches_active_prefill && peer->ready &&
+        peer->ready->incarnation != prefill_incarnation_id));
+  if (retiring_prefill) {
+    on_prefill_instance_down(
+        instance_name, prefill_incarnation_id, prefill_registration_revision);
+  }
+
+  bool unlinked = true;
+  if (!stale && topology_matches) {
+    peer->retire_pending = true;
+    try {
+      unlinked = engine_->unlink_cluster(
+          cluster_ids, addrs, ports, dp_size, topology_kv_split_size);
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "Unlink worker call failed, peer=" << instance_name
+                 << ", error=" << error.what();
+      unlinked = false;
+    }
+    if (unlinked) {
+      peer->ready.reset();
+      peer->retire_pending = false;
+    }
+  }
   {
     std::lock_guard<std::mutex> availability_lock(decode_availability_mutex_);
     auto it = pending_unlinks_.find(instance_name);
     CHECK(it != pending_unlinks_.end());
     if (--it->second == 0) {
       pending_unlinks_.erase(it);
+      // A mismatched topology cannot leave a healthy, unchanged link down.
+      if (!stale && !topology_matches && !retiring_prefill && was_available &&
+          !peer->retire_pending &&
+          decode_link_epochs_[instance_name] == unlink_epoch) {
+        unlinked_instances_.erase(instance_name);
+      }
     }
+  }
+  peer_lock.unlock();
+  if (!stale && topology_matches && check_prefill &&
+      prefill_incarnation_id.empty()) {
+    on_prefill_instance_down(
+        instance_name, prefill_incarnation_id, prefill_registration_revision);
   }
   if (!unlinked) {
     LOG(ERROR) << "Unlink instance failed, instance_name: " << instance_name;
     return false;
   }
-  LOG(INFO) << "Successfully unlinked instance, instance_name: "
-            << instance_name;
-  linked_instance_.erase(instance_name);
+  if (!stale && topology_matches) {
+    LOG(INFO) << "Successfully unlinked instance, instance_name: "
+              << instance_name;
+  }
   return true;
 }
 
@@ -3373,8 +3637,14 @@ void DisaggPDScheduler::on_prefill_instance_down(
       const bool matches_active =
           active_it != active_prefill_incarnations_.end() &&
           active_it->second.incarnation_id == incarnation_id;
+      if (matches_active && revision > 0 &&
+          active_it->second.revision > revision) {
+        return;
+      }
       retired_prefill_incarnations_[prefill_incarnation_key(
           instance_name, incarnation_id)] = now + kCancellationTombstoneTtl;
+      const bool reclaim_legacy =
+          matches_active || active_it == active_prefill_incarnations_.end();
       if (matches_active) {
         active_prefill_incarnations_.erase(active_it);
       }
@@ -3384,8 +3654,7 @@ void DisaggPDScheduler::on_prefill_instance_down(
           /*exclude_incarnation_id=*/std::nullopt,
           now,
           /*tombstone_reservations=*/true,
-          /*reclaim_empty_incarnation=*/matches_active ||
-              active_it == active_prefill_incarnations_.end(),
+          /*reclaim_empty_incarnation=*/reclaim_legacy,
           &to_reset,
           &to_release_admission);
     } else if (active_it != active_prefill_incarnations_.end() &&

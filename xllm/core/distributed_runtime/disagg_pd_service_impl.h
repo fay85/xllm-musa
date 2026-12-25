@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -45,6 +46,9 @@ class DisaggPDServiceImpl {
   virtual void decode_recv_first_generation(
       const proto::DisaggGenerationsRequests* request,
       proto::Status* response);
+
+  void link_instance_async(const proto::InstanceClusterInfo& request,
+                           std::function<void(bool)> complete);
 
   virtual void link_instance(const proto::InstanceClusterInfo* request,
                              proto::Status* response);

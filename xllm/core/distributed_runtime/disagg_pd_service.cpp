@@ -69,8 +69,11 @@ void DisaggPDService::LinkInstance(
     const proto::InstanceClusterInfo* request,
     proto::Status* response,
     ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  disagg_pd_service_impl_->link_instance(request, response);
+  disagg_pd_service_impl_->link_instance_async(
+      *request, [response, done](bool ok) {
+        brpc::ClosureGuard done_guard(done);
+        response->set_ok(ok);
+      });
 }
 
 void DisaggPDService::UnlinkInstance(

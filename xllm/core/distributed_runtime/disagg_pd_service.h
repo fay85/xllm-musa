@@ -39,7 +39,7 @@ class DisaggPDService : public proto::DisaggPDService {
                        proto::Status* response,
                        ::google::protobuf::Closure* done) override;
 
-  // for decode recv multiple tokens from prefill
+  // Complete the RPC only after the physical link result is known. from prefill
   void LinkInstance(::google::protobuf::RpcController* controller,
                     const proto::InstanceClusterInfo* request,
                     proto::Status* response,

@@ -194,11 +194,14 @@ class FakeEngine final : public Engine {
     return true;
   }
 
+  int unlink_cluster_calls = 0;
+
   bool unlink_cluster(const std::vector<uint64_t>& /*cluster_ids*/,
                       const std::vector<std::string>& /*addrs*/,
                       const std::vector<uint16_t>& /*ports*/,
                       int32_t /*src_dp_size*/,
                       int32_t /*src_kv_split_size*/) override {
+    ++unlink_cluster_calls;
     return true;
   }
 
@@ -1171,6 +1174,14 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   impl.unlink_instance(&link_req, &unlink_resp);
   EXPECT_TRUE(unlink_resp.ok());
   EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 0u);
+  EXPECT_EQ(engine.unlink_cluster_calls, 0);
+
+  // A later handshake must still retire the physical session for inc-3.
+  link_req.set_incarnation_id("inc-5");
+  link_req.set_registration_revision(50);
+  impl.link_instance(&link_req, &link_resp);
+  EXPECT_TRUE(link_resp.ok());
+  EXPECT_EQ(engine.unlink_cluster_calls, 1);
 }
 
 }  // namespace xllm

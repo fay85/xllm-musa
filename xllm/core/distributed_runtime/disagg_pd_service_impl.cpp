@@ -690,35 +690,16 @@ void DisaggPDServiceImpl::decode_recv_first_generation(
   response->set_ok(true);
 }
 
+void DisaggPDServiceImpl::link_instance_async(
+    const proto::InstanceClusterInfo& request,
+    std::function<void(bool)> complete) {
+  scheduler_->link_instance_async(request, std::move(complete));
+}
+
 void DisaggPDServiceImpl::link_instance(
     const proto::InstanceClusterInfo* request,
     proto::Status* response) {
-  // Extract parameters from proto request
-  std::vector<uint64_t> cluster_ids(request->cluster_ids().begin(),
-                                    request->cluster_ids().end());
-  std::vector<std::string> addrs(request->addrs().begin(),
-                                 request->addrs().end());
-  std::vector<uint16_t> ports(request->ports().begin(), request->ports().end());
-  int32_t dp_size = request->dp_size();
-  int32_t kv_split_size = request->kv_split_size();
-
-  // Call scheduler's link_instance method
-  bool success = scheduler_->link_instance(request->instance_name(),
-                                           cluster_ids,
-                                           addrs,
-                                           ports,
-                                           dp_size,
-                                           kv_split_size,
-                                           request->incarnation_id(),
-                                           request->registration_revision());
-
-  if (!success) {
-    LOG(ERROR) << "Failed to link instance: " << request->instance_name();
-    response->set_ok(false);
-    return;
-  }
-
-  response->set_ok(true);
+  response->set_ok(scheduler_->link_instance(*request));
 }
 
 void DisaggPDServiceImpl::unlink_instance(

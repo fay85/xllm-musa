@@ -20,9 +20,11 @@ limitations under the License.
 #include <brpc/channel.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -177,6 +179,11 @@ class DisaggPDScheduler : public ContinuousScheduler {
   void get_latency_metrics(std::vector<int64_t>& ttft,
                            std::vector<int64_t>& tbt) override;
 
+  // Concurrent identical RPCs share one physical handshake and result.
+  void link_instance_async(const proto::InstanceClusterInfo& request,
+                           std::function<void(bool)> complete);
+  bool link_instance(const proto::InstanceClusterInfo& request,
+                     std::optional<uint64_t> expected_epoch = std::nullopt);
   bool link_instance(const std::string& instance_name,
                      const std::vector<uint64_t>& cluster_ids,
                      const std::vector<std::string>& addrs,
@@ -500,11 +507,63 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::vector<int64_t> recent_tbt_;
   std::mutex latency_metrics_mutex_;
 
-  // Lock for multi-threaded read-write linked instances
-  std::mutex linked_instances_mutex_;
-  std::unordered_set<std::string> linked_instance_;
-  // Kept separate from linked_instances_mutex_: unlink_cluster waits for
-  // workers, but queue admission must observe the down event immediately.
+  struct LinkIdentity {
+    std::vector<uint64_t> cluster_ids;
+    std::vector<std::string> addrs;
+    std::vector<uint16_t> ports;
+    int32_t dp_size;
+    int32_t kv_split_size;
+    std::string incarnation;
+    int64_t revision;
+    // Updating an etcd revision alone does not change the physical session.
+    bool same_session(const LinkIdentity& other) const {
+      return cluster_ids == other.cluster_ids && addrs == other.addrs &&
+             ports == other.ports && dp_size == other.dp_size &&
+             (kv_split_size > 0 ? kv_split_size : 1) ==
+                 (other.kv_split_size > 0 ? other.kv_split_size : 1) &&
+             incarnation == other.incarnation;
+    }
+  };
+  struct PeerLink {
+    std::mutex mutex;
+    std::shared_ptr<const LinkIdentity> ready;
+    // Protected by decode_availability_mutex_. Only an admitted session can
+    // prove an unlink stale before we wait for the peer's transport lock.
+    std::shared_ptr<const LinkIdentity> admitted;
+    bool retire_pending = false;
+  };
+  using LinkClock = std::chrono::steady_clock;
+  struct LinkFlight {
+    std::string identity;
+    uint64_t epoch;
+    // Joining a flight must not extend its original admission window.
+    LinkClock::time_point latest_start;
+    std::vector<std::function<void(bool)>> waiters;
+  };
+
+  void run_link(const proto::InstanceClusterInfo& request, uint64_t epoch);
+  bool link_peer(const std::string& name,
+                 LinkIdentity identity,
+                 std::optional<uint64_t> expected_epoch);
+  // Caller holds peer.mutex across negotiation and the post-I/O identity check.
+  bool negotiate_peer(const std::string& name,
+                      const LinkIdentity& identity,
+                      PeerLink& peer,
+                      bool check_incarnation,
+                      LinkClock::time_point latest_start);
+  bool prefill_still_active(const std::string& name,
+                            const std::string& incarnation,
+                            int64_t revision);
+  // Caller holds received_request_map_mutex_ to compare against registration.
+  bool is_stale_prefill_unlink_locked(const std::string& name,
+                                      const std::string& incarnation,
+                                      int64_t revision) const;
+  // Availability protects admission and the peer index. Only the peer mutex
+  // spans worker I/O, so unlink can publish DOWN before it waits.
+  std::unordered_map<std::string, PeerLink> peer_links_;
+  std::unordered_map<std::string, LinkFlight> link_flights_;
+  std::once_flag link_workers_init_;
+  std::unique_ptr<MPMCThreadPool> link_workers_;
   std::mutex decode_availability_mutex_;
   std::unordered_map<std::string, uint64_t> decode_link_epochs_;
   std::unordered_set<std::string> unlinked_instances_;

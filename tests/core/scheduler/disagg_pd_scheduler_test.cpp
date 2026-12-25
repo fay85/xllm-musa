@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <brpc/closure_guard.h>
 #include <brpc/server.h>
+#include <folly/ScopeGuard.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
@@ -173,6 +174,8 @@ class FakeEngine : public Engine {
   std::function<ForwardOutput(std::vector<Batch>&)> forward;
   std::function<void(std::vector<Batch>&)> complete_forward;
   std::function<void()> on_link_cluster;
+  std::function<void()> on_unlink_cluster;
+  bool link_result = true;
 
   ForwardOutput step(std::vector<Batch>& batch) override {
     if (forward) {
@@ -220,7 +223,7 @@ class FakeEngine : public Engine {
     if (on_link_cluster) {
       on_link_cluster();
     }
-    return true;
+    return link_result;
   }
 
   bool unlink_cluster(const std::vector<uint64_t>& /*cluster_ids*/,
@@ -228,6 +231,9 @@ class FakeEngine : public Engine {
                       const std::vector<uint16_t>& /*ports*/,
                       int32_t /*src_dp_size*/,
                       int32_t /*src_kv_split_size*/) override {
+    if (on_unlink_cluster) {
+      on_unlink_cluster();
+    }
     return true;
   }
 
@@ -1015,6 +1021,234 @@ TEST(DisaggPDSchedulerTest, RelinkedDecodeRetainsOldEpochRejection) {
   EXPECT_TRUE(std::any_of(batches.begin(),
                           batches.end(),
                           [](const Batch& batch) { return !batch.empty(); }));
+}
+
+TEST(DisaggPDSchedulerTest, LinkRpcCoalescesAndAllowsOtherPeers) {
+  FakeEngine engine(16, 2);
+  std::atomic<int> calls{0};
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  engine.on_link_cluster = [&] {
+    if (++calls == 1) {
+      entered.set_value();
+      released.wait_for(std::chrono::seconds(10));
+    }
+  };
+  FakeEngine second_engine(16, 2);
+  std::atomic<int> second_calls{0};
+  second_engine.on_link_cluster = [&] { ++second_calls; };
+  TestDisaggPDScheduler second_decode(&second_engine, make_options());
+  TestDisaggPDScheduler scheduler(&engine, make_options());
+  auto release_on_exit = folly::makeGuard([&] { release.set_value(); });
+  proto::InstanceClusterInfo req;
+  req.set_instance_name("peer");
+  req.set_incarnation_id("one");
+  req.set_dp_size(1);
+  auto send = [&](TestDisaggPDScheduler& target) {
+    auto done = std::make_shared<std::promise<bool>>();
+    auto result = done->get_future();
+    target.link_instance_async(req, [done](bool ok) { done->set_value(ok); });
+    return result;
+  };
+  auto submit = [&] { return send(scheduler); };
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  auto first = submit();
+  ASSERT_EQ(entered.get_future().wait_until(limit), std::future_status::ready);
+  auto duplicate = submit();
+  std::vector<std::future<bool>> waiters;
+  for (int i = 2; i < 64; ++i) {
+    waiters.push_back(submit());
+  }
+  auto overflow = submit();
+  EXPECT_EQ(overflow.wait_for(std::chrono::seconds(0)),
+            std::future_status::ready);
+  EXPECT_FALSE(overflow.get());
+  EXPECT_EQ(first.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  EXPECT_EQ(duplicate.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  // Six Routers can retry the same Prefill on a different Decode while the
+  // first Decode still waits for its rank group. Each Decode negotiates once.
+  std::vector<std::future<bool>> other_decode;
+  for (int router = 0; router < 6; ++router) {
+    other_decode.push_back(send(second_decode));
+  }
+  for (auto& reply : other_decode) {
+    ASSERT_EQ(reply.wait_until(limit), std::future_status::ready);
+    EXPECT_TRUE(reply.get());
+  }
+  EXPECT_EQ(second_calls.load(), 1);
+  EXPECT_EQ(calls.load(), 1);
+  req.set_instance_name("other");
+  auto other = submit();
+  ASSERT_EQ(other.wait_until(limit), std::future_status::ready);
+  release_on_exit.dismiss();
+  release.set_value();
+  EXPECT_TRUE(other.get());
+  EXPECT_TRUE(first.get());
+  EXPECT_TRUE(duplicate.get());
+  for (auto& waiter : waiters) {
+    EXPECT_TRUE(waiter.get());
+  }
+  req.set_instance_name("peer");
+  EXPECT_TRUE(submit().get());
+  EXPECT_EQ(calls.load(), 2);
+  req.add_ports(9000);
+  EXPECT_TRUE(submit().get());
+  req.set_incarnation_id("two");
+  EXPECT_TRUE(submit().get());
+  EXPECT_EQ(calls.load(), 4);
+  ASSERT_TRUE(
+      scheduler.unlink_instance("peer", {}, {}, {9000}, 1, 1, "two", 0));
+  EXPECT_TRUE(submit().get());
+  EXPECT_EQ(calls.load(), 5);
+}
+
+TEST(DisaggPDSchedulerTest, LinkFailureIsRetryableAndRetiredPeerCannotRelink) {
+  FakeEngine engine(16, 2);
+  auto options = make_options();
+  options.instance_role(InstanceRole::DECODE);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  int calls = 0;
+  engine.on_link_cluster = [&] { ++calls; };
+  engine.link_result = false;
+  EXPECT_FALSE(scheduler.link_instance("p", {}, {}, {}, 1, 1, "old", 10));
+  engine.link_result = true;
+  EXPECT_TRUE(scheduler.link_instance("p", {}, {}, {}, 1, 1, "old", 10));
+  EXPECT_TRUE(scheduler.link_instance("p", {}, {}, {}, 1, 1, "new", 20));
+  EXPECT_FALSE(scheduler.link_instance("p", {}, {}, {}, 1, 1, "old", 10));
+  EXPECT_EQ(calls, 3);
+}
+
+TEST(DisaggPDSchedulerTest, StalePrefillLinkDoesNotEnterPhysicalHandshake) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  auto options = make_options();
+  options.instance_role(InstanceRole::DECODE);
+  options.disable_log_stats(true);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  int physical_links = 0;
+  engine.on_link_cluster = [&] { ++physical_links; };
+
+  auto link = [&](const std::string& incarnation, int64_t revision) {
+    return scheduler.link_instance("prefill",
+                                   /*cluster_ids=*/{},
+                                   /*addrs=*/{},
+                                   /*ports=*/{},
+                                   /*dp_size=*/1,
+                                   /*src_kv_split_size=*/1,
+                                   incarnation,
+                                   revision);
+  };
+
+  ASSERT_TRUE(link("new-prefill", 11));
+  EXPECT_FALSE(link("old-prefill", 10));
+  EXPECT_FALSE(link("new-prefill", 10));
+  EXPECT_EQ(physical_links, 1);
+}
+
+TEST(DisaggPDSchedulerTest, NewRevisionReusesEstablishedRankGroup) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  auto options = make_options();
+  options.instance_role(InstanceRole::DECODE);
+  options.disable_log_stats(true);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  int32_t links = 0;
+  engine.on_link_cluster = [&] { ++links; };
+
+  auto link = [&](int64_t revision) {
+    return scheduler.link_instance("prefill",
+                                   /*cluster_ids=*/{},
+                                   /*addrs=*/{},
+                                   /*ports=*/{},
+                                   /*dp_size=*/1,
+                                   /*src_kv_split_size=*/1,
+                                   "same-session",
+                                   revision);
+  };
+  ASSERT_TRUE(link(11));
+  engine.link_result = false;
+  EXPECT_TRUE(link(12));
+  EXPECT_EQ(links, 1);
+}
+
+TEST(DisaggPDSchedulerTest, StalePrefillUnlinkKeepsCurrentLink) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  auto options = make_options();
+  options.instance_role(InstanceRole::DECODE);
+  options.disable_log_stats(true);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  int32_t unlinks = 0;
+  engine.on_unlink_cluster = [&] { ++unlinks; };
+
+  auto unlink = [&](const std::string& incarnation, int64_t revision) {
+    return scheduler.unlink_instance("prefill",
+                                     /*cluster_ids=*/{},
+                                     /*addrs=*/{},
+                                     /*ports=*/{},
+                                     /*dp_size=*/1,
+                                     /*src_kv_split_size=*/1,
+                                     incarnation,
+                                     revision);
+  };
+  ASSERT_TRUE(scheduler.link_instance("prefill",
+                                      /*cluster_ids=*/{},
+                                      /*addrs=*/{},
+                                      /*ports=*/{},
+                                      /*dp_size=*/1,
+                                      /*src_kv_split_size=*/1,
+                                      "current",
+                                      /*prefill_registration_revision=*/11));
+  EXPECT_TRUE(unlink("previous", 10));
+  EXPECT_TRUE(unlink("current", 10));
+  EXPECT_TRUE(unlink("", 0));
+  EXPECT_TRUE(unlink("current", 0));
+  EXPECT_TRUE(scheduler.unlink_instance(
+      "prefill", {}, {"other-address"}, {}, 1, 1, "current", 11));
+  EXPECT_EQ(unlinks, 0);
+  EXPECT_TRUE(unlink("current", 11));
+  EXPECT_EQ(unlinks, 1);
+}
+
+TEST(DisaggPDSchedulerTest, StaleDecodeUnlinksPreserveQueuedReplacement) {
+  FakeEngine engine(/*num_blocks=*/16, /*block_size=*/2);
+  auto options = make_options();
+  options.disable_log_stats(true);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  std::atomic<int> unlinks{0};
+  engine.on_unlink_cluster = [&] { ++unlinks; };
+  ASSERT_TRUE(scheduler.link_instance("decode-1", {}, {}, {9000}, 1, 1));
+  ASSERT_TRUE(scheduler.link_instance("decode-1", {}, {}, {9001}, 1, 1));
+  ASSERT_EQ(unlinks.load(), 1);
+
+  auto queued = make_request({21, 22}, "replacement");
+  queued->state().decode_address = "decode-1";
+  queued->state().pd_reservation_id = "replacement";
+  queued->state().decode_link_epoch = 1;
+  queued->state().output_func = [](const RequestOutput&) { return true; };
+  scheduler.admit_prefill(queued);
+
+  // Both delayed notifications describe the retired port. Neither may
+  // advance the replacement's epoch or leave it unavailable.
+  std::barrier start(2);
+  auto unlink_old = [&] {
+    start.arrive_and_wait();
+    return scheduler.unlink_instance("decode-1", {}, {}, {9000}, 1, 1);
+  };
+  auto other = std::async(std::launch::async, unlink_old);
+  EXPECT_TRUE(unlink_old());
+  EXPECT_TRUE(other.get());
+  EXPECT_EQ(unlinks.load(), 1);
+
+  const auto batches = scheduler.prepare();
+  scheduler.wait_responses();
+  EXPECT_FALSE(queued->has_terminal_outcome());
+  EXPECT_EQ(scheduler.running_requests().size(), 1u);
+  EXPECT_TRUE(std::any_of(batches.begin(),
+                          batches.end(),
+                          [](const Batch& batch) { return !batch.empty(); }));
+  EXPECT_TRUE(scheduler.unlink_instance("decode-1", {}, {}, {9001}, 1, 1));
+  EXPECT_EQ(unlinks.load(), 2);
 }
 
 TEST(DisaggPDSchedulerTest, LinkBeforePendingUnlinkKeepsDecodeDown) {
