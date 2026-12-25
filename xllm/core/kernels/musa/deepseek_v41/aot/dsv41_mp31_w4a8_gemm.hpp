@@ -704,8 +704,14 @@ struct Mp31MixedDtypeMoeGEMMS4FP8 {
           448.0f,
           fmaxf(-448.0f,
                 (g3 * __frcp_rn(1.0f + exp2f(g3 * kNegLog2E))) * u3 * inv_s));
-      const uint32_t packed4 = static_cast<uint32_t>(
-          __musa_cvt_float4_to_fp8x4(f4, __MT_SATFINITE, __MT_E4M3));
+      const float2 p0 = make_float2(f4.x, f4.y);
+      const float2 p1 = make_float2(f4.z, f4.w);
+      const uint32_t packed4 =
+          static_cast<uint32_t>(
+              __musa_cvt_float2_to_fp8x2(p0, __MT_SATFINITE, __MT_E4M3)) |
+          (static_cast<uint32_t>(
+               __musa_cvt_float2_to_fp8x2(p1, __MT_SATFINITE, __MT_E4M3))
+           << 16);
       row_ptr[0] = static_cast<uint8_t>(packed4 & 0xFFu);
       row_ptr[8] = static_cast<uint8_t>((packed4 >> 8) & 0xFFu);
       row_ptr[16] = static_cast<uint8_t>((packed4 >> 16) & 0xFFu);
@@ -761,8 +767,14 @@ struct Mp31MixedDtypeMoeGEMMS4FP8 {
             448.0f,
             fmaxf(-448.0f,
                   (g3 * __frcp_rn(1.0f + exp2f(g3 * kNegLog2E))) * u3 * inv_s));
-        const uint32_t packed4 = static_cast<uint32_t>(
-            __musa_cvt_float4_to_fp8x4(f4, __MT_SATFINITE, __MT_E4M3));
+        const float2 p0 = make_float2(f4.x, f4.y);
+        const float2 p1 = make_float2(f4.z, f4.w);
+        const uint32_t packed4 =
+            static_cast<uint32_t>(
+                __musa_cvt_float2_to_fp8x2(p0, __MT_SATFINITE, __MT_E4M3)) |
+            (static_cast<uint32_t>(
+                 __musa_cvt_float2_to_fp8x2(p1, __MT_SATFINITE, __MT_E4M3))
+             << 16);
         const int off = grp * 32;
         row_ptr[off + 0] = static_cast<uint8_t>(packed4 & 0xFFu);
         row_ptr[off + 8] = static_cast<uint8_t>((packed4 >> 8) & 0xFFu);

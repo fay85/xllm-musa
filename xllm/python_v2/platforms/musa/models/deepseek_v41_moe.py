@@ -37,6 +37,9 @@ from xllm.python_v2.platforms.musa.models.deepseek_v41_attention import dequanti
 from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
     BLOCK_SCALE,
     DeepseekV41Config,
+    default_sqmma_max_m,
+    parse_bool_env,
+    parse_positive_int_env,
 )
 from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
@@ -154,6 +157,8 @@ class DeepseekV41MoE(nn.Module):
     _w9w_zero_sync_prefill_max_rows: int = 3072
     _fuse_fp8_gate_ag: bool = False
     _mk_pf_fp8_dense: bool = False
+    _decode_fp8_shared: bool = False
+    _decode_fp8_shared_min_m: int = 61
     _fused_w4a8_ar_mhc: bool = False
     _fused_w4a8_ar_max_m: int = 0
     _shared_overlap: bool = False
@@ -267,6 +272,21 @@ class DeepseekV41MoE(nn.Module):
         self._shared_overlap = self._shared_max_rows > 0
         self.register_buffer("_shared_w13_local", None, persistent=False)
         self.register_buffer("_shared_w2_local", None, persistent=False)
+        self.register_buffer("_shared_w13_tp8_fp8_t", None, persistent=False)
+        self.register_buffer("_shared_w13_tp8_col_scale", None, persistent=False)
+        self.register_buffer("_shared_w2_tp8_fp8_t", None, persistent=False)
+        self.register_buffer("_shared_w2_tp8_col_scale", None, persistent=False)
+        self._decode_fp8_shared = (
+            parse_bool_env("XLLM_DSV41_DECODE_FP8_SHARED", True)
+            and device.type == "musa"
+            and eager_shared_bf16
+            and self._shared_max_rows > 0
+            and (intermediate // cfg.ep_size) % 16 == 0
+            and hidden % 16 == 0
+        )
+        self._decode_fp8_shared_min_m = parse_positive_int_env(
+            "XLLM_DSV41_DECODE_FP8_SHARED_MIN_M", default_sqmma_max_m(device) + 1
+        )
         self.register_buffer("_shared_gu_fp8_t", None, persistent=False)
         self.register_buffer("_shared_gu_col_scale", None, persistent=False)
         self.register_buffer("_shared_dn_fp8_t", None, persistent=False)
@@ -445,6 +465,60 @@ class DeepseekV41MoE(nn.Module):
         up = self.shared_w3.narrow(0, start, width)
         self._shared_w13_local = torch.cat((gate, up))
         self._shared_w2_local = self.shared_w2.narrow(1, start, width).contiguous()
+        if (
+            self._decode_fp8_shared
+            and self._has_rowwise_fp8_pad16
+            and self._has_swiglu_rowwise_fp8_pad16
+        ):
+            def _quant_t(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                wf = w_bf16.float()
+                sc = (wf.abs().amax(dim=1, keepdim=True) / 448.0).clamp_min(1.0e-12)
+                q = (wf / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+                return q.t(), sc.t().contiguous()
+
+            self._shared_w13_tp8_fp8_t, self._shared_w13_tp8_col_scale = _quant_t(self._shared_w13_local)
+            self._shared_w2_tp8_fp8_t, self._shared_w2_tp8_col_scale = _quant_t(self._shared_w2_local)
+            if "DECODE_FP8_SHARED_READY" not in _LOGGED_OVERLAP_MARKERS:
+                _LOGGED_OVERLAP_MARKERS.add("DECODE_FP8_SHARED_READY")
+                logger.info(
+                    f"V41_PY_DECODE_FP8_SHARED_READY layer={self.layer_id} min_m={self._decode_fp8_shared_min_m}"
+                )
+
+    def _run_shared_tp8(self, hidden: torch.Tensor) -> torch.Tensor:
+        rows = hidden.size(0)
+        if (
+            self._decode_fp8_shared
+            and self._shared_w13_tp8_fp8_t is not None
+            and self._shared_w2_tp8_fp8_t is not None
+            and rows > 0
+            and rows >= self._decode_fp8_shared_min_m
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+        ):
+            xf, xs = ops.deepseek_v41_mk_bf16_to_rowwise_fp8_pad16(hidden)
+            gu = torch._scaled_mm(
+                xf,
+                self._shared_w13_tp8_fp8_t,
+                scale_a=xs,
+                scale_b=self._shared_w13_tp8_col_scale,
+                out_dtype=torch.bfloat16,
+            )
+            af, asc = ops.deepseek_v41_mk_swiglu_rowwise_fp8_pad16(gu, rows, self.swiglu_limit)
+            out = torch._scaled_mm(
+                af,
+                self._shared_w2_tp8_fp8_t,
+                scale_a=asc,
+                scale_b=self._shared_w2_tp8_col_scale,
+                out_dtype=torch.bfloat16,
+            )[:rows]
+            if "DECODE_FP8_SHARED" not in _LOGGED_OVERLAP_MARKERS:
+                _LOGGED_OVERLAP_MARKERS.add("DECODE_FP8_SHARED")
+                logger.info(f"V41_PY_DECODE_FP8_SHARED_ACTIVE rows={rows}")
+            return out
+        assert self._shared_w13_local is not None and self._shared_w2_local is not None
+        return ops.deepseek_v41_shared_wmma(
+            hidden, self._shared_w13_local, self._shared_w2_local, self.swiglu_limit
+        )
 
     def _enable_shared_rowwise_fp8(self) -> None:
         if self.shared_w1.numel() == 0 or self.shared_w3.numel() == 0 or self.shared_w2.numel() == 0:
@@ -1062,9 +1136,7 @@ class DeepseekV41MoE(nn.Module):
                 side_stream.wait_event(fork_ev)
                 hidden.record_stream(side_stream)
                 with torch.musa.stream(side_stream):
-                    shared_local = ops.deepseek_v41_shared_wmma(
-                        hidden, self._shared_w13_local, self._shared_w2_local, self.swiglu_limit
-                    )
+                    shared_local = self._run_shared_tp8(hidden)
                 join_ev.record(side_stream)
                 join_stream = (main_stream, join_ev)
                 if "W5U_SHARED_OVERLAP" not in _LOGGED_OVERLAP_MARKERS:
@@ -1081,9 +1153,7 @@ class DeepseekV41MoE(nn.Module):
                     shared_local.record_stream(main_stream)
                 join_stream = None
         if shared_local is None:
-            shared_local = ops.deepseek_v41_shared_wmma(
-                hidden, self._shared_w13_local, self._shared_w2_local, self.swiglu_limit
-            )
+            shared_local = self._run_shared_tp8(hidden)
         if before_ar_join is not None:
             before_ar_join()
         return fused_w4a8_combine_ar_mhc(

@@ -2244,6 +2244,217 @@ def test_active_unified_capacities_include_fine_c4_buckets(monkeypatch: pytest.M
     assert Dsv41Q6Graphs(supported_device=True).max_entries == 256
 
 
+def test_decode_fp8_env_parsing_boundaries_and_q6_max_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import Dsv41Q6Graphs
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
+        default_sqmma_max_m,
+        parse_bool_env,
+        parse_positive_int_env,
+    )
+
+    monkeypatch.setenv("XLLM_DSV41_TEST_BOOL", "true")
+    assert parse_bool_env("XLLM_DSV41_TEST_BOOL", False) is True
+    monkeypatch.setenv("XLLM_DSV41_TEST_BOOL", "off")
+    assert parse_bool_env("XLLM_DSV41_TEST_BOOL", True) is False
+    monkeypatch.setenv("XLLM_DSV41_TEST_BOOL", "invalid")
+    assert parse_bool_env("XLLM_DSV41_TEST_BOOL", True) is True
+
+    monkeypatch.setenv("XLLM_DSV41_TEST_INT", "")
+    assert parse_positive_int_env("XLLM_DSV41_TEST_INT", 61) == 61
+    monkeypatch.setenv("XLLM_DSV41_TEST_INT", "abc")
+    assert parse_positive_int_env("XLLM_DSV41_TEST_INT", 61) == 61
+    monkeypatch.setenv("XLLM_DSV41_TEST_INT", "0")
+    assert parse_positive_int_env("XLLM_DSV41_TEST_INT", 61) == 61
+    monkeypatch.setenv("XLLM_DSV41_TEST_INT", "-5")
+    assert parse_positive_int_env("XLLM_DSV41_TEST_INT", 61) == 61
+    monkeypatch.setenv("XLLM_DSV41_TEST_INT", "72")
+    assert parse_positive_int_env("XLLM_DSV41_TEST_INT", 61) == 72
+
+    assert default_sqmma_max_m(torch.device("cpu")) == 48
+
+    monkeypatch.setenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", ",".join(str(i) for i in range(1, 33)))
+    monkeypatch.delenv("XLLM_DSV41_PRECAPTURE_DP1_CAPS", raising=False)
+    assert Dsv41Q6Graphs(supported_device=True).max_entries >= 337
+    # R2-F4: align bucket parsing with profile_manager.cpp (space/tab + break on invalid token).
+    monkeypatch.setenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", " ".join(str(i) for i in range(1, 33)))
+    assert Dsv41Q6Graphs(supported_device=True).max_entries >= 337
+    monkeypatch.setenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", "1\t16\t32")
+    assert Dsv41Q6Graphs(supported_device=True).max_entries == 384
+    monkeypatch.setenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", "1,foo,32")
+    assert Dsv41Q6Graphs(supported_device=True).max_entries == 256
+    monkeypatch.setenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", "1, 12abc, 32")
+    assert Dsv41Q6Graphs(supported_device=True).max_entries == 256
+    monkeypatch.delenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", raising=False)
+    assert Dsv41Q6Graphs(supported_device=True).max_entries == 256
+
+
+def test_decode_fp8_lm_head_and_attention_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.models import deepseek_v41_attention as attn_mod
+    from xllm.python_v2.platforms.musa.models.deepseek_v41 import DeepseekV41ForCausalLM
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_attention import DeepseekV41Attention
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_config import DeepseekV41Config
+
+    # F7/R2-F3: verify real project_local_lm_head(allow_fp8=False) uses F.linear
+    # even when rows >= min_m and FP8 ops exist.
+    model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
+    model.cfg = SimpleNamespace(tp_size=1)
+    model._decode_fp8_lm_head = True
+    model._lm_head_fp8_t = torch.zeros((16, 16), dtype=torch.float8_e4m3fn)
+    model._lm_head_col_scale = torch.ones((1, 16), dtype=torch.float32)
+    model._decode_fp8_lm_head_min_m = 61
+    model.lm_head = SimpleNamespace(weight=torch.zeros((16, 16), dtype=torch.bfloat16))
+    fp8_calls = 0
+    linear_calls = 0
+
+    def fail_fp8(_x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal fp8_calls
+        fp8_calls += 1
+        raise AssertionError("FP8 quant must not run when allow_fp8=False or rows=0")
+
+    def spy_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        nonlocal linear_calls
+        linear_calls += 1
+        return torch.zeros((x.shape[0], w.shape[0]), dtype=torch.bfloat16)
+
+    fake_musa_hidden = SimpleNamespace(
+        size=lambda d: 64 if d == 0 else 16,
+        shape=(64, 16),
+        device=SimpleNamespace(type="musa"),
+        dtype=torch.bfloat16,
+    )
+    monkeypatch.setattr(torch.nn.functional, "linear", spy_linear)
+    monkeypatch.setattr(
+        torch.ops.xllm_ops,
+        "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16",
+        fail_fp8,
+        raising=False,
+    )
+    out = DeepseekV41ForCausalLM.project_local_lm_head(model, fake_musa_hidden, allow_fp8=False)  # type: ignore[arg-type]
+    assert out.shape == (64, 16)
+    assert linear_calls == 1 and fp8_calls == 0
+
+    # F8: rows=0 must bypass FP8 even when allow_fp8=True and min_m=1.
+    model._decode_fp8_lm_head_min_m = 1
+    out_zero = DeepseekV41ForCausalLM.project_local_lm_head(model, torch.zeros((0, 16), dtype=torch.bfloat16))
+    assert out_zero.shape == (0, 16)
+    assert fp8_calls == 0
+
+    # compute_logits defaults to allow_fp8=False -> hits F.linear, never FP8.
+    linear_calls = 0
+    logits_out = model.compute_logits(fake_musa_hidden, None)  # type: ignore[arg-type]
+    assert logits_out.shape == (64, 16)
+    assert linear_calls == 1 and fp8_calls == 0
+
+    # R3-F1: positive control verifying allow_fp8=True hits FP8 quant + _scaled_mm.
+    model._decode_fp8_lm_head_min_m = 61
+    model._decode_fp8_lm_head_logged = False
+    scaled_mm_calls = 0
+
+    def spy_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal fp8_calls
+        fp8_calls += 1
+        assert x is fake_musa_hidden
+        return (
+            torch.zeros((64, 16), dtype=torch.float8_e4m3fn),
+            torch.ones((64, 1), dtype=torch.float32),
+        )
+
+    def spy_scaled_mm(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        scale_a: torch.Tensor,
+        scale_b: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        nonlocal scaled_mm_calls
+        scaled_mm_calls += 1
+        assert a.dtype == torch.float8_e4m3fn and b is model._lm_head_fp8_t
+        assert scale_a.shape == (64, 1) and scale_b is model._lm_head_col_scale
+        assert out_dtype == torch.bfloat16
+        return torch.zeros((64, 16), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(
+        torch.ops.xllm_ops,
+        "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16",
+        spy_fp8,
+        raising=False,
+    )
+    monkeypatch.setattr(torch, "_scaled_mm", spy_scaled_mm)
+    linear_calls = 0
+    fp8_out = DeepseekV41ForCausalLM.project_local_lm_head(model, fake_musa_hidden, allow_fp8=True)  # type: ignore[arg-type]
+    assert fp8_out.shape == (64, 16)
+    assert fp8_calls == 1 and scaled_mm_calls == 1 and linear_calls == 0
+
+    fp8_calls = 0
+    scaled_mm_calls = 0
+    logits_fp8_out = model.compute_logits(fake_musa_hidden, None, allow_fp8=True)  # type: ignore[arg-type]
+    assert logits_fp8_out.shape == (64, 16)
+    assert fp8_calls == 1 and scaled_mm_calls == 1 and linear_calls == 0
+
+    # F10/R2-F3: test DeepseekV41Attention guards on a fake MUSA device so
+    # device.type == "musa" does NOT short-circuit.
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: orig_empty(*a, **{**k, "device": "cpu"}))
+    monkeypatch.setattr(attn_mod, "RowParallelLinear", lambda *a, **k: torch.nn.Module())
+    monkeypatch.setattr(attn_mod, "RMSNorm", lambda *a, **k: torch.nn.Module())
+    monkeypatch.setattr(torch.nn, "Linear", lambda *a, **k: torch.nn.Module())
+    monkeypatch.setattr(
+        torch,
+        "musa",
+        SimpleNamespace(
+            is_available=lambda: True,
+            get_device_properties=lambda _d: SimpleNamespace(multi_processor_count=60),
+        ),
+        raising=False,
+    )
+    fake_dev = SimpleNamespace(type="musa")
+    base_kwargs = {
+        "hidden_size": 5120,
+        "n_layers": 1,
+        "n_heads": 64,
+        "head_dim": 512,
+        "vocab_size": 129280,
+        "o_groups": 8,
+        "q_lora_rank": 1536,
+        "o_lora_rank": 512,
+        "tp_size": 8,
+    }
+    monkeypatch.setenv("XLLM_DSV41_DECODE_FP8_DENSE", "1")
+    attn_on = DeepseekV41Attention(
+        DeepseekV41Config(**base_kwargs, dsv41_replicated_attention=True),
+        layer_id=0,
+        dtype=torch.bfloat16,
+        device=fake_dev,  # type: ignore[arg-type]
+        library_path="fake.so",
+    )
+    assert attn_on._decode_fp8_dense is True
+
+    monkeypatch.setenv("XLLM_DSV41_DECODE_FP8_DENSE", "0")
+    attn_off = DeepseekV41Attention(
+        DeepseekV41Config(**base_kwargs, dsv41_replicated_attention=True),
+        layer_id=0,
+        dtype=torch.bfloat16,
+        device=fake_dev,  # type: ignore[arg-type]
+        library_path="fake.so",
+    )
+    assert attn_off._decode_fp8_dense is False
+
+    warnings: list[str] = []
+    attn_mod._LOGGED_ATTN_MARKERS.discard("DECODE_FP8_DENSE_SKIP")
+    monkeypatch.setattr(attn_mod.logger, "warning", lambda msg: warnings.append(str(msg)))
+    monkeypatch.setenv("XLLM_DSV41_DECODE_FP8_DENSE", "1")
+    attn_nonrep = DeepseekV41Attention(
+        DeepseekV41Config(**base_kwargs, dsv41_replicated_attention=False),
+        layer_id=0,
+        dtype=torch.bfloat16,
+        device=fake_dev,  # type: ignore[arg-type]
+        library_path="fake.so",
+    )
+    assert attn_nonrep._decode_fp8_dense is False
+    assert any("XLLM_DSV41_DECODE_FP8_DENSE" in w for w in warnings)
+
+
 def test_p2a_ipc_prefill_allgather_shard_tail_packed_and_embedding(monkeypatch: pytest.MonkeyPatch) -> None:
     from xllm.python_v2.platforms.musa.models.deepseek_v41 import _Dsv41ParallelEmbedding
     from xllm.python_v2.platforms.musa.models.deepseek_v41_attention import _gather_packed_compressed

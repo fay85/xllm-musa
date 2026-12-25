@@ -48,6 +48,15 @@ from xllm.python_v2.platforms.musa.models.deepseek_v41_attention_selection impor
 from xllm.python_v2.platforms.musa.models.deepseek_v41_attention_selection import (
     _clear_prefill_cache as _clear_prefill_cache,
 )
+from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
+    default_sqmma_max_m as _default_sqmma_max_m,
+)
+from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
+    parse_bool_env as _parse_bool_env,
+)
+from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
+    parse_positive_int_env as _parse_positive_int_env,
+)
 from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
 from xllm.python_v2.platforms.musa.ops.distributed import communication
 from xllm.python_v2.platforms.musa.ops.linear import RowParallelLinear
@@ -359,20 +368,17 @@ def _request_positions(lengths: Sequence[int], positions: torch.Tensor) -> tuple
 
 
 
-def _default_sqmma_max_m(device: torch.device | None) -> int:
-    if device is not None and device.type == "musa" and hasattr(torch, "musa") and torch.musa.is_available():
-        props = torch.musa.get_device_properties(device)
-        mp_count = int(getattr(props, "multi_processor_count", 0))
-        if mp_count > 0:
-            return min(mp_count, 60)
-    return 48
-
-
 class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
     """Eager linear SWA plus shared C1/C2 attention on scheduler-owned pages."""
 
     _w9p_batched_late_swa: bool = False
     _custom_ar_bf16: bool = False
+    _decode_fp8_dense: bool = False
+    _decode_fp8_min_m: int = 61
+    _decode_fp8_qkv: bool = False
+    _decode_fp8_qb: bool = False
+    _decode_fp8_woa: bool = False
+    _decode_fp8_ob: bool = False
 
     def __init__(
         self,
@@ -420,12 +426,45 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         self.n_groups = cfg.o_groups // self.attention_tp_size
         self.register_buffer("_verify_output_weight", None, persistent=False)
         self.register_buffer("_q_proj_tp8_bf16", None, persistent=False)
+        self.register_buffer("_q_proj_tp8_fp8_t", None, persistent=False)
+        self.register_buffer("_q_proj_tp8_col_scale", None, persistent=False)
         self.register_buffer("_q_proj_fp8_t", None, persistent=False)
         self.register_buffer("_q_proj_col_scale", None, persistent=False)
+        self.register_buffer("_wo_a_tp8_fp8_t", None, persistent=False)
+        self.register_buffer("_wo_a_tp8_col_scale", None, persistent=False)
+        self.register_buffer("_wo_b_tp8_fp8_t", None, persistent=False)
+        self.register_buffer("_wo_b_tp8_col_scale", None, persistent=False)
         self.register_buffer("_wo_b_fp8_t", None, persistent=False)
         self.register_buffer("_wo_b_col_scale", None, persistent=False)
         self.register_buffer("_qkv_fp8_t", None, persistent=False)
         self.register_buffer("_qkv_col_scale", None, persistent=False)
+        decode_fp8_dense_env = _parse_bool_env("XLLM_DSV41_DECODE_FP8_DENSE", True)
+        self._decode_fp8_dense = (
+            decode_fp8_dense_env
+            and device is not None
+            and device.type == "musa"
+            and self.attention_tp_size == 1
+            and self._skip_verify_qdq
+            and self.n_heads == 64
+            and self.n_groups == 8
+        )
+        if decode_fp8_dense_env and not self._decode_fp8_dense and "DECODE_FP8_DENSE_SKIP" not in _LOGGED_ATTN_MARKERS:
+            _LOGGED_ATTN_MARKERS.add("DECODE_FP8_DENSE_SKIP")
+            logger.warning(
+                f"Skipping XLLM_DSV41_DECODE_FP8_DENSE on layer={layer_id}: "
+                f"device={device} attention_tp_size={self.attention_tp_size} "
+                f"skip_verify_qdq={self._skip_verify_qdq} n_heads={self.n_heads} n_groups={self.n_groups}"
+            )
+        self._decode_fp8_min_m = _parse_positive_int_env(
+            "XLLM_DSV41_DECODE_FP8_MIN_M", sqmma_max_m + 1
+        )
+        # Note: _decode_fp8_qkv reuses _qkv_fp8_t/_qkv_col_scale prepared by
+        # _mk_pf_fp8_dense during load_weights; guard symmetrically above.
+        self._decode_fp8_qkv = _parse_bool_env("XLLM_DSV41_DECODE_FP8_QKV", True)
+        self._decode_fp8_qb = _parse_bool_env("XLLM_DSV41_DECODE_FP8_QB", True)
+        self._decode_fp8_woa = _parse_bool_env("XLLM_DSV41_DECODE_FP8_WOA", True)
+        self._decode_fp8_ob = _parse_bool_env("XLLM_DSV41_DECODE_FP8_OB", True)
+        self._decode_fp8_dense_logged = 0
         self._mk_pf_fp8_dense = (
             device is not None
             and device.type == "musa"
@@ -634,6 +673,53 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
                     f"ob_fp8={int(self._wo_b_fp8_t is not None)} "
                     f"qkva_fp8={int(self._qkv_fp8_t is not None)}"
                 )
+        if self._decode_fp8_dense and not missing:
+            has_rowwise_fp8 = hasattr(torch.ops, "xllm_ops") and hasattr(
+                torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16"
+            )
+            if has_rowwise_fp8:
+                if (
+                    self._decode_fp8_qb
+                    and self._q_proj_fp8_t is not None
+                    and self._q_proj_col_scale is not None
+                ):
+                    q_width = 8 * self.cfg.head_dim
+                    start = self.cfg.tp_rank * q_width
+                    self._q_proj_tp8_fp8_t = self._q_proj_fp8_t.narrow(1, start, q_width)
+                    self._q_proj_tp8_col_scale = self._q_proj_col_scale.narrow(1, start, q_width).contiguous()
+                elif (
+                    self._decode_fp8_qb
+                    and self._q_proj_tp8_bf16 is not None
+                    and self._q_proj_tp8_bf16.dtype == torch.bfloat16
+                    and self._q_proj_tp8_bf16.size(0) % 16 == 0
+                    and self._q_proj_tp8_bf16.size(1) % 16 == 0
+                ):
+                    self._q_proj_tp8_fp8_t, self._q_proj_tp8_col_scale = _quant_rowwise_fp8_t(self._q_proj_tp8_bf16)
+                if (
+                    self._decode_fp8_woa
+                    and self.wo_a.weight.dtype == torch.bfloat16
+                ):
+                    w_woa = self.wo_a.weight.view(self.n_groups, self.cfg.o_lora_rank, -1)[self.cfg.tp_rank].contiguous()
+                    if w_woa.size(0) % 16 == 0 and w_woa.size(1) % 16 == 0:
+                        self._wo_a_tp8_fp8_t, self._wo_a_tp8_col_scale = _quant_rowwise_fp8_t(w_woa)
+                if (
+                    self._decode_fp8_ob
+                    and self._verify_output_weight is not None
+                    and self._verify_output_weight.dtype == torch.bfloat16
+                    and self._verify_output_weight.size(0) % 16 == 0
+                    and self._verify_output_weight.size(1) % 16 == 0
+                ):
+                    self._wo_b_tp8_fp8_t, self._wo_b_tp8_col_scale = _quant_rowwise_fp8_t(self._verify_output_weight)
+                if "DECODE_FP8_DENSE_ATTN" not in _LOGGED_ATTN_MARKERS:
+                    _LOGGED_ATTN_MARKERS.add("DECODE_FP8_DENSE_ATTN")
+                    logger.info(
+                        f"V41_PY_DECODE_FP8_DENSE_ATTN_READY layer={self.layer_id} "
+                        f"min_m={self._decode_fp8_min_m} "
+                        f"qkv={int(self._decode_fp8_qkv and self._qkv_fp8_t is not None)} "
+                        f"qb={int(self._q_proj_tp8_fp8_t is not None)} "
+                        f"woa={int(self._wo_a_tp8_fp8_t is not None)} "
+                        f"ob={int(self._wo_b_tp8_fp8_t is not None)}"
+                    )
         return loaded, missing
 
     def _rotate_key(
@@ -835,6 +921,35 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
                 if "W9T_SQMMA_QKVA" not in _LOGGED_ATTN_MARKERS:
                     _LOGGED_ATTN_MARKERS.add("W9T_SQMMA_QKVA")
                     logger.info(f"V41_PY_W9T_SQMMA_QKVA_ACTIVE rows={quantized_hidden.size(0)}")
+            elif (
+                self._decode_fp8_dense
+                and self._decode_fp8_qkv
+                and self._qkv_fp8_t is not None
+                and self._qkv_col_scale is not None
+                and quantized_hidden.size(0) >= self._decode_fp8_min_m
+                and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+            ):
+                m_rows = quantized_hidden.size(0)
+                xf, xs = ops.deepseek_v41_mk_bf16_to_rowwise_fp8_pad16(quantized_hidden)
+                qkv = torch._scaled_mm(
+                    xf,
+                    self._qkv_fp8_t,
+                    scale_a=xs,
+                    scale_b=self._qkv_col_scale,
+                    out_dtype=torch.bfloat16,
+                )[:m_rows]
+                normalized_query, key = ops.deepseek_v41_qkv_norm_rope(
+                    qkv,
+                    self.q_norm.weight,
+                    self.kv_norm.weight,
+                    query_positions,
+                    rope_table,
+                    self.q_norm.eps,
+                )
+                split_qkv_used = False
+                if "DECODE_FP8_QKV" not in _LOGGED_ATTN_MARKERS:
+                    _LOGGED_ATTN_MARKERS.add("DECODE_FP8_QKV")
+                    logger.info(f"V41_PY_DECODE_FP8_QKV_ACTIVE rows={m_rows}")
             elif qkv_weight is not None:
                 qkv = F.linear(quantized_hidden, qkv_weight)
                 normalized_query, key = ops.deepseek_v41_qkv_norm_rope(
@@ -883,6 +998,28 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
                 if "W9Q_SQMMA_QB_ROPE" not in _LOGGED_ATTN_MARKERS:
                     _LOGGED_ATTN_MARKERS.add("W9Q_SQMMA_QB_ROPE")
                     logger.info(f"V41_PY_W9Q_SQMMA_QB_ROPE_ACTIVE rows={normalized_query.size(0)}")
+            elif (
+                self._decode_fp8_dense
+                and self._q_proj_tp8_fp8_t is not None
+                and self._q_proj_tp8_col_scale is not None
+                and normalized_query.size(0) >= self._decode_fp8_min_m
+                and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+            ):
+                m_rows = normalized_query.size(0)
+                xf, xs = ops.deepseek_v41_mk_bf16_to_rowwise_fp8_pad16(normalized_query)
+                q_out = torch._scaled_mm(
+                    xf,
+                    self._q_proj_tp8_fp8_t,
+                    scale_a=xs,
+                    scale_b=self._q_proj_tp8_col_scale,
+                    out_dtype=torch.bfloat16,
+                )[:m_rows]
+                query = q_out.view(-1, 8, self.cfg.head_dim)
+                query_input = normalized_query
+                query = ops.deepseek_v41_rope_tail64_inplace(query.contiguous(), query_positions, rope_table, False)
+                if "DECODE_FP8_QB" not in _LOGGED_ATTN_MARKERS:
+                    _LOGGED_ATTN_MARKERS.add("DECODE_FP8_QB")
+                    logger.info(f"V41_PY_DECODE_FP8_QB_ACTIVE rows={m_rows}")
             else:
                 query, query_input = self._prepare_queries(normalized_query, verify=True)
                 query = ops.deepseek_v41_rope_tail64_inplace(query.contiguous(), query_positions, rope_table, False)
@@ -1366,8 +1503,47 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
                     _LOGGED_ATTN_MARKERS.add("W9T_SQMMA_OPROJ")
                     logger.info(f"V41_PY_W9T_SQMMA_OPROJ_ACTIVE rows={local_in.size(0)}")
             else:
-                low = torch.nn.functional.linear(local_in, weights[rank])
-                partial = torch.nn.functional.linear(low, self._verify_output_weight)
+                m_rows = local_in.size(0)
+                if (
+                    self._decode_fp8_dense
+                    and self._wo_a_tp8_fp8_t is not None
+                    and self._wo_a_tp8_col_scale is not None
+                    and m_rows >= self._decode_fp8_min_m
+                    and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+                ):
+                    xf, xs = ops.deepseek_v41_mk_bf16_to_rowwise_fp8_pad16(local_in)
+                    low = torch._scaled_mm(
+                        xf,
+                        self._wo_a_tp8_fp8_t,
+                        scale_a=xs,
+                        scale_b=self._wo_a_tp8_col_scale,
+                        out_dtype=torch.bfloat16,
+                    )[:m_rows]
+                    if "DECODE_FP8_WOA" not in _LOGGED_ATTN_MARKERS:
+                        _LOGGED_ATTN_MARKERS.add("DECODE_FP8_WOA")
+                        logger.info(f"V41_PY_DECODE_FP8_WOA_ACTIVE rows={m_rows}")
+                else:
+                    low = torch.nn.functional.linear(local_in, weights[rank])
+                if (
+                    self._decode_fp8_dense
+                    and self._wo_b_tp8_fp8_t is not None
+                    and self._wo_b_tp8_col_scale is not None
+                    and m_rows >= self._decode_fp8_min_m
+                    and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+                ):
+                    xf, xs = ops.deepseek_v41_mk_bf16_to_rowwise_fp8_pad16(low)
+                    partial = torch._scaled_mm(
+                        xf,
+                        self._wo_b_tp8_fp8_t,
+                        scale_a=xs,
+                        scale_b=self._wo_b_tp8_col_scale,
+                        out_dtype=torch.bfloat16,
+                    )[:m_rows]
+                    if "DECODE_FP8_OB" not in _LOGGED_ATTN_MARKERS:
+                        _LOGGED_ATTN_MARKERS.add("DECODE_FP8_OB")
+                        logger.info(f"V41_PY_DECODE_FP8_OB_ACTIVE rows={m_rows}")
+                else:
+                    partial = torch.nn.functional.linear(low, self._verify_output_weight)
             if skip_tp8_allreduce:
                 return partial
             if self._custom_ar_bf16 and partial.device.type == "musa" and partial.dtype == torch.bfloat16:

@@ -53,7 +53,7 @@ _NATIVE_CACHE_SLOTS = 12
 _BLOCK_SCALE = 32
 _DRAFT_GRAPH_TABLE_COLS = 322
 _DRAFT_GRAPH_LONG_TABLE_COLS = 1280
-_DRAFT_GRAPH_MAX_BATCH = 16
+_DRAFT_GRAPH_MAX_BATCH = 32
 _WCTX_LOCAL_CAP_LIMIT = 96
 _LOGGED_DRAFT_MARKERS: set[str] = set()
 
@@ -374,7 +374,7 @@ class _DraftHyperConnection(nn.Module):
             and cfg.hc_mult == 4
             and (cfg.hidden_size * cfg.hc_mult) % 32 == 0
         ):
-            self._wmma_max_rows = 96
+            self._wmma_max_rows = 256
             self._wmma_splits = 16
         self.register_buffer("fn_wmma", None, persistent=False)
         self.fn = nn.Parameter(

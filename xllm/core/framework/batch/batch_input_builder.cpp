@@ -275,7 +275,7 @@ void BatchInputBuilder::init_musa_gpu_penalty_table() {
       !spec_cfg.enable_probabilistic_draft() &&
       spec_cfg.acceptance_rate_per_pos().empty() && args_ != nullptr &&
       util::is_deepseek_v41_model_type(args_->model_type()) &&
-      !sequences_.empty() && sequences_.size() <= 16;
+      !sequences_.empty() && sequences_.size() <= 32;
   bool any_random_sample_seq = false;
   for (Sequence* seq : sequences_) {
     if (seq == nullptr) {

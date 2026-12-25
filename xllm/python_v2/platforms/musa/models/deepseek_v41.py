@@ -61,7 +61,10 @@ from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
 )
 from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
     DeepseekV41Config,
+    default_sqmma_max_m,
     merge_text_config,
+    parse_bool_env,
+    parse_positive_int_env,
 )
 from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
     build_rope_table as build_rope_table,
@@ -224,7 +227,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and cfg.hc_mult == 4
             and cfg.hidden_size * cfg.hc_mult % 32 == 0
         ):
-            self._wmma_max_rows = 96
+            self._wmma_max_rows = 256
             self._wmma_splits = 16
         prefill_meta = (
             dtype == torch.bfloat16
@@ -990,6 +993,8 @@ class DeepseekV41ForCausalLM(PyModelBase):
     """DSV4.1 entry point driven by the C++ PyCausalLM bridge."""
 
     cache_multimodal_embeddings = True
+    _decode_fp8_lm_head: bool = False
+    _decode_fp8_lm_head_min_m: int = 61
 
     def __init__(
         self,
@@ -1038,6 +1043,17 @@ class DeepseekV41ForCausalLM(PyModelBase):
             dtype=self.dtype,
             device=self.device,
         )
+        self.register_buffer("_lm_head_fp8_t", None, persistent=False)
+        self.register_buffer("_lm_head_col_scale", None, persistent=False)
+        self._decode_fp8_lm_head = (
+            parse_bool_env("XLLM_DSV41_DECODE_FP8_DENSE", True)
+            and parse_bool_env("XLLM_DSV41_DECODE_FP8_LM_HEAD", True)
+            and self.device.type == "musa"
+        )
+        self._decode_fp8_lm_head_min_m = parse_positive_int_env(
+            "XLLM_DSV41_DECODE_FP8_MIN_M", default_sqmma_max_m(self.device) + 1
+        )
+        self._decode_fp8_lm_head_logged = False
         self._rope_cache: tuple[torch.Tensor, torch.Tensor] | None = None
         self.image_token_id = int(merged.get("image_token_id", -1))
         if state_dicts is not None:
@@ -1089,8 +1105,30 @@ class DeepseekV41ForCausalLM(PyModelBase):
     ) -> None:
         self.model.finish_dsv41_tree_verify(request_ids, accepted, winners)
 
-    def project_local_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+    def project_local_lm_head(self, hidden: torch.Tensor, *, allow_fp8: bool = True) -> torch.Tensor:
         rows = hidden.size(0)
+        if (
+            allow_fp8
+            and self._decode_fp8_lm_head
+            and self._lm_head_fp8_t is not None
+            and self._lm_head_col_scale is not None
+            and rows > 0
+            and rows >= self._decode_fp8_lm_head_min_m
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+            and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+        ):
+            xf, xs = ops.deepseek_v41_mk_bf16_to_rowwise_fp8_pad16(hidden)
+            if not self._decode_fp8_lm_head_logged:
+                self._decode_fp8_lm_head_logged = True
+                logger.info(f"V41_PY_DECODE_FP8_LM_HEAD_ACTIVE rows={rows}")
+            return torch._scaled_mm(
+                xf,
+                self._lm_head_fp8_t,
+                scale_a=xs,
+                scale_b=self._lm_head_col_scale,
+                out_dtype=torch.bfloat16,
+            )[:rows]
         weight = self.lm_head.weight
         pad16_max_m = 16
         if rows <= pad16_max_m and (rows % 16) != 0:
@@ -1101,7 +1139,13 @@ class DeepseekV41ForCausalLM(PyModelBase):
         return torch.nn.functional.linear(hidden, weight)
 
     @torch.no_grad()
-    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
+    def compute_logits(
+        self,
+        hidden: torch.Tensor,
+        selected_idxes: torch.Tensor | None,
+        *,
+        allow_fp8: bool = False,
+    ) -> torch.Tensor:
         if selected_idxes is not None and selected_idxes.numel() > 0:
             if hidden.size(0) == 0:
                 raise ValueError("DSV4.1 compute_logits received non-empty selected_idxes with 0 hidden rows")
@@ -1114,7 +1158,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
                         f"out of bounds for {hidden.size(0)} hidden rows"
                     )
             hidden = hidden.index_select(0, selected_idxes)
-        local = self.project_local_lm_head(hidden)
+        local = self.project_local_lm_head(hidden, allow_fp8=allow_fp8)
         if self.cfg.tp_size <= 1:
             return local
         return distributed.tp_all_gather(local, dim=-1, world_size=self.cfg.tp_size)
@@ -1409,6 +1453,21 @@ class DeepseekV41ForCausalLM(PyModelBase):
             if head is not None:
                 rows = self.lm_head.weight.shape[0]
                 self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
+                if (
+                    self._decode_fp8_lm_head
+                    and self.lm_head.weight.dtype == torch.bfloat16
+                    and self.lm_head.weight.size(0) % 16 == 0
+                    and self.lm_head.weight.size(1) % 16 == 0
+                    and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+                ):
+                    wf = self.lm_head.weight.float()
+                    sc = (wf.abs().amax(dim=1, keepdim=True) / 448.0).clamp_min(1.0e-12)
+                    q = (wf / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+                    self._lm_head_fp8_t = q.t()
+                    self._lm_head_col_scale = sc.t().contiguous()
+                    logger.info(
+                        f"V41_PY_DECODE_FP8_LM_HEAD_READY min_m={self._decode_fp8_lm_head_min_m}"
+                    )
                 loaded += 1
                 break
         else:

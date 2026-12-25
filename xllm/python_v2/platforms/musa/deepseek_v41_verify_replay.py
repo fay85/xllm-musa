@@ -50,7 +50,11 @@ if TYPE_CHECKING:
 _EP_IPC_CALLS: ContextVar[int | None] = ContextVar("b4q6_ep_ipc_calls", default=None)
 _STARTUP_CAPTURE = ContextVar("dsv41_q6_startup_capture", default=False)
 _QUERY_WIDTH = 6
-_MAX_BATCH = 16
+# Dual-layer contract: max supported graph batch is 32, while default startup
+# warmup stays 16 unless XLLM_DSV41_PRECAPTURE_DP1_BUCKETS opts higher.
+# Downstream attention/MoE fast paths currently cap some paths at <=128 rows
+# (b=21->22 cliff), deferred to a follow-up after !1461.
+_MAX_BATCH = 32
 _CLEAN_UNIFIED_CAPACITIES: tuple[int, ...] = (
     512,
     3072,
@@ -90,6 +94,45 @@ def _parse_csv_ints(raw: str | None) -> tuple[int, ...]:
 
 def _active_unified_capacities() -> tuple[int, ...]:
     return _CLEAN_UNIFIED_CAPACITIES + _LONG_UNIFIED_CAPACITIES
+
+
+def _parse_bucket_ints(raw: str | None, batch_limit: int) -> tuple[int, ...]:
+    """Mirror profile_manager.cpp XLLM_DSV41_PRECAPTURE_DP1_BUCKETS parsing."""
+    if not raw or batch_limit <= 0:
+        return ()
+    values: list[int] = []
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        while idx < length and raw[idx] in (",", " ", "\t"):
+            idx += 1
+        if idx >= length:
+            break
+        start = idx
+        if raw[idx] in ("+", "-"):
+            idx += 1
+        digits_start = idx
+        while idx < length and "0" <= raw[idx] <= "9":
+            idx += 1
+        if idx == digits_start:
+            break
+        val = int(raw[start:idx], 10)
+        if 1 <= val <= batch_limit:
+            values.append(val)
+    return tuple(sorted(set(values)))
+
+
+def _default_q6_max_entries() -> int:
+    valid_buckets = _parse_bucket_ints(os.getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS"), _MAX_BATCH)
+    if valid_buckets and max(valid_buckets) > 16:
+        base_caps = _parse_csv_ints(os.getenv("XLLM_DSV41_PRECAPTURE_DP1_CAPS"))
+        active_set = set(_active_unified_capacities())
+        cap_count = len([c for c in base_caps if c in active_set]) or len(
+            [c for c in _active_unified_capacities() if c <= 41216]
+        )
+        needed = len(valid_buckets) * cap_count + 17
+        return max(384, needed)
+    return 256
 
 
 def _startup_precapture_capacities(batch: int | None = None) -> tuple[int, ...]:
@@ -748,7 +791,7 @@ class Dsv41Q6Graphs:
         self.shard_indexer = self.enabled
         self.graph_greedy_head = self.enabled
         self.reuse_graph_logits = self.enabled
-        self.max_entries = 256
+        self.max_entries = _default_q6_max_entries()
         self.entries: OrderedDict[GraphKey, LiveVerifyGraph] = OrderedDict()
         self._shared_local_logits: dict[int, torch.Tensor] = {}
         self._graph_pool: object | None = None

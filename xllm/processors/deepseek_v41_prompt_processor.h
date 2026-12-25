@@ -81,6 +81,7 @@ class DeepseekV41PromptProcessor final : public PromptProcessor {
                           bool add_special,
                           const Tokenizer* tokenizer,
                           std::vector<int32_t>* output) const;
+  uint8_t get_split_delimiter_mask(const Tokenizer* tokenizer) const;
   bool encode_segment_cached(std::string segment,
                              bool add_special,
                              const Tokenizer* tokenizer,
@@ -96,6 +97,8 @@ class DeepseekV41PromptProcessor final : public PromptProcessor {
 
   mutable std::mutex seg_cache_mu_;
   mutable const Tokenizer* seg_cache_tokenizer_ = nullptr;
+  mutable bool seg_cache_delim_probed_ = false;
+  mutable uint8_t seg_cache_delim_mask_ = 0;
   mutable std::list<Dsv41SegCacheEntry> seg_cache_lru_;
   mutable std::unordered_map<uint64_t, std::list<Dsv41SegCacheEntry>::iterator>
       seg_cache_;

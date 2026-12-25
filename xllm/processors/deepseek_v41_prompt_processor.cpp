@@ -439,6 +439,8 @@ void DeepseekV41PromptProcessor::bind_segment_cache(
     seg_cache_lru_.clear();
     seg_cache_bytes_ = 0;
     seg_cache_tokenizer_ = tokenizer;
+    seg_cache_delim_probed_ = false;
+    seg_cache_delim_mask_ = 0;
   }
 }
 
@@ -458,6 +460,8 @@ bool DeepseekV41PromptProcessor::encode_atom_cached(
       seg_cache_lru_.clear();
       seg_cache_bytes_ = 0;
       seg_cache_tokenizer_ = tokenizer;
+      seg_cache_delim_probed_ = false;
+      seg_cache_delim_mask_ = 0;
     }
     const auto it = seg_cache_.find(key);
     if (it != seg_cache_.end() && it->second->text == atom &&
@@ -509,6 +513,95 @@ bool DeepseekV41PromptProcessor::encode_atom_cached(
   return true;
 }
 
+namespace {
+constexpr std::array<std::string_view, 6> kPromptSplitDelimiters = {
+    "<｜end▁of▁sentence｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜tool▁outputs▁end｜>",
+    "<｜tool▁calls▁end｜>",
+    "</think>",
+};
+
+bool delimiter_splits_atomically(const Tokenizer* tokenizer,
+                                 std::string_view delim) {
+  std::vector<int32_t> delim_ids;
+  if (!tokenizer->encode(std::string(delim), &delim_ids, false) ||
+      delim_ids.size() != 1) {
+    return false;
+  }
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 3>
+      kBoundaries = {{{"a", "b"}, {" ", "\n"}, {"\n", " "}}};
+  for (const auto& [lhs, rhs] : kBoundaries) {
+    std::vector<int32_t> lhs_ids;
+    std::vector<int32_t> rhs_ids;
+    std::vector<int32_t> merged_ids;
+    std::string combined;
+    combined.reserve(lhs.size() + delim.size() + rhs.size());
+    combined.append(lhs).append(delim).append(rhs);
+    if (!tokenizer->encode(std::string(lhs), &lhs_ids, false) ||
+        lhs_ids.empty() ||
+        !tokenizer->encode(std::string(rhs), &rhs_ids, false) ||
+        rhs_ids.empty() || !tokenizer->encode(combined, &merged_ids, false)) {
+      return false;
+    }
+    if (merged_ids.size() !=
+        lhs_ids.size() + delim_ids.size() + rhs_ids.size()) {
+      return false;
+    }
+    auto it = merged_ids.begin();
+    if (!std::equal(lhs_ids.begin(), lhs_ids.end(), it)) {
+      return false;
+    }
+    it += static_cast<std::ptrdiff_t>(lhs_ids.size());
+    if (!std::equal(delim_ids.begin(), delim_ids.end(), it)) {
+      return false;
+    }
+    it += static_cast<std::ptrdiff_t>(delim_ids.size());
+    if (!std::equal(rhs_ids.begin(), rhs_ids.end(), it)) {
+      return false;
+    }
+  }
+  std::string doubled;
+  doubled.reserve(delim.size() * 2);
+  doubled.append(delim).append(delim);
+  std::vector<int32_t> doubled_ids;
+  if (!tokenizer->encode(doubled, &doubled_ids, false) ||
+      doubled_ids.size() != 2 || doubled_ids[0] != delim_ids[0] ||
+      doubled_ids[1] != delim_ids[0]) {
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
+uint8_t DeepseekV41PromptProcessor::get_split_delimiter_mask(
+    const Tokenizer* tokenizer) const {
+  if (tokenizer == nullptr) {
+    return 0;
+  }
+  {
+    std::lock_guard<std::mutex> lock(seg_cache_mu_);
+    if (seg_cache_tokenizer_ == tokenizer && seg_cache_delim_probed_) {
+      return seg_cache_delim_mask_;
+    }
+  }
+  uint8_t mask = 0;
+  for (size_t i = 0; i < kPromptSplitDelimiters.size(); ++i) {
+    if (delimiter_splits_atomically(tokenizer, kPromptSplitDelimiters[i])) {
+      mask |= static_cast<uint8_t>(1u << i);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(seg_cache_mu_);
+    if (seg_cache_tokenizer_ == tokenizer) {
+      seg_cache_delim_mask_ = mask;
+      seg_cache_delim_probed_ = true;
+    }
+  }
+  return mask;
+}
+
 bool DeepseekV41PromptProcessor::encode_segment_cached(
     std::string segment,
     bool add_special,
@@ -519,11 +612,16 @@ bool DeepseekV41PromptProcessor::encode_segment_cached(
     return encode_atom_cached(
         std::move(segment), add_special, tokenizer, output);
   }
-  static constexpr std::array<std::string_view, 3> kSplitDelimiters = {
-      "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>"};
-  std::array<size_t, 3> next_pos;
-  for (size_t i = 0; i < kSplitDelimiters.size(); ++i) {
-    next_pos[i] = segment.find(kSplitDelimiters[i], 1);
+  const uint8_t delim_mask = get_split_delimiter_mask(tokenizer);
+  if (delim_mask == 0) {
+    return encode_atom_cached(
+        std::move(segment), add_special, tokenizer, output);
+  }
+  std::array<size_t, kPromptSplitDelimiters.size()> next_pos;
+  for (size_t i = 0; i < kPromptSplitDelimiters.size(); ++i) {
+    next_pos[i] = ((delim_mask & (1u << i)) != 0)
+                      ? segment.find(kPromptSplitDelimiters[i], 1)
+                      : std::string::npos;
   }
   size_t begin = 0;
   bool first = add_special;
@@ -542,9 +640,9 @@ bool DeepseekV41PromptProcessor::encode_segment_cached(
     first = false;
     begin = end;
     if (begin < segment.size()) {
-      for (size_t i = 0; i < kSplitDelimiters.size(); ++i) {
+      for (size_t i = 0; i < kPromptSplitDelimiters.size(); ++i) {
         if (next_pos[i] != std::string::npos && next_pos[i] <= begin) {
-          next_pos[i] = segment.find(kSplitDelimiters[i], begin + 1);
+          next_pos[i] = segment.find(kPromptSplitDelimiters[i], begin + 1);
         }
       }
     }

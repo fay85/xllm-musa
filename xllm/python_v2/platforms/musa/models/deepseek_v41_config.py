@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import torch
+
+from scripts.logger import logger
 
 BLOCK_SCALE = 32
 
@@ -46,6 +49,46 @@ def as_bool(value: object, *, name: str) -> bool:
         if lowered in ("0", "false", "no", "off"):
             return False
     raise ValueError(f"config field {name!r} is not a boolean: {value!r}")
+
+
+def parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return as_bool(raw, name=name)
+    except ValueError:
+        logger.warning(f"Ignoring invalid boolean env {name}={raw!r}; using default={int(default)}")
+        return default
+
+
+def parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return max(1, default)
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning(f"Ignoring invalid integer env {name}={raw!r}; using default={default}")
+        return max(1, default)
+    if value < 1:
+        logger.warning(f"Ignoring non-positive integer env {name}={raw!r}; using default={default}")
+        return max(1, default)
+    return value
+
+
+def default_sqmma_max_m(device: torch.device | None) -> int:
+    musa = getattr(torch, "musa", None)
+    is_available = getattr(musa, "is_available", None)
+    if device is None or device.type != "musa" or not callable(is_available) or not is_available():
+        return 48
+    if getattr(musa, "__name__", None) == "torch_musa" and (
+        not isinstance(torch.device, type) or not isinstance(device, torch.device)
+    ):
+        return 48
+    props = musa.get_device_properties(device)
+    mp_count = int(getattr(props, "multi_processor_count", 0))
+    return min(mp_count, 60) if mp_count > 0 else 48
 
 
 

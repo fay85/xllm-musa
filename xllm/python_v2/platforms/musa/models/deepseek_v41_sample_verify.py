@@ -38,7 +38,7 @@ from xllm.python_v2.platforms.musa.ops.distributed import communication as distr
 
 _SAMPLING_MODE_GREEDY = 0
 _MAX_SVG_ENTRIES = 64
-_MAX_SVG_BATCH = 16
+_MAX_SVG_BATCH = 32
 _SVG_QUERY_WIDTH = 6
 _MAX_SMALL_TOP_K = 256
 _MAX_GATHERED_TOP_K = 2048
@@ -1372,7 +1372,7 @@ class DeepseekV41SampleVerifyRunner:
                         proj = model.compute_logits(hidden, None).argmax(dim=-1).to(torch.int64)
                     greedy_tokens = proj.reshape(batch_size, query_width)
                 else:
-                    logits_full = model.compute_logits(hidden, None)
+                    logits_full = model.compute_logits(hidden, None, allow_fp8=False)
                     greedy_tokens = logits_full.argmax(dim=-1).to(torch.int64).reshape(batch_size, query_width)
                 next_tokens_dev = torch.empty_like(greedy_tokens)
                 branch_wins_dev = torch.empty((batch_size,), dtype=greedy_tokens.dtype, device=greedy_tokens.device)

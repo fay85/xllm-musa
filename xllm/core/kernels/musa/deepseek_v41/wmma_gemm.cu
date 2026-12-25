@@ -1996,16 +1996,95 @@ __device__ __forceinline__ float mk_w2_block_max(float v) {
   return s_max[0];
 }
 
+template <int kWarps>
+__device__ __forceinline__ uint32_t block_max_u32_1bar(uint32_t v) {
+  static_assert(kWarps > 0 && kWarps <= 32 && (kWarps & (kWarps - 1)) == 0,
+                "kWarps must be a power of 2 in [1, 32]");
+  constexpr uint32_t kMask = 0xffffffffu;
+#pragma unroll
+  for (int delta = 16; delta > 0; delta >>= 1) {
+    v = max(v, __shfl_xor_sync(kMask, v, delta));
+  }
+  __shared__ uint32_t s_max[kWarps];
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  if (lane == 0) {
+    s_max[warp] = v;
+  }
+  __syncthreads();
+  uint32_t bmax = s_max[lane & (kWarps - 1)];
+#pragma unroll
+  for (int delta = kWarps / 2; delta > 0; delta >>= 1) {
+    bmax = max(bmax, __shfl_xor_sync(kMask, bmax, delta));
+  }
+  return bmax;
+}
+
+__device__ __forceinline__ uint32_t bf16_abs_bits_ignore_nan(uint32_t h) {
+  // Match baseline fmaxf(local_max, fabsf(x)): keep finite/Inf, ignore NaN.
+  return (h <= 0x7f80u) ? h : 0u;
+}
+
+__device__ __forceinline__ uint32_t bf16_vec8_max_abs_bits(uint4 r) {
+  const uint32_t a = r.x & 0x7fff7fffu;
+  const uint32_t b = r.y & 0x7fff7fffu;
+  const uint32_t c = r.z & 0x7fff7fffu;
+  const uint32_t d = r.w & 0x7fff7fffu;
+  const uint32_t m0 = max(max(bf16_abs_bits_ignore_nan(a & 0xffffu),
+                              bf16_abs_bits_ignore_nan(a >> 16)),
+                          max(bf16_abs_bits_ignore_nan(b & 0xffffu),
+                              bf16_abs_bits_ignore_nan(b >> 16)));
+  const uint32_t m1 = max(max(bf16_abs_bits_ignore_nan(c & 0xffffu),
+                              bf16_abs_bits_ignore_nan(c >> 16)),
+                          max(bf16_abs_bits_ignore_nan(d & 0xffffu),
+                              bf16_abs_bits_ignore_nan(d >> 16)));
+  return max(m0, m1);
+}
+
 __device__ __forceinline__ uint2 mk_w2_pack8_fp8(const float vals[8],
                                                  float inv_s) {
-  const float4 f0 = make_float4(
-      vals[0] * inv_s, vals[1] * inv_s, vals[2] * inv_s, vals[3] * inv_s);
-  const float4 f1 = make_float4(
-      vals[4] * inv_s, vals[5] * inv_s, vals[6] * inv_s, vals[7] * inv_s);
-  return make_uint2(static_cast<uint32_t>(__musa_cvt_float4_to_fp8x4(
-                        f0, __MT_SATFINITE, __MT_E4M3)),
-                    static_cast<uint32_t>(__musa_cvt_float4_to_fp8x4(
-                        f1, __MT_SATFINITE, __MT_E4M3)));
+  // MP31: __musa_cvt_float4_to_fp8x4 (__musa_f2e4m3_rn_bst4) is ~5x slower
+  // than two __musa_cvt_float2_to_fp8x2 (__musa_f2e4m3_rn_bst2) calls with
+  // 0/65536 bit differences.
+  const float2 p0 = make_float2(vals[0] * inv_s, vals[1] * inv_s);
+  const float2 p1 = make_float2(vals[2] * inv_s, vals[3] * inv_s);
+  const float2 p2 = make_float2(vals[4] * inv_s, vals[5] * inv_s);
+  const float2 p3 = make_float2(vals[6] * inv_s, vals[7] * inv_s);
+  const uint32_t lo = static_cast<uint32_t>(__musa_cvt_float2_to_fp8x2(
+                          p0, __MT_SATFINITE, __MT_E4M3)) |
+                      (static_cast<uint32_t>(__musa_cvt_float2_to_fp8x2(
+                           p1, __MT_SATFINITE, __MT_E4M3))
+                       << 16);
+  const uint32_t hi = static_cast<uint32_t>(__musa_cvt_float2_to_fp8x2(
+                          p2, __MT_SATFINITE, __MT_E4M3)) |
+                      (static_cast<uint32_t>(__musa_cvt_float2_to_fp8x2(
+                           p3, __MT_SATFINITE, __MT_E4M3))
+                       << 16);
+  return make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ uint2 pack8_bf16_raw_to_fp8_e4m3(uint4 r,
+                                                            float inv_s) {
+  // Extract packed BF16 lanes via shifts/masks to avoid local-memory spills.
+  const float2 p0 = make_float2(__uint_as_float(r.x << 16) * inv_s,
+                                __uint_as_float(r.x & 0xffff0000u) * inv_s);
+  const float2 p1 = make_float2(__uint_as_float(r.y << 16) * inv_s,
+                                __uint_as_float(r.y & 0xffff0000u) * inv_s);
+  const float2 p2 = make_float2(__uint_as_float(r.z << 16) * inv_s,
+                                __uint_as_float(r.z & 0xffff0000u) * inv_s);
+  const float2 p3 = make_float2(__uint_as_float(r.w << 16) * inv_s,
+                                __uint_as_float(r.w & 0xffff0000u) * inv_s);
+  const uint32_t lo = static_cast<uint32_t>(__musa_cvt_float2_to_fp8x2(
+                          p0, __MT_SATFINITE, __MT_E4M3)) |
+                      (static_cast<uint32_t>(__musa_cvt_float2_to_fp8x2(
+                           p1, __MT_SATFINITE, __MT_E4M3))
+                       << 16);
+  const uint32_t hi = static_cast<uint32_t>(__musa_cvt_float2_to_fp8x2(
+                          p2, __MT_SATFINITE, __MT_E4M3)) |
+                      (static_cast<uint32_t>(__musa_cvt_float2_to_fp8x2(
+                           p3, __MT_SATFINITE, __MT_E4M3))
+                       << 16);
+  return make_uint2(lo, hi);
 }
 
 __global__ void __launch_bounds__(256) mk_bf16_to_rowwise_fp8_pad16_kernel(
@@ -2030,56 +2109,41 @@ __global__ void __launch_bounds__(256) mk_bf16_to_rowwise_fp8_pad16_kernel(
   }
   const uint4* src8 = reinterpret_cast<const uint4*>(x + row * K);
   if (k8 <= 256) {
-    float vals[8];
-    float local_max = 0.0f;
+    uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t umax = 0u;
     if (tid < k8) {
-      const uint4 raw = src8[tid];
-      const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&raw);
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        vals[i] = w5l_to_f32(b[i]);
-        local_max = fmaxf(local_max, fabsf(vals[i]));
-      }
+      raw = __ldg(src8 + tid);
+      umax = bf16_vec8_max_abs_bits(raw);
     }
-    const float bmax = mk_w2_block_max(local_max);
-    const float scale = fmaxf(bmax / 448.0f, 1.0e-12f);
+    const uint32_t bmax_bits = block_max_u32_1bar<8>(umax);
+    const float scale =
+        fmaxf(__uint_as_float(bmax_bits << 16) * (1.0f / 448.0f), 1.0e-12f);
     const float inv_s = 1.0f / scale;
     if (tid == 0) {
       out_scale[row] = scale;
     }
     if (tid < k8) {
-      dst8[tid] = mk_w2_pack8_fp8(vals, inv_s);
+      dst8[tid] = pack8_bf16_raw_to_fp8_e4m3(raw, inv_s);
     }
     return;
   }
-  float local_max = 0.0f;
+  uint32_t umax = 0u;
   for (int64_t c = tid; c < k8; c += 256) {
-    const uint4 raw = src8[c];
-    const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&raw);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      local_max = fmaxf(local_max, fabsf(w5l_to_f32(b[i])));
-    }
+    umax = max(umax, bf16_vec8_max_abs_bits(__ldg(src8 + c)));
   }
-  const float bmax = mk_w2_block_max(local_max);
-  const float scale = fmaxf(bmax / 448.0f, 1.0e-12f);
+  const uint32_t bmax_bits = block_max_u32_1bar<8>(umax);
+  const float scale =
+      fmaxf(__uint_as_float(bmax_bits << 16) * (1.0f / 448.0f), 1.0e-12f);
   const float inv_s = 1.0f / scale;
   if (tid == 0) {
     out_scale[row] = scale;
   }
   for (int64_t c = tid; c < k8; c += 256) {
-    const uint4 raw = src8[c];
-    const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&raw);
-    float vals[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      vals[i] = w5l_to_f32(b[i]);
-    }
-    dst8[c] = mk_w2_pack8_fp8(vals, inv_s);
+    dst8[c] = pack8_bf16_raw_to_fp8_e4m3(__ldg(src8 + c), inv_s);
   }
 }
 
-__global__ void __launch_bounds__(256) bf16_to_rowwise_fp8_pad16_1pass_kernel(
+__global__ void __launch_bounds__(512) bf16_to_rowwise_fp8_pad16_1pass_kernel(
     const torch::BFloat16* __restrict__ x,
     c10::Float8_e4m3fn* __restrict__ out_fp8,
     float* __restrict__ out_scale,
@@ -2094,39 +2158,35 @@ __global__ void __launch_bounds__(256) bf16_to_rowwise_fp8_pad16_1pass_kernel(
       out_scale[row] = 1.0f;
     }
     const uint2 z = make_uint2(0u, 0u);
-    for (int64_t c = tid; c < k8; c += 256) {
+    for (int64_t c = tid; c < k8; c += 512) {
       dst8[c] = z;
     }
     return;
   }
   const uint4* src8 = reinterpret_cast<const uint4*>(x + row * K);
-  uint4 raw[3];
-  int32_t n_ch = 0;
-  float local_max = 0.0f;
-  for (int64_t c = tid; c < k8 && n_ch < 3; c += 256) {
-    const uint4 r = src8[c];
-    raw[n_ch++] = r;
-    const torch::BFloat16* b = reinterpret_cast<const torch::BFloat16*>(&r);
-#pragma unroll
-    for (int32_t i = 0; i < 8; ++i) {
-      local_max = fmaxf(local_max, fabsf(w5l_to_f32(b[i])));
-    }
+  uint4 r0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 r1 = make_uint4(0u, 0u, 0u, 0u);
+  uint32_t umax = 0u;
+  if (tid < k8) {
+    r0 = __ldg(src8 + tid);
+    umax = max(umax, bf16_vec8_max_abs_bits(r0));
   }
-  const float bmax = mk_w2_block_max(local_max);
-  const float scale = fmaxf(bmax / 448.0f, 1.0e-12f);
+  if (tid + 512 < k8) {
+    r1 = __ldg(src8 + tid + 512);
+    umax = max(umax, bf16_vec8_max_abs_bits(r1));
+  }
+  const uint32_t bmax_bits = block_max_u32_1bar<16>(umax);
+  const float scale =
+      fmaxf(__uint_as_float(bmax_bits << 16) * (1.0f / 448.0f), 1.0e-12f);
   const float inv_s = 1.0f / scale;
   if (tid == 0) {
     out_scale[row] = scale;
   }
-  for (int32_t ch = 0; ch < n_ch; ++ch) {
-    const torch::BFloat16* b =
-        reinterpret_cast<const torch::BFloat16*>(&raw[ch]);
-    float vals[8];
-#pragma unroll
-    for (int32_t i = 0; i < 8; ++i) {
-      vals[i] = w5l_to_f32(b[i]);
-    }
-    dst8[tid + static_cast<int64_t>(ch) * 256] = mk_w2_pack8_fp8(vals, inv_s);
+  if (tid < k8) {
+    dst8[tid] = pack8_bf16_raw_to_fp8_e4m3(r0, inv_s);
+  }
+  if (tid + 512 < k8) {
+    dst8[tid + 512] = pack8_bf16_raw_to_fp8_e4m3(r1, inv_s);
   }
 }
 
@@ -2140,10 +2200,9 @@ std::tuple<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
   const int64_t M = xc.size(0);
   const int64_t K = xc.size(1);
   CHECK_EQ(K % 8, 0);
-  constexpr int64_t kFp8RowwiseBlockThreads = 256;
-  constexpr int64_t kFp8RowwiseChunksPerThread = 3;
-  constexpr int64_t kFp8RowwiseMaxVec8PerRow =
-      kFp8RowwiseBlockThreads * kFp8RowwiseChunksPerThread;
+  constexpr int64_t kSmallBlockThreads = 256;
+  constexpr int64_t kWideBlockThreads = 512;
+  constexpr int64_t kWideMaxVec8PerRow = kWideBlockThreads * 2;
   const int64_t M_pad = ((M + 15) / 16) * 16;
   c10::DeviceGuard guard(xc.device());
   torch::Tensor out_fp8 =
@@ -2155,9 +2214,9 @@ std::tuple<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
   }
   const auto stream = current_musa_stream(xc.device());
   const int64_t k8 = K >> 3;
-  if (k8 > kFp8RowwiseBlockThreads && k8 <= kFp8RowwiseMaxVec8PerRow) {
+  if (k8 > kSmallBlockThreads && k8 <= kWideMaxVec8PerRow) {
     bf16_to_rowwise_fp8_pad16_1pass_kernel<<<static_cast<uint32_t>(M_pad),
-                                             kFp8RowwiseBlockThreads,
+                                             kWideBlockThreads,
                                              0,
                                              stream>>>(
         xc.data_ptr<torch::BFloat16>(),
@@ -2167,7 +2226,7 @@ std::tuple<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
         K);
   } else {
     mk_bf16_to_rowwise_fp8_pad16_kernel<<<static_cast<uint32_t>(M_pad),
-                                          kFp8RowwiseBlockThreads,
+                                          kSmallBlockThreads,
                                           0,
                                           stream>>>(
         xc.data_ptr<torch::BFloat16>(),
@@ -2308,6 +2367,83 @@ __device__ __forceinline__ float block_max_var_warps(float v,
   }
   __syncthreads();
   return s_max[0];
+}
+
+// Two-elements-per-thread SwiGLU + rowwise FP8 quant for small widths (e.g.
+// TP8 shared expert I=288 -> 160 threads, 4x fewer serial exp/rcp per thread).
+__global__ void __launch_bounds__(160)
+    swiglu_rowwise_fp8_pad16_vec2_kernel(const torch::BFloat16* __restrict__ gu,
+                                         c10::Float8_e4m3fn* __restrict__ out,
+                                         float* __restrict__ out_scale,
+                                         int64_t valid_rows,
+                                         int32_t I,
+                                         float limit) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t i2 = I >> 1;
+  uint16_t* const dst2 = reinterpret_cast<uint16_t*>(out + row * I);
+  if (row >= valid_rows) {
+    if (tid == 0) {
+      out_scale[row] = 1.0f;
+    }
+    if (tid < i2) {
+      dst2[tid] = 0u;
+    }
+    return;
+  }
+  constexpr float kNegLog2E = -1.4426950408889634f;
+  float a0 = 0.0f;
+  float a1 = 0.0f;
+  float lmax = 0.0f;
+  if (tid < i2) {
+    const int64_t row_off = row * (static_cast<int64_t>(I) * 2);
+    const uint32_t g2 =
+        __ldg(reinterpret_cast<const uint32_t*>(gu + row_off) + tid);
+    const uint32_t u2 =
+        __ldg(reinterpret_cast<const uint32_t*>(gu + row_off + I) + tid);
+    float g0 = __uint_as_float(g2 << 16);
+    float g1 = __uint_as_float(g2 & 0xffff0000u);
+    float u0 = __uint_as_float(u2 << 16);
+    float u1 = __uint_as_float(u2 & 0xffff0000u);
+    if (limit > 0.0f) {
+      g0 = fminf(g0, limit);
+      g1 = fminf(g1, limit);
+      u0 = fminf(fmaxf(u0, -limit), limit);
+      u1 = fminf(fmaxf(u1, -limit), limit);
+    }
+    a0 = (g0 * __frcp_rn(1.0f + exp2f(g0 * kNegLog2E))) * u0;
+    a1 = (g1 * __frcp_rn(1.0f + exp2f(g1 * kNegLog2E))) * u1;
+    lmax = fmaxf(fabsf(a0), fabsf(a1));
+  }
+  constexpr uint32_t kMask = 0xffffffffu;
+#pragma unroll
+  for (int32_t d = 16; d > 0; d >>= 1) {
+    lmax = fmaxf(lmax, __shfl_xor_sync(kMask, lmax, d));
+  }
+  __shared__ float s_wmax[5];
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  if (lane == 0 && warp < 5) {
+    s_wmax[warp] = lmax;
+  }
+  __syncthreads();
+  const int32_t nwarps = static_cast<int32_t>(blockDim.x) >> 5;
+  float bmax = 0.0f;
+#pragma unroll
+  for (int32_t w = 0; w < 5; ++w) {
+    if (w < nwarps) {
+      bmax = fmaxf(bmax, s_wmax[w]);
+    }
+  }
+  const float scale = fmaxf(bmax * (1.0f / 448.0f), 1.0e-12f);
+  const float inv_s = 1.0f / scale;
+  if (tid == 0) {
+    out_scale[row] = scale;
+  }
+  if (tid < i2) {
+    dst2[tid] = static_cast<uint16_t>(__musa_cvt_float2_to_fp8x2(
+        make_float2(a0 * inv_s, a1 * inv_s), __MT_SATFINITE, __MT_E4M3));
+  }
 }
 
 // Single-iteration SwiGLU + rowwise FP8 quant for (I >> 3) <= 320 (e.g. I=2304
@@ -2517,7 +2653,20 @@ std::tuple<torch::Tensor, torch::Tensor> v13_mk_swiglu_rowwise_fp8_pad16(
   }
   const auto stream = current_musa_stream(gc.device());
   const int64_t i8 = I >> 3;
-  if ((I & 7) == 0 && i8 > 0 && i8 <= kSwigluOneIterMaxVec8) {
+  if ((I & 1) == 0 && I > 0 && I <= 320) {
+    const int64_t i2 = I >> 1;
+    const uint32_t threads = static_cast<uint32_t>(((i2 + 31) / 32) * 32);
+    swiglu_rowwise_fp8_pad16_vec2_kernel<<<static_cast<uint32_t>(M_pad),
+                                           threads,
+                                           0,
+                                           stream>>>(
+        gc.data_ptr<torch::BFloat16>(),
+        out_fp8.data_ptr<c10::Float8_e4m3fn>(),
+        out_scale.data_ptr<float>(),
+        valid_rows,
+        static_cast<int32_t>(I),
+        static_cast<float>(limit));
+  } else if ((I & 7) == 0 && i8 > 0 && i8 <= kSwigluOneIterMaxVec8) {
     const uint32_t threads = static_cast<uint32_t>(((i8 + 31) / 32) * 32);
     swiglu_rowwise_fp8_pad16_1iter_kernel<<<static_cast<uint32_t>(M_pad),
                                             threads,

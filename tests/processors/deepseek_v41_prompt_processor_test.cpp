@@ -503,6 +503,229 @@ TEST(DeepseekV41PromptProcessorTest, FastTokenizationMatchesExpandedPrompt) {
     EXPECT_EQ(actual, expected);
   }
   {
+    // Context-sensitive single-token delimiter stub proving all 3 added
+    // delimiters split and hit seg_cache_ while matching full tokenization.
+    class AtomicDelimTokenizer final : public Tokenizer {
+     public:
+      bool encode(const std::string_view& text,
+                  std::vector<int32_t>* ids,
+                  bool /*add_special_tokens*/ = true) const override {
+        ++encode_calls_;
+        ids->clear();
+        static constexpr std::array<std::string_view, 6> kDelims = {
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<｜tool▁outputs▁end｜>",
+            "<｜tool▁calls▁end｜>",
+            "</think>",
+        };
+        size_t pos = 0;
+        while (pos < text.size()) {
+          bool matched = false;
+          for (size_t i = 0; i < kDelims.size(); ++i) {
+            if (text.compare(pos, kDelims[i].size(), kDelims[i]) == 0) {
+              ids->emplace_back(500 + static_cast<int32_t>(i));
+              pos += kDelims[i].size();
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            // Context-sensitive bigram merge inside plain text.
+            if (pos + 1 < text.size() && text[pos] == 'o' &&
+                text[pos + 1] == 'k') {
+              ids->emplace_back(400);
+              pos += 2;
+            } else {
+              ids->emplace_back(static_cast<unsigned char>(text[pos]));
+              ++pos;
+            }
+          }
+        }
+        return true;
+      }
+      std::optional<int32_t> token_to_id(
+          const std::string_view& token) const override {
+        if (token == kDeepseekV41ImagePlaceholder) {
+          return kImageTokenId;
+        }
+        if (token == kDeepseekV41ImagePadPlaceholder) {
+          return kImagePadId;
+        }
+        return std::nullopt;
+      }
+      std::string id_to_token(int32_t /*id*/) const override { return ""; }
+      int32_t encode_calls() const { return encode_calls_.load(); }
+
+     private:
+      mutable std::atomic<int32_t> encode_calls_{0};
+    };
+
+    const AtomicDelimTokenizer atomic_tok;
+    DeepseekV41PromptProcessor atomic_proc(args, &atomic_tok);
+    std::string multi_delim(2100, 'y');
+    for (int32_t i = 0; i < 64; ++i) {
+      multi_delim.append("</think></think>");
+      multi_delim.append("<｜tool▁calls▁end｜><｜tool▁outputs▁end｜>ok ");
+    }
+    MMData empty;
+    std::vector<int32_t> actual;
+    std::vector<int32_t> expected;
+    atomic_proc.prewarm_prompt_segments(multi_delim, &atomic_tok);
+    const int32_t calls_after_prewarm = atomic_tok.encode_calls();
+    ASSERT_EQ(atomic_proc.process_and_tokenize(
+                  multi_delim, empty, &atomic_tok, actual),
+              1);
+    // Repeated lookup of the same >2048B prompt must hit seg_cache_.
+    const int32_t calls_before_repeat = atomic_tok.encode_calls();
+    std::vector<int32_t> repeat_actual;
+    ASSERT_EQ(atomic_proc.process_and_tokenize(
+                  multi_delim, empty, &atomic_tok, repeat_actual),
+              1);
+    EXPECT_EQ(atomic_tok.encode_calls(), calls_before_repeat);
+    EXPECT_GT(calls_after_prewarm, 0);
+    ASSERT_TRUE(atomic_tok.encode(multi_delim, &expected));
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(repeat_actual, expected);
+
+    // Reordering the three newly added delimiter atoms after the cached prefix
+    // hits seg_cache_ with zero encode calls iff all 3 delimiters are enabled
+    // (masks 000..110 all incur 1-2 misses).
+    std::string reordered(2100, 'y');
+    reordered.append("<｜tool▁outputs▁end｜>ok ");
+    reordered.append("<｜tool▁calls▁end｜>");
+    reordered.append("</think>");
+    const int32_t calls_before_reordered = atomic_tok.encode_calls();
+    std::vector<int32_t> reordered_actual;
+    std::vector<int32_t> reordered_expected;
+    ASSERT_EQ(atomic_proc.process_and_tokenize(
+                  reordered, empty, &atomic_tok, reordered_actual),
+              1);
+    EXPECT_EQ(atomic_tok.encode_calls() - calls_before_reordered, 0);
+    ASSERT_TRUE(atomic_tok.encode(reordered, &reordered_expected));
+    EXPECT_EQ(reordered_actual, reordered_expected);
+
+    // A fresh prefix sharing the cached suffix still verifies add_special
+    // handling and full-string equivalence.
+    std::string shifted = std::string(2100, 'q');
+    shifted.append(multi_delim.substr(2100));
+    const int32_t calls_before_shifted = atomic_tok.encode_calls();
+    std::vector<int32_t> shifted_actual;
+    std::vector<int32_t> shifted_expected;
+    ASSERT_EQ(atomic_proc.process_and_tokenize(
+                  shifted, empty, &atomic_tok, shifted_actual),
+              1);
+    EXPECT_EQ(atomic_tok.encode_calls() - calls_before_shifted, 1);
+    ASSERT_TRUE(atomic_tok.encode(shifted, &shifted_expected));
+    EXPECT_EQ(shifted_actual, shifted_expected);
+  }
+  {
+    // Non-atomic tokenizers merging "\n</think>" or "</think></think>" must
+    // disable "</think>" via the atomicity probe while keeping other single
+    // token delimiters active and matching full encode().
+    class MergingThinkTokenizer final : public Tokenizer {
+     public:
+      explicit MergingThinkTokenizer(std::string_view merged_pattern)
+          : merged_pattern_(merged_pattern) {}
+      bool encode(const std::string_view& text,
+                  std::vector<int32_t>* ids,
+                  bool /*add_special_tokens*/ = true) const override {
+        ++encode_calls_;
+        ids->clear();
+        size_t pos = 0;
+        while (pos < text.size()) {
+          if (text.compare(pos, merged_pattern_.size(), merged_pattern_) == 0) {
+            ids->emplace_back(999);
+            pos += merged_pattern_.size();
+          } else if (text.compare(pos, 8, "</think>") == 0) {
+            ids->emplace_back(998);
+            pos += 8;
+          } else if (text.compare(pos, 12, "<｜User｜>") == 0) {
+            ids->emplace_back(997);
+            pos += 12;
+          } else {
+            ids->emplace_back(static_cast<unsigned char>(text[pos]));
+            ++pos;
+          }
+        }
+        return true;
+      }
+      std::optional<int32_t> token_to_id(
+          const std::string_view& token) const override {
+        if (token == kDeepseekV41ImagePlaceholder) {
+          return kImageTokenId;
+        }
+        if (token == kDeepseekV41ImagePadPlaceholder) {
+          return kImagePadId;
+        }
+        return std::nullopt;
+      }
+      std::string id_to_token(int32_t /*id*/) const override { return ""; }
+      int32_t encode_calls() const { return encode_calls_.load(); }
+
+     private:
+      std::string_view merged_pattern_;
+      mutable std::atomic<int32_t> encode_calls_{0};
+    };
+    for (const std::string_view pattern : std::array<std::string_view, 3>{
+             "a</think>", "\n</think>", "</think></think>"}) {
+      const MergingThinkTokenizer merging_tok(pattern);
+      DeepseekV41PromptProcessor merging_proc(args, &merging_tok);
+      std::string seg_a("<｜User｜>hi");
+      seg_a.append(pattern);
+      seg_a.append("b");
+      std::string seg_b("<｜User｜>tail<｜Assistant｜>r");
+      seg_b.append(std::string(64, 'k'));
+      seg_b.append(pattern);
+      std::string text(2100, 'z');
+      text.append(seg_a);
+      text.append(seg_b);
+      MMData empty;
+      std::vector<int32_t> actual;
+      std::vector<int32_t> expected;
+      merging_proc.prewarm_prompt_segments(text, &merging_tok);
+      ASSERT_EQ(
+          merging_proc.process_and_tokenize(text, empty, &merging_tok, actual),
+          1);
+      ASSERT_TRUE(merging_tok.encode(text, &expected));
+      EXPECT_EQ(actual, expected) << "pattern=" << pattern;
+
+      // Reordering <｜User｜> segments must hit seg_cache_ (0 misses),
+      // proving <｜User｜> remains active even when </think> is disabled.
+      std::string reordered_user(2100, 'z');
+      reordered_user.append(seg_b);
+      reordered_user.append(seg_a);
+      const int32_t calls_before_reordered = merging_tok.encode_calls();
+      std::vector<int32_t> reordered_actual;
+      std::vector<int32_t> reordered_expected;
+      ASSERT_EQ(merging_proc.process_and_tokenize(
+                    reordered_user, empty, &merging_tok, reordered_actual),
+                1);
+      EXPECT_EQ(merging_tok.encode_calls() - calls_before_reordered, 0)
+          << "pattern=" << pattern;
+      ASSERT_TRUE(merging_tok.encode(reordered_user, &reordered_expected));
+      EXPECT_EQ(reordered_actual, reordered_expected) << "pattern=" << pattern;
+
+      // Dropping "<｜Assistant｜>r..." from seg_b must miss once: if the
+      // multi-token delimiter <｜Assistant｜> had mistakenly split seg_b,
+      // "<｜User｜>tail" would already be cached and incur 0 misses.
+      std::string without_assistant(2100, 'z');
+      without_assistant.append(seg_a);
+      without_assistant.append("<｜User｜>tail");
+      const int32_t calls_before_without = merging_tok.encode_calls();
+      std::vector<int32_t> without_actual;
+      std::vector<int32_t> without_expected;
+      ASSERT_EQ(merging_proc.process_and_tokenize(
+                    without_assistant, empty, &merging_tok, without_actual),
+                1);
+      EXPECT_EQ(merging_tok.encode_calls() - calls_before_without, 1)
+          << "pattern=" << pattern;
+      ASSERT_TRUE(merging_tok.encode(without_assistant, &without_expected));
+      EXPECT_EQ(without_actual, without_expected) << "pattern=" << pattern;
+    }
+  }
+  {
     const StubTokenizer cache_tokenizer(kImageTokenId, kImagePadId);
     DeepseekV41PromptProcessor cache_processor(args, &cache_tokenizer);
     std::vector<std::string> segments;

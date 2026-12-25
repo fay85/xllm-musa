@@ -110,13 +110,15 @@ __device__ __forceinline__ uint32_t w5s_cvt_f32x4_e4m3x4(float v0,
                                                          float v1,
                                                          float v2,
                                                          float v3) {
-  float4 f4;
-  f4.x = fminf(kFp8Max, fmaxf(-kFp8Max, v0));
-  f4.y = fminf(kFp8Max, fmaxf(-kFp8Max, v1));
-  f4.z = fminf(kFp8Max, fmaxf(-kFp8Max, v2));
-  f4.w = fminf(kFp8Max, fmaxf(-kFp8Max, v3));
+  const float2 p0 = make_float2(fminf(kFp8Max, fmaxf(-kFp8Max, v0)),
+                                fminf(kFp8Max, fmaxf(-kFp8Max, v1)));
+  const float2 p1 = make_float2(fminf(kFp8Max, fmaxf(-kFp8Max, v2)),
+                                fminf(kFp8Max, fmaxf(-kFp8Max, v3)));
   return static_cast<uint32_t>(
-      __musa_cvt_float4_to_fp8x4(f4, __MT_SATFINITE, __MT_E4M3));
+             __musa_cvt_float2_to_fp8x2(p0, __MT_SATFINITE, __MT_E4M3)) |
+         (static_cast<uint32_t>(
+              __musa_cvt_float2_to_fp8x2(p1, __MT_SATFINITE, __MT_E4M3))
+          << 16);
 }
 
 __global__ void __launch_bounds__(256)
@@ -2292,6 +2294,98 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// Single-CTA atomic histogram prep scan (avoids serial 4-way expert loop).
+__global__ void __launch_bounds__(256)
+    decode_ragged_prep_atomic_kernel(const int64_t* __restrict__ ids,
+                                     int32_t* __restrict__ links,
+                                     int32_t* __restrict__ offsets,
+                                     int32_t* __restrict__ labels,
+                                     int32_t num_routes,
+                                     int32_t first_expert,
+                                     int32_t local_experts,
+                                     int32_t total_labels) {
+  constexpr int32_t kMaxRoutes = 1024;
+  constexpr int32_t kMaxLocalExperts = 64;
+  __shared__ int8_t s_re[kMaxRoutes];
+  __shared__ int16_t s_loc[kMaxRoutes];
+  __shared__ int32_t s_cnt[kMaxLocalExperts];
+  __shared__ int32_t s_off[kMaxLocalExperts + 1];
+  __shared__ int32_t s_w0_sum;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tid < kMaxLocalExperts) {
+    s_cnt[tid] = 0;
+  }
+  __syncthreads();
+
+  for (int32_t r = tid; r < num_routes; r += 256) {
+    const int64_t e = __ldg(ids + r) - static_cast<int64_t>(first_expert);
+    if (e >= 0 && e < local_experts) {
+      s_re[r] = static_cast<int8_t>(e);
+      s_loc[r] = static_cast<int16_t>(atomicAdd(&s_cnt[e], 1));
+    } else {
+      s_re[r] = -1;
+      s_loc[r] = -1;
+    }
+  }
+  __syncthreads();
+
+  if (tid < kMaxLocalExperts) {
+    const int32_t c = (tid < local_experts) ? s_cnt[tid] : 0;
+    const int32_t pad = (c > 0) ? ((c + 15) & ~15) : 0;
+    int32_t sc = pad;
+    const int32_t lane = tid & 31;
+#pragma unroll
+    for (int32_t off = 1; off < 32; off <<= 1) {
+      const int32_t up = __shfl_up_sync(0xffffffffu, sc, off);
+      if (lane >= off) {
+        sc += up;
+      }
+    }
+    if (tid == 31) {
+      s_w0_sum = sc;
+    }
+    __syncwarp();
+    s_off[tid] = sc - pad;
+    if (tid == 63) {
+      s_off[64] = sc;
+    }
+  }
+  __syncthreads();
+  if (tid >= 32 && tid < 64) {
+    s_off[tid] += s_w0_sum;
+  }
+  if (tid == 63) {
+    s_off[64] += s_w0_sum;
+  }
+  __syncthreads();
+  if (tid <= local_experts) {
+    offsets[tid] = s_off[tid];
+  }
+
+  for (int32_t r = tid; r < num_routes; r += 256) {
+    const int32_t e = static_cast<int32_t>(s_re[r]);
+    links[r] = (e < 0) ? -1 : (s_off[e] + static_cast<int32_t>(s_loc[r]));
+  }
+
+  const int32_t exp_idx = tid >> 2;
+  if (exp_idx < local_experts) {
+    const int32_t sub = tid & 3;
+    const int32_t base = s_off[exp_idx];
+    const int32_t end = s_off[exp_idx + 1];
+    const int32_t cnt = s_cnt[exp_idx];
+    for (int32_t pos = base + sub; pos < end; pos += 4) {
+      if (pos < total_labels) {
+        labels[pos] = (pos < base + cnt) ? exp_idx : -1;
+      }
+    }
+  }
+  const int32_t total_live = s_off[local_experts];
+  for (int32_t pos = total_live + tid; pos < total_labels; pos += 256) {
+    labels[pos] = -1;
+  }
+}
+
 // Single-CTA 4-way parallel prep scan (zero redundant multi-CTA scanning).
 __global__ void __launch_bounds__(256)
     decode_ragged_prep_4way_kernel(const int64_t* __restrict__ ids,
@@ -2784,15 +2878,29 @@ deepseek_v41_w4a8_forward_raw_ragged_decode(const torch::Tensor& input,
         static_cast<float>(1.0 / input_scale));
     check_musa_kernel_launch("V4.1 MK W9Z fused prep+pack");
   } else if (expert_ids.numel() > 0 && expert_ids.numel() <= 1024 && e <= 64) {
-    decode_ragged_prep_4way_kernel<<<1, 256, 0, stream>>>(
-        expert_ids.data_ptr<int64_t>(),
-        links.data_ptr<int32_t>(),
-        offsets.data_ptr<int32_t>(),
-        labels.data_ptr<int32_t>(),
-        static_cast<int32_t>(expert_ids.numel()),
-        static_cast<int32_t>(first_expert),
-        static_cast<int32_t>(e),
-        static_cast<int32_t>(total));
+    static const bool use_atomic_prep =
+        util::get_bool_env("XLLM_DSV41_RAGGED_PREP_ATOMIC", true);
+    if (use_atomic_prep) {
+      decode_ragged_prep_atomic_kernel<<<1, 256, 0, stream>>>(
+          expert_ids.data_ptr<int64_t>(),
+          links.data_ptr<int32_t>(),
+          offsets.data_ptr<int32_t>(),
+          labels.data_ptr<int32_t>(),
+          static_cast<int32_t>(expert_ids.numel()),
+          static_cast<int32_t>(first_expert),
+          static_cast<int32_t>(e),
+          static_cast<int32_t>(total));
+    } else {
+      decode_ragged_prep_4way_kernel<<<1, 256, 0, stream>>>(
+          expert_ids.data_ptr<int64_t>(),
+          links.data_ptr<int32_t>(),
+          offsets.data_ptr<int32_t>(),
+          labels.data_ptr<int32_t>(),
+          static_cast<int32_t>(expert_ids.numel()),
+          static_cast<int32_t>(first_expert),
+          static_cast<int32_t>(e),
+          static_cast<int32_t>(total));
+    }
     w9z_decode_ragged_pack_vec8_kernel<<<static_cast<uint32_t>(m),
                                          256,
                                          0,
