@@ -2802,7 +2802,7 @@ def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> 
         inf_target.load_weights([{"lm_head.weight": draft_weight}])
         assert torch.is_inference(inf_target.lm_head.weight)
 
-    draft_inf = _make_draft(tie_word_embeddings=False)
+    draft_inf = _make_draft(tie_word_embeddings=False, lm_head_present=False)
     inf_builds: list[int] = []
 
     def _build_inf(w: torch.Tensor):
@@ -2839,7 +2839,7 @@ def test_non_mp31_device_disables_fp8_draft_lm_head_and_skinny_gemm(monkeypatch:
     from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead, supports_fp8_draft_lm_head
     from xllm.python_v2.platforms.musa.ops.tilelang import fp8 as fp8_mod
 
-    device = torch.device("musa", 0)
+    device = SimpleNamespace(type="musa", index=0)
     cols, k = 124160, 5120
     k_blocks = k // 128
 
