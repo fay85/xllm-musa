@@ -337,6 +337,7 @@ TEST(VlmWorkerSamplingTest,
           options.backend("vlm")
               .enable_graph(false)
               .enable_schedule_overlap(false)
+              .enable_speculative_decode(true)
               .speculative_algorithm("DSpark")
               .num_speculative_tokens(1);
           SamplingVlmWorker worker(parallel, device, options, args);

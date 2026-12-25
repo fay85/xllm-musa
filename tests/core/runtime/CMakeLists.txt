@@ -359,18 +359,26 @@ if(USE_NPU OR USE_MLU)
   )
 endif()
 
-if(USE_MLU)
+if(USE_MLU OR USE_MUSA)
   # Fork before device initialization to test sampling on orthogonal TP/CP groups.
   cc_test(
     NAME vlm_worker_sampling_test
     SRCS vlm_worker_sampling_test.cpp
     DEPS :runtime :model_loader :platform :util :parallel_state
-         GTest::gtest_main torch_mlu glog::glog
+         GTest::gtest_main glog::glog
   )
+  if(USE_MLU)
+    target_link_libraries(vlm_worker_sampling_test PRIVATE torch_mlu)
+  elseif(USE_MUSA)
+    target_link_libraries(vlm_worker_sampling_test PRIVATE
+      torch_musa "$<LINK_GROUP:RESCAN,platform,config,util>")
+  endif()
   set_tests_properties(
     VlmWorkerSamplingTest.OverlapTokensAgreeAcrossTpAndCpAfterRngDiverges
     PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+endif()
 
+if(USE_MLU)
   # Fork ranks before device initialization to exercise real TP/DP/EP groups.
   cc_test(
     NAME

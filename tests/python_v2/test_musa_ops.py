@@ -2460,6 +2460,56 @@ def test_row_argmax_and_greedy_spec_accept() -> None:
         got = greedy_spec_accept(target_ids.reshape(-1), draft_ids)
         torch.testing.assert_close(got, expected)
 
+    from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+
+    big_logits = torch.empty((65536, 16384), dtype=torch.bfloat16, device=device)
+    assert not distributed._can_use_row_argmax(big_logits)
+    del big_logits
+    _assert_check_aborts(
+        "x = torch.empty((65536, 16384), dtype=torch.bfloat16, device='musa:0')\ntorch.ops.xllm_ops.row_argmax(x)\n"
+    )
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_tp2_ipc_ops_validation() -> None:
+    """Verify TP2 IPC ops validate output dtype, pointer tables, and non-null alignment."""
+    setup = (
+        "dev = torch.device('musa', 0)\n"
+        "good_ptrs = torch.full((8,), 128, dtype=torch.int64, device='cpu')\n"
+        "inp = torch.zeros((2, 16), dtype=torch.bfloat16, device=dev)\n"
+        "out = torch.zeros((2, 32), dtype=torch.bfloat16, device=dev)\n"
+        "out_u8 = torch.zeros((2, 32), dtype=torch.uint8, device=dev)\n"
+        "lv = torch.zeros((2,), dtype=torch.float32, device=dev)\n"
+        "li = torch.zeros((2,), dtype=torch.int64, device=dev)\n"
+        "gi = torch.zeros((2,), dtype=torch.int64, device=dev)\n"
+    )
+    # tp_ipc_all_gather_last_dim: mismatched output dtype
+    _assert_check_aborts(
+        setup + "torch.ops.xllm_ops.tp_ipc_all_gather_last_dim(good_ptrs, good_ptrs, inp, out_u8, 0, 2, 1024)\n"
+    )
+    # tp_ipc_all_gather_last_dim: invalid pointer tables & null/unaligned peer pointers
+    for expr in (
+        "good_ptrs.to(dev), good_ptrs",
+        "torch.full((8,), 128, dtype=torch.int32), good_ptrs",
+        "torch.full((2,), 128, dtype=torch.int64), good_ptrs",
+        "torch.full((16,), 128, dtype=torch.int64)[::2], good_ptrs",
+        "torch.zeros((8,), dtype=torch.int64), good_ptrs",
+        "good_ptrs, torch.full((8,), 16, dtype=torch.int64)",
+        "torch.full((8,), 8, dtype=torch.int64), good_ptrs",
+    ):
+        _assert_check_aborts(setup + f"torch.ops.xllm_ops.tp_ipc_all_gather_last_dim({expr}, inp, out, 0, 2, 1024)\n")
+    # tp_ipc_argmax_reduce: invalid pointer tables & null/unaligned peer pointers
+    for expr in (
+        "good_ptrs.to(dev), good_ptrs",
+        "torch.full((8,), 128, dtype=torch.int32), good_ptrs",
+        "torch.full((2,), 128, dtype=torch.int64), good_ptrs",
+        "torch.full((16,), 128, dtype=torch.int64)[::2], good_ptrs",
+        "torch.zeros((8,), dtype=torch.int64), good_ptrs",
+        "good_ptrs, torch.full((8,), 16, dtype=torch.int64)",
+        "torch.full((8,), 8, dtype=torch.int64), good_ptrs",
+    ):
+        _assert_check_aborts(setup + f"torch.ops.xllm_ops.tp_ipc_argmax_reduce({expr}, lv, li, gi, 16, 0, 2)\n")
+
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_fp8_draft_lm_head() -> None:
@@ -2518,11 +2568,36 @@ def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> 
 
     from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
     from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+    from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
 
-    def _make_draft(*, shared: bool, vocab: int = 256, hidden: int = 128, tp_size: int = 2) -> Qwen3_5MtpForCausalLM:
+    vocab, hidden, tp_size = 256, 128, 2
+    local_vocab = vocab // tp_size
+
+    def _make_weight(peak_token: int) -> torch.Tensor:
+        w = torch.zeros(vocab, hidden, dtype=torch.bfloat16)
+        w[peak_token, 0] = 5.0
+        return w
+
+    def _make_state(source_kind: str, weight: torch.Tensor) -> list[dict[str, torch.Tensor]]:
+        state = {
+            "mtp.fc.weight": torch.zeros(hidden, 2 * hidden, dtype=torch.bfloat16),
+            "embed_tokens.weight": _make_weight(3),
+        }
+        if source_kind == "mtp.lm_head.weight":
+            state["mtp.lm_head.weight"] = weight
+        elif source_kind == "lm_head.weight":
+            state["lm_head.weight"] = weight
+        elif source_kind == "embed_tokens.weight":
+            state["embed_tokens.weight"] = weight
+        else:
+            raise AssertionError(source_kind)
+        return [state]
+
+    def _make_draft(*, tie_word_embeddings: bool = True, lm_head_present: bool = True) -> Qwen3_5MtpForCausalLM:
         draft = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
         torch.nn.Module.__init__(draft)
         draft.device = torch.device("cpu")
+        draft.dtype = torch.bfloat16
         draft.cfg = Qwen3_5Config.from_dict(
             {
                 "hidden_size": hidden,
@@ -2533,73 +2608,183 @@ def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> 
                 "head_dim": 64,
                 "vocab_size": vocab,
                 "tp_size": tp_size,
+                "tp_rank": 0,
+                "tie_word_embeddings": tie_word_embeddings,
                 "layer_types": ["full_attention"],
                 "weight_quant_method": "fp8",
             }
         )
-        draft.lm_head = SimpleNamespace(
-            weight=torch.ones(vocab // tp_size, hidden, dtype=torch.bfloat16),
-            tp_size=tp_size,
+        draft.model = SimpleNamespace(load_weights=lambda _: None)
+        draft.lm_head = (
+            ColumnParallelLinear(
+                hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=draft.device
+            )
+            if lm_head_present
+            else None
         )
-        draft._shared_vocab_lm_head = shared
-        draft._fp8_draft_lm_head = SimpleNamespace(tag="draft_fp8")
+        draft._fp8_draft_lm_head = None
         return draft
 
-    # Case A: Same shape, independent draft-owned weights -> preserve both BF16 and FP8.
-    draft_owned = _make_draft(shared=False)
-    orig_bf16 = draft_owned.lm_head
-    orig_fp8 = draft_owned._fp8_draft_lm_head
-    source_same_shape = SimpleNamespace(
-        get_lm_head=lambda: SimpleNamespace(weight=torch.full((128, 128), 2.0, dtype=torch.bfloat16), tp_size=2),
-        cfg=SimpleNamespace(tp_size=2, weight_quant_method="fp8"),
-    )
-    draft_owned.share_lm_head(source_same_shape)
-    assert draft_owned.lm_head is orig_bf16
-    assert draft_owned._fp8_draft_lm_head is orig_fp8
+    def _make_target(weight_full: torch.Tensor, *, tp_size_override: int = tp_size, cfg_present: bool = True):
+        head = ColumnParallelLinear(
+            hidden, local_vocab, tp_size_override, gather_output=True, dtype=torch.bfloat16, device=torch.device("cpu")
+        )
+        head.weight.data = prepare_column_parallel_weight(weight_full.narrow(0, 0, local_vocab).clone())
+        cfg = SimpleNamespace(tp_size=tp_size_override, weight_quant_method="fp8") if cfg_present else None
+        return SimpleNamespace(get_lm_head=lambda: head, cfg=cfg), head
 
-    # Case B: Same TP, different vocab shape -> reject sharing and preserve both BF16 and FP8.
-    draft_diff_shape = _make_draft(shared=True)
-    orig_bf16 = draft_diff_shape.lm_head
-    orig_fp8 = draft_diff_shape._fp8_draft_lm_head
-    source_diff_shape = SimpleNamespace(
-        get_lm_head=lambda: SimpleNamespace(weight=torch.full((256, 128), 3.0, dtype=torch.bfloat16), tp_size=2),
-        cfg=SimpleNamespace(tp_size=2, weight_quant_method="fp8"),
-    )
-    draft_diff_shape.share_lm_head(source_diff_shape)
-    assert draft_diff_shape.lm_head is orig_bf16
-    assert draft_diff_shape._fp8_draft_lm_head is orig_fp8
+    draft_weight = _make_weight(7)
+    target_weight = _make_weight(11)
+    target, target_head = _make_target(target_weight)
 
-    # Case C: Switching shared draft to a BF16 source rebuilds FP8 draft head when supported,
-    # and clears it to None when unsupported (e.g. CPU / unaligned weight).
-    draft_switch = _make_draft(shared=True)
-    bf16_source_head = SimpleNamespace(weight=torch.full((128, 128), 4.0, dtype=torch.bfloat16), tp_size=2)
-    source_bf16 = SimpleNamespace(
-        get_lm_head=lambda: bf16_source_head,
-        cfg=SimpleNamespace(tp_size=2, weight_quant_method=""),
-    )
-    draft_switch.share_lm_head(source_bf16)
-    assert draft_switch.lm_head is bf16_source_head
-    assert draft_switch._fp8_draft_lm_head is None
+    # 1. Real load_weights -> share_lm_head across all 3 independent sources preserves Draft argmax (token 7).
+    for source_kind in ("mtp.lm_head.weight", "lm_head.weight", "embed_tokens.weight"):
+        draft = _make_draft(tie_word_embeddings=True)
+        draft.load_weights(_make_state(source_kind, draft_weight))
+        orig_head = draft.lm_head
+        draft.share_lm_head(target)
+        assert draft.lm_head is orig_head, f"{source_kind} was overwritten by Target"
+        assert draft.lm_head.weight[:, 0].argmax().item() == 7
+        assert target_head.weight[:, 0].argmax().item() == 11
 
-    draft_bf16_fp8 = _make_draft(shared=True)
-    bf16_sentinel_fp8 = SimpleNamespace(tag="bf16_fp8")
-    monkeypatch.setattr(draft_bf16_fp8, "_maybe_build_fp8_draft_lm_head", lambda w: bf16_sentinel_fp8)
-    draft_bf16_fp8.share_lm_head(source_bf16)
-    assert draft_bf16_fp8.lm_head is bf16_source_head
-    assert draft_bf16_fp8._fp8_draft_lm_head is bf16_sentinel_fp8
+    # 2. Same-source weight (equal to Target) deduplicates lm_head and reuses existing FP8 head;
+    #    reloading an independent Draft afterwards MUST unalias and NOT mutate Target's weight.
+    for source_kind in ("lm_head.weight", "embed_tokens.weight"):
+        draft = _make_draft(tie_word_embeddings=True)
+        built_fp8 = SimpleNamespace(tag=f"fp8_{source_kind}")
+        build_calls: list[int] = []
 
-    # Case D: Shared FP8 source updates both BF16 head and FP8 draft head together.
-    draft_fp8 = _make_draft(shared=True)
-    sentinel_fp8 = SimpleNamespace(tag="new_fp8")
-    monkeypatch.setattr(draft_fp8, "_maybe_build_fp8_draft_lm_head", lambda w: sentinel_fp8)
-    fp8_source_head = SimpleNamespace(weight=torch.full((128, 128), 5.0, dtype=torch.bfloat16), tp_size=2)
-    source_fp8 = SimpleNamespace(
-        get_lm_head=lambda: fp8_source_head,
-        cfg=SimpleNamespace(tp_size=2, weight_quant_method="fp8"),
+        def _build(_w: torch.Tensor, *, _sentinel=built_fp8, _calls=build_calls):
+            _calls.append(1)
+            return _sentinel
+
+        monkeypatch.setattr(draft, "_maybe_build_fp8_draft_lm_head", _build)
+        draft.load_weights(_make_state(source_kind, target_weight))
+        assert len(build_calls) == 1
+        draft.share_lm_head(target)
+        assert draft.lm_head is target_head
+        assert draft._fp8_draft_lm_head is built_fp8
+        assert len(build_calls) == 1  # reused without rebuilding
+
+        # Calling share_lm_head again with the same aliased source is idempotent.
+        draft.share_lm_head(target)
+        assert len(build_calls) == 1
+
+        # Reloading an independent Draft must unalias and keep Target intact.
+        draft.load_weights(_make_state("mtp.lm_head.weight", draft_weight))
+        assert draft.lm_head is not target_head
+        assert draft.lm_head.weight[:, 0].argmax().item() == 7
+        assert target_head.weight[:, 0].argmax().item() == 11
+
+    # 3. Missing Draft lm_head (None) accepts valid Target and builds FP8 head.
+    draft_none = _make_draft(lm_head_present=False)
+    sentinel_fp8 = SimpleNamespace(tag="built_from_target")
+    monkeypatch.setattr(draft_none, "_maybe_build_fp8_draft_lm_head", lambda w: sentinel_fp8)
+    draft_none.share_lm_head(target)
+    assert draft_none.lm_head is target_head
+    assert draft_none._fp8_draft_lm_head is sentinel_fp8
+
+    # 4. Boundary rejections: missing cfg, mismatched tp_size, wrong dtype, wrong device, wrong shape.
+    draft_guard = _make_draft(lm_head_present=False)
+    bad_no_cfg, _ = _make_target(target_weight, cfg_present=False)
+    bad_tp, _ = _make_target(target_weight, tp_size_override=4)
+    bad_dtype_head = SimpleNamespace(weight=target_head.weight.float(), tp_size=tp_size)
+    bad_dtype = SimpleNamespace(get_lm_head=lambda: bad_dtype_head, cfg=SimpleNamespace(tp_size=tp_size))
+    bad_shape_head = SimpleNamespace(
+        weight=torch.zeros((local_vocab * 2, hidden), dtype=torch.bfloat16), tp_size=tp_size
     )
-    draft_fp8.share_lm_head(source_fp8)
-    assert draft_fp8.lm_head is fp8_source_head
-    assert draft_fp8._fp8_draft_lm_head is sentinel_fp8
+    bad_shape = SimpleNamespace(get_lm_head=lambda: bad_shape_head, cfg=SimpleNamespace(tp_size=tp_size))
+    bad_dev_head = SimpleNamespace(weight=target_head.weight.to("meta"), tp_size=tp_size)
+    bad_dev = SimpleNamespace(get_lm_head=lambda: bad_dev_head, cfg=SimpleNamespace(tp_size=tp_size))
+    for bad_source in (bad_no_cfg, bad_tp, bad_dtype, bad_shape, bad_dev):
+        draft_guard.share_lm_head(bad_source)
+        assert draft_guard.lm_head is None
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen3_5_mtp_share_lm_head_musa_col_major(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
+    from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
+
+    device = torch.device("musa", 0)
+    vocab, hidden, tp_size = 512, 256, 2
+    local_vocab = vocab // tp_size
+    torch.manual_seed(77)
+    target_full = torch.randn(vocab, hidden, dtype=torch.bfloat16, device=device) * 0.02
+    target_head = ColumnParallelLinear(
+        hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=device
+    )
+    target_head.weight.data = prepare_column_parallel_weight(target_full.narrow(0, 0, local_vocab).clone())
+    assert not target_head.weight.is_contiguous()
+    target = SimpleNamespace(
+        get_lm_head=lambda: target_head,
+        cfg=SimpleNamespace(tp_size=tp_size, weight_quant_method=""),
+    )
+
+    draft = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.device = device
+    draft.dtype = torch.bfloat16
+    draft.cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": hidden,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": vocab,
+            "tp_size": tp_size,
+            "tp_rank": 0,
+            "tie_word_embeddings": True,
+            "layer_types": ["full_attention"],
+            "weight_quant_method": "",
+        }
+    )
+    draft.model = SimpleNamespace(load_weights=lambda _: None)
+    draft.lm_head = ColumnParallelLinear(
+        hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=device
+    )
+    draft._fp8_draft_lm_head = None
+
+    # Same-source col-major weight deduplicates and preserves existing FP8 draft head without rebuilding.
+    draft.load_weights(
+        [
+            {
+                "mtp.fc.weight": torch.zeros(hidden, 2 * hidden, dtype=torch.bfloat16, device=device),
+                "embed_tokens.weight": target_full,
+            }
+        ]
+    )
+    assert isinstance(draft._fp8_draft_lm_head, MusaFP8DraftLMHead)
+    orig_fp8 = draft._fp8_draft_lm_head
+    draft.share_lm_head(target)
+    assert draft.lm_head is target_head
+    assert draft._fp8_draft_lm_head is orig_fp8
+
+    # Building from non-contiguous col-major source_weight must NOT call full-matrix .contiguous().
+    orig_from_bf16 = MusaFP8DraftLMHead.from_bf16_weight
+    seen_contiguous: list[bool] = []
+
+    def _spy(bf16_weight: torch.Tensor, **kwargs):
+        seen_contiguous.append(bool(bf16_weight.is_contiguous()))
+        return orig_from_bf16(bf16_weight, **kwargs)
+
+    monkeypatch.setattr(MusaFP8DraftLMHead, "from_bf16_weight", staticmethod(_spy))
+    draft_none = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+    torch.nn.Module.__init__(draft_none)
+    draft_none.device = device
+    draft_none.dtype = torch.bfloat16
+    draft_none.cfg = draft.cfg
+    draft_none.lm_head = None
+    draft_none._fp8_draft_lm_head = None
+    draft_none.share_lm_head(target)
+    assert seen_contiguous == [False]
+    assert isinstance(draft_none._fp8_draft_lm_head, MusaFP8DraftLMHead)
 
 
 def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
@@ -2630,6 +2815,8 @@ def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
                     shard[2, 100] = 9.0
                     if rank == 1:
                         shard[3, 50] = float("nan")
+                else:
+                    shard[4].fill_(float("-inf"))
                 got = distributed.tp_argmax(shard, 2)
                 peers = [torch.empty_like(shard) for _ in range(2)]
                 dist.all_gather(peers, shard)
@@ -2642,15 +2829,40 @@ def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
                         got.index_select(0, finite_rows), full.index_select(0, finite_rows).argmax(-1)
                     )
                 else:
-                    torch.testing.assert_close(got, full.argmax(-1))
+                    assert got[4].item() == 0, f"expected 0 on all -inf row, got {got[4].item()}"
+                    finite_rows = torch.tensor([0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], device=device)
+                    torch.testing.assert_close(
+                        got.index_select(0, finite_rows), full.index_select(0, finite_rows).argmax(-1)
+                    )
 
-            # 2. Eager tp_all_gather via ipc_all_gather_last_dim.
+            # 2. Eager & Graph tp_all_gather via ipc_all_gather_last_dim, including >2 MiB multi-chunk (4 MiB).
             torch.manual_seed(1234 + rank)
             ag_in = torch.randn(8, 16384, dtype=torch.bfloat16, device=device)
             ag_got = distributed.tp_all_gather(ag_in, dim=-1, world_size=2)
             ag_peers = [torch.empty_like(ag_in) for _ in range(2)]
             dist.all_gather(ag_peers, ag_in)
             torch.testing.assert_close(ag_got, torch.cat(ag_peers, dim=-1), rtol=0, atol=0)
+
+            big_ag_in = torch.randn(128, 16384, dtype=torch.bfloat16, device=device)
+            assert big_ag_in.nbytes == 4 * 1024 * 1024
+            assert big_ag_in.nbytes > comm._gather_max_bytes
+            big_ag_got = distributed.tp_all_gather(big_ag_in, dim=-1, world_size=2)
+            big_ag_peers = [torch.empty_like(big_ag_in) for _ in range(2)]
+            dist.all_gather(big_ag_peers, big_ag_in)
+            torch.testing.assert_close(big_ag_got, torch.cat(big_ag_peers, dim=-1), rtol=0, atol=0)
+
+            with prepare_tp_norm_inputs() as registration:
+                distributed.tp_all_gather(big_ag_in, dim=-1, world_size=2)
+            big_ag_graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(big_ag_graph, stream=stream, capture_error_mode="relaxed"):
+                big_ag_graph_out = distributed.tp_all_gather(big_ag_in, dim=-1, world_size=2)
+            registration.bind()
+            for step in range(16):
+                torch.manual_seed(4000 + step * 10 + rank)
+                big_ag_in.normal_()
+                big_ag_graph.replay()
+                dist.all_gather(big_ag_peers, big_ag_in)
+                torch.testing.assert_close(big_ag_graph_out, torch.cat(big_ag_peers, dim=-1), rtol=0, atol=0)
 
             # 3. Asymmetric storage_offset (rank 0 aligned % 16 == 0, rank 1 unaligned % 16 == 2):
             #    both ranks must still take the IPC all-gather path in eager and Graph replay.
@@ -2669,7 +2881,7 @@ def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
             with registration.capture(), torch.musa.graph(ag_graph, stream=stream, capture_error_mode="relaxed"):
                 ag_graph_out = distributed.tp_all_gather(offset_in, dim=-1, world_size=2)
             registration.bind()
-            for step in range(2):
+            for step in range(16):
                 torch.manual_seed(3000 + step * 10 + rank)
                 offset_in.normal_()
                 ag_graph.replay()
@@ -2685,13 +2897,49 @@ def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
                 graph_tokens = distributed.tp_argmax(shard, 2)
             registration.bind()
             peers = [torch.empty_like(shard) for _ in range(2)]
-            for step in range(3):
+            for step in range(16):
                 torch.manual_seed(2000 + step * 10 + rank)
                 shard.normal_()
                 graph.replay()
                 dist.all_gather(peers, shard)
                 expected = torch.cat(peers, dim=-1).argmax(-1)
                 torch.testing.assert_close(graph_tokens, expected)
+
+            # 5. MUSA Graph capture + replay for cols=512 all -inf row (branchless sentinel sanitization).
+            small_shard = torch.zeros(4, 512, dtype=torch.bfloat16, device=device)
+            with prepare_tp_norm_inputs() as registration:
+                distributed.tp_argmax(small_shard, 2)
+            small_graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(small_graph, stream=stream, capture_error_mode="relaxed"):
+                small_graph_tokens = distributed.tp_argmax(small_shard, 2)
+            registration.bind()
+            small_shard.fill_(float("-inf"))
+            small_graph.replay()
+            assert torch.all(small_graph_tokens == 0).item()
+
+            # 6. TP2 MusaFP8DraftLMHead with non-contiguous col-major shard.
+            from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
+            from xllm.python_v2.platforms.musa.ops.linear import prepare_column_parallel_weight
+            from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import fp8_linear
+
+            torch.manual_seed(555 + rank)
+            w_shard = torch.randn(2048, 5120, dtype=torch.bfloat16, device=device) * 0.02
+            w_col = prepare_column_parallel_weight(w_shard.clone())
+            assert not w_col.is_contiguous()
+            draft_head = MusaFP8DraftLMHead.from_bf16_weight(w_col, tp_size=2)
+            torch.manual_seed(777)
+            hidden = torch.randn(32, 5120, dtype=torch.bfloat16, device=device)
+            got_tokens = draft_head.greedy_tokens(hidden)
+            local_fp8_logits = fp8_linear(hidden.contiguous(), draft_head.weight_fp8, draft_head.weight_scale)
+            fp8_peers = [torch.empty_like(local_fp8_logits) for _ in range(2)]
+            dist.all_gather(fp8_peers, local_fp8_logits)
+            torch.testing.assert_close(got_tokens, torch.cat(fp8_peers, dim=-1).argmax(-1))
+            local_ref = torch.nn.functional.linear(hidden, w_shard)
+            ref_peers = [torch.empty_like(local_ref) for _ in range(2)]
+            dist.all_gather(ref_peers, local_ref)
+            ref_tokens = torch.cat(ref_peers, dim=-1).argmax(-1)
+            match_rate = (got_tokens == ref_tokens).float().mean().item()
+            assert match_rate >= 0.75, f"TP2 FP8 draft LM head greedy match rate too low: {match_rate}"
         stream.synchronize()
         dist.barrier()
     finally:

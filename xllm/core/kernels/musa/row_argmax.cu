@@ -25,7 +25,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/sampling.cuh"
+#include "core/kernels/musa/sampling.h"
 
 namespace xllm::kernel::musa {
 
@@ -209,10 +210,14 @@ bool is_16b_aligned(const torch::Tensor& tensor) {
 }  // namespace
 
 bool row_argmax_supported(const torch::Tensor& input) {
-  return input.defined() && !input.is_cpu() && input.dim() >= 1 &&
-         input.scalar_type() == torch::kBFloat16 && input.is_contiguous() &&
-         input.size(-1) >= kMinCols && input.size(-1) % kBf16PerVector == 0 &&
-         input.numel() > 0 && is_16b_aligned(input);
+  if (!input.defined() || input.is_cpu() || input.dim() < 1 ||
+      input.scalar_type() != torch::kBFloat16 || !input.is_contiguous() ||
+      input.size(-1) < kMinCols || input.size(-1) % kBf16PerVector != 0 ||
+      input.numel() <= 0 || !is_16b_aligned(input)) {
+    return false;
+  }
+  const int64_t rows = input.numel() / input.size(-1);
+  return rows > 0 && rows <= sampling_detail::kMaxGridY;
 }
 
 torch::Tensor row_argmax(const torch::Tensor& input,

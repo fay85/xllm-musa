@@ -200,17 +200,23 @@ def _try_ipc_tp_reduce(
     return reduced
 
 
+_ROW_ARGMAX_MAX_GRID_Y = 65535
+
+
 def _can_use_row_argmax(logits: torch.Tensor) -> bool:
-    return (
-        logits.device.type == "musa"
-        and logits.dtype == torch.bfloat16
-        and logits.is_contiguous()
-        and logits.ndim >= 1
-        and logits.shape[-1] >= 16384
-        and logits.shape[-1] % 8 == 0
-        and logits.numel() > 0
-        and logits.data_ptr() % 16 == 0
-    )
+    if (
+        logits.device.type != "musa"
+        or logits.dtype != torch.bfloat16
+        or not logits.is_contiguous()
+        or logits.ndim < 1
+        or logits.shape[-1] < 16384
+        or logits.shape[-1] % 8 != 0
+        or logits.numel() <= 0
+        or logits.data_ptr() % 16 != 0
+    ):
+        return False
+    rows = logits.numel() // logits.shape[-1]
+    return 0 < rows <= _ROW_ARGMAX_MAX_GRID_Y
 
 
 def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tensor:
@@ -323,8 +329,15 @@ def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
                     local_values, local_indices = torch.ops.xllm_ops.row_argmax_with_values(logits)
                 else:
                     values, indices = logits.max(-1)
-                    local_values = values.to(torch.float32).contiguous()
-                    local_indices = indices.to(torch.int64).contiguous()
+                    local_values = values.to(torch.float32)
+                    local_indices = indices.to(torch.int64)
+                    # MUSA small reductions may return sentinel indices (e.g. -1) on all -inf rows.
+                    # Use branchless torch.where so this stays safe under MUSA Graph capture.
+                    invalid = (local_indices < 0) | (local_indices >= logits.shape[1]) | (local_values == float("-inf"))
+                    local_values = torch.where(
+                        invalid, local_values.new_full((), float("-inf")), local_values
+                    ).contiguous()
+                    local_indices = torch.where(invalid, local_indices.new_zeros(()), local_indices).contiguous()
                 reduced = communicator.ipc_argmax_reduce(local_values, local_indices, logits.shape[1])
                 if reduced is not None:
                     return reduced

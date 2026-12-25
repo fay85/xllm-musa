@@ -29,7 +29,6 @@ limitations under the License.
 #ifdef USE_MLU
 #include "kernels/mlu/bangc/include/random_sample.h"
 #elif defined(USE_MUSA)
-#include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/sampling.h"
 #endif
 

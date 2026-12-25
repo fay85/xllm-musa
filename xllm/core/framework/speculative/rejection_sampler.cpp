@@ -27,7 +27,6 @@ limitations under the License.
 #ifdef USE_MLU
 #include "kernels/mlu/bangc/include/rejection_sample.h"
 #elif defined(USE_MUSA)
-#include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/sampling.h"
 #elif defined(USE_NPU)
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"

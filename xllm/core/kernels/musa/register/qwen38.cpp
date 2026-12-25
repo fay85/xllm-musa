@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/sampling.h"
 
 namespace xllm {
 namespace {

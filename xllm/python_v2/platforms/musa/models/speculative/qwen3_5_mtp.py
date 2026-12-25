@@ -34,7 +34,7 @@ from xllm.python_v2.platforms.musa.models.qwen3_5 import (
     _resolve_language_model_root,
 )
 from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
-from xllm.python_v2.platforms.musa.ops.linear import prepare_column_parallel_weight
+from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
 from xllm.python_v2.utils.utils import merge_text_config
 
@@ -132,9 +132,23 @@ class Qwen3_5MtpModel(Qwen3_5Model):
 class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
     model_class = Qwen3_5MtpModel
 
+    @staticmethod
+    def _weights_equal_chunked(a: torch.Tensor, b: torch.Tensor, *, chunk_rows: int = 8192) -> bool:
+        if a is b:
+            return True
+        if a.shape != b.shape or a.dtype != b.dtype or a.device != b.device:
+            return False
+        rows = a.shape[0]
+        for r0 in range(0, rows, chunk_rows):
+            r1 = min(rows, r0 + chunk_rows)
+            if not torch.equal(a.narrow(0, r0, r1 - r0), b.narrow(0, r0, r1 - r0)):
+                return False
+        return True
+
     def _maybe_build_fp8_draft_lm_head(self, weight: torch.Tensor) -> MusaFP8DraftLMHead | None:
         if (
             self.device.type == "musa"
+            and weight.device.type == "musa"
             and weight.dtype == torch.bfloat16
             and weight.ndim == 2
             and weight.shape[0] > 0
@@ -142,31 +156,47 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
             and weight.shape[0] % 128 == 0
             and weight.shape[1] % 128 == 0
         ):
-            return MusaFP8DraftLMHead.from_bf16_weight(weight.contiguous(), tp_size=self.cfg.tp_size)
+            return MusaFP8DraftLMHead.from_bf16_weight(weight, tp_size=self.cfg.tp_size)
         return None
 
     def share_lm_head(self, source: PyModelBase) -> None:
         source_head = source.get_lm_head()
         if source_head is None:
             return
-        can_share = self.lm_head is None or bool(getattr(self, "_shared_vocab_lm_head", False))
-        if not can_share:
+        source_cfg = getattr(source, "cfg", None)
+        if source_cfg is None or getattr(source_cfg, "tp_size", None) != self.cfg.tp_size:
             return
         expected_shape = (self.cfg.vocab_size // self.cfg.tp_size, self.cfg.hidden_size)
         source_weight = getattr(source_head, "weight", None)
         source_tp = getattr(source_head, "tp_size", None)
-        source_cfg = getattr(source, "cfg", None)
-        source_cfg_tp = getattr(source_cfg, "tp_size", self.cfg.tp_size)
         if (
             source_weight is None
+            or source_weight.device != self.device
+            or source_weight.dtype != self.dtype
             or tuple(source_weight.shape) != expected_shape
             or (source_tp is not None and source_tp != self.cfg.tp_size)
-            or source_cfg_tp != self.cfg.tp_size
         ):
             return
-        self.lm_head = source_head
-        self._shared_vocab_lm_head = True
-        self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
+        if self.lm_head is None:
+            self._fp8_draft_lm_head = None
+            self.lm_head = source_head
+            self._lm_head_is_aliased = True
+            self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
+            return
+        if bool(getattr(self, "_lm_head_is_aliased", False)):
+            if self.lm_head is source_head and getattr(self, "_fp8_draft_lm_head", None) is not None:
+                return
+            self._fp8_draft_lm_head = None
+            self.lm_head = source_head
+            self._lm_head_is_aliased = True
+            self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
+            return
+        own_weight = getattr(self.lm_head, "weight", None)
+        if own_weight is not None and self._weights_equal_chunked(own_weight, source_weight):
+            self.lm_head = source_head
+            self._lm_head_is_aliased = True
+            if getattr(self, "_fp8_draft_lm_head", None) is None:
+                self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(source_weight)
 
     def draft_greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor | None:
         draft_head = getattr(self, "_fp8_draft_lm_head", None)
@@ -191,7 +221,6 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
         draft_head = mtp_state.get_tensor("lm_head.weight")
         if draft_head is not None:
             head = draft_head
-            self._shared_vocab_lm_head = False
         else:
             root = _resolve_language_model_root(state_dicts) or ""
             head = lookup_state_tensor(state_dicts, "lm_head.weight")
@@ -199,10 +228,20 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
                 head = lookup_state_tensor(state_dicts, root + "embed_tokens.weight")
             if head is None:
                 raise KeyError("Qwen3.5 checkpoint output-head weight 'lm_head.weight' not found")
-            self._shared_vocab_lm_head = True
         if tuple(head.shape) != (self.cfg.vocab_size, self.cfg.hidden_size):
             raise ValueError("Qwen3.5 LM-head weight shape mismatch")
         rows = self.cfg.vocab_size // world
+        if self.lm_head is None or bool(getattr(self, "_lm_head_is_aliased", False)):
+            self.lm_head = ColumnParallelLinear(
+                self.cfg.hidden_size,
+                rows,
+                world,
+                gather_output=True,
+                dtype=self.dtype,
+                device=self.device,
+            )
+        self._lm_head_is_aliased = False
+        self._fp8_draft_lm_head = None
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
         self._fp8_draft_lm_head = self._maybe_build_fp8_draft_lm_head(self.lm_head.weight.data)
         if self._fp8_draft_lm_head is not None:

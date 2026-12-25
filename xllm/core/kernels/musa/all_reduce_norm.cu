@@ -934,7 +934,7 @@ __global__ void __launch_bounds__(256)
   if (threadIdx.x == 0) {
     __threadfence_system_noflush();
   }
-  barrier<Ranks, true>(signals, self, rank);
+  mid_barrier<Ranks>(signals, self, rank);
   const int32_t peer = 1 - rank;
   const uint4* peer_staging = static_cast<const uint4*>(staging.pointers[peer]);
   for (int32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total_vecs;
@@ -976,7 +976,7 @@ __global__ void __launch_bounds__(256)
   if (threadIdx.x == 0) {
     __threadfence_system_noflush();
   }
-  barrier<Ranks, true>(signals, self, rank);
+  mid_barrier<Ranks>(signals, self, rank);
   const auto* buf0 = static_cast<const ArgmaxPair*>(bufs.pointers[0]);
   const auto* buf1 = static_cast<const ArgmaxPair*>(bufs.pointers[1]);
   for (int32_t i = threadIdx.x; i < rows; i += blockDim.x) {
@@ -997,6 +997,12 @@ __global__ void __launch_bounds__(256)
   barrier<Ranks, false>(signals, self, rank);
 }
 
+void check_cpu_pointer_table(const torch::Tensor& pointers) {
+  CHECK(pointers.defined() && pointers.device().type() == torch::kCPU &&
+        pointers.scalar_type() == torch::kInt64 && pointers.is_contiguous() &&
+        pointers.numel() == kMaxRanks);
+}
+
 }  // namespace
 
 void tp_ipc_all_gather_last_dim(const torch::Tensor& buffer_ptrs_cpu,
@@ -1010,6 +1016,7 @@ void tp_ipc_all_gather_last_dim(const torch::Tensor& buffer_ptrs_cpu,
   CHECK(rank >= 0 && rank < world_size);
   CHECK(input.device().type() == torch::kPrivateUse1 && input.is_contiguous());
   CHECK(output.device() == input.device() && output.is_contiguous());
+  CHECK_EQ(output.scalar_type(), input.scalar_type());
   CHECK(input.dim() == 2 && output.dim() == 2);
   CHECK_EQ(output.size(0), input.size(0));
   CHECK_EQ(output.size(1), input.size(1) * world_size);
@@ -1024,14 +1031,18 @@ void tp_ipc_all_gather_last_dim(const torch::Tensor& buffer_ptrs_cpu,
   CHECK_EQ(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16, 0);
   CHECK_EQ(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16, 0);
 
+  check_cpu_pointer_table(buffer_ptrs_cpu);
+  check_cpu_pointer_table(signal_ptrs_cpu);
   BroadcastBufs staging{};
   const int64_t* b_ptrs = buffer_ptrs_cpu.data_ptr<int64_t>();
   for (int32_t peer = 0; peer < world_size; ++peer) {
+    CHECK(b_ptrs[peer] != 0 && b_ptrs[peer] % alignof(uint4) == 0);
     staging.pointers[peer] = reinterpret_cast<void*>(b_ptrs[peer]);
   }
   RankSignals signals{};
   const int64_t* s_ptrs = signal_ptrs_cpu.data_ptr<int64_t>();
   for (int32_t peer = 0; peer < world_size; ++peer) {
+    CHECK(s_ptrs[peer] != 0 && s_ptrs[peer] % alignof(Signal) == 0);
     signals.pointers[peer] = reinterpret_cast<Signal*>(s_ptrs[peer]);
   }
 
@@ -1092,14 +1103,18 @@ void tp_ipc_argmax_reduce(const torch::Tensor& buf_pointers,
   CHECK_GT(rows, 0);
   CHECK_LE(rows * static_cast<int64_t>(sizeof(ArgmaxPair)), 4096);
 
+  check_cpu_pointer_table(buf_pointers);
+  check_cpu_pointer_table(signal_pointers);
   BroadcastBufs bufs{};
   const int64_t* b_ptrs = buf_pointers.data_ptr<int64_t>();
   for (int32_t peer = 0; peer < world_size; ++peer) {
+    CHECK(b_ptrs[peer] != 0 && b_ptrs[peer] % alignof(ArgmaxPair) == 0);
     bufs.pointers[peer] = reinterpret_cast<void*>(b_ptrs[peer]);
   }
   RankSignals signals{};
   const int64_t* s_ptrs = signal_pointers.data_ptr<int64_t>();
   for (int32_t peer = 0; peer < world_size; ++peer) {
+    CHECK(s_ptrs[peer] != 0 && s_ptrs[peer] % alignof(Signal) == 0);
     signals.pointers[peer] = reinterpret_cast<Signal*>(s_ptrs[peer]);
   }
 
