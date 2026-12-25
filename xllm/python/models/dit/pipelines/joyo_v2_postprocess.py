@@ -108,7 +108,8 @@ class _Frames:
     _notice = struct.Struct("<QB")
 
     def __init__(self, device, rank, chunks, group, convert_rgb):
-        size = sum(chunks) * _MAX_PIXELS * 3 // 2
+        self.total_frames = sum(chunks)
+        size = self.total_frames * _MAX_PIXELS * 3 // 2
         self.convert_rgb = convert_rgb
         self.generation = 0
         self.warmed_sizes: set[tuple[int, int]] = set()
@@ -146,7 +147,7 @@ class _Frames:
                 if rank:
                     self.pipe = os.fdopen(os.open(notify, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0)
                 self.frames = torch.from_file(str(prefix), shared=True, size=size, dtype=torch.uint8).view(
-                    sum(chunks), -1
+                    self.total_frames, -1
                 )
             except (OSError, RuntimeError):
                 ok.zero_()
@@ -161,10 +162,10 @@ class _Frames:
         if self.frames is not None:
             offset = 0
             for count in chunks:
-                width = math.ceil(count / group.size())
-                start = offset + width * rank
+                frames_per_rank = math.ceil(count / group.size())
+                start = offset + frames_per_rank * rank
                 if start < offset + count:
-                    self.frames[start : min(start + width, offset + count)].zero_()
+                    self.frames[start : min(start + frames_per_rank, offset + count)].zero_()
                 offset += count
             self.storage = self.frames.view(-1)
             dist.barrier(group=group)
@@ -172,7 +173,8 @@ class _Frames:
     def begin(self, height: int, width: int) -> None:
         # Reuse a single mapping and FIFO across resolutions. Frames must be
         # tightly packed for both swscale and x264, without a max-size stride.
-        self.frames = self.storage[: 241 * height * width * 3 // 2].view(241, height * 3 // 2, width)
+        size = self.total_frames * height * width * 3 // 2
+        self.frames = self.storage[:size].view(self.total_frames, height * 3 // 2, width)
         # Each rank enters encode once per request. A failed encoder can leave
         # both cached ranges and unread notifications from the previous video.
         self.timeout = 25 if (height, width) in self.warmed_sizes else 1200
@@ -187,7 +189,7 @@ class _Frames:
         # One atomic write below PIPE_BUF, even with multiple publishers.
         os.write(self.pipe.fileno(), self._notice.pack(self.generation, start))
 
-    def consume(self, writer, base, count, width):
+    def consume(self, writer, base, count, frames_per_rank):
         index = base
         for start in range(base, base + count, 4):
             stop = min(start + 4, base + count)
@@ -197,14 +199,14 @@ class _Frames:
                     timeout = deadline - time.monotonic()
                     if timeout <= 0 or not select.select([self.pipe], [], [], timeout)[0]:
                         raise TimeoutError(f"Missing NV12 frame {index}")
-                    data = os.read(self.pipe.fileno(), self._notice.size * 241)
+                    data = os.read(self.pipe.fileno(), self._notice.size * self.total_frames)
                     for generation, frame in self._notice.iter_unpack(data):
                         if generation > self.generation:
                             raise RuntimeError("XVAE frame publishers are out of sync")
                         if generation == self.generation:
                             self.ready.add(frame)
                 self.ready.remove(index)
-                index += width
+                index += frames_per_rank
             writer.append(self.frames[start:stop])
 
 
@@ -364,6 +366,7 @@ class VideoPostprocess:
         if eligible and not self.root_only:
             from xllm.python.models.dit.autoencoders.xvae_packed_kernels import supports_grid
 
+            # One cached encoder serves all supported resolutions.
             packed = all(supports_grid(rows, cols, h, w) for h, w in streaming.DEVICE_SIZES)
         color = supported and not self.multi_host and (rows, cols) == (4, 4) and backend.ColorConverter is not None
         nv12 = (
@@ -569,8 +572,8 @@ class VideoPostprocess:
 
         def transfer(rgb, ready, base, n):
             torch.npu.set_device(device)
-            width = math.ceil(n / self.local_size)
-            loc = (self.rank % self.local_size) * width
+            frames_per_rank = math.ceil(n / self.local_size)
+            loc = (self.rank % self.local_size) * frames_per_rank
             if loc >= n:
                 return
             with torch.inference_mode(), torch.npu.stream(self.transfer):
@@ -580,7 +583,7 @@ class VideoPostprocess:
             if driver:
                 if len(pending) == 3:
                     pending.popleft().result()
-                pending.append(video.submit(self.buffer.consume, created.result(), base, n, width))
+                pending.append(video.submit(self.buffer.consume, created.result(), base, n, frames_per_rank))
 
         with ThreadPoolExecutor(1) as video, ThreadPoolExecutor(1) as audio, ThreadPoolExecutor(1) as io:
             created = video.submit(_open_encoder, self.encoder, width, height) if driver else None

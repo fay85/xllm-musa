@@ -499,29 +499,38 @@ def test_xvae_video_tile_preserves_upsample_order() -> None:
 
 
 @pytest.mark.parametrize(
-    "cols,before,after",
-    [(4, [18, 18, 16, 16], [17] * 4), (8, [12, 12, 12, 12, 10, 10], [12, 12, 11, 11, 11, 11])],
+    "heights,widths",
+    [([18, 18, 16, 16], [30] * 4), ([12] * 4 + [10] * 2, [16] * 4 + [14] * 4)],
 )
-def test_xvae_balance_preserves_image_rows(
-    monkeypatch: pytest.MonkeyPatch, cols: int, before: list[int], after: list[int]
-) -> None:
+def test_xvae_balance_preserves_image(monkeypatch: pytest.MonkeyPatch, heights: list[int], widths: list[int]) -> None:
     from xllm.python.models.dit.autoencoders import xvae_streaming as streaming
     from xllm.python.models.dit.autoencoders.autoencoder_kl_xvae import UpsampleBlock
 
+    # Doubling each 34 x 60 latent tile leaves uneven rows on 4 x 4 and both axes uneven on 6 x 8.
+    rows, cols = len(heights), len(widths)
     block = UpsampleBlock(16, 8, False, vae_group="dit_vae")
-    rows = torch.arange(68).view(1, 1, 1, 68, 1)
+    image = torch.arange(68 * 120).view(1, 1, 1, 68, 120)
     sent = {}
 
     def send(x: torch.Tensor, peer: int, group: str) -> None:
-        sent[peer] = x
+        sent[rank, peer] = x
+
+    def recv(buf: torch.Tensor, peer: int, group: str) -> torch.Tensor:
+        edge = sent.pop((peer, rank))
+        assert edge.shape == buf.shape
+        return edge
 
     monkeypatch.setattr(collectives, "send", send)
-    monkeypatch.setattr(collectives, "recv", lambda buf, peer, group: sent.pop(peer + cols))
-    for row, (tile, expected) in enumerate(zip(rows.split(before, dim=3), rows.split(after, dim=3), strict=True)):
-        monkeypatch.setattr(block, "_rank", lambda device, r=row: r * cols)
-        monkeypatch.setattr(block, "_coords", lambda device, r=row: (r, 0, len(before), cols))
-        result = streaming.balance_spatial(tile, block, sum(before) // 2, cols)
-        assert torch.equal(result, expected)
+    monkeypatch.setattr(collectives, "recv", recv)
+    monkeypatch.setattr(block, "_rank", lambda device: rank)
+    monkeypatch.setattr(block, "_coords", lambda device: (row, col, rows, cols))
+    # Visit senders before receivers, starting from the top left.
+    for row, strip in enumerate(image.split(heights, dim=3)):
+        for col, tile in enumerate(strip.split(widths, dim=4)):
+            rank = row * cols + col
+            result = streaming.balance_spatial(tile, block, 34, 60)
+            expected = image.tensor_split(rows, dim=3)[row].tensor_split(cols, dim=4)[col]
+            assert torch.equal(result, expected)
     assert not sent
 
 
@@ -541,7 +550,8 @@ def test_xvae_failed_request_does_not_reuse_old_frames(monkeypatch: pytest.Monke
     from xllm.python.models.dit.pipelines.joyo_v2_postprocess import _Frames
 
     buf = _Frames.__new__(_Frames)
-    buf.storage = torch.arange(241 * 6)
+    buf.total_frames = 2
+    buf.storage = torch.arange(buf.total_frames * 6)
     buf.warmed_sizes = set()
     buf.generation = 1
     buf.ready = {0}

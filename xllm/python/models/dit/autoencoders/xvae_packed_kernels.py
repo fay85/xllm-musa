@@ -116,6 +116,7 @@ def rgb(x, idx):
 
 def neighbors(m, lo: torch.Tensor, hi: torch.Tensor, axis: str) -> tuple[torch.Tensor, torch.Tensor]:
     """Exchange both edges concurrently. Height still follows width for corners."""
+    lo, hi = lo.contiguous(), hi.contiguous()
     left, right, prev_rank, next_rank = m._neighbors(lo.device, axis)
     group = collectives.named_group(m.vae_group, lo.device)
     low = torch.empty_like(lo) if left else torch.zeros_like(lo)
@@ -135,8 +136,8 @@ def neighbors(m, lo: torch.Tensor, hi: torch.Tensor, axis: str) -> tuple[torch.T
 def one_border(m, x, axis):
     """One-pixel exchange before nearest interpolation. Height carries the corners."""
     dim = -2 if axis == "w" else -3
-    lo = x.narrow(dim, 0, 1).contiguous()
-    hi = x.narrow(dim, x.size(dim) - 1, 1).contiguous()
+    lo = x.narrow(dim, 0, 1)
+    hi = x.narrow(dim, x.size(dim) - 1, 1)
     low, high = neighbors(m, lo, hi, axis)
     return torch.cat([low, x, high], dim=dim)
 

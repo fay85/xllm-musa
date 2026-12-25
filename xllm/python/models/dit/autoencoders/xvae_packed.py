@@ -143,10 +143,6 @@ def _pack_kv(k: torch.Tensor, v: torch.Tensor, h: int, w: int) -> torch.Tensor:
     return x
 
 
-def take(merged, indices):
-    return merged.view(-1, 1280).index_select(0, indices).view(2, 61, 1, -1, 1280)
-
-
 def spatial_attention(m, x, layout):
     b, c, t, h, w = x.shape
     if not ((b, c, t) == (1, 1280, 61) and 0 < h <= layout[1] and 0 < w <= layout[2]):
@@ -157,7 +153,7 @@ def spatial_attention(m, x, layout):
     idx, max_h, max_w = layout
     send = _pack_kv(kp, vp, max_h, max_w)
     merged = collectives.all_gather(send.view(-1), 0, m._size(x.device), m.vae_group)
-    value = take(merged, idx)
+    value = merged.view(-1, c).index_select(0, idx).view(2, t, 1, -1, c)
     k, v = value.unbind(0)
     a = F.scaled_dot_product_attention(q, k, v)
     out = a.view(b, t, h, w, c).permute(0, 4, 1, 2, 3).contiguous()

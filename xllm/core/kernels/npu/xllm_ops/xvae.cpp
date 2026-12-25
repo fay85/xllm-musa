@@ -231,12 +231,14 @@ void xvae_copy_planes(const at::Tensor& src,
               "Invalid plane range");
   check_tensor(src, at::kBFloat16);
   check_tensor(dst, at::kBFloat16);
-  auto* x = src.data_ptr<at::BFloat16>() + start;
-  auto* y = dst.data_ptr<at::BFloat16>() + offset;
   auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  // Keep both tensors alive until the task queue submits the copy.
   at_npu::native::OpCommand::RunOpApi("XvaePlaneCopy", [=]() -> int {
+    auto* x = src.data_ptr<at::BFloat16>() + start;
+    auto* y = dst.data_ptr<at::BFloat16>() + offset;
+    const auto bytes = count * sizeof(at::BFloat16);
     return aclrtMemcpyAsync(
-        y, count * 2, x, count * 2, ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
+        y, bytes, x, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
   });
 }
 
