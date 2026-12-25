@@ -1304,24 +1304,37 @@ class DeepseekV41Moe final {
         local.scalar_type() == torch::kBFloat16 &&
         (local.size(1) % 16) == 0 &&
         local.size(0) > 0;
+    static const bool w6p_ipc_ag =
+        util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
+    static const bool fp4_prefill_fuse_gate_ag_en = util::get_bool_env(
+        "XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG", /*defaultValue=*/true);
+    static const int64_t fp4_fuse_min_rows = util::get_int_env(
+        "XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG_MIN_ROWS", /*defaultValue=*/1024);
+    static const int64_t fp4_fuse_max_rows = util::get_int_env(
+        "XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG_MAX_ROWS", /*defaultValue=*/8192);
+    // Select the collective using only rank-invariant conditions.
+    const bool fp4_fuse_gate_ag = fp4_packed_fp8 && !packed_fp8 &&
+                                  !w6p_ipc_ag && fp4_prefill_fuse_gate_ag_en &&
+                                  rows >= fp4_fuse_min_rows &&
+                                  rows <= fp4_fuse_max_rows;
     const torch::Tensor to_send =
         packed_fp8
             ? (local_fp8.has_value() && local_fp8->defined()
                    ? local_fp8->contiguous()
                    : kernel::musa::deepseek_v41_pack_gather_fp8(
                          local.contiguous(), weights_.expert_input_scale[0]))
-            : (fp4_packed_fp8
-                   ? kernel::musa::deepseek_v41_fp4_pack_gather_fp8(
-                         local.contiguous())
-                   : local);
+            : (fp4_fuse_gate_ag
+                   ? torch::Tensor()
+                   : (fp4_packed_fp8
+                          ? kernel::musa::deepseek_v41_fp4_pack_gather_fp8(
+                                local.contiguous())
+                          : local));
     if (do_moe_prof) { moe_sync(); mp_t1 = moe_now_us(); }
     static const bool overlap_input_ag_gate =
         util::get_bool_env("XLLM_DSV41_OVERLAP_INPUT_AG_GATE", false);
     torch::Tensor input;
     torch::Tensor weights;
     torch::Tensor indices;
-    static const bool w6p_ipc_ag =
-        util::get_bool_env("XLLM_DSV41_W6P_IPC_PREFILL_AG", false);
     static const int64_t w6p_ipc_ag_max =
         util::get_int_env("XLLM_DSV41_W6P_IPC_PREFILL_AG_MAX_BYTES", 2097152);
     static const bool fuse_moe_fp8_gate_ag = []() {
@@ -1373,6 +1386,39 @@ class DeepseekV41Moe final {
       LOG_FIRST_N(INFO, 2)
           << "V41_W6P_FUSE_MOE_FP8_GATE_AG_ACTIVE rows=" << total_g
           << " stride_b=" << packed_u8.size(1) << " topk=" << topk_gate;
+    } else if (fp4_fuse_gate_ag) {
+      const int64_t lrows = local.size(0);
+      const int64_t total_g = rows;
+      std::optional<torch::Tensor> local_ids;
+      if (input_ids.has_value() && input_ids->defined()) {
+        CHECK_EQ(input_ids->numel(), total_g);
+        local_ids = input_ids->reshape({-1}).narrow(
+            0, ep_group_->rank() * lrows, lrows);
+      }
+      torch::Tensor lw;
+      torch::Tensor li;
+      {
+        const DeepseekV41ProfileRange gate_range("V41/MoE/gate");
+        std::tie(lw, li) = gate_->forward(local, local_ids);
+      }
+      const int64_t topk_gate = lw.size(1);
+      const torch::Tensor packed_u8 =
+          kernel::musa::deepseek_v41_fp4_pack_gather_fp8_gate_u8(
+              local.contiguous(), lw.contiguous(), li.contiguous());
+      torch::Tensor all_packed;
+      {
+        const DeepseekV41ProfileRange ag_range("V41/MoE/fp4_fused_fp8_gate_ag");
+        all_packed =
+            ep_group_->allgather_base_sync(packed_u8).contiguous().reshape(
+                {total_g, packed_u8.size(1)});
+      }
+      std::tie(weights, indices) =
+          kernel::musa::deepseek_v41_fp4_unpack_gate_from_packed_u8(
+              all_packed, local.size(1), topk_gate);
+      input = all_packed.narrow(1, 0, local.size(1) + 16);
+      LOG_FIRST_N(INFO, 2) << "V41_FP4_PREFILL_FUSE_GATE_AG_ACTIVE rows="
+                           << total_g << " stride_b=" << packed_u8.size(1)
+                           << " topk=" << topk_gate;
     } else if (overlap_input_ag_gate && config_.prefill_gate_row_partition &&
         ep_group_->world_size() == 8 && to_send.dim() == 2 &&
         to_send.is_contiguous()) {
@@ -1466,7 +1512,7 @@ class DeepseekV41Moe final {
                            << " bf16_bytes=" << local.nbytes();
     }
     if (do_moe_prof) { moe_sync(); mp_t2 = moe_now_us(); }
-    if (fp4_packed_fp8) {
+    if (fp4_packed_fp8 && !fp4_fuse_gate_ag) {
       LOG_FIRST_N(INFO, 4) << "V41_FP4_PREFILL_FP8_AG_ACTIVE rank="
                            << ep_group_->rank() << " rows=" << rows
                            << " sent_bytes=" << to_send.nbytes()

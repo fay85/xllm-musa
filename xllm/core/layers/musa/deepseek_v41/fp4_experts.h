@@ -110,7 +110,7 @@ class DeepseekV41Fp4Experts final {
     const bool use_v2 = can_use_v2_routes(ids.numel()) && rows <= 128;
     const int64_t align = use_v2 ? 16 : 32;
     auto [d_in, d_sa, d_counts, d_rr] = kernel::musa::deepseek_v41_fp4_dispatch(
-        input.contiguous(), ids.contiguous(), first_expert_, gate_up_.size(0),
+        prep_fp4_input(input), ids.contiguous(), first_expert_, gate_up_.size(0),
         align);
     const torch::Tensor dn =
         project_dispatched(d_in, d_sa, d_counts, rows, use_v2);
@@ -158,7 +158,7 @@ class DeepseekV41Fp4Experts final {
       return {};
     }
     auto dispatched = kernel::musa::deepseek_v41_fp4_dispatch_compact(
-        input.contiguous(), ids.contiguous(), first_expert_, gate_up_.size(0),
+        prep_fp4_input(input), ids.contiguous(), first_expert_, gate_up_.size(0),
         cap_lim, /*cap_align=*/32);
     if (!dispatched.has_value()) {
       return {};
@@ -187,7 +187,7 @@ class DeepseekV41Fp4Experts final {
                                bool output_bf16 = false) const {
     const DeepseekV41ProfileRange range("V41/MoE/FP4_prefill_ragged");
     return kernel::musa::deepseek_v41_fp4_prefill_ragged_experts(
-        input.contiguous(), ids.contiguous(), route_weights.contiguous(),
+        prep_fp4_input(input), ids.contiguous(), route_weights.contiguous(),
         gate_up_, gate_up_res_, gate_up_epi_, down_, down_res_, down_epi_,
         first_expert_, limit_, mate_dir_, output_bf16, blk8_interleaved_);
   }
@@ -210,6 +210,21 @@ class DeepseekV41Fp4Experts final {
   bool has_m32_tail() const { return !m32_so_path_.empty(); }
   bool blk8_interleaved() const { return blk8_interleaved_; }
   bool v2_fused_decode() const { return v2_fused_decode_; }
+
+  static torch::Tensor prep_fp4_input(const torch::Tensor& input) {
+    if (input.scalar_type() == torch::kUInt8 && input.dim() == 2) {
+      const bool valid_packed_view =
+          input.size(0) == 0 ||
+          (input.stride(1) == 1 && input.stride(0) >= input.size(1) &&
+           (input.stride(0) % 16) == 0 &&
+           (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16) == 0);
+      if (valid_packed_view) {
+        return input;
+      }
+      return input.clone(torch::MemoryFormat::Contiguous);
+    }
+    return input.contiguous();
+  }
 
  private:
   static std::string get_env_str(const char* name) {
