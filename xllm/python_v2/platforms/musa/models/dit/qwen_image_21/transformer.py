@@ -19,6 +19,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
     from xllm_weight_loader import StateDict
 
 ImageShape = tuple[int, int, int]
+_HAS_TRITON = find_spec("triton") is not None
 
 # Cap explicit dense [1, 1, L, L] bool attention mask size (512 MiB -> L <= 23,170)
 # so all ranks reject oversized non-piecewise requests consistently before O(L^2) allocation.
@@ -327,6 +330,62 @@ def prepare_sequence_layout(
     )
 
 
+def _can_use_musa_triton(input_tensor: torch.Tensor, layout: SequenceLayout) -> bool:
+    """Return whether the MUSA Triton rotary kernels accept this tensor and layout.
+
+    Shared eligibility gate for both the ``[1, S, 32, 128]`` rotary input and the
+    ``[1, S, 3 * 4096]`` packed QKV projection: Triton runs on contiguous BF16
+    MUSA tensors whose element count fits the kernels' signed int32 offsets, in
+    inference/no-grad mode, with matching contiguous FP32 ``[S, 64]`` tables.
+    """
+    seq_len = input_tensor.shape[1]
+    return (
+        _HAS_TRITON
+        and input_tensor.device.type == "musa"
+        and input_tensor.dtype == torch.bfloat16
+        and 0 < input_tensor.numel() < 2**31  # Triton uses signed 32-bit element offsets.
+        and input_tensor.is_contiguous()
+        and not torch.is_grad_enabled()
+        and all(
+            table.shape == (seq_len, 64)
+            and table.device == input_tensor.device
+            and table.dtype == torch.float32
+            and table.is_contiguous()
+            for table in (layout.rope_cos, layout.rope_sin)
+        )
+    )
+
+
+def _can_use_triton_qk_norm(
+    qkv: torch.Tensor,
+    layout: SequenceLayout,
+    num_heads: int,
+    head_dim: int,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+) -> bool:
+    """Return whether the fused Triton QK norm+RoPE kernels accept this projection.
+
+    Mirrors the ``_validate_rope``/``_validate_projection`` contract in
+    ``qwen_image_rotary`` so the fused launch is taken only when those checks
+    would pass; otherwise the caller keeps the eager path.
+    """
+    return (
+        (num_heads, head_dim) == (32, 128)
+        and qkv.ndim == 3
+        and qkv.shape[0] == 1
+        and qkv.shape[2] == 3 * 4096
+        and _can_use_musa_triton(qkv, layout)
+        and all(
+            weight.shape == (128,)
+            and weight.dtype == qkv.dtype
+            and weight.device == qkv.device
+            and weight.is_contiguous()
+            for weight in (q_weight, k_weight)
+        )
+    )
+
+
 def apply_rotary(input_tensor: torch.Tensor, layout: SequenceLayout) -> torch.Tensor:
     """Apply FP32 adjacent-pair interleaved 3D RoPE matching diffusers/C++."""
     if input_tensor.ndim != 4:
@@ -338,6 +397,11 @@ def apply_rotary(input_tensor: torch.Tensor, layout: SequenceLayout) -> torch.Te
         raise ValueError(
             f"apply_rotary shape mismatch: input={tuple(input_tensor.shape)}, rope_cos={tuple(layout.rope_cos.shape)}"
         )
+    if input_tensor.shape == (1, seq_len, 32, 128) and _can_use_musa_triton(input_tensor, layout):
+        from xllm.python_v2.platforms.musa.ops.triton.qwen_image_rotary import apply_interleaved_rope
+
+        return apply_interleaved_rope(input_tensor, layout.rope_cos, layout.rope_sin)
+
     pairs = input_tensor.to(torch.float32).reshape(input_tensor.shape[0], seq_len, input_tensor.shape[2], half_dim, 2)
     even = pairs[..., 0]
     odd = pairs[..., 1]
@@ -593,10 +657,33 @@ class UlyssesContext:
             return tensor.reshape(split_shape).permute(1, 0, 2, 3, 4)
 
         send = torch.stack((_split_heads(q), _split_heads(k), _split_heads(v)), dim=1).contiguous()
+        return self.exchange_packed_qkv(send)
+
+    def _exchange_qkv(self, send: torch.Tensor) -> torch.Tensor:
         received = torch.empty_like(send)
         distributed.group_all_to_all_single(received, send, group_name=self.group_name)
+        return received
+
+    def exchange_packed_qkv(self, send: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        received = self._exchange_qkv(send)
         unpacked = received.permute(1, 2, 3, 0, 4, 5).contiguous().flatten(3, 4)
         return unpacked[0], unpacked[1], unpacked[2]
+
+    def exchange_qkv_with_prefix(
+        self, send: torch.Tensor, prefix_q: torch.Tensor, prefix_k: torch.Tensor, prefix_v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from xllm.python_v2.platforms.musa.ops.triton.qwen_image_rotary import unpack_qkv_with_prefix
+
+        if (
+            send.ndim != 6
+            or prefix_k.ndim != 4
+            or send.shape[0] != self.layout.size
+            or send.shape[4] != self.layout.shard_tokens
+            or prefix_k.shape[2] != self.layout.prefix_tokens
+        ):
+            raise ValueError("Packed QKV or prefix does not match the Ulysses sequence layout")
+        exchange = partial(distributed.group_all_to_all_single, group_name=self.group_name)
+        return unpack_qkv_with_prefix(send, prefix_q, prefix_k, prefix_v, exchange=exchange)
 
     def to_sequence_shard(self, input_tensor: torch.Tensor) -> torch.Tensor:
         # input_tensor: [B, local_heads, sp_size * shard_tokens, D]
@@ -722,10 +809,11 @@ class _Attention(nn.Module):
         super().__init__()
         self._heads = num_heads
         self._head_dim = head_dim
+        self._eps = eps
         dim = num_heads * head_dim
         self.to_qkv = nn.Linear(dim, 3 * dim, bias=False, dtype=dtype, device=device)
-        self.norm_q = _RmsNorm(head_dim, eps, zero_centered=False, dtype=dtype, device=device)
-        self.norm_k = _RmsNorm(head_dim, eps, zero_centered=False, dtype=dtype, device=device)
+        self.norm_q = _RmsNorm(head_dim, self._eps, zero_centered=False, dtype=dtype, device=device)
+        self.norm_k = _RmsNorm(head_dim, self._eps, zero_centered=False, dtype=dtype, device=device)
         self.to_out = nn.Sequential(nn.Linear(dim, dim, bias=False, dtype=dtype, device=device))
 
     def forward(
@@ -739,16 +827,41 @@ class _Attention(nn.Module):
     ) -> torch.Tensor:
         batch, seq_len, _ = input_tensor.shape
         qkv_shape = (batch, seq_len, self._heads, self._head_dim)
-        q_raw, k_raw, v_raw = self.to_qkv(input_tensor).chunk(3, dim=-1)
-        q = q_raw.reshape(qkv_shape)
-        k = k_raw.reshape(qkv_shape)
-        v = v_raw.reshape(qkv_shape)
+        qkv = self.to_qkv(input_tensor)
+        use_triton = _can_use_triton_qk_norm(
+            qkv, layout, self._heads, self._head_dim, self.norm_q.weight, self.norm_k.weight
+        )
+        send = None
+        if use_triton and sp is not None:
+            from xllm.python_v2.platforms.musa.ops.triton.qwen_image_rotary import fused_qk_norm_rope_pack
 
-        q = self.norm_q(q).to(v.dtype)
-        k = self.norm_k(k).to(v.dtype)
-        q = apply_rotary(q, layout).transpose(1, 2)
-        k = apply_rotary(k, layout).transpose(1, 2)
-        v = v.transpose(1, 2)
+            prefix_qkv, send = fused_qk_norm_rope_pack(
+                qkv,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                layout.rope_cos,
+                layout.rope_sin,
+                self._eps,
+                sp.layout.size,
+                0 if decode else sp.layout.prefix_tokens,
+            )
+            del qkv
+            q, k, v = prefix_qkv.unbind(0)
+            del prefix_qkv
+        else:
+            q_raw, k_raw, v_raw = qkv.chunk(3, dim=-1)
+            if use_triton:
+                from xllm.python_v2.platforms.musa.ops.triton.qwen_image_rotary import fused_qk_norm_rope
+
+                q, k = fused_qk_norm_rope(
+                    qkv, self.norm_q.weight, self.norm_k.weight, layout.rope_cos, layout.rope_sin, self._eps
+                )
+            else:
+                q = apply_rotary(self.norm_q(q_raw.reshape(qkv_shape)).to(qkv.dtype), layout)
+                k = apply_rotary(self.norm_k(k_raw.reshape(qkv_shape)).to(qkv.dtype), layout)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v_raw.reshape(qkv_shape).transpose(1, 2)
 
         if sp is not None:
             geometry = sp.layout
@@ -771,14 +884,22 @@ class _Attention(nn.Module):
                         raise RuntimeError("PrefixLayerKV already populated during prefill")
                     cache.key = prefix_k.clone().contiguous()
                     cache.value = prefix_v.clone().contiguous()
-            target_q, target_k, target_v = sp.qkv_to_head_shard(
-                q[:, :, prefix:, :],
-                k[:, :, prefix:, :],
-                v[:, :, prefix:, :],
-            )
-            joint_q = target_q if decode else torch.cat((prefix_q, target_q), dim=2)
-            joint_k = torch.cat((prefix_k, target_k), dim=2)
-            joint_v = torch.cat((prefix_v, target_v), dim=2)
+            # On short shards the extra Triton launch overhead outweighs the saved copies.
+            if send is not None and geometry.shard_tokens >= 1024:
+                joint_q, joint_k, joint_v = sp.exchange_qkv_with_prefix(send, prefix_q, prefix_k, prefix_v)
+            else:
+                if send is not None:
+                    target_q, target_k, target_v = sp.exchange_packed_qkv(send)
+                else:
+                    target_q, target_k, target_v = sp.qkv_to_head_shard(
+                        q[:, :, prefix:, :], k[:, :, prefix:, :], v[:, :, prefix:, :]
+                    )
+                joint_q = target_q if decode else torch.cat((prefix_q, target_q), dim=2)
+                joint_k = torch.cat((prefix_k, target_k), dim=2)
+                joint_v = torch.cat((prefix_v, target_v), dim=2)
+                del target_q, target_k, target_v
+            # Even empty prefix views retain the entire packed send buffer during decode.
+            del q, k, v, prefix_q, prefix_k, prefix_v, send
             head_output = _transformer_attention(
                 joint_q,
                 joint_k,

@@ -21,6 +21,7 @@ import sys
 import types
 import weakref
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -51,7 +52,10 @@ from xllm.python_v2.platforms.musa.models.dit.qwen_image_21.transformer import (
     QwenImage21Transformer2DModel,
     SpSequenceLayout,
     UlyssesContext,
+    _RmsNorm,
     _transformer_attention,
+    apply_rotary,
+    prepare_sequence_layout,
 )
 from xllm.python_v2.platforms.musa.models.dit.qwen_image_21.vae import AutoencoderKLQwenImage21
 from xllm.python_v2.platforms.musa.models.dit.schedulers.flow_match_euler import (
@@ -1304,3 +1308,245 @@ def test_qwen_image_21_validation_and_kv_cache_release(monkeypatch: pytest.Monke
     _assert_kv_cache_and_prompt_release(executor, pos, neg, i2i_pos, media, monkeypatch)
     _assert_request_and_tokenizer_validation(executor, pos, i2i_pos, media, monkeypatch)
     _assert_registry_and_abi_contract(monkeypatch)
+
+
+def test_qwen_image_21_musa_interleaved_rope_matches_eager() -> None:
+    pytest.importorskip("torch_musa")
+    pytest.importorskip("triton")
+    if not torch.musa.is_available():
+        pytest.skip("MUSA device required")
+
+    current = torch.musa.current_device()
+    _check_musa_rope(torch.device("musa", current))
+    if torch.musa.device_count() > 1:
+        # Warm the kernels locally first, then dispatch with a different current device.
+        _check_musa_rope(torch.device("musa", (current + 1) % torch.musa.device_count()))
+        assert torch.musa.current_device() == current
+
+
+def _check_musa_rope(device: torch.device) -> None:
+    from xllm.python_v2.platforms.musa.ops.triton.qwen_image_rotary import (
+        apply_interleaved_rope,
+        fused_qk_norm_rope,
+        fused_qk_norm_rope_pack,
+        unpack_qkv_with_prefix,
+    )
+
+    layout = prepare_sequence_layout(torch.zeros((1, 17), dtype=torch.bool), None, [(1, 4, 4)], (16, 56, 56), device)
+    shape = (1, layout.rope_cos.shape[0], 32, 128)
+    x = torch.randn(shape, generator=torch.Generator().manual_seed(42)).to(device=device, dtype=torch.bfloat16)
+    # A strided view with the same values selects the eager reference even in inference mode.
+    strided = torch.stack((x, x), dim=-1)[..., 0]
+    with torch.inference_mode():
+        expected = apply_rotary(strided, layout)
+        actual = apply_interleaved_rope(x, layout.rope_cos, layout.rope_sin)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(apply_rotary(x, layout), expected, rtol=0, atol=0)
+
+        generator = torch.Generator().manual_seed(43)
+        qkv = torch.randn((1, shape[1], 3 * 4096), generator=generator).to(x)
+        # Overflow the FP32 sum in one Q/K head while keeping adjacent heads finite.
+        qkv.view(1, shape[1], 3, 32, 128)[:, 0, :2, 0].fill_(2e18)
+        norms = [_RmsNorm(128, 1e-6, zero_centered=False, dtype=x.dtype, device=x.device) for _ in range(2)]
+        for norm in norms:
+            norm.weight.copy_(torch.randn(128, generator=generator))
+        q, k, _ = qkv.chunk(3, dim=-1)
+        outputs = fused_qk_norm_rope(qkv, norms[0].weight, norms[1].weight, layout.rope_cos, layout.rope_sin, 1e-6)
+        # RMSNorm can make the strided Q/K views contiguous and eligible for Triton RoPE.
+        with patch.object(transformer_mod, "_HAS_TRITON", False):
+            for result, raw, norm in zip(outputs, (q, k), norms):
+                reference = apply_rotary(norm(raw.view(shape)), layout)
+                torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+        with pytest.raises(ValueError, match="RoPE input"):
+            apply_interleaved_rope(x.new_empty(1, 1, 4, 64), layout.rope_cos, layout.rope_sin)
+        with pytest.raises(ValueError, match="q_weight"):
+            fused_qk_norm_rope(qkv, norms[0].weight.float(), norms[1].weight, layout.rope_cos, layout.rope_sin, 1e-6)
+        with pytest.raises(ValueError, match="cos"):
+            fused_qk_norm_rope_pack(
+                qkv, norms[0].weight, norms[1].weight, layout.rope_cos.cpu(), layout.rope_sin, 1e-6, 4, 0
+            )
+
+        # Compare the actual send layout, including unrotated V and a replicated prefix.
+        value = qkv.chunk(3, dim=-1)[2].view(shape)
+        joint = torch.stack([part.transpose(1, 2) for part in (*outputs, value)])
+        for size, prefix_len in ((4, layout.prefix_tokens), (8, 0)):
+            prefix, send = fused_qk_norm_rope_pack(
+                qkv, norms[0].weight, norms[1].weight, layout.rope_cos, layout.rope_sin, 1e-6, size, prefix_len
+            )
+            expected_send = torch.stack(joint[:, :, :, prefix_len:].chunk(size, dim=2))
+            assert send.is_contiguous()
+            torch.testing.assert_close(prefix, joint[:, :, :, :prefix_len], rtol=0, atol=0)
+            torch.testing.assert_close(send, expected_send, rtol=0, atol=0)
+
+            # Distinct source rows exercise rank order. Decode keeps only the K/V prefix.
+            heads = 32 // size
+            rank = size - 1
+            local = slice(rank * heads, (rank + 1) * heads)
+            pq, pk, pv = (part[:, local] for part in prefix.unbind(0))
+            if not prefix_len:
+                pk, pv = (part[:, local, : layout.prefix_tokens].clone().contiguous() for part in joint[1:].unbind(0))
+            else:
+                with pytest.raises(ValueError, match="prefix_q"):
+                    unpack_qkv_with_prefix(send, pq.transpose(1, 2).contiguous().transpose(1, 2), pk, pv)
+                with pytest.raises(ValueError, match="Q prefix length"):
+                    unpack_qkv_with_prefix(send, pq[:, :, :1].contiguous(), pk, pv)
+                with pytest.raises(ValueError, match="packed QKV"):
+                    unpack_qkv_with_prefix(send.expand(-1, -1, 2, -1, -1, -1), pq, pk, pv)
+                # The unsharded send has 16 target tokens, but SP4 expects four per rank.
+                sp = UlyssesContext(layout, group_name="test_sp", rank=rank, size=size)
+                with pytest.raises(ValueError, match="Ulysses sequence layout"):
+                    sp.exchange_qkv_with_prefix(send, pq, pk, pv)
+            unpacked = unpack_qkv_with_prefix(send, pq, pk, pv)
+            for index, result in enumerate(unpacked):
+                length = prefix_len if index == 0 else layout.prefix_tokens
+                expected = torch.cat([joint[index, :, local, :length], *expected_send[:, index].unbind(0)], dim=2)
+                assert result.is_contiguous()
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_musa_decode_prefix_crosses_int32_offset() -> None:
+    pytest.importorskip("torch_musa")
+    pytest.importorskip("triton")
+    if not torch.musa.is_available():
+        pytest.skip("MUSA device required")
+    torch.musa.empty_cache()
+    # received (~4.00 GiB) and out (~4.06 GiB) are live together: ~8.1 GiB
+    # plus allocator headroom for the 32 MiB prefix and framework context.
+    if torch.musa.mem_get_info()[0] < 16 * 2**30:
+        pytest.skip("Large Ulysses offset test requires 16 GiB of free MUSA memory")
+
+    from xllm.python_v2.platforms.musa.ops.triton.qwen_image_rotary import unpack_qkv_with_prefix
+
+    # SP4 decode fits in int32 before restoring K/V. The last V shard starts beyond it.
+    tokens = 2**31 // (3 * 32 * 128)
+    received = torch.zeros((4, 3, 1, 8, tokens, 128), device="musa", dtype=torch.bfloat16)
+    received[-1, 2, 0, -1].fill_(3)
+    prefix = received.new_full((1, 8, 16384, 128), 2)
+    q, k, v = unpack_qkv_with_prefix(received, prefix[:, :, :0], prefix, prefix)
+    assert received.numel() < 2**31 < q.numel() + k.numel() + v.numel()
+    assert torch.equal(v[:, :, : prefix.shape[2]], prefix)
+    assert torch.equal(v[0, -1, -tokens:], received[-1, 2, 0, -1])
+
+
+def _run_ulysses_attention_ranks(
+    attention: transformer_mod._Attention,
+    sps: list[UlyssesContext],
+    inputs: list[torch.Tensor],
+    caches: list[PrefixKVCache],
+    decode: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[torch.Tensor]:
+    size = len(sps)
+    sent: tuple[list[torch.Tensor], list[torch.Tensor]] = ([], [])
+    recv: list[list[torch.Tensor]] = [[], []]
+    prefix_sent: list[torch.Tensor] = []
+    prefix_full: torch.Tensor | None = None
+
+    def _run_stage(stage: int) -> list[torch.Tensor]:
+        outputs: list[torch.Tensor] = []
+        for rank in range(size):
+            call = 0
+
+            def _a2a(out: torch.Tensor, inp: torch.Tensor, *, group_name: str, dst: int = rank) -> None:
+                nonlocal call
+                if stage == call < 2:
+                    sent[call].append(inp.clone())
+                out.copy_(recv[call][dst] if stage > call else inp)
+                call += 1
+
+            def _gather(x: torch.Tensor, *, dim: int, group_name: str) -> torch.Tensor:
+                if stage == 1:
+                    prefix_sent.append(x.clone())
+                if stage == 2:
+                    assert prefix_full is not None and dim == 1
+                    return prefix_full
+                return torch.cat([x] * size, dim=dim)
+
+            with monkeypatch.context() as ctx:
+                ctx.setattr(transformer_mod.distributed, "group_all_to_all_single", _a2a)
+                ctx.setattr(transformer_mod.distributed, "group_all_gather", _gather)
+                cache = caches[rank].layer(0) if (stage == 2 or decode) else None
+                outputs.append(
+                    attention(inputs[rank], sps[rank].layout.local(decode), cache=cache, decode=decode, sp=sps[rank])
+                )
+            assert call == 2
+        return outputs
+
+    for stage in range(2):
+        _run_stage(stage)
+        assert len(sent[stage]) == size
+        recv[stage] = [torch.stack([sent[stage][src][dst] for src in range(size)], dim=0) for dst in range(size)]
+    assert len(prefix_sent) == (0 if decode else size)
+    prefix_full = torch.cat(prefix_sent, dim=1) if prefix_sent else None
+    return _run_stage(2)
+
+
+def test_musa_ulysses_attention_matches_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("torch_musa")
+    pytest.importorskip("triton")
+    if not torch.musa.is_available():
+        pytest.skip("MUSA device required")
+
+    from xllm.python_v2.platforms.musa.ops.triton import qwen_image_rotary as rotary
+
+    device = torch.device("musa")
+    with torch.random.fork_rng(devices=[]), torch.inference_mode():
+        torch.random.default_generator.manual_seed(42)
+        attention = transformer_mod._Attention(32, 128, 1e-4, torch.bfloat16, torch.device("cpu"))
+        attention.norm_q.weight.normal_()
+        attention.norm_k.weight.normal_()
+        attention.to(device)
+        img_mask = torch.zeros(1, 17, dtype=torch.bool)
+        # SP8 has four padding tokens. SP4 hits the fused unpack threshold exactly.
+        for size, side in ((8, 6), (4, 64)):
+            layout_args = (img_mask, None, [(1, side, side)], (16, 56, 56), device)
+            full_ref = prepare_sequence_layout(*layout_args, allow_piecewise=True, sp_size=1)
+            fulls = [prepare_sequence_layout(*layout_args, allow_piecewise=True, sp_size=size) for _ in range(size)]
+            sps = [UlyssesContext(fulls[r], group_name="test_sp", rank=r, size=size) for r in range(size)]
+            serial = PrefixKVCache(1)
+            references, optimized = ([PrefixKVCache(1) for _ in range(size)] for _ in range(2))
+            prompt = torch.zeros(1, full_ref.prefix_tokens, 4096, dtype=torch.bfloat16, device=device)
+            for step in range(2):
+                serial.bind(full_ref, prompt)
+                for r in range(size):
+                    references[r].bind(fulls[r], prompt, build_decode_layout=False)
+                    optimized[r].bind(fulls[r], prompt, build_decode_layout=False)
+                decode = optimized[0].ready
+                assert decode == serial.ready == (step == 1) and all(b.ready == decode for b in references + optimized)
+                tokens = full_ref.target_tokens if decode else full_ref.prefix_tokens + full_ref.target_tokens
+                full_x = torch.randn(1, tokens, 4096, dtype=torch.bfloat16).to(device)
+                inputs = [sp.layout.shard(full_x, axis=1) if decode else sp.layout.split_joint(full_x) for sp in sps]
+                serial_out = attention(
+                    full_x, serial.decode_layout if decode else full_ref, cache=serial.layer(0), decode=decode, sp=None
+                )
+                with monkeypatch.context() as eager:
+                    eager.setattr(transformer_mod, "_HAS_TRITON", False)
+                    expected = _run_ulysses_attention_ranks(attention, sps, inputs, references, decode, monkeypatch)
+                # A silent fallback to eager would also pass the numerical comparison.
+                exchange = sps[-1].exchange_packed_qkv if size == 8 else sps[-1].exchange_qkv_with_prefix
+                with (
+                    patch.object(rotary, "fused_qk_norm_rope_pack", wraps=rotary.fused_qk_norm_rope_pack) as pack,
+                    patch.object(sps[-1], exchange.__name__, wraps=exchange) as transport,
+                ):
+                    actual = _run_ulysses_attention_ranks(attention, sps, inputs, optimized, decode, monkeypatch)
+                assert pack.call_count == 3 * size and transport.called
+                for r in range(size):
+                    opt_kv, ref_kv = optimized[r].layer(0), references[r].layer(0)
+                    torch.testing.assert_close(actual[r], expected[r], rtol=0, atol=0)
+                    torch.testing.assert_close(opt_kv.key, ref_kv.key, rtol=0, atol=0)
+                    torch.testing.assert_close(opt_kv.value, ref_kv.value, rtol=0, atol=0)
+                prefix = 0 if decode else full_ref.prefix_tokens
+                merged = torch.cat([o[:, prefix:] for o in actual], dim=1)[:, : full_ref.target_tokens]
+                if not decode:
+                    serial.mark_ready(prefix)
+                    for r in range(size):
+                        references[r].mark_ready(prefix)
+                        optimized[r].mark_ready(prefix)
+                        torch.testing.assert_close(actual[r][:, :prefix], actual[0][:, :prefix], rtol=0, atol=0)
+                        # Both paths slice the prefix in forward. Check rank ownership independently.
+                        value = attention.to_qkv(inputs[r]).chunk(3, dim=-1)[2].view(1, inputs[r].shape[1], 32, 128)
+                        local_v = value[:, :prefix].chunk(size, dim=2)[r].transpose(1, 2)
+                        torch.testing.assert_close(optimized[r].layer(0).value, local_v, rtol=0, atol=0)
+                    merged = torch.cat((actual[0][:, :prefix], merged), dim=1)
+                torch.testing.assert_close(merged, serial_out, rtol=1e-2, atol=1e-2)

@@ -16,19 +16,11 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from typing import Any
 
 from scripts.logger import logger
-
-
-def ensure_triton_cache_dir() -> None:
-    """Keep JIT artifacts out of the read-only image layer by default."""
-    os.environ.setdefault(
-        "TRITON_CACHE_DIR",
-        os.path.join(os.environ.get("XLLM_TRITON_CACHE_ROOT", "/tmp"), "xllm-triton-cache"),
-    )
+from xllm.python_v2.platforms.musa.ops.triton import ensure_triton_cache_dir
 
 
 def compile_without_launch(
