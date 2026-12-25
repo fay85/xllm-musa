@@ -47,6 +47,7 @@ limitations under the License.
 #include "models/dit/utils/dit_parallel_mixin.h"
 #include "models/model_registry.h"
 #if defined(USE_NPU)
+#include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "torch_npu/csrc/aten/CustomFunctions.h"
 #endif
@@ -98,12 +99,17 @@ class Flux2SwiGLUImpl final : public torch::nn::Module {
   Flux2SwiGLUImpl() { gate_fn_ = torch::nn::SiLU(); }
 
   torch::Tensor forward(torch::Tensor x) {
+#if defined(USE_NPU)
+    // Fuse chunk + SiLU + multiply into the native SwiGLU kernel.
+    return kernel::npu::active(x, /*act_mode=*/"swiglu");
+#else
     auto chunks = torch::chunk(x, 2, /*dim=*/-1);
     torch::Tensor x1 = chunks[0];
     torch::Tensor x2 = chunks[1];
 
     torch::Tensor x_out = gate_fn_(x1) * x2;
     return x_out;
+#endif
   }
 
  private:
@@ -926,38 +932,40 @@ class Flux2TransformerBlockImpl : public torch::nn::Module {
     auto [shift_msa_txt, scale_msa_txt, gate_msa_txt] = txt_mod_params[0];
     auto [shift_mlp_txt, scale_mlp_txt, gate_mlp_txt] = txt_mod_params[1];
 
+    // Keep the BF16 modulation and gated-residual formulas unchanged while
+    // fusing each multiply-add into one elementwise kernel.
     auto norm_hidden_states = norm1_->forward(hidden_states);
     norm_hidden_states =
-        (1 + scale_msa_img) * norm_hidden_states + shift_msa_img;
+        torch::addcmul(shift_msa_img, norm_hidden_states, 1 + scale_msa_img);
 
     auto norm_encoder_hidden_states =
         norm1_context_->forward(encoder_hidden_states);
-    norm_encoder_hidden_states =
-        (1 + scale_msa_txt) * norm_encoder_hidden_states + shift_msa_txt;
+    norm_encoder_hidden_states = torch::addcmul(
+        shift_msa_txt, norm_encoder_hidden_states, 1 + scale_msa_txt);
 
     auto [attn_output, context_attn_output] = attn_->forward(
         norm_hidden_states, norm_encoder_hidden_states, image_rotary_emb);
 
-    attn_output = gate_msa_img * attn_output;
-    torch::Tensor new_hidden_states = hidden_states + attn_output;
+    torch::Tensor new_hidden_states =
+        torch::addcmul(hidden_states, gate_msa_img, attn_output);
 
     auto norm_hs = norm2_->forward(new_hidden_states);
-    norm_hs = norm_hs * (1 + scale_mlp_img) + shift_mlp_img;
+    norm_hs = torch::addcmul(shift_mlp_img, norm_hs, 1 + scale_mlp_img);
 
     auto ff_output = ff_->forward(norm_hs, /*is_save*/ true);
 
-    new_hidden_states = new_hidden_states + gate_mlp_img * ff_output;
+    new_hidden_states =
+        torch::addcmul(new_hidden_states, gate_mlp_img, ff_output);
 
-    context_attn_output = gate_msa_txt * context_attn_output;
-    torch::Tensor new_encoder_hidden_states =
-        encoder_hidden_states + context_attn_output;
+    torch::Tensor new_encoder_hidden_states = torch::addcmul(
+        encoder_hidden_states, gate_msa_txt, context_attn_output);
 
     auto norm_enc_hs = norm2_context_->forward(new_encoder_hidden_states);
-    norm_enc_hs = norm_enc_hs * (1 + scale_mlp_txt) + shift_mlp_txt;
+    norm_enc_hs = torch::addcmul(shift_mlp_txt, norm_enc_hs, 1 + scale_mlp_txt);
 
     auto ff_context_out = ff_context_->forward(norm_enc_hs, /*is_save*/ false);
     new_encoder_hidden_states =
-        new_encoder_hidden_states + gate_mlp_txt * ff_context_out;
+        torch::addcmul(new_encoder_hidden_states, gate_mlp_txt, ff_context_out);
 
     if (new_encoder_hidden_states.scalar_type() == torch::kFloat16) {
       new_encoder_hidden_states =
@@ -1369,11 +1377,10 @@ class Flux2SingleTransformerBlockImpl : public torch::nn::Module {
     auto [shift, scale, gate] = mod_params[0];
 
     auto norm_hidden_states = norm_->forward(hidden_states);
-    norm_hidden_states = (1 + scale) * norm_hidden_states + shift;
+    norm_hidden_states = torch::addcmul(shift, norm_hidden_states, 1 + scale);
     auto attn_output = attn_->forward(norm_hidden_states, image_rotary_emb);
 
-    auto gate_attn = gate * attn_output;
-    auto output = hidden_states + gate_attn;
+    auto output = torch::addcmul(hidden_states, gate, attn_output);
     if (output.dtype() == torch::kFloat16) {
       output = torch::clamp(output, -65504.0f, 65504.0f);
     }

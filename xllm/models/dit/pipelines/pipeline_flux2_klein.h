@@ -374,6 +374,10 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
               .contiguous();
       prompt_embeds_list.push_back(std::move(prompt_embeds));
     }
+    if (prompt_embeds_list.size() == 1) {
+      // Avoid a redundant copy when stacking a single sample.
+      return prompt_embeds_list.front().unsqueeze(/*dim=*/0);
+    }
     return torch::stack(prompt_embeds_list, 0);  // [B, 3, seq_len, hidden_size]
   }
 
@@ -460,6 +464,9 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
       x_list.push_back(out);
     }
 
+    if (x_list.size() == 1) {
+      return x_list.front().unsqueeze(/*dim=*/0);
+    }
     return torch::stack(x_list, 0);
   }
 
@@ -493,8 +500,10 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
             .permute({0, 2, 1, 3})
             .reshape({batch_size, seq_len, num_channels * hidden_dim});
 
-    prompt_embeds_value =
-        prompt_embeds_value.repeat({1, num_images_per_prompt, 1});
+    if (num_images_per_prompt != 1) {
+      prompt_embeds_value =
+          prompt_embeds_value.repeat({1, num_images_per_prompt, 1});
+    }
     prompt_embeds_value = prompt_embeds_value.view(
         {batch_size * num_images_per_prompt, seq_len, -1});
 
@@ -509,25 +518,25 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
     // Classifier-free guidance: prepare negative prompt embeddings.
     bool do_cfg = (true_cfg_scale > 1.0f) && !is_distilled_;
     torch::Tensor neg_prompt_embeds;
-    torch::Tensor neg_text_ids;
+    int64_t neg_seq_len = 0;
     if (do_cfg) {
       CHECK(negative_prompt_embeds.has_value())
           << "Flux2Klein CFG requires negative prompt embeddings";
       int64_t neg_num_ch = negative_prompt_embeds.value().size(1);
-      int64_t neg_seq_len = negative_prompt_embeds.value().size(2);
+      neg_seq_len = negative_prompt_embeds.value().size(2);
       int64_t neg_hidden_dim = negative_prompt_embeds.value().size(3);
 
       neg_prompt_embeds =
           negative_prompt_embeds.value()
               .permute({0, 2, 1, 3})
               .reshape({batch_size, neg_seq_len, neg_num_ch * neg_hidden_dim});
-      neg_prompt_embeds =
-          neg_prompt_embeds.repeat({1, num_images_per_prompt, 1});
+      if (num_images_per_prompt != 1) {
+        neg_prompt_embeds =
+            neg_prompt_embeds.repeat({1, num_images_per_prompt, 1});
+      }
       neg_prompt_embeds = neg_prompt_embeds.view(
           {batch_size * num_images_per_prompt, neg_seq_len, -1});
-      neg_text_ids = prepare_text_ids(neg_prompt_embeds);
       neg_prompt_embeds = neg_prompt_embeds.to(device_).to(torch::kBFloat16);
-      neg_text_ids = neg_text_ids.to(device_).to(torch::kLong);
     }
 
     std::vector<torch::Tensor> condition_images_list;
@@ -612,7 +621,9 @@ class Flux2KleinPipelineImpl final : public Flux2PipelineBaseImpl,
     };
     const torch::Tensor image_rotary_emb = make_rotary_emb(text_ids);
     torch::Tensor negative_rotary_emb = image_rotary_emb;
-    if (do_cfg && neg_text_ids.size(1) != text_ids.size(1)) {
+    if (do_cfg && neg_seq_len != seq_len) {
+      torch::Tensor neg_text_ids = prepare_text_ids(neg_prompt_embeds);
+      neg_text_ids = neg_text_ids.to(device_).to(torch::kLong);
       negative_rotary_emb = make_rotary_emb(neg_text_ids);
     }
 
