@@ -27,8 +27,8 @@ limitations under the License.
 #include <optional>
 #include <unordered_map>
 
-#include "core/kernels/musa/deepseek_v41/v13_musa_common.cuh"
-#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
+#include "core/kernels/musa/deepseek_v41/kernel_common.cuh"
+#include "core/kernels/musa/deepseek_v41/kernels.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
 namespace xllm::kernel::musa {
@@ -43,7 +43,7 @@ bool is_musa_stream_capturing(musaStream_t stream) {
          status != musaStreamCaptureStatusNone;
 }
 
-__global__ void w5c_dspark_reduce_tp_packed_kernel(
+__global__ void dspark_reduce_tp_packed_kernel(
     const int32_t* __restrict__ gathered_packed,  // [world, B, 4]
     int64_t* __restrict__ prev_out,               // [B]
     int64_t* __restrict__ tokens_out,             // [B, n_spec]
@@ -78,7 +78,7 @@ __global__ void w5c_dspark_reduce_tp_packed_kernel(
 }
 
 template <typename LogitType>
-__global__ void w5g_dspark_add_argmax_pack_kernel(
+__global__ void dspark_add_argmax_pack_kernel(
     const LogitType* __restrict__ local_base_logits,  // [B, V_local]
     const c10::BFloat16* __restrict__ bias_bf16,      // [B, V_local]
     int32_t* __restrict__ packed_out,                 // [B, 4]
@@ -197,7 +197,7 @@ __global__ void w5g_dspark_add_argmax_pack_kernel(
 }
 
 template <typename LogitType>
-__global__ void __launch_bounds__(256) w8l_dspark_add_argmax_split_kernel(
+__global__ void __launch_bounds__(256) dspark_add_argmax_split_kernel(
     const LogitType* __restrict__ local_base_logits,  // [B, V_local]
     const c10::BFloat16* __restrict__ bias_bf16,      // [B, V_local]
     float* __restrict__ part_vals,                    // [B, 32]
@@ -327,7 +327,7 @@ __global__ void __launch_bounds__(256) w8l_dspark_add_argmax_split_kernel(
   }
 }
 
-__global__ void __launch_bounds__(32) w8l_dspark_add_argmax_reduce_kernel(
+__global__ void __launch_bounds__(32) dspark_add_argmax_reduce_kernel(
     const float* __restrict__ part_vals,    // [B, 32]
     const int32_t* __restrict__ part_idxs,  // [B, 32]
     int32_t* __restrict__ packed_out,       // [B, 4]
@@ -354,7 +354,7 @@ __global__ void __launch_bounds__(32) w8l_dspark_add_argmax_reduce_kernel(
   }
 }
 
-__global__ void w5i_local_argmax_pack_bf16_kernel(
+__global__ void local_argmax_pack_bf16_kernel(
     const c10::BFloat16* __restrict__ local_logits,  // [M, V_local]
     int32_t* __restrict__ packed_out,                // [M, 4]
     int64_t v_local,
@@ -428,36 +428,36 @@ __global__ void w5i_local_argmax_pack_bf16_kernel(
   }
 }
 
-__device__ __forceinline__ bool w8o_better(float v_a,
-                                           int32_t i_a,
-                                           float v_b,
-                                           int32_t i_b) {
+__device__ __forceinline__ bool score_token_better(float v_a,
+                                                   int32_t i_a,
+                                                   float v_b,
+                                                   int32_t i_b) {
   return (v_a > v_b) || (v_a == v_b && i_a < i_b);
 }
 
-__device__ __forceinline__ void w8o_insert_top2(float v,
-                                                int32_t i,
-                                                float& v1,
-                                                int32_t& i1,
-                                                float& v2,
-                                                int32_t& i2) {
+__device__ __forceinline__ void insert_top2(float v,
+                                            int32_t i,
+                                            float& v1,
+                                            int32_t& i1,
+                                            float& v2,
+                                            int32_t& i2) {
   if (i == i1) {
     if (v > v1) v1 = v;
     return;
   }
-  if (w8o_better(v, i, v1, i1)) {
+  if (score_token_better(v, i, v1, i1)) {
     v2 = v1;
     i2 = i1;
     v1 = v;
     i1 = i;
-  } else if (i != i2 && w8o_better(v, i, v2, i2)) {
+  } else if (i != i2 && score_token_better(v, i, v2, i2)) {
     v2 = v;
     i2 = i;
   }
 }
 
 template <typename LogitType>
-__global__ void w8o_dspark_add_top2_pack_kernel(
+__global__ void dspark_add_top2_pack_kernel(
     const LogitType* __restrict__ local_base_logits,
     const c10::BFloat16* __restrict__ bias_bf16,
     int32_t* __restrict__ packed_out,
@@ -503,8 +503,8 @@ __global__ void w8o_dspark_add_top2_pack_kernel(
               fp32_logits ? (l1 + b1) : w5l_to_f32(w5l_to_bf16(l1 + b1));
           const int32_t g0 =
               static_cast<int32_t>(vocab_offset + base_v + p * 2);
-          w8o_insert_top2(t0, g0, v1, i1, v2, i2);
-          w8o_insert_top2(t1, g0 + 1, v1, i1, v2, i2);
+          insert_top2(t0, g0, v1, i1, v2, i2);
+          insert_top2(t1, g0 + 1, v1, i1, v2, i2);
         }
       }
     } else {
@@ -513,7 +513,7 @@ __global__ void w8o_dspark_add_top2_pack_kernel(
         const float tot =
             fp32_logits ? (w5l_to_f32(bl_row[v]) + bv)
                         : w5l_to_f32(w5l_to_bf16(w5l_to_f32(bl_row[v]) + bv));
-        w8o_insert_top2(
+        insert_top2(
             tot, static_cast<int32_t>(vocab_offset + v), v1, i1, v2, i2);
       }
     }
@@ -523,8 +523,7 @@ __global__ void w8o_dspark_add_top2_pack_kernel(
       const float tot =
           fp32_logits ? (w5l_to_f32(bl_row[v]) + bv)
                       : w5l_to_f32(w5l_to_bf16(w5l_to_f32(bl_row[v]) + bv));
-      w8o_insert_top2(
-          tot, static_cast<int32_t>(vocab_offset + v), v1, i1, v2, i2);
+      insert_top2(tot, static_cast<int32_t>(vocab_offset + v), v1, i1, v2, i2);
     }
   }
 
@@ -534,8 +533,8 @@ __global__ void w8o_dspark_add_top2_pack_kernel(
     const int32_t oi1 = __shfl_xor_sync(0xffffffffu, i1, off, 32);
     const float ov2 = __shfl_xor_sync(0xffffffffu, v2, off, 32);
     const int32_t oi2 = __shfl_xor_sync(0xffffffffu, i2, off, 32);
-    w8o_insert_top2(ov1, oi1, v1, i1, v2, i2);
-    w8o_insert_top2(ov2, oi2, v1, i1, v2, i2);
+    insert_top2(ov1, oi1, v1, i1, v2, i2);
+    insert_top2(ov2, oi2, v1, i1, v2, i2);
   }
   if (lane == 0) {
     s_v1[warp] = v1;
@@ -548,8 +547,8 @@ __global__ void w8o_dspark_add_top2_pack_kernel(
     float bv1 = -INFINITY, bv2 = -INFINITY;
     int32_t bi1 = 0x7fffffff, bi2 = 0x7fffffff;
     for (int w = 0; w < 8; ++w) {
-      w8o_insert_top2(s_v1[w], s_i1[w], bv1, bi1, bv2, bi2);
-      w8o_insert_top2(s_v2[w], s_i2[w], bv1, bi1, bv2, bi2);
+      insert_top2(s_v1[w], s_i1[w], bv1, bi1, bv2, bi2);
+      insert_top2(s_v2[w], s_i2[w], bv1, bi1, bv2, bi2);
     }
     int32_t* dst = packed_out + b * 4;
     dst[0] = __float_as_int(bv1);
@@ -560,7 +559,7 @@ __global__ void w8o_dspark_add_top2_pack_kernel(
 }
 
 template <typename LogitType>
-__global__ void w8r_dspark_add_top2_split_kernel(
+__global__ void dspark_add_top2_split_kernel(
     const LogitType* __restrict__ local_base_logits,
     const c10::BFloat16* __restrict__ bias_bf16,
     int32_t* __restrict__ part_packed,  // [B, splits, 4]
@@ -611,8 +610,8 @@ __global__ void w8r_dspark_add_top2_split_kernel(
               fp32_logits ? (l1 + b1) : w5l_to_f32(w5l_to_bf16(l1 + b1));
           const int32_t g0 =
               static_cast<int32_t>(vocab_offset + base_v + p * 2);
-          w8o_insert_top2(t0, g0, v1, i1, v2, i2);
-          w8o_insert_top2(t1, g0 + 1, v1, i1, v2, i2);
+          insert_top2(t0, g0, v1, i1, v2, i2);
+          insert_top2(t1, g0 + 1, v1, i1, v2, i2);
         }
       }
     } else {
@@ -624,7 +623,7 @@ __global__ void w8r_dspark_add_top2_split_kernel(
         const float tot =
             fp32_logits ? (w5l_to_f32(bl_row[v]) + bv)
                         : w5l_to_f32(w5l_to_bf16(w5l_to_f32(bl_row[v]) + bv));
-        w8o_insert_top2(
+        insert_top2(
             tot, static_cast<int32_t>(vocab_offset + v), v1, i1, v2, i2);
       }
     }
@@ -637,8 +636,7 @@ __global__ void w8r_dspark_add_top2_split_kernel(
       const float tot =
           fp32_logits ? (w5l_to_f32(bl_row[v]) + bv)
                       : w5l_to_f32(w5l_to_bf16(w5l_to_f32(bl_row[v]) + bv));
-      w8o_insert_top2(
-          tot, static_cast<int32_t>(vocab_offset + v), v1, i1, v2, i2);
+      insert_top2(tot, static_cast<int32_t>(vocab_offset + v), v1, i1, v2, i2);
     }
   }
 #pragma unroll
@@ -647,8 +645,8 @@ __global__ void w8r_dspark_add_top2_split_kernel(
     const int32_t oi1 = __shfl_xor_sync(0xffffffffu, i1, off, 32);
     const float ov2 = __shfl_xor_sync(0xffffffffu, v2, off, 32);
     const int32_t oi2 = __shfl_xor_sync(0xffffffffu, i2, off, 32);
-    w8o_insert_top2(ov1, oi1, v1, i1, v2, i2);
-    w8o_insert_top2(ov2, oi2, v1, i1, v2, i2);
+    insert_top2(ov1, oi1, v1, i1, v2, i2);
+    insert_top2(ov2, oi2, v1, i1, v2, i2);
   }
   if (lane == 0) {
     s_v1[warp] = v1;
@@ -661,8 +659,8 @@ __global__ void w8r_dspark_add_top2_split_kernel(
     float bv1 = -INFINITY, bv2 = -INFINITY;
     int32_t bi1 = 0x7fffffff, bi2 = 0x7fffffff;
     for (int w = 0; w < 8; ++w) {
-      w8o_insert_top2(s_v1[w], s_i1[w], bv1, bi1, bv2, bi2);
-      w8o_insert_top2(s_v2[w], s_i2[w], bv1, bi1, bv2, bi2);
+      insert_top2(s_v1[w], s_i1[w], bv1, bi1, bv2, bi2);
+      insert_top2(s_v2[w], s_i2[w], bv1, bi1, bv2, bi2);
     }
     int32_t* dst = part_packed + (b * splits + sp) * 4;
     dst[0] = __float_as_int(bv1);
@@ -672,7 +670,7 @@ __global__ void w8r_dspark_add_top2_split_kernel(
   }
 }
 
-__global__ void w8r_dspark_top2_split_reduce_kernel(
+__global__ void dspark_top2_split_reduce_kernel(
     const int32_t* __restrict__ part_packed,  // [B, splits, 4]
     int32_t* __restrict__ packed_out,         // [B, 4]
     int32_t splits) {
@@ -682,8 +680,8 @@ __global__ void w8r_dspark_top2_split_reduce_kernel(
   int32_t bi1 = 0x7fffffff, bi2 = 0x7fffffff;
   for (int32_t sp = 0; sp < splits; ++sp) {
     const int32_t* p = part_packed + (b * splits + sp) * 4;
-    w8o_insert_top2(__int_as_float(p[0]), p[1], bv1, bi1, bv2, bi2);
-    w8o_insert_top2(__int_as_float(p[2]), p[3], bv1, bi1, bv2, bi2);
+    insert_top2(__int_as_float(p[0]), p[1], bv1, bi1, bv2, bi2);
+    insert_top2(__int_as_float(p[2]), p[3], bv1, bi1, bv2, bi2);
   }
   int32_t* dst = packed_out + b * 4;
   dst[0] = __float_as_int(bv1);
@@ -692,7 +690,7 @@ __global__ void w8r_dspark_top2_split_reduce_kernel(
   dst[3] = bi2;
 }
 
-__global__ void w8o_dspark_reduce_tp_top2_packed_kernel(
+__global__ void dspark_reduce_tp_top2_packed_kernel(
     const int32_t* __restrict__ gathered,
     int64_t* __restrict__ prev_main,
     int64_t* __restrict__ prev_alt,
@@ -708,8 +706,8 @@ __global__ void w8o_dspark_reduce_tp_top2_packed_kernel(
   int32_t bi1 = 0x7fffffff, bi2 = 0x7fffffff;
   for (int64_t w = 0; w < world; ++w) {
     const int32_t* p = gathered + (w * B + b) * 4;
-    w8o_insert_top2(__int_as_float(p[0]), p[1], bv1, bi1, bv2, bi2);
-    w8o_insert_top2(__int_as_float(p[2]), p[3], bv1, bi1, bv2, bi2);
+    insert_top2(__int_as_float(p[0]), p[1], bv1, bi1, bv2, bi2);
+    insert_top2(__int_as_float(p[2]), p[3], bv1, bi1, bv2, bi2);
   }
   if (bi2 == 0x7fffffff) bi2 = bi1;
   prev_main[b] = static_cast<int64_t>(bi1);
@@ -724,7 +722,7 @@ __global__ void w8o_dspark_reduce_tp_top2_packed_kernel(
   }
 }
 
-__global__ void w8t_dspark_reduce_tp_top2_depth1_kernel(
+__global__ void dspark_reduce_tp_top2_depth1_kernel(
     const int32_t* __restrict__ gathered,
     const float* __restrict__ margin0_in,
     int64_t* __restrict__ prev_main,
@@ -742,15 +740,15 @@ __global__ void w8t_dspark_reduce_tp_top2_depth1_kernel(
   int32_t bi1 = 0x7fffffff, bi2 = 0x7fffffff;
   for (int64_t w = 0; w < world; ++w) {
     const int32_t* p = gathered + (w * B + b) * 4;
-    w8o_insert_top2(__int_as_float(p[0]), p[1], bv1, bi1, bv2, bi2);
-    w8o_insert_top2(__int_as_float(p[2]), p[3], bv1, bi1, bv2, bi2);
+    insert_top2(__int_as_float(p[0]), p[1], bv1, bi1, bv2, bi2);
+    insert_top2(__int_as_float(p[2]), p[3], bv1, bi1, bv2, bi2);
   }
   if (bi2 == 0x7fffffff) bi2 = bi1;
   prev_main[b] = static_cast<int64_t>(bi1);
   tokens_out[b * out_cols + 1] = static_cast<int64_t>(bi1);
-  // W8U1_STRICT_D0_PROTECT_D1: NEVER steal Depth-0 when root a0 is uncertain
-  // (m0 < d0_switch_thresh)! d1_margin_bias acts as d0_switch_thresh
-  // (e.g. 2.5): only branch at Depth-1 when m0 >= d0_switch_thresh && m1 < m0!
+  // Strictly protect Depth-0 when root a0 is uncertain (m0 <
+  // d0_switch_thresh): d1_margin_bias acts as d0_switch_thresh (e.g. 2.5), so
+  // only branch at Depth-1 when m0 >= d0_switch_thresh && m1 < m0.
   const float m0 = margin0_in[b];
   const float m1 = bv1 - bv2;
   const bool pick_d1 = (m0 >= d1_margin_bias) && (m1 < m0);
@@ -771,7 +769,7 @@ __global__ void w8t_dspark_reduce_tp_top2_depth1_kernel(
 }
 
 template <typename LogitType>
-__global__ void w9j_dspark_add_argmax_sel_splitv_p1_kernel(
+__global__ void dspark_add_argmax_selected_splitv_p1_kernel(
     const LogitType* __restrict__ local_logits_3d,
     const int32_t* __restrict__ best_depth,
     const c10::BFloat16* __restrict__ bias_bf16,
@@ -875,7 +873,7 @@ __global__ void w9j_dspark_add_argmax_sel_splitv_p1_kernel(
   }
 }
 
-__global__ void w9j_dspark_add_argmax_sel_splitv_p2_kernel(
+__global__ void dspark_add_argmax_selected_splitv_p2_kernel(
     const int32_t* __restrict__ part_out,
     int32_t* __restrict__ packed_out,
     int32_t split_v) {
@@ -906,7 +904,7 @@ __global__ void w9j_dspark_add_argmax_sel_splitv_p2_kernel(
 }
 
 template <typename LogitType>
-__global__ void w8t_dspark_add_argmax_sel_kernel(
+__global__ void dspark_add_argmax_selected_kernel(
     const LogitType* __restrict__ local_logits_3d,  // [B, 5, v_local]
     const int32_t* __restrict__ best_depth,         // [B] (0 -> k=1, 1 -> k=2)
     const c10::BFloat16* __restrict__ bias_bf16,    // [B, v_local]
@@ -1002,7 +1000,7 @@ __global__ void w8t_dspark_add_argmax_sel_kernel(
 }
 
 template <typename PosT>
-__global__ void w8r_assemble_tree_step_kernel(
+__global__ void dspark_assemble_tree_step_kernel(
     const int64_t* __restrict__ dspark_in,  // [B, dsp_cols] (7 or 8)
     const int64_t* __restrict__ suf_in,     // [B, suf_cols] or nullptr
     const int32_t* __restrict__ suf_mode,   // [B] (0=dspark, 1=hybrid_tree,
@@ -1023,7 +1021,7 @@ __global__ void w8r_assemble_tree_step_kernel(
   const int32_t mode = (suf_mode != nullptr) ? suf_mode[r] : 0;
   const int64_t b_draft = K - 2;  // 3 for K=5, 5 for K=7
   const int64_t b_slot = Q - 2;   // 4 for Q=6, 6 for Q=8
-  // W9R_ASSEMBLE_TREE3B_Q10
+  // Supports Q=10 3-branch tree assembly alongside Q=6/Q=8 2-branch trees.
   int32_t tree_depth =
       -1;  // -1=linear, 0=Depth-0, 1=Depth-1, 2=Q=10 3-Branch (d0+d1)
   const bool is_3b = (K == 9 && Q == 10 && dsp_cols >= 10);
@@ -1127,7 +1125,7 @@ __global__ void w8r_assemble_tree_step_kernel(
 }
 
 template <typename ScoreT, typename TableT, typename PosT>
-__global__ void __launch_bounds__(128) w8o_tree_2b_fix_idx_scores_kernel(
+__global__ void __launch_bounds__(128) tree_2b_fix_indexer_scores_kernel(
     const c10::BFloat16* __restrict__ local_q,
     const c10::BFloat16* __restrict__ index_cache,
     const TableT* __restrict__ req_index_tables,
@@ -1147,7 +1145,7 @@ __global__ void __launch_bounds__(128) w8o_tree_2b_fix_idx_scores_kernel(
   const int64_t gtok = tok0 + t;
   const int64_t req = gtok / per_req_q;
   const int64_t q = gtok - req * per_req_q;
-  // W9R_FIX_IDX_SCORES_TREE3B
+  // Supports Q=6, Q=8 (2-branch), and Q=10 (3-branch) indexer score fixes.
   if (per_req_q != 6 && per_req_q != 8 && per_req_q != 10) return;
   const int64_t q_base = req * per_req_q;
   const int64_t start = static_cast<int64_t>(positions_all[q_base]);
@@ -1268,13 +1266,14 @@ __global__ void __launch_bounds__(128) w8o_tree_2b_fix_idx_scores_kernel(
 
 }  // namespace
 
-void v13_dspark_markov_local_pack_argmax(const torch::Tensor& local_base_logits,
-                                         const torch::Tensor& prev_ids,
-                                         const torch::Tensor& markov_embed,
-                                         const torch::Tensor& markov_head_shard,
-                                         int64_t vocab_offset,
-                                         bool fp32_logits,
-                                         torch::Tensor& packed_out) {
+void deepseek_v41_dspark_markov_local_pack_argmax(
+    const torch::Tensor& local_base_logits,
+    const torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    int64_t vocab_offset,
+    bool fp32_logits,
+    torch::Tensor& packed_out) {
   const torch::Tensor bl = local_base_logits.contiguous();
   const torch::Tensor pv = prev_ids.contiguous();
   const torch::Tensor em = markov_embed.contiguous();
@@ -1355,7 +1354,7 @@ void v13_dspark_markov_local_pack_argmax(const torch::Tensor& local_base_logits,
                  std::max(1, mp_count / static_cast<int32_t>(B)));
     const uint32_t grid = static_cast<uint32_t>(B * splits);
     if (bl.scalar_type() == torch::kBFloat16) {
-      w8l_dspark_add_argmax_split_kernel<c10::BFloat16>
+      dspark_add_argmax_split_kernel<c10::BFloat16>
           <<<grid, 256, 0, stream>>>(bl.data_ptr<c10::BFloat16>(),
                                      bias.data_ptr<c10::BFloat16>(),
                                      sc_ptr->vals.data_ptr<float>(),
@@ -1365,7 +1364,7 @@ void v13_dspark_markov_local_pack_argmax(const torch::Tensor& local_base_logits,
                                      splits,
                                      fp32_logits);
     } else {
-      w8l_dspark_add_argmax_split_kernel<float>
+      dspark_add_argmax_split_kernel<float>
           <<<grid, 256, 0, stream>>>(bl.data_ptr<float>(),
                                      bias.data_ptr<c10::BFloat16>(),
                                      sc_ptr->vals.data_ptr<float>(),
@@ -1375,19 +1374,19 @@ void v13_dspark_markov_local_pack_argmax(const torch::Tensor& local_base_logits,
                                      splits,
                                      fp32_logits);
     }
-    w8l_dspark_add_argmax_reduce_kernel<<<static_cast<uint32_t>(B),
-                                          32,
-                                          0,
-                                          stream>>>(
+    dspark_add_argmax_reduce_kernel<<<static_cast<uint32_t>(B),
+                                      32,
+                                      0,
+                                      stream>>>(
         sc_ptr->vals.data_ptr<float>(),
         sc_ptr->idxs.data_ptr<int32_t>(),
         packed_out.data_ptr<int32_t>(),
         splits);
-    v13_check_musa_kernel_launch("w8l_dspark_add_argmax_split");
+    v13_check_musa_kernel_launch("dspark_add_argmax_split");
     return;
   }
   if (bl.scalar_type() == torch::kBFloat16) {
-    w5g_dspark_add_argmax_pack_kernel<c10::BFloat16>
+    dspark_add_argmax_pack_kernel<c10::BFloat16>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             bl.data_ptr<c10::BFloat16>(),
             bias.data_ptr<c10::BFloat16>(),
@@ -1396,7 +1395,7 @@ void v13_dspark_markov_local_pack_argmax(const torch::Tensor& local_base_logits,
             vocab_offset,
             fp32_logits);
   } else {
-    w5g_dspark_add_argmax_pack_kernel<float>
+    dspark_add_argmax_pack_kernel<float>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             bl.data_ptr<float>(),
             bias.data_ptr<c10::BFloat16>(),
@@ -1405,11 +1404,12 @@ void v13_dspark_markov_local_pack_argmax(const torch::Tensor& local_base_logits,
             vocab_offset,
             fp32_logits);
   }
-  v13_check_musa_kernel_launch("w5g_dspark_add_argmax_pack");
+  v13_check_musa_kernel_launch("dspark_add_argmax_pack");
 }
 
-torch::Tensor v13_local_argmax_pack_bf16(const torch::Tensor& local_logits,
-                                         int64_t vocab_offset) {
+torch::Tensor deepseek_v41_local_argmax_pack_bf16(
+    const torch::Tensor& local_logits,
+    int64_t vocab_offset) {
   const torch::Tensor ll = local_logits.contiguous();
   CHECK_EQ(ll.dim(), 2);
   CHECK_EQ(ll.scalar_type(), torch::kBFloat16);
@@ -1419,31 +1419,32 @@ torch::Tensor v13_local_argmax_pack_bf16(const torch::Tensor& local_logits,
   torch::Tensor packed =
       torch::empty({M, 4}, ll.options().dtype(torch::kInt32));
   if (M == 0) return packed;
-  w5i_local_argmax_pack_bf16_kernel<<<static_cast<uint32_t>(M),
-                                      256,
-                                      0,
-                                      v13_current_musa_stream(ll.device())>>>(
+  local_argmax_pack_bf16_kernel<<<static_cast<uint32_t>(M),
+                                  256,
+                                  0,
+                                  v13_current_musa_stream(ll.device())>>>(
       ll.data_ptr<c10::BFloat16>(),
       packed.data_ptr<int32_t>(),
       v_local,
       vocab_offset);
-  v13_check_musa_kernel_launch("w5i_local_argmax_pack_bf16");
+  v13_check_musa_kernel_launch("local_argmax_pack_bf16");
   return packed;
 }
 
-void v13_dspark_reduce_tp_argmax_packed(const torch::Tensor& gathered_packed,
-                                        torch::Tensor& prev_out,
-                                        torch::Tensor& tokens_out,
-                                        int64_t step_col) {
+void deepseek_v41_dspark_reduce_tp_argmax_packed(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_out,
+    torch::Tensor& tokens_out,
+    int64_t step_col) {
   const int64_t world = gathered_packed.size(0);
   const int64_t B = gathered_packed.size(1);
   const int64_t n_spec = tokens_out.size(1);
   torch::DeviceGuard guard(gathered_packed.device());
-  w5c_dspark_reduce_tp_packed_kernel<<<static_cast<uint32_t>(B),
-                                       32,
-                                       0,
-                                       v13_current_musa_stream(
-                                           gathered_packed.device())>>>(
+  dspark_reduce_tp_packed_kernel<<<static_cast<uint32_t>(B),
+                                   32,
+                                   0,
+                                   v13_current_musa_stream(
+                                       gathered_packed.device())>>>(
       gathered_packed.data_ptr<int32_t>(),
       prev_out.data_ptr<int64_t>(),
       tokens_out.data_ptr<int64_t>(),
@@ -1451,10 +1452,10 @@ void v13_dspark_reduce_tp_argmax_packed(const torch::Tensor& gathered_packed,
       world,
       n_spec,
       step_col);
-  v13_check_musa_kernel_launch("w5c_dspark_reduce_tp_packed");
+  v13_check_musa_kernel_launch("dspark_reduce_tp_packed");
 }
 
-void v13_w8o_dspark_markov_local_pack_top2(
+void deepseek_v41_dspark_markov_local_pack_top2(
     const torch::Tensor& local_base_logits,
     const torch::Tensor& prev_ids,
     const torch::Tensor& markov_embed,
@@ -1479,7 +1480,7 @@ void v13_w8o_dspark_markov_local_pack_top2(
   const torch::Tensor bias_raw = torch::linear(emb, hd);
   const torch::Tensor bias =
       bias_raw.is_contiguous() ? bias_raw : bias_raw.contiguous();
-  // W8R_TOP2_HOST_SPLIT
+  // Host-side split-V dispatch for top-2 Markov packing.
   const auto stream = v13_current_musa_stream(bl.device());
   const int64_t split_max_b =
       (get_musa_mp_count(bl.device()) >= kS5000FullMpCount) ? int64_t{16}
@@ -1536,7 +1537,7 @@ void v13_w8o_dspark_markov_local_pack_top2(
     }
     const uint32_t grid = static_cast<uint32_t>(B * splits);
     if (bl.scalar_type() == torch::kBFloat16) {
-      w8r_dspark_add_top2_split_kernel<c10::BFloat16>
+      dspark_add_top2_split_kernel<c10::BFloat16>
           <<<grid, 256, 0, stream>>>(bl.data_ptr<c10::BFloat16>(),
                                      bias.data_ptr<c10::BFloat16>(),
                                      sc_ptr->part.data_ptr<int32_t>(),
@@ -1545,7 +1546,7 @@ void v13_w8o_dspark_markov_local_pack_top2(
                                      splits,
                                      fp32_logits);
     } else {
-      w8r_dspark_add_top2_split_kernel<float>
+      dspark_add_top2_split_kernel<float>
           <<<grid, 256, 0, stream>>>(bl.data_ptr<float>(),
                                      bias.data_ptr<c10::BFloat16>(),
                                      sc_ptr->part.data_ptr<int32_t>(),
@@ -1554,18 +1555,18 @@ void v13_w8o_dspark_markov_local_pack_top2(
                                      splits,
                                      fp32_logits);
     }
-    w8r_dspark_top2_split_reduce_kernel<<<static_cast<uint32_t>(B),
-                                          32,
-                                          0,
-                                          stream>>>(
+    dspark_top2_split_reduce_kernel<<<static_cast<uint32_t>(B),
+                                      32,
+                                      0,
+                                      stream>>>(
         sc_ptr->part.data_ptr<int32_t>(),
         packed_out.data_ptr<int32_t>(),
         splits);
-    v13_check_musa_kernel_launch("w8r_dspark_add_top2_split");
+    v13_check_musa_kernel_launch("dspark_add_top2_split");
     return;
   }
   if (bl.scalar_type() == torch::kBFloat16) {
-    w8o_dspark_add_top2_pack_kernel<c10::BFloat16>
+    dspark_add_top2_pack_kernel<c10::BFloat16>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             bl.data_ptr<c10::BFloat16>(),
             bias.data_ptr<c10::BFloat16>(),
@@ -1574,7 +1575,7 @@ void v13_w8o_dspark_markov_local_pack_top2(
             vocab_offset,
             fp32_logits);
   } else {
-    w8o_dspark_add_top2_pack_kernel<float>
+    dspark_add_top2_pack_kernel<float>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             bl.data_ptr<float>(),
             bias.data_ptr<c10::BFloat16>(),
@@ -1583,10 +1584,10 @@ void v13_w8o_dspark_markov_local_pack_top2(
             vocab_offset,
             fp32_logits);
   }
-  v13_check_musa_kernel_launch("w8o_dspark_add_top2_pack");
+  v13_check_musa_kernel_launch("dspark_add_top2_pack");
 }
 
-void v13_w8o_dspark_reduce_tp_top2_packed(
+void deepseek_v41_dspark_reduce_tp_top2_packed(
     const torch::Tensor& gathered_packed,
     torch::Tensor& prev_main_out,
     torch::Tensor& prev_alt_out,
@@ -1605,10 +1606,10 @@ void v13_w8o_dspark_reduce_tp_top2_packed(
                       ? margin0_out->data_ptr<float>()
                       : nullptr;
   const auto stream = v13_current_musa_stream(gp.device());
-  w8o_dspark_reduce_tp_top2_packed_kernel<<<static_cast<uint32_t>(B),
-                                            32,
-                                            0,
-                                            stream>>>(
+  dspark_reduce_tp_top2_packed_kernel<<<static_cast<uint32_t>(B),
+                                        32,
+                                        0,
+                                        stream>>>(
       gp.data_ptr<int32_t>(),
       prev_main_out.data_ptr<int64_t>(),
       prev_alt_out.data_ptr<int64_t>(),
@@ -1618,17 +1619,18 @@ void v13_w8o_dspark_reduce_tp_top2_packed(
       B,
       out_cols,
       low_conf_margin);
-  v13_check_musa_kernel_launch("w8o_dspark_reduce_tp_top2_packed");
+  v13_check_musa_kernel_launch("dspark_reduce_tp_top2_packed");
 }
 
-void v13_w8t_dspark_reduce_tp_top2_depth1(const torch::Tensor& gathered_packed,
-                                          const torch::Tensor& margin0_in,
-                                          torch::Tensor& prev_main_out,
-                                          torch::Tensor& prev_alt_inout,
-                                          torch::Tensor& best_depth_out,
-                                          torch::Tensor& tokens_out,
-                                          float low_conf_margin,
-                                          float d1_margin_bias) {
+void deepseek_v41_dspark_reduce_tp_top2_depth1(
+    const torch::Tensor& gathered_packed,
+    const torch::Tensor& margin0_in,
+    torch::Tensor& prev_main_out,
+    torch::Tensor& prev_alt_inout,
+    torch::Tensor& best_depth_out,
+    torch::Tensor& tokens_out,
+    float low_conf_margin,
+    float d1_margin_bias) {
   torch::DeviceGuard guard(gathered_packed.device());
   const torch::Tensor gp = gathered_packed.is_contiguous()
                                ? gathered_packed
@@ -1638,10 +1640,10 @@ void v13_w8t_dspark_reduce_tp_top2_depth1(const torch::Tensor& gathered_packed,
   const int64_t out_cols = tokens_out.size(1);
   CHECK_GE(out_cols, 8);
   const auto stream = v13_current_musa_stream(gp.device());
-  w8t_dspark_reduce_tp_top2_depth1_kernel<<<static_cast<uint32_t>(B),
-                                            32,
-                                            0,
-                                            stream>>>(
+  dspark_reduce_tp_top2_depth1_kernel<<<static_cast<uint32_t>(B),
+                                        32,
+                                        0,
+                                        stream>>>(
       gp.data_ptr<int32_t>(),
       margin0_in.data_ptr<float>(),
       prev_main_out.data_ptr<int64_t>(),
@@ -1653,10 +1655,10 @@ void v13_w8t_dspark_reduce_tp_top2_depth1(const torch::Tensor& gathered_packed,
       out_cols,
       low_conf_margin,
       d1_margin_bias);
-  v13_check_musa_kernel_launch("w8t_dspark_reduce_tp_top2_depth1");
+  v13_check_musa_kernel_launch("dspark_reduce_tp_top2_depth1");
 }
 
-void v13_w8t_dspark_markov_local_pack_argmax_sel(
+void deepseek_v41_dspark_markov_local_pack_argmax_selected(
     const torch::Tensor& local_logits_3d,
     const torch::Tensor& best_depth_in,
     const torch::Tensor& prev_ids,
@@ -1697,7 +1699,7 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
     torch::Tensor part = torch::empty(
         {B, split_v, 2}, packed_out.options().dtype(torch::kInt32));
     if (bl.scalar_type() == torch::kBFloat16) {
-      w9j_dspark_add_argmax_sel_splitv_p1_kernel<c10::BFloat16>
+      dspark_add_argmax_selected_splitv_p1_kernel<c10::BFloat16>
           <<<dim3(static_cast<uint32_t>(split_v), static_cast<uint32_t>(B)),
              256,
              0,
@@ -1710,7 +1712,7 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
                        split_v,
                        fp32_logits);
     } else {
-      w9j_dspark_add_argmax_sel_splitv_p1_kernel<float>
+      dspark_add_argmax_selected_splitv_p1_kernel<float>
           <<<dim3(static_cast<uint32_t>(split_v), static_cast<uint32_t>(B)),
              256,
              0,
@@ -1723,13 +1725,13 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
                        split_v,
                        fp32_logits);
     }
-    w9j_dspark_add_argmax_sel_splitv_p2_kernel<<<static_cast<uint32_t>(B),
-                                                 32,
-                                                 0,
-                                                 stream>>>(
+    dspark_add_argmax_selected_splitv_p2_kernel<<<static_cast<uint32_t>(B),
+                                                  32,
+                                                  0,
+                                                  stream>>>(
         part.data_ptr<int32_t>(), packed_out.data_ptr<int32_t>(), split_v);
   } else if (bl.scalar_type() == torch::kBFloat16) {
-    w8t_dspark_add_argmax_sel_kernel<c10::BFloat16>
+    dspark_add_argmax_selected_kernel<c10::BFloat16>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             bl.data_ptr<c10::BFloat16>(),
             best_depth_in.data_ptr<int32_t>(),
@@ -1739,7 +1741,7 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
             vocab_offset,
             fp32_logits);
   } else {
-    w8t_dspark_add_argmax_sel_kernel<float>
+    dspark_add_argmax_selected_kernel<float>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             bl.data_ptr<float>(),
             best_depth_in.data_ptr<int32_t>(),
@@ -1749,16 +1751,16 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
             vocab_offset,
             fp32_logits);
   }
-  v13_check_musa_kernel_launch("w8t_dspark_add_argmax_sel");
+  v13_check_musa_kernel_launch("dspark_add_argmax_selected");
 }
 
-void v13_w8r_assemble_tree_step(const torch::Tensor& dspark_in,
-                                const torch::Tensor& suf_in,
-                                const torch::Tensor& suf_mode_in,
-                                torch::Tensor& out_draft,
-                                torch::Tensor& positions_inout,
-                                int64_t K,
-                                bool always_tree_dspark) {
+void deepseek_v41_dspark_assemble_tree_step(const torch::Tensor& dspark_in,
+                                            const torch::Tensor& suf_in,
+                                            const torch::Tensor& suf_mode_in,
+                                            torch::Tensor& out_draft,
+                                            torch::Tensor& positions_inout,
+                                            int64_t K,
+                                            bool always_tree_dspark) {
   torch::DeviceGuard guard(dspark_in.device());
   const torch::Tensor ds =
       dspark_in.is_contiguous() ? dspark_in : dspark_in.contiguous();
@@ -1778,7 +1780,7 @@ void v13_w8r_assemble_tree_step(const torch::Tensor& dspark_in,
   CHECK(positions_inout.is_contiguous());
   const auto stream = v13_current_musa_stream(ds.device());
   if (positions_inout.scalar_type() == torch::kInt64) {
-    w8r_assemble_tree_step_kernel<int64_t>
+    dspark_assemble_tree_step_kernel<int64_t>
         <<<static_cast<uint32_t>(B), 32, 0, stream>>>(
             ds.data_ptr<int64_t>(),
             suf_ptr,
@@ -1793,7 +1795,7 @@ void v13_w8r_assemble_tree_step(const torch::Tensor& dspark_in,
             pos_axes,
             always_tree_dspark);
   } else {
-    w8r_assemble_tree_step_kernel<int32_t>
+    dspark_assemble_tree_step_kernel<int32_t>
         <<<static_cast<uint32_t>(B), 32, 0, stream>>>(
             ds.data_ptr<int64_t>(),
             suf_ptr,
@@ -1808,24 +1810,25 @@ void v13_w8r_assemble_tree_step(const torch::Tensor& dspark_in,
             pos_axes,
             always_tree_dspark);
   }
-  v13_check_musa_kernel_launch("w8r_assemble_tree_step");
+  v13_check_musa_kernel_launch("dspark_assemble_tree_step");
 }
 
-void v13_w8o_tree_2b_fix_idx_scores(const torch::Tensor& local_q,
-                                    const torch::Tensor& index_cache,
-                                    const torch::Tensor& req_index_tables,
-                                    const torch::Tensor& local_w,
-                                    const torch::Tensor& positions_all,
-                                    torch::Tensor& local_scores,
-                                    int64_t tok0,
-                                    int64_t local_toks,
-                                    int64_t per_req_q,
-                                    int64_t ratio,
-                                    int64_t committed,
-                                    int64_t table_req_base) {
+void deepseek_v41_tree_2b_fix_indexer_scores(
+    const torch::Tensor& local_q,
+    const torch::Tensor& index_cache,
+    const torch::Tensor& req_index_tables,
+    const torch::Tensor& local_w,
+    const torch::Tensor& positions_all,
+    torch::Tensor& local_scores,
+    int64_t tok0,
+    int64_t local_toks,
+    int64_t per_req_q,
+    int64_t ratio,
+    int64_t committed,
+    int64_t table_req_base) {
   if ((per_req_q != 6 && per_req_q != 8 && per_req_q != 10) ||
       local_toks <= 0 || !local_scores.defined())
-    return;  // W9R_FIX_IDX_HOST_Q6_Q8_Q10
+    return;  // Only Q=6, Q=8, and Q=10 tree layouts are supported.
   torch::DeviceGuard guard(local_scores.device());
   const torch::Tensor lq =
       local_q.is_contiguous() ? local_q : local_q.contiguous();
@@ -1851,7 +1854,7 @@ void v13_w8o_tree_2b_fix_idx_scores(const torch::Tensor& local_q,
     using TableT =
         std::remove_const_t<std::remove_pointer_t<decltype(tbl_ptr)>>;
     if (pa.scalar_type() == torch::kInt64) {
-      w8o_tree_2b_fix_idx_scores_kernel<ScoreT, TableT, int64_t>
+      tree_2b_fix_indexer_scores_kernel<ScoreT, TableT, int64_t>
           <<<static_cast<uint32_t>(local_toks), 128, 0, stream>>>(
               lq.data_ptr<c10::BFloat16>(),
               ic.data_ptr<c10::BFloat16>(),
@@ -1869,7 +1872,7 @@ void v13_w8o_tree_2b_fix_idx_scores(const torch::Tensor& local_q,
               table_req_base,
               tbl_rows);
     } else {
-      w8o_tree_2b_fix_idx_scores_kernel<ScoreT, TableT, int32_t>
+      tree_2b_fix_indexer_scores_kernel<ScoreT, TableT, int32_t>
           <<<static_cast<uint32_t>(local_toks), 128, 0, stream>>>(
               lq.data_ptr<c10::BFloat16>(),
               ic.data_ptr<c10::BFloat16>(),
@@ -1900,7 +1903,7 @@ void v13_w8o_tree_2b_fix_idx_scores(const torch::Tensor& local_q,
   } else {
     dispatch_tbl(local_scores.data_ptr<float>());
   }
-  v13_check_musa_kernel_launch("w8o_tree_2b_fix_idx_scores");
+  v13_check_musa_kernel_launch("tree_2b_fix_indexer_scores");
 }
 
 }  // namespace xllm::kernel::musa

@@ -33,23 +33,22 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gather.h"
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_score.h"
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_topk.h"
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_paged_index.h"
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_pair_pool.h"
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_swa_decode_read.h"
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
-#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
-#include "core/kernels/musa/deepseek_v4_dsa_rope.h"
+#include "core/kernels/musa/deepseek_v41/dsa_rope.h"
+#include "core/kernels/musa/deepseek_v41/engram_gather.h"
+#include "core/kernels/musa/deepseek_v41/indexer_score.h"
+#include "core/kernels/musa/deepseek_v41/indexer_topk.h"
+#include "core/kernels/musa/deepseek_v41/kernels.h"
+#include "core/kernels/musa/deepseek_v41/ops_api.h"
+#include "core/kernels/musa/deepseek_v41/paged_index.h"
+#include "core/kernels/musa/deepseek_v41/pair_pool.h"
+#include "core/kernels/musa/deepseek_v41/swa_decode_read.h"
+#include "core/kernels/musa/deepseek_v41/w4a8.h"
 #include "core/kernels/musa/musa_aot_config.h"
-#include "core/kernels/musa/musa_dsv4_ops_api.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_ops_library.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
-#include "core/util/env_var.h"
 #include "torch_musa/csrc/aten/musa/MUSAGraph.h"
 
 namespace xllm {
@@ -1121,11 +1120,6 @@ TEST(MusaOpsApiTest, Dsv41CandidateMaskKeepsFirstTiesAcrossChunksAndLatest) {
 }
 
 TEST(MusaOpsApiTest, Dsv41IndexerCompactsInColumnOrderAcrossStreams) {
-  if (!util::get_bool_env("XLLM_DSV41_W5Q_MULTIBLOCK_SELECT", true) ||
-      !util::get_bool_env("XLLM_DSV41_W9G_SELECT_NOSORT", false)) {
-    GTEST_SKIP()
-        << "Enable W5Q multi-block selection and W9G stable compaction";
-  }
   if (Platform::device_count() == 0) {
     GTEST_SKIP() << "No MUSA device available";
   }
@@ -1201,7 +1195,7 @@ TEST(MusaOpsApiTest, Q6AssemblyUsesPerRequestConfidenceAndBranchDepth) {
           .repeat({3, 1})
           .to(device.unwrap());
   torch::Tensor drafts = torch::empty({3, 5}, payload.options());
-  musa::v13_w8r_assemble_tree_step(
+  musa::deepseek_v41_dspark_assemble_tree_step(
       payload, {}, {}, drafts, positions, /*out_k=*/5, /*always_tree=*/false);
 
   const torch::Tensor expected_drafts = torch::tensor(
@@ -1630,14 +1624,15 @@ TEST(MusaOpsApiTest,
   const torch::Tensor position =
       torch::zeros({1}, torch::kInt32).to(device.unwrap());
   ASSERT_FALSE(non_contig_idx_cache.is_contiguous());
-  EXPECT_DEATH(musa::v13_indexer_score_paged_q1_bf16(query,
+  EXPECT_DEATH(
+      musa::deepseek_v41_indexer_score_paged_q1_bf16(query,
                                                      non_contig_idx_cache,
                                                      idx_table,
                                                      head_weights,
                                                      position,
                                                      /*committed=*/8,
                                                      /*ratio=*/1),
-               "is_contiguous");
+      "is_contiguous");
 }
 
 TEST(MusaOpsApiTest, Dsv41CustomArOpenMemHandleRejectsInvalidHandleTensor) {
@@ -3216,16 +3211,16 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
         torch::tensor({1.0f, 1.0f}, torch::kFloat32).to(dev);
     // Token 10 penalized: 5.0 - (2*1.5 + 0.5) = 1.5 < 4.0 (token 20 wins!)
     const torch::Tensor packed =
-        musa::v13_local_penalty_topk_bf16(logits_gpu,
-                                          /*vocab_offset=*/0,
-                                          /*k_out=*/4,
-                                          uniq_ids,
-                                          uniq_cnt,
-                                          uniq_len,
-                                          freq,
-                                          pres,
-                                          rep,
-                                          temp);
+        musa::deepseek_v41_local_penalty_topk_bf16(logits_gpu,
+                                                   /*vocab_offset=*/0,
+                                                   /*k_out=*/4,
+                                                   uniq_ids,
+                                                   uniq_cnt,
+                                                   uniq_len,
+                                                   freq,
+                                                   pres,
+                                                   rep,
+                                                   temp);
     const torch::Tensor gathered = packed.unsqueeze(0).contiguous();
     const torch::Tensor top_k = torch::tensor({2, 2}, torch::kInt64).to(dev);
     const torch::Tensor top_p =
@@ -3235,7 +3230,7 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
     const torch::Tensor u =
         torch::tensor({0.0f, 0.99f}, torch::kFloat32).to(dev);
     auto [next_tok, sparse_ids, sparse_probs] =
-        musa::v13_merge_topk_topp_sample(
+        musa::deepseek_v41_merge_topk_topp_sample(
             gathered, top_k, top_p, do_sample, u, /*rng_seed=*/42);
     EXPECT_EQ(next_tok.cpu()[0].item<int64_t>(), 20);
     EXPECT_EQ(next_tok.cpu()[1].item<int64_t>(), 40);
@@ -3285,31 +3280,31 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
       const torch::Tensor no_temp;
 
       const torch::Tensor freq_only =
-          musa::v13_local_penalty_topk_bf16(case_logits_gpu,
-                                            /*vocab_offset=*/0,
-                                            /*k_out=*/4,
-                                            case_uid,
-                                            case_ucnt,
-                                            case_ulen,
-                                            only_pen,
-                                            no_pen,
-                                            no_pen,
-                                            no_temp);
+          musa::deepseek_v41_local_penalty_topk_bf16(case_logits_gpu,
+                                                     /*vocab_offset=*/0,
+                                                     /*k_out=*/4,
+                                                     case_uid,
+                                                     case_ucnt,
+                                                     case_ulen,
+                                                     only_pen,
+                                                     no_pen,
+                                                     no_pen,
+                                                     no_temp);
       // Token 10 penalized: 5.0 - 1*2.0 = 3.0 < 4.0 (token 20 wins).
       expect_packed_token(freq_only, /*row=*/0, /*expected_tok=*/20, 4.0f);
       expect_packed_token(freq_only, /*row=*/0, /*expected_tok=*/10, 3.0f);
 
       const torch::Tensor pres_only =
-          musa::v13_local_penalty_topk_bf16(case_logits_gpu,
-                                            /*vocab_offset=*/0,
-                                            /*k_out=*/4,
-                                            case_uid,
-                                            case_ucnt,
-                                            case_ulen,
-                                            no_pen,
-                                            only_pen,
-                                            no_pen,
-                                            no_temp);
+          musa::deepseek_v41_local_penalty_topk_bf16(case_logits_gpu,
+                                                     /*vocab_offset=*/0,
+                                                     /*k_out=*/4,
+                                                     case_uid,
+                                                     case_ucnt,
+                                                     case_ulen,
+                                                     no_pen,
+                                                     only_pen,
+                                                     no_pen,
+                                                     no_temp);
       expect_packed_token(pres_only, /*row=*/0, /*expected_tok=*/20, 4.0f);
       expect_packed_token(pres_only, /*row=*/0, /*expected_tok=*/10, 3.0f);
       EXPECT_TRUE(torch::equal(case_logits_gpu.cpu().view(torch::kInt16),
@@ -3339,16 +3334,16 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
           torch::tensor({2.0f}, torch::kFloat32).to(dev);
       const torch::Tensor empty_t;
       const torch::Tensor large_packed =
-          musa::v13_local_penalty_topk_bf16(large_gpu,
-                                            /*vocab_offset=*/0,
-                                            /*k_out=*/4,
-                                            large_uid,
-                                            large_ucnt,
-                                            large_ulen,
-                                            large_freq,
-                                            empty_t,
-                                            empty_t,
-                                            large_temp);
+          musa::deepseek_v41_local_penalty_topk_bf16(large_gpu,
+                                                     /*vocab_offset=*/0,
+                                                     /*k_out=*/4,
+                                                     large_uid,
+                                                     large_ucnt,
+                                                     large_ulen,
+                                                     large_freq,
+                                                     empty_t,
+                                                     empty_t,
+                                                     large_temp);
       // Token 10: (5.0 - 2.0) / 2.0 = 1.5; token 20: 4.0 / 2.0 = 2.0.
       expect_packed_token(large_packed, /*row=*/0, /*expected_tok=*/20, 2.0f);
       expect_packed_token(large_packed, /*row=*/0, /*expected_tok=*/10, 1.5f);
@@ -3380,30 +3375,30 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
         {
           const c10::musa::MUSAStreamGuard g0(s0);
           outs_a.emplace_back(
-              musa::v13_local_penalty_topk_bf16(a_gpu,
-                                                /*vocab_offset=*/0,
-                                                /*k_out=*/4,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t));
+              musa::deepseek_v41_local_penalty_topk_bf16(a_gpu,
+                                                         /*vocab_offset=*/0,
+                                                         /*k_out=*/4,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t));
         }
         {
           const c10::musa::MUSAStreamGuard g1(s1);
           outs_b.emplace_back(
-              musa::v13_local_penalty_topk_bf16(b_gpu,
-                                                /*vocab_offset=*/0,
-                                                /*k_out=*/4,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t,
-                                                empty_t));
+              musa::deepseek_v41_local_penalty_topk_bf16(b_gpu,
+                                                         /*vocab_offset=*/0,
+                                                         /*k_out=*/4,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t,
+                                                         empty_t));
         }
       }
       s0.synchronize();
@@ -3421,7 +3416,7 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
     const torch::Tensor u8 =
         torch::arange(256, torch::kInt64).to(torch::kUInt8);
     const torch::Tensor actual =
-        musa::v13_mk_u8_to_bf16_norm_lut(u8.to(dev)).cpu();
+        musa::deepseek_v41_u8_to_bf16_norm_lut(u8.to(dev)).cpu();
     const torch::Tensor expected =
         (((torch::arange(256, torch::kFloat32) / 255.0f) - 0.5f) / 0.5f)
             .to(torch::kBFloat16);
@@ -3439,7 +3434,7 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
     const torch::Tensor w = torch::ones({kHidden}, torch::kFloat32);
     torch::Tensor x_gpu = x_orig.clone().to(dev);
     const torch::Tensor out_b =
-        musa::v13_vit_add_bias_rmsnorm_inplace(
+        musa::deepseek_v41_vit_add_bias_rmsnorm_inplace(
             x_gpu, bias.to(dev), w.to(dev), /*eps=*/1e-6)
             .cpu();
     const torch::Tensor sum_ref =
@@ -3459,7 +3454,7 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
         torch::randn({kRows, kHidden}, torch::kFloat32).to(torch::kBFloat16);
     torch::Tensor x2_gpu = x_orig.clone().to(dev);
     const torch::Tensor out_a =
-        musa::v13_mk_vit_add_rmsnorm_inplace(
+        musa::deepseek_v41_vit_add_rmsnorm_inplace(
             x2_gpu, add.to(dev), w.to(dev), /*eps=*/1e-6)
             .cpu();
     const torch::Tensor sum2_ref =
@@ -3544,18 +3539,19 @@ TEST(MusaOpsApiTest, Dsv41OptKernelsRowwiseSwigluPenaltyAndMarkovMatchRef) {
         torch::empty({1, kOut, 2}, logits_dev.options().dtype(torch::kInt32));
     auto i32_dev = logits_dev.options().dtype(torch::kInt32);
     auto f32_dev = logits_dev.options().dtype(torch::kFloat32);
-    musa::v13_local_penalty_topk_table_bf16_out(logits_dev,
-                                                /*vocab_offset=*/100,
-                                                kOut,
-                                                pen_cpu.to(dev),
-                                                torch::tensor({0}, i32_dev),
-                                                torch::tensor({0.5f}, f32_dev),
-                                                torch::tensor({0.5f}, f32_dev),
-                                                torch::tensor({1.0f}, f32_dev),
-                                                torch::tensor({1.0f}, f32_dev),
-                                                /*B=*/1,
-                                                /*Q=*/1,
-                                                packed);
+    musa::deepseek_v41_local_penalty_topk_table_bf16_out(
+        logits_dev,
+        /*vocab_offset=*/100,
+        kOut,
+        pen_cpu.to(dev),
+        torch::tensor({0}, i32_dev),
+        torch::tensor({0.5f}, f32_dev),
+        torch::tensor({0.5f}, f32_dev),
+        torch::tensor({1.0f}, f32_dev),
+        torch::tensor({1.0f}, f32_dev),
+        /*B=*/1,
+        /*Q=*/1,
+        packed);
     const torch::Tensor p_cpu = packed.cpu().reshape({kOut, 2});
     std::vector<std::pair<int32_t, float>> pairs;
     std::vector<int32_t> ids;
@@ -3613,13 +3609,13 @@ TEST(MusaOpsApiTest, Dsv41OptKernelsRowwiseSwigluPenaltyAndMarkovMatchRef) {
               .to(torch::kBFloat16);
       torch::Tensor packed = torch::empty(
           {kB, 4}, torch::TensorOptions().device(dev).dtype(torch::kInt32));
-      musa::v13_w8o_dspark_markov_local_pack_top2(bl.to(dev),
-                                                  prev.to(dev),
-                                                  emb.to(dev),
-                                                  head.to(dev),
-                                                  vocab_offset,
-                                                  /*fp32_logits=*/false,
-                                                  packed);
+      musa::deepseek_v41_dspark_markov_local_pack_top2(bl.to(dev),
+                                                       prev.to(dev),
+                                                       emb.to(dev),
+                                                       head.to(dev),
+                                                       vocab_offset,
+                                                       /*fp32_logits=*/false,
+                                                       packed);
       const torch::Tensor bias_cpu =
           torch::linear(torch::embedding(emb, prev), head);
       const torch::Tensor ref_logits =

@@ -28,8 +28,8 @@ limitations under the License.
 #include <tuple>
 #include <utility>
 
-#include "core/kernels/musa/deepseek_v41/v13_musa_common.cuh"
-#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
+#include "core/kernels/musa/deepseek_v41/kernel_common.cuh"
+#include "core/kernels/musa/deepseek_v41/kernels.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
 namespace xllm::kernel::musa {
@@ -80,8 +80,7 @@ __device__ __forceinline__ bool ng_cand_better(float va,
   return (va > vb) || (va == vb && ia < ib);
 }
 
-__device__ __forceinline__ float mk_splitmix64_u01(uint64_t seed,
-                                                   uint64_t idx) {
+__device__ __forceinline__ float splitmix64_u01(uint64_t seed, uint64_t idx) {
   uint64_t z = seed + idx * 0x9e3779b97f4a7c15ULL + 0xbf58476d1ce4e5b9ULL;
   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
   z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
@@ -93,34 +92,33 @@ __device__ __forceinline__ float mk_splitmix64_u01(uint64_t seed,
 // warp-reduced radix top-K kernel. 100% read-only on local_logits, 100%
 // bit-exact. Wave 8.2: 1-Kernel SMEM 2-Pass 256-Bin Radix Local Penalty + Top-K
 // (V_local <= 16384, k_out <= 64). 100% bit-exact with
-// v13_local_penalty_topk_chunk8 + merge8, ZERO 512-elem bitonic sort, ZERO 2nd
+// local_penalty_topk_chunk8 + merge8, ZERO 512-elem bitonic sort, ZERO 2nd
 // kernel!
-__device__ __forceinline__ uint16_t mk_desc16_to_bf16_bits(uint16_t d) {
+__device__ __forceinline__ uint16_t desc16_to_bf16_bits(uint16_t d) {
   const uint16_t ord = static_cast<uint16_t>(~d);
   return (ord & 0x8000u) ? static_cast<uint16_t>(ord ^ 0x8000u)
                          : static_cast<uint16_t>(~ord);
 }
 
-__global__ void __launch_bounds__(512)
-    mk_local_penalty_topk_bf16_radix256_kernel(
-        const uint16_t* __restrict__ local_logits,
-        int32_t* __restrict__ out_packed,
-        int64_t M,
-        int64_t V_local,
-        int64_t vocab_offset,
-        int32_t k_out,
-        const int64_t* __restrict__ unique_ids,
-        const int32_t* __restrict__ unique_counts,
-        const int32_t* __restrict__ unique_lens,
-        int64_t max_unique,
-        const void* __restrict__ freq_pen,
-        bool freq_bf16,
-        const void* __restrict__ pres_pen,
-        bool pres_bf16,
-        const void* __restrict__ rep_pen,
-        bool rep_bf16,
-        const void* __restrict__ temps,
-        bool temp_bf16) {
+__global__ void __launch_bounds__(512) local_penalty_topk_bf16_radix256_kernel(
+    const uint16_t* __restrict__ local_logits,
+    int32_t* __restrict__ out_packed,
+    int64_t M,
+    int64_t V_local,
+    int64_t vocab_offset,
+    int32_t k_out,
+    const int64_t* __restrict__ unique_ids,
+    const int32_t* __restrict__ unique_counts,
+    const int32_t* __restrict__ unique_lens,
+    int64_t max_unique,
+    const void* __restrict__ freq_pen,
+    bool freq_bf16,
+    const void* __restrict__ pres_pen,
+    bool pres_bf16,
+    const void* __restrict__ rep_pen,
+    bool rep_bf16,
+    const void* __restrict__ temps,
+    bool temp_bf16) {
   const int64_t r = static_cast<int64_t>(blockIdx.x);
   if (r >= M) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -354,7 +352,7 @@ __global__ void __launch_bounds__(512)
           const bool is_nan = (d16 >= 0xFF81u);
           out_row[pos * 2] = __float_as_int(
               is_nan ? -INFINITY
-                     : ng_bf16_bits_to_f32(mk_desc16_to_bf16_bits(d16)));
+                     : ng_bf16_bits_to_f32(desc16_to_bf16_bits(d16)));
           out_row[pos * 2 + 1] =
               is_nan ? -1 : static_cast<int32_t>(vocab_offset + c);
         }
@@ -370,7 +368,7 @@ __global__ void __launch_bounds__(512)
             const bool is_nan = (d16 >= 0xFF81u);
             out_row[pos * 2] = __float_as_int(
                 is_nan ? -INFINITY
-                       : ng_bf16_bits_to_f32(mk_desc16_to_bf16_bits(d16)));
+                       : ng_bf16_bits_to_f32(desc16_to_bf16_bits(d16)));
             out_row[pos * 2 + 1] =
                 is_nan ? -1 : static_cast<int32_t>(vocab_offset + c);
           }
@@ -409,7 +407,7 @@ __global__ void __launch_bounds__(512)
           const bool is_nan = (thresh16 >= 0xFF81u);
           out_row[pos * 2] = __float_as_int(
               is_nan ? -INFINITY
-                     : ng_bf16_bits_to_f32(mk_desc16_to_bf16_bits(thresh16)));
+                     : ng_bf16_bits_to_f32(desc16_to_bf16_bits(thresh16)));
           out_row[pos * 2 + 1] =
               is_nan ? -1 : static_cast<int32_t>(vocab_offset + c);
         }
@@ -423,26 +421,26 @@ __global__ void __launch_bounds__(512)
   }
 }
 
-__global__ void __launch_bounds__(256) v13_local_penalty_topk_chunk8_kernel(
-    const uint16_t* __restrict__ local_logits,
-    int32_t* __restrict__ tmp_packed,
-    int64_t M,
-    int64_t V_local,
-    int64_t chunk_len,
-    int64_t vocab_offset,
-    int32_t k_out,
-    const int64_t* __restrict__ unique_ids,
-    const int32_t* __restrict__ unique_counts,
-    const int32_t* __restrict__ unique_lens,
-    int64_t max_unique,
-    const void* __restrict__ freq_pen,
-    bool freq_bf16,
-    const void* __restrict__ pres_pen,
-    bool pres_bf16,
-    const void* __restrict__ rep_pen,
-    bool rep_bf16,
-    const void* __restrict__ temps,
-    bool temp_bf16) {
+__global__ void __launch_bounds__(256)
+    local_penalty_topk_chunk8_kernel(const uint16_t* __restrict__ local_logits,
+                                     int32_t* __restrict__ tmp_packed,
+                                     int64_t M,
+                                     int64_t V_local,
+                                     int64_t chunk_len,
+                                     int64_t vocab_offset,
+                                     int32_t k_out,
+                                     const int64_t* __restrict__ unique_ids,
+                                     const int32_t* __restrict__ unique_counts,
+                                     const int32_t* __restrict__ unique_lens,
+                                     int64_t max_unique,
+                                     const void* __restrict__ freq_pen,
+                                     bool freq_bf16,
+                                     const void* __restrict__ pres_pen,
+                                     bool pres_bf16,
+                                     const void* __restrict__ rep_pen,
+                                     bool rep_bf16,
+                                     const void* __restrict__ temps,
+                                     bool temp_bf16) {
   const int64_t blk = static_cast<int64_t>(blockIdx.x);
   const int64_t r = blk >> 3;
   const int64_t p = blk & 7;
@@ -738,11 +736,11 @@ __global__ void __launch_bounds__(256) v13_local_penalty_topk_chunk8_kernel(
 // Kernel 2: Merge 8 chunks * k_out (<= 512) candidates per row into exact
 // top-k_out.
 __global__ void __launch_bounds__(256)
-    v13_local_penalty_topk_merge8_kernel(const int32_t* __restrict__ tmp_packed,
-                                         int32_t* __restrict__ out_packed,
-                                         int64_t M,
-                                         int32_t k_out,
-                                         int32_t P) {
+    local_penalty_topk_merge8_kernel(const int32_t* __restrict__ tmp_packed,
+                                     int32_t* __restrict__ out_packed,
+                                     int64_t M,
+                                     int32_t k_out,
+                                     int32_t P) {
   const int64_t r = static_cast<int64_t>(blockIdx.x);
   if (r >= M) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -1025,7 +1023,7 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-__global__ void v13_local_penalty_topk_bf16_smem16k_kernel(
+__global__ void local_penalty_topk_bf16_smem16k_kernel(
     const uint16_t* __restrict__ local_logits,
     int32_t* __restrict__ out_packed,
     int64_t M,
@@ -1256,7 +1254,7 @@ __global__ void v13_local_penalty_topk_bf16_smem16k_kernel(
   }
 }
 
-__global__ void v13_local_penalty_topk_bf16_kernel(
+__global__ void local_penalty_topk_bf16_kernel(
     uint16_t* __restrict__ local_logits,
     int32_t* __restrict__ out_packed,
     int64_t M,
@@ -1501,7 +1499,7 @@ __global__ void v13_local_penalty_topk_bf16_kernel(
   }
 }
 
-__global__ void v13_w5_penalty_table_init_slots_kernel(
+__global__ void penalty_table_init_slots_kernel(
     uint16_t* __restrict__ penalty_table,
     const int32_t* __restrict__ slot_ids,
     const uint8_t* __restrict__ init_mask,
@@ -1562,17 +1560,17 @@ __global__ void v13_w5_penalty_table_init_slots_kernel(
 }
 
 __device__ __forceinline__ uint16_t
-w5_apply_pen_and_temp_bf16(uint16_t b,
-                           const uint16_t* pen_row,
-                           int64_t c,
-                           bool row_has_pen,
-                           bool row_has_fp,
-                           bool row_has_rep,
-                           float fp,
-                           float pp,
-                           float rp,
-                           bool apply_temp,
-                           float temp) {
+apply_penalty_and_temp_bf16(uint16_t b,
+                            const uint16_t* pen_row,
+                            int64_t c,
+                            bool row_has_pen,
+                            bool row_has_fp,
+                            bool row_has_rep,
+                            float fp,
+                            float pp,
+                            float rp,
+                            bool apply_temp,
+                            float temp) {
   if (row_has_pen) {
     const uint16_t e = pen_row[c];
     if (e > 0u) {
@@ -1965,7 +1963,7 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-__global__ void v13_local_penalty_topk_table_bf16_kernel(
+__global__ void local_penalty_topk_table_bf16_kernel(
     uint16_t* __restrict__ local_logits,
     int32_t* __restrict__ out_packed,
     int64_t B,
@@ -2029,17 +2027,17 @@ __global__ void v13_local_penalty_topk_table_bf16_kernel(
       if (static_cast<int64_t>(c) < V_local) {
         uint16_t b = row[c];
         if (mutate_row) {
-          b = w5_apply_pen_and_temp_bf16(b,
-                                         pen_row,
-                                         c,
-                                         row_has_pen,
-                                         row_has_fp,
-                                         row_has_rep,
-                                         fp,
-                                         pp,
-                                         rp,
-                                         apply_temp,
-                                         temp);
+          b = apply_penalty_and_temp_bf16(b,
+                                          pen_row,
+                                          c,
+                                          row_has_pen,
+                                          row_has_fp,
+                                          row_has_rep,
+                                          fp,
+                                          pp,
+                                          rp,
+                                          apply_temp,
+                                          temp);
         }
         out_row[c * 2] = __float_as_int(ng_bf16_bits_to_f32(b));
         out_row[c * 2 + 1] = static_cast<int32_t>(vocab_offset + c);
@@ -2056,17 +2054,17 @@ __global__ void v13_local_penalty_topk_table_bf16_kernel(
   for (int64_t c = tid; c < V_local; c += 256) {
     uint16_t b = row[c];
     if (mutate_row) {
-      b = w5_apply_pen_and_temp_bf16(b,
-                                     pen_row,
-                                     c,
-                                     row_has_pen,
-                                     row_has_fp,
-                                     row_has_rep,
-                                     fp,
-                                     pp,
-                                     rp,
-                                     apply_temp,
-                                     temp);
+      b = apply_penalty_and_temp_bf16(b,
+                                      pen_row,
+                                      c,
+                                      row_has_pen,
+                                      row_has_fp,
+                                      row_has_rep,
+                                      fp,
+                                      pp,
+                                      rp,
+                                      apply_temp,
+                                      temp);
       row[c] = b;
     }
     const uint16_t ord = ng_bf16_to_ordered_u16(b);
@@ -2175,7 +2173,7 @@ __global__ void v13_local_penalty_topk_table_bf16_kernel(
   }
 }
 
-__global__ void v13_w5_penalty_table_update_accepted_kernel(
+__global__ void penalty_table_update_accepted_kernel(
     uint16_t* __restrict__ penalty_table,
     const int32_t* __restrict__ slot_ids,
     const int64_t* __restrict__ next_tokens,
@@ -2235,7 +2233,7 @@ __device__ __forceinline__ float w4_philox_u01(uint32_t x) {
   return static_cast<float>(x >> 8) * (1.0f / 16777216.0f);
 }
 
-__global__ void v13_merge_topk_topp_sample_kernel(
+__global__ void merge_topk_topp_sample_kernel(
     const int32_t* __restrict__ gathered,
     int64_t world,
     int64_t M,
@@ -2287,13 +2285,13 @@ __global__ void v13_merge_topk_topp_sample_kernel(
   // Wave 9.5a: Relative-to-max fine mantissa 256-bin filter ((max_asc - asc) >>
   // 15) reduces 320 -> <=64 elements in 99.99% of rows, then 1 warp (ZERO
   // __syncthreads) sorts top-64!
-  bool mk_fast_sorted = false;
+  bool use_radix256_fast_sort = false;
   if (P <= 512 && k_in <= 64 && N > 64) {
     __shared__ uint32_t mh[256];
     __shared__ uint32_t mwsum[8];
     __shared__ uint32_t mwbase[8];
     __shared__ uint32_t mb_cut;
-    __shared__ uint32_t mk_cnt;
+    __shared__ uint32_t valid_count;
     __shared__ uint32_t m_max_asc;
     __shared__ float kv64[64];
     __shared__ int32_t ki64[64];
@@ -2318,7 +2316,7 @@ __global__ void v13_merge_topk_topp_sample_kernel(
     mh[tid] = 0u;
     if (tid == 0) {
       mb_cut = 255u;
-      mk_cnt = 0u;
+      valid_count = 0u;
     }
     __syncthreads();
     if (tid < 32) {
@@ -2372,10 +2370,10 @@ __global__ void v13_merge_topk_topp_sample_kernel(
     if (excl < static_cast<uint32_t>(k_in) &&
         incl >= static_cast<uint32_t>(k_in)) {
       mb_cut = static_cast<uint32_t>(tid);
-      mk_cnt = incl;
+      valid_count = incl;
     }
     __syncthreads();
-    if (mk_cnt >= static_cast<uint32_t>(k_in) && mk_cnt <= 64u) {
+    if (valid_count >= static_cast<uint32_t>(k_in) && valid_count <= 64u) {
       const uint32_t cut = mb_cut;
       if (tid == 0) mwsum[0] = 0u;
       if (tid < 64) {
@@ -2438,10 +2436,10 @@ __global__ void v13_merge_topk_topp_sample_kernel(
         s_i[tid + 32] = i1;
       }
       __syncthreads();
-      mk_fast_sorted = true;
+      use_radix256_fast_sort = true;
     }
   }
-  if (!mk_fast_sorted && P <= 512) {
+  if (!use_radix256_fast_sort && P <= 512) {
     auto shfl_j_lt32 = [&](int k_stage, int start_j) {
       const int idx0 = tid;
       float v0 = (idx0 < P) ? s_v[idx0] : -INFINITY;
@@ -2509,7 +2507,7 @@ __global__ void v13_merge_topk_topp_sample_kernel(
         shfl_j_lt32(k, j);
       }
     }
-  } else if (!mk_fast_sorted) {
+  } else if (!use_radix256_fast_sort) {
     for (int k = 2; k <= P; k <<= 1) {
       for (int j = k >> 1; j > 0; j >>= 1) {
         for (int idx = tid; idx < P; idx += 256) {
@@ -2620,7 +2618,7 @@ __global__ void v13_merge_topk_topp_sample_kernel(
       } else {
         u = (uniform_rand != nullptr)
                 ? uniform_rand[r]
-                : mk_splitmix64_u01(rng_seed, static_cast<uint64_t>(r));
+                : splitmix64_u01(rng_seed, static_cast<uint64_t>(r));
       }
       float csum = 0.0f;
       int32_t picked = (s_i[0] != 0x7fffffff ? s_i[0] : 0);
@@ -2639,7 +2637,7 @@ __global__ void v13_merge_topk_topp_sample_kernel(
   }
 }
 
-__global__ void v13_sparse_rejection_verify_kernel(
+__global__ void sparse_rejection_verify_kernel(
     const int64_t* __restrict__ draft_ids,
     const int32_t* __restrict__ sparse_ids,
     const float* __restrict__ sparse_probs,
@@ -2826,7 +2824,7 @@ __global__ void v13_sparse_rejection_verify_kernel(
 }
 
 template <typename PosT>
-__global__ void v13_sparse_tree_2b_rejection_verify_kernel(
+__global__ void sparse_tree_2b_rejection_verify_kernel(
     const int64_t* __restrict__ draft,       // [B, K]
     const int32_t* __restrict__ sparse_ids,  // [B, Q, K_s]
     const float* __restrict__ sparse_probs,  // [B, Q, K_s]
@@ -2878,9 +2876,9 @@ __global__ void v13_sparse_tree_2b_rejection_verify_kernel(
     } else {
       for (int32_t s = 0; s < Q && s < 16; ++s) {
         ua_local[s] =
-            mk_splitmix64_u01(rng_seed, static_cast<uint64_t>(r * 32 + s * 2));
-        ur_local[s] = mk_splitmix64_u01(
-            rng_seed, static_cast<uint64_t>(r * 32 + s * 2 + 1));
+            splitmix64_u01(rng_seed, static_cast<uint64_t>(r * 32 + s * 2));
+        ur_local[s] =
+            splitmix64_u01(rng_seed, static_cast<uint64_t>(r * 32 + s * 2 + 1));
       }
       ua = ua_local;
       ur = ur_local;
@@ -3389,7 +3387,7 @@ __global__ void v13_sparse_tree_2b_rejection_verify_kernel(
 
 }  // namespace
 
-torch::Tensor v13_local_penalty_topk_bf16(
+torch::Tensor deepseek_v41_local_penalty_topk_bf16(
     const torch::Tensor& local_logits,
     int64_t vocab_offset,
     int64_t k_out,
@@ -3470,10 +3468,10 @@ torch::Tensor v13_local_penalty_topk_bf16(
   const auto stream = current_musa_stream(local_logits.device());
   if (V_local <= 16384 && V_local > k_out && k_out <= 64 && M >= 4 &&
       M <= 128) {
-    mk_local_penalty_topk_bf16_radix256_kernel<<<static_cast<uint32_t>(M),
-                                                 512,
-                                                 0,
-                                                 stream>>>(
+    local_penalty_topk_bf16_radix256_kernel<<<static_cast<uint32_t>(M),
+                                              512,
+                                              0,
+                                              stream>>>(
         reinterpret_cast<const uint16_t*>(local_logits.data_ptr()),
         out_packed.data_ptr<int32_t>(),
         M,
@@ -3492,7 +3490,7 @@ torch::Tensor v13_local_penalty_topk_bf16(
         rpen.defined() && rpen.scalar_type() == torch::kBFloat16,
         tvec.defined() ? tvec.data_ptr() : nullptr,
         tvec.defined() && tvec.scalar_type() == torch::kBFloat16);
-    check_musa_kernel_launch("mk_local_penalty_topk_bf16_radix256_kernel");
+    check_musa_kernel_launch("local_penalty_topk_bf16_radix256_kernel");
     return out_packed;
   }
   const int64_t chunk_len = (V_local + 7) / 8;
@@ -3503,10 +3501,10 @@ torch::Tensor v13_local_penalty_topk_bf16(
                                             torch::TensorOptions()
                                                 .dtype(torch::kInt32)
                                                 .device(local_logits.device()));
-    v13_local_penalty_topk_chunk8_kernel<<<static_cast<uint32_t>(M * 8),
-                                           256,
-                                           0,
-                                           stream>>>(
+    local_penalty_topk_chunk8_kernel<<<static_cast<uint32_t>(M * 8),
+                                       256,
+                                       0,
+                                       stream>>>(
         reinterpret_cast<const uint16_t*>(local_logits.data_ptr()),
         tmp_packed.data_ptr<int32_t>(),
         M,
@@ -3528,23 +3526,22 @@ torch::Tensor v13_local_penalty_topk_bf16(
         tvec.defined() && tvec.scalar_type() == torch::kBFloat16);
     int32_t Pm = 1;
     while (Pm < static_cast<int32_t>(8 * k_out)) Pm <<= 1;
-    v13_local_penalty_topk_merge8_kernel<<<static_cast<uint32_t>(M),
-                                           256,
-                                           0,
-                                           stream>>>(
-        tmp_packed.data_ptr<int32_t>(),
-        out_packed.data_ptr<int32_t>(),
-        M,
-        static_cast<int32_t>(k_out),
-        Pm);
-    check_musa_kernel_launch("v13_local_penalty_topk_chunk8");
+    local_penalty_topk_merge8_kernel<<<static_cast<uint32_t>(M),
+                                       256,
+                                       0,
+                                       stream>>>(tmp_packed.data_ptr<int32_t>(),
+                                                 out_packed.data_ptr<int32_t>(),
+                                                 M,
+                                                 static_cast<int32_t>(k_out),
+                                                 Pm);
+    check_musa_kernel_launch("local_penalty_topk_chunk8");
     return out_packed;
   }
   if (V_local <= 16384 && V_local > k_out) {
-    v13_local_penalty_topk_bf16_smem16k_kernel<<<static_cast<uint32_t>(M),
-                                                 256,
-                                                 0,
-                                                 stream>>>(
+    local_penalty_topk_bf16_smem16k_kernel<<<static_cast<uint32_t>(M),
+                                             256,
+                                             0,
+                                             stream>>>(
         reinterpret_cast<const uint16_t*>(local_logits.data_ptr()),
         out_packed.data_ptr<int32_t>(),
         M,
@@ -3564,14 +3561,11 @@ torch::Tensor v13_local_penalty_topk_bf16(
         tvec.defined() ? tvec.data_ptr() : nullptr,
         tvec.defined() && tvec.scalar_type() == torch::kBFloat16);
     CHECK_EQ(musaGetLastError(), musaSuccess)
-        << "v13_local_penalty_topk_bf16_smem16k_kernel";
+        << "local_penalty_topk_bf16_smem16k_kernel";
     return out_packed;
   }
   torch::Tensor work_logits = local_logits.clone();
-  v13_local_penalty_topk_bf16_kernel<<<static_cast<uint32_t>(M),
-                                       256,
-                                       0,
-                                       stream>>>(
+  local_penalty_topk_bf16_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
       reinterpret_cast<uint16_t*>(work_logits.data_ptr()),
       out_packed.data_ptr<int32_t>(),
       M,
@@ -3590,17 +3584,17 @@ torch::Tensor v13_local_penalty_topk_bf16(
       rpen.defined() && rpen.scalar_type() == torch::kBFloat16,
       tvec.defined() ? tvec.data_ptr() : nullptr,
       tvec.defined() && tvec.scalar_type() == torch::kBFloat16);
-  check_musa_kernel_launch("v13_local_penalty_topk_bf16");
+  check_musa_kernel_launch("deepseek_v41_local_penalty_topk_bf16");
   return out_packed;
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-v13_merge_topk_topp_sample(const torch::Tensor& gathered,
-                           const torch::Tensor& top_k,
-                           const torch::Tensor& top_p,
-                           const torch::Tensor& do_sample,
-                           const torch::Tensor& uniform_rand,
-                           uint64_t rng_seed) {
+deepseek_v41_merge_topk_topp_sample(const torch::Tensor& gathered,
+                                    const torch::Tensor& top_k,
+                                    const torch::Tensor& top_p,
+                                    const torch::Tensor& do_sample,
+                                    const torch::Tensor& uniform_rand,
+                                    uint64_t rng_seed) {
   CHECK_EQ(gathered.dim(), 4);
   CHECK_EQ(gathered.size(3), 2);
   CHECK_EQ(gathered.scalar_type(), torch::kInt32);
@@ -3651,10 +3645,7 @@ v13_merge_topk_topp_sample(const torch::Tensor& gathered,
   CHECK_LE(P, 2048);
 
   const auto stream = current_musa_stream(dev);
-  v13_merge_topk_topp_sample_kernel<<<static_cast<uint32_t>(M),
-                                      256,
-                                      0,
-                                      stream>>>(
+  merge_topk_topp_sample_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
       g.data_ptr<int32_t>(),
       world,
       M,
@@ -3669,11 +3660,11 @@ v13_merge_topk_topp_sample(const torch::Tensor& gathered,
       next_tokens.data_ptr<int64_t>(),
       sparse_ids.data_ptr<int32_t>(),
       sparse_probs.data_ptr<float>());
-  check_musa_kernel_launch("v13_merge_topk_topp_sample");
+  check_musa_kernel_launch("deepseek_v41_merge_topk_topp_sample");
   return {next_tokens, sparse_ids, sparse_probs};
 }
 
-torch::Tensor v13_sparse_rejection_verify(
+torch::Tensor deepseek_v41_sparse_rejection_verify(
     const torch::Tensor& draft_token_ids,
     const torch::Tensor& sparse_ids,
     const torch::Tensor& sparse_probs,
@@ -3726,10 +3717,7 @@ torch::Tensor v13_sparse_rejection_verify(
   }
 
   const auto stream = current_musa_stream(dev);
-  v13_sparse_rejection_verify_kernel<<<static_cast<uint32_t>(B),
-                                       32,
-                                       0,
-                                       stream>>>(
+  sparse_rejection_verify_kernel<<<static_cast<uint32_t>(B), 32, 0, stream>>>(
       d.data_ptr<int64_t>(),
       sids.data_ptr<int32_t>(),
       sprobs.data_ptr<float>(),
@@ -3745,11 +3733,11 @@ torch::Tensor v13_sparse_rejection_verify(
       num_val,
       K,
       K_d);
-  check_musa_kernel_launch("v13_sparse_rejection_verify");
+  check_musa_kernel_launch("deepseek_v41_sparse_rejection_verify");
   return out_tokens;
 }
 
-torch::Tensor v13_sparse_tree_2b_rejection_verify(
+torch::Tensor deepseek_v41_sparse_tree_2b_rejection_verify(
     const torch::Tensor& draft_token_ids,
     const torch::Tensor& sparse_ids,
     const torch::Tensor& sparse_probs,
@@ -3818,7 +3806,7 @@ torch::Tensor v13_sparse_tree_2b_rejection_verify(
   const int32_t is_tree_2l = (is_tree_2l_override > 0) ? 1 : 0;
   const auto stream = current_musa_stream(dev);
   if (pos_c.scalar_type() == torch::kInt64) {
-    v13_sparse_tree_2b_rejection_verify_kernel<int64_t>
+    sparse_tree_2b_rejection_verify_kernel<int64_t>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             d.data_ptr<int64_t>(),
             sids.data_ptr<int32_t>(),
@@ -3837,7 +3825,7 @@ torch::Tensor v13_sparse_tree_2b_rejection_verify(
             is_tree_2l,
             rng_seed);
   } else {
-    v13_sparse_tree_2b_rejection_verify_kernel<int32_t>
+    sparse_tree_2b_rejection_verify_kernel<int32_t>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             d.data_ptr<int64_t>(),
             sids.data_ptr<int32_t>(),
@@ -3856,13 +3844,13 @@ torch::Tensor v13_sparse_tree_2b_rejection_verify(
             is_tree_2l,
             rng_seed);
   }
-  check_musa_kernel_launch("v13_sparse_tree_2b_rejection_verify");
+  check_musa_kernel_launch("deepseek_v41_sparse_tree_2b_rejection_verify");
   return out_tokens;
 }
 
 namespace {
 
-__global__ void v13_apply_tree_2b_emb_copy_kernel(
+__global__ void apply_tree_2b_emb_copy_kernel(
     uint8_t* __restrict__ embeddings,
     const int64_t* __restrict__ branch_b_win,
     int64_t emb_row_bytes,
@@ -3927,11 +3915,11 @@ __global__ void v13_apply_tree_2b_emb_copy_kernel(
   }
 }
 
-__device__ __forceinline__ float w5_svg_read_f32(const void* ptr,
-                                                 int64_t len,
-                                                 int64_t b,
-                                                 bool is_bf16,
-                                                 float def_val) {
+__device__ __forceinline__ float sample_verify_read_f32(const void* ptr,
+                                                        int64_t len,
+                                                        int64_t b,
+                                                        bool is_bf16,
+                                                        float def_val) {
   if (ptr == nullptr || len <= 0) {
     return def_val;
   }
@@ -3944,7 +3932,7 @@ __device__ __forceinline__ float w5_svg_read_f32(const void* ptr,
   return reinterpret_cast<const float*>(ptr)[i];
 }
 
-__global__ void v13_w5_svg_pack_params_kernel(
+__global__ void sample_verify_pack_params_kernel(
     const int64_t* __restrict__ top_k_b,
     int64_t top_k_len,
     const void* __restrict__ top_p_b,
@@ -3991,9 +3979,11 @@ __global__ void v13_w5_svg_pack_params_kernel(
     const bool dsv =
         (ds_b != nullptr && ds_len > 0) ? ds_b[(b < ds_len) ? b : 0] : true;
     out_ds_b[b] = dsv;
-    out_freq_b[b] = w5_svg_read_f32(freq_b, freq_len, b, freq_bf16, 0.0f);
-    out_pres_b[b] = w5_svg_read_f32(pres_b, pres_len, b, pres_bf16, 0.0f);
-    out_rep_b[b] = w5_svg_read_f32(rep_b, rep_len, b, rep_bf16, 1.0f);
+    out_freq_b[b] =
+        sample_verify_read_f32(freq_b, freq_len, b, freq_bf16, 0.0f);
+    out_pres_b[b] =
+        sample_verify_read_f32(pres_b, pres_len, b, pres_bf16, 0.0f);
+    out_rep_b[b] = sample_verify_read_f32(rep_b, rep_len, b, rep_bf16, 1.0f);
     int32_t sl = (slot_b != nullptr && slot_len >= B) ? slot_b[b] : int32_t{-1};
     if (sl < 0 || static_cast<int64_t>(sl) >= pen_max_slots) {
       sl = -1;
@@ -4006,8 +3996,10 @@ __global__ void v13_w5_svg_pack_params_kernel(
                             ? top_k_b[(b < top_k_len) ? b : 0]
                             : k_pad;
     out_top_k[m] = tkv;
-    out_top_p[m] = w5_svg_read_f32(top_p_b, top_p_len, b, top_p_bf16, 1.0f);
-    out_temps[m] = w5_svg_read_f32(temps_b, temps_len, b, temps_bf16, 1.0f);
+    out_top_p[m] =
+        sample_verify_read_f32(top_p_b, top_p_len, b, top_p_bf16, 1.0f);
+    out_temps[m] =
+        sample_verify_read_f32(temps_b, temps_len, b, temps_bf16, 1.0f);
     out_ds_m[m] =
         (ds_b != nullptr && ds_len > 0) ? ds_b[(b < ds_len) ? b : 0] : true;
   }
@@ -4025,11 +4017,11 @@ __global__ void v13_w5_svg_pack_params_kernel(
 
 }  // namespace
 
-void v13_local_topk_temp_bf16_out(torch::Tensor& local_logits,
-                                  int64_t vocab_offset,
-                                  int64_t k_out,
-                                  const torch::Tensor& temperatures,
-                                  torch::Tensor& packed_out) {
+void deepseek_v41_local_topk_temp_bf16_out(torch::Tensor& local_logits,
+                                           int64_t vocab_offset,
+                                           int64_t k_out,
+                                           const torch::Tensor& temperatures,
+                                           torch::Tensor& packed_out) {
   CHECK_EQ(local_logits.dim(), 2);
   CHECK_EQ(local_logits.scalar_type(), torch::kBFloat16);
   CHECK(local_logits.is_contiguous());
@@ -4048,10 +4040,10 @@ void v13_local_topk_temp_bf16_out(torch::Tensor& local_logits,
   const bool has_temps = temperatures.defined() && temperatures.numel() >= M;
   const bool temp_bf16 =
       has_temps && (temperatures.scalar_type() == torch::kBFloat16);
-  v13_local_penalty_topk_bf16_kernel<<<static_cast<uint32_t>(M),
-                                       256,
-                                       0,
-                                       current_musa_stream(dev)>>>(
+  local_penalty_topk_bf16_kernel<<<static_cast<uint32_t>(M),
+                                   256,
+                                   0,
+                                   current_musa_stream(dev)>>>(
       reinterpret_cast<uint16_t*>(local_logits.data_ptr<c10::BFloat16>()),
       packed_out.data_ptr<int32_t>(),
       M,
@@ -4070,17 +4062,18 @@ void v13_local_topk_temp_bf16_out(torch::Tensor& local_logits,
       false,
       has_temps ? temperatures.data_ptr() : nullptr,
       temp_bf16);
-  check_musa_kernel_launch("v13_local_topk_temp_bf16_out");
+  check_musa_kernel_launch("deepseek_v41_local_topk_temp_bf16_out");
 }
 
-void v13_w5_penalty_table_init_slots(torch::Tensor& penalty_table,
-                                     const torch::Tensor& slot_ids,
-                                     const torch::Tensor& init_mask,
-                                     const torch::Tensor& unique_token_ids,
-                                     const torch::Tensor& unique_token_counts,
-                                     const torch::Tensor& unique_token_ids_lens,
-                                     int64_t B,
-                                     int64_t vocab_offset) {
+void deepseek_v41_penalty_table_init_slots(
+    torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids,
+    const torch::Tensor& init_mask,
+    const torch::Tensor& unique_token_ids,
+    const torch::Tensor& unique_token_counts,
+    const torch::Tensor& unique_token_ids_lens,
+    int64_t B,
+    int64_t vocab_offset) {
   if (B <= 0) {
     return;
   }
@@ -4113,10 +4106,10 @@ void v13_w5_penalty_table_init_slots(torch::Tensor& penalty_table,
           : nullptr;
   const auto dev = penalty_table.device();
   torch::DeviceGuard guard(dev);
-  v13_w5_penalty_table_init_slots_kernel<<<static_cast<uint32_t>(B),
-                                           256,
-                                           0,
-                                           current_musa_stream(dev)>>>(
+  penalty_table_init_slots_kernel<<<static_cast<uint32_t>(B),
+                                    256,
+                                    0,
+                                    current_musa_stream(dev)>>>(
       reinterpret_cast<uint16_t*>(penalty_table.data_ptr<int16_t>()),
       slot_ids.data_ptr<int32_t>(),
       init_mask.data_ptr<uint8_t>(),
@@ -4128,21 +4121,22 @@ void v13_w5_penalty_table_init_slots(torch::Tensor& penalty_table,
       V_local,
       max_unique,
       vocab_offset);
-  check_musa_kernel_launch("v13_w5_penalty_table_init_slots");
+  check_musa_kernel_launch("deepseek_v41_penalty_table_init_slots");
 }
 
-void v13_local_penalty_topk_table_bf16_out(torch::Tensor& local_logits,
-                                           int64_t vocab_offset,
-                                           int64_t k_out,
-                                           const torch::Tensor& penalty_table,
-                                           const torch::Tensor& slot_ids_b,
-                                           const torch::Tensor& freq_pen_b,
-                                           const torch::Tensor& pres_pen_b,
-                                           const torch::Tensor& rep_pen_b,
-                                           const torch::Tensor& temperatures,
-                                           int64_t B,
-                                           int64_t Q,
-                                           torch::Tensor& packed_out) {
+void deepseek_v41_local_penalty_topk_table_bf16_out(
+    torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids_b,
+    const torch::Tensor& freq_pen_b,
+    const torch::Tensor& pres_pen_b,
+    const torch::Tensor& rep_pen_b,
+    const torch::Tensor& temperatures,
+    int64_t B,
+    int64_t Q,
+    torch::Tensor& packed_out) {
   CHECK_EQ(local_logits.dim(), 2);
   CHECK_EQ(local_logits.scalar_type(), torch::kBFloat16);
   CHECK(local_logits.is_contiguous());
@@ -4203,10 +4197,10 @@ void v13_local_penalty_topk_table_bf16_out(torch::Tensor& local_logits,
     check_musa_kernel_launch("local_penalty_topk_table_bf16_fast");
     return;
   }
-  v13_local_penalty_topk_table_bf16_kernel<<<static_cast<uint32_t>(M),
-                                             256,
-                                             0,
-                                             current_musa_stream(dev)>>>(
+  local_penalty_topk_table_bf16_kernel<<<static_cast<uint32_t>(M),
+                                         256,
+                                         0,
+                                         current_musa_stream(dev)>>>(
       reinterpret_cast<uint16_t*>(local_logits.data_ptr<c10::BFloat16>()),
       packed_out.data_ptr<int32_t>(),
       B,
@@ -4223,15 +4217,16 @@ void v13_local_penalty_topk_table_bf16_out(torch::Tensor& local_logits,
       has_rp ? rep_pen_b.const_data_ptr<float>() : nullptr,
       has_temps ? temperatures.data_ptr() : nullptr,
       temp_bf16);
-  check_musa_kernel_launch("v13_local_penalty_topk_table_bf16_out");
+  check_musa_kernel_launch("deepseek_v41_local_penalty_topk_table_bf16_out");
 }
 
-void v13_w5_penalty_table_update_accepted(torch::Tensor& penalty_table,
-                                          const torch::Tensor& slot_ids_b,
-                                          const torch::Tensor& next_tokens_2d,
-                                          int64_t B,
-                                          int64_t Q,
-                                          int64_t vocab_offset) {
+void deepseek_v41_penalty_table_update_accepted(
+    torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids_b,
+    const torch::Tensor& next_tokens_2d,
+    int64_t B,
+    int64_t Q,
+    int64_t vocab_offset) {
   if (B <= 0 || Q <= 0) {
     return;
   }
@@ -4245,10 +4240,10 @@ void v13_w5_penalty_table_update_accepted(torch::Tensor& penalty_table,
         next_tokens_2d.numel() >= B * Q && next_tokens_2d.is_contiguous());
   const auto dev = penalty_table.device();
   torch::DeviceGuard guard(dev);
-  v13_w5_penalty_table_update_accepted_kernel<<<static_cast<uint32_t>(B),
-                                                32,
-                                                0,
-                                                current_musa_stream(dev)>>>(
+  penalty_table_update_accepted_kernel<<<static_cast<uint32_t>(B),
+                                         32,
+                                         0,
+                                         current_musa_stream(dev)>>>(
       reinterpret_cast<uint16_t*>(penalty_table.data_ptr<int16_t>()),
       slot_ids_b.const_data_ptr<int32_t>(),
       next_tokens_2d.const_data_ptr<int64_t>(),
@@ -4257,17 +4252,18 @@ void v13_w5_penalty_table_update_accepted(torch::Tensor& penalty_table,
       penalty_table.size(0),
       penalty_table.size(1),
       vocab_offset);
-  check_musa_kernel_launch("v13_w5_penalty_table_update_accepted");
+  check_musa_kernel_launch("deepseek_v41_penalty_table_update_accepted");
 }
 
-void v13_merge_topk_topp_sample_philox_out(const torch::Tensor& gathered,
-                                           const torch::Tensor& top_k,
-                                           const torch::Tensor& top_p,
-                                           const torch::Tensor& do_sample,
-                                           const torch::Tensor& rng_meta,
-                                           torch::Tensor& out_next_tokens,
-                                           torch::Tensor& out_sparse_ids,
-                                           torch::Tensor& out_sparse_probs) {
+void deepseek_v41_merge_topk_topp_sample_philox_out(
+    const torch::Tensor& gathered,
+    const torch::Tensor& top_k,
+    const torch::Tensor& top_p,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& rng_meta,
+    torch::Tensor& out_next_tokens,
+    torch::Tensor& out_sparse_ids,
+    torch::Tensor& out_sparse_probs) {
   CHECK_EQ(gathered.dim(), 4);
   CHECK_EQ(gathered.scalar_type(), torch::kInt32);
   CHECK(gathered.is_contiguous());
@@ -4294,10 +4290,10 @@ void v13_merge_topk_topp_sample_philox_out(const torch::Tensor& gathered,
   const bool top_p_bf16 =
       has_top_p && (top_p.scalar_type() == torch::kBFloat16);
   const bool has_ds = do_sample.defined() && do_sample.numel() >= M;
-  v13_merge_topk_topp_sample_kernel<<<static_cast<uint32_t>(M),
-                                      256,
-                                      0,
-                                      current_musa_stream(dev)>>>(
+  merge_topk_topp_sample_kernel<<<static_cast<uint32_t>(M),
+                                  256,
+                                  0,
+                                  current_musa_stream(dev)>>>(
       gathered.data_ptr<int32_t>(),
       world,
       M,
@@ -4313,10 +4309,10 @@ void v13_merge_topk_topp_sample_philox_out(const torch::Tensor& gathered,
       out_sparse_ids.data_ptr<int32_t>(),
       out_sparse_probs.data_ptr<float>(),
       reinterpret_cast<const uint32_t*>(rng_meta.data_ptr<int32_t>()));
-  check_musa_kernel_launch("v13_merge_topk_topp_sample_philox_out");
+  check_musa_kernel_launch("deepseek_v41_merge_topk_topp_sample_philox_out");
 }
 
-void v13_sparse_tree_2b_rejection_verify_philox_out(
+void deepseek_v41_sparse_tree_2b_rejection_verify_philox_out(
     const torch::Tensor& draft_token_ids,
     const torch::Tensor& sparse_ids,
     const torch::Tensor& sparse_probs,
@@ -4356,7 +4352,7 @@ void v13_sparse_tree_2b_rejection_verify_philox_out(
   const uint32_t* rng_ptr =
       reinterpret_cast<const uint32_t*>(rng_meta.data_ptr<int32_t>());
   if (pos_c.scalar_type() == torch::kInt64) {
-    v13_sparse_tree_2b_rejection_verify_kernel<int64_t>
+    sparse_tree_2b_rejection_verify_kernel<int64_t>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             draft_token_ids.data_ptr<int64_t>(),
             sparse_ids.data_ptr<int32_t>(),
@@ -4376,7 +4372,7 @@ void v13_sparse_tree_2b_rejection_verify_philox_out(
             0ULL,
             rng_ptr);
   } else {
-    v13_sparse_tree_2b_rejection_verify_kernel<int32_t>
+    sparse_tree_2b_rejection_verify_kernel<int32_t>
         <<<static_cast<uint32_t>(B), 256, 0, stream>>>(
             draft_token_ids.data_ptr<int64_t>(),
             sparse_ids.data_ptr<int32_t>(),
@@ -4396,12 +4392,13 @@ void v13_sparse_tree_2b_rejection_verify_philox_out(
             0ULL,
             rng_ptr);
   }
-  check_musa_kernel_launch("v13_sparse_tree_2b_rejection_verify_philox_out");
+  check_musa_kernel_launch(
+      "deepseek_v41_sparse_tree_2b_rejection_verify_philox_out");
 }
 
-void v13_apply_tree_2b_emb_copy(torch::Tensor& embeddings_inout,
-                                const torch::Tensor& branch_b_win,
-                                int32_t Q) {
+void deepseek_v41_apply_tree_2b_emb_copy(torch::Tensor& embeddings_inout,
+                                         const torch::Tensor& branch_b_win,
+                                         int32_t Q) {
   if (!embeddings_inout.defined() || !branch_b_win.defined() || Q <= 2) {
     return;
   }
@@ -4419,44 +4416,44 @@ void v13_apply_tree_2b_emb_copy(torch::Tensor& embeddings_inout,
       static_cast<int64_t>(embeddings_inout.element_size());
   const auto dev = embeddings_inout.device();
   torch::DeviceGuard guard(dev);
-  v13_apply_tree_2b_emb_copy_kernel<<<static_cast<uint32_t>(B),
-                                      256,
-                                      0,
-                                      current_musa_stream(dev)>>>(
+  apply_tree_2b_emb_copy_kernel<<<static_cast<uint32_t>(B),
+                                  256,
+                                  0,
+                                  current_musa_stream(dev)>>>(
       static_cast<uint8_t*>(embeddings_inout.data_ptr()),
       bw.data_ptr<int64_t>(),
       emb_row_bytes,
       Q);
-  check_musa_kernel_launch("v13_apply_tree_2b_emb_copy");
+  check_musa_kernel_launch("deepseek_v41_apply_tree_2b_emb_copy");
 }
 
-void v13_w5_svg_pack_params(const torch::Tensor& top_k_b,
-                            const torch::Tensor& top_p_b,
-                            const torch::Tensor& temps_b,
-                            const torch::Tensor& do_sample_b,
-                            const torch::Tensor& freq_b,
-                            const torch::Tensor& pres_b,
-                            const torch::Tensor& rep_b,
-                            const torch::Tensor& slot_b,
-                            int64_t B,
-                            int64_t Q,
-                            int64_t k_pad,
-                            int64_t pen_max_slots,
-                            uint32_t seed_lo,
-                            uint32_t seed_hi,
-                            uint32_t step_lo,
-                            uint32_t step_hi,
-                            int32_t is_tree_2l,
-                            torch::Tensor& out_top_k,
-                            torch::Tensor& out_top_p,
-                            torch::Tensor& out_temps,
-                            torch::Tensor& out_rng_meta,
-                            torch::Tensor& out_ds_m,
-                            torch::Tensor& out_ds_b,
-                            torch::Tensor& out_freq_b,
-                            torch::Tensor& out_pres_b,
-                            torch::Tensor& out_rep_b,
-                            torch::Tensor& out_slot_b) {
+void deepseek_v41_sample_verify_pack_params(const torch::Tensor& top_k_b,
+                                            const torch::Tensor& top_p_b,
+                                            const torch::Tensor& temps_b,
+                                            const torch::Tensor& do_sample_b,
+                                            const torch::Tensor& freq_b,
+                                            const torch::Tensor& pres_b,
+                                            const torch::Tensor& rep_b,
+                                            const torch::Tensor& slot_b,
+                                            int64_t B,
+                                            int64_t Q,
+                                            int64_t k_pad,
+                                            int64_t pen_max_slots,
+                                            uint32_t seed_lo,
+                                            uint32_t seed_hi,
+                                            uint32_t step_lo,
+                                            uint32_t step_hi,
+                                            int32_t is_tree_2l,
+                                            torch::Tensor& out_top_k,
+                                            torch::Tensor& out_top_p,
+                                            torch::Tensor& out_temps,
+                                            torch::Tensor& out_rng_meta,
+                                            torch::Tensor& out_ds_m,
+                                            torch::Tensor& out_ds_b,
+                                            torch::Tensor& out_freq_b,
+                                            torch::Tensor& out_pres_b,
+                                            torch::Tensor& out_rep_b,
+                                            torch::Tensor& out_slot_b) {
   const auto dev = out_top_k.device();
   CHECK_GE(B, 1);
   CHECK_GE(Q, 1);
@@ -4508,7 +4505,7 @@ void v13_w5_svg_pack_params(const torch::Tensor& top_k_b,
     sl = sl.to(torch::kInt32);
   }
   torch::DeviceGuard guard(dev);
-  v13_w5_svg_pack_params_kernel<<<1, 256, 0, current_musa_stream(dev)>>>(
+  sample_verify_pack_params_kernel<<<1, 256, 0, current_musa_stream(dev)>>>(
       tk.defined() ? tk.data_ptr<int64_t>() : nullptr,
       tk.defined() ? tk.numel() : 0,
       tp.defined() ? tp.data_ptr() : nullptr,
@@ -4549,7 +4546,7 @@ void v13_w5_svg_pack_params(const torch::Tensor& top_k_b,
       out_pres_b.data_ptr<float>(),
       out_rep_b.data_ptr<float>(),
       out_slot_b.data_ptr<int32_t>());
-  check_musa_kernel_launch("v13_w5_svg_pack_params");
+  check_musa_kernel_launch("deepseek_v41_sample_verify_pack_params");
 }
 
 }  // namespace xllm::kernel::musa

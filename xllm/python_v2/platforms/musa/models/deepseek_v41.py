@@ -38,7 +38,7 @@ from xllm.python_v2.model_executor.forward_context import (
     record_layer_event,
     try_get_execution_context,
 )
-from xllm.python_v2.platforms.musa._b4q6_replay import (
+from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import (
     Dsv41Q6Graphs,
     PreparedEngram,
     UnifiedGraphCommitState,

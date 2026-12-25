@@ -365,8 +365,10 @@ class EncoderBatchStats final {
 
 }  // namespace
 
-EncoderExecutor::EncoderExecutor(int64_t max_cache_bytes, bool single_rank)
-    : single_rank_(single_rank) {
+EncoderExecutor::EncoderExecutor(int64_t max_cache_bytes,
+                                 bool single_rank,
+                                 std::unordered_set<MMKey> no_concat_keys)
+    : single_rank_(single_rank), no_concat_keys_(std::move(no_concat_keys)) {
   if (max_cache_bytes > 0) {
     cache_ = std::make_unique<EncoderCache>(max_cache_bytes, single_rank);
   }
@@ -633,7 +635,7 @@ void EncoderExecutor::encode(const ModelInputParams& params,
   }
 
   const auto gather_start = EncoderClock::now();
-  EncoderInputGatherVisitor inputs;
+  EncoderInputGatherVisitor inputs(no_concat_keys_);
   CHECK(data.foreach (inputs));
   CHECK(inputs.finish(data));
 

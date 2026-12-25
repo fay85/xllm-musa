@@ -220,7 +220,18 @@ class GemmaRMSNorm(nn.Module):
         return quantized, scales, hidden, skip
 
 
-def grouped_norm(values, norm):
+def rms_norm_quant_fp8_static(
+    output: torch.Tensor,
+    fp8_output: torch.Tensor,
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    scale: float,
+) -> None:
+    torch.ops.xllm_ops.rms_norm_quant_fp8_static(output, fp8_output, input, weight, eps, scale)
+
+
+def grouped_norm(values: torch.Tensor, norm: GemmaRMSNorm) -> torch.Tensor:
     if supports_fused_grouped_norm(values):
         from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import grouped_norm as fused_norm
 

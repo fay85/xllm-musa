@@ -28,7 +28,7 @@ import torch.nn.functional as F
 from scripts.logger import logger
 from xllm.python_v2.model_executor.forward_context import get_execution_context
 from xllm.python_v2.model_executor.model_input import LayerSynchronizer, ModelInput
-from xllm.python_v2.platforms.musa._b4q6_replay import fused_attn_ar_mhc_post_norm
+from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import fused_attn_ar_mhc_post_norm
 from xllm.python_v2.platforms.musa.models.base import PyModelBase, lookup_state_tensor
 from xllm.python_v2.platforms.musa.models.deepseek_v41 import (
     DeepseekV41Config,

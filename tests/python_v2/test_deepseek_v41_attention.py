@@ -614,7 +614,7 @@ def test_p02_w9p_blk8_interleave_and_fused_gu_dispatch(monkeypatch: pytest.Monke
 
 def test_p02_fused_ar_mhc_and_cross_layer_norm_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify fused Attention AR+mHC+ffn_norm, fused MoE AR+mHC+next_norm, and _ep_ipc accounting."""
-    from xllm.python_v2.platforms.musa import _b4q6_replay as replay
+    from xllm.python_v2.platforms.musa import deepseek_v41_verify_replay as replay
 
     layer = model.DeepseekV41DecoderLayer.__new__(model.DeepseekV41DecoderLayer)
     torch.nn.Module.__init__(layer)

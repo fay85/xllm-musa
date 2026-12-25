@@ -25,7 +25,7 @@ limitations under the License.
 #include <tuple>
 #include <type_traits>
 
-#include "core/kernels/musa/musa_dsv4_ops_api.h"
+#include "core/kernels/musa/deepseek_v41/ops_api.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/kernels/scalar_type_dispatch.h"

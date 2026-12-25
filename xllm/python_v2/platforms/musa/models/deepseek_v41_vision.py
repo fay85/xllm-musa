@@ -365,6 +365,8 @@ class _SpatialAligner(nn.Module):
 class DeepseekV41Vision(nn.Module):
     """Python MUSA ViT and spatial aligner for the native DSV4.1 image layout."""
 
+    unconcatenated_input_keys: tuple[str, ...] = ("pixel_values",)
+
     def __init__(
         self, cfg: DeepseekV41VisionConfig, dtype: torch.dtype, device: torch.device, *, tp_size: int = 1
     ) -> None:

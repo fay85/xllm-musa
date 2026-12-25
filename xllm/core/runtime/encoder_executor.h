@@ -20,9 +20,11 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <unordered_set>
 
 #include "core/framework/encoder_cache/encoder_cache.h"
 #include "core/framework/model/model_input_params.h"
+#include "core/framework/multimodal/mm_data.h"
 
 namespace xllm {
 
@@ -30,7 +32,9 @@ class EncoderExecutor final {
  public:
   using EncodeFunction = std::function<MMDict(const ModelInputParams&)>;
 
-  explicit EncoderExecutor(int64_t max_cache_bytes, bool single_rank = false);
+  explicit EncoderExecutor(int64_t max_cache_bytes,
+                           bool single_rank = false,
+                           std::unordered_set<MMKey> no_concat_keys = {});
 
   // Resolve complete embeddings; LM token windows are handled by prepare().
   void encode(const ModelInputParams& params,
@@ -40,6 +44,7 @@ class EncoderExecutor final {
 
  private:
   bool single_rank_;
+  std::unordered_set<MMKey> no_concat_keys_;
   std::unique_ptr<EncoderCache> cache_;
 };
 

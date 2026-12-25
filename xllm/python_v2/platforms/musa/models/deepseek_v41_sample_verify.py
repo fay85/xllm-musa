@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import inspect
 import secrets
 import struct
 from collections import OrderedDict
@@ -27,6 +26,10 @@ import torch
 
 from scripts.logger import logger
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
+from xllm.python_v2.platforms.musa.device_events import (
+    create_musa_event,
+    record_device_event,
+)
 from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import (
     DeepseekV41AttentionStep,
 )
@@ -174,25 +177,12 @@ def _greedy_linear_verify(
     return torch.where(keep_mask, greedy_tokens_2d, torch.full_like(greedy_tokens_2d, -1))
 
 
-_MUSA_EVENT_HAS_DEVICE: bool | None = None
-
-
 def _new_device_event(device: torch.device) -> object:
-    global _MUSA_EVENT_HAS_DEVICE
-    if _MUSA_EVENT_HAS_DEVICE is None:
-        _MUSA_EVENT_HAS_DEVICE = "device" in inspect.signature(torch.musa.Event).parameters
-    with torch.musa.device(device):
-        if _MUSA_EVENT_HAS_DEVICE:
-            return torch.musa.Event(device=device)
-        return torch.musa.Event()
+    return create_musa_event(device)
 
 
 def _record_device_event(event: object, device: torch.device) -> None:
-    current_stream = getattr(torch.musa, "current_stream", None)
-    if callable(current_stream):
-        event.record(current_stream(device))
-    else:
-        event.record()
+    record_device_event(event, device, backend=torch.musa)
 
 
 class _SvgParamOffsets(NamedTuple):

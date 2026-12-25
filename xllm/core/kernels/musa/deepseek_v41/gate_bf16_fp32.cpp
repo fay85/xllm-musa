@@ -19,7 +19,7 @@ limitations under the License.
 #include <fstream>
 #include <string>
 
-#include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/deepseek_v41/ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 
 namespace xllm::kernel::musa {

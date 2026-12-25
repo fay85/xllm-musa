@@ -19,7 +19,20 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <tuple>
+
+#include "core/kernels/musa/deepseek_v41/attention_quant.h"
+#include "core/kernels/musa/deepseek_v41/dsa_rope.h"
+#include "core/kernels/musa/deepseek_v41/engram_gate.h"
+#include "core/kernels/musa/deepseek_v41/engram_gather.h"
+#include "core/kernels/musa/deepseek_v41/indexer_score.h"
+#include "core/kernels/musa/deepseek_v41/indexer_topk.h"
+#include "core/kernels/musa/deepseek_v41/paged_index.h"
+#include "core/kernels/musa/deepseek_v41/pair_pool.h"
+#include "core/kernels/musa/deepseek_v41/sparse_attention.h"
+#include "core/kernels/musa/deepseek_v41/swa_decode_read.h"
+#include "core/kernels/musa/deepseek_v41/w4a8.h"
 
 namespace xllm::kernel::musa {
 
@@ -84,5 +97,20 @@ deepseek_v4_hc_pre_metadata(const torch::Tensor& mixes,
                             int64_t hc_mult,
                             int64_t sinkhorn_iters,
                             double eps);
+
+torch::Tensor deepseek_v4_shared_swiglu(const torch::Tensor& input,
+                                        double swiglu_limit,
+                                        const torch::Tensor& output);
+
+torch::Tensor deepseek_v4_shared_swiglu_pair(const torch::Tensor& gate,
+                                             const torch::Tensor& up,
+                                             double swiglu_limit,
+                                             const torch::Tensor& output);
+
+torch::Tensor deepseek_v4_gate_bf16_fp32(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    const std::optional<torch::Tensor>& output = std::nullopt,
+    const std::string& uri = "gemm_ops");
 
 }  // namespace xllm::kernel::musa

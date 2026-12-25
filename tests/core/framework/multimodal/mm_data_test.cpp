@@ -171,48 +171,63 @@ TEST(MMDataEncoderHandoffTest, GathersImagesAcrossSequenceWindows) {
                     torch::kBool)));
 }
 
-TEST(MMDataEncoderHandoffTest, EncoderInputGatherHandlesMultiImageUInt8Pixels) {
-  auto make_item = [](const torch::Tensor& pixels) {
+TEST(MMDataEncoderHandoffTest, EncoderInputGatherRespectsNoConcatKeys) {
+  auto make_item = [](const torch::Tensor& pixels,
+                      const torch::Tensor& grid = torch::Tensor()) {
     MMDataItem item(MMType::IMAGE);
     if (pixels.defined()) {
       item.add("pixel_values", pixels);
     } else {
       item.mutable_data()["pixel_values"] = torch::Tensor();
     }
+    if (grid.defined()) {
+      item.add("image_grid_thw", grid);
+    }
     return item;
   };
   const torch::Tensor p0 = torch::full({1, 3, 2, 2}, 10, torch::kUInt8);
   const torch::Tensor p1 = torch::full({2, 3, 2, 2}, 20, torch::kUInt8);
+  const torch::Tensor g0 = torch::tensor({{1, 2, 2}}, torch::kInt64);
+  const torch::Tensor g1 = torch::tensor({{1, 2, 4}}, torch::kInt64);
 
-  // Multi-image uint8 pixel_values stay unconcatenated only on MUSA.
-  MMBatchData multi_u8(std::vector<MMData>{
+  // Default gather concatenates multi-image tensors across all platforms.
+  MMBatchData default_u8(std::vector<MMData>{
       MMData(MMType::IMAGE, MMItemVec{make_item(p0), make_item(p1)})});
-  EncoderInputGatherVisitor gather_multi_u8;
-  ASSERT_TRUE(multi_u8.foreach (gather_multi_u8));
-  ASSERT_TRUE(gather_multi_u8.finish(multi_u8));
-#if defined(USE_MUSA)
-  const auto vec_opt = multi_u8.get<std::vector<torch::Tensor>>("pixel_values");
+  EncoderInputGatherVisitor gather_default;
+  ASSERT_TRUE(default_u8.foreach (gather_default));
+  ASSERT_TRUE(gather_default.finish(default_u8));
+  const auto default_cat = default_u8.get<torch::Tensor>("pixel_values");
+  ASSERT_TRUE(default_cat.has_value());
+  EXPECT_EQ(default_cat->size(0), 3);
+
+  // Configured no-concat keys keep multi-item lists unconcatenated while
+  // still concatenating other keys.
+  MMBatchData multi_no_concat(std::vector<MMData>{
+      MMData(MMType::IMAGE, MMItemVec{make_item(p0, g0), make_item(p1, g1)})});
+  EncoderInputGatherVisitor gather_no_concat({"pixel_values"});
+  ASSERT_TRUE(multi_no_concat.foreach (gather_no_concat));
+  ASSERT_TRUE(gather_no_concat.finish(multi_no_concat));
+  const auto vec_opt =
+      multi_no_concat.get<std::vector<torch::Tensor>>("pixel_values");
   ASSERT_TRUE(vec_opt.has_value());
   ASSERT_EQ(vec_opt->size(), 2u);
   EXPECT_TRUE(torch::equal((*vec_opt)[0], p0));
   EXPECT_TRUE(torch::equal((*vec_opt)[1], p1));
-#else
-  const auto cat_opt = multi_u8.get<torch::Tensor>("pixel_values");
-  ASSERT_TRUE(cat_opt.has_value());
-  EXPECT_EQ(cat_opt->size(0), 3);
-#endif
+  const auto grid_cat = multi_no_concat.get<torch::Tensor>("image_grid_thw");
+  ASSERT_TRUE(grid_cat.has_value());
+  EXPECT_EQ(grid_cat->size(0), 2);
 
-  // Single uint8 item concatenates cleanly into a single tensor.
+  // Single item still collapses cleanly into a single tensor.
   MMBatchData single_u8(
       std::vector<MMData>{MMData(MMType::IMAGE, MMItemVec{make_item(p0)})});
-  EncoderInputGatherVisitor gather_single_u8;
+  EncoderInputGatherVisitor gather_single_u8({"pixel_values"});
   ASSERT_TRUE(single_u8.foreach (gather_single_u8));
   ASSERT_TRUE(gather_single_u8.finish(single_u8));
   ASSERT_TRUE(single_u8.get<torch::Tensor>("pixel_values").has_value());
   EXPECT_TRUE(
       torch::equal(single_u8.get<torch::Tensor>("pixel_values").value(), p0));
 
-  // Non-uint8 multi-image items still concatenate.
+  // Non-uint8 multi-image items still concatenate by default.
   const torch::Tensor bf0 = torch::ones({1, 3, 2, 2}, torch::kBFloat16);
   const torch::Tensor bf1 = torch::full({2, 3, 2, 2}, 2.0, torch::kBFloat16);
   MMBatchData multi_bf16(std::vector<MMData>{
@@ -222,6 +237,19 @@ TEST(MMDataEncoderHandoffTest, EncoderInputGatherHandlesMultiImageUInt8Pixels) {
   ASSERT_TRUE(gather_bf16.finish(multi_bf16));
   ASSERT_TRUE(multi_bf16.get<torch::Tensor>("pixel_values").has_value());
   EXPECT_EQ(multi_bf16.get<torch::Tensor>("pixel_values").value().size(0), 3);
+
+  // Configured no-concat keys keep non-uint8 multi-image tensors as a vector.
+  MMBatchData multi_bf16_no_concat(std::vector<MMData>{
+      MMData(MMType::IMAGE, MMItemVec{make_item(bf0), make_item(bf1)})});
+  EncoderInputGatherVisitor gather_bf16_no_concat({"pixel_values"});
+  ASSERT_TRUE(multi_bf16_no_concat.foreach (gather_bf16_no_concat));
+  ASSERT_TRUE(gather_bf16_no_concat.finish(multi_bf16_no_concat));
+  const auto bf16_vec =
+      multi_bf16_no_concat.get<std::vector<torch::Tensor>>("pixel_values");
+  ASSERT_TRUE(bf16_vec.has_value());
+  ASSERT_EQ(bf16_vec->size(), 2u);
+  EXPECT_TRUE(torch::equal((*bf16_vec)[0], bf0));
+  EXPECT_TRUE(torch::equal((*bf16_vec)[1], bf1));
 
   // Undefined tensor prevents concatenation and keeps vector form.
   MMBatchData with_undef(std::vector<MMData>{

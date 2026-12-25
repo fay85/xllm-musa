@@ -56,7 +56,7 @@ def build_swa_layer_meta(staged_swa: tuple[StagedSwaLayer, ...]) -> torch.Tensor
     if (
         device.type != "musa"
         or not hasattr(torch.ops, "xllm_ops")
-        or not hasattr(torch.ops.xllm_ops, "deepseek_v41_w6j_batched_swa_commit_multi_layer")
+        or not hasattr(torch.ops.xllm_ops, "deepseek_v41_w6j_unified_graph_commit")
     ):
         return None
     head_dim = staged_swa[0].values.size(-1)
@@ -94,7 +94,7 @@ def build_compressed_layer_meta(
     if (
         device.type != "musa"
         or not hasattr(torch.ops, "xllm_ops")
-        or not hasattr(torch.ops.xllm_ops, "deepseek_v41_w6j_batched_compressed_commit_multi_layer")
+        or not hasattr(torch.ops.xllm_ops, "deepseek_v41_w6j_unified_graph_commit")
     ):
         return None
     rows: list[list[int]] = []
@@ -154,7 +154,7 @@ def build_park_layer_meta(staged_compressed: tuple[StagedCompressedLayer, ...]) 
     if (
         device.type != "musa"
         or not hasattr(torch.ops, "xllm_ops")
-        or not hasattr(torch.ops.xllm_ops, "deepseek_v41_w6j_batched_park_commit_multi_layer")
+        or not hasattr(torch.ops.xllm_ops, "deepseek_v41_w6j_unified_graph_commit")
     ):
         return None
     rows: list[list[int]] = []

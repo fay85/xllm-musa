@@ -796,21 +796,6 @@ void rms_norm_quant_fp8_static(torch::Tensor output,
                                double eps,
                                double scale);
 
-torch::Tensor deepseek_v4_shared_swiglu(const torch::Tensor& input,
-                                        double swiglu_limit,
-                                        const torch::Tensor& output);
-
-torch::Tensor deepseek_v4_shared_swiglu_pair(const torch::Tensor& gate,
-                                             const torch::Tensor& up,
-                                             double swiglu_limit,
-                                             const torch::Tensor& output);
-
-torch::Tensor deepseek_v4_gate_bf16_fp32(
-    const torch::Tensor& input,
-    const torch::Tensor& weight,
-    const std::optional<torch::Tensor>& output = std::nullopt,
-    const std::string& uri = "gemm_ops");
-
 void fused_add_rms_norm(torch::Tensor& input,
                         torch::Tensor& residual,
                         torch::Tensor& weight,

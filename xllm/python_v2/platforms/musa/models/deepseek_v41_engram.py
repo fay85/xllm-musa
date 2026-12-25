@@ -181,7 +181,7 @@ class DeepseekV41Engram(nn.Module):
         heads = cfg.engram_n_heads
         columns = self._depth * heads
         layer_count = len(self._layer_ids)
-        # The existing v13 paged hash kernel specializes these three dimensions.
+        # The paged Engram hash kernel specializes these three dimensions.
         if (
             (layer_count, self._depth, heads) != (2, 3, 8)
             or len(self._layer_index) != layer_count

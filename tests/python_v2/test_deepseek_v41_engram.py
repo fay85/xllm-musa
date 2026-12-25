@@ -425,7 +425,7 @@ def test_engram_pre_gathered_skips_host_table_gather(
 def test_engram_q6_unified_batched_commit_updates_history_for_winning_branch(
     checkpoint: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from xllm.python_v2.platforms.musa._b4q6_replay import UnifiedGraphCommitState
+    from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import UnifiedGraphCommitState
 
     cfg, path, _, shard = checkpoint
     model = engram.DeepseekV41Engram(cfg, sidecar_path=path, device=torch.device("cpu"))

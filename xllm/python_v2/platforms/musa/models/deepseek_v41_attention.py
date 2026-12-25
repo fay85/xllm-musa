@@ -27,7 +27,7 @@ import torch.nn.functional as F
 
 from scripts.logger import logger
 from xllm.python_v2.model_executor.forward_context import get_execution_context
-from xllm.python_v2.platforms.musa._b4q6_replay import (
+from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import (
     VerifyGraphCapacity,
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import (

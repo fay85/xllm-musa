@@ -32,8 +32,8 @@ from xllm.python_v2.model_executor.model_input import (
     ShardedEmbedding,
 )
 from xllm.python_v2.model_executor.runtime_input import RequestStates, RuntimeInput
-from xllm.python_v2.platforms.musa._b4q6_replay import allow_startup_q6_capture
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import allow_startup_q6_capture
 from xllm.python_v2.platforms.musa.models.multimodal import MultimodalInputs
 from xllm.python_v2.platforms.musa.ops.cache import LayerCache, normalize_layer_caches
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed

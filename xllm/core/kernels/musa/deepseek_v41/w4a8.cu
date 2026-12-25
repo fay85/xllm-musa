@@ -22,7 +22,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <utility>
 #include <vector>
 
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
+#include "core/kernels/musa/deepseek_v41/w4a8.h"
 #include "core/kernels/musa/musa_aot_config.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"

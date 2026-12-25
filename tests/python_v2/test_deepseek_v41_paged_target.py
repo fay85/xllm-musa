@@ -25,7 +25,7 @@ import torch
 
 from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
 from xllm.python_v2.model_executor.input_batch import InputBatch
-from xllm.python_v2.platforms.musa._b4q6_replay import (
+from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import (
     Dsv41Q6Graphs,
     PreparedEngram,
     StagedCompressedLayer,
@@ -1567,7 +1567,7 @@ def test_w6c_prefill_tp8_indexer_shards_aligned_and_padded_rows(monkeypatch: pyt
 
 
 def test_q6_graphs_follow_device_support() -> None:
-    from xllm.python_v2.platforms.musa._b4q6_replay import Dsv41Q6Graphs
+    from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import Dsv41Q6Graphs
 
     assert Dsv41Q6Graphs(supported_device=True).enabled is True
     assert Dsv41Q6Graphs(supported_device=False).enabled is False
@@ -1575,7 +1575,7 @@ def test_q6_graphs_follow_device_support() -> None:
 
 
 def test_select_captured_capacity_picks_tightest_bucket() -> None:
-    from xllm.python_v2.platforms.musa._b4q6_replay import _select_captured_capacity
+    from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import _select_captured_capacity
 
     entries = {
         (4, 24576): object(),
@@ -1663,7 +1663,7 @@ def test_prefill_tail_zerocopy_skips_pad_tail(zerocopy: bool) -> None:
 
 
 def test_p1p_21504_bucket_and_refresh_tables_skip_trailing_fill(monkeypatch: pytest.MonkeyPatch) -> None:
-    from xllm.python_v2.platforms.musa._b4q6_replay import _refresh_tables, _select_captured_capacity
+    from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import _refresh_tables, _select_captured_capacity
 
     entries = {
         (4, 21504): object(),
@@ -1710,7 +1710,7 @@ def test_p1p_21504_bucket_and_refresh_tables_skip_trailing_fill(monkeypatch: pyt
 
 
 def test_p1p_unified_graph_commit_cpp_dispatch_skips_positions_d2h(monkeypatch: pytest.MonkeyPatch) -> None:
-    from xllm.python_v2.platforms.musa._b4q6_replay import UnifiedGraphCommitState
+    from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import UnifiedGraphCommitState
     from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
 
     positions = torch.tensor([10, 11, 12, 13, 11, 12, 20, 21, 22, 23, 22, 23], dtype=torch.int64)
@@ -1862,7 +1862,7 @@ def test_p1q_draft_lmhead_pad16_only_below_16(monkeypatch: pytest.MonkeyPatch) -
 def test_p1s_replay_copies_before_engram_refresh_and_ring_table_inplace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from xllm.python_v2.platforms.musa import _b4q6_replay as replay_mod
+    from xllm.python_v2.platforms.musa import deepseek_v41_verify_replay as replay_mod
     from xllm.python_v2.platforms.musa.models.speculative import deepseek_v41_dspark as dspark_mod
 
     # 1) Verify _copy_graph_ring_table uses torch.index_select(..., out=target)
@@ -1895,7 +1895,7 @@ def test_p1s_replay_copies_before_engram_refresh_and_ring_table_inplace(
 
 
 def test_p1u_replay_prepare_and_fused_commit_flags(monkeypatch: pytest.MonkeyPatch) -> None:
-    from xllm.python_v2.platforms.musa import _b4q6_replay as replay_mod
+    from xllm.python_v2.platforms.musa import deepseek_v41_verify_replay as replay_mod
     from xllm.python_v2.platforms.musa.models.deepseek_v41_engram import StagedEngramHistory
     from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
 
@@ -2227,7 +2227,7 @@ def test_local_compressor_publish_packs_single_allgather(monkeypatch: pytest.Mon
 
 
 def test_active_unified_capacities_include_fine_c4_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
-    from xllm.python_v2.platforms.musa._b4q6_replay import (
+    from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import (
         Dsv41Q6Graphs,
         _active_unified_capacities,
         _startup_precapture_capacities,
@@ -2415,7 +2415,7 @@ def test_engram_ensure_history_restores_pd_pairs_without_local_prefill() -> None
 
 def test_l11a_async_q6_engram_ordering_and_pd_decode_gating(monkeypatch: pytest.MonkeyPatch) -> None:
     from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
-    from xllm.python_v2.platforms.musa import _b4q6_replay as replay_mod
+    from xllm.python_v2.platforms.musa import deepseek_v41_verify_replay as replay_mod
     from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import (
         DeepseekV41AttentionStep,
         Dsv41LayerCache,
@@ -2517,7 +2517,7 @@ def test_l11a_async_q6_engram_ordering_and_pd_decode_gating(monkeypatch: pytest.
 
 
 def test_unified_commit_fails_loud_when_non_engram_staged_without_cpp_op() -> None:
-    from xllm.python_v2.platforms.musa._b4q6_commit import UnifiedGraphCommitState
+    from xllm.python_v2.platforms.musa.deepseek_v41_verify_commit import UnifiedGraphCommitState
 
     journal = SimpleNamespace(_finished=False, request_ids=("r0",))
     tree = SimpleNamespace(journal=journal, num_requests=1)
@@ -2536,7 +2536,7 @@ def test_unified_commit_fails_loud_when_non_engram_staged_without_cpp_op() -> No
 
 def test_try_live_graph_aborts_async_engram_when_replay_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
-    from xllm.python_v2.platforms.musa import _b4q6_replay as replay_mod
+    from xllm.python_v2.platforms.musa import deepseek_v41_verify_replay as replay_mod
     from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import (
         DeepseekV41AttentionStep,
         Dsv41LayerCache,
@@ -2870,7 +2870,7 @@ def test_dsv41_forward_tree_decline_and_capture_bucket_clears_transient_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
-    from xllm.python_v2.platforms.musa import _b4q6_replay as replay_mod
+    from xllm.python_v2.platforms.musa import deepseek_v41_verify_replay as replay_mod
     from xllm.python_v2.platforms.musa.models import deepseek_v41
     from xllm.python_v2.platforms.musa.models.deepseek_v41_sample_verify import DeepseekV41SampleVerifyRunner
 
@@ -3425,7 +3425,6 @@ def test_d2h_ring_syncs_previous_event_after_exception_wraparound(
         def device(_device: object) -> object:
             return nullcontext()
 
-    monkeypatch.setattr(sv_mod, "_MUSA_EVENT_HAS_DEVICE", None)
     monkeypatch.setattr(torch, "musa", _FakeMusa(), raising=False)
 
     runner = DeepseekV41SampleVerifyRunner()
@@ -3733,3 +3732,44 @@ def test_moe_local_fp8_requires_matching_scale_and_device(
             local_fp8_scale=0.25,
         )
     assert pack_calls == [0.25, 0.25]
+
+
+def test_device_events_probes_signature_per_event_class() -> None:
+    from contextlib import nullcontext
+
+    from xllm.python_v2.platforms.musa import device_events
+
+    class _EventWithDevice:
+        def __init__(self, device: object = None) -> None:
+            self.device = device
+
+    class _EventNoArgs:
+        def __init__(self) -> None:
+            self.device = None
+
+    class _BackendWithDevice:
+        Event = _EventWithDevice
+
+        @staticmethod
+        def device(_dev: object) -> object:
+            return nullcontext()
+
+    class _BackendNoArgs:
+        Event = _EventNoArgs
+
+    dev = torch.device("cpu")
+    ev_with_dev = device_events.create_device_event(dev, backend=_BackendWithDevice())
+    ev_no_args = device_events.create_device_event(dev, backend=_BackendNoArgs())
+    assert isinstance(ev_with_dev, _EventWithDevice)
+    assert ev_with_dev.device == dev
+    assert isinstance(ev_no_args, _EventNoArgs)
+    assert ev_no_args.device is None
+
+
+def test_deepseek_v41_vision_exposes_valid_unconcatenated_input_keys() -> None:
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_vision import DeepseekV41Vision
+
+    keys = DeepseekV41Vision.unconcatenated_input_keys
+    assert not isinstance(keys, (str, bytes, dict))
+    assert tuple(keys) == ("pixel_values",)
+    assert all(isinstance(k, str) for k in keys)

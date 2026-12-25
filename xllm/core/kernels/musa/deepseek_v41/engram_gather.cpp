@@ -2,7 +2,7 @@
 SPDX-License-Identifier: Apache-2.0
 ==============================================================================*/
 
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gather.h"
+#include "core/kernels/musa/deepseek_v41/engram_gather.h"
 
 #include <glog/logging.h>
 #include <musa_runtime.h>
@@ -28,7 +28,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <immintrin.h>
 #endif
 
-#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
+#include "core/kernels/musa/deepseek_v41/kernels.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
 
 namespace xllm::kernel::musa {

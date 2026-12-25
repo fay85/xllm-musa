@@ -26,9 +26,8 @@ limitations under the License.
 #include <tuple>
 #include <utility>
 
-#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
-#include "core/kernels/musa/deepseek_v4x_ops_api.h"
-#include "core/kernels/musa/musa_dsv4_ops_api.h"
+#include "core/kernels/musa/deepseek_v41/kernels.h"
+#include "core/kernels/musa/deepseek_v41/ops_api.h"
 #include "core/kernels/musa/musa_ops_api.h"
 
 namespace xllm::kernel::musa {
@@ -146,7 +145,7 @@ std::tuple<torch::Tensor, torch::Tensor> ds_v41_qkv_norm_rope_split(
         table.scalar_type() == torch::kFloat32)
       << "Expected BF16 projections and weights, integer positions and FP32 "
          "rotation table";
-  return v13_rmsnorm_dual_rope_key(
+  return deepseek_v41_rmsnorm_dual_rope_key(
       raw_q, raw_kv, q_weight, kv_weight, positions, table, eps);
 }
 
@@ -332,7 +331,8 @@ torch::Tensor ds_v41_vit_add_bias_rmsnorm_inplace(
     const torch::Tensor& bias_bf16,
     const torch::Tensor& weight_fp32,
     double eps) {
-  return v13_vit_add_bias_rmsnorm_inplace(x, bias_bf16, weight_fp32, eps);
+  return deepseek_v41_vit_add_bias_rmsnorm_inplace(
+      x, bias_bf16, weight_fp32, eps);
 }
 
 torch::Tensor ds_v41_mk_vit_add_rmsnorm_inplace(
@@ -340,7 +340,7 @@ torch::Tensor ds_v41_mk_vit_add_rmsnorm_inplace(
     const torch::Tensor& add_bf16,
     const torch::Tensor& weight_fp32,
     double eps) {
-  return v13_mk_vit_add_rmsnorm_inplace(x, add_bf16, weight_fp32, eps);
+  return deepseek_v41_vit_add_rmsnorm_inplace(x, add_bf16, weight_fp32, eps);
 }
 
 void ds_v41_w4a8_prewarm_zero_ids(const torch::Tensor& device_anchor) {
@@ -377,16 +377,17 @@ torch::Tensor ds_v41_local_penalty_topk_bf16(
     const std::optional<torch::Tensor>& repetition_penalties,
     const std::optional<torch::Tensor>& temperatures) {
   const torch::Tensor empty;
-  return v13_local_penalty_topk_bf16(local_logits,
-                                     vocab_offset,
-                                     k_out,
-                                     unique_token_ids.value_or(empty),
-                                     unique_token_counts.value_or(empty),
-                                     unique_token_ids_lens.value_or(empty),
-                                     frequency_penalties.value_or(empty),
-                                     presence_penalties.value_or(empty),
-                                     repetition_penalties.value_or(empty),
-                                     temperatures.value_or(empty));
+  return deepseek_v41_local_penalty_topk_bf16(
+      local_logits,
+      vocab_offset,
+      k_out,
+      unique_token_ids.value_or(empty),
+      unique_token_counts.value_or(empty),
+      unique_token_ids_lens.value_or(empty),
+      frequency_penalties.value_or(empty),
+      presence_penalties.value_or(empty),
+      repetition_penalties.value_or(empty),
+      temperatures.value_or(empty));
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
@@ -397,12 +398,12 @@ ds_v41_merge_topk_topp_sample(const torch::Tensor& gathered,
                               const std::optional<torch::Tensor>& uniform_rand,
                               int64_t rng_seed) {
   const torch::Tensor empty;
-  return v13_merge_topk_topp_sample(gathered,
-                                    top_k.value_or(empty),
-                                    top_p.value_or(empty),
-                                    do_sample.value_or(empty),
-                                    uniform_rand.value_or(empty),
-                                    static_cast<uint64_t>(rng_seed));
+  return deepseek_v41_merge_topk_topp_sample(gathered,
+                                             top_k.value_or(empty),
+                                             top_p.value_or(empty),
+                                             do_sample.value_or(empty),
+                                             uniform_rand.value_or(empty),
+                                             static_cast<uint64_t>(rng_seed));
 }
 
 torch::Tensor ds_v41_sqmma_indexer_score_paged(
@@ -440,15 +441,15 @@ torch::Tensor ds_v41_w6m_indexer_score_paged_cand_bf16(
     const std::optional<torch::Tensor>& cand_mask) {
   const torch::Tensor mask =
       cand_mask.has_value() ? *cand_mask : torch::Tensor{};
-  return v13_w6m_indexer_score_paged_cand_bf16(query,
-                                               index_cache,
-                                               index_table,
-                                               head_weights,
-                                               position,
-                                               committed,
-                                               ratio,
-                                               mask,
-                                               torch::Tensor{});
+  return deepseek_v41_indexer_score_paged_cand_bf16(query,
+                                                    index_cache,
+                                                    index_table,
+                                                    head_weights,
+                                                    position,
+                                                    committed,
+                                                    ratio,
+                                                    mask,
+                                                    torch::Tensor{});
 }
 
 void ds_v41_w8o_tree_2b_fix_idx_scores(const torch::Tensor& local_q,
@@ -463,18 +464,19 @@ void ds_v41_w8o_tree_2b_fix_idx_scores(const torch::Tensor& local_q,
                                        int64_t ratio,
                                        int64_t committed,
                                        int64_t table_req_base) {
-  v13_w8o_tree_2b_fix_idx_scores(local_q,
-                                 index_cache,
-                                 req_index_tables,
-                                 local_w,
-                                 positions_all,
-                                 const_cast<torch::Tensor&>(local_scores),
-                                 tok0,
-                                 local_toks,
-                                 per_req_q,
-                                 ratio,
-                                 committed,
-                                 table_req_base);
+  deepseek_v41_tree_2b_fix_indexer_scores(
+      local_q,
+      index_cache,
+      req_index_tables,
+      local_w,
+      positions_all,
+      const_cast<torch::Tensor&>(local_scores),
+      tok0,
+      local_toks,
+      per_req_q,
+      ratio,
+      committed,
+      table_req_base);
 }
 
 void ds_v41_dspark_markov_local_pack_argmax(
@@ -485,23 +487,25 @@ void ds_v41_dspark_markov_local_pack_argmax(
     int64_t vocab_offset,
     bool fp32_logits,
     const torch::Tensor& packed_out) {
-  v13_dspark_markov_local_pack_argmax(local_base_logits,
-                                      prev_ids,
-                                      markov_embed,
-                                      markov_head_shard,
-                                      vocab_offset,
-                                      fp32_logits,
-                                      const_cast<torch::Tensor&>(packed_out));
+  deepseek_v41_dspark_markov_local_pack_argmax(
+      local_base_logits,
+      prev_ids,
+      markov_embed,
+      markov_head_shard,
+      vocab_offset,
+      fp32_logits,
+      const_cast<torch::Tensor&>(packed_out));
 }
 
 void ds_v41_dspark_reduce_tp_argmax_packed(const torch::Tensor& gathered_packed,
                                            const torch::Tensor& prev_out,
                                            const torch::Tensor& tokens_out,
                                            int64_t step_col) {
-  v13_dspark_reduce_tp_argmax_packed(gathered_packed,
-                                     const_cast<torch::Tensor&>(prev_out),
-                                     const_cast<torch::Tensor&>(tokens_out),
-                                     step_col);
+  deepseek_v41_dspark_reduce_tp_argmax_packed(
+      gathered_packed,
+      const_cast<torch::Tensor&>(prev_out),
+      const_cast<torch::Tensor&>(tokens_out),
+      step_col);
 }
 
 void ds_v41_w8o_dspark_markov_local_pack_top2(
@@ -512,13 +516,14 @@ void ds_v41_w8o_dspark_markov_local_pack_top2(
     int64_t vocab_offset,
     bool fp32_logits,
     const torch::Tensor& packed_out) {
-  v13_w8o_dspark_markov_local_pack_top2(local_base_logits,
-                                        prev_ids,
-                                        markov_embed,
-                                        markov_head_shard,
-                                        vocab_offset,
-                                        fp32_logits,
-                                        const_cast<torch::Tensor&>(packed_out));
+  deepseek_v41_dspark_markov_local_pack_top2(
+      local_base_logits,
+      prev_ids,
+      markov_embed,
+      markov_head_shard,
+      vocab_offset,
+      fp32_logits,
+      const_cast<torch::Tensor&>(packed_out));
 }
 
 void ds_v41_w8o_dspark_reduce_tp_top2_packed(
@@ -528,7 +533,7 @@ void ds_v41_w8o_dspark_reduce_tp_top2_packed(
     const torch::Tensor& tokens_out,
     double low_conf_margin,
     const std::optional<torch::Tensor>& margin0_out) {
-  v13_w8o_dspark_reduce_tp_top2_packed(
+  deepseek_v41_dspark_reduce_tp_top2_packed(
       gathered_packed,
       const_cast<torch::Tensor&>(prev_main_out),
       const_cast<torch::Tensor&>(prev_alt_out),
@@ -546,7 +551,7 @@ void ds_v41_w8t_dspark_reduce_tp_top2_depth1(
     const torch::Tensor& tokens_out,
     double low_conf_margin,
     double d1_margin_bias) {
-  v13_w8t_dspark_reduce_tp_top2_depth1(
+  deepseek_v41_dspark_reduce_tp_top2_depth1(
       gathered_packed,
       margin0_in,
       const_cast<torch::Tensor&>(prev_main_out),
@@ -566,7 +571,7 @@ void ds_v41_w8t_dspark_markov_local_pack_argmax_sel(
     int64_t vocab_offset,
     bool fp32_logits,
     const torch::Tensor& packed_out) {
-  v13_w8t_dspark_markov_local_pack_argmax_sel(
+  deepseek_v41_dspark_markov_local_pack_argmax_selected(
       local_logits_3d,
       best_depth_in,
       prev_ids,
@@ -779,13 +784,13 @@ void ds_v41_dspark_assemble_tree_step(
         << "suffix_mode must have shape [B].";
   }
   const torch::Tensor empty;
-  v13_w8r_assemble_tree_step(dspark_tree,
-                             suffix_tokens.value_or(empty),
-                             suffix_mode.value_or(empty),
-                             out_draft_tokens,
-                             positions_inout,
-                             num_spec_tokens,
-                             always_tree);
+  deepseek_v41_dspark_assemble_tree_step(dspark_tree,
+                                         suffix_tokens.value_or(empty),
+                                         suffix_mode.value_or(empty),
+                                         out_draft_tokens,
+                                         positions_inout,
+                                         num_spec_tokens,
+                                         always_tree);
 }
 
 void ds_v41_tree_2b_greedy_verify(
@@ -907,15 +912,16 @@ torch::Tensor ds_v41_sparse_rejection_verify(
                        /*require_contiguous=*/false,
                        "draft_sparse_probs");
   const torch::Tensor empty;
-  return v13_sparse_rejection_verify(draft_tokens,
-                                     sparse_ids,
-                                     sparse_probs,
-                                     bonus_tokens,
-                                     do_sample,
-                                     u_acc,
-                                     u_rec,
-                                     draft_sparse_ids.value_or(empty),
-                                     draft_sparse_probs.value_or(empty));
+  return deepseek_v41_sparse_rejection_verify(
+      draft_tokens,
+      sparse_ids,
+      sparse_probs,
+      bonus_tokens,
+      do_sample,
+      u_acc,
+      u_rec,
+      draft_sparse_ids.value_or(empty),
+      draft_sparse_probs.value_or(empty));
 }
 
 torch::Tensor ds_v41_sparse_tree_2b_rejection_verify(
@@ -975,7 +981,7 @@ torch::Tensor ds_v41_sparse_tree_2b_rejection_verify(
     CHECK(embeddings_inout.is_contiguous());
   }
   const torch::Tensor empty;
-  return v13_sparse_tree_2b_rejection_verify(
+  return deepseek_v41_sparse_tree_2b_rejection_verify(
       draft_tokens,
       sparse_ids,
       sparse_probs,
@@ -1013,11 +1019,11 @@ void ds_v41_local_topk_temp_bf16_out(
   CHECK_LE(k_out, 256);
   CHECK_GE(packed_out.numel(), local_logits.size(0) * k_out * 2);
   const torch::Tensor empty;
-  v13_local_topk_temp_bf16_out(local_logits,
-                               vocab_offset,
-                               k_out,
-                               temperatures.value_or(empty),
-                               packed_out);
+  deepseek_v41_local_topk_temp_bf16_out(local_logits,
+                                        vocab_offset,
+                                        k_out,
+                                        temperatures.value_or(empty),
+                                        packed_out);
 }
 
 void ds_v41_penalty_table_init_slots(
@@ -1056,14 +1062,14 @@ void ds_v41_penalty_table_init_slots(
                        /*require_contiguous=*/true,
                        "unique_token_ids_lens");
   const torch::Tensor empty;
-  v13_w5_penalty_table_init_slots(penalty_table,
-                                  slot_ids,
-                                  init_mask,
-                                  unique_token_ids.value_or(empty),
-                                  unique_token_counts.value_or(empty),
-                                  unique_token_ids_lens.value_or(empty),
-                                  batch_size,
-                                  vocab_offset);
+  deepseek_v41_penalty_table_init_slots(penalty_table,
+                                        slot_ids,
+                                        init_mask,
+                                        unique_token_ids.value_or(empty),
+                                        unique_token_counts.value_or(empty),
+                                        unique_token_ids_lens.value_or(empty),
+                                        batch_size,
+                                        vocab_offset);
 }
 
 void ds_v41_local_penalty_topk_table_bf16_out(
@@ -1116,18 +1122,18 @@ void ds_v41_local_penalty_topk_table_bf16_out(
   check_optional_float_or_bf16(
       temperatures, dev, /*require_contiguous=*/true, "temperatures");
   const torch::Tensor empty;
-  v13_local_penalty_topk_table_bf16_out(local_logits,
-                                        vocab_offset,
-                                        k_out,
-                                        penalty_table,
-                                        slot_ids,
-                                        freq_penalties.value_or(empty),
-                                        pres_penalties.value_or(empty),
-                                        rep_penalties.value_or(empty),
-                                        temperatures.value_or(empty),
-                                        batch_size,
-                                        query_width,
-                                        packed_out);
+  deepseek_v41_local_penalty_topk_table_bf16_out(local_logits,
+                                                 vocab_offset,
+                                                 k_out,
+                                                 penalty_table,
+                                                 slot_ids,
+                                                 freq_penalties.value_or(empty),
+                                                 pres_penalties.value_or(empty),
+                                                 rep_penalties.value_or(empty),
+                                                 temperatures.value_or(empty),
+                                                 batch_size,
+                                                 query_width,
+                                                 packed_out);
 }
 
 void ds_v41_penalty_table_update_accepted(torch::Tensor penalty_table,
@@ -1150,12 +1156,12 @@ void ds_v41_penalty_table_update_accepted(torch::Tensor penalty_table,
                     torch::kInt64,
                     /*require_contiguous=*/true,
                     "next_tokens_2d");
-  v13_w5_penalty_table_update_accepted(penalty_table,
-                                       slot_ids,
-                                       next_tokens_2d,
-                                       batch_size,
-                                       query_width,
-                                       vocab_offset);
+  deepseek_v41_penalty_table_update_accepted(penalty_table,
+                                             slot_ids,
+                                             next_tokens_2d,
+                                             batch_size,
+                                             query_width,
+                                             vocab_offset);
 }
 
 void ds_v41_sample_verify_pack_params(
@@ -1274,33 +1280,33 @@ void ds_v41_sample_verify_pack_params(
   const uint32_t step_hi_u32 = checked_u32(step_hi, "step_hi");
   const int32_t is_tree_2l_i32 = checked_i32(is_tree_2l, "is_tree_2l");
   const torch::Tensor empty;
-  v13_w5_svg_pack_params(top_k_b.value_or(empty),
-                         top_p_b.value_or(empty),
-                         temps_b.value_or(empty),
-                         do_sample_b.value_or(empty),
-                         freq_b.value_or(empty),
-                         pres_b.value_or(empty),
-                         rep_b.value_or(empty),
-                         slot_b.value_or(empty),
-                         batch_size,
-                         query_width,
-                         k_pad,
-                         pen_max_slots,
-                         seed_lo_u32,
-                         seed_hi_u32,
-                         step_lo_u32,
-                         step_hi_u32,
-                         is_tree_2l_i32,
-                         out_top_k,
-                         out_top_p,
-                         out_temps,
-                         out_rng_meta,
-                         out_ds_m,
-                         out_ds_b,
-                         out_freq_b,
-                         out_pres_b,
-                         out_rep_b,
-                         out_slot_b);
+  deepseek_v41_sample_verify_pack_params(top_k_b.value_or(empty),
+                                         top_p_b.value_or(empty),
+                                         temps_b.value_or(empty),
+                                         do_sample_b.value_or(empty),
+                                         freq_b.value_or(empty),
+                                         pres_b.value_or(empty),
+                                         rep_b.value_or(empty),
+                                         slot_b.value_or(empty),
+                                         batch_size,
+                                         query_width,
+                                         k_pad,
+                                         pen_max_slots,
+                                         seed_lo_u32,
+                                         seed_hi_u32,
+                                         step_lo_u32,
+                                         step_hi_u32,
+                                         is_tree_2l_i32,
+                                         out_top_k,
+                                         out_top_p,
+                                         out_temps,
+                                         out_rng_meta,
+                                         out_ds_m,
+                                         out_ds_b,
+                                         out_freq_b,
+                                         out_pres_b,
+                                         out_rep_b,
+                                         out_slot_b);
 }
 
 void ds_v41_merge_topk_topp_sample_philox_out(const torch::Tensor& gathered,
@@ -1353,14 +1359,14 @@ void ds_v41_merge_topk_topp_sample_philox_out(const torch::Tensor& gathered,
   CHECK_GE(out_next_tokens.numel(), rows);
   CHECK_GE(out_sparse_ids.numel(), rows * k_in);
   CHECK_GE(out_sparse_probs.numel(), rows * k_in);
-  v13_merge_topk_topp_sample_philox_out(gathered,
-                                        top_k,
-                                        top_p,
-                                        do_sample,
-                                        rng_meta,
-                                        out_next_tokens,
-                                        out_sparse_ids,
-                                        out_sparse_probs);
+  deepseek_v41_merge_topk_topp_sample_philox_out(gathered,
+                                                 top_k,
+                                                 top_p,
+                                                 do_sample,
+                                                 rng_meta,
+                                                 out_next_tokens,
+                                                 out_sparse_ids,
+                                                 out_sparse_probs);
 }
 
 void ds_v41_sparse_tree_2b_rejection_verify_philox_out(
@@ -1418,14 +1424,14 @@ void ds_v41_sparse_tree_2b_rejection_verify_philox_out(
                     "out_branch_wins");
   CHECK_GE(out_next_tokens.numel(), batch_size * query_width);
   CHECK_GE(out_branch_wins.numel(), batch_size);
-  v13_sparse_tree_2b_rejection_verify_philox_out(draft_tokens,
-                                                 sparse_ids,
-                                                 sparse_probs,
-                                                 positions,
-                                                 do_sample,
-                                                 rng_meta,
-                                                 out_next_tokens,
-                                                 out_branch_wins);
+  deepseek_v41_sparse_tree_2b_rejection_verify_philox_out(draft_tokens,
+                                                          sparse_ids,
+                                                          sparse_probs,
+                                                          positions,
+                                                          do_sample,
+                                                          rng_meta,
+                                                          out_next_tokens,
+                                                          out_branch_wins);
 }
 
 void ds_v41_apply_tree_2b_emb_copy(torch::Tensor embeddings_inout,
@@ -1440,7 +1446,7 @@ void ds_v41_apply_tree_2b_emb_copy(torch::Tensor embeddings_inout,
   CHECK(embeddings_inout.is_contiguous());
   CHECK_EQ(branch_wins.scalar_type(), torch::kInt64);
   CHECK_GE(branch_wins.numel(), embeddings_inout.size(0));
-  v13_apply_tree_2b_emb_copy(
+  deepseek_v41_apply_tree_2b_emb_copy(
       embeddings_inout, branch_wins, checked_i32(query_width, "query_width"));
 }
 
@@ -1536,7 +1542,7 @@ void register_deepseek_v41_def(torch::Library& registry) {
   registry.def("deepseek_v41_w8o_tree_2b_fix_idx_scores",
                &ds_v41_w8o_tree_2b_fix_idx_scores);
   registry.def("deepseek_v41_local_argmax_pack_bf16",
-               &v13_local_argmax_pack_bf16);
+               &deepseek_v41_local_argmax_pack_bf16);
   registry.def("deepseek_v41_dspark_markov_local_pack_argmax",
                &ds_v41_dspark_markov_local_pack_argmax);
   registry.def("deepseek_v41_dspark_reduce_tp_argmax_packed",
@@ -1551,20 +1557,6 @@ void register_deepseek_v41_def(torch::Library& registry) {
                &ds_v41_w8t_dspark_markov_local_pack_argmax_sel);
   registry.def("deepseek_v41_w6j_batched_paged_scatter_2caches",
                &ds_v41_w6j_batched_paged_scatter_2caches);
-  registry.def("deepseek_v41_w6j_batched_swa_commit_multi_layer",
-               &v13_w6j_batched_swa_commit_multi_layer);
-  registry.def("deepseek_v41_w6j_batched_engram_commit",
-               [](torch::Tensor history,
-                  const torch::Tensor& slots,
-                  const torch::Tensor& mapped,
-                  const torch::Tensor& val_indices) {
-                 xllm::kernel::musa::v13_w6j_batched_engram_commit(
-                     history, slots, mapped, val_indices);
-               });
-  registry.def("deepseek_v41_w6j_batched_compressed_commit_multi_layer",
-               &v13_w6j_batched_compressed_commit_multi_layer);
-  registry.def("deepseek_v41_w6j_batched_park_commit_multi_layer",
-               &v13_w6j_batched_park_commit_multi_layer);
   registry.def("deepseek_v41_w6j_unified_graph_commit",
                &v13_w6j_unified_graph_commit);
   registry.def("deepseek_v41_w6s_draft_kv_norm_rope_qdq_scatter_3L",
@@ -1646,14 +1638,15 @@ void register_deepseek_v41_def(torch::Library& registry) {
                &deepseek_v41_swa_verify_read_tree);
   registry.def("deepseek_v41_swa_verify_read_tree_paged",
                &deepseek_v41_swa_verify_read_tree_paged);
-  registry.def("deepseek_v41_vit_bhsd_to_shd", &v13_vit_bhsd_to_shd);
-  registry.def("deepseek_v41_vit_qkv_rope_split", &v13_vit_qkv_rope_split);
-  registry.def("deepseek_v41_vit_rmsnorm", &v13_vit_rmsnorm);
+  registry.def("deepseek_v41_vit_bhsd_to_shd", &deepseek_v41_vit_bhsd_to_shd);
+  registry.def("deepseek_v41_vit_qkv_rope_split",
+               &deepseek_v41_vit_qkv_rope_split);
+  registry.def("deepseek_v41_vit_rmsnorm", &deepseek_v41_vit_rmsnorm);
   registry.def("deepseek_v41_vit_add_bias_rmsnorm_inplace",
                &ds_v41_vit_add_bias_rmsnorm_inplace);
   registry.def("deepseek_v41_mk_vit_add_rmsnorm_inplace",
                &ds_v41_mk_vit_add_rmsnorm_inplace);
-  registry.def("deepseek_v41_vit_swiglu", &v13_vit_swiglu);
+  registry.def("deepseek_v41_vit_swiglu", &deepseek_v41_vit_swiglu);
   registry.def("deepseek_v41_w4a8_combine", &deepseek_v41_w4a8_combine);
   registry.def("deepseek_v41_w4a8_masked_gemm", &ds_v41_w4a8_masked_gemm);
   registry.def("deepseek_v41_w4a8_prewarm_zero_ids",
@@ -1669,7 +1662,7 @@ void register_deepseek_v41_def(torch::Library& registry) {
   registry.def("deepseek_v41_mk_grouped_transpose_rowwise_fp8_pad16",
                &v13_mk_grouped_transpose_rowwise_fp8_pad16);
   registry.def("deepseek_v41_mk_u8_to_bf16_norm_lut",
-               &v13_mk_u8_to_bf16_norm_lut);
+               &deepseek_v41_u8_to_bf16_norm_lut);
   registry.def("deepseek_v41_w9q_sqmma_qb_rope_m16",
                &v13_w9q_sqmma_qb_rope_m16);
   registry.def("deepseek_v41_w9s_sqmma_idx_qb_bf16",

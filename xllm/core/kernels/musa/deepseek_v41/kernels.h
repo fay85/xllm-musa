@@ -25,7 +25,7 @@ limitations under the License.
 
 namespace xllm::kernel::musa {
 
-// mHC prenorm / post / residual fusion kernels (v13_mhc_kernels.cu)
+// mHC prenorm / post / residual fusion kernels (mhc.cu)
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_mhc_prenorm_meta(
     const torch::Tensor& residual_flat,
     const torch::Tensor& fn,
@@ -86,7 +86,7 @@ v13_w5v_wmma_mhc_prenorm_meta(const torch::Tensor& residual_flat,
                               double sinkhorn_eps,
                               int64_t splits = 64);
 
-// Skinny BF16 / FP8 WMMA GEMM and MoE gate kernels (v13_wmma_gemm_kernels.cu)
+// Skinny BF16 / FP8 WMMA GEMM and MoE gate kernels (wmma_gemm.cu)
 torch::Tensor v13_w5p_bf16_gemv_f32(const torch::Tensor& input_bf16,
                                     const torch::Tensor& weight_bf16);
 
@@ -134,24 +134,8 @@ torch::Tensor v13_w6m_hw_fp8_gemm_bf16(const torch::Tensor& a_fp8,
                                        const torch::Tensor& w_sc,
                                        int64_t M);
 
-// DSpark Markov head and tree verification kernels (v13_dspark_kernels.cu)
-void v13_dspark_markov_local_pack_argmax(const torch::Tensor& local_base_logits,
-                                         const torch::Tensor& prev_ids,
-                                         const torch::Tensor& markov_embed,
-                                         const torch::Tensor& markov_head_shard,
-                                         int64_t vocab_offset,
-                                         bool fp32_logits,
-                                         torch::Tensor& packed_out);
-
-torch::Tensor v13_local_argmax_pack_bf16(const torch::Tensor& local_logits,
-                                         int64_t vocab_offset);
-
-void v13_dspark_reduce_tp_argmax_packed(const torch::Tensor& gathered_packed,
-                                        torch::Tensor& prev_out,
-                                        torch::Tensor& tokens_out,
-                                        int64_t step_col);
-
-void v13_w8o_dspark_markov_local_pack_top2(
+// DSpark Markov head and tree verification kernels (dspark.cu)
+void deepseek_v41_dspark_markov_local_pack_argmax(
     const torch::Tensor& local_base_logits,
     const torch::Tensor& prev_ids,
     const torch::Tensor& markov_embed,
@@ -160,7 +144,26 @@ void v13_w8o_dspark_markov_local_pack_top2(
     bool fp32_logits,
     torch::Tensor& packed_out);
 
-void v13_w8o_dspark_reduce_tp_top2_packed(
+torch::Tensor deepseek_v41_local_argmax_pack_bf16(
+    const torch::Tensor& local_logits,
+    int64_t vocab_offset);
+
+void deepseek_v41_dspark_reduce_tp_argmax_packed(
+    const torch::Tensor& gathered_packed,
+    torch::Tensor& prev_out,
+    torch::Tensor& tokens_out,
+    int64_t step_col);
+
+void deepseek_v41_dspark_markov_local_pack_top2(
+    const torch::Tensor& local_base_logits,
+    const torch::Tensor& prev_ids,
+    const torch::Tensor& markov_embed,
+    const torch::Tensor& markov_head_shard,
+    int64_t vocab_offset,
+    bool fp32_logits,
+    torch::Tensor& packed_out);
+
+void deepseek_v41_dspark_reduce_tp_top2_packed(
     const torch::Tensor& gathered_packed,
     torch::Tensor& prev_main_out,
     torch::Tensor& prev_alt_out,
@@ -168,16 +171,17 @@ void v13_w8o_dspark_reduce_tp_top2_packed(
     float low_conf_margin = 0.0f,
     const std::optional<torch::Tensor>& margin0_out = std::nullopt);
 
-void v13_w8t_dspark_reduce_tp_top2_depth1(const torch::Tensor& gathered_packed,
-                                          const torch::Tensor& margin0_in,
-                                          torch::Tensor& prev_main_out,
-                                          torch::Tensor& prev_alt_inout,
-                                          torch::Tensor& best_depth_out,
-                                          torch::Tensor& tokens_out,
-                                          float low_conf_margin,
-                                          float d1_margin_bias);
+void deepseek_v41_dspark_reduce_tp_top2_depth1(
+    const torch::Tensor& gathered_packed,
+    const torch::Tensor& margin0_in,
+    torch::Tensor& prev_main_out,
+    torch::Tensor& prev_alt_inout,
+    torch::Tensor& best_depth_out,
+    torch::Tensor& tokens_out,
+    float low_conf_margin,
+    float d1_margin_bias);
 
-void v13_w8t_dspark_markov_local_pack_argmax_sel(
+void deepseek_v41_dspark_markov_local_pack_argmax_selected(
     const torch::Tensor& local_logits_3d,
     const torch::Tensor& best_depth_in,
     const torch::Tensor& prev_ids,
@@ -187,29 +191,30 @@ void v13_w8t_dspark_markov_local_pack_argmax_sel(
     bool fp32_logits,
     torch::Tensor& packed_out);
 
-void v13_w8r_assemble_tree_step(const torch::Tensor& dspark_in,
-                                const torch::Tensor& suf_in,
-                                const torch::Tensor& suf_mode_in,
-                                torch::Tensor& out_draft,
-                                torch::Tensor& positions_inout,
-                                int64_t K,
-                                bool always_tree_dspark);
+void deepseek_v41_dspark_assemble_tree_step(const torch::Tensor& dspark_in,
+                                            const torch::Tensor& suf_in,
+                                            const torch::Tensor& suf_mode_in,
+                                            torch::Tensor& out_draft,
+                                            torch::Tensor& positions_inout,
+                                            int64_t K,
+                                            bool always_tree_dspark);
 
-void v13_w8o_tree_2b_fix_idx_scores(const torch::Tensor& local_q,
-                                    const torch::Tensor& index_cache,
-                                    const torch::Tensor& req_index_tables,
-                                    const torch::Tensor& local_w,
-                                    const torch::Tensor& positions_all,
-                                    torch::Tensor& local_scores,
-                                    int64_t tok0,
-                                    int64_t local_toks,
-                                    int64_t per_req_q,
-                                    int64_t ratio,
-                                    int64_t committed,
-                                    int64_t table_req_base);
+void deepseek_v41_tree_2b_fix_indexer_scores(
+    const torch::Tensor& local_q,
+    const torch::Tensor& index_cache,
+    const torch::Tensor& req_index_tables,
+    const torch::Tensor& local_w,
+    const torch::Tensor& positions_all,
+    torch::Tensor& local_scores,
+    int64_t tok0,
+    int64_t local_toks,
+    int64_t per_req_q,
+    int64_t ratio,
+    int64_t committed,
+    int64_t table_req_base);
 
 // Batched cache commit, Engram hash, and draft context staging
-// (v13_commit_engram_kernels.cu)
+// (commit_engram.cu)
 std::pair<torch::Tensor, torch::Tensor> v13_paged_engram_hash(
     const torch::Tensor& ids,
     const torch::Tensor& positions,
@@ -341,22 +346,24 @@ void v13_w6t_wctx_stage_inputs(const torch::Tensor& src_cap,
                                torch::Tensor& dst_slots,
                                int64_t col_offset);
 
-// ViT, RoPE, and paged indexer score kernels (v13_vit_rope_indexer_kernels.cu)
-torch::Tensor v13_vit_rmsnorm(const torch::Tensor& x,
-                              const torch::Tensor& weight_fp32,
-                              double eps = 1e-6);
+// ViT, RoPE, and paged indexer score kernels
+// (vit_rope_indexer.cu)
+torch::Tensor deepseek_v41_vit_rmsnorm(const torch::Tensor& x,
+                                       const torch::Tensor& weight_fp32,
+                                       double eps = 1e-6);
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> v13_vit_qkv_rope_split(
-    const torch::Tensor& qkv,
-    const torch::Tensor& cos_fp32,
-    const torch::Tensor& sin_fp32,
-    int64_t batch,
-    int64_t seq_len,
-    int64_t heads,
-    int64_t head_dim);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+deepseek_v41_vit_qkv_rope_split(const torch::Tensor& qkv,
+                                const torch::Tensor& cos_fp32,
+                                const torch::Tensor& sin_fp32,
+                                int64_t batch,
+                                int64_t seq_len,
+                                int64_t heads,
+                                int64_t head_dim);
 
-torch::Tensor v13_vit_swiglu(const torch::Tensor& projected);
+torch::Tensor deepseek_v41_vit_swiglu(const torch::Tensor& projected);
 
+// Deferred to Batch 2B alongside wmma_gemm.cu (active in T-104).
 std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_split2_rope_key(
     const torch::Tensor& qkv_a,
     const torch::Tensor& w_q,
@@ -366,7 +373,7 @@ std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_split2_rope_key(
     int64_t q_dim,
     double eps);
 
-std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_dual_rope_key(
+std::tuple<torch::Tensor, torch::Tensor> deepseek_v41_rmsnorm_dual_rope_key(
     const torch::Tensor& raw_q,
     const torch::Tensor& raw_kv,
     const torch::Tensor& w_q,
@@ -375,20 +382,22 @@ std::tuple<torch::Tensor, torch::Tensor> v13_rmsnorm_dual_rope_key(
     const torch::Tensor& rope_table,
     double eps);
 
+// Deferred to Batch 2B alongside wmma_gemm.cu (active in T-104).
 void v13_rope_tail64_inplace(torch::Tensor& data,
                              const torch::Tensor& positions,
                              const torch::Tensor& rope_table,
                              bool inverse);
 
-torch::Tensor v13_indexer_score_paged_q1_bf16(const torch::Tensor& query,
-                                              const torch::Tensor& index_cache,
-                                              const torch::Tensor& index_table,
-                                              const torch::Tensor& head_weights,
-                                              const torch::Tensor& position,
-                                              int64_t committed,
-                                              int64_t ratio);
+torch::Tensor deepseek_v41_indexer_score_paged_q1_bf16(
+    const torch::Tensor& query,
+    const torch::Tensor& index_cache,
+    const torch::Tensor& index_table,
+    const torch::Tensor& head_weights,
+    const torch::Tensor& position,
+    int64_t committed,
+    int64_t ratio);
 
-torch::Tensor v13_w6m_indexer_score_paged_cand_bf16(
+torch::Tensor deepseek_v41_indexer_score_paged_cand_bf16(
     const torch::Tensor& query,
     const torch::Tensor& index_cache,
     const torch::Tensor& index_table,
@@ -399,10 +408,12 @@ torch::Tensor v13_w6m_indexer_score_paged_cand_bf16(
     const torch::Tensor& cand_mask,
     const torch::Tensor& out_opt = torch::Tensor{});
 
-torch::Tensor v13_vit_bhsd_to_shd(const torch::Tensor& x_bhsd);
+torch::Tensor deepseek_v41_vit_bhsd_to_shd(const torch::Tensor& x_bhsd);
 
+// Sampling, penalty table, and sparse rejection verify kernels
+// (sampling.cu)
 // Fused non-greedy TP-sharded penalty + temperature + exact local top-K.
-torch::Tensor v13_local_penalty_topk_bf16(
+torch::Tensor deepseek_v41_local_penalty_topk_bf16(
     const torch::Tensor& local_logits,
     int64_t vocab_offset,
     int64_t k_out,
@@ -416,15 +427,15 @@ torch::Tensor v13_local_penalty_topk_bf16(
 
 // Fused TP-gathered top-K merge + FP32 softmax + top-P filter + sampling.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-v13_merge_topk_topp_sample(const torch::Tensor& gathered,
-                           const torch::Tensor& top_k,
-                           const torch::Tensor& top_p,
-                           const torch::Tensor& do_sample,
-                           const torch::Tensor& uniform_rand,
-                           uint64_t rng_seed = 0);
+deepseek_v41_merge_topk_topp_sample(const torch::Tensor& gathered,
+                                    const torch::Tensor& top_k,
+                                    const torch::Tensor& top_p,
+                                    const torch::Tensor& do_sample,
+                                    const torch::Tensor& uniform_rand,
+                                    uint64_t rng_seed = 0);
 
 // Fused sparse speculative rejection verify.
-torch::Tensor v13_sparse_rejection_verify(
+torch::Tensor deepseek_v41_sparse_rejection_verify(
     const torch::Tensor& draft_token_ids,
     const torch::Tensor& sparse_ids,
     const torch::Tensor& sparse_probs,
@@ -436,7 +447,7 @@ torch::Tensor v13_sparse_rejection_verify(
     const torch::Tensor& draft_sparse_probs = torch::Tensor());
 
 // Lossless non-greedy sparse Tree-2B rejection verification.
-torch::Tensor v13_sparse_tree_2b_rejection_verify(
+torch::Tensor deepseek_v41_sparse_tree_2b_rejection_verify(
     const torch::Tensor& draft_token_ids,
     const torch::Tensor& sparse_ids,
     const torch::Tensor& sparse_probs,
@@ -451,79 +462,83 @@ torch::Tensor v13_sparse_tree_2b_rejection_verify(
 
 // Zero-allocation static-output kernels for SampleVerifyGraph
 // (Philox-4x32-10 TP8 RNG) + GPU-resident local-shard penalty table kernels.
-void v13_local_topk_temp_bf16_out(torch::Tensor& local_logits,
-                                  int64_t vocab_offset,
-                                  int64_t k_out,
-                                  const torch::Tensor& temperatures,
-                                  torch::Tensor& packed_out);
-
-void v13_w5_penalty_table_init_slots(torch::Tensor& penalty_table,
-                                     const torch::Tensor& slot_ids,
-                                     const torch::Tensor& init_mask,
-                                     const torch::Tensor& unique_token_ids,
-                                     const torch::Tensor& unique_token_counts,
-                                     const torch::Tensor& unique_token_ids_lens,
-                                     int64_t B,
-                                     int64_t vocab_offset);
-
-void v13_local_penalty_topk_table_bf16_out(torch::Tensor& local_logits,
+void deepseek_v41_local_topk_temp_bf16_out(torch::Tensor& local_logits,
                                            int64_t vocab_offset,
                                            int64_t k_out,
-                                           const torch::Tensor& penalty_table,
-                                           const torch::Tensor& slot_ids_b,
-                                           const torch::Tensor& freq_pen_b,
-                                           const torch::Tensor& pres_pen_b,
-                                           const torch::Tensor& rep_pen_b,
                                            const torch::Tensor& temperatures,
-                                           int64_t B,
-                                           int64_t Q,
                                            torch::Tensor& packed_out);
 
-void v13_w5_penalty_table_update_accepted(torch::Tensor& penalty_table,
-                                          const torch::Tensor& slot_ids_b,
-                                          const torch::Tensor& next_tokens_2d,
-                                          int64_t B,
-                                          int64_t Q,
-                                          int64_t vocab_offset);
+void deepseek_v41_penalty_table_init_slots(
+    torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids,
+    const torch::Tensor& init_mask,
+    const torch::Tensor& unique_token_ids,
+    const torch::Tensor& unique_token_counts,
+    const torch::Tensor& unique_token_ids_lens,
+    int64_t B,
+    int64_t vocab_offset);
 
-void v13_w5_svg_pack_params(const torch::Tensor& top_k_b,
-                            const torch::Tensor& top_p_b,
-                            const torch::Tensor& temps_b,
-                            const torch::Tensor& do_sample_b,
-                            const torch::Tensor& freq_b,
-                            const torch::Tensor& pres_b,
-                            const torch::Tensor& rep_b,
-                            const torch::Tensor& slot_b,
-                            int64_t B,
-                            int64_t Q,
-                            int64_t k_pad,
-                            int64_t pen_max_slots,
-                            uint32_t seed_lo,
-                            uint32_t seed_hi,
-                            uint32_t step_lo,
-                            uint32_t step_hi,
-                            int32_t is_tree_2l,
-                            torch::Tensor& out_top_k,
-                            torch::Tensor& out_top_p,
-                            torch::Tensor& out_temps,
-                            torch::Tensor& out_rng_meta,
-                            torch::Tensor& out_ds_m,
-                            torch::Tensor& out_ds_b,
-                            torch::Tensor& out_freq_b,
-                            torch::Tensor& out_pres_b,
-                            torch::Tensor& out_rep_b,
-                            torch::Tensor& out_slot_b);
+void deepseek_v41_local_penalty_topk_table_bf16_out(
+    torch::Tensor& local_logits,
+    int64_t vocab_offset,
+    int64_t k_out,
+    const torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids_b,
+    const torch::Tensor& freq_pen_b,
+    const torch::Tensor& pres_pen_b,
+    const torch::Tensor& rep_pen_b,
+    const torch::Tensor& temperatures,
+    int64_t B,
+    int64_t Q,
+    torch::Tensor& packed_out);
 
-void v13_merge_topk_topp_sample_philox_out(const torch::Tensor& gathered,
-                                           const torch::Tensor& top_k,
-                                           const torch::Tensor& top_p,
-                                           const torch::Tensor& do_sample,
-                                           const torch::Tensor& rng_meta,
-                                           torch::Tensor& out_next_tokens,
-                                           torch::Tensor& out_sparse_ids,
-                                           torch::Tensor& out_sparse_probs);
+void deepseek_v41_penalty_table_update_accepted(
+    torch::Tensor& penalty_table,
+    const torch::Tensor& slot_ids_b,
+    const torch::Tensor& next_tokens_2d,
+    int64_t B,
+    int64_t Q,
+    int64_t vocab_offset);
 
-void v13_sparse_tree_2b_rejection_verify_philox_out(
+void deepseek_v41_sample_verify_pack_params(const torch::Tensor& top_k_b,
+                                            const torch::Tensor& top_p_b,
+                                            const torch::Tensor& temps_b,
+                                            const torch::Tensor& do_sample_b,
+                                            const torch::Tensor& freq_b,
+                                            const torch::Tensor& pres_b,
+                                            const torch::Tensor& rep_b,
+                                            const torch::Tensor& slot_b,
+                                            int64_t B,
+                                            int64_t Q,
+                                            int64_t k_pad,
+                                            int64_t pen_max_slots,
+                                            uint32_t seed_lo,
+                                            uint32_t seed_hi,
+                                            uint32_t step_lo,
+                                            uint32_t step_hi,
+                                            int32_t is_tree_2l,
+                                            torch::Tensor& out_top_k,
+                                            torch::Tensor& out_top_p,
+                                            torch::Tensor& out_temps,
+                                            torch::Tensor& out_rng_meta,
+                                            torch::Tensor& out_ds_m,
+                                            torch::Tensor& out_ds_b,
+                                            torch::Tensor& out_freq_b,
+                                            torch::Tensor& out_pres_b,
+                                            torch::Tensor& out_rep_b,
+                                            torch::Tensor& out_slot_b);
+
+void deepseek_v41_merge_topk_topp_sample_philox_out(
+    const torch::Tensor& gathered,
+    const torch::Tensor& top_k,
+    const torch::Tensor& top_p,
+    const torch::Tensor& do_sample,
+    const torch::Tensor& rng_meta,
+    torch::Tensor& out_next_tokens,
+    torch::Tensor& out_sparse_ids,
+    torch::Tensor& out_sparse_probs);
+
+void deepseek_v41_sparse_tree_2b_rejection_verify_philox_out(
     const torch::Tensor& draft_token_ids,
     const torch::Tensor& sparse_ids,
     const torch::Tensor& sparse_probs,
@@ -533,9 +548,9 @@ void v13_sparse_tree_2b_rejection_verify_philox_out(
     torch::Tensor& out_next_tokens,
     torch::Tensor& out_branch_b_win);
 
-void v13_apply_tree_2b_emb_copy(torch::Tensor& embeddings_inout,
-                                const torch::Tensor& branch_b_win,
-                                int32_t Q);
+void deepseek_v41_apply_tree_2b_emb_copy(torch::Tensor& embeddings_inout,
+                                         const torch::Tensor& branch_b_win,
+                                         int32_t Q);
 
 std::tuple<torch::Tensor, torch::Tensor> v13_mk_bf16_to_rowwise_fp8_pad16(
     const torch::Tensor& x_bf16);
@@ -554,17 +569,19 @@ std::tuple<torch::Tensor, torch::Tensor>
 v13_mk_grouped_transpose_rowwise_fp8_pad16(const torch::Tensor& low_grouped,
                                            int64_t valid_rows);
 
-torch::Tensor v13_mk_u8_to_bf16_norm_lut(const torch::Tensor& u8_gpu);
+torch::Tensor deepseek_v41_u8_to_bf16_norm_lut(const torch::Tensor& u8_gpu);
 
-torch::Tensor v13_vit_add_bias_rmsnorm_inplace(torch::Tensor& x,
-                                               const torch::Tensor& bias_bf16,
-                                               const torch::Tensor& weight_fp32,
-                                               double eps);
+torch::Tensor deepseek_v41_vit_add_bias_rmsnorm_inplace(
+    torch::Tensor& x,
+    const torch::Tensor& bias_bf16,
+    const torch::Tensor& weight_fp32,
+    double eps);
 
-torch::Tensor v13_mk_vit_add_rmsnorm_inplace(torch::Tensor& x,
-                                             const torch::Tensor& add_bf16,
-                                             const torch::Tensor& weight_fp32,
-                                             double eps);
+torch::Tensor deepseek_v41_vit_add_rmsnorm_inplace(
+    torch::Tensor& x,
+    const torch::Tensor& add_bf16,
+    const torch::Tensor& weight_fp32,
+    double eps);
 
 torch::Tensor v13_w9q_sqmma_qb_rope_m16(const torch::Tensor& qr_bf16,
                                         const torch::Tensor& w_qb_bf16,

@@ -240,7 +240,7 @@ __global__ void __launch_bounds__(1024, 1)
     }
     *reinterpret_cast<Vec8<T>*>(out + out_base + col) = dst;
     if constexpr (WRITE_FP8) {
-      // Match route_value() in deepseek_v41_w4a8.cu (clamp to +/-448 on the
+      // Match route_value() in w4a8.cu (clamp to +/-448 on the
       // rounded BF16 output) instead of scaled_fp8_conversion().
 #pragma unroll
       for (int i = 0; i < kVec; ++i) {

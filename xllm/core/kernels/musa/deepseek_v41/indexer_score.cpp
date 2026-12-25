@@ -2,7 +2,7 @@
 SPDX-License-Identifier: Apache-2.0
 ==============================================================================*/
 
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_indexer_score.h"
+#include "core/kernels/musa/deepseek_v41/indexer_score.h"
 
 #include <glog/logging.h>
 #include <musa_runtime.h>
@@ -14,7 +14,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <limits>
 #include <mutex>
 
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_attention_quant.h"
+#include "core/kernels/musa/deepseek_v41/attention_quant.h"
 #include "core/kernels/musa/musa_aot_config.h"
 #include "core/kernels/musa/musa_aot_kernel.h"
 #include "core/kernels/musa/musa_device_utils.h"

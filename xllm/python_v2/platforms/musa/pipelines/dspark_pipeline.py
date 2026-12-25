@@ -21,7 +21,6 @@ passes those proposals to the target verifier.
 from __future__ import annotations
 
 import array
-import inspect
 from collections.abc import Sequence
 from typing import Protocol, cast
 
@@ -36,6 +35,11 @@ from xllm.python_v2.model_executor.forward_context import get_execution_context
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import DraftProposal, ModelOutput, StageOutput
 from xllm.python_v2.model_executor.runner import RunnerConfig
+from xllm.python_v2.platforms.musa.device_events import (
+    create_device_event,
+    record_device_event,
+    sync_device_event,
+)
 from xllm.python_v2.platforms.musa.models.speculative.deepseek_v41_dspark import DsparkSwaMetadata
 from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
 
@@ -125,41 +129,22 @@ class DsparkDraftStage(nn.Module):
 
     @staticmethod
     def _create_device_event(device: torch.device) -> object | None:
-        backend = getattr(torch, device.type, None)
-        if backend is None:
-            return None
-        event_cls = getattr(backend, "Event", None)
-        if event_cls is None:
-            return None
-        dev_ctx = getattr(backend, "device", None)
-        has_device_arg = "device" in inspect.signature(event_cls).parameters
-        if callable(dev_ctx):
-            with dev_ctx(device):
-                return event_cls(device=device) if has_device_arg else event_cls()
-        return event_cls(device=device) if has_device_arg else event_cls()
+        return create_device_event(device)
 
     @staticmethod
     def _record_device_event(device: torch.device, existing: object | None = None) -> object | None:
         backend = getattr(torch, device.type, None)
         if backend is None:
             return None
-        event = existing if existing is not None else DsparkDraftStage._create_device_event(device)
+        event = existing if existing is not None else create_device_event(device, backend=backend)
         if event is None:
             return None
-        current_stream = getattr(backend, "current_stream", None)
-        if callable(current_stream):
-            event.record(current_stream(device))
-        else:
-            event.record()
+        record_device_event(event, device, backend=backend)
         return event
 
     @staticmethod
     def _sync_device_event(event: object | None) -> None:
-        if event is None:
-            return
-        sync = getattr(event, "synchronize", None)
-        if callable(sync):
-            sync()
+        sync_device_event(event)
 
     def _fill_verify_positions(self, positions: torch.Tensor, batch_size: int, width: int) -> torch.Tensor:
         out_width = width + 1

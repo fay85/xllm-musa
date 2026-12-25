@@ -24,6 +24,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -131,7 +132,29 @@ PyMultimodalExecutor::PyMultimodalExecutor(py::object model,
                             .attr("SupportsMultimodal");
   CHECK(py::isinstance(model_, protocol))
       << "Python VLM requires encode_multimodal and prepare_multimodal_inputs";
-  executor_ = std::make_unique<EncoderExecutor>(max_cache_bytes, single_rank);
+  std::unordered_set<MMKey> no_concat_keys;
+  py::object key_source = py::none();
+  if (py::hasattr(model_, "unconcatenated_input_keys")) {
+    key_source = model_.attr("unconcatenated_input_keys");
+  }
+  if (key_source.is_none() && py::hasattr(model_, "vision_model")) {
+    py::object vision_model = model_.attr("vision_model");
+    if (!vision_model.is_none() &&
+        py::hasattr(vision_model, "unconcatenated_input_keys")) {
+      key_source = vision_model.attr("unconcatenated_input_keys");
+    }
+  }
+  if (!key_source.is_none()) {
+    CHECK(!py::isinstance<py::str>(key_source) &&
+          !py::isinstance<py::bytes>(key_source) &&
+          !py::isinstance<py::dict>(key_source))
+        << "unconcatenated_input_keys must be a sequence or set of key names";
+    for (const py::handle key : key_source) {
+      no_concat_keys.insert(key.cast<std::string>());
+    }
+  }
+  executor_ = std::make_unique<EncoderExecutor>(
+      max_cache_bytes, single_rank, std::move(no_concat_keys));
 }
 
 PyMultimodalExecutor::~PyMultimodalExecutor() { clear_python_object(model_); }

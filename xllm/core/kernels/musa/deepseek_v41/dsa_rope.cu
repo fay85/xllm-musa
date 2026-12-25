@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <limits>
 
-#include "core/kernels/musa/deepseek_v4_dsa_rope.h"
+#include "core/kernels/musa/deepseek_v41/dsa_rope.h"
 #include "core/kernels/musa/musa_fp8_quant_utils.cuh"
 #include "core/kernels/musa/musa_kernel_utils.h"
 

@@ -30,7 +30,7 @@ import torch
 from scripts.logger import logger
 from xllm.python_v2.model_executor.forward_context import ForwardContext, get_forward_context, set_forward_context
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
-from xllm.python_v2.platforms.musa._b4q6_commit import (
+from xllm.python_v2.platforms.musa.deepseek_v41_verify_commit import (
     StagedCompressedLayer,
     StagedSwaLayer,
     UnifiedGraphCommitState,

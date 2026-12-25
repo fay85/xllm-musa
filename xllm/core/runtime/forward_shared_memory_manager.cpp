@@ -548,7 +548,7 @@ inline void write_instance_info(char*& buffer, const InstanceInfo& info) {
 
   write_vector(buffer, info.cluster_ids);
 
-  write_data(buffer, (uint64_t)info.addrs.size());
+  write_data(buffer, static_cast<uint64_t>(info.addrs.size()));
   for (const auto& addr : info.addrs) {
     write_string(buffer, addr);
   }
@@ -663,7 +663,7 @@ inline void write_eplb_info(RawInputSerializeContext& context,
 
 inline void write_swap_blocks(char*& buffer,
                               const std::vector<BlockTransferInfo>& blocks) {
-  write_data(buffer, (uint64_t)blocks.size());
+  write_data(buffer, static_cast<uint64_t>(blocks.size()));
 
   for (const auto& b : blocks) {
     write_data(buffer, b.src_block_id);

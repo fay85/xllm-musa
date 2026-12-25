@@ -972,5 +972,37 @@ TEST(EncoderExecutorTest, PreservesMaskRowsAcrossItemsOfTheSameModality) {
       torch::equal(embeddings, torch::tensor({{1.0f, 2.0f}, {3.0f, 4.0f}})));
 }
 
+TEST(EncoderExecutorTest, ForwardsNoConcatKeysToGatherVisitor) {
+  MMDataItem first = make_item(MMType::IMAGE, 0, torch::tensor({true}), 7);
+  first.add("pixel_values", torch::ones({1, 3, 2, 2}, torch::kBFloat16));
+  first.add("image_grid_thw", torch::tensor({{1, 2, 2}}, torch::kInt64));
+  MMDataItem second = make_item(MMType::IMAGE, 1, torch::tensor({true}), 8);
+  second.add("pixel_values", torch::full({2, 3, 2, 2}, 2.0, torch::kBFloat16));
+  second.add("image_grid_thw", torch::tensor({{1, 2, 4}}, torch::kInt64));
+  auto batch = schedule(MMData(MMType::IMAGE, MMItemVec{first, second}), 0, 2);
+  EncoderExecutor executor(/*max_cache_bytes=*/0,
+                           /*single_rank=*/false,
+                           /*no_concat_keys=*/{"pixel_values"});
+  bool callback_invoked = false;
+  executor.prepare(batch, [&](const ModelInputParams& params) -> MMDict {
+    callback_invoked = true;
+    const auto& inputs = params.multimodal.mm_data;
+    const auto pixels = inputs.get<std::vector<torch::Tensor>>("pixel_values");
+    EXPECT_TRUE(pixels.has_value());
+    if (pixels.has_value()) {
+      EXPECT_EQ(pixels->size(), 2u);
+    }
+    const auto grids = inputs.get<torch::Tensor>("image_grid_thw");
+    EXPECT_TRUE(grids.has_value());
+    if (grids.has_value()) {
+      EXPECT_EQ(grids->size(0), 2);
+    }
+    return {{"image|embedding",
+             std::vector<torch::Tensor>{torch::tensor({{1.0f, 2.0f}}),
+                                        torch::tensor({{3.0f, 4.0f}})}}};
+  });
+  EXPECT_TRUE(callback_invoked);
+}
+
 }  // namespace
 }  // namespace xllm

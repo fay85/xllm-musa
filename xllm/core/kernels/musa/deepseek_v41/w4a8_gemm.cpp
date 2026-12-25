@@ -7,7 +7,6 @@ SPDX-License-Identifier: Apache-2.0
 #include <torch/utils.h>
 
 #include <array>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -16,11 +15,10 @@ SPDX-License-Identifier: Apache-2.0
 #include <unordered_map>
 #include <vector>
 
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_w4a8.h"
+#include "core/kernels/musa/deepseek_v41/w4a8.h"
 #include "core/kernels/musa/musa_aot_config.h"
 #include "core/kernels/musa/musa_device_utils.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
-#include "core/util/env_var.h"
 
 namespace xllm::kernel::musa {
 
@@ -83,18 +81,12 @@ torch::Tensor deepseek_v41_w4a8_masked_gemm(const torch::Tensor& input,
   } else if (is_gate_up) {
     variant_id = (input.size(1) == 32 || input.size(1) >= 96) ? 3 : 2;
   }
-  static const int64_t w7g_small_tile_max_cap = []() {
-    const char* e = std::getenv("XLLM_DSV41_W7G_W4A8_SMALL_TILE_MAX_CAP");
-    return (e && e[0]) ? std::stoll(e) : int64_t{0};
-  }();
-  const bool cap_ok = (small_tile_mode > 0)
-                          ? (input.size(1) >= 32 && input.size(1) <= 768 &&
-                             (input.size(1) % 32) == 0)
-                          : ((input.size(1) == 128 || input.size(1) == 96 ||
-                              input.size(1) == 64 || input.size(1) == 32 ||
-                              input.size(1) == 16) &&
-                             (w7g_small_tile_max_cap <= 0 ||
-                              input.size(1) <= w7g_small_tile_max_cap));
+  const bool cap_ok =
+      (small_tile_mode > 0)
+          ? (input.size(1) >= 32 && input.size(1) <= 768 &&
+             (input.size(1) % 32) == 0)
+          : (input.size(1) == 128 || input.size(1) == 96 ||
+             input.size(1) == 64 || input.size(1) == 32 || input.size(1) == 16);
   const bool use_small_tile =
       allow_small_tile &&
       is_musa_operator_built(aot::kDsv41W4a8MaskedGemmUri) && per_token_scale &&
@@ -372,24 +364,22 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm_swiglu_fp8(
   CHECK_EQ(input.size(0) % alignment, 0);
   CHECK_EQ(input.size(1), weight.size(2) * 2);
   CHECK_GT(down_input_scale, 0.0);
-  constexpr int64_t kMkGu16SmallMaxBound = 1536;
+  constexpr int64_t kRaggedGu16SmallMaxBound = 1536;
   const bool use_dyn = live_m.defined();
   const bool use_gu16_small =
-      use_dyn && alignment == 16 && input.size(0) <= kMkGu16SmallMaxBound;
+      use_dyn && alignment == 16 && input.size(0) <= kRaggedGu16SmallMaxBound;
   const int64_t variant_id = alignment == 32 ? 2 : (use_gu16_small ? 0 : 1);
   torch::DeviceGuard guard(input.device());
   const int64_t base_sm =
       static_cast<int64_t>(get_musa_mp_count(input.device()));
-  static const int64_t w10b_gu16_sm_mult = std::max<int64_t>(
-      1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_GU_16_SM_MULT", 3));
-  constexpr int64_t kW10bRagged16MaxPadded = 1360;
-  static const int64_t w10b_gu32_sm_mult = std::max<int64_t>(
-      1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_GU_32_SM_MULT", 2));
+  constexpr int64_t kRaggedGu16SmMult = 3;
+  constexpr int64_t kRaggedGu32SmMult = 2;
+  constexpr int64_t kRagged16MaxPadded = 1360;
   const int64_t sm_cnt =
       (use_gu16_small ||
-       (use_dyn && alignment == 16 && input.size(0) <= kW10bRagged16MaxPadded))
-          ? (base_sm * w10b_gu16_sm_mult)
-          : ((use_dyn && alignment == 32) ? (base_sm * w10b_gu32_sm_mult)
+       (use_dyn && alignment == 16 && input.size(0) <= kRagged16MaxPadded))
+          ? (base_sm * kRaggedGu16SmMult)
+          : ((use_dyn && alignment == 32) ? (base_sm * kRaggedGu32SmMult)
                                           : base_sm);
   torch::Tensor out;
   if (out_buf.defined()) {
@@ -444,16 +434,12 @@ torch::Tensor deepseek_v41_ragged_s4fp8_gemm(const torch::Tensor& input,
     torch::DeviceGuard guard(input.device());
     const int64_t base_sm =
         static_cast<int64_t>(get_musa_mp_count(input.device()));
-    static const int64_t w10b_dn16_sm_mult = std::max<int64_t>(
-        1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_DN_16_SM_MULT", 2));
-    constexpr int64_t kW10bRagged16MaxPadded = 1360;
-    static const int64_t w10b_dn32_sm_mult = std::max<int64_t>(
-        1, util::get_int_env("XLLM_DSV41_W10B_RAGGED_DN_32_SM_MULT", 1));
+    constexpr int64_t kRaggedDn16SmMult = 2;
+    constexpr int64_t kRagged16MaxPadded = 1360;
     const int64_t sm_cnt =
-        (use_dyn && alignment == 16 && input.size(0) <= kW10bRagged16MaxPadded)
-            ? (base_sm * w10b_dn16_sm_mult)
-            : ((use_dyn && alignment == 32) ? (base_sm * w10b_dn32_sm_mult)
-                                            : base_sm);
+        (use_dyn && alignment == 16 && input.size(0) <= kRagged16MaxPadded)
+            ? (base_sm * kRaggedDn16SmMult)
+            : base_sm;
     torch::Tensor out;
     if (out_buf.defined()) {
       CHECK_EQ(out_buf.device(), input.device());

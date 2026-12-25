@@ -27,8 +27,8 @@ limitations under the License.
 #include <tuple>
 #include <utility>
 
-#include "core/kernels/musa/deepseek_v41/v13_musa_common.cuh"
-#include "core/kernels/musa/deepseek_v41/v13_musa_kernels.h"
+#include "core/kernels/musa/deepseek_v41/kernel_common.cuh"
+#include "core/kernels/musa/deepseek_v41/kernels.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 
 namespace xllm::kernel::musa {

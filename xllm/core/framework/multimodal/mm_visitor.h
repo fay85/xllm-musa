@@ -103,7 +103,9 @@ class MMTokenNumVisitor final : public MMDataItem::IVisitor {
 
 class EncoderInputGatherVisitor : public MMDataItem::IVisitor {
  public:
-  EncoderInputGatherVisitor() = default;
+  explicit EncoderInputGatherVisitor(
+      std::unordered_set<MMKey> no_concat_keys = {})
+      : no_concat_keys_(std::move(no_concat_keys)) {}
 
   bool visit(MMDataItem& item) override;
   bool finish(MMBatchData& mm_data);
@@ -111,6 +113,9 @@ class EncoderInputGatherVisitor : public MMDataItem::IVisitor {
  public:
   std::unordered_map<MMKey, std::vector<torch::Tensor>> datas_;
   std::string filter_prefix_ = "embedding";
+
+ private:
+  std::unordered_set<MMKey> no_concat_keys_;
 };
 
 class EncoderCache;

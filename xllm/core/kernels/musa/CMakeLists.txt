@@ -114,25 +114,24 @@ set(_TORCH_MUSA_KERNEL_HDRS
   musa_tvmffi_stream.h
   musa_aot_kernel.h
   musa_fp8_quant_utils.cuh
-  musa_dsv4_ops_api.h
-  deepseek_v4x_ops_api.h
-  deepseek_v4_dsa_rope.h
+  deepseek_v41/ops_api.h
+  deepseek_v41/dsa_rope.h
   dsv41_collective_common.cuh
   dsv41_ar_mhc_kernels.cuh
   dsv41_w4a8_ar_mhc_kernels.cuh
   dsv41_custom_all_reduce.cuh
-  deepseek_v41/deepseek_v41_attention_quant.h
-  deepseek_v41/deepseek_v41_engram_gate.h
-  deepseek_v41/deepseek_v41_engram_gather.h
-  deepseek_v41/deepseek_v41_indexer_score.h
-  deepseek_v41/deepseek_v41_indexer_topk.h
-  deepseek_v41/deepseek_v41_paged_index.h
-  deepseek_v41/deepseek_v41_pair_pool.h
-  deepseek_v41/deepseek_v41_sparse_attention.h
-  deepseek_v41/deepseek_v41_swa_decode_read.h
-  deepseek_v41/deepseek_v41_w4a8.h
-  deepseek_v41/v13_musa_common.cuh
-  deepseek_v41/v13_musa_kernels.h
+  deepseek_v41/attention_quant.h
+  deepseek_v41/engram_gate.h
+  deepseek_v41/engram_gather.h
+  deepseek_v41/indexer_score.h
+  deepseek_v41/indexer_topk.h
+  deepseek_v41/paged_index.h
+  deepseek_v41/pair_pool.h
+  deepseek_v41/sparse_attention.h
+  deepseek_v41/swa_decode_read.h
+  deepseek_v41/w4a8.h
+  deepseek_v41/kernel_common.cuh
+  deepseek_v41/kernels.h
   gdn_ops.h
   skinny_gemm.cuh
   musa_device_utils.h
@@ -202,29 +201,29 @@ set(_TORCH_MUSA_KERNEL_SRCS
   # Mate FFI helpers
   musa_tvmffi_stream.cpp
   musa_aot_kernel.cpp
-  deepseek_v4_dsa_cache_ops.cu
-  deepseek_v4_dsa_rope.cu
-  deepseek_v4_gate_bf16_fp32.cpp
-  deepseek_v4_wo_a_m1.cu
-  deepseek_v41/deepseek_v41_attention_quant.cu
-  deepseek_v41/deepseek_v41_engram_gate.cu
-  deepseek_v41/deepseek_v41_engram_gather.cpp
-  deepseek_v41/deepseek_v41_fp4.cu
-  deepseek_v41/deepseek_v41_gate_topk.cu
-  deepseek_v41/deepseek_v41_indexer_score.cpp
-  deepseek_v41/deepseek_v41_indexer_topk.cu
-  deepseek_v41/deepseek_v41_paged_index.cu
-  deepseek_v41/deepseek_v41_pair_pool.cu
-  deepseek_v41/deepseek_v41_sparse_attention.cpp
-  deepseek_v41/deepseek_v41_swa_decode_read.cu
-  deepseek_v41/deepseek_v41_w4a8.cu
-  deepseek_v41/deepseek_v41_w4a8_gemm.cpp
-  deepseek_v41/v13_commit_engram_kernels.cu
-  deepseek_v41/v13_dspark_kernels.cu
-  deepseek_v41/v13_mhc_kernels.cu
-  deepseek_v41/v13_sampling_kernels.cu
-  deepseek_v41/v13_vit_rope_indexer_kernels.cu
-  deepseek_v41/v13_wmma_gemm_kernels.cu
+  deepseek_v41/dsa_cache_ops.cu
+  deepseek_v41/dsa_rope.cu
+  deepseek_v41/gate_bf16_fp32.cpp
+  deepseek_v41/shared_swiglu.cu
+  deepseek_v41/attention_quant.cu
+  deepseek_v41/engram_gate.cu
+  deepseek_v41/engram_gather.cpp
+  deepseek_v41/fp4.cu
+  deepseek_v41/gate_topk.cu
+  deepseek_v41/indexer_score.cpp
+  deepseek_v41/indexer_topk.cu
+  deepseek_v41/paged_index.cu
+  deepseek_v41/pair_pool.cu
+  deepseek_v41/sparse_attention.cpp
+  deepseek_v41/swa_decode_read.cu
+  deepseek_v41/w4a8.cu
+  deepseek_v41/w4a8_gemm.cpp
+  deepseek_v41/commit_engram.cu
+  deepseek_v41/dspark.cu
+  deepseek_v41/mhc.cu
+  deepseek_v41/sampling.cu
+  deepseek_v41/vit_rope_indexer.cu
+  deepseek_v41/wmma_gemm.cu
   llm_decode_metadata_update.cu
   random_sample.cu
   rejection_sample.cu

@@ -13,9 +13,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 
-#include "core/kernels/musa/deepseek_v41/deepseek_v41_engram_gate.h"
+#include "core/kernels/musa/deepseek_v41/engram_gate.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 
 namespace xllm::kernel::musa {
@@ -100,7 +99,7 @@ __global__ void engram_gate_kernel(const Scalar* input,
   }
 }
 
-// Wave 6L: Vectorized 4x BF16 Engram gate eliminating redundant input re-reads
+// Vectorized 4x BF16 Engram gate eliminating redundant input re-reads
 // while preserving bit-exact FP32 reduction order.
 template <typename Weight>
 __global__ void __launch_bounds__(256)
@@ -255,11 +254,7 @@ torch::Tensor deepseek_v41_engram_gate(
   if (input.size(0) == 0) {
     return output;
   }
-  static const bool w6l_vec_engram = []() {
-    const char* env = std::getenv("XLLM_DSV41_W6L_VEC_ENGRAM_GATE");
-    return !(env != nullptr && env[0] == '0');
-  }();
-  if (w6l_vec_engram && input.scalar_type() == torch::kBFloat16 &&
+  if (input.scalar_type() == torch::kBFloat16 &&
       (reinterpret_cast<uintptr_t>(input.data_ptr()) % 8) == 0 &&
       (reinterpret_cast<uintptr_t>(kv.data_ptr()) % 8) == 0 &&
       (reinterpret_cast<uintptr_t>(output.data_ptr()) % 8) == 0) {

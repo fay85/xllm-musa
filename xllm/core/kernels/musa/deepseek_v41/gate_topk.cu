@@ -21,7 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 
-#include "core/kernels/musa/musa_dsv4_ops_api.h"
+#include "core/kernels/musa/deepseek_v41/ops_api.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
 #include "core/util/env_var.h"
 

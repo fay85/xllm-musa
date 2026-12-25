@@ -19,8 +19,8 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "core/kernels/musa/deepseek_v41/ops_api.h"
 #include "core/kernels/musa/musa_kernel_utils.h"
-#include "core/kernels/musa/musa_ops_api.h"
 
 namespace xllm::kernel::musa {
 namespace {

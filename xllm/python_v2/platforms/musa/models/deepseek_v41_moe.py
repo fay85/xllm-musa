@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 
 from scripts.logger import logger
-from xllm.python_v2.platforms.musa._b4q6_replay import (
+from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import (
     fused_w4a8_combine_ar_mhc,
     reduce_moe_ep,
 )
