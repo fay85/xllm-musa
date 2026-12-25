@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/runtime/vlm_worker_impl.h"
+#include "core/util/utils.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "tests/core/forked_rank_session.h"
@@ -66,7 +67,33 @@ class SamplingVlm final : public CausalVLM {
   }
   torch::Tensor logits(const torch::Tensor& hidden,
                        const torch::Tensor& selected) override {
+    ++logits_calls_;
     return hidden.index_select(/*dim=*/0, selected);
+  }
+  torch::Tensor logits(const torch::Tensor& hidden,
+                       const torch::Tensor& selected,
+                       torch::Tensor& out_hidden) override {
+    ++logits_calls_;
+    out_hidden = hidden.index_select(/*dim=*/0, selected);
+    return out_hidden;
+  }
+  bool fast_topk_sample(const torch::Tensor& hidden_states,
+                        const torch::Tensor& selected_idxes,
+                        const SamplingParameters& /*sampling_params*/,
+                        int64_t /*max_top_k*/,
+                        torch::Tensor& out_hidden,
+                        torch::Tensor& out_next_tokens,
+                        torch::Tensor& /*out_sparse_ids*/,
+                        torch::Tensor& /*out_sparse_probs*/) override {
+    ++fast_topk_sample_calls_;
+    out_hidden = selected_idxes.defined()
+                     ? hidden_states.index_select(/*dim=*/0, selected_idxes)
+                     : hidden_states;
+    out_next_tokens = torch::zeros({out_hidden.size(0)},
+                                   torch::TensorOptions()
+                                       .device(hidden_states.device())
+                                       .dtype(torch::kInt64));
+    return true;
   }
   void load_model(std::unique_ptr<ModelLoader> /*loader*/) override {}
   void prepare_expert_weight(
@@ -76,24 +103,36 @@ class SamplingVlm final : public CausalVLM {
   torch::Device device() const override { return options_.device(); }
   const torch::TensorOptions& options() const override { return options_; }
   const torch::Tensor& last_tokens() const { return last_tokens_; }
+  int64_t logits_calls() const { return logits_calls_; }
+  int64_t fast_topk_sample_calls() const { return fast_topk_sample_calls_; }
 
  private:
   torch::TensorOptions options_;
   torch::Tensor last_tokens_;
+  int64_t logits_calls_ = 0;
+  int64_t fast_topk_sample_calls_ = 0;
 };
 
 class SamplingVlmWorker final : public VLMWorkerImpl {
  public:
   SamplingVlmWorker(const ParallelArgs& parallel,
                     const torch::Device& device,
-                    const runtime::Options& options)
+                    const runtime::Options& options,
+                    const ModelArgs& model_args = ModelArgs())
       : VLMWorkerImpl(parallel, device, options) {
     dtype_ = torch::kFloat32;
     model_ = std::make_unique<SamplingVlm>(device);
     context_ =
-        ModelContext(parallel, ModelArgs(), QuantArgs(), model_->options());
+        ModelContext(parallel, model_args, QuantArgs(), model_->options());
     model_executor_ = std::make_unique<Executor>(
         model_.get(), context_.get_model_args(), device, options);
+  }
+
+  int64_t logits_calls() const {
+    return static_cast<const SamplingVlm&>(*model_).logits_calls();
+  }
+  int64_t fast_topk_sample_calls() const {
+    return static_cast<const SamplingVlm&>(*model_).fast_topk_sample_calls();
   }
 
   using VLMWorkerImpl::step_for_schedule_overlap;
@@ -271,6 +310,54 @@ TEST(VlmWorkerSamplingTest, GreedyOverlapAndNonOverlapNeedNoSamplingGroups) {
           return int32_t{0};
         }}});
   test::expect_rank_result(session.run("no_consensus"));
+  test::expect_rank_result(session.close());
+}
+
+TEST(VlmWorkerSamplingTest,
+     DsparkRandomSmallTopKStillUsesFastTopKSampleOnMusa) {
+  if (!Platform::is_musa()) {
+    GTEST_SKIP() << "MUSA-only fast_topk_sample routing test";
+  }
+  test::ForkedRankSession session(
+      /*ranks=*/1,
+      /*port=*/0,
+      {{"dspark_fast_topk", [](int32_t /*rank*/, int32_t /*unused*/) {
+          if (Platform::device_count() == 0) {
+            return int32_t{77};
+          }
+          Device device(/*device_index=*/0);
+          device.set_device();
+          ExecutionConfig::get_instance().enable_graph(false);
+          LoadConfig::get_instance().enable_manual_loader(false);
+          ModelConfig::get_instance().model_impl("native");
+          ParallelArgs parallel(/*rank=*/0, /*world_size=*/1, nullptr);
+          ModelArgs args;
+          args.model_type(std::string(util::kDeepseekV41ModelType));
+          runtime::Options options;
+          options.backend("vlm")
+              .enable_graph(false)
+              .enable_schedule_overlap(false)
+              .enable_speculative_decode(true)
+              .speculative_algorithm("DSpark")
+              .num_speculative_tokens(1);
+          SamplingVlmWorker worker(parallel, device, options, args);
+          ForwardInput input = make_input(device);
+          input.sampling_params.sampling_mode = SamplingMode::RANDOM;
+          input.sampling_params.do_sample.fill_(true);
+          input.sampling_params.top_k = torch::full(
+              {kBatchSize},
+              8,
+              torch::TensorOptions().device(device).dtype(torch::kInt64));
+          input.sampling_params.all_valid_small_topk = true;
+          input.sampling_params.max_top_k = 8;
+          const auto output = worker.step(input);
+          CHECK(output.has_value());
+          CHECK(output->sample_output.next_tokens.defined());
+          CHECK_EQ(worker.fast_topk_sample_calls(), 1);
+          CHECK_EQ(worker.logits_calls(), 0);
+          return int32_t{0};
+        }}});
+  test::expect_rank_result(session.run("dspark_fast_topk"));
   test::expect_rank_result(session.close());
 }
 

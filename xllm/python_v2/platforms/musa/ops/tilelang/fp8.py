@@ -21,6 +21,27 @@ import torch
 _SQMMA_MAX_AVG_ASSIGNMENTS_PER_EXPERT = 6
 
 
+@lru_cache(maxsize=64)
+def _is_mp31_device_index(device_index: int) -> bool:
+    musa_mod = getattr(torch, "musa", None)
+    get_cap = getattr(musa_mod, "get_device_capability", None)
+    if not callable(get_cap):
+        return False
+    return tuple(get_cap(device_index)) == (3, 1)
+
+
+def is_mp31_device(device: torch.device) -> bool:
+    """Return True iff `device` is an MP31 (compute capability 3.1) MUSA GPU."""
+    if device.type != "musa":
+        return False
+    idx = device.index
+    if idx is None:
+        musa_mod = getattr(torch, "musa", None)
+        current_device = getattr(musa_mod, "current_device", None)
+        idx = int(current_device()) if callable(current_device) else 0
+    return _is_mp31_device_index(idx)
+
+
 @lru_cache(maxsize=32)
 def _quantize_kernel(hidden_size: int, is_swiglu: bool = False, vector_width: int = 4) -> object:
     import tilelang
@@ -120,6 +141,10 @@ def _can_use_fp8_skinny_gemm(
     k_blocks = k // 128
     return (
         quantized.device.type == "musa"
+        and weight.device == quantized.device
+        and scales.device == quantized.device
+        and weight_scales.device == quantized.device
+        and output.device == quantized.device
         and quantized.dtype == torch.float8_e4m3fn
         and weight.dtype == torch.float8_e4m3fn
         and scales.dtype == torch.float32
@@ -139,6 +164,8 @@ def _can_use_fp8_skinny_gemm(
         and output.is_contiguous()
         and quantized.data_ptr() % 16 == 0
         and weight.data_ptr() % 16 == 0
+        and is_mp31_device(quantized.device)
+        and getattr(torch.ops.xllm_ops, "fp8_skinny_gemm", None) is not None
     )
 
 
@@ -183,6 +210,7 @@ def fp8_linear_quantized(
     weight_scales: torch.Tensor,
     *,
     output: torch.Tensor | None = None,
+    allow_block_gemm_nt: bool = True,
 ) -> torch.Tensor:
     """Consume already quantized row groups using Skinny FP8 or MATE GEMM."""
     from mate.deep_gemm import fp8_gemm_nt
@@ -192,7 +220,7 @@ def fp8_linear_quantized(
     if _can_use_fp8_skinny_gemm(quantized, scales, weight, weight_scales, output):
         torch.ops.xllm_ops.fp8_skinny_gemm(quantized, weight, scales, weight_scales, output)
         return output
-    if _can_use_fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output):
+    if allow_block_gemm_nt and _can_use_fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output):
         torch.ops.xllm_ops.fp8_block_gemm_nt(quantized, scales, weight, weight_scales, output)
         return output
     fp8_gemm_nt((quantized, scales), (weight, weight_scales), output, backend="mudnn")
@@ -200,11 +228,23 @@ def fp8_linear_quantized(
 
 
 def fp8_linear(
-    x: torch.Tensor, weight: torch.Tensor, weight_scales: torch.Tensor, *, output: torch.Tensor | None = None
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    *,
+    output: torch.Tensor | None = None,
+    allow_block_gemm_nt: bool = True,
 ) -> torch.Tensor:
     """Execute FP8 x FP8 GEMM, without materializing a BF16 weight matrix."""
     quantized, scales = quantize_fp8(x.reshape(-1, x.shape[-1]))
-    output = fp8_linear_quantized(quantized, scales, weight, weight_scales, output=output)
+    output = fp8_linear_quantized(
+        quantized,
+        scales,
+        weight,
+        weight_scales,
+        output=output,
+        allow_block_gemm_nt=allow_block_gemm_nt,
+    )
     return output.view(*x.shape[:-1], weight.shape[0])
 
 

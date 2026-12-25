@@ -35,6 +35,10 @@ def _has_musa() -> bool:
     return hasattr(torch, "musa") and torch.musa.is_available()
 
 
+def _has_mp31_musa() -> bool:
+    return _has_musa() and tuple(torch.musa.get_device_capability()) == (3, 1)
+
+
 def test_python_v2_musa_has_no_legacy_xllm_python_imports() -> None:
     musa_root = Path(__file__).resolve().parents[2] / "xllm" / "python_v2" / "platforms" / "musa"
     offenders: list[str] = []
@@ -2348,3 +2352,875 @@ def test_gdn_verify_swap_hazard_bounds_and_aot_recipes() -> None:
                 linear_state_write_ids_host_values=(2, 1, 0, 0),
             ),
         )
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_target_lm_head_exact_bf16_on_rescore_counterexample() -> None:
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import quantize_weight_block_fp8
+    from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
+
+    device = torch.device("musa")
+    hidden = torch.zeros(1, 5120, dtype=torch.bfloat16, device=device)
+    hidden[0, 0] = 1.0
+    weight = torch.zeros(256, 5120, dtype=torch.bfloat16, device=device)
+    weight[0, 0] = 1.0234375
+    weight[1:8, 0] = 1.015625
+    weight[128, 0] = 1.0
+    weight[10, 1] = 1.046875
+    weight[129, 1] = 1.03125
+
+    # Sanity check: the reviewer's counterexample triggers an inversion under raw FP8.
+    w_fp8, w_scale = quantize_weight_block_fp8(weight)
+    raw_fp8 = w_fp8[:, 0].float() * w_scale[:, 0].repeat_interleave(128)
+    assert raw_fp8[0].item() == raw_fp8[7].item()
+    assert raw_fp8[128].item() > weight[0, 0].float().item()
+
+    # Exact BF16 target LM head selects token 0, never token 128.
+    model = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": 5120,
+            "intermediate_size": 5120,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 256,
+            "layer_types": ["full_attention"],
+            "weight_quant_method": "fp8",
+        }
+    )
+    model.lm_head = ColumnParallelLinear(5120, 256, 1, gather_output=True, dtype=torch.bfloat16, device=device)
+    with torch.no_grad():
+        model.lm_head.weight.copy_(weight)
+        model.lm_head.weight.data = prepare_column_parallel_weight(model.lm_head.weight.data)
+
+    logits = model.compute_logits(hidden, None)
+    assert logits.argmax(dim=-1).item() == 0
+    assert model.tp_greedy_tokens(hidden).item() == 0
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_row_argmax_and_greedy_spec_accept() -> None:
+    torch.manual_seed(7)
+    device = torch.device("musa")
+    row_argmax = torch.ops.xllm_ops.row_argmax
+    row_argmax_with_values = torch.ops.xllm_ops.row_argmax_with_values
+    greedy_spec_accept = torch.ops.xllm_ops.greedy_spec_accept
+
+    for cols in (16384, 124160):
+        logits = torch.randn(8, cols, dtype=torch.bfloat16, device=device)
+        # Tie-breaking: lower index must win.
+        logits[1].fill_(0.0)
+        logits[1, 100] = 5.0
+        logits[1, 5000] = 5.0
+        # NaN ranks above finite values; lower NaN index wins.
+        logits[2, 200] = float("nan")
+        logits[2, 9000] = float("nan")
+        logits[3].fill_(float("-inf"))
+        logits[3, cols - 1] = 1.0
+
+        expected_idx = logits.argmax(dim=-1)
+        got_idx = row_argmax(logits)
+        torch.testing.assert_close(got_idx, expected_idx)
+
+        assert got_idx[1].item() == 100
+        assert got_idx[2].item() == 200
+        assert got_idx[3].item() == cols - 1
+
+        got_vals, got_idx2 = row_argmax_with_values(logits)
+        torch.testing.assert_close(got_idx2, got_idx)
+        finite_rows = torch.tensor([0, 1, 3, 4, 5, 6, 7], device=device)
+        torch.testing.assert_close(
+            got_vals.index_select(0, finite_rows),
+            logits.index_select(0, finite_rows).max(dim=-1).values.float(),
+            rtol=0,
+            atol=0,
+        )
+        assert torch.isnan(got_vals[2]).item()
+
+        col_ids = torch.arange(cols, dtype=torch.int64, device=device) * 2 + 1
+        mapped_idx = row_argmax(logits, col_ids)
+        torch.testing.assert_close(mapped_idx, col_ids.index_select(0, got_idx))
+
+    target_ids = torch.tensor(
+        [[10, 20, 30, 40], [1, 2, 3, 4], [7, 8, 9, 10], [5, 6, 7, 8]],
+        dtype=torch.int64,
+        device=device,
+    )
+    for draft_dtype in (torch.int32, torch.int64):
+        draft_ids = torch.tensor(
+            [[10, 20, 30], [1, 99, 3], [0, 8, 9], [5, 6, 0]],
+            dtype=draft_dtype,
+            device=device,
+        )
+        expected = torch.tensor(
+            [[10, 20, 30, 40], [1, 2, -1, -1], [7, -1, -1, -1], [5, 6, 7, -1]],
+            dtype=torch.int64,
+            device=device,
+        )
+        got = greedy_spec_accept(target_ids.reshape(-1), draft_ids)
+        torch.testing.assert_close(got, expected)
+
+    from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+
+    big_logits = torch.empty((65536, 16384), dtype=torch.bfloat16, device=device)
+    assert not distributed._can_use_row_argmax(big_logits)
+    del big_logits
+    _assert_check_aborts(
+        "x = torch.empty((65536, 16384), dtype=torch.bfloat16, device='musa:0')\ntorch.ops.xllm_ops.row_argmax(x)\n"
+    )
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_tp2_ipc_ops_validation() -> None:
+    """Verify TP2 IPC ops validate output dtype, pointer tables, and non-null alignment."""
+    setup = (
+        "dev = torch.device('musa', 0)\n"
+        "good_ptrs = torch.full((8,), 128, dtype=torch.int64, device='cpu')\n"
+        "inp = torch.zeros((2, 16), dtype=torch.bfloat16, device=dev)\n"
+        "out = torch.zeros((2, 32), dtype=torch.bfloat16, device=dev)\n"
+        "out_u8 = torch.zeros((2, 32), dtype=torch.uint8, device=dev)\n"
+        "lv = torch.zeros((2,), dtype=torch.float32, device=dev)\n"
+        "li = torch.zeros((2,), dtype=torch.int64, device=dev)\n"
+        "gi = torch.zeros((2,), dtype=torch.int64, device=dev)\n"
+    )
+    # tp_ipc_all_gather_last_dim: mismatched output dtype
+    _assert_check_aborts(
+        setup + "torch.ops.xllm_ops.tp_ipc_all_gather_last_dim(good_ptrs, good_ptrs, inp, out_u8, 0, 2, 1024)\n"
+    )
+    # tp_ipc_all_gather_last_dim: invalid pointer tables & null/unaligned peer pointers
+    for expr in (
+        "good_ptrs.to(dev), good_ptrs",
+        "torch.full((8,), 128, dtype=torch.int32), good_ptrs",
+        "torch.full((2,), 128, dtype=torch.int64), good_ptrs",
+        "torch.full((16,), 128, dtype=torch.int64)[::2], good_ptrs",
+        "torch.zeros((8,), dtype=torch.int64), good_ptrs",
+        "good_ptrs, torch.full((8,), 16, dtype=torch.int64)",
+        "torch.full((8,), 8, dtype=torch.int64), good_ptrs",
+    ):
+        _assert_check_aborts(setup + f"torch.ops.xllm_ops.tp_ipc_all_gather_last_dim({expr}, inp, out, 0, 2, 1024)\n")
+    # tp_ipc_argmax_reduce: invalid pointer tables & null/unaligned peer pointers
+    for expr in (
+        "good_ptrs.to(dev), good_ptrs",
+        "torch.full((8,), 128, dtype=torch.int32), good_ptrs",
+        "torch.full((2,), 128, dtype=torch.int64), good_ptrs",
+        "torch.full((16,), 128, dtype=torch.int64)[::2], good_ptrs",
+        "torch.zeros((8,), dtype=torch.int64), good_ptrs",
+        "good_ptrs, torch.full((8,), 16, dtype=torch.int64)",
+        "torch.full((8,), 8, dtype=torch.int64), good_ptrs",
+    ):
+        _assert_check_aborts(setup + f"torch.ops.xllm_ops.tp_ipc_argmax_reduce({expr}, lv, li, gi, 16, 0, 2)\n")
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_fp8_draft_lm_head() -> None:
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
+
+    torch.manual_seed(123)
+    device = torch.device("musa")
+    hidden_dim = 5120
+    local_vocab = 2048
+    weight = torch.randn(local_vocab, hidden_dim, dtype=torch.bfloat16, device=device) * 0.02
+    draft_head = MusaFP8DraftLMHead.from_bf16_weight(weight, tp_size=1)
+
+    empty_h = torch.empty((0, hidden_dim), dtype=torch.bfloat16, device=device)
+    assert draft_head.greedy_tokens(empty_h).shape == (0,)
+
+    hidden = torch.randn(32, hidden_dim, dtype=torch.bfloat16, device=device)
+    ref_logits = torch.nn.functional.linear(hidden, weight)
+    draft_tokens = draft_head.greedy_tokens(hidden)
+    assert draft_tokens.shape == (32,)
+    assert draft_tokens.dtype == torch.int64
+    draft_match = (draft_tokens == ref_logits.argmax(dim=-1)).float().mean().item()
+    assert draft_match >= 0.9, f"FP8 draft LM head greedy match rate too low: {draft_match}"
+
+    global_ids = torch.arange(local_vocab, dtype=torch.int64, device=device) * 3 + 5
+    mapped_head = MusaFP8DraftLMHead.from_bf16_weight(weight, tp_size=1, global_ids=global_ids)
+    torch.testing.assert_close(mapped_head.greedy_tokens(hidden), global_ids.index_select(0, draft_tokens))
+
+    # Option A: BF16 Qwen3.5 MTP models also auto-enable full-vocab FP8 draft LM head on MUSA.
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+
+    draft_bf16 = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+    torch.nn.Module.__init__(draft_bf16)
+    draft_bf16.device = device
+    draft_bf16.cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": hidden_dim,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": local_vocab,
+            "tp_size": 1,
+            "layer_types": ["full_attention"],
+            "weight_quant_method": "",
+        }
+    )
+    auto_head = draft_bf16._maybe_build_fp8_draft_lm_head(weight)
+    if _has_mp31_musa():
+        assert isinstance(auto_head, MusaFP8DraftLMHead)
+        assert auto_head.global_ids is None
+    else:
+        assert auto_head is None
+
+
+def test_qwen3_5_mtp_share_lm_head_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+    from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
+
+    vocab, hidden, tp_size = 256, 128, 2
+    local_vocab = vocab // tp_size
+
+    def _make_weight(peak_token: int) -> torch.Tensor:
+        w = torch.zeros(vocab, hidden, dtype=torch.bfloat16)
+        w[peak_token, 0] = 5.0
+        return w
+
+    def _make_state(source_kind: str, weight: torch.Tensor) -> list[dict[str, torch.Tensor]]:
+        state = {
+            "mtp.fc.weight": torch.zeros(hidden, 2 * hidden, dtype=torch.bfloat16),
+            "embed_tokens.weight": _make_weight(3),
+        }
+        if source_kind == "mtp.lm_head.weight":
+            state["mtp.lm_head.weight"] = weight
+        elif source_kind == "lm_head.weight":
+            state["lm_head.weight"] = weight
+        elif source_kind == "embed_tokens.weight":
+            state["embed_tokens.weight"] = weight
+        else:
+            raise AssertionError(source_kind)
+        return [state]
+
+    def _make_draft(*, tie_word_embeddings: bool = True, lm_head_present: bool = True) -> Qwen3_5MtpForCausalLM:
+        draft = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+        torch.nn.Module.__init__(draft)
+        draft.device = torch.device("cpu")
+        draft.dtype = torch.bfloat16
+        draft.cfg = Qwen3_5Config.from_dict(
+            {
+                "hidden_size": hidden,
+                "intermediate_size": 256,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": vocab,
+                "tp_size": tp_size,
+                "tp_rank": 0,
+                "tie_word_embeddings": tie_word_embeddings,
+                "layer_types": ["full_attention"],
+                "weight_quant_method": "fp8",
+            }
+        )
+        draft.model = SimpleNamespace(load_weights=lambda _: None)
+        draft.lm_head = (
+            ColumnParallelLinear(
+                hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=draft.device
+            )
+            if lm_head_present
+            else None
+        )
+        draft._fp8_draft_lm_head = None
+        return draft
+
+    def _make_target(weight_full: torch.Tensor, *, tp_size_override: int = tp_size, cfg_present: bool = True):
+        head = ColumnParallelLinear(
+            hidden, local_vocab, tp_size_override, gather_output=True, dtype=torch.bfloat16, device=torch.device("cpu")
+        )
+        head.weight.data = prepare_column_parallel_weight(weight_full.narrow(0, 0, local_vocab).clone())
+        cfg = SimpleNamespace(tp_size=tp_size_override, weight_quant_method="fp8") if cfg_present else None
+        return SimpleNamespace(get_lm_head=lambda: head, cfg=cfg), head
+
+    draft_weight = _make_weight(7)
+    target_weight = _make_weight(11)
+    target, target_head = _make_target(target_weight)
+
+    # 1. Real load_weights -> share_lm_head across all 3 independent sources preserves Draft argmax (token 7).
+    for source_kind in ("mtp.lm_head.weight", "lm_head.weight", "embed_tokens.weight"):
+        draft = _make_draft(tie_word_embeddings=True)
+        draft.load_weights(_make_state(source_kind, draft_weight))
+        orig_head = draft.lm_head
+        draft.share_lm_head(target)
+        assert draft.lm_head is orig_head, f"{source_kind} was overwritten by Target"
+        assert draft.lm_head.weight[:, 0].argmax().item() == 7
+        assert target_head.weight[:, 0].argmax().item() == 11
+
+    # 2. Same-source weight (equal to Target) deduplicates lm_head and reuses existing FP8 head;
+    #    reloading an independent Draft afterwards MUST unalias and NOT mutate Target's weight.
+    for source_kind in ("lm_head.weight", "embed_tokens.weight"):
+        draft = _make_draft(tie_word_embeddings=True)
+        built_fp8 = SimpleNamespace(tag=f"fp8_{source_kind}")
+        build_calls: list[int] = []
+
+        def _build(_w: torch.Tensor, *, _sentinel=built_fp8, _calls=build_calls):
+            _calls.append(1)
+            return _sentinel
+
+        monkeypatch.setattr(draft, "_maybe_build_fp8_draft_lm_head", _build)
+        draft.load_weights(_make_state(source_kind, target_weight))
+        assert len(build_calls) == 1
+        draft.share_lm_head(target)
+        assert draft.lm_head is target_head
+        assert draft._fp8_draft_lm_head is built_fp8
+        assert len(build_calls) == 1  # reused without rebuilding
+
+        # Calling share_lm_head again with the same aliased source is idempotent.
+        draft.share_lm_head(target)
+        assert len(build_calls) == 1
+
+        # Reloading an independent Draft must unalias and keep Target intact.
+        draft.load_weights(_make_state("mtp.lm_head.weight", draft_weight))
+        assert draft.lm_head is not target_head
+        assert draft.lm_head.weight[:, 0].argmax().item() == 7
+        assert target_head.weight[:, 0].argmax().item() == 11
+
+    # 3. Missing Draft lm_head (None) accepts valid Target and builds FP8 head.
+    draft_none = _make_draft(lm_head_present=False)
+    sentinel_fp8 = SimpleNamespace(tag="built_from_target")
+    monkeypatch.setattr(draft_none, "_maybe_build_fp8_draft_lm_head", lambda w: sentinel_fp8)
+    draft_none.share_lm_head(target)
+    assert draft_none.lm_head is target_head
+    assert draft_none._fp8_draft_lm_head is sentinel_fp8
+
+    # 4. Boundary rejections: missing cfg, mismatched tp_size, wrong dtype, wrong device, wrong shape.
+    draft_guard = _make_draft(lm_head_present=False)
+    bad_no_cfg, _ = _make_target(target_weight, cfg_present=False)
+    bad_tp, _ = _make_target(target_weight, tp_size_override=4)
+    bad_dtype_head = SimpleNamespace(weight=target_head.weight.float(), tp_size=tp_size)
+    bad_dtype = SimpleNamespace(get_lm_head=lambda: bad_dtype_head, cfg=SimpleNamespace(tp_size=tp_size))
+    bad_shape_head = SimpleNamespace(
+        weight=torch.zeros((local_vocab * 2, hidden), dtype=torch.bfloat16), tp_size=tp_size
+    )
+    bad_shape = SimpleNamespace(get_lm_head=lambda: bad_shape_head, cfg=SimpleNamespace(tp_size=tp_size))
+    bad_dev_head = SimpleNamespace(weight=target_head.weight.to("meta"), tp_size=tp_size)
+    bad_dev = SimpleNamespace(get_lm_head=lambda: bad_dev_head, cfg=SimpleNamespace(tp_size=tp_size))
+    for bad_source in (bad_no_cfg, bad_tp, bad_dtype, bad_shape, bad_dev):
+        draft_guard.share_lm_head(bad_source)
+        assert draft_guard.lm_head is None
+
+    # 5. Target in-place reload (same lm_head module) invalidates & rebuilds Draft FP8 head,
+    #    while repeat share_lm_head at the same version does NOT re-quantize.
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5ForCausalLM
+
+    real_target = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
+    torch.nn.Module.__init__(real_target)
+    real_target.device = torch.device("cpu")
+    real_target.dtype = torch.bfloat16
+    real_target.cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": hidden,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": vocab,
+            "tp_size": tp_size,
+            "tp_rank": 0,
+            "tie_word_embeddings": False,
+            "layer_types": ["full_attention"],
+            "weight_quant_method": "",
+        }
+    )
+    real_target.model = SimpleNamespace(load_weights=lambda _: None)
+    real_target.lm_head = ColumnParallelLinear(
+        hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=real_target.device
+    )
+    real_target_head_obj = real_target.lm_head
+    real_target.load_weights([{"lm_head.weight": draft_weight}])
+
+    draft_reload = _make_draft(tie_word_embeddings=False)
+    reload_builds: list[int] = []
+
+    def _build_tracking_argmax(w: torch.Tensor):
+        reload_builds.append(int(w[:, 0].argmax().item()))
+        return SimpleNamespace(col0_argmax=reload_builds[-1])
+
+    monkeypatch.setattr(draft_reload, "_maybe_build_fp8_draft_lm_head", _build_tracking_argmax)
+    draft_reload.load_weights(
+        [
+            {
+                "mtp.fc.weight": torch.zeros(hidden, 2 * hidden, dtype=torch.bfloat16),
+                "embed_tokens.weight": _make_weight(3),
+                "lm_head.weight": draft_weight,
+            }
+        ]
+    )
+    draft_reload.share_lm_head(real_target)
+    assert reload_builds == [7]
+    assert draft_reload.lm_head is real_target_head_obj
+    assert real_target.lm_head.weight[:, 0].argmax().item() == 7
+    assert draft_reload.lm_head.weight[:, 0].argmax().item() == 7
+    assert draft_reload._fp8_draft_lm_head.col0_argmax == 7
+
+    # Same version repeated share_lm_head must NOT re-quantize.
+    draft_reload.share_lm_head(real_target)
+    assert reload_builds == [7]
+
+    # Target reloads in-place on the SAME lm_head module -> FP8 copy MUST rebuild to argmax 11.
+    real_target.load_weights([{"lm_head.weight": target_weight}])
+    assert real_target.lm_head is real_target_head_obj
+    draft_reload.share_lm_head(real_target)
+    assert reload_builds == [7, 11]
+    assert real_target.lm_head.weight[:, 0].argmax().item() == 11
+    assert draft_reload.lm_head.weight[:, 0].argmax().item() == 11
+    assert draft_reload._fp8_draft_lm_head.col0_argmax == 11
+
+    # Repeating share_lm_head at the new version must NOT re-quantize again.
+    draft_reload.share_lm_head(real_target)
+    assert reload_builds == [7, 11]
+
+    # Raw in-place weight mutation (without load_weights) also triggers rebuild via weight._version.
+    mutated = _make_weight(19)
+    with torch.no_grad():
+        real_target.lm_head.weight.copy_(mutated.narrow(0, 0, local_vocab))
+    draft_reload.share_lm_head(real_target)
+    assert reload_builds == [7, 11, 19]
+    assert draft_reload._fp8_draft_lm_head.col0_argmax == 19
+
+    # 6. Inference tensors do not track _version; share_lm_head must use explicit _weight_version without failing.
+    with torch.inference_mode():
+        inf_target = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
+        torch.nn.Module.__init__(inf_target)
+        inf_target.device = torch.device("cpu")
+        inf_target.dtype = torch.bfloat16
+        inf_target.cfg = real_target.cfg
+        inf_target.model = SimpleNamespace(load_weights=lambda _: None)
+        inf_target.lm_head = ColumnParallelLinear(
+            hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=inf_target.device
+        )
+        assert torch.is_inference(inf_target.lm_head.weight)
+        inf_target.load_weights([{"lm_head.weight": draft_weight}])
+        assert torch.is_inference(inf_target.lm_head.weight)
+
+    draft_inf = _make_draft(tie_word_embeddings=False, lm_head_present=False)
+    inf_builds: list[int] = []
+
+    def _build_inf(w: torch.Tensor):
+        inf_builds.append(int(w[:, 0].argmax().item()))
+        return SimpleNamespace(col0_argmax=inf_builds[-1])
+
+    monkeypatch.setattr(draft_inf, "_maybe_build_fp8_draft_lm_head", _build_inf)
+    draft_inf.share_lm_head(inf_target)
+    assert inf_builds == [7]
+    assert draft_inf.lm_head is inf_target.lm_head
+    assert draft_inf._fp8_draft_lm_head.col0_argmax == 7
+
+    # Repeated share at same explicit version must NOT rebuild.
+    draft_inf.share_lm_head(inf_target)
+    assert inf_builds == [7]
+
+    # Reloading inference target bumps _weight_version and refreshes Draft FP8 head.
+    with torch.inference_mode():
+        inf_target.load_weights([{"lm_head.weight": target_weight}])
+    draft_inf.share_lm_head(inf_target)
+    assert inf_builds == [7, 11]
+    assert draft_inf._fp8_draft_lm_head.col0_argmax == 11
+
+    draft_inf.share_lm_head(inf_target)
+    assert inf_builds == [7, 11]
+
+
+def test_non_mp31_device_disables_fp8_draft_lm_head_and_skinny_gemm(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead, supports_fp8_draft_lm_head
+    from xllm.python_v2.platforms.musa.ops.tilelang import fp8 as fp8_mod
+
+    device = SimpleNamespace(type="musa", index=0)
+    cols, k = 124160, 5120
+    k_blocks = k // 128
+
+    def _stub_tensor(shape: tuple[int, ...], dtype: torch.dtype, dev: torch.device = device):
+        return SimpleNamespace(
+            shape=shape,
+            ndim=len(shape),
+            dtype=dtype,
+            device=dev,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 64,
+        )
+
+    draft = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.device = device
+    draft.dtype = torch.bfloat16
+    draft.cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": k,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": cols,
+            "tp_size": 1,
+            "layer_types": ["full_attention"],
+            "weight_quant_method": "",
+        }
+    )
+
+    bf16_weight = _stub_tensor((cols, k), torch.bfloat16)
+    fp8_weight = _stub_tensor((cols, k), torch.float8_e4m3fn)
+    fp8_w_scale = _stub_tensor((cols // 128, k_blocks), torch.float32)
+
+    built_heads: list[object] = []
+    monkeypatch.setattr(
+        MusaFP8DraftLMHead,
+        "from_bf16_weight",
+        staticmethod(lambda w, **kw: built_heads.append((w.shape, kw)) or SimpleNamespace(tag="fp8")),
+    )
+    if not hasattr(torch.ops.xllm_ops, "fp8_skinny_gemm"):
+        monkeypatch.setattr(torch.ops.xllm_ops, "fp8_skinny_gemm", lambda *a: None, raising=False)
+    if not hasattr(torch.ops.xllm_ops, "fp8_block_gemm_nt"):
+        monkeypatch.setattr(torch.ops.xllm_ops, "fp8_block_gemm_nt", lambda *a: None, raising=False)
+
+    musa_ns = getattr(torch, "musa", None)
+    if musa_ns is None:
+        musa_ns = SimpleNamespace(get_device_capability=lambda _d=None: (3, 0), current_device=lambda: 0)
+        monkeypatch.setattr(torch, "musa", musa_ns, raising=False)
+
+    fp8_mod._is_mp31_device_index.cache_clear()
+    try:
+        # Simulate non-MP31 (3, 0): FP8 Draft LM head stays disabled and Skinny GEMM rejects batch 1 and 8.
+        monkeypatch.setattr(musa_ns, "get_device_capability", lambda _dev=None: (3, 0))
+        assert not fp8_mod.is_mp31_device(device)
+        assert not supports_fp8_draft_lm_head(bf16_weight)
+        assert draft._maybe_build_fp8_draft_lm_head(bf16_weight) is None
+        assert built_heads == []
+        for rows in (1, 8):
+            q = _stub_tensor((rows, k), torch.float8_e4m3fn)
+            s = _stub_tensor((rows, k_blocks), torch.float32)
+            out = _stub_tensor((rows, cols), torch.bfloat16)
+            assert not fp8_mod._can_use_fp8_skinny_gemm(q, s, fp8_weight, fp8_w_scale, out)
+
+        # Simulate MP31 (3, 1): both paths are enabled.
+        fp8_mod._is_mp31_device_index.cache_clear()
+        monkeypatch.setattr(musa_ns, "get_device_capability", lambda _dev=None: (3, 1))
+        assert fp8_mod.is_mp31_device(device)
+        assert supports_fp8_draft_lm_head(bf16_weight)
+        assert draft._maybe_build_fp8_draft_lm_head(bf16_weight) is not None
+        assert len(built_heads) == 1
+        for rows in (1, 8):
+            q = _stub_tensor((rows, k), torch.float8_e4m3fn)
+            s = _stub_tensor((rows, k_blocks), torch.float32)
+            out = _stub_tensor((rows, cols), torch.bfloat16)
+            assert fp8_mod._can_use_fp8_skinny_gemm(q, s, fp8_weight, fp8_w_scale, out)
+
+        # Driver/init errors from get_device_capability must propagate, not be masked as False.
+        fp8_mod._is_mp31_device_index.cache_clear()
+
+        def _boom(_dev=None):
+            raise RuntimeError("driver query failed")
+
+        monkeypatch.setattr(musa_ns, "get_device_capability", _boom)
+        with pytest.raises(RuntimeError, match="driver query failed"):
+            fp8_mod.is_mp31_device(device)
+
+        # Public fp8_linear_quantized keeps fp8_block_gemm_nt routing for wide matrices (N=65536, K=128)
+        # unless the caller explicitly opts out (as MusaFP8DraftLMHead does for N >= 65536).
+        fp8_mod._is_mp31_device_index.cache_clear()
+        monkeypatch.setattr(musa_ns, "get_device_capability", lambda _dev=None: (3, 1))
+        calls: list[str] = []
+        monkeypatch.setattr(torch.ops.xllm_ops, "fp8_block_gemm_nt", lambda *a: calls.append("block"))
+        fake_mate = ModuleType("mate")
+        fake_deep_gemm = ModuleType("mate.deep_gemm")
+        fake_deep_gemm.fp8_gemm_nt = lambda *a, **kw: calls.append(f"mudnn:{kw.get('backend')}")
+        fake_mate.deep_gemm = fake_deep_gemm
+        monkeypatch.setitem(sys.modules, "mate", fake_mate)
+        monkeypatch.setitem(sys.modules, "mate.deep_gemm", fake_deep_gemm)
+        q128 = _stub_tensor((1, 128), torch.float8_e4m3fn)
+        s128 = _stub_tensor((1, 1), torch.float32)
+        w65536 = _stub_tensor((65536, 128), torch.float8_e4m3fn)
+        ws65536 = _stub_tensor((512, 1), torch.float32)
+        o65536 = _stub_tensor((1, 65536), torch.bfloat16)
+        fp8_mod.fp8_linear_quantized(q128, s128, w65536, ws65536, output=o65536)
+        fp8_mod.fp8_linear_quantized(q128, s128, w65536, ws65536, output=o65536, allow_block_gemm_nt=False)
+        assert calls == ["block", "mudnn:mudnn"]
+    finally:
+        fp8_mod._is_mp31_device_index.cache_clear()
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_qwen3_5_mtp_share_lm_head_musa_col_major(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+    from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
+    from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
+
+    device = torch.device("musa", 0)
+    vocab, hidden, tp_size = 512, 256, 2
+    local_vocab = vocab // tp_size
+    torch.manual_seed(77)
+    target_full = torch.randn(vocab, hidden, dtype=torch.bfloat16, device=device) * 0.02
+    target_head = ColumnParallelLinear(
+        hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=device
+    )
+    target_head.weight.data = prepare_column_parallel_weight(target_full.narrow(0, 0, local_vocab).clone())
+    assert not target_head.weight.is_contiguous()
+    target = SimpleNamespace(
+        get_lm_head=lambda: target_head,
+        cfg=SimpleNamespace(tp_size=tp_size, weight_quant_method=""),
+    )
+
+    draft = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.device = device
+    draft.dtype = torch.bfloat16
+    draft.cfg = Qwen3_5Config.from_dict(
+        {
+            "hidden_size": hidden,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": vocab,
+            "tp_size": tp_size,
+            "tp_rank": 0,
+            "tie_word_embeddings": True,
+            "layer_types": ["full_attention"],
+            "weight_quant_method": "",
+        }
+    )
+    draft.model = SimpleNamespace(load_weights=lambda _: None)
+    draft.lm_head = ColumnParallelLinear(
+        hidden, local_vocab, tp_size, gather_output=True, dtype=torch.bfloat16, device=device
+    )
+    draft._fp8_draft_lm_head = None
+
+    # Same-source col-major weight deduplicates and preserves existing FP8 draft head without rebuilding.
+    draft.load_weights(
+        [
+            {
+                "mtp.fc.weight": torch.zeros(hidden, 2 * hidden, dtype=torch.bfloat16, device=device),
+                "embed_tokens.weight": target_full,
+            }
+        ]
+    )
+    mp31 = _has_mp31_musa()
+    if mp31:
+        assert isinstance(draft._fp8_draft_lm_head, MusaFP8DraftLMHead)
+    else:
+        assert draft._fp8_draft_lm_head is None
+    orig_fp8 = draft._fp8_draft_lm_head
+    draft.share_lm_head(target)
+    assert draft.lm_head is target_head
+    assert draft._fp8_draft_lm_head is orig_fp8
+
+    # Building from non-contiguous col-major source_weight must NOT call full-matrix .contiguous().
+    orig_from_bf16 = MusaFP8DraftLMHead.from_bf16_weight
+    seen_contiguous: list[bool] = []
+
+    def _spy(bf16_weight: torch.Tensor, **kwargs):
+        seen_contiguous.append(bool(bf16_weight.is_contiguous()))
+        return orig_from_bf16(bf16_weight, **kwargs)
+
+    monkeypatch.setattr(MusaFP8DraftLMHead, "from_bf16_weight", staticmethod(_spy))
+    draft_none = Qwen3_5MtpForCausalLM.__new__(Qwen3_5MtpForCausalLM)
+    torch.nn.Module.__init__(draft_none)
+    draft_none.device = device
+    draft_none.dtype = torch.bfloat16
+    draft_none.cfg = draft.cfg
+    draft_none.lm_head = None
+    draft_none._fp8_draft_lm_head = None
+    draft_none.share_lm_head(target)
+    if mp31:
+        assert seen_contiguous == [False]
+        assert isinstance(draft_none._fp8_draft_lm_head, MusaFP8DraftLMHead)
+    else:
+        assert seen_contiguous == []
+        assert draft_none._fp8_draft_lm_head is None
+
+
+def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
+    import torch.distributed as dist
+
+    from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+    from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import (
+        get_tp_all_reduce_norm,
+        prepare_tp_norm_inputs,
+    )
+
+    torch.musa.set_device(rank)
+    device = torch.device("musa", rank)
+    dist.init_process_group("mccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    distributed.register_group("tp", dist.group.WORLD, device=device)
+    try:
+        comm = get_tp_all_reduce_norm(device, hidden=5120, tp_size=2, max_rows=256)
+        assert comm is not None
+        assert comm._argmax_bufs is not None and comm._gather_bufs is not None
+        stream = torch.musa.Stream(device=device)
+        with torch.musa.stream(stream):
+            # 1. Eager tp_argmax on large (row_argmax_with_values) and small (torch.max) vocab shards.
+            for cols in (124160, 512):
+                torch.manual_seed(900 + cols + rank)
+                shard = torch.randn(16, cols, dtype=torch.bfloat16, device=device)
+                if cols == 124160:
+                    shard[2].fill_(0.0)
+                    shard[2, 100] = 9.0
+                    if rank == 1:
+                        shard[3, 50] = float("nan")
+                else:
+                    shard[4].fill_(float("-inf"))
+                got = distributed.tp_argmax(shard, 2)
+                peers = [torch.empty_like(shard) for _ in range(2)]
+                dist.all_gather(peers, shard)
+                full = torch.cat(peers, dim=-1)
+                if cols == 124160:
+                    assert got[2].item() == 100
+                    assert got[3].item() == cols + 50
+                    finite_rows = torch.tensor([0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], device=device)
+                    torch.testing.assert_close(
+                        got.index_select(0, finite_rows), full.index_select(0, finite_rows).argmax(-1)
+                    )
+                else:
+                    assert got[4].item() == 0, f"expected 0 on all -inf row, got {got[4].item()}"
+                    finite_rows = torch.tensor([0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], device=device)
+                    torch.testing.assert_close(
+                        got.index_select(0, finite_rows), full.index_select(0, finite_rows).argmax(-1)
+                    )
+
+            # 2. Eager & Graph tp_all_gather via ipc_all_gather_last_dim, including >2 MiB multi-chunk (4 MiB).
+            torch.manual_seed(1234 + rank)
+            ag_in = torch.randn(8, 16384, dtype=torch.bfloat16, device=device)
+            ag_got = distributed.tp_all_gather(ag_in, dim=-1, world_size=2)
+            ag_peers = [torch.empty_like(ag_in) for _ in range(2)]
+            dist.all_gather(ag_peers, ag_in)
+            torch.testing.assert_close(ag_got, torch.cat(ag_peers, dim=-1), rtol=0, atol=0)
+
+            big_ag_in = torch.randn(128, 16384, dtype=torch.bfloat16, device=device)
+            assert big_ag_in.nbytes == 4 * 1024 * 1024
+            assert big_ag_in.nbytes > comm._gather_max_bytes
+            big_ag_got = distributed.tp_all_gather(big_ag_in, dim=-1, world_size=2)
+            big_ag_peers = [torch.empty_like(big_ag_in) for _ in range(2)]
+            dist.all_gather(big_ag_peers, big_ag_in)
+            torch.testing.assert_close(big_ag_got, torch.cat(big_ag_peers, dim=-1), rtol=0, atol=0)
+
+            with prepare_tp_norm_inputs() as registration:
+                distributed.tp_all_gather(big_ag_in, dim=-1, world_size=2)
+            big_ag_graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(big_ag_graph, stream=stream, capture_error_mode="relaxed"):
+                big_ag_graph_out = distributed.tp_all_gather(big_ag_in, dim=-1, world_size=2)
+            registration.bind()
+            for step in range(16):
+                torch.manual_seed(4000 + step * 10 + rank)
+                big_ag_in.normal_()
+                big_ag_graph.replay()
+                dist.all_gather(big_ag_peers, big_ag_in)
+                torch.testing.assert_close(big_ag_graph_out, torch.cat(big_ag_peers, dim=-1), rtol=0, atol=0)
+
+            # 3. Asymmetric storage_offset (rank 0 aligned % 16 == 0, rank 1 unaligned % 16 == 2):
+            #    both ranks must still take the IPC all-gather path in eager and Graph replay.
+            backing = torch.randn(16385, dtype=torch.bfloat16, device=device)
+            offset_in = backing[0:16384].view(1, 16384) if rank == 0 else backing[1:16385].view(1, 16384)
+            assert offset_in.is_contiguous()
+            assert (offset_in.data_ptr() % 16) == (0 if rank == 0 else 2)
+            offset_got = distributed.tp_all_gather(offset_in, dim=-1, world_size=2)
+            offset_peers = [torch.empty_like(offset_in) for _ in range(2)]
+            dist.all_gather(offset_peers, offset_in.contiguous())
+            torch.testing.assert_close(offset_got, torch.cat(offset_peers, dim=-1), rtol=0, atol=0)
+
+            with prepare_tp_norm_inputs() as registration:
+                distributed.tp_all_gather(offset_in, dim=-1, world_size=2)
+            ag_graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(ag_graph, stream=stream, capture_error_mode="relaxed"):
+                ag_graph_out = distributed.tp_all_gather(offset_in, dim=-1, world_size=2)
+            registration.bind()
+            for step in range(16):
+                torch.manual_seed(3000 + step * 10 + rank)
+                offset_in.normal_()
+                ag_graph.replay()
+                dist.all_gather(offset_peers, offset_in.contiguous())
+                torch.testing.assert_close(ag_graph_out, torch.cat(offset_peers, dim=-1), rtol=0, atol=0)
+
+            # 4. MUSA Graph capture + replay for TP2 IPC argmax.
+            shard = torch.zeros(16, 124160, dtype=torch.bfloat16, device=device)
+            with prepare_tp_norm_inputs() as registration:
+                distributed.tp_argmax(shard, 2)
+            graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(graph, stream=stream, capture_error_mode="relaxed"):
+                graph_tokens = distributed.tp_argmax(shard, 2)
+            registration.bind()
+            peers = [torch.empty_like(shard) for _ in range(2)]
+            for step in range(16):
+                torch.manual_seed(2000 + step * 10 + rank)
+                shard.normal_()
+                graph.replay()
+                dist.all_gather(peers, shard)
+                expected = torch.cat(peers, dim=-1).argmax(-1)
+                torch.testing.assert_close(graph_tokens, expected)
+
+            # 5. MUSA Graph capture + replay for cols=512 all -inf row (branchless sentinel sanitization).
+            small_shard = torch.zeros(4, 512, dtype=torch.bfloat16, device=device)
+            with prepare_tp_norm_inputs() as registration:
+                distributed.tp_argmax(small_shard, 2)
+            small_graph = torch.musa.MUSAGraph()
+            with registration.capture(), torch.musa.graph(small_graph, stream=stream, capture_error_mode="relaxed"):
+                small_graph_tokens = distributed.tp_argmax(small_shard, 2)
+            registration.bind()
+            small_shard.fill_(float("-inf"))
+            small_graph.replay()
+            assert torch.all(small_graph_tokens == 0).item()
+
+            # 6. TP2 MusaFP8DraftLMHead with non-contiguous col-major shard.
+            from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
+            from xllm.python_v2.platforms.musa.ops.linear import prepare_column_parallel_weight
+            from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import fp8_linear
+
+            torch.manual_seed(555 + rank)
+            w_shard = torch.randn(2048, 5120, dtype=torch.bfloat16, device=device) * 0.02
+            w_col = prepare_column_parallel_weight(w_shard.clone())
+            assert not w_col.is_contiguous()
+            draft_head = MusaFP8DraftLMHead.from_bf16_weight(w_col, tp_size=2)
+            torch.manual_seed(777)
+            hidden = torch.randn(32, 5120, dtype=torch.bfloat16, device=device)
+            got_tokens = draft_head.greedy_tokens(hidden)
+            local_fp8_logits = fp8_linear(hidden.contiguous(), draft_head.weight_fp8, draft_head.weight_scale)
+            fp8_peers = [torch.empty_like(local_fp8_logits) for _ in range(2)]
+            dist.all_gather(fp8_peers, local_fp8_logits)
+            torch.testing.assert_close(got_tokens, torch.cat(fp8_peers, dim=-1).argmax(-1))
+            local_ref = torch.nn.functional.linear(hidden, w_shard)
+            ref_peers = [torch.empty_like(local_ref) for _ in range(2)]
+            dist.all_gather(ref_peers, local_ref)
+            ref_tokens = torch.cat(ref_peers, dim=-1).argmax(-1)
+            match_rate = (got_tokens == ref_tokens).float().mean().item()
+            assert match_rate >= 0.75, f"TP2 FP8 draft LM head greedy match rate too low: {match_rate}"
+        stream.synchronize()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
+def test_tp2_ipc_argmax_and_all_gather_graph_replay() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    import time
+
+    ctx = mp.spawn(_tp2_ipc_lm_head_worker, args=(port,), nprocs=2, join=False)
+    deadline = time.monotonic() + 60.0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            for process in ctx.processes:
+                if process.is_alive():
+                    process.terminate()
+            raise AssertionError("TP2 IPC argmax/all-gather test timed out")
+        if ctx.join(timeout=remaining):
+            break

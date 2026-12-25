@@ -164,6 +164,13 @@ torch::Tensor commit_greedy_prefix(const torch::Tensor& draft_token_ids,
     return kernel::npu::tilelang::greedy_prefix_verify(draft_token_ids,
                                                        target_token_ids);
   }
+#elif defined(USE_MUSA)
+  if (target_token_ids.device().is_privateuseone() &&
+      target_token_ids.scalar_type() == torch::kLong &&
+      (draft_token_ids.scalar_type() == torch::kInt32 ||
+       draft_token_ids.scalar_type() == torch::kLong)) {
+    return kernel::musa::greedy_spec_accept(target_token_ids, draft_token_ids);
+  }
 #endif
   const auto accepted = draft_token_ids.eq(
       target_token_ids.narrow(/*dim=*/1, /*start=*/0, num_draft_tokens));

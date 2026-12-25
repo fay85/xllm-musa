@@ -67,7 +67,13 @@ class RecursiveMtpDraftStage(nn.Module, ABC):
         """Return hidden states for sampling and the state carried into the next step."""
 
     def _greedy(self, hidden: torch.Tensor) -> torch.Tensor:
-        head = self._model().lm_head
+        model = self._model()
+        draft_greedy = getattr(model, "draft_greedy_tokens", None)
+        if draft_greedy is not None:
+            tokens = draft_greedy(hidden)
+            if tokens is not None:
+                return tokens
+        head = model.lm_head
         logits = torch.nn.functional.linear(hidden, head.weight, head.bias)
         return tp_argmax(logits, head.tp_size)
 

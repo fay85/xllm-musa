@@ -1332,6 +1332,12 @@ class Qwen3_5ForCausalLM(PyModelBase):
             raise RuntimeError("LM head must be loaded or shared before computing logits")
         return self.lm_head(hidden)
 
+    def tp_greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self.lm_head is None:
+            raise RuntimeError("LM head must be loaded or shared before computing greedy tokens")
+        local_logits = torch.nn.functional.linear(hidden, self.lm_head.weight, self.lm_head.bias)
+        return distributed.tp_argmax(local_logits, self.lm_head.tp_size)
+
     def initialize_tp_norm(self, config: RunnerConfig) -> None:
         if self.cfg.attention_bias:
             return
@@ -1382,6 +1388,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
         self.lm_head.weight.copy_(head.narrow(0, rank * rows, rows))
 
         self.lm_head.weight.data = prepare_column_parallel_weight(self.lm_head.weight.data)
+        self.lm_head._weight_version = int(getattr(self.lm_head, "_weight_version", 0)) + 1
 
     def _precompile_fp8_gemm(self) -> None:
         from mate.jit.gemm_ops import get_gemm_ops_module

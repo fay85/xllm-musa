@@ -83,6 +83,26 @@ __device__ __forceinline__ void barrier(const RankSignals& signals,
 }
 
 template <int32_t Ranks>
+__device__ __forceinline__ void mid_barrier(const RankSignals& signals,
+                                            Signal* self,
+                                            int32_t rank) {
+  // Ensure threadIdx.x == 0's system fence completes before threadIdx.x < Ranks
+  // publish peer flags, and ensure all peer reads wait until all ranks arrive.
+  __syncthreads_lm();
+  if (threadIdx.x < Ranks) {
+    const uint32_t flag =
+        atomicAdd(&self->self_counter[blockIdx.x][threadIdx.x], 1) + 1;
+    uint32_t* peer = &signals.pointers[threadIdx.x]
+                          ->peer_counter[flag & 1][blockIdx.x][rank];
+    uint32_t* local = &self->peer_counter[flag & 1][blockIdx.x][threadIdx.x];
+    atomicExch(peer, flag);
+    while (atomicAdd(local, 0) != flag) {
+    }
+  }
+  __syncthreads_lm();
+}
+
+template <int32_t Ranks>
 __device__ __forceinline__ Packet reduce_packet(const RankData& data,
                                                 int32_t index) {
   FloatPacket sum{};

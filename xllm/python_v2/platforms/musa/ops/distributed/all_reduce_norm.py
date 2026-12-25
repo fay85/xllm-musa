@@ -211,6 +211,18 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
                     torch.ops.xllm_ops.tp_norm_staging_view(slot, self.rank, max_rows, hidden, self.device)
                     for slot in self._staging_slots
                 ]
+                if self.world_size == 2:
+                    self._argmax_signals = self._shared_buffer(torch.ops.xllm_ops.tp_norm_signal_size())
+                    self._argmax_bufs = self._shared_buffer(4096)
+                    self._gather_max_bytes = max(2 * 1024 * 1024, min(4 * 1024 * 1024, max_rows * hidden))
+                    self._gather_signals = self._shared_buffer(torch.ops.xllm_ops.tp_norm_signal_size())
+                    self._gather_bufs = self._shared_buffer(self._gather_max_bytes)
+                else:
+                    self._argmax_signals = None
+                    self._argmax_bufs = None
+                    self._gather_max_bytes = 0
+                    self._gather_signals = None
+                    self._gather_bufs = None
                 if eager_staging:
                     self._scratch_max_rows = min(256, max_rows)
                     self._norm_q_scratch = (
@@ -453,6 +465,82 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
         if uses_ping_pong or registration is None or not registration.capturing:
             self._staging_slot = slot ^ 1
         return output_q, output_s, residual_out, normed_bf16
+
+    def ipc_argmax_reduce(
+        self, local_values: torch.Tensor, local_indices: torch.Tensor, id_offset: int
+    ) -> torch.Tensor | None:
+        argmax_bufs = getattr(self, "_argmax_bufs", None)
+        argmax_signals = getattr(self, "_argmax_signals", None)
+        if (
+            self.world_size != 2
+            or self.device.type != "musa"
+            or argmax_bufs is None
+            or argmax_signals is None
+            or not hasattr(torch.ops.xllm_ops, "tp_ipc_argmax_reduce")
+            or local_values.device != self.device
+            or local_indices.device != self.device
+            or local_values.dtype != torch.float32
+            or local_indices.dtype != torch.int64
+            or local_values.ndim != 1
+            or local_indices.ndim != 1
+            or local_values.shape != local_indices.shape
+            or local_values.numel() == 0
+            or local_values.numel() > 256
+        ):
+            return None
+        local_values = local_values.contiguous()
+        local_indices = local_indices.contiguous()
+        global_indices = torch.empty_like(local_indices)
+        torch.ops.xllm_ops.tp_ipc_argmax_reduce(
+            argmax_bufs,
+            argmax_signals,
+            local_values,
+            local_indices,
+            global_indices,
+            int(id_offset),
+            self.rank,
+            self.world_size,
+        )
+        return global_indices
+
+    def ipc_all_gather_last_dim(self, value: torch.Tensor) -> torch.Tensor | None:
+        gather_bufs = getattr(self, "_gather_bufs", None)
+        gather_signals = getattr(self, "_gather_signals", None)
+        gather_max_bytes = int(getattr(self, "_gather_max_bytes", 0))
+        if (
+            self.world_size != 2
+            or self.device.type != "musa"
+            or gather_bufs is None
+            or gather_signals is None
+            or gather_max_bytes <= 0
+            or not hasattr(torch.ops.xllm_ops, "tp_ipc_all_gather_last_dim")
+            or value.device != self.device
+            or value.ndim != 2
+            or value.shape[0] <= 0
+            or value.shape[1] <= 0
+        ):
+            return None
+        local_row_bytes = value.shape[1] * value.element_size()
+        if local_row_bytes % 16 != 0 or local_row_bytes > gather_max_bytes:
+            return None
+        src = value.contiguous()
+        if src.data_ptr() % 16 != 0:
+            src = src.clone()
+        if src.data_ptr() % 16 != 0:
+            raise RuntimeError("MUSA IPC all-gather requires 16-byte aligned input")
+        output = torch.empty((src.shape[0], src.shape[1] * 2), dtype=src.dtype, device=src.device)
+        if output.data_ptr() % 16 != 0:
+            raise RuntimeError("MUSA IPC all-gather requires 16-byte aligned output")
+        torch.ops.xllm_ops.tp_ipc_all_gather_last_dim(
+            gather_bufs,
+            gather_signals,
+            src,
+            output,
+            self.rank,
+            self.world_size,
+            gather_max_bytes,
+        )
+        return output
 
 
 class _GraphInputRegistration:

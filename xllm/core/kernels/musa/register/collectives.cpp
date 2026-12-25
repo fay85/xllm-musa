@@ -63,6 +63,14 @@ void register_collectives_schemas(torch::Library& m) {
       "Tensor(d!) output_s, Tensor(e!)? normed_bf16_out, Tensor weight, "
       "int staging_pointer, int rank, int world_size, float eps, "
       "bool skip_end_barrier=False) -> ()");
+  m.def(
+      "tp_ipc_argmax_reduce(Tensor buf_pointers, Tensor signal_pointers, "
+      "Tensor local_values, Tensor local_indices, Tensor(a!) global_indices, "
+      "int id_offset, int rank, int world_size) -> ()");
+  m.def(
+      "tp_ipc_all_gather_last_dim(Tensor buffer_ptrs_cpu, "
+      "Tensor signal_ptrs_cpu, Tensor input, Tensor(a!) output, int rank, "
+      "int world_size, int max_chunk_bytes) -> ()");
 }
 
 void register_collectives_musa(torch::Library& m) {
@@ -74,6 +82,10 @@ void register_collectives_musa(torch::Library& m) {
          TORCH_FN(xllm::kernel::musa::tp_all_reduce_gemma_rms_norm));
   m.impl("tp_all_reduce_gemma_rms_norm_quant_out",
          TORCH_FN(xllm::kernel::musa::tp_all_reduce_gemma_rms_norm_quant_out));
+  m.impl("tp_ipc_argmax_reduce",
+         TORCH_FN(xllm::kernel::musa::tp_ipc_argmax_reduce));
+  m.impl("tp_ipc_all_gather_last_dim",
+         TORCH_FN(xllm::kernel::musa::tp_ipc_all_gather_last_dim));
 }
 
 void register_collectives_composite(torch::Library& m) {
