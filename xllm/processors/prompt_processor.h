@@ -28,6 +28,8 @@ limitations under the License.
 
 namespace xllm {
 
+class Tokenizer;
+
 class PromptProcessor {
  public:
   virtual ~PromptProcessor() = default;
@@ -36,10 +38,12 @@ class PromptProcessor {
   virtual bool process(std::string& prompt, const MMData& mm_data) = 0;
   virtual bool expand_pretokenized(const std::vector<int32_t>& base_tokens,
                                    const MMData& mm_data,
-                                   std::vector<int32_t>& out_tokens) {
+                                   std::vector<int32_t>& out_tokens,
+                                   const Tokenizer* tokenizer = nullptr) {
     (void)base_tokens;
     (void)mm_data;
     (void)out_tokens;
+    (void)tokenizer;
     return false;
   }
   virtual bool find_mm_spans(const std::vector<int32_t>& token_ids,

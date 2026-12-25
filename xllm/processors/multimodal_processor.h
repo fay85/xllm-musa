@@ -85,6 +85,8 @@ class MultimodalProcessorBase {
 
   void pad_to_max_length(std::vector<int32_t>& token_ids) const;
 
+  const Tokenizer* tokenizer() const { return tokenizer_.get(); }
+
  private:
   bool tokenize_segments(const std::string& prompt,
                          std::string_view segment_delimiter,
@@ -144,7 +146,7 @@ class MultimodalProcessor final : public MultimodalProcessorBase {
       MMData& mm_data,
       std::vector<int32_t>& token_ids) override {
     if (!prompt_processor_->expand_pretokenized(
-            base_tokens, mm_data, token_ids)) {
+            base_tokens, mm_data, token_ids, tokenizer())) {
       return false;
     }
     pad_to_max_length(token_ids);

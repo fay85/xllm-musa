@@ -11,7 +11,9 @@ if matches PATCHED; then
   echo "Already patched."
   exit 0
 fi
-if matches TOKENIZATION; then
+if matches REASONING_PARSER; then
+  mode=reasoning_parser
+elif matches TOKENIZATION; then
   mode=tokenization
 elif matches SERVICE4; then
   mode=service4
@@ -34,7 +36,7 @@ apply_previous() {
     patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/gateway-tool-tail.patch"
     return
   fi
-  local prefix=''
+  local prefix=""
   if [[ "$mode" == donor ]]; then prefix=donor-; fi
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/""$prefix"service.patch
   patch -s -F 0 -p1 --forward --batch "$@" -d third_party/xllm < "$pkg/""$prefix"xllm.patch
@@ -43,7 +45,7 @@ apply_previous() {
   fi
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/gateway-tool-tail.patch"
 }
-if [[ "$mode" != tool_tail && "$mode" != prompt && "$mode" != service4 && "$mode" != diagnostics && "$mode" != tokenization ]]; then
+if [[ "$mode" != tool_tail && "$mode" != prompt && "$mode" != service4 && "$mode" != diagnostics && "$mode" != tokenization && "$mode" != reasoning_parser ]]; then
   apply_previous --dry-run
   apply_previous
   sha256sum --quiet -c "$pkg/TOOL_TAIL.sha256"
@@ -51,7 +53,7 @@ fi
 apply_set() {
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-prompt.patch"
 }
-if [[ "$mode" != prompt && "$mode" != service4 && "$mode" != diagnostics && "$mode" != tokenization ]]; then
+if [[ "$mode" != prompt && "$mode" != service4 && "$mode" != diagnostics && "$mode" != tokenization && "$mode" != reasoning_parser ]]; then
   apply_set --dry-run
   apply_set
   sha256sum --quiet -c "$pkg/PROMPT.sha256"
@@ -59,7 +61,7 @@ fi
 apply_guard() {
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-tool-guard.patch"
 }
-if [[ "$mode" != service4 && "$mode" != diagnostics && "$mode" != tokenization ]]; then
+if [[ "$mode" != service4 && "$mode" != diagnostics && "$mode" != tokenization && "$mode" != reasoning_parser ]]; then
   apply_guard --dry-run
   apply_guard
   sha256sum --quiet -c "$pkg/SERVICE4.sha256"
@@ -67,7 +69,7 @@ fi
 apply_diagnostics() {
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-tool-diagnostics.patch"
 }
-if [[ "$mode" != diagnostics && "$mode" != tokenization ]]; then
+if [[ "$mode" != diagnostics && "$mode" != tokenization && "$mode" != reasoning_parser ]]; then
   apply_diagnostics --dry-run
   apply_diagnostics
   sha256sum --quiet -c "$pkg/DIAGNOSTICS.sha256"
@@ -75,7 +77,7 @@ fi
 apply_tokenization() {
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-tokenization.patch"
 }
-if [[ "$mode" != tokenization ]]; then
+if [[ "$mode" != tokenization && "$mode" != reasoning_parser ]]; then
   apply_tokenization --dry-run
   apply_tokenization
   sha256sum --quiet -c "$pkg/TOKENIZATION.sha256"
@@ -83,7 +85,15 @@ fi
 apply_reasoning_parser() {
   patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-reasoning-parser.patch"
 }
-apply_reasoning_parser --dry-run
-apply_reasoning_parser
+if [[ "$mode" != reasoning_parser ]]; then
+  apply_reasoning_parser --dry-run
+  apply_reasoning_parser
+  sha256sum --quiet -c "$pkg/REASONING_PARSER.sha256"
+fi
+apply_v2_bugfixes() {
+  patch -s -F 0 -p1 --forward --batch "$@" < "$pkg/qwen4-v2-bugfixes.patch"
+}
+apply_v2_bugfixes --dry-run
+apply_v2_bugfixes
 sha256sum --quiet -c "$pkg/PATCHED.sha256"
 echo "Verified $mode -> patched sources."

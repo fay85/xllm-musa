@@ -44,6 +44,10 @@ ReasoningResult ReasoningDetector::detect_and_parse(std::string& text) {
       in_reasoning_ || absl::StrContains(text, think_start_token_);
 
   if (!in_reasoning) {
+    if (!think_end_token_.empty() && absl::StrContains(text, think_end_token_)) {
+      return ReasoningResult(
+          absl::StrReplaceAll(text, {{think_end_token_, ""}}), std::nullopt);
+    }
     return ReasoningResult(text, std::nullopt);
   }
 
@@ -59,7 +63,14 @@ ReasoningResult ReasoningDetector::detect_and_parse(std::string& text) {
       absl::StrSplit(processed_text, absl::MaxSplits(think_end_token_, 1));
 
   std::string reasoning_text = std::string(parts[0]);
-  std::string normal_text = parts.size() > 1 ? absl_trim(parts[1]) : "";
+  std::string normal_raw = parts.size() > 1 ? std::string(parts[1]) : "";
+  if (!think_end_token_.empty() &&
+      absl::StrContains(normal_raw, think_end_token_)) {
+    absl::StrReplaceAll(
+        {{absl::string_view(think_end_token_), absl::string_view()}},
+        &normal_raw);
+  }
+  std::string normal_text = absl_trim(normal_raw);
 
   return ReasoningResult(normal_text, reasoning_text);
 }
@@ -95,7 +106,14 @@ ReasoningResult ReasoningDetector::parse_streaming_increment(
         absl::StrSplit(current_text, absl::MaxSplits(think_end_token_, 1));
 
     std::string reasoning_text = std::string(parts[0]);
-    std::string normal_text = parts.size() > 1 ? absl_trim(parts[1]) : "";
+    std::string normal_raw = parts.size() > 1 ? std::string(parts[1]) : "";
+    if (!think_end_token_.empty() &&
+        absl::StrContains(normal_raw, think_end_token_)) {
+      absl::StrReplaceAll(
+          {{absl::string_view(think_end_token_), absl::string_view()}},
+          &normal_raw);
+    }
+    std::string normal_text = absl_trim(normal_raw);
 
     buffer_.clear();
     in_reasoning_ = false;
@@ -113,9 +131,19 @@ ReasoningResult ReasoningDetector::parse_streaming_increment(
     }
   }
 
-  // If we're not in a reasoning block return as normal text
+  // If we're not in a reasoning block, strip any stray closing think tag
+  // before returning normal text.
   if (!in_reasoning_) {
     buffer_.clear();
+    if (!think_end_token_.empty() &&
+        absl::StrContains(current_text, think_end_token_)) {
+      absl::StrReplaceAll(
+          {{absl::string_view(think_end_token_), absl::string_view()}},
+          &current_text);
+      if (current_text.empty()) {
+        return ReasoningResult();
+      }
+    }
     return ReasoningResult(std::string(current_text), std::nullopt);
   }
 

@@ -1,0 +1,356 @@
+--- a/third_party/xllm/xllm/parser/reasoning_detector.cpp
++++ b/third_party/xllm/xllm/parser/reasoning_detector.cpp
+@@ -44,6 +44,10 @@
+       in_reasoning_ || absl::StrContains(text, think_start_token_);
+ 
+   if (!in_reasoning) {
++    if (!think_end_token_.empty() && absl::StrContains(text, think_end_token_)) {
++      return ReasoningResult(
++          absl::StrReplaceAll(text, {{think_end_token_, ""}}), std::nullopt);
++    }
+     return ReasoningResult(text, std::nullopt);
+   }
+ 
+@@ -59,7 +63,14 @@
+       absl::StrSplit(processed_text, absl::MaxSplits(think_end_token_, 1));
+ 
+   std::string reasoning_text = std::string(parts[0]);
+-  std::string normal_text = parts.size() > 1 ? absl_trim(parts[1]) : "";
++  std::string normal_raw = parts.size() > 1 ? std::string(parts[1]) : "";
++  if (!think_end_token_.empty() &&
++      absl::StrContains(normal_raw, think_end_token_)) {
++    absl::StrReplaceAll(
++        {{absl::string_view(think_end_token_), absl::string_view()}},
++        &normal_raw);
++  }
++  std::string normal_text = absl_trim(normal_raw);
+ 
+   return ReasoningResult(normal_text, reasoning_text);
+ }
+@@ -95,7 +106,14 @@
+         absl::StrSplit(current_text, absl::MaxSplits(think_end_token_, 1));
+ 
+     std::string reasoning_text = std::string(parts[0]);
+-    std::string normal_text = parts.size() > 1 ? absl_trim(parts[1]) : "";
++    std::string normal_raw = parts.size() > 1 ? std::string(parts[1]) : "";
++    if (!think_end_token_.empty() &&
++        absl::StrContains(normal_raw, think_end_token_)) {
++      absl::StrReplaceAll(
++          {{absl::string_view(think_end_token_), absl::string_view()}},
++          &normal_raw);
++    }
++    std::string normal_text = absl_trim(normal_raw);
+ 
+     buffer_.clear();
+     in_reasoning_ = false;
+@@ -113,9 +131,19 @@
+     }
+   }
+ 
+-  // If we're not in a reasoning block return as normal text
++  // If we're not in a reasoning block, strip any stray closing think tag
++  // before returning normal text.
+   if (!in_reasoning_) {
+     buffer_.clear();
++    if (!think_end_token_.empty() &&
++        absl::StrContains(current_text, think_end_token_)) {
++      absl::StrReplaceAll(
++          {{absl::string_view(think_end_token_), absl::string_view()}},
++          &current_text);
++      if (current_text.empty()) {
++        return ReasoningResult();
++      }
++    }
+     return ReasoningResult(std::string(current_text), std::nullopt);
+   }
+ 
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp
+@@ -29,38 +29,117 @@
+ 
+ namespace {
+ 
+-// A malformed invocation may end immediately before a real Qwen call.
+-// Only drop the orphan pair in that context. Keep literal XML elsewhere,
+-// including the case where the stream ends while we wait for lookahead.
+-// A null result needs more input; zero means ordinary text.
+-std::optional<size_t> orphan_tool_tail(std::string_view input) {
++// Drop orphan closing tool markup outside an active call in two exact cases:
++// 1. `</parameter>\s*</invoke>\s*` immediately before `<tool_call>`/`<function=`.
++// 2. Zero or more `</parameter>`/`</function>`/`</invoke>` tags terminated by
++//    the protocol closer `</tool_call>` (plus an optional redundant `>` as in
++//    `</tool_call>>`).
++// Literal XML without a real opener or `</tool_call>` is preserved untouched.
++// A null result needs more input (when !final); zero means ordinary text.
++std::optional<size_t> orphan_tool_tail(std::string_view input,
++                                       bool final = false) {
+   constexpr size_t kMaxGap = 64;
+-  std::string_view rest = input;
+-  for (std::string_view tag : {"</parameter>", "</invoke>"}) {
+-    if (rest.size() < tag.size()) {
+-      if (tag.starts_with(rest)) {
+-        return std::nullopt;
+-      }
+-      return 0;
+-    }
+-    if (!rest.starts_with(tag)) {
+-      return 0;
+-    }
+-    rest.remove_prefix(tag.size());
++  auto skip_ws = [](std::string_view& s) -> bool {
+     size_t gap = 0;
+-    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest[0]))) {
++    while (!s.empty() && std::isspace(static_cast<unsigned char>(s[0]))) {
+       if (++gap > kMaxGap) {
+-        return 0;
++        return false;
+       }
+-      rest.remove_prefix(1);
++      s.remove_prefix(1);
+     }
++    return true;
++  };
++  auto match_tag = [](std::string_view& s, std::string_view tag) -> int {
++    if (s.size() < tag.size()) {
++      return tag.starts_with(s) ? -1 : 0;
++    }
++    if (!s.starts_with(tag)) {
++      return 0;
++    }
++    s.remove_prefix(tag.size());
++    return 1;
++  };
++
++  if (input.empty() || input[0] != '<') {
++    return 0;
++  }
++  if (input.size() == 1) {
++    return final ? std::optional<size_t>(0) : std::nullopt;
+   }
+-  for (std::string_view opener : {"<tool_call>", "<function="}) {
+-    if (rest.starts_with(opener)) {
++  if (input[1] != '/') {
++    return 0;
++  }
++
++  std::string_view rest = input;
++  int param_count = 0;
++  int invoke_count = 0;
++  bool last_was_invoke_after_param = false;
++  constexpr std::string_view kToolClose = "</tool_call>";
++
++  for (int step = 0; step < 16; ++step) {
++    const int tc = match_tag(rest, kToolClose);
++    if (tc == -1) {
++      return final ? std::optional<size_t>(0) : std::nullopt;
++    }
++    if (tc == 1) {
++      if (rest.empty()) {
++        if (!final) {
++          return std::nullopt;
++        }
++        return input.size();
++      }
++      if (rest[0] == '>') {
++        rest.remove_prefix(1);
++      }
+       return input.size() - rest.size();
+     }
+-    if (opener.starts_with(rest)) {
+-      return std::nullopt;
++
++    if (last_was_invoke_after_param) {
++      for (std::string_view opener : {"<tool_call>", "<function="}) {
++        if (rest.starts_with(opener)) {
++          return input.size() - rest.size();
++        }
++        if (opener.starts_with(rest)) {
++          return final ? std::optional<size_t>(0) : std::nullopt;
++        }
++      }
++    }
++
++    bool matched = false;
++    bool need_more = false;
++    for (std::string_view tag : {"</parameter>", "</function>", "</invoke>"}) {
++      std::string_view probe = rest;
++      const int m = match_tag(probe, tag);
++      if (m == 1) {
++        rest = probe;
++        matched = true;
++        if (tag == "</parameter>") {
++          ++param_count;
++          last_was_invoke_after_param = false;
++        } else if (tag == "</invoke>") {
++          ++invoke_count;
++          last_was_invoke_after_param =
++              (step == 1 && param_count == 1 && invoke_count == 1);
++        } else {
++          last_was_invoke_after_param = false;
++        }
++        break;
++      }
++      if (m == -1) {
++        need_more = true;
++      }
++    }
++    if (!matched) {
++      if (need_more && !final) {
++        return std::nullopt;
++      }
++      return 0;
++    }
++    if (!skip_ws(rest)) {
++      return 0;
++    }
++    if (rest.empty()) {
++      return final ? std::optional<size_t>(0) : std::nullopt;
+     }
+   }
+   return 0;
+@@ -361,6 +440,14 @@
+   if (invalid_tool_output(true)) {
+     return {};
+   }
++  while (!code_ticks_ && !buffer_.empty()) {
++    const auto skip = orphan_tool_tail(buffer_, /*final=*/true);
++    if (skip && *skip > 0) {
++      buffer_.erase(0, *skip);
++    } else {
++      break;
++    }
++  }
+   std::string tail;
+   tail.swap(buffer_);
+   parsed_pos_ = 0;
+--- a/xllm_service/chat_template/jinja_chat_template.cpp
++++ b/xllm_service/chat_template/jinja_chat_template.cpp
+@@ -365,8 +365,16 @@
+   if (!qwen4_detail::is_qwen4_chat_template(args_.chat_template())) {
+     return std::nullopt;
+   }
+-  return qwen4_detail::build_qwen4_segments(
++  auto segs = qwen4_detail::build_qwen4_segments(
+       messages, json_tools, chat_template_kwargs, /*add_generation_prompt=*/true);
++  if (segs.has_value()) {
++    LOG_FIRST_N(INFO, 1) << "Qwen4 segmented tokenization active (gateway).";
++  } else {
++    LOG_FIRST_N(WARNING, 5)
++        << "Qwen4 segmented tokenization returned nullopt; falling back to "
++           "flat Jinja template rendering (gateway).";
++  }
++  return segs;
+ }
+ 
+ std::optional<std::string> JinjaChatTemplate::apply(
+--- a/xllm_service/chat_template/qwen4_segments.h
++++ b/xllm_service/chat_template/qwen4_segments.h
+@@ -35,7 +35,13 @@
+ namespace qwen4_detail {
+ 
+ inline bool is_qwen4_chat_template(std::string_view tmpl) {
+-  return tmpl.find("Qwen4 Jinja chat template") != std::string_view::npos;
++  if (tmpl.find("Qwen4 Jinja chat template") != std::string_view::npos) {
++    return true;
++  }
++  return tmpl.find("Reasoning effort is set to ") != std::string_view::npos &&
++         tmpl.find("<function={function-name}>") != std::string_view::npos &&
++         tmpl.find("<think>") != std::string_view::npos &&
++         tmpl.find("<|im_start|>") != std::string_view::npos;
+ }
+ 
+ inline void canonicalize_schema_numbers(nlohmann::ordered_json& value) {
+--- a/xllm_service/http_service/request_execution_context.h
++++ b/xllm_service/http_service/request_execution_context.h
+@@ -72,7 +72,18 @@
+   body["model"] = request.model;
+   body["max_tokens"] = request.canonical_request->effective_max_new_tokens();
+   body["stream"] = request.stream;
+-  if (!request.reasoning_parser_preference.empty()) {
++  if (request.chat_template_kwargs.is_object() &&
++      !request.chat_template_kwargs.empty()) {
++    auto& dst = body["chat_template_kwargs"];
++    if (!dst.is_object()) {
++      dst = nlohmann::json::object();
++    }
++    for (auto it = request.chat_template_kwargs.begin();
++         it != request.chat_template_kwargs.end(); ++it) {
++      dst[it.key()] = it.value();
++    }
++  }
++  if (!request.reasoning_parser_preference.empty() || !request.tools.empty()) {
+     body["skip_special_tokens"] = false;
+   }
+   if (remote) {
+--- a/xllm_service/scheduler/response_handler.cpp
++++ b/xllm_service/scheduler/response_handler.cpp
+@@ -104,6 +104,8 @@
+       "<|assistant|>",
+       "<|system|>",
+       "<|endoftext|>",
++      "<|im_end|>",
++      "<|im_start|>",
+   };
+   for (const auto& token : kControlTokens) {
+     size_t pos = 0;
+--- a/xllm_service/scheduler/xllm_chat_parse_bridge.cpp
++++ b/xllm_service/scheduler/xllm_chat_parse_bridge.cpp
+@@ -366,16 +366,37 @@
+     }
+   }
+ 
++  const bool split_reasoning_first =
++      !suppress_reasoning_output &&
++      (reasoning_parser_format == "qwen3" ||
++       reasoning_parser_format == "qwen35" ||
++       reasoning_parser_format == "qwen3-thinking" ||
++       reasoning_parser_format == "qwen35-thinking");
++  if (split_reasoning_first) {
++    split_reasoning();
++  }
++
+   if (!tools.empty() && !parser_format.empty() && !result.text.empty()) {
+     auto xllm_tools = to_xllm_tools(tools);
+     xllm::function_call::FunctionCallParser parser(xllm_tools, parser_format);
+ 
+-    if (parser.has_tool_call(result.text)) {
+-      const auto* qwen = dynamic_cast<xllm::function_call::Qwen3CoderDetector*>(
++    const bool has_qwen_orphan_close =
++        parser_format == "qwen3_coder" &&
++        result.text.find("</tool_call>") != std::string::npos;
++    if (parser.has_tool_call(result.text) || has_qwen_orphan_close) {
++      auto* qwen = dynamic_cast<xllm::function_call::Qwen3CoderDetector*>(
+           parser.get_detector());
+       try {
+-        auto [parsed_text, call_info_list] =
+-            parser.parse_non_stream(result.text);
++        std::string parsed_text;
++        std::vector<xllm::function_call::ToolCallItem> call_info_list;
++        if (qwen) {
++          auto parsed = qwen->detect_and_parse(result.text, xllm_tools);
++          parsed_text = std::move(parsed.normal_text);
++          call_info_list = std::move(parsed.calls);
++        } else {
++          std::tie(parsed_text, call_info_list) =
++              parser.parse_non_stream(result.text);
++        }
+         if (qwen && qwen->invalid_tool_output(true)) {
+           result.invalid_tool_output = true;
+           result.text.clear();
+@@ -420,13 +441,14 @@
+     }
+   }
+ 
+-  if (!suppress_reasoning_output) {
++  if (!suppress_reasoning_output && !split_reasoning_first) {
+     split_reasoning();
+   }
+ 
+   // Keep the closing marker until after reasoning separation. Stripping it
+   // before parsing could consume the real answer preceding a tool call.
+-  if (!suppress_reasoning_output && result.tool_calls.has_value()) {
++  if (!suppress_reasoning_output &&
++      (result.tool_calls.has_value() || !reasoning_parser_format.empty())) {
+     result.text = strip_think_end(std::move(result.text));
+   }
+   return result;

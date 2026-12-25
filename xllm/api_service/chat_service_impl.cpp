@@ -670,7 +670,8 @@ void ChatServiceImpl::process_async_rpc_impl(
   // Preserve parser-relevant special tokens in decoded output
   // so tool call detectors can match their control markers.
   // Aligns with vLLM parser adjust_request behavior.
-  if (!tool_call_parser_format_.empty() && !request_params.tools.empty()) {
+  if ((!tool_call_parser_format_.empty() && !request_params.tools.empty()) ||
+      !reasoning_parser_format_.empty()) {
     request_params.skip_special_tokens = false;
   }
 
@@ -762,7 +763,8 @@ void ChatServiceImpl::process_async_impl(std::shared_ptr<ChatCall> call) {
     request_params.decode_address = rpc_request.routing().decode_name();
   }
 
-  if (!tool_call_parser_format_.empty() && !request_params.tools.empty()) {
+  if ((!tool_call_parser_format_.empty() && !request_params.tools.empty()) ||
+      !reasoning_parser_format_.empty()) {
     request_params.skip_special_tokens = false;
   }
 
@@ -905,6 +907,11 @@ void MMChatServiceImpl::process_async_impl(std::shared_ptr<MMChatCall> call) {
 
   RequestParams request_params(
       rpc_request, call->get_x_request_id(), call->get_x_request_time());
+
+  if ((!tool_call_parser_format_.empty() && !request_params.tools.empty()) ||
+      !reasoning_parser_format_.empty()) {
+    request_params.skip_special_tokens = false;
+  }
 
   bool include_usage = false;
   if (rpc_request.has_stream_options()) {

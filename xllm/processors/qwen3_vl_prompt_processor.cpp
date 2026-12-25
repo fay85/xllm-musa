@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include "core/framework/tokenizer/tokenizer.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -151,19 +153,10 @@ bool Qwen3VLPromptProcessor::process(std::string& prompt,
 bool Qwen3VLPromptProcessor::expand_pretokenized(
     const std::vector<int32_t>& base_tokens,
     const MMData& mm_data,
-    std::vector<int32_t>& out_tokens) {
+    std::vector<int32_t>& out_tokens,
+    const Tokenizer* tokenizer) {
   if (base_tokens.empty()) {
     return false;
-  }
-  if (auto vres = mm_data.get<torch::Tensor>("video_grid_thw")) {
-    if (vres.value().defined() && vres.value().numel() > 0) {
-      return false;
-    }
-  }
-  for (int32_t tid : base_tokens) {
-    if (tid == video_token_id_) {
-      return false;
-    }
   }
 
   torch::Tensor image_grid_thw;
@@ -175,17 +168,30 @@ bool Qwen3VLPromptProcessor::expand_pretokenized(
           ? static_cast<int32_t>(image_grid_thw.size(0))
           : 0;
 
-  int32_t placeholder_count = 0;
+  torch::Tensor video_grid_thw;
+  if (auto vres = mm_data.get<torch::Tensor>("video_grid_thw")) {
+    video_grid_thw = vres.value();
+  }
+  const int32_t expected_videos =
+      (video_grid_thw.defined() && video_grid_thw.numel() > 0)
+          ? static_cast<int32_t>(video_grid_thw.size(0))
+          : 0;
+
+  int32_t image_placeholders = 0;
+  int32_t video_placeholders = 0;
   for (int32_t tid : base_tokens) {
     if (tid == image_token_id_) {
-      ++placeholder_count;
+      ++image_placeholders;
+    } else if (tid == video_token_id_) {
+      ++video_placeholders;
     }
   }
-  if (placeholder_count != expected_images) {
+  if (image_placeholders != expected_images ||
+      video_placeholders != expected_videos) {
     return false;
   }
 
-  if (expected_images == 0) {
+  if (expected_images == 0 && expected_videos == 0) {
     out_tokens = base_tokens;
     return true;
   }
@@ -194,6 +200,7 @@ bool Qwen3VLPromptProcessor::expand_pretokenized(
   if (merge_length <= 0) {
     return false;
   }
+
   std::vector<int32_t> per_image_tokens(expected_images, 0);
   size_t total_extra = 0;
   for (int32_t idx = 0; idx < expected_images; ++idx) {
@@ -206,18 +213,73 @@ bool Qwen3VLPromptProcessor::expand_pretokenized(
     total_extra += static_cast<size_t>(n - 1);
   }
 
+  std::vector<VideoMetadata> video_metadata;
+  if (expected_videos > 0) {
+    if (tokenizer == nullptr) {
+      return false;
+    }
+    mm_data.get_metadata(MMType::VIDEO, video_metadata);
+    if (video_metadata.size() != static_cast<size_t>(expected_videos)) {
+      return false;
+    }
+    for (int32_t idx = 0; idx < expected_videos; ++idx) {
+      if (video_metadata[idx].timestamps.empty()) {
+        return false;
+      }
+      const int32_t n =
+          video_grid_thw[idx].prod().item<int32_t>() / merge_length;
+      if (n <= 0) {
+        return false;
+      }
+      total_extra += static_cast<size_t>(n) +
+                     static_cast<size_t>(video_grid_thw[idx][0].item<int32_t>()) * 12;
+    }
+  }
+
   out_tokens.clear();
   out_tokens.reserve(base_tokens.size() + total_extra);
   int32_t img_idx = 0;
-  for (int32_t tid : base_tokens) {
+  int32_t vid_idx = 0;
+  std::vector<int32_t> ts_ids;
+  for (size_t i = 0; i < base_tokens.size(); ++i) {
+    const int32_t tid = base_tokens[i];
     if (tid == image_token_id_) {
       out_tokens.insert(
           out_tokens.end(), per_image_tokens[img_idx++], image_token_id_);
-    } else {
-      out_tokens.push_back(tid);
+      continue;
     }
+    const bool wrapped_video =
+        tid == vision_start_token_id_ && i + 2 < base_tokens.size() &&
+        base_tokens[i + 1] == video_token_id_ &&
+        base_tokens[i + 2] == vision_end_token_id_;
+    if (wrapped_video || tid == video_token_id_) {
+      const int32_t num_frames = video_grid_thw[vid_idx][0].item<int32_t>();
+      const int32_t token_num = video_grid_thw[vid_idx][1].item<int32_t>() *
+                                video_grid_thw[vid_idx][2].item<int32_t>() /
+                                merge_length;
+      auto selected = build_timestamps(video_metadata[vid_idx].timestamps,
+                                       static_cast<size_t>(num_frames),
+                                       temporal_patch_size_);
+      for (int32_t f = 0; f < num_frames; ++f) {
+        ts_ids.clear();
+        if (!tokenizer->encode_plain(format_timestamp_str(selected[f]),
+                                     &ts_ids)) {
+          return false;
+        }
+        out_tokens.insert(out_tokens.end(), ts_ids.begin(), ts_ids.end());
+        out_tokens.push_back(vision_start_token_id_);
+        out_tokens.insert(out_tokens.end(), token_num, video_token_id_);
+        out_tokens.push_back(vision_end_token_id_);
+      }
+      ++vid_idx;
+      if (wrapped_video) {
+        i += 2;
+      }
+      continue;
+    }
+    out_tokens.push_back(tid);
   }
-  return img_idx == expected_images;
+  return img_idx == expected_images && vid_idx == expected_videos;
 }
 
 bool Qwen3VLPromptProcessor::find_mm_spans(

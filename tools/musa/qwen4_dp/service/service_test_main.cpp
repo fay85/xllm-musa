@@ -470,3 +470,137 @@ int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+#include "chat_template/qwen4_segments.h"
+#include "http_service/request_execution_context.h"
+#include "scheduler/xllm_chat_parse_bridge.h"
+#include "xllm/parser/reasoning_detector.h"
+
+TEST(Qwen4ToolDetector, StripsOrphanToolCallClosingTailAndPreservesRest) {
+  using xllm::function_call::Qwen3CoderDetector;
+  const auto tools = guard_tools();
+  const std::string input =
+      "e=温暖|我这边暂时没法直接拨打电话呢。\n"
+      "</parameter>\n</parameter>\n</tool_call>>"
+      "e=温暖|您可以用手机给家人朋友打个电话，这样更方便沟通。";
+  const std::string expected =
+      "e=温暖|我这边暂时没法直接拨打电话呢。\n"
+      "e=温暖|您可以用手机给家人朋友打个电话，这样更方便沟通。";
+
+  Qwen3CoderDetector nonstream;
+  auto res = nonstream.detect_and_parse(input, tools);
+  EXPECT_FALSE(nonstream.invalid_tool_output(true));
+  EXPECT_TRUE(res.calls.empty());
+  EXPECT_EQ(res.normal_text, expected);
+
+  // Every 1-byte streaming split boundary
+  {
+    Qwen3CoderDetector stream;
+    std::string out;
+    for (char ch : input) {
+      auto d = stream.parse_streaming_increment(std::string(1, ch), tools);
+      ASSERT_TRUE(d.calls.empty());
+      out += d.normal_text;
+    }
+    out += stream.finish_preserved_text();
+    EXPECT_FALSE(stream.invalid_tool_output(true));
+    EXPECT_EQ(out, expected);
+  }
+
+  // Standalone orphan </tool_call> at EOS
+  {
+    const std::string eos_in = "hello</tool_call>";
+    Qwen3CoderDetector stream;
+    std::string out;
+    for (char ch : eos_in) {
+      auto d = stream.parse_streaming_increment(std::string(1, ch), tools);
+      ASSERT_TRUE(d.calls.empty());
+      out += d.normal_text;
+    }
+    out += stream.finish_preserved_text();
+    EXPECT_EQ(out, "hello");
+  }
+
+  // Non-streaming chat parse bridge with orphan closing tail (no <tool_call> opener)
+  {
+    xllm_service::JsonTool jt;
+    jt.type = "function";
+    jt.function.name = "probe";
+    jt.function.parameters = nlohmann::json::parse(
+        R"({"properties":{"v":{"type":"string"}}})");
+    google::protobuf::Arena arena;
+    auto parsed = xllm_service::parse_chat_output_with_xllm(
+        input, {jt}, "qwen4_moe", "stop", "qwen3_coder", "qwen35",
+        /*force_reasoning=*/false, &arena, /*suppress_reasoning_output=*/false);
+    EXPECT_FALSE(parsed.invalid_tool_output);
+    EXPECT_FALSE(parsed.tool_calls.has_value());
+    EXPECT_EQ(parsed.finish_reason, "stop");
+    EXPECT_EQ(parsed.text, expected);
+  }
+}
+
+TEST(Qwen4ToolDetector, StripsStrayThinkEndAndSplitsReasoningBeforeTools) {
+  // 1. Stray </think> when thinking is off (POCV2_S5A_0093 & V25_S8F_SR_0018)
+  {
+    xllm::ReasoningDetector det("<think>", "</think>", /*force_reasoning=*/false,
+                                /*stream_reasoning=*/true);
+    std::string s1 = "line1</think>line2";
+    auto r1 = det.detect_and_parse(s1);
+    EXPECT_FALSE(r1.reasoning_text.has_value());
+    EXPECT_EQ(r1.normal_text.value_or(""), "line1line2");
+
+    std::string s2 = "</think>";
+    auto r2 = det.detect_and_parse(s2);
+    EXPECT_FALSE(r2.reasoning_text.has_value());
+    EXPECT_EQ(r2.normal_text.value_or(""), "");
+  }
+  {
+    xllm::ReasoningDetector det("<think>", "</think>", /*force_reasoning=*/false,
+                                /*stream_reasoning=*/true);
+    std::string c1 = "line1</think>line2";
+    auto r1 = det.parse_streaming_increment(c1);
+    EXPECT_FALSE(r1.reasoning_text.has_value());
+    EXPECT_EQ(r1.normal_text.value_or(""), "line1line2");
+
+    std::string c2 = "</think>";
+    auto r2 = det.parse_streaming_increment(c2);
+    EXPECT_FALSE(r2.reasoning_text.has_value());
+    EXPECT_FALSE(r2.normal_text.has_value());
+  }
+
+  // 2. Non-stream: backticks and <function=...> inside <think> must NOT break
+  // real tool call after </think>.
+  {
+    xllm_service::JsonTool jt;
+    jt.type = "function";
+    jt.function.name = "probe";
+    jt.function.parameters = nlohmann::json::parse(
+        R"({"properties":{"v":{"type":"string"}}})");
+    const std::string raw =
+        "Let me check ```unclosed and draft <function=other> first.</think>"
+        "ok<tool_call>\n<function=probe>\n<parameter=v>\nhi\n</parameter>\n"
+        "</function>\n</tool_call>";
+    google::protobuf::Arena arena;
+    auto parsed = xllm_service::parse_chat_output_with_xllm(
+        raw, {jt}, "qwen4_moe", "stop", "qwen3_coder", "qwen35",
+        /*force_reasoning=*/true, &arena, /*suppress_reasoning_output=*/false);
+    EXPECT_FALSE(parsed.invalid_tool_output);
+    ASSERT_TRUE(parsed.reasoning_content.has_value());
+    EXPECT_NE(parsed.reasoning_content->find("unclosed"), std::string::npos);
+    EXPECT_EQ(parsed.text, "ok");
+    ASSERT_TRUE(parsed.tool_calls.has_value());
+    ASSERT_EQ(parsed.tool_calls->size(), 1);
+    EXPECT_EQ((*parsed.tool_calls)[0].function().name(), "probe");
+    EXPECT_EQ(parsed.finish_reason, "tool_calls");
+  }
+
+  // 3. reasoning_effort="off" disables force_reasoning; template detection
+  // works even without the comment header.
+  EXPECT_FALSE(xllm_service::get_enable_thinking_from_request(
+      nlohmann::json({{"reasoning_effort", "off"}}), "qwen35"));
+  EXPECT_TRUE(xllm_service::get_enable_thinking_from_request(
+      nlohmann::json({{"reasoning_effort", "xhigh"}}), "qwen35"));
+  EXPECT_TRUE(xllm_service::qwen4_detail::is_qwen4_chat_template(
+      "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort "
+      "+ '.' -}}<function={function-name}><think>"));
+}

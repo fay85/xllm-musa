@@ -36,7 +36,13 @@ namespace xllm {
 namespace qwen4_detail {
 
 inline bool is_qwen4_chat_template(std::string_view tmpl) {
-  return tmpl.find("Qwen4 Jinja chat template") != std::string_view::npos;
+  if (tmpl.find("Qwen4 Jinja chat template") != std::string_view::npos) {
+    return true;
+  }
+  return tmpl.find("Reasoning effort is set to ") != std::string_view::npos &&
+         tmpl.find("<function={function-name}>") != std::string_view::npos &&
+         tmpl.find("<think>") != std::string_view::npos &&
+         tmpl.find("<|im_start|>") != std::string_view::npos;
 }
 
 inline void canonicalize_schema_numbers(nlohmann::ordered_json& value) {

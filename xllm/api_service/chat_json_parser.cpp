@@ -95,6 +95,30 @@ std::pair<Status, std::string> VlmChatJsonParser::preprocess(
       return {status, ""};
     }
 
+    // Mirror LlmChatJsonParser: validate chat_template_kwargs and forward
+    // top-level reasoning_effort into chat_template_kwargs for VLM requests.
+    const auto kwargs_it = json.find("chat_template_kwargs");
+    if (kwargs_it != json.end() && !kwargs_it->is_null() &&
+        !kwargs_it->is_object()) {
+      return {Status(StatusCode::INVALID_ARGUMENT,
+                     "chat_template_kwargs must be an object or null."),
+              ""};
+    }
+    const auto effort_it = json.find("reasoning_effort");
+    if (effort_it != json.end() && effort_it->is_string()) {
+      const std::string effort = effort_it->get<std::string>();
+      if (kwargs_it == json.end() || kwargs_it->is_null()) {
+        json["chat_template_kwargs"] = {{"reasoning_effort", effort}};
+        modified = true;
+      } else {
+        const auto nested_effort = kwargs_it->find("reasoning_effort");
+        if (nested_effort == kwargs_it->end() || !nested_effort->is_string()) {
+          json["chat_template_kwargs"]["reasoning_effort"] = effort;
+          modified = true;
+        }
+      }
+    }
+
     if (!json.contains("messages") || !json["messages"].is_array()) {
       return modified ? std::make_pair(Status(), json.dump())
                       : std::make_pair(Status(), std::move(json_str));
