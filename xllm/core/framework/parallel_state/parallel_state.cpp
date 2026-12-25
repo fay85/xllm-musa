@@ -15,7 +15,9 @@ limitations under the License.
 
 #include "parallel_state.h"
 
+#include "core/platform/platform.h"
 #include "core/util/utils.h"
+#include "musa/independent_dp.h"
 #include "runtime/options.h"
 #include "util/net.h"
 
@@ -63,6 +65,13 @@ torch::Tensor assemble_gathered(const torch::Tensor& stacked_tensor,
 }
 
 }  // namespace
+
+bool supports_async_dp_step(const ModelArgs& args,
+                            std::string_view model_impl,
+                            bool overlap) {
+  return Platform::is_musa() &&
+         musa::supports_async_dp_step(args, model_impl, overlap);
+}
 
 std::optional<ParallelArgs> get_dp_attn_parallel_args(
     const ParallelArgs& parallel_args) {

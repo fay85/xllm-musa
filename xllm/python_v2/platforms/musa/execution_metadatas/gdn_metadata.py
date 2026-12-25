@@ -128,9 +128,16 @@ def verify_slots_are_conflict_free(metadata: AttentionMetadataView) -> bool:
         return read is None and write is None
     read_host = metadata.linear_state_read_ids_host_values
     write_host = metadata.linear_state_write_ids_host_values
+    if same_state_indices(read, write):
+        if write.numel() <= 1:
+            return True
+        owners = write_host or read_host
+        if owners is None or len(owners) != write.numel():
+            owners = write.tolist()
+        return _host_slots_conflict_free(owners, owners)
     if read_host is not None and write_host is not None:
         return _host_slots_conflict_free(read_host, write_host)
-    return same_state_indices(read, write)
+    return False
 
 
 def _spec_verify_metadata(
@@ -430,7 +437,7 @@ class GdnMetadataBuilder:
                 raise ValueError("GDN verify state indices and acceptance must be request-scoped")
             if shared_rw and not same_state_indices(read, write):
                 raise ValueError("In-place GDN verify graphs require shared read and write slots")
-            if persistent_metadata.allow_inplace_verify and not dummy and not verify_slots_are_conflict_free(metadata):
+            if (shared_rw or persistent_metadata.allow_inplace_verify) and not verify_slots_are_conflict_free(metadata):
                 raise ValueError("In-place GDN verify graphs require conflict-free read and write slots")
             update_verify = getattr(torch.ops.xllm_ops, "gdn_update_verify_metadata", None)
             if (
@@ -544,7 +551,15 @@ class Qwen4GdnMetadataBuilder(GdnMetadataBuilder):
         read, write = _state_indices(metadata)
         if read is None or write is None:
             return read is None and write is None
-        return same_state_indices(read, write)
+        return same_state_indices(read, write) and verify_slots_are_conflict_free(metadata)
+
+    def _build_spec_verify(self, batch: InputBatch, metadata: AttentionMetadataView) -> GdnSpecVerifyMetadata:
+        current = super()._build_spec_verify(batch, metadata)
+        if not current.allow_inplace_verify and same_state_indices(
+            current.read_state_indices, current.write_state_indices
+        ):
+            raise ValueError("Qwen4 GDN verify requires conflict-free checkpoint slots")
+        return current
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:
         persistent = super().allocate_persistent(input_batch, metadata)

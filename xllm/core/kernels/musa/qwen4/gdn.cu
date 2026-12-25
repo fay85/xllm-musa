@@ -662,7 +662,7 @@ __device__ __forceinline__ float load_dt_bias_f32<Bf16>(const Bf16* ptr,
 // Fused GDN speculative-verify recurrence (VK layout: [slots, vh, 128, 128]).
 // 1 warp per v_row, 4 consecutive K elements per lane in float4 registers,
 // zero __syncthreads() inside the t=0..kWidth-1 recurrence loop.
-// When kDirectWrite is true (requests == 1), checkpoints are written directly
+// When kDirectWrite is true, checkpoints are written directly
 // into state[write_idx * kWidth + t], avoiding the intermediate buffer copy.
 template <int32_t kWidth, bool kDirectWrite, typename DtBiasT>
 __global__ void __launch_bounds__(256)
@@ -698,7 +698,15 @@ __global__ void __launch_bounds__(256)
   const int32_t lane = tid & 31;  // 0..31 -> k = lane*4 .. lane*4+3
   const int32_t v_row = v_tile + warp;
 
-  if (read_slot < 0 || read_slot >= num_slots) {
+  bool valid = read_slot >= 0 && read_slot < num_slots;
+  if constexpr (kDirectWrite) {
+    if (gridDim.y > 1) {
+      const int32_t owner = write_idx[req];
+      valid = valid && owner > 0 && owner < num_slots / kWidth &&
+              read_slot / kWidth == owner;
+    }
+  }
+  if (!valid) {
     if (lane == 0) {
       const Bf16 zero_b = __float2bfloat16_rn(0.0f);
 #pragma unroll
@@ -745,15 +753,15 @@ __global__ void __launch_bounds__(256)
       s_q[t][lane * 4 + i] = qf[i] * q_inv;
       s_k[t][lane * 4 + i] = kf[i] * k_inv;
     }
-    if (lane == 0) {
-      const float av = __bfloat162float(a_in[tok * a_tok_stride + vh]) +
-                       load_dt_bias_f32(dt_bias, vh);
-      const float sp = av > 20.0f ? av : log1pf(expf(av));
-      const float g = -expf(a_log[vh]) * sp;
-      s_decay[t] = expf(g);
-      const float bv = __bfloat162float(b_in[tok * b_tok_stride + vh]);
-      s_beta[t] = 1.0f / (1.0f + expf(-bv));
-    }
+  }
+  if (warp == kWidth && lane < kWidth) {
+    const int64_t token = static_cast<int64_t>(req) * kWidth + lane;
+    const float av = __bfloat162float(a_in[token * a_tok_stride + vh]) +
+                     load_dt_bias_f32(dt_bias, vh);
+    const float softplus = av > 20.0f ? av : log1pf(expf(av));
+    s_decay[lane] = expf(-expf(a_log[vh]) * softplus);
+    const float bv = __bfloat162float(b_in[token * b_tok_stride + vh]);
+    s_beta[lane] = 1.0f / (1.0f + expf(-bv));
   }
 
   const int64_t head_stride = static_cast<int64_t>(kDim) * kDim;
@@ -1520,8 +1528,6 @@ torch::Tensor qwen4_gdn_spec_verify(
   const int32_t* widx_ptr = nullptr;
   float* inter_ptr = nullptr;
   if (direct_write) {
-    CHECK_LE(requests, 1)
-        << "Batched GDN verify must write intermediate checkpoints first";
     widx_c = write_indices->contiguous();
     CHECK(widx_c.dim() == 1 && widx_c.size(0) == requests &&
           widx_c.scalar_type() == torch::kInt32);

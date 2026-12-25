@@ -15,9 +15,11 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "common/types.h"
 
@@ -32,6 +34,18 @@ enum class GraphWarmupPlan : int8_t {
 };
 
 GraphWarmupPlan graph_warmup_plan(InstanceRole role);
+
+struct PrefillWarmupBatch {
+  int32_t tokens_per_rank;
+  std::vector<int32_t> ranks;
+};
+
+std::vector<PrefillWarmupBatch> plan_prefill_warmup_batches(
+    const std::vector<size_t>& available_blocks,
+    int32_t block_size,
+    int32_t prefill_tokens,
+    int32_t token_budget,
+    int32_t max_seqs);
 
 std::string graph_warmup_progress(int32_t completed,
                                   int32_t total,

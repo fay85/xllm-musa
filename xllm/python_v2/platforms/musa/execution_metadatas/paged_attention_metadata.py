@@ -64,6 +64,18 @@ class PagedAttentionMetadata:
     def reset_step(self) -> None:
         self.schedulers.clear()
 
+    @property
+    def cached_query_pair(self) -> tuple[int, int] | None:
+        widths = self.query_lengths
+        if not self.is_prefill or len(widths) != 2 or self.kv_lengths is None or self.kv_lengths == widths:
+            return None
+        return (widths[0], widths[1]) if min(widths) > 0 else None
+
+    def small_cached_pair(self, rows: int) -> tuple[int, int] | None:
+        """Keep short cached tails on their small-M projection kernels."""
+        widths = self.cached_query_pair
+        return widths if widths is not None and min(widths) <= 128 and sum(widths) == rows else None
+
     def resolve_kv_lengths(self) -> tuple[int, ...]:
         """Materialize device-only draft lengths once per step for host-side attention."""
         if self.kv_lengths is None:

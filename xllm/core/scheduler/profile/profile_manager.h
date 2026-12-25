@@ -97,8 +97,10 @@ class ProfileManager {
 
   void prefill_profile_prefix(const std::shared_ptr<Request>& request,
                               int32_t prefix_length);
-  std::shared_ptr<Request> generate_single_request(int32_t token_length,
-                                                   int32_t prefix_length);
+  std::shared_ptr<Request> generate_single_request(
+      int32_t token_length,
+      int32_t prefix_length,
+      std::optional<int32_t> dp_rank = std::nullopt);
   std::shared_ptr<Request> generate_single_decode_request(
       int32_t total_length,
       std::optional<int32_t> dp_rank = std::nullopt);

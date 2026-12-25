@@ -6,10 +6,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from xllm.python_v2.model_executor.forward_context import get_execution_context
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
-from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import QsaMetadata
+from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import PagedQsaRows, QsaMetadata, QsaPrefillPlan
 from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels
+from xllm.python_v2.platforms.musa.ops.attention.fa3 import AttentionParameters, PagedFA3Kernel
 from xllm.python_v2.platforms.musa.ops.cache import reshape_paged_cache
+from xllm.python_v2.platforms.musa.ops.distributed.pcp_exchange import PcpExchange
 from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
 
@@ -42,6 +45,85 @@ _QSA_PREFILL_MAX_ROWS = 512
 _QSA_PREFILL_MAX_SCORES = 4 * 1024 * 1024
 
 
+def _paged_qsa_prefill(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    batch: PagedQsaRows,
+    metadata: PagedAttentionMetadata,
+    scale: float,
+) -> torch.Tensor:
+    width = query.size(0)
+    geometry = ("qsa", batch.rows.start, width, batch.kv_length, query.shape[1:], key_cache.shape[1:], key_cache.dtype)
+    if geometry not in metadata.schedulers:
+        metadata.schedulers[geometry] = fa3_kernels.prepare_paged_prefill_scheduler(
+            query,
+            batch.lengths,
+            batch.boundaries,
+            width,
+            batch.kv_length,
+            key_cache.size(2),
+            key_cache.size(1),
+            True,
+            kv_dtype=key_cache.dtype,
+        )
+    return fa3_kernels.paged_prefill_attention(
+        query,
+        key_cache,
+        value_cache,
+        batch.lengths,
+        batch.table,
+        batch.boundaries,
+        width,
+        scale,
+        True,
+        metadata.schedulers[geometry],
+    )
+
+
+class Qwen4PagedFA3Kernel(PagedFA3Kernel):
+    """Reuse the cached pair's per-request FA3 layout across attention layers."""
+
+    def _execute(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        layer: AttentionParameters,
+        metadata: PagedAttentionMetadata,
+        window: tuple[int, int] = (-1, -1),
+        *,
+        kv_cache_written: bool = False,
+    ) -> torch.Tensor:
+        if (
+            metadata.is_prefill
+            and not metadata.is_graph
+            and kv_cache_written
+            and layer.causal
+            and window == (-1, -1)
+            and q.device.type == "musa"
+            and q.dtype == torch.bfloat16
+            and metadata.block_table is not None
+            and get_execution_context(PcpExchange) is None
+        ):
+            plan = get_execution_context(QsaPrefillPlan)
+            key_cache, value_cache = metadata.caches[layer.layer_id]
+            if (
+                plan is not None
+                and plan.budget is None
+                and plan.paged
+                and plan.paged[-1].rows.stop == q.size(0)
+                and key_cache.dtype == value_cache.dtype == q.dtype
+            ):
+                query = q.view(-1, layer.num_heads, layer.head_dim)
+                outputs = [
+                    _paged_qsa_prefill(query[batch.rows], key_cache, value_cache, batch, metadata, layer.scale)
+                    for batch in plan.paged
+                ]
+                return torch.cat(outputs).flatten(1)
+        return super()._execute(q, k, v, layer, metadata, window, kv_cache_written=kv_cache_written)
+
+
 def hybrid_qsa_prefill(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -50,61 +132,35 @@ def hybrid_qsa_prefill(
     index_cache: torch.Tensor,
     metadata: PagedAttentionMetadata,
     layer_id: int,
-    budget: int,
-    ratio: int,
+    plan: QsaPrefillPlan,
     scale: float,
 ) -> torch.Tensor:
-    table = metadata.block_table
-    assert table is not None
     key_cache, value_cache = metadata.caches[layer_id]
+    output = torch.empty_like(query, memory_format=torch.contiguous_format)
+    for packed in plan.packed:
+        rows = packed.rows
+        fa3_kernels.packed_prefill_attention(
+            query[rows], key[rows], value[rows], packed.boundaries, packed.max_query_len, scale, True, out=output[rows]
+        )
+    for paged in plan.paged:
+        output[paged.rows] = _paged_qsa_prefill(query[paged.rows], key_cache, value_cache, paged, metadata, scale)
+
     keys, values = key_cache.flatten(0, 1), value_cache.flatten(0, 1)
     use_aot = query.size(1) == 16 and keys.size(1) == 2 and hasattr(torch.ops.xllm_ops, "qwen4_qsa_prefill")
     if not use_aot:
         from mate.qsa_interface import qsa_sparse_attention
 
-    output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
-    start = 0
-    host_lengths = metadata.resolve_kv_lengths()
-    for request, (width, length) in enumerate(zip(metadata.query_lengths, host_lengths, strict=True)):
-        prefix = length - width
-        dense = min(width, max(0, budget - prefix))
-        if dense:
-            rows = slice(start, start + dense)
-            boundary_key = ("qsa_dense", dense)
-            if boundary_key not in metadata.schedulers:
-                metadata.schedulers[boundary_key] = torch.tensor([0, dense], device=query.device, dtype=torch.int32)
-            boundaries = metadata.schedulers[boundary_key]
-            if prefix == 0:
-                output[rows] = fa3_kernels.packed_prefill_attention(
-                    query[rows], key[rows], value[rows], boundaries, dense, scale, True
-                )
-            else:
-                lengths = torch.tensor([prefix + dense], device=query.device, dtype=torch.int32)
-                scheduler = fa3_kernels.prepare_paged_prefill_scheduler(
-                    query[rows], lengths, boundaries, dense, prefix + dense, keys.size(1), key_cache.size(1), True
-                )
-                output[rows] = fa3_kernels.paged_prefill_attention(
-                    query[rows],
-                    key_cache,
-                    value_cache,
-                    lengths,
-                    table[request : request + 1],
-                    boundaries,
-                    dense,
-                    scale,
-                    True,
-                    scheduler,
-                )
-        for begin in range(dense, width, _QSA_PREFILL_MAX_ROWS):
-            end = min(width, begin + _QSA_PREFILL_MAX_ROWS)
-            rows = slice(start + begin, start + end)
-            lengths = torch.arange(prefix + begin + 1, prefix + end + 1, device=query.device, dtype=torch.int32)
-            slots = torch.ops.xllm_ops.qwen4_qsa_select_slots(
+    for sparse in plan.sparse:
+        for begin in range(0, len(sparse.lengths), _QSA_PREFILL_MAX_ROWS):
+            end = min(len(sparse.lengths), begin + _QSA_PREFILL_MAX_ROWS)
+            local = slice(begin, end)
+            rows = slice(sparse.rows.start + begin, sparse.rows.start + end)
+            slots = torch.ops.xllm_ops.qwen4_qsa_select_slots.strided(
                 index_query[rows].contiguous(),
                 index_cache,
-                table[request].expand(end - begin, -1).contiguous(),
-                lengths,
-                lengths // ratio,
+                sparse.table[local],
+                sparse.lengths[local],
+                sparse.complete[local],
             )
             if use_aot:
                 torch.ops.xllm_ops.qwen4_qsa_prefill(query[rows].contiguous(), keys, values, slots, output[rows])
@@ -112,7 +168,6 @@ def hybrid_qsa_prefill(
                 qsa_sparse_attention(
                     query[rows].contiguous(), keys, values, selected_kv_indices=slots, scale=scale, out=output[rows]
                 )
-        start += width
     return output
 
 
@@ -189,6 +244,36 @@ class QsaIndexer(nn.Module):
             gate,
         )
 
+    def _mixed_verify(
+        self,
+        query: torch.Tensor,
+        index_query: torch.Tensor,
+        index_cache: torch.Tensor,
+        meta: PagedAttentionMetadata,
+        qsa: QsaMetadata,
+        gate: torch.Tensor,
+    ) -> torch.Tensor:
+        request = qsa.dense_request
+        dense, sparse = qsa.mixed_slices(meta.max_query_len, request)
+        batch = PagedQsaRows(
+            dense,
+            meta.block_table[request : request + 1],
+            meta.cu_seqlens[:2],
+            meta.kv_seq_lens[request : request + 1],
+            self.cfg.indexer_budget,
+        )
+        full = _paged_qsa_prefill(query[dense], *meta.caches[self.layer_id], batch, meta, self.scale)
+        full = (full * gate[dense].sigmoid()).flatten(1)
+        partial = self._sparse_decode(
+            query[sparse],
+            index_query[sparse],
+            index_cache,
+            replace(meta, kv_seq_lens=qsa.row_lengths[sparse], block_table=qsa.row_table[sparse]),
+            qsa.complete[sparse],
+            gate[sparse],
+        )
+        return torch.cat((full, partial) if request == 0 else (partial, full))
+
     def _sparse_prefill(
         self, query: torch.Tensor, index_query: torch.Tensor, index_cache: torch.Tensor, meta: PagedAttentionMetadata
     ) -> torch.Tensor:
@@ -256,7 +341,11 @@ class QsaIndexer(nn.Module):
         index_cache = qsa.index[self.layer_id]
         cfg = self.cfg
         dim = cfg.indexer_head_dim
-        projected = self.index_qk_proj(hidden)
+        widths = meta.small_cached_pair(len(hidden)) if meta.is_prefill else None
+        if widths is None:
+            projected = self.index_qk_proj(hidden)
+        else:
+            projected = torch.cat([self.index_qk_proj(part) for part in hidden.split(widths)])
         raw = projected[:, -dim:]
         ratio = cfg.indexer_compress_ratio
         use_pooled_index = raw.device.type == "musa" and index_cache.size(1) % ratio == 0
@@ -320,8 +409,6 @@ class QsaIndexer(nn.Module):
         ):
             qsa.prepare_decode(meta)
         if qsa.complete is not None:
-            if qsa.row_lengths is not None:
-                meta = replace(meta, kv_seq_lens=qsa.row_lengths, block_table=qsa.row_table)
             index_query = torch.ops.xllm_ops.qwen4_qsa_index_q_norm_rope(
                 projected[:, :-dim].view(-1, cfg.indexer_n_heads, dim),
                 self.q_layernorm.weight,
@@ -333,7 +420,24 @@ class QsaIndexer(nn.Module):
                 0,
                 False,
             )
-            return self._sparse_decode(query, index_query, index_cache, meta, qsa.complete, gate)
+            if qsa.dense_request is not None:
+                return self._mixed_verify(query, index_query, index_cache, meta, qsa, gate)
+            sparse_meta = meta
+            if qsa.row_lengths is not None:
+                sparse_meta = replace(meta, kv_seq_lens=qsa.row_lengths, block_table=qsa.row_table)
+            partial = self._sparse_decode(query, index_query, index_cache, sparse_meta, qsa.complete, gate)
+            if qsa.dense_mask is None:
+                return partial
+            if meta.max_query_len == 1:
+                full = fa3_kernels.paged_decode_attention(
+                    query, keys, values, qsa.dense_lengths, meta.block_table, self.scale
+                )
+            else:
+                batch = PagedQsaRows(
+                    slice(0, len(query)), meta.block_table, meta.cu_seqlens, qsa.dense_lengths, cfg.indexer_budget
+                )
+                full = _paged_qsa_prefill(query, keys, values, batch, meta, self.scale)
+            return torch.where(qsa.dense_mask[:, None], (full * gate.sigmoid()).flatten(1), partial)
         index_query = self.index_rotary(
             positions, self.q_layernorm(projected[:, :-dim].contiguous().view(-1, cfg.indexer_n_heads, dim))
         )
@@ -344,6 +448,9 @@ class QsaIndexer(nn.Module):
                 and keys.is_contiguous()
                 and values.is_contiguous()
             ):
+                plan = get_execution_context(QsaPrefillPlan)
+                if plan is None or plan.budget != cfg.indexer_budget:
+                    plan = qsa.prepare_prefill(meta, cfg.indexer_budget)
                 output = hybrid_qsa_prefill(
                     query,
                     key,
@@ -352,8 +459,7 @@ class QsaIndexer(nn.Module):
                     index_cache,
                     meta,
                     self.layer_id,
-                    cfg.indexer_budget,
-                    ratio,
+                    plan,
                     self.scale,
                 )
             else:

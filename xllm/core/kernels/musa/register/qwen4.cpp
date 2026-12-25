@@ -92,6 +92,9 @@ void register_qwen4_def(torch::Library& registry) {
       "qwen4_qsa_select_slots(Tensor query, Tensor cache, Tensor block_table, "
       "Tensor lengths, Tensor complete) -> Tensor");
   registry.def(
+      "qwen4_qsa_select_slots.strided(Tensor query, Tensor cache, Tensor "
+      "block_table, Tensor lengths, Tensor complete) -> Tensor");
+  registry.def(
       "qwen4_qsa_sparse_attention(Tensor query, Tensor key, Tensor value, "
       "Tensor indices, float scale, Tensor? gate=None) -> Tensor");
   registry.def(
@@ -236,6 +239,8 @@ void register_qwen4_impl(torch::Library& registry) {
   registry.impl("qwen4_qsa_index_q_norm_rope",
                 TORCH_FN(qwen4_qsa_index_q_norm_rope));
   registry.impl("qwen4_qsa_select_slots", TORCH_FN(qwen4_qsa_select_slots));
+  registry.impl("qwen4_qsa_select_slots.strided",
+                TORCH_FN(qwen4_qsa_select_slots));
   registry.impl("qwen4_qsa_sparse_attention",
                 TORCH_FN(qwen4_qsa_sparse_attention));
   registry.impl("qwen4_qsa_prefill", TORCH_FN(qwen4_qsa_prefill));

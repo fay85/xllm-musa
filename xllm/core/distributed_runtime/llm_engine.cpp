@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/observability/batch_observation.h"
+#include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/prefix_cache/block_hasher.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/platform/platform.h"
@@ -624,10 +625,12 @@ bool LLMEngine::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
 }
 
 bool LLMEngine::supports_async_dp_step() const {
-  return Platform::is_musa() && !worker_clients_.empty() && dp_size_ > 1 &&
-         cp_size_ == 1 && options_.ep_size() == 1 &&
-         args_.n_routed_experts() == 0 &&
-         !EPLBConfig::get_instance().enable_eplb();
+  return !worker_clients_.empty() && dp_size_ > 1 && cp_size_ == 1 &&
+         options_.ep_size() == 1 && !EPLBConfig::get_instance().enable_eplb() &&
+         parallel_state::supports_async_dp_step(
+             args_,
+             ModelConfig::get_instance().model_impl(),
+             options_.enable_schedule_overlap());
 }
 
 void LLMEngine::fill_dp_group_metadata(ParallelInput& parallel,
@@ -711,24 +714,43 @@ void LLMEngine::step_dp_group(uint32_t dp_rank, Batch& batch) {
     futures.emplace_back(
         worker_clients_[worker_rank]->step_remote_async(input));
   }
-  auto results = folly::collectAll(futures).get();
-  if (results.empty()) {
-    LOG(ERROR) << "No results returned from DP group " << dp_rank;
-    throw ForwardInterruptedException();
-  }
-  for (const auto& result : results) {
-    if (!result.hasValue() || !result.value().has_value()) {
+  const auto collect_group = [&]() -> RawForwardOutput {
+    auto results = folly::collectAll(futures).get();
+    if (results.empty()) {
+      LOG(ERROR) << "No results returned from DP group " << dp_rank;
       throw ForwardInterruptedException();
     }
-  }
-  const RawForwardOutput& output = results.front().value().value();
+    for (const auto& result : results) {
+      if (!result.hasValue() || !result.value().has_value()) {
+        throw ForwardInterruptedException();
+      }
+    }
+    auto& output = results.front().value().value();
+    for (size_t offset = 1; offset < results.size(); ++offset) {
+      merge_non_driver_failure_metadata(output,
+                                        results[offset].value().value());
+    }
+    return std::move(output);
+  };
+  auto output = collect_group();
   if (output.outputs.empty() && layer_forward_interrupted_) {
     throw ForwardInterruptedException();
+  }
+  std::optional<RawForwardOutput> committed;
+  if (options_.enable_schedule_overlap()) {
+    futures.clear();
+    for (uint32_t rank = worker_begin; rank < worker_end; ++rank) {
+      futures.emplace_back(worker_clients_[rank]->get_last_step_result_async());
+    }
+    committed = collect_group();
   }
   if (output.src_seq_idxes.empty()) {
     batch.process_sample_output(output, /*enable_schedule_overlap=*/false);
   } else {
     batch.process_beam_search_output(output, /*enable_schedule_overlap=*/false);
+  }
+  if (committed) {
+    batch.process_sample_output(*committed, true);
   }
   batch.refresh_sequences_from_groups();
   if (!layer_forward_interrupted_) {

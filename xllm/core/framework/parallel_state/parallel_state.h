@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <functional>
+#include <string_view>
 #include <vector>
 
 #include "parallel_args.h"
@@ -23,12 +24,18 @@ limitations under the License.
 
 namespace xllm {
 
+struct ModelArgs;
+
 // Forward declaration
 namespace runtime {
 class Options;
 }
 
 namespace parallel_state {
+
+bool supports_async_dp_step(const ModelArgs& args,
+                            std::string_view model_impl,
+                            bool overlap);
 
 struct GatherAsyncCtx {
   torch::Tensor input;

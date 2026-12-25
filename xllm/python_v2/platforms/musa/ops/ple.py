@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from xllm.python_v2.model_executor.forward_context import get_execution_context
+from xllm.python_v2.model_executor.forward_context import get_execution_context, get_forward_context
 from xllm.python_v2.platforms.musa.attention_metadata_view import VerifyStateView
 from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
-from xllm.python_v2.platforms.musa.execution_metadatas.ple_metadata import PleCache, PleMetadata
+from xllm.python_v2.platforms.musa.execution_metadatas.ple_metadata import PleCache, PleMetadata, PlePrefetch
 
 from .linear import ColumnParallelLinear
 from .normalization import GemmaRMSNorm, grouped_norm
@@ -149,19 +151,97 @@ class PLE(nn.Module):
         it also completes the previous replay's transfer before host reuse.
         """
         verify = meta.verify_state
-        if verify is None:
-            windows = self._windows(state.tokens[:, 0], self._read_slots(meta), tokens, 1)
+        if verify is not None and state.sequences is not None:
+            windows = state.host_sequences
+            assert windows is not None
+            torch.ops.xllm_ops.qwen4_ple_gather_verify_sequences(
+                state.tokens, verify.checkpoint_read_indices, tokens, state.sequences
+            )
+            windows.copy_(state.sequences)
+        elif verify is None:
+            windows = self._windows(state.tokens[:, 0], self._read_slots(meta), tokens, 1).cpu()
         else:
             reads = verify.checkpoint_read_indices.clamp_min(0).long()
-            windows = self._windows(state.tokens.flatten(0, 1), reads, tokens, verify.query_width)
+            windows = self._windows(state.tokens.flatten(0, 1), reads, tokens, verify.query_width).cpu()
         embedding, staging = state.embedding, state.staging
         assert embedding is not None and staging is not None
-        self._gather_embedding(windows.cpu(), staging)
+        self._gather_embedding(windows, staging)
         embedding.copy_(staging, non_blocking=staging.is_pinned())
 
-    def forward(self, streams: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+    @torch.inference_mode()
+    def _gather_prefill(
+        self,
+        ready: torch.musa.Event,
+        host: torch.Tensor,
+        boundaries: tuple[int, ...],
+        staging: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+        ready.synchronize()
+        requests = len(boundaries) - 1
+        history = self.cfg.ngram_size - 1
+        context_rows, tokens, slots = host.split((requests * history, boundaries[-1], requests))
+        contexts = context_rows.view(requests, history)
+        for request, (begin, end) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
+            sequence = torch.cat((contexts[request], tokens[begin:end]))
+            if end > begin:
+                self._gather_embedding(sequence.unsqueeze(0), staging[begin:end])
+            contexts[request].copy_(sequence[-history:])
+        return staging, contexts, slots.tolist()
+
+    def prefetch_prefill(
+        self, meta: GdnMetadata, tokens: torch.Tensor, worker: ThreadPoolExecutor
+    ) -> PlePrefetch | None:
+        """Start host lookup before the first layer, with a separate lifetime for each forward."""
+        boundaries = meta.cu_seqlens_host
+        if (
+            tokens.device.type != "musa"
+            or boundaries is None
+            or len(boundaries) < 2
+            or boundaries[-1] != tokens.numel()
+            or get_forward_context().layer_load_context is not None
+        ):
+            return None
+        metadata = get_execution_context(PleMetadata)
+        state = metadata.caches[self.layer_id]
+        reads = self._read_slots(meta)
+        contexts = state.tokens[:, 0].index_select(0, reads)
+        packed = torch.cat((contexts.flatten(), tokens.flatten(), meta.write_state_indices))
+        host = torch.empty_like(packed, device="cpu", pin_memory=True)
+        host.copy_(packed, non_blocking=True)
+        ready = torch.musa.Event()
+        ready.record(torch.musa.current_stream(tokens.device))
+        staging = torch.empty(
+            (tokens.numel(), self.cfg.ple_embed_dim),
+            dtype=self.key_value_proj.weight.dtype,
+            device="cpu",
+            pin_memory=True,
+        )
+        future = worker.submit(self._gather_prefill, ready, host, boundaries, staging)
+        return PlePrefetch(reads, boundaries, future)
+
+    def _consume_prefetch(self, streams: torch.Tensor, state: PleCache, pending: PlePrefetch) -> torch.Tensor:
+        histories = state.convolution[:, 0].index_select(0, pending.reads)
+        staging, tails, slots = pending.gathered.result()
+        embeddings = staging.to(streams.device, non_blocking=True)
+        tail_tokens = tails.to(streams.device, non_blocking=True)
+        results = []
+        for request, slot in enumerate(slots):
+            begin, end = pending.boundaries[request : request + 2]
+            if begin == end:
+                continue
+            output, updated = self._mix(streams[begin:end], embeddings[begin:end], histories[request])
+            results.append(output)
+            if slot > 0:
+                state.tokens[slot, 0].copy_(tail_tokens[request])
+                state.convolution[slot, 0].copy_(updated)
+        return results[0] if len(results) == 1 else torch.cat(results)
+
+    def forward(self, streams: torch.Tensor, tokens: torch.Tensor, pending: PlePrefetch | None = None) -> torch.Tensor:
         meta = get_execution_context(GdnMetadata)
-        state = get_execution_context(PleMetadata).caches[self.layer_id]
+        metadata = get_execution_context(PleMetadata)
+        state = metadata.caches[self.layer_id]
+        if pending is not None:
+            return self._consume_prefetch(streams, state, pending)
         cfg = self.cfg
         verify = meta.verify_state
         if verify is not None:

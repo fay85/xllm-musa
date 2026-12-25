@@ -18,8 +18,6 @@ import tilelang
 import tilelang.language as T
 import torch
 
-from .fused_gated_norm import _LOG2_E
-
 _WARPS = 8
 
 
@@ -95,23 +93,25 @@ def _verify_kernel(width: int, key_heads: int, heads: int) -> object:
                         activation = T.cast(gate_a[token, head], "float32") + bias[head]
                         softplus = T.if_then_else(activation > 20.0, activation, T.log1p(T.exp(activation)))
                         decay[warp] = T.exp(-T.exp(log_decay[head]) * softplus)
-                        beta[warp] = 1.0 / (1.0 + T.exp2(-T.cast(gate_b[token, head], "float32") * _LOG2_E))
+                        beta[warp] = 1.0 / (1.0 + T.exp(-T.cast(gate_b[token, head], "float32")))
                 T.sync_threads()
                 for step in T.unroll(width):
                     predicted = T.alloc_local((1,), "float32")
                     projected = T.alloc_local((1,), "float32")
                     predicted[0] = 0.0
                     projected[0] = 0.0
-                    for offset in T.unroll(4):
+                    for reverse in T.unroll(4):
+                        offset = 3 - reverse
                         values[offset] *= decay[step]
-                        predicted[0] += values[offset] * key[step, column + offset]
+                        predicted[0] = T.ieee_fmaf(values[offset], key[step, column + offset], predicted[0])
                     for shift in T.unroll(5):
                         predicted[0] += T.shfl_xor(predicted[0], 16 >> shift)
                     value = T.cast(qkv[request, step, (2 * key_heads + head) * 128 + row], "float32")
                     delta = (value - predicted[0]) * beta[step]
-                    for offset in T.unroll(4):
-                        values[offset] += key[step, column + offset] * delta
-                        projected[0] += values[offset] * query[step, column + offset]
+                    for reverse in T.unroll(4):
+                        offset = 3 - reverse
+                        values[offset] = T.ieee_fmaf(key[step, column + offset], delta, values[offset])
+                        projected[0] = T.ieee_fmaf(values[offset], query[step, column + offset], projected[0])
                     for offset in T.vectorized(4):
                         state[owner * width + step, head, row, column + offset] = values[offset]
                     for shift in T.unroll(5):

@@ -309,7 +309,7 @@ def _moe_fp8_sqmma_kernel(num_experts: int, out_features: int, in_features: int)
     )
 
 
-def _supports_moe_sqmma(experts: int, hidden: int, intermediate: int) -> bool:
+def supports_moe_sqmma(experts: int, hidden: int, intermediate: int) -> bool:
     """Both projections use int32 offsets; the packed gate/up weight is the larger one."""
     return min(intermediate, hidden) >= 256 and experts * 2 * intermediate * hidden <= (1 << 31) - 1
 
@@ -318,12 +318,34 @@ def precompile_fp8_moe(experts: int, hidden: int, intermediate: int) -> None:
     for vector_width in (4, 8):
         _quantize_kernel(hidden, vector_width=vector_width)
         _quantize_kernel(intermediate, True, vector_width)
-    if _supports_moe_sqmma(experts, hidden, intermediate):
+    if supports_moe_sqmma(experts, hidden, intermediate):
         _moe_fp8_sqmma_kernel(experts, 2 * intermediate, hidden)
         _moe_fp8_sqmma_kernel(experts, hidden, intermediate)
 
 
-def fp8_moe(
+def use_moe_sqmma(assignments: int, experts: int, hidden: int, intermediate: int) -> bool:
+    return assignments <= _SQMMA_MAX_AVG_ASSIGNMENTS_PER_EXPERT * experts and supports_moe_sqmma(
+        experts, hidden, intermediate
+    )
+
+
+def fp8_moe_sqmma(
+    inputs: tuple[torch.Tensor, torch.Tensor],
+    gate_up: tuple[torch.Tensor, torch.Tensor],
+    down: tuple[torch.Tensor, torch.Tensor],
+    ends: torch.Tensor,
+    packed: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    """Both projections consume the inclusive expert ends from compact routing."""
+    if packed.size(0) == 0:
+        return
+    experts, hidden, intermediate = down[0].shape
+    _moe_fp8_sqmma_kernel(experts, 2 * intermediate, hidden)(*inputs, *gate_up, ends, packed)
+    _moe_fp8_sqmma_kernel(experts, hidden, intermediate)(*quantize_swiglu_fp8(packed), *down, ends, output)
+
+
+def fp8_moe_ragged(
     inputs: tuple[torch.Tensor, torch.Tensor],
     gate_up: tuple[torch.Tensor, torch.Tensor],
     down: tuple[torch.Tensor, torch.Tensor],
@@ -331,16 +353,7 @@ def fp8_moe(
     packed: torch.Tensor,
     output: torch.Tensor,
 ) -> None:
-    """Reuse expert boundaries for both projections of compact, expert-sorted assignments."""
     if packed.size(0) == 0:
-        return
-    experts, hidden, intermediate = down[0].shape
-    if packed.size(0) <= _SQMMA_MAX_AVG_ASSIGNMENTS_PER_EXPERT * experts and _supports_moe_sqmma(
-        experts, hidden, intermediate
-    ):
-        ends = counts.cumsum(0, dtype=torch.int32)
-        _moe_fp8_sqmma_kernel(experts, 2 * intermediate, hidden)(*inputs, *gate_up, ends, packed)
-        _moe_fp8_sqmma_kernel(experts, hidden, intermediate)(*quantize_swiglu_fp8(packed), *down, ends, output)
         return
     from mate.gemm import ragged_m_moe_gemm_8bit
 

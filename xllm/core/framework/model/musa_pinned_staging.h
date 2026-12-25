@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -181,5 +182,35 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
   return false;
 #endif
 }
+
+class ForwardInputPinRing final {
+ public:
+  torch::Tensor try_acquire(uint64_t payload_size) {
+    if (payload_size > (32ULL << 20)) {
+      return {};
+    }
+    torch::Tensor& backing = slots_[next_++ % slots_.size()];
+    if (backing.defined() && backing.storage().use_count() != 1) {
+      return {};
+    }
+    if (!backing.defined() ||
+        static_cast<uint64_t>(backing.numel()) < payload_size) {
+      uint64_t capacity = 256ULL << 10;
+      while (capacity < payload_size) {
+        capacity <<= 1;
+      }
+      backing = torch::empty({static_cast<int64_t>(capacity)},
+                             torch::TensorOptions()
+                                 .dtype(torch::kUInt8)
+                                 .device(torch::kCPU)
+                                 .pinned_memory(true));
+    }
+    return backing.narrow(0, 0, static_cast<int64_t>(payload_size));
+  }
+
+ private:
+  std::array<torch::Tensor, 4> slots_;
+  uint32_t next_ = 0;
+};
 
 }  // namespace xllm::musa_pinned_staging

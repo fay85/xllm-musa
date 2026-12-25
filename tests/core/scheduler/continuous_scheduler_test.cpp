@@ -232,7 +232,13 @@ class LatchedDpEngine final : public FakeEngine {
                    InstanceRole::PREFILL,
                    /*linear_state_num_slots=*/std::nullopt,
                    /*dp_size=*/2),
-        slow_gate_(release_slow_.get_future().share()) {}
+        slow_gate_(release_slow_.get_future().share()) {
+#if defined(USE_MUSA)
+    Device device(0);
+    device.set_device();
+    device.init_device_context();
+#endif
+  }
 
   bool supports_async_dp_step() const override { return true; }
 
@@ -257,14 +263,22 @@ class LatchedDpEngine final : public FakeEngine {
                                 model_args());
     RawForwardOutput output;
     output.outputs.reserve(batch.size());
+    const bool overlap =
+        batch.get_sequences().front()->enable_schedule_overlap();
     for (size_t index = 0; index < batch.size(); ++index) {
       RawSampleOutput sample;
       RawToken token;
-      token.id = 1;
+      token.id = overlap ? -1 : 1;
       sample.tokens.emplace_back(std::move(token));
       output.outputs.emplace_back(std::move(sample));
     }
     batch.process_sample_output(output, /*enable_schedule_overlap=*/false);
+    if (overlap) {
+      for (auto& sample : output.outputs) {
+        sample.tokens.front().id = 1;
+      }
+      batch.process_sample_output(output, true);
+    }
   }
 
   bool wait_for_starts(
@@ -808,11 +822,6 @@ void learn_linear_prefixes(TestContinuousScheduler& scheduler,
 }
 
 TEST(ContinuousSchedulerTest, AsyncDpReusesFastGroupAndDefersCancellation) {
-#if defined(USE_MUSA)
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-#endif
   LatchedDpEngine engine;
   ContinuousScheduler::Options options =
       create_scheduler_options(/*max_tokens_per_batch=*/8,
@@ -879,13 +888,10 @@ TEST(ContinuousSchedulerTest, AsyncDpReusesFastGroupAndDefersCancellation) {
   EXPECT_EQ(engine.block_manager_pool()->num_free_blocks()[0], initial_free[0]);
 }
 
-TEST(ContinuousSchedulerTest,
-     AsyncDpRankFailureFailsGroupAndOtherRankContinues) {
-#if defined(USE_MUSA)
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-#endif
+static void check_async_dp_rank_failure(bool enable_overlap) {
+  ScopedConfigValue<bool> overlap(
+      SchedulerConfig::get_instance().enable_schedule_overlap(),
+      enable_overlap);
   LatchedDpEngine engine;
   ContinuousScheduler::Options options =
       create_scheduler_options(/*max_tokens_per_batch=*/8,
@@ -895,7 +901,7 @@ TEST(ContinuousSchedulerTest,
                                /*dp_size=*/2);
   options.enable_disagg_pd(true)
       .instance_role(InstanceRole::PREFILL)
-      .enable_schedule_overlap(false)
+      .enable_schedule_overlap(enable_overlap)
       .disable_log_stats(true);
   TestContinuousScheduler scheduler(&engine, options);
   // Rank 1's engine step throws; rank 0 stays healthy (gated until release).
@@ -904,8 +910,10 @@ TEST(ContinuousSchedulerTest,
   std::optional<Status> failed_status;
   std::atomic<size_t> failed_responses{0};
   std::atomic<size_t> healthy_responses{0};
-  auto failing = generate_request_with_prompt_tokens({1, 2, 3, 4}, 1, 32);
-  auto healthy = generate_request_with_prompt_tokens({5, 6, 7, 8}, 1, 32);
+  auto failing = generate_request_with_prompt_tokens(
+      {1, 2, 3, 4}, 1, 32, "failed", "failed", nullptr, enable_overlap);
+  auto healthy = generate_request_with_prompt_tokens(
+      {5, 6, 7, 8}, 1, 32, "healthy", "healthy", nullptr, enable_overlap);
   failing->sequences()[0]->set_dp_rank(1);
   healthy->sequences()[0]->set_dp_rank(0);
   failing->state().output_func = [&](const RequestOutput& output) {
@@ -939,14 +947,19 @@ TEST(ContinuousSchedulerTest,
   // The healthy rank kept serving and completed its request.
   EXPECT_FALSE(healthy->error_status().has_value());
   EXPECT_EQ(healthy_responses.load(), 1u);
+  EXPECT_EQ(healthy->sequences()[0]->num_generated_tokens(), 1u);
+  EXPECT_EQ(healthy->sequences()[0]->num_committed_generated_tokens(), 1u);
+}
+
+TEST(ContinuousSchedulerTest,
+     AsyncDpRankFailureFailsGroupAndOtherRankContinues) {
+  for (bool enable_overlap : {false, true}) {
+    SCOPED_TRACE(enable_overlap);
+    check_async_dp_rank_failure(enable_overlap);
+  }
 }
 
 TEST(ContinuousSchedulerTest, AsyncDpPlacesFullPromptInGroupWithEnoughBudget) {
-#if defined(USE_MUSA)
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-#endif
   LatchedDpEngine engine;
   auto reserved = generate_request_with_prompt_tokens(
       std::vector<int32_t>(16, 1), /*max_tokens=*/1, /*max_context_len=*/32);
@@ -1002,11 +1015,6 @@ TEST(ContinuousSchedulerTest, AsyncDpPlacesFullPromptInGroupWithEnoughBudget) {
 }
 
 TEST(ContinuousSchedulerTest, AsyncDpRetiredRankFailsOverBudgetHeadRequest) {
-#if defined(USE_MUSA)
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-#endif
   LatchedDpEngine engine;
   ContinuousScheduler::Options options =
       create_scheduler_options(/*max_tokens_per_batch=*/8,
@@ -1073,11 +1081,6 @@ TEST(ContinuousSchedulerTest, AsyncDpRetiredRankFailsOverBudgetHeadRequest) {
 
 TEST(ContinuousSchedulerTest,
      AsyncDpFailsStaticOverBudgetHeadWithInflightGroups) {
-#if defined(USE_MUSA)
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-#endif
   LatchedDpEngine engine;
   ContinuousScheduler::Options options =
       create_scheduler_options(/*max_tokens_per_batch=*/8,
@@ -1173,11 +1176,6 @@ TEST(ContinuousSchedulerTest, FullBatchChunkLeavesRoomForPeerDpRank) {
 }
 
 TEST(ContinuousSchedulerTest, AsyncDpFairTokenBudgetCapsIdleGroupOnBusyRound) {
-#if defined(USE_MUSA)
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-#endif
   ScopedConfigValue<bool> chunked(
       SchedulerConfig::get_instance().enable_chunked_prefill(), true);
   ScopedConfigValue<bool> fair(
@@ -1219,11 +1217,6 @@ TEST(ContinuousSchedulerTest, AsyncDpFairTokenBudgetCapsIdleGroupOnBusyRound) {
 }
 
 TEST(ContinuousSchedulerTest, AsyncDpResamplesMemoryMetricsAtIdleHarvest) {
-#if defined(USE_MUSA)
-  Device device(/*device_index=*/0);
-  device.set_device();
-  device.init_device_context();
-#endif
   LatchedDpEngine engine;
   ContinuousScheduler::Options options =
       create_scheduler_options(8, 4, 0, 8, 2);

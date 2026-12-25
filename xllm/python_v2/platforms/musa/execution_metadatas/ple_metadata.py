@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 
 import torch
 
 from xllm.python_v2.model_executor.input_batch import InputBatch
+from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.ops.cache import Qwen4LayerCache
 from xllm.python_v2.utils.utils import merge_text_config
 
@@ -16,6 +18,15 @@ class PleCache:
     convolution: torch.Tensor
     embedding: torch.Tensor | None = None
     staging: torch.Tensor | None = None
+    sequences: torch.Tensor | None = None
+    host_sequences: torch.Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PlePrefetch:
+    reads: torch.Tensor
+    boundaries: tuple[int, ...]
+    gathered: Future[tuple[torch.Tensor, torch.Tensor, list[int]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +46,7 @@ class PleMetadataBuilder:
         self._checkpoints = int(config.get("num_speculative_tokens", 0) or 0) + 1
         self._conv_history = (int(config.get("ple_conv_kernel_size", 4)) - 1) * order
         self._conv_width = int(config.get("hc_count", config.get("hc_mult", 4))) * int(config["hidden_size"])
-        self._bound: PleMetadata | None = None
+        self._bound: Mapping[int, PleCache] | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, object]) -> PleMetadataBuilder:
@@ -63,12 +74,12 @@ class PleMetadataBuilder:
             ):
                 raise ValueError("Qwen4 PLE token and convolution cache geometry must match the recurrent state")
             ple_caches[layer] = PleCache(tokens, conv)
-        self._bound = PleMetadata(ple_caches)
+        self._bound = ple_caches
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> PleMetadata:
         if self._bound is None:
             raise RuntimeError("PLE caches must be bound before execution")
-        return self._bound
+        return PleMetadata(self._bound)
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> PleMetadata:
         shape = (input_batch.num_tokens_after_padding, self._embed_dim)
@@ -78,7 +89,18 @@ class PleMetadataBuilder:
             staging = torch.empty(
                 shape, dtype=embedding.dtype, device="cpu", pin_memory=embedding.device.type == "musa"
             )
-            caches[layer] = PleCache(state.tokens, state.convolution, embedding, staging)
+            sequences = host_sequences = None
+            if (
+                isinstance(metadata, AttentionMetadataView)
+                and metadata.is_spec_verify
+                and embedding.device.type == "musa"
+            ):
+                requests, remainder = divmod(shape[0], self._checkpoints)
+                if remainder:
+                    raise ValueError("PLE verify graph capacity must contain complete queries")
+                sequences = state.tokens.new_empty((requests, self._token_history + self._checkpoints))
+                host_sequences = torch.empty_like(sequences, device="cpu", pin_memory=True)
+            caches[layer] = PleCache(state.tokens, state.convolution, embedding, staging, sequences, host_sequences)
         return PleMetadata(caches)
 
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:

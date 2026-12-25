@@ -1556,7 +1556,8 @@ void DisaggPDScheduler::wait_prefill_handoffs() {
 std::vector<std::shared_ptr<Request>>
 DisaggPDScheduler::on_prefill_requests_completed(
     std::vector<std::shared_ptr<Request>> requests) {
-  prefill_send_first_generation_for_requests(requests);
+  prefill_send_first_generation_for_requests(
+      requests, options_.enable_schedule_overlap());
   // The handoff consume nulls every entry it took; drop the holes so the
   // caller requeues only the survivors.
   requests.erase(std::remove(requests.begin(), requests.end(), nullptr),

@@ -74,6 +74,7 @@ struct QsaSelectParams {
   int32_t table_width;
   int32_t num_pages;
   int32_t candidate_stride;
+  int64_t table_stride;
 };
 
 struct QsaStoreParams {
@@ -223,7 +224,7 @@ __device__ __forceinline__ float score_group_vec(
     bool active) {
   const int32_t position = active ? group * kRatio : 0;
   const int32_t page =
-      params.table[row * params.table_width + position / params.page_size];
+      params.table[row * params.table_stride + position / params.page_size];
   const int32_t slot = position % params.page_size + kRatio - 1;
   const bool valid = active && page >= 0 && page < params.num_pages;
   const int64_t key_offset =
@@ -521,177 +522,192 @@ __global__ void paged_qsa_select_candidates(QsaSelectParams params) {
   }
 }
 
-__global__ void __launch_bounds__(kSelectThreads)
-    paged_qsa_select_candidates_m4(QsaSelectParams params) {
-  const int32_t row_base = static_cast<int32_t>(blockIdx.y) * 4;
-  const int32_t shard = static_cast<int32_t>(blockIdx.x);
-  const int32_t thread = static_cast<int32_t>(threadIdx.x);
-  const int32_t max_groups = params.table_width * (params.page_size / kRatio);
-
-  int32_t comp[4];
-  int32_t max_c = 0;
+__device__ __forceinline__ void load_qsa_key(const QsaSelectParams& params,
+                                             int32_t page,
+                                             int32_t slot,
+                                             int32_t lane,
+                                             float* values) {
+  const int64_t offset =
+      (static_cast<int64_t>(page) * params.page_size + slot) * kDim +
+      lane * kWidth;
+  alignas(16) Bf16 packed[kWidth];
+  *reinterpret_cast<uint4*>(packed) =
+      *reinterpret_cast<const uint4*>(params.cache + offset);
 #pragma unroll
-  for (int32_t r = 0; r < 4; ++r) {
-    comp[r] = min(params.complete[row_base + r], max_groups);
-    max_c = max(max_c, comp[r]);
+  for (int32_t item = 0; item < kWidth; ++item) {
+    values[item] = __bfloat162float(packed[item]);
   }
-  if (max_c <= 0) {
+}
+
+__device__ __forceinline__ float grouped_qsa_score(const Bf16* query,
+                                                   const float* key,
+                                                   int32_t lane) {
+  float dots[kHeads];
+#pragma unroll
+  for (int32_t head = 0; head < kHeads; ++head) {
+    alignas(16) Bf16 packed[kWidth];
+    *reinterpret_cast<uint4*>(packed) =
+        *reinterpret_cast<const uint4*>(query + head * kDim + lane * kWidth);
+    float dot = 0.0f;
+#pragma unroll
+    for (int32_t item = 0; item < kWidth; ++item) {
+      dot = fmaf(key[item], __bfloat162float(packed[item]), dot);
+    }
+    dots[head] = dot;
+  }
+  const uint32_t group_mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+  float score = 0.0f;
+#pragma unroll
+  for (int32_t head = 0; head < kHeads; ++head) {
+#pragma unroll
+    for (int32_t shift = kGroupThreads / 2; shift > 0; shift >>= 1) {
+      dots[head] +=
+          __shfl_xor_sync(group_mask, dots[head], shift, kGroupThreads);
+    }
+    score += fmaxf(dots[head], 0.0f);
+  }
+  return score;
+}
+
+template <bool kSharedTable, bool kCheckTail>
+__global__ void __launch_bounds__(kSelectThreads)
+    paged_qsa_select_candidates_m4(QsaSelectParams params, int32_t rows) {
+  constexpr int32_t kRows = 4;
+  constexpr int32_t kQueryVectors = kHeads * kDim / kWidth;
+  static_assert(kRows * kQueryVectors == kSelectThreads);
+  const int32_t row_base = static_cast<int32_t>(blockIdx.y) * kRows;
+  const int32_t thread = threadIdx.x;
+  const int32_t max_groups = params.table_width * (params.page_size / kRatio);
+  int32_t counts[kRows];
+  int32_t max_count = 0;
+#pragma unroll
+  for (int32_t offset = 0; offset < kRows; ++offset) {
+    counts[offset] = kCheckTail && row_base + offset >= rows
+                         ? 0
+                         : min(params.complete[row_base + offset], max_groups);
+    max_count = max(max_count, counts[offset]);
+  }
+  const int32_t per_shard = (max_count + kSelectShards - 1) / kSelectShards;
+  const int32_t first = static_cast<int32_t>(blockIdx.x) * per_shard;
+  const int32_t count = min(per_shard, max_count - first);
+  if (count <= 0) {
     return;
   }
-
-  // 4 rows * 4 heads * 128 bf16 = 4 KB SMEM.
-  // 256 threads each load one 16B uint4 (8 bf16) -> 256 * 8 = 2048 bf16.
-  __shared__ uint4 s_q_u4[4 * kHeads * kDim / kWidth];
-  Bf16* s_q = reinterpret_cast<Bf16*>(s_q_u4);
-  s_q_u4[thread] = reinterpret_cast<const uint4*>(
-      params.query + static_cast<int64_t>(row_base) * kHeads * kDim)[thread];
+  __shared__ uint4 queries[kRows * kQueryVectors];
+  if (!kCheckTail || row_base + thread / kQueryVectors < rows) {
+    queries[thread] = reinterpret_cast<const uint4*>(
+        params.query)[static_cast<int64_t>(row_base) * kQueryVectors + thread];
+  }
   __syncthreads();
 
   const int32_t lane = thread % kGroupThreads;
-  const int32_t local_group = thread / kGroupThreads;
-  constexpr int32_t kGroupsPerBlock = kSelectThreads / kGroupThreads;
-
-  const int32_t per_shard = (max_c + kSelectShards - 1) / kSelectShards;
-  const int32_t first = shard * per_shard;
-  const int32_t count = max(0, min(per_shard, max_c - first));
   const int32_t groups_per_page = params.page_size / kRatio;
-
-  for (int32_t base = 0; base < count; base += kGroupsPerBlock) {
-    const int32_t local = base + local_group;
+  for (int32_t local = thread / kGroupThreads; local < count;
+       local += kSelectThreads / kGroupThreads) {
     const int32_t group = first + local;
-    const bool active = local < count;
-    const int32_t page_idx = active ? (group / groups_per_page) : 0;
-    const int32_t slot =
-        active ? ((group % groups_per_page) * kRatio + kRatio - 1) : 0;
-
-    int32_t pages[4];
-#pragma unroll
-    for (int32_t r = 0; r < 4; ++r) {
-      pages[r] =
-          active ? params.table[(row_base + r) * params.table_width + page_idx]
-                 : -1;
+    const int32_t page_index = group / groups_per_page;
+    const int32_t slot = (group % groups_per_page) * kRatio + kRatio - 1;
+    int32_t cached_page = -1;
+    float key[kWidth];
+    if constexpr (kSharedTable) {
+      cached_page = params.table[page_index];
+      if (cached_page >= 0 && cached_page < params.num_pages) {
+        load_qsa_key(params, cached_page, slot, lane, key);
+      }
     }
-    const bool shared_valid =
-        active && pages[0] >= 0 && pages[0] < params.num_pages &&
-        pages[0] == pages[1] && pages[0] == pages[2] && pages[0] == pages[3];
-
-    if (shared_valid) {
-      const int64_t key_offset =
-          (static_cast<int64_t>(pages[0]) * params.page_size + slot) * kDim;
-      alignas(16) Bf16 key_buf[kWidth];
-      *reinterpret_cast<uint4*>(key_buf) = *reinterpret_cast<const uint4*>(
-          params.cache + key_offset + lane * kWidth);
-      float k_val[kWidth];
 #pragma unroll
-      for (int32_t item = 0; item < kWidth; ++item) {
-        k_val[item] = __bfloat162float(key_buf[item]);
+    for (int32_t offset = 0; offset < kRows; ++offset) {
+      if (group >= counts[offset]) {
+        continue;
       }
-#pragma unroll
-      for (int32_t r = 0; r < 4; ++r) {
-        const Bf16* q_row = s_q + r * kHeads * kDim;
-        float dots[kHeads];
-#pragma unroll
-        for (int32_t head = 0; head < kHeads; ++head) {
-          alignas(16) Bf16 q_buf[kWidth];
-          *reinterpret_cast<uint4*>(q_buf) = *reinterpret_cast<const uint4*>(
-              q_row + head * kDim + lane * kWidth);
-          float acc = 0.0f;
-#pragma unroll
-          for (int32_t item = 0; item < kWidth; ++item) {
-            acc = fmaf(k_val[item], __bfloat162float(q_buf[item]), acc);
-          }
-          dots[head] = acc;
+      const int32_t row = row_base + offset;
+      const int32_t page =
+          kSharedTable
+              ? cached_page
+              : params.table[static_cast<int64_t>(row) * params.table_stride +
+                             page_index];
+      const bool valid = page >= 0 && page < params.num_pages;
+      float score = -INFINITY;
+      if (valid) {
+        if (!kSharedTable && page != cached_page) {
+          load_qsa_key(params, page, slot, lane, key);
+          cached_page = page;
         }
-        float score = 0.0f;
-#pragma unroll
-        for (int32_t head = 0; head < kHeads; ++head) {
-#pragma unroll
-          for (int32_t shift = kGroupThreads / 2; shift > 0; shift >>= 1) {
-            dots[head] +=
-                __shfl_xor_sync(0xffffffffu, dots[head], shift, kGroupThreads);
-          }
-          score += fmaxf(dots[head], 0.0f);
-        }
-        if (lane == 0 && group < comp[r]) {
-          const int64_t out_idx =
-              static_cast<int64_t>(row_base + r) * params.candidate_stride +
-              group;
-          params.scores[out_idx] = score;
-          params.groups[out_idx] = group;
-        }
+        score = grouped_qsa_score(
+            reinterpret_cast<const Bf16*>(queries + offset * kQueryVectors),
+            key,
+            lane);
       }
-    } else if (active) {
-#pragma unroll
-      for (int32_t r = 0; r < 4; ++r) {
-        const bool r_valid =
-            (group < comp[r]) && pages[r] >= 0 && pages[r] < params.num_pages;
-        const int64_t key_offset =
-            r_valid
-                ? (static_cast<int64_t>(pages[r]) * params.page_size + slot) *
-                      kDim
-                : 0;
-        alignas(16) Bf16 key_buf[kWidth];
-        *reinterpret_cast<uint4*>(key_buf) = *reinterpret_cast<const uint4*>(
-            params.cache + key_offset + lane * kWidth);
-        float k_val[kWidth];
-#pragma unroll
-        for (int32_t item = 0; item < kWidth; ++item) {
-          k_val[item] = __bfloat162float(key_buf[item]);
-        }
-        const Bf16* q_row = s_q + r * kHeads * kDim;
-        float dots[kHeads];
-#pragma unroll
-        for (int32_t head = 0; head < kHeads; ++head) {
-          alignas(16) Bf16 q_buf[kWidth];
-          *reinterpret_cast<uint4*>(q_buf) = *reinterpret_cast<const uint4*>(
-              q_row + head * kDim + lane * kWidth);
-          float acc = 0.0f;
-#pragma unroll
-          for (int32_t item = 0; item < kWidth; ++item) {
-            acc = fmaf(k_val[item], __bfloat162float(q_buf[item]), acc);
-          }
-          dots[head] = acc;
-        }
-        float score = 0.0f;
-#pragma unroll
-        for (int32_t head = 0; head < kHeads; ++head) {
-#pragma unroll
-          for (int32_t shift = kGroupThreads / 2; shift > 0; shift >>= 1) {
-            dots[head] +=
-                __shfl_xor_sync(0xffffffffu, dots[head], shift, kGroupThreads);
-          }
-          score += fmaxf(dots[head], 0.0f);
-        }
-        if (lane == 0 && group < comp[r]) {
-          const int64_t out_idx =
-              static_cast<int64_t>(row_base + r) * params.candidate_stride +
-              group;
-          params.scores[out_idx] = r_valid ? score : -INFINITY;
-          params.groups[out_idx] = r_valid ? group : kInvalidGroup;
-        }
+      if (lane == 0) {
+        const int64_t index =
+            static_cast<int64_t>(row) * params.candidate_stride + group;
+        params.scores[index] = score;
+        params.groups[index] = valid ? group : kInvalidGroup;
       }
     }
   }
 }
 
+template <bool kSharedTable>
+void launch_grouped_qsa(const QsaSelectParams& params,
+                        int32_t rows,
+                        musaStream_t stream) {
+  const dim3 grid(kSelectShards, static_cast<uint32_t>((rows + 3) / 4));
+  if (rows % 4 == 0) {
+    paged_qsa_select_candidates_m4<kSharedTable, false>
+        <<<grid, kSelectThreads, 0, stream>>>(params, rows);
+  } else {
+    paged_qsa_select_candidates_m4<kSharedTable, true>
+        <<<grid, kSelectThreads, 0, stream>>>(params, rows);
+  }
+}
+
+__device__ __forceinline__ uint2 compare_qsa_lane(uint2 item,
+                                                  int32_t index,
+                                                  int32_t width,
+                                                  int32_t stride) {
+  const uint2 other = make_uint2(__shfl_xor_sync(0xffffffffu, item.x, stride),
+                                 __shfl_xor_sync(0xffffffffu, item.y, stride));
+  const bool left_le_right =
+      (index & stride) == 0 ? item.x <= other.x : other.x <= item.x;
+  return left_le_right == ((index & width) == 0) ? other : item;
+}
+
 __device__ __forceinline__ void sort_qsa_topk_descending(uint2* selected) {
   static_assert(kTopK == 2 * kSelectThreads);
   const int32_t thread = threadIdx.x;
+  const int32_t upper = thread + kSelectThreads;
+  uint2 low_item = selected[thread];
+  uint2 high_item = selected[upper];
 #pragma unroll
   for (int32_t width = 2; width <= kTopK; width *= 2) {
-#pragma unroll
-    for (int32_t stride = width / 2; stride > 0; stride /= 2) {
-      const int32_t left = 2 * thread - (thread & (stride - 1));
-      const int32_t right = left + stride;
-      const uint2 first = selected[left];
-      const uint2 second = selected[right];
-      if ((first.x <= second.x) == ((left & width) == 0)) {
-        selected[left] = second;
-        selected[right] = first;
-      }
+    if (width > 32) {
+      selected[thread] = low_item;
+      selected[upper] = high_item;
       __syncthreads();
+#pragma unroll
+      for (int32_t stride = width / 2; stride >= 32; stride /= 2) {
+        const int32_t left = 2 * thread - (thread & (stride - 1));
+        const int32_t right = left + stride;
+        const uint2 first = selected[left];
+        const uint2 second = selected[right];
+        if ((first.x <= second.x) == ((left & width) == 0)) {
+          selected[left] = second;
+          selected[right] = first;
+        }
+        __syncthreads();
+      }
+      low_item = selected[thread];
+      high_item = selected[upper];
+    }
+#pragma unroll
+    for (int32_t stride = min(16, width / 2); stride > 0; stride /= 2) {
+      low_item = compare_qsa_lane(low_item, thread, width, stride);
+      high_item = compare_qsa_lane(high_item, upper, width, stride);
     }
   }
+  selected[thread] = low_item;
+  selected[upper] = high_item;
 }
 
 __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
@@ -734,8 +750,6 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
     hist[thread] = 0u;
     __syncthreads();
 
-    // Pass 0 (single global read): cache upper 16 bits in SMEM + build
-    // high-byte histogram.
     for (int32_t idx = thread; idx < total; idx += kSelectThreads) {
       const uint16_t k16 =
           static_cast<uint16_t>(score_to_radix_key(row_scores[idx]) >> 16);
@@ -763,6 +777,9 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
     const uint32_t hi16_prefix = prefix >> 16;
     const uint32_t hi16_mask = mask >> 16;
     for (int32_t shift = 8; shift >= 0; shift -= 8) {
+      if (done && remaining == 1) {
+        break;
+      }
       hist[thread] = 0u;
       __syncthreads();
       const uint32_t cur_prefix = prefix;
@@ -788,6 +805,7 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
     }
 
     const uint32_t threshold = prefix;
+    const uint32_t threshold_mask = mask;
     const uint32_t thresh_hi16 = threshold >> 16;
     const int32_t gt_base = gt_total;
     const int32_t eq_need = remaining;
@@ -795,33 +813,46 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
     __shared__ typename RankScan::TempStorage scan_storage;
     constexpr uint32_t kEqualUnit = 1u << 16;
     static_assert(kMaxCandidates < kEqualUnit);
+    constexpr int32_t kItems = 4;
     uint32_t preceding = 0;
-    for (int32_t base = 0; base < total; base += kSelectThreads) {
-      const int32_t idx = base + thread;
-      const bool candidate = idx < total && s_keys[idx] >= thresh_hi16;
-      const uint32_t key = candidate ? score_to_radix_key(row_scores[idx]) : 0u;
-      const bool is_gt = candidate && key > threshold;
-      const bool is_eq = candidate && key == threshold;
-      const uint32_t counts = is_gt ? 1u : (is_eq ? kEqualUnit : 0u);
-      uint32_t rank;
-      uint32_t block_total;
-      RankScan(scan_storage).ExclusiveSum(counts, rank, block_total);
-      rank += preceding;
-      preceding += block_total;
-      if (is_gt) {
-        selected[rank % kEqualUnit] = make_uint2(key, row_groups[idx]);
-      } else if (is_eq && rank / kEqualUnit < eq_need) {
-        selected[gt_base + rank / kEqualUnit] =
-            make_uint2(key, row_groups[idx]);
+    for (int32_t base = 0; base < total; base += kItems * kSelectThreads) {
+      const int32_t start = base + thread * kItems;
+      uint32_t keys[kItems];
+      uint32_t counts[kItems];
+#pragma unroll
+      for (int32_t item = 0; item < kItems; ++item) {
+        const int32_t idx = start + item;
+        const bool candidate = idx < total && s_keys[idx] >= thresh_hi16;
+        const uint32_t key =
+            candidate ? score_to_radix_key(row_scores[idx]) : 0u;
+        keys[item] = key;
+        const uint32_t masked = key & threshold_mask;
+        counts[item] = !candidate || masked < threshold
+                           ? 0u
+                           : (masked == threshold ? kEqualUnit : 1u);
       }
+      uint32_t ranks[kItems];
+      uint32_t block_total;
+      RankScan(scan_storage).ExclusiveSum(counts, ranks, block_total);
+#pragma unroll
+      for (int32_t item = 0; item < kItems; ++item) {
+        const uint32_t rank = ranks[item] + preceding;
+        const int32_t idx = start + item;
+        if (counts[item] == 1u) {
+          selected[rank % kEqualUnit] = make_uint2(keys[item], row_groups[idx]);
+        } else if (counts[item] == kEqualUnit && rank / kEqualUnit < eq_need) {
+          selected[gt_base + rank / kEqualUnit] =
+              make_uint2(keys[item], row_groups[idx]);
+        }
+      }
+      preceding += block_total;
       __syncthreads();
     }
   }
 
   sort_qsa_topk_descending(selected);
   int32_t* out_slots = params.slots + static_cast<int64_t>(row) * kOutWidth;
-  const int32_t* row_table =
-      params.table + static_cast<int64_t>(row) * params.table_width;
+  const int32_t* row_table = params.table + row * params.table_stride;
   for (int32_t g_idx = thread; g_idx < kTopK; g_idx += kSelectThreads) {
     const int32_t group = selected[g_idx].y;
     int32_t base_phys = -1;
@@ -1025,7 +1056,8 @@ torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
   for (const auto& tensor : {query, cache}) {
     CHECK(tensor.scalar_type() == torch::kBFloat16);
   }
-  for (const auto& tensor : {query, cache, block_table, lengths, complete}) {
+  CHECK(block_table.device() == query.device() && block_table.stride(1) == 1);
+  for (const auto& tensor : {query, cache, lengths, complete}) {
     CHECK(tensor.is_contiguous() && tensor.device() == query.device());
   }
   const c10::cuda::CUDAGuard guard(query.device());
@@ -1052,13 +1084,16 @@ torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
                                static_cast<int32_t>(cache.size(1)),
                                static_cast<int32_t>(block_table.size(1)),
                                static_cast<int32_t>(cache.size(0)),
-                               candidate_stride};
+                               candidate_stride,
+                               block_table.stride(0)};
   const auto stream = at::cuda::getCurrentCUDAStream();
   constexpr int64_t kMinGroupedRows = 32;
-  if (rows >= kMinGroupedRows && rows % 4 == 0 &&
-      max_groups <= kMaxCandidates) {
-    const dim3 grid(kSelectShards, static_cast<uint32_t>(rows / 4));
-    paged_qsa_select_candidates_m4<<<grid, kSelectThreads, 0, stream>>>(params);
+  if (rows >= kMinGroupedRows && max_groups <= kMaxCandidates) {
+    if (params.table_stride == 0) {
+      launch_grouped_qsa<true>(params, static_cast<int32_t>(rows), stream);
+    } else {
+      launch_grouped_qsa<false>(params, static_cast<int32_t>(rows), stream);
+    }
   } else {
     const dim3 grid(kSelectShards, static_cast<uint32_t>(rows));
     paged_qsa_select_candidates<<<grid, kSelectThreads, 0, stream>>>(params);

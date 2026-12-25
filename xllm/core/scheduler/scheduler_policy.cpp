@@ -557,7 +557,9 @@ int32_t SchedulerPolicy::select_prefill_dp_rank(const Sequence* sequence,
   // the legacy select_dp_rank path that is gated out in async mode.
   std::vector<size_t> candidates;
   candidates.reserve(static_cast<size_t>(dp_size));
-  for (int32_t dp_rank = 0; dp_rank < dp_size; ++dp_rank) {
+  const size_t start = state.busy_dp_ranks.empty() ? 0 : dp_routing_cursor_;
+  for (int32_t offset = 0; offset < dp_size; ++offset) {
+    const int32_t dp_rank = static_cast<int32_t>((start + offset) % dp_size);
     if (static_cast<size_t>(dp_rank) < available_blocks.size() &&
         available_blocks[dp_rank] > 0 && eligible(dp_rank)) {
       candidates.push_back(static_cast<size_t>(dp_rank));
@@ -909,6 +911,9 @@ void SchedulerPolicy::schedule_prefill_from_queue(
         skipped.emplace_back(request);
         queue->pop_top();
         continue;
+      }
+      if (pinned == sequences.end() && state.enable_prefix_cache) {
+        dp_routing_cursor_ = (rank + 1) % state.busy_dp_ranks.size();
       }
       for (const auto& sequence : sequences) {
         CHECK(sequence->dp_rank() < 0 || sequence->dp_rank() == rank)

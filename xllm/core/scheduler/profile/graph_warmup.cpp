@@ -19,6 +19,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <atomic>
 #include <iomanip>
 #include <sstream>
@@ -41,6 +42,39 @@ GraphWarmupPlan graph_warmup_plan(InstanceRole role) {
   }
 
   return GraphWarmupPlan::UNIFIED;
+}
+
+std::vector<PrefillWarmupBatch> plan_prefill_warmup_batches(
+    const std::vector<size_t>& available_blocks,
+    int32_t block_size,
+    int32_t prefill_tokens,
+    int32_t token_budget,
+    int32_t max_seqs) {
+  CHECK_GT(max_seqs, 0);
+  CHECK_GT(block_size, 0);
+  CHECK_GT(prefill_tokens, 0);
+  CHECK_LE(prefill_tokens, token_budget);
+  std::vector<PrefillWarmupBatch> batches;
+  batches.reserve(available_blocks.size());
+  for (size_t rank = 0; rank < available_blocks.size(); ++rank) {
+    if (available_blocks[rank] == 0) {
+      LOG(WARNING) << "Skipping prefill warmup for dp_rank=" << rank
+                   << ": no cache blocks available";
+      continue;
+    }
+    const int32_t tokens = std::min<size_t>(
+        prefill_tokens,
+        std::min<size_t>(available_blocks[rank], prefill_tokens) * block_size);
+    const size_t batch_size = std::min(max_seqs, token_budget / tokens);
+    if (batches.empty() || batches.back().tokens_per_rank != tokens ||
+        batches.back().ranks.size() == batch_size) {
+      batches.push_back({tokens, {}});
+      batches.back().ranks.reserve(
+          std::min(batch_size, available_blocks.size() - rank));
+    }
+    batches.back().ranks.push_back(static_cast<int32_t>(rank));
+  }
+  return batches;
 }
 
 std::string graph_warmup_progress(int32_t completed,

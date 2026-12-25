@@ -23,7 +23,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata 
 
 from .distributed.all_reduce_norm import MusaAllReduceNorm
 from .distributed.communication import tp_all_reduce
-from .linear import ColumnParallelLinear
+from .linear import ColumnParallelLinear, RowParallelLinear
 
 _prefill_workspaces = local()
 
@@ -51,16 +51,28 @@ class Qwen4MoE(nn.Module):
         self.tp_norm: MusaAllReduceNorm | None = None
         hidden = cfg.hidden_size
         local = cfg.moe_intermediate_size // cfg.tp_size
-        shared = cfg.shared_expert_intermediate_size
+        shared = cfg.shared_expert_intermediate_size // cfg.tp_size
+        self._compact_fp8 = (
+            cfg.fp8
+            and hidden % 128 == 0
+            and (hidden // 128) * 32 <= 1024
+            and hasattr(torch.ops.xllm_ops, "fused_moe_preprocess_fp8")
+        )
+        if self._compact_fp8 and torch.device(device).type == "musa":
+            from .tilelang.fp8 import supports_moe_sqmma
+
+            if supports_moe_sqmma(cfg.num_experts, hidden, local) and not hasattr(
+                torch.ops.xllm_ops, "fused_moe_preprocess_fp8_sqmma"
+            ):
+                raise RuntimeError("Missing fused_moe_preprocess_fp8_sqmma; rebuild xllm_export for Qwen4 FP8")
         self.gate = ColumnParallelLinear(hidden, cfg.num_experts, 1, dtype=dtype, device=device)
         self.shared_expert_gate = ColumnParallelLinear(hidden, 1, 1, dtype=dtype, device=device)
         self.shared_expert = nn.Module()
-        for name, rows, cols in (
-            ("gate_proj", shared, hidden),
-            ("up_proj", shared, hidden),
-            ("down_proj", hidden, shared),
-        ):
-            setattr(self.shared_expert, name, ColumnParallelLinear(cols, rows, 1, dtype=dtype, device=device))
+        self.shared_expert.gate_proj = ColumnParallelLinear(hidden, shared, cfg.tp_size, dtype=dtype, device=device)
+        self.shared_expert.up_proj = ColumnParallelLinear(hidden, shared, cfg.tp_size, dtype=dtype, device=device)
+        self.shared_expert.down_proj = RowParallelLinear(
+            shared, hidden, cfg.tp_size, dtype=dtype, device=device, reduce_results=False
+        )
         self._prefill_merged_weight: torch.Tensor | None = None
         for name, rows, cols in (("gate_up", 2 * local, hidden), ("down", hidden, local)):
             storage = torch.float8_e4m3fn if cfg.fp8 else dtype
@@ -72,25 +84,19 @@ class Qwen4MoE(nn.Module):
                 )
 
     def _build_prefill_merged_weight(self) -> None:
-        w_g = self.shared_expert.gate_proj.weight
-        if (
-            self.cfg.tp_size != 1
-            or w_g.device.type != "musa"
-            or w_g.dtype != torch.bfloat16
-            or self.cfg.shared_expert_intermediate_size % 8 != 0
-            or self.cfg.num_experts % 8 != 0
-        ):
+        gate = self.shared_expert.gate_proj.weight
+        width = gate.size(0)
+        experts = self.cfg.num_experts
+        if gate.device.type != "musa" or gate.dtype != torch.bfloat16 or width % 8 or experts % 8:
             self._prefill_merged_weight = None
             return
-        total = 2 * self.cfg.shared_expert_intermediate_size + self.cfg.num_experts + 1
+        total = 2 * width + experts + 1
         padded = ((total + 7) // 8) * 8
-        merged = torch.zeros((padded, w_g.size(1)), dtype=w_g.dtype, device=w_g.device)
-        s = self.cfg.shared_expert_intermediate_size
-        e = self.cfg.num_experts
-        merged[:s].copy_(w_g)
-        merged[s : 2 * s].copy_(self.shared_expert.up_proj.weight)
-        merged[2 * s : 2 * s + e].copy_(self.gate.weight)
-        merged[2 * s + e : 2 * s + e + 1].copy_(self.shared_expert_gate.weight)
+        merged = gate.new_zeros((padded, gate.size(1)))
+        merged[:width].copy_(gate)
+        merged[width : 2 * width].copy_(self.shared_expert.up_proj.weight)
+        merged[2 * width : total - 1].copy_(self.gate.weight)
+        merged[total - 1 : total].copy_(self.shared_expert_gate.weight)
         self._prefill_merged_weight = merged
 
     def load_experts(self, get, shard):
@@ -146,50 +152,44 @@ class Qwen4MoE(nn.Module):
         ):
             return self._routed_gemv(hidden, ids, weights, shared_out, shared_gate_logits)
 
-        from mate.gemm import ragged_m_moe_gemm_8bit, ragged_m_moe_gemm_16bit
+        from .tilelang.fp8 import fp8_moe_ragged, fp8_moe_sqmma, quantize_fp8, use_moe_sqmma
 
-        from .tilelang.fp8 import fp8_moe, quantize_fp8, quantize_swiglu_fp8
-
-        if (
-            self.cfg.fp8
-            and hidden.size(1) % 128 == 0
-            and (hidden.size(1) // 128) * 32 <= 1024
-            and hasattr(torch.ops.xllm_ops, "fused_moe_preprocess_fp8")
-        ):
-            quantized, scales, src_dst, counts = torch.ops.xllm_ops.fused_moe_preprocess_fp8(
-                hidden.contiguous(), ids.int().contiguous(), self.cfg.num_experts, 128
+        experts = self.cfg.num_experts
+        if self._compact_fp8:
+            if use_moe_sqmma(ids.numel(), *self.down.shape):
+                preprocess = torch.ops.xllm_ops.fused_moe_preprocess_fp8_sqmma
+                project = fp8_moe_sqmma
+            else:
+                preprocess = torch.ops.xllm_ops.fused_moe_preprocess_fp8
+                project = fp8_moe_ragged
+            quantized, scales, src_dst, routing = preprocess(hidden.contiguous(), ids.int().contiguous(), experts)
+            inputs = (quantized, scales)
+        elif not self.cfg.fp8 and self.cfg.num_experts_per_tok <= 16:
+            rows, src_dst, routing = torch.ops.xllm_ops.fused_moe_preprocess_bf16_compact(
+                hidden.contiguous(), ids.int().contiguous(), experts
             )
-            packed, result = _prefill_workspace(hidden, quantized.size(0), self.gate_up.size(1))
-            fp8_moe(
-                (quantized, scales),
+        else:
+            src_dst, dst_src, routing = torch.ops.xllm_ops.moe_compute_index(ids.flatten(), experts)
+            rows = torch.ops.xllm_ops.qwen4_moe_permute(hidden, dst_src, self.cfg.num_experts_per_tok)
+            if self.cfg.fp8:
+                project = fp8_moe_ragged
+                inputs = quantize_fp8(rows)
+        packed, result = _prefill_workspace(hidden, ids.numel(), self.gate_up.size(1))
+        if self.cfg.fp8:
+            project(
+                inputs,
                 (self.gate_up, self.gate_up_scale),
                 (self.down, self.down_scale),
-                counts,
+                routing,
                 packed,
                 result,
             )
-            return torch.ops.xllm_ops.moe_combine_result_indexed(
-                result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok, shared_out, shared_gate_logits
-            )
-        if not self.cfg.fp8 and self.cfg.num_experts_per_tok <= 16:
-            rows, src_dst, counts = torch.ops.xllm_ops.fused_moe_preprocess_bf16_compact(
-                hidden.contiguous(), ids.int().contiguous(), self.cfg.num_experts
-            )
         else:
-            src_dst, dst_src, counts = torch.ops.xllm_ops.moe_compute_index(ids.flatten(), self.cfg.num_experts)
-            rows = torch.ops.xllm_ops.qwen4_moe_permute(hidden, dst_src, self.cfg.num_experts_per_tok)
-        packed, result = _prefill_workspace(rows, len(rows), self.gate_up.size(1))
-        if self.cfg.fp8:
-            ragged_m_moe_gemm_8bit(
-                quantize_fp8(rows), (self.gate_up, self.gate_up_scale), counts, packed, gemm_mode="per_expert"
-            )
-            ragged_m_moe_gemm_8bit(
-                quantize_swiglu_fp8(packed), (self.down, self.down_scale), counts, result, gemm_mode="per_expert"
-            )
-        else:
-            ragged_m_moe_gemm_16bit(rows, self.gate_up, counts, packed, gemm_mode="per_expert")
+            from mate.gemm import ragged_m_moe_gemm_16bit
+
+            ragged_m_moe_gemm_16bit(rows, self.gate_up, routing, packed, gemm_mode="per_expert")
             activated = torch.ops.xllm_ops.silu_and_mul(packed)
-            ragged_m_moe_gemm_16bit(activated, self.down, counts, result, gemm_mode="per_expert")
+            ragged_m_moe_gemm_16bit(activated, self.down, routing, result, gemm_mode="per_expert")
         return torch.ops.xllm_ops.moe_combine_result_indexed(
             result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok, shared_out, shared_gate_logits
         )
@@ -233,15 +233,23 @@ class Qwen4MoE(nn.Module):
                 result[mask] = F.linear(F.silu(gate) * up, weight("down"))
         return result.index_select(0, order.argsort()).view(*ids.shape, -1)
 
-    def _reduce_routed(self, routed: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Fuse gated shared and routed outputs before TP reduction, changing BF16 rounding order."""
+        output = self._forward_local(hidden)
         if self.tp_norm is not None:
-            return self.tp_norm.reduce(routed)
+            return self.tp_norm.reduce(output)
         if self.cfg.tp_size > 1:
-            tp_all_reduce(routed)
-        return routed
+            tp_all_reduce(output)
+        return output
 
-    def forward(self, hidden):
+    def _forward_local(self, hidden: torch.Tensor) -> torch.Tensor:
         metadata = get_execution_context(PagedAttentionMetadata) if hidden.device.type == "musa" else None
+        widths = metadata.small_cached_pair(len(hidden)) if metadata is not None and metadata.is_prefill else None
+        if widths is not None and self.cfg.tp_size == 1:
+            return torch.cat([self._apply_experts(part, metadata) for part in hidden.split(widths)])
+        return self._apply_experts(hidden, metadata)
+
+    def _apply_experts(self, hidden: torch.Tensor, metadata: PagedAttentionMetadata | None) -> torch.Tensor:
         small_decode = (
             hidden.device.type == "musa"
             and self.cfg.num_experts_per_tok == 8
@@ -285,32 +293,16 @@ class Qwen4MoE(nn.Module):
                 shared.up_proj.weight,
             )
             if self.cfg.num_experts <= 256 and hasattr(torch.ops.xllm_ops, "qwen4_moe_decode_fused"):
-                if self.cfg.tp_size == 1:
-                    return torch.ops.xllm_ops.qwen4_moe_decode_fused(
-                        hidden_c,
-                        router_logits,
-                        self.gate_up,
-                        self.gate_up_scale if self.cfg.fp8 else None,
-                        self.down,
-                        self.down_scale if self.cfg.fp8 else None,
-                        activated,
-                        shared.down_proj.weight,
-                        shared_gate_logits,
-                    )
-                routed = torch.ops.xllm_ops.qwen4_moe_decode_fused(
+                return torch.ops.xllm_ops.qwen4_moe_decode_fused(
                     hidden_c,
                     router_logits,
                     self.gate_up,
                     self.gate_up_scale if self.cfg.fp8 else None,
                     self.down,
                     self.down_scale if self.cfg.fp8 else None,
-                    None,
-                    None,
-                    None,
-                )
-                routed = self._reduce_routed(routed)
-                return torch.ops.xllm_ops.qwen4_moe_shared_w2_gate_add(
-                    activated, shared.down_proj.weight, shared_gate_logits, routed
+                    activated,
+                    shared.down_proj.weight,
+                    shared_gate_logits,
                 )
         elif fused_shared:
             from .tilelang.qwen4 import (
@@ -326,7 +318,7 @@ class Qwen4MoE(nn.Module):
         elif use_merged_prefill:
             merged = F.linear(hidden, self._prefill_merged_weight)
             router_logits, shared_gate_logits, activated = torch.ops.xllm_ops.qwen4_moe_split_prefill(
-                merged, self.cfg.num_experts, self.cfg.shared_expert_intermediate_size
+                merged, self.cfg.num_experts, shared.gate_proj.weight.size(0)
             )
         else:
             router_logits = self.gate(hidden)
@@ -348,12 +340,11 @@ class Qwen4MoE(nn.Module):
             and hasattr(torch.ops.xllm_ops, "moe_combine_result_indexed")
             and hasattr(torch.ops.xllm_ops, "qwen4_moe_permute")
         ):
-            if use_merged_prefill and self.cfg.tp_size == 1:
+            if use_merged_prefill:
                 return self._routed_prefill_musa(hidden, ids, weights, shared.down_proj(activated), shared_gate_logits)
             routed = self._routed_prefill_musa(hidden, ids, weights)
         else:
             routed = (self.routed(hidden, ids).float() * weights.unsqueeze(-1)).sum(1).to(hidden.dtype)
-        routed = self._reduce_routed(routed)
         if use_cpp_shared:
             return torch.ops.xllm_ops.qwen4_moe_shared_w2_gate_add(
                 activated, shared.down_proj.weight, shared_gate_logits, routed

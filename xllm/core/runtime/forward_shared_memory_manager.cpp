@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #if defined(USE_MUSA)
+#include "core/framework/model/musa_pinned_staging.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "layers/common/attention_metadata.h"
 #endif
@@ -70,6 +71,13 @@ static inline bool(unlikely)(bool x) { return x; }
 #include "worker.pb.h"
 
 namespace xllm {
+
+struct ForwardInputStaging final {
+  Stream stream;
+#if defined(USE_MUSA)
+  musa_pinned_staging::ForwardInputPinRing pinned;
+#endif
+};
 
 namespace {
 template <typename T>
@@ -1976,9 +1984,10 @@ inline void initialize_device_buffer_session(ReadContext& context,
                                              const char* payload_base,
                                              const uint64_t payload_size,
                                              const uint64_t tensor_arena_offset,
-                                             Stream* stream,
+                                             ForwardInputStaging* staging,
                                              bool materialize_device_buffer,
                                              bool non_blocking_device_upload) {
+  Stream* stream = staging ? &staging->stream : nullptr;
   if (context.device_session == nullptr) {
     return;
   }
@@ -2014,30 +2023,8 @@ inline void initialize_device_buffer_session(ReadContext& context,
   if (!can_reuse_payload) {
     torch::Tensor host_buffer;
 #if defined(USE_MUSA)
-    // Generic MUSA optimization: reuse a 4-slot thread-local pinned staging
-    // ring for all MUSA models. Safe because deserialize_forward_input_payload
-    // synchronizes in finalize_device_buffer_session before returning and we
-    // require use_count() == 1 before reusing a slot.
-    static thread_local torch::Tensor pin_ring[4];
-    static thread_local uint32_t pin_index = 0;
-    torch::Tensor& backing = pin_ring[pin_index++ & 3u];
-    const bool can_reuse_ring =
-        stream != nullptr && payload_size <= (32ULL << 20) &&
-        (!backing.defined() || backing.storage().use_count() == 1);
-    if (can_reuse_ring) {
-      if (!backing.defined() ||
-          static_cast<uint64_t>(backing.numel()) < payload_size) {
-        uint64_t capacity = 262144ULL;
-        while (capacity < payload_size) {
-          capacity <<= 1;
-        }
-        backing = torch::empty({static_cast<int64_t>(capacity)},
-                               torch::TensorOptions()
-                                   .dtype(torch::kUInt8)
-                                   .device(torch::kCPU)
-                                   .pinned_memory(/*pinned_memory=*/true));
-      }
-      host_buffer = backing.narrow(0, 0, static_cast<int64_t>(payload_size));
+    if (staging != nullptr) {
+      host_buffer = staging->pinned.try_acquire(payload_size);
     }
 #endif
     if (!host_buffer.defined()) {
@@ -2119,11 +2106,12 @@ inline void deserialize_forward_input_payload(
     const uint64_t buffer_size,
     ForwardInput& forward_input,
     const torch::Device& device,
-    Stream* stream,
+    ForwardInputStaging* staging,
     bool materialize_device_buffer = true,
     bool stabilize_dit_host_tensors = false,
     bool non_blocking_device_upload = false,
     bool allow_zero_copy_host_mm = false) {
+  Stream* stream = staging ? &staging->stream : nullptr;
   const char* payload_base = buffer;
   // Bound the payload before the first field: read_data() does not check.
   CHECK_GE(buffer_size, sizeof(RawInputLayoutHeader))
@@ -2179,7 +2167,7 @@ inline void deserialize_forward_input_payload(
                                    payload_base,
                                    device_payload_size,
                                    layout.tensor_arena_offset,
-                                   stream,
+                                   staging,
                                    materialize_device_buffer,
                                    non_blocking_device_upload);
 
@@ -3305,7 +3293,7 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
       static_cast<uint64_t>(output.runtime_.input_host_buffer.numel()),
       output,
       device,
-      /*stream=*/nullptr,
+      /*staging=*/nullptr,
       materialize_device_buffer,
       /*stabilize_dit_host_tensors=*/false,
       non_blocking_device_upload);
@@ -3394,7 +3382,7 @@ ForwardSharedMemoryManager::ForwardSharedMemoryManager(const std::string& name,
   control_ptr_ = static_cast<ControlMetadata*>(base_address());
   metadata_addr_ = static_cast<char*>(base_address()) + sizeof(ControlMetadata);
   if (::xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
-    stream_ = std::make_unique<Stream>();
+    staging_ = std::make_unique<ForwardInputStaging>();
   }
 }
 
@@ -3540,7 +3528,7 @@ bool ForwardSharedMemoryManager::input_read(
                                     total_size,
                                     input,
                                     device,
-                                    stream_.get(),
+                                    staging_.get(),
                                     materialize_device_buffer,
                                     /*stabilize_dit_host_tensors=*/true,
                                     /*non_blocking_device_upload=*/false,

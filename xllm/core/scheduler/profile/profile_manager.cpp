@@ -16,6 +16,7 @@ limitations under the License.
 #include "profile_manager.h"
 
 #include <absl/strings/str_cat.h>
+#include <absl/strings/str_join.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <glog/logging.h>
@@ -343,7 +344,8 @@ void ProfileManager::prefill_profile_prefix(
 
 std::shared_ptr<Request> ProfileManager::generate_single_request(
     int32_t token_length,
-    int32_t prefix_length) {
+    int32_t prefix_length,
+    std::optional<int32_t> dp_rank) {
   auto& model_args = engine_->model_args();
   int32_t vocab_size = model_args.vocab_size();
   int32_t eos_token_id = model_args.eos_token_id();
@@ -369,6 +371,10 @@ std::shared_ptr<Request> ProfileManager::generate_single_request(
       /*x_request_id=*/"",
       /*x_request_time=*/"",
       std::move(req_state));
+
+  if (dp_rank.has_value()) {
+    request->sequences().front()->set_dp_rank(*dp_rank);
+  }
 
   const bool prefill_prefix =
       prefix_length > 0 && !model_args.ple_layer_ids().empty();
@@ -682,19 +688,19 @@ void ProfileManager::warmup_for_graph() {
 
 void ProfileManager::warmup_prefill_for_graph() {
   auto& model_args = engine_->model_args();
-  int32_t max_context_len = model_args.max_position_embeddings();
+  const int32_t max_context_len = model_args.max_position_embeddings();
+  const int32_t dp_size = options_.dp_size();
+  const bool warmup_each_dp_rank =
+      options_.instance_role() == InstanceRole::PREFILL && dp_size > 1;
 
   int32_t prefill_tokens =
       std::min(options_.max_tokens_per_batch(), max_context_len);
-  if (::xllm::SchedulerConfig::get_instance().enable_dp_fair_token_budget() &&
-      options_.dp_size() > 1 &&
-      options_.instance_role() == InstanceRole::PREFILL) {
-    const int32_t per_group_cap =
-        SchedulerConfig::get_instance().enable_chunked_prefill()
-            ? util::ceil_div(options_.max_tokens_per_batch(),
-                             options_.dp_size())
-            : options_.max_tokens_per_batch();
-    prefill_tokens = std::min(prefill_tokens, per_group_cap);
+  const auto& scheduler = SchedulerConfig::get_instance();
+  if (warmup_each_dp_rank && scheduler.enable_dp_fair_token_budget() &&
+      scheduler.enable_chunked_prefill()) {
+    const int32_t fair_dp_group_token_cap =
+        util::ceil_div(options_.max_tokens_per_batch(), dp_size);
+    prefill_tokens = std::min(prefill_tokens, fair_dp_group_token_cap);
   }
   const int32_t block_size = block_manager_pool_->block_size();
   CHECK_GT(block_size, 0);
@@ -703,23 +709,48 @@ void ProfileManager::warmup_prefill_for_graph() {
     LOG(INFO) << "Skipping prefill warmup because model metadata is incomplete";
     return;
   }
-  const size_t capacity =
-      available_blocks.empty()
-          ? 0
-          : *std::max_element(available_blocks.begin(), available_blocks.end());
-  prefill_tokens = static_cast<int32_t>(std::min<int64_t>(
-      prefill_tokens,
-      static_cast<int64_t>(std::min<size_t>(capacity, prefill_tokens)) *
-          block_size));
-  if (prefill_tokens == 0) {
-    LOG(INFO)
-        << "Skipping prefill warmup because no cache blocks are available";
+  if (!warmup_each_dp_rank) {
+    const size_t capacity = available_blocks.empty()
+                                ? 0
+                                : *std::max_element(available_blocks.begin(),
+                                                    available_blocks.end());
+    if (capacity == 0) {
+      LOG(INFO)
+          << "Skipping prefill warmup because no cache blocks are available";
+      return;
+    }
+    prefill_tokens = std::min<size_t>(
+        prefill_tokens,
+        std::min<size_t>(capacity, prefill_tokens) * block_size);
+    const double latency = run_request(prefill_tokens, 0);
+    LOG(INFO) << "Prefill warmup completed: tokens=" << prefill_tokens
+              << ", latency=" << latency << " ms";
     return;
   }
-  const double prefill_latency =
-      run_request(prefill_tokens, /*prefix_length=*/0);
-  LOG(INFO) << "Prefill warmup completed: tokens=" << prefill_tokens
-            << ", latency=" << prefill_latency << " ms";
+  CHECK_EQ(available_blocks.size(), dp_size);
+  const auto batches =
+      plan_prefill_warmup_batches(available_blocks,
+                                  block_size,
+                                  prefill_tokens,
+                                  options_.max_tokens_per_batch(),
+                                  options_.max_seqs_per_batch());
+  size_t warmed_ranks = 0;
+  double prefill_latency = 0.0;
+  for (const auto& batch : batches) {
+    std::vector<std::shared_ptr<Request>> requests;
+    requests.reserve(batch.ranks.size());
+    for (int32_t rank : batch.ranks) {
+      requests.emplace_back(
+          generate_single_request(batch.tokens_per_rank, 0, rank));
+    }
+    prefill_latency += run_profile_batch(requests, batch.tokens_per_rank);
+    warmed_ranks += batch.ranks.size();
+    LOG(INFO) << "Prefill warmup batch completed: dp_ranks=["
+              << absl::StrJoin(batch.ranks, ",")
+              << "], tokens_per_rank=" << batch.tokens_per_rank;
+  }
+  LOG(INFO) << "Prefill warmup completed: warmed_ranks=" << warmed_ranks << "/"
+            << dp_size << ", latency=" << prefill_latency << " ms";
 }
 
 void ProfileManager::warmup_unified_for_graph() {

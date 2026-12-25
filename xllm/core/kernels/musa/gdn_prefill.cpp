@@ -1344,7 +1344,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
   // Packed varlen path.
   if (use_full_varlen) {
     std::vector<int32_t> cu_host;
-    std::vector<int32_t> cu_host_unpadded;
     int64_t num_seqs = 1;
     bool need_unpack = false;
     const int64_t max_len = input_seq_len;
@@ -1358,7 +1357,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       cu_host = materialize_cu_seqlens_host(params);
       CHECK_GE(cu_host.size(), 2u);
       num_seqs = static_cast<int64_t>(cu_host.size()) - 1;
-      cu_host_unpadded = cu_host;
       if (input_batch == 1) {
         // Already packed [1, total].
       } else {
@@ -1379,7 +1377,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
         cu_host[static_cast<size_t>(i) + 1] =
             static_cast<int32_t>((i + 1) * input_seq_len);
       }
-      cu_host_unpadded = cu_host;
       if (input_batch > 1) {
         query = pack_time_dim_4d(query, cu_host);
         key = pack_time_dim_4d(key, cu_host);
@@ -1397,7 +1394,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
       query = pad_time_dim_4d(query, pad_size);
       key = pad_time_dim_4d(key, pad_size);
       value = pad_time_dim_4d(value, pad_size);
-      cu_host.back() += static_cast<int32_t>(pad_size);
     }
     const int64_t num_tokens = query.size(1);
     CHECK_EQ(query.size(0), 1);
@@ -1414,8 +1410,8 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     auto beta = params.beta.to(torch::kFloat32).contiguous();
     auto g_log = params.g.to(torch::kFloat32).contiguous();
     if (need_unpack) {
-      beta = pack_time_dim_3d(beta, cu_host_unpadded);
-      g_log = pack_time_dim_3d(g_log, cu_host_unpadded);
+      beta = pack_time_dim_3d(beta, cu_host);
+      g_log = pack_time_dim_3d(g_log, cu_host);
     }
     if (pad_size > 0) {
       beta = pad_time_dim_3d(beta, pad_size, 0.0);
@@ -1434,10 +1430,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           device_cu = device_cu.clone();
           device_cu.select(/*dim=*/0, /*index=*/num_seqs)
               .fill_(static_cast<int32_t>(num_tokens));
-        } else if (pad_size > 0) {
-          device_cu = device_cu.clone();
-          device_cu.select(/*dim=*/0, /*index=*/num_seqs)
-              .add_(static_cast<int32_t>(pad_size));
         }
         return device_cu;
       }
@@ -1467,14 +1459,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     torch::Tensor output;
     torch::Tensor final_state;
     {
-      TvmffiStreamGuard stream_guard(query.device());
-      a = kkt_solve(key,
-                    beta,
-                    kGdnChunkSize,
-                    cu_seqlens,
-                    kkt_cu_seqlens,
-                    params.kkt_output,
-                    use_strided_abi);
       if (params.initial_state.has_value() && params.initial_state->defined()) {
         CHECK(params.initial_state->device() == query.device())
             << "Mate GDN initial_state must be on the input device";
@@ -1543,6 +1527,14 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           h0 = apply_initial_state_mask(h0, *params.has_initial_state);
         }
       }
+      TvmffiStreamGuard stream_guard(query.device());
+      a = kkt_solve(key,
+                    beta,
+                    kGdnChunkSize,
+                    cu_seqlens,
+                    kkt_cu_seqlens,
+                    params.kkt_output,
+                    use_strided_abi);
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
       run(to_ffi_tensor(query),
           to_ffi_tensor(key),
@@ -1563,7 +1555,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
                    .contiguous();
     }
     if (need_unpack) {
-      output = unpack_time_dim_4d(output, cu_host_unpadded, max_len);
+      output = unpack_time_dim_4d(output, cu_host, max_len);
     }
     return {output, final_state};
   }
@@ -1620,7 +1612,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     torch::Tensor output;
     torch::Tensor final_state;
     {
-      TvmffiStreamGuard stream_guard(query.device());
       CHECK(ensure_tilelang_loader())
           << "TileLang MUSA FFI loader required for Mate KKT reuse path";
       a = ensure_scratch_tensor(
@@ -1637,11 +1628,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
                                                          key.scalar_type(),
                                                          /*is_varlen=*/false,
                                                          use_strided_abi);
-      auto main = get_function(kkt_uri, "main");
-      main(to_ffi_tensor(key_input),
-           to_ffi_tensor(beta_contig),
-           to_ffi_tensor(a),
-           num_chunks);
       if (params.initial_state.has_value() && params.initial_state->defined()) {
         const auto& init = *params.initial_state;
         CHECK(init.device() == query.device())
@@ -1715,6 +1701,12 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
           h0 = apply_initial_state_mask(h0, *params.has_initial_state);
         }
       }
+      TvmffiStreamGuard stream_guard(query.device());
+      auto main = get_function(kkt_uri, "main");
+      main(to_ffi_tensor(key_input),
+           to_ffi_tensor(beta_contig),
+           to_ffi_tensor(a),
+           num_chunks);
       auto run = get_function(uri, use_strided_abi ? "main" : "run");
       run(to_ffi_tensor(query),
           to_ffi_tensor(key),
@@ -1839,8 +1831,6 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
   torch::Tensor output;
   torch::Tensor final_state;
   {
-    TvmffiStreamGuard stream_guard(query.device());
-    auto run = get_function(uri, "run");
     a = torch::empty({1, num_tokens, num_v_heads, kGdnChunkSize},
                      query.options());
     if (params.initial_state.has_value() && params.initial_state->defined()) {
@@ -1870,6 +1860,8 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
         {num_seqs, num_v_heads, head_v_dim, head_k_dim},
         torch::TensorOptions().dtype(torch::kFloat32).device(query.device()));
 
+    TvmffiStreamGuard stream_guard(query.device());
+    auto run = get_function(uri, "run");
     run(to_ffi_tensor(query),
         to_ffi_tensor(key),
         to_ffi_tensor(value),

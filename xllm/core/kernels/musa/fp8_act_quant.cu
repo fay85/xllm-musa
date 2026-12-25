@@ -238,6 +238,7 @@ constexpr int32_t kSmallMRoutingMaxAssignments = 2048;
 constexpr int32_t kSmallMRoutingItemsPerThread =
     kSmallMRoutingMaxAssignments / kMaxMoeExperts;
 
+template <bool ReturnEnds>
 __global__ void __launch_bounds__(kMaxMoeExperts)
     moe_preprocess_small_m_route_kernel(const int32_t* __restrict__ topk_ids,
                                         int32_t* __restrict__ src_to_dst,
@@ -274,11 +275,11 @@ __global__ void __launch_bounds__(kMaxMoeExperts)
   __syncthreads();
 
   const int32_t count = (tid < num_experts) ? s_counts[tid] : 0;
+  const int32_t offset = moe_compact_exclusive_sum(count);
   if (tid < num_experts) {
-    expert_counts[tid] = count;
+    expert_counts[tid] = ReturnEnds ? offset + count : count;
   }
-
-  s_offsets[tid] = moe_compact_exclusive_sum(count);
+  s_offsets[tid] = offset;
   __syncthreads();
 
 #pragma unroll
@@ -1254,6 +1255,7 @@ int32_t choose_subwarps_per_block(int64_t hidden_dim_num_groups) {
   return 1;
 }
 
+template <bool ReturnEnds = false>
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> prepare_compact_route(
     const torch::Tensor& topk_ids,
     int64_t num_experts,
@@ -1267,12 +1269,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> prepare_compact_route(
                       : torch::zeros({num_experts}, topk_ids.options());
   torch::Tensor cursor;
   if (small) {
-    moe_preprocess_small_m_route_kernel<<<1, kMaxMoeExperts, 0, stream>>>(
-        topk_ids.data_ptr<int32_t>(),
-        src_to_dst.data_ptr<int32_t>(),
-        counts.data_ptr<int32_t>(),
-        static_cast<int32_t>(assignments),
-        static_cast<int32_t>(num_experts));
+    moe_preprocess_small_m_route_kernel<ReturnEnds>
+        <<<1, kMaxMoeExperts, 0, stream>>>(topk_ids.data_ptr<int32_t>(),
+                                           src_to_dst.data_ptr<int32_t>(),
+                                           counts.data_ptr<int32_t>(),
+                                           static_cast<int32_t>(assignments),
+                                           static_cast<int32_t>(num_experts));
   } else if (assignments > 0) {
     cursor = torch::empty({num_experts}, topk_ids.options());
     const auto blocks = static_cast<unsigned int>(
@@ -1556,11 +1558,13 @@ std::tuple<torch::Tensor, torch::Tensor> per_token_group_quant_fp8(
   return std::make_tuple(out_q, out_scale);
 }
 
+namespace {
+template <bool ReturnEnds>
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-fused_moe_preprocess_fp8(const torch::Tensor& input,
-                         const torch::Tensor& topk_ids,
-                         int64_t num_experts,
-                         int64_t group_size) {
+preprocess_fp8_impl(const torch::Tensor& input,
+                    const torch::Tensor& topk_ids,
+                    int64_t num_experts,
+                    int64_t group_size) {
   CHECK(input.scalar_type() == torch::kBFloat16 && input.dim() == 2 &&
         input.is_contiguous())
       << "fused_moe_preprocess_fp8 requires contiguous BF16 [M, K].";
@@ -1594,7 +1598,7 @@ fused_moe_preprocess_fp8(const torch::Tensor& input,
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   auto [src_to_dst, expert_counts, cursor] =
-      prepare_compact_route(topk_ids, num_experts, stream);
+      prepare_compact_route<ReturnEnds>(topk_ids, num_experts, stream);
   if (num_tokens == 0) {
     return std::make_tuple(output_q, output_s, src_to_dst, expert_counts);
   }
@@ -1605,8 +1609,8 @@ fused_moe_preprocess_fp8(const torch::Tensor& input,
                                        stream>>>(
       reinterpret_cast<const __mt_bfloat16*>(input.data_ptr<at::BFloat16>()),
       topk_ids.data_ptr<int32_t>(),
-      cursor.defined() ? cursor.data_ptr<int32_t>() : nullptr,
-      src_to_dst.data_ptr<int32_t>(),
+      cursor.defined() ? cursor.template data_ptr<int32_t>() : nullptr,
+      src_to_dst.template data_ptr<int32_t>(),
       reinterpret_cast<__mt_fp8_e4m3*>(output_q.data_ptr<c10::Float8_e4m3fn>()),
       output_s.data_ptr<float>(),
       num_tokens,
@@ -1615,7 +1619,25 @@ fused_moe_preprocess_fp8(const torch::Tensor& input,
       topk,
       static_cast<int32_t>(num_experts));
   C10_CUDA_CHECK(cudaGetLastError());
-  return std::make_tuple(output_q, output_s, src_to_dst, expert_counts);
+  const auto& routing = ReturnEnds && cursor.defined() ? cursor : expert_counts;
+  return std::make_tuple(output_q, output_s, src_to_dst, routing);
+}
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+fused_moe_preprocess_fp8(const torch::Tensor& input,
+                         const torch::Tensor& topk_ids,
+                         int64_t num_experts,
+                         int64_t group_size) {
+  return preprocess_fp8_impl<false>(input, topk_ids, num_experts, group_size);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+fused_moe_preprocess_fp8_sqmma(const torch::Tensor& input,
+                               const torch::Tensor& topk_ids,
+                               int64_t num_experts,
+                               int64_t group_size) {
+  return preprocess_fp8_impl<true>(input, topk_ids, num_experts, group_size);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>

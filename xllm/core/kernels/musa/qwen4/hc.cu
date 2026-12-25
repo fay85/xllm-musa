@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/qwen4/kernel_utils.cuh"
@@ -590,7 +591,32 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
-template <int32_t kRows, int32_t kHcFixed, bool kExactRows>
+template <int32_t Rows>
+__device__ __forceinline__ float reduce_hc_rows(float (&dots)[Rows],
+                                                int32_t lane) {
+  static_assert(Rows > 0 && kWarpThreads % Rows == 0);
+#pragma unroll
+  for (int32_t active = Rows / 2; active > 0; active >>= 1) {
+    const int32_t offset = active * (kWarpThreads / Rows);
+    const bool upper = (lane & offset) != 0;
+#pragma unroll
+    for (int32_t row = 0; row < active; ++row) {
+      const float first = dots[row];
+      const float second = dots[row + active];
+      const float neighbor =
+          __shfl_xor_sync(0xffffffffu, upper ? first : second, offset);
+      dots[row] = (upper ? second : first) + neighbor;
+    }
+  }
+  float dot = dots[0];
+#pragma unroll
+  for (int32_t offset = kWarpThreads / Rows / 2; offset > 0; offset >>= 1) {
+    dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+  }
+  return dot;
+}
+
+template <int32_t Rows, int32_t HcFixed, bool ExactRows>
 __global__ void __launch_bounds__(kThreads)
     qwen4_hc_up_gate_mix_k256_kernel(const Bf16* __restrict__ lowrank,
                                      const Bf16* __restrict__ up_weight,
@@ -599,104 +625,55 @@ __global__ void __launch_bounds__(kThreads)
                                      int32_t total_rows,
                                      int32_t hc_count,
                                      int32_t hidden_size) {
-  const int32_t warp = static_cast<int32_t>(threadIdx.x) / kWarpThreads;
-  const int32_t lane = static_cast<int32_t>(threadIdx.x) % kWarpThreads;
-  const int32_t h = static_cast<int32_t>(blockIdx.x) * kWarps + warp;
-  const int32_t row_base =
-      kExactRows ? 0 : (static_cast<int32_t>(blockIdx.y) * kRows);
-  if (h >= hidden_size || (!kExactRows && row_base >= total_rows)) {
+  const int32_t warp = threadIdx.x / kWarpThreads;
+  const int32_t lane = threadIdx.x % kWarpThreads;
+  const int32_t feature = blockIdx.x * kWarps + warp;
+  if (feature >= hidden_size) {
     return;
   }
 
-  float lr[kRows][8];
+  constexpr int32_t kLanesPerRow = kWarpThreads / Rows;
+  const int32_t row_base = ExactRows ? 0 : blockIdx.y * Rows;
+  const int32_t output_row = row_base + lane / kLanesPerRow;
+  const int32_t input_row =
+      ExactRows ? output_row : min(output_row, total_rows - 1);
+  float inputs[Rows][kBf16PerVec];
 #pragma unroll
-  for (int32_t r = 0; r < kRows; ++r) {
-    const int32_t gr = row_base + r;
-    if (kExactRows || gr < total_rows) {
-      const uint4 raw = reinterpret_cast<const uint4*>(
-          lowrank + static_cast<int64_t>(gr) * 256)[lane];
-      unpack_bf16x8(raw, lr[r]);
-    } else {
-#pragma unroll
-      for (int32_t e = 0; e < 8; ++e) {
-        lr[r][e] = 0.0f;
-      }
-    }
+  for (int32_t row = 0; row < Rows; ++row) {
+    const int32_t index = ExactRows ? row : min(row_base + row, total_rows - 1);
+    const auto* values = reinterpret_cast<const uint4*>(
+        lowrank + static_cast<int64_t>(index) * 256);
+    unpack_bf16x8(values[lane], inputs[row]);
   }
 
-  float mix_acc[kRows];
+  const int32_t channels = HcFixed > 0 ? HcFixed : hc_count;
+  const int64_t offset =
+      static_cast<int64_t>(input_row) * channels * hidden_size;
+  float mix = 0.0f;
+#pragma unroll 4
+  for (int32_t channel = 0; channel < channels; ++channel) {
+    const int64_t column =
+        static_cast<int64_t>(channel) * hidden_size + feature;
+    float weights[kBf16PerVec];
+    unpack_bf16x8(
+        reinterpret_cast<const uint4*>(up_weight + column * 256)[lane],
+        weights);
+    float dots[Rows] = {};
 #pragma unroll
-  for (int32_t r = 0; r < kRows; ++r) {
-    mix_acc[r] = 0.0f;
+    for (int32_t row = 0; row < Rows; ++row) {
+#pragma unroll
+      for (int32_t item = 0; item < kBf16PerVec; ++item) {
+        dots[row] = fmaf(inputs[row][item], weights[item], dots[row]);
+      }
+    }
+    const float gate = bf16_round(reduce_hc_rows(dots, lane));
+    const float value = __bfloat162float(normed[offset + column]);
+    mix = fmaf(value, sigmoid_f32(gate), mix);
   }
 
-  const int32_t hc_iters = (kHcFixed > 0) ? kHcFixed : hc_count;
-  const int32_t hyper = hc_iters * hidden_size;
-  if constexpr (kHcFixed > 0) {
-    // Pre-issue all kHcFixed 128-bit weight loads before computing FMAs.
-    uint4 w_raws[kHcFixed];
-#pragma unroll
-    for (int32_t hc = 0; hc < kHcFixed; ++hc) {
-      const int64_t col = static_cast<int64_t>(hc) * hidden_size + h;
-      w_raws[hc] = reinterpret_cast<const uint4*>(up_weight + col * 256)[lane];
-    }
-#pragma unroll
-    for (int32_t hc = 0; hc < kHcFixed; ++hc) {
-      const int64_t col = static_cast<int64_t>(hc) * hidden_size + h;
-      float wf[8];
-      unpack_bf16x8(w_raws[hc], wf);
-#pragma unroll
-      for (int32_t r = 0; r < kRows; ++r) {
-        const int32_t gr = row_base + r;
-        float dot = 0.0f;
-#pragma unroll
-        for (int32_t e = 0; e < 8; ++e) {
-          dot = fmaf(lr[r][e], wf[e], dot);
-        }
-        dot = warp_reduce_sum(dot);
-        if (lane == 0 && (kExactRows || gr < total_rows)) {
-          const float gate_bf16 = bf16_round(dot);
-          const float n_val =
-              __bfloat162float(normed[static_cast<int64_t>(gr) * hyper + col]);
-          mix_acc[r] = fmaf(n_val, sigmoid_f32(gate_bf16), mix_acc[r]);
-        }
-      }
-    }
-  } else {
-    for (int32_t hc = 0; hc < hc_count; ++hc) {
-      const int64_t col = static_cast<int64_t>(hc) * hidden_size + h;
-      float wf[8];
-      unpack_bf16x8(reinterpret_cast<const uint4*>(up_weight + col * 256)[lane],
-                    wf);
-#pragma unroll
-      for (int32_t r = 0; r < kRows; ++r) {
-        const int32_t gr = row_base + r;
-        float dot = 0.0f;
-#pragma unroll
-        for (int32_t e = 0; e < 8; ++e) {
-          dot = fmaf(lr[r][e], wf[e], dot);
-        }
-        dot = warp_reduce_sum(dot);
-        if (lane == 0 && (kExactRows || gr < total_rows)) {
-          const float gate_bf16 = bf16_round(dot);
-          const float n_val =
-              __bfloat162float(normed[static_cast<int64_t>(gr) * hyper + col]);
-          mix_acc[r] = fmaf(n_val, sigmoid_f32(gate_bf16), mix_acc[r]);
-        }
-      }
-    }
-  }
-
-  if (lane == 0) {
-    const float inv_hc = 1.0f / static_cast<float>(hc_iters);
-#pragma unroll
-    for (int32_t r = 0; r < kRows; ++r) {
-      const int32_t gr = row_base + r;
-      if (kExactRows || gr < total_rows) {
-        out[static_cast<int64_t>(gr) * hidden_size + h] =
-            __float2bfloat16_rn(mix_acc[r] * inv_hc);
-      }
-    }
+  if (lane % kLanesPerRow == 0 && (ExactRows || output_row < total_rows)) {
+    out[static_cast<int64_t>(output_row) * hidden_size + feature] =
+        __float2bfloat16_rn(mix * (1.0f / static_cast<float>(channels)));
   }
 }
 
@@ -1158,72 +1135,35 @@ torch::Tensor qwen4_hc_up_gate_mix(const torch::Tensor& lowrank,
       <<<grid, kThreads, 0, stream>>>(           \
           lr_ptr, w_ptr, n_ptr, o_ptr, rows_i, hc_i, h_i)
 
-  if (rows <= 8) {
-    const dim3 grid(blocks_x, 1, 1);
-    if (hc_count == 4) {
-      switch (rows) {
-        case 1:
-          LAUNCH_HC_UP(1, 4, true);
-          break;
-        case 2:
-          LAUNCH_HC_UP(2, 4, true);
-          break;
-        case 3:
-          LAUNCH_HC_UP(3, 4, true);
-          break;
-        case 4:
-          LAUNCH_HC_UP(4, 4, true);
-          break;
-        case 5:
-          LAUNCH_HC_UP(5, 4, true);
-          break;
-        case 6:
-          LAUNCH_HC_UP(6, 4, true);
-          break;
-        case 7:
-          LAUNCH_HC_UP(7, 4, true);
-          break;
-        default:
-          LAUNCH_HC_UP(8, 4, true);
-          break;
-      }
-    } else {
-      switch (rows) {
-        case 1:
-          LAUNCH_HC_UP(1, 0, true);
-          break;
-        case 2:
-          LAUNCH_HC_UP(2, 0, true);
-          break;
-        case 3:
-          LAUNCH_HC_UP(3, 0, true);
-          break;
-        case 4:
-          LAUNCH_HC_UP(4, 0, true);
-          break;
-        case 5:
-          LAUNCH_HC_UP(5, 0, true);
-          break;
-        case 6:
-          LAUNCH_HC_UP(6, 0, true);
-          break;
-        case 7:
-          LAUNCH_HC_UP(7, 0, true);
-          break;
-        default:
-          LAUNCH_HC_UP(8, 0, true);
-          break;
-      }
+  const dim3 grid(blocks_x, static_cast<unsigned int>((rows + 7) / 8), 1);
+  const auto launch = [&](auto channels) {
+    constexpr int32_t kChannels = decltype(channels)::value;
+    switch (rows) {
+      case 1:
+        LAUNCH_HC_UP(1, kChannels, true);
+        break;
+      case 2:
+        LAUNCH_HC_UP(2, kChannels, true);
+        break;
+      case 3:
+        LAUNCH_HC_UP(4, kChannels, false);
+        break;
+      case 4:
+        LAUNCH_HC_UP(4, kChannels, true);
+        break;
+      case 8:
+        LAUNCH_HC_UP(8, kChannels, true);
+        break;
+      default:
+        LAUNCH_HC_UP(8, kChannels, false);
     }
-  } else {
-    const dim3 grid(blocks_x, static_cast<unsigned int>((rows + 7) / 8), 1);
-    if (hc_count == 4) {
-      LAUNCH_HC_UP(8, 4, false);
-    } else {
-      LAUNCH_HC_UP(8, 0, false);
-    }
-  }
+  };
 #undef LAUNCH_HC_UP
+  if (hc_count == 4) {
+    launch(std::integral_constant<int32_t, 4>{});
+  } else {
+    launch(std::integral_constant<int32_t, 0>{});
+  }
 
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return out;

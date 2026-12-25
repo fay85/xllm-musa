@@ -333,6 +333,8 @@ def packed_prefill_attention(
     scale: float,
     causal: bool,
     window_size: tuple[int, int] = (-1, -1),
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     flash_attn_varlen_func = import_fa3_backend().flash_attn_varlen_func
 
@@ -347,4 +349,5 @@ def packed_prefill_attention(
         softmax_scale=scale,
         causal=causal,
         window_size=window_size,
+        **({"out": out} if out is not None else {}),
     )

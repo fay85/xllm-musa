@@ -669,6 +669,12 @@ fused_moe_preprocess_fp8(const torch::Tensor& input,
                          int64_t num_experts,
                          int64_t group_size);
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+fused_moe_preprocess_fp8_sqmma(const torch::Tensor& input,
+                               const torch::Tensor& topk_ids,
+                               int64_t num_experts,
+                               int64_t group_size);
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 fused_moe_preprocess_bf16_compact(const torch::Tensor& input,
                                   const torch::Tensor& topk_ids,

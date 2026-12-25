@@ -22,14 +22,25 @@ limitations under the License.
 
 namespace xllm::musa {
 
+inline bool has_local_experts(const ModelArgs& args,
+                              std::string_view model_impl) {
+  return ModelConfig::is_python_v2_model_impl(model_impl) &&
+         (is_qwen4_mtp_target(args.model_type()) ||
+          is_qwen4_mtp_model_type(args.model_type()));
+}
+
+inline bool supports_async_dp_step(const ModelArgs& args,
+                                   std::string_view model_impl,
+                                   bool overlap) {
+  return has_local_experts(args, model_impl) ||
+         (args.n_routed_experts() == 0 && !overlap);
+}
+
 inline bool supports_independent_dp(const ModelContext& context,
                                     const ParallelArgs& parallel) {
   const auto& args = context.get_model_args();
-  const bool local_experts =
-      ModelConfig::is_python_v2_model_impl(context.get_model_impl()) &&
-      (is_qwen4_mtp_target(args.model_type()) ||
-       is_qwen4_mtp_model_type(args.model_type()));
-  return (args.n_routed_experts() == 0 || local_experts) &&
+  return (args.n_routed_experts() == 0 ||
+          has_local_experts(args, context.get_model_impl())) &&
          parallel.ep_size() <= 1 && parallel.mapping_data().empty() &&
          !EPLBConfig::get_instance().enable_eplb();
 }

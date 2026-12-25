@@ -299,6 +299,67 @@ def test_qsa_draft_prefix_finalizes_like_serial_writes() -> None:
         expected = model(torch.zeros_like(positions), positions)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
+    caches = tuple(pool.repeat(8, 1, 1, 1).normal_() for pool in (keys, values))
+    indices = {0: qsa.index[0].repeat(8, 1, 1, 1).normal_()}
+    hidden = cache.new_empty(8, 4, cfg.hidden_size).normal_()
+
+    def attend(requests: tuple[int, ...], width: int) -> torch.Tensor:
+        lengths = slot.new_tensor([2048 + request % 2 for request in requests])
+        tokens = lengths[:, None] + torch.arange(-width, 0, device=device, dtype=slot.dtype)
+        offsets = slot.new_tensor(requests)[:, None] * 17
+        batch = replace(
+            verify,
+            caches={0: caches},
+            slot_mapping=(offsets * 128 + tokens).flatten(),
+            block_table=(pages + offsets).contiguous(),
+            kv_seq_lens=lengths,
+            cu_seqlens=torch.arange(len(requests) + 1, device=device, dtype=slot.dtype) * width,
+            query_lengths=(width,) * len(requests),
+            max_query_len=width,
+            max_seq_len=2048 + max(request % 2 for request in requests),
+            schedulers={},
+        )
+        states = torch.cat([hidden[index, :width] for index in requests])
+
+        def run():
+            selection = QsaMetadata(indices, 4, sparse=batch.max_seq_len > 2048)
+            if width == 4 and len(requests) == 2:
+                selection.dense_request = requests.index(0)
+            elif len(requests) > 1:
+                selection.prepare_mixed_decode(batch, cfg.indexer_budget)
+            with set_forward_context(ForwardContext({PagedAttentionMetadata: batch, QsaMetadata: selection})):
+                return model.layers[0].self_attn(tokens.flatten(), states)
+
+        result = run()
+        if len(requests) == 4:
+            batch.reset_step()
+            replay = torch.musa.MUSAGraph()
+            with torch.musa.graph(replay):
+                captured = run()
+            captured.fill_(torch.nan)
+            replay.replay()
+            torch.testing.assert_close(captured, result, rtol=0, atol=0)
+            for tensor in (
+                lengths,
+                tokens,
+                batch.slot_mapping.view(len(requests), width),
+                batch.block_table,
+                states.view(len(requests), width, -1),
+            ):
+                tensor.copy_(tensor.flip(0))
+            replay.replay()
+            torch.testing.assert_close(
+                captured, result.view(len(requests), width, -1).flip(0).flatten(0, 1), rtol=0, atol=0
+            )
+        return result
+
+    for width in (4, 1):
+        singles = [attend((index,), width) for index in range(8)]
+        for order in ((0, 1), (1, 0), (0, 1, 2), (3, 2, 1, 0), tuple(range(8))):
+            torch.testing.assert_close(
+                attend(order, width), torch.cat([singles[index] for index in order]), rtol=0, atol=0
+            )
+
     prefix_keys = cache.new_zeros(17, 128, 1, 256)
     prefix_values = torch.zeros_like(prefix_keys)
     prefix_values.flatten(0, 1)[2046:2050] = 2048
@@ -311,8 +372,7 @@ def test_qsa_draft_prefix_finalizes_like_serial_writes() -> None:
         qsa.index[0],
         prefill,
         0,
-        budget=2048,
-        ratio=4,
+        plan=qsa.prepare_prefill(prefill, 2048),
         scale=0.0625,
     )
     expected_means = (2048 * torch.arange(1, 5) / torch.arange(2047, 2051)).bfloat16()

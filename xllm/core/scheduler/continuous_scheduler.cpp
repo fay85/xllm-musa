@@ -306,7 +306,6 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
       options_.enable_disagg_pd() &&
       options_.instance_role() == InstanceRole::PREFILL &&
       options_.dp_size() > 1 && options_.cp_size() == 1 &&
-      !options_.enable_schedule_overlap() &&
       !options_.enable_profile_step_time() &&
       !options_.enable_profile_token_budget() &&
       !options_.enable_latency_aware_schedule() &&

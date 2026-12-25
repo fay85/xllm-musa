@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -105,11 +106,13 @@ class RecordingProfileEngine final : public Engine {
       std::optional<bool> ple_history = std::nullopt,
       std::string model_type = "",
       int32_t kv_blocks = 64,
-      int32_t max_pos = 16)
+      int32_t max_pos = 16,
+      int32_t dp_size = 1)
       : linear_attention_(linear_attention),
         num_speculative_tokens_(num_speculative_tokens) {
     BlockManagerPool::Options options;
-    options.num_blocks(kv_blocks)
+    options.dp_size(dp_size)
+        .num_blocks(kv_blocks)
         .kv_block_size(/*block_size=*/4)
         .enable_prefix_cache(enable_prefix_cache)
         .num_speculative_tokens(static_cast<uint32_t>(num_speculative_tokens))
@@ -145,7 +148,10 @@ class RecordingProfileEngine final : public Engine {
 
   ForwardOutput step(std::vector<Batch>& batches) override {
     const int32_t previous_decode_sequences = decode_sequences_;
-    for (Batch& batch : batches) {
+    std::vector<int32_t> prefill_ranks;
+    prefill_ranks.reserve(batches.size());
+    for (size_t rank = 0; rank < batches.size(); ++rank) {
+      Batch& batch = batches[rank];
       std::vector<int32_t> prefill_lengths;
       prefill_lengths.reserve(batch.get_sequences().size());
       for (Sequence* sequence : batch.get_sequences()) {
@@ -155,6 +161,7 @@ class RecordingProfileEngine final : public Engine {
           EXPECT_GE(sequence->last_block_id(BlockType::LINEAR), 0);
         }
         if (sequence->is_prefill_stage()) {
+          EXPECT_EQ(sequence->dp_rank(), static_cast<int32_t>(rank));
           prefill_lengths.emplace_back(
               static_cast<int32_t>(sequence->num_tokens()));
         } else {
@@ -165,8 +172,12 @@ class RecordingProfileEngine final : public Engine {
         record_ple_step(batch);
       }
       if (!prefill_lengths.empty()) {
+        prefill_ranks.emplace_back(static_cast<int32_t>(rank));
         prefill_batches_.emplace_back(std::move(prefill_lengths));
       }
+    }
+    if (!prefill_ranks.empty()) {
+      prefill_ranks_by_step_.emplace_back(std::move(prefill_ranks));
     }
     if (decode_sequences_ > previous_decode_sequences) {
       decode_batch_sizes_.push_back(decode_sequences_ -
@@ -201,6 +212,10 @@ class RecordingProfileEngine final : public Engine {
 
   const std::vector<std::vector<int32_t>>& prefill_batches() const {
     return prefill_batches_;
+  }
+
+  const std::vector<std::vector<int32_t>>& prefill_ranks_by_step() const {
+    return prefill_ranks_by_step_;
   }
 
   int32_t decode_sequences() const { return decode_sequences_; }
@@ -244,12 +259,46 @@ class RecordingProfileEngine final : public Engine {
   bool linear_attention_ = false;
   int32_t num_speculative_tokens_ = 0;
   std::vector<std::vector<int32_t>> prefill_batches_;
+  std::vector<std::vector<int32_t>> prefill_ranks_by_step_;
   int32_t decode_sequences_ = 0;
   std::vector<int32_t> decode_batch_sizes_;
 };
 
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU) || \
     defined(USE_MUSA)
+TEST(GraphWarmupDeathTest, PrefillWarmsBothDpRanks) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        ExecutionConfig::get_instance().enable_graph() = true;
+        ExecutionConfig::get_instance().disable_graph_warmup() = false;
+        SchedulerConfig::get_instance().enable_chunked_prefill() = true;
+        SchedulerConfig::get_instance().enable_dp_fair_token_budget() = true;
+        RecordingProfileEngine engine(false,
+                                      InstanceRole::PREFILL,
+                                      0,
+                                      false,
+                                      std::nullopt,
+                                      "",
+                                      64,
+                                      16,
+                                      2);
+        ProfileManager::Options options;
+        options.instance_role(InstanceRole::PREFILL)
+            .dp_size(2)
+            .max_tokens_per_batch(16)
+            .max_seqs_per_batch(2);
+        ProfileManager manager(&engine, options);
+        EXPECT_EQ(engine.prefill_ranks_by_step(),
+                  (std::vector<std::vector<int32_t>>{{0, 1}}));
+        EXPECT_EQ(engine.prefill_batches(),
+                  (std::vector<std::vector<int32_t>>{{8}, {8}}));
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
 class LinearProfileGraphWarmupTest
     : public ::testing::TestWithParam<std::tuple<bool, int32_t>> {
  protected:
@@ -839,6 +888,28 @@ TEST(DecodeGraphWarmupPlanTest, RespectsReducedWarmupCapacity) {
                                      /*allocatable_sequences=*/15);
 
   EXPECT_EQ(plan, (std::vector<int32_t>{1, 2, 4, 8, 12}));
+}
+
+TEST(GraphWarmupTest, PrefillBatchesPreserveRankTokenLimit) {
+  const auto full = plan_prefill_warmup_batches({64, 64}, 64, 4096, 4096, 2);
+  ASSERT_EQ(full.size(), 2);
+  for (int32_t rank = 0; rank < 2; ++rank) {
+    EXPECT_EQ(full[rank].tokens_per_rank, 4096);
+    EXPECT_EQ(full[rank].ranks, std::vector<int32_t>{rank});
+  }
+  const auto fair = plan_prefill_warmup_batches({64, 64}, 64, 2048, 4096, 2);
+  ASSERT_EQ(fair.size(), 1);
+  EXPECT_EQ(fair.front().tokens_per_rank, 2048);
+  EXPECT_EQ(fair.front().ranks, (std::vector<int32_t>{0, 1}));
+  const auto uneven =
+      plan_prefill_warmup_batches({64, 0, 32, 64}, 64, 4096, 4096, 4);
+  ASSERT_EQ(uneven.size(), 3);
+  EXPECT_EQ(uneven[0].ranks, (std::vector<int32_t>{0}));
+  EXPECT_EQ(uneven[1].ranks, (std::vector<int32_t>{2}));
+  EXPECT_EQ(uneven[1].tokens_per_rank, 2048);
+  EXPECT_EQ(uneven[2].ranks, (std::vector<int32_t>{3}));
+  EXPECT_EQ(uneven[2].tokens_per_rank, 4096);
+  EXPECT_TRUE(plan_prefill_warmup_batches({0, 0}, 64, 4096, 4096, 2).empty());
 }
 
 TEST(GraphWarmupTest, PrefillRoleUsesPrefillOnlyPlan) {

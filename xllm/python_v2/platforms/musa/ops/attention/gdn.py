@@ -35,6 +35,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
     GdnStateCache,
     same_state_indices,
 )
+from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
 from xllm.python_v2.platforms.musa.ops.attention.causal_conv1d import (
     causal_conv1d_decode,
     causal_conv1d_prefill,
@@ -267,8 +268,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 ):
                     slot_idx = host_ids[0] * cache.checkpoint_stride
                     direct_final_view = cache.ssm_state[slot_idx : slot_idx + 1]
+                initial_mask = None
                 if use_pcp_prefill and pcp_ctx.receives_prefix_state:
                     initial = pcp_ctx.take_prefix_rows().to(torch.float32)
+                    initial_mask = valid
                 elif (
                     direct_final_view is not None
                     and metadata.validity_host_values is not None
@@ -308,7 +311,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         g,
                         beta,
                         initial,
-                        valid,
+                        initial_mask,
                         metadata.cu_seqlens,
                         cu_seqlens_host,
                         normalized,
@@ -502,21 +505,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and not isinstance(self.out_proj, MusaFP8RowParallelLinear)
         ):
             output = None
-            if requests == 1 and width <= 4:
-                output = torch.ops.xllm_ops.qwen4_gdn_spec_verify(
-                    mixed_qkv,
-                    a,
-                    b,
-                    self.A_log,
-                    self.dt_bias,
-                    cache.ssm_state,
-                    metadata.checkpoint_read_indices,
-                    write,
-                    None,
-                    self.num_k_heads,
-                    self.key_head_dim**-0.5,
-                )
-            elif shared:
+            min_tilelang_heads = 128 if width == 4 else 256
+            if shared and (width > 4 or requests * self.num_v_heads >= min_tilelang_heads):
                 from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_direct import try_verify_in_place
 
                 output = try_verify_in_place(
@@ -528,6 +518,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     cache.ssm_state,
                     metadata.checkpoint_read_indices,
                     write,
+                    self.num_k_heads,
+                    self.key_head_dim**-0.5,
+                )
+            if output is None and width <= 4 and (requests == 1 or shared):
+                output = torch.ops.xllm_ops.qwen4_gdn_spec_verify(
+                    mixed_qkv,
+                    a,
+                    b,
+                    self.A_log,
+                    self.dt_bias,
+                    cache.ssm_state,
+                    metadata.checkpoint_read_indices,
+                    write,
+                    None,
                     self.num_k_heads,
                     self.key_head_dim**-0.5,
                 )
@@ -571,6 +575,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
 
 class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
+    def _project_output(self, hidden: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor:
+        metadata = get_execution_context(PagedAttentionMetadata)
+        widths = metadata.small_cached_pair(len(hidden)) if metadata is not None and metadata.is_prefill else None
+        if widths is not None and output is None and self.cfg.tp_size == 1:
+            return torch.cat([self.out_proj(part) for part in hidden.split(widths)])
+        return super()._project_output(hidden, output)
+
     def _supports_fused_verify_norm(self) -> bool:
         return self.cfg.linear_output_gate == "silu"
 

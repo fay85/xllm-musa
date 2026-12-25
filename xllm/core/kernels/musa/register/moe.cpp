@@ -87,6 +87,9 @@ void register_moe_schemas(torch::Library& m) {
       "fused_moe_preprocess_fp8(Tensor input, Tensor topk_ids, int "
       "num_experts, int group_size=128) -> (Tensor, Tensor, Tensor, Tensor)");
   m.def(
+      "fused_moe_preprocess_fp8_sqmma(Tensor input, Tensor topk_ids, int "
+      "num_experts, int group_size=128) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.def(
       "moe_compute_index(Tensor expert_id, int num_experts) -> "
       "(Tensor, Tensor, Tensor)");
   m.def(
@@ -108,6 +111,8 @@ void register_moe_musa(torch::Library& m) {
          TORCH_FN(xllm::kernel::musa::fused_moe_preprocess_bf16_compact));
   m.impl("fused_moe_preprocess_fp8",
          TORCH_FN(xllm::kernel::musa::fused_moe_preprocess_fp8));
+  m.impl("fused_moe_preprocess_fp8_sqmma",
+         TORCH_FN(xllm::kernel::musa::fused_moe_preprocess_fp8_sqmma));
   m.impl("moe_compute_index", TORCH_FN(xllm::moe_compute_index_op));
   m.impl("moe_combine_result_indexed",
          TORCH_FN(xllm::moe_combine_result_indexed_op));
