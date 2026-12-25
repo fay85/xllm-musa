@@ -1969,15 +1969,282 @@ DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch(
   return {output, out_scales, counts, route_rows};
 }
 
-std::optional<DeepseekV41Fp4Dispatch> deepseek_v41_fp4_dispatch_compact(
-    const torch::Tensor& input,
-    const torch::Tensor& expert_ids,
+namespace {
+
+// Scan two warps at a time. Each warp publishes its aligned sum and raw max.
+__global__ void fp4_prefix_sum_aligned_fast_kernel(
+    const int32_t* __restrict__ counts,
+    int32_t* __restrict__ offsets,
+    int32_t local_experts,
+    int32_t alignment) {
+  __shared__ int2 summaries[2];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+  int32_t total = 0;
+  int32_t max_count = 0;
+  for (int32_t base = 0; base < local_experts; base += 64) {
+    const int32_t e = base + tid;
+    const int32_t count = e < local_experts ? counts[e] : 0;
+    const int32_t padded = ((count + alignment - 1) / alignment) * alignment;
+    int32_t sum = padded;
+    int32_t peak = count;
+#pragma unroll
+    for (int32_t step = 1; step < 32; step <<= 1) {
+      const int32_t prev_sum = __shfl_up_sync(0xffffffffu, sum, step);
+      const int32_t prev_peak = __shfl_up_sync(0xffffffffu, peak, step);
+      if (lane >= step) {
+        sum += prev_sum;
+        peak = max(peak, prev_peak);
+      }
+    }
+    if (lane == 31) {
+      summaries[warp] = make_int2(sum, peak);
+    }
+    __syncthreads();
+    const int2 first = summaries[0];
+    const int2 second = summaries[1];
+    if (e < local_experts) {
+      offsets[e] = total + (warp == 0 ? 0 : first.x) + sum - padded;
+    }
+    total += first.x + second.x;
+    max_count = max(max_count, max(first.y, second.y));
+    __syncthreads();
+  }
+  if (tid == 0) {
+    offsets[local_experts] = total;
+    offsets[local_experts + 1] = max_count;
+  }
+}
+
+__device__ __forceinline__ void fp4_accumulate_bf16x8(const uint4 value,
+                                                      float weight,
+                                                      float2* acc) {
+  const auto* pairs = reinterpret_cast<const __mt_bfloat162*>(&value);
+#pragma unroll
+  for (int32_t i = 0; i < 4; ++i) {
+    const float2 x = __bfloat1622float2(pairs[i]);
+    acc[i].x += weight * x.x;
+    acc[i].y += weight * x.y;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    fp4_ragged_combine_tokens_fast_bf16_kernel(
+        const c10::BFloat16* __restrict__ expert,
+        const int32_t* __restrict__ links,
+        const float* __restrict__ weights,
+        c10::BFloat16* __restrict__ output,
+        int32_t width,
+        int32_t topk) {
+  const int32_t token = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t vec_w = width >> 3;
+  const auto* src = reinterpret_cast<const uint4*>(expert);
+  auto* dst =
+      reinterpret_cast<uint4*>(output) + static_cast<int64_t>(token) * vec_w;
+  int32_t r[8];
+  float w[8];
+  int32_t n = 0;
+#pragma unroll 8
+  for (int32_t k = 0; k < topk; ++k) {
+    const int32_t route = token * topk + k;
+    const int32_t row = __ldg(links + route);
+    if (row >= 0) {
+      r[n] = row;
+      w[n] = __ldg(weights + route);
+      ++n;
+    }
+  }
+  if (n == 0) {
+    for (int32_t v = tid; v < vec_w; v += 256) {
+      dst[v] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    return;
+  }
+  for (int32_t v = tid; v < vec_w; v += 256) {
+    float2 acc[4] = {};
+    if (n == 1) {
+      const uint4 value = __ldg(src + static_cast<int64_t>(r[0]) * vec_w + v);
+      fp4_accumulate_bf16x8(value, w[0], acc);
+    } else {
+      for (int32_t j = 0; j < n; ++j) {
+        const uint4 value = __ldg(src + static_cast<int64_t>(r[j]) * vec_w + v);
+        fp4_accumulate_bf16x8(value, w[j], acc);
+      }
+    }
+    uint4 packed;
+    auto* pairs = reinterpret_cast<__mt_bfloat162*>(&packed);
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      pairs[i] = __float22bfloat162_rn(acc[i]);
+    }
+    dst[v] = packed;
+  }
+}
+
+std::pair<int32_t, int32_t> pinned_read_2xi32(const torch::Device& dev,
+                                              const int32_t* dev_ptr,
+                                              musaStream_t stream) {
+  struct Slot {
+    int32_t* host = nullptr;
+    musaEvent_t ev = nullptr;
+    std::mutex mu;
+  };
+  static Slot slots[16];
+  const int32_t idx = dev.index();
+  CHECK_GE(idx, 0);
+  CHECK_LT(idx, 16);
+  Slot& slot = slots[idx];
+  std::lock_guard<std::mutex> lock(slot.mu);
+  constexpr size_t kBytes = 2 * sizeof(int32_t);
+  if (slot.host == nullptr) {
+    CHECK_EQ(musaHostAlloc(&slot.host, kBytes, musaHostAllocPortable),
+             musaSuccess);
+    CHECK_EQ(musaEventCreateWithFlags(&slot.ev, musaEventDisableTiming),
+             musaSuccess);
+  }
+  CHECK_EQ(musaMemcpyAsync(
+               slot.host, dev_ptr, kBytes, musaMemcpyDeviceToHost, stream),
+           musaSuccess);
+  CHECK_EQ(musaEventRecord(slot.ev, stream), musaSuccess);
+  CHECK_EQ(musaEventSynchronize(slot.ev), musaSuccess);
+  return {slot.host[0], slot.host[1]};
+}
+
+void count_prefill_routes(const torch::Tensor& ids,
+                          const torch::Tensor& counts,
+                          const torch::Tensor& links,
+                          int64_t first_expert,
+                          musaStream_t stream) {
+  const int64_t num_routes = links.numel();
+  if (num_routes == 0) {
+    return;
+  }
+  const uint32_t blocks = static_cast<uint32_t>((num_routes + 255) / 256);
+  fp4_count_local_routes_kernel<<<blocks, 256, 0, stream>>>(
+      ids.data_ptr<int64_t>(),
+      counts.data_ptr<int32_t>(),
+      links.data_ptr<int32_t>(),
+      static_cast<int32_t>(num_routes),
+      static_cast<int32_t>(first_expert),
+      static_cast<int32_t>(counts.numel()));
+  check_musa_kernel_launch("V4.1 FP4 prefill count routes");
+}
+
+}  // namespace
+
+bool deepseek_v41_fp4_prefill_fast_enabled() {
+  static const bool enabled =
+      util::get_bool_env("XLLM_DSV41_FP4_PREFILL_FAST", /*defaultValue=*/true);
+  return enabled;
+}
+
+DeepseekV41Fp4PrefillPlan deepseek_v41_fp4_prefill_plan(
+    const torch::Tensor& ids,
     int64_t first_expert,
-    int64_t local_experts,
-    int64_t max_cap,
-    int64_t cap_align) {
+    int64_t local_experts) {
+  CHECK(ids.defined() && ids.device().type() == torch::kPrivateUse1);
+  CHECK_EQ(ids.dim(), 2);
+  CHECK_EQ(ids.scalar_type(), torch::kInt64);
+  CHECK(ids.is_contiguous());
+  CHECK_GE(first_expert, 0);
+  CHECK_GT(local_experts, 0);
+  torch::DeviceGuard guard(ids.device());
+  const musaStream_t stream = current_musa_stream(ids.device());
+  const int64_t num_routes = ids.numel();
+  const auto i32 = ids.options().dtype(torch::kInt32);
+  DeepseekV41Fp4PrefillPlan plan;
+  plan.counts = torch::empty({local_experts}, i32);
+  CHECK_EQ(
+      musaMemsetAsync(
+          plan.counts.data_ptr(), 0, local_experts * sizeof(int32_t), stream),
+      musaSuccess);
+  plan.links = torch::empty({num_routes}, i32);
+  count_prefill_routes(ids, plan.counts, plan.links, first_expert, stream);
+  plan.offsets = torch::empty({local_experts + 2}, i32);
+  fp4_prefix_sum_aligned_fast_kernel<<<1, 64, 0, stream>>>(
+      plan.counts.data_ptr<int32_t>(),
+      plan.offsets.data_ptr<int32_t>(),
+      static_cast<int32_t>(local_experts),
+      /*alignment=*/256);
+  check_musa_kernel_launch("V4.1 FP4 prefill prefix sum");
+  std::tie(plan.total_padded, plan.max_count) = pinned_read_2xi32(
+      ids.device(), plan.offsets.data_ptr<int32_t>() + local_experts, stream);
+  plan.route_ids = ids;
+  plan.first_expert = first_expert;
+  plan.local_experts = local_experts;
+  plan.rows = ids.size(0);
+  plan.topk = ids.size(1);
+  plan.device = ids.device();
+  plan.consumed = false;
+  return plan;
+}
+
+namespace {
+
+struct ConsumedPrefillPlan {
+  torch::Tensor counts;
+  torch::Tensor links;
+  torch::Tensor offsets;
+  int32_t total_padded = 0;
+  int32_t max_count = 0;
+};
+
+ConsumedPrefillPlan consume_prefill_plan(DeepseekV41Fp4PrefillPlan& plan,
+                                         const torch::Tensor& ids,
+                                         int64_t first_expert,
+                                         int64_t local_experts) {
+  CHECK(!plan.consumed && plan.counts.defined() && plan.links.defined() &&
+        plan.offsets.defined() && plan.route_ids.defined())
+      << "DeepseekV41Fp4PrefillPlan is empty or already consumed";
+  CHECK_EQ(plan.device, ids.device())
+      << "DeepseekV41Fp4PrefillPlan device mismatch";
+  CHECK_EQ(plan.first_expert, first_expert)
+      << "DeepseekV41Fp4PrefillPlan first_expert mismatch";
+  CHECK_EQ(plan.local_experts, local_experts)
+      << "DeepseekV41Fp4PrefillPlan local_experts mismatch";
+  CHECK_EQ(plan.rows, ids.size(0))
+      << "DeepseekV41Fp4PrefillPlan rows mismatch";
+  CHECK_EQ(plan.topk, ids.size(1))
+      << "DeepseekV41Fp4PrefillPlan topk mismatch";
+  CHECK(plan.route_ids.storage().data() == ids.storage().data() &&
+        plan.route_ids.data_ptr<int64_t>() == ids.data_ptr<int64_t>())
+      << "DeepseekV41Fp4PrefillPlan route source mismatch";
+  CHECK_EQ(plan.counts.numel(), local_experts);
+  CHECK_EQ(plan.offsets.numel(), local_experts + 2);
+  CHECK_EQ(plan.links.numel(), ids.numel());
+  CHECK_EQ(plan.counts.device(), plan.device);
+  CHECK_EQ(plan.links.device(), plan.device);
+  CHECK_EQ(plan.offsets.device(), plan.device);
+
+  ConsumedPrefillPlan out;
+  out.counts = std::move(plan.counts);
+  out.links = std::move(plan.links);
+  out.offsets = std::move(plan.offsets);
+  out.total_padded = plan.total_padded;
+  out.max_count = plan.max_count;
+  plan.route_ids = torch::Tensor();
+  plan.counts = torch::Tensor();
+  plan.links = torch::Tensor();
+  plan.offsets = torch::Tensor();
+  plan.total_padded = 0;
+  plan.max_count = 0;
+  plan.first_expert = -1;
+  plan.local_experts = 0;
+  plan.rows = 0;
+  plan.topk = 0;
+  plan.consumed = true;
+  return out;
+}
+
+void check_compact_prefill_input(const torch::Tensor& input,
+                                 const torch::Tensor& expert_ids,
+                                 int64_t cap_align) {
   CHECK(input.defined() && expert_ids.defined());
-  const bool is_packed = (input.scalar_type() == torch::kUInt8);
+  CHECK_EQ(input.dim(), 2);
+  CHECK_EQ(expert_ids.dim(), 2);
+  const bool is_packed = input.scalar_type() == torch::kUInt8;
   CHECK(is_packed || input.scalar_type() == torch::kBFloat16);
   CHECK_EQ(expert_ids.scalar_type(), torch::kInt64);
   CHECK(is_packed ? is_valid_fp4_packed_u8_2d(input) : input.is_contiguous());
@@ -1986,44 +2253,24 @@ std::optional<DeepseekV41Fp4Dispatch> deepseek_v41_fp4_dispatch_compact(
   CHECK_EQ(input.device(), expert_ids.device());
   CHECK(cap_align == 16 || cap_align == 32 || cap_align == 128 ||
         cap_align == 256);
-  const int64_t rows = input.size(0);
-  const int64_t hidden = is_packed ? (input.size(1) - 16) : input.size(1);
-  const int64_t topk = expert_ids.size(1);
-  const int64_t num_routes = rows * topk;
+  const int64_t hidden = is_packed ? input.size(1) - 16 : input.size(1);
   CHECK_GT(hidden, 0);
   CHECK_EQ(hidden % 16, 0);
-  if (rows == 0) {
-    return deepseek_v41_fp4_dispatch(input, expert_ids, first_expert,
-                                     local_experts, cap_align);
-  }
-  torch::DeviceGuard guard(input.device());
-  const musaStream_t stream = current_musa_stream(input.device());
-  auto i32 = input.options().dtype(torch::kInt32);
-  torch::Tensor counts = torch::zeros({local_experts}, i32);
-  torch::Tensor route_rows = torch::empty({rows, topk}, i32);
-  fp4_count_local_routes_kernel<<<static_cast<uint32_t>((num_routes + 255) / 256),
-                                  256, 0, stream>>>(
-      expert_ids.data_ptr<int64_t>(),
-      counts.data_ptr<int32_t>(),
-      route_rows.data_ptr<int32_t>(),
-      static_cast<int32_t>(num_routes),
-      static_cast<int32_t>(first_expert),
-      static_cast<int32_t>(local_experts));
-  check_musa_kernel_launch("V4.1 FP4 compact count routes");
-  torch::Tensor offsets = torch::empty({local_experts + 1}, i32);
-  torch::Tensor max_t = torch::empty({1}, i32);
-  fp4_prefix_sum_aligned_kernel<<<1, 1, 0, stream>>>(
-      counts.data_ptr<int32_t>(),
-      offsets.data_ptr<int32_t>(),
-      max_t.data_ptr<int32_t>(),
-      static_cast<int32_t>(local_experts),
-      static_cast<int32_t>(cap_align));
-  check_musa_kernel_launch("V4.1 FP4 compact max occupancy");
-  const int32_t max_cnt =
-      pinned_read_i32(input.device(), max_t.data_ptr<int32_t>(), stream);
-  if (max_cnt > max_cap) {
-    return std::nullopt;
-  }
+}
+
+DeepseekV41Fp4Dispatch scatter_compact_prefill(const torch::Tensor& input,
+                                               const torch::Tensor& expert_ids,
+                                               const torch::Tensor& counts,
+                                               const torch::Tensor& route_rows,
+                                               int32_t max_cnt,
+                                               int64_t first_expert,
+                                               int64_t local_experts,
+                                               int64_t cap_align,
+                                               musaStream_t stream) {
+  const bool is_packed = input.scalar_type() == torch::kUInt8;
+  const int64_t hidden = is_packed ? input.size(1) - 16 : input.size(1);
+  const int64_t topk = expert_ids.size(1);
+  const int64_t num_routes = route_rows.numel();
   const int64_t cap = std::max<int64_t>(
       cap_align, ((static_cast<int64_t>(max_cnt) + cap_align - 1) / cap_align) *
                      cap_align);
@@ -2068,6 +2315,77 @@ std::optional<DeepseekV41Fp4Dispatch> deepseek_v41_fp4_dispatch_compact(
     }
   }
   return DeepseekV41Fp4Dispatch{output, out_scales, counts, route_rows};
+}
+
+}  // namespace
+
+std::optional<DeepseekV41Fp4Dispatch> deepseek_v41_fp4_dispatch_compact(
+    const torch::Tensor& input,
+    const torch::Tensor& expert_ids,
+    int64_t first_expert,
+    int64_t local_experts,
+    int64_t max_cap,
+    int64_t cap_align) {
+  check_compact_prefill_input(input, expert_ids, cap_align);
+  const int64_t rows = input.size(0);
+  const int64_t topk = expert_ids.size(1);
+  if (rows == 0) {
+    return deepseek_v41_fp4_dispatch(
+        input, expert_ids, first_expert, local_experts, cap_align);
+  }
+  torch::DeviceGuard guard(input.device());
+  const musaStream_t stream = current_musa_stream(input.device());
+  auto i32 = input.options().dtype(torch::kInt32);
+  torch::Tensor counts = torch::zeros({local_experts}, i32);
+  torch::Tensor route_rows = torch::empty({rows, topk}, i32);
+  count_prefill_routes(expert_ids, counts, route_rows, first_expert, stream);
+  torch::Tensor offsets = torch::empty({local_experts + 1}, i32);
+  torch::Tensor max_t = torch::empty({1}, i32);
+  fp4_prefix_sum_aligned_kernel<<<1, 1, 0, stream>>>(
+      counts.data_ptr<int32_t>(),
+      offsets.data_ptr<int32_t>(),
+      max_t.data_ptr<int32_t>(),
+      static_cast<int32_t>(local_experts),
+      static_cast<int32_t>(cap_align));
+  check_musa_kernel_launch("V4.1 FP4 compact max occupancy");
+  const int32_t max_cnt =
+      pinned_read_i32(input.device(), max_t.data_ptr<int32_t>(), stream);
+  if (max_cnt > max_cap) {
+    return std::nullopt;
+  }
+  return scatter_compact_prefill(input,
+                                 expert_ids,
+                                 counts,
+                                 route_rows,
+                                 max_cnt,
+                                 first_expert,
+                                 local_experts,
+                                 cap_align,
+                                 stream);
+}
+
+DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch_compact_from_plan(
+    const torch::Tensor& input,
+    const torch::Tensor& expert_ids,
+    DeepseekV41Fp4PrefillPlan& plan,
+    int64_t first_expert,
+    int64_t local_experts,
+    int64_t cap_align) {
+  check_compact_prefill_input(input, expert_ids, cap_align);
+  auto consumed =
+      consume_prefill_plan(plan, expert_ids, first_expert, local_experts);
+  torch::DeviceGuard guard(input.device());
+  const int64_t rows = input.size(0);
+  const int64_t topk = expert_ids.size(1);
+  return scatter_compact_prefill(input,
+                                 expert_ids,
+                                 consumed.counts,
+                                 consumed.links.view({rows, topk}),
+                                 consumed.max_count,
+                                 first_expert,
+                                 local_experts,
+                                 cap_align,
+                                 current_musa_stream(input.device()));
 }
 
 std::pair<torch::Tensor, torch::Tensor> deepseek_v41_fp4_swiglu_quant_masked(
@@ -2191,10 +2509,13 @@ std::pair<torch::Tensor, torch::Tensor> deepseek_v41_fp4_quant_dispatched(
   return {out, scales};
 }
 
-torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
+namespace {
+
+torch::Tensor deepseek_v41_fp4_prefill_ragged_experts_impl(
     const torch::Tensor& input,
     const torch::Tensor& ids,
     const torch::Tensor& weights,
+    DeepseekV41Fp4PrefillPlan* plan,
     const torch::Tensor& gate_up,
     const torch::Tensor& gate_res,
     const torch::Tensor& gate_epi,
@@ -2216,6 +2537,9 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
   CHECK_EQ(weights.scalar_type(), torch::kFloat32);
   CHECK_EQ(ids.size(0), input.size(0));
   CHECK_EQ(weights.sizes(), ids.sizes());
+  CHECK_EQ(ids.device(), input.device());
+  CHECK_EQ(weights.device(), input.device());
+  CHECK_GE(first_expert, 0);
   CHECK(is_packed ? is_valid_fp4_packed_u8_2d(input) : input.is_contiguous());
   CHECK(ids.is_contiguous() && weights.is_contiguous());
 
@@ -2235,36 +2559,49 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
   auto i32 = input.options().dtype(torch::kInt32);
 
   if (rows == 0) {
+    if (plan != nullptr) {
+      (void)consume_prefill_plan(*plan, ids, first_expert, e);
+    }
     return torch::empty(
         {rows, width},
         output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
   }
 
   constexpr int64_t kAlignment = 256;
-  const int64_t num_routes = rows * topk;
-  torch::Tensor counts = torch::zeros({e}, i32);
-  torch::Tensor links = torch::empty({num_routes}, i32);
-  fp4_count_local_routes_kernel<<<static_cast<uint32_t>((num_routes + 255) / 256),
-                                  256, 0, stream>>>(
-      ids.data_ptr<int64_t>(),
-      counts.data_ptr<int32_t>(),
-      links.data_ptr<int32_t>(),
-      static_cast<int32_t>(num_routes),
-      static_cast<int32_t>(first_expert),
-      static_cast<int32_t>(e));
-  check_musa_kernel_launch("V4.1 FP4 ragged count");
+  const bool fast = deepseek_v41_fp4_prefill_fast_enabled();
+  torch::Tensor links;
+  torch::Tensor offsets;
+  int32_t total;
+  if (plan != nullptr) {
+    auto consumed = consume_prefill_plan(*plan, ids, first_expert, e);
+    links = std::move(consumed.links);
+    offsets = std::move(consumed.offsets);
+    total = consumed.total_padded;
+  } else if (fast) {
+    DeepseekV41Fp4PrefillPlan local_plan =
+        deepseek_v41_fp4_prefill_plan(ids, first_expert, e);
+    auto consumed = consume_prefill_plan(local_plan, ids, first_expert, e);
+    links = std::move(consumed.links);
+    offsets = std::move(consumed.offsets);
+    total = consumed.total_padded;
+  } else {
+    const int64_t num_routes = rows * topk;
+    torch::Tensor counts = torch::zeros({e}, i32);
+    links = torch::empty({num_routes}, i32);
+    count_prefill_routes(ids, counts, links, first_expert, stream);
 
-  torch::Tensor offsets = torch::empty({e + 1}, i32);
-  fp4_prefix_sum_aligned_kernel<<<1, 1, 0, stream>>>(
-      counts.data_ptr<int32_t>(),
-      offsets.data_ptr<int32_t>(),
-      nullptr,
-      static_cast<int32_t>(e),
-      static_cast<int32_t>(kAlignment));
-  check_musa_kernel_launch("V4.1 FP4 ragged prefix sum");
+    offsets = torch::empty({e + 1}, i32);
+    fp4_prefix_sum_aligned_kernel<<<1, 1, 0, stream>>>(
+        counts.data_ptr<int32_t>(),
+        offsets.data_ptr<int32_t>(),
+        nullptr,
+        static_cast<int32_t>(e),
+        static_cast<int32_t>(kAlignment));
+    check_musa_kernel_launch("V4.1 FP4 ragged prefix sum");
 
-  const int32_t total =
-      pinned_read_i32(input.device(), offsets.data_ptr<int32_t>() + e, stream);
+    total = pinned_read_i32(
+        input.device(), offsets.data_ptr<int32_t>() + e, stream);
+  }
   CHECK_GE(total, 0);
   CHECK_EQ(total % kAlignment, 0);
   if (total == 0) {
@@ -2273,7 +2610,15 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
         output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
   }
 
-  torch::Tensor labels = torch::full({total}, -1, i32);
+  torch::Tensor labels;
+  if (fast) {
+    labels = torch::empty({total}, i32);
+    CHECK_EQ(musaMemsetAsync(
+                 labels.data_ptr(), 0xff, total * sizeof(int32_t), stream),
+             musaSuccess);
+  } else {
+    labels = torch::full({total}, -1, i32);
+  }
   torch::Tensor q_rag = fp4_ws_tensor(
       input.device(), stream, 2, {total, width}, torch::kFloat8_e4m3fn, false);
   torch::Tensor sa_rag =
@@ -2380,10 +2725,19 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
   act_fp8 = torch::Tensor();
   act_sa = torch::Tensor();
 
-  torch::Tensor output;
-  if (output_bf16) {
-    output =
-        torch::empty({rows, width}, input.options().dtype(torch::kBFloat16));
+  torch::Tensor output =
+      torch::empty({rows, width},
+                   output_bf16 ? input.options().dtype(torch::kBFloat16) : f32);
+  if (fast && output_bf16 && (width & 7) == 0 && topk <= 8) {
+    const uint32_t blocks = static_cast<uint32_t>(rows);
+    fp4_ragged_combine_tokens_fast_bf16_kernel<<<blocks, 256, 0, stream>>>(
+        projected.data_ptr<c10::BFloat16>(),
+        links.data_ptr<int32_t>(),
+        weights.data_ptr<float>(),
+        output.data_ptr<c10::BFloat16>(),
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(topk));
+  } else if (output_bf16) {
     fp4_ragged_combine_tokens_kernel<c10::BFloat16>
         <<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
             projected.data_ptr<c10::BFloat16>(),
@@ -2393,7 +2747,6 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
             static_cast<int32_t>(width),
             static_cast<int32_t>(topk));
   } else {
-    output = torch::empty({rows, width}, f32);
     fp4_ragged_combine_tokens_kernel<float>
         <<<static_cast<uint32_t>(rows), 256, 0, stream>>>(
             projected.data_ptr<c10::BFloat16>(),
@@ -2409,6 +2762,73 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
                        << " inner=" << inner << " packed_fp8=" << is_packed
                        << " blk8=" << blk8_interleaved;
   return output;
+}
+
+}  // namespace
+
+torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_res,
+    const torch::Tensor& gate_epi,
+    const torch::Tensor& down,
+    const torch::Tensor& down_res,
+    const torch::Tensor& down_epi,
+    int64_t first_expert,
+    double limit,
+    const std::string& mate_dir,
+    bool output_bf16,
+    bool blk8_interleaved) {
+  return deepseek_v41_fp4_prefill_ragged_experts_impl(input,
+                                                      ids,
+                                                      weights,
+                                                      /*plan=*/nullptr,
+                                                      gate_up,
+                                                      gate_res,
+                                                      gate_epi,
+                                                      down,
+                                                      down_res,
+                                                      down_epi,
+                                                      first_expert,
+                                                      limit,
+                                                      mate_dir,
+                                                      output_bf16,
+                                                      blk8_interleaved);
+}
+
+torch::Tensor deepseek_v41_fp4_prefill_ragged_experts_from_plan(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    DeepseekV41Fp4PrefillPlan& plan,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_res,
+    const torch::Tensor& gate_epi,
+    const torch::Tensor& down,
+    const torch::Tensor& down_res,
+    const torch::Tensor& down_epi,
+    int64_t first_expert,
+    double limit,
+    const std::string& mate_dir,
+    bool output_bf16,
+    bool blk8_interleaved) {
+  return deepseek_v41_fp4_prefill_ragged_experts_impl(input,
+                                                      ids,
+                                                      weights,
+                                                      &plan,
+                                                      gate_up,
+                                                      gate_res,
+                                                      gate_epi,
+                                                      down,
+                                                      down_res,
+                                                      down_epi,
+                                                      first_expert,
+                                                      limit,
+                                                      mate_dir,
+                                                      output_bf16,
+                                                      blk8_interleaved);
 }
 
 }  // namespace xllm::kernel::musa

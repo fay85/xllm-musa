@@ -146,14 +146,7 @@ class DeepseekV41Fp4Experts final {
                                         const torch::Tensor& route_weights,
                                         bool output_bf16 = true) const {
     const DeepseekV41ProfileRange range("V41/MoE/FP4_compact_prefill");
-    if (mate_dir_.empty() && (m32_so_path_.empty() || m32_max_cap() <= 0)) {
-      return {};
-    }
-    static const int64_t compact_max_cap =
-        util::get_int_env("XLLM_DSV41_FP4_COMPACT_PREFILL_MAX_CAP", 256);
-    const int64_t cap_lim = !mate_dir_.empty()
-        ? compact_max_cap
-        : std::min(compact_max_cap, m32_max_cap());
+    const int64_t cap_lim = compact_cap_limit();
     if (cap_lim < 32) {
       return {};
     }
@@ -163,20 +156,67 @@ class DeepseekV41Fp4Experts final {
     if (!dispatched.has_value()) {
       return {};
     }
-    const auto& [d_in, d_sa, d_counts, d_rr] = *dispatched;
-    const int64_t cap = d_in.size(1);
-    const bool use_v2 =
-        can_use_v2_routes(ids.numel()) && cap <= v2_compact_max_cap();
-    LOG_FIRST_N(INFO, 4) << "V41_FP4_COMPACT_PREFILL_ACTIVE rows="
-                         << input.size(0) << " cap=" << cap
-                         << " packed_fp8="
-                         << (input.scalar_type() == torch::kUInt8)
-                         << " v2_fused=" << use_v2;
-    const torch::Tensor dn =
-        project_dispatched(d_in, d_sa, d_counts, cap, use_v2);
-    return kernel::musa::deepseek_v41_w4a8_combine(
-        dn, ids.contiguous(), d_rr, route_weights.contiguous(), first_expert_,
-        output_bf16);
+    return finish_compact_prefill(
+        input, ids, route_weights, output_bf16, *dispatched);
+  }
+
+  torch::Tensor forward_prefill_auto(const torch::Tensor& input,
+                                     const torch::Tensor& ids,
+                                     const torch::Tensor& route_weights,
+                                     bool output_bf16,
+                                     int64_t compact_max_rows) const {
+    if (input.size(0) == 0 || input.size(0) > compact_max_rows) {
+      return forward_ragged(input, ids, route_weights, output_bf16);
+    }
+    if (!kernel::musa::deepseek_v41_fp4_prefill_fast_enabled()) {
+      torch::Tensor out =
+          forward_compact_prefill(input, ids, route_weights, output_bf16);
+      if (out.defined()) {
+        return out;
+      }
+      return forward_ragged(input, ids, route_weights, output_bf16);
+    }
+
+    const int64_t cap_lim = compact_cap_limit();
+    if (cap_lim < 32) {
+      return forward_ragged(input, ids, route_weights, output_bf16);
+    }
+    const torch::Tensor ids_c = ids.contiguous();
+    kernel::musa::DeepseekV41Fp4PrefillPlan plan;
+    {
+      const DeepseekV41ProfileRange range("V41/MoE/FP4_compact_prefill");
+      plan = kernel::musa::deepseek_v41_fp4_prefill_plan(
+          ids_c, first_expert_, gate_up_.size(0));
+      if (plan.max_count <= cap_lim) {
+        const auto dispatched =
+            kernel::musa::deepseek_v41_fp4_dispatch_compact_from_plan(
+                prep_fp4_input(input),
+                ids_c,
+                plan,
+                first_expert_,
+                gate_up_.size(0),
+                /*cap_align=*/32);
+        return finish_compact_prefill(
+            input, ids_c, route_weights, output_bf16, dispatched);
+      }
+    }
+    const DeepseekV41ProfileRange range("V41/MoE/FP4_prefill_ragged");
+    return kernel::musa::deepseek_v41_fp4_prefill_ragged_experts_from_plan(
+        prep_fp4_input(input),
+        ids_c,
+        route_weights.contiguous(),
+        plan,
+        gate_up_,
+        gate_up_res_,
+        gate_up_epi_,
+        down_,
+        down_res_,
+        down_epi_,
+        first_expert_,
+        limit_,
+        mate_dir_,
+        output_bf16,
+        blk8_interleaved_);
   }
 
   // Large-prefill ragged path via MATE FP4FP8 gm3 (alignment=256).
@@ -227,6 +267,40 @@ class DeepseekV41Fp4Experts final {
   }
 
  private:
+  int64_t compact_cap_limit() const {
+    if (mate_dir_.empty() && (m32_so_path_.empty() || m32_max_cap() <= 0)) {
+      return 0;
+    }
+    static const int64_t compact_max_cap =
+        util::get_int_env("XLLM_DSV41_FP4_COMPACT_PREFILL_MAX_CAP", 256);
+    return !mate_dir_.empty() ? compact_max_cap
+                              : std::min(compact_max_cap, m32_max_cap());
+  }
+
+  torch::Tensor finish_compact_prefill(
+      const torch::Tensor& input,
+      const torch::Tensor& ids,
+      const torch::Tensor& route_weights,
+      bool output_bf16,
+      const kernel::musa::DeepseekV41Fp4Dispatch& dispatched) const {
+    const auto& [d_in, d_sa, d_counts, d_rr] = dispatched;
+    const int64_t cap = d_in.size(1);
+    const bool use_v2 =
+        can_use_v2_routes(ids.numel()) && cap <= v2_compact_max_cap();
+    LOG_FIRST_N(INFO, 4) << "V41_FP4_COMPACT_PREFILL_ACTIVE rows="
+                         << input.size(0) << " cap=" << cap << " packed_fp8="
+                         << (input.scalar_type() == torch::kUInt8)
+                         << " v2_fused=" << use_v2;
+    const torch::Tensor dn =
+        project_dispatched(d_in, d_sa, d_counts, cap, use_v2);
+    return kernel::musa::deepseek_v41_w4a8_combine(dn,
+                                                   ids.contiguous(),
+                                                   d_rr,
+                                                   route_weights.contiguous(),
+                                                   first_expert_,
+                                                   output_bf16);
+  }
+
   static std::string get_env_str(const char* name) {
     const char* p = std::getenv(name);
     return (p != nullptr && p[0] != '\0') ? std::string(p) : std::string();

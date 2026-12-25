@@ -52,6 +52,48 @@ DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch(
     int64_t local_experts,
     int64_t cap_align = 32);
 
+bool deepseek_v41_fp4_prefill_fast_enabled();
+
+// One route count and one host read serve either prefill layout.
+// Strictly one-shot: bound to a route source, device, and expert range, and
+// invalidated upon consumption by either compact or ragged dispatch.
+struct DeepseekV41Fp4PrefillPlan {
+  DeepseekV41Fp4PrefillPlan() = default;
+  DeepseekV41Fp4PrefillPlan(const DeepseekV41Fp4PrefillPlan&) = delete;
+  DeepseekV41Fp4PrefillPlan& operator=(const DeepseekV41Fp4PrefillPlan&) =
+      delete;
+  DeepseekV41Fp4PrefillPlan(DeepseekV41Fp4PrefillPlan&&) noexcept = default;
+  DeepseekV41Fp4PrefillPlan& operator=(DeepseekV41Fp4PrefillPlan&&) noexcept =
+      default;
+
+  torch::Tensor counts;     // [E] int32
+  torch::Tensor links;      // [M * topk] int32, local slots or -1
+  torch::Tensor offsets;    // [E + 2] int32, ending in total_padded and max_count
+  torch::Tensor route_ids;  // Bound contiguous [M, topk] int64 route source
+  int32_t total_padded = 0;
+  int32_t max_count = 0;
+  int64_t first_expert = -1;
+  int64_t local_experts = 0;
+  int64_t rows = 0;
+  int64_t topk = 0;
+  torch::Device device = torch::kCPU;
+  bool consumed = false;
+};
+
+DeepseekV41Fp4PrefillPlan deepseek_v41_fp4_prefill_plan(
+    const torch::Tensor& ids,
+    int64_t first_expert,
+    int64_t local_experts);
+
+// Strictly one-shot: consumes plan and invalidates it after compact dispatch.
+DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch_compact_from_plan(
+    const torch::Tensor& input,
+    const torch::Tensor& expert_ids,
+    DeepseekV41Fp4PrefillPlan& plan,
+    int64_t first_expert,
+    int64_t local_experts,
+    int64_t cap_align = 32);
+
 // Medium-prefill compact masked dispatch + per-token dynamic FP8 quantization.
 // Accepts BF16 [M, H] or pre-quantized packed UInt8 [M, H + 16].
 // Measures exact max expert occupancy on GPU; returns nullopt if max_cnt > max_cap,
@@ -118,6 +160,24 @@ torch::Tensor deepseek_v41_fp4_prefill_ragged_experts(
     const torch::Tensor& input,
     const torch::Tensor& ids,
     const torch::Tensor& weights,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& gate_res,
+    const torch::Tensor& gate_epi,
+    const torch::Tensor& down,
+    const torch::Tensor& down_res,
+    const torch::Tensor& down_epi,
+    int64_t first_expert,
+    double limit,
+    const std::string& mate_dir,
+    bool output_bf16 = false,
+    bool blk8_interleaved = false);
+
+// Ragged scatter replaces the local slots in plan.links with absolute rows.
+torch::Tensor deepseek_v41_fp4_prefill_ragged_experts_from_plan(
+    const torch::Tensor& input,
+    const torch::Tensor& ids,
+    const torch::Tensor& weights,
+    DeepseekV41Fp4PrefillPlan& plan,
     const torch::Tensor& gate_up,
     const torch::Tensor& gate_res,
     const torch::Tensor& gate_epi,
