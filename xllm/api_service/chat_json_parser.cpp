@@ -20,9 +20,7 @@ limitations under the License.
 #include <nlohmann/json.hpp>
 #include <string_view>
 
-#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/framework/chat_template/tool_call_arguments.h"
-#include "core/framework/config/model_config.h"
 
 namespace xllm {
 namespace {
@@ -185,8 +183,7 @@ const ChatJsonParser& ChatJsonParser::anthropic() {
 
 std::pair<Status, std::string> VlmChatJsonParser::preprocess(
     std::string json_str) const {
-  const bool forward_effort = ModelConfig::get_instance().reasoning_parser() ==
-                              thinking_mode::kQwen4ReasoningParser;
+  const bool forward_effort = forward_reasoning_effort_;
   if (!vlm_json_needs_preprocess(json_str, forward_effort)) {
     return {Status(), std::move(json_str)};
   }

@@ -126,6 +126,7 @@ cc_test(
     anthropic_stream_utils_test.cpp
     ../../xllm/api_service/anthropic_stream_utils.cpp
   DEPS
+    :chat_json_parser
     proto::xllm_proto
     GTest::gtest_main
 )

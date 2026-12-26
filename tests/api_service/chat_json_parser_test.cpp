@@ -25,9 +25,8 @@ limitations under the License.
 #include "api_service/tool_parser_request_params.h"
 #include "api_service/utils.h"
 #include "chat.pb.h"
-#include "core/framework/config/model_config.h"
+#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/framework/request/request_params.h"
-#include "core/util/scope_guard.h"
 #include "function_call/function_call_parser.h"
 #include "multimodal.pb.h"
 #include "parser/reasoning_detector.h"
@@ -367,6 +366,7 @@ TEST_F(PreprocessChatJsonTest, Qwen4ParsersMatchTemplate) {
               "qwen3_coder");
     const auto parser = ReasoningParser::get_parser_auto("auto", model);
     EXPECT_EQ(parser, "qwen4");
+    EXPECT_TRUE(thinking_mode::forwards_vlm_reasoning_effort(parser));
     EXPECT_TRUE(get_enable_thinking_from_request({}, parser));
     EXPECT_FALSE(get_enable_thinking_from_request({{"reasoning_effort", "off"}},
                                                   parser));
@@ -375,26 +375,28 @@ TEST_F(PreprocessChatJsonTest, Qwen4ParsersMatchTemplate) {
     EXPECT_TRUE(get_enable_thinking_from_request({{"reasoning_effort", "low"}},
                                                  parser));
   }
+  EXPECT_FALSE(thinking_mode::forwards_vlm_reasoning_effort("qwen35"));
+  EXPECT_FALSE(thinking_mode::forwards_vlm_reasoning_effort(""));
   EXPECT_TRUE(get_enable_thinking_from_request({{"reasoning_effort", "off"}},
                                                "qwen35"));
 }
 
 TEST_F(PreprocessChatJsonTest, Qwen4VlmForwardsTopLevelEffort) {
-  auto& parser = ModelConfig::get_instance().reasoning_parser();
-  ScopeGuard restore([&parser, previous = parser] { parser = previous; });
   const std::string input = R"({"messages":[],"reasoning_effort":"off"})";
-  VlmChatJsonParser vlm;
-  parser = "qwen4";
   const std::string expected = R"({"messages":[],"reasoning_effort":"off",
                                   "chat_template_kwargs":{"reasoning_effort":"off"}})";
-  expect_success(input, vlm, expected);
-  expect_success(
-      R"({"messages":[],"reasoning\u005feffort":"off"})", vlm, expected);
   const std::string nested = R"({"messages":[],"reasoning_effort":"high",
                                 "chat_template_kwargs":{"reasoning_effort":"off"}})";
-  expect_success(nested, vlm, nested);
-  parser = "qwen35";
-  expect_success(input, vlm, input);
+
+  VlmChatJsonParser qwen4_vlm(/*forward_reasoning_effort=*/true);
+  expect_success(input, qwen4_vlm, expected);
+  expect_success(
+      R"({"messages":[],"reasoning\u005feffort":"off"})", qwen4_vlm, expected);
+  expect_success(nested, qwen4_vlm, nested);
+
+  VlmChatJsonParser default_vlm(/*forward_reasoning_effort=*/false);
+  expect_success(input, default_vlm, input);
+  expect_success(input, ChatJsonParser::get(ServingMode::VLM), input);
 }
 
 TEST_F(PreprocessChatJsonTest, DeepSeekV4ThinkingMatchesTemplatePrecedence) {

@@ -49,11 +49,18 @@ class LlmChatJsonParser final : public ChatJsonParser {
       std::string json_str) const override;
 };
 
-// Multimodal backend: no preprocessing; array content stays as-is.
+// Multimodal backend: preserves multimodal content arrays while validating
+// tool calls/choices and optionally forwarding top-level reasoning_effort.
 class VlmChatJsonParser final : public ChatJsonParser {
  public:
+  explicit VlmChatJsonParser(bool forward_reasoning_effort = false)
+      : forward_reasoning_effort_(forward_reasoning_effort) {}
+
   std::pair<Status, std::string> preprocess(
       std::string json_str) const override;
+
+ private:
+  bool forward_reasoning_effort_ = false;
 };
 
 // Anthropic Messages API: remaps "content" (string|array) to

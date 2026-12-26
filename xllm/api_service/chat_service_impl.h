@@ -92,6 +92,10 @@ class MMChatServiceImpl : public APIServiceImpl<MMChatCall> {
   // brpc call_data needs to use shared_ptr
   void process_async_impl(std::shared_ptr<MMChatCall> call);
 
+  const std::string& reasoning_parser_format() const {
+    return reasoning_parser_format_;
+  }
+
  private:
   template <typename ChatCallType>
   void process_chat_request(std::shared_ptr<ChatCallType> call);

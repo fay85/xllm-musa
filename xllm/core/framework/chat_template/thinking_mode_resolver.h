@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 
 #include "core/framework/chat_template/deepseek_v4_thinking_mode.h"
 
@@ -24,6 +25,13 @@ namespace xllm::thinking_mode {
 
 inline constexpr char kDeepseekV4ReasoningParser[] = "deepseek-v4";
 inline constexpr char kQwen4ReasoningParser[] = "qwen4";
+
+// Whether VLM chat JSON preprocessing should mirror top-level reasoning_effort
+// into chat_template_kwargs so the model template observes it.
+inline bool forwards_vlm_reasoning_effort(
+    std::string_view reasoning_parser_format) {
+  return reasoning_parser_format == kQwen4ReasoningParser;
+}
 
 // Keep response parsing and the string-prompt JSON grammar fallback aligned.
 // For rendered chat messages, the template's generation mode is authoritative.

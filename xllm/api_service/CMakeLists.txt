@@ -1,5 +1,21 @@
 include(cc_library)
 
+# Standalone JSON preprocessors shared with xllm-service. Keep this target free
+# of engine config/runtime dependencies (such as :config or :master).
+cc_library(
+  NAME
+    chat_json_parser
+  HDRS
+    chat_json_parser.h
+    serving_mode.h
+  SRCS
+    chat_json_parser.cpp
+  DEPS
+    glog::glog
+    nlohmann_json::nlohmann_json
+    proto::xllm_proto
+)
+
 cc_library(
   NAME
     api_service
@@ -12,7 +28,6 @@ cc_library(
     public_error.h
     request_id.h
     request_admission.h
-    chat_json_parser.h
     completion_json_parser.h
     completion_service_impl.h
     chat_service_impl.h
@@ -30,7 +45,6 @@ cc_library(
     non_stream_call.h
     multipart_parser.h
     service_impl_factory.h
-    serving_mode.h
     stream_call.h
     models_service_impl.h
     per_request_metrics.h
@@ -43,7 +57,6 @@ cc_library(
     utils.h
   SRCS
     api_service.cpp
-    chat_json_parser.cpp
     completion_json_parser.cpp
     service_impl_factory.cpp
     call.cpp
@@ -71,6 +84,7 @@ cc_library(
     embedding_output_builder.cpp
     mm_service_utils.cpp
   DEPS
+    :chat_json_parser
     :multimodal_preprocess_service
     :master
     :runtime

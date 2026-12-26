@@ -22,6 +22,8 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "api_service/chat_json_parser.h"
+
 namespace xllm {
 namespace {
 
@@ -112,6 +114,15 @@ TEST(AnthropicStreamUtilsTest, NonEmptyToolArgsCreateInputDelta) {
   ASSERT_TRUE(event->has_delta());
   EXPECT_EQ(event->delta().type(), "input_json_delta");
   EXPECT_EQ(event->delta().partial_json(), "{\"city\":\"Paris\"}");
+}
+
+TEST(AnthropicStreamUtilsTest,
+     AnthropicChatJsonParserLinksWithoutEngineConfig) {
+  const std::string input =
+      R"({"messages":[{"role":"user","content":"Hello"}]})";
+  auto [status, processed] = ChatJsonParser::anthropic().preprocess(input);
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_NE(processed.find("\"content_string\""), std::string::npos);
 }
 
 }  // namespace

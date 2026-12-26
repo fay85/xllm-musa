@@ -42,6 +42,7 @@ limitations under the License.
 #include "core/distributed_runtime/dit_master.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/multimodal_config.h"
@@ -556,10 +557,14 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
 
 void APIService::register_chat_completions_handler() {
   if (mm_chat_service_impl_) {
-    chat_completions_handler_ = [this](ClosureGuard& guard,
-                                       brpc::Controller* ctrl,
-                                       const proto::HttpRequest* request,
-                                       proto::HttpResponse* response) {
+    const bool forward_vlm_reasoning_effort =
+        thinking_mode::forwards_vlm_reasoning_effort(
+            mm_chat_service_impl_->reasoning_parser_format());
+    chat_completions_handler_ = [this, forward_vlm_reasoning_effort](
+                                    ClosureGuard& guard,
+                                    brpc::Controller* ctrl,
+                                    const proto::HttpRequest* request,
+                                    proto::HttpResponse* response) {
       auto [status, content_length] = api_service::http_json_body_length(*ctrl);
       if (!status.ok()) {
         api_service::write_http_error(ctrl, status);
@@ -579,13 +584,15 @@ void APIService::register_chat_completions_handler() {
             ChatJsonParser::get(ServingMode::LLM));
         return;
       }
+      const VlmChatJsonParser vlm_chat_json_parser(
+          forward_vlm_reasoning_effort);
       chat_completions_http_impl<MMChatCall, MMChatServiceImpl>(
           mm_chat_service_impl_,
           guard,
           ctrl,
           request,
           response,
-          ChatJsonParser::get(ServingMode::VLM));
+          vlm_chat_json_parser);
     };
   } else if (chat_service_impl_) {
     chat_completions_handler_ = [this](ClosureGuard& guard,
