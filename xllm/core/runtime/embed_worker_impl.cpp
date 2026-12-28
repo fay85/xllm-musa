@@ -56,6 +56,11 @@ bool EmbedWorkerImpl::init_model(ModelContext& context) {
 std::optional<ForwardOutput> EmbedWorkerImpl::step(const ForwardInput& input) {
   torch::DeviceGuard device_guard(device_);
 
+  // Packed inputs upload metadata on the prepare stream; wait on the compute
+  // stream before running the model so token ids and positions are ready.
+  std::unique_ptr<Stream> stream = device_.current_stream();
+  input.wait_for_metadata(*stream);
+
   Timer timer;
 
   // TODO to adapt multi stream parallel later, just use [0] temporarily
