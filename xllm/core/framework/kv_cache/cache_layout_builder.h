@@ -57,7 +57,7 @@ inline bool use_qwen4_paged_indexer(const ModelArgs& args) {
 #if defined(USE_MUSA)
   static const bool enabled = [] {
     const char* env = std::getenv("XLLM_QWEN4_QSA_PAGED");
-    return env != nullptr && std::string_view(env) == "1";
+    return env == nullptr || std::string_view(env) != "0";
   }();
   return enabled && is_qwen4_moe_model_type(args.model_type()) &&
          args.model_type() != "qwen4_moe_mtp" &&
@@ -73,6 +73,26 @@ inline int64_t qwen4_paged_indexer_graph_tokens(int64_t tokens) {
   constexpr int64_t kBucketSize = 8192;
   return kBucketSize *
          ((std::max(tokens, int64_t{1}) + kBucketSize - 1) / kBucketSize);
+}
+
+// Coarse bucket for decode and spec-verify graphs so startup warmup covers
+// 1..64K context lengths in a single bucket per batch size without runtime
+// lazy graph-capture stalls (qwen4_qsa_paged_index_score early-exits past
+// max_q_pos).
+inline int64_t qwen4_paged_indexer_decode_graph_tokens(int64_t tokens) {
+  static const int64_t kDecodeBucketSize = [] {
+    const char* env = std::getenv("XLLM_QWEN4_QSA_DECODE_GRAPH_BUCKET");
+    if (env != nullptr && env[0] != '\0') {
+      const int64_t parsed = std::strtoll(env, nullptr, 10);
+      if (parsed >= 8192 && (parsed % 8192) == 0) {
+        return parsed;
+      }
+    }
+    return int64_t{65536};
+  }();
+  return kDecodeBucketSize *
+         ((std::max(tokens, int64_t{1}) + kDecodeBucketSize - 1) /
+          kDecodeBucketSize);
 }
 
 // Physical index pages owned by one logical cache block. The NPU keeps the

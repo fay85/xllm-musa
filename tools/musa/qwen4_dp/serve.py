@@ -101,6 +101,8 @@ def environment():
         XLLM_QWEN4_ASYNC_PLE=os.getenv("XLLM_QWEN4_ASYNC_PLE", "1"),
         XLLM_QWEN4_HC_FUSED_MAX_ROWS="8",
         XLLM_QWEN4_QSA_FUSED_QKNORM_ROPE=os.getenv("XLLM_QWEN4_QSA_FUSED_QKNORM_ROPE", "1"),
+        XLLM_QWEN4_QSA_PAGED=os.getenv("XLLM_QWEN4_QSA_PAGED", "1"),
+        XLLM_QWEN4_QSA_MATE_PREFILL=os.getenv("XLLM_QWEN4_QSA_MATE_PREFILL", "1"),
         XLLM_PREFILL_SEND_THREADS="4",
     )
     # Single-host Qwen4 PD always uses the Mooncake MUSA IPC transport.

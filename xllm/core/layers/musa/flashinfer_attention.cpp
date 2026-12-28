@@ -87,7 +87,7 @@ bool split_short_qwen4_prefill(const AttentionMetadata& m,
                                torch::Tensor& output) {
   static const bool enabled =
       util::get_bool_env("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH", false) &&
-      !util::get_bool_env("XLLM_QWEN4_QSA_PAGED", false);
+      !util::get_bool_env("XLLM_QWEN4_QSA_PAGED", true);
   const auto& q = m.q_seq_lens_vec;
   const auto& kv = m.kv_seq_lens_vec;
   if (!enabled || m.is_spec_verify || m.is_mixed || m.pcp_context ||
@@ -165,7 +165,7 @@ bool use_qwen4_continuation_capture(const AttentionMetadata& m,
                                     int64_t sliding_window) {
   static const bool enabled =
       util::get_bool_env("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH", false) &&
-      !util::get_bool_env("XLLM_QWEN4_QSA_PAGED", false);
+      !util::get_bool_env("XLLM_QWEN4_QSA_PAGED", true);
   return enabled && m.is_chunked_prefill && !m.is_prefill && !m.is_mixed &&
          !m.is_spec_verify && !m.expanded_decode.enabled &&
          m.pcp_context == nullptr && !m.attn_mask.defined() &&

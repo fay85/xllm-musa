@@ -129,8 +129,7 @@ bool qwen4_dp_b2(const SchedulerState& state) {
          state.options.max_tokens_per_chunk_for_prefill() == 2048 &&
          state.options.max_tokens_per_batch() >= 4096 &&
          has_linear_attention_layers(state.model_args) &&
-         is_qwen4_moe_model_type(state.model_args.model_type()) &&
-         !use_qwen4_paged_indexer(state.model_args);
+         is_qwen4_moe_model_type(state.model_args.model_type());
 }
 
 struct DpAssignment {

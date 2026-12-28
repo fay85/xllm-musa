@@ -64,7 +64,7 @@ constexpr char kMateQsaPrefillUri[] = "qwen4_qsa_prefill_h16_hkv2_qinit";
 bool use_mate_prefill() {
   static const bool enabled = [] {
     const char* value = std::getenv("XLLM_QWEN4_QSA_MATE_PREFILL");
-    return value != nullptr && value[0] == '1';
+    return value == nullptr || value[0] != '0';
   }();
   return enabled;
 }
@@ -144,6 +144,14 @@ torch::Tensor reduce_prefill_scores(const torch::Tensor& scores,
 bool use_fused_prefill_indices() {
   static const bool enabled = [] {
     const char* value = std::getenv("XLLM_QWEN4_QSA_FUSED_INDICES");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+
+bool use_fast_qsa_decode() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("XLLM_QWEN4_QSA_FAST_DECODE");
     return value == nullptr || value[0] != '0';
   }();
   return enabled;
@@ -633,6 +641,81 @@ torch::Tensor Qwen4QSAImpl::attend_paged_graph(
   const int64_t width = rows / table.size(0);
   CHECK_EQ(metadata.kv_seq_lens.numel(), table.size(0));
   const int64_t page_size = index_cache.size(1);
+  const int64_t capacity =
+      std::min(table.size(1) * page_size,
+               qwen4_paged_indexer_decode_graph_tokens(metadata.max_seq_len));
+  const int64_t groups = capacity / compress_ratio_;
+  const int64_t budget =
+      std::min<int64_t>(token_budget_ / compress_ratio_, groups);
+  static const bool use_fused_decode_idx = [] {
+    const char* env = std::getenv("XLLM_QWEN4_QSA_FUSED_DECODE_IDX");
+    return env == nullptr || env[0] != '0';
+  }();
+  const auto index_cos_sin = index_rotary_emb_->get_cos_sin_cache();
+  const bool can_use_fused_prep =
+      use_fast_qsa_decode() && use_fused_decode_idx &&
+      index_head_dim_ == 128 && rotary_dim_ == 64 && compress_ratio_ == 4 &&
+      index_cache.scalar_type() == torch::kBFloat16 &&
+      index_cache.is_contiguous() && index_cache.size(3) == 134 &&
+      index_k_norm_->weight().scalar_type() == torch::kBFloat16 &&
+      index_cos_sin.scalar_type() == torch::kBFloat16 &&
+      index_cos_sin.is_contiguous() && index_cos_sin.size(1) == 64 &&
+      (mrope_section_.empty() || mrope_section_.size() == 3);
+
+  const bool use_packed_decode =
+      use_fast_qsa_decode() && use_fused_decode_idx &&
+      index_head_dim_ == 128 && compress_ratio_ == 4 && budget <= 512 &&
+      query.scalar_type() == torch::kBFloat16 &&
+      index_query.scalar_type() == torch::kBFloat16 && head_dim_ == 256 &&
+      num_kv_heads_ > 0 && num_heads_ / num_kv_heads_ == 8;
+
+  if (can_use_fused_prep && use_packed_decode) {
+    auto [query_positions, valid_rows] =
+        xllm::kernel::musa::qwen4_qsa_decode_prepare_and_compress_index(
+            metadata.kv_seq_lens,
+            slots,
+            table,
+            index_cache,
+            index_k_norm_->weight(),
+            index_cos_sin,
+            width,
+            page_size,
+            compress_ratio_,
+            mrope_section_,
+            mrope_interleaved_,
+            index_k_norm_->eps());
+    auto scores = xllm::kernel::musa::qwen4_qsa_paged_index_score(
+        index_query.contiguous(),
+        index_cache,
+        table.contiguous(),
+        query_positions,
+        width,
+        groups,
+        page_size,
+        compress_ratio_,
+        index_head_dim_,
+        /*fill_oob=*/false);
+    auto packed_ids = xllm::kernel::musa::qwen4_qsa_topk_expand_decode_packed(
+        scores,
+        query_positions,
+        valid_rows,
+        table.contiguous(),
+        width,
+        static_cast<int32_t>(budget),
+        page_size,
+        compress_ratio_);
+    LOG_FIRST_N(INFO, 8) << "Qwen4 paged QSA graph (fast) q_rows=" << rows
+                         << " parallel_q=" << width << " groups=" << groups
+                         << " verify=" << metadata.is_spec_verify;
+    return xllm::kernel::musa::qwen4_qsa_sparse_attention_packed(
+               query,
+               k_cache.view({-1, num_kv_heads_, head_dim_}),
+               v_cache.view({-1, num_kv_heads_, head_dim_}),
+               packed_ids,
+               scale_)
+        .view({rows, q_size_});
+  }
+
   const auto int_options = slots.options().dtype(torch::kLong);
   const auto ends = metadata.kv_seq_lens.to(torch::kLong);
   const auto query_positions =
@@ -682,16 +765,6 @@ torch::Tensor Qwen4QSAImpl::attend_paged_graph(
   xllm::kernel::musa::scatter_qwen4_index_rows(
       pooled, slots.masked_fill(write_mask.logical_not(), -1), index_cache);
 
-  const int64_t capacity =
-      std::min(table.size(1) * page_size,
-               qwen4_paged_indexer_graph_tokens(metadata.max_seq_len));
-  const int64_t groups = capacity / compress_ratio_;
-  const int64_t budget =
-      std::min<int64_t>(token_budget_ / compress_ratio_, groups);
-  static const bool use_fused_decode_idx = [] {
-    const char* env = std::getenv("XLLM_QWEN4_QSA_FUSED_DECODE_IDX");
-    return env == nullptr || env[0] != '0';
-  }();
   torch::Tensor ids;
   torch::Tensor mask;
   if (use_fused_decode_idx && index_head_dim_ == 128 &&
@@ -846,18 +919,38 @@ torch::Tensor Qwen4QSAImpl::attend_piecewise_continuation(
         group_ends,
         row_pos,
         compress_ratio_);
-    const auto selected = std::get<1>(scores.topk(budget, /*dim=*/-1));
     if (use_fused_prefill_indices()) {
       const auto query_tile = query.narrow(0, begin, rows);
       const bool pack_for_mate = can_use_mate_prefill(
           query_tile, flat_k, flat_v, scale_, use_mate_prefill_);
-      auto [ids, mask] = xllm::kernel::musa::qwen4_qsa_expand_prefill_indices(
-          selected, row_pos, table, page_size, compress_ratio_, pack_for_mate);
+      torch::Tensor ids;
+      torch::Tensor mask;
+      if (use_fast_qsa_decode() && pack_for_mate && budget <= 512 &&
+          compress_ratio_ == 4 && scores.scalar_type() == torch::kFloat32) {
+        ids = xllm::kernel::musa::qwen4_qsa_topk_expand_prefill_packed(
+            scores.contiguous(),
+            row_pos.contiguous(),
+            table.contiguous(),
+            static_cast<int32_t>(budget),
+            page_size,
+            compress_ratio_);
+      } else {
+        const auto selected = std::get<1>(scores.topk(budget, /*dim=*/-1));
+        std::tie(ids, mask) =
+            xllm::kernel::musa::qwen4_qsa_expand_prefill_indices(
+                selected,
+                row_pos,
+                table,
+                page_size,
+                compress_ratio_,
+                pack_for_mate);
+      }
       const auto result = run_sparse_prefill_attention(
           query_tile, flat_k, flat_v, ids, mask, scale_, use_mate_prefill_);
       output.narrow(0, begin, rows).copy_(result.view({rows, q_size_}));
       continue;
     }
+    const auto selected = std::get<1>(scores.topk(budget, /*dim=*/-1));
     const auto ids = (selected.unsqueeze(-1) * compress_ratio_ + offsets)
                          .view({rows, budget * compress_ratio_});
     const auto valid = ((selected + 1) * compress_ratio_ - 1)
@@ -1025,7 +1118,6 @@ torch::Tensor Qwen4QSAImpl::attend_paged_eager(
                               compressed.transpose(0, 1));
       auto scores = reduce_prefill_scores(
           raw_scores, group_ends, query_pos, compress_ratio_);
-      const auto selected = std::get<1>(scores.topk(top_groups, /*dim=*/-1));
       torch::Tensor cache_ids;
       torch::Tensor mask;
       if (use_fused_prefill_indices() && !metadata.is_spec_verify &&
@@ -1038,15 +1130,29 @@ torch::Tensor Qwen4QSAImpl::attend_paged_eager(
                                  sequence_value,
                                  scale_,
                                  use_mate_prefill_);
-        std::tie(cache_ids, mask) =
-            xllm::kernel::musa::qwen4_qsa_expand_prefill_indices(
-                selected,
-                query_pos,
-                table,
-                page_size,
-                compress_ratio_,
-                pack_for_mate);
+        if (use_fast_qsa_decode() && pack_for_mate && top_groups <= 512 &&
+            compress_ratio_ == 4 && scores.scalar_type() == torch::kFloat32) {
+          cache_ids = xllm::kernel::musa::qwen4_qsa_topk_expand_prefill_packed(
+              scores.contiguous(),
+              query_pos.contiguous(),
+              table.defined() ? table.contiguous() : table,
+              static_cast<int32_t>(top_groups),
+              page_size,
+              compress_ratio_);
+        } else {
+          const auto selected =
+              std::get<1>(scores.topk(top_groups, /*dim=*/-1));
+          std::tie(cache_ids, mask) =
+              xllm::kernel::musa::qwen4_qsa_expand_prefill_indices(
+                  selected,
+                  query_pos,
+                  table,
+                  page_size,
+                  compress_ratio_,
+                  pack_for_mate);
+        }
       } else {
+        const auto selected = std::get<1>(scores.topk(top_groups, /*dim=*/-1));
         auto logical_ids =
             (selected.unsqueeze(-1) * compress_ratio_ + group_offsets)
                 .view({rows, top_groups * compress_ratio_});
@@ -1192,15 +1298,37 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
     const char* env = std::getenv("XLLM_QWEN4_QSA_PAGED_DENSE_FAST");
     return env == nullptr || env[0] != '0';
   }();
+  const bool is_capturing_graph =
+      xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+          .is_capturing();
+  // Decode/spec-verify CUDA graphs bucket kv_max_seq_len in 8192-token steps,
+  // so a graph captured at <= 2048 tokens would replay dense attention for
+  // 2049..8192 tokens. Keep captured decode/verify on attend_paged_graph.
+  const bool paged_graph_decode_or_verify =
+      (decode || attn_metadata.is_spec_verify) &&
+      (attn_metadata.enable_cuda_graph || is_capturing_graph);
+  const bool dense_capture_single_prefill =
+      !is_capturing_graph ||
+      (dense_prefill_within_budget &&
+       attn_metadata.q_seq_lens_vec.size() == 1 &&
+       attn_metadata.kv_seq_lens_vec.size() == 1 &&
+       attn_metadata.kv_seq_lens_vec.front() ==
+           attn_metadata.q_seq_lens_vec.front());
+  const bool has_valid_seq_lens =
+      !attn_metadata.q_seq_lens_vec.empty() &&
+      attn_metadata.q_seq_lens_vec.size() ==
+          attn_metadata.kv_seq_lens_vec.size();
   const bool dense_within_budget_paged =
-      paged_qsa && paged_dense_fast &&
+      paged_qsa && paged_dense_fast && !paged_graph_decode_or_verify &&
+      dense_capture_single_prefill && has_valid_seq_lens &&
       (attn_metadata.is_spec_verify || decode || dense_prefill_within_budget) &&
       attn_metadata.max_seq_len > 0 &&
       attn_metadata.max_seq_len <= token_budget_;
   if (dense_within_budget_paged) {
-    // Keep index_cache updated with raw index keys in case a sequence later
-    // grows past token_budget_ (2048), while skipping indexer scoring/topk and
-    // using exact dense FlashAttention.
+    // Keep index_cache updated with BOTH raw index keys AND compressed
+    // group-end keys so continuation chunks (>2048) and decode read exact
+    // pooled/normed/RoPE'd index keys for groups 0..511 while this step uses
+    // fast exact dense FlashAttention.
     static const bool skip_index_write = [] {
       const char* env = std::getenv("XLLM_QWEN4_QSA_SKIP_INDEXER_WRITE");
       return env != nullptr && env[0] == '1';
@@ -1208,6 +1336,7 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
     if (!skip_index_write) {
       const auto slots = slots_for_qsa_keys(attn_metadata, tokens);
       if (slots.defined()) {
+        const auto int_slots = slots.to(torch::kInt32).contiguous();
         const int64_t index_q_size = index_heads_ * index_head_dim_;
         const auto w_full = index_qk_proj_->weight();
         torch::Tensor raw;
@@ -1222,9 +1351,136 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
         }
         xllm::kernel::musa::scatter_qwen4_index_rows(
             raw,
-            slots.to(torch::kInt32).contiguous(),
+            int_slots,
             index_cache,
             positions.to(torch::kInt32).contiguous());
+        if (is_capturing_graph) {
+          // Single-sequence history==0 piecewise prefill capture (padded rows
+          // carry slot == -1 and are skipped by scatter_qwen4_index_rows).
+          const int64_t updated_groups = tokens / compress_ratio_;
+          if (updated_groups > 0) {
+            auto pooled =
+                raw.narrow(0, 0, updated_groups * compress_ratio_)
+                    .view({updated_groups, compress_ratio_, index_head_dim_})
+                    .mean(1);
+            pooled = std::get<0>(index_k_norm_->forward(pooled));
+            auto group_slots =
+                int_slots
+                    .slice(0,
+                           compress_ratio_ - 1,
+                           updated_groups * compress_ratio_,
+                           compress_ratio_)
+                    .contiguous();
+            auto first_slots =
+                int_slots
+                    .slice(0,
+                           0,
+                           updated_groups * compress_ratio_,
+                           compress_ratio_)
+                    .to(torch::kLong)
+                    .clamp_min(0);
+            const auto group_positions = qsa_index_positions(
+                index_cache,
+                index_head_dim_,
+                first_slots,
+                !mrope_section_.empty(),
+                group_slots.ge(0));
+            auto dummy = torch::empty_like(pooled);
+            apply_rope(index_rotary_emb_,
+                       group_positions,
+                       pooled,
+                       dummy,
+                       index_head_dim_,
+                       rotary_dim_,
+                       mrope_section_,
+                       mrope_interleaved_);
+            xllm::kernel::musa::scatter_qwen4_index_rows(
+                pooled, group_slots, index_cache);
+          }
+        } else {
+          // Eager prefill/decode/verify: compress every newly completed group
+          // across all sequences in the batch (matching attend_paged_eager).
+          const auto flat_index = qsa_index_keys(index_cache, index_head_dim_);
+          const int64_t page_size = index_cache.size(1);
+          const auto integer_options = int_slots.options().dtype(torch::kLong);
+          const auto& q_lengths = attn_metadata.q_seq_lens_vec;
+          const auto& kv_lengths = attn_metadata.kv_seq_lens_vec;
+          int64_t begin = 0;
+          for (size_t seq = 0; seq < q_lengths.size(); ++seq) {
+            const int64_t length = q_lengths[seq];
+            const int64_t kv_length = kv_lengths[seq];
+            if (length == 0) {
+              continue;
+            }
+            CHECK_GE(kv_length, length);
+            CHECK_LE(begin + length, tokens);
+            const int64_t history = kv_length - length;
+            const int64_t complete_groups = kv_length / compress_ratio_;
+            const int64_t old_groups = history / compress_ratio_;
+            const int64_t updated_groups = complete_groups - old_groups;
+            if (updated_groups > 0) {
+              const auto sequence_slots = int_slots.narrow(0, begin, length);
+              const auto physical_slots = [&]() {
+                if (history == 0) {
+                  return sequence_slots.to(torch::kLong);
+                }
+                CHECK(attn_metadata.block_table.defined());
+                CHECK_LT(seq,
+                         static_cast<size_t>(attn_metadata.block_table.size(0)));
+                const auto table = attn_metadata.block_table.select(0, seq);
+                CHECK_GE(table.numel() * page_size, kv_length);
+                const auto pos_range = torch::arange(kv_length, integer_options);
+                return table
+                           .index_select(0,
+                                         torch::floor_divide(pos_range, page_size))
+                           .to(torch::kLong) *
+                       page_size +
+                       torch::remainder(pos_range, page_size);
+              }();
+              const int64_t first_token = old_groups * compress_ratio_;
+              const int64_t updated_tokens = updated_groups * compress_ratio_;
+              auto group_raw =
+                  first_token < history
+                      ? flat_index.index_select(
+                            0,
+                            physical_slots.narrow(0, first_token, updated_tokens))
+                      : raw.narrow(0, begin + first_token - history, updated_tokens);
+              auto compressed =
+                  group_raw
+                      .view({updated_groups, compress_ratio_, index_head_dim_})
+                      .mean(1);
+              compressed = std::get<0>(index_k_norm_->forward(compressed));
+              const auto group_positions = qsa_index_positions(
+                  index_cache,
+                  index_head_dim_,
+                  physical_slots.slice(0,
+                                       first_token,
+                                       first_token + updated_tokens,
+                                       compress_ratio_),
+                  !mrope_section_.empty());
+              auto dummy = torch::empty_like(compressed);
+              apply_rope(index_rotary_emb_,
+                         group_positions,
+                         compressed,
+                         dummy,
+                         index_head_dim_,
+                         rotary_dim_,
+                         mrope_section_,
+                         mrope_interleaved_);
+              auto group_slots =
+                  physical_slots
+                      .slice(0,
+                             first_token + compress_ratio_ - 1,
+                             first_token + updated_tokens,
+                             compress_ratio_)
+                      .to(torch::kInt32)
+                      .contiguous();
+              xllm::kernel::musa::scatter_qwen4_index_rows(
+                  compressed, group_slots, index_cache);
+            }
+            begin += length;
+          }
+        }
       }
     }
   }
@@ -1255,45 +1511,100 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
 
   auto index_qk = index_qk_proj_->forward(hidden);
   const int64_t index_q_size = index_heads_ * index_head_dim_;
-  auto index_query = index_qk.slice(-1, 0, index_q_size)
-                         .view({tokens, index_heads_, index_head_dim_});
   auto raw_index_key = index_qk.slice(-1, index_q_size)
                            .view({tokens, index_kv_heads_, index_head_dim_});
-  index_query = std::get<0>(index_q_norm_->forward(index_query));
-  auto flat_index_query = index_query.reshape({tokens, index_q_size});
-  auto dummy_index_key =
-      torch::empty({tokens, index_head_dim_}, flat_index_query.options());
-  apply_rope(index_rotary_emb_,
-             positions,
-             flat_index_query,
-             dummy_index_key,
-             index_head_dim_,
-             rotary_dim_,
-             mrope_section_,
-             mrope_interleaved_);
-  index_query = flat_index_query.view({tokens, index_heads_, index_head_dim_});
+  const bool capturing =
+      paged_qsa && xllm::runtime::musa::GlobalCaptureInstance::get_instance()
+                       .is_capturing();
+  const bool has_history =
+      paged_qsa &&
+      (attn_metadata.q_seq_lens_vec != attn_metadata.kv_seq_lens_vec);
+  static const bool dynamic_piecewise_continuation = [] {
+    const char* env = std::getenv("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH");
+    return env != nullptr && env[0] == '1';
+  }();
+  const bool fixed_groups =
+      paged_qsa && !dynamic_piecewise_continuation && capturing && has_history &&
+      attn_metadata.kv_seq_lens_vec.size() == 1 &&
+      (attn_metadata.kv_seq_lens_vec.front() - tokens) % compress_ratio_ == 0;
+  const bool will_scatter_directly =
+      paged_qsa && (fixed_groups || !(capturing && has_history));
+  torch::Tensor paged_slots;
+  if (paged_qsa) {
+    paged_slots = slots_for_qsa_keys(attn_metadata, tokens);
+    CHECK(paged_slots.defined());
+  }
+
+  torch::Tensor index_query;
+  bool raw_scattered = false;
+  const auto index_cos_sin = index_rotary_emb_->get_cos_sin_cache();
+  const bool can_use_fused_index_qk =
+      use_fast_qsa_decode() && index_heads_ == 4 && index_kv_heads_ == 1 &&
+      index_head_dim_ == 128 && rotary_dim_ == 64 &&
+      index_qk.scalar_type() == torch::kBFloat16 && index_qk.stride(-1) == 1 &&
+      index_q_norm_->weight().scalar_type() == torch::kBFloat16 &&
+      index_cos_sin.scalar_type() == torch::kBFloat16 &&
+      index_cos_sin.is_contiguous() && index_cos_sin.size(1) == 64 &&
+      (positions.scalar_type() == torch::kInt32 ||
+       positions.scalar_type() == torch::kInt64) &&
+      (mrope_section_.empty() ||
+       (positions.dim() == 2 && positions.size(0) == 3 &&
+        mrope_section_.size() == 3));
+  if (can_use_fused_index_qk) {
+    const bool fuse_scatter =
+        will_scatter_directly &&
+        index_cache.scalar_type() == torch::kBFloat16 &&
+        index_cache.is_contiguous() && index_cache.size(3) == 134 &&
+        (paged_slots.scalar_type() == torch::kInt32 ||
+         paged_slots.scalar_type() == torch::kInt64);
+    index_query = torch::empty({tokens, index_heads_, index_head_dim_},
+                               index_qk.options());
+    xllm::kernel::musa::qwen4_qsa_fused_index_qnorm_mrope_kscatter(
+        index_qk,
+        index_q_norm_->weight(),
+        positions,
+        index_cos_sin,
+        fuse_scatter ? paged_slots : torch::Tensor(),
+        index_query,
+        fuse_scatter ? index_cache : torch::Tensor(),
+        mrope_section_,
+        mrope_interleaved_,
+        index_q_norm_->eps());
+    raw_scattered = fuse_scatter;
+  } else {
+    index_query = index_qk.slice(-1, 0, index_q_size)
+                      .view({tokens, index_heads_, index_head_dim_});
+    index_query = std::get<0>(index_q_norm_->forward(index_query));
+    auto flat_index_query = index_query.reshape({tokens, index_q_size});
+    auto dummy_index_key =
+        torch::empty({tokens, index_head_dim_}, flat_index_query.options());
+    apply_rope(index_rotary_emb_,
+               positions,
+               flat_index_query,
+               dummy_index_key,
+               index_head_dim_,
+               rotary_dim_,
+               mrope_section_,
+               mrope_interleaved_);
+    index_query =
+        flat_index_query.view({tokens, index_heads_, index_head_dim_});
+  }
 
   if (paged_qsa) {
-    const auto slots = slots_for_qsa_keys(attn_metadata, tokens);
-    CHECK(slots.defined());
-    const auto int_slots = slots.to(torch::kInt32).contiguous();
+    const auto int_slots = paged_slots.scalar_type() == torch::kInt32
+                               ? paged_slots.contiguous()
+                               : paged_slots.to(torch::kInt32).contiguous();
     const auto raw = raw_index_key.view({tokens, index_head_dim_});
     torch::Tensor attended;
-    const bool capturing =
-        xllm::runtime::musa::GlobalCaptureInstance::get_instance()
-            .is_capturing();
-    const bool has_history =
-        attn_metadata.q_seq_lens_vec != attn_metadata.kv_seq_lens_vec;
-    const bool fixed_groups =
-        capturing && has_history && attn_metadata.kv_seq_lens_vec.size() == 1 &&
-        (attn_metadata.kv_seq_lens_vec.front() - tokens) % compress_ratio_ == 0;
     if (fixed_groups) {
       store_qsa_kv(key, value, int_slots, kv_cache);
-      xllm::kernel::musa::scatter_qwen4_index_rows(
-          raw,
-          int_slots,
-          index_cache,
-          positions.to(torch::kInt32).contiguous());
+      if (!raw_scattered) {
+        xllm::kernel::musa::scatter_qwen4_index_rows(
+            raw,
+            int_slots,
+            index_cache,
+            positions.to(torch::kInt32).contiguous());
+      }
       attended = attend_piecewise_continuation(query,
                                                index_query,
                                                raw,
@@ -1369,11 +1680,13 @@ torch::Tensor Qwen4QSAImpl::forward(const torch::Tensor& hidden,
           attended);
     } else {
       store_qsa_kv(key, value, int_slots, kv_cache);
-      xllm::kernel::musa::scatter_qwen4_index_rows(
-          raw,
-          int_slots,
-          index_cache,
-          positions.to(torch::kInt32).contiguous());
+      if (!raw_scattered) {
+        xllm::kernel::musa::scatter_qwen4_index_rows(
+            raw,
+            int_slots,
+            index_cache,
+            positions.to(torch::kInt32).contiguous());
+      }
       attended = attn_metadata.enable_cuda_graph &&
                          !xllm::kernel::musa::has_padded_piecewise_rows()
                      ? attend_paged_graph(query,

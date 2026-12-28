@@ -604,3 +604,182 @@ TEST(Qwen4ToolDetector, StripsStrayThinkEndAndSplitsReasoningBeforeTools) {
       "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort "
       "+ '.' -}}<function={function-name}><think>"));
 }
+
+
+TEST(Qwen4ToolDetector, AllowsLengthTruncationInsideUnclosedToolCall) {
+  std::vector<xllm::JsonTool> tools;
+  {
+    xllm::JsonTool t;
+    t.type = "function";
+    t.function.name = "memory_manager";
+    t.function.parameters = nlohmann::json::parse(
+        R"({"properties":{"mode":{"type":"string"},"instruction":{"type":"string"}}})");
+    tools.push_back(t);
+  }
+  xllm_service::JsonTool sjt;
+  sjt.type = "function";
+  sjt.function.name = "memory_manager";
+  sjt.function.parameters = tools[0].function.parameters;
+
+  // 1. max_tokens=1 produces lone "<tool_call>" with finish_reason="length"
+  {
+    google::protobuf::Arena arena;
+    auto parsed = xllm_service::parse_chat_output_with_xllm(
+        "<tool_call>", {sjt}, "qwen4_moe", "length", "qwen3_coder", "qwen35",
+        /*force_reasoning=*/false, &arena, /*suppress_reasoning_output=*/false);
+    EXPECT_FALSE(parsed.invalid_tool_output);
+    EXPECT_EQ(parsed.finish_reason, "length");
+    EXPECT_TRUE(parsed.text.empty());
+    EXPECT_FALSE(parsed.tool_calls.has_value());
+  }
+
+  // 2. Truncated mid-parameter with preceding normal text -> keep text, drop
+  // incomplete call, finish_reason="length", no invalid_tool_output.
+  {
+    const std::string raw =
+        "Let me check memory<tool_call>\n<function=memory_manager>\n"
+        "<parameter=mode>\nread\n</parameter>\n<parameter=instruction>\nUncle Li";
+    google::protobuf::Arena arena;
+    auto parsed = xllm_service::parse_chat_output_with_xllm(
+        raw, {sjt}, "qwen4_moe", "length", "qwen3_coder", "qwen35",
+        /*force_reasoning=*/false, &arena, /*suppress_reasoning_output=*/false);
+    EXPECT_FALSE(parsed.invalid_tool_output);
+    EXPECT_EQ(parsed.finish_reason, "length");
+    EXPECT_EQ(parsed.text, "Let me check memory");
+    EXPECT_FALSE(parsed.tool_calls.has_value());
+  }
+
+  // 3. First call completed, second call truncated mid-parameter -> keep first
+  // valid call, drop incomplete second call, finish_reason="length".
+  {
+    const std::string raw =
+        "<tool_call>\n<function=memory_manager>\n<parameter=mode>\nread\n"
+        "</parameter>\n<parameter=instruction>\nUncle Li hometown\n</parameter>\n"
+        "</function>\n</tool_call>"
+        "<tool_call>\n<function=memory_manager>\n<parameter=mode>\nread";
+    google::protobuf::Arena arena;
+    auto parsed = xllm_service::parse_chat_output_with_xllm(
+        raw, {sjt}, "qwen4_moe", "length", "qwen3_coder", "qwen35",
+        /*force_reasoning=*/false, &arena, /*suppress_reasoning_output=*/false);
+    EXPECT_FALSE(parsed.invalid_tool_output);
+    EXPECT_EQ(parsed.finish_reason, "length");
+    ASSERT_TRUE(parsed.tool_calls.has_value());
+    ASSERT_EQ(parsed.tool_calls->size(), 1);
+    EXPECT_EQ((*parsed.tool_calls)[0].function().name(), "memory_manager");
+  }
+
+  // 4. Same unclosed <tool_call> under finish_reason="stop" MUST still reject!
+  {
+    google::protobuf::Arena arena;
+    auto parsed = xllm_service::parse_chat_output_with_xllm(
+        "<tool_call>", {sjt}, "qwen4_moe", "stop", "qwen3_coder", "qwen35",
+        /*force_reasoning=*/false, &arena, /*suppress_reasoning_output=*/false);
+    EXPECT_TRUE(parsed.invalid_tool_output);
+  }
+
+  // 5. Undeclared tool name MUST still reject even under finish_reason="length"!
+  {
+    google::protobuf::Arena arena;
+    auto parsed = xllm_service::parse_chat_output_with_xllm(
+        "<tool_call>\n<function=undeclared_tool>\n<parameter=x>\n1",
+        {sjt}, "qwen4_moe", "length", "qwen3_coder", "qwen35",
+        /*force_reasoning=*/false, &arena, /*suppress_reasoning_output=*/false);
+    EXPECT_TRUE(parsed.invalid_tool_output);
+  }
+
+  // 6. Streaming detector: allow_truncated=true + accept_length_truncation
+  // leaves detector clean for subsequent usage-only final frame.
+  {
+    Qwen3CoderDetector stream;
+    auto d1 = stream.parse_streaming_increment("<tool_call>", tools);
+    EXPECT_FALSE(stream.invalid_tool_output(false));
+    EXPECT_TRUE(stream.invalid_tool_output(true, /*allow_truncated=*/false));
+    EXPECT_FALSE(stream.invalid_tool_output(true, /*allow_truncated=*/true));
+    stream.accept_length_truncation();
+    EXPECT_FALSE(stream.invalid_tool_output(true, /*allow_truncated=*/false));
+    EXPECT_TRUE(stream.finish_preserved_text().empty());
+  }
+
+  // 7. End-to-end streaming max_tokens=1 ("<tool_call>" + finish_reason="length")
+  // commits HTTP 200 SSE with finish_reason="length" and [DONE] (no empty_response 500).
+  {
+    GuardRequest req(/*stream=*/true);
+    xllm_service::llm::RequestOutput out1;
+    out1.finished = false;
+    {
+      auto& seq = out1.outputs.emplace_back();
+      seq.index = 0;
+      seq.text = "<tool_call>";
+      seq.finish_reason = "length";
+    }
+    EXPECT_TRUE(req.handler.send_delta_to_client(
+        req.call, true, 0, "Qwen4", out1, req.state));
+    xllm_service::llm::RequestOutput out2;
+    out2.finished = true;
+    out2.usage = xllm_service::llm::Usage{10, 1, 11};
+    EXPECT_TRUE(req.handler.send_delta_to_client(
+        req.call, true, 0, "Qwen4", out2, req.state));
+    EXPECT_EQ(req.controller.http_response().status_code(), 200);
+    EXPECT_NE(req.sink->wire.find("\"finish_reason\":\"length\""), std::string::npos);
+    EXPECT_NE(req.sink->wire.find("data: [DONE]"), std::string::npos);
+    EXPECT_EQ(req.sink->wire.find("<tool_call>"), std::string::npos);
+    EXPECT_EQ(req.sink->wire.find("\"error\""), std::string::npos);
+  }
+}
+
+TEST(Qwen4ToolDetector, HonorsPatchedTemplateDefaultEffort) {
+  const std::string patched_else_off =
+      "{%- set enable_thinking = enable_thinking | default(none) -%}\n"
+      "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
+      "{%- if enable_thinking is none -%}\n"
+      "    {%- set effort = reasoning_effort if reasoning_effort is not none else 'off' -%}\n"
+      "{%- endif -%}\n";
+  EXPECT_EQ(xllm_service::qwen4_detail::detect_default_reasoning_effort(patched_else_off), "off");
+
+  const std::string patched_default_false =
+      "{%- set enable_thinking = enable_thinking | default(false) -%}\n"
+      "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n";
+  EXPECT_EQ(xllm_service::qwen4_detail::detect_default_reasoning_effort(patched_default_false), "off");
+
+  const std::string patched_effort_low =
+      "{%- set enable_thinking = enable_thinking | default(none) -%}\n"
+      "{%- set reasoning_effort = reasoning_effort | default('low') -%}\n";
+  EXPECT_EQ(xllm_service::qwen4_detail::detect_default_reasoning_effort(patched_effort_low), "low");
+
+  const std::string official_high =
+      "{%- set enable_thinking = enable_thinking | default(none) -%}\n"
+      "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
+      "{%- if enable_thinking is none -%}\n"
+      "    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n"
+      "{%- endif -%}\n";
+  EXPECT_EQ(xllm_service::qwen4_detail::detect_default_reasoning_effort(official_high), "high");
+
+  // build_qwen4_segments uses default_effort="off" when kwargs omitted,
+  // and still lets explicit enable_thinking=true override to "high".
+  xllm_service::ChatMessages msgs;
+  msgs.emplace_back("user", std::string("hello"));
+  auto off_segs = xllm_service::qwen4_detail::build_qwen4_segments(
+      msgs, {}, nlohmann::ordered_json::object(), true, "off");
+  ASSERT_TRUE(off_segs.has_value());
+  const std::string off_text = xllm_service::qwen4_detail::join_segments_text(*off_segs);
+  EXPECT_NE(off_text.find("Reasoning effort is set to off."), std::string::npos);
+  EXPECT_TRUE(off_text.ends_with("<think></think>"));
+
+  auto on_segs = xllm_service::qwen4_detail::build_qwen4_segments(
+      msgs, {}, nlohmann::ordered_json({{"enable_thinking", true}}), true, "off");
+  ASSERT_TRUE(on_segs.has_value());
+  const std::string on_text = xllm_service::qwen4_detail::join_segments_text(*on_segs);
+  EXPECT_NE(on_text.find("Reasoning effort is set to high."), std::string::npos);
+  EXPECT_TRUE(on_text.ends_with("<think>"));
+
+  // get_enable_thinking_from_request respects default_enable_thinking=false
+  // when kwargs omit thinking controls, and lets explicit kwargs override it.
+  EXPECT_FALSE(xllm_service::get_enable_thinking_from_request(
+      nlohmann::json::object(), "qwen35", /*default_enable_thinking=*/false));
+  EXPECT_TRUE(xllm_service::get_enable_thinking_from_request(
+      nlohmann::json({{"enable_thinking", true}}), "qwen35",
+      /*default_enable_thinking=*/false));
+  EXPECT_TRUE(xllm_service::get_enable_thinking_from_request(
+      nlohmann::json({{"reasoning_effort", "high"}}), "qwen35",
+      /*default_enable_thinking=*/false));
+}

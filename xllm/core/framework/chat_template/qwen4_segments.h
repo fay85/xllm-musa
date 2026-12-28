@@ -183,9 +183,87 @@ inline bool is_valid_effort(std::string_view effort) {
          effort == "off";
 }
 
+// Detect a patched default reasoning effort in Qwen4's chat_template.jinja
+// (e.g. `set enable_thinking = ... default(false)`,
+// `set reasoning_effort = ... default('off')`, or `else 'off'`).
+inline std::string detect_default_reasoning_effort(std::string_view tmpl) {
+  auto parse_quoted_effort = [](std::string_view s) -> std::optional<std::string> {
+    size_t i = 0;
+    while (i < s.size() && is_ascii_ws(static_cast<unsigned char>(s[i]))) {
+      ++i;
+    }
+    if (i >= s.size() || (s[i] != '\'' && s[i] != '"')) {
+      return std::nullopt;
+    }
+    const char q = s[i++];
+    const size_t start = i;
+    while (i < s.size() && s[i] != q) {
+      ++i;
+    }
+    if (i >= s.size()) {
+      return std::nullopt;
+    }
+    std::string_view val = s.substr(start, i - start);
+    if (is_valid_effort(val)) {
+      return std::string(val);
+    }
+    return std::nullopt;
+  };
+
+  if (const size_t pos = tmpl.find("set enable_thinking");
+      pos != std::string_view::npos) {
+    const size_t line_end = tmpl.find('\n', pos);
+    const std::string_view line = tmpl.substr(
+        pos, line_end == std::string_view::npos ? std::string_view::npos
+                                                : line_end - pos);
+    if (const size_t def = line.find("default(");
+        def != std::string_view::npos) {
+      std::string_view arg = line.substr(def + 8);
+      size_t i = 0;
+      while (i < arg.size() && is_ascii_ws(static_cast<unsigned char>(arg[i]))) {
+        ++i;
+      }
+      arg.remove_prefix(i);
+      if (arg.starts_with("false") || arg.starts_with("False")) {
+        return "off";
+      }
+    }
+  }
+
+  if (const size_t pos = tmpl.find("set reasoning_effort");
+      pos != std::string_view::npos) {
+    const size_t line_end = tmpl.find('\n', pos);
+    const std::string_view line = tmpl.substr(
+        pos, line_end == std::string_view::npos ? std::string_view::npos
+                                                : line_end - pos);
+    if (const size_t def = line.find("default(");
+        def != std::string_view::npos) {
+      if (auto val = parse_quoted_effort(line.substr(def + 8));
+          val.has_value()) {
+        return *val;
+      }
+    }
+  }
+
+  size_t search_from = 0;
+  if (const size_t none_branch = tmpl.find("enable_thinking is none");
+      none_branch != std::string_view::npos) {
+    search_from = none_branch;
+  }
+  if (const size_t else_pos = tmpl.find("else ", search_from);
+      else_pos != std::string_view::npos) {
+    if (auto val = parse_quoted_effort(tmpl.substr(else_pos + 5));
+        val.has_value()) {
+      return *val;
+    }
+  }
+  return "high";
+}
+
 inline bool normalize_thinking_controls(const nlohmann::ordered_json& kwargs,
                                         std::string* effective_effort,
-                                        bool* preserve_thinking) {
+                                        bool* preserve_thinking,
+                                        std::string_view default_effort = "high") {
   std::optional<bool> enable_thinking;
   if (kwargs.is_object() && kwargs.contains("enable_thinking") &&
       !kwargs["enable_thinking"].is_null()) {
@@ -211,15 +289,19 @@ inline bool normalize_thinking_controls(const nlohmann::ordered_json& kwargs,
     reasoning_effort = val;
   }
 
+  const std::string resolved_default =
+      is_valid_effort(default_effort) ? std::string(default_effort)
+                                      : std::string("high");
   if (!enable_thinking.has_value()) {
-    *effective_effort = reasoning_effort.value_or("high");
+    *effective_effort = reasoning_effort.value_or(resolved_default);
   } else if (*enable_thinking) {
     if (reasoning_effort.has_value() && *reasoning_effort == "off") {
       LOG(ERROR) << "Conflicting thinking settings: enable_thinking=true with "
                     "reasoning_effort=off";
       return false;
     }
-    *effective_effort = reasoning_effort.value_or("high");
+    *effective_effort = reasoning_effort.value_or(
+        resolved_default == "off" ? std::string("high") : resolved_default);
   } else {
     if (reasoning_effort.has_value() && *reasoning_effort != "off") {
       LOG(ERROR) << "Conflicting thinking settings: enable_thinking=false with "
@@ -446,11 +528,12 @@ inline std::vector<const Message*> reorder_tool_results(
 inline std::optional<std::vector<ChatSegment>> build_qwen4_segments(
     const ChatMessages& messages, const std::vector<JsonTool>& json_tools,
     const nlohmann::ordered_json& chat_template_kwargs,
-    bool add_generation_prompt = true) {
+    bool add_generation_prompt = true,
+    std::string_view default_effort = "high") {
   std::string effort;
   bool preserve_thinking = true;
   if (!normalize_thinking_controls(chat_template_kwargs, &effort,
-                                   &preserve_thinking)) {
+                                   &preserve_thinking, default_effort)) {
     return std::nullopt;
   }
 

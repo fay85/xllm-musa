@@ -134,8 +134,7 @@ bool use_qwen4_unpaged_graph(const ModelArgs& args,
   static const bool enabled =
       util::get_bool_env("XLLM_QWEN4_UNPAGED_PREFILL_GRAPH", false);
   return enabled && is_qwen4_moe_model_type(args.model_type()) &&
-         !use_qwen4_paged_indexer(args) && !options.is_draft_engine() &&
-         options.cp_size() == 1;
+         !options.is_draft_engine() && options.cp_size() == 1;
 }
 
 bool has_interior_gdn_singlepass_checkpoints(const ModelInputParams& params);
@@ -4328,7 +4327,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
         static_cast<uint64_t>(std::max<int32_t>(params.meta.q_max_seq_len, 1));
     const uint64_t kv_bucket =
         use_qwen4_paged_indexer(args_)
-            ? qwen4_paged_indexer_graph_tokens(params.meta.kv_max_seq_len)
+            ? qwen4_paged_indexer_decode_graph_tokens(params.meta.kv_max_seq_len)
             : 0;
     if (kv_bucket != 0) {
       CHECK_LT(q_len, 256u);
@@ -4612,7 +4611,7 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
     if (use_qwen4_paged_indexer(args_)) {
       CHECK_LT(bucket_num_tokens, 1U << 16);
       const int64_t capacity =
-          qwen4_paged_indexer_graph_tokens(params.meta.kv_max_seq_len);
+          qwen4_paged_indexer_decode_graph_tokens(params.meta.kv_max_seq_len);
       const uint32_t pages = static_cast<uint32_t>(capacity / 64);
       CHECK_LT(pages, 1U << 16);
       graph_shape_key = (pages << 16) | bucket_num_tokens;
@@ -4746,7 +4745,8 @@ bool MusaGraphExecutorImpl::use_prefill_piecewise_graph(
                 has_interior_checkpoints)) {
     return false;
   }
-  if (qwen4 && !use_qwen4_paged_indexer(args_)) {
+  if (qwen4 && (!use_qwen4_paged_indexer(args_) ||
+                use_qwen4_unpaged_graph(args_, options_))) {
     // PLE consumes one live slot. GDN commits the last real row. Keep
     // joined tails, short chunks and padded batches on the eager path.
     if (!use_qwen4_unpaged_graph(args_, options_) ||
@@ -5017,7 +5017,7 @@ std::vector<int32_t> MusaGraphExecutorImpl::get_prefill_graph_key(
             ? -1
             : static_cast<int32_t>(params.linear_state_validity_mask.front()));
   }
-  if (use_qwen4_paged_indexer(args_)) {
+  if (use_qwen4_paged_indexer(args_) && !use_qwen4_unpaged_graph(args_, options_)) {
     const int64_t history = params.meta.kv_max_seq_len - num_tokens;
     CHECK_GE(history, 0);
     const int32_t ratio = args_.indexer_compress_ratio();

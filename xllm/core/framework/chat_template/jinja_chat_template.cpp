@@ -198,8 +198,14 @@ std::optional<std::vector<ChatSegment>> JinjaChatTemplate::apply_segments(
   if (!qwen4_detail::is_qwen4_chat_template(args_.chat_template())) {
     return std::nullopt;
   }
+  const std::string default_effort =
+      qwen4_detail::detect_default_reasoning_effort(args_.chat_template());
   auto segs = qwen4_detail::build_qwen4_segments(
-      messages, json_tools, chat_template_kwargs, /*add_generation_prompt=*/true);
+      messages,
+      json_tools,
+      chat_template_kwargs,
+      /*add_generation_prompt=*/true,
+      default_effort);
   if (segs.has_value()) {
     LOG_FIRST_N(INFO, 1) << "Qwen4 segmented tokenization active (worker).";
   } else {

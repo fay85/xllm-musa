@@ -111,6 +111,8 @@ def _profile(args: argparse.Namespace) -> dict[str, Any]:
             "XLLM_HM_HC": "2",
             "XLLM_GDN_SINGLEPASS_CKPT": "0",
             "XLLM_QWEN4_UNPAGED_PREFILL_GRAPH": "1",
+            "XLLM_QWEN4_QSA_PAGED": os.getenv("XLLM_QWEN4_QSA_PAGED", "1"),
+            "XLLM_QWEN4_QSA_MATE_PREFILL": os.getenv("XLLM_QWEN4_QSA_MATE_PREFILL", "1"),
             "XLLM_MUSA_FA3_GQA8_DECODE_SPLITS": "8",
         }
         command = [

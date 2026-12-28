@@ -92,7 +92,8 @@ torch::Tensor qwen4_qsa_paged_index_score(const torch::Tensor& index_query,
                                           int64_t groups,
                                           int64_t page_size,
                                           int32_t group_size,
-                                          int64_t index_head_dim);
+                                          int64_t index_head_dim,
+                                          bool fill_oob = true);
 
 std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_expand_decode_indices(
     const torch::Tensor& selected_groups,
@@ -103,12 +104,64 @@ std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_expand_decode_indices(
     int64_t page_size,
     int32_t group_size);
 
+torch::Tensor qwen4_qsa_topk_expand_decode_packed(
+    const torch::Tensor& scores,
+    const torch::Tensor& query_positions,
+    const torch::Tensor& valid_rows,
+    const torch::Tensor& block_table,
+    int64_t width,
+    int32_t budget,
+    int64_t page_size,
+    int32_t group_size);
+
+torch::Tensor qwen4_qsa_topk_expand_prefill_packed(
+    const torch::Tensor& scores,
+    const torch::Tensor& query_positions,
+    const torch::Tensor& block_table,
+    int32_t budget,
+    int64_t page_size,
+    int32_t group_size);
+
+std::tuple<torch::Tensor, torch::Tensor>
+qwen4_qsa_decode_prepare_and_compress_index(
+    const torch::Tensor& kv_seq_lens,
+    const torch::Tensor& slots,
+    const torch::Tensor& block_table,
+    const torch::Tensor& index_cache,
+    const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache,
+    int64_t width,
+    int64_t page_size,
+    int32_t compress_ratio,
+    const std::vector<int64_t>& mrope_section,
+    bool interleaved,
+    double eps);
+
+void qwen4_qsa_fused_index_qnorm_mrope_kscatter(
+    const torch::Tensor& index_qk,
+    const torch::Tensor& q_weight,
+    const torch::Tensor& positions,
+    const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& slots,
+    torch::Tensor& index_q_out,
+    const torch::Tensor& index_cache,
+    const std::vector<int64_t>& mrope_section,
+    bool interleaved,
+    double eps);
+
 torch::Tensor qwen4_qsa_sparse_attention(const torch::Tensor& query,
                                          const torch::Tensor& key,
                                          const torch::Tensor& value,
                                          const torch::Tensor& indices,
                                          const torch::Tensor& valid,
                                          double scale);
+
+torch::Tensor qwen4_qsa_sparse_attention_packed(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const torch::Tensor& packed_indices,
+    double scale);
 
 void fused_shared_expert_gate_inplace(
     torch::Tensor& shared_output,

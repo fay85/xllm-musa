@@ -509,7 +509,7 @@ __global__ void __launch_bounds__(kThreads)
 bool fastscan_topk_enabled() {
   static const bool enabled = []() {
     const char* env = std::getenv("XLLM_MUSA_FASTSCAN_TOPK");
-    return env == nullptr || env[0] != 0;
+    return env == nullptr || env[0] != '0';
   }();
   return enabled;
 }

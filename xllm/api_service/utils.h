@@ -59,6 +59,16 @@ inline void set_proto_usage(proto::Usage* proto_usage,
 inline bool get_enable_thinking_from_request(
     const nlohmann::json& chat_template_kwargs,
     const std::string& reasoning_parser_format) {
+  if (reasoning_parser_format != thinking_mode::kDeepseekV4ReasoningParser &&
+      chat_template_kwargs.is_object()) {
+    const auto effort = chat_template_kwargs.find("reasoning_effort");
+    if (effort != chat_template_kwargs.end() && effort->is_string()) {
+      const std::string& val = effort->get_ref<const std::string&>();
+      if (val == "none" || val == "off") {
+        return false;
+      }
+    }
+  }
   return thinking_mode::is_enabled(chat_template_kwargs,
                                    reasoning_parser_format);
 }

@@ -1,0 +1,481 @@
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.h	2026-12-28 16:27:48.899285904 +0800
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.h	2026-12-28 16:27:50.491305816 +0800
+@@ -38,6 +38,11 @@
+       const std::string& text,
+       const std::vector<JsonTool>& tools) override;
+ 
++  StreamingParseResult detect_and_parse(
++      const std::string& text,
++      const std::vector<JsonTool>& tools,
++      bool allow_truncated);
++
+   StreamingParseResult parse_streaming_increment(
+       const std::string& new_text,
+       const std::vector<JsonTool>& tools) override;
+@@ -46,8 +51,16 @@
+   std::string finish_preserved_text();
+ 
+   // A name may already have streamed. Never report a successful terminal
+-  // for a failed or incomplete invocation, even on a usage-only final chunk.
+-  bool invalid_tool_output(bool final = false) const;
++  // for a failed or incomplete invocation, even on a usage-only final chunk,
++  // unless generation stopped cleanly due to max_tokens truncation
++  // (allow_truncated=true) without any syntax/schema failure.
++  bool invalid_tool_output(bool final = false,
++                           bool allow_truncated = false) const;
++
++  // Clear incomplete mid-tool-call state after a clean finish_reason=="length"
++  // truncation so subsequent usage-only terminal frames finish cleanly without
++  // leaking buffered XML markup. Preserves failed_.
++  void accept_length_truncation();
+ 
+  private:
+   std::string tool_call_start_token_;
+--- a/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp	2026-12-28 16:27:48.899285904 +0800
++++ b/third_party/xllm/xllm/function_call/qwen3_coder_detector.cpp	2026-12-28 16:27:50.491305816 +0800
+@@ -371,6 +371,13 @@
+ StreamingParseResult Qwen3CoderDetector::detect_and_parse(
+     const std::string& text,
+     const std::vector<JsonTool>& tools) {
++  return detect_and_parse(text, tools, /*allow_truncated=*/false);
++}
++
++StreamingParseResult Qwen3CoderDetector::detect_and_parse(
++    const std::string& text,
++    const std::vector<JsonTool>& tools,
++    bool allow_truncated) {
+   // Use one grammar for both APIs. Non-streamed output is atomic, including
+   // a malformed second call after a valid first one. Keep parameter order.
+   Qwen3CoderDetector parser;
+@@ -391,10 +398,22 @@
+     }
+     complete.back().parameters += delta.parameters;
+   }
+-  failed_ = parser.invalid_tool_output(true);
+-  if (failed_) {
++  if (parser.invalid_tool_output(true, allow_truncated)) {
++    failed_ = true;
+     return {};
+   }
++  if (allow_truncated && parser.invalid_tool_output(true, false)) {
++    // Generation hit max_tokens inside an unclosed tool call without any
++    // syntax/schema violation. Drop the trailing incomplete call (its JSON
++    // arguments are unclosed) and discard buffered partial XML markup while
++    // keeping any preceding normal text and already-completed tool calls.
++    if (parser.current_func_name_.has_value() && !complete.empty()) {
++      complete.pop_back();
++    }
++    parser.accept_length_truncation();
++    return StreamingParseResult(std::move(parsed.normal_text),
++                                std::move(complete));
++  }
+   parsed.normal_text += parser.finish_preserved_text();
+   return StreamingParseResult(std::move(parsed.normal_text), std::move(complete));
+ }
+@@ -412,13 +431,20 @@
+             << " byte=" << diagnostics_.consumed + parsed_pos_;
+ }
+ 
+-bool Qwen3CoderDetector::invalid_tool_output(bool final) const {
++bool Qwen3CoderDetector::invalid_tool_output(bool final,
++                                             bool allow_truncated) const {
+   if (failed_ || !final) {
+     return failed_;  // Immediate rejections have already been reported.
+   }
+   const bool name_pending = buffer_.starts_with(tool_call_prefix_);
+   const bool incomplete =
+       current_func_name_.has_value() || is_inside_tool_call_ || name_pending;
++  if (allow_truncated && incomplete) {
++    if (diagnostics_.enabled && !diagnostics_.reported) {
++      report_tool_diagnostics("truncated_length");
++    }
++    return false;
++  }
+   if (diagnostics_.enabled && !diagnostics_.reported &&
+       (incomplete || diagnostics_.opens || diagnostics_.naked)) {
+     // One terminal summary only, including usage-only final callbacks.
+@@ -436,6 +462,23 @@
+   return incomplete;
+ }
+ 
++void Qwen3CoderDetector::accept_length_truncation() {
++  if (failed_) {
++    return;
++  }
++  if (diagnostics_.enabled && !diagnostics_.reported) {
++    report_tool_diagnostics("truncated_length");
++  }
++  buffer_.clear();
++  parsed_pos_ = 0;
++  current_func_name_.reset();
++  is_inside_tool_call_ = false;
++  wrapper_has_call_ = false;
++  json_started_ = false;
++  current_tool_param_count_ = 0;
++  parameter_names_.clear();
++}
++
+ std::string Qwen3CoderDetector::finish_preserved_text() {
+   if (invalid_tool_output(true)) {
+     return {};
+--- a/xllm_service/common/call_data.cpp	2026-11-27 16:02:08.000000000 +0800
++++ b/xllm_service/common/call_data.cpp	2026-12-28 16:27:50.499305916 +0800
+@@ -86,6 +86,10 @@
+        frame.find("\"type\":\"tool_use\"") != std::string::npos)) {
+     return AnthropicStreamFrameKind::kContent;
+   }
++  if (frame.rfind("event: message_delta\n", 0) == 0 &&
++      frame.find("\"stop_reason\":\"max_tokens\"") != std::string::npos) {
++    return AnthropicStreamFrameKind::kContent;
++  }
+   if (frame.rfind("event: message_delta\n", 0) == 0 ||
+       frame.rfind("event: message_stop\n", 0) == 0 ||
+       frame.rfind("event: content_block_stop\n", 0) == 0) {
+@@ -104,6 +108,9 @@
+         (choice.has_message() && has_visible_content(choice.message()))) {
+       return ChatStreamFrameKind::kContent;
+     }
++    if (choice.has_finish_reason() && choice.finish_reason() == "length") {
++      return ChatStreamFrameKind::kContent;
++    }
+     if ((choice.has_delta() && choice.delta().has_role()) ||
+         (choice.has_message() && choice.message().has_role())) {
+       has_role = true;
+--- a/xllm_service/scheduler/xllm_chat_parse_bridge.h	2026-12-28 16:27:48.899285904 +0800
++++ b/xllm_service/scheduler/xllm_chat_parse_bridge.h	2026-12-28 16:27:50.491305816 +0800
+@@ -105,7 +105,8 @@
+ 
+ bool get_enable_thinking_from_request(
+     const nlohmann::json& chat_template_kwargs,
+-    const std::string& reasoning_parser_format);
++    const std::string& reasoning_parser_format,
++    bool default_enable_thinking = true);
+ 
+ std::shared_ptr<ServiceStreamOutputParser>
+ create_stream_output_parser_with_xllm(
+--- a/xllm_service/scheduler/xllm_chat_parse_bridge.cpp	2026-12-28 16:27:48.899285904 +0800
++++ b/xllm_service/scheduler/xllm_chat_parse_bridge.cpp	2026-12-28 16:27:50.491305816 +0800
+@@ -301,10 +301,11 @@
+ 
+ bool get_enable_thinking_from_request(
+     const nlohmann::json& chat_template_kwargs,
+-    const std::string& reasoning_parser_format) {
++    const std::string& reasoning_parser_format,
++    bool default_enable_thinking) {
+   const auto effort = chat_template_kwargs.find("reasoning_effort");
+   // DeepSeek follows its template precedence; other parsers keep the Service
+-  // convention that an explicit effort=none disables reasoning.
++  // convention that an explicit effort=none/off disables reasoning.
+   if (reasoning_parser_format !=
+           xllm::thinking_mode::kDeepseekV4ReasoningParser &&
+       effort != chat_template_kwargs.end() && effort->is_string()) {
+@@ -312,6 +313,15 @@
+     if (effort_str == "none" || effort_str == "off") {
+       return false;
+     }
++    return !reasoning_parser_format.empty();
++  }
++  if (reasoning_parser_format !=
++          xllm::thinking_mode::kDeepseekV4ReasoningParser &&
++      !default_enable_thinking &&
++      (!chat_template_kwargs.is_object() ||
++       (!chat_template_kwargs.contains("enable_thinking") &&
++        !chat_template_kwargs.contains("thinking")))) {
++    return false;
+   }
+   return xllm::thinking_mode::is_enabled(chat_template_kwargs,
+                                          reasoning_parser_format);
+@@ -389,15 +399,17 @@
+       try {
+         std::string parsed_text;
+         std::vector<xllm::function_call::ToolCallItem> call_info_list;
++        const bool allow_truncated = result.finish_reason == "length";
+         if (qwen) {
+-          auto parsed = qwen->detect_and_parse(result.text, xllm_tools);
++          auto parsed =
++              qwen->detect_and_parse(result.text, xllm_tools, allow_truncated);
+           parsed_text = std::move(parsed.normal_text);
+           call_info_list = std::move(parsed.calls);
+         } else {
+           std::tie(parsed_text, call_info_list) =
+               parser.parse_non_stream(result.text);
+         }
+-        if (qwen && qwen->invalid_tool_output(true)) {
++        if (qwen && qwen->invalid_tool_output(true, allow_truncated)) {
+           result.invalid_tool_output = true;
+           result.text.clear();
+           return result;
+--- a/xllm_service/scheduler/response_handler.cpp	2026-12-28 16:27:48.899285904 +0800
++++ b/xllm_service/scheduler/response_handler.cpp	2026-12-28 16:27:50.495305866 +0800
+@@ -322,13 +322,20 @@
+ bool reject_invalid_qwen(Call& call,
+                          ServiceStreamOutputParser* stream_parser,
+                          size_t index,
+-                         bool final) {
+-  const auto* qwen = qwen_detector(stream_parser, index);
+-  if (!qwen || !qwen->invalid_tool_output(final)) {
++                         bool final,
++                         bool allow_truncated = false) {
++  auto* qwen = qwen_detector(stream_parser, index);
++  if (!qwen) {
+     return false;
+   }
+-  call.finish_with_invalid_tool_output();
+-  return true;
++  if (qwen->invalid_tool_output(final, allow_truncated)) {
++    call.finish_with_invalid_tool_output();
++    return true;
++  }
++  if (final && allow_truncated && qwen->invalid_tool_output(true, false)) {
++    qwen->accept_length_truncation();
++  }
++  return false;
+ }
+ 
+ bool process_tool_call_stream(
+@@ -502,10 +509,12 @@
+                                call_data, index, tail, request_id, created_time, model);
+   };
+ 
+-  const auto reject_incomplete_choice = [&](size_t index) {
++  const auto reject_incomplete_choice = [&](size_t index,
++                                            bool allow_truncated = false) {
+     const auto* detector =
+         stream_parser ? stream_parser->dsml_parser(index) : nullptr;
+-    if (!reject_invalid_qwen(*call_data, stream_parser.get(), index, true) &&
++    if (!reject_invalid_qwen(
++            *call_data, stream_parser.get(), index, true, allow_truncated) &&
+         !reject_invalid_dsml(
+             *call_data,
+             detector != nullptr && detector->has_incomplete_dsml())) {
+@@ -589,7 +598,9 @@
+     }
+ 
+     if (seq_output.finish_reason.has_value()) {
+-      if (reject_incomplete_choice(index) || !finish_qwen_choice(index)) {
++      const bool allow_truncated = seq_output.finish_reason.value() == "length";
++      if (reject_incomplete_choice(index, allow_truncated) ||
++          !finish_qwen_choice(index)) {
+         return false;
+       }
+       if (stream_parser && stream_parser->get_has_tool_call(index)) {
+@@ -784,11 +795,12 @@
+     return true;
+   };
+ 
+-  auto finish_tool_text = [&](size_t index) {
++  auto finish_tool_text = [&](size_t index, bool allow_truncated = false) {
+     auto* detector =
+         stream_parser ? stream_parser->dsml_parser(index) : nullptr;
+     if (detector == nullptr) {
+-      if (reject_invalid_qwen(*call_data, stream_parser.get(), index, true)) {
++      if (reject_invalid_qwen(
++              *call_data, stream_parser.get(), index, true, allow_truncated)) {
+         terminal_guard.mark_terminal_attempted();
+         return false;
+       }
+@@ -991,8 +1003,10 @@
+       }
+     }
+ 
++    const bool allow_truncated = seq_output.finish_reason.has_value() &&
++                                 seq_output.finish_reason.value() == "length";
+     if ((seq_output.finish_reason.has_value() || output.finished) &&
+-        !finish_tool_text(index)) {
++        !finish_tool_text(index, allow_truncated)) {
+       return false;
+     }
+     if (seq_output.finish_reason.has_value() && stream_parser &&
+--- a/xllm_service/chat_template/qwen4_segments.h	2026-12-28 16:27:48.899285904 +0800
++++ b/xllm_service/chat_template/qwen4_segments.h	2026-12-28 16:27:50.495305866 +0800
+@@ -182,9 +182,87 @@
+          effort == "off";
+ }
+ 
++// Detect a patched default reasoning effort in Qwen4's chat_template.jinja
++// (e.g. `set enable_thinking = ... default(false)`,
++// `set reasoning_effort = ... default('off')`, or `else 'off'`).
++inline std::string detect_default_reasoning_effort(std::string_view tmpl) {
++  auto parse_quoted_effort = [](std::string_view s) -> std::optional<std::string> {
++    size_t i = 0;
++    while (i < s.size() && is_ascii_ws(static_cast<unsigned char>(s[i]))) {
++      ++i;
++    }
++    if (i >= s.size() || (s[i] != '\'' && s[i] != '"')) {
++      return std::nullopt;
++    }
++    const char q = s[i++];
++    const size_t start = i;
++    while (i < s.size() && s[i] != q) {
++      ++i;
++    }
++    if (i >= s.size()) {
++      return std::nullopt;
++    }
++    std::string_view val = s.substr(start, i - start);
++    if (is_valid_effort(val)) {
++      return std::string(val);
++    }
++    return std::nullopt;
++  };
++
++  if (const size_t pos = tmpl.find("set enable_thinking");
++      pos != std::string_view::npos) {
++    const size_t line_end = tmpl.find('\n', pos);
++    const std::string_view line = tmpl.substr(
++        pos, line_end == std::string_view::npos ? std::string_view::npos
++                                                : line_end - pos);
++    if (const size_t def = line.find("default(");
++        def != std::string_view::npos) {
++      std::string_view arg = line.substr(def + 8);
++      size_t i = 0;
++      while (i < arg.size() && is_ascii_ws(static_cast<unsigned char>(arg[i]))) {
++        ++i;
++      }
++      arg.remove_prefix(i);
++      if (arg.starts_with("false") || arg.starts_with("False")) {
++        return "off";
++      }
++    }
++  }
++
++  if (const size_t pos = tmpl.find("set reasoning_effort");
++      pos != std::string_view::npos) {
++    const size_t line_end = tmpl.find('\n', pos);
++    const std::string_view line = tmpl.substr(
++        pos, line_end == std::string_view::npos ? std::string_view::npos
++                                                : line_end - pos);
++    if (const size_t def = line.find("default(");
++        def != std::string_view::npos) {
++      if (auto val = parse_quoted_effort(line.substr(def + 8));
++          val.has_value()) {
++        return *val;
++      }
++    }
++  }
++
++  size_t search_from = 0;
++  if (const size_t none_branch = tmpl.find("enable_thinking is none");
++      none_branch != std::string_view::npos) {
++    search_from = none_branch;
++  }
++  if (const size_t else_pos = tmpl.find("else ", search_from);
++      else_pos != std::string_view::npos) {
++    if (auto val = parse_quoted_effort(tmpl.substr(else_pos + 5));
++        val.has_value()) {
++      return *val;
++    }
++  }
++  return "high";
++}
++
+ inline bool normalize_thinking_controls(const nlohmann::ordered_json& kwargs,
+                                         std::string* effective_effort,
+-                                        bool* preserve_thinking) {
++                                        bool* preserve_thinking,
++                                        std::string_view default_effort = "high") {
+   std::optional<bool> enable_thinking;
+   if (kwargs.is_object() && kwargs.contains("enable_thinking") &&
+       !kwargs["enable_thinking"].is_null()) {
+@@ -210,15 +288,19 @@
+     reasoning_effort = val;
+   }
+ 
++  const std::string resolved_default =
++      is_valid_effort(default_effort) ? std::string(default_effort)
++                                      : std::string("high");
+   if (!enable_thinking.has_value()) {
+-    *effective_effort = reasoning_effort.value_or("high");
++    *effective_effort = reasoning_effort.value_or(resolved_default);
+   } else if (*enable_thinking) {
+     if (reasoning_effort.has_value() && *reasoning_effort == "off") {
+       LOG(ERROR) << "Conflicting thinking settings: enable_thinking=true with "
+                     "reasoning_effort=off";
+       return false;
+     }
+-    *effective_effort = reasoning_effort.value_or("high");
++    *effective_effort = reasoning_effort.value_or(
++        resolved_default == "off" ? std::string("high") : resolved_default);
+   } else {
+     if (reasoning_effort.has_value() && *reasoning_effort != "off") {
+       LOG(ERROR) << "Conflicting thinking settings: enable_thinking=false with "
+@@ -445,11 +527,12 @@
+ inline std::optional<std::vector<ChatSegment>> build_qwen4_segments(
+     const ChatMessages& messages, const std::vector<JsonTool>& json_tools,
+     const nlohmann::ordered_json& chat_template_kwargs,
+-    bool add_generation_prompt = true) {
++    bool add_generation_prompt = true,
++    std::string_view default_effort = "high") {
+   std::string effort;
+   bool preserve_thinking = true;
+   if (!normalize_thinking_controls(chat_template_kwargs, &effort,
+-                                   &preserve_thinking)) {
++                                   &preserve_thinking, default_effort)) {
+     return std::nullopt;
+   }
+ 
+--- a/xllm_service/chat_template/jinja_chat_template.cpp	2026-12-28 16:27:48.903285953 +0800
++++ b/xllm_service/chat_template/jinja_chat_template.cpp	2026-12-28 16:27:50.495305866 +0800
+@@ -365,8 +365,14 @@
+   if (!qwen4_detail::is_qwen4_chat_template(args_.chat_template())) {
+     return std::nullopt;
+   }
++  const std::string default_effort =
++      qwen4_detail::detect_default_reasoning_effort(args_.chat_template());
+   auto segs = qwen4_detail::build_qwen4_segments(
+-      messages, json_tools, chat_template_kwargs, /*add_generation_prompt=*/true);
++      messages,
++      json_tools,
++      chat_template_kwargs,
++      /*add_generation_prompt=*/true,
++      default_effort);
+   if (segs.has_value()) {
+     LOG_FIRST_N(INFO, 1) << "Qwen4 segmented tokenization active (gateway).";
+   } else {
+--- a/xllm_service/scheduler/scheduler.cpp	2026-12-28 16:27:48.907286003 +0800
++++ b/xllm_service/scheduler/scheduler.cpp	2026-12-28 16:27:50.499305916 +0800
+@@ -1849,6 +1849,16 @@
+                                                 &accounting_token_ids)) {
+           request->passthrough_prompt_token_estimate =
+               accounting_token_ids.size();
++          if (accounting_prompt.ends_with("<think></think>") &&
++              (!request->chat_template_kwargs.is_object() ||
++               (!request->chat_template_kwargs.contains("enable_thinking") &&
++                !request->chat_template_kwargs.contains("thinking") &&
++                !request->chat_template_kwargs.contains("reasoning_effort")))) {
++            if (!request->chat_template_kwargs.is_object()) {
++              request->chat_template_kwargs = nlohmann::json::object();
++            }
++            request->chat_template_kwargs["enable_thinking"] = false;
++          }
+         } else {
+           request->passthrough_prompt_token_estimate.reset();
+           LOG_EVERY_N(WARNING, 100)
+@@ -10520,8 +10530,12 @@
+     std::string reasoning_parser_pref = request->reasoning_parser_preference;
+     const auto parser_formats = resolve_chat_parser_formats_with_xllm(
+         request->model, tool_call_parser_pref, reasoning_parser_pref);
++    const bool default_enable_thinking =
++        !request->prompt.ends_with("<think></think>");
+     const bool force_reasoning = get_enable_thinking_from_request(
+-        request->chat_template_kwargs, parser_formats.reasoning_parser);
++        request->chat_template_kwargs,
++        parser_formats.reasoning_parser,
++        default_enable_thinking);
+     std::shared_ptr<ChatStreamParseState> stream_state;
+     if (request->stream) {
+       stream_state = response_handler_.create_chat_stream_parse_state(
+@@ -10605,8 +10619,12 @@
+     std::string reasoning_parser_pref = request->reasoning_parser_preference;
+     const auto parser_formats = resolve_chat_parser_formats_with_xllm(
+         request->model, tool_call_parser_pref, reasoning_parser_pref);
++    const bool default_enable_thinking =
++        !request->prompt.ends_with("<think></think>");
+     const bool force_reasoning = get_enable_thinking_from_request(
+-        request->chat_template_kwargs, parser_formats.reasoning_parser);
++        request->chat_template_kwargs,
++        parser_formats.reasoning_parser,
++        default_enable_thinking);
+     auto stream_encoder =
+         request->stream
+             ? std::make_shared<AnthropicStreamEncoder>(request->model)
