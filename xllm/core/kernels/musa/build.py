@@ -222,8 +222,8 @@ def _source_identity(mate_root: Path) -> dict[str, Any]:
                 "build_mate_gdn_mtp_ckpt.py": Path(__file__).parent / "aot_builders/build_mate_gdn_mtp_ckpt.py",
                 "build_mate_gemma_rmsnorm_fp8.py": Path(__file__).parent
                 / "aot_builders/build_mate_gemma_rmsnorm_fp8.py",
-                "gated_delta_net.py": Path(__file__).resolve().parents[3]
-                / "python_v2/platforms/musa/ops/tilelang/gated_delta_net.py",
+                "gdn_prefill.py": Path(__file__).resolve().parents[3]
+                / "python_v2/platforms/musa/ops/mate/gdn_prefill.py",
             }
         ),
         "dsv41_aot_sources_sha256": _hash_tree(Path(__file__).parent / "deepseek_v41/aot"),
@@ -357,9 +357,9 @@ def _build_gdn_operator(recipe: dict[str, Any], library: Path) -> dict[str, Any]
     }
     # CMake supplies its host C++ compiler through CXX, including for export.
     if kind == "gdn_prefill":
-        from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import _synced_gdn_prefill_builder
+        from xllm.python_v2.platforms.musa.ops.mate.gdn_prefill import synced_gdn_prefill_builder
 
-        tilelang_fused_chunk_gdn_prefill = _synced_gdn_prefill_builder()
+        tilelang_fused_chunk_gdn_prefill = synced_gdn_prefill_builder()
         prefill_opts = dict(options)
         prefill_opts.setdefault("use_initial_state_mask", False)
         kernel = tilelang_fused_chunk_gdn_prefill(

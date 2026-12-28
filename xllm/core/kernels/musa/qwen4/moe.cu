@@ -87,7 +87,7 @@ __global__ void __launch_bounds__(kThreads)
 //   unit in [0, E)               -> router[unit]
 //   unit == E                    -> shared_gate[0]
 //   unit in [E + 1, E + 1 + S)   -> silu(gate[s]) * up[s]
-template <int32_t kRows>
+template <int32_t kRows, bool kFull2048>
 __global__ void __launch_bounds__(128) qwen4_moe_router_and_shared_w13_kernel(
     const Bf16* __restrict__ hidden,
     const Bf16* __restrict__ router_weight,
@@ -98,14 +98,17 @@ __global__ void __launch_bounds__(128) qwen4_moe_router_and_shared_w13_kernel(
     Bf16* __restrict__ shared_gate_out,
     Bf16* __restrict__ activated_out,
     int32_t total_rows,
-    int32_t k,
+    int32_t width,
     int32_t router_cols,
     int32_t shared_cols) {
+  const int32_t k = kFull2048 ? 2048 : width;
   constexpr int32_t kBlockWarps = 4;
   const int32_t warp = static_cast<int32_t>(threadIdx.x) / kWarpThreads;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) % kWarpThreads;
   const int32_t unit = static_cast<int32_t>(blockIdx.x) * kBlockWarps + warp;
   const int32_t row_base = static_cast<int32_t>(blockIdx.y) * kRows;
+  constexpr int32_t kGroup = kWarpThreads / kRows;
+  const int32_t row = row_base + lane / kGroup;
   const int32_t total_units = router_cols + 1 + shared_cols;
   if (unit >= total_units || row_base >= total_rows) {
     return;
@@ -131,7 +134,7 @@ __global__ void __launch_bounds__(128) qwen4_moe_router_and_shared_w13_kernel(
 #pragma unroll
       for (int32_t r = 0; r < kRows; ++r) {
         const int32_t gr = row_base + r;
-        if (gr < total_rows) {
+        if (kFull2048 || gr < total_rows) {
           float xf[8];
           unpack_bf16x8(reinterpret_cast<const uint4*>(
                             hidden + static_cast<int64_t>(gr) * k)[v],
@@ -144,17 +147,13 @@ __global__ void __launch_bounds__(128) qwen4_moe_router_and_shared_w13_kernel(
       }
     }
 
-#pragma unroll
-    for (int32_t r = 0; r < kRows; ++r) {
-      const float total = warp_reduce_sum(acc[r]);
-      const int32_t gr = row_base + r;
-      if (lane == 0 && gr < total_rows) {
-        if (unit < router_cols) {
-          router_out[static_cast<int64_t>(gr) * router_cols + unit] =
-              __float2bfloat16_rn(total);
-        } else {
-          shared_gate_out[gr] = __float2bfloat16_rn(total);
-        }
+    const float total = warp_reduce_rows(acc, lane);
+    if (lane % kGroup == 0 && row < total_rows) {
+      if (unit < router_cols) {
+        router_out[static_cast<int64_t>(row) * router_cols + unit] =
+            __float2bfloat16_rn(total);
+      } else {
+        shared_gate_out[row] = __float2bfloat16_rn(total);
       }
     }
     return;
@@ -184,7 +183,7 @@ __global__ void __launch_bounds__(128) qwen4_moe_router_and_shared_w13_kernel(
 #pragma unroll
     for (int32_t r = 0; r < kRows; ++r) {
       const int32_t gr = row_base + r;
-      if (gr < total_rows) {
+      if (kFull2048 || gr < total_rows) {
         float xf[8];
         unpack_bf16x8(reinterpret_cast<const uint4*>(
                           hidden + static_cast<int64_t>(gr) * k)[v],
@@ -198,18 +197,12 @@ __global__ void __launch_bounds__(128) qwen4_moe_router_and_shared_w13_kernel(
     }
   }
 
-#pragma unroll
-  for (int32_t r = 0; r < kRows; ++r) {
-    const float g_sum = warp_reduce_sum(gate_acc[r]);
-    const float u_sum = warp_reduce_sum(up_acc[r]);
-    const int32_t gr = row_base + r;
-    if (lane == 0 && gr < total_rows) {
-      const float g_bf = bf16_round(g_sum);
-      const float u_bf = bf16_round(u_sum);
-      const float silu_g = bf16_round(g_bf * sigmoid_f32(g_bf));
-      activated_out[static_cast<int64_t>(gr) * shared_cols + s_col] =
-          __float2bfloat16_rn(silu_g * u_bf);
-    }
+  const float gate = bf16_round(warp_reduce_rows(gate_acc, lane));
+  const float up = bf16_round(warp_reduce_rows(up_acc, lane));
+  if (lane % kGroup == 0 && row < total_rows) {
+    const float silu = bf16_round(gate * sigmoid_f32(gate));
+    activated_out[static_cast<int64_t>(row) * shared_cols + s_col] =
+        __float2bfloat16_rn(silu * up);
   }
 }
 
@@ -280,6 +273,115 @@ __global__ void __launch_bounds__(kThreads) qwen4_moe_shared_w2_gate_add_kernel(
 // Splits merged [M, stride] = [gate(S) | up(S) | router(E) | sgate(1) | pad]
 // into contiguous router_logits [M, E], sgate [M, 1], and activated [M, S]
 // (exact BF16 F.silu(gate) * up) in ONE vectorized uint4 pass.
+__device__ __forceinline__ uint4 shared_swiglu_vec8(uint4 gate, uint4 up) {
+  float gate_values[kBf16PerVec];
+  float up_values[kBf16PerVec];
+  unpack_bf16x8(gate, gate_values);
+  unpack_bf16x8(up, up_values);
+#pragma unroll
+  for (int32_t item = 0; item < kBf16PerVec; ++item) {
+    const float value = gate_values[item];
+    gate_values[item] =
+        bf16_round(value * sigmoid_f32(value)) * up_values[item];
+  }
+  return pack_bf16x8(gate_values);
+}
+
+constexpr int32_t kRouterExperts = 256;
+constexpr int32_t kRouterTopK = 8;
+
+__global__ void __launch_bounds__(64)
+    qwen4_moe_split_and_topk_kernel(const Bf16* __restrict__ merged,
+                                    float* __restrict__ weights,
+                                    int32_t* __restrict__ ids,
+                                    Bf16* __restrict__ shared_gate,
+                                    Bf16* __restrict__ activated,
+                                    int64_t stride,
+                                    int64_t shared_inter) {
+  const int64_t row = blockIdx.x;
+  const int32_t lane = threadIdx.x % kWarpThreads;
+  const Bf16* source = merged + row * stride;
+  if (threadIdx.x >= kWarpThreads) {
+    if (lane == 0) {
+      shared_gate[row] = source[2 * shared_inter + kRouterExperts];
+    }
+    for (int64_t vec = lane; vec < shared_inter / kBf16PerVec;
+         vec += kWarpThreads) {
+      const uint4 gate = reinterpret_cast<const uint4*>(source)[vec];
+      const uint4 up =
+          reinterpret_cast<const uint4*>(source + shared_inter)[vec];
+      reinterpret_cast<uint4*>(activated + row * shared_inter)[vec] =
+          shared_swiglu_vec8(gate, up);
+    }
+    return;
+  }
+
+  float scores[kBf16PerVec];
+  unpack_bf16x8(reinterpret_cast<const uint4*>(source + 2 * shared_inter)[lane],
+                scores);
+  float maximum = scores[0];
+#pragma unroll
+  for (int32_t item = 1; item < kBf16PerVec; ++item) {
+    maximum = fmaxf(maximum, scores[item]);
+  }
+#pragma unroll
+  for (int32_t offset = kWarpThreads / 2; offset > 0; offset >>= 1) {
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+  }
+  float sum = 0.0f;
+#pragma unroll
+  for (int32_t item = 0; item < kBf16PerVec; ++item) {
+    scores[item] = expf(scores[item] - maximum);
+    sum += scores[item];
+  }
+  const float scale = 1.0f / warp_reduce_sum(sum);
+#pragma unroll
+  for (int32_t item = 0; item < kBf16PerVec; ++item) {
+    scores[item] *= scale;
+  }
+  float selected[kRouterTopK];
+  float selected_sum = 0.0f;
+#pragma unroll
+  for (int32_t rank = 0; rank < kRouterTopK; ++rank) {
+    float best = scores[0];
+    int32_t expert = lane * kBf16PerVec;
+#pragma unroll
+    for (int32_t item = 1; item < kBf16PerVec; ++item) {
+      if (scores[item] > best) {
+        best = scores[item];
+        expert = lane * kBf16PerVec + item;
+      }
+    }
+#pragma unroll
+    for (int32_t offset = kWarpThreads / 2; offset > 0; offset >>= 1) {
+      const float other = __shfl_xor_sync(0xffffffffu, best, offset);
+      const int32_t index = __shfl_xor_sync(0xffffffffu, expert, offset);
+      if (other > best || (other == best && index < expert)) {
+        best = other;
+        expert = index;
+      }
+    }
+    if (lane == 0) {
+      ids[row * kRouterTopK + rank] = expert;
+      selected[rank] = best;
+      selected_sum += best;
+    }
+#pragma unroll
+    for (int32_t item = 0; item < kBf16PerVec; ++item) {
+      if (lane * kBf16PerVec + item == expert) {
+        scores[item] = -1.0f;
+      }
+    }
+  }
+  if (lane == 0) {
+    const float inverse = 1.0f / selected_sum;
+#pragma unroll
+    for (int32_t rank = 0; rank < kRouterTopK; ++rank) {
+      weights[row * kRouterTopK + rank] = selected[rank] * inverse;
+    }
+  }
+}
+
 __global__ void __launch_bounds__(kThreads)
     qwen4_moe_split_prefill_vec8_kernel(const Bf16* __restrict__ merged,
                                         Bf16* __restrict__ router_out,
@@ -303,18 +405,11 @@ __global__ void __launch_bounds__(kThreads)
   const Bf16* src = merged + static_cast<int64_t>(row) * in_stride;
 
   if (v < act_vecs) {
-    float gf[8];
-    float uf[8];
-    unpack_bf16x8(reinterpret_cast<const uint4*>(src)[v], gf);
-    unpack_bf16x8(reinterpret_cast<const uint4*>(src + shared_inter)[v], uf);
-    float af[8];
-#pragma unroll
-    for (int32_t i = 0; i < 8; ++i) {
-      const float silu_g = bf16_round(gf[i] * sigmoid_f32(gf[i]));
-      af[i] = silu_g * uf[i];
-    }
-    reinterpret_cast<uint4*>(act_out + static_cast<int64_t>(row) *
-                                           shared_inter)[v] = pack_bf16x8(af);
+    const uint4 gate = reinterpret_cast<const uint4*>(src)[v];
+    const uint4 up = reinterpret_cast<const uint4*>(src + shared_inter)[v];
+    reinterpret_cast<uint4*>(act_out +
+                             static_cast<int64_t>(row) * shared_inter)[v] =
+        shared_swiglu_vec8(gate, up);
   } else {
     const int32_t rv = v - act_vecs;
     reinterpret_cast<uint4*>(router_out +
@@ -463,39 +558,30 @@ qwen4_moe_router_and_shared_w13(const torch::Tensor& hidden,
   const int32_t rc_i = static_cast<int32_t>(router_cols);
   const int32_t sc_i = static_cast<int32_t>(shared_cols);
 
-#define LAUNCH_MOE_ROUTER_W13(R)                                               \
-  qwen4_moe_router_and_shared_w13_kernel<R><<<grid, 128, 0, stream>>>(h_ptr,   \
-                                                                      rw_ptr,  \
-                                                                      sg_ptr,  \
-                                                                      w1_ptr,  \
-                                                                      w3_ptr,  \
-                                                                      ro_ptr,  \
-                                                                      sgo_ptr, \
-                                                                      ao_ptr,  \
-                                                                      rows_i,  \
-                                                                      k_i,     \
-                                                                      rc_i,    \
-                                                                      sc_i)
+#define LAUNCH_MOE_ROUTER_W13(R, FULL)            \
+  qwen4_moe_router_and_shared_w13_kernel<R, FULL> \
+      <<<grid, 128, 0, stream>>>(h_ptr,           \
+                                 rw_ptr,          \
+                                 sg_ptr,          \
+                                 w1_ptr,          \
+                                 w3_ptr,          \
+                                 ro_ptr,          \
+                                 sgo_ptr,         \
+                                 ao_ptr,          \
+                                 rows_i,          \
+                                 k_i,             \
+                                 rc_i,            \
+                                 sc_i)
 
-  if (rows <= 4) {
-    const dim3 grid(blocks_x, 1, 1);
-    switch (rows) {
-      case 1:
-        LAUNCH_MOE_ROUTER_W13(1);
-        break;
-      case 2:
-        LAUNCH_MOE_ROUTER_W13(2);
-        break;
-      case 3:
-        LAUNCH_MOE_ROUTER_W13(3);
-        break;
-      default:
-        LAUNCH_MOE_ROUTER_W13(4);
-        break;
-    }
+  const dim3 grid(blocks_x, static_cast<unsigned int>((rows + 3) / 4), 1);
+  if (rows == 1) {
+    LAUNCH_MOE_ROUTER_W13(1, false);
+  } else if (rows == 2) {
+    LAUNCH_MOE_ROUTER_W13(2, false);
+  } else if (k == 2048 && rows % 4 == 0) {
+    LAUNCH_MOE_ROUTER_W13(4, true);
   } else {
-    const dim3 grid(blocks_x, static_cast<unsigned int>((rows + 3) / 4), 1);
-    LAUNCH_MOE_ROUTER_W13(4);
+    LAUNCH_MOE_ROUTER_W13(4, false);
   }
 #undef LAUNCH_MOE_ROUTER_W13
 
@@ -577,6 +663,42 @@ torch::Tensor qwen4_moe_shared_w2_gate_add(
 
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+qwen4_moe_split_and_topk(const torch::Tensor& merged, int64_t shared_inter) {
+  CHECK(merged.device().is_privateuseone() && merged.is_contiguous());
+  check_aligned_bf16(merged, 2, "merged");
+  const int64_t rows = merged.size(0);
+  const int64_t stride = merged.size(1);
+  CHECK_GT(shared_inter, 0);
+  CHECK_EQ(shared_inter % kBf16PerVec, 0);
+  CHECK_EQ(stride % kBf16PerVec, 0);
+  CHECK_LE(shared_inter, (stride - kRouterExperts - 1) / 2);
+  CHECK_LE(rows, INT32_MAX);
+  auto weights = torch::empty({rows, kRouterTopK},
+                              merged.options().dtype(torch::kFloat32));
+  auto ids =
+      torch::empty({rows, kRouterTopK}, merged.options().dtype(torch::kInt32));
+  auto shared_gate = torch::empty({rows, 1}, merged.options());
+  auto activated = torch::empty({rows, shared_inter}, merged.options());
+  if (rows > 0) {
+    const c10::musa::MUSAGuard device_guard(merged.device().index());
+    const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
+    qwen4_moe_split_and_topk_kernel<<<static_cast<unsigned int>(rows),
+                                      64,
+                                      0,
+                                      stream>>>(
+        reinterpret_cast<const Bf16*>(merged.data_ptr<c10::BFloat16>()),
+        weights.data_ptr<float>(),
+        ids.data_ptr<int32_t>(),
+        reinterpret_cast<Bf16*>(shared_gate.data_ptr<c10::BFloat16>()),
+        reinterpret_cast<Bf16*>(activated.data_ptr<c10::BFloat16>()),
+        stride,
+        shared_inter);
+    CHECK_EQ(musaGetLastError(), musaSuccess);
+  }
+  return {weights, ids, shared_gate, activated};
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4_moe_split_prefill(

@@ -56,21 +56,19 @@ TEST_F(MusaOpsBundleTest, AcceptsMatchingBundleAndRejectsDamagedArtifacts) {
   EXPECT_FALSE(is_musa_operator_built(kLegacyGdnUri));
   EXPECT_DEATH(get_module(kLegacyGdnUri),
                "operator URI is not part of this build");
-  EXPECT_DEATH(
-      ([] {
-        CHECK_EQ(setenv("XLLM_MATE_GDN_PREFILL_SIMPLE", "1", /*overwrite=*/1),
-                 0);
-        MateGatedDeltaRulePrefillParams params;
-        // Unsupported dispatch must fail before normalizing CPU Q/K or
-        // loading a device operator, even with no MUSA devices available.
-        params.q = torch::zeros({1, 1, 16, 128}, torch::kBFloat16);
-        params.k = params.q.clone();
-        params.v = torch::zeros({1, 1, 48, 128}, torch::kBFloat16);
-        params.g = torch::zeros({1, 1, 48});
-        params.beta = torch::ones({1, 1, 48});
-        mate_gated_delta_rule_prefill(params);
-      }()),
-      "Unsupported MUSA GDN prefill configuration");
+  EXPECT_DEATH(([] {
+                 MateGatedDeltaRulePrefillParams params;
+                 // Unsupported dispatch must fail before normalizing CPU Q/K or
+                 // loading a device operator, even with no MUSA devices
+                 // available.
+                 params.q = torch::zeros({1, 1, 1, 128}, torch::kBFloat16);
+                 params.k = params.q.clone();
+                 params.v = params.q.clone();
+                 params.g = torch::zeros({1, 1, 1});
+                 params.beta = torch::ones({1, 1, 1});
+                 mate_gated_delta_rule_prefill(params);
+               }()),
+               "Unsupported MUSA GDN prefill configuration");
 
   // Validate in a child so the parent's verification cache remains empty.
   EXPECT_EXIT(

@@ -78,15 +78,19 @@ torch::Tensor qwen4_moe_decode_fused(
     const std::optional<torch::Tensor>& shared_down_weight,
     const std::optional<torch::Tensor>& shared_gate_logits);
 
-void qwen4_store_qsa_keys(torch::Tensor& cache,
-                          const torch::Tensor& raw,
-                          const torch::Tensor& slots,
-                          const torch::Tensor& lengths,
-                          const torch::Tensor& boundaries,
-                          const torch::Tensor& gamma,
-                          const torch::Tensor& rotary,
-                          double eps,
-                          bool finalize_only);
+void qwen4_store_qsa_keys(
+    torch::Tensor& cache,
+    const torch::Tensor& raw,
+    const torch::Tensor& slots,
+    const torch::Tensor& lengths,
+    const torch::Tensor& boundaries,
+    const torch::Tensor& gamma,
+    const torch::Tensor& rotary,
+    double eps,
+    bool finalize_only,
+    const std::optional<torch::Tensor>& positions = std::nullopt,
+    const std::optional<torch::Tensor>& mrope_axes = std::nullopt,
+    const std::optional<torch::Tensor>& group_positions = std::nullopt);
 
 std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_candidates(
     const torch::Tensor& query,
@@ -109,6 +113,14 @@ torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
                                      const torch::Tensor& block_table,
                                      const torch::Tensor& lengths,
                                      const torch::Tensor& complete);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4_qsa_select_decode(
+    const torch::Tensor& query,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& lengths,
+    const torch::Tensor& complete,
+    int64_t group_size);
 
 torch::Tensor qwen4_qsa_sparse_attention(
     const torch::Tensor& query,
@@ -212,6 +224,9 @@ void gdn_copy_state_rows(torch::Tensor& state,
                          const torch::Tensor& read,
                          const torch::Tensor& write,
                          const torch::Tensor& valid);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+qwen4_moe_split_and_topk(const torch::Tensor& merged, int64_t shared_inter);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4_moe_split_prefill(
     const torch::Tensor& merged,

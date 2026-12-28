@@ -76,6 +76,31 @@ __device__ __forceinline__ uint2 pack_bf16x4(const float* in) {
   return make_uint2(pack_bf16x2(in[0], in[1]), pack_bf16x2(in[2], in[3]));
 }
 
+template <int32_t Rows>
+__device__ __forceinline__ float warp_reduce_rows(float (&dots)[Rows],
+                                                  int32_t lane) {
+  static_assert(Rows > 0 && kWarpThreads % Rows == 0);
+#pragma unroll
+  for (int32_t active = Rows / 2; active > 0; active >>= 1) {
+    const int32_t offset = active * (kWarpThreads / Rows);
+    const bool upper = (lane & offset) != 0;
+#pragma unroll
+    for (int32_t row = 0; row < active; ++row) {
+      const float first = dots[row];
+      const float second = dots[row + active];
+      const float neighbor =
+          __shfl_xor_sync(0xffffffffu, upper ? first : second, offset);
+      dots[row] = (upper ? second : first) + neighbor;
+    }
+  }
+  float dot = dots[0];
+#pragma unroll
+  for (int32_t offset = kWarpThreads / Rows / 2; offset > 0; offset >>= 1) {
+    dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+  }
+  return dot;
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float val) {
 #pragma unroll
   for (int32_t offset = kWarpThreads / 2; offset > 0; offset >>= 1) {

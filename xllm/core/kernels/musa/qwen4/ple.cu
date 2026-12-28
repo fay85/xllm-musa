@@ -33,6 +33,18 @@ namespace xllm::kernel::musa {
 using namespace qwen4_detail;
 namespace {
 
+const void* ple_table_pointer(const torch::Tensor& table,
+                              const torch::Device& device) {
+  if (!table.device().is_cpu()) {
+    CHECK_EQ(table.device(), device);
+    return table.data_ptr();
+  }
+  void* mapped = nullptr;
+  CHECK_EQ(musaHostGetDevicePointer(&mapped, table.data_ptr(), 0), musaSuccess)
+      << "PLE requires a device-mapped pinned host table";
+  return mapped;
+}
+
 __global__ void __launch_bounds__(kThreads)
     qwen4_ple_gate_and_conv_norm_kernel(const Bf16* __restrict__ key,
                                         const Bf16* __restrict__ value,
@@ -983,13 +995,15 @@ torch::Tensor qwen4_ple_gather_verify_gpu_embedding(
   auto out = torch::empty({total_tokens, local_heads * dim},
                           torch::TensorOptions()
                               .dtype(torch::kBFloat16)
-                              .device(local_table.device()));
+                              .device(checkpoint_tokens.device()));
   if (total_tokens == 0 || local_heads == 0) {
     return out;
   }
   const int32_t total_ckpt_rows = static_cast<int32_t>(
       checkpoint_tokens.size(0) * checkpoint_tokens.size(1));
-  const c10::musa::OptionalMUSAGuard device_guard(device_of(local_table));
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(checkpoint_tokens));
+  const void* table =
+      ple_table_pointer(local_table, checkpoint_tokens.device());
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
   const dim3 grid(static_cast<unsigned int>(total_tokens),
                   static_cast<unsigned int>(local_heads),
@@ -1012,7 +1026,7 @@ torch::Tensor qwen4_ple_gather_verify_gpu_embedding(
               multipliers.data_ptr<int64_t>(),
               local_sizes.data_ptr<int64_t>(),
               local_offsets.data_ptr<int64_t>(),
-              local_table.data_ptr(),
+              table,
               lut_ptr,
               reinterpret_cast<uint16_t*>(out.data_ptr<c10::BFloat16>()),
               static_cast<int32_t>(width),
@@ -1035,7 +1049,7 @@ torch::Tensor qwen4_ple_gather_verify_gpu_embedding(
               multipliers.data_ptr<int64_t>(),
               local_sizes.data_ptr<int64_t>(),
               local_offsets.data_ptr<int64_t>(),
-              local_table.data_ptr(),
+              table,
               lut_ptr,
               reinterpret_cast<uint16_t*>(out.data_ptr<c10::BFloat16>()),
               static_cast<int32_t>(width),
@@ -1060,7 +1074,7 @@ torch::Tensor qwen4_ple_gather_verify_gpu_embedding(
               multipliers.data_ptr<int64_t>(),
               local_sizes.data_ptr<int64_t>(),
               local_offsets.data_ptr<int64_t>(),
-              local_table.data_ptr(),
+              table,
               nullptr,
               reinterpret_cast<uint16_t*>(out.data_ptr<c10::BFloat16>()),
               static_cast<int32_t>(width),
@@ -1083,7 +1097,7 @@ torch::Tensor qwen4_ple_gather_verify_gpu_embedding(
               multipliers.data_ptr<int64_t>(),
               local_sizes.data_ptr<int64_t>(),
               local_offsets.data_ptr<int64_t>(),
-              local_table.data_ptr(),
+              table,
               nullptr,
               reinterpret_cast<uint16_t*>(out.data_ptr<c10::BFloat16>()),
               static_cast<int32_t>(width),
@@ -1126,14 +1140,14 @@ torch::Tensor qwen4_ple_gather_windows_gpu_embedding(
   const int64_t total_tokens = win_c.size(0);
   const int64_t local_heads = local_sizes.size(0);
   const int64_t dim = local_table.size(1);
-  auto out = torch::empty({total_tokens, local_heads * dim},
-                          torch::TensorOptions()
-                              .dtype(torch::kBFloat16)
-                              .device(local_table.device()));
+  auto out = torch::empty(
+      {total_tokens, local_heads * dim},
+      torch::TensorOptions().dtype(torch::kBFloat16).device(windows.device()));
   if (total_tokens == 0 || local_heads == 0) {
     return out;
   }
-  const c10::musa::OptionalMUSAGuard device_guard(device_of(local_table));
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(windows));
+  const void* table = ple_table_pointer(local_table, windows.device());
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
   const dim3 grid(static_cast<unsigned int>(total_tokens),
                   static_cast<unsigned int>(local_heads),
@@ -1147,7 +1161,7 @@ torch::Tensor qwen4_ple_gather_windows_gpu_embedding(
         multipliers.data_ptr<int64_t>(),
         local_sizes.data_ptr<int64_t>(),
         local_offsets.data_ptr<int64_t>(),
-        local_table.data_ptr(),
+        table,
         reinterpret_cast<const uint16_t*>(fp8_lut->data_ptr<c10::BFloat16>()),
         reinterpret_cast<uint16_t*>(out.data_ptr<c10::BFloat16>()),
         static_cast<int32_t>(local_heads),
@@ -1164,7 +1178,7 @@ torch::Tensor qwen4_ple_gather_windows_gpu_embedding(
         multipliers.data_ptr<int64_t>(),
         local_sizes.data_ptr<int64_t>(),
         local_offsets.data_ptr<int64_t>(),
-        local_table.data_ptr(),
+        table,
         nullptr,
         reinterpret_cast<uint16_t*>(out.data_ptr<c10::BFloat16>()),
         static_cast<int32_t>(local_heads),

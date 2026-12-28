@@ -29,6 +29,7 @@ from xllm.python_v2.model_executor.forward_context import (
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.runner import RunnerConfig
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.decode_capacity import decode_request_limits
 from xllm.python_v2.utils.utils import merge_text_config
 
 from ..execution_metadatas.gdn_metadata import GdnMetadata, Qwen4GdnMetadataBuilder
@@ -44,6 +45,7 @@ from ..ops.embedding import HiddenParallelEmbedding
 from ..ops.hyper_connection import HyperConnection
 from ..ops.ple import PLE
 from ..ops.qwen4_moe import Qwen4MoE
+from ..ops.qwen4_projection import Qwen4InputProjection, Qwen4OutputProjection, stable_projection
 from ..ops.rotary import PartialRotaryEmbedding
 from .base import lookup_state_tensor
 from .qwen3_5 import Qwen3_5Attention, Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
@@ -53,6 +55,8 @@ from .qwen_vision import QwenVisionMixin
 @dataclass(frozen=True)
 class Qwen4Config(Qwen3_5Config):
     num_speculative_tokens: int = 0
+    max_seqs_per_batch: int = 0
+    max_tokens_per_batch: int = 256
     hc_count: int = 4
     hc_lowrank: int = 256
     num_experts: int = 256
@@ -72,6 +76,12 @@ class Qwen4Config(Qwen3_5Config):
     indexer_compress_ratio: int = 4
     indexer_head_dim: int = 128
     indexer_n_heads: int = 4
+
+    @property
+    def decode_capacity(self) -> int:
+        width = self.num_speculative_tokens + 1
+        _, requests = decode_request_limits(self.max_seqs_per_batch, self.dp_size, self.max_tokens_per_batch, width)
+        return requests * width
 
     @classmethod
     def from_dict(cls, config):
@@ -106,89 +116,34 @@ class Qwen4Config(Qwen3_5Config):
 
 
 class Qwen4Attention(Qwen3_5Attention):
+    input_projection = Qwen4InputProjection
+    output_projection = Qwen4OutputProjection
+
     def __init__(self, cfg, layer_id, dtype, device, rotary, index_rotary):
         super().__init__(cfg, layer_id, dtype, device, rotary)
-        self.attn = Qwen4PagedFA3Kernel()
+        self.attn = Qwen4PagedFA3Kernel(cfg.indexer_budget)
         self.indexer = QsaIndexer(cfg, layer_id, dtype, device, index_rotary)
 
-    def _project_sparse_qkv(self, positions, hidden, meta, qsa):
+    def _project_sparse_qkv(
+        self, positions: torch.Tensor, hidden: torch.Tensor, meta: PagedAttentionMetadata
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], bool]:
+        # A cached prefix may switch between dense and sparse attention.
+        # Normalize, rotate and store its keys exactly as in the dense path.
         qkv = self.qkv_proj(hidden)
-        fused = (
-            qkv.device.type == "musa"
-            and qkv.dtype == torch.bfloat16
-            and self.head_dim == 256
-            and self.rotary.rotary_dim == 64
+        fused = qkv.device.type == "musa" and qkv.dtype == torch.bfloat16 and qkv.is_contiguous() and len(qkv) > 0
+        query, gate, key, value, written = self._prepare_bf16_qkv(
+            qkv, positions, meta, *meta.caches[self.layer_id], 2 * self.num_heads, fused
         )
-        kv_cache_written = False
-        if fused:
-            from xllm.python_v2.platforms.musa.ops.tilelang.gemma_qk_norm_rope import fused_qk_norm_rope
-
-            rows = slice(None)
-            write_cache = not meta.is_prefill
-            dense_request = qsa.dense_request
-            sparse_slots = meta.slot_mapping
-            if positions.ndim == 1 and meta.cached_query_pair is not None:
-                lengths = meta.kv_lengths
-                if sum(meta.query_lengths) == len(qkv) and min(lengths) <= self.cfg.indexer_budget < max(lengths):
-                    dense_request = int(lengths[0] > self.cfg.indexer_budget)
-            if qsa.dense_mask is not None:
-                dense_qkv = qkv.clone()
-                _, _, _, _, write_cache = self._prepare_bf16_qkv(
-                    dense_qkv,
-                    positions,
-                    meta,
-                    *meta.caches[self.layer_id],
-                    self.num_heads * 2,
-                    dense_qkv.is_contiguous(),
-                )
-                sparse_slots = qsa.sparse_slots
-            elif dense_request is not None:
-                dense, rows = QsaMetadata.mixed_slices(meta.query_lengths[0], dense_request)
-                _, _, _, _, write_cache = self._prepare_bf16_qkv(
-                    qkv[dense],
-                    positions[dense],
-                    replace(meta, slot_mapping=meta.slot_mapping[dense]),
-                    *meta.caches[self.layer_id],
-                    self.num_heads * 2,
-                    qkv.is_contiguous(),
-                )
-            kv_cache_written = fused_qk_norm_rope(
-                qkv[rows],
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.rotary.cos_sin_cache,
-                positions[..., rows],
-                self.num_heads,
-                self.num_kv_heads,
-                True,
-                self.cfg.rms_norm_eps,
-                self.cfg.rope_scaling_mrope_section,
-                self.cfg.rope_scaling_mrope_interleaved,
-                paged_cache=(sparse_slots[rows], *meta.caches[self.layer_id]) if write_cache else None,
-            )
-            if qsa.dense_mask is not None:
-                qkv = torch.where(qsa.dense_mask[:, None], dense_qkv, qkv)
-        query, gate, key, value = qkv.split((self.q_size, self.q_size, self.kv_size, self.kv_size), -1)
-        query = query.view(-1, self.num_heads, self.head_dim)
-        gate = gate.view_as(query)
-        key = key.view(-1, self.num_kv_heads, self.head_dim)
-        if not fused:
-            query = self.rotary(positions, self.q_norm(query.contiguous()))
-            key = self.rotary(positions, self.k_norm(key.contiguous()))
-        return (query, key, value.view_as(key), gate), kv_cache_written
+        return (query, key, value.view_as(key), gate.view_as(query)), written
 
     def forward(self, positions, hidden):
         meta = get_execution_context(PagedAttentionMetadata)
         qsa = get_execution_context(QsaMetadata)
-        projection = self.indexer.update_cache(hidden, meta, qsa)
+        projection = self.indexer.update_cache(hidden, meta, qsa, positions)
         if projection is None:
             return super().forward(positions, hidden)
-        qkv, kv_cache_written = self._project_sparse_qkv(positions, hidden, meta, qsa)
+        qkv, kv_cache_written = self._project_sparse_qkv(positions, hidden, meta)
         output = self.indexer(positions, meta, projection, qsa, qkv, kv_cache_written=kv_cache_written)
-        if meta.is_prefill and self.cfg.tp_size == 1:
-            widths = meta.small_cached_pair(len(output))
-            if widths is not None:
-                return torch.cat([self.o_proj(part) for part in output.flatten(1).split(widths)])
         return self.o_proj(output.flatten(1))
 
 
@@ -216,7 +171,7 @@ class DecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         if self.ple is not None:
             if pending is not None:
-                streams = HyperConnection.combine(streams, *pending)
+                streams = HyperConnection.combine(streams, *pending, is_decode=is_decode)
                 pending = None
             streams = self.ple(streams, tokens, ple_prefetch)
         if pending is None:
@@ -300,12 +255,14 @@ class Qwen4Model(Qwen3_5Model):
         attention = get_execution_context(PagedAttentionMetadata)
         is_decode = attention is not None and not attention.is_prefill
         qsa = get_execution_context(QsaMetadata)
+        if qsa is not None and streams.device.type == "musa":
+            positions = positions.int()
         if is_decode and qsa is not None:
             lengths = attention.kv_lengths
             budget = self.cfg.indexer_budget
             if qsa.sparse is None and lengths and not qsa.may_share_request:
                 qsa.mixed_decode = (
-                    min(lengths) <= budget < max(lengths)
+                    min(lengths) - attention.max_query_len < budget < max(lengths)
                     and positions.ndim == 1
                     and all(width == attention.max_query_len for width in attention.query_lengths)
                     and supports_sparse_qsa_decode(self.cfg, streams.device, streams.dtype)
@@ -319,7 +276,7 @@ class Qwen4Model(Qwen3_5Model):
             use_plan = (
                 supports_sparse_qsa_decode(self.cfg, streams.device, streams.dtype)
                 if sparse
-                else attention.cached_query_pair is not None
+                else attention.cached_query_widths is not None
             )
             if use_plan:
                 plan = qsa.prepare_prefill(attention, self.cfg.indexer_budget if sparse else None)
@@ -338,7 +295,7 @@ class Qwen4Model(Qwen3_5Model):
         *,
         is_decode: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if streams.device.type == "musa" and streams.size(0) <= 32:
+        if streams.device.type == "musa" and (is_decode or streams.size(0) <= 32):
             streams = streams.contiguous()
         pending = None
         for index, layer in enumerate(self.layers):
@@ -437,6 +394,18 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
     _DENSE_SECOND = 3
     _MIXED = 4
 
+    def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
+        if selected_idxes is not None and selected_idxes.numel() > 0:
+            hidden = self.select_hidden_rows(hidden, selected_idxes)
+        if (
+            hidden.device.type == "musa"
+            and self.cfg.tp_size in (1, 2)
+            and hidden.size(-1) == 2048
+            and self.lm_head is not None
+        ):
+            return stable_projection(self.lm_head, hidden)
+        return super().compute_logits(hidden, None)
+
     def initialize_tp_norm(self, config: RunnerConfig) -> None:
         if not config.enable_graph or self.cfg.tp_size == 1:
             return
@@ -445,15 +414,18 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
         )
         if communicator is None:
             return
-        for layer in self.model.layers:
-            layer.mlp.tp_norm = communicator
+        layers = self.model.layers
+        fuse_hc = self.dtype == torch.bfloat16 and self.cfg.hidden_size == 2048 and self.cfg.hc_count == 4
+        for index, layer in enumerate(layers):
+            following = layers[index + 1] if index + 1 < len(layers) else None
+            if fuse_hc and (following is None or following.ple is None):
+                mixer = self.model.hyper_connection_mixer if following is None else following.attn_hyper_connection
+                mixer.tp_norm = communicator
+                layer.mlp.reduce_results = False
+            else:
+                layer.mlp.tp_norm = communicator
             projection = layer.self_attn.o_proj if hasattr(layer, "self_attn") else layer.linear_attn.out_proj
-            if (
-                self.dtype == torch.bfloat16
-                and self.cfg.hidden_size == 2048
-                and self.cfg.hc_count == 4
-                and projection.bias is None
-            ):
+            if fuse_hc and projection.bias is None:
                 projection.reduce_results = False
                 layer.mlp_hyper_connection.tp_norm = communicator
 
@@ -530,16 +502,15 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
         if not self._can_capture_sparse(inputs):
             return (0,)
         if self._is_verify_pair(inputs):
-            return (0, 1, self._DENSE_FIRST, self._DENSE_SECOND)
+            return (0, 1, self._DENSE_FIRST, self._DENSE_SECOND, self._MIXED)
         if self._supports_mixed_decode(inputs):
             return (0, 1, self._MIXED)
         return (0, 1)
 
     def _supports_mixed_decode(self, inputs: ModelInput) -> bool:
-        return (
-            inputs.input_batch.num_reqs > 1
-            and not self._warmup_config.get("is_draft_engine", False)
-            and (inputs.metadata.is_spec_verify or mtp_draft_selection(inputs.input_batch) is None)
+        return not self._warmup_config.get("is_draft_engine", False) and (
+            inputs.metadata.is_spec_verify
+            or (inputs.input_batch.num_reqs > 1 and mtp_draft_selection(inputs.input_batch) is None)
         )
 
     @staticmethod
@@ -560,19 +531,22 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
         # Dense and sparse decode need distinct graphs even at the same batch size.
         metadata = inputs.metadata
         assert isinstance(metadata, AttentionMetadataView)
+        budget = self.cfg.indexer_budget
+        if not inputs.input_batch.num_reqs or not self._supports_mixed_decode(inputs):
+            return int(self._max_kv_length(inputs, metadata) > budget)
+        lengths = self._kv_lengths(inputs, metadata)
+        if max(lengths) <= budget:
+            return 0
+        width = inputs.input_batch.num_scheduled_tokens[0]
         if self._is_verify_pair(inputs):
-            first, second = self._kv_lengths(inputs, metadata)
-            budget = self.cfg.indexer_budget
+            first, second = lengths
+            if any(budget < length < budget + width for length in lengths):
+                return self._MIXED
             if first <= budget < second:
                 return self._DENSE_FIRST
             if second <= budget < first:
                 return self._DENSE_SECOND
-            return int(first > budget)
-        if self._supports_mixed_decode(inputs):
-            lengths = self._kv_lengths(inputs, metadata)
-            if min(lengths) <= self.cfg.indexer_budget < max(lengths):
-                return self._MIXED
-        return int(self._max_kv_length(inputs, metadata) > self.cfg.indexer_budget)
+        return self._MIXED if min(lengths) - width < budget else 1
 
     def prepare_graph_inputs(self, tokens: torch.Tensor, contexts: dict[type[object], object], variant: int) -> None:
         qsa = contexts[QsaMetadata]

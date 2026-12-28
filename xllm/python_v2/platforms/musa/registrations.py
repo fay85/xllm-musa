@@ -45,6 +45,7 @@ from xllm.python_v2.platforms.musa.pipelines.dit.qwen_image_21_factory import cr
 from xllm.python_v2.platforms.musa.pipelines.dspark_pipeline import create_dspark_pipeline
 from xllm.python_v2.platforms.musa.pipelines.qwen3_5_mtp_pipeline import create_qwen3_5_mtp_pipeline
 from xllm.python_v2.platforms.musa.pipelines.qwen4_mtp_pipeline import Qwen4MtpExecutionPipeline
+from xllm.python_v2.platforms.musa.pipelines.qwen4_pipeline import create_qwen4_pipeline
 from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
 from xllm.python_v2.registry import ModelResource, PipelineRegistration
 
@@ -157,7 +158,7 @@ MUSA_REGISTRATIONS: tuple[PipelineRegistration, ...] = (
             ),
             metadata_builder_classes=(),
             backend_factory=MusaRunnerBackendFactory,
-            pipeline_factory=create_single_model_pipeline,
+            pipeline_factory=create_qwen4_pipeline,
         )
         for names, model in (
             (("qwen4_moe_text", "Qwen4MoeForCausalLM"), Qwen4ForCausalLM),

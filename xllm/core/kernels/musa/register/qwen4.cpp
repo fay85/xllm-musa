@@ -79,7 +79,8 @@ void register_qwen4_def(torch::Library& registry) {
       "qwen4_store_qsa_keys(Tensor(a!) cache, Tensor raw, Tensor slots, Tensor "
       "lengths, "
       "Tensor boundaries, Tensor gamma, Tensor rotary, float eps, bool "
-      "finalize_only) -> ()");
+      "finalize_only, Tensor? positions=None, Tensor? mrope_axes=None, "
+      "Tensor(b!)? group_positions=None) -> ()");
   registry.def(
       "qwen4_qsa_candidates(Tensor query, Tensor cache, Tensor block_table, "
       "Tensor complete) -> (Tensor, Tensor)");
@@ -94,6 +95,10 @@ void register_qwen4_def(torch::Library& registry) {
   registry.def(
       "qwen4_qsa_select_slots.strided(Tensor query, Tensor cache, Tensor "
       "block_table, Tensor lengths, Tensor complete) -> Tensor");
+  registry.def(
+      "qwen4_qsa_select_decode(Tensor query, Tensor cache, Tensor block_table, "
+      "Tensor lengths, Tensor complete, int group_size) -> (Tensor, Tensor, "
+      "Tensor)");
   registry.def(
       "qwen4_qsa_sparse_attention(Tensor query, Tensor key, Tensor value, "
       "Tensor indices, float scale, Tensor? gate=None) -> Tensor");
@@ -165,6 +170,9 @@ void register_qwen4_def(torch::Library& registry) {
   registry.def(
       "gdn_copy_state_rows(Tensor(a!) state, Tensor read, Tensor write, "
       "Tensor valid) -> ()");
+  registry.def(
+      "qwen4_moe_split_and_topk(Tensor merged, int shared_inter) -> "
+      "(Tensor, Tensor, Tensor, Tensor)");
   registry.def(
       "qwen4_moe_split_prefill(Tensor merged, int num_experts, int "
       "shared_inter) -> (Tensor, Tensor, Tensor)");
@@ -238,6 +246,7 @@ void register_qwen4_impl(torch::Library& registry) {
   registry.impl("qwen4_qsa_candidates", TORCH_FN(qwen4_qsa_candidates));
   registry.impl("qwen4_qsa_index_q_norm_rope",
                 TORCH_FN(qwen4_qsa_index_q_norm_rope));
+  registry.impl("qwen4_qsa_select_decode", TORCH_FN(qwen4_qsa_select_decode));
   registry.impl("qwen4_qsa_select_slots", TORCH_FN(qwen4_qsa_select_slots));
   registry.impl("qwen4_qsa_select_slots.strided",
                 TORCH_FN(qwen4_qsa_select_slots));
@@ -277,6 +286,7 @@ void register_qwen4_impl(torch::Library& registry) {
                 TORCH_FN(qwen4_qsa_build_group_union));
 
   registry.impl("gdn_copy_state_rows", TORCH_FN(gdn_copy_state_rows));
+  registry.impl("qwen4_moe_split_and_topk", TORCH_FN(qwen4_moe_split_and_topk));
   registry.impl("qwen4_moe_split_prefill", TORCH_FN(qwen4_moe_split_prefill));
   registry.impl("qwen4_sigmoid_gated_rms_norm",
                 TORCH_FN(qwen4_sigmoid_gated_rms_norm));

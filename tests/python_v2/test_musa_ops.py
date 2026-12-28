@@ -369,6 +369,151 @@ def _qsa_prefill_metadata(keys, values, table, widths, lengths):
     )
 
 
+def test_qsa_mixed_verify_uses_per_request_query_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import PagedQsaRows, QsaMetadata
+    from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels
+    from xllm.python_v2.platforms.musa.ops.attention.qsa import _paged_qsa_prefill
+
+    table = torch.arange(4, dtype=torch.int32)[:, None]
+    keys = torch.empty(4, 128, 1, 256, dtype=torch.bfloat16)
+    query = keys.new_empty(16, 8, 256)
+    meta = _qsa_prefill_metadata(keys, keys, table, (4,) * 4, (128, 0, 96, 0))
+    meta.is_prefill = False
+    batch = PagedQsaRows(slice(0, 16), table, meta.cu_seqlens, meta.kv_seq_lens, 128)
+    plan, attend = Mock(), Mock(return_value=query)
+    monkeypatch.setattr(fa3_kernels, "prepare_paged_prefill_scheduler", plan)
+    monkeypatch.setattr(fa3_kernels, "paged_prefill_attention", attend)
+    _paged_qsa_prefill(query, keys, keys, batch, meta, 0.0625)
+    assert plan.call_args.args[3] == attend.call_args.args[6] == 4
+    meta.kv_seq_lens = table.new_tensor([2048, 2049, 2051, 2052])
+    selection = QsaMetadata({}, 4)
+    selection.prepare_mixed_decode(meta, 2048)
+    assert selection.dense_lengths.tolist() == [2048, 2049, 2051, 0]
+    mask = selection.dense_mask.view(4, 4)
+    assert mask.tolist() == [[index < count for index in range(4)] for count in (4, 3, 1, 0)]
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+@torch.no_grad()
+def test_fa3_batch_invariant_decode_scheduler_and_combine_matches_c1() -> None:
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import PagedQsaRows
+    from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels, qwen4_fa3
+
+    dev = torch.device("musa", 0)
+    torch.manual_seed(0)
+    num_pages, page_size, kv_heads, dim = 64, 128, 2, 256
+    key_cache = torch.randn(num_pages, page_size, kv_heads, dim, dtype=torch.bfloat16, device=dev) * 0.1
+    value_cache = torch.randn(num_pages, page_size, kv_heads, dim, dtype=torch.bfloat16, device=dev) * 0.1
+    scale = dim**-0.5
+
+    def check(width: int, heads: int, kv: int) -> None:
+        keys = key_cache[:, :, :kv].contiguous()
+        values = value_cache[:, :, :kv].contiguous()
+        query = keys.new_empty(32 * width, heads, dim).normal_()
+        table = torch.arange(16, dtype=torch.int32, device=dev).repeat(32, 1)
+        lengths = (1981, 0, 1921, 892, 128, 512, 2048, 1155) * 4
+
+        def inputs(count: int) -> tuple[PagedQsaRows, PagedAttentionMetadata]:
+            meta = _qsa_prefill_metadata(keys, values, table[:count], (width,) * count, lengths[:count])
+            meta.is_prefill, meta.is_graph = False, True
+            meta.max_seq_len = 4096
+            # Compare a dense-only graph to a mixed graph with masked sparse rows.
+            limit = meta.max_seq_len if count == 1 else 2048
+            batch = PagedQsaRows(slice(0, count * width), meta.block_table, meta.cu_seqlens, meta.kv_seq_lens, limit)
+            return batch, meta
+
+        # Use the original MATE C1 plan as the oracle, including main's
+        # short single-split policy. Comparing to the new planner alone
+        # would miss a uniform change to the single-request result.
+        expected = []
+        for index, length in enumerate(lengths):
+            rows = query[index * width : (index + 1) * width]
+            if not length:
+                expected.append(torch.zeros_like(rows))
+                continue
+            lens = table.new_tensor([length])
+            splits = int(length <= fa3_kernels.SINGLE_SPLIT_DECODE_MAX_LEN)
+            if width == 1:
+                plan = fa3_kernels.prepare_paged_decode_scheduler(rows, lens, length, kv, page_size, num_splits=splits)
+                result = fa3_kernels.paged_decode_attention(rows, keys, values, lens, table[:1], scale, plan)
+            else:
+                offsets = table.new_tensor([0, width])
+                plan = fa3_kernels.prepare_paged_prefill_scheduler(
+                    rows, lens, offsets, width, length, kv, page_size, True, num_splits=splits
+                )
+                result = fa3_kernels.paged_prefill_attention(
+                    rows, keys, values, lens, table[:1], offsets, width, scale, True, plan
+                )
+            expected.append(result)
+        expected = torch.cat(expected)
+        for count in (1, 2, 3, 4, 8, 16, 32):
+            batch, meta = inputs(count)
+            actual = qwen4_fa3.paged_decode(query[batch.rows], keys, values, batch, meta, scale)
+            active = batch.lengths.repeat_interleave(width) > 0
+            torch.testing.assert_close(actual[active], expected[: len(actual)][active], rtol=0, atol=0)
+
+        batch, meta = inputs(4)
+        lengths_before = batch.lengths.clone()
+        batch.lengths.fill_(width)
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            replay = qwen4_fa3.paged_decode(query[batch.rows], keys, values, batch, meta, scale)
+        batch.lengths.copy_(lengths_before)
+        graph.replay()
+        active = lengths_before.repeat_interleave(width) > 0
+        torch.testing.assert_close(replay[active], expected[: len(replay)][active], rtol=0, atol=0)
+
+    for geometry in ((1, 16, 2), (3, 16, 2), (4, 8, 1)):
+        check(*geometry)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+@torch.no_grad()
+def test_qwen4_tp2_projection_boundaries() -> None:
+    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.ops.qwen4_projection import (
+        Qwen4InputProjection,
+        Qwen4OutputProjection,
+        stable_projection,
+    )
+
+    torch.manual_seed(27)
+    x = torch.randn(96, 2048, device="musa", dtype=torch.bfloat16)
+    meta = _qsa_prefill_metadata(x, x, x.new_empty((1, 1), dtype=torch.int32), (4,), (128,))
+    meta.is_prefill = False
+
+    def prefill(projection: torch.nn.Module, inputs: torch.Tensor, widths: tuple[int, ...]) -> torch.Tensor:
+        table = inputs.new_empty((len(widths), 20), dtype=torch.int32)
+        lengths = tuple(2048 + width for width in widths)
+        metadata = _qsa_prefill_metadata(inputs, inputs, table, widths, lengths)
+        with set_forward_context(ForwardContext({PagedAttentionMetadata: metadata})):
+            return projection(inputs)
+
+    for projection in (
+        Qwen4InputProjection(2048, 4608, 2, dtype=x.dtype, device=x.device),
+        Qwen4InputProjection(2048, 6176, 2, dtype=x.dtype, device=x.device),
+        Qwen4OutputProjection(2048, 2048, 2, reduce_results=False, dtype=x.dtype, device=x.device),
+    ):
+        projection.weight.normal_(std=0.01)
+        with set_forward_context(ForwardContext({PagedAttentionMetadata: meta})):
+            expected = torch.cat([projection(part) for part in x.split(4)])
+            for rows in (1, 2, 31, 32, 33, 46, 47, 48, 63, 64, 65, 96):
+                torch.testing.assert_close(projection(x[:rows]), expected[:rows], rtol=0, atol=0)
+        for widths in ((34, 62), (32, 34, 65, 381)):
+            inputs = x.new_empty((sum(widths), 2048)).normal_()
+            expected = torch.cat([prefill(projection, part, (len(part),)) for part in inputs.split(widths)])
+            torch.testing.assert_close(prefill(projection, inputs, widths), expected, rtol=0, atol=0)
+
+    router = torch.nn.Linear(2048, 1288, bias=False, device=x.device, dtype=x.dtype)
+    inputs = x.new_empty((129, 2048)).normal_()
+    expected = torch.cat([router(part) for part in inputs.chunk(4)])
+    torch.testing.assert_close(stable_projection(router, inputs, 64), expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 @torch.no_grad()
 def test_qsa_prefill_keeps_cold_and_cached_sequences_isolated() -> None:
@@ -401,6 +546,19 @@ def test_qsa_prefill_keeps_cold_and_cached_sequences_isolated() -> None:
         )
         torch.testing.assert_close(actual, expected[:, None, None].expand_as(actual), rtol=0, atol=0)
 
+    table = torch.arange(34, device=device, dtype=torch.int32).view(2, 17)
+    keys = keys.new_zeros(34, 128, 1, 256)
+    values = torch.ones_like(keys)
+    values[17:].fill_(2)
+    index_cache = keys.new_zeros(34, 128, 1, 128)
+    meta = _qsa_prefill_metadata(keys, values, table, (34, 42), (2082, 2090))
+    plan = QsaMetadata({0: index_cache}, 4).prepare_prefill(meta, 2048)
+    assert len(plan.sparse) == 1
+    query = keys.new_zeros(76, 8, 256)
+    actual = hybrid_qsa_prefill(query, keys, values, keys.new_zeros(76, 4, 128), index_cache, meta, 0, plan, 0.0625)
+    torch.testing.assert_close(actual[:34], torch.ones_like(actual[:34]), rtol=0, atol=0)
+    torch.testing.assert_close(actual[34:], torch.full_like(actual[34:], 2), rtol=0, atol=0)
+
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 @torch.no_grad()
@@ -416,24 +574,30 @@ def test_qsa_mixed_prefill_matches_single_request_layouts() -> None:
 
     pytest.importorskip("xllm_export")
     device = torch.device("musa:0")
-    keys = torch.randn(18, 128, 2, 256, device=device, dtype=torch.bfloat16)
+    keys = torch.randn(36, 128, 2, 256, device=device, dtype=torch.bfloat16)
     values = torch.randn_like(keys)
     layer = SimpleNamespace(layer_id=0, num_heads=16, num_kv_heads=2, head_dim=256, causal=True, scale=0.0625)
-    table = torch.arange(18, device=device, dtype=torch.int32).reshape(2, 9)
-    for widths in ((2, 128), (128, 128)):
+    pages = torch.arange(36, device=device, dtype=torch.int32).reshape(4, 9)
+    for widths in ((2, 128), (128, 128), (128, 512), (375, 34, 42), (381, 441, 8, 9)):
+        table = pages[: len(widths)]
         query = keys.new_empty(sum(widths), 16, 256).normal_()
-        meta = _qsa_prefill_metadata(keys, values, table, widths, (1026, 640))
+        lengths = (1026, 512) if widths == (128, 512) else (1026, 640, 554, 521)[: len(widths)]
+        meta = _qsa_prefill_metadata(keys, values, table, widths, lengths)
         expected = []
         for request, width in enumerate(meta.query_lengths):
             length = meta.kv_lengths[request]
-            rows = slice(0, widths[0]) if request == 0 else slice(widths[0], len(query))
+            start = sum(widths[:request])
+            rows = slice(start, start + width)
             single = _qsa_prefill_metadata(keys, values, table[request : request + 1], (width,), (length,))
             with set_forward_context(ForwardContext({PagedAttentionMetadata: single})):
-                expected.append(PagedFA3Kernel().execute(query[rows], None, None, layer, kv_cache_written=True))
+                key = value = None
+                if length == width:
+                    key, value = (cache[table[request].long()].flatten(0, 1)[:width] for cache in (keys, values))
+                expected.append(PagedFA3Kernel().execute(query[rows], key, value, layer, kv_cache_written=True))
 
         qsa = QsaMetadata({}, 4)
-        assert meta.cached_query_pair == widths
-        assert replace(meta, kv_lengths=meta.query_lengths).cached_query_pair is None
+        assert meta.cached_query_widths == widths
+        assert replace(meta, kv_lengths=meta.query_lengths).cached_query_widths is None
         plan = qsa.prepare_prefill(meta, None)
         assert not plan.sparse and qsa.prepare_prefill(meta, 1024).sparse
         context = ForwardContext({PagedAttentionMetadata: meta, QsaMetadata: qsa, QsaPrefillPlan: plan})
@@ -442,14 +606,96 @@ def test_qsa_mixed_prefill_matches_single_request_layouts() -> None:
                 actual = Qwen4PagedFA3Kernel().execute(query, None, None, layer, kv_cache_written=True)
                 torch.testing.assert_close(actual, torch.cat(expected), rtol=0, atol=0)
         assert len(qsa.prepare_prefill(single, None).paged) == 1
-        assert len(plan.paged) == 2
+        assert len(plan.paged) == len(widths)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+@torch.inference_mode()
+def test_qwen4_qsa_group_uses_first_mrope_position() -> None:
+    from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import QsaMetadata
+    from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config
+    from xllm.python_v2.platforms.musa.ops.attention.qsa import QsaIndexer
+    from xllm.python_v2.platforms.musa.ops.rotary import PartialRotaryEmbedding
+
+    device = torch.device("musa", 0)
+    rotary = PartialRotaryEmbedding(
+        128, 64, 4096, 10000000.0, torch.bfloat16, device, mrope_section=(11, 11, 10), mrope_interleaved=True
+    )
+    cache = torch.zeros(3, 8, 1, 128, device=device, dtype=torch.bfloat16)
+    state = torch.zeros(6, 3, dtype=torch.int32, device=device)
+    weight = torch.zeros(128, device=device, dtype=torch.bfloat16)
+    # The first request straddles two chunks. The second starts in another
+    # page and has a different visual grid. Keep the graph's padded stride.
+    positions = torch.tensor(
+        [[7, 7, 7, 7, 23, 23, 23, 23, 0], [8, 8, 8, 8, 24, 24, 24, 24, 0], [9, 10, 11, 12, 25, 26, 27, 28, 0]],
+        dtype=torch.int32,
+        device=device,
+    )
+
+    def store(slots: list[int], lengths: list[int], boundaries: list[int], pos: torch.Tensor) -> None:
+        ids = torch.tensor(slots, dtype=torch.int32, device=device)
+        raw = cache.new_ones((len(slots), 128))
+        mrope = pos.ndim == 2
+        torch.ops.xllm_ops.qwen4_store_qsa_keys(
+            cache,
+            raw,
+            ids,
+            ids.new_tensor(lengths),
+            ids.new_tensor(boundaries),
+            weight,
+            rotary.cos_sin_cache,
+            1e-6,
+            False,
+            pos,
+            rotary._mrope_axes if mrope else None,
+            state if mrope else None,
+        )
+
+    store([16, 17], [34], [0, 2], positions[:, :2])
+    store([18, 19, 0, 1, 2, 3], [36, 68], [0, 2, 6], positions[:, 2:8])
+    expected = rotary(positions[:, [0, 4]], cache.new_ones((2, 1, 128)))
+    torch.testing.assert_close(cache.view(-1, 1, 128)[[19, 3]], expected, atol=0, rtol=0)
+
+    # A group of generated text follows an image, so its KV length is
+    # larger than its rotary position. Verify only the last token arrives.
+    cache[0, 4:7].fill_(1)
+    store([7], [72], [0, 1], positions.new_tensor([34]))
+    expected = rotary(positions.new_tensor([31]), cache.new_ones((1, 1, 128)))
+    torch.testing.assert_close(cache[0, 7:8], expected, atol=0, rtol=0)
+
+    cfg = Qwen4Config(128, 1, 1, 1, 256, 128, 32, ("full_attention",))
+    indexer = QsaIndexer(cfg, 0, cache.dtype, device, rotary)
+    indexer.index_qk_proj.weight.fill_(1 / cfg.hidden_size)
+    indexer.k_layernorm.weight.zero_()
+    qsa = QsaMetadata({0: cache}, 4, group_positions=state)
+    visual = positions.new_tensor([[2050, 2050, 2066, 2067], [2065, 2065, 2066, 2067], [2064, 2065, 2066, 2067]])
+    prefix = 2050 + 16 * 16 - 2
+    table = positions.new_full((1, prefix // cache.size(1) + 1), -1)
+    table[0, -1] = 1
+
+    def update(start: int, end: int, prefill: bool) -> None:
+        width = end - start
+        meta = _qsa_prefill_metadata(cache, cache, table, (width,), (prefix + end,))
+        meta.is_prefill = prefill
+        meta.slot_mapping = torch.arange(8 + start, 8 + end, dtype=torch.int32, device=device)
+        indexer.update_cache(cache.new_ones((width, cfg.hidden_size)), meta, qsa, visual[:, start:end])
+
+    update(0, 4, True)
+    full = cache[1, 3:4].clone()
+    expected = rotary(visual[:, :1], cache.new_ones((1, 1, 128)))
+    torch.testing.assert_close(full, expected, atol=0, rtol=0)
+    cache[1].zero_()
+    state.zero_()
+    update(0, 3, True)
+    update(3, 4, False)
+    torch.testing.assert_close(cache[1, 3:4], full, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_qwen4_qsa_grouped_tail_matches_individual_rows() -> None:
     device = torch.device("musa", 0)
     select_slots = torch.ops.xllm_ops.qwen4_qsa_select_slots
-    cache = torch.randn(24, 128, 1, 128, device=device, dtype=torch.bfloat16)
+    cache = torch.randn(40, 128, 1, 128, device=device, dtype=torch.bfloat16)
     queries = torch.randn(35, 4, 128, device=device, dtype=torch.bfloat16)
     lengths = torch.arange(3000, 3035, device=device, dtype=torch.int32)
     lengths[::5] = 0
@@ -470,9 +716,59 @@ def test_qwen4_qsa_grouped_tail_matches_individual_rows() -> None:
         )
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    # Reordering physical pages and adding later drafts must not change
+    # the order of the first query's reduction or expose masked KV rows.
+    from xllm.python_v2.platforms.musa.ops.tilelang.qsa_decode import qsa_sparse_decode_grouped
+
+    keys = torch.randn(5120, 1, 256, device=device, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    query = torch.randn(8, 8, 256, device=device, dtype=torch.bfloat16)
+    gate = torch.randn_like(query)
+    union = torch.ops.xllm_ops.qwen4_qsa_build_group_union
+    select_decode = torch.ops.xllm_ops.qwen4_qsa_select_decode
+    for width in (3, 4):
+        slots = actual[1 : 1 + 2 * width].clone()
+        n = len(slots)
+        out = qsa_sparse_decode_grouped(query[:n], keys, values, union(slots, width), gate[:n], width)
+        assert out.isfinite().all() and not out[4].count_nonzero()
+        slots[1:width] = -1
+        remapped = torch.where(slots >= 0, slots ^ 128, slots)
+        pages = torch.arange(len(keys), device=device) ^ 128
+        other = qsa_sparse_decode_grouped(
+            query[:width], keys[pages], values[pages], union(remapped[:width], width), gate[:width], width
+        )
+        torch.testing.assert_close(out[0], other[0], rtol=0, atol=0)
+        assert not other[1:].count_nonzero()
+
+        table = torch.randperm(40, device=device, dtype=torch.int32).expand(n, -1)
+        probes = queries[:n].clone()
+        probes[-1] = probes[0]
+        query[n - 1] = query[0]
+        gate[n - 1] = gate[0]
+        for target in (2136 + width % 4, 4084, 4760):
+            starts = torch.tensor([target, target + 1 - width], device=device, dtype=torch.int32)
+            lengths = (starts[:, None] + torch.arange(width, device=device, dtype=torch.int32)).flatten()
+            layout = select_decode(probes, cache, table, lengths, lengths // 4, width)
+            shifted = qsa_sparse_decode_grouped(query[:n], keys, values, layout, gate[:n], width)
+            torch.testing.assert_close(shifted[0], shifted[-1], rtol=0, atol=0)
+            tail = target % 4
+            if tail:
+                logical = torch.arange(target - tail, target, device=device)
+                physical = table[0, logical // 128] * 128 + logical % 128
+                tail_values = torch.zeros_like(values)
+                tail_values[physical] = 2048
+                zeros = torch.zeros_like(query[:n])
+                result = qsa_sparse_decode_grouped(zeros, torch.zeros_like(keys), tail_values, layout, zeros, width)
+                expected = 0.5 * 2048 * tail / (2048 + tail)
+                torch.testing.assert_close(result[0], torch.full_like(result[0], expected), rtol=0, atol=0)
+            layout = select_decode(probes, cache, table, lengths, lengths // 4, 1)
+            single = qsa_sparse_decode_grouped(query[:n], keys, values, layout, gate[:n], 1)
+            torch.testing.assert_close(shifted, single, rtol=0, atol=0)
+
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
-def test_qwen4_fp8_moe_ragged_expert_tiles() -> None:
+@pytest.mark.parametrize("hidden_size", [256, 512])
+def test_qwen4_fp8_moe_ragged_expert_tiles(hidden_size: int) -> None:
     from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import (
         fp8_moe_ragged,
         fp8_moe_sqmma,
@@ -483,6 +779,9 @@ def test_qwen4_fp8_moe_ragged_expert_tiles() -> None:
 
     assert supports_moe_sqmma(256, 2048, 512)
     assert not supports_moe_sqmma(256, 4096, 1024)
+    assert not use_moe_sqmma(4096, 256, 2048, 256)
+    assert use_moe_sqmma(1536, 256, 2048, 256)
+    assert not use_moe_sqmma(1544, 256, 2048, 256)
     device = torch.device("musa", 0)
     torch.manual_seed(17)
     for assignments in (2048, 2049):
@@ -506,19 +805,19 @@ def test_qwen4_fp8_moe_ragged_expert_tiles() -> None:
         experts = weights[0].cpu().double() * scales
         return torch.cat([part @ weight.T for part, weight in zip(rows.split(counts), experts, strict=True)])
 
-    compact = quantized(sum(boundary), 256)
-    gate_up = quantized(len(boundary), 512, 256)
-    down = quantized(len(boundary), 256, 256)
+    compact = quantized(sum(boundary), hidden_size)
+    gate_up = quantized(len(boundary), 512, hidden_size)
+    down = quantized(len(boundary), hidden_size, 256)
     expanded = boundary.copy()
     expanded[4] += 1
     for counts in ([0] * len(boundary), boundary, expanded):
         assignments = sum(counts)
         inputs = tuple(torch.cat((part, part[-1:]))[:assignments] for part in compact)
         packed = torch.full((assignments, 512), torch.nan, device=device, dtype=torch.bfloat16)
-        result = packed.new_full((assignments, 256), torch.nan)
+        result = packed.new_full((assignments, hidden_size), torch.nan)
         ids = torch.arange(len(counts), dtype=torch.int32).repeat_interleave(torch.tensor(counts))
         ids = ids.to(device).reshape(-1, 1)
-        hidden = packed.new_zeros((assignments, 256))
+        hidden = packed.new_zeros((assignments, hidden_size))
         if use_moe_sqmma(assignments, *down[0].shape):
             preprocess = torch.ops.xllm_ops.fused_moe_preprocess_fp8_sqmma
             project = fp8_moe_sqmma
@@ -549,6 +848,34 @@ def test_qwen4_fp8_moe_ragged_expert_tiles() -> None:
             graph.replay()
             torch.testing.assert_close(result[:-1], expected[:-1], rtol=0, atol=0)
             assert packed[-1].isnan().all() and result[-1].isnan().all()
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_gdn_state_indices_follow_graph_replay() -> None:
+    from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
+
+    read = torch.tensor([1, 2, 3], device="musa", dtype=torch.int32)
+    write = read.clone()
+    initial = read > 0
+    metadata = GdnMetadata({}, read, write, initial, read.new_tensor([0, 1, 2, 3]), False)
+    warmup = metadata.state_indices(4)
+    assert metadata.state_indices(4) is warmup
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        metadata.reset_step()
+        indices = metadata.state_indices(4)
+        direct = metadata.state_indices(1)
+        conv_slots, accepted = direct.single_step_conv
+    read.copy_(read.new_tensor([2, 0, 1]))
+    write.copy_(write.new_tensor([3, 1, -1]))
+    initial[2] = False
+    graph.replay()
+    assert indices.conv_slots.tolist() == direct.ssm_slots.tolist() == [3, 1, -1]
+    assert conv_slots.tolist() == [3, 1, -1] and accepted.tolist() == [1, 1, 1]
+    assert indices.ssm_read.tolist() == [8, 0, 4]
+    assert indices.ssm_write.tolist() == [12, 4, -4]
+    assert indices.ssm_slots.tolist() == [12, 4, -1]
+    assert indices.valid.tolist() == [True, False, False]
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
@@ -585,6 +912,7 @@ def test_qwen4_gdn_verify_preserves_small_decay_and_slot_ownership() -> None:
     log_decay.zero_()
     state.normal_()
     reads = reads.new_tensor([6, 11])
+    pool = state.index_select(0, reads.new_tensor([0, 6, 11]))
     serial = state.clone()
     tiled = state.clone()
     verify = torch.ops.xllm_ops.qwen4_gdn_spec_verify
@@ -612,6 +940,22 @@ def test_qwen4_gdn_verify_preserves_small_decay_and_slot_ownership() -> None:
     torch.testing.assert_close(state, serial, rtol=0, atol=0)
     torch.testing.assert_close(run(tiled), actual, rtol=0, atol=0)
     torch.testing.assert_close(tiled, serial, rtol=0, atol=0)
+    for step in range(4):
+        decoded = verify(
+            qkv[:, step : step + 1],
+            gate_a[step::4],
+            gate_b[step::4],
+            log_decay,
+            bias,
+            pool,
+            writes,
+            writes,
+            None,
+            1,
+            128**-0.5,
+        )
+        torch.testing.assert_close(decoded, actual[step::4], rtol=0, atol=0)
+        torch.testing.assert_close(pool[1:], serial[4 + step : 12 : 4], rtol=0, atol=0)
     invalid = verify(qkv, gate_a, gate_b, log_decay, bias, state, reads.flip(0), writes, None, 1, 128**-0.5)
     assert invalid.count_nonzero() == 0
     torch.testing.assert_close(state, serial, rtol=0, atol=0)
@@ -649,10 +993,11 @@ def test_qwen4_gdn_verify_preserves_small_decay_and_slot_ownership() -> None:
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_skinny_gemms_and_conv_verify_proj() -> None:
-    from types import SimpleNamespace
+    from dataclasses import replace
 
     from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
     from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config
     from xllm.python_v2.platforms.musa.ops.hyper_connection import HyperConnection
 
     dev = torch.device("musa", 0)
@@ -682,15 +1027,39 @@ def test_skinny_gemms_and_conv_verify_proj() -> None:
             torch.testing.assert_close(result, full[:rows], rtol=0, atol=0)
 
     with torch.no_grad():
-        config = SimpleNamespace(hidden_size=2048, hc_count=4, hc_lowrank=256, rms_norm_eps=1e-6)
+        config = Qwen4Config(2048, 1, 16, 2, 256, 512, 32, ("full_attention",), tp_size=2, fp8=True)
         hc = HyperConnection(config, torch.bfloat16, dev)
         for param in hc.parameters():
             param.normal_(std=0.01)
         streams = normed.repeat(2, 1, 1)
         assert hc(streams)[0].isfinite().all()
-        expected = torch.cat([hc(part)[0] for part in streams.chunk(2)])
+        expected = torch.cat([hc(part, is_decode=True)[0] for part in streams.chunk(2)])
         torch.testing.assert_close(hc(streams, is_decode=True)[0], expected, rtol=0, atol=0)
-        for widths, lengths in (((411, 506), (1947, 2042)), ((441, 8), (1977, 2056))):
+        for sequences, fp8 in ((8, True), (16, True), (32, True), (16, False)):
+            streams = normed.new_empty(sequences * 4, 4, 2048).normal_()
+            decode_config = replace(config, max_seqs_per_batch=sequences, fp8=fp8)
+            decode = HyperConnection(decode_config, torch.bfloat16, dev)
+            verify = HyperConnection(replace(decode_config, num_speculative_tokens=3), torch.bfloat16, dev)
+            decode.load_state_dict(hc.state_dict())
+            verify.load_state_dict(hc.state_dict())
+            expected = torch.cat([decode(part, is_decode=True)[0] for part in streams[:6].chunk(2)])
+            torch.testing.assert_close(verify(streams[:6], is_decode=True)[0], expected, rtol=0, atol=0)
+            parts = [decode(part, is_decode=True) for part in streams.split(4)]
+            for rows in (8, 9, 12, 16, 31, 32, len(streams)):
+                output, inject = verify(streams[:rows], is_decode=True)
+                torch.testing.assert_close(output, torch.cat([p[0] for p in parts])[:rows], rtol=0, atol=0)
+                torch.testing.assert_close(inject, torch.cat([p[1] for p in parts])[:rows], rtol=0, atol=0)
+            combined = verify.combine(streams, *verify(streams, is_decode=True), is_decode=True)
+            chunks = zip(streams.split(4), parts, strict=True)
+            expected = torch.cat([decode.combine(part, *values, is_decode=True) for part, values in chunks])
+            torch.testing.assert_close(combined, expected, rtol=0, atol=0)
+        for widths, lengths in (
+            ((512, 512), (512, 512)),
+            ((411, 506), (1947, 2042)),
+            ((441, 8), (1977, 2056)),
+            ((375, 34, 42), (1911, 2082, 2090)),
+            ((381, 441, 8, 9), (1917, 1977, 2056, 2057)),
+        ):
             streams = normed.new_empty(sum(widths), 4, 2048).normal_()
             slots = torch.arange(sum(widths), device=dev, dtype=torch.int32)
             meta = PagedAttentionMetadata(
@@ -698,7 +1067,7 @@ def test_skinny_gemms_and_conv_verify_proj() -> None:
                 slots,
                 None,
                 slots.new_tensor(lengths),
-                slots.new_tensor([0, widths[0], sum(widths)]),
+                slots.new_tensor(tuple(itertools.accumulate(widths, initial=0))),
                 widths,
                 lengths,
                 max(widths),
@@ -1052,10 +1421,12 @@ def test_qwen4_ple_prefetch_across_chunks(monkeypatch: pytest.MonkeyPatch) -> No
         conv[0].zero_()
         caches = [PleCache(history.clone(), conv.clone()) for _ in range(2)]
         for ids, bounds, reads, writes, valid in (
+            ([], (0, 0), [0], [0], [False]),
+            ([1, 2], (0, 0, 2), [0, 0], [0, 1], [False, False]),
             ([9, 8, cfg.eos_token_id, 6, 5, 4], (0, 3, 4, 6), [2, 1, 2], [3, 4, -1], [False, True, True]),
             ([7, 8, 9, 10, 11, 12], (0, 2, 5, 6), [4, 3, 1], [2, 1, -1], [True, True, False]),
         ):
-            tokens = torch.tensor(ids, device=device)
+            tokens = torch.tensor(ids, dtype=torch.long, device=device)
             streams = torch.randn(len(ids), 4, 2048, dtype=dtype, device=device)
             meta = GdnMetadata(
                 {},
@@ -1071,7 +1442,7 @@ def test_qwen4_ple_prefetch_across_chunks(monkeypatch: pytest.MonkeyPatch) -> No
                 metadata = PleMetadata({0: cache})
                 with set_forward_context(ForwardContext({GdnMetadata: meta, PleMetadata: metadata})):
                     pending = ple.prefetch_prefill(meta, tokens, worker) if prefetch else None
-                    assert (pending is not None) == prefetch
+                    assert (pending is not None) == (prefetch and bool(ids))
                     outputs.append(ple(streams, tokens, pending))
             torch.testing.assert_close(*outputs, rtol=0, atol=0)
             torch.testing.assert_close(caches[0].tokens, caches[1].tokens)
@@ -1153,7 +1524,7 @@ def _check_qwen4_moe_tp(device: torch.device, rank: int, world_size: int, fp8: b
             for name, axis in (("gate_proj", 0), ("up_proj", 0), ("down_proj", 1)):
                 expected = getattr(full.shared_expert, name).weight.chunk(world_size, axis)[rank]
                 torch.testing.assert_close(getattr(shard.shared_expert, name).weight, expected, rtol=0, atol=0)
-        for rows, prefill in ((32, True), (4, False)):
+        for rows, prefill in ((32, True), (4, False), (16, False)):
             slots = torch.arange(rows, dtype=torch.int32, device=device)
             meta = PagedAttentionMetadata(
                 {},
@@ -1170,11 +1541,54 @@ def _check_qwen4_moe_tp(device: torch.device, rank: int, world_size: int, fp8: b
             with set_forward_context(ForwardContext({PagedAttentionMetadata: meta})):
                 expected = full(hidden[:rows]).float()
                 total = shard._forward_local(hidden[:rows]).float()
+                if not prefill and rows == 16:
+                    parts = [shard._forward_local(part) for part in hidden[:rows].split(4)]
+                    torch.testing.assert_close(total, torch.cat(parts).float(), rtol=0, atol=0)
                 dist.all_reduce(total)
                 actual = shard(hidden[:rows]).float()
             for result in (total, actual):
                 error = (result - expected).norm() / expected.norm()
                 assert error < 0.01, (world_size, fp8, branch, rows, error.item())
+
+
+@torch.no_grad()
+def _check_qwen4_ple_tp(device: torch.device, rank: int, world_size: int, fp8: bool) -> None:
+    from dataclasses import replace
+
+    from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config
+    from xllm.python_v2.platforms.musa.ops.ple import PLE
+
+    cfg = Qwen4Config(
+        512, 1, 4, 4, 256, 512, 32, ("full_attention",), split_ngram_parts=3, instance_role="DECODE", fp8=fp8
+    )
+    dtype = torch.bfloat16
+    weights = {
+        "layer_multipliers": torch.tensor([3, 5, 7]),
+        "ngram_heads_vocab_sizes": torch.full((16,), 31),
+        "ngram_heads_offsets": torch.arange(16) * 31,
+        "ngram_embedding.weight_scale": torch.tensor(0.125),
+    }
+    table = torch.randn(504, 128, generator=torch.Generator().manual_seed(317))
+    for index, part in enumerate(table.chunk(3)):
+        weights[f"ngram_embedding.shard_{index}.weight"] = part.to(torch.float8_e4m3fn if fp8 else dtype)
+    reference = PLE(cfg, 0, dtype, device)
+    parallel = PLE(replace(cfg, tp_rank=rank, tp_size=world_size), 0, dtype, device)
+    for layer in (reference, parallel):
+        layer.load_table(weights.__getitem__)
+    assert parallel.table.is_pinned() and parallel.table.size(0) == 16 * 31 // world_size
+    sequences = torch.tensor([[7, cfg.eos_token_id, 13, 2, 3, 4], [5, 9, 10, 11, cfg.eos_token_id, 12]])
+    expected = torch.empty(8, cfg.ple_embed_dim, dtype=dtype)
+    reference._gather_embedding(sequences, expected)
+    windows = sequences.unfold(1, cfg.ngram_size, 1).reshape(-1, cfg.ngram_size)
+    actual = parallel._tp_embedding(windows.to(device))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    history = torch.zeros(2, 4, 2, dtype=torch.long, device=device)
+    history[1, 2].copy_(sequences[0, :2])
+    history[0, 1].copy_(sequences[1, :2])
+    reads = torch.tensor([6, 1], dtype=torch.int32, device=device)
+    tokens = sequences[:, 2:].flatten().to(device=device, dtype=torch.int32)
+    verified = parallel._tp_embedding(tokens, checkpoint=(history, reads))
+    torch.testing.assert_close(verified.cpu(), expected, rtol=0, atol=0)
 
 
 def _qwen4_tp_hc_worker(rank: int, world_size: int, port: int) -> None:
@@ -1255,6 +1669,7 @@ def _qwen4_tp_hc_worker(rank: int, world_size: int, port: int) -> None:
                         torch.testing.assert_close(tokens, expected.argmax(-1))
         stream.synchronize()
         for fp8 in (False, True):
+            _check_qwen4_ple_tp(device, rank, world_size, fp8)
             _check_qwen4_moe_tp(device, rank, world_size, fp8)
         dist.barrier()
     finally:
@@ -1271,25 +1686,56 @@ def test_qwen4_tp_hc_graph_replay_and_moe_reduction() -> None:
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+@pytest.mark.parametrize("counts", [(0, 1, 15, 16, 0, 17, 0, 15), (64, 0, 0, 0, 48, 17, 0, 7)])
+def test_qwen4_bf16_decode_expert_tiles(counts: tuple[int, ...]) -> None:
+    from mate.gemm import ragged_m_moe_gemm_16bit
+
+    from xllm.python_v2.platforms.musa.ops.tilelang.qwen4_moe import bf16_expert_gemm
+
+    torch.manual_seed(47)
+    routing = torch.tensor(counts, dtype=torch.int32, device="musa")
+    ends = routing.cumsum(0, dtype=torch.int32)
+    for depth, width in ((256, 2048), (2048, 512)):
+        inputs = torch.randn(sum(counts), depth, dtype=torch.bfloat16, device="musa")
+        weight = inputs.new_empty(len(counts), width, depth).normal_(std=0.02)
+        reference = inputs.new_empty(len(inputs), width)
+        ragged_m_moe_gemm_16bit(inputs, weight, routing, reference, gemm_mode="per_expert")
+        actual = torch.full_like(reference, torch.nan)
+        bf16_expert_gemm(inputs, weight, ends, actual)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_qwen4_moe_bf16_topk_and_assignment_order() -> None:
     torch.manual_seed(1234)
     decode = torch.ops.xllm_ops.qwen4_moe_decode_fused
     gemv = torch.ops.xllm_ops.qwen4_moe_gemv
-    hidden = torch.randn(64, 256, dtype=torch.bfloat16, device="musa")
-    for experts in (17, 256):
-        gate_up = torch.randn(experts, 256, 256, dtype=torch.bfloat16, device="musa") * 0.02
-        down = torch.randn(experts, 256, 128, dtype=torch.bfloat16, device="musa") * 0.02
-        logits = torch.randn(8, experts, dtype=torch.bfloat16)
+    for experts, width, intermediate in ((17, 2048, 256), (256, 256, 128)):
+        hidden = torch.randn(64, width, dtype=torch.bfloat16, device="musa")
+        gate_up = torch.randn(experts, 2 * intermediate, width, dtype=torch.bfloat16, device="musa") * 0.02
+        down = torch.randn(experts, width, intermediate, dtype=torch.bfloat16, device="musa") * 0.02
+        logits = torch.randn(64, experts, dtype=torch.bfloat16)
         logits[0, ::2] = -0.0
         logits[0, 1::2] = 0.0
         logits[1].copy_(-logits[1].abs())
         logits[2, ::2] = 4.0
         logits = logits.to("musa")
-        for rows in (1, 8):
+        for rows in (1, 7, 8, 9, 15, 16, 17, 63, 64):
             result = decode(hidden[:rows], logits[:rows], gate_up, None, down, None)
-            reference = decode(hidden[:rows], logits[:rows].float(), gate_up, None, down, None)
+            reference = torch.cat(
+                [
+                    decode(x, scores.float(), gate_up, None, down, None)
+                    for x, scores in zip(hidden[:rows].split(1), logits[:rows].split(1), strict=True)
+                ]
+            )
             assert torch.isfinite(result).all()
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+    merged = torch.cat((hidden, hidden.roll(1, 0), logits, hidden[:, :8]), dim=1)
+    router, gate, activated = torch.ops.xllm_ops.qwen4_moe_split_prefill(merged, 256, 256)
+    expected = (*torch.ops.xllm_ops.moe_fused_topk(router, 8, True, "softmax"), gate, activated)
+    actual = torch.ops.xllm_ops.qwen4_moe_split_and_topk(merged, 256)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     ids = torch.randint(0, 16, (64, 8), dtype=torch.int32, device="musa")
     weights = torch.rand(64, 8, dtype=torch.float32, device="musa")
@@ -2028,9 +2474,49 @@ def test_qwen38_fp8_quant_block_gemm_and_native_gdn_prefill() -> None:
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
-def test_musa_gdn_prefill_empty_seq_and_forced_varlen() -> None:
-    import subprocess
-    import sys
+def test_qwen4_gdn_packed_tail_matches_single_request() -> None:
+    # Appending even two zero gates to the final request can change its
+    # recurrent state while leaving the visible prefill output identical.
+    device = torch.device("musa", 0)
+    rng = torch.Generator().manual_seed(127)
+    length, hq, hv, dim = 31, 16, 32, 128
+    q = torch.nn.functional.normalize(torch.randn(length, hq, dim, generator=rng), dim=-1)
+    k = torch.nn.functional.normalize(torch.randn(length, hq, dim, generator=rng), dim=-1)
+    v = torch.randn(length, hv, dim, generator=rng)
+    g = -torch.rand(length, hv, generator=rng) * 0.3
+    beta = torch.rand(length, hv, generator=rng)
+    initial = torch.randn(1, hv, dim, dim, generator=rng)
+    inputs = (q.bfloat16(), k.bfloat16(), v.bfloat16(), g, beta, initial)
+
+    def prefill(batch: int) -> tuple[torch.Tensor, torch.Tensor]:
+        offsets = [i * length for i in range(batch + 1)]
+        cu = torch.tensor(offsets, dtype=torch.int32, device=device)
+        packed = [torch.cat([x] * batch).to(device) for x in inputs]
+        return torch.ops.xllm_ops.musa_gdn_prefill(*packed, None, cu, offsets, True, None)
+
+    output, state = prefill(1)
+    for batch in (2, 3):
+        actual, final = prefill(batch)
+        torch.testing.assert_close(actual, torch.cat([output] * batch), rtol=0, atol=0)
+        torch.testing.assert_close(final, torch.cat([state] * batch), rtol=0, atol=0)
+
+
+def _gdn_prefill_inputs(
+    tokens: int, key_heads: int, value_heads: int, dim: int, device: torch.device
+) -> tuple[torch.Tensor, ...]:
+    query = torch.randn(tokens, key_heads, dim, dtype=torch.bfloat16, device=device)
+    key = torch.randn_like(query)
+    query = query / (query.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+    key = key / (key.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
+    value = torch.randn(tokens, value_heads, dim, dtype=torch.bfloat16, device=device) * 0.2
+    gate = -torch.rand(tokens, value_heads, dtype=torch.float32, device=device) * 0.1
+    beta = torch.rand(tokens, value_heads, dtype=torch.float32, device=device) * 0.2
+    return query, key, value, gate, beta
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_musa_gdn_prefill_empty_seq_and_packed_varlen() -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import chunk_gated_delta_rule
 
     dev = torch.device("musa", 0)
     torch.manual_seed(4321)
@@ -2118,34 +2604,15 @@ def test_musa_gdn_prefill_empty_seq_and_forced_varlen() -> None:
     assert torch.all(dirty2[1] == 0.0)
     assert torch.all(init2[1] == 7.0)
 
-    # 2) Forced varlen in an isolated subprocess (env read once per process).
-    child = """
-import torch, torch_musa, xllm_export
-from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import chunk_gated_delta_rule
-
-dev = torch.device("musa", 0)
-torch.manual_seed(99)
-tokens, hq, hv, d = 96, 4, 12, 128
-q = torch.randn(tokens, hq, d, dtype=torch.bfloat16, device=dev)
-k = torch.randn(tokens, hq, d, dtype=torch.bfloat16, device=dev)
-q = q / (q.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
-k = k / (k.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
-v = torch.randn(tokens, hv, d, dtype=torch.bfloat16, device=dev) * 0.2
-g = -torch.rand(tokens, hv, dtype=torch.float32, device=dev) * 0.1
-beta = torch.rand(tokens, hv, dtype=torch.float32, device=dev) * 0.2
-cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
-cu_host = [0, tokens]
-out, final = torch.ops.xllm_ops.musa_gdn_prefill(q, k, v, g, beta, None, None, cu, cu_host, True, None)
-zero_state = torch.zeros((1, hv, d, d), dtype=torch.float32, device=dev)
-ref_out, ref_final = chunk_gated_delta_rule(q, k, v, g, beta, zero_state, cu, qk_normalized=True)
-assert torch.isfinite(out).all() and torch.isfinite(final).all()
-torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
-torch.testing.assert_close(final, ref_final.float(), rtol=2e-2, atol=2e-2)
-"""
-    env = os.environ.copy()
-    env["XLLM_MATE_GDN_PREFILL_VARLEN"] = "1"
-    proc = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True, text=True)
-    assert proc.returncode == 0, f"Forced varlen failed: stdout={proc.stdout}\nstderr={proc.stderr}"
+    boundaries = [0, 31, 96]
+    inputs = _gdn_prefill_inputs(boundaries[-1], hq, hv, d, dev)
+    offsets = torch.tensor(boundaries, dtype=torch.int32, device=dev)
+    out, final = torch.ops.xllm_ops.musa_gdn_prefill(*inputs, None, None, offsets, boundaries, True, None)
+    zero_state = torch.zeros((2, hv, d, d), dtype=torch.float32, device=dev)
+    ref_out, ref_final = chunk_gated_delta_rule(*inputs, zero_state, offsets, qk_normalized=True)
+    assert torch.isfinite(out).all() and torch.isfinite(final).all()
+    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(final, ref_final.float(), rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
@@ -2165,47 +2632,32 @@ def test_musa_gdn_prefill_determinism_kkt_disabled_and_gemma_norm_floor() -> Non
     for cu_host in ([0, 96], [0, 64, 160]):
         total = cu_host[-1]
         num_seqs = len(cu_host) - 1
-        q = torch.randn(total, hq, d, dtype=torch.bfloat16, device=dev)
-        k = torch.randn(total, hq, d, dtype=torch.bfloat16, device=dev)
-        q = q / (q.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
-        k = k / (k.float().norm(dim=-1, keepdim=True) + 1e-6).to(torch.bfloat16)
-        v = torch.randn(total, hv, d, dtype=torch.bfloat16, device=dev) * 0.2
-        g = -torch.rand(total, hv, dtype=torch.float32, device=dev) * 0.1
-        beta = torch.rand(total, hv, dtype=torch.float32, device=dev) * 0.2
+        inputs = _gdn_prefill_inputs(total, hq, hv, d, dev)
         cu = torch.tensor(cu_host, dtype=torch.int32, device=dev)
         init_state = torch.randn((num_seqs, hv, d, d), dtype=torch.float32, device=dev) * 0.05
         valid = torch.ones((num_seqs,), dtype=torch.bool, device=dev)
 
         first_out, first_final = torch.ops.xllm_ops.musa_gdn_prefill(
-            q, k, v, g, beta, init_state, valid, cu, cu_host, True, None
+            *inputs, init_state, valid, cu, cu_host, True, None
         )
         if num_seqs > 1:
             start = cu_host[-2]
             tail = slice(start, total)
             boundaries = [0, total - start]
+            tail_inputs = [tensor[tail] for tensor in inputs]
             tail_out, tail_final = torch.ops.xllm_ops.musa_gdn_prefill(
-                q[tail],
-                k[tail],
-                v[tail],
-                g[tail],
-                beta[tail],
-                init_state[-1:],
-                valid[-1:],
-                cu.new_tensor(boundaries),
-                boundaries,
-                True,
-                None,
+                *tail_inputs, init_state[-1:], valid[-1:], cu.new_tensor(boundaries), boundaries, True, None
             )
             torch.testing.assert_close(first_out[tail], tail_out, rtol=0, atol=0)
             torch.testing.assert_close(first_final[-1:], tail_final, rtol=0, atol=0)
         for _ in range(9):
             rep_out, rep_final = torch.ops.xllm_ops.musa_gdn_prefill(
-                q, k, v, g, beta, init_state, valid, cu, cu_host, True, None
+                *inputs, init_state, valid, cu, cu_host, True, None
             )
             torch.testing.assert_close(rep_out, first_out, rtol=0, atol=0)
             torch.testing.assert_close(rep_final, first_final, rtol=0, atol=0)
 
-        ref_out, ref_final = chunk_gated_delta_rule(q, k, v, g, beta, init_state, cu, qk_normalized=True)
+        ref_out, ref_final = chunk_gated_delta_rule(*inputs, init_state, cu, qk_normalized=True)
         torch.testing.assert_close(first_out, ref_out, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(first_final, ref_final.float(), rtol=2e-2, atol=2e-2)
 
@@ -2342,6 +2794,47 @@ assert b"mp_22" not in data, "Unexpected mp_22 marker in compiled Gemma RMSNorm 
         text=True,
     )
     assert proc.returncode == 0, f"Offline MP31 compile failed: stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
+def test_musa_gdn_prefill_state_handoff_with_concurrent_launches() -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import _prefill_kernel
+
+    dev = torch.device("musa", 0)
+    tokens = 12288
+    q = torch.zeros(1, tokens, 16, 128, dtype=torch.bfloat16, device=dev)
+    q[..., 0] = 1
+    k = q.clone()
+    v = torch.zeros(1, tokens, 32, 128, dtype=q.dtype, device=dev)
+    v[:, 64:] = 16
+    g = torch.zeros(1, tokens, 32, dtype=torch.float32, device=dev)
+    beta = torch.ones_like(g)
+    initial = torch.zeros(1, 32, 128, 128, dtype=torch.float32, device=dev)
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=dev)
+
+    # Unit keys, beta=1 and no decay replace the state with V at each
+    # token. Reading chunk 0's state in chunk 2 doubles the expected output.
+    # The inverse of the unit lower triangle is the first difference.
+    tile = torch.eye(64, device=dev) - torch.diag(torch.ones(63, device=dev), diagonal=-1)
+    a = tile.bfloat16().view(1, 1, 64, 1, 64).expand(1, tokens // 64, 64, 32, 64).reshape(1, tokens, 32, 64)
+    output = torch.empty_like(v)
+    final = torch.empty_like(initial)
+    kernel = _prefill_kernel(32, 16, 128, 128, q.dtype, g.dtype, initial.dtype)
+    other = torch.musa.Stream(device=dev)
+    samples = []
+    with torch.musa.stream(other):
+        scratch = torch.empty_like(v)
+    torch.musa.synchronize()
+    for _ in range(32):
+        kernel(q, k, v, a, g, beta, initial, cu, output, final, cu, cu)
+        with torch.musa.stream(other):
+            for value in range(24):
+                scratch.fill_(value)
+        samples.append(output[0, 128].clone())
+        torch.musa.current_stream().synchronize()
+    other.synchronize()
+    actual = torch.stack(samples)
+    torch.testing.assert_close(actual, torch.full_like(actual, 16 / math.sqrt(128)), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
@@ -2786,6 +3279,9 @@ def test_gdn_verify_swap_hazard_bounds_and_aot_recipes() -> None:
         qwen4.update_persistent(persistent, batch, conflict)
     with pytest.raises(ValueError, match="conflict-free"):
         qwen4.build(batch, conflict)
+    with pytest.raises(ValueError, match="conflict-free"):
+        qwen4.build(batch, _view(swap_r, duplicates))
+    assert not qwen4.build(batch, swap_meta).allow_inplace_verify
     disjoint_meta = replace(
         swap_meta,
         linear_state_read_indices=torch.tensor([3, 4, 0, 0], dtype=torch.int32, device=device),
@@ -2972,6 +3468,7 @@ def test_tp2_ipc_ops_validation() -> None:
 @pytest.mark.skipif(not _has_musa(), reason="MUSA device required")
 def test_fp8_draft_lm_head() -> None:
     from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead
+    from xllm.python_v2.platforms.musa.ops.tilelang.fp8 import quantize_fp8
 
     torch.manual_seed(123)
     device = torch.device("musa")
@@ -2984,11 +3481,23 @@ def test_fp8_draft_lm_head() -> None:
     assert draft_head.greedy_tokens(empty_h).shape == (0,)
 
     hidden = torch.randn(32, hidden_dim, dtype=torch.bfloat16, device=device)
-    ref_logits = torch.nn.functional.linear(hidden, weight)
     draft_tokens = draft_head.greedy_tokens(hidden)
     assert draft_tokens.shape == (32,)
     assert draft_tokens.dtype == torch.int64
-    draft_match = (draft_tokens == ref_logits.argmax(dim=-1)).float().mean().item()
+    quantized, scales = quantize_fp8(hidden)
+    inputs = quantized.float().unflatten(1, (-1, 128)) * scales.unsqueeze(-1)
+    blocks = draft_head.weight_fp8.float().view(local_vocab // 128, 128, hidden_dim // 128, 128)
+    dequantized = blocks * draft_head.weight_scale[:, None, :, None]
+    logits = inputs.flatten(1).cpu() @ dequantized.reshape_as(weight).cpu().t()
+    torch.testing.assert_close(draft_tokens.cpu(), logits.bfloat16().argmax(dim=-1))
+
+    batches = 64
+    matches = [draft_tokens == torch.nn.functional.linear(hidden, weight).argmax(dim=-1)]
+    for _ in range(batches - 1):
+        sample = torch.randn_like(hidden)
+        expected = torch.nn.functional.linear(sample, weight).argmax(dim=-1)
+        matches.append(draft_head.greedy_tokens(sample) == expected)
+    draft_match = torch.stack(matches).float().mean().item()
     assert draft_match >= 0.9, f"FP8 draft LM head greedy match rate too low: {draft_match}"
 
     global_ids = torch.arange(local_vocab, dtype=torch.int64, device=device) * 3 + 5

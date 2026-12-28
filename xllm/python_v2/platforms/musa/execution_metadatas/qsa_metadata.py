@@ -10,6 +10,9 @@ from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata 
 from xllm.python_v2.platforms.musa.ops.cache import Qwen4LayerCache
 from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
+QSA_PREFILL_MAX_ROWS = 512
+_MATE_DIRECT_MIN_ROWS = 7
+
 
 @dataclass(frozen=True, slots=True)
 class PackedQsaRows:
@@ -110,6 +113,19 @@ class QsaPrefillPlan:
                 )
             start = end
         flush_packed()
+        if (
+            len(sparse) > 1
+            and not packed
+            and not paged
+            and start <= QSA_PREFILL_MAX_ROWS
+            and min(widths) >= _MATE_DIRECT_MIN_ROWS
+            and attention.caches
+            and next(iter(attention.caches.values()))[0].size(2) == 1
+        ):
+            row_lengths = torch.cat([part.lengths for part in sparse])
+            tables = torch.cat([part.table for part in sparse])
+            complete = torch.cat([part.complete for part in sparse])
+            sparse = [SparseQsaRows(slice(0, start), tables, row_lengths, complete)]
         return cls(budget, tuple(packed), tuple(paged), tuple(sparse))
 
 
@@ -126,14 +142,14 @@ class QsaMetadata:
     mixed_decode: bool = False
     dense_mask: torch.Tensor | None = None
     dense_lengths: torch.Tensor | None = None
-    sparse_slots: torch.Tensor | None = None
+    group_positions: torch.Tensor | None = None
 
     def prepare_mixed_decode(self, attention: PagedAttentionMetadata, budget: int) -> None:
         lengths = attention.kv_seq_lens
-        dense = lengths <= budget
-        self.dense_lengths = torch.where(dense, lengths, 0)
-        self.dense_mask = dense[:, None].expand(-1, attention.max_query_len).reshape(-1)
-        self.sparse_slots = attention.slot_mapping.masked_fill(self.dense_mask, -1)
+        width = attention.max_query_len
+        offsets = torch.arange(1 - width, 1, device=lengths.device, dtype=lengths.dtype)
+        self.dense_lengths = torch.where(lengths - width < budget, lengths, 0)
+        self.dense_mask = (lengths[:, None] + offsets <= budget).reshape(-1)
 
     @staticmethod
     def mixed_slices(first_width: int, dense_request: int) -> tuple[slice, slice]:
@@ -190,6 +206,7 @@ class QsaMetadataBuilder:
         self._ratio = int(config.get("indexer_compress_ratio", 4))
         self._is_draft = bool(config.get("is_draft_engine", False))
         self._index: dict[int, torch.Tensor] | None = None
+        self._group_positions: torch.Tensor | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, object]) -> QsaMetadataBuilder:
@@ -212,11 +229,19 @@ class QsaMetadataBuilder:
                 raise ValueError("Qwen4 QSA index cache requires contiguous BF16 [pages, page_size, 1, index_dim]")
             index_caches[layer] = index
         self._index = index_caches
+        self._group_positions = None
+        if index_caches and self._ratio == 4:
+            index = next(iter(index_caches.values()))
+            if index.device.type == "musa" and index.size(1) % self._ratio == 0:
+                groups = index.size(0) * index.size(1) // self._ratio
+                self._group_positions = index.new_zeros((groups, 3), dtype=torch.int32)
 
     def build(self, input_batch: InputBatch, metadata: object | None) -> QsaMetadata:
         if self._index is None:
             raise RuntimeError("QSA index caches must be bound before execution")
-        return QsaMetadata(self._index, self._ratio, may_share_request=self._is_draft)
+        return QsaMetadata(
+            self._index, self._ratio, may_share_request=self._is_draft, group_positions=self._group_positions
+        )
 
     allocate_persistent = build
 

@@ -26,7 +26,6 @@ limitations under the License.
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/kernels/param.h"
-#include "core/util/env_var.h"
 
 namespace xllm {
 namespace kernel {
@@ -516,34 +515,6 @@ torch::Tensor unpack_time_dim_4d(const torch::Tensor& packed,
 bool mate_kkt_enabled() {
   static const bool enabled = [] {
     const char* env = std::getenv("XLLM_MATE_KKT");
-    if (env == nullptr) {
-      return true;
-    }
-    return env[0] != '0';
-  }();
-  return enabled;
-}
-
-bool mate_gdn_strided_abi_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MATE_GDN_DISABLE_STRIDED_ABI");
-    return env == nullptr || env[0] != '1';
-  }();
-  return enabled;
-}
-
-bool mate_gdn_kkt_cu_alias_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MATE_GDN_DISABLE_KKT_CU_ALIAS");
-    return env == nullptr || env[0] != '1';
-  }();
-  return enabled;
-}
-
-bool mate_gdn_c1_partial_kkt_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MATE_GDN_C1_PARTIAL_KKT");
-    // The fixed KKT kernel masks a partial final chunk.
     return env == nullptr || env[0] != '0';
   }();
   return enabled;
@@ -754,8 +725,7 @@ torch::Tensor kkt_solve(
     bool use_strided_abi = false) {
   const bool is_varlen = cu_seqlens.has_value() && cu_seqlens->defined();
   const bool c1_partial_kkt_candidate =
-      is_varlen && mate_gdn_c1_partial_kkt_enabled() && key.size(0) == 1 &&
-      cu_seqlens->size(0) == 2;
+      is_varlen && key.size(0) == 1 && cu_seqlens->size(0) == 2;
   // Fall back when only the varlen module is available.
   const bool use_c1_partial_kkt =
       c1_partial_kkt_candidate &&
@@ -765,37 +735,27 @@ torch::Tensor kkt_solve(
                                                    /*is_varlen=*/false,
                                                    use_strided_abi));
   const bool use_varlen_kkt = is_varlen && !use_c1_partial_kkt;
-  if (mate_kkt_enabled()) {
-    const std::string uri = get_mate_kkt_solve_uri(key.size(2),
-                                                   beta.size(2),
-                                                   key.scalar_type(),
-                                                   use_varlen_kkt,
-                                                   use_strided_abi);
-    if (mate_module_available(uri)) {
-      if (ensure_tilelang_loader()) {
-        if (is_varlen) {
-          if (use_c1_partial_kkt) {
-            return kkt_solve_mate_ffi(
-                key, beta, chunk_size, use_strided_abi, output);
-          }
-          const auto& kkt_cu =
-              kkt_cu_seqlens.has_value() && kkt_cu_seqlens->defined()
-                  ? *kkt_cu_seqlens
-                  : *cu_seqlens;
-          return kkt_solve_mate_ffi_varlen(
-              key, beta, kkt_cu, chunk_size, use_strided_abi, output);
-        }
-        return kkt_solve_mate_ffi(
-            key, beta, chunk_size, use_strided_abi, output);
-      }
-      LOG_FIRST_N(WARNING, 1)
-          << "[MateKktSolve] TileLang MUSA module loader unavailable; "
-             "falling back to torch KKT";
-    } else {
-      LOG_FIRST_N(WARNING, 1)
-          << "[MateKktSolve] module not found for uri=" << uri
-          << " under FLASHINFER_OPS_PATH; falling back to torch KKT";
-    }
+  const std::string uri = get_mate_kkt_solve_uri(key.size(2),
+                                                 beta.size(2),
+                                                 key.scalar_type(),
+                                                 use_varlen_kkt,
+                                                 use_strided_abi);
+  if (!mate_module_available(uri)) {
+    LOG_FIRST_N(WARNING, 1)
+        << "[MateKktSolve] module not found for uri=" << uri
+        << " under FLASHINFER_OPS_PATH; falling back to torch KKT";
+  } else if (!ensure_tilelang_loader()) {
+    LOG_FIRST_N(WARNING, 1)
+        << "[MateKktSolve] TileLang MUSA module loader unavailable; "
+           "falling back to torch KKT";
+  } else if (use_varlen_kkt) {
+    const auto& kkt_cu = kkt_cu_seqlens.has_value() && kkt_cu_seqlens->defined()
+                             ? *kkt_cu_seqlens
+                             : *cu_seqlens;
+    return kkt_solve_mate_ffi_varlen(
+        key, beta, kkt_cu, chunk_size, use_strided_abi, output);
+  } else {
+    return kkt_solve_mate_ffi(key, beta, chunk_size, use_strided_abi, output);
   }
   CHECK(!is_varlen)
       << "torch KKT fallback does not support varlen cu_seqlens; "
@@ -870,38 +830,6 @@ std::string get_mate_gdn_prefill_full_varlen_strided_mask_uri(
   return oss.str();
 }
 
-bool mate_gdn_force_simple_kernel() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MATE_GDN_PREFILL_SIMPLE");
-    return env != nullptr && env[0] == '1';
-  }();
-  return enabled;
-}
-
-bool mate_gdn_force_varlen_kernel() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MATE_GDN_PREFILL_VARLEN");
-    return env != nullptr && env[0] == '1';
-  }();
-  return enabled;
-}
-
-bool mate_gdn_unpadded_c1_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MATE_GDN_UNPADDED_C1");
-    return env == nullptr || env[0] != '0';
-  }();
-  return enabled;
-}
-
-bool mate_gdn_c1_partial_fixed_enabled() {
-  static const bool enabled = [] {
-    const char* env = std::getenv("XLLM_MATE_GDN_C1_PARTIAL_FIXED");
-    return env == nullptr || env[0] != '0';
-  }();
-  return enabled;
-}
-
 // Use packed varlen when padding exceeds this fraction.
 constexpr double kMateGdnPaddedWasteThreshold = 0.05;
 
@@ -924,9 +852,6 @@ bool mate_gdn_needs_varlen_packing(
     const musa::MateGatedDeltaRulePrefillParams& params,
     int64_t input_batch,
     int64_t input_seq_len) {
-  if (mate_gdn_force_varlen_kernel()) {
-    return true;
-  }
   if (params.cu_seqlens_host.has_value() && !params.cu_seqlens_host->empty()) {
     const auto& cu = *params.cu_seqlens_host;
     if (cu.size() < 2) {
@@ -1062,25 +987,20 @@ MateGdnPrefillLaunch select_mate_gdn_prefill_launch(
   const bool strided_input_supported = params.q.stride(-1) == 1 &&
                                        params.k.stride(-1) == 1 &&
                                        params.v.stride(-1) == 1;
-  const bool allow_strided_abi =
-      mate_gdn_strided_abi_enabled() && strided_input_supported;
   const bool strided_varlen_available =
-      mate_kkt_enabled() && !mate_gdn_force_simple_kernel() &&
-      allow_strided_abi && mate_module_available(full_varlen_strided_uri) &&
+      mate_kkt_enabled() && strided_input_supported &&
+      mate_module_available(full_varlen_strided_uri) &&
       mate_module_available(uris.kkt_varlen_strided);
   const bool legacy_varlen_available = mate_kkt_enabled() &&
-                                       !mate_gdn_force_simple_kernel() &&
                                        mate_module_available(full_varlen_uri) &&
                                        mate_module_available(uris.kkt_varlen);
   const bool varlen_available =
       strided_varlen_available || legacy_varlen_available;
   const bool strided_padded_available =
-      !mate_gdn_force_simple_kernel() && allow_strided_abi &&
-      mate_module_available(full_strided_uri) &&
+      strided_input_supported && mate_module_available(full_strided_uri) &&
       mate_module_available(uris.kkt_strided);
-  const bool legacy_padded_available = !mate_gdn_force_simple_kernel() &&
-                                       mate_module_available(full_uri) &&
-                                       mate_module_available(uris.kkt);
+  const bool legacy_padded_available =
+      mate_module_available(full_uri) && mate_module_available(uris.kkt);
 
   int64_t inferred_num_seqs = input_batch;
   if (params.cu_seqlens_host.has_value() && !params.cu_seqlens_host->empty()) {
@@ -1091,15 +1011,14 @@ MateGdnPrefillLaunch select_mate_gdn_prefill_launch(
   }
   const bool needs_varlen_packing =
       mate_gdn_needs_varlen_packing(params, input_batch, input_seq_len);
+  const bool partial_single = input_batch == 1 && inferred_num_seqs == 1 &&
+                              input_seq_len > 0 &&
+                              input_seq_len % kGdnChunkSize != 0;
   const bool use_c1_partial_fixed =
-      mate_gdn_c1_partial_fixed_enabled() && input_batch == 1 &&
-      !needs_varlen_packing && inferred_num_seqs == 1 && input_seq_len > 0 &&
-      input_seq_len % kGdnChunkSize != 0 &&
+      partial_single && !needs_varlen_packing &&
       (strided_padded_available || legacy_padded_available);
   const bool use_unpadded_c1_varlen =
-      !use_c1_partial_fixed && mate_gdn_unpadded_c1_enabled() &&
-      input_batch == 1 && inferred_num_seqs == 1 && input_seq_len > 0 &&
-      input_seq_len % kGdnChunkSize != 0 && varlen_available;
+      partial_single && !use_c1_partial_fixed && varlen_available;
   const bool can_padded_direct_buffers =
       (strided_padded_available || legacy_padded_available) &&
       input_batch == 1 && inferred_num_seqs == 1 &&
@@ -1302,11 +1221,12 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
   CHECK_EQ(head_k_dim, 128)
       << "mate GDN prefill currently requires head_k_dim == 128, got "
       << head_k_dim;
-  // Register the TileLang loader before resolving FFI functions.
-  ensure_tilelang_loader();
-
   const MateGdnPrefillLaunch launch = select_mate_gdn_prefill_launch(
       params, input_batch, input_seq_len, num_q_heads, num_v_heads);
+  CHECK(launch.use_full_varlen || launch.use_full_padded ||
+        mate_module_available(launch.uri))
+      << "Unsupported MUSA GDN prefill configuration: " << launch.uri;
+  ensure_tilelang_loader();
   const bool use_c1_partial_fixed = launch.use_c1_partial_fixed;
   const bool use_unpadded_c1_varlen = launch.use_unpadded_c1_varlen;
   const bool use_full_varlen = launch.use_full_varlen;
@@ -1386,8 +1306,11 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     }
 
     const int64_t packed_seq_len = query.size(1);
+    // Varlen KKT and recurrence mask partial chunks. Extending the last
+    // sequence with zero gates changes its FP32 decay scan and therefore
+    // the state consumed by the first decode step.
     const bool skip_chunk_padding =
-        use_unpadded_c1_varlen && num_seqs == 1 && !need_unpack;
+        num_seqs > 1 || (use_unpadded_c1_varlen && !need_unpack);
     const int64_t pad_size =
         skip_chunk_padding ? 0 : chunk_pad_size(packed_seq_len, kGdnChunkSize);
     if (pad_size > 0) {
@@ -1439,8 +1362,7 @@ std::pair<torch::Tensor, torch::Tensor> mate_gated_delta_rule_prefill(
     }();
 
     torch::Tensor kkt_cu_seqlens;
-    if (mate_gdn_kkt_cu_alias_enabled() && !need_unpack && pad_size == 0 &&
-        !params.use_fixed_token_capacity) {
+    if (!need_unpack && pad_size == 0 && !params.use_fixed_token_capacity) {
       // With no pack/pad mutation, live cu_seqlens already ends at
       // num_tokens. KKT only reads the tensor, so alias it instead of doing a
       // redundant device clone and endpoint fill on every GDN layer.
@@ -1964,13 +1886,8 @@ torch::Tensor causal_conv1d_prefill(const torch::Tensor& x,
         is_torch_device(has_initial_state.device()))
       << "causal_conv1d_prefill requires device has_initial_state";
 
-  static const bool use_token_major = [] {
-    const char* env = std::getenv("XLLM_TOKEN_MAJOR_PREFILL_CONV");
-    return env == nullptr || std::string(env) != "0";
-  }();
   // Each sequence owns a disjoint output and cache-state row.
-  if (use_token_major && x.is_contiguous() && weight.dim() == 2 &&
-      weight.size(1) == 4) {
+  if (x.is_contiguous() && weight.dim() == 2 && weight.size(1) == 4) {
     torch::Tensor out = torch::empty_like(x);
     causal_conv1d_fwd_token_major(x,
                                   weight,
@@ -2003,13 +1920,12 @@ torch::Tensor causal_conv1d_prefill(const torch::Tensor& x,
 bool mate_gdn_prefill_available(int64_t num_q_heads,
                                 int64_t num_v_heads,
                                 torch::ScalarType dtype) {
-  if (!mate_kkt_enabled() || mate_gdn_force_simple_kernel()) {
+  if (!mate_kkt_enabled()) {
     return false;
   }
   const MateGdnPrefillUris uris =
       mate_gdn_prefill_uris(num_q_heads, num_v_heads, dtype);
   const bool strided_varlen_ready =
-      mate_gdn_strided_abi_enabled() &&
       mate_module_available(uris.full_varlen_strided) &&
       mate_module_available(uris.kkt_varlen_strided);
   const bool legacy_varlen_ready = mate_module_available(uris.full_varlen) &&

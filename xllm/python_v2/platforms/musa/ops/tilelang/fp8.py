@@ -19,6 +19,7 @@ from functools import lru_cache
 import torch
 
 _SQMMA_MAX_AVG_ASSIGNMENTS_PER_EXPERT = 6
+_SQMMA_TILE_ROWS = 16
 
 
 @lru_cache(maxsize=64)
@@ -251,38 +252,42 @@ def fp8_linear(
 @lru_cache(maxsize=32)
 def _moe_fp8_sqmma_kernel(num_experts: int, out_features: int, in_features: int) -> object:
     """One CTA per expert and output block, with FP32 accumulation across scale groups."""
-    import tilelang
     import tilelang.language as T
 
     assignments = T.dynamic("assignments")
-    tile_rows = 16
+    tile_rows = _SQMMA_TILE_ROWS
     groups = in_features // 128
-    blocks = out_features // 128
+    # K=256 fits both scale groups in shared memory. Load each weight
+    # tile once and reuse it for all chunks assigned to this expert.
+    if groups == 2:
+        return _moe_fp8_sqmma_k256(num_experts, out_features)
+
+    tile_cols = 64
+    blocks = out_features // tile_cols
 
     @T.prim_func
     def _moe_fp8_sqmma(
         inputs: T.Tensor((assignments, in_features), "float8_e4m3fn"),
         scales: T.Tensor((assignments, groups), "float32"),
         weight: T.Tensor((num_experts, out_features, in_features), "float8_e4m3fn"),
-        weight_scales: T.Tensor((num_experts, blocks, groups), "float32"),
+        weight_scales: T.Tensor((num_experts, out_features // 128, groups), "float32"),
         ends: T.Tensor((num_experts,), "int32"),
         output: T.Tensor((assignments, out_features), "bfloat16"),
     ) -> None:
-        with T.Kernel(blocks, num_experts, threads=256) as (block, expert):
+        with T.Kernel(blocks, num_experts, threads=128) as (block, expert):
             start = T.if_then_else(expert > 0, ends[expert - 1], 0)
             end = ends[expert]
-            column = block * 128
+            column = block * tile_cols
             activations = T.alloc_shared((tile_rows, 128), "float8_e4m3fn")
-            weights = T.alloc_shared((128, 128), "float8_e4m3fn")
+            weights = T.alloc_shared((tile_cols, 128), "float8_e4m3fn")
             row_scales = T.alloc_shared((tile_rows,), "float32")
-            partial = T.alloc_fragment((tile_rows, 128), "float32")
-            total = T.alloc_fragment((tile_rows, 128), "float32")
-            result = T.alloc_shared((tile_rows, 128), "bfloat16")
+            partial = T.alloc_fragment((tile_rows, tile_cols), "float32")
+            total = T.alloc_fragment((tile_rows, tile_cols), "float32")
             for chunk in T.serial(T.ceildiv(end - start, tile_rows)):
                 base = start + chunk * tile_rows
                 T.clear(total)
-                for group in T.Pipelined(groups, num_stages=2):
-                    T.copy(weight[expert, column : column + 128, group * 128 : (group + 1) * 128], weights)
+                for group in T.Pipelined(groups, num_stages=1):
+                    T.copy(weight[expert, column : column + tile_cols, group * 128 : (group + 1) * 128], weights)
                     for row, lane in T.Parallel(tile_rows, 128):
                         activations[row, lane] = T.if_then_else(
                             base + row < end, inputs[base + row, group * 128 + lane], T.cast(0, "float8_e4m3fn")
@@ -291,16 +296,80 @@ def _moe_fp8_sqmma_kernel(num_experts: int, out_features: int, in_features: int)
                         row_scales[row] = T.if_then_else(base + row < end, scales[base + row, group], 0.0)
                     T.clear(partial)
                     T.gemm(activations, weights, partial, transpose_B=True)
-                    weight_scale = weight_scales[expert, block, group]
-                    for row, lane in T.Parallel(tile_rows, 128):
+                    weight_scale = weight_scales[expert, column // 128, group]
+                    for row, lane in T.Parallel(tile_rows, tile_cols):
                         total[row, lane] += partial[row, lane] * (row_scales[row] * weight_scale)
-                T.copy(total, result)
-                for row, lane in T.Parallel(tile_rows, 128):
+                for row, lane in T.Parallel(tile_rows, tile_cols):
                     if base + row < end:
-                        output[base + row, column + lane] = result[row, lane]
+                        output[base + row, column + lane] = T.cast(total[row, lane], "bfloat16")
+
+    return _compile_moe_sqmma(_moe_fp8_sqmma)
+
+
+def _moe_fp8_sqmma_k256(num_experts: int, out_features: int) -> object:
+    import tilelang.language as T
+
+    assignments = T.dynamic("assignments")
+    tile_rows = _SQMMA_TILE_ROWS
+    blocks = out_features // 128
+
+    @T.prim_func
+    def _kernel(
+        inputs: T.Tensor((assignments, 256), "float8_e4m3fn"),
+        scales: T.Tensor((assignments, 2), "float32"),
+        weight: T.Tensor((num_experts, out_features, 256), "float8_e4m3fn"),
+        weight_scales: T.Tensor((num_experts, blocks, 2), "float32"),
+        ends: T.Tensor((num_experts,), "int32"),
+        output: T.Tensor((assignments, out_features), "bfloat16"),
+    ) -> None:
+        with T.Kernel(blocks, num_experts, threads=256) as (block, expert):
+            start = T.if_then_else(expert > 0, ends[expert - 1], 0)
+            end = ends[expert]
+            if start < end:
+                column = block * 128
+                left = T.alloc_shared((tile_rows, 128), "float8_e4m3fn")
+                right = T.alloc_shared((tile_rows, 128), "float8_e4m3fn")
+                w0 = T.alloc_shared((128, 128), "float8_e4m3fn")
+                w1 = T.alloc_shared((128, 128), "float8_e4m3fn")
+                row_scales = T.alloc_shared((tile_rows, 2), "float32")
+                c0 = T.alloc_fragment((tile_rows, 128), "float32")
+                c1 = T.alloc_fragment((tile_rows, 128), "float32")
+                result = T.alloc_shared((tile_rows, 128), "bfloat16")
+                T.copy(weight[expert, column : column + 128, 0:128], w0)
+                T.copy(weight[expert, column : column + 128, 128:256], w1)
+                for chunk in T.serial(T.ceildiv(end - start, tile_rows)):
+                    base = start + chunk * tile_rows
+                    for row, lane in T.Parallel(tile_rows, 128):
+                        if base + row < end:
+                            left[row, lane] = inputs[base + row, lane]
+                            right[row, lane] = inputs[base + row, lane + 128]
+                        else:
+                            left[row, lane] = T.cast(0, "float8_e4m3fn")
+                            right[row, lane] = T.cast(0, "float8_e4m3fn")
+                    for row, group in T.Parallel(tile_rows, 2):
+                        row_scales[row, group] = T.if_then_else(base + row < end, scales[base + row, group], 0.0)
+                    T.clear(c0)
+                    T.gemm(left, w0, c0, transpose_B=True)
+                    T.clear(c1)
+                    T.gemm(right, w1, c1, transpose_B=True)
+                    for row, lane in T.Parallel(tile_rows, 128):
+                        result[row, lane] = T.cast(
+                            c0[row, lane] * (row_scales[row, 0] * weight_scales[expert, block, 0])
+                            + c1[row, lane] * (row_scales[row, 1] * weight_scales[expert, block, 1]),
+                            "bfloat16",
+                        )
+                    for row, lane in T.Parallel(tile_rows, 128):
+                        if base + row < end:
+                            output[base + row, column + lane] = result[row, lane]
+
+    return _compile_moe_sqmma(_kernel)
+
+
+def _compile_moe_sqmma(kernel: object) -> object:
+    import tilelang
 
     return tilelang.compile(
-        _moe_fp8_sqmma,
+        kernel,
         pass_configs={
             tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
             tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,

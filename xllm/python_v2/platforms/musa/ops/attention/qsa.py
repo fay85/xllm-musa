@@ -8,8 +8,13 @@ from torch.nn import functional as F
 
 from xllm.python_v2.model_executor.forward_context import get_execution_context
 from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
-from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import PagedQsaRows, QsaMetadata, QsaPrefillPlan
-from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels
+from xllm.python_v2.platforms.musa.execution_metadatas.qsa_metadata import (
+    QSA_PREFILL_MAX_ROWS,
+    PagedQsaRows,
+    QsaMetadata,
+    QsaPrefillPlan,
+)
+from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels, qwen4_fa3
 from xllm.python_v2.platforms.musa.ops.attention.fa3 import AttentionParameters, PagedFA3Kernel
 from xllm.python_v2.platforms.musa.ops.cache import reshape_paged_cache
 from xllm.python_v2.platforms.musa.ops.distributed.pcp_exchange import PcpExchange
@@ -41,7 +46,6 @@ def supports_sparse_qsa_decode(cfg, device: torch.device, dtype: torch.dtype) ->
     )
 
 
-_QSA_PREFILL_MAX_ROWS = 512
 _QSA_PREFILL_MAX_SCORES = 4 * 1024 * 1024
 
 
@@ -53,7 +57,15 @@ def _paged_qsa_prefill(
     metadata: PagedAttentionMetadata,
     scale: float,
 ) -> torch.Tensor:
-    width = query.size(0)
+    # Prefill slices a single request. Mixed verify packs several requests
+    # with the same query width, which is what FA3 expects for max_seqlen_q.
+    width = query.size(0) if metadata.is_prefill else metadata.max_query_len
+    if not metadata.is_prefill:
+        output = qwen4_fa3.paged_decode(query, key_cache, value_cache, batch, metadata, scale)
+        if output is not None:
+            return output
+    cold_prefill = metadata.is_prefill and batch.kv_length == width
+    num_splits = 1 if cold_prefill else 0
     geometry = ("qsa", batch.rows.start, width, batch.kv_length, query.shape[1:], key_cache.shape[1:], key_cache.dtype)
     if geometry not in metadata.schedulers:
         metadata.schedulers[geometry] = fa3_kernels.prepare_paged_prefill_scheduler(
@@ -65,6 +77,7 @@ def _paged_qsa_prefill(
             key_cache.size(2),
             key_cache.size(1),
             True,
+            num_splits=num_splits,
             kv_dtype=key_cache.dtype,
         )
     return fa3_kernels.paged_prefill_attention(
@@ -78,11 +91,15 @@ def _paged_qsa_prefill(
         scale,
         True,
         metadata.schedulers[geometry],
+        num_splits=num_splits,
     )
 
 
 class Qwen4PagedFA3Kernel(PagedFA3Kernel):
-    """Reuse the cached pair's per-request FA3 layout across attention layers."""
+    """Reuse per-request FA3 layouts for cached queries across attention layers."""
+
+    def __init__(self, indexer_budget: int | None = None) -> None:
+        self.indexer_budget = indexer_budget
 
     def _execute(
         self,
@@ -95,6 +112,33 @@ class Qwen4PagedFA3Kernel(PagedFA3Kernel):
         *,
         kv_cache_written: bool = False,
     ) -> torch.Tensor:
+        if (
+            self.indexer_budget is not None
+            and kv_cache_written
+            and layer.causal
+            and window == (-1, -1)
+            and metadata.block_table is not None
+            and not metadata.is_prefill
+            and q.device.type == "musa"
+        ):
+            batch = PagedQsaRows(
+                slice(0, len(q)),
+                metadata.block_table,
+                metadata.cu_seqlens,
+                metadata.kv_seq_lens,
+                max(metadata.max_seq_len, self.indexer_budget),
+            )
+            output = qwen4_fa3.paged_decode(
+                q.view(-1, layer.num_heads, layer.head_dim),
+                *metadata.caches[layer.layer_id],
+                batch,
+                metadata,
+                layer.scale,
+            )
+            if output is not None:
+                if metadata.graph_scheduler_usage is not None:
+                    metadata.graph_scheduler_usage.packed = True
+                return output.flatten(1)
         if (
             metadata.is_prefill
             and not metadata.is_graph
@@ -151,8 +195,8 @@ def hybrid_qsa_prefill(
         from mate.qsa_interface import qsa_sparse_attention
 
     for sparse in plan.sparse:
-        for begin in range(0, len(sparse.lengths), _QSA_PREFILL_MAX_ROWS):
-            end = min(len(sparse.lengths), begin + _QSA_PREFILL_MAX_ROWS)
+        for begin in range(0, len(sparse.lengths), QSA_PREFILL_MAX_ROWS):
+            end = min(len(sparse.lengths), begin + QSA_PREFILL_MAX_ROWS)
             local = slice(begin, end)
             rows = slice(sparse.rows.start + begin, sparse.rows.start + end)
             slots = torch.ops.xllm_ops.qwen4_qsa_select_slots.strided(
@@ -227,14 +271,26 @@ class QsaIndexer(nn.Module):
         complete: torch.Tensor,
         gate: torch.Tensor,
     ) -> torch.Tensor:
-        physical = torch.ops.xllm_ops.qwen4_qsa_select_slots(
-            index_query.contiguous(),
-            index_cache,
-            meta.block_table,
-            meta.kv_seq_lens,
-            complete,
-        )
+        index_query = index_query.contiguous()
         keys, values = meta.caches[self.layer_id]
+        width = meta.max_query_len
+        if (
+            1 <= width <= 4
+            and len(query) % width == 0
+            and query.shape[1:] == (8 * keys.size(2), 256)
+            and query.dtype == keys.dtype == values.dtype == gate.dtype == torch.bfloat16
+            and self.cfg.indexer_budget == 2048
+            and self.cfg.indexer_compress_ratio == 4
+        ):
+            from ..tilelang.qsa_decode import qsa_sparse_decode_grouped
+
+            layout = torch.ops.xllm_ops.qwen4_qsa_select_decode(
+                index_query, index_cache, meta.block_table, meta.kv_seq_lens, complete, width
+            )
+            return qsa_sparse_decode_grouped(query, keys.flatten(0, 1), values.flatten(0, 1), layout, gate, width)
+        physical = torch.ops.xllm_ops.qwen4_qsa_select_slots(
+            index_query, index_cache, meta.block_table, meta.kv_seq_lens, complete
+        )
         return torch.ops.xllm_ops.qwen4_qsa_sparse_attention(
             query,
             keys.flatten(0, 1),
@@ -317,7 +373,7 @@ class QsaIndexer(nn.Module):
             lengths, starts, requests = (torch.cat(parts) for parts in (row_lengths, row_starts, request_rows))
             complete = lengths // ratio
             ends = starts + complete
-            tile = min(_QSA_PREFILL_MAX_ROWS, max(1, _QSA_PREFILL_MAX_SCORES // max(groups, 1)))
+            tile = min(QSA_PREFILL_MAX_ROWS, max(1, _QSA_PREFILL_MAX_SCORES // max(groups, 1)))
             for begin in range(0, lengths.numel(), tile):
                 end = min(begin + tile, lengths.numel())
                 local = slice(begin, end)
@@ -336,12 +392,16 @@ class QsaIndexer(nn.Module):
         return result
 
     def update_cache(
-        self, hidden: torch.Tensor, meta: PagedAttentionMetadata, qsa: QsaMetadata
+        self,
+        hidden: torch.Tensor,
+        meta: PagedAttentionMetadata,
+        qsa: QsaMetadata,
+        positions: torch.Tensor | None = None,
     ) -> QsaProjection | None:
         index_cache = qsa.index[self.layer_id]
         cfg = self.cfg
         dim = cfg.indexer_head_dim
-        widths = meta.small_cached_pair(len(hidden)) if meta.is_prefill else None
+        widths = meta.small_cached_widths(len(hidden)) if meta.is_prefill else None
         if widths is None:
             projected = self.index_qk_proj(hidden)
         else:
@@ -354,7 +414,8 @@ class QsaIndexer(nn.Module):
             from xllm.python_v2.platforms.musa.ops.tilelang.qwen4 import store_paged_index_cache
 
             independent = not qsa.may_share_request and meta.max_query_len == 1
-            if not use_final_index or not independent:
+            finalize_only = qsa.may_share_request or (positions is None and not independent)
+            if not use_final_index or finalize_only:
                 store_paged_index_cache(
                     meta.slot_mapping,
                     raw,
@@ -363,6 +424,7 @@ class QsaIndexer(nn.Module):
                     single_token=independent,
                 )
             if use_final_index:
+                mrope = positions is not None and positions.ndim == 2
                 torch.ops.xllm_ops.qwen4_store_qsa_keys(
                     index_cache,
                     raw,
@@ -372,7 +434,10 @@ class QsaIndexer(nn.Module):
                     self.k_layernorm.weight,
                     self.index_rotary.cos_sin_cache,
                     self.k_layernorm.eps,
-                    not independent,
+                    finalize_only,
+                    positions,
+                    self.index_rotary._mrope_axes if mrope else None,
+                    qsa.group_positions if mrope else None,
                 )
         else:
             active = meta.slot_mapping >= 0
@@ -428,15 +493,14 @@ class QsaIndexer(nn.Module):
             partial = self._sparse_decode(query, index_query, index_cache, sparse_meta, qsa.complete, gate)
             if qsa.dense_mask is None:
                 return partial
-            if meta.max_query_len == 1:
-                full = fa3_kernels.paged_decode_attention(
-                    query, keys, values, qsa.dense_lengths, meta.block_table, self.scale
-                )
-            else:
-                batch = PagedQsaRows(
-                    slice(0, len(query)), meta.block_table, meta.cu_seqlens, qsa.dense_lengths, cfg.indexer_budget
-                )
-                full = _paged_qsa_prefill(query, keys, values, batch, meta, self.scale)
+            batch = PagedQsaRows(
+                slice(0, len(query)),
+                meta.block_table,
+                meta.cu_seqlens,
+                qsa.dense_lengths,
+                cfg.indexer_budget + meta.max_query_len - 1,
+            )
+            full = _paged_qsa_prefill(query, keys, values, batch, meta, self.scale)
             return torch.where(qsa.dense_mask[:, None], (full * gate.sigmoid()).flatten(1), partial)
         index_query = self.index_rotary(
             positions, self.q_layernorm(projected[:, :-dim].contiguous().view(-1, cfg.indexer_n_heads, dim))

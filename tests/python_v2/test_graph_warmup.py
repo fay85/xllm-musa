@@ -47,6 +47,10 @@ def test_graph_warmup_plan_rejects_incomplete_query_blocks() -> None:
 
 
 def test_musa_graph_buckets_match_request_warmup_and_draft_layouts() -> None:
+    from dataclasses import replace
+
+    from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config
+    from xllm.python_v2.platforms.musa.ops.qwen4_projection import fused_decode_rows
     from xllm.python_v2.platforms.musa.runners.musa_graph import decode_graph_capture_sizes
 
     config = {"max_seqs_per_batch": 64, "dp_size": 2, "max_tokens_per_batch": 256}
@@ -58,8 +62,59 @@ def test_musa_graph_buckets_match_request_warmup_and_draft_layouts() -> None:
     assert decode_graph_capture_sizes({**config, "max_seqs_per_batch": 6}, 1) == (1, 2, 3)
     limited = decode_graph_capture_sizes({**config, "max_tokens_per_batch": 100}, 4)
     assert limited[-1] == 96
+    base = Qwen4Config(2048, 1, 16, 2, 256, 512, 32, ("full_attention",), tp_size=2, num_speculative_tokens=3)
+    for sequences, tokens in ((16, 256), (64, 33)):
+        limits = {"max_seqs_per_batch": sequences, "dp_size": 2, "max_tokens_per_batch": tokens}
+        model = replace(base, **limits)
+        assert fused_decode_rows(model) == decode_graph_capture_sizes(limits, 4)[-1] == 32
+    for steps in (0, 3):
+        model = replace(base, max_seqs_per_batch=16, num_speculative_tokens=steps)
+        assert fused_decode_rows(model) == 0
+        assert fused_decode_rows(replace(model, fp8=True)) == 16 * (steps + 1)
     with pytest.raises(ValueError, match="capacity"):
         decode_graph_capture_sizes({**config, "graph_capture_sizes": (64,)}, 1)
+
+
+def test_qwen4_mixed_batch_preserves_initial_state() -> None:
+    from dataclasses import replace
+
+    import torch
+
+    from xllm.python_v2.model_executor.forward_context import get_execution_context
+    from xllm.python_v2.model_executor.input_batch import InputBatch
+    from xllm.python_v2.model_executor.model_input import ModelInput
+    from xllm.python_v2.model_executor.runner import RunnerConfig
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+    from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata, GdnMetadataBuilder
+    from xllm.python_v2.platforms.musa.ops.cache import LayerCache
+    from xllm.python_v2.platforms.musa.pipelines.qwen4_pipeline import Qwen4ExecutionPipeline
+    from xllm.python_v2.platforms.musa.runners.factory import MusaRunnerBackendFactory
+
+    class StateModel(torch.nn.Module):
+        def forward(self, tokens, positions, embedding):
+            state = get_execution_context(GdnMetadata)
+            return torch.stack((state.has_initial_state, torch.full_like(state.has_initial_state, state.is_prefill)), 1)
+
+    builder = GdnMetadataBuilder((0,), 4, 1, 2, 2)
+    builder.bind_kv_caches((LayerCache(conv=torch.zeros(3, 3, 4, dtype=torch.bfloat16), ssm=torch.zeros(3, 1, 2, 2)),))
+    tokens = torch.arange(3, dtype=torch.int32)
+    pipeline = Qwen4ExecutionPipeline(StateModel(), (builder,), RunnerConfig(tokens.device), MusaRunnerBackendFactory())
+    batch = InputBatch(tokens, tokens, 2, 3, (1, 2), (4, 0), (0, 1, 3), (False, True), 3)
+    view = AttentionMetadataView(
+        tokens,
+        None,
+        None,
+        linear_state_indices=tokens[1:],
+        linear_state_write_ids_host_values=(1, 2),
+        has_initial_state=torch.tensor([False, False]),
+        is_prefill=True,
+    )
+    inputs = ModelInput(tokens, tokens, batch, metadata=view)
+    assert pipeline.execute(inputs).tolist() == [[False, True], [False, True]]
+    valid = replace(
+        view, has_initial_state=torch.tensor([True, False]), linear_state_validity_host_values=(True, False)
+    )
+    assert pipeline.execute(replace(inputs, metadata=valid)).tolist() == [[True, False], [False, True]]
 
 
 def test_attention_warmup_covers_length_policies_and_local_boundary() -> None:
@@ -404,7 +459,7 @@ def test_paged_graph_scheduler_real_musa_mate_mha_interface_only(monkeypatch: py
 def test_gdn_prefill_sync_anchor_matching_and_false_positive_rejection() -> None:
     from pathlib import Path
 
-    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import (
+    from xllm.python_v2.platforms.musa.ops.mate.gdn_prefill import (
         _GDN_PREFILL_RAW_PATTERN,
         _GDN_PREFILL_SYNC_STMT,
         _GDN_PREFILL_WAR_PATTERN,

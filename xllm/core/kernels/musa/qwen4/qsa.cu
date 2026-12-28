@@ -35,6 +35,9 @@ constexpr int32_t kHeads = 4;
 constexpr int32_t kRotary = 64;
 constexpr int32_t kRatio = 4;
 constexpr int32_t kTopK = 512;
+constexpr int32_t kLogicalBlocks = 2 * kTopK;
+constexpr int32_t kBlocksPerTile = 16;
+static_assert(kTopK % (kBlocksPerTile * 16) == 0);
 constexpr int32_t kShards = 32;
 constexpr int32_t kSelectShards = 32;
 constexpr int32_t kMaxCandidates = kSelectShards * kTopK;
@@ -75,7 +78,23 @@ struct QsaSelectParams {
   int32_t num_pages;
   int32_t candidate_stride;
   int64_t table_stride;
+  int32_t* decode_masks;
+  int64_t mask_count;
+  int32_t* active_tiles;
+  int32_t group_size;
+  int32_t capacity;
 };
+
+__device__ __forceinline__ void clear_qsa_masks(const QsaSelectParams& params) {
+  static_assert(kSelectShards * kSelectThreads >=
+                kRatio * (kLogicalBlocks + kBlocksPerTile));
+  const int64_t index =
+      (static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x +
+      threadIdx.x;
+  if (index < params.mask_count) {
+    params.decode_masks[index] = 0;
+  }
+}
 
 struct QsaStoreParams {
   const Bf16* raw;
@@ -85,6 +104,12 @@ struct QsaStoreParams {
   const int32_t* slots;
   const int32_t* lengths;
   const int32_t* boundaries;
+  const int32_t* positions;
+  const int64_t* mrope_axes;
+  int32_t* group_positions;
+  int64_t axis_stride;
+  int64_t position_stride;
+  int64_t num_slots;
   int64_t raw_stride;
   int32_t tokens;
   int32_t requests;
@@ -101,11 +126,22 @@ __global__ void store_qsa_keys(QsaStoreParams params) {
   const int32_t thread = threadIdx.x;
   const int32_t token =
       blockIdx.x * (kThreads / kGroupThreads) + thread / kGroupThreads;
-  if (token >= params.tokens || params.slots[token] < 0) {
+  if (token >= params.tokens) {
     return;
   }
   const int32_t slot = params.slots[token];
+  if (slot < 0 || slot >= params.num_slots) {
+    return;
+  }
   const int32_t lane = thread % kGroupThreads;
+  const int32_t group = slot / kRatio;
+  // A chunk can stop inside a four-token group. Retain its first position
+  // alongside the raw keys until the next chunk completes it.
+  if (params.group_positions && slot % kRatio == 0 && lane < 3) {
+    params.group_positions[group * 3 + lane] =
+        params.positions[lane * params.axis_stride +
+                         token * params.position_stride];
+  }
   Bf16* target =
       params.cache + static_cast<int64_t>(slot) * kDim + lane * kWidth;
   const Bf16* raw = params.raw + token * params.raw_stride + lane * kWidth;
@@ -118,8 +154,32 @@ __global__ void store_qsa_keys(QsaStoreParams params) {
     }
     return;
   }
-  int32_t group_position;
-  if constexpr (FinalizeOnly) {
+  int32_t group_position = 0;
+  int32_t height_position = 0;
+  int32_t width_position = 0;
+  if (params.mrope_axes) {
+    // In the same launch the group-head warp may still be writing
+    // group_positions. Read the input directly for complete groups.
+    const int32_t first = token - (kRatio - 1);
+    const bool in_chunk =
+        first >= 0 && params.slots[first] == slot - (kRatio - 1);
+    const int32_t* start =
+        in_chunk ? params.positions + first * params.position_stride
+                 : params.group_positions + group * 3;
+    const int64_t stride = in_chunk ? params.axis_stride : 1;
+    group_position = start[0];
+    height_position = start[stride];
+    width_position = start[2 * stride];
+    if (height_position < 0 || height_position >= params.num_positions ||
+        width_position < 0 || width_position >= params.num_positions) {
+      return;
+    }
+  } else if (params.positions) {
+    // Generated text advances by one even when images shift RoPE positions
+    // relative to the logical KV length.
+    group_position =
+        params.positions[token * params.position_stride] - (kRatio - 1);
+  } else if constexpr (FinalizeOnly) {
     int32_t begin = 0;
     int32_t end = params.requests;
     while (begin + 1 < end) {
@@ -138,20 +198,25 @@ __global__ void store_qsa_keys(QsaStoreParams params) {
   if (group_position < 0 || group_position >= params.num_positions) {
     return;
   }
-  const Bf16* rotary =
-      params.rotary + static_cast<int64_t>(group_position) * kRotary;
   const uint32_t mask = 0xffffu
                         << ((thread % 32) / kGroupThreads * kGroupThreads);
+  const Bf16* members[kRatio];
+#pragma unroll
+  for (int32_t offset = 1 - kRatio; offset <= 0; ++offset) {
+    const bool in_chunk = !FinalizeOnly && token + offset >= 0 &&
+                          params.slots[token + offset] == slot + offset;
+    members[offset + kRatio - 1] =
+        in_chunk ? raw + offset * params.raw_stride : target + offset * kDim;
+  }
   float values[kWidth];
   float square_sum = 0.0f;
 #pragma unroll
   for (int32_t item = 0; item < kWidth; ++item) {
     float sum = 0.0f;
 #pragma unroll
-    for (int32_t offset = 1 - kRatio; offset < 0; ++offset) {
-      sum += __bfloat162float(target[offset * kDim + item]);
+    for (int32_t member = 0; member < kRatio; ++member) {
+      sum += __bfloat162float(members[member][item]);
     }
-    sum += __bfloat162float(FinalizeOnly ? target[item] : raw[item]);
     values[item] = rounded_bf16(sum / kRatio);
     square_sum += values[item] * values[item];
   }
@@ -169,6 +234,12 @@ __global__ void store_qsa_keys(QsaStoreParams params) {
         __shfl_xor_sync(mask, value, (kRotary / 2) / kWidth, kGroupThreads);
     if (column < kRotary) {
       const int32_t frequency = column % (kRotary / 2);
+      const int64_t axis = params.mrope_axes ? params.mrope_axes[frequency] : 0;
+      const int32_t position =
+          axis == 1 ? height_position
+                    : (axis == 2 ? width_position : group_position);
+      const Bf16* rotary =
+          params.rotary + static_cast<int64_t>(position) * kRotary;
       const float cosine = __bfloat162float(rotary[frequency]);
       const float sine = __bfloat162float(rotary[kRotary / 2 + frequency]);
       value = rounded_bf16(value * cosine) +
@@ -407,6 +478,7 @@ __device__ __forceinline__ void find_radix_bucket_256(const uint32_t hist[256],
 }
 
 __global__ void paged_qsa_select_candidates(QsaSelectParams params) {
+  clear_qsa_masks(params);
   const int32_t row = blockIdx.y;
   const int32_t shard = blockIdx.x;
   const int32_t thread = threadIdx.x;
@@ -433,7 +505,8 @@ __global__ void paged_qsa_select_candidates(QsaSelectParams params) {
     }
   }
 
-  const int32_t per_shard = (complete + kSelectShards - 1) / kSelectShards;
+  const int32_t shards = static_cast<int32_t>(gridDim.x);
+  const int32_t per_shard = (complete + shards - 1) / shards;
   const int32_t first = shard * per_shard;
   const int32_t count = max(0, min(per_shard, complete - first));
 
@@ -447,8 +520,10 @@ __global__ void paged_qsa_select_candidates(QsaSelectParams params) {
           score_group_vec(params, q_reg, row, group, lane, local < count);
       if (lane == 0 && local < count) {
         params.scores[output + local] = score;
-        params.groups[output + local] =
-            score == -INFINITY ? kInvalidGroup : group;
+        if (params.groups != nullptr) {
+          params.groups[output + local] =
+              score == -INFINITY ? kInvalidGroup : group;
+        }
       }
     }
     return;
@@ -572,6 +647,7 @@ __device__ __forceinline__ float grouped_qsa_score(const Bf16* query,
 template <bool kSharedTable, bool kCheckTail>
 __global__ void __launch_bounds__(kSelectThreads)
     paged_qsa_select_candidates_m4(QsaSelectParams params, int32_t rows) {
+  clear_qsa_masks(params);
   constexpr int32_t kRows = 4;
   constexpr int32_t kQueryVectors = kHeads * kDim / kWidth;
   static_assert(kRows * kQueryVectors == kSelectThreads);
@@ -642,7 +718,6 @@ __global__ void __launch_bounds__(kSelectThreads)
         const int64_t index =
             static_cast<int64_t>(row) * params.candidate_stride + group;
         params.scores[index] = score;
-        params.groups[index] = valid ? group : kInvalidGroup;
       }
     }
   }
@@ -710,6 +785,79 @@ __device__ __forceinline__ void sort_qsa_topk_descending(uint2* selected) {
   selected[upper] = high_item;
 }
 
+__device__ __forceinline__ void map_decode_blocks(const QsaSelectParams& params,
+                                                  uint2* selected) {
+  constexpr int32_t kFirstLong = (kLogicalBlocks - kRatio + 1) * kRatio;
+  const int32_t row = blockIdx.x;
+  const int32_t thread = threadIdx.x;
+  const int32_t group = row / params.group_size;
+  const int32_t query = row % params.group_size;
+  const int32_t last = row - query + params.group_size - 1;
+  const int32_t length = max(0, params.lengths[row]);
+  const int32_t end = max(0, params.lengths[last]);
+  const int32_t ranked = min(params.group_size, max(0, end - kFirstLong + 1));
+  const int32_t prefix = params.group_size - ranked;
+  const int32_t full = prefix > 0 ? (end - ranked) / kRatio : 0;
+  const int32_t aligned = prefix > 0 ? (full + kRatio + kBlocksPerTile - 1) /
+                                           kBlocksPerTile * kBlocksPerTile
+                                     : 0;
+  const int32_t tail = aligned + ranked * kTopK;
+  const int64_t base = static_cast<int64_t>(group) * params.capacity;
+  int32_t* blocks = params.slots + base;
+  int32_t* masks = params.decode_masks + base;
+  const int32_t* table = params.table + last * params.table_stride;
+  auto physical = [&](int32_t position) {
+    const int32_t column = position / params.page_size;
+    const int32_t page = column < params.table_width ? table[column] : -1;
+    return page >= 0 && page < params.num_pages
+               ? page * params.page_size + position % params.page_size
+               : -1;
+  };
+  if (query == 0) {
+    if (thread == 0) {
+      params.active_tiles[group] = tail / kBlocksPerTile + (ranked > 0);
+    }
+    for (int32_t index = thread + kRatio; index < aligned;
+         index += kSelectThreads) {
+      blocks[index] = index - kRatio < full
+                          ? physical((index - kRatio + 1) * kRatio - 1)
+                          : -1;
+    }
+  }
+  const int32_t member = 1 << query;
+  if (query < prefix) {
+    for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
+      const int32_t logical = selected[index].y;
+      if (logical >= 0 && logical < full) {
+        atomicOr(masks + kRatio + logical, member);
+      }
+    }
+  } else {
+    sort_qsa_topk_descending(selected);
+    for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
+      const int32_t logical = selected[index].y;
+      const int32_t position = aligned + (query - prefix) * kTopK + index;
+      blocks[position] = logical >= 0 && logical < length / kRatio
+                             ? physical((logical + 1) * kRatio - 1)
+                             : -1;
+      masks[position] = member;
+    }
+  }
+  if (query == 0 && thread < kRatio && prefix > 0) {
+    const int32_t offset = (end - ranked - thread) & (kRatio - 1);
+    const bool valid = thread != 0 && offset < prefix && end - ranked > offset;
+    blocks[thread] = valid ? physical(end - ranked - offset - 1) : -1;
+    masks[thread] = valid ? 1 << (prefix - 1 - offset) : 0;
+  }
+  if (query == 0 && ranked > 0 && thread < kBlocksPerTile) {
+    const int32_t position = end - params.group_size + thread;
+    const bool valid = thread >= prefix && thread < params.group_size &&
+                       (position + 1) % kRatio != 0;
+    blocks[tail + thread] = valid ? physical(position) : -1;
+    masks[tail + thread] = valid ? 1 << thread : 0;
+  }
+}
+
 __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
   const int32_t row = blockIdx.x;
   const int32_t thread = threadIdx.x;
@@ -727,13 +875,18 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
 
   const float* row_scores =
       params.scores + static_cast<int64_t>(row) * params.candidate_stride;
-  const int32_t* row_groups =
-      params.groups + static_cast<int64_t>(row) * params.candidate_stride;
+  const auto group_at = [&](int32_t index) {
+    return params.groups == nullptr
+               ? index
+               : params.groups[static_cast<int64_t>(row) *
+                                   params.candidate_stride +
+                               index];
+  };
   if (complete < kTopK) {
     for (int32_t index = thread; index < kTopK; index += kSelectThreads) {
       selected[index] = index < complete
                             ? make_uint2(score_to_radix_key(row_scores[index]),
-                                         row_groups[index])
+                                         group_at(index))
                             : make_uint2(0u, kInvalidGroup);
     }
     __syncthreads();
@@ -839,10 +992,10 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
         const uint32_t rank = ranks[item] + preceding;
         const int32_t idx = start + item;
         if (counts[item] == 1u) {
-          selected[rank % kEqualUnit] = make_uint2(keys[item], row_groups[idx]);
+          selected[rank % kEqualUnit] = make_uint2(keys[item], group_at(idx));
         } else if (counts[item] == kEqualUnit && rank / kEqualUnit < eq_need) {
           selected[gt_base + rank / kEqualUnit] =
-              make_uint2(keys[item], row_groups[idx]);
+              make_uint2(keys[item], group_at(idx));
         }
       }
       preceding += block_total;
@@ -850,6 +1003,10 @@ __global__ void reduce_and_map_qsa_slots(QsaSelectParams params) {
     }
   }
 
+  if (params.group_size > 0) {
+    map_decode_blocks(params, selected);
+    return;
+  }
   sort_qsa_topk_descending(selected);
   int32_t* out_slots = params.slots + static_cast<int64_t>(row) * kOutWidth;
   const int32_t* row_table = params.table + row * params.table_stride;
@@ -942,14 +1099,39 @@ void qwen4_store_qsa_keys(torch::Tensor& cache,
                           const torch::Tensor& gamma,
                           const torch::Tensor& rotary,
                           double eps,
-                          bool finalize_only) {
+                          bool finalize_only,
+                          const std::optional<torch::Tensor>& positions,
+                          const std::optional<torch::Tensor>& mrope_axes,
+                          const std::optional<torch::Tensor>& group_positions) {
+  const bool mrope = positions && positions->dim() == 2;
+  CHECK(mrope == mrope_axes.has_value() && mrope == group_positions.has_value())
+      << "QSA mRoPE requires positions, axes and group state together";
+  if (positions) {
+    CHECK(positions->device() == raw.device() &&
+          positions->scalar_type() == torch::kInt32 &&
+          (positions->dim() == 1 || mrope) &&
+          positions->size(-1) == raw.size(0))
+        << "QSA positions must be int32 [tokens] or [3, tokens]";
+  }
+  if (mrope) {
+    CHECK(positions->size(0) == 3 && mrope_axes->device() == raw.device() &&
+          mrope_axes->scalar_type() == torch::kInt64 &&
+          mrope_axes->is_contiguous() && mrope_axes->numel() == kRotary / 2)
+        << "Invalid QSA mRoPE axes";
+    CHECK(group_positions->device() == raw.device() &&
+          group_positions->scalar_type() == torch::kInt32 &&
+          group_positions->is_contiguous() && group_positions->dim() == 2 &&
+          group_positions->size(0) == cache.numel() / (kDim * kRatio) &&
+          group_positions->size(1) == 3)
+        << "Invalid QSA group position cache";
+  }
   CHECK(cache.dim() == 4 && cache.size(1) % kRatio == 0 && cache.size(2) == 1 &&
         cache.size(3) == kDim);
   CHECK(raw.dim() == 2 && raw.size(1) == kDim && raw.stride(1) == 1);
   CHECK(slots.dim() == 1 && slots.size(0) == raw.size(0));
   CHECK(lengths.dim() == 1 && boundaries.dim() == 1 &&
         boundaries.size(0) == lengths.size(0) + 1 &&
-        (finalize_only || lengths.size(0) == raw.size(0)));
+        (positions || finalize_only || lengths.size(0) == raw.size(0)));
   CHECK(gamma.numel() == kDim && rotary.dim() == 2 && rotary.size(0) > 0 &&
         rotary.size(1) == kRotary);
   for (const auto& tensor : {cache, raw, gamma, rotary}) {
@@ -975,6 +1157,12 @@ void qwen4_store_qsa_keys(torch::Tensor& cache,
       slots.data_ptr<int32_t>(),
       lengths.data_ptr<int32_t>(),
       boundaries.data_ptr<int32_t>(),
+      positions ? positions->data_ptr<int32_t>() : nullptr,
+      mrope ? mrope_axes->data_ptr<int64_t>() : nullptr,
+      mrope ? group_positions->data_ptr<int32_t>() : nullptr,
+      mrope ? positions->stride(0) : 0,
+      positions ? positions->stride(-1) : 0,
+      cache.numel() / kDim,
       raw.stride(0),
       tokens,
       static_cast<int32_t>(lengths.size(0)),
@@ -1036,11 +1224,14 @@ std::tuple<torch::Tensor, torch::Tensor> qwen4_qsa_candidates(
   return {scores, groups};
 }
 
-torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
-                                     const torch::Tensor& cache,
-                                     const torch::Tensor& block_table,
-                                     const torch::Tensor& lengths,
-                                     const torch::Tensor& complete) {
+namespace {
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> select_qsa(
+    const torch::Tensor& query,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& lengths,
+    const torch::Tensor& complete,
+    int64_t width) {
   const int64_t rows = query.size(0);
   CHECK(query.dim() == 3 && query.size(1) == kHeads && query.size(2) == kDim &&
         rows > 0);
@@ -1066,10 +1257,24 @@ torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
       static_cast<int32_t>(std::min<int64_t>(max_groups, kMaxCandidates));
   auto scores = torch::empty({rows, candidate_stride},
                              query.options().dtype(torch::kFloat));
-  auto groups = torch::empty({rows, candidate_stride},
-                             query.options().dtype(torch::kInt));
+  const bool direct = max_groups <= kMaxCandidates;
+  torch::Tensor groups;
+  if (!direct) {
+    groups = torch::empty({rows, candidate_stride},
+                          query.options().dtype(torch::kInt));
+  }
+  const int64_t capacity =
+      width > 0 ? kLogicalBlocks + (width - 1) * kTopK + kBlocksPerTile
+                : kOutWidth;
+  const auto options = query.options().dtype(torch::kInt);
   auto slots =
-      torch::empty({rows, kOutWidth}, query.options().dtype(torch::kInt));
+      torch::empty({width > 0 ? rows / width : rows, capacity}, options);
+  torch::Tensor masks;
+  torch::Tensor tiles;
+  if (width > 0) {
+    masks = torch::empty_like(slots);
+    tiles = torch::empty({rows / width}, options);
+  }
   const auto bf16_ptr = [](const torch::Tensor& tensor) {
     return reinterpret_cast<const Bf16*>(tensor.data_ptr<torch::BFloat16>());
   };
@@ -1079,31 +1284,61 @@ torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
                                lengths.data_ptr<int32_t>(),
                                complete.data_ptr<int32_t>(),
                                scores.data_ptr<float>(),
-                               groups.data_ptr<int32_t>(),
+                               direct ? nullptr : groups.data_ptr<int32_t>(),
                                slots.data_ptr<int32_t>(),
                                static_cast<int32_t>(cache.size(1)),
                                static_cast<int32_t>(block_table.size(1)),
                                static_cast<int32_t>(cache.size(0)),
                                candidate_stride,
-                               block_table.stride(0)};
+                               block_table.stride(0),
+                               width > 0 ? masks.data_ptr<int32_t>() : nullptr,
+                               width > 0 ? masks.numel() : 0,
+                               width > 0 ? tiles.data_ptr<int32_t>() : nullptr,
+                               static_cast<int32_t>(width),
+                               static_cast<int32_t>(capacity)};
   const auto stream = at::cuda::getCurrentCUDAStream();
   constexpr int64_t kMinGroupedRows = 32;
-  if (rows >= kMinGroupedRows && max_groups <= kMaxCandidates) {
+  if (rows >= kMinGroupedRows && direct) {
     if (params.table_stride == 0) {
       launch_grouped_qsa<true>(params, static_cast<int32_t>(rows), stream);
     } else {
       launch_grouped_qsa<false>(params, static_cast<int32_t>(rows), stream);
     }
   } else {
-    const dim3 grid(kSelectShards, static_cast<uint32_t>(rows));
+    const uint32_t shards =
+        direct && rows <= 4 ? (rows <= 2 ? 128 : 64) : kSelectShards;
+    const dim3 grid(shards, static_cast<uint32_t>(rows));
     paged_qsa_select_candidates<<<grid, kSelectThreads, 0, stream>>>(params);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   reduce_and_map_qsa_slots<<<static_cast<uint32_t>(rows),
                              kSelectThreads,
                              0,
                              stream>>>(params);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return slots;
+  return {slots, masks, tiles};
+}
+}  // namespace
+
+torch::Tensor qwen4_qsa_select_slots(const torch::Tensor& query,
+                                     const torch::Tensor& cache,
+                                     const torch::Tensor& block_table,
+                                     const torch::Tensor& lengths,
+                                     const torch::Tensor& complete) {
+  return std::get<0>(
+      select_qsa(query, cache, block_table, lengths, complete, 0));
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4_qsa_select_decode(
+    const torch::Tensor& query,
+    const torch::Tensor& cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& lengths,
+    const torch::Tensor& complete,
+    int64_t group_size) {
+  CHECK(group_size >= 1 && group_size <= kRatio &&
+        query.size(0) % group_size == 0);
+  return select_qsa(query, cache, block_table, lengths, complete, group_size);
 }
 
 namespace {
@@ -3241,12 +3476,16 @@ __global__ void __launch_bounds__(kSelectThreads)
   }
 }
 
-// Build deduplicated 4-token microblock descriptors and per-query bitmasks for
-// groups of G adjacent queries sharing KV loads in multi-query QSA prefill.
-// Each complete block j in [0, num_full) is encoded as base + 3 (valid = 4);
-// the optional trailing partial block (1..3 tokens) is encoded as base + (v -
-// 1).
-template <int32_t kGroupQ, int32_t kTableSize, int32_t kThreads>
+__device__ __forceinline__ uint32_t qsa_descriptor_hash(int32_t desc) {
+  // Complete microblocks all end in 3. Hash the group before mixing the tail.
+  return ((static_cast<uint32_t>(desc) >> 2) * 2654435761u) ^
+         (static_cast<uint32_t>(desc) & 3u);
+}
+
+// A hash bucket stores the earliest input position of a descriptor. Hash
+// collisions can change the bucket but never the order in which KV blocks
+// reach the attention reduction.
+template <int32_t kTableSize, int32_t kThreads>
 __global__ void __launch_bounds__(kThreads)
     qwen4_qsa_build_group_union_kernel(const int32_t* __restrict__ selected,
                                        int32_t* __restrict__ union_blocks,
@@ -3254,122 +3493,104 @@ __global__ void __launch_bounds__(kThreads)
                                        int32_t* __restrict__ active_tiles,
                                        int32_t rows,
                                        int32_t width,
+                                       int32_t group_size,
                                        int32_t max_out_blocks) {
   static_assert((kTableSize & (kTableSize - 1)) == 0);
   constexpr uint32_t kMask = static_cast<uint32_t>(kTableSize - 1);
 
-  __shared__ int32_t smem_keys[kTableSize];
-  __shared__ uint32_t smem_masks[kTableSize];
-  __shared__ int32_t smem_count;
+  using Scan = cub::BlockScan<int32_t, kThreads>;
+  __shared__ typename Scan::TempStorage scan;
+  __shared__ int32_t descriptors[kTableSize];
+  __shared__ int32_t first[kTableSize];
+  __shared__ uint32_t masks[kTableSize];
+  __shared__ int16_t buckets[kTableSize];
+  __shared__ int32_t offsets[kTableSize / 32];
+  __shared__ uint32_t winners[kTableSize / 32];
+  static_assert(kTableSize <= 32768 && kTableSize <= kThreads * 32);
 
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t grp = static_cast<int32_t>(blockIdx.x);
-
-  const int4 kNeg1x4 = make_int4(-1, -1, -1, -1);
-  const uint4 kZero4 = make_uint4(0u, 0u, 0u, 0u);
-  for (int32_t i = tid; i < kTableSize / 4; i += kThreads) {
-    reinterpret_cast<int4*>(smem_keys)[i] = kNeg1x4;
-    reinterpret_cast<uint4*>(smem_masks)[i] = kZero4;
+  const int32_t tid = threadIdx.x;
+  const int32_t grp = blockIdx.x;
+  const int32_t row_base = grp * group_size;
+  const bool compact = width == kTopK + 1;
+  const int32_t stride = compact ? width : (width + kRatio - 1) / kRatio;
+  const int32_t count = min(rows - row_base, group_size) * stride;
+  const auto* group = selected + static_cast<int64_t>(row_base) * width;
+  auto* blocks_out = union_blocks + static_cast<int64_t>(grp) * max_out_blocks;
+  auto* masks_out = union_masks + static_cast<int64_t>(grp) * max_out_blocks;
+  // Prefill can provide descriptors directly. Decode provides physical slots
+  // with up to three valid tokens in the final microblock.
+  auto read_descriptor = [&](int32_t i) {
+    if (compact) {
+      return group[i];
+    }
+    const int32_t col = (i % stride) * kRatio;
+    const int32_t* block = group + (i / stride) * width + col;
+    if (col + kRatio <= width) {
+      return block[0] < 0 ? -1 : block[0] + kRatio - 1;
+    }
+    int32_t valid = 0;
+    while (col + valid < width && block[valid] >= 0) {
+      ++valid;
+    }
+    return valid ? block[0] + valid - 1 : -1;
+  };
+  for (int32_t i = tid; i < kTableSize; i += kThreads) {
+    first[i] = -1;
+    masks[i] = 0;
   }
-  if (tid == 0) {
-    smem_count = 0;
+  // Hash probes and the final scatter both revisit the same slots.
+  for (int32_t i = tid; i < count; i += kThreads) {
+    descriptors[i] = read_descriptor(i);
   }
   __syncthreads();
-
-  auto insert_desc = [&](int32_t desc, uint32_t bit) {
-    // Shift out low 2 bits (always 3 for complete microblocks) so all 4096
-    // buckets are used evenly.
-    uint32_t h = (((static_cast<uint32_t>(desc) >> 2) * 2654435761u) ^
-                  (static_cast<uint32_t>(desc) & 3u)) &
-                 kMask;
+  for (int32_t i = tid; i < count; i += kThreads) {
+    const int32_t desc = descriptors[i];
+    if (desc < 0) {
+      buckets[i] = -1;
+      continue;
+    }
+    uint32_t h = qsa_descriptor_hash(desc) & kMask;
     while (true) {
-      int32_t prev = smem_keys[h];
-      if (prev == desc) {
-        atomicOr(&smem_masks[h], bit);
-        break;
-      }
-      if (prev == -1) {
-        int32_t old = atomicCAS(&smem_keys[h], -1, desc);
-        if (old == -1 || old == desc) {
-          atomicOr(&smem_masks[h], bit);
-          break;
+      const int32_t prev = atomicCAS(&first[h], -1, i);
+      if (prev < 0 || descriptors[prev] == desc) {
+        if (prev > i) {
+          atomicMin(&first[h], i);
         }
+        atomicOr(&masks[h], 1u << (i / stride));
+        buckets[i] = static_cast<int16_t>(h);
+        break;
       }
       h = (h + 1u) & kMask;
     }
-  };
-
-  const bool is_compact = (width == kTopK + 1);
-  const int32_t num_full = width / kRatio;
-  const int32_t rem = width % kRatio;
-  const int32_t row_base = grp * kGroupQ;
-
-  for (int32_t ql = 0; ql < kGroupQ; ++ql) {
-    const int32_t r = row_base + ql;
-    if (r >= rows) {
-      break;
-    }
-    const int32_t* row_ptr = selected + static_cast<int64_t>(r) * width;
-    const uint32_t bit = 1u << ql;
-    if (is_compact) {
-      for (int32_t j = tid; j < width; j += kThreads) {
-        const int32_t desc = row_ptr[j];
-        if (desc >= 0) {
-          insert_desc(desc, bit);
-        }
-      }
-    } else {
-      for (int32_t j = tid; j < num_full; j += kThreads) {
-        const int32_t b0 = row_ptr[j * kRatio];
-        if (b0 >= 0) {
-          insert_desc(b0 + (kRatio - 1), bit);
-        }
-      }
-      if (tid == 0 && rem > 0) {
-        const int32_t p0 = row_ptr[num_full * kRatio];
-        if (p0 >= 0) {
-          int32_t valid = 1;
-          for (int32_t t = 1; t < rem; ++t) {
-            if (row_ptr[num_full * kRatio + t] >= 0) {
-              ++valid;
-            } else {
-              break;
-            }
-          }
-          insert_desc(p0 + (valid - 1), bit);
-        }
-      }
+  }
+  __syncthreads();
+  for (int32_t i = tid; i < ((count + 31) & ~31); i += kThreads) {
+    const bool keep = i < count && buckets[i] >= 0 && first[buckets[i]] == i;
+    const uint32_t bits = __ballot_sync(0xffffffffu, keep);
+    if ((tid & 31) == 0) {
+      winners[i / 32] = bits;
     }
   }
   __syncthreads();
-
-  // Warp-ballot coalesced compaction: contiguous HBM stores per warp.
-  const int32_t lane = tid & 31;
-  const uint32_t lane_mask_lt = (1u << lane) - 1u;
-  int32_t* out_b = union_blocks + static_cast<int64_t>(grp) * max_out_blocks;
-  int32_t* out_m = union_masks + static_cast<int64_t>(grp) * max_out_blocks;
-  for (int32_t base = 0; base < kTableSize; base += kThreads) {
-    const int32_t idx = base + tid;
-    const int32_t key = smem_keys[idx];
-    const bool valid = (key >= 0);
-    const uint32_t bm = __ballot_sync(0xffffffffu, valid);
-    if (bm != 0u) {
-      int32_t wbase = 0;
-      const int32_t leader = __ffs(bm) - 1;
-      if (lane == leader) {
-        wbase = atomicAdd(&smem_count, __popc(bm));
-      }
-      wbase = __shfl_sync(0xffffffffu, wbase, leader);
-      if (valid) {
-        const int32_t pos = wbase + __popc(bm & lane_mask_lt);
-        out_b[pos] = key;
-        out_m[pos] = static_cast<int32_t>(smem_masks[idx]);
-      }
-    }
+  uint32_t bits = tid * 32 < count ? winners[tid] : 0u;
+  int32_t pos = 0;
+  int32_t total = 0;
+  Scan(scan).ExclusiveSum(__popc(bits), pos, total);
+  if (tid * 32 < count) {
+    offsets[tid] = pos;
   }
   __syncthreads();
-
-  const int32_t total = smem_count;
+  // Scatter each winning warp in parallel. A serial walk of the mask
+  // would issue up to 32 dependent slot reads on a single lane.
+  const uint32_t lane = tid & 31;
+  for (int32_t i = tid; i < count; i += kThreads) {
+    const uint32_t word = winners[i / 32];
+    if ((word >> lane) & 1u) {
+      const int32_t out = offsets[i / 32] + __popc(word & ((1u << lane) - 1u));
+      blocks_out[out] = descriptors[i];
+      masks_out[out] = static_cast<int32_t>(masks[buckets[i]]);
+    }
+  }
   const int32_t tiles = (total + 15) / 16;
   const int32_t padded = tiles * 16;
   if (tid == 0) {
@@ -3377,8 +3598,8 @@ __global__ void __launch_bounds__(kThreads)
   }
   for (int32_t i = total + tid; i < padded && i < max_out_blocks;
        i += kThreads) {
-    out_b[i] = -1;
-    out_m[i] = 0;
+    blocks_out[i] = -1;
+    masks_out[i] = 0;
   }
 }
 
@@ -3483,7 +3704,7 @@ qwen4_qsa_build_group_union(const torch::Tensor& selected_slots,
   auto sel_c = selected_slots.contiguous();
   CHECK_EQ(sel_c.dim(), 2);
   CHECK_EQ(sel_c.scalar_type(), torch::kInt32);
-  CHECK_EQ(group_size, 6) << "qwen4_qsa_build_group_union expects group_size=6";
+  CHECK((group_size >= 1 && group_size <= kRatio) || group_size == 6);
   const int64_t rows = sel_c.size(0);
   const int64_t width = sel_c.size(1);
   CHECK_GT(width, 0);
@@ -3504,7 +3725,7 @@ qwen4_qsa_build_group_union(const torch::Tensor& selected_slots,
 
   const c10::cuda::CUDAGuard guard(sel_c.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
-  qwen4_qsa_build_group_union_kernel<6, 4096, 512>
+  qwen4_qsa_build_group_union_kernel<4096, 512>
       <<<static_cast<uint32_t>(num_groups), 512, 0, stream>>>(
           sel_c.data_ptr<int32_t>(),
           union_blocks.data_ptr<int32_t>(),
@@ -3512,6 +3733,7 @@ qwen4_qsa_build_group_union(const torch::Tensor& selected_slots,
           active_tiles.data_ptr<int32_t>(),
           static_cast<int32_t>(rows),
           static_cast<int32_t>(width),
+          static_cast<int32_t>(group_size),
           static_cast<int32_t>(max_out_blocks));
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return {union_blocks, union_masks, active_tiles};

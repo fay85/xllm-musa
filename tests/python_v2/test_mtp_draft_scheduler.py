@@ -117,7 +117,11 @@ def _view(lengths: tuple[int, ...]) -> AttentionMetadataView:
 def test_mtp_graph_keeps_a_scheduler_for_each_later_step() -> None:
     lengths = (6, 7, 8, 9, 1, 1, 5, 8)
     builder = _builder()
-    captured = builder.allocate_persistent(_batch(MtpDraftMetadata(torch.tensor([3, 7]), 3), lengths), _view(lengths))
+    batch = _batch(MtpDraftMetadata(torch.tensor([3, 7]), 3), lengths)
+    captured = builder.allocate_persistent(batch, _view(lengths))
+    captured.graph_scheduler_usage.packed = True
+    later = replace(captured, graph_scheduler=captured.draft_step_schedulers[-1])
+    assert later.consume_graph_scheduler() is captured.draft_step_schedulers[-1]
 
     replay = _batch(_Sampling(torch.tensor([3]), 3), lengths)
     builder.update_persistent(captured, replay, _view(lengths))
@@ -135,6 +139,15 @@ def test_mtp_graph_keeps_a_scheduler_for_each_later_step() -> None:
     assert [step.data_ptr() for step in captured.draft_step_lengths] == step_addresses
     assert captured.draft_step_schedulers[0].tolist() == [10, 1]
     assert captured.draft_step_schedulers[1].tolist() == [11, 1]
+
+    packed = builder.allocate_persistent(batch, _view(lengths))
+    packed.graph_scheduler_usage.packed = True
+    with patch.object(builder, "_build_graph_scheduler") as rebuild:
+        for rows, expected in (([3, 7], [[10, 9], [11, 10]]), ([2, -1], [[9, 1], [10, 1]])):
+            replay = _batch(_Sampling(torch.tensor(rows), 3), lengths)
+            builder.update_persistent(packed, replay, _view(lengths))
+            assert [step.tolist() for step in packed.draft_step_lengths] == expected
+        rebuild.assert_not_called()
 
 
 def test_qwen4_tp_draft_selects_sparse_graph_with_idle_dp_peer() -> None:

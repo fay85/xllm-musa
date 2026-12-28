@@ -343,6 +343,135 @@ def _combine_and_norm(groups: int, width: int) -> object:
     return _kernel
 
 
+@cache
+@tilelang.jit(
+    pass_configs={
+        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False,
+        tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
+    }
+)
+def _hc_prefill_down(block_n: int) -> object:
+    rows = T.dynamic("rows")
+    columns = T.dynamic("columns")
+    block_m, block_k = 64, 128
+
+    @T.prim_func
+    def _kernel(
+        normed: T.Tensor((rows, 8192), "bfloat16"),
+        weight: T.Tensor((columns, 8192), "bfloat16"),
+        low: T.Tensor((rows, 256), "bfloat16"),
+        inject: T.Tensor((rows, 4), "bfloat16"),
+    ) -> None:
+        with T.Kernel(T.ceildiv(columns, block_n), T.ceildiv(rows, block_m), threads=128) as (bx, by):
+            x_shared = T.alloc_shared((block_m, block_k), "bfloat16")
+            w_shared = T.alloc_shared((block_n, block_k), "bfloat16")
+            acc = T.alloc_fragment((block_m, block_n), "float32")
+            T.clear(acc)
+            for tile in T.Pipelined(8192 // block_k, num_stages=5):
+                T.copy(normed[by * block_m, tile * block_k], x_shared)
+                T.copy(weight[bx * block_n, tile * block_k], w_shared)
+                T.gemm(x_shared, w_shared, acc, transpose_B=True)
+            if bx < 256 // block_n:
+                for row, col in T.Parallel(block_m, block_n):
+                    if by * block_m + row < rows:
+                        scaled = T.cast(T.cast(acc[row, col], "bfloat16"), "float32") * 0.25
+                        gate = 1.0 / (1.0 + T.exp(-scaled))
+                        low[by * block_m + row, bx * block_n + col] = T.cast(scaled * gate, "bfloat16")
+            else:
+                for row, col in T.Parallel(block_m, block_n):
+                    if by * block_m + row < rows and col < 4:
+                        inject[by * block_m + row, col] = T.cast(acc[row, col], "bfloat16")
+
+    return _kernel
+
+
+def hc_prefill_down(normed: torch.Tensor, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Keep each 8192-wide K reduction in one CTA, rounding to BF16 before SiLU."""
+    rows = normed.size(0)
+    low = normed.new_empty((rows, 256))
+    inject = normed.new_empty((rows, 4))
+    _hc_prefill_down(32 if rows <= 384 else 64)(normed.contiguous(), weight.contiguous(), low, inject)
+    return low, inject if weight.size(0) == 264 else None
+
+
+_HC_SPLITS = 32
+
+
+@cache
+@tilelang.jit(
+    pass_configs={
+        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+        tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
+    }
+)
+def _hc_decode_partials() -> object:
+    rows = T.dynamic("rows")
+    block_m, block_n, block_k = 64, 64, 128
+    split_width = 8192 // _HC_SPLITS
+
+    @T.prim_func
+    def _kernel(
+        normed: T.Tensor((rows, 8192), "bfloat16"),
+        weight: T.Tensor((264, 8192), "bfloat16"),
+        partial: T.Tensor((_HC_SPLITS, rows, 264), "float32"),
+    ) -> None:
+        with T.Kernel(T.ceildiv(264, block_n), _HC_SPLITS, T.ceildiv(rows, block_m), threads=256) as (bx, split, by):
+            inputs = T.alloc_shared((block_m, block_k), "bfloat16")
+            weights = T.alloc_shared((block_n, block_k), "bfloat16")
+            acc = T.alloc_fragment((block_m, block_n), "float32")
+            T.clear(acc)
+            for tile in T.Pipelined(split_width // block_k, num_stages=2):
+                start = split * split_width + tile * block_k
+                T.copy(normed[by * block_m, start], inputs)
+                T.copy(weight[bx * block_n, start], weights)
+                T.gemm(inputs, weights, acc, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+            for row, col in T.Parallel(block_m, block_n):
+                if by * block_m + row < rows and bx * block_n + col < 264:
+                    partial[split, by * block_m + row, bx * block_n + col] = acc[row, col]
+
+    return _kernel
+
+
+@cache
+@tilelang.jit(pass_configs=_FUSION_PASS_CONFIG)
+def _hc_decode_reduce() -> object:
+    rows = T.dynamic("rows")
+
+    @T.prim_func
+    def _kernel(
+        partial: T.Tensor((_HC_SPLITS, rows, 264), "float32"),
+        low: T.Tensor((rows, 256), "bfloat16"),
+        inject: T.Tensor((rows, 4), "bfloat16"),
+    ) -> None:
+        with T.Kernel(rows, threads=288) as (row,):
+            col = T.get_thread_binding()
+            if col < 260:
+                total = T.alloc_local((1,), "float32")
+                total[0] = 0.0
+                for split in T.unroll(_HC_SPLITS):
+                    total[0] += partial[split, row, col]
+                if col < 256:
+                    scaled = T.cast(T.cast(total[0], "bfloat16"), "float32") * 0.25
+                    low[row, col] = T.cast(scaled * (1.0 / (1.0 + T.exp(-scaled))), "bfloat16")
+                else:
+                    inject[row, col - 256] = T.cast(total[0], "bfloat16")
+
+    return _kernel
+
+
+def hc_decode_down_silu_inject(normed: torch.Tensor, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reduce fixed K partitions before BF16 rounding, SiLU and four-stream injection."""
+    rows = len(normed)
+    partial = normed.new_empty((_HC_SPLITS, rows, 264), dtype=torch.float32)
+    low = normed.new_empty((rows, 256))
+    inject = normed.new_empty((rows, 4))
+    _hc_decode_partials()(normed.contiguous(), weight, partial)
+    _hc_decode_reduce()(partial, low, inject)
+    return low, inject
+
+
 @tilelang.jit(pass_configs=_FUSION_PASS_CONFIG)
 def _hc_down_silu_inject(rows: int, lowrank: int, inject_cols: int, width: int, hc_count: int) -> object:
     total_cols = lowrank + inject_cols
@@ -691,30 +820,6 @@ def _moe_shared_w2_gate_add(rows: int, hidden: int, inter: int) -> object:
 
 
 @tilelang.jit(pass_configs=_FUSION_PASS_CONFIG)
-def _mix_streams(groups: int, width: int) -> object:
-    rows = T.dynamic("rows")
-
-    @T.prim_func
-    def _kernel(
-        normed: T.Tensor((rows, groups, width), "bfloat16"),
-        gate: T.Tensor((rows, groups, width), "bfloat16"),
-        output: T.Tensor((rows, width), "bfloat16"),
-    ) -> None:
-        with T.Kernel(rows, T.ceildiv(width, 256), threads=128) as (row, block):
-            for offset in T.Parallel(256):
-                column = block * 256 + offset
-                if column < width:
-                    total = T.alloc_local((1,), "float32")
-                    total[0] = 0.0
-                    for group in T.unroll(groups):
-                        scale = 1.0 / (1.0 + T.exp(-T.cast(gate[row, group, column], "float32")))
-                        total[0] += T.cast(normed[row, group, column], "float32") * scale
-                    output[row, column] = T.cast(total[0] / groups, "bfloat16")
-
-    return _kernel
-
-
-@tilelang.jit(pass_configs=_FUSION_PASS_CONFIG)
 def _combine_streams(groups: int, width: int) -> object:
     rows = T.dynamic("rows")
     inject_stride = T.dynamic("inject_stride")
@@ -743,13 +848,6 @@ def grouped_norm(streams: torch.Tensor, weight: torch.Tensor, eps: float) -> tor
     _, groups, width = streams.shape
     output = torch.empty_like(streams, memory_format=torch.contiguous_format)
     _grouped_norm(groups, width)(streams, weight.view(groups, width), output, eps)
-    return output
-
-
-def mix_streams(normed: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    rows, groups, width = normed.shape
-    output = normed.new_empty((rows, width))
-    _mix_streams(groups, width)(normed, gate.view_as(normed), output)
     return output
 
 

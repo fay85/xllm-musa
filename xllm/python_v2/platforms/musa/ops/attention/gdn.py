@@ -35,7 +35,6 @@ from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
     GdnStateCache,
     same_state_indices,
 )
-from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
 from xllm.python_v2.platforms.musa.ops.attention.causal_conv1d import (
     causal_conv1d_decode,
     causal_conv1d_prefill,
@@ -52,6 +51,7 @@ from xllm.python_v2.platforms.musa.ops.linear import (
     RowParallelLinear,
 )
 from xllm.python_v2.platforms.musa.ops.normalization import fast_rms_norm_gated_fp8, rms_norm_gated, rms_norm_gated_fp8
+from xllm.python_v2.platforms.musa.ops.qwen4_projection import Qwen4InputProjection, Qwen4OutputProjection
 
 
 class GdnConfig(Protocol):
@@ -67,6 +67,9 @@ class GdnConfig(Protocol):
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
+    input_projection = ColumnParallelLinear
+    output_projection = RowParallelLinear
+
     def __init__(self, cfg: GdnConfig, layer_id: int, dtype: torch.dtype, device: torch.device) -> None:
         super().__init__()
         self.cfg = cfg
@@ -80,10 +83,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if dtype != torch.bfloat16 or self.conv_kernel_size != 4:
             raise NotImplementedError("MUSA Qwen3.5 GDN requires BF16 activations and convolution width 4")
         self._projection_sizes = (self.conv_dim, self.value_dim, self.num_v_heads, self.num_v_heads)
-        self.in_proj = ColumnParallelLinear(
+        self.in_proj = self.input_projection(
             cfg.hidden_size, sum(self._projection_sizes), cfg.tp_size, dtype=dtype, device=device
         )
-        self.out_proj = RowParallelLinear(self.value_dim, cfg.hidden_size, cfg.tp_size, dtype=dtype, device=device)
+        self.out_proj = self.output_projection(self.value_dim, cfg.hidden_size, cfg.tp_size, dtype=dtype, device=device)
         if cfg.weight_quant_method == "fp8":
             reserve_fp8_weight_storage(self.in_proj)
             reserve_fp8_weight_storage(self.out_proj)
@@ -194,13 +197,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         else:
             read, write = metadata.read_state_indices, metadata.write_state_indices
             conv = cache.conv_state[:, : self.conv_kernel_size - 1, :]
-            slots = metadata.get_prefill_slots() if metadata.is_prefill else torch.where(write > 0, write, -1)
-            if cache.checkpoint_stride == 1:
-                ssm_read, ssm_write = read, write
-            elif read.data_ptr() == write.data_ptr():
-                ssm_read = ssm_write = read * cache.checkpoint_stride
-            else:
-                ssm_read, ssm_write = read * cache.checkpoint_stride, write * cache.checkpoint_stride
+            indices = metadata.state_indices(cache.checkpoint_stride)
+            slots, valid = indices.conv_slots, indices.valid
+            ssm_read, ssm_write = indices.ssm_read, indices.ssm_write
             if metadata.is_prefill:
                 native_prefill_supported = (
                     mixed_qkv.device.type == "musa"
@@ -215,7 +214,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     scatter_gdn_conv_prefix(cache.conv_state, write, conv_prefix)
                     valid = metadata.get_pcp_recv_valid()
                 else:
-                    valid = metadata.get_prefill_valid()
                     if read.data_ptr() != write.data_ptr() and (
                         metadata.validity_host_values is None or any(metadata.validity_host_values)
                     ):
@@ -339,20 +337,27 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                         single_slot_id=single_slot_id * cache.checkpoint_stride if single_slot_id >= 0 else -1,
                     )
             else:
-                valid = metadata.has_initial_state & (read > 0)
                 copy_gdn_state_rows(cache.conv_state, read, write, valid)
                 copy_gdn_state_rows(cache.ssm_state, ssm_read, ssm_write, valid)
-                mixed_qkv = causal_conv1d_decode(mixed_qkv, self.conv1d_weight, conv, slots, metadata.cu_seqlens)
-                output = fused_recurrent_gated_delta_rule_packed_decode(
-                    mixed_qkv.contiguous(),
-                    a.contiguous(),
-                    b.contiguous(),
-                    self.A_log,
-                    self.dt_bias,
-                    cache.ssm_state,
-                    torch.where(write > 0, ssm_write, -1).contiguous(),
-                    self.key_head_dim**-0.5,
-                )
+                if cache.checkpoint_stride == 1 and self._supports_direct_verify(mixed_qkv, cache):
+                    mixed_qkv = causal_conv1d_spec_verify(
+                        mixed_qkv.unsqueeze(1), self.conv1d_weight, conv, *indices.single_step_conv
+                    )
+                    output = self._verify_recurrence(
+                        mixed_qkv, a, b, cache, indices.ssm_slots, indices.ssm_slots, shared=True
+                    )
+                else:
+                    mixed_qkv = causal_conv1d_decode(mixed_qkv, self.conv1d_weight, conv, slots, metadata.cu_seqlens)
+                    output = fused_recurrent_gated_delta_rule_packed_decode(
+                        mixed_qkv.contiguous(),
+                        a.contiguous(),
+                        b.contiguous(),
+                        self.A_log,
+                        self.dt_bias,
+                        cache.ssm_state,
+                        indices.ssm_slots,
+                        self.key_head_dim**-0.5,
+                    )
         output = output.view(-1, self.num_v_heads, self.value_head_dim)
         if isinstance(self.out_proj, MusaFP8RowParallelLinear) and self.value_head_dim == 128:
             quantized, scales = fast_rms_norm_gated_fp8(output, z, self.norm_weight, self.cfg.rms_norm_eps)
@@ -371,6 +376,62 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _uses_sigmoid_gate(self) -> bool:
         return False
+
+    def _supports_direct_verify(self, mixed_qkv: torch.Tensor, cache: GdnStateCache) -> bool:
+        return (
+            self._uses_sigmoid_gate()
+            and mixed_qkv.device.type == "musa"
+            and mixed_qkv.dtype == torch.bfloat16
+            and cache.ssm_state.dtype == torch.float32
+            and self.key_head_dim == self.value_head_dim == 128
+            and not isinstance(self.out_proj, MusaFP8RowParallelLinear)
+        )
+
+    def _verify_recurrence(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        cache: GdnStateCache,
+        read: torch.Tensor,
+        write: torch.Tensor,
+        *,
+        shared: bool,
+    ) -> torch.Tensor | None:
+        requests, width, _ = mixed_qkv.shape
+        min_tilelang_heads = 128 if width in (1, 4) else 256
+        if shared and (width > 4 or requests * self.num_v_heads >= min_tilelang_heads):
+            from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_direct import try_verify_in_place
+
+            output = try_verify_in_place(
+                mixed_qkv,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                cache.ssm_state,
+                read,
+                write,
+                self.num_k_heads,
+                self.key_head_dim**-0.5,
+            )
+            if output is not None:
+                return output
+        if width > 4 or (requests != 1 and not shared):
+            return None
+        return torch.ops.xllm_ops.qwen4_gdn_spec_verify(
+            mixed_qkv,
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            cache.ssm_state,
+            read,
+            write,
+            None,
+            self.num_k_heads,
+            self.key_head_dim**-0.5,
+        )
 
     def _exchange_pcp_prefix(self, pcp_ctx: object, mixed_qkv: torch.Tensor, ssm_state: torch.Tensor) -> None:
         if pcp_ctx.receives_prefix_state:
@@ -496,45 +557,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             publish_gdn_verify_checkpoints(intermediate, cache.ssm_state, write)
             return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
-        if (
-            self._uses_sigmoid_gate()
-            and mixed_qkv.device.type == "musa"
-            and mixed_qkv.dtype == torch.bfloat16
-            and cache.ssm_state.dtype == torch.float32
-            and self.key_head_dim == self.value_head_dim == 128
-            and not isinstance(self.out_proj, MusaFP8RowParallelLinear)
-        ):
-            output = None
-            min_tilelang_heads = 128 if width == 4 else 256
-            if shared and (width > 4 or requests * self.num_v_heads >= min_tilelang_heads):
-                from xllm.python_v2.platforms.musa.ops.tilelang.gdn_verify_direct import try_verify_in_place
-
-                output = try_verify_in_place(
-                    mixed_qkv,
-                    a,
-                    b,
-                    self.A_log,
-                    self.dt_bias,
-                    cache.ssm_state,
-                    metadata.checkpoint_read_indices,
-                    write,
-                    self.num_k_heads,
-                    self.key_head_dim**-0.5,
-                )
-            if output is None and width <= 4 and (requests == 1 or shared):
-                output = torch.ops.xllm_ops.qwen4_gdn_spec_verify(
-                    mixed_qkv,
-                    a,
-                    b,
-                    self.A_log,
-                    self.dt_bias,
-                    cache.ssm_state,
-                    metadata.checkpoint_read_indices,
-                    write,
-                    None,
-                    self.num_k_heads,
-                    self.key_head_dim**-0.5,
-                )
+        if self._supports_direct_verify(mixed_qkv, cache):
+            output = self._verify_recurrence(
+                mixed_qkv, a, b, cache, metadata.checkpoint_read_indices, write, shared=shared
+            )
             if output is not None:
                 output = self._output_norm(output, z)
                 return self._project_output(output.reshape(-1, self.value_dim), projection_output)
@@ -575,12 +601,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
 
 class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
-    def _project_output(self, hidden: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor:
-        metadata = get_execution_context(PagedAttentionMetadata)
-        widths = metadata.small_cached_pair(len(hidden)) if metadata is not None and metadata.is_prefill else None
-        if widths is not None and output is None and self.cfg.tp_size == 1:
-            return torch.cat([self.out_proj(part) for part in hidden.split(widths)])
-        return super()._project_output(hidden, output)
+    input_projection = Qwen4InputProjection
+    output_projection = Qwen4OutputProjection
 
     def _supports_fused_verify_norm(self) -> bool:
         return self.cfg.linear_output_gate == "silu"

@@ -19,10 +19,12 @@ limitations under the License.
 #include <torch_musa/csrc/core/MUSAGuard.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/qwen4/kernel_utils.cuh"
 
 namespace xllm::kernel::musa {
 namespace {
@@ -32,8 +34,15 @@ using Half4 = _Float16 __attribute__((ext_vector_type(4)));
 
 constexpr int32_t kWarpSize = 32;
 constexpr int32_t kTopK = 8;
-constexpr int32_t kMaxSmallTokens = 8;
-constexpr int32_t kMaxSmallAssignments = kMaxSmallTokens * kTopK;
+constexpr int32_t kDecodeHidden = 2048;
+constexpr int32_t kDecodeIntermediate = 256;
+constexpr int32_t kRowsPerTile = 8;
+constexpr int32_t kMaxRouterRows = 32;
+constexpr int32_t kTileAssignments = kMaxRouterRows * kTopK;
+constexpr int32_t kFp8RoutesPerBlock = 2;
+constexpr int32_t kBf16RoutesPerBlock = 4;
+static_assert(kTopK % kFp8RoutesPerBlock == 0);
+static_assert(kTopK % kBf16RoutesPerBlock == 0);
 constexpr int32_t kSortedAsgnBits = 10;
 constexpr int32_t kSortedAsgnMask = (1 << kSortedAsgnBits) - 1;  // 1023
 
@@ -117,9 +126,8 @@ __device__ __forceinline__ bool try_bf16_topk8(const float* vals,
   return true;
 }
 
-// Single-CTA warp-per-row softmax + topk=8 + renorm + expert-ID sort for L2
-// reuse across tokens in M=2..4 verify without increasing GEMV register
-// pressure.
+// One warp per row. Sort locally for L2 reuse, keeping global assignment
+// indices so each expert writes the original token and route.
 template <typename logit_t, bool kSortAssignments>
 __global__ void moe_softmax_topk8_kernel(
     const logit_t* __restrict__ router_logits,
@@ -130,11 +138,14 @@ __global__ void moe_softmax_topk8_kernel(
     int32_t num_experts) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x) / kWarpSize;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) % kWarpSize;
-  __shared__ int32_t s_ids[kMaxSmallAssignments];
+  __shared__ int32_t s_ids[kTileAssignments];
 
-  if (warp < num_tokens) {
+  const int32_t tile_rows = blockDim.x / kWarpSize;
+  const int32_t start = blockIdx.x * tile_rows;
+  const int32_t row = start + warp;
+  if (row < num_tokens) {
     const logit_t* row_ptr =
-        router_logits + static_cast<int64_t>(warp) * num_experts;
+        router_logits + static_cast<int64_t>(row) * num_experts;
     float vals[8];
     int32_t idxs[8];
     if constexpr (std::is_same_v<logit_t, Bf16>) {
@@ -216,13 +227,13 @@ __global__ void moe_softmax_topk8_kernel(
         sum_w += w[k];
       }
       const float inv_sum = 1.0f / sum_w;
-      const int32_t base = warp * kTopK;
+      const int32_t base = row * kTopK;
 #pragma unroll
       for (int32_t choice = 0; choice < kTopK; ++choice) {
         topk_weights[base + choice] = w[choice] * inv_sum;
         topk_ids[base + choice] = top_i[choice];
         if constexpr (kSortAssignments) {
-          s_ids[base + choice] =
+          s_ids[warp * kTopK + choice] =
               (top_i[choice] << kSortedAsgnBits) | (base + choice);
         }
       }
@@ -231,7 +242,7 @@ __global__ void moe_softmax_topk8_kernel(
 
   if constexpr (kSortAssignments) {
     __syncthreads();
-    const int32_t total_assign = num_tokens * kTopK;
+    const int32_t total_assign = min(tile_rows, num_tokens - start) * kTopK;
     const int32_t assignment = static_cast<int32_t>(threadIdx.x);
     if (assignment < total_assign) {
       const int32_t key = s_ids[assignment];
@@ -240,12 +251,12 @@ __global__ void moe_softmax_topk8_kernel(
       for (int32_t other_index = 0; other_index < total_assign; ++other_index) {
         rank += s_ids[other_index] < key;
       }
-      sorted_assignments[rank] = key;
+      sorted_assignments[start * kTopK + rank] = key;
     }
   }
 }
 
-template <int32_t kBlockN, int32_t kBlockK, bool kUseSorted>
+template <int32_t kBlockN, int32_t kBlockK, bool kUseSorted, bool kFixed>
 __global__ void moe_w13_fp8_swiglu_kernel(
     const Bf16* __restrict__ input,
     const int32_t* __restrict__ local_ids,
@@ -256,53 +267,60 @@ __global__ void moe_w13_fp8_swiglu_kernel(
     int64_t num_tokens,
     int64_t topk,
     int64_t num_experts,
-    int64_t hidden,
-    int64_t intermediate,
-    int64_t scale_k_cols) {
+    int64_t runtime_hidden,
+    int64_t runtime_intermediate) {
+  using Index = std::conditional_t<kFixed, int32_t, int64_t>;
+  const Index hidden = kFixed ? kDecodeHidden : runtime_hidden;
+  const Index intermediate =
+      kFixed ? kDecodeIntermediate : runtime_intermediate;
+  const Index scale_k_cols = hidden / 128;
   static_assert(kBlockK <= 32 && (kBlockK & (kBlockK - 1)) == 0);
-  const int32_t thread_n = threadIdx.x / kBlockK;
+  constexpr int32_t kRoutes = kFixed ? kFp8RoutesPerBlock : 1;
+  const int32_t thread_n = (threadIdx.x / kBlockK) % kBlockN;
   const int32_t thread_k = threadIdx.x % kBlockK;
-  int64_t assignment;
-  int64_t token;
+  Index assignment;
+  Index token;
   int32_t expert;
   if constexpr (kUseSorted) {
-    const int32_t packed = sorted_assignments[blockIdx.x];
+    const int32_t route =
+        blockIdx.x * kRoutes + threadIdx.x / (kBlockK * kBlockN);
+    const int32_t packed = sorted_assignments[route];
     expert = packed >> kSortedAsgnBits;
     assignment = packed & kSortedAsgnMask;
     token = assignment >> 3;
   } else {
-    const int64_t route = blockIdx.x;
+    const Index route = blockIdx.x;
     token = blockIdx.y;
     assignment = token * topk + route;
     expert = (token < num_tokens) ? local_ids[assignment] : -1;
   }
-  const int64_t n_tile = blockIdx.z;
-  const int64_t output_n = n_tile * kBlockN + thread_n;
+  const Index n_tile = blockIdx.z;
+  const Index output_n = n_tile * kBlockN + thread_n;
   const bool valid =
       expert >= 0 && expert < num_experts && output_n < intermediate;
   float gate = 0.0f;
   float up = 0.0f;
   if (valid) {
     const Bf16* input_row = input + token * hidden;
-    const int64_t expert_weight_offset =
-        static_cast<int64_t>(expert) * 2 * intermediate * hidden;
-    const int64_t expert_scale_offset =
-        static_cast<int64_t>(expert) * (2 * intermediate / 128) * scale_k_cols;
-    const int64_t gate_row = output_n;
-    const int64_t up_row = intermediate + output_n;
+    const Index expert_weight_offset =
+        static_cast<Index>(expert) * 2 * intermediate * hidden;
+    const Index expert_scale_offset =
+        static_cast<Index>(expert) * (2 * intermediate / 128) * scale_k_cols;
+    const Index gate_row = output_n;
+    const Index up_row = intermediate + output_n;
     const uint8_t* w_gate = weight + expert_weight_offset + gate_row * hidden;
     const uint8_t* w_up = weight + expert_weight_offset + up_row * hidden;
     const float* s_gate =
         weight_scale + expert_scale_offset + (gate_row / 128) * scale_k_cols;
     const float* s_up =
         weight_scale + expert_scale_offset + (up_row / 128) * scale_k_cols;
-    for (int64_t column = static_cast<int64_t>(thread_k) * 16; column < hidden;
-         column += static_cast<int64_t>(kBlockK) * 16) {
+    for (Index column = static_cast<Index>(thread_k) * 16; column < hidden;
+         column += static_cast<Index>(kBlockK) * 16) {
       const uint4 wg_u = *reinterpret_cast<const uint4*>(w_gate + column);
       const uint4 wu_u = *reinterpret_cast<const uint4*>(w_up + column);
       const uint4 in0 = *reinterpret_cast<const uint4*>(input_row + column);
       const uint4 in1 = *reinterpret_cast<const uint4*>(input_row + column + 8);
-      const int64_t scale_k = column >> 7;
+      const Index scale_k = column >> 7;
       const float gate_scale = s_gate[scale_k];
       const float up_scale = s_up[scale_k];
       const uint32_t wg_words[4] = {wg_u.x, wg_u.y, wg_u.z, wg_u.w};
@@ -351,7 +369,7 @@ __global__ void moe_w13_fp8_swiglu_kernel(
   }
 }
 
-template <int32_t kBlockN, int32_t kBlockK, bool kUseSorted>
+template <int32_t kBlockN, int32_t kBlockK, bool kUseSorted, bool kFixed>
 __global__ void moe_w13_bf16_swiglu_kernel(
     const Bf16* __restrict__ input,
     const int32_t* __restrict__ local_ids,
@@ -361,40 +379,47 @@ __global__ void moe_w13_bf16_swiglu_kernel(
     int64_t num_tokens,
     int64_t topk,
     int64_t num_experts,
-    int64_t hidden,
-    int64_t intermediate) {
+    int64_t runtime_hidden,
+    int64_t runtime_intermediate) {
+  using Index = std::conditional_t<kFixed, int32_t, int64_t>;
+  const Index hidden = kFixed ? kDecodeHidden : runtime_hidden;
+  const Index intermediate =
+      kFixed ? kDecodeIntermediate : runtime_intermediate;
+  constexpr int32_t kRoutes = kFixed ? kBf16RoutesPerBlock : 1;
   static_assert(kBlockK <= 32 && (kBlockK & (kBlockK - 1)) == 0);
-  const int32_t thread_n = threadIdx.x / kBlockK;
+  const int32_t thread_n = (threadIdx.x / kBlockK) % kBlockN;
   const int32_t thread_k = threadIdx.x % kBlockK;
-  int64_t assignment;
-  int64_t token;
+  Index assignment;
+  Index token;
   int32_t expert;
   if constexpr (kUseSorted) {
-    const int32_t packed = sorted_assignments[blockIdx.x];
+    const int32_t route =
+        blockIdx.x * kRoutes + threadIdx.x / (kBlockK * kBlockN);
+    const int32_t packed = sorted_assignments[route];
     expert = packed >> kSortedAsgnBits;
     assignment = packed & kSortedAsgnMask;
     token = assignment >> 3;
   } else {
-    const int64_t route = blockIdx.x;
+    const Index route = blockIdx.x;
     token = blockIdx.y;
     assignment = token * topk + route;
     expert = (token < num_tokens) ? local_ids[assignment] : -1;
   }
-  const int64_t n_tile = blockIdx.z;
-  const int64_t output_n = n_tile * kBlockN + thread_n;
+  const Index n_tile = blockIdx.z;
+  const Index output_n = n_tile * kBlockN + thread_n;
   const bool valid =
       expert >= 0 && expert < num_experts && output_n < intermediate;
   float gate = 0.0f;
   float up = 0.0f;
   if (valid) {
     const Bf16* input_row = input + token * hidden;
-    const int64_t expert_weight_offset =
-        static_cast<int64_t>(expert) * 2 * intermediate * hidden;
+    const Index expert_weight_offset =
+        static_cast<Index>(expert) * 2 * intermediate * hidden;
     const Bf16* w_gate = weight + expert_weight_offset + output_n * hidden;
     const Bf16* w_up =
         weight + expert_weight_offset + (intermediate + output_n) * hidden;
-    for (int64_t column = static_cast<int64_t>(thread_k) * 8; column < hidden;
-         column += static_cast<int64_t>(kBlockK) * 8) {
+    for (Index column = static_cast<Index>(thread_k) * 8; column < hidden;
+         column += static_cast<Index>(kBlockK) * 8) {
       const uint4 in_u = *reinterpret_cast<const uint4*>(input_row + column);
       const uint4 wg_u = *reinterpret_cast<const uint4*>(w_gate + column);
       const uint4 wu_u = *reinterpret_cast<const uint4*>(w_up + column);
@@ -423,7 +448,7 @@ __global__ void moe_w13_bf16_swiglu_kernel(
   }
 }
 
-template <int32_t kBlockN, int32_t kBlockK, bool kUseSorted>
+template <int32_t kBlockN, int32_t kBlockK, bool kUseSorted, bool kFixed>
 __global__ void moe_w2_fp8_gemv_kernel(
     const Bf16* __restrict__ activated,
     const float* __restrict__ topk_weights,
@@ -435,43 +460,50 @@ __global__ void moe_w2_fp8_gemv_kernel(
     int64_t num_tokens,
     int64_t topk,
     int64_t num_experts,
-    int64_t hidden,
-    int64_t intermediate,
-    int64_t scale_k_cols) {
+    int64_t runtime_hidden,
+    int64_t runtime_intermediate) {
+  using Index = std::conditional_t<kFixed, int32_t, int64_t>;
+  const Index hidden = kFixed ? kDecodeHidden : runtime_hidden;
+  const Index intermediate =
+      kFixed ? kDecodeIntermediate : runtime_intermediate;
+  const Index scale_k_cols = intermediate / 128;
   static_assert(kBlockK <= 32 && (kBlockK & (kBlockK - 1)) == 0);
-  const int32_t thread_n = threadIdx.x / kBlockK;
+  constexpr int32_t kRoutes = kFixed ? kFp8RoutesPerBlock : 1;
+  const int32_t thread_n = (threadIdx.x / kBlockK) % kBlockN;
   const int32_t thread_k = threadIdx.x % kBlockK;
-  int64_t assignment;
-  int64_t token;
+  Index assignment;
+  Index token;
   int32_t expert;
   if constexpr (kUseSorted) {
-    const int32_t packed = sorted_assignments[blockIdx.x];
+    const int32_t route =
+        blockIdx.x * kRoutes + threadIdx.x / (kBlockK * kBlockN);
+    const int32_t packed = sorted_assignments[route];
     expert = packed >> kSortedAsgnBits;
     assignment = packed & kSortedAsgnMask;
     token = assignment >> 3;
   } else {
-    const int64_t route = blockIdx.x;
+    const Index route = blockIdx.x;
     token = blockIdx.y;
     assignment = token * topk + route;
     expert = (token < num_tokens) ? local_ids[assignment] : -1;
   }
-  const int64_t n_tile = blockIdx.z;
-  const int64_t output_n = n_tile * kBlockN + thread_n;
+  const Index n_tile = blockIdx.z;
+  const Index output_n = n_tile * kBlockN + thread_n;
   const bool valid = expert >= 0 && expert < num_experts && output_n < hidden;
   float value = 0.0f;
   if (valid) {
     const Bf16* activated_row = activated + assignment * intermediate;
-    const int64_t expert_weight_offset =
-        static_cast<int64_t>(expert) * hidden * intermediate;
-    const int64_t expert_scale_offset =
-        static_cast<int64_t>(expert) * (hidden / 128) * scale_k_cols;
+    const Index expert_weight_offset =
+        static_cast<Index>(expert) * hidden * intermediate;
+    const Index expert_scale_offset =
+        static_cast<Index>(expert) * (hidden / 128) * scale_k_cols;
     const uint8_t* w_row =
         weight + expert_weight_offset + output_n * intermediate;
     const float* s_row =
         weight_scale + expert_scale_offset + (output_n / 128) * scale_k_cols;
-    for (int64_t column = static_cast<int64_t>(thread_k) * 16;
+    for (Index column = static_cast<Index>(thread_k) * 16;
          column < intermediate;
-         column += static_cast<int64_t>(kBlockK) * 16) {
+         column += static_cast<Index>(kBlockK) * 16) {
       const uint4 w_u = *reinterpret_cast<const uint4*>(w_row + column);
       const uint4 a0 = *reinterpret_cast<const uint4*>(activated_row + column);
       const uint4 a1 =
@@ -508,7 +540,7 @@ __global__ void moe_w2_fp8_gemv_kernel(
   }
 }
 
-template <int32_t kBlockN, int32_t kBlockK, bool kUseSorted>
+template <int32_t kBlockN, int32_t kBlockK, bool kUseSorted, bool kFixed>
 __global__ void moe_w2_bf16_gemv_kernel(
     const Bf16* __restrict__ activated,
     const int32_t* __restrict__ local_ids,
@@ -518,37 +550,43 @@ __global__ void moe_w2_bf16_gemv_kernel(
     int64_t num_tokens,
     int64_t topk,
     int64_t num_experts,
-    int64_t hidden,
-    int64_t intermediate) {
+    int64_t runtime_hidden,
+    int64_t runtime_intermediate) {
+  using Index = std::conditional_t<kFixed, int32_t, int64_t>;
+  const Index hidden = kFixed ? kDecodeHidden : runtime_hidden;
+  const Index intermediate =
+      kFixed ? kDecodeIntermediate : runtime_intermediate;
+  constexpr int32_t kRoutes = kFixed ? kBf16RoutesPerBlock : 1;
   static_assert(kBlockK <= 32 && (kBlockK & (kBlockK - 1)) == 0);
-  const int32_t thread_n = threadIdx.x / kBlockK;
+  const int32_t thread_n = (threadIdx.x / kBlockK) % kBlockN;
   const int32_t thread_k = threadIdx.x % kBlockK;
-  int64_t assignment;
-  int64_t token;
+  Index assignment;
+  Index token;
   int32_t expert;
   if constexpr (kUseSorted) {
-    const int32_t packed = sorted_assignments[blockIdx.x];
+    const int32_t route =
+        blockIdx.x * kRoutes + threadIdx.x / (kBlockK * kBlockN);
+    const int32_t packed = sorted_assignments[route];
     expert = packed >> kSortedAsgnBits;
     assignment = packed & kSortedAsgnMask;
     token = assignment >> 3;
   } else {
-    const int64_t route = blockIdx.x;
+    const Index route = blockIdx.x;
     token = blockIdx.y;
     assignment = token * topk + route;
     expert = (token < num_tokens) ? local_ids[assignment] : -1;
   }
-  const int64_t n_tile = blockIdx.z;
-  const int64_t output_n = n_tile * kBlockN + thread_n;
+  const Index n_tile = blockIdx.z;
+  const Index output_n = n_tile * kBlockN + thread_n;
   const bool valid = expert >= 0 && expert < num_experts && output_n < hidden;
   float value = 0.0f;
   if (valid) {
     const Bf16* activated_row = activated + assignment * intermediate;
-    const int64_t expert_weight_offset =
-        static_cast<int64_t>(expert) * hidden * intermediate;
+    const Index expert_weight_offset =
+        static_cast<Index>(expert) * hidden * intermediate;
     const Bf16* w_row = weight + expert_weight_offset + output_n * intermediate;
-    for (int64_t column = static_cast<int64_t>(thread_k) * 8;
-         column < intermediate;
-         column += static_cast<int64_t>(kBlockK) * 8) {
+    for (Index column = static_cast<Index>(thread_k) * 8; column < intermediate;
+         column += static_cast<Index>(kBlockK) * 8) {
       const uint4 act_u =
           *reinterpret_cast<const uint4*>(activated_row + column);
       const uint4 w_u = *reinterpret_cast<const uint4*>(w_row + column);
@@ -632,7 +670,7 @@ __global__ void moe_route_combine_vec8_kernel(
 
 // Fuses shared_w2 GEMV + sigmoid(shared_gate) + 8-route combine in one kernel.
 // Lanes 0..7 load the 8 routed outputs in parallel and reduce in 3 shuffles!
-template <int32_t kRows, bool kApplyRouteWeights>
+template <int32_t kRows, bool kApplyRouteWeights, bool kTail>
 __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
     const Bf16* __restrict__ shared_activated,
     const Bf16* __restrict__ shared_w2_weight,
@@ -641,7 +679,15 @@ __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
     const float* __restrict__ topk_weights,
     Bf16* __restrict__ out,
     int64_t hidden_size,
-    int64_t shared_inter) {
+    int64_t shared_inter,
+    int32_t tokens) {
+  const int32_t start = blockIdx.y * kRows;
+  const int32_t rows = kTail ? min(kRows, tokens - start) : kRows;
+  shared_activated += start * shared_inter;
+  shared_gate_logits += start;
+  routed_per_route += start * kTopK * hidden_size;
+  topk_weights += start * kTopK;
+  out += start * hidden_size;
   constexpr int32_t kWarps = 8;
   const int32_t warp = static_cast<int32_t>(threadIdx.x) / kWarpSize;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) % kWarpSize;
@@ -652,7 +698,7 @@ __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
   constexpr int32_t kRouteWarps = (kRows + 3) / 4;
   static_assert(kRouteWarps <= kWarps);
   if (warp < kRouteWarps) {
-    const int32_t total_asgn = kRows * kTopK;
+    const int32_t total_asgn = rows * kTopK;
     const int32_t asgn = warp * kWarpSize + lane;
     float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     if (asgn < total_asgn && col_base + 7 < hidden_size) {
@@ -686,7 +732,7 @@ __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
       v[c] += __shfl_xor_sync(0xffffffffu, v[c], 2, kWarpSize);
       v[c] += __shfl_xor_sync(0xffffffffu, v[c], 1, kWarpSize);
     }
-    if ((lane & 7) == 0 && (asgn >> 3) < kRows) {
+    if ((lane & 7) == 0 && (asgn >> 3) < rows) {
       const int32_t r = asgn >> 3;
 #pragma unroll
       for (int32_t c = 0; c < 8; ++c) {
@@ -718,6 +764,9 @@ __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
       const float w7 = bf16_hi_to_f32(w_u.w);
 #pragma unroll
       for (int32_t r = 0; r < kRows; ++r) {
+        if (r >= rows) {
+          continue;
+        }
         const uint4 x_u = reinterpret_cast<const uint4*>(
             shared_activated + static_cast<int64_t>(r) * shared_inter)[v];
         acc[r] = fmaf(w0, bf16_lo_to_f32(x_u.x), acc[r]);
@@ -736,8 +785,23 @@ __global__ void __launch_bounds__(256) moe_shared_w2_and_route_combine_kernel(
   if (col >= hidden_size) {
     return;
   }
+  if constexpr (kRows == kRowsPerTile && !kTail) {
+    constexpr int32_t kLanesPerRow = kWarpSize / kRows;
+    const float total = qwen4_detail::warp_reduce_rows(acc, lane);
+    if (lane % kLanesPerRow == 0) {
+      const int32_t row = lane / kLanesPerRow;
+      const float scale =
+          fast_sigmoid(__bfloat162float(shared_gate_logits[row]));
+      out[static_cast<int64_t>(row) * hidden_size + col] = __float2bfloat16_rn(
+          fmaf(scale, bf16_round(total), s_routed[row][warp]));
+    }
+    return;
+  }
 #pragma unroll
   for (int32_t r = 0; r < kRows; ++r) {
+    if (r >= rows) {
+      continue;
+    }
     float sum = acc[r];
 #pragma unroll
     for (int32_t off = kWarpSize / 2; off > 0; off >>= 1) {
@@ -778,18 +842,30 @@ void launch_moe_w13_w2(const torch::Tensor& input,
   const auto* w2_ptr = reinterpret_cast<const expert_t*>(w2.data_ptr());
   const bool use_sorted = (tokens > 1 && sorted_asgn_ptr != nullptr);
 
-  if constexpr (std::is_same_v<expert_t, uint8_t>) {
-    constexpr int32_t kW13BlockN = 8;
-    constexpr int32_t kW13BlockK = 32;
-    constexpr int32_t kW2BlockN = 32;
-    constexpr int32_t kW2BlockK = 4;
-    if (use_sorted) {
-      const dim3 w13_grid(static_cast<unsigned int>(tokens * topk),
-                          1,
-                          static_cast<unsigned int>(
-                              (intermediate + kW13BlockN - 1) / kW13BlockN));
-      moe_w13_fp8_swiglu_kernel<kW13BlockN, kW13BlockK, true>
-          <<<w13_grid, kW13BlockN * kW13BlockK, 0, stream>>>(
+  constexpr bool kFp8 = std::is_same_v<expert_t, uint8_t>;
+  constexpr int32_t kW13BlockK = 32;
+  constexpr int32_t kW2BlockK = kFp8 ? 4 : 8;
+  const auto launch = [&](auto sorted, auto fixed) {
+    constexpr bool kSorted = decltype(sorted)::value;
+    constexpr bool kFixed = decltype(fixed)::value;
+    constexpr int32_t kRoutes =
+        kFixed ? (kFp8 ? kFp8RoutesPerBlock : kBf16RoutesPerBlock) : 1;
+    constexpr int32_t kW13BlockN = 8 / kRoutes;
+    constexpr int32_t kW2BlockN = (kFp8 ? 32 : 16) / kRoutes;
+    const uint32_t routes =
+        static_cast<uint32_t>(kSorted ? tokens * topk / kRoutes : topk);
+    const uint32_t batches = static_cast<uint32_t>(kSorted ? 1 : tokens);
+    const dim3 w13_grid(routes,
+                        batches,
+                        static_cast<unsigned int>(
+                            (intermediate + kW13BlockN - 1) / kW13BlockN));
+    const dim3 w2_grid(
+        routes,
+        batches,
+        static_cast<unsigned int>((hidden + kW2BlockN - 1) / kW2BlockN));
+    if constexpr (kFp8) {
+      moe_w13_fp8_swiglu_kernel<kW13BlockN, kW13BlockK, kSorted, kFixed>
+          <<<w13_grid, kRoutes * kW13BlockN * kW13BlockK, 0, stream>>>(
               input_ptr,
               local_ids.data_ptr<int32_t>(),
               sorted_asgn_ptr,
@@ -800,14 +876,9 @@ void launch_moe_w13_w2(const torch::Tensor& input,
               topk,
               experts,
               hidden,
-              intermediate,
-              hidden / 128);
-      const dim3 w2_grid(
-          static_cast<unsigned int>(tokens * topk),
-          1,
-          static_cast<unsigned int>((hidden + kW2BlockN - 1) / kW2BlockN));
-      moe_w2_fp8_gemv_kernel<kW2BlockN, kW2BlockK, true>
-          <<<w2_grid, kW2BlockN * kW2BlockK, 0, stream>>>(
+              intermediate);
+      moe_w2_fp8_gemv_kernel<kW2BlockN, kW2BlockK, kSorted, kFixed>
+          <<<w2_grid, kRoutes * kW2BlockN * kW2BlockK, 0, stream>>>(
               activated_ptr,
               topk_weights.data_ptr<float>(),
               local_ids.data_ptr<int32_t>(),
@@ -819,119 +890,41 @@ void launch_moe_w13_w2(const torch::Tensor& input,
               topk,
               experts,
               hidden,
-              intermediate,
-              intermediate / 128);
+              intermediate);
     } else {
-      const dim3 w13_grid(static_cast<unsigned int>(topk),
-                          static_cast<unsigned int>(tokens),
-                          static_cast<unsigned int>(
-                              (intermediate + kW13BlockN - 1) / kW13BlockN));
-      moe_w13_fp8_swiglu_kernel<kW13BlockN, kW13BlockK, false>
-          <<<w13_grid, kW13BlockN * kW13BlockK, 0, stream>>>(
+      moe_w13_bf16_swiglu_kernel<kW13BlockN, kW13BlockK, kSorted, kFixed>
+          <<<w13_grid, kRoutes * kW13BlockN * kW13BlockK, 0, stream>>>(
               input_ptr,
               local_ids.data_ptr<int32_t>(),
-              nullptr,
+              sorted_asgn_ptr,
               w13_ptr,
-              w13_scale.data_ptr<float>(),
               activated_ptr,
               tokens,
               topk,
               experts,
               hidden,
-              intermediate,
-              hidden / 128);
-      const dim3 w2_grid(
-          static_cast<unsigned int>(topk),
-          static_cast<unsigned int>(tokens),
-          static_cast<unsigned int>((hidden + kW2BlockN - 1) / kW2BlockN));
-      moe_w2_fp8_gemv_kernel<kW2BlockN, kW2BlockK, false>
-          <<<w2_grid, kW2BlockN * kW2BlockK, 0, stream>>>(
+              intermediate);
+      moe_w2_bf16_gemv_kernel<kW2BlockN, kW2BlockK, kSorted, kFixed>
+          <<<w2_grid, kRoutes * kW2BlockN * kW2BlockK, 0, stream>>>(
               activated_ptr,
-              topk_weights.data_ptr<float>(),
               local_ids.data_ptr<int32_t>(),
-              nullptr,
+              sorted_asgn_ptr,
               w2_ptr,
-              w2_scale.data_ptr<float>(),
               routed_ptr,
               tokens,
               topk,
               experts,
               hidden,
-              intermediate,
-              intermediate / 128);
+              intermediate);
     }
+  };
+  if (!use_sorted) {
+    launch(std::false_type{}, std::false_type{});
+  } else if (hidden == kDecodeHidden && intermediate == kDecodeIntermediate &&
+             w13.numel() <= INT32_MAX) {
+    launch(std::true_type{}, std::true_type{});
   } else {
-    constexpr int32_t kW13BlockN = 8;
-    constexpr int32_t kW13BlockK = 32;
-    constexpr int32_t kW2BlockN = 16;
-    constexpr int32_t kW2BlockK = 8;
-    if (use_sorted) {
-      const dim3 w13_grid(static_cast<unsigned int>(tokens * topk),
-                          1,
-                          static_cast<unsigned int>(
-                              (intermediate + kW13BlockN - 1) / kW13BlockN));
-      moe_w13_bf16_swiglu_kernel<kW13BlockN, kW13BlockK, true>
-          <<<w13_grid, kW13BlockN * kW13BlockK, 0, stream>>>(
-              input_ptr,
-              local_ids.data_ptr<int32_t>(),
-              sorted_asgn_ptr,
-              w13_ptr,
-              activated_ptr,
-              tokens,
-              topk,
-              experts,
-              hidden,
-              intermediate);
-      const dim3 w2_grid(
-          static_cast<unsigned int>(tokens * topk),
-          1,
-          static_cast<unsigned int>((hidden + kW2BlockN - 1) / kW2BlockN));
-      moe_w2_bf16_gemv_kernel<kW2BlockN, kW2BlockK, true>
-          <<<w2_grid, kW2BlockN * kW2BlockK, 0, stream>>>(
-              activated_ptr,
-              local_ids.data_ptr<int32_t>(),
-              sorted_asgn_ptr,
-              w2_ptr,
-              routed_ptr,
-              tokens,
-              topk,
-              experts,
-              hidden,
-              intermediate);
-    } else {
-      const dim3 w13_grid(static_cast<unsigned int>(topk),
-                          static_cast<unsigned int>(tokens),
-                          static_cast<unsigned int>(
-                              (intermediate + kW13BlockN - 1) / kW13BlockN));
-      moe_w13_bf16_swiglu_kernel<kW13BlockN, kW13BlockK, false>
-          <<<w13_grid, kW13BlockN * kW13BlockK, 0, stream>>>(
-              input_ptr,
-              local_ids.data_ptr<int32_t>(),
-              nullptr,
-              w13_ptr,
-              activated_ptr,
-              tokens,
-              topk,
-              experts,
-              hidden,
-              intermediate);
-      const dim3 w2_grid(
-          static_cast<unsigned int>(topk),
-          static_cast<unsigned int>(tokens),
-          static_cast<unsigned int>((hidden + kW2BlockN - 1) / kW2BlockN));
-      moe_w2_bf16_gemv_kernel<kW2BlockN, kW2BlockK, false>
-          <<<w2_grid, kW2BlockN * kW2BlockK, 0, stream>>>(
-              activated_ptr,
-              local_ids.data_ptr<int32_t>(),
-              nullptr,
-              w2_ptr,
-              routed_ptr,
-              tokens,
-              topk,
-              experts,
-              hidden,
-              intermediate);
-    }
+    launch(std::true_type{}, std::false_type{});
   }
 }
 
@@ -999,44 +992,50 @@ void launch_shared_w2_combine(const torch::Tensor& shared_activated,
       reinterpret_cast<const Bf16*>(routed_output.data_ptr<c10::BFloat16>());
   const float* tw_ptr = topk_weights.data_ptr<float>();
   auto* out_ptr = reinterpret_cast<Bf16*>(output.data_ptr<c10::BFloat16>());
-  const dim3 grid(static_cast<unsigned int>((hidden + 7) / 8), 1, 1);
-#define LAUNCH_SHARED_W2_COMBINE(ROWS)                             \
-  moe_shared_w2_and_route_combine_kernel<ROWS, kApplyRouteWeights> \
-      <<<grid, 256, 0, stream>>>(sa_ptr,                           \
-                                 sw_ptr,                           \
-                                 sg_ptr,                           \
-                                 rt_ptr,                           \
-                                 tw_ptr,                           \
-                                 out_ptr,                          \
-                                 hidden,                           \
-                                 shared_inter)
+  const dim3 grid(
+      static_cast<unsigned int>((hidden + 7) / 8),
+      static_cast<unsigned int>((tokens + kRowsPerTile - 1) / kRowsPerTile),
+      1);
+#define LAUNCH_SHARED_W2_COMBINE(ROWS, TAIL)                             \
+  moe_shared_w2_and_route_combine_kernel<ROWS, kApplyRouteWeights, TAIL> \
+      <<<grid, 256, 0, stream>>>(sa_ptr,                                 \
+                                 sw_ptr,                                 \
+                                 sg_ptr,                                 \
+                                 rt_ptr,                                 \
+                                 tw_ptr,                                 \
+                                 out_ptr,                                \
+                                 hidden,                                 \
+                                 shared_inter,                           \
+                                 tokens)
   switch (tokens) {
     case 1:
-      LAUNCH_SHARED_W2_COMBINE(1);
+      LAUNCH_SHARED_W2_COMBINE(1, false);
       break;
     case 2:
-      LAUNCH_SHARED_W2_COMBINE(2);
+      LAUNCH_SHARED_W2_COMBINE(2, false);
       break;
     case 3:
-      LAUNCH_SHARED_W2_COMBINE(3);
+      LAUNCH_SHARED_W2_COMBINE(3, false);
       break;
     case 4:
-      LAUNCH_SHARED_W2_COMBINE(4);
+      LAUNCH_SHARED_W2_COMBINE(4, false);
       break;
     case 5:
-      LAUNCH_SHARED_W2_COMBINE(5);
+      LAUNCH_SHARED_W2_COMBINE(5, false);
       break;
     case 6:
-      LAUNCH_SHARED_W2_COMBINE(6);
+      LAUNCH_SHARED_W2_COMBINE(6, false);
       break;
     case 7:
-      LAUNCH_SHARED_W2_COMBINE(7);
-      break;
-    case 8:
-      LAUNCH_SHARED_W2_COMBINE(8);
+      LAUNCH_SHARED_W2_COMBINE(7, false);
       break;
     default:
-      LOG(FATAL) << "Unsupported tokens for shared_w2_combine: " << tokens;
+      if (tokens % kRowsPerTile == 0) {
+        LAUNCH_SHARED_W2_COMBINE(kRowsPerTile, false);
+      } else {
+        LAUNCH_SHARED_W2_COMBINE(kRowsPerTile, true);
+      }
+      break;
   }
 #undef LAUNCH_SHARED_W2_COMBINE
 }
@@ -1219,7 +1218,7 @@ torch::Tensor qwen4_moe_decode_fused(
   CHECK(input_c.dim() == 2 && input_c.scalar_type() == torch::kBFloat16);
   const int64_t tokens = input_c.size(0);
   const int64_t hidden = input_c.size(1);
-  CHECK(tokens >= 1 && tokens <= kMaxSmallTokens);
+  CHECK(tokens >= 1 && tokens <= kMaxGemvTokens);
   CHECK(logits_c.dim() == 2 && logits_c.size(0) == tokens);
   const int64_t experts = logits_c.size(1);
   CHECK(experts >= kTopK && experts <= 256);
@@ -1283,49 +1282,41 @@ torch::Tensor qwen4_moe_decode_fused(
     sa_idx_ptr = sorted_asgn.data_ptr<int32_t>();
   }
 
-  const unsigned int topk_threads =
-      static_cast<unsigned int>(tokens * kWarpSize);
-  if (logits_c.scalar_type() == torch::kBFloat16) {
-    const auto* l_ptr =
-        reinterpret_cast<const Bf16*>(logits_c.data_ptr<c10::BFloat16>());
+  const int32_t tile_rows =
+      hidden == kDecodeHidden && intermediate == kDecodeIntermediate
+          ? kMaxRouterRows
+          : kRowsPerTile;
+  const unsigned int topk_threads = static_cast<unsigned int>(
+      std::min<int64_t>(tokens, tile_rows) * kWarpSize);
+  const unsigned int tiles = (tokens + tile_rows - 1) / tile_rows;
+  const auto launch_topk = [&](const auto* logits) {
+    using Logit = std::remove_cv_t<std::remove_pointer_t<decltype(logits)>>;
     if (do_sort) {
-      moe_softmax_topk8_kernel<Bf16, true>
-          <<<1, topk_threads, 0, stream>>>(l_ptr,
-                                           topk_weights.data_ptr<float>(),
-                                           topk_ids.data_ptr<int32_t>(),
-                                           sa_idx_ptr,
-                                           static_cast<int32_t>(tokens),
-                                           static_cast<int32_t>(experts));
+      moe_softmax_topk8_kernel<Logit, true>
+          <<<tiles, topk_threads, 0, stream>>>(logits,
+                                               topk_weights.data_ptr<float>(),
+                                               topk_ids.data_ptr<int32_t>(),
+                                               sa_idx_ptr,
+                                               static_cast<int32_t>(tokens),
+                                               static_cast<int32_t>(experts));
     } else {
-      moe_softmax_topk8_kernel<Bf16, false>
-          <<<1, topk_threads, 0, stream>>>(l_ptr,
+      moe_softmax_topk8_kernel<Logit, false>
+          <<<1, topk_threads, 0, stream>>>(logits,
                                            topk_weights.data_ptr<float>(),
                                            topk_ids.data_ptr<int32_t>(),
                                            nullptr,
                                            static_cast<int32_t>(tokens),
                                            static_cast<int32_t>(experts));
     }
+  };
+  if (logits_c.scalar_type() == torch::kBFloat16) {
+    launch_topk(
+        reinterpret_cast<const Bf16*>(logits_c.data_ptr<c10::BFloat16>()));
   } else {
     CHECK_EQ(logits_c.scalar_type(), torch::kFloat32);
-    const float* l_ptr = logits_c.data_ptr<float>();
-    if (do_sort) {
-      moe_softmax_topk8_kernel<float, true>
-          <<<1, topk_threads, 0, stream>>>(l_ptr,
-                                           topk_weights.data_ptr<float>(),
-                                           topk_ids.data_ptr<int32_t>(),
-                                           sa_idx_ptr,
-                                           static_cast<int32_t>(tokens),
-                                           static_cast<int32_t>(experts));
-    } else {
-      moe_softmax_topk8_kernel<float, false>
-          <<<1, topk_threads, 0, stream>>>(l_ptr,
-                                           topk_weights.data_ptr<float>(),
-                                           topk_ids.data_ptr<int32_t>(),
-                                           nullptr,
-                                           static_cast<int32_t>(tokens),
-                                           static_cast<int32_t>(experts));
-    }
+    launch_topk(logits_c.data_ptr<float>());
   }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
 
   const auto activated =
       torch::empty({assignments, intermediate}, input_c.options());

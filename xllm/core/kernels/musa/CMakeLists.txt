@@ -56,7 +56,7 @@ add_custom_command(OUTPUT "${_MUSA_OPS_STAMP}"
     deepseek_v41/aot/dsv41_bf16_sqmma_qkva_norm_rope.mu
     aot_builders/build_mate_gdn_mtp_ckpt.py
     aot_builders/build_mate_gemma_rmsnorm_fp8.py
-    "${CMAKE_SOURCE_DIR}/xllm/python_v2/platforms/musa/ops/tilelang/gated_delta_net.py"
+    "${CMAKE_SOURCE_DIR}/xllm/python_v2/platforms/musa/ops/mate/gdn_prefill.py"
     "${_MUSA_OPS_ENV}"
   COMMENT "Build and verify the versioned MUSA attention, GDN and MoE bundle"
   VERBATIM)

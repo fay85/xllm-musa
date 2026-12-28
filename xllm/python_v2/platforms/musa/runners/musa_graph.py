@@ -33,6 +33,7 @@ from xllm.python_v2.model_executor.forward_context import ForwardContext, set_fo
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import DraftCandidates, DraftDecoderOutput, ModelOutput, StageOutput
 from xllm.python_v2.model_executor.runner import RunnerConfig
+from xllm.python_v2.platforms.musa.decode_capacity import decode_request_limits
 from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import prepare_tp_norm_inputs
@@ -48,15 +49,16 @@ Capture = Callable[[Callable[[], StageOutput]], tuple[CapturedGraph, StageOutput
 
 def decode_graph_capture_sizes(config: dict[str, object], query_width: int) -> tuple[int, ...]:
     """Convert DP-local request buckets to this runner's token rows."""
-    dp_size = int(config.get("dp_size", 1))
-    if dp_size <= 0:
-        raise ValueError("dp_size must be positive")
-    request_capacity = int(config["max_seqs_per_batch"]) // dp_size
     target_width = query_width
     draft_steps = int(config.get("num_draft_steps", 1))
     if bool(config.get("is_draft_engine", False)) and query_width == 1 and draft_steps > 1:
         target_width = draft_steps + 1
-    max_requests = min(request_capacity, int(config.get("max_tokens_per_batch", 256)) // target_width)
+    request_capacity, max_requests = decode_request_limits(
+        int(config["max_seqs_per_batch"]),
+        int(config.get("dp_size", 1)),
+        int(config.get("max_tokens_per_batch", 256)),
+        target_width,
+    )
     configured = config.get("graph_capture_sizes", ())
     if configured:
         if not isinstance(configured, Sequence) or any(type(size) is not int or size <= 0 for size in configured):

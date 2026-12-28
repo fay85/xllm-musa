@@ -18,7 +18,7 @@ import tilelang
 import tilelang.language as T
 import torch
 
-_WARPS = 8
+_TILE_ROWS = 8
 
 
 @tilelang.jit(
@@ -36,6 +36,8 @@ def _verify_kernel(width: int, key_heads: int, heads: int) -> object:
     batch, slots = T.dynamic("batch"), T.dynamic("slots")
     gate_a_stride, gate_b_stride = T.dynamic("gate_a_stride"), T.dynamic("gate_b_stride")
     channels = (key_heads * 2 + heads) * 128
+    rows_per_warp = 2 if width <= _TILE_ROWS // 2 else 1
+    warps = _TILE_ROWS // rows_per_warp
 
     @T.prim_func
     def verify_in_place(
@@ -50,10 +52,10 @@ def _verify_kernel(width: int, key_heads: int, heads: int) -> object:
         output: T.Tensor((batch * width, heads, 128), "bfloat16"),
         scale: T.float32,
     ) -> None:
-        with T.Kernel(128 // _WARPS, heads, batch, threads=_WARPS * 32) as (block, head, request):
+        with T.Kernel(128 // _TILE_ROWS, heads, batch, threads=warps * 32) as (block, head, request):
             thread = T.get_thread_binding()
             warp, lane = thread // 32, thread % 32
-            row = block * _WARPS + warp
+            first_row = block * _TILE_ROWS + warp
             column = lane * 4
             slot = indices[request]
             owner = write_indices[request]
@@ -62,10 +64,11 @@ def _verify_kernel(width: int, key_heads: int, heads: int) -> object:
             key = T.alloc_shared((width, 128), "float32")
             decay = T.alloc_shared((width,), "float32")
             beta = T.alloc_shared((width,), "float32")
-            values = T.alloc_local((4,), "float32")
+            values = T.alloc_local((rows_per_warp, 4), "float32")
             if slot >= width and slot // width == owner and owner < slots // width:
-                for offset in T.vectorized(4):
-                    values[offset] = state[slot, head, row, column + offset]
+                for part in T.unroll(rows_per_warp):
+                    for offset in T.vectorized(4):
+                        values[part, offset] = state[slot, head, first_row + part * warps, column + offset]
                 if warp < width:
                     query_norm = T.alloc_local((1,), "float32")
                     key_norm = T.alloc_local((1,), "float32")
@@ -96,32 +99,44 @@ def _verify_kernel(width: int, key_heads: int, heads: int) -> object:
                         beta[warp] = 1.0 / (1.0 + T.exp(-T.cast(gate_b[token, head], "float32")))
                 T.sync_threads()
                 for step in T.unroll(width):
-                    predicted = T.alloc_local((1,), "float32")
-                    projected = T.alloc_local((1,), "float32")
-                    predicted[0] = 0.0
-                    projected[0] = 0.0
-                    for reverse in T.unroll(4):
-                        offset = 3 - reverse
-                        values[offset] *= decay[step]
-                        predicted[0] = T.ieee_fmaf(values[offset], key[step, column + offset], predicted[0])
+                    predicted = T.alloc_local((rows_per_warp,), "float32")
+                    projected = T.alloc_local((rows_per_warp,), "float32")
+                    for part in T.unroll(rows_per_warp):
+                        predicted[part] = 0.0
+                        projected[part] = 0.0
+                        for reverse in T.unroll(4):
+                            offset = 3 - reverse
+                            values[part, offset] *= decay[step]
+                            predicted[part] = T.ieee_fmaf(
+                                values[part, offset], key[step, column + offset], predicted[part]
+                            )
                     for shift in T.unroll(5):
-                        predicted[0] += T.shfl_xor(predicted[0], 16 >> shift)
-                    value = T.cast(qkv[request, step, (2 * key_heads + head) * 128 + row], "float32")
-                    delta = (value - predicted[0]) * beta[step]
-                    for reverse in T.unroll(4):
-                        offset = 3 - reverse
-                        values[offset] = T.ieee_fmaf(key[step, column + offset], delta, values[offset])
-                        projected[0] = T.ieee_fmaf(values[offset], query[step, column + offset], projected[0])
-                    for offset in T.vectorized(4):
-                        state[owner * width + step, head, row, column + offset] = values[offset]
+                        for part in T.unroll(rows_per_warp):
+                            predicted[part] += T.shfl_xor(predicted[part], 16 >> shift)
+                    for part in T.unroll(rows_per_warp):
+                        row = first_row + part * warps
+                        value = T.cast(qkv[request, step, (2 * key_heads + head) * 128 + row], "float32")
+                        delta = (value - predicted[part]) * beta[step]
+                        for reverse in T.unroll(4):
+                            offset = 3 - reverse
+                            values[part, offset] = T.ieee_fmaf(key[step, column + offset], delta, values[part, offset])
+                            projected[part] = T.ieee_fmaf(
+                                values[part, offset], query[step, column + offset], projected[part]
+                            )
+                        for offset in T.vectorized(4):
+                            state[owner * width + step, head, row, column + offset] = values[part, offset]
                     for shift in T.unroll(5):
-                        projected[0] += T.shfl_xor(projected[0], 16 >> shift)
+                        for part in T.unroll(rows_per_warp):
+                            projected[part] += T.shfl_xor(projected[part], 16 >> shift)
                     if lane == 0:
-                        output[request * width + step, head, row] = T.cast(projected[0], "bfloat16")
+                        for part in T.unroll(rows_per_warp):
+                            row = first_row + part * warps
+                            output[request * width + step, head, row] = T.cast(projected[part], "bfloat16")
             else:
                 if lane == 0:
                     for step in T.unroll(width):
-                        output[request * width + step, head, row] = T.cast(0, "bfloat16")
+                        for part in T.unroll(rows_per_warp):
+                            output[request * width + step, head, first_row + part * warps] = T.cast(0, "bfloat16")
 
     return verify_in_place
 
@@ -144,7 +159,7 @@ def try_verify_in_place(
     batch, width, channels = mixed_qkv.shape
     slots, heads, value_dim, key_dim = state.shape
     if (
-        not 1 <= width <= _WARPS
+        not 1 <= width <= _TILE_ROWS
         or batch == 0
         or slots == 0
         or slots % width

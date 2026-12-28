@@ -334,6 +334,9 @@ class Qwen3_5MLP(nn.Module):
 
 
 class Qwen3_5Attention(nn.Module):
+    input_projection = ColumnParallelLinear
+    output_projection = RowParallelLinear
+
     def __init__(
         self,
         cfg: Qwen3_5Config,
@@ -349,7 +352,7 @@ class Qwen3_5Attention(nn.Module):
         self.q_size, self.kv_size = self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim
         self.scale, self.causal = self.head_dim**-0.5, cfg.jev_prompt_attention == "causal"
         multiplier = 2 if cfg.attn_output_gate else 1
-        self.qkv_proj = ColumnParallelLinear(
+        self.qkv_proj = self.input_projection(
             cfg.hidden_size,
             multiplier * self.q_size + 2 * self.kv_size,
             cfg.tp_size,
@@ -357,7 +360,7 @@ class Qwen3_5Attention(nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.o_proj = RowParallelLinear(
+        self.o_proj = self.output_projection(
             self.q_size, cfg.hidden_size, cfg.tp_size, bias=cfg.attention_bias, dtype=dtype, device=device
         )
         if cfg.weight_quant_method == "fp8":

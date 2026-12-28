@@ -506,8 +506,7 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 // Fused HC down_proj + silu(down / hc_count) + optional inject_proj.
-// Streaming 128-bit uint4 loop with zero local-array register spill.
-template <int32_t kRows, bool kExactRows>
+template <int32_t kRows, bool kExactRows, int32_t kCols = 1>
 __global__ void __launch_bounds__(kThreads)
     qwen4_hc_down_silu_inject_kernel(const Bf16* __restrict__ normed,
                                      const Bf16* __restrict__ weight,
@@ -518,59 +517,68 @@ __global__ void __launch_bounds__(kThreads)
                                      int32_t inject_cols,
                                      int32_t k,
                                      float inv_hc) {
-  __shared__ float warp_partials[kWarps][kRows];
+  __shared__ float warp_partials[kWarps][kRows * kCols];
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid / kWarpThreads;
   const int32_t lane = tid % kWarpThreads;
-  const int32_t col = static_cast<int32_t>(blockIdx.x);
+  const int32_t column_base = static_cast<int32_t>(blockIdx.x) * kCols;
   const int32_t row_base =
-      kExactRows ? 0 : (static_cast<int32_t>(blockIdx.y) * kRows);
+      kExactRows && kCols == 1 ? 0 : static_cast<int32_t>(blockIdx.y) * kRows;
   const int32_t total_cols = lowrank_cols + inject_cols;
-  if (col >= total_cols || (!kExactRows && row_base >= total_rows)) {
+  if (column_base >= total_cols || (!kExactRows && row_base >= total_rows)) {
     return;
   }
 
-  const uint4* w_vec =
-      reinterpret_cast<const uint4*>(weight + static_cast<int64_t>(col) * k);
+  const uint4* w_vec = reinterpret_cast<const uint4*>(
+      weight + static_cast<int64_t>(column_base) * k);
   const int32_t vectors = k / kBf16PerVec;
 
-  float acc[kRows];
+  float acc[kRows * kCols] = {};
+  for (int32_t vector = tid; vector < vectors; vector += kThreads) {
+    float weights[kCols][8];
 #pragma unroll
-  for (int32_t r = 0; r < kRows; ++r) {
-    acc[r] = 0.0f;
-  }
-
-  for (int32_t v = tid; v < vectors; v += kThreads) {
-    float wf[8];
-    unpack_bf16x8(w_vec[v], wf);
+    for (int32_t column = 0; column < kCols; ++column) {
+      unpack_bf16x8(w_vec[column * vectors + vector], weights[column]);
+    }
 #pragma unroll
-    for (int32_t r = 0; r < kRows; ++r) {
-      const int32_t gr = row_base + r;
-      if (kExactRows || gr < total_rows) {
-        const uint4* x_vec = reinterpret_cast<const uint4*>(
-            normed + static_cast<int64_t>(gr) * k);
-        float xf[8];
-        unpack_bf16x8(x_vec[v], xf);
+    for (int32_t row = 0; row < kRows; ++row) {
+      const int32_t global_row = row_base + row;
+      if (kExactRows || global_row < total_rows) {
+        const auto* inputs = reinterpret_cast<const uint4*>(
+            normed + static_cast<int64_t>(global_row) * k);
+        float values[8];
+        unpack_bf16x8(inputs[vector], values);
 #pragma unroll
-        for (int32_t e = 0; e < 8; ++e) {
-          acc[r] = fmaf(wf[e], xf[e], acc[r]);
+        for (int32_t column = 0; column < kCols; ++column) {
+          const int32_t index = column * kRows + row;
+#pragma unroll
+          for (int32_t item = 0; item < 8; ++item) {
+            acc[index] = fmaf(weights[column][item], values[item], acc[index]);
+          }
         }
       }
     }
   }
-
+  if constexpr (kCols > 1) {
+    constexpr int32_t kGroup = kWarpThreads / (kRows * kCols);
+    const float partial = warp_reduce_rows(acc, lane);
+    if (lane % kGroup == 0) {
+      warp_partials[warp][lane / kGroup] = partial;
+    }
+  } else {
 #pragma unroll
-  for (int32_t r = 0; r < kRows; ++r) {
-    const float val = warp_reduce_sum(acc[r]);
-    if (lane == 0) {
-      warp_partials[warp][r] = val;
+    for (int32_t index = 0; index < kRows; ++index) {
+      const float val = warp_reduce_sum(acc[index]);
+      if (lane == 0) {
+        warp_partials[warp][index] = val;
+      }
     }
   }
   __syncthreads();
-
-  if (tid < kRows) {
-    const int32_t gr = row_base + tid;
+  if (tid < kRows * kCols) {
+    const int32_t gr = row_base + tid % kRows;
+    const int32_t col = column_base + tid / kRows;
     if (kExactRows || gr < total_rows) {
       float sum = 0.0f;
 #pragma unroll
@@ -591,32 +599,7 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
-template <int32_t Rows>
-__device__ __forceinline__ float reduce_hc_rows(float (&dots)[Rows],
-                                                int32_t lane) {
-  static_assert(Rows > 0 && kWarpThreads % Rows == 0);
-#pragma unroll
-  for (int32_t active = Rows / 2; active > 0; active >>= 1) {
-    const int32_t offset = active * (kWarpThreads / Rows);
-    const bool upper = (lane & offset) != 0;
-#pragma unroll
-    for (int32_t row = 0; row < active; ++row) {
-      const float first = dots[row];
-      const float second = dots[row + active];
-      const float neighbor =
-          __shfl_xor_sync(0xffffffffu, upper ? first : second, offset);
-      dots[row] = (upper ? second : first) + neighbor;
-    }
-  }
-  float dot = dots[0];
-#pragma unroll
-  for (int32_t offset = kWarpThreads / Rows / 2; offset > 0; offset >>= 1) {
-    dot += __shfl_xor_sync(0xffffffffu, dot, offset);
-  }
-  return dot;
-}
-
-template <int32_t Rows, int32_t HcFixed, bool ExactRows>
+template <int32_t Rows, int32_t HcFixed, bool ExactRows, bool kFixed = false>
 __global__ void __launch_bounds__(kThreads)
     qwen4_hc_up_gate_mix_k256_kernel(const Bf16* __restrict__ lowrank,
                                      const Bf16* __restrict__ up_weight,
@@ -624,7 +607,9 @@ __global__ void __launch_bounds__(kThreads)
                                      Bf16* __restrict__ out,
                                      int32_t total_rows,
                                      int32_t hc_count,
-                                     int32_t hidden_size) {
+                                     int32_t width) {
+  const int32_t hidden_size = kFixed ? 2048 : width;
+  using Index = std::conditional_t<kFixed, int32_t, int64_t>;
   const int32_t warp = threadIdx.x / kWarpThreads;
   const int32_t lane = threadIdx.x % kWarpThreads;
   const int32_t feature = blockIdx.x * kWarps + warp;
@@ -633,27 +618,26 @@ __global__ void __launch_bounds__(kThreads)
   }
 
   constexpr int32_t kLanesPerRow = kWarpThreads / Rows;
-  const int32_t row_base = ExactRows ? 0 : blockIdx.y * Rows;
+  const int32_t row_base = ExactRows && !kFixed ? 0 : blockIdx.y * Rows;
   const int32_t output_row = row_base + lane / kLanesPerRow;
   const int32_t input_row =
       ExactRows ? output_row : min(output_row, total_rows - 1);
   float inputs[Rows][kBf16PerVec];
 #pragma unroll
   for (int32_t row = 0; row < Rows; ++row) {
-    const int32_t index = ExactRows ? row : min(row_base + row, total_rows - 1);
+    const int32_t index =
+        ExactRows ? row_base + row : min(row_base + row, total_rows - 1);
     const auto* values = reinterpret_cast<const uint4*>(
-        lowrank + static_cast<int64_t>(index) * 256);
+        lowrank + static_cast<Index>(index) * 256);
     unpack_bf16x8(values[lane], inputs[row]);
   }
 
   const int32_t channels = HcFixed > 0 ? HcFixed : hc_count;
-  const int64_t offset =
-      static_cast<int64_t>(input_row) * channels * hidden_size;
+  const Index offset = static_cast<Index>(input_row) * channels * hidden_size;
   float mix = 0.0f;
 #pragma unroll 4
   for (int32_t channel = 0; channel < channels; ++channel) {
-    const int64_t column =
-        static_cast<int64_t>(channel) * hidden_size + feature;
+    const Index column = static_cast<Index>(channel) * hidden_size + feature;
     float weights[kBf16PerVec];
     unpack_bf16x8(
         reinterpret_cast<const uint4*>(up_weight + column * 256)[lane],
@@ -666,13 +650,13 @@ __global__ void __launch_bounds__(kThreads)
         dots[row] = fmaf(inputs[row][item], weights[item], dots[row]);
       }
     }
-    const float gate = bf16_round(reduce_hc_rows(dots, lane));
+    const float gate = bf16_round(warp_reduce_rows(dots, lane));
     const float value = __bfloat162float(normed[offset + column]);
     mix = fmaf(value, sigmoid_f32(gate), mix);
   }
 
   if (lane % kLanesPerRow == 0 && (ExactRows || output_row < total_rows)) {
-    out[static_cast<int64_t>(output_row) * hidden_size + feature] =
+    out[static_cast<Index>(output_row) * hidden_size + feature] =
         __float2bfloat16_rn(mix * (1.0f / static_cast<float>(channels)));
   }
 }
@@ -1051,7 +1035,12 @@ qwen4_hc_down_silu_inject(const torch::Tensor& normed,
   qwen4_hc_down_silu_inject_kernel<R, EXACT><<<grid, kThreads, 0, stream>>>( \
       n_ptr, w_ptr, lo_ptr, inj_ptr, rows_i, lr_i, inj_i, k_i, inv_hc)
 
-  if (rows <= 8) {
+  if (rows >= 8 && total_cols % 4 == 0 && rows % 4 == 0) {
+    const dim3 grid(static_cast<unsigned int>(total_cols / 4),
+                    static_cast<unsigned int>(rows / 4));
+    qwen4_hc_down_silu_inject_kernel<4, true, 4><<<grid, kThreads, 0, stream>>>(
+        n_ptr, w_ptr, lo_ptr, inj_ptr, rows_i, lr_i, inj_i, k_i, inv_hc);
+  } else if (rows <= 8) {
     const dim3 grid(static_cast<unsigned int>(total_cols), 1, 1);
     switch (rows) {
       case 1:
@@ -1159,7 +1148,12 @@ torch::Tensor qwen4_hc_up_gate_mix(const torch::Tensor& lowrank,
     }
   };
 #undef LAUNCH_HC_UP
-  if (hc_count == 4) {
+  if (hc_count == 4 && hidden == 2048 && rows % 8 == 0 &&
+      n_c.numel() <= INT32_MAX) {
+    qwen4_hc_up_gate_mix_k256_kernel<8, 4, true, true>
+        <<<grid, kThreads, 0, stream>>>(
+            lr_ptr, w_ptr, n_ptr, o_ptr, rows_i, hc_i, h_i);
+  } else if (hc_count == 4) {
     launch(std::integral_constant<int32_t, 4>{});
   } else {
     launch(std::integral_constant<int32_t, 0>{});

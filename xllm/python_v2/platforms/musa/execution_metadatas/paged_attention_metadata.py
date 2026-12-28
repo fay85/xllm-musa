@@ -36,6 +36,14 @@ from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
 
 @dataclass(slots=True)
+class _GraphSchedulerUsage:
+    """Shared by all layers and recursive draft steps of one captured graph."""
+
+    packed: bool = False
+    legacy: bool = False
+
+
+@dataclass(slots=True)
 class PagedAttentionMetadata:
     """kv_lengths contains exact host lengths or None; max_seq_len is only an upper bound."""
 
@@ -52,10 +60,22 @@ class PagedAttentionMetadata:
     is_graph: bool = False
     schedulers: dict[tuple[object, ...], torch.Tensor] = field(default_factory=dict)
     graph_scheduler: torch.Tensor | None = None
+    graph_scheduler_usage: _GraphSchedulerUsage | None = None
     # Later MTP steps each keep the KV lengths and FA3 plan the captured kernel reads.
     draft_step_lengths_buffer: torch.Tensor | None = None
     draft_step_schedulers: tuple[torch.Tensor, ...] = ()
+    decode_plans: dict[tuple[object, ...], tuple[torch.Tensor, int]] = field(default_factory=dict, init=False)
     _last_update_requests: int = field(default=-1, repr=False, compare=False)
+
+    def consume_graph_scheduler(self) -> torch.Tensor | None:
+        if self.graph_scheduler_usage is not None and self.graph_scheduler is not None:
+            self.graph_scheduler_usage.legacy = True
+        return self.graph_scheduler
+
+    @property
+    def needs_graph_scheduler(self) -> bool:
+        usage = self.graph_scheduler_usage
+        return self.graph_scheduler is not None and (usage is None or usage.legacy or not usage.packed)
 
     @property
     def draft_step_lengths(self) -> tuple[torch.Tensor, ...]:
@@ -63,17 +83,18 @@ class PagedAttentionMetadata:
 
     def reset_step(self) -> None:
         self.schedulers.clear()
+        self.decode_plans.clear()
 
     @property
-    def cached_query_pair(self) -> tuple[int, int] | None:
+    def cached_query_widths(self) -> tuple[int, ...] | None:
         widths = self.query_lengths
-        if not self.is_prefill or len(widths) != 2 or self.kv_lengths is None or self.kv_lengths == widths:
+        if not self.is_prefill or len(widths) < 2 or self.kv_lengths is None or self.kv_lengths == widths:
             return None
-        return (widths[0], widths[1]) if min(widths) > 0 else None
+        return widths if min(widths) > 0 else None
 
-    def small_cached_pair(self, rows: int) -> tuple[int, int] | None:
+    def small_cached_widths(self, rows: int) -> tuple[int, ...] | None:
         """Keep short cached tails on their small-M projection kernels."""
-        widths = self.cached_query_pair
+        widths = self.cached_query_widths
         return widths if widths is not None and min(widths) <= 128 and sum(widths) == rows else None
 
     def resolve_kv_lengths(self) -> tuple[int, ...]:
@@ -304,6 +325,7 @@ class PagedAttentionMetadataBuilder:
             False,
             True,
             graph_scheduler=graph_scheduler,
+            graph_scheduler_usage=_GraphSchedulerUsage() if graph_scheduler is not None else None,
             draft_step_lengths_buffer=draft_step_lengths,
             draft_step_schedulers=draft_step_schedulers,
         )
@@ -381,7 +403,7 @@ class PagedAttentionMetadataBuilder:
                 persistent_metadata.kv_seq_lens[:requests].copy_(kv)
         persistent_metadata.kv_lengths = lengths if not dummy and requests == capacity_reqs else None
         persistent_metadata._last_update_requests = requests
-        if persistent_metadata.graph_scheduler is not None:
+        if persistent_metadata.needs_graph_scheduler:
             fresh = self._build_graph_scheduler(
                 persistent_metadata.kv_seq_lens,
                 persistent_metadata.cu_seqlens,
@@ -447,7 +469,7 @@ class PagedAttentionMetadataBuilder:
             lengths.fill_(1)
             offsets = torch.arange(1, steps, device=kv.device, dtype=kv.dtype)
             lengths[:, : selected.numel()].copy_(mtp_step_kv_lengths(kv, selected, offsets[:, None]))
-        if persistent_metadata.graph_scheduler is None:
+        if not persistent_metadata.needs_graph_scheduler:
             return
         for held, destination in zip(persistent_metadata.draft_step_lengths, schedulers, strict=True):
             fresh = self._build_graph_scheduler(held, persistent_metadata.cu_seqlens)

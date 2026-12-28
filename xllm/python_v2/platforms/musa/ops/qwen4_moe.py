@@ -24,6 +24,7 @@ from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata 
 from .distributed.all_reduce_norm import MusaAllReduceNorm
 from .distributed.communication import tp_all_reduce
 from .linear import ColumnParallelLinear, RowParallelLinear
+from .qwen4_projection import fused_decode_rows, stable_projection
 
 _prefill_workspaces = local()
 
@@ -49,16 +50,42 @@ class Qwen4MoE(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.tp_norm: MusaAllReduceNorm | None = None
+        self.reduce_results = True
         hidden = cfg.hidden_size
         local = cfg.moe_intermediate_size // cfg.tp_size
         shared = cfg.shared_expert_intermediate_size // cfg.tp_size
+        is_musa = torch.device(device).type == "musa"
+        self._use_prefill_buckets = (
+            is_musa
+            and cfg.tp_size in (1, 2)
+            and hidden == 2048
+            and cfg.num_experts == 256
+            and cfg.moe_intermediate_size == cfg.shared_expert_intermediate_size == 512
+        )
+        gemv_aligned = cfg.num_experts_per_tok == 8 and hidden % 128 == local % 128 == 0
+        self._decode_gemv_rows = 64 if gemv_aligned and not cfg.fp8 and local == 128 else 0
+        self._decode_sqmma = (
+            is_musa
+            and dtype == torch.bfloat16
+            and not cfg.fp8
+            and cfg.tp_size == 2
+            and (hidden, local, cfg.num_experts, cfg.num_experts_per_tok) == (2048, 256, 256, 8)
+        )
+        self._prefill_gemv_rows = 0
+        if gemv_aligned and cfg.tp_size == 1 and not self._use_prefill_buckets:
+            self._prefill_gemv_rows = 21 if cfg.fp8 else 24
+        self._fused_decode_rows = (
+            fused_decode_rows(cfg)
+            if is_musa and dtype == torch.bfloat16 and gemv_aligned and cfg.num_experts <= 256 and shared % 8 == 0
+            else 0
+        )
         self._compact_fp8 = (
             cfg.fp8
             and hidden % 128 == 0
             and (hidden // 128) * 32 <= 1024
             and hasattr(torch.ops.xllm_ops, "fused_moe_preprocess_fp8")
         )
-        if self._compact_fp8 and torch.device(device).type == "musa":
+        if self._compact_fp8 and is_musa:
             from .tilelang.fp8 import supports_moe_sqmma
 
             if supports_moe_sqmma(cfg.num_experts, hidden, local) and not hasattr(
@@ -74,8 +101,13 @@ class Qwen4MoE(nn.Module):
             shared, hidden, cfg.tp_size, dtype=dtype, device=device, reduce_results=False
         )
         self._prefill_merged_weight: torch.Tensor | None = None
+        self._fuse_split_topk = (
+            cfg.num_experts == 256
+            and cfg.num_experts_per_tok == 8
+            and hasattr(torch.ops.xllm_ops, "qwen4_moe_split_and_topk")
+        )
+        storage = torch.float8_e4m3fn if cfg.fp8 else dtype
         for name, rows, cols in (("gate_up", 2 * local, hidden), ("down", hidden, local)):
-            storage = torch.float8_e4m3fn if cfg.fp8 else dtype
             self.register_buffer(name, torch.empty(cfg.num_experts, rows, cols, dtype=storage, device=device))
             if cfg.fp8:
                 self.register_buffer(
@@ -141,22 +173,25 @@ class Qwen4MoE(nn.Module):
             shared_gate_logits,
         )
 
-    def _routed_prefill_musa(self, hidden, ids, weights, shared_out=None, shared_gate_logits=None):
-        gemv_max_tokens = 21 if self.cfg.fp8 else 24
-        if (
-            self.cfg.tp_size == 1
-            and self.cfg.num_experts_per_tok == 8
-            and 0 < len(hidden) <= gemv_max_tokens
-            and hidden.size(1) % 128 == 0
-            and self.down.size(2) % 128 == 0
-        ):
+    def _routed_musa(
+        self,
+        hidden: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        shared_out: torch.Tensor | None = None,
+        shared_gate_logits: torch.Tensor | None = None,
+        *,
+        decode: bool,
+    ) -> torch.Tensor:
+        gemv_rows = self._decode_gemv_rows if decode else self._prefill_gemv_rows
+        if 0 < len(hidden) <= gemv_rows:
             return self._routed_gemv(hidden, ids, weights, shared_out, shared_gate_logits)
 
         from .tilelang.fp8 import fp8_moe_ragged, fp8_moe_sqmma, quantize_fp8, use_moe_sqmma
 
         experts = self.cfg.num_experts
         if self._compact_fp8:
-            if use_moe_sqmma(ids.numel(), *self.down.shape):
+            if (decode or not self._use_prefill_buckets) and use_moe_sqmma(ids.numel(), *self.down.shape):
                 preprocess = torch.ops.xllm_ops.fused_moe_preprocess_fp8_sqmma
                 project = fp8_moe_sqmma
             else:
@@ -187,9 +222,21 @@ class Qwen4MoE(nn.Module):
         else:
             from mate.gemm import ragged_m_moe_gemm_16bit
 
-            ragged_m_moe_gemm_16bit(rows, self.gate_up, routing, packed, gemm_mode="per_expert")
+            ends = None
+            if decode and self._decode_sqmma and 0 < len(hidden) <= 64:
+                from .tilelang.qwen4_moe import bf16_expert_gemm
+
+                ends = routing.cumsum(0, dtype=torch.int32)
+
+            if ends is not None and len(hidden) <= 16:
+                bf16_expert_gemm(rows, self.gate_up, ends, packed)
+            else:
+                ragged_m_moe_gemm_16bit(rows, self.gate_up, routing, packed, gemm_mode="per_expert")
             activated = torch.ops.xllm_ops.silu_and_mul(packed)
-            ragged_m_moe_gemm_16bit(activated, self.down, routing, result, gemm_mode="per_expert")
+            if ends is not None:
+                bf16_expert_gemm(activated, self.down, ends, result)
+            else:
+                ragged_m_moe_gemm_16bit(activated, self.down, routing, result, gemm_mode="per_expert")
         return torch.ops.xllm_ops.moe_combine_result_indexed(
             result, src_dst, weights, len(hidden), self.cfg.num_experts_per_tok, shared_out, shared_gate_logits
         )
@@ -236,102 +283,78 @@ class Qwen4MoE(nn.Module):
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         """Fuse gated shared and routed outputs before TP reduction, changing BF16 rounding order."""
         output = self._forward_local(hidden)
+        if not self.reduce_results:
+            return output
         if self.tp_norm is not None:
             return self.tp_norm.reduce(output)
         if self.cfg.tp_size > 1:
             tp_all_reduce(output)
         return output
 
+    def _project_router_and_shared(
+        self, hidden: torch.Tensor, *, decode: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        weight = self._prefill_merged_weight
+        if weight is None or hidden.dtype != torch.bfloat16:
+            weights, ids = self._topk(self.gate(hidden))
+            return weights, ids, None, None
+
+        # muDNN switches split-K strategies as M grows.
+        rows = len(hidden)
+        if not decode and self._use_prefill_buckets and 0 < rows <= 160 * self.cfg.tp_size:
+            padded = F.pad(hidden, (0, 0, 0, 192 * self.cfg.tp_size - rows))
+            merged = F.linear(padded, weight)[:rows]
+        elif decode and (rows == 1 or rows > 64):
+            merged = stable_projection(lambda part: F.linear(part, weight), hidden, 64)
+        else:
+            merged = F.linear(hidden, weight)
+        shared_width = self.shared_expert.gate_proj.weight.size(0)
+        if self._fuse_split_topk and rows <= 1024:
+            return torch.ops.xllm_ops.qwen4_moe_split_and_topk(merged, shared_width)
+        router_logits, logits, activated = torch.ops.xllm_ops.qwen4_moe_split_prefill(
+            merged, self.cfg.num_experts, shared_width
+        )
+        weights, ids = self._topk(router_logits)
+        return weights, ids, logits, activated
+
+    def _topk(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if logits.device.type == "musa" and hasattr(torch.ops.xllm_ops, "moe_fused_topk"):
+            return torch.ops.xllm_ops.moe_fused_topk(logits, self.cfg.num_experts_per_tok, True, "softmax")
+        weights, ids = logits.float().softmax(-1).topk(self.cfg.num_experts_per_tok)
+        return weights / weights.sum(-1, keepdim=True), ids
+
+    def _project_shared_down(self, activated: torch.Tensor, *, decode: bool) -> torch.Tensor:
+        project = self.shared_expert.down_proj
+        rows = len(activated)
+        if not decode and self._use_prefill_buckets and self.cfg.tp_size == 1 and 0 < rows <= 96:
+            bucket = 64 if rows <= 64 else 128
+            return project(F.pad(activated, (0, 0, 0, bucket - rows)))[:rows]
+        if decode and (rows == 1 or 50 <= rows <= 64):
+            return stable_projection(project, activated, 32)
+        return project(activated)
+
     def _forward_local(self, hidden: torch.Tensor) -> torch.Tensor:
         metadata = get_execution_context(PagedAttentionMetadata) if hidden.device.type == "musa" else None
-        widths = metadata.small_cached_pair(len(hidden)) if metadata is not None and metadata.is_prefill else None
-        if widths is not None and self.cfg.tp_size == 1:
-            return torch.cat([self._apply_experts(part, metadata) for part in hidden.split(widths)])
-        return self._apply_experts(hidden, metadata)
-
-    def _apply_experts(self, hidden: torch.Tensor, metadata: PagedAttentionMetadata | None) -> torch.Tensor:
-        small_decode = (
-            hidden.device.type == "musa"
-            and self.cfg.num_experts_per_tok == 8
-            and 1 <= len(hidden) <= 8
-            and self.gate_up.size(2) % 128 == 0
-            and self.down.size(2) % 128 == 0
-            and not metadata.is_prefill
-        )
-        use_cpp_shared = (
-            small_decode
-            and hidden.dtype == torch.bfloat16
-            and hidden.size(1) % 8 == 0
-            and self.shared_expert.down_proj.weight.size(1) % 8 == 0
-            and hasattr(torch.ops.xllm_ops, "qwen4_moe_router_and_shared_w13")
-        )
-        fused_shared = (
-            not use_cpp_shared
-            and small_decode
-            and hidden.dtype == torch.bfloat16
-            and hidden.size(1) % 256 == 0
-            and self.shared_expert.down_proj.weight.size(1) % 256 == 0
-        )
+        decode = metadata is not None and not metadata.is_prefill
         shared = self.shared_expert
-        shared_gate_logits = None
-        activated = None
-        use_merged_prefill = (
-            not use_cpp_shared
-            and not fused_shared
-            and self._prefill_merged_weight is not None
-            and hidden.device.type == "musa"
-            and hidden.dtype == torch.bfloat16
-            and hasattr(torch.ops.xllm_ops, "qwen4_moe_split_prefill")
-        )
-        if use_cpp_shared:
-            hidden_c = hidden.contiguous()
-            router_logits, shared_gate_logits, activated = torch.ops.xllm_ops.qwen4_moe_router_and_shared_w13(
-                hidden_c,
-                self.gate.weight,
-                self.shared_expert_gate.weight,
-                shared.gate_proj.weight,
-                shared.up_proj.weight,
+        if decode and 0 < len(hidden) <= self._fused_decode_rows:
+            hidden = hidden.contiguous()
+            router, logits, activated = torch.ops.xllm_ops.qwen4_moe_router_and_shared_w13(
+                hidden, self.gate.weight, self.shared_expert_gate.weight, shared.gate_proj.weight, shared.up_proj.weight
             )
-            if self.cfg.num_experts <= 256 and hasattr(torch.ops.xllm_ops, "qwen4_moe_decode_fused"):
-                return torch.ops.xllm_ops.qwen4_moe_decode_fused(
-                    hidden_c,
-                    router_logits,
-                    self.gate_up,
-                    self.gate_up_scale if self.cfg.fp8 else None,
-                    self.down,
-                    self.down_scale if self.cfg.fp8 else None,
-                    activated,
-                    shared.down_proj.weight,
-                    shared_gate_logits,
-                )
-        elif fused_shared:
-            from .tilelang.qwen4 import (
-                moe_router_and_shared_gate,
-                moe_shared_w2_gate_add,
-                moe_shared_w13_swiglu,
+            return torch.ops.xllm_ops.qwen4_moe_decode_fused(
+                hidden,
+                router,
+                self.gate_up,
+                self.gate_up_scale if self.cfg.fp8 else None,
+                self.down,
+                self.down_scale if self.cfg.fp8 else None,
+                activated,
+                shared.down_proj.weight,
+                logits,
             )
-
-            hidden_c = hidden.contiguous()
-            router_logits, shared_gate_logits = moe_router_and_shared_gate(
-                hidden_c, self.gate.weight, self.shared_expert_gate.weight
-            )
-        elif use_merged_prefill:
-            merged = F.linear(hidden, self._prefill_merged_weight)
-            router_logits, shared_gate_logits, activated = torch.ops.xllm_ops.qwen4_moe_split_prefill(
-                merged, self.cfg.num_experts, shared.gate_proj.weight.size(0)
-            )
-        else:
-            router_logits = self.gate(hidden)
-        if hidden.device.type == "musa" and hasattr(torch.ops.xllm_ops, "moe_fused_topk"):
-            weights, ids = torch.ops.xllm_ops.moe_fused_topk(
-                router_logits, self.cfg.num_experts_per_tok, True, "softmax"
-            )
-        else:
-            weights, ids = router_logits.float().softmax(-1).topk(self.cfg.num_experts_per_tok)
-            weights = weights / weights.sum(-1, keepdim=True)
-        if small_decode:
-            routed = self._routed_gemv(hidden, ids, weights)
-        elif (
+        weights, ids, shared_gate_logits, activated = self._project_router_and_shared(hidden, decode=decode)
+        if (
             hidden.device.type == "musa"
             and hidden.dtype == torch.bfloat16
             and hidden.size(1) % 8 == 0
@@ -340,23 +363,14 @@ class Qwen4MoE(nn.Module):
             and hasattr(torch.ops.xllm_ops, "moe_combine_result_indexed")
             and hasattr(torch.ops.xllm_ops, "qwen4_moe_permute")
         ):
-            if use_merged_prefill:
-                return self._routed_prefill_musa(hidden, ids, weights, shared.down_proj(activated), shared_gate_logits)
-            routed = self._routed_prefill_musa(hidden, ids, weights)
+            if activated is not None:
+                output = self._project_shared_down(activated, decode=decode)
+                return self._routed_musa(hidden, ids, weights, output, shared_gate_logits, decode=decode)
+            routed = self._routed_musa(hidden, ids, weights, decode=decode)
         else:
             routed = (self.routed(hidden, ids).float() * weights.unsqueeze(-1)).sum(1).to(hidden.dtype)
-        if use_cpp_shared:
-            return torch.ops.xllm_ops.qwen4_moe_shared_w2_gate_add(
-                activated, shared.down_proj.weight, shared_gate_logits, routed
-            )
-        if fused_shared:
-            activated = moe_shared_w13_swiglu(hidden_c, shared.gate_proj.weight, shared.up_proj.weight)
-            return moe_shared_w2_gate_add(activated, shared.down_proj.weight, shared_gate_logits, routed)
-        if use_merged_prefill:
-            output = shared.down_proj(activated)
-            if hidden.size(1) % 8 == 0 and hasattr(torch.ops.xllm_ops, "qwen4_shared_gate_add"):
-                return torch.ops.xllm_ops.qwen4_shared_gate_add(output, shared_gate_logits, routed)
-            return routed + shared_gate_logits.sigmoid() * output
+            if activated is not None and shared_gate_logits is not None:
+                return routed + shared_gate_logits.sigmoid() * shared.down_proj(activated)
         output = shared.down_proj(F.silu(shared.gate_proj(hidden)) * shared.up_proj(hidden))
         if (
             hidden.device.type == "musa"
@@ -365,8 +379,4 @@ class Qwen4MoE(nn.Module):
             and hasattr(torch.ops.xllm_ops, "qwen4_shared_gate_add")
         ):
             return torch.ops.xllm_ops.qwen4_shared_gate_add(output, self.shared_expert_gate(hidden), routed)
-        if small_decode and metadata.is_graph and hidden.dtype == torch.bfloat16:
-            from .tilelang.qwen4 import shared_gate_add
-
-            return shared_gate_add(output, self.shared_expert_gate(hidden), routed)
         return routed + self.shared_expert_gate(hidden).sigmoid() * output

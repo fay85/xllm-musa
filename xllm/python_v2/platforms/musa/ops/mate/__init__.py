@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DSV4.1 operators that delegate to the MATE vendor package."""
+"""MUSA operators that delegate to the MATE vendor package."""
 
 from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import (
     w4a8_masked_gemm,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 
 import torch
 
@@ -32,6 +33,20 @@ class GdnStateCache:
     checkpoint_stride: int
 
 
+@dataclass(frozen=True)
+class GdnStateIndices:
+    conv_slots: torch.Tensor
+    ssm_read: torch.Tensor
+    ssm_write: torch.Tensor
+    ssm_slots: torch.Tensor
+    valid: torch.Tensor
+
+    @cached_property
+    def single_step_conv(self) -> tuple[torch.Tensor, torch.Tensor]:
+        slots = self.conv_slots.long()
+        return slots, torch.ones_like(slots)
+
+
 @dataclass(frozen=True, slots=True)
 class GdnMetadata:
     state_caches: Mapping[int, GdnStateCache]
@@ -44,31 +59,37 @@ class GdnMetadata:
     write_state_ids_host_values: tuple[int, ...] | None = field(default=None, kw_only=True)
     cu_seqlens_host: tuple[int, ...] | None = field(default=None, kw_only=True)
     validity_host_values: tuple[bool, ...] | None = field(default=None, kw_only=True)
-    prefill_slots: torch.Tensor | None = field(default=None, kw_only=True)
-    prefill_valid: torch.Tensor | None = field(default=None, kw_only=True)
+    _state_indices: dict[int, GdnStateIndices] = field(default_factory=dict, init=False, compare=False, repr=False)
     pcp_recv_valid: torch.Tensor | None = field(default=None, kw_only=True)
 
     @property
     def verify_state(self) -> VerifyStateView | None:
         return self if isinstance(self, GdnSpecVerifyMetadata) else None
 
-    def get_prefill_slots(self) -> torch.Tensor:
-        if self.prefill_slots is None:
-            object.__setattr__(
-                self,
-                "prefill_slots",
-                torch.where(self.write_state_indices > 0, self.write_state_indices, -1),
-            )
-        return self.prefill_slots
+    def reset_step(self) -> None:
+        """Recompute inside graph capture rather than retaining warmup results."""
+        self._state_indices.clear()
 
-    def get_prefill_valid(self) -> torch.Tensor:
-        if self.prefill_valid is None:
-            object.__setattr__(
-                self,
-                "prefill_valid",
-                self.has_initial_state & (self.read_state_indices > 0),
+    def state_indices(self, stride: int) -> GdnStateIndices:
+        indices = self._state_indices.get(stride)
+        if indices is None:
+            read, write = self.read_state_indices, self.write_state_indices
+            shared = same_state_indices(read, write)
+            active = write > 0
+            slots = torch.where(active, write, -1)
+            ssm_read, ssm_write = read, write
+            if stride != 1:
+                ssm_read = read * stride
+                ssm_write = ssm_read if shared else write * stride
+            indices = GdnStateIndices(
+                conv_slots=slots,
+                ssm_read=ssm_read,
+                ssm_write=ssm_write,
+                ssm_slots=slots if stride == 1 else torch.where(active, ssm_write, -1),
+                valid=self.has_initial_state & (active if shared else read > 0),
             )
-        return self.prefill_valid
+            self._state_indices[stride] = indices
+        return indices
 
     def get_pcp_recv_valid(self) -> torch.Tensor:
         if self.pcp_recv_valid is None:
@@ -555,10 +576,17 @@ class Qwen4GdnMetadataBuilder(GdnMetadataBuilder):
 
     def _build_spec_verify(self, batch: InputBatch, metadata: AttentionMetadataView) -> GdnSpecVerifyMetadata:
         current = super()._build_spec_verify(batch, metadata)
-        if not current.allow_inplace_verify and same_state_indices(
-            current.read_state_indices, current.write_state_indices
-        ):
+        if current.allow_inplace_verify:
+            return current
+        # Eager verify can stage a swap, but GDN and PLE still need a unique writer per slot.
+        write = current.write_state_indices
+        if same_state_indices(current.read_state_indices, write):
             raise ValueError("Qwen4 GDN verify requires conflict-free checkpoint slots")
+        owners = metadata.linear_state_write_ids_host_values
+        if owners is None or len(owners) != write.numel():
+            owners = write.tolist()
+        if not _host_slots_conflict_free(owners, owners):
+            raise ValueError("Qwen4 GDN verify requires conflict-free write slots")
         return current
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> GdnMetadata:

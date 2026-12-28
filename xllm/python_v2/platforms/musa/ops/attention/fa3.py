@@ -76,7 +76,7 @@ class PagedFA3Kernel:
             return self._execute_cpu(q, k, v, key_cache, value_cache, layer, metadata, window)
         geometry = (layer.num_heads, layer.num_kv_heads, layer.head_dim, key_cache.dtype, layer.causal, window)
         if not metadata.is_prefill and metadata.max_query_len == 1 and layer.causal and window == (-1, -1):
-            scheduler = metadata.graph_scheduler if metadata.is_graph else None
+            scheduler = metadata.consume_graph_scheduler() if metadata.is_graph else None
             if not metadata.is_graph and metadata.max_seq_len > kernels.SINGLE_SPLIT_DECODE_MAX_LEN:
                 if geometry not in metadata.schedulers:
                     metadata.schedulers[geometry] = kernels.prepare_paged_decode_scheduler(
@@ -122,12 +122,9 @@ class PagedFA3Kernel:
                 )
             # Persistent graph_scheduler is built for causal full-context only.
             # Non-causal / windowed layers (e.g. DFlash2) must not reuse it.
-            use_graph_scheduler = (
-                metadata.is_graph and layer.causal and window == (-1, -1) and metadata.graph_scheduler is not None
-            )
             if metadata.is_graph:
-                scheduler = metadata.graph_scheduler if use_graph_scheduler else None
-                num_splits = 0 if use_graph_scheduler else 1
+                scheduler = metadata.consume_graph_scheduler() if layer.causal and window == (-1, -1) else None
+                num_splits = 0 if scheduler is not None else 1
             else:
                 scheduler = metadata.schedulers[geometry]
                 num_splits = 0

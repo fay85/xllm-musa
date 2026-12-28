@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -9,10 +10,17 @@ from torch.nn import functional as F
 from xllm.python_v2.model_executor.forward_context import get_execution_context, get_forward_context
 from xllm.python_v2.platforms.musa.attention_metadata_view import VerifyStateView
 from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
-from xllm.python_v2.platforms.musa.execution_metadatas.ple_metadata import PleCache, PleMetadata, PlePrefetch
+from xllm.python_v2.platforms.musa.execution_metadatas.ple_metadata import (
+    PleCache,
+    PleMetadata,
+    PlePrefetch,
+    ple_head_shard,
+)
+from xllm.python_v2.platforms.musa.ops.distributed.communication import tp_all_gather
 
 from .linear import ColumnParallelLinear
 from .normalization import GemmaRMSNorm, grouped_norm
+from .qwen4_projection import stable_projection
 
 
 class PLE(nn.Module):
@@ -30,26 +38,71 @@ class PLE(nn.Module):
             width, width, cfg.ple_conv_kernel_size, groups=width, bias=False, dtype=dtype, device=device
         )
 
-    def load_table(self, get):
+    def load_table(self, get: Callable[[str], torch.Tensor]) -> None:
         cfg = self.cfg
         self.multipliers = get("layer_multipliers").cpu().long().flatten().clone()
         self.sizes = get("ngram_heads_vocab_sizes").cpu().long().flatten().clone()
         self.offsets = get("ngram_heads_offsets").cpu().long().flatten().clone()
         self.scale = get("ngram_embedding.weight_scale").cpu().float().item() if cfg.fp8 else 1.0
-        for index in range(cfg.split_ngram_parts):
-            shard = get(f"ngram_embedding.shard_{index}.weight")
-            if index == 0:
-                self.table = torch.empty(
-                    (len(shard) * cfg.split_ngram_parts, shard.size(1)), dtype=shard.dtype, device="cpu"
-                )
-            target = self.table.chunk(cfg.split_ngram_parts)[index]
-            if shard.shape != target.shape or shard.dtype != target.dtype:
+        first = get("ngram_embedding.shard_0.weight")
+        rows, dim = first.shape
+        begin, end = 0, rows * cfg.split_ngram_parts
+        device = self.key_value_proj.weight.device
+        self._heads = ple_head_shard(vars(cfg)) if device.type == "musa" else None
+        if self._heads is not None:
+            heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
+            if (
+                len(self.multipliers) != cfg.ngram_size
+                or len(self.sizes) != heads
+                or len(self.offsets) != heads
+                or heads * dim != cfg.ple_embed_dim
+                or (first.dtype != torch.bfloat16 and first.element_size() != 1)
+            ):
+                raise ValueError("Incompatible Qwen4 PLE head geometry or table dtype")
+            sizes, offsets = self.sizes[self._heads], self.offsets[self._heads]
+            begin, end = int(offsets.min()), int((offsets + sizes).max())
+            if begin < 0 or end > rows * cfg.split_ngram_parts or (sizes <= 0).any():
+                raise ValueError("Invalid Qwen4 PLE head row range")
+            self.multipliers = self.multipliers.to(device)
+            self.sizes = sizes.to(device)
+            self.offsets = (offsets - begin).to(device)
+        else:
+            device = torch.device("cpu")
+        self.table = torch.empty(
+            (end - begin, dim), dtype=first.dtype, device="cpu", pin_memory=self._heads is not None
+        )
+        for index in range(begin // rows, (end - 1) // rows + 1):
+            shard = first if index == 0 else get(f"ngram_embedding.shard_{index}.weight")
+            if shard.shape != first.shape or shard.dtype != first.dtype:
                 raise ValueError("Inconsistent PLE shards")
-            target.copy_(shard)
+            base = index * rows
+            left, right = max(begin, base), min(end, base + rows)
+            self.table[left - begin : right - begin].copy_(shard[left - base : right - base])
         self._fp8_lut = None
         if self.table.element_size() == 1:
-            values = torch.arange(256, dtype=torch.uint8).view(self.table.dtype)
-            self._fp8_lut = (values.float() * self.scale).bfloat16()
+            values = torch.arange(256, dtype=torch.uint8, device="cpu").view(self.table.dtype)
+            self._fp8_lut = (values.float() * self.scale).bfloat16().to(device)
+
+    def _tp_embedding(
+        self, tokens: torch.Tensor, *, checkpoint: tuple[torch.Tensor, torch.Tensor] | None = None
+    ) -> torch.Tensor:
+        cfg = self.cfg
+        args = (
+            self.multipliers,
+            self.sizes,
+            self.offsets,
+            self.table,
+            self._fp8_lut,
+            cfg.eos_token_id,
+            cfg.ngram_size,
+            cfg.heads_per_ngram,
+            self._heads.start,
+        )
+        if checkpoint is None:
+            local = torch.ops.xllm_ops.qwen4_ple_gather_windows_gpu_embedding(tokens, *args)
+        else:
+            local = torch.ops.xllm_ops.qwen4_ple_gather_verify_gpu_embedding(*checkpoint, tokens, *args)
+        return tp_all_gather(local, dim=-1, world_size=cfg.tp_size)
 
     def _window_indices(self, windows: torch.Tensor) -> torch.Tensor:
         cfg = self.cfg
@@ -92,9 +145,11 @@ class PLE(nn.Module):
     def _mix(
         self, streams: torch.Tensor, embedding: torch.Tensor, history: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        key, value = self.key_value_proj(embedding).split(
-            (self.cfg.hc_count * self.cfg.hidden_size, self.cfg.hidden_size), dim=-1
-        )
+        if len(embedding) == 1 and embedding.device.type == "musa" and embedding.dtype == torch.bfloat16:
+            projected = stable_projection(self.key_value_proj, embedding)
+        else:
+            projected = self.key_value_proj(embedding)
+        key, value = projected.split((self.cfg.hc_count * self.cfg.hidden_size, self.cfg.hidden_size), dim=-1)
         if streams.device.type == "musa" and streams.dtype == torch.bfloat16 and self.cfg.hidden_size % 8 == 0:
             gated, normalized = torch.ops.xllm_ops.qwen4_ple_gate_and_conv_norm(
                 key,
@@ -150,6 +205,8 @@ class PLE(nn.Module):
         Reading windows to the host is blocking on the same graph stream, so
         it also completes the previous replay's transfer before host reuse.
         """
+        if self._heads is not None:
+            return
         verify = meta.verify_state
         if verify is not None and state.sequences is not None:
             windows = state.host_sequences
@@ -195,6 +252,8 @@ class PLE(nn.Module):
         boundaries = meta.cu_seqlens_host
         if (
             tokens.device.type != "musa"
+            or self._heads is not None
+            or not tokens.numel()
             or boundaries is None
             or len(boundaries) < 2
             or boundaries[-1] != tokens.numel()
@@ -237,6 +296,8 @@ class PLE(nn.Module):
         return results[0] if len(results) == 1 else torch.cat(results)
 
     def forward(self, streams: torch.Tensor, tokens: torch.Tensor, pending: PlePrefetch | None = None) -> torch.Tensor:
+        if not tokens.numel():
+            return streams
         meta = get_execution_context(GdnMetadata)
         metadata = get_execution_context(PleMetadata)
         state = metadata.caches[self.layer_id]
@@ -248,26 +309,32 @@ class PLE(nn.Module):
             return self._verify(streams, tokens, verify, state)
         reads = self._read_slots(meta)
         histories = state.convolution[:, 0].index_select(0, reads)
-        if state.embedding is not None:
-            output, updated = self._mix(streams, state.embedding, histories)
+        if state.embedding is not None or (self._heads is not None and not meta.is_prefill):
             windows = self._windows(state.tokens[:, 0], reads, tokens, 1)
+            embedding = self._tp_embedding(windows) if self._heads is not None else state.embedding
+            output, updated = self._mix(streams, embedding, histories)
             slots = meta.write_state_indices.long().clamp_min(0)
             for cache, data in ((state.tokens[:, 0], windows[:, 1:]), (state.convolution[:, 0], updated)):
                 active = (slots > 0).view(-1, *([1] * (data.ndim - 1)))
                 cache.index_copy_(0, slots, torch.where(active, data, cache[0]))
             return output
-        bounds = meta.cu_seqlens.tolist()
-        contexts = state.tokens[:, 0].index_select(0, reads).cpu()
-        tokens = tokens.cpu().long().flatten()
+        bounds = meta.cu_seqlens_host or meta.cu_seqlens.tolist()
+        contexts = state.tokens[:, 0].index_select(0, reads).to(self.multipliers.device)
+        tokens = tokens.to(device=self.multipliers.device, dtype=torch.long).flatten()
         results = []
-        for request, slot in enumerate(meta.write_state_indices.tolist()):
+        for request, slot in enumerate(meta.write_state_ids_host_values or meta.write_state_indices.tolist()):
             begin, end = bounds[request : request + 2]
+            if begin == end:
+                continue
             current = streams[begin:end]
             sequence = torch.cat((contexts[request], tokens[begin:end]))
-            weight = self.key_value_proj.weight
-            staging = torch.empty((end - begin, cfg.ple_embed_dim), dtype=weight.dtype, device="cpu")
-            self._gather_embedding(sequence.unsqueeze(0), staging)
-            embedding = staging.to(weight.device)
+            if self._heads is not None:
+                embedding = self._tp_embedding(sequence.unfold(0, cfg.ngram_size, 1))
+            else:
+                weight = self.key_value_proj.weight
+                staging = torch.empty((end - begin, cfg.ple_embed_dim), dtype=weight.dtype, device="cpu")
+                self._gather_embedding(sequence.unsqueeze(0), staging)
+                embedding = staging.to(weight.device)
             output, updated = self._mix(current, embedding, histories[request])
             results.append(output)
             if slot > 0:
@@ -280,7 +347,9 @@ class PLE(nn.Module):
     ) -> torch.Tensor:
         reads = meta.checkpoint_read_indices.clamp_min(0).long()
         embedding = state.embedding
-        if embedding is None:
+        if self._heads is not None:
+            embedding = self._tp_embedding(tokens, checkpoint=(state.tokens, meta.checkpoint_read_indices))
+        elif embedding is None:
             staging = torch.empty((tokens.numel(), self.cfg.ple_embed_dim), dtype=streams.dtype)
             windows = self._windows(state.tokens.flatten(0, 1), reads, tokens, meta.query_width)
             self._gather_embedding(windows.cpu(), staging)

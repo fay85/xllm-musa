@@ -12,6 +12,19 @@ from xllm.python_v2.platforms.musa.ops.cache import Qwen4LayerCache
 from xllm.python_v2.utils.utils import merge_text_config
 
 
+def ple_head_shard(config: Mapping[str, object]) -> slice | None:
+    """Keep prefill on host; dedicated TP decode ranks own complete n-gram heads."""
+    world = int(config.get("tp_size", 1))
+    if world <= 1 or str(config.get("instance_role", "")).upper() != "DECODE":
+        return None
+    heads = (int(config.get("ngram_size", 3)) - 1) * int(config.get("heads_per_ngram", 8))
+    local, remainder = divmod(heads, world)
+    if remainder or not local:
+        return None
+    start = int(config.get("tp_rank", 0)) * local
+    return slice(start, start + local)
+
+
 @dataclass(frozen=True, slots=True)
 class PleCache:
     tokens: torch.Tensor
@@ -39,6 +52,7 @@ class PleMetadataBuilder:
 
     def __init__(self, config: Mapping[str, object]) -> None:
         config = merge_text_config(config)
+        self._sharded = ple_head_shard(config) is not None
         self._ple_layers = tuple(int(layer) - 1 for layer in config.get("ple_layer_ids", (2,)))
         self._embed_dim = int(config.get("ple_embed_dim", 2048))
         order = int(config.get("ngram_size", 3))
@@ -85,6 +99,9 @@ class PleMetadataBuilder:
         shape = (input_batch.num_tokens_after_padding, self._embed_dim)
         caches = {}
         for layer, state in self.build(input_batch, metadata).caches.items():
+            if self._sharded and state.tokens.device.type == "musa":
+                caches[layer] = state
+                continue
             embedding = state.convolution.new_empty(shape)
             staging = torch.empty(
                 shape, dtype=embedding.dtype, device="cpu", pin_memory=embedding.device.type == "musa"
