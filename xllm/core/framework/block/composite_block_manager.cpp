@@ -437,6 +437,21 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
   }
 }
 
+void CompositeBlockManager::trim_out_of_window_swa_for_sequence(Sequence* seq) {
+  if (seq == nullptr) {
+    return;
+  }
+  BlockManager* swa_leaf = leaf_of(BlockType::SWA);
+  if (swa_leaf == nullptr) {
+    return;
+  }
+  // Publish any complete prefix-cache checkpoints before dropping the
+  // sequence's references to slid-out SWA blocks. Works independently of
+  // LeafCombination (including UNSUPPORTED when prefix cache is disabled).
+  cache_full_blocks_for_sequence(seq);
+  swa_leaf->release_out_of_window_for_sequence(seq, seq->kv_state());
+}
+
 bool CompositeBlockManager::allocate_sequence(Sequence* seq,
                                               size_t num_tokens) {
   if (seq == nullptr) {

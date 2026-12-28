@@ -17,6 +17,7 @@ limitations under the License.
 #include <absl/time/time.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -28,13 +29,57 @@ limitations under the License.
 namespace xllm {
 
 // =============================================================================
-// PrefillFirstPolicy::schedule
+// PrefillFirstPolicy
 // =============================================================================
+
+PrefillFirstPolicy::PrefillFirstPolicy(
+    const BatchMode& mode,
+    const ContinuousScheduler::Options& options)
+    : SchedulerPolicy(mode, options) {
+  const char* trim_env = std::getenv("XLLM_DSV41_PREFILL_TRIM_SWA");
+  prefill_trim_swa_ = (trim_env != nullptr && trim_env[0] == '1');
+
+  const char* bp_env = std::getenv("XLLM_DSV41_PREFILL_DECODE_BACKPRESSURE");
+  prefill_decode_backpressure_ = (bp_env != nullptr && bp_env[0] == '1');
+
+  const char* bp_max_env =
+      std::getenv("XLLM_DSV41_PREFILL_DECODE_BACKPRESSURE_MAX_SEQS");
+  const int64_t parsed_cap =
+      (bp_max_env != nullptr && bp_max_env[0] != '\0')
+          ? std::atoll(bp_max_env)
+          : int64_t{0};
+  if (parsed_cap > 0) {
+    prefill_decode_backpressure_max_seqs_ = static_cast<size_t>(parsed_cap);
+  } else if (options_.max_seqs_per_batch() > 0) {
+    prefill_decode_backpressure_max_seqs_ =
+        static_cast<size_t>(options_.max_seqs_per_batch());
+  }
+}
 
 void PrefillFirstPolicy::schedule(
     SchedulerState& state,
     ScheduleBudget& budget,
     std::vector<std::shared_ptr<Request>>& finished) {
+  // Optional prefill->decode SWA trim (C++ default OFF; enabled via FP4 env).
+  const bool swa_trim_safe =
+      prefill_trim_swa_ && state.kv_cache_manager != nullptr &&
+      !state.options.enable_disagg_pd() &&
+      !state.options.enable_schedule_overlap() &&
+      !state.kv_cache_manager->has_pending_async_block_release();
+  auto maybe_trim_request_swa = [&](const std::shared_ptr<Request>& req) {
+    if (!swa_trim_safe || req == nullptr || req->check_beam_search() ||
+        prefill_seqs_last_step_.empty()) {
+      return;
+    }
+    for (auto& seq : req->sequences()) {
+      if (seq != nullptr && prefill_seqs_last_step_.contains(seq.get()) &&
+          !seq->finished() && !seq->is_prefill_stage() &&
+          seq->kv_cache_tokens_num() > 0) {
+        state.kv_cache_manager->trim_out_of_window_swa(seq.get());
+      }
+    }
+  };
+
   // === Requeue phase ===
   if (batch_mode_.priority_strategy == "fcfs") {
     // ContinuousScheduler / PrefillOnlyScheduler with FCFS:
@@ -55,11 +100,13 @@ void PrefillFirstPolicy::schedule(
             req->sequences()[0]->is_chunked_prefill_stage()) {
           state.chunk_queue.push(req, /*if_back=*/true);
         } else {
+          maybe_trim_request_swa(req);
           state.decode_queue.push(req, /*if_back=*/true);
         }
       }
     } else {
-      // last step was decode -- all requests here are decode stage
+      // last step was decode -- all requests here are decode stage (or cold
+      // best_of candidates that just completed prefill during decode).
       for (auto it = state.running_requests.crbegin();
            it != state.running_requests.crend();
            ++it) {
@@ -68,6 +115,7 @@ void PrefillFirstPolicy::schedule(
         }
         auto req = *it;
         handle_running_requests(req, state);
+        maybe_trim_request_swa(req);
         state.decode_queue.push(req, /*if_back=*/false);
       }
     }
@@ -85,10 +133,12 @@ void PrefillFirstPolicy::schedule(
           req->sequences()[0]->is_chunked_prefill_stage()) {
         state.chunk_queue.push(req);
       } else {
+        maybe_trim_request_swa(req);
         state.decode_queue.push(req);
       }
     }
   }
+  prefill_seqs_last_step_.clear();
   reset_batch_state(state);
 
   // Requeue / MPMC drain can shuffle FCFS order. Sort waiting prefill
@@ -357,10 +407,102 @@ void PrefillFirstPolicy::schedule(
                           << state.prefill_queue.size()
                           << " decode=" << cur_decode_q;
   }
+  // Optional decode-queue backpressure on fresh prefill admission only
+  // (C++ default OFF; never blocks chunk continuations, host restores, or
+  // ordinary preempted replays; never clamps execution budget).
+  std::vector<std::shared_ptr<Request>> bp_deferred_prefills;
+  if (!defer_new_prefill && prefill_decode_backpressure_ &&
+      prefill_decode_backpressure_max_seqs_ > 0 &&
+      !state.prefill_queue.empty()) {
+    const size_t bp_cap = prefill_decode_backpressure_max_seqs_;
+    auto projected_active_seqs = [](const std::shared_ptr<Request>& req) -> size_t {
+      if (req == nullptr || req->finished() || req->cancelled()) {
+        return 0;
+      }
+      size_t unfinished = 0;
+      for (const auto& s : req->sequences()) {
+        if (s != nullptr && !s->finished()) {
+          ++unfinished;
+        }
+      }
+      if (unfinished == 0) {
+        return 0;
+      }
+      size_t footprint = unfinished;
+      // Reserve full beam_width for active beam-search requests (a beam can
+      // re-expand after partial candidate completion), and reserve best_of for
+      // unexpanded prefill requests.
+      if (req->check_beam_search()) {
+        footprint = std::max(
+            footprint,
+            static_cast<size_t>(req->state().sampling_param.beam_width));
+      }
+      if (req->sequences().size() == 1 &&
+          req->sequences()[0]->is_prefill_stage()) {
+        footprint = std::max(footprint, req->best_of());
+      }
+      return footprint;
+    };
+
+    size_t active_seqs = 0;
+    for (const auto& req : state.running_requests) {
+      active_seqs += projected_active_seqs(req);
+    }
+    for (auto it = state.decode_queue.begin(); it != state.decode_queue.end();
+         ++it) {
+      active_seqs += projected_active_seqs(*it);
+    }
+    for (auto it = state.chunk_queue.begin(); it != state.chunk_queue.end();
+         ++it) {
+      active_seqs += projected_active_seqs(*it);
+    }
+    for (const auto& entry : state.decode_restore_waiting) {
+      active_seqs += projected_active_seqs(entry.request);
+    }
+
+    std::vector<std::shared_ptr<Request>> admissible;
+    admissible.reserve(state.prefill_queue.size());
+    while (!state.prefill_queue.empty()) {
+      auto req = state.prefill_queue.top();
+      state.prefill_queue.pop_top();
+      const size_t fp = projected_active_seqs(req);
+      // Always exempt preempted replays and admit a lone oversized request on
+      // an idle scheduler under the untouched execution budget.
+      if ((req != nullptr && req->preempted()) ||
+          (active_seqs == 0 && admissible.empty()) ||
+          (fp <= bp_cap && active_seqs <= bp_cap - fp)) {
+        admissible.emplace_back(std::move(req));
+        active_seqs += fp;
+      } else {
+        bp_deferred_prefills.emplace_back(std::move(req));
+      }
+    }
+    const bool preserve_queue_order = state.prefill_queue.supports_sort();
+    for (auto& req : admissible) {
+      if (preserve_queue_order) {
+        state.prefill_queue.push(std::move(req), /*if_back=*/true);
+      } else {
+        state.prefill_queue.push(std::move(req));
+      }
+    }
+    if (state.prefill_queue.empty()) {
+      defer_new_prefill = true;
+    }
+  }
+
   // Then new prefill requests.
   if (!defer_new_prefill) {
     schedule_prefill_from_queue(
         &state.prefill_queue, state, budget, finished, reserved_full_footprint);
+  }
+
+  const bool preserve_deferred_order = state.prefill_queue.supports_sort();
+  for (auto& req : bp_deferred_prefills) {
+    if (preserve_deferred_order) {
+      state.prefill_queue.push(std::move(req), /*if_back=*/true);
+    } else {
+      state.prefill_queue.push(std::move(req));
+    }
   }
 
   if (!state.running_sequences.empty()) {
@@ -376,6 +518,16 @@ void PrefillFirstPolicy::schedule(
                                       /*for_prefill=*/false,
                                       state);
     schedule_decode_from_queue(&state.decode_queue, state, budget, finished);
+  }
+
+  // Record sequences executing prefill in this step so exact prefill->decode
+  // transitions (including cold best_of candidates) are trimmed once on requeue.
+  if (prefill_trim_swa_) {
+    for (const Sequence* seq : state.running_sequences) {
+      if (seq != nullptr && seq->is_prefill_stage()) {
+        prefill_seqs_last_step_.insert(seq);
+      }
+    }
   }
 }
 

@@ -148,6 +148,8 @@ class BlockManagerPool : public KVCacheManager {
   // Should be called after KV tensors are created.
   void reserve_xtensor_padding_blocks() override;
 
+  void trim_out_of_window_swa(Sequence* sequence) override;
+
  protected:
   // Select the DP rank with the most effective headroom. Prefix-cache-only
   // blocks count as available because they can be evicted during allocation;
