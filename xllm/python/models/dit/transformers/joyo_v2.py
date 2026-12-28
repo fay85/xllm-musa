@@ -29,11 +29,10 @@ R-rank KV ring, and SP size must equal U*R. ``ulysses16ring1`` is Ulysses-16.
 ``ulysses16ring2``/``ulysses16ring3`` keep host-local Ulysses-16 on SP32/SP48.
 ``ulysses8ring2`` is Ulysses-8 plus a 2-rank KV ring on SP16. The in-process
 text encoder runs only on host A (ranks 0-15); host B receives packed prompt
-embeds over the R2 pair. MoE still ranks tokens on the full sequence so
-Expert-Chosen selection matches SP16; only the selected hidden states stay
-on the host that owns them and dispatch over that host's local EP. Experts
-are replicated across hosts. With
-rolling load, Audio Refiner stays on device while Text, Noise and Mix blocks
+embeds over the R2 pair. MoE ranks tokens on the full sequence. On supported
+A3 deployments MegaMoE EC shards the 48 experts once across the SP group.
+Other cross-host deployments replicate experts and dispatch within each host.
+With rolling load, Audio Refiner stays on device while Text, Noise and Mix blocks
 stream from pinned host storage into reusable slots.
 """
 
@@ -67,7 +66,6 @@ from xllm.python.models.dit.transformers.joyo_usp import (
     USP_R_GROUP,
     USP_U_GROUP,
     init_usp_process_groups,
-    is_cross_host_usp,
     is_ulysses_mode,
     is_usp_mode,
     launch_ring_kv_gather,
@@ -334,8 +332,8 @@ def _validate_mega_moe_ec_topology(identities: list[list[int]], ep: int) -> None
         raise RuntimeError(f"MegaMoE EC requires one valid SuperPod, got {pods}")
     if len(set(zip(servers, devices))) != len(identities):
         raise RuntimeError(f"MegaMoE EC ranks share a physical NPU: {list(zip(servers, devices))}")
-    if any(len(set(servers[i : i + ep])) != 1 for i in range(0, len(servers), ep)):
-        raise RuntimeError(f"Each contiguous MegaMoE EC replica must be host-local, got servers {servers}")
+    if ep != 48 and len(set(servers)) != 1:
+        raise RuntimeError(f"MegaMoE EC EP{ep} must be host-local, got servers {servers}")
 
 
 class ECRoutingMeta(NamedTuple):
@@ -890,8 +888,7 @@ class JoyOV2MoEFeedForward(nn.Module):
         ep_size, ep_rank = _group_size_rank(ep_group)
         moe_tp_size, moe_tp_rank = _group_size_rank(moe_tp_group)
         if mega_moe_ec_ep:
-            # Each contiguous EDP replica loads the same expert shards.
-            ep_size, ep_rank = mega_moe_ec_ep, ep_rank % mega_moe_ec_ep
+            ep_size = mega_moe_ec_ep
         if num_experts % ep_size:
             raise ValueError(f"num_experts {num_experts} not divisible by ep_size {ep_size}")
         if moe_hidden_size % moe_tp_size:
@@ -961,15 +958,15 @@ class JoyOV2MoEFeedForward(nn.Module):
         b, s, d = hidden_states.shape
         if self.use_mega_moe_ec:
             if routing_meta is None or routing_meta.mega_moe_ec is None:
-                raise RuntimeError("MegaMoE EC requires an active SHMEM window. Call prepare_mega_moe_ec first.")
+                raise RuntimeError("MegaMoE EC requires an active HCCL window. Call prepare_mega_moe_ec first.")
             request = routing_meta.mega_moe_ec
             if self.training or torch.is_grad_enabled():
                 raise ValueError("MegaMoE EC requires inference")
             if not request.active:
                 raise RuntimeError("MegaMoE EC request has closed")
             if not (
-                sp_size == request.world_size
-                and self.ep_rank == request.rank % self.ep_size
+                sp_size == self.ep_size == request.world_size
+                and self.ep_rank == request.rank
                 and tp_size == self.moe_tp_size == 1
             ):
                 raise ValueError("MegaMoE EC request does not match this SP shard")
@@ -2837,8 +2834,8 @@ class JoyOV2TransformerBlock(nn.Module):
 class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
     """T2VA triple-stream DiT with three refiner streams and packed mix MoE layers.
 
-    Set use_mega_moe_ec in the transformer config to enable the A3 MoE path.
-    For replicated experts, host_local_ep_size is the EP width of each replica.
+    MegaMoE EC defaults on for supported A3 EP16/EP48 teams with NZ weights.
+    Set use_mega_moe_ec to false to disable it or true to require it.
     """
 
     def __init__(
@@ -2924,9 +2921,8 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         sp_size = collectives.named_group_size(sp_group, device) if sp_group is not None and device is not None else 1
         ep_size, _ = _group_size_rank(ep_group)
         moe_tp_size, _ = _group_size_rank(moe_tp_group)
-        ep_group_name = EP_GROUP
-        host_local_ep = False
         topology = parse_usp_mode(sp_mode)
+        cross_host = topology is not None and topology.cross_host
         if topology is not None:
             if device is None or sp_group is None:
                 raise ValueError(f"{sp_mode} requires an initialized dit_sp group")
@@ -2937,19 +2933,11 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             if self.num_heads % topology.u_size or self.num_kv_heads % topology.u_size:
                 raise ValueError(f"{sp_mode} requires attention and KV heads divisible by {topology.u_size}")
             init_usp_process_groups(sp_group, device, topology.u_size, topology.r_size)
-            if topology.cross_host:
-                ep_group = collectives.named_group(USP_U_GROUP, device)
-                # Expert matrices stay whole. The C++ dit_moe_tp group is unused.
+            if cross_host:
+                # Probe the full SP team before choosing the expert group.
+                ep_size = sp_size
                 moe_tp_group = None
-                ep_size, _ = _group_size_rank(ep_group)
                 moe_tp_size = 1
-                ep_group_name = USP_U_GROUP
-                host_local_ep = True
-                logger.info(
-                    "JoyOV2 %s MoE host-local EP=%s, experts replicated across hosts",
-                    sp_mode,
-                    ep_size,
-                )
             else:
                 logger.info(
                     "JoyOV2 %s attention U=%s R=%s, MoE stays ep=%s moe_tp=%s",
@@ -2964,7 +2952,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 raise ValueError("JoyOV2 requires ep=sp or pure SP with ep=moe_tp=1")
         elif ep_size != sp_size or moe_tp_size != tp_size:
             raise ValueError("JoyOV2 requires ep=sp and moe_tp=tp")
-        if not is_cross_host_usp(sp_mode):
+        if not cross_host:
             if ep_size > 1 and collectives.named_group_ranks(sp_group, device) != collectives.named_group_ranks(
                 EP_GROUP, device
             ):
@@ -3023,29 +3011,38 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         self.sp_size = sp_size
 
         self.use_mega_moe_ec = False
-        a3_attention = expert_weight_nz = overlap_dispatch = self.routing_pack = False
+        a3_attention = expert_weight_nz = self.routing_pack = False
         if use_npu_ops:
             import xllm_runtime
 
             a3_attention = self.head_dim == 128 and xllm_runtime.is_ascend_a3()
-            expert_weight_nz = (
+            nz_aligned = (
                 self._dtype == torch.bfloat16
                 and self.hidden_size % 16 == 0
                 and (self.moe_hidden_size // moe_tp_size) % 16 == 0
-                and xllm_runtime.supports_expert_bmm_nz()
             )
-            mega_requested = config.get("use_mega_moe_ec", False) is True or os.getenv("JOYO_MEGA_MOE") == "1"
-            if mega_requested:
-                host_ep = int(config.get("host_local_ep_size", ep_size))
-                if host_ep <= 0 or sp_size % host_ep or sp_size // host_ep not in (1, 2, 3):
-                    raise ValueError("host_local_ep_size must divide SP into one, two or three replicas")
-                self._configure_mega_moe_ec(ep_size, moe_tp_size, expert_weight_nz, host_ep)
-                if not self.use_mega_moe_ec:
+            mega_requested = config.get("use_mega_moe_ec")
+            if mega_requested is None or mega_requested is True:
+                local_ep = config.get("host_local_ep_size")
+                if local_ep is None or int(local_ep) == ep_size:
+                    self._configure_mega_moe_ec(ep_size, moe_tp_size, nz_aligned)
+                elif mega_requested:
+                    raise ValueError("MegaMoE EC requires one full SP team without replicated experts")
+                if mega_requested and not self.use_mega_moe_ec:
                     raise RuntimeError("JoyOV2 MegaMoE EC was requested but this topology or runtime cannot run it")
-            if _HAS_TRITON and self.num_experts == 48 and self.top_p > 0:
+            expert_weight_nz = nz_aligned and (self.use_mega_moe_ec or xllm_runtime.supports_expert_bmm_nz())
+            if not self.use_mega_moe_ec and _HAS_TRITON and self.num_experts == 48 and self.top_p > 0:
                 from xllm.python.kernels_npu.triton import expert_choice_routing
 
                 self.routing_pack = expert_choice_routing.supports_device(device)
+
+        ep_group_name = EP_GROUP
+        host_local_ep = cross_host and not self.use_mega_moe_ec
+        if cross_host:
+            ep_group_name = USP_U_GROUP if host_local_ep else sp_group
+            ep_group = collectives.named_group(ep_group_name, device)
+            if host_local_ep:
+                logger.info("JoyOV2 %s MoE host-local EP=%s, experts replicated across hosts", sp_mode, topology.u_size)
 
         def column(in_f: int, out_f: int, bias: bool = True) -> ColumnParallelLinear:
             return ColumnParallelLinear(in_f, out_f, bias=bias, gather_output=True, tp_size=tp_size)
@@ -3089,8 +3086,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
                 ep_group=ep_group,
                 moe_tp_group=moe_tp_group,
                 expert_weight_nz=expert_weight_nz,
-                overlap_dispatch=overlap_dispatch,
-                mega_moe_ec_ep=self._mega_moe_ec_shape[0] if self.use_mega_moe_ec else 0,
+                mega_moe_ec_ep=ep_size if self.use_mega_moe_ec else 0,
                 a3_attention=a3_attention,
                 enable_qkv_frontend=self._native_qkv_enabled,
                 enable_qkv_alltoall=self._qkv_alltoall_enabled,
@@ -3130,30 +3126,26 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
 
         self.to(self._dtype)
 
-    def _configure_mega_moe_ec(self, ep_size: int, moe_tp_size: int, expert_weight_nz: bool, host_ep: int) -> None:
+    def _configure_mega_moe_ec(self, ep_size: int, moe_tp_size: int, expert_weight_nz: bool) -> None:
         """Use the same weight layout as the JoyOV2 expert loader."""
         import xllm_runtime
 
+        shape = (ep_size, self.num_experts, self.hidden_size, self.moe_hidden_size, self.share_expert_dim)
         if not (
-            xllm_runtime.is_ascend_a3()
-            and ep_size == host_ep
+            ep_size == self.sp_size
+            and ep_size in (16, 48)
+            and expert_weight_nz
             and self.tp_size == moe_tp_size == 1
-            and self._dtype == torch.bfloat16
-        ):
-            return
-        if not hasattr(xllm_runtime, "MegaMoEECWindow"):
-            raise RuntimeError("Build xLLM with the MegaMoE EC operator package and SHMEM headers")
-        shape = (host_ep, self.num_experts, self.hidden_size, self.moe_hidden_size, self.share_expert_dim)
-        if not (
-            all(0 < size < 1 << 32 for size in shape)
             and 0 < self.top_p <= 1
+            and all(0 < size < 1 << 32 for size in shape)
+            and xllm_runtime.is_ascend_a3()
+            and hasattr(xllm_runtime, "MegaMoEECWindow")
             and xllm_runtime.MegaMoEECWindow.supports(shape)
         ):
             return
 
         self.use_mega_moe_ec = True
         self._mega_moe_ec_shape = shape
-        self._mega_moe_ec_nz = expert_weight_nz
         self._mega_moe_ec_lock = threading.Lock()
         self._mega_moe_ec_window = None
         self._mega_moe_ec_group = None
@@ -3181,15 +3173,13 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             return meta
         if not lengths or min(lengths) <= 0 or tokens >= 1 << 31:
             return meta
-        # The SHMEM world is the full SP group. Cross-host USP keeps expert
-        # shards on the host-local EP team, while scores still span every rank.
+        # Use SP only for host agreement. The kernel owns a separate HCCL communicator.
         group = collectives.named_group(self.sp_group or SP_GROUP, mix.sample_ids.device)
         if group is None:
-            if self.sp_size == 1:
-                return meta
             raise RuntimeError("MegaMoE EC requires an initialized sequence-parallel group")
+        shape = self._mega_moe_ec_shape
         size, rank = _group_size_rank(group)
-        if size != self.sp_size or not 0 <= rank < size:
+        if not (size == self.sp_size == shape[0] and 0 <= rank < size):
             raise ValueError("MegaMoE EC group does not match the request")
 
         # Single-sample and distilled requests may have no cached routing metadata.
@@ -3197,10 +3187,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
         selected = routing.kept_columns.numel()
         if selected != sum(math.ceil(length * self.top_p) for length in lengths):
             raise ValueError("JoyOV2 expert-choice metadata differs from the sample capacities")
-        shape, nz = self._mega_moe_ec_shape, self._mega_moe_ec_nz
         scale = self.routed_scaling_factor
-        ep = shape[0]
-        edp = size // ep
 
         if not self._mega_moe_ec_lock.acquire(blocking=False):
             raise RuntimeError("MegaMoE EC already has an active request")
@@ -3211,7 +3198,7 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
 
         def agree(layout: tuple[int, ...], rebuild: bool) -> bool:
             # MAX over (digest, -digest) checks both extrema and propagates any reset.
-            key = (edp, shape, self.top_p, scale, nz, lengths, layout, cached is not None)
+            key = (shape, self.top_p, scale, lengths, layout, cached is not None)
             digest = hashlib.sha256(repr(key).encode()).digest()
             reset = rebuild or self._mega_moe_ec_group is not group
             values = [int(reset), *digest, *(-v for v in digest)]
@@ -3238,18 +3225,18 @@ class JoyOV2Transformer3DModel(DiTComponentBase, SequenceParallelMixin):
             host = int.from_bytes(hashlib.sha256(boot.encode()).digest()[:8], "little", signed=True) if boot else 0
             topology = [*api.topology(), host]
             packets = gather([*topology, *uid])
-            _validate_mega_moe_ec_topology([row[: len(topology)] for row in packets], ep)
+            _validate_mega_moe_ec_topology([row[: len(topology)] for row in packets], size)
             return bytes(packets[0][len(topology) :])
 
-        window = api.open(shape, tokens, selected, scale, nz, rank, edp, cached, agree, exchange)
+        window = api.open(shape, tokens, selected, scale, rank, cached, agree, exchange)
         if window is None:
             raise RuntimeError("MegaMoE EC could not plan this request")
         if window is not cached:
-            # Every rank must finish the mapping check before any rank frees its heap.
+            # Every rank must finish the mapping check before any rank destroys its communicator.
             for source, (peer,) in enumerate(gather([window.missing_peer])):
                 if peer >= 0:
                     window.close()
-                    raise RuntimeError(f"MegaMoE EC missing SHMEM MTE mapping from rank {source} to peer {peer}")
+                    raise RuntimeError(f"MegaMoE EC missing HCCL MTE mapping from rank {source} to peer {peer}")
             self._mega_moe_ec_window = window
         self._mega_moe_ec_group = group
         request = _MegaMoEECRequest(lengths, size, rank, self.top_p, scale)

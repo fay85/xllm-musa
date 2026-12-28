@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Own the model's SHMEM window and launch the three EC kernels on xLLM's
-// current NPU stream.
+// The model owns a private HCCL communicator. Only the overlap kernel
+// touches its windows after initialization.
 #include <pybind11/pybind11.h>
 
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
@@ -22,10 +22,12 @@ limitations under the License.
 #ifdef XLLM_ENABLE_MEGA_MOE_EC
 #include <c10/util/strides.h>
 #include <dlfcn.h>
+#include <hccl/hccl.h>
+#include <hccl/hccl_mc2.h>
 #include <pybind11/stl.h>
-#include <shmem.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -33,11 +35,12 @@ limitations under the License.
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "acl/acl.h"
 #include "aclnn/acl_meta.h"
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
-#include "mega_moe_ec_world.h"
+#include "mega_moe_ec_window.h"
 #endif
 
 namespace xllm::kernel::npu {
@@ -46,63 +49,24 @@ namespace {
 namespace ec = ::mega_moe_ec;
 namespace py = pybind11;
 using Geometry = std::array<uint32_t, 5>;
-constexpr uint64_t kHeapReserve = 64ULL << 20;
+extern "C" int rtGetC2cCtrlAddr(uint64_t*, uint32_t*);
 
-// Loading the regular xLLM extension must also work on hosts without SHMEM.
-class Shmem final {
- private:
-  // RUNPATH only covers direct loads. Load the bundled dependency first.
-  [[maybe_unused]] void* utils_ =
-      dlopen("libshmem_utils.so", RTLD_NOW | RTLD_LOCAL);
-  void* handle_ = dlopen("libshmem.so", RTLD_NOW | RTLD_LOCAL);
-
-  template <typename Fn>
-  Fn symbol(const char* name) const {
-    return handle_ ? reinterpret_cast<Fn>(dlsym(handle_, name)) : nullptr;
-  }
-
- public:
-  decltype(&aclshmemx_get_uniqueid) unique_id =
-      symbol<decltype(unique_id)>("aclshmemx_get_uniqueid");
-  decltype(&aclshmemx_set_attr_uniqueid_args) set_args =
-      symbol<decltype(set_args)>("aclshmemx_set_attr_uniqueid_args");
-  decltype(&aclshmemx_init_attr) init =
-      symbol<decltype(init)>("aclshmemx_init_attr");
-  decltype(&aclshmem_malloc) allocate =
-      symbol<decltype(allocate)>("aclshmem_malloc");
-  decltype(&aclshmem_free) release = symbol<decltype(release)>("aclshmem_free");
-  decltype(&aclshmem_finalize) finalize =
-      symbol<decltype(finalize)>("aclshmem_finalize");
-  decltype(&shmemx_get_ffts_config) sync =
-      symbol<decltype(sync)>("util_get_ffts_config");
-
-  decltype(&aclshmem_team_split_2d) split =
-      symbol<decltype(split)>("aclshmem_team_split_2d");
-  decltype(&aclshmem_team_destroy) destroy =
-      symbol<decltype(destroy)>("aclshmem_team_destroy");
-  decltype(&aclshmem_team_n_pes) size =
-      symbol<decltype(size)>("aclshmem_team_n_pes");
-  decltype(&aclshmem_team_my_pe) rank =
-      symbol<decltype(rank)>("aclshmem_team_my_pe");
-  decltype(&aclshmem_team_translate_pe) translate =
-      symbol<decltype(translate)>("aclshmem_team_translate_pe");
-  decltype(&aclshmem_ptr) ptr = symbol<decltype(ptr)>("aclshmem_ptr");
-
-  bool available() const {
-    return unique_id && set_args && init && allocate && release && finalize &&
-           sync && split && destroy && size && rank && translate && ptr;
-  }
-};
-
-const Shmem& comm() {
-  static const Shmem api;
-  return api;
+void check_hccl(HcclResult result, const char* operation) {
+  TORCH_CHECK(result == HCCL_SUCCESS,
+              operation,
+              " failed: ",
+              static_cast<int32_t>(result));
 }
 
-bool has_operator(const char* name) {
-  const std::string query = std::string(name) + "GetWorkspaceSize";
-  return aclnn::detail::get_op_api_func_addr(name) &&
-         aclnn::detail::get_op_api_func_addr(query.c_str());
+// Some CANN releases export the IPC query only through the framework DSO.
+using GetRemote = HcclResult (*)(HcclComm, uint64_t, void**, uint64_t*);
+GetRemote remote_query() {
+  static auto query = [] {
+    auto* lib = dlopen("libhccl.so", RTLD_NOW | RTLD_LOCAL);
+    auto* sym = lib ? dlsym(lib, "HcclGetRemoteIpcHcclBuf") : nullptr;
+    return reinterpret_cast<GetRemote>(sym);
+  }();
+  return query;
 }
 
 // Symmetric addresses must reference the original window. EXEC_NPU_CMD
@@ -121,34 +85,32 @@ aclTensor* nd_view(void* data, aclDataType dtype, torch::IntArrayRef shape) {
   return view;
 }
 
-// One model owns the symmetric heap. Only an active request may launch kernels.
 std::mutex window_mutex;
 
 class Window final {
  public:
-  static ec::Request model(const Geometry& shape) {
+  static ec::Request model(const Geometry& shape,
+                           uint32_t tokens = 0,
+                           uint32_t capacity = 0,
+                           float scale = 0) {
     const auto& [ep, experts, hidden, intermediate, width] = shape;
-    return {ep, experts, hidden, intermediate, width, 0, 0, 0, 0.0f};
+    return {ep, experts, hidden, intermediate, width, tokens, capacity, scale};
   }
 
-  static void check_runtime() {
-    static const bool ready = comm().available() &&
-                              has_operator("aclnnMegaMoeEcPublish") &&
-                              has_operator("aclnnMegaMoeEcGlobalExperts") &&
-                              has_operator("aclnnMegaMoeEcFinalize");
-    TORCH_CHECK_VALUE(ready,
-                      "MegaMoE EC requires SHMEM and all three EC kernels");
+  static bool runtime_available() {
+    static const bool ready =
+        aclnn::detail::get_op_api_func_addr("aclnnMegaMoeEcOverlap") &&
+        aclnn::detail::get_op_api_func_addr(
+            "aclnnMegaMoeEcOverlapGetWorkspaceSize") &&
+        remote_query() != nullptr;
+    return ready;
   }
 
   static bool supports(const Geometry& shape) {
-    if (!ec::SupportsModel(model(shape))) {
-      return false;
-    }
-    check_runtime();
-    return true;
+    return ec::SupportsModel(model(shape)) && runtime_available();
   }
 
-  // Report failed queries to every rank before any rank enters SHMEM init.
+  // Report failed queries to every rank before any rank enters HCCL init.
   static std::array<int64_t, 4> topology() {
     const auto device = c10_npu::getCurrentNPUStream().device_index();
     const auto query = [device](aclrtDevAttr attr) -> int64_t {
@@ -173,28 +135,24 @@ class Window final {
                                       uint32_t tokens,
                                       uint32_t capacity,
                                       float scale,
-                                      bool nz,
                                       int32_t rank,
-                                      uint32_t edp,
                                       const std::shared_ptr<Window>& cached,
                                       const py::function& agree,
                                       const py::function& exchange) {
-    auto request = model(shape);
-    request.validTokens = tokens;
-    request.capacity = capacity;
-    request.routedScale = scale;
+    const auto request = model(shape, tokens, capacity, scale);
     ec::WorldLayout layout{};
-    if (!ec::PlanWorld(request, edp, layout)) {
+    if (!ec::PlanWorld(request, layout)) {
       return nullptr;
     }
-    check_runtime();
-    const int32_t ep = static_cast<int32_t>(request.epSize);
-    const int32_t world = ep * static_cast<int32_t>(edp);
+    TORCH_CHECK_VALUE(runtime_available(),
+                      "MegaMoE EC requires the fused HCCL operator and "
+                      "HcclGetRemoteIpcHcclBuf");
+    const int32_t world = static_cast<int32_t>(request.epSize);
     TORCH_CHECK_VALUE(rank >= 0 && rank < world, "Invalid MegaMoE EC rank");
     const auto stream = c10_npu::getCurrentNPUStream();
     const auto offsets = py::make_tuple(
         layout.rows, layout.stride, layout.pitch, layout.windowBytes);
-    bool needs_heap = true;
+    bool needs_window = true;
     if (cached) {
       py::gil_scoped_release release;
       std::lock_guard<std::mutex> lock(window_mutex);
@@ -207,17 +165,16 @@ class Window final {
         if (cached->stream_ != stream) {
           cached->drain();
         }
-        needs_heap = cached->rank_ != rank || cached->edp_ != edp ||
-                     cached->request_.epSize != request.epSize ||
-                     cached->weight_nz_ != nz ||
-                     layout.windowBytes > cached->allocated_bytes_;
+        needs_window = cached->rank_ != rank ||
+                       cached->request_.epSize != request.epSize ||
+                       layout.windowBytes > cached->allocated_bytes_;
       }
     }
-    const bool rebuild = agree(offsets, needs_heap).cast<bool>();
+    const bool rebuild = agree(offsets, needs_window).cast<bool>();
     if (cached && !rebuild) {
       std::lock_guard<std::mutex> lock(window_mutex);
       TORCH_CHECK_VALUE(
-          !needs_heap && active_ == cached.get() && !cached->in_use_,
+          !needs_window && active_ == cached.get() && !cached->in_use_,
           "MegaMoE EC window is incompatible, closed or busy");
       cached->stream_ = stream;
       cached->request_ = request;
@@ -234,69 +191,92 @@ class Window final {
     {
       std::lock_guard<std::mutex> lock(window_mutex);
       TORCH_CHECK_VALUE(!orphaned_,
-                        "An unclosed SHMEM session requires worker restart");
+                        "An unclosed HCCL session requires worker restart");
       TORCH_CHECK_VALUE(!active_, "MegaMoE EC window already active");
       active_ = owner.get();
     }
-    const auto& api = comm();
-    aclshmemx_uniqueid_t id{};
+    HcclRootInfo root{};
     if (rank == 0) {
-      CHECK_EQ(api.unique_id(&id), 0);
+      check_hccl(HcclGetRootInfo(&root), "HcclGetRootInfo");
     }
-    const auto wire = py::bytes(reinterpret_cast<const char*>(&id), sizeof(id));
-    const auto uid = exchange(wire).cast<std::string>();
-    TORCH_CHECK_VALUE(uid.size() == sizeof(id), "Invalid SHMEM unique ID");
-    std::memcpy(&id, uid.data(), sizeof(id));
+    auto uid =
+        exchange(py::bytes(reinterpret_cast<const char*>(&root), sizeof(root)))
+            .cast<std::string>();
+    TORCH_CHECK_VALUE(uid.size() == sizeof(root), "Invalid HCCL root info");
+    std::memcpy(&root, uid.data(), sizeof(root));
 
     py::gil_scoped_release release;
-    std::lock_guard<std::mutex> lock(window_mutex);
     owner->request_ = request;
     owner->layout_ = layout;
-    owner->allocated_bytes_ = layout.windowBytes;
-    owner->weight_nz_ = nz;
-    aclshmemx_init_attr_t attr{};
-    attr.option_attr.data_op_engine_type = ACLSHMEM_DATA_OP_MTE;
-    CHECK_EQ(api.set_args(
-                 rank, world, layout.windowBytes + kHeapReserve, &id, &attr),
-             0);
-    const auto status = api.init(ACLSHMEMX_INIT_WITH_UNIQUEID, &attr);
-    TORCH_CHECK_VALUE(status == 0,
-                      "MegaMoE EC SHMEM MTE init failed on rank ",
-                      rank,
-                      " with status ",
-                      status);
-    owner->stream_ = stream;
     owner->rank_ = rank;
-    owner->edp_ = edp;
-    if (edp > 1) {
-      CHECK_EQ(
-          api.split(ACLSHMEM_TEAM_WORLD, ep, &owner->team_, &owner->replicas_),
-          0);
+    try {
+      owner->initialize(root, stream);
+    } catch (...) {
+      owner->close();
+      throw;
     }
-    CHECK_EQ(api.size(owner->team_), ep);
-    CHECK_EQ(api.rank(owner->team_), rank % ep);
-    for (int32_t i = 0; i < ep; ++i) {
-      CHECK_EQ(api.translate(owner->team_, i, ACLSHMEM_TEAM_WORLD),
-               rank / ep * ep + i);
-    }
-    owner->window_ = static_cast<uint8_t*>(api.allocate(layout.windowBytes));
-    CHECK(owner->window_ != nullptr)
-        << "SHMEM allocation failed for " << layout.windowBytes << " bytes";
-    CHECK_NE(api.sync(), 0);
-    // Report failures without unwinding locally: SHMEM free is collective.
-    for (int32_t peer = 0; peer < world; ++peer) {
-      if (!api.ptr(owner->window_, peer)) {
-        owner->missing_peer_ = peer;
-        break;
-      }
-    }
+    std::lock_guard<std::mutex> lock(window_mutex);
     owner->in_use_ = owner->missing_peer_ < 0;
     return owner;
   }
 
+  void initialize(const HcclRootInfo& root, const c10_npu::NPUStream& stream) {
+    const uint32_t world = request_.epSize;
+    constexpr uint64_t mib = 1ULL << 20;
+    // Configure only this communicator. Keep the SP group free for control.
+    const uint64_t needed = layout_.windowBytes + ec::kControlBytes;
+    HcclCommConfig config;
+    HcclCommConfigInit(&config);
+    config.hcclBufferSize = (needed + mib - 1) / mib;
+    check_hccl(HcclCommInitRootInfoConfig(world, &root, rank_, &config, &comm_),
+               "HcclCommInitRootInfoConfig");
+
+    // Populate AIV full-mesh resources without launching an AllToAllV.
+    constexpr uint8_t aiv = 4, all_to_all_v = 8;
+    char algorithm[] = "AlltoAll=level0:fullmesh;level1:pairwise";
+    void* args = nullptr;
+    check_hccl(HcclKfcAllocOpArgs(&args), "HcclKfcAllocOpArgs");
+    std::unique_ptr<void, decltype(&HcclKfcFreeOpArgs)> guard(
+        args, HcclKfcFreeOpArgs);
+    check_hccl(HcclKfcOpArgsSetCommEngine(args, aiv), "SetCommEngine");
+    check_hccl(HcclKfcOpArgsSetAlgConfig(args, algorithm), "SetAlgConfig");
+    void* context = nullptr;
+    check_hccl(HcclCreateOpResCtx(comm_, all_to_all_v, args, &context),
+               "HcclCreateOpResCtx");
+    TORCH_CHECK(context, "Missing HCCL resource context");
+    uint32_t length = 0;
+    TORCH_CHECK(rtGetC2cCtrlAddr(&sync_, &length) == 0 && sync_,
+                "Missing A3 control address");
+
+    std::vector<int64_t> table(world + 2);
+    table[0] = rank_;
+    table[1] = world;
+    auto get_remote = remote_query();
+    for (uint32_t i = 0; i < world; ++i) {
+      void* base = nullptr;
+      uint64_t bytes = 0;
+      auto result = i == rank_ ? HcclGetHcclBuffer(comm_, &base, &bytes)
+                               : get_remote(comm_, i, &base, &bytes);
+      if (result != HCCL_SUCCESS || !base || bytes < needed) {
+        missing_peer_ = i;
+        return;
+      }
+      allocated_bytes_ = std::min(allocated_bytes_, bytes - ec::kControlBytes);
+      table[i + 2] = reinterpret_cast<int64_t>(base);
+    }
+    auto* local = reinterpret_cast<uint8_t*>(table[rank_ + 2]);
+    TORCH_CHECK(aclrtMemset(local, ec::kControlBytes, 0, ec::kControlBytes) ==
+                    ACL_SUCCESS,
+                "Cannot initialize HCCL window control area");
+    window_ = local + ec::kControlBytes;
+    peer_table_ = torch::tensor(table, torch::kInt64).to(stream.device());
+    stream_ = stream;
+  }
+
   void finish() {
     std::lock_guard<std::mutex> lock(window_mutex);
-    // K3 fences its peer reads. Reuse on the same stream needs no host wait.
+    // The fused kernel fences its peer reads. Reuse on the same stream needs no
+    // host wait.
     in_use_ = false;
   }
 
@@ -305,36 +285,27 @@ class Window final {
     if (active_ != this) {
       return;
     }
-    int32_t status = 0;
     if (stream_) {
       drain();
-      if (replicas_ != ACLSHMEM_TEAM_INVALID) {
-        comm().destroy(replicas_);
-      }
-      if (team_ != ACLSHMEM_TEAM_WORLD && team_ != ACLSHMEM_TEAM_INVALID) {
-        comm().destroy(team_);
-      }
-      if (window_) {
-        comm().release(window_);
-      }
-      window_ = nullptr;
-      status = comm().finalize();
-      stream_.reset();
     }
+    peer_table_ = torch::Tensor();
+    window_ = nullptr;
+    stream_.reset();
+    auto status = comm_ ? HcclCommDestroy(comm_) : HCCL_SUCCESS;
+    comm_ = nullptr;
     active_ = nullptr;
     in_use_ = false;
-    allocated_bytes_ = 0;
-    orphaned_ = status != 0;
+    orphaned_ = status != HCCL_SUCCESS;
     TORCH_CHECK_VALUE(
-        status == 0, "MegaMoE EC SHMEM finalize failed: ", status);
+        status == HCCL_SUCCESS, "MegaMoE EC HCCL destroy failed: ", status);
   }
 
   ~Window() {
-    // GC and interpreter shutdown are not collective. Never touch ACL here.
+    // Only explicit close may destroy the communicator collectively.
     std::lock_guard<std::mutex> lock(window_mutex);
     if (active_ == this) {
       active_ = nullptr;
-      orphaned_ = orphaned_ || stream_.has_value();
+      orphaned_ = comm_ != nullptr;
     }
   }
 
@@ -360,26 +331,10 @@ class Window final {
                       static_cast<int32_t>(stream_->device_index()));
   }
 
-  // Fresh descriptors for each launch. Their backing storage stays in SHMEM.
-  aclTensor* scores() const {
-    return nd_view(
-        window_, ACL_BF16, {layout_.rows + layout_.pitch, ec::kExperts});
-  }
-  aclTensor* published() const {
-    return nd_view(
-        window_ + layout_.published, ACL_BF16, {layout_.rows, ec::kHidden});
-  }
-  aclTensor* positions() const {
-    return nd_view(
-        window_ + layout_.positions,
-        ACL_INT32,
-        {ec::kExperts / request_.epSize, request_.epSize * layout_.stride});
-  }
-  aclTensor* bank() const {
-    return nd_view(
-        window_ + layout_.bank,
-        ACL_BF16,
-        {ec::kExperts / request_.epSize * request_.capacity, ec::kHidden});
+  aclTensor* window_view(uint64_t offset,
+                         torch::IntArrayRef shape,
+                         aclDataType type = ACL_BF16) const {
+    return nd_view(window_ + offset, type, shape);
   }
 
   // Packed B retains logical ND dimensions in the generated ACLNN contract.
@@ -390,18 +345,15 @@ class Window final {
                     int64_t local = 0) const {
     constexpr int64_t block = ec::kBlock;
     const int64_t packed[] = {local, n / block, k / block, block, block};
-    const int64_t dense[] = {local, n, k};
-    const torch::IntArrayRef shape =
-        weight_nz_ ? torch::IntArrayRef(packed) : torch::IntArrayRef(dense);
+    const torch::IntArrayRef shape(packed);
     check_tensor(w, torch::kBFloat16, local ? shape : shape.slice(1));
   }
 
   ec::Request request_{};
   ec::WorldLayout layout_{};
   int64_t rank_ = 0;
-  int64_t edp_ = 1;
-  aclshmem_team_t team_ = ACLSHMEM_TEAM_WORLD;
-  int64_t weight_nz_ = 0;
+  torch::Tensor peer_table_;
+  uint64_t sync_ = 0;
   int32_t missing_peer_ = -1;
 
  private:
@@ -415,9 +367,9 @@ class Window final {
 
   static inline Window* active_ = nullptr;
   static inline bool orphaned_ = false;
-  uint64_t allocated_bytes_ = 0;
+  uint64_t allocated_bytes_ = UINT64_MAX;
   bool in_use_ = false;
-  aclshmem_team_t replicas_ = ACLSHMEM_TEAM_INVALID;
+  HcclComm comm_ = nullptr;
   uint8_t* window_ = nullptr;
   std::optional<c10_npu::NPUStream> stream_;
 };
@@ -448,13 +400,14 @@ torch::Tensor mega_moe_ec(const torch::Tensor& x,
 #ifndef XLLM_ENABLE_MEGA_MOE_EC
   TORCH_CHECK_NOT_IMPLEMENTED(false,
                               "MegaMoE EC requires an xLLM build with the "
-                              "three EC operators and SHMEM");
+                              "MegaMoeEcOverlap HCCL operator");
 #else
   std::lock_guard<std::mutex> lock(window_mutex);
   const auto& session = Window::current();
   const auto& r = session.request_;
   const int64_t local = r.experts / r.epSize;
-  const int64_t rows = session.layout_.rows;
+  const auto& layout = session.layout_;
+  const int64_t rows = layout.rows;
   session.check_tensor(x, torch::kBFloat16, {rows, r.hidden});
   session.check_tensor(offsets, torch::kFloat32, {1, r.validTokens});
   session.check_tensor(columns, torch::kInt64, {r.capacity});
@@ -465,68 +418,44 @@ torch::Tensor mega_moe_ec(const torch::Tensor& x,
   session.check_weight(sw2, r.hidden, r.width);
   session.check_weight(gate, ec::kGateWidth, r.hidden);
   auto output = torch::empty_like(x);
-  auto activation = torch::empty({rows, r.width}, x.options());
-  const int64_t sync = static_cast<int64_t>(comm().sync());
-  const int64_t nz = session.weight_nz_;
-  const int64_t rank = session.rank_;
-  const int64_t edp = session.edp_;
-  const int64_t team = session.team_;
-  const int64_t tokens = r.validTokens;
+  const int64_t sync = static_cast<int64_t>(session.sync_);
+  const int64_t nz = 1;
   const double scale = r.routedScale;
 
   auto* projection =
       nd_view(router.data_ptr(), ACL_BF16, {r.experts, r.hidden});
-  auto* scores = session.scores();
-  auto* published = session.published();
-  EXEC_NPU_CMD(
-      aclnnMegaMoeEcPublish, x, projection, sync, nz, scores, published);
-
-  scores = session.scores();
-  published = session.published();
-  auto* positions = session.positions();
-  auto* bank = session.bank();
+  auto* scores = session.window_view(0, {rows + layout.pitch, r.experts});
+  auto* published = session.window_view(layout.published, {rows, r.hidden});
+  auto* positions = session.window_view(
+      layout.positions, {local, r.epSize * layout.stride}, ACL_INT32);
+  auto* bank = session.window_view(layout.bank, {local * r.capacity, r.hidden});
   auto* routed_up =
       nd_view(w1.data_ptr(), ACL_BF16, {local, 2 * r.intermediate, r.hidden});
   auto* routed_down =
       nd_view(w2.data_ptr(), ACL_BF16, {local, r.hidden, r.intermediate});
   auto* shared_up = nd_view(sw1.data_ptr(), ACL_BF16, {2 * r.width, r.hidden});
-  EXEC_NPU_CMD(aclnnMegaMoeEcGlobalExperts,
+  auto* shared_down = nd_view(sw2.data_ptr(), ACL_BF16, {r.hidden, r.width});
+  auto* shared_gate =
+      nd_view(gate.data_ptr(), ACL_BF16, {ec::kGateWidth, r.hidden});
+  EXEC_NPU_CMD(aclnnMegaMoeEcOverlap,
                x,
-               scores,
-               published,
+               projection,
                offsets,
                columns,
                routed_up,
                routed_down,
                shared_up,
-               sync,
-               nz,
-               rank,
-               edp,
-               positions,
-               bank,
-               activation);
-
-  scores = session.scores();
-  positions = session.positions();
-  bank = session.bank();
-  auto* shared_down = nd_view(sw2.data_ptr(), ACL_BF16, {r.hidden, r.width});
-  auto* shared_gate =
-      nd_view(gate.data_ptr(), ACL_BF16, {ec::kGateWidth, r.hidden});
-  EXEC_NPU_CMD(aclnnMegaMoeEcFinalize,
-               activation,
-               scores,
-               positions,
-               bank,
                shared_down,
                shared_gate,
+               session.peer_table_,
                sync,
                nz,
-               rank,
-               edp,
-               team,
-               tokens,
+               session.rank_,
                scale,
+               scores,
+               published,
+               positions,
+               bank,
                output);
   return output;
 #endif
