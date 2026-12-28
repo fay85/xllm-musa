@@ -31,6 +31,7 @@ from xllm.python_v2.model_executor.dit.exceptions import ResourceExhaustedError
 from xllm.python_v2.platforms.musa.models.base import lookup_state_tensor
 from xllm.python_v2.platforms.musa.ops.activation import silu_and_mul
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.ops.distributed.dit_ipc import DitIpcWorkspace, SpDirectSlot
 
 from .config import QwenImage21TransformerConfig
 
@@ -624,12 +625,134 @@ class SpSequenceLayout:
         return self._decode_mask if decode else self._prefill_mask
 
 
+@dataclass(frozen=True)
+class _SpDirectDecodeExchange:
+    """Opaque per-layer SP direct-push exchange token pairing QKV and attention-output pushes."""
+
+    slot: SpDirectSlot
+    num_heads: int
+    head_dim: int
+    workspace: DitIpcWorkspace
+
+
 class UlyssesContext:
     """Ulysses all-to-all transport over the MUSA dit_sp process group."""
 
-    def __init__(self, full: SequenceLayout, *, group_name: str, rank: int, size: int) -> None:
+    def __init__(
+        self,
+        full: SequenceLayout,
+        *,
+        group_name: str,
+        rank: int,
+        size: int,
+        ipc: DitIpcWorkspace | None = None,
+    ) -> None:
         self.layout = SpSequenceLayout(full, rank, size)
         self.group_name = group_name
+        if ipc is not None and (ipc.role != "sp" or ipc.world_size != size or ipc.rank != rank):
+            raise ValueError(
+                f"SP IPC workspace mismatch: got role={ipc.role!r} rank={ipc.rank}/{ipc.world_size}, "
+                f"expected role='sp' rank={rank}/{size}"
+            )
+        self._ipc = ipc
+
+    def try_direct_decode_qkv(
+        self,
+        qkv: torch.Tensor,
+        *,
+        norm_q_weight: torch.Tensor,
+        norm_k_weight: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        cache: PrefixLayerKV | None,
+        num_heads: int,
+        head_dim: int,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, _SpDirectDecodeExchange] | None:
+        """Run fused QK-Norm + RoPE + prefix KV SP direct push when eligible, else return None."""
+        ipc = self._ipc
+        if ipc is None or torch.is_grad_enabled() or cache is None or cache.key is None or cache.value is None:
+            return None
+        if (
+            qkv.ndim != 3
+            or self.layout.size != ipc.world_size
+            or self.layout.rank != ipc.rank
+            or num_heads <= 0
+            or num_heads % self.layout.size != 0
+            or head_dim <= 0
+            or head_dim % 2 != 0
+        ):
+            return None
+        s_loc = self.layout.shard_tokens
+        h_loc = num_heads // self.layout.size
+        expected_prefix_shape = (1, h_loc, self.layout.prefix_tokens, head_dim)
+        if (
+            qkv.shape != (1, s_loc, 3 * num_heads * head_dim)
+            or cache.key.dtype != torch.bfloat16
+            or cache.value.dtype != torch.bfloat16
+            or cache.key.device != qkv.device
+            or cache.value.device != qkv.device
+            or cache.key.shape != expected_prefix_shape
+            or cache.value.shape != expected_prefix_shape
+            or rope_cos.shape != (s_loc, head_dim // 2)
+            or rope_sin.shape != (s_loc, head_dim // 2)
+            or rope_cos.dtype != torch.float32
+            or rope_sin.dtype != torch.float32
+            or rope_cos.device != qkv.device
+            or rope_sin.device != qkv.device
+            or norm_q_weight.shape != (head_dim,)
+            or norm_k_weight.shape != (head_dim,)
+            or norm_q_weight.dtype != torch.bfloat16
+            or norm_k_weight.dtype != torch.bfloat16
+            or norm_q_weight.device != qkv.device
+            or norm_k_weight.device != qkv.device
+            or isinstance(eps, bool)
+            or not math.isfinite(eps)
+            or eps <= 0.0
+            or not ipc.can_direct_push_sp(
+                num_heads=num_heads,
+                head_dim=head_dim,
+                s_loc=s_loc,
+                prefix=self.layout.prefix_tokens,
+                dtype=qkv.dtype,
+                device=qkv.device,
+            )
+        ):
+            return None
+        slot = ipc.next_sp_direct_slot(
+            h_loc=h_loc,
+            s_loc=s_loc,
+            prefix=self.layout.prefix_tokens,
+            head_dim=head_dim,
+        )
+        q_ipc, k_ipc, v_ipc = ipc.direct_push_qkv(
+            qkv,
+            norm_q_weight,
+            norm_k_weight,
+            rope_cos,
+            rope_sin,
+            cache.key,
+            cache.value,
+            slot=slot,
+            eps=eps,
+        )
+        exchange = _SpDirectDecodeExchange(slot=slot, num_heads=num_heads, head_dim=head_dim, workspace=ipc)
+        return q_ipc, k_ipc, v_ipc, exchange
+
+    def finish_direct_decode_attn_out(
+        self,
+        head_output: torch.Tensor,
+        exchange: _SpDirectDecodeExchange,
+    ) -> torch.Tensor:
+        """Complete a paired SP direct-push decode exchange and return the local sequence shard."""
+        if self._ipc is None or exchange.workspace is not self._ipc:
+            raise ValueError("SP direct decode output exchange does not belong to this UlyssesContext")
+        return self._ipc.direct_push_attn_out(
+            head_output,
+            slot=exchange.slot,
+            num_heads=exchange.num_heads,
+            head_dim=exchange.head_dim,
+        )
 
     def qkv_to_head_shard(
         self,
@@ -816,18 +939,40 @@ class _Attention(nn.Module):
         self.norm_k = _RmsNorm(head_dim, self._eps, zero_centered=False, dtype=dtype, device=device)
         self.to_out = nn.Sequential(nn.Linear(dim, dim, bias=False, dtype=dtype, device=device))
 
-    def forward(
+    def _attention_from_qkv(
         self,
-        input_tensor: torch.Tensor,
+        qkv: torch.Tensor,
         layout: SequenceLayout,
         *,
         cache: PrefixLayerKV | None = None,
         decode: bool = False,
         sp: UlyssesContext | None = None,
     ) -> torch.Tensor:
-        batch, seq_len, _ = input_tensor.shape
+        batch, seq_len, _ = qkv.shape
+        if decode and sp is not None:
+            direct = sp.try_direct_decode_qkv(
+                qkv,
+                norm_q_weight=self.norm_q.weight,
+                norm_k_weight=self.norm_k.weight,
+                rope_cos=layout.rope_cos,
+                rope_sin=layout.rope_sin,
+                cache=cache,
+                num_heads=self._heads,
+                head_dim=self._head_dim,
+                eps=self._eps,
+            )
+            if direct is not None:
+                q_ipc, k_ipc, v_ipc, exchange = direct
+                del qkv
+                head_output = _transformer_attention(
+                    q_ipc,
+                    k_ipc,
+                    v_ipc,
+                    sp.layout.attention_mask(True),
+                    causal_prefix_tokens=0,
+                )
+                return sp.finish_direct_decode_attn_out(head_output, exchange)
         qkv_shape = (batch, seq_len, self._heads, self._head_dim)
-        qkv = self.to_qkv(input_tensor)
         use_triton = _can_use_triton_qk_norm(
             qkv, layout, self._heads, self._head_dim, self.norm_q.weight, self.norm_k.weight
         )
@@ -932,7 +1077,39 @@ class _Attention(nn.Module):
                 causal_prefix_tokens=layout.prefix_tokens if layout.piecewise_prefill else 0,
             )
 
-        return self.to_out(result.transpose(1, 2).reshape(input_tensor.shape))
+        return result.transpose(1, 2).reshape(batch, seq_len, self._heads * self._head_dim)
+
+    def forward(
+        self,
+        input_tensor: torch.Tensor,
+        layout: SequenceLayout,
+        *,
+        cache: PrefixLayerKV | None = None,
+        decode: bool = False,
+        sp: UlyssesContext | None = None,
+    ) -> torch.Tensor:
+        qkv = self.to_qkv(input_tensor)
+        return self.to_out(self._attention_from_qkv(qkv, layout, cache=cache, decode=decode, sp=sp))
+
+    def forward_cfg_pair(
+        self,
+        input_pair: torch.Tensor,
+        pos_layout: SequenceLayout,
+        neg_layout: SequenceLayout,
+        *,
+        pos_cache: PrefixLayerKV,
+        neg_cache: PrefixLayerKV,
+        pos_sp: UlyssesContext | None = None,
+        neg_sp: UlyssesContext | None = None,
+    ) -> torch.Tensor:
+        if input_pair.ndim != 3 or input_pair.shape[0] != 2:
+            raise ValueError(f"Expected batched CFG input [2, S, D], got {tuple(input_pair.shape)}")
+        qkv_pair = self.to_qkv(input_pair)
+        # Slicing dim 0 on contiguous [2, S, 3*D] yields contiguous [1, S, 3*D] views with zero copy.
+        pos_out = self._attention_from_qkv(qkv_pair[0:1], pos_layout, cache=pos_cache, decode=True, sp=pos_sp)
+        neg_out = self._attention_from_qkv(qkv_pair[1:2], neg_layout, cache=neg_cache, decode=True, sp=neg_sp)
+        del qkv_pair
+        return self.to_out(torch.cat((pos_out, neg_out), dim=0))
 
 
 class _SwiGlu(nn.Module):
@@ -993,6 +1170,55 @@ def _prepare_block_modulation(
     )
 
 
+def _can_use_triton_elementwise(hidden: torch.Tensor, eps: float) -> bool:
+    """Return whether the fused MUSA Triton AdaLN / gated-residual kernels apply."""
+    return (
+        _HAS_TRITON
+        and hidden.device.type == "musa"
+        and hidden.dtype == torch.bfloat16
+        and hidden.ndim == 3
+        and hidden.shape[0] > 0
+        and hidden.shape[1] > 0
+        and hidden.shape[2] == 4096
+        and hidden.is_contiguous()
+        and not torch.is_grad_enabled()
+        and not isinstance(eps, bool)
+        and math.isfinite(eps)
+        and eps > 0.0
+    )
+
+
+def _select_raw_modulation(
+    parameters: torch.Tensor,
+    *,
+    causal_condition: bool,
+    decode: bool,
+) -> torch.Tensor:
+    if not causal_condition:
+        if parameters.shape[0] != 1:
+            raise ValueError(f"Expected 1 modulation row, got {parameters.shape[0]}")
+        return parameters.contiguous()
+    if parameters.shape[0] != 2:
+        raise ValueError(f"Expected 2 modulation rows (t and t=0), got {parameters.shape[0]}")
+    return parameters[0:1].contiguous() if decode else parameters.contiguous()
+
+
+def _prepare_raw_block_modulation(
+    modulation: torch.Tensor,
+    *,
+    causal_condition: bool,
+    decode: bool,
+) -> _BlockModulation:
+    selected = _select_raw_modulation(modulation, causal_condition=causal_condition, decode=decode)
+    scale1, gate1, scale2, gate2 = selected.chunk(4, dim=-1)
+    return _BlockModulation(
+        scale1=scale1.contiguous(),
+        gate1_tanh=gate1.contiguous().tanh(),
+        scale2=scale2.contiguous(),
+        gate2_tanh=gate2.contiguous().tanh(),
+    )
+
+
 def _apply_adaptive_layer_norm(hidden: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
     return F.layer_norm(hidden, (hidden.shape[-1],), eps=eps) * (1.0 + scale)
 
@@ -1038,6 +1264,17 @@ class _OutputNorm(nn.Module):
         self._eps = eps
         self._causal_condition = causal_condition
         self.linear = nn.Linear(dim, dim, bias=False, dtype=dtype, device=device)
+
+    @property
+    def eps(self) -> float:
+        return self._eps
+
+    def compute_raw_scale(self, time: torch.Tensor, *, decode: bool = False) -> torch.Tensor:
+        return _select_raw_modulation(
+            self.linear(F.silu(time)),
+            causal_condition=self._causal_condition,
+            decode=decode,
+        )
 
     def forward(
         self,
@@ -1123,6 +1360,7 @@ class QwenImage21Transformer2DModel(nn.Module):
         *,
         cache: PrefixKVCache | None = None,
         sp: UlyssesContext | None = None,
+        sharded_io: bool = False,
     ) -> torch.Tensor:
         if hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[2] != self.config.in_channels:
             raise ValueError(f"Expected hidden [1, S, {self.config.in_channels}], got {tuple(hidden.shape)}")
@@ -1139,22 +1377,28 @@ class QwenImage21Transformer2DModel(nn.Module):
             validate_ulysses_head_partition(self.config.num_heads, sp.layout.size)
             sp.layout.validate(layout)
 
+        decode = cache is not None and cache.ready
         if cache is not None:
             if not (self.config.causal_condition and self.config.causal_block):
                 raise RuntimeError("Prefix KV cache requires causal_condition and causal_block")
             if cache.num_layers != self.config.num_layers:
                 raise ValueError("PrefixKVCache layer count mismatch")
-            cache.bind(layout, encoder_hidden, build_decode_layout=sp is None)
-
-        decode = cache is not None and cache.ready
-        expected_tokens = layout.target_tokens if decode else int(layout.image_positions.numel())
+        if sharded_io and (sp is None or not decode):
+            raise ValueError("sharded_io requires Ulysses SP decode with a ready PrefixKVCache")
+        if sharded_io:
+            assert sp is not None
+            expected_tokens = sp.layout.shard_tokens
+        else:
+            expected_tokens = layout.target_tokens if decode else int(layout.image_positions.numel())
         if hidden.shape[1] != expected_tokens:
             raise ValueError(f"Expected {expected_tokens} latent tokens, got {hidden.shape[1]}")
+        if cache is not None:
+            cache.bind(layout, encoder_hidden, build_decode_layout=sp is None)
 
         active_layout = sp.layout.local(decode) if sp is not None else (cache.decode_layout if decode else layout)
 
         if decode:
-            local_hidden = sp.layout.shard(hidden, axis=1) if sp is not None else hidden
+            local_hidden = sp.layout.shard(hidden, axis=1) if (sp is not None and not sharded_io) else hidden
             joint = self.img_in(local_hidden)
         else:
             text = self.txt_in(encoder_hidden)
@@ -1173,29 +1417,251 @@ class QwenImage21Transformer2DModel(nn.Module):
             t = torch.cat((t, torch.zeros_like(t)), dim=0)
         time = self.time_text_embed(t, joint)
         modulation = self.modulation(time)
-        block_modulation = _prepare_block_modulation(
-            modulation,
-            active_layout,
-            causal_condition=self.config.causal_condition,
-            decode=decode,
-        )
-
-        for index, block in enumerate(self.transformer_blocks):
-            layer_cache = cache.layer(index) if cache is not None else None
-            joint = block(
-                joint,
-                block_modulation,
-                active_layout,
-                cache=layer_cache,
-                decode=decode,
-                sp=sp,
+        if (
+            _can_use_triton_elementwise(joint, self.config.eps)
+            and _can_use_triton_elementwise(joint, self.norm_out.eps)
+            and len(self.transformer_blocks) > 0
+        ):
+            from xllm.python_v2.platforms.musa.ops.triton.qwen_image_elementwise import (
+                fused_adaln,
+                fused_gated_residual_adaln,
             )
 
-        normalized = self.norm_out(joint, time, active_layout, decode=decode)
+            raw_mod = _prepare_raw_block_modulation(
+                modulation,
+                causal_condition=self.config.causal_condition,
+                decode=decode,
+            )
+            out_scale = self.norm_out.compute_raw_scale(time, decode=decode)
+            target_mask = (
+                active_layout.target_mask.contiguous() if (self.config.causal_condition and not decode) else None
+            )
+            eps = self.config.eps
+            num_layers = len(self.transformer_blocks)
+            hidden_buf = torch.empty_like(joint)
+            norm_buf = torch.empty_like(joint)
+            fused_adaln(joint, raw_mod.scale1, eps, target_mask=target_mask, out=norm_buf)
+            for index, block in enumerate(self.transformer_blocks):
+                layer_cache = cache.layer(index) if cache is not None else None
+                attn_out = block.attn(norm_buf, active_layout, cache=layer_cache, decode=decode, sp=sp)
+                fused_gated_residual_adaln(
+                    joint,
+                    attn_out,
+                    raw_mod.gate1_tanh,
+                    raw_mod.scale2,
+                    eps,
+                    target_mask=target_mask,
+                    hidden_out=hidden_buf,
+                    norm_out=norm_buf,
+                )
+                del attn_out
+                joint, hidden_buf = hidden_buf, joint
+                mlp_out = block.img_mlp(norm_buf)
+                is_last = index + 1 == num_layers
+                fused_gated_residual_adaln(
+                    joint,
+                    mlp_out,
+                    raw_mod.gate2_tanh,
+                    out_scale if is_last else raw_mod.scale1,
+                    self.norm_out.eps if is_last else eps,
+                    target_mask=target_mask,
+                    hidden_out=hidden_buf,
+                    norm_out=norm_buf,
+                )
+                del mlp_out
+                joint, hidden_buf = hidden_buf, joint
+            normalized = norm_buf
+        else:
+            block_modulation = _prepare_block_modulation(
+                modulation,
+                active_layout,
+                causal_condition=self.config.causal_condition,
+                decode=decode,
+            )
+
+            for index, block in enumerate(self.transformer_blocks):
+                layer_cache = cache.layer(index) if cache is not None else None
+                joint = block(
+                    joint,
+                    block_modulation,
+                    active_layout,
+                    cache=layer_cache,
+                    decode=decode,
+                    sp=sp,
+                )
+
+            normalized = self.norm_out(joint, time, active_layout, decode=decode)
         result = self.proj_out(normalized[:, active_layout.prefix_tokens :, :])
         if cache is not None and not decode:
             cache.mark_ready(layout.prefix_tokens)
-        return sp.gather_target(result) if sp is not None else result
+        return sp.gather_target(result) if (sp is not None and not sharded_io) else result
+
+    def forward_decode_cfg_pair(
+        self,
+        hidden: torch.Tensor,
+        pos_encoder_hidden: torch.Tensor,
+        neg_encoder_hidden: torch.Tensor,
+        timestep: torch.Tensor,
+        pos_layout: SequenceLayout,
+        neg_layout: SequenceLayout,
+        *,
+        pos_cache: PrefixKVCache,
+        neg_cache: PrefixKVCache,
+        pos_sp: UlyssesContext | None = None,
+        neg_sp: UlyssesContext | None = None,
+        sharded_io: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run positive and negative decode CFG branches as a single B=2 batch."""
+        if hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[2] != self.config.in_channels:
+            raise ValueError(f"Expected hidden [1, S, {self.config.in_channels}], got {tuple(hidden.shape)}")
+        if timestep.numel() != 1:
+            raise ValueError("timestep must contain a single scalar")
+        if (pos_sp is None) != (neg_sp is None):
+            raise ValueError("CFG decode pair requires both branches to use the same SP mode")
+        if sharded_io and pos_sp is None:
+            raise ValueError("sharded_io requires Ulysses SP contexts for CFG decode pair")
+        if pos_layout.target_tokens != neg_layout.target_tokens:
+            raise ValueError(
+                f"CFG decode pair target token mismatch: pos={pos_layout.target_tokens}, neg={neg_layout.target_tokens}"
+            )
+        expected_tokens = (
+            pos_sp.layout.shard_tokens if (sharded_io and pos_sp is not None) else pos_layout.target_tokens
+        )
+        if hidden.shape[1] != expected_tokens:
+            raise ValueError(f"Expected {expected_tokens} latent tokens, got {hidden.shape[1]}")
+        for label, enc, layout in (
+            ("pos", pos_encoder_hidden, pos_layout),
+            ("neg", neg_encoder_hidden, neg_layout),
+        ):
+            if (
+                enc.ndim != 3
+                or enc.shape[0] != 1
+                or enc.shape[1] != layout.prompt_tokens
+                or enc.shape[2] != self.config.context_in_dim
+            ):
+                raise ValueError(f"Unexpected {label} encoder_hidden shape {tuple(enc.shape)}")
+        if not (self.config.causal_condition and self.config.causal_block):
+            raise RuntimeError("Prefix KV cache requires causal_condition and causal_block")
+        if pos_cache.num_layers != self.config.num_layers or neg_cache.num_layers != self.config.num_layers:
+            raise ValueError("PrefixKVCache layer count mismatch")
+        if pos_sp is not None:
+            assert neg_sp is not None
+            validate_ulysses_head_partition(self.config.num_heads, pos_sp.layout.size)
+            pos_sp.layout.validate(pos_layout)
+            neg_sp.layout.validate(neg_layout)
+            if (
+                pos_sp.layout.size != neg_sp.layout.size
+                or pos_sp.layout.rank != neg_sp.layout.rank
+                or pos_sp.layout.shard_tokens != neg_sp.layout.shard_tokens
+                or pos_sp.group_name != neg_sp.group_name
+            ):
+                raise ValueError("CFG decode pair requires matching Ulysses SP geometry across branches")
+
+        if not (pos_cache.ready and neg_cache.ready):
+            raise RuntimeError("CFG decode pair requires ready positive and negative PrefixKVCache")
+        pos_cache.bind(pos_layout, pos_encoder_hidden, build_decode_layout=pos_sp is None)
+        neg_cache.bind(neg_layout, neg_encoder_hidden, build_decode_layout=neg_sp is None)
+
+        active_pos = pos_sp.layout.local(True) if pos_sp is not None else pos_cache.decode_layout
+        active_neg = neg_sp.layout.local(True) if neg_sp is not None else neg_cache.decode_layout
+        if active_pos.prefix_tokens != 0 or active_neg.prefix_tokens != 0:
+            raise RuntimeError("CFG decode pair requires zero prefix tokens in active decode layouts")
+
+        local_hidden = pos_sp.layout.shard(hidden, axis=1) if (pos_sp is not None and not sharded_io) else hidden
+        img = self.img_in(local_hidden)
+        joint = torch.cat((img, img), dim=0).contiguous()
+
+        t = timestep.to(device=hidden.device, dtype=hidden.dtype).reshape(1)
+        if self.config.causal_condition:
+            t = torch.cat((t, torch.zeros_like(t)), dim=0)
+        time = self.time_text_embed(t, joint)
+        modulation = self.modulation(time)
+
+        if (
+            _can_use_triton_elementwise(joint, self.config.eps)
+            and _can_use_triton_elementwise(joint, self.norm_out.eps)
+            and len(self.transformer_blocks) > 0
+        ):
+            from xllm.python_v2.platforms.musa.ops.triton.qwen_image_elementwise import (
+                fused_adaln,
+                fused_gated_residual_adaln,
+            )
+
+            raw_mod = _prepare_raw_block_modulation(
+                modulation,
+                causal_condition=self.config.causal_condition,
+                decode=True,
+            )
+            out_scale = self.norm_out.compute_raw_scale(time, decode=True)
+            eps = self.config.eps
+            num_layers = len(self.transformer_blocks)
+            hidden_buf = torch.empty_like(joint)
+            norm_buf = torch.empty_like(joint)
+            fused_adaln(joint, raw_mod.scale1, eps, out=norm_buf)
+            for index, block in enumerate(self.transformer_blocks):
+                attn_out = block.attn.forward_cfg_pair(
+                    norm_buf,
+                    active_pos,
+                    active_neg,
+                    pos_cache=pos_cache.layer(index),
+                    neg_cache=neg_cache.layer(index),
+                    pos_sp=pos_sp,
+                    neg_sp=neg_sp,
+                )
+                fused_gated_residual_adaln(
+                    joint,
+                    attn_out,
+                    raw_mod.gate1_tanh,
+                    raw_mod.scale2,
+                    eps,
+                    hidden_out=hidden_buf,
+                    norm_out=norm_buf,
+                )
+                del attn_out
+                joint, hidden_buf = hidden_buf, joint
+                mlp_out = block.img_mlp(norm_buf)
+                is_last = index + 1 == num_layers
+                fused_gated_residual_adaln(
+                    joint,
+                    mlp_out,
+                    raw_mod.gate2_tanh,
+                    out_scale if is_last else raw_mod.scale1,
+                    self.norm_out.eps if is_last else eps,
+                    hidden_out=hidden_buf,
+                    norm_out=norm_buf,
+                )
+                del mlp_out
+                joint, hidden_buf = hidden_buf, joint
+            normalized = norm_buf
+        else:
+            block_mod = _prepare_block_modulation(
+                modulation,
+                active_pos,
+                causal_condition=self.config.causal_condition,
+                decode=True,
+            )
+            for index, block in enumerate(self.transformer_blocks):
+                norm_in = _apply_adaptive_layer_norm(joint, block_mod.scale1, self.config.eps)
+                attn_out = block.attn.forward_cfg_pair(
+                    norm_in,
+                    active_pos,
+                    active_neg,
+                    pos_cache=pos_cache.layer(index),
+                    neg_cache=neg_cache.layer(index),
+                    pos_sp=pos_sp,
+                    neg_sp=neg_sp,
+                )
+                joint = joint + block_mod.gate1_tanh * attn_out
+                mlp_in = _apply_adaptive_layer_norm(joint, block_mod.scale2, self.config.eps)
+                joint = joint + block_mod.gate2_tanh * block.img_mlp(mlp_in)
+                if joint.dtype == torch.float16:
+                    joint = joint.clamp(-65504.0, 65504.0)
+            normalized = self.norm_out(joint, time, active_pos, decode=True)
+
+        result_pair = self.proj_out(normalized)
+        if pos_sp is not None and not sharded_io:
+            result_pair = pos_sp.gather_target(result_pair)
+        return result_pair[0:1], result_pair[1:2]
 
     @torch.no_grad()
     def load_weights(self, state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict]) -> None:

@@ -17,10 +17,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib.util import find_spec
 
 import torch
+
+_HAS_TRITON = find_spec("triton") is not None
 
 
 def _strict_int(value: object, name: str) -> int:
@@ -39,6 +42,16 @@ def _strict_bool(value: object, name: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"Expected bool {name}, got {value!r}")
     return value
+
+
+def combine_cfg_noise(positive: torch.Tensor, negative: torch.Tensor, scale: float) -> torch.Tensor:
+    """Combine positive and negative CFG noise predictions in exact BF16 order."""
+    if positive.shape != negative.shape or positive.dtype != negative.dtype or positive.device != negative.device:
+        raise ValueError("CFG positive/negative noise tensors must have identical shape, dtype, and device")
+    if isinstance(scale, bool) or not math.isfinite(scale) or scale <= 1.0:
+        raise ValueError(f"CFG scale must be finite and > 1.0, got {scale!r}")
+    # Preserve exact BF16 operation order without EditPlus norm renormalization.
+    return negative + scale * (positive - negative)
 
 
 @dataclass(frozen=True)
@@ -110,6 +123,7 @@ class FlowMatchEulerDiscreteScheduler:
         self._sigma_min = float(sigmas[-1].item())
         self._timesteps = sigmas * float(config.num_train_timesteps)
         self._sigmas = sigmas
+        self._step_deltas = sigmas[1:] - sigmas[:-1]
         self._step_index: int | None = None
         self._begin_index: int | None = None
 
@@ -231,19 +245,58 @@ class FlowMatchEulerDiscreteScheduler:
 
         self._timesteps = timesteps.to(device=device)
         self._sigmas = sigmas_tensor.to(device=device)
+        self._step_deltas = step_deltas.to(device=device).contiguous()
         self._step_index = None
         self._begin_index = None
 
-    def _init_step_index(self, timestep: torch.Tensor) -> None:
+    def _resolve_step_index(self, timestep: torch.Tensor) -> int:
+        if self._step_index is not None:
+            return self._step_index
         if self._begin_index is not None:
-            self._step_index = self._begin_index
-            return
+            return self._begin_index
         ts = timestep.to(self._timesteps.device)
         indices = (self._timesteps == ts).nonzero(as_tuple=False)
         if indices.numel() == 0:
             raise ValueError(f"Timestep {timestep} not found in scheduler schedule")
         pos = 1 if indices.shape[0] > 1 else 0
-        self._step_index = int(indices[pos, 0].item())
+        return int(indices[pos, 0].item())
+
+    def _can_use_triton_euler(self, sample: torch.Tensor, *noises: torch.Tensor) -> bool:
+        return (
+            _HAS_TRITON
+            and sample.device.type == "musa"
+            and sample.dtype == torch.bfloat16
+            and sample.ndim > 0
+            and sample.is_contiguous()
+            and sample.numel() >= 2
+            and not torch.is_grad_enabled()
+            and self._step_deltas.device == sample.device
+            and self._step_deltas.dtype == torch.float32
+            and all(
+                t.shape == sample.shape
+                and t.dtype == torch.bfloat16
+                and t.device == sample.device
+                and t.is_contiguous()
+                for t in noises
+            )
+        )
+
+    def _peek_step_delta(self, timestep: torch.Tensor) -> tuple[int, torch.Tensor]:
+        step_idx = self._resolve_step_index(timestep)
+        if step_idx < 0 or step_idx >= self._step_deltas.shape[0]:
+            raise IndexError(f"Scheduler step index {step_idx} out of range for {self._step_deltas.shape[0]} steps")
+        return step_idx, self._step_deltas[step_idx]
+
+    def step_with_delta(
+        self,
+        timestep: torch.Tensor,
+        update_fn: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """Apply ``update_fn(dt)`` with the current 0-D sigma delta and advance only on success."""
+        step_idx, dt = self._peek_step_delta(timestep)
+        prev_sample = update_fn(dt)
+        self._step_index = step_idx + 1
+        return prev_sample
 
     def step(
         self,
@@ -251,12 +304,36 @@ class FlowMatchEulerDiscreteScheduler:
         timestep: torch.Tensor,
         sample: torch.Tensor,
     ) -> torch.Tensor:
-        if self._step_index is None:
-            self._init_step_index(timestep)
-        assert self._step_index is not None
-        sigma = self._sigmas[self._step_index]
-        sigma_next = self._sigmas[self._step_index + 1]
-        dt = sigma_next - sigma
-        prev_sample = (sample.to(torch.float32) + dt * model_output).to(model_output.dtype)
-        self._step_index += 1
-        return prev_sample
+        def _update(dt: torch.Tensor) -> torch.Tensor:
+            if self._can_use_triton_euler(sample, model_output):
+                from xllm.python_v2.platforms.musa.ops.triton.flow_match_euler import fused_euler_step
+
+                return fused_euler_step(sample, model_output, dt)
+            return (sample.to(torch.float32) + dt * model_output).to(model_output.dtype)
+
+        return self.step_with_delta(timestep, _update)
+
+    def step_cfg(
+        self,
+        positive: torch.Tensor,
+        negative: torch.Tensor,
+        cfg_scale: float,
+        timestep: torch.Tensor,
+        sample: torch.Tensor,
+    ) -> torch.Tensor:
+        if positive.shape != negative.shape or positive.dtype != negative.dtype or positive.device != negative.device:
+            raise ValueError("CFG positive/negative noise tensors must have identical shape, dtype, and device")
+        if sample.shape != positive.shape or sample.device != positive.device:
+            raise ValueError("CFG sample tensor must match noise shape and device")
+        if isinstance(cfg_scale, bool) or not math.isfinite(cfg_scale) or cfg_scale <= 1.0:
+            raise ValueError(f"CFG scale must be finite and > 1.0, got {cfg_scale!r}")
+
+        def _update(dt: torch.Tensor) -> torch.Tensor:
+            if self._can_use_triton_euler(sample, positive, negative):
+                from xllm.python_v2.platforms.musa.ops.triton.flow_match_euler import fused_cfg_euler_step
+
+                return fused_cfg_euler_step(sample, positive, negative, dt, cfg_scale)
+            combined = combine_cfg_noise(positive, negative, cfg_scale)
+            return (sample.to(torch.float32) + dt * combined).to(combined.dtype)
+
+        return self.step_with_delta(timestep, _update)

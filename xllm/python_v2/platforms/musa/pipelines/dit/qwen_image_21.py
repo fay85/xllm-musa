@@ -76,7 +76,11 @@ from xllm.python_v2.platforms.musa.models.dit.schedulers.flow_match_euler import
     FlowMatchEulerDiscreteScheduler,
     FlowMatchEulerDiscreteSchedulerConfig,
 )
+from xllm.python_v2.platforms.musa.models.dit.schedulers.flow_match_euler import (
+    combine_cfg_noise as combine_cfg_noise,
+)
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+from xllm.python_v2.platforms.musa.ops.distributed.dit_ipc import DitIpcWorkspace, get_dit_ipc_workspace
 
 
 @dataclass
@@ -145,15 +149,6 @@ def unpack_latents(latent: torch.Tensor, height: int, width: int) -> torch.Tenso
     if latent.ndim != 3 or height <= 0 or width <= 0 or latent.shape[1] != height * width:
         raise ValueError(f"unpack_latents shape mismatch: {tuple(latent.shape)} for {(height, width)}")
     return latent.transpose(1, 2).reshape(latent.shape[0], latent.shape[2], 1, height, width)
-
-
-def combine_cfg_noise(positive: torch.Tensor, negative: torch.Tensor, scale: float) -> torch.Tensor:
-    if positive.shape != negative.shape or positive.dtype != negative.dtype or positive.device != negative.device:
-        raise ValueError("CFG positive/negative noise tensors must have identical shape, dtype, and device")
-    if not math.isfinite(scale) or scale <= 1.0:
-        raise ValueError(f"CFG scale must be finite and > 1.0, got {scale}")
-    # Preserve exact BF16 operation order without EditPlus norm renormalization.
-    return negative + scale * (positive - negative)
 
 
 MIN_QWEN_IMAGE_21_INFERENCE_STEPS = 2
@@ -504,6 +499,15 @@ class QwenImage21Pipeline(nn.Module):
         self.text_encoder_tp_size = text_encoder_tp_size
         self._dit_sp_group = dit_sp_group
         self._dit_cfg_group = dit_cfg_group
+        # Borrow process-group-scoped IPC caches (worker lifetime in xLLM; never closed per pipeline).
+        self._sp_ipc: DitIpcWorkspace | None = (
+            get_dit_ipc_workspace(dit_sp_group, device, role="sp") if sp_size > 1 and device.type == "musa" else None
+        )
+        self._cfg_ipc: DitIpcWorkspace | None = (
+            get_dit_ipc_workspace(dit_cfg_group, device, role="cfg")
+            if cfg_size == 2 and device.type == "musa"
+            else None
+        )
         self._condition_image_area = condition_image_area
         self._max_tokens_per_batch = max_tokens_per_batch
         self._stage_timing = os.environ.get("XLLM_QWEN21_STAGE_TIMING", "0").lower() in ("1", "true", "yes")
@@ -712,7 +716,13 @@ class QwenImage21Pipeline(nn.Module):
                 sp_size=self.sp_size,
             )
             sp_ctx = (
-                UlyssesContext(layout, group_name=self._dit_sp_group, rank=self.sp_rank, size=self.sp_size)
+                UlyssesContext(
+                    layout,
+                    group_name=self._dit_sp_group,
+                    rank=self.sp_rank,
+                    size=self.sp_size,
+                    ipc=self._sp_ipc,
+                )
                 if self.sp_size > 1
                 else None
             )
@@ -731,8 +741,22 @@ class QwenImage21Pipeline(nn.Module):
             self._sync_for_timing()
             dit_t0 = time.perf_counter()
 
+        shard_sp = positive_sp if positive_sp is not None else negative_sp
+        sharded_decode = False
+
         for step_idx in range(timesteps.shape[0]):
             decode = cache_enabled and step_idx > 0
+            if (
+                step_idx == 1
+                and decode
+                and self.sp_size > 1
+                and shard_sp is not None
+                and (not plan.positive or (positive_cache is not None and positive_cache.ready))
+                and (not plan.negative or (negative_cache is not None and negative_cache.ready))
+            ):
+                # Keep decode latents SP-sharded across steps 1..N-1 and gather once after the loop.
+                latents = shard_sp.layout.shard(latents, axis=1)
+                sharded_decode = True
             model_input = (
                 torch.cat((conditions, latents), dim=1) if (not decode and conditions is not None) else latents
             )
@@ -745,6 +769,7 @@ class QwenImage21Pipeline(nn.Module):
                 *,
                 step_input: torch.Tensor = model_input,
                 step_t: torch.Tensor = timestep,
+                step_sharded: bool = sharded_decode,
             ) -> torch.Tensor:
                 if is_positive:
                     assert positive is not None and positive_layout is not None
@@ -755,6 +780,7 @@ class QwenImage21Pipeline(nn.Module):
                         positive_layout,
                         cache=positive_cache,
                         sp=positive_sp,
+                        sharded_io=step_sharded,
                     )
                 assert negative is not None and negative_layout is not None
                 return self.transformer(
@@ -764,14 +790,60 @@ class QwenImage21Pipeline(nn.Module):
                     negative_layout,
                     cache=negative_cache,
                     sp=negative_sp,
+                    sharded_io=step_sharded,
                 )
 
             if use_cfg:
-                positive_noise, negative_noise = self._exec_with_cfg(_forward_branch)
-                noise = combine_cfg_noise(positive_noise, negative_noise, true_cfg_scale)
+                if (
+                    self.cfg_size == 2
+                    and self._cfg_ipc is not None
+                    and self._cfg_ipc.can_cfg_combine_euler_sample(latents)
+                ):
+                    cfg_ipc = self._cfg_ipc
+                    local_noise = _forward_branch(self.cfg_rank == 0)
+                    latents = scheduler.step_with_delta(
+                        timesteps[step_idx],
+                        lambda dt, ipc=cfg_ipc, s=latents, n=local_noise: ipc.cfg_combine_euler(
+                            s, n, dt, true_cfg_scale
+                        ),
+                    )
+                else:
+                    if (
+                        self.cfg_size == 1
+                        and decode
+                        and positive_cache is not None
+                        and negative_cache is not None
+                        and positive_cache.ready
+                        and negative_cache.ready
+                        and self.device.type == "musa"
+                        and self.dtype == torch.bfloat16
+                    ):
+                        assert positive is not None and positive_layout is not None
+                        assert negative is not None and negative_layout is not None
+                        positive_noise, negative_noise = self.transformer.forward_decode_cfg_pair(
+                            model_input,
+                            positive.embeddings,
+                            negative.embeddings,
+                            timestep,
+                            positive_layout,
+                            negative_layout,
+                            pos_cache=positive_cache,
+                            neg_cache=negative_cache,
+                            pos_sp=positive_sp,
+                            neg_sp=negative_sp,
+                            sharded_io=sharded_decode,
+                        )
+                    else:
+                        positive_noise, negative_noise = self._exec_with_cfg(_forward_branch)
+                    latents = scheduler.step_cfg(
+                        positive_noise, negative_noise, true_cfg_scale, timesteps[step_idx], latents
+                    ).to(device=self.device, dtype=self.dtype)
             else:
                 noise = _forward_branch(True)
-            latents = scheduler.step(noise, timesteps[step_idx], latents).to(device=self.device, dtype=self.dtype)
+                latents = scheduler.step(noise, timesteps[step_idx], latents).to(device=self.device, dtype=self.dtype)
+
+        if sharded_decode and shard_sp is not None:
+            latents = shard_sp.gather_target(latents)
 
         dit_ms = 0.0
         if self._stage_timing:

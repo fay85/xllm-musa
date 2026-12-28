@@ -139,6 +139,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   all_reduce_common.cuh
   gdn_int8_checkpoint.h
   all_reduce_norm.h
+  dit_ipc.h
   mrope.h
   llm_decode_metadata_update.h
   sampling.h
@@ -161,6 +162,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   gemma_norm.cu
   gemma_rms_norm_fp8.cu
   all_reduce_norm.cu
+  dit_ipc.cu
   activation.cu
   custom_all_reduce_ops.cu
   dsv41_custom_all_reduce_ops.cu

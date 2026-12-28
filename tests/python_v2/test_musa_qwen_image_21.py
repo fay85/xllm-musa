@@ -1550,3 +1550,905 @@ def test_musa_ulysses_attention_matches_eager(monkeypatch: pytest.MonkeyPatch) -
                         torch.testing.assert_close(optimized[r].layer(0).value, local_v, rtol=0, atol=0)
                     merged = torch.cat((actual[0][:, :prefix], merged), dim=1)
                 torch.testing.assert_close(merged, serial_out, rtol=1e-2, atol=1e-2)
+
+
+def _require_musa_triton() -> None:
+    pytest.importorskip("torch_musa")
+    pytest.importorskip("triton")
+    if not torch.musa.is_available():
+        pytest.skip("MUSA device required")
+
+
+def _make_4096_musa_transformer(monkeypatch: pytest.MonkeyPatch, device: torch.device) -> QwenImage21Transformer2DModel:
+    if not hasattr(torch.ops.xllm_ops, "silu_and_mul"):
+        monkeypatch.setattr(
+            transformer_mod,
+            "silu_and_mul",
+            lambda x: torch.nn.functional.silu(x[..., : x.shape[-1] // 2]) * x[..., x.shape[-1] // 2 :],
+        )
+    t_cfg = QwenImage21TransformerConfig(
+        in_channels=64, out_channels=64, context_in_dim=4096, num_layers=2, num_heads=32, head_dim=128, mlp_ratio=1
+    )
+    model = QwenImage21Transformer2DModel(t_cfg, dtype=torch.bfloat16, device=torch.device("cpu"))
+    for param in model.parameters():
+        param.normal_(std=0.02)
+    return model.to(device)
+
+
+def test_musa_dit_elementwise_and_euler_fusion_matches_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    _require_musa_triton()
+    from xllm.python_v2.platforms.musa.models.dit.schedulers import flow_match_euler as sched_mod
+    from xllm.python_v2.platforms.musa.ops.triton import flow_match_euler as euler_ops
+    from xllm.python_v2.platforms.musa.ops.triton import qwen_image_elementwise as elem
+
+    assert not hasattr(elem, "fused_euler_step") and not hasattr(elem, "fused_cfg_euler_step")
+    assert pipeline_mod.combine_cfg_noise is sched_mod.combine_cfg_noise
+
+    current, n_dev = torch.musa.current_device(), torch.musa.device_count()
+    devices = [torch.device("musa", current)] + ([torch.device("musa", (current + 1) % n_dev)] if n_dev > 1 else [])
+    with torch.random.fork_rng(devices=[]), torch.inference_mode():
+        torch.random.default_generator.manual_seed(42)
+        for device in devices:
+            for batch, seq_len, has_mask in ((1, 37, True), (2, 19, False)):
+                h, p = [torch.randn(batch, seq_len, 4096, dtype=torch.bfloat16).to(device) for _ in range(2)]
+                g = torch.randn(2 if has_mask else 1, 4096, dtype=torch.bfloat16).to(device).tanh()
+                sc = torch.randn(2 if has_mask else 1, 4096, dtype=torch.bfloat16).to(device)
+                mask = (torch.arange(seq_len, device=device) >= 11) if has_mask else None
+                sel_g = torch.where(mask.reshape(1, -1, 1), g[0:1], g[1:2]) if mask is not None else g.unsqueeze(1)
+                sel_sc = torch.where(mask.reshape(1, -1, 1), sc[0:1], sc[1:2]) if mask is not None else sc.unsqueeze(1)
+                ref_a = torch.nn.functional.layer_norm(h, (4096,), eps=1e-6) * (1.0 + sel_sc)
+                torch.testing.assert_close(elem.fused_adaln(h, sc, 1e-6, target_mask=mask), ref_a, rtol=2e-2, atol=2e-2)
+                ref_h = h + sel_g * p
+                ref_n = torch.nn.functional.layer_norm(ref_h, (4096,), eps=1e-6) * (1.0 + sel_sc)
+                got_h, got_n = elem.fused_gated_residual_adaln(h, p, g, sc, 1e-6, target_mask=mask)
+                torch.testing.assert_close(got_h, ref_h, rtol=0, atol=0)
+                torch.testing.assert_close(got_n, ref_n, rtol=2e-2, atol=2e-2)
+
+            scfg = FlowMatchEulerDiscreteSchedulerConfig(shift_terminal=0.02)
+            sf, se = FlowMatchEulerDiscreteScheduler(scfg), FlowMatchEulerDiscreteScheduler(scfg)
+            sf.set_timesteps(4, device, mu=0.7)
+            se.set_timesteps(4, device, mu=0.7)
+            sample = torch.randn(1, 64, 64, dtype=torch.bfloat16).to(device)
+            pos, neg = torch.randn_like(sample), torch.randn_like(sample)
+            with (
+                patch.object(euler_ops, "fused_euler_step", wraps=euler_ops.fused_euler_step) as eul_spy,
+                patch.object(euler_ops, "fused_cfg_euler_step", wraps=euler_ops.fused_cfg_euler_step) as cfg_spy,
+            ):
+                got_step = sf.step(pos, sf.timesteps[0], sample)
+                got_cfg = sf.step_cfg(pos, neg, 3.7, sf.timesteps[1], got_step)
+            assert eul_spy.called and cfg_spy.called
+            with monkeypatch.context() as eager:
+                eager.setattr(sched_mod, "_HAS_TRITON", False)
+                ref_step = se.step(pos, se.timesteps[0], sample)
+                ref_cfg = se.step_cfg(pos, neg, 3.7, se.timesteps[1], ref_step)
+            dt0, dt1 = se._sigmas[1] - se._sigmas[0], se._sigmas[2] - se._sigmas[1]
+            gold_step = (sample.to(torch.float32) + dt0 * pos).to(pos.dtype)
+            gold_cfg = (gold_step.to(torch.float32) + dt1 * (neg + 3.7 * (pos - neg))).to(pos.dtype)
+            for got, ref, gold in ((got_step, ref_step, gold_step), (got_cfg, ref_cfg, gold_cfg)):
+                torch.testing.assert_close(got, gold, rtol=0, atol=0)
+                torch.testing.assert_close(ref, gold, rtol=0, atol=0)
+
+        assert torch.musa.current_device() == current
+        dev, fgr = devices[0], elem.fused_gated_residual_adaln
+        # F10: terminal dt=-0.02 BF16 promotion and 0-D scalar shape/promotion parity with base.
+        sf_end = FlowMatchEulerDiscreteScheduler(scfg)
+        sf_end.set_timesteps(2, dev, mu=0.7)
+        x_one = torch.ones((1, 8, 8), dtype=torch.bfloat16, device=dev)
+        s_term = x_one * 0.02
+        for use_triton in (True, False):
+            sf_end._step_index = 1
+            with monkeypatch.context() as mode:
+                mode.setattr(sched_mod, "_HAS_TRITON", use_triton)
+                torch.testing.assert_close(
+                    sf_end.step(x_one, sf_end.timesteps[1], s_term), torch.zeros_like(x_one), rtol=0, atol=0
+                )
+        s0, n0 = (
+            torch.tensor(0.02, dtype=torch.bfloat16, device=dev),
+            torch.tensor(1.0, dtype=torch.bfloat16, device=dev),
+        )
+        sf_end._step_index = 1
+        out0 = sf_end.step(n0, sf_end.timesteps[1], s0)
+        assert out0.shape == ()
+        torch.testing.assert_close(
+            out0, (s0.to(torch.float32) + (sf_end._sigmas[2] - sf_end._sigmas[1]) * n0).to(n0.dtype), rtol=0, atol=0
+        )
+        # F11: failing step() / step_cfg() must not mutate _step_index (including from None).
+        sf_fresh = FlowMatchEulerDiscreteScheduler(scfg)
+        sf_fresh.set_timesteps(4, dev, mu=0.7)
+        p0, n0_3d, s_bad = pos.to(dev), neg.to(dev), sample[:, :2].to(dev)
+        with pytest.raises(RuntimeError):
+            sf_fresh.step(p0, sf_fresh.timesteps[0], s_bad)
+        assert sf_fresh._step_index is None
+        with pytest.raises(ValueError, match="sample"):
+            sf_fresh.step_cfg(p0, n0_3d, 4.0, sf_fresh.timesteps[0], s_bad)
+        assert sf_fresh._step_index is None
+        ov = torch.zeros(1, 10, 4096, dtype=torch.bfloat16, device=dev)
+        z_h, z_s = ov[:, :4], torch.zeros(1, 4096, dtype=torch.bfloat16, device=dev)
+        for exc_cls, pat, fn in (
+            (
+                ValueError,
+                "4096",
+                lambda: elem.fused_adaln(z_h[:, :, :128].contiguous(), z_s[:, :128].contiguous(), 1e-6),
+            ),
+            (ValueError, "eps", lambda: elem.fused_adaln(z_h, z_s, True)),
+            (ValueError, "overlap", lambda: elem.fused_adaln(ov[:, :8], z_s, 1e-6, out=ov[:, 2:10])),
+            (ValueError, "overlap", lambda: fgr(ov[:, :8], ov[:, :8], z_s, z_s, 1e-6, hidden_out=ov[:, 2:10])),
+            (ValueError, ">=1D", lambda: euler_ops.fused_euler_step(s0, n0, sf_end._sigmas[2] - sf_end._sigmas[1])),
+            (ValueError, "0-D", lambda: euler_ops.fused_euler_step(x_one, x_one, sf_end._step_deltas[:1])),
+            (
+                ValueError,
+                "0-D",
+                lambda: euler_ops.fused_cfg_euler_step(x_one, x_one, x_one, sf_end._step_deltas[:1], 2.0),
+            ),
+            (ValueError, "CFG scale", lambda: sched_mod.combine_cfg_noise(pos, neg, True)),
+            (RuntimeError, "", lambda: sf.step(pos, sf.timesteps[2], got_cfg[:, :2])),
+            (ValueError, "sample", lambda: sf.step_cfg(pos, neg, 4.0, sf.timesteps[2], got_cfg[:, :1])),
+            (ValueError, "CFG scale", lambda: sf.step_cfg(pos, neg, True, sf.timesteps[2], got_cfg)),
+        ):
+            step_before = sf._step_index
+            with pytest.raises(exc_cls, match=pat or None):
+                fn()
+            assert sf._step_index == step_before
+        for _ in range(2):
+            sf.step(pos, sf.timesteps[2], got_cfg)
+        with pytest.raises(IndexError):
+            sf.step(pos, sf.timesteps[0], got_cfg)
+
+        model = _make_4096_musa_transformer(monkeypatch, dev)
+        layout = model.prepare_layout(
+            torch.zeros(1, 13, dtype=torch.bool), None, [(1, 4, 4)], dev, allow_piecewise=True
+        )
+        enc = torch.randn(1, 13, 4096, dtype=torch.bfloat16).to(dev)
+        lat = torch.randn(1, 16, 64, dtype=torch.bfloat16).to(dev)
+        t_step = torch.tensor([0.75], dtype=torch.bfloat16, device=dev)
+        ref_c, opt_c = PrefixKVCache(2), PrefixKVCache(2)
+        for _ in range(2):
+            with monkeypatch.context() as eager:
+                eager.setattr(transformer_mod, "_HAS_TRITON", False)
+                ref_out = model(lat, enc, t_step, layout, cache=ref_c)
+            with (
+                patch.object(elem, "fused_adaln", wraps=elem.fused_adaln) as a_spy,
+                patch.object(elem, "fused_gated_residual_adaln", wraps=elem.fused_gated_residual_adaln) as r_spy,
+            ):
+                opt_out = model(lat, enc, t_step, layout, cache=opt_c)
+            assert a_spy.call_count == 1 and r_spy.call_count == 4
+            torch.testing.assert_close(opt_out, ref_out, rtol=2e-2, atol=2e-2)
+
+
+def test_musa_decode_cfg_pair_and_sharded_io_match_serial(monkeypatch: pytest.MonkeyPatch) -> None:
+    _require_musa_triton()
+    device = torch.device("musa")
+    with torch.random.fork_rng(devices=[]), torch.inference_mode():
+        torch.random.default_generator.manual_seed(7)
+        model = _make_4096_musa_transformer(monkeypatch, device)
+        pos_enc = torch.randn(1, 15, 4096, dtype=torch.bfloat16).to(device)
+        neg_enc = torch.randn(1, 5, 4096, dtype=torch.bfloat16).to(device)
+        pos_val = torch.tensor([[True] * 13 + [False, False]])
+        lat = torch.randn(1, 36, 64, dtype=torch.bfloat16).to(device)
+        t0, t1 = [torch.tensor([v], dtype=torch.bfloat16, device=device) for v in (0.9, 0.5)]
+        z_pos, z_neg = torch.zeros(1, 15, dtype=torch.bool), torch.zeros(1, 5, dtype=torch.bool)
+
+        pos_lay = model.prepare_layout(z_pos, pos_val, [(1, 6, 6)], device, allow_piecewise=True)
+        neg_lay = model.prepare_layout(z_neg, None, [(1, 6, 6)], device, allow_piecewise=True)
+        pc, nc = PrefixKVCache(2), PrefixKVCache(2)
+        with pytest.raises(RuntimeError, match="ready"):
+            model.forward_decode_cfg_pair(lat, pos_enc, neg_enc, t1, pos_lay, neg_lay, pos_cache=pc, neg_cache=nc)
+        model(lat, pos_enc, t0, pos_lay, cache=pc)
+        model(lat, neg_enc, t0, neg_lay, cache=nc)
+        ref_pos, ref_neg = model(lat, pos_enc, t1, pos_lay, cache=pc), model(lat, neg_enc, t1, neg_lay, cache=nc)
+        got_pos, got_neg = model.forward_decode_cfg_pair(
+            lat, pos_enc, neg_enc, t1, pos_lay, neg_lay, pos_cache=pc, neg_cache=nc
+        )
+        torch.testing.assert_close(got_pos, ref_pos, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(got_neg, ref_neg, rtol=2e-2, atol=2e-2)
+        with pytest.raises(ValueError, match="sharded_io"):
+            model(lat, pos_enc, t1, pos_lay, cache=pc, sharded_io=True)
+
+        sp_pl = model.prepare_layout(z_pos, pos_val, [(1, 6, 6)], device, allow_piecewise=True, sp_size=8)
+        sp_nl = model.prepare_layout(z_neg, None, [(1, 6, 6)], device, allow_piecewise=True, sp_size=8)
+        pos_sp = UlyssesContext(sp_pl, group_name="test_sp", rank=7, size=8)
+        neg_sp = UlyssesContext(sp_nl, group_name="test_sp", rank=7, size=8)
+        spc, snc, sh_lat = PrefixKVCache(2), PrefixKVCache(2), pos_sp.layout.shard(lat, axis=1)
+        a2a = lambda out, inp, *, group_name: out.copy_(inp[7].expand_as(out))  # noqa: E731
+        ag = lambda x, *, dim, group_name: torch.cat([x] * 8, dim=dim)  # noqa: E731
+        with monkeypatch.context() as ctx:
+            ctx.setattr(transformer_mod.distributed, "group_all_to_all_single", a2a)
+            ctx.setattr(transformer_mod.distributed, "group_all_gather", ag)
+            model(lat, pos_enc, t0, sp_pl, cache=spc, sp=pos_sp)
+            model(lat, neg_enc, t0, sp_nl, cache=snc, sp=neg_sp)
+            sp_rp = model(lat, pos_enc, t1, sp_pl, cache=spc, sp=pos_sp)
+            sp_rn = model(lat, neg_enc, t1, sp_nl, cache=snc, sp=neg_sp)
+            kw = {"pos_cache": spc, "neg_cache": snc, "pos_sp": pos_sp, "neg_sp": neg_sp}
+            sp_gp, sp_gn = model.forward_decode_cfg_pair(lat, pos_enc, neg_enc, t1, sp_pl, sp_nl, **kw)
+            sh_p = model(sh_lat, pos_enc, t1, sp_pl, cache=spc, sp=pos_sp, sharded_io=True)
+            sh_gp, sh_gn = model.forward_decode_cfg_pair(
+                sh_lat, pos_enc, neg_enc, t1, sp_pl, sp_nl, **kw, sharded_io=True
+            )
+        torch.testing.assert_close(sp_gp, sp_rp, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(sp_gn, sp_rn, rtol=2e-2, atol=2e-2)
+        for got, ref in ((sh_p, sp_rp), (sh_gp, sp_gp), (sh_gn, sp_gn)):
+            torch.testing.assert_close(got[:, :1], ref[:, 35:36], rtol=0, atol=0)
+        with pytest.raises(ValueError, match="same SP mode"):
+            model.forward_decode_cfg_pair(
+                lat, pos_enc, neg_enc, t1, sp_pl, sp_nl, pos_cache=spc, neg_cache=snc, pos_sp=pos_sp
+            )
+
+
+def _run_two_gpu_dit_ipc_kernels(dit_ipc: Any) -> None:
+    import ctypes
+
+    rt = dit_ipc._MusaIpcRuntime()
+    if not (rt.can_access_peer(0, 1) and rt.can_access_peer(1, 0)):
+        return
+    orig_dev = torch.musa.current_device()
+    musart = ctypes.CDLL("libmusart.so")
+    enable_p2p = musart.musaDeviceEnablePeerAccess
+    enable_p2p.argtypes, enable_p2p.restype = [ctypes.c_int, ctypes.c_uint], ctypes.c_int
+    get_last_err = musart.musaGetLastError
+    get_last_err.argtypes, get_last_err.restype = [], ctypes.c_int
+    get_err_name = musart.musaGetErrorName
+    get_err_name.argtypes, get_err_name.restype = [ctypes.c_int], ctypes.c_char_p
+    for d, peer in ((0, 1), (1, 0)):
+        with torch.musa.device(d):
+            rc = int(enable_p2p(peer, 0))
+            if rc != 0:
+                get_last_err()
+                err_name = (get_err_name(rc) or b"").decode("utf-8", errors="ignore")
+                if err_name != "musaErrorPeerAccessAlreadyEnabled":
+                    raise RuntimeError(f"musaDeviceEnablePeerAccess({d}->{peer}) failed: rc={rc} ({err_name})")
+
+    def _pair(role: str, staging_b: int, qkv_b: int, out_b: int, cfg_b: int, sync_mode: int) -> list[Any]:
+        sig_b = max(int(torch.ops.xllm_ops.dit_ipc_signal_size()), 4096)
+        sigs, bufs = [], []
+        for d in (0, 1):
+            with torch.musa.device(d):
+                sa, ba = rt.allocate_zeroed(sig_b), rt.allocate_zeroed(staging_b)
+                assert sa is not None and ba is not None
+                sigs.append(sa[0])
+                bufs.append(ba[0])
+                torch.musa.synchronize(d)
+        pb, ps = dit_ipc._pad_rank_pointers(bufs), dit_ipc._pad_rank_pointers(sigs)
+        return [
+            dit_ipc.DitIpcWorkspace(
+                role=role,
+                device=torch.device("musa", r),
+                rank=r,
+                world_size=2,
+                staging_bytes=staging_b,
+                peer_staging=pb.clone(),
+                peer_signals=ps.clone(),
+                direct_qkv_slot_bytes=qkv_b,
+                direct_out_slot_bytes=out_b,
+                cfg_slot_bytes=cfg_b,
+                sync_mode=sync_mode,
+                runtime=rt,
+                owned_pointers=[sigs[r], bufs[r]],
+                opened_pointers=[],
+            )
+            for r in (0, 1)
+        ]
+
+    def _ref_nr(x: torch.Tensor, w: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        xn = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype) * w
+        xe, xo = xn[..., 0::2].float(), xn[..., 1::2].float()
+        out = torch.empty_like(xn)
+        out[..., 0::2] = (xe * c[None, :, None, :] - xo * s[None, :, None, :]).to(x.dtype)
+        out[..., 1::2] = (xe * s[None, :, None, :] + xo * c[None, :, None, :]).to(x.dtype)
+        return out
+
+    try:
+        with torch.random.fork_rng(devices=[]), torch.inference_mode():
+            torch.random.default_generator.manual_seed(123)
+            for sync_mode in (0, 1):
+                ws0, ws1 = _pair("sp", 2 * (12 << 20), 8 << 20, 4 << 20, 0, sync_mode)
+                try:
+                    for num_heads, s_loc, pref, iters in ((8, 17, 5, 3), (16, 129, 3, 1), (12, 5, 0, 1)):
+                        h_loc, s_tot = num_heads // 2, 2 * s_loc
+                        for _ in range(iters):
+                            qw, kw = torch.randn(128, dtype=torch.bfloat16), torch.randn(128, dtype=torch.bfloat16)
+                            projs = [torch.randn(1, s_loc, 3 * num_heads * 128, dtype=torch.bfloat16) for _ in range(2)]
+                            cs = [torch.randn(s_loc, 64, dtype=torch.float32) for _ in range(2)]
+                            ss = [torch.randn(s_loc, 64, dtype=torch.float32) for _ in range(2)]
+                            kps = [torch.randn(1, h_loc, pref, 128, dtype=torch.bfloat16) for _ in range(2)]
+                            vps = [torch.randn(1, h_loc, pref, 128, dtype=torch.bfloat16) for _ in range(2)]
+                            sl0 = ws0.next_sp_direct_slot(h_loc=h_loc, s_loc=s_loc, prefix=pref)
+                            sl1 = ws1.next_sp_direct_slot(h_loc=h_loc, s_loc=s_loc, prefix=pref)
+                            # Pre-stage both GPUs and sync before paired spin-barrier launches (no H2D while GPU 0 spins).
+                            d0_in = [x.to("musa:0") for x in (projs[0], qw, kw, cs[0], ss[0], kps[0], vps[0])]
+                            d1_in = [x.to("musa:1") for x in (projs[1], qw, kw, cs[1], ss[1], kps[1], vps[1])]
+                            torch.musa.synchronize(0)
+                            torch.musa.synchronize(1)
+                            q0, k0, v0 = ws0.direct_push_qkv(*d0_in, slot=sl0, eps=1e-6)
+                            q1, k1, v1 = ws1.direct_push_qkv(*d1_in, slot=sl1, eps=1e-6)
+                            torch.musa.synchronize(0)
+                            torch.musa.synchronize(1)
+                            fqs, fks, fvs = [], [], []
+                            for r in (0, 1):
+                                qr, kr, vr = projs[r].view(1, s_loc, 3, num_heads, 128).unbind(dim=2)
+                                fqs.append(_ref_nr(qr, qw, cs[r], ss[r]))
+                                fks.append(_ref_nr(kr, kw, cs[r], ss[r]))
+                                fvs.append(vr)
+                            rq, rk, rv = [torch.cat(lst, dim=1).transpose(1, 2) for lst in (fqs, fks, fvs)]
+                            for r, (qr, kr, vr) in enumerate(((q0, k0, v0), (q1, k1, v1))):
+                                hs = slice(r * h_loc, (r + 1) * h_loc)
+                                torch.testing.assert_close(qr.cpu(), rq[:, hs], rtol=2e-2, atol=2e-2)
+                                torch.testing.assert_close(
+                                    kr.cpu(), torch.cat([kps[r], rk[:, hs]], dim=2), rtol=2e-2, atol=2e-2
+                                )
+                                torch.testing.assert_close(
+                                    vr.cpu(), torch.cat([vps[r], rv[:, hs]], dim=2), rtol=0, atol=0
+                                )
+                            hos = [torch.randn(1, h_loc, s_tot, 128, dtype=torch.bfloat16) for _ in range(2)]
+                            ho0, ho1 = hos[0].to("musa:0"), hos[1].to("musa:1")
+                            torch.musa.synchronize(0)
+                            torch.musa.synchronize(1)
+                            o0 = ws0.direct_push_attn_out(ho0, slot=sl0, num_heads=num_heads)
+                            o1 = ws1.direct_push_attn_out(ho1, slot=sl1, num_heads=num_heads)
+                            torch.musa.synchronize(0)
+                            torch.musa.synchronize(1)
+                            ra = torch.cat(hos, dim=1).transpose(1, 2).reshape(1, s_tot, num_heads * 128)
+                            torch.testing.assert_close(o0.cpu(), ra[:, :s_loc], rtol=0, atol=0)
+                            torch.testing.assert_close(o1.cpu(), ra[:, s_loc:], rtol=0, atol=0)
+                finally:
+                    torch.musa.synchronize(0)
+                    torch.musa.synchronize(1)
+                    ws0.close()
+                    ws1.close()
+
+            ws0, ws1 = _pair("cfg", 2 << 20, 0, 0, 1 << 20, 0)
+            try:
+                for step_i, (dt_val, cfg_scale) in enumerate(
+                    ((-0.005244225729256868, 4.0), (-0.02, 4.0), (-0.1379213333, 3.7))
+                ):
+                    s = torch.randn(1, 64, 64, dtype=torch.bfloat16)
+                    pos, neg = torch.randn_like(s), torch.randn_like(s)
+                    if step_i == 0:
+                        # F5 exact FMA-contraction counterexample at lane 0.
+                        s.view(-1)[0] = torch.tensor(-0.0198974609375, dtype=torch.bfloat16)
+                        pos.view(-1)[0] = torch.tensor(-3.578125, dtype=torch.bfloat16)
+                        neg.view(-1)[0] = torch.tensor(-3.578125, dtype=torch.bfloat16)
+                    elif step_i == 1:
+                        pos.fill_(1.0)
+                        neg.fill_(1.0)
+                        s = pos * 0.02
+                    dt0 = torch.tensor(dt_val, dtype=torch.float32)
+                    s0_m, p0_m, n0_m, dt0_m = [x.to("musa:0") for x in (s, pos, neg, dt0)]
+                    s1_m, n1_m, dt1_m = [x.to("musa:1") for x in (s, neg, dt0)]
+                    gold = (
+                        (s0_m.to(torch.float32) + dt0_m * (n0_m + cfg_scale * (p0_m - n0_m))).to(torch.bfloat16).cpu()
+                    )
+                    torch.musa.synchronize(0)
+                    torch.musa.synchronize(1)
+                    o0 = ws0.cfg_combine_euler(s0_m, p0_m, dt0_m, cfg_scale)
+                    o1 = ws1.cfg_combine_euler(s1_m, n1_m, dt1_m, cfg_scale)
+                    torch.musa.synchronize(0)
+                    torch.musa.synchronize(1)
+                    torch.testing.assert_close(o0.cpu(), gold, rtol=0, atol=0)
+                    torch.testing.assert_close(o1.cpu(), gold, rtol=0, atol=0)
+            finally:
+                torch.musa.synchronize(0)
+                torch.musa.synchronize(1)
+                ws0.close()
+                ws1.close()
+    finally:
+        torch.musa.set_device(orig_dev)
+
+
+def test_musa_dit_ipc_workspace_slots_and_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from xllm.python_v2.platforms.musa.ops.distributed import dit_ipc
+
+    if importlib.util.find_spec("xllm_export") is not None:
+        importlib.import_module("xllm_export")
+    if hasattr(torch.ops.xllm_ops, "dit_ipc_signal_size"):
+        assert 0 < int(torch.ops.xllm_ops.dit_ipc_signal_size()) <= 65536
+    if hasattr(torch, "musa") and torch.musa.is_available():
+        assert dit_ipc._MusaIpcRuntime().allocate_zeroed(1 << 45) is None
+        assert int((torch.ones(4, dtype=torch.bfloat16, device="musa") + 1).sum().item()) == 8
+        if torch.musa.device_count() >= 2 and dit_ipc._has_dit_ipc_ops():
+            _run_two_gpu_dit_ipc_kernels(dit_ipc)
+
+    # F11: step_with_delta advances _step_index only after update_fn succeeds.
+    sched = FlowMatchEulerDiscreteScheduler(FlowMatchEulerDiscreteSchedulerConfig(shift_terminal=0.02))
+    sched.set_timesteps(3, torch.device("cpu"), mu=0.7)
+    seen_dts: list[torch.Tensor] = []
+
+    def _fail_update(dt: torch.Tensor) -> torch.Tensor:
+        seen_dts.append(dt)
+        raise RuntimeError("update boom")
+
+    with pytest.raises(RuntimeError, match="update boom"):
+        sched.step_with_delta(sched.timesteps[0], _fail_update)
+    assert len(seen_dts) == 1 and seen_dts[0].shape == () and sched._step_index is None
+    step_out = sched.step_with_delta(sched.timesteps[0], lambda dt: dt + 1.0)
+    assert sched._step_index == 1 and step_out.shape == ()
+    sched._step_index = 3
+    with pytest.raises(IndexError):
+        sched.step_with_delta(sched.timesteps[0], _fail_update)
+    assert len(seen_dts) == 1
+
+    dev = SimpleNamespace(type="musa", index=0)
+    key = ("sp", "dit_sp", str(dev))
+    with torch.inference_mode():
+        ptrs = dit_ipc._pad_rank_pointers([0x1000])
+        raw_inf_ptrs = torch.tensor([0x1000] + [0] * 7, dtype=torch.int64)
+    assert not ptrs.is_inference() and raw_inf_ptrs.is_inference()
+    closed_handles, freed_ptrs = [], []
+    fake_close_rt = SimpleNamespace(
+        close_handle=lambda ptr: (closed_handles.append(ptr), True)[1],
+        free=freed_ptrs.append,
+    )
+    sp_ws = dit_ipc.DitIpcWorkspace(
+        role="sp",
+        device=dev,
+        rank=0,
+        world_size=8,
+        staging_bytes=160 << 20,
+        peer_staging=ptrs.clone(),
+        peer_signals=raw_inf_ptrs,
+        direct_qkv_slot_bytes=60 << 20,
+        direct_out_slot_bytes=20 << 20,
+        cfg_slot_bytes=0,
+        sync_mode=0,
+        runtime=fake_close_rt,
+        owned_pointers=[0x1000],
+        opened_pointers=[0x2000],
+        cache_key=key,
+    )
+    assert sp_ws.can_direct_push_sp(
+        num_heads=32, head_dim=128, s_loc=2048, prefix=512, dtype=torch.bfloat16, device=dev
+    )
+    assert not sp_ws.can_direct_push_sp(
+        num_heads=32, head_dim=128, s_loc=4096, prefix=128, dtype=torch.bfloat16, device=dev
+    )
+    slots = [sp_ws.next_sp_direct_slot(h_loc=4, s_loc=2048, prefix=128) for _ in range(3)]
+    assert [(s.pair, s.phase_qkv, s.phase_out) for s in slots] == [(0, 0, 1), (1, 2, 3), (0, 0, 1)]
+    assert slots[1].qkv_base_bytes == (80 << 20) and slots[1].out_base_bytes == (140 << 20)
+    # F8: invalid next_sp_direct_slot must not mutate _direct_pair; mismatched AttnOut rejected.
+    pair_before = sp_ws._direct_pair
+    with pytest.raises(ValueError, match="capacity"):
+        sp_ws.next_sp_direct_slot(h_loc=4, s_loc=4096, prefix=128)
+    assert sp_ws._direct_pair == pair_before
+    with pytest.raises(ValueError, match="slot"):
+        sp_ws.direct_push_attn_out(torch.zeros((1, 4, 32, 128), dtype=torch.bfloat16), slot=slots[0], num_heads=32)
+    # F6: CFG workspace requires 2 * cfg_slot_bytes <= staging_bytes.
+    bad_cfg_ws = dit_ipc.DitIpcWorkspace(
+        role="cfg",
+        device=torch.device("cpu"),
+        rank=0,
+        world_size=2,
+        staging_bytes=1024,
+        peer_staging=ptrs.clone(),
+        peer_signals=ptrs.clone(),
+        direct_qkv_slot_bytes=0,
+        direct_out_slot_bytes=0,
+        cfg_slot_bytes=1024,
+        sync_mode=0,
+        runtime=None,
+        owned_pointers=[],
+        opened_pointers=[],
+    )
+    good_cfg_ws = dit_ipc.DitIpcWorkspace(
+        role="cfg",
+        device=torch.device("cpu"),
+        rank=0,
+        world_size=2,
+        staging_bytes=2048,
+        peer_staging=ptrs.clone(),
+        peer_signals=ptrs.clone(),
+        direct_qkv_slot_bytes=0,
+        direct_out_slot_bytes=0,
+        cfg_slot_bytes=1024,
+        sync_mode=0,
+        runtime=None,
+        owned_pointers=[],
+        opened_pointers=[],
+    )
+    with torch.inference_mode():
+        t_cfg = torch.zeros(16, dtype=torch.bfloat16)
+        assert not bad_cfg_ws.can_cfg_combine_euler_sample(t_cfg)
+        assert not bad_cfg_ws.can_cfg_combine_euler(t_cfg, t_cfg)
+        assert good_cfg_ws.can_cfg_combine_euler_sample(t_cfg)
+        assert good_cfg_ws.can_cfg_combine_euler(t_cfg, t_cfg)
+        assert not good_cfg_ws.can_cfg_combine_euler(t_cfg, t_cfg[:8])
+        with pytest.raises(ValueError, match="0-D"):
+            good_cfg_ws.cfg_combine_euler(t_cfg, t_cfg, torch.tensor([0.1], dtype=torch.float32), 2.0)
+
+    z5, cpu = torch.zeros(1, 5, dtype=torch.bool), torch.device("cpu")
+    lay = prepare_sequence_layout(z5, None, [(1, 2, 2)], (16, 56, 56), cpu, allow_piecewise=True, sp_size=4)
+    with pytest.raises(ValueError, match="mismatch"):
+        UlyssesContext(lay, group_name="dit_sp", rank=0, size=4, ipc=sp_ws)
+
+    # UlyssesContext encapsulates SP direct-push slot allocation and paired decode exchange.
+    lay2 = prepare_sequence_layout(z5, None, [(1, 2, 2)], (16, 56, 56), cpu, allow_piecewise=True, sp_size=2)
+    sp_cpu_ws = dit_ipc.DitIpcWorkspace(
+        role="sp",
+        device=cpu,
+        rank=0,
+        world_size=2,
+        staging_bytes=160 << 20,
+        peer_staging=ptrs.clone(),
+        peer_signals=ptrs.clone(),
+        direct_qkv_slot_bytes=60 << 20,
+        direct_out_slot_bytes=20 << 20,
+        cfg_slot_bytes=0,
+        sync_mode=0,
+        runtime=None,
+        owned_pointers=[],
+        opened_pointers=[],
+    )
+    ctx_direct = UlyssesContext(lay2, group_name="dit_sp", rank=0, size=2, ipc=sp_cpu_ws)
+    ctx_other = UlyssesContext(lay2, group_name="dit_sp", rank=0, size=2, ipc=None)
+    s_loc2, pref2 = ctx_direct.layout.shard_tokens, ctx_direct.layout.prefix_tokens
+    attn_direct = transformer_mod._Attention(num_heads=4, head_dim=128, eps=1e-6, dtype=torch.bfloat16, device=cpu)
+    kv_direct = transformer_mod.PrefixLayerKV(
+        key=torch.zeros((1, 2, pref2, 128), dtype=torch.bfloat16),
+        value=torch.zeros((1, 2, pref2, 128), dtype=torch.bfloat16),
+    )
+    qkv_direct = torch.zeros((1, s_loc2, 3 * 4 * 128), dtype=torch.bfloat16)
+    dec_lay2 = ctx_direct.layout.local(True)
+    with torch.inference_mode():
+        # Ineligible shape returns None without advancing _direct_pair.
+        assert (
+            ctx_direct.try_direct_decode_qkv(
+                qkv_direct[:, :, :16],
+                norm_q_weight=attn_direct.norm_q.weight,
+                norm_k_weight=attn_direct.norm_k.weight,
+                rope_cos=dec_lay2.rope_cos,
+                rope_sin=dec_lay2.rope_sin,
+                cache=kv_direct,
+                num_heads=4,
+                head_dim=128,
+                eps=1e-6,
+            )
+            is None
+        )
+        assert sp_cpu_ws._direct_pair == 0
+        seen_slots: list[dit_ipc.SpDirectSlot] = []
+        q_stub = torch.zeros((1, 2, 2 * s_loc2, 128), dtype=torch.bfloat16)
+        kv_stub = torch.zeros((1, 2, pref2 + 2 * s_loc2, 128), dtype=torch.bfloat16)
+        out_stub = torch.ones((1, s_loc2, 4 * 128), dtype=torch.bfloat16)
+
+        def _fake_qkv(*_a: Any, slot: dit_ipc.SpDirectSlot, **_kw: Any) -> tuple[torch.Tensor, ...]:
+            seen_slots.append(slot)
+            return q_stub, kv_stub, kv_stub
+
+        def _fake_out(ho: torch.Tensor, *, slot: dit_ipc.SpDirectSlot, num_heads: int, head_dim: int) -> torch.Tensor:
+            assert slot is seen_slots[-1] and ho.shape == q_stub.shape and (num_heads, head_dim) == (4, 128)
+            return out_stub
+
+        with (
+            patch.object(sp_cpu_ws, "direct_push_qkv", side_effect=_fake_qkv),
+            patch.object(sp_cpu_ws, "direct_push_attn_out", side_effect=_fake_out),
+        ):
+            res_direct = attn_direct._attention_from_qkv(
+                qkv_direct, dec_lay2, cache=kv_direct, decode=True, sp=ctx_direct
+            )
+            assert res_direct is out_stub and len(seen_slots) == 1 and sp_cpu_ws._direct_pair == 1
+            with pytest.raises(ValueError, match="does not belong"):
+                ctx_other.finish_direct_decode_attn_out(
+                    q_stub,
+                    transformer_mod._SpDirectDecodeExchange(
+                        slot=seen_slots[0], num_heads=4, head_dim=128, workspace=sp_cpu_ws
+                    ),
+                )
+        # h_loc==1 with non-8-multiple stride(1) must not trigger unnecessary contiguous copy.
+        sl_h1 = sp_cpu_ws.next_sp_direct_slot(h_loc=1, s_loc=s_loc2, prefix=pref2)
+        h1_out = torch.empty_strided((1, 1, 2 * s_loc2, 128), (2 * s_loc2 * 128, 1, 128, 1), dtype=torch.bfloat16)
+        with (
+            patch.object(torch.ops.xllm_ops, "dit_sp_direct_push_attn_out", create=True) as push_op,
+            patch.object(torch.ops.xllm_ops, "dit_ipc_buffer_view", return_value=out_stub, create=True),
+        ):
+            assert sp_cpu_ws.direct_push_attn_out(h1_out, slot=sl_h1, num_heads=2, head_dim=128) is out_stub
+            assert push_op.call_args.args[0] is h1_out
+    # Unready PrefixKVCache rejected by forward_decode_cfg_pair / sharded_io without mutating bind state.
+    tiny_tf = QwenImage21Transformer2DModel(
+        QwenImage21TransformerConfig.from_dict(_TINY_TRANSFORMER), dtype=torch.bfloat16, device=cpu
+    )
+    tiny_lay = tiny_tf.prepare_layout(z5, None, [(1, 2, 2)], cpu, allow_piecewise=True, sp_size=2)
+    tiny_sp = UlyssesContext(tiny_lay, group_name="dit_sp", rank=0, size=2, ipc=None)
+    unready_pos, unready_neg = PrefixKVCache(tiny_tf.config.num_layers), PrefixKVCache(tiny_tf.config.num_layers)
+    tiny_enc = torch.zeros((1, 5, tiny_tf.config.context_in_dim), dtype=torch.bfloat16)
+    tiny_lat = torch.zeros((1, 4, tiny_tf.config.in_channels), dtype=torch.bfloat16)
+    tiny_t = torch.tensor([0.5], dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="ready"):
+        tiny_tf.forward_decode_cfg_pair(
+            tiny_lat, tiny_enc, tiny_enc, tiny_t, tiny_lay, tiny_lay, pos_cache=unready_pos, neg_cache=unready_neg
+        )
+    assert unready_pos._source_identity is None and unready_neg._source_identity is None
+    with pytest.raises(ValueError, match="sharded_io"):
+        tiny_tf(
+            tiny_lat[:, : tiny_sp.layout.shard_tokens],
+            tiny_enc,
+            tiny_t,
+            tiny_lay,
+            cache=unready_pos,
+            sp=tiny_sp,
+            sharded_io=True,
+        )
+    assert unready_pos._source_identity is None
+
+    # F9: close() remains retryable if synchronize() throws, then frees everything on retry.
+    sync_calls = [0]
+
+    def _flaky_sync(_d: Any) -> None:
+        sync_calls[0] += 1
+        if sync_calls[0] == 1:
+            raise RuntimeError("sync fail")
+
+    fake_musa = SimpleNamespace(device=lambda d: nullcontext(), synchronize=_flaky_sync)
+    monkeypatch.setattr(dit_ipc.torch, "musa", fake_musa, raising=False)
+    monkeypatch.setattr(dit_ipc, "_WORKSPACES", {key: (object(), sp_ws)})
+    with pytest.raises(RuntimeError, match="sync fail"):
+        sp_ws.close()
+    assert not sp_ws._closed and key in dit_ipc._WORKSPACES and int(sp_ws.peer_staging[0]) != 0
+    sp_ws.close()
+    assert sp_ws._closed and key not in dit_ipc._WORKSPACES
+    assert int(sp_ws.peer_staging[0]) == 0 and int(sp_ws.peer_signals[0]) == 0
+    assert closed_handles == [0x2000] and freed_ptrs == [0x1000]
+    sp_ws.close()  # Idempotent repeat close after cross-inference_mode teardown.
+    assert closed_handles == [0x2000] and freed_ptrs == [0x1000]
+    with pytest.raises(RuntimeError, match="closed"):
+        sp_ws.next_sp_direct_slot(h_loc=4, s_loc=2048, prefix=128)
+
+    # P1: normal close() must confirm all peers closed imported handles before any owner frees backing memory.
+    import threading
+    import time
+
+    fake_musa.synchronize = lambda _d: None
+    monkeypatch.setattr(dit_ipc.dist, "is_initialized", lambda: True)
+
+    def _run_coordinated_close(peer_close_ok: bool) -> None:
+        barrier = threading.Barrier(2)
+        flags_lock = threading.Lock()
+        rank_flags: list[bool] = []
+        timings: dict[str, float] = {}
+        freed_by_rank: dict[int, list[int]] = {0: [], 1: []}
+        thread_errors: list[BaseException] = []
+
+        def _coordinated_ok(ok: bool, _g: Any, _d: Any) -> bool:
+            with flags_lock:
+                rank_flags.append(ok)
+            barrier.wait(timeout=5.0)
+            return all(rank_flags)
+
+        def _make_close(rank_id: int) -> Any:
+            def _ch(_ptr: int) -> bool:
+                if rank_id == 1:
+                    time.sleep(0.05)
+                timings[f"close_done_{rank_id}"] = time.monotonic()
+                return peer_close_ok if rank_id == 1 else True
+
+            return _ch
+
+        def _make_free(rank_id: int) -> Any:
+            def _fr(ptr: int) -> None:
+                timings[f"free_start_{rank_id}"] = time.monotonic()
+                freed_by_rank[rank_id].append(ptr)
+
+            return _fr
+
+        def _close_rank(ws: Any) -> None:
+            try:
+                ws.close()
+            except BaseException as exc:  # noqa: BLE001
+                thread_errors.append(exc)
+
+        monkeypatch.setattr(dit_ipc, "_all_ranks_ok", _coordinated_ok)
+        wss = [
+            dit_ipc.DitIpcWorkspace(
+                role="cfg",
+                device=SimpleNamespace(type="musa", index=r),
+                rank=r,
+                world_size=2,
+                staging_bytes=1024,
+                peer_staging=dit_ipc._pad_rank_pointers([0x1000 + r]),
+                peer_signals=dit_ipc._pad_rank_pointers([0x2000 + r]),
+                direct_qkv_slot_bytes=0,
+                direct_out_slot_bytes=0,
+                cfg_slot_bytes=512,
+                sync_mode=0,
+                runtime=SimpleNamespace(close_handle=_make_close(r), free=_make_free(r)),
+                owned_pointers=[0x1000 + r],
+                opened_pointers=[0x3000 + r],
+                group=SimpleNamespace(rank=lambda rid=r: rid, size=lambda: 2),
+            )
+            for r in (0, 1)
+        ]
+        threads = [threading.Thread(target=_close_rank, args=(w,)) for w in wss]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5.0)
+            assert not th.is_alive()
+        assert not thread_errors
+        assert all(w._closed and int(w.peer_staging[0]) == 0 for w in wss)
+        if peer_close_ok:
+            assert freed_by_rank == {0: [0x1000], 1: [0x1001]}
+            assert timings["free_start_0"] >= timings["close_done_1"]
+            assert timings["free_start_1"] >= timings["close_done_0"]
+        else:
+            assert freed_by_rank == {0: [], 1: []}
+
+    for peer_close_ok in (True, False):
+        _run_coordinated_close(peer_close_ok)
+
+    # R7-I2 & R7-I3: unavailable/destroyed PG skips musaFree cleanly; peer-close False persists across retries.
+    for case_mode in ("pg_uninit", "subgroup_destroyed", "retry_after_peer_false"):
+        freed_case: list[int] = []
+        closed_case: list[int] = []
+        sync_count = [0]
+        ws_key = ("cfg", f"dit_{case_mode}", str(dev))
+        grp = (
+            Mock(spec=dit_ipc.dist.ProcessGroup)
+            if case_mode == "subgroup_destroyed"
+            else SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+        )
+        ws_c = dit_ipc.DitIpcWorkspace(
+            role="cfg",
+            device=dev,
+            rank=0,
+            world_size=2,
+            staging_bytes=1024,
+            peer_staging=dit_ipc._pad_rank_pointers([0x1000]),
+            peer_signals=dit_ipc._pad_rank_pointers([0x2000]),
+            direct_qkv_slot_bytes=0,
+            direct_out_slot_bytes=0,
+            cfg_slot_bytes=512,
+            sync_mode=0,
+            runtime=SimpleNamespace(
+                close_handle=lambda ptr, cl=closed_case: (cl.append(ptr), True)[1],
+                free=freed_case.append,
+            ),
+            owned_pointers=[0x1000],
+            opened_pointers=[0x3000],
+            cache_key=ws_key,
+            group=grp,
+        )
+        monkeypatch.setattr(dit_ipc, "_WORKSPACES", {ws_key: (grp, ws_c)})
+        if case_mode == "pg_uninit":
+            monkeypatch.setattr(dit_ipc.dist, "is_initialized", lambda: False)
+            ws_c.close()
+        elif case_mode == "subgroup_destroyed":
+            monkeypatch.setattr(dit_ipc.dist, "is_initialized", lambda: True)
+            monkeypatch.setattr(dit_ipc.dist, "get_backend", Mock(side_effect=ValueError("group destroyed")))
+            ws_c.close()
+        else:
+            monkeypatch.setattr(dit_ipc.dist, "is_initialized", lambda: True)
+            monkeypatch.setattr(
+                dit_ipc, "_all_ranks_ok", lambda ok, g, d, sc=sync_count: (sc.__setitem__(0, sc[0] + 1), False)[1]
+            )
+            with monkeypatch.context() as err_ctx:
+                err_ctx.setattr(dit_ipc.logger, "error", Mock(side_effect=RuntimeError("interrupted")))
+                with pytest.raises(RuntimeError, match="interrupted"):
+                    ws_c.close()
+            assert not ws_c._closed and freed_case == [] and sync_count == [1]
+            ws_c.close()
+            assert sync_count == [1]
+        assert ws_c._closed and freed_case == [] and closed_case == [0x3000]
+        assert int(ws_c.peer_staging[0]) == 0 and ws_key not in dit_ipc._WORKSPACES
+        ws_c.close()  # Idempotent.
+    monkeypatch.setattr(dit_ipc.dist, "is_initialized", lambda: True)
+
+    # Collective exception during normal close(): workspace becomes unusable and evicted immediately,
+    # owner buffer is not freed without peer confirmation, and close() remains safely retryable.
+    exc_freed: list[int] = []
+    exc_closed: list[int] = []
+    exc_grp = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    exc_key = ("sp", "dit_close_exc", str(dev))
+    exc_ws = dit_ipc.DitIpcWorkspace(
+        role="sp",
+        device=dev,
+        rank=0,
+        world_size=2,
+        staging_bytes=160 << 20,
+        peer_staging=dit_ipc._pad_rank_pointers([0x1000, 0x1100]),
+        peer_signals=dit_ipc._pad_rank_pointers([0x2000, 0x2100]),
+        direct_qkv_slot_bytes=60 << 20,
+        direct_out_slot_bytes=20 << 20,
+        cfg_slot_bytes=0,
+        sync_mode=0,
+        runtime=SimpleNamespace(
+            close_handle=lambda ptr: (exc_closed.append(ptr), True)[1],
+            free=exc_freed.append,
+        ),
+        owned_pointers=[0x1000],
+        opened_pointers=[0x3000],
+        cache_key=exc_key,
+        group=exc_grp,
+    )
+    monkeypatch.setattr(dit_ipc, "_WORKSPACES", {exc_key: (exc_grp, exc_ws)})
+    monkeypatch.setattr(dit_ipc.distributed, "named_group", lambda _name, _d: exc_grp)
+    monkeypatch.setattr(dit_ipc, "_all_ranks_ok", Mock(side_effect=RuntimeError("close sync timeout")))
+    with pytest.raises(RuntimeError, match="close sync timeout"):
+        exc_ws.close()
+    assert exc_ws._closing and not exc_ws._closed
+    assert exc_closed == [0x3000] and exc_freed == []
+    assert int(exc_ws.peer_staging[0]) == 0 and int(exc_ws.peer_signals[0]) == 0
+    assert exc_key not in dit_ipc._WORKSPACES
+    assert not exc_ws.can_direct_push_sp(
+        num_heads=32, head_dim=128, s_loc=64, prefix=16, dtype=torch.bfloat16, device=dev
+    )
+    with pytest.raises(RuntimeError, match="closing"):
+        exc_ws.next_sp_direct_slot(h_loc=16, s_loc=64, prefix=16)
+    with monkeypatch.context() as rebuild_ctx:
+        rebuild_ctx.setattr(dit_ipc, "_WORKSPACES", {exc_key: (exc_grp, exc_ws)})
+        rebuild_ctx.setattr(dit_ipc, "_build_dit_ipc_workspace", lambda **_kw: None)
+        assert dit_ipc.get_dit_ipc_workspace("dit_close_exc", dev, role="sp") is None
+    # Retrying close() once peer confirmation succeeds frees owned pointers without double-closing handles.
+    monkeypatch.setattr(dit_ipc, "_all_ranks_ok", lambda ok, _g, _d: ok)
+    exc_ws.close()
+    assert exc_ws._closed and exc_closed == [0x3000] and exc_freed == [0x1000]
+
+    # F7 + F9: pre-collective env/runtime failures coordinate via _all_ranks_ok; open-fail rollback syncs before free.
+    fake_musa.synchronize = lambda _d: None
+    nh = dit_ipc._read_node_id_hash()
+    meta = [nh + (0).to_bytes(4, "little") + bytes([0]), nh + (1).to_bytes(4, "little") + bytes([0])]
+    fake_g = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    monkeypatch.setattr(dit_ipc, "_has_dit_ipc_ops", lambda: True)
+    monkeypatch.setattr(torch.ops.xllm_ops, "dit_ipc_signal_size", lambda: 384, raising=False)
+
+    seen_flags: list[bool] = []
+    monkeypatch.setattr(dit_ipc, "_all_ranks_ok", lambda ok, g, d: (seen_flags.append(ok), ok)[1])
+    monkeypatch.setattr(dit_ipc.distributed, "named_group", lambda name, d: fake_g)
+    monkeypatch.setenv("XLLM_DIT_DISABLE_SP_IPC", "1")
+    assert dit_ipc.get_dit_ipc_workspace("dit_sp", dev, role="sp") is None
+    assert seen_flags == [False]
+    monkeypatch.delenv("XLLM_DIT_DISABLE_SP_IPC", raising=False)
+    seen_flags.clear()
+    monkeypatch.setattr(dit_ipc, "_MusaIpcRuntime", Mock(side_effect=OSError("no libmusart")))
+    assert dit_ipc._build_dit_ipc_workspace(role="cfg", group_name="dit_cfg", group=fake_g, device=dev) is None
+    assert seen_flags == [False]
+
+    for rb_mode in ("open_fail", "pre_exchange_exc", "post_exchange_exc", "rollback_sync_exc"):
+        events: list[tuple[str, Any]] = []
+        sync_idx = [0]
+
+        def _rb_all_ranks_ok(
+            ok: bool,
+            _g: Any,
+            _d: Any,
+            mode: str = rb_mode,
+            ev: list[tuple[str, Any]] = events,
+            si: list[int] = sync_idx,
+        ) -> bool:
+            si[0] += 1
+            ev.append(("sync", ok))
+            if mode == "pre_exchange_exc" and si[0] == 3:
+                raise RuntimeError("pre-exchange sync fail")
+            if mode == "post_exchange_exc" and si[0] == 4:
+                raise RuntimeError("post-exchange sync fail")
+            if mode == "rollback_sync_exc" and si[0] == 5:
+                raise RuntimeError("rollback sync fail")
+            return ok
+
+        monkeypatch.setattr(dit_ipc, "_all_ranks_ok", _rb_all_ranks_ok)
+        rt = SimpleNamespace(
+            can_access_peer=lambda d0, d1: d0 != d1,
+            allocate_zeroed=Mock(side_effect=[(0x1000, b"a" * 64), (0x2000, b"b" * 64)]),
+            open_handle=Mock(side_effect=[0x3000, None]),
+            close_handle=lambda ptr, ev=events: (ev.append(("close", ptr)), True)[1],
+            free=lambda ptr, ev=events: ev.append(("free", ptr)),
+        )
+        monkeypatch.setattr(dit_ipc, "_MusaIpcRuntime", lambda obj=rt: obj)
+        monkeypatch.setattr(dit_ipc, "_all_gather_bytes", Mock(side_effect=[meta, [b"x" * 128, b"y" * 128]]))
+        if rb_mode == "open_fail":
+            assert dit_ipc._build_dit_ipc_workspace(role="cfg", group_name="dit_cfg", group=fake_g, device=dev) is None
+            close_i = next(i for i, e in enumerate(events) if e == ("close", 0x3000))
+            rb_sync_i = next(i for i, e in enumerate(events) if i > close_i and e == ("sync", True))
+            free_is = [i for i, e in enumerate(events) if e[0] == "free"]
+            assert len(free_is) == 2 and all(fi > rb_sync_i for fi in free_is)
+        elif rb_mode == "pre_exchange_exc":
+            with pytest.raises(RuntimeError, match="pre-exchange sync fail"):
+                dit_ipc._build_dit_ipc_workspace(role="cfg", group_name="dit_cfg", group=fake_g, device=dev)
+            assert [e for e in events if e[0] != "sync"] == [("free", 0x2000), ("free", 0x1000)]
+        else:
+            pat = "post-exchange sync fail" if rb_mode == "post_exchange_exc" else "rollback sync fail"
+            with pytest.raises(RuntimeError, match=pat):
+                dit_ipc._build_dit_ipc_workspace(role="cfg", group_name="dit_cfg", group=fake_g, device=dev)
+            assert [e for e in events if e[0] == "close"] == [("close", 0x3000)]
+            assert [e for e in events if e[0] == "free"] == []

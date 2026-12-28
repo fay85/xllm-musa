@@ -18,6 +18,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kernels/musa/all_reduce_norm.h"
+#include "core/kernels/musa/dit_ipc.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/register/builtin.h"
 
@@ -71,6 +72,28 @@ void register_collectives_schemas(torch::Library& m) {
       "tp_ipc_all_gather_last_dim(Tensor buffer_ptrs_cpu, "
       "Tensor signal_ptrs_cpu, Tensor input, Tensor(a!) output, int rank, "
       "int world_size, int max_chunk_bytes) -> ()");
+  m.def("dit_ipc_signal_size() -> int");
+  m.def(
+      "dit_ipc_buffer_view(Tensor peer_pointers, int rank, int byte_offset, "
+      "int total_staging_bytes, int[] shape, Device device) -> Tensor");
+  m.def(
+      "dit_sp_direct_push_qkv(Tensor projected, Tensor q_norm_weight, "
+      "Tensor k_norm_weight, Tensor cosine, Tensor sine, Tensor k_prefix, "
+      "Tensor v_prefix, Tensor peer_staging, Tensor peer_signals, int rank, "
+      "int sp_size, int phase, int qkv_base_bytes, int k_rel_bytes, "
+      "int v_rel_bytes, int slot_bytes, int total_staging_bytes, int kv_len, "
+      "float eps, "
+      "int sync_mode=0) -> ()");
+  m.def(
+      "dit_sp_direct_push_attn_out(Tensor attn_out, Tensor peer_staging, "
+      "Tensor peer_signals, int rank, int sp_size, int phase, "
+      "int out_base_bytes, int slot_bytes, int total_staging_bytes, int "
+      "sync_mode=0) -> ()");
+  m.def(
+      "dit_cfg_ipc_combine_euler(Tensor sample, Tensor local_noise, "
+      "Tensor delta_sigma, float cfg_scale, Tensor peer_staging, "
+      "Tensor peer_signals, int rank, int slot_bytes, int total_staging_bytes) "
+      "-> Tensor");
 }
 
 void register_collectives_musa(torch::Library& m) {
@@ -86,6 +109,12 @@ void register_collectives_musa(torch::Library& m) {
          TORCH_FN(xllm::kernel::musa::tp_ipc_argmax_reduce));
   m.impl("tp_ipc_all_gather_last_dim",
          TORCH_FN(xllm::kernel::musa::tp_ipc_all_gather_last_dim));
+  m.impl("dit_sp_direct_push_qkv",
+         TORCH_FN(xllm::kernel::musa::dit_sp_direct_push_qkv));
+  m.impl("dit_sp_direct_push_attn_out",
+         TORCH_FN(xllm::kernel::musa::dit_sp_direct_push_attn_out));
+  m.impl("dit_cfg_ipc_combine_euler",
+         TORCH_FN(xllm::kernel::musa::dit_cfg_ipc_combine_euler));
 }
 
 void register_collectives_composite(torch::Library& m) {
@@ -93,6 +122,10 @@ void register_collectives_composite(torch::Library& m) {
          TORCH_FN(xllm::kernel::musa::tp_norm_staging_view));
   m.impl("tp_norm_signal_size",
          TORCH_FN(xllm::kernel::musa::tp_norm_signal_size));
+  m.impl("dit_ipc_signal_size",
+         TORCH_FN(xllm::kernel::musa::dit_ipc_signal_size));
+  m.impl("dit_ipc_buffer_view",
+         TORCH_FN(xllm::kernel::musa::dit_ipc_buffer_view));
 }
 
 }  // namespace xllm
