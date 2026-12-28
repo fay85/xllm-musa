@@ -502,7 +502,7 @@ class CustomAllreduce final {
   static constexpr int32_t kSmallArThreads = 64;
   static constexpr int32_t kPush1sMaxRows = 24;
   static constexpr int32_t kOnePassMinRows = 24;
-  static constexpr int32_t kMhcFusedMaxRows = 128;
+  static constexpr int32_t kMhcFusedMaxRows = 256;
   static constexpr int32_t kMhcFusedHidden = 5120;
 
   template <typename T>
@@ -1056,7 +1056,7 @@ class CustomAllreduce final {
         }
         return;
       }
-      if (M > mp_count_ && M <= std::min(3 * mp_count_, 128) &&
+      if (M > mp_count_ && M <= std::min(5 * mp_count_, 256) &&
           row_1pass_need <= (slot_stride_bytes >> 1)) {
         const int32_t g2r = std::min(mp_count_, M);
         w9w_fused_push2s_1pass_256_2row_mhc_kernel<<<static_cast<uint32_t>(g2r),
@@ -1109,7 +1109,7 @@ class CustomAllreduce final {
                                                           slot_id);
         return;
       }
-      if (push2s_half_need <= (slot_stride_bytes >> 1)) {
+      if (M <= 128 && push2s_half_need <= (slot_stride_bytes >> 1)) {
         w9g_fused_push2s_sb_mhc_kernel<256>
             <<<static_cast<uint32_t>(mp_count_), 256, 0, stream>>>(
                 ptrs,
@@ -1584,7 +1584,7 @@ class CustomAllreduce final {
         }
         return;
       }
-      if (M > mp_count_ && M <= std::min(3 * mp_count_, 128) &&
+      if (M > mp_count_ && M <= std::min(5 * mp_count_, 256) &&
           row_w4_1pass_need <= (slot_stride_bytes >> 1)) {
         const int32_t g2r = std::min(mp_count_, M);
         w9w_fused_push2s_1pass_256_2row_w4a8_combine_mhc_kernel<<<
@@ -1650,7 +1650,7 @@ class CustomAllreduce final {
                       slot_id);
         return;
       }
-      if (push2s_half_need <= (slot_stride_bytes >> 1)) {
+      if (M <= 128 && push2s_half_need <= (slot_stride_bytes >> 1)) {
         w9g_fused_push2s_sb_w4a8_combine_mhc_kernel<256>
             <<<static_cast<uint32_t>(mp_count_), 256, 0, stream>>>(
                 ptrs,

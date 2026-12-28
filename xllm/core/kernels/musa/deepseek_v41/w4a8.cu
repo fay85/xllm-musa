@@ -2821,8 +2821,8 @@ void deepseek_v41_w4a8_prewarm_ragged_const_scale(const torch::Device& device,
 
 void deepseek_v41_w4a8_prewarm_zero_ids(const torch::Device& device) {
   torch::DeviceGuard guard(device);
-  (void)w9z_cached_zero_ids(device, 128, 3);
-  (void)w9z_cached_zero_ids(device, 128, 6);
+  (void)w9z_cached_zero_ids(device, 256, 3);
+  (void)w9z_cached_zero_ids(device, 256, 6);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t>
@@ -2878,6 +2878,9 @@ deepseek_v41_w4a8_forward_raw_ragged_decode(const torch::Tensor& input,
         static_cast<float>(1.0 / input_scale));
     check_musa_kernel_launch("V4.1 MK W9Z fused prep+pack");
   } else if (expert_ids.numel() > 0 && expert_ids.numel() <= 1024 && e <= 64) {
+    // kMaxRoutes=1024 caps atomic/4-way prep at rows=170 for topk=6 (b=28);
+    // b=29..32 (rows=174..192) intentionally take the chunked prep branch
+    // below instead of falling back to padded MoE.
     static const bool use_atomic_prep =
         util::get_bool_env("XLLM_DSV41_RAGGED_PREP_ATOMIC", true);
     if (use_atomic_prep) {

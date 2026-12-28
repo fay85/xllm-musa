@@ -55,6 +55,15 @@ constexpr int64_t kMaxSharedBufferBytes = 128 * 1024 * 1024;
 constexpr int64_t kPingPongBufferStages = 2;
 constexpr int64_t kRankDataBufferBytes = 8 * 1024 * 1024;
 constexpr int64_t kMaxFusedSlotBytes = 2 * 1024 * 1024;
+// Fused AR+mHC kernels divide registered_bytes into two halves and four slots
+// per half (slot_stride = max_bytes / 8), and 1-pass / push2s require half a
+// slot (max_bytes / 16). Keep default 32 MiB aligned to 2 MiB (204 rows at
+// hidden=5120, bf16).
+static_assert(kMaxFusedSlotBytes == kDefaultSharedBufferBytes / 16);
+
+int64_t fused_mhc_slot_limit_bytes(int64_t max_size_bytes) {
+  return std::min(kMaxFusedSlotBytes, max_size_bytes / 16);
+}
 constexpr std::chrono::seconds kInitStoreTimeout{120};
 
 std::mutex g_custom_allreduce_instances_mutex;
@@ -657,6 +666,16 @@ dsv41_w4a8_combine_ar_mhc_custom(ProcessGroup* process_group,
                                                               eps);
 }
 
+int64_t dsv41_fused_mhc_max_rows_custom(ProcessGroup* process_group,
+                                        int64_t hidden_size) {
+  ProcessGroupImpl* musa_process_group =
+      dynamic_cast<ProcessGroupImpl*>(process_group);
+  if (musa_process_group == nullptr) {
+    return 0;
+  }
+  return musa_process_group->dsv41_fused_mhc_max_rows_custom(hidden_size);
+}
+
 bool dsv41_allgather_argmax_custom(ProcessGroup* process_group,
                                    torch::Tensor& packed_in,
                                    torch::Tensor& prev_out,
@@ -1025,6 +1044,24 @@ std::optional<torch::Tensor> Dsv41MusaCustomAllReduce::allreduce_tp(
   return output;
 }
 
+bool Dsv41MusaCustomAllReduce::can_use_fused_mhc() const {
+  return !disable_custom_ar_ && enabled_ && custom_ar_handle_ != 0 &&
+         fully_connected_ && max_size_bytes_ >= kMinSharedBufferBytes &&
+         (world_size_ == 2 || world_size_ == 4 || world_size_ == 8);
+}
+
+int64_t Dsv41MusaCustomAllReduce::fused_mhc_max_rows(
+    int64_t hidden_size) const {
+  if (!can_use_fused_mhc() || hidden_size <= 0 || hidden_size % 8 != 0) {
+    return 0;
+  }
+  const int64_t slot_limit = fused_mhc_slot_limit_bytes(max_size_bytes_);
+  if (hidden_size > slot_limit / 2) {
+    return 0;
+  }
+  return slot_limit / (hidden_size * 2);
+}
+
 std::optional<std::pair<torch::Tensor, torch::Tensor>>
 Dsv41MusaCustomAllReduce::allreduce_mhc_post_norm(
     torch::Tensor& input,
@@ -1035,9 +1072,7 @@ Dsv41MusaCustomAllReduce::allreduce_mhc_post_norm(
     const std::optional<torch::Tensor>& h_pre,
     const std::optional<torch::Tensor>& norm_w,
     double eps) {
-  if (disable_custom_ar_ || !enabled_ || custom_ar_handle_ == 0 ||
-      !fully_connected_ || max_size_bytes_ < kMinSharedBufferBytes ||
-      (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
+  if (!can_use_fused_mhc()) {
     return std::nullopt;
   }
   if (!input.defined() || input.device() != device_ ||
@@ -1047,9 +1082,7 @@ Dsv41MusaCustomAllReduce::allreduce_mhc_post_norm(
   }
   const int64_t rows = input.size(0);
   const int64_t hidden = input.size(1);
-  const int64_t input_bytes = rows * hidden * 2;
-  const int64_t slot_limit = std::min(kMaxFusedSlotBytes, max_size_bytes_ / 8);
-  if (rows <= 0 || hidden % 8 != 0 || input_bytes > slot_limit) {
+  if (rows <= 0 || rows > fused_mhc_max_rows(hidden)) {
     return std::nullopt;
   }
   torch::Tensor empty_bf16 = input.narrow(/*dim=*/0, /*start=*/0, /*length=*/0);
@@ -1098,15 +1131,12 @@ Dsv41MusaCustomAllReduce::w4a8_combine_ar_mhc(
     const std::optional<torch::Tensor>& h_pre,
     const std::optional<torch::Tensor>& norm_w,
     double eps) {
-  if (disable_custom_ar_ || !enabled_ || custom_ar_handle_ == 0 ||
-      !fully_connected_ || max_size_bytes_ < kMinSharedBufferBytes ||
-      (world_size_ != 2 && world_size_ != 4 && world_size_ != 8)) {
+  if (!can_use_fused_mhc()) {
     return std::nullopt;
   }
   const int64_t rows = expert_ids.size(0);
   const int64_t hidden = expert_output.size(2);
-  const int64_t slot_limit = std::min(kMaxFusedSlotBytes, max_size_bytes_ / 8);
-  if (rows <= 0 || hidden % 8 != 0 || rows * hidden * 2 > slot_limit ||
+  if (rows <= 0 || rows > fused_mhc_max_rows(hidden) ||
       expert_output.scalar_type() != torch::kBFloat16 ||
       expert_ids.size(1) > 16) {
     return std::nullopt;

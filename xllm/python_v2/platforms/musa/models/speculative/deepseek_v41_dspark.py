@@ -36,7 +36,7 @@ from xllm.python_v2.platforms.musa.models.deepseek_v41 import (
     build_rope_table,
     mhc_meta_overlap_context,
 )
-from xllm.python_v2.platforms.musa.models.deepseek_v41_config import as_bool
+from xllm.python_v2.platforms.musa.models.deepseek_v41_config import MAX_FUSED_MHC_ROWS, as_bool
 from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, RowParallelLinear
@@ -54,7 +54,7 @@ _BLOCK_SCALE = 32
 _DRAFT_GRAPH_TABLE_COLS = 322
 _DRAFT_GRAPH_LONG_TABLE_COLS = 1280
 _DRAFT_GRAPH_MAX_BATCH = 32
-_WCTX_LOCAL_CAP_LIMIT = 96
+_WCTX_LOCAL_CAP_LIMIT = 256
 _LOGGED_DRAFT_MARKERS: set[str] = set()
 
 
@@ -302,7 +302,7 @@ class _DsparkAttention(nn.Module):
             and self._qkv_weight is not None
             and hidden.device.type == "musa"
             and hidden.dtype == torch.bfloat16
-            and 0 < hidden.size(0) <= 128
+            and 0 < hidden.size(0) <= 256
             and rope.dtype == torch.float32
             and rope.size(1) <= 64
             and hasattr(torch.ops.xllm_ops, "deepseek_v41_rope_tail64_inplace")
@@ -443,6 +443,7 @@ class _DraftLayer(nn.Module):
             and cfg.tp_size == 8
             and cfg.ep_size == 8
         )
+        self._fused_ar_max_m = MAX_FUSED_MHC_ROWS
         self._fuse_pre_norm = device.type == "musa"
         self._mhc_meta_overlap = device.type == "musa"
 
@@ -469,7 +470,7 @@ class _DraftLayer(nn.Module):
         next_norm_spec: tuple[torch.Tensor, float] | None = None,
         allow_fused: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        use_fused = allow_fused and self._fused_ar_mhc and hidden.size(0) <= 128
+        use_fused = allow_fused and self._fused_ar_mhc and hidden.size(0) <= self._fused_ar_max_m
         attn_meta_join: tuple[object, object] | None = None
         if use_fused and self._mhc_meta_overlap and hidden.device.type == "musa":
             main_stream = torch.musa.current_stream(hidden.device)
@@ -636,18 +637,9 @@ class _DraftTreeGraphEntry:
 
 
 def _wctx_bucket_rows(rows: int, max_rows: int) -> int:
-    if rows <= 6:
-        return min(6, max_rows)
-    if rows <= 12:
-        return min(12, max_rows)
-    if rows <= 24:
-        return min(24, max_rows)
-    if rows <= 48:
-        return min(48, max_rows)
-    if rows <= 64:
-        return min(64, max_rows)
-    if rows <= 96:
-        return min(96, max_rows)
+    for bucket in (6, 12, 24, 48, 64, 96, 128, 160, 192, 256):
+        if rows <= bucket:
+            return min(bucket, max_rows)
     return max_rows
 
 
@@ -711,7 +703,7 @@ class DeepseekV41DsparkModel(nn.Module):
         self._w5t_tp8_wctx = device.type == "musa" and cfg.tp_size == 8
         self._w5u_wmma_wctx = device.type == "musa"
         self._wctx_graph_enabled = device.type == "musa" and enable_wctx_graph
-        self._wctx_graph_max_rows = 128
+        self._wctx_graph_max_rows = 256
         self._w6t_fast_wctx_stage = device.type == "musa"
         self._original_attn_qdq = True
 

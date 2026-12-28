@@ -24,7 +24,7 @@ static int w9t_ob_bf16_run(const void* A,
                            int N,
                            int K,
                            void* stream_v) {
-  if (M <= 0 || M > 128 || (N % 128) != 0 || (K % 64) != 0) return -1;
+  if (M <= 0 || M > 256 || (N % 128) != 0 || (K % 64) != 0) return -1;
   auto s = reinterpret_cast<musaStream_t>(stream_v);
   if (M <= 16)
     launch_dense<16, 128, 4, false>(A, W, out, M, N, K, 1, s);

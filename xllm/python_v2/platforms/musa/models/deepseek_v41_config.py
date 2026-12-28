@@ -25,6 +25,7 @@ import torch
 from scripts.logger import logger
 
 BLOCK_SCALE = 32
+MAX_FUSED_MHC_ROWS = 256
 
 # Fields a released DSV4.1 checkpoint always carries. They are listed so a
 # config that omits one fails loudly instead of inheriting a plausible default.
@@ -318,6 +319,7 @@ def merge_text_config(config: Mapping[str, object]) -> dict[str, object]:
 __all__ = [
     "BLOCK_SCALE",
     "DeepseekV41Config",
+    "MAX_FUSED_MHC_ROWS",
     "as_bool",
     "build_rope_table",
     "merge_text_config",

@@ -60,6 +60,7 @@ from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
     BLOCK_SCALE as BLOCK_SCALE,
 )
 from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
+    MAX_FUSED_MHC_ROWS,
     DeepseekV41Config,
     default_sqmma_max_m,
     merge_text_config,
@@ -281,7 +282,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and cfg.tp_size == 8
             and cfg.ep_size == 8
         )
-        self._fused_ar_max_m = 128
+        self._fused_ar_max_m = MAX_FUSED_MHC_ROWS
         self._cross_layer_norm = self._use_fused_ar_mhc
         self._mhc_meta_overlap = device.type == "musa"
 

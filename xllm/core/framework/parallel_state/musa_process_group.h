@@ -192,6 +192,13 @@ class ProcessGroupImpl : public ProcessGroup {
     return std::nullopt;
   }
 
+  int64_t dsv41_fused_mhc_max_rows_custom(int64_t hidden_size) const {
+    if (dsv41_custom_all_reduce_) {
+      return dsv41_custom_all_reduce_->fused_mhc_max_rows(hidden_size);
+    }
+    return 0;
+  }
+
   bool dsv41_allgather_argmax_custom(torch::Tensor& packed_in,
                                      torch::Tensor& prev_out,
                                      torch::Tensor& tokens_out,

@@ -97,6 +97,12 @@ torch::Tensor v13_w5u_wmma_bf16_gemm(const torch::Tensor& input_bf16,
 // Negative settings select the parallel gate reduction by device capacity.
 int32_t v13_gate_split_k(int32_t requested, int32_t mp_count);
 
+// Dispatch boundary helpers shared by WMMA/AOT entrypoints and unit tests.
+int64_t deepseek_v41_wmma_gate_max_m(int32_t mp_count);
+bool deepseek_v41_is_aot_matrix_compatible(const torch::Tensor& input,
+                                           const torch::Tensor& weight,
+                                           int64_t alignment);
+
 std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
     const torch::Tensor& input_bf16,
     const torch::Tensor& weight_bf16,
@@ -413,6 +419,10 @@ torch::Tensor deepseek_v41_vit_bhsd_to_shd(const torch::Tensor& x_bhsd);
 // Sampling, penalty table, and sparse rejection verify kernels
 // (sampling.cu)
 // Fused non-greedy TP-sharded penalty + temperature + exact local top-K.
+bool deepseek_v41_local_penalty_topk_uses_radix256(int64_t m,
+                                                   int64_t v_local,
+                                                   int64_t k_out);
+
 torch::Tensor deepseek_v41_local_penalty_topk_bf16(
     const torch::Tensor& local_logits,
     int64_t vocab_offset,

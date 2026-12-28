@@ -71,7 +71,7 @@ if TYPE_CHECKING:
 _MATE_QUERY_TILE = 512
 _SCORE_TILE_BYTES = 32 * 1024 * 1024
 _PREFILL_MAX_ROWS = 16384
-_DECODE_MAX_ROWS = 128
+_DECODE_MAX_ROWS = 256
 _LOGGED_ATTN_MARKERS: set[str] = set()
 
 
@@ -523,7 +523,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             )
             self.index_weights_proj = nn.Linear(hidden, cfg.index_n_heads, bias=False, dtype=dtype, device=device)
             self._index_head_gemv = True
-            self._index_head_wmma_limit = 128
+            self._index_head_wmma_limit = 256
             self._use_paged_sqmma_decode = True
             self._paged_idx_offsets: dict[tuple[int, torch.device], torch.Tensor] = {}
         if self.owns_compressor:
@@ -778,7 +778,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         if state.is_spec_verify:
             return (
                 self._skip_verify_qdq
-                and 0 < rows <= 128
+                and 0 < rows <= 256
                 and self.n_heads == 64
                 and self.n_groups == 8
                 and self._verify_output_weight is not None
@@ -804,7 +804,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         query = self._project_query(projected_input, verify=verify)
         # The native indexer skips block32 quantization based on the local
         # row count, including small prefill shards. Attention still uses QDQ.
-        if self._skip_verify_qdq and normalized.size(0) <= 128:
+        if self._skip_verify_qdq and normalized.size(0) <= 256:
             return query, normalized
         return query, projected_input
 

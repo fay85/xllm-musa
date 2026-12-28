@@ -340,7 +340,7 @@ static int w9q_qb_rope_m16_run(const void* A,
                                int rope_cols,
                                int table_rows,
                                void* stream_v) {
-  if (M <= 0 || M > 128 || (N % 64) != 0 || (K % 64) != 0 || rope_cols < 0 ||
+  if (M <= 0 || M > 256 || (N % 64) != 0 || (K % 64) != 0 || rope_cols < 0 ||
       rope_cols > 64 || (rope_cols & 1) != 0 ||
       (rope_cols > 0 &&
        (table_rows <= 0 || pos == nullptr || rope == nullptr))) {
@@ -348,7 +348,7 @@ static int w9q_qb_rope_m16_run(const void* A,
   }
   musaStream_t stream = reinterpret_cast<musaStream_t>(stream_v);
   // Optimal BM per measured bench: M<=16->16, M<=32->32, M<=64->64, M<=96->32
-  // (192 CTAs!), M<=128->64 (128 CTAs!)
+  // (192 CTAs!), M<=256->64 (grid.y tiles rows).
   if (pos_is_i32) {
     if (M <= 16)
       launch_qb<16, 5, int32_t>(

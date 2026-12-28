@@ -367,7 +367,7 @@ static int w9q_gate_bf16_sk10_run(const void* A,
                                   int normalize,
                                   float scale,
                                   void* stream_v) {
-  if (M <= 0 || M > 128 || K != 5120 ||
+  if (M <= 0 || M > 256 || K != 5120 ||
       !((N == 384 && topk == 6) || (N == 128 && topk == 3))) {
     return -1;
   }
@@ -486,7 +486,7 @@ void dsv41_bf16_sqmma_gate(ffi::TensorView a,
   check_tensor(out_w, a, kDLFloat, 32);
   check_tensor(out_i, a, kDLInt, 64);
   int64_t m = a.size(0), k = a.size(1), n = w.size(0);
-  TVM_FFI_ICHECK(m > 0 && m <= 128 && k == 5120 && w.size(1) == k);
+  TVM_FFI_ICHECK(m > 0 && m <= 256 && k == 5120 && w.size(1) == k);
   TVM_FFI_ICHECK((n == 384 && topk == 6) || (n == 128 && topk == 3));
   int64_t sk = n == 384 ? 10 : 20;
   TVM_FFI_ICHECK(part.numel() >= sk * m * n && bias.numel() >= n);

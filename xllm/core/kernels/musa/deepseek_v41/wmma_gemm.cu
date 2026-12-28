@@ -1286,14 +1286,13 @@ int32_t v13_gate_split_k(int32_t requested, int32_t mp_count) {
   return requested == -2 ? 9 : 8;
 }
 
-namespace {
-int64_t get_w9q_gate_max_m(const c10::Device& device) {
-  return get_musa_mp_count(device) >= kS5000FullMpCount ? 128 : 48;
+int64_t deepseek_v41_wmma_gate_max_m(int32_t mp_count) {
+  return mp_count >= kS5000FullMpCount ? 256 : 48;
 }
 
-bool is_aot_matrix_compatible(const torch::Tensor& input,
-                              const torch::Tensor& weight,
-                              int64_t alignment) {
+bool deepseek_v41_is_aot_matrix_compatible(const torch::Tensor& input,
+                                           const torch::Tensor& weight,
+                                           int64_t alignment) {
   if (!is_torch_device(input.device()) || input.dim() != 2 ||
       weight.dim() != 2 || input.scalar_type() != torch::kBFloat16 ||
       weight.scalar_type() != torch::kBFloat16 || !input.is_contiguous() ||
@@ -1303,8 +1302,13 @@ bool is_aot_matrix_compatible(const torch::Tensor& input,
   const int64_t m = input.size(0);
   const int64_t k = input.size(1);
   const int64_t n = weight.size(0);
-  return m > 0 && m <= 128 && k > 0 && k <= INT32_MAX && k % 64 == 0 && n > 0 &&
+  return m > 0 && m <= 256 && k > 0 && k <= INT32_MAX && k % 64 == 0 && n > 0 &&
          n % alignment == 0 && n <= INT32_MAX / m && weight.size(1) == k;
+}
+
+namespace {
+int64_t get_w9q_gate_max_m(const c10::Device& device) {
+  return deepseek_v41_wmma_gate_max_m(get_musa_mp_count(device));
 }
 
 bool is_aot_integer_tensor(const torch::Tensor& tensor,
@@ -1362,7 +1366,8 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6k_wmma_gate_topk6_vbias_bf16(
   const float fscale = static_cast<float>(scale);
 
   if (M > 0 && M <= get_w9q_gate_max_m(xc.device()) && K == 5120 && N == 384 &&
-      is_aot_matrix_compatible(xc, wc, 64) && is_aot_float_tensor(bc, xc, N) &&
+      deepseek_v41_is_aot_matrix_compatible(xc, wc, 64) &&
+      is_aot_float_tensor(bc, xc, N) &&
       (!has_vis || (is_aot_float_tensor(vbc, xc, N) &&
                     is_aot_integer_tensor(idc, xc, M))) &&
       w5u_is_mp31_device(xc.device()) &&
@@ -1535,7 +1540,8 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w6l_wmma_gate_topk3_vbias_bf16(
   const torch::Tensor idc_q =
       has_vis_q ? input_ids.contiguous() : torch::Tensor{};
   if (M > 0 && M <= get_w9q_gate_max_m(xc.device()) && K == 5120 && N == 128 &&
-      is_aot_matrix_compatible(xc, wc, 64) && is_aot_float_tensor(bc, xc, N) &&
+      deepseek_v41_is_aot_matrix_compatible(xc, wc, 64) &&
+      is_aot_float_tensor(bc, xc, N) &&
       (!has_vis_q || (is_aot_float_tensor(vbc_q, xc, N) &&
                       is_aot_integer_tensor(idc_q, xc, M))) &&
       w5u_is_mp31_device(xc.device()) &&
@@ -1821,7 +1827,7 @@ torch::Tensor v13_w9q_sqmma_qb_rope_m16(const torch::Tensor& qr_bf16,
   const int64_t M = qrc.size(0);
   const int64_t N = wc.size(0);
   torch::DeviceGuard guard(qrc.device());
-  if (N == 4096 && is_aot_matrix_compatible(qrc, wc, 64) &&
+  if (N == 4096 && deepseek_v41_is_aot_matrix_compatible(qrc, wc, 64) &&
       is_aot_integer_tensor(posc, qrc, M) && tblc.dim() == 2 &&
       is_aot_float_tensor(tblc, qrc, 0) && tblc.size(0) > 0 &&
       tblc.size(0) <= INT32_MAX && tblc.size(1) <= 64 &&
@@ -1850,7 +1856,7 @@ torch::Tensor v13_w9s_sqmma_idx_qb_bf16(const torch::Tensor& qr_bf16,
   const int64_t M = qrc.size(0);
   const int64_t N = wc.size(0);
   torch::DeviceGuard guard(qrc.device());
-  if (M <= 16 && is_aot_matrix_compatible(qrc, wc, 64) &&
+  if (M <= 16 && deepseek_v41_is_aot_matrix_compatible(qrc, wc, 64) &&
       w5u_is_mp31_device(qrc.device()) &&
       is_musa_operator_built(aot::kDsv41Bf16SqmmaQbRopeUri)) {
     torch::Tensor out = torch::empty({M, N}, qrc.options());
@@ -1886,13 +1892,14 @@ std::tuple<torch::Tensor, torch::Tensor> v13_w9t_sqmma_qkva_norm_rope_bf16(
   const int64_t N = wc.size(0);
   const int64_t kv_dim = N - q_dim;
   torch::DeviceGuard guard(xc.device());
-  if (is_aot_matrix_compatible(xc, wc, 64) && q_dim > 0 && q_dim <= 1280 &&
-      kv_dim > 0 && kv_dim <= 1280 && wqc.scalar_type() == torch::kBFloat16 &&
-      wqc.is_contiguous() && wqc.device() == xc.device() &&
-      wqc.numel() >= q_dim && wkvc.scalar_type() == torch::kBFloat16 &&
-      wkvc.is_contiguous() && wkvc.device() == xc.device() &&
-      wkvc.numel() >= kv_dim && is_aot_integer_tensor(posc, xc, M) &&
-      tblc.dim() == 2 && is_aot_float_tensor(tblc, xc, 0) && tblc.size(0) > 0 &&
+  if (deepseek_v41_is_aot_matrix_compatible(xc, wc, 64) && q_dim > 0 &&
+      q_dim <= 1280 && kv_dim > 0 && kv_dim <= 1280 &&
+      wqc.scalar_type() == torch::kBFloat16 && wqc.is_contiguous() &&
+      wqc.device() == xc.device() && wqc.numel() >= q_dim &&
+      wkvc.scalar_type() == torch::kBFloat16 && wkvc.is_contiguous() &&
+      wkvc.device() == xc.device() && wkvc.numel() >= kv_dim &&
+      is_aot_integer_tensor(posc, xc, M) && tblc.dim() == 2 &&
+      is_aot_float_tensor(tblc, xc, 0) && tblc.size(0) > 0 &&
       tblc.size(0) <= INT32_MAX && tblc.size(1) <= 64 &&
       tblc.size(1) <= kv_dim && tblc.size(1) % 2 == 0 &&
       w5u_is_mp31_device(xc.device()) &&
@@ -1929,7 +1936,8 @@ torch::Tensor v13_w9t_sqmma_woa_bf16(const torch::Tensor& val_bf16,
   const int64_t M = vc.size(0);
   const int64_t N = wc.size(0);
   torch::DeviceGuard guard(vc.device());
-  if (is_aot_matrix_compatible(vc, wc, 64) && w5u_is_mp31_device(vc.device()) &&
+  if (deepseek_v41_is_aot_matrix_compatible(vc, wc, 64) &&
+      w5u_is_mp31_device(vc.device()) &&
       is_musa_operator_built(aot::kDsv41Bf16SqmmaWoaUri)) {
     torch::Tensor out = torch::empty({M, N}, vc.options());
     const int64_t sk = (M <= 32) ? 4 : ((M <= 96) ? 2 : 1);
@@ -1956,7 +1964,7 @@ torch::Tensor v13_w9t_sqmma_ob_bf16(const torch::Tensor& low_bf16,
   const int64_t M = lc.size(0);
   const int64_t N = wc.size(0);
   torch::DeviceGuard guard(lc.device());
-  if (is_aot_matrix_compatible(lc, wc, 128) &&
+  if (deepseek_v41_is_aot_matrix_compatible(lc, wc, 128) &&
       w5u_is_mp31_device(lc.device()) &&
       is_musa_operator_built(aot::kDsv41Bf16SqmmaObUri)) {
     torch::Tensor out = torch::empty({M, N}, lc.options());

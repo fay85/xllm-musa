@@ -125,7 +125,7 @@ static int w9t_qkva_norm_rope_bf16_run(const void* X,
                                        float eps,
                                        void* stream_v) {
   const int N = q_dim + kv_dim;
-  if (M <= 0 || M > 128 || q_dim > 1280 || kv_dim > 1280 || (N % 64) != 0 ||
+  if (M <= 0 || M > 256 || q_dim > 1280 || kv_dim > 1280 || (N % 64) != 0 ||
       (K % 64) != 0)
     return -1;
   auto s = reinterpret_cast<musaStream_t>(stream_v);
@@ -200,7 +200,7 @@ void dsv41_bf16_sqmma_qkva_norm_rope(ffi::TensorView x,
   check_integer(pos, x);
   int64_t m = x.size(0), k = x.size(1), n = w_qkva.size(0), kv = n - q_dim,
           rotary = rope.size(1), rows = rope.size(0);
-  TVM_FFI_ICHECK(m > 0 && m <= 128 && k > 0 && k <= INT32_MAX && k % 64 == 0 &&
+  TVM_FFI_ICHECK(m > 0 && m <= 256 && k > 0 && k <= INT32_MAX && k % 64 == 0 &&
                  w_qkva.size(1) == k);
   TVM_FFI_ICHECK(q_dim > 0 && q_dim <= 1280 && kv > 0 && kv <= 1280 &&
                  n % 64 == 0);

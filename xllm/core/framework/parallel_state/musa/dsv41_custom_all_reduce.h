@@ -43,6 +43,11 @@ class Dsv41MusaCustomAllReduce final {
 
   bool enabled() const { return enabled_; }
 
+  // Returns the maximum row count supported by fused AR+mHC kernels for
+  // hidden_size under the active frozen custom AR policy and topology, or 0
+  // when fused AR+mHC is unavailable.
+  int64_t fused_mhc_max_rows(int64_t hidden_size) const;
+
   std::optional<torch::Tensor> allreduce(
       torch::Tensor& input,
       const std::optional<torch::Tensor>& output = std::nullopt);
@@ -86,6 +91,7 @@ class Dsv41MusaCustomAllReduce final {
   friend void finalize_dsv41_custom_allreduce_graphs();
 
  private:
+  bool can_use_fused_mhc() const;
   bool should_use(const torch::Tensor& input) const;
   std::optional<torch::Tensor> allreduce_in_slices(torch::Tensor& input);
   void init();
@@ -166,6 +172,9 @@ dsv41_w4a8_combine_ar_mhc_custom(ProcessGroup* process_group,
                                  const std::optional<torch::Tensor>& h_pre,
                                  const std::optional<torch::Tensor>& norm_w,
                                  double eps);
+
+int64_t dsv41_fused_mhc_max_rows_custom(ProcessGroup* process_group,
+                                        int64_t hidden_size);
 
 bool dsv41_allgather_argmax_custom(ProcessGroup* process_group,
                                    torch::Tensor& packed_in,

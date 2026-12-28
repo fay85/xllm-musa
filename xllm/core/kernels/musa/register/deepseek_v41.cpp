@@ -37,7 +37,7 @@ torch::Tensor ds_v41_engram_projection(const torch::Tensor& embedding,
                                        const torch::Tensor& weight,
                                        const torch::Tensor& scale) {
   CHECK(embedding.dim() == 2 && weight.dim() == 2 && embedding.size(0) > 0 &&
-        embedding.size(0) <= 128 && embedding.size(1) == 768 &&
+        embedding.size(0) <= 384 && embedding.size(1) == 768 &&
         weight.size(1) == 768 && weight.size(0) == 25600 &&
         scale.sizes() == torch::IntArrayRef({800, 24}))
       << "DSV4.1 TP8 Engram expects one 768-column block32 shard";
@@ -60,7 +60,7 @@ torch::Tensor ds_v41_index_projection(const torch::Tensor& hidden,
                                       bool use_gemv) {
   CHECK(hidden.dim() == 2 && weight.dim() == 2 &&
         hidden.size(1) == weight.size(1) && hidden.size(1) > 0 &&
-        hidden.size(0) > 0 && hidden.size(0) <= 128 && weight.size(0) > 0)
+        hidden.size(0) > 0 && hidden.size(0) <= 512 && weight.size(0) > 0)
       << "DSV4.1 index projection expects compatible small matrices";
   CHECK(hidden.device().type() == torch::kPrivateUse1 &&
         hidden.device() == weight.device() &&

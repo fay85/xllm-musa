@@ -49,7 +49,7 @@ static int w9t_woa_bf16_run(const void* A,
                             int N,
                             int K,
                             void* stream_v) {
-  if (M <= 0 || M > 128 || (N % 64) != 0 || (K % 64) != 0) return -1;
+  if (M <= 0 || M > 256 || (N % 64) != 0 || (K % 64) != 0) return -1;
   auto s = reinterpret_cast<musaStream_t>(stream_v);
   const int sk = (M <= 32) ? 4 : ((M <= 96) ? 2 : 1);
   if (sk == 1) {

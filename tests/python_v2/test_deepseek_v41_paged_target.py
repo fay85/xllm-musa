@@ -87,10 +87,10 @@ def test_small_prefill_preserves_normalized_index_query(monkeypatch: pytest.Monk
     layer._skip_verify_qdq = True
     layer._project_query = lambda value, verify: value
     monkeypatch.setattr(ops, "deepseek_v41_block32_qdq", lambda value: (value.round(),))
-    normalized = torch.full((129, 32), 0.25)
-    query, index = layer._prepare_queries(normalized[:128], verify=False)
-    torch.testing.assert_close(query, normalized[:128].round())
-    torch.testing.assert_close(index, normalized[:128])
+    normalized = torch.full((257, 32), 0.25)
+    query, index = layer._prepare_queries(normalized[:256], verify=False)
+    torch.testing.assert_close(query, normalized[:256].round())
+    torch.testing.assert_close(index, normalized[:256])
     _, wide = layer._prepare_queries(normalized, verify=False)
     torch.testing.assert_close(wide, normalized.round())
     layer._skip_verify_qdq = False
@@ -1811,13 +1811,25 @@ def test_p1p_engram_injection_uses_custom_ar_when_available(monkeypatch: pytest.
     assert calls == ["custom"]
     assert out is reduced_out
 
-    wide_raw = _FakeMusaTensor(torch.ones((129, 20), dtype=torch.bfloat16))
+    for rows in (144, 256):
+        boundary_raw = _FakeMusaTensor(torch.ones((rows, 20), dtype=torch.bfloat16))
+        monkeypatch.setattr(engram.ops, "deepseek_v41_engram_projection", lambda *_, r=boundary_raw: r, raising=False)
+        calls.clear()
+        boundary_out = inj(
+            torch.zeros((rows, 4, 4), dtype=torch.bfloat16),
+            torch.zeros((rows, 8), dtype=torch.bfloat16),
+            torch.ones((rows,), dtype=torch.bool),
+        )
+        assert calls == ["custom"]
+        assert boundary_out is reduced_out
+
+    wide_raw = _FakeMusaTensor(torch.ones((257, 20), dtype=torch.bfloat16))
     monkeypatch.setattr(engram.ops, "deepseek_v41_engram_projection", lambda *_: wide_raw, raising=False)
     calls.clear()
     wide_out = inj(
-        torch.zeros((129, 4, 4), dtype=torch.bfloat16),
-        torch.zeros((129, 8), dtype=torch.bfloat16),
-        torch.ones((129,), dtype=torch.bool),
+        torch.zeros((257, 4, 4), dtype=torch.bfloat16),
+        torch.zeros((257, 8), dtype=torch.bfloat16),
+        torch.ones((257,), dtype=torch.bool),
     )
     assert calls == ["mccl"]
     assert wide_out is wide_raw
@@ -2453,6 +2465,242 @@ def test_decode_fp8_lm_head_and_attention_guards(monkeypatch: pytest.MonkeyPatch
     )
     assert attn_nonrep._decode_fp8_dense is False
     assert any("XLLM_DSV41_DECODE_FP8_DENSE" in w for w in warnings)
+
+
+def test_dsv41_rows_129_to_144_cap256_gates(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa.models import deepseek_v41_attention as attn_mod
+    from xllm.python_v2.platforms.musa.models import deepseek_v41_config as cfg_mod
+    from xllm.python_v2.platforms.musa.models import deepseek_v41_moe as moe_mod
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_attention import DeepseekV41Attention
+    from xllm.python_v2.platforms.musa.models.deepseek_v41_moe import DeepseekV41MoE
+    from xllm.python_v2.platforms.musa.models.speculative import deepseek_v41_dspark as dspark_mod
+
+    assert attn_mod._DECODE_MAX_ROWS == 256
+    assert dspark_mod._WCTX_LOCAL_CAP_LIMIT == 256
+    assert dspark_mod._wctx_bucket_rows(132, 256) == 160
+    assert dspark_mod._wctx_bucket_rows(144, 256) == 160
+    assert dspark_mod._wctx_bucket_rows(192, 256) == 192
+    assert dspark_mod._wctx_bucket_rows(256, 256) == 256
+
+    attn = DeepseekV41Attention.__new__(DeepseekV41Attention)
+    attn._skip_verify_qdq = True
+    attn._q_proj_fp8_t = None
+    attn.n_heads = 64
+    attn.n_groups = 8
+    attn._verify_output_weight = torch.zeros(1, 1)
+    attn._verify_library = "fake.so"
+    step = SimpleNamespace(is_spec_verify=True)
+    for rows in (128, 132, 144, 192, 256):
+        assert attn._use_tp8_projection(step, rows) is True
+    assert attn._use_tp8_projection(step, 257) is False
+
+    # F7: verify=False (no FP8 q_proj) exercises _skip_verify_qdq's <=256 gate;
+    # verify=True unconditionally sets skip_q=True and would be vacuous.
+    qdq_calls: list[int] = []
+
+    def fake_qdq(value: torch.Tensor) -> tuple[torch.Tensor, None]:
+        qdq_calls.append(value.size(0))
+        return value.clone(), None
+
+    monkeypatch.setattr(attn_mod.ops, "deepseek_v41_block32_qdq", fake_qdq)
+    monkeypatch.setattr(attn, "_project_query", lambda x, verify: x)
+    for rows in (144, 256):
+        qdq_calls.clear()
+        q_in = torch.zeros(rows, 8, dtype=torch.bfloat16)
+        _, idx_in = attn._prepare_queries(q_in, verify=False)
+        assert idx_in is q_in
+        assert qdq_calls == [rows]
+    qdq_calls.clear()
+    q_over = torch.zeros(257, 8, dtype=torch.bfloat16)
+    _, idx_over = attn._prepare_queries(q_over, verify=False)
+    assert idx_over is not q_over
+    assert qdq_calls == [257]
+
+    # F8: construct DeepseekV41MoE via __init__ (not __new__) to cover :218/:223.
+    monkeypatch.delenv("XLLM_MUSA_CUSTOM_AR_MAX_BYTES", raising=False)
+    tiny_cfg = cfg_mod.DeepseekV41Config.from_dict({
+        "hidden_size": 5120,
+        "n_layers": 1,
+        "n_heads": 64,
+        "head_dim": 512,
+        "vocab_size": 128,
+        "n_routed_experts": 384,
+        "n_activated_experts": 6,
+        "moe_intermediate_size": 128,
+        "tp_size": 8,
+        "tp_rank": 0,
+        "ep_size": 8,
+        "ep_rank": 0,
+    })
+    moe = DeepseekV41MoE(tiny_cfg, layer_id=0, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert moe._w9z_decode_max_m == 256
+    assert moe._fused_w4a8_ar_max_m == cfg_mod.MAX_FUSED_MHC_ROWS
+    assert moe.experts_per_rank == 48
+
+    calls: list[str] = []
+
+    def fake_wmma(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append("wmma")
+        return torch.zeros(1), torch.zeros(1, dtype=torch.int64)
+
+    def fake_gate(*_args: object, **_kwargs: object) -> torch.Tensor:
+        calls.append("fallback")
+        return torch.zeros(1)
+
+    def fake_topk(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append("topk")
+        return torch.zeros(1), torch.zeros(1, dtype=torch.int64)
+
+    monkeypatch.setattr(moe_mod.ops, "deepseek_v41_gate_topk6_wmma", fake_wmma)
+    monkeypatch.setattr(moe_mod.ops, "deepseek_v4_gate_bf16_fp32", fake_gate)
+    monkeypatch.setattr(moe_mod.ops, "deepseek_v41_gate_topk", fake_topk)
+    for rows in (144, 256):
+        calls.clear()
+        moe._route(torch.zeros(rows, 5120, dtype=torch.bfloat16), torch.zeros(rows, dtype=torch.int64), 1)
+        assert calls == ["wmma"]
+    calls.clear()
+    moe._route(torch.zeros(257, 5120, dtype=torch.bfloat16), torch.zeros(257, dtype=torch.int64), 1)
+    assert calls == ["fallback", "topk"]
+
+    # F8: verify _forward_decode_raw hits w9z ragged for both G=48 and G=16 at
+    # 144/256 and falls back to _forward_padded_raw at 257.
+    class _FakeMusaHidden:
+        def __init__(self, rows: int, width: int = 16) -> None:
+            self.shape = (rows, width)
+            self.dtype = torch.bfloat16
+            self.device = SimpleNamespace(type="musa")
+
+        def contiguous(self) -> _FakeMusaHidden:
+            return self
+
+    raw_calls: list[str] = []
+    monkeypatch.setattr(
+        moe_mod.torch.ops,
+        "xllm_ops",
+        SimpleNamespace(deepseek_v41_w4a8_forward_raw_ragged_decode=object()),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        moe_mod.ops,
+        "deepseek_v41_w4a8_forward_raw_ragged_decode",
+        lambda *_a: (raw_calls.append("ragged") or (torch.zeros(1), torch.zeros(1), torch.zeros(1), 0)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        moe,
+        "_forward_padded_raw",
+        lambda *_a: (raw_calls.append("padded") or (torch.zeros(1), torch.zeros(1))),
+    )
+    moe._w9z_decode_ragged = True
+    moe._w9p_blk8 = True
+    moe._gate_up_input_scale = 0.25
+    moe._down_input_scale = 0.5
+    fake_eids = _FakeMusaHidden(1)
+    for experts_per_rank in (48, 16):
+        moe.experts_per_rank = experts_per_rank
+        for rows in (144, 256):
+            raw_calls.clear()
+            moe._forward_decode_raw(_FakeMusaHidden(rows), fake_eids)
+            assert raw_calls == ["ragged"]
+        raw_calls.clear()
+        moe._forward_decode_raw(_FakeMusaHidden(257), fake_eids)
+        assert raw_calls == ["padded"]
+
+
+def test_dsv41_fused_mhc_slot_limit_prevents_double_moe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa import deepseek_v41_verify_replay as replay_mod
+    from xllm.python_v2.platforms.musa.models import deepseek_v41_moe as moe_mod
+
+    queried_hidden: list[int] = []
+    assert replay_mod.fused_w4a8_combine_ar_mhc_max_rows(0) == 0
+
+    moe = moe_mod.DeepseekV41MoE.__new__(moe_mod.DeepseekV41MoE)
+    torch.nn.Module.__init__(moe)
+    moe._fused_w4a8_ar_mhc = True
+    moe._fused_w4a8_ar_max_m = 256
+    moe._shared_max_rows = 256
+    moe._shared_overlap = False
+    moe._shared_w13_local = torch.zeros(4, 16, dtype=torch.bfloat16)
+    moe._shared_w2_local = torch.zeros(16, 2, dtype=torch.bfloat16)
+    moe._gate_up_input_scale = 0.25
+    moe._down_input_scale = 0.5
+    moe_calls: list[str] = []
+    monkeypatch.setattr(moe, "_run_shared_tp8", lambda h: (moe_calls.append("shared") or h))
+    monkeypatch.setattr(
+        moe,
+        "_route",
+        lambda h, *_a: (moe_calls.append("route") or (torch.ones(h.size(0), 2), torch.zeros(h.size(0), 2, dtype=torch.int64))),
+    )
+    monkeypatch.setattr(
+        moe,
+        "_forward_decode_raw",
+        lambda *_a: (moe_calls.append("raw") or (torch.zeros(1), torch.zeros(1), torch.zeros(1), 0)),
+    )
+    monkeypatch.setattr(
+        moe_mod,
+        "fused_w4a8_combine_ar_mhc",
+        lambda *_a: (moe_calls.append("fuse") or (torch.zeros(1), None)),
+    )
+
+    def _call(rows: int) -> object:
+        return moe.forward_fused_mhc(
+            torch.zeros(rows, 5120, dtype=torch.bfloat16),
+            torch.zeros(rows, dtype=torch.int64),
+            -1,
+            torch.zeros(rows, 4, 5120, dtype=torch.bfloat16),
+            torch.zeros(rows, 4),
+            torch.zeros(rows, 4, 4),
+            None,
+            None,
+            1e-6,
+            is_spec_verify=True,
+        )
+
+    # Non-2D input fails closed before running MoE.
+    assert moe.forward_fused_mhc(
+        torch.zeros(1, 1, 5120, dtype=torch.bfloat16),
+        torch.zeros(1, dtype=torch.int64),
+        -1,
+        torch.zeros(1, 4, 5120, dtype=torch.bfloat16),
+        torch.zeros(1, 4),
+        torch.zeros(1, 4, 4),
+        None,
+        None,
+        1e-6,
+        is_spec_verify=True,
+    ) is None
+    assert moe_calls == []
+
+    # Missing module or missing either binding returns 0 and prevents MoE work.
+    for fake_mod in (
+        None,
+        SimpleNamespace(dsv41_w4a8_combine_ar_mhc=lambda *_a: None),
+        SimpleNamespace(dsv41_w4a8_combine_ar_mhc_max_rows=lambda _h: 204),
+    ):
+        monkeypatch.setitem(sys.modules, "xllm_runtime", fake_mod)
+        assert replay_mod.fused_w4a8_combine_ar_mhc_max_rows(5120) == 0
+        moe_calls.clear()
+        assert _call(16) is None
+        assert moe_calls == []
+
+    # Disabled custom AR / !fully_connected_ / topology mismatch reports 0.
+    for cap, overflow_rows, ok_rows in ((0, 1, None), (204, 205, 204), (102, 103, 102)):
+        monkeypatch.setitem(
+            sys.modules,
+            "xllm_runtime",
+            SimpleNamespace(
+                dsv41_w4a8_combine_ar_mhc=lambda *_a: None,
+                dsv41_w4a8_combine_ar_mhc_max_rows=lambda h, _c=cap: (queried_hidden.append(h) or _c),
+            ),
+        )
+        moe_calls.clear()
+        assert _call(overflow_rows) is None
+        assert moe_calls == []
+        if ok_rows is not None:
+            moe_calls.clear()
+            assert _call(ok_rows) is not None
+            assert moe_calls == ["route", "raw", "shared", "fuse"]
+    assert queried_hidden and all(h == 5120 for h in queried_hidden)
 
 
 def test_p2a_ipc_prefill_allgather_shard_tail_packed_and_embedding(monkeypatch: pytest.MonkeyPatch) -> None:

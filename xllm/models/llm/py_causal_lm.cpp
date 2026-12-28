@@ -1268,6 +1268,19 @@ PyCausalLM::dsv41_allreduce_mhc_post_norm(
                                               eps);
 }
 
+namespace {
+bool can_use_dsv41_w4a8_combine_ar_mhc(ProcessGroup* tp_group,
+                                       ProcessGroup* moe_ep_group,
+                                       int32_t dp_size,
+                                       int32_t cp_size,
+                                       int32_t moe_tp_size) {
+  return tp_group != nullptr && moe_ep_group != nullptr && dp_size == 1 &&
+         cp_size == 1 && moe_tp_size == 1 &&
+         moe_ep_group->world_size() == tp_group->world_size() &&
+         moe_ep_group->rank() == tp_group->rank();
+}
+}  // namespace
+
 std::optional<std::pair<torch::Tensor, torch::Tensor>>
 PyCausalLM::dsv41_w4a8_combine_ar_mhc(
     const torch::Tensor& expert_output,
@@ -1282,10 +1295,8 @@ PyCausalLM::dsv41_w4a8_combine_ar_mhc(
     const std::optional<torch::Tensor>& h_pre,
     const std::optional<torch::Tensor>& norm_w,
     double eps) {
-  if (tp_group_ == nullptr || moe_ep_group_ == nullptr || dp_size_ != 1 ||
-      cp_size_ != 1 || moe_tp_size_ != 1 ||
-      moe_ep_group_->world_size() != tp_group_->world_size() ||
-      moe_ep_group_->rank() != tp_group_->rank()) {
+  if (!can_use_dsv41_w4a8_combine_ar_mhc(
+          tp_group_, moe_ep_group_, dp_size_, cp_size_, moe_tp_size_)) {
     return std::nullopt;
   }
   return dsv41_w4a8_combine_ar_mhc_custom(tp_group_,
@@ -1301,6 +1312,15 @@ PyCausalLM::dsv41_w4a8_combine_ar_mhc(
                                           h_pre,
                                           norm_w,
                                           eps);
+}
+
+int64_t PyCausalLM::dsv41_w4a8_combine_ar_mhc_max_rows(
+    int64_t hidden_size) const {
+  if (!can_use_dsv41_w4a8_combine_ar_mhc(
+          tp_group_, moe_ep_group_, dp_size_, cp_size_, moe_tp_size_)) {
+    return 0;
+  }
+  return dsv41_fused_mhc_max_rows_custom(tp_group_, hidden_size);
 }
 
 bool PyCausalLM::dsv41_allgather_argmax(torch::Tensor& packed_in,

@@ -315,7 +315,7 @@ inline void check_matrix(ffi::TensorView a,
   check_tensor(a, a, kDLBfloat, 16);
   check_tensor(w, a, kDLBfloat, 16);
   check_tensor(out, a, kDLBfloat, 16);
-  TVM_FFI_ICHECK(a.size(0) > 0 && a.size(0) <= 128 && a.size(1) > 0 &&
+  TVM_FFI_ICHECK(a.size(0) > 0 && a.size(0) <= 256 && a.size(1) > 0 &&
                  a.size(1) % 64 == 0);
   TVM_FFI_ICHECK(w.size(0) > 0 && w.size(0) % alignment == 0 &&
                  w.size(1) == a.size(1));

@@ -685,7 +685,11 @@ def test_p02_fused_ar_mhc_and_cross_layer_norm_handoff(monkeypatch: pytest.Monke
     monkeypatch.setitem(
         sys.modules,
         "xllm_runtime",
-        SimpleNamespace(dsv41_allreduce_mhc_post_norm=fake_attn_fused, dsv41_w4a8_combine_ar_mhc=fake_moe_fused),
+        SimpleNamespace(
+            dsv41_allreduce_mhc_post_norm=fake_attn_fused,
+            dsv41_w4a8_combine_ar_mhc=fake_moe_fused,
+            dsv41_w4a8_combine_ar_mhc_max_rows=lambda _hidden: 128,
+        ),
     )
     moe = model.DeepseekV41MoE.__new__(model.DeepseekV41MoE)
     torch.nn.Module.__init__(moe)

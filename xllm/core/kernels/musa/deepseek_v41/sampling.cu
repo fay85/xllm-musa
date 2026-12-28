@@ -3387,6 +3387,13 @@ __global__ void sparse_tree_2b_rejection_verify_kernel(
 
 }  // namespace
 
+bool deepseek_v41_local_penalty_topk_uses_radix256(int64_t m,
+                                                   int64_t v_local,
+                                                   int64_t k_out) {
+  return v_local <= 16384 && v_local > k_out && k_out <= 64 && m >= 4 &&
+         m <= 256;
+}
+
 torch::Tensor deepseek_v41_local_penalty_topk_bf16(
     const torch::Tensor& local_logits,
     int64_t vocab_offset,
@@ -3466,8 +3473,7 @@ torch::Tensor deepseek_v41_local_penalty_topk_bf16(
   }
 
   const auto stream = current_musa_stream(local_logits.device());
-  if (V_local <= 16384 && V_local > k_out && k_out <= 64 && M >= 4 &&
-      M <= 128) {
+  if (deepseek_v41_local_penalty_topk_uses_radix256(M, V_local, k_out)) {
     local_penalty_topk_bf16_radix256_kernel<<<static_cast<uint32_t>(M),
                                               512,
                                               0,
@@ -3494,7 +3500,7 @@ torch::Tensor deepseek_v41_local_penalty_topk_bf16(
     return out_packed;
   }
   const int64_t chunk_len = (V_local + 7) / 8;
-  if (V_local <= 16384 && V_local > k_out && k_out <= 64 && M <= 128 &&
+  if (V_local <= 16384 && V_local > k_out && k_out <= 64 && M <= 256 &&
       chunk_len <= 2048 && chunk_len >= k_out) {
     const int64_t need_elems = M * 8 * k_out * 2;
     torch::Tensor tmp_packed = torch::empty({need_elems},

@@ -303,7 +303,10 @@ def test_dspark_draft_stage_partial_suffix_rescue_and_warmup_zero_flags() -> Non
 def test_p1f_write_context_kv_accepts_presliced_tp8_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
-    assert [dspark._wctx_bucket_rows(rows, 128) for rows in (51, 64, 65, 96, 97)] == [64, 64, 96, 96, 128]
+    assert [
+        dspark._wctx_bucket_rows(rows, 256)
+        for rows in (51, 64, 65, 96, 97, 128, 129, 144, 160, 161, 192, 193, 256)
+    ] == [64, 64, 96, 96, 128, 128, 160, 160, 160, 192, 192, 256, 256]
 
     cfg = _config(hidden_size=16, n_heads=8, o_groups=8, target_layer_ids=(0, 1, 2, 3), tp_size=8, tp_rank=2)
     model = dspark.DeepseekV41DsparkModel(cfg, torch.device("cpu"), "")
@@ -339,14 +342,45 @@ def test_p1f_write_context_kv_accepts_presliced_tp8_hidden(monkeypatch: pytest.M
     model._kv3_weight = object()
 
     def _fail_capture(*args: object, **kwargs: object) -> object:
-        raise AssertionError("presliced TP8 bucket 128 must use eager WCTX")
+        raise AssertionError("presliced TP8 rows above 256 must use eager WCTX")
 
     monkeypatch.setattr(model, "_capture_wctx_bucket", _fail_capture)
-    model.write_context_kv(_fake_hidden(97, k_loc), torch.arange(97), torch.arange(97), caches, None)
-    assert recorded[-1] == (97, k_loc)
+    model.write_context_kv(_fake_hidden(257, k_loc), torch.arange(257), torch.arange(257), caches, None)
+    assert recorded[-1] == (257, k_loc)
 
-    model._wctx_graphs = SimpleNamespace(get=recorded.append)
+    # F9: positive graph-capture boundary assertions fail if _WCTX_LOCAL_CAP_LIMIT
+    # reverts to 96 or _wctx_graph_max_rows reverts to 128.
+    captured_buckets: list[int] = []
+
+    class _DummyGraphEntry:
+        def __init__(self, bucket_rows: int, cache_tuple: tuple[torch.Tensor, ...]) -> None:
+            self.caches = cache_tuple
+            self.graph = SimpleNamespace(replay=lambda: None)
+            self.output = torch.zeros((bucket_rows, cfg.hidden_size), dtype=torch.bfloat16)
+
+    def _fake_capture(
+        bucket_rows: int,
+        _h: object,
+        _p: object,
+        _s: object,
+        swa_caches: tuple[torch.Tensor, ...],
+        *,
+        copy_live_inputs: bool = False,
+    ) -> _DummyGraphEntry:
+        del copy_live_inputs
+        captured_buckets.append(bucket_rows)
+        return _DummyGraphEntry(bucket_rows, swa_caches)
+
+    monkeypatch.setattr(model, "_capture_wctx_bucket", _fake_capture)
     monkeypatch.setattr(torch, "musa", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+    for rows, expected_bucket in ((144, 160), (256, 256)):
+        captured_buckets.clear()
+        out_cap = model.write_context_kv(_fake_hidden(rows, k_loc), torch.arange(rows), torch.arange(rows), caches, None)
+        assert captured_buckets == [expected_bucket]
+        assert out_cap.shape == (rows, cfg.hidden_size)
+
+    monkeypatch.setattr(model, "_capture_wctx_bucket", _fail_capture)
+    model._wctx_graphs = SimpleNamespace(get=recorded.append)
     with pytest.raises(AssertionError):
         model.write_context_kv(
             _fake_hidden(3, model.main_projection.in_features), torch.arange(3), torch.arange(3), caches, None

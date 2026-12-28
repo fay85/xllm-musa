@@ -29,6 +29,7 @@ import torch.nn as nn
 from scripts.logger import logger
 from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import (
     fused_w4a8_combine_ar_mhc,
+    fused_w4a8_combine_ar_mhc_max_rows,
     reduce_moe_ep,
 )
 from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import Dsv41PrefillShard
@@ -36,6 +37,7 @@ from xllm.python_v2.platforms.musa.models.base import lookup_state_tensor
 from xllm.python_v2.platforms.musa.models.deepseek_v41_attention import dequantize_attention_weight
 from xllm.python_v2.platforms.musa.models.deepseek_v41_config import (
     BLOCK_SCALE,
+    MAX_FUSED_MHC_ROWS,
     DeepseekV41Config,
     default_sqmma_max_m,
     parse_bool_env,
@@ -151,7 +153,7 @@ class DeepseekV41MoE(nn.Module):
     _w9p_blk8: bool = False
     _w9z_decode_ragged: bool = False
     _w9z_decode_min_m: int = 1
-    _w9z_decode_max_m: int = 128
+    _w9z_decode_max_m: int = 256
     _mk_draft_w9z_ragged: bool = True
     _w9w_zero_sync_prefill: bool = False
     _w9w_zero_sync_prefill_max_rows: int = 3072
@@ -215,12 +217,15 @@ class DeepseekV41MoE(nn.Module):
         self._w9p_blk8 = False
         self._w9z_decode_ragged = device.type == "musa"
         self._w9z_decode_min_m = 1
-        self._w9z_decode_max_m = 128
+        # Keep target decode on the ragged W4A8 path through b=32 (192 rows).
+        # Note: w4a8.cu kMaxRoutes=1024 caps decode_ragged_prep_atomic_kernel at
+        # rows=170 for topk=6 (b=28); b=29..32 take chunked prep inside w9z.
+        self._w9z_decode_max_m = 256
         self._mk_draft_w9z_ragged = True
         self._w9w_zero_sync_prefill = device.type == "musa"
         self._w9w_zero_sync_prefill_max_rows = 3072
         self._fused_w4a8_ar_mhc = device.type == "musa" and cfg.ep_size == 8 and cfg.tp_size == 8
-        self._fused_w4a8_ar_max_m = 128
+        self._fused_w4a8_ar_max_m = MAX_FUSED_MHC_ROWS
         self._has_prewarm_zero_ids = _xllm_op_available("deepseek_v41_w4a8_prewarm_zero_ids")
         self._has_pack_fp8_gate_u8 = _xllm_op_available("deepseek_v41_prefill_pack_fp8_gate_u8")
         self._has_unpack_fp8_gate_u8 = _xllm_op_available("deepseek_v41_prefill_unpack_fp8_gate_u8")
@@ -268,7 +273,7 @@ class DeepseekV41MoE(nn.Module):
             and device.type == "musa"
             and torch.musa.get_device_capability(device) == (3, 1)
         ):
-            self._shared_max_rows = 128
+            self._shared_max_rows = 256
         self._shared_overlap = self._shared_max_rows > 0
         self.register_buffer("_shared_w13_local", None, persistent=False)
         self.register_buffer("_shared_w2_local", None, persistent=False)
@@ -991,7 +996,7 @@ class DeepseekV41MoE(nn.Module):
         vision_bias = self.gate_bias if self.gate_bias_vl is None else self.gate_bias_vl
         normalize = self.cfg.norm_topk_prob
         scale = self.cfg.routed_scaling_factor
-        if hidden.shape[0] <= 128 and hidden.shape[1] == 5120:
+        if hidden.shape[0] <= 256 and hidden.shape[1] == 5120:
             if (self.cfg.n_routed_experts, self.experts_per_token) == (384, 6):
                 return ops.deepseek_v41_gate_topk6_wmma(
                     hidden, self.gate, self.gate_bias, vision_bias, input_ids, image_token_id, normalize, scale
@@ -1026,7 +1031,7 @@ class DeepseekV41MoE(nn.Module):
             experts_per_rank = getattr(self, "experts_per_rank", 0)
             w9z_g_ok = (
                 experts_per_rank == 48 and self._w9z_decode_min_m <= rows <= self._w9z_decode_max_m
-            ) or (self._mk_draft_w9z_ragged and experts_per_rank == 16 and 1 <= rows <= 128)
+            ) or (self._mk_draft_w9z_ragged and experts_per_rank == 16 and 1 <= rows <= 256)
             if (
                 w9z_g_ok
                 and self._gate_up_input_scale > 0.0
@@ -1111,10 +1116,17 @@ class DeepseekV41MoE(nn.Module):
         full_prefill_window: bool = False,
         before_ar_join: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        if hidden.ndim != 2:
+            return None
         rows = hidden.shape[0]
+        # Query the active C++ custom AR capability before running MoE so
+        # disabled, non-fully-connected, mismatched-topology, missing-binding,
+        # or slot-overflow calls never execute MoE + shared TP8 twice.
         if (
             not self._fused_w4a8_ar_mhc
             or not (is_spec_verify or full_prefill_window)
+            or hidden.dtype != torch.bfloat16
+            or (hidden.size(1) % 8) != 0
             or rows <= 0
             or rows > self._shared_max_rows
             or rows > self._fused_w4a8_ar_max_m
@@ -1123,6 +1135,7 @@ class DeepseekV41MoE(nn.Module):
             or self._shared_w2_local is None
             or self._gate_up_input_scale <= 0.0
             or self._down_input_scale <= 0.0
+            or rows > fused_w4a8_combine_ar_mhc_max_rows(hidden.size(1))
         ):
             return None
         hidden = hidden.contiguous()

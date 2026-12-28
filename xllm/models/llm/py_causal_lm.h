@@ -167,6 +167,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                             const std::optional<torch::Tensor>& h_pre,
                             const std::optional<torch::Tensor>& norm_w,
                             double eps);
+  int64_t dsv41_w4a8_combine_ar_mhc_max_rows(int64_t hidden_size) const;
   bool dsv41_allgather_argmax(torch::Tensor& packed_in,
                               torch::Tensor& prev_out,
                               torch::Tensor& tokens_out,

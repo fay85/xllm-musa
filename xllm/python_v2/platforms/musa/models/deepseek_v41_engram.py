@@ -95,7 +95,7 @@ class _EngramInjection(nn.Module):
         if self.local_weight is not None and embedding.size(1) == self.local_weight.size(1):
             kv = ops.deepseek_v41_engram_projection(embedding, self.local_weight, self.local_scale)
             reduced: torch.Tensor | None = None
-            if kv.device.type == "musa" and kv.dtype == torch.bfloat16 and kv.size(0) <= 128:
+            if kv.device.type == "musa" and kv.dtype == torch.bfloat16 and kv.size(0) <= 256:
                 custom_ar = getattr(sys.modules.get("xllm_runtime"), "dsv41_allreduce_tp", None)
                 if custom_ar is not None:
                     reduced = custom_ar(kv)
@@ -238,7 +238,7 @@ class DeepseekV41Engram(nn.Module):
             and self._hc_mult == 4
             and cfg.dp_size == 1
         ):
-            self._shard_limit = 128
+            self._shard_limit = 256
         for key in ("token_map", "multipliers", "primes", "offsets"):
             self.register_buffer(f"_{key}", assets[key].to(self._device).contiguous(), persistent=False)
 

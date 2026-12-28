@@ -52,8 +52,12 @@ _STARTUP_CAPTURE = ContextVar("dsv41_q6_startup_capture", default=False)
 _QUERY_WIDTH = 6
 # Dual-layer contract: max supported graph batch is 32, while default startup
 # warmup stays 16 unless XLLM_DSV41_PRECAPTURE_DP1_BUCKETS opts higher.
-# Downstream attention/MoE fast paths currently cap some paths at <=128 rows
-# (b=21->22 cliff), deferred to a follow-up after !1461.
+# Downstream attention/MoE fast paths allow up to 256 rows (b=32 / 192 rows);
+# note two narrower sub-limits:
+# - w4a8.cu kMaxRoutes=1024 caps decode_ragged_prep_atomic_kernel at rows=170
+#   for topk=6 (b=28); b=29..32 take chunked w9z_decode_ragged_prep_kernel.
+# - Fused AR+mHC slot_limit=min(2 MiB, max_bytes/16) caps hidden=5120 bf16 at
+#   204 rows (default 32 MiB), 102 rows (16 MiB), or 51 rows (8 MiB).
 _MAX_BATCH = 32
 _CLEAN_UNIFIED_CAPACITIES: tuple[int, ...] = (
     512,
@@ -199,6 +203,22 @@ def fused_attn_ar_mhc_post_norm(
     if fn is None:
         return None
     return fn(partial, None, residual, h_post, h_comb, h_pre, norm_w, eps)
+
+
+def fused_w4a8_combine_ar_mhc_max_rows(hidden_size: int) -> int:
+    """Return the active C++ fused W4A8+AR+mHC row cap, or 0 if unavailable."""
+    if hidden_size <= 0:
+        return 0
+    try:
+        import xllm_runtime
+    except ImportError:
+        return 0
+    if getattr(xllm_runtime, "dsv41_w4a8_combine_ar_mhc", None) is None:
+        return 0
+    fn = getattr(xllm_runtime, "dsv41_w4a8_combine_ar_mhc_max_rows", None)
+    if fn is None:
+        return 0
+    return max(0, int(fn(hidden_size)))
 
 
 def fused_w4a8_combine_ar_mhc(

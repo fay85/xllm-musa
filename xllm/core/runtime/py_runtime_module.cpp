@@ -366,6 +366,16 @@ void register_xllm_runtime_module(py::module_& m) {
               result->second.defined() ? py::cast(result->second) : py::none();
           return py::make_tuple(py::cast(result->first), norm_obj);
         });
+  m.def(
+      "dsv41_w4a8_combine_ar_mhc_max_rows",
+      [](int64_t hidden_size) -> int64_t {
+        PyCausalLM* py_causal_lm = PyCausalLM::active_instance();
+        if (py_causal_lm == nullptr) {
+          return 0;
+        }
+        return py_causal_lm->dsv41_w4a8_combine_ar_mhc_max_rows(hidden_size);
+      },
+      py::arg("hidden_size"));
   m.def("dsv41_allgather_argmax",
         [](torch::Tensor packed_in,
            torch::Tensor prev_out,
