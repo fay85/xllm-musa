@@ -3884,7 +3884,7 @@ TEST(BatchTest, DecodeDestinationIsHeldBySequenceAndBatch) {
   EXPECT_EQ(reclaimed.front().ref_count(), 1u);
 }
 
-TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
+TEST(BatchTest, OverlapRawAcceptanceKeepsSingleLinearSlotAcrossCheckpoint) {
   ScopedPrefillChunkStride chunk_stride(2048);
   ScopedScheduleOverlap schedule_overlap(true);
   CompositeBlockManager::Options options;
@@ -3938,10 +3938,10 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   second.add(&sequence, 1);
   ForwardInput second_input = second.prepare_forward_input(
       /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, args);
-  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(second_input.input_params.embedding.linear_state_read_ids.front(),
             first_output_id);
-  EXPECT_NE(second_input.input_params.embedding.linear_state_ids.front(),
+  EXPECT_EQ(second_input.input_params.embedding.linear_state_ids.front(),
             first_output_id);
   second.process_sample_output(fake, false);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2048u);
@@ -3960,21 +3960,18 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   // scheduling cursor (2048); offset 0 replaces the placeholder.
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2051u);
   EXPECT_EQ(sequence.accepted_length(), 3u);
-  const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
-  EXPECT_NE(source_id, first_output_id);
-  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+  EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), first_output_id);
+  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   Batch third;
   third.add(&sequence, 1);
   ForwardInput third_input = third.prepare_forward_input(
       /*num_decoding_tokens=*/1, /*min_decoding_batch_size=*/0, args);
-  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(third_input.input_params.embedding.linear_state_read_ids.front(),
-            source_id);
-  const int32_t third_output_id =
-      third_input.input_params.embedding.linear_state_ids.front();
-  EXPECT_NE(third_output_id, source_id);
-  EXPECT_NE(third_output_id, first_output_id);
+            first_output_id);
+  EXPECT_EQ(third_input.input_params.embedding.linear_state_ids.front(),
+            first_output_id);
   third.process_sample_output(fake, false);
   accepted.outputs.front().tokens.resize(2);
   second.process_sample_output(accepted, true);
@@ -3983,9 +3980,8 @@ TEST(BatchTest, OverlapRawAcceptanceRollsLinearStateAtCheckpoint) {
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 2053u);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
   const auto linear = sequence.kv_state().blocks(BlockType::LINEAR);
-  ASSERT_EQ(linear.size(), 2u);
-  EXPECT_EQ(linear.front().id(), third_output_id);
-  EXPECT_EQ(linear.back().id(), first_output_id);
+  ASSERT_EQ(linear.size(), 1u);
+  EXPECT_EQ(linear.front().id(), first_output_id);
   manager.deallocate_for_sequence(&sequence);
 }
 
@@ -4227,7 +4223,7 @@ TEST(BatchTest, UpdateHbmTokenProgressSkipsResetSequence) {
   EXPECT_EQ(sequence.kv_state().kv_written_tokens_num(), 0u);
 }
 
-TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
+TEST(BatchTest, OverlapDecodeKeepsSingleLinearSlotNearCheckpoint) {
   ScopedModelImpl model_impl("native");
   ScopedPrefillChunkStride chunk_stride(2048);
   RequestSamplingParam sampling;
@@ -4276,18 +4272,21 @@ TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
       }
       EXPECT_EQ(sequence.kv_cache_tokens_num(), prompt_tokens);
       const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
+      if (intermediate_chunks > 0) {
+        ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+        EXPECT_NE(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
+                  source_id);
+      }
 
       ASSERT_TRUE(
           manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
-      // The placeholder leaves HBM cached tokens on the prefill length, so
-      // cached + speculative width crosses the next KV block with or without
-      // prefix cache. The source stays in front and a second slot is the
-      // in-flight write.
-      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+      // Decode never rolls or prefix-caches LINEAR checkpoints: it drops any
+      // earlier prefill checkpoint from the sequence and updates the single
+      // live slot in place.
+      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
       EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
                 source_id);
-      EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), source_id);
-      const int32_t decode_slot_id = sequence.last_block_id(BlockType::LINEAR);
+      EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), source_id);
       Batch first_decode;
       first_decode.add(&sequence, 1);
       first_decode.prepare_forward_input(1, 0, args);
@@ -4298,13 +4297,10 @@ TEST(BatchTest, OverlapDecodeProtectsPrefillTailNearCheckpoint) {
 
       ASSERT_TRUE(
           manager.allocate_sequence(&sequence, sequence.num_tokens() + 6));
-      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
-      // The prefill batch still retains its source. Decode must read the latest
-      // output and write a separate slot instead of reusing the prefill tail.
+      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
       EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
-                decode_slot_id);
-      EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), source_id);
-      EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), decode_slot_id);
+                source_id);
+      EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), source_id);
       manager.deallocate_for_sequence(&sequence);
     }
   }

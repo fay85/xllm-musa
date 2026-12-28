@@ -106,8 +106,10 @@ auto resource_guard(Func&& func) {
 
 }  // namespace
 
-BlockCapacityGuard::BlockCapacityGuard(KVCacheManager* kv_cache_manager)
-    : kv_cache_manager_(kv_cache_manager) {}
+BlockCapacityGuard::BlockCapacityGuard(KVCacheManager* kv_cache_manager,
+                                       bool enable_prefix_cache)
+    : kv_cache_manager_(kv_cache_manager),
+      enable_prefix_cache_(enable_prefix_cache) {}
 
 void BlockCapacityGuard::compute_reserved_block_num() {
   for (const auto& sequence : candidate_sequences_) {
@@ -119,7 +121,7 @@ void BlockCapacityGuard::compute_reserved_block_num() {
 }
 
 void BlockCapacityGuard::prefix_cache_for_candidate_sequences() {
-  if (::xllm::KVCacheConfig::get_instance().enable_prefix_cache()) {
+  if (enable_prefix_cache_) {
     for (auto* sequence : candidate_sequences_) {
       // A candidate may be re-evaluated across capacity-guard passes after it
       // already mounted its shared prefix. Re-running allocate_shared on a
@@ -134,7 +136,7 @@ void BlockCapacityGuard::prefix_cache_for_candidate_sequences() {
 }
 
 uint32_t BlockCapacityGuard::get_needed_block_num_for_prefill() {
-  if (::xllm::KVCacheConfig::get_instance().enable_prefix_cache()) {
+  if (enable_prefix_cache_) {
     return num_reserved_block_for_prefill_;
   }
 
@@ -255,8 +257,8 @@ bool BlockCapacityGuard::if_accept_candidate_sequences(
 ZeroEvictionScheduler::ZeroEvictionScheduler(Engine* engine,
                                              const Options& options)
     : ContinuousScheduler(engine, options) {
-  block_capacity_guard_ =
-      std::make_unique<BlockCapacityGuard>(kv_cache_manager_);
+  block_capacity_guard_ = std::make_unique<BlockCapacityGuard>(
+      kv_cache_manager_, enable_prefix_cache_);
 }
 
 ZeroEvictionScheduler::~ZeroEvictionScheduler() {
@@ -292,7 +294,7 @@ bool ZeroEvictionScheduler::try_allocate_block_for(
     // deallocation is triggered only when prefix_cache is enabled. This is
     // because if prefix_cache is not enabled, blocks are not actually allocated
     // here.
-    if (::xllm::KVCacheConfig::get_instance().enable_prefix_cache()) {
+    if (enable_prefix_cache_) {
       for (auto* seq : *prefill_sequences) {
         // release shared blocks
         kv_cache_manager_->deallocate(seq);

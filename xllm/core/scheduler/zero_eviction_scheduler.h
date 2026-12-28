@@ -55,7 +55,8 @@ class ResourceGuard {
 
 class BlockCapacityGuard {
  public:
-  BlockCapacityGuard(KVCacheManager* kv_cache_manager);
+  explicit BlockCapacityGuard(KVCacheManager* kv_cache_manager,
+                              bool enable_prefix_cache = true);
 
   bool if_accept_candidate_sequences(
       const std::vector<Sequence*>& candidate_sequences,
@@ -88,6 +89,7 @@ class BlockCapacityGuard {
 
  private:
   KVCacheManager* kv_cache_manager_;
+  bool enable_prefix_cache_ = false;
 
   std::vector<Sequence*> candidate_sequences_;
   std::vector<Sequence*> decode_queue_;

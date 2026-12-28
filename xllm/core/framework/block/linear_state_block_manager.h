@@ -27,14 +27,6 @@ namespace xllm {
 
 class Sequence;
 
-// Returns true when the latest confirmed Decode result completed a checkpoint.
-bool last_decode_step_crosses_checkpoint(const Sequence& sequence,
-                                         size_t checkpoint_stride);
-
-// Returns the row of the completed checkpoint within that Decode result.
-std::optional<size_t> last_decode_step_checkpoint_row(const Sequence& sequence,
-                                                      size_t checkpoint_stride);
-
 class LinearStateBlockManager final : public BlockManagerImpl {
  public:
   explicit LinearStateBlockManager(const Options& options);

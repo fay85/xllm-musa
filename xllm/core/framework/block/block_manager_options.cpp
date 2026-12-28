@@ -35,6 +35,11 @@ void normalize_pool_options(BlockManagerOptions* options) {
   if (kv_it != options->block_pools().end() && kv_it->second > 0) {
     options->num_blocks(kv_it->second);
   }
+  // Decode instances for LINEAR models do not perform prefix caching.
+  if (options->instance_is_decode() &&
+      options->block_pools().contains(BlockType::LINEAR)) {
+    options->enable_prefix_cache(false);
+  }
 }
 
 BlockCounts resolve_block_pools(const BlockManagerOptions& options) {
@@ -118,13 +123,6 @@ BlockManagerOptions make_host_leaf_options(
   if (!has_state_checkpoint) {
     // A KV-only prefix cannot restore a stateful model's recurrent state.
     host_options.enable_prefix_cache(false);
-  }
-  if (type == BlockType::LINEAR && host_options.instance_is_decode() &&
-      pool_options.enable_host_offload()) {
-    // Decode HBM deliberately does not probe LINEAR prefix cache, so its
-    // checkpoint stride is max(KV block, chunk). The Host copy is the restore
-    // source and must publish on the KV block grid.
-    host_options.enable_prefix_cache(true);
   }
   if (type == BlockType::SWA && host_options.instance_is_decode() &&
       pool_options.enable_host_offload()) {

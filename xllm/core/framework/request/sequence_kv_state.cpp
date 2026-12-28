@@ -53,7 +53,10 @@ void KVCacheState::set_kv_written_tokens_num(size_t num) {
   CHECK_GE(num, kv_written_tokens_num_)
       << "kv_written_tokens_num_ must not decrease: " << num << " < "
       << kv_written_tokens_num_;
-  kv_written_tokens_num_ = num;
+  if (num > kv_written_tokens_num_) {
+    prev_written_tokens_num_ = kv_written_tokens_num_;
+    kv_written_tokens_num_ = num;
+  }
 }
 
 Slice<Block> KVCacheState::blocks(BlockType type) const {
@@ -265,6 +268,7 @@ void KVCacheState::advance_group_transfer_block_idx(BlockType type,
 void KVCacheState::reset() {
   kv_cache_tokens_num_ = 0;
   kv_written_tokens_num_ = 0;
+  prev_written_tokens_num_ = 0;
   prefix_cached_tokens_ = 0;
   prefix_cache_matched_ = false;
   num_cached_blocks_.clear();

@@ -266,6 +266,8 @@ OffloadCheckpoint resolve_offload_checkpoint(const Sequence& sequence,
   const bool emit_prompt_tail = !received_decode_prefix &&
                                 prompt_tail_checkpoint > host_cached_tokens &&
                                 prompt_tail_checkpoint <= offloaded_tokens;
+  // Decode checkpoints apply only to non-LINEAR (SWA) layouts; LINEAR skips
+  // decode checkpoints in collect_offload_pairs / enqueue_linear_offload_pair.
   const bool is_decode_checkpoint =
       !emit_prompt_tail &&
       (received_decode_prefix || confirmed_tokens > prompt_tokens);
@@ -287,28 +289,26 @@ void enqueue_linear_offload_pair(
     size_t confirmed_tokens,
     size_t scheduled_tokens,
     HierarchyBlockManagerPool::OffloadBlockPairQueue& queue) {
+  if (checkpoint.is_decode) {
+    return;
+  }
   const KVCacheState& hbm_state = sequence.kv_state();
   const Slice<Block> linear_blocks = hbm_state.blocks(BlockType::LINEAR);
   if (linear_blocks.empty()) {
     return;
   }
-  if (!checkpoint.is_decode) {
-    if (confirmed_tokens != checkpoint.tokens) {
-      return;
-    }
-  } else if (confirmed_tokens < checkpoint.tokens ||
-             confirmed_tokens / checkpoint.size * checkpoint.size !=
-                 checkpoint.tokens) {
+  bool use_front = scheduled_tokens > confirmed_tokens;
+  if (confirmed_tokens == checkpoint.tokens) {
+    // Prompt tail confirmed on this step.
+  } else if (!use_front && linear_blocks.size() == 2 &&
+             hbm_state.prev_written_tokens_num() == checkpoint.tokens) {
+    // An overlapped trailing prefill remainder confirmed after the prompt-tail
+    // step without an intermediate allocate(): front() still holds the
+    // prompt-tail state.
+    use_front = true;
+  } else {
     return;
   }
-  const std::optional<size_t> row =
-      checkpoint.is_decode
-          ? last_decode_step_checkpoint_row(sequence, checkpoint.size)
-          : std::optional<size_t>{0};
-  if (!row.has_value()) {
-    return;
-  }
-  const bool use_front = scheduled_tokens > confirmed_tokens;
   if (use_front && linear_blocks.size() != 2) {
     return;
   }
@@ -324,7 +324,7 @@ void enqueue_linear_offload_pair(
       sequence, linear_leaf, ckpt_idx, ckpt_idx + 1, /*skip_cached=*/true);
   if (dsts.has_value() && !dsts->empty() && dsts->front().is_valid()) {
     queue.enqueue(
-        OffloadBlockPair{src, std::move(*dsts), BlockType::LINEAR, *row});
+        OffloadBlockPair{src, std::move(*dsts), BlockType::LINEAR, 0});
   }
 }
 
@@ -554,6 +554,11 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   const size_t confirmed_tokens = hbm_state.kv_written_tokens_num();
   const bool received_decode_prefix =
       sequence->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE;
+  const int32_t dp_rank = sequence->dp_rank();
+  const bool has_linear = block_managers_[dp_rank]->has_leaf(BlockType::LINEAR);
+  if (has_linear && (options_.instance_is_decode() || received_decode_prefix)) {
+    return;
+  }
   const size_t prompt_tokens = std::max(sequence->num_prompt_tokens(),
                                         sequence->volatile_num_prompt_tokens());
   if (!received_decode_prefix && confirmed_tokens <= prompt_tokens &&
@@ -561,7 +566,6 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
     return;
   }
 
-  const int32_t dp_rank = sequence->dp_rank();
   auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
   CHECK(host_manager);
 
@@ -577,13 +581,16 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   // Offload is gated strictly by tokens already written to HBM media vs.
   // tokens already handled on Host (initial Host hit or prior offload).
   // Pure HBM prefix-cache hits without new written tokens do not offload.
+  // When LINEAR is enabled, decode tokens are never prefix-cached or offloaded.
   const size_t host_handled_tokens = host_state.kv_cache_tokens_num();
-  if (confirmed_tokens <= hbm_state.prefix_cached_tokens() ||
-      confirmed_tokens <= host_handled_tokens) {
+  const size_t offload_tokens_limit =
+      has_linear ? std::min(confirmed_tokens, prompt_tokens) : confirmed_tokens;
+  if (offload_tokens_limit <= hbm_state.prefix_cached_tokens() ||
+      offload_tokens_limit <= host_handled_tokens) {
     return;
   }
   const size_t kv_begin = host_handled_tokens / kv_block_size;
-  const size_t kv_limit = confirmed_tokens / kv_block_size;
+  const size_t kv_limit = offload_tokens_limit / kv_block_size;
   if (kv_limit <= kv_begin) {
     return;
   }
@@ -628,12 +635,21 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   }
   if (const auto linear = leaves.find(BlockType::LINEAR);
       linear != leaves.end()) {
-    enqueue_linear_offload_pair(*sequence,
-                                *linear->second.leaf,
-                                checkpoint,
-                                confirmed_tokens,
-                                scheduled_tokens,
-                                queue);
+    const bool entering_aggregated_decode =
+        !options_.enable_disagg_pd() && !sequence->is_prefill_stage() &&
+        !sequence->finished() && sequence->num_generated_tokens() > 0;
+    const bool would_offload_live_back = scheduled_tokens == confirmed_tokens &&
+                                         confirmed_tokens == checkpoint.tokens;
+    // Decode reuses the single live LINEAR slot in place; skip async offload
+    // of back() when an aggregated decode step is about to overwrite it.
+    if (!entering_aggregated_decode || !would_offload_live_back) {
+      enqueue_linear_offload_pair(*sequence,
+                                  *linear->second.leaf,
+                                  checkpoint,
+                                  confirmed_tokens,
+                                  scheduled_tokens,
+                                  queue);
+    }
   }
 }
 
@@ -847,7 +863,16 @@ bool HierarchyBlockManagerPool::should_probe_prefix_cache(
   // matched by Mooncake, so the tier completion flags, rather than block
   // presence, define whether another probe is needed.
   KVCacheState& hbm_state = sequence->kv_state();
+  const int32_t dp_rank = sequence->dp_rank();
+  const size_t rank =
+      dp_rank >= 0 && static_cast<size_t>(dp_rank) < block_managers_.size()
+          ? static_cast<size_t>(dp_rank)
+          : 0;
   if (sequence->stage() == SequenceStage::DECODE) {
+    if (!block_managers_.empty() &&
+        block_managers_[rank]->has_leaf(BlockType::LINEAR)) {
+      return false;
+    }
     return !hbm_state.prefix_cache_matched();
   }
   if (!hbm_state.prefix_cache_matched()) {
@@ -857,11 +882,6 @@ bool HierarchyBlockManagerPool::should_probe_prefix_cache(
   // while HBM still contains only its immutable prefix aliases. Once forward
   // has advanced beyond that prefix, re-probing would detach computed DSV4
   // SWA/KV blocks and replace the cursor with a shorter cache match.
-  const int32_t dp_rank = sequence->dp_rank();
-  const size_t rank =
-      dp_rank >= 0 && static_cast<size_t>(dp_rank) < block_managers_.size()
-          ? static_cast<size_t>(dp_rank)
-          : 0;
   const bool has_swa_prefix_replay =
       !block_managers_.empty() &&
       block_managers_[rank]->swa_prefix_replay_tokens() > 0;

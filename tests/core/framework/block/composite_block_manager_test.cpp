@@ -1915,12 +1915,10 @@ TEST_P(LinearStateWindowTest,
 
   ASSERT_TRUE(allocated.has_value());
   EXPECT_TRUE(allocated->empty());
-  // Both slots are exclusive and this step does not predict a checkpoint,
-  // so the window swaps. The previous write becomes the read source.
-  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+  // Decode always retains only the single live LINEAR slot.
+  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
             live_id);
-  EXPECT_NE(sequence.kv_state().blocks(BlockType::LINEAR).back().id(), live_id);
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).back().ref_count(),
             1u);
 
@@ -2060,16 +2058,12 @@ TEST_P(LinearStateWindowTest,
   sequence.append_token(8);
   ASSERT_TRUE(manager->allocate_sequence(&sequence, sequence.num_tokens()));
   const Slice<Block> blocks = sequence.kv_state().blocks(BlockType::LINEAR);
-  // The first decode step does not predict a checkpoint. Prefix cache on
-  // publishes the previous write, so that slot is shared. Decode keeps it
-  // as the read source and appends a private write. Prefix cache off swaps
-  // the exclusive window so the previous write becomes the read source.
-  ASSERT_EQ(blocks.size(), 2u);
+  // Entering decode drops the old prefill read slot and retains only the
+  // single live LINEAR slot.
+  ASSERT_EQ(blocks.size(), 1u);
   EXPECT_EQ(blocks.back().ref_count(), 1u);
   EXPECT_FALSE(blocks.back().is_shared());
-  EXPECT_EQ(blocks.front().id(), previous_id);
-  EXPECT_NE(blocks.back().id(), previous_id);
-  EXPECT_EQ(blocks.front().ref_count(), 1u);
+  EXPECT_EQ(blocks.back().id(), previous_id);
   EXPECT_TRUE(blocks.back().is_valid());
   manager->deallocate_for_sequence(&sequence);
   EXPECT_EQ(
@@ -2119,120 +2113,6 @@ TEST_P(LinearStateWindowTest, ExhaustionPreservesSourceAndRollsBackKvGrowth) {
       0u);
 }
 
-TEST_P(LinearStateWindowTest, NonOverlapDoesNotWriteInflightCheckpointFront) {
-  for (const uint32_t slots : {3u, 4u}) {
-    SCOPED_TRACE(slots);
-    LinearStateBlockManager manager(
-        linear_options(slots,
-                       8,
-                       GetParam(),
-                       /*instance_is_decode=*/false));
-    Sequence sequence = make_sequence(0, std::vector<int32_t>(5, 7));
-    std::vector<Block> shared = manager.allocate(1);
-    std::vector<Block> current_write = manager.allocate(1);
-    ASSERT_EQ(shared.size(), 1u);
-    ASSERT_EQ(current_write.size(), 1u);
-    const int32_t shared_id = shared.front().id();
-    const int32_t current_write_id = current_write.front().id();
-    std::vector<Block> window;
-    window.emplace_back(shared.front());
-    window.emplace_back(std::move(current_write.front()));
-    current_write.clear();
-    sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(window));
-    sequence.kv_state().set_kv_cache_tokens_num(5);
-    sequence.kv_state().set_kv_written_tokens_num(5);
-    sequence.append_token(8);
-    sequence.set_accepted_length(1);
-    sequence.kv_state().set_kv_cache_tokens_num(9);
-    sequence.kv_state().set_kv_written_tokens_num(9);
-    ASSERT_FALSE(sequence.is_prefill_stage());
-    ASSERT_TRUE(last_decode_step_crosses_checkpoint(sequence, 8));
-    auto allocated =
-        manager.allocate_for_sequence(&sequence, sequence.num_tokens());
-    ASSERT_TRUE(allocated.has_value());
-    EXPECT_TRUE(allocated->empty());
-    sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(*allocated));
-    const Slice<Block> blocks = sequence.kv_state().blocks(BlockType::LINEAR);
-    ASSERT_EQ(blocks.size(), 1u);
-    EXPECT_EQ(blocks.front().id(), current_write_id);
-    EXPECT_NE(blocks.back().id(), shared_id);
-    EXPECT_EQ(blocks.back().ref_count(), 1u);
-    EXPECT_EQ(shared.front().ref_count(), 1u);
-    (void)sequence.kv_state().take_blocks(BlockType::LINEAR);
-    sequence.reset();
-    shared.clear();
-    EXPECT_EQ(manager.num_used_blocks(), 0u);
-  }
-}
-
-TEST_P(LinearStateWindowTest, PreviousWriteBecomesReadSourceAfterRotation) {
-  LinearStateBlockManager manager(
-      linear_options(/*num_slots=*/4,
-                     /*block_size=*/8,
-                     /*enable_prefix_cache=*/GetParam()));
-  Sequence sequence = make_sequence(/*index=*/0, std::vector<int32_t>(5, 7));
-  std::vector<Block> window = manager.allocate(/*num_blocks=*/2);
-  ASSERT_EQ(window.size(), 2u);
-  const int32_t write_id = window.back().id();
-  Block retained_write = window.back();
-  sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(window));
-  sequence.kv_state().set_kv_cache_tokens_num(5);
-  sequence.kv_state().set_kv_written_tokens_num(5);
-  sequence.append_token(8);
-  ASSERT_FALSE(sequence.is_prefill_stage());
-  const int32_t previous_read_id =
-      sequence.kv_state().blocks(BlockType::LINEAR).front().id();
-  auto allocated =
-      manager.allocate_for_sequence(&sequence, sequence.num_tokens());
-  ASSERT_TRUE(allocated.has_value());
-  EXPECT_TRUE(allocated->empty());
-  const Slice<Block> blocks = sequence.kv_state().blocks(BlockType::LINEAR);
-  ASSERT_EQ(blocks.size(), 2u);
-  EXPECT_EQ(blocks.front().id(), write_id);
-  EXPECT_EQ(blocks.back().id(), previous_read_id);
-  EXPECT_EQ(retained_write.ref_count(), 2u);
-  EXPECT_EQ(manager.num_free_blocks(), 1u);
-  (void)sequence.kv_state().take_blocks(BlockType::LINEAR);
-  sequence.reset();
-  retained_write = Block();
-  EXPECT_EQ(manager.num_used_blocks(), 0u);
-}
-
-TEST_P(LinearStateWindowTest, InflightSingleDecodeSlotRequiresPrivateWrite) {
-  LinearStateBlockManager manager(linear_options(3, 8, GetParam()));
-  Sequence sequence = make_sequence(0, std::vector<int32_t>(5, 7));
-  sequence.kv_state().add_blocks(BlockType::LINEAR, manager.allocate(1));
-  Block inflight = sequence.kv_state().blocks(BlockType::LINEAR).back();
-  const int32_t source_id = inflight.id();
-  std::vector<Block> held = manager.allocate(1);
-  ASSERT_EQ(held.size(), 1u);
-  sequence.kv_state().set_kv_cache_tokens_num(5);
-  sequence.kv_state().set_kv_written_tokens_num(5);
-  sequence.append_token(8);
-
-  auto allocated =
-      manager.allocate_for_sequence(&sequence, sequence.num_tokens());
-  EXPECT_FALSE(allocated.has_value());
-  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
-  EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), source_id);
-
-  held.clear();
-  allocated = manager.allocate_for_sequence(&sequence, sequence.num_tokens());
-  ASSERT_TRUE(allocated.has_value());
-  ASSERT_EQ(allocated->size(), 1u);
-  sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(*allocated));
-  const Slice<Block> blocks = sequence.kv_state().blocks(BlockType::LINEAR);
-  ASSERT_EQ(blocks.size(), 2u);
-  EXPECT_EQ(blocks.front().id(), source_id);
-  EXPECT_NE(blocks.back().id(), source_id);
-  EXPECT_EQ(blocks.back().ref_count(), 1u);
-  EXPECT_EQ(inflight.ref_count(), 2u);
-  (void)sequence.kv_state().take_blocks(BlockType::LINEAR);
-  inflight = Block();
-  sequence.reset();
-  EXPECT_EQ(manager.num_used_blocks(), 0u);
-}
-
 TEST_P(LinearStateWindowTest, InflightFrontIsNotReusedAsWriteWithoutSpare) {
   for (const bool overlap : {false, true}) {
     SCOPED_TRACE(overlap);
@@ -2260,123 +2140,6 @@ TEST_P(LinearStateWindowTest, InflightFrontIsNotReusedAsWriteWithoutSpare) {
     (void)sequence.kv_state().take_blocks(BlockType::LINEAR);
     held.clear();
     inflight = Block();
-    sequence.reset();
-    EXPECT_EQ(manager.num_used_blocks(), 0u);
-  }
-}
-
-TEST_P(LinearStateWindowTest, InflightReadReusesExclusiveWriteAtCheckpoint) {
-  for (const bool overlap : {false, true}) {
-    for (const bool checkpoint_hit : {false, true}) {
-      SCOPED_TRACE(overlap);
-      SCOPED_TRACE(checkpoint_hit);
-      BlockManagerOptions options =
-          linear_options(4, 8, GetParam(), /*instance_is_decode=*/false);
-      options.num_speculative_tokens(3);
-      LinearStateBlockManager manager(options);
-      Sequence sequence = make_sequence(0, std::vector<int32_t>(6, 7), overlap);
-      sequence.kv_state().add_blocks(BlockType::LINEAR, manager.allocate(2));
-      Block inflight = sequence.kv_state().blocks(BlockType::LINEAR).back();
-      const int32_t source_id = inflight.id();
-      std::vector<Block> held = manager.allocate(1);
-      ASSERT_EQ(held.size(), 1u);
-      sequence.kv_state().set_kv_cache_tokens_num(6);
-      sequence.kv_state().set_kv_written_tokens_num(6);
-      sequence.append_token(8);
-      sequence.set_accepted_length(checkpoint_hit ? 1 : 0);
-      sequence.kv_state().set_kv_cache_tokens_num(checkpoint_hit ? 8 : 7);
-      sequence.kv_state().set_kv_written_tokens_num(checkpoint_hit ? 8 : 7);
-      EXPECT_EQ(last_decode_step_crosses_checkpoint(sequence, 8),
-                checkpoint_hit);
-      auto allocated =
-          manager.allocate_for_sequence(&sequence, sequence.num_tokens());
-      ASSERT_TRUE(allocated.has_value());
-      EXPECT_TRUE(allocated->empty());
-      const Slice<Block> blocks = sequence.kv_state().blocks(BlockType::LINEAR);
-      ASSERT_EQ(blocks.size(), 2u);
-      EXPECT_EQ(blocks.front().id(), source_id);
-      EXPECT_NE(blocks.back().id(), source_id);
-      EXPECT_EQ(blocks.back().ref_count(), 1u);
-      EXPECT_EQ(inflight.ref_count(), 2u);
-      (void)sequence.kv_state().take_blocks(BlockType::LINEAR);
-      held.clear();
-      inflight = Block();
-      sequence.reset();
-      EXPECT_EQ(manager.num_used_blocks(), 0u);
-    }
-  }
-}
-
-TEST_P(LinearStateWindowTest,
-       ExclusiveSingleSlotSkipsPredictedCheckpointWhenCapacityIsExhausted) {
-  for (const bool overlap : {false, true}) {
-    SCOPED_TRACE(overlap);
-    BlockManagerOptions options = linear_options(
-        /*num_slots=*/2,
-        /*block_size=*/8,
-        /*enable_prefix_cache=*/GetParam(),
-        /*instance_is_decode=*/false);
-    options.num_speculative_tokens(3);
-    LinearStateBlockManager manager(options);
-    Sequence sequence = make_sequence(0, std::vector<int32_t>(6, 7), overlap);
-    sequence.kv_state().add_blocks(BlockType::LINEAR, manager.allocate(1));
-    const int32_t source_id = sequence.last_block_id(BlockType::LINEAR);
-    sequence.kv_state().set_kv_cache_tokens_num(6);
-    sequence.kv_state().set_kv_written_tokens_num(6);
-    sequence.append_token(8);
-    sequence.kv_state().set_kv_cache_tokens_num(7);
-    sequence.kv_state().set_kv_written_tokens_num(7);
-    ASSERT_EQ(sequence.kv_cache_tokens_num(), 7u);
-    ASSERT_FALSE(last_decode_step_crosses_checkpoint(sequence, 8));
-    ASSERT_EQ(manager.num_free_blocks(), 0u);
-    auto allocated =
-        manager.allocate_for_sequence(&sequence, sequence.num_tokens());
-    ASSERT_TRUE(allocated.has_value());
-    EXPECT_TRUE(allocated->empty());
-    EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
-    EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), source_id);
-    sequence.reset();
-    EXPECT_EQ(manager.num_used_blocks(), 0u);
-  }
-}
-
-TEST_P(LinearStateWindowTest,
-       CompletedBoundaryDoesNotReserveNextSlotBeforePrediction) {
-  for (const bool overlap : {false, true}) {
-    SCOPED_TRACE(overlap);
-    BlockManagerOptions options = linear_options(
-        /*num_slots=*/3,
-        /*block_size=*/8,
-        /*enable_prefix_cache=*/GetParam(),
-        /*instance_is_decode=*/false);
-    options.num_speculative_tokens(3);
-    LinearStateBlockManager manager(options);
-    Sequence sequence = make_sequence(0, std::vector<int32_t>(6, 7), overlap);
-    std::vector<Block> source = manager.allocate(1);
-    ASSERT_EQ(source.size(), 1u);
-    const int32_t source_id = source.front().id();
-    sequence.kv_state().add_blocks(BlockType::LINEAR, std::move(source));
-    std::vector<Block> held = manager.allocate(1);
-    ASSERT_EQ(held.size(), 1u);
-    sequence.kv_state().set_kv_cache_tokens_num(6);
-    sequence.kv_state().set_kv_written_tokens_num(6);
-    sequence.append_token(8);
-    sequence.set_accepted_length(1);
-    sequence.kv_state().set_kv_cache_tokens_num(8);
-    sequence.kv_state().set_kv_written_tokens_num(8);
-    ASSERT_TRUE(last_decode_step_crosses_checkpoint(sequence, 8));
-    for (const bool spare_available : {false, true}) {
-      SCOPED_TRACE(spare_available);
-      if (spare_available) {
-        held.clear();
-      }
-      auto allocated =
-          manager.allocate_for_sequence(&sequence, sequence.num_tokens());
-      ASSERT_TRUE(allocated.has_value());
-      EXPECT_TRUE(allocated->empty());
-      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
-      EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), source_id);
-    }
     sequence.reset();
     EXPECT_EQ(manager.num_used_blocks(), 0u);
   }
@@ -2434,9 +2197,8 @@ TEST_P(LinearStateWindowTest, DecodeRollingExhaustionFallsBackToCurrentSource) {
 
   held.clear();
   ASSERT_TRUE(manager->allocate_sequence(&sequence, 4));
-  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
-  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
-            source_id);
+  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
+  EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), source_id);
   manager->deallocate_for_sequence(&sequence);
 }
 
@@ -2478,57 +2240,29 @@ TEST_P(LinearStateWindowTest, IncompleteKvGrowthRollsBackLinearAllocation) {
   leaves.at(BlockType::KV).leaf =
       std::make_unique<EmptyGrowthBlockManager>(leaf_options);
   CompositeBlockManager manager(std::move(leaves), options);
-  Sequence sequence = make_sequence(0, std::vector<int32_t>(3, 7));
+  Sequence sequence = make_sequence(0, std::vector<int32_t>(8, 7));
   sequence.kv_state().add_blocks(
       BlockType::KV,
       manager.leaf_entries().at(BlockType::KV).leaf->allocate(2));
-  ASSERT_TRUE(manager.allocate_sequence(&sequence, 3));
-  finish_input(sequence, 3);
-  sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
-  sequence.kv_state().set_kv_written_tokens_num(sequence.num_prompt_tokens());
-  sequence.append_token(8);
   ASSERT_TRUE(manager.allocate_sequence(&sequence, 4));
-  const int32_t write_id = sequence.last_block_id(BlockType::LINEAR);
-  sequence.append_token(9);
-  sequence.append_token(10);
-  sequence.append_token(11);
-  sequence.append_token(12);
-  ASSERT_EQ(sequence.kv_cache_tokens_num(), 7u);
-  ASSERT_FALSE(last_decode_step_crosses_checkpoint(sequence, 4));
-  // block_size is 2, so 7 cached tokens plus the next decode token predict a
-  // checkpoint. The leaf stages a fresh write before the KV leaf fails, and
-  // that in-place release of the stale front is not rolled back.
+  const int32_t first_id = sequence.last_block_id(BlockType::LINEAR);
+  finish_input(sequence, 4);
+  // Prefill chunk 2 stages a fresh LINEAR slot, then KV coverage fails; the
+  // staged LINEAR slot must be rolled back without leaking.
   EXPECT_FALSE(manager.allocate_sequence(&sequence, 8));
-  // The exclusive window swaps before the predicted replacement is staged.
-  // The KV leaf fails and that staged slot is dropped, so the swap stays.
-  // The previous write is the read source. The other exclusive slot is last.
-  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
-  EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), write_id);
-  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
-            write_id);
-  EXPECT_NE(sequence.kv_state().blocks(BlockType::LINEAR).back().id(),
-            write_id);
-  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).back().ref_count(),
-            1u);
+  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
+  EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), first_id);
   EXPECT_EQ(
-      manager.leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(), 2u);
+      manager.leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(), 1u);
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 2u);
   sequence.kv_state().add_blocks(
       BlockType::KV,
       manager.leaf_entries().at(BlockType::KV).leaf->allocate(2));
   ASSERT_TRUE(manager.allocate_sequence(&sequence, 8));
-  // The retry still predicts the checkpoint. The failed window has the
-  // previous write at the front. Host offload is off, so that front is
-  // dropped and a fresh write is appended, then the exclusive window swaps.
-  // The previous write is last again. The new slot is the read source.
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
-  EXPECT_NE(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
-            write_id);
-  EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), write_id);
-  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).back().id(),
-            write_id);
-  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).back().ref_count(),
-            1u);
+  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
+            first_id);
+  EXPECT_NE(sequence.last_block_id(BlockType::LINEAR), first_id);
   EXPECT_EQ(
       manager.leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(), 2u);
   manager.deallocate_for_sequence(&sequence);
@@ -2605,81 +2339,6 @@ TEST_P(LinearStateWindowTest, ColdPrefillRequiresPrivateWriteSlot) {
   manager->deallocate_for_sequence(&sequence);
 }
 
-TEST_P(LinearStateWindowTest, NonOverlapDecodePredictsAndRetiresCheckpoint) {
-  for (const bool concurrent : {false, true}) {
-    SCOPED_TRACE(concurrent);
-    auto manager = make_manager(3, 256, 0, concurrent);
-    Sequence sequence = make_sequence(0, {7, 7, 7});
-    ASSERT_TRUE(manager->allocate_sequence(&sequence, 3));
-    const int32_t initial_id = sequence.last_block_id(BlockType::LINEAR);
-    finish_input(sequence, 3);
-    sequence.append_token(8);
-    EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
-
-    ASSERT_TRUE(manager->allocate_sequence(&sequence, 4));
-    ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
-    EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
-              initial_id);
-    const int32_t rolled_id = sequence.last_block_id(BlockType::LINEAR);
-    EXPECT_NE(rolled_id, initial_id);
-
-    sequence.append_token(9);
-    EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 4u);
-    sequence.kv_state().set_kv_written_tokens_num(4);
-    ASSERT_TRUE(manager->allocate_sequence(&sequence, 5));
-    ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
-    EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), rolled_id);
-
-    BlockManager* leaf =
-        manager->leaf_entries().at(BlockType::LINEAR).leaf.get();
-    EXPECT_EQ(leaf->num_blocks_in_prefix_cache(), 0u);
-    manager->deallocate_for_sequence(&sequence);
-    EXPECT_EQ(leaf->num_used_blocks(), 0u);
-  }
-}
-
-TEST_P(LinearStateWindowTest, OverlapDecodePredictsAndResolvesCheckpoint) {
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() = 8;
-  for (const bool checkpoint_hit : {false, true}) {
-    SCOPED_TRACE(checkpoint_hit);
-    // Prefix cache off sizes the linear slot as max(block size, chunk). Keep
-    // the KV block at the chunk so both modes share this checkpoint grid.
-    auto manager = make_manager(4, 256, 3, false, /*block_size=*/8);
-    Sequence sequence = make_sequence(0, std::vector<int32_t>(6, 7), true);
-    ASSERT_TRUE(manager->allocate_sequence(&sequence, 6));
-    finish_input(sequence, 6);
-
-    ASSERT_TRUE(manager->allocate_sequence(&sequence, 10));
-    EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 6u);
-    ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
-    const int32_t initial_id = sequence.last_block_id(BlockType::LINEAR);
-    const int32_t historical_id =
-        sequence.kv_state().blocks(BlockType::LINEAR).front().id();
-    EXPECT_NE(initial_id, historical_id);
-
-    sequence.set_accepted_length(checkpoint_hit ? 1 : 0);
-    sequence.kv_state().set_kv_cache_tokens_num(checkpoint_hit ? 8 : 7);
-    sequence.kv_state().set_kv_written_tokens_num(checkpoint_hit ? 8 : 7);
-    ASSERT_TRUE(manager->allocate_sequence(&sequence, 12));
-    if (checkpoint_hit) {
-      // Cache 8 is the KV boundary, so the historical slot is retired.
-      // The next speculative span (8 + 3 + 1) stays inside that block, so
-      // the live slot is not paired with a new write slot.
-      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
-      EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), initial_id);
-    } else {
-      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
-      EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
-                initial_id);
-      EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), historical_id);
-      EXPECT_EQ(
-          manager->leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(),
-          2u);
-    }
-    manager->deallocate_for_sequence(&sequence);
-  }
-}
-
 TEST_P(LinearStateWindowTest, FusedDecodeDoesNotSwapSharedPrefillFront) {
   SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() = 8;
   for (const bool overlap : {false, true}) {
@@ -2705,11 +2364,10 @@ TEST_P(LinearStateWindowTest, FusedDecodeDoesNotSwapSharedPrefillFront) {
       finish_input(sequence, decode_cursor);
       sequence.set_accepted_length(overlap ? 1 : 0);
       ASSERT_FALSE(sequence.is_prefill_stage());
-      ASSERT_FALSE(last_decode_step_crosses_checkpoint(sequence, 8));
       ASSERT_TRUE(manager->allocate_sequence(&sequence, decode_cursor + 3));
 
       const Slice<Block> decode = sequence.kv_state().blocks(BlockType::LINEAR);
-      ASSERT_EQ(decode.size(), decode_cursor == 12 ? 1u : 2u);
+      ASSERT_EQ(decode.size(), 1u);
       EXPECT_EQ(decode.front().id(), prefill_live_id);
       EXPECT_NE(decode.back().id(), prefill_checkpoint_id);
       if (GetParam()) {
@@ -2723,6 +2381,193 @@ TEST_P(LinearStateWindowTest, FusedDecodeDoesNotSwapSharedPrefillFront) {
       }
       manager->deallocate_for_sequence(&sequence);
     }
+  }
+}
+
+TEST_P(LinearStateWindowTest, DecodeAlwaysKeepsSingleLinearBlock) {
+  for (const bool is_decode : {false, true}) {
+    for (const bool overlap : {false, true}) {
+      SCOPED_TRACE(is_decode);
+      SCOPED_TRACE(overlap);
+      CompositeBlockManager::Options options;
+      options.num_blocks(64)
+          .kv_block_size(4)
+          .enable_prefix_cache(GetParam())
+          .instance_is_decode(is_decode)
+          .num_speculative_tokens(3)
+          .enable_schedule_overlap(overlap);
+      options.block_pools()[BlockType::KV] = 64;
+      options.block_pools()[BlockType::LINEAR] = 8;
+      CompositeBlockManager manager(build_composite_leaves(options), options);
+      Sequence sequence =
+          make_sequence(0, std::vector<int32_t>(10, 7), overlap);
+      if (is_decode) {
+        sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
+        ASSERT_TRUE(manager.allocate_sequence(&sequence, 10));
+        finish_input(sequence, 10);
+      } else {
+        ASSERT_TRUE(manager.allocate_sequence(&sequence, 8));
+        finish_input(sequence, 8);
+        ASSERT_TRUE(manager.allocate_sequence(&sequence, 10));
+        ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+        finish_input(sequence, 10);
+      }
+      const int32_t live_id = sequence.last_block_id(BlockType::LINEAR);
+      // Pin the live block to emulate Batch::inflight_blocks_ under overlap.
+      Block inflight = sequence.kv_state().blocks(BlockType::LINEAR).back();
+      for (size_t step = 0; step < 12; ++step) {
+        sequence.append_token(static_cast<int32_t>(20 + step));
+        ASSERT_TRUE(
+            manager.allocate_sequence(&sequence, sequence.num_tokens()));
+        ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
+        EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), live_id);
+        sequence.kv_state().set_kv_cache_tokens_num(sequence.num_tokens());
+        sequence.kv_state().set_kv_written_tokens_num(sequence.num_tokens());
+      }
+      inflight = Block();
+      manager.deallocate_for_sequence(&sequence);
+      EXPECT_EQ(
+          manager.leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(),
+          0u);
+    }
+  }
+}
+
+TEST(CompositeBlockManagerTest, LinearModelDisablesDecodePrefixCache) {
+  // 1) Disaggregated Decode instance with LINEAR disables prefix cache
+  //    completely even when enable_prefix_cache(true) is requested.
+  {
+    CompositeBlockManager::Options decode_opts;
+    decode_opts.num_blocks(64)
+        .kv_block_size(4)
+        .enable_prefix_cache(true)
+        .instance_is_decode(true);
+    decode_opts.block_pools()[BlockType::KV] = 64;
+    decode_opts.block_pools()[BlockType::LINEAR] = 8;
+    CompositeBlockManager decode_mgr(build_composite_leaves(decode_opts),
+                                     decode_opts);
+    EXPECT_FALSE(decode_mgr.prefix_cache_enabled());
+    EXPECT_FALSE(decode_mgr.has_prefix_leaf(BlockType::KV));
+    EXPECT_FALSE(decode_mgr.has_prefix_leaf(BlockType::LINEAR));
+
+    Sequence seq = MakeTestSequence(0, std::vector<int32_t>(12, 5));
+    seq.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
+    decode_mgr.allocate_shared_for_sequence(&seq);
+    EXPECT_EQ(seq.kv_cache_tokens_num(), 0u);
+    ASSERT_TRUE(decode_mgr.allocate_sequence(&seq, 12));
+    seq.kv_state().set_kv_cache_tokens_num(12);
+    seq.kv_state().set_kv_written_tokens_num(12);
+    for (int32_t i = 0; i < 8; ++i) {
+      seq.append_token(100 + i);
+      ASSERT_TRUE(decode_mgr.allocate_sequence(&seq, seq.num_tokens()));
+      EXPECT_EQ(seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
+      seq.kv_state().set_kv_cache_tokens_num(seq.num_tokens());
+      seq.kv_state().set_kv_written_tokens_num(seq.num_tokens());
+    }
+    decode_mgr.deallocate_for_sequence(&seq);
+    EXPECT_EQ(decode_mgr.num_blocks_in_prefix_cache(), 0u);
+  }
+
+  // 2) Aggregated PD with LINEAR caches prefill prompt blocks, but does NOT
+  //    publish decode-generated KV/LINEAR blocks beyond prompt_tokens.
+  {
+    CompositeBlockManager::Options agg_opts;
+    agg_opts.num_blocks(64)
+        .kv_block_size(4)
+        .enable_prefix_cache(true)
+        .instance_is_decode(false);
+    agg_opts.block_pools()[BlockType::KV] = 64;
+    agg_opts.block_pools()[BlockType::LINEAR] = 8;
+    CompositeBlockManager agg_mgr(build_composite_leaves(agg_opts), agg_opts);
+    EXPECT_TRUE(agg_mgr.prefix_cache_enabled());
+
+    // Prompt = 10 tokens (block_size=4 -> 2 full prompt blocks = 8 tokens).
+    std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    Sequence seq = MakeTestSequence(0, prompt);
+    ASSERT_TRUE(agg_mgr.allocate_sequence(&seq, 8));
+    seq.kv_state().set_kv_cache_tokens_num(8);
+    seq.kv_state().set_kv_written_tokens_num(8);
+    ASSERT_TRUE(agg_mgr.allocate_sequence(&seq, 10));
+    seq.kv_state().set_kv_cache_tokens_num(10);
+    seq.kv_state().set_kv_written_tokens_num(10);
+    // Generate 10 decode tokens (total 20 tokens -> blocks 2, 3, 4 are decode).
+    std::vector<int32_t> full_tokens = prompt;
+    for (int32_t i = 0; i < 10; ++i) {
+      seq.append_token(100 + i);
+      full_tokens.push_back(100 + i);
+      ASSERT_TRUE(agg_mgr.allocate_sequence(&seq, seq.num_tokens()));
+      EXPECT_EQ(seq.kv_state().num_blocks(BlockType::LINEAR), 1u);
+      seq.kv_state().set_kv_cache_tokens_num(seq.num_tokens());
+      seq.kv_state().set_kv_written_tokens_num(seq.num_tokens());
+    }
+    agg_mgr.deallocate_for_sequence(&seq);
+
+    // Only the 2 prompt KV blocks + 1 prompt LINEAR checkpoint (at 8) should be
+    // cached; none of the decode blocks [8..20) may be cached.
+    EXPECT_EQ(agg_mgr.leaf_entries()
+                  .at(BlockType::KV)
+                  .leaf->num_blocks_in_prefix_cache(),
+              2u);
+    EXPECT_EQ(agg_mgr.leaf_entries()
+                  .at(BlockType::LINEAR)
+                  .leaf->num_blocks_in_prefix_cache(),
+              1u);
+    Sequence probe = MakeTestSequence(1, full_tokens);
+    EXPECT_EQ(agg_mgr.prefix_hit_tokens(probe), 8u);
+  }
+
+  // 3) Preemption recompute in Aggregated PD must not publish LINEAR
+  //    checkpoints beyond prompt_limit.
+  {
+    CompositeBlockManager::Options agg_opts;
+    agg_opts.num_blocks(64)
+        .kv_block_size(4)
+        .enable_prefix_cache(true)
+        .instance_is_decode(false);
+    agg_opts.block_pools()[BlockType::KV] = 64;
+    agg_opts.block_pools()[BlockType::LINEAR] = 8;
+    CompositeBlockManager agg_mgr(build_composite_leaves(agg_opts), agg_opts);
+
+    // Prompt = 6 tokens (prompt checkpoint only at 4); complete prefill,
+    // generate 6 decode tokens, then reset kv_state to simulate preemption
+    // recompute spanning 12 tokens across chunk boundaries 4, 8, 12.
+    Sequence seq = MakeTestSequence(0, {1, 2, 3, 4, 5, 6});
+    seq.kv_state().set_kv_cache_tokens_num(6);
+    seq.kv_state().set_kv_written_tokens_num(6);
+    for (int32_t i = 0; i < 6; ++i) {
+      seq.append_token(50 + i);
+      seq.kv_state().set_kv_cache_tokens_num(seq.num_tokens());
+      seq.kv_state().set_kv_written_tokens_num(seq.num_tokens());
+    }
+    seq.kv_state().reset();
+    ASSERT_TRUE(seq.is_prefill_stage());
+    ASSERT_EQ(seq.num_prompt_tokens(), 6u);
+    ASSERT_EQ(seq.num_tokens(), 12u);
+
+    ASSERT_TRUE(agg_mgr.allocate_sequence(&seq, 4));
+    seq.kv_state().set_kv_cache_tokens_num(4);
+    seq.kv_state().set_kv_written_tokens_num(4);
+    ASSERT_TRUE(agg_mgr.allocate_sequence(&seq, 8));
+    seq.kv_state().set_kv_cache_tokens_num(8);
+    seq.kv_state().set_kv_written_tokens_num(8);
+    ASSERT_TRUE(agg_mgr.allocate_sequence(&seq, 12));
+    seq.kv_state().set_kv_cache_tokens_num(12);
+    seq.kv_state().set_kv_written_tokens_num(12);
+    agg_mgr.deallocate_for_sequence(&seq);
+
+    // Only checkpoint at 4 (<= prompt_limit=6) may be cached; checkpoint at 8
+    // (> prompt_limit) must not pollute the LINEAR HBM prefix cache.
+    EXPECT_EQ(agg_mgr.leaf_entries()
+                  .at(BlockType::KV)
+                  .leaf->num_blocks_in_prefix_cache(),
+              1u);
+    EXPECT_EQ(agg_mgr.leaf_entries()
+                  .at(BlockType::LINEAR)
+                  .leaf->num_blocks_in_prefix_cache(),
+              1u);
+    Sequence probe =
+        MakeTestSequence(1, {1, 2, 3, 4, 5, 6, 50, 51, 52, 53, 54, 55, 56});
+    EXPECT_EQ(agg_mgr.prefix_hit_tokens(probe), 4u);
   }
 }
 
@@ -4096,7 +3941,8 @@ TEST(CompositeBlockManagerTest,
     ASSERT_TRUE(swa_leaf->options().enable_prefix_cache());
     const size_t initial_free = swa_leaf->num_free_blocks();
 
-    Sequence seq = MakeTestSequence(0, std::vector<int32_t>(kChunkTokens * 2, 3));
+    Sequence seq =
+        MakeTestSequence(0, std::vector<int32_t>(kChunkTokens * 2, 3));
     ASSERT_TRUE(pool.allocate(&seq, kChunkTokens));
     seq.kv_state().set_kv_cache_tokens_num(kChunkTokens);
     ASSERT_TRUE(pool.allocate(&seq, kChunkTokens * 2));
@@ -4125,7 +3971,8 @@ TEST(CompositeBlockManagerTest,
     const BlockManager* swa_leaf = pool.leaf_of(0, BlockType::SWA);
     ASSERT_EQ(swa_leaf->num_free_blocks(), 4u);
 
-    Sequence seq = MakeTestSequence(1, std::vector<int32_t>(kChunkTokens * 2, 4));
+    Sequence seq =
+        MakeTestSequence(1, std::vector<int32_t>(kChunkTokens * 2, 4));
     ASSERT_TRUE(pool.allocate(&seq, kChunkTokens));
     ASSERT_EQ(swa_leaf->num_free_blocks(), 0u);
     seq.kv_state().set_kv_cache_tokens_num(kChunkTokens);
@@ -4152,12 +3999,14 @@ TEST(CompositeBlockManagerTest,
         .enable_swa_prefix_replay(true)
         .enable_schedule_overlap(true)
         .dp_size(1)
-        .block_pools({{BlockType::KV, 5}, {BlockType::SWA, 16}});  // 4 usable KV
+        .block_pools(
+            {{BlockType::KV, 5}, {BlockType::SWA, 16}});  // 4 usable KV
     block_test::TestBlockManagerPool pool(options);
     const BlockManager* swa_leaf = pool.leaf_of(0, BlockType::SWA);
     const size_t initial_free = swa_leaf->num_free_blocks();
 
-    Sequence seq = MakeTestSequence(2, std::vector<int32_t>(kChunkTokens * 2, 5));
+    Sequence seq =
+        MakeTestSequence(2, std::vector<int32_t>(kChunkTokens * 2, 5));
     ASSERT_TRUE(pool.allocate(&seq, kChunkTokens));
     ASSERT_EQ(swa_leaf->num_free_blocks(), initial_free - kChunkBlocks);
     seq.kv_state().set_kv_cache_tokens_num(kChunkTokens);

@@ -219,13 +219,13 @@ ContinuousScheduler::ContinuousScheduler(Engine* engine, const Options& options)
   kv_cache_manager_ = pool;
   CHECK(kv_cache_manager_ != nullptr);
 
+  const auto& cache_options = pool->options();
   enable_prefix_cache_ =
-      ::xllm::KVCacheConfig::get_instance().enable_prefix_cache();
+      ::xllm::KVCacheConfig::get_instance().enable_prefix_cache() &&
+      cache_options.enable_prefix_cache();
   enable_in_batch_prefix_cache_ =
       enable_prefix_cache_ &&
       ::xllm::KVCacheConfig::get_instance().enable_in_batch_prefix_cache();
-
-  const auto& cache_options = pool->options();
   if (cache_options.block_pools().empty() ||
       cache_options.has_block_pool(BlockType::KV)) {
     // All DP groups have the same configured capacity. A single request

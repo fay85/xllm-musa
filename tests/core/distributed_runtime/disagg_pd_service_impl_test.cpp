@@ -1184,4 +1184,53 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   EXPECT_EQ(engine.unlink_cluster_calls, 1);
 }
 
+TEST_F(DisaggPDServiceImplTest,
+       LinearDecodeRejectsBestOfWhenGlobalPrefixCacheEnabled) {
+  ScopedConfigValue<bool> prefix_cache_guard(
+      KVCacheConfig::get_instance().enable_prefix_cache(), true);
+
+  BlockManagerPool::Options pool_options;
+  pool_options.num_blocks(16)
+      .kv_block_size(4)
+      .enable_prefix_cache(true)
+      .enable_disagg_pd(true)
+      .instance_is_decode(true);
+  pool_options.block_pools()[BlockType::KV] = 16;
+  pool_options.block_pools()[BlockType::LINEAR] = 8;
+  FakeEngine engine(pool_options);
+  ASSERT_FALSE(engine.block_manager_pool()->options().enable_prefix_cache());
+
+  DisaggPDScheduler::Options options;
+  options.enable_disagg_pd(true)
+      .enable_schedule_overlap(false)
+      .instance_role(InstanceRole::DECODE)
+      .max_tokens_per_batch(32)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_chunk_for_prefill(32)
+      .dp_size(1);
+  TestDisaggPDScheduler scheduler(&engine, options);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+
+  proto::DisaggRequest req_best_of_2;
+  req_best_of_2.set_req_id("linear-decode-best-of-2");
+  req_best_of_2.set_prompt("prompt");
+  req_best_of_2.add_prompt_tokens(1);
+  req_best_of_2.set_n(1);
+  req_best_of_2.set_best_of(2);
+  req_best_of_2.set_max_tokens(16);
+  req_best_of_2.set_max_context_len(64);
+  req_best_of_2.set_seq_capacity(64);
+  req_best_of_2.set_offline(true);
+  auto rejected = impl.generate_request(req_best_of_2);
+  EXPECT_EQ(rejected.request, nullptr);
+  EXPECT_FALSE(rejected.status.ok());
+
+  proto::DisaggRequest req_best_of_1 = req_best_of_2;
+  req_best_of_1.set_req_id("linear-decode-best-of-1");
+  req_best_of_1.set_best_of(1);
+  auto accepted = impl.generate_request(req_best_of_1);
+  EXPECT_NE(accepted.request, nullptr);
+  EXPECT_TRUE(accepted.status.ok());
+}
+
 }  // namespace xllm

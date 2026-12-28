@@ -116,8 +116,11 @@ DisaggPDServiceImpl::RequestBuildResult DisaggPDServiceImpl::generate_request(
   // instance: only the first sequence's KV is pulled from prefill, and
   // the remaining best_of-1 sequences are expanded locally and reuse the
   // first sequence's prompt KV via prefix cache.
-  if (req.best_of() > 1 &&
-      !::xllm::KVCacheConfig::get_instance().enable_prefix_cache()) {
+  const bool decode_prefix_cache_enabled =
+      ::xllm::KVCacheConfig::get_instance().enable_prefix_cache() &&
+      (engine_ == nullptr || engine_->block_manager_pool() == nullptr ||
+       engine_->block_manager_pool()->options().enable_prefix_cache());
+  if (req.best_of() > 1 && !decode_prefix_cache_enabled) {
     LOG(ERROR) << "best_of > 1 in disaggregated PD mode requires "
                << "prefix caching enabled on the decode instance, "
                << "request_id=" << req.req_id()

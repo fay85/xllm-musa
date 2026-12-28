@@ -44,6 +44,7 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
 
  private:
+  bool has_host_swa_offload() const;
   bool can_recycle_scheduled_blocks() const;
   std::vector<size_t> collect_recyclable_scheduled_blocks(
       Sequence* seq,

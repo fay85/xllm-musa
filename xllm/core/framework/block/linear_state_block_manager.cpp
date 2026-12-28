@@ -28,32 +28,6 @@ limitations under the License.
 
 namespace xllm {
 
-bool last_decode_step_crosses_checkpoint(const Sequence& sequence,
-                                         size_t checkpoint_stride) {
-  return last_decode_step_checkpoint_row(sequence, checkpoint_stride)
-      .has_value();
-}
-
-std::optional<size_t> last_decode_step_checkpoint_row(
-    const Sequence& sequence,
-    size_t checkpoint_stride) {
-  CHECK_GT(checkpoint_stride, 0u);
-  // HBM cache only. Use confirmed written tokens so overlap scheduling does
-  // not shift the completed decode step ahead by an unconfirmed token.
-  const size_t confirmed_tokens = sequence.kv_state().kv_written_tokens_num();
-  const size_t accepted_length = sequence.accepted_length();
-  if (confirmed_tokens <= accepted_length + 1) {
-    return std::nullopt;
-  }
-  const size_t begin = confirmed_tokens - accepted_length - 1;
-  if (begin / checkpoint_stride == confirmed_tokens / checkpoint_stride) {
-    return std::nullopt;
-  }
-  const size_t boundary =
-      confirmed_tokens / checkpoint_stride * checkpoint_stride;
-  return boundary - begin - 1;
-}
-
 LinearStateBlockManager::LinearStateBlockManager(const Options& options)
     : BlockManagerImpl(options) {
   CHECK(options_.block_type() == BlockType::LINEAR)
@@ -71,7 +45,8 @@ LinearStateBlockManager::allocate_for_sequence(Sequence* seq,
   if (seq == nullptr) {
     return std::nullopt;
   }
-  if (seq->is_prefill_stage()) {
+  if (seq->is_prefill_stage() && !options_.instance_is_decode() &&
+      seq->cache_allocation_mode() != CacheAllocationMode::DECODE_RECEIVE) {
     return allocate_prefill(seq, seq->kv_state());
   }
   return allocate_decode(seq, seq->kv_state());
@@ -226,11 +201,16 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_prefill(
     return std::vector<Block>{};
   }
 
-  // Publish the completed HBM read source at a checkpoint boundary.
+  // Publish the completed HBM read source at a prompt checkpoint boundary.
+  // Decode-generated tokens (e.g., recomputed after preemption) are never
+  // prefix-cached for LINEAR models.
   if (!seq->is_graph_warmup() && prefix_cache_ != nullptr && !blocks->empty()) {
     const size_t stride = block_size();
     const size_t cached_tokens = seq->kv_cache_tokens_num();
-    if (cached_tokens != 0 && cached_tokens % stride == 0) {
+    const size_t prompt_limit =
+        std::max(seq->num_prompt_tokens(), seq->volatile_num_prompt_tokens());
+    if (cached_tokens != 0 && cached_tokens <= prompt_limit &&
+        cached_tokens % stride == 0) {
       const size_t checkpoint_index = cached_tokens / stride;
       const LeafBlockHashes owned_hashes =
           compute_leaf_block_hashes(*seq, *this);
@@ -248,7 +228,7 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_prefill(
 }
 
 std::optional<std::vector<Block>> LinearStateBlockManager::allocate_decode(
-    Sequence* seq,
+    Sequence* /*seq*/,
     KVCacheState& kv_state) {
   std::vector<Block>* blocks = kv_state.mutable_blocks(BlockType::LINEAR);
   CHECK_LE(blocks->size(), 2u);
@@ -261,47 +241,12 @@ std::optional<std::vector<Block>> LinearStateBlockManager::allocate_decode(
   }
 
   CHECK(blocks->back().is_valid());
-  const bool can_write_in_place = blocks->back().ref_count() == 1;
-  const size_t checkpoint_stride = block_size();
-  const size_t cached_tokens = seq->kv_state().kv_cache_tokens_num();
-  const size_t written_tokens = seq->kv_state().kv_written_tokens_num();
-  // An unconfirmed step landing on a checkpoint boundary (for example, an
-  // aligned prompt tail under schedule overlap) has not yet been confirmed or
-  // offloaded; preserve its slot as the read source rather than overwriting it
-  // in place on the next decode step.
-  const bool unconfirmed_boundary_write =
-      cached_tokens > 0 && cached_tokens % checkpoint_stride == 0 &&
-      written_tokens < cached_tokens;
-
+  // Decode never checkpoints or prefix-caches LINEAR state; retain only the
+  // single live slot and update it in place.
   if (blocks->size() == 2) {
-    const Block& previous_read = blocks->front();
-    if (previous_read.is_valid() && previous_read.ref_count() == 1 &&
-        (!can_write_in_place ||
-         !last_decode_step_crosses_checkpoint(*seq, checkpoint_stride))) {
-      std::iter_swap(blocks->begin(), blocks->begin() + 1);
-      return std::vector<Block>{};
-    }
-    if (can_write_in_place) {
-      blocks->erase(blocks->begin());
-    }
+    blocks->erase(blocks->begin());
   }
-
-  const size_t decode_width =
-      static_cast<size_t>(options_.num_speculative_tokens()) + 1;
-  if (can_write_in_place && !unconfirmed_boundary_write &&
-      decode_width < checkpoint_stride - cached_tokens % checkpoint_stride) {
-    return std::vector<Block>{};
-  }
-  std::vector<Block> allocated = block_allocator()->allocate(1);
-  if (!can_write_in_place) {
-    if (allocated.empty()) {
-      return std::nullopt;
-    }
-    if (blocks->size() == 2) {
-      blocks->erase(blocks->begin());
-    }
-  }
-  return allocated;
+  return std::vector<Block>{};
 }
 
 void LinearStateBlockManager::cache(const Slice<int32_t>& token_ids,

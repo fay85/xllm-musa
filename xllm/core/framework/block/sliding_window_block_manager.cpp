@@ -143,8 +143,7 @@ SlidingWindowBlockManager::allocate_for_sequence(Sequence* seq,
                      std::make_move_iterator(fresh.begin()),
                      std::make_move_iterator(fresh.end()));
     VLOG(1) << "[SwaRecycle] request_id=" << seq->request_id()
-            << " dp_rank=" << seq->dp_rank()
-            << " target_tokens=" << num_tokens
+            << " dp_rank=" << seq->dp_rank() << " target_tokens=" << num_tokens
             << " scheduled_tokens=" << kv_state.kv_cache_tokens_num()
             << " written_tokens=" << kv_state.kv_written_tokens_num()
             << " recycled=" << reuse_count << " fresh_alloc=" << alloc_count
@@ -270,6 +269,18 @@ void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence* seq,
       BlockType::SWA, std::move(retained), keep);
 }
 
+bool SlidingWindowBlockManager::has_host_swa_offload() const {
+  if (options_.host_num_blocks_by_type().contains(BlockType::SWA)) {
+    return true;
+  }
+  for (const auto& counts : options_.host_counts_by_owner()) {
+    if (counts.contains(BlockType::SWA)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool SlidingWindowBlockManager::can_recycle_scheduled_blocks() const {
   if (options_.enable_prefix_cache() || prefix_cache_ != nullptr) {
     return false;
@@ -279,15 +290,7 @@ bool SlidingWindowBlockManager::can_recycle_scheduled_blocks() const {
   if (options_.enable_swa_prefix_replay()) {
     return true;
   }
-  if (options_.host_num_blocks_by_type().contains(BlockType::SWA)) {
-    return false;
-  }
-  for (const auto& counts : options_.host_counts_by_owner()) {
-    if (counts.contains(BlockType::SWA)) {
-      return false;
-    }
-  }
-  return true;
+  return !has_host_swa_offload();
 }
 
 std::vector<size_t>
@@ -312,8 +315,7 @@ SlidingWindowBlockManager::collect_recyclable_scheduled_blocks(
         << "[SwaRecycle] skip_cached_swa request_id=" << seq->request_id()
         << " swa_cached_blocks=" << kv_state.num_cached_blocks(block_type())
         << " swa_prefix_cached_blocks="
-        << kv_state.prefix_cached_blocks(block_type())
-        << " host_swa_blocks="
+        << kv_state.prefix_cached_blocks(block_type()) << " host_swa_blocks="
         << seq->host_kv_state().blocks(block_type()).size();
     return indices;
   }
@@ -369,8 +371,15 @@ void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,
     return;
   }
   // Under schedule overlap, keep the previous step's tail blocks intact until
-  // its HBM writes are confirmed and available for offload.
-  const size_t window_cursor = seq->kv_state().kv_written_tokens_num();
+  // its HBM writes are confirmed and hash-ready for prefix cache / offload.
+  size_t window_cursor = seq->kv_state().kv_written_tokens_num();
+  const size_t lookahead = options_.num_lookahead_tokens();
+  if (lookahead > 0 && !options_.enable_swa_prefix_replay() &&
+      (options_.enable_prefix_cache() || has_host_swa_offload())) {
+    const size_t hashable = seq->hash_tokens().size();
+    const size_t ready_tokens = hashable > lookahead ? hashable - lookahead : 0;
+    window_cursor = std::min(window_cursor, ready_tokens);
+  }
   const size_t release_blocks =
       num_out_of_window_blocks(kv_state, window_cursor);
   if (release_blocks == 0) {

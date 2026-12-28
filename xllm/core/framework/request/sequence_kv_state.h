@@ -44,6 +44,10 @@ class KVCacheState {
   // Monotonically advance kv_written_tokens_num_ (CHECKs num >= current value;
   // only reset() lowers it back to 0).
   void set_kv_written_tokens_num(size_t num);
+  // Previous confirmed value of kv_written_tokens_num_ before the latest
+  // advance. Used by LINEAR prompt-tail offload when an overlapped trailing
+  // prefill remainder retires before offload collection runs.
+  size_t prev_written_tokens_num() const { return prev_written_tokens_num_; }
 
   const std::map<BlockType, std::vector<Block>>& blocks() const {
     return composite_blocks_;
@@ -165,6 +169,7 @@ class KVCacheState {
 
   // HBM: number of tokens already written (or H2D-dispatched) into HBM media.
   size_t kv_written_tokens_num_ = 0;
+  size_t prev_written_tokens_num_ = 0;
 
   // Number of tokens matched from prefix cache on this tier (HBM or Host).
   size_t prefix_cached_tokens_ = 0;

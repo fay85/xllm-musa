@@ -3366,7 +3366,8 @@ TEST(HierarchyBlockManagerPoolTest,
 TEST(HierarchyBlockManagerPoolTest,
      MultiChunkPrefillOverlapOffloadsInterimKvAndTerminalTailLinear) {
   constexpr int32_t kBlockSize = 128;
-  constexpr size_t kPromptTokens = 2 * kBlockSize;
+  constexpr size_t kPromptTail = 2 * kBlockSize;
+  constexpr size_t kPromptTokens = kPromptTail + 4;
   auto options = make_flat_kv_options();
   options.kv_block_size(kBlockSize)
       .linear_checkpoint_stride(kBlockSize)
@@ -3393,21 +3394,21 @@ TEST(HierarchyBlockManagerPoolTest,
   sequence.kv_state().set_kv_cache_tokens_num(kBlockSize);
 
   // Step 1: Chunk 1 [128, 256) before Chunk 0 confirms.
-  ASSERT_TRUE(pool.allocate(&sequence, kPromptTokens));
+  ASSERT_TRUE(pool.allocate(&sequence, kPromptTail));
   const int32_t tail_linear_id = sequence.last_block_id(BlockType::LINEAR);
   std::vector<Block> chunk1_inflight = sequence.get_inflight_blocks();
-  sequence.kv_state().set_kv_cache_tokens_num(kPromptTokens);
+  sequence.kv_state().set_kv_cache_tokens_num(kPromptTail);
   pool.transfer_blocks();
   EXPECT_TRUE(engine.offloads_.empty());
 
   // End of Step 1: Chunk 0 confirms.
   sequence.kv_state().set_kv_written_tokens_num(kBlockSize);
 
-  // Step 2: overlap Decode 0 allocates while Chunk 1 is still in flight.
-  // Chunk 0 KV offloads immediately; LINEAR rotates tail writer to front.
-  sequence.append_token(/*fake placeholder=*/-1);
-  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-  sequence.kv_state().set_kv_cache_tokens_num(kPromptTokens + 1);
+  // Step 2: overlap Chunk 2 [256, 260) allocates while Chunk 1 is still in
+  // flight. Chunk 0 KV offloads immediately; LINEAR rotates tail writer to
+  // front.
+  ASSERT_TRUE(pool.allocate(&sequence, kPromptTokens));
+  sequence.kv_state().set_kv_cache_tokens_num(kPromptTokens);
   ASSERT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).size(), 2u);
   EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
             tail_linear_id);
@@ -3419,11 +3420,9 @@ TEST(HierarchyBlockManagerPoolTest,
   EXPECT_EQ(engine.offloads_.back().infos.size(), 1u);
   EXPECT_EQ(engine.offloads_.back().infos.front().block_type, BlockType::KV);
 
-  // End of Step 2: Chunk 1 retires, confirms HBM, and commits the first
-  // generated token (e.g. finishing with max_tokens == 1 before Decode 1).
+  // End of Step 2: Chunk 1 retires and confirms HBM at kPromptTail.
   chunk1_inflight.clear();
-  sequence.update_last_step_token(Token(29), /*token_offset=*/0);
-  sequence.kv_state().set_kv_written_tokens_num(kPromptTokens);
+  sequence.kv_state().set_kv_written_tokens_num(kPromptTail);
 
   // Step 3: terminal deallocate offloads tail KV + rotated front LINEAR slot.
   pool.deallocate(&sequence);
@@ -3535,9 +3534,10 @@ TEST(HierarchyBlockManagerPoolTest,
   // Deliberately omit BlockType::EMBEDDING (non-MTP model).
   FakePrefetchEngine engine(/*worker_count=*/2);
   TestHierarchyPool pool(options, &engine);
-  Sequence sequence = make_test_sequence(0,
-                                         std::vector<int32_t>(kBlockSize, 13),
-                                         /*enable_schedule_overlap=*/true);
+  Sequence sequence =
+      make_test_sequence(0,
+                         std::vector<int32_t>(kBlockSize + 4, 13),
+                         /*enable_schedule_overlap=*/true);
   const auto cleanup = folly::makeGuard([&] {
     pool.deallocate(&sequence);
     pool.transfer_blocks();
@@ -3548,19 +3548,19 @@ TEST(HierarchyBlockManagerPoolTest,
   std::vector<Block> prefill_inflight = sequence.get_inflight_blocks();
   sequence.kv_state().set_kv_cache_tokens_num(kBlockSize);
 
-  // Overlap Decode 0 runs while prefill is still in flight.
-  sequence.append_token(/*fake placeholder=*/-1);
-  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-  sequence.kv_state().set_kv_cache_tokens_num(kBlockSize + 1);
+  // Overlapped prefill remainder rotates writer_id to front().
+  ASSERT_TRUE(pool.allocate(&sequence, kBlockSize + 4));
+  sequence.kv_state().set_kv_cache_tokens_num(kBlockSize + 4);
   pool.transfer_blocks();
   EXPECT_TRUE(engine.offloads_.empty());
 
-  // Prefill retires and confirms; next allocate offloads KV + front LINEAR.
+  // Chunk 1 retires and confirms; next allocate offloads KV + front LINEAR
+  // before decode collapses LINEAR to a single slot.
   prefill_inflight.clear();
-  sequence.update_last_step_token(Token(17), /*token_offset=*/0);
   sequence.kv_state().set_kv_written_tokens_num(kBlockSize);
   sequence.append_token(/*fake placeholder=*/-1);
   ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
+  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   pool.transfer_blocks();
   EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), kBlockSize);
   ASSERT_EQ(engine.offloads_.size(), 1u);
@@ -3697,636 +3697,13 @@ TEST(HierarchyBlockManagerPoolTest, PrefillOffloadsOnlyTailLinearCheckpoint) {
   }
 }
 
-TEST(HierarchyBlockManagerPoolTest,
-     DecodeLinearOffloadKeepsLiveSlotWithInflightReferences) {
-  constexpr int32_t kKvBlockSize = 4;
-  constexpr size_t kAcceptedLength = 1;
-  const int32_t original_chunk_stride =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const auto restore_chunk_stride = folly::makeGuard([original_chunk_stride] {
-    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-        original_chunk_stride;
-  });
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-      kKvBlockSize;
-
-  for (const bool overlap : {false, true}) {
-    SCOPED_TRACE(overlap);
-    BlockManagerPool::Options options = make_flat_kv_options();
-    options.kv_block_size(kKvBlockSize)
-        .host_num_blocks_by_type(
-            {{BlockType::KV, 128}, {BlockType::LINEAR, 64}})
-        .enable_prefix_cache(false)
-        .enable_disagg_pd(true)
-        .instance_is_decode(true)
-        .enable_kvcache_store(true)
-        .num_speculative_tokens(kAcceptedLength)
-        .enable_schedule_overlap(overlap);
-    options.kv_block_size(kKvBlockSize);
-    options.block_pools()[BlockType::KV] = options.num_blocks();
-    options.block_pools()[BlockType::LINEAR] = 64;
-    options.block_pools()[BlockType::EMBEDDING] = 64;
-    HierarchyBlockManagerPool pool(options);
-    CompositeBlockManager* device =
-        HierarchyPoolTestPeer::device_composite(pool);
-    const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
-    std::map<BlockType, size_t> device_free_before;
-    std::map<BlockType, size_t> host_free_before;
-    for (const BlockType type : {BlockType::KV, BlockType::LINEAR}) {
-      device_free_before.emplace(
-          type, device->leaf_entries().at(type).leaf->num_free_blocks());
-      host_free_before.emplace(type,
-                               host_leaves.at(type).leaf->num_free_blocks());
-    }
-
-    Sequence sequence = make_test_sequence(
-        /*index=*/0, std::vector<int32_t>(9, 103), overlap);
-    auto cleanup = folly::makeGuard([&pool, &sequence] {
-      pool.deallocate(&sequence);
-      HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
-    });
-    sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
-    ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/9));
-    sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
-    sequence.kv_state().set_kv_written_tokens_num(
-        sequence.kv_state().kv_cache_tokens_num());
-    ASSERT_EQ(sequence.stage(), SequenceStage::DECODE);
-    auto append_generated_token = [&sequence, overlap](int32_t token_id) {
-      if (overlap) {
-        sequence.append_token(/*fake placeholder=*/-1);
-        sequence.update_last_step_token(Token(token_id), /*token_offset=*/0);
-      } else {
-        sequence.append_token(token_id);
-      }
-      sequence.kv_state().set_kv_written_tokens_num(
-          sequence.kv_state().kv_cache_tokens_num());
-    };
-    append_generated_token(104);
-    append_generated_token(105);
-    append_generated_token(106);
-    ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 11u);
-    sequence.set_accepted_length(0);
-    ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-    // 11 cached tokens complete two ordinary KV chunks (block_size 4), which
-    // collect_offload_pairs legitimately queues for host offload regardless
-    // of LINEAR state. The absence of a LINEAR pair is what this step is
-    // actually verifying: no checkpoint has completed yet.
-    ASSERT_EQ(HierarchyPoolTestPeer::take_linear_offload_pair(pool), nullptr);
-
-    const Slice<Block> hbm_before =
-        sequence.kv_state().blocks(BlockType::LINEAR);
-    const Slice<Block> host_before =
-        sequence.host_kv_state().blocks(BlockType::LINEAR);
-    ASSERT_EQ(hbm_before.size(), 2u);
-    ASSERT_EQ(host_before.size(), 2u);
-    EXPECT_FALSE(host_before.front().is_valid());
-    EXPECT_FALSE(host_before.back().is_valid());
-    const int32_t hbm_checkpoint_id = hbm_before.back().id();
-    const int32_t hbm_old_front_id = hbm_before.front().id();
-    // The pipeline lag puts the completed checkpoint at front under overlap.
-    const int32_t expected_hbm_checkpoint_id =
-        overlap ? hbm_old_front_id : hbm_checkpoint_id;
-
-    std::vector<Block> inflight_blocks;
-    inflight_blocks.reserve(hbm_before.size());
-    inflight_blocks.emplace_back(hbm_before.front());
-    inflight_blocks.emplace_back(hbm_before.back());
-    ASSERT_GT(hbm_before.front().ref_count(), 1u);
-    ASSERT_GT(hbm_before.back().ref_count(), 1u);
-
-    append_generated_token(107);
-    ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 12u);
-    ASSERT_EQ(sequence.kv_state().kv_written_tokens_num(), 12u);
-    if (overlap) {
-      // Model the in-flight next overlap step scheduled ahead of confirmation.
-      sequence.append_token(/*fake placeholder=*/-1);
-      ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 13u);
-    }
-    sequence.set_accepted_length(kAcceptedLength);
-    ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-
-    const Slice<Block> hbm_after =
-        sequence.kv_state().blocks(BlockType::LINEAR);
-    const Slice<Block> host_after =
-        sequence.host_kv_state().blocks(BlockType::LINEAR);
-    ASSERT_EQ(hbm_after.size(), 2u);
-    ASSERT_EQ(host_after.size(), 2u);
-    EXPECT_FALSE(host_after.front().is_valid());
-    EXPECT_FALSE(host_after.back().is_valid());
-    EXPECT_EQ(hbm_after.front().id(), hbm_checkpoint_id);
-    EXPECT_NE(hbm_after.back().id(), hbm_old_front_id);
-    EXPECT_NE(hbm_after.back().id(), hbm_checkpoint_id);
-    EXPECT_EQ(hbm_after.back().ref_count(), 1u);
-
-    std::shared_ptr<OffloadBlockPair> pair =
-        HierarchyPoolTestPeer::take_linear_offload_pair(pool);
-    ASSERT_NE(pair, nullptr);
-    EXPECT_EQ(pair->block_type, BlockType::LINEAR);
-    EXPECT_TRUE(pair->dsts.front().is_valid());
-    EXPECT_EQ(pair->src.id(), expected_hbm_checkpoint_id);
-    EXPECT_NE(pair->src.id(), hbm_after.back().id());
-    EXPECT_EQ(pair->checkpoint_row, kAcceptedLength);
-    EXPECT_EQ(pair->src.ref_count(), overlap ? 2u : 3u);
-    EXPECT_EQ(pair->dsts.front().ref_count(), 1u);
-    HierarchyPoolTestPeer::enqueue_offload_pair(pool, std::move(pair));
-
-    // Release the sequence, in-flight references, and queue; KV and LINEAR
-    // blocks in both tiers should be reclaimed.
-    pool.deallocate(&sequence);
-    inflight_blocks.clear();
-    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
-    cleanup.dismiss();
-    device->reset_prefix_cache();
-    HierarchyPoolTestPeer::host_block_managers(pool)
-        .front()
-        ->reset_prefix_cache();
-    EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
-    EXPECT_FALSE(pool.has_pending_async_block_release());
-    for (const BlockType type : {BlockType::KV, BlockType::LINEAR}) {
-      EXPECT_EQ(device->leaf_entries().at(type).leaf->num_free_blocks(),
-                device_free_before.at(type));
-      EXPECT_EQ(host_leaves.at(type).leaf->num_free_blocks(),
-                host_free_before.at(type));
-    }
-  }
-}
-
-// Decode LINEAR window around a checkpoint boundary.
-//
-// Prefix cache is off here, so the HBM stride is max(KV block, chunk). This
-// test pins the chunk to the KV block. Host LINEAR keeps prefix cache and
-// uses the KV block, so both tiers share the same grid.
-// Decode retains the latest output as the read source and allocates a write
-// slot when needed. The completed span is [cached - accepted - 1, cached). At a
-// boundary, collect retains the checkpoint source and allocation selects a
-// private write slot. An exclusive single HBM slot advances in place below
-// the boundary.
-TEST(HierarchyBlockManagerPoolTest, DecodeLinearCheckpointWindowFollowsCursor) {
-  constexpr int32_t kKvBlockSize = 8;
-  constexpr int32_t kPrefillChunkSize = 8;
-  constexpr size_t kSpeculativeTokens = 3;
-  BlockManagerPool::Options options = make_flat_kv_options();
-  options.kv_block_size(kKvBlockSize)
-      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}})
-      .enable_prefix_cache(false)
-      .enable_disagg_pd(true)
-      .instance_is_decode(true)
-      .enable_kvcache_store(true)
-      .num_speculative_tokens(kSpeculativeTokens)
-      .enable_schedule_overlap(false);
-  options.kv_block_size(kKvBlockSize);
-  options.block_pools()[BlockType::KV] = options.num_blocks();
-  options.block_pools()[BlockType::LINEAR] = 64;
-  options.block_pools()[BlockType::EMBEDDING] = 64;
-
-  const int32_t original_chunk_stride =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  auto restore_stride = folly::makeGuard([original_chunk_stride]() {
-    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-        original_chunk_stride;
-  });
-  // Chunk equals the KV block, so prefix-cache-off HBM and prefix-cache-on
-  // Host use the same checkpoint grid.
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-      kPrefillChunkSize;
-
-  HierarchyBlockManagerPool pool(options);
-
-  auto linear_ids = [](const KVCacheState& state) {
-    const Slice<Block> blocks = state.blocks(BlockType::LINEAR);
-    std::vector<int32_t> ids;
-    ids.reserve(blocks.size());
-    for (const Block& block : blocks) {
-      ids.emplace_back(block.id());
-    }
-    return ids;
-  };
-
-  // Prompt already covers checkpoint 8. Decode starts with one live slot on
-  // each tier. The next boundary under test is 16.
-  Sequence overlap_off =
-      make_test_sequence(/*index=*/0, std::vector<int32_t>(10, 103));
-  overlap_off.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
-  ASSERT_TRUE(pool.allocate(&overlap_off, /*num_tokens=*/10));
-  overlap_off.kv_state().set_kv_cache_tokens_num(10);
-  overlap_off.kv_state().set_kv_written_tokens_num(
-      overlap_off.kv_state().kv_cache_tokens_num());
-  overlap_off.host_kv_state().set_kv_cache_tokens_num(8);
-  ASSERT_EQ(linear_ids(overlap_off.kv_state()).size(), 1u);
-  const int32_t hbm_live = linear_ids(overlap_off.kv_state()).front();
-
-  // Overlap off writes the token index. append_token records the index before
-  // the increment, so four generated tokens leave HBM cached tokens at 13.
-  // 13 plus a 4-token speculative step reaches 17 and crosses 16.
-  // cached - accepted is still below 16, so nothing is offloaded.
-  overlap_off.kv_state().set_kv_cache_tokens_num(17);
-  overlap_off.append_token(104);
-  overlap_off.append_token(105);
-  overlap_off.append_token(106);
-  overlap_off.append_token(107);
-  ASSERT_EQ(overlap_off.num_tokens(), 14u);
-  ASSERT_EQ(overlap_off.kv_state().kv_cache_tokens_num(), 13u);
-  overlap_off.set_accepted_length(0);
-  ASSERT_TRUE(pool.allocate(&overlap_off, /*num_tokens=*/17));
-  const std::vector<int32_t> hbm_window = linear_ids(overlap_off.kv_state());
-  ASSERT_EQ(hbm_window.size(), 2u);
-  // Host offload appends the fresh write. The filled slot stays at the front
-  // so collect can move it.
-  EXPECT_EQ(hbm_window.front(), hbm_live);
-  EXPECT_NE(hbm_window.back(), hbm_live);
-  // 13 and 8 share a KV block, so the window grows without an offload pair.
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
-  const int32_t hbm_next = hbm_window.back();
-
-  // The new cursor has not crossed a boundary. Host offload preserves the
-  // completed result at the front and the exclusive write at the back.
-  overlap_off.kv_state().set_kv_cache_tokens_num(14);
-  overlap_off.kv_state().set_kv_written_tokens_num(
-      overlap_off.kv_state().kv_cache_tokens_num());
-  overlap_off.set_accepted_length(0);
-  ASSERT_EQ(overlap_off.kv_state().kv_cache_tokens_num() -
-                overlap_off.accepted_length(),
-            14u);
-  ASSERT_TRUE(pool.allocate(&overlap_off, /*num_tokens=*/18));
-  ASSERT_EQ(linear_ids(overlap_off.kv_state()).size(), 2u);
-  // The exclusive window swaps. The previous write becomes the read source
-  // and the other exclusive slot becomes the live write.
-  EXPECT_EQ(linear_ids(overlap_off.kv_state()).front(), hbm_next);
-  EXPECT_EQ(linear_ids(overlap_off.kv_state()).back(), hbm_live);
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(pool), 0u);
-
-  // n-1 result. append_token records the index before the increment, so two
-  // generated tokens leave the cursor at 15. The completed span crosses 16
-  // only when the cursor itself is the boundary.
-  // D2H retains the completed back slot. Allocation keeps it as the read
-  // source and rotates the exclusive previous front into the write position.
-  overlap_off.append_token(108);
-  overlap_off.append_token(109);
-  overlap_off.kv_state().set_kv_cache_tokens_num(16);
-  overlap_off.kv_state().set_kv_written_tokens_num(
-      overlap_off.kv_state().kv_cache_tokens_num());
-  overlap_off.set_accepted_length(0);
-  ASSERT_EQ(overlap_off.kv_state().kv_cache_tokens_num(), 16u);
-  ASSERT_TRUE(pool.allocate(&overlap_off, /*num_tokens=*/20));
-  ASSERT_EQ(linear_ids(overlap_off.kv_state()).size(), 2u);
-  EXPECT_EQ(linear_ids(overlap_off.kv_state()).front(), hbm_live);
-  EXPECT_EQ(linear_ids(overlap_off.kv_state()).back(), hbm_next);
-  EXPECT_EQ(
-      overlap_off.kv_state().blocks(BlockType::LINEAR).front().ref_count(), 2u);
-  EXPECT_EQ(overlap_off.kv_state().blocks(BlockType::LINEAR).back().ref_count(),
-            1u);
-  {
-    const std::shared_ptr<OffloadBlockPair> pair =
-        HierarchyPoolTestPeer::take_linear_offload_pair(pool);
-    ASSERT_NE(pair, nullptr);
-    EXPECT_EQ(pair->block_type, BlockType::LINEAR);
-    EXPECT_TRUE(pair->dsts.front().is_valid());
-    EXPECT_EQ(pair->src.id(), hbm_live);
-    EXPECT_NE(pair->src.id(),
-              overlap_off.kv_state().blocks(BlockType::LINEAR).back().id());
-    HierarchyPoolTestPeer::enqueue_offload_pair(pool, pair);
-  }
-  HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
-  EXPECT_EQ(
-      overlap_off.kv_state().blocks(BlockType::LINEAR).front().ref_count(), 1u);
-
-  // Overlap on writes the n-2 cursor. update_last_step_token records
-  // cur_generated_token_idx_ before incrementing it. After four commits the
-  // HBM cache cursor is 13 while num_tokens is already 14. The manager reads
-  // overlap from its options, not from the sequence.
-  options.enable_schedule_overlap(true);
-  HierarchyBlockManagerPool overlap_pool(options);
-  Sequence overlap_on = make_test_sequence(
-      /*index=*/1,
-      std::vector<int32_t>(10, 203),
-      /*enable_schedule_overlap=*/true);
-  overlap_on.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
-  ASSERT_TRUE(overlap_pool.allocate(&overlap_on, /*num_tokens=*/10));
-  overlap_on.kv_state().set_kv_cache_tokens_num(18);
-  overlap_on.host_kv_state().set_kv_cache_tokens_num(8);
-  ASSERT_EQ(linear_ids(overlap_on.kv_state()).size(), 1u);
-  const int32_t overlap_hbm_live = linear_ids(overlap_on.kv_state()).front();
-
-  overlap_on.append_token(/*fake placeholder=*/-1);
-  overlap_on.update_last_step_token(Token(204), /*token_offset=*/0);
-  overlap_on.append_token(/*fake placeholder=*/-1);
-  overlap_on.update_last_step_token(Token(205), /*token_offset=*/0);
-  overlap_on.append_token(/*fake placeholder=*/-1);
-  overlap_on.update_last_step_token(Token(206), /*token_offset=*/0);
-  overlap_on.append_token(/*fake placeholder=*/-1);
-  overlap_on.update_last_step_token(Token(207), /*token_offset=*/0);
-  ASSERT_EQ(overlap_on.num_tokens(), 14u);
-  ASSERT_EQ(overlap_on.kv_state().kv_cache_tokens_num(), 13u);
-  ASSERT_EQ(overlap_on.accepted_length(), 0u);
-  ASSERT_TRUE(overlap_pool.allocate(&overlap_on, /*num_tokens=*/18));
-  const std::vector<int32_t> overlap_hbm = linear_ids(overlap_on.kv_state());
-  ASSERT_EQ(overlap_hbm.size(), 2u);
-  EXPECT_EQ(overlap_hbm.front(), overlap_hbm_live);
-  EXPECT_NE(overlap_hbm.back(), overlap_hbm_live);
-  // 13 and 8 share a KV block, so the overlap window grows without a pair.
-  EXPECT_EQ(HierarchyPoolTestPeer::pending_offload_pair_count(overlap_pool),
-            0u);
-
-  // Three commits advance the overlap cursor to 16. D2H retains the completed
-  // front. Allocation then drops that slot and advances the exclusive back
-  // in place.
-  const int32_t overlap_hbm_next = overlap_hbm.back();
-  overlap_on.append_token(/*fake placeholder=*/-1);
-  overlap_on.update_last_step_token(Token(208), /*token_offset=*/0);
-  overlap_on.append_token(/*fake placeholder=*/-1);
-  overlap_on.update_last_step_token(Token(209), /*token_offset=*/0);
-  overlap_on.append_token(/*fake placeholder=*/-1);
-  overlap_on.update_last_step_token(Token(210), /*token_offset=*/0);
-  ASSERT_EQ(overlap_on.num_tokens(), 17u);
-  ASSERT_EQ(overlap_on.kv_state().kv_cache_tokens_num(), 16u);
-  overlap_on.kv_state().set_kv_written_tokens_num(16);
-  // Model the in-flight next overlap step scheduled ahead of confirmation.
-  overlap_on.append_token(/*fake placeholder=*/-1);
-  ASSERT_EQ(overlap_on.kv_state().kv_cache_tokens_num(), 17u);
-  ASSERT_EQ(overlap_on.accepted_length(), 0u);
-  ASSERT_TRUE(overlap_pool.allocate(&overlap_on, /*num_tokens=*/20));
-  const std::vector<int32_t> overlap_hbm_after =
-      linear_ids(overlap_on.kv_state());
-  ASSERT_EQ(overlap_hbm_after.size(), 1u);
-  EXPECT_EQ(overlap_hbm_after.back(), overlap_hbm_next);
-  EXPECT_NE(overlap_hbm_after.back(), overlap_hbm_live);
-  EXPECT_EQ(overlap_on.kv_state().blocks(BlockType::LINEAR).front().ref_count(),
-            1u);
-  EXPECT_EQ(overlap_on.kv_state().blocks(BlockType::LINEAR).back().ref_count(),
-            1u);
-  {
-    const std::shared_ptr<OffloadBlockPair> pair =
-        HierarchyPoolTestPeer::take_linear_offload_pair(overlap_pool);
-    ASSERT_NE(pair, nullptr);
-    EXPECT_EQ(pair->block_type, BlockType::LINEAR);
-    EXPECT_TRUE(pair->dsts.front().is_valid());
-    EXPECT_EQ(pair->src.id(), overlap_hbm_live);
-    EXPECT_NE(pair->src.id(), overlap_hbm_after.back());
-    HierarchyPoolTestPeer::enqueue_offload_pair(overlap_pool, pair);
-  }
-  HierarchyPoolTestPeer::release_pending_offload_pairs(overlap_pool);
-}
-
-TEST(HierarchyBlockManagerPoolTest,
-     OverlapDecodeOffloadsWithEmptyLinearHostSlots) {
-  constexpr int32_t kKvBlockSize = 4;
-  const int32_t original_chunk_stride =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const auto restore_stride = folly::makeGuard([original_chunk_stride] {
-    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-        original_chunk_stride;
-  });
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-      kKvBlockSize;
-
-  for (const bool host_has_capacity : {false, true}) {
-    SCOPED_TRACE(host_has_capacity);
-    BlockManagerPool::Options options = make_flat_kv_options();
-    options.kv_block_size(kKvBlockSize)
-        .host_num_blocks_by_type(
-            {{BlockType::KV, 128}, {BlockType::LINEAR, 16}})
-        .enable_prefix_cache(false)
-        .enable_disagg_pd(true)
-        .instance_is_decode(true)
-        .enable_kvcache_store(true)
-        .num_speculative_tokens(1)
-        .enable_schedule_overlap(true);
-    options.kv_block_size(kKvBlockSize);
-    options.block_pools()[BlockType::KV] = options.num_blocks();
-    options.block_pools()[BlockType::LINEAR] = 16;
-    options.block_pools()[BlockType::EMBEDDING] = 64;
-    HierarchyBlockManagerPool pool(options);
-    BlockManager* host_leaf = HierarchyPoolTestPeer::host_leaves(pool)
-                                  .at(BlockType::LINEAR)
-                                  .leaf.get();
-    const size_t host_free_before = host_leaf->num_free_blocks();
-    Sequence sequence = make_test_sequence(
-        /*index=*/0,
-        std::vector<int32_t>(9, 103),
-        /*enable_schedule_overlap=*/true);
-    auto cleanup = folly::makeGuard([&pool, &sequence] {
-      pool.deallocate(&sequence);
-      HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
-    });
-    sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
-    ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/9));
-    sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
-    sequence.kv_state().set_kv_written_tokens_num(
-        sequence.kv_state().kv_cache_tokens_num());
-    auto append_generated_token = [&sequence](int32_t token_id) {
-      sequence.append_token(/*fake placeholder=*/-1);
-      sequence.update_last_step_token(Token(token_id), /*token_offset=*/0);
-      sequence.kv_state().set_kv_written_tokens_num(
-          sequence.kv_state().kv_cache_tokens_num());
-    };
-    append_generated_token(104);
-    append_generated_token(105);
-    append_generated_token(106);
-    sequence.set_accepted_length(0);
-    ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-    ASSERT_EQ(sequence.host_kv_state().num_blocks(BlockType::LINEAR), 2u);
-    std::vector<Block> host_held;
-    if (!host_has_capacity) {
-      host_held = exhaust_free_blocks(host_leaf, /*keep_free=*/0);
-      ASSERT_EQ(host_leaf->num_free_blocks(), 0u);
-    }
-    append_generated_token(107);
-    sequence.set_accepted_length(1);
-    ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 12u);
-    ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-    const Slice<Block> repaired =
-        sequence.host_kv_state().blocks(BlockType::LINEAR);
-    ASSERT_EQ(repaired.size(), 2u);
-    EXPECT_FALSE(repaired.front().is_valid());
-    EXPECT_FALSE(repaired.back().is_valid());
-    EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), 12u);
-    std::shared_ptr<OffloadBlockPair> pair =
-        HierarchyPoolTestPeer::take_linear_offload_pair(pool);
-    if (host_has_capacity) {
-      ASSERT_NE(pair, nullptr);
-      EXPECT_TRUE(pair->dsts.front().is_valid());
-      EXPECT_EQ(pair->checkpoint_row, 1u);
-    } else {
-      EXPECT_EQ(pair, nullptr);
-    }
-    pair.reset();
-    host_held.clear();
-    pool.deallocate(&sequence);
-    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
-    cleanup.dismiss();
-    host_leaf->reset_prefix_cache();
-    EXPECT_EQ(host_leaf->num_free_blocks(), host_free_before);
-  }
-}
-
-TEST(HierarchyBlockManagerPoolTest,
-     DecodeLinearCheckpointRowTracksBoundaryOvershoot) {
-  constexpr size_t kCheckpointStride = 8;
-  constexpr size_t kAcceptedLength = 3;
-  Sequence sequence =
-      make_test_sequence(/*index=*/0, std::vector<int32_t>(16, 103));
-  sequence.set_accepted_length(kAcceptedLength);
-
-  for (size_t hbm_tokens = 8; hbm_tokens <= 10; ++hbm_tokens) {
-    sequence.kv_state().set_kv_cache_tokens_num(hbm_tokens);
-    sequence.kv_state().set_kv_written_tokens_num(
-        sequence.kv_state().kv_cache_tokens_num());
-    const std::optional<size_t> checkpoint_row =
-        last_decode_step_checkpoint_row(sequence, kCheckpointStride);
-    ASSERT_TRUE(checkpoint_row.has_value());
-    // The checkpoint must describe the hashed prefix ending at token 8,
-    // even when verification commits tokens beyond that boundary.
-    EXPECT_EQ(checkpoint_row.value(), kAcceptedLength - (hbm_tokens - 8));
-    EXPECT_TRUE(
-        last_decode_step_crosses_checkpoint(sequence, kCheckpointStride));
-  }
-
-  sequence.kv_state().set_kv_cache_tokens_num(12);
-  sequence.kv_state().set_kv_written_tokens_num(
-      sequence.kv_state().kv_cache_tokens_num());
-  EXPECT_FALSE(
-      last_decode_step_checkpoint_row(sequence, kCheckpointStride).has_value());
-  EXPECT_FALSE(
-      last_decode_step_crosses_checkpoint(sequence, kCheckpointStride));
-
-  sequence.kv_state().set_kv_cache_tokens_num(2049);
-  sequence.kv_state().set_kv_written_tokens_num(
-      sequence.kv_state().kv_cache_tokens_num());
-  EXPECT_EQ(
-      last_decode_step_checkpoint_row(sequence, /*checkpoint_stride=*/512),
-      kAcceptedLength - 1);
-}
-
-TEST(HierarchyBlockManagerPoolTest,
-     DecodeLinearOffloadUsesCanonicalMtpCheckpointHash) {
-  // Decode checkpoints on a chunk boundary, keyed by its final KV block.
-  constexpr int32_t kPrefillChunkSize = 16;
-  constexpr int32_t kKvBlockSize = 4;
-  // One accepted draft token. The completed span is
-  // [cached - accepted - 1, cached) and ends at the chunk boundary at 16.
-  constexpr size_t kAcceptedLength = 1;
-  BlockManagerPool::Options options = make_flat_kv_options();
-  options.kv_block_size(kKvBlockSize)
-      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 64}})
-      .enable_prefix_cache(false)
-      .num_lookahead_tokens(/*value=*/1)
-      .enable_disagg_pd(true)
-      .instance_is_decode(true)
-      .enable_kvcache_store(true)
-      .num_speculative_tokens(kAcceptedLength)
-      .enable_schedule_overlap(false);
-  options.kv_block_size(kKvBlockSize);
-  options.block_pools()[BlockType::KV] = options.num_blocks();
-  options.block_pools()[BlockType::LINEAR] = 64;
-  options.block_pools()[BlockType::EMBEDDING] = 64;
-
-  const int32_t original_chunk_stride =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const auto restore_chunk_stride = folly::makeGuard([original_chunk_stride] {
-    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-        original_chunk_stride;
-  });
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-      kPrefillChunkSize;
-
-  FakePrefetchEngine engine(2);
-  TestHierarchyPool pool(options, &engine);
-  auto shutdown =
-      folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
-  Sequence sequence =
-      make_test_sequence(/*index=*/0, std::vector<int32_t>(13, 103));
-  const auto cleanup = folly::makeGuard([&pool, &sequence] {
-    pool.deallocate(&sequence);
-    pool.transfer_blocks();
-  });
-  sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
-  ASSERT_TRUE(pool.allocate(&sequence, /*num_tokens=*/13));
-  sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
-  sequence.kv_state().set_kv_written_tokens_num(
-      sequence.kv_state().kv_cache_tokens_num());
-  ASSERT_EQ(sequence.stage(), SequenceStage::DECODE);
-  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
-
-  // append_token records the index before the increment. Three generated
-  // tokens leave the cursor at 15. The next speculative step can cross 16,
-  // so the HBM window needs two slots.
-  sequence.append_token(104);
-  sequence.append_token(105);
-  sequence.append_token(106);
-  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 15u);
-  sequence.kv_state().set_kv_written_tokens_num(15);
-  sequence.set_accepted_length(0);
-  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-  pool.transfer_blocks();
-  EXPECT_EQ(transfer_count(engine, BlockType::KV), 3u);
-  EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 0u);
-
-  const Slice<Block> hbm_before = sequence.kv_state().blocks(BlockType::LINEAR);
-  const Slice<Block> host_before =
-      sequence.host_kv_state().blocks(BlockType::LINEAR);
-  ASSERT_EQ(hbm_before.size(), 2u);
-  ASSERT_EQ(host_before.size(), 2u);
-  const int32_t hbm_checkpoint_id = hbm_before.front().id();
-  const int32_t hbm_live_id = hbm_before.back().id();
-  EXPECT_FALSE(host_before.front().is_valid());
-  EXPECT_FALSE(host_before.back().is_valid());
-
-  // The next token commits the checkpoint in the live slot. The offload
-  // pins it, so allocation must keep it as the read slot and use the other
-  // slot for the next write.
-  sequence.append_token(107);
-  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 16u);
-  sequence.kv_state().set_kv_written_tokens_num(16);
-  sequence.set_accepted_length(kAcceptedLength);
-  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-  // Overlap retains completed KV blocks after collect has queued the pair.
-  // Holding them across transfer_blocks checks that the queued copy still
-  // completes while those keepalives are alive.
-  const std::vector<Block> inflight = sequence.get_inflight_blocks();
-
-  const auto hbm_after = sequence.kv_state().blocks(BlockType::LINEAR);
-  ASSERT_EQ(hbm_after.size(), 2u);
-  EXPECT_EQ(hbm_after.front().id(), hbm_live_id);
-  EXPECT_EQ(hbm_after.back().id(), hbm_checkpoint_id);
-  EXPECT_EQ(sequence.host_kv_state().num_blocks(BlockType::LINEAR), 2u);
-  pool.transfer_blocks();
-  ASSERT_FALSE(engine.offloads_.empty());
-  const auto& infos = engine.offloads_.back().infos;
-  const auto checkpoint_kv = std::find_if(
-      infos.begin(), infos.end(), [](const BlockTransferInfo& info) {
-        return info.block_type == BlockType::KV;
-      });
-  ASSERT_NE(checkpoint_kv, infos.end());
-  EXPECT_EQ(
-      XXH3Key(checkpoint_kv->hash_key),
-      sequence.block_hashes(
-          kKvBlockSize,
-          /*num_lookahead_tokens=*/1)[kPrefillChunkSize / kKvBlockSize - 1]);
-  const auto linear = std::find_if(
-      infos.begin(), infos.end(), [](const BlockTransferInfo& info) {
-        return info.block_type == BlockType::LINEAR;
-      });
-  ASSERT_NE(linear, infos.end());
-  EXPECT_EQ(linear->src_block_id, hbm_live_id);
-  EXPECT_GT(linear->dst_block_id, 0);
-  EXPECT_EQ(linear->checkpoint_row, kAcceptedLength);
-  EXPECT_EQ(
-      XXH3Key(linear->hash_key),
-      sequence.block_hashes(
-          kKvBlockSize,
-          /*num_lookahead_tokens=*/1)[kPrefillChunkSize / kKvBlockSize - 1]);
-
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-      original_chunk_stride;
-}
-
 TEST(HierarchyBlockManagerPoolTest, DecodeOffloadsKvWithExtraHbmReference) {
   constexpr int32_t kBlockSize = 4;
   constexpr size_t kPreviousBoundary = 8;
   constexpr size_t kCheckpoint = 12;
   BlockManagerPool::Options options = make_flat_kv_options();
   options.kv_block_size(kBlockSize)
-      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 16}})
+      .host_num_blocks_by_type({{BlockType::KV, 128}})
       .num_lookahead_tokens(/*value=*/1)
       .enable_disagg_pd(true)
       .instance_is_decode(true)
@@ -4334,7 +3711,6 @@ TEST(HierarchyBlockManagerPoolTest, DecodeOffloadsKvWithExtraHbmReference) {
       .num_speculative_tokens(1);
   options.kv_block_size(kBlockSize);
   options.block_pools()[BlockType::KV] = options.num_blocks();
-  options.block_pools()[BlockType::LINEAR] = 16;
   options.block_pools()[BlockType::EMBEDDING] = 16;
   const int32_t original_chunk_stride =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
@@ -4376,7 +3752,6 @@ TEST(HierarchyBlockManagerPoolTest, DecodeOffloadsKvWithExtraHbmReference) {
     ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
     EXPECT_EQ(keepalive.ref_count(), 4u);
     pool.transfer_blocks();
-    EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 1u);
     ASSERT_EQ(transfer_count(engine, BlockType::KV), 1u);
     ASSERT_FALSE(engine.offloads_.empty());
     const auto& infos = engine.offloads_.back().infos;
@@ -4393,7 +3768,6 @@ TEST(HierarchyBlockManagerPoolTest, DecodeOffloadsKvWithExtraHbmReference) {
   HierarchyPoolTestPeer::collect_offload_pairs(pool, &sequence);
   pool.transfer_blocks();
   EXPECT_EQ(transfer_count(engine, BlockType::KV), 1u);
-  EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 1u);
 }
 
 TEST(HierarchyBlockManagerPoolTest, FlatKvDecodeOffloadsFullBlockOnDeallocate) {
@@ -5350,197 +4724,6 @@ TEST(HierarchyBlockManagerPoolTest,
   }
 }
 
-TEST(HierarchyBlockManagerPoolTest,
-     OverlapMtpDecodeLinearOffloadCrossesCheckpointOnOvershoot) {
-  constexpr int32_t kKvBlockSize = 4;
-  constexpr int32_t kChunkSize = 16;
-  const int32_t original_chunk_stride =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const auto restore_stride = folly::makeGuard([original_chunk_stride] {
-    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-        original_chunk_stride;
-  });
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-      kChunkSize;
-
-  BlockManagerPool::Options options = make_flat_kv_options();
-  options.kv_block_size(kKvBlockSize)
-      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 32}})
-      .enable_prefix_cache(true)
-      .enable_disagg_pd(true)
-      .instance_is_decode(true)
-      .num_speculative_tokens(1)
-      .enable_schedule_overlap(true);
-  options.block_pools()[BlockType::KV] = options.num_blocks();
-  options.block_pools()[BlockType::LINEAR] = 32;
-  options.block_pools()[BlockType::EMBEDDING] = 32;
-  HierarchyBlockManagerPool pool(options);
-
-  Sequence sequence = make_test_sequence(
-      /*index=*/0,
-      std::vector<int32_t>(13, 41),
-      /*enable_schedule_overlap=*/true);
-  auto cleanup = folly::makeGuard([&pool, &sequence] {
-    pool.deallocate(&sequence);
-    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
-  });
-  sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
-  ASSERT_TRUE(pool.allocate(&sequence, 13));
-  sequence.kv_state().set_kv_cache_tokens_num(13);
-  sequence.kv_state().set_kv_written_tokens_num(13);
-
-  // Reach 15 (one step before checkpoint 16), allocating the dual LINEAR slots.
-  for (int32_t tok : {42, 43, 44}) {
-    sequence.append_token(/*fake placeholder=*/-1);
-    sequence.update_last_step_token(Token(tok), /*token_offset=*/0);
-  }
-  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 15u);
-  sequence.kv_state().set_kv_written_tokens_num(15);
-  sequence.set_accepted_length(0);
-  ASSERT_TRUE(pool.allocate(&sequence, 20));
-  ASSERT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).size(), 2u);
-  ASSERT_EQ(HierarchyPoolTestPeer::take_linear_offload_pair(pool), nullptr);
-  const int32_t checkpoint_slot_id =
-      sequence.kv_state().blocks(BlockType::LINEAR).front().id();
-
-  // MTP step jumps written_tokens from 15 -> 17 (accepted_length=1), crossing
-  // chunk boundary 16 with an in-flight next overlap step at scheduled=18.
-  sequence.append_token(/*fake placeholder=*/-1);
-  sequence.append_token(/*fake placeholder=*/-1);
-  sequence.update_last_step_token(Token(45), /*token_offset=*/0);
-  sequence.update_last_step_token(Token(46), /*token_offset=*/1);
-  sequence.kv_state().set_kv_written_tokens_num(17);
-  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 18u);
-  ASSERT_EQ(sequence.accepted_length(), 1u);
-
-  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-  const std::shared_ptr<OffloadBlockPair> pair =
-      HierarchyPoolTestPeer::take_linear_offload_pair(pool);
-  ASSERT_NE(pair, nullptr);
-  EXPECT_EQ(pair->src.id(), checkpoint_slot_id);
-  EXPECT_EQ(pair->checkpoint_row, 0u);
-  EXPECT_TRUE(pair->dsts.front().is_valid());
-}
-
-TEST(HierarchyBlockManagerPoolTest,
-     OverlapDecodeLinearOffloadAtDeallocateUsesBackSlot) {
-  constexpr int32_t kKvBlockSize = 4;
-  constexpr int32_t kChunkSize = 16;
-  const int32_t original_chunk_stride =
-      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
-  const auto restore_stride = folly::makeGuard([original_chunk_stride] {
-    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-        original_chunk_stride;
-  });
-  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
-      kChunkSize;
-
-  BlockManagerPool::Options options = make_flat_kv_options();
-  options.kv_block_size(kKvBlockSize)
-      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 32}})
-      .enable_prefix_cache(false)
-      .enable_disagg_pd(true)
-      .instance_is_decode(true)
-      .num_speculative_tokens(1)
-      .enable_schedule_overlap(true);
-  options.block_pools()[BlockType::KV] = options.num_blocks();
-  options.block_pools()[BlockType::LINEAR] = 32;
-  options.block_pools()[BlockType::EMBEDDING] = 32;
-  HierarchyBlockManagerPool pool(options);
-
-  Sequence sequence = make_test_sequence(
-      /*index=*/0,
-      std::vector<int32_t>(13, 51),
-      /*enable_schedule_overlap=*/true);
-  sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
-  ASSERT_TRUE(pool.allocate(&sequence, 13));
-  sequence.kv_state().set_kv_cache_tokens_num(13);
-  sequence.kv_state().set_kv_written_tokens_num(13);
-
-  for (int32_t tok : {52, 53, 54}) {
-    sequence.append_token(/*fake placeholder=*/-1);
-    sequence.update_last_step_token(Token(tok), /*token_offset=*/0);
-  }
-  sequence.kv_state().set_kv_written_tokens_num(15);
-  sequence.set_accepted_length(0);
-  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-  ASSERT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).size(), 2u);
-  const int32_t back_slot_id =
-      sequence.kv_state().blocks(BlockType::LINEAR).back().id();
-
-  // Final decode step lands on 16 and finishes without scheduling a next step
-  // (scheduled == confirmed == 16): deallocate must offload back(), not
-  // front().
-  sequence.append_token(/*fake placeholder=*/-1);
-  sequence.update_last_step_token(Token(55), /*token_offset=*/0);
-  sequence.kv_state().set_kv_written_tokens_num(16);
-  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), 16u);
-
-  pool.deallocate(&sequence);
-  const std::shared_ptr<OffloadBlockPair> pair =
-      HierarchyPoolTestPeer::take_linear_offload_pair(pool);
-  ASSERT_NE(pair, nullptr);
-  EXPECT_EQ(pair->src.id(), back_slot_id);
-  EXPECT_EQ(pair->checkpoint_row, 0u);
-  HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
-}
-
-TEST(HierarchyBlockManagerPoolTest,
-     OverlapAlignedPromptTailPreservesLinearCheckpointAcrossFirstDecode) {
-  constexpr int32_t kBlockSize = 128;
-  BlockManagerPool::Options options = make_flat_kv_options();
-  options.kv_block_size(kBlockSize)
-      .linear_checkpoint_stride(kBlockSize)
-      .enable_prefix_cache(true)
-      .enable_schedule_overlap(true)
-      .num_speculative_tokens(1)
-      .host_num_blocks_by_type({{BlockType::KV, 128}, {BlockType::LINEAR, 32}});
-  options.block_pools()[BlockType::KV] = 64;
-  options.block_pools()[BlockType::LINEAR] = 32;
-  HierarchyBlockManagerPool pool(options);
-
-  // Prompt length is an exact multiple of kBlockSize.
-  Sequence sequence = make_test_sequence(
-      /*index=*/0,
-      std::vector<int32_t>(kBlockSize, 61),
-      /*enable_schedule_overlap=*/true);
-  auto cleanup = folly::makeGuard([&pool, &sequence] {
-    pool.deallocate(&sequence);
-    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
-  });
-  ASSERT_TRUE(pool.allocate(&sequence, kBlockSize));
-  ASSERT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).size(), 1u);
-  const int32_t prompt_tail_slot_id =
-      sequence.kv_state().blocks(BlockType::LINEAR).back().id();
-
-  // Prefill [0, 128) is in flight (cached=128, written=0). Overlap schedules
-  // Decode step 1 before prefill confirms: allocate_decode must NOT overwrite
-  // prompt_tail_slot_id in place.
-  sequence.kv_state().set_kv_cache_tokens_num(kBlockSize);
-  sequence.append_token(/*fake placeholder=*/-1);
-  ASSERT_EQ(sequence.stage(), SequenceStage::DECODE);
-  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-  ASSERT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).size(), 2u);
-  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
-            prompt_tail_slot_id);
-  EXPECT_NE(sequence.kv_state().blocks(BlockType::LINEAR).back().id(),
-            prompt_tail_slot_id);
-
-  // Prefill confirms (written=128) while Decode step 1 is in flight
-  // (scheduled=129).
-  sequence.update_last_step_token(Token(62), /*token_offset=*/0);
-  sequence.append_token(/*fake placeholder=*/-1);
-  sequence.kv_state().set_kv_written_tokens_num(kBlockSize);
-  ASSERT_EQ(sequence.kv_state().kv_cache_tokens_num(), kBlockSize + 1);
-
-  ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
-  const std::shared_ptr<OffloadBlockPair> pair =
-      HierarchyPoolTestPeer::take_linear_offload_pair(pool);
-  ASSERT_NE(pair, nullptr);
-  EXPECT_EQ(pair->src.id(), prompt_tail_slot_id);
-  EXPECT_EQ(pair->checkpoint_row, 0u);
-}
-
 TEST(HierarchyBlockManagerPoolTest, OverlapPublishWaitsForWrittenTokens) {
   constexpr int32_t kBlockSize = 128;
   BlockManagerPool::Options options = make_flat_kv_options();
@@ -6168,6 +5351,380 @@ TEST(HierarchyBlockManagerPoolTest,
   engine.finish_worker(/*worker_index=*/0, blocks);
   EXPECT_EQ(completions, 1u);
   EXPECT_FALSE(sequence->host_kv_state().has_any_blocks());
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     OverlapNonAlignedPrefillOffloadsLinearAndSwaPromptTailOnDeallocate) {
+  constexpr int32_t kBlockSize = 128;
+  constexpr size_t kPromptTail = 3 * kBlockSize;
+  constexpr size_t kPromptTokens = kPromptTail + 72;
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.kv_block_size(kBlockSize)
+      .swa_block_size(kBlockSize)
+      .sliding_window_size(2 * kBlockSize)
+      .swa_blocks_per_seq(2)
+      .linear_checkpoint_stride(kBlockSize)
+      .enable_prefix_cache(true)
+      .enable_schedule_overlap(true)
+      .host_num_blocks_by_type(
+          {{BlockType::KV, 64}, {BlockType::SWA, 32}, {BlockType::LINEAR, 16}});
+  options.block_pools()[BlockType::KV] = 64;
+  options.block_pools()[BlockType::SWA] = 32;
+  options.block_pools()[BlockType::LINEAR] = 16;
+  HierarchyBlockManagerPool pool(options);
+  CompositeBlockManager* device = HierarchyPoolTestPeer::device_composite(pool);
+  const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+  std::map<BlockType, size_t> device_free_before;
+  std::map<BlockType, size_t> host_free_before;
+  for (const BlockType type :
+       {BlockType::KV, BlockType::SWA, BlockType::LINEAR}) {
+    device_free_before[type] =
+        device->leaf_entries().at(type).leaf->num_free_blocks();
+    host_free_before[type] = host_leaves.at(type).leaf->num_free_blocks();
+  }
+
+  Sequence sequence = make_test_sequence(
+      /*index=*/0,
+      std::vector<int32_t>(kPromptTokens, 43),
+      /*enable_schedule_overlap=*/true);
+  auto cleanup = folly::makeGuard([&pool, &sequence] {
+    pool.deallocate(&sequence);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+  });
+
+  auto record_prefill_step = [&](Batch& batch, size_t begin, size_t end) {
+    batch.add(&sequence, static_cast<uint32_t>(end - begin));
+    ForwardInput input;
+    auto& rows = input.input_params.execution_batch;
+    rows.num_reqs = 1;
+    rows.is_prefilling = {1};
+    rows.num_computed_tokens = {static_cast<int32_t>(begin)};
+    rows.num_scheduled_tokens = {static_cast<int32_t>(end - begin)};
+    batch.record_scheduled_token_ranges(input);
+    sequence.kv_state().set_kv_cache_tokens_num(end);
+  };
+
+  // Step 1 schedules [0, kPromptTail) without confirming yet.
+  ASSERT_TRUE(pool.allocate(&sequence, kPromptTail));
+  ASSERT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).size(), 1u);
+  const int32_t prompt_tail_slot_id =
+      sequence.kv_state().blocks(BlockType::LINEAR).back().id();
+  Batch step1_batch;
+  record_prefill_step(step1_batch, 0, kPromptTail);
+
+  // Step 2 (overlapped final chunk [kPromptTail, kPromptTokens)) allocates
+  // before Step 1 confirms, rotating prompt_tail_slot_id to front().
+  ASSERT_TRUE(pool.allocate(&sequence, kPromptTokens));
+  ASSERT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).size(), 2u);
+  EXPECT_EQ(sequence.kv_state().blocks(BlockType::LINEAR).front().id(),
+            prompt_tail_slot_id);
+  const int32_t final_tail_slot_id =
+      sequence.kv_state().blocks(BlockType::LINEAR).back().id();
+  EXPECT_NE(final_tail_slot_id, prompt_tail_slot_id);
+  Batch step2_batch;
+  record_prefill_step(step2_batch, kPromptTail, kPromptTokens);
+
+  // Step 1 confirms at kPromptTail while Step 2 is in flight, then Step 2
+  // confirms at kPromptTokens and the finished prefill sequence deallocates
+  // without another allocate() call.
+  step1_batch.update_hbm_token_progress();
+  ASSERT_EQ(sequence.kv_state().kv_written_tokens_num(), kPromptTail);
+
+  step2_batch.update_hbm_token_progress();
+  ASSERT_EQ(sequence.kv_state().kv_written_tokens_num(), kPromptTokens);
+  EXPECT_EQ(sequence.kv_state().prev_written_tokens_num(), kPromptTail);
+  step1_batch = Batch();
+  step2_batch = Batch();
+
+  pool.deallocate(&sequence);
+  cleanup.dismiss();
+
+  const std::vector<OffloadBlockPair> pairs =
+      pool.take_pending_offload_pairs(0);
+  size_t kv_count = 0;
+  size_t swa_count = 0;
+  size_t linear_count = 0;
+  int32_t offloaded_linear_src = -1;
+  size_t offloaded_linear_row = 999;
+  const auto hashes = sequence.block_hashes(kBlockSize);
+  for (const OffloadBlockPair& pair : pairs) {
+    if (pair.block_type == BlockType::KV) {
+      ++kv_count;
+    } else if (pair.block_type == BlockType::SWA) {
+      ++swa_count;
+    } else if (pair.block_type == BlockType::LINEAR) {
+      ++linear_count;
+      offloaded_linear_src = pair.src.id();
+      offloaded_linear_row = pair.checkpoint_row;
+      ASSERT_EQ(pair.dsts.size(), 1u);
+      EXPECT_TRUE(XXH3Key(pair.dsts.front().get_immutable_hash_value()) ==
+                  hashes[2]);
+    }
+  }
+  EXPECT_EQ(kv_count, 3u);
+  EXPECT_EQ(swa_count, 2u);
+  EXPECT_EQ(linear_count, 1u);
+  EXPECT_EQ(offloaded_linear_src, prompt_tail_slot_id);
+  EXPECT_EQ(offloaded_linear_row, 0u);
+
+  const_cast<std::vector<OffloadBlockPair>&>(pairs).clear();
+  pool.BlockManagerPool::reset_prefix_cache();
+  for (const BlockType type :
+       {BlockType::KV, BlockType::SWA, BlockType::LINEAR}) {
+    host_leaves.at(type).leaf->reset_prefix_cache();
+    EXPECT_EQ(device->leaf_entries().at(type).leaf->num_free_blocks(),
+              device_free_before[type]);
+    EXPECT_EQ(host_leaves.at(type).leaf->num_free_blocks(),
+              host_free_before[type]);
+  }
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     OverlapSwaLookaheadKeepsTailBlocksUntilHashReady) {
+  constexpr int32_t kBlockSize = 4;
+  constexpr int32_t kChunkSize = 8;
+  const int32_t saved_chunk_size =
+      SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
+  auto restore_chunk_size = folly::makeGuard([saved_chunk_size] {
+    SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
+        saved_chunk_size;
+  });
+  SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill() =
+      kChunkSize;
+
+  BlockManagerPool::Options options = make_flat_kv_options();
+  options.kv_block_size(kBlockSize)
+      .swa_block_size(kBlockSize)
+      .sliding_window_size(kBlockSize + 1)
+      .swa_blocks_per_seq(2)
+      .num_lookahead_tokens(3)
+      .enable_prefix_cache(true)
+      .enable_disagg_pd(true)
+      .instance_is_decode(true)
+      .enable_schedule_overlap(true)
+      .host_num_blocks_by_type({{BlockType::KV, 32}, {BlockType::SWA, 32}});
+  options.block_pools()[BlockType::KV] = 32;
+  options.block_pools()[BlockType::SWA] = 32;
+  HierarchyBlockManagerPool pool(options);
+
+  Sequence sequence = make_test_sequence(
+      /*index=*/0,
+      std::vector<int32_t>{1, 2, 3, 4, 5, 6},
+      /*enable_schedule_overlap=*/true);
+  sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
+  auto cleanup = folly::makeGuard([&pool, &sequence] {
+    pool.deallocate(&sequence);
+    HierarchyPoolTestPeer::release_pending_offload_pairs(pool);
+  });
+
+  // Start at 6 tokens so SWA blocks [0, 1] are both allocated and valid.
+  ASSERT_TRUE(pool.try_allocate(&sequence));
+  ASSERT_EQ(sequence.stage(), SequenceStage::DECODE);
+  ASSERT_EQ(sequence.kv_state().blocks(BlockType::SWA).size(), 2u);
+  ASSERT_TRUE(sequence.kv_state().blocks(BlockType::SWA)[0].is_valid());
+  ASSERT_TRUE(sequence.kv_state().blocks(BlockType::SWA)[1].is_valid());
+  sequence.host_kv_state().set_kv_cache_tokens_num(4);
+  ASSERT_TRUE(pool.allocate(&sequence, 12));
+  for (int32_t tok : {7, 8, 9, 10}) {
+    sequence.append_token(Token(-1));
+    sequence.update_last_step_token(Token(tok), /*token_offset=*/0);
+  }
+  // written=9 > checkpoint=8, but hash_tokens().size()=10 with lookahead=3
+  // yields ready_tokens=7 < 8, so checkpoint 8 cannot offload yet.
+  sequence.kv_state().set_kv_cache_tokens_num(9);
+  sequence.kv_state().set_kv_written_tokens_num(9);
+
+  ASSERT_TRUE(pool.allocate(&sequence, 16));
+  EXPECT_FALSE(pool.has_pending_offload_pairs());
+  // Block 0 must remain valid because checkpoint 8 needs SWA tail [0, 2).
+  ASSERT_GE(sequence.kv_state().blocks(BlockType::SWA).size(), 2u);
+  EXPECT_TRUE(sequence.kv_state().blocks(BlockType::SWA)[0].is_valid());
+  EXPECT_TRUE(sequence.kv_state().blocks(BlockType::SWA)[1].is_valid());
+
+  // Once one more token commits (hash_tokens().size()=11 -> ready_tokens=8),
+  // checkpoint 8 offloads both SWA tail blocks [0, 2).
+  sequence.append_token(Token(-1));
+  sequence.update_last_step_token(Token(11), /*token_offset=*/0);
+  ASSERT_TRUE(pool.allocate(&sequence, 16));
+  std::vector<OffloadBlockPair> pairs = pool.take_pending_offload_pairs(0);
+  size_t swa_count = 0;
+  for (const OffloadBlockPair& pair : pairs) {
+    if (pair.block_type == BlockType::SWA) {
+      ++swa_count;
+    }
+  }
+  EXPECT_EQ(swa_count, 2u);
+  pairs.clear();
+}
+
+TEST(HierarchyBlockManagerPoolTest,
+     LinearDecodeDisablesPrefixCacheAndOffloadInDisaggAndAggregated) {
+  constexpr int32_t kBlockSize = 4;
+
+  // 1) Disaggregated PD Decode with LINEAR: no prefix cache, no Host offload,
+  //    and strictly 1 LINEAR block throughout decode.
+  for (const bool overlap : {false, true}) {
+    SCOPED_TRACE(overlap);
+    BlockManagerPool::Options options = make_flat_kv_options();
+    options.kv_block_size(kBlockSize)
+        .enable_prefix_cache(true)
+        .enable_disagg_pd(true)
+        .instance_is_decode(true)
+        .enable_kvcache_store(true)
+        .num_speculative_tokens(2)
+        .enable_schedule_overlap(overlap)
+        .host_num_blocks_by_type(
+            {{BlockType::KV, 64}, {BlockType::LINEAR, 16}});
+    options.block_pools()[BlockType::KV] = 64;
+    options.block_pools()[BlockType::LINEAR] = 16;
+    FakePrefetchEngine engine(/*worker_count=*/2);
+    TestHierarchyPool pool(options, &engine);
+    auto shutdown =
+        folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+    EXPECT_FALSE(pool.options().enable_prefix_cache());
+    EXPECT_FALSE(
+        HierarchyPoolTestPeer::device_composite(pool)->prefix_cache_enabled());
+
+    Sequence sequence =
+        make_test_sequence(0, std::vector<int32_t>(6, 11), overlap);
+    sequence.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
+    ASSERT_TRUE(pool.try_allocate(&sequence));
+    ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
+    const int32_t slot_id = sequence.last_block_id(BlockType::LINEAR);
+    sequence.kv_state().set_kv_written_tokens_num(6);
+
+    for (int32_t step = 0; step < 10; ++step) {
+      sequence.append_token(50 + step);
+      ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
+      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
+      EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), slot_id);
+      sequence.kv_state().set_kv_cache_tokens_num(sequence.num_tokens());
+      sequence.kv_state().set_kv_written_tokens_num(sequence.num_tokens());
+      pool.transfer_blocks();
+      EXPECT_TRUE(engine.offloads_.empty());
+    }
+    pool.deallocate(&sequence);
+    pool.transfer_blocks();
+    EXPECT_TRUE(engine.offloads_.empty());
+  }
+
+  // 2) Aggregated PD with LINEAR: prompt KV + prompt-tail LINEAR offload
+  //    succeed, decode collapses to 1 LINEAR block, and decode tokens beyond
+  //    prompt_tokens are never offloaded.
+  {
+    BlockManagerPool::Options options = make_flat_kv_options();
+    options.kv_block_size(kBlockSize)
+        .linear_checkpoint_stride(kBlockSize)
+        .enable_prefix_cache(true)
+        .enable_schedule_overlap(true)
+        .num_speculative_tokens(1)
+        .host_num_blocks_by_type(
+            {{BlockType::KV, 64}, {BlockType::LINEAR, 16}});
+    options.block_pools()[BlockType::KV] = 64;
+    options.block_pools()[BlockType::LINEAR] = 16;
+    FakePrefetchEngine engine(/*worker_count=*/2);
+    TestHierarchyPool pool(options, &engine);
+    auto shutdown =
+        folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+
+    // Non-aligned prompt = 10 tokens (prompt tail = 8, 2 KV blocks + 1 LINEAR).
+    Sequence sequence =
+        make_test_sequence(0, std::vector<int32_t>(10, 21), true);
+    ASSERT_TRUE(pool.allocate(&sequence, 8));
+    const int32_t prompt_tail_slot = sequence.last_block_id(BlockType::LINEAR);
+    sequence.kv_state().set_kv_cache_tokens_num(8);
+    ASSERT_TRUE(pool.allocate(&sequence, 10));
+    ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 2u);
+    const int32_t decode_slot = sequence.last_block_id(BlockType::LINEAR);
+    sequence.kv_state().set_kv_cache_tokens_num(10);
+    // Chunk 1 confirms at 8; enter decode step 1.
+    sequence.kv_state().set_kv_written_tokens_num(8);
+    sequence.append_token(Token(-1));
+    ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
+    ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
+    EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), decode_slot);
+    pool.transfer_blocks();
+    EXPECT_EQ(transfer_count(engine, BlockType::KV), 2u);
+    EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 1u);
+    ASSERT_FALSE(engine.offloads_.empty());
+    bool saw_prompt_tail_slot = false;
+    for (const auto& info : engine.offloads_.front().infos) {
+      if (info.block_type == BlockType::LINEAR) {
+        EXPECT_EQ(info.src_block_id, prompt_tail_slot);
+        EXPECT_EQ(info.checkpoint_row, 0u);
+        saw_prompt_tail_slot = true;
+      }
+    }
+    EXPECT_TRUE(saw_prompt_tail_slot);
+
+    // Advance well past multiple KV/LINEAR boundaries during decode; nothing
+    // further may be offloaded.
+    for (int32_t step = 0; step < 12; ++step) {
+      sequence.update_last_step_token(Token(80 + step), /*token_offset=*/0);
+      sequence.kv_state().set_kv_written_tokens_num(
+          sequence.kv_state().kv_cache_tokens_num());
+      sequence.append_token(Token(-1));
+      ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
+      ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
+      EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), decode_slot);
+    }
+    pool.deallocate(&sequence);
+    pool.transfer_blocks();
+    EXPECT_EQ(transfer_count(engine, BlockType::KV), 2u);
+    EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 1u);
+  }
+
+  // 3) Aligned prompt in Aggregated PD entering decode must NOT offload the
+  //    single live back() slot that decode is about to overwrite in place,
+  //    whereas deallocate() right after prefill (e.g., Disagg Prefill) DOES.
+  {
+    BlockManagerPool::Options options = make_flat_kv_options();
+    options.kv_block_size(kBlockSize)
+        .linear_checkpoint_stride(kBlockSize)
+        .enable_prefix_cache(true)
+        .host_num_blocks_by_type(
+            {{BlockType::KV, 64}, {BlockType::LINEAR, 16}});
+    options.block_pools()[BlockType::KV] = 64;
+    options.block_pools()[BlockType::LINEAR] = 16;
+    FakePrefetchEngine engine(/*worker_count=*/2);
+    TestHierarchyPool pool(options, &engine);
+    auto shutdown =
+        folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
+
+    // Entering decode on aligned prompt skips back() LINEAR offload.
+    Sequence entering_decode =
+        make_test_sequence(0, std::vector<int32_t>(kBlockSize, 31));
+    ASSERT_TRUE(pool.allocate(&entering_decode, kBlockSize));
+    const int32_t live_slot = entering_decode.last_block_id(BlockType::LINEAR);
+    entering_decode.kv_state().set_kv_cache_tokens_num(kBlockSize);
+    entering_decode.kv_state().set_kv_written_tokens_num(kBlockSize);
+    entering_decode.append_token(32);
+    ASSERT_TRUE(pool.allocate(&entering_decode, entering_decode.num_tokens()));
+    EXPECT_EQ(entering_decode.kv_state().num_blocks(BlockType::LINEAR), 1u);
+    EXPECT_EQ(entering_decode.last_block_id(BlockType::LINEAR), live_slot);
+    pool.transfer_blocks();
+    EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 0u);
+    pool.deallocate(&entering_decode);
+    pool.transfer_blocks();
+
+    // Finishing right after aligned prefill (deallocate) offloads LINEAR
+    // back().
+    Sequence prefill_only =
+        make_test_sequence(1, std::vector<int32_t>(kBlockSize, 41));
+    ASSERT_TRUE(pool.allocate(&prefill_only, kBlockSize));
+    const int32_t prefill_slot = prefill_only.last_block_id(BlockType::LINEAR);
+    prefill_only.kv_state().set_kv_cache_tokens_num(kBlockSize);
+    prefill_only.kv_state().set_kv_written_tokens_num(kBlockSize);
+    pool.deallocate(&prefill_only);
+    pool.transfer_blocks();
+    EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 1u);
+    const auto& infos = engine.offloads_.back().infos;
+    const auto it = std::find_if(infos.begin(), infos.end(), [](const auto& i) {
+      return i.block_type == BlockType::LINEAR;
+    });
+    ASSERT_NE(it, infos.end());
+    EXPECT_EQ(it->src_block_id, prefill_slot);
+  }
 }
 
 }  // namespace
