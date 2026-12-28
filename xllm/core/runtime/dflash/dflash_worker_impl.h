@@ -180,6 +180,14 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   // stays here and a subclass flips one bit.
   virtual bool sample_from_anchor() const { return false; }
 
+  // Hook allowing subclasses (DSpark) to gate the fast query-prep shortcut
+  // when a step may fall back from fused native proposal to logits sampling.
+  virtual bool allow_fast_query_prep(
+      const ForwardInput& /*input*/,
+      const ForwardInput& /*query_input*/) const {
+    return true;
+  }
+
   // DFlash/DFlash2 drafts are standalone full-attention models, so they cannot
   // follow the target's kv_split sharding: every rank keeps a full replica of
   // the context and one logical block owns kv_split physical pages. Drafters

@@ -51,11 +51,19 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
                   int32_t random_seed,
                   MasterStatus master_status) override;
 
+  // Opt-in B>21 <=128-row verify/draft contract clamp (keeps Q=k+1 even to
+  // avoid 2^B odd-Q parity decode-graph explosion).
+  static int32_t safe_row128_spec_k(int32_t batch_size,
+                                    int32_t cand_k,
+                                    bool guard_enabled);
+
  protected:
   // N-wide query block: anchor (slot 0) carries the last real token and
   // predicts the first draft token; every position is a prediction. DFlash's
   // prepare_query_inputs reads this hook to pick the block layout.
   bool sample_from_anchor() const override { return true; }
+  bool allow_fast_query_prep(const ForwardInput& input,
+                             const ForwardInput& query_input) const override;
 
   // Build the DSpark query and produce the complete proposal block.
   DraftBlock run_decode_draft(const ForwardInput& input,

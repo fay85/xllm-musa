@@ -35,10 +35,12 @@ limitations under the License.
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/speculative/adaptive_speculative_controller.h"
 #include "core/framework/speculative/dflash_async_input_builder.h"
+#include "core/layers/musa/deepseek_v41/batch_metadata.h"
 #include "framework/model_loader.h"
 #include "framework/parallel_state/process_group.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/speculative_worker_utils.h"
+#include "util/env_var.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -136,6 +138,71 @@ bool DSparkWorkerImpl::can_prelaunch_draft_for_init(
   return async_output_enabled_ && draft_prelaunch_pending_support_gate &&
          draft_sampling_mode_ == DraftSamplingMode::GREEDY &&
          supports_device_inputs;
+}
+
+int32_t DSparkWorkerImpl::safe_row128_spec_k(int32_t batch_size,
+                                             int32_t cand_k,
+                                             bool guard_enabled) {
+  if (!guard_enabled || batch_size <= 0 || cand_k <= 0) {
+    return cand_k;
+  }
+  // Guarded path requires verify_rows = batch_size * (K + 1) <= 128 and
+  // positive odd K (even Q = K + 1, avoiding 2^B odd-Q parity decode graphs).
+  // For B > 64 even K=1 (Q=2) exceeds 128 rows; callers enforce the hard
+  // B * (K + 1) <= 128 contract where required.
+  const int32_t max_k = (128 / batch_size) - 1;
+  int32_t eff_k = std::min<int32_t>(cand_k, max_k);
+  if (eff_k > 1 && (eff_k % 2) == 0) {
+    --eff_k;
+  }
+  return std::max<int32_t>(1, eff_k);
+}
+
+bool DSparkWorkerImpl::allow_fast_query_prep(
+    const ForwardInput& input,
+    const ForwardInput& query_input) const {
+  const bool b32_row128_guard = layer::deepseek_v41_b32_row128_guard_enabled();
+  if (!b32_row128_guard) {
+    return true;
+  }
+  const bool want_confidence = draft_impl_->has_dspark_confidence_head() &&
+                               adaptive_spec_controller_ != nullptr &&
+                               adaptive_spec_controller_->enabled();
+  if (parallel_args_.dp_size() != 1 ||
+      draft_sampling_mode_ != DraftSamplingMode::GREEDY ||
+      !input.sampling_params.all_greedy_sample ||
+      want_confidence ||
+      input.input_params.meta.is_graph_warmup ||
+      query_input.token_ids.numel() > 128) {
+    return false;
+  }
+  static const bool fused_draft_markov_graph =
+      util::get_bool_env("XLLM_DSV41_DRAFT_FUSED_MARKOV_GRAPH", true);
+  static const bool local_greedy_draft_top =
+      util::get_bool_env("XLLM_DSV41_DRAFT_GREEDY_LOCAL_HEAD", true);
+  static const bool static_draft =
+      util::get_bool_env("XLLM_DSV41_STATIC_DRAFT", false);
+  static const bool full_draft_graph =
+      util::get_bool_env("XLLM_DSV41_FULL_DRAFT_GRAPH", false);
+  static const bool draft_custom_ar =
+      util::get_bool_env("XLLM_DSV41_DRAFT_CUSTOM_AR", false);
+  if (!fused_draft_markov_graph || !local_greedy_draft_top ||
+      !static_draft || !full_draft_graph || !draft_custom_ar) {
+    return false;
+  }
+  static const bool graph_only_pow2 =
+      util::get_bool_env("XLLM_DSV41_GRAPH_ONLY_POW2", false);
+  const int32_t bsz = input.input_params.meta.num_sequences;
+  if (graph_only_pow2 && bsz > 0 && (bsz & (bsz - 1)) != 0) {
+    return false;
+  }
+  static const int64_t w7h_dr_dyn_cap_max =
+      util::get_int_env("XLLM_DSV41_W7H_DYNAMIC_CAPTURE_MAX_CAP", 32768);
+  if (w7h_dr_dyn_cap_max > 0 &&
+      query_input.input_params.meta.kv_max_seq_len > w7h_dr_dyn_cap_max) {
+    return false;
+  }
+  return true;
 }
 
 std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
@@ -450,7 +517,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
           return (e && e[0]) ? std::atoi(e) : 4;
         }();
+        const bool b32_row128_guard_chain_w =
+            layer::deepseek_v41_b32_row128_guard_enabled();
         const bool can_w8w_chained =
+            !b32_row128_guard_chain_w &&
             !want_conf && input.json_object_states.empty() &&
             k_spec_s == 5 && w8w_chained_k_w > 5 && w8w_chained_k_w <= 10 &&
             bsz_s >= w9q_chained_min_b_w && bsz_s <= w8w_chained_max_b_w;
@@ -471,6 +541,7 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           return e != nullptr && e[0] == '1' && e[1] == '\0';
         }();
         const bool can_w8x_k3 =
+            !b32_row128_guard_chain_w &&
             !w8o_tree_2b_worker && !can_w8w_chained && !want_conf &&
             input.json_object_states.empty() && k_spec_s == 5 &&
             w8x_k3_min_b_w > 0 && bsz_s >= w8x_k3_min_b_w;
@@ -528,7 +599,8 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             (use_w10e_q10 ||
              (w10d_lin_q9_max_b_w > 0 && bsz_s <= w10d_lin_q9_max_b_w && (bsz_s * 10 <= 128)) ||
              (w10a_q10_max_b_w > 0 && bsz_s <= w10a_q10_max_b_w && (bsz_s * 10 <= 128)) ||
-             (w9r_tree3b_q10_w && bsz_s >= w9r_q10_min_b_w && bsz_s <= w9r_q10_max_b_w));
+             (w9r_tree3b_q10_w && bsz_s >= w9r_q10_min_b_w && bsz_s <= w9r_q10_max_b_w &&
+              (!b32_row128_guard_chain_w || (bsz_s * 10 <= 128))));
         static const int32_t w10b_suf_q10_max_b = []() {
           const char* e = std::getenv("XLLM_DSV41_W10B_SUF_Q10_MAX_B");
           return (e && e[0]) ? std::atoi(e) : 0;
@@ -749,6 +821,17 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             if (d4_long_ctx_force_q6) k_use = k_spec_s;
           }
           k_use = async_overlap_safe_k(k_use);
+          const bool b32_row128_guard_suf =
+              layer::deepseek_v41_b32_row128_guard_enabled();
+          k_use = safe_row128_spec_k(bsz_s, k_use, b32_row128_guard_suf);
+          if (b32_row128_guard_suf) {
+            CHECK_LE(static_cast<int64_t>(bsz_s) *
+                         (static_cast<int64_t>(k_use) + 1),
+                     128)
+                << "XLLM_DSV41_B32_ROW128_GUARD requires suffix-skip "
+                << "B * (k_use + 1) <= 128 (got B=" << bsz_s
+                << ", k_use=" << k_use << ")";
+          }
           prepare_validate_inputs(input, validate_input, k_use);
           {
             c10::StreamGuard sg = compute_stream_->set_stream_guard();
@@ -984,7 +1067,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
         const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
         return (e && e[0]) ? std::atoi(e) : 4;
       }();
+      const bool b32_row128_guard_chain_fb_chk =
+          layer::deepseek_v41_b32_row128_guard_enabled();
       const bool can_w8w_chained_fb =
+          !b32_row128_guard_chain_fb_chk &&
           w8w_chained_k_fb_chk > 5 && w8w_chained_k_fb_chk <= 10 &&
           bsz_s >= w9q_chained_min_b_fb_chk && bsz_s <= w8w_chained_max_b_fb_chk;
       static const bool ng_tree_2b_on = []() {
@@ -1082,7 +1168,8 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
             use_w10e_q10_fb ||
             (w10d_lin_q9_max_b_fb > 0 && bsz_s <= w10d_lin_q9_max_b_fb && (bsz_s * 10 <= 128)) ||
             (w10a_q10_max_b_fb > 0 && bsz_s <= w10a_q10_max_b_fb && (bsz_s * 10 <= 128)) ||
-            (w9r_tree3b_q10_fb && bsz_s >= w9r_q10_min_b_fb && bsz_s <= w9r_q10_max_b_fb);
+            (w9r_tree3b_q10_fb && bsz_s >= w9r_q10_min_b_fb && bsz_s <= w9r_q10_max_b_fb &&
+             (!b32_row128_guard_chain_fb_chk || (bsz_s * 10 <= 128)));
         static const bool mk_ng_wide_fb_on = []() {
           const char* e = std::getenv("XLLM_DSV41_MK_NG_WIDE_TREE");
           return e != nullptr && e[0] == '1' && e[1] == '\0';
@@ -1239,7 +1326,10 @@ std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
           const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
           return (e && e[0]) ? std::atoi(e) : 4;
         }();
-        if (!input.input_params.meta.is_graph_warmup &&
+        const bool b32_row128_guard_chain_fb =
+            layer::deepseek_v41_b32_row128_guard_enabled();
+        if (!b32_row128_guard_chain_fb &&
+            !input.input_params.meta.is_graph_warmup &&
             input.sampling_params.all_greedy_sample && !input.sampling_params.return_probs &&
             input.json_object_states.empty() && k_spec_s == 5 &&
             w8w_chained_k_fb > 5 && w8w_chained_k_fb <= 10 &&
@@ -1299,11 +1389,20 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft(
   static const int32_t kb8 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B8"); return (e && e[0]) ? std::atoi(e) : 0; }();
   static const int32_t kb16 = []() { const char* e = std::getenv("XLLM_DSV41_W9_1PASS_K_B16"); return (e && e[0]) ? std::atoi(e) : 0; }();
   int32_t raw_k = (bsz <= 1) ? kb1 : ((bsz <= 2) ? kb2 : ((bsz <= 4) ? kb4 : ((bsz <= 8) ? kb8 : kb16)));
-  const int32_t eff_k =
+  const bool b32_row128_guard_rdd =
+      layer::deepseek_v41_b32_row128_guard_enabled();
+  int32_t eff_k =
       (!input.input_params.meta.is_graph_warmup && input.sampling_params.all_greedy_sample &&
-       raw_k >= 1 && raw_k <= 12 && bsz * (raw_k + 1) <= 128)
+       raw_k >= 1 && raw_k <= 12 && bsz * (raw_k + 1) <= 128 &&
+       (input.json_object_states.empty() || raw_k <= def_k))
           ? raw_k
           : def_k;
+  eff_k = safe_row128_spec_k(bsz, eff_k, b32_row128_guard_rdd);
+  if (b32_row128_guard_rdd && bsz > 0) {
+    CHECK_LE(static_cast<int64_t>(bsz) * (static_cast<int64_t>(eff_k) + 1), 128)
+        << "XLLM_DSV41_B32_ROW128_GUARD requires B * (eff_k + 1) <= 128 "
+        << "(got B=" << bsz << ", eff_k=" << eff_k << ")";
+  }
   ForwardInput query_input;
   prepare_query_inputs(input, query_input, eff_k);
   query_input.input_params.use_dflash_proposal_attention = true;
@@ -1322,7 +1421,10 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::run_decode_draft(
     const char* e = std::getenv("XLLM_DSV41_W8O_TREE_2B");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
   }();
-  const bool strip_tree_meta = w8o_tree_2b_rdd && (eff_k == def_k);
+  const bool strip_tree_meta =
+      (w8o_tree_2b_rdd && (eff_k == def_k)) ||
+      (b32_row128_guard_rdd &&
+       (eff_k != def_k || !input.json_object_states.empty()));
   DraftBlock draft_block = execute_draft_query(
       input, std::move(query_input), false, &validate_input,
       strip_tree_meta ? eff_k : ((eff_k != def_k) ? eff_k : -1));
@@ -1436,15 +1538,28 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
   CHECK(draft_output.has_value())
       << "DSpark draft forward must return an output.";
   // W8X_EXEC_DRAFT_DYNAMIC_K: match validate_input width to actual draft_proposal width (3, 5, or 9)!
+  const bool b32_row128_guard_edq =
+      layer::deepseek_v41_b32_row128_guard_enabled();
   int32_t eff_val_k = val_num_spec_override;
-  if (eff_val_k <= 0 && draft_output->draft_proposal.has_value() &&
-      draft_output->draft_proposal->token_ids().defined() &&
-      draft_output->draft_proposal->token_ids().dim() == 2) {
-    const int32_t prop_k =
-        static_cast<int32_t>(draft_output->draft_proposal->token_ids().size(1));
-    if (prop_k > 0 && prop_k != num_speculative_tokens) {
-      eff_val_k = prop_k;
+  if (draft_output->draft_proposal.has_value()) {
+    if (eff_val_k <= 0 &&
+        draft_output->draft_proposal->token_ids().defined() &&
+        draft_output->draft_proposal->token_ids().dim() == 2) {
+      const int32_t prop_k =
+          static_cast<int32_t>(draft_output->draft_proposal->token_ids().size(1));
+      if (prop_k > 0 && prop_k != num_speculative_tokens) {
+        eff_val_k = prop_k;
+      }
     }
+  } else if (b32_row128_guard_edq) {
+    // Logits fallback samples exactly query_k draft tokens per sequence;
+    // align validate_input width before prepare_validate_inputs.
+    eff_val_k =
+        (batch_size > 0 && processed_input.token_ids.defined() &&
+         processed_input.token_ids.numel() > 0 &&
+         (processed_input.token_ids.numel() % batch_size) == 0)
+            ? static_cast<int32_t>(processed_input.token_ids.numel() / batch_size)
+            : num_speculative_tokens;
   }
   if (w8x_sub_prof) w8x_et.reset();
   if (validate_input != nullptr) {
@@ -1474,20 +1589,25 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
     CHECK(draft_output->logits.defined())
         << "DSpark draft forward must return logits.";
     const int64_t num_rows = draft_output->logits.size(/*dim=*/0);
-    CHECK_EQ(num_rows % num_speculative_tokens, 0)
-        << "DSpark draft logits rows must be divisible by "
-           "num_speculative_tokens.";
-    CHECK_EQ(num_rows / num_speculative_tokens, batch_size)
+    const int32_t query_k =
+        (batch_size > 0 && processed_input.token_ids.defined() &&
+         processed_input.token_ids.numel() > 0 &&
+         (processed_input.token_ids.numel() % batch_size) == 0)
+            ? static_cast<int32_t>(processed_input.token_ids.numel() / batch_size)
+            : num_speculative_tokens;
+    CHECK_EQ(num_rows % query_k, 0)
+        << "DSpark draft logits rows must be divisible by query_k.";
+    CHECK_EQ(num_rows / query_k, batch_size)
         << "DSpark draft logits batch must match the decode batch.";
     torch::Tensor base_logits = draft_output->logits.view(
-        {batch_size, num_speculative_tokens, draft_output->logits.size(-1)});
+        {batch_size, query_k, draft_output->logits.size(-1)});
     torch::Tensor last_hidden;
     if (want_confidence) {
       if (draft_output->selected_hidden.defined() &&
           draft_output->selected_hidden.size(0) == num_rows) {
         last_hidden = draft_output->selected_hidden.view(
             {batch_size,
-             num_speculative_tokens,
+             query_k,
              draft_output->selected_hidden.size(-1)});
       } else {
         LOG_FIRST_N(WARNING, 1)
@@ -1524,7 +1644,7 @@ DSparkWorkerImpl::DraftBlock DSparkWorkerImpl::execute_draft_query(
         CHECK(compute_stream_->wait_event(sampling_params_ready));
       }
       torch::Tensor anchor_token_ids =
-          processed_input.token_ids.view({batch_size, num_speculative_tokens})
+          processed_input.token_ids.view({batch_size, query_k})
               .select(1, 0)
               .to(device_, torch::kLong);
       // Drop the index tensors first: sample_block clears them in its own
@@ -1565,6 +1685,17 @@ bool DSparkWorkerImpl::can_prelaunch_draft_for_this_step(
   // constraint bitmask (drafts sample unconstrained) and the verify rows are
   // rebuilt from this step's fresh states, both inside prepare_query_inputs
   // and the validate path.
+  const bool b32_row128_guard_pre =
+      layer::deepseek_v41_b32_row128_guard_enabled();
+  if (b32_row128_guard_pre) {
+    const int32_t cfg_k = options_.num_speculative_tokens();
+    if (cfg_k <= 0 || (cfg_k % 2) == 0 ||
+        static_cast<int64_t>(input.input_params.meta.num_sequences) *
+                (static_cast<int64_t>(cfg_k) + 1) >
+            128) {
+      return false;
+    }
+  }
   if (!draft_prelaunch_enabled_for_init_ ||
       input.input_params.meta.is_graph_warmup ||
       !input.input_params.meta.batch_forward_type.is_decode() ||

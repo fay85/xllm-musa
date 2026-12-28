@@ -8,6 +8,7 @@ You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <array>
 #include <cmath>
@@ -285,15 +286,24 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     const int64_t swa_block_size =
         layer::deepseek_v41_cache_view(kv_caches.front().get_swa_cache())
             .size(1);
-    std::vector<int64_t> col_buckets;
+    struct DraftColBucket {
+      int64_t cols = 0;
+      bool has_cap_le_32768 = false;
+    };
+    std::vector<DraftColBucket> col_buckets;
     for (int64_t cap : raw_caps) {
       const int64_t raw_cols =
           std::max<int64_t>(1, (cap + swa_block_size - 1) / swa_block_size);
       const int64_t bcols =
           layer::DeepseekV41DraftGraph::bucket_table_cols(raw_cols);
-      if (std::find(col_buckets.begin(), col_buckets.end(), bcols) ==
-          col_buckets.end()) {
-        col_buckets.push_back(bcols);
+      const bool short_cap = (cap <= 32768);
+      auto it = std::find_if(
+          col_buckets.begin(), col_buckets.end(),
+          [bcols](const DraftColBucket& item) { return item.cols == bcols; });
+      if (it == col_buckets.end()) {
+        col_buckets.push_back(DraftColBucket{bcols, short_cap});
+      } else if (short_cap) {
+        it->has_cap_le_32768 = true;
       }
     }
     const int64_t per_req_q = num_speculative_tokens > 0
@@ -303,9 +313,14 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     if (per_req_q < 1 || per_req_q > 12) {
       return;
     }
+    const bool b32_row128_guard_precap =
+        layer::deepseek_v41_b32_row128_guard_enabled();
+    static const bool w9z_41216_only_q6_precap =
+        util::get_bool_env("XLLM_DSV41_W9Z_41216_ONLY_Q6", false);
     std::vector<std::pair<int64_t, int64_t>> pairs;
     if (const char* spec_env = std::getenv("XLLM_DSV41_W9_PRECAPTURE_SPEC");
         spec_env != nullptr && spec_env[0] != '\0') {
+      const int64_t max_spec_b = b32_row128_guard_precap ? 32 : 16;
       const char* p = spec_env;
       while (*p) {
         while (*p == ',' || *p == ' ' || *p == '	') ++p;
@@ -316,7 +331,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
         char* end2 = nullptr;
         int64_t k = std::strtoll(end1 + 1, &end2, 10);
         if (end2 == end1 + 1) break;
-        if (b >= 1 && b <= 16 && k >= 1 && k <= 12 && b * k <= 128) {
+        if (b >= 1 && b <= max_spec_b && k >= 1 && k <= 12 && b * k <= 128) {
           pairs.emplace_back(b, k);
         }
         p = end2;
@@ -331,8 +346,14 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     }
     torch::NoGradGuard no_grad;
     torch::DeviceGuard guard(device());
-    for (int64_t cols : col_buckets) {
+    for (const auto& cb : col_buckets) {
+      const int64_t cols = cb.cols;
       for (const auto& [b, qk] : pairs) {
+        if (!layer::should_precapture_deepseek_v41_w9_draft_spec(
+                b, qk, cb.has_cap_le_32768, b32_row128_guard_precap,
+                w9z_41216_only_q6_precap)) {
+          continue;
+        }
         ModelInputParams params;
         params.execution_batch.num_reqs = static_cast<int32_t>(b);
         params.meta.num_sequences = static_cast<int32_t>(b);
@@ -414,8 +435,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       static const bool local_greedy_draft_precap =
           util::get_bool_env("XLLM_DSV41_DRAFT_GREEDY_LOCAL_HEAD", true);
       for (int64_t cols : {int64_t{512}, int64_t{896}}) {
-        if (std::find(col_buckets.begin(), col_buckets.end(), cols) !=
-            col_buckets.end()) {
+        if (std::any_of(col_buckets.begin(), col_buckets.end(),
+                        [cols](const DraftColBucket& item) {
+                          return item.cols == cols;
+                        })) {
           continue;
         }
         for (int64_t b : {int64_t{1}, int64_t{2}}) {
@@ -641,48 +664,44 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     } else if (static_draft_ &&
                util::get_bool_env("XLLM_DSV41_DP1_GRAPH_BUCKET_PAD", true) &&
                // W8A_DSPARK_PAD_Q8
-               requests >= 2 && requests <= 16 && per_req_q >= 1 &&
+               requests >= 2 &&
+               requests <= (layer::deepseek_v41_b32_row128_guard_enabled() ? 32 : 16) &&
+               per_req_q >= 1 &&
                per_req_q <= 16) {  // W8X2_Q16_DSP
-      // Snap DP1 draft batch size up to {2, 4, 8, 12, 16} onto reserved
-      // block 0 to match DecodeGraph buckets and avoid lazy capture storms.
-      int64_t target_b = requests;
-      if (util::get_bool_env("XLLM_DSV41_PAD_DECODE_POW2", true)) {
-        target_b = 1;
-        while (target_b < requests) target_b <<= 1;
-      } else {
-        static const bool w7a_hybrid =
-            util::get_bool_env("XLLM_DSV41_W7A_HYBRID_BUCKET_PAD", false);
-        if (w7a_hybrid) {
-          // W7H_1B_DYNAMIC_DRAFT_BUCKET_SNAP: Match target PRECAPTURE_DP1_BUCKETS!
-          static const std::vector<int64_t> w7h_dr_buckets = []() {
-            std::vector<int64_t> out;
-            const char* p = std::getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS");
-            while (p != nullptr && *p != '\0') {
-              while (*p == ',' || *p == ' ' || *p == '\t') ++p;
-              if (*p == '\0') break;
-              char* end = nullptr;
-              const int64_t val = std::strtoll(p, &end, 10);
-              if (end == p) break;
-              if (val > 0) out.push_back(val);
-              p = end;
-            }
-            if (out.empty()) {
-              out = {1, 2, 3, 4, 8, 12, 16};
-            } else {
-              std::sort(out.begin(), out.end());
-              out.erase(std::unique(out.begin(), out.end()), out.end());
-            }
-            return out;
-          }();
-          auto it = std::lower_bound(w7h_dr_buckets.begin(), w7h_dr_buckets.end(), requests);
-          target_b = (it != w7h_dr_buckets.end())
-              ? *it
-              : (requests <= 4 ? requests : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
-        } else {
-          target_b = requests <= 2 ? 2 : (requests <= 4 ? 4 : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
+      // Snap DP1 draft batch size up to {2, 4, 8, 12, 16} (plus {20, 24, 28, 32}
+      // under XLLM_DSV41_B32_ROW128_GUARD=1 with target_b * per_req_q <= 128)
+      // onto reserved block 0 to match DecodeGraph buckets and avoid capture storms.
+      const bool pad_decode_pow2 =
+          util::get_bool_env("XLLM_DSV41_PAD_DECODE_POW2", true);
+      static const bool w7a_hybrid =
+          util::get_bool_env("XLLM_DSV41_W7A_HYBRID_BUCKET_PAD", false);
+      static const std::vector<int64_t> w7h_dr_buckets = []() {
+        std::vector<int64_t> out;
+        const char* p = std::getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS");
+        while (p != nullptr && *p != '\0') {
+          while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+          if (*p == '\0') break;
+          char* end = nullptr;
+          const int64_t val = std::strtoll(p, &end, 10);
+          if (end == p) break;
+          if (val > 0) out.push_back(val);
+          p = end;
         }
-      }
-      if (target_b > requests && target_b * per_req_q <= 128) {
+        if (out.empty()) {
+          out = {1, 2, 3, 4, 8, 12, 16};
+        } else {
+          std::sort(out.begin(), out.end());
+          out.erase(std::unique(out.begin(), out.end()), out.end());
+        }
+        return out;
+      }();
+      const bool b32_row128_guard_pad =
+          layer::deepseek_v41_b32_row128_guard_enabled();
+      const int64_t target_b = layer::resolve_deepseek_v41_dp1_bucket_target_b(
+          requests, per_req_q, pad_decode_pow2, w7a_hybrid, w7h_dr_buckets,
+          b32_row128_guard_pad, /*unguarded_max_pad_rows=*/128,
+          /*allow_pow2_b32_when_unguarded=*/false);
+      if (target_b > requests) {
         const int64_t pad_b = target_b - requests;
         const int64_t pad_toks = pad_b * per_req_q;
         active_tokens = torch::cat(
@@ -698,14 +717,27 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             0);
         active_prev_contexts.insert(active_prev_contexts.end(), pad_b, 0);
         dp_padded = true;
+        if (b32_row128_guard_pad && requests > 16) {
+          const uint32_t b_idx = static_cast<uint32_t>(
+              target_b <= 20 ? 0 : (target_b <= 24 ? 1 : (target_b <= 28 ? 2 : 3)));
+          static std::atomic<uint32_t> b32_draft_pad_logged_mask{0};
+          if ((b32_draft_pad_logged_mask.fetch_or(1u << b_idx, std::memory_order_relaxed) &
+               (1u << b_idx)) == 0) {
+            LOG(INFO) << "V41_PR18_DRAFT_BUCKET_B32_PAD reqs=" << requests
+                      << " target_b=" << target_b << " q=" << per_req_q
+                      << " rows=" << (target_b * per_req_q);
+          }
+        }
       }
     }
     torch::Tensor hidden;
+    const int64_t dp1_row_limit = layer::deepseek_v41_dp1_row_limit(
+        layer::deepseek_v41_b32_row128_guard_enabled());
     const int64_t max_chunk_reqs = std::max<int64_t>(
-        1, std::min<int64_t>(64, 384 / std::max<int64_t>(1, per_req_q)));
+        1, std::min<int64_t>(64, dp1_row_limit / std::max<int64_t>(1, per_req_q)));
     const bool chunk_dp1 =
         dp_size() == 1 &&
-        (requests > max_chunk_reqs || active_tokens.numel() > 384);
+        (requests > max_chunk_reqs || active_tokens.numel() > dp1_row_limit);
     auto run_fn = [this](const layer::DeepseekV41DraftInputs& input) {
       return model_->forward_batched(
           input.tokens,
@@ -717,8 +749,24 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
     };
     static const bool graph_only_pow2 =
         util::get_bool_env("XLLM_DSV41_GRAPH_ONLY_POW2", false);
+    // W7H_3B_DRAFT_CAP_GUARD: Avoid OOM from dynamic draft graph capture on rare >32K outlier contexts.
+    static const int64_t w7h_dr_dyn_cap_max =
+        util::get_int_env("XLLM_DSV41_W7H_DYNAMIC_CAPTURE_MAX_CAP", 32768);
+    const int64_t w7h_dr_max_cols =
+        w7h_dr_dyn_cap_max > 0
+            ? layer::DeepseekV41DraftGraph::bucket_table_cols((w7h_dr_dyn_cap_max + 127) / 128)
+            : 0;
+    auto can_use_dp1_draft_graph = [&](const torch::Tensor& tok,
+                                       const torch::Tensor& tbl,
+                                       int64_t n_reqs) -> bool {
+      const bool bs_ok = !graph_only_pow2 || ((n_reqs & (n_reqs - 1)) == 0);
+      const bool cap_ok =
+          (w7h_dr_max_cols <= 0) ||
+          (layer::DeepseekV41DraftGraph::bucket_table_cols(tbl.size(1)) <= w7h_dr_max_cols) ||
+          draft_graph_->has_captured(tok, tbl);
+      return static_draft_ && tok.numel() <= dp1_row_limit && bs_ok && cap_ok;
+    };
     const int64_t draft_reqs = active_table.size(0);
-    const bool draft_bs_ok = !graph_only_pow2 || ((draft_reqs & (draft_reqs - 1)) == 0);
     if (chunk_dp1) {
       CHECK_LE(per_req_q, 128)
           << "Native V4.1 draft single-request query exceeds 96: " << per_req_q;
@@ -740,7 +788,7 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             active_prev_contexts.begin() + req_start,
             active_prev_contexts.begin() + req_start + chunk_reqs);
         torch::Tensor chunk_hidden;
-        if (static_draft_ && chunk_toks <= 384) {
+        if (can_use_dp1_draft_graph(chunk_tokens, chunk_table, chunk_reqs)) {
           chunk_hidden = draft_graph_->run(chunk_tokens,
                                            chunk_positions,
                                            swa_cache_views,
@@ -763,20 +811,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
       }
       hidden = std::move(hidden_out);
     } else {
-      // W7H_3B_DRAFT_CAP_GUARD: Avoid OOM from dynamic draft graph capture on rare >32K outlier contexts.
-      static const int64_t w7h_dr_dyn_cap_max =
-          util::get_int_env("XLLM_DSV41_W7H_DYNAMIC_CAPTURE_MAX_CAP", 32768);
-      const int64_t w7h_dr_max_cols =
-          w7h_dr_dyn_cap_max > 0
-              ? layer::DeepseekV41DraftGraph::bucket_table_cols((w7h_dr_dyn_cap_max + 127) / 128)
-              : 0;
-      const bool w7h_dr_cap_ok =
-          (dp_size() > 1) || (w7h_dr_max_cols <= 0) ||
-          (layer::DeepseekV41DraftGraph::bucket_table_cols(active_table.size(1)) <= w7h_dr_max_cols) ||
-          draft_graph_->has_captured(active_tokens, active_table);
       const bool use_draft_graph =
-          dp_size() > 1 ? dp_all_can_graph
-                        : (static_draft_ && active_tokens.numel() <= 384 && draft_bs_ok && w7h_dr_cap_ok);
+          dp_size() > 1
+              ? dp_all_can_graph
+              : can_use_dp1_draft_graph(active_tokens, active_table, draft_reqs);
       static const bool fused_draft_markov_graph =
           util::get_bool_env("XLLM_DSV41_DRAFT_FUSED_MARKOV_GRAPH", true);
       static const bool local_greedy_draft_top =
@@ -827,7 +865,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
           return (e && e[0]) ? std::stoll(e) : int64_t{0};
         }();
         const int64_t w9_gated_max_b = std::max(w8x_gated_k9_max_b, w9_gated_k7_max_b);
+        const bool b32_row128_guard_w8x =
+            layer::deepseek_v41_b32_row128_guard_enabled();
         const bool do_w8x_k3 =
+            !b32_row128_guard_w8x &&
             !w8o_tree_2b_ext && w8w_chained_k_ext == 0 && w8x_k3_min_b > 0 &&
             per_req_q == 5 && active_reqs >= w8x_k3_min_b;
         static const bool w9m_hybrid_tree_gated =
@@ -997,7 +1038,10 @@ class DeepseekV41NativeDraftCausalLM final : public CausalLM {
             const char* e = std::getenv("XLLM_DSV41_W8W_CHAINED_MAX_B");
             return (e && e[0]) ? std::stoll(e) : int64_t{4};
           }();
+          const bool b32_row128_guard_chained =
+              layer::deepseek_v41_b32_row128_guard_enabled();
           const bool do_chained =
+              !b32_row128_guard_chained &&
               w8w_chained_k > 5 && w8w_chained_k <= 10 && per_req_q == 5 &&
               active_reqs >= w9q_chained_min_b && active_reqs <= w8w_chained_max_b;
           // W9R_TREE3B_Q10_DRAFT_GRAPH

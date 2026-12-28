@@ -1707,15 +1707,28 @@ void WorkerImpl::prepare_work_before_execute_on_stream(
 bool WorkerImpl::expanded_speculative_validation(
     const ForwardInput& input) const {
   // A block-diffusion target verification input carries per-position states
-  // already expanded to batch x (num_speculative_tokens + 1) rows; both the
-  // prepare entry and the restore entry must judge the same ForwardInput
-  // with this single predicate, so an algorithm or arity change cannot make
-  // one side accept what the other rejects.
-  return SpeculativeConfig::is_block_diffusion_algorithm(
-             options_.speculative_algorithm()) &&
-         input.json_object_states.size() ==
-             input.json_object_state_snapshots.size() *
-                 static_cast<size_t>(options_.num_speculative_tokens() + 1);
+  // already expanded to batch x (draft_width + 1) rows (draft_width <=
+  // num_speculative_tokens); both the prepare entry and the restore entry must
+  // judge the same ForwardInput with this single predicate, so an algorithm or
+  // arity change cannot make one side accept what the other rejects.
+  if (!SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm()) ||
+      input.json_object_state_snapshots.empty()) {
+    return false;
+  }
+  const size_t num_seqs = input.json_object_state_snapshots.size();
+  const size_t num_states = input.json_object_states.size();
+  const size_t max_verify_width =
+      static_cast<size_t>(options_.num_speculative_tokens() + 1);
+  if (num_states == num_seqs * max_verify_width) {
+    return true;
+  }
+  const size_t num_tokens =
+      input.token_ids.defined() ? static_cast<size_t>(input.token_ids.numel())
+                                : 0;
+  return num_tokens > num_seqs && num_states == num_tokens &&
+         (num_states % num_seqs) == 0 &&
+         (num_states / num_seqs) <= max_verify_width;
 }
 
 void WorkerImpl::restore_json_object_states(ForwardInput& input) {
