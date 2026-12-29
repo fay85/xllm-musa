@@ -114,6 +114,7 @@ TEST(DsaKvOffloadingSetupTest, RejectsCpuCurrentBeforeHostSetup) {
 TEST(DsaKvOffloadingCapacityTest, MatchesVendorProbe) {
   if (kernel::npu::aclnn::detail::get_op_api_func_addr(
           "aclnnDsaKvOffloadingSelectionCapacity") == nullptr) {
+    EXPECT_EQ(kernel::npu::dsa_kv_offloading_selection_capacity(), -1);
     GTEST_SKIP() << "The optional DSA KV offloading vendor is not available.";
   }
   // The probe is compared against this constant by the Python layer; keep the

@@ -844,11 +844,10 @@ std::tuple<torch::Tensor, torch::Tensor> smla_va(
     bool return_softmax_lse);
 
 // Stable resident sparse KV offloading. The selection payload is
-// (capacity * 17, 128, 1, head_dim). The capacity probe returns the installed
-// vendor value, or -1 when the vendor package does not export the capacity
-// symbol. The operator entries below are linked against the vendor, so a
-// package without this family fails at load; treat the probe as a capacity
-// check, not as a load-time feature gate.
+// (capacity * 17, 128, 1, head_dim). Vendor entry points are resolved
+// dynamically at runtime so builds that skip these operators (e.g., A2/A5)
+// still compile and link cleanly. The capacity probe returns the installed
+// vendor value when the complete operator family is exported, or -1 otherwise.
 inline constexpr int64_t kDsaKvOffloadingSelectionCapacity = 2176;
 
 int64_t dsa_kv_offloading_selection_capacity();

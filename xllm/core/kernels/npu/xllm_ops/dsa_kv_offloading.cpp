@@ -17,18 +17,34 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "acl/acl_rt.h"
 #include "aclnn/acl_meta.h"
-#include "aclnn_dsa_kv_offloading_serve_rope_planned.h"
-#include "aclnn_dsa_kv_offloading_update_nope.h"
-#include "aclnn_dsa_kv_offloading_update_rope_with_plan.h"
+#include "aclnn/aclnn_base.h"
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+
+#if defined(__has_include)
+#if __has_include("aclnn_dsa_kv_offloading_update_nope.h")
+#include "aclnn_dsa_kv_offloading_update_nope.h"
+#define XLLM_HAS_DSA_KV_OFFLOADING_UPDATE_NOPE_HEADER 1
+#endif
+#if __has_include("aclnn_dsa_kv_offloading_update_rope_with_plan.h")
+#include "aclnn_dsa_kv_offloading_update_rope_with_plan.h"
+#define XLLM_HAS_DSA_KV_OFFLOADING_UPDATE_ROPE_WITH_PLAN_HEADER 1
+#endif
+#if __has_include("aclnn_dsa_kv_offloading_serve_rope_planned.h")
+#include "aclnn_dsa_kv_offloading_serve_rope_planned.h"
+#define XLLM_HAS_DSA_KV_OFFLOADING_SERVE_ROPE_PLANNED_HEADER 1
+#endif
+#endif
 extern "C" aclError aclrtHostGetDevicePointer(void*, void**, uint32_t);
 namespace xllm::kernel::npu {
 namespace {
@@ -136,8 +152,157 @@ std::vector<AclTensorHandle> make_device_views(
   }
   return views;
 }
-template <typename Run>
-void run_resident_op(Run run,
+using CapacityFn = int64_t (*)();
+using ResidentOpRunFn = aclnnStatus (*)(void*,
+                                        uint64_t,
+                                        aclOpExecutor*,
+                                        aclrtStream);
+using UpdateNopeGetWorkspaceSizeFn = aclnnStatus (*)(aclTensor*,
+                                                     const aclTensor*,
+                                                     const aclTensor*,
+                                                     const aclTensor*,
+                                                     const aclTensor*,
+                                                     const aclTensor*,
+                                                     const aclTensor*,
+                                                     aclTensor*,
+                                                     aclTensor*,
+                                                     aclTensor*,
+                                                     aclTensor*,
+                                                     aclTensor*,
+                                                     aclTensor*,
+                                                     aclTensor*,
+                                                     aclTensor*,
+                                                     uint64_t*,
+                                                     aclOpExecutor**);
+using UpdateRopeWithPlanGetWorkspaceSizeFn = aclnnStatus (*)(aclTensor*,
+                                                             const aclTensor*,
+                                                             const aclTensor*,
+                                                             const aclTensor*,
+                                                             const aclTensor*,
+                                                             const aclTensor*,
+                                                             const aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             const aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             aclTensor*,
+                                                             uint64_t*,
+                                                             aclOpExecutor**);
+using ServeRopePlannedGetWorkspaceSizeFn = aclnnStatus (*)(aclTensor*,
+                                                           aclTensor*,
+                                                           const aclTensor*,
+                                                           const aclTensor*,
+                                                           const aclTensor*,
+                                                           const aclTensor*,
+                                                           const aclTensor*,
+                                                           const aclTensor*,
+                                                           const aclTensor*,
+                                                           const aclTensor*,
+                                                           aclTensor*,
+                                                           aclTensor*,
+                                                           uint64_t*,
+                                                           aclOpExecutor**);
+
+// Compile-time ABI check when vendor headers are present (e.g., A3); decltype
+// is unevaluated so it introduces no link-time symbol dependency.
+#ifdef XLLM_HAS_DSA_KV_OFFLOADING_UPDATE_NOPE_HEADER
+static_assert(std::is_same_v<decltype(&::aclnnDsaKvOffloadingSelectionCapacity),
+                             CapacityFn>,
+              "aclnnDsaKvOffloadingSelectionCapacity signature mismatch");
+static_assert(
+    std::is_same_v<decltype(&::aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize),
+                   UpdateNopeGetWorkspaceSizeFn>,
+    "aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize signature mismatch");
+static_assert(std::is_same_v<decltype(&::aclnnDsaKvOffloadingUpdateNope),
+                             ResidentOpRunFn>,
+              "aclnnDsaKvOffloadingUpdateNope signature mismatch");
+#undef XLLM_HAS_DSA_KV_OFFLOADING_UPDATE_NOPE_HEADER
+#endif
+
+#ifdef XLLM_HAS_DSA_KV_OFFLOADING_UPDATE_ROPE_WITH_PLAN_HEADER
+static_assert(
+    std::is_same_v<
+        decltype(&::aclnnDsaKvOffloadingUpdateRopeWithPlanGetWorkspaceSize),
+        UpdateRopeWithPlanGetWorkspaceSizeFn>,
+    "aclnnDsaKvOffloadingUpdateRopeWithPlanGetWorkspaceSize signature "
+    "mismatch");
+static_assert(
+    std::is_same_v<decltype(&::aclnnDsaKvOffloadingUpdateRopeWithPlan),
+                   ResidentOpRunFn>,
+    "aclnnDsaKvOffloadingUpdateRopeWithPlan signature mismatch");
+#undef XLLM_HAS_DSA_KV_OFFLOADING_UPDATE_ROPE_WITH_PLAN_HEADER
+#endif
+
+#ifdef XLLM_HAS_DSA_KV_OFFLOADING_SERVE_ROPE_PLANNED_HEADER
+static_assert(
+    std::is_same_v<
+        decltype(&::aclnnDsaKvOffloadingServeRopePlannedGetWorkspaceSize),
+        ServeRopePlannedGetWorkspaceSizeFn>,
+    "aclnnDsaKvOffloadingServeRopePlannedGetWorkspaceSize signature mismatch");
+static_assert(std::is_same_v<decltype(&::aclnnDsaKvOffloadingServeRopePlanned),
+                             ResidentOpRunFn>,
+              "aclnnDsaKvOffloadingServeRopePlanned signature mismatch");
+#undef XLLM_HAS_DSA_KV_OFFLOADING_SERVE_ROPE_PLANNED_HEADER
+#endif
+
+struct ResidentOpEntries final {
+  CapacityFn selection_capacity = nullptr;
+  UpdateNopeGetWorkspaceSizeFn update_nope_get_workspace_size = nullptr;
+  ResidentOpRunFn update_nope = nullptr;
+  UpdateRopeWithPlanGetWorkspaceSizeFn
+      update_rope_with_plan_get_workspace_size = nullptr;
+  ResidentOpRunFn update_rope_with_plan = nullptr;
+  ServeRopePlannedGetWorkspaceSizeFn serve_rope_planned_get_workspace_size =
+      nullptr;
+  ResidentOpRunFn serve_rope_planned = nullptr;
+};
+
+const ResidentOpEntries& resident_op_entries() {
+  using aclnn::detail::get_op_api_func;
+  static const ResidentOpEntries kEntries = {
+      get_op_api_func<CapacityFn>("aclnnDsaKvOffloadingSelectionCapacity"),
+      get_op_api_func<UpdateNopeGetWorkspaceSizeFn>(
+          "aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize"),
+      get_op_api_func<ResidentOpRunFn>("aclnnDsaKvOffloadingUpdateNope"),
+      get_op_api_func<UpdateRopeWithPlanGetWorkspaceSizeFn>(
+          "aclnnDsaKvOffloadingUpdateRopeWithPlanGetWorkspaceSize"),
+      get_op_api_func<ResidentOpRunFn>(
+          "aclnnDsaKvOffloadingUpdateRopeWithPlan"),
+      get_op_api_func<ServeRopePlannedGetWorkspaceSizeFn>(
+          "aclnnDsaKvOffloadingServeRopePlannedGetWorkspaceSize"),
+      get_op_api_func<ResidentOpRunFn>("aclnnDsaKvOffloadingServeRopePlanned"),
+  };
+  return kEntries;
+}
+
+bool has_all_resident_entries(const ResidentOpEntries& entries) {
+  return entries.selection_capacity != nullptr &&
+         entries.update_nope_get_workspace_size != nullptr &&
+         entries.update_nope != nullptr &&
+         entries.update_rope_with_plan_get_workspace_size != nullptr &&
+         entries.update_rope_with_plan != nullptr &&
+         entries.serve_rope_planned_get_workspace_size != nullptr &&
+         entries.serve_rope_planned != nullptr;
+}
+
+template <typename Fn>
+Fn require_resident_op_func(Fn func, const char* symbol) {
+  if (func == nullptr) {
+    LOG(ERROR) << symbol << " is unavailable in the installed vendor package.";
+    TORCH_CHECK(
+        false, symbol, " is unavailable in the installed vendor package.");
+  }
+  return func;
+}
+
+void run_resident_op(ResidentOpRunFn run,
                      uint64_t workspace_size,
                      aclOpExecutor* executor,
                      const torch::Tensor& current) {
@@ -160,19 +325,15 @@ void run_resident_op(Run run,
 }
 }  // namespace
 int64_t dsa_kv_offloading_selection_capacity() {
-  // A missing capacity symbol reports a negative capacity. The execution
-  // entries are linked directly, so this is not a load-time feature gate for
-  // a package missing the entire operator family.
-  using CapacityFn = int64_t (*)();
-  static const auto capacity_fn =
-      reinterpret_cast<CapacityFn>(aclnn::detail::get_op_api_func_addr(
-          "aclnnDsaKvOffloadingSelectionCapacity"));
-  if (capacity_fn == nullptr) {
-    LOG(WARNING) << "aclnnDsaKvOffloadingSelectionCapacity is unavailable in "
+  // Resolve the full operator family dynamically so builds that skip these
+  // operators (e.g., A2/A5) compile, link, and report unavailable cleanly.
+  const ResidentOpEntries& entries = resident_op_entries();
+  if (!has_all_resident_entries(entries)) {
+    LOG(WARNING) << "DSA KV offloading vendor operators are unavailable in "
                     "the installed vendor package.";
     return -1;
   }
-  return capacity_fn();
+  return entries.selection_capacity();
 }
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 dsa_kv_offloading_update_nope_out(torch::Tensor& host,
@@ -192,6 +353,13 @@ dsa_kv_offloading_update_nope_out(torch::Tensor& host,
                                   torch::Tensor& compact_indices) {
   TORCH_CHECK(current.device().type() == c10::DeviceType::PrivateUse1,
               "Resident current KV must be an NPU tensor.");
+  const ResidentOpEntries& entries = resident_op_entries();
+  const UpdateNopeGetWorkspaceSizeFn get_workspace_size =
+      require_resident_op_func(
+          entries.update_nope_get_workspace_size,
+          "aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize");
+  const ResidentOpRunFn run_op = require_resident_op_func(
+      entries.update_nope, "aclnnDsaKvOffloadingUpdateNope");
   const c10::DeviceGuard device_guard(current.device());
   auto host_view = make_acl_view(host, mapped_host_pointer(host));
   auto views = make_device_views({&block_table,
@@ -211,27 +379,25 @@ dsa_kv_offloading_update_nope_out(torch::Tensor& host,
                                  current.device());
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  check_setup_status(
-      aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize(host_view.get(),
-                                                     views[0].get(),
-                                                     views[1].get(),
-                                                     views[2].get(),
-                                                     views[3].get(),
-                                                     views[4].get(),
-                                                     views[5].get(),
-                                                     views[6].get(),
-                                                     views[7].get(),
-                                                     views[8].get(),
-                                                     views[9].get(),
-                                                     views[10].get(),
-                                                     views[11].get(),
-                                                     views[12].get(),
-                                                     views[13].get(),
-                                                     &workspace_size,
-                                                     &executor),
-      "aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize");
-  run_resident_op(
-      aclnnDsaKvOffloadingUpdateNope, workspace_size, executor, current);
+  check_setup_status(get_workspace_size(host_view.get(),
+                                        views[0].get(),
+                                        views[1].get(),
+                                        views[2].get(),
+                                        views[3].get(),
+                                        views[4].get(),
+                                        views[5].get(),
+                                        views[6].get(),
+                                        views[7].get(),
+                                        views[8].get(),
+                                        views[9].get(),
+                                        views[10].get(),
+                                        views[11].get(),
+                                        views[12].get(),
+                                        views[13].get(),
+                                        &workspace_size,
+                                        &executor),
+                     "aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize");
+  run_resident_op(run_op, workspace_size, executor, current);
   close_acl_views(views, {&host_view});
   return std::make_tuple(selection, compact_indices, lengths, selection_table);
 }
@@ -257,6 +423,13 @@ void dsa_kv_offloading_update_rope_with_plan_out(
     torch::Tensor& plan_slots) {
   TORCH_CHECK(current.device().type() == c10::DeviceType::PrivateUse1,
               "Resident current KV must be an NPU tensor.");
+  const ResidentOpEntries& entries = resident_op_entries();
+  const UpdateRopeWithPlanGetWorkspaceSizeFn get_workspace_size =
+      require_resident_op_func(
+          entries.update_rope_with_plan_get_workspace_size,
+          "aclnnDsaKvOffloadingUpdateRopeWithPlanGetWorkspaceSize");
+  const ResidentOpRunFn run_op = require_resident_op_func(
+      entries.update_rope_with_plan, "aclnnDsaKvOffloadingUpdateRopeWithPlan");
   const c10::DeviceGuard device_guard(current.device());
   auto host_view = make_acl_view(host, mapped_host_pointer(host));
   auto rope_view = make_acl_view(host_rope, mapped_host_pointer(host_rope));
@@ -280,33 +453,29 @@ void dsa_kv_offloading_update_rope_with_plan_out(
                                  current.device());
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  check_setup_status(
-      aclnnDsaKvOffloadingUpdateRopeWithPlanGetWorkspaceSize(host_view.get(),
-                                                             views[0].get(),
-                                                             views[1].get(),
-                                                             views[2].get(),
-                                                             views[3].get(),
-                                                             views[4].get(),
-                                                             views[5].get(),
-                                                             views[6].get(),
-                                                             views[7].get(),
-                                                             views[8].get(),
-                                                             views[9].get(),
-                                                             views[10].get(),
-                                                             views[11].get(),
-                                                             views[12].get(),
-                                                             rope_view.get(),
-                                                             views[13].get(),
-                                                             views[14].get(),
-                                                             views[15].get(),
-                                                             views[16].get(),
-                                                             &workspace_size,
-                                                             &executor),
-      "aclnnDsaKvOffloadingUpdateRopeWithPlanGetWorkspaceSize");
-  run_resident_op(aclnnDsaKvOffloadingUpdateRopeWithPlan,
-                  workspace_size,
-                  executor,
-                  current);
+  check_setup_status(get_workspace_size(host_view.get(),
+                                        views[0].get(),
+                                        views[1].get(),
+                                        views[2].get(),
+                                        views[3].get(),
+                                        views[4].get(),
+                                        views[5].get(),
+                                        views[6].get(),
+                                        views[7].get(),
+                                        views[8].get(),
+                                        views[9].get(),
+                                        views[10].get(),
+                                        views[11].get(),
+                                        views[12].get(),
+                                        rope_view.get(),
+                                        views[13].get(),
+                                        views[14].get(),
+                                        views[15].get(),
+                                        views[16].get(),
+                                        &workspace_size,
+                                        &executor),
+                     "aclnnDsaKvOffloadingUpdateRopeWithPlanGetWorkspaceSize");
+  run_resident_op(run_op, workspace_size, executor, current);
   close_acl_views(views, {&host_view, &rope_view});
 }
 void dsa_kv_offloading_serve_rope_planned_out(torch::Tensor& host,
@@ -323,6 +492,13 @@ void dsa_kv_offloading_serve_rope_planned_out(torch::Tensor& host,
                                               torch::Tensor& selection_rope) {
   TORCH_CHECK(current.device().type() == c10::DeviceType::PrivateUse1,
               "Resident current KV must be an NPU tensor.");
+  const ResidentOpEntries& entries = resident_op_entries();
+  const ServeRopePlannedGetWorkspaceSizeFn get_workspace_size =
+      require_resident_op_func(
+          entries.serve_rope_planned_get_workspace_size,
+          "aclnnDsaKvOffloadingServeRopePlannedGetWorkspaceSize");
+  const ResidentOpRunFn run_op = require_resident_op_func(
+      entries.serve_rope_planned, "aclnnDsaKvOffloadingServeRopePlanned");
   const c10::DeviceGuard device_guard(current.device());
   auto host_view = make_acl_view(host, mapped_host_pointer(host));
   auto rope_view = make_acl_view(host_rope, mapped_host_pointer(host_rope));
@@ -339,24 +515,22 @@ void dsa_kv_offloading_serve_rope_planned_out(torch::Tensor& host,
                                  current.device());
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  check_setup_status(
-      aclnnDsaKvOffloadingServeRopePlannedGetWorkspaceSize(host_view.get(),
-                                                           rope_view.get(),
-                                                           views[0].get(),
-                                                           views[1].get(),
-                                                           views[2].get(),
-                                                           views[3].get(),
-                                                           views[4].get(),
-                                                           views[5].get(),
-                                                           views[6].get(),
-                                                           views[7].get(),
-                                                           views[8].get(),
-                                                           views[9].get(),
-                                                           &workspace_size,
-                                                           &executor),
-      "aclnnDsaKvOffloadingServeRopePlannedGetWorkspaceSize");
-  run_resident_op(
-      aclnnDsaKvOffloadingServeRopePlanned, workspace_size, executor, current);
+  check_setup_status(get_workspace_size(host_view.get(),
+                                        rope_view.get(),
+                                        views[0].get(),
+                                        views[1].get(),
+                                        views[2].get(),
+                                        views[3].get(),
+                                        views[4].get(),
+                                        views[5].get(),
+                                        views[6].get(),
+                                        views[7].get(),
+                                        views[8].get(),
+                                        views[9].get(),
+                                        &workspace_size,
+                                        &executor),
+                     "aclnnDsaKvOffloadingServeRopePlannedGetWorkspaceSize");
+  run_resident_op(run_op, workspace_size, executor, current);
   close_acl_views(views, {&host_view, &rope_view});
 }
 }  // namespace xllm::kernel::npu
