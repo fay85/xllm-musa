@@ -187,6 +187,16 @@ tilelang_register_runtime_kernel(
   WRAPPER_SRCS sfa_dcp_remap_wrapper.cpp
 )
 
+tilelang_register_runtime_kernel(
+  NAME indexed_adaln_modulation
+  WRAPPER_SRCS indexed_adaln_modulation_wrapper.cpp
+)
+
+tilelang_register_runtime_kernel(
+  NAME fused_qk_rope_transpose
+  WRAPPER_SRCS fused_qk_rope_transpose_wrapper.cpp
+)
+
 cc_library(
   NAME
     tilelang_kernels

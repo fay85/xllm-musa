@@ -222,4 +222,50 @@ std::tuple<torch::Tensor, torch::Tensor> fused_sigmoid_gating_delta_rule(
     float softplus_beta,
     float softplus_threshold);
 
+// Return whether token-indexed 6-term AdaLN modulation can use the TileLang
+// fast path on the current Ascend device and tensor shapes.
+bool can_indexed_adaln_modulation(const torch::Tensor& hidden_states,
+                                  const torch::Tensor& table,
+                                  const torch::Tensor& indices);
+
+// Apply in-place token-indexed adaptive scale and shift:
+//   hidden_states[s] = hidden_states[s] * (1 + table[idx[s], scale_term])
+//                      + table[idx[s], shift_term].
+void indexed_adaln_scale_shift_inplace(torch::Tensor& hidden_states,
+                                       const torch::Tensor& table,
+                                       const torch::Tensor& indices,
+                                       int64_t shift_term,
+                                       int64_t scale_term);
+
+// Apply in-place token-indexed gate multiplication:
+//   hidden_states[s] *= table[idx[s], gate_term].
+void indexed_adaln_gate_mul_inplace(torch::Tensor& hidden_states,
+                                    const torch::Tensor& table,
+                                    const torch::Tensor& indices,
+                                    int64_t gate_term);
+
+// Apply token-indexed gated residual addition (using term 5 of the 6-term
+// AdaLN modulation table):
+//   out[s] = residual[s] + update[s] * table[idx[s], 5].
+torch::Tensor indexed_adaln_gated_add(const torch::Tensor& residual,
+                                      const torch::Tensor& update,
+                                      const torch::Tensor& table,
+                                      const torch::Tensor& indices);
+
+// Return whether the fused Q/K half-RoPE + BSND-to-BNSD transpose TileLang
+// kernel supports the given tensors on the current Ascend device.
+bool can_fused_qk_rope_transpose(const torch::Tensor& query,
+                                 const torch::Tensor& key,
+                                 const torch::Tensor& cos,
+                                 const torch::Tensor& sin);
+
+// Apply half-RoPE to the leading rotary dimensions of [1, S, H, D] BSND
+// query/key tensors and transpose both into contiguous [1, H, S, D] BNSD
+// tensors in a single vector pass.
+std::pair<torch::Tensor, torch::Tensor> fused_qk_rope_transpose(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& cos,
+    const torch::Tensor& sin);
+
 }  // namespace xllm::kernel::npu::tilelang
