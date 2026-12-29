@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/kv_cache_transfer/kv_cache_transfer.h"
 #include "core/framework/observability/batch_observation.h"
 #include "core/platform/platform.h"
 #include "core/util/log_field.h"
@@ -102,7 +103,14 @@ void release_shared_prefix_match(Sequence* seq, SchedulerState& state) {
   const bool has_shared_kv = seq->kv_state().prefix_cached_tokens() > 0 ||
                              seq->host_kv_state().prefix_cached_tokens() > 0;
   if (has_shared_kv && private_kv_tokens(*seq) == 0) {
+    // The D reservation outlives this temporary P-side prefix match.
+    auto grant = std::move(seq->kv_state().transfer_kv_info());
     state.kv_cache_manager->deallocate(seq);
+    if (grant) {
+      seq->kv_state().set_transfer_kv_info(std::move(*grant));
+      advance_transfer_cursor_to_shared_prefix(
+          seq, ParallelConfig::get_instance().kv_split_size_effective());
+    }
   }
 }
 
@@ -1380,17 +1388,20 @@ SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
     target_tokens = std::min(cached_tokens + token_budget, seq->num_tokens());
     CHECK_GT(target_tokens, cached_tokens);
   }
-  const size_t ready_tokens =
-      seq->embedding_ready_end(cached_tokens, target_tokens);
-  if (ready_tokens < target_tokens) {
-    const auto requested_end = target_tokens;
+  const bool short_pd_prefill =
+      is_pd_prefill_role(options_) &&
+      seq->num_tokens() <=
+          static_cast<size_t>(options_.max_tokens_per_chunk_for_prefill());
+  const size_t check_end = short_pd_prefill ? seq->num_tokens() : target_tokens;
+  size_t ready_tokens = seq->embedding_ready_end(cached_tokens, check_end);
+  if (ready_tokens < check_end) {
     const bool started = private_kv_tokens(*seq) > 0;
     bool allow_partial = started;
-    if (is_pd_prefill_role(options_) &&
-        seq->num_tokens() <=
-            static_cast<size_t>(options_.max_tokens_per_chunk_for_prefill())) {
-      // Overlap one useful prefix with remote image production. Coalesce the
-      // remaining images to avoid one language-model forward per arrival.
+    if (short_pd_prefill) {
+      // Only overlap the leading text. Splitting a short prompt after whichever
+      // images arrived first changes the attention reduction across runs.
+      ready_tokens = seq->embedding_text_prefix_end(
+          cached_tokens, std::min(ready_tokens, target_tokens));
       const size_t block_size = state.kv_cache_manager->block_size();
       allow_partial = !started && ready_tokens > cached_tokens &&
                       ready_tokens - cached_tokens >= block_size;
@@ -1402,7 +1413,7 @@ SchedulerPolicy::PrefillAllocation SchedulerPolicy::allocate_for_prefill(
             : cached_tokens;
     if (target_tokens <= cached_tokens) {
       // A useful partial chunk does not stall on the next image.
-      seq->embedding_ready_end(cached_tokens, requested_end, /*blocked=*/true);
+      seq->embedding_ready_end(cached_tokens, check_end, /*blocked=*/true);
     }
   }
   if (target_tokens <= cached_tokens) {

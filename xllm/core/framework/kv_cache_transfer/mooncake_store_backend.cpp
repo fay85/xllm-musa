@@ -20,12 +20,14 @@ limitations under the License.
 #pragma pop_macro("BLOCK_SIZE")
 
 #include <glog/logging.h>
+#if defined(USE_NPU)
+#include <acl/acl.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <limits>
-#include <string_view>
 #include <utility>
 
 #include "core/common/metrics.h"
@@ -35,7 +37,6 @@ limitations under the License.
 #include "core/framework/observability/encoder_trace.h"
 #include "core/util/env_var.h"
 #include "core/util/pretty_print.h"
-#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -145,6 +146,14 @@ bool MooncakeStoreBackend::init(
     return false;
   }
   rep_config_.replica_num = static_cast<size_t>(config.replica_num);
+#if defined(USE_NPU)
+  if (config.protocol == "ascend") {
+    int32_t device_id = 0;
+    if (aclrtGetDevice(&device_id) == ACL_SUCCESS) {
+      blob_device_.emplace(torch::kPrivateUse1, device_id);
+    }
+  }
+#endif
   registered_ranges_.reserve(unique->size());
   for (const StoreRegisteredRange& range : *unique) {
     const int register_result =
@@ -404,119 +413,263 @@ bool put_succeeded(int result) {
 
 }  // namespace internal
 
-void MooncakeStoreBackend::enable_encoder_metrics(int32_t rank) {
-  encoder_rank_ = std::to_string(rank);
-  MULTI_GAUGE_SET(encoder_store_io_enabled, encoder_rank_, 1);
+std::shared_ptr<const void> MooncakeStoreBackend::register_blob_payload(
+    const torch::Tensor& payload) {
+  std::lock_guard lock(registration_mutex_);
+  if (!client_ptr_) {
+    return {};
+  }
+  auto client = client_ptr_;
+  auto failed = failed_registrations_;
+  void* raw_ptr = payload.data_ptr();
+  const int32_t rc = client->register_buffer(raw_ptr, payload.nbytes());
+  if (rc != 0) {
+    std::lock_guard lock(failed->mutex);
+    failed->payloads.emplace_back(payload);
+    MULTI_COUNTER_ADD_2_LABELS(
+        encoder_cache_operations_total, "store_registration", "error", 1);
+    LOG(ERROR) << "[EncoderCache] Store buffer registration failed: size="
+               << readable_size(payload.nbytes()) << " code=" << rc;
+    return {};
+  }
+  return std::shared_ptr<const void>(
+      raw_ptr, [client, failed, payload](const void* ptr) mutable {
+        const int32_t unregister_rc =
+            client->unregister_buffer(const_cast<void*>(ptr));
+        if (unregister_rc != 0) {
+          MULTI_COUNTER_ADD_2_LABELS(encoder_cache_operations_total,
+                                     "store_deregistration",
+                                     "error",
+                                     1);
+          LOG(WARNING) << "[EncoderCache] Failed to unregister Encoder Store "
+                          "buffer: result="
+                       << unregister_rc;
+          std::lock_guard<std::mutex> lock(failed->mutex);
+          failed->payloads.emplace_back(payload);
+        }
+        // The registration may outlive the backend. Drop the client while
+        // failed still owns its buffers, independent of capture order.
+        client.reset();
+      });
 }
 
-torch::Tensor MooncakeStoreBackend::get_blob(const std::string& key,
-                                             size_t limit,
-                                             const char*& result,
-                                             proto::EncoderItemTrace* trace) {
-  std::lock_guard<std::mutex> lock(blob_mutex_);
-  if (!client_ptr_ || failed_blob_.defined()) {
-    result = "disabled";
-    return {};
+void MooncakeStoreBackend::get_blobs(
+    std::vector<Blob>& blobs,
+    StoreRegisteredRange payload,
+    const std::function<MultiBuffer(size_t, size_t)>& reserve) {
+  const size_t limit = payload.bytes;
+  std::vector<std::string> keys;
+  for (const auto& blob : blobs) {
+    keys.push_back(blob.key);
   }
-  const int64_t bytes = client_ptr_->getSize(key);
-  if (bytes == static_cast<int64_t>(mooncake::ErrorCode::OBJECT_NOT_FOUND)) {
-    result = "miss";
-    return {};
-  }
-  if (bytes <= 0 || static_cast<uint64_t>(bytes) > limit) {
-    result = bytes <= 0 ? "size_error" : "oversized";
-    LOG_EVERY_N(WARNING, 100)
-        << "[EncoderCache] op=store_get result=" << result
-        << " code=" << std::min<int64_t>(bytes, 0)
-        << " size=" << readable_size(std::max<int64_t>(bytes, 0))
-        << " limit=" << readable_size(limit);
-    return {};
-  }
-  auto data = torch::empty({bytes}, torch::kUInt8);
-  if (!register_blob(data)) {
-    trace_encoder_op(trace, "store_registration", "error");
-    result = "register_failed";
-    return {};
-  }
-  // Keep the registered storage alive even if the return moves data.
-  ScopeGuard unregister([this, data, trace] { unregister_blob(data, trace); });
-  const int64_t read = client_ptr_->get_into(key, data.data_ptr(), bytes);
-  if (read != bytes) {
-    result = read < 0 ? "read_failed" : "short_read";
-    LOG_EVERY_N(WARNING, 100)
-        << "[EncoderCache] op=store_get result=" << result
-        << " code=" << std::min<int64_t>(read, 0)
-        << " received=" << readable_size(std::max<int64_t>(read, 0))
-        << " expected=" << readable_size(bytes);
-    return {};
-  }
-  result = "hit";
-  return data;
-}
-
-void MooncakeStoreBackend::put_blob(const std::string& key,
-                                    const torch::Tensor& bytes,
-                                    proto::EncoderItemTrace* trace) {
   const auto start = EncoderClock::now();
-  const char* status = "disabled";
-  ScopeGuard report([&] {
-    const bool written = std::string_view(status) == "inserted";
-    const int64_t elapsed = record_encoder_operation(
-        "store_put", status, start, written ? bytes.nbytes() : 0);
-    trace_encoder_op(
-        trace, "store_put", status, elapsed, written ? bytes.nbytes() : 0);
-    VLOG(2) << "[EncoderCache] op=store_put result=" << status
-            << " blob=" << readable_size(bytes.nbytes())
+  auto query = client_ptr_->batch_query(keys);
+  const auto size_us = record_encoder_operation(
+      "store_size_batch", query.size() == keys.size() ? "ok" : "error", start);
+  mooncake::RealClient::QueryResultCache snapshot;
+  std::vector<Blob*> active;
+  std::vector<std::vector<std::string>> names(1);
+  std::vector<std::vector<std::vector<size_t>>> dst(1), src(1), lengths(1);
+  std::vector<Blob*> fallback;
+  for (size_t i = 0; i < blobs.size(); ++i) {
+    auto& blob = blobs[i];
+    if (i < query.size() && !query[i] &&
+        query[i].error() == mooncake::ErrorCode::OBJECT_NOT_FOUND) {
+      blob.result = "miss";
+      continue;
+    }
+    const auto bytes =
+        i < query.size() && query[i] && !query[i]->replicas.empty()
+            ? mooncake::calculate_total_size(query[i]->replicas.front())
+            : 0;
+    if (!bytes || bytes > limit ||
+        bytes > std::numeric_limits<int32_t>::max()) {
+      blob.result = bytes ? "oversized" : "size_error";
+      LOG_EVERY_N(WARNING, 100)
+          << "[EncoderCache] op=store_get result=" << blob.result
+          << " size=" << readable_size(bytes)
+          << " limit=" << readable_size(limit) << " code="
+          << (i < query.size() && !query[i] ? static_cast<int>(query[i].error())
+                                            : 0);
+      continue;
+    }
+    blob.buffer = reserve(i, bytes);
+    if (blob.buffer.addresses.empty()) {
+      blob.result = "no_space";
+      continue;
+    }
+    blob.bytes = bytes;
+    // Leave storage-tier routing to the whole-object API.
+    if (!query[i]->replicas.front().is_memory_replica()) {
+      fallback.push_back(&blob);
+      continue;
+    }
+    snapshot.emplace(blob.key, std::move(query[i]));
+    active.push_back(&blob);
+    names.front().push_back(blob.key);
+    auto& offsets = dst.front().emplace_back();
+    auto& positions = src.front().emplace_back();
+    size_t position = 0;
+    for (size_t j = 0; j < blob.buffer.sizes.size(); ++j) {
+      offsets.push_back(static_cast<char*>(blob.buffer.addresses[j]) -
+                        static_cast<char*>(payload.address));
+      positions.push_back(position);
+      position += blob.buffer.sizes[j];
+    }
+    lengths.front().push_back(blob.buffer.sizes);
+  }
+  const auto record_hit =
+      [](Blob& blob, const char* endpoint, bool from_memory, size_t ranges) {
+        blob.result = "hit";
+        MULTI_COUNTER_ADD_2_LABELS(
+            encoder_cache_operations_total, "store_endpoint", endpoint, 1);
+        VLOG(2) << "[EncoderCache] op=store_read endpoint=" << endpoint
+                << " from_memory=" << from_memory
+                << " size=" << readable_size(blob.bytes)
+                << " ranges=" << ranges;
+      };
+  if (!active.empty()) {
+    // Reuse the size query's placement and lease for every range of each key.
+    const auto reads = client_ptr_->get_into_ranges_from_snapshot(
+        {payload.address}, names, dst, src, lengths, snapshot);
+    const auto local = client_ptr_->client_->GetLocalEndpoints();
+    for (size_t i = 0; i < active.size(); ++i) {
+      auto& blob = *active[i];
+      const auto& buffer = blob.buffer;
+      bool complete = reads.size() == 1 && i < reads.front().size() &&
+                      reads.front()[i].size() == buffer.sizes.size();
+      bool expired = false;
+      if (complete) {
+        for (size_t j = 0; j < buffer.sizes.size(); ++j) {
+          const auto result = reads.front()[i][j];
+          if (result != static_cast<int64_t>(buffer.sizes[j])) {
+            complete = false;
+            expired = result ==
+                      static_cast<int64_t>(mooncake::ErrorCode::LEASE_EXPIRED);
+            break;
+          }
+        }
+      }
+      if (complete) {
+        const auto& metadata = snapshot.at(blob.key).value();
+        // Checksums cover logical object order, independent of page addresses.
+        if (metadata.object_checksum) {
+          std::vector<mooncake::Slice> slices;
+          for (size_t j = 0; j < buffer.sizes.size(); ++j) {
+            slices.push_back({buffer.addresses[j], buffer.sizes[j]});
+          }
+          if (!client_ptr_->client_->VerifyObjectChecksum(
+                  blob.key, slices, blob.bytes, metadata.object_checksum)) {
+            blob.result = "checksum_error";
+            continue;
+          }
+        }
+        // Snapshot reads do not report replica selection. Only a single
+        // replica identifies the endpoint unambiguously.
+        const char* endpoint = "unknown";
+        if (metadata.replicas.size() == 1) {
+          const auto& address = metadata.replicas.front()
+                                    .get_memory_descriptor()
+                                    .buffer_descriptor.transport_endpoint_;
+          if (!address.empty()) {
+            endpoint = local.contains(address) ? "local" : "remote";
+          }
+        }
+        record_hit(blob, endpoint, /*from_memory=*/true, buffer.sizes.size());
+      } else {
+        // Expired leases and unsuccessful ranges get one fresh, verified
+        // whole-object read. Never repeat the successful part of a batch.
+        MULTI_COUNTER_ADD(encoder_cache_fallback_total,
+                          expired ? "store_lease" : "store_snapshot",
+                          1);
+        fallback.push_back(&blob);
+      }
+    }
+  }
+  VLOG(2) << "[EncoderCache] op=store_get_batch keys=" << blobs.size()
+          << " size_query_us=" << size_us << " snapshot=" << active.size()
+          << " fallback=" << fallback.size();
+  if (fallback.empty()) {
+    return;
+  }
+  keys.clear();
+  std::vector<std::vector<void*>> buffers;
+  std::vector<std::vector<size_t>> sizes;
+  for (auto* blob : fallback) {
+    keys.push_back(blob->key);
+    buffers.emplace_back(std::move(blob->buffer.addresses));
+    sizes.emplace_back(std::move(blob->buffer.sizes));
+  }
+  const auto read =
+      client_ptr_->batch_read(keys, buffers, sizes, /*prefer_same_node=*/true);
+  for (size_t i = 0; i < fallback.size(); ++i) {
+    auto& blob = *fallback[i];
+    const int result = i < read.results.size() ? read.results[i] : -1;
+    if (result < 0 || static_cast<size_t>(result) != blob.bytes) {
+      blob.result = result < 0 ? "read_failed" : "short_read";
+      LOG_EVERY_N(WARNING, 100)
+          << "[EncoderCache] op=store_get result=" << blob.result
+          << " code=" << std::min(result, 0)
+          << " received=" << readable_size(std::max(result, 0))
+          << " expected=" << readable_size(blob.bytes);
+      continue;
+    }
+    // Endpoint ownership does not identify the physical transport.
+    const auto location =
+        i < read.source_location.size() ? read.source_location[i] : 2;
+    const char* endpoint = location == 0   ? "local"
+                           : location == 1 ? "remote"
+                                           : "unknown";
+    record_hit(blob,
+               endpoint,
+               i < read.from_memory.size() && read.from_memory[i],
+               sizes[i].size());
+  }
+}
+
+void MooncakeStoreBackend::put_blobs(std::vector<BlobWrite>& writes) {
+  const auto start = EncoderClock::now();
+  const auto report = [&](const BlobWrite& write, size_t ranges, int32_t code) {
+    const char* result = code == 0 ? "inserted" : "exists";
+    if (!internal::put_succeeded(code)) {
+      result = "error";
+      LOG_EVERY_N(WARNING, 100)
+          << "[EncoderCache] op=store_put result=error code=" << code;
+    }
+    const size_t bytes = code == 0 ? write.bytes : 0;
+    const auto elapsed =
+        record_encoder_operation("store_put", result, start, bytes);
+    trace_encoder_op(write.trace, "store_put", result, elapsed, bytes);
+    VLOG(2) << "[EncoderCache] op=store_put result=" << result
+            << " blob=" << readable_size(write.bytes) << " ranges=" << ranges
             << " elapsed_us=" << elapsed;
-  });
-  std::lock_guard<std::mutex> lock(blob_mutex_);
-  if (!client_ptr_ || failed_blob_.defined()) {
+  };
+  if (writes.size() == 1 && writes.front().buffer.addresses.size() == 1) {
+    const auto& write = writes.front();
+    report(write,
+           /*ranges=*/1,
+           client_ptr_->put_from(write.key,
+                                 write.buffer.addresses.front(),
+                                 write.bytes,
+                                 rep_config_));
     return;
   }
-  if (!register_blob(bytes)) {
-    trace_encoder_op(trace, "store_registration", "error");
-    status = "register_failed";
-    return;
+  std::vector<std::string> keys;
+  std::vector<std::vector<void*>> buffers;
+  std::vector<std::vector<size_t>> sizes;
+  keys.reserve(writes.size());
+  buffers.reserve(writes.size());
+  sizes.reserve(writes.size());
+  for (auto& write : writes) {
+    keys.emplace_back(std::move(write.key));
+    buffers.emplace_back(std::move(write.buffer.addresses));
+    sizes.emplace_back(std::move(write.buffer.sizes));
   }
-  ScopeGuard unregister([&] { unregister_blob(bytes, trace); });
-  const int result =
-      client_ptr_->put_from(key, bytes.data_ptr(), bytes.nbytes(), rep_config_);
-  status = result == 0 ? "inserted" : "exists";
-  if (!internal::put_succeeded(result)) {
-    status = "error";
-    LOG_EVERY_N(WARNING, 100)
-        << "[EncoderCache] op=store_put result=error code=" << result;
+  const auto results = client_ptr_->batch_put_from_multi_buffers(
+      keys, buffers, sizes, rep_config_);
+  for (size_t i = 0; i < writes.size(); ++i) {
+    report(writes[i], sizes[i].size(), i < results.size() ? results[i] : -1);
   }
-}
-
-bool MooncakeStoreBackend::register_blob(const torch::Tensor& data) {
-  // Keep the buffer alive until registration is confirmed.
-  failed_blob_ = data;
-  if (client_ptr_->register_buffer(data.data_ptr(), data.nbytes()) == 0) {
-    failed_blob_.reset();
-    return true;
-  }
-  MULTI_GAUGE_SET(encoder_store_io_enabled, encoder_rank_, 0);
-  MULTI_COUNTER_ADD_2_LABELS(
-      encoder_cache_operations_total, "store_registration", "error", 1);
-  LOG(ERROR) << "[EncoderCache] Disabling Encoder Store I/O after registration "
-                "failure";
-  return false;
-}
-
-void MooncakeStoreBackend::unregister_blob(
-    const torch::Tensor& data,
-    proto::EncoderItemTrace* trace) noexcept {
-  if (client_ptr_->unregister_buffer(data.data_ptr()) == 0) {
-    return;
-  }
-  MULTI_GAUGE_SET(encoder_store_io_enabled, encoder_rank_, 0);
-  MULTI_COUNTER_ADD_2_LABELS(
-      encoder_cache_operations_total, "store_deregistration", "error", 1);
-  trace_encoder_op(trace, "store_deregistration", "error");
-  LOG(ERROR) << "[EncoderCache] Disabling Encoder Store I/O after "
-                "deregistration failure";
-  failed_blob_ = data;
 }
 
 void MooncakeStoreBackend::unregister_ranges() {

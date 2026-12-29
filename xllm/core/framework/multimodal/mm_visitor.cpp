@@ -507,8 +507,9 @@ bool ProcessorCacheInsertVisitor::visit(MMDataItem& item) {
   return true;
 }
 
-EncoderCacheLookupVisitor::EncoderCacheLookupVisitor(EncoderCache* cache)
-    : cache_(cache) {}
+EncoderCacheLookupVisitor::EncoderCacheLookupVisitor(EncoderCache* cache,
+                                                     int64_t embedding_dim)
+    : cache_(cache), embedding_dim_(embedding_dim) {}
 
 bool EncoderCacheLookupVisitor::visit(MMDataItem& item) {
   if (item.is_embedded()) {
@@ -516,6 +517,12 @@ bool EncoderCacheLookupVisitor::visit(MMDataItem& item) {
   }
   std::optional<torch::Tensor> cached =
       cache_->lookup(item.state().schedule_data().key, item.type());
+  if (cached &&
+      (cached->dim() != 2 || cached->size(0) != item.state().mm_token_num() ||
+       (embedding_dim_ > 0 && cached->size(1) != embedding_dim_))) {
+    MULTI_COUNTER_ADD(encoder_cache_fallback_total, "shape", 1);
+    cached.reset();
+  }
   MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
                              "encoder",
                              cached.has_value() ? "hit" : "miss",

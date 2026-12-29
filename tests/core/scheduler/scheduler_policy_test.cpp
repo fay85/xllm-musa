@@ -5379,42 +5379,100 @@ TEST(SchedulerPolicyTest, TokenInputClampsStartedChunkAtMissingImage) {
   engine.block_manager_pool()->deallocate(ordinary.get());
 }
 
+TEST(SchedulerPolicyTest, PdEmbeddingWaitPreservesDecodeReservation) {
+  FakeEngine engine(
+      /*num_blocks=*/16, /*block_size=*/4, /*enable_prefix_cache=*/true);
+  auto* pool = engine.block_manager_pool();
+  auto options = create_scheduler_options(16, 4, 0, 16, 1);
+  options.enable_disagg_pd(true).instance_role(InstanceRole::PREFILL);
+  PrefillFirstPolicy policy(BatchMode{.enable_chunked_prefill = true}, options);
+  RestoreHarness harness(pool, options);
+  auto request =
+      generate_request({12}, {2}, std::nullopt, std::nullopt, 64).front();
+  auto* seq = request->sequences().front().get();
+  seq->mutable_mm_data() = chunk_media(/*offset=*/4, /*mm_item_index=*/0);
+  seq->pin_dp_rank(0);
+  ASSERT_TRUE(pool->allocate(seq, 4));
+  seq->kv_state().set_kv_cache_tokens_num(4);
+  seq->kv_state().set_kv_written_tokens_num(4);
+  pool->cache(seq);
+  pool->deallocate(seq);
+  seq->pin_dp_rank(0);
+  pool->allocate_shared(seq);
+  ASSERT_EQ(seq->kv_state().prefix_cached_tokens(), 4u);
+  TransferKVInfo grant;
+  grant.reservation_id = "decode-grant";
+  grant.mappings.push_back({.group_id = cache_group_id(BlockType::KV),
+                            .remote_ids = {11, 12},
+                            .remote_shared_num = 1});
+  seq->kv_state().set_transfer_kv_info(std::move(grant));
+  seq->kv_state().advance_transfer_block_idx(1);
+  auto receive = std::make_shared<EmbeddingReceiveState>(
+      1,
+      "pd-wait",
+      std::function<void()>{},
+      std::vector<EmbeddingSpan>{
+          {.mm_item_index = 0, .first_token = 4, .end_token = 5}});
+  request->set_embedding_receive_state(receive);
+  harness.state().prefill_queue.push(request, /*if_back=*/true);
+  harness.schedule(policy, /*token_budget=*/16);
+  EXPECT_TRUE(harness.running_sequences().empty());
+  EXPECT_FALSE(seq->has_any_blocks());
+  ASSERT_TRUE(seq->kv_state().transfer_kv_info().has_value());
+  EXPECT_EQ(seq->kv_state().transfer_kv_info()->reservation_id, "decode-grant");
+  EXPECT_EQ(seq->kv_state().next_transfer_block_idx(), 1u);
+  receive->mark_item_ready(0);
+  harness.schedule(policy, /*token_budget=*/16);
+  EXPECT_EQ(harness.running_budgets(), std::vector<size_t>{8});
+  ASSERT_TRUE(seq->kv_state().transfer_kv_info().has_value());
+  EXPECT_EQ(seq->kv_state().next_transfer_block_idx(), 1u);
+  pool->deallocate(request.get());
+}
+
 TEST(SchedulerPolicyTest, ShortPdPrefillCoalescesRemainingImages) {
   FakeEngine engine(/*num_blocks=*/16, /*block_size=*/4);
   auto options = create_scheduler_options(16, 4, 0, 16, 1);
   options.enable_disagg_pd(true).instance_role(InstanceRole::PREFILL);
   PrefillFirstPolicy policy(BatchMode{.enable_chunked_prefill = true}, options);
   RestoreHarness harness(engine.block_manager_pool(), options);
-  auto request =
-      generate_request({12}, {2}, std::nullopt, std::nullopt, 64).front();
-  Sequence* sequence = request->sequences().front().get();
-  MMData media = chunk_media(/*offset=*/4, /*mm_item_index=*/0);
-  media.items<MMItemVec>().emplace_back(
-      chunk_media(/*offset=*/8, /*mm_item_index=*/1)
-          .items<MMItemVec>()
-          .front());
-  sequence->mutable_mm_data() = std::move(media);
-  sequence->pin_dp_rank(0);
-  std::vector<EmbeddingSpan> spans = {
-      {.mm_item_index = 0, .first_token = 4, .end_token = 5},
-      {.mm_item_index = 1, .first_token = 8, .end_token = 9},
-  };
-  auto receive = std::make_shared<EmbeddingReceiveState>(
-      /*item_count=*/2, "pd-images", std::function<void()>{}, std::move(spans));
-  request->set_embedding_receive_state(receive);
-  harness.state().prefill_queue.push(request, /*if_back=*/true);
+  // A fast first image must not move the first chunk boundary to token 8,
+  // including when a constrained token_budget (8) hides the unready second
+  // image at [8, 9).
+  for (size_t budget : {size_t{16}, size_t{8}}) {
+    auto req =
+        generate_request({12}, {2}, std::nullopt, std::nullopt, 64).front();
+    Sequence* seq = req->sequences().front().get();
+    MMData req_media = chunk_media(/*offset=*/4, /*mm_item_index=*/0);
+    req_media.items<MMItemVec>().emplace_back(
+        chunk_media(/*offset=*/8, /*mm_item_index=*/1)
+            .items<MMItemVec>()
+            .front());
+    seq->mutable_mm_data() = std::move(req_media);
+    seq->pin_dp_rank(0);
+    std::vector<EmbeddingSpan> req_spans = {
+        {.mm_item_index = 0, .first_token = 4, .end_token = 5},
+        {.mm_item_index = 1, .first_token = 8, .end_token = 9},
+    };
+    auto req_receive = std::make_shared<EmbeddingReceiveState>(
+        /*item_count=*/2,
+        "pd-images",
+        std::function<void()>{},
+        std::move(req_spans));
+    req->set_embedding_receive_state(req_receive);
+    req_receive->mark_item_ready(0);
+    harness.state().prefill_queue.push(req, /*if_back=*/true);
 
-  harness.schedule(policy, /*token_budget=*/16);
-  ASSERT_EQ(harness.running_budgets(), std::vector<size_t>{4});
-  harness.advance();
-  receive->mark_item_ready(0);
-  harness.schedule(policy, /*token_budget=*/16);
-  EXPECT_TRUE(harness.running_sequences().empty());
-  EXPECT_EQ(sequence->kv_cache_tokens_num(), 4u);
-  receive->mark_item_ready(1);
-  harness.schedule(policy, /*token_budget=*/16);
-  EXPECT_EQ(harness.running_budgets(), std::vector<size_t>{8});
-  engine.block_manager_pool()->deallocate(request.get());
+    harness.schedule(policy, /*token_budget=*/budget);
+    ASSERT_EQ(harness.running_budgets(), std::vector<size_t>{4});
+    harness.advance();
+    harness.schedule(policy, /*token_budget=*/budget);
+    EXPECT_TRUE(harness.running_sequences().empty());
+    EXPECT_EQ(seq->kv_cache_tokens_num(), 4u);
+    req_receive->mark_item_ready(1);
+    harness.schedule(policy, /*token_budget=*/budget);
+    EXPECT_EQ(harness.running_budgets(), std::vector<size_t>{8});
+    engine.block_manager_pool()->deallocate(req.get());
+  }
 }
 
 TEST(SchedulerPolicyTest, ContextParallelSupportsChunkedEmbeddingReceive) {

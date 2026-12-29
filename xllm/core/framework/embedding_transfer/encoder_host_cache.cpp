@@ -20,16 +20,24 @@ limitations under the License.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "core/common/metrics.h"
+#include "core/framework/encoder_cache/encoder_cache.h"
 #include "core/framework/kv_cache/host_cache_shared_arena.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend.h"
 #include "core/framework/observability/encoder_trace.h"
+#include "core/platform/device.h"
+#include "core/platform/stream.h"
+#include "core/platform/stream_event.h"
 #include "core/util/net.h"
 #include "core/util/pretty_print.h"
 #include "core/util/scope_guard.h"
@@ -37,10 +45,10 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-constexpr uint64_t kCacheMagic = 0x584C4C4D45484331ULL;
+constexpr uint64_t kCacheMagic = 0x584C4C4D45484334ULL;
 constexpr size_t kPageBytes = 64 * 1024;
 constexpr uint32_t kInvalid = std::numeric_limits<uint32_t>::max();
-
+constexpr size_t kMaxStoreBatchSize = 32;
 struct DataHeader {
   int64_t rows;
   int64_t cols;
@@ -50,12 +58,15 @@ struct DataHeader {
 struct Entry {
   XXH3Key hash;
   uint64_t bytes;
+  uint64_t generation;
   uint32_t modality;
   uint32_t first_page;
+  uint32_t last_page;
   uint32_t page_count;
   uint32_t lru_prev;
   uint32_t lru_next;
   uint32_t next_free;
+  uint32_t readers;
 };
 
 struct PageMeta {
@@ -67,11 +78,13 @@ struct CacheHeader {
   uint32_t num_pages;
   uint32_t hash_capacity;
   uint32_t free_page_head;
+  uint32_t free_page_tail;
   uint32_t free_page_count;
   uint32_t free_entry_head;
   uint32_t lru_head;
   uint32_t lru_tail;
   uint32_t entry_count;
+  uint64_t generation;
 };
 
 struct Layout {
@@ -225,102 +238,118 @@ void erase_entry(const Layout& layout, uint32_t entry_index) {
   LOG(FATAL) << "Encoder cache hash table has no free bucket";
 }
 
-void free_pages(const Layout& layout, Entry& entry) {
-  CacheHeader& header = *layout.header;
-  uint32_t page = entry.first_page;
-  for (uint32_t i = 0; i < entry.page_count; ++i) {
-    const uint32_t next = layout.pages[page].next;
-    layout.pages[page].next = header.free_page_head;
-    header.free_page_head = page;
-    ++header.free_page_count;
-    page = next;
+void release_entry(const Layout& layout, uint32_t index) {
+  auto& header = *layout.header;
+  auto& entry = layout.entries[index];
+  // Return whole chains in eviction order. Reversing contiguous pages turns
+  // one range into a Store range and an H2D descriptor per page.
+  if (header.free_page_count == 0) {
+    header.free_page_head = entry.first_page;
+  } else {
+    layout.pages[header.free_page_tail].next = entry.first_page;
   }
-}
-
-void evict_lru(const Layout& layout) {
-  CacheHeader& header = *layout.header;
-  CHECK_NE(header.lru_head, kInvalid);
-  const uint32_t index = header.lru_head;
-  Entry& entry = layout.entries[index];
-  erase_entry(layout, index);
-  unlink_lru(header, layout.entries, entry);
-  free_pages(layout, entry);
+  header.free_page_tail = entry.last_page;
+  header.free_page_count += entry.page_count;
+  entry.generation = 0;
   entry.next_free = header.free_entry_head;
   header.free_entry_head = index;
-  --header.entry_count;
 }
 
-uint32_t allocate_entry(const Layout& layout, uint32_t page_count) {
+uint32_t allocate_entry(const Layout& layout, size_t bytes) {
+  const auto page_count =
+      static_cast<uint32_t>((bytes + kPageBytes - 1) / kPageBytes);
   CacheHeader& header = *layout.header;
-  while (header.free_page_count < page_count ||
-         header.free_entry_head == kInvalid) {
-    if (header.lru_head == kInvalid) {
+  if (header.free_page_count < page_count ||
+      header.free_entry_head == kInvalid) {
+    std::vector<uint32_t> victims;
+    size_t reclaimable = header.free_page_count;
+    for (uint32_t index = header.lru_head;
+         index != kInvalid &&
+         (reclaimable < page_count ||
+          (header.free_entry_head == kInvalid && victims.empty()));
+         index = layout.entries[index].lru_next) {
+      if (std::atomic_ref(layout.entries[index].readers)
+              .load(std::memory_order_acquire) != 0) {
+        continue;
+      }
+      victims.push_back(index);
+      reclaimable += layout.entries[index].page_count;
+    }
+    if (reclaimable < page_count ||
+        (header.free_entry_head == kInvalid && victims.empty())) {
       return kInvalid;
     }
-    evict_lru(layout);
+    size_t evicted_pages = 0;
+    for (uint32_t index : victims) {
+      Entry& victim = layout.entries[index];
+      evicted_pages += victim.page_count;
+      erase_entry(layout, index);
+      unlink_lru(header, layout.entries, victim);
+      release_entry(layout, index);
+      --header.entry_count;
+    }
+    MULTI_COUNTER_ADD(encoder_cache_evictions_total, "host", victims.size());
+    MULTI_COUNTER_ADD(
+        encoder_cache_evicted_bytes_total, "host", evicted_pages * kPageBytes);
   }
 
   const uint32_t entry_index = header.free_entry_head;
   Entry& entry = layout.entries[entry_index];
   header.free_entry_head = entry.next_free;
 
-  uint32_t first_page = kInvalid;
-  uint32_t previous = kInvalid;
-  for (uint32_t i = 0; i < page_count; ++i) {
-    const uint32_t page = header.free_page_head;
-    CHECK_NE(page, kInvalid);
-    header.free_page_head = layout.pages[page].next;
-    --header.free_page_count;
-    layout.pages[page].next = kInvalid;
-    if (previous == kInvalid) {
-      first_page = page;
-    } else {
-      layout.pages[previous].next = page;
-    }
-    previous = page;
+  entry.first_page = header.free_page_head;
+  entry.last_page = entry.first_page;
+  for (uint32_t i = 1; i < page_count; ++i) {
+    entry.last_page = layout.pages[entry.last_page].next;
+    CHECK_NE(entry.last_page, kInvalid);
   }
-  entry.first_page = first_page;
+  header.free_page_head = layout.pages[entry.last_page].next;
+  header.free_page_count -= page_count;
+  layout.pages[entry.last_page].next = kInvalid;
+  entry.readers = 0;
   entry.page_count = page_count;
-  entry.bytes = 0;
+  entry.bytes = bytes;
   entry.lru_prev = kInvalid;
   entry.lru_next = kInvalid;
   return entry_index;
 }
 
-void copy_to_pages(const Layout& layout,
-                   const Entry& entry,
-                   const torch::Tensor& data) {
-  const char* source = static_cast<const char*>(data.data_ptr());
-  size_t remaining = data.nbytes();
-  uint32_t page = entry.first_page;
-  while (page != kInvalid && remaining > 0) {
-    const size_t copied = std::min(remaining, kPageBytes);
-    std::memcpy(layout.payload + static_cast<size_t>(page) * kPageBytes,
-                source,
-                copied);
-    source += copied;
-    remaining -= copied;
-    page = layout.pages[page].next;
-  }
-  CHECK_EQ(remaining, 0U);
+void publish_entry(const Layout& layout,
+                   uint32_t index,
+                   uint32_t bucket,
+                   const XXH3Key& hash,
+                   uint32_t modality) {
+  Entry& entry = layout.entries[index];
+  entry.hash = hash;
+  entry.modality = modality;
+  entry.generation = ++layout.header->generation;
+  layout.buckets[bucket] = index;
+  append_lru(*layout.header, layout.entries, index);
+  ++layout.header->entry_count;
 }
 
-torch::Tensor copy_from_pages(const Layout& layout, const Entry& entry) {
-  auto data = torch::empty({static_cast<int64_t>(entry.bytes)}, torch::kUInt8);
-  char* destination = static_cast<char*>(data.data_ptr());
-  size_t remaining = entry.bytes;
+// A page chain may be fragmented after eviction. Visit each contiguous run
+// once, including a partial final page.
+template <typename Visit>
+void for_each_page_range(const Layout& layout,
+                         const Entry& entry,
+                         Visit visit) {
+  size_t offset = 0;
   uint32_t page = entry.first_page;
-  while (page != kInvalid && remaining > 0) {
-    const size_t copied = std::min(remaining, kPageBytes);
-    std::memcpy(destination,
-                layout.payload + static_cast<size_t>(page) * kPageBytes,
-                copied);
-    destination += copied;
-    remaining -= copied;
+  while (page != kInvalid && offset < entry.bytes) {
+    const uint32_t first = page;
+    while (layout.pages[page].next == page + 1) {
+      ++page;
+    }
+    const size_t bytes =
+        std::min<size_t>(entry.bytes - offset, (page - first + 1) * kPageBytes);
+    visit(layout.payload + static_cast<size_t>(first) * kPageBytes,
+          offset,
+          bytes);
+    offset += bytes;
     page = layout.pages[page].next;
   }
-  CHECK_EQ(remaining, 0U);
-  return data;
+  CHECK_EQ(offset, entry.bytes);
 }
 
 std::string store_key(std::string_view store_namespace,
@@ -336,28 +365,104 @@ bool supports_dtype(int64_t dtype) {
          dtype == static_cast<int64_t>(torch::kBFloat16);
 }
 
-torch::Tensor unpack(const torch::Tensor& data) {
-  if (!data.defined() || data.nbytes() <= sizeof(DataHeader)) {
+torch::Tensor packed_payload(const torch::Tensor& data,
+                             const DataHeader& header) {
+  return data.narrow(0, sizeof(header), data.nbytes() - sizeof(header))
+      .view(static_cast<torch::ScalarType>(header.dtype))
+      .view({header.rows, header.cols});
+}
+
+torch::Tensor pack_embedding(const torch::Tensor& embedding,
+                             const DataHeader& header,
+                             bool pinned,
+                             EncoderClock::time_point* copied = nullptr,
+                             proto::EncoderItemTrace* trace = nullptr) {
+  const size_t bytes = embedding.nbytes();
+  auto data = torch::empty({static_cast<int64_t>(bytes + sizeof(header))},
+                           torch::dtype(torch::kUInt8).pinned_memory(pinned));
+  std::memcpy(data.data_ptr(), &header, sizeof(header));
+  const auto start = EncoderClock::now();
+  packed_payload(data, header).copy_(embedding.detach());
+  if (copied) {
+    *copied = EncoderClock::now();
+  }
+  if (!embedding.is_cpu()) {
+    const auto elapsed = record_encoder_operation("d2h", "ok", start, bytes);
+    trace_encoder_op(trace, "d2h", "ok", elapsed, bytes);
+  }
+  return data;
+}
+
+std::optional<DataHeader> read_header(const Layout& layout,
+                                      const Entry& entry) {
+  if (entry.bytes <= sizeof(DataHeader)) {
     return {};
   }
   DataHeader header;
-  std::memcpy(&header, data.data_ptr(), sizeof(header));
+  std::memcpy(
+      &header, layout.payload + entry.first_page * kPageBytes, sizeof(header));
   if (!supports_dtype(header.dtype) || header.rows <= 0 || header.cols <= 0) {
     return {};
   }
   const auto dtype = static_cast<torch::ScalarType>(header.dtype);
-  const size_t bytes = data.nbytes() - sizeof(header);
+  const size_t bytes = entry.bytes - sizeof(header);
   const size_t elements = bytes / torch::elementSize(dtype);
   if (bytes % torch::elementSize(dtype) != 0 || elements % header.rows != 0 ||
       elements / header.rows != header.cols) {
     return {};
   }
-  return data.narrow(0, sizeof(header), bytes)
-      .view(dtype)
-      .view({header.rows, header.cols});
+  return header;
+}
+
+// The caller pins the entry under the arena lock before exposing its ranges.
+EncoderHostCache::PageView view_entry(
+    const Layout& layout,
+    Entry& entry,
+    const std::shared_ptr<HostCacheSharedArena>& arena) {
+  auto pin = std::shared_ptr<Entry>(&entry, [arena](Entry* held) {
+    std::atomic_ref(held->readers).fetch_sub(1, std::memory_order_release);
+  });
+  auto header = read_header(layout, entry);
+  if (!header) {
+    return {};
+  }
+  const auto dtype = static_cast<torch::ScalarType>(header->dtype);
+  EncoderHostCache::PageView view{header->rows, header->cols, {}};
+  for_each_page_range(
+      layout, entry, [&](char* page, size_t offset, size_t bytes) {
+        const size_t skip = offset == 0 ? sizeof(DataHeader) : 0;
+        const auto count =
+            static_cast<int64_t>((bytes - skip) / torch::elementSize(dtype));
+        view.ranges.push_back(
+            torch::from_blob(page + skip, {count}, [pin](void*) {}, dtype));
+      });
+  return view;
+}
+
+MultiBuffer page_buffer(const Layout& layout, const Entry& entry) {
+  MultiBuffer buffer;
+  for_each_page_range(layout, entry, [&](char* page, size_t, size_t bytes) {
+    buffer.addresses.emplace_back(page);
+    buffer.sizes.emplace_back(bytes);
+  });
+  return buffer;
 }
 
 }  // namespace
+
+torch::Tensor EncoderHostCache::PageView::materialize() const {
+  if (ranges.empty()) {
+    return {};
+  }
+  // CPU callers own their result and may modify it after lookup.
+  auto value = torch::empty({rows, cols}, ranges.front().options());
+  auto* dst = static_cast<char*>(value.data_ptr());
+  for (const auto& range : ranges) {
+    std::memcpy(dst, range.data_ptr(), range.nbytes());
+    dst += range.nbytes();
+  }
+  return value;
+}
 
 // Only the arena owner exports the live header. Other DP groups can change
 // occupancy even when this worker has no requests.
@@ -387,6 +492,282 @@ class EncoderHostCache::Occupancy final {
   bvar::PassiveStatus<uint64_t> entries_;
 };
 
+// Decouples fast D2H + Host Arena publish (Stage 1) from slower Mooncake Store
+// writes (Stage 2) so Prefill never blocks on D2H/publish/Store I/O and slow
+// Store RPCs never pin device HBM tensors.
+class EncoderHostCache::WriteBackPipeline final {
+ public:
+  struct D2HTask {
+    XXH3Key hash;
+    uint32_t modality = 0;
+    DataHeader header{};
+    size_t payload_bytes = 0;
+    const void* storage_key = nullptr;
+    size_t accounted_bytes = 0;
+    torch::Tensor embedding;
+    torch::Tensor packed_cpu;
+    torch::Device device = torch::kCPU;
+    StreamEventPtr ready_event;
+    std::optional<EncoderClock::time_point> single_cold_start;
+  };
+
+  WriteBackPipeline(EncoderHostCache* cache, WriteBackLimits limits)
+      : cache_(cache), limits_(limits) {}
+
+  ~WriteBackPipeline() {
+    flush();
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    d2h_cv_.notify_all();
+    store_cv_.notify_all();
+    idle_cv_.notify_all();
+    if (host_writer_.joinable()) {
+      host_writer_.join();
+    }
+    if (store_writer_.joinable()) {
+      store_writer_.join();
+    }
+  }
+
+  WriteBackPipeline(const WriteBackPipeline&) = delete;
+  WriteBackPipeline& operator=(const WriteBackPipeline&) = delete;
+
+  void enqueue(D2HTask task) {
+    if (task.accounted_bytes > limits_.d2h_queue_max_bytes) {
+      MULTI_COUNTER_ADD_2_LABELS(
+          encoder_cache_operations_total, "async_d2h", "oversized", 1);
+      return;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (stopping_) {
+        return;
+      }
+      const size_t delta =
+          task.storage_key && d2h_storage_refs_.contains(task.storage_key)
+              ? 0
+              : task.accounted_bytes;
+      if (d2h_queue_.size() + d2h_active_ >= limits_.d2h_queue_max_items ||
+          d2h_inflight_bytes_ + delta > limits_.d2h_queue_max_bytes) {
+        MULTI_COUNTER_ADD_2_LABELS(encoder_cache_operations_total,
+                                   "async_d2h",
+                                   "dropped_backpressure",
+                                   1);
+        return;
+      }
+      if (task.storage_key) {
+        ++d2h_storage_refs_
+              .emplace(task.storage_key, StorageRef{task.accounted_bytes, 0})
+              .first->second.count;
+      }
+      d2h_inflight_bytes_ += delta;
+      d2h_queue_.push_back(std::move(task));
+      if (!host_writer_.joinable()) {
+        host_writer_ = std::thread(&WriteBackPipeline::run_host_writer, this);
+      }
+    }
+    MULTI_COUNTER_ADD_2_LABELS(
+        encoder_cache_operations_total, "async_d2h", "enqueued", 1);
+    d2h_cv_.notify_one();
+  }
+
+  void flush() {
+    std::unique_lock lock(mutex_);
+    idle_cv_.wait(lock, [this] { return stopping_ || is_idle_locked(); });
+  }
+
+  static void record_single_cold_ready(const D2HTask& task,
+                                       EncoderClock::time_point ready_at) {
+    if (!task.single_cold_start) {
+      return;
+    }
+    const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(
+                           ready_at - *task.single_cold_start)
+                           .count();
+    MULTI_HISTOGRAM_OBSERVE(
+        encoder_cache_latency_microseconds, "single_cold_ready", us);
+    VLOG(1) << "[EncoderCache][AsyncReady] op=single_cold_ready elapsed_us="
+            << us << " rows=" << task.header.rows
+            << " embedding=" << readable_size(task.payload_bytes);
+  }
+
+ private:
+  bool is_idle_locked() const {
+    return d2h_queue_.empty() && !d2h_active_ && store_queue_.empty() &&
+           store_active_ == 0;
+  }
+
+  struct StorageRef {
+    size_t bytes = 0;
+    size_t count = 0;
+  };
+
+  void enqueue_store_put(StorePutTask task) {
+    if (task.total_bytes > limits_.store_queue_max_bytes) {
+      MULTI_COUNTER_ADD_2_LABELS(
+          encoder_cache_operations_total, "async_store_put", "oversized", 1);
+      return;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (stopping_ ||
+          store_queue_.size() + store_active_ >=
+              limits_.store_queue_max_items ||
+          store_inflight_bytes_ + task.total_bytes >
+              limits_.store_queue_max_bytes) {
+        MULTI_COUNTER_ADD_2_LABELS(encoder_cache_operations_total,
+                                   "async_store_put",
+                                   "dropped_backpressure",
+                                   1);
+        return;
+      }
+      store_inflight_bytes_ += task.total_bytes;
+      store_queue_.push_back(std::move(task));
+      if (!store_writer_.joinable()) {
+        store_writer_ = std::thread(&WriteBackPipeline::run_store_writer, this);
+      }
+    }
+    MULTI_COUNTER_ADD_2_LABELS(
+        encoder_cache_operations_total, "async_store_put", "enqueued", 1);
+    store_cv_.notify_one();
+  }
+
+  void run_host_writer() {
+    std::unique_ptr<Stream> d2h_stream;
+    std::optional<torch::Device> stream_device;
+    while (true) {
+      D2HTask task;
+      {
+        std::unique_lock lock(mutex_);
+        d2h_cv_.wait(lock, [this] { return stopping_ || !d2h_queue_.empty(); });
+        if (stopping_) {
+          return;
+        }
+        task = std::move(d2h_queue_.front());
+        d2h_queue_.pop_front();
+        d2h_active_ = true;
+      }
+      bool released = false;
+      const auto release_budget = [&] {
+        if (released) {
+          return;
+        }
+        released = true;
+        {
+          // Erase storage_key before releasing the last StorageImpl reference
+          // so another allocation cannot reuse the address while tracked.
+          std::lock_guard lock(mutex_);
+          if (task.storage_key) {
+            auto it = d2h_storage_refs_.find(task.storage_key);
+            CHECK(it != d2h_storage_refs_.end() && it->second.count > 0U);
+            if (--it->second.count == 0) {
+              CHECK_GE(d2h_inflight_bytes_, it->second.bytes);
+              d2h_inflight_bytes_ -= it->second.bytes;
+              d2h_storage_refs_.erase(it);
+            }
+          } else {
+            CHECK_GE(d2h_inflight_bytes_, task.accounted_bytes);
+            d2h_inflight_bytes_ -= task.accounted_bytes;
+          }
+        }
+        task.embedding.reset();
+        task.ready_event.reset();
+      };
+      ScopeGuard finish_d2h([&] {
+        release_budget();
+        std::lock_guard lock(mutex_);
+        d2h_active_ = false;
+        if (is_idle_locked()) {
+          idle_cv_.notify_all();
+        }
+      });
+
+      torch::Tensor data = std::move(task.packed_cpu);
+      if (!data.defined()) {
+        Device device(task.device);
+        device.set_device();
+        if (stream_device != task.device) {
+          d2h_stream = device.get_stream_from_pool();
+          stream_device = task.device;
+        }
+        CHECK(task.ready_event->synchronize())
+            << "Encoder production completion is unknown";
+        data = torch::empty(
+            {static_cast<int64_t>(task.payload_bytes + sizeof(DataHeader))},
+            torch::dtype(torch::kUInt8).pinned_memory(true));
+        std::memcpy(data.data_ptr(), &task.header, sizeof(DataHeader));
+        {
+          const auto start = EncoderClock::now();
+          c10::StreamGuard guard = d2h_stream->set_stream_guard();
+          packed_payload(data, task.header)
+              .copy_(task.embedding, /*non_blocking=*/true);
+          // Both buffers must stay live until DMA finishes.
+          CHECK_EQ(d2h_stream->synchronize(), 0)
+              << "Encoder D2H completion is unknown";
+          record_encoder_operation("d2h", "ok", start, task.payload_bytes);
+        }
+        record_single_cold_ready(task, EncoderClock::now());
+      }
+      release_budget();
+      if (auto put = cache_->publish(task.hash, task.modality, data)) {
+        put->device = task.device;
+        enqueue_store_put(std::move(*put));
+      }
+    }
+  }
+
+  void run_store_writer() {
+    std::optional<torch::Device> bound_device;
+    while (true) {
+      std::vector<StorePutTask> batch;
+      size_t bytes = 0;
+      torch::Device device = torch::kCPU;
+      {
+        std::unique_lock lock(mutex_);
+        store_cv_.wait(lock,
+                       [this] { return stopping_ || !store_queue_.empty(); });
+        if (stopping_) {
+          return;
+        }
+        device = store_queue_.front().device;
+        batch.reserve(std::min(store_queue_.size(), kMaxStoreBatchSize));
+        // Only coalesce ready work. Never wait to fill a batch.
+        while (!store_queue_.empty() && batch.size() < kMaxStoreBatchSize &&
+               store_queue_.front().device == device) {
+          bytes += store_queue_.front().total_bytes;
+          batch.emplace_back(std::move(store_queue_.front()));
+          store_queue_.pop_front();
+        }
+        store_active_ += batch.size();
+      }
+      if (!device.is_cpu() && device != bound_device) {
+        Device(device).set_device();
+        bound_device = device;
+      }
+      cache_->write_store(batch);
+      std::lock_guard lock(mutex_);
+      store_inflight_bytes_ -= bytes;
+      store_active_ -= batch.size();
+      if (is_idle_locked()) {
+        idle_cv_.notify_all();
+      }
+    }
+  }
+
+  EncoderHostCache* cache_;
+  const WriteBackLimits limits_;
+  std::mutex mutex_;
+  std::condition_variable d2h_cv_, store_cv_, idle_cv_;
+  bool stopping_ = false, d2h_active_ = false;
+  size_t d2h_inflight_bytes_ = 0, store_active_ = 0, store_inflight_bytes_ = 0;
+  std::unordered_map<const void*, StorageRef> d2h_storage_refs_;
+  std::deque<D2HTask> d2h_queue_;
+  std::deque<StorePutTask> store_queue_;
+  std::thread host_writer_, store_writer_;
+};
+
 void EncoderHostCache::report_capacity(int32_t rank,
                                        bool owner,
                                        const std::string& protocol) {
@@ -397,27 +778,30 @@ void EncoderHostCache::report_capacity(int32_t rank,
         encoder_cache_capacity_bytes, "host", label, max_entry_bytes_);
   }
   if (store_) {
-    store_->enable_encoder_metrics(rank);
+    MULTI_GAUGE_SET(
+        encoder_store_io_enabled, label, store_io_enabled() ? 1 : 0);
   }
   LOG(INFO) << "[EncoderCacheInit] rank=" << rank << " host_owner=" << owner
             << " host_capacity=" << readable_size(max_entry_bytes_) << " store="
             << (owned_store_ ? "dedicated"
                 : store_     ? "shared"
                              : "off")
-            << " protocol=" << (store_ ? protocol : "off");
+            << " protocol=" << (store_ ? protocol : "off")
+            << " store_io=" << store_io_enabled();
 }
 
 EncoderHostCache::EncoderHostCache(std::string instance_key,
                                    std::string store_namespace,
                                    int32_t local_rank,
                                    int32_t local_world_size,
-                                   size_t bytes)
+                                   size_t bytes,
+                                   std::optional<WriteBackLimits> write_limits)
     : store_namespace_(std::move(store_namespace)),
-      arena_(std::make_unique<HostCacheSharedArena>(std::move(instance_key),
+      arena_(std::make_shared<HostCacheSharedArena>(std::move(instance_key),
                                                     local_rank,
                                                     local_world_size,
                                                     bytes,
-                                                    "encoder-page-lru-v1")),
+                                                    "encoder-page-lru-v5")),
       storage_(arena_->allocate({static_cast<int64_t>(arena_->payload_bytes())},
                                 torch::kUInt8)) {
   CHECK(!store_namespace_.empty());
@@ -432,10 +816,12 @@ EncoderHostCache::EncoderHostCache(std::string instance_key,
     header.num_pages = layout.num_pages;
     header.hash_capacity = hash_capacity_for(header.num_pages);
     header.free_page_head = 0;
+    header.free_page_tail = header.num_pages - 1;
     header.free_page_count = header.num_pages;
     header.free_entry_head = 0;
     header.lru_head = kInvalid;
     header.lru_tail = kInvalid;
+    header.generation = 0;
     for (uint32_t page = 0; page < header.num_pages; ++page) {
       layout.pages[page].next =
           page + 1 < header.num_pages ? page + 1 : kInvalid;
@@ -460,13 +846,40 @@ EncoderHostCache::EncoderHostCache(std::string instance_key,
     CHECK_EQ(layout.header->hash_capacity,
              hash_capacity_for(layout.header->num_pages));
   }
+  write_back_ = std::make_unique<WriteBackPipeline>(
+      this, write_limits.value_or(WriteBackLimits{}));
 }
 
-EncoderHostCache::~EncoderHostCache() = default;
+EncoderHostCache::~EncoderHostCache() {
+  write_back_.reset();
+  occupancy_.reset();
+  store_registration_.reset();
+  store_ = nullptr;
+  owned_store_.reset();
+  storage_.reset();
+  arena_.reset();
+}
 
 void EncoderHostCache::lock_arena(bool acquire) const { arena_->lock(acquire); }
 
 size_t EncoderHostCache::min_bytes() { return 2 * kPageBytes; }
+
+void EncoderHostCache::attach_store(MooncakeStoreBackend* store) {
+  store_ = store;
+  store_registration_.reset();
+  if (store_) {
+    const Layout layout =
+        make_layout(static_cast<char*>(storage_.data_ptr()), storage_.nbytes());
+    // storage_ is a non-owning view. Keep the mapping alive through SDK
+    // teardown even if deregistration fails.
+    auto payload = torch::from_blob(
+        layout.payload,
+        {static_cast<int64_t>(max_entry_bytes_)},
+        [owner = arena_](void*) {},
+        torch::kUInt8);
+    store_registration_ = store_->register_blob_payload(payload);
+  }
+}
 
 bool EncoderHostCache::init_store(const MooncakeStoreBackendConfig& config) {
   auto client_config = config;
@@ -501,22 +914,27 @@ bool EncoderHostCache::init_store(const MooncakeStoreBackendConfig& config) {
     owned_store_.reset();
     return false;
   }
-  store_ = owned_store_.get();
+  attach_store(owned_store_.get());
   return true;
-}
-
-bool EncoderHostCache::store_io_enabled() const {
-  return store_ && store_->blob_enabled();
 }
 
 torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash,
                                        uint32_t modality,
                                        LookupInfo* info,
                                        proto::EncoderItemTrace* trace) {
+  Item item{hash, modality, trace, {}, info};
+  return lookup_unique({&item, 1}, true).front().materialize();
+}
+
+EncoderHostCache::PageView EncoderHostCache::lookup_host(
+    const XXH3Key& hash,
+    uint32_t modality,
+    LookupInfo& lookup,
+    proto::EncoderItemTrace* trace) {
   const auto start = EncoderClock::now();
-  LookupInfo lookup;
-  torch::Tensor embedding;
+  PageView view;
   lookup.host = "miss";
+  Entry* hit = nullptr;
   const Layout layout =
       make_layout(static_cast<char*>(storage_.data_ptr()), storage_.nbytes());
   {
@@ -525,107 +943,178 @@ torch::Tensor EncoderHostCache::lookup(const XXH3Key& hash,
     ScopeGuard unlock([this] { lock_arena(/*acquire=*/false); });
     const uint32_t index = layout.buckets[find_bucket(layout, hash, modality)];
     if (index != kInvalid) {
-      Entry& entry = layout.entries[index];
       touch_lru(*layout.header, layout.entries, index);
-      embedding = unpack(copy_from_pages(layout, entry));
-      lookup.host = embedding.defined() ? "hit" : "invalid";
+      hit = &layout.entries[index];
+      std::atomic_ref(hit->readers).fetch_add(1, std::memory_order_relaxed);
     }
+  }
+  if (hit) {
+    view = view_entry(layout, *hit, arena_);
+    lookup.host = view.ranges.empty() ? "invalid" : "hit";
   }
   const auto elapsed =
       record_encoder_operation("host_lookup", lookup.host, start);
   trace_encoder_op(trace, "host_lookup", lookup.host, elapsed);
   LOG_IF_EVERY_N(WARNING, std::string_view(lookup.host) == "invalid", 100)
       << "[EncoderCache] op=host_lookup result=invalid";
-  if (!embedding.defined() && store_) {
-    lookup.store_start = EncoderClock::now();
-    auto data = store_->get_blob(store_key(store_namespace_, hash, modality),
-                                 max_entry_bytes_,
-                                 lookup.store,
-                                 trace);
-    embedding = unpack(data);
-    if (data.defined() && !embedding.defined()) {
-      lookup.store = "invalid";
-      LOG_EVERY_N(WARNING, 100)
-          << "[EncoderCache] op=store_get result=invalid blob="
-          << readable_size(data.nbytes());
-    }
-    lookup.store_us =
-        record_encoder_operation("store_get",
-                                 lookup.store,
-                                 lookup.store_start,
-                                 data.defined() ? data.nbytes() : 0);
-    trace_encoder_op(trace,
-                     "store_get",
-                     lookup.store,
-                     lookup.store_us,
-                     data.defined() ? data.nbytes() : 0);
-    VLOG(2) << "[EncoderCache] op=store_get result=" << lookup.store
-            << " blob=" << readable_size(data.defined() ? data.nbytes() : 0)
-            << " elapsed_us=" << lookup.store_us;
-    if (embedding.defined()) {
-      publish(hash, modality, data, trace);
-    }
-  }
-  if (info) {
-    *info = lookup;
-  }
-  return embedding;
+  return view;
 }
 
-bool EncoderHostCache::publish(const XXH3Key& hash,
-                               uint32_t modality,
-                               const torch::Tensor& data,
-                               proto::EncoderItemTrace* trace) {
+std::vector<EncoderHostCache::PageView> EncoderHostCache::lookup_unique(
+    std::span<Item> items,
+    bool read_store) {
+  std::vector<PageView> views(items.size());
+  std::vector<MooncakeStoreBackend::Blob> blobs;
+  std::vector<size_t> misses;
+  for (size_t i = 0; i < items.size(); ++i) {
+    auto& item = items[i];
+    LookupInfo lookup;
+    views[i] = lookup_host(item.hash, item.modality, lookup, item.trace);
+    if (item.info) {
+      *item.info = lookup;
+    }
+    if (views[i].ranges.empty() && read_store && store_io_enabled()) {
+      blobs.push_back(
+          {store_key(store_namespace_, item.hash, item.modality), {}});
+      misses.push_back(i);
+    }
+  }
+  if (blobs.empty()) {
+    return views;
+  }
+  const Layout layout =
+      make_layout(static_cast<char*>(storage_.data_ptr()), storage_.nbytes());
+  // Reserved entries are off both the hash table and LRU until all ranges
+  // and the record header have been checked. Never hold either lock over I/O.
+  std::vector<uint32_t> reserved(blobs.size(), kInvalid);
+  ScopeGuard rollback([&] {
+    for (auto index : reserved) {
+      if (index != kInvalid) {
+        std::lock_guard lock(mutex_);
+        lock_arena(true);
+        release_entry(layout, index);
+        lock_arena(false);
+      }
+    }
+  });
+  const auto start = EncoderClock::now();
+  store_->get_blobs(
+      blobs, {layout.payload, max_entry_bytes_}, [&](size_t i, size_t bytes) {
+        {
+          std::lock_guard lock(mutex_);
+          lock_arena(true);
+          ScopeGuard unlock([this] { lock_arena(false); });
+          reserved[i] = allocate_entry(layout, bytes);
+        }
+        return reserved[i] == kInvalid
+                   ? MultiBuffer{}
+                   : page_buffer(layout, layout.entries[reserved[i]]);
+      });
+  for (size_t i = 0; i < misses.size(); ++i) {
+    auto& blob = blobs[i];
+    auto* item = &items[misses[i]];
+    const bool received = std::string_view(blob.result) == "hit";
+    if (received && !read_header(layout, layout.entries[reserved[i]])) {
+      blob.result = "invalid";
+      LOG_EVERY_N(WARNING, 100)
+          << "[EncoderCache] op=store_get result=invalid blob="
+          << readable_size(blob.bytes);
+    }
+    const size_t bytes = received ? blob.bytes : 0;
+    const auto elapsed =
+        record_encoder_operation("store_get", blob.result, start, bytes);
+    // Keep backend diagnostics in metrics and logs. Older Routers reject
+    // the entire decision for an unknown operation result.
+    const std::string_view result(blob.result);
+    const bool read_failed = result == "no_space" || result == "checksum_error";
+    trace_encoder_op(item->trace,
+                     "store_get",
+                     read_failed ? "read_failed" : blob.result,
+                     elapsed,
+                     bytes);
+    if (item->info) {
+      item->info->store = blob.result;
+      item->info->store_start = start;
+      item->info->store_us = elapsed;
+    }
+    VLOG(2) << "[EncoderCache] op=store_get result=" << blob.result
+            << " blob=" << readable_size(bytes) << " elapsed_us=" << elapsed;
+  }
+  for (size_t i = 0; i < misses.size(); ++i) {
+    if (std::string_view(blobs[i].result) != "hit") {
+      continue;
+    }
+    auto& item = items[misses[i]];
+    const auto publish_start = EncoderClock::now();
+    const char* result = "exists";
+    Entry* hit;
+    {
+      std::lock_guard lock(mutex_);
+      lock_arena(true);
+      ScopeGuard unlock([this] { lock_arena(false); });
+      const uint32_t bucket = find_bucket(layout, item.hash, item.modality);
+      // A concurrent writer can win while the Store read is in flight.
+      if (layout.buckets[bucket] == kInvalid) {
+        publish_entry(layout, reserved[i], bucket, item.hash, item.modality);
+        reserved[i] = kInvalid;
+        result = "inserted";
+      }
+      hit = &layout.entries[layout.buckets[bucket]];
+      std::atomic_ref(hit->readers).fetch_add(1, std::memory_order_relaxed);
+    }
+    views[misses[i]] = view_entry(layout, *hit, arena_);
+    const auto elapsed =
+        record_encoder_operation("host_publish", result, publish_start);
+    trace_encoder_op(item.trace, "host_publish", result, elapsed);
+  }
+  return views;
+}
+
+std::optional<EncoderHostCache::StorePutTask> EncoderHostCache::publish(
+    const XXH3Key& hash,
+    uint32_t modality,
+    const torch::Tensor& data,
+    proto::EncoderItemTrace* trace) {
   const auto start = EncoderClock::now();
   const char* result = "invalid";
-  uint32_t evicted = 0;
-  size_t evicted_bytes = 0;
   ScopeGuard report([&] {
     const auto elapsed =
         record_encoder_operation("host_publish", result, start);
     trace_encoder_op(trace, "host_publish", result, elapsed);
-    if (evicted > 0) {
-      MULTI_COUNTER_ADD(encoder_cache_evictions_total, "host", evicted);
-      MULTI_COUNTER_ADD(
-          encoder_cache_evicted_bytes_total, "host", evicted_bytes);
-    }
   });
   if (!data.defined() || !data.is_cpu() || !data.is_contiguous() ||
-      data.nbytes() == 0 || data.nbytes() > max_entry_bytes_) {
-    return false;
+      data.scalar_type() != torch::kUInt8 || data.nbytes() == 0 ||
+      data.nbytes() > max_entry_bytes_) {
+    return std::nullopt;
   }
   const Layout layout =
       make_layout(static_cast<char*>(storage_.data_ptr()), storage_.nbytes());
-  const uint32_t page_count =
-      static_cast<uint32_t>((data.nbytes() + kPageBytes - 1) / kPageBytes);
   std::lock_guard<std::mutex> lock(mutex_);
   lock_arena(/*acquire=*/true);
   ScopeGuard unlock([this] { lock_arena(/*acquire=*/false); });
   if (layout.buckets[find_bucket(layout, hash, modality)] != kInvalid) {
     result = "exists";
-    return false;
+    return std::nullopt;
   }
-  const uint32_t before = layout.header->entry_count;
-  const size_t free_before = layout.header->free_page_count;
-  const uint32_t index = allocate_entry(layout, page_count);
-  evicted = before - layout.header->entry_count;
-  const size_t allocated = index == kInvalid ? 0 : page_count;
-  evicted_bytes =
-      (layout.header->free_page_count + allocated - free_before) * kPageBytes;
+  const uint32_t index = allocate_entry(layout, data.nbytes());
   if (index == kInvalid) {
     result = "no_space";
-    return false;
+    return std::nullopt;
   }
   result = "inserted";
   Entry& entry = layout.entries[index];
-  entry.hash = hash;
-  entry.modality = modality;
-  entry.bytes = data.nbytes();
-  copy_to_pages(layout, entry, data);
-  layout.buckets[find_bucket(layout, hash, modality)] = index;
-  append_lru(*layout.header, layout.entries, index);
-  ++layout.header->entry_count;
-  return true;
+  const auto* source = static_cast<const char*>(data.data_ptr());
+  for_each_page_range(
+      layout, entry, [&](char* page, size_t offset, size_t bytes) {
+        std::memcpy(page, source + offset, bytes);
+      });
+  publish_entry(
+      layout, index, find_bucket(layout, hash, modality), hash, modality);
+  if (!store_io_enabled()) {
+    return std::nullopt;
+  }
+  return StorePutTask{
+      index, entry.generation, data.nbytes(), torch::kCPU, trace};
 }
 
 void EncoderHostCache::insert(const XXH3Key& hash,
@@ -633,11 +1122,22 @@ void EncoderHostCache::insert(const XXH3Key& hash,
                               const torch::Tensor& embedding,
                               EncoderClock::time_point* copied,
                               proto::EncoderItemTrace* trace) {
+  Item item{hash, modality, trace, embedding, nullptr, copied};
+  insert_batch({&item, 1}, nullptr);
+}
+
+std::optional<EncoderHostCache::StorePutTask> EncoderHostCache::stage(
+    const Item& item,
+    const torch::Device* device,
+    std::optional<EncoderClock::time_point> cold_start) {
+  const auto& embedding = item.embedding;
+  auto* trace = item.trace;
+  auto* copied = item.copied;
   if (!embedding.defined() || embedding.dim() != 2) {
     MULTI_COUNTER_ADD_2_LABELS(
         encoder_cache_operations_total, "host_publish", "invalid", 1);
     trace_encoder_op(trace, "host_publish", "invalid");
-    return;
+    return {};
   }
   const size_t bytes = embedding.nbytes();
   const int64_t dtype = static_cast<int64_t>(embedding.scalar_type());
@@ -650,24 +1150,123 @@ void EncoderHostCache::insert(const XXH3Key& hash,
     trace_encoder_op(trace, "host_publish", reason);
     VLOG(2) << "[EncoderCache] op=host_publish result=" << reason
             << " size=" << readable_size(bytes);
-    return;
+    return {};
   }
   const DataHeader header{embedding.size(0), embedding.size(1), dtype};
-  auto data = torch::empty({static_cast<int64_t>(bytes + sizeof(header))},
-                           torch::kUInt8);
-  std::memcpy(data.data_ptr(), &header, sizeof(header));
-  const auto start = EncoderClock::now();
-  unpack(data).copy_(embedding);
-  if (copied) {
-    *copied = EncoderClock::now();
+  const size_t total_bytes = bytes + sizeof(header);
+  // Never retain request-owned pointers. Traced items finish inline.
+  if (!trace && !copied) {
+    WriteBackPipeline::D2HTask task;
+    task.hash = item.hash;
+    task.modality = item.modality;
+    task.header = header;
+    task.payload_bytes = bytes;
+    task.single_cold_start = cold_start;
+    task.device = embedding.is_cpu() && device ? *device : embedding.device();
+    if (task.device.is_cpu() && store_) {
+      task.device = store_->blob_device().value_or(task.device);
+    }
+    if (!embedding.is_cpu()) {
+      auto stream = Device(task.device).current_stream();
+      task.ready_event = stream ? stream->record_event() : nullptr;
+    }
+    if (task.ready_event) {
+      task.embedding = embedding.detach();
+      task.storage_key = task.embedding.storage().unsafeGetStorageImpl();
+      task.accounted_bytes =
+          std::max<size_t>(total_bytes, task.embedding.storage().nbytes());
+    } else {
+      // CPU inputs may be borrowed or reused immediately after insert().
+      // Devices without events must also finish the copy before returning.
+      task.packed_cpu = pack_embedding(embedding, header, /*pinned=*/false);
+      WriteBackPipeline::record_single_cold_ready(task, EncoderClock::now());
+      task.accounted_bytes = total_bytes;
+    }
+    write_back_->enqueue(std::move(task));
+    return {};
   }
-  if (!embedding.is_cpu()) {
-    const auto elapsed = record_encoder_operation("d2h", "ok", start, bytes);
-    trace_encoder_op(trace, "d2h", "ok", elapsed, bytes);
+  auto data = pack_embedding(embedding,
+                             header,
+                             !embedding.is_cpu() && store_io_enabled(),
+                             copied,
+                             trace);
+  return publish(item.hash, item.modality, data, trace);
+}
+
+void EncoderHostCache::write_store(std::span<const StorePutTask> tasks) {
+  const Layout layout =
+      make_layout(static_cast<char*>(storage_.data_ptr()), storage_.nbytes());
+  // Queued tasks hold no pages. Pin only live generations for this transfer
+  // and release the arena lock before building ranges or calling Mooncake.
+  std::vector<Entry*> pinned(tasks.size(), nullptr);
+  {
+    std::lock_guard lock(mutex_);
+    lock_arena(/*acquire=*/true);
+    ScopeGuard unlock([this] { lock_arena(/*acquire=*/false); });
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      Entry& entry = layout.entries[tasks[i].index];
+      if (entry.generation == tasks[i].generation) {
+        std::atomic_ref(entry.readers).fetch_add(1, std::memory_order_relaxed);
+        pinned[i] = &entry;
+      }
+    }
   }
-  if (publish(hash, modality, data, trace) && store_) {
-    store_->put_blob(store_key(store_namespace_, hash, modality), data, trace);
+  ScopeGuard release([&] {
+    for (Entry* entry : pinned) {
+      if (entry) {
+        std::atomic_ref(entry->readers).fetch_sub(1, std::memory_order_release);
+      }
+    }
+  });
+  std::vector<MooncakeStoreBackend::BlobWrite> writes;
+  writes.reserve(tasks.size());
+  for (size_t i = 0; i < tasks.size(); ++i) {
+    const auto& task = tasks[i];
+    if (!pinned[i]) {
+      MULTI_COUNTER_ADD_2_LABELS(
+          encoder_cache_operations_total, "store_put", "evicted", 1);
+      trace_encoder_op(task.trace, "store_put", "error");
+      continue;
+    }
+    const Entry& entry = *pinned[i];
+    auto& write = writes.emplace_back();
+    write.key = store_key(store_namespace_, entry.hash, entry.modality);
+    write.bytes = entry.bytes;
+    write.trace = task.trace;
+    write.buffer = page_buffer(layout, entry);
+  }
+  if (!writes.empty()) {
+    store_->put_blobs(writes);
   }
 }
+
+void EncoderHostCache::insert_batch(
+    std::span<const Item> items,
+    const torch::Device* device,
+    std::optional<EncoderClock::time_point> cold_start) {
+  std::vector<StorePutTask> batch;
+  size_t pending_bytes = 0;
+  for (const auto& item : items) {
+    // Drain inline writes before staging another item would evict the batch.
+    if (!batch.empty() && (batch.size() == kMaxStoreBatchSize ||
+                           (item.embedding.defined() &&
+                            item.embedding.nbytes() + sizeof(DataHeader) >
+                                max_entry_bytes_ - pending_bytes))) {
+      write_store(batch);
+      batch.clear();
+      pending_bytes = 0;
+    }
+    auto put = stage(item, device, cold_start);
+    if (put) {
+      pending_bytes += align_up(put->total_bytes, kPageBytes);
+      batch.emplace_back(std::move(*put));
+    }
+  }
+  if (!batch.empty()) {
+    write_store(batch);
+  }
+}
+
+void EncoderHostCache::flush() { write_back_->flush(); }
 
 }  // namespace xllm

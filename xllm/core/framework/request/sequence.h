@@ -239,6 +239,11 @@ class Sequence final {
   }
   const MMData& mm_data() const { return mm_data_; }
   MMData& mutable_mm_data() { return mm_data_; }
+  size_t embedding_text_prefix_end(size_t begin, size_t end) const {
+    return embedding_receive_state_
+               ? embedding_receive_state_->text_prefix_end(begin, end)
+               : end;
+  }
   // Upper bound of prefill progress from [begin, end) that asynchronously
   // arriving embeddings allow; end when no embedding is received.
   size_t embedding_ready_end(size_t begin,

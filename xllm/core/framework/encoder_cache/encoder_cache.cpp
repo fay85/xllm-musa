@@ -50,6 +50,11 @@ std::optional<torch::Tensor> EncoderCache::insert_read_only(
   }
   EntryMap::iterator it = entries_.find(key);
   if (it != entries_.end()) {
+    // A rejected cache hit must not replace the freshly encoded result.
+    if (it->second.tensor.sizes() != embedding.sizes() ||
+        it->second.tensor.scalar_type() != embedding.scalar_type()) {
+      return std::nullopt;
+    }
     touch(it);
     ++stats_.existing;
     trace_encoder_op(trace, "hbm_insert", "exists");

@@ -24,6 +24,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -70,34 +71,47 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
                                    size_t swa_width,
                                    size_t swa_stride) override;
 
-  bool blob_enabled() {
-    std::lock_guard<std::mutex> lock(blob_mutex_);
-    return client_ptr_ && !failed_blob_.defined();
-  }
-  void enable_encoder_metrics(int32_t rank);
-  torch::Tensor get_blob(const std::string& key,
-                         size_t limit,
-                         const char*& result,
-                         proto::EncoderItemTrace* trace = nullptr);
-  void put_blob(const std::string& key,
-                const torch::Tensor& bytes,
-                proto::EncoderItemTrace* trace = nullptr);
+  std::optional<torch::Device> blob_device() const { return blob_device_; }
+  struct Blob {
+    std::string key;
+    MultiBuffer buffer;
+    size_t bytes = 0;
+    const char* result = "disabled";
+  };
+  // Reserve disjoint ranges within the registered payload after sizing each
+  // key.
+  void get_blobs(std::vector<Blob>& blobs,
+                 StoreRegisteredRange payload,
+                 const std::function<MultiBuffer(size_t, size_t)>& reserve);
+  struct BlobWrite {
+    std::string key;
+    MultiBuffer buffer;
+    size_t bytes = 0;
+    proto::EncoderItemTrace* trace = nullptr;
+  };
+  // The caller holds the registered Host pages until this call returns.
+  void put_blobs(std::vector<BlobWrite>& writes);
+  std::shared_ptr<const void> register_blob_payload(
+      const torch::Tensor& payload);
 
  private:
-  bool register_blob(const torch::Tensor& data);
-  void unregister_blob(const torch::Tensor& data,
-                       proto::EncoderItemTrace* trace = nullptr) noexcept;
+  struct FailedRegistrations {
+    std::mutex mutex;
+    std::vector<torch::Tensor> payloads;
+  };
+
   void unregister_ranges();
 
- private:
   mooncake::ReplicateConfig rep_config_;
   mooncake::ExistOptions exist_options_;
-  // Retain a possibly still registered buffer until the client is destroyed.
-  torch::Tensor failed_blob_;
+  // Destroyed last: keep any buffer that failed registration or
+  // deregistration alive until after client_ptr_ tears down.
+  std::shared_ptr<FailedRegistrations> failed_registrations_ =
+      std::make_shared<FailedRegistrations>();
   std::shared_ptr<mooncake::RealClient> client_ptr_;
   std::vector<StoreRegisteredRange> registered_ranges_;
-  std::mutex blob_mutex_;
-  std::string encoder_rank_;
+  std::mutex registration_mutex_;
+  std::optional<torch::Device> blob_device_;
 };
 
 }  // namespace xllm

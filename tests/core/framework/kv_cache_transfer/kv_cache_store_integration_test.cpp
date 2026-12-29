@@ -20,12 +20,15 @@ limitations under the License.
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -146,6 +149,7 @@ TEST_F(KVCacheStoreIntegrationTest, EncoderStoreHitFillsHostOnlyOnce) {
   EXPECT_FALSE(writer.lookup(key, /*modality=*/1, &info).defined());
   EXPECT_STREQ(info.store, "miss");
   writer.insert(key, /*modality=*/1, embedding);
+  writer.flush();
 
   EncoderHostCache reader(config_.model_id + "-reader",
                           config_.model_id,
@@ -164,6 +168,186 @@ TEST_F(KVCacheStoreIntegrationTest, EncoderStoreHitFillsHostOnlyOnce) {
   EXPECT_STREQ(info.host, "hit");
   EXPECT_STREQ(info.store, "skipped");
   EXPECT_EQ(reads->get_value(), after);
+}
+
+TEST_F(KVCacheStoreIntegrationTest, EncoderBatchDrainsAndPreservesLiveViews) {
+  // Keep the burst resident until the asynchronous writer drains the queue.
+  constexpr size_t kCacheBytes = 3 * 1024 * 1024;
+  const XXH3Key key{};
+  const auto a = torch::ones({32, 128});
+  const auto b = torch::full({8, 64}, 2.0);
+  const torch::Device device(
+      config_.protocol == "ascend" ? torch::kPrivateUse1 : torch::kCPU, 0);
+  using Item = EncoderHostCache::Item;
+  MooncakeStoreBackend backend;
+  ASSERT_TRUE(backend.init(backend_config(), {}));
+  {
+    EncoderHostCache::WriteBackLimits limits;
+    limits.d2h_queue_max_items = 64;
+    limits.store_queue_max_items = 64;
+    EncoderHostCache writer(config_.model_id + "-writer",
+                            config_.model_id,
+                            0,
+                            1,
+                            kCacheBytes,
+                            limits);
+    writer.attach_store(&backend);
+    const std::vector<Item> batch{{key, 1, nullptr, a}, {key, 2, nullptr, b}};
+    writer.insert_batch(batch, &device);
+    // Cross the 32-object boundary and queue more single-item submissions.
+    std::vector<Item> burst;
+    burst.reserve(35);
+    for (uint8_t i = 1; i <= 35; ++i) {
+      XXH3Key hash{};
+      hash.data[0] = i;
+      burst.emplace_back(Item{hash, 1, nullptr, torch::full_like(b, i)});
+    }
+    const std::span<const Item> items(burst);
+    writer.insert_batch(items.first(33), &device);
+    writer.insert_batch(items.subspan(33, 1), &device);
+    writer.insert_batch(items.last(1), &device);
+    // Destruction must join the writer even with a shared Store.
+  }
+  EncoderHostCache reader(
+      config_.model_id + "-reader", config_.model_id, 0, 1, kCacheBytes);
+  reader.attach_store(&backend);
+  for (uint8_t i = 1; i <= 35; ++i) {
+    XXH3Key hash{};
+    hash.data[0] = i;
+    const auto restored = reader.lookup(hash, 1);
+    ASSERT_TRUE(restored.defined()) << static_cast<int32_t>(i);
+    EXPECT_TRUE(torch::equal(restored, torch::full_like(b, i)));
+  }
+  const auto reads =
+      MULTI_COUNTER_encoder_cache_io_bytes_total.get_stats({"store_get"});
+  const auto before = reads->get_value();
+  std::vector<Item> batch{
+      {key, 2, nullptr, {}}, {key, 3, nullptr, {}}, {key, 1, nullptr, {}}};
+  auto views = reader.lookup_unique(batch, /*read_store=*/true);
+  ASSERT_EQ(views.size(), 3U);
+  EXPECT_FALSE(views[0].ranges.empty());
+  EXPECT_TRUE(views[1].ranges.empty());
+  EXPECT_FALSE(views[2].ranges.empty());
+  EXPECT_TRUE(torch::equal(views[0].materialize(), b));
+  EXPECT_TRUE(torch::equal(views[2].materialize(), a));
+  EXPECT_EQ(reads->get_value() - before,
+            a.nbytes() + b.nbytes() + 2 * 3 * sizeof(int64_t));
+  reader.insert(key, 3, torch::zeros_like(b));
+  reader.flush();
+  EXPECT_TRUE(torch::equal(views[0].materialize(), b));
+  EXPECT_TRUE(torch::equal(views[2].materialize(), a));
+  views.clear();
+  auto cached = reader.lookup_unique(batch, /*read_store=*/true);
+  EXPECT_TRUE(torch::equal(cached[1].materialize(), torch::zeros_like(b)));
+  EXPECT_EQ(reads->get_value() - before,
+            a.nbytes() + b.nbytes() + 2 * 3 * sizeof(int64_t));
+}
+
+TEST_F(KVCacheStoreIntegrationTest, EncoderWritesRegisteredHostPages) {
+  MooncakeStoreBackend backend;
+  ASSERT_TRUE(backend.init(backend_config(), {}));
+  constexpr size_t kCacheBytes = 2 * 1024 * 1024;
+  EncoderHostCache writer(
+      config_.model_id + "-writer", config_.model_id, 0, 1, kCacheBytes);
+  EncoderHostCache reader(
+      config_.model_id + "-reader", config_.model_id, 0, 1, kCacheBytes);
+  writer.attach_store(&backend);
+  reader.attach_store(&backend);
+  ASSERT_TRUE(writer.store_io_enabled());
+  ASSERT_TRUE(reader.store_io_enabled());
+  constexpr int32_t kWorkers = 4;
+  std::vector<std::thread> threads;
+  threads.reserve(kWorkers);
+  for (int32_t w = 0; w < kWorkers; ++w) {
+    threads.emplace_back([&, w] {
+#if defined(USE_NPU)
+      if (config_.protocol == "ascend") {
+        ASSERT_TRUE(backend.blob_device().has_value());
+        ASSERT_EQ(aclrtSetDevice(backend.blob_device()->index()), ACL_SUCCESS);
+      }
+#endif
+      for (int32_t i = 0; i < 4; ++i) {
+        XXH3Key key{};
+        key.data[0] = static_cast<uint8_t>(w * 4 + i + 1);
+        const auto payload =
+            torch::full({32, 64}, static_cast<float>(key.data[0]));
+        std::chrono::steady_clock::time_point copied;
+        writer.insert(key, 1, payload, &copied);
+        EncoderHostCache::LookupInfo info;
+        const auto loaded = reader.lookup(key, 1, &info);
+        EXPECT_STREQ(info.store, "hit");
+        ASSERT_TRUE(loaded.defined());
+        EXPECT_TRUE(torch::equal(loaded, payload));
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  const auto value =
+      torch::arange(128 * 256, torch::kFloat32).reshape({128, 256});
+  XXH3Key key{};
+  std::chrono::steady_clock::time_point copied;
+  // Touch pages 1 and 3 to force the eviction order 0, 2, 1, 3.
+  const auto fragment = [&](EncoderHostCache& cache) {
+    for (uint32_t i = 3; i < 7; ++i) {
+      cache.insert(key, i, torch::ones({2, 2}), &copied);
+    }
+    ASSERT_TRUE(cache.lookup(key, 4).defined());
+    ASSERT_TRUE(cache.lookup(key, 6).defined());
+    cache.attach_store(&backend);
+  };
+  // Inline writes must drain before the next item evicts them.
+  EncoderHostCache small(
+      config_.model_id + "-small", config_.model_id, 0, 1, 5 * 64 * 1024);
+  fragment(small);
+  const std::vector<EncoderHostCache::Item> items{
+      {key, 1, nullptr, value, nullptr, &copied},
+      {key, 2, nullptr, -value, nullptr, &copied}};
+  small.insert_batch(items, nullptr);
+  auto first = reader.lookup(key, 1);
+  ASSERT_TRUE(first.defined());
+  EXPECT_TRUE(torch::equal(first, value));
+  EncoderHostCache::LookupInfo info;
+  auto second = reader.lookup(key, 2, &info);
+  EXPECT_STREQ(info.store, "hit");
+  ASSERT_TRUE(second.defined());
+  EXPECT_TRUE(torch::equal(second, -value));
+  EXPECT_TRUE(torch::equal(first, value));
+
+  // Reclaim three disjoint pages. Pin the restored ranges until the
+  // consumer finishes and check the next read can reclaim them afterwards.
+  EncoderHostCache fragmented(
+      config_.model_id + "-fragmented", config_.model_id, 0, 1, 5 * 64 * 1024);
+  fragment(fragmented);
+  EncoderHostCache::Item request{key, 1, nullptr, {}, &info};
+  auto views = fragmented.lookup_unique({&request, 1}, true);
+  EXPECT_STREQ(info.store, "hit");
+  ASSERT_EQ(views.front().ranges.size(), 3U);
+  EXPECT_FALSE(fragmented.lookup(key, 2, &info).defined());
+  EXPECT_STREQ(info.store, "no_space");
+  EXPECT_TRUE(fragmented.lookup(key, 6, &info).defined());
+  EXPECT_STREQ(info.host, "hit");
+  EXPECT_TRUE(torch::equal(views.front().materialize(), value));
+  views.clear();
+
+  // A complete transfer with an invalid header must neither publish nor
+  // leak its three reserved pages. The next valid read needs all three.
+  auto invalid = torch::zeros({3 * 64 * 1024}, torch::kUInt8);
+  auto registration = backend.register_blob_payload(invalid);
+  ASSERT_TRUE(registration);
+  const std::string bad_key =
+      "xllm:encoder:" + config_.model_id + ":v1:7:" + key.to_hex();
+  ASSERT_EQ(backend.batch_put({bad_key},
+                              {{{invalid.data_ptr()}, {invalid.nbytes()}}}),
+            std::vector<uint8_t>{1});
+  EXPECT_FALSE(fragmented.lookup(key, 7, &info).defined());
+  EXPECT_STREQ(info.store, "invalid");
+  EXPECT_TRUE(torch::equal(fragmented.lookup(key, 2, &info), -value));
+  EXPECT_STREQ(info.store, "hit");
+  EXPECT_TRUE(torch::equal(fragmented.lookup(key, 2, &info), -value));
+  EXPECT_STREQ(info.host, "hit");
 }
 
 TEST_F(KVCacheStoreIntegrationTest, RestoresBatchBlocksWithIndependentMisses) {
@@ -190,8 +374,12 @@ TEST_F(KVCacheStoreIntegrationTest, RestoresBatchBlocksWithIndependentMisses) {
       make_block_info(
           /*hash_value=*/95, BlockType::KV, /*destination_block_id=*/4)};
   Slice<BlockTransferInfo> destination_slice(destinations);
-  EXPECT_EQ(store.batch_exist(destination_slice),
-            std::vector<uint8_t>({0, 1, 0, 1}));
+  std::vector<StorageProbeKey> probes;
+  for (const auto& info : destinations) {
+    probes.push_back(
+        {info.block_type, XXH3Key(info.hash_key), /*pinned=*/false});
+  }
+  EXPECT_EQ(store.batch_exist(probes), std::vector<uint8_t>({0, 1, 0, 1}));
   EXPECT_EQ(store.batch_get_with_status(destination_slice),
             std::vector<uint8_t>({0, 1, 0, 1}));
   EXPECT_TRUE(torch::equal(cache.get_k_cache()[2], cache.get_k_cache()[0]));

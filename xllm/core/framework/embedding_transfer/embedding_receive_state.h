@@ -53,6 +53,13 @@ class EmbeddingReceiveState final {
   // Largest e in [begin, end] such that [begin, e) has every embedding it
   // reads. Monotonic in readiness; returns begin after a failure.
   size_t ready_end(size_t begin, size_t end, bool blocked = false) const;
+  size_t text_prefix_end(size_t begin, size_t end) const {
+    if (!embedding_spans_ || embedding_spans_->empty()) {
+      return begin;
+    }
+    const size_t first = embedding_spans_->front().first_token;
+    return first <= begin ? begin : (first < end ? first : end);
+  }
   std::optional<Status> failure() const;
   bool can_admit() const;
   void request_release();

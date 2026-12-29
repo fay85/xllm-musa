@@ -216,11 +216,13 @@ class ProcessorCacheInsertVisitor final : public MMDataItem::IVisitor {
 
 class EncoderCacheLookupVisitor : public MMDataItem::IVisitor {
  public:
-  explicit EncoderCacheLookupVisitor(EncoderCache* cache);
+  explicit EncoderCacheLookupVisitor(EncoderCache* cache,
+                                     int64_t embedding_dim = 0);
   bool visit(MMDataItem& item) override;
 
  private:
   EncoderCache* cache_;
+  const int64_t embedding_dim_;
 };
 
 // Restores missing CTC tensors or caches newly computed outputs on each item.
