@@ -223,6 +223,12 @@ def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tenso
     group = _group("tp", value.device)
     if group.size() != world_size:
         raise ValueError("Tensor-parallel group size mismatch")
+    if _is_musa_device(value.device) and value.ndim == 2 and dim in (-1, 1) and world_size == 2:
+        communicator, _ = _ipc_tp_reducer(value.device, group)
+        if communicator is not None and hasattr(communicator, "ipc_all_gather_last_dim"):
+            gathered = communicator.ipc_all_gather_last_dim(value)
+            if gathered is not None:
+                return gathered
     if _is_musa_device(value.device) and value.dtype == torch.bfloat16 and value.ndim == 2 and dim in (-1, 1):
         communicator, reducer = _ipc_tp_reducer(value.device, group)
         if communicator is not None and reducer is not None and value.shape[1] * world_size == communicator.hidden:
@@ -250,12 +256,6 @@ def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tenso
                     op_name="all_gather",
                 ):
                     return full
-    if _is_musa_device(value.device) and value.ndim == 2 and dim in (-1, 1) and world_size == 2:
-        communicator, _ = _ipc_tp_reducer(value.device, group)
-        if communicator is not None and hasattr(communicator, "ipc_all_gather_last_dim"):
-            gathered = communicator.ipc_all_gather_last_dim(value)
-            if gathered is not None:
-                return gathered
     outputs = [torch.empty_like(value) for _ in range(world_size)]
     dist.all_gather(outputs, value.contiguous(), group=group)
     return torch.cat(outputs, dim=dim)

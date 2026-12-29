@@ -220,6 +220,13 @@ torch::Tensor qwen4_moe_shared_w2_gate_add(
 torch::Tensor qwen4_mul_sigmoid_gate(const torch::Tensor& output,
                                      const torch::Tensor& gate);
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+mtp_prepare_draft_step_metadata(const torch::Tensor& positions,
+                                const torch::Tensor& block_table,
+                                const torch::Tensor& selected_rows,
+                                const torch::Tensor& lengths,
+                                int64_t page_size);
+
 void gdn_copy_state_rows(torch::Tensor& state,
                          const torch::Tensor& read,
                          const torch::Tensor& write,

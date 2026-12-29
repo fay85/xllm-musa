@@ -240,6 +240,10 @@ void register_qwen38_def(torch::Library& m) {
   m.def(
       "greedy_spec_accept(Tensor global_argmax, Tensor draft_token_ids) -> "
       "Tensor");
+  m.def(
+      "mtp_prepare_draft_step_metadata(Tensor positions, Tensor block_table, "
+      "Tensor selected_rows, Tensor lengths, int page_size) -> "
+      "(Tensor, Tensor, Tensor, Tensor)");
 }
 
 void register_qwen38_impl(torch::Library& m) {
@@ -253,6 +257,8 @@ void register_qwen38_impl(torch::Library& m) {
   m.impl("row_argmax_with_values", TORCH_FN(xllm::row_argmax_with_values_op));
   m.impl("greedy_spec_accept",
          TORCH_FN(xllm::kernel::musa::greedy_spec_accept));
+  m.impl("mtp_prepare_draft_step_metadata",
+         TORCH_FN(xllm::kernel::musa::mtp_prepare_draft_step_metadata));
 }
 
 }  // namespace kernel::musa

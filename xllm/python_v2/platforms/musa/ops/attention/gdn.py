@@ -84,7 +84,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise NotImplementedError("MUSA Qwen3.5 GDN requires BF16 activations and convolution width 4")
         self._projection_sizes = (self.conv_dim, self.value_dim, self.num_v_heads, self.num_v_heads)
         self.in_proj = self.input_projection(
-            cfg.hidden_size, sum(self._projection_sizes), cfg.tp_size, dtype=dtype, device=device
+            cfg.hidden_size, sum(self._projection_sizes), cfg.tp_size, dtype=dtype, device=device, avoid_m1_gemv=True
         )
         self.out_proj = self.output_projection(self.value_dim, cfg.hidden_size, cfg.tp_size, dtype=dtype, device=device)
         if cfg.weight_quant_method == "fp8":
@@ -468,8 +468,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         requests, width = metadata.read_state_indices.numel(), metadata.query_width
         read, write = metadata.read_state_indices, metadata.write_state_indices
         shared = same_state_indices(read, write)
-        if not shared:
+        direct_conv_read = metadata.allow_inplace_verify and mixed_qkv.device.type == "musa" and not shared
+        if not shared and not direct_conv_read:
             copy_gdn_state_rows(cache.conv_state, read, write, metadata.has_initial_state)
+        conv_read_indices = read if direct_conv_read else None
+        conv_has_init = metadata.has_initial_state if direct_conv_read else None
         if proj_input is not None:
             ba_weight = self.in_proj.ba.weight
             conv_out = torch.empty((requests, width, self.conv_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
@@ -491,6 +494,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 proj_input,
                 ba_weight,
                 ba_out,
+                conv_read_indices,
+                conv_has_init,
             )
             mixed_qkv = conv_out
             b, a = ba_out.split(self.num_v_heads, dim=-1)
@@ -501,6 +506,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 cache.conv_state,
                 metadata.conv_state_indices,
                 metadata.conv_num_accepted_tokens,
+                read_indices=conv_read_indices,
+                has_initial_state=conv_has_init,
             )
         fused_norm = self._supports_fused_verify_norm()
         if (
@@ -515,19 +522,122 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and hasattr(torch.ops.xllm_ops, "musa_gdn_mtp_ckpt_available")
             and torch.ops.xllm_ops.musa_gdn_mtp_ckpt_available(self.num_k_heads, self.num_v_heads, width)
         ):
-            output = torch.ops.xllm_ops.musa_gdn_mtp_verify_ckpt(
-                mixed_qkv,
-                a.reshape(requests, width, self.num_v_heads),
-                b.reshape(requests, width, self.num_v_heads),
-                self.A_log,
-                self.dt_bias,
-                cache.ssm_state,
-                metadata.checkpoint_read_indices,
-                metadata.checkpoint_write_indices,
-                self.key_head_dim**-0.5,
+            from xllm.python_v2.platforms.musa.ops.tilelang import gdn_mtp_ckpt_fused
+
+            is_fp8_out = isinstance(self.out_proj, MusaFP8RowParallelLinear) and self.value_head_dim == 128
+            tuned_tv = (
+                gdn_mtp_ckpt_fused.select_tile_v(requests, self.num_k_heads, self.num_v_heads) if width == 4 else None
             )
+            a_3d = a.reshape(requests, width, self.num_v_heads)
+            b_3d = b.reshape(requests, width, self.num_v_heads)
+            scale = self.key_head_dim**-0.5
+            if (
+                tuned_tv == 128
+                and z.stride(-1) == 1
+                and z.stride(-2) == 128
+                and self.norm_weight.is_contiguous()
+                and self.norm_weight.dtype == torch.bfloat16
+            ):
+                flat = mixed_qkv.reshape(requests, width, -1)
+                qk_cols = self.num_k_heads * self.key_head_dim
+                q_v = flat.narrow(2, 0, qk_cols).view(requests, width, self.num_k_heads, self.key_head_dim)
+                k_v = flat.narrow(2, qk_cols, qk_cols).view(requests, width, self.num_k_heads, self.key_head_dim)
+                v_v = flat.narrow(2, 2 * qk_cols, self.value_dim).view(
+                    requests, width, self.num_v_heads, self.value_head_dim
+                )
+                tokens = requests * width
+                if is_fp8_out:
+                    quantized = torch.empty(
+                        (tokens, self.num_v_heads, self.value_head_dim),
+                        dtype=torch.float8_e4m3fn,
+                        device=mixed_qkv.device,
+                    )
+                    scales = torch.empty((tokens, self.num_v_heads), dtype=torch.float32, device=mixed_qkv.device)
+                    gdn_mtp_ckpt_fused.gdn_mtp_ckpt_norm_fp8_kernel(width, self.num_k_heads, self.num_v_heads)(
+                        q_v,
+                        k_v,
+                        v_v,
+                        self.A_log,
+                        a_3d,
+                        self.dt_bias,
+                        b_3d,
+                        scale,
+                        cache.ssm_state,
+                        metadata.checkpoint_read_indices,
+                        metadata.checkpoint_write_indices,
+                        z,
+                        self.norm_weight,
+                        self.cfg.rms_norm_eps,
+                        quantized,
+                        scales,
+                    )
+                    return self.out_proj.forward_quantized(
+                        quantized.view(tokens, self.value_dim), scales, output=projection_output
+                    )
+                normed = torch.empty(
+                    (tokens, self.num_v_heads, self.value_head_dim),
+                    dtype=mixed_qkv.dtype,
+                    device=mixed_qkv.device,
+                )
+                gdn_mtp_ckpt_fused.gdn_mtp_ckpt_norm_bf16_kernel(width, self.num_k_heads, self.num_v_heads)(
+                    q_v,
+                    k_v,
+                    v_v,
+                    self.A_log,
+                    a_3d,
+                    self.dt_bias,
+                    b_3d,
+                    scale,
+                    cache.ssm_state,
+                    metadata.checkpoint_read_indices,
+                    metadata.checkpoint_write_indices,
+                    z,
+                    self.norm_weight,
+                    self.cfg.rms_norm_eps,
+                    normed,
+                )
+                return self.out_proj(normed.reshape(-1, self.value_dim), output=projection_output)
+            if tuned_tv in (32, 64):
+                flat = mixed_qkv.reshape(requests, width, -1)
+                qk_cols = self.num_k_heads * self.key_head_dim
+                q_v = flat.narrow(2, 0, qk_cols).view(requests, width, self.num_k_heads, self.key_head_dim)
+                k_v = flat.narrow(2, qk_cols, qk_cols).view(requests, width, self.num_k_heads, self.key_head_dim)
+                v_v = flat.narrow(2, 2 * qk_cols, self.value_dim).view(
+                    requests, width, self.num_v_heads, self.value_head_dim
+                )
+                output = torch.empty(
+                    (requests, width, self.num_v_heads, self.value_head_dim),
+                    dtype=mixed_qkv.dtype,
+                    device=mixed_qkv.device,
+                )
+                gdn_mtp_ckpt_fused.gdn_mtp_ckpt_tilev_kernel(width, self.num_k_heads, self.num_v_heads, tuned_tv)(
+                    q_v,
+                    k_v,
+                    v_v,
+                    self.A_log,
+                    a_3d,
+                    self.dt_bias,
+                    b_3d,
+                    scale,
+                    cache.ssm_state,
+                    metadata.checkpoint_read_indices,
+                    metadata.checkpoint_write_indices,
+                    output,
+                )
+            else:
+                output = torch.ops.xllm_ops.musa_gdn_mtp_verify_ckpt(
+                    mixed_qkv,
+                    a_3d,
+                    b_3d,
+                    self.A_log,
+                    self.dt_bias,
+                    cache.ssm_state,
+                    metadata.checkpoint_read_indices,
+                    metadata.checkpoint_write_indices,
+                    scale,
+                )
             output = output.reshape(-1, self.num_v_heads, self.value_head_dim)
-            if isinstance(self.out_proj, MusaFP8RowParallelLinear) and self.value_head_dim == 128:
+            if is_fp8_out:
                 quantized, scales = fast_rms_norm_gated_fp8(output, z, self.norm_weight, self.cfg.rms_norm_eps)
                 return self.out_proj.forward_quantized(quantized, scales, output=projection_output)
             output = rms_norm_gated(output, z, self.norm_weight, self.cfg.rms_norm_eps)

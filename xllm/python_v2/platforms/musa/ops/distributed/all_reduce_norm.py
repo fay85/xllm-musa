@@ -542,6 +542,131 @@ class MusaAllReduceNorm(_MusaIpcCommunicator):
         )
         return output
 
+    def _can_ipc_embed_gather(self, input_ids: torch.Tensor, weight: torch.Tensor) -> bool:
+        gather_bufs = getattr(self, "_gather_bufs", None)
+        gather_signals = getattr(self, "_gather_signals", None)
+        gather_max_bytes = int(getattr(self, "_gather_max_bytes", 0))
+        if (
+            self.world_size != 2
+            or self.device.type != "musa"
+            or gather_bufs is None
+            or gather_signals is None
+            or gather_max_bytes <= 0
+            or input_ids.device != self.device
+            or weight.device != self.device
+            or input_ids.ndim != 1
+            or input_ids.shape[0] <= 0
+            or input_ids.dtype not in (torch.int32, torch.int64)
+            or weight.ndim != 2
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or weight.data_ptr() % 16 != 0
+            or weight.shape[1] * 2 != self.hidden
+        ):
+            return False
+        local_row_bytes = weight.shape[1] * 2
+        return local_row_bytes % 16 == 0 and local_row_bytes <= gather_max_bytes
+
+    def ipc_embed_all_gather(self, input_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+        if not hasattr(torch.ops.xllm_ops, "tp_ipc_embed_all_gather") or not self._can_ipc_embed_gather(
+            input_ids, weight
+        ):
+            return None
+        ids = input_ids.contiguous()
+        output = torch.empty((ids.shape[0], self.hidden), dtype=torch.bfloat16, device=self.device)
+        torch.ops.xllm_ops.tp_ipc_embed_all_gather(
+            self._gather_bufs,
+            self._gather_signals,
+            ids,
+            weight,
+            output,
+            self.rank,
+            self.world_size,
+            int(self._gather_max_bytes),
+        )
+        return output
+
+    def ipc_embed_all_gather_gemma_rmsnorm(
+        self, input_ids: torch.Tensor, weight: torch.Tensor, norm_weight: torch.Tensor, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            not hasattr(torch.ops.xllm_ops, "tp_ipc_embed_all_gather_gemma_rmsnorm")
+            or not self._can_ipc_embed_gather(input_ids, weight)
+            or norm_weight.device != self.device
+            or norm_weight.dtype != torch.bfloat16
+            or not norm_weight.is_contiguous()
+            or norm_weight.numel() != self.hidden
+            or norm_weight.data_ptr() % 16 != 0
+            or self.hidden // 8 > 1024
+        ):
+            return None
+        ids = input_ids.contiguous()
+        normed = torch.empty((ids.shape[0], self.hidden), dtype=torch.bfloat16, device=self.device)
+        residual = torch.empty((ids.shape[0], self.hidden), dtype=torch.bfloat16, device=self.device)
+        torch.ops.xllm_ops.tp_ipc_embed_all_gather_gemma_rmsnorm(
+            self._gather_bufs,
+            self._gather_signals,
+            ids,
+            weight,
+            norm_weight,
+            float(eps),
+            normed,
+            residual,
+            self.rank,
+            self.world_size,
+            int(self._gather_max_bytes),
+        )
+        return normed, residual
+
+    def ipc_embed_all_gather_dual_gemma_rmsnorm_concat(
+        self,
+        input_ids: torch.Tensor,
+        weight: torch.Tensor,
+        carried_hidden: torch.Tensor,
+        emb_norm_weight: torch.Tensor,
+        hid_norm_weight: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor | None:
+        if (
+            not hasattr(torch.ops.xllm_ops, "tp_ipc_embed_all_gather_dual_gemma_rmsnorm_concat")
+            or not self._can_ipc_embed_gather(input_ids, weight)
+            or carried_hidden.device != self.device
+            or carried_hidden.dtype != torch.bfloat16
+            or carried_hidden.ndim != 2
+            or carried_hidden.shape != (input_ids.shape[0], self.hidden)
+            or not carried_hidden.is_contiguous()
+            or carried_hidden.data_ptr() % 16 != 0
+            or emb_norm_weight.device != self.device
+            or emb_norm_weight.dtype != torch.bfloat16
+            or not emb_norm_weight.is_contiguous()
+            or emb_norm_weight.numel() != self.hidden
+            or emb_norm_weight.data_ptr() % 16 != 0
+            or hid_norm_weight.device != self.device
+            or hid_norm_weight.dtype != torch.bfloat16
+            or not hid_norm_weight.is_contiguous()
+            or hid_norm_weight.numel() != self.hidden
+            or hid_norm_weight.data_ptr() % 16 != 0
+            or self.hidden // 8 > 1024
+        ):
+            return None
+        ids = input_ids.contiguous()
+        output = torch.empty((ids.shape[0], self.hidden * 2), dtype=torch.bfloat16, device=self.device)
+        torch.ops.xllm_ops.tp_ipc_embed_all_gather_dual_gemma_rmsnorm_concat(
+            self._gather_bufs,
+            self._gather_signals,
+            ids,
+            weight,
+            carried_hidden,
+            emb_norm_weight,
+            hid_norm_weight,
+            float(eps),
+            output,
+            self.rank,
+            self.world_size,
+            int(self._gather_max_bytes),
+        )
+        return output
+
 
 class _GraphInputRegistration:
     """Bind per-call pointer tables after capture, before its first replay.

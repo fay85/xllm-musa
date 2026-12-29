@@ -94,6 +94,24 @@ void register_collectives_schemas(torch::Library& m) {
       "Tensor delta_sigma, float cfg_scale, Tensor peer_staging, "
       "Tensor peer_signals, int rank, int slot_bytes, int total_staging_bytes) "
       "-> Tensor");
+  m.def(
+      "tp_ipc_embed_all_gather(Tensor buffer_ptrs_cpu, "
+      "Tensor signal_ptrs_cpu, Tensor input_ids, Tensor weight, "
+      "Tensor(a!) output, int rank, int world_size, int max_chunk_bytes) -> "
+      "()");
+  m.def(
+      "tp_ipc_embed_all_gather_gemma_rmsnorm(Tensor buffer_ptrs_cpu, "
+      "Tensor signal_ptrs_cpu, Tensor input_ids, Tensor weight, "
+      "Tensor norm_weight, float eps, Tensor(a!) normed_out, "
+      "Tensor(b!) residual_out, int rank, int world_size, "
+      "int max_chunk_bytes) -> ()");
+  m.def(
+      "tp_ipc_embed_all_gather_dual_gemma_rmsnorm_concat(Tensor "
+      "buffer_ptrs_cpu, "
+      "Tensor signal_ptrs_cpu, Tensor input_ids, Tensor weight, "
+      "Tensor carried_hidden, Tensor emb_norm_weight, Tensor hid_norm_weight, "
+      "float eps, Tensor(a!) output, int rank, int world_size, "
+      "int max_chunk_bytes) -> ()");
 }
 
 void register_collectives_musa(torch::Library& m) {
@@ -115,6 +133,13 @@ void register_collectives_musa(torch::Library& m) {
          TORCH_FN(xllm::kernel::musa::dit_sp_direct_push_attn_out));
   m.impl("dit_cfg_ipc_combine_euler",
          TORCH_FN(xllm::kernel::musa::dit_cfg_ipc_combine_euler));
+  m.impl("tp_ipc_embed_all_gather",
+         TORCH_FN(xllm::kernel::musa::tp_ipc_embed_all_gather));
+  m.impl("tp_ipc_embed_all_gather_gemma_rmsnorm",
+         TORCH_FN(xllm::kernel::musa::tp_ipc_embed_all_gather_gemma_rmsnorm));
+  m.impl("tp_ipc_embed_all_gather_dual_gemma_rmsnorm_concat",
+         TORCH_FN(xllm::kernel::musa::
+                      tp_ipc_embed_all_gather_dual_gemma_rmsnorm_concat));
 }
 
 void register_collectives_composite(torch::Library& m) {

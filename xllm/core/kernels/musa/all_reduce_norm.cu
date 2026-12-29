@@ -1077,6 +1077,542 @@ void tp_ipc_all_gather_last_dim(const torch::Tensor& buffer_ptrs_cpu,
   CHECK_EQ(musaGetLastError(), musaSuccess);
 }
 
+namespace {
+
+template <typename IdT, int32_t Ranks>
+__global__ void __launch_bounds__(256)
+    ipc_embed_all_gather_kernel(BroadcastBufs staging,
+                                RankSignals signals,
+                                Signal* self,
+                                const IdT* __restrict__ ids,
+                                const uint4* __restrict__ weight,
+                                uint4* __restrict__ output,
+                                int32_t chunk_rows,
+                                int64_t vocab_size,
+                                int32_t local_vecs,
+                                int32_t rank) {
+  const int32_t out_row_vecs = local_vecs * Ranks;
+  uint4* local_staging = static_cast<uint4*>(staging.pointers[rank]);
+  for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
+    const int64_t tok = static_cast<int64_t>(ids[r]);
+    if (tok < 0 || tok >= vocab_size) {
+      __trap();
+    }
+    const uint4* w_row = weight + tok * local_vecs;
+    for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {
+      const uint4 v = w_row[c];
+      local_staging[static_cast<int64_t>(r) * local_vecs + c] = v;
+      output[static_cast<int64_t>(r) * out_row_vecs +
+             static_cast<int64_t>(rank) * local_vecs + c] = v;
+    }
+  }
+  __musa_barrier_slc();
+  __syncthreads_lm();
+  if (threadIdx.x == 0) {
+    __threadfence_system_noflush();
+  }
+  mid_barrier<Ranks>(signals, self, rank);
+  const int32_t peer = 1 - rank;
+  const uint4* peer_staging = static_cast<const uint4*>(staging.pointers[peer]);
+  for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
+    for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {
+      output[static_cast<int64_t>(r) * out_row_vecs +
+             static_cast<int64_t>(peer) * local_vecs + c] =
+          peer_staging[static_cast<int64_t>(r) * local_vecs + c];
+    }
+  }
+  barrier<Ranks, false>(signals, self, rank);
+}
+
+template <typename IdT, int32_t Ranks>
+__global__ void __launch_bounds__(1024, 1)
+    ipc_embed_all_gather_gemma_rmsnorm_kernel(
+        BroadcastBufs staging,
+        RankSignals signals,
+        Signal* self,
+        const IdT* __restrict__ ids,
+        const uint4* __restrict__ weight,
+        const __mt_bfloat16* __restrict__ gamma,
+        __mt_bfloat16* __restrict__ normed_out,
+        __mt_bfloat16* __restrict__ residual_out,
+        int32_t chunk_rows,
+        int64_t vocab_size,
+        int32_t local_vecs,
+        int32_t full_vecs,
+        int32_t hidden,
+        float eps,
+        int32_t rank) {
+  __shared__ float warp_sums[32];
+  uint4* local_staging = static_cast<uint4*>(staging.pointers[rank]);
+  for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
+    const int64_t tok = static_cast<int64_t>(ids[r]);
+    if (tok < 0 || tok >= vocab_size) {
+      __trap();
+    }
+    const uint4* w_row = weight + tok * local_vecs;
+    for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {
+      local_staging[static_cast<int64_t>(r) * local_vecs + c] = w_row[c];
+    }
+  }
+  __musa_barrier_slc();
+  __syncthreads_lm();
+  if (threadIdx.x == 0) {
+    __threadfence_system_noflush();
+  }
+  mid_barrier<Ranks>(signals, self, rank);
+  const auto* buf0 = static_cast<const Packet*>(staging.pointers[0]);
+  const auto* buf1 = static_cast<const Packet*>(staging.pointers[1]);
+  const Packet* g_ptr = reinterpret_cast<const Packet*>(gamma);
+  auto* norm_p = reinterpret_cast<Packet*>(normed_out);
+  auto* res_p = reinterpret_cast<Packet*>(residual_out);
+  for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
+    const int64_t out_base = static_cast<int64_t>(r) * full_vecs;
+    const int64_t stg_base = static_cast<int64_t>(r) * local_vecs;
+    float sq_sum = 0.0f;
+    Packet p_reg;
+    const int32_t tid = threadIdx.x;
+    if (tid < full_vecs) {
+      const bool from_r1 = tid >= local_vecs;
+      const int32_t col = from_r1 ? (tid - local_vecs) : tid;
+      p_reg = from_r1 ? buf1[stg_base + col] : buf0[stg_base + col];
+      res_p[out_base + tid] = p_reg;
+#pragma unroll
+      for (int32_t e = 0; e < kPack; ++e) {
+        const float v = __bfloat162float(p_reg.values[e]);
+        sq_sum += v * v;
+      }
+    }
+    sq_sum = block_sum(sq_sum, warp_sums);
+    const float inv_rms = fast_rsqrt(sq_sum * (1.0f / hidden) + eps);
+    if (tid < full_vecs) {
+      const Packet g = g_ptr[tid];
+      Packet out_p;
+#pragma unroll
+      for (int32_t e = 0; e < kPack; ++e) {
+        out_p.values[e] =
+            __float2bfloat16(__bfloat162float(p_reg.values[e]) * inv_rms *
+                             (__bfloat162float(g.values[e]) + 1.0f));
+      }
+      norm_p[out_base + tid] = out_p;
+    }
+    block_sync();
+  }
+  barrier<Ranks, false>(signals, self, rank);
+}
+
+template <typename IdT, int32_t Ranks>
+__global__ void __launch_bounds__(1024, 1)
+    ipc_embed_all_gather_dual_gemma_rmsnorm_concat_kernel(
+        BroadcastBufs staging,
+        RankSignals signals,
+        Signal* self,
+        const IdT* __restrict__ ids,
+        const uint4* __restrict__ weight,
+        const __mt_bfloat16* __restrict__ carried_hidden,
+        const __mt_bfloat16* __restrict__ emb_gamma,
+        const __mt_bfloat16* __restrict__ hid_gamma,
+        __mt_bfloat16* __restrict__ output,
+        int32_t chunk_rows,
+        int64_t vocab_size,
+        int32_t local_vecs,
+        int32_t full_vecs,
+        int32_t hidden,
+        float eps,
+        int32_t rank) {
+  __shared__ float emb_warp_sums[32];
+  __shared__ float hid_warp_sums[32];
+  uint4* local_staging = static_cast<uint4*>(staging.pointers[rank]);
+  for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
+    const int64_t tok = static_cast<int64_t>(ids[r]);
+    if (tok < 0 || tok >= vocab_size) {
+      __trap();
+    }
+    const uint4* w_row = weight + tok * local_vecs;
+    for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {
+      local_staging[static_cast<int64_t>(r) * local_vecs + c] = w_row[c];
+    }
+  }
+  __musa_barrier_slc();
+  __syncthreads_lm();
+  if (threadIdx.x == 0) {
+    __threadfence_system_noflush();
+  }
+  mid_barrier<Ranks>(signals, self, rank);
+  const auto* buf0 = static_cast<const Packet*>(staging.pointers[0]);
+  const auto* buf1 = static_cast<const Packet*>(staging.pointers[1]);
+  const auto* hid_p = reinterpret_cast<const Packet*>(carried_hidden);
+  const auto* eg_ptr = reinterpret_cast<const Packet*>(emb_gamma);
+  const auto* hg_ptr = reinterpret_cast<const Packet*>(hid_gamma);
+  auto* out_p = reinterpret_cast<Packet*>(output);
+  for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
+    const int64_t stg_base = static_cast<int64_t>(r) * local_vecs;
+    const int64_t hid_base = static_cast<int64_t>(r) * full_vecs;
+    const int64_t out_base = static_cast<int64_t>(r) * (full_vecs * 2);
+    float emb_sq = 0.0f;
+    float hid_sq = 0.0f;
+    Packet e_reg;
+    Packet h_reg;
+    const int32_t tid = threadIdx.x;
+    if (tid < full_vecs) {
+      const bool from_r1 = tid >= local_vecs;
+      const int32_t col = from_r1 ? (tid - local_vecs) : tid;
+      e_reg = from_r1 ? buf1[stg_base + col] : buf0[stg_base + col];
+      h_reg = hid_p[hid_base + tid];
+#pragma unroll
+      for (int32_t e = 0; e < kPack; ++e) {
+        const float ev = __bfloat162float(e_reg.values[e]);
+        const float hv = __bfloat162float(h_reg.values[e]);
+        emb_sq += ev * ev;
+        hid_sq += hv * hv;
+      }
+    }
+    emb_sq = block_sum(emb_sq, emb_warp_sums);
+    hid_sq = block_sum(hid_sq, hid_warp_sums);
+    const float inv_h = 1.0f / static_cast<float>(hidden);
+    const float emb_inv = fast_rsqrt(emb_sq * inv_h + eps);
+    const float hid_inv = fast_rsqrt(hid_sq * inv_h + eps);
+    if (tid < full_vecs) {
+      const Packet eg = eg_ptr[tid];
+      const Packet hg = hg_ptr[tid];
+      Packet eo;
+      Packet ho;
+#pragma unroll
+      for (int32_t e = 0; e < kPack; ++e) {
+        eo.values[e] =
+            __float2bfloat16(__bfloat162float(e_reg.values[e]) * emb_inv *
+                             (__bfloat162float(eg.values[e]) + 1.0f));
+        ho.values[e] =
+            __float2bfloat16(__bfloat162float(h_reg.values[e]) * hid_inv *
+                             (__bfloat162float(hg.values[e]) + 1.0f));
+      }
+      out_p[out_base + tid] = eo;
+      out_p[out_base + full_vecs + tid] = ho;
+    }
+    block_sync();
+  }
+  barrier<Ranks, false>(signals, self, rank);
+}
+
+void load_ipc_broadcast_tables(const torch::Tensor& buffer_ptrs_cpu,
+                               const torch::Tensor& signal_ptrs_cpu,
+                               int64_t world_size,
+                               BroadcastBufs& staging,
+                               RankSignals& signals) {
+  check_cpu_pointer_table(buffer_ptrs_cpu);
+  check_cpu_pointer_table(signal_ptrs_cpu);
+  const int64_t* b_ptrs = buffer_ptrs_cpu.data_ptr<int64_t>();
+  const int64_t* s_ptrs = signal_ptrs_cpu.data_ptr<int64_t>();
+  for (int32_t peer = 0; peer < world_size; ++peer) {
+    CHECK(b_ptrs[peer] != 0 && b_ptrs[peer] % alignof(uint4) == 0);
+    CHECK(s_ptrs[peer] != 0 && s_ptrs[peer] % alignof(Signal) == 0);
+    staging.pointers[peer] = reinterpret_cast<void*>(b_ptrs[peer]);
+    signals.pointers[peer] = reinterpret_cast<Signal*>(s_ptrs[peer]);
+  }
+}
+
+}  // namespace
+
+void tp_ipc_embed_all_gather(const torch::Tensor& buffer_ptrs_cpu,
+                             const torch::Tensor& signal_ptrs_cpu,
+                             const torch::Tensor& input_ids,
+                             const torch::Tensor& weight,
+                             torch::Tensor& output,
+                             int64_t rank,
+                             int64_t world_size,
+                             int64_t max_chunk_bytes) {
+  CHECK_EQ(world_size, 2);
+  CHECK(rank >= 0 && rank < world_size);
+  CHECK(input_ids.device().type() == torch::kPrivateUse1 &&
+        input_ids.dim() == 1 && input_ids.is_contiguous());
+  CHECK(input_ids.scalar_type() == torch::kInt32 ||
+        input_ids.scalar_type() == torch::kInt64);
+  CHECK(weight.device() == input_ids.device() && weight.dim() == 2 &&
+        weight.is_contiguous() && weight.scalar_type() == torch::kBFloat16);
+  CHECK(output.device() == input_ids.device() && output.dim() == 2 &&
+        output.is_contiguous() && output.scalar_type() == torch::kBFloat16);
+  const int64_t rows = input_ids.size(0);
+  const int64_t local_hidden = weight.size(1);
+  CHECK_EQ(output.size(0), rows);
+  CHECK_EQ(output.size(1), local_hidden * world_size);
+  if (rows == 0) {
+    return;
+  }
+  const int64_t local_row_bytes = local_hidden * 2;
+  CHECK_EQ(local_row_bytes % 16, 0);
+  CHECK_LE(local_row_bytes, max_chunk_bytes);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16, 0);
+  BroadcastBufs staging{};
+  RankSignals signals{};
+  load_ipc_broadcast_tables(
+      buffer_ptrs_cpu, signal_ptrs_cpu, world_size, staging, signals);
+  const int32_t local_vecs = static_cast<int32_t>(local_row_bytes / 16);
+  const int64_t max_chunk_rows =
+      std::max<int64_t>(1, max_chunk_bytes / local_row_bytes);
+  constexpr int32_t kGatherBlocks = 60;
+  const c10::cuda::CUDAGuard guard(input_ids.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  for (int64_t r0 = 0; r0 < rows; r0 += max_chunk_rows) {
+    const int32_t chunk_rows =
+        static_cast<int32_t>(std::min(rows - r0, max_chunk_rows));
+    const int32_t blocks = std::min<int32_t>(kGatherBlocks, chunk_rows);
+    uint4* out_ptr =
+        reinterpret_cast<uint4*>(output.data_ptr()) + r0 * (local_vecs * 2);
+    if (input_ids.scalar_type() == torch::kInt32) {
+      ipc_embed_all_gather_kernel<int32_t, 2><<<blocks, 256, 0, stream>>>(
+          staging,
+          signals,
+          signals.pointers[rank],
+          input_ids.data_ptr<int32_t>() + r0,
+          reinterpret_cast<const uint4*>(weight.data_ptr()),
+          out_ptr,
+          chunk_rows,
+          weight.size(0),
+          local_vecs,
+          static_cast<int32_t>(rank));
+    } else {
+      ipc_embed_all_gather_kernel<int64_t, 2><<<blocks, 256, 0, stream>>>(
+          staging,
+          signals,
+          signals.pointers[rank],
+          input_ids.data_ptr<int64_t>() + r0,
+          reinterpret_cast<const uint4*>(weight.data_ptr()),
+          out_ptr,
+          chunk_rows,
+          weight.size(0),
+          local_vecs,
+          static_cast<int32_t>(rank));
+    }
+  }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+void tp_ipc_embed_all_gather_gemma_rmsnorm(const torch::Tensor& buffer_ptrs_cpu,
+                                           const torch::Tensor& signal_ptrs_cpu,
+                                           const torch::Tensor& input_ids,
+                                           const torch::Tensor& weight,
+                                           const torch::Tensor& norm_weight,
+                                           double eps,
+                                           torch::Tensor& normed_out,
+                                           torch::Tensor& residual_out,
+                                           int64_t rank,
+                                           int64_t world_size,
+                                           int64_t max_chunk_bytes) {
+  CHECK_EQ(world_size, 2);
+  CHECK(rank >= 0 && rank < world_size);
+  CHECK(input_ids.device().type() == torch::kPrivateUse1 &&
+        input_ids.dim() == 1 && input_ids.is_contiguous());
+  CHECK(input_ids.scalar_type() == torch::kInt32 ||
+        input_ids.scalar_type() == torch::kInt64);
+  CHECK(weight.device() == input_ids.device() && weight.dim() == 2 &&
+        weight.is_contiguous() && weight.scalar_type() == torch::kBFloat16);
+  CHECK(norm_weight.device() == input_ids.device() && norm_weight.dim() == 1 &&
+        norm_weight.is_contiguous() &&
+        norm_weight.scalar_type() == torch::kBFloat16);
+  const int64_t rows = input_ids.size(0);
+  const int64_t local_hidden = weight.size(1);
+  const int64_t hidden = local_hidden * world_size;
+  CHECK_EQ(norm_weight.size(0), hidden);
+  CHECK(normed_out.device() == input_ids.device() &&
+        normed_out.is_contiguous() &&
+        normed_out.scalar_type() == torch::kBFloat16 &&
+        normed_out.size(0) == rows && normed_out.size(1) == hidden);
+  CHECK(residual_out.device() == input_ids.device() &&
+        residual_out.is_contiguous() &&
+        residual_out.scalar_type() == torch::kBFloat16 &&
+        residual_out.size(0) == rows && residual_out.size(1) == hidden);
+  if (rows == 0) {
+    return;
+  }
+  const int64_t local_row_bytes = local_hidden * 2;
+  const int32_t full_vecs = static_cast<int32_t>(hidden / kPack);
+  CHECK_EQ(local_row_bytes % 16, 0);
+  CHECK_LE(local_row_bytes, max_chunk_bytes);
+  CHECK_LE(full_vecs, 1024);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(norm_weight.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(normed_out.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(residual_out.data_ptr()) % 16, 0);
+  BroadcastBufs staging{};
+  RankSignals signals{};
+  load_ipc_broadcast_tables(
+      buffer_ptrs_cpu, signal_ptrs_cpu, world_size, staging, signals);
+  const int32_t local_vecs = static_cast<int32_t>(local_row_bytes / 16);
+  const int32_t threads = std::max<int32_t>(64, ((full_vecs + 31) / 32) * 32);
+  const int64_t max_chunk_rows =
+      std::max<int64_t>(1, max_chunk_bytes / local_row_bytes);
+  constexpr int32_t kGatherBlocks = 60;
+  const c10::cuda::CUDAGuard guard(input_ids.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  for (int64_t r0 = 0; r0 < rows; r0 += max_chunk_rows) {
+    const int32_t chunk_rows =
+        static_cast<int32_t>(std::min(rows - r0, max_chunk_rows));
+    const int32_t blocks = std::min<int32_t>(kGatherBlocks, chunk_rows);
+    auto* norm_ptr =
+        reinterpret_cast<__mt_bfloat16*>(normed_out.data_ptr()) + r0 * hidden;
+    auto* res_ptr =
+        reinterpret_cast<__mt_bfloat16*>(residual_out.data_ptr()) + r0 * hidden;
+    if (input_ids.scalar_type() == torch::kInt32) {
+      ipc_embed_all_gather_gemma_rmsnorm_kernel<int32_t, 2>
+          <<<blocks, threads, 0, stream>>>(
+              staging,
+              signals,
+              signals.pointers[rank],
+              input_ids.data_ptr<int32_t>() + r0,
+              reinterpret_cast<const uint4*>(weight.data_ptr()),
+              reinterpret_cast<const __mt_bfloat16*>(norm_weight.data_ptr()),
+              norm_ptr,
+              res_ptr,
+              chunk_rows,
+              weight.size(0),
+              local_vecs,
+              full_vecs,
+              static_cast<int32_t>(hidden),
+              static_cast<float>(eps),
+              static_cast<int32_t>(rank));
+    } else {
+      ipc_embed_all_gather_gemma_rmsnorm_kernel<int64_t, 2>
+          <<<blocks, threads, 0, stream>>>(
+              staging,
+              signals,
+              signals.pointers[rank],
+              input_ids.data_ptr<int64_t>() + r0,
+              reinterpret_cast<const uint4*>(weight.data_ptr()),
+              reinterpret_cast<const __mt_bfloat16*>(norm_weight.data_ptr()),
+              norm_ptr,
+              res_ptr,
+              chunk_rows,
+              weight.size(0),
+              local_vecs,
+              full_vecs,
+              static_cast<int32_t>(hidden),
+              static_cast<float>(eps),
+              static_cast<int32_t>(rank));
+    }
+  }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+void tp_ipc_embed_all_gather_dual_gemma_rmsnorm_concat(
+    const torch::Tensor& buffer_ptrs_cpu,
+    const torch::Tensor& signal_ptrs_cpu,
+    const torch::Tensor& input_ids,
+    const torch::Tensor& weight,
+    const torch::Tensor& carried_hidden,
+    const torch::Tensor& emb_norm_weight,
+    const torch::Tensor& hid_norm_weight,
+    double eps,
+    torch::Tensor& output,
+    int64_t rank,
+    int64_t world_size,
+    int64_t max_chunk_bytes) {
+  CHECK_EQ(world_size, 2);
+  CHECK(rank >= 0 && rank < world_size);
+  CHECK(input_ids.device().type() == torch::kPrivateUse1 &&
+        input_ids.dim() == 1 && input_ids.is_contiguous());
+  CHECK(input_ids.scalar_type() == torch::kInt32 ||
+        input_ids.scalar_type() == torch::kInt64);
+  CHECK(weight.device() == input_ids.device() && weight.dim() == 2 &&
+        weight.is_contiguous() && weight.scalar_type() == torch::kBFloat16);
+  CHECK(carried_hidden.device() == input_ids.device() &&
+        carried_hidden.dim() == 2 && carried_hidden.is_contiguous() &&
+        carried_hidden.scalar_type() == torch::kBFloat16);
+  CHECK(emb_norm_weight.device() == input_ids.device() &&
+        emb_norm_weight.is_contiguous() &&
+        emb_norm_weight.scalar_type() == torch::kBFloat16);
+  CHECK(hid_norm_weight.device() == input_ids.device() &&
+        hid_norm_weight.is_contiguous() &&
+        hid_norm_weight.scalar_type() == torch::kBFloat16);
+  const int64_t rows = input_ids.size(0);
+  const int64_t local_hidden = weight.size(1);
+  const int64_t hidden = local_hidden * world_size;
+  CHECK_EQ(carried_hidden.size(0), rows);
+  CHECK_EQ(carried_hidden.size(1), hidden);
+  CHECK_EQ(emb_norm_weight.numel(), hidden);
+  CHECK_EQ(hid_norm_weight.numel(), hidden);
+  CHECK(output.device() == input_ids.device() && output.dim() == 2 &&
+        output.is_contiguous() && output.scalar_type() == torch::kBFloat16 &&
+        output.size(0) == rows && output.size(1) == hidden * 2);
+  if (rows == 0) {
+    return;
+  }
+  const int64_t local_row_bytes = local_hidden * 2;
+  const int32_t full_vecs = static_cast<int32_t>(hidden / kPack);
+  CHECK_EQ(local_row_bytes % 16, 0);
+  CHECK_LE(local_row_bytes, max_chunk_bytes);
+  CHECK_LE(full_vecs, 1024);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(carried_hidden.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(emb_norm_weight.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(hid_norm_weight.data_ptr()) % 16, 0);
+  CHECK_EQ(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16, 0);
+  BroadcastBufs staging{};
+  RankSignals signals{};
+  load_ipc_broadcast_tables(
+      buffer_ptrs_cpu, signal_ptrs_cpu, world_size, staging, signals);
+  const int32_t local_vecs = static_cast<int32_t>(local_row_bytes / 16);
+  const int32_t threads = std::max<int32_t>(64, ((full_vecs + 31) / 32) * 32);
+  const int64_t max_chunk_rows =
+      std::max<int64_t>(1, max_chunk_bytes / local_row_bytes);
+  constexpr int32_t kGatherBlocks = 60;
+  const c10::cuda::CUDAGuard guard(input_ids.device());
+  const musaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  for (int64_t r0 = 0; r0 < rows; r0 += max_chunk_rows) {
+    const int32_t chunk_rows =
+        static_cast<int32_t>(std::min(rows - r0, max_chunk_rows));
+    const int32_t blocks = std::min<int32_t>(kGatherBlocks, chunk_rows);
+    const auto* hid_ptr =
+        reinterpret_cast<const __mt_bfloat16*>(carried_hidden.data_ptr()) +
+        r0 * hidden;
+    auto* out_ptr =
+        reinterpret_cast<__mt_bfloat16*>(output.data_ptr()) + r0 * (hidden * 2);
+    if (input_ids.scalar_type() == torch::kInt32) {
+      ipc_embed_all_gather_dual_gemma_rmsnorm_concat_kernel<int32_t, 2>
+          <<<blocks, threads, 0, stream>>>(
+              staging,
+              signals,
+              signals.pointers[rank],
+              input_ids.data_ptr<int32_t>() + r0,
+              reinterpret_cast<const uint4*>(weight.data_ptr()),
+              hid_ptr,
+              reinterpret_cast<const __mt_bfloat16*>(
+                  emb_norm_weight.data_ptr()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  hid_norm_weight.data_ptr()),
+              out_ptr,
+              chunk_rows,
+              weight.size(0),
+              local_vecs,
+              full_vecs,
+              static_cast<int32_t>(hidden),
+              static_cast<float>(eps),
+              static_cast<int32_t>(rank));
+    } else {
+      ipc_embed_all_gather_dual_gemma_rmsnorm_concat_kernel<int64_t, 2>
+          <<<blocks, threads, 0, stream>>>(
+              staging,
+              signals,
+              signals.pointers[rank],
+              input_ids.data_ptr<int64_t>() + r0,
+              reinterpret_cast<const uint4*>(weight.data_ptr()),
+              hid_ptr,
+              reinterpret_cast<const __mt_bfloat16*>(
+                  emb_norm_weight.data_ptr()),
+              reinterpret_cast<const __mt_bfloat16*>(
+                  hid_norm_weight.data_ptr()),
+              out_ptr,
+              chunk_rows,
+              weight.size(0),
+              local_vecs,
+              full_vecs,
+              static_cast<int32_t>(hidden),
+              static_cast<float>(eps),
+              static_cast<int32_t>(rank));
+    }
+  }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
 void tp_ipc_argmax_reduce(const torch::Tensor& buf_pointers,
                           const torch::Tensor& signal_pointers,
                           const torch::Tensor& local_values,

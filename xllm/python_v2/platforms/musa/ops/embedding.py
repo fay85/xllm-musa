@@ -48,6 +48,13 @@ class HiddenParallelEmbedding(nn.Module):
         )
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.tp_size == 2 and input_ids.device.type == "musa" and input_ids.ndim == 1:
+            group = distributed.tp_group(input_ids.device)
+            communicator, _ = distributed._ipc_tp_reducer(input_ids.device, group)
+            if communicator is not None and hasattr(communicator, "ipc_embed_all_gather"):
+                gathered = communicator.ipc_embed_all_gather(input_ids, self.weight)
+                if gathered is not None:
+                    return gathered
         out = torch.nn.functional.embedding(input_ids, self.weight)
         if self.tp_size > 1:
             out = distributed.tp_all_gather(out, dim=-1, world_size=self.tp_size)

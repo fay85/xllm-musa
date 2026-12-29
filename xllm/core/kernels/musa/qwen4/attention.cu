@@ -112,4 +112,253 @@ torch::Tensor qwen4_mul_sigmoid_gate(const torch::Tensor& output,
   return out;
 }
 
+namespace {
+
+template <typename PosT, typename SelectedT, typename LenT>
+__global__ void __launch_bounds__(256) mtp_prepare_draft_step_metadata_kernel(
+    const PosT* __restrict__ positions,
+    int64_t pos_row_stride,
+    int64_t pos_col_stride,
+    int32_t pos_rows,
+    int64_t pos_cols,
+    const int32_t* __restrict__ block_table,
+    int64_t bt_row_stride,
+    int64_t bt_rows,
+    int32_t max_blocks,
+    const SelectedT* __restrict__ selected_rows,
+    const LenT* __restrict__ lengths,
+    int64_t len_step_stride,
+    int64_t len_req_stride,
+    int32_t steps,
+    int32_t batch,
+    int32_t page_size,
+    PosT* __restrict__ step_positions,
+    int32_t* __restrict__ table_out,
+    int32_t* __restrict__ slots_out,
+    int32_t* __restrict__ cu_seqlens_out) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  for (int32_t i = tid; i <= batch; i += blockDim.x) {
+    cu_seqlens_out[i] = i;
+  }
+  const int32_t total_bt = batch * max_blocks;
+  for (int32_t idx = tid; idx < total_bt; idx += blockDim.x) {
+    const int32_t b = idx / max_blocks;
+    const int32_t blk = idx - b * max_blocks;
+    const int64_t raw_sel = static_cast<int64_t>(selected_rows[b]);
+    if (raw_sel >= bt_rows) {
+      __trap();
+    }
+    const int64_t sel = raw_sel < 0 ? 0 : raw_sel;
+    table_out[idx] = block_table[sel * bt_row_stride + blk];
+  }
+  const int32_t total_sb = steps * batch;
+  const int64_t max_valid_len =
+      static_cast<int64_t>(max_blocks) * static_cast<int64_t>(page_size);
+  for (int32_t idx = tid; idx < total_sb; idx += blockDim.x) {
+    const int32_t s = idx / batch;
+    const int32_t b = idx - s * batch;
+    const int64_t raw_sel = static_cast<int64_t>(selected_rows[b]);
+    if (raw_sel >= pos_cols) {
+      __trap();
+    }
+    const int64_t sel = raw_sel < 0 ? 0 : raw_sel;
+    for (int32_t pr = 0; pr < pos_rows; ++pr) {
+      const PosT base_pos =
+          positions[static_cast<int64_t>(pr) * pos_row_stride +
+                    sel * pos_col_stride];
+      step_positions[(static_cast<int64_t>(s) * pos_rows + pr) * batch + b] =
+          base_pos + static_cast<PosT>(s + 1);
+    }
+    if (raw_sel < 0) {
+      slots_out[idx] = -1;
+    } else {
+      if (raw_sel >= bt_rows) {
+        __trap();
+      }
+      const int64_t len = static_cast<int64_t>(
+          lengths[static_cast<int64_t>(s) * len_step_stride +
+                  static_cast<int64_t>(b) * len_req_stride]);
+      if (len < 1 || len > max_valid_len) {
+        __trap();
+      }
+      const int64_t cache_pos = len - 1;
+      const int64_t page_idx = cache_pos / page_size;
+      const int64_t page_off = cache_pos - page_idx * page_size;
+      const int32_t block_id = block_table[sel * bt_row_stride + page_idx];
+      slots_out[idx] = block_id * page_size + static_cast<int32_t>(page_off);
+    }
+  }
+}
+
+template <typename PosT, typename SelectedT>
+void launch_mtp_prepare_meta(const torch::Tensor& positions,
+                             const torch::Tensor& block_table,
+                             const torch::Tensor& selected_rows,
+                             const torch::Tensor& lengths,
+                             int32_t page_size,
+                             torch::Tensor& step_positions,
+                             torch::Tensor& table_out,
+                             torch::Tensor& slots_out,
+                             torch::Tensor& cu_seqlens_out,
+                             musaStream_t stream) {
+  const int32_t pos_rows =
+      positions.dim() == 2 ? static_cast<int32_t>(positions.size(0)) : 1;
+  const int64_t pos_cols = static_cast<int64_t>(positions.size(-1));
+  const int64_t pos_row_stride = positions.dim() == 2 ? positions.stride(0) : 0;
+  const int64_t pos_col_stride =
+      positions.dim() == 2 ? positions.stride(1) : positions.stride(0);
+  const int32_t steps = static_cast<int32_t>(lengths.size(0));
+  const int32_t batch = static_cast<int32_t>(selected_rows.size(0));
+  const int64_t bt_rows = static_cast<int64_t>(block_table.size(0));
+  const int32_t max_blocks = static_cast<int32_t>(block_table.size(1));
+  if (lengths.scalar_type() == torch::kInt32) {
+    mtp_prepare_draft_step_metadata_kernel<PosT, SelectedT, int32_t>
+        <<<1, 256, 0, stream>>>(positions.data_ptr<PosT>(),
+                                pos_row_stride,
+                                pos_col_stride,
+                                pos_rows,
+                                pos_cols,
+                                block_table.data_ptr<int32_t>(),
+                                block_table.stride(0),
+                                bt_rows,
+                                max_blocks,
+                                selected_rows.data_ptr<SelectedT>(),
+                                lengths.data_ptr<int32_t>(),
+                                lengths.stride(0),
+                                lengths.stride(1),
+                                steps,
+                                batch,
+                                page_size,
+                                step_positions.data_ptr<PosT>(),
+                                table_out.data_ptr<int32_t>(),
+                                slots_out.data_ptr<int32_t>(),
+                                cu_seqlens_out.data_ptr<int32_t>());
+  } else {
+    mtp_prepare_draft_step_metadata_kernel<PosT, SelectedT, int64_t>
+        <<<1, 256, 0, stream>>>(positions.data_ptr<PosT>(),
+                                pos_row_stride,
+                                pos_col_stride,
+                                pos_rows,
+                                pos_cols,
+                                block_table.data_ptr<int32_t>(),
+                                block_table.stride(0),
+                                bt_rows,
+                                max_blocks,
+                                selected_rows.data_ptr<SelectedT>(),
+                                lengths.data_ptr<int64_t>(),
+                                lengths.stride(0),
+                                lengths.stride(1),
+                                steps,
+                                batch,
+                                page_size,
+                                step_positions.data_ptr<PosT>(),
+                                table_out.data_ptr<int32_t>(),
+                                slots_out.data_ptr<int32_t>(),
+                                cu_seqlens_out.data_ptr<int32_t>());
+  }
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+mtp_prepare_draft_step_metadata(const torch::Tensor& positions,
+                                const torch::Tensor& block_table,
+                                const torch::Tensor& selected_rows,
+                                const torch::Tensor& lengths,
+                                int64_t page_size) {
+  CHECK(positions.dim() == 1 ||
+        (positions.dim() == 2 && positions.size(0) == 3));
+  CHECK(positions.scalar_type() == torch::kInt32 ||
+        positions.scalar_type() == torch::kInt64);
+  CHECK(block_table.dim() == 2 && block_table.scalar_type() == torch::kInt32 &&
+        block_table.stride(1) == 1);
+  CHECK(selected_rows.dim() == 1 &&
+        (selected_rows.scalar_type() == torch::kInt32 ||
+         selected_rows.scalar_type() == torch::kInt64));
+  CHECK(lengths.dim() == 2 && (lengths.scalar_type() == torch::kInt32 ||
+                               lengths.scalar_type() == torch::kInt64));
+  TORCH_CHECK(positions.device().is_privateuseone(),
+              "mtp_prepare_draft_step_metadata requires MUSA tensors");
+  TORCH_CHECK(
+      block_table.device() == positions.device() &&
+          selected_rows.device() == positions.device() &&
+          lengths.device() == positions.device(),
+      "mtp_prepare_draft_step_metadata inputs must be on the same MUSA device");
+  CHECK_EQ(lengths.size(1), selected_rows.size(0));
+  CHECK_GT(page_size, 0);
+  const int64_t steps = lengths.size(0);
+  const int64_t batch = selected_rows.size(0);
+  const int64_t max_blocks = block_table.size(1);
+  if (batch > 0) {
+    TORCH_CHECK(positions.size(-1) > 0,
+                "mtp_prepare_draft_step_metadata requires non-empty positions");
+    TORCH_CHECK(
+        block_table.size(0) > 0,
+        "mtp_prepare_draft_step_metadata requires non-empty block_table");
+  }
+  auto sel_c = selected_rows.is_contiguous() ? selected_rows
+                                             : selected_rows.contiguous();
+  auto step_positions =
+      positions.dim() == 2
+          ? torch::empty({steps, positions.size(0), batch}, positions.options())
+          : torch::empty({steps, batch}, positions.options());
+  auto table_out = torch::empty({batch, max_blocks}, block_table.options());
+  auto slots_out =
+      torch::empty({steps, batch}, block_table.options().dtype(torch::kInt32));
+  auto cu_seqlens_out =
+      torch::empty({batch + 1}, block_table.options().dtype(torch::kInt32));
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(positions));
+  const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
+  if (positions.scalar_type() == torch::kInt64 &&
+      sel_c.scalar_type() == torch::kInt64) {
+    launch_mtp_prepare_meta<int64_t, int64_t>(positions,
+                                              block_table,
+                                              sel_c,
+                                              lengths,
+                                              static_cast<int32_t>(page_size),
+                                              step_positions,
+                                              table_out,
+                                              slots_out,
+                                              cu_seqlens_out,
+                                              stream);
+  } else if (positions.scalar_type() == torch::kInt64 &&
+             sel_c.scalar_type() == torch::kInt32) {
+    launch_mtp_prepare_meta<int64_t, int32_t>(positions,
+                                              block_table,
+                                              sel_c,
+                                              lengths,
+                                              static_cast<int32_t>(page_size),
+                                              step_positions,
+                                              table_out,
+                                              slots_out,
+                                              cu_seqlens_out,
+                                              stream);
+  } else if (positions.scalar_type() == torch::kInt32 &&
+             sel_c.scalar_type() == torch::kInt64) {
+    launch_mtp_prepare_meta<int32_t, int64_t>(positions,
+                                              block_table,
+                                              sel_c,
+                                              lengths,
+                                              static_cast<int32_t>(page_size),
+                                              step_positions,
+                                              table_out,
+                                              slots_out,
+                                              cu_seqlens_out,
+                                              stream);
+  } else {
+    launch_mtp_prepare_meta<int32_t, int32_t>(positions,
+                                              block_table,
+                                              sel_c,
+                                              lengths,
+                                              static_cast<int32_t>(page_size),
+                                              step_positions,
+                                              table_out,
+                                              slots_out,
+                                              cu_seqlens_out,
+                                              stream);
+  }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+  return {step_positions, table_out, slots_out, cu_seqlens_out};
+}
+
 }  // namespace xllm::kernel::musa

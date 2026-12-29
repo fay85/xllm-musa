@@ -390,19 +390,43 @@ def test_select_hidden_rows_validates_indices_and_blocks_sharded_fallback() -> N
 
 def _make_stub_target_and_draft(cp_rank: int, hidden_size: int = 8) -> tuple[Qwen3_5ForCausalLM, Qwen3_5MtpModel]:
     cfg = SimpleNamespace(
+        tp_size=1,
         cp_size=2,
         cp_rank=cp_rank,
         instance_role="PREFILL",
         enable_prefix_cache=True,
         rope_scaling_mrope_section=(),
     )
+
+    def _target_run_layers(
+        h: torch.Tensor,
+        p: torch.Tensor,
+        *,
+        initial_residual: torch.Tensor | None = None,
+        first_layer_prenormed: bool = False,
+    ) -> tuple[torch.Tensor, None]:
+        assert initial_residual is None
+        assert first_layer_prenormed is False
+        return h + p.unsqueeze(-1).float() * 0.01, None
+
+    def _draft_run_layers(
+        h: torch.Tensor,
+        _p: torch.Tensor,
+        *,
+        initial_residual: torch.Tensor | None = None,
+        first_layer_prenormed: bool = False,
+    ) -> tuple[torch.Tensor, None]:
+        assert initial_residual is None
+        assert first_layer_prenormed is False
+        return h, None
+
     target = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
     nn.Module.__init__(target)
     t_inner = Qwen3_5Model.__new__(Qwen3_5Model)
     nn.Module.__init__(t_inner)
     t_inner.cfg = cfg
     t_inner.embed_tokens = lambda ids: torch.stack([ids.float() + 1.0] * hidden_size, dim=-1)  # type: ignore[method-assign]
-    t_inner._run_layers = lambda h, p: (h + p.unsqueeze(-1).float() * 0.01, None)  # type: ignore[method-assign]
+    t_inner._run_layers = _target_run_layers  # type: ignore[method-assign]
     target.model = t_inner
 
     draft = Qwen3_5MtpModel.__new__(Qwen3_5MtpModel)
@@ -411,8 +435,12 @@ def _make_stub_target_and_draft(cp_rank: int, hidden_size: int = 8) -> tuple[Qwe
     draft.embed_tokens = lambda ids: torch.stack([ids.float() + 2.0] * hidden_size, dim=-1)  # type: ignore[method-assign]
     draft.pre_fc_norm_embedding = nn.Identity()
     draft.pre_fc_norm_hidden = nn.Identity()
-    draft.fc = lambda x: x[..., :hidden_size] + x[..., hidden_size:]  # type: ignore[method-assign]
-    draft._run_layers = lambda h, _p: (h, None)  # type: ignore[method-assign]
+    fc = nn.Linear(2 * hidden_size, hidden_size, bias=False)
+    with torch.no_grad():
+        eye = torch.eye(hidden_size, dtype=fc.weight.dtype)
+        fc.weight.copy_(torch.cat((eye, eye), dim=1))
+    draft.fc = fc
+    draft._run_layers = _draft_run_layers  # type: ignore[method-assign]
     return target, draft
 
 

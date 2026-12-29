@@ -110,6 +110,15 @@ def precompile_gdn_recurrence(
         if fused_verify:
             gdn_verify_norm_fp8._verify_norm_fp8_kernel()
             gdn_state._publish_verify_checkpoints_kernel(heads * key_dim * value_dim, width)
+        if verify and width == 4 and (key_heads, heads) == (8, 24) and key_dim == value_dim == 128:
+            from . import gdn_mtp_ckpt_fused
+
+            gdn_mtp_ckpt_fused.gdn_mtp_ckpt_tilev_kernel(width, key_heads, heads, 32)
+            gdn_mtp_ckpt_fused.gdn_mtp_ckpt_tilev_kernel(width, key_heads, heads, 64)
+            if cfg.weight_quant_method == "fp8":
+                gdn_mtp_ckpt_fused.gdn_mtp_ckpt_norm_fp8_kernel(width, key_heads, heads)
+            else:
+                gdn_mtp_ckpt_fused.gdn_mtp_ckpt_norm_bf16_kernel(width, key_heads, heads)
         for tile, rows, disable_promotion in sorted(variants):
             gdn_mtp._get_mtp_fp32_vk_smem_kernel(
                 cache_intermediate_states=verify,

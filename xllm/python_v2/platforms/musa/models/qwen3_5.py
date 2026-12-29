@@ -309,8 +309,8 @@ class Qwen3_5MLP(nn.Module):
         hidden, intermediate, tp = cfg.hidden_size, cfg.intermediate_size, cfg.tp_size
         self.tp_size = tp
         local = intermediate // tp
-        self.gate_up_proj = ColumnParallelLinear(hidden, 2 * local, tp, dtype=dtype, device=device)
-        self.down_proj = RowParallelLinear(local, hidden, tp, dtype=dtype, device=device)
+        self.gate_up_proj = ColumnParallelLinear(hidden, 2 * local, tp, dtype=dtype, device=device, avoid_m1_gemv=True)
+        self.down_proj = RowParallelLinear(local, hidden, tp, dtype=dtype, device=device, avoid_m1_gemv=True)
         if cfg.weight_quant_method == "fp8":
             reserve_fp8_weight_storage(self.gate_up_proj)
             reserve_fp8_weight_storage(self.down_proj)
@@ -359,6 +359,7 @@ class Qwen3_5Attention(nn.Module):
             bias=cfg.attention_bias,
             dtype=dtype,
             device=device,
+            avoid_m1_gemv=True,
         )
         self.o_proj = self.output_projection(
             self.q_size, cfg.hidden_size, cfg.tp_size, bias=cfg.attention_bias, dtype=dtype, device=device
@@ -625,10 +626,22 @@ class Qwen3_5Attention(nn.Module):
             ):
                 out_q, out_s = torch.ops.xllm_ops.fused_mul_sigmoid_gate_quant_fp8(attn_output, gate)
                 return self.o_proj.forward_quantized(out_q, out_s, output=output)
-            gated = attn_output.view(-1, self.num_heads, self.head_dim) * torch.sigmoid(
-                gate.view(-1, self.num_heads, self.head_dim)
-            )
-            attn_output = gated.reshape(-1, self.q_size)
+            if (
+                attn_output.device.type == "musa"
+                and attn_output.dtype == torch.bfloat16
+                and gate.dtype == torch.bfloat16
+                and self.head_dim % 8 == 0
+                and hasattr(torch.ops.xllm_ops, "qwen4_mul_sigmoid_gate")
+            ):
+                attn_output = torch.ops.xllm_ops.qwen4_mul_sigmoid_gate(
+                    attn_output.view(-1, self.num_heads, self.head_dim),
+                    gate.view(-1, self.num_heads, self.head_dim),
+                )
+            else:
+                gated = attn_output.view(-1, self.num_heads, self.head_dim) * torch.sigmoid(
+                    gate.view(-1, self.num_heads, self.head_dim)
+                )
+                attn_output = gated.reshape(-1, self.q_size)
         return self.o_proj(attn_output, output=output)
 
     def forward(
@@ -743,6 +756,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         input_is_unreduced: bool = False,
         defer_mlp_reduce: bool = False,
         capture_input_residual_out: torch.Tensor | None = None,
+        input_is_prenormed: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, bool]:
         wait_for_layer_load(self.layer_id)
         projection = self.self_attn.qkv_proj if self.layer_type == "full_attention" else self.linear_attn.in_proj
@@ -755,7 +769,9 @@ class Qwen3_5DecoderLayer(nn.Module):
             and hidden.shape[-1] % 128 == 0
         )
         quantized_input = None
-        if input_is_unreduced:
+        if input_is_prenormed:
+            pass
+        elif input_is_unreduced:
             if self._tp_norm is None or residual is None:
                 raise RuntimeError("Deferred TP all-reduce requires active tp_norm and residual")
             norm_in = self.input_layernorm
@@ -975,16 +991,48 @@ class Qwen3_5Model(nn.Module):
                 auxiliary = pcp_exchange.gather_rows(auxiliary)
             return hidden if auxiliary is None else (hidden, auxiliary)
 
-        hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
-        hidden, auxiliary = self._run_layers(hidden, positions)
+        first_residual = None
+        first_layer_prenormed = False
+        if (
+            input_embedding is None
+            and self.cfg.tp_size == 2
+            and self.layers
+            and input_ids.device.type == "musa"
+            and input_ids.ndim == 1
+        ):
+            layer0 = self.layers[0]
+            proj0 = layer0.self_attn.qkv_proj if layer0.layer_type == "full_attention" else layer0.linear_attn.in_proj
+            tp_norm0 = layer0._tp_norm
+            if (
+                tp_norm0 is not None
+                and hasattr(tp_norm0, "ipc_embed_all_gather_gemma_rmsnorm")
+                and not isinstance(proj0, (MusaFP8ColumnParallelLinear, MusaMixedGDNProjection))
+            ):
+                fused = tp_norm0.ipc_embed_all_gather_gemma_rmsnorm(
+                    input_ids,
+                    self.embed_tokens.weight,
+                    layer0.input_layernorm.weight,
+                    layer0.input_layernorm.eps,
+                )
+                if fused is not None:
+                    hidden, first_residual = fused
+                    first_layer_prenormed = True
+        if not first_layer_prenormed:
+            hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
+        hidden, auxiliary = self._run_layers(
+            hidden, positions, initial_residual=first_residual, first_layer_prenormed=first_layer_prenormed
+        )
         return hidden if auxiliary is None else (hidden, auxiliary)
 
     def _run_layers(
         self,
         hidden: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        initial_residual: torch.Tensor | None = None,
+        first_layer_prenormed: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        residual = None
+        residual = initial_residual
         captures = {layer: slot for slot, layer in enumerate(self.cfg.layers_to_capture)}
         auxiliary = hidden.new_empty(hidden.shape[0], hidden.shape[1] * len(captures)) if captures else None
         is_unreduced = False
@@ -1002,6 +1050,7 @@ class Qwen3_5Model(nn.Module):
                 input_is_unreduced=is_unreduced,
                 defer_mlp_reduce=True,
                 capture_input_residual_out=capture_dest,
+                input_is_prenormed=first_layer_prenormed and layer_id == 0,
             )
             record_layer_event(layer_id)
             if auxiliary is not None and layer_id in captures:
@@ -1295,6 +1344,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
             gather_output=True,
             dtype=self.dtype,
             device=self.device,
+            avoid_m1_gemv=True,
         )
         if state_dicts is not None:
             self.load_weights(state_dicts)

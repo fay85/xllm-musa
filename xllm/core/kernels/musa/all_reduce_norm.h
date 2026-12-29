@@ -73,6 +73,41 @@ void tp_ipc_all_gather_last_dim(const torch::Tensor& buffer_ptrs_cpu,
                                 int64_t world_size,
                                 int64_t max_chunk_bytes);
 
+void tp_ipc_embed_all_gather(const torch::Tensor& buffer_ptrs_cpu,
+                             const torch::Tensor& signal_ptrs_cpu,
+                             const torch::Tensor& input_ids,
+                             const torch::Tensor& weight,
+                             torch::Tensor& output,
+                             int64_t rank,
+                             int64_t world_size,
+                             int64_t max_chunk_bytes);
+
+void tp_ipc_embed_all_gather_gemma_rmsnorm(const torch::Tensor& buffer_ptrs_cpu,
+                                           const torch::Tensor& signal_ptrs_cpu,
+                                           const torch::Tensor& input_ids,
+                                           const torch::Tensor& weight,
+                                           const torch::Tensor& norm_weight,
+                                           double eps,
+                                           torch::Tensor& normed_out,
+                                           torch::Tensor& residual_out,
+                                           int64_t rank,
+                                           int64_t world_size,
+                                           int64_t max_chunk_bytes);
+
+void tp_ipc_embed_all_gather_dual_gemma_rmsnorm_concat(
+    const torch::Tensor& buffer_ptrs_cpu,
+    const torch::Tensor& signal_ptrs_cpu,
+    const torch::Tensor& input_ids,
+    const torch::Tensor& weight,
+    const torch::Tensor& carried_hidden,
+    const torch::Tensor& emb_norm_weight,
+    const torch::Tensor& hid_norm_weight,
+    double eps,
+    torch::Tensor& output,
+    int64_t rank,
+    int64_t world_size,
+    int64_t max_chunk_bytes);
+
 void tp_ipc_argmax_reduce(const torch::Tensor& buf_pointers,
                           const torch::Tensor& signal_pointers,
                           const torch::Tensor& local_values,

@@ -67,7 +67,8 @@ void register_gdn_schemas(torch::Library& m) {
   m.def("gdn_gate_projection(Tensor input, Tensor weight) -> Tensor");
   m.def(
       "causal_conv1d_spec_verify(Tensor input, Tensor weight, Tensor(a!) "
-      "state, Tensor state_indices, Tensor num_accepted_tokens) -> Tensor");
+      "state, Tensor state_indices, Tensor num_accepted_tokens, "
+      "Tensor? read_indices=None, Tensor? has_initial_state=None) -> Tensor");
   m.def(
       "causal_conv1d_decode(Tensor x, Tensor(a!) conv_state, Tensor weight, "
       "Tensor state_indices, Tensor query_start_loc) -> "
@@ -86,7 +87,8 @@ void register_gdn_schemas(torch::Library& m) {
       "Tensor(a!) conv_state, Tensor cache_indices, Tensor "
       "num_accepted_tokens, "
       "Tensor(b!) output, Tensor proj_input, Tensor proj_weight, "
-      "Tensor(c!) proj_output) -> ()");
+      "Tensor(c!) proj_output, Tensor? read_indices=None, "
+      "Tensor? has_initial_state=None) -> ()");
 }
 
 void register_gdn_musa(torch::Library& m) {

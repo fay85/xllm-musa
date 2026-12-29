@@ -38,9 +38,18 @@ def causal_conv1d_spec_verify(
     conv_state: torch.Tensor,
     state_indices: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
+    *,
+    read_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.ops.xllm_ops.causal_conv1d_spec_verify(
-        x.transpose(1, 2), weight, conv_state.transpose(1, 2), state_indices, num_accepted_tokens
+        x.transpose(1, 2),
+        weight,
+        conv_state.transpose(1, 2),
+        state_indices,
+        num_accepted_tokens,
+        read_indices,
+        has_initial_state,
     ).transpose(1, 2)
 
 

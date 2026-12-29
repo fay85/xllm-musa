@@ -90,19 +90,32 @@ class RecursiveMtpDraftStage(nn.Module, ABC):
         if draft.num_steps == 1:
             return ModelOutput(draft_proposal=DraftProposal(tokens[:, None]))
         proposals = [tokens]
-        base_positions = positions.index_select(-1, selected)
-        table = metadata.block_table.index_select(0, selected)
         page_size = next(iter(metadata.caches.values()))[0].shape[1]
         lengths = metadata.draft_step_lengths_buffer
         if lengths is None:
             steps = torch.arange(1, draft.num_steps, device=input_ids.device, dtype=metadata.kv_seq_lens.dtype)
             lengths = mtp_step_kv_lengths(metadata.kv_seq_lens, draft.selected_rows, steps[:, None])
-        cache_positions = lengths - 1
-        blocks = table.T.gather(0, (cache_positions // page_size).long())
-        slots = torch.where(draft.selected_rows >= 0, blocks * page_size + cache_positions % page_size, -1).int()
-        cu_seqlens = torch.arange(tokens.numel() + 1, device=input_ids.device, dtype=torch.int32)
+        if (
+            input_ids.device.type == "musa"
+            and metadata.block_table.stride(1) == 1
+            and hasattr(torch.ops.xllm_ops, "mtp_prepare_draft_step_metadata")
+        ):
+            step_positions_all, table, slots, cu_seqlens = torch.ops.xllm_ops.mtp_prepare_draft_step_metadata(
+                positions, metadata.block_table, draft.selected_rows, lengths, page_size
+            )
+            step_positions_list = step_positions_all.unbind()
+        else:
+            base_positions = positions.index_select(-1, selected)
+            table = metadata.block_table.index_select(0, selected)
+            cache_positions = lengths - 1
+            blocks = table.T.gather(0, (cache_positions // page_size).long())
+            slots = torch.where(draft.selected_rows >= 0, blocks * page_size + cache_positions % page_size, -1).int()
+            cu_seqlens = torch.arange(tokens.numel() + 1, device=input_ids.device, dtype=torch.int32)
+            step_positions_list = tuple(base_positions + (index + 1) for index in range(lengths.shape[0]))
         context = get_forward_context()
-        for index, (step_lengths, step_slots) in enumerate(zip(lengths.unbind(), slots.unbind(), strict=True)):
+        for index, (step_lengths, step_slots, step_positions) in enumerate(
+            zip(lengths.unbind(), slots.unbind(), step_positions_list, strict=True)
+        ):
             step_scheduler = metadata.draft_step_schedulers[index] if metadata.draft_step_schedulers else None
             later = replace(
                 metadata,
@@ -121,7 +134,7 @@ class RecursiveMtpDraftStage(nn.Module, ABC):
             with set_forward_context(
                 replace(context, execution_contexts=self._step_contexts(context.execution_contexts, later))
             ):
-                hidden, carried = self._step(tokens, base_positions + (index + 1), carried)
+                hidden, carried = self._step(tokens, step_positions, carried)
             tokens = self._greedy(hidden)
             proposals.append(tokens)
         return ModelOutput(draft_proposal=DraftProposal(torch.stack(proposals, dim=1)))

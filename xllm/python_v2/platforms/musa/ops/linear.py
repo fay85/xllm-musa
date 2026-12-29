@@ -19,6 +19,37 @@ import torch.nn as nn
 
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 
+_M1_GEMV_MIN_WEIGHT_ELEMS = 32 * 1024 * 1024
+
+
+def bf16_linear_avoid_m1_gemv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    weight_is_transposed: bool = False,
+    output: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Avoid slow muDNN batch_gemv on M=1 large BF16 projections by padding to M=2."""
+    if (
+        x.device.type != "musa"
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or x.ndim != 2
+        or x.shape[0] != 1
+        or weight.ndim != 2
+        or weight.shape[0] * weight.shape[1] < _M1_GEMV_MIN_WEIGHT_ELEMS
+    ):
+        return None
+    x2 = x.repeat(2, 1)
+    if weight_is_transposed:
+        y2 = torch.matmul(x2, weight)
+    else:
+        y2 = torch.nn.functional.linear(x2, weight)
+    if output is not None:
+        output.copy_(y2[:1])
+        return output
+    return y2[:1]
+
 
 def try_skinny_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
     if (
@@ -73,10 +104,12 @@ class ColumnParallelLinear(nn.Module):
         bias: bool = False,
         dtype: torch.dtype | None = None,
         device: torch.device | str | None = None,
+        avoid_m1_gemv: bool = False,
     ) -> None:
         super().__init__()
         self.tp_size = tp_size
         self.gather_output = gather_output
+        self._avoid_m1_gemv = avoid_m1_gemv
         self.weight = nn.Parameter(
             torch.empty(
                 out_features_per_partition,
@@ -94,6 +127,8 @@ class ColumnParallelLinear(nn.Module):
         out = None
         if self.bias is None:
             out = try_skinny_bf16_gemm(x, self.weight)
+        if out is None and self.bias is None and self._avoid_m1_gemv:
+            out = bf16_linear_avoid_m1_gemv(x, self.weight)
         if out is None:
             out = torch.nn.functional.linear(x, self.weight, self.bias)
         if self.gather_output and self.tp_size > 1:
@@ -120,11 +155,13 @@ class RowParallelLinear(nn.Module):
         device: torch.device | str | None = None,
         reduce_results: bool = True,
         use_checkpoint_layout: bool = False,
+        avoid_m1_gemv: bool = False,
     ) -> None:
         super().__init__()
         self.tp_size = tp_size
         self._weight_is_transposed = False
         self._use_checkpoint_layout = use_checkpoint_layout
+        self._avoid_m1_gemv = avoid_m1_gemv
         self.reduce_results = reduce_results
         if bias and not reduce_results:
             # The bias is replicated and must be added exactly once, which is
@@ -152,6 +189,12 @@ class RowParallelLinear(nn.Module):
 
     def forward_local(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
         """Compute the local projection before TP reduction and bias."""
+        if self.bias is None and self._avoid_m1_gemv:
+            fast = bf16_linear_avoid_m1_gemv(
+                x, self.weight, weight_is_transposed=self._weight_is_transposed, output=output
+            )
+            if fast is not None:
+                return fast
         if output is not None:
             return torch.mm(x, self.weight if self._weight_is_transposed else self.weight.t(), out=output)
         if self._weight_is_transposed:

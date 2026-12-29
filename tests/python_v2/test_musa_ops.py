@@ -19,6 +19,7 @@ import itertools
 import math
 import os
 import socket
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -4169,21 +4170,716 @@ def _tp2_ipc_lm_head_worker(rank: int, port: int) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
-def test_tp2_ipc_argmax_and_all_gather_graph_replay() -> None:
+def _run_tp2_worker(worker: Callable[..., None], *args: object, timeout_s: float, label: str) -> None:
+    import time
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    import time
-
-    ctx = mp.spawn(_tp2_ipc_lm_head_worker, args=(port,), nprocs=2, join=False)
-    deadline = time.monotonic() + 60.0
+    ctx = mp.spawn(worker, args=(port, *args), nprocs=2, join=False)
+    deadline = time.monotonic() + timeout_s
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             for process in ctx.processes:
                 if process.is_alive():
                     process.terminate()
-            raise AssertionError("TP2 IPC argmax/all-gather test timed out")
+            raise AssertionError(f"{label} timed out")
         if ctx.join(timeout=remaining):
             break
+
+
+@pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
+def test_tp2_ipc_argmax_and_all_gather_graph_replay() -> None:
+    _run_tp2_worker(_tp2_ipc_lm_head_worker, timeout_s=60.0, label="TP2 IPC argmax/all-gather test")
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+def test_p0_conv_spec_verify_direct_read() -> None:
+    torch.manual_seed(42)
+    batch, width, dim = 4, 4, 512
+    num_slots = 12
+    device = torch.device("musa")
+    x = torch.randn(batch, width, dim, dtype=torch.bfloat16, device=device)
+    w = torch.randn(dim, 4, dtype=torch.bfloat16, device=device) * 0.2
+    state0 = torch.randn(num_slots, width + 2, dim, dtype=torch.bfloat16, device=device)
+    read = torch.tensor([1, 2, 5, 0], dtype=torch.int32, device=device)
+    write = torch.tensor([6, 7, 5, 8], dtype=torch.int32, device=device)
+    has_init = torch.tensor([True, False, True, False], dtype=torch.bool, device=device)
+    accepted = torch.tensor([1, 2, 4, 1], dtype=torch.int64, device=device)
+
+    from xllm.python_v2.platforms.musa.ops.attention.causal_conv1d import causal_conv1d_spec_verify
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import copy_gdn_state_rows
+
+    # Reference: copy then verify in-place
+    state_ref = state0.clone()
+    copy_gdn_state_rows(state_ref, read, write, has_init)
+    out_ref = causal_conv1d_spec_verify(x, w, state_ref, write.to(torch.int64), accepted)
+
+    # Fused direct read from read -> write
+    state_got = state0.clone()
+    out_got = causal_conv1d_spec_verify(
+        x, w, state_got, write.to(torch.int64), accepted, read_indices=read, has_initial_state=has_init
+    )
+    torch.testing.assert_close(out_got, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(state_got, state_ref, rtol=0, atol=0)
+
+    # Also test fused conv+proj path (FP8)
+    k = 128
+    proj_in = torch.randn(batch * width, k, dtype=torch.bfloat16, device=device) * 0.1
+    proj_w = torch.randn(48, k, dtype=torch.bfloat16, device=device) * 0.1
+    s_ref2 = state0.clone()
+    copy_gdn_state_rows(s_ref2, read, write, has_init)
+    c_ref2 = torch.empty_like(x)
+    ba_ref2 = torch.empty((batch * width, 48), dtype=torch.bfloat16, device=device)
+    torch.ops.xllm_ops.causal_conv1d_mtp_verify_with_projection(
+        x.transpose(1, 2), w, s_ref2.transpose(1, 2), write, accepted, c_ref2.transpose(1, 2), proj_in, proj_w, ba_ref2
+    )
+    s_got2 = state0.clone()
+    c_got2 = torch.empty_like(x)
+    ba_got2 = torch.empty((batch * width, 48), dtype=torch.bfloat16, device=device)
+    torch.ops.xllm_ops.causal_conv1d_mtp_verify_with_projection(
+        x.transpose(1, 2),
+        w,
+        s_got2.transpose(1, 2),
+        write,
+        accepted,
+        c_got2.transpose(1, 2),
+        proj_in,
+        proj_w,
+        ba_got2,
+        read,
+        has_init,
+    )
+    torch.testing.assert_close(c_got2, c_ref2, rtol=0, atol=0)
+    torch.testing.assert_close(s_got2, s_ref2, rtol=0, atol=0)
+    torch.testing.assert_close(ba_got2, ba_ref2, rtol=0, atol=0)
+
+    # read_indices=None with has_initial_state must still honor the mask on both entrypoints.
+    s_mask_ref = state0.clone()
+    out_mask_ref = causal_conv1d_spec_verify(
+        x, w, s_mask_ref, write.to(torch.int64), accepted, read_indices=write, has_initial_state=has_init
+    )
+    s_mask_got = state0.clone()
+    out_mask_got = causal_conv1d_spec_verify(
+        x, w, s_mask_got, write.to(torch.int64), accepted, read_indices=None, has_initial_state=has_init
+    )
+    torch.testing.assert_close(out_mask_got, out_mask_ref, rtol=0, atol=0)
+    torch.testing.assert_close(s_mask_got, s_mask_ref, rtol=0, atol=0)
+
+    s_p_ref = state0.clone()
+    c_p_ref = torch.empty_like(x)
+    ba_p_ref = torch.empty((batch * width, 48), dtype=torch.bfloat16, device=device)
+    torch.ops.xllm_ops.causal_conv1d_mtp_verify_with_projection(
+        x.transpose(1, 2),
+        w,
+        s_p_ref.transpose(1, 2),
+        write,
+        accepted,
+        c_p_ref.transpose(1, 2),
+        proj_in,
+        proj_w,
+        ba_p_ref,
+        write,
+        has_init,
+    )
+    s_p_got = state0.clone()
+    c_p_got = torch.empty_like(x)
+    ba_p_got = torch.empty((batch * width, 48), dtype=torch.bfloat16, device=device)
+    torch.ops.xllm_ops.causal_conv1d_mtp_verify_with_projection(
+        x.transpose(1, 2),
+        w,
+        s_p_got.transpose(1, 2),
+        write,
+        accepted,
+        c_p_got.transpose(1, 2),
+        proj_in,
+        proj_w,
+        ba_p_got,
+        None,
+        has_init,
+    )
+    torch.testing.assert_close(c_p_got, c_p_ref, rtol=0, atol=0)
+    torch.testing.assert_close(s_p_got, s_p_ref, rtol=0, atol=0)
+
+    z_x = torch.zeros(1, width, dim, dtype=torch.bfloat16, device=device)
+    ones_w = torch.ones(dim, 4, dtype=torch.bfloat16, device=device)
+    ones_s = torch.ones(1, width + 2, dim, dtype=torch.bfloat16, device=device)
+    idx0 = torch.zeros(1, dtype=torch.int32, device=device)
+    acc1 = torch.ones(1, dtype=torch.int64, device=device)
+    no_init = torch.zeros(1, dtype=torch.bool, device=device)
+    z_out = causal_conv1d_spec_verify(
+        z_x, ones_w, ones_s.clone(), idx0.to(torch.int64), acc1, has_initial_state=no_init
+    )
+    assert torch.equal(z_out, torch.zeros_like(z_out))
+    z_c = torch.empty_like(z_x)
+    z_ba = torch.empty((width, 48), dtype=torch.bfloat16, device=device)
+    torch.ops.xllm_ops.causal_conv1d_mtp_verify_with_projection(
+        z_x.transpose(1, 2),
+        ones_w,
+        ones_s.clone().transpose(1, 2),
+        idx0,
+        acc1,
+        z_c.transpose(1, 2),
+        torch.zeros(width, k, dtype=torch.bfloat16, device=device),
+        proj_w,
+        z_ba,
+        None,
+        no_init,
+    )
+    assert torch.equal(z_c, torch.zeros_like(z_c))
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+def test_p0_qwen4_mul_sigmoid_gate_strided() -> None:
+    device = torch.device("musa")
+    torch.manual_seed(123)
+    rows, heads, head_dim = 12, 12, 256
+    q_size = heads * head_dim
+    kv_size = 2 * head_dim
+    qkv = torch.randn(rows, 2 * q_size + 2 * kv_size, dtype=torch.bfloat16, device=device)
+    gate = qkv[:, q_size : 2 * q_size].view(rows, heads, head_dim)
+    attn_out = torch.randn(rows, heads, head_dim, dtype=torch.bfloat16, device=device)
+    got = torch.ops.xllm_ops.qwen4_mul_sigmoid_gate(attn_out, gate)
+    ref = (attn_out * torch.sigmoid(gate)).reshape(rows, q_size)
+    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+@pytest.mark.parametrize(("pos_ndim", "sel_dtype"), [(1, torch.int32), (2, torch.int64)])
+def test_p0_mtp_prepare_draft_step_metadata(pos_ndim: int, sel_dtype: torch.dtype) -> None:
+    device = torch.device("musa")
+    torch.manual_seed(7)
+    num_tokens, batch, steps, max_blocks, page_size = 16, 4, 2, 8, 64
+    positions = (
+        torch.randint(0, 200, (num_tokens,), dtype=torch.int64, device=device)
+        if pos_ndim == 1
+        else torch.randint(0, 200, (3, num_tokens), dtype=torch.int64, device=device)
+    )
+    block_table = torch.randint(0, 100, (num_tokens, max_blocks), dtype=torch.int32, device=device)
+    selected_rows = torch.tensor([0, 7, -1, num_tokens - 1], dtype=sel_dtype, device=device)
+    max_valid_len = max_blocks * page_size
+    lengths = torch.tensor([[1, 65, 1, max_valid_len], [64, 66, 2, max_valid_len]], dtype=torch.int32, device=device)
+
+    selected = selected_rows.clamp_min(0)
+    ref_base_pos = positions.index_select(-1, selected)
+    ref_table = block_table.index_select(0, selected)
+    cache_pos = lengths - 1
+    ref_blocks = ref_table.T.gather(0, (cache_pos // page_size).long())
+    ref_slots = torch.where(selected_rows >= 0, ref_blocks * page_size + cache_pos % page_size, -1).int()
+    ref_cu = torch.arange(batch + 1, device=device, dtype=torch.int32)
+    ref_step_pos = torch.stack([ref_base_pos + (i + 1) for i in range(steps)], dim=0)
+
+    got_step_pos, got_table, got_slots, got_cu = torch.ops.xllm_ops.mtp_prepare_draft_step_metadata(
+        positions, block_table, selected_rows, lengths, page_size
+    )
+    torch.testing.assert_close(got_step_pos, ref_step_pos, rtol=0, atol=0)
+    torch.testing.assert_close(got_table, ref_table, rtol=0, atol=0)
+    torch.testing.assert_close(got_slots, ref_slots, rtol=0, atol=0)
+    torch.testing.assert_close(got_cu, ref_cu, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+def test_p0_mtp_prepare_draft_step_metadata_host_validation() -> None:
+    device = torch.device("musa")
+    positions_cpu = torch.zeros(4, dtype=torch.int64)
+    block_table = torch.zeros((4, 2), dtype=torch.int32, device=device)
+    selected_rows = torch.zeros(2, dtype=torch.int32, device=device)
+    lengths = torch.ones((1, 2), dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="MUSA tensors"):
+        torch.ops.xllm_ops.mtp_prepare_draft_step_metadata(positions_cpu, block_table, selected_rows, lengths, 64)
+    positions_musa = positions_cpu.to(device)
+    with pytest.raises(RuntimeError, match="same MUSA device"):
+        torch.ops.xllm_ops.mtp_prepare_draft_step_metadata(
+            positions_musa, block_table.cpu(), selected_rows, lengths, 64
+        )
+    if torch.musa.device_count() >= 2:
+        other = torch.device("musa:1")
+        with pytest.raises(RuntimeError, match="same MUSA device"):
+            torch.ops.xllm_ops.mtp_prepare_draft_step_metadata(
+                positions_musa, block_table.to(other), selected_rows, lengths, 64
+            )
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+def test_p0_bf16_linear_avoid_m1_gemv() -> None:
+    from xllm.python_v2.platforms.musa.ops.linear import (
+        ColumnParallelLinear,
+        RowParallelLinear,
+        bf16_linear_avoid_m1_gemv,
+        prepare_column_parallel_weight,
+    )
+
+    device = torch.device("musa")
+    torch.manual_seed(99)
+    x = torch.randn(1, 5120, dtype=torch.bfloat16, device=device)
+    w = torch.randn(7168, 5120, dtype=torch.bfloat16, device=device) * 0.02
+    ref = torch.nn.functional.linear(x, w)
+    got_rm = bf16_linear_avoid_m1_gemv(x, w)
+    assert got_rm is not None
+    torch.testing.assert_close(got_rm, ref, rtol=2e-2, atol=2e-2)
+    w_cm = prepare_column_parallel_weight(w.clone())
+    got_cm = bf16_linear_avoid_m1_gemv(x, w_cm)
+    assert got_cm is not None
+    torch.testing.assert_close(got_cm, ref, rtol=2e-2, atol=2e-2)
+    out = torch.empty(1, 7168, dtype=torch.bfloat16, device=device)
+    ret = bf16_linear_avoid_m1_gemv(x, w_cm, output=out)
+    assert ret is out
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+
+    col_default = ColumnParallelLinear(5120, 7168, tp_size=1, dtype=torch.bfloat16, device=device)
+    assert col_default._avoid_m1_gemv is False
+    col_opt = ColumnParallelLinear(5120, 7168, tp_size=1, dtype=torch.bfloat16, device=device, avoid_m1_gemv=True)
+    assert col_opt._avoid_m1_gemv is True
+    col_opt.weight.data.copy_(w)
+    torch.testing.assert_close(col_opt(x), ref, rtol=2e-2, atol=2e-2)
+
+    row_default = RowParallelLinear(5120, 7168, tp_size=1, dtype=torch.bfloat16, device=device)
+    assert row_default._avoid_m1_gemv is False
+    row_opt = RowParallelLinear(5120, 7168, tp_size=1, dtype=torch.bfloat16, device=device, avoid_m1_gemv=True)
+    assert row_opt._avoid_m1_gemv is True
+    row_opt.weight.data.copy_(w)
+    torch.testing.assert_close(row_opt.forward_local(x), ref, rtol=2e-2, atol=2e-2)
+    row_out = torch.empty(1, 7168, dtype=torch.bfloat16, device=device)
+    torch.testing.assert_close(row_opt.forward_local(x, output=row_out), ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+def test_p0_gdn_mtp_ckpt_offline_precompile() -> None:
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import os, pathlib, tempfile
+os.environ["MUSA_VISIBLE_DEVICES"] = ""
+os.environ["TVM_FFI_DISABLE_TORCH_C_DLPACK"] = "1"
+os.environ["TILELANG_DEFAULT_TARGET"] = '{"kind":"musa","arch":"mp_31"}'
+with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as tmp_dir:
+    os.environ["TILELANG_CACHE_DIR"] = td
+    os.environ["TILELANG_TMP_DIR"] = tmp_dir
+    from tilelang.jit.kernel import JITKernel
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config
+    from xllm.python_v2.platforms.musa.ops.tilelang import gdn_mtp_ckpt_fused as mod
+    from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import precompile_gdn_recurrence
+
+    profile = {
+        "hidden_size": 5120,
+        "n_layers": 64,
+        "n_heads": 24,
+        "n_kv_heads": 4,
+        "head_dim": 256,
+        "intermediate_size": 17408,
+        "vocab_size": 248320,
+        "linear_num_value_heads": 48,
+        "rope_scaling_mrope_section": (11, 11, 10),
+        "rope_scaling_mrope_interleaved": True,
+        "tp_size": 2,
+    }
+    for quant in ("", "fp8"):
+        cfg = Qwen3_5Config.from_dict({**profile, "weight_quant_method": quant})
+        precompile_gdn_recurrence(cfg, 4, 16)
+    sos_before = {p.resolve() for p in pathlib.Path(td).glob("**/executable.so")}
+    assert len(sos_before) >= 4, f"Expected >=4 exported executable.so, got {len(sos_before)}"
+    for name, fn, args in [
+        ("tv32", mod.gdn_mtp_ckpt_tilev_kernel, (4, 8, 24, 32)),
+        ("tv64", mod.gdn_mtp_ckpt_tilev_kernel, (4, 8, 24, 64)),
+        ("bf16", mod.gdn_mtp_ckpt_norm_bf16_kernel, (4, 8, 24)),
+        ("fp8", mod.gdn_mtp_ckpt_norm_fp8_kernel, (4, 8, 24)),
+    ]:
+        k = fn(*args)
+        assert isinstance(k, JITKernel), f"{name} returned {type(k)}, expected JITKernel"
+        assert fn.cache_info().hits >= 1, f"{name} missed lru_cache after precompile_gdn_recurrence"
+    sos_after = {p.resolve() for p in pathlib.Path(td).glob("**/executable.so")}
+    assert sos_after == sos_before, f"Unexpected extra compilations: {sos_after - sos_before}"
+"""
+    env = {**os.environ, "MUSA_VISIBLE_DEVICES": ""}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, f"Offline precompile failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+@pytest.mark.parametrize("batch,expected_tv", [(2, None), (3, 32), (5, 32), (6, 64), (10, 64), (11, 128)])
+def test_p0_gdn_mtp_ckpt_fused_parity(batch: int, expected_tv: int | None) -> None:
+    from xllm.python_v2.platforms.musa.ops.tilelang.fused_gated_norm import (
+        fused_gated_norm_fp8_kernel,
+        fused_gated_norm_kernel,
+    )
+    from xllm.python_v2.platforms.musa.ops.tilelang.gdn_mtp_ckpt_fused import (
+        gdn_mtp_ckpt_norm_bf16_kernel,
+        gdn_mtp_ckpt_norm_fp8_kernel,
+        gdn_mtp_ckpt_tilev_kernel,
+        select_tile_v,
+    )
+
+    assert select_tile_v(batch, 8, 24) == expected_tv
+    if expected_tv is None:
+        return
+
+    device = torch.device("musa")
+    torch.manual_seed(17 + batch)
+    T, Hg, H, D = 4, 8, 24, 128
+    write_base = max(batch, T)
+    pool = write_base + batch * T
+    q = torch.randn(batch, T, Hg, D, dtype=torch.bfloat16, device=device) * 0.1
+    k = torch.randn(batch, T, Hg, D, dtype=torch.bfloat16, device=device) * 0.1
+    v = torch.randn(batch, T, H, D, dtype=torch.bfloat16, device=device) * 0.1
+    mixed_qkv = torch.cat((q.reshape(batch * T, -1), k.reshape(batch * T, -1), v.reshape(batch * T, -1)), dim=-1)
+    z = torch.randn(batch * T, H, D, dtype=torch.bfloat16, device=device) * 0.1
+    a = torch.randn(batch, T, H, dtype=torch.bfloat16, device=device) * 0.1
+    b = torch.randn(batch, T, H, dtype=torch.bfloat16, device=device) * 0.1
+    A_log = torch.randn(H, dtype=torch.float32, device=device) * 0.1
+    dt_bias = torch.randn(H, dtype=torch.float32, device=device) * 0.1
+    norm_w = torch.randn(D, dtype=torch.bfloat16, device=device)
+    s_init = torch.randn(pool, H, D, D, dtype=torch.float32, device=device) * 0.05
+    r_idx = torch.arange(batch, dtype=torch.int32, device=device)
+    w_idx = torch.arange(write_base, write_base + batch * T, dtype=torch.int32, device=device).reshape(batch, T)
+
+    # Independent AOT reference: musa_gdn_mtp_verify_ckpt
+    s_ref = s_init.clone()
+    o_ref = torch.ops.xllm_ops.musa_gdn_mtp_verify_ckpt(
+        mixed_qkv, a, b, A_log, dt_bias, s_ref, r_idx, w_idx, D**-0.5
+    ).reshape(batch, T, H, D)
+
+    if expected_tv in (32, 64):
+        s_got = s_init.clone()
+        o_got = torch.empty(batch, T, H, D, dtype=torch.bfloat16, device=device)
+        gdn_mtp_ckpt_tilev_kernel(T, Hg, H, expected_tv)(
+            q, k, v, A_log, a, dt_bias, b, D**-0.5, s_got, r_idx, w_idx, o_got
+        )
+        torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-3)
+        torch.testing.assert_close(s_got, s_ref, rtol=1e-5, atol=1e-5)
+    else:
+        s_fb = s_init.clone()
+        s_ff = s_init.clone()
+        n_ref = torch.empty(batch * T, H, D, dtype=torch.bfloat16, device=device)
+        n_fb = torch.empty_like(n_ref)
+        q_ref = torch.empty(batch * T, H, D, dtype=torch.float8_e4m3fn, device=device)
+        sc_ref = torch.empty(batch * T, H, dtype=torch.float32, device=device)
+        q_ff = torch.empty_like(q_ref)
+        sc_ff = torch.empty_like(sc_ref)
+        fused_gated_norm_kernel(H)(o_ref.view(batch * T, H, D), z, norm_w, n_ref, 1e-6)
+        fused_gated_norm_fp8_kernel(H)(o_ref.view(batch * T, H, D), z, norm_w, q_ref, sc_ref, 1e-6)
+        gdn_mtp_ckpt_norm_bf16_kernel(T, Hg, H)(
+            q, k, v, A_log, a, dt_bias, b, D**-0.5, s_fb, r_idx, w_idx, z, norm_w, 1e-6, n_fb
+        )
+        gdn_mtp_ckpt_norm_fp8_kernel(T, Hg, H)(
+            q, k, v, A_log, a, dt_bias, b, D**-0.5, s_ff, r_idx, w_idx, z, norm_w, 1e-6, q_ff, sc_ff
+        )
+        torch.testing.assert_close(n_fb, n_ref, rtol=1e-2, atol=1e-3)
+        torch.testing.assert_close(s_fb, s_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(s_ff, s_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(sc_ff, sc_ref, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(q_ff.float(), q_ref.float(), rtol=1e-1, atol=1.0)
+
+
+def _tp2_ipc_embed_worker(rank: int, port: int) -> None:
+    torch.musa.set_device(rank)
+    device = torch.device(f"musa:{rank}")
+    dist.init_process_group(
+        backend="mccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+        from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import get_tp_all_reduce_norm
+
+        hidden = 5120
+        local_h = hidden // 2
+        vocab = 256
+        distributed.register_group("tp", dist.group.WORLD, device=device)
+        comm = get_tp_all_reduce_norm(device, hidden=hidden, tp_size=2, max_rows=128)
+        assert comm is not None and comm._gather_bufs is not None
+        stream = torch.musa.Stream(device=device)
+        with torch.musa.stream(stream):
+            torch.manual_seed(100 + rank)
+            w_shard = torch.randn(vocab, local_h, dtype=torch.bfloat16, device=device) * 10.0
+            w_peers = [torch.empty_like(w_shard) for _ in range(2)]
+            dist.all_gather(w_peers, w_shard)
+            w_full = torch.cat(w_peers, dim=-1)
+
+            torch.manual_seed(42)
+            emb_w = torch.randn(hidden, dtype=torch.bfloat16, device=device) * 0.1
+            hid_w = torch.randn(hidden, dtype=torch.bfloat16, device=device) * 0.1
+            eps = 1e-6
+
+            def gemma_norm(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+                xf = x.float()
+                return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * (g.float() + 1.0)).to(
+                    torch.bfloat16
+                )
+
+            for rows in (12, 60, 61, 121):
+                ids = (torch.arange(rows, dtype=torch.int32, device=device) * 7 + 3) % vocab
+                ids[0] = 0
+                ids[-1] = vocab - 1
+                carried = torch.randn(rows, hidden, dtype=torch.bfloat16, device=device) * 0.01
+
+                full_emb = torch.nn.functional.embedding(ids.long(), w_full)
+                ref_norm = gemma_norm(full_emb, emb_w)
+                ref_dual = torch.cat((ref_norm, gemma_norm(carried, hid_w)), dim=-1)
+
+                got_emb = comm.ipc_embed_all_gather(ids, w_shard)
+                assert got_emb is not None
+                torch.testing.assert_close(got_emb, full_emb, rtol=0, atol=0)
+
+                got_gn = comm.ipc_embed_all_gather_gemma_rmsnorm(ids, w_shard, emb_w, eps)
+                assert got_gn is not None
+                torch.testing.assert_close(got_gn[1], full_emb, rtol=0, atol=0)
+                torch.testing.assert_close(got_gn[0], ref_norm, rtol=1e-2, atol=1e-2)
+
+                got_dual = comm.ipc_embed_all_gather_dual_gemma_rmsnorm_concat(ids, w_shard, carried, emb_w, hid_w, eps)
+                assert got_dual is not None
+                torch.testing.assert_close(got_dual, ref_dual, rtol=1e-2, atol=1e-2)
+
+                g = torch.musa.MUSAGraph()
+                with torch.musa.graph(g, stream=stream, capture_error_mode="relaxed"):
+                    g_gn = comm.ipc_embed_all_gather_gemma_rmsnorm(ids, w_shard, emb_w, eps)
+                    g_dual = comm.ipc_embed_all_gather_dual_gemma_rmsnorm_concat(
+                        ids, w_shard, carried, emb_w, hid_w, eps
+                    )
+                for _ in range(5):
+                    g.replay()
+                    torch.testing.assert_close(g_gn[0], ref_norm, rtol=1e-2, atol=1e-2)
+                    torch.testing.assert_close(g_gn[1], full_emb, rtol=0, atol=0)
+                    torch.testing.assert_close(g_dual, ref_dual, rtol=1e-2, atol=1e-2)
+        stream.synchronize()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
+def test_p0_tp2_ipc_embed_all_gather_and_norms() -> None:
+    _run_tp2_worker(_tp2_ipc_embed_worker, timeout_s=90.0, label="TP2 IPC embed test")
+
+
+def _tp2_ipc_embed_trap_worker(rank: int, port: int, entry: str, bad_tok: int) -> None:
+    import torch.distributed as dist
+
+    torch.musa.set_device(rank)
+    device = torch.device(f"musa:{rank}")
+    dist.init_process_group(
+        backend="mccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
+        from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import get_tp_all_reduce_norm
+
+        hidden, vocab = 5120, 256
+        distributed.register_group("tp", dist.group.WORLD, device=device)
+        comm = get_tp_all_reduce_norm(device, hidden=hidden, tp_size=2, max_rows=16)
+        assert comm is not None and comm._gather_bufs is not None
+        stream = torch.musa.Stream(device=device)
+        w_shard = torch.randn(vocab, hidden // 2, dtype=torch.bfloat16, device=device)
+        carried = torch.randn(2, hidden, dtype=torch.bfloat16, device=device)
+        emb_w = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+        hid_w = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+
+        def call(ids: torch.Tensor) -> None:
+            if entry == "embed":
+                assert comm.ipc_embed_all_gather(ids, w_shard) is not None
+            elif entry == "embed_gemma_rmsnorm":
+                assert comm.ipc_embed_all_gather_gemma_rmsnorm(ids, w_shard, emb_w, 1e-6) is not None
+            else:
+                assert (
+                    comm.ipc_embed_all_gather_dual_gemma_rmsnorm_concat(ids, w_shard, carried, emb_w, hid_w, 1e-6)
+                    is not None
+                )
+
+        with torch.musa.stream(stream):
+            call(torch.tensor([0, vocab - 1], dtype=torch.int32, device=device))
+        stream.synchronize()
+        dist.barrier()
+        if rank == 0:
+            print("READY_FOR_TRAP", flush=True)
+        dist.barrier()
+        with torch.musa.stream(stream):
+            call(torch.tensor([0, bad_tok], dtype=torch.int32, device=device))
+        stream.synchronize()
+    finally:
+        dist.destroy_process_group()
+
+
+def _trap_subprocess_env(num_gpus: int) -> dict[str, str]:
+    env = dict(os.environ)
+    raw = env.get("MUSA_VISIBLE_DEVICES", "")
+    vis = (
+        [s.strip() for s in raw.split(",") if s.strip()] if raw else [str(i) for i in range(torch.musa.device_count())]
+    )
+    if len(vis) >= num_gpus + 2:
+        env["MUSA_VISIBLE_DEVICES"] = ",".join(vis[-num_gpus:])
+    return env
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+@pytest.mark.parametrize(
+    "case",
+    ["len_zero", "len_overflow", "sel_oob_pos", "sel_oob_bt"],
+)
+def test_p0_mtp_prepare_draft_step_metadata_device_trap(case: str, tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    script = f"""
+import torch, xllm_export  # noqa: F401
+device = torch.device("musa")
+pos = torch.zeros(4, dtype=torch.int64, device=device)
+bt = torch.full((4, 2), 11, dtype=torch.int32, device=device)
+sel = torch.tensor([0], dtype=torch.int32, device=device)
+lens = torch.tensor([[1]], dtype=torch.int32, device=device)
+# Control run: valid inputs must succeed before exercising the invalid case.
+torch.ops.xllm_ops.mtp_prepare_draft_step_metadata(pos, bt, sel, lens, 64)
+torch.musa.synchronize()
+print("READY_FOR_TRAP", flush=True)
+case = {case!r}
+if case == "len_zero":
+    lens = torch.tensor([[0]], dtype=torch.int32, device=device)
+elif case == "len_overflow":
+    lens = torch.tensor([[129]], dtype=torch.int32, device=device)
+elif case == "sel_oob_pos":
+    pos = pos[:3]
+    sel = torch.tensor([3], dtype=torch.int32, device=device)
+elif case == "sel_oob_bt":
+    pos = torch.zeros(8, dtype=torch.int64, device=device)
+    sel = torch.tensor([4], dtype=torch.int32, device=device)
+torch.ops.xllm_ops.mtp_prepare_draft_step_metadata(pos, bt, sel, lens, 64)
+torch.musa.synchronize()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=_trap_subprocess_env(1),
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "READY_FOR_TRAP" in proc.stdout, (
+        f"Subprocess failed before trap ({case}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert proc.returncode != 0, f"Expected device trap for {case}, got rc=0"
+    err = proc.stderr.lower()
+    assert "musa error" in err or "illegal" in err, f"Expected MUSA device error for {case}:\nSTDERR:\n{proc.stderr}"
+
+
+@pytest.mark.skipif(not _has_musa() or torch.musa.device_count() < 2, reason="2+ MUSA GPUs required")
+@pytest.mark.parametrize(
+    ("entry", "bad_tok"),
+    [
+        ("embed", -1),
+        ("embed_gemma_rmsnorm", 256),
+        ("embed_dual_gemma_rmsnorm_concat", -1),
+    ],
+)
+def test_p0_tp2_ipc_embed_invalid_token_trap(entry: str, bad_tok: int, tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    test_dir = str(Path(__file__).resolve().parent)
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {test_dir!r})\n"
+        "import torch, xllm_export  # noqa: F401\n"
+        "from test_musa_ops import _run_tp2_worker, _tp2_ipc_embed_trap_worker\n"
+        f"_run_tp2_worker(_tp2_ipc_embed_trap_worker, {entry!r}, {bad_tok!r}, "
+        "timeout_s=60.0, label='TP2 IPC embed trap')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=_trap_subprocess_env(2),
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=75,
+    )
+    assert "READY_FOR_TRAP" in proc.stdout, (
+        f"Subprocess failed before trap ({entry}, {bad_tok}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert proc.returncode != 0, f"Expected device trap for ({entry}, {bad_tok}), got rc=0"
+    err = proc.stderr.lower()
+    assert "musa error" in err or "illegal" in err, (
+        f"Expected MUSA device error for ({entry}, {bad_tok}):\nSTDERR:\n{proc.stderr}"
+    )
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+@pytest.mark.parametrize("shape", [(2, 4, 128), (2, 64)])
+def test_p0_rms_norm_gated_device_validation(shape: tuple[int, ...]) -> None:
+    d0 = torch.device("musa:0")
+    cpu = torch.device("cpu")
+    hidden = shape[-1]
+
+    def _make_inputs(
+        x_dev: torch.device, w_dev: torch.device, z_dev: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.randn(shape, dtype=torch.bfloat16, device=x_dev),
+            torch.ones(hidden, dtype=torch.bfloat16, device=w_dev),
+            torch.randn(shape, dtype=torch.bfloat16, device=z_dev),
+        )
+
+    # Positive sanity check on musa:0.
+    x, w, z = _make_inputs(d0, d0, d0)
+    out = torch.ops.xllm_ops.rms_norm_gated(x, w, z, 1e-6)
+    torch.musa.synchronize()
+    assert out.shape == shape and out.device == d0
+
+    # CPU/MUSA mixed and all-CPU inputs must fail synchronously before kernel launch.
+    invalid_combos = [
+        (d0, cpu, d0),
+        (d0, d0, cpu),
+        (cpu, d0, d0),
+        (cpu, cpu, cpu),
+    ]
+    if torch.musa.device_count() >= 2:
+        d1 = torch.device("musa:1")
+        invalid_combos.extend(
+            [
+                (d0, d1, d0),
+                (d0, d0, d1),
+            ]
+        )
+
+    for x_dev, w_dev, z_dev in invalid_combos:
+        x_bad, w_bad, z_bad = _make_inputs(x_dev, w_dev, z_dev)
+        if x_dev.type == "cpu" and w_dev.type == "cpu" and z_dev.type == "cpu":
+            # xllm_ops::rms_norm_gated is registered only on PrivateUse1, so all-CPU inputs fail in dispatch.
+            with pytest.raises(NotImplementedError, match="CPU"):
+                torch.ops.xllm_ops.rms_norm_gated(x_bad, w_bad, z_bad, 1e-6)
+        elif x_dev.type == "cpu":
+            with pytest.raises(RuntimeError, match="must be a MUSA tensor"):
+                torch.ops.xllm_ops.rms_norm_gated(x_bad, w_bad, z_bad, 1e-6)
+        else:
+            with pytest.raises(RuntimeError, match="same MUSA device"):
+                torch.ops.xllm_ops.rms_norm_gated(x_bad, w_bad, z_bad, 1e-6)
+
+    # Verify the device remains clean and usable after rejected calls.
+    torch.musa.synchronize()
+    out_after = torch.ops.xllm_ops.rms_norm_gated(x, w, z, 1e-6)
+    torch.musa.synchronize()
+    assert out_after.shape == shape and out_after.device == d0
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_p0_rms_norm_gated_broadcast_gate(dtype: torch.dtype) -> None:
+    device = torch.device("musa:0")
+    x = torch.randn((2, 64), dtype=dtype, device=device)
+    weight = torch.ones(64, dtype=dtype, device=device)
+    z_single = torch.randn((1, 64), dtype=dtype, device=device)
+    z_expanded = z_single.expand(2, 64).contiguous()
+
+    out_broadcast = torch.ops.xllm_ops.rms_norm_gated(x, weight, z_single, 1e-6)
+    out_expanded = torch.ops.xllm_ops.rms_norm_gated(x, weight, z_expanded, 1e-6)
+    torch.musa.synchronize()
+
+    assert out_broadcast.shape == out_expanded.shape == (2, 64)
+    assert out_broadcast.dtype == out_expanded.dtype == dtype
+    assert out_broadcast.device == out_expanded.device == device
+    tol = 1e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(out_broadcast, out_expanded, rtol=tol, atol=tol)

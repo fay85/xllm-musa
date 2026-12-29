@@ -34,7 +34,11 @@ from xllm.python_v2.platforms.musa.models.qwen3_5 import (
     _resolve_language_model_root,
 )
 from xllm.python_v2.platforms.musa.ops.fp8_lm_head import MusaFP8DraftLMHead, supports_fp8_draft_lm_head
-from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, prepare_column_parallel_weight
+from xllm.python_v2.platforms.musa.ops.linear import (
+    ColumnParallelLinear,
+    bf16_linear_avoid_m1_gemv,
+    prepare_column_parallel_weight,
+)
 from xllm.python_v2.platforms.musa.ops.normalization import GemmaRMSNorm
 from xllm.python_v2.utils.utils import merge_text_config
 
@@ -100,13 +104,35 @@ class Qwen3_5MtpModel(Qwen3_5Model):
                 )
             )
             return super().forward(input_ids, positions, hidden, pre_sharded_input=True)
-        embedding = self.embed_tokens(input_ids)
-        carried_hidden = embedding if input_embedding is None else input_embedding
-        if carried_hidden.shape != embedding.shape:
-            raise ValueError("Qwen3.5 MTP carried hidden must match token embeddings")
-        hidden = self.fc(
-            torch.cat((self.pre_fc_norm_embedding(embedding), self.pre_fc_norm_hidden(carried_hidden)), dim=-1)
-        )
+        fc_input = None
+        if (
+            input_embedding is not None
+            and self.cfg.tp_size == 2
+            and self.layers
+            and input_ids.device.type == "musa"
+            and input_ids.ndim == 1
+        ):
+            tp_norm0 = self.layers[0]._tp_norm
+            if tp_norm0 is not None and hasattr(tp_norm0, "ipc_embed_all_gather_dual_gemma_rmsnorm_concat"):
+                fc_input = tp_norm0.ipc_embed_all_gather_dual_gemma_rmsnorm_concat(
+                    input_ids,
+                    self.embed_tokens.weight,
+                    input_embedding,
+                    self.pre_fc_norm_embedding.weight,
+                    self.pre_fc_norm_hidden.weight,
+                    self.pre_fc_norm_embedding.eps,
+                )
+        if fc_input is None:
+            embedding = self.embed_tokens(input_ids)
+            carried_hidden = embedding if input_embedding is None else input_embedding
+            if carried_hidden.shape != embedding.shape:
+                raise ValueError("Qwen3.5 MTP carried hidden must match token embeddings")
+            fc_input = torch.cat(
+                (self.pre_fc_norm_embedding(embedding), self.pre_fc_norm_hidden(carried_hidden)), dim=-1
+            )
+        hidden = bf16_linear_avoid_m1_gemv(fc_input, self.fc.weight) if self.fc.bias is None else None
+        if hidden is None:
+            hidden = self.fc(fc_input)
         return super().forward(input_ids, positions, hidden)
 
     @torch.no_grad()
@@ -258,6 +284,7 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
                 gather_output=True,
                 dtype=self.dtype,
                 device=self.device,
+                avoid_m1_gemv=True,
             )
         self._lm_head_is_aliased = False
         self._aliased_lm_head_version = None

@@ -65,7 +65,9 @@ torch::Tensor causal_conv1d_spec_verify(
     const torch::Tensor& weight,
     torch::Tensor& state,
     const torch::Tensor& state_indices,
-    const torch::Tensor& num_accepted_tokens);
+    const torch::Tensor& num_accepted_tokens,
+    const std::optional<torch::Tensor>& read_indices = std::nullopt,
+    const std::optional<torch::Tensor>& has_initial_state = std::nullopt);
 
 // MUSA-owned GDN params. Kept out of core/kernels/param.h so common backend
 // headers stay unchanged; MUSA layers call these via kernel::musa::.
@@ -270,7 +272,9 @@ void causal_conv1d_mtp_verify_with_projection(
     torch::Tensor output,
     const torch::Tensor& proj_input,
     const torch::Tensor& proj_weight,
-    torch::Tensor proj_output);
+    torch::Tensor proj_output,
+    const std::optional<torch::Tensor>& read_indices = std::nullopt,
+    const std::optional<torch::Tensor>& has_initial_state = std::nullopt);
 
 bool mate_gdn_prefill_available(int64_t num_q_heads,
                                 int64_t num_v_heads,

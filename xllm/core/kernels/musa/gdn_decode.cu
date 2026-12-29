@@ -78,6 +78,12 @@ void gated_rms_norm_fused(const torch::Tensor& x,
                           torch::Tensor output,
                           double eps);
 
+void gated_rms_norm_h128_3d_fused(const torch::Tensor& x,
+                                  const torch::Tensor& weight,
+                                  const torch::Tensor& z,
+                                  torch::Tensor output,
+                                  double eps);
+
 torch::Tensor gated_layer_norm_ref(GatedLayerNormParams& params) {
   const auto x_shape_og = params.x.sizes();
   const int64_t last_dim = params.x.size(-1);
@@ -319,8 +325,7 @@ torch::Tensor causal_conv1d_update(
 
 torch::Tensor gated_layer_norm(GatedLayerNormParams& params,
                                const std::optional<torch::Tensor>& output_buf) {
-  if (output_buf.has_value() && output_buf->defined() && params.is_rms_norm &&
-      params.norm_before_gate && params.z.has_value() &&
+  if (params.is_rms_norm && params.norm_before_gate && params.z.has_value() &&
       params.z.value().defined() && !params.bias.defined()) {
     const int64_t last_dim = params.x.size(-1);
     const int64_t group_size_val =
@@ -329,18 +334,59 @@ torch::Tensor gated_layer_norm(GatedLayerNormParams& params,
                           params.x.scalar_type() == torch::kHalf ||
                           params.x.scalar_type() == torch::kFloat32;
     const torch::Tensor& z = params.z.value();
-    if (group_size_val == last_dim && dtype_ok &&
+    const bool has_out = output_buf.has_value() && output_buf->defined();
+    const bool common_ok =
+        group_size_val == last_dim && dtype_ok &&
         params.x.scalar_type() == z.scalar_type() &&
         params.x.scalar_type() == params.weight.scalar_type() &&
-        params.x.scalar_type() == output_buf->scalar_type() &&
-        params.x.is_contiguous() && z.is_contiguous() &&
-        output_buf->is_contiguous() && params.weight.is_contiguous() &&
-        params.weight.dim() == 1) {
-      auto x_2d = params.x.reshape({-1, last_dim});
-      auto z_2d = z.reshape({-1, last_dim});
-      auto out_2d = output_buf->reshape({-1, last_dim});
-      gated_rms_norm_fused(x_2d, params.weight, z_2d, out_2d, params.eps);
-      return output_buf->reshape(params.x.sizes());
+        (!has_out || params.x.scalar_type() == output_buf->scalar_type()) &&
+        params.weight.is_contiguous() && params.weight.dim() == 1 &&
+        params.weight.size(0) == last_dim;
+    const bool fused_3d_ok =
+        common_ok && params.x.dim() == 3 && z.dim() == 3 &&
+        params.x.sizes() == z.sizes() && last_dim == 128 &&
+        params.x.stride(2) == 1 && z.stride(2) == 1 &&
+        (!has_out || (output_buf->is_contiguous() &&
+                      output_buf->sizes() == params.x.sizes()));
+    const bool fused_nd_ok =
+        common_ok && params.x.is_contiguous() && z.is_contiguous() &&
+        params.x.numel() == z.numel() &&
+        (!has_out || (output_buf->is_contiguous() &&
+                      output_buf->numel() == params.x.numel()));
+    if (fused_3d_ok || fused_nd_ok) {
+      TORCH_CHECK(params.x.device().is_privateuseone(),
+                  "gated_layer_norm: x must be a MUSA tensor, got ",
+                  params.x.device());
+      TORCH_CHECK(
+          params.weight.device() == params.x.device() &&
+              z.device() == params.x.device() &&
+              (!has_out || output_buf->device() == params.x.device()),
+          "gated_layer_norm: x, weight, z, and output_buf must be on the same "
+          "MUSA device (got x=",
+          params.x.device(),
+          ", weight=",
+          params.weight.device(),
+          ", z=",
+          z.device(),
+          has_out ? ", output_buf=" + output_buf->device().str() : "",
+          ")");
+      torch::Tensor out =
+          has_out ? *output_buf
+                  : torch::empty(params.x.sizes(), params.x.options());
+      if (fused_3d_ok) {
+        if (params.x.numel() > 0) {
+          gated_rms_norm_h128_3d_fused(
+              params.x, params.weight, z, out, params.eps);
+        }
+        return out;
+      }
+      if (params.x.numel() > 0) {
+        auto x_2d = params.x.reshape({-1, last_dim});
+        auto z_2d = z.reshape({-1, last_dim});
+        auto out_2d = out.reshape({-1, last_dim});
+        gated_rms_norm_fused(x_2d, params.weight, z_2d, out_2d, params.eps);
+      }
+      return out.reshape(params.x.sizes());
     }
   }
   return gated_layer_norm_ref(params);
@@ -1710,6 +1756,21 @@ void gated_rms_norm_fused(const torch::Tensor& x,
                           const torch::Tensor& z,
                           torch::Tensor output,
                           double eps) {
+  TORCH_CHECK(x.device().is_privateuseone(),
+              "gated_rms_norm_fused: x must be a MUSA tensor, got ",
+              x.device());
+  TORCH_CHECK(weight.device() == x.device() && z.device() == x.device() &&
+                  output.device() == x.device(),
+              "gated_rms_norm_fused: x, weight, z, and output must be on the "
+              "same MUSA device (got x=",
+              x.device(),
+              ", weight=",
+              weight.device(),
+              ", z=",
+              z.device(),
+              ", output=",
+              output.device(),
+              ")");
   CHECK(x.dim() == 2) << "gated_rms_norm_fused: x must be 2D [M, N]";
   CHECK(z.dim() == 2) << "gated_rms_norm_fused: z must be 2D [M, N]";
   CHECK(output.dim() == 2) << "gated_rms_norm_fused: output must be 2D [M, N]";
@@ -1753,6 +1814,171 @@ void gated_rms_norm_fused(const torch::Tensor& x,
                  << x.scalar_type();
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename T, int32_t kRowsPerBlock>
+__global__ void __launch_bounds__(kRowsPerBlock * 32, 1)
+    gated_rms_norm_h128_3d_kernel(const T* __restrict__ x,
+                                  const T* __restrict__ w,
+                                  const T* __restrict__ z,
+                                  T* __restrict__ y,
+                                  int64_t x_stride_tok,
+                                  int64_t x_stride_head,
+                                  int64_t z_stride_tok,
+                                  int64_t z_stride_head,
+                                  int64_t y_stride_tok,
+                                  int64_t y_stride_head,
+                                  int32_t heads,
+                                  int32_t rows,
+                                  float eps) {
+  constexpr int32_t kLanesPerRow = 32;
+  constexpr int32_t kValuesPerLane = 4;
+  static_assert(kLanesPerRow * kValuesPerLane == 128);
+
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) % kLanesPerRow;
+  const int32_t row_in_block = static_cast<int32_t>(threadIdx.x) / kLanesPerRow;
+  const int32_t row =
+      static_cast<int32_t>(blockIdx.x) * kRowsPerBlock + row_in_block;
+  if (row >= rows) {
+    return;
+  }
+  const int32_t tok = row / heads;
+  const int32_t head = row - tok * heads;
+
+  const T* __restrict__ x_row = x + static_cast<int64_t>(tok) * x_stride_tok +
+                                static_cast<int64_t>(head) * x_stride_head;
+  const T* __restrict__ z_row = z + static_cast<int64_t>(tok) * z_stride_tok +
+                                static_cast<int64_t>(head) * z_stride_head;
+  T* __restrict__ y_row = y + static_cast<int64_t>(tok) * y_stride_tok +
+                          static_cast<int64_t>(head) * y_stride_head;
+
+  const int32_t column_base = lane * kValuesPerLane;
+  float x_values[kValuesPerLane];
+  float local_sum = 0.0f;
+#pragma unroll
+  for (int32_t index = 0; index < kValuesPerLane; ++index) {
+    const int32_t column = column_base + index;
+    x_values[index] = to_f32<T>(x_row[column]);
+    local_sum += x_values[index] * x_values[index];
+  }
+
+#pragma unroll
+  for (int32_t offset = kLanesPerRow / 2; offset > 0; offset >>= 1) {
+    local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset, kLanesPerRow);
+  }
+  const float inv_rms = rsqrtf(local_sum * (1.0f / 128.0f) + eps);
+
+#pragma unroll
+  for (int32_t index = 0; index < kValuesPerLane; ++index) {
+    const int32_t column = column_base + index;
+    const float z_value = to_f32<T>(z_row[column]);
+    const float gated = z_value * fast_sigmoid_f32(z_value);
+    y_row[column] =
+        from_f32<T>(x_values[index] * inv_rms * to_f32<T>(w[column]) * gated);
+  }
+}
+
+template <typename T>
+void launch_gated_rms_norm_h128_3d(const torch::Tensor& x,
+                                   const torch::Tensor& weight,
+                                   const torch::Tensor& z,
+                                   torch::Tensor& output,
+                                   double eps,
+                                   cudaStream_t stream) {
+  const int32_t tokens = static_cast<int32_t>(x.size(0));
+  const int32_t heads = static_cast<int32_t>(x.size(1));
+  const int32_t rows = tokens * heads;
+  if (rows <= 0) {
+    return;
+  }
+  if (rows > 128) {
+    constexpr int32_t kRowsPerBlock = 8;
+    const int32_t blocks = (rows + kRowsPerBlock - 1) / kRowsPerBlock;
+    gated_rms_norm_h128_3d_kernel<T, kRowsPerBlock>
+        <<<blocks, kRowsPerBlock * 32, 0, stream>>>(
+            reinterpret_cast<const T*>(x.data_ptr()),
+            reinterpret_cast<const T*>(weight.data_ptr()),
+            reinterpret_cast<const T*>(z.data_ptr()),
+            reinterpret_cast<T*>(output.data_ptr()),
+            x.stride(0),
+            x.stride(1),
+            z.stride(0),
+            z.stride(1),
+            output.stride(0),
+            output.stride(1),
+            heads,
+            rows,
+            static_cast<float>(eps));
+  } else {
+    constexpr int32_t kRowsPerBlock = 1;
+    gated_rms_norm_h128_3d_kernel<T, kRowsPerBlock>
+        <<<rows, kRowsPerBlock * 32, 0, stream>>>(
+            reinterpret_cast<const T*>(x.data_ptr()),
+            reinterpret_cast<const T*>(weight.data_ptr()),
+            reinterpret_cast<const T*>(z.data_ptr()),
+            reinterpret_cast<T*>(output.data_ptr()),
+            x.stride(0),
+            x.stride(1),
+            z.stride(0),
+            z.stride(1),
+            output.stride(0),
+            output.stride(1),
+            heads,
+            rows,
+            static_cast<float>(eps));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void gated_rms_norm_h128_3d_fused(const torch::Tensor& x,
+                                  const torch::Tensor& weight,
+                                  const torch::Tensor& z,
+                                  torch::Tensor output,
+                                  double eps) {
+  TORCH_CHECK(x.device().is_privateuseone(),
+              "gated_rms_norm_h128_3d_fused: x must be a MUSA tensor, got ",
+              x.device());
+  TORCH_CHECK(weight.device() == x.device() && z.device() == x.device() &&
+                  output.device() == x.device(),
+              "gated_rms_norm_h128_3d_fused: x, weight, z, and output must be "
+              "on the same MUSA device (got x=",
+              x.device(),
+              ", weight=",
+              weight.device(),
+              ", z=",
+              z.device(),
+              ", output=",
+              output.device(),
+              ")");
+  CHECK(x.dim() == 3 && z.dim() == 3 && output.dim() == 3)
+      << "gated_rms_norm_h128_3d_fused: expects 3D [tokens, heads, 128]";
+  CHECK(x.sizes() == z.sizes() && x.sizes() == output.sizes())
+      << "gated_rms_norm_h128_3d_fused: shape mismatch";
+  CHECK(x.size(2) == 128 && weight.dim() == 1 && weight.size(0) == 128)
+      << "gated_rms_norm_h128_3d_fused: head_dim must be 128";
+  CHECK(x.stride(2) == 1 && z.stride(2) == 1 && output.stride(2) == 1 &&
+        weight.stride(0) == 1)
+      << "gated_rms_norm_h128_3d_fused: last dim must be contiguous";
+  if (x.numel() == 0) {
+    return;
+  }
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  switch (x.scalar_type()) {
+    case torch::kBFloat16:
+      launch_gated_rms_norm_h128_3d<__nv_bfloat16>(
+          x, weight, z, output, eps, stream);
+      break;
+    case torch::kHalf:
+      launch_gated_rms_norm_h128_3d<__half>(x, weight, z, output, eps, stream);
+      break;
+    case torch::kFloat32:
+      launch_gated_rms_norm_h128_3d<float>(x, weight, z, output, eps, stream);
+      break;
+    default:
+      LOG(FATAL) << "gated_rms_norm_h128_3d_fused: unsupported dtype "
+                 << x.scalar_type();
+  }
 }
 
 template <typename T>
@@ -2873,6 +3099,8 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
                                                Scalar* state,
                                                const int64_t* state_indices,
                                                const int64_t* accepted,
+                                               const int32_t* read_indices,
+                                               const bool* has_initial_state,
                                                int64_t num_state_slots,
                                                int64_t dim,
                                                int64_t seq_len,
@@ -2884,15 +3112,20 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
                                                int64_t state_history_stride,
                                                Scalar* output) {
   const int64_t row = blockIdx.y;
+  const int64_t slot = state_indices[row];
+  const int64_t token_count = Width > 0 ? Width : seq_len;
+  const int64_t acc = accepted[row];
+  if (blockIdx.x == 0 && threadIdx.x == 0 && slot >= 0 &&
+      invalid_conv_verify_row(slot, acc, num_state_slots, token_count)) {
+    __trap();
+  }
   const int64_t channel =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (channel >= dim) {
     return;
   }
-  const int64_t slot = state_indices[row];
   const int64_t input_offset =
       row * input_batch_stride + channel * input_channel_stride;
-  const int64_t token_count = Width > 0 ? Width : seq_len;
   const int64_t output_offset = row * dim * token_count + channel;
   if (slot < 0) {
     for (int64_t token = 0; token < token_count; ++token) {
@@ -2900,17 +3133,29 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
     }
     return;
   }
-  if (invalid_conv_verify_row(
-          slot, accepted[row], num_state_slots, token_count)) {
+  if (invalid_conv_verify_row(slot, acc, num_state_slots, token_count)) {
     return;
   }
   const int64_t state_offset =
       slot * state_slot_stride + channel * state_channel_stride;
-  const int64_t start = accepted[row] - 1;
+  const int64_t start = acc - 1;
   float history[3];
-  for (int32_t index = 0; index < 3; ++index) {
-    history[index] = static_cast<float>(
-        state[state_offset + (start + index) * state_history_stride]);
+  const int64_t r_slot =
+      read_indices != nullptr ? static_cast<int64_t>(read_indices[row]) : slot;
+  const bool valid_init =
+      (has_initial_state == nullptr || has_initial_state[row]) && r_slot >= 0 &&
+      r_slot < num_state_slots;
+  if (valid_init) {
+    const int64_t read_offset =
+        r_slot * state_slot_stride + channel * state_channel_stride;
+    for (int32_t index = 0; index < 3; ++index) {
+      history[index] = static_cast<float>(
+          state[read_offset + (start + index) * state_history_stride]);
+    }
+  } else {
+    history[0] = 0.0f;
+    history[1] = 0.0f;
+    history[2] = 0.0f;
   }
   const float prefix0 = history[1];
   const float prefix1 = history[2];
@@ -2941,6 +3186,8 @@ void launch_causal_conv_spec_verify(const torch::Tensor& input,
                                     torch::Tensor& state,
                                     const torch::Tensor& indices,
                                     const torch::Tensor& accepted,
+                                    const int32_t* read_indices_ptr,
+                                    const bool* has_init_ptr,
                                     torch::Tensor& output,
                                     dim3 grid,
                                     cudaStream_t stream) {
@@ -2951,6 +3198,8 @@ void launch_causal_conv_spec_verify(const torch::Tensor& input,
                                       state.data_ptr<Scalar>(),
                                       indices.data_ptr<int64_t>(),
                                       accepted.data_ptr<int64_t>(),
+                                      read_indices_ptr,
+                                      has_init_ptr,
                                       state.size(0),
                                       input.size(1),
                                       input.size(2),
@@ -2973,6 +3222,9 @@ struct ConvSuperstateArgs {
   int64_t cs_bs, cs_ds, cs_ts;
   const int32_t* cache_indices;
   const accepted_t* accepted_tokens;
+  const int32_t* read_indices;
+  const bool* has_initial_state;
+  int64_t num_state_slots;
   scalar_t* out;
   int64_t o_bs, o_ds, o_ts;
   int32_t batch;
@@ -2988,7 +3240,9 @@ ConvSuperstateArgs<scalar_t, accepted_t> make_conv_superstate_args(
     const torch::Tensor& cache_indices,
     const torch::Tensor& accepted,
     torch::Tensor& out,
-    bool silu_activation) {
+    bool silu_activation,
+    const int32_t* read_indices = nullptr,
+    const bool* has_initial_state = nullptr) {
   ConvSuperstateArgs<scalar_t, accepted_t> args;
   args.x = reinterpret_cast<const scalar_t*>(x.data_ptr());
   args.x_bs = x.stride(0);
@@ -3004,6 +3258,9 @@ ConvSuperstateArgs<scalar_t, accepted_t> make_conv_superstate_args(
   args.cache_indices = cache_indices.data_ptr<int32_t>();
   args.accepted_tokens =
       reinterpret_cast<const accepted_t*>(accepted.data_ptr());
+  args.read_indices = read_indices;
+  args.has_initial_state = has_initial_state;
+  args.num_state_slots = conv_state.size(0);
   args.out = reinterpret_cast<scalar_t*>(out.data_ptr());
   args.o_bs = out.stride(0);
   args.o_ds = out.stride(1);
@@ -3052,9 +3309,24 @@ __device__ __forceinline__ void conv1d_mtp_verify_superstate_channel(
   scalar_t* state_row =
       args.conv_state + cache_idx * args.cs_bs + d * args.cs_ds;
   scalar_t hist_raw[kHistLen];
+  const int64_t r_slot = args.read_indices != nullptr
+                             ? static_cast<int64_t>(args.read_indices[b])
+                             : static_cast<int64_t>(cache_idx);
+  const bool valid_init =
+      (args.has_initial_state == nullptr || args.has_initial_state[b]) &&
+      r_slot >= 0 && r_slot < args.num_state_slots;
+  if (valid_init) {
+    const scalar_t* read_row =
+        args.conv_state + r_slot * args.cs_bs + d * args.cs_ds;
 #pragma unroll
-  for (int32_t h = 0; h < kHistLen; ++h) {
-    hist_raw[h] = state_row[static_cast<int64_t>(accepted + h) * args.cs_ts];
+    for (int32_t h = 0; h < kHistLen; ++h) {
+      hist_raw[h] = read_row[static_cast<int64_t>(accepted + h) * args.cs_ts];
+    }
+  } else {
+#pragma unroll
+    for (int32_t h = 0; h < kHistLen; ++h) {
+      hist_raw[h] = from_f32<scalar_t>(0.f);
+    }
   }
   float hist[kHistLen];
 #pragma unroll
@@ -3146,6 +3418,8 @@ void launch_causal_conv1d_mtp_verify_superstate_proj(
     const torch::Tensor& proj_input,
     const torch::Tensor& proj_weight,
     torch::Tensor& proj_output,
+    const int32_t* read_indices_ptr,
+    const bool* has_init_ptr,
     cudaStream_t stream) {
   using scalar_t = __nv_bfloat16;
   constexpr int32_t kWidth = 4;
@@ -3166,7 +3440,9 @@ void launch_causal_conv1d_mtp_verify_superstate_proj(
               cache_indices,
               accepted,
               out,
-              /*silu_activation=*/true),
+              /*silu_activation=*/true,
+              read_indices_ptr,
+              has_init_ptr),
           conv_blocks,
           reinterpret_cast<const __mt_bfloat16*>(proj_input.data_ptr()),
           reinterpret_cast<const __mt_bfloat16*>(proj_weight.data_ptr()),
@@ -3186,6 +3462,8 @@ void dispatch_causal_conv1d_mtp_verify_superstate_proj(
     const torch::Tensor& proj_input,
     const torch::Tensor& proj_weight,
     torch::Tensor& proj_output,
+    const int32_t* read_indices_ptr,
+    const bool* has_init_ptr,
     cudaStream_t stream) {
   switch (x.size(2)) {
 #define XLLM_CONV1D_MTP_PROJ_CASE(SEQ_LEN)                                \
@@ -3200,6 +3478,8 @@ void dispatch_causal_conv1d_mtp_verify_superstate_proj(
         proj_input,                                                       \
         proj_weight,                                                      \
         proj_output,                                                      \
+        read_indices_ptr,                                                 \
+        has_init_ptr,                                                     \
         stream);                                                          \
     return;
     XLLM_CONV1D_MTP_PROJ_CASE(2)
@@ -3262,7 +3542,9 @@ torch::Tensor causal_conv1d_spec_verify(
     const torch::Tensor& weight,
     torch::Tensor& state,
     const torch::Tensor& state_indices,
-    const torch::Tensor& num_accepted_tokens) {
+    const torch::Tensor& num_accepted_tokens,
+    const std::optional<torch::Tensor>& read_indices,
+    const std::optional<torch::Tensor>& has_initial_state) {
   CHECK_EQ(input.dim(), 3);
   CHECK_EQ(state.dim(), 3);
   CHECK(input.scalar_type() == torch::kBFloat16 ||
@@ -3284,6 +3566,28 @@ torch::Tensor causal_conv1d_spec_verify(
       num_accepted_tokens.to(torch::kLong).contiguous();
   CHECK_EQ(indices.numel(), input.size(0));
   CHECK_EQ(accepted.numel(), input.size(0));
+  torch::Tensor read_i32;
+  const int32_t* read_indices_ptr = nullptr;
+  if (read_indices.has_value() && read_indices->defined()) {
+    CHECK(read_indices->device() == input.device());
+    CHECK_EQ(read_indices->numel(), input.size(0));
+    read_i32 = (read_indices->scalar_type() == torch::kInt32 &&
+                read_indices->is_contiguous())
+                   ? *read_indices
+                   : read_indices->to(torch::kInt32).contiguous();
+    read_indices_ptr = read_i32.data_ptr<int32_t>();
+  }
+  torch::Tensor init_bool;
+  const bool* has_init_ptr = nullptr;
+  if (has_initial_state.has_value() && has_initial_state->defined()) {
+    CHECK(has_initial_state->device() == input.device());
+    CHECK_EQ(has_initial_state->numel(), input.size(0));
+    init_bool = (has_initial_state->scalar_type() == torch::kBool &&
+                 has_initial_state->is_contiguous())
+                    ? *has_initial_state
+                    : has_initial_state->to(torch::kBool).contiguous();
+    has_init_ptr = init_bool.data_ptr<bool>();
+  }
   torch::Tensor output =
       torch::empty({input.size(0), input.size(2), input.size(1)},
                    input.options())
@@ -3296,27 +3600,40 @@ torch::Tensor causal_conv1d_spec_verify(
       static_cast<uint32_t>((input.size(1) + kThreads - 1) / kThreads),
       static_cast<uint32_t>(input.size(0)));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const uint32_t check_blocks = static_cast<uint32_t>(
-      (input.size(0) + kConvVerifyCheckThreads - 1) / kConvVerifyCheckThreads);
-  validate_conv_verify_rows<<<check_blocks,
-                              kConvVerifyCheckThreads,
-                              0,
-                              stream>>>(indices.data_ptr<int64_t>(),
-                                        accepted.data_ptr<int64_t>(),
-                                        input.size(0),
-                                        state.size(0),
-                                        input.size(2));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
   DISPATCH_HALF_TYPES(input.scalar_type(), "causal_conv1d_spec_verify", [&] {
     if (input.size(2) == 4) {
-      launch_causal_conv_spec_verify<scalar_t, 4>(
-          input, w, state, indices, accepted, output, grid, stream);
+      launch_causal_conv_spec_verify<scalar_t, 4>(input,
+                                                  w,
+                                                  state,
+                                                  indices,
+                                                  accepted,
+                                                  read_indices_ptr,
+                                                  has_init_ptr,
+                                                  output,
+                                                  grid,
+                                                  stream);
     } else if (input.size(2) == 8) {
-      launch_causal_conv_spec_verify<scalar_t, 8>(
-          input, w, state, indices, accepted, output, grid, stream);
+      launch_causal_conv_spec_verify<scalar_t, 8>(input,
+                                                  w,
+                                                  state,
+                                                  indices,
+                                                  accepted,
+                                                  read_indices_ptr,
+                                                  has_init_ptr,
+                                                  output,
+                                                  grid,
+                                                  stream);
     } else {
-      launch_causal_conv_spec_verify<scalar_t, 0>(
-          input, w, state, indices, accepted, output, grid, stream);
+      launch_causal_conv_spec_verify<scalar_t, 0>(input,
+                                                  w,
+                                                  state,
+                                                  indices,
+                                                  accepted,
+                                                  read_indices_ptr,
+                                                  has_init_ptr,
+                                                  output,
+                                                  grid,
+                                                  stream);
     }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -3358,7 +3675,9 @@ void causal_conv1d_mtp_verify_with_projection(
     torch::Tensor output,
     const torch::Tensor& proj_input,
     const torch::Tensor& proj_weight,
-    torch::Tensor proj_output) {
+    torch::Tensor proj_output,
+    const std::optional<torch::Tensor>& read_indices,
+    const std::optional<torch::Tensor>& has_initial_state) {
   check_mtp_verify_conv_args(
       x, weight, conv_state, cache_indices, num_accepted_tokens, output);
   CHECK(causal_conv1d_mtp_verify_with_projection_supported(x.size(0),
@@ -3375,6 +3694,28 @@ void causal_conv1d_mtp_verify_with_projection(
         proj_output.size(0) == proj_input.size(0) &&
         proj_output.size(1) == proj_weight.size(0))
       << "fused MTP conv projection output mismatch: " << proj_output.sizes();
+  torch::Tensor read_i32;
+  const int32_t* read_indices_ptr = nullptr;
+  if (read_indices.has_value() && read_indices->defined()) {
+    CHECK(read_indices->device() == x.device());
+    CHECK_EQ(read_indices->numel(), x.size(0));
+    read_i32 = (read_indices->scalar_type() == torch::kInt32 &&
+                read_indices->is_contiguous())
+                   ? *read_indices
+                   : read_indices->to(torch::kInt32).contiguous();
+    read_indices_ptr = read_i32.data_ptr<int32_t>();
+  }
+  torch::Tensor init_bool;
+  const bool* has_init_ptr = nullptr;
+  if (has_initial_state.has_value() && has_initial_state->defined()) {
+    CHECK(has_initial_state->device() == x.device());
+    CHECK_EQ(has_initial_state->numel(), x.size(0));
+    init_bool = (has_initial_state->scalar_type() == torch::kBool &&
+                 has_initial_state->is_contiguous())
+                    ? *has_initial_state
+                    : has_initial_state->to(torch::kBool).contiguous();
+    has_init_ptr = init_bool.data_ptr<bool>();
+  }
   const at::cuda::OptionalCUDAGuard guard(device_of(x));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (num_accepted_tokens.scalar_type() == torch::kInt32) {
@@ -3388,6 +3729,8 @@ void causal_conv1d_mtp_verify_with_projection(
         proj_input,
         proj_weight,
         proj_output,
+        read_indices_ptr,
+        has_init_ptr,
         stream);
   } else {
     dispatch_causal_conv1d_mtp_verify_superstate_proj<int64_t>(
@@ -3400,6 +3743,8 @@ void causal_conv1d_mtp_verify_with_projection(
         proj_input,
         proj_weight,
         proj_output,
+        read_indices_ptr,
+        has_init_ptr,
         stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
