@@ -160,15 +160,6 @@ class NpuQwen3_5DecoderLayer(nn.Module):
         self.mlp.load_weights(weights.with_prefix("mlp."), context)
         self.mlp.process_weights_after_loading()
 
-    def prepare_device_weights(self) -> None:
-        """Finish device layouts skipped during Host loading, without reloading."""
-        if self.layer_type == "full_attention":
-            self.self_attn.o_proj.process_weights_after_loading()
-        else:
-            self.linear_attn.out_proj.process_weights_after_loading()
-        self.mlp.process_weights_after_loading()
-        self.prepare_weights_nz()
-
     def prepare_weights_nz(self) -> None:
         """Request NZ packing for the target model's NPU weights.
 

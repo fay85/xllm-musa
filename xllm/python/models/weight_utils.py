@@ -73,11 +73,7 @@ class WeightLoader:
         src_prefixes: Sequence[str] = ("",),
         name_aliases: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> None:
-        # Snapshot params/buffers by name; callers must mutate ``.data`` in
-        # place rather than reassigning parameters (e.g. via ``setattr``), or
-        # this cache goes stale.
-        self._tensors_by_name: dict[str, torch.Tensor] = dict(model.named_parameters())
-        self._tensors_by_name.update(model.named_buffers())
+        self._model = model
         self._state_dicts = state_dicts
         cfg = cast(MoeParallelConfig, model.cfg)
         self.tp_size = cfg.tp_size
@@ -145,16 +141,21 @@ class WeightLoader:
         piece = t.narrow(dim, rank * chunk_size, chunk_size)
         return piece.contiguous() if contiguous else piece
 
-    def release_layer_tensors(self, layer_prefix: str) -> None:
-        """Drop loading references after the adapter offloads a finalized layer."""
-        self._tensors_by_name = {
-            name: tensor for name, tensor in self._tensors_by_name.items() if not name.startswith(layer_prefix)
-        }
+    def _resolve_target(self, param_name: str) -> torch.Tensor:
+        path, _, leaf = param_name.rpartition(".")
+        try:
+            module = self._model.get_submodule(path) if path else self._model
+        except AttributeError as error:
+            raise KeyError(f"no parameter/buffer named {param_name}") from error
+        target = module._parameters.get(leaf)
+        if target is None:
+            target = module._buffers.get(leaf)
+        if target is None:
+            raise KeyError(f"no parameter/buffer named {param_name}")
+        return target
 
     def copy_in(self, param_name: str, tensor: torch.Tensor) -> None:
-        param = self._tensors_by_name.get(param_name)
-        if param is None:
-            raise KeyError(f"no parameter/buffer named {param_name}")
+        param = self._resolve_target(param_name)
         # copy_ streams the H2D transfer and dtype cast in one shot;
         # a prior tensor.to(device=...) would materialize a full device
         # temporary and spike peak HBM on stacked MoE experts.

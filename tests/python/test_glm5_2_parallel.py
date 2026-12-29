@@ -575,6 +575,11 @@ def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch:
             weight_streaming_resident_prefix_layers=1,
         )
     )
+    assert not streamed.model.layers[0].input_layernorm.weight.is_meta
+    for layer in streamed.model.layers[1:]:
+        assert all(tensor.is_meta for tensor in layer.weight_binding().tensors())
+        if layer.self_attn.indexer is not None:
+            assert not layer.self_attn.indexer.hadamard.is_meta
     state.loaded.clear()
     streamed.load_weights([state])
     assert all(reference() is None for reference in storage.old_references)
@@ -602,6 +607,8 @@ def test_standard_glm_streaming_loads_final_quantized_local_weights(monkeypatch:
             actual.weight_binding().tensors(), expected.weight_binding().tensors(), strict=True
         ):
             torch.testing.assert_close(tensor, reference)
+        if actual.self_attn.indexer is not None:
+            torch.testing.assert_close(actual.self_attn.indexer.hadamard, expected.self_attn.indexer.hadamard)
         assert actual.self_attn._prolog_weight_dq is actual.self_attn.q_a_proj._w8a8.weight
         assert actual.self_attn._prolog_scale_dq.data_ptr() == actual.self_attn.q_a_proj._w8a8.weight_scale.data_ptr()
         if layer_id > 0:

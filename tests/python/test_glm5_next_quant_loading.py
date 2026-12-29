@@ -320,6 +320,9 @@ def test_glm5_next_rolling_weight_lifecycle_kda_and_mla(monkeypatch: pytest.Monk
         )
     )
     assert [layer.weight_streaming_active for layer in streamed.model.layers] == [False, True, True, True]
+    assert not streamed.model.layers[0].input_layernorm.weight.is_meta
+    for layer in streamed.model.layers[1:]:
+        assert all(tensor.is_meta for tensor in layer.weight_binding().tensors())
     assert streamed.model.layers[1].self_attn.forget_gate.A_log.dtype == torch.float32
     comm_ctx = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
     streamed.model.layers[1].mlp.register_buffer("mega_moe_context", comm_ctx, persistent=False)

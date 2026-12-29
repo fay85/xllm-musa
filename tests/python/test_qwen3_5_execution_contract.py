@@ -611,9 +611,17 @@ def test_streaming_parameter_bindings_preserve_shape_and_storage_aliases() -> No
     layer.register_buffer("unused_scale", torch.empty(0))
     layer.register_buffer("scratch", torch.zeros(4))
     binding = LayerWeightBinding(layer, ("weight_scale", "unused_scale"))
-    scale = layer.weight_scale
-    binding.move_for_loading(torch.device("cpu"))
-    assert layer.weight_scale is scale  # Checkpoint-loader references stay valid.
+    binding.release_to_placeholders()
+    assert layer.first.weight.is_meta
+    assert layer.second.weight is layer.first.weight
+    assert layer.first.weight.shape == (4, 4)
+    assert layer.weight_scale.is_meta
+    assert not layer.scratch.is_meta
+    binding.allocate_for_loading(torch.device("cpu"))
+    assert not layer.first.weight.is_meta
+    assert layer.second.weight is layer.first.weight
+    assert not layer.weight_scale.is_meta
+    assert torch.count_nonzero(layer.weight_scale) == 0
     original = binding.tensors()
     assert len(original) == 3
     assert original[0].data_ptr() == original[1].data_ptr()
@@ -778,3 +786,96 @@ def test_qwen_rolling_weight_capability(overrides: dict, expected: bool) -> None
 
     config = {"sequence_parallel_enabled": False, **overrides}
     assert qwen3_5.Qwen3_5ForCausalLM.supports_rolling_weight(config) is expected
+
+
+def test_qwen_streaming_loads_layers_from_meta_placeholders() -> None:
+    from xllm.python.model_loader.weight_streaming import LayerWeightBinding
+    from xllm.python.models import qwen3_5
+
+    class ToyLayer(nn.Module):
+        def __init__(self, layer_id: int) -> None:
+            super().__init__()
+            self.layer_id = layer_id
+            self.weight = nn.Parameter(torch.ones(4, 4))
+            self.nz_calls = 0
+
+        def load_weights(self, weights, context) -> None:
+            del context
+            weights.load_tensor(self.weight, "weight")
+
+        def prepare_weights_nz(self) -> None:
+            self.nz_calls += 1
+
+    class FakeStateDict:
+        def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+            self._tensors = tensors
+
+        def has(self, name: str) -> bool:
+            return name in self._tensors
+
+        def get_tensor(self, name: str) -> torch.Tensor:
+            return self._tensors[name]
+
+    model = qwen3_5.Qwen3_5ForCausalLM.__new__(qwen3_5.Qwen3_5ForCausalLM)
+    nn.Module.__init__(model)
+    model.cfg = SimpleNamespace(
+        tp_size=1,
+        tp_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        world_size=1,
+        moe_tp_size=1,
+        moe_tp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        tie_word_embeddings=False,
+    )
+    model.dtype = torch.float32
+    model.device = torch.device("cpu")
+    model.model = nn.Module()
+    model.model.embed_tokens = SimpleNamespace(weight=nn.Parameter(torch.zeros(8, 4)))
+    model.model.norm = SimpleNamespace(weight=nn.Parameter(torch.zeros(4)))
+    model.lm_head = SimpleNamespace(weight=nn.Parameter(torch.zeros(8, 4)))
+    model.model.layers = nn.ModuleList([ToyLayer(i) for i in range(3)])
+    model.model._weight_bindings = {}
+    for layer_id in (1, 2):
+        binding = LayerWeightBinding(model.model.layers[layer_id])
+        binding.release_to_placeholders()
+        model.model._weight_bindings[layer_id] = binding
+
+    assert not model.model.layers[0].weight.is_meta
+    assert model.model.layers[1].weight.is_meta
+    assert model.model.layers[2].weight.is_meta
+
+    staged: dict[int, list[torch.Tensor]] = {}
+    order: list[int] = []
+
+    def append_layer(layer_id: int, weights: list[torch.Tensor]) -> None:
+        assert all(not w.is_meta for w in weights)
+        # Future streamed layers must still be meta placeholders when layer_id stages.
+        for later_id in range(layer_id + 1, 3):
+            assert model.model.layers[later_id].weight.is_meta
+        # Earlier streamed layers must already have been released back to meta.
+        for earlier_id in range(1, layer_id):
+            assert model.model.layers[earlier_id].weight.is_meta
+        order.append(layer_id)
+        staged[layer_id] = [w.clone() for w in weights]
+
+    model.model._weight_storage = SimpleNamespace(append_layer=append_layer)
+    tensors = {
+        "model.embed_tokens.weight": torch.full((8, 4), 1.0),
+        "model.norm.weight": torch.full((4,), 2.0),
+        "lm_head.weight": torch.full((8, 4), 3.0),
+        "model.layers.0.weight": torch.full((4, 4), 10.0),
+        "model.layers.1.weight": torch.full((4, 4), 11.0),
+        "model.layers.2.weight": torch.full((4, 4), 12.0),
+    }
+    model.load_weights([FakeStateDict(tensors)])
+
+    assert order == [0, 1, 2]
+    assert not model.model.layers[0].weight.is_meta
+    assert model.model.layers[1].weight.is_meta
+    assert model.model.layers[2].weight.is_meta
+    torch.testing.assert_close(model.model.layers[0].weight, tensors["model.layers.0.weight"])
+    torch.testing.assert_close(staged[1][0], tensors["model.layers.1.weight"])
+    torch.testing.assert_close(staged[2][0], tensors["model.layers.2.weight"])

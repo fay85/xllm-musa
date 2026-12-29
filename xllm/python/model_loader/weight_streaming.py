@@ -85,29 +85,53 @@ class LayerWeightBinding:
             cast(torch.Tensor, module._buffers[name]).detach() for module, name in self._buffers
         ]
 
-    def move_for_loading(self, device: torch.device) -> None:
+    def allocate_for_loading(self, device: torch.device) -> None:
+        """Materialize placeholder weights on ``device`` before checkpoint loading."""
         # Do not call layer.to(): rotary and other shared/non-weight buffers
-        # must remain on their compute device.
+        # must remain on their compute device. Zero-initialize so optional
+        # tensors omitted from a checkpoint keep deterministic zero defaults.
+        parameters: dict[int, nn.Parameter] = {}
         for module, name in self._parameters:
             parameter = cast(nn.Parameter, module._parameters[name])
-            parameter.data = parameter.data.to(device)
+            allocated = parameters.get(id(parameter))
+            if allocated is None:
+                allocated = nn.Parameter(
+                    torch.zeros(parameter.shape, dtype=parameter.dtype, device=device),
+                    requires_grad=False,
+                )
+                parameters[id(parameter)] = allocated
+            module._parameters[name] = allocated
+
+        buffers: dict[int, torch.Tensor] = {}
         for module, name in self._buffers:
-            # Checkpoint loaders cache the Tensor object during initialization.
-            # Preserve its identity when moving it back to the compute device.
             buffer = cast(torch.Tensor, module._buffers[name])
-            buffer.data = buffer.data.to(device)
+            allocated = buffers.get(id(buffer))
+            if allocated is None:
+                allocated = torch.zeros(buffer.shape, dtype=buffer.dtype, device=device)
+                buffers[id(buffer)] = allocated
+            module._buffers[name] = allocated
 
     def release_to_placeholders(self) -> None:
+        parameters: dict[int, nn.Parameter] = {}
         for module, name in self._parameters:
             parameter = cast(nn.Parameter, module._parameters[name])
-            module._parameters[name] = nn.Parameter(
-                torch.empty(parameter.shape, dtype=parameter.dtype, device="meta"),
-                requires_grad=False,
-            )
+            placeholder = parameters.get(id(parameter))
+            if placeholder is None:
+                placeholder = nn.Parameter(
+                    torch.empty(parameter.shape, dtype=parameter.dtype, device="meta"),
+                    requires_grad=False,
+                )
+                parameters[id(parameter)] = placeholder
+            module._parameters[name] = placeholder
 
+        buffers: dict[int, torch.Tensor] = {}
         for module, name in self._buffers:
             buffer = cast(torch.Tensor, module._buffers[name])
-            module._buffers[name] = torch.empty(buffer.shape, dtype=buffer.dtype, device="meta")
+            placeholder = buffers.get(id(buffer))
+            if placeholder is None:
+                placeholder = torch.empty(buffer.shape, dtype=buffer.dtype, device="meta")
+                buffers[id(buffer)] = placeholder
+            module._buffers[name] = placeholder
 
     def prepare(self, tensors: list[torch.Tensor]) -> WeightReferences:
         """Wrap Native views once so later binds only replace references."""

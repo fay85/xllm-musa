@@ -3376,7 +3376,7 @@ class Glm5NextModel(nn.Module):
             )
             layer.to(device=device, dtype=dtype)
             if weight_storage is not None and i >= resident_layers:
-                layer.weight_binding().move_for_loading(torch.device("cpu"))
+                layer.weight_binding().release_to_placeholders()
             self.layers.append(layer)
         self.norm = Glm5NextRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.hc_head = Glm5NextHyperHead()
@@ -3680,7 +3680,7 @@ class Glm5NextForCausalLM(PyModelBase):
         for i in range(self.cfg.n_layers):
             layer = self.model.layers[i]
             if storage is not None and i >= resident_layers:
-                layer.weight_binding().move_for_loading(self.device)
+                layer.weight_binding().allocate_for_loading(self.device)
             p = f"model.layers.{i}."
             L.load_fp(p + "input_layernorm.weight")
             L.load_fp(p + "post_attention_layernorm.weight")

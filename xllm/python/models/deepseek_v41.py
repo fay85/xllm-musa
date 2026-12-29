@@ -3683,7 +3683,7 @@ class DeepseekV41Model(nn.Module):
                 weight_streaming_active=weight_storage is not None and i >= resident_layers,
             )
             if weight_storage is not None and i >= resident_layers:
-                layer.weight_binding().move_for_loading(torch.device("cpu"))
+                layer.weight_binding().release_to_placeholders()
             self.layers.append(layer)
         self.norm = DeepseekV41RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         # RoPE tables: ratio-0 layers use theta 10000 with YaRN OFF; ratio>0
@@ -5524,7 +5524,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
         for i in range(cfg.n_layers):
             layer = self.model.layers[i]
             if storage is not None and i >= resident_layers:
-                layer.weight_binding().move_for_loading(self.device)
+                layer.weight_binding().allocate_for_loading(self.device)
             ck = f"layers.{i}."
             pm = f"model.layers.{i}."
             attn = layer.self_attn
@@ -5616,7 +5616,6 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 storage.append_layer(i, binding.tensors())
                 if i >= resident_layers:
                     binding.release_to_placeholders()
-                    loader.release_layer_tensors(pm)
                     self.model._weight_bindings[i] = binding
         loader.copy_in("model.norm.weight", loader.load_tensor("norm.weight"))
         self._load_lm_head(loader)

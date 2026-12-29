@@ -1298,10 +1298,8 @@ class Glm52DecoderLayer(nn.Module):
             self.mlp = Glm52MoE(cfg, layer_id, dtype, device, comm_policy=comm_policy)
 
     def weight_binding(self) -> LayerWeightBinding:
-        """Declare immutable layer state; communication/scratch stay resident."""
+        """Declare immutable layer weights; constants and comm/scratch stay resident."""
         buffers = ["self_attn.W_UK", "self_attn.W_UV"]
-        if self.self_attn.indexer is not None:
-            buffers.append("self_attn.indexer.hadamard")
         if isinstance(self.mlp, Glm52MoE):
             buffers.extend(
                 f"mlp.{name}"
@@ -1382,7 +1380,7 @@ class Glm52Model(nn.Module):
                 weight_streaming_active=weight_storage is not None and i >= resident_layers,
             )
             if weight_storage is not None and i >= resident_layers:
-                layer.weight_binding().move_for_loading(torch.device("cpu"))
+                layer.weight_binding().release_to_placeholders()
             self.layers.append(layer)
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.rotary = Glm52YarnRotaryEmbedding(
@@ -1510,7 +1508,7 @@ class Glm52ForCausalLM(PyModelBase):
 
         for i, layer in enumerate(cast(Sequence[Glm52DecoderLayer], self.model.layers)):
             if storage is not None and i >= resident_layers:
-                layer.weight_binding().move_for_loading(self.device)
+                layer.weight_binding().allocate_for_loading(self.device)
             p = f"model.layers.{i}."
             loader.copy_replicated(p + "input_layernorm.weight")
             loader.copy_replicated(p + "post_attention_layernorm.weight")
@@ -1540,7 +1538,6 @@ class Glm52ForCausalLM(PyModelBase):
                 if i >= resident_layers:
                     binding.release_to_placeholders()
                     layer.self_attn.refresh_weight_aliases()
-                    loader.release_layer_tensors(p)
                     self.model._weight_bindings[i] = binding
 
         loader.copy_replicated("model.norm.weight")

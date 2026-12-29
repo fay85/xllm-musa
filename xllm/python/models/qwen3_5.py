@@ -45,6 +45,7 @@ from xllm.python.model_loader import (
     StateDictLike,
     gqa_head_split,
     load_causal_lm_weights,
+    load_lm_head,
 )
 from xllm.python.model_loader.weight_streaming import (
     LayerWeightBinding,
@@ -420,7 +421,7 @@ class Qwen3_5Model(nn.Module):
             layer.weight_streaming_active = weight_storage is not None and i >= resident_layers
             if weight_storage is not None and i >= resident_layers:
                 binding = LayerWeightBinding(layer)
-                binding.move_for_loading(torch.device("cpu"))
+                binding.release_to_placeholders()
                 self._weight_bindings[i] = binding
             self.layers.append(layer)
         self.norm = decoder_layer_cls.normalization_cls(
@@ -531,28 +532,57 @@ class Qwen3_5ForCausalLM(PyModelBase):
             src_prefixes=("model.language_model.", "model.", ""),
         )
         context = ParallelLoadContext.from_config(self.cfg)
-        load_causal_lm_weights(
-            self.model,
+        prepare_nz = self.device.type in ("npu", "privateuseone") and self.dtype == torch.bfloat16
+        storage = self.model._weight_storage
+        if storage is None:
+            load_causal_lm_weights(
+                self.model,
+                self.lm_head.weight,
+                all_weights,
+                context,
+                tie_word_embeddings=self.cfg.tie_word_embeddings,
+                embed_fallback=True,
+            )
+            if not prepare_nz:
+                return
+            # Only the target model requests NZ; MTP keeps its existing load path.
+            self.lm_head.weight.data = kernels.prepare_weights_nz(self.lm_head.weight.data)
+            for layer in self.model.layers:
+                layer.prepare_weights_nz()
+            return
+
+        backbone = all_weights.bind_source_root("norm.weight")
+        backbone.load_tensor(
+            self.model.embed_tokens.weight,
+            "embed_tokens.weight",
+            dim=1,
+            rank=context.tp_rank,
+            world_size=context.tp_size,
+        )
+        backbone.load_tensor(self.model.norm.weight, "norm.weight")
+        load_lm_head(
             self.lm_head.weight,
+            backbone,
             all_weights,
             context,
             tie_word_embeddings=self.cfg.tie_word_embeddings,
             embed_fallback=True,
         )
-        if self.device.type not in ("npu", "privateuseone") or self.dtype != torch.bfloat16:
-            return
-        # Only the target model requests NZ; MTP keeps its existing load path.
-        self.lm_head.weight.data = kernels.prepare_weights_nz(self.lm_head.weight.data)
+        if prepare_nz:
+            # Only the target model requests NZ; MTP keeps its existing load path.
+            self.lm_head.weight.data = kernels.prepare_weights_nz(self.lm_head.weight.data)
         for layer_id, layer in enumerate(self.model.layers):
             binding = self.model._weight_bindings.get(layer_id)
-            if binding is None:
+            if binding is not None:
+                binding.allocate_for_loading(self.device)
+            layer.load_weights(backbone.with_prefix(f"layers.{layer_id}."), context)
+            if prepare_nz:
                 layer.prepare_weights_nz()
-                if self.model._weight_storage is not None:
-                    self.model._weight_storage.append_layer(layer_id, LayerWeightBinding(layer).tensors())
-            else:
-                binding.move_for_loading(self.device)
-                layer.prepare_device_weights()
-                self.model._weight_storage.append_layer(layer_id, binding.tensors())
+            storage.append_layer(
+                layer_id,
+                (binding if binding is not None else LayerWeightBinding(layer)).tensors(),
+            )
+            if binding is not None:
                 binding.release_to_placeholders()
 
     def prepare_streamed_weight_bindings(

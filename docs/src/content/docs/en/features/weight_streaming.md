@@ -46,20 +46,20 @@ streaming configuration fails initialization rather than silently disabling it.
 ## Standard GLM5.3 loading
 
 The GLM adapter constructs each layer on its compute device so that MoE retains
-its NPU/EP execution configuration, then stages nonresident layer weights on
-CPU immediately. Loading uses the existing checkpoint probe, TP slices and
+its NPU/EP execution configuration, then releases nonresident layer weights to
+meta placeholders immediately and materializes one layer at a time on the
+compute device during checkpoint loading. Loading uses the existing checkpoint probe, TP slices and
 local EP expert ranges. Quantized modules are resolved and NZ conversion is
 completed once, before a layer is appended to Native storage.
 
 Packing includes nonempty Parameters and explicitly declared immutable buffers:
-MLA `W_UK`/`W_UV`, indexer Hadamard weights, dynamic-linear scales/offsets, router
+MLA `W_UK`/`W_UV`, dynamic-linear scales/offsets, router
 correction bias, and routed-expert scales (including encoded MegaMoE scales
-when used). Runtime scratch, communication context and shared rotary storage
-are not rolled. Empty FP/expert placeholders are not packed.
+when used). Runtime scratch, communication context, constant indexer Hadamard tables, and
+shared rotary storage are not rolled. Empty FP/expert placeholders are not packed.
 
 After packing a nonresident layer, the adapter replaces its tensors with meta
-placeholders, releases the checkpoint loaders' cached references and refreshes
-prolog aliases. After Native buffer allocation it binds the final views once
+placeholders and refreshes prolog aliases. After Native buffer allocation it binds the final views once
 and refreshes those aliases again. Neither binding nor forward repeats format
 conversion. This release order prevents an old scale/weight alias or loader
 cache from retaining the original HBM allocation.

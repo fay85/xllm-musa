@@ -4431,6 +4431,11 @@ def test_v41_ascend_rolling_weight_lifecycle_excludes_engram(tmp_path: Path, mon
         }
     )
     assert [layer.weight_streaming_active for layer in streamed.model.layers] == [False, True, True]
+    assert not streamed.model.layers[0].input_layernorm.weight.is_meta
+    for layer_id in (1, 2):
+        assert all(tensor.is_meta for tensor in streamed.model.layers[layer_id].weight_binding().tensors())
+    assert streamed.model.layers[1].engram is not None
+    assert streamed.model.layers[1].engram.embed_tokens.weight.device.type == "cpu"
     comm_ctx = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
     streamed.model.layers[1].mlp.register_buffer("mega_moe_context", comm_ctx, persistent=False)
     streamed.load_weights([_FakeStateDict(tensors)])
