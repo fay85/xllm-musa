@@ -1198,7 +1198,7 @@ TEST_F(DisaggPDServiceImplTest,
   pool_options.block_pools()[BlockType::KV] = 16;
   pool_options.block_pools()[BlockType::LINEAR] = 8;
   FakeEngine engine(pool_options);
-  ASSERT_FALSE(engine.block_manager_pool()->options().enable_prefix_cache());
+  ASSERT_TRUE(engine.block_manager_pool()->options().enable_prefix_cache());
 
   DisaggPDScheduler::Options options;
   options.enable_disagg_pd(true)

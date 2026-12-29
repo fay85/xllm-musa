@@ -404,13 +404,6 @@ void configure_device_block_manager(BlockManagerPool::Options& block_options,
       .num_blocks(kv == hbm.end() ? 0U : static_cast<uint32_t>(kv->second))
       .num_speculative_tokens(runtime_options.num_speculative_tokens())
       .block_pools(std::move(pools));
-  if ((block_options.instance_is_decode() ||
-       runtime_options.instance_role() == InstanceRole::DECODE) &&
-      hbm.contains(BlockType::LINEAR) && block_options.enable_prefix_cache()) {
-    block_options.enable_prefix_cache(false);
-    LOG(INFO) << "Disabling prefix cache on decode instance for LINEAR "
-                 "attention model.";
-  }
   block_options.enable_swa_prefix_replay(false);
   if (!ModelConfig::get_instance().enable_swa_bounded_replay() ||
       !block_options.enable_prefix_cache()) {

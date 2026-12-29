@@ -116,13 +116,15 @@ DisaggPDServiceImpl::RequestBuildResult DisaggPDServiceImpl::generate_request(
   // instance: only the first sequence's KV is pulled from prefill, and
   // the remaining best_of-1 sequences are expanded locally and reuse the
   // first sequence's prompt KV via prefix cache.
-  const bool decode_prefix_cache_enabled =
+  const auto* pool =
+      engine_ == nullptr ? nullptr : engine_->block_manager_pool();
+  const bool can_share_prompt =
       ::xllm::KVCacheConfig::get_instance().enable_prefix_cache() &&
-      (engine_ == nullptr || engine_->block_manager_pool() == nullptr ||
-       engine_->block_manager_pool()->options().enable_prefix_cache());
-  if (req.best_of() > 1 && !decode_prefix_cache_enabled) {
+      (pool == nullptr || (pool->options().enable_prefix_cache() &&
+                           !pool->options().has_block_pool(BlockType::LINEAR)));
+  if (req.best_of() > 1 && !can_share_prompt) {
     LOG(ERROR) << "best_of > 1 in disaggregated PD mode requires "
-               << "prefix caching enabled on the decode instance, "
+               << "shareable prompt state on the decode instance, "
                << "request_id=" << req.req_id()
                << ", best_of=" << req.best_of();
     // Ordinary configuration failures retain main's retryable status. Query
@@ -132,9 +134,10 @@ DisaggPDServiceImpl::RequestBuildResult DisaggPDServiceImpl::generate_request(
               Status::invalid_parameter("logprob_token_ids requires best_of<=1",
                                         "best_of")};
     }
-    return {nullptr,
-            {StatusCode::UNKNOWN,
-             "best_of > 1 requires prefix caching on the decode instance"}};
+    return {
+        nullptr,
+        {StatusCode::UNKNOWN,
+         "best_of > 1 requires shareable prompt state on the decode instance"}};
   }
 
   if (!req.logprob_token_ids().empty()) {
