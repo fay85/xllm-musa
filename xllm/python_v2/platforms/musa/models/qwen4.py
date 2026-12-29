@@ -29,7 +29,6 @@ from xllm.python_v2.model_executor.forward_context import (
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.runner import RunnerConfig
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
-from xllm.python_v2.platforms.musa.decode_capacity import decode_request_limits
 from xllm.python_v2.utils.utils import merge_text_config
 
 from ..execution_metadatas.gdn_metadata import GdnMetadata, Qwen4GdnMetadataBuilder
@@ -54,9 +53,6 @@ from .qwen_vision import QwenVisionMixin
 
 @dataclass(frozen=True)
 class Qwen4Config(Qwen3_5Config):
-    num_speculative_tokens: int = 0
-    max_seqs_per_batch: int = 0
-    max_tokens_per_batch: int = 256
     hc_count: int = 4
     hc_lowrank: int = 256
     num_experts: int = 256
@@ -76,12 +72,6 @@ class Qwen4Config(Qwen3_5Config):
     indexer_compress_ratio: int = 4
     indexer_head_dim: int = 128
     indexer_n_heads: int = 4
-
-    @property
-    def decode_capacity(self) -> int:
-        width = self.num_speculative_tokens + 1
-        _, requests = decode_request_limits(self.max_seqs_per_batch, self.dp_size, self.max_tokens_per_batch, width)
-        return requests * width
 
     @classmethod
     def from_dict(cls, config):

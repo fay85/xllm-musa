@@ -29,6 +29,7 @@ from xllm.python_v2.model_executor.forward_context import (
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
 from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
+from xllm.python_v2.platforms.musa.decode_capacity import decode_request_limits
 from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
     GdnMetadata,
     InplaceVerifyGdnMetadataBuilder,
@@ -167,10 +168,21 @@ class Qwen3_5Config:
     moe_intermediate_size: int = 0
     shared_expert_intermediate_size: int = 0
     fp8: bool = False
+    num_speculative_tokens: int = 0
+    max_seqs_per_batch: int = 0
+    max_tokens_per_batch: int = 256
 
     @property
     def is_moe(self) -> bool:
         return self.num_experts > 0
+
+    # Shared with ops/qwen4_projection.py::fused_decode_rows via Qwen4MoE(cfg);
+    # replace with an explicit MoE operator config in a follow-up refactor.
+    @property
+    def decode_capacity(self) -> int:
+        width = self.num_speculative_tokens + 1
+        _, requests = decode_request_limits(self.max_seqs_per_batch, self.dp_size, self.max_tokens_per_batch, width)
+        return requests * width
 
     @classmethod
     def from_dict(cls, config: Mapping[str, object]) -> Qwen3_5Config:
@@ -261,6 +273,9 @@ class Qwen3_5Config:
             moe_intermediate_size=int(d.get("moe_intermediate_size", 0)),
             shared_expert_intermediate_size=int(d.get("shared_expert_intermediate_size", 0)),
             fp8=quant_method == "fp8",
+            num_speculative_tokens=0 if d.get("num_speculative_tokens") is None else int(d["num_speculative_tokens"]),
+            max_seqs_per_batch=0 if d.get("max_seqs_per_batch") is None else int(d["max_seqs_per_batch"]),
+            max_tokens_per_batch=256 if d.get("max_tokens_per_batch") is None else int(d["max_tokens_per_batch"]),
         )
         cfg.validate()
         return cfg
@@ -268,6 +283,8 @@ class Qwen3_5Config:
     def validate(self) -> None:
         if min(self.hidden_size, self.n_layers, self.n_heads, self.n_kv_heads, self.head_dim, self.vocab_size) <= 0:
             raise ValueError("Invalid Qwen3.5 model dimensions")
+        if min(self.num_speculative_tokens, self.max_seqs_per_batch, self.max_tokens_per_batch) < 0:
+            raise ValueError("Invalid Qwen3.5 batch or speculative token limits")
         if (
             self.tp_size <= 0
             or self.dp_size <= 0

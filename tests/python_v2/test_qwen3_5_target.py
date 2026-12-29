@@ -1609,6 +1609,14 @@ def test_qwen3_5_moe_reuses_qwen4_moe_and_preserves_qwen4_config() -> None:
     assert parsed.is_moe is True
     assert parsed.num_experts == 8
     assert parsed.moe_intermediate_size == 256
+    assert parsed.decode_capacity == 0
+    from xllm.python_v2.platforms.musa.ops.qwen4_projection import fused_decode_rows
+
+    assert fused_decode_rows(parsed) == 0
+    bf16_small = Qwen3_5Config.from_dict({**moe_cfg, "max_seqs_per_batch": 8, "num_speculative_tokens": 3})
+    assert bf16_small.decode_capacity == 32 and fused_decode_rows(bf16_small) == 32
+    bf16_large = Qwen3_5Config.from_dict({**moe_cfg, "max_seqs_per_batch": 16, "num_speculative_tokens": 3})
+    assert bf16_large.decode_capacity == 64 and fused_decode_rows(bf16_large) == 0
     for bad_override in ({"decoder_sparse_step": 2}, {"mlp_only_layers": [0]}, {"norm_topk_prob": False}):
         with pytest.raises(NotImplementedError):
             Qwen3_5Config.from_dict({**moe_cfg, **bad_override})
@@ -1678,6 +1686,8 @@ def test_qwen3_5_moe_reuses_qwen4_moe_and_preserves_qwen4_config() -> None:
     fp8_model = Qwen3_5ForCausalLM(fp8_cfg)
     assert fp8_model.cfg.fp8 is True
     assert fp8_model.cfg.weight_quant_method == "fp8"
+    fp8_small = Qwen3_5Config.from_dict({**fp8_cfg, "max_seqs_per_batch": 16, "num_speculative_tokens": 3})
+    assert fp8_small.decode_capacity == 64 and fused_decode_rows(fp8_small) == 64
     shared_scales = torch.tensor([[3.0, 5.0], [7.0, 11.0]], dtype=torch.float32)
     fp8_state: dict[str, torch.Tensor] = {
         "layers.0.mlp.gate.weight": torch.randn(8, 256, dtype=torch.bfloat16),
@@ -1717,9 +1727,10 @@ def test_qwen3_5_moe_reuses_qwen4_moe_and_preserves_qwen4_config() -> None:
     assert q4_default.num_experts == 256
     q4_override = Qwen4Config.from_dict(moe_cfg)
     assert q4_override.num_experts == 8
-    q4_fp8 = Qwen4Config.from_dict(fp8_cfg)
+    q4_fp8 = Qwen4Config.from_dict({**fp8_cfg, "max_seqs_per_batch": 16, "num_speculative_tokens": 3})
     assert q4_fp8.fp8 is True
     assert q4_fp8.weight_quant_method == ""
+    assert q4_fp8.decode_capacity == 64 and fused_decode_rows(q4_fp8) == 64
     with pytest.raises(ValueError):
         Qwen4Config.from_dict({**moe_cfg, "num_experts": 0, "intermediate_size": 256})
 
