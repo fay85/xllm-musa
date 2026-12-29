@@ -36,7 +36,7 @@ from xllm.python_v2.platforms.musa.models.deepseek_v41 import (
     build_rope_table,
     mhc_meta_overlap_context,
 )
-from xllm.python_v2.platforms.musa.models.deepseek_v41_config import MAX_FUSED_MHC_ROWS, as_bool
+from xllm.python_v2.platforms.musa.models.deepseek_v41_config import MAX_FUSED_MHC_ROWS, as_bool, parse_bool_env
 from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.ops.linear import ColumnParallelLinear, RowParallelLinear
@@ -1500,7 +1500,8 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
             loader.copy(head.weight, f"{final}.head.weight", "head.weight", shard_dim=0)
             self.lm_head = head
             if (
-                self.device.type == "musa"
+                parse_bool_env("XLLM_DSV41_MK_DRAFT_FP8_HEAD", True)
+                and self.device.type == "musa"
                 and head.weight.dtype == torch.bfloat16
                 and head.weight.size(0) % 16 == 0
                 and head.weight.size(1) % 16 == 0
@@ -1528,10 +1529,22 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
             layer.load_weights(loader, f"mtp.{layer_id}.")
         self.model._prepare_fast_wctx()
         if self.device.type == "musa":
-            from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import warmup_w4a8_masked_gemm
+            is_native_fp4 = any(getattr(layer.moe, "_is_native_fp4", False) for layer in self.model.layers)
+            if is_native_fp4:
+                from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import warmup_fp4_kernels
 
-            # Draft still uses eager execution, so the pipeline may skip graph warmup.
-            warmup_w4a8_masked_gemm()
+                first_moe = self.model.layers[0].moe
+                warmup_fp4_kernels(
+                    self.device,
+                    down_input_scale=first_moe._fp4_down_input_scale,
+                    gu_so_path=first_moe._fp4_gu_so,
+                    dn_so_path=first_moe._fp4_dn_so,
+                )
+            else:
+                from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import warmup_w4a8_masked_gemm
+
+                # Draft still uses eager execution, so the pipeline may skip graph warmup.
+                warmup_w4a8_masked_gemm()
         gc.collect()
         if self.device.type == "musa" and hasattr(torch.musa, "empty_cache"):
             torch.musa.empty_cache()

@@ -347,6 +347,63 @@ void ds_v41_w4a8_prewarm_zero_ids(const torch::Tensor& device_anchor) {
   deepseek_v41_w4a8_prewarm_zero_ids(device_anchor.device());
 }
 
+std::tuple<torch::Tensor, torch::Tensor> ds_v41_fp4_per_token_quant_fp8(
+    const torch::Tensor& input) {
+  auto [q, s] = deepseek_v41_fp4_per_token_quant_fp8(input);
+  return std::make_tuple(std::move(q), std::move(s));
+}
+
+std::tuple<torch::Tensor, torch::Tensor> ds_v41_fp4_unpack_gate_from_packed_u8(
+    const torch::Tensor& packed_all,
+    int64_t hidden,
+    int64_t topk) {
+  auto [w, ids] =
+      deepseek_v41_fp4_unpack_gate_from_packed_u8(packed_all, hidden, topk);
+  return std::make_tuple(std::move(w), std::move(ids));
+}
+
+std::tuple<torch::Tensor, torch::Tensor> ds_v41_fp4_swiglu_quant_masked(
+    const torch::Tensor& gate_up,
+    const torch::Tensor& counts,
+    double limit,
+    bool blk8_interleaved) {
+  auto [act, scale] = deepseek_v41_fp4_swiglu_quant_masked(
+      gate_up, counts, limit, blk8_interleaved);
+  return std::make_tuple(std::move(act), std::move(scale));
+}
+
+void ds_v41_fp4_v2_warmup(const torch::Tensor& device_anchor,
+                          double down_input_scale,
+                          const std::string& gu_so_path,
+                          const std::string& dn_so_path) {
+  deepseek_v41_fp4_v2_warmup(
+      device_anchor.device(), down_input_scale, gu_so_path, dn_so_path);
+}
+
+torch::Tensor ds_v41_fp4_masked_gemm(
+    const torch::Tensor& input,
+    const torch::Tensor& input_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_res,
+    const std::optional<torch::Tensor>& weight_res_p16,
+    const torch::Tensor& weight_epi,
+    const torch::Tensor& counts,
+    const std::string& mate_dir,
+    const std::string& m32_so_path,
+    int64_t expected_tokens_per_expert) {
+  return deepseek_v41_fp4_masked_gemm(
+      input,
+      input_scale,
+      weight,
+      weight_res,
+      weight_res_p16.value_or(torch::Tensor()),
+      weight_epi,
+      counts,
+      mate_dir,
+      m32_so_path,
+      expected_tokens_per_expert);
+}
+
 torch::Tensor ds_v41_w4a8_masked_gemm(const torch::Tensor& input,
                                       const torch::Tensor& input_scale,
                                       const torch::Tensor& weight,
@@ -1653,6 +1710,30 @@ void register_deepseek_v41_def(torch::Library& registry) {
                &ds_v41_w4a8_prewarm_zero_ids);
   registry.def("deepseek_v41_w4a8_forward_raw_ragged_decode",
                &deepseek_v41_w4a8_forward_raw_ragged_decode);
+  registry.def("deepseek_v41_fp4_per_token_quant_fp8",
+               &ds_v41_fp4_per_token_quant_fp8);
+  registry.def("deepseek_v41_fp4_pack_gather_fp8",
+               &deepseek_v41_fp4_pack_gather_fp8);
+  registry.def("deepseek_v41_fp4_pack_gather_fp8_gate_u8",
+               &deepseek_v41_fp4_pack_gather_fp8_gate_u8);
+  registry.def("deepseek_v41_fp4_unpack_gate_from_packed_u8",
+               &ds_v41_fp4_unpack_gate_from_packed_u8);
+  registry.def("deepseek_v41_fp4_dispatch", &deepseek_v41_fp4_dispatch);
+  registry.def("deepseek_v41_fp4_swiglu_quant_masked",
+               &ds_v41_fp4_swiglu_quant_masked);
+  registry.def("deepseek_v41_fp4_v2_masked_gu_swiglu",
+               &deepseek_v41_fp4_v2_masked_gu_swiglu);
+  registry.def("deepseek_v41_fp4_v2_masked_dn",
+               &deepseek_v41_fp4_v2_masked_dn);
+  registry.def("deepseek_v41_fp4_v2_warmup", &ds_v41_fp4_v2_warmup);
+  registry.def("deepseek_v41_fp4_v2_available",
+               &deepseek_v41_fp4_v2_available);
+  registry.def("deepseek_v41_fp4_masked_gemm", &ds_v41_fp4_masked_gemm);
+  registry.def("deepseek_v41_fp4_ragged_gemm", &deepseek_v41_fp4_ragged_gemm);
+  registry.def("deepseek_v41_fp4_forward_raw_decode",
+               &deepseek_v41_fp4_forward_raw_decode);
+  registry.def("deepseek_v41_fp4_forward_prefill_auto",
+               &deepseek_v41_fp4_forward_prefill_auto);
   registry.def("deepseek_v41_mk_bf16_to_rowwise_fp8_pad16",
                &v13_mk_bf16_to_rowwise_fp8_pad16);
   registry.def("deepseek_v41_mk_swiglu_rowwise_fp8_pad16",

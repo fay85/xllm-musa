@@ -54,6 +54,7 @@ add_custom_command(OUTPUT "${_MUSA_OPS_STAMP}"
     deepseek_v41/aot/dsv41_bf16_sqmma_woa.mu
     deepseek_v41/aot/dsv41_bf16_sqmma_ob.mu
     deepseek_v41/aot/dsv41_bf16_sqmma_qkva_norm_rope.mu
+    deepseek_v41/aot/dsv41_fp4_v4_fast.mu
     aot_builders/build_mate_gdn_mtp_ckpt.py
     aot_builders/build_mate_gemma_rmsnorm_fp8.py
     "${CMAKE_SOURCE_DIR}/xllm/python_v2/platforms/musa/ops/mate/gdn_prefill.py"
@@ -123,6 +124,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   deepseek_v41/attention_quant.h
   deepseek_v41/engram_gate.h
   deepseek_v41/engram_gather.h
+  deepseek_v41/fp4_mate.h
   deepseek_v41/indexer_score.h
   deepseek_v41/indexer_topk.h
   deepseek_v41/paged_index.h
@@ -213,6 +215,8 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/engram_gate.cu
   deepseek_v41/engram_gather.cpp
   deepseek_v41/fp4.cu
+  deepseek_v41/fp4_mate.cu
+  deepseek_v41/fp4_mate_gemm.cpp
   deepseek_v41/gate_topk.cu
   deepseek_v41/indexer_score.cpp
   deepseek_v41/indexer_topk.cu

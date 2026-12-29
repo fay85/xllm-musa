@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/kernels/musa/deepseek_v41/dsa_rope.h"
 #include "core/kernels/musa/deepseek_v41/engram_gate.h"
 #include "core/kernels/musa/deepseek_v41/engram_gather.h"
+#include "core/kernels/musa/deepseek_v41/fp4_mate.h"
 #include "core/kernels/musa/deepseek_v41/indexer_score.h"
 #include "core/kernels/musa/deepseek_v41/indexer_topk.h"
 #include "core/kernels/musa/deepseek_v41/paged_index.h"

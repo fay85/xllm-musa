@@ -887,6 +887,19 @@ def _build_mate_operators(
                 from mate.jit.gemm.deep_gemm.deep_gemm_utils import DEEP_GEMM_CUDA_FLAGS
 
                 flags = [*DEEP_GEMM_CUDA_FLAGS, "-fno-signed-zeros"]
+            elif recipe["kind"] == "dsv41_fp4_v4_fast":
+                flags = [
+                    "-Od3",
+                    "-O2",
+                    "-DNDEBUG",
+                    "-fno-strict-aliasing",
+                    "-mllvm",
+                    "-mtgpu-load-cluster-mutation=1",
+                    "-mllvm",
+                    "--num-dwords-of-load-in-mutation=64",
+                    "-std=c++17",
+                    "-Wno-deprecated-declarations",
+                ]
             else:
                 flags = ["-O3", "-std=c++17"]
             original = gen_jit_spec(

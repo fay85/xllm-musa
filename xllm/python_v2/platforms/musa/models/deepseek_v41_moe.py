@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     from xllm_weight_loader import StateDict
 
 W4A8_WEIGHT_GROUP = 128
+FP4_WEIGHT_GROUP = 32
+DEFAULT_FP4_DOWN_INPUT_SCALE = 0.25
 W4A8_PADDED_MAX_ROWS = 512
 W4A8_RAGGED_MAX_ROWS = 16384
 _W4A8_BUILTIN_RAGGED_MAX_ROWS = 3072
@@ -57,6 +59,75 @@ _SHARED_OVERLAP_STREAMS: dict[int | None, tuple[object, object, object]] = {}
 _LOGGED_OVERLAP_MARKERS: set[str] = set()
 _PREFILL_ALLOC_WARMUP_DONE: bool = False
 _IPC_FP8_GATE_AG_MAX_BYTES = 4 * 1024 * 1024
+_FP4_E2M1_TABLE = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+
+
+def factor_fp4_scales_2d(raw_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Lossless MXFP4 UE8M0 scale factorization matching C++ checkpoint loader.
+
+    Given raw UE8M0 scale bytes [N, G] (real scale = 2^(e - 127)):
+      epilogue[n]    = 2^(row_max[n] - 133) (FP32)
+      residual[n, g] = e[n, g] - row_max[n] + 133 (UE8M0 uint8 in [119..133])
+    Exact identity: 2^(e - 127) == epilogue[n] * 2^(residual[n, g] - 127).
+    """
+    if raw_scale.ndim != 2 or raw_scale.element_size() != 1:
+        raise ValueError(
+            f"FP4 UE8M0 scale must be a 2D 1-byte tensor, got shape={tuple(raw_scale.shape)} dtype={raw_scale.dtype}"
+        )
+    u8 = raw_scale.contiguous().view(torch.uint8)
+    if u8.numel() == 0:
+        return (
+            torch.empty(u8.shape, dtype=torch.uint8, device=u8.device),
+            torch.empty((u8.size(0),), dtype=torch.float32, device=u8.device),
+        )
+    if bool(((u8 == 0) | (u8 == 255)).any()):
+        raise ValueError("Invalid UE8M0 FP4 scale byte (0 or 255)")
+    u8_i32 = u8.to(torch.int32)
+    row_max = u8_i32.amax(dim=1)
+    row_min = u8_i32.amin(dim=1)
+    max_span = int((row_max - row_min).max().item())
+    if max_span > 14:
+        raise ValueError(f"FP4 row scale exponent span exceeds lossless [-8,+6] window: {max_span}")
+    epilogue = torch.ldexp(torch.ones(u8.size(0), dtype=torch.float32, device=u8.device), row_max - 133)
+    residual = (u8_i32 + (133 - row_max).unsqueeze(1)).to(torch.uint8).contiguous()
+    return residual, epilogue.contiguous()
+
+
+def dequant_mxfp4_weight(
+    packed_i8: torch.Tensor,
+    scale_res: torch.Tensor,
+    scale_epi: torch.Tensor,
+    *,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Reference dequantizer for packed E2M1 nibbles + factored UE8M0 scales."""
+    u8 = packed_i8.contiguous().view(torch.uint8)
+    lo = (u8 & 0x0F).to(torch.long)
+    hi = ((u8 >> 4) & 0x0F).to(torch.long)
+    lut = torch.tensor(_FP4_E2M1_TABLE, dtype=torch.float32, device=u8.device)
+    vals = torch.stack((lut[lo], lut[hi]), dim=-1).reshape(*u8.shape[:-1], u8.shape[-1] * 2)
+    res_f32 = torch.ldexp(
+        torch.ones(scale_res.shape, dtype=torch.float32, device=u8.device),
+        scale_res.to(torch.int32) - 127,
+    )
+    full_scale = res_f32 * scale_epi.to(torch.float32).unsqueeze(-1)
+    grouped = vals.reshape(*vals.shape[:-1], scale_res.shape[-1], FP4_WEIGHT_GROUP)
+    out = (grouped * full_scale.unsqueeze(-1)).reshape(vals.shape)
+    return out.to(dtype)
+
+
+def _parse_expert_format_env() -> str:
+    raw = os.environ.get("XLLM_DSV41_EXPERT_FORMAT", "").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("native_fp4", "native_fp4_mate", "fp4"):
+        return "native_fp4"
+    if raw in ("w4afp8_mt", "w4afp8", "w4a8"):
+        return "w4afp8_mt"
+    raise ValueError(f"Unsupported XLLM_DSV41_EXPERT_FORMAT={raw!r}; expected auto, w4afp8_mt, or native_fp4")
 
 
 def _allgather_packed_fp8_gate(packed_u8: torch.Tensor, world_size: int, total_rows: int) -> torch.Tensor:
@@ -172,6 +243,18 @@ class DeepseekV41MoE(nn.Module):
     _prefill_shared_rs_overlap: bool = False
     _custom_ar_bf16: bool = False
     _common_gather_scale: bool | None = None
+    _is_native_fp4: bool = False
+    _fp4_blk8: bool = False
+    _fp4_down_input_scale: float = DEFAULT_FP4_DOWN_INPUT_SCALE
+    _fp4_gu_so: str = ""
+    _fp4_dn_so: str = ""
+    _fp4_m32_so: str = ""
+    _fp4_mate_dir: str = ""
+    _fp4_prefill_fp8_ag: bool = True
+    _fp4_fuse_gate_ag: bool = True
+    _fp4_fuse_min_rows: int = 128
+    _fp4_fuse_max_rows: int = 8192
+    _fp4_compact_max_rows: int = 8192
 
     def __init__(
         self,
@@ -214,6 +297,24 @@ class DeepseekV41MoE(nn.Module):
         self._common_gather_scale: bool | None = None
         self._gate_up_input_scale = 0.0
         self._down_input_scale = 0.0
+        self._is_native_fp4 = False
+        self._fp4_blk8 = False
+        self._fp4_down_input_scale = float(
+            os.environ.get("XLLM_DSV41_FP4_V2_DOWN_INPUT_SCALE", str(DEFAULT_FP4_DOWN_INPUT_SCALE))
+        )
+        self._fp4_gu_so = os.environ.get("XLLM_DSV41_FP4_V2_GU_SO", "").strip()
+        self._fp4_dn_so = os.environ.get("XLLM_DSV41_FP4_V2_DN_SO", "").strip()
+        self._fp4_m32_so = os.environ.get("XLLM_DSV41_FP4_M32_SO", "").strip()
+        self._fp4_mate_dir = ""
+        self._fp4_prefill_fp8_ag = parse_bool_env("XLLM_DSV41_FP4_PREFILL_FP8_AG", True)
+        self._fp4_fuse_gate_ag = parse_bool_env("XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG", True)
+        self._fp4_fuse_min_rows = parse_positive_int_env("XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG_MIN_ROWS", 128)
+        self._fp4_fuse_max_rows = parse_positive_int_env("XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG_MAX_ROWS", 8192)
+        self._fp4_compact_max_rows = parse_positive_int_env("XLLM_DSV41_FP4_COMPACT_PREFILL_MAX_ROWS", 8192)
+        self.register_buffer("expert_gate_up_res", None, persistent=False)
+        self.register_buffer("expert_gate_up_epi", None, persistent=False)
+        self.register_buffer("expert_down_res", None, persistent=False)
+        self.register_buffer("expert_down_epi", None, persistent=False)
         self._w9p_blk8 = False
         self._w9z_decode_ragged = device.type == "musa"
         self._w9z_decode_min_m = 1
@@ -342,49 +443,125 @@ class DeepseekV41MoE(nn.Module):
             permutation = torch.arange(self.cfg.n_routed_experts).view(-1, self.cfg.ep_size).t().reshape(-1)
         self._gate_up_input_scale = 0.0
         self._down_input_scale = 0.0
+        self._is_native_fp4 = False
+        self._fp4_blk8 = False
         self._w9p_blk8 = False
         self._common_gather_scale = None
-        for index in range(self.experts_per_rank):
-            expert = self.first_expert + index
-            if self._strided_experts:
-                expert = index * self.cfg.ep_size + self.cfg.ep_rank
-            for projection, weight_out, scale_out in (
-                (
-                    "w1",
-                    self.expert_gate_up[index, : self.cfg.moe_intermediate_size],
-                    self.expert_gate_up_scale[index, : self.cfg.moe_intermediate_size],
-                ),
-                (
-                    "w3",
-                    self.expert_gate_up[index, self.cfg.moe_intermediate_size :],
-                    self.expert_gate_up_scale[index, self.cfg.moe_intermediate_size :],
-                ),
-                ("w2", self.expert_down[index], self.expert_down_scale[index]),
-            ):
-                name = f"{prefix}ffn.experts.{expert}.{projection}"
-                weight = lookup_state_tensor(state_dicts, f"{name}.weight")
-                scale = lookup_state_tensor(state_dicts, f"{name}.weight_scale_inv")
-                input_scale = lookup_state_tensor(state_dicts, f"{name}.input_scale")
-                if weight is None or scale is None or input_scale is None:
-                    missing.append(name)
-                    continue
-                if weight.dtype != torch.int8 or weight.shape != weight_out.shape:
-                    raise ValueError(f"{name}.weight must be signed INT4 packed in int8 with shape {weight_out.shape}")
-                if scale.dtype != torch.float32 or scale.shape != scale_out.shape:
-                    raise ValueError(f"{name}.weight_scale_inv must be FP32 group128 with shape {scale_out.shape}")
-                if input_scale.dtype != torch.bfloat16 or input_scale.numel() != 1:
-                    raise ValueError(f"{name}.input_scale must be a scalar BF16 tensor")
-                value = float(input_scale.item())
-                if not math.isfinite(value) or value <= 0:
-                    raise ValueError(f"{name}.input_scale must be finite and positive")
-                # Copy straight into the final allocation without a second stack.
-                weight_out.copy_(weight)
-                scale_out.copy_(scale)
-                if projection == "w2":
-                    self._down_input_scale = max(self._down_input_scale, value)
-                else:
-                    self._gate_up_input_scale = max(self._gate_up_input_scale, value)
-                loaded += 3
+        probe_expert = self.cfg.ep_rank if self._strided_experts else self.first_expert
+        probe_name = f"{prefix}ffn.experts.{probe_expert}.w1"
+        has_w4a8_scale = lookup_state_tensor(state_dicts, f"{probe_name}.weight_scale_inv") is not None
+        has_fp4_scale = lookup_state_tensor(state_dicts, f"{probe_name}.scale") is not None
+        requested_format = _parse_expert_format_env()
+        if requested_format == "native_fp4":
+            use_native_fp4 = True
+        elif requested_format == "w4afp8_mt":
+            use_native_fp4 = False
+        else:
+            use_native_fp4 = (not has_w4a8_scale) and has_fp4_scale
+
+        if use_native_fp4:
+            intermediate = self.cfg.moe_intermediate_size
+            hidden = self.cfg.hidden_size
+            # Reclaim unused W4A8 BF16 scale buffers before allocating FP4 scales.
+            for scale_param in ("expert_gate_up_scale", "expert_down_scale"):
+                old = getattr(self, scale_param)
+                if old.numel() > 0:
+                    self.register_parameter(
+                        scale_param,
+                        nn.Parameter(torch.empty(0, dtype=old.dtype, device=old.device), requires_grad=False),
+                    )
+            self.expert_gate_up_res = torch.empty(
+                self.experts_per_rank, 2 * intermediate, hidden // FP4_WEIGHT_GROUP, dtype=torch.uint8, device=self.device
+            )
+            self.expert_gate_up_epi = torch.empty(
+                self.experts_per_rank, 2 * intermediate, dtype=torch.float32, device=self.device
+            )
+            self.expert_down_res = torch.empty(
+                self.experts_per_rank, hidden, intermediate // FP4_WEIGHT_GROUP, dtype=torch.uint8, device=self.device
+            )
+            self.expert_down_epi = torch.empty(
+                self.experts_per_rank, hidden, dtype=torch.float32, device=self.device
+            )
+            for index in range(self.experts_per_rank):
+                expert = self.first_expert + index
+                if self._strided_experts:
+                    expert = index * self.cfg.ep_size + self.cfg.ep_rank
+                for projection, weight_out, res_out, epi_out in (
+                    (
+                        "w1",
+                        self.expert_gate_up[index, :intermediate],
+                        self.expert_gate_up_res[index, :intermediate],
+                        self.expert_gate_up_epi[index, :intermediate],
+                    ),
+                    (
+                        "w3",
+                        self.expert_gate_up[index, intermediate:],
+                        self.expert_gate_up_res[index, intermediate:],
+                        self.expert_gate_up_epi[index, intermediate:],
+                    ),
+                    ("w2", self.expert_down[index], self.expert_down_res[index], self.expert_down_epi[index]),
+                ):
+                    name = f"{prefix}ffn.experts.{expert}.{projection}"
+                    weight = lookup_state_tensor(state_dicts, f"{name}.weight")
+                    scale = lookup_state_tensor(state_dicts, f"{name}.scale")
+                    if weight is None or scale is None:
+                        missing.append(name)
+                        continue
+                    if weight.element_size() != 1 or weight.shape != weight_out.shape:
+                        raise ValueError(
+                            f"{name}.weight must be packed E2M1 bytes with shape {tuple(weight_out.shape)}"
+                        )
+                    if scale.element_size() != 1 or scale.shape != res_out.shape:
+                        raise ValueError(
+                            f"{name}.scale must be UE8M0 group32 bytes with shape {tuple(res_out.shape)}"
+                        )
+                    res_cpu, epi_cpu = factor_fp4_scales_2d(scale)
+                    weight_out.copy_(weight.contiguous().view(torch.int8))
+                    res_out.copy_(res_cpu)
+                    epi_out.copy_(epi_cpu)
+                    loaded += 2
+        else:
+            for index in range(self.experts_per_rank):
+                expert = self.first_expert + index
+                if self._strided_experts:
+                    expert = index * self.cfg.ep_size + self.cfg.ep_rank
+                for projection, weight_out, scale_out in (
+                    (
+                        "w1",
+                        self.expert_gate_up[index, : self.cfg.moe_intermediate_size],
+                        self.expert_gate_up_scale[index, : self.cfg.moe_intermediate_size],
+                    ),
+                    (
+                        "w3",
+                        self.expert_gate_up[index, self.cfg.moe_intermediate_size :],
+                        self.expert_gate_up_scale[index, self.cfg.moe_intermediate_size :],
+                    ),
+                    ("w2", self.expert_down[index], self.expert_down_scale[index]),
+                ):
+                    name = f"{prefix}ffn.experts.{expert}.{projection}"
+                    weight = lookup_state_tensor(state_dicts, f"{name}.weight")
+                    scale = lookup_state_tensor(state_dicts, f"{name}.weight_scale_inv")
+                    input_scale = lookup_state_tensor(state_dicts, f"{name}.input_scale")
+                    if weight is None or scale is None or input_scale is None:
+                        missing.append(name)
+                        continue
+                    if weight.dtype != torch.int8 or weight.shape != weight_out.shape:
+                        raise ValueError(f"{name}.weight must be signed INT4 packed in int8 with shape {weight_out.shape}")
+                    if scale.dtype != torch.float32 or scale.shape != scale_out.shape:
+                        raise ValueError(f"{name}.weight_scale_inv must be FP32 group128 with shape {scale_out.shape}")
+                    if input_scale.dtype != torch.bfloat16 or input_scale.numel() != 1:
+                        raise ValueError(f"{name}.input_scale must be a scalar BF16 tensor")
+                    value = float(input_scale.item())
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError(f"{name}.input_scale must be finite and positive")
+                    # Copy straight into the final allocation without a second stack.
+                    weight_out.copy_(weight)
+                    scale_out.copy_(scale)
+                    if projection == "w2":
+                        self._down_input_scale = max(self._down_input_scale, value)
+                    else:
+                        self._gate_up_input_scale = max(self._gate_up_input_scale, value)
+                    loaded += 3
         for key, param in (("ffn.gate.weight", self.gate), ("ffn.gate.bias", self.gate_bias)):
             tensor = lookup_state_tensor(state_dicts, f"{prefix}{key}")
             if tensor is None:
@@ -432,18 +609,63 @@ class DeepseekV41MoE(nn.Module):
         if missing:
             self._gate_up_input_scale = 0.0
             self._down_input_scale = 0.0
+            self._is_native_fp4 = False
         else:
             if self._shared_max_rows > 0:
                 self._prepare_shared_tp8()
                 if self._mk_pf_fp8_dense:
                     self._enable_shared_rowwise_fp8()
-            if (
+            if use_native_fp4:
+                self._is_native_fp4 = True
+                if self.expert_gate_up.size(1) % 16 == 0:
+                    self._interleave_fp4_gate_up_blk8_inplace()
+                if self.device.type == "musa":
+                    from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import resolve_fp4_mate_dir
+
+                    self._fp4_mate_dir = resolve_fp4_mate_dir()
+                    if ops.deepseek_v41_fp4_v2_available(self._fp4_gu_so, self._fp4_dn_so):
+                        ops.deepseek_v41_fp4_v2_warmup(
+                            self.expert_gate_up, self._fp4_down_input_scale, self._fp4_gu_so, self._fp4_dn_so
+                        )
+                if self.layer_id == 0 and self.cfg.tp_rank == 0:
+                    logger.info(
+                        f"V41_PY_NATIVE_FP4_LOADED E={self.experts_per_rank} strided={int(self._strided_experts)} "
+                        f"blk8={int(self._fp4_blk8)} down_scale={self._fp4_down_input_scale} "
+                        f"mate_dir={self._fp4_mate_dir}"
+                    )
+            elif (
                 self.device.type == "musa"
                 and self._down_input_scale > 0.0
                 and self.expert_gate_up.size(1) % 16 == 0
             ):
                 self._interleave_gate_up_blk8_inplace()
         return loaded, missing
+
+    def _interleave_fp4_gate_up_blk8_inplace(self) -> None:
+        assert self.expert_gate_up_res is not None and self.expert_gate_up_epi is not None
+        two_i = self.expert_gate_up.size(1)
+        nb = (two_i // 2) // 8
+        wk = self.expert_gate_up.size(2)
+        rk = self.expert_gate_up_res.size(2)
+        for expert in range(self.experts_per_rank):
+            weight_e = self.expert_gate_up[expert]
+            weight_e.copy_(weight_e.view(2, nb, 8, wk).permute(1, 0, 2, 3).contiguous().view(two_i, wk))
+            res_e = self.expert_gate_up_res[expert]
+            res_e.copy_(res_e.view(2, nb, 8, rk).permute(1, 0, 2, 3).contiguous().view(two_i, rk))
+            epi_e = self.expert_gate_up_epi[expert]
+            epi_e.copy_(epi_e.view(2, nb, 8).permute(1, 0, 2).contiguous().view(two_i))
+        self._fp4_blk8 = True
+
+    def _weights_ready(self) -> bool:
+        if self._is_native_fp4:
+            return (
+                self.expert_gate_up_res is not None
+                and self.expert_gate_up_epi is not None
+                and self.expert_down_res is not None
+                and self.expert_down_epi is not None
+                and self._fp4_down_input_scale > 0.0
+            )
+        return self._gate_up_input_scale > 0.0 and self._down_input_scale > 0.0
 
     def _interleave_gate_up_blk8_inplace(self) -> None:
         two_i = self.expert_gate_up.size(1)
@@ -581,11 +803,17 @@ class DeepseekV41MoE(nn.Module):
         return self._common_gather_scale
 
     def _has_ragged_backend(self, rows: int, device: torch.device) -> bool:
+        if self._is_native_fp4:
+            return bool(self._fp4_mate_dir) or device.type == "cpu"
         return bool(self._ragged_provider) or (device.type == "musa" and rows <= _W4A8_BUILTIN_RAGGED_MAX_ROWS)
 
     def partitioned_prefill_fp8_scale(
         self, shard: Dsv41PrefillShard | None, device: torch.device
     ) -> float | None:
+        if self._is_native_fp4:
+            # Native MXFP4 uses per-token dynamic FP8 quantization inside
+            # fp4_pack_gather_fp8[_gate_u8], not static W4A8 RMSNorm quantization.
+            return None
         if (
             shard is None
             or device.type != "musa"
@@ -599,6 +827,169 @@ class DeepseekV41MoE(nn.Module):
         ):
             return None
         return self._gate_up_input_scale
+
+    def _forward_fp4_prefill_auto(
+        self,
+        input_tensor: torch.Tensor,
+        expert_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        *,
+        output_bf16: bool,
+        output_row_align: int = 1,
+    ) -> torch.Tensor:
+        if input_tensor.device.type != "musa":
+            out = self._forward_fp4_cpu_reference(input_tensor, expert_ids, route_weights, output_bf16=output_bf16)
+            if output_row_align > 1 and out.size(0) > 0:
+                aligned = ((out.size(0) + output_row_align - 1) // output_row_align) * output_row_align
+                if aligned > out.size(0):
+                    out = torch.nn.functional.pad(out, (0, 0, 0, aligned - out.size(0)))
+            return out
+        assert self.expert_gate_up_res is not None and self.expert_gate_up_epi is not None
+        assert self.expert_down_res is not None and self.expert_down_epi is not None
+        return ops.deepseek_v41_fp4_forward_prefill_auto(
+            input_tensor,
+            expert_ids,
+            route_weights,
+            self.expert_gate_up,
+            self.expert_gate_up_res,
+            self.expert_gate_up_epi,
+            self.expert_down,
+            self.expert_down_res,
+            self.expert_down_epi,
+            self.first_expert,
+            self.swiglu_limit,
+            self._fp4_down_input_scale,
+            self._fp4_mate_dir,
+            self._fp4_gu_so,
+            self._fp4_dn_so,
+            self._fp4_m32_so,
+            output_bf16,
+            self._fp4_blk8,
+            self._fp4_compact_max_rows,
+            output_row_align,
+        )
+
+    def _forward_fp4_partitioned_prefill(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
+        image_token_id: int,
+        shard: Dsv41PrefillShard,
+        rs_row_align: int,
+    ) -> torch.Tensor:
+        rows = shard.count
+        use_fp8_gather = self._fp4_prefill_fp8_ag and hidden.device.type == "musa" and shard.world == 8
+        use_fused_gate_ag = (
+            use_fp8_gather
+            and self._fp4_fuse_gate_ag
+            and self._fp4_fuse_min_rows <= rows <= self._fp4_fuse_max_rows
+            and (hidden.size(1) % 16) == 0
+            and _xllm_op_available("deepseek_v41_fp4_pack_gather_fp8_gate_u8")
+            and _xllm_op_available("deepseek_v41_fp4_unpack_gate_from_packed_u8")
+        )
+        if use_fused_gate_ag:
+            route_weights, expert_ids = self._route(hidden, input_ids.reshape(-1), image_token_id)
+            padded_h = shard.pad(hidden).contiguous()
+            padded_w = shard.pad(route_weights).contiguous()
+            padded_ids = shard.pad(expert_ids).contiguous()
+            packed_u8 = ops.deepseek_v41_fp4_pack_gather_fp8_gate_u8(padded_h, padded_w, padded_ids)
+            all_packed = _allgather_packed_fp8_gate(packed_u8, shard.world, rows)
+            route_weights, expert_ids = ops.deepseek_v41_fp4_unpack_gate_from_packed_u8(
+                all_packed, hidden.size(1), route_weights.size(1)
+            )
+            # Zero-copy 16B-aligned strided view accepted directly by fp4_forward_prefill_auto.
+            routed_input = all_packed[:, : hidden.size(1) + 16]
+            if "FP4_PF_FUSE_GATE_AG" not in _LOGGED_OVERLAP_MARKERS:
+                _LOGGED_OVERLAP_MARKERS.add("FP4_PF_FUSE_GATE_AG")
+                logger.info(
+                    f"V41_PY_FP4_PF_FUSE_GATE_AG_ACTIVE rows={rows} "
+                    f"stride_b={packed_u8.size(1)} topk={route_weights.size(1)}"
+                )
+        else:
+            to_send = ops.deepseek_v41_fp4_pack_gather_fp8(hidden) if use_fp8_gather else hidden
+            if self._overlap_input_ag_gate and shard.world == 8 and hidden.device.type == "musa":
+                group = distributed.tp_group(to_send.device)
+                padded_send = shard.pad(to_send).contiguous()
+                ag_work = None
+                ipc_gathered = distributed.try_ipc_allgather(padded_send, world_size=shard.world)
+                if ipc_gathered is not None:
+                    gathered_buf = ipc_gathered.reshape(shard.world * padded_send.size(0), *padded_send.shape[1:])
+                else:
+                    gathered_buf = padded_send.new_empty((shard.world * padded_send.size(0), *padded_send.shape[1:]))
+                    ag_work = torch.distributed.all_gather_into_tensor(
+                        gathered_buf, padded_send, group=group, async_op=True
+                    )
+                route_weights, expert_ids = self._route(hidden, input_ids.reshape(-1), image_token_id)
+                if ag_work is not None:
+                    ag_work.wait()
+                routed_input = gathered_buf[:rows]
+            else:
+                route_weights, expert_ids = self._route(hidden, input_ids.reshape(-1), image_token_id)
+                routed_input = shard.gather(to_send)
+            packed = torch.cat((route_weights.view(torch.int32), expert_ids.int()), dim=1)
+            scores, experts = shard.gather(packed).chunk(2, dim=1)
+            route_weights = scores.contiguous().view(torch.float32)
+            expert_ids = experts.long().contiguous()
+        routed = self._forward_fp4_prefill_auto(
+            routed_input,
+            expert_ids,
+            route_weights,
+            output_bf16=self._prefill_bf16_reduce,
+            output_row_align=rs_row_align,
+        )
+        if self._prefill_bf16_reduce:
+            return self._reduce_prefill(routed, hidden, shard)
+        if routed.size(0) > rows:
+            routed = routed[:rows]
+        if self.cfg.ep_size > 1:
+            reduce_moe_ep(routed)
+        return (shard.select(routed) + self._shared_expert(hidden)).to(hidden.dtype)
+
+    def _forward_fp4_cpu_reference(
+        self,
+        hidden: torch.Tensor,
+        expert_ids: torch.Tensor,
+        route_weights: torch.Tensor,
+        *,
+        output_bf16: bool,
+    ) -> torch.Tensor:
+        assert self.expert_gate_up_res is not None and self.expert_gate_up_epi is not None
+        assert self.expert_down_res is not None and self.expert_down_epi is not None
+        rows, width = hidden.shape
+        out = torch.zeros((rows, width), dtype=torch.float32, device=hidden.device)
+        x_f32 = hidden.float()
+        two_i = self.expert_gate_up.size(1)
+        half_i = two_i // 2
+        for local_e in range(self.experts_per_rank):
+            global_e = self.first_expert + local_e
+            matches = (expert_ids == global_e).nonzero(as_tuple=False)
+            if matches.numel() == 0:
+                continue
+            tok_idx = matches[:, 0]
+            slot_idx = matches[:, 1]
+            gu_w = dequant_mxfp4_weight(
+                self.expert_gate_up[local_e],
+                self.expert_gate_up_res[local_e],
+                self.expert_gate_up_epi[local_e],
+                dtype=torch.float32,
+            )
+            dn_w = dequant_mxfp4_weight(
+                self.expert_down[local_e],
+                self.expert_down_res[local_e],
+                self.expert_down_epi[local_e],
+                dtype=torch.float32,
+            )
+            if self._fp4_blk8:
+                nb = half_i // 8
+                gu_w = gu_w.view(nb, 2, 8, width).permute(1, 0, 2, 3).reshape(two_i, width)
+            gu = torch.nn.functional.linear(x_f32.index_select(0, tok_idx), gu_w)
+            gate = gu[:, :half_i].clamp(max=self.swiglu_limit)
+            up = gu[:, half_i:].clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+            act = torch.nn.functional.silu(gate) * up
+            proj = torch.nn.functional.linear(act, dn_w)
+            w = route_weights[tok_idx, slot_idx].float().unsqueeze(1)
+            out.index_add_(0, tok_idx, proj * w)
+        return out.to(torch.bfloat16) if output_bf16 else out
 
     def forward(
         self,
@@ -623,14 +1014,14 @@ class DeepseekV41MoE(nn.Module):
         rows = hidden.shape[0] if shard is None else shard.count
         if not rows:
             return hidden
-        if self._gate_up_input_scale <= 0 or self._down_input_scale <= 0:
-            raise RuntimeError("DSV4.1 W4A8 expert checkpoint weights and input scales must be loaded")
+        if not self._weights_ready():
+            raise RuntimeError("DSV4.1 expert checkpoint weights and scales must be loaded")
         if rows > W4A8_RAGGED_MAX_ROWS:
-            raise ValueError(f"DSV4.1 W4A8 MoE supports at most {W4A8_RAGGED_MAX_ROWS} rows per step")
+            raise ValueError(f"DSV4.1 MoE supports at most {W4A8_RAGGED_MAX_ROWS} rows per step")
         has_ragged_backend = self._has_ragged_backend(rows, hidden.device)
         use_ragged = has_ragged_backend and rows >= self._ragged_min_rows
         if rows > W4A8_PADDED_MAX_ROWS and not has_ragged_backend:
-            raise RuntimeError("DSV4.1 wide MoE prefill requires XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR")
+            raise RuntimeError("DSV4.1 wide MoE prefill requires XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR or FP4 MATE provider")
         rs_row_align = (shard.world if shard is not None else self.cfg.tp_size) if self._prefill_bf16_reduce else 1
         hidden = hidden.contiguous()
         if shard is not None and use_ragged:
@@ -638,6 +1029,8 @@ class DeepseekV41MoE(nn.Module):
             if self._prefill_alloc_warmup and not _PREFILL_ALLOC_WARMUP_DONE and hidden.device.type == "musa":
                 _PREFILL_ALLOC_WARMUP_DONE = True
                 _prewarm_prefill_allocator(hidden.device)
+            if self._is_native_fp4:
+                return self._forward_fp4_partitioned_prefill(hidden, input_ids, image_token_id, shard, rs_row_align)
             use_fp8_gather = (
                 self._prefill_fp8_ep_gather
                 and hidden.device.type == "musa"
@@ -873,8 +1266,46 @@ class DeepseekV41MoE(nn.Module):
         try:
             if use_w6k_nonpart:
                 if use_ragged:
+                    if self._is_native_fp4:
+                        routed = self._forward_fp4_prefill_auto(
+                            hidden,
+                            expert_ids,
+                            route_weights,
+                            output_bf16=True,
+                        )
+                    else:
+                        routed = ops.deepseek_v41_prefill_ragged_experts(
+                            hidden,
+                            expert_ids,
+                            route_weights,
+                            self.expert_gate_up,
+                            self.expert_gate_up_scale,
+                            self.expert_down,
+                            self.expert_down_scale,
+                            self.first_expert,
+                            self._gate_up_input_scale,
+                            self._down_input_scale,
+                            self.swiglu_limit,
+                            self._ragged_provider,
+                            True,
+                        )
+                else:
+                    routed = self._forward_padded(hidden, expert_ids, route_weights, output_bf16=True)
+                if "W6K_NONPART_BF16_PREFILL" not in _LOGGED_OVERLAP_MARKERS:
+                    _LOGGED_OVERLAP_MARKERS.add("W6K_NONPART_BF16_PREFILL")
+                    logger.info(f"V41_PY_W6K_NONPART_BF16_PREFILL_ACTIVE rows={rows} ragged={int(use_ragged)}")
+            elif rows > W4A8_PADDED_MAX_ROWS or (use_ragged and not is_spec_verify and not shared_tp8):
+                if self._is_native_fp4:
+                    routed = self._forward_fp4_prefill_auto(
+                        hidden if shard is None else shard.gather(hidden),
+                        expert_ids,
+                        route_weights,
+                        output_bf16=self._prefill_bf16_reduce,
+                        output_row_align=rs_row_align,
+                    )
+                else:
                     routed = ops.deepseek_v41_prefill_ragged_experts(
-                        hidden,
+                        hidden if shard is None else shard.gather(hidden),
                         expert_ids,
                         route_weights,
                         self.expert_gate_up,
@@ -886,30 +1317,9 @@ class DeepseekV41MoE(nn.Module):
                         self._down_input_scale,
                         self.swiglu_limit,
                         self._ragged_provider,
-                        True,
+                        self._prefill_bf16_reduce,
+                        rs_row_align,
                     )
-                else:
-                    routed = self._forward_padded(hidden, expert_ids, route_weights, output_bf16=True)
-                if "W6K_NONPART_BF16_PREFILL" not in _LOGGED_OVERLAP_MARKERS:
-                    _LOGGED_OVERLAP_MARKERS.add("W6K_NONPART_BF16_PREFILL")
-                    logger.info(f"V41_PY_W6K_NONPART_BF16_PREFILL_ACTIVE rows={rows} ragged={int(use_ragged)}")
-            elif rows > W4A8_PADDED_MAX_ROWS or (use_ragged and not is_spec_verify and not shared_tp8):
-                routed = ops.deepseek_v41_prefill_ragged_experts(
-                    hidden if shard is None else shard.gather(hidden),
-                    expert_ids,
-                    route_weights,
-                    self.expert_gate_up,
-                    self.expert_gate_up_scale,
-                    self.expert_down,
-                    self.expert_down_scale,
-                    self.first_expert,
-                    self._gate_up_input_scale,
-                    self._down_input_scale,
-                    self.swiglu_limit,
-                    self._ragged_provider,
-                    self._prefill_bf16_reduce,
-                    rs_row_align,
-                )
                 if self._prefill_bf16_reduce:
                     return self._reduce_prefill(routed, hidden, shard)
                 if routed.size(0) > rows:
@@ -1018,6 +1428,8 @@ class DeepseekV41MoE(nn.Module):
     def _forward_padded(
         self, hidden: torch.Tensor, expert_ids: torch.Tensor, route_weights: torch.Tensor, *, output_bf16: bool
     ) -> torch.Tensor:
+        if self._is_native_fp4 and hidden.device.type != "musa":
+            return self._forward_fp4_cpu_reference(hidden, expert_ids, route_weights, output_bf16=output_bf16)
         down, route_rows, mapped_ids, first_expert = self._forward_decode_raw(hidden, expert_ids)
         return ops.deepseek_v41_w4a8_combine(
             down, mapped_ids, route_rows, route_weights, first_expert, output_bf16
@@ -1026,6 +1438,32 @@ class DeepseekV41MoE(nn.Module):
     def _forward_decode_raw(
         self, hidden: torch.Tensor, expert_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        if self._is_native_fp4:
+            assert self.expert_gate_up_res is not None and self.expert_gate_up_epi is not None
+            assert self.expert_down_res is not None and self.expert_down_epi is not None
+            down_raw, route_rows, mapped_ids, first_e = ops.deepseek_v41_fp4_forward_raw_decode(
+                hidden.contiguous(),
+                expert_ids.contiguous(),
+                self.expert_gate_up,
+                self.expert_gate_up_res,
+                self.expert_gate_up_epi,
+                self.expert_down,
+                self.expert_down_res,
+                self.expert_down_epi,
+                self.first_expert,
+                self.swiglu_limit,
+                self._fp4_down_input_scale,
+                self._fp4_gu_so,
+                self._fp4_dn_so,
+                self._fp4_mate_dir,
+                self._fp4_m32_so,
+                self._fp4_blk8,
+            )
+            marker_key = f"FP4_DEC_RAW_G{self.experts_per_rank}"
+            if marker_key not in _LOGGED_OVERLAP_MARKERS:
+                _LOGGED_OVERLAP_MARKERS.add(marker_key)
+                logger.info(f"V41_PY_FP4_DECODE_RAW_ACTIVE G={self.experts_per_rank} rows={hidden.shape[0]}")
+            return down_raw, route_rows, mapped_ids, first_e
         if self._w9z_decode_ragged and self._w9p_blk8:
             rows = hidden.shape[0]
             experts_per_rank = getattr(self, "experts_per_rank", 0)
@@ -1133,8 +1571,7 @@ class DeepseekV41MoE(nn.Module):
             or rows > W4A8_PADDED_MAX_ROWS
             or self._shared_w13_local is None
             or self._shared_w2_local is None
-            or self._gate_up_input_scale <= 0.0
-            or self._down_input_scale <= 0.0
+            or not self._weights_ready()
             or rows > fused_w4a8_combine_ar_mhc_max_rows(hidden.size(1))
         ):
             return None
@@ -1229,8 +1666,12 @@ class DeepseekV41MoE(nn.Module):
 
 
 __all__ = [
+    "DEFAULT_FP4_DOWN_INPUT_SCALE",
     "DeepseekV41MoE",
+    "FP4_WEIGHT_GROUP",
     "W4A8_PADDED_MAX_ROWS",
     "W4A8_RAGGED_MAX_ROWS",
     "W4A8_WEIGHT_GROUP",
+    "dequant_mxfp4_weight",
+    "factor_fp4_scales_2d",
 ]

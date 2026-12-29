@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv12_24_32_48_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_sqmma_indexer_gdn_mtp_ckpt_v2"
+PROFILE = "bf16_attention_h256_gqa3_6_8_metadata_shared32warps_gdn_h128_hq4_8_16_hv12_24_32_48_rmsnorm_fp8_qsa_prefill_bmm_moe_decode_fp8_gate_quant_aot_dsv41_w4a8_fp4_v4_sqmma_indexer_gdn_mtp_ckpt_v2"
 SCHEMA_VERSION = 7
 # MATE 0.2.8.post2: jit/attention/fmha/fmha_get_metadata.py::_fmha_get_metadata
 # selects min(ceil(batch / 31), 32). data/include/mate/attention/fmha/metadata.hpp
@@ -77,6 +77,7 @@ FFI_SIGNATURES = {
     "dsv41_bf16_sqmma_woa": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 3, _OPTIONAL_TENSOR]},
     "dsv41_bf16_sqmma_ob": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 3]},
     "dsv41_bf16_sqmma_qkva_norm_rope": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 9, _INT, _FLOAT]},
+    "dsv41_fp4_v4_fast": {"type": "ffi.Function", "args": [_NONE, *[_TENSOR] * 7, *[_INT] * 2, *[_FLOAT] * 2]},
     "forward": {
         "type": "ffi.Function",
         "args": [
@@ -570,6 +571,14 @@ def _operator_recipes() -> list[dict[str, Any]]:
                 "constant": "kDsv41Bf16SqmmaQkvaNormRopeUri",
                 "function": "dsv41_bf16_sqmma_qkva_norm_rope",
                 "kind": "dsv41_bf16_sqmma_qkva_norm_rope",
+                "config": {},
+                "arity": 11,
+            },
+            {
+                "name": "xllm_dsv41_fp4_v4_fast",
+                "constant": "kDsv41Fp4V4FastUri",
+                "function": "fp4_v2_moe_gu_swiglu",
+                "kind": "dsv41_fp4_v4_fast",
                 "config": {},
                 "arity": 11,
             },

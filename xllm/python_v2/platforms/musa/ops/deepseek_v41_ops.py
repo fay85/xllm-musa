@@ -138,6 +138,20 @@ __all__ = [
     "deepseek_v41_w4a8_swiglu_quant",
     "deepseek_v41_w4a8_prewarm_zero_ids",
     "deepseek_v41_w4a8_forward_raw_ragged_decode",
+    "deepseek_v41_fp4_per_token_quant_fp8",
+    "deepseek_v41_fp4_pack_gather_fp8",
+    "deepseek_v41_fp4_pack_gather_fp8_gate_u8",
+    "deepseek_v41_fp4_unpack_gate_from_packed_u8",
+    "deepseek_v41_fp4_dispatch",
+    "deepseek_v41_fp4_swiglu_quant_masked",
+    "deepseek_v41_fp4_v2_masked_gu_swiglu",
+    "deepseek_v41_fp4_v2_masked_dn",
+    "deepseek_v41_fp4_v2_warmup",
+    "deepseek_v41_fp4_v2_available",
+    "deepseek_v41_fp4_masked_gemm",
+    "deepseek_v41_fp4_ragged_gemm",
+    "deepseek_v41_fp4_forward_raw_decode",
+    "deepseek_v41_fp4_forward_prefill_auto",
     "deepseek_v41_local_penalty_topk_bf16",
     "deepseek_v41_merge_topk_topp_sample",
     "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16",
@@ -1311,6 +1325,219 @@ def deepseek_v41_w4a8_forward_raw_ragged_decode(
         limit,
     )
     return down_raw, route_rows, mapped_ids, int(first_e)
+
+
+def deepseek_v41_fp4_per_token_quant_fp8(input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_per_token_quant_fp8(input)
+
+
+def deepseek_v41_fp4_pack_gather_fp8(input: torch.Tensor) -> torch.Tensor:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_pack_gather_fp8(input)
+
+
+def deepseek_v41_fp4_pack_gather_fp8_gate_u8(
+    input: torch.Tensor,
+    route_weights: torch.Tensor,
+    expert_ids: torch.Tensor,
+) -> torch.Tensor:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_pack_gather_fp8_gate_u8(input, route_weights, expert_ids)
+
+
+def deepseek_v41_fp4_unpack_gate_from_packed_u8(
+    packed_all: torch.Tensor,
+    hidden: int,
+    topk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_unpack_gate_from_packed_u8(packed_all, hidden, topk)
+
+
+def deepseek_v41_fp4_dispatch(
+    input: torch.Tensor,
+    expert_ids: torch.Tensor,
+    first_expert: int,
+    local_experts: int,
+    cap_align: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_dispatch(input, expert_ids, first_expert, local_experts, cap_align)
+
+
+def deepseek_v41_fp4_swiglu_quant_masked(
+    gate_up: torch.Tensor,
+    counts: torch.Tensor,
+    limit: float,
+    blk8_interleaved: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_swiglu_quant_masked(gate_up, counts, limit, blk8_interleaved)
+
+
+def deepseek_v41_fp4_v2_masked_gu_swiglu(
+    input: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_res: torch.Tensor,
+    weight_epi: torch.Tensor,
+    counts: torch.Tensor,
+    limit: float,
+    down_input_scale: float,
+    gu_so_path: str = "",
+) -> torch.Tensor:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_v2_masked_gu_swiglu(
+        input, input_scale, weight, weight_res, weight_epi, counts, limit, down_input_scale, gu_so_path
+    )
+
+
+def deepseek_v41_fp4_v2_masked_dn(
+    input: torch.Tensor,
+    down_input_scale: float,
+    weight: torch.Tensor,
+    weight_res: torch.Tensor,
+    weight_epi: torch.Tensor,
+    counts: torch.Tensor,
+    dn_so_path: str = "",
+) -> torch.Tensor:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_v2_masked_dn(
+        input, down_input_scale, weight, weight_res, weight_epi, counts, dn_so_path
+    )
+
+
+def deepseek_v41_fp4_v2_warmup(
+    device_anchor: torch.Tensor,
+    down_input_scale: float,
+    gu_so_path: str = "",
+    dn_so_path: str = "",
+) -> None:
+    torch.ops.xllm_ops.deepseek_v41_fp4_v2_warmup(device_anchor, down_input_scale, gu_so_path, dn_so_path)
+
+
+def deepseek_v41_fp4_v2_available(gu_so_path: str = "", dn_so_path: str = "") -> bool:
+    if not (hasattr(torch.ops, "xllm_ops") and hasattr(torch.ops.xllm_ops, "deepseek_v41_fp4_v2_available")):
+        return False
+    return bool(torch.ops.xllm_ops.deepseek_v41_fp4_v2_available(gu_so_path, dn_so_path))
+
+
+def deepseek_v41_fp4_masked_gemm(
+    input: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_res: torch.Tensor,
+    weight_res_p16: torch.Tensor | None,
+    weight_epi: torch.Tensor,
+    counts: torch.Tensor,
+    mate_dir: str,
+    m32_so_path: str = "",
+    expected_tokens_per_expert: int = 0,
+) -> torch.Tensor:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_masked_gemm(
+        input,
+        input_scale,
+        weight,
+        weight_res,
+        weight_res_p16,
+        weight_epi,
+        counts,
+        mate_dir,
+        m32_so_path,
+        expected_tokens_per_expert,
+    )
+
+
+def deepseek_v41_fp4_ragged_gemm(
+    input: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_res: torch.Tensor,
+    weight_epi: torch.Tensor,
+    labels: torch.Tensor,
+    mate_dir: str,
+) -> torch.Tensor:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_ragged_gemm(
+        input, input_scale, weight, weight_res, weight_epi, labels, mate_dir
+    )
+
+
+def deepseek_v41_fp4_forward_raw_decode(
+    input: torch.Tensor,
+    expert_ids: torch.Tensor,
+    gate_up: torch.Tensor,
+    gate_res: torch.Tensor,
+    gate_epi: torch.Tensor,
+    down: torch.Tensor,
+    down_res: torch.Tensor,
+    down_epi: torch.Tensor,
+    first_expert: int,
+    limit: float,
+    down_input_scale: float,
+    gu_so_path: str = "",
+    dn_so_path: str = "",
+    mate_dir: str = "",
+    m32_so_path: str = "",
+    blk8_interleaved: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    down_raw, route_rows, mapped_ids, first_e = torch.ops.xllm_ops.deepseek_v41_fp4_forward_raw_decode(
+        input,
+        expert_ids,
+        gate_up,
+        gate_res,
+        gate_epi,
+        down,
+        down_res,
+        down_epi,
+        first_expert,
+        limit,
+        down_input_scale,
+        gu_so_path,
+        dn_so_path,
+        mate_dir,
+        m32_so_path,
+        blk8_interleaved,
+    )
+    return down_raw, route_rows, mapped_ids, int(first_e)
+
+
+def deepseek_v41_fp4_forward_prefill_auto(
+    input: torch.Tensor,
+    expert_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    gate_up: torch.Tensor,
+    gate_res: torch.Tensor,
+    gate_epi: torch.Tensor,
+    down: torch.Tensor,
+    down_res: torch.Tensor,
+    down_epi: torch.Tensor,
+    first_expert: int,
+    limit: float,
+    down_input_scale: float,
+    mate_dir: str,
+    gu_so_path: str = "",
+    dn_so_path: str = "",
+    m32_so_path: str = "",
+    output_bf16: bool = True,
+    blk8_interleaved: bool = True,
+    compact_max_rows: int = 8192,
+    output_row_align: int = 1,
+) -> torch.Tensor:
+    return torch.ops.xllm_ops.deepseek_v41_fp4_forward_prefill_auto(
+        input,
+        expert_ids,
+        route_weights,
+        gate_up,
+        gate_res,
+        gate_epi,
+        down,
+        down_res,
+        down_epi,
+        first_expert,
+        limit,
+        down_input_scale,
+        mate_dir,
+        gu_so_path,
+        dn_so_path,
+        m32_so_path,
+        output_bf16,
+        blk8_interleaved,
+        compact_max_rows,
+        output_row_align,
+    )
 
 
 def deepseek_v41_w4a8_masked_gemm_swiglu_fp8(

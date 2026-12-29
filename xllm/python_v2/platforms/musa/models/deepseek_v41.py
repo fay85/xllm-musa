@@ -1504,10 +1504,22 @@ class DeepseekV41ForCausalLM(PyModelBase):
             )
 
         if self.device.type == "musa":
-            from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import warmup_w4a8_masked_gemm
+            is_native_fp4 = any(getattr(layer.moe, "_is_native_fp4", False) for layer in self.model.layers)
+            if is_native_fp4:
+                from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import warmup_fp4_kernels
 
-            # The target and draft share this MATE specialization on each worker.
-            warmup_w4a8_masked_gemm()
+                first_moe = self.model.layers[0].moe
+                warmup_fp4_kernels(
+                    self.device,
+                    down_input_scale=first_moe._fp4_down_input_scale,
+                    gu_so_path=first_moe._fp4_gu_so,
+                    dn_so_path=first_moe._fp4_dn_so,
+                )
+            else:
+                from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import warmup_w4a8_masked_gemm
+
+                # The target and draft share this MATE specialization on each worker.
+                warmup_w4a8_masked_gemm()
 
         # VLM startup also needs both scorers when graph warmup is disabled.
         if self.device.type == "musa" and self.cfg.index_source_layer_ids:
