@@ -3059,12 +3059,14 @@ void DFlashWorkerImpl::prepare_json_validation_states(
     const torch::Tensor& draft_tokens_host,
     const StreamEventPtr& draft_tokens_ready,
     ForwardInput& validate_input) {
-  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+  const int32_t max_speculative_tokens = options_.num_speculative_tokens();
   CHECK_EQ(draft_tokens_host.dim(), 2)
       << "DFlash JSON grammar replay requires [batch, block] draft ids";
   const int64_t batch_size = draft_tokens_host.size(0);
-  CHECK_EQ(draft_tokens_host.size(1), num_speculative_tokens)
-      << "DFlash JSON draft block width mismatch";
+  const int32_t draft_width = static_cast<int32_t>(draft_tokens_host.size(1));
+  CHECK_GT(draft_width, 0) << "DFlash JSON draft block width must be positive";
+  CHECK_LE(draft_width, max_speculative_tokens)
+      << "DFlash JSON draft block width exceeds configured speculative tokens";
   CHECK_EQ(input.input_params.meta.num_sequences, batch_size)
       << "DFlash JSON draft rows must match input sequences";
   CHECK_EQ(input.json_object_states.size(), static_cast<size_t>(batch_size))
@@ -3087,18 +3089,18 @@ void DFlashWorkerImpl::prepare_json_validation_states(
   std::vector<ConstraintState> current_states = input.json_object_states;
   std::vector<uint8_t> invalid_suffix(static_cast<size_t>(batch_size), 0);
   detail::JsonDraftValidationScratch scratch;
-  scratch.states_after.reserve(static_cast<size_t>(num_speculative_tokens));
+  scratch.states_after.reserve(static_cast<size_t>(draft_width));
   const torch::Tensor draft_tokens_cpu =
       draft_tokens_host.to(torch::kInt64).contiguous();
   const int64_t* const draft_token_ids =
       draft_tokens_cpu.const_data_ptr<int64_t>();
   std::vector<int32_t> position_tokens;
   position_tokens.reserve(static_cast<size_t>(batch_size));
-  for (int32_t draft_idx = 0; draft_idx < num_speculative_tokens; ++draft_idx) {
+  for (int32_t draft_idx = 0; draft_idx < draft_width; ++draft_idx) {
     position_tokens.clear();
     for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
       position_tokens.emplace_back(static_cast<int32_t>(
-          draft_token_ids[seq_idx * num_speculative_tokens + draft_idx]));
+          draft_token_ids[seq_idx * draft_width + draft_idx]));
     }
     detail::advance_json_draft_step(
         current_states, invalid_suffix, position_tokens, scratch);
@@ -3112,8 +3114,9 @@ void DFlashWorkerImpl::prepare_json_validation_states(
       input.json_object_states,
       scratch,
       validate_input.json_object_invalid_draft);
+  validate_input.json_object_state_snapshots.clear();
   CHECK_EQ(validate_input.json_object_states.size(),
-           static_cast<size_t>(batch_size) * (num_speculative_tokens + 1))
+           static_cast<size_t>(batch_size) * (draft_width + 1))
       << "DFlash JSON validation states must cover every verify row";
   install_filter_bitmask(validate_input.sampling_params,
                          validate_input.json_object_states,
@@ -3489,7 +3492,8 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
       !input.sampling_params.return_probs &&
       !input.sampling_params.filter_bitmask.defined() &&
       !input.sampling_params.filter_mask.defined() &&
-      query_input.token_ids.numel() <= 384) {
+      query_input.token_ids.numel() <= 384 &&
+      allow_fast_query_prep(input, query_input)) {
     force_greedy_draft_sampling(query_input.sampling_params);
     query_input.device_tensors_ready = true;
   } else {
@@ -3506,8 +3510,7 @@ void DFlashWorkerImpl::prepare_query_inputs(const ForwardInput& input,
     query_input.sampling_params.sample_idxes =
         torch::arange(static_cast<int64_t>(selected_idxes.size()), idx_options);
     force_greedy_draft_sampling(query_input.sampling_params);
-    repeat_sampling_params(query_input.sampling_params,
-                           options_.num_speculative_tokens());
+    repeat_sampling_params(query_input.sampling_params, eff_num_spec);
     query_input.device_tensors_ready = true;
   }
 }

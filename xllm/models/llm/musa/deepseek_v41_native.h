@@ -13,6 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <torch/utils.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <array>
 #include <cmath>
@@ -695,6 +696,10 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       // W9E_TARGET_PRECAP_SPEC: exact (B, K+1) target buckets from XLLM_DSV41_W9_PRECAPTURE_SPEC
       if (const char* spec_env = std::getenv("XLLM_DSV41_W9_PRECAPTURE_SPEC");
           spec_env != nullptr && spec_env[0] != '\0') {
+        const bool b32_row128_guard_precap =
+            layer::deepseek_v41_b32_row128_guard_enabled();
+        static const bool w9z_41216_only_q6_spec =
+            util::get_bool_env("XLLM_DSV41_W9Z_41216_ONLY_Q6", false);
         const char* p = spec_env;
         while (*p) {
           while (*p == ',' || *p == ' ' || *p == '	') ++p;
@@ -706,10 +711,12 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           int64_t k = std::strtoll(end1 + 1, &end2, 10);
           if (end2 == end1 + 1) break;
           p = end2;
+          if (!layer::should_precapture_deepseek_v41_w9_target_spec(
+                  b, k, per_req_q, cap, batched_decode_,
+                  b32_row128_guard_precap, w9z_41216_only_q6_spec)) {
+            continue;
+          }
           const int64_t qv = k + 1;
-          if (b < 1 || b > 16 || qv < 2 || qv > 13 || b * qv > 128) continue;
-          if (b > 1 && !batched_decode_) continue;
-          if (qv == per_req_q) continue;
           ModelInputParams params;
           params.execution_batch.num_reqs = static_cast<int32_t>(b);
           params.execution_batch.is_prefilling.assign(static_cast<size_t>(b), 0);
@@ -1313,48 +1320,41 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                }()) &&
                (util::get_bool_env("XLLM_DSV41_PAD_DECODE_POW2", true) ||
                 util::get_bool_env("XLLM_DSV41_DP1_GRAPH_BUCKET_PAD", true))) {
-      // Snap DP1 decode/verify batch size up to pow2 {2, 4, 8, 16, 32} (which
-      // aligns 8/16/32 with Wave 4.6b D3 DP8 batched decode!) or {2,4,8,12,16}
+      // Snap DP1 decode/verify batch size up to pow2 {2, 4, 8, 16, 32} or
+      // bounded buckets {2,4,8,12,16} (plus {20,24,28,32} under
+      // XLLM_DSV41_B32_ROW128_GUARD=1 with target_b * per_req_q <= 128)
       // when XLLM_DSV41_PAD_DECODE_POW2=0.
-      int64_t target_b = requests;
-      if (util::get_bool_env("XLLM_DSV41_PAD_DECODE_POW2", true)) {
-        target_b = 1;
-        while (target_b < requests) target_b <<= 1;
-      } else if (requests <= 16) {
-        static const bool w7a_hybrid =
-            util::get_bool_env("XLLM_DSV41_W7A_HYBRID_BUCKET_PAD", false);
-        if (w7a_hybrid) {
-          // W7G_1_DYNAMIC_BUCKET_SNAP: Snap to smallest precaptured bucket >= requests
-          // (supports e.g. 1,2,3,4,8,10,12,14,16 with zero hardcoding!).
-          static const std::vector<int64_t> w7g_buckets = []() {
-            std::vector<int64_t> out;
-            const char* p = std::getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS");
-            while (p != nullptr && *p != '\0') {
-              while (*p == ',' || *p == ' ' || *p == '\t') ++p;
-              if (*p == '\0') break;
-              char* end = nullptr;
-              const int64_t val = std::strtoll(p, &end, 10);
-              if (end == p) break;
-              if (val > 0) out.push_back(val);
-              p = end;
-            }
-            if (out.empty()) {
-              out = {1, 2, 3, 4, 8, 12, 16};
-            } else {
-              std::sort(out.begin(), out.end());
-              out.erase(std::unique(out.begin(), out.end()), out.end());
-            }
-            return out;
-          }();
-          auto it = std::lower_bound(w7g_buckets.begin(), w7g_buckets.end(), requests);
-          target_b = (it != w7g_buckets.end())
-              ? *it
-              : (requests <= 4 ? requests : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
-        } else {
-          target_b = requests <= 2 ? 2 : (requests <= 4 ? 4 : (requests <= 8 ? 8 : (requests <= 12 ? 12 : 16)));
+      const bool pad_decode_pow2 =
+          util::get_bool_env("XLLM_DSV41_PAD_DECODE_POW2", true);
+      static const bool w7a_hybrid =
+          util::get_bool_env("XLLM_DSV41_W7A_HYBRID_BUCKET_PAD", false);
+      static const std::vector<int64_t> w7g_buckets = []() {
+        std::vector<int64_t> out;
+        const char* p = std::getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS");
+        while (p != nullptr && *p != '\0') {
+          while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+          if (*p == '\0') break;
+          char* end = nullptr;
+          const int64_t val = std::strtoll(p, &end, 10);
+          if (end == p) break;
+          if (val > 0) out.push_back(val);
+          p = end;
         }
-      }
-      if (target_b > requests && target_b * per_req_q <= 384) {
+        if (out.empty()) {
+          out = {1, 2, 3, 4, 8, 12, 16};
+        } else {
+          std::sort(out.begin(), out.end());
+          out.erase(std::unique(out.begin(), out.end()), out.end());
+        }
+        return out;
+      }();
+      const bool b32_row128_guard_pad =
+          layer::deepseek_v41_b32_row128_guard_enabled();
+      const int64_t target_b = layer::resolve_deepseek_v41_dp1_bucket_target_b(
+          requests, per_req_q, pad_decode_pow2, w7a_hybrid, w7g_buckets,
+          b32_row128_guard_pad, /*unguarded_max_pad_rows=*/384,
+          /*allow_pow2_b32_when_unguarded=*/true);
+      if (target_b > requests) {
         auto pad_table_zeros = [](const torch::Tensor& t, int64_t extra_rows) {
           if (!t.defined() || extra_rows <= 0) return t;
           return torch::cat(
@@ -1376,6 +1376,27 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
         active_reqs = target_b;
         active_context_length = std::max(active_context_length, per_req_q);
         dp_padded = true;
+        if (b32_row128_guard_pad && requests > 16) {
+          const uint32_t b_idx = static_cast<uint32_t>(
+              target_b <= 20 ? 0 : (target_b <= 24 ? 1 : (target_b <= 28 ? 2 : 3)));
+          static std::atomic<uint32_t> b32_pad_logged_mask{0};
+          if ((b32_pad_logged_mask.fetch_or(1u << b_idx, std::memory_order_relaxed) &
+               (1u << b_idx)) == 0) {
+            LOG(INFO) << "V41_PR18_DP1_BUCKET_B32_PAD reqs=" << requests
+                      << " target_b=" << target_b << " q=" << per_req_q
+                      << " rows=" << (target_b * per_req_q);
+          }
+        }
+      } else if (b32_row128_guard_pad && requests > 16) {
+        const uint32_t b_idx = static_cast<uint32_t>(
+            requests <= 20 ? 0 : (requests <= 24 ? 1 : (requests <= 28 ? 2 : 3)));
+        static std::atomic<uint32_t> b32_unpad_logged_mask{0};
+        if ((b32_unpad_logged_mask.fetch_or(1u << b_idx, std::memory_order_relaxed) &
+             (1u << b_idx)) == 0) {
+          LOG(INFO) << "V41_PR18_DP1_BUCKET_B32_UNPADDED reqs=" << requests
+                    << " target_b=" << target_b << " q=" << per_req_q
+                    << " rows=" << (requests * per_req_q);
+        }
       }
     }
     const bool active_batched = active_reqs > 1;
@@ -1492,6 +1513,8 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
       } else if (batched) {
         static const bool w6r_batched_engram_hash =
             util::get_bool_env("XLLM_DSV41_W6R_BATCHED_ENGRAM_HASH", false);
+        static const bool engram_split_b32 =
+            util::get_bool_env("XLLM_DSV41_ENGRAM_SPLIT_B32", false);
         bool did_w6r_batched_hash = false;
         static const int64_t w7a_eg_max_reqs =
             util::get_bool_env("XLLM_DSV41_W7A_UNLOCK_M96", false) ? 16 : 8;
@@ -1521,6 +1544,66 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
                 lookback_tensor);
             did_w6r_batched_hash = true;
           }
+        } else if (engram_split_b32 && w6r_batched_engram_hash && dp_size() == 1 &&
+                   active_reqs == requests &&
+                   w7a_eg_max_reqs == 16 &&
+                   requests > 16 && requests <= 32 &&
+                   per_req_q > 0 && per_req_q <= 16 &&
+                   args_.engram_layer_ids().size() == 2 &&
+                   requests * per_req_q <= w7a_eg_max_toks &&
+                   util::get_bool_env("XLLM_DSV41_BATCH_DECODE_ENGRAM", true) &&
+                   util::get_bool_env("XLLM_DSV41_ENGRAM_CPU_LUT_DEQUANT", true)) {
+          const int64_t l0_chk = args_.engram_layer_ids()[0];
+          const int64_t l1_chk = args_.engram_layer_ids()[1];
+          const int64_t c0 = 16;
+          const int64_t c1 = requests - c0;
+          if (engram_tables_[l0_chk] && engram_tables_[l1_chk] &&
+              engram_tables_[l0_chk]->is_cpu_offload_aot() &&
+              engram_tables_[l1_chk]->is_cpu_offload_aot() &&
+              engram_tables_[l0_chk]->head_start() == engram_tables_[l1_chk]->head_start() &&
+              engram_tables_[l0_chk]->local_heads() == engram_tables_[l1_chk]->local_heads() &&
+              engram_tables_[l0_chk]->group() != nullptr &&
+              engram_tables_[l0_chk]->group() == engram_tables_[l1_chk]->group() &&
+              engram_tables_[l0_chk]->group()->world_size() > 1 &&
+              kernel::musa::w10e_tree_2l_active_for_batch(requests, per_req_q) == 0 &&
+              kernel::musa::w10e_tree_2l_active_for_batch(c0, per_req_q) == 0 &&
+              kernel::musa::w10e_tree_2l_active_for_batch(c1, per_req_q) == 0) {
+            int64_t starts0[16] = {0};
+            int64_t starts1[16] = {0};
+            for (int64_t r = 0; r < c0; ++r) {
+              starts0[r] = context_lengths[r] - per_req_q;
+            }
+            for (int64_t r = 0; r < c1; ++r) {
+              starts1[r] = context_lengths[c0 + r] - per_req_q;
+            }
+            const int64_t h_start = engram_tables_[l0_chk]->head_start();
+            const int64_t l_heads = engram_tables_[l0_chk]->local_heads();
+            const int64_t tok0 = c0 * per_req_q;
+            const int64_t tok1 = c1 * per_req_q;
+            const std::optional<torch::Tensor> lb0 =
+                lookback_tensor.has_value()
+                    ? std::make_optional(lookback_tensor->narrow(0, 0, c0))
+                    : std::nullopt;
+            const std::optional<torch::Tensor> lb1 =
+                lookback_tensor.has_value()
+                    ? std::make_optional(lookback_tensor->narrow(0, c0, c1))
+                    : std::nullopt;
+            auto [h0, m0] = engram_hash_->forward_batched_local_i32(
+                tokens.narrow(0, 0, tok0), positions.narrow(0, 0, tok0),
+                swa_table.narrow(0, 0, c0), swa.size(1),
+                c0, per_req_q, starts0, h_start, l_heads, lb0);
+            auto [h1, m1] = engram_hash_->forward_batched_local_i32(
+                tokens.narrow(0, tok0, tok1), positions.narrow(0, tok0, tok1),
+                swa_table.narrow(0, c0, c1), swa.size(1),
+                c1, per_req_q, starts1, h_start, l_heads, lb1);
+            hashes = torch::cat({h0, h1}, 0).contiguous();
+            mask = torch::cat({m0, m1}, 0).contiguous();
+            did_w6r_batched_hash = true;
+            LOG_FIRST_N(INFO, 4)
+                << "V41_PR18_W6R_ENGRAM_SPLIT_B32_ACTIVE reqs=" << requests
+                << " c0=" << c0 << " c1=" << c1 << " q=" << per_req_q
+                << " l_heads=" << l_heads;
+          }
         }
         if (!did_w6r_batched_hash) {
         std::vector<torch::Tensor> per_request_hashes;
@@ -1549,6 +1632,16 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
           per_request_mask.emplace_back(std::move(row_mask));
         }
         if (active_reqs > requests) {
+          if (requests > 16) {
+            const uint32_t b_idx = static_cast<uint32_t>(
+                active_reqs <= 20 ? 0 : (active_reqs <= 24 ? 1 : (active_reqs <= 28 ? 2 : 3)));
+            static std::atomic<uint32_t> b32_eng_fb_logged_mask{0};
+            if ((b32_eng_fb_logged_mask.fetch_or(1u << b_idx, std::memory_order_relaxed) &
+                 (1u << b_idx)) == 0) {
+              LOG(INFO) << "V41_PR18_ENGRAM_PADDED_FALLBACK_B32 reqs=" << requests
+                        << " active_reqs=" << active_reqs << " q=" << per_req_q;
+            }
+          }
           const int64_t pad_rows = (active_reqs - requests) * active_per_req_q;
           const auto& ref_h = per_request_hashes.front();
           const auto& ref_m = per_request_mask.front();
@@ -1974,7 +2067,11 @@ class DeepseekV41NativeCausalLM final : public CausalLM {
             ? decode_graph_->capacity_for(unified_cap_length)
             : 0;
     const int64_t max_graph_reqs = dp_size() > 1 ? 8 : 64;
-    const int64_t max_graph_tokens = dp_size() > 1 ? 48 : 384;
+    const int64_t max_graph_tokens =
+        dp_size() > 1
+            ? 48
+            : layer::deepseek_v41_dp1_row_limit(
+                  layer::deepseek_v41_b32_row128_guard_enabled());
     static const bool graph_only_pow2 =
         util::get_bool_env("XLLM_DSV41_GRAPH_ONLY_POW2", false);
     const bool bs_graph_allowed =
