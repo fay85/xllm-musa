@@ -1575,3 +1575,155 @@ def test_python_v2_does_not_import_legacy_python_package() -> None:
         if any(token in source for token in forbidden):
             offenders.append(str(path))
     assert offenders == []
+
+
+def test_qwen3_5_moe_reuses_qwen4_moe_and_preserves_qwen4_config() -> None:
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
+    from xllm.python_v2.platforms.musa.models.qwen3_5_vl import Qwen3_5ForConditionalGeneration
+    from xllm.python_v2.platforms.musa.models.qwen4 import Qwen4Config
+    from xllm.python_v2.platforms.musa.models.speculative.qwen3_5_mtp import Qwen3_5MtpForCausalLM
+    from xllm.python_v2.platforms.musa.ops.qwen4_moe import Qwen4MoE
+
+    moe_cfg = {
+        "device": "cpu",
+        "dtype": "bfloat16",
+        "hidden_size": 256,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "vocab_size": 512,
+        "layer_types": ["linear_attention", "full_attention"],
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 64,
+        "linear_value_head_dim": 64,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 256,
+        "shared_expert_intermediate_size": 256,
+        "tp_size": 2,
+        "tp_rank": 1,
+    }
+    parsed = Qwen3_5Config.from_dict(moe_cfg)
+    assert parsed.is_moe is True
+    assert parsed.num_experts == 8
+    assert parsed.moe_intermediate_size == 256
+    for bad_override in ({"decoder_sparse_step": 2}, {"mlp_only_layers": [0]}, {"norm_topk_prob": False}):
+        with pytest.raises(NotImplementedError):
+            Qwen3_5Config.from_dict({**moe_cfg, **bad_override})
+
+    model = Qwen3_5ForCausalLM(moe_cfg)
+    assert all(isinstance(layer.mlp, Qwen4MoE) for layer in model.model.layers)
+
+    vlm_cfg = {
+        **moe_cfg,
+        "vision_config": {
+            "depth": 1,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_heads": 4,
+            "out_hidden_size": 256,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "in_channels": 3,
+            "num_position_embeddings": 16,
+        },
+    }
+    vlm = Qwen3_5ForConditionalGeneration(vlm_cfg)
+    assert all(isinstance(layer.mlp, Qwen4MoE) for layer in vlm.model.layers)
+
+    mtp = Qwen3_5MtpForCausalLM(moe_cfg)
+    assert all(isinstance(layer.mlp, Qwen4MoE) for layer in mtp.model.layers)
+
+    # Verify TP=2 BF16 and FP8 _load_moe shared_expert + experts sharding.
+    def _copy(dst: torch.Tensor, src: torch.Tensor, _name: str) -> None:
+        assert tuple(dst.shape) == tuple(src.shape)
+        with torch.no_grad():
+            dst.copy_(src)
+
+    def _shard(tensor: torch.Tensor, dim: int) -> torch.Tensor:
+        return tensor.chunk(2, dim=dim)[1]
+
+    bf16_state = {
+        "layers.0.mlp.gate.weight": torch.randn(8, 256, dtype=torch.bfloat16),
+        "layers.0.mlp.shared_expert_gate.weight": torch.randn(1, 256, dtype=torch.bfloat16),
+        "layers.0.mlp.shared_expert.gate_proj.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+        "layers.0.mlp.shared_expert.up_proj.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+        "layers.0.mlp.shared_expert.down_proj.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+        "layers.0.mlp.experts.gate_up_proj": torch.randn(8, 512, 256, dtype=torch.bfloat16),
+        "layers.0.mlp.experts.down_proj": torch.randn(8, 256, 256, dtype=torch.bfloat16),
+    }
+    model.model._load_moe(model.model.layers[0].mlp, "layers.0.mlp.", [bf16_state], "", _copy, _shard)
+    assert tuple(model.model.layers[0].mlp.shared_expert.gate_proj.weight.shape) == (128, 256)
+    assert tuple(model.model.layers[0].mlp.shared_expert.down_proj.weight.shape) == (256, 128)
+    for bad_key, bad_tensor in (
+        ("layers.0.mlp.experts.gate_up_proj", torch.randn(1, 512, 256, dtype=torch.bfloat16)),
+        ("layers.0.mlp.experts.down_proj", torch.randn(1, 256, 256, dtype=torch.bfloat16)),
+        ("layers.0.mlp.experts.down_proj", torch.randn(8, 256, 256, dtype=torch.float32)),
+    ):
+        with pytest.raises(ValueError, match="Invalid BF16 expert tensor"):
+            model.model._load_moe(
+                model.model.layers[0].mlp, "layers.0.mlp.", [{**bf16_state, bad_key: bad_tensor}], "", _copy, _shard
+            )
+
+    fp8_cfg = {
+        **moe_cfg,
+        "shared_expert_intermediate_size": 192,
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+    }
+    with pytest.raises(ValueError, match="num_experts_per_tok <= 16"):
+        Qwen3_5Config.from_dict({**fp8_cfg, "num_experts": 32, "num_experts_per_tok": 17})
+    fp8_model = Qwen3_5ForCausalLM(fp8_cfg)
+    assert fp8_model.cfg.fp8 is True
+    assert fp8_model.cfg.weight_quant_method == "fp8"
+    shared_scales = torch.tensor([[3.0, 5.0], [7.0, 11.0]], dtype=torch.float32)
+    fp8_state: dict[str, torch.Tensor] = {
+        "layers.0.mlp.gate.weight": torch.randn(8, 256, dtype=torch.bfloat16),
+        "layers.0.mlp.shared_expert_gate.weight": torch.randn(1, 256, dtype=torch.bfloat16),
+        "layers.0.mlp.shared_expert.gate_proj.weight": torch.full((192, 256), 2.0, dtype=torch.float8_e4m3fn),
+        "layers.0.mlp.shared_expert.gate_proj.weight_scale_inv": shared_scales,
+        "layers.0.mlp.shared_expert.up_proj.weight": torch.full((192, 256), 2.0, dtype=torch.float8_e4m3fn),
+        "layers.0.mlp.shared_expert.up_proj.weight_scale_inv": shared_scales,
+        "layers.0.mlp.shared_expert.down_proj.weight": torch.full((256, 192), 2.0, dtype=torch.float8_e4m3fn),
+        "layers.0.mlp.shared_expert.down_proj.weight_scale_inv": shared_scales,
+    }
+    expert_specs = (
+        ("gate_proj", 2.0, [[1.0, 2.0], [3.0, 4.0]]),
+        ("up_proj", 4.0, [[5.0, 6.0], [7.0, 8.0]]),
+        ("down_proj", 8.0, [[1.0, 9.0], [2.0, 10.0]]),
+    )
+    for e in range(8):
+        for proj, fill, scale_grid in expert_specs:
+            key = f"layers.0.mlp.experts.{e}.{proj}"
+            fp8_state[f"{key}.weight"] = torch.full((256, 256), fill, dtype=torch.float8_e4m3fn)
+            fp8_state[f"{key}.weight_scale_inv"] = torch.tensor(scale_grid, dtype=torch.bfloat16)
+    fp8_layer = fp8_model.model.layers[0].mlp
+    fp8_model.model._load_moe(fp8_layer, "layers.0.mlp.", [fp8_state], "", _copy, _shard)
+    gate_w = fp8_layer.shared_expert.gate_proj.weight
+    down_w = fp8_layer.shared_expert.down_proj.weight
+    assert tuple(gate_w.shape) == (96, 256)
+    assert tuple(down_w.shape) == (256, 96)
+    assert gate_w[[31, 31, 32, 32], [0, 128, 0, 128]].tolist() == [6.0, 10.0, 14.0, 22.0]
+    assert down_w[[0, 0, 128, 128], [31, 32, 31, 32]].tolist() == [6.0, 10.0, 14.0, 22.0]
+    assert tuple(fp8_layer.gate_up.shape) == (8, 256, 256)
+    assert fp8_layer.gate_up[0, ::128, 0].float().tolist() == [2.0, 4.0]
+    assert fp8_layer.gate_up_scale.dtype == torch.float32
+    assert fp8_layer.gate_up_scale[0].tolist() == [[3.0, 4.0], [7.0, 8.0]]
+    assert fp8_layer.down_scale[0].tolist() == [[9.0], [10.0]]
+
+    q4_default = Qwen4Config.from_dict({k: v for k, v in moe_cfg.items() if k != "num_experts"})
+    assert q4_default.num_experts == 256
+    q4_override = Qwen4Config.from_dict(moe_cfg)
+    assert q4_override.num_experts == 8
+    q4_fp8 = Qwen4Config.from_dict(fp8_cfg)
+    assert q4_fp8.fp8 is True
+    assert q4_fp8.weight_quant_method == ""
+    with pytest.raises(ValueError):
+        Qwen4Config.from_dict({**moe_cfg, "num_experts": 0, "intermediate_size": 256})
+
+    initialize_runtime("musa")
+    for model_type in ("qwen3_5_moe_text", "qwen3_5_moe", "qwen3_5_moe_mtp"):
+        reg = get_pipeline_registration("musa", model_type)
+        assert reg is not None

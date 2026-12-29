@@ -20,6 +20,7 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_args.h"
 #include "core/util/utils.h"
 
 DEFINE_string(model_id, "", "hf model name.");
@@ -201,7 +202,7 @@ std::optional<std::string> ModelConfig::validate_python_speculative_decode(
 #else
 #if defined(USE_MUSA)
   if (is_python_v2_model_impl(model_impl) &&
-      (model_type == "qwen3_5" || model_type == "qwen3_5_text") &&
+      is_qwen3_5_target_model_type(model_type) &&
       (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm) ||
        SpeculativeConfig::is_dflash2_algorithm(speculative_algorithm))) {
     return std::nullopt;

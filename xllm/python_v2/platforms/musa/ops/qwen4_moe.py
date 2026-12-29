@@ -134,9 +134,22 @@ class Qwen4MoE(nn.Module):
     def load_experts(self, get, shard):
         if not self.cfg.fp8:
             packed = get("gate_up_proj")
-            for dest, source in zip(self.gate_up.chunk(2, 1), packed.chunk(2, 1), strict=True):
-                dest.copy_(shard(source, 1))
-            self.down.copy_(shard(get("down_proj"), 2))
+            if packed.ndim != 3 or packed.size(1) % 2:
+                raise ValueError("Invalid BF16 expert tensor gate_up_proj")
+            raw_down = get("down_proj")
+            if raw_down.ndim != 3:
+                raise ValueError("Invalid BF16 expert tensor down_proj")
+            g_dst, u_dst = self.gate_up.chunk(2, 1)
+            g_src, u_src = packed.chunk(2, 1)
+            for key, dest, source, axis in (
+                ("gate_up_proj", g_dst, g_src, 1),
+                ("gate_up_proj", u_dst, u_src, 1),
+                ("down_proj", self.down, raw_down, 2),
+            ):
+                sharded = shard(source, axis)
+                if sharded.shape != dest.shape or sharded.dtype != dest.dtype:
+                    raise ValueError(f"Invalid BF16 expert tensor {key}")
+                dest.copy_(sharded)
             self._build_prefill_merged_weight()
             return
         for expert in range(self.cfg.num_experts):

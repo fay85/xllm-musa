@@ -88,22 +88,24 @@ class Qwen4Config(Qwen3_5Config):
         data = merge_text_config(config)
         if int(data.get("ep_size", 1)) != 1:
             raise NotImplementedError("Qwen4 requires EP1")
-        base = Qwen3_5Config.from_dict(
-            dict(data, num_experts=0, intermediate_size=data.get("moe_intermediate_size", 512))
-        )
+        qwen4_defaults = {
+            name: getattr(cls, name)
+            for name in (
+                "num_experts",
+                "num_experts_per_tok",
+                "moe_intermediate_size",
+                "shared_expert_intermediate_size",
+            )
+        }
+        base = Qwen3_5Config.from_dict({**qwen4_defaults, **data})
         extra = {name: data[name] for name in cls.__dataclass_fields__ if name not in vars(base) and name in data}
         extra.update(
             hc_count=data.get("hc_count", data.get("hc_mult", 4)),
             linear_output_gate=data.get("output_gate_type", data.get("linear_output_gate", "sigmoid")),
             ple_layer_ids=tuple(data.get("ple_layer_ids", (2,))),
-            fp8=base.weight_quant_method == "fp8",
         )
         cfg = cls(**dict(vars(base), weight_quant_method=""), **extra)
-        if cfg.shared_expert_intermediate_size % cfg.tp_size:
-            raise ValueError("Qwen4 shared expert width must be divisible by tp_size")
-        if cfg.fp8 and (cfg.hidden_size % 128 or cfg.moe_intermediate_size % (128 * cfg.tp_size)):
-            raise ValueError("Qwen4 FP8 requires aligned 128x128 expert blocks")
-        if cfg.linear_output_gate not in ("sigmoid", "silu") or not 0 < cfg.num_experts_per_tok <= cfg.num_experts:
+        if cfg.linear_output_gate not in ("sigmoid", "silu") or not cfg.is_moe:
             raise ValueError("Invalid Qwen4 gate or routing configuration")
         if (
             cfg.indexer_compress_ratio <= 0

@@ -2846,7 +2846,7 @@ def test_musa_gdn_prefill_mask_clears_nan_inf_initial_state() -> None:
 
     dev = torch.device("musa", 0)
     torch.manual_seed(2027)
-    # (16, 32) has no masked kernel variant, so both padded and varlen hit the non-masked mask fallback.
+    # (16, 32) uses the AOT masked prefill kernel when built (or falls back to host pre-masking otherwise).
     hq, hv, d = 16, 32, 128
 
     def _make_inputs(cu_host: list[int]):
@@ -3003,8 +3003,8 @@ def test_gdn_update_verify_metadata_ckpt_write_and_mtp_verify_ckpt() -> None:
         inactive_mask[active_ckpts] = False
         torch.testing.assert_close(got_state[inactive_mask], base_state[inactive_mask], rtol=0, atol=0)
 
-    # Also verify width=2 (hq=8, hv=24) and (hq=4, hv=12, width=3) at requests=2.
-    for g_hq, g_hv, g_w in ((8, 24, 2), (4, 12, 3)):
+    # Also verify 3:1 ((8, 24, 2), (4, 12, 3)) and 2:1 ((8, 16, 3)) geometries at requests=2.
+    for g_hq, g_hv, g_w in ((8, 24, 2), (4, 12, 3), (8, 16, 3)):
         assert torch.ops.xllm_ops.musa_gdn_mtp_ckpt_available(g_hq, g_hv, g_w)
         g_req = 2
         g_pool = (g_req + 2) * g_w
@@ -3056,14 +3056,14 @@ def test_gdn_verify_swap_hazard_bounds_and_aot_recipes() -> None:
     from xllm.python_v2.platforms.musa.ops.tilelang.gated_delta_net import gated_delta_rule_spec_verify
     from xllm.python_v2.platforms.musa.ops.tilelang.gdn_state import publish_gdn_verify_checkpoints
 
-    # [P3] Verify exactly 18 distinct AOT recipes exist.
+    # [P3] Verify all 27 distinct AOT recipes exist across supported GDN head geometries.
     kernels_dir = str(Path(__file__).resolve().parents[2] / "xllm" / "core" / "kernels" / "musa")
     if kernels_dir not in sys.path:
         sys.path.insert(0, kernels_dir)
     import aot_config
 
     mtp_recipes = [r for r in aot_config.OPERATOR_RECIPES if r["kind"] == "gdn_mtp_ckpt"]
-    assert len(mtp_recipes) == 18
+    assert len(mtp_recipes) == 27
     seen_cfgs = set()
     for r in mtp_recipes:
         c = r["config"]
