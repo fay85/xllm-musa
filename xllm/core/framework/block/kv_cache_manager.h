@@ -135,6 +135,10 @@ class KVCacheManager {
   // Reserve XTensor padding blocks after KV tensors are created.
   virtual void reserve_xtensor_padding_blocks() {}
 
+  // Release slid-out SWA blocks when a sequence finishes prefill and enters
+  // decode. Default no-op for managers without a sliding-window leaf.
+  virtual void trim_out_of_window_swa(Sequence* /*sequence*/) {}
+
  protected:
   KVCacheManager() = default;
 

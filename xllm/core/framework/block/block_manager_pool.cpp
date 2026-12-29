@@ -540,4 +540,21 @@ void BlockManagerPool::reserve_xtensor_padding_blocks() {
   PageAllocator::get_instance().start_prealloc_thread();
 }
 
+void BlockManagerPool::trim_out_of_window_swa(Sequence* sequence) {
+  if (sequence == nullptr || options_.enable_kvcache_store() ||
+      options_.enable_disagg_pd() || options_.enable_host_offload() ||
+      options_.enable_schedule_overlap() ||
+      has_pending_async_block_release()) {
+    return;
+  }
+  const int32_t dp_rank = sequence->dp_rank();
+  if (dp_rank < 0 || static_cast<size_t>(dp_rank) >= block_managers_.size() ||
+      sequence->kv_state().num_blocks(BlockType::SWA) == 0) {
+    return;
+  }
+  auto* composite =
+      static_cast<CompositeBlockManager*>(block_managers_[dp_rank].get());
+  composite->trim_out_of_window_swa_for_sequence(sequence);
+}
+
 }  // namespace xllm

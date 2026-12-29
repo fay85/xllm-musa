@@ -336,7 +336,8 @@ class SchedulerPolicy {
 // Supports all priority_strategy values for per-queue ordering.
 class PrefillFirstPolicy : public SchedulerPolicy {
  public:
-  using SchedulerPolicy::SchedulerPolicy;
+  PrefillFirstPolicy(const BatchMode& mode,
+                     const ContinuousScheduler::Options& options);
 
   void schedule(SchedulerState& state,
                 ScheduleBudget& budget,
@@ -350,6 +351,13 @@ class PrefillFirstPolicy : public SchedulerPolicy {
 
  private:
   int64_t w8v_consec_decode_steps_ = 0;
+  bool prefill_trim_swa_ = false;
+  bool prefill_decode_backpressure_ = false;
+  size_t prefill_decode_backpressure_max_seqs_ = 0;
+  // Non-owning pointers to sequences that ran prefill on the immediately
+  // preceding step; matched only against live running_requests and cleared
+  // after requeue.
+  absl::flat_hash_set<const Sequence*> prefill_seqs_last_step_;
 };
 
 // DecodeFirstPolicy: mixed batch mode with fcfs/priority/deadline.

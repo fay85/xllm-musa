@@ -99,6 +99,7 @@ class CompositeBlockManager : public BlockManager {
   void cache_full_blocks_for_sequence(Sequence* seq);
   void cache_blocks(BlockType type, const std::vector<Block>& blocks);
   void trim_prefetch_blocks(Sequence* seq, size_t max_hit_tokens) override;
+  void trim_out_of_window_swa_for_sequence(Sequence* seq);
 
   // Probe every prefix-capable leaf without mounting the returned aliases.
   // The two-argument overload uses sequence->kv_state(); hierarchy callers use

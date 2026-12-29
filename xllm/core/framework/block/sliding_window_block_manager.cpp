@@ -207,6 +207,12 @@ void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence* seq,
       BlockType::SWA, std::move(retained), keep, keep);
 }
 
+void SlidingWindowBlockManager::release_out_of_window_for_sequence(
+    Sequence* seq,
+    KVCacheState& kv_state) {
+  release_out_of_window(seq, kv_state);
+}
+
 void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,
                                                       KVCacheState& kv_state) {
   if (seq == nullptr) {
