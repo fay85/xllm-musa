@@ -56,6 +56,11 @@ int32_t store_io_ranks_per_node();
 // Whether per-machine multi-rank Store Get/Put round-robin is enabled.
 bool store_io_rr_enabled();
 
+// Whether per-rank StoreIoScheduler queueing/batching is enabled
+// (env XLLM_STORE_IO_SCHEDULER, default true). Set to false/0 to fall back
+// to direct Mooncake SDK batch_put/batch_get calls.
+bool store_io_scheduler_enabled();
+
 // Relative attention-pair and remote-KV-row costs, cached for all CP ranks.
 const std::array<double, 2>& get_musa_pcp_costs();
 

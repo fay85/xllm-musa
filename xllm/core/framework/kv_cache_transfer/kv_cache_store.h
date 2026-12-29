@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -88,6 +89,7 @@ struct KVCacheStoreInitConfig {
   size_t global_segment_size = 0;
   size_t swa_width = 0;
   size_t swa_stride = 0;
+  std::function<void()> io_thread_init;
 };
 
 class MooncakeStoreBackend;

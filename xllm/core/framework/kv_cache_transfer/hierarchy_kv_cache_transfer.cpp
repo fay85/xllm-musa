@@ -738,6 +738,9 @@ bool HierarchyKVCacheTransfer::finalize_registration() {
     store_config.metadata_server = options_.store_metadata_server();
     store_config.master_server_address = options_.store_master_server_address();
     store_config.model_id = options_.store_namespace();
+    store_config.io_thread_init = [device = device_]() mutable {
+      device.set_device();
+    };
     LOG(INFO) << "[Mooncake][StoreEngine] initialize, endpoint="
               << store_local_hostname << ", protocol=" << store_config.protocol
               << ", worker_rank=" << options_.store_worker_id()

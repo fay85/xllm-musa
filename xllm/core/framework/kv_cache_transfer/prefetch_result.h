@@ -121,6 +121,8 @@ class PrefetchResult final {
           worker_stats.get.location_unknown_objects;
       agg.get.mooncake_query_us = std::max(agg.get.mooncake_query_us,
                                            worker_stats.get.mooncake_query_us);
+      agg.get.store_queue_wait_us = std::max(
+          agg.get.store_queue_wait_us, worker_stats.get.store_queue_wait_us);
       if (--remaining_ != 0) {
         return;
       }

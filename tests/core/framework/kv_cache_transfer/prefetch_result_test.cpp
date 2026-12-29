@@ -78,6 +78,7 @@ TEST(PrefetchResultTest, AggregatesWorkerStatsAcrossWorkersAndFormatsLog) {
   w0.get.remote_objects = 6;
   w0.get.remote_bytes = 48ULL * 1024 * 1024;
   w0.get.mooncake_query_us = 500;
+  w0.get.store_queue_wait_us = 1200;
 
   PrefetchWorkerStats w1;
   w1.requested_blocks = 8;
@@ -96,6 +97,7 @@ TEST(PrefetchResultTest, AggregatesWorkerStatsAcrossWorkersAndFormatsLog) {
   w1.get.remote_bytes = 32ULL * 1024 * 1024;
   w1.get.location_unknown_objects = 1;
   w1.get.mooncake_query_us = 900;
+  w1.get.store_queue_wait_us = 3500;
 
   result.complete(/*prefix=*/8, /*worker_ok=*/true, false, w0);
   result.complete(/*prefix=*/6, /*worker_ok=*/true, false, w1);
@@ -120,6 +122,7 @@ TEST(PrefetchResultTest, AggregatesWorkerStatsAcrossWorkersAndFormatsLog) {
   EXPECT_EQ(summary->worker_stats.get.remote_bytes, 80ULL * 1024 * 1024);
   EXPECT_EQ(summary->worker_stats.get.location_unknown_objects, 1u);
   EXPECT_EQ(summary->worker_stats.get.mooncake_query_us, 900u);
+  EXPECT_EQ(summary->worker_stats.get.store_queue_wait_us, 3500u);
 
   StorePrefetchLogInfo info;
   info.request_id = "req-1";
@@ -158,6 +161,7 @@ TEST(PrefetchResultTest, AggregatesWorkerStatsAcrossWorkersAndFormatsLog) {
   EXPECT_NE(line.find("read_bytes: 128.00MiB"), std::string::npos);
   EXPECT_NE(line.find("disk_bytes: 48.00MiB"), std::string::npos);
   EXPECT_NE(line.find("prefetch_queue_wait: 0.25ms"), std::string::npos);
+  EXPECT_NE(line.find("store_queue_wait: 3.50ms"), std::string::npos);
   EXPECT_NE(line.find("mooncake_get_time: 40.00ms"), std::string::npos);
   EXPECT_NE(line.find("mooncake_query_time: 0.90ms"), std::string::npos);
   EXPECT_NE(line.find("prefetch_time: 50.00ms"), std::string::npos);

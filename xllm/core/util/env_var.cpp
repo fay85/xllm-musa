@@ -147,5 +147,9 @@ int32_t store_io_ranks_per_node() {
 
 bool store_io_rr_enabled() { return store_io_ranks_per_node() != 1; }
 
+bool store_io_scheduler_enabled() {
+  return get_bool_env("XLLM_STORE_IO_SCHEDULER", /*defaultValue=*/true);
+}
+
 }  // namespace util
 }  // namespace xllm

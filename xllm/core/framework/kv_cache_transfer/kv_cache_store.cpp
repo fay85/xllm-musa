@@ -90,6 +90,7 @@ bool KVCacheStore::init(const KVCacheStoreInitConfig& config,
   backend_config.master_server_address = config_.master_server_address;
   backend_config.replica_num = config_.replica_num;
   backend_config.global_segment_size = config_.global_segment_size;
+  backend_config.io_thread_init = config_.io_thread_init;
   auto backend = std::make_unique<MooncakeStoreBackend>();
   if (!backend->init(backend_config, *ranges)) {
     return false;

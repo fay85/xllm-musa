@@ -38,6 +38,9 @@ class RealClient;
 }  // namespace mooncake
 
 namespace xllm {
+struct StoreBatchGetResult;
+class StoreIoScheduler;
+
 namespace proto {
 class EncoderItemTrace;
 }
@@ -50,6 +53,7 @@ struct MooncakeStoreBackendConfig {
   std::string master_server_address;
   int32_t replica_num = 1;
   size_t global_segment_size = 0;
+  std::function<void()> io_thread_init;
 };
 
 class MooncakeStoreBackend final : public KVCacheStoreTransport {
@@ -101,6 +105,12 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
   };
 
   void unregister_ranges();
+  std::vector<uint8_t> execute_batch_put(
+      const std::vector<std::string>& keys,
+      const std::vector<MultiBuffer>& buffers);
+  StoreBatchGetResult execute_batch_get(
+      const std::vector<std::string>& keys,
+      const std::vector<MultiBuffer>& buffers);
 
   mooncake::ReplicateConfig rep_config_;
   mooncake::ExistOptions exist_options_;
@@ -109,6 +119,7 @@ class MooncakeStoreBackend final : public KVCacheStoreTransport {
   std::shared_ptr<FailedRegistrations> failed_registrations_ =
       std::make_shared<FailedRegistrations>();
   std::shared_ptr<mooncake::RealClient> client_ptr_;
+  std::shared_ptr<StoreIoScheduler> io_scheduler_;
   std::vector<StoreRegisteredRange> registered_ranges_;
   std::mutex registration_mutex_;
   std::optional<torch::Device> blob_device_;

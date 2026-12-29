@@ -768,6 +768,7 @@ void prefetch_worker_stats_to_proto(const PrefetchWorkerStats& stats,
   proto_stats->set_prefetch_queue_wait_us(stats.prefetch_queue_wait_us);
   proto_stats->set_mooncake_get_us(stats.mooncake_get_us);
   proto_stats->set_mooncake_query_us(stats.get.mooncake_query_us);
+  proto_stats->set_store_queue_wait_us(stats.get.store_queue_wait_us);
   proto_stats->set_total_us(stats.total_us);
 }
 
@@ -789,6 +790,7 @@ PrefetchWorkerStats proto_to_prefetch_worker_stats(
   stats.prefetch_queue_wait_us = proto_stats.prefetch_queue_wait_us();
   stats.mooncake_get_us = proto_stats.mooncake_get_us();
   stats.get.mooncake_query_us = proto_stats.mooncake_query_us();
+  stats.get.store_queue_wait_us = proto_stats.store_queue_wait_us();
   stats.total_us = proto_stats.total_us();
   return stats;
 }

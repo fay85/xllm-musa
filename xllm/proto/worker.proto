@@ -188,6 +188,7 @@ message PrefetchStats {
   uint64 mooncake_get_us = 14;
   uint64 mooncake_query_us = 15;
   uint64 total_us = 16;
+  uint64 store_queue_wait_us = 17;
 }
 
 message PrefetchResponse {

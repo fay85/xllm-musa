@@ -198,9 +198,15 @@ void record_store_prefetch_worker_metrics(const PrefetchWorkerStats& stats,
       MULTI_COUNTER_store_prefetch_worker_read_source_bytes_total,
       "remote",
       stats.get.remote_bytes);
-  MULTI_HISTOGRAM_OBSERVE(store_prefetch_worker_latency_microseconds,
-                          "tier_query",
-                          prefetch_metric_value(stats.get.mooncake_query_us));
+  const std::array<std::pair<const char*, uint64_t>, 2> diag_durations = {{
+      {"tier_query", stats.get.mooncake_query_us},
+      {"store_queue_wait", stats.get.store_queue_wait_us},
+  }};
+  for (const auto& [stage, duration] : diag_durations) {
+    MULTI_HISTOGRAM_OBSERVE(store_prefetch_worker_latency_microseconds,
+                            stage,
+                            prefetch_metric_value(duration));
+  }
 }
 
 // Keep diagnostic reporting off the copy pool.
@@ -750,9 +756,11 @@ void WorkerService::PrefetchFromStorage(google::protobuf::RpcController*,
     stats.total_us =
         std::chrono::duration_cast<std::chrono::microseconds>(ended - submitted)
             .count();
-    const auto elapsed = stats.total_us - stats.prefetch_queue_wait_us;
+    const uint64_t elapsed = stats.total_us - stats.prefetch_queue_wait_us;
+    const uint64_t exec_us =
+        elapsed - std::min<uint64_t>(elapsed, stats.get.store_queue_wait_us);
     stats.mooncake_get_us =
-        elapsed - std::min<uint64_t>(elapsed, stats.get.mooncake_query_us);
+        exec_us - std::min<uint64_t>(exec_us, stats.get.mooncake_query_us);
     const bool valid = hits.size() == stats.requested_blocks;
     const size_t prefix =
         valid ? std::find(hits.begin(), hits.end(), 0) - hits.begin() : 0;

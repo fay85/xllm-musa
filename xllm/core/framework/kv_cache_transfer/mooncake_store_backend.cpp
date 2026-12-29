@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/framework/block/block.h"
 #include "core/framework/kv_cache_transfer/kv_transfer_types.h"
 #include "core/framework/kv_cache_transfer/mooncake_store_backend_internal.h"
+#include "core/framework/kv_cache_transfer/store_io_scheduler.h"
 #include "core/framework/observability/encoder_trace.h"
 #include "core/util/env_var.h"
 #include "core/util/pretty_print.h"
@@ -95,7 +96,10 @@ static_assert(mooncake::RealClient::kOwnedStoreTransferVersion >= 1,
               "The paired Mooncake Store SDK with owned transfer buffers and "
               "I/O admission deadlines is required");
 
-MooncakeStoreBackend::~MooncakeStoreBackend() { unregister_ranges(); }
+MooncakeStoreBackend::~MooncakeStoreBackend() {
+  io_scheduler_.reset();
+  unregister_ranges();
+}
 
 bool MooncakeStoreBackend::init(
     const MooncakeStoreBackendConfig& config,
@@ -167,10 +171,44 @@ bool MooncakeStoreBackend::init(
     }
     registered_ranges_.emplace_back(range);
   }
+  if (util::store_io_scheduler_enabled()) {
+    StoreIoSchedulerOptions scheduler_options;
+    scheduler_options.endpoint = config.localhost_name;
+    scheduler_options.thread_init = config.io_thread_init;
+    io_scheduler_ = std::make_shared<StoreIoScheduler>(
+        std::move(scheduler_options),
+        [this](const std::vector<std::string>& keys,
+               const std::vector<MultiBuffer>& buffers) {
+          return execute_batch_get(keys, buffers);
+        },
+        [this](const std::vector<std::string>& keys,
+               const std::vector<MultiBuffer>& buffers) {
+          return execute_batch_put(keys, buffers);
+        });
+  } else {
+    io_scheduler_.reset();
+    LOG(INFO) << "[Mooncake][StoreIoScheduler] disabled via "
+                 "XLLM_STORE_IO_SCHEDULER=false; using direct Mooncake SDK "
+                 "batch_get/batch_put, endpoint="
+              << config.localhost_name;
+  }
   return true;
 }
 
 std::vector<uint8_t> MooncakeStoreBackend::batch_put(
+    const std::vector<std::string>& keys,
+    const std::vector<MultiBuffer>& buffers) {
+  if (client_ptr_ == nullptr || keys.size() != buffers.size()) {
+    LOG(ERROR) << "Invalid Mooncake multi-buffer Put request.";
+    return std::vector<uint8_t>(keys.size(), /*value=*/0);
+  }
+  if (io_scheduler_ != nullptr) {
+    return io_scheduler_->submit_put(keys, buffers);
+  }
+  return execute_batch_put(keys, buffers);
+}
+
+std::vector<uint8_t> MooncakeStoreBackend::execute_batch_put(
     const std::vector<std::string>& keys,
     const std::vector<MultiBuffer>& buffers) {
   std::vector<uint8_t> statuses(keys.size(), /*value=*/0);
@@ -209,19 +247,46 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
     const std::vector<std::string>& keys,
     const std::vector<MultiBuffer>& buffers,
     StoreGetStats* stats) {
-  std::vector<uint8_t> statuses(keys.size(), /*value=*/0);
   if (keys.size() != buffers.size()) {
     LOG(ERROR) << "Mismatched Mooncake batch Get keys and buffers: keys="
                << keys.size() << " buffers=" << buffers.size();
-    return statuses;
+    return std::vector<uint8_t>(keys.size(), /*value=*/0);
   }
   if (keys.empty()) {
-    return statuses;
+    return {};
   }
   if (client_ptr_ == nullptr) {
     LOG(ERROR) << "Mooncake batch Get client is not initialized: batch_size="
                << keys.size() << " first_key=" << keys.front();
-    return statuses;
+    return std::vector<uint8_t>(keys.size(), /*value=*/0);
+  }
+  if (io_scheduler_ != nullptr) {
+    return io_scheduler_->submit_get(keys, buffers, stats);
+  }
+  const StoreBatchGetResult result = execute_batch_get(keys, buffers);
+  if (stats != nullptr) {
+    stats->mooncake_query_us += result.query_us;
+    for (size_t i = 0; i < result.statuses.size(); ++i) {
+      if (result.statuses[i] != 0) {
+        stats->record_read(result.from_memory[i] != 0,
+                           result.source_location[i],
+                           result.bytes[i]);
+      }
+    }
+  }
+  return result.statuses;
+}
+
+StoreBatchGetResult MooncakeStoreBackend::execute_batch_get(
+    const std::vector<std::string>& keys,
+    const std::vector<MultiBuffer>& buffers) {
+  StoreBatchGetResult batch_result;
+  batch_result.statuses.assign(keys.size(), /*value=*/0);
+  batch_result.from_memory.assign(keys.size(), /*value=*/0);
+  batch_result.source_location.assign(keys.size(), /*value=*/2);
+  batch_result.bytes.assign(keys.size(), /*value=*/0);
+  if (keys.size() != buffers.size() || keys.empty() || client_ptr_ == nullptr) {
+    return batch_result;
   }
 
   std::vector<std::string> get_keys;
@@ -252,7 +317,7 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
     request_indices.emplace_back(index);
   }
   if (get_keys.empty()) {
-    return statuses;
+    return batch_result;
   }
 
   // Error codes are per object. Unexpected exceptions cannot identify which
@@ -263,9 +328,7 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
   const auto read = client_ptr_->batch_read(
       get_keys, all_buffers, all_sizes, /*prefer_same_node=*/true);
   const auto& results = read.results;
-  if (stats != nullptr) {
-    stats->mooncake_query_us += read.query_us;
-  }
+  batch_result.query_us = read.query_us;
   if (results.size() != get_keys.size()) {
     LOG(ERROR) << "Mooncake batch Get result count mismatch: batch_size="
                << keys.size() << " submitted=" << get_keys.size()
@@ -275,16 +338,20 @@ std::vector<uint8_t> MooncakeStoreBackend::batch_get(
   const std::vector<uint8_t> get_results =
       internal::get_statuses(expected_bytes, results);
   for (size_t index = 0; index < request_indices.size(); ++index) {
-    statuses[request_indices[index]] = get_results[index];
-    if (stats != nullptr && get_results[index]) {
-      stats->record_read(read.from_memory[index],
-                         read.source_location[index],
-                         expected_bytes[index]);
+    const size_t out_idx = request_indices[index];
+    batch_result.statuses[out_idx] = get_results[index];
+    if (get_results[index] != 0) {
+      batch_result.from_memory[out_idx] =
+          (index < read.from_memory.size() && read.from_memory[index]) ? 1 : 0;
+      batch_result.source_location[out_idx] =
+          index < read.source_location.size() ? read.source_location[index] : 2;
+      batch_result.bytes[out_idx] =
+          static_cast<uint64_t>(expected_bytes[index]);
     }
   }
   diagnostic.mark_returned(
       std::count(get_results.begin(), get_results.end(), 1));
-  return statuses;
+  return batch_result;
 }
 
 std::vector<uint8_t> MooncakeStoreBackend::batch_probe(

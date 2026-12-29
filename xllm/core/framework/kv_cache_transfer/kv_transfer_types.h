@@ -54,6 +54,8 @@ struct StoreGetStats final {
   uint64_t location_unknown_objects = 0;
   // Metadata query inside Mooncake GET.
   uint64_t mooncake_query_us = 0;
+  // Queue wait inside StoreIoScheduler before the request first dispatches.
+  uint64_t store_queue_wait_us = 0;
 
   void record_read(bool from_memory, uint8_t source_location, uint64_t bytes) {
     read_bytes += bytes;
@@ -208,6 +210,8 @@ inline std::string format_store_prefetch_log(const StorePrefetchLogInfo& info,
       << ", disk_bytes: " << prefetch_bytes_to_mib(ws.get.disk_bytes) << "MiB"
       << ", prefetch_queue_wait: "
       << static_cast<double>(ws.prefetch_queue_wait_us) / 1e3 << "ms"
+      << ", store_queue_wait: "
+      << static_cast<double>(ws.get.store_queue_wait_us) / 1e3 << "ms"
       << ", mooncake_get_time: " << mooncake_get_ms << "ms"
       << ", mooncake_query_time: "
       << static_cast<double>(ws.get.mooncake_query_us) / 1e3 << "ms"

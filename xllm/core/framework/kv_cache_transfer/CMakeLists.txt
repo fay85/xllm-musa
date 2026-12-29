@@ -87,6 +87,7 @@ cc_library(
     kv_cache_store.h
     kv_cache_store_transport.h
     mooncake_store_backend.h
+    store_io_scheduler.h
     ../embedding_transfer/encoder_host_cache.h
     host_transfer/layout.h
     host_transfer/transfer.h
@@ -101,6 +102,7 @@ cc_library(
     kv_cache_transfer.cpp
     kv_cache_store.cpp
     mooncake_store_backend.cpp
+    store_io_scheduler.cpp
     ../embedding_transfer/encoder_host_cache.cpp
     host_transfer/layout.cpp
     host_transfer/transfer.cpp
