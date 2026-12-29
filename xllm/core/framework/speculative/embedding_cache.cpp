@@ -175,6 +175,13 @@ void EmbeddingCache::write_target_context(
   const int32_t num_ids = static_cast<int32_t>(ids.size());
   const int32_t token_width =
       static_cast<int32_t>(accepted_tokens_cpu.size(/*dim=*/1));
+#if defined(USE_MUSA)
+  torch::Tensor detached_embeddings;
+  if (num_ids > 1 &&
+      accepted_embeddings.device().type() == torch::kPrivateUse1) {
+    detached_embeddings = clone_contiguous_detached_tensor(accepted_embeddings);
+  }
+#endif
   for (int32_t i = 0; i < num_ids; ++i) {
     int32_t accepted_len = 0;
     int32_t last_token_id = -1;
@@ -204,12 +211,34 @@ void EmbeddingCache::write_target_context(
       state.replay_token_ids.assign(
           accepted_tokens_data + row_offset,
           accepted_tokens_data + row_offset + accepted_len);
+#if defined(USE_MUSA)
+      if (detached_embeddings.defined()) {
+        state.replay_embeddings =
+            detached_embeddings.select(/*dim=*/0, i).narrow(0, 0, accepted_len);
+      } else {
+        state.replay_embeddings = clone_contiguous_detached_tensor(
+            accepted_embeddings.select(/*dim=*/0, i)
+                .narrow(0, 0, accepted_len));
+      }
+#else
       state.replay_embeddings = clone_contiguous_detached_tensor(
           accepted_embeddings.select(/*dim=*/0, i).narrow(0, 0, accepted_len));
+#endif
       state.embedding = state.replay_embeddings.select(0, last_idx);
     } else {
+#if defined(USE_MUSA)
+      if (detached_embeddings.defined()) {
+        state.embedding = detached_embeddings.select(/*dim=*/0, i)
+                              .select(/*dim=*/0, last_idx);
+      } else {
+        state.embedding = clone_contiguous_detached_tensor(
+            accepted_embeddings.select(/*dim=*/0, i)
+                .select(/*dim=*/0, last_idx));
+      }
+#else
       state.embedding = clone_contiguous_detached_tensor(
           accepted_embeddings.select(/*dim=*/0, i).select(/*dim=*/0, last_idx));
+#endif
     }
     DecodeState& tail = mutable_tail(ids[i]);
     tail = std::move(state);

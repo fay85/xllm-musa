@@ -708,11 +708,38 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     } else {
       if ((Platform::is_npu() || Platform::is_musa()) &&
           options_.enable_speculative_decode()) {
-        fast_greedy_next_tokens =
-            try_mtp_greedy_tokens(input,
-                                  model_output.hidden_states,
-                                  lm_head_selected_token_idxes,
-                                  selected_hidden_from_lm_head);
+#if defined(USE_MUSA)
+        if (model_output.precomputed_greedy_tokens.defined() &&
+            is_verify_or_decode_step && has_aux_hidden_states &&
+            input.skip_sampling_for_logits_only &&
+            input.input_params.has_verification_queries() &&
+            sampling_params.sampling_mode == SamplingMode::GREEDY &&
+            !sampling_params.logprobs && !sampling_params.use_beam_search &&
+            !sampling_params.is_embeddings &&
+            !sampling_params.logprob_token_ids.defined() &&
+            !sampling_params.frequency_penalties.defined() &&
+            !sampling_params.presence_penalties.defined() &&
+            !sampling_params.repetition_penalties.defined() &&
+            !sampling_params.filter_mask.defined() &&
+            !sampling_params.filter_bitmask.defined() &&
+            sampling_params.sample_idxes.defined() &&
+            lm_head_selected_token_idxes.numel() > 0 &&
+            lm_head_selected_token_idxes.numel() ==
+                sampling_params.sample_idxes.numel() &&
+            lm_head_selected_token_idxes.numel() ==
+                model_output.precomputed_greedy_tokens.size(0) &&
+            input.json_object_states.empty() &&
+            options_.synthetic_acceptance_rates().empty()) {
+          fast_greedy_next_tokens = model_output.precomputed_greedy_tokens;
+        }
+#endif
+        if (!fast_greedy_next_tokens.defined()) {
+          fast_greedy_next_tokens =
+              try_mtp_greedy_tokens(input,
+                                    model_output.hidden_states,
+                                    lm_head_selected_token_idxes,
+                                    selected_hidden_from_lm_head);
+        }
       }
       if (!fast_greedy_next_tokens.defined()) {
         const bool can_fast_topk_sampling =

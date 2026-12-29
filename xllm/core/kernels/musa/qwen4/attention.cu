@@ -32,6 +32,13 @@ namespace xllm::kernel::musa {
 using namespace qwen4_detail;
 namespace {
 
+// On MP31 mcc, __trap() inflates localSizeBytes to 16 KiB/thread, causing
+// musaGraphInstantiate to allocate ~1 MiB * blockDim per graph executable.
+// A volatile null store triggers musaErrorIllegalAddress (700) with 0B stack.
+__device__ __forceinline__ void musa_device_trap() {
+  *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(0)) = 0;
+}
+
 __global__ void __launch_bounds__(kThreads)
     qwen4_mul_sigmoid_gate_vec8_kernel(const Bf16* __restrict__ output,
                                        const Bf16* __restrict__ gate,
@@ -307,7 +314,7 @@ __global__ void __launch_bounds__(256) mtp_prepare_draft_step_metadata_kernel(
     const int32_t blk = idx - b * max_blocks;
     const int64_t raw_sel = static_cast<int64_t>(selected_rows[b]);
     if (raw_sel >= bt_rows) {
-      __trap();
+      musa_device_trap();
     }
     const int64_t sel = raw_sel < 0 ? 0 : raw_sel;
     table_out[idx] = block_table[sel * bt_row_stride + blk];
@@ -320,7 +327,7 @@ __global__ void __launch_bounds__(256) mtp_prepare_draft_step_metadata_kernel(
     const int32_t b = idx - s * batch;
     const int64_t raw_sel = static_cast<int64_t>(selected_rows[b]);
     if (raw_sel >= pos_cols) {
-      __trap();
+      musa_device_trap();
     }
     const int64_t sel = raw_sel < 0 ? 0 : raw_sel;
     for (int32_t pr = 0; pr < pos_rows; ++pr) {
@@ -334,13 +341,13 @@ __global__ void __launch_bounds__(256) mtp_prepare_draft_step_metadata_kernel(
       slots_out[idx] = -1;
     } else {
       if (raw_sel >= bt_rows) {
-        __trap();
+        musa_device_trap();
       }
       const int64_t len = static_cast<int64_t>(
           lengths[static_cast<int64_t>(s) * len_step_stride +
                   static_cast<int64_t>(b) * len_req_stride]);
       if (len < 1 || len > max_valid_len) {
-        __trap();
+        musa_device_trap();
       }
       const int64_t cache_pos = len - 1;
       const int64_t page_idx = cache_pos / page_size;

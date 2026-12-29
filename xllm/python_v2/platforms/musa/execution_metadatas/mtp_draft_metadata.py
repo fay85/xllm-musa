@@ -132,13 +132,31 @@ class MtpDraftMetadataBuilder:
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
         if not isinstance(persistent_metadata, MtpDraftMetadata):
             raise TypeError("Recursive MTP received invalid graph metadata")
-        source = self.build(input_batch, metadata)
+        sampling = cast("_DraftSampling | MtpDraftMetadata | None", input_batch.sampling)
+        if sampling is None:
+            if persistent_metadata.selected_rows is not None or persistent_metadata.num_steps != 1:
+                raise ValueError("MTP graph sampling mode must match capture")
+            return
+        if not isinstance(sampling, MtpDraftMetadata) and (
+            not sampling.is_unconstrained_greedy or sampling.return_confidence
+        ):
+            raise ValueError("Recursive MTP requires unconstrained greedy draft sampling")
+        src_sel, steps = mtp_draft_selection(input_batch) or (None, None)
+        if (
+            src_sel is None
+            or src_sel.ndim != 1
+            or src_sel.dtype not in (torch.int32, torch.int64)
+            or not 0 < src_sel.numel() <= input_batch.num_tokens
+        ):
+            raise ValueError("Recursive MTP requires one selected row per request")
+        if steps != self.num_steps or persistent_metadata.num_steps != steps:
+            raise ValueError("Recursive MTP step count must match the configured proposal width")
         selected = persistent_metadata.selected_rows
-        if (selected is None) != (source.selected_rows is None) or persistent_metadata.num_steps != source.num_steps:
+        if selected is None:
             raise ValueError("MTP graph sampling mode must match capture")
-        if selected is not None:
-            count = source.selected_rows.numel()
-            if count > selected.numel():
-                raise ValueError("MTP selected-row count exceeds graph capacity")
-            selected[:count].copy_(source.selected_rows)
+        count = src_sel.numel()
+        if count > selected.numel():
+            raise ValueError("MTP selected-row count exceeds graph capacity")
+        selected[:count].copy_(src_sel)
+        if count < selected.numel():
             selected[count:].fill_(-1)

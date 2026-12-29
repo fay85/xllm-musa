@@ -1784,4 +1784,425 @@ torch::Tensor qwen4_gdn_spec_verify(
   return output;
 }
 
+namespace {
+
+__device__ __forceinline__ int64_t read_int_elem(const void* ptr,
+                                                 bool is_i64,
+                                                 int64_t index) {
+  if (is_i64) {
+    return static_cast<const int64_t*>(ptr)[index];
+  }
+  return static_cast<int64_t>(static_cast<const int32_t*>(ptr)[index]);
+}
+
+__device__ __forceinline__ void write_int_elem(void* ptr,
+                                               bool is_i64,
+                                               int64_t index,
+                                               int64_t value) {
+  if (is_i64) {
+    static_cast<int64_t*>(ptr)[index] = value;
+  } else {
+    static_cast<int32_t*>(ptr)[index] = static_cast<int32_t>(value);
+  }
+}
+
+__global__ void __launch_bounds__(kThreads)
+    musa_update_decode_graph_metadata_kernel(
+        const void* __restrict__ src_ids,
+        void* __restrict__ dst_ids,
+        bool src_ids_i64,
+        bool dst_ids_i64,
+        int32_t active_tokens,
+        int32_t cap_tokens,
+        const void* __restrict__ src_pos,
+        void* __restrict__ dst_pos,
+        bool src_pos_i64,
+        bool dst_pos_i64,
+        int32_t pos_rows,
+        const int32_t* __restrict__ src_bt,
+        int32_t* __restrict__ dst_bt,
+        int32_t active_reqs,
+        int32_t cap_reqs,
+        int32_t src_bt_cols,
+        int32_t dst_bt_cols,
+        bool clear_bt_tail,
+        const int32_t* __restrict__ src_slots,
+        int32_t* __restrict__ dst_slots,
+        const int32_t* __restrict__ src_kv,
+        int32_t* __restrict__ dst_kv,
+        int32_t query_width,
+        const void* __restrict__ src_sel,
+        int64_t* __restrict__ dst_sel,
+        bool src_sel_i64,
+        int32_t active_sel,
+        int32_t cap_sel,
+        const int32_t* __restrict__ src_gdn_read,
+        const int32_t* __restrict__ src_gdn_write,
+        const int32_t* __restrict__ src_gdn_accepted,
+        int32_t gdn_reqs,
+        int32_t gdn_cap,
+        int32_t gdn_width,
+        int32_t* __restrict__ dst_gdn_read,
+        int32_t* __restrict__ dst_gdn_write,
+        bool* __restrict__ dst_gdn_has_init,
+        int32_t* __restrict__ dst_gdn_ckpt_read,
+        int64_t* __restrict__ dst_gdn_conv_i64,
+        int64_t* __restrict__ dst_gdn_conv_acc_i64,
+        int32_t* __restrict__ dst_gdn_conv_i32,
+        int32_t* __restrict__ dst_gdn_ckpt_write) {
+  const int32_t tid = threadIdx.x;
+  if (blockIdx.x == 0) {
+    for (int32_t i = tid; i < cap_tokens; i += kThreads) {
+      const int64_t tok =
+          i < active_tokens ? read_int_elem(src_ids, src_ids_i64, i) : 0;
+      write_int_elem(dst_ids, dst_ids_i64, i, tok);
+      dst_slots[i] = i < active_tokens ? src_slots[i] : -1;
+    }
+    const int32_t total_pos = pos_rows * cap_tokens;
+    for (int32_t idx = tid; idx < total_pos; idx += kThreads) {
+      const int32_t r = idx / cap_tokens;
+      const int32_t c = idx - r * cap_tokens;
+      const int64_t v =
+          c < active_tokens
+              ? read_int_elem(src_pos,
+                              src_pos_i64,
+                              static_cast<int64_t>(r) * active_tokens + c)
+              : 0;
+      write_int_elem(dst_pos, dst_pos_i64, idx, v);
+    }
+    for (int32_t i = tid; i < cap_reqs; i += kThreads) {
+      dst_kv[i] = i < active_reqs ? src_kv[i] : query_width;
+    }
+    if (dst_sel != nullptr) {
+      for (int32_t i = tid; i < cap_sel; i += kThreads) {
+        dst_sel[i] =
+            i < active_sel ? read_int_elem(src_sel, src_sel_i64, i) : -1;
+      }
+    }
+    if (gdn_width > 0 && dst_gdn_write != nullptr) {
+      for (int32_t req = tid; req < gdn_cap; req += kThreads) {
+        const bool valid = req < gdn_reqs;
+        const int32_t read = valid ? src_gdn_read[req] : 0;
+        const int32_t write = valid ? src_gdn_write[req] : 0;
+        const int32_t raw_acc = valid ? src_gdn_accepted[req] : 1;
+        const int32_t acc =
+            raw_acc < 1 ? 1 : (raw_acc > gdn_width ? gdn_width : raw_acc);
+        const int32_t ckpt = read > 0 ? read * gdn_width + (acc - 1) : 0;
+        const int32_t conv_slot = write > 0 ? write : -1;
+        if (dst_gdn_read != nullptr) {
+          dst_gdn_read[req] = read;
+        }
+        dst_gdn_write[req] = write;
+        dst_gdn_has_init[req] = read > 0;
+        dst_gdn_ckpt_read[req] = write > 0 ? ckpt : -1;
+        dst_gdn_conv_i64[req] = conv_slot;
+        dst_gdn_conv_acc_i64[req] = acc;
+        if (dst_gdn_conv_i32 != nullptr) {
+          dst_gdn_conv_i32[req] = conv_slot;
+        }
+        if (dst_gdn_ckpt_write != nullptr) {
+          const int64_t base = static_cast<int64_t>(req) * gdn_width;
+          for (int32_t j = 0; j < gdn_width; ++j) {
+            dst_gdn_ckpt_write[base + j] =
+                write > 0 ? (write * gdn_width + j) : -1;
+          }
+        }
+      }
+    }
+    return;
+  }
+  // Parallelize block_table row copies across CTAs (one CTA per row).
+  const int32_t bt_rows = clear_bt_tail ? cap_reqs : active_reqs;
+  const int32_t r = static_cast<int32_t>(blockIdx.x) - 1;
+  if (r >= bt_rows) {
+    return;
+  }
+  int32_t* dst_row = dst_bt + static_cast<int64_t>(r) * dst_bt_cols;
+  if (r < active_reqs) {
+    const int32_t* src_row = src_bt + static_cast<int64_t>(r) * src_bt_cols;
+    const uintptr_t src_addr = reinterpret_cast<uintptr_t>(src_row);
+    const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst_row);
+    if (((src_addr | dst_addr) & 15u) == 0u) {
+      const int32_t vec_cols = src_bt_cols >> 2;
+      const int4* src_vec = reinterpret_cast<const int4*>(src_row);
+      int4* dst_vec = reinterpret_cast<int4*>(dst_row);
+      for (int32_t c = tid; c < vec_cols; c += kThreads) {
+        dst_vec[c] = src_vec[c];
+      }
+      const int32_t tail_start = vec_cols << 2;
+      for (int32_t c = tail_start + tid; c < src_bt_cols; c += kThreads) {
+        dst_row[c] = src_row[c];
+      }
+    } else {
+      for (int32_t c = tid; c < src_bt_cols; c += kThreads) {
+        dst_row[c] = src_row[c];
+      }
+    }
+  } else {
+    for (int32_t c = tid; c < dst_bt_cols; c += kThreads) {
+      dst_row[c] = 0;
+    }
+  }
+}
+
+}  // namespace
+
+void musa_update_decode_graph_metadata(
+    const torch::Tensor& src_input_ids,
+    const torch::Tensor& src_positions,
+    const torch::Tensor& src_block_table,
+    const torch::Tensor& src_slot_mapping,
+    const torch::Tensor& src_kv_seq_lens,
+    torch::Tensor& dst_input_ids,
+    torch::Tensor& dst_positions,
+    torch::Tensor& dst_block_table,
+    torch::Tensor& dst_slot_mapping,
+    torch::Tensor& dst_kv_seq_lens,
+    int64_t query_width,
+    bool clear_block_table_tail,
+    const std::optional<torch::Tensor>& src_selected_rows,
+    const std::optional<torch::Tensor>& dst_selected_rows,
+    const std::optional<torch::Tensor>& src_gdn_read,
+    const std::optional<torch::Tensor>& src_gdn_write,
+    const std::optional<torch::Tensor>& src_gdn_accepted,
+    int64_t gdn_width,
+    const std::optional<torch::Tensor>& dst_gdn_read,
+    const std::optional<torch::Tensor>& dst_gdn_write,
+    const std::optional<torch::Tensor>& dst_gdn_has_init,
+    const std::optional<torch::Tensor>& dst_gdn_ckpt_read,
+    const std::optional<torch::Tensor>& dst_gdn_conv_i64,
+    const std::optional<torch::Tensor>& dst_gdn_conv_acc_i64,
+    const std::optional<torch::Tensor>& dst_gdn_conv_i32,
+    const std::optional<torch::Tensor>& dst_gdn_ckpt_write) {
+  CHECK(src_input_ids.dim() == 1 && dst_input_ids.dim() == 1 &&
+        src_input_ids.is_contiguous() && dst_input_ids.is_contiguous());
+  CHECK((src_input_ids.scalar_type() == torch::kInt32 ||
+         src_input_ids.scalar_type() == torch::kInt64) &&
+        (dst_input_ids.scalar_type() == torch::kInt32 ||
+         dst_input_ids.scalar_type() == torch::kInt64));
+  CHECK(src_positions.dim() == dst_positions.dim() &&
+        (src_positions.dim() == 1 || src_positions.dim() == 2) &&
+        src_positions.is_contiguous() && dst_positions.is_contiguous());
+  CHECK((src_positions.scalar_type() == torch::kInt32 ||
+         src_positions.scalar_type() == torch::kInt64) &&
+        (dst_positions.scalar_type() == torch::kInt32 ||
+         dst_positions.scalar_type() == torch::kInt64));
+  const int32_t pos_rows = src_positions.dim() == 2
+                               ? static_cast<int32_t>(src_positions.size(0))
+                               : 1;
+  if (src_positions.dim() == 2) {
+    CHECK_EQ(src_positions.size(0), dst_positions.size(0));
+  }
+  const int32_t active_tokens = static_cast<int32_t>(src_input_ids.size(0));
+  const int32_t cap_tokens = static_cast<int32_t>(dst_input_ids.size(0));
+  CHECK_LE(active_tokens, cap_tokens);
+  CHECK_EQ(src_positions.size(-1), active_tokens);
+  CHECK_EQ(dst_positions.size(-1), cap_tokens);
+  CHECK_EQ(src_slot_mapping.size(0), active_tokens);
+  CHECK_EQ(dst_slot_mapping.size(0), cap_tokens);
+  CHECK(src_block_table.dim() == 2 && dst_block_table.dim() == 2 &&
+        src_block_table.is_contiguous() && dst_block_table.is_contiguous() &&
+        src_block_table.scalar_type() == torch::kInt32 &&
+        dst_block_table.scalar_type() == torch::kInt32);
+  CHECK(src_slot_mapping.is_contiguous() && dst_slot_mapping.is_contiguous() &&
+        src_slot_mapping.scalar_type() == torch::kInt32 &&
+        dst_slot_mapping.scalar_type() == torch::kInt32);
+  CHECK(src_kv_seq_lens.is_contiguous() && dst_kv_seq_lens.is_contiguous() &&
+        src_kv_seq_lens.scalar_type() == torch::kInt32 &&
+        dst_kv_seq_lens.scalar_type() == torch::kInt32);
+  const int32_t active_reqs = static_cast<int32_t>(src_block_table.size(0));
+  const int32_t cap_reqs = static_cast<int32_t>(dst_kv_seq_lens.size(0));
+  const int32_t src_bt_cols = static_cast<int32_t>(src_block_table.size(1));
+  const int32_t dst_bt_cols = static_cast<int32_t>(dst_block_table.size(1));
+  CHECK_LE(active_reqs, cap_reqs);
+  CHECK_LE(src_bt_cols, dst_bt_cols);
+  CHECK_EQ(src_kv_seq_lens.size(0), active_reqs);
+
+  const void* src_sel_ptr = nullptr;
+  int64_t* dst_sel_ptr = nullptr;
+  bool src_sel_i64 = false;
+  int32_t active_sel = 0;
+  int32_t cap_sel = 0;
+  if (src_selected_rows.has_value() && src_selected_rows->defined() &&
+      dst_selected_rows.has_value() && dst_selected_rows->defined()) {
+    CHECK(src_selected_rows->dim() == 1 && src_selected_rows->is_contiguous() &&
+          (src_selected_rows->scalar_type() == torch::kInt32 ||
+           src_selected_rows->scalar_type() == torch::kInt64));
+    CHECK(dst_selected_rows->dim() == 1 && dst_selected_rows->is_contiguous() &&
+          dst_selected_rows->scalar_type() == torch::kInt64);
+    active_sel = static_cast<int32_t>(src_selected_rows->size(0));
+    cap_sel = static_cast<int32_t>(dst_selected_rows->size(0));
+    CHECK_LE(active_sel, cap_sel);
+    src_sel_i64 = src_selected_rows->scalar_type() == torch::kInt64;
+    src_sel_ptr = src_selected_rows->data_ptr();
+    dst_sel_ptr = dst_selected_rows->data_ptr<int64_t>();
+  }
+
+  const int32_t* gdn_r_src = nullptr;
+  const int32_t* gdn_w_src = nullptr;
+  const int32_t* gdn_a_src = nullptr;
+  int32_t gdn_reqs = 0;
+  int32_t gdn_cap = 0;
+  int32_t* gdn_r_dst = nullptr;
+  int32_t* gdn_w_dst = nullptr;
+  bool* gdn_init_dst = nullptr;
+  int32_t* gdn_ckpt_r_dst = nullptr;
+  int64_t* gdn_conv_i64_dst = nullptr;
+  int64_t* gdn_conv_acc_dst = nullptr;
+  int32_t* gdn_conv_i32_dst = nullptr;
+  int32_t* gdn_ckpt_w_dst = nullptr;
+  if (gdn_width > 0 && src_gdn_read.has_value() && src_gdn_read->defined()) {
+    CHECK(src_gdn_write.has_value() && src_gdn_write->defined() &&
+          src_gdn_accepted.has_value() && src_gdn_accepted->defined() &&
+          dst_gdn_write.has_value() && dst_gdn_write->defined() &&
+          dst_gdn_has_init.has_value() && dst_gdn_has_init->defined() &&
+          dst_gdn_ckpt_read.has_value() && dst_gdn_ckpt_read->defined() &&
+          dst_gdn_conv_i64.has_value() && dst_gdn_conv_i64->defined() &&
+          dst_gdn_conv_acc_i64.has_value() && dst_gdn_conv_acc_i64->defined());
+    CHECK(src_gdn_read->scalar_type() == torch::kInt32 &&
+          src_gdn_write->scalar_type() == torch::kInt32 &&
+          src_gdn_accepted->scalar_type() == torch::kInt32 &&
+          src_gdn_read->is_contiguous() && src_gdn_write->is_contiguous() &&
+          src_gdn_accepted->is_contiguous());
+    gdn_reqs = static_cast<int32_t>(src_gdn_read->size(0));
+    gdn_cap = static_cast<int32_t>(dst_gdn_write->size(0));
+    CHECK_LE(gdn_reqs, gdn_cap);
+    CHECK_EQ(src_gdn_write->size(0), gdn_reqs);
+    CHECK_EQ(src_gdn_accepted->size(0), gdn_reqs);
+    gdn_r_src = src_gdn_read->data_ptr<int32_t>();
+    gdn_w_src = src_gdn_write->data_ptr<int32_t>();
+    gdn_a_src = src_gdn_accepted->data_ptr<int32_t>();
+    gdn_w_dst = dst_gdn_write->data_ptr<int32_t>();
+    gdn_init_dst = dst_gdn_has_init->data_ptr<bool>();
+    gdn_ckpt_r_dst = dst_gdn_ckpt_read->data_ptr<int32_t>();
+    gdn_conv_i64_dst = dst_gdn_conv_i64->data_ptr<int64_t>();
+    gdn_conv_acc_dst = dst_gdn_conv_acc_i64->data_ptr<int64_t>();
+    if (dst_gdn_read.has_value() && dst_gdn_read->defined()) {
+      gdn_r_dst = dst_gdn_read->data_ptr<int32_t>();
+    }
+    if (dst_gdn_conv_i32.has_value() && dst_gdn_conv_i32->defined()) {
+      gdn_conv_i32_dst = dst_gdn_conv_i32->data_ptr<int32_t>();
+    }
+    if (dst_gdn_ckpt_write.has_value() && dst_gdn_ckpt_write->defined()) {
+      gdn_ckpt_w_dst = dst_gdn_ckpt_write->data_ptr<int32_t>();
+    }
+  }
+
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(dst_kv_seq_lens));
+  const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
+  const int32_t bt_rows = clear_block_table_tail ? cap_reqs : active_reqs;
+  const int32_t grid_blocks = 1 + (bt_rows > 0 ? bt_rows : 0);
+  musa_update_decode_graph_metadata_kernel<<<grid_blocks,
+                                             kThreads,
+                                             0,
+                                             stream>>>(
+      src_input_ids.data_ptr(),
+      dst_input_ids.data_ptr(),
+      src_input_ids.scalar_type() == torch::kInt64,
+      dst_input_ids.scalar_type() == torch::kInt64,
+      active_tokens,
+      cap_tokens,
+      src_positions.data_ptr(),
+      dst_positions.data_ptr(),
+      src_positions.scalar_type() == torch::kInt64,
+      dst_positions.scalar_type() == torch::kInt64,
+      pos_rows,
+      src_block_table.data_ptr<int32_t>(),
+      dst_block_table.data_ptr<int32_t>(),
+      active_reqs,
+      cap_reqs,
+      src_bt_cols,
+      dst_bt_cols,
+      clear_block_table_tail,
+      src_slot_mapping.data_ptr<int32_t>(),
+      dst_slot_mapping.data_ptr<int32_t>(),
+      src_kv_seq_lens.data_ptr<int32_t>(),
+      dst_kv_seq_lens.data_ptr<int32_t>(),
+      static_cast<int32_t>(query_width),
+      src_sel_ptr,
+      dst_sel_ptr,
+      src_sel_i64,
+      active_sel,
+      cap_sel,
+      gdn_r_src,
+      gdn_w_src,
+      gdn_a_src,
+      gdn_reqs,
+      gdn_cap,
+      static_cast<int32_t>(gdn_width),
+      gdn_r_dst,
+      gdn_w_dst,
+      gdn_init_dst,
+      gdn_ckpt_r_dst,
+      gdn_conv_i64_dst,
+      gdn_conv_acc_dst,
+      gdn_conv_i32_dst,
+      gdn_ckpt_w_dst);
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
+namespace {
+
+template <int kThreads>
+__global__ void musa_gather_rows_by_ptr_kernel(
+    const int64_t* __restrict__ row_ptrs,
+    uint8_t* __restrict__ out_bytes,
+    int64_t row_bytes) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const uintptr_t src_addr = static_cast<uintptr_t>(row_ptrs[r]);
+  const uint8_t* src = reinterpret_cast<const uint8_t*>(src_addr);
+  uint8_t* dst = out_bytes + r * row_bytes;
+  if (((src_addr | reinterpret_cast<uintptr_t>(dst) |
+        static_cast<uintptr_t>(row_bytes)) &
+       15u) == 0u) {
+    const int64_t vecs = row_bytes >> 4;
+    const int4* src4 = reinterpret_cast<const int4*>(src);
+    int4* dst4 = reinterpret_cast<int4*>(dst);
+    for (int64_t i = tid; i < vecs; i += kThreads) {
+      dst4[i] = src4[i];
+    }
+    return;
+  }
+  if (((src_addr | reinterpret_cast<uintptr_t>(dst) |
+        static_cast<uintptr_t>(row_bytes)) &
+       3u) == 0u) {
+    const int64_t words = row_bytes >> 2;
+    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+    for (int64_t i = tid; i < words; i += kThreads) {
+      dst32[i] = src32[i];
+    }
+    return;
+  }
+  for (int64_t i = tid; i < row_bytes; i += kThreads) {
+    dst[i] = src[i];
+  }
+}
+
+}  // namespace
+
+void musa_gather_rows_by_ptr(const torch::Tensor& row_ptrs,
+                             torch::Tensor& out,
+                             int64_t row_bytes) {
+  CHECK(row_ptrs.is_privateuseone() && row_ptrs.is_contiguous() &&
+        row_ptrs.dim() == 1 && row_ptrs.scalar_type() == torch::kInt64);
+  CHECK(out.is_privateuseone() && out.is_contiguous() && out.dim() == 2);
+  const int64_t num_rows = row_ptrs.size(0);
+  CHECK_EQ(out.size(0), num_rows);
+  CHECK_GT(row_bytes, 0);
+  CHECK_EQ(out.size(1) * static_cast<int64_t>(out.element_size()), row_bytes);
+  if (num_rows == 0) {
+    return;
+  }
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(out));
+  const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
+  musa_gather_rows_by_ptr_kernel<256>
+      <<<static_cast<uint32_t>(num_rows), 256, 0, stream>>>(
+          row_ptrs.data_ptr<int64_t>(),
+          static_cast<uint8_t*>(out.data_ptr()),
+          row_bytes);
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+}
+
 }  // namespace xllm::kernel::musa

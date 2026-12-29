@@ -1351,8 +1351,24 @@ class Qwen3_5ForCausalLM(PyModelBase):
 
     def forward(
         self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        return self.model(input_ids, positions, input_embedding)
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | V2ModelOutput:
+        result = self.model(input_ids, positions, input_embedding)
+        hidden: torch.Tensor | None = None
+        auxiliary: torch.Tensor | None = None
+        if isinstance(result, torch.Tensor):
+            hidden = result
+        elif isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], torch.Tensor):
+            hidden, auxiliary = result
+        if hidden is not None and self.lm_head is not None and (self.cfg.tp_size == 1 or 0 < hidden.shape[0] <= 256):
+            meta = get_execution_context(PagedAttentionMetadata)
+            if meta is not None and meta.is_graph and not meta.is_prefill and meta.max_query_len > 1:
+                greedy_tokens = self.tp_greedy_tokens(hidden)
+                return V2ModelOutput(
+                    hidden_states=hidden,
+                    aux_hidden_states=auxiliary if auxiliary is not None else hidden,
+                    precomputed_greedy_tokens=greedy_tokens,
+                )
+        return result
 
     def select_hidden_rows(self, hidden: torch.Tensor, selected_idxes: torch.Tensor) -> torch.Tensor:
         pop_selection = getattr(self.model, "pop_last_pcp_selection", None)

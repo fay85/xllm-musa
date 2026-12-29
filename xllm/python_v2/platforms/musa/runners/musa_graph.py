@@ -33,8 +33,23 @@ from xllm.python_v2.model_executor.forward_context import ForwardContext, set_fo
 from xllm.python_v2.model_executor.model_input import ModelInput
 from xllm.python_v2.model_executor.model_output import DraftCandidates, DraftDecoderOutput, ModelOutput, StageOutput
 from xllm.python_v2.model_executor.runner import RunnerConfig
+from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
 from xllm.python_v2.platforms.musa.decode_capacity import decode_request_limits
-from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import GdnMetadata
+from xllm.python_v2.platforms.musa.execution_metadatas.gdn_metadata import (
+    GdnMetadata,
+    GdnSpecVerifyMetadata,
+    _state_indices,
+    same_state_indices,
+    verify_slots_are_conflict_free,
+)
+from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
+    MtpDraftMetadata,
+    mtp_draft_selection,
+)
+from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import (
+    PagedAttentionMetadata,
+    PagedAttentionMetadataBuilder,
+)
 from xllm.python_v2.platforms.musa.ops.distributed import communication as distributed
 from xllm.python_v2.platforms.musa.ops.distributed.all_reduce_norm import prepare_tp_norm_inputs
 
@@ -331,7 +346,210 @@ class MusaGraphRunner:
                 finally:
                     caller.wait_stream(self._stream)
 
+    def _try_fused_update(self, entry: _GraphEntry, inputs: ModelInput, *, cross_stream: bool) -> bool:
+        fused_op = getattr(torch.ops.xllm_ops, "musa_update_decode_graph_metadata", None)
+        if fused_op is None or self.config.device.type != "musa" or inputs.input_batch.is_dummy:
+            return False
+        metadata = inputs.metadata
+        if not isinstance(metadata, AttentionMetadataView):
+            return False
+        pa_ctx = entry.contexts.get(PagedAttentionMetadata)
+        pa_builder = next((b for b in self.builders if isinstance(b, PagedAttentionMetadataBuilder)), None)
+        if not isinstance(pa_ctx, PagedAttentionMetadata) or pa_builder is None:
+            return False
+        # Only fuse when every builder is one of the 3 handled MUSA decode builders.
+        allowed_types = (PagedAttentionMetadata, MtpDraftMetadata, GdnMetadata)
+        if any(b.metadata_type not in allowed_types for b in self.builders):
+            return False
+        bt, slots, kv = metadata.block_table, metadata.slot_mapping, metadata.kv_seq_lens
+        device = inputs.input_ids.device
+        if (
+            bt is None
+            or kv is None
+            or bt.device != device
+            or slots.device != device
+            or kv.device != device
+            or bt.dtype != torch.int32
+            or slots.dtype != torch.int32
+            or kv.dtype != torch.int32
+            or not bt.is_contiguous()
+            or not slots.is_contiguous()
+            or not kv.is_contiguous()
+            or not inputs.input_ids.is_contiguous()
+            or not inputs.positions.is_contiguous()
+            or inputs.input_ids.dtype not in (torch.int32, torch.int64)
+            or inputs.positions.dtype not in (torch.int32, torch.int64)
+            or inputs.positions.ndim not in (1, 2)
+            or inputs.positions.ndim != entry.inputs.positions.ndim
+        ):
+            return False
+        width = pa_builder._query_width
+        batch = inputs.input_batch
+        widths = batch.num_scheduled_tokens
+        if not widths or any(w != width for w in widths):
+            return False
+        if not metadata.is_spec_verify and (
+            metadata.is_prefill or metadata.is_chunked_prefill or any(batch.is_prefilling)
+        ):
+            return False
+        lengths = pa_builder._resolve_and_validate_host_lengths(batch, metadata, widths, False, bt)
+        requests = bt.shape[0]
+        capacity_reqs = pa_ctx.kv_seq_lens.numel()
+        if requests > capacity_reqs or bt.shape[1] > pa_builder._max_blocks:
+            return False
+        if slots.shape != (batch.num_tokens,) or kv.shape != (requests,):
+            return False
+        if inputs.input_ids.shape[0] > entry.inputs.input_ids.shape[0]:
+            return False
+        if inputs.positions.shape[-1] > entry.inputs.positions.shape[-1]:
+            return False
+
+        # Optional MTP selection
+        src_sel = dst_sel = None
+        mtp_ctx = entry.contexts.get(MtpDraftMetadata)
+        if isinstance(mtp_ctx, MtpDraftMetadata):
+            if mtp_ctx.selected_rows is None:
+                return False
+            sel_pair = mtp_draft_selection(batch)
+            if sel_pair is None:
+                return False
+            src_sel, steps = sel_pair
+            if (
+                steps != mtp_ctx.num_steps
+                or src_sel.ndim != 1
+                or src_sel.device != device
+                or src_sel.dtype not in (torch.int32, torch.int64)
+                or not src_sel.is_contiguous()
+                or not 0 < src_sel.numel() <= mtp_ctx.selected_rows.numel()
+            ):
+                return False
+            dst_sel = mtp_ctx.selected_rows
+
+        # Optional GDN spec-verify
+        src_gdn_read = src_gdn_write = src_gdn_acc = None
+        gdn_width = 0
+        dst_gdn_read = dst_gdn_write = dst_gdn_init = dst_gdn_ckpt_r = None
+        dst_gdn_conv_i64 = dst_gdn_conv_acc = dst_gdn_conv_i32 = dst_gdn_ckpt_w = None
+        gdn_ctx = entry.contexts.get(GdnMetadata)
+        if gdn_ctx is not None:
+            if not isinstance(gdn_ctx, GdnSpecVerifyMetadata) or not metadata.is_spec_verify:
+                return False
+            gdn_read, gdn_write = _state_indices(metadata)
+            gdn_acc = metadata.num_accepted_tokens
+            if gdn_read is None or gdn_write is None or gdn_acc is None:
+                return False
+            if (
+                gdn_read.device != device
+                or gdn_write.device != device
+                or gdn_acc.device != device
+                or gdn_read.dtype != torch.int32
+                or gdn_write.dtype != torch.int32
+                or gdn_acc.dtype != torch.int32
+                or not gdn_read.is_contiguous()
+                or not gdn_write.is_contiguous()
+                or not gdn_acc.is_contiguous()
+                or gdn_read.shape != (requests,)
+                or gdn_write.shape != (requests,)
+                or gdn_acc.shape != (requests,)
+            ):
+                return False
+            shared_rw = same_state_indices(gdn_ctx.read_state_indices, gdn_ctx.write_state_indices)
+            if shared_rw and not same_state_indices(gdn_read, gdn_write):
+                return False
+            if (shared_rw or gdn_ctx.allow_inplace_verify) and not verify_slots_are_conflict_free(metadata):
+                return False
+            src_gdn_read, src_gdn_write, src_gdn_acc = gdn_read, gdn_write, gdn_acc
+            gdn_width = gdn_ctx.query_width
+            dst_gdn_read = None if shared_rw else gdn_ctx.read_state_indices
+            dst_gdn_write = gdn_ctx.write_state_indices
+            dst_gdn_init = gdn_ctx.has_initial_state
+            dst_gdn_ckpt_r = gdn_ctx.checkpoint_read_indices
+            dst_gdn_conv_i64 = gdn_ctx.conv_state_indices
+            dst_gdn_conv_acc = gdn_ctx.conv_num_accepted_tokens
+            dst_gdn_conv_i32 = gdn_ctx.conv_state_indices_i32
+            dst_gdn_ckpt_w = gdn_ctx.checkpoint_write_indices
+
+        if cross_stream and self._stream is not None:
+            for tensor in (
+                inputs.input_ids,
+                inputs.positions,
+                inputs.input_embedding,
+                bt,
+                slots,
+                kv,
+                src_sel,
+                src_gdn_read,
+                src_gdn_write,
+                src_gdn_acc,
+            ):
+                if tensor is not None:
+                    tensor.record_stream(self._stream)
+
+        if inputs.input_embedding is not None:
+            dst_emb = entry.inputs.input_embedding
+            assert dst_emb is not None
+            count = inputs.input_embedding.shape[0]
+            if count > dst_emb.shape[0]:
+                raise ValueError("MUSA graph input exceeds its captured shape")
+            if count == dst_emb.shape[0]:
+                dst_emb.copy_(inputs.input_embedding)
+            else:
+                dst_emb.narrow(0, 0, count).copy_(inputs.input_embedding)
+                dst_emb.narrow(0, count, dst_emb.shape[0] - count).zero_()
+
+        padding = entry.inputs.input_batch.is_padding
+        num_tokens = batch.num_tokens
+        if num_tokens != entry.last_num_tokens:
+            if num_tokens == padding.numel():
+                padding.zero_()
+            else:
+                padding.fill_(True)
+                padding[:num_tokens].fill_(False)
+            entry.last_num_tokens = num_tokens
+
+        prev_requests = pa_ctx._last_update_requests
+        shrink = requests < capacity_reqs and (prev_requests == -1 or requests < prev_requests)
+        fused_op(
+            inputs.input_ids,
+            inputs.positions,
+            bt,
+            slots,
+            kv,
+            entry.inputs.input_ids,
+            entry.inputs.positions,
+            pa_ctx.block_table,
+            pa_ctx.slot_mapping,
+            pa_ctx.kv_seq_lens,
+            width,
+            shrink,
+            src_sel,
+            dst_sel,
+            src_gdn_read,
+            src_gdn_write,
+            src_gdn_acc,
+            gdn_width,
+            dst_gdn_read,
+            dst_gdn_write,
+            dst_gdn_init,
+            dst_gdn_ckpt_r,
+            dst_gdn_conv_i64,
+            dst_gdn_conv_acc,
+            dst_gdn_conv_i32,
+            dst_gdn_ckpt_w,
+        )
+        pa_ctx.kv_lengths = lengths if requests == capacity_reqs else None
+        pa_ctx._last_update_requests = requests
+        pa_builder._refresh_main_graph_scheduler(pa_ctx, lengths)
+        if pa_ctx.draft_step_schedulers and not pa_ctx.in_graph_draft_schedulers:
+            pa_builder._refresh_draft_step_schedulers(pa_ctx, batch)
+        prepare = getattr(self.model, "prepare_graph_inputs", None)
+        if prepare is not None:
+            prepare(entry.inputs.input_ids, entry.contexts, entry.variant)
+        return True
+
     def _update(self, entry: _GraphEntry, inputs: ModelInput, *, cross_stream: bool = True) -> None:
+        if self._try_fused_update(entry, inputs, cross_stream=cross_stream):
+            return
         # Entry keys fix tensor presence and non-token dimensions; DP counts
         # alone do not bound a materialized dummy's tensor length.
         for destination, source, axis in (

@@ -4883,3 +4883,237 @@ def test_p0_rms_norm_gated_broadcast_gate(dtype: torch.dtype) -> None:
     assert out_broadcast.device == out_expanded.device == device
     tol = 1e-5 if dtype == torch.float32 else 2e-2
     torch.testing.assert_close(out_broadcast, out_expanded, rtol=tol, atol=tol)
+
+
+@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
+def test_musa_gather_rows_by_ptr_and_multicta_metadata() -> None:
+    if not _has_musa():
+        pytest.skip("MUSA required")
+    device = torch.device("musa:0")
+    hidden = 5120
+    row_bytes = hidden * 2  # bf16
+    placeholder = torch.randn((1, hidden), device=device, dtype=torch.bfloat16)
+    sources = [
+        torch.randn((k, hidden), device=device, dtype=torch.bfloat16)
+        for k in (1, 2, 3, 4, 2, 1, 4, 3, 2, 4, 1, 3, 4, 2, 3, 4)
+    ]
+    ref_rows = []
+    ptrs = []
+    for s in sources:
+        pad = 4 - s.shape[0]
+        for _ in range(pad):
+            ref_rows.append(placeholder[0])
+            ptrs.append(placeholder.data_ptr())
+        for j in range(s.shape[0]):
+            ref_rows.append(s[j])
+            ptrs.append(s.data_ptr() + j * row_bytes)
+    row_ptrs = torch.tensor(ptrs, device=device, dtype=torch.int64)
+    out = torch.empty((len(ptrs), hidden), device=device, dtype=torch.bfloat16)
+    torch.ops.xllm_ops.musa_gather_rows_by_ptr(row_ptrs, out, row_bytes)
+    expected = torch.stack(ref_rows, dim=0)
+    assert torch.equal(out, expected)
+
+    # Multi-CTA block_table copy test (B=16, src_bt_cols=320, dst_bt_cols=512)
+    b, width, src_cols, dst_cols = 16, 4, 320, 512
+    src_ids = torch.randint(0, 1000, (b * width,), device=device, dtype=torch.int32)
+    dst_ids = torch.full((b * width,), -9, device=device, dtype=torch.int32)
+    src_pos = torch.randint(0, 20000, (3, b * width), device=device, dtype=torch.int32)
+    dst_pos = torch.full((3, b * width), -9, device=device, dtype=torch.int32)
+    src_bt = torch.randint(0, 7000, (b, src_cols), device=device, dtype=torch.int32)
+    dst_bt = torch.full((b, dst_cols), -9, device=device, dtype=torch.int32)
+    src_slots = torch.randint(0, 7000 * 64, (b * width,), device=device, dtype=torch.int32)
+    dst_slots = torch.full((b * width,), -9, device=device, dtype=torch.int32)
+    src_kv = torch.randint(10, 20000, (b,), device=device, dtype=torch.int32)
+    dst_kv = torch.full((b,), -9, device=device, dtype=torch.int32)
+    torch.ops.xllm_ops.musa_update_decode_graph_metadata(
+        src_ids,
+        src_pos,
+        src_bt,
+        src_slots,
+        src_kv,
+        dst_ids,
+        dst_pos,
+        dst_bt,
+        dst_slots,
+        dst_kv,
+        width,
+        True,
+    )
+    assert torch.equal(dst_ids, src_ids)
+    assert torch.equal(dst_pos, src_pos)
+    assert torch.equal(dst_slots, src_slots)
+    assert torch.equal(dst_kv, src_kv)
+    assert torch.equal(dst_bt[:, :src_cols], src_bt)
+    assert torch.all(dst_bt[:, src_cols:] == -9)
+
+
+def test_p1a_decode_metadata_fa3_updater_and_target_greedy() -> None:
+    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+    from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
+    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
+    from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import (
+        get_fa3_scheduler_metadata,
+        make_fa3_scheduler_updater,
+    )
+
+    device = torch.device("musa:0")
+    cap_reqs, act_reqs, width = 8, 3, 4
+    cap_tok, act_tok = cap_reqs * width, act_reqs * width
+    # 1. musa_update_decode_graph_metadata (2D mRoPE positions + MTP selected + GDN verify)
+    src_ids = torch.arange(10, 10 + act_tok, dtype=torch.int32, device=device)
+    dst_ids = torch.full((cap_tok,), 99, dtype=torch.int32, device=device)
+    src_pos = torch.arange(3 * act_tok, dtype=torch.int64, device=device).view(3, act_tok)
+    dst_pos = torch.full((3, cap_tok), 99, dtype=torch.int64, device=device)
+    src_bt = torch.arange(act_reqs * 4, dtype=torch.int32, device=device).view(act_reqs, 4) + 1
+    dst_bt = torch.full((cap_reqs, 8), 7, dtype=torch.int32, device=device)
+    src_slots = torch.arange(100, 100 + act_tok, dtype=torch.int32, device=device)
+    dst_slots = torch.full((cap_tok,), 55, dtype=torch.int32, device=device)
+    src_kv = torch.tensor([12, 24, 36], dtype=torch.int32, device=device)
+    dst_kv = torch.full((cap_reqs,), 77, dtype=torch.int32, device=device)
+    src_sel = torch.tensor([3, 7, 11], dtype=torch.int32, device=device)
+    dst_sel = torch.full((cap_reqs,), 99, dtype=torch.int64, device=device)
+    gdn_r = torch.tensor([0, 2, 5], dtype=torch.int32, device=device)
+    gdn_w = torch.tensor([1, 2, 0], dtype=torch.int32, device=device)
+    gdn_a = torch.tensor([0, 3, 9], dtype=torch.int32, device=device)
+    out_r = torch.empty(cap_reqs, dtype=torch.int32, device=device)
+    out_w = torch.empty(cap_reqs, dtype=torch.int32, device=device)
+    out_init = torch.empty(cap_reqs, dtype=torch.bool, device=device)
+    out_ckpt_r = torch.empty(cap_reqs, dtype=torch.int32, device=device)
+    out_conv64 = torch.empty(cap_reqs, dtype=torch.int64, device=device)
+    out_acc64 = torch.empty(cap_reqs, dtype=torch.int64, device=device)
+    out_conv32 = torch.empty(cap_reqs, dtype=torch.int32, device=device)
+    out_ckpt_w = torch.empty((cap_reqs, width), dtype=torch.int32, device=device)
+    torch.ops.xllm_ops.musa_update_decode_graph_metadata(
+        src_ids,
+        src_pos,
+        src_bt,
+        src_slots,
+        src_kv,
+        dst_ids,
+        dst_pos,
+        dst_bt,
+        dst_slots,
+        dst_kv,
+        width,
+        True,
+        src_sel,
+        dst_sel,
+        gdn_r,
+        gdn_w,
+        gdn_a,
+        width,
+        out_r,
+        out_w,
+        out_init,
+        out_ckpt_r,
+        out_conv64,
+        out_acc64,
+        out_conv32,
+        out_ckpt_w,
+    )
+    torch.musa.synchronize()
+    assert torch.equal(dst_ids[:act_tok], src_ids) and torch.all(dst_ids[act_tok:] == 0)
+    assert torch.equal(dst_pos[:, :act_tok], src_pos) and torch.all(dst_pos[:, act_tok:] == 0)
+    assert torch.equal(dst_bt[:act_reqs, :4], src_bt) and torch.all(dst_bt[act_reqs:] == 0)
+    assert torch.equal(dst_slots[:act_tok], src_slots) and torch.all(dst_slots[act_tok:] == -1)
+    assert torch.equal(dst_kv[:act_reqs], src_kv) and torch.all(dst_kv[act_reqs:] == width)
+    assert dst_sel[:act_reqs].tolist() == [3, 7, 11] and torch.all(dst_sel[act_reqs:] == -1)
+    assert out_init[:act_reqs].tolist() == [False, True, True]
+    assert out_ckpt_r[:act_reqs].tolist() == [0, 2 * width + 2, -1]
+    assert out_conv32[:act_reqs].tolist() == [1, 2, -1] and torch.all(out_conv32[act_reqs:] == -1)
+    assert out_acc64[:act_reqs].tolist() == [1, 3, 4] and torch.all(out_acc64[act_reqs:] == 1)
+
+    # 2. In-place FA3 scheduler updater + MUSA Graph capture/replay with changing kv_lens
+    kv_buf = torch.full((16,), 128, dtype=torch.int32, device=device)
+    ref_sched = get_fa3_scheduler_metadata(
+        batch_size=16,
+        max_seqlen_q=1,
+        max_seqlen_k=4096,
+        num_heads_q=12,
+        num_heads_kv=2,
+        headdim=256,
+        headdim_v=256,
+        kv_seq_lens=kv_buf,
+        qkv_dtype=torch.bfloat16,
+        page_size=64,
+        causal=True,
+        num_splits=0,
+    )
+    updater = make_fa3_scheduler_updater(
+        batch_size=16,
+        max_seqlen_q=1,
+        max_seqlen_k=4096,
+        num_heads_q=12,
+        num_heads_kv=2,
+        headdim=256,
+        headdim_v=256,
+        qkv_dtype=torch.bfloat16,
+        page_size=64,
+        causal=True,
+        num_splits=0,
+    )
+    out_sched = torch.empty_like(ref_sched)
+    stream = torch.musa.Stream(device=device)
+    with torch.musa.stream(stream):
+        updater(kv_buf, out_sched, None, None)
+    stream.synchronize()
+    assert torch.equal(out_sched, ref_sched)
+    g = torch.musa.MUSAGraph()
+    with torch.musa.stream(stream), torch.musa.graph(g, stream=stream, capture_error_mode="relaxed"):
+        updater(kv_buf, out_sched, None, None)
+    stream.synchronize()
+    kv_buf.copy_(torch.arange(64, 64 + 16 * 128, 128, dtype=torch.int32, device=device))
+    with torch.musa.stream(stream):
+        g.replay()
+    stream.synchronize()
+    ref2 = get_fa3_scheduler_metadata(
+        batch_size=16,
+        max_seqlen_q=1,
+        max_seqlen_k=4096,
+        num_heads_q=12,
+        num_heads_kv=2,
+        headdim=256,
+        headdim_v=256,
+        kv_seq_lens=kv_buf,
+        qkv_dtype=torch.bfloat16,
+        page_size=64,
+        causal=True,
+        num_splits=0,
+    )
+    assert torch.equal(out_sched, ref2)
+
+    # 3. Target Verify Graph emits V2ModelOutput with precomputed_greedy_tokens
+    obj = object.__new__(Qwen3_5ForCausalLM)
+    torch.nn.Module.__init__(obj)
+    obj.cfg = Qwen3_5Config(
+        hidden_size=16,
+        intermediate_size=32,
+        n_layers=1,
+        n_heads=2,
+        n_kv_heads=1,
+        head_dim=8,
+        vocab_size=64,
+        layer_types=("full_attention",),
+        tp_size=1,
+        tp_rank=0,
+    )
+    obj.lm_head = torch.nn.Linear(16, 64, bias=False, device=device, dtype=torch.bfloat16)
+    obj.lm_head.tp_size = 1
+    hidden = torch.randn(8, 16, device=device, dtype=torch.bfloat16)
+    obj.model = lambda *_args: hidden
+    pa_verify = PagedAttentionMetadata({}, dst_slots, dst_bt, dst_kv, src_ids, (4, 4), None, 4, 128, False, True)
+    pa_draft = PagedAttentionMetadata({}, dst_slots, dst_bt, dst_kv, src_ids, (1, 1), None, 1, 128, False, True)
+    with set_forward_context(ForwardContext({PagedAttentionMetadata: pa_verify})):
+        out_verify = obj.forward(src_ids[:8], src_pos[:, :8])
+    assert isinstance(out_verify, V2ModelOutput)
+    assert out_verify.aux_hidden_states is hidden
+    assert torch.equal(out_verify.precomputed_greedy_tokens, obj.tp_greedy_tokens(hidden))
+    aux = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
+    obj.model = lambda *_args: (hidden, aux)
+    with set_forward_context(ForwardContext({PagedAttentionMetadata: pa_verify})):
+        out_tup = obj.forward(src_ids[:8], src_pos[:, :8])
+    assert isinstance(out_tup, V2ModelOutput) and out_tup.aux_hidden_states is aux
+    assert torch.equal(out_tup.precomputed_greedy_tokens, obj.tp_greedy_tokens(hidden))
+    with set_forward_context(ForwardContext({PagedAttentionMetadata: pa_draft})):
+        assert obj.forward(src_ids[:2], src_pos[:, :2]) == (hidden, aux)

@@ -95,6 +95,16 @@ class RecursiveMtpDraftStage(nn.Module, ABC):
         if lengths is None:
             steps = torch.arange(1, draft.num_steps, device=input_ids.device, dtype=metadata.kv_seq_lens.dtype)
             lengths = mtp_step_kv_lengths(metadata.kv_seq_lens, draft.selected_rows, steps[:, None])
+        elif metadata.in_graph_draft_schedulers:
+            torch.ops.xllm_ops.qwen4_update_mtp_draft_step_lengths(metadata.kv_seq_lens, draft.selected_rows, lengths)
+            if metadata.needs_graph_scheduler and metadata.draft_step_scheduler_updaters:
+                for held, destination, updater in zip(
+                    lengths.unbind(),
+                    metadata.draft_step_schedulers,
+                    metadata.draft_step_scheduler_updaters,
+                    strict=True,
+                ):
+                    updater(held, destination, None, None)
         if (
             input_ids.device.type == "musa"
             and metadata.block_table.stride(1) == 1

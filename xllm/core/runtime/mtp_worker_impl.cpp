@@ -43,6 +43,14 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#if defined(USE_MUSA)
+#include <ATen/core/dispatch/Dispatcher.h>
+
+#include <map>
+#include <tuple>
+
+#include "core/framework/model/musa_pinned_staging.h"
+#endif
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/constraint/draft_validation.h"
@@ -2140,7 +2148,16 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     input_params.num_accepted_tokens_host.assign(accepted.begin(),
                                                  accepted.end());
     if (!use_explicit_spec_verify_replay_update) {
+#if defined(USE_MUSA)
+      if (!musa_pinned_staging::try_stage_int32_vector(
+              accepted, token_options, input_params.num_accepted_tokens)) {
+        input_params.num_accepted_tokens =
+            make_pinned_cpu_tensor(accepted).to(token_options,
+                                                /*non_blocking=*/true);
+      }
+#else
       input_params.num_accepted_tokens = torch::tensor(accepted, token_options);
+#endif
     }
   }
 
@@ -2465,15 +2482,64 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
     embeddings.reserve(graph ? 2 * num_sequences : num_sequences);
   }
   const auto& placeholder = embedding_cache_->embedding_placeholder();
+#if defined(USE_MUSA)
+  const bool can_try_gather =
+      !device_template && device_.unwrap().type() == torch::kPrivateUse1 &&
+      num_query_tokens > 0 && placeholder.defined() &&
+      placeholder.is_contiguous() && placeholder.device() == device_.unwrap() &&
+      ((placeholder.dim() == 1 && placeholder.size(0) > 0) ||
+       (placeholder.dim() == 2 && placeholder.size(0) >= 1 &&
+        placeholder.size(1) > 0));
+  bool gather_ok = can_try_gather;
+  const int64_t gather_hidden =
+      can_try_gather
+          ? (placeholder.dim() == 1 ? placeholder.size(0) : placeholder.size(1))
+          : 0;
+  const int64_t gather_row_bytes =
+      can_try_gather
+          ? gather_hidden * static_cast<int64_t>(placeholder.element_size())
+          : 0;
+  const auto gather_dtype =
+      can_try_gather ? placeholder.scalar_type() : torch::kBFloat16;
+  const auto placeholder_addr =
+      can_try_gather ? reinterpret_cast<int64_t>(placeholder.data_ptr()) : 0;
+  std::vector<int64_t> gather_row_ptrs;
+  if (gather_ok) {
+    gather_row_ptrs.reserve(num_query_tokens);
+  }
+#endif
   for (int32_t seq = 0; seq < num_sequences; ++seq) {
     const auto* state = device_template ? nullptr : &last_states[seq];
     const int32_t span = state ? state->replay_token_ids.size() : prefix_width;
     const int32_t padding = spans[seq] - span;
     if (padding) {
       embeddings.emplace_back(placeholder.expand({padding, -1}));
+#if defined(USE_MUSA)
+      if (gather_ok) {
+        gather_row_ptrs.insert(
+            gather_row_ptrs.end(), padding, placeholder_addr);
+      }
+#endif
     }
     if (state && span) {
       embeddings.emplace_back(state->replay_embeddings);
+#if defined(USE_MUSA)
+      if (gather_ok) {
+        const auto& rep = state->replay_embeddings;
+        if (rep.defined() && rep.is_contiguous() &&
+            rep.device() == device_.unwrap() && rep.dim() == 2 &&
+            rep.scalar_type() == gather_dtype && rep.size(0) >= span &&
+            rep.size(1) == gather_hidden) {
+          const auto* rep_base = static_cast<const char*>(rep.data_ptr());
+          for (int32_t k = 0; k < span; ++k) {
+            gather_row_ptrs.push_back(
+                reinterpret_cast<int64_t>(rep_base + k * gather_row_bytes));
+          }
+        } else {
+          gather_ok = false;
+        }
+      }
+#endif
     }
     const auto* rope =
         state && state->replay_mrope_positions.defined()
@@ -2530,9 +2596,31 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
   input_params.execution_batch.reset_for_draft_decode(num_query_tokens);
   input_params.attention.rebuild_device_buffer(device_);
   if (!device_template) {
-    input_params.embedding.input_embedding =
-        embeddings.size() == 1 ? embeddings.front().contiguous()
-                               : torch::cat(embeddings);
+    bool gathered_fused = false;
+#if defined(USE_MUSA)
+    if (gather_ok &&
+        static_cast<int32_t>(gather_row_ptrs.size()) == num_query_tokens) {
+      torch::Tensor row_ptrs_dev;
+      const auto ptr_opts = torch::dtype(torch::kInt64).device(device_);
+      if (musa_pinned_staging::try_stage_int64_vector(
+              gather_row_ptrs, ptr_opts, row_ptrs_dev)) {
+        static auto gather_op =
+            c10::Dispatcher::singleton()
+                .findSchemaOrThrow("xllm_ops::musa_gather_rows_by_ptr", "")
+                .typed<void(const torch::Tensor&, torch::Tensor&, int64_t)>();
+        torch::Tensor out = torch::empty({num_query_tokens, gather_hidden},
+                                         placeholder.options());
+        gather_op.call(row_ptrs_dev, out, gather_row_bytes);
+        input_params.embedding.input_embedding = std::move(out);
+        gathered_fused = true;
+      }
+    }
+#endif
+    if (!gathered_fused) {
+      input_params.embedding.input_embedding =
+          embeddings.size() == 1 ? embeddings.front().contiguous()
+                                 : torch::cat(embeddings);
+    }
     check_draft_input_embedding(input_params.embedding.input_embedding,
                                 /*phase=*/"draft extend");
   }
@@ -2544,6 +2632,40 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
   const auto idx_options = sampling.selected_token_idxes.defined()
                                ? sampling.selected_token_idxes.options()
                                : torch::dtype(torch::kInt).device(device_);
+#if defined(USE_MUSA)
+  if (graph && device_.unwrap().type() == torch::kPrivateUse1) {
+    using ArangeKey = std::tuple<int32_t, int32_t, int32_t, int32_t>;
+    static thread_local std::map<ArangeKey,
+                                 std::pair<torch::Tensor, torch::Tensor>>
+        arange_cache;
+    const ArangeKey key{
+        static_cast<int32_t>(device_.index()),
+        num_sequences,
+        prefix_width,
+        static_cast<int32_t>(c10::typeMetaToScalarType(idx_options.dtype()))};
+    auto it = arange_cache.find(key);
+    if (it == arange_cache.end()) {
+      auto sel_t = torch::arange(
+          prefix_width - 1, num_query_tokens, prefix_width, idx_options);
+      auto smp_t = torch::arange(num_sequences, idx_options);
+      it = arange_cache.emplace(key, std::make_pair(sel_t, smp_t)).first;
+    }
+    sampling.selected_token_idxes = it->second.first;
+    if (!sampling.sample_idxes.defined()) {
+      sampling.sample_idxes = it->second.second;
+    }
+  } else {
+    sampling.selected_token_idxes =
+        graph
+            ? torch::arange(
+                  prefix_width - 1, num_query_tokens, prefix_width, idx_options)
+            : make_pinned_cpu_tensor(selected).to(idx_options,
+                                                  /*non_blocking=*/true);
+    if (!sampling.sample_idxes.defined()) {
+      sampling.sample_idxes = torch::arange(num_sequences, idx_options);
+    }
+  }
+#else
   sampling.selected_token_idxes =
       graph ? torch::arange(
                   prefix_width - 1, num_query_tokens, prefix_width, idx_options)
@@ -2552,6 +2674,7 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
   if (!sampling.sample_idxes.defined()) {
     sampling.sample_idxes = torch::arange(num_sequences, idx_options);
   }
+#endif
   extend_input.runtime_.device_tensors_ready = true;
   extend_input.runtime_.metadata_ready_event =
       prepare_stream_->record_event_or_sync();

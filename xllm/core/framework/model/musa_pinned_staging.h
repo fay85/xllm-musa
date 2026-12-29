@@ -40,6 +40,11 @@ struct Int32PairPinRing final {
   uint32_t seq = 0;
 };
 
+struct Int32VecPinRing final {
+  torch::Tensor slots[8];
+  uint32_t seq = 0;
+};
+
 struct AttentionHostPinRing final {
   torch::Tensor slots[8];
   uint32_t seq = 0;
@@ -53,35 +58,64 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
                                         torch::Tensor& first_device_inout,
                                         torch::Tensor& second_device_inout) {
 #if defined(USE_MUSA)
-  if (first.empty() || first.size() != second.size() || first.size() > 256 ||
-      first_device_inout.device().is_cpu() ||
+  constexpr size_t kMaxPackedBytes = 16384;
+  if (first.empty() || second.empty() || first_device_inout.device().is_cpu() ||
       first_device_inout.device() != second_device_inout.device() ||
-      first_device_inout.scalar_type() != torch::kInt ||
-      second_device_inout.scalar_type() != torch::kInt) {
+      first_device_inout.scalar_type() != torch::kInt) {
+    return false;
+  }
+  const torch::ScalarType second_dtype = second_device_inout.scalar_type();
+  const bool second_is_i64 = second_dtype == torch::kLong;
+  if (!second_is_i64 && second_dtype != torch::kInt) {
+    return false;
+  }
+  const size_t first_bytes = first.size() * sizeof(int32_t);
+  const size_t second_offset = (first_bytes + 7u) & ~size_t{7u};
+  const size_t second_bytes =
+      second.size() * (second_is_i64 ? sizeof(int64_t) : sizeof(int32_t));
+  const size_t total_bytes = second_offset + second_bytes;
+  if (total_bytes > kMaxPackedBytes) {
     return false;
   }
   static thread_local Int32PairPinRing ring;
   torch::Tensor& pin = ring.slots[(ring.seq++) & 7u];
   if (!pin.defined()) {
-    pin = torch::empty({512},
+    pin = torch::empty({static_cast<int64_t>(kMaxPackedBytes)},
                        torch::TensorOptions()
-                           .dtype(torch::kInt)
+                           .dtype(torch::kUInt8)
                            .device(torch::kCPU)
                            .pinned_memory(true));
   }
-  const int64_t count = static_cast<int64_t>(first.size());
-  int32_t* ptr = pin.data_ptr<int32_t>();
-  std::memcpy(ptr, first.data(), static_cast<size_t>(count) * sizeof(int32_t));
-  std::memcpy(
-      ptr + count, second.data(), static_cast<size_t>(count) * sizeof(int32_t));
+  uint8_t* host_base = pin.data_ptr<uint8_t>();
+  std::memcpy(host_base, first.data(), first_bytes);
+  if (second_offset > first_bytes) {
+    std::memset(host_base + first_bytes, 0, second_offset - first_bytes);
+  }
+  if (second_is_i64) {
+    int64_t* dst = reinterpret_cast<int64_t*>(host_base + second_offset);
+    for (size_t i = 0; i < second.size(); ++i) {
+      dst[i] = static_cast<int64_t>(second[i]);
+    }
+  } else {
+    std::memcpy(host_base + second_offset, second.data(), second_bytes);
+  }
   first_host_out = make_cpu_tensor(first);
   second_host_out = make_cpu_tensor(second);
+  const torch::TensorOptions byte_opts =
+      first_device_inout.options().dtype(torch::kUInt8);
   torch::Tensor packed =
-      pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/2 * count)
-          .to(first_device_inout.options(), /*non_blocking=*/true);
-  first_device_inout = packed.narrow(/*dim=*/0, /*start=*/0, /*length=*/count);
+      pin.narrow(/*dim=*/0,
+                 /*start=*/0,
+                 /*length=*/static_cast<int64_t>(total_bytes))
+          .to(byte_opts, /*non_blocking=*/true);
+  const uint8_t* dev_base = packed.data_ptr<uint8_t>();
+  first_device_inout = get_tensor_from_blob(
+      {static_cast<int64_t>(first.size())}, torch::kInt, dev_base, packed);
   second_device_inout =
-      packed.narrow(/*dim=*/0, /*start=*/count, /*length=*/count);
+      get_tensor_from_blob({static_cast<int64_t>(second.size())},
+                           second_dtype,
+                           dev_base + second_offset,
+                           packed);
   return true;
 #else
   (void)first;
@@ -90,6 +124,104 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
   (void)second_host_out;
   (void)first_device_inout;
   (void)second_device_inout;
+  return false;
+#endif
+}
+
+inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
+                                   const torch::TensorOptions& options,
+                                   torch::Tensor& device_out) {
+#if defined(USE_MUSA)
+  constexpr size_t kMaxElements = 1024;
+  if (values.empty() || values.size() > kMaxElements ||
+      options.device().is_cpu()) {
+    return false;
+  }
+  const torch::ScalarType dtype = c10::typeMetaToScalarType(options.dtype());
+  if (dtype != torch::kLong) {
+    return false;
+  }
+  static thread_local Int32VecPinRing ring;
+  torch::Tensor& pin = ring.slots[(ring.seq++) & 7u];
+  const int64_t max_bytes =
+      static_cast<int64_t>(kMaxElements * sizeof(int64_t));
+  if (!pin.defined()) {
+    pin = torch::empty({max_bytes},
+                       torch::TensorOptions()
+                           .dtype(torch::kUInt8)
+                           .device(torch::kCPU)
+                           .pinned_memory(true));
+  }
+  const int64_t count = static_cast<int64_t>(values.size());
+  const int64_t bytes = count * static_cast<int64_t>(sizeof(int64_t));
+  std::memcpy(
+      pin.data_ptr<uint8_t>(), values.data(), static_cast<size_t>(bytes));
+  torch::Tensor dev_bytes =
+      pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
+          .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
+  device_out = get_tensor_from_blob(
+      {count}, torch::kLong, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
+  return true;
+#else
+  (void)values;
+  (void)options;
+  (void)device_out;
+  return false;
+#endif
+}
+
+inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
+                                   const torch::TensorOptions& options,
+                                   torch::Tensor& device_out) {
+#if defined(USE_MUSA)
+  constexpr size_t kMaxElements = 1024;
+  if (values.empty() || values.size() > kMaxElements ||
+      options.device().is_cpu()) {
+    return false;
+  }
+  const torch::ScalarType dtype = c10::typeMetaToScalarType(options.dtype());
+  const bool is_i64 = dtype == torch::kLong;
+  if (!is_i64 && dtype != torch::kInt) {
+    return false;
+  }
+  static thread_local Int32VecPinRing ring;
+  torch::Tensor& pin = ring.slots[(ring.seq++) & 7u];
+  const int64_t max_bytes =
+      static_cast<int64_t>(kMaxElements * sizeof(int64_t));
+  if (!pin.defined()) {
+    pin = torch::empty({max_bytes},
+                       torch::TensorOptions()
+                           .dtype(torch::kUInt8)
+                           .device(torch::kCPU)
+                           .pinned_memory(true));
+  }
+  const int64_t count = static_cast<int64_t>(values.size());
+  uint8_t* host_base = pin.data_ptr<uint8_t>();
+  if (is_i64) {
+    int64_t* dst = reinterpret_cast<int64_t*>(host_base);
+    for (size_t i = 0; i < values.size(); ++i) {
+      dst[i] = static_cast<int64_t>(values[i]);
+    }
+    const int64_t bytes = count * static_cast<int64_t>(sizeof(int64_t));
+    torch::Tensor dev_bytes =
+        pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
+            .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
+    device_out = get_tensor_from_blob(
+        {count}, torch::kLong, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
+  } else {
+    const int64_t bytes = count * static_cast<int64_t>(sizeof(int32_t));
+    std::memcpy(host_base, values.data(), static_cast<size_t>(bytes));
+    torch::Tensor dev_bytes =
+        pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
+            .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
+    device_out = get_tensor_from_blob(
+        {count}, torch::kInt, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
+  }
+  return true;
+#else
+  (void)values;
+  (void)options;
+  (void)device_out;
   return false;
 #endif
 }

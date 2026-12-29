@@ -17,9 +17,11 @@
 import importlib.metadata
 import inspect
 import json
+import math
 import os
 import sys
 import threading
+from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 
@@ -351,3 +353,153 @@ def packed_prefill_attention(
         window_size=window_size,
         **({"out": out} if out is not None else {}),
     )
+
+
+def make_fa3_scheduler_updater(
+    *,
+    batch_size: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads_q: int,
+    num_heads_kv: int,
+    headdim: int,
+    headdim_v: int,
+    qkv_dtype: torch.dtype,
+    page_size: int,
+    causal: bool,
+    num_splits: int,
+    cu_seqlens_q: torch.Tensor | None = None,
+    window_size: tuple[int, int] | None = None,
+    pack_gqa: bool | None = None,
+) -> Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None]:
+    """Build a cached closure writing FA3 scheduler metadata directly into out_scheduler."""
+    if window_size is None:
+        try:
+            from mate.jit.attention.fmha.fmha_get_metadata import (
+                _FP8_DTYPES,
+                _fmha_metadata_module,
+                _get_metadata_kernel_config,
+                _resolve_mask,
+                dtype_torch2mutlass_map,
+            )
+            from mate.jit.execution_context import skip_kernel_launch_if_dry_run
+
+            is_causal, is_local, window_size_left, window_size_right = _resolve_mask(
+                seqlen_q=max_seqlen_q,
+                seqlen_k=max_seqlen_k,
+                is_causal=causal,
+                window_size_left=-1,
+                window_size_right=-1,
+                attention_chunk=0,
+            )
+            qhead_per_kvhead = num_heads_q // num_heads_kv
+            element_size = qkv_dtype.itemsize
+            (
+                tile_m,
+                tile_n,
+                _stages_k,
+                _stages_v,
+                _headdim_rounded,
+                _headdim_v_rounded,
+                _consumers_qk,
+                _consumers_pv,
+                _tile_head_dim,
+                enable_packgqa,
+            ) = _get_metadata_kernel_config(
+                max_seqlen_q,
+                qhead_per_kvhead,
+                headdim,
+                headdim_v,
+                element_size,
+                pack_gqa,
+                False,
+                qkv_dtype in _FP8_DTYPES,
+                False,
+            )
+            num_warps = min(math.ceil(batch_size / 31), 32)
+            constexpr_dict = {
+                "has_cu_seqlens_q": cu_seqlens_q is not None,
+                "has_cu_seqlens_k": False,
+                "has_seqused_q": False,
+                "has_seqused_k": True,
+                "has_cu_seqlens_k_new": False,
+                "has_leftpad_k": False,
+                "is_causal": is_causal,
+                "is_local": is_local,
+                "is_packgqa": enable_packgqa,
+                "head_ratio": qhead_per_kvhead,
+                "element_size": element_size,
+                "sort": True,
+                "num_warps": num_warps,
+                "element": dtype_torch2mutlass_map[qkv_dtype],
+            }
+            dispatch_name, mod = _fmha_metadata_module(constexpr_dict)
+            fmha_metadata_impl = mod.get_function(dispatch_name)
+
+            def _update_inplace(
+                kv_seq_lens: torch.Tensor,
+                out_scheduler: torch.Tensor,
+                max_seqlen_k_override: int | None = None,
+                num_splits_override: int | None = None,
+            ) -> None:
+                if skip_kernel_launch_if_dry_run():
+                    return
+                seqused_k = kv_seq_lens if kv_seq_lens.is_contiguous() else kv_seq_lens.contiguous()
+                eff_max_k = max_seqlen_k if max_seqlen_k_override is None else max_seqlen_k_override
+                eff_splits = num_splits if num_splits_override is None else num_splits_override
+                fmha_metadata_impl(
+                    batch_size,
+                    num_heads_q,
+                    num_heads_kv,
+                    headdim,
+                    headdim_v,
+                    max_seqlen_q,
+                    eff_max_k,
+                    0,
+                    cu_seqlens_q,
+                    None,
+                    None,
+                    seqused_k,
+                    None,
+                    window_size_left,
+                    window_size_right,
+                    None,
+                    out_scheduler,
+                    eff_splits,
+                    tile_m,
+                    tile_n,
+                    0,
+                )
+
+            return _update_inplace
+        except Exception:
+            logger.debug("Falling back to allocating FA3 scheduler updater", exc_info=True)
+
+    def _update_fallback(
+        kv_seq_lens: torch.Tensor,
+        out_scheduler: torch.Tensor,
+        max_seqlen_k_override: int | None = None,
+        num_splits_override: int | None = None,
+    ) -> None:
+        fresh = get_fa3_scheduler_metadata(
+            batch_size=batch_size,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k if max_seqlen_k_override is None else max_seqlen_k_override,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            headdim=headdim,
+            headdim_v=headdim_v,
+            kv_seq_lens=kv_seq_lens,
+            qkv_dtype=qkv_dtype,
+            page_size=page_size,
+            causal=causal,
+            num_splits=num_splits if num_splits_override is None else num_splits_override,
+            cu_seqlens_q=cu_seqlens_q,
+            window_size=window_size,
+            pack_gqa=pack_gqa,
+        )
+        if fresh.shape != out_scheduler.shape:
+            raise ValueError("FA3 graph scheduler shape changed during replay")
+        out_scheduler.copy_(fresh)
+
+    return _update_fallback
