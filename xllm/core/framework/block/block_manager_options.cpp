@@ -35,11 +35,6 @@ void normalize_pool_options(BlockManagerOptions* options) {
   if (kv_it != options->block_pools().end() && kv_it->second > 0) {
     options->num_blocks(kv_it->second);
   }
-  // Decode instances for LINEAR models do not perform prefix caching.
-  if (options->instance_is_decode() &&
-      options->block_pools().contains(BlockType::LINEAR)) {
-    options->enable_prefix_cache(false);
-  }
 }
 
 BlockCounts resolve_block_pools(const BlockManagerOptions& options) {

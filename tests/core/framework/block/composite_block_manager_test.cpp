@@ -2433,9 +2433,9 @@ TEST_P(LinearStateWindowTest, DecodeAlwaysKeepsSingleLinearBlock) {
   }
 }
 
-TEST(CompositeBlockManagerTest, LinearModelDisablesDecodePrefixCache) {
-  // 1) Disaggregated Decode instance with LINEAR disables prefix cache
-  //    completely even when enable_prefix_cache(true) is requested.
+TEST(CompositeBlockManagerTest, LinearModelDisablesDecodeLinearPrefixCache) {
+  // 1) Disaggregated Decode instance with LINEAR keeps KV prefix cache
+  //    enabled while disabling LINEAR prefix cache and keeping 1 LINEAR block.
   {
     CompositeBlockManager::Options decode_opts;
     decode_opts.num_blocks(64)
@@ -2446,11 +2446,12 @@ TEST(CompositeBlockManagerTest, LinearModelDisablesDecodePrefixCache) {
     decode_opts.block_pools()[BlockType::LINEAR] = 8;
     CompositeBlockManager decode_mgr(build_composite_leaves(decode_opts),
                                      decode_opts);
-    EXPECT_FALSE(decode_mgr.prefix_cache_enabled());
-    EXPECT_FALSE(decode_mgr.has_prefix_leaf(BlockType::KV));
+    EXPECT_TRUE(decode_mgr.prefix_cache_enabled());
+    EXPECT_TRUE(decode_mgr.has_prefix_leaf(BlockType::KV));
     EXPECT_FALSE(decode_mgr.has_prefix_leaf(BlockType::LINEAR));
 
-    Sequence seq = MakeTestSequence(0, std::vector<int32_t>(12, 5));
+    std::vector<int32_t> prompt(12, 5);
+    Sequence seq = MakeTestSequence(0, prompt);
     seq.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
     decode_mgr.allocate_shared_for_sequence(&seq);
     EXPECT_EQ(seq.kv_cache_tokens_num(), 0u);
@@ -2465,7 +2466,25 @@ TEST(CompositeBlockManagerTest, LinearModelDisablesDecodePrefixCache) {
       seq.kv_state().set_kv_written_tokens_num(seq.num_tokens());
     }
     decode_mgr.deallocate_for_sequence(&seq);
-    EXPECT_EQ(decode_mgr.num_blocks_in_prefix_cache(), 0u);
+    EXPECT_EQ(decode_mgr.leaf_entries()
+                  .at(BlockType::KV)
+                  .leaf->num_blocks_in_prefix_cache(),
+              5u);
+    EXPECT_EQ(decode_mgr.leaf_entries()
+                  .at(BlockType::LINEAR)
+                  .leaf->num_blocks_in_prefix_cache(),
+              0u);
+
+    Sequence second = MakeTestSequence(1, prompt);
+    EXPECT_EQ(decode_mgr.prefix_hit_tokens(second), 0u);
+    second.set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
+    EXPECT_EQ(decode_mgr.prefix_hit_tokens(second), 8u);
+    decode_mgr.allocate_shared_for_sequence(&second);
+    EXPECT_EQ(second.kv_state().prefix_cached_tokens(), 8u);
+    EXPECT_EQ(second.kv_state().num_blocks(BlockType::LINEAR), 0u);
+    ASSERT_TRUE(decode_mgr.allocate_sequence(&second, 12));
+    EXPECT_EQ(second.kv_state().num_blocks(BlockType::LINEAR), 1u);
+    decode_mgr.deallocate_for_sequence(&second);
   }
 
   // 2) Aggregated PD with LINEAR caches prefill prompt blocks, but does NOT

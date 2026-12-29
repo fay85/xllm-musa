@@ -1688,17 +1688,20 @@ class CancelledOverlapEngine final : public FakeEngine {
 
 }  // namespace
 
-TEST(EnginePrefixCacheTest, DecodeLinearDisablesPrefixCacheAndKeepsReceiving) {
+TEST(EnginePrefixCacheTest, DecodeLinearKeepsKvPrefixesAndReceiving) {
   ScopedConfigValue<bool> global_prefix_cache(
       KVCacheConfig::get_instance().enable_prefix_cache(), true);
   FakeEngine engine(32, 4, true, true, InstanceRole::DECODE);
   BlockManagerPool* pool = engine.block_manager_pool();
-  EXPECT_FALSE(pool->options().enable_prefix_cache());
+  EXPECT_TRUE(pool->options().enable_prefix_cache());
+  EXPECT_TRUE(KVCacheConfig::get_instance().enable_prefix_cache());
   const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
 
   const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8};
   auto first_request = generate_request_with_prompt_tokens(prompt, 4, 32);
   Sequence* first_sequence = first_request->sequences().front().get();
+  first_sequence->set_cache_allocation_mode(
+      CacheAllocationMode::DECODE_RECEIVE);
   ASSERT_TRUE(pool->try_allocate(first_sequence));
   EXPECT_EQ(first_sequence->kv_cache_tokens_num(), prompt.size());
   ASSERT_GT(first_sequence->kv_state().num_blocks(BlockType::KV), 0u);
@@ -1709,23 +1712,35 @@ TEST(EnginePrefixCacheTest, DecodeLinearDisablesPrefixCacheAndKeepsReceiving) {
   pool->cache(first_sequence, prompt.size());
   pool->cache(first_sequence);
   EXPECT_EQ(pool->num_blocks_in_prefix_cache().front(), 0u);
+  first_sequence->kv_state().set_kv_written_tokens_num(prompt.size());
+  pool->cache(first_sequence);
+  EXPECT_EQ(pool->num_blocks_in_prefix_cache().front(), 2u);
 
   auto second_request = generate_request_with_prompt_tokens(prompt, 4, 32);
   Sequence* second_sequence = second_request->sequences().front().get();
-  pool->allocate_shared(second_sequence);
-  EXPECT_FALSE(second_sequence->has_any_blocks());
-  EXPECT_EQ(second_sequence->kv_cache_tokens_num(), 0u);
+  second_sequence->set_cache_allocation_mode(
+      CacheAllocationMode::DECODE_RECEIVE);
   ASSERT_TRUE(pool->try_allocate(second_sequence));
-  EXPECT_EQ(second_sequence->kv_state().prefix_cached_tokens(), 0u);
-  EXPECT_NE(second_sequence->kv_state().blocks(BlockType::KV).front().id(),
+  EXPECT_EQ(second_sequence->kv_state().prefix_cached_tokens(), 4u);
+  EXPECT_EQ(second_sequence->kv_state().blocks(BlockType::KV).front().id(),
             first_sequence->kv_state().blocks(BlockType::KV).front().id());
   EXPECT_EQ(second_sequence->kv_state().num_blocks(BlockType::LINEAR), 1u);
   EXPECT_NE(second_sequence->last_block_id(BlockType::LINEAR), received_state);
 
   pool->deallocate(first_sequence);
   pool->deallocate(second_sequence);
-  EXPECT_EQ(pool->num_free_blocks(), initial_free_blocks);
-  EXPECT_EQ(pool->num_blocks_in_prefix_cache().front(), 0u);
+  EXPECT_EQ(pool->num_free_blocks(),
+            std::vector<size_t>{initial_free_blocks.front() - 2});
+  first_request->set_preempted();
+  EXPECT_TRUE(first_sequence->is_prefill_stage());
+  pool->allocate_shared(first_sequence);
+  EXPECT_FALSE(first_sequence->has_any_blocks());
+  EXPECT_EQ(first_sequence->kv_cache_tokens_num(), 0u);
+  ASSERT_TRUE(pool->allocate(first_sequence, 4));
+  EXPECT_EQ(first_sequence->kv_state().prefix_cached_tokens(), 0u);
+  pool->deallocate(first_sequence);
+  EXPECT_EQ(pool->num_free_blocks(),
+            std::vector<size_t>{initial_free_blocks.front() - 2});
 }
 
 TEST(EnginePrefixCacheTest, LinearPrefillAndMixedRolesKeepRequestedSetting) {
@@ -1850,14 +1865,14 @@ TEST(EnginePrefixCacheTest, MtpDraftKeepsSharedCacheLayoutConfiguration) {
   EXPECT_TRUE(target_options.enable_prefix_cache());
 }
 
-TEST(EnginePrefixCacheTest, DecodeLinearDisablesHostPrefixCacheAndStore) {
+TEST(EnginePrefixCacheTest, DecodeLinearSupportsHostPrefixCacheAndStore) {
   FakeEngine engine(32, 4, true, true, InstanceRole::DECODE);
   HostCacheValidationOptions options;
   options.enable_host_cache = true;
   options.supports_host_kv_offload = true;
   options.enable_prefix_cache =
       engine.block_manager_pool()->options().enable_prefix_cache();
-  EXPECT_FALSE(options.enable_prefix_cache);
+  EXPECT_TRUE(options.enable_prefix_cache);
   options.enable_disagg_pd = true;
   options.instance_role = InstanceRole::DECODE;
   options.has_conv_cache_shape = true;
@@ -1866,7 +1881,7 @@ TEST(EnginePrefixCacheTest, DecodeLinearDisablesHostPrefixCacheAndStore) {
     options.enable_kvcache_store = enable_store;
     const std::optional<std::string> error =
         validate_host_cache_options(options);
-    EXPECT_TRUE(error.has_value());
+    EXPECT_FALSE(error.has_value()) << error.value_or("");
   }
 }
 
@@ -2085,18 +2100,17 @@ TEST(ContinuousSchedulerTest, ScheduledPromptsTeachLinearCheckpoints) {
   scheduler.wait_for_responses();
 }
 
-TEST(ContinuousSchedulerTest, DecodeLinearDisablesInBatchPrefixReuse) {
+TEST(ContinuousSchedulerTest, DecodeLinearSkipsLocalInBatchPrefixReuse) {
   ScopedConfigValue<bool> global_prefix_cache(
       KVCacheConfig::get_instance().enable_prefix_cache(), true);
   ScopedConfigValue<bool> in_batch_prefix_cache(
       KVCacheConfig::get_instance().enable_in_batch_prefix_cache(), true);
   FakeEngine engine(32, 4, true, true, InstanceRole::DECODE);
-  // Decode with LINEAR disables prefix cache completely.
   ContinuousScheduler::Options options =
       create_scheduler_options(16, 4, 0, 4, 1);
   options.instance_role(InstanceRole::DECODE).enable_disagg_pd(true);
   TestContinuousScheduler scheduler(&engine, options);
-  EXPECT_FALSE(scheduler.in_batch_prefix_cache_enabled());
+  EXPECT_TRUE(scheduler.in_batch_prefix_cache_enabled());
 
   const std::vector<int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8};
   auto first_request = generate_request_with_prompt_tokens(prompt, 4, 32);

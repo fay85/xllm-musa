@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/framework/block/hierarchy_block_manager_pool.h"
 #include "core/framework/observability/request_observation_collector.h"
 #include "core/hierarchy_cache/hierarchy_cache_coordinator.h"
+#include "core/platform/device.h"
 #include "core/scheduler/perf_model.h"
 #include "core/scheduler/scheduler_test_adapter.h"
 #include "distributed_runtime/engine.h"
@@ -1839,6 +1840,11 @@ TEST_P(GroupedSwaPullTest, AlignsActiveSwaSuffix) {
 INSTANTIATE_TEST_SUITE_P(SourceWindow, GroupedSwaPullTest, ::testing::Bool());
 
 TEST(DisaggPDSchedulerTest, LinearStatePullFeedsFrameworkDecodeSlot) {
+#if defined(USE_MUSA)
+  Device device(0);
+  device.set_device();
+  device.init_device_context();
+#endif
   ScopedPrefillChunkSize chunk_size(/*chunk_size=*/32);
   FakeEngine engine(/*num_blocks=*/8,
                     /*block_size=*/2,
@@ -1847,15 +1853,30 @@ TEST(DisaggPDSchedulerTest, LinearStatePullFeedsFrameworkDecodeSlot) {
                     /*embedding_blocks=*/8,
                     /*enable_linear_state=*/true);
   TestDisaggPDScheduler scheduler(&engine, make_mtp_decode_options());
+  auto* pool = engine.block_manager_pool();
+  auto seed = make_request({1, 2, 3, 4}, "seed");
+  Sequence* previous = seed->sequences()[0].get();
+  previous->set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
+  ASSERT_TRUE(pool->try_allocate(previous));
+  previous->kv_state().set_kv_written_tokens_num(previous->num_prompt_tokens());
+  pool->cache(previous);
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
-  ASSERT_TRUE(engine.block_manager_pool()->allocate(sequence));
-  sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+  sequence->set_cache_allocation_mode(CacheAllocationMode::DECODE_RECEIVE);
+  ASSERT_TRUE(pool->try_allocate(sequence));
+  ASSERT_EQ(sequence->kv_state().prefix_cached_blocks(BlockType::KV), 1u);
+  const auto suffix_id =
+      static_cast<uint64_t>(sequence->last_block_id(BlockType::KV));
   const int32_t local_linear_state_id =
       sequence->last_block_id(BlockType::LINEAR);
   ASSERT_GE(local_linear_state_id, 0);
+  EXPECT_NE(local_linear_state_id, previous->last_block_id(BlockType::LINEAR));
+  pool->deallocate(seed.get());
   ASSERT_TRUE(scheduler.decode_schedule(request, "prefill"));
 
+  KVTransferMapping kv_mapping;
+  kv_mapping.group_id = cache_group_id(BlockType::KV);
+  kv_mapping.remote_ids = {100, 101};
   KVTransferMapping source_mapping;
   source_mapping.group_id = cache_group_id(BlockType::LINEAR);
   // Prefill sends the one filled write. Decode admit holds that one slot.
@@ -1873,14 +1894,17 @@ TEST(DisaggPDSchedulerTest, LinearStatePullFeedsFrameworkDecodeSlot) {
       /*kv_cache_transfer_mode=*/"PULL",
       /*src_cluster_ids=*/{1},
       /*src_addrs=*/{"remote"},
-      /*source_mappings=*/{source_mapping},
+      /*source_mappings=*/{source_mapping, kv_mapping},
       /*src_dp_size=*/1,
       /*src_dp_rank=*/0,
       /*prefill_text_withheld=*/false,
       bootstrap_embedding,
       /*num_cached_tokens=*/2));
 
-  ASSERT_EQ(engine.pulled_mappings.size(), 1u);
+  ASSERT_EQ(engine.pulled_mappings.size(), 2u);
+  EXPECT_EQ(engine.pulled_mappings[1].local_ids,
+            std::vector<uint64_t>{suffix_id});
+  EXPECT_EQ(engine.pulled_mappings[1].remote_ids, std::vector<uint64_t>{101});
   EXPECT_EQ(engine.pulled_mappings[0].group_id,
             cache_group_id(BlockType::LINEAR));
   EXPECT_EQ(engine.pulled_mappings[0].remote_ids, (std::vector<uint64_t>{102}));
@@ -1920,7 +1944,7 @@ TEST(DisaggPDSchedulerTest, LinearStatePullFeedsFrameworkDecodeSlot) {
   ASSERT_TRUE(usage_output.usage.has_value());
   EXPECT_EQ(usage_output.usage->num_cached_tokens, 2);
   ASSERT_TRUE(usage_output.usage->num_decode_cached_tokens.has_value());
-  EXPECT_EQ(*usage_output.usage->num_decode_cached_tokens, 0);
+  EXPECT_EQ(*usage_output.usage->num_decode_cached_tokens, 2);
 }
 
 TEST(DisaggPDSchedulerTest, FirstGenerationQueuesLocalTimingBeforePublication) {

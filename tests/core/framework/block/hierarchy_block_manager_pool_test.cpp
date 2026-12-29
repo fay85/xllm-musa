@@ -5558,11 +5558,12 @@ TEST(HierarchyBlockManagerPoolTest,
 }
 
 TEST(HierarchyBlockManagerPoolTest,
-     LinearDecodeDisablesPrefixCacheAndOffloadInDisaggAndAggregated) {
+     LinearDecodeKeepsKvCacheAndOffloadWhileSkippingLinear) {
   constexpr int32_t kBlockSize = 4;
 
-  // 1) Disaggregated PD Decode with LINEAR: no prefix cache, no Host offload,
-  //    and strictly 1 LINEAR block throughout decode.
+  // 1) Disaggregated PD Decode with LINEAR: keeps KV prefix cache and KV Host
+  //    offload, disables LINEAR prefix cache / offload, and keeps strictly 1
+  //    LINEAR block throughout decode.
   for (const bool overlap : {false, true}) {
     SCOPED_TRACE(overlap);
     BlockManagerPool::Options options = make_flat_kv_options();
@@ -5581,9 +5582,15 @@ TEST(HierarchyBlockManagerPoolTest,
     TestHierarchyPool pool(options, &engine);
     auto shutdown =
         folly::makeGuard([&pool, &engine]() { shutdown_pool(pool, engine); });
-    EXPECT_FALSE(pool.options().enable_prefix_cache());
-    EXPECT_FALSE(
-        HierarchyPoolTestPeer::device_composite(pool)->prefix_cache_enabled());
+    EXPECT_TRUE(pool.options().enable_prefix_cache());
+    CompositeBlockManager* device =
+        HierarchyPoolTestPeer::device_composite(pool);
+    EXPECT_TRUE(device->prefix_cache_enabled());
+    EXPECT_TRUE(device->has_prefix_leaf(BlockType::KV));
+    EXPECT_FALSE(device->has_prefix_leaf(BlockType::LINEAR));
+    const auto& host_leaves = HierarchyPoolTestPeer::host_leaves(pool);
+    EXPECT_TRUE(host_leaves.at(BlockType::KV).supports_prefix_cache);
+    EXPECT_FALSE(host_leaves.at(BlockType::LINEAR).supports_prefix_cache);
 
     Sequence sequence =
         make_test_sequence(0, std::vector<int32_t>(6, 11), overlap);
@@ -5594,18 +5601,30 @@ TEST(HierarchyBlockManagerPoolTest,
     sequence.kv_state().set_kv_written_tokens_num(6);
 
     for (int32_t step = 0; step < 10; ++step) {
-      sequence.append_token(50 + step);
+      sequence.append_token(overlap ? -1 : 50 + step);
+      if (overlap) {
+        sequence.update_last_step_token(Token(50 + step));
+      }
       ASSERT_TRUE(pool.allocate(&sequence, sequence.num_tokens()));
       ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
       EXPECT_EQ(sequence.last_block_id(BlockType::LINEAR), slot_id);
       sequence.kv_state().set_kv_cache_tokens_num(sequence.num_tokens());
       sequence.kv_state().set_kv_written_tokens_num(sequence.num_tokens());
       pool.transfer_blocks();
-      EXPECT_TRUE(engine.offloads_.empty());
+      EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 0u);
     }
     pool.deallocate(&sequence);
     pool.transfer_blocks();
-    EXPECT_TRUE(engine.offloads_.empty());
+    EXPECT_GT(transfer_count(engine, BlockType::KV), 0u);
+    EXPECT_EQ(transfer_count(engine, BlockType::LINEAR), 0u);
+    EXPECT_GT(device->leaf_entries()
+                  .at(BlockType::KV)
+                  .leaf->num_blocks_in_prefix_cache(),
+              0u);
+    EXPECT_EQ(device->leaf_entries()
+                  .at(BlockType::LINEAR)
+                  .leaf->num_blocks_in_prefix_cache(),
+              0u);
   }
 
   // 2) Aggregated PD with LINEAR: prompt KV + prompt-tail LINEAR offload

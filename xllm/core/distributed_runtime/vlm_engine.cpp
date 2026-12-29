@@ -296,7 +296,8 @@ bool VLMEngine::initialize_kv_cache() {
       .instance_is_decode(options_.instance_role() == InstanceRole::DECODE)
       .enable_schedule_overlap(options_.enable_schedule_overlap());
   configure_device_block_manager(block_options, options_, args_, hbm);
-  if (block_options.enable_prefix_cache() && hbm.contains(BlockType::LINEAR)) {
+  if (block_options.enable_prefix_cache() &&
+      !block_options.instance_is_decode() && hbm.contains(BlockType::LINEAR)) {
     const auto& scheduler = SchedulerConfig::get_instance();
     CHECK(scheduler.enable_chunked_prefill())
         << "State-cache prefix caching requires chunked prefill.";

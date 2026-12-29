@@ -2907,8 +2907,15 @@ bool DisaggPDScheduler::decode_recv_first_generation(
         const Slice<Block> blocks =
             sequence->kv_state().blocks(block_type.value());
         size_t local_begin = 0;
-        if (block_type.value() == BlockType::SWA &&
-            mapping.remote_ids.size() <= blocks.size()) {
+        if (block_type.value() == BlockType::KV &&
+            mapping.remote_ids.size() == blocks.size()) {
+          local_begin =
+              sequence->kv_state().prefix_cached_blocks(BlockType::KV);
+          CHECK_LE(local_begin, blocks.size());
+          mapping.remote_ids.erase(mapping.remote_ids.begin(),
+                                   mapping.remote_ids.begin() + local_begin);
+        } else if (block_type.value() == BlockType::SWA &&
+                   mapping.remote_ids.size() <= blocks.size()) {
           local_begin = blocks.size() - mapping.remote_ids.size();
           const size_t source_begin = local_begin;
           while (local_begin < blocks.size() &&

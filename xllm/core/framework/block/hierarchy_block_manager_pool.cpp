@@ -556,9 +556,6 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
       sequence->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE;
   const int32_t dp_rank = sequence->dp_rank();
   const bool has_linear = block_managers_[dp_rank]->has_leaf(BlockType::LINEAR);
-  if (has_linear && (options_.instance_is_decode() || received_decode_prefix)) {
-    return;
-  }
   const size_t prompt_tokens = std::max(sequence->num_prompt_tokens(),
                                         sequence->volatile_num_prompt_tokens());
   if (!received_decode_prefix && confirmed_tokens <= prompt_tokens &&
@@ -581,10 +578,11 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
   // Offload is gated strictly by tokens already written to HBM media vs.
   // tokens already handled on Host (initial Host hit or prior offload).
   // Pure HBM prefix-cache hits without new written tokens do not offload.
-  // When LINEAR is enabled, decode tokens are never prefix-cached or offloaded.
   const size_t host_handled_tokens = host_state.kv_cache_tokens_num();
   const size_t offload_tokens_limit =
-      has_linear ? std::min(confirmed_tokens, prompt_tokens) : confirmed_tokens;
+      has_linear && !options_.instance_is_decode()
+          ? std::min(confirmed_tokens, prompt_tokens)
+          : confirmed_tokens;
   if (offload_tokens_limit <= hbm_state.prefix_cached_tokens() ||
       offload_tokens_limit <= host_handled_tokens) {
     return;
@@ -634,7 +632,8 @@ void HierarchyBlockManagerPool::collect_offload_pairs(Sequence* sequence) {
     enqueue_range_offload_pairs(*sequence, swa_leaf, begin, end, queue);
   }
   if (const auto linear = leaves.find(BlockType::LINEAR);
-      linear != leaves.end()) {
+      linear != leaves.end() && !options_.instance_is_decode() &&
+      !received_decode_prefix) {
     const bool entering_aggregated_decode =
         !options_.enable_disagg_pd() && !sequence->is_prefill_stage() &&
         !sequence->finished() && sequence->num_generated_tokens() > 0;
@@ -833,7 +832,9 @@ void HierarchyBlockManagerPool::allocate_shared(Sequence* sequence) {
   // composite trim can retain cached KV blocks up to Host's restore boundary
   // when auxiliary HBM state (LINEAR / SWA) was evicted.
   KVCacheState& host_state = sequence->host_kv_state();
-  if (!host_state.prefix_cache_matched()) {
+  if (!(options_.instance_is_decode() &&
+        composite->has_leaf(BlockType::LINEAR)) &&
+      !host_state.prefix_cache_matched()) {
     auto* host_manager = host_manager_for_dp(static_cast<size_t>(dp_rank));
     CHECK(host_manager);
     host_manager->allocate_shared_for_sequence(sequence, host_state);
@@ -868,6 +869,12 @@ bool HierarchyBlockManagerPool::should_probe_prefix_cache(
       dp_rank >= 0 && static_cast<size_t>(dp_rank) < block_managers_.size()
           ? static_cast<size_t>(dp_rank)
           : 0;
+  if (options_.instance_is_decode() &&
+      options_.has_block_pool(BlockType::LINEAR)) {
+    return sequence->cache_allocation_mode() ==
+               CacheAllocationMode::DECODE_RECEIVE &&
+           !hbm_state.prefix_cache_matched();
+  }
   if (sequence->stage() == SequenceStage::DECODE) {
     if (!block_managers_.empty() &&
         block_managers_[rank]->has_leaf(BlockType::LINEAR)) {

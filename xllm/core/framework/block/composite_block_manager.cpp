@@ -34,6 +34,15 @@ namespace xllm {
 
 namespace {
 
+bool can_reuse_prefix(const CompositeBlockManager& manager,
+                      const Sequence& sequence) {
+  return !manager.has_leaf(BlockType::LINEAR) ||
+         sequence.cache_allocation_mode() ==
+             CacheAllocationMode::DECODE_RECEIVE ||
+         (manager.has_prefix_leaf(BlockType::LINEAR) &&
+          sequence.stage() != SequenceStage::DECODE);
+}
+
 size_t sequence_prefix_token_limit(const Sequence& sequence) {
   const size_t num_tokens = sequence.num_tokens();
   size_t limit = num_tokens == 0 ? 0 : num_tokens - 1;
@@ -134,12 +143,8 @@ CompositeBlockManager::LeafMap build_composite_leaves(
 
   const bool is_decode = options.instance_is_decode();
   bool prefix_cache_on = options.enable_prefix_cache();
-  if (prefix_cache_on && is_decode && pools.contains(BlockType::LINEAR)) {
-    // Disaggregated Decode instances for LINEAR models do not do prefix cache.
-    prefix_cache_on = false;
-  }
-  // KV participates on both Prefill and non-LINEAR Decode. SWA and LINEAR stay
-  // private on Decode, so the KV leaf is the prefix-cache anchor.
+  // KV participates on both Prefill and Decode. SWA and LINEAR stay private on
+  // Decode, so the KV leaf is the prefix-cache anchor.
   if (prefix_cache_on && !pools.contains(BlockType::KV)) {
     LOG(WARNING) << "cache pool composition has no prefix-cache-capable KV; "
                     "disabling prefix cache for this instance";
@@ -300,11 +305,6 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
   if (seq == nullptr || seq->is_graph_warmup() || !prefix_cache_enabled()) {
     return;
   }
-  const bool has_linear = has_leaf(BlockType::LINEAR);
-  if (has_linear &&
-      seq->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE) {
-    return;
-  }
   // LoRA prefix-cache isolation: seed the published block hashes with this
   // sequence's adapter id. This is the single full-block publish entry (all
   // cache_for_sequence / deallocate flush paths route through here), so the
@@ -312,13 +312,11 @@ void CompositeBlockManager::cache_full_blocks_for_sequence(Sequence* seq) {
   PrefixCacheAdapterIdScope adapter_scope(seq->adapter_id());
   KVCacheState& kv = seq->kv_state();
 
-  // When LINEAR is enabled, decode tokens are never prefix-cached (aggregated
-  // or disaggregated); cap publication at the prompt length while still
-  // allowing overlapped prompt blocks to finish publishing.
-  const size_t prompt_limit = has_linear
-                                  ? std::max(seq->num_prompt_tokens(),
-                                             seq->volatile_num_prompt_tokens())
-                                  : std::numeric_limits<size_t>::max();
+  const size_t prompt_limit =
+      has_leaf(BlockType::LINEAR) && !options_.instance_is_decode()
+          ? std::max(seq->num_prompt_tokens(),
+                     seq->volatile_num_prompt_tokens())
+          : std::numeric_limits<size_t>::max();
   const bool has_swa = has_leaf(BlockType::SWA);
   size_t cacheable_tokens =
       std::min(seq->kv_cache_tokens_num(), seq->tokens().size());
@@ -504,11 +502,6 @@ CompositeBlockManager::probe_prefix_cache(Sequence* seq,
   if (seq == nullptr) {
     return probes;
   }
-  if (leaves.contains(BlockType::LINEAR) &&
-      (seq->stage() == SequenceStage::DECODE ||
-       seq->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE)) {
-    return probes;
-  }
   probes.reserve(leaves.size());
   const Slice<int32_t> tokens = seq->hash_tokens();
   const auto match_leaf = [&](BlockType type,
@@ -598,9 +591,6 @@ CompositeBlockManager::TrimOutcome CompositeBlockManager::trim_prefix_probes(
       static_cast<size_t>(options_.swa_blocks_per_seq());
   TrimOutcome out;
   if (sequence.cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE) {
-    if (has_leaf(BlockType::LINEAR)) {
-      return out;
-    }
     auto kv_probe = take_probe(probes, BlockType::KV);
     if (!kv_probe.has_value() || kv_probe->block_size == 0) {
       return out;
@@ -766,10 +756,7 @@ size_t CompositeBlockManager::prefix_hit_tokens(
   if (!prefix_cache_enabled() || sequence.num_tokens() == 0) {
     return 0;
   }
-  if (has_leaf(BlockType::LINEAR) &&
-      (sequence.stage() == SequenceStage::DECODE ||
-       sequence.cache_allocation_mode() ==
-           CacheAllocationMode::DECODE_RECEIVE)) {
+  if (!can_reuse_prefix(*this, sequence)) {
     return 0;
   }
   PrefixCacheAdapterIdScope adapter_scope(sequence.adapter_id());
@@ -827,9 +814,7 @@ void CompositeBlockManager::allocate_shared_for_sequence(
   if (seq == nullptr || !prefix_cache_enabled()) {
     return;
   }
-  if (has_leaf(BlockType::LINEAR) &&
-      (seq->stage() == SequenceStage::DECODE ||
-       seq->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE)) {
+  if (!can_reuse_prefix(*this, *seq)) {
     kv_state.set_prefix_cache_matched();
     return;
   }
@@ -908,7 +893,8 @@ void CompositeBlockManager::cache_for_sequence(Sequence* seq,
   }
   const bool has_linear = has_leaf(BlockType::LINEAR);
   if (has_linear &&
-      seq->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE) {
+      (options_.instance_is_decode() ||
+       seq->cache_allocation_mode() == CacheAllocationMode::DECODE_RECEIVE)) {
     return;
   }
   // LoRA prefix-cache isolation: seed the mid-step (chunked-prefill) flush
