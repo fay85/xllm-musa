@@ -83,6 +83,12 @@ void register_gdn_schemas(torch::Library& m) {
       "cu_seqlens, "
       "int key_heads) -> (Tensor, Tensor, Tensor)");
   m.def(
+      "causal_conv1d_mtp_verify_direct(Tensor x, Tensor weight, "
+      "Tensor(a!) conv_state, Tensor cache_indices, Tensor "
+      "num_accepted_tokens, Tensor(b!) output, "
+      "Tensor? read_cache_indices=None, Tensor? has_initial_state=None) "
+      "-> ()");
+  m.def(
       "causal_conv1d_mtp_verify_with_projection(Tensor x, Tensor weight, "
       "Tensor(a!) conv_state, Tensor cache_indices, Tensor "
       "num_accepted_tokens, "
@@ -100,6 +106,8 @@ void register_gdn_musa(torch::Library& m) {
   m.impl("causal_conv1d_prefill", TORCH_FN(xllm::causal_conv1d_prefill_op));
   m.impl("gdn_prefill_conv_norm",
          TORCH_FN(xllm::kernel::musa::gdn_prefill_conv_norm));
+  m.impl("causal_conv1d_mtp_verify_direct",
+         TORCH_FN(xllm::kernel::musa::causal_conv1d_mtp_verify_direct));
   m.impl(
       "causal_conv1d_mtp_verify_with_projection",
       TORCH_FN(xllm::kernel::musa::causal_conv1d_mtp_verify_with_projection));

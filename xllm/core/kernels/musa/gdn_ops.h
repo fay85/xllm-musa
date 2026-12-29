@@ -263,6 +263,19 @@ bool causal_conv1d_mtp_verify_with_projection_supported(
     const torch::Tensor& proj_input,
     const torch::Tensor& proj_weight);
 
+// Each nonnegative write slot must be unique and cannot be read by another
+// request in the same launch. Negative write slots denote padding. State and
+// output must have disjoint elements, including across requests.
+void causal_conv1d_mtp_verify_direct(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    torch::Tensor conv_state,
+    const torch::Tensor& cache_indices,
+    const torch::Tensor& num_accepted_tokens,
+    torch::Tensor output,
+    const std::optional<torch::Tensor>& read_cache_indices = std::nullopt,
+    const std::optional<torch::Tensor>& has_initial_state = std::nullopt);
+
 void causal_conv1d_mtp_verify_with_projection(
     const torch::Tensor& x,
     const torch::Tensor& weight,

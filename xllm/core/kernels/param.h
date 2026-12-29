@@ -942,19 +942,18 @@ struct ScaledMatmulParams {
 
 // Top-K and Top-P sampling parameters
 struct TopKPParams {
-  // Input logits tensor. Shape: [batch_size, vocab_size]. Type must be float32.
-  // Must be contiguous. Will be converted to float32 if needed.
-  // If both top_k and top_p are not defined, logits will be returned directly.
+  // Logits [rows, vocab_size]. MLU filters in FP32. MUSA updates FP32,
+  // FP16 or BF16 logits with unit vocabulary stride in place.
   torch::Tensor logits;
-  // Temperature tensor for scaling logits. Shape: [batch_size].
-  // Must be contiguous. Will be moved to same device as logits.
+  // Optional vectors. MLU moves per-row parameters to the logits device
+  // and uses int32 top-k in its fused kernel. MUSA requires the same device
+  // as logits and uses FP32 temperatures and top-p, and int64 top-k.
   torch::Tensor temperatures;
-  // Optional top-k values tensor. Type will be converted to int32.
-  // Must be contiguous. Will be moved to same device as logits.
   torch::Tensor top_k;
-  // Optional top-p (nucleus sampling) values tensor.
-  // Must be contiguous. Will be moved to same device as logits.
   torch::Tensor top_p;
+  // MUSA accepts each vector independently as [rows] or [rows / param_repeat].
+  // Other backends receive per-row vectors with param_repeat = 1.
+  int64_t param_repeat = 1;
 };
 
 // Masked indexer select paged KV cache parameters

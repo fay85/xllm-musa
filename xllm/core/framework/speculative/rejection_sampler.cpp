@@ -285,22 +285,14 @@ SampleOutput rejection_sample(
   auto flat_logits = apply_sampling_mask(
       target_logits, params.filter_mask, params.filter_bitmask);
   if (params.sampling_mode != SamplingMode::GREEDY) {
-    if (params.temperatures.defined()) {
-      auto grouped =
-          flat_logits.view({num_sequences, verify_width, vocab_size});
-      apply_temperatures(grouped, params.temperatures);
-    }
-    auto expand = [verify_width](const torch::Tensor& values) {
-      return values.defined()
-                 ? values.repeat_interleave(verify_width, /*dim=*/0)
-                 : values;
-    };
-    apply_top_k_top_p(
+    apply_logits_transforms(
         flat_logits,
-        expand(params.top_k),
-        expand(params.top_p),
+        params.temperatures,
+        params.top_k,
+        params.top_p,
         params.use_top_p_gather,
-        params.all_valid_small_topk ? params.max_top_k : int64_t{-1});
+        params.all_valid_small_topk ? params.max_top_k : int64_t{-1},
+        /*param_repeat=*/verify_width);
   }
   grouped_logits = flat_logits.view({num_sequences, verify_width, vocab_size});
   const auto synthetic_accepted =

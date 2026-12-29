@@ -95,7 +95,7 @@ sampling_gumbel4(murand_state_philox4x32_10& rng) {
 
 __device__ __forceinline__ float sampling_log1mexp(float value) {
   if (value < kNegLog2) {
-    return __logf(1.0f - __expf(value));
+    return logf(1.0f - expf(value));
   }
   // Avoid cancellation in log(1 - exp(value)) near zero.
   float polynomial = 1.0f / 3628800.0f;
@@ -108,7 +108,7 @@ __device__ __forceinline__ float sampling_log1mexp(float value) {
   polynomial = fmaf(polynomial, value, 1.0f / 6.0f);
   polynomial = fmaf(polynomial, value, 0.5f);
   polynomial = fmaf(polynomial, value, 1.0f);
-  return __logf(-value * polynomial);
+  return logf(-value * polynomial);
 }
 
 __device__ __forceinline__ float sampling_sum(float value, float* scratch) {

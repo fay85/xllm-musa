@@ -327,6 +327,24 @@ void SamplingParameters::concat(const SamplingParameters& param) {
   const int64_t original_selected_rows =
       this->selected_token_idxes.defined() ? this->selected_token_idxes.numel()
                                            : 0;
+  // Distribution parameters and token history follow all selected logits,
+  // including rows that are not sampled.
+  const int64_t added_rows = param.selected_token_idxes.defined()
+                                 ? param.selected_token_idxes.numel()
+                                 : 0;
+  auto concat_rows = [&](const torch::Tensor& left,
+                         const torch::Tensor& right,
+                         int64_t neutral = 0) {
+    if (left.defined() == right.defined()) {
+      return safe_concat(left, right, 0);
+    }
+    const auto& present = left.defined() ? left : right;
+    auto shape = present.sizes().vec();
+    shape[0] = left.defined() ? added_rows : original_selected_rows;
+    const auto padding = torch::full(shape, neutral, present.options());
+    return left.defined() ? torch::cat({left, padding}, 0)
+                          : torch::cat({padding, right}, 0);
+  };
   // selected_token_idxes and sample_idxes are accumulated variable across
   // all sequences in the batch, so the offset of first
   // SamplingParameters is added to the second SamplingParameters
@@ -344,22 +362,52 @@ void SamplingParameters::concat(const SamplingParameters& param) {
                        : param.sample_idxes),
                   0);
   this->frequency_penalties =
-      safe_concat(this->frequency_penalties, param.frequency_penalties, 0);
-  this->repetition_penalties =
-      safe_concat(this->repetition_penalties, param.repetition_penalties, 0);
-  this->temperatures = safe_concat(this->temperatures, param.temperatures, 0);
-  this->top_p = safe_concat(this->top_p, param.top_p, 0);
-  this->top_k = safe_concat(this->top_k, param.top_k, 0);
-  this->unique_token_ids =
-      safe_concat(this->unique_token_ids, param.unique_token_ids, 0);
+      concat_rows(this->frequency_penalties, param.frequency_penalties);
+  this->presence_penalties =
+      concat_rows(this->presence_penalties, param.presence_penalties);
+  this->repetition_penalties = concat_rows(
+      this->repetition_penalties, param.repetition_penalties, /*neutral=*/1);
+  this->temperatures =
+      concat_rows(this->temperatures, param.temperatures, /*neutral=*/1);
+  this->top_p = concat_rows(this->top_p, param.top_p, /*neutral=*/1);
+  this->top_k = concat_rows(this->top_k, param.top_k, /*neutral=*/-1);
+
+  // An omitted length means every original history column is valid. Infer
+  // it before padding, so token zero remains distinguishable from padding.
+  const auto history_width = [](const torch::Tensor& ids) {
+    return ids.defined() ? ids.size(1) : int64_t{0};
+  };
+  const int64_t left_width = history_width(this->unique_token_ids);
+  const int64_t right_width = history_width(param.unique_token_ids);
+  const int64_t width = std::max(left_width, right_width);
+  if (this->unique_token_ids_lens.defined() ||
+      param.unique_token_ids_lens.defined() || left_width != right_width) {
+    const auto lengths = [](const SamplingPenalties& side) {
+      if (side.unique_token_ids_lens.defined() ||
+          !side.unique_token_ids.defined()) {
+        return side.unique_token_ids_lens;
+      }
+      const auto& ids = side.unique_token_ids;
+      return torch::full(
+          {ids.size(0)}, ids.size(1), ids.options().dtype(torch::kInt32));
+    };
+    this->unique_token_ids_lens = concat_rows(lengths(*this), lengths(param));
+  }
+  const auto pad_history = [width](const torch::Tensor& values) {
+    if (!values.defined() || values.size(1) == width) {
+      return values;
+    }
+    return torch::constant_pad_nd(values, {0, width - values.size(1)});
+  };
+  this->unique_token_ids = concat_rows(pad_history(this->unique_token_ids),
+                                       pad_history(param.unique_token_ids));
   this->unique_token_counts =
-      safe_concat(this->unique_token_counts, param.unique_token_counts, 0);
-  this->unique_token_ids_lens =
-      safe_concat(this->unique_token_ids_lens, param.unique_token_ids_lens, 0);
-  this->penalty_slot_ids =
-      safe_concat(this->penalty_slot_ids, param.penalty_slot_ids, 0);
+      concat_rows(pad_history(this->unique_token_counts),
+                  pad_history(param.unique_token_counts));
+  this->penalty_slot_ids = concat_rows(
+      this->penalty_slot_ids, param.penalty_slot_ids, /*neutral=*/-1);
   this->penalty_init_mask =
-      safe_concat(this->penalty_init_mask, param.penalty_init_mask, 0);
+      concat_rows(this->penalty_init_mask, param.penalty_init_mask);
   this->do_sample = safe_concat(this->do_sample, param.do_sample, 0);
   if (this->logprob_token_ids.defined() || param.logprob_token_ids.defined()) {
     const int64_t width = std::max(

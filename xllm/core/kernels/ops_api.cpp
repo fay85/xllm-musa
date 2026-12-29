@@ -27,6 +27,7 @@ limitations under the License.
 #elif defined(USE_MUSA)
 #include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/musa/musa_ops_api.h"
+#include "core/kernels/musa/sampling.h"
 #elif defined(USE_CUDA)
 #include "core/kernels/cuda/attention_runner.h"
 #include "core/kernels/cuda/cuda_ops_api.h"
@@ -963,10 +964,60 @@ torch::Tensor scaled_matmul(ScaledMatmulParams& params) {
 #endif
 }
 
+bool apply_sampling_penalties(torch::Tensor& logits,
+                              const SamplingPenalties& params) {
+#if defined(USE_MUSA)
+  if (musa::sampling_logits_supported(logits)) {
+    musa::apply_sampling_penalties(logits, params);
+    return true;
+  }
+#endif
+  return false;
+}
+
+bool apply_token_bitmask_inplace(torch::Tensor& logits,
+                                 const torch::Tensor& bitmask) {
+#if defined(USE_MUSA)
+  return musa::apply_token_bitmask_inplace(logits, bitmask);
+#elif defined(USE_NPU)
+  if (npu::tilelang::can_apply_token_bitmask_inplace(logits, bitmask)) {
+    npu::tilelang::apply_token_bitmask_inplace(logits, bitmask);
+    return true;
+  }
+#endif
+  return false;
+}
+
+bool apply_small_top_k(torch::Tensor& logits,
+                       const torch::Tensor& top_k,
+                       const torch::Tensor& top_p,
+                       int64_t host_max_top_k) {
+#if defined(USE_MUSA)
+  return musa::apply_small_top_k(logits, top_k, top_p, host_max_top_k);
+#else
+  return false;
+#endif
+}
+
+bool supports_fused_logits_transforms(const torch::Tensor& logits) {
+#if defined(USE_MUSA)
+  return musa::sampling_logits_supported(logits);
+#else
+  return false;
+#endif
+}
+
 torch::Tensor apply_top_k_top_p(TopKPParams& params) {
 #if defined(USE_MLU)
   return mlu::apply_top_k_top_p(
       params.logits, params.temperatures, params.top_k, params.top_p);
+#elif defined(USE_MUSA)
+  musa::apply_top_k_top_p(params.logits,
+                          params.temperatures,
+                          params.top_k,
+                          params.top_p,
+                          params.param_repeat);
+  return params.logits;
 #elif defined(USE_NPU)
   npu::top_k_top_p(params.logits, params.top_k, params.top_p);
   return params.logits;

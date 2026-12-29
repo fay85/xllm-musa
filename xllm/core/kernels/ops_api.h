@@ -17,6 +17,10 @@ limitations under the License.
 
 #include "param.h"
 
+namespace xllm {
+struct SamplingPenalties;
+}  // namespace xllm
+
 namespace xllm::kernel {
 
 static const std::string kActModeSilu = "silu";
@@ -100,6 +104,22 @@ std::tuple<torch::Tensor, torch::Tensor> scaled_quantize(
     ScaledQuantizeParams& params);
 
 torch::Tensor scaled_matmul(ScaledMatmulParams& params);
+
+// Return true if the backend applied the operation. On unsupported inputs,
+// return false and leave logits untouched for the framework implementation.
+[[nodiscard]] bool apply_sampling_penalties(torch::Tensor& logits,
+                                            const SamplingPenalties& params);
+
+[[nodiscard]] bool apply_token_bitmask_inplace(torch::Tensor& logits,
+                                               const torch::Tensor& bitmask);
+
+[[nodiscard]] bool apply_small_top_k(torch::Tensor& logits,
+                                     const torch::Tensor& top_k,
+                                     const torch::Tensor& top_p,
+                                     int64_t host_max_top_k);
+
+// Fused backends consume temperature and request-level filters together.
+bool supports_fused_logits_transforms(const torch::Tensor& logits);
 
 torch::Tensor apply_top_k_top_p(TopKPParams& params);
 

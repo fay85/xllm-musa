@@ -21,7 +21,6 @@ limitations under the License.
 #include <limits>
 
 #if defined(USE_NPU)
-#include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #include "core/util/env_var.h"
 #endif
 #include "core/kernels/ops_api.h"
@@ -30,6 +29,14 @@ namespace xllm {
 
 void apply_sampling_penalties(torch::Tensor& logits,
                               const SamplingPenalties& params) {
+  if (!params.frequency_penalties.defined() &&
+      !params.presence_penalties.defined() &&
+      !params.repetition_penalties.defined()) {
+    return;
+  }
+  if (kernel::apply_sampling_penalties(logits, params)) {
+    return;
+  }
   if (params.frequency_penalties.defined()) {
     const auto counts = params.unique_token_counts;
     const auto penalty =
@@ -145,9 +152,59 @@ void apply_top_k_top_p(torch::Tensor& logits,
                        const torch::Tensor& top_p,
                        bool use_top_p_gather,
                        int64_t host_max_top_k) {
-  if (!top_k.defined() && !top_p.defined()) {
+  apply_logits_transforms(
+      logits, {}, top_k, top_p, use_top_p_gather, host_max_top_k);
+}
+
+void apply_logits_transforms(torch::Tensor& logits,
+                             const torch::Tensor& temperatures,
+                             const torch::Tensor& request_top_k,
+                             const torch::Tensor& request_top_p,
+                             bool use_top_p_gather,
+                             int64_t host_max_top_k,
+                             int64_t param_repeat) {
+  if (!temperatures.defined() && !request_top_k.defined() &&
+      !request_top_p.defined()) {
     return;
   }
+  CHECK_GT(param_repeat, 0);
+  if (kernel::supports_fused_logits_transforms(logits)) {
+    kernel::TopKPParams params{.logits = logits,
+                               .temperatures = temperatures,
+                               .top_k = request_top_k,
+                               .top_p = request_top_p,
+                               .param_repeat = param_repeat};
+    kernel::apply_top_k_top_p(params);
+    return;
+  }
+  const int64_t rows = logits.size(0);
+  auto needs_repeat = [rows, param_repeat](const torch::Tensor& values) {
+    if (param_repeat == 1 || !values.defined() || values.numel() == rows) {
+      return false;
+    }
+    CHECK_EQ(values.numel() * param_repeat, rows)
+        << "Expected one sampling parameter per request or per logits row";
+    return true;
+  };
+  const bool repeat_temperature = needs_repeat(temperatures);
+  const bool repeat_top_k = needs_repeat(request_top_k);
+  const bool repeat_top_p = needs_repeat(request_top_p);
+  if (repeat_temperature) {
+    auto grouped =
+        logits.view({rows / param_repeat, param_repeat, logits.size(-1)});
+    apply_temperatures(grouped, temperatures);
+  } else if (temperatures.defined()) {
+    apply_temperatures(logits, temperatures);
+  }
+  if (!request_top_k.defined() && !request_top_p.defined()) {
+    return;
+  }
+  const auto top_k =
+      repeat_top_k ? request_top_k.repeat_interleave(param_repeat, /*dim=*/0)
+                   : request_top_k;
+  const auto top_p =
+      repeat_top_p ? request_top_p.repeat_interleave(param_repeat, /*dim=*/0)
+                   : request_top_p;
 
 #if defined(USE_MLU)
   if (!logits.device().is_cpu()) {
@@ -177,45 +234,10 @@ void apply_top_k_top_p(torch::Tensor& logits,
     return;
   }
 #endif
-#if defined(USE_MUSA)
-  if (!logits.device().is_cpu() && top_k.defined() && host_max_top_k >= 1 &&
-      host_max_top_k <= 256 && host_max_top_k < logits.size(-1)) {
-    const float filter_value = -std::numeric_limits<float>::infinity();
-    auto [topk_vals, topk_idx] = logits.topk(
-        host_max_top_k, /*dim=*/-1, /*largest=*/true, /*sorted=*/true);
-    auto rank_idx = torch::arange(host_max_top_k, topk_vals.device())
-                        .unsqueeze(/*dim=*/0)
-                        .expand_as(topk_vals);
-    auto mask_k = rank_idx >= top_k.unsqueeze(/*dim=*/1);
-    topk_vals.masked_fill_(mask_k, filter_value);
-    if (top_p.defined()) {
-      const torch::Tensor probs =
-          topk_vals.softmax(/*dim=*/-1, /*dtype=*/torch::kFloat32);
-      const torch::Tensor probs_sum = probs.cumsum(/*dim=*/-1);
-      const torch::Tensor mask_p =
-          (probs_sum - probs) > top_p.unsqueeze(/*dim=*/1);
-      topk_vals.masked_fill_(mask_p, filter_value);
-    }
-    logits.fill_(filter_value);
-    logits.scatter_(/*dim=*/-1,
-                    /*index=*/topk_idx,
-                    /*src=*/topk_vals.to(logits.scalar_type()));
+  if (kernel::apply_small_top_k(logits, top_k, top_p, host_max_top_k)) {
     return;
   }
-#endif
   apply_top_k_top_p_torch_impl(logits, top_k, top_p, use_top_p_gather);
-}
-
-void apply_logits_transforms(torch::Tensor& logits,
-                             const torch::Tensor& temperatures,
-                             const torch::Tensor& top_k,
-                             const torch::Tensor& top_p,
-                             bool use_top_p_gather,
-                             int64_t host_max_top_k) {
-  if (temperatures.defined()) {
-    apply_temperatures(logits, temperatures);
-  }
-  apply_top_k_top_p(logits, top_k, top_p, use_top_p_gather, host_max_top_k);
 }
 
 void apply_token_bitmask_inplace(torch::Tensor& logits,
@@ -237,12 +259,9 @@ void apply_token_bitmask_inplace(torch::Tensor& logits,
         bitmask.scalar_type() == torch::kInt64)
       << "bitmask must be int32/int64";
 
-#if defined(USE_NPU)
-  if (kernel::npu::tilelang::can_apply_token_bitmask_inplace(logits, bitmask)) {
-    kernel::npu::tilelang::apply_token_bitmask_inplace(logits, bitmask);
+  if (kernel::apply_token_bitmask_inplace(logits, bitmask)) {
     return;
   }
-#endif
 
   static thread_local torch::Tensor word_indices;
   static thread_local torch::Tensor bit_indices;

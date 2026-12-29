@@ -143,7 +143,9 @@ set(_TORCH_MUSA_KERNEL_HDRS
   mrope.h
   llm_decode_metadata_update.h
   sampling.h
+  kv_strided_pack.h
   sampling.cuh
+  mtp_prepare_next_draft.h
   ${CMAKE_CURRENT_LIST_DIR}/../cuda/moe/moe_topk.cuh
   ${CMAKE_CURRENT_LIST_DIR}/../cuda/moe/moe_topk_sigmoid_kernels.cuh
   ${CMAKE_CURRENT_LIST_DIR}/../cuda/moe/moe_topk_softmax_kernels.cuh
@@ -229,8 +231,12 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/vit_rope_indexer.cu
   deepseek_v41/wmma_gemm.cu
   llm_decode_metadata_update.cu
+  mtp_prepare_next_draft.cu
   random_sample.cu
   rejection_sample.cu
+  logits_processor.cu
+  top_k_top_p.cu
+  kv_strided_pack.cu
   skinny_gemm.cu
   fp8_skinny_gemm.cu
   row_argmax.cu

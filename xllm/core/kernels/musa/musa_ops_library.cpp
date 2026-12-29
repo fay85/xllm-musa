@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <torch/library.h>
 
+#include "core/kernels/musa/mtp_prepare_next_draft.h"
 #include "core/kernels/musa/register/builtin.h"
 #include "core/kernels/musa/register/deepseek_v41.h"
 #include "core/kernels/musa/register/qwen38.h"
@@ -33,6 +34,12 @@ void ensure_xllm_ops_registered() {}
 }  // namespace xllm
 
 TORCH_LIBRARY(xllm_ops, m) {
+  m.def(
+      "mtp_prepare_next_draft_out(Tensor accepted_tokens, "
+      "Tensor accepted_embeddings, Tensor embedding_placeholder, "
+      "Tensor base_positions, Tensor base_kv_seq_lens, Tensor block_tables, "
+      "Tensor(a!) tokens, Tensor(b!) positions, Tensor(c!) kv_seq_lens, "
+      "Tensor(d!) cache_slots, Tensor(e!) embeddings, int block_size) -> ()");
   xllm::kernel::musa::register_deepseek_v41_def(m);
   xllm::kernel::musa::register_qwen38_def(m);
   xllm::kernel::musa::register_qwen4_def(m);
@@ -45,6 +52,8 @@ TORCH_LIBRARY(xllm_ops, m) {
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
+  m.impl("mtp_prepare_next_draft_out",
+         TORCH_FN(xllm::kernel::musa::prepare_mtp_next_draft_out));
   xllm::kernel::musa::register_deepseek_v41_impl(m);
   xllm::kernel::musa::register_qwen38_impl(m);
   xllm::kernel::musa::register_qwen4_impl(m);

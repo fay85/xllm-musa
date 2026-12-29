@@ -14,9 +14,12 @@ limitations under the License.
 ==============================================================================*/
 
 #include <ATen/Dispatch.h>
+#include <glog/logging.h>
+#include <musa_runtime.h>
 #include <torch/torch.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -54,11 +57,15 @@ __device__ __forceinline__ void compute_tile_stats(const T* logits,
   const int64_t begin = tile * kSamplingTile;
   const int64_t end =
       begin + kSamplingTile < vocab ? begin + kSamplingTile : vocab;
+  constexpr int32_t kItemsPerThread = kSamplingTile / kSamplingThreads;
+  float cached[kItemsPerThread];
+  int32_t count = 0;
   float best_score = -INFINITY;
   int64_t best_token = begin;
   for (int64_t token = begin + threadIdx.x; token < end;
        token += kSamplingThreads) {
     const float score = fmaxf(static_cast<float>(logits[token]), -INFINITY);
+    cached[count++] = score;
     if (score > best_score || (score == best_score && token < best_token)) {
       best_score = score;
       best_token = token;
@@ -70,10 +77,11 @@ __device__ __forceinline__ void compute_tile_stats(const T* logits,
   float sum = 0.0f;
   if (!greedy) {
     if (maximum != -INFINITY) {
-      for (int64_t token = begin + threadIdx.x; token < end;
-           token += kSamplingThreads) {
-        sum += __expf(fmaxf(static_cast<float>(logits[token]), -INFINITY) -
-                      maximum);
+#pragma unroll
+      for (int32_t i = 0; i < kItemsPerThread; ++i) {
+        if (i < count) {
+          sum += __expf(cached[i] - maximum);
+        }
       }
     }
     sum = sampling_sum(sum, scores);
@@ -134,7 +142,7 @@ __device__ __forceinline__ float row_logsumexp(const float* stats,
   for (int64_t tile = 0; tile < tiles; ++tile) {
     sum += stats[tile * 2 + 1] * __expf(stats[tile * 2] - maximum);
   }
-  return maximum + __logf(sum);
+  return maximum + logf(sum);
 }
 
 __device__ __forceinline__ int64_t select_greedy_tile(const float* stats,
@@ -216,7 +224,7 @@ __global__ void rejection_accept_kernel(const Target* target_logits,
         lane == 0
             ? uniforms.x
             : (lane == 1 ? uniforms.y : (lane == 2 ? uniforms.z : uniforms.w));
-    const float log_uniform = __logf(sampling_open_uniform(uniform));
+    const float log_uniform = logf(sampling_open_uniform(uniform));
     float log_acceptance = -INFINITY;
     if (valid_draft && target_lse != -INFINITY &&
         (draft_logits == nullptr || draft_lse != -INFINITY)) {

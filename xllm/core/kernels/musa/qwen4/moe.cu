@@ -292,6 +292,7 @@ constexpr int32_t kRouterTopK = 8;
 
 __global__ void __launch_bounds__(64)
     qwen4_moe_split_and_topk_kernel(const Bf16* __restrict__ merged,
+                                    const float* __restrict__ router,
                                     float* __restrict__ weights,
                                     int32_t* __restrict__ ids,
                                     Bf16* __restrict__ shared_gate,
@@ -303,7 +304,8 @@ __global__ void __launch_bounds__(64)
   const Bf16* source = merged + row * stride;
   if (threadIdx.x >= kWarpThreads) {
     if (lane == 0) {
-      shared_gate[row] = source[2 * shared_inter + kRouterExperts];
+      shared_gate[row] =
+          source[2 * shared_inter + (router == nullptr ? kRouterExperts : 0)];
     }
     for (int64_t vec = lane; vec < shared_inter / kBf16PerVec;
          vec += kWarpThreads) {
@@ -317,8 +319,16 @@ __global__ void __launch_bounds__(64)
   }
 
   float scores[kBf16PerVec];
-  unpack_bf16x8(reinterpret_cast<const uint4*>(source + 2 * shared_inter)[lane],
-                scores);
+  if (router == nullptr) {
+    unpack_bf16x8(
+        reinterpret_cast<const uint4*>(source + 2 * shared_inter)[lane],
+        scores);
+  } else {
+#pragma unroll
+    for (int32_t item = 0; item < kBf16PerVec; ++item) {
+      scores[item] = router[row * kRouterExperts + lane * kBf16PerVec + item];
+    }
+  }
   float maximum = scores[0];
 #pragma unroll
   for (int32_t item = 1; item < kBf16PerVec; ++item) {
@@ -666,7 +676,9 @@ torch::Tensor qwen4_moe_shared_w2_gate_add(
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-qwen4_moe_split_and_topk(const torch::Tensor& merged, int64_t shared_inter) {
+qwen4_moe_split_and_topk(const torch::Tensor& merged,
+                         int64_t shared_inter,
+                         const std::optional<torch::Tensor>& router) {
   CHECK(merged.device().is_privateuseone() && merged.is_contiguous());
   check_aligned_bf16(merged, 2, "merged");
   const int64_t rows = merged.size(0);
@@ -674,7 +686,15 @@ qwen4_moe_split_and_topk(const torch::Tensor& merged, int64_t shared_inter) {
   CHECK_GT(shared_inter, 0);
   CHECK_EQ(shared_inter % kBf16PerVec, 0);
   CHECK_EQ(stride % kBf16PerVec, 0);
-  CHECK_LE(shared_inter, (stride - kRouterExperts - 1) / 2);
+  if (router.has_value()) {
+    CHECK_EQ(router->device(), merged.device());
+    CHECK(router->is_contiguous() && router->scalar_type() == torch::kFloat32);
+    CHECK_EQ(router->dim(), 2);
+    CHECK_EQ(router->size(0), rows);
+    CHECK_EQ(router->size(1), kRouterExperts);
+  }
+  CHECK_LE(shared_inter,
+           (stride - (router.has_value() ? 0 : kRouterExperts) - 1) / 2);
   CHECK_LE(rows, INT32_MAX);
   auto weights = torch::empty({rows, kRouterTopK},
                               merged.options().dtype(torch::kFloat32));
@@ -690,6 +710,7 @@ qwen4_moe_split_and_topk(const torch::Tensor& merged, int64_t shared_inter) {
                                       0,
                                       stream>>>(
         reinterpret_cast<const Bf16*>(merged.data_ptr<c10::BFloat16>()),
+        router.has_value() ? router->data_ptr<float>() : nullptr,
         weights.data_ptr<float>(),
         ids.data_ptr<int32_t>(),
         reinterpret_cast<Bf16*>(shared_gate.data_ptr<c10::BFloat16>()),

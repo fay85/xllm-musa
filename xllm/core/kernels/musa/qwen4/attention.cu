@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/qwen4/kernel_utils.cuh"
@@ -67,6 +68,166 @@ __global__ void __launch_bounds__(kThreads)
     yf[i] = of[i] * bf16_round(sigmoid_f32(gf[i]));
   }
   reinterpret_cast<uint4*>(out)[idx] = pack_bf16x8(yf);
+}
+
+template <typename TableT>
+__device__ __forceinline__ float load_table_f32(const TableT* ptr, int64_t idx);
+
+template <>
+__device__ __forceinline__ float load_table_f32<Bf16>(const Bf16* ptr,
+                                                      int64_t idx) {
+  return __bfloat162float(ptr[idx]);
+}
+
+template <>
+__device__ __forceinline__ float load_table_f32<float>(const float* ptr,
+                                                       int64_t idx) {
+  return ptr[idx];
+}
+
+template <typename TableT>
+__global__ void __launch_bounds__(kThreads)
+    vision_qkv_rotary_vec4_kernel(const Bf16* __restrict__ qkv,
+                                  const TableT* __restrict__ cos_table,
+                                  const TableT* __restrict__ sin_table,
+                                  Bf16* __restrict__ output,
+                                  int32_t tokens,
+                                  int32_t heads,
+                                  int32_t dim) {
+  const int32_t half_d = dim >> 1;
+  const int32_t vecs_per_half = half_d >> 2;
+  const int32_t vecs_per_token = heads * vecs_per_half;
+  const int64_t total_vecs = static_cast<int64_t>(tokens) * vecs_per_token;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_vecs) {
+    return;
+  }
+  const int32_t token = static_cast<int32_t>(idx / vecs_per_token);
+  const int32_t rem = static_cast<int32_t>(idx % vecs_per_token);
+  const int32_t head = rem / vecs_per_half;
+  const int32_t d0 = (rem % vecs_per_half) << 2;
+  const int32_t d1 = d0 + half_d;
+
+  const int64_t cs_base = static_cast<int64_t>(token) * dim;
+  float c0[4], s0[4], c1[4], s1[4];
+  if constexpr (std::is_same_v<TableT, Bf16>) {
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(cos_table + cs_base + d0),
+                  c0);
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(sin_table + cs_base + d0),
+                  s0);
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(cos_table + cs_base + d1),
+                  c1);
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(sin_table + cs_base + d1),
+                  s1);
+  } else {
+    const float4 cv0 =
+        *reinterpret_cast<const float4*>(cos_table + cs_base + d0);
+    const float4 sv0 =
+        *reinterpret_cast<const float4*>(sin_table + cs_base + d0);
+    const float4 cv1 =
+        *reinterpret_cast<const float4*>(cos_table + cs_base + d1);
+    const float4 sv1 =
+        *reinterpret_cast<const float4*>(sin_table + cs_base + d1);
+    c0[0] = cv0.x;
+    c0[1] = cv0.y;
+    c0[2] = cv0.z;
+    c0[3] = cv0.w;
+    s0[0] = sv0.x;
+    s0[1] = sv0.y;
+    s0[2] = sv0.z;
+    s0[3] = sv0.w;
+    c1[0] = cv1.x;
+    c1[1] = cv1.y;
+    c1[2] = cv1.z;
+    c1[3] = cv1.w;
+    s1[0] = sv1.x;
+    s1[1] = sv1.y;
+    s1[2] = sv1.z;
+    s1[3] = sv1.w;
+  }
+
+  const int64_t plane_stride_in = static_cast<int64_t>(heads) * dim;
+  const int64_t token_in = static_cast<int64_t>(token) * 3 * plane_stride_in +
+                           static_cast<int64_t>(head) * dim;
+  const int64_t plane_stride_out =
+      static_cast<int64_t>(tokens) * plane_stride_in;
+  const int64_t token_out = static_cast<int64_t>(token) * plane_stride_in +
+                            static_cast<int64_t>(head) * dim;
+
+#pragma unroll
+  for (int32_t plane = 0; plane < 2; ++plane) {
+    const Bf16* src = qkv + token_in + plane * plane_stride_in;
+    Bf16* dst = output + plane * plane_stride_out + token_out;
+    float x0[4], x1[4], y0[4], y1[4];
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(src + d0), x0);
+    unpack_bf16x4(*reinterpret_cast<const uint2*>(src + d1), x1);
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      y0[i] = x0[i] * c0[i] + (-x1[i]) * s0[i];
+      y1[i] = x1[i] * c1[i] + x0[i] * s1[i];
+    }
+    *reinterpret_cast<uint2*>(dst + d0) = pack_bf16x4(y0);
+    *reinterpret_cast<uint2*>(dst + d1) = pack_bf16x4(y1);
+  }
+  const Bf16* v_src = qkv + token_in + 2 * plane_stride_in;
+  Bf16* v_dst = output + 2 * plane_stride_out + token_out;
+  *reinterpret_cast<uint2*>(v_dst + d0) =
+      *reinterpret_cast<const uint2*>(v_src + d0);
+  *reinterpret_cast<uint2*>(v_dst + d1) =
+      *reinterpret_cast<const uint2*>(v_src + d1);
+}
+
+template <typename TableT>
+__global__ void __launch_bounds__(kThreads)
+    vision_qkv_rotary_scalar_kernel(const Bf16* __restrict__ qkv,
+                                    const TableT* __restrict__ cos_table,
+                                    const TableT* __restrict__ sin_table,
+                                    Bf16* __restrict__ output,
+                                    int32_t tokens,
+                                    int32_t heads,
+                                    int32_t dim) {
+  const int32_t half_d = dim >> 1;
+  const int32_t elems_per_token = heads * half_d;
+  const int64_t total = static_cast<int64_t>(tokens) * elems_per_token;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int32_t token = static_cast<int32_t>(idx / elems_per_token);
+  const int32_t rem = static_cast<int32_t>(idx % elems_per_token);
+  const int32_t head = rem / half_d;
+  const int32_t d0 = rem % half_d;
+  const int32_t d1 = d0 + half_d;
+
+  const int64_t cs_base = static_cast<int64_t>(token) * dim;
+  const float c0 = load_table_f32(cos_table, cs_base + d0);
+  const float s0 = load_table_f32(sin_table, cs_base + d0);
+  const float c1 = load_table_f32(cos_table, cs_base + d1);
+  const float s1 = load_table_f32(sin_table, cs_base + d1);
+
+  const int64_t plane_stride_in = static_cast<int64_t>(heads) * dim;
+  const int64_t token_in = static_cast<int64_t>(token) * 3 * plane_stride_in +
+                           static_cast<int64_t>(head) * dim;
+  const int64_t plane_stride_out =
+      static_cast<int64_t>(tokens) * plane_stride_in;
+  const int64_t token_out = static_cast<int64_t>(token) * plane_stride_in +
+                            static_cast<int64_t>(head) * dim;
+
+#pragma unroll
+  for (int32_t plane = 0; plane < 2; ++plane) {
+    const Bf16* src = qkv + token_in + plane * plane_stride_in;
+    Bf16* dst = output + plane * plane_stride_out + token_out;
+    const float x0 = __bfloat162float(src[d0]);
+    const float x1 = __bfloat162float(src[d1]);
+    dst[d0] = __float2bfloat16_rn(x0 * c0 + (-x1) * s0);
+    dst[d1] = __float2bfloat16_rn(x1 * c1 + x0 * s1);
+  }
+  const Bf16* v_src = qkv + token_in + 2 * plane_stride_in;
+  Bf16* v_dst = output + 2 * plane_stride_out + token_out;
+  v_dst[d0] = v_src[d0];
+  v_dst[d1] = v_src[d1];
 }
 
 }  // namespace
@@ -359,6 +520,99 @@ mtp_prepare_draft_step_metadata(const torch::Tensor& positions,
   }
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return {step_positions, table_out, slots_out, cu_seqlens_out};
+}
+
+torch::Tensor vision_qkv_rotary(const torch::Tensor& qkv,
+                                const torch::Tensor& cos_table,
+                                const torch::Tensor& sin_table) {
+  CHECK(qkv.device().is_privateuseone()) << "vision_qkv_rotary requires MUSA";
+  CHECK_EQ(cos_table.device(), qkv.device());
+  CHECK_EQ(sin_table.device(), qkv.device());
+  auto qkv_c = qkv.contiguous();
+  CHECK_EQ(qkv_c.dim(), 4);
+  CHECK_EQ(qkv_c.size(1), 3);
+  CHECK_EQ(qkv_c.scalar_type(), torch::kBFloat16);
+  const int64_t tokens = qkv_c.size(0);
+  const int64_t heads = qkv_c.size(2);
+  const int64_t dim = qkv_c.size(3);
+  CHECK_EQ(dim % 2, 0);
+  CHECK_LE(tokens, INT32_MAX);
+  CHECK_LE(heads, INT32_MAX);
+  CHECK_LE(dim, INT32_MAX);
+  CHECK_LE(heads * (dim / 2), INT32_MAX);
+
+  auto cos_c = cos_table.reshape({tokens, dim}).contiguous();
+  auto sin_c = sin_table.reshape({tokens, dim}).contiguous();
+  CHECK_EQ(cos_c.scalar_type(), sin_c.scalar_type());
+  CHECK(cos_c.scalar_type() == torch::kBFloat16 ||
+        cos_c.scalar_type() == torch::kFloat32);
+
+  auto output = torch::empty({3, tokens, heads, dim}, qkv_c.options());
+  if (tokens == 0 || heads == 0 || dim == 0) {
+    return output;
+  }
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(qkv_c));
+  const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
+  const auto* qkv_ptr =
+      reinterpret_cast<const Bf16*>(qkv_c.data_ptr<c10::BFloat16>());
+  auto* out_ptr = reinterpret_cast<Bf16*>(output.data_ptr<c10::BFloat16>());
+  const int64_t half_d = dim / 2;
+  CHECK_LE(tokens * heads * half_d, static_cast<int64_t>(INT32_MAX) * kThreads);
+  const bool vec4_ok =
+      (half_d % 4 == 0) && (reinterpret_cast<uintptr_t>(qkv_ptr) % 8 == 0) &&
+      (reinterpret_cast<uintptr_t>(out_ptr) % 8 == 0) &&
+      (reinterpret_cast<uintptr_t>(cos_c.data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(sin_c.data_ptr()) % 16 == 0);
+
+  if (vec4_ok) {
+    const int64_t total_vecs = tokens * heads * (half_d / 4);
+    const int32_t blocks =
+        static_cast<int32_t>((total_vecs + kThreads - 1) / kThreads);
+    if (cos_c.scalar_type() == torch::kBFloat16) {
+      vision_qkv_rotary_vec4_kernel<Bf16><<<blocks, kThreads, 0, stream>>>(
+          qkv_ptr,
+          reinterpret_cast<const Bf16*>(cos_c.data_ptr<c10::BFloat16>()),
+          reinterpret_cast<const Bf16*>(sin_c.data_ptr<c10::BFloat16>()),
+          out_ptr,
+          static_cast<int32_t>(tokens),
+          static_cast<int32_t>(heads),
+          static_cast<int32_t>(dim));
+    } else {
+      vision_qkv_rotary_vec4_kernel<float>
+          <<<blocks, kThreads, 0, stream>>>(qkv_ptr,
+                                            cos_c.data_ptr<float>(),
+                                            sin_c.data_ptr<float>(),
+                                            out_ptr,
+                                            static_cast<int32_t>(tokens),
+                                            static_cast<int32_t>(heads),
+                                            static_cast<int32_t>(dim));
+    }
+  } else {
+    const int64_t total = tokens * heads * half_d;
+    const int32_t blocks =
+        static_cast<int32_t>((total + kThreads - 1) / kThreads);
+    if (cos_c.scalar_type() == torch::kBFloat16) {
+      vision_qkv_rotary_scalar_kernel<Bf16><<<blocks, kThreads, 0, stream>>>(
+          qkv_ptr,
+          reinterpret_cast<const Bf16*>(cos_c.data_ptr<c10::BFloat16>()),
+          reinterpret_cast<const Bf16*>(sin_c.data_ptr<c10::BFloat16>()),
+          out_ptr,
+          static_cast<int32_t>(tokens),
+          static_cast<int32_t>(heads),
+          static_cast<int32_t>(dim));
+    } else {
+      vision_qkv_rotary_scalar_kernel<float>
+          <<<blocks, kThreads, 0, stream>>>(qkv_ptr,
+                                            cos_c.data_ptr<float>(),
+                                            sin_c.data_ptr<float>(),
+                                            out_ptr,
+                                            static_cast<int32_t>(tokens),
+                                            static_cast<int32_t>(heads),
+                                            static_cast<int32_t>(dim));
+    }
+  }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+  return output;
 }
 
 }  // namespace xllm::kernel::musa

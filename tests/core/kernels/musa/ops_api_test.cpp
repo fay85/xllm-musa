@@ -33,6 +33,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/sampling/sampling_params.h"
 #include "core/kernels/musa/deepseek_v41/dsa_rope.h"
 #include "core/kernels/musa/deepseek_v41/engram_gather.h"
 #include "core/kernels/musa/deepseek_v41/indexer_score.h"
@@ -57,6 +58,274 @@ void register_dsv41_custom_all_reduce_kernel();
 
 namespace xllm::kernel {
 namespace {
+
+TEST(MusaOpsApiTest, Qwen4QsaPreservesScoreAndLogicalOrder) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Requires MUSA";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const auto dev = device.unwrap();
+  const auto indices = torch::TensorOptions().dtype(torch::kInt32).device(dev);
+  constexpr int64_t kTopK = 512;
+  // Check that both shared scores and global scratch rank 64 above 4.21875.
+  for (const int64_t cols : {1024, 12289}) {
+    SCOPED_TRACE(cols);
+    // Ties at the cutoff must prefer earlier groups across tiles.
+    constexpr int64_t kHigher = 300;
+    auto scores = torch::full({2, cols}, 4.21875, torch::kBFloat16);
+    scores[0].narrow(0, cols - kTopK, kTopK).fill_(64.0);
+    scores[1].narrow(0, cols - kHigher, kHigher).fill_(64.0);
+    const auto pages =
+        torch::arange((cols + 31) / 32, torch::kInt32).repeat({2, 1}).to(dev);
+    auto scratch = torch::empty({2, cols}, indices.dtype(torch::kFloat32));
+    const auto groups = torch::arange(cols, torch::kInt32);
+    const auto expected =
+        torch::stack({groups.narrow(0, cols - kTopK, kTopK),
+                      torch::cat({groups.narrow(0, 0, kTopK - kHigher),
+                                  groups.narrow(0, cols - kHigher, kHigher)})});
+    // The two FP32 values round to the same BF16 value. Selecting by
+    // their upper bits alone would choose the earliest groups in both rows.
+    const auto precise = torch::where(scores.eq(64), 1.00001f, 1.0f);
+    for (const auto& input : {scores, precise}) {
+      for (const bool compact : {false, true}) {
+        const int64_t width = compact ? kTopK + 1 : kTopK * 4 + 3;
+        auto slots = torch::empty({2, width}, indices);
+        musa::qwen4_qsa_mqa_topk_map_slots(input.to(dev),
+                                           scratch,
+                                           torch::zeros({2}, indices),
+                                           pages,
+                                           torch::full({2}, cols * 4, indices),
+                                           torch::full({2}, cols, indices),
+                                           std::nullopt,
+                                           slots,
+                                           /*page_size=*/128,
+                                           /*ratio=*/4);
+        const auto result = slots.cpu();
+        if (compact) {
+          EXPECT_TRUE(
+              torch::equal(result.narrow(1, 0, kTopK), expected * 4 + 3));
+          EXPECT_TRUE(result.select(1, kTopK).eq(-1).all().item<bool>());
+        } else {
+          const auto tokens =
+              expected.unsqueeze(-1) * 4 + torch::arange(4, torch::kInt32);
+          EXPECT_TRUE(
+              torch::equal(result.narrow(1, 0, kTopK * 4), tokens.flatten(1)));
+          EXPECT_TRUE(result.narrow(1, kTopK * 4, 3).eq(-1).all().item<bool>());
+        }
+      }
+    }
+  }
+
+  const auto bf16 = indices.dtype(torch::kBFloat16);
+  // All scores tie. Reversing physical pages distinguishes logical order
+  // from address order, and the third row ends in a partial group.
+  const auto pages = torch::arange(192, torch::kInt32).flip({0});
+  const auto [blocks, masks, tiles] = musa::qwen4_qsa_select_decode(
+      torch::zeros({3, 4, 128}, bf16),
+      torch::zeros({192, 128, 1, 128}, bf16),
+      pages.repeat({3, 1}).to(dev),
+      torch::tensor({24000, 24000, 24001}, indices),
+      torch::full({3}, 6000, indices),
+      /*group_size=*/3);
+  const auto logical = torch::arange(512, torch::kInt32) * 4 + 3;
+  const auto expected =
+      pages.index_select(0, logical.floor_divide(128).to(torch::kLong)) * 128 +
+      logical.remainder(128);
+  EXPECT_EQ(tiles.cpu()[0].item<int32_t>(), 33);
+  EXPECT_TRUE(torch::equal(blocks.cpu()[0].narrow(0, 0, 512), expected));
+  EXPECT_TRUE(masks.cpu()[0].narrow(0, 0, 512).eq(7).all().item<bool>());
+  EXPECT_EQ(blocks.cpu()[0][512].item<int32_t>(), 4 * 128 + 64);
+  EXPECT_EQ(masks.cpu()[0][512].item<int32_t>(), 4);
+}
+
+TEST(MusaOpsApiTest, Qwen4FusedVerifyMatchesSingleRequest) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Requires MUSA";
+  }
+  Device device(/*device_index=*/0);
+  device.set_device();
+  device.init_device_context();
+  const auto dev = device.unwrap();
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
+  const auto fp32 = bf16.dtype(torch::kFloat32);
+  constexpr int64_t kRows = 15;
+  const auto streams = torch::randn({kRows, 8192}, bf16);
+  const auto hc_down = torch::randn({264, 8192}, bf16) * 0.01;
+  const auto hc_up = torch::randn({8192, 256}, bf16) * 0.01;
+  const auto logits = torch::randn({kRows, 16}, bf16);
+  const auto gate_up =
+      torch::randn({16, 1024, 2048}, bf16).to(torch::kFloat8_e4m3fn);
+  const auto down =
+      torch::randn({16, 2048, 512}, bf16).to(torch::kFloat8_e4m3fn);
+  const auto gate_scale = torch::full({16, 8, 16}, 0.02, fp32);
+  const auto down_scale = torch::full({16, 16, 4}, 0.02, fp32);
+  const auto shared = torch::randn({kRows, 512}, bf16);
+  const auto shared_down = torch::randn({2048, 512}, bf16) * 0.02;
+  const auto shared_gate = torch::randn({kRows, 1}, bf16);
+
+  auto verify = [&](int64_t start, int64_t rows) {
+    const auto inputs = streams.narrow(0, start, rows);
+    const auto [low, inject] =
+        musa::qwen4_hc_down_silu_inject(inputs, hc_down, 256, 4, 4);
+    const auto mixed = musa::qwen4_hc_up_gate_mix(low, hc_up, inputs, 4);
+    return musa::qwen4_moe_decode_fused(mixed,
+                                        logits.narrow(0, start, rows),
+                                        gate_up,
+                                        gate_scale,
+                                        down,
+                                        down_scale,
+                                        shared.narrow(0, start, rows),
+                                        shared_down,
+                                        shared_gate.narrow(0, start, rows));
+  };
+  // K=2 verifies three rows per request across partial and full 12-row tiles.
+  const auto full = verify(0, kRows).cpu();
+  ASSERT_TRUE(torch::isfinite(full).all().item<bool>());
+  EXPECT_TRUE(torch::equal(full.narrow(0, 0, 12), verify(0, 12).cpu()));
+  for (int64_t row = 0; row < kRows; row += 3) {
+    EXPECT_TRUE(torch::equal(full.narrow(0, row, 3), verify(row, 3).cpu()));
+  }
+
+  // A cyclic shift distinguishes sorted positions from the inverse mapping.
+  const auto experts = torch::randn({kRows * 8, 2048}, bf16);
+  const auto positions =
+      torch::arange(kRows * 8, bf16.dtype(torch::kInt)).roll({1});
+  const auto weights = torch::randn({kRows, 8}, fp32).softmax(1);
+  const auto residual = streams.view({kRows, 4, 2048});
+  const auto shared_out = torch::randn({kRows, 2048}, bf16);
+  const auto norm = torch::randn({4, 2048}, bf16);
+  const auto routed = musa::moe_combine_result_indexed(
+      experts, positions, weights, kRows, 8, shared_out, shared_gate);
+  const auto [ref_mixed, ref_normed] = musa::qwen4_hc_combine_and_norm(
+      residual, routed, std::nullopt, norm, 1e-6);
+  const auto [mixed, normed] = musa::qwen4_moe_combine_and_hc_norm(experts,
+                                                                   positions,
+                                                                   weights,
+                                                                   shared_out,
+                                                                   shared_gate,
+                                                                   residual,
+                                                                   std::nullopt,
+                                                                   norm,
+                                                                   1e-6);
+  EXPECT_TRUE(torch::equal(mixed, ref_mixed));
+  EXPECT_TRUE(torch::equal(normed, ref_normed));
+
+  // Only the last valid slot is writable. Negative slots are padding.
+  const auto state = torch::zeros({2, 257, 4}, bf16);
+  const auto input = torch::ones({2, 257, 2}, bf16);
+  auto output = torch::full_like(input, -1);
+  musa::causal_conv1d_mtp_verify_direct(
+      input,
+      torch::ones({257, 4}, bf16),
+      state,
+      torch::tensor({1, -1}, torch::kInt32).to(dev),
+      torch::ones({2}, bf16.dtype(torch::kInt32)),
+      output);
+  EXPECT_TRUE(output[0].gt(0).all().item<bool>());
+  EXPECT_TRUE(output[1].eq(0).all().item<bool>());
+  EXPECT_TRUE(state[1].narrow(1, 2, 2).eq(1).all().item<bool>());
+  EXPECT_TRUE(state[0].eq(0).all().item<bool>());
+}
+
+TEST(MusaOpsApiTest, TopKTopPPreservesPenaltyRoundingAndTokenOrder) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "Requires MUSA";
+  }
+  Device musa_device(/*device_index=*/0);
+  musa_device.set_device();
+  musa_device.init_device_context();
+  const auto device = musa_device.unwrap();
+  // Rounding only once after both penalties flips the top token in each case.
+  for (const auto dtype : {torch::kBFloat16, torch::kFloat16}) {
+    const bool bf16 = dtype == torch::kBFloat16;
+    auto row = bf16 ? torch::tensor({{0.5078125F, -0.10302734375F}})
+                    : torch::tensor({{0.1484375F, -0.496337890625F}});
+    auto logits = row.to(device, dtype);
+    SamplingPenalties penalties;
+    penalties.unique_token_ids = torch::zeros({1, 1}, torch::kLong).to(device);
+    penalties.unique_token_counts =
+        torch::tensor({{3}}, torch::kInt).to(device);
+    penalties.frequency_penalties = torch::full({1}, 0.1F, logits.options());
+    penalties.presence_penalties = torch::full({1}, 0.3F, logits.options());
+    penalties.repetition_penalties = torch::full({1}, 1.1F, logits.options());
+    ASSERT_TRUE(apply_sampling_penalties(logits, penalties));
+    EXPECT_EQ(logits.argmax().item<int64_t>(), bf16 ? 1 : 0);
+  }
+  // Guard columns detect writes through the bitonic padding sentinel.
+  constexpr float kMasked = -std::numeric_limits<float>::infinity();
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+  auto guarded = torch::tensor({{0.F, -1.F, kNan, kMasked, 9.F},
+                                {0.F, kNan, 1.F, kMasked, 9.F}})
+                     .to(device);
+  TopKPParams joint{.logits = guarded.narrow(1, 0, 4),
+                    .top_k = torch::tensor({3, 3}, torch::kLong).to(device),
+                    .top_p = torch::tensor({0.5F, 0.1F}).to(device)};
+  apply_top_k_top_p(joint);
+  EXPECT_TRUE(
+      torch::equal(guarded.cpu(),
+                   torch::tensor({{0.F, kMasked, kMasked, kMasked, 9.F},
+                                  {kMasked, kMasked, 1.F, kMasked, 9.F}})));
+
+  auto tail = torch::full({1, 12}, kMasked);
+  tail[0][0] = 0.F;
+  tail[0].narrow(0, 1, 3).fill_(-17.5F);
+  tail[0].narrow(0, 4, 4).fill_(-18.25F);
+  TopKPParams near_one{
+      .logits = tail.to(device),
+      .top_k = torch::tensor({8}, torch::kLong).to(device),
+      .top_p = torch::tensor({std::nextafter(1.F, 0.F)}).to(device)};
+  apply_top_k_top_p(near_one);
+  tail[0].narrow(0, 4, 4).fill_(kMasked);
+  EXPECT_TRUE(torch::equal(near_one.logits.cpu(), tail));
+
+  auto overflow = torch::zeros({1, 8192}, torch::kHalf);
+  overflow[0][0] = 8.F;
+  overflow[0][1] = 1.F;
+  TopKPParams cold{.logits = overflow.to(device),
+                   .temperatures = torch::tensor({0.0001F}).to(device),
+                   .top_k = torch::ones({1}, torch::kLong).to(device)};
+  apply_top_k_top_p(cold);
+  EXPECT_TRUE(torch::equal(torch::isneginf(cold.logits.cpu()).flatten(),
+                           torch::arange(8192) > 0));
+  EXPECT_TRUE(torch::isposinf(cold.logits.cpu()[0][0]).item<bool>());
+
+  // One token holds exactly half of the probability. The next coarse
+  // bucket must contribute its first token even at equality.
+  const auto scores = torch::zeros({5, 8192});
+  scores[0].fill_(-std::numeric_limits<float>::infinity());
+  scores[0][0] = 0.F;
+  scores[0].narrow(0, 1, 4).fill_(-std::log(4.F));
+  // The same equality inside one coarse bucket forces radix refinement.
+  scores[4].narrow(0, 2048, 4096).fill_(-std::log(2.F));
+  scores[4]
+      .narrow(0, 6144, 2048)
+      .fill_(-std::numeric_limits<float>::infinity());
+  const auto top_k =
+      torch::tensor({-1, 35, 1024, -1, -1}, torch::kLong).to(device);
+  const auto top_p = torch::tensor({0.5F, 1.F, 0.5F, 0.5F, 0.5F}).to(device);
+  const auto counts = torch::tensor({2, 35, 513, 4097, 2049}).unsqueeze(1);
+  const auto mask = torch::arange(8192).unsqueeze(0) < counts;
+  // Cover sharded and unaligned single-block paths with identical ties.
+  for (int64_t offset : {0, 1}) {
+    auto buffer = torch::empty({scores.size(0), 8192 + offset},
+                               scores.options().device(device));
+    auto view = buffer.narrow(1, offset, 8192);
+    view.copy_(scores);
+    TopKPParams params{.logits = view, .top_k = top_k, .top_p = top_p};
+    apply_top_k_top_p(params);
+    EXPECT_TRUE(torch::equal(torch::isfinite(view.cpu()), mask));
+  }
+  auto tied =
+      torch::full({1, 32768},
+                  -1.F,
+                  scores.options().device(device).dtype(torch::kBFloat16));
+  TopKPParams params{.logits = tied, .top_p = top_p.narrow(0, 0, 1)};
+  apply_top_k_top_p(params);
+  EXPECT_TRUE(torch::equal(torch::isfinite(tied.cpu()).squeeze(0),
+                           torch::arange(32768) <= 16384));
+}
 
 TEST(MusaOpsApiTest, Dsv41BuiltinSqmmaAndIndexerAotMatchReference) {
   if (Platform::device_count() == 0) {
@@ -3203,7 +3472,7 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
     const torch::Tensor uniq_len = torch::tensor({1, 0}, torch::kInt32).to(dev);
     const torch::Tensor freq =
         torch::tensor({1.5f, 0.0f}, torch::kFloat32).to(dev);
-    const torch::Tensor pres =
+    const torch::Tensor presence_penalty =
         torch::tensor({0.5f, 0.0f}, torch::kFloat32).to(dev);
     const torch::Tensor rep =
         torch::tensor({1.0f, 1.0f}, torch::kFloat32).to(dev);
@@ -3218,7 +3487,7 @@ TEST(MusaOpsApiTest, Dsv41Tp8NonGreedySamplingVitNormAndU8LutMatchReference) {
                                                    uniq_cnt,
                                                    uniq_len,
                                                    freq,
-                                                   pres,
+                                                   presence_penalty,
                                                    rep,
                                                    temp);
     const torch::Tensor gathered = packed.unsqueeze(0).contiguous();

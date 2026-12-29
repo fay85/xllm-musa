@@ -35,12 +35,15 @@ void apply_top_k_top_p(torch::Tensor& logits,
                        bool use_top_p_gather = false,
                        int64_t host_max_top_k = -1);
 
+// Each parameter may contain one value per logits row or one per request
+// shared by param_repeat consecutive verification rows.
 void apply_logits_transforms(torch::Tensor& logits,
                              const torch::Tensor& temperatures,
                              const torch::Tensor& top_k,
                              const torch::Tensor& top_p,
                              bool use_top_p_gather = false,
-                             int64_t host_max_top_k = -1);
+                             int64_t host_max_top_k = -1,
+                             int64_t param_repeat = 1);
 
 torch::Tensor apply_sampling_mask(torch::Tensor sample_logits,
                                   const torch::Tensor& effective_filter_mask,

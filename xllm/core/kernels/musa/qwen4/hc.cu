@@ -259,14 +259,58 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+struct MoeInputs {
+  const Bf16* sorted;
+  const int32_t* positions;
+  const float* weights;
+  const Bf16* shared;
+  const Bf16* logits;
+  int64_t rows;
+};
+
+__device__ __forceinline__ uint4 load_hc_block(const Bf16* output,
+                                               int64_t row,
+                                               int32_t tid) {
+  return reinterpret_cast<const uint4*>(output + row * 2048)[tid];
+}
+
+__device__ __forceinline__ uint4 load_hc_block(MoeInputs inputs,
+                                               int64_t row,
+                                               int32_t tid) {
+  constexpr int32_t kTopK = 8;
+  float routed[kBf16PerVec] = {};
+#pragma unroll
+  for (int32_t expert = 0; expert < kTopK; ++expert) {
+    const int64_t offset = row * kTopK + expert;
+    const int64_t index = inputs.positions[offset];
+    if (index >= 0 && index < inputs.rows) {
+      float values[kBf16PerVec];
+      unpack_bf16x8(load_hc_block(inputs.sorted, index, tid), values);
+#pragma unroll
+      for (int32_t lane = 0; lane < kBf16PerVec; ++lane) {
+        routed[lane] = fmaf(inputs.weights[offset], values[lane], routed[lane]);
+      }
+    }
+  }
+  const float scale =
+      1.0f / (1.0f + __expf(-__bfloat162float(inputs.logits[row])));
+  float shared[kBf16PerVec];
+  unpack_bf16x8(load_hc_block(inputs.shared, row, tid), shared);
+#pragma unroll
+  for (int32_t lane = 0; lane < kBf16PerVec; ++lane) {
+    shared[lane] = fmaf(scale, shared[lane], bf16_round(routed[lane]));
+  }
+  return pack_bf16x8(shared);
+}
+
 // Merged single-CTA 4-stream combine+norm for prefill (rows > 8, hc=4, h=2048):
 // reads block_output once per row and performs one __syncthreads() across all 4
 // streams.
-template <bool kHasInjection>
+template <bool kHasInjection, typename BlockOutput>
 __global__ void __launch_bounds__(kThreads)
     qwen4_hc_combine_and_norm_hc4_h2048_merged_kernel(
         const Bf16* __restrict__ streams,
-        const Bf16* __restrict__ block_output,
+        BlockOutput block_output,
         const Bf16* __restrict__ injection,
         const Bf16* __restrict__ norm_weight,
         Bf16* __restrict__ mixed_out,
@@ -291,8 +335,7 @@ __global__ void __launch_bounds__(kThreads)
     }
   }
 
-  const uint4 b_raw = reinterpret_cast<const uint4*>(
-      block_output + static_cast<int64_t>(row) * 2048)[tid];
+  const uint4 b_raw = load_hc_block(block_output, row, tid);
   const uint4* s_base = reinterpret_cast<const uint4*>(
                             streams + static_cast<int64_t>(row) * 8192) +
                         tid;
@@ -740,6 +783,86 @@ torch::Tensor qwen4_hc_combine(const torch::Tensor& streams,
       static_cast<int32_t>(hidden));
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> qwen4_moe_combine_and_hc_norm(
+    const torch::Tensor& gemm2_sorted,
+    const torch::Tensor& sorted_positions,
+    const torch::Tensor& reduce_weight,
+    const torch::Tensor& shared_out,
+    const torch::Tensor& shared_gate_logits,
+    const torch::Tensor& streams,
+    const std::optional<torch::Tensor>& injection,
+    const torch::Tensor& norm_weight,
+    double eps) {
+  CHECK_EQ(streams.dim(), 3);
+  const int64_t rows = streams.size(0);
+  CHECK_EQ(streams.size(1), 4);
+  CHECK_EQ(streams.size(2), 2048);
+  CHECK_EQ(gemm2_sorted.dim(), 2);
+  CHECK_EQ(gemm2_sorted.size(1), 2048);
+  CHECK_EQ(sorted_positions.numel(), rows * 8);
+  CHECK_EQ(reduce_weight.numel(), rows * 8);
+  CHECK_EQ(shared_out.numel(), rows * 2048);
+  CHECK_EQ(shared_gate_logits.numel(), rows);
+  CHECK_EQ(norm_weight.numel(), 8192);
+  CHECK_EQ(sorted_positions.scalar_type(), torch::kInt32);
+  CHECK_EQ(reduce_weight.scalar_type(), torch::kFloat32);
+  CHECK(streams.device().type() == c10::DeviceType::PrivateUse1);
+  for (const auto* input : {&gemm2_sorted,
+                            &shared_out,
+                            &shared_gate_logits,
+                            &streams,
+                            &norm_weight}) {
+    CHECK_EQ(input->scalar_type(), torch::kBFloat16);
+    CHECK(input->device() == streams.device() && input->is_contiguous());
+    CHECK(input == &shared_gate_logits || is_16b_aligned(*input));
+  }
+  for (const auto* input : {&sorted_positions, &reduce_weight}) {
+    CHECK(input->device() == streams.device() && input->is_contiguous());
+  }
+  const c10::musa::OptionalMUSAGuard device_guard(device_of(streams));
+  auto mixed = torch::empty_like(streams);
+  auto normed = torch::empty({rows, 8192}, streams.options());
+  if (rows == 0) {
+    return {mixed, normed};
+  }
+  const auto ptr = [](const torch::Tensor& tensor) {
+    return reinterpret_cast<Bf16*>(tensor.data_ptr<c10::BFloat16>());
+  };
+  const MoeInputs inputs{ptr(gemm2_sorted),
+                         sorted_positions.data_ptr<int32_t>(),
+                         reduce_weight.data_ptr<float>(),
+                         ptr(shared_out),
+                         ptr(shared_gate_logits),
+                         gemm2_sorted.size(0)};
+  const auto stream = c10::musa::getCurrentMUSAStream().stream();
+  if (injection.has_value() && injection->defined()) {
+    CHECK(injection->device() == streams.device());
+    CHECK_EQ(injection->numel(), rows * 4);
+    auto inject = injection->contiguous();
+    qwen4_hc_combine_and_norm_hc4_h2048_merged_kernel<true>
+        <<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+            ptr(streams),
+            inputs,
+            ptr(inject),
+            ptr(norm_weight),
+            ptr(mixed),
+            ptr(normed),
+            static_cast<float>(eps));
+  } else {
+    qwen4_hc_combine_and_norm_hc4_h2048_merged_kernel<false>
+        <<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
+            ptr(streams),
+            inputs,
+            nullptr,
+            ptr(norm_weight),
+            ptr(mixed),
+            ptr(normed),
+            static_cast<float>(eps));
+  }
+  CHECK_EQ(musaGetLastError(), musaSuccess);
+  return {mixed, normed};
 }
 
 std::tuple<torch::Tensor, torch::Tensor> qwen4_hc_combine_and_norm(

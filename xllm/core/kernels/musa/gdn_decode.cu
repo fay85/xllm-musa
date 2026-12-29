@@ -21,6 +21,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -3286,6 +3287,12 @@ __device__ __forceinline__ void conv1d_mtp_verify_superstate_channel(
   constexpr int32_t kHistLen = kWidth - 1;
   constexpr int32_t kOldPrefixLen = kWidth - 2;
   const int64_t cache_idx = args.cache_indices[b];
+  if (cache_idx >= args.num_state_slots) {
+    if (d == 0) {
+      __trap();
+    }
+    return;
+  }
   const int32_t accepted =
       max(1, min(kSeqLen, static_cast<int32_t>(args.accepted_tokens[b]))) - 1;
   scalar_t x_raw[kSeqLen];
@@ -3495,6 +3502,28 @@ void dispatch_causal_conv1d_mtp_verify_superstate_proj(
   }
 }
 
+// Accept transposed and padded views when each stride spans the inner axes.
+bool has_disjoint_conv_elements(const torch::Tensor& tensor) {
+  if (tensor.numel() == 0 || tensor.is_non_overlapping_and_dense()) {
+    return true;
+  }
+  std::array<int32_t, 3> axes{0, 1, 2};
+  std::sort(axes.begin(), axes.end(), [&](int32_t a, int32_t b) {
+    return tensor.stride(a) < tensor.stride(b);
+  });
+  int64_t span = 1;
+  for (int32_t axis : axes) {
+    if (tensor.size(axis) <= 1) {
+      continue;
+    }
+    if (tensor.stride(axis) < span) {
+      return false;
+    }
+    span += (tensor.size(axis) - 1) * tensor.stride(axis);
+  }
+  return true;
+}
+
 void check_mtp_verify_conv_args(const torch::Tensor& x,
                                 const torch::Tensor& weight,
                                 const torch::Tensor& conv_state,
@@ -3502,6 +3531,12 @@ void check_mtp_verify_conv_args(const torch::Tensor& x,
                                 const torch::Tensor& num_accepted_tokens,
                                 const torch::Tensor& output) {
   CHECK_EQ(x.dim(), 3) << "MTP conv x must be [batch, dim, seq_len]";
+  CHECK(x.device().is_privateuseone());
+  CHECK_EQ(weight.device(), x.device());
+  CHECK_EQ(conv_state.device(), x.device());
+  CHECK_EQ(cache_indices.device(), x.device());
+  CHECK_EQ(num_accepted_tokens.device(), x.device());
+  CHECK_EQ(output.device(), x.device());
   CHECK_EQ(weight.dim(), 2) << "MTP conv weight must be [dim, width]";
   CHECK_EQ(conv_state.dim(), 3);
   CHECK(cache_indices.dim() == 1 &&
@@ -3521,6 +3556,8 @@ void check_mtp_verify_conv_args(const torch::Tensor& x,
   CHECK_EQ(cache_indices.size(0), x.size(0));
   CHECK_EQ(num_accepted_tokens.size(0), x.size(0));
   CHECK(output.sizes() == x.sizes());
+  CHECK(has_disjoint_conv_elements(conv_state)) << "overlapping MTP conv state";
+  CHECK(has_disjoint_conv_elements(output)) << "overlapping MTP conv output";
 }
 
 bool is_16b_aligned(const torch::Tensor& tensor) {
@@ -3664,6 +3701,155 @@ bool causal_conv1d_mtp_verify_with_projection_supported(
              skinny::kThreads * skinny::kMaxVectorsPerThread &&
          proj_input.is_contiguous() && proj_weight.is_contiguous() &&
          is_16b_aligned(proj_input) && is_16b_aligned(proj_weight);
+}
+
+namespace {
+template <typename scalar_t,
+          typename accepted_t,
+          int32_t kWidth,
+          int32_t kSeqLen>
+__global__ void __launch_bounds__(256) causal_conv1d_mtp_verify_direct_kernel(
+    ConvSuperstateArgs<scalar_t, accepted_t> args,
+    int32_t conv_blocks) {
+  const int32_t block = static_cast<int32_t>(blockIdx.x);
+  const int32_t b = block / conv_blocks;
+  const int32_t d =
+      (block % conv_blocks) * 256 + static_cast<int32_t>(threadIdx.x);
+  if (b < args.batch && d < args.dim) {
+    conv1d_mtp_verify_superstate_channel<scalar_t, accepted_t, kWidth, kSeqLen>(
+        args, b, d);
+  }
+}
+
+template <typename accepted_t, int32_t kSeqLen>
+void launch_causal_conv1d_mtp_verify_direct(const torch::Tensor& x,
+                                            const torch::Tensor& weight,
+                                            torch::Tensor& conv_state,
+                                            const torch::Tensor& cache_indices,
+                                            const torch::Tensor& accepted,
+                                            torch::Tensor& out,
+                                            const int32_t* read_cache_indices,
+                                            const bool* has_initial_state,
+                                            cudaStream_t stream) {
+  using scalar_t = __nv_bfloat16;
+  constexpr int32_t kWidth = 4;
+  constexpr int32_t kThreads = 256;
+  const int32_t batch = static_cast<int32_t>(x.size(0));
+  const int32_t dim = static_cast<int32_t>(x.size(1));
+  const int32_t conv_blocks = (dim + kThreads - 1) / kThreads;
+  const int32_t total_blocks = batch * conv_blocks;
+  causal_conv1d_mtp_verify_direct_kernel<scalar_t, accepted_t, kWidth, kSeqLen>
+      <<<total_blocks, kThreads, 0, stream>>>(
+          make_conv_superstate_args<scalar_t, accepted_t>(
+              x,
+              weight,
+              conv_state,
+              cache_indices,
+              accepted,
+              out,
+              /*silu_activation=*/true,
+              read_cache_indices,
+              has_initial_state),
+          conv_blocks);
+}
+
+template <typename accepted_t>
+void dispatch_causal_conv1d_mtp_verify_direct(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    torch::Tensor& conv_state,
+    const torch::Tensor& cache_indices,
+    const torch::Tensor& accepted,
+    torch::Tensor& out,
+    const int32_t* read_cache_indices,
+    const bool* has_initial_state,
+    cudaStream_t stream) {
+  switch (x.size(2)) {
+#define XLLM_CONV1D_MTP_DIRECT_CASE(SEQ_LEN)                     \
+  case SEQ_LEN:                                                  \
+    launch_causal_conv1d_mtp_verify_direct<accepted_t, SEQ_LEN>( \
+        x,                                                       \
+        weight,                                                  \
+        conv_state,                                              \
+        cache_indices,                                           \
+        accepted,                                                \
+        out,                                                     \
+        read_cache_indices,                                      \
+        has_initial_state,                                       \
+        stream);                                                 \
+    return;
+    XLLM_CONV1D_MTP_DIRECT_CASE(2)
+    XLLM_CONV1D_MTP_DIRECT_CASE(3)
+    XLLM_CONV1D_MTP_DIRECT_CASE(4)
+#undef XLLM_CONV1D_MTP_DIRECT_CASE
+    default:
+      LOG(FATAL) << "unsupported direct MTP verify length " << x.size(2);
+  }
+}
+
+}  // namespace
+
+void causal_conv1d_mtp_verify_direct(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    torch::Tensor conv_state,
+    const torch::Tensor& cache_indices,
+    const torch::Tensor& num_accepted_tokens,
+    torch::Tensor output,
+    const std::optional<torch::Tensor>& read_cache_indices,
+    const std::optional<torch::Tensor>& has_initial_state) {
+  check_mtp_verify_conv_args(
+      x, weight, conv_state, cache_indices, num_accepted_tokens, output);
+  CHECK(x.scalar_type() == torch::kBFloat16)
+      << "causal_conv1d_mtp_verify_direct requires BF16";
+  CHECK(x.size(2) >= 2 && x.size(2) <= 4 && weight.size(1) == 4)
+      << "unsupported direct MTP verify shape: x=" << x.sizes()
+      << ", weight=" << weight.sizes();
+  torch::Tensor read_idx_c;
+  const int32_t* read_idx_ptr = nullptr;
+  if (read_cache_indices.has_value() && read_cache_indices->defined()) {
+    CHECK_EQ(read_cache_indices->device(), x.device());
+    read_idx_c = read_cache_indices->contiguous();
+    CHECK(read_idx_c.dim() == 1 && read_idx_c.size(0) == x.size(0) &&
+          read_idx_c.scalar_type() == torch::kInt32);
+    read_idx_ptr = read_idx_c.data_ptr<int32_t>();
+  }
+  torch::Tensor has_init_c;
+  const bool* has_init_ptr = nullptr;
+  if (has_initial_state.has_value() && has_initial_state->defined()) {
+    CHECK_EQ(has_initial_state->device(), x.device());
+    has_init_c = has_initial_state->contiguous();
+    CHECK(has_init_c.dim() == 1 && has_init_c.size(0) == x.size(0) &&
+          has_init_c.scalar_type() == torch::kBool);
+    has_init_ptr = has_init_c.data_ptr<bool>();
+  }
+  if (x.numel() == 0) {
+    return;
+  }
+  const at::cuda::OptionalCUDAGuard guard(device_of(x));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  if (num_accepted_tokens.scalar_type() == torch::kInt32) {
+    dispatch_causal_conv1d_mtp_verify_direct<int32_t>(x,
+                                                      weight,
+                                                      conv_state,
+                                                      cache_indices,
+                                                      num_accepted_tokens,
+                                                      output,
+                                                      read_idx_ptr,
+                                                      has_init_ptr,
+                                                      stream);
+  } else {
+    dispatch_causal_conv1d_mtp_verify_direct<int64_t>(x,
+                                                      weight,
+                                                      conv_state,
+                                                      cache_indices,
+                                                      num_accepted_tokens,
+                                                      output,
+                                                      read_idx_ptr,
+                                                      has_init_ptr,
+                                                      stream);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void causal_conv1d_mtp_verify_with_projection(

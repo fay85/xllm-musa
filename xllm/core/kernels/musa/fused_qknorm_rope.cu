@@ -77,7 +77,7 @@ template <typename scalar_t, typename Position, int head_dim, bool interleave>
 __global__ void fused_qknorm_rope_kernel(void* qkv_void,
                                          int const num_heads_q,
                                          int const num_heads_k,
-                                         int const total_heads_per_token,
+                                         int64_t const qkv_row_stride,
                                          int const k_head_offset,
                                          float const eps,
                                          float const weight_offset,
@@ -132,7 +132,7 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
     }
     int const v_head_idx = local_head_idx - total_qk_heads;
     int64_t const src =
-        static_cast<int64_t>(token_idx) * total_heads_per_token * head_dim +
+        static_cast<int64_t>(token_idx) * qkv_row_stride +
         static_cast<int64_t>(k_head_offset + num_heads_k + v_head_idx) *
             head_dim +
         lane_id * kNumElemsPerThread;
@@ -146,15 +146,15 @@ __global__ void fused_qknorm_rope_kernel(void* qkv_void,
   bool const is_q = local_head_idx < num_heads_q;
   int const head_idx = is_q ? local_head_idx : local_head_idx - num_heads_q;
 
-  int offset_warp;
+  int64_t offset_warp;
   if (is_q) {
-    offset_warp =
-        token_idx * total_heads_per_token * head_dim + head_idx * head_dim;
+    offset_warp = static_cast<int64_t>(token_idx) * qkv_row_stride +
+                  static_cast<int64_t>(head_idx) * head_dim;
   } else {
-    offset_warp = token_idx * total_heads_per_token * head_dim +
-                  k_head_offset * head_dim + head_idx * head_dim;
+    offset_warp = static_cast<int64_t>(token_idx) * qkv_row_stride +
+                  static_cast<int64_t>(k_head_offset + head_idx) * head_dim;
   }
-  int offset_thread = offset_warp + lane_id * kNumElemsPerThread;
+  int64_t offset_thread = offset_warp + lane_id * kNumElemsPerThread;
 
   float sum_of_squares = 0.0f;
 
@@ -270,7 +270,7 @@ void launch_fused_qknorm_rope(void* qkv,
                               int const num_tokens,
                               int const num_heads_q,
                               int const num_heads_k,
-                              int const total_heads_per_token,
+                              int64_t const qkv_row_stride,
                               int const k_head_offset,
                               int const head_dim,
                               int const rotary_dim,
@@ -305,7 +305,7 @@ void launch_fused_qknorm_rope(void* qkv,
             <<<gridDim, blockDim, 0, stream>>>(qkv,
                                                num_heads_q,
                                                num_heads_k,
-                                               total_heads_per_token,
+                                               qkv_row_stride,
                                                k_head_offset,
                                                eps,
                                                weight_offset,
@@ -327,7 +327,7 @@ void launch_fused_qknorm_rope(void* qkv,
             <<<gridDim, blockDim, 0, stream>>>(qkv,
                                                num_heads_q,
                                                num_heads_k,
-                                               total_heads_per_token,
+                                               qkv_row_stride,
                                                k_head_offset,
                                                eps,
                                                weight_offset,
@@ -349,7 +349,7 @@ void launch_fused_qknorm_rope(void* qkv,
             <<<gridDim, blockDim, 0, stream>>>(qkv,
                                                num_heads_q,
                                                num_heads_k,
-                                               total_heads_per_token,
+                                               qkv_row_stride,
                                                k_head_offset,
                                                eps,
                                                weight_offset,
@@ -377,8 +377,21 @@ namespace xllm::kernel::musa {
 
 namespace {
 
-bool is_16b_aligned(const torch::Tensor& tensor) {
-  return reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0;
+bool has_aligned_head_vectors(const torch::Tensor& tensor, int64_t head_dim) {
+  if ((head_dim != 64 && head_dim != 128 && head_dim != 256) ||
+      (tensor.scalar_type() != torch::kHalf &&
+       tensor.scalar_type() != torch::kBFloat16)) {
+    return false;
+  }
+  const int64_t vector_bytes = (head_dim / 32) * tensor.element_size();
+  return reinterpret_cast<uintptr_t>(tensor.data_ptr()) % vector_bytes == 0;
+}
+
+bool supports_qkv_layout(const torch::Tensor& qkv, int64_t head_dim) {
+  return qkv.dim() == 2 && qkv.stride(1) == 1 &&
+         has_aligned_head_vectors(qkv, head_dim) &&
+         (qkv.size(0) <= 1 || (qkv.stride(0) >= qkv.size(1) &&
+                               qkv.stride(0) % (head_dim / 32) == 0));
 }
 
 void run_fused_qk_norm_rope(torch::Tensor& qkv,
@@ -396,7 +409,8 @@ void run_fused_qk_norm_rope(torch::Tensor& qkv,
                             void* k_cache,
                             void* v_cache,
                             int32_t const* slot_ids) {
-  CHECK(qkv.is_contiguous()) << "qkv must be contiguous";
+  CHECK(supports_qkv_layout(qkv, head_dim))
+      << "QKV requires disjoint rows aligned to the per-lane vector width";
   CHECK(position_ids.is_contiguous()) << "position_ids must be contiguous";
   CHECK(position_ids.scalar_type() == torch::kInt32 ||
         position_ids.scalar_type() == torch::kInt64)
@@ -406,7 +420,6 @@ void run_fused_qk_norm_rope(torch::Tensor& qkv,
   CHECK(k_weight.is_contiguous()) << "k_weight must be contiguous";
   CHECK(cos_sin_cache.is_contiguous()) << "cos_sin_cache must be contiguous";
 
-  CHECK(qkv.dim() == 2) << "QKV tensor must be 2D";
   CHECK(position_ids.dim() == 1) << "Position IDs must be 1D";
   CHECK(q_weight.dim() == 1) << "Query weights must be 1D";
   CHECK(k_weight.dim() == 1) << "Key weights must be 1D";
@@ -419,6 +432,7 @@ void run_fused_qk_norm_rope(torch::Tensor& qkv,
 
   CHECK(qkv.size(1) == total_heads_per_token * head_dim)
       << "QKV tensor size mismatch";
+  const int64_t qkv_row_stride = qkv.stride(0);
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(qkv));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -434,7 +448,7 @@ void run_fused_qk_norm_rope(torch::Tensor& qkv,
           static_cast<int>(num_tokens),
           static_cast<int>(num_heads_q),
           static_cast<int>(num_heads_k),
-          static_cast<int>(total_heads_per_token),
+          qkv_row_stride,
           static_cast<int>(k_head_offset > 0 ? k_head_offset : num_heads_q),
           static_cast<int>(head_dim),
           static_cast<int>(cos_sin_cache.size(1)),
@@ -456,7 +470,7 @@ void run_fused_qk_norm_rope(torch::Tensor& qkv,
           static_cast<int>(num_tokens),
           static_cast<int>(num_heads_q),
           static_cast<int>(num_heads_k),
-          static_cast<int>(total_heads_per_token),
+          qkv_row_stride,
           static_cast<int>(k_head_offset > 0 ? k_head_offset : num_heads_q),
           static_cast<int>(head_dim),
           static_cast<int>(cos_sin_cache.size(1)),
@@ -528,8 +542,9 @@ bool fused_qk_norm_rope_cache_supported(const torch::Tensor& qkv,
          k_cache.scalar_type() == qkv.scalar_type() &&
          v_cache.scalar_type() == qkv.scalar_type() &&
          k_cache.is_contiguous() && v_cache.is_contiguous() &&
-         is_16b_aligned(k_cache) && is_16b_aligned(v_cache) &&
-         is_16b_aligned(qkv) && slot_mapping.dim() == 1 &&
+         has_aligned_head_vectors(k_cache, head_dim) &&
+         has_aligned_head_vectors(v_cache, head_dim) &&
+         supports_qkv_layout(qkv, head_dim) && slot_mapping.dim() == 1 &&
          slot_mapping.scalar_type() == torch::kInt &&
          slot_mapping.is_contiguous() && slot_mapping.numel() == qkv.size(0);
 }

@@ -28,8 +28,10 @@ limitations under the License.
 #include "core/framework/sampling/xgrammar_constraint.h"
 #include "platform/platform.h"
 
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MUSA)
 #include "platform/device.h"
+#endif
+#if defined(USE_NPU)
 #include "util/tensor_helper.h"
 #endif
 
@@ -54,7 +56,14 @@ bool uses_device_random_sample() {
 
 torch::Device get_random_sample_device() {
   if (uses_device_random_sample()) {
+#if defined(USE_MUSA)
+    const Device device(/*device_index=*/0);
+    device.set_device();
+    device.init_device_context();
+    return device.unwrap();
+#else
     return torch::Device(Platform::type_torch(), 0);
+#endif
   }
   return torch::Device(torch::kCPU);
 }
@@ -238,6 +247,31 @@ TEST(SamplerFilterMaskTest,
   EXPECT_TRUE(torch::equal(logits, expected_logits));
   EXPECT_TRUE(torch::equal(logits_alias, expected_logits));
   EXPECT_TRUE(torch::equal(logits, normal_logits));
+
+  // Concatenate unpenalized rows on both sides of a partial selection.
+  auto combined = make_greedy_params(/*batch_size=*/1);
+  combined.concat(params);
+  auto last = make_greedy_params(/*batch_size=*/1);
+  last.unique_token_ids = torch::zeros({1, 1}, torch::kLong);
+  last.unique_token_ids_lens = torch::ones({1}, torch::kInt32);
+  last.repetition_penalties = torch::full({1}, 2.F);
+  last.top_k = torch::tensor({2}, torch::kLong);
+  last.top_p = torch::tensor({0.5F});
+  combined.concat(last);
+  EXPECT_TRUE(
+      torch::equal(combined.temperatures,
+                   torch::tensor({1.F, 1.F, 2.F, 1.F, 0.5F, 4.F, 1.F})));
+  EXPECT_TRUE(
+      torch::equal(combined.top_k,
+                   torch::tensor({-1, -1, -1, -1, -1, -1, 2}, torch::kLong)));
+  EXPECT_TRUE(torch::equal(
+      combined.top_p, torch::tensor({1.F, 1.F, 1.F, 1.F, 1.F, 1.F, 0.5F})));
+  auto scores = torch::full({7, 3}, 6.F);
+  apply_sampling_penalties(scores, combined);
+  auto expected = torch::full_like(scores, 6.F);
+  expected.narrow(0, 1, 5).select(1, 0).fill_(2.F);
+  expected[6][0] = 3.F;
+  EXPECT_TRUE(torch::equal(scores, expected));
 }
 
 TEST(SamplerFilterMaskTest, TokenLookupWithoutLogprobsOrTopKStorage) {
@@ -696,6 +730,42 @@ TEST(SamplerFilterMaskTest, JointFiltersPreserveCrossingTokenAndDisabledTopK) {
       kept.logical_not(), -std::numeric_limits<float>::infinity());
   EXPECT_TRUE(torch::equal(logits, expected));
   EXPECT_TRUE(torch::equal(alias, expected));
+
+  // A strided verify batch can mix per-row temperatures and top-p with
+  // one top-k per request. Only the request-level values need expansion.
+  auto verify =
+      torch::arange(8, torch::kFloat32).repeat({4, 1}).slice(1, 0, 8, 2);
+  const auto temperatures = torch::tensor({1.F, 2.F, 1.F, 2.F});
+  const auto request_k = torch::tensor({1, 2}, torch::kLong);
+  const auto row_p = torch::tensor({1.F, 1.F, 0.9F, 0.5F});
+  apply_logits_transforms(verify,
+                          temperatures,
+                          request_k,
+                          row_p,
+                          /*use_top_p_gather=*/false,
+                          /*host_max_top_k=*/-1,
+                          /*param_repeat=*/2);
+  const float blocked = -std::numeric_limits<float>::infinity();
+  EXPECT_TRUE(torch::equal(verify,
+                           torch::tensor({{blocked, blocked, blocked, 6.F},
+                                          {blocked, blocked, blocked, 3.F},
+                                          {blocked, blocked, 4.F, 6.F},
+                                          {blocked, blocked, blocked, 3.F}})));
+#if defined(USE_MUSA)
+  if (Platform::device_count() > 0) {
+    const auto device = get_random_sample_device();
+    auto dense =
+        torch::arange(0, 8, 2, torch::kFloat32).repeat({4, 1}).to(device);
+    apply_logits_transforms(dense,
+                            temperatures.to(device),
+                            request_k.to(device),
+                            row_p.to(device),
+                            false,
+                            -1,
+                            /*param_repeat=*/2);
+    EXPECT_TRUE(torch::equal(dense.cpu(), verify));
+  }
+#endif
 }
 
 TEST(SamplerFilterMaskTest, BFloat16TopPUsesFloat32Probabilities) {

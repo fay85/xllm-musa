@@ -22,7 +22,8 @@ limitations under the License.
 
 namespace xllm {
 enum class SamplingMode : int8_t;
-}
+struct SamplingPenalties;
+}  // namespace xllm
 
 namespace xllm::kernel::musa {
 
@@ -39,6 +40,22 @@ torch::Tensor rejection_sample(const torch::Tensor& target_logits,
                                SamplingMode mode,
                                const torch::Tensor& do_sample);
 
+bool sampling_logits_supported(const torch::Tensor& logits);
+
+bool apply_small_top_k(torch::Tensor& logits,
+                       const torch::Tensor& top_k,
+                       const torch::Tensor& top_p,
+                       int64_t host_max_top_k);
+
+void apply_top_k_top_p(torch::Tensor& logits,
+                       const torch::Tensor& temperatures,
+                       const torch::Tensor& top_k,
+                       const torch::Tensor& top_p,
+                       int64_t param_repeat);
+
+void apply_sampling_penalties(torch::Tensor& logits,
+                              const SamplingPenalties& params);
+
 bool row_argmax_supported(const torch::Tensor& input);
 
 torch::Tensor row_argmax(const torch::Tensor& input,
@@ -50,5 +67,12 @@ std::pair<torch::Tensor, torch::Tensor> row_argmax_with_values(
 
 torch::Tensor greedy_spec_accept(const torch::Tensor& global_argmax,
                                  const torch::Tensor& draft_token_ids);
+
+// Applies packed int32/int64 token bitmask [batch, (vocab + 31) / 32] to
+// contiguous 2-D logits [batch, vocab] in-place, adding `disallowed_mask`
+// only where a bit is zero. Returns false if inputs are unsupported.
+bool apply_token_bitmask_inplace(torch::Tensor& logits,
+                                 const torch::Tensor& bitmask,
+                                 float disallowed_mask = -1.0e9F);
 
 }  // namespace xllm::kernel::musa

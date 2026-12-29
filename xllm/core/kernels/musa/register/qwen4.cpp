@@ -117,6 +117,11 @@ void register_qwen4_def(torch::Library& registry) {
       "Tensor weight, int rank, int world_size, float eps) -> (Tensor, "
       "Tensor)");
   registry.def(
+      "qwen4_moe_combine_and_hc_norm(Tensor gemm2_sorted, Tensor "
+      "sorted_positions, Tensor reduce_weight, Tensor shared_out, Tensor "
+      "shared_gate_logits, Tensor streams, Tensor? injection, Tensor "
+      "norm_weight, float eps) -> (Tensor, Tensor)");
+  registry.def(
       "qwen4_hc_combine_and_norm(Tensor streams, Tensor block_output, Tensor? "
       "injection, Tensor norm_weight, float eps) -> (Tensor, Tensor)");
   registry.def(
@@ -168,10 +173,13 @@ void register_qwen4_def(torch::Library& registry) {
       "(Tensor, Tensor, Tensor)");
 
   registry.def(
+      "vision_qkv_rotary(Tensor qkv, Tensor cos, Tensor sin) -> Tensor");
+  registry.def(
       "gdn_copy_state_rows(Tensor(a!) state, Tensor read, Tensor write, "
       "Tensor valid) -> ()");
   registry.def(
-      "qwen4_moe_split_and_topk(Tensor merged, int shared_inter) -> "
+      "qwen4_moe_split_and_topk(Tensor merged, int shared_inter, Tensor? "
+      "router=None) -> "
       "(Tensor, Tensor, Tensor, Tensor)");
   registry.def(
       "qwen4_moe_split_prefill(Tensor merged, int num_experts, int "
@@ -258,6 +266,8 @@ void register_qwen4_impl(torch::Library& registry) {
   registry.impl("qwen4_hc_combine", TORCH_FN(qwen4_hc_combine));
   registry.impl("tp_all_reduce_qwen4_hc_norm",
                 TORCH_FN(tp_all_reduce_qwen4_hc_norm));
+  registry.impl("qwen4_moe_combine_and_hc_norm",
+                TORCH_FN(qwen4_moe_combine_and_hc_norm));
   registry.impl("qwen4_hc_combine_and_norm",
                 TORCH_FN(qwen4_hc_combine_and_norm));
   registry.impl("qwen4_hc_split_silu_scale",
@@ -285,6 +295,7 @@ void register_qwen4_impl(torch::Library& registry) {
   registry.impl("qwen4_qsa_build_group_union",
                 TORCH_FN(qwen4_qsa_build_group_union));
 
+  registry.impl("vision_qkv_rotary", TORCH_FN(vision_qkv_rotary));
   registry.impl("gdn_copy_state_rows", TORCH_FN(gdn_copy_state_rows));
   registry.impl("qwen4_moe_split_and_topk", TORCH_FN(qwen4_moe_split_and_topk));
   registry.impl("qwen4_moe_split_prefill", TORCH_FN(qwen4_moe_split_prefill));

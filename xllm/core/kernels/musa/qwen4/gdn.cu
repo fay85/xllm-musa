@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 #include <musa_bf16.h>
+#include <musa_fp16.h>
 #include <musa_runtime.h>
 #include <torch_musa/csrc/core/MUSAGuard.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
@@ -411,6 +412,36 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+__device__ __forceinline__ void zero_prefill_padding(
+    const int32_t* __restrict__ indices,
+    const int32_t* __restrict__ cu_seqlens,
+    uint4* __restrict__ output,
+    int32_t sequences,
+    int64_t tokens,
+    int64_t out_vecs_per_tok,
+    int32_t copy_blocks) {
+  const int64_t block = static_cast<int64_t>(blockIdx.x) - copy_blocks;
+  const int64_t blocks = static_cast<int64_t>(gridDim.x) - copy_blocks;
+  const int64_t start = block * kThreads + threadIdx.x;
+  const int64_t stride = blocks * kThreads;
+  for (int32_t seq = 0; seq < sequences; ++seq) {
+    if (indices[seq] != 0) {
+      continue;
+    }
+    const int64_t begin = cu_seqlens[seq];
+    const int64_t end = cu_seqlens[seq + 1];
+    // Clear a padding span only if it lies entirely within the output.
+    if (begin < 0 || end <= begin || end > tokens) {
+      continue;
+    }
+    const int64_t limit = end * out_vecs_per_tok;
+    for (int64_t idx = begin * out_vecs_per_tok + start; idx < limit;
+         idx += stride) {
+      output[idx] = make_uint4(0, 0, 0, 0);
+    }
+  }
+}
+
 __global__ void __launch_bounds__(kThreads)
     gdn_finalize_prefill_state_vec4_kernel(
         const float4* __restrict__ final_state,
@@ -421,6 +452,7 @@ __global__ void __launch_bounds__(kThreads)
         int32_t sequences,
         int32_t num_slots,
         int64_t state_vecs,
+        int64_t tokens,
         int64_t out_vecs_per_tok,
         int32_t copy_blocks) {
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
@@ -452,35 +484,122 @@ __global__ void __launch_bounds__(kThreads)
     return;
   }
 
-  // Zero output rows only for sequences with indices[seq] == 0.
-  const int32_t z_bid = bid - copy_blocks;
-  const int32_t z_blocks = static_cast<int32_t>(gridDim.x) - copy_blocks;
-  const int64_t z_stride = static_cast<int64_t>(z_blocks) * kThreads;
-  const int64_t z_start = static_cast<int64_t>(z_bid) * kThreads + tid;
-  const uint4 zvec = make_uint4(0, 0, 0, 0);
+  zero_prefill_padding(indices,
+                       cu_seqlens,
+                       output,
+                       sequences,
+                       tokens,
+                       out_vecs_per_tok,
+                       copy_blocks);
+}
+
+__global__ void __launch_bounds__(kThreads)
+    gdn_prepare_prefill_state_fp16_vec4_kernel(
+        const uint2* __restrict__ state,
+        const int32_t* __restrict__ indices,
+        const bool* __restrict__ has_initial,
+        float4* __restrict__ initial,
+        int32_t sequences,
+        int32_t num_slots,
+        int64_t state_vecs) {
+  const int64_t total_vecs = static_cast<int64_t>(sequences) * state_vecs;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * kThreads;
+  const int64_t start =
+      static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   if (sequences == 1) {
-    if (indices[0] != 0) {
-      return;
-    }
-    const int64_t begin =
-        static_cast<int64_t>(cu_seqlens[0]) * out_vecs_per_tok;
-    const int64_t end = static_cast<int64_t>(cu_seqlens[1]) * out_vecs_per_tok;
-    for (int64_t idx = begin + z_start; idx < end; idx += z_stride) {
-      output[idx] = zvec;
+    const int32_t slot = indices[0];
+    if (slot > 0 && slot < num_slots && has_initial[0]) {
+      const uint2* src = state + static_cast<int64_t>(slot) * state_vecs;
+      for (int64_t idx = start; idx < total_vecs; idx += stride) {
+        const uint2 packed = src[idx];
+        const __half2* h2 = reinterpret_cast<const __half2*>(&packed);
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        initial[idx] = make_float4(f0.x, f0.y, f1.x, f1.y);
+      }
+    } else {
+      for (int64_t idx = start; idx < total_vecs; idx += stride) {
+        initial[idx] = zero;
+      }
     }
     return;
   }
-  for (int32_t seq = 0; seq < sequences; ++seq) {
-    if (indices[seq] == 0) {
-      const int64_t begin =
-          static_cast<int64_t>(cu_seqlens[seq]) * out_vecs_per_tok;
-      const int64_t end =
-          static_cast<int64_t>(cu_seqlens[seq + 1]) * out_vecs_per_tok;
-      for (int64_t idx = begin + z_start; idx < end; idx += z_stride) {
-        output[idx] = zvec;
-      }
+  for (int64_t idx = start; idx < total_vecs; idx += stride) {
+    const int32_t seq = static_cast<int32_t>(idx / state_vecs);
+    const int64_t col = idx - static_cast<int64_t>(seq) * state_vecs;
+    const int32_t slot = indices[seq];
+    if (slot > 0 && slot < num_slots && has_initial[seq]) {
+      const uint2 packed = state[static_cast<int64_t>(slot) * state_vecs + col];
+      const __half2* h2 = reinterpret_cast<const __half2*>(&packed);
+      const float2 f0 = __half22float2(h2[0]);
+      const float2 f1 = __half22float2(h2[1]);
+      initial[idx] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    } else {
+      initial[idx] = zero;
     }
   }
+}
+
+__global__ void __launch_bounds__(kThreads)
+    gdn_finalize_prefill_state_fp16_vec4_kernel(
+        const float4* __restrict__ final_state,
+        uint2* __restrict__ state,
+        const int32_t* __restrict__ indices,
+        const int32_t* __restrict__ cu_seqlens,
+        uint4* __restrict__ output,
+        int32_t sequences,
+        int32_t num_slots,
+        int64_t state_vecs,
+        int64_t tokens,
+        int64_t out_vecs_per_tok,
+        int32_t copy_blocks) {
+  const int32_t bid = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+  if (bid < copy_blocks) {
+    const int64_t total_vecs = static_cast<int64_t>(sequences) * state_vecs;
+    const int64_t stride = static_cast<int64_t>(copy_blocks) * kThreads;
+    const int64_t start = static_cast<int64_t>(bid) * kThreads + tid;
+    if (sequences == 1) {
+      const int32_t slot = indices[0];
+      if (slot <= 0 || slot >= num_slots) {
+        return;
+      }
+      uint2* dst = state + static_cast<int64_t>(slot) * state_vecs;
+      for (int64_t idx = start; idx < total_vecs; idx += stride) {
+        const float4 v = final_state[idx];
+        uint2 packed;
+        __half2* h2 = reinterpret_cast<__half2*>(&packed);
+        h2[0] = __float22half2_rn(make_float2(v.x, v.y));
+        h2[1] = __float22half2_rn(make_float2(v.z, v.w));
+        dst[idx] = packed;
+      }
+      return;
+    }
+    for (int64_t idx = start; idx < total_vecs; idx += stride) {
+      const int32_t seq = static_cast<int32_t>(idx / state_vecs);
+      const int32_t slot = indices[seq];
+      if (slot > 0 && slot < num_slots) {
+        const int64_t col = idx - static_cast<int64_t>(seq) * state_vecs;
+        const float4 v = final_state[idx];
+        uint2 packed;
+        __half2* h2 = reinterpret_cast<__half2*>(&packed);
+        h2[0] = __float22half2_rn(make_float2(v.x, v.y));
+        h2[1] = __float22half2_rn(make_float2(v.z, v.w));
+        state[static_cast<int64_t>(slot) * state_vecs + col] = packed;
+      }
+    }
+    return;
+  }
+
+  zero_prefill_padding(indices,
+                       cu_seqlens,
+                       output,
+                       sequences,
+                       tokens,
+                       out_vecs_per_tok,
+                       copy_blocks);
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -1147,15 +1266,21 @@ void gdn_update_verify_metadata(
 torch::Tensor gdn_prepare_prefill_state(const torch::Tensor& state,
                                         const torch::Tensor& indices,
                                         const torch::Tensor& has_initial) {
+  CHECK(state.device().is_privateuseone());
+  CHECK_EQ(indices.device(), state.device());
+  CHECK_EQ(has_initial.device(), state.device());
   auto idx_c = indices.contiguous();
   auto has_c = has_initial.contiguous();
-  CHECK(state.scalar_type() == torch::kFloat32 && state.is_contiguous() &&
-        state.dim() >= 1);
+  CHECK((state.scalar_type() == torch::kFloat32 ||
+         state.scalar_type() == torch::kFloat16) &&
+        state.is_contiguous() && state.dim() >= 1);
   CHECK(idx_c.scalar_type() == torch::kInt32 && idx_c.dim() == 1);
   CHECK(has_c.scalar_type() == torch::kBool && has_c.dim() == 1);
   CHECK_EQ(idx_c.size(0), has_c.size(0));
 
   const int64_t sequences = idx_c.size(0);
+  CHECK(sequences == 0 || state.size(0) > 0)
+      << "GDN prefill requires a state slot for a nonempty batch";
   std::vector<int64_t> out_shape;
   out_shape.reserve(state.dim());
   out_shape.push_back(sequences);
@@ -1164,12 +1289,12 @@ torch::Tensor gdn_prepare_prefill_state(const torch::Tensor& state,
   }
   auto initial =
       torch::empty(out_shape, state.options().dtype(torch::kFloat32));
-  if (sequences == 0 || state.size(0) == 0 || initial.numel() == 0) {
+  if (initial.numel() == 0) {
     return initial;
   }
   const int64_t state_size = state.numel() / state.size(0);
   CHECK_EQ(state_size % 4, 0);
-  CHECK(is_16b_aligned(state) && is_16b_aligned(initial));
+  CHECK(is_16b_aligned(initial));
   const int64_t state_vecs = state_size / 4;
   const int64_t total_vecs = sequences * state_vecs;
   const int32_t blocks = static_cast<int32_t>(
@@ -1177,14 +1302,27 @@ torch::Tensor gdn_prepare_prefill_state(const torch::Tensor& state,
 
   const c10::musa::OptionalMUSAGuard device_guard(device_of(state));
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
-  gdn_prepare_prefill_state_vec4_kernel<<<blocks, kThreads, 0, stream>>>(
-      reinterpret_cast<const float4*>(state.data_ptr<float>()),
-      idx_c.data_ptr<int32_t>(),
-      has_c.data_ptr<bool>(),
-      reinterpret_cast<float4*>(initial.data_ptr<float>()),
-      static_cast<int32_t>(sequences),
-      static_cast<int32_t>(state.size(0)),
-      state_vecs);
+  if (state.scalar_type() == torch::kFloat16) {
+    CHECK_EQ(reinterpret_cast<uintptr_t>(state.data_ptr()) % 8, 0);
+    gdn_prepare_prefill_state_fp16_vec4_kernel<<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const uint2*>(state.data_ptr()),
+        idx_c.data_ptr<int32_t>(),
+        has_c.data_ptr<bool>(),
+        reinterpret_cast<float4*>(initial.data_ptr<float>()),
+        static_cast<int32_t>(sequences),
+        static_cast<int32_t>(state.size(0)),
+        state_vecs);
+  } else {
+    CHECK(is_16b_aligned(state));
+    gdn_prepare_prefill_state_vec4_kernel<<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const float4*>(state.data_ptr<float>()),
+        idx_c.data_ptr<int32_t>(),
+        has_c.data_ptr<bool>(),
+        reinterpret_cast<float4*>(initial.data_ptr<float>()),
+        static_cast<int32_t>(sequences),
+        static_cast<int32_t>(state.size(0)),
+        state_vecs);
+  }
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return initial;
 }
@@ -1194,30 +1332,37 @@ torch::Tensor gdn_finalize_prefill_state(torch::Tensor& output,
                                          torch::Tensor& state,
                                          const torch::Tensor& indices,
                                          const torch::Tensor& cu_seqlens) {
+  CHECK(state.device().is_privateuseone());
+  CHECK_EQ(output.device(), state.device());
+  CHECK_EQ(final_state.device(), state.device());
+  CHECK_EQ(indices.device(), state.device());
+  CHECK_EQ(cu_seqlens.device(), state.device());
   auto final_c = final_state.contiguous();
   auto idx_c = indices.contiguous();
   auto cu_c = cu_seqlens.contiguous();
   CHECK(output.scalar_type() == torch::kBFloat16 && output.is_contiguous() &&
         output.dim() >= 2);
   CHECK(final_c.scalar_type() == torch::kFloat32 && final_c.dim() >= 2);
-  CHECK(state.scalar_type() == torch::kFloat32 && state.is_contiguous() &&
-        state.dim() >= 2);
+  CHECK((state.scalar_type() == torch::kFloat32 ||
+         state.scalar_type() == torch::kFloat16) &&
+        state.is_contiguous() && state.dim() >= 2);
   CHECK(idx_c.scalar_type() == torch::kInt32 && idx_c.dim() == 1);
   CHECK(cu_c.scalar_type() == torch::kInt32 && cu_c.dim() == 1);
   const int64_t sequences = idx_c.size(0);
   CHECK_EQ(final_c.size(0), sequences);
   CHECK_EQ(cu_c.size(0), sequences + 1);
-  if (sequences == 0 || state.size(0) == 0) {
+  if (sequences == 0) {
     return output;
   }
+  CHECK_GT(state.size(0), 0)
+      << "GDN prefill requires a state slot for a nonempty batch";
   const int64_t state_size = state.numel() / state.size(0);
   CHECK_EQ(final_c.numel() / sequences, state_size);
   CHECK_EQ(state_size % 4, 0);
   const int64_t tokens = output.size(0);
   const int64_t out_width = tokens > 0 ? (output.numel() / tokens) : 0;
   CHECK_EQ(out_width % 8, 0);
-  CHECK(is_16b_aligned(final_c) && is_16b_aligned(state) &&
-        is_16b_aligned(output));
+  CHECK(is_16b_aligned(final_c) && is_16b_aligned(output));
 
   const int64_t state_vecs = state_size / 4;
   const int64_t total_vecs = sequences * state_vecs;
@@ -1237,20 +1382,41 @@ torch::Tensor gdn_finalize_prefill_state(torch::Tensor& output,
 
   const c10::musa::OptionalMUSAGuard device_guard(device_of(state));
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
-  gdn_finalize_prefill_state_vec4_kernel<<<copy_blocks + zero_blocks,
-                                           kThreads,
-                                           0,
-                                           stream>>>(
-      reinterpret_cast<const float4*>(final_c.data_ptr<float>()),
-      reinterpret_cast<float4*>(state.data_ptr<float>()),
-      idx_c.data_ptr<int32_t>(),
-      cu_c.data_ptr<int32_t>(),
-      reinterpret_cast<uint4*>(output.data_ptr<c10::BFloat16>()),
-      static_cast<int32_t>(sequences),
-      static_cast<int32_t>(state.size(0)),
-      state_vecs,
-      out_vecs_per_tok,
-      copy_blocks);
+  if (state.scalar_type() == torch::kFloat16) {
+    CHECK_EQ(reinterpret_cast<uintptr_t>(state.data_ptr()) % 8, 0);
+    gdn_finalize_prefill_state_fp16_vec4_kernel<<<copy_blocks + zero_blocks,
+                                                  kThreads,
+                                                  0,
+                                                  stream>>>(
+        reinterpret_cast<const float4*>(final_c.data_ptr<float>()),
+        reinterpret_cast<uint2*>(state.data_ptr()),
+        idx_c.data_ptr<int32_t>(),
+        cu_c.data_ptr<int32_t>(),
+        reinterpret_cast<uint4*>(output.data_ptr<c10::BFloat16>()),
+        static_cast<int32_t>(sequences),
+        static_cast<int32_t>(state.size(0)),
+        state_vecs,
+        tokens,
+        out_vecs_per_tok,
+        copy_blocks);
+  } else {
+    CHECK(is_16b_aligned(state));
+    gdn_finalize_prefill_state_vec4_kernel<<<copy_blocks + zero_blocks,
+                                             kThreads,
+                                             0,
+                                             stream>>>(
+        reinterpret_cast<const float4*>(final_c.data_ptr<float>()),
+        reinterpret_cast<float4*>(state.data_ptr<float>()),
+        idx_c.data_ptr<int32_t>(),
+        cu_c.data_ptr<int32_t>(),
+        reinterpret_cast<uint4*>(output.data_ptr<c10::BFloat16>()),
+        static_cast<int32_t>(sequences),
+        static_cast<int32_t>(state.size(0)),
+        state_vecs,
+        tokens,
+        out_vecs_per_tok,
+        copy_blocks);
+  }
   CHECK_EQ(musaGetLastError(), musaSuccess);
   return output;
 }

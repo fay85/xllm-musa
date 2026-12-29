@@ -150,6 +150,17 @@ std::tuple<torch::Tensor, torch::Tensor> tp_all_reduce_qwen4_hc_norm(
     int64_t world_size,
     double eps);
 
+std::tuple<torch::Tensor, torch::Tensor> qwen4_moe_combine_and_hc_norm(
+    const torch::Tensor& gemm2_sorted,
+    const torch::Tensor& sorted_positions,
+    const torch::Tensor& reduce_weight,
+    const torch::Tensor& shared_out,
+    const torch::Tensor& shared_gate_logits,
+    const torch::Tensor& streams,
+    const std::optional<torch::Tensor>& injection,
+    const torch::Tensor& norm_weight,
+    double eps);
+
 std::tuple<torch::Tensor, torch::Tensor> qwen4_hc_combine_and_norm(
     const torch::Tensor& streams,
     const torch::Tensor& block_output,
@@ -227,13 +238,23 @@ mtp_prepare_draft_step_metadata(const torch::Tensor& positions,
                                 const torch::Tensor& lengths,
                                 int64_t page_size);
 
+torch::Tensor vision_qkv_rotary(const torch::Tensor& qkv,
+                                const torch::Tensor& cos_table,
+                                const torch::Tensor& sin_table);
+
 void gdn_copy_state_rows(torch::Tensor& state,
                          const torch::Tensor& read,
                          const torch::Tensor& write,
                          const torch::Tensor& valid);
 
+// BF16 merged columns: [gate | up | 256 router scores | shared gate].
+// With a separate FP32 router [rows, 256], omit the router scores in merged.
+// Both layouts allow trailing padding to a multiple of eight columns.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-qwen4_moe_split_and_topk(const torch::Tensor& merged, int64_t shared_inter);
+qwen4_moe_split_and_topk(
+    const torch::Tensor& merged,
+    int64_t shared_inter,
+    const std::optional<torch::Tensor>& router = std::nullopt);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> qwen4_moe_split_prefill(
     const torch::Tensor& merged,
