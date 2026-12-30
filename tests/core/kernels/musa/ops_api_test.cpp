@@ -5128,5 +5128,21 @@ TEST(MusaOpsApiTest, Dsv41Rows129To144Cap256Boundary) {
   }
 }
 
+TEST(MusaOpsApiTest, GatherRowsByPtr) {
+  auto dev = torch::Device(torch::kPrivateUse1, 0);
+  auto src = torch::randn(
+      {4, 64}, torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
+  int64_t rb = 64 * 2;
+  auto b = reinterpret_cast<int64_t>(src.data_ptr());
+  auto ptrs = torch::tensor({b + 3 * rb, b, b + 2 * rb},
+                            torch::TensorOptions().dtype(torch::kInt64))
+                  .to(dev);
+  auto out = torch::empty({3, 64}, src.options());
+  ASSERT_TRUE(gather_rows_by_ptr(ptrs, out, rb));
+  EXPECT_TRUE(torch::equal(out[0], src[3]) && torch::equal(out[1], src[0]) &&
+              torch::equal(out[2], src[2]));
+  EXPECT_THROW(gather_rows_by_ptr(ptrs, out, rb + 1), c10::Error);
+}
+
 }  // namespace
 }  // namespace xllm::kernel

@@ -16,10 +16,12 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -226,6 +228,13 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // get_embedding_placeholder_size() falls back to it for the placeholder width
   // when impl_ is unavailable.
   int32_t embedding_size_ = 0;
+
+#if defined(USE_MUSA)
+  using DraftArangeKey =
+      std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
+  std::map<DraftArangeKey, std::pair<torch::Tensor, torch::Tensor>>
+      draft_arange_cache_;
+#endif
 
 #if defined(USE_NPU)
   torch::Tensor graph_token_ids_;

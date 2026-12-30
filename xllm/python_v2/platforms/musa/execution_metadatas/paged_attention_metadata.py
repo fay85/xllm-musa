@@ -158,18 +158,29 @@ class PagedAttentionMetadataBuilder:
         heads = int(config.get("n_kv_heads", config.get("num_key_value_heads", 0)))
         query_heads = int(config.get("n_heads", config.get("num_attention_heads", 0)))
         dim = int(config.get("head_dim", int(config.get("hidden_size", 0)) // max(query_heads, 1)))
-        if tp <= 0 or heads <= 0 or dim <= 0 or (heads >= tp and heads % tp) or (heads < tp and tp % heads):
+        if (
+            tp <= 0
+            or heads <= 0
+            or dim <= 0
+            or query_heads < 0
+            or (heads >= tp and heads % tp)
+            or (heads < tp and tp % heads)
+        ):
+            raise ValueError("Invalid MUSA paged attention head geometry")
+        sharded_kv = max(1, heads // tp)
+        sharded_q = max(1, query_heads // tp) if query_heads > 0 else 0
+        if query_heads > 0 and ((query_heads >= tp and query_heads % tp) or sharded_q % sharded_kv != 0):
             raise ValueError("Invalid MUSA paged attention head geometry")
         maximum = int(config.get("max_model_len", config.get("max_position_embeddings", 262144)))
         if maximum <= 0:
             raise ValueError("max_model_len must be positive")
         return cls(
             ids,
-            max(1, heads // tp),
+            sharded_kv,
             dim,
             maximum,
             query_width=int(config.get("query_width", 1)),
-            num_heads=max(1, query_heads // tp) if query_heads > 0 else 0,
+            num_heads=sharded_q,
         )
 
     def bind_kv_caches(self, caches: Sequence[object]) -> None:
@@ -392,6 +403,12 @@ class PagedAttentionMetadataBuilder:
             if graph_scheduler is not None and device.type == "musa"
             else None
         )
+        if graph_scheduler_updater is not None and width == 1 and self._kv_dtype != torch.float8_e4m3fn:
+            single_sched = self._build_graph_scheduler(
+                kv_seq_lens, cu_seqlens, max_seq_len=min(SINGLE_SPLIT_DECODE_MAX_LEN, self._max_model_len)
+            )
+            if single_sched is None or graph_scheduler is None or single_sched.shape != graph_scheduler.shape:
+                graph_scheduler_updater = None
         draft_step_lengths, draft_step_schedulers = self._allocate_draft_step_schedulers(
             input_batch, graph_scheduler, cu_seqlens
         )

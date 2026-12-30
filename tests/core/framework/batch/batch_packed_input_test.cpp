@@ -613,9 +613,11 @@ TEST(MusaPinnedStagingTest, SameThreadCrossDeviceWrapAround) {
     torch::Tensor out64, out32, h1, h2;
     ASSERT_TRUE(
         musa_pinned_staging::try_stage_int64_vector({i, i + 100}, opts, out64));
+    EXPECT_EQ(out64.device(), dev);
     EXPECT_EQ(out64.to(torch::kCPU)[1].item<int64_t>(), i + 100);
     ASSERT_TRUE(musa_pinned_staging::try_stage_int32_vector(
         {i, i + 200}, opts.dtype(torch::kInt), out32));
+    EXPECT_EQ(out32.device(), dev);
     EXPECT_EQ(out32.to(torch::kCPU)[1].item<int32_t>(), i + 200);
     auto d1 = torch::empty({2}, opts.dtype(torch::kInt));
     auto d2 = torch::empty({2}, opts.dtype(torch::kInt));
@@ -632,6 +634,7 @@ TEST(MusaPinnedStagingTest, SameThreadCrossDeviceWrapAround) {
     EXPECT_EQ(shared_ring.slots[slot_idx].device_index, dev.index());
     impl->synchronizeStream(impl->getStream(dev));
   }
+  musa_pinned_staging::clear_thread_local_pin_rings();
 }
 #endif
 

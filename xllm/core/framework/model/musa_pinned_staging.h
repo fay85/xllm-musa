@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #if defined(USE_MUSA)
+#include <c10/core/DeviceGuard.h>
 #include <c10/core/Event.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #endif
@@ -74,7 +75,36 @@ struct DevicePinRings final {
   PinRing<kSlots>& for_device(const c10::Device& device) {
     return by_device[resolve_musa_device_index(device)];
   }
+
+  void clear() { by_device.clear(); }
 };
+
+inline DevicePinRings<8>& packed_int32_pair_rings() {
+  static thread_local DevicePinRings<8> rings;
+  return rings;
+}
+
+inline DevicePinRings<8>& int64_vector_rings() {
+  static thread_local DevicePinRings<8> rings;
+  return rings;
+}
+
+inline DevicePinRings<8>& int32_vector_rings() {
+  static thread_local DevicePinRings<8> rings;
+  return rings;
+}
+
+inline DevicePinRings<8>& attention_entries_rings() {
+  static thread_local DevicePinRings<8> rings;
+  return rings;
+}
+
+inline void clear_thread_local_pin_rings() {
+  packed_int32_pair_rings().clear();
+  int64_vector_rings().clear();
+  int32_vector_rings().clear();
+  attention_entries_rings().clear();
+}
 
 template <size_t kSlots>
 inline void acquire_pin_slot(PinRing<kSlots>& ring,
@@ -87,8 +117,16 @@ inline void acquire_pin_slot(PinRing<kSlots>& ring,
   for (size_t attempt = 0; attempt < kSlots; ++attempt) {
     const size_t idx = (ring.next + attempt) % kSlots;
     auto& slot = ring.slots[idx];
-    if (!slot.in_flight || !slot.dma_done.has_value() ||
-        slot.dma_done->query()) {
+    bool ready = !slot.in_flight || !slot.dma_done.has_value();
+    if (!ready) {
+      std::optional<c10::OptionalDeviceGuard> query_guard;
+      if (slot.device_index >= 0) {
+        query_guard.emplace(
+            c10::Device(c10::DeviceType::PrivateUse1, slot.device_index));
+      }
+      ready = slot.dma_done->query();
+    }
+    if (ready) {
       slot.in_flight = false;
       if (slot.dma_done.has_value() && slot.device_index != target_idx) {
         slot.dma_done.reset();
@@ -125,6 +163,8 @@ inline void mark_pin_slot_in_flight(PinRing<kSlots>& ring,
     return;
   }
   const c10::DeviceIndex target_idx = resolve_musa_device_index(device);
+  const c10::Device guarded_dev(c10::DeviceType::PrivateUse1, target_idx);
+  c10::OptionalDeviceGuard device_guard(guarded_dev);
   auto& slot = ring.slots[static_cast<size_t>(slot_idx)];
   if (!slot.dma_done.has_value() || slot.device_index != target_idx) {
     slot.dma_done.emplace(c10::DeviceType::PrivateUse1);
@@ -132,7 +172,7 @@ inline void mark_pin_slot_in_flight(PinRing<kSlots>& ring,
   }
   const auto* impl =
       c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1);
-  slot.dma_done->record(impl->getStream(device));
+  slot.dma_done->record(impl->getStream(guarded_dev));
   slot.in_flight = true;
 }
 #endif
@@ -165,8 +205,10 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
     return false;
   }
   const torch::Device target_device = first_device_inout.device();
-  static thread_local DevicePinRings<8> rings;
-  auto& ring = rings.for_device(target_device);
+  const c10::Device guarded_dev(c10::DeviceType::PrivateUse1,
+                                resolve_musa_device_index(target_device));
+  c10::OptionalDeviceGuard device_guard(guarded_dev);
+  auto& ring = packed_int32_pair_rings().for_device(guarded_dev);
   torch::Tensor pin;
   int slot_idx = -1;
   acquire_pin_slot(ring,
@@ -235,17 +277,20 @@ inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
       static_cast<int64_t>(kMaxElements * sizeof(int64_t));
   const int64_t count = static_cast<int64_t>(values.size());
   const int64_t bytes = count * static_cast<int64_t>(sizeof(int64_t));
-  static thread_local DevicePinRings<8> rings;
-  auto& ring = rings.for_device(options.device());
+  const c10::Device guarded_dev(c10::DeviceType::PrivateUse1,
+                                resolve_musa_device_index(options.device()));
+  c10::OptionalDeviceGuard device_guard(guarded_dev);
+  auto& ring = int64_vector_rings().for_device(guarded_dev);
   torch::Tensor pin;
   int slot_idx = -1;
-  acquire_pin_slot(ring, options.device(), max_bytes, bytes, pin, slot_idx);
+  acquire_pin_slot(ring, guarded_dev, max_bytes, bytes, pin, slot_idx);
   std::memcpy(
       pin.data_ptr<uint8_t>(), values.data(), static_cast<size_t>(bytes));
   torch::Tensor dev_bytes =
       pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
-          .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
-  mark_pin_slot_in_flight(ring, slot_idx, options.device());
+          .to(options.device(guarded_dev).dtype(torch::kUInt8),
+              /*non_blocking=*/true);
+  mark_pin_slot_in_flight(ring, slot_idx, guarded_dev);
   device_out = get_tensor_from_blob(
       {count}, torch::kLong, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
   return true;
@@ -276,11 +321,13 @@ inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
   const int64_t count = static_cast<int64_t>(values.size());
   const int64_t bytes =
       count * static_cast<int64_t>(is_i64 ? sizeof(int64_t) : sizeof(int32_t));
-  static thread_local DevicePinRings<8> rings;
-  auto& ring = rings.for_device(options.device());
+  const c10::Device guarded_dev(c10::DeviceType::PrivateUse1,
+                                resolve_musa_device_index(options.device()));
+  c10::OptionalDeviceGuard device_guard(guarded_dev);
+  auto& ring = int32_vector_rings().for_device(guarded_dev);
   torch::Tensor pin;
   int slot_idx = -1;
-  acquire_pin_slot(ring, options.device(), max_bytes, bytes, pin, slot_idx);
+  acquire_pin_slot(ring, guarded_dev, max_bytes, bytes, pin, slot_idx);
   uint8_t* host_base = pin.data_ptr<uint8_t>();
   if (is_i64) {
     int64_t* dst = reinterpret_cast<int64_t*>(host_base);
@@ -289,16 +336,18 @@ inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
     }
     torch::Tensor dev_bytes =
         pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
-            .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
-    mark_pin_slot_in_flight(ring, slot_idx, options.device());
+            .to(options.device(guarded_dev).dtype(torch::kUInt8),
+                /*non_blocking=*/true);
+    mark_pin_slot_in_flight(ring, slot_idx, guarded_dev);
     device_out = get_tensor_from_blob(
         {count}, torch::kLong, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
   } else {
     std::memcpy(host_base, values.data(), static_cast<size_t>(bytes));
     torch::Tensor dev_bytes =
         pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
-            .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
-    mark_pin_slot_in_flight(ring, slot_idx, options.device());
+            .to(options.device(guarded_dev).dtype(torch::kUInt8),
+                /*non_blocking=*/true);
+    mark_pin_slot_in_flight(ring, slot_idx, guarded_dev);
     device_out = get_tensor_from_blob(
         {count}, torch::kInt, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
   }
@@ -332,8 +381,10 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
     }
   }
   detach_if_shared();
-  static thread_local DevicePinRings<8> pin_rings;
-  auto& pin_ring = pin_rings.for_device(target_device);
+  const c10::Device guarded_dev(c10::DeviceType::PrivateUse1,
+                                resolve_musa_device_index(target_device));
+  c10::OptionalDeviceGuard device_guard(guarded_dev);
+  auto& pin_ring = attention_entries_rings().for_device(guarded_dev);
   torch::Tensor pin;
   int slot_idx = -1;
   acquire_pin_slot(pin_ring,

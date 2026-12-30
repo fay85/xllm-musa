@@ -599,7 +599,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         sp.frequency_penalties.defined() || sp.presence_penalties.defined() ||
         sp.repetition_penalties.defined() || sp.filter_mask.defined() ||
         sp.filter_bitmask.defined() || !selected_idxes.defined() ||
-        selected_idxes.numel() <= 0 || selected_idxes.numel() != num_rows) {
+        selected_idxes.dim() != 1 || selected_idxes.numel() <= 0 ||
+        selected_idxes.numel() != num_rows ||
+        !input.input_params.meta.selected_token_idxes_is_identity ||
+        !selected_idxes.is_same(input.sampling_params.selected_token_idxes)) {
       return false;
     }
     const bool sample_idxes_ok =
@@ -739,8 +742,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         !sampling_params.frequency_penalties.defined() &&
         !sampling_params.presence_penalties.defined() &&
         !sampling_params.repetition_penalties.defined();
+    bool used_precomputed_greedy = false;
     const bool precomputed_greedy_ready =
         model_output.precomputed_greedy_tokens.defined() &&
+        model_output.precomputed_greedy_tokens.dim() == 1 &&
         is_verify_or_decode_step && has_aux_hidden_states &&
         lm_head_selected_token_idxes.numel() ==
             model_output.precomputed_greedy_tokens.size(0) &&
@@ -749,6 +754,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     if (can_zero_ag_greedy) {
       if (precomputed_greedy_ready) {
         fast_greedy_next_tokens = model_output.precomputed_greedy_tokens;
+        used_precomputed_greedy = true;
       } else {
         fast_greedy_next_tokens =
             model_->greedy_tokens(model_output.hidden_states,
@@ -761,6 +767,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
 #if defined(USE_MUSA)
         if (precomputed_greedy_ready) {
           fast_greedy_next_tokens = model_output.precomputed_greedy_tokens;
+          used_precomputed_greedy = true;
         }
 #endif
         if (!fast_greedy_next_tokens.defined()) {
@@ -829,9 +836,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
             model_output.aux_hidden_states, lm_head_selected_token_idxes);
       } else if (has_aux_hidden_states && !is_target_prefill) {
         const bool zero_copy_aux_ready =
-            (fast_greedy_next_tokens.defined() &&
-             model_output.precomputed_greedy_tokens.defined()) ||
-            fast_topk_next_tokens.defined();
+            used_precomputed_greedy || fast_topk_next_tokens.defined();
         if (zero_copy_aux_ready && is_verify_or_decode_step &&
             lm_head_selected_token_idxes.numel() ==
                 model_output.aux_hidden_states.size(0)) {

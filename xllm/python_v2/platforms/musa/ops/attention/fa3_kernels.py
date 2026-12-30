@@ -374,6 +374,17 @@ def make_fa3_scheduler_updater(
 ) -> Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None] | None:
     """Build a cached closure writing FA3 scheduler metadata in place, or None if unsupported."""
     del page_size
+    if (
+        batch_size <= 0
+        or max_seqlen_q <= 0
+        or max_seqlen_k <= 0
+        or num_heads_q <= 0
+        or num_heads_kv <= 0
+        or num_heads_q % num_heads_kv != 0
+        or headdim <= 0
+        or headdim_v <= 0
+    ):
+        raise ValueError("Invalid FA3 scheduler geometry")
     if window_size is not None:
         return None
     try:
@@ -451,9 +462,15 @@ def make_fa3_scheduler_updater(
     ) -> None:
         if skip_kernel_launch_if_dry_run():
             return
-        seqused_k = kv_seq_lens if kv_seq_lens.is_contiguous() else kv_seq_lens.contiguous()
+        if not kv_seq_lens.is_contiguous() or not out_scheduler.is_contiguous():
+            raise ValueError("FA3 in-place scheduler updater requires contiguous tensors")
+        if kv_seq_lens.numel() != batch_size:
+            raise ValueError("FA3 in-place scheduler updater batch_size mismatch")
         eff_max_k = max_seqlen_k if max_seqlen_k_override is None else max_seqlen_k_override
+        if eff_max_k <= 0 or eff_max_k > max_seqlen_k:
+            raise ValueError("FA3 in-place scheduler updater max_seqlen_k_override out of range")
         eff_splits = num_splits if num_splits_override is None else num_splits_override
+        seqused_k = kv_seq_lens
         fmha_metadata_impl(
             batch_size,
             num_heads_q,

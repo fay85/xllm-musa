@@ -4928,19 +4928,6 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
         pa._build_graph_scheduler = lambda *_a, **_k: None  # type: ignore[method-assign]
         return pa
 
-    # 1. gather_rows_by_ptr
-    ph = torch.randn((1, 256), device=d, dtype=torch.bfloat16)
-    srcs = [torch.randn((k, 256), device=d, dtype=torch.bfloat16) for k in (1, 3, 2, 4)]
-    refs = [r for s in srcs for r in [ph[0]] * (4 - s.shape[0]) + list(s)]
-    ptrs = [
-        x
-        for s in srcs
-        for x in [ph.data_ptr()] * (4 - s.shape[0]) + [s.data_ptr() + j * 512 for j in range(s.shape[0])]
-    ]
-    got = torch.empty((len(ptrs), 256), device=d, dtype=torch.bfloat16)
-    torch.ops.xllm_ops.musa_gather_rows_by_ptr(t(ptrs, torch.int64), got, 512)
-    assert torch.equal(got, torch.stack(refs))
-
     # 2. Multi-CTA fused decode metadata update (2D mRoPE + MTP + GDN + tail clear)
     cap, act, w, ct, at = 8, 3, 4, 32, 12
     si, sp, sb = ar(10, 10 + at), ar(3 * at, dt=torch.int64).view(3, at), (ar(act * 4) + 1).view(act, 4)
@@ -4952,24 +4939,12 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
     a_ += [sl, dl, gr, gw, ga, w, e(cap), ow, oi, ocr, oc6, oa6, oc3, ocw]
     op(*a_)
     torch.musa.synchronize()
-    assert (
-        torch.equal(di_[:at], si)
-        and torch.all(di_[at:] == 0)
-        and torch.equal(dp[:, :at], sp)
-        and torch.all(dp[:, at:] == 0)
-    )
-    assert (
-        torch.equal(db[:act, :4], sb)
-        and torch.all(db[act:] == 0)
-        and torch.equal(ds[:at], ss)
-        and torch.all(ds[at:] == -1)
-    )
-    assert (
-        torch.equal(dk[:act], sk)
-        and torch.all(dk[act:] == w)
-        and dl[:act].tolist() == [3, 7, 11]
-        and torch.all(dl[act:] == -1)
-    )
+    assert torch.equal(di_[:at], si) and torch.all(di_[at:] == 0)
+    assert torch.equal(dp[:, :at], sp) and torch.all(dp[:, at:] == 0)
+    assert torch.equal(db[:act, :4], sb) and torch.all(db[act:] == 0)
+    assert torch.equal(ds[:at], ss) and torch.all(ds[at:] == -1)
+    assert torch.equal(dk[:act], sk) and torch.all(dk[act:] == w)
+    assert dl[:act].tolist() == [3, 7, 11] and torch.all(dl[act:] == -1)
     assert oi[:act].tolist() == [False, True, True] and ocr[:act].tolist() == [0, 2 * w + 2, -1]
     assert oc3[:act].tolist() == [1, 2, -1] and oa6[:act].tolist() == [1, 3, 4]
 
@@ -4983,6 +4958,7 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
         ("dst_gdn_ckpt_write", 25, z((2, 3))),
         ("dst_gdn_ckpt_write", 25, z(7)),
     ]
+    cases += [("narrowing", 0, z(4, torch.int64)), ("overlapping", 0, base[5][:4])]
     for msg, k, v in cases:
         a = base + (gdn if k >= 12 else [])
         a[k] = v
@@ -5003,6 +4979,8 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
         gg.replay()
     st.synchronize()
     assert torch.equal(out_s, fa3.get_fa3_scheduler_metadata(kv_seq_lens=kv, **fkw))
+    with pytest.raises(ValueError, match="contiguous"):
+        upd(z((16, 2))[:, 0], out_s, None, None)
 
     # 5. MTP draft critical-length & sampling checks (builder + MusaGraphRunner)
     kc = z((8, 16, 1, 16), torch.bfloat16)

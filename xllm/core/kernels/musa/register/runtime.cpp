@@ -38,16 +38,11 @@ void register_runtime_schemas(torch::Library& m) {
       "Tensor(l!)? dst_gdn_conv_acc_i64=None, "
       "Tensor(m!)? dst_gdn_conv_i32=None, "
       "Tensor(n!)? dst_gdn_ckpt_write=None) -> ()");
-  m.def(
-      "musa_gather_rows_by_ptr(Tensor row_ptrs, Tensor(a!) out, "
-      "int row_bytes) -> ()");
 }
 
 void register_runtime_musa(torch::Library& m) {
   m.impl("musa_update_decode_graph_metadata",
          TORCH_FN(xllm::kernel::musa::musa_update_decode_graph_metadata));
-  m.impl("musa_gather_rows_by_ptr",
-         TORCH_FN(xllm::kernel::musa::musa_gather_rows_by_ptr));
 }
 
 }  // namespace xllm

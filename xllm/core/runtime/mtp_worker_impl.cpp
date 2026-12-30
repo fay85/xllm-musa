@@ -2090,6 +2090,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   validate_input.skip_sampling_for_logits_only = true;
   validate_input.runtime_.metadata_ready_event.reset();
   validate_input.runtime_.device_tensors_ready = false;
+  validate_input.input_params.meta.selected_token_idxes_is_identity = false;
   auto& input_params = validate_input.input_params;
   input_params.embedding.input_embedding = torch::Tensor();
   const auto token_options = validate_input.token_ids.options();
@@ -2134,6 +2135,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     }
     sampling.selected_token_idxes = mtp_validate_greedy_indices_;
     sampling.sample_idxes = mtp_validate_greedy_indices_;
+    input_params.meta.selected_token_idxes_is_identity = true;
 #endif
   } else {
     prepare_verify_sampling(validate_input);
@@ -2607,6 +2609,13 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
                                          placeholder.options());
         if (xllm::kernel::gather_rows_by_ptr(
                 row_ptrs_dev, out, gather_row_bytes)) {
+          const c10::Stream gather_stream =
+              c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1)
+                  ->getStream(device_.unwrap());
+          placeholder.record_stream(gather_stream);
+          for (const auto& emb : embeddings) {
+            emb.record_stream(gather_stream);
+          }
           input_params.embedding.input_embedding = std::move(out);
           gathered_fused = true;
         }
@@ -2631,21 +2640,24 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
                                : torch::dtype(torch::kInt).device(device_);
 #if defined(USE_MUSA)
   if (graph && device_.unwrap().type() == torch::kPrivateUse1) {
-    using ArangeKey = std::tuple<int32_t, int32_t, int32_t, int32_t>;
-    static thread_local std::map<ArangeKey,
-                                 std::pair<torch::Tensor, torch::Tensor>>
-        arange_cache;
-    const ArangeKey key{
-        static_cast<int32_t>(device_.index()),
+    constexpr size_t kMaxDraftArangeCacheEntries = 64;
+    const auto idx_dev = idx_options.device();
+    const DraftArangeKey key{
+        static_cast<int32_t>(idx_dev.type()),
+        static_cast<int32_t>(idx_dev.has_index() ? idx_dev.index()
+                                                 : device_.index()),
         num_sequences,
         prefix_width,
         static_cast<int32_t>(c10::typeMetaToScalarType(idx_options.dtype()))};
-    auto it = arange_cache.find(key);
-    if (it == arange_cache.end()) {
+    auto it = draft_arange_cache_.find(key);
+    if (it == draft_arange_cache_.end()) {
+      if (draft_arange_cache_.size() >= kMaxDraftArangeCacheEntries) {
+        draft_arange_cache_.clear();
+      }
       auto sel_t = torch::arange(
           prefix_width - 1, num_query_tokens, prefix_width, idx_options);
       auto smp_t = torch::arange(num_sequences, idx_options);
-      it = arange_cache.emplace(key, std::make_pair(sel_t, smp_t)).first;
+      it = draft_arange_cache_.emplace(key, std::make_pair(sel_t, smp_t)).first;
     }
     sampling.selected_token_idxes = it->second.first;
     if (!sampling.sample_idxes.defined()) {

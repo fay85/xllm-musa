@@ -22,12 +22,42 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
+#include <vector>
 
+#include "core/kernels/musa/musa_device_error.cuh"
 #include "core/kernels/musa/musa_ops_api.h"
 
 namespace xllm::kernel::musa {
 namespace {
 constexpr int32_t kThreads = 256;
+
+bool tensors_overlap(const torch::Tensor& a, const torch::Tensor& b) {
+  const int64_t a_elems = a.numel();
+  const int64_t b_elems = b.numel();
+  if (a_elems <= 0 || b_elems <= 0) {
+    return false;
+  }
+  const auto a_start = reinterpret_cast<uintptr_t>(a.data_ptr());
+  const auto b_start = reinterpret_cast<uintptr_t>(b.data_ptr());
+  const auto a_bytes = static_cast<uintptr_t>(a_elems) *
+                       static_cast<uintptr_t>(a.element_size());
+  const auto b_bytes = static_cast<uintptr_t>(b_elems) *
+                       static_cast<uintptr_t>(b.element_size());
+  const uintptr_t a_end = a_start + a_bytes;
+  const uintptr_t b_end = b_start + b_bytes;
+  return a_start < b_end && b_start < a_end;
+}
+
+int64_t get_musa_max_grid_x(c10::DeviceIndex dev_idx) {
+  int max_grid_x = 0;
+  TORCH_CHECK(
+      musaDeviceGetAttribute(&max_grid_x, musaDevAttrMaxGridDimX, dev_idx) ==
+              musaSuccess &&
+          max_grid_x > 0,
+      "failed to query musaDevAttrMaxGridDimX");
+  return static_cast<int64_t>(max_grid_x);
+}
 }  // namespace
 
 namespace {
@@ -133,7 +163,9 @@ __global__ void __launch_bounds__(kThreads)
         const int32_t raw_acc = valid ? src_gdn_accepted[req] : 1;
         const int32_t acc =
             raw_acc < 1 ? 1 : (raw_acc > gdn_width ? gdn_width : raw_acc);
-        const int32_t ckpt = read > 0 ? read * gdn_width + (acc - 1) : 0;
+        const int64_t ckpt_64 =
+            read > 0 ? static_cast<int64_t>(read) * gdn_width + (acc - 1) : 0;
+        const int32_t ckpt = static_cast<int32_t>(ckpt_64);
         const int32_t conv_slot = write > 0 ? write : -1;
         if (dst_gdn_read != nullptr) {
           dst_gdn_read[req] = read;
@@ -150,7 +182,9 @@ __global__ void __launch_bounds__(kThreads)
           const int64_t base = static_cast<int64_t>(req) * gdn_width;
           for (int32_t j = 0; j < gdn_width; ++j) {
             dst_gdn_ckpt_write[base + j] =
-                write > 0 ? (write * gdn_width + j) : -1;
+                write > 0 ? static_cast<int32_t>(
+                                static_cast<int64_t>(write) * gdn_width + j)
+                          : -1;
           }
         }
       }
@@ -261,6 +295,10 @@ void musa_update_decode_graph_metadata(
   TORCH_CHECK(
       is_int32_or_int64(src_input_ids) && is_int32_or_int64(dst_input_ids),
       "musa_update_decode_graph_metadata: input_ids must be int32/64");
+  TORCH_CHECK(!(src_input_ids.scalar_type() == torch::kInt64 &&
+                dst_input_ids.scalar_type() == torch::kInt32),
+              "musa_update_decode_graph_metadata: refusing int64->int32 "
+              "narrowing for input_ids");
   TORCH_CHECK(src_positions.dim() == dst_positions.dim() &&
                   (src_positions.dim() == 1 || src_positions.dim() == 2),
               "musa_update_decode_graph_metadata: positions must be 1D or 2D "
@@ -268,6 +306,10 @@ void musa_update_decode_graph_metadata(
   TORCH_CHECK(
       is_int32_or_int64(src_positions) && is_int32_or_int64(dst_positions),
       "musa_update_decode_graph_metadata: positions must be int32/64");
+  TORCH_CHECK(!(src_positions.scalar_type() == torch::kInt64 &&
+                dst_positions.scalar_type() == torch::kInt32),
+              "musa_update_decode_graph_metadata: refusing int64->int32 "
+              "narrowing for positions");
   TORCH_CHECK(
       src_block_table.dim() == 2 && dst_block_table.dim() == 2 &&
           src_block_table.scalar_type() == torch::kInt32 &&
@@ -284,9 +326,8 @@ void musa_update_decode_graph_metadata(
           dst_kv_seq_lens.scalar_type() == torch::kInt32,
       "musa_update_decode_graph_metadata: kv_seq_lens must be 1D int32");
 
-  const int32_t pos_rows = src_positions.dim() == 2
-                               ? static_cast<int32_t>(src_positions.size(0))
-                               : 1;
+  const int64_t pos_rows_64 =
+      src_positions.dim() == 2 ? src_positions.size(0) : 1;
   if (src_positions.dim() == 2) {
     TORCH_CHECK(src_positions.size(0) == dst_positions.size(0),
                 "musa_update_decode_graph_metadata: 2D positions row mismatch");
@@ -296,6 +337,16 @@ void musa_update_decode_graph_metadata(
   TORCH_CHECK(active_tokens_64 >= 0 && active_tokens_64 <= cap_tokens_64 &&
                   cap_tokens_64 <= std::numeric_limits<int32_t>::max(),
               "musa_update_decode_graph_metadata: invalid token capacities");
+  TORCH_CHECK(
+      pos_rows_64 > 0 && pos_rows_64 <= std::numeric_limits<int32_t>::max() &&
+          (cap_tokens_64 == 0 ||
+           pos_rows_64 <= std::numeric_limits<int32_t>::max() / cap_tokens_64),
+      "musa_update_decode_graph_metadata: pos_rows * cap_tokens "
+      "overflow");
+  TORCH_CHECK(
+      query_width >= 0 && query_width <= std::numeric_limits<int32_t>::max(),
+      "musa_update_decode_graph_metadata: query_width out of range");
+  const int32_t pos_rows = static_cast<int32_t>(pos_rows_64);
   const int32_t active_tokens = static_cast<int32_t>(active_tokens_64);
   const int32_t cap_tokens = static_cast<int32_t>(cap_tokens_64);
   TORCH_CHECK(src_positions.size(-1) == active_tokens &&
@@ -439,11 +490,26 @@ void musa_update_decode_graph_metadata(
     gdn_ckpt_r_dst = dst_gdn_ckpt_read->data_ptr<int32_t>();
     gdn_conv_i64_dst = dst_gdn_conv_i64->data_ptr<int64_t>();
     gdn_conv_acc_dst = dst_gdn_conv_acc_i64->data_ptr<int64_t>();
+    TORCH_CHECK(
+        gdn_cap_64 == 0 ||
+            gdn_width <= std::numeric_limits<int64_t>::max() / gdn_cap_64,
+        "musa_update_decode_graph_metadata: gdn_cap * gdn_width "
+        "overflow");
     if (is_defined_opt(dst_gdn_read)) {
       check_gdn_1d(*dst_gdn_read, torch::kInt32, "dst_gdn_read");
       TORCH_CHECK(dst_gdn_read->size(0) >= gdn_cap_64,
                   "musa_update_decode_graph_metadata: dst_gdn_read too small");
-      gdn_r_dst = dst_gdn_read->data_ptr<int32_t>();
+      if (dst_gdn_read->data_ptr() == dst_gdn_write->data_ptr()) {
+        TORCH_CHECK(src_gdn_read->data_ptr() == src_gdn_write->data_ptr(),
+                    "musa_update_decode_graph_metadata: shared dst_gdn_read/"
+                    "write requires matching src_gdn_read/write");
+        gdn_r_dst = nullptr;
+      } else {
+        TORCH_CHECK(!tensors_overlap(*dst_gdn_read, *dst_gdn_write),
+                    "musa_update_decode_graph_metadata: dst_gdn_read overlaps "
+                    "dst_gdn_write");
+        gdn_r_dst = dst_gdn_read->data_ptr<int32_t>();
+      }
     }
     if (is_defined_opt(dst_gdn_conv_i32)) {
       check_gdn_1d(*dst_gdn_conv_i32, torch::kInt32, "dst_gdn_conv_i32");
@@ -470,9 +536,71 @@ void musa_update_decode_graph_metadata(
     }
   }
 
+  // Enforce __restrict__ non-aliasing across all source/destination buffers.
+  std::vector<std::pair<const char*, const torch::Tensor*>> srcs = {
+      {"src_input_ids", &src_input_ids},
+      {"src_positions", &src_positions},
+      {"src_block_table", &src_block_table},
+      {"src_slot_mapping", &src_slot_mapping},
+      {"src_kv_seq_lens", &src_kv_seq_lens},
+  };
+  std::vector<std::pair<const char*, const torch::Tensor*>> dsts = {
+      {"dst_input_ids", &dst_input_ids},
+      {"dst_positions", &dst_positions},
+      {"dst_block_table", &dst_block_table},
+      {"dst_slot_mapping", &dst_slot_mapping},
+      {"dst_kv_seq_lens", &dst_kv_seq_lens},
+  };
+  if (has_src_sel) {
+    srcs.emplace_back("src_selected_rows", &(*src_selected_rows));
+    dsts.emplace_back("dst_selected_rows", &(*dst_selected_rows));
+  }
+  if (any_gdn) {
+    srcs.emplace_back("src_gdn_read", &(*src_gdn_read));
+    srcs.emplace_back("src_gdn_write", &(*src_gdn_write));
+    srcs.emplace_back("src_gdn_accepted", &(*src_gdn_accepted));
+    if (gdn_r_dst != nullptr) {
+      dsts.emplace_back("dst_gdn_read", &(*dst_gdn_read));
+    }
+    dsts.emplace_back("dst_gdn_write", &(*dst_gdn_write));
+    dsts.emplace_back("dst_gdn_has_init", &(*dst_gdn_has_init));
+    dsts.emplace_back("dst_gdn_ckpt_read", &(*dst_gdn_ckpt_read));
+    dsts.emplace_back("dst_gdn_conv_i64", &(*dst_gdn_conv_i64));
+    dsts.emplace_back("dst_gdn_conv_acc_i64", &(*dst_gdn_conv_acc_i64));
+    if (gdn_conv_i32_dst != nullptr) {
+      dsts.emplace_back("dst_gdn_conv_i32", &(*dst_gdn_conv_i32));
+    }
+    if (gdn_ckpt_w_dst != nullptr) {
+      dsts.emplace_back("dst_gdn_ckpt_write", &(*dst_gdn_ckpt_write));
+    }
+  }
+  for (size_t i = 0; i < dsts.size(); ++i) {
+    for (size_t j = i + 1; j < dsts.size(); ++j) {
+      TORCH_CHECK(!tensors_overlap(*dsts[i].second, *dsts[j].second),
+                  "musa_update_decode_graph_metadata: overlapping destination "
+                  "buffers ",
+                  dsts[i].first,
+                  " and ",
+                  dsts[j].first);
+    }
+    for (size_t s = 0; s < srcs.size(); ++s) {
+      TORCH_CHECK(!tensors_overlap(*srcs[s].second, *dsts[i].second),
+                  "musa_update_decode_graph_metadata: overlapping src/dst "
+                  "buffers ",
+                  srcs[s].first,
+                  " and ",
+                  dsts[i].first);
+    }
+  }
+
+  TORCH_CHECK(bt_rows >= 0 && bt_rows < std::numeric_limits<int32_t>::max(),
+              "musa_update_decode_graph_metadata: bt_rows overflow");
+  const int64_t grid_blocks_64 = 1LL + static_cast<int64_t>(bt_rows);
   const c10::musa::OptionalMUSAGuard device_guard(device_of(dst_kv_seq_lens));
+  TORCH_CHECK(grid_blocks_64 <= get_musa_max_grid_x(dev.index()),
+              "musa_update_decode_graph_metadata: grid exceeds maxGridDimX");
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
-  const int32_t grid_blocks = 1 + (bt_rows > 0 ? bt_rows : 0);
+  const int32_t grid_blocks = static_cast<int32_t>(grid_blocks_64);
   musa_update_decode_graph_metadata_kernel<<<grid_blocks,
                                              kThreads,
                                              0,
@@ -533,6 +661,10 @@ __global__ void musa_gather_rows_by_ptr_kernel(
   const int64_t r = static_cast<int64_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const uintptr_t src_addr = static_cast<uintptr_t>(row_ptrs[r]);
+  if (src_addr == 0u) {
+    musa_report_device_error();
+    return;
+  }
   const uint8_t* src = reinterpret_cast<const uint8_t*>(src_addr);
   uint8_t* dst = out_bytes + r * row_bytes;
   if (((src_addr | reinterpret_cast<uintptr_t>(dst) |
@@ -580,13 +712,18 @@ void musa_gather_rows_by_ptr(const torch::Tensor& row_ptrs,
   TORCH_CHECK(out.size(0) == num_rows,
               "musa_gather_rows_by_ptr: row count mismatch");
   TORCH_CHECK(row_bytes > 0, "musa_gather_rows_by_ptr: row_bytes must be > 0");
-  TORCH_CHECK(
-      out.size(1) * static_cast<int64_t>(out.element_size()) == row_bytes,
-      "musa_gather_rows_by_ptr: row_bytes does not match out width");
+  const int64_t elem_size = static_cast<int64_t>(out.element_size());
+  TORCH_CHECK(elem_size > 0 && row_bytes % elem_size == 0 &&
+                  out.size(1) == row_bytes / elem_size,
+              "musa_gather_rows_by_ptr: row_bytes does not match out width");
   if (num_rows == 0) {
     return;
   }
+  TORCH_CHECK(num_rows > 0 && num_rows <= std::numeric_limits<int32_t>::max(),
+              "musa_gather_rows_by_ptr: num_rows out of range");
   const c10::musa::OptionalMUSAGuard device_guard(device_of(out));
+  TORCH_CHECK(num_rows <= get_musa_max_grid_x(out.device().index()),
+              "musa_gather_rows_by_ptr: num_rows exceeds maxGridDimX");
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
   musa_gather_rows_by_ptr_kernel<256>
       <<<static_cast<uint32_t>(num_rows), 256, 0, stream>>>(

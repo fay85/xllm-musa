@@ -22,6 +22,9 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#if defined(USE_MUSA)
+#include "core/framework/model/musa_pinned_staging.h"
+#endif
 #include "util/tensor_helper.h"
 
 namespace xllm {
@@ -175,11 +178,16 @@ void EmbeddingCache::write_target_context(
   const int32_t num_ids = static_cast<int32_t>(ids.size());
   const int32_t token_width =
       static_cast<int32_t>(accepted_tokens_cpu.size(/*dim=*/1));
+  std::vector<int32_t> accepted_lens(static_cast<size_t>(num_ids), 0);
+  std::vector<int32_t> last_token_ids(static_cast<size_t>(num_ids), -1);
 #if defined(USE_MUSA)
-  torch::Tensor detached_embeddings;
-  if (num_ids > 1 &&
-      accepted_embeddings.device().type() == torch::kPrivateUse1) {
-    detached_embeddings = clone_contiguous_detached_tensor(accepted_embeddings);
+  const bool compact_gather =
+      num_ids > 1 && accepted_embeddings.dim() == 3 &&
+      accepted_embeddings.device().type() == torch::kPrivateUse1;
+  std::vector<int64_t> keep_rows;
+  if (compact_gather) {
+    keep_rows.reserve(static_cast<size_t>(num_ids) *
+                      (retain_replay_span_ ? token_width : 1));
   }
 #endif
   for (int32_t i = 0; i < num_ids; ++i) {
@@ -198,7 +206,42 @@ void EmbeddingCache::write_target_context(
     }
     CHECK_GT(accepted_len, 0)
         << "each sequence must have at least one accepted target token";
-
+    accepted_lens[static_cast<size_t>(i)] = accepted_len;
+    last_token_ids[static_cast<size_t>(i)] = last_token_id;
+#if defined(USE_MUSA)
+    if (compact_gather) {
+      if (retain_replay_span_) {
+        for (int32_t j = 0; j < accepted_len; ++j) {
+          keep_rows.push_back(row_offset + j);
+        }
+      } else {
+        keep_rows.push_back(row_offset + (accepted_len - 1));
+      }
+    }
+#endif
+  }
+#if defined(USE_MUSA)
+  torch::Tensor detached_compact;
+  int64_t compact_offset = 0;
+  if (compact_gather && !keep_rows.empty()) {
+    const auto idx_opts =
+        torch::dtype(torch::kInt64).device(accepted_embeddings.device());
+    torch::Tensor keep_idx_dev;
+    if (!musa_pinned_staging::try_stage_int64_vector(
+            keep_rows, idx_opts, keep_idx_dev)) {
+      keep_idx_dev =
+          make_pinned_cpu_tensor(keep_rows).to(idx_opts, /*non_blocking=*/true);
+    }
+    const torch::Tensor flat_emb = accepted_embeddings.contiguous().view(
+        {static_cast<int64_t>(num_ids) * token_width,
+         accepted_embeddings.size(2)});
+    detached_compact = flat_emb.index_select(/*dim=*/0, keep_idx_dev);
+  }
+#endif
+  for (int32_t i = 0; i < num_ids; ++i) {
+    const int32_t accepted_len = accepted_lens[static_cast<size_t>(i)];
+    const int32_t last_token_id = last_token_ids[static_cast<size_t>(i)];
+    const int64_t row_offset = static_cast<int64_t>(i) * token_width;
     const int32_t last_idx = accepted_len - 1;
     DecodeState state;
     state.valid = true;
@@ -212,9 +255,10 @@ void EmbeddingCache::write_target_context(
           accepted_tokens_data + row_offset,
           accepted_tokens_data + row_offset + accepted_len);
 #if defined(USE_MUSA)
-      if (detached_embeddings.defined()) {
+      if (detached_compact.defined()) {
         state.replay_embeddings =
-            detached_embeddings.select(/*dim=*/0, i).narrow(0, 0, accepted_len);
+            detached_compact.narrow(/*dim=*/0, compact_offset, accepted_len);
+        compact_offset += accepted_len;
       } else {
         state.replay_embeddings = clone_contiguous_detached_tensor(
             accepted_embeddings.select(/*dim=*/0, i)
@@ -227,9 +271,8 @@ void EmbeddingCache::write_target_context(
       state.embedding = state.replay_embeddings.select(0, last_idx);
     } else {
 #if defined(USE_MUSA)
-      if (detached_embeddings.defined()) {
-        state.embedding = detached_embeddings.select(/*dim=*/0, i)
-                              .select(/*dim=*/0, last_idx);
+      if (detached_compact.defined()) {
+        state.embedding = detached_compact.select(/*dim=*/0, i);
       } else {
         state.embedding = clone_contiguous_detached_tensor(
             accepted_embeddings.select(/*dim=*/0, i)
