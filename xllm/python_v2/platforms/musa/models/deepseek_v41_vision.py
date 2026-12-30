@@ -49,14 +49,15 @@ def _flatten_patch_tensor(tensor: torch.Tensor, channels: int, patch_size: int) 
     return tensor
 
 
+def _has_mk_u8_to_bf16_op() -> bool:
+    return hasattr(torch.ops, "xllm_ops") and hasattr(
+        torch.ops.xllm_ops, "deepseek_v41_mk_u8_to_bf16_norm_lut"
+    )
+
+
 def _to_device_patches(patches: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     if patches.dtype == torch.uint8:
-        if (
-            device.type == "musa"
-            and dtype == torch.bfloat16
-            and hasattr(torch.ops, "xllm_ops")
-            and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_u8_to_bf16_norm_lut")
-        ):
+        if device.type == "musa" and dtype == torch.bfloat16 and _has_mk_u8_to_bf16_op():
             u8_dev = patches.contiguous().to(device=device, non_blocking=True)
             if "MK_UINT8_PIXELS" not in _LOGGED_VISION_MARKERS:
                 _LOGGED_VISION_MARKERS.add("MK_UINT8_PIXELS")
@@ -386,10 +387,13 @@ class DeepseekV41Vision(nn.Module):
         self.image_end = nn.Parameter(torch.empty(cfg.out_hidden_size, dtype=dtype, device=device), requires_grad=False)
         self.requires_grad_(False)
         self._image_block_index_cache: dict[tuple[int, int, torch.device], torch.Tensor] = {}
-        self._vit_1img_graphs: OrderedDict[tuple[int, int], tuple[object, torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._markers_cache: tuple[tuple[torch.device, torch.dtype, int, int, int], torch.Tensor] | None = None
+        self._vit_graphs: OrderedDict[
+            tuple[int, int, int, bool], tuple[object, torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
         self._vit_graph_pool: object | None = None
         self._vit_graph_stream: object | None = None
-        self._vit_graph_max_entries = 32
+        self._vit_graph_max_entries = 128
         self._vit_graph_captured_logged = 0
 
     @torch.no_grad()
@@ -418,6 +422,22 @@ class DeepseekV41Vision(nn.Module):
             parameter.copy_(value)
         if missing:
             raise ValueError(f"Missing DSV4.1 vision weights ({len(missing)}): {', '.join(missing[:4])}")
+        self._markers_cache = None
+
+    def _get_markers(self) -> torch.Tensor:
+        key = (
+            self.image_start.device,
+            self.image_start.dtype,
+            self.image_start.data_ptr(),
+            self.image_newline.data_ptr(),
+            self.image_end.data_ptr(),
+        )
+        cached = self._markers_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        markers = torch.stack((self.image_start, self.image_newline, self.image_end))
+        self._markers_cache = (key, markers)
+        return markers
 
     @torch.no_grad()
     def forward(
@@ -452,7 +472,7 @@ class DeepseekV41Vision(nn.Module):
                     raise ValueError("DSV4.1 image grid and patch count do not match")
         if not grids:
             return []
-        markers = torch.stack((self.image_start, self.image_newline, self.image_end))
+        markers = self._get_markers()
         ratio = self.cfg.downsample_ratio
         if len(grids) > 1 and len(set(grids)) > 1:
             return self._forward_mixed_grids(patches, grids, lengths, markers, ratio)
@@ -462,44 +482,128 @@ class DeepseekV41Vision(nn.Module):
             for features, (height, width) in zip(aligned, grids, strict=True)
         ]
 
-    def _encode_and_align_1img(self, sub_patches: torch.Tensor, height: int, width: int) -> torch.Tensor:
-        use_graph = (
-            sub_patches.device.type == "musa"
-            and sub_patches.dtype == torch.bfloat16
+    def _copy_raw_to_static_in(
+        self,
+        static_in: torch.Tensor,
+        patches: torch.Tensor | Sequence[torch.Tensor],
+        img_start: int,
+        img_end: int,
+        patch_rows: int,
+    ) -> None:
+        if isinstance(patches, torch.Tensor):
+            src = patches[img_start * patch_rows : img_end * patch_rows]
+            if not src.is_contiguous():
+                src = src.contiguous()
+            static_in.copy_(src, non_blocking=True)
+            return
+        num_imgs = img_end - img_start
+        if num_imgs == 1:
+            src = patches[img_start]
+            if not src.is_contiguous():
+                src = src.contiguous()
+            static_in.copy_(src, non_blocking=True)
+            return
+        for i in range(num_imgs):
+            src = patches[img_start + i]
+            if not src.is_contiguous():
+                src = src.contiguous()
+            static_in[i * patch_rows : (i + 1) * patch_rows].copy_(src, non_blocking=True)
+
+    def _encode_and_align_uniform_graph(
+        self,
+        patches: torch.Tensor | Sequence[torch.Tensor],
+        img_start: int,
+        img_end: int,
+        height: int,
+        width: int,
+        out_dst: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        device = self.image_start.device
+        dtype = self.image_start.dtype
+        num_imgs = img_end - img_start
+        patch_rows = height * width
+        sub_grids = [(height, width)] * num_imgs
+        if isinstance(patches, torch.Tensor):
+            all_u8 = patches.dtype == torch.uint8
+        else:
+            all_u8 = all(patches[i].dtype == torch.uint8 for i in range(img_start, img_end))
+        use_u8_in_graph = (
+            all_u8
+            and device.type == "musa"
+            and dtype == torch.bfloat16
+            and _has_mk_u8_to_bf16_op()
+        )
+        can_graph = (
+            device.type == "musa"
+            and dtype == torch.bfloat16
+            and 1 <= num_imgs <= _MAX_ALIGNER_CHUNK_IMAGES
+            and num_imgs * patch_rows <= _MAX_VIT_CHUNK_PATCHES
             and not (hasattr(torch.musa, "is_current_stream_capturing") and torch.musa.is_current_stream_capturing())
         )
-        if not use_graph:
-            vit_out = self.vision(sub_patches, [(height, width)])
-            return self.aligner([vit_out], [(height, width)])[0]
-        key = (height, width)
-        cached = self._vit_1img_graphs.get(key)
+        if not can_graph:
+            sub_raw = _select_image_patches(patches, img_start, img_end, img_start * patch_rows, img_end * patch_rows)
+            sub_patches = _to_device_patches(sub_raw, device, dtype)
+            vit_out = self.vision(sub_patches, sub_grids)
+            parts = [vit_out] if num_imgs == 1 else list(vit_out.split([patch_rows] * num_imgs, dim=0))
+            aligned_cat = torch.cat(self.aligner(parts, sub_grids), dim=0)
+            if out_dst is not None:
+                out_dst.copy_(aligned_cat)
+                return out_dst
+            return aligned_cat
+
+        key = (height, width, num_imgs, use_u8_in_graph)
+        cached = self._vit_graphs.get(key)
         if cached is not None:
-            self._vit_1img_graphs.move_to_end(key)
+            self._vit_graphs.move_to_end(key)
             graph, static_in, static_out = cached
-            static_in.copy_(sub_patches)
+            if use_u8_in_graph:
+                self._copy_raw_to_static_in(static_in, patches, img_start, img_end, patch_rows)
+            else:
+                sub_raw = _select_image_patches(
+                    patches, img_start, img_end, img_start * patch_rows, img_end * patch_rows
+                )
+                static_in.copy_(_to_device_patches(sub_raw, device, dtype))
             with torch.inference_mode():
                 graph.replay()
+            if out_dst is not None:
+                out_dst.copy_(static_out)
+                return out_dst
             return static_out.clone()
+
         import xllm_runtime
 
         self.vision._rope_cos_sin(height, width)
-        static_in = sub_patches.contiguous().clone()
-        caller = torch.musa.current_stream(sub_patches.device)
+        in_cols = self.cfg.num_channels * self.cfg.patch_size**2
+        if use_u8_in_graph:
+            static_in = torch.empty((num_imgs * patch_rows, in_cols), dtype=torch.uint8, device=device)
+            self._copy_raw_to_static_in(static_in, patches, img_start, img_end, patch_rows)
+            if "MK_UINT8_PIXELS" not in _LOGGED_VISION_MARKERS:
+                _LOGGED_VISION_MARKERS.add("MK_UINT8_PIXELS")
+                logger.info(f"V41_PY_MK_UINT8_PIXELS_ACTIVE shape={tuple(static_in.shape)}")
+        else:
+            sub_raw = _select_image_patches(patches, img_start, img_end, img_start * patch_rows, img_end * patch_rows)
+            static_in = _to_device_patches(sub_raw, device, dtype).contiguous().clone()
+
+        def _graph_body() -> torch.Tensor:
+            bf16_in = ops.deepseek_v41_mk_u8_to_bf16_norm_lut(static_in) if use_u8_in_graph else static_in
+            vit_out = self.vision(bf16_in, sub_grids)
+            parts = [vit_out] if num_imgs == 1 else list(vit_out.split([patch_rows] * num_imgs, dim=0))
+            aligned_list = self.aligner(parts, sub_grids)
+            return aligned_list[0] if num_imgs == 1 else torch.cat(aligned_list, dim=0)
+
+        caller = torch.musa.current_stream(device)
         if self._vit_graph_stream is None:
-            self._vit_graph_stream = torch.musa.Stream(device=sub_patches.device)
+            self._vit_graph_stream = torch.musa.Stream(device=device)
         if self._vit_graph_pool is None:
             self._vit_graph_pool = torch.musa.graph_pool_handle()
         cap_stream = self._vit_graph_stream
         cap_stream.wait_stream(caller)
-        dev_idx = sub_patches.device.index if sub_patches.device.index is not None else torch.musa.current_device()
+        dev_idx = device.index if device.index is not None else torch.musa.current_device()
         graph = torch.musa.MUSAGraph()
         with torch.inference_mode():
             with torch.musa.stream(cap_stream):
-                warm_vit = self.vision(static_in, [(height, width)])
-                _ = self.aligner([warm_vit], [(height, width)])[0]
+                _ = _graph_body()
             cap_stream.synchronize()
-            if hasattr(torch.musa, "empty_cache"):
-                torch.musa.empty_cache()
             with (
                 torch.musa.stream(cap_stream),
                 xllm_runtime.DeviceCaptureGuard(dev_idx),
@@ -510,20 +614,23 @@ class DeepseekV41Vision(nn.Module):
                     capture_error_mode="thread_local",
                 ),
             ):
-                vit_out = self.vision(static_in, [(height, width)])
-                static_out = self.aligner([vit_out], [(height, width)])[0]
+                static_out = _graph_body()
             cap_stream.synchronize()
-            while len(self._vit_1img_graphs) >= self._vit_graph_max_entries:
-                self._vit_1img_graphs.popitem(last=False)
-            self._vit_1img_graphs[key] = (graph, static_in, static_out)
-            if self._vit_graph_captured_logged < 8:
+            while len(self._vit_graphs) >= self._vit_graph_max_entries:
+                self._vit_graphs.popitem(last=False)
+            self._vit_graphs[key] = (graph, static_in, static_out)
+            if self._vit_graph_captured_logged < 16:
                 self._vit_graph_captured_logged += 1
+                marker_name = "V41_PY_MK_VIT_1IMG_GRAPH_CAPTURED" if num_imgs == 1 else "V41_PY_MK_VIT_MULTI_IMG_GRAPH_CAPTURED"
                 logger.info(
-                    f"V41_PY_MK_VIT_1IMG_GRAPH_CAPTURED grid={height}x{width} "
-                    f"patches={static_in.size(0)} out_rows={static_out.size(0)}"
+                    f"{marker_name} grid={height}x{width} imgs={num_imgs} "
+                    f"u8={int(use_u8_in_graph)} patches={static_in.size(0)} out_rows={static_out.size(0)}"
                 )
             caller.wait_stream(cap_stream)
             graph.replay()
+        if out_dst is not None:
+            out_dst.copy_(static_out)
+            return out_dst
         return static_out.clone()
 
     def _forward_mixed_grids(
@@ -536,47 +643,119 @@ class DeepseekV41Vision(nn.Module):
     ) -> list[torch.Tensor]:
         device = self.image_start.device
         dtype = self.image_start.dtype
-        outputs: list[torch.Tensor] = []
-        offset = 0
-        for idx, ((height, width), length) in enumerate(zip(grids, lengths, strict=True)):
-            sub_raw = _select_image_patches(patches, idx, idx + 1, offset, offset + length)
-            sub_patches = _to_device_patches(sub_raw, device, dtype)
-            offset += length
-            aligned = self._encode_and_align_1img(sub_patches, height, width)
-            outputs.append(
-                self._image_block(aligned, markers, (height + ratio - 1) // ratio, (width + ratio - 1) // ratio)
-            )
-        return outputs
+        offsets: list[int] = []
+        off = 0
+        for length in lengths:
+            offsets.append(off)
+            off += length
+
+        def _encode_single(idx: int) -> torch.Tensor:
+            height, width = grids[idx]
+            length = lengths[idx]
+            sub_raw = _select_image_patches(patches, idx, idx + 1, offsets[idx], offsets[idx] + length)
+            if device.type == "musa" and dtype == torch.bfloat16:
+                aligned = self._encode_and_align_uniform_graph(sub_raw, 0, 1, height, width)
+            else:
+                sub_patches = _to_device_patches(sub_raw, device, dtype)
+                vit_out = self.vision(sub_patches, [(height, width)])
+                aligned = self.aligner([vit_out], [(height, width)])[0]
+            return self._image_block(aligned, markers, (height + ratio - 1) // ratio, (width + ratio - 1) // ratio)
+
+        if device.type != "musa" or self.tp_size == 1 or len(grids) < 2:
+            return [_encode_single(idx) for idx in range(len(grids))]
+
+        # Balance mixed-aspect-ratio images across TP ranks via deterministic LPT bin-packing.
+        rank = tp_group(device).rank()
+        block_rows = [
+            ((h + ratio - 1) // ratio) * (((w + ratio - 1) // ratio) + 1) + 2 for h, w in grids
+        ]
+        rank_loads = [0] * self.tp_size
+        rank_indices: list[list[int]] = [[] for _ in range(self.tp_size)]
+        for idx in sorted(range(len(grids)), key=lambda i: (-lengths[i], i)):
+            target_rank = min(range(self.tp_size), key=lambda r: (rank_loads[r], r))
+            rank_indices[target_rank].append(idx)
+            rank_loads[target_rank] += lengths[idx]
+
+        rank_total_rows = [sum(block_rows[i] for i in idxs) for idxs in rank_indices]
+        max_rank_rows = max(rank_total_rows)
+        local = self.image_start.new_zeros((max_rank_rows, self.cfg.out_hidden_size))
+        my_indices = rank_indices[rank]
+        if my_indices:
+            # Group same-grid images on this rank to reuse batched uniform ViT graphs.
+            by_grid: dict[tuple[int, int], list[int]] = {}
+            for idx in my_indices:
+                by_grid.setdefault(grids[idx], []).append(idx)
+            encoded_by_idx: dict[int, torch.Tensor] = {}
+            for (h, w), group_idxs in by_grid.items():
+                patch_rows = h * w
+                group_raw = [
+                    _select_image_patches(patches, i, i + 1, offsets[i], offsets[i] + patch_rows)
+                    for i in group_idxs
+                ]
+                aligned_parts = self._encode_uniform_chunked(group_raw, [(h, w)] * len(group_idxs), patch_rows)
+                rows_r = (h + ratio - 1) // ratio
+                cols_r = (w + ratio - 1) // ratio
+                for idx_i, aligned_i in zip(group_idxs, aligned_parts, strict=True):
+                    encoded_by_idx[idx_i] = self._image_block(aligned_i, markers, rows_r, cols_r)
+            cursor = 0
+            for idx in my_indices:
+                blk = encoded_by_idx[idx]
+                local[cursor : cursor + blk.size(0)].copy_(blk)
+                cursor += blk.size(0)
+
+        gathered = tp_all_gather(local, dim=0, world_size=self.tp_size)
+        outputs: list[torch.Tensor | None] = [None] * len(grids)
+        for r, idxs in enumerate(rank_indices):
+            cursor = r * max_rank_rows
+            for idx in idxs:
+                r_cnt = block_rows[idx]
+                outputs[idx] = gathered[cursor : cursor + r_cnt].contiguous()
+                cursor += r_cnt
+        return [cast(torch.Tensor, item) for item in outputs]
 
     def _encode_uniform_chunked(
         self,
         patches: torch.Tensor | Sequence[torch.Tensor],
         grids: Sequence[tuple[int, int]],
         patch_rows: int,
+        out_dst: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         device = self.image_start.device
         dtype = self.image_start.dtype
-        if device.type == "musa" and dtype == torch.bfloat16 and len(grids) == 1:
-            aligned_all: list[torch.Tensor] = []
-            for idx, (height, width) in enumerate(grids):
-                sub_raw = _select_image_patches(patches, idx, idx + 1, idx * patch_rows, (idx + 1) * patch_rows)
-                sub_patches = _to_device_patches(sub_raw, device, dtype)
-                aligned_all.append(self._encode_and_align_1img(sub_patches, height, width))
-            return aligned_all
-        if len(grids) >= 2 and device.type == "musa" and "MK_VIT_BATCH_MULTI_IMG" not in _LOGGED_VISION_MARKERS:
+        height, width = grids[0]
+        ratio = self.cfg.downsample_ratio
+        out_rows = ((height + ratio - 1) // ratio) * ((width + ratio - 1) // ratio)
+        num_imgs = len(grids)
+        if num_imgs >= 2 and device.type == "musa" and "MK_VIT_BATCH_MULTI_IMG" not in _LOGGED_VISION_MARKERS:
             _LOGGED_VISION_MARKERS.add("MK_VIT_BATCH_MULTI_IMG")
-            logger.info(f"V41_PY_MK_VIT_BATCH_MULTI_IMG_ACTIVE local_imgs={len(grids)} patch_rows={patch_rows}")
+            logger.info(f"V41_PY_MK_VIT_BATCH_MULTI_IMG_ACTIVE local_imgs={num_imgs} patch_rows={patch_rows}")
         step_imgs = max(1, _MAX_VIT_CHUNK_PATCHES // max(1, patch_rows))
         align_step = min(step_imgs, _MAX_ALIGNER_CHUNK_IMAGES)
-        aligned_all = []
-        num_imgs = len(grids)
+        aligned_all: list[torch.Tensor] = []
         for start in range(0, num_imgs, align_step):
             end = min(start + align_step, num_imgs)
-            sub_raw = _select_image_patches(patches, start, end, start * patch_rows, end * patch_rows)
-            sub_patches = _to_device_patches(sub_raw, device, dtype)
-            sub_grids = grids[start:end]
-            vit_out = self.vision(sub_patches, sub_grids)
-            aligned_all.extend(self.aligner(vit_out.split([patch_rows] * (end - start), dim=0), sub_grids))
+            chunk_dst = (
+                out_dst[start * out_rows : end * out_rows] if out_dst is not None else None
+            )
+            if device.type == "musa" and dtype == torch.bfloat16:
+                aligned_cat = self._encode_and_align_uniform_graph(
+                    patches, start, end, height, width, out_dst=chunk_dst
+                )
+                if out_dst is None:
+                    if end - start == 1:
+                        aligned_all.append(aligned_cat)
+                    else:
+                        aligned_all.extend(aligned_cat.split([out_rows] * (end - start), dim=0))
+            else:
+                sub_raw = _select_image_patches(patches, start, end, start * patch_rows, end * patch_rows)
+                sub_patches = _to_device_patches(sub_raw, device, dtype)
+                sub_grids = grids[start:end]
+                vit_out = self.vision(sub_patches, sub_grids)
+                chunk_aligned = self.aligner(vit_out.split([patch_rows] * (end - start), dim=0), sub_grids)
+                if chunk_dst is not None:
+                    chunk_dst.copy_(torch.cat(chunk_aligned, dim=0))
+                else:
+                    aligned_all.extend(chunk_aligned)
         return aligned_all
 
     def _encode_and_align_uniform(
@@ -605,8 +784,12 @@ class DeepseekV41Vision(nn.Module):
                 if isinstance(patches, torch.Tensor)
                 else patches[begin:end]
             )
-            local_aligned = self._encode_uniform_chunked(part, grids[begin:end], patch_rows)
-            local[: (end - begin) * out_rows].copy_(torch.cat(local_aligned, dim=0))
+            self._encode_uniform_chunked(
+                part,
+                grids[begin:end],
+                patch_rows,
+                out_dst=local[: (end - begin) * out_rows],
+            )
         gathered = tp_all_gather(local, dim=0, world_size=self.tp_size)
         return list(gathered[: len(grids) * out_rows].contiguous().split(out_rows, dim=0))
 

@@ -41,6 +41,7 @@ limitations under the License.
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
 #include "xllm/processors/multimodal_processor.h"
+#include "xllm/processors/processor_cache.h"
 
 namespace xllm {
 
@@ -176,6 +177,7 @@ class VLMRequestFactory final {
   const Options* options_ = nullptr;
   RateLimiter* rate_limiter_ = nullptr;
   std::unique_ptr<StructuredOutputCompiler> structured_output_;
+  std::unique_ptr<ProcessorCache> dataurl_cache_;
 };
 
 }  // namespace xllm

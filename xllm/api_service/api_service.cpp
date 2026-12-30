@@ -21,6 +21,8 @@ limitations under the License.
 #include <json2pb/json_to_pb.h>
 #include <json2pb/pb_to_json.h>
 
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -495,26 +497,27 @@ void speech_to_text_http_impl(std::unique_ptr<SpeechToTextServiceImpl>& service,
 namespace {
 
 template <typename ChatCall, typename Service>
-void chat_completions_http_impl(std::unique_ptr<Service>& service,
-                                xllm::ClosureGuard& guard,
-                                brpc::Controller* ctrl,
-                                const proto::HttpRequest* request,
-                                proto::HttpResponse* response,
-                                const ChatJsonParser& chat_json_parser) {
+void chat_completions_http_with_body_impl(
+    std::unique_ptr<Service>& service,
+    xllm::ClosureGuard& guard,
+    brpc::Controller* ctrl,
+    const proto::HttpRequest* request,
+    proto::HttpResponse* response,
+    const ChatJsonParser& chat_json_parser,
+    std::string attachment) {
+  static const int stage_profile = []() {
+    const char* e = std::getenv("XLLM_VLM_STAGE_PROFILE");
+    return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+  }();
+  const auto t0 = stage_profile > 0 ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
+  const size_t raw_body_bytes = attachment.size();
+
   auto arena = GetArenaWithCheck<ChatCall>(response);
   auto req_pb =
       google::protobuf::Arena::CreateMessage<typename ChatCall::ReqType>(arena);
   auto resp_pb =
       google::protobuf::Arena::CreateMessage<typename ChatCall::ResType>(arena);
-
-  auto [body_status, content_len] = api_service::http_json_body_length(*ctrl);
-  if (!body_status.ok()) {
-    api_service::write_http_error(ctrl, body_status);
-    return;
-  }
-
-  std::string attachment;
-  ctrl->request_attachment().copy_to(&attachment, content_len, 0);
 
   auto [preprocess_status, processed_json] =
       chat_json_parser.preprocess(std::move(attachment));
@@ -524,6 +527,8 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
                << preprocess_status.message();
     return;
   }
+  const auto t1 = stage_profile > 0 ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
 
   google::protobuf::util::JsonParseOptions options;
   options.ignore_unknown_fields = true;
@@ -533,6 +538,16 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
     api_service::write_bad_request(ctrl, status.ToString());
     LOG(ERROR) << "parse json to proto failed: " << status.ToString();
     return;
+  }
+  if (stage_profile > 0) {
+    const auto t2 = std::chrono::steady_clock::now();
+    const double pre_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double pb_ms =
+        std::chrono::duration<double, std::milli>(t2 - t1).count();
+    LOG_FIRST_N(INFO, 40) << "VLM_PROF_API_HTTP body_bytes=" << raw_body_bytes
+                          << " preprocess_ms=" << pre_ms
+                          << " pb_parse_ms=" << pb_ms;
   }
 
   bool has_multimodal_prompt = false;
@@ -551,6 +566,31 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
                                          /*use_arena=*/arena != nullptr,
                                          /*is_http_request=*/true);
   service->process_async(call);
+}
+
+template <typename ChatCall, typename Service>
+void chat_completions_http_impl(std::unique_ptr<Service>& service,
+                                xllm::ClosureGuard& guard,
+                                brpc::Controller* ctrl,
+                                const proto::HttpRequest* request,
+                                proto::HttpResponse* response,
+                                const ChatJsonParser& chat_json_parser) {
+  auto [body_status, content_len] = api_service::http_json_body_length(*ctrl);
+  if (!body_status.ok()) {
+    api_service::write_http_error(ctrl, body_status);
+    return;
+  }
+
+  std::string attachment;
+  ctrl->request_attachment().copy_to(&attachment, content_len, 0);
+  chat_completions_http_with_body_impl<ChatCall, Service>(
+      service,
+      guard,
+      ctrl,
+      request,
+      response,
+      chat_json_parser,
+      std::move(attachment));
 }
 
 }  // namespace
@@ -572,27 +612,34 @@ void APIService::register_chat_completions_handler() {
       }
       std::string body;
       ctrl->request_attachment().copy_to(&body, content_length, 0);
-      const auto json = nlohmann::json::parse(body, nullptr, false);
-      if (json.is_object() && (json.contains("multimodal_prompt") ||
-                               json.contains("multimodalPrompt"))) {
-        chat_completions_http_impl<ChatCall, MMChatServiceImpl>(
-            mm_chat_service_impl_,
-            guard,
-            ctrl,
-            request,
-            response,
-            ChatJsonParser::get(ServingMode::LLM));
-        return;
+      const bool maybe_mm_prompt =
+          body.find("multimodal_prompt") != std::string::npos ||
+          body.find("multimodalPrompt") != std::string::npos;
+      if (maybe_mm_prompt) {
+        const auto json = nlohmann::json::parse(body, nullptr, false);
+        if (json.is_object() && (json.contains("multimodal_prompt") ||
+                                 json.contains("multimodalPrompt"))) {
+          chat_completions_http_with_body_impl<ChatCall, MMChatServiceImpl>(
+              mm_chat_service_impl_,
+              guard,
+              ctrl,
+              request,
+              response,
+              ChatJsonParser::get(ServingMode::LLM),
+              std::move(body));
+          return;
+        }
       }
       const VlmChatJsonParser vlm_chat_json_parser(
           forward_vlm_reasoning_effort);
-      chat_completions_http_impl<MMChatCall, MMChatServiceImpl>(
+      chat_completions_http_with_body_impl<MMChatCall, MMChatServiceImpl>(
           mm_chat_service_impl_,
           guard,
           ctrl,
           request,
           response,
-          vlm_chat_json_parser);
+          vlm_chat_json_parser,
+          std::move(body));
     };
   } else if (chat_service_impl_) {
     chat_completions_handler_ = [this](ClosureGuard& guard,

@@ -22,6 +22,7 @@ limitations under the License.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <sstream>
 #include <tuple>
@@ -1295,15 +1296,32 @@ SchedulerPolicy::resolve_model_schedule_hints(
   if (dsv41_dspark_native) {
     // Bound packed multi-request prefill admission to W4A8_RAGGED_MAX_ROWS and
     // the late TP8 tail row limit.
+    static const size_t kPackedMaxReqs = []() {
+      const char* e = std::getenv("XLLM_VLM_PACKED_PREFILL_MAX_REQS");
+      const int64_t v = (e != nullptr && e[0] != '\0') ? std::atoll(e) : 0;
+      return v > 0 ? static_cast<size_t>(v) : size_t{4};
+    }();
     hints.packed_prefill_max_tokens = 16384;
-    hints.packed_prefill_max_reqs = 4;
+    hints.packed_prefill_max_reqs = kPackedMaxReqs;
   }
   if (ModelConfig::get_instance().enable_swa_bounded_replay()) {
     hints.min_final_prefill_tail_tokens = 256;
   }
   if (!state.options.enable_disagg_pd()) {
-    hints.prefill_chunk_cap_with_decode = 4096;
-    hints.chunk_interleave_decode_steps = 2;
+    // Default 0 (disabled) so <=16K prompts complete in one chunk without
+    // chopping cold turns into interleaved chunks while decoding. Override via
+    // XLLM_VLM_PREFILL_CHUNK_WITH_DECODE if tighter decode isolation is needed.
+    static const size_t kChunkCapWithDecode = []() {
+      const char* e = std::getenv("XLLM_VLM_PREFILL_CHUNK_WITH_DECODE");
+      const int64_t v = (e != nullptr && e[0] != '\0') ? std::atoll(e) : 0;
+      return v > 0 ? static_cast<size_t>(v) : size_t{0};
+    }();
+    static const int64_t kChunkInterleaveSteps = []() {
+      const char* e = std::getenv("XLLM_VLM_CHUNK_INTERLEAVE_DECODE_STEPS");
+      return (e != nullptr && e[0] != '\0') ? std::atoll(e) : int64_t{2};
+    }();
+    hints.prefill_chunk_cap_with_decode = kChunkCapWithDecode;
+    hints.chunk_interleave_decode_steps = std::max<int64_t>(0, kChunkInterleaveSteps);
   }
   hints.long_decode_isolate_thresh = 65536;
   hints.long_decode_max_defer = 5;

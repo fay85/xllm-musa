@@ -17,8 +17,11 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <cstdint>
+#include <cstdlib>
 #include <nlohmann/json.hpp>
 #include <string_view>
+#include <vector>
 
 #include "core/framework/chat_template/tool_call_arguments.h"
 
@@ -102,69 +105,496 @@ Status normalize_tool_choice(nlohmann::json* json, bool* modified) {
 }  // namespace
 
 namespace {
-size_t skip_ascii_whitespace(std::string_view s, size_t pos) {
+
+void skip_ascii_whitespace(std::string_view s, size_t& pos) {
   while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' ||
                             s[pos] == '\n')) {
     ++pos;
   }
-  return pos;
 }
 
-bool vlm_json_needs_preprocess(std::string_view s, bool forward_effort) {
-  constexpr std::string_view kAsciiWhitespace = " \t\r\n";
-  const size_t first = s.find_first_not_of(kAsciiWhitespace);
-  if (first == std::string_view::npos) {
-    return true;
-  }
-  s.remove_prefix(first);
-  const size_t last = s.find_last_not_of(kAsciiWhitespace);
-  s.remove_suffix(s.size() - last - 1);
-  if (s.front() != '{' || s.back() != '}') {
-    return true;
-  }
+int hex_value(unsigned char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
 
-  if ((forward_effort &&
-       s.find("\"reasoning_effort\"") != std::string_view::npos) ||
-      s.find("\"tool_calls\"") != std::string_view::npos ||
-      s.find("\"tool_choice\"") != std::string_view::npos ||
-      s.find("<img>") != std::string_view::npos ||
-      s.find("\\u") != std::string_view::npos) {
-    return true;
+bool scan_json_string(std::string_view s,
+                      size_t& pos,
+                      bool* has_escape = nullptr) {
+  if (pos >= s.size() || s[pos] != '"') {
+    return false;
   }
-
-  constexpr std::string_view kMessagesKey = "\"messages\"";
-  size_t pos = 0;
-  while ((pos = s.find(kMessagesKey, pos)) != std::string_view::npos) {
-    pos += kMessagesKey.size();
-    size_t value_pos = skip_ascii_whitespace(s, pos);
-    if (value_pos >= s.size() || s[value_pos] != ':') {
+  ++pos;
+  while (pos < s.size()) {
+    const unsigned char c = static_cast<unsigned char>(s[pos]);
+    if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
+      ++pos;
       continue;
     }
-    value_pos = skip_ascii_whitespace(s, value_pos + 1);
-    if (value_pos >= s.size() || s[value_pos] != '[') {
+    if (c == '"') {
+      ++pos;
       return true;
     }
-    value_pos = skip_ascii_whitespace(s, value_pos + 1);
-    if (value_pos >= s.size() || (s[value_pos] != ']' && s[value_pos] != '{')) {
-      return true;
+    if (c < 0x20) {
+      return false;
     }
-  }
-
-  constexpr std::string_view kContentKey = "\"content\"";
-  pos = 0;
-  while ((pos = s.find(kContentKey, pos)) != std::string_view::npos) {
-    pos += kContentKey.size();
-    size_t value_pos = skip_ascii_whitespace(s, pos);
-    if (value_pos >= s.size() || s[value_pos] != ':') {
+    if (c == '\\') {
+      if (has_escape != nullptr) {
+        *has_escape = true;
+      }
+      if (pos + 1 >= s.size()) {
+        return false;
+      }
+      const char esc = s[pos + 1];
+      switch (esc) {
+        case '"':
+        case '\\':
+        case '/':
+        case 'b':
+        case 'f':
+        case 'n':
+        case 'r':
+        case 't':
+          pos += 2;
+          continue;
+        case 'u': {
+          if (pos + 5 >= s.size()) {
+            return false;
+          }
+          uint16_t code = 0;
+          for (size_t i = 0; i < 4; ++i) {
+            const int hv =
+                hex_value(static_cast<unsigned char>(s[pos + 2 + i]));
+            if (hv < 0) {
+              return false;
+            }
+            code = static_cast<uint16_t>((code << 4) | hv);
+          }
+          // Defer UTF-16 surrogate pairs to nlohmann::json for full validation.
+          if (code >= 0xD800 && code <= 0xDFFF) {
+            return false;
+          }
+          pos += 6;
+          continue;
+        }
+        default:
+          return false;
+      }
+    }
+    // Validate UTF-8 multi-byte sequences so malformed UTF-8 falls back cleanly.
+    if (c >= 0xC2 && c <= 0xDF) {
+      if (pos + 1 >= s.size() ||
+          (static_cast<unsigned char>(s[pos + 1]) & 0xC0) != 0x80) {
+        return false;
+      }
+      pos += 2;
       continue;
     }
-    value_pos = skip_ascii_whitespace(s, value_pos + 1);
-    if (value_pos >= s.size() || s[value_pos] != '[') {
-      return true;
+    if (c >= 0xE0 && c <= 0xEF) {
+      if (pos + 2 >= s.size()) {
+        return false;
+      }
+      const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+      if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) {
+        return false;
+      }
+      if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) {
+        return false;
+      }
+      pos += 3;
+      continue;
     }
+    if (c >= 0xF0 && c <= 0xF4) {
+      if (pos + 3 >= s.size()) {
+        return false;
+      }
+      const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(s[pos + 3]);
+      if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) {
+        return false;
+      }
+      if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) {
+        return false;
+      }
+      pos += 4;
+      continue;
+    }
+    return false;
   }
   return false;
 }
+
+bool scan_json_number(std::string_view s, size_t& pos) {
+  if (pos < s.size() && s[pos] == '-') {
+    ++pos;
+  }
+  if (pos >= s.size()) {
+    return false;
+  }
+  if (s[pos] == '0') {
+    ++pos;
+  } else if (s[pos] >= '1' && s[pos] <= '9') {
+    ++pos;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+      ++pos;
+    }
+  } else {
+    return false;
+  }
+  if (pos < s.size() && s[pos] == '.') {
+    ++pos;
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+      return false;
+    }
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+      ++pos;
+    }
+  }
+  if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+    ++pos;
+    if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) {
+      ++pos;
+    }
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+      return false;
+    }
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+      ++pos;
+    }
+  }
+  return true;
+}
+
+bool skip_json_value(std::string_view s, size_t& pos, int depth) {
+  if (depth > 64) {
+    return false;
+  }
+  skip_ascii_whitespace(s, pos);
+  if (pos >= s.size()) {
+    return false;
+  }
+  const char c = s[pos];
+  if (c == '"') {
+    return scan_json_string(s, pos);
+  }
+  if (c == '{') {
+    ++pos;
+    skip_ascii_whitespace(s, pos);
+    if (pos < s.size() && s[pos] == '}') {
+      ++pos;
+      return true;
+    }
+    while (true) {
+      skip_ascii_whitespace(s, pos);
+      if (!scan_json_string(s, pos)) {
+        return false;
+      }
+      skip_ascii_whitespace(s, pos);
+      if (pos >= s.size() || s[pos] != ':') {
+        return false;
+      }
+      ++pos;
+      if (!skip_json_value(s, pos, depth + 1)) {
+        return false;
+      }
+      skip_ascii_whitespace(s, pos);
+      if (pos >= s.size()) {
+        return false;
+      }
+      if (s[pos] == ',') {
+        ++pos;
+        continue;
+      }
+      if (s[pos] == '}') {
+        ++pos;
+        return true;
+      }
+      return false;
+    }
+  }
+  if (c == '[') {
+    ++pos;
+    skip_ascii_whitespace(s, pos);
+    if (pos < s.size() && s[pos] == ']') {
+      ++pos;
+      return true;
+    }
+    while (true) {
+      if (!skip_json_value(s, pos, depth + 1)) {
+        return false;
+      }
+      skip_ascii_whitespace(s, pos);
+      if (pos >= s.size()) {
+        return false;
+      }
+      if (s[pos] == ',') {
+        ++pos;
+        continue;
+      }
+      if (s[pos] == ']') {
+        ++pos;
+        return true;
+      }
+      return false;
+    }
+  }
+  if (c == 't') {
+    if (s.compare(pos, 4, "true") == 0) {
+      pos += 4;
+      return true;
+    }
+    return false;
+  }
+  if (c == 'f') {
+    if (s.compare(pos, 5, "false") == 0) {
+      pos += 5;
+      return true;
+    }
+    return false;
+  }
+  if (c == 'n') {
+    if (s.compare(pos, 4, "null") == 0) {
+      pos += 4;
+      return true;
+    }
+    return false;
+  }
+  if (c == '-' || (c >= '0' && c <= '9')) {
+    return scan_json_number(s, pos);
+  }
+  return false;
+}
+
+bool validate_fast_tool_calls_slice(std::string_view slice) {
+  auto tc_json = nlohmann::json::parse(
+      slice.data(), slice.data() + slice.size(), nullptr, false);
+  if (tc_json.is_discarded()) {
+    return false;
+  }
+  if (!tc_json.is_array()) {
+    return true;
+  }
+  for (const auto& call : tc_json) {
+    if (!call.is_object() || !call.contains("function") ||
+        !call["function"].is_object() ||
+        !call["function"].contains("arguments") ||
+        !call["function"]["arguments"].is_string() ||
+        !parse_tool_call_arguments(
+             call["function"]["arguments"].get_ref<const std::string&>())
+             .is_object()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+enum class FastVlmPreprocessResult : uint8_t {
+  kUnmodified = 0,
+  kRewritten = 1,
+  kFallback = 2,
+};
+
+// Single-pass zero-DOM scanner/rewriter for OpenAI VLM chat JSON.
+// Rewrites string message "content" fields to [{"type":"text","text":...}]
+// while copying multimodal content arrays (e.g. large base64 images) verbatim,
+// validating small "tool_calls" slices inline without DOM-parsing image payloads,
+// and falling back to nlohmann::json on escaped keys, object tool_choice,
+// reasoning_effort forwarding, invalid tool_calls, or any edge-case syntax.
+FastVlmPreprocessResult try_fast_vlm_preprocess(std::string_view s,
+                                                bool forward_effort,
+                                                std::string* out) {
+  size_t pos = 0;
+  skip_ascii_whitespace(s, pos);
+  if (pos >= s.size() || s[pos] != '{') {
+    return FastVlmPreprocessResult::kFallback;
+  }
+  ++pos;
+  skip_ascii_whitespace(s, pos);
+
+  std::vector<std::pair<size_t, size_t>> content_string_spans;
+  bool seen_messages = false;
+  bool seen_tool_choice = false;
+
+  if (pos < s.size() && s[pos] == '}') {
+    ++pos;
+  } else {
+    while (true) {
+      skip_ascii_whitespace(s, pos);
+      const size_t key_start = pos;
+      bool key_has_escape = false;
+      if (!scan_json_string(s, pos, &key_has_escape) || key_has_escape) {
+        return FastVlmPreprocessResult::kFallback;
+      }
+      const std::string_view key =
+          s.substr(key_start + 1, pos - key_start - 2);
+      skip_ascii_whitespace(s, pos);
+      if (pos >= s.size() || s[pos] != ':') {
+        return FastVlmPreprocessResult::kFallback;
+      }
+      ++pos;
+      skip_ascii_whitespace(s, pos);
+
+      if (forward_effort && key == "reasoning_effort") {
+        return FastVlmPreprocessResult::kFallback;
+      }
+
+      if (key == "tool_choice") {
+        if (seen_tool_choice || pos >= s.size() || s[pos] != '"') {
+          return FastVlmPreprocessResult::kFallback;
+        }
+        seen_tool_choice = true;
+        if (!scan_json_string(s, pos)) {
+          return FastVlmPreprocessResult::kFallback;
+        }
+      } else if (key == "messages") {
+        if (seen_messages) {
+          return FastVlmPreprocessResult::kFallback;
+        }
+        seen_messages = true;
+        if (pos < s.size() && s[pos] == '[') {
+          ++pos;
+          skip_ascii_whitespace(s, pos);
+          if (pos < s.size() && s[pos] == ']') {
+            ++pos;
+          } else {
+            while (true) {
+              skip_ascii_whitespace(s, pos);
+              if (pos >= s.size() || s[pos] != '{') {
+                return FastVlmPreprocessResult::kFallback;
+              }
+              ++pos;
+              skip_ascii_whitespace(s, pos);
+              bool seen_content = false;
+              bool seen_tool_calls = false;
+              if (pos < s.size() && s[pos] == '}') {
+                ++pos;
+              } else {
+                while (true) {
+                  skip_ascii_whitespace(s, pos);
+                  const size_t mkey_start = pos;
+                  bool mkey_has_escape = false;
+                  if (!scan_json_string(s, pos, &mkey_has_escape) ||
+                      mkey_has_escape) {
+                    return FastVlmPreprocessResult::kFallback;
+                  }
+                  const std::string_view mkey =
+                      s.substr(mkey_start + 1, pos - mkey_start - 2);
+                  skip_ascii_whitespace(s, pos);
+                  if (pos >= s.size() || s[pos] != ':') {
+                    return FastVlmPreprocessResult::kFallback;
+                  }
+                  ++pos;
+                  skip_ascii_whitespace(s, pos);
+                  if (mkey == "tool_calls") {
+                    if (seen_tool_calls) {
+                      return FastVlmPreprocessResult::kFallback;
+                    }
+                    seen_tool_calls = true;
+                    const size_t tc_start = pos;
+                    if (!skip_json_value(s, pos, 3) ||
+                        !validate_fast_tool_calls_slice(
+                            s.substr(tc_start, pos - tc_start))) {
+                      return FastVlmPreprocessResult::kFallback;
+                    }
+                  } else if (mkey == "content") {
+                    if (seen_content) {
+                      return FastVlmPreprocessResult::kFallback;
+                    }
+                    seen_content = true;
+                    if (pos < s.size() && s[pos] == '"') {
+                      const size_t val_start = pos;
+                      if (!scan_json_string(s, pos)) {
+                        return FastVlmPreprocessResult::kFallback;
+                      }
+                      content_string_spans.emplace_back(val_start, pos);
+                    } else if (!skip_json_value(s, pos, 3)) {
+                      return FastVlmPreprocessResult::kFallback;
+                    }
+                  } else if (!skip_json_value(s, pos, 3)) {
+                    return FastVlmPreprocessResult::kFallback;
+                  }
+                  skip_ascii_whitespace(s, pos);
+                  if (pos >= s.size()) {
+                    return FastVlmPreprocessResult::kFallback;
+                  }
+                  if (s[pos] == ',') {
+                    ++pos;
+                    continue;
+                  }
+                  if (s[pos] == '}') {
+                    ++pos;
+                    break;
+                  }
+                  return FastVlmPreprocessResult::kFallback;
+                }
+              }
+              skip_ascii_whitespace(s, pos);
+              if (pos >= s.size()) {
+                return FastVlmPreprocessResult::kFallback;
+              }
+              if (s[pos] == ',') {
+                ++pos;
+                continue;
+              }
+              if (s[pos] == ']') {
+                ++pos;
+                break;
+              }
+              return FastVlmPreprocessResult::kFallback;
+            }
+          }
+        } else if (!skip_json_value(s, pos, 1)) {
+          return FastVlmPreprocessResult::kFallback;
+        }
+      } else if (!skip_json_value(s, pos, 1)) {
+        return FastVlmPreprocessResult::kFallback;
+      }
+
+      skip_ascii_whitespace(s, pos);
+      if (pos >= s.size()) {
+        return FastVlmPreprocessResult::kFallback;
+      }
+      if (s[pos] == ',') {
+        ++pos;
+        continue;
+      }
+      if (s[pos] == '}') {
+        ++pos;
+        break;
+      }
+      return FastVlmPreprocessResult::kFallback;
+    }
+  }
+
+  skip_ascii_whitespace(s, pos);
+  if (pos != s.size()) {
+    return FastVlmPreprocessResult::kFallback;
+  }
+  if (content_string_spans.empty()) {
+    return FastVlmPreprocessResult::kUnmodified;
+  }
+
+  constexpr std::string_view kPrefix = R"([{"type":"text","text":)";
+  constexpr std::string_view kSuffix = "}]";
+  out->clear();
+  out->reserve(s.size() +
+               content_string_spans.size() * (kPrefix.size() + kSuffix.size()));
+  size_t cursor = 0;
+  for (const auto& [start, end] : content_string_spans) {
+    out->append(s.data() + cursor, start - cursor);
+    out->append(kPrefix);
+    out->append(s.data() + start, end - start);
+    out->append(kSuffix);
+    cursor = end;
+  }
+  out->append(s.data() + cursor, s.size() - cursor);
+  return FastVlmPreprocessResult::kRewritten;
+}
+
 }  // namespace
 
 const ChatJsonParser& ChatJsonParser::get(ServingMode mode) {
@@ -183,9 +613,21 @@ const ChatJsonParser& ChatJsonParser::anthropic() {
 
 std::pair<Status, std::string> VlmChatJsonParser::preprocess(
     std::string json_str) const {
+  static const bool fast_bypass = []() {
+    const char* v = std::getenv("XLLM_VLM_FAST_JSON_BYPASS");
+    return v == nullptr || std::string_view(v) != "0";
+  }();
   const bool forward_effort = forward_reasoning_effort_;
-  if (!vlm_json_needs_preprocess(json_str, forward_effort)) {
-    return {Status(), std::move(json_str)};
+  if (fast_bypass) {
+    std::string rewritten;
+    const FastVlmPreprocessResult fast_res =
+        try_fast_vlm_preprocess(json_str, forward_effort, &rewritten);
+    if (fast_res == FastVlmPreprocessResult::kUnmodified) {
+      return {Status(), std::move(json_str)};
+    }
+    if (fast_res == FastVlmPreprocessResult::kRewritten) {
+      return {Status(), std::move(rewritten)};
+    }
   }
   try {
     auto json = nlohmann::json::parse(json_str);
