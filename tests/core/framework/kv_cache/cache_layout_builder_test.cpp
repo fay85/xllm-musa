@@ -784,6 +784,96 @@ TEST(CacheLayoutBuilderTest, PersistentCheckpointViewsRetainLogicalSlots) {
 
 namespace {
 
+TEST(CacheLayoutBuilderTest, Qwen4SplitsKvHeadsIndependentlyOfLinearHeads) {
+  ParallelArgs parallel(7, 8, 2, 1, nullptr, 1);
+  ModelArgs model;
+  model.model_type("qwen4_moe")
+      .n_heads(16)
+      .n_kv_heads(8)
+      .linear_num_key_heads(4)
+      .linear_num_value_heads(4)
+      .linear_key_head_dim(2);
+  parallel.kv_split_size(2);
+  LinearAttentionPolicy policy;
+  policy.replicate_kv_heads_across_dcp = true;
+  const auto split =
+      make_cache_tensor_layout_context(parallel, model, 16, policy);
+  EXPECT_EQ(split.tp_size, 4);
+  EXPECT_EQ(split.tp_rank, 3);
+  EXPECT_EQ(split.kv_head_tp_size, 2);
+  EXPECT_EQ(kv_head_tp_rank(split), 1);
+  EXPECT_EQ(split.linear_head_tp_size, 4);
+  EXPECT_EQ(split.linear_head_tp_rank, 3);
+  auto head_tensor = [&](int64_t heads) {
+    return split.head_major_layout ? torch::zeros({2, heads, 16, 2})
+                                   : torch::zeros({2, 16, heads, 2});
+  };
+  KVCacheTensor key{
+      KVCacheTensorRole::KEY, head_tensor(4), cache_group_id(BlockType::KV)};
+  KVCacheTensor ssm{KVCacheTensorRole::SSM,
+                    torch::zeros({2, 1, 2, 2}),
+                    cache_group_id(BlockType::LINEAR),
+                    true};
+  KVCacheTensor conv{KVCacheTensorRole::CONV,
+                     torch::zeros({2, 3, 6}),
+                     cache_group_id(BlockType::LINEAR),
+                     true};
+  std::string error;
+  for (auto* tensor : {&key, &ssm, &conv}) {
+    ASSERT_TRUE(describe_cache_tensor(split, tensor, &error)) << error;
+    ASSERT_TRUE(tensor->shard_descriptor.has_value());
+    const auto& descriptor = *tensor->shard_descriptor;
+    EXPECT_FALSE(descriptor.partitioned_across_cp);
+    ASSERT_FALSE(descriptor.spans.empty());
+    for (const auto& span : descriptor.spans) {
+      EXPECT_EQ(span.owner_tp_rank, 3);
+    }
+  }
+  EXPECT_EQ(key.shard_descriptor->spans.front().logical_offset_bytes,
+            4U * 2 * 4);
+  EXPECT_EQ(ssm.shard_descriptor->spans.front().logical_offset_bytes,
+            3U * 2 * 2 * 4);
+  EXPECT_EQ(conv.shard_descriptor->spans.front().logical_offset_bytes,
+            3U * 2 * 4);
+  auto replicated = split;
+  replicated.kv_head_count = 1;
+  replicated.index_pages_per_resource = 1;
+  KVCacheTensor index{
+      KVCacheTensorRole::INDEX, head_tensor(1), cache_group_id(BlockType::KV)};
+  ASSERT_TRUE(describe_cache_tensor(replicated, &index, &error)) << error;
+  ASSERT_TRUE(index.shard_descriptor.has_value());
+  ASSERT_EQ(index.shard_descriptor->spans.size(), 1U);
+  EXPECT_EQ(index.shard_descriptor->spans.front().owner_tp_rank, 0);
+  for (int32_t rank : {1, 3}) {
+    replicated.tp_rank = rank;
+    KVCacheTensor value{KVCacheTensorRole::VALUE,
+                        head_tensor(1),
+                        cache_group_id(BlockType::KV)};
+    ASSERT_TRUE(describe_cache_tensor(replicated, &value, &error)) << error;
+    ASSERT_TRUE(value.shard_descriptor.has_value());
+    ASSERT_EQ(value.shard_descriptor->spans.size(), 1U);
+    EXPECT_EQ(value.shard_descriptor->spans.front().owner_tp_rank, rank - 1);
+  }
+
+  const auto regular =
+      make_cache_tensor_layout_context(parallel, model, 16, {});
+  EXPECT_EQ(regular.tp_size, 4);
+  EXPECT_EQ(regular.tp_rank, 3);
+  EXPECT_EQ(regular.kv_head_tp_size, 4);
+  parallel.cp_size(2);
+  const auto cp = make_cache_tensor_layout_context(parallel, model, 16, policy);
+  EXPECT_EQ(cp.tp_size, 2);
+  EXPECT_EQ(cp.tp_rank, 1);
+  EXPECT_EQ(cp.kv_head_tp_size, 2);
+  parallel.cp_size(1).kv_split_size(1).pp_size(2);
+  const auto stage =
+      make_cache_tensor_layout_context(parallel, model, 16, policy);
+  EXPECT_EQ(stage.tp_size, 2);
+  EXPECT_EQ(stage.tp_rank, 1);
+  EXPECT_EQ(stage.linear_head_tp_size, 2);
+  EXPECT_EQ(stage.linear_head_tp_rank, 1);
+}
+
 TEST(CacheLayoutBuilderTest, DescribesTokenMajorGqaHeads) {
   CacheTensorLayoutContext context;
   context.tp_rank = 1;

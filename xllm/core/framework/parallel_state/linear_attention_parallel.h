@@ -34,6 +34,9 @@ enum class LinearHeadSharding : int8_t {
 struct LinearAttentionPolicy {
   LinearHeadSharding head_sharding = LinearHeadSharding::ATTENTION_TP;
   bool requires_unsplit_kv = false;
+  // DCP peers may own different token pages for the same KV heads while
+  // recurrent state remains sharded across the full attention TP group.
+  bool replicate_kv_heads_across_dcp = false;
 };
 
 // The split width must already resolve kv_split_size=0 through CP.

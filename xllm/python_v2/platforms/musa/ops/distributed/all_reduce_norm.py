@@ -742,6 +742,19 @@ class _GraphInputRegistration:
             _graph_input_registration.reset(token)
             self._capturing = False
 
+    def clear_inputs(self) -> None:
+        self._inputs.clear()
+
+    def all_ranks_ok(self, local_ok: bool) -> bool:
+        """Vote outside graph capture, visiting communicators in the same order on every TP rank."""
+        # TP2 can use only the preallocated ping-pong slots, without recording
+        # any pointer-table shapes. Every touched communicator must vote once.
+        agreed = local_ok
+        for communicator in dict.fromkeys((*self._shapes, *self._ping_pong_initial_slot)):
+            peers = communicator._exchange(local_ok)
+            agreed = agreed and all(peers)
+        return agreed
+
     def bind(self) -> tuple[torch.Tensor, ...]:
         for communicator, shapes in self._shapes.items():
             inputs = self._inputs.get(communicator, [])

@@ -158,18 +158,28 @@ def test_model_registry_uses_the_embedded_platform(monkeypatch: pytest.MonkeyPat
     detect_device.assert_not_called()
 
 
-def test_musa_runtime_bridge_exposes_named_moe_ep(monkeypatch: pytest.MonkeyPatch) -> None:
-    tp, dp, ep = object(), object(), object()
+def test_musa_runtime_bridge_exposes_named_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python_v2.platforms.musa import runtime as musa_runtime
+    from xllm.python_v2.platforms.npu import runtime as npu_runtime
+
+    tp = object()
+    groups = {name: object() for name in ("dp", "moe_ep", "moe_tp", "pp", "dcp")}
     monkeypatch.setattr(legacy_distributed, "tp_group", lambda _device: tp)
-    monkeypatch.setattr(collectives, "named_group", lambda name, _device: {"dp": dp, "moe_ep": ep}.get(name))
-    assert python_v2_executor._runtime_distributed_groups({"platform": "musa", "device": "musa:0"}) == {
+    monkeypatch.setattr(collectives, "named_group", lambda name, _device: groups.get(name))
+    assert python_v2_executor._runtime_distributed_groups({"device": "musa:0"}, musa_runtime) == {
         "tp": tp,
-        "dp": dp,
-        "moe_ep": ep,
+        **groups,
     }
-    assert python_v2_executor._runtime_distributed_groups({"platform": "npu", "device": "npu:0"}) == {
+    assert python_v2_executor._runtime_distributed_groups({"device": "npu:0"}, npu_runtime) == {
         "tp": tp,
-        "dp": dp,
+        "dp": groups["dp"],
+    }
+    npu_moe = {"device": "privateuseone:0", "num_experts": 8}
+    assert python_v2_executor._runtime_distributed_groups(npu_moe, npu_runtime) == {
+        "tp": tp,
+        "dp": groups["dp"],
+        "moe_ep": groups["moe_ep"],
+        "moe_tp": groups["moe_tp"],
     }
 
 
@@ -204,7 +214,7 @@ def test_common_executor_preserves_opaque_data_and_delegates(monkeypatch: pytest
 
     monkeypatch.setattr(python_v2_executor, "initialize_runtime", initialize_runtime)
     groups = {"tp": object()}
-    monkeypatch.setattr(python_v2_executor, "_runtime_distributed_groups", lambda config: groups)
+    monkeypatch.setattr(python_v2_executor, "_runtime_distributed_groups", lambda config, runtime: groups)
     monkeypatch.setitem(sys.modules, "xllm_runtime", SimpleNamespace(platform="fake-platform"))
     model = nn.Identity()
     adapter = python_v2_executor.PythonV2Executor(model, {}, 4, 8)
@@ -265,7 +275,7 @@ def test_common_executor_converts_stage_output_for_cpp(monkeypatch: pytest.Monke
     )
     runtime = SimpleNamespace(create_executor=lambda *args, **kwargs: platform_executor)
     monkeypatch.setattr(python_v2_executor, "initialize_runtime", lambda platform: runtime)
-    monkeypatch.setattr(python_v2_executor, "_runtime_distributed_groups", lambda config: {})
+    monkeypatch.setattr(python_v2_executor, "_runtime_distributed_groups", lambda config, runtime: {})
     adapter = python_v2_executor.PythonV2Executor(nn.Identity(), {"platform": "npu", "model_type": "qwen3_5_text"}, 4)
 
     output = adapter.execute(

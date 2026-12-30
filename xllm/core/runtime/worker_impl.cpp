@@ -1071,16 +1071,13 @@ KVCacheEstimateOptions WorkerImpl::cache_estimate_options(int64_t bytes) const {
   estimate.indexer_cache_dtype = config.indexer_cache_dtype();
   estimate.cache_size_in_bytes = bytes;
   estimate.block_size = options_.block_size();
-  estimate.world_size = parallel_args_.world_size() / parallel_args_.dp_size() /
-                        parallel_args_.cp_size();
-  CHECK_GT(estimate.world_size, 0);
+  const auto heads =
+      resolve_cache_head_topology(parallel_args_, linear_attention_policy_);
+  estimate.world_size = heads.attention_tp_size;
   const int64_t kv_heads = args.n_kv_heads().value_or(args.n_heads());
-  estimate.n_local_kv_heads =
-      std::max<int64_t>(1, kv_heads / estimate.world_size);
+  estimate.n_local_kv_heads = std::max<int64_t>(1, kv_heads / heads.kv_tp_size);
   if (has_linear_attention_layers(args)) {
-    const int64_t head_tp_size = linear_head_tp_size(linear_attention_policy_,
-                                                     estimate.world_size,
-                                                     parallel_args_.cp_size());
+    const int64_t head_tp_size = heads.linear_tp_size;
     estimate.n_local_linear_k_heads =
         std::max<int64_t>(1, args.linear_num_key_heads() / head_tp_size);
     estimate.n_local_linear_v_heads =
@@ -1189,14 +1186,12 @@ KVCacheCapacity WorkerImpl::estimate_model_cache_capacity(
 
 KVCacheShape WorkerImpl::make_cache_shape(
     const KVCacheCapacity& capacity) const {
-  const int64_t tp_size = parallel_args_.world_size() /
-                          parallel_args_.dp_size() / parallel_args_.cp_size();
-  return KVCacheShape(
-      capacity,
-      context_.get_model_args(),
-      tp_size,
-      linear_head_tp_size(
-          linear_attention_policy_, tp_size, parallel_args_.cp_size()));
+  const auto heads =
+      resolve_cache_head_topology(parallel_args_, linear_attention_policy_);
+  return KVCacheShape(capacity,
+                      context_.get_model_args(),
+                      heads.kv_tp_size,
+                      heads.linear_tp_size);
 }
 
 CacheBlockCounts WorkerImpl::allocated_hbm_blocks(
@@ -3193,6 +3188,17 @@ bool WorkerImpl::init_model_from_path(
           linear_attention_policy_,
           parallel_args_.kv_split_size_effective());
   CHECK(!linear_kv_split_error.has_value()) << linear_kv_split_error.value();
+  if (linear_attention_policy_.replicate_kv_heads_across_dcp &&
+      parallel_args_.cp_size() == 1 &&
+      parallel_args_.kv_split_size_effective() > 1) {
+    const auto heads =
+        resolve_cache_head_topology(parallel_args_, linear_attention_policy_);
+    const int64_t kv_heads = args.n_kv_heads().value_or(args.n_heads());
+    CHECK_GT(kv_heads, 0);
+    CHECK(kv_heads % heads.kv_tp_size == 0 || heads.kv_tp_size % kv_heads == 0)
+        << "DCP requires evenly sharded or replicated KV heads: kv_heads="
+        << kv_heads << ", kv_tp_size=" << heads.kv_tp_size;
+  }
   auto quant_args = model_loader->quant_args();
   configure_model(args, *model_loader);
   const bool embedding_mode = options_.task_type() == "embed";

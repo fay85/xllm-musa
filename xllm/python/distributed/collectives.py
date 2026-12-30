@@ -38,9 +38,11 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed import ProcessGroup
 
-_GROUP_NAMES = frozenset(("tp", "dp", "moe_tp", "moe_ep", "cp", "layerwise", "dcp", "engram_dp", "prefill_kv_owner"))
+_GROUP_NAMES = frozenset(
+    ("tp", "dp", "moe_tp", "moe_ep", "cp", "layerwise", "dcp", "pp", "engram_dp", "prefill_kv_owner")
+)
 # ``tp`` and ``moe_tp`` own a contiguous block of global ranks, while ``dp``,
-# ``moe_ep``, ``cp`` and ``dcp`` stride across those blocks. Context groups also
+# ``moe_ep``, ``cp`` and ``dcp`` stride across those blocks. Context and pipeline groups also
 # need the within-DP stride when their world contains multiple DP cohorts.
 # ``cp`` strides by the attention TP size: ranks sharing a (dp, tp) slot but
 # holding different sequence shards form one CP group, matching the C++
@@ -167,13 +169,17 @@ def _group_memberships(
     if world_size <= 0 or global_world_size % world_size:
         raise ValueError(f"{group_name} size {world_size} does not divide the world size {global_world_size}")
     if group_stride is not None:
-        if group_name not in ("cp", "dcp") or group_stride <= 0 or global_world_size % (world_size * group_stride):
-            raise ValueError("CP/DCP group stride must describe complete DP cohorts")
-        # Context parallelism varies within one DP cohort; a global stride instead mixes
-        # different requests whenever DP > 1.
+        if (
+            group_name not in ("cp", "dcp", "pp")
+            or group_stride <= 0
+            or global_world_size % (world_size * group_stride)
+        ):
+            raise ValueError("CP/DCP/PP group stride must describe complete DP cohorts")
+        # PP and context groups vary within one DP cohort. A global stride
+        # would mix requests whenever DP > 1.
         cohort_size = world_size * group_stride
         return [
-            [base + tp_rank + cp_rank * group_stride for cp_rank in range(world_size)]
+            [base + tp_rank + offset * group_stride for offset in range(world_size)]
             for base in range(0, global_world_size, cohort_size)
             for tp_rank in range(group_stride)
         ]

@@ -30,6 +30,23 @@ limitations under the License.
 
 namespace xllm {
 
+inline int32_t kv_head_tp_rank(const CacheTensorLayoutContext& context) {
+  return context.kv_head_tp_size > 0 ? context.tp_rank % context.kv_head_tp_size
+                                     : context.tp_rank;
+}
+
+struct CacheHeadTopology {
+  int32_t attention_tp_size;
+  int32_t attention_tp_rank;
+  int32_t kv_tp_size;
+  int32_t linear_tp_size;
+  int32_t linear_tp_rank;
+};
+
+CacheHeadTopology resolve_cache_head_topology(
+    const ParallelArgs& parallel_args,
+    const LinearAttentionPolicy& policy);
+
 CacheTensorLayoutContext make_cache_tensor_layout_context(
     const ParallelArgs& parallel_args,
     const ModelArgs& model_args,

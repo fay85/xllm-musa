@@ -30,6 +30,9 @@ _SUPPORTED_GROUPS = frozenset(
         "dp",
         "cp",
         "moe_ep",
+        "moe_tp",
+        "dcp",
+        "pp",
         "dit_tp",
         "dit_sp",
         "dit_cfg",
@@ -98,14 +101,15 @@ def cp_broadcast(
 ) -> dist.Work | None:
     group = cp_group(tensor.device if device is None else device)
     global_src = dist.get_global_rank(group, src_rank)
+    if _is_musa_device(tensor.device) and _is_host_group(group):
+        _broadcast_host(tensor, group, global_src)
+        return None
     return dist.broadcast(tensor, src=global_src, group=group, async_op=async_op)
 
 
 def cp_all_gather(local: torch.Tensor, *, device: torch.device | str | None = None) -> torch.Tensor:
     group = cp_group(local.device if device is None else device)
-    outputs = [torch.empty_like(local) for _ in range(group.size())]
-    dist.all_gather(outputs, local.contiguous(), group=group)
-    return torch.stack(outputs, dim=0)
+    return _gather_and_concat(local.contiguous().unsqueeze(0), 0, group)
 
 
 def _group(name: str, device: torch.device | str) -> dist.ProcessGroup:
@@ -219,6 +223,10 @@ def _can_use_row_argmax(logits: torch.Tensor) -> bool:
     return 0 < rows <= _ROW_ARGMAX_MAX_GRID_Y
 
 
+def _is_host_group(group: dist.ProcessGroup) -> bool:
+    return dist.get_backend(group) == "gloo"
+
+
 def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tensor:
     group = _group("tp", value.device)
     if group.size() != world_size:
@@ -256,9 +264,37 @@ def all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tenso
                     op_name="all_gather",
                 ):
                     return full
-    outputs = [torch.empty_like(value) for _ in range(world_size)]
-    dist.all_gather(outputs, value.contiguous(), group=group)
-    return torch.cat(outputs, dim=dim)
+    return _gather_tensor(value, dim, group)
+
+
+def _gather_tensor(value: torch.Tensor, dim: int, group: dist.ProcessGroup) -> torch.Tensor:
+    world_size = group.size()
+    rank_dim = dim if dim >= 0 else value.ndim + dim
+    contiguous = value.contiguous()
+    if _is_musa_device(contiguous.device) and _is_host_group(group):
+        return _gather_and_concat(contiguous, dim, group)
+    if rank_dim == 0 and contiguous.ndim > 0:
+        out_shape = (world_size * contiguous.shape[0], *contiguous.shape[1:])
+        output = torch.empty(out_shape, dtype=contiguous.dtype, device=contiguous.device)
+        dist.all_gather_into_tensor(output, contiguous, group=group)
+        return output
+    if rank_dim == 1 and contiguous.ndim >= 2 and contiguous.shape[0] == 1:
+        flat_in = contiguous.squeeze(0)
+        flat_out = torch.empty(
+            (world_size * flat_in.shape[0], *flat_in.shape[1:]),
+            dtype=contiguous.dtype,
+            device=contiguous.device,
+        )
+        dist.all_gather_into_tensor(flat_out, flat_in, group=group)
+        return flat_out.unsqueeze(0)
+    return _gather_and_concat(contiguous, dim, group)
+
+
+def _gather_and_concat(value: torch.Tensor, dim: int, group: dist.ProcessGroup) -> torch.Tensor:
+    local = value.cpu() if _is_musa_device(value.device) and _is_host_group(group) else value
+    outputs = [torch.empty_like(local) for _ in range(group.size())]
+    dist.all_gather(outputs, local, group=group)
+    return torch.cat(outputs, dim=dim).to(value.device)
 
 
 def tp_all_gather(value: torch.Tensor, *, dim: int, world_size: int) -> torch.Tensor:
@@ -304,8 +340,24 @@ def tp_broadcast(value: torch.Tensor, *, src_rank: int) -> None:
     group = _group("tp", value.device)
     if not 0 <= src_rank < group.size():
         raise ValueError(f"Invalid TP broadcast source rank {src_rank} for world size {group.size()}")
-    global_src = dist.get_global_rank(group, src_rank) if dist.is_initialized() else src_rank
-    dist.broadcast(value, src=global_src, group=group)
+    _broadcast(value, group, src_rank)
+
+
+def _broadcast_host(value: torch.Tensor, group: dist.ProcessGroup, source: int) -> None:
+    host = value.contiguous().cpu()
+    dist.broadcast(host, src=source, group=group)
+    value.copy_(host)
+
+
+def _broadcast(value: torch.Tensor, group: dist.ProcessGroup, src_rank: int) -> None:
+    source = dist.get_global_rank(group, src_rank) if dist.is_initialized() else src_rank
+    if _is_musa_device(value.device) and _is_host_group(group):
+        _broadcast_host(value, group, source)
+        return
+    buffer = value.contiguous()
+    dist.broadcast(buffer, src=source, group=group)
+    if buffer is not value:
+        value.copy_(buffer)
 
 
 def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
@@ -400,6 +452,16 @@ def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
     return tokens
 
 
+def _group_reduce(value: torch.Tensor, group: dist.ProcessGroup, op: dist.ReduceOp.RedOpType | None = None) -> None:
+    buffer = value.contiguous().cpu() if _is_musa_device(value.device) and _is_host_group(group) else value
+    if op is None:
+        dist.all_reduce(buffer, group=group)
+    else:
+        dist.all_reduce(buffer, op=op, group=group)
+    if buffer is not value:
+        value.copy_(buffer)
+
+
 def tp_all_reduce(value: torch.Tensor) -> None:
     group = _group("tp", value.device)
     reducer = _TP_REDUCERS.get((_device_key(value.device), group))
@@ -408,7 +470,7 @@ def tp_all_reduce(value: torch.Tensor) -> None:
     runtime = sys.modules.get("xllm_runtime")
     if runtime is not None and runtime.tp_all_reduce(value) is not None:
         return
-    dist.all_reduce(value, group=group)
+    _group_reduce(value, group)
 
 
 def dp_all_true(value: bool, *, device: torch.device | str, world_size: int) -> bool:
@@ -420,7 +482,8 @@ def dp_all_true(value: bool, *, device: torch.device | str, world_size: int) -> 
     group = _group("dp", device)
     if group.size() != world_size:
         raise ValueError("Data-parallel group size mismatch")
-    decision = torch.tensor(int(value), dtype=torch.int32, device=device)
+    decision_device = "cpu" if _is_musa_device(torch.device(device)) and _is_host_group(group) else device
+    decision = torch.tensor(int(value), dtype=torch.int32, device=decision_device)
     dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=group)
     return bool(decision.item())
 
@@ -431,7 +494,7 @@ def moe_ep_all_reduce(value: torch.Tensor) -> None:
     native_reduce = getattr(sys.modules.get("xllm_runtime"), "moe_ep_all_reduce", None)
     if native_reduce is not None and native_reduce(value) is not None:
         return
-    dist.all_reduce(value, group=_group("moe_ep", value.device))
+    _group_reduce(value, _group("moe_ep", value.device))
 
 
 def group_all_reduce(
@@ -445,34 +508,26 @@ def group_all_reduce(
     group = _group(group_name, value.device)
     if group.size() <= 1:
         return value
-    dist.all_reduce(value, op=op, group=group)
+    _group_reduce(value, group, op)
     return value
 
 
-def group_all_gather(value: torch.Tensor, *, dim: int, group_name: str) -> torch.Tensor:
+def group_all_gather(
+    value: torch.Tensor,
+    *,
+    dim: int,
+    world_size: int | None = None,
+    group_name: str,
+) -> torch.Tensor:
     group = _group(group_name, value.device)
+    if world_size is not None and world_size != group.size():
+        raise ValueError(f"{group_name} process group size mismatch: expected {world_size}, got {group.size()}")
     world_size = group.size()
     if world_size <= 1:
         return value
-    rank_dim = dim if dim >= 0 else value.ndim + dim
-    contiguous = value.contiguous()
-    if rank_dim == 0:
-        out_shape = (world_size * contiguous.shape[0], *contiguous.shape[1:])
-        output = torch.empty(out_shape, dtype=contiguous.dtype, device=contiguous.device)
-        dist.all_gather_into_tensor(output, contiguous, group=group)
-        return output
-    if rank_dim == 1 and contiguous.ndim >= 2 and contiguous.shape[0] == 1:
-        flat_in = contiguous.squeeze(0)
-        flat_out = torch.empty(
-            (world_size * flat_in.shape[0], *flat_in.shape[1:]),
-            dtype=contiguous.dtype,
-            device=contiguous.device,
-        )
-        dist.all_gather_into_tensor(flat_out, flat_in, group=group)
-        return flat_out.unsqueeze(0)
-    outputs = [torch.empty_like(contiguous) for _ in range(world_size)]
-    dist.all_gather(outputs, contiguous, group=group)
-    return torch.cat(outputs, dim=rank_dim)
+    if group_name == "tp":
+        return all_gather(value, dim=dim, world_size=world_size)
+    return _gather_tensor(value, dim, group)
 
 
 def group_all_to_all_single(
@@ -487,14 +542,58 @@ def group_all_to_all_single(
     if group.size() <= 1:
         output.copy_(input_tensor)
         return output
+    if _is_musa_device(input_tensor.device) and _is_host_group(group):
+        host = torch.empty_like(output, device="cpu")
+        dist.all_to_all_single(host, input_tensor.contiguous().cpu(), group=group)
+        output.copy_(host)
+        return output
     dist.all_to_all_single(output, input_tensor.contiguous(), group=group)
     return output
+
+
+def tp_reduce_scatter(value: torch.Tensor, *, world_size: int) -> torch.Tensor:
+    group = _group("tp", value.device)
+    if value.ndim < 1 or world_size < 1 or group.size() != world_size or value.size(0) % world_size:
+        raise ValueError("Invalid TP reduce-scatter layout")
+    local_rows = value.size(0) // world_size
+    if _is_host_group(group):
+        reduced = value.to(device="cpu", copy=True, memory_format=torch.contiguous_format)
+        _group_reduce(reduced, group)
+        return reduced.narrow(0, group.rank() * local_rows, local_rows).to(value.device, copy=True)
+    result = value.new_empty((local_rows, *value.shape[1:]))
+    dist.reduce_scatter_tensor(result, value.contiguous(), group=group)
+    return result
+
+
+def group_all_gather_variable(value: torch.Tensor, counts: tuple[int, ...], group_name: str) -> torch.Tensor:
+    group = _group(group_name, value.device)
+    size = group.size()
+    if len(counts) != size or any(count < 0 for count in counts) or len(value) != counts[group.rank()]:
+        raise ValueError(f"Invalid {group_name} token counts for variable all-gather")
+    rows = max(counts)
+    if rows == 0:
+        return value
+    if len(value) < rows:
+        padded = value.new_zeros((rows, *value.shape[1:]))
+        padded[: len(value)].copy_(value)
+        value = padded
+    gathered = group_all_gather(value, dim=0, world_size=size, group_name=group_name)
+    if all(count == rows for count in counts):
+        return gathered
+    return torch.cat([gathered[index * rows : index * rows + count] for index, count in enumerate(counts)])
+
+
+def group_broadcast(value: torch.Tensor, *, src_rank: int, group_name: str) -> None:
+    _broadcast(value, _group(group_name, value.device), src_rank)
 
 
 def group_send(tensor: torch.Tensor, dst_local_rank: int, *, group_name: str) -> None:
     group = _group(group_name, tensor.device)
     global_dst = dist.get_global_rank(group, dst_local_rank)
-    dist.send(tensor.contiguous(), dst=global_dst, group=group)
+    contiguous = tensor.contiguous()
+    if _is_musa_device(tensor.device) and _is_host_group(group):
+        contiguous = contiguous.cpu()
+    dist.send(contiguous, dst=global_dst, group=group)
 
 
 def group_recv(tensor: torch.Tensor, src_local_rank: int, *, group_name: str) -> torch.Tensor:
@@ -502,5 +601,10 @@ def group_recv(tensor: torch.Tensor, src_local_rank: int, *, group_name: str) ->
         raise ValueError("group_recv destination tensor must be contiguous")
     group = _group(group_name, tensor.device)
     global_src = dist.get_global_rank(group, src_local_rank)
+    if _is_musa_device(tensor.device) and _is_host_group(group):
+        cpu_buf = torch.empty_like(tensor, device="cpu")
+        dist.recv(cpu_buf, src=global_src, group=group)
+        tensor.copy_(cpu_buf)
+        return tensor
     dist.recv(tensor, src=global_src, group=group)
     return tensor

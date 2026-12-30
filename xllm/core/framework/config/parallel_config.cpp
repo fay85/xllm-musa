@@ -78,6 +78,8 @@ DEFINE_int32(ep_size, 1, "Expert parallel group size.");
 
 DEFINE_int32(cp_size, 1, "Context parallel size for DSA attention.");
 
+DEFINE_int32(pp_size, 1, "Pipeline parallel stage count.");
+
 DEFINE_int32(
     layerwise_split_size,
     1,
@@ -143,6 +145,8 @@ void ParallelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dp_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(ep_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(cp_size);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(pp_size);
+  CHECK_GE(pp_size_, 1) << "pp_size must be at least 1";
   XLLM_CONFIG_ASSIGN_FROM_FLAG(layerwise_split_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(kv_split_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(tp_size);
@@ -163,6 +167,8 @@ void ParallelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dp_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(ep_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(cp_size);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(pp_size);
+  CHECK_GE(pp_size_, 1) << "pp_size must be at least 1";
   XLLM_CONFIG_ASSIGN_FROM_JSON(layerwise_split_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(kv_split_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(tp_size);
@@ -185,6 +191,7 @@ void ParallelConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, dp_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, ep_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, cp_size);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, pp_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, layerwise_split_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

@@ -120,6 +120,10 @@ def initialize_runtime() -> None:
     _INITIALIZED = True
 
 
+def extra_distributed_groups(_config: Mapping[str, object]) -> tuple[str, ...]:
+    return ("moe_ep", "moe_tp", "pp", "dcp")
+
+
 def create_executor(
     model: object,
     config: dict[str, object],

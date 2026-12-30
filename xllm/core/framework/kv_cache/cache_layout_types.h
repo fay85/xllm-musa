@@ -75,6 +75,10 @@ struct CacheTensorLayoutContext {
   // Physical pool entries per INDEX block; zero uses block_token_capacity.
   int64_t index_block_capacity = 0;
   int64_t index_pages_per_resource = 0;
+  // A DCP stripe may cover the same KV heads on a different set of workers.
+  // Derive the head rank from the current worker when enumerating host planes.
+  // Zero width keeps the full attention TP layout.
+  int32_t kv_head_tp_size = 0;
   int64_t kv_head_count = 0;
   int64_t index_head_count = 0;
   // Zero size uses attention TP; otherwise recurrent heads have their own

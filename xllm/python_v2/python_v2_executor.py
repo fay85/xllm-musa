@@ -80,28 +80,21 @@ def _legacy_output(output: object) -> object:
     return output
 
 
-def _runtime_distributed_groups(config: dict[str, object]) -> dict[str, object]:
+def _runtime_distributed_groups(config: dict[str, object], runtime: object) -> dict[str, object]:
     """Resolve C++-initialized legacy process groups for the platform adapter."""
     from xllm.python import distributed as legacy_distributed
     from xllm.python.distributed.collectives import named_group
 
     device = str(config.get("device", "npu"))
-    accessors = (
-        ("tp", lambda: legacy_distributed.tp_group(device)),
-        ("dp", lambda: named_group("dp", device)),
-        ("cp", lambda: named_group("cp", device)),
-    )
-    if device.split(":")[0] in ("npu", "privateuseone") and int(config.get("num_experts") or 0) > 0:
-        accessors += (
-            ("moe_ep", lambda: named_group("moe_ep", device)),
-            ("moe_tp", lambda: named_group("moe_tp", device)),
-        )
-    if config.get("platform") == "musa":
-        accessors += (("moe_ep", lambda: named_group("moe_ep", device)),)
+    names = ("tp", "dp", "cp")
+    extra_groups = getattr(runtime, "extra_distributed_groups", None)
+    if extra_groups is not None:
+        names += extra_groups(config)
+
     groups: dict[str, object] = {}
-    for name, accessor in accessors:
+    for name in names:
         try:
-            group = accessor()
+            group = legacy_distributed.tp_group(device) if name == "tp" else named_group(name, device)
         except RuntimeError:
             continue
         if group is not None:
@@ -124,7 +117,7 @@ class PythonV2Executor:
         config["platform"] = platform
         config.setdefault("device", platform)
         runtime = initialize_runtime(platform)
-        distributed_groups = _runtime_distributed_groups(config)
+        distributed_groups = _runtime_distributed_groups(config, runtime)
         create_executor = getattr(runtime, "create_executor", None)
         if not callable(create_executor):
             raise RuntimeError(f"python_v2 platform runtime {platform!r} does not create executors")

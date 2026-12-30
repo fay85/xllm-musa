@@ -476,6 +476,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
   // Spawned workers restore these process-local configs from one JSON arg.
   nlohmann::ordered_json worker_config;
   worker_config["sp_mode"] = options.sp_mode();
+  worker_config["pp_size"] = ParallelConfig::get_instance().pp_size();
   DiTConfig::get_instance().append_config_json(worker_config);
   LoadConfig::get_instance().append_config_json(worker_config);
   MultimodalConfig::get_instance().append_config_json(worker_config);

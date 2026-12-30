@@ -122,6 +122,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
   tp_group_ = parallel_args.tp_group_;
   cp_size_ = parallel_args.cp_size();
   cp_rank_ = parallel_args.cp_rank();
+  pp_size_ = parallel_args.pp_size();
+  pp_rank_ = parallel_args.pp_rank();
   layerwise_split_size_ = parallel_args.layerwise_split_size();
   kv_split_size_ = parallel_args.kv_split_size_effective();
   kv_split_rank_ = parallel_args.kv_split_rank();
@@ -461,6 +463,21 @@ PyCausalLM::PyCausalLM(const ModelContext& context, bool is_vlm)
                          cp_group_index,
                          tp_size_);
     }
+    if (pp_size_ > 1) {
+      const int32_t pp_stride = static_cast<int32_t>(tp_size_);
+      const int32_t pp_group_index =
+          static_cast<int32_t>(dp_rank_ * pp_stride + tp_rank_);
+      init_process_group("pp",
+                         parallel_args.python_rendezvous_host_,
+                         parallel_args.python_rendezvous_port_,
+                         pp_rank_,
+                         pp_size_,
+                         c10::str(device_),
+                         global_rank,
+                         global_world_size,
+                         pp_group_index,
+                         pp_stride);
+    }
     const int32_t kv_split_size = parallel_args.kv_split_size_effective();
 #if defined(USE_NPU)
     if (!is_deepseek_v4 && enable_mla_ && kv_split_size > 1 &&
@@ -767,13 +784,10 @@ py::dict PyCausalLM::build_model_config(const ModelContext& context) const {
   d["engram_config"] = ModelConfig::get_instance().engram_config();
   d["enable_swa_bounded_replay"] =
       ModelConfig::get_instance().enable_swa_bounded_replay();
-  // Env-driven Python config fields the embedded executor reads. Pipeline
-  // parallelism is not wired through for the Python model yet, so it is pinned
-  // to 1 explicitly (engram requires PP=1). xllm loads .safetensors weights, so
-  // the load format is fixed to "safetensors". DCP is the live KV-split size:
-  // forwarding the effective value lets the Python engram gate reject DCP>1
-  // instead of always seeing a hardcoded 1 (kv_split_size_ defaults to 1).
-  d["pp_size"] = 1;
+  d["pp_size"] = pp_size_;
+#if defined(USE_MUSA)
+  d["pp_rank"] = pp_rank_;
+#endif
   d["load_format"] = std::string("safetensors");
 #if defined(USE_NPU)
   d["enable_fused_mc2"] = KernelConfig::get_instance().enable_fused_mc2() > 0;

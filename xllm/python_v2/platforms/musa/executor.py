@@ -218,6 +218,9 @@ class MusaExecutor:
         is_mtp = model_type in QWEN3_5_MTP_REGISTRATION.model_types or model_type in QWEN4_MTP_REGISTRATION.model_types
         if is_draft and not (block_draft or is_mtp):
             raise NotImplementedError("Unsupported python_v2 MUSA draft model")
+        pp_size = int(config.get("pp_size", 1))
+        if pp_size != 1 and getattr(getattr(model, "cfg", None), "pp_size", 1) != pp_size:
+            raise NotImplementedError("MUSA PP requires a model partitioned into pipeline stages")
         cp_size = int(config.get("cp_size", 1))
         if cp_size not in (1, 2):
             raise NotImplementedError("python_v2 MUSA supports cp_size 1 or 2 only")
@@ -253,6 +256,10 @@ class MusaExecutor:
             cp_group = distributed.cp_group(str(config["device"]))
             if cp_group.size() != cp_size or cp_group.rank() != int(config.get("cp_rank", 0)):
                 raise ValueError("MUSA CP process group does not match the model configuration")
+        if pp_size > 1:
+            pp_group = distributed.named_group("pp", str(config["device"]))
+            if pp_group is None or pp_group.size() != pp_size or pp_group.rank() != int(config.get("pp_rank", 0)):
+                raise ValueError("MUSA PP process group does not match the model configuration")
         self.model = model
         self._is_draft = is_draft
         self._cp_size = cp_size

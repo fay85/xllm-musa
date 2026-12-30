@@ -235,6 +235,8 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   int64_t layerwise_split_rank_ = 0;
   int64_t kv_split_size_ = 1;
   int64_t kv_split_rank_ = 0;
+  int64_t pp_size_ = 1;
+  int64_t pp_rank_ = 0;
   ProcessGroup* tp_group_ = nullptr;
   ProcessGroup* dp_group_ = nullptr;
   ProcessGroup* moe_tp_group_ = nullptr;

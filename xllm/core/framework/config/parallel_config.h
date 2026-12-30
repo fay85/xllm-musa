@@ -44,6 +44,7 @@ class ParallelConfig final {
         {"dp_size",
          "ep_size",
          "cp_size",
+         "pp_size",
          "layerwise_split_size",
          "kv_split_size",
          "tp_size",
@@ -64,6 +65,8 @@ class ParallelConfig final {
   PROPERTY(int32_t, ep_size) = 1;
 
   PROPERTY(int32_t, cp_size) = 1;
+
+  PROPERTY(int32_t, pp_size) = 1;
 
   PROPERTY(int32_t, layerwise_split_size) = 1;
 

@@ -44,10 +44,13 @@ from xllm.python_v2.platforms.npu.runners.factory import NpuRunnerBackendFactory
 def test_tp_all_reduce_uses_native_owner_without_skipping_or_repeating_reduction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from xllm.python_v2.platforms.musa.ops import sequence_parallel as sp
     from xllm.python_v2.platforms.musa.ops.distributed import communication
 
     value = torch.zeros(1)
-    group = object()
+    group = Mock()
+    group.size.return_value = 2
+    group.rank.return_value = 1
     native = Mock(side_effect=lambda tensor: tensor.add_(2))
     fallback = Mock(side_effect=lambda tensor, *, group: tensor.add_(3))
     monkeypatch.setitem(sys.modules, "xllm_runtime", SimpleNamespace(tp_all_reduce=native))
@@ -85,6 +88,19 @@ def test_tp_all_reduce_uses_native_owner_without_skipping_or_repeating_reduction
         communication.tp_all_reduce(value)
     native.assert_not_called()
     fallback.assert_not_called()
+
+    monkeypatch.setattr(communication.dist, "get_backend", lambda group: "gloo")
+    fallback.side_effect = lambda tensor, *, group: tensor.mul_(2)
+    for total in (0, 1, 3):
+        full = torch.arange(1, total * 2 + 1).reshape(total, 2)
+        shard = sp.sp_shard(full, sp.sp_local_rows(total, 2), tp_rank=1)
+        scattered = sp.sp_reduce_scatter(full, tp_size=2)
+        assert torch.equal(scattered, shard * 2)
+        assert scattered.untyped_storage().nbytes() == scattered.numel() * scattered.element_size()
+    with pytest.raises(ValueError):
+        sp.sp_shard(torch.ones(1), local_rows=0, tp_rank=0)
+    with pytest.raises(ValueError):
+        sp.sp_reduce_scatter(torch.tensor(1), tp_size=2)
 
 
 def test_gdn_verify_fp8_model_admission_keeps_measured_batch_boundary() -> None:
@@ -208,6 +224,12 @@ def test_tp_projection_output_reuses_storage_outside_graph_capture() -> None:
             assert tp2_other._staging_slot == 1
             p_cap = tp2_active.projection_output(2)
             assert p_cap is not None and p_cap.data_ptr() == tp2_active._input_buffers[0].data_ptr()
+        tp2_active._exchange = Mock(return_value=[True, False])
+        assert not registration.all_ranks_ok(True)
+        tp2_active._exchange.assert_called_once_with(True)
+        tp2_active._exchange.return_value = [True, True]
+        assert not registration.all_ranks_ok(False)
+        assert registration.all_ranks_ok(True)
         # Odd-count capture ending with skip_end_barrier=True must be rejected.
         with prepare_tp_norm_inputs() as registration:
             registration.track_ping_pong_warmup(tp2_active)
@@ -990,8 +1012,10 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
 
     group = Mock()
     group.size.return_value = 2
+    group.rank.return_value = 0
     monkeypatch.setattr(communication, "_group", lambda name, device: group)
     monkeypatch.setattr(communication, "_is_musa_device", lambda device: True)
+    monkeypatch.setattr(communication.dist, "get_backend", lambda group: "mccl")
 
     all_reduce_fallback = Mock(side_effect=AssertionError("MCCL dist.all_reduce must not run"))
     monkeypatch.setattr(communication.dist, "all_reduce", all_reduce_fallback)
@@ -1003,6 +1027,12 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
 
     all_gather_fallback = Mock(side_effect=fake_all_gather)
     monkeypatch.setattr(communication.dist, "all_gather", all_gather_fallback)
+
+    def gather_into(output: torch.Tensor, value: torch.Tensor, *, group: object) -> None:
+        fake_all_gather(list(output.chunk(group.size())), value, group=group)
+
+    tensor_gather = Mock(side_effect=gather_into)
+    monkeypatch.setattr(communication.dist, "all_gather_into_tensor", tensor_gather)
 
     def fake_pack(dtype: str, local_vocab: int):
         del dtype, local_vocab
@@ -1078,7 +1108,9 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
         warm_tokens = communication.tp_argmax(logits, 2)
     assert warm_gathered.shape == (2, 16)
     assert warm_tokens.tolist() == [6, 7]
-    assert all_gather_fallback.call_count == 2
+    assert all_gather_fallback.call_count == 1
+    tensor_gather.assert_called_once()
+    tensor_gather.reset_mock()
     all_reduce_fallback.assert_not_called()
 
     all_gather_fallback.reset_mock()
@@ -1088,6 +1120,7 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
     torch.testing.assert_close(captured_gathered[:, :8], shard)
     torch.testing.assert_close(captured_gathered[:, 8:], shard + 2)
     assert captured_tokens.tolist() == [7, 7]
+    tensor_gather.assert_not_called()
     all_gather_fallback.assert_not_called()
     all_reduce_fallback.assert_not_called()
 
@@ -1108,9 +1141,11 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
         communication.all_gather(wide_shard, dim=-1, world_size=4)
         communication.tp_argmax(wide_logits, 4)
     all_gather_fallback.reset_mock()
+    tensor_gather.reset_mock()
     with registration.capture():
         gathered = communication.all_gather(wide_shard, dim=-1, world_size=4)
         tokens = communication.tp_argmax(wide_logits, 4)
+    tensor_gather.assert_not_called()
     torch.testing.assert_close(gathered, wide_shard.repeat(1, 4))
     torch.testing.assert_close(tokens, 3 * wide_logits.shape[1] + wide_logits.argmax(-1))
     all_gather_fallback.assert_not_called()
@@ -1134,19 +1169,31 @@ def test_ipc_all_gather_and_tp_argmax_warmup_capture_and_rejection(
     monkeypatch.setattr(communication, "_TP_REDUCERS", {("cpu", group): rejector.reduce})
     monkeypatch.setitem(sys.modules, "xllm_runtime", SimpleNamespace(tp_all_reduce=lambda tensor: None))
 
+    tensor_gather.reset_mock()
     all_gather_fallback.reset_mock()
     eager_gathered = communication.all_gather(shard, dim=-1, world_size=2)
     eager_tokens = communication.tp_argmax(logits, 2)
     assert eager_gathered.shape == (2, 16)
     assert eager_tokens.tolist() == [6, 7]
-    assert all_gather_fallback.call_count == 2
+    assert all_gather_fallback.call_count == 1
+    tensor_gather.assert_called_once()
+    tensor_gather.reset_mock()
     all_reduce_fallback.assert_not_called()
 
+    variable = communication.group_all_gather_variable(shard[:1], (1, 0), "tp")
+    assert torch.equal(variable, shard[:1])
+    tensor_gather.assert_called_once()
+    tensor_gather.reset_mock()
+    row = communication.group_all_gather(shard[:1], dim=1, group_name="tp")
+    assert torch.equal(row, torch.cat([shard[:1], shard[:1] + 1], dim=1))
+    tensor_gather.assert_called_once()
+    tensor_gather.reset_mock()
     all_gather_fallback.reset_mock()
     monkeypatch.setattr(all_reduce_norm, "is_graph_capture_active", lambda: True)
     with pytest.raises(RuntimeError, match="all_gather IPC TP reducer rejected call"):
         communication.all_gather(shard, dim=-1, world_size=2)
     with pytest.raises(RuntimeError, match="tp_argmax IPC TP reducer rejected call"):
         communication.tp_argmax(logits, 2)
+    tensor_gather.assert_not_called()
     all_gather_fallback.assert_not_called()
     all_reduce_fallback.assert_not_called()

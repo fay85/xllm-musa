@@ -14,9 +14,6 @@ limitations under the License.
 ==============================================================================*/
 
 #include <gtest/gtest.h>
-#if defined(USE_NPU)
-#include <torch/csrc/distributed/c10d/HashStore.hpp>
-#endif
 
 #include <future>
 #include <torch/csrc/distributed/c10d/HashStore.hpp>
@@ -24,9 +21,87 @@ limitations under the License.
 #include "core/framework/parallel_state/collective_communicator.h"
 #include "core/framework/parallel_state/dit_collective_communicator.h"
 #include "core/framework/parallel_state/parallel_state.h"
+#if defined(USE_MUSA)
+#include "core/framework/parallel_state/musa_process_group.h"
+#endif
 
 namespace xllm {
 namespace {
+
+#if defined(USE_MUSA)
+TEST(CollectiveCommunicatorPolicyTest, MusaHostCollectivesReuseSharedSlots) {
+  auto store = c10::make_intrusive<c10d::HashStore>();
+  // Leave an incomplete generation behind before the first full rendezvous.
+  store->setTimeout(std::chrono::milliseconds(30));
+  EXPECT_THROW(make_musa_group_store(store, "host_test", 0, 2), c10::Error);
+  // With rank 2 missing, neither participant can enter the next phase.
+  auto first_peer = std::async(std::launch::async, [&] {
+    return make_musa_group_store(store, "host_test", 1, 3);
+  });
+  EXPECT_THROW(make_musa_group_store(store, "host_test", 0, 3), c10::Error);
+  EXPECT_THROW(first_peer.get(), c10::Error);
+
+  store->setTimeout(std::chrono::seconds(10));
+  auto retry = [&](int32_t rank) {
+    auto group = make_musa_group_store(store, "host_test", rank, 3);
+    group->set("member" + std::to_string(rank), "ready");
+    group->wait({"member0", "member1", "member2"});
+  };
+  auto retry_peer = std::async(std::launch::async, retry, 1);
+  auto late_peer = std::async(std::launch::async, retry, 2);
+  retry(0);
+  retry_peer.get();
+  late_peer.get();
+
+  auto run = [&](int32_t rank) {
+    auto create_group = [&] {
+      auto instance = make_musa_group_store(store, "host_test", rank, 2);
+      return MusaShmCollective::create(rank, 2, 0, "host_test", *instance);
+    };
+    auto group = create_group();
+    ASSERT_NE(group, nullptr);
+    // A short final chunk reuses the start of the same 4 MiB staging slot.
+    auto input = torch::full({1024 * 1024 + 3}, rank + 1, torch::kInt32);
+    std::vector<torch::Tensor> peers = {torch::empty_like(input),
+                                        torch::empty_like(input)};
+    group->allgather(input, peers);
+    EXPECT_TRUE(peers[0].eq(1).all().item<bool>());
+    EXPECT_TRUE(peers[1].eq(2).all().item<bool>());
+    group->allreduce(input, c10d::ReduceOp::SUM);
+    EXPECT_TRUE(input.eq(3).all().item<bool>());
+    input.fill_(rank + 1);
+    group->broadcast(input, 1);
+    EXPECT_TRUE(input.eq(2).all().item<bool>());
+    auto rows = torch::arange(4, torch::kBFloat16) + rank;
+    auto local = torch::empty({2}, rows.options());
+    group->reduce_scatter(rows, local);
+    EXPECT_TRUE(torch::equal(local, torch::tensor({1, 3}) + rank * 4));
+
+    // Reopen the same group on the same store while old keys are still live.
+    group.reset();
+    group = create_group();
+    ASSERT_NE(group, nullptr);
+    auto mismatch = torch::zeros({rank + 1}, torch::kInt32);
+    EXPECT_THROW(group->broadcast(mismatch, 0), c10::Error);
+    auto empty = torch::empty({0}, torch::kInt32);
+    EXPECT_THROW(group->broadcast(rank == 0 ? empty : mismatch, 0), c10::Error);
+    auto scalar = torch::full({1}, rank + 1, torch::kInt32);
+    group->allreduce(scalar, c10d::ReduceOp::SUM);
+    EXPECT_EQ(scalar.item<int32_t>(), 3);
+    EXPECT_THROW(group->allreduce(empty, c10d::ReduceOp::AVG), c10::Error);
+    group = create_group();
+    ASSERT_NE(group, nullptr);
+    // One invalid reduction must also release the peer waiting for its input.
+    EXPECT_THROW(
+        group->allreduce(empty,
+                         rank == 0 ? c10d::ReduceOp::AVG : c10d::ReduceOp::SUM),
+        c10::Error);
+  };
+  auto peer = std::async(std::launch::async, run, 1);
+  run(0);
+  peer.get();
+}
+#endif
 
 #if defined(USE_NPU)
 TEST(CollectiveCommunicatorPolicyTest, DiTSubgroupsHaveIndependentStoreKeys) {
@@ -112,13 +187,29 @@ TEST(CollectiveCommunicatorPolicyTest,
 }
 
 TEST(CollectiveCommunicatorPolicyTest,
-     PreservesLegacyKvSplitRankWithoutTopology) {
+     MapsPipelineAndKvSplitRanksWithinReplicas) {
   for (int32_t global_rank = 0; global_rank < 8; ++global_rank) {
     ParallelArgs args(global_rank, /*world_size=*/8, /*process_group=*/nullptr);
     args.kv_split_size(2);
     EXPECT_FALSE(args.dcp_topology_.has_value());
     EXPECT_EQ(args.kv_split_rank(), global_rank / 4);
+    args.dp_size(2).kv_split_size(1).pp_size(2);
+    EXPECT_EQ(args.attention_tp_size(), 2);
+    EXPECT_EQ(args.pp_rank(), (global_rank % 4) / 2);
   }
+  ParallelArgs args(0, 8, nullptr);
+  args.pp_size(2).cp_size(2);
+  EXPECT_DEATH_IF_SUPPORTED(static_cast<void>(args.attention_tp_size()),
+                            "cp_size=1");
+  args.cp_size(1).kv_split_size(2);
+  EXPECT_DEATH_IF_SUPPORTED(static_cast<void>(args.attention_tp_size()),
+                            "kv_split_size=1");
+  args.kv_split_size(1).pp_size(3);
+  EXPECT_DEATH_IF_SUPPORTED(static_cast<void>(args.attention_tp_size()),
+                            "Pipeline stages");
+  args.pp_size(0);
+  EXPECT_DEATH_IF_SUPPORTED(static_cast<void>(args.attention_tp_size()),
+                            "pp_size");
 }
 
 TEST(CollectiveCommunicatorPolicyTest,

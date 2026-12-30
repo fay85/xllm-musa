@@ -158,7 +158,29 @@ struct ParallelArgs {
   // the configuration-to-topology mapping.
   PROPERTY(int32_t, cp_size) = 1;
 
+  // Pipeline stages are contiguous TP groups within each DP replica.
+  PROPERTY(int32_t, pp_size) = 1;
+
   PROPERTY(int32_t, layerwise_split_size) = 1;
+
+  [[nodiscard]] int32_t attention_tp_size() const {
+    CHECK_GT(world_size_, 0);
+    CHECK_GT(dp_size_, 0);
+    CHECK_GE(cp_size_, 1) << "cp_size must be at least 1";
+    CHECK_GE(pp_size_, 1) << "pp_size must be at least 1";
+    CHECK(pp_size_ == 1 || (cp_size_ == 1 && kv_split_size_effective() == 1))
+        << "Pipeline parallelism requires cp_size=1 and kv_split_size=1";
+    const int64_t groups = int64_t{dp_size_} * cp_size_;
+    CHECK_EQ(world_size_ % groups, 0)
+        << "world_size must be divisible by dp_size * cp_size";
+    CHECK_EQ((world_size_ / groups) % pp_size_, 0)
+        << "Pipeline stages must divide the ranks within each replica";
+    return world_size_ / groups / pp_size_;
+  }
+
+  [[nodiscard]] int32_t pp_rank() const {
+    return pp_size_ == 1 ? 0 : (rank_ / attention_tp_size()) % pp_size_;
+  }
 
   // Derived PCP rank of the current process within its DP group. The public
   // cp_rank name is retained for compatibility.

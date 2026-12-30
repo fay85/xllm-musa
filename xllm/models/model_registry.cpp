@@ -326,6 +326,10 @@ void ModelRegistry::register_linear_head_sharding(const std::string& name,
   get_instance()->model_registry_[name].linear_head_sharding = sharding;
 }
 
+void ModelRegistry::register_dcp_kv_head_replication(const std::string& name) {
+  get_instance()->model_registry_[name].replicate_kv_heads_across_dcp = true;
+}
+
 LinearAttentionPolicy ModelRegistry::get_linear_attention_policy(
     const std::string& model_type) {
   std::string resolved_name;
@@ -339,6 +343,8 @@ LinearAttentionPolicy ModelRegistry::get_linear_attention_policy(
   const auto it = registry.find(resolved_name);
   if (it != registry.end()) {
     policy.head_sharding = it->second.linear_head_sharding;
+    policy.replicate_kv_heads_across_dcp =
+        it->second.replicate_kv_heads_across_dcp;
   }
   return policy;
 }

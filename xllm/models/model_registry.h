@@ -96,6 +96,7 @@ struct ModelMeta {
   MtpModelCapabilities mtp_capabilities;
   TokenizerArgsLoader tokenizer_args_loader;
   LinearHeadSharding linear_head_sharding = LinearHeadSharding::ATTENTION_TP;
+  bool replicate_kv_heads_across_dcp = false;
   bool preserve_image_alpha = false;
   DiTRequestValidator dit_request_validator;
 };
@@ -157,6 +158,8 @@ class ModelRegistry {
 
   static void register_linear_head_sharding(const std::string& name,
                                             LinearHeadSharding sharding);
+
+  static void register_dcp_kv_head_replication(const std::string& name);
 
   // Resolve the native model registration before combining model head
   // ownership with the backend's linear-state constraints.

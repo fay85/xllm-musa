@@ -355,6 +355,24 @@ void CollectiveCommunicator::create_process_groups(
   int32_t dp_size = parallel_args_->dp_size();
   int32_t ep_size = parallel_args_->ep_size();
   int32_t cp_size = parallel_args_->cp_size();
+  const int32_t pp_size = ParallelConfig::get_instance().pp_size();
+  CHECK_GE(pp_size, 1) << "pp_size must be at least 1";
+#if !defined(USE_NPU) && !defined(USE_MLU) && !defined(USE_DCU) && \
+    !defined(USE_MUSA)
+  CHECK_EQ(cp_size, 1)
+      << "This backend does not support explicit context-parallel groups.";
+#endif
+  if (pp_size > 1) {
+    CHECK_EQ(MultimodalConfig::get_instance().embedding_receive_pool_size(), 0)
+        << "Pipeline parallelism does not support the embedding receive pool";
+    CHECK(Platform::supports_pipeline_parallelism() &&
+          ModelConfig::is_python_v2_model_impl(
+              ModelConfig::get_instance().model_impl()) &&
+          ep_size == 1)
+        << "PP requires MUSA Python V2 with ep_size=1";
+  }
+  parallel_args_->pp_size(pp_size);
+  const int32_t tp_size = parallel_args_->attention_tp_size();
 
   std::string host;
   int32_t port;
@@ -366,7 +384,7 @@ void CollectiveCommunicator::create_process_groups(
   // work inside each language-model TP group. The rank set matches the TP
   // group, but each rank runs a full encoder on different multi-modal items.
   if (::xllm::MultimodalConfig::get_instance().enable_mm_encoder_dp()) {
-    const int32_t encoder_dp_size = world_size / dp_size;
+    const int32_t encoder_dp_size = world_size / dp_size / pp_size;
     port_offset = global_rank / encoder_dp_size + 1;
     encoder_dp_group_ = create_process_group(global_rank,
                                              world_size,
@@ -377,7 +395,7 @@ void CollectiveCommunicator::create_process_groups(
                                              "encoder_dp_group",
                                              device);
     parallel_args_->encoder_dp_group_ = encoder_dp_group_.get();
-    port += dp_size;
+    port += dp_size * pp_size;
   }
 
   // Embedding receive shards each item across the full DP replica (CP x TP,
@@ -515,40 +533,16 @@ void CollectiveCommunicator::create_process_groups(
   };
 #endif
 
-  // Orthogonal CP x TP: the rank layout is
-  //   rank = dp_rank * (cp_size * tp_size) + cp_rank * tp_size + tp_rank
-  // so tensor parallelism spans world_size / (dp_size * cp_size), NOT
-  // world_size / dp_size. Narrowing tp_size here is what makes attention head
-  // sharding and the o_proj all-reduce use the attention-TP width: consumers
-  // read it back through tp_group_->world_size(). Leaving it at world/dp would
-  // make ranks r and r + tp_size hold the same heads and double-accumulate in
-  // the all-reduce, which is a silent numerical error rather than a crash.
-  const int32_t normalized_cp_size = cp_size > 0 ? cp_size : 1;
-#if !defined(USE_NPU) && !defined(USE_MLU) && !defined(USE_DCU) && \
-    !defined(USE_MUSA)
-  CHECK_EQ(normalized_cp_size, 1)
-      << "This backend does not support explicit context-parallel groups.";
-#endif
-  CHECK_EQ(world_size % (dp_size * normalized_cp_size), 0)
-      << "world_size (" << world_size
-      << ") must be divisible by dp_size * cp_size (" << dp_size << " * "
-      << normalized_cp_size << ")";
-  const int32_t tp_size = world_size / (dp_size * normalized_cp_size);
+  // TP ranks are contiguous within each DP replica and PP/CP stage.
+  // Pipeline stages and context shards are mutually exclusive.
   std::optional<parallel_state::ContextParallelTopology> cp_topology;
-  if (normalized_cp_size > 1) {
+  if (cp_size > 1) {
     cp_topology.emplace(global_rank,
                         world_size,
                         dp_size,
-                        normalized_cp_size,
+                        cp_size,
                         parallel_args_->kv_split_size_effective());
   }
-  CHECK_GT(tp_size, 0) << "attention tp_size must be positive: world_size="
-                       << world_size << ", dp_size=" << dp_size
-                       << ", cp_size=" << normalized_cp_size;
-  CHECK_EQ(tp_size * dp_size * normalized_cp_size, world_size)
-      << "world_size (" << world_size << ") must equal dp_size * cp_size * "
-      << "tp_size (" << dp_size << " * " << normalized_cp_size << " * "
-      << tp_size << ")";
   // Group counts stop tracking dp_size once tp_size narrows, so derive every
   // TCPStore window from the group width instead of assuming world/dp.
   const int32_t tp_group_count = world_size / tp_size;
@@ -618,7 +612,7 @@ void CollectiveCommunicator::create_process_groups(
     const std::vector<int32_t>& cp_ranks = cp_topology->pcp_group_ranks();
     const int32_t cp_local_rank = cp_topology->pcp_rank();
     if constexpr (Platform::is_npu()) {
-      if (normalized_cp_size > 1) {
+      if (cp_size > 1) {
         CHECK_EQ(cp_local_rank, parallel_args_->cp_rank());
       }
     }
@@ -629,7 +623,7 @@ void CollectiveCommunicator::create_process_groups(
         cp_local_rank,
         cp_ranks,
         world_size,
-        normalized_cp_size,
+        cp_size,
         port + cp_group_index + 1,
         get_context_parallel_group_host(cp_ranks.front(), host),
         "cp_group",
@@ -681,7 +675,7 @@ void CollectiveCommunicator::create_process_groups(
 
 #if defined(USE_NPU)
   const int32_t dcp_size =
-      normalized_cp_size == 1 ? parallel_args_->kv_split_size_effective() : 1;
+      cp_size == 1 ? parallel_args_->kv_split_size_effective() : 1;
   if (!ModelConfig::is_python_model_impl(
           ModelConfig::get_instance().model_impl()) &&
       ::xllm::KernelConfig::get_instance().npu_kernel_backend() == "TORCH" &&
@@ -732,7 +726,7 @@ void CollectiveCommunicator::create_process_groups(
   // Standalone block-diffusion drafts and layerwise Prefill use the full
   // CP x TP group within each DP replica.
   if (needs_tp_cp_group_) {
-    if (normalized_cp_size == 1) {
+    if (cp_size == 1) {
       parallel_args_->tp_cp_group_ = tp_group_.get();
     } else if (dp_size == 1) {
       parallel_args_->tp_cp_group_ = process_group_.get();
@@ -744,11 +738,18 @@ void CollectiveCommunicator::create_process_groups(
   int32_t moe_tp_size = world_size / ep_size;
   CHECK_EQ(moe_tp_size * ep_size, world_size);
   if (ep_size == 1) {
-    // With DP1, world_group and tp_group contain the same ranks. Reusing the
-    // TP communicator keeps dense and MoE all-reduces on one HCCL/AIV
-    // resource instead of alternating between two equivalent communicators.
-    parallel_args_->moe_tp_group_ = select_moe_tp_group(
-        tp_group_.get(), process_group_.get(), dp_size, tp_size, moe_tp_size);
+    // With PP, MoE reductions must stay within the current stage.
+    // With DP1 and PP1, world_group and tp_group contain the same ranks.
+    // Reusing the TP communicator keeps dense and MoE all-reduces on one
+    // HCCL/AIV resource instead of alternating between two equivalent
+    // communicators.
+    parallel_args_->moe_tp_group_ =
+        pp_size > 1 ? tp_group_.get()
+                    : select_moe_tp_group(tp_group_.get(),
+                                          process_group_.get(),
+                                          dp_size,
+                                          tp_size,
+                                          moe_tp_size);
     if (parallel_args_->moe_tp_group_ == tp_group_.get()) {
       LOG(INFO) << "MoE TP communicator reuses TP group: tp_size=" << tp_size
                 << ", dp_size=" << dp_size;

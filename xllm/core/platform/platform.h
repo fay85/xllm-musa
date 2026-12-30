@@ -62,6 +62,8 @@ class Platform final {
   // statement of functional support.
   static constexpr bool prefers_sliced_mrope() { return is_mlu(); }
 
+  static constexpr bool supports_pipeline_parallelism() { return is_musa(); }
+
   // Model-side CP: shard after embed, gather+restore before LM head.
   static constexpr bool uses_model_cp_sharding() {
     return is_mlu() || is_npu() || is_musa();

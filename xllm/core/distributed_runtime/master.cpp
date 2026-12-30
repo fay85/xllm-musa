@@ -449,12 +449,12 @@ Master::Master(const Options& options, EngineType type)
       static_cast<int32_t>(devices.size()) * options_.nnodes();
   const int32_t kv_split_size =
       ParallelConfig::get_instance().kv_split_size_effective();
-  const bool npu_dcp_requested =
-      Platform::is_npu() && options_.cp_size() == 1 && kv_split_size > 1;
+  const bool dcp_requested = options_.cp_size() == 1 && kv_split_size > 1;
   const bool native_qwen_dcp_requested =
-      npu_dcp_requested && !ModelConfig::is_python_model_impl(
-                               ModelConfig::get_instance().model_impl());
-  if (npu_dcp_requested) {
+      Platform::is_npu() && dcp_requested &&
+      !ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl());
+  if (dcp_requested && (Platform::is_npu() || Platform::is_musa())) {
     const std::optional<std::string> dcp_topology_error =
         validate_qwen_dcp_topology(
             global_world_size, options_.dp_size(), kv_split_size);

@@ -188,13 +188,16 @@ bool describe_attention_heads(const CacheTensorLayoutContext& context,
                 error);
   }
 
+  const int32_t head_tp_size =
+      context.kv_head_tp_size > 0 ? context.kv_head_tp_size : context.tp_size;
+  const int32_t head_tp_rank = kv_head_tp_rank(context);
   const int64_t local_head_count = tensor.size(head_axis);
   int64_t first_global_head = 0;
   int32_t replica_count = 1;
   if (!get_head_placement(global_head_count,
                           local_head_count,
-                          context.tp_rank,
-                          context.tp_size,
+                          head_tp_rank,
+                          head_tp_size,
                           &first_global_head,
                           &replica_count,
                           error)) {
@@ -246,9 +249,8 @@ bool describe_attention_heads(const CacheTensorLayoutContext& context,
     span.repeat_count = token_count;
     span.logical_stride_bytes = logical_token_stride;
     span.physical_stride_bytes = physical_token_stride;
-    span.owner_tp_rank = replicated
-                             ? static_cast<int32_t>(global_head * replica_count)
-                             : context.tp_rank;
+    // Replicas elect the first worker holding this head in the same stripe.
+    span.owner_tp_rank = context.tp_rank - head_tp_rank % replica_count;
     descriptor.spans.emplace_back(std::move(span));
   }
   cache_tensor->shard_descriptor = std::move(descriptor);
@@ -564,6 +566,7 @@ bool describe_cache_tensor(const CacheTensorLayoutContext& context,
     // grouped cache both allocate INDEX/INDEX_SCALE with a physical head
     // dimension of one on every TP rank.
     CacheTensorLayoutContext index_context = effective_context;
+    index_context.kv_head_tp_size = 0;
     return describe_attention_heads(index_context,
                                     /*global_head_count=*/1,
                                     /*replicated_block_pages=*/1,
@@ -577,29 +580,48 @@ bool describe_cache_tensor(const CacheTensorLayoutContext& context,
   return describe_replicated_tensor(cache_tensor, error);
 }
 
+CacheHeadTopology resolve_cache_head_topology(
+    const ParallelArgs& parallel_args,
+    const LinearAttentionPolicy& policy) {
+  const int32_t tp_size = parallel_args.attention_tp_size();
+  const int32_t cp_size = parallel_args.cp_size();
+  const int32_t rank_in_stage = parallel_args.rank() % (cp_size * tp_size);
+  const int32_t dcp_size = policy.replicate_kv_heads_across_dcp && cp_size == 1
+                               ? parallel_args.kv_split_size_effective()
+                               : 1;
+  CHECK_EQ(tp_size % dcp_size, 0)
+      << "kv_split_size must divide the attention TP size";
+  const int32_t kv_tp_size = tp_size / dcp_size;
+  if (dcp_size > 1 && parallel_args.dcp_topology_.has_value()) {
+    CHECK_EQ(parallel_args.dcp_topology_->rank, rank_in_stage / kv_tp_size)
+        << "DCP rank must match the KV head stripe";
+  }
+  const int32_t linear_tp_size =
+      static_cast<int32_t>(linear_head_tp_size(policy, tp_size, cp_size));
+  return {.attention_tp_size = tp_size,
+          .attention_tp_rank = rank_in_stage % tp_size,
+          .kv_tp_size = kv_tp_size,
+          .linear_tp_size = linear_tp_size,
+          .linear_tp_rank = rank_in_stage % linear_tp_size};
+}
+
 CacheTensorLayoutContext make_cache_tensor_layout_context(
     const ParallelArgs& parallel_args,
     const ModelArgs& model_args,
     int64_t block_token_capacity,
     const LinearAttentionPolicy& linear_policy) {
-  CHECK_GT(parallel_args.dp_size(), 0);
-  CHECK_GT(parallel_args.cp_size(), 0);
   CHECK_GT(block_token_capacity, 0);
+  const auto heads = resolve_cache_head_topology(parallel_args, linear_policy);
   CacheTensorLayoutContext context;
-  const int32_t tp_size = parallel_args.world_size() / parallel_args.dp_size() /
-                          parallel_args.cp_size();
-  CHECK_GT(tp_size, 0);
-  const int32_t rank_in_dp =
-      parallel_args.rank() % (parallel_args.cp_size() * tp_size);
-  context.tp_rank = rank_in_dp % tp_size;
-  context.tp_size = tp_size;
+  context.tp_size = heads.attention_tp_size;
+  context.tp_rank = heads.attention_tp_rank;
+  context.kv_head_tp_size = heads.kv_tp_size;
   context.block_token_capacity = block_token_capacity;
   context.kv_head_count =
       model_args.n_kv_heads().value_or(model_args.n_heads());
   context.index_head_count = model_args.index_n_heads();
-  context.linear_head_tp_size = static_cast<int32_t>(
-      linear_head_tp_size(linear_policy, tp_size, parallel_args.cp_size()));
-  context.linear_head_tp_rank = rank_in_dp % context.linear_head_tp_size;
+  context.linear_head_tp_size = heads.linear_tp_size;
+  context.linear_head_tp_rank = heads.linear_tp_rank;
   context.linear_key_head_count = model_args.linear_num_key_heads();
   context.linear_value_head_count = model_args.linear_num_value_heads();
   context.linear_key_head_dim = model_args.linear_key_head_dim();

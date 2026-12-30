@@ -38,6 +38,13 @@ def initialize_runtime() -> None:
     _INITIALIZED = True
 
 
+def extra_distributed_groups(config: Mapping[str, object]) -> tuple[str, ...]:
+    device_type = str(config.get("device", "npu")).split(":")[0]
+    if device_type in ("npu", "privateuseone") and int(config.get("num_experts") or 0) > 0:
+        return ("moe_ep", "moe_tp")
+    return ()
+
+
 def create_executor(
     model: object,
     config: dict[str, object],

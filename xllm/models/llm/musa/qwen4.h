@@ -63,6 +63,13 @@ inline void configure_qwen4_mtp_args(ModelArgs& args, bool is_python_model) {
   args.ple_layer_ids({});
 }
 
+inline const bool kQwen4DcpPolicyRegistered = [] {
+  for (const char* name : {"qwen4_moe", "qwen4_moe_text", "qwen4_moe_mtp"}) {
+    ModelRegistry::register_dcp_kv_head_replication(name);
+  }
+  return true;
+}();
+
 inline const bool kQwen4MtpAdapterRegistered = [] {
   for (const char* name : {"qwen4_moe", "qwen4_moe_text"}) {
     ModelRegistry::register_mtp_args_adapter(name, &configure_qwen4_mtp_args);

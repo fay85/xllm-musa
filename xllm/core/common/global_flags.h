@@ -124,6 +124,7 @@ DECLARE_int32(dp_size);
 DECLARE_int32(ep_size);
 
 DECLARE_int32(cp_size);
+DECLARE_int32(pp_size);
 
 DECLARE_int32(layerwise_split_size);
 

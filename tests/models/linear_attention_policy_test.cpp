@@ -60,6 +60,13 @@ TEST(LinearAttentionPolicyTest, ModelRegistrationKeepsBackendConstraint) {
   EXPECT_EQ(linear_head_tp_size(policy, /*attention_tp_size=*/2, /*cp_size=*/4),
             8);
   EXPECT_EQ(policy.requires_unsplit_kv, Platform::is_mlu());
+  EXPECT_FALSE(policy.replicate_kv_heads_across_dcp);
+  for (const auto* name : {"qwen4_moe", "qwen4_moe_text", "qwen4_moe_mtp"}) {
+    EXPECT_EQ(ModelRegistry::get_linear_attention_policy(name)
+                  .replicate_kv_heads_across_dcp,
+              Platform::is_musa())
+        << name;
+  }
 
   const LinearAttentionPolicy unknown_policy =
       ModelRegistry::get_linear_attention_policy("other_linear_model");

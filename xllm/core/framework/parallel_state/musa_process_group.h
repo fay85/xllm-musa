@@ -23,15 +23,30 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <torch/csrc/distributed/c10d/PrefixStore.hpp>
 #include <utility>
 #include <vector>
 
 #include "core/framework/parallel_state/musa/dsv41_custom_all_reduce.h"
 #include "core/framework/parallel_state/musa/musa_custom_all_reduce.h"
+#include "core/framework/parallel_state/musa/musa_shm_collective.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/platform/musa/musa_watchdog_capture_guard.h"
 
 namespace xllm {
+
+// MCCL, SHM and custom collectives must share the same group generation.
+c10::intrusive_ptr<c10d::PrefixStore> make_musa_group_store(
+    const c10::intrusive_ptr<c10d::Store>& store,
+    const std::string& group_name,
+    int32_t rank,
+    int32_t world_size);
+
+// Host operations have completed both SHM barriers before returning.
+class MusaHostWork final : public c10d::Work {
+ public:
+  MusaHostWork() { finish(); }
+};
 
 class ProcessGroupImpl : public ProcessGroup {
  public:
@@ -94,7 +109,8 @@ class ProcessGroupImpl : public ProcessGroup {
 
   void allreduce(torch::Tensor& input,
                  c10d::ReduceOp op = c10d::ReduceOp::SUM) override {
-    if (op == c10d::ReduceOp::SUM && input.is_contiguous()) {
+    if (op == c10d::ReduceOp::SUM && input.is_contiguous() &&
+        input.device() == device()) {
       std::optional<torch::Tensor> output = allreduce_tp_custom(input);
       if (output.has_value()) {
         input.copy_(*output);
@@ -102,6 +118,77 @@ class ProcessGroupImpl : public ProcessGroup {
       }
     }
     ProcessGroup::allreduce(input, op);
+  }
+
+  c10::intrusive_ptr<c10d::Work> allreduce_async(
+      torch::Tensor& input,
+      c10d::ReduceOp op = c10d::ReduceOp::SUM) override {
+    if (!input.device().is_cpu() || !supports_host_collectives()) {
+      return ProcessGroup::allreduce_async(input, op);
+    }
+    if (shm_collective_) {
+      shm_collective_->allreduce(input, op);
+    }
+    return c10::make_intrusive<MusaHostWork>();
+  }
+
+  c10::intrusive_ptr<c10d::Work> allgather_async(
+      const torch::Tensor& input,
+      std::vector<torch::Tensor>& outputs) override {
+    if (!input.device().is_cpu() || !supports_host_collectives()) {
+      return ProcessGroup::allgather_async(input, outputs);
+    }
+    if (shm_collective_) {
+      shm_collective_->allgather(input, outputs);
+    } else {
+      CHECK_EQ(outputs.size(), 1);
+      outputs.front().copy_(input);
+    }
+    return c10::make_intrusive<MusaHostWork>();
+  }
+
+  c10::intrusive_ptr<c10d::Work> allgather_base_async(
+      const torch::Tensor& input,
+      torch::Tensor& output) override {
+    if (!input.device().is_cpu() || !supports_host_collectives()) {
+      return ProcessGroup::allgather_base_async(input, output);
+    }
+    CHECK_EQ(output.dim(), input.dim() + 1);
+    CHECK_EQ(output.size(0), world_size());
+    auto outputs = output.unbind(0);
+    return allgather_async(input, outputs);
+  }
+
+  torch::Tensor allgather_base_sync(const torch::Tensor& input) override {
+    if (!input.device().is_cpu() || !supports_host_collectives()) {
+      return ProcessGroup::allgather_base_sync(input);
+    }
+    auto shape = input.sizes().vec();
+    shape.insert(shape.begin(), world_size());
+    auto output = torch::empty(shape, input.options());
+    allgather_base_async(input, output)->wait();
+    return output;
+  }
+
+  void reduce_scatter(const torch::Tensor& input,
+                      torch::Tensor& output) override {
+    if (!input.device().is_cpu() || !supports_host_collectives()) {
+      ProcessGroup::reduce_scatter(input, output);
+    } else if (shm_collective_) {
+      shm_collective_->reduce_scatter(input, output);
+    } else {
+      output.copy_(input.view(output.sizes()));
+    }
+  }
+
+  c10::intrusive_ptr<c10d::Work> broadcast_async(
+      torch::Tensor& input,
+      int32_t root_rank = 0) override {
+    if (!input.device().is_cpu() || !shm_collective_) {
+      return ProcessGroup::broadcast_async(input, root_rank);
+    }
+    shm_collective_->broadcast(input, root_rank);
+    return c10::make_intrusive<MusaHostWork>();
   }
 
   std::optional<torch::Tensor> allreduce_custom(
@@ -212,6 +299,11 @@ class ProcessGroupImpl : public ProcessGroup {
 
   bool try_broadcast_host_metadata(torch::Tensor& tensor,
                                    int32_t root_rank) override {
+    if (supports_host_collectives()) {
+      CHECK(tensor.device().is_cpu());
+      broadcast(tensor, root_rank);
+      return true;
+    }
     broadcast_host_metadata(tensor, root_rank);
     return true;
   }
@@ -257,6 +349,10 @@ class ProcessGroupImpl : public ProcessGroup {
   }
 
  private:
+  bool supports_host_collectives() const {
+    return world_size() == 1 || shm_collective_ != nullptr;
+  }
+
   // Shared MCCL ProcessGroup + store setup used by both constructors. The only
   // per-constructor differences are how local_rank is resolved (the caller
   // does that) and which group builds a custom all-reduce (handled after this
@@ -273,7 +369,10 @@ class ProcessGroupImpl : public ProcessGroup {
     pg_options->group_name = group_name;
 #endif
     musa_capture_guard::ensure_linked();
-    auto store = create_tcp_store(host, port, local_rank);
+    auto store = make_musa_group_store(create_tcp_store(host, port, local_rank),
+                                       group_name,
+                                       local_rank,
+                                       rank_size);
     pg_ = std::make_unique<c10d::ProcessGroupMCCL>(
         store, local_rank, rank_size, pg_options);
     if (group_name == "tp_group" && rank_size > 1) {
@@ -283,6 +382,9 @@ class ProcessGroupImpl : public ProcessGroup {
       std::vector<torch::Tensor> tensors = {warmup};
       pg_->allreduce(tensors)->wait();
     }
+    // Keep MCCL for device collectives, point-to-point and all-to-all.
+    shm_collective_ = MusaShmCollective::create(
+        local_rank, rank_size, port, group_name, *store);
     return store;
   }
 
@@ -291,6 +393,7 @@ class ProcessGroupImpl : public ProcessGroup {
   int32_t local_rank_ = 0;
   int32_t rank_size_ = 1;
   std::atomic<uint64_t> host_metadata_sequence_{0};
+  std::unique_ptr<MusaShmCollective> shm_collective_;
   std::unique_ptr<MusaCustomAllReduce> custom_all_reduce_;
   std::unique_ptr<Dsv41MusaCustomAllReduce> dsv41_custom_all_reduce_;
 };

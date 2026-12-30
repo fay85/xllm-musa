@@ -897,6 +897,10 @@ def test_cp_memberships_preserve_dp_cohorts(world: int, cp: int, tp: int, expect
     assert collectives._group_memberships("cp", cp, world, tp) == expected
 
 
+def test_pipeline_memberships_preserve_dp_replicas_and_tp_lanes() -> None:
+    assert collectives._group_memberships("pp", 2, 8, 2) == [[0, 2], [1, 3], [4, 6], [5, 7]]
+
+
 @pytest.mark.parametrize("stride", [0, 3])
 def test_cp_memberships_reject_invalid_cohorts(stride: int) -> None:
     with pytest.raises(ValueError, match="complete DP cohorts"):
