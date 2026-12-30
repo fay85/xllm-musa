@@ -270,8 +270,8 @@ class RequestState final {
   // reasoning phase, either rendered by the template or explicitly enabled.
   // Every other request keeps the legacy single-text contract.
   bool split_reasoning_body = false;
-  // Think-end marker of the composed grammar; non-empty exactly when
-  // split_reasoning_body is true and the grammar wraps a thinking phase.
+  // Also used to retain the first control ID for legacy thinking chat.
+  // Only split_reasoning_body enables the two-channel output contract.
   std::string split_reasoning_end_marker;
 
   // True when the response parsers must not touch the body. XGrammar owns the

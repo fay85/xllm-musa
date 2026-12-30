@@ -236,15 +236,15 @@ void StructuredOutputCompiler::attach_xgrammar_constraint(
   // to the by-value sink is exactly one more copy into the machine's retained
   // identity.
   req_state.xgrammar_spec = std::move(spec);
-  req_state.constraint_machine = wrap_xgrammar_machine(
-      req_state.xgrammar_constraint, req_state.xgrammar_spec);
-  // A compiled xgrammar constraint without its machine means the build lacks
-  // USE_XGRAMMAR support; Sequence would dereference the null machine on its
-  // first grammar_id() read. Unreachable through compile_response_format today
-  // (it rejects non-JSON formats when the backend is off), but the invariant is
-  // cheaper to enforce here than to debug at the dereference site.
-  CHECK(req_state.xgrammar_constraint == nullptr ||
-        req_state.constraint_machine != nullptr)
+  if (req_state.xgrammar_constraint == nullptr) {
+    return;
+  }
+  req_state.constraint_machine =
+      wrap_xgrammar_machine(req_state.xgrammar_constraint,
+                            req_state.xgrammar_spec,
+                            tokenizer_.reasoning_end_token_id());
+  // Sequence needs the machine to initialize the per-request matcher.
+  CHECK(req_state.constraint_machine != nullptr)
       << "an xgrammar constraint requires a build with USE_XGRAMMAR";
 }
 
@@ -488,7 +488,11 @@ StructuredOutputCompiler::compile_response_format(const RequestParams& sp,
     // the cache key and PD replay see the same source that was compiled.
     const GrammarSpec response_spec = spec;
     return xgrammar_compiler_->compile_thinking_response(
-        response_spec, *marker, spec, error);
+        response_spec,
+        *marker,
+        spec,
+        error,
+        tokenizer_.reasoning_end_token_id(*marker));
   }
   if (spec.type == GrammarSpec::Type::REGEX) {
     return xgrammar_compiler_->compile_regex(spec.source, error);
@@ -496,7 +500,8 @@ StructuredOutputCompiler::compile_response_format(const RequestParams& sp,
   if (spec.type == GrammarSpec::Type::EBNF) {
     // compile_ebnf also probes the compiled grammar (empty-language
     // rejection), so an unhealthy grammar fails as a request error here.
-    return xgrammar_compiler_->compile_ebnf(spec.source, error);
+    return xgrammar_compiler_->compile_ebnf(
+        spec.source, error, tokenizer_.reasoning_end_token_id());
   }
   return xgrammar_compiler_->compile_json_schema(
       spec.source, spec.strict, error);

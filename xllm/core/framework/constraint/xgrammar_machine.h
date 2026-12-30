@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,7 +38,8 @@ class XGrammarConstraintMachine final
   // via shared_from_this, so a stack or directly-owned instance is unusable.
   friend std::shared_ptr<XGrammarConstraintMachine> wrap_xgrammar_machine(
       std::shared_ptr<const CompiledXGrammar> grammar,
-      GrammarSpec spec);
+      GrammarSpec spec,
+      std::optional<int32_t> end_token_id);
 
   // The compiled grammar the machine wraps; request reconstruction sites
   // hand it to the per-sequence matcher constructor alongside the machine.
@@ -92,7 +94,8 @@ class XGrammarConstraintMachine final
  private:
   explicit XGrammarConstraintMachine(
       std::shared_ptr<const CompiledXGrammar> grammar,
-      GrammarSpec spec);
+      GrammarSpec spec,
+      std::optional<int32_t> end_token_id);
 
   static const XGrammarState& cast(const ConstraintState& state);
   static XGrammarState& cast(ConstraintState& state);
@@ -102,6 +105,7 @@ class XGrammarConstraintMachine final
   // emits; the source can reach kMaxSourceBytes, so copies of a snapshot
   // must move a pointer instead of the payload.
   std::shared_ptr<const GrammarSpec> spec_;
+  std::optional<int32_t> end_token_id_;
   uint64_t grammar_id_ = 0;
 };
 
@@ -110,21 +114,24 @@ class XGrammarConstraintMachine final
 // machine's retained identity, or std::move an owned spec to avoid the copy.
 inline std::shared_ptr<XGrammarConstraintMachine> wrap_xgrammar_machine(
     std::shared_ptr<const CompiledXGrammar> grammar,
-    GrammarSpec spec = GrammarSpec{}) {
+    GrammarSpec spec = GrammarSpec{},
+    std::optional<int32_t> end_token_id = std::nullopt) {
   if (grammar == nullptr) {
     return nullptr;
   }
   // Plain new: make_shared's internal construction is not covered by the
   // friend declaration guarding the private constructor.
   return std::shared_ptr<XGrammarConstraintMachine>(
-      new XGrammarConstraintMachine(std::move(grammar), std::move(spec)));
+      new XGrammarConstraintMachine(
+          std::move(grammar), std::move(spec), end_token_id));
 }
 #else
 // The adapter sources build only under USE_XGRAMMAR; the null wrap keeps
 // always-compiled callers linkable.
 inline std::shared_ptr<XGrammarConstraintMachine> wrap_xgrammar_machine(
     std::shared_ptr<const CompiledXGrammar> grammar,
-    GrammarSpec spec = GrammarSpec{}) {
+    GrammarSpec spec = GrammarSpec{},
+    std::optional<int32_t> end_token_id = std::nullopt) {
   return nullptr;
 }
 #endif

@@ -172,8 +172,8 @@ struct SequenceParams {
   std::shared_ptr<const CompiledXGrammar> xgrammar_constraint;
   bool json_reasoning_enabled = false;
   // SPLIT_REASONING_BODY output contract: route decoded text through the
-  // reasoning/body splitter. split_reasoning_end_marker is non-empty
-  // exactly when the composed grammar wraps a thinking phase.
+  // reasoning/body splitter. Legacy chat can use the same marker without
+  // changing its single-text contract.
   bool split_reasoning_body = false;
   std::string split_reasoning_end_marker;
   std::shared_ptr<RequestFailureState> request_failure_state;
@@ -591,33 +591,17 @@ class Sequence final {
     return json_object_state_.get();
   }
 
-  // Machine-backed state for the constraint channels; empty when
-  // unconstrained or when no machine is attached. The xgrammar state is a
-  // non-owning view: the sequence keeps owning the matcher.
+  // Fork the live matcher for the worker. Sharing it with the scheduler would
+  // commit the same token twice and race under schedule overlap.
   ConstraintState json_constraint_state() const {
     if (constraint_machine_ == nullptr) {
       return ConstraintState();
     }
     if (xgrammar_state_ != nullptr) {
-      // Fork an independent copy for the channel, matching the builtin branch:
-      // the worker advances the copy while the scheduler commits the live
-      // matcher via update_last_step_token's accept_token. A non-owning
-      // aliasing view would be advanced by both threads (a data race) and
-      // would dangle if the sequence is released before the worker drains it.
-      ConstraintState live(
-          std::shared_ptr<XGrammarState>(std::shared_ptr<XGrammarState>(),
-                                         xgrammar_state_.get()),
-          constraint_machine_);
-      return live.fork();
+      return ConstraintState(xgrammar_state_, constraint_machine_).fork();
     }
     if (json_object_state_ != nullptr) {
-      // Fork an independent copy for the channel: the worker advances the copy
-      // while the scheduler commits the live state exactly once. Returning the
-      // shared payload would double-advance it under schedule overlap (worker
-      // advance + scheduler try_commit on the same token) and race the
-      // non-atomic matcher between the two threads.
-      ConstraintState live(json_object_state_, constraint_machine_);
-      return live.fork();
+      return ConstraintState(json_object_state_, constraint_machine_).fork();
     }
     return ConstraintState();
   }
@@ -918,7 +902,7 @@ class Sequence final {
 
   std::shared_ptr<JsonObjectGrammarState> json_object_state_;
   std::shared_ptr<ConstraintStateMachine> constraint_machine_;
-  std::unique_ptr<XGrammarState> xgrammar_state_;
+  std::shared_ptr<XGrammarState> xgrammar_state_;
 
   // SPLIT_REASONING_BODY channel splitter; body-only passthrough unless the
   // sequence params enable the split contract. Copied with the sequence so a

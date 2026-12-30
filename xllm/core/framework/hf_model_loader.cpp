@@ -37,6 +37,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/version_singleton.h"
+#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/state_dict/safetensors/safetensors.h"
 #include "core/framework/tokenizer/fast_tokenizer.h"
@@ -791,6 +792,14 @@ bool HFModelLoader::load_args(const std::string& model_weights_path) {
   if (!load_tokenizer_args(model_weights_path)) {
     LOG(ERROR) << "Failed to load tokenizer args from " << model_weights_path;
     return false;
+  }
+
+  // The MLU loader normalizes both Qwen4 target names to qwen4_exp.
+  if ((is_qwen4_moe_target_model_type(args_.model_type()) ||
+       args_.model_type() == "qwen4_exp") &&
+      ModelConfig::get_instance().reasoning_parser() ==
+          thinking_mode::kQwen4ReasoningParser) {
+    tokenizer_args_.reasoning_end_token() = "</think>";
   }
 
   if (!load_image_preprocessor_args(model_weights_path)) {

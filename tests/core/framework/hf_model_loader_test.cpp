@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/config/model_config.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/framework/kv_cache/kv_cache_shape.h"
 #include "core/framework/kv_cache/kv_cache_utils.h"
@@ -132,15 +133,23 @@ class GlmCheckpointLoader final : public ModelLoader {
 
 }  // namespace
 
-#if defined(USE_NPU)
+#if defined(USE_NPU) || defined(USE_MLU)
 TEST(HFModelLoaderTest, Qwen4ResolvesCompatTokenizerAndDraftFromTarget) {
   char path[] = "/tmp/xllm-qwen4-XXXXXX";
   ASSERT_NE(mkdtemp(path), nullptr);
   const std::filesystem::path root(path);
-  SCOPE_GUARD([&] { std::filesystem::remove_all(root); });
+  auto& config = ModelConfig::get_instance();
+  const std::string saved_parser = config.reasoning_parser();
+  SCOPE_GUARD([&] {
+    config.reasoning_parser(saved_parser);
+    std::filesystem::remove_all(root);
+  });
+  config.reasoning_parser("qwen4");
   std::ofstream(root / "config.json") << R"({
     "model_type":"qwen4_moe",
-    "text_config":{"mtp_num_hidden_layers":1,"ple_layer_ids":[1]}
+    "text_config":{"model_type":"qwen4_moe_text","num_hidden_layers":2,
+                   "layer_types":["linear_attention","full_attention"],
+                   "mtp_num_hidden_layers":1,"ple_layer_ids":[1]}
   })";
   std::ofstream(root / "model.safetensors").close();
   const auto compat = root / "tokenizer-compat";
@@ -153,6 +162,10 @@ TEST(HFModelLoaderTest, Qwen4ResolvesCompatTokenizerAndDraftFromTarget) {
   const HFModelLoader loader(root.string());
   const auto& tokenizer = loader.tokenizer_args();
   EXPECT_EQ(tokenizer.vocab_file(), (compat / "tokenizer.json").string());
+  EXPECT_EQ(tokenizer.reasoning_end_token(), "</think>");
+#if defined(USE_MLU)
+  EXPECT_EQ(loader.model_args().model_type(), "qwen4_exp");
+#else
   EXPECT_EQ(tokenizer.chat_template().find("| sort"), std::string::npos);
   EXPECT_NE(tokenizer.chat_template().find("order.call_ids"),
             std::string::npos);
@@ -179,10 +192,15 @@ TEST(HFModelLoaderTest, Qwen4ResolvesCompatTokenizerAndDraftFromTarget) {
   std::ofstream(root / "tokenizer.json") << "{}";
   std::ofstream(root / "tokenizer_config.json")
       << R"({"chat_template":"root"})";
+  config.reasoning_parser("");
   const HFModelLoader native(root.string());
+  EXPECT_TRUE(native.tokenizer_args().reasoning_end_token().empty());
   EXPECT_EQ(native.tokenizer_args().chat_template(), "root");
+#endif
 }
+#endif
 
+#if defined(USE_NPU)
 TEST(HFModelLoaderTest, VideoPreprocessorPreservesModelFpsUnlessConfigured) {
   char path[] = "/tmp/xllm-video-fps-XXXXXX";
   ASSERT_NE(mkdtemp(path), nullptr);

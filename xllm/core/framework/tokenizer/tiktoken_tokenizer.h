@@ -52,6 +52,9 @@ class TiktokenTokenizer : public Tokenizer {
 
   std::unique_ptr<Tokenizer> clone() const override;
 
+  std::optional<int32_t> reasoning_end_token_id(
+      std::string_view marker) const override;
+
  private:
   void load_special_tokens(const std::vector<SpecialToken>& special_tokens);
   void load_visible_special_tokens(

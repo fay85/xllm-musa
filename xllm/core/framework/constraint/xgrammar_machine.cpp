@@ -65,9 +65,11 @@ uint64_t grammar_id_for(const GrammarSpec& spec,
 
 XGrammarConstraintMachine::XGrammarConstraintMachine(
     std::shared_ptr<const CompiledXGrammar> grammar,
-    GrammarSpec spec)
+    GrammarSpec spec,
+    std::optional<int32_t> end_token_id)
     : grammar_(std::move(grammar)),
-      spec_(std::make_shared<const GrammarSpec>(std::move(spec))) {
+      spec_(std::make_shared<const GrammarSpec>(std::move(spec))),
+      end_token_id_(end_token_id) {
   CHECK(grammar_ != nullptr) << "xgrammar constraint machine needs a grammar";
   // Identity comes from the GrammarSpec content, not the compiled artifact:
   // computing it is O(source) instead of serializing the full compiled grammar
@@ -88,8 +90,10 @@ XGrammarState& XGrammarConstraintMachine::cast(ConstraintState& state) {
 }
 
 ConstraintState XGrammarConstraintMachine::initial_state(
-    bool /*reasoning_phase*/) const {
-  return wrap(*this, XGrammarState(*grammar_, grammar_id_));
+    bool reasoning_phase) const {
+  return wrap(
+      *this,
+      XGrammarState(*grammar_, grammar_id_, end_token_id_, reasoning_phase));
 }
 
 ConstraintState XGrammarConstraintMachine::restore(
@@ -99,7 +103,8 @@ ConstraintState XGrammarConstraintMachine::restore(
     // constrained matcher for it (matching the builtin restore semantics).
     return ConstraintState();
   }
-  ConstraintState state = replay(snapshot.token_ids, /*reasoning_phase=*/false);
+  ConstraintState state =
+      replay(snapshot.token_ids, snapshot.reasoning_enabled);
   if (snapshot.invalid) {
     // A frozen state must stay frozen across the snapshot round-trip; replay
     // alone would return a valid matcher with a different fingerprint.
@@ -152,17 +157,14 @@ ConstraintState XGrammarConstraintMachine::fork(
 
 ConstraintState XGrammarConstraintMachine::replay(
     const std::vector<int32_t>& committed_tokens,
-    bool /*reasoning_phase*/) const {
-  // Reuse the cached spec identity, like initial_state, so replaying each
-  // draft position does not re-serialize the grammar.
-  XGrammarState state(*grammar_, grammar_id_);
+    bool reasoning_phase) const {
+  ConstraintState state = initial_state(reasoning_phase);
   for (const int32_t token_id : committed_tokens) {
-    if (!state.accept_token(token_id)) {
-      state.set_invalid();
+    if (!advance(state, token_id, HaltPolicy::RESPECT)) {
       break;
     }
   }
-  return wrap(*this, std::move(state));
+  return state;
 }
 
 bool XGrammarConstraintMachine::fill_allowed_bitmask(
@@ -193,7 +195,7 @@ ConstraintSnapshot XGrammarConstraintMachine::snapshot(
     const ConstraintState& state) const {
   ConstraintSnapshot out;
   out.enabled = true;
-  out.reasoning_enabled = false;
+  out.reasoning_enabled = cast(state).reasoning_enabled();
   out.token_ids = cast(state).accepted_tokens();
   out.invalid = !cast(state).is_valid();
   // Carry the grammar spec so a cross-process receiver can rebuild the exact

@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -66,8 +67,10 @@ class XGrammarCompiler final {
   std::shared_ptr<const CompiledXGrammar> compile_regex(
       const std::string& regex,
       std::string& error);
-  std::shared_ptr<const CompiledXGrammar> compile_ebnf(const std::string& ebnf,
-                                                       std::string& error);
+  std::shared_ptr<const CompiledXGrammar> compile_ebnf(
+      const std::string& ebnf,
+      std::string& error,
+      std::optional<int32_t> end_token_id = std::nullopt);
 
   // Wraps any response grammar in free thinking, the detector-provided end
   // marker, separator whitespace, and the original suffix grammar. The
@@ -76,7 +79,8 @@ class XGrammarCompiler final {
       const GrammarSpec& response_spec,
       const std::string& reasoning_end_marker,
       GrammarSpec& effective_spec,
-      std::string& error);
+      std::string& error,
+      std::optional<int32_t> end_token_id = std::nullopt);
 
  private:
   std::mutex mutex_;
@@ -87,7 +91,9 @@ class XGrammarCompiler final {
 class XGrammarState final {
  public:
   explicit XGrammarState(const CompiledXGrammar& grammar,
-                         uint64_t grammar_id = 0);
+                         uint64_t grammar_id = 0,
+                         std::optional<int32_t> end_token_id = std::nullopt,
+                         bool reasoning_enabled = false);
   ~XGrammarState();
   XGrammarState(XGrammarState&&) = default;
   XGrammarState& operator=(XGrammarState&&) = default;
@@ -105,6 +111,7 @@ class XGrammarState final {
   bool is_completed() const;
   // Root completion plus the terminal stop token: no further advance is legal.
   bool is_terminated() const;
+  bool reasoning_enabled() const { return reasoning_enabled_; }
   // A frozen matcher rejects everything; used for halt semantics.
   bool is_valid() const { return !invalid_; }
   void set_invalid() { invalid_ = true; }
@@ -140,6 +147,10 @@ class XGrammarState final {
   std::unique_ptr<xgrammar::GrammarMatcher> matcher_;
   int64_t vocab_size_ = 0;
   uint64_t grammar_id_ = 0;
+  std::optional<int32_t> end_token_id_;
+  // Snapshots replay from the original phase, even after the boundary.
+  bool reasoning_enabled_ = false;
+  bool thinking_ = false;
   bool invalid_ = false;
   std::vector<int32_t> accepted_tokens_;
 };

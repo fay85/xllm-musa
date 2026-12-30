@@ -60,6 +60,72 @@ TEST(XGrammarMachineTest, InitialStateAcceptsRegexPrefix) {
   EXPECT_FALSE(machine->can_accept(state, 4));  // "x"
 }
 
+TEST(XGrammarMachineTest, QuotedMarkerDoesNotStartConstrainedAnswer) {
+  constexpr int32_t kEndId = 4;
+  XGrammarCompiler compiler(
+      {"</", "think", ">", "more", "</think>", "", "{", "}", "\n", "", "\""},
+      /*model_vocab_size=*/32,
+      {kStopTokenId},
+      /*cache_max_memory_bytes=*/0);
+  std::string error;
+  GrammarSpec effective;
+  // Probe the user body before wrapping it. PD replay below recompiles
+  // the already wrapped grammar, whose prefix must still admit the ID.
+  const GrammarSpec exact{GrammarSpec::Type::EBNF, "root ::= Token(4)", false};
+  EXPECT_EQ(compiler.compile_ebnf(exact.source, error, kEndId), nullptr);
+  EXPECT_NE(error.find("no tokens"), std::string::npos);
+  EXPECT_EQ(compiler.compile_thinking_response(
+                exact, "</think>", effective, error, kEndId),
+            nullptr);
+  EXPECT_NE(error.find("no tokens"), std::string::npos);
+  EXPECT_NE(compiler.compile_ebnf(R"(root ::= "</think>")", error, kEndId),
+            nullptr)
+      << error;
+  const GrammarSpec spec = {
+      GrammarSpec::Type::JSON_SCHEMA, R"({"type":"string"})", false};
+  auto grammar = compiler.compile_thinking_response(
+      spec, "</think>", effective, error, kEndId);
+  ASSERT_NE(grammar, nullptr) << error;
+  auto plain = compiler.compile_json_schema(spec.source, spec.strict, error);
+  ASSERT_NE(plain, nullptr) << error;
+  for (bool thinking : {true, false}) {
+    SCOPED_TRACE(thinking);
+    auto machine = wrap_xgrammar_machine(
+        thinking ? grammar : plain, thinking ? effective : spec, kEndId);
+    auto state = machine->initial_state(thinking);
+    if (thinking) {
+      // Ordinary pieces spell the marker. Free text must still be legal.
+      for (int32_t id : {0, 1, 2, 3}) {
+        EXPECT_FALSE(machine->can_accept(state, kStopTokenId));
+        EXPECT_FALSE(machine->can_accept(state, 9));  // Other special ID.
+        ASSERT_TRUE(machine->advance(state, id, HaltPolicy::RESPECT));
+      }
+      ASSERT_TRUE(machine->can_accept(state, kEndId));
+      const auto snapshot = machine->snapshot(state);
+      ASSERT_NE(snapshot.grammar_spec, nullptr);
+      auto replay = compiler.compile_ebnf(snapshot.grammar_spec->source, error);
+      ASSERT_NE(replay, nullptr) << error;
+      machine = wrap_xgrammar_machine(replay, *snapshot.grammar_spec, kEndId);
+      state = machine->restore(snapshot);
+      ASSERT_TRUE(machine->advance(state, kEndId, HaltPolicy::RESPECT));
+      ASSERT_TRUE(machine->advance(state, 8, HaltPolicy::RESPECT));
+    }
+    EXPECT_FALSE(machine->can_accept(state, 3));
+    ASSERT_TRUE(
+        machine->advance(state, 10, HaltPolicy::RESPECT));  // Open string.
+    EXPECT_EQ(machine->allowed_bitmask(state).at(0) & (1U << kEndId), 0U);
+    EXPECT_FALSE(machine->can_accept(machine->fork(state), kEndId));
+    EXPECT_FALSE(machine->advance(state, kEndId, HaltPolicy::IGNORE));
+    state = machine->restore(machine->snapshot(state));
+    EXPECT_FALSE(machine->can_accept(state, kEndId));
+    for (int32_t id : {0, 1, 2, 10, kStopTokenId}) {
+      ASSERT_TRUE(machine->can_accept(state, id));
+      ASSERT_TRUE(machine->advance(state, id, HaltPolicy::RESPECT));
+    }
+    EXPECT_TRUE(machine->is_terminated(state));
+  }
+}
+
 TEST(XGrammarMachineTest, StopTokenIsAcceptedOnlyAtATerminalState) {
   // Stop handling lives in the tokenizer layer (this compiler is built with
   // kStopTokenId as a terminator), not in the commit paths: neither

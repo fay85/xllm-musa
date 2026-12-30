@@ -59,6 +59,13 @@ class Tokenizer {
     return decode(Slice<int32_t>(&id, 1), /*skip_special_tokens=*/false);
   }
 
+  // A control ID is distinct from ordinary text spelling the same marker.
+  // Tokenizers without this distinction keep text-based matching.
+  virtual std::optional<int32_t> reasoning_end_token_id(
+      std::string_view marker = "</think>") const {
+    return std::nullopt;
+  }
+
   // Raw byte pieces for CPU grammar matching. Unsupported tokenizers return
   // false; special token entries must be empty and token IDs remain unchanged.
   virtual bool get_constraint_vocab(std::vector<std::string>* pieces) const {

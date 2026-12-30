@@ -48,8 +48,12 @@ class FastTokenizer : public Tokenizer {
 
   std::unique_ptr<Tokenizer> clone() const override;
 
+  std::optional<int32_t> reasoning_end_token_id(
+      std::string_view marker) const override;
+
  private:
   TokenizerArgs tokenizer_args_;
+  std::optional<int32_t> reasoning_end_id_;
   bool byte_level_decoder_ = false;
   TokenizerHandle handle_ = nullptr;
 };

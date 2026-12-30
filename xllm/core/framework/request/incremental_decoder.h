@@ -37,6 +37,14 @@ class IncrementalDecoder final {
   std::string decode(const Slice<int32_t>& token_ids,
                      const Tokenizer& tokenizer);
 
+  // Decode up to the first generated control ID, consuming it even when PD
+  // already emitted its text. Never treat an echoed prompt as generation.
+  bool decode_until(const Slice<int32_t>& token_ids,
+                    const Tokenizer& tokenizer,
+                    int32_t end_id,
+                    std::string& prefix,
+                    bool& already_emitted);
+
   // get the offset of the output text
   size_t output_offset() const { return output_offset_; }
 
@@ -45,6 +53,7 @@ class IncrementalDecoder final {
 
   // Enable checking whether to skip the prefill token
   void enable_checking_prefill_token() { checking_prefill_token_ = true; }
+  bool checking_prefill_token() const { return checking_prefill_token_; }
 
  private:
   // the original prompt string, used to skip the prompt decoding when streaming

@@ -393,6 +393,10 @@ DisaggPDServiceImpl::RequestBuildResult DisaggPDServiceImpl::generate_request(
     // Same marker source the prefill factory composed the thinking grammar
     // with; publication waits until it is present on this instance too.
     req_state.split_reasoning_end_marker = *marker;
+  } else if (!req_state.xgrammar_constraint && req.json_reasoning_enabled() &&
+             req_state.skip_special_tokens && marker != nullptr &&
+             engine_->tokenizer()->reasoning_end_token_id(*marker)) {
+    req_state.split_reasoning_end_marker = *marker;
   } else if (req_state.xgrammar_constraint != nullptr &&
              req.json_reasoning_enabled()) {
     // Prefill admitted the thinking phase only with a marker, so a null marker

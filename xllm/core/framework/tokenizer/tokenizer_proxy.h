@@ -36,6 +36,11 @@ class TokenizerProxy : public Tokenizer {
 
   std::string decode_token(int32_t id) const override;
 
+  std::optional<int32_t> reasoning_end_token_id(
+      std::string_view marker) const override {
+    return get_tls_tokenizer()->reasoning_end_token_id(marker);
+  }
+
   bool get_constraint_vocab(std::vector<std::string>* pieces) const override;
 
   bool decode(const Slice<int32_t>& token_ids,

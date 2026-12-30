@@ -44,6 +44,10 @@ struct TokenizerArgs {
   // skip_special_tokens is enabled during decoding.
   PROPERTY(std::vector<std::string>, visible_special_tokens);
 
+  // A dedicated control token ends reasoning. Ordinary text with the same
+  // spelling does not. Leave empty for text-based reasoning parsers.
+  PROPERTY(std::string, reasoning_end_token);
+
   // Regex pattern used by tiktok tokenizer only.
   PROPERTY(std::string, pattern);
 

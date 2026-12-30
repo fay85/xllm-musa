@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/request/incremental_decoder.h"
+
 namespace xllm {
 namespace {
 
@@ -86,6 +88,76 @@ ReasoningSplitter::ReasoningSplitter(std::string reasoning_end_marker,
     : phase_(thinking_enabled && !reasoning_end_marker.empty() ? Phase::THINKING
                                                                : Phase::BODY),
       marker_(std::move(reasoning_end_marker)) {}
+
+std::string ReasoningSplitter::decode(IncrementalDecoder& decoder,
+                                      const Slice<int32_t>& ids,
+                                      const Tokenizer& tokenizer,
+                                      std::string* reasoning_delta) {
+  const auto id = phase_ == Phase::THINKING
+                      ? tokenizer.reasoning_end_token_id(marker_)
+                      : std::nullopt;
+  if (!id) {
+    std::string text = decoder.decode(ids, tokenizer);
+    if (reasoning_delta == nullptr) {
+      return text;
+    }
+    std::string body;
+    feed(text, reasoning_delta, &body);
+    return body;
+  }
+
+  // PD skips the first visible token on decode. Legacy chat may have held
+  // back a marker prefix at the end of that token on the prefill side.
+  const size_t start = decoder.output_offset();
+  if (reasoning_delta == nullptr && decoder.checking_prefill_token() &&
+      start < ids.size() && ids[start] != *id) {
+    const std::string first = tokenizer.decode(ids.slice(start, start + 1),
+                                               /*skip_special_tokens=*/true);
+    pending_.assign(first, longest_marker_prefix_suffix_start(first, marker_));
+  }
+
+  bool already_emitted = false;
+  std::string prefix;
+  const bool closed =
+      decoder.decode_until(ids, tokenizer, *id, prefix, already_emitted);
+  if (!closed) {
+    prefix = decoder.decode(ids, tokenizer);
+  }
+  if (reasoning_delta != nullptr) {
+    // Quoted ordinary pieces are reasoning. Only the control ID ends it.
+    reasoning_delta->append(prefix);
+    if (!closed) {
+      return {};
+    }
+    phase_ = Phase::BODY;
+    skipping_separator_ = true;
+    std::string body;
+    feed_body(decoder.decode(ids, tokenizer), &body);
+    return body;
+  }
+
+  // The legacy parser consumes the first textual marker. Keep a partial
+  // marker together even when a delta ends in e.g. "answer</".
+  if (!pending_.empty()) {
+    prefix.insert(0, pending_);
+    pending_.clear();
+  }
+  const bool literal = prefix.find(marker_) != std::string::npos;
+  if (!closed && !literal) {
+    const size_t hold = longest_marker_prefix_suffix_start(prefix, marker_);
+    pending_.assign(prefix, hold);
+    prefix.resize(hold);
+    return prefix;
+  }
+  phase_ = Phase::BODY;
+  if (closed) {
+    if (!literal && !already_emitted) {
+      prefix += marker_;
+    }
+    prefix += decoder.decode(ids, tokenizer);
+  }
+  return prefix;
+}
 
 void ReasoningSplitter::feed(std::string_view text,
                              std::string* reasoning_delta,

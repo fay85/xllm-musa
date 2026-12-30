@@ -243,6 +243,120 @@ TEST_F(SequenceStopOutputTest, StreamingSplitRoutesReasoningAndBodyChannels) {
   EXPECT_EQ(output->text, "body");
 }
 
+TEST_F(SequenceStopOutputTest, ReasoningControlIdSurvivesPrefillDeduplication) {
+  class MarkerTokenizer final : public Tokenizer {
+   public:
+    std::optional<int32_t> reasoning_end_token_id(
+        std::string_view /*marker*/) const override {
+      return 4;
+    }
+
+    std::string decode(const Slice<int32_t>& ids,
+                       bool skip_special_tokens) const override {
+      constexpr std::string_view kPieces[] = {
+          "<s>", "quoted </", "think", "> here", "</think>", "\n{}"};
+      std::string text;
+      for (int32_t id : ids) {
+        if (!skip_special_tokens || (id != 0 && id != 4)) {
+          text += kPieces[id];
+        }
+      }
+      return text;
+    }
+  } tokenizer;
+
+  const auto start = [&](bool split, bool skip = true) {
+    initialize(/*max_generated_tokens=*/16,
+               /*stop_tokens=*/{},
+               /*stop_sequences=*/{},
+               /*prompt_tokens=*/{'P'},
+               /*include_stop_str_in_output=*/false,
+               /*eos_token=*/-1,
+               skip,
+               /*logprobs=*/false,
+               /*enable_schedule_overlap=*/false,
+               split,
+               "</think>");
+  };
+  for (bool skip : {true, false}) {
+    SCOPED_TRACE(skip);
+    start(true, skip);
+    for (int32_t id : {0, 1, 2, 3, 4, 5}) {
+      append_token(id);
+    }
+    const auto full = sequence_->generate_output(tokenizer);
+    EXPECT_EQ(full.reasoning_text,
+              skip ? "quoted </think> here" : "<s>quoted </think> here");
+    EXPECT_EQ(full.text, "{}");
+    start(true, skip);
+    for (int32_t id : {0, 1, 2, 3}) {
+      append_token(id);
+    }
+    auto prefix = sequence_->generate_streaming_output(tokenizer);
+    ASSERT_TRUE(prefix);
+    EXPECT_EQ(prefix->reasoning_text, full.reasoning_text);
+    append_token(4);
+    append_token(5);
+    auto suffix = sequence_->generate_streaming_output(tokenizer);
+    ASSERT_TRUE(suffix);
+    EXPECT_EQ(suffix->text, full.text);
+  }
+
+  // P sent only the control token. D may see it alone or with the body.
+  for (bool delayed : {false, true}) {
+    SCOPED_TRACE(delayed);
+    start(true);
+    sequence_->enable_checking_prefill_token(false);
+    append_token(4);
+    sequence_->mark_imported_output_tokens();
+    if (!delayed) {
+      EXPECT_FALSE(sequence_->generate_streaming_output(tokenizer));
+    }
+    append_token(5);
+    auto output = sequence_->generate_streaming_output(tokenizer);
+    ASSERT_TRUE(output);
+    EXPECT_TRUE(output->reasoning_text.empty());
+    EXPECT_EQ(output->text, "{}");
+    EXPECT_EQ(output->token_ids, (std::vector<int32_t>{5}));
+  }
+
+  // Legacy chat must forward just the first boundary to its text parser.
+  start(false);
+  append_token(4);
+  append_token(5);
+  EXPECT_EQ(sequence_->generate_output(tokenizer).text, "</think>\n{}");
+  start(false);
+  for (int32_t id : {1, 2, 3, 4, 5}) {
+    append_token(id);
+  }
+  EXPECT_EQ(sequence_->generate_output(tokenizer).text,
+            "quoted </think> here\n{}");
+  start(false);
+  append_token(1);
+  auto first = sequence_->generate_streaming_output(tokenizer);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->text, "quoted ");
+  for (int32_t id : {2, 3, 4, 5}) {
+    append_token(id);
+  }
+  auto second = sequence_->generate_streaming_output(tokenizer);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->text, "</think> here\n{}");
+
+  // After a PD handoff, resume the suffix without repeating "quoted ".
+  start(/*split=*/false);
+  sequence_->enable_checking_prefill_token(/*prefill_text_withheld=*/false);
+  append_token(1);
+  sequence_->mark_imported_output_tokens();
+  for (int32_t id : {2, 3, 4, 5}) {
+    append_token(id);
+  }
+  const auto resumed = sequence_->generate_streaming_output(tokenizer);
+  ASSERT_TRUE(resumed);
+  EXPECT_EQ(resumed->text, second->text);
+  EXPECT_EQ(resumed->token_ids, (std::vector<int32_t>{2, 3, 4, 5}));
+}
+
 TEST_F(SequenceStopOutputTest, StreamingSplitThinkingOffKeepsReasoningEmpty) {
   initialize(/*max_generated_tokens=*/32,
              /*stop_tokens=*/{},

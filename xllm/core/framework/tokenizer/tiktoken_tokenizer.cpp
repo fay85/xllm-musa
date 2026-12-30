@@ -369,6 +369,14 @@ std::unique_ptr<Tokenizer> TiktokenTokenizer::clone() const {
   return std::make_unique<TiktokenTokenizer>(dir_path_, args_);
 }
 
+std::optional<int32_t> TiktokenTokenizer::reasoning_end_token_id(
+    std::string_view marker) const {
+  if (marker.empty() || marker != args_.reasoning_end_token()) {
+    return std::nullopt;
+  }
+  return token_to_id(marker);
+}
+
 std::optional<int32_t> TiktokenTokenizer::token_to_id(
     const std::string_view& token) const {
   const absl::string_view token_view{token.data(), token.size()};

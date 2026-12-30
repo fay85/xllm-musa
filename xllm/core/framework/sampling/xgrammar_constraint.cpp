@@ -50,6 +50,18 @@ constexpr uint64_t kFingerprintMultiplier = 1000003ULL;
 // state never collides with a valid one. Named per the project's constant rule.
 constexpr uint64_t kInvalidStateSalt = 0x9e3779b97f4a7c15ULL;
 
+// User EBNF must admit a first token under the same mask as the answer.
+// A nonzero probe ID avoids serializing the grammar just to hash it.
+void validate_ebnf_root(const CompiledXGrammar& grammar,
+                        std::optional<int32_t> end_token_id) {
+  const XGrammarState probe(grammar, /*grammar_id=*/1, end_token_id);
+  const auto mask = probe.allowed_bitmask();
+  if (std::all_of(
+          mask.begin(), mask.end(), [](uint32_t word) { return word == 0; })) {
+    throw std::runtime_error("the grammar admits no tokens at its root rule");
+  }
+}
+
 template <typename Compile>
 std::shared_ptr<const CompiledXGrammar> compile_grammar(Compile compile,
                                                         std::mutex& mutex,
@@ -113,7 +125,8 @@ std::shared_ptr<const CompiledXGrammar> XGrammarCompiler::compile_regex(
 
 std::shared_ptr<const CompiledXGrammar> XGrammarCompiler::compile_ebnf(
     const std::string& ebnf,
-    std::string& error) {
+    std::string& error,
+    std::optional<int32_t> end_token_id) {
   if (!GrammarSpec::source_within_limit(ebnf)) {
     error = "grammar source exceeds the packed transport limit";
     return nullptr;
@@ -130,19 +143,8 @@ std::shared_ptr<const CompiledXGrammar> XGrammarCompiler::compile_ebnf(
         // root rule name stays the upstream default "root", which the chat
         // proto documents as the contract for the ebnf response format.
         CompiledXGrammar grammar = compiler_->CompileGrammar(ebnf);
-        // Throwaway probe: any nonzero grammar_id skips the grammar
-        // re-serialization the identity hash would otherwise perform.
-        const XGrammarState probe(grammar, /*grammar_id=*/1);
-        const std::vector<uint32_t> mask = probe.allowed_bitmask();
-        for (const uint32_t word : mask) {
-          if (word != 0) {
-            return grammar;
-          }
-        }
-        // The helper's catch converts the throw into the shared
-        // "Failed to initialize XGrammar constraint: " request error.
-        throw std::runtime_error(
-            "the grammar admits no tokens at its root rule");
+        validate_ebnf_root(grammar, end_token_id);
+        return grammar;
       },
       mutex_,
       error);
@@ -153,7 +155,8 @@ XGrammarCompiler::compile_thinking_response(
     const GrammarSpec& response_spec,
     const std::string& reasoning_end_marker,
     GrammarSpec& effective_spec,
-    std::string& error) {
+    std::string& error,
+    std::optional<int32_t> end_token_id) {
   if (reasoning_end_marker.empty()) {
     error = "reasoning end marker is empty";
     return nullptr;
@@ -181,22 +184,24 @@ XGrammarCompiler::compile_thinking_response(
           throw std::runtime_error("invalid response grammar spec type");
         }();
         if (response_spec.type == GrammarSpec::Type::EBNF) {
-          const CompiledXGrammar original =
-              compiler_->CompileGrammar(response_grammar);
-          const XGrammarState probe(original, /*grammar_id=*/1);
-          const std::vector<uint32_t> mask = probe.allowed_bitmask();
-          if (std::all_of(mask.begin(), mask.end(), [](const uint32_t word) {
-                return word == 0;
-              })) {
-            throw std::runtime_error(
-                "the grammar admits no tokens at its root rule");
-          }
+          validate_ebnf_root(compiler_->CompileGrammar(response_grammar),
+                             end_token_id);
         }
-        const std::string marker = nlohmann::json(reasoning_end_marker).dump();
-        const xgrammar::Grammar thinking = xgrammar::Grammar::FromEBNF(
-            "root ::= TagDispatch(loop_after_dispatch=false, excludes=(" +
-            marker + "))");
-        const xgrammar::Grammar end_marker =
+        // Keep quoted marker text in the free prefix when the tokenizer
+        // provides a distinct control token. PD replay uses this same EBNF.
+        std::string prefix;
+        std::string marker;
+        if (end_token_id) {
+          const std::string id = std::to_string(*end_token_id);
+          prefix = "ExcludeToken(" + id + ")*";
+          marker = "Token(" + id + ")";
+        } else {
+          marker = nlohmann::json(reasoning_end_marker).dump();
+          prefix = "TagDispatch(loop_after_dispatch=false, excludes=(" +
+                   marker + "))";
+        }
+        const auto thinking = xgrammar::Grammar::FromEBNF("root ::= " + prefix);
+        const auto end_marker =
             xgrammar::Grammar::FromEBNF("root ::= " + marker);
         const xgrammar::Grammar separator =
             xgrammar::Grammar::FromEBNF("root ::= [ \\t\\n\\r]*");
@@ -216,7 +221,9 @@ XGrammarCompiler::compile_thinking_response(
 }
 
 XGrammarState::XGrammarState(const CompiledXGrammar& grammar,
-                             uint64_t grammar_id)
+                             uint64_t grammar_id,
+                             std::optional<int32_t> end_token_id,
+                             bool reasoning_enabled)
     : matcher_(std::make_unique<xgrammar::GrammarMatcher>(grammar)),
       vocab_size_(grammar.GetTokenizerInfo().GetVocabSize()),
       // Fallback identity for states constructed outside a machine (tests and
@@ -228,7 +235,15 @@ XGrammarState::XGrammarState(const CompiledXGrammar& grammar,
       // a machine with a non-empty spec. Both are diagnostic identifiers used
       // by fingerprints/logs only, not by the snapshot wire or persisted state.
       grammar_id_(grammar_id != 0 ? grammar_id
-                                  : fnv1a(grammar.SerializeJSON())) {}
+                                  : fnv1a(grammar.SerializeJSON())),
+      end_token_id_(end_token_id),
+      reasoning_enabled_(end_token_id.has_value() && reasoning_enabled),
+      thinking_(reasoning_enabled_) {
+  if (end_token_id_) {
+    CHECK_GE(*end_token_id_, 0);
+    CHECK_LT(*end_token_id_, vocab_size_);
+  }
+}
 
 XGrammarState::XGrammarState(std::unique_ptr<xgrammar::GrammarMatcher> matcher,
                              int64_t vocab_size)
@@ -239,17 +254,23 @@ XGrammarState XGrammarState::fork() const {
       std::make_unique<xgrammar::GrammarMatcher>(matcher_->Fork()),
       vocab_size_);
   forked.grammar_id_ = grammar_id_;
+  forked.end_token_id_ = end_token_id_;
+  forked.reasoning_enabled_ = reasoning_enabled_;
+  forked.thinking_ = thinking_;
   forked.invalid_ = invalid_;
   forked.accepted_tokens_ = accepted_tokens_;
   return forked;
 }
 
 bool XGrammarState::accept_token(int32_t token_id) {
-  if (matcher_->IsTerminated()) {
+  if (matcher_->IsTerminated() || (!thinking_ && end_token_id_ == token_id)) {
     return false;
   }
   const bool accepted = matcher_->AcceptToken(token_id);
   if (accepted) {
+    if (end_token_id_ == token_id) {
+      thinking_ = false;
+    }
     accepted_tokens_.push_back(token_id);
   }
   return accepted;
@@ -341,7 +362,18 @@ bool XGrammarState::fill_next_token_bitmask(std::span<int32_t> words) const {
   bitmask.ndim = 1;
   bitmask.dtype = {kDLInt, 32, 1};
   bitmask.shape = &num_words;
-  return matcher_->FillNextTokenBitmask(&bitmask);
+  const bool constrained = matcher_->FillNextTokenBitmask(&bitmask);
+  if (!end_token_id_ || thinking_) {
+    return constrained;
+  }
+  // The grammar sees the control token as text. Once in the body, only
+  // ordinary pieces may spell it, even inside a free-form JSON string.
+  if (!constrained) {
+    std::fill(words.begin(), words.end(), -1);
+  }
+  const int32_t id = *end_token_id_;
+  words[id >> 5] &= ~(uint32_t{1} << (id & 31));
+  return true;
 }
 #else
 XGrammarCompiler::XGrammarCompiler(const std::vector<std::string>&,
@@ -364,17 +396,22 @@ std::shared_ptr<const CompiledXGrammar> XGrammarCompiler::compile_regex(
 }
 std::shared_ptr<const CompiledXGrammar> XGrammarCompiler::compile_ebnf(
     const std::string&,
-    std::string& error) {
+    std::string& error,
+    std::optional<int32_t>) {
   return compile_json_schema({}, false, error);
 }
 std::shared_ptr<const CompiledXGrammar>
 XGrammarCompiler::compile_thinking_response(const GrammarSpec&,
                                             const std::string&,
                                             GrammarSpec&,
-                                            std::string& error) {
+                                            std::string& error,
+                                            std::optional<int32_t>) {
   return compile_json_schema({}, false, error);
 }
-XGrammarState::XGrammarState(const CompiledXGrammar&, uint64_t) {
+XGrammarState::XGrammarState(const CompiledXGrammar&,
+                             uint64_t,
+                             std::optional<int32_t>,
+                             bool) {
   LOG(FATAL) << "Cannot construct a matcher without XGrammar support";
 }
 XGrammarState XGrammarState::fork() const {
@@ -424,6 +461,15 @@ std::unique_ptr<XGrammarCompiler> XGrammarCompiler::create(
             "; expected tokenizer_vocab_size <= model_vocab_size <= " +
             std::to_string(std::numeric_limits<int32_t>::max());
     return nullptr;
+  }
+  // The raw vocabulary hides all special tokens. Only the reasoning
+  // delimiter can participate in the grammar, and only until the body.
+  if (const auto id = tokenizer.reasoning_end_token_id()) {
+    if (*id < 0 || static_cast<size_t>(*id) >= pieces.size()) {
+      error = "reasoning end token outside tokenizer vocabulary";
+      return nullptr;
+    }
+    pieces[*id] = tokenizer.id_to_token(*id);
   }
   pieces.resize(static_cast<size_t>(model_vocab_size));
   std::vector<int32_t> stops(model_args.stop_token_ids().begin(),

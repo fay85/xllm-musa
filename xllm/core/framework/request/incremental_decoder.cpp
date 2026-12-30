@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <absl/strings/match.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <sstream>
@@ -37,6 +38,26 @@ IncrementalDecoder::IncrementalDecoder(const std::string_view& prompt,
   // prompt.
   prefix_offset_ = echo ? 0 : num_prompt_tokens_;
   output_offset_ = echo ? 0 : num_prompt_tokens_;
+}
+
+bool IncrementalDecoder::decode_until(const Slice<int32_t>& token_ids,
+                                      const Tokenizer& tokenizer,
+                                      int32_t end_id,
+                                      std::string& prefix,
+                                      bool& already_emitted) {
+  const size_t start = std::max(num_prompt_tokens_, output_offset_);
+  for (size_t i = start; i < token_ids.size(); ++i) {
+    if (token_ids[i] != end_id) {
+      continue;
+    }
+    prefix = decode(token_ids.slice(0, i), tokenizer);
+    already_emitted = checking_prefill_token_;
+    checking_prefill_token_ = false;
+    // A control token is a hard boundary for byte fallback and cleanup.
+    prefix_offset_ = output_offset_ = i + 1;
+    return true;
+  }
+  return false;
 }
 
 std::string IncrementalDecoder::decode(const Slice<int32_t>& token_ids,

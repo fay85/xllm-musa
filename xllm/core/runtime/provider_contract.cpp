@@ -725,6 +725,9 @@ std::string tokenizer_contract(const TokenizerArgs& args) {
   for (const std::string& token : args.visible_special_tokens()) {
     append_contract_value(token, &contract);
   }
+  if (!args.reasoning_end_token().empty()) {
+    append_contract_value(args.reasoning_end_token(), &contract);
+  }
   for (const std::string& token : args.prefix_tokens()) {
     append_contract_value(token, &contract);
   }

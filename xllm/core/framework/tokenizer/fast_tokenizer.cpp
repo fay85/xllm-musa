@@ -161,6 +161,9 @@ FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args)
   handle_ = tokenizers_new_from_path(tokenizer_args.vocab_file().c_str());
   CHECK(handle_ != nullptr)
       << "Failed to load tokenizer from file: " << tokenizer_args.vocab_file();
+  if (!tokenizer_args.reasoning_end_token().empty()) {
+    reasoning_end_id_ = token_to_id(tokenizer_args.reasoning_end_token());
+  }
 }
 
 std::unique_ptr<Tokenizer> FastTokenizer::clone() const {
@@ -242,6 +245,12 @@ bool FastTokenizer::encode(const std::string_view& text,
   }
 
   return true;
+}
+
+std::optional<int32_t> FastTokenizer::reasoning_end_token_id(
+    std::string_view marker) const {
+  return marker == tokenizer_args_.reasoning_end_token() ? reasoning_end_id_
+                                                         : std::nullopt;
 }
 
 std::string FastTokenizer::decode(const Slice<int32_t>& ids,

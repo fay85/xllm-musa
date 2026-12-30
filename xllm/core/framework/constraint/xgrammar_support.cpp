@@ -183,7 +183,8 @@ std::shared_ptr<XGrammarConstraintMachine> XGrammarMachineCache::get(
   if (grammar == nullptr) {
     return nullptr;
   }
-  auto machine = wrap_xgrammar_machine(std::move(grammar), spec);
+  auto machine = wrap_xgrammar_machine(
+      std::move(grammar), spec, tokenizer_.reasoning_end_token_id());
   {
     std::lock_guard<std::mutex> lock(mutex_);
     // Sweep expired entries while inserting: dead weak references cost a

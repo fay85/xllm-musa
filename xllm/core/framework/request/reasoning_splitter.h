@@ -19,7 +19,12 @@ limitations under the License.
 #include <string>
 #include <string_view>
 
+#include "core/util/slice.h"
+
 namespace xllm {
+
+class IncrementalDecoder;
+class Tokenizer;
 
 // Byte-exact streaming splitter for the SPLIT_REASONING_BODY output contract.
 //
@@ -60,6 +65,13 @@ class ReasoningSplitter final {
   void feed(std::string_view text,
             std::string* reasoning_delta,
             std::string* body_delta);
+
+  // A null reasoning channel keeps the legacy chat parser and its logprobs.
+  // Only split output treats a quoted end marker as literal reasoning.
+  std::string decode(IncrementalDecoder& decoder,
+                     const Slice<int32_t>& ids,
+                     const Tokenizer& tokenizer,
+                     std::string* reasoning_delta);
 
   // Emits the bytes still held back by an unfinished thinking phase (a
   // truncated reasoning tail) into *reasoning_delta. Call once when the

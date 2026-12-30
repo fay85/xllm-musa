@@ -642,6 +642,13 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
     if (marker != nullptr) {
       req_state.split_reasoning_end_marker = *marker;
     }
+  } else if (!xgrammar_constrained && sp.skip_special_tokens &&
+             generation_mode == ChatTemplateGenerationMode::REASONING &&
+             tokenizer_->reasoning_end_token_id()) {
+    // A rendered thinking chat needs the first boundary for its legacy
+    // parser. A completion (including token-ID echo) has no generation mode.
+    req_state.json_reasoning_enabled = true;
+    req_state.split_reasoning_end_marker = "</think>";
   }
   req_state.embedding_receive = std::move(embedding_receive);
 

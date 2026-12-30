@@ -603,6 +603,13 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     // A null marker is unreachable for an admitted thinking request: the
     // constraint installer fails admission without one. An empty marker
     // keeps the sequence-level splitter body-only (fail-closed).
+  } else if (!xgrammar_constrained && sp.skip_special_tokens &&
+             generation_mode == ChatTemplateGenerationMode::REASONING &&
+             tokenizer_->reasoning_end_token_id()) {
+    // A rendered thinking chat needs the first boundary for its legacy
+    // parser. A completion (including token-ID echo) has no generation mode.
+    req_state.json_reasoning_enabled = true;
+    req_state.split_reasoning_end_marker = "</think>";
   }
   if (route != StructuredOutputRoute::NONE) {
     LOG(INFO) << "split_reasoning_body: backend="

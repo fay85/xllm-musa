@@ -201,25 +201,16 @@ Sequence::Sequence(size_t index,
             .shared<JsonObjectGrammarState>();
   }
   if (sequence_params_.xgrammar_constraint != nullptr) {
-    // Pass the machine's cached grammar id so constructing the per-sequence
-    // matcher does not re-serialize the grammar on every new sequence. Use
-    // the interface, not a dynamic_cast (whose typeinfo is absent in
-    // non-XGrammar builds). The machine must exist: the factory CHECKs that
-    // a compiled xgrammar constraint always comes with one, so a null here
-    // is a wiring error that must fail loudly, not dereference.
+    // Use the same initial phase and control-token policy as worker replay.
     CHECK(constraint_machine_ != nullptr)
         << "an xgrammar constraint requires its state machine";
-    xgrammar_state_ =
-        std::make_unique<XGrammarState>(*sequence_params_.xgrammar_constraint,
-                                        constraint_machine_->grammar_id());
+    xgrammar_state_ = constraint_machine_
+                          ->initial_state(sequence_params_.split_reasoning_body)
+                          .shared<XGrammarState>();
   }
-  if (sequence_params_.split_reasoning_body) {
-    // The end marker is non-empty exactly when the composed grammar wraps a
-    // thinking phase (the factory resolves it only then); an empty marker
-    // degrades the splitter to fail-closed body-only passthrough.
-    reasoning_splitter_ =
-        ReasoningSplitter(sequence_params_.split_reasoning_end_marker,
-                          !sequence_params_.split_reasoning_end_marker.empty());
+  const std::string& marker = sequence_params_.split_reasoning_end_marker;
+  if (!marker.empty()) {
+    reasoning_splitter_ = ReasoningSplitter(marker, /*thinking_enabled=*/true);
   }
   CHECK(!prompt_token_ids.empty()) << "empty prompt token ids";
   auto capacity = sequence_params_.seq_capacity;
@@ -859,26 +850,23 @@ std::optional<SequenceOutput> Sequence::generate_streaming_output(
     }
   }
   const auto lookup_us = first_decode.mark_us();
-  auto delta = decoder_.decode(decodable_ids, tokenizer);
-  log_first_decode(first_decode, *this, lock_us, lookup_us, delta.empty());
+  const bool split = sequence_params_.split_reasoning_body;
+  output.text =
+      reasoning_splitter_.decode(decoder_,
+                                 decodable_ids,
+                                 tokenizer,
+                                 split ? &output.reasoning_text : nullptr);
+  if (!sequence_params_.split_reasoning_end_marker.empty() && finished()) {
+    reasoning_splitter_.flush(split ? &output.reasoning_text : &output.text);
+  }
+  const bool empty = output.text.empty() && output.reasoning_text.empty();
+  log_first_decode(first_decode, *this, lock_us, lookup_us, empty);
   const size_t token_end = size;
-  if (delta.empty() && token_start == token_end) {
+  if (empty && token_start == token_end) {
     return std::nullopt;
   }
 
   output.index = index_;
-  if (sequence_params_.split_reasoning_body) {
-    // Split contract: route the decoded delta through the reasoning/body
-    // splitter; token_ids/logprobs below stay legacy metadata without any
-    // channel alignment promise.
-    reasoning_splitter_.feed(delta, &output.reasoning_text, &output.text);
-    if (finished()) {
-      // Emit a truncated thinking tail instead of silently dropping it.
-      reasoning_splitter_.flush(&output.reasoning_text);
-    }
-  } else {
-    output.text = std::move(delta);
-  }
   output.core_output_time = core_output_time;
   output.token_ids = ids.slice(token_start, token_end);
   generate_output_tokens_logprobs(
@@ -1037,25 +1025,16 @@ SequenceOutput Sequence::generate_output(const Tokenizer& tokenizer) {
   }
   // incrementally decode tokens between [incremental_start,
   // decodable_token_count)
-  std::stringstream ss;
+  const std::string& marker = sequence_params_.split_reasoning_end_marker;
+  ReasoningSplitter splitter(marker, !marker.empty());
+  const bool split = sequence_params_.split_reasoning_body;
   for (size_t end = incremental_start; end <= decodable_token_count; ++end) {
-    ss << decoder_.decode(ids.slice(0, end), tokenizer);
+    output.text += splitter.decode(decoder_,
+                                   ids.slice(0, end),
+                                   tokenizer,
+                                   split ? &output.reasoning_text : nullptr);
   }
-
-  if (sequence_params_.split_reasoning_body) {
-    // Split contract: one pass over the accumulated text routes the
-    // reasoning and the body into their own channels. Use a fresh splitter
-    // with the streaming member's configuration: the whole text must always
-    // be split from its beginning, while the member may already be in body
-    // phase after streaming deltas of the same sequence.
-    const std::string& marker = sequence_params_.split_reasoning_end_marker;
-    ReasoningSplitter splitter(marker, !marker.empty());
-    const std::string full_text = ss.str();
-    splitter.feed(full_text, &output.reasoning_text, &output.text);
-    splitter.flush(&output.reasoning_text);
-  } else {
-    output.text = ss.str();
-  }
+  splitter.flush(split ? &output.reasoning_text : &output.text);
 
   const size_t end = size;
   output.token_ids = ids.slice(start, end);

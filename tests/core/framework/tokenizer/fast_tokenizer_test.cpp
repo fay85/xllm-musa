@@ -47,7 +47,10 @@ std::string CreateByteLevelTokenizerJson(const std::string& filepath) {
   "version": "1.0",
   "truncation": null,
   "padding": null,
-  "added_tokens": [],
+  "added_tokens": [
+    {"id": 9, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 10, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
   "normalizer": null,
   "pre_tokenizer": {
     "type": "ByteLevel",
@@ -324,6 +327,24 @@ TEST_F(FastTokenizerTest, DecodeTokenPreservesByteLevelPieces) {
   const std::vector<int32_t> split_utf8_ids = {7, 8};
   EXPECT_EQ(tokenizer.decode(split_utf8_ids, /*skip_special_tokens=*/false),
             "\xC3\xA9");
+}
+
+TEST_F(FastTokenizerTest, ReasoningIdDoesNotChangeSpecialTokenFiltering) {
+  TokenizerArgs args;
+  args.vocab_file() =
+      CreateByteLevelTokenizerJson(tokenizer_json_path_.string());
+  const std::vector<int32_t> ids = {6, 9, 7, 8, 10};
+  FastTokenizer original(args);
+  EXPECT_EQ(original.decode(ids, /*skip_special_tokens=*/true), "city\xC3\xA9");
+  EXPECT_FALSE(original.reasoning_end_token_id("</think>"));
+
+  args.reasoning_end_token() = "</think>";
+  auto tokenizer = FastTokenizer(args).clone();
+  EXPECT_EQ(tokenizer->reasoning_end_token_id(), 9);
+  EXPECT_EQ(tokenizer->decode(ids, /*skip_special_tokens=*/true),
+            "city\xC3\xA9");
+  EXPECT_EQ(tokenizer->decode(ids, /*skip_special_tokens=*/false),
+            "city</think>\xC3\xA9<|im_end|>");
 }
 
 TEST_F(FastTokenizerTest, DecodeTokenKeepsNonByteLevelPieces) {
