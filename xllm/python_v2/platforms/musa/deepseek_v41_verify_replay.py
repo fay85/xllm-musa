@@ -727,9 +727,9 @@ def _capture_verify_graph(
         index = model.device.index if model.device.index is not None else torch.musa.current_device()
         with xllm_runtime.DeviceCaptureGuard(index):
             graph_ctx = (
-                torch.musa.graph(graph, pool=pool, stream=stream)
+                torch.musa.graph(graph, pool=pool, stream=stream, capture_error_mode="relaxed")
                 if pool is not None
-                else torch.musa.graph(graph, stream=stream)
+                else torch.musa.graph(graph, stream=stream, capture_error_mode="relaxed")
             )
             with (
                 _ep_ipc(len(context.caches) if use_ep_ipc else None),

@@ -611,7 +611,7 @@ class DeepseekV41Vision(nn.Module):
                     graph,
                     pool=self._vit_graph_pool,
                     stream=cap_stream,
-                    capture_error_mode="thread_local",
+                    capture_error_mode="relaxed",
                 ),
             ):
                 static_out = _graph_body()
