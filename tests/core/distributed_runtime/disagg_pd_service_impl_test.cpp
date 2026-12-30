@@ -19,23 +19,29 @@ limitations under the License.
 #include <brpc/server.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "core/common/macros.h"
 #include "core/common/metrics.h"
+#include "core/common/rate_limiter.h"
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/constraint/builtin_json_machine.h"
 #include "core/framework/constraint/xgrammar_machine.h"
+#include "core/runtime/xservice_client.h"
 #include "core/scheduler/disagg_pd_scheduler.h"
 #include "core/scheduler/perf_model.h"
 #include "core/util/scope_guard.h"
@@ -47,6 +53,34 @@ limitations under the License.
 #include "xservice.pb.h"
 
 namespace xllm {
+
+// The fixture initializes the real client without publishing a descriptor.
+// Use its generated identity so the production cleanup fence stays active.
+class XServiceClientTestPeer final {
+ public:
+  static void set_registration(
+      bool active,
+      proto::EngineRole role = proto::ENGINE_ROLE_UNSPECIFIED) {
+    auto* client = XServiceClient::get_instance();
+    std::lock_guard<std::mutex> lock(client->registration_mutex_);
+    client->registration_revision_ = active ? 1 : 0;
+    if (active && role != proto::ENGINE_ROLE_UNSPECIFIED) {
+      auto& descriptor = client->provider_descriptor_.emplace();
+      descriptor.mutable_serving()->set_role(role);
+      descriptor.mutable_identity()->set_engine_uid("engine-a");
+    } else {
+      client->provider_descriptor_.reset();
+    }
+    client->register_done_.store(active);
+  }
+
+  static std::string cleanup_incarnation() {
+    auto* client = XServiceClient::get_instance();
+    std::lock_guard<std::mutex> lock(client->registration_mutex_);
+    return client->incarnation_id_;
+  }
+};
+
 namespace {
 
 class FakeTokenizer final : public Tokenizer {
@@ -255,12 +289,18 @@ class GenerationReceiver final : public xllm_service::proto::XllmRpcService {
                    google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
     received = *request;
+    if (request->gens_size() == 1 &&
+        request->gens(0).kind() ==
+            proto::DisaggStreamGeneration::DECODE_RESERVATION_RELEASED) {
+      released.set_value();
+    }
     for (int32_t index = 0; index < request->gens_size(); ++index) {
       response->add_all_status()->set_ok(true);
     }
   }
 
   proto::DisaggStreamGenerations received;
+  std::promise<void> released;
 };
 
 // Restores a process-global config field on scope exit, so one test's
@@ -325,6 +365,60 @@ test::FakeRegistry& registry_fixture() {
 
 class DisaggPDServiceImplTest : public ::testing::Test {
  protected:
+  // The production Master owns this shared API/PD budget and outlives the
+  // scheduler. A fixture member preserves the same destruction ordering.
+  RateLimiter rate_limiter_;
+
+  void TearDown() override {
+    EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+  }
+
+  static DisaggPDScheduler::Options decode_options() {
+    DisaggPDScheduler::Options options;
+    options.enable_disagg_pd(true)
+        .enable_schedule_overlap(false)
+        .instance_role(InstanceRole::DECODE)
+        .max_tokens_per_batch(32)
+        .max_seqs_per_batch(4)
+        .max_tokens_per_chunk_for_prefill(32)
+        .dp_size(1);
+    return options;
+  }
+
+  static proto::DisaggRequests decode_request(const std::string& id) {
+    proto::DisaggRequests requests;
+    requests.set_prefill_name("slot-test-prefill");
+    auto* request = requests.add_reqs();
+    request->set_req_id(id);
+    request->set_reservation_id(id);
+    request->set_n(1);
+    request->set_best_of(1);
+    request->set_max_tokens(16);
+    request->set_max_context_len(64);
+    request->set_seq_capacity(64);
+    request->add_prompt_tokens(1);
+    return requests;
+  }
+
+  static int32_t admit(DisaggPDServiceImpl& service,
+                       const proto::DisaggRequests& request) {
+    proto::DisaggResponses response;
+    service.decode_recv_new_requests(&request, &response);
+    EXPECT_EQ(response.resps_size(), 1);
+    return response.resps_size() == 1 ? response.resps(0).status_code() : 0;
+  }
+
+  static void release(DisaggPDServiceImpl& service, const std::string& id) {
+    proto::ReleaseReservationRequest request;
+    request.set_req_id(id);
+    request.set_reservation_id(id);
+    request.set_decode_incarnation(
+        XServiceClientTestPeer::cleanup_incarnation());
+    proto::ReleaseReservationResponse response;
+    service.release_reservation(&request, &response);
+    EXPECT_EQ(response.result(), proto::ReleaseReservationResponse::RELEASED);
+  }
+
   void SetUp() override {
     // Construct the fixture in its own statement. In C++17 a call's postfix
     // expression is sequenced before its arguments, so passing
@@ -348,6 +442,226 @@ class DisaggPDServiceImplTest : public ::testing::Test {
     XServiceClient::get_instance()->shutdown();
   }
 };
+
+TEST_F(DisaggPDServiceImplTest, DrainAtCommitReturnsBusyAndReleasesSlot) {
+  class DrainOnInsert final : public DisaggPDScheduler {
+   public:
+    DrainOnInsert(Engine* engine, const Options& options)
+        : DisaggPDScheduler(engine, options, /*start_services=*/false) {}
+
+    bool decode_schedule(std::shared_ptr<Request>& request,
+                         const std::string& name,
+                         const std::string& incarnation,
+                         int64_t revision,
+                         bool* rejected_for_drain) override {
+      withdraw_and_drain_links();
+      return DisaggPDScheduler::decode_schedule(
+          request, name, incarnation, revision, rejected_for_drain);
+    }
+  };
+  FakeEngine engine(/*num_blocks=*/128, /*block_size=*/2);
+  DrainOnInsert scheduler(&engine, decode_options());
+  DisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+  const auto request = decode_request("late-commit");
+  proto::DisaggResponses response;
+  service.decode_recv_new_requests(&request, &response);
+  ASSERT_EQ(response.resps_size(), 1);
+  EXPECT_EQ(response.resps(0).status_code(), kDecodeBusyStatusCode);
+  EXPECT_EQ(response.resps(0).groups_size(), 0);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+  EXPECT_EQ(engine.block_manager_pool()->num_used_blocks().front(), 0u);
+}
+
+TEST_F(DisaggPDServiceImplTest, WithdrawnDecodeOnlyAcceptsCleanup) {
+  FakeEngine engine(/*num_blocks=*/128, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, decode_options());
+  DisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+  const auto incarnation = XServiceClientTestPeer::cleanup_incarnation();
+  ASSERT_FALSE(incarnation.empty());
+  XServiceClientTestPeer::set_registration(true);
+  ScopeGuard reset([] { XServiceClientTestPeer::set_registration(false); });
+  auto first = decode_request("live");
+  first.set_expected_decode_incarnation(incarnation);
+  ASSERT_EQ(admit(service, first), 200);
+  auto late = decode_request("late");
+  late.set_expected_decode_incarnation(incarnation);
+  scheduler.withdraw_and_drain_links();
+  EXPECT_EQ(admit(service, late), kDecodeBusyStatusCode);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+  XServiceClientTestPeer::set_registration(false);
+  EXPECT_EQ(admit(service, late), kDecodeIncarnationMismatchStatusCode);
+  release(service, "live");
+}
+
+TEST_F(DisaggPDServiceImplTest, ForwardedRequestsShareApiConcurrencyBudget) {
+  ScopedConfigValue<int32_t> limit(
+      ServiceConfig::get_instance().max_concurrent_requests(), 2);
+  ScopedConfigValue<int32_t> reserve(
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 0);
+  ScopedConfigValue<bool> prefix(
+      KVCacheConfig::get_instance().enable_prefix_cache(), true);
+  FakeEngine engine(/*num_blocks=*/128, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, decode_options());
+  DisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+
+  ASSERT_FALSE(rate_limiter_.is_limited());  // A live API request.
+  ScopeGuard api_slot([&] { rate_limiter_.decrease_one_request(); });
+  auto first = decode_request("first");
+  // Concurrency counts requests, not the number of returned sequences.
+  first.mutable_reqs(0)->set_n(2);
+  first.mutable_reqs(0)->set_best_of(2);
+  EXPECT_EQ(admit(service, first), 200);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 2);
+  EXPECT_FALSE(rate_limiter_.try_set_sleeping());
+  const auto second = decode_request("second");
+  EXPECT_EQ(admit(service, second), 404);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 2);
+  // Neither a missing nor a stale generation may release a live D slot.
+  proto::ReleaseReservationRequest stale;
+  stale.set_req_id("first");
+  stale.set_reservation_id("first");
+  for (const char* generation : {"", "previous-process"}) {
+    stale.set_decode_incarnation(generation);
+    proto::ReleaseReservationResponse response;
+    service.release_reservation(&stale, &response);
+    EXPECT_EQ(response.result(), proto::ReleaseReservationResponse::UNKNOWN);
+    EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 2);
+  }
+  release(service, "first");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+  EXPECT_EQ(admit(service, second), 200);
+  release(service, "second");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+}
+
+TEST_F(DisaggPDServiceImplTest, DuplicateAndKvRejectionReturnOnlyTheirSlot) {
+  ScopedConfigValue<int32_t> limit(
+      ServiceConfig::get_instance().max_concurrent_requests(), 2);
+  ScopedConfigValue<int32_t> reserve(
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 0);
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, decode_options());
+  DisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+  const auto first = decode_request("duplicate");
+  ASSERT_EQ(admit(service, first), 200);
+  EXPECT_EQ(admit(service, first), 500);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+  auto oversized = decode_request("oversized-slot");
+  oversized.mutable_reqs(0)->mutable_prompt_tokens()->Resize(32, 1);
+  EXPECT_EQ(admit(service, oversized), 413);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+  release(service, "duplicate");
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(DisaggPDServiceImplTest,
+       SleepingRejectsForwardedAdmissionWithoutMutation) {
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, decode_options());
+  DisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+  ASSERT_TRUE(rate_limiter_.try_set_sleeping());
+  EXPECT_EQ(admit(service, decode_request("sleeping")), 404);
+  EXPECT_TRUE(rate_limiter_.is_sleeping());
+  EXPECT_TRUE(rate_limiter_.try_wakeup());
+}
+
+TEST_F(DisaggPDServiceImplTest, UnsafeTransferRetainsSlotUntilRequestRetires) {
+  ScopedConfigValue<int32_t> limit(
+      ServiceConfig::get_instance().max_concurrent_requests(), 1);
+  ScopedConfigValue<int32_t> reserve(
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 0);
+  FakeEngine engine(/*num_blocks=*/128, /*block_size=*/2);
+  {
+    TestDisaggPDScheduler scheduler(&engine, decode_options());
+    DisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+    ASSERT_EQ(admit(service, decode_request("unsafe-slot")), 200);
+    proto::ReleaseReservationRequest request;
+    request.set_req_id("unsafe-slot");
+    request.set_reservation_id("unsafe-slot");
+    request.set_decode_incarnation(
+        XServiceClientTestPeer::cleanup_incarnation());
+    request.set_unsafe(true);
+    proto::ReleaseReservationResponse response;
+    service.release_reservation(&request, &response);
+    EXPECT_EQ(response.result(), proto::ReleaseReservationResponse::RELEASED);
+    ASSERT_TRUE(response.unsafe_leased());
+    EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+    EXPECT_EQ(admit(service, decode_request("lease-blocked")), 404);
+  }
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(DisaggPDServiceImplTest, ExpiredUnsafeTransferReturnsSharedSlot) {
+  ScopedConfigValue<int32_t> limit(
+      ServiceConfig::get_instance().max_concurrent_requests(), 1);
+  ScopedConfigValue<int32_t> reserve(
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 0);
+  // The lease is immediately eligible, but only the real scheduler expiry
+  // path releases ownership. No sleep, background timer or shortened timeout.
+  ScopedConfigValue<int32_t> lease(
+      DisaggPDConfig::get_instance().kv_unsafe_lease_seconds(), 0);
+  FakeEngine engine(/*num_blocks=*/128, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, decode_options());
+  DisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+  ASSERT_EQ(admit(service, decode_request("expiring-slot")), 200);
+  proto::ReleaseReservationRequest request;
+  request.set_req_id("expiring-slot");
+  request.set_reservation_id("expiring-slot");
+  request.set_decode_incarnation(XServiceClientTestPeer::cleanup_incarnation());
+  request.set_unsafe(true);
+  proto::ReleaseReservationResponse response;
+  service.release_reservation(&request, &response);
+  ASSERT_TRUE(response.unsafe_leased());
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
+  scheduler.step(absl::ZeroDuration());
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+  EXPECT_EQ(admit(service, decode_request("after-expiry")), 200);
+  release(service, "after-expiry");
+}
+
+TEST_F(DisaggPDServiceImplTest, ParallelForwardingCannotOverspendApiSlots) {
+  ScopedConfigValue<int32_t> limit(
+      ServiceConfig::get_instance().max_concurrent_requests(), 5);
+  ScopedConfigValue<int32_t> reserve(
+      SchedulerConfig::get_instance().decode_reserved_tokens_per_request(), 0);
+  FakeEngine engine(/*num_blocks=*/128, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, decode_options());
+  DisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+  ASSERT_FALSE(rate_limiter_.is_limited(2));
+  ScopeGuard api_slots([&] {
+    rate_limiter_.decrease_one_request();
+    rate_limiter_.decrease_one_request();
+  });
+  constexpr int32_t kContenders = 12;
+  std::vector<int32_t> results(kContenders, 0);
+  std::vector<std::thread> threads;
+  threads.reserve(kContenders);
+  std::promise<void> launch;
+  const auto ready = launch.get_future().share();
+  for (int32_t index = 0; index < kContenders; ++index) {
+    threads.emplace_back([&, index] {
+      ready.wait();
+      results[index] =
+          admit(service, decode_request("parallel-" + std::to_string(index)));
+    });
+  }
+  launch.set_value();
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 5);
+  int32_t admitted = 0;
+  for (int32_t index = 0; index < kContenders; ++index) {
+    if (results[index] == 200) {
+      ++admitted;
+      release(service, "parallel-" + std::to_string(index));
+    } else {
+      EXPECT_EQ(results[index], 404);
+    }
+  }
+  EXPECT_EQ(admitted, 3);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 2);
+}
 
 TEST_F(DisaggPDServiceImplTest, GroupedKvDistinguishesOversizeFromPressure) {
   // Isolate the prompt's physical boundary from decode growth reservations.
@@ -375,7 +689,7 @@ TEST_F(DisaggPDServiceImplTest, GroupedKvDistinguishesOversizeFromPressure) {
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, scheduler_options);
-  DisaggPDServiceImpl impl(&scheduler, &engine);
+  DisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequests requests;
   requests.set_prefill_name("test-prefill");
@@ -402,26 +716,36 @@ TEST_F(DisaggPDServiceImplTest, GroupedKvDistinguishesOversizeFromPressure) {
   EXPECT_EQ(responses.resps(1).status_code(), 200);
   EXPECT_EQ(responses.resps(2).status_code(), 404);
 
-  const auto& accepted = responses.resps(1);
-  ASSERT_EQ(accepted.groups_size(), 2);
-  const auto* kv = &accepted.groups(0);
-  const auto* swa = &accepted.groups(1);
-  if (kv->group_id() == cache_group_id(BlockType::SWA)) {
-    std::swap(kv, swa);
+  // The full SWA table preserves its invalid window prefix on the wire;
+  // KV has six physical blocks and no shared prefix in this fixture.
+  const auto& admitted = responses.resps(1);
+  EXPECT_EQ(admitted.dp_rank(), 0);
+  ASSERT_EQ(admitted.groups_size(), 2);
+  int32_t kv_groups = 0;
+  int32_t swa_groups = 0;
+  for (const auto& group : admitted.groups()) {
+    EXPECT_EQ(group.remote_shared_num(), 0);
+    EXPECT_EQ(group.ids_size(), 6);
+    const int64_t invalid =
+        static_cast<int64_t>(std::count(group.ids().begin(),
+                                        group.ids().end(),
+                                        std::numeric_limits<uint64_t>::max()));
+    if (group.group_id() == cache_group_id(BlockType::KV)) {
+      ++kv_groups;
+      EXPECT_EQ(invalid, 0);
+    } else {
+      ++swa_groups;
+      EXPECT_EQ(group.group_id(), cache_group_id(BlockType::SWA));
+      EXPECT_EQ(invalid, 5);
+    }
   }
-  ASSERT_EQ(kv->group_id(), cache_group_id(BlockType::KV));
-  ASSERT_EQ(swa->group_id(), cache_group_id(BlockType::SWA));
-  ASSERT_EQ(kv->ids_size(), 6);
-  ASSERT_EQ(swa->ids_size(), 6);
-  constexpr uint64_t kInvalidPage = std::numeric_limits<uint64_t>::max();
-  for (int32_t index = 0; index < kv->ids_size(); ++index) {
-    EXPECT_NE(kv->ids(index), kInvalidPage);
-    EXPECT_EQ(swa->ids(index) == kInvalidPage, index < 5);
-  }
+  EXPECT_EQ(kv_groups, 1);
+  EXPECT_EQ(swa_groups, 1);
 
   proto::ReleaseReservationRequest release;
   release.set_req_id("at-capacity");
   release.set_reservation_id("at-capacity");
+  release.set_decode_incarnation(XServiceClientTestPeer::cleanup_incarnation());
   proto::ReleaseReservationResponse released;
   impl.release_reservation(&release, &released);
   EXPECT_EQ(released.result(), proto::ReleaseReservationResponse::RELEASED);
@@ -449,7 +773,7 @@ TEST_F(DisaggPDServiceImplTest, ReasoningGrammarCacheIsKeyedByBudget) {
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, scheduler_options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   std::string error;
   const auto budget8 = impl.get_json_object_grammar(
@@ -484,7 +808,7 @@ TEST_F(DisaggPDServiceImplTest, AutoReceivesBuiltinAndXGrammarConstraints) {
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest builtin;
   builtin.set_req_id("auto-builtin");
@@ -561,7 +885,7 @@ TEST_F(DisaggPDServiceImplTest, AutoRejectsXGrammarWhenCapabilityUnavailable) {
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest request;
   request.set_req_id("auto-unavailable");
@@ -598,7 +922,7 @@ TEST_F(DisaggPDServiceImplTest,
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest migrated;
   migrated.set_req_id("prefill-enabled-decode-disabled");
@@ -688,7 +1012,7 @@ TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
         .max_tokens_per_chunk_for_prefill(32)
         .dp_size(1);
     TestDisaggPDScheduler scheduler(&engine, options);
-    DisaggPDServiceImpl impl(&scheduler, &engine);
+    DisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
     // The best_of path requires the decode-side prefix cache to be off; the
     // constraint path requires the xgrammar backend to reject the spec (a
@@ -725,7 +1049,111 @@ TEST_F(DisaggPDServiceImplTest, AdmissionFailureStatusMatchesFailureClass) {
     ASSERT_EQ(responses.resps_size(), 1);
     EXPECT_EQ(responses.resps(0).req_id(), req->req_id());
     EXPECT_EQ(responses.resps(0).status_code(), c.expected_status);
+    EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
   }
+}
+
+TEST_F(DisaggPDServiceImplTest, ProbeIdentitySurvivesMixedDecodeBatch) {
+  GenerationReceiver receiver;
+  brpc::Server server;
+  ASSERT_EQ(server.AddService(&receiver, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+  ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+  const auto address =
+      "127.0.0.1:" + std::to_string(server.listen_address().port);
+
+  FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+  TestDisaggPDScheduler scheduler(&engine, decode_options());
+  TestDisaggPDServiceImpl service(&scheduler, &engine, &rate_limiter_);
+  XServiceClientTestPeer::set_registration(true, proto::ENGINE_ROLE_DECODE);
+  ScopeGuard reset([] { XServiceClientTestPeer::set_registration(false); });
+  auto requests = decode_request("probe");
+  auto* wire = requests.mutable_reqs(0);
+  wire->set_source_xservice_addr(address);
+  wire->set_service_req_id("opaque");
+  wire->set_pd_probe_timeout_ms(50);
+  const auto probe = service.generate_request(*wire).request;
+  ASSERT_NE(probe, nullptr);
+  EXPECT_EQ(probe->state().pd_probe_timeout_ms, 50u);
+
+  wire->set_req_id("business");
+  wire->set_reservation_id("business");
+  wire->set_service_req_id("pd-canary-1-user");
+  auto* correlation =
+      wire->mutable_observation_context()->mutable_correlation();
+  correlation->set_request_uid(wire->service_req_id());
+  correlation->set_attempt_seq(0);
+  wire->clear_pd_probe_timeout_ms();
+  const auto business = service.generate_request(*wire).request;
+  ASSERT_NE(business, nullptr);
+  EXPECT_EQ(business->state().pd_probe_timeout_ms, 0u);
+
+  FakeTokenizer tokenizer;
+  EXPECT_EQ(probe->state().outputs_func({probe->generate_output(tokenizer),
+                                         business->generate_output(tokenizer)}),
+            std::vector<bool>({true, true}));
+  ASSERT_EQ(receiver.received.gens_size(), 2);
+  EXPECT_EQ(receiver.received.gens(0).kind(),
+            proto::DisaggStreamGeneration::PD_PROBE);
+  EXPECT_EQ(receiver.received.gens(1).kind(),
+            proto::DisaggStreamGeneration::NORMAL);
+  const auto check_sender = [&] {
+    ASSERT_TRUE(receiver.received.has_sender());
+    const auto& sender = receiver.received.sender();
+    EXPECT_EQ(sender.role(), proto::ENGINE_ROLE_DECODE);
+    EXPECT_EQ(sender.holder().engine_uid(), "engine-a");
+    EXPECT_EQ(sender.holder().incarnation_id(),
+              XServiceClientTestPeer::cleanup_incarnation());
+  };
+  check_sender();
+  auto output = business->generate_output(tokenizer);
+  output.finished = false;
+  auto conflicting = output;
+  conflicting.pd_probe = true;
+  conflicting.decode_reservation_released = true;
+  EXPECT_EQ(business->state().outputs_func({conflicting, output}),
+            std::vector<bool>({false, true}));
+  ASSERT_EQ(receiver.received.gens_size(), 1);
+  EXPECT_EQ(receiver.received.gens(0).kind(),
+            proto::DisaggStreamGeneration::NORMAL);
+  EXPECT_TRUE(business->state().output_func(output));
+  EXPECT_FALSE(receiver.received.has_sender());
+  auto refused = output;
+  refused.status = Status(
+      StatusCode::RESOURCE_EXHAUSTED, "busy", FailureReason::DECODE_BUSY);
+  EXPECT_TRUE(business->state().output_func(refused));
+  check_sender();
+
+  ASSERT_EQ(admit(service, requests), 200);
+  auto released = receiver.released.get_future();
+  release(service, "business");
+  ASSERT_EQ(released.wait_for(std::chrono::seconds(3)),
+            std::future_status::ready);
+  check_sender();
+  const auto& receipt = receiver.received.gens(0);
+  EXPECT_EQ(receipt.kind(),
+            proto::DisaggStreamGeneration::DECODE_RESERVATION_RELEASED);
+  EXPECT_FALSE(receipt.finished());
+  EXPECT_EQ(receipt.outputs_size(), 0);
+  EXPECT_FALSE(receipt.has_usage());
+  EXPECT_EQ(receipt.service_req_id(), wire->service_req_id());
+  const auto& proof = receipt.generation_observation().correlation();
+  EXPECT_EQ(proof.request_uid(), wire->service_req_id());
+  EXPECT_TRUE(proof.has_attempt_seq());
+  EXPECT_EQ(proof.attempt_seq(), 0u);
+  // Withdrawal closes admission while previously accepted requests drain.
+  XServiceClient::get_instance()->withdraw_instance_registration();
+  EXPECT_FALSE(XServiceClient::get_instance()->registered_provider_snapshot());
+  output.finished = true;
+  EXPECT_TRUE(business->state().output_func(output));
+  check_sender();
+  ASSERT_EQ(receiver.received.gens_size(), 1);
+  const auto& terminal = receiver.received.gens(0);
+  const auto& observed = terminal.generation_observation().correlation();
+  EXPECT_EQ(observed.request_uid(), terminal.service_req_id());
+  ASSERT_TRUE(observed.has_attempt_seq());
+  EXPECT_EQ(observed.attempt_seq(), 0u);
+  server.Stop(0);
+  server.Join();
 }
 
 TEST_F(DisaggPDServiceImplTest, RequestOutputCallbacksOutliveService) {
@@ -747,7 +1175,7 @@ TEST_F(DisaggPDServiceImplTest, RequestOutputCallbacksOutliveService) {
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
   std::optional<TestDisaggPDServiceImpl> service(
-      std::in_place, &scheduler, &engine);
+      std::in_place, &scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("retained-decode-output");
@@ -762,8 +1190,9 @@ TEST_F(DisaggPDServiceImplTest, RequestOutputCallbacksOutliveService) {
   wire_request.set_seq_capacity(64);
   auto result = service->generate_request(wire_request);
   ASSERT_TRUE(result.status.ok());
-  const auto& request = result.request;
+  auto& request = result.request;
   ASSERT_NE(request, nullptr);
+  ASSERT_TRUE(request->try_acquire_concurrency_slot(rate_limiter_));
 
   // Registry teardown retires the RPC service before queued responses drain.
   // Overwrite its retired storage so this regression cannot pass merely
@@ -771,6 +1200,7 @@ TEST_F(DisaggPDServiceImplTest, RequestOutputCallbacksOutliveService) {
   void* retired_storage = &service.value();
   service.reset();
   std::memset(retired_storage, 0, sizeof(TestDisaggPDServiceImpl));
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 
   RequestOutput output;
   output.request_id = request->request_id();
@@ -786,6 +1216,8 @@ TEST_F(DisaggPDServiceImplTest, RequestOutputCallbacksOutliveService) {
             output.service_request_id);
   server.Stop(0);
   server.Join();
+  request.reset();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
 }
 
 TEST_F(DisaggPDServiceImplTest, DecodeRecreatesSpeculativeMetricsCollector) {
@@ -800,7 +1232,7 @@ TEST_F(DisaggPDServiceImplTest, DecodeRecreatesSpeculativeMetricsCollector) {
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("decode-speculative-metrics");
@@ -838,7 +1270,7 @@ TEST_F(DisaggPDServiceImplTest, DecodePreservesEngineUsagePublishDecision) {
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("decode-publish-usage");
@@ -869,7 +1301,7 @@ TEST_F(DisaggPDServiceImplTest,
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("decode-suppress-usage");
@@ -900,7 +1332,7 @@ TEST_F(DisaggPDServiceImplTest,
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest wire_request;
   wire_request.set_req_id("decode-unknown-usage");
@@ -930,7 +1362,7 @@ TEST_F(DisaggPDServiceImplTest, CapabilityMismatchIsPermanentNotRetryable) {
       .dp_size(1)
       .num_speculative_tokens(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  DisaggPDServiceImpl impl(&scheduler, &engine);
+  DisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequests requests;
   proto::DisaggRequest* req = requests.add_reqs();
@@ -978,7 +1410,7 @@ TEST_F(DisaggPDServiceImplTest,
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  DisaggPDServiceImpl impl(&scheduler, &engine);
+  DisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest migrated;
   migrated.set_req_id("deterministic-init-failure");
@@ -1028,12 +1460,14 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
     bool decode_schedule(std::shared_ptr<Request>& request,
                          const std::string& prefill_instance_name,
                          const std::string& prefill_incarnation_id = {},
-                         int64_t prefill_registration_revision = 0) override {
+                         int64_t prefill_registration_revision = 0,
+                         bool* rejected_for_drain = nullptr) override {
       const bool scheduled =
           DisaggPDScheduler::decode_schedule(request,
                                              prefill_instance_name,
                                              prefill_incarnation_id,
-                                             prefill_registration_revision);
+                                             prefill_registration_revision,
+                                             rejected_for_drain);
       if (scheduled && reclaim_immediately) {
         // Simulate an etcd DELETE callback reclaiming and resetting the
         // request immediately after decode_schedule() publishes it.
@@ -1046,7 +1480,7 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   };
 
   ReclaimOnScheduleScheduler scheduler(&engine, options);
-  DisaggPDServiceImpl impl(&scheduler, &engine);
+  DisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   auto make_add_req = [](const std::string& req_id,
                          const std::string& reservation_id,
@@ -1100,6 +1534,21 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   ASSERT_EQ(over_resp.resps_size(), 1);
   EXPECT_EQ(over_resp.resps(0).status_code(), 404);
 
+  // A request authorized for a different Decode process must not reclaim
+  // inc-1's blocks, even when it claims a newer Prefill registration.
+  auto stale_target = make_add_req("req-stale-target",
+                                   "resv-stale-target",
+                                   "prefill-1",
+                                   "inc-3",
+                                   /*revision=*/30,
+                                   /*num_tokens=*/4);
+  stale_target.set_expected_decode_incarnation("departed-decode");
+  proto::DisaggResponses mismatch;
+  impl.decode_recv_new_requests(&stale_target, &mismatch);
+  ASSERT_EQ(mismatch.resps_size(), 1);
+  EXPECT_EQ(mismatch.resps(0).status_code(),
+            kDecodeIncarnationMismatchStatusCode);
+
   // Full-KV restart: inc-2 (higher revision=20) arrives directly on
   // AddNewRequests before any watch/LinkInstance notification. Decode must
   // reclaim inc-1's full KV BEFORE try_admit and return 200 immediately.
@@ -1120,6 +1569,9 @@ TEST_F(DisaggPDServiceImplTest, ForwardsPrefillIncarnationAcrossRpcBoundary) {
   proto::InstanceClusterInfo link_req;
   link_req.set_instance_name("prefill-1");
   link_req.set_dp_size(1);
+  link_req.add_cluster_ids(1);
+  link_req.add_addrs("127.0.0.1");
+  link_req.add_ports(9000);
   link_req.set_kv_split_size(1);
   link_req.set_incarnation_id("inc-3");
   link_req.set_registration_revision(30);
@@ -1209,7 +1661,7 @@ TEST_F(DisaggPDServiceImplTest,
       .max_tokens_per_chunk_for_prefill(32)
       .dp_size(1);
   TestDisaggPDScheduler scheduler(&engine, options);
-  TestDisaggPDServiceImpl impl(&scheduler, &engine);
+  TestDisaggPDServiceImpl impl(&scheduler, &engine, &rate_limiter_);
 
   proto::DisaggRequest req_best_of_2;
   req_best_of_2.set_req_id("linear-decode-best-of-2");

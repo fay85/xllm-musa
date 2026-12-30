@@ -113,6 +113,8 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
     ++revision_;
   }
 
+  void fail_next_master_read() { fail_master_read_.store(true); }
+
   void lose_next_create_reply() { lose_create_reply_.store(true); }
 
   void drop_active_watches() {
@@ -140,6 +142,10 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
       return scan_range(request, response);
     }
     if (request->key() == master_key_) {
+      if (fail_master_read_.exchange(false)) {
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                            "master read failed");
+      }
       if (!master_visible()) {
         note_attempt();
         return grpc::Status(grpc::StatusCode::NOT_FOUND,
@@ -204,6 +210,29 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
     return grpc::Status::OK;
   }
 
+  grpc::Status withdraw_locked(const etcdserverpb::TxnRequest& request,
+                               etcdserverpb::TxnResponse* response) {
+    const auto& remove = request.success(0).request_delete_range();
+    if (request.compare_size() != 1 || !remove.range_end().empty() ||
+        request.compare(0).key() != remove.key() ||
+        request.compare(0).target() != etcdserverpb::Compare::MOD ||
+        request.compare(0).result() != etcdserverpb::Compare::EQUAL ||
+        request.compare(0).mod_revision() <= 0) {
+      unsupported("withdrawal without a matching registration revision");
+    }
+    const auto found = values_.find(remove.key());
+    if (found != values_.end() &&
+        found->second.mod_revision() == request.compare(0).mod_revision()) {
+      values_.erase(found);
+      ++revision_;
+      response->set_succeeded(true);
+      response->add_responses()->mutable_response_delete_range()->set_deleted(
+          1);
+    }
+    response->mutable_header()->set_revision(revision_);
+    return grpc::Status::OK;
+  }
+
   grpc::Status Txn(grpc::ServerContext* /*unused*/,
                    const etcdserverpb::TxnRequest* request,
                    etcdserverpb::TxnResponse* response) override {
@@ -213,6 +242,10 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
                           "The test registration is rejected.");
     }
     std::lock_guard<std::mutex> lock(values_mutex_);
+    if (request->success_size() == 1 &&
+        request->success(0).has_request_delete_range()) {
+      return withdraw_locked(*request, response);
+    }
     for (const auto& compare : request->compare()) {
       if (compare.target() != etcdserverpb::Compare::CREATE ||
           compare.result() != etcdserverpb::Compare::EQUAL ||
@@ -221,9 +254,8 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
       }
       // The master entry is served from endpoint_ rather than values_, so a
       // create-if-absent check on it must still see it as present.
-      const bool exists =
-          values_.contains(compare.key()) ||
-          (compare.key() == master_key_ && master_visible());
+      const bool exists = values_.contains(compare.key()) ||
+                          (compare.key() == master_key_ && master_visible());
       if (exists) {
         response->set_succeeded(false);
         response->mutable_header()->set_revision(revision_);
@@ -454,6 +486,7 @@ class FakeRegistry final : public etcdserverpb::KV::Service,
   std::vector<grpc::ServerContext*> active_watch_contexts_;
   std::atomic<int32_t> attempts_{0};
   std::atomic<int32_t> renewal_attempts_{0};
+  std::atomic<bool> fail_master_read_{false};
   std::atomic<bool> lose_create_reply_{false};
   std::promise<void> first_attempt_;
   tests::ScopedEnvironmentVariable no_grpc_proxy_guard_{"no_grpc_proxy"};

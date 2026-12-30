@@ -551,6 +551,8 @@ DECLARE_COUNTER(request_output_tokens_total);
 DECLARE_HISTOGRAM(num_prompt_tokens_per_request);
 DECLARE_HISTOGRAM(num_generated_tokens_per_request);
 
+DECLARE_GAUGE(pd_release_oldest_ms);
+DECLARE_GAUGE(pd_release_pending_lease_acks);
 DECLARE_HISTOGRAM(time_to_first_token_latency_milliseconds);
 DECLARE_HISTOGRAM(server_time_to_first_token_latency_milliseconds);
 DECLARE_HISTOGRAM(xllm_request_ttft_microseconds);
@@ -657,6 +659,11 @@ DECLARE_MULTI_COUNTER(request_observation_debug_level_total);
 // low-cardinality for bvar export.
 DECLARE_COUNTER(engine_heartbeat_total);
 DECLARE_COUNTER(engine_heartbeat_failures_total);
+DECLARE_HISTOGRAM(engine_state_watch_lock_wait_us);
+DECLARE_HISTOGRAM(engine_state_watch_snapshot_us);
+DECLARE_COUNTER(engine_state_watch_requests_total);
+DECLARE_COUNTER(engine_state_watch_snapshots_total);
+DECLARE_COUNTER(engine_state_watch_rejections_total);
 DECLARE_COUNTER(kv_event_publish_failures_total);
 DECLARE_HISTOGRAM(kv_event_publish_batch_size);
 DECLARE_GAUGE(kv_event_queue_length);

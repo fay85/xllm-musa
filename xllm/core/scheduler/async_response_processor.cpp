@@ -178,12 +178,14 @@ void AsyncResponseProcessor::process_failed_request(
     RequestOutput output;
     output.request_id = request->request_id();
     output.service_request_id = request->service_request_id();
+    output.pd_probe = request->state().is_pd_probe();
     output.target_xservice_addr = request->source_xservice_addr();
     // Preserve the originating attempt on errors just as generate_output()
     // does on the regular delivery path.
     output.observation_context = request->observation_context();
     output.publish_usage = request->state().publish_usage;
     output.status = status;
+    request->attach_pd_transfer_failure(&output);
     output.terminal_status_recorded = true;
     auto send_output = [request, output = std::move(output)]() {
       request->state().output_func(output);
@@ -470,6 +472,7 @@ void AsyncResponseProcessor::batch_process_stream_requests(
       req_output->request_id = request->request_id();
       req_output->service_request_id = request->service_request_id();
       req_output->target_xservice_addr = request->source_xservice_addr();
+      req_output->copy_attempt(request->observation_context());
       // Same contract derivation as Request::generate_output: split mode
       // keeps the parsers bypassed and marks the split contract; the legacy
       // value is unchanged when split is off.
@@ -568,12 +571,12 @@ void AsyncResponseProcessor::process_stream_requests(
   }
 }
 
-void AsyncResponseProcessor::schedule_after_stream_response(
+void AsyncResponseProcessor::schedule_after_response(
     const Request& request,
     ThreadPool::Runnable runnable) {
   if (enable_batch_response_ && !request.service_request_id().empty()) {
-    // process_stream_requests() has already queued the batch RPC. Its single
-    // FIFO worker finishes delivery before it runs this continuation.
+    // Streaming and non-terminal completed batches both deliver through the
+    // single RPC worker, after the response workers have produced their data.
     rpc_threadpool_.schedule(std::move(runnable));
     return;
   }

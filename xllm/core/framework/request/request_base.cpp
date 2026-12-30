@@ -15,18 +15,20 @@ limitations under the License.
 
 #include "request_base.h"
 
+#include <glog/logging.h>
+
 #include "common/rate_limiter.h"
 
 namespace xllm {
 
-RequestBase::RequestBase(const std::string& request_id,
-                         const std::string& x_request_id,
-                         const std::string& x_request_time,
-                         const std::string& service_request_id,
-                         const std::string& source_xservice_addr,
-                         RateLimiter* rate_limiter,
-                         std::shared_ptr<RequestObservationCollector>
-                             observation_collector)
+RequestBase::RequestBase(
+    const std::string& request_id,
+    const std::string& x_request_id,
+    const std::string& x_request_time,
+    const std::string& service_request_id,
+    const std::string& source_xservice_addr,
+    RateLimiter* rate_limiter,
+    std::shared_ptr<RequestObservationCollector> observation_collector)
     : created_time_(absl::Now()),
       request_id_(request_id),
       service_request_id_(service_request_id),
@@ -41,8 +43,17 @@ RequestBase::RequestBase(const std::string& request_id,
   // The caller (a service_impl entry) already incremented the counter via
   // RateLimiter::is_limited() returning false. This constructor takes over
   // ownership of that slot; the destructor releases it. Pass nullptr for
-  // requests that don't count against the concurrency budget (profile /
-  // warmup requests, PD-decode-side forwarded requests).
+  // profile/warmup requests. Forwarded Decode initially passes nullptr and
+  // acquires its own slot after rebuilding, before scheduler admission.
+}
+
+bool RequestBase::try_acquire_concurrency_slot(RateLimiter& rate_limiter) {
+  CHECK(rate_limiter_ == nullptr) << "Request already owns a concurrency slot";
+  if (rate_limiter.is_limited()) {
+    return false;
+  }
+  rate_limiter_ = &rate_limiter;
+  return true;
 }
 
 RequestBase::~RequestBase() {

@@ -264,11 +264,32 @@ class APIService : public proto::XllmAPIService {
                   proto::HttpResponse* response,
                   ::google::protobuf::Closure* done) override;
 
+  void SubscribeKVEvents(::google::protobuf::RpcController* controller,
+                         const proto::KVEventSubscription* request,
+                         proto::KVEventSubscriptionReply* response,
+                         ::google::protobuf::Closure* done) override;
+
   // Pages the engine KV journal for service recovery. Not a P/D handoff.
   void GetKVCacheSnapshot(::google::protobuf::RpcController* controller,
                           const proto::KVCacheSnapshotRequest* request,
                           proto::KVCacheSnapshotPage* response,
                           ::google::protobuf::Closure* done) override;
+  void RetirePdReservation(::google::protobuf::RpcController* controller,
+                           const proto::RetirePdReservationRequest* request,
+                           proto::RetirePdProbeResponse* response,
+                           ::google::protobuf::Closure* done) override;
+  void ProbePdTransfer(::google::protobuf::RpcController* controller,
+                       const proto::ProbePdTransferRequest* request,
+                       proto::ProbePdTransferResponse* response,
+                       ::google::protobuf::Closure* done) override;
+  void RetirePdProbe(::google::protobuf::RpcController* controller,
+                     const proto::RetirePdProbeRequest* request,
+                     proto::RetirePdProbeResponse* response,
+                     ::google::protobuf::Closure* done) override;
+  void WatchEngineState(::google::protobuf::RpcController* controller,
+                        const proto::EngineStateWatchRequest* request,
+                        proto::EngineStateWatchResponse* response,
+                        ::google::protobuf::Closure* done) override;
 
  private:
   using ChatHttpHandler = std::function<void(ClosureGuard&,

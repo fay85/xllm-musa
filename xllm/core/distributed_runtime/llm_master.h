@@ -149,8 +149,9 @@ class LLMMaster : public Master {
   // thread for moving forward the scheduler
   std::thread loop_thread_;
 
-  // flag to stop the loop
-  std::atomic_bool stoped_{false};
+  // Only one caller drains the instance. Keep stepping until it finishes.
+  std::atomic_bool shutdown_started_{false};
+  std::atomic_bool stop_loop_{false};
 
   // flag to indicate if the handler is running
   std::atomic_bool running_{false};

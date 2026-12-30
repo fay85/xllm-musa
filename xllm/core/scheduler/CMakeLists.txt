@@ -13,6 +13,8 @@ cc_library(
     zero_eviction_scheduler.h
     continuous_scheduler.h
     disagg_pd_scheduler.h
+    pd_probe_tracker.h
+    pd_release_ledger.h
     async_response_processor.h
     scheduler.h
     dynamic_batch_scheduler.h

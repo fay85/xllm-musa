@@ -729,6 +729,9 @@ void ContinuousScheduler::enqueue_ready_request(
 }
 
 void ContinuousScheduler::report_request_queue_metrics() {
+  // This runs on the queue owner, including idle and paused rounds. Heartbeat
+  // readers must never inspect the STL queue containers concurrently.
+  publish_waiting_requests_observation(get_waiting_requests_num());
   GAUGE_SET(num_pending_requests,
             pending_requests_.load(std::memory_order_relaxed));
   request_queue_samples_.clear();

@@ -118,4 +118,6 @@ cc_library(
 # The API/master archive cycle reaches batch before the DiT output callbacks
 # can be resolved in request. Rescan the complete cycle for both serving and
 # request-factory tests.
+find_package(OpenSSL REQUIRED)
+target_link_libraries(api_service PRIVATE OpenSSL::Crypto)
 set_property(TARGET api_service PROPERTY LINK_INTERFACE_MULTIPLICITY 5)

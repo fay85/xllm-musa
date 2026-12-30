@@ -56,6 +56,7 @@ PublicHttpError public_error_from_status(const Status& status) {
           "invalid_request_error",
           "The prompt exceeds the maximum length supported by the "
           "model or serving configuration.");
+    case FailureReason::DECODE_BUSY:
     case FailureReason::TEMPORARY_OVERLOAD:
       return make_error(503,
                         "server_is_overloaded",
@@ -69,6 +70,7 @@ PublicHttpError public_error_from_status(const Status& status) {
           "rate_limit_error",
           "The maximum number of concurrent requests has been reached.",
           /*retryable=*/true);
+    case FailureReason::DECODE_REPLACED:
     case FailureReason::UNSPECIFIED:
       break;
   }

@@ -1140,6 +1140,9 @@ TEST_F(CacheAwareRoutingTest, DisaggregatedNonPrefillKeepsLegacyRouting) {
     auto fixed = add_request(0);
     policy_.mark_dp_running(fixed, state_);
     EXPECT_EQ(load_.waiting()[0], 0u);
+    // A preassigned rank contributes load even without Prefill routing.
+    EXPECT_EQ(load_.running()[0], 1u);
+    policy_.remove_dp_request(fixed, state_);
     EXPECT_EQ(load_.running()[0], 0u);
   }
   EXPECT_EQ(pool_.probe_calls, 0u);

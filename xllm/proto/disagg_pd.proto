@@ -22,6 +22,7 @@ option cc_generic_services = true;
 import "common.proto";
 import "multimodal.proto";
 import "observability.proto";
+import "provider.proto";
 import "tensor.proto";
 
 message ClusterInfos {
@@ -48,6 +49,8 @@ message DisaggRequests {
   // when etcd-backed, 0 from older senders). Used to order incarnations
   // across out-of-order RPC and watch events.
   int64 prefill_registration_revision = 6;
+  // Empty only for legacy senders. Reject mismatches before allocating KV.
+  string expected_decode_incarnation = 7;
 }
 
 message StopSequence {
@@ -134,6 +137,9 @@ message DisaggRequest {
   // absence so Service can fall back to the original client stream_options.
   optional bool publish_usage = 48;
   repeated int32 logprob_token_ids = 57;
+
+  // Nonzero only for a Coordinator probe. Decode starts its own local timer.
+  uint32 pd_probe_timeout_ms = 58;
 
   // Tensor-free media identity and prompt-relative spans. Absence means text.
   optional MMDataEntry mm_data = 51;
@@ -321,12 +327,28 @@ message DisaggStreamGeneration {
   // single text channel semantics; senders must not set it explicitly for
   // legacy generations so old readers see no field at all.
   ResponseContract response_contract = 13;
+
+  // One batch can carry business results, probes and release receipts.
+  enum GenerationKind {
+    NORMAL = 0;
+    PD_PROBE = 1;
+    // Decode retired a waiting reservation without producing output.
+    DECODE_RESERVATION_RELEASED = 2;
+  }
+  GenerationKind kind = 14;
 }
 
 message DisaggStreamGenerations {
+  message Sender {
+    EngineRole role = 1;
+    ExecutionHolder holder = 2;
+  }
+
   repeated DisaggStreamGeneration gens = 1;
   // Correlation for the entire Generations RPC.
   optional RpcObservationContext rpc_context = 2;
+  // Probes, terminal results, admission refusals and release receipts share this identity.
+  Sender sender = 3;
 }
 
 message StatusSet {
@@ -415,6 +437,10 @@ message InstanceClusterInfo {
   // Optional monotonic etcd create_revision of the peer instance (> 0 when
   // etcd-backed).
   int64 registration_revision = 9;
+  // Fence delayed link and retirement RPCs for the selected P/D graph.
+  uint64 coordinator_epoch = 10;
+  uint64 adjacency_generation = 11;
+  string expected_decode_incarnation = 12;
 }
 
 message ReleaseReservationRequest {
@@ -424,17 +450,24 @@ message ReleaseReservationRequest {
   // buffers stopped being written. Decode must lease the waiting reservation's
   // target blocks instead of returning them to the pool.
   bool unsafe = 3;
+  // Decode validates the target before releasing or acknowledging a proof.
+  string decode_incarnation = 4;
+  // UNSAFE release always retains its proof. A retry after receipt only ACKs.
+  bool acknowledge_lease_proof = 5;
 }
 
 message ReleaseReservationResponse {
   enum Result {
     UNKNOWN = 0;
     RELEASED = 1;
+    // A running handoff may still own the blocks.
     NOT_WAITING = 2;
+    // The exact reservation no longer has a live owner.
+    ALREADY_RETIRED = 3;
+    LEASE_PROOF_ACKNOWLEDGED = 4;
   }
   Result result = 1;
-  // The request asked for a lease and Decode applied one. False when the
-  // reservation was already gone.
+  // Original lease decision, including a retry after physical lease expiry.
   bool unsafe_leased = 2;
 }
 
@@ -471,5 +504,6 @@ service DisaggPDService {
   rpc AddNewRequests(DisaggRequests) returns (DisaggResponses) {}
   rpc FirstGeneration(DisaggGenerationsRequests) returns (Status) {}
   rpc LinkInstance(InstanceClusterInfo) returns (Status) {}
+  rpc RetireLink(InstanceClusterInfo) returns (Status) {}
   rpc UnlinkInstance(InstanceClusterInfo) returns (Status) {}
 }

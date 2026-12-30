@@ -15,12 +15,18 @@ limitations under the License.
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "common/store_probe_types.h"
+#include "core/common/load_change_observation.h"
+#include "core/common/rate_limiter.h"
 #include "provider.pb.h"
 
 namespace xllm {
@@ -88,6 +94,10 @@ struct ProviderDescriptorConfig {
   std::string scheduler_policy_contract;
   bool supports_local_prefill_decode = false;
   bool supports_prefill_only = false;
+  // Set only when this runtime shares one limiter across API and Decode RPCs.
+  bool supports_request_admission = false;
+  // The same cache-pool option gates registration and the journal workers.
+  bool supports_prefix_events = false;
   std::vector<std::string> api_features;
 };
 
@@ -99,7 +109,15 @@ struct EngineStateSnapshot {
   std::vector<uint64_t> kv_free_blocks;
   std::vector<uint64_t> kv_used_blocks;
   std::vector<uint64_t> kv_total_blocks;
-  // Heartbeats publish READY. Service records DRAINING in etcd.
+  // Optional, coherent copies of the scheduler-owned DP request ledger. Both
+  // vectors must be present together. These observations never grant credit.
+  std::vector<uint64_t> running_requests;
+  std::vector<uint64_t> waiting_requests;
+  std::optional<RequestAdmissionSnapshot> request_admission;
+  // Timing provenance is carried only by Watch replies, never admission or
+  // Coordinator authority. The vectors and this cursor come from one lock.
+  std::optional<LoadChangeObservation> load_changes;
+  // The publisher applies the terminal drain fence to all sampler updates.
   proto::EngineLifecycle lifecycle = proto::ENGINE_LIFECYCLE_READY;
 };
 
@@ -160,7 +178,7 @@ collect_native_task_provider_descriptor_config(
     std::string* error);
 
 // Builds one EngineState from an immutable descriptor and a capacity snapshot.
-// Service records receive order; this builder does not assign a sequence.
+// EngineStatePublisher owns production order; the pure builder assigns none.
 class EngineStateBuilder final {
  public:
   explicit EngineStateBuilder(proto::ProviderDescriptor descriptor);
@@ -171,6 +189,68 @@ class EngineStateBuilder final {
  private:
   proto::ProviderDescriptor descriptor_;
   bool descriptor_valid_ = false;
+};
+
+// Local deadlines and snapshot ages share one monotonic clock.
+inline uint64_t engine_state_now_ms() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+// A reader owns its copy. Timing provenance and state always describe the
+// same production sequence, independent of transport and authorization.
+struct PublishedEngineState {
+  proto::EngineState state;
+  std::optional<proto::SchedulerLoadChangeObservation> load_observation;
+};
+
+// One bounded latest-value cache per registered Engine. Heartbeats and direct
+// subscribers read the same sample; reads neither resample nor renew freshness.
+// All timestamps belong to the Engine's monotonic clock and never go on wire.
+class EngineStatePublisher final {
+ public:
+  EngineStatePublisher(proto::ProviderDescriptor descriptor,
+                       std::string incarnation);
+
+  // The first DRAINING version is a cursor for live Watch readers.
+  // Only a new publisher (a new process) may return to READY.
+  uint64_t begin_drain();
+  bool publish(const EngineStateSnapshot& snapshot,
+               uint64_t sampled_at_ms,
+               std::string* error,
+               bool* changed = nullptr);
+  std::optional<proto::EngineState> snapshot(uint64_t now_ms) const;
+  // Return a strictly newer publication, or nothing without copying state.
+  std::optional<PublishedEngineState> snapshot(uint64_t now_ms,
+                                               uint64_t after_sequence) const;
+
+ private:
+  bool same_load_generation(
+      const std::optional<LoadChangeObservation>& observation) const;
+  bool can_coalesce(const proto::EngineState& state,
+                    uint64_t sampled_at_ms,
+                    bool same_load) const;
+  std::optional<proto::SchedulerLoadChangeObservation> observation_locked(
+      uint64_t now_ms,
+      uint64_t after_sequence) const;
+  EngineStateBuilder builder_;
+  const std::string incarnation_;
+  mutable std::mutex mutex_;
+  std::shared_ptr<const proto::EngineState> latest_;
+  std::optional<LoadChangeObservation> load_changes_;
+  // Timing only: retain one bounded suffix of mutations, never old states.
+  // The Watch cursor is a production sequence, not a load ledger sequence.
+  struct PublishedChanges {
+    uint64_t production;
+    LoadChangeObservation changes;
+  };
+  std::deque<PublishedChanges> recent_changes_;
+  uint64_t sampled_at_ms_ = 0;
+  uint64_t last_sampled_at_ms_ = 0;
+  uint64_t sequence_ = 0;
+  uint64_t drain_sequence_ = 0;
 };
 
 }  // namespace xllm

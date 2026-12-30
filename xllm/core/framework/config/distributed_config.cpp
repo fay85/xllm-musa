@@ -57,6 +57,22 @@ DEFINE_int32(etcd_ttl,
              "requires at least 15 seconds. A busy rank can stall the "
              "keepalive RPC for longer than 15 seconds.");
 
+DEFINE_int32(engine_state_zmq_port_offset,
+             xllm::DistributedConfig::kAutoEngineState,
+             "KV events only. Auto (-1) tries inference port + 1000 on P/D "
+             "and keeps BRPC on failure. Zero disables the extra listener.");
+
+DEFINE_int32(kv_event_publish_interval_ms,
+             5,
+             "KV journal publication cadence in milliseconds (1-20). "
+             "Independent of EngineState sampling and idle heartbeats.");
+
+DEFINE_int32(
+    engine_state_sample_interval_ms,
+    xllm::DistributedConfig::kAutoEngineState,
+    "State sampling in ms (1-1000). Auto (-1) uses 10 ms for P/D "
+    "and heartbeat sampling otherwise. Zero forces heartbeat sampling.");
+
 namespace xllm {
 
 void DistributedConfig::from_flags() {
@@ -69,6 +85,9 @@ void DistributedConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_service_routing);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(instance_pool_id);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(heart_beat_interval);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(engine_state_sample_interval_ms);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(kv_event_publish_interval_ms);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(engine_state_zmq_port_offset);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(etcd_ttl);
 }
 
@@ -83,6 +102,9 @@ void DistributedConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_service_routing);
   XLLM_CONFIG_ASSIGN_FROM_JSON(instance_pool_id);
   XLLM_CONFIG_ASSIGN_FROM_JSON(heart_beat_interval);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(engine_state_sample_interval_ms);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(kv_event_publish_interval_ms);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(engine_state_zmq_port_offset);
   XLLM_CONFIG_ASSIGN_FROM_JSON(etcd_ttl);
 }
 
@@ -107,6 +129,12 @@ void DistributedConfig::append_config_json(
       config_json, default_config, instance_pool_id);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, heart_beat_interval);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, engine_state_sample_interval_ms);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, kv_event_publish_interval_ms);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, engine_state_zmq_port_offset);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, etcd_ttl);
 }

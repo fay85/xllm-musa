@@ -416,9 +416,13 @@ bool EtcdClient::register_instance(const std::string& key,
     LOG(ERROR) << "etcd lease grant failed, key=" << key;
     return false;
   }
-  if (!create_registration(
-          key, value, keep_alive->lease_id(), registration_revision)) {
+  int64_t revision = 0;
+  if (!create_registration(key, value, keep_alive->lease_id(), &revision) ||
+      revision <= 0) {
     return false;
+  }
+  if (registration_revision) {
+    *registration_revision = revision;
   }
 
   std::shared_ptr<xllm::EtcdMemberLease> old_keep_alive;
@@ -435,7 +439,8 @@ bool EtcdClient::register_instance(const std::string& key,
                      ttl,
                      value,
                      RegistrationLeaseDeadline(registration_started,
-                                               std::chrono::seconds(ttl))});
+                                               std::chrono::seconds(ttl)),
+                     revision});
     if (!ownership_thread_.joinable()) {
       ownership_thread_ =
           std::thread([this]() { monitor_registration_ownership(); });
@@ -450,6 +455,7 @@ bool EtcdClient::register_instance(const std::string& key,
 
 bool EtcdClient::withdraw_registration(const std::string& key) {
   std::shared_ptr<xllm::EtcdMemberLease> keep_alive;
+  int64_t revision = 0;
   {
     std::lock_guard<std::mutex> lock(keep_alives_mutex_);
     auto it = keep_alives_.find(key);
@@ -457,13 +463,19 @@ bool EtcdClient::withdraw_registration(const std::string& key) {
       return true;
     }
     keep_alive = it->second.keep_alive;
+    revision = it->second.revision;
     keep_alives_.erase(it);
     ownership_cv_.notify_all();
   }
   if (keep_alive != nullptr) {
     keep_alive->retire();
   }
-  auto response = registry_client_.rm(namespaced_key(key));
+  // A delayed shutdown must not delete the replacement at the same key.
+  const auto full_key = namespaced_key(key);
+  etcdv3::Transaction transaction;
+  transaction.add_compare_mod(full_key, revision);
+  transaction.add_success_delete(full_key);
+  const auto response = registry_client_.txn(transaction);
   if (!response.is_ok()) {
     LOG(ERROR) << "etcd withdraw " << key
                << " failed: " << response.error_message();

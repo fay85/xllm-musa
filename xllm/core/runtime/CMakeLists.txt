@@ -59,6 +59,10 @@ cc_library(
     mm_embed_vlm_worker_impl.h
     encoder_worker_impl.h
     worker_client.h
+    pd_lifecycle_auth.h
+    brpc_state_watch.h
+    kv_event_publisher.h
+    engine_state_sampler.h
     xservice_client.h
     draft_model_spec_worker_impl.h
     json_object_decode_adapter.h
@@ -104,6 +108,9 @@ cc_library(
     mm_embed_vlm_worker_impl.cpp
     encoder_worker_impl.cpp
     worker_client.cpp
+    brpc_state_watch.cpp
+    kv_event_publisher.cpp
+    engine_state_sampler.cpp
     xservice_client.cpp
     params_utils.cpp
     prefill_layerwise_eligibility.cpp
@@ -179,6 +186,11 @@ cc_library(
     $<$<BOOL:${USE_DCU}>:hip::host>
 )
 
+if(XLLM_ENABLE_ZMQ)
+  target_sources(runtime PRIVATE zmq_kv_publisher.cpp)
+  target_compile_definitions(runtime PRIVATE XLLM_ENABLE_ZMQ=1)
+  target_link_libraries(runtime PRIVATE xllm::zmq)
+endif()
 
 cc_library(
   NAME embedding_delivery_manager

@@ -184,6 +184,7 @@ std::unordered_set<std::string> fail_kv_push_requests(
         matched_request_ids.end()) {
       continue;
     }
+    sequence->mark_kv_push_failure();
     // A cancelled request still releases its reservation, so record the unsafe
     // flag before the cancellation guard below.
     if (matched_unsafe_request_ids.find(sequence->request_id()) !=

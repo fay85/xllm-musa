@@ -18,14 +18,17 @@ limitations under the License.
 
 #include <absl/time/time.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "framework/request/request.h"
+#include "scheduler/dp_request_load.h"
 
 namespace xllm {
 
@@ -91,6 +94,45 @@ class SchedulerBase {
       const std::unordered_map<std::string, PrefillRegistration>&
       /*live_peers*/,
       int64_t /*snapshot_revision*/) {}
+
+  // Background monitoring reads the last owner-published queue observation.
+  // The live queue accessor above remains scheduler-thread only. Absence
+  // means no scheduling round has published a count yet, not an empty queue.
+  std::optional<uint32_t> waiting_requests_observation() const {
+    const int64_t value =
+        observed_waiting_requests_.load(std::memory_order_relaxed);
+    return value < 0 ? std::nullopt
+                     : std::optional<uint32_t>(static_cast<uint32_t>(value));
+  }
+
+  // Borrowed until the Engine state producer is joined. Schedulers without
+  // a per-DP ledger continue to use periodic sampling.
+  virtual const DPRequestLoad* observable_dp_load() const { return nullptr; }
+
+  // Optional observation, not an admission grant. Unsupported schedulers leave
+  // both vectors empty; callers must preserve absence rather than report zero.
+  virtual DPRequestLoadSnapshot get_dp_request_load_snapshot(
+      uint64_t /*after_sequence*/ = 0) const {
+    return {};
+  }
+
+  virtual bool retire_pd_reservation(const std::string&,
+                                     const std::string&,
+                                     const std::string&,
+                                     const std::string&) {
+    return false;
+  }
+  virtual bool retire_pd_probe(const std::string&, const std::string& = {}) {
+    return false;
+  }
+
+ protected:
+  void publish_waiting_requests_observation(uint32_t count) {
+    observed_waiting_requests_.store(count, std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<int64_t> observed_waiting_requests_{-1};
 };
 
 class Scheduler : public SchedulerBase {
@@ -112,6 +154,9 @@ class Scheduler : public SchedulerBase {
     return {StatusCode::INVALID_ARGUMENT,
             "Atomic rerank groups are unsupported by this scheduler"};
   }
+
+  virtual void get_latency_metrics(std::vector<int64_t>& ttft,
+                                   std::vector<int64_t>& tbt) = 0;
 
   virtual const InstanceInfo& get_instance_info() = 0;
 

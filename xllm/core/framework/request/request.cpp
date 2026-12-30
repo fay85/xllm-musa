@@ -422,6 +422,12 @@ void Request::end_inflight() {
 }
 
 void Request::record_token_output(const RequestOutput& output, bool submitted) {
+  // Capture the delivery receipt before optional token accounting. The RPC
+  // worker serializes this callback with schedule_after_response().
+  if (!submitted && output.finished_on_prefill_instance &&
+      output.service_request_closed) {
+    prefill_output_closed_ = true;
+  }
   const bool offline_lengths = offline() && !state_.is_graph_warmup;
   if (!request_tokens_.enabled() && !offline_lengths) {
     return;
@@ -1470,6 +1476,24 @@ void Request::import_prefill_engine_trace(
   encoder_trace_contract::restrict_visit(prefill_engine_trace_.get(), level);
 }
 
+void Request::attach_pd_transfer_failure(RequestOutput* output) const {
+  // A worker can mark an unsafe write even for a cancelled sequence. Keep
+  // reservation cleanup separate from the decision to isolate a route.
+  if ((!failure_state_->kv_push_failed && !kv_push_unsafe()) || cancelled() ||
+      !output->observation_context || state_.pd_reservation_id.empty() ||
+      state_.pd_decode_incarnation.empty() || !output->status ||
+      output->status->code() != StatusCode::UNAVAILABLE) {
+    return;
+  }
+  auto& failure = output->pd_transfer_failure.emplace();
+  using Evidence = proto::PdTransferFailure;
+  failure.set_stage(kv_push_unsafe() ? Evidence::PUSH_UNSAFE
+                                     : Evidence::PUSH_UNKNOWN);
+  failure.set_reservation_id(state_.pd_reservation_id);
+  failure.set_decode(state_.decode_address);
+  failure.set_decode_incarnation(state_.pd_decode_incarnation);
+}
+
 RequestOutput Request::generate_output(const Tokenizer& tokenizer,
                                        ThreadPool* thread_pool) {
   // summarize statistics for all sequences
@@ -1488,6 +1512,7 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   RequestOutput output;
   output.request_id = request_id_;
   output.service_request_id = service_request_id_;
+  output.pd_probe = state_.is_pd_probe();
   output.target_xservice_addr = source_xservice_addr_;
   output.observation_context = observation_context();
   output.usage = usage;
@@ -1505,6 +1530,7 @@ RequestOutput Request::generate_output(const Tokenizer& tokenizer,
   const std::optional<Status> request_error = error_status();
   if (request_error.has_value()) {
     output.status = request_error.value();
+    attach_pd_transfer_failure(&output);
     return output;
   }
   if (output.cancelled) {

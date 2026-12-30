@@ -53,6 +53,8 @@ struct PrefixCacheEvent {
 struct PrefixCacheEvents {
   std::vector<PrefixCacheEvent> events;
   uint64_t commit_version = 0;
+  // Covers the backlog observed at the start of this drain.
+  bool caught_up = false;
 };
 
 struct PrefixCacheSnapshot {
@@ -80,7 +82,9 @@ class PrefixCacheJournal final {
 
   PrefixCacheSnapshot get_snapshot();
 
-  PrefixCacheEvents get_prefixcache_events(size_t max_events);
+  // The adaptive drain may exceed its target, never the caller's hard limit.
+  PrefixCacheEvents get_prefixcache_events(size_t max_events,
+                                           size_t hard_limit = SIZE_MAX);
 
   size_t pending_event_count() const {
     return pending_events_.load(std::memory_order_acquire);

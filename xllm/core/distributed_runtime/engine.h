@@ -191,6 +191,19 @@ class Engine {
     NOT_IMPLEMENTED();
   };
 
+  // Link and rollback must accept the same topology. Check before replacing
+  // a live session or issuing any per-rank operations.
+  static bool valid_link_topology(const std::vector<uint64_t>& cluster_ids,
+                                  const std::vector<std::string>& addrs,
+                                  const std::vector<uint16_t>& ports,
+                                  int32_t dp_size,
+                                  int32_t kv_split_size) {
+    const auto ranks = cluster_ids.size();
+    return ranks > 0 && addrs.size() == ranks && ports.size() == ranks &&
+           dp_size > 0 && kv_split_size > 0 && ranks % dp_size == 0 &&
+           (ranks / dp_size) % kv_split_size == 0;
+  }
+
   virtual bool link_cluster(const std::vector<uint64_t>& cluster_ids,
                             const std::vector<std::string>& addrs,
                             const std::vector<uint16_t>& ports,

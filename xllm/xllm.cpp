@@ -69,6 +69,7 @@ limitations under the License.
 #if defined(USE_NPU)
 #include "core/platform/npu/npu_python_runtime.h"
 #endif
+#include "core/runtime/xservice_client.h"
 #include "core/util/net.h"
 #include "core/util/python_runtime.h"
 #include "core/util/utils.h"
@@ -773,6 +774,13 @@ int run() {
 
     const auto on_quit = [&master] {
       prepare_terminal_shutdown();
+      const auto& options = master->options();
+      const auto role = options.instance_role();
+      if (options.enable_service_routing() &&
+          (role == InstanceRole::PREFILL || role == InstanceRole::DECODE)) {
+        // Watch and inference share this server. Announce before Stop().
+        XServiceClient::get_instance()->announce_pd_drain();
+      }
       if (auto* vlm_master = dynamic_cast<VLMMaster*>(master.get())) {
         vlm_master->prepare_embedding_shutdown();
       }

@@ -66,10 +66,10 @@ class AsyncResponseProcessor final {
       std::vector<std::shared_ptr<Request>>& requests,
       bool terminal = true);
 
-  // Enqueue work after this request's already queued stream response. Batched
-  // responses complete on the RPC worker; direct responses on their own worker.
-  void schedule_after_stream_response(const Request& request,
-                                      ThreadPool::Runnable runnable);
+  // Order a continuation after this request's submitted response on the FIFO
+  // that delivers it. The caller submits the response before registering work.
+  void schedule_after_response(const Request& request,
+                               ThreadPool::Runnable runnable);
 
   // wait for all responses in queue to be handled
   void wait_completion();

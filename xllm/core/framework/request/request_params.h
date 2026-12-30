@@ -214,6 +214,10 @@ struct RequestParams {
 
   // decode address.
   std::string decode_address;
+  bool direct_admission = false;
+  // Zero for ordinary requests. Each PD peer enforces its own relative budget.
+  uint32_t pd_probe_timeout_ms = 0;
+  std::string expected_decode_incarnation;
 
   // JSON-based tools (replacing proto_tools)
   std::vector<xllm::JsonTool> tools;

@@ -543,6 +543,10 @@ DEFINE_HISTOGRAM(num_prompt_tokens_per_request,
 DEFINE_HISTOGRAM(num_generated_tokens_per_request,
                  "Histogram of the generated token number per request");
 
+DEFINE_GAUGE(pd_release_pending_lease_acks,
+             "Unsafe lease proofs awaiting Prefill acknowledgement");
+DEFINE_GAUGE(pd_release_oldest_ms,
+             "Oldest outstanding reservation release age");
 // Preserve the legacy sequence-local TTFT alongside the request-level metric.
 DEFINE_HISTOGRAM(time_to_first_token_latency_milliseconds,
                  "Histogram of time to first token latency in milliseconds");
@@ -773,6 +777,16 @@ DEFINE_COUNTER(engine_heartbeat_total,
                "Total Native Engine heartbeat attempts");
 DEFINE_COUNTER(engine_heartbeat_failures_total,
                "Total failed Native Engine heartbeat attempts");
+DEFINE_HISTOGRAM(engine_state_watch_lock_wait_us,
+                 "Watch predicate lock acquisition time per call in us");
+DEFINE_HISTOGRAM(engine_state_watch_snapshot_us,
+                 "Watch snapshot read and response copy time in us");
+DEFINE_COUNTER(engine_state_watch_requests_total,
+               "Total bounded Native Engine state watch attempts");
+DEFINE_COUNTER(engine_state_watch_snapshots_total,
+               "Full Native Engine state snapshots returned to subscribers");
+DEFINE_COUNTER(engine_state_watch_rejections_total,
+               "Denied, busy, invalid, cancelled or unavailable state watches");
 DEFINE_COUNTER(kv_event_publish_failures_total,
                "Total failed Native KV event publish attempts");
 DEFINE_HISTOGRAM(kv_event_publish_batch_size,

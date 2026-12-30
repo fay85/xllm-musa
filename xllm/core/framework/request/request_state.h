@@ -184,9 +184,16 @@ class RequestState final {
 
   // decode address.
   std::string decode_address;
+  bool direct_admission = false;
+  // Zero for ordinary requests. Each PD peer enforces its own relative budget.
+  uint32_t pd_probe_timeout_ms = 0;
+  bool is_pd_probe() const { return pd_probe_timeout_ms != 0; }
   // Survives Sequence::reset() on local allocation failure. The RPC address is
   // populated only after Decode explicitly accepts the reservation.
   std::string pd_reservation_id;
+  std::string pd_decode_incarnation;
+  std::string pd_prefill_uid;
+  std::string pd_prefill_incarnation;
   // Prefill-local deadline, set before publishing to the dispatch queue.
   RequestTiming::TimePoint pd_decode_admission_deadline;
   // Decode writes this once before publishing to the scheduler. Both stamps

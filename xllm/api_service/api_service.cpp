@@ -50,6 +50,7 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "core/framework/lora/lora_request.h"
 #include "core/framework/lora/lora_runtime.h"
+#include "core/runtime/pd_lifecycle_auth.h"
 #include "core/util/closure_guard.h"
 #include "embedding.pb.h"
 #include "image_generation.pb.h"
@@ -2013,6 +2014,149 @@ void APIService::ResumeHttp(::google::protobuf::RpcController* controller,
   std::string json_output;
   json2pb::ProtoMessageToJson(*resp_pb, &json_output, nullptr);
   ctrl->response_attachment().append(json_output);
+}
+
+void APIService::RetirePdReservation(
+    ::google::protobuf::RpcController* controller,
+    const proto::RetirePdReservationRequest* request,
+    proto::RetirePdProbeResponse* response,
+    ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  if (!request || !response || !controller) {
+    return;
+  }
+  auto* ctrl = static_cast<brpc::Controller*>(controller);
+  const auto mac =
+      pd_termination_signature("reservation/" + request->SerializeAsString());
+  if (mac.empty() || request->proof_id().empty() ||
+      ctrl->request_attachment().size() != mac.size() ||
+      CRYPTO_memcmp(mac.data(),
+                    ctrl->request_attachment().to_string().data(),
+                    mac.size()) != 0) {
+    ctrl->SetFailed("Reservation termination authentication failed");
+    return;
+  }
+  response->set_retired(XServiceClient::get_instance()->retire_pd_reservation(
+      request->incarnation(),
+      request->peer_uid(),
+      request->peer_incarnation(),
+      request->request_id(),
+      request->reservation_id()));
+}
+
+void APIService::ProbePdTransfer(::google::protobuf::RpcController* controller,
+                                 const proto::ProbePdTransferRequest* request,
+                                 proto::ProbePdTransferResponse* response,
+                                 ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  if (!controller || !request || !response) {
+    return;
+  }
+  const auto& completion = request->completion();
+  const auto& route = completion.routing();
+  const auto& id = completion.service_request_id();
+  // The Coordinator sends a token-only probe with one Prefill and one Decode
+  // token. Reject broader generation requests before creating a callback.
+  constexpr int kMaxProbeTokens = 128;
+  if (id.empty() || id.size() > 128 || completion.request_id() != id ||
+      completion.source_xservice_addr().empty() || completion.stream() ||
+      !completion.prompt().empty() || completion.has_multimodal_prompt() ||
+      completion.token_ids().empty() ||
+      completion.token_ids_size() > kMaxProbeTokens ||
+      completion.max_tokens() != 2 ||
+      (completion.has_n() && completion.n() != 1) ||
+      (completion.has_best_of() && completion.best_of() != 1) ||
+      completion.has_beam_width() || completion.has_num_return_sequences() ||
+      route.decode_name().empty() ||
+      route.expected_decode_incarnation().empty() || route.direct_admission() ||
+      !request->timeout_ms() || request->timeout_ms() > 600000) {
+    controller->SetFailed("invalid PD transfer probe");
+    return;
+  }
+  const auto registered =
+      XServiceClient::get_instance()->registered_provider_snapshot();
+  if (!registered ||
+      registered->first.serving().role() != proto::ENGINE_ROLE_PREFILL ||
+      registered->first.identity().engine_uid() != route.prefill_name() ||
+      request->prefill_incarnation().empty() ||
+      registered->second != request->prefill_incarnation()) {
+    controller->SetFailed("stale PD probe target");
+    return;
+  }
+  if (completion_service_impl_) {
+    completion_service_impl_->process_async_rpc_impl(&completion,
+                                                     request->timeout_ms());
+  } else if (mm_completion_service_impl_) {
+    mm_completion_service_impl_->process_async_rpc_impl(&completion,
+                                                        request->timeout_ms());
+  } else {
+    controller->SetFailed("PD probe requires a completion service");
+    return;
+  }
+  response->set_prefill_incarnation(registered->second);
+}
+
+void APIService::RetirePdProbe(::google::protobuf::RpcController* controller,
+                               const proto::RetirePdProbeRequest* request,
+                               proto::RetirePdProbeResponse* response,
+                               ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  if (!request || !response || !controller) {
+    return;
+  }
+  if (!request->terminated_decode_incarnation().empty()) {
+    auto* ctrl = static_cast<brpc::Controller*>(controller);
+    const auto signature =
+        pd_termination_signature(request->SerializeAsString());
+    if (signature.empty() ||
+        ctrl->request_attachment().size() != signature.size() ||
+        CRYPTO_memcmp(signature.data(),
+                      ctrl->request_attachment().to_string().data(),
+                      signature.size()) != 0) {
+      ctrl->SetFailed("Probe termination authentication failed");
+      return;
+    }
+  }
+  response->set_retired(XServiceClient::get_instance()->retire_pd_probe(
+      request->probe_id(),
+      request->incarnation(),
+      request->terminated_decode_incarnation()));
+}
+
+void APIService::WatchEngineState(::google::protobuf::RpcController* controller,
+                                  const proto::EngineStateWatchRequest* request,
+                                  proto::EngineStateWatchResponse* response,
+                                  ::google::protobuf::Closure* done) {
+  // bthread condition waits yield the RPC worker. The guard remains the sole
+  // completion owner through authorization, timeout, cancellation and shutdown.
+  brpc::ClosureGuard done_guard(done);
+  if (request == nullptr || response == nullptr) {
+    if (controller != nullptr) {
+      controller->SetFailed("Engine state watch arguments are missing");
+    }
+    return;
+  }
+  XServiceClient* client = XServiceClient::get_instance();
+  if (!client->initialize_done()) {
+    response->set_status(proto::ENGINE_STATE_WATCH_STATUS_UNAVAILABLE);
+    return;
+  }
+  client->watch_engine_state(*request, response, [controller] {
+    return controller != nullptr && controller->IsCanceled();
+  });
+}
+
+void APIService::SubscribeKVEvents(
+    ::google::protobuf::RpcController* controller,
+    const proto::KVEventSubscription* request,
+    proto::KVEventSubscriptionReply* response,
+    ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard done_guard(done);
+  auto* client = XServiceClient::get_instance();
+  if (controller && request && response && client->initialize_done()) {
+    response->set_accepted(client->subscribe_kv_events(
+        *static_cast<brpc::Controller*>(controller), *request));
+  }
 }
 
 void APIService::GetKVCacheSnapshot(

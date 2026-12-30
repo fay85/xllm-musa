@@ -34,6 +34,9 @@ limitations under the License.
 
 #include "common/etcd_client.h"
 #include "core/common/etcd_schema.h"
+#include "core/runtime/brpc_state_watch.h"
+#include "core/runtime/engine_state_sampler.h"
+#include "core/runtime/kv_event_publisher.h"
 #include "core/runtime/provider_contract.h"
 #include "distributed_runtime/engine.h"
 #include "forward_params.h"
@@ -43,6 +46,8 @@ limitations under the License.
 #include "scheduler/scheduler.h"
 #include "xservice.pb.h"
 namespace xllm {
+
+class ZmqKVPublisher;
 
 class XServiceClient {
  public:
@@ -66,6 +71,8 @@ class XServiceClient {
   // KV reservations when a Prefill process crashes or restarts.
   void watch_prefill_instances();
   void set_engine(Engine* engine);
+  // Borrowed from Master before init; background readers stop before teardown.
+  void set_rate_limiter(RateLimiter* rate_limiter);
   // Immutable discovery profile for one-shot engines. Real node selection and
   // in-flight admission stay in xllm-service. Must be set before init().
   void set_one_shot_engine_profile(uint32_t device_count, uint32_t tp_size);
@@ -78,14 +85,57 @@ class XServiceClient {
   PrefillLookupResult lookup_prefill_registration(
       const std::string& instance_name);
   void register_instance(const InstanceInfo& instance_info);
+  // Called while Watch RPCs can still renew with the drain cursor.
+  void announce_pd_drain();
   // Deletes this process's instance key. Remote machines treat its absence as
   // the signal that the whole instance must stop together.
   void withdraw_instance_registration();
   void heartbeat();
   std::optional<std::pair<proto::ProviderDescriptor, std::string>>
   registered_provider_snapshot() const;
+  // New PD reservations require live membership. Cleanup may outlive it.
+  bool accepts_pd_reservation(const std::string& incarnation) const {
+    std::lock_guard<std::mutex> lock(registration_mutex_);
+    return !exited_.load() && register_done_.load() &&
+           registration_revision_ > 0 && !incarnation.empty() &&
+           incarnation == incarnation_id_;
+  }
+  bool matches_cleanup_incarnation(const std::string& incarnation) const;
+  bool retire_pd_reservation(const std::string& target,
+                             const std::string& uid,
+                             const std::string& incarnation,
+                             const std::string& request,
+                             const std::string& reservation);
+  bool retire_pd_probe(const std::string& id,
+                       const std::string& incarnation,
+                       const std::string& terminated_decode = {});
+  // Full latest sample with local residence folded into its published age.
+  // Membership/shutdown gates apply to every reader; this grants no credit.
+  std::optional<proto::EngineState> engine_state_snapshot() const;
+  std::optional<PublishedEngineState> published_engine_state(
+      uint64_t after_sequence = 0) const;
+
+  // Heartbeat-only production cannot satisfy a direct long poll.
+  bool engine_state_watch_enabled() const {
+    return !exited_.load(std::memory_order_acquire) &&
+           engine_state_sample_interval_ms_ > 0;
+  }
+  // The accepted stream is owned by the publisher until revocation or stop.
+  bool subscribe_kv_events(brpc::Controller& controller,
+                           const proto::KVEventSubscription& request) {
+    return kv_publisher_.accept(controller, request);
+  }
+  // The caller retains request/response ownership. Waiting yields a bthread;
+  // every path releases its single-flight slot before returning. RPC adapters
+  // keep their completion guard until this method returns.
+  void watch_engine_state(const proto::EngineStateWatchRequest& request,
+                          proto::EngineStateWatchResponse* response,
+                          const std::function<bool()>& cancelled = {});
+  // Prefill may wait for transport recovery before making a D reservation.
+  // A successful lookup response is authoritative, including a missing peer.
   InstanceInfo get_instance_info(const std::string& instance_name,
-                                 int64_t timeout_ms = -1);
+                                 int32_t recovery_budget_ms = 0,
+                                 const std::function<bool()>& cancelled = {});
   std::vector<std::string> get_static_decode_list();
   std::vector<std::string> get_static_prefill_list();
 
@@ -104,7 +154,16 @@ class XServiceClient {
                                     int64_t* registration_revision = nullptr);
   bool reconcile_registration();
   void reconcile_registration_loop();
+  void start_kv_event_workers();
   void kv_event_loop();
+  void kv_report_loop();
+  bool start_kv_transport(int32_t offset, bool pd_cache);
+  void start_engine_state_sampler();
+  EngineStateSampler::Source sampling_source() const;
+  std::shared_ptr<EngineStatePublisher> live_publisher() const;
+  // Check the local process and the discovered Router, independent of leader
+  // discovery. Subscription scope and TTL belong to the Router's Delta view.
+  bool matches_state_subscriber(const proto::EngineStateSubscription& scope);
   bool sync_and_watch_prefill_instances(bool is_resync);
   void schedule_prefill_watch_resync(uint64_t expected_generation = 0);
   void prefill_watch_resync_loop();
@@ -151,6 +210,13 @@ class XServiceClient {
                            uint64_t commit_version,
                            const std::string& error);
 
+  // Return whether the RPC was issued. Callers classify transport and
+  // application failures separately.
+  bool send_heartbeat(const xllm_service::proto::HeartbeatRequest& request,
+                      brpc::Controller& controller,
+                      xllm_service::proto::Status& response,
+                      std::string& master_addr);
+
   // Keep the selected channel alive, without holding the routing lock in RPC.
   bool with_master_stub(
       const std::function<void(xllm_service::proto::XllmRpcService_Stub*)>& fn,
@@ -178,6 +244,7 @@ class XServiceClient {
   std::string registration_key_;
 
   std::string master_xservice_addr_;
+
   std::string master_service_key_ = etcd_schema::kDefaultMasterServiceKey;
   std::string xservices_key_prefix_ = etcd_schema::kDefaultRouterMemberPrefix;
   std::unordered_map<std::string, std::shared_ptr<brpc::Channel>>
@@ -192,8 +259,9 @@ class XServiceClient {
   std::condition_variable member_cv_;
   bool member_changed_ = false;
   bool member_disconnected_ = false;
-  // Only the member worker updates this snapshot after initialization.
-  std::unordered_set<std::string> service_members_;
+  // The member worker publishes this snapshot under mutex_ for Watch readers.
+  std::unordered_map<std::string, int64_t> service_members_;
+  std::chrono::steady_clock::time_point service_members_valid_until_{};
   std::condition_variable master_cv_;
   bool master_event_ = false;
   bool master_disconnected_ = false;
@@ -207,6 +275,25 @@ class XServiceClient {
   std::shared_ptr<RegistrationWakeup> registration_wakeup_;
   std::unique_ptr<std::thread> reconcile_thread_;
   std::unique_ptr<std::thread> kv_event_thread_;
+  std::thread kv_report_thread_;
+  int32_t kv_event_publish_interval_ms_ = 5;
+  int32_t engine_state_sample_interval_ms_ = 0;
+  BrpcStateWatch brpc_watch_{
+      {[this](uint64_t after) { return published_engine_state(after); },
+       [this](const auto& scope) { return matches_state_subscriber(scope); },
+       [this] { return engine_state_watch_enabled(); }}};
+  std::atomic<bool> kv_journal_active_{false};
+  KVEventPublisher kv_publisher_{
+      [this](const auto& scope) {
+        return kv_journal_active_.load(std::memory_order_acquire) &&
+               brpc_watch_.has_live_watch(scope);
+      },
+      [this](const auto& scope) {
+        return brpc_watch_.has_live_watch(scope, /*renewal=*/true);
+      }};
+  std::shared_ptr<ZmqKVPublisher> zmq_publisher_;
+  EngineStateSampler sampler_{[this] { return sampling_source(); },
+                              [this] { brpc_watch_.notify_sample(); }};
   std::unique_ptr<std::thread> prefill_watch_resync_thread_;
 
   struct WatchResyncState {
@@ -226,6 +313,7 @@ class XServiceClient {
   mutable std::mutex etcd_client_mutex_;
   std::mutex kv_event_wait_mutex_;
   std::condition_variable kv_event_wait_cv_;
+  // Only the Coordinator reporter owns this failure state and cursor.
   // Only the previous push is remembered. A failed push replaces this
   // record. A successful push clears it. The journal only supplies events
   // and the resident version.
@@ -237,10 +325,11 @@ class XServiceClient {
   BlockManagerPool* block_manager_pool_ = nullptr;  // not own
   uint32_t one_shot_device_count_ = 0;
   uint32_t one_shot_tp_size_ = 0;
-  SchedulerBase* scheduler_ = nullptr;  // not own
+  RateLimiter* rate_limiter_ = nullptr;  // Master-owned, shared with Decode.
+  SchedulerBase* scheduler_ = nullptr;   // not own
   Engine* engine_ =
       nullptr;  // not own; model and tokenizer args for registration
-  std::shared_ptr<EngineStateBuilder> engine_state_builder_;
+  std::shared_ptr<EngineStatePublisher> engine_state_publisher_;
   std::optional<proto::ProviderDescriptor> provider_descriptor_;
 };
 

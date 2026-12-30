@@ -58,3 +58,7 @@
 	path = third_party/dlpack
 	url = https://gitcode.com/gh_mirrors/dl/dlpack.git
 	fetchRecurseSubmodules = false
+[submodule "third_party/libzmq"]
+	path = third_party/libzmq
+	url = https://gitcode.com/gh_mirrors/li/libzmq.git
+	fetchRecurseSubmodules = false

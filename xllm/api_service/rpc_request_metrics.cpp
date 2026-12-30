@@ -32,6 +32,8 @@ const char* outcome_from_status(const Status& status) {
       return "model_not_found";
     case FailureReason::CONCURRENCY_LIMIT_REACHED:
       return "rate_limited";
+    case FailureReason::DECODE_BUSY:
+    case FailureReason::DECODE_REPLACED:
     case FailureReason::TEMPORARY_OVERLOAD:
       return "unavailable";
     case FailureReason::INVALID_PARAMETER:

@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/framework/request/request.h"
 #include "core/platform/device_name_utils.h"
 #include "core/runtime/xservice_client.h"
+#include "core/scheduler/disagg_pd_scheduler.h"
 #include "core/scheduler/scheduler_factory.h"
 #include "core/util/log_field.h"
 #include "core/util/net.h"
@@ -72,6 +73,7 @@ LLMMaster::LLMMaster(const Options& options)
   if (options_.enable_service_routing()) {
     xservice_client_ = XServiceClient::get_instance();
     xservice_client_->set_engine(engine_.get());
+    xservice_client_->set_rate_limiter(get_rate_limiter());
     if (!xservice_client_->init(options_.etcd_addr().value_or(""),
                                 options_.instance_name().value_or(""),
                                 engine_->block_manager_pool(),
@@ -82,6 +84,7 @@ LLMMaster::LLMMaster(const Options& options)
   }
 
   ContinuousScheduler::Options scheduler_options;
+  scheduler_options.rate_limiter(get_rate_limiter());
   scheduler_options.max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .max_tokens_per_chunk_for_prefill(
@@ -153,10 +156,17 @@ LLMMaster::LLMMaster(const Options& options)
 LLMMaster::~LLMMaster() { shutdown(); }
 
 void LLMMaster::shutdown() {
-  if (stoped_.exchange(true, std::memory_order_relaxed)) {
+  if (shutdown_started_.exchange(true, std::memory_order_relaxed)) {
     return;
   }
   LOG(INFO) << "LLMMaster stopping...";
+
+  // Decode needs step() to finish requests and expire PUSH leases.
+  if (xservice_client_ != nullptr) {
+    if (auto* pd = dynamic_cast<DisaggPDScheduler*>(scheduler_.get())) {
+      pd->withdraw_and_drain_links();
+    }
+  }
 
   // Drain and join the request thread pool before any of the members its
   // worker lambdas touch are destroyed. Those lambdas dereference
@@ -172,7 +182,7 @@ void LLMMaster::shutdown() {
     hierarchy_cache_coordinator_->stop_ingress();
   }
 
-  // wait for the loop thread to finish
+  stop_loop_.store(true, std::memory_order_relaxed);
   if (loop_thread_.joinable()) {
     loop_thread_.join();
   }
@@ -500,7 +510,7 @@ void LLMMaster::run() {
   running_.store(true, std::memory_order_relaxed);
   loop_thread_ = std::thread([this]() {
     const auto timeout = absl::Milliseconds(500);
-    while (!stoped_.load(std::memory_order_relaxed)) {
+    while (!stop_loop_.load(std::memory_order_relaxed)) {
       scheduler_->step(timeout);
     }
     running_.store(false, std::memory_order_relaxed);

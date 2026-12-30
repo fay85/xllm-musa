@@ -127,6 +127,16 @@ struct RequestOutput {
 
   void log_request_status() const;
 
+  // Stream deltas and release receipts only need the attempt fence.
+  void copy_attempt(
+      const std::optional<proto::RequestObservationContext>& context) {
+    if (!context || !context->correlation().has_attempt_seq()) return;
+    const auto& source = context->correlation();
+    auto* target = observation_context.emplace().mutable_correlation();
+    target->set_request_uid(source.request_uid());
+    target->set_attempt_seq(source.attempt_seq());
+  }
+
   // the id of the request.
   std::string request_id;
 
@@ -178,14 +188,22 @@ struct RequestOutput {
   // whether the request is finished on prefill instance, only for stream
   // request in Disagg P/D mode.
   bool finished_on_prefill_instance = false;
+  bool pd_probe = false;
+
+  // Callback-scoped receipt from the owning Router. Transport failures and
+  // unproven delivery do not establish that the request has closed.
+  mutable bool service_request_closed = false;
 
   // whether the request is cancelled.
   bool cancelled = false;
+  // A release receipt carries no client-visible generation.
+  bool decode_reservation_released = false;
 
   // Optional diagnostic context inherited from the owning request.
   std::optional<proto::RequestObservationContext> observation_context;
   // Terminal snapshot of the owning request's retained scheduler diagnostics.
   std::optional<proto::EngineRequestTrace> engine_trace;
+  std::optional<proto::PdTransferFailure> pd_transfer_failure;
 
   // True when the response parsers must not touch the body. XGrammar owns the
   // body whenever it is installed, and the split contract owns it by

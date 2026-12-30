@@ -50,6 +50,13 @@ class RequestBase {
 
   virtual ~RequestBase();
 
+  // Forwarded Decode requests are rebuilt before admission. Acquire from the
+  // same Master-owned budget as API requests, then retain the slot until this
+  // request dies. Call once, before publishing to another thread, and only on
+  // a request whose constructor did not take an already-acquired slot. The
+  // limiter must outlive the request; rejection leaves both owners unchanged.
+  bool try_acquire_concurrency_slot(RateLimiter& rate_limiter);
+
   RequestBase(const RequestBase&) = delete;
   RequestBase& operator=(const RequestBase&) = delete;
   RequestBase(RequestBase&&) = delete;
@@ -108,11 +115,9 @@ class RequestBase {
   // so hot-path readers keep the original const-reference accessor.
   std::optional<proto::RequestObservationContext> observation_context_;
 
-  // Non-owning; nullptr for profile/warmup requests and PD-decode-side
-  // forwarded requests that don't count against the concurrency budget. The
-  // slot is owned by whoever constructed the Request (either a scoped
-  // ScopeGuard on the failure path, or the Request itself on success). The
-  // destructor decrements exactly once when non-null.
+  // Non-owning; nullptr for profile/warmup or not-yet-admitted requests.
+  // API construction transfers an acquired slot; forwarded Decode acquires
+  // after rebuilding. Both paths release exactly once in the destructor.
   RateLimiter* rate_limiter_ = nullptr;
 };
 

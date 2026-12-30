@@ -57,10 +57,45 @@ bool RateLimiter::is_limited(int32_t num_requests) {
   }
 }
 
+RequestAdmissionSnapshot RateLimiter::admission_snapshot() const {
+  const int32_t configured =
+      ServiceConfig::get_instance().max_concurrent_requests();
+  const int32_t count =
+      num_concurrent_requests_.load(std::memory_order_relaxed);
+  RequestAdmissionSnapshot snapshot;
+  snapshot.total =
+      configured > 0 ? configured : std::numeric_limits<int32_t>::max();
+  snapshot.sleeping = count == kSleeping;
+  // A transient accounting slip can leave the counter below zero without
+  // meaning sleep. Publishing the wrapped uint64 would fail the admission
+  // contract and silence EngineState for the whole process, so clamp to zero
+  // and report the anomaly instead of blocking observability.
+  snapshot.active =
+      snapshot.sleeping || count <= 0 ? 0 : static_cast<uint64_t>(count);
+  if (!snapshot.sleeping && count < 0) {
+    LOG_EVERY_N(WARNING, 100)
+        << "rate limiter counter is negative without sleep: count=" << count;
+  }
+  snapshot.free = !snapshot.sleeping && snapshot.active < snapshot.total
+                      ? snapshot.total - snapshot.active
+                      : 0;
+  return snapshot;
+}
+
 void RateLimiter::decrease_one_request() {
-  num_concurrent_requests_.fetch_sub(1, std::memory_order_relaxed);
-  GAUGE_SET(num_concurrent_requests,
-            num_concurrent_requests_.load(std::memory_order_relaxed));
+  // A late release must not turn an empty ledger into extra capacity or
+  // wrap the sleep sentinel. Recheck after every concurrent transition.
+  int32_t count = num_concurrent_requests_.load(std::memory_order_relaxed);
+  while (count > 0) {
+    if (num_concurrent_requests_.compare_exchange_weak(
+            count, count - 1, std::memory_order_relaxed)) {
+      GAUGE_SET(num_concurrent_requests,
+                num_concurrent_requests_.load(std::memory_order_relaxed));
+      return;
+    }
+  }
+  LOG_EVERY_N(WARNING, 100)
+      << "Ignoring request slot release without an owner, count=" << count;
 }
 
 bool RateLimiter::try_set_sleeping() {

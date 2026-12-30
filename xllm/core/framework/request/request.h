@@ -109,6 +109,9 @@ class Request : public RequestBase {
   // Offline terminal callbacks may concurrently claim the length sample.
   void record_token_output(const RequestOutput& output, bool submitted);
 
+  // Read only by the handoff queued behind this request's response callback.
+  bool prefill_output_closed() const { return prefill_output_closed_; }
+
   // Only for Decode reconstructing an admitted PD request; no new input charge.
   void enable_forwarded_token_output();
 
@@ -132,6 +135,7 @@ class Request : public RequestBase {
   // Whether this request's PUSH transfer could not prove that the destination
   // buffers stopped being written. Set from the batch output before the
   // scheduler releases the Decode reservation.
+  void attach_pd_transfer_failure(RequestOutput* output) const;
   bool kv_push_unsafe() const { return failure_state_->kv_push_unsafe; }
 
   // Snapshot while the scheduler owns the sequence history, before publishing
@@ -372,6 +376,7 @@ class Request : public RequestBase {
   std::unique_ptr<SequencesGroup> sequences_group_;
 
   std::atomic<bool> cancelled_{false};
+  bool prefill_output_closed_ = false;
   std::shared_ptr<const std::atomic<bool>> prefill_cancel_signal_;
 
   std::atomic<RequestTerminalOutcome> terminal_outcome_{

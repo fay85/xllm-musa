@@ -132,6 +132,8 @@ DynamicBatchScheduler<RequestT>::~DynamicBatchScheduler() {
 
 template <typename RequestT>
 void DynamicBatchScheduler<RequestT>::report_request_queue_metrics() {
+  // Heartbeat reads the last owner-published depth for Encoder queues too.
+  publish_waiting_requests_observation(get_waiting_requests_num());
   if (ingress_requests_metric_ == nullptr) {
     ingress_requests_metric_ = MULTI_GAUGE_scheduler_queue_requests.get_stats(
         {scheduler_queue_metric::kIngress, server_label_});

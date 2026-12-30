@@ -56,6 +56,18 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+// Admission may fail before a Request exists to mark the output.
+OutputCallback probe_callback(OutputCallback callback) {
+  return [callback = std::move(callback)](const RequestOutput& output) {
+    if (output.pd_probe) {
+      return callback(output);
+    }
+    auto probe = output;
+    probe.pd_probe = true;
+    return callback(probe);
+  };
+}
+
 void set_logprobs(proto::Choice* choice,
                   const std::optional<std::vector<LogProb>>& logprobs,
                   const std::vector<int32_t>& query_ids = {},
@@ -248,11 +260,13 @@ LLMMaster* CompletionServiceImpl::get_model_master(
 
 // complete_async for brpc from xllm_service
 void CompletionServiceImpl::process_async_rpc_impl(
-    const proto::CompletionRequest* request) {
+    const proto::CompletionRequest* request,
+    uint32_t pd_probe_timeout_ms) {
   const RequestTiming::TimePoint arrival_time = RequestTiming::Clock::now();
   const auto& service_request_id = request->service_request_id();
   const auto& target_xservice_addr = request->source_xservice_addr();
   RequestParams request_params(*request, "", "");
+  request_params.pd_probe_timeout_ms = pd_probe_timeout_ms;
   // Native RPC bypasses Call::init(); resolve the Service context here.
   request_params.observation = resolve_ingress_observation(
       request_body_observation_context(request), /*controller=*/nullptr);
@@ -275,6 +289,9 @@ void CompletionServiceImpl::process_async_rpc_impl(
     }
     return master->handle_rpc_response(req_output);
   };
+  if (pd_probe_timeout_ms != 0) {
+    callback = probe_callback(std::move(callback));
+  }
   Status validation_status = api_service_internal::validate_text_prompt(
       request->has_multimodal_prompt());
   if (!validation_status.ok()) {
@@ -389,17 +406,19 @@ MMCompletionServiceImpl::MMCompletionServiceImpl(
 }
 
 void MMCompletionServiceImpl::process_async_rpc_impl(
-    const proto::CompletionRequest* request) {
+    const proto::CompletionRequest* request,
+    uint32_t pd_probe_timeout_ms) {
   const RequestTiming::TimePoint arrival_time = RequestTiming::Clock::now();
   RequestParams request_params(*request, "", "");
+  request_params.pd_probe_timeout_ms = pd_probe_timeout_ms;
   request_params.timing = std::make_shared<RequestTiming>();
   request_params.timing->record_arrival(arrival_time);
   request_params.publish_usage = api_service::should_include_usage(*request);
   const bool timing_enabled =
       ServiceConfig::get_instance().enable_per_request_metrics();
-  auto callback = [timing = request_params.timing,
-                   stream = request_params.streaming,
-                   timing_enabled](const RequestOutput& output) {
+  OutputCallback callback = [timing = request_params.timing,
+                             stream = request_params.streaming,
+                             timing_enabled](const RequestOutput& output) {
     output.log_request_status();
     if (stream && timing_enabled) {
       RequestOutput routed_output = output;
@@ -412,6 +431,9 @@ void MMCompletionServiceImpl::process_async_rpc_impl(
     const auto accepted = XServiceClient::get_instance()->generations({output});
     return accepted.size() == 1 && accepted.front();
   };
+  if (pd_probe_timeout_ms != 0) {
+    callback = probe_callback(std::move(callback));
+  }
   // Resolved before admission (unlike this class's HTTP path, which already
   // has a Call and its collector before admission runs) so a rejection here
   // can still be tied to a request_uid; resolve() has no side effects, so

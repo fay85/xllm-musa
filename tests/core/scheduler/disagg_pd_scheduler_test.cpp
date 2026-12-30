@@ -177,6 +177,7 @@ class FakeEngine : public Engine {
   std::function<void()> on_link_cluster;
   std::function<void()> on_unlink_cluster;
   bool link_result = true;
+  bool unlink_result = true;
 
   ForwardOutput step(std::vector<Batch>& batch) override {
     if (forward) {
@@ -235,7 +236,7 @@ class FakeEngine : public Engine {
     if (on_unlink_cluster) {
       on_unlink_cluster();
     }
-    return true;
+    return unlink_result;
   }
 
   bool pull_kv_blocks(int32_t /*src_dp_size*/,
@@ -270,13 +271,30 @@ class PrefillTestScheduler
   using Base = scheduler_test::SchedulerAdapter<Scheduler>;
   using Base::Base;
 
+  void track_decode_reservation(const std::shared_ptr<Request>& request) {
+    // Mirror the release slot taken before the allocation RPC. A local
+    // request without an accepted remote reservation owns no such slot.
+    auto& state = request->state();
+    if (!state.decode_rpc_address.empty() && !state.pd_reservation_id.empty()) {
+      if (state.pd_decode_incarnation.empty()) {
+        state.pd_decode_incarnation = "decode-test";
+      }
+      ASSERT_EQ(this->release_ledger_.reserve(request->request_id(),
+                                              state.pd_reservation_id),
+                PdReleaseLedger::Admission::RESERVED);
+    }
+  }
+
   void admit_prefill(std::shared_ptr<Request> request,
                      proto::DisaggPDService_Stub* stub = nullptr) {
     // Seed an accepted request and its D channel, bypassing discovery and
     // remote KV reservation. The test uses step() for scheduling and output.
+    track_decode_reservation(request);
     {
       std::lock_guard<std::mutex> lock(this->req_to_channel_map_mutex_);
-      this->req_to_channel_map_[request->request_id()] = stub;
+      // Fixture owns the fake stub for the lifetime of the scheduler.
+      this->req_to_channel_map_[request->request_id()] =
+          std::shared_ptr<proto::DisaggPDService_Stub>(stub, [](auto*) {});
     }
     this->request_queue_.write(std::move(request));
   }
@@ -292,6 +310,10 @@ class PrefillTestScheduler
              this->cancel_request_queue_](std::shared_ptr<Request> request) {
           cancel_queue->submit(std::move(request));
         });
+  }
+
+  void queue_stream_response(std::shared_ptr<Request> request) {
+    this->response_processor_->process_stream_request(std::move(request));
   }
 
   std::future<void> prefill_completion() {
@@ -320,6 +342,10 @@ class TestDisaggPDScheduler final
       : PrefillTestScheduler<DisaggPDScheduler>(engine,
                                                 options,
                                                 /*start_services=*/false) {}
+
+  using DisaggPDScheduler::finish_dispatch_waiter;
+  using DisaggPDScheduler::should_dispatch_retry;
+  using DisaggPDScheduler::sweep_dispatch_retries;
 
   bool reject_queued_for_test(const std::shared_ptr<Request>& request) {
     return reject_queued_request(request);
@@ -361,6 +387,17 @@ class TestDisaggPDScheduler final
 
   void report_queues() { report_request_queue_metrics(); }
 
+  using DisaggPDScheduler::update_token_latency_metrics;
+
+  void set_decode_head(const std::shared_ptr<Request>& request) {
+    if (request) {
+      decode_queue_->push(request);
+    } else {
+      decode_queue_->pop_top();
+    }
+    report_queues();
+  }
+
   void release_expired_waiting_reservations_for_test(
       absl::Time now = absl::Now()) {
     release_expired_waiting_reservations(now);
@@ -385,14 +422,29 @@ class TestDisaggPDScheduler final
     if (!prefill_dispatch_cancel_pending_.exchange(false)) {
       return false;
     }
-    discard_cancelled_offline_dispatch_waiters();
+    sweep_offline_dispatch_waiters(true);
     return true;
   }
 
+  void expire_offline_tail() {
+    std::lock_guard<std::mutex> lock(offline_dispatch_waiters_mutex_);
+    offline_waiter_deadline_ =
+        RequestTiming::Clock::now() - std::chrono::milliseconds(1);
+    offline_dispatch_waiters_.back()->state().pd_decode_admission_deadline =
+        offline_waiter_deadline_;
+  }
+
   using DisaggPDScheduler::pop_offline_dispatch_waiter;
+  using DisaggPDScheduler::sweep_offline_dispatch_waiters;
 
   size_t dispatch_waiting() const {
     return dispatch_waiting_requests_.load(std::memory_order_relaxed);
+  }
+
+  // Reproduce an offline waiter already moved to the shared ready queue.
+  void enqueue_ready_for_test(const std::shared_ptr<Request>& request) {
+    dispatch_waiting_requests_.fetch_add(1, std::memory_order_relaxed);
+    prefill_request_queue_.enqueue(request);
   }
 
   void stop_dispatch() { prefill_request_queue_.enqueue(nullptr); }
@@ -572,11 +624,26 @@ class ReservationService final : public proto::DisaggPDService {
   std::atomic<int32_t> released{0};
   std::atomic<int32_t> unsafe_calls{0};
   std::atomic<int32_t> unsafe_leased_calls{0};
+  std::atomic<int32_t> proof_acks{0};
 
   void ReleaseReservation(google::protobuf::RpcController* controller,
                           const proto::ReleaseReservationRequest* request,
                           proto::ReleaseReservationResponse* response,
                           google::protobuf::Closure* done) override {
+    // A lease proof ACK retires the receipt without releasing blocks again.
+    EXPECT_EQ(request->decode_incarnation(), "decode-test");
+    if (request->acknowledge_lease_proof()) {
+      EXPECT_TRUE(request->unsafe());
+      scheduler_->acknowledge_lease_proof(request->req_id(),
+                                          request->reservation_id());
+      ++proof_acks;
+      response->set_result(
+          proto::ReleaseReservationResponse::LEASE_PROOF_ACKNOWLEDGED);
+      if (done != nullptr) {
+        done->Run();
+      }
+      return;
+    }
     const int32_t attempt = ++calls;
     if (failure == Failure::UNSUPPORTED) {
       proto::DisaggPDService::ReleaseReservation(
@@ -590,19 +657,25 @@ class ReservationService final : public proto::DisaggPDService {
         ++unsafe_calls;
       }
       bool unsafe_leased = false;
+      bool retired = false;
       const bool freed =
           scheduler_->release_reservation(request->req_id(),
                                           request->reservation_id(),
                                           request->unsafe(),
-                                          &unsafe_leased);
+                                          &unsafe_leased,
+                                          &retired,
+                                          /*retain_proof=*/request->unsafe());
       released += freed ? 1 : 0;
       if (unsafe_leased) {
         ++unsafe_leased_calls;
       }
       response->set_unsafe_leased(unsafe_leased);
-      response->set_result(
-          freed ? proto::ReleaseReservationResponse::RELEASED
-                : proto::ReleaseReservationResponse::NOT_WAITING);
+      // A lost confirmation must not turn a retired reservation into an
+      // ambiguous NOT_WAITING reply on the second RPC.
+      using Reply = proto::ReleaseReservationResponse;
+      response->set_result(freed     ? Reply::RELEASED
+                           : retired ? Reply::ALREADY_RETIRED
+                                     : Reply::NOT_WAITING);
       if (failure == Failure::LOST_ACK && attempt == 1) {
         controller->SetFailed("injected lost release confirmation");
       }
@@ -699,6 +772,37 @@ std::shared_ptr<Request> make_request(
                                    /*source_xservice_addr=*/"service-source",
                                    rate_limiter,
                                    std::move(observation));
+}
+
+TEST(DisaggPDSchedulerTest, ShutdownWaitsForAdmittedRequestBeforeWithdrawal) {
+  using namespace std::chrono_literals;
+  for (const auto role : {InstanceRole::PREFILL, InstanceRole::DECODE}) {
+    RateLimiter limiter;
+    FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
+    auto options = make_options();
+    options.instance_role(role).rate_limiter(&limiter);
+    TestDisaggPDScheduler scheduler(&engine, options);
+    auto request = make_request({1, 2}, "active");
+    ASSERT_TRUE(request->try_acquire_concurrency_slot(limiter));
+    auto shutdown = std::async(std::launch::async,
+                               [&] { scheduler.withdraw_and_drain_links(); });
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (scheduler.prepare_prefill_reservation("late", "", 0) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_FALSE(scheduler.prepare_prefill_reservation("late", "", 0));
+    EXPECT_EQ(shutdown.wait_for(0ms), std::future_status::timeout);
+    request.reset();
+    EXPECT_EQ(shutdown.wait_for(1s), std::future_status::ready);
+    shutdown.get();
+
+    // An idle sleeping owner has no slots to drain. Do not wake it on exit.
+    ASSERT_TRUE(limiter.try_set_sleeping());
+    TestDisaggPDScheduler sleeping(&engine, options);
+    sleeping.withdraw_and_drain_links();
+    EXPECT_TRUE(limiter.is_sleeping());
+  }
 }
 
 TEST(DisaggPDSchedulerTest, ExpiredAdmissionSkipsChannelDiscovery) {
@@ -941,6 +1045,175 @@ INSTANTIATE_TEST_SUITE_P(PullResults, KVPrepareMetricsTest, ::testing::Bool());
 
 class DispatchRemovalMetricsTest : public ::testing::TestWithParam<bool> {};
 
+TEST_P(DispatchRemovalMetricsTest, ReadyQueueExpiresBehindOnlineWithMetrics) {
+  FakeEngine engine(8, 2);
+  TestDisaggPDScheduler scheduler(&engine, make_options());
+  auto* latency =
+      MULTI_HISTOGRAM_xllm_pd_handoff_latency_microseconds.get_stats(
+          {"prefill_dispatch_queue"});
+  auto* failed = MULTI_COUNTER_xllm_pd_handoff_attempts_total.get_stats(
+      {"prefill_allocation", "failed", "decode_admission_timeout"});
+  ASSERT_NE(latency, nullptr);
+  ASSERT_NE(failed, nullptr);
+  const auto samples = latency->count();
+  const auto failures = failed->get_value();
+  pd_dispatch::PendingQueue pending;
+  auto online = make_request({1, 2}, "online");
+  online->state().pd_decode_admission_deadline =
+      RequestTiming::TimePoint::max();
+  pending.push(online);
+  auto offline = make_request({3, 4}, "offline");
+  offline->state().scheduler_param.offline = true;
+  std::atomic<int> outputs{0};
+  offline->state().output_func = [&](const RequestOutput& output) {
+    EXPECT_EQ(output.status.value().code(), StatusCode::RESOURCE_EXHAUSTED);
+    ++outputs;
+    return true;
+  };
+  scheduler.enqueue_dispatch(offline);
+  const auto deadline =
+      RequestTiming::Clock::now() + std::chrono::milliseconds(20);
+  offline->state().pd_decode_admission_deadline = deadline;
+  pending.push(scheduler.pop_offline_dispatch_waiter());
+  ASSERT_EQ(pending.top(), online);
+  ASSERT_LT(RequestTiming::Clock::now(), deadline);
+  std::this_thread::sleep_until(deadline);
+  pending.sweep(false, [&](const auto& waiter) {
+    if (waiter == online) return false;
+    scheduler.finish_dispatch_waiter(
+        waiter, GetParam() ? std::optional<int64_t>(1000) : std::nullopt);
+    return true;
+  });
+  scheduler.wait_responses();
+  EXPECT_EQ(outputs.load(), 1);
+  EXPECT_EQ(scheduler.dispatch_waiting(), 0u);
+  EXPECT_EQ(latency->count(), samples + 1);
+  EXPECT_EQ(failed->get_value(), failures + 1);
+  ASSERT_EQ(pending.top(), online);
+  pending.pop();
+  EXPECT_TRUE(pending.empty());
+}
+
+TEST_P(DispatchRemovalMetricsTest, ReadyOfflineTimeoutPrecedesMissingPeer) {
+  FakeEngine engine(8, 2);
+  TestDisaggPDScheduler scheduler(&engine, make_options());
+  auto request = make_request({1, 2}, "expired-ready");
+  request->state().scheduler_param.offline = true;
+  request->state().pd_decode_admission_deadline = RequestTiming::Clock::now();
+  auto failed = std::make_shared<std::promise<Status>>();
+  auto failure = failed->get_future();
+  request->state().output_func = [failed](const RequestOutput& output) {
+    failed->set_value(output.status.value());
+    return true;
+  };
+  if (GetParam()) {
+    request->set_cancel();
+  }
+  scheduler.enqueue_ready_for_test(request);
+  scheduler.stop_dispatch();
+  scheduler.dispatch_requests();
+  scheduler.wait_responses();
+  ASSERT_EQ(failure.wait_for(std::chrono::seconds(3)),
+            std::future_status::ready);
+  EXPECT_EQ(
+      failure.get().code(),
+      GetParam() ? StatusCode::CANCELLED : StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(scheduler.dispatch_waiting(), 0u);
+  EXPECT_FALSE(scheduler.has_channel(request->request_id()));
+}
+
+TEST_P(DispatchRemovalMetricsTest, OfflineExpiryDoesNotRequireAnIdleTurn) {
+  FakeEngine engine(8, 2);
+  TestDisaggPDScheduler scheduler(&engine, make_options());
+  auto head = make_request({1, 2}, "head");
+  auto tail = make_request({3, 4}, "tail");
+  std::atomic<int> completions{0};
+  for (auto request : {head, tail}) {
+    request->state().scheduler_param.offline = true;
+    request->state().output_func = [&](const RequestOutput& output) {
+      EXPECT_EQ(
+          output.status.value().code(),
+          GetParam() ? StatusCode::CANCELLED : StatusCode::RESOURCE_EXHAUSTED);
+      ++completions;
+      return true;
+    };
+    scheduler.enqueue_dispatch(request);
+  }
+  scheduler.expire_offline_tail();
+  if (GetParam()) {
+    tail->set_cancel();
+  }
+  scheduler.sweep_offline_dispatch_waiters(false);
+  scheduler.sweep_offline_dispatch_waiters(true);
+  scheduler.wait_responses();
+  EXPECT_EQ(completions.load(), 1);
+  EXPECT_EQ(scheduler.dispatch_waiting(), 1u);
+  EXPECT_EQ(scheduler.pop_offline_dispatch_waiter(), head);
+  EXPECT_FALSE(scheduler.pop_offline_dispatch_waiter());
+}
+
+TEST_P(DispatchRemovalMetricsTest, ExpiredRetryBehindLiveHeadReturnsOneSlot) {
+  FakeEngine engine(8, 2);
+  TestDisaggPDScheduler scheduler(&engine, make_options());
+  auto live = make_request({1, 2}, "live");
+  live->state().output_func = [](const RequestOutput& output) {
+    EXPECT_EQ(output.status.value().code(), StatusCode::CANCELLED);
+    return true;
+  };
+  auto expired = make_request({3, 4}, "expired");
+  auto failed = std::make_shared<std::promise<Status>>();
+  auto failure = failed->get_future();
+  expired->state().output_func = [failed](const RequestOutput& output) {
+    failed->set_value(output.status.value());
+    return true;
+  };
+  for (auto request : {live, expired}) {
+    request->state().scheduler_param.offline = true;
+    scheduler.enqueue_dispatch(request);
+  }
+  std::deque<std::shared_ptr<Request>> retries{
+      scheduler.pop_offline_dispatch_waiter(),
+      scheduler.pop_offline_dispatch_waiter()};
+  auto earliest = RequestTiming::Clock::now() - std::chrono::milliseconds(1);
+  expired->state().pd_decode_admission_deadline = earliest;
+  if (GetParam()) {
+    expired->set_cancel();
+  }
+  scheduler.sweep_dispatch_retries(retries, earliest, GetParam());
+  scheduler.sweep_dispatch_retries(retries, earliest, false);
+  ASSERT_EQ(retries.size(), 1u);
+  EXPECT_EQ(retries.front(), live);
+  EXPECT_EQ(earliest, live->state().pd_decode_admission_deadline);
+  EXPECT_EQ(scheduler.dispatch_waiting(), 1u);
+  ASSERT_EQ(failure.wait_for(std::chrono::seconds(3)),
+            std::future_status::ready);
+  EXPECT_EQ(
+      failure.get().code(),
+      GetParam() ? StatusCode::CANCELLED : StatusCode::RESOURCE_EXHAUSTED);
+  live->set_cancel();
+  scheduler.sweep_dispatch_retries(retries, earliest, true);
+  scheduler.wait_responses();
+  EXPECT_EQ(scheduler.dispatch_waiting(), 0u);
+}
+
+TEST_P(DispatchRemovalMetricsTest, RefusalYieldsToReadyPeersBeforeDeadline) {
+  auto retry = make_request({1, 2}, "busy");
+  auto ready = make_request({3, 4}, "ready");
+  retry->state().scheduler_param.offline = GetParam();
+  ready->state().scheduler_param.offline = GetParam();
+  const auto queued = RequestTiming::Clock::now();
+  retry->state().pd_dispatch_queued_at = queued;
+  const auto due = queued + std::chrono::milliseconds(1);
+  const auto select = TestDisaggPDScheduler::should_dispatch_retry;
+  EXPECT_FALSE(select(nullptr, *retry, false, queued));
+  EXPECT_TRUE(select(nullptr, *retry, true, due));
+  EXPECT_TRUE(select(ready.get(), *retry, false, due));
+  EXPECT_FALSE(select(ready.get(), *retry, true, due));
+  ready->state().scheduler_param.offline = !GetParam();
+  EXPECT_EQ(select(ready.get(), *retry, true, due), !GetParam());
+  EXPECT_EQ(select(ready.get(), *retry, false, due), !GetParam());
+}
+
 TEST_P(DispatchRemovalMetricsTest, CancelledOrInvalidDispatchFallsBackToIdle) {
   FakeEngine engine(8, 2);
   auto options = make_options();
@@ -996,15 +1269,15 @@ TEST(DisaggPDSchedulerTest, RelinkedDecodeRetainsOldEpochRejection) {
   scheduler.admit_prefill(old_request);
 
   ASSERT_TRUE(scheduler.unlink_instance("decode-1",
-                                        /*cluster_ids=*/{},
-                                        /*addrs=*/{},
-                                        /*ports=*/{},
+                                        /*cluster_ids=*/{1},
+                                        /*addrs=*/{"127.0.0.1"},
+                                        /*ports=*/{9000},
                                         /*dp_size=*/1,
                                         /*src_kv_split_size=*/1));
   ASSERT_TRUE(scheduler.link_instance("decode-1",
-                                      /*cluster_ids=*/{},
-                                      /*addrs=*/{},
-                                      /*ports=*/{},
+                                      /*cluster_ids=*/{1},
+                                      /*addrs=*/{"127.0.0.1"},
+                                      /*ports=*/{9000},
                                       /*dp_size=*/1,
                                       /*src_kv_split_size=*/1));
 
@@ -1022,6 +1295,16 @@ TEST(DisaggPDSchedulerTest, RelinkedDecodeRetainsOldEpochRejection) {
   EXPECT_TRUE(std::any_of(batches.begin(),
                           batches.end(),
                           [](const Batch& batch) { return !batch.empty(); }));
+}
+
+proto::InstanceClusterInfo single_rank_link(const std::string& name) {
+  proto::InstanceClusterInfo link;
+  link.set_instance_name(name);
+  link.set_dp_size(1);
+  link.add_cluster_ids(1);
+  link.add_addrs("127.0.0.1");
+  link.add_ports(9000);
+  return link;
 }
 
 TEST(DisaggPDSchedulerTest, LinkRpcCoalescesAndAllowsOtherPeers) {
@@ -1042,10 +1325,8 @@ TEST(DisaggPDSchedulerTest, LinkRpcCoalescesAndAllowsOtherPeers) {
   TestDisaggPDScheduler second_decode(&second_engine, make_options());
   TestDisaggPDScheduler scheduler(&engine, make_options());
   auto release_on_exit = folly::makeGuard([&] { release.set_value(); });
-  proto::InstanceClusterInfo req;
-  req.set_instance_name("peer");
+  auto req = single_rank_link("peer");
   req.set_incarnation_id("one");
-  req.set_dp_size(1);
   auto send = [&](TestDisaggPDScheduler& target) {
     auto done = std::make_shared<std::promise<bool>>();
     auto result = done->get_future();
@@ -1095,13 +1376,13 @@ TEST(DisaggPDSchedulerTest, LinkRpcCoalescesAndAllowsOtherPeers) {
   req.set_instance_name("peer");
   EXPECT_TRUE(submit().get());
   EXPECT_EQ(calls.load(), 2);
-  req.add_ports(9000);
+  req.set_ports(0, 9001);
   EXPECT_TRUE(submit().get());
   req.set_incarnation_id("two");
   EXPECT_TRUE(submit().get());
   EXPECT_EQ(calls.load(), 4);
-  ASSERT_TRUE(
-      scheduler.unlink_instance("peer", {}, {}, {9000}, 1, 1, "two", 0));
+  ASSERT_TRUE(scheduler.unlink_instance(
+      "peer", {1}, {"127.0.0.1"}, {9001}, 1, 1, "two", 0));
   EXPECT_TRUE(submit().get());
   EXPECT_EQ(calls.load(), 5);
 }
@@ -1114,11 +1395,15 @@ TEST(DisaggPDSchedulerTest, LinkFailureIsRetryableAndRetiredPeerCannotRelink) {
   int calls = 0;
   engine.on_link_cluster = [&] { ++calls; };
   engine.link_result = false;
-  EXPECT_FALSE(scheduler.link_instance("p", {}, {}, {}, 1, 1, "old", 10));
+  EXPECT_FALSE(scheduler.link_instance(
+      "p", {1}, {"127.0.0.1"}, {9000}, 1, 1, "old", 10));
   engine.link_result = true;
-  EXPECT_TRUE(scheduler.link_instance("p", {}, {}, {}, 1, 1, "old", 10));
-  EXPECT_TRUE(scheduler.link_instance("p", {}, {}, {}, 1, 1, "new", 20));
-  EXPECT_FALSE(scheduler.link_instance("p", {}, {}, {}, 1, 1, "old", 10));
+  EXPECT_TRUE(scheduler.link_instance(
+      "p", {1}, {"127.0.0.1"}, {9000}, 1, 1, "old", 10));
+  EXPECT_TRUE(scheduler.link_instance(
+      "p", {1}, {"127.0.0.1"}, {9000}, 1, 1, "new", 20));
+  EXPECT_FALSE(scheduler.link_instance(
+      "p", {1}, {"127.0.0.1"}, {9000}, 1, 1, "old", 10));
   EXPECT_EQ(calls, 3);
 }
 
@@ -1133,9 +1418,9 @@ TEST(DisaggPDSchedulerTest, StalePrefillLinkDoesNotEnterPhysicalHandshake) {
 
   auto link = [&](const std::string& incarnation, int64_t revision) {
     return scheduler.link_instance("prefill",
-                                   /*cluster_ids=*/{},
-                                   /*addrs=*/{},
-                                   /*ports=*/{},
+                                   /*cluster_ids=*/{1},
+                                   /*addrs=*/{"127.0.0.1"},
+                                   /*ports=*/{9000},
                                    /*dp_size=*/1,
                                    /*src_kv_split_size=*/1,
                                    incarnation,
@@ -1159,9 +1444,9 @@ TEST(DisaggPDSchedulerTest, NewRevisionReusesEstablishedRankGroup) {
 
   auto link = [&](int64_t revision) {
     return scheduler.link_instance("prefill",
-                                   /*cluster_ids=*/{},
-                                   /*addrs=*/{},
-                                   /*ports=*/{},
+                                   /*cluster_ids=*/{1},
+                                   /*addrs=*/{"127.0.0.1"},
+                                   /*ports=*/{9000},
                                    /*dp_size=*/1,
                                    /*src_kv_split_size=*/1,
                                    "same-session",
@@ -1184,18 +1469,18 @@ TEST(DisaggPDSchedulerTest, StalePrefillUnlinkKeepsCurrentLink) {
 
   auto unlink = [&](const std::string& incarnation, int64_t revision) {
     return scheduler.unlink_instance("prefill",
-                                     /*cluster_ids=*/{},
-                                     /*addrs=*/{},
-                                     /*ports=*/{},
+                                     /*cluster_ids=*/{1},
+                                     /*addrs=*/{"127.0.0.1"},
+                                     /*ports=*/{9000},
                                      /*dp_size=*/1,
                                      /*src_kv_split_size=*/1,
                                      incarnation,
                                      revision);
   };
   ASSERT_TRUE(scheduler.link_instance("prefill",
-                                      /*cluster_ids=*/{},
-                                      /*addrs=*/{},
-                                      /*ports=*/{},
+                                      /*cluster_ids=*/{1},
+                                      /*addrs=*/{"127.0.0.1"},
+                                      /*ports=*/{9000},
                                       /*dp_size=*/1,
                                       /*src_kv_split_size=*/1,
                                       "current",
@@ -1205,7 +1490,7 @@ TEST(DisaggPDSchedulerTest, StalePrefillUnlinkKeepsCurrentLink) {
   EXPECT_TRUE(unlink("", 0));
   EXPECT_TRUE(unlink("current", 0));
   EXPECT_TRUE(scheduler.unlink_instance(
-      "prefill", {}, {"other-address"}, {}, 1, 1, "current", 11));
+      "prefill", {1}, {"other-address"}, {9000}, 1, 1, "current", 11));
   EXPECT_EQ(unlinks, 0);
   EXPECT_TRUE(unlink("current", 11));
   EXPECT_EQ(unlinks, 1);
@@ -1218,8 +1503,10 @@ TEST(DisaggPDSchedulerTest, StaleDecodeUnlinksPreserveQueuedReplacement) {
   TestDisaggPDScheduler scheduler(&engine, options);
   std::atomic<int> unlinks{0};
   engine.on_unlink_cluster = [&] { ++unlinks; };
-  ASSERT_TRUE(scheduler.link_instance("decode-1", {}, {}, {9000}, 1, 1));
-  ASSERT_TRUE(scheduler.link_instance("decode-1", {}, {}, {9001}, 1, 1));
+  ASSERT_TRUE(
+      scheduler.link_instance("decode-1", {1}, {"127.0.0.1"}, {9000}, 1, 1));
+  ASSERT_TRUE(
+      scheduler.link_instance("decode-1", {1}, {"127.0.0.1"}, {9001}, 1, 1));
   ASSERT_EQ(unlinks.load(), 1);
 
   auto queued = make_request({21, 22}, "replacement");
@@ -1234,7 +1521,8 @@ TEST(DisaggPDSchedulerTest, StaleDecodeUnlinksPreserveQueuedReplacement) {
   std::barrier start(2);
   auto unlink_old = [&] {
     start.arrive_and_wait();
-    return scheduler.unlink_instance("decode-1", {}, {}, {9000}, 1, 1);
+    return scheduler.unlink_instance(
+        "decode-1", {1}, {"127.0.0.1"}, {9000}, 1, 1);
   };
   auto other = std::async(std::launch::async, unlink_old);
   EXPECT_TRUE(unlink_old());
@@ -1248,7 +1536,8 @@ TEST(DisaggPDSchedulerTest, StaleDecodeUnlinksPreserveQueuedReplacement) {
   EXPECT_TRUE(std::any_of(batches.begin(),
                           batches.end(),
                           [](const Batch& batch) { return !batch.empty(); }));
-  EXPECT_TRUE(scheduler.unlink_instance("decode-1", {}, {}, {9001}, 1, 1));
+  EXPECT_TRUE(
+      scheduler.unlink_instance("decode-1", {1}, {"127.0.0.1"}, {9001}, 1, 1));
   EXPECT_EQ(unlinks.load(), 2);
 }
 
@@ -1265,11 +1554,13 @@ TEST(DisaggPDSchedulerTest, LinkBeforePendingUnlinkKeepsDecodeDown) {
     release_link.get_future().wait();
   };
   auto link = std::async(std::launch::async, [&] {
-    return scheduler.link_instance("decode-1", {}, {}, {}, 1, 1);
+    return scheduler.link_instance(
+        "decode-1", {1}, {"127.0.0.1"}, {9000}, 1, 1);
   });
   link_entered.get_future().wait();
   auto unlink = std::async(std::launch::async, [&] {
-    return scheduler.unlink_instance("decode-1", {}, {}, {}, 1, 1);
+    return scheduler.unlink_instance(
+        "decode-1", {1}, {"127.0.0.1"}, {9000}, 1, 1);
   });
 
   auto reserved = [](const std::string& id) {
@@ -1510,10 +1801,10 @@ TEST(DisaggPDSchedulerTest, NonStreamHandoffFailureHasOneTerminalOutcome) {
     prefill.prefill_send_first_generation();
     EXPECT_EQ(prefill.get_dp_request_load().waiting()[0], 0u);
     EXPECT_EQ(prefill.get_dp_request_load().running()[0], 0u);
-    prefill.prefill_completion().get();
     if (release_delivery.joinable()) {
       release_delivery.join();
     }
+    ASSERT_NO_FATAL_FAILURE(prefill.wait_prefill_completion());
 
     EXPECT_EQ(prefill.get_dp_request_load().running()[0], 0u);
     EXPECT_EQ(callbacks.load(), 2);
@@ -2116,6 +2407,31 @@ TEST(DisaggPDSchedulerTest, InvalidAndOversizedDecodeResponsesAreTerminal) {
   EXPECT_TRUE(is_permanent_rejection(kDecodeConstraintRejectedStatusCode));
   EXPECT_TRUE(is_permanent_rejection(kDecodeInvalidRequestStatusCode));
   EXPECT_FALSE(is_permanent_rejection(/*status_code=*/500));
+
+  RequestState state;
+  EXPECT_FALSE(decode_refusal_status(kDecodeBusyStatusCode, state));
+  EXPECT_FALSE(decode_refusal_status(500, state));
+  state.direct_admission = true;
+  auto busy = decode_refusal_status(kDecodeBusyStatusCode, state);
+  ASSERT_TRUE(busy);
+  EXPECT_EQ(busy->reason(), FailureReason::DECODE_BUSY);
+  EXPECT_FALSE(decode_refusal_status(500, state));
+
+  state.direct_admission = false;
+  state.pd_probe_timeout_ms = 50;
+  auto probe_busy = decode_refusal_status(kDecodeBusyStatusCode, state);
+  ASSERT_TRUE(probe_busy);
+  EXPECT_EQ(probe_busy->reason(), FailureReason::DECODE_BUSY);
+  auto replaced =
+      decode_refusal_status(kDecodeIncarnationMismatchStatusCode, state);
+  ASSERT_TRUE(replaced);
+  EXPECT_EQ(replaced->reason(), FailureReason::DECODE_REPLACED);
+  for (int32_t code : {500, 503}) {
+    auto failure = decode_refusal_status(code, state);
+    ASSERT_TRUE(failure);
+    EXPECT_EQ(failure->code(), StatusCode::UNAVAILABLE);
+    EXPECT_NE(failure->reason(), FailureReason::DECODE_BUSY);
+  }
 }
 
 TEST(DisaggPDSchedulerTest, DetectsRankPreservingFlatKvGroups) {
@@ -2582,6 +2898,8 @@ TEST(DisaggPDSchedulerTest, FullPrefillQueueReleasesDecodeReservation) {
     return true;
   };
 
+  // The full queue rejects after remote admission, before admit_prefill.
+  prefill.track_decode_reservation(local);
   EXPECT_FALSE(prefill.submit_reserved_prefill(local));
   prefill.wait_notifications();
   prefill.wait_responses();
@@ -2649,6 +2967,7 @@ TEST(DisaggPDSchedulerTest, UnsafeLocalFailureLeasesDecodeReservation) {
   EXPECT_EQ(service.calls, 1);
   EXPECT_EQ(service.unsafe_calls, 1);
   EXPECT_EQ(service.unsafe_leased_calls, 1);
+  EXPECT_EQ(service.proof_acks, 1);
   EXPECT_TRUE(decode.reservations_empty());
   EXPECT_EQ(embedding->num_used_blocks(), 1u);
   decode.report_queues();
@@ -2845,7 +3164,7 @@ TEST(DisaggPDSchedulerTest, PendingReleaseDoesNotDelayFirstGeneration) {
     rejected->state().timing->record_core_output(RequestTiming::Clock::now());
     rejected->sequences()[0]->first_token() = RemoteToken{.token_id = 999};
     prefill.prefill_send_first_generation();
-    prefill.prefill_completion().get();
+    ASSERT_NO_FATAL_FAILURE(prefill.wait_prefill_completion());
     prefill.wait_notifications();
   }
   EXPECT_EQ(rejected_callbacks.load(), 2);
@@ -2896,6 +3215,7 @@ class ReservationTest : public ::testing::Test {
   std::shared_ptr<Request> accepted(const std::string& id = "req") {
     auto request = make_request({1, 2, 3, 4, 5, 6, 7, 8}, id);
     request->state().pd_reservation_id = "reservation";
+    request->state().pd_decode_incarnation = "decode-test";
     request->state().decode_rpc_address =
         "127.0.0.1:" + std::to_string(server_.listen_address().port);
     request->state().output_func = [](const RequestOutput&) { return true; };
@@ -2924,6 +3244,39 @@ class ReservationTest : public ::testing::Test {
   }
 };
 }  // namespace
+
+TEST_F(ReservationTest, DecodeWaitPublishedUntilDispatch) {
+  auto request = make_request({1, 2});
+  decode_.set_decode_head(request);
+  EXPECT_EQ(decode_.get_waiting_requests_num(), 1u);
+  EXPECT_EQ(decode_.waiting_requests_observation(), 1u);
+  decode_.set_decode_head(nullptr);
+  EXPECT_EQ(decode_.waiting_requests_observation(), 0u);
+}
+
+TEST_F(ReservationTest, DecodeIntervalsExcludeHandoffFromSteadyTokens) {
+  const auto counts = [] {
+    return std::make_pair(std::stoll(bvar::Variable::describe_exposed(
+                              "pd_decode_first_interval_microseconds_count")),
+                          std::stoll(bvar::Variable::describe_exposed(
+                              "pd_decode_steady_token_microseconds_count")));
+  };
+  const auto before = counts();
+  auto request = make_request({1, 2});
+  auto* sequence = request->sequences().front().get();
+  std::vector<Sequence*> batch{sequence};
+  finish_prefill(sequence);
+  sequence->mark_imported_output_tokens();
+  // The first local commit shares its interval with the imported P token.
+  sequence->append_token(17);
+  decode_.update_token_latency_metrics(batch);
+  EXPECT_EQ(counts(), std::make_pair(before.first + 1, before.second));
+  decode_.update_token_latency_metrics(batch);
+  EXPECT_EQ(counts(), std::make_pair(before.first + 1, before.second));
+  sequence->append_token(18);
+  decode_.update_token_latency_metrics(batch);
+  EXPECT_EQ(counts(), std::make_pair(before.first + 1, before.second + 1));
+}
 
 TEST_F(ReservationTest, UnlinkedDecodeReleasesAcceptedQueuedReservation) {
   auto remote = reserve();
@@ -3079,6 +3432,171 @@ TEST_F(ReservationTest, UnsafeReleaseLeasesBlocksUntilExpiry) {
   EXPECT_DOUBLE_EQ(leases->get_value(), 0.0);
 }
 
+TEST_F(ReservationTest, RetireLinkDuringShutdownWaitsOnlyForManagedPeers) {
+  auto link = single_rank_link("legacy");
+  ASSERT_TRUE(decode_.link_instance(link));
+  link.set_instance_name("prefill");
+  link.set_coordinator_epoch(4);
+  link.set_adjacency_generation(1);
+  ASSERT_TRUE(decode_.link_instance(link));
+
+  auto active = reserve();
+  auto shutdown = std::async(std::launch::async,
+                             [&] { decode_.withdraw_and_drain_links(); });
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (decode_.prepare_prefill_reservation("other", "", 0) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_FALSE(decode_.prepare_prefill_reservation("other", "", 0));
+  EXPECT_EQ(shutdown.wait_for(std::chrono::milliseconds(0)),
+            std::future_status::timeout);
+  link.set_adjacency_generation(2);
+  std::string reason;
+  EXPECT_FALSE(decode_.retire_link(link, &reason));
+  EXPECT_EQ(reason, "requests-in-flight");
+  auto late = make_request({11, 12}, "late");
+  ASSERT_EQ(decode_.try_admit(late), DecodeAdmissionResult::ADMITTED);
+  EXPECT_FALSE(decode_.decode_schedule(late, "other"));
+  active->state().pd_prefill_uid = "prefill";
+  bool leased = false;
+  ASSERT_TRUE(decode_.release_reservation("req", "reservation", true, &leased));
+  ASSERT_TRUE(leased);
+  EXPECT_FALSE(decode_.retire_link(link, &reason));
+  EXPECT_EQ(reason, "unsafe-kv-lease");
+  decode_.release_expired_kv_leases_for_test(absl::Now() + absl::Hours(2));
+  EXPECT_TRUE(decode_.retire_link(link, &reason)) << reason;
+  ASSERT_EQ(shutdown.wait_for(std::chrono::seconds(3)),
+            std::future_status::ready);
+  shutdown.get();
+  link.set_adjacency_generation(3);
+  EXPECT_FALSE(decode_.link_instance(link));
+  std::promise<bool> reply;
+  decode_.link_instance_async(link, [&](bool ok) { reply.set_value(ok); });
+  auto result = reply.get_future();
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(3)),
+            std::future_status::ready);
+  EXPECT_FALSE(result.get());
+}
+
+TEST_F(ReservationTest, InvalidLinkTopologyKeepsTheActiveSession) {
+  int opens = 0;
+  int closes = 0;
+  engine_.on_link_cluster = [&] { ++opens; };
+  engine_.on_unlink_cluster = [&] { ++closes; };
+  auto link = single_rank_link("prefill");
+  ASSERT_TRUE(decode_.link_instance(link));
+
+  auto invalid = link;
+  invalid.clear_addrs();
+  EXPECT_FALSE(decode_.link_instance(invalid));
+  invalid = link;
+  invalid.set_dp_size(2);
+  EXPECT_FALSE(decode_.link_instance(invalid));
+  invalid = link;
+  invalid.set_kv_split_size(2);
+  EXPECT_FALSE(decode_.link_instance(invalid));
+  invalid = link;
+  invalid.set_ports(0, 65536);
+  EXPECT_FALSE(decode_.link_instance(invalid));
+
+  EXPECT_TRUE(decode_.link_instance(link));
+  EXPECT_EQ(opens, 1);
+  EXPECT_EQ(closes, 0);
+  link.set_ports(0, 9001);
+  EXPECT_TRUE(decode_.link_instance(link));
+  EXPECT_EQ(opens, 2);
+  EXPECT_EQ(closes, 1);
+}
+
+TEST_F(ReservationTest, RetireLinkRetriesIncompleteRankRollback) {
+  auto link = single_rank_link("prefill");
+  link.set_coordinator_epoch(4);
+  link.set_adjacency_generation(1);
+  int closed = 0;
+  engine_.on_unlink_cluster = [&] { ++closed; };
+  engine_.link_result = false;
+  engine_.unlink_result = false;
+  EXPECT_FALSE(decode_.link_instance(link));
+  EXPECT_EQ(closed, 1);
+  engine_.link_result = true;
+  EXPECT_FALSE(decode_.link_instance(link));
+  EXPECT_EQ(closed, 2);
+  auto retire = link;
+  retire.set_adjacency_generation(2);
+  std::string reason;
+  EXPECT_FALSE(decode_.retire_link(retire, &reason));
+  EXPECT_EQ(reason, "physical-unlink-failed");
+  EXPECT_EQ(closed, 3);
+  engine_.unlink_result = true;
+  EXPECT_TRUE(decode_.retire_link(retire, &reason));
+  EXPECT_TRUE(decode_.retire_link(retire, &reason));
+  EXPECT_EQ(closed, 4);
+  EXPECT_FALSE(decode_.link_instance(link));
+}
+
+TEST_F(ReservationTest, RetireLinkDrainsOnlyOneEdgeAndFencesLateRpcs) {
+  auto link = single_rank_link("prefill");
+  link.set_coordinator_epoch(4);
+  link.set_adjacency_generation(1);
+  ASSERT_TRUE(decode_.link_instance(link));
+  int closed = 0;
+  engine_.on_unlink_cluster = [&] { ++closed; };
+  auto first = reserve();
+  std::string reason;
+  EXPECT_FALSE(decode_.retire_link(link, &reason));
+  EXPECT_EQ(reason, "active-graph");
+  auto retire = link;
+  retire.set_adjacency_generation(2);
+  EXPECT_FALSE(decode_.retire_link(retire, &reason));
+  EXPECT_EQ(reason, "requests-in-flight");
+  EXPECT_EQ(closed, 0);
+  EXPECT_FALSE(decode_.link_instance(link));
+  auto blocked = make_request({11, 12}, "blocked");
+  ASSERT_EQ(decode_.try_admit(blocked), DecodeAdmissionResult::ADMITTED);
+  EXPECT_FALSE(decode_.decode_schedule(blocked, "prefill"));
+  auto other = make_request({11, 12}, "other");
+  other->state().pd_reservation_id = "other_reservation";
+  ASSERT_EQ(decode_.try_admit(other), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(decode_.decode_schedule(other, "other_prefill"));
+  ASSERT_TRUE(decode_.release_reservation("req", "reservation"));
+  EXPECT_TRUE(decode_.retire_link(retire, &reason));
+  EXPECT_TRUE(reason.empty());
+  EXPECT_TRUE(decode_.retire_link(retire));
+  EXPECT_EQ(closed, 1);
+  EXPECT_FALSE(decode_.link_instance(link));
+  link.set_adjacency_generation(3);
+  ASSERT_TRUE(decode_.link_instance(link));
+  EXPECT_FALSE(decode_.retire_link(retire, &reason));
+  EXPECT_EQ(reason, "stale-graph");
+  EXPECT_EQ(closed, 1);
+  EXPECT_TRUE(decode_.release_reservation("other", "other_reservation"));
+  auto next = make_request({11, 12}, "next");
+  next->state().pd_reservation_id = "next_reservation";
+  ASSERT_EQ(decode_.try_admit(next), DecodeAdmissionResult::ADMITTED);
+  ASSERT_TRUE(decode_.decode_schedule(next, "prefill"));
+  EXPECT_TRUE(decode_.release_reservation("next", "next_reservation"));
+}
+
+TEST_F(ReservationTest, RetireLinkReportsOutstandingPushLease) {
+  auto request = reserve();
+  request->state().pd_prefill_uid = "prefill";
+  bool leased = false;
+  ASSERT_TRUE(decode_.release_reservation("req", "reservation", true, &leased));
+  ASSERT_TRUE(leased);
+  proto::InstanceClusterInfo retire;
+  retire.set_coordinator_epoch(1);
+  retire.set_adjacency_generation(1);
+  retire.set_instance_name("prefill");
+  std::string reason;
+  EXPECT_FALSE(decode_.retire_link(retire, &reason));
+  EXPECT_EQ(reason, "unsafe-kv-lease");
+  retire.set_instance_name("other");
+  EXPECT_TRUE(decode_.retire_link(retire, &reason));
+  EXPECT_TRUE(reason.empty());
+}
+
 TEST_F(ReservationTest, UnlinkLeasesAllWaitingReservations) {
   auto options = make_mtp_decode_options();
   TestDisaggPDScheduler decode(&engine_, options);
@@ -3149,6 +3667,8 @@ TEST_F(ReservationTest,
 
     auto waiting_a = make_request({1, 2, 3, 4, 5, 6, 7, 8}, "wait-a");
     waiting_a->state().pd_reservation_id = "resv-a";
+    waiting_a->state().pd_prefill_uid = "prefill-a";
+    waiting_a->state().pd_prefill_incarnation = "inc-a1";
     ASSERT_EQ(decode.try_admit(waiting_a), DecodeAdmissionResult::ADMITTED);
     ASSERT_TRUE(decode.decode_schedule(waiting_a, "prefill-a", "inc-a1"));
 
@@ -3191,6 +3711,15 @@ TEST_F(ReservationTest,
     // waiting_a is leased (blocks held temporarily), while waiting_b and
     // handed_off_a remain intact.
     EXPECT_FALSE(decode.release_reservation("wait-a", "resv-a"));
+    // The original writer can still deliver an UNSAFE release after peer loss.
+    bool leased = false;
+    bool retired = false;
+    EXPECT_FALSE(decode.release_reservation(
+        "wait-a", "resv-a", true, &leased, &retired, /*retain_proof=*/true));
+    EXPECT_TRUE(leased);
+    EXPECT_TRUE(retired);
+    EXPECT_FALSE(decode.retire_pd_reservation(
+        "prefill-a", "inc-a1", "wait-a", "resv-a"));
     EXPECT_GE(waiting_a->sequences()[0]->last_block_id(BlockType::EMBEDDING),
               0);
     EXPECT_GE(handed_off_a->sequences()[0]->last_block_id(BlockType::EMBEDDING),
@@ -3207,6 +3736,8 @@ TEST_F(ReservationTest,
               -1);
 
     decode.release_expired_kv_leases_for_test(absl::Now() + absl::Seconds(2));
+    EXPECT_TRUE(decode.retire_pd_reservation(
+        "prefill-a", "inc-a1", "wait-a", "resv-a"));
     EXPECT_EQ(waiting_a->sequences()[0]->last_block_id(BlockType::EMBEDDING),
               -1);
     EXPECT_EQ(waiting_a->sequences()[0]->kv_state().num_blocks(BlockType::KV),
@@ -3411,13 +3942,13 @@ TEST_F(ReservationTest, PrefillRestartNewIncarnationReclaimsStaleReservations) {
   // Duplicate up / link for the same incarnation must not reclaim anything.
   decode.on_prefill_instance_up("prefill-a", "inc-1", /*revision=*/10);
   ASSERT_TRUE(decode.link_instance(
-      "prefill-a", {}, {}, {}, 1, 1, "inc-1", /*revision=*/10));
+      "prefill-a", {1}, {"127.0.0.1"}, {9000}, 1, 1, "inc-1", /*revision=*/10));
   EXPECT_FALSE(decode.reservations_empty());
   EXPECT_GE(old_req->sequences()[0]->last_block_id(BlockType::EMBEDDING), 0);
 
   // Higher-revision restart reclaims inc-1 and retires it.
   ASSERT_TRUE(decode.link_instance(
-      "prefill-a", {}, {}, {}, 1, 1, "inc-2", /*revision=*/20));
+      "prefill-a", {1}, {"127.0.0.1"}, {9000}, 1, 1, "inc-2", /*revision=*/20));
   EXPECT_TRUE(decode.reservations_empty());
   EXPECT_EQ(old_req->sequences()[0]->last_block_id(BlockType::EMBEDDING), -1);
   EXPECT_EQ(engine_.block_manager_pool()->num_used_blocks(),
@@ -3743,6 +4274,53 @@ TEST_P(HandoffLogLevelTest, RecordsOneDecodeOutcomePerAttempt) {
 INSTANTIATE_TEST_SUITE_P(Verbosity,
                          HandoffLogLevelTest,
                          testing::Values(0, 1, 2));
+
+// Decode already has an execution rank after reservation. Its scheduler load
+// must remain observable even though Prefill load-aware routing is disabled.
+TEST_F(ReservationTest, DecodeLedgerObservesHandoffAndCancellation) {
+  auto request = reserve();
+  const int32_t rank = request->sequences().front()->dp_rank();
+  ASSERT_GE(rank, 0);
+  ASSERT_LT(rank, 2);
+  request->state().output_func = [](const RequestOutput&) { return true; };
+  ASSERT_TRUE(recv_first_generation(&decode_, torch::tensor({1.0f})));
+
+  // The real policy consumes ingress, tracks waiting, then selects this rank.
+  // No device forward is submitted; clearing the Batch retires its block refs.
+  auto batches = decode_.prepare();
+  ASSERT_EQ(batches.size(), 2u);
+  ASSERT_FALSE(batches[rank].empty());
+  const auto running = decode_.get_dp_request_load_snapshot();
+  EXPECT_EQ(running.waiting, (std::vector<uint64_t>{0, 0}));
+  EXPECT_EQ(running.running[rank], 1u);
+  EXPECT_EQ(running.running[1 - rank], 0u);
+  ASSERT_TRUE(running.load_changes.has_value());
+  EXPECT_EQ(running.load_changes->first_sequence, 1u);
+  EXPECT_EQ(running.load_changes->last_sequence, 2u);
+  batches.clear();
+
+  proto::CancelRequestRequest cancellation;
+  cancellation.set_req_id(request->request_id());
+  cancellation.set_service_req_id(request->service_request_id());
+  cancellation.set_source_xservice_addr(request->source_xservice_addr());
+  ASSERT_EQ(decode_.cancel_request(cancellation),
+            proto::CancelRequestResponse::ACCEPTED);
+  decode_.step(absl::ZeroDuration());
+  decode_.wait_responses();
+  EXPECT_TRUE(request->has_terminal_outcome());
+  const auto stopped = decode_.get_dp_request_load_snapshot(2);
+  EXPECT_EQ(stopped.waiting, (std::vector<uint64_t>{0, 0}));
+  EXPECT_EQ(stopped.running, (std::vector<uint64_t>{0, 0}));
+  ASSERT_TRUE(stopped.load_changes.has_value());
+  EXPECT_EQ(stopped.load_changes->first_sequence, 3u);
+  EXPECT_EQ(stopped.load_changes->last_sequence, 3u);
+  // An idle scheduler pass must not invent another load mutation.
+  decode_.step(absl::ZeroDuration());
+  const auto idle = decode_.get_dp_request_load_snapshot(3);
+  ASSERT_TRUE(idle.load_changes.has_value());
+  EXPECT_EQ(idle.load_changes->first_sequence, 0u);
+  EXPECT_EQ(idle.load_changes->last_sequence, 3u);
+}
 
 TEST_F(ReservationTest, HandoffPreventsReleaseOfRunningResources) {
   auto request = reserve();
@@ -4257,7 +4835,8 @@ TEST(DisaggPDSchedulerTest, MtpExhaustionRollsBackKvReservation) {
 namespace {
 void check_prefill_response_completes_before_decode_handoff(
     bool enable_service_routing,
-    bool prefill_text_withheld) {
+    bool prefill_text_withheld,
+    bool block_unrelated_response = false) {
   auto previous_perf_model = perf_model::get_perf_model();
   ScopeGuard restore_perf_model(
       [&] { perf_model::set_perf_model(previous_perf_model); });
@@ -4340,6 +4919,27 @@ void check_prefill_response_completes_before_decode_handoff(
     sequence->first_token() = RemoteToken{.token_id = 999};
     return ForwardOutput{};
   };
+  std::promise<void> release_unrelated;
+  if (block_unrelated_response) {
+    auto unrelated = make_request({21, 22}, "unrelated-output");
+    unrelated->state().stream = true;
+    unrelated->state().response_thread_id = 0;
+    request->state().response_thread_id = 1;
+    finish_prefill(unrelated->sequences()[0].get());
+    auto started_unrelated = std::make_shared<std::promise<void>>();
+    auto unrelated_started = started_unrelated->get_future();
+    unrelated->state().output_func =
+        [gate = release_unrelated.get_future().share(),
+         started_unrelated](const RequestOutput&) {
+          started_unrelated->set_value();
+          gate.wait();
+          return true;
+        };
+    prefill.queue_stream_response(std::move(unrelated));
+    EXPECT_EQ(unrelated_started.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+  }
+
   // Seed admission to isolate response ordering from discovery and KV RPCs.
   // step() drives the real output processor and the scheduler's handoff RPC.
   request->record_token_admission();
@@ -4362,7 +4962,11 @@ void check_prefill_response_completes_before_decode_handoff(
   release_response.set_value();
   if (output_started) {
     EXPECT_EQ(received.wait_for(std::chrono::seconds(5)),
-              std::future_status::ready);
+              std::future_status::ready)
+        << "The handoff is waiting on an unrelated response worker";
+  }
+  release_unrelated.set_value();
+  if (output_started) {
     ASSERT_NO_FATAL_FAILURE(prefill.wait_prefill_completion());
   }
   server.Stop(0);
@@ -4595,6 +5199,7 @@ TEST(DisaggPDSchedulerTest, PrefillOverlapDefersFailedReservationRelease) {
   prefill.wait_notifications();
   EXPECT_EQ(service.calls, 1);
   EXPECT_EQ(service.unsafe_leased_calls, 1);
+  EXPECT_EQ(service.proof_acks, 1);
   EXPECT_TRUE(decode.reservations_empty());
   EXPECT_EQ(local->sequences()[0]->kv_state().num_blocks(BlockType::KV), 0u);
 }
@@ -4640,6 +5245,13 @@ TEST(DisaggPDSchedulerTest, PrefillResponseCompletesBeforeDecodeHandoff) {
           enable_service_routing, prefill_text_withheld);
     }
   }
+}
+
+TEST(DisaggPDSchedulerTest, PrefillHandoffDoesNotWaitForUnrelatedResponse) {
+  check_prefill_response_completes_before_decode_handoff(
+      /*enable_service_routing=*/false,
+      /*prefill_text_withheld=*/false,
+      /*block_unrelated_response=*/true);
 }
 
 TEST(DisaggPDSchedulerTest,
@@ -4736,6 +5348,38 @@ class PositionHandoffChannel final : public google::protobuf::RpcChannel {
     }
   }
 };
+
+TEST(DisaggPDSchedulerTest, CancelDuringPrefillOutputSkipsHandoff) {
+  FakeEngine engine(16, 2);
+  auto options = make_options();
+  options.disable_log_stats(true).kv_cache_transfer_mode("PUSH");
+  PositionHandoffChannel channel;
+  proto::DisaggPDService_Stub stub(&channel);
+  TestDisaggPDScheduler prefill(&engine, options);
+  auto request = make_request({1, 2, 3, 4}, "cancel-during-prefill");
+  int32_t callbacks = 0;
+  request->state().output_func = [&](const RequestOutput& output) {
+    ++callbacks;
+    if (output.finished_on_prefill_instance) {
+      // Cancel after selection, before the queued FirstGeneration continuation.
+      request->set_cancel();
+    } else {
+      EXPECT_TRUE(output.status &&
+                  output.status->code() == StatusCode::CANCELLED);
+    }
+    return true;
+  };
+  request->sequences()[0]->set_mrope_position_delta(-9);
+  prefill.admit_prefill(request, &stub);
+  const auto batches = prefill.prepare();
+  ASSERT_FALSE(batches[0].empty());
+  finish_prefill(request->sequences()[0].get());
+  prefill.prefill_send_first_generation();
+  prefill.wait_prefill_completion();
+  EXPECT_EQ(callbacks, 2);
+  EXPECT_FALSE(channel.delta.has_value());
+  EXPECT_TRUE(request->has_terminal_outcome());
+}
 
 TEST(VlmPDMetadataTest, ProductionFirstGenerationSendsNegativeDelta) {
   FakeEngine engine(16, 2);

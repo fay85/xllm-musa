@@ -34,7 +34,6 @@ limitations under the License.
 #include "api_service/rpc_request_metrics.h"
 #include "api_service/stream_call.h"
 #include "completion.pb.h"
-#include "encoder.pb.h"
 #include "core/common/metrics.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/service_config.h"
@@ -43,6 +42,7 @@ limitations under the License.
 #include "core/util/closure_guard.h"
 #include "core/util/scope_guard.h"
 #include "core/util/verbose_trace_logger.h"
+#include "encoder.pb.h"
 
 namespace xllm {
 namespace {
@@ -101,6 +101,65 @@ class EmbeddingsEntryMetricsTest : public ::testing::Test {
   std::string previous_api_key_;
 };
 
+TEST_F(EmbeddingsEntryMetricsTest, CompletionIdCannotSelectProbeHandling) {
+  APIService service(nullptr, {"test"}, {"test"}, {"1"});
+  ConnectedController controller;
+  proto::CompletionRequest request;
+  request.set_service_request_id("pd-canary-10-user");
+  proto::CompletionResponse response;
+  CountingClosure done;
+  service.Completions(&controller, &request, &response, &done);
+  EXPECT_EQ(done.count(), 1);
+  EXPECT_FALSE(controller.Failed());
+  EXPECT_TRUE(controller.response_attachment().empty());
+}
+
+TEST_F(EmbeddingsEntryMetricsTest, ProbeRequiresBudgetAndMatchingPrefill) {
+  APIService service(nullptr, {"test"}, {"test"}, {"1"});
+  proto::ProbePdTransferRequest request;
+  auto* completion = request.mutable_completion();
+  completion->set_request_id("opaque");
+  completion->set_service_request_id("opaque");
+  completion->set_source_xservice_addr("coordinator");
+  completion->add_token_ids(42);
+  completion->set_max_tokens(2);
+  completion->set_n(1);
+  completion->mutable_routing()->set_prefill_name("p");
+  completion->mutable_routing()->set_decode_name("d");
+  completion->mutable_routing()->set_expected_decode_incarnation("di");
+  request.set_prefill_incarnation("stale");
+  const auto expect_rejection = [&](const char* reason) {
+    ConnectedController controller;
+    proto::ProbePdTransferResponse response;
+    CountingClosure done;
+    service.ProbePdTransfer(&controller, &request, &response, &done);
+    EXPECT_EQ(done.count(), 1);
+    EXPECT_TRUE(controller.Failed());
+    EXPECT_NE(controller.ErrorText().find(reason), std::string::npos);
+    EXPECT_TRUE(response.prefill_incarnation().empty());
+  };
+  constexpr auto invalid = "invalid PD transfer probe";
+  for (const auto timeout : {0, 600001}) {
+    request.set_timeout_ms(timeout);
+    expect_rejection(invalid);
+  }
+  request.set_timeout_ms(10);
+  expect_rejection("stale PD probe target");
+  completion->set_max_tokens(3);
+  expect_rejection(invalid);
+  completion->set_max_tokens(2);
+  completion->set_n(2);
+  expect_rejection(invalid);
+  completion->set_n(1);
+  completion->mutable_multimodal_prompt();
+  expect_rejection(invalid);
+  completion->clear_multimodal_prompt();
+  completion->mutable_token_ids()->Resize(128, 42);
+  expect_rejection("stale PD probe target");
+  completion->add_token_ids(42);
+  expect_rejection(invalid);
+}
+
 TEST_F(EmbeddingsEntryMetricsTest, EncodeWithoutBackendCountsOnce) {
   APIService service(/*master=*/nullptr,
                      /*model_names=*/{"test"},
@@ -157,10 +216,9 @@ TEST_F(EmbeddingsEntryMetricsTest, NoServiceEarlyExitsCountOnce) {
     EXPECT_EQ(controller.http_response().status_code(),
               authentication ? 401 : 400);
     EXPECT_EQ(done.count(), 1);
-    EXPECT_EQ(
-        MULTI_COUNTER_server_request_in_total.get_stats({"embeddings"})
-            ->get_value(),
-        incoming + 1);
+    EXPECT_EQ(MULTI_COUNTER_server_request_in_total.get_stats({"embeddings"})
+                  ->get_value(),
+              incoming + 1);
     EXPECT_EQ(COUNTER_VALUE(server_request_total_ok), successes);
     EXPECT_EQ(COUNTER_VALUE(server_request_total_fail), failures + 1);
     EXPECT_EQ(MULTI_COUNTER_api_request_terminal_total.get_stats({outcome})

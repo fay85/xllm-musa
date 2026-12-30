@@ -120,6 +120,9 @@ enum class FailureReason : uint8_t {
   CONCURRENCY_LIMIT_REACHED = 5,
   UNAUTHENTICATED = 6,
   PERMISSION_DENIED = 7,
+  // Both prove that Decode did not create a reservation for this attempt.
+  DECODE_BUSY = 8,
+  DECODE_REPLACED = 9,
 };
 
 class Status final {

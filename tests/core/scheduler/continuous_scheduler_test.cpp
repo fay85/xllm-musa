@@ -1336,7 +1336,8 @@ std::shared_ptr<Request> generate_request_with_best_of(
     size_t best_of,
     bool stream = false,
     bool overlap = false,
-    const OutputCallback& callback = nullptr) {
+    const OutputCallback& callback = nullptr,
+    std::shared_ptr<RequestObservationCollector> collector = nullptr) {
   RequestSamplingParam sampling_param;
   sampling_param.logprobs = best_of > n;
   SchedulerParam scheduler_param;
@@ -1362,7 +1363,14 @@ std::shared_ptr<Request> generate_request_with_best_of(
                          callback,
                          nullptr);
 
-  return std::make_shared<Request>("1", "1", "1", std::move(req_state), "1");
+  return std::make_shared<Request>("1",
+                                   "1",
+                                   "1",
+                                   std::move(req_state),
+                                   "1",
+                                   "",
+                                   nullptr,
+                                   std::move(collector));
 }
 
 // dont not consider speculative decoding.
@@ -1513,12 +1521,22 @@ TEST_F(RequestTokenResponseTest, BatchStreamingUsesEachSubmissionStatus) {
   const double input_before = COUNTER_VALUE(request_input_tokens_total);
   const double output_before = COUNTER_VALUE(request_output_tokens_total);
   for (int32_t index = 0; index < 2; ++index) {
-    auto request = generate_request_with_best_of({1, 2, 3},
-                                                 /*max_tokens=*/64,
-                                                 /*max_context_len=*/128,
-                                                 /*n=*/1,
-                                                 /*best_of=*/1,
-                                                 /*stream=*/true);
+    proto::RequestObservationContext context;
+    context.set_schema_version(1);
+    context.mutable_correlation()->set_request_uid("1");
+    context.mutable_correlation()->set_attempt_seq(index);
+    context.mutable_trace();
+    auto request = generate_request_with_best_of(
+        {1, 2, 3},
+        /*max_tokens=*/64,
+        /*max_context_len=*/128,
+        /*n=*/1,
+        /*best_of=*/1,
+        /*stream=*/true,
+        /*overlap=*/false,
+        nullptr,
+        RequestObservationCollector::resolve(
+            context, nullptr, /*trust_wire_context=*/true));
     request->record_token_admission();
     for (int32_t token = 0; token < index + 2; ++token) {
       make_request_decode_ready(request);
@@ -1526,8 +1544,16 @@ TEST_F(RequestTokenResponseTest, BatchStreamingUsesEachSubmissionStatus) {
     request->state().outputs_func =
         [](const std::vector<RequestOutput>& outputs) {
           EXPECT_EQ(outputs.size(), 2u);
-          for (const RequestOutput& output : outputs) {
+          for (size_t i = 0; i < outputs.size(); ++i) {
+            const auto& output = outputs[i];
             EXPECT_FALSE(output.finished_on_prefill_instance);
+            EXPECT_TRUE(output.observation_context.has_value());
+            if (!output.observation_context) continue;
+            const auto& identity = output.observation_context->correlation();
+            EXPECT_EQ(identity.request_uid(), output.service_request_id);
+            EXPECT_TRUE(identity.has_attempt_seq());
+            EXPECT_EQ(identity.attempt_seq(), i);
+            EXPECT_FALSE(output.observation_context->has_trace());
           }
           return std::vector<bool>{true, false};
         };
@@ -3092,6 +3118,7 @@ TEST(ContinuousSchedulerTest, BeamStrictNoPartialScheduling) {
                                std::vector<int32_t>{1},
                                std::vector<int32_t>{0},
                                30000)[0];
+  req1->state().output_func = [](const RequestOutput&) { return true; };
   make_request_decode_ready(req1);
 
   auto beam_req = generate_request({64},
@@ -3107,16 +3134,29 @@ TEST(ContinuousSchedulerTest, BeamStrictNoPartialScheduling) {
   ASSERT_EQ(beam_req->sequences().size(), 2u);
   make_request_decode_ready(beam_req);
 
-  scheduler->add_request(req1);
-  scheduler->add_request(beam_req);
+  ASSERT_TRUE(scheduler->add_request(req1));
+  ASSERT_TRUE(scheduler->add_request(beam_req));
   auto batch = scheduler->prepare();
   ASSERT_EQ(batch.size(), 1u);
-  EXPECT_EQ(batch[0].size(), 1u);
+  ASSERT_EQ(batch[0].size(), 1u);
   EXPECT_EQ(batch[0][0], req1->sequences()[0].get());
   EXPECT_EQ(scheduler->running_requests().size(), 1u);
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
+  // The decode queue counts the deferred beam group as one request.
+  EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
   EXPECT_NE(batch[0][0], beam_req->sequences()[0].get());
   EXPECT_NE(batch[0][0], beam_req->sequences()[1].get());
+
+  // Both beams fit once cancellation restores the two-token decode budget.
+  req1->set_cancel();
+  batch.clear();
+  batch = scheduler->prepare();
+  ASSERT_EQ(batch.size(), 1u);
+  ASSERT_EQ(batch[0].size(), 2u);
+  EXPECT_EQ(batch[0][0], beam_req->sequences()[0].get());
+  EXPECT_EQ(batch[0][1], beam_req->sequences()[1].get());
+  ASSERT_EQ(scheduler->running_requests().size(), 1u);
+  EXPECT_EQ(scheduler->running_requests().front(), beam_req);
+  EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
 }
 
 TEST(ContinuousSchedulerTest, BeamAllocationFailureReleasesAllKv) {

@@ -618,6 +618,9 @@ std::shared_ptr<Request> VLMRequestFactory::build_request(
                          call);
   req_state.include_stop_str_in_output = sp.include_stop_str_in_output;
   req_state.publish_usage = sp.publish_usage;
+  req_state.direct_admission = sp.direct_admission;
+  req_state.pd_decode_incarnation = sp.expected_decode_incarnation;
+  req_state.pd_probe_timeout_ms = sp.pd_probe_timeout_ms;
   req_state.scheduler_param = sp.to_scheduler_param();
   req_state.timing = sp.timing;
   req_state.prefill_attempt_seq = sp.prefill_attempt_seq;

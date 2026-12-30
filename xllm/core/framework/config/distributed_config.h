@@ -28,6 +28,9 @@ class JsonReader;
 
 class DistributedConfig final {
  public:
+  // Resolve automatic sampling and transport once the runtime knows the cache.
+  static constexpr int32_t kAutoEngineState = -1;
+
   DistributedConfig() = default;
   ~DistributedConfig() = default;
 
@@ -39,17 +42,21 @@ class DistributedConfig final {
   void initialize();
 
   [[nodiscard]] static const OptionCategory& option_category() {
-    static const OptionCategory kOptionCategory = {"DISTRIBUTED OPTIONS",
-                                                   {"master_node_addr",
-                                                    "nnodes",
-                                                    "node_rank",
-                                                    "etcd_addr",
-                                                    "etcd_namespace",
-                                                    "control_plane_shard_id",
-                                                    "enable_service_routing",
-                                                    "instance_pool_id",
-                                                    "heart_beat_interval",
-                                                    "etcd_ttl"}};
+    static const OptionCategory kOptionCategory = {
+        "DISTRIBUTED OPTIONS",
+        {"master_node_addr",
+         "nnodes",
+         "node_rank",
+         "etcd_addr",
+         "etcd_namespace",
+         "control_plane_shard_id",
+         "enable_service_routing",
+         "instance_pool_id",
+         "heart_beat_interval",
+         "engine_state_sample_interval_ms",
+         "kv_event_publish_interval_ms",
+         "engine_state_zmq_port_offset",
+         "etcd_ttl"}};
     return kOptionCategory;
   }
 
@@ -71,6 +78,12 @@ class DistributedConfig final {
   PROPERTY(std::string, instance_pool_id) = "";
 
   PROPERTY(double, heart_beat_interval) = 0.5;
+
+  // Explicit zero keeps heartbeat-only sampling or disables the ZMQ listener.
+  PROPERTY(int32_t, engine_state_sample_interval_ms) = kAutoEngineState;
+  // A fixed window bounds batching delay even under continuous writes.
+  PROPERTY(int32_t, kv_event_publish_interval_ms) = 5;
+  PROPERTY(int32_t, engine_state_zmq_port_offset) = kAutoEngineState;
 
   // 15 seconds expires while a rank is inside a long device step and cannot
   // service the keepalive RPC. The lease has to outlast that stall.

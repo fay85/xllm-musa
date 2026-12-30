@@ -514,11 +514,8 @@ bool LLMEngine::link_cluster(const std::vector<uint64_t>& cluster_ids,
                              const int32_t src_dp_size,
                              const int32_t src_kv_split_size) {
   const int32_t src_world_size = static_cast<int32_t>(cluster_ids.size());
-  if (src_dp_size <= 0 || src_kv_split_size <= 0 || src_world_size <= 0 ||
-      src_world_size % src_dp_size != 0 ||
-      (src_world_size / src_dp_size) % src_kv_split_size != 0 ||
-      addrs.size() != cluster_ids.size() ||
-      ports.size() != cluster_ids.size()) {
+  if (!valid_link_topology(
+          cluster_ids, addrs, ports, src_dp_size, src_kv_split_size)) {
     LOG(ERROR) << "Invalid source topology for cache layout negotiation.";
     return false;
   }
@@ -573,11 +570,8 @@ bool LLMEngine::unlink_cluster(const std::vector<uint64_t>& cluster_ids,
                                const int32_t src_dp_size,
                                const int32_t src_kv_split_size) {
   const int32_t src_world_size = static_cast<int32_t>(cluster_ids.size());
-  if (src_dp_size <= 0 || src_kv_split_size <= 0 || src_world_size <= 0 ||
-      src_world_size % src_dp_size != 0 ||
-      (src_world_size / src_dp_size) % src_kv_split_size != 0 ||
-      addrs.size() != cluster_ids.size() ||
-      ports.size() != cluster_ids.size()) {
+  if (!valid_link_topology(
+          cluster_ids, addrs, ports, src_dp_size, src_kv_split_size)) {
     LOG(ERROR) << "Invalid source topology for cache unlink.";
     return false;
   }

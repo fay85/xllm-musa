@@ -445,6 +445,10 @@ message SchedulerDescriptor {
   uint32 max_num_seqs = 2;
   uint64 max_num_batched_tokens = 3;
   string scheduler_policy_digest = 4;
+  // 0 is the rolling-upgrade predecessor. Version 1 requires the process-wide
+  // Request limiter snapshot and atomic KV + REQUEST_SLOTS dispatch funding.
+  // This limit is independent of the scheduler's per-batch sequence limit.
+  uint32 request_admission_contract_version = 5;
 }
 
 // A drain is complete only when admission is closed and every Engine-local
@@ -574,6 +578,16 @@ message PerDpEngineState {
   optional uint64 admission_capacity = 9;
 }
 
+// One process-wide limiter shared by API and forwarded Decode admission.
+// All fields are required by admission contract 1. Sleeping has active=free=0;
+// otherwise free=max(total-active, 0), including a live limit reduction.
+message RequestAdmissionCapacity {
+  optional uint64 total = 1;
+  optional uint64 free = 2;
+  optional uint64 active = 3;
+  optional bool sleeping = 4;
+}
+
 message EngineState {
   string engine_uid = 1;
   EngineLifecycle lifecycle = 5;
@@ -591,6 +605,12 @@ message EngineState {
   optional string lifecycle_operation_id = 21;
   optional uint64 lifecycle_leader_epoch = 22;
   optional uint64 lifecycle_desired_generation = 23;
+  // Both fields are present for the versioned state producer. Sequence is
+  // strictly increasing within one Engine process, independent of receivers.
+  // Re-reading a cached snapshot preserves its sequence and increases its age.
+  optional string producer_incarnation = 24;
+  optional uint64 production_sequence = 25;
+  RequestAdmissionCapacity request_admission = 26;
 }
 
 message ProviderEngineKey {
@@ -598,6 +618,78 @@ message ProviderEngineKey {
   string profile_digest = 2;
   string engine_uid = 3;
   string incarnation_id = 4;
+}
+
+// The Router selects live members from its installed Delta view. The Engine
+// checks local registration and correlates the Watch and KV streams without
+// consulting the Coordinator. Observation conveys no dispatch credit.
+// Version 2 binds a member process independently of P/D edge changes.
+// Its membership_generation is nonzero and adjacency_generation is zero.
+message EngineStateSubscription {
+  uint32 contract_version = 1;
+  string router_id = 2;
+  string router_incarnation = 3;
+  string model_pool = 4;
+  uint64 coordinator_epoch = 5;
+  uint64 adjacency_generation = 6;
+  ProviderEngineKey engine = 7;
+  uint64 membership_generation = 8;
+  // Registry mod_revision fences address reuse without a Coordinator RPC.
+  int64 router_registration_revision = 9;
+}
+
+enum EngineStateWatchStatus {
+  ENGINE_STATE_WATCH_STATUS_UNSPECIFIED = 0;
+  ENGINE_STATE_WATCH_STATUS_OK = 1;
+  ENGINE_STATE_WATCH_STATUS_UNCHANGED = 2;
+  ENGINE_STATE_WATCH_STATUS_DENIED = 3;
+  ENGINE_STATE_WATCH_STATUS_BUSY = 4;
+  ENGINE_STATE_WATCH_STATUS_UNAVAILABLE = 5;
+  ENGINE_STATE_WATCH_STATUS_INVALID = 6;
+  ENGINE_STATE_WATCH_STATUS_CANCELLED = 7;
+}
+
+// One bounded outstanding long poll per Engine/Router incarnation. A response
+// is a complete latest value, so after_sequence may skip coalesced versions.
+message EngineStateWatchRequest {
+  EngineStateSubscription subscription = 1;
+  uint64 subscription_generation = 2;
+  uint64 after_sequence = 3;
+  uint32 max_wait_ms = 4;
+  uint32 max_bytes = 5;
+}
+
+// Diagnostic provenance for actual coherent scheduler waiting/running changes.
+// This is not capacity, membership, or admission authority. Absolute producer
+// clocks never cross the wire. A coalesced interval represents the latest load
+// after every mutation in that interval, not delivery of intermediate values.
+message SchedulerLoadChangeObservation {
+  uint32 contract_version = 1;
+  uint64 production_sequence = 2;
+  // Zero first_sequence means no timed mutation window is available. Gaps
+  // between the consumer cursor and first_sequence are missing observations,
+  // never successful low-latency samples. last_sequence still fences progress.
+  uint64 first_sequence = 3;
+  uint64 last_sequence = 4;
+  // Upper bound on the oldest represented mutation's age at this response.
+  // Producers/transports add only local durations and rounding margins.
+  uint64 first_change_age_ms = 5;
+}
+
+message EngineStateWatchResponse {
+  EngineStateSubscription subscription = 1;
+  uint64 subscription_generation = 2;
+  EngineStateWatchStatus status = 3;
+  EngineState state = 4;
+
+  // Elapsed duration within this handler, including its long-poll wait. The
+  // receiver can conservatively charge RTT minus this duration as transit;
+  // this is a duration, never an absolute clock from another machine.
+  uint64 server_elapsed_ms = 6;
+  // Optional diagnostics bound atomically to state.production_sequence. Kept
+  // outside EngineState so diagnostics cannot alter canonical route equality,
+  // resource accounting, or Coordinator membership/profile contracts.
+  SchedulerLoadChangeObservation load_observation = 7;
 }
 
 // Identity and ordering domain for one Engine KV stream.
@@ -716,9 +808,19 @@ message SelectedEngineRole {
 }
 
 message PlanResourceEstimate {
+  // Token budgets are per sequence. kv_blocks covers sequence_count independent
+  // sequences, without assuming shared prompt pages remain resident.
   uint64 prompt_tokens = 1;
   uint64 output_tokens = 2;
   uint64 kv_blocks = 3;
+  // Maximum generation candidates, including best_of candidates not returned
+  // to the client. Zero is the legacy single-sequence estimate; new producers
+  // always set at least one. This is accounting, not an Engine capability
+  // grant.
+  uint32 sequence_count = 4;
+  // Upper bound on Engine-owned Request objects, distinct from n/best_of.
+  // Zero means unpriced and cannot fund admission contract 1.
+  uint64 request_count = 5;
 }
 
 message DeadlineBudget {

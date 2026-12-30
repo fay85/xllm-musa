@@ -176,6 +176,11 @@ message Routing {
 
   // Router attempt identity for cancelling work on Prefill before handoff.
   optional uint64 prefill_attempt_seq = 3;
+  // A DIRECT Router owns bounded reselection before the first output.
+  // Absent on centralized requests, which retain Prefill's local queue.
+  bool direct_admission = 4;
+  // Bind the authorized Decode process across address reuse.
+  string expected_decode_incarnation = 5;
 }
 
 message Empty {}

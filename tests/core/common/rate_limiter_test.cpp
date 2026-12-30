@@ -90,5 +90,57 @@ TEST_F(RequestLimiterTest, SleepBlocksAcquisition) {
   rate_limiter.decrease_one_request();
 }
 
+TEST_F(RequestLimiterTest, AdmissionSnapshotUsesRequestLedgerAndLiveLimit) {
+  ServiceConfig::get_instance().max_concurrent_requests(3);
+  RateLimiter limiter;
+  EXPECT_EQ(limiter.admission_snapshot().total, 3u);
+  EXPECT_EQ(limiter.admission_snapshot().free, 3u);
+  ASSERT_FALSE(limiter.is_limited(2));
+  auto state = limiter.admission_snapshot();
+  EXPECT_EQ(state.active, 2u);
+  EXPECT_EQ(state.free, 1u);
+  EXPECT_FALSE(state.sleeping);
+  // Reducing the configured bound does not pretend existing owners vanished.
+  ServiceConfig::get_instance().max_concurrent_requests(1);
+  state = limiter.admission_snapshot();
+  EXPECT_EQ(state.total, 1u);
+  EXPECT_EQ(state.active, 2u);
+  EXPECT_EQ(state.free, 0u);
+  EXPECT_TRUE(limiter.is_limited());
+  limiter.decrease_one_request();
+  limiter.decrease_one_request();
+  // A duplicate cleanup at zero must not manufacture a second slot when
+  // the API and forwarded Decode share a single-request limit.
+  limiter.decrease_one_request();
+  EXPECT_EQ(limiter.get_num_concurrent_requests(), 0);
+  EXPECT_TRUE(limiter.is_limited(2));
+  ASSERT_TRUE(limiter.try_set_sleeping());
+  // A late cleanup cannot revoke the sleep sentinel either.
+  limiter.decrease_one_request();
+  state = limiter.admission_snapshot();
+  EXPECT_TRUE(state.sleeping);
+  EXPECT_EQ(state.active, 0u);
+  EXPECT_EQ(state.free, 0u);
+  ASSERT_TRUE(limiter.try_wakeup());
+  EXPECT_EQ(limiter.admission_snapshot().free, 1u);
+}
+
+TEST_F(RequestLimiterTest,
+       UnlimitedConfigurationPublishesEnforcedCounterCeiling) {
+  for (int32_t configured : {0, -1}) {
+    ServiceConfig::get_instance().max_concurrent_requests(configured);
+    RateLimiter limiter;
+    ASSERT_FALSE(limiter.is_limited(INT32_MAX));
+    const auto state = limiter.admission_snapshot();
+    EXPECT_EQ(state.total, static_cast<uint64_t>(INT32_MAX));
+    EXPECT_EQ(state.active, state.total);
+    EXPECT_EQ(state.free, 0u);
+    EXPECT_TRUE(limiter.is_limited());
+    limiter.decrease_one_request();
+    EXPECT_EQ(limiter.admission_snapshot().free, 1u);
+    EXPECT_FALSE(limiter.is_limited());
+  }
+}
+
 }  // namespace
 }  // namespace xllm

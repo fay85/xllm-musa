@@ -247,6 +247,8 @@ if(USE_ILU)
   endif()
 endif()
 
+option(XLLM_ENABLE_ZMQ "Build the ZeroMQ KV event transport" ON)
+
 # configure vcpkg
 # have to set CMAKE_TOOLCHAIN_FILE before first project call.
 # if (DEFINED ENV{VCPKG_ROOT} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
@@ -397,6 +399,10 @@ endif()
 find_package(Boost REQUIRED)
 find_package(Boost REQUIRED COMPONENTS serialization)
 find_package(Threads REQUIRED)
+if(XLLM_ENABLE_ZMQ)
+  include("${CMAKE_CURRENT_LIST_DIR}/cmake/xllm_zmq.cmake")
+  xllm_add_zeromq()
+endif()
 # find all dependencies from vcpkg
 set(GFLAGS_USE_TARGET_NAMESPACE TRUE)
 find_package(gflags CONFIG REQUIRED)

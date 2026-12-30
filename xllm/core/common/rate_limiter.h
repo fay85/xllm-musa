@@ -19,6 +19,15 @@ limitations under the License.
 
 namespace xllm {
 
+// One observation of the admission counter. The configured positive limit,
+// or the enforced int32 counter ceiling, defines total; batch size does not.
+struct RequestAdmissionSnapshot {
+  uint64_t total = 0;
+  uint64_t free = 0;
+  uint64_t active = 0;
+  bool sleeping = false;
+};
+
 class RateLimiter final {
  public:
   // Special value indicating sleep state.
@@ -35,6 +44,9 @@ class RateLimiter final {
   bool is_limited(int32_t num_requests);
 
   void decrease_one_request();
+
+  // Reads the actual owner ledger once; no mirrored metric or DP aggregation.
+  RequestAdmissionSnapshot admission_snapshot() const;
 
   int32_t get_num_concurrent_requests() const {
     return num_concurrent_requests_.load(std::memory_order_relaxed);

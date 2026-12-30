@@ -56,6 +56,7 @@ namespace xllm {
 class Engine;
 class HierarchyCacheCoordinator;
 class RequestPriorityQueue;
+class RateLimiter;
 class SchedulerPolicy;
 class LinearPrefixAdmissionPolicy;
 struct SchedulerState;
@@ -120,6 +121,12 @@ class ContinuousScheduler : public Scheduler {
  public:
   class Options final {
    public:
+    // Borrowed from Master, which outlives scheduler requests. Required when
+    // starting the PD RPC service so API and forwarded admission share one
+    // concurrency authority. CPU fixtures without services may omit it.
+    using RateLimiterPtr = RateLimiter*;
+    PROPERTY(RateLimiterPtr, rate_limiter) = nullptr;
+
     // the maximum number of tokens per batch
     PROPERTY(int32_t, max_tokens_per_batch) = 20000;
 
@@ -241,13 +248,23 @@ class ContinuousScheduler : public Scheduler {
   }
 
   uint32_t get_waiting_requests_num() const override {
+    // Publish after dispatch, when selected requests have left decode_queue_.
     return prefill_queue_->size() + chunk_queue_->size() +
-           decode_restore_waiting_.size() +
+           decode_queue_->size() + decode_restore_waiting_.size() +
            rerank_waiting_members_.load(std::memory_order_relaxed) +
            pending_admission_requests();
   }
 
   const DPRequestLoad& get_dp_request_load() const { return dp_request_load_; }
+
+  const DPRequestLoad* observable_dp_load() const override {
+    return &dp_request_load_;
+  }
+
+  DPRequestLoadSnapshot get_dp_request_load_snapshot(
+      uint64_t after_sequence = 0) const override {
+    return dp_request_load_.snapshot(after_sequence);
+  }
 
   void get_latency_metrics(std::vector<int64_t>& ttft,
                            std::vector<int64_t>& tbt) override {}

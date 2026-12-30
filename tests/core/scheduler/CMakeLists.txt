@@ -2,6 +2,18 @@ include(cc_test)
 
 add_subdirectory(profile)
 
+# Probe ownership and release proofs can be checked without device startup.
+cc_test(
+  NAME
+    pd_cleanup_test
+  CPU_ONLY
+  SRCS
+    pd_cleanup_test.cpp
+  DEPS
+    proto::xllm_proto
+    GTest::gtest_main
+)
+
 # Exercise response-pool ordering without the scheduler's global device setup.
 cc_test(
   NAME
@@ -38,6 +50,7 @@ cc_test(
   GROUPED
   SHARDS 4
   ISOLATE_CASES
+    ReservationTest.DecodeLedgerObservesHandoffAndCancellation
     ContinuousSchedulerRerankTest.KeepsEachQwen3GroupOnOneDataParallelRank
     ContinuousSchedulerTest.AsyncDpReusesFastGroupAndDefersCancellation
     ContinuousSchedulerTest.AsyncDpRankFailureFailsGroupAndOtherRankContinues
@@ -77,7 +90,30 @@ cc_test(
     GTest::gtest_main
     $<$<BOOL:${USE_NPU}>:nnopbase>
 )
-# BatchFactory fixes DP size on first use; keep DP=2 Decode scenarios isolated.
+# Reservation tests use CPU fake engines and loopback RPCs. The dedicated
+# target avoids scheduler_test's unconditional NPU environment. BatchFactory
+# fixes its DP size on first use, so the new DP=2 scheduling case must also
+# run separately from older reservation tests that prepare DP=1 Prefill.
+cc_test(
+  NAME disagg_pd_scheduler_cpu_test
+  CPU_ONLY
+  GTEST_SUITE ReservationTest
+  ARGS --gtest_filter=ReservationTest.*-ReservationTest.DecodeLedgerObservesHandoffAndCancellation
+  TIMEOUT 120
+  SRCS disagg_pd_scheduler_test.cpp
+  DEPS :config :embedding_receive_state :scheduler :xllm_server :block
+       GTest::gtest_main $<$<BOOL:${USE_NPU}>:nnopbase>
+)
+
+# Preserve the same assertions and binary while giving this case its own
+# process-global BatchFactory. The grouped entry above retains all other cases.
+add_test(NAME DecodeLoadObservationCPU
+  COMMAND $<TARGET_FILE:disagg_pd_scheduler_cpu_test>
+    --gtest_filter=ReservationTest.DecodeLedgerObservesHandoffAndCancellation)
+set_tests_properties(DecodeLoadObservationCPU PROPERTIES
+  TIMEOUT 120 LABELS "cpu;target:disagg_pd_scheduler_cpu_test")
+
+
 cc_test(
   NAME
     pd_decode_restore_test
@@ -127,7 +163,7 @@ set_tests_properties(
   DiTResponseMetricsTest.OutputBuildEndsBeforeCallback
   PROPERTIES TIMEOUT 60)
 
-foreach(test_target scheduler_test linear_prefix_admission_policy_test pd_decode_restore_test pd_inflight_lifetime_test dit_scheduler_test)
+foreach(test_target scheduler_test linear_prefix_admission_policy_test disagg_pd_scheduler_cpu_test pd_decode_restore_test pd_inflight_lifetime_test dit_scheduler_test)
   target_link_libraries(${test_target}
                         PUBLIC
                         Python::Python

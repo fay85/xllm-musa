@@ -543,6 +543,9 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
   scheduler->set_max_num_seqs(config.max_num_seqs);
   scheduler->set_max_num_batched_tokens(config.max_num_batched_tokens);
   scheduler->set_scheduler_policy_digest(*scheduler_digest);
+  if (config.supports_request_admission && !config.task_only) {
+    scheduler->set_request_admission_contract_version(1);
+  }
 
   if (config.role == proto::ENGINE_ROLE_AGGREGATED) {
     descriptor.add_capabilities(proto::PROVIDER_CAPABILITY_AGGREGATED);
@@ -559,6 +562,9 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
         proto::PROVIDER_CAPABILITY_ENGINE_LOCAL_DEADLINE);
     descriptor.add_capabilities(proto::PROVIDER_CAPABILITY_SELF_FENCING);
     descriptor.add_capabilities(proto::PROVIDER_CAPABILITY_DRAIN);
+    if (config.supports_prefix_events) {
+      descriptor.add_capabilities(proto::PROVIDER_CAPABILITY_PREFIX_EVENTS);
+    }
   }
   if (config.supports_local_prefill_decode) {
     descriptor.add_capabilities(
@@ -581,6 +587,57 @@ std::optional<proto::ProviderDescriptor> build_native_provider_descriptor(
   }
   return result;
 }
+
+namespace {
+
+// The limiter can temporarily exceed a newly reduced limit. Keep those
+// owners visible while publishing zero free slots; sleep never owns requests.
+bool valid_request_admission_snapshot(const RequestAdmissionSnapshot& value) {
+  const uint64_t free = !value.sleeping && value.active < value.total
+                            ? value.total - value.active
+                            : 0;
+  return value.total > 0 && value.total <= INT32_MAX &&
+         value.active <= INT32_MAX && (!value.sleeping || value.active == 0) &&
+         value.free == free;
+}
+
+void mark_draining(proto::EngineState& state) {
+  state.set_lifecycle(proto::ENGINE_LIFECYCLE_DRAINING);
+  for (auto& rank : *state.mutable_per_dp()) {
+    rank.set_admission_credit(0);
+  }
+}
+
+bool populate_request_admission(const proto::ProviderDescriptor& descriptor,
+                                const EngineStateSnapshot& snapshot,
+                                proto::EngineState* state,
+                                std::string* error) {
+  const uint32_t admission_version =
+      descriptor.scheduler().request_admission_contract_version();
+  if (admission_version > 1 ||
+      (admission_version == 1) != snapshot.request_admission.has_value()) {
+    set_error("Native request admission snapshot contract is incomplete",
+              error);
+    return false;
+  }
+  if (snapshot.request_admission.has_value()) {
+    const auto& admission = *snapshot.request_admission;
+    if (descriptor.task_only() ||
+        descriptor.serving().role() == proto::ENGINE_ROLE_ENCODER ||
+        !valid_request_admission_snapshot(admission)) {
+      set_error("Native request admission capacity is invalid", error);
+      return false;
+    }
+    auto* capacity = state->mutable_request_admission();
+    capacity->set_total(admission.total);
+    capacity->set_free(admission.free);
+    capacity->set_active(admission.active);
+    capacity->set_sleeping(admission.sleeping);
+  }
+  return true;
+}
+
+}  // namespace
 
 EngineStateBuilder::EngineStateBuilder(proto::ProviderDescriptor descriptor)
     : descriptor_(std::move(descriptor)) {
@@ -612,6 +669,15 @@ std::optional<proto::EngineState> EngineStateBuilder::build(
           ? 0
           : static_cast<size_t>(descriptor_.topology().dp());
   const bool task_only = descriptor_.task_only();
+  const bool has_request_load =
+      !snapshot.running_requests.empty() || !snapshot.waiting_requests.empty();
+  if (has_request_load && (task_only || expected_dp == 0 ||
+                           snapshot.running_requests.size() != expected_dp ||
+                           snapshot.waiting_requests.size() != expected_dp)) {
+    set_error("Native EngineState request load is incomplete or unsupported",
+              error);
+    return std::nullopt;
+  }
   if (task_only) {
     if (snapshot.lifecycle != proto::ENGINE_LIFECYCLE_READY ||
         !snapshot.kv_free_blocks.empty() || !snapshot.kv_used_blocks.empty() ||
@@ -639,6 +705,9 @@ std::optional<proto::EngineState> EngineStateBuilder::build(
   }
 
   proto::EngineState state;
+  if (!populate_request_admission(descriptor_, snapshot, &state, error)) {
+    return std::nullopt;
+  }
   state.set_engine_uid(descriptor_.identity().engine_uid());
   state.set_lifecycle(snapshot.lifecycle);
   state.set_ownership(proto::ENGINE_OWNERSHIP_OWNED);
@@ -657,6 +726,10 @@ std::optional<proto::EngineState> EngineStateBuilder::build(
   for (size_t dp_rank = 0; dp_rank < expected_dp; ++dp_rank) {
     proto::PerDpEngineState* per_dp = state.add_per_dp();
     per_dp->set_dp_rank(static_cast<uint32_t>(dp_rank));
+    if (has_request_load) {
+      per_dp->set_running(snapshot.running_requests[dp_rank]);
+      per_dp->set_waiting_capacity(snapshot.waiting_requests[dp_rank]);
+    }
     per_dp->set_kv_free_blocks(snapshot.kv_free_blocks[dp_rank]);
     per_dp->set_kv_total_blocks(snapshot.kv_total_blocks[dp_rank]);
     per_dp->set_admission_credit(snapshot.lifecycle ==
@@ -668,6 +741,173 @@ std::optional<proto::EngineState> EngineStateBuilder::build(
     per_dp->set_kv_used_ratio(total == 0.0 ? 0.0 : used / total);
   }
   return state;
+}
+
+EngineStatePublisher::EngineStatePublisher(proto::ProviderDescriptor descriptor,
+                                           std::string incarnation)
+    : builder_(std::move(descriptor)), incarnation_(std::move(incarnation)) {}
+
+uint64_t EngineStatePublisher::begin_drain() {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (drain_sequence_ != 0 ||
+      sequence_ == std::numeric_limits<uint64_t>::max()) {
+    return drain_sequence_;
+  }
+  drain_sequence_ = sequence_ + 1;
+  if (latest_) {
+    // Change eligibility immediately without refreshing the capacity age.
+    auto state = std::make_shared<proto::EngineState>(*latest_);
+    mark_draining(*state);
+    state->set_production_sequence(++sequence_);
+    latest_ = std::move(state);
+  }
+  return drain_sequence_;
+}
+
+bool EngineStatePublisher::same_load_generation(
+    const std::optional<LoadChangeObservation>& observation) const {
+  if (!observation || !load_changes_) {
+    return !observation && !load_changes_;
+  }
+  return observation->last_sequence == load_changes_->last_sequence;
+}
+
+// Called under mutex_ after sample-clock validation. Payload equality alone
+// cannot suppress a generation when real load mutations cancel each other.
+bool EngineStatePublisher::can_coalesce(const proto::EngineState& state,
+                                        uint64_t sampled_at_ms,
+                                        bool same_load) const {
+  constexpr uint64_t kUnchangedRefreshMs = 100;
+  return latest_ && same_load &&
+         sampled_at_ms - sampled_at_ms_ < kUnchangedRefreshMs &&
+         state.SerializeAsString() == latest_->SerializeAsString();
+}
+
+bool EngineStatePublisher::publish(const EngineStateSnapshot& snapshot,
+                                   uint64_t sampled_at_ms,
+                                   std::string* error,
+                                   bool* changed) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (changed != nullptr) {
+    *changed = false;
+  }
+  if (incarnation_.empty() || sampled_at_ms == 0 ||
+      sampled_at_ms < last_sampled_at_ms_ ||
+      sequence_ == std::numeric_limits<uint64_t>::max()) {
+    set_error(
+        "Engine state publication identity, clock, or sequence is invalid",
+        error);
+    return false;
+  }
+  auto state = builder_.build(snapshot, error);
+  if (!state.has_value()) {
+    return false;
+  }
+  if (drain_sequence_ != 0) {
+    mark_draining(*state);
+  }
+  state->set_producer_incarnation(incarnation_);
+  state->set_production_sequence(sequence_);
+  last_sampled_at_ms_ = sampled_at_ms;
+  const bool same_load = same_load_generation(snapshot.load_changes);
+  // Unchanged samples retain their original production time until a finite
+  // refresh. This bounds idle fanout without rejuvenating a repeated version.
+  if (can_coalesce(*state, sampled_at_ms, same_load)) {
+    return true;
+  }
+  // A net-zero load change still advances production so it cannot disappear
+  // from latency coverage. Idle reads keep the prior mutation origin instead
+  // of refreshing it every sampling tick; ring gaps remain explicit.
+  if (!same_load) {
+    load_changes_ = snapshot.load_changes;
+    if (!load_changes_ || !load_changes_->first_sequence ||
+        !load_changes_->first_change_ms) {
+      recent_changes_.clear();
+    } else {
+      if (recent_changes_.size() == LoadChangeHistory::kCapacity) {
+        recent_changes_.pop_front();
+      }
+      recent_changes_.push_back({sequence_ + 1, *load_changes_});
+    }
+  }
+  state->set_production_sequence(++sequence_);
+  sampled_at_ms_ = sampled_at_ms;
+  latest_ = std::make_shared<const proto::EngineState>(std::move(*state));
+  if (changed != nullptr) {
+    *changed = true;
+  }
+  return true;
+}
+
+std::optional<proto::EngineState> EngineStatePublisher::snapshot(
+    uint64_t now_ms) const {
+  auto sample = snapshot(now_ms, 0);
+  if (!sample) {
+    return std::nullopt;
+  }
+  return std::move(sample->state);
+}
+
+std::optional<PublishedEngineState> EngineStatePublisher::snapshot(
+    uint64_t now_ms,
+    uint64_t after_sequence) const {
+  std::shared_ptr<const proto::EngineState> published;
+  uint64_t age_ms;
+  PublishedEngineState sample;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!latest_ || now_ms < sampled_at_ms_ || sequence_ <= after_sequence) {
+      return std::nullopt;
+    }
+    published = latest_;
+    age_ms = now_ms - sampled_at_ms_;
+    sample.load_observation = observation_locked(now_ms, after_sequence);
+  }
+  // Keep large repeated fields outside the publication critical section.
+  sample.state = *published;
+  sample.state.set_heartbeat_age_ms_at_publish(0);
+  sample.state.set_state_age_ms_at_publish(age_ms);
+  return sample;
+}
+
+std::optional<proto::SchedulerLoadChangeObservation>
+EngineStatePublisher::observation_locked(uint64_t now_ms,
+                                         uint64_t after_sequence) const {
+  if (!load_changes_ || load_changes_->first_change_ms > now_ms) {
+    return std::nullopt;
+  }
+  // A burst can outpace one Router's long-poll renewal. Include the oldest
+  // provably contiguous change since its cursor and charge the entire suffix
+  // from that time. Never bridge a ledger gap or consume another reader's data.
+  auto changes = *load_changes_;
+  if (after_sequence != 0 && changes.first_sequence != 0) {
+    for (auto it = recent_changes_.rbegin(); it != recent_changes_.rend();
+         ++it) {
+      if (it->production <= after_sequence) {
+        break;
+      }
+      const auto& previous = it->changes;
+      if (previous.last_sequence == changes.last_sequence) {
+        continue;
+      }
+      if (previous.last_sequence != changes.first_sequence - 1 ||
+          previous.first_change_ms > changes.first_change_ms) {
+        break;
+      }
+      changes.first_sequence = previous.first_sequence;
+      changes.first_change_ms = previous.first_change_ms;
+    }
+  }
+  proto::SchedulerLoadChangeObservation observation;
+  observation.set_contract_version(1);
+  observation.set_production_sequence(sequence_);
+  observation.set_first_sequence(changes.first_sequence);
+  observation.set_last_sequence(changes.last_sequence);
+  if (changes.first_sequence != 0 && changes.first_change_ms != 0) {
+    // Difference of two rounded local clocks can undercount by less than 1ms.
+    observation.set_first_change_age_ms(now_ms - changes.first_change_ms + 1);
+  }
+  return observation;
 }
 
 namespace {
@@ -1110,6 +1350,8 @@ collect_native_provider_descriptor_config(
   config.store_probe =
       collect_store_probe_manifest(*role, engine, block_manager_pool);
   config.cache_groups = cache_groups(block_manager_pool);
+  config.supports_prefix_events =
+      block_manager_pool.options().enable_prefix_cache();
   const auto& pool = block_manager_pool.options();
   config.prefix_hash_block_size =
       static_cast<uint32_t>(pool.physical_kv_block_size());

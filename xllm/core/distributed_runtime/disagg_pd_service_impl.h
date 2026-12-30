@@ -31,13 +31,18 @@ limitations under the License.
 namespace xllm {
 
 class Engine;
+class RateLimiter;
 class Request;
 class DisaggPDScheduler;
 
 // a class to handle disagg_pd requests
 class DisaggPDServiceImpl {
  public:
-  explicit DisaggPDServiceImpl(DisaggPDScheduler* scheduler, Engine* engine);
+  // All admission paths use the Master-owned limiter. It must outlive the
+  // service and every request retained by the scheduler or output callbacks.
+  explicit DisaggPDServiceImpl(DisaggPDScheduler* scheduler,
+                               Engine* engine,
+                               RateLimiter* rate_limiter);
   ~DisaggPDServiceImpl() = default;
 
   virtual void decode_recv_new_requests(const proto::DisaggRequests* request,
@@ -52,6 +57,9 @@ class DisaggPDServiceImpl {
 
   virtual void link_instance(const proto::InstanceClusterInfo* request,
                              proto::Status* response);
+
+  bool retire_link(const proto::InstanceClusterInfo& request,
+                   std::string* reason = nullptr);
 
   virtual void unlink_instance(const proto::InstanceClusterInfo* request,
                                proto::Status* response);
@@ -81,6 +89,7 @@ class DisaggPDServiceImpl {
 
   DisaggPDScheduler* scheduler_;  // not owned
   Engine* engine_;                // not owned
+  RateLimiter* rate_limiter_;     // not owned
   XServiceClient* xservice_client_ = nullptr;
   std::mutex json_object_grammar_mutex_;
   std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;

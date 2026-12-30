@@ -164,6 +164,19 @@ TEST(RequestParamsTest, MakeSpeculativeMetricsSuppressesRequestCohorts) {
             nullptr);
 }
 
+TEST(RequestParamsTest, DirectAdmissionIsOptInPerDispatch) {
+  proto::ChatRequest chat;
+  proto::CompletionRequest completion;
+  proto::MMChatRequest media;
+  EXPECT_FALSE(RequestParams(chat, "", "").direct_admission);
+  chat.mutable_routing()->set_direct_admission(true);
+  completion.mutable_routing()->set_direct_admission(true);
+  media.mutable_routing()->set_direct_admission(true);
+  EXPECT_TRUE(RequestParams(chat, "", "").direct_admission);
+  EXPECT_TRUE(RequestParams(completion, "", "").direct_admission);
+  EXPECT_TRUE(RequestParams(media, "", "").direct_admission);
+}
+
 TEST(RequestParamsTest, IncludeStopStringInOutputDefaultsToFalse) {
   RequestParams completion_params(proto::CompletionRequest(), "", "");
   RequestParams chat_params(proto::ChatRequest(), "", "");

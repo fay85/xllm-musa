@@ -242,6 +242,23 @@ message RpcObservationContext {
   string rpc_attempt_id = 3;
 }
 
+// Typed physical PUSH evidence. Admission errors and client cancellations
+// never carry this record. One reservation may have many worker diagnostics.
+// The enclosing GenerationObservation owns request and attempt identity.
+message PdTransferFailure {
+  string reservation_id = 1;
+  string prefill = 2;
+  string decode = 3;
+  string prefill_incarnation = 4;
+  string decode_incarnation = 5;
+  enum Stage {
+    // Missing or unattributed evidence cannot isolate a route.
+    PUSH_UNKNOWN = 0;
+    PUSH_UNSAFE = 2;
+  }
+  Stage stage = 6;
+}
+
 // Per-output-item correlation for one generation result flowing back from
 // Engine (Decode, or the aggregated role) to Service, so a
 // DisaggStreamGeneration can be tied back to its originating request without
@@ -255,6 +272,7 @@ message GenerationObservation {
   optional TraceContext trace = 4;
   RequestObservationSummary summary = 5;
   EngineRequestTrace engine_trace = 6;
+  PdTransferFailure pd_transfer_failure = 7;
 }
 
 // Extension point for per-generation observation summaries.

@@ -395,6 +395,10 @@ def _collect_submodule_init_issues(
         path = parts[1]
         commit = parts[0]
 
+        # CMake initializes the pinned libzmq only for source builds. Offline
+        # libraries and builds without ZMQ need no checkout.
+        if state == "-" and path == "third_party/libzmq":
+            continue
         if state == "-":
             issues[path] = f"uninitialized (expected commit starts with {commit})"
         elif state == "+":

@@ -105,6 +105,7 @@ struct RequestFailureState final {
   // buffers stopped being written. Releasing its Decode reservation must lease
   // the blocks instead of returning them to the pool.
   bool kv_push_unsafe = false;
+  bool kv_push_failed = false;
 };
 
 class EncoderTrace;
@@ -565,6 +566,9 @@ class Sequence final {
   }
   bool kv_push_unsafe() const {
     return sequence_params_.request_failure_state->kv_push_unsafe;
+  }
+  void mark_kv_push_failure() {
+    sequence_params_.request_failure_state->kv_push_failed = true;
   }
   void mark_kv_push_unsafe() {
     sequence_params_.request_failure_state->kv_push_unsafe = true;

@@ -161,6 +161,25 @@ std::shared_ptr<RequestObservationCollector> returned_trace_context(
       context, nullptr, /*trust_wire_context=*/true);
 }
 
+TEST(RequestPhaseOutputTest, OnlyClosedPrefillDeliveryStopsHandoff) {
+  for (bool stream : {false, true}) {
+    auto request = make_request(2, stream, false, "service-id");
+    RequestOutput output;
+    output.finished_on_prefill_instance = true;
+    request->record_token_output(output, false);
+    EXPECT_FALSE(request->prefill_output_closed());
+    output.service_request_closed = true;
+    output.finished_on_prefill_instance = false;
+    request->record_token_output(output, false);
+    EXPECT_FALSE(request->prefill_output_closed());
+    output.finished_on_prefill_instance = true;
+    request->record_token_output(output, false);
+    EXPECT_TRUE(request->prefill_output_closed());
+    request->record_token_output(output, true);
+    EXPECT_TRUE(request->prefill_output_closed());
+  }
+}
+
 TEST(RequestPhaseOutputTest, ClientTraceCarriesTerminalTimingAndBatchSummary) {
   const auto summary_request =
       make_request(2, false, false, "", returned_trace_context(/*level=*/1));

@@ -89,8 +89,7 @@ class EtcdClient {
                          const std::string& value,
                          const int ttl,
                          int64_t* registration_revision = nullptr);
-  // Removes the registration before the lease expires. A worker failure uses
-  // this so remote watchdogs observe the missing key immediately.
+  // Remove only this registration. The same address may have a new owner.
   bool withdraw_registration(const std::string& key);
   RegistrationLookupState lookup_registration(const std::string& key);
 
@@ -141,6 +140,7 @@ class EtcdClient {
     int32_t ttl;
     std::string value;
     RegistrationLeaseDeadline ownership;
+    int64_t revision;
   };
   // The monitor does no RPC and holds only this mutex. No network operation
   // may run under it, so an unavailable registry cannot stall self-fencing.

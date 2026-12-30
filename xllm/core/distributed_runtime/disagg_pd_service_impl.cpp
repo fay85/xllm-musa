@@ -25,6 +25,7 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "common/types.h"
 #include "core/common/metrics.h"
+#include "core/common/rate_limiter.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
@@ -40,6 +41,7 @@ limitations under the License.
 #include "distributed_runtime/llm_engine.h"
 #include "framework/request/request_output.h"
 #include "parser/detector_registry.h"
+#include "scheduler/decode_admission.h"
 #include "scheduler/disagg_pd_scheduler.h"
 #include "util/scope_guard.h"
 #include "util/utils.h"
@@ -56,7 +58,7 @@ std::pair<const char*, const char*> reservation_observation_result(
   switch (status) {
     case 200:
       return {"succeeded", "none"};
-    case 404:
+    case kDecodeBusyStatusCode:
       return {"rejected", "decode_capacity"};
     case kDecodeAddNewPromptTooLongStatusCode:
       return {"rejected", "prompt_capacity"};
@@ -72,8 +74,10 @@ std::pair<const char*, const char*> reservation_observation_result(
 }  // namespace
 
 DisaggPDServiceImpl::DisaggPDServiceImpl(DisaggPDScheduler* scheduler,
-                                         Engine* engine)
-    : scheduler_(scheduler), engine_(engine) {
+                                         Engine* engine,
+                                         RateLimiter* rate_limiter)
+    : scheduler_(scheduler), engine_(engine), rate_limiter_(rate_limiter) {
+  CHECK(rate_limiter_ != nullptr);
   xservice_client_ = XServiceClient::get_instance();
   if (!xservice_client_->initialize_done()) {
     LOG(FATAL) << "XServiceClient not init.";
@@ -413,6 +417,7 @@ DisaggPDServiceImpl::RequestBuildResult DisaggPDServiceImpl::generate_request(
   }
 
   req_state.pd_reservation_id = req.reservation_id();
+  req_state.pd_probe_timeout_ms = req.pd_probe_timeout_ms();
   std::optional<proto::RequestObservationContext> observation_context;
   if (req.has_observation_context()) {
     observation_context = req.observation_context();
@@ -444,21 +449,57 @@ void DisaggPDServiceImpl::cancel_request(
 void DisaggPDServiceImpl::release_reservation(
     const proto::ReleaseReservationRequest* request,
     proto::ReleaseReservationResponse* response) {
+  using Reply = proto::ReleaseReservationResponse;
+  // A successful result belongs to this exact RPC. Verify the target before
+  // touching the reservation, including on idempotent ACK retries.
+  if (request->req_id().empty() || request->reservation_id().empty() ||
+      !XServiceClient::get_instance()->matches_cleanup_incarnation(
+          request->decode_incarnation())) {
+    response->set_result(Reply::UNKNOWN);
+    return;
+  }
+  if (request->acknowledge_lease_proof()) {
+    if (!request->unsafe()) {
+      response->set_result(Reply::UNKNOWN);
+      return;
+    }
+    scheduler_->acknowledge_lease_proof(request->req_id(),
+                                        request->reservation_id());
+    response->set_result(Reply::LEASE_PROOF_ACKNOWLEDGED);
+    return;
+  }
   bool unsafe_leased = false;
+  bool retired = false;
   const bool released =
       scheduler_->release_reservation(request->req_id(),
                                       request->reservation_id(),
                                       request->unsafe(),
-                                      &unsafe_leased);
+                                      &unsafe_leased,
+                                      &retired,
+                                      /*retain_proof=*/request->unsafe());
   response->set_unsafe_leased(unsafe_leased);
-  response->set_result(released
-                           ? proto::ReleaseReservationResponse::RELEASED
-                           : proto::ReleaseReservationResponse::NOT_WAITING);
+  response->set_result(released  ? Reply::RELEASED
+                       : retired ? Reply::ALREADY_RETIRED
+                                 : Reply::NOT_WAITING);
 }
 
 void DisaggPDServiceImpl::decode_recv_new_requests(
     const proto::DisaggRequests* request,
     proto::DisaggResponses* response) {
+  // Reject the entire envelope before touching either owner's reservations.
+  const auto& expected = request->expected_decode_incarnation();
+  if (!expected.empty() &&
+      !XServiceClient::get_instance()->accepts_pd_reservation(expected)) {
+    LOG_EVERY_N(WARNING, 100)
+        << "Rejected Decode reservation for inactive or replaced target="
+        << expected << " requests=" << request->reqs_size();
+    for (const auto& req : request->reqs()) {
+      auto* reply = response->add_resps();
+      reply->set_req_id(req.req_id());
+      reply->set_status_code(kDecodeIncarnationMismatchStatusCode);
+    }
+    return;
+  }
   // Verify Prefill incarnation/revision before trying KV admission so a
   // restarted Prefill reclaims stale reservations even when the departed
   // process filled Decode's KV pool, and stale incarnations fail before
@@ -492,6 +533,12 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
               << " peer=" << request->prefill_name();
     });
     resp->set_req_id(req.req_id());
+    // The old owner is still registered to finish accepted requests. A
+    // new reservation refused here has acquired neither a slot nor KV.
+    if (scheduler_->draining_requests()) {
+      resp->set_status_code(kDecodeBusyStatusCode);
+      continue;
+    }
     if (!prefill_allowed) {
       internal_failure = "reservation_rejected";
       LOG(WARNING) << "Rejecting Decode reservation before admission for "
@@ -517,6 +564,19 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
       continue;
     }
     auto new_request = std::move(result.request);
+    // Rebuilt requests have no API-owned slot. Acquire one before allocating
+    // device resources; all later failures and terminal paths release through
+    // the Request destructor, including retained unsafe transfer leases.
+    if (!new_request->try_acquire_concurrency_slot(*rate_limiter_)) {
+      resp->set_status_code(kDecodeBusyStatusCode);
+      VLOG(1) << "Decode concurrency admission rejected: request_id="
+              << req.req_id() << " reservation_id=" << req.reservation_id()
+              << " observed_requests="
+              << rate_limiter_->get_num_concurrent_requests()
+              << " configured_limit="
+              << ServiceConfig::get_instance().max_concurrent_requests();
+      continue;
+    }
 
     auto& sequences = new_request->sequences();
     Sequence* sequence = sequences[0].get();
@@ -531,9 +591,12 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
         resp->set_status_code(kDecodeAddNewPromptTooLongStatusCode);
       } else {
         // Current cache pressure can be relieved, so Prefill may retry.
-        resp->set_status_code(404);
+        resp->set_status_code(kDecodeBusyStatusCode);
       }
     } else {
+      new_request->state().pd_prefill_uid = request->prefill_name();
+      new_request->state().pd_prefill_incarnation =
+          request->prefill_incarnation_id();
       // Build the immutable response block snapshot while this RPC thread is
       // still the sole owner of `new_request`. Once `decode_schedule()`
       // publishes it to `received_request_map_`, a concurrent watch/release
@@ -582,19 +645,20 @@ void DisaggPDServiceImpl::decode_recv_new_requests(
       }
 
       // Publish the reservation only after the response payload is complete.
-      bool success =
-          scheduler_->decode_schedule(new_request,
-                                      request->prefill_name(),
-                                      request->prefill_incarnation_id(),
-                                      request->prefill_registration_revision());
-      if (!success) {
+      bool rejected_for_drain = false;
+      if (!scheduler_->decode_schedule(new_request,
+                                       request->prefill_name(),
+                                       request->prefill_incarnation_id(),
+                                       request->prefill_registration_revision(),
+                                       &rejected_for_drain)) {
         internal_failure = "reservation_rejected";
-        LOG(ERROR) << "Failed to schedule new decode instance request: "
-                   << req.req_id();
-        // request and blocks are released in scheduler
+        LOG_IF(ERROR, !rejected_for_drain)
+            << "Failed to schedule new decode instance request: "
+            << req.req_id();
+        // The scheduler has already released the unpublished reservation.
         resp->clear_dp_rank();
         resp->clear_groups();
-        resp->set_status_code(500);
+        resp->set_status_code(rejected_for_drain ? kDecodeBusyStatusCode : 500);
         continue;
       }
       resp->set_status_code(200);
@@ -703,6 +767,12 @@ void DisaggPDServiceImpl::decode_recv_first_generation(
 void DisaggPDServiceImpl::link_instance_async(
     const proto::InstanceClusterInfo& request,
     std::function<void(bool)> complete) {
+  const auto& target = request.expected_decode_incarnation();
+  if (!target.empty() &&
+      !XServiceClient::get_instance()->accepts_pd_reservation(target)) {
+    complete(false);
+    return;
+  }
   scheduler_->link_instance_async(request, std::move(complete));
 }
 
@@ -710,6 +780,19 @@ void DisaggPDServiceImpl::link_instance(
     const proto::InstanceClusterInfo* request,
     proto::Status* response) {
   response->set_ok(scheduler_->link_instance(*request));
+}
+
+bool DisaggPDServiceImpl::retire_link(const proto::InstanceClusterInfo& request,
+                                      std::string* reason) {
+  const auto& target = request.expected_decode_incarnation();
+  // A withdrawn D may finish its own drains but cannot admit new work.
+  if (!XServiceClient::get_instance()->matches_cleanup_incarnation(target)) {
+    if (reason) {
+      *reason = "decode-registration-mismatch";
+    }
+    return false;
+  }
+  return scheduler_->retire_link(request, reason);
 }
 
 void DisaggPDServiceImpl::unlink_instance(

@@ -39,7 +39,12 @@ class CompletionServiceImpl final : public APIServiceImpl<CompletionCall> {
   // brpc call_data needs to use shared_ptr
   void process_async_impl(std::shared_ptr<CompletionCall> call);
 
-  void process_async_rpc_impl(const proto::CompletionRequest* request);
+  void process_async_rpc_impl(
+      const proto::CompletionRequest* request) override {
+    process_async_rpc_impl(request, 0);
+  }
+  void process_async_rpc_impl(const proto::CompletionRequest* request,
+                              uint32_t pd_probe_timeout_ms);
 
   void add_model_master(const std::string& model, LLMMaster* master);
 
@@ -57,7 +62,12 @@ class MMCompletionServiceImpl final : public APIServiceImpl<CompletionCall> {
                           const std::vector<std::string>& models);
 
   void process_async_impl(std::shared_ptr<CompletionCall> call) override;
-  void process_async_rpc_impl(const proto::CompletionRequest* request) override;
+  void process_async_rpc_impl(
+      const proto::CompletionRequest* request) override {
+    process_async_rpc_impl(request, 0);
+  }
+  void process_async_rpc_impl(const proto::CompletionRequest* request,
+                              uint32_t pd_probe_timeout_ms);
 
  private:
   VLMMaster* master_;

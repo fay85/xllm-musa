@@ -23,7 +23,9 @@ namespace xllm {
 
 class DisaggPDService : public proto::DisaggPDService {
  public:
-  explicit DisaggPDService(DisaggPDScheduler* scheduler, Engine* engine);
+  explicit DisaggPDService(DisaggPDScheduler* scheduler,
+                           Engine* engine,
+                           RateLimiter* rate_limiter);
   explicit DisaggPDService() {}
   virtual ~DisaggPDService() = default;
 
@@ -44,6 +46,11 @@ class DisaggPDService : public proto::DisaggPDService {
                     const proto::InstanceClusterInfo* request,
                     proto::Status* response,
                     ::google::protobuf::Closure* done) override;
+
+  void RetireLink(::google::protobuf::RpcController* controller,
+                  const proto::InstanceClusterInfo* request,
+                  proto::Status* response,
+                  ::google::protobuf::Closure* done) override;
 
   void UnlinkInstance(::google::protobuf::RpcController* controller,
                       const proto::InstanceClusterInfo* request,

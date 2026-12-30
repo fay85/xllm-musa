@@ -336,7 +336,9 @@ bool SchedulerPolicy::supports_load_aware_routing(
 
 void SchedulerPolicy::track_dp_request(const std::shared_ptr<Request>& request,
                                        const SchedulerState& state) {
-  if (supports_load_aware_routing(state) && state.dp_request_load != nullptr) {
+  // Load observation covers every bound execution rank, including Decode.
+  // Prefill routing eligibility must not suppress the shared scheduler ledger.
+  if (state.dp_request_load != nullptr) {
     state.dp_request_load->track_waiting(request);
   }
 }
@@ -507,7 +509,9 @@ int32_t SchedulerPolicy::choose_prefill_dp_rank(
 
 void SchedulerPolicy::mark_dp_running(const std::shared_ptr<Request>& request,
                                       const SchedulerState& state) {
-  if (supports_load_aware_routing(state) && state.dp_request_load != nullptr) {
+  // Decode enters this policy after handoff with an already reserved rank.
+  // Recording that execution does not enable Prefill rank selection for it.
+  if (state.dp_request_load != nullptr) {
     state.dp_request_load->mark_running(request);
   }
 }
@@ -1629,6 +1633,11 @@ void log_pd_decode_preemption(Request& victim,
   LOG(WARNING) << out.str();
 }
 
+// Count saturated rounds, not requests. A queue head can span many rounds.
+// Per-request wait is recorded once by xllm_pd_request_queue_microseconds.
+DEFINE_COUNTER(pd_decode_sequence_budget_exhausted_rounds_total,
+               "PD Decode rounds with no sequence slots and queued work")
+
 // Measure queue age on the Decode clock before restoring deferred adapters.
 void observe_full_decode_round(const RequestPriorityQueue& queue,
                                const SchedulerState& state,
@@ -1673,6 +1682,7 @@ void log_decode_budget(const SchedulerState& state,
     return;
   }
   if (budget.remaining_seq_budget == 0) {
+    COUNTER_INC(pd_decode_sequence_budget_exhausted_rounds_total);
     observe_full_decode_round(queue, state, budget);
   }
   VLOG(1) << "event=pd_decode_budget_exhausted producer_id="
@@ -2584,7 +2594,8 @@ void SchedulerPolicy::report_metrics(const SchedulerState& state,
                                      size_t num_preempted_requests) {
   GAUGE_SET(num_running_requests, state.running_requests.size());
   GAUGE_SET(num_waiting_requests,
-            state.prefill_queue.size() + state.decode_restore_waiting.size());
+            state.prefill_queue.size() + state.decode_queue.size() +
+                state.decode_restore_waiting.size());
   GAUGE_SET(num_preempted_requests, num_preempted_requests);
   COUNTER_ADD(scheduler_preempted_requests_total, num_preempted_requests);
   GAUGE_SET(num_running_sequences, state.running_sequences.size());

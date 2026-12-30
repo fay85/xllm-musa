@@ -20,9 +20,11 @@ limitations under the License.
 
 namespace xllm {
 
-DisaggPDService::DisaggPDService(DisaggPDScheduler* scheduler, Engine* engine) {
+DisaggPDService::DisaggPDService(DisaggPDScheduler* scheduler,
+                                 Engine* engine,
+                                 RateLimiter* rate_limiter) {
   disagg_pd_service_impl_ =
-      std::make_unique<DisaggPDServiceImpl>(scheduler, engine);
+      std::make_unique<DisaggPDServiceImpl>(scheduler, engine, rate_limiter);
 }
 
 void DisaggPDService::ReleaseReservation(
@@ -74,6 +76,15 @@ void DisaggPDService::LinkInstance(
         brpc::ClosureGuard done_guard(done);
         response->set_ok(ok);
       });
+}
+
+void DisaggPDService::RetireLink(::google::protobuf::RpcController* controller,
+                                 const proto::InstanceClusterInfo* request,
+                                 proto::Status* response,
+                                 ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard done_guard(done);
+  response->set_ok(disagg_pd_service_impl_->retire_link(
+      *request, response->mutable_status_msg()));
 }
 
 void DisaggPDService::UnlinkInstance(

@@ -74,6 +74,51 @@ message ResumeResponse {
   string status = 1;  // "running" or "error: ..."
 }
 
+// Authenticated cleanup of one reservation after the peer is proven dead.
+message RetirePdReservationRequest {
+  string incarnation = 1;
+  string peer_uid = 2;
+  string peer_incarnation = 3;
+  string request_id = 4;
+  string reservation_id = 5;
+  string proof_id = 6;
+}
+
+// Coordinator -> Prefill. The ACK only confirms the targeted process.
+message ProbePdTransferRequest {
+  CompletionRequest completion = 1;
+  string prefill_incarnation = 2;
+  uint32 timeout_ms = 3;
+}
+
+message ProbePdTransferResponse {
+  string prefill_incarnation = 1;
+}
+
+message RetirePdProbeRequest {
+  string probe_id = 1;
+  string incarnation = 2;
+  // Requires a matching lifecycle MAC. Only a terminated Decode can
+  // substitute for a missing release response on this exact probe.
+  string terminated_decode_incarnation = 3;
+}
+
+message RetirePdProbeResponse {
+  bool retired = 1;
+}
+
+// Opens one server-to-Router stream of KVEventBatch messages. A zero
+// cursor requests the initial history. The cache epoch scopes every resume.
+message KVEventSubscription {
+  EngineStateSubscription scope = 1;
+  uint64 after_commit_version = 2;
+  uint64 cache_epoch = 3;
+}
+
+message KVEventSubscriptionReply {
+  bool accepted = 1;
+}
+
 service XllmAPIService {
   rpc AbortEmbeddingReceive(AbortEmbeddingReceiveRequest)
       returns (AbortEmbeddingReceiveResponse);
@@ -147,5 +192,12 @@ service XllmAPIService {
   rpc PauseHttp (HttpRequest) returns (HttpResponse);
   rpc Resume (ResumeRequest) returns (ResumeResponse);
   rpc ResumeHttp (HttpRequest) returns (HttpResponse);
+  rpc SubscribeKVEvents(KVEventSubscription) returns (KVEventSubscriptionReply);
   rpc GetKVCacheSnapshot (KVCacheSnapshotRequest) returns (KVCacheSnapshotPage);
-}; 
+  rpc RetirePdReservation(RetirePdReservationRequest)
+      returns (RetirePdProbeResponse);
+  rpc ProbePdTransfer(ProbePdTransferRequest) returns (ProbePdTransferResponse);
+  rpc RetirePdProbe(RetirePdProbeRequest) returns (RetirePdProbeResponse);
+  rpc WatchEngineState(EngineStateWatchRequest)
+      returns (EngineStateWatchResponse);
+};

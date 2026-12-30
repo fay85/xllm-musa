@@ -162,6 +162,8 @@ std::vector<JsonTool> handle_tools(
 
 void apply_routing(const proto::Routing& routing, RequestParams& params) {
   params.decode_address = routing.decode_name();
+  params.direct_admission = routing.direct_admission();
+  params.expected_decode_incarnation = routing.expected_decode_incarnation();
   if (routing.has_prefill_attempt_seq()) {
     params.prefill_attempt_seq = routing.prefill_attempt_seq();
   }

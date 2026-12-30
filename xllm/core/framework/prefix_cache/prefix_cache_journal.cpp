@@ -27,7 +27,7 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-// Floor for one drain. The effective capacity is max(this, resident_.size()).
+// Minimum capacity used to compute the queue high-water mark.
 constexpr size_t kDefaultDrainCapacity = 8192;
 
 // Steady occupancy is 60% of the queue. Each further 10% occupied, rounded
@@ -135,7 +135,8 @@ void PrefixCacheJournal::enqueue_event(PrefixCacheEventKind kind,
 }
 
 PrefixCacheEvents PrefixCacheJournal::get_prefixcache_events(
-    size_t max_events) {
+    size_t max_events,
+    size_t hard_limit) {
   PrefixCacheEvents result;
   if (max_events == 0) {
     return result;
@@ -148,7 +149,8 @@ PrefixCacheEvents PrefixCacheJournal::get_prefixcache_events(
   // from the events still waiting to be reported.
   const size_t pending = pending_events_.load(std::memory_order_acquire);
   const size_t capacity = std::max(kDefaultDrainCapacity, pending);
-  const size_t batch_size = drain_batch_size(pending, capacity, max_events);
+  const size_t batch_size =
+      std::min(hard_limit, drain_batch_size(pending, capacity, max_events));
   std::vector<PrefixCacheEvent> taken;
   taken.reserve(batch_size);
   while (taken.size() < batch_size) {
@@ -159,6 +161,7 @@ PrefixCacheEvents PrefixCacheJournal::get_prefixcache_events(
     taken.push_back(std::move(event));
   }
 
+  result.caught_up = taken.size() == pending;
   if (taken.empty()) {
     result.commit_version = commit_version_;
     return result;

@@ -28,11 +28,13 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "disagg_pd.pb.h"
@@ -41,18 +43,87 @@ limitations under the License.
 #include "framework/tokenizer/tokenizer.h"
 #include "runtime/xservice_client.h"
 #include "scheduler/continuous_scheduler.h"
+#include "scheduler/pd_probe_tracker.h"
+#include "scheduler/pd_release_ledger.h"
 #include "server/xllm_server_registry.h"
 #include "util/blockingconcurrentqueue.h"
 #include "util/threadpool.h"
 
 namespace xllm {
+namespace pd_dispatch {
+using RequestPtr = std::shared_ptr<Request>;
+// Returns true when |a| has lower scheduling priority than |b| (i.e. |a|
+// should be dispatched after |b|).  std::priority_queue is a max-heap, so the
+// comparator that returns true for "lower priority" places the highest-priority
+// request on top.  Ordering mirrors the original
+// wait_dequeue_timed(online) / try_dequeue(offline) loop:
+//   1. online requests always come before offline ones, and
+//   2. within each group the earliest created_time wins.
+struct RequestPriorityComparator {
+  bool operator()(const RequestPtr& a, const RequestPtr& b) const {
+    const bool a_online = !a->offline();
+    const bool b_online = !b->offline();
+    if (a_online != b_online) {
+      return !a_online;
+    }
+    return a->created_time() > b->created_time();
+  }
+};
 
+// Every entry path (including completed lookups) contributes its original
+// deadline. A stale lower bound after pop only triggers one early rebuild.
+class PendingQueue {
+ public:
+  void push(RequestPtr request) {
+    earliest_ =
+        std::min(earliest_, request->state().pd_decode_admission_deadline);
+    ready_.push(std::move(request));
+  }
+
+  bool empty() const { return ready_.empty(); }
+  const RequestPtr& top() const { return ready_.top(); }
+  void pop() { ready_.pop(); }
+
+  template <typename Discard>
+  void sweep(bool cancellation, const Discard& discard) {
+    if (!cancellation && RequestTiming::Clock::now() < earliest_) {
+      return;
+    }
+    PendingQueue live;
+    while (!empty()) {
+      auto request = top();
+      pop();
+      if (!discard(request)) {
+        live.push(std::move(request));
+      }
+    }
+    *this = std::move(live);
+  }
+
+ private:
+  RequestTiming::TimePoint earliest_ = RequestTiming::TimePoint::max();
+  std::priority_queue<RequestPtr,
+                      std::vector<RequestPtr>,
+                      RequestPriorityComparator>
+      ready_;
+};
+
+}  // namespace pd_dispatch
+
+// AddNewRequests uses 404 for a definitive temporary capacity refusal.
+inline constexpr int32_t kDecodeBusyStatusCode = 404;
 inline constexpr int32_t kDecodeAddNewPromptTooLongStatusCode = 413;
 // Both failures are permanent. Keep the existing constraint code on the wire.
 inline constexpr int32_t kDecodeConstraintRejectedStatusCode = 422;
+// The target changed before admission. No reservation was created.
+inline constexpr int32_t kDecodeIncarnationMismatchStatusCode = 409;
 inline constexpr int32_t kDecodeInvalidRequestStatusCode = 400;
 
 bool is_permanent_rejection(int32_t status_code);
+
+// After permanent rejections, a missing terminal status leaves retry with P.
+std::optional<Status> decode_refusal_status(int32_t code,
+                                            const RequestState& state);
 
 // Attempts taking at least one second use V1, subject to module verbosity.
 bool should_log_prefill_handoff(int32_t outcome_level, int64_t elapsed_us);
@@ -95,9 +166,12 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   ~DisaggPDScheduler() override;
 
-  uint32_t get_waiting_requests_num() const override {
-    return prefill_queue_->size() + pending_admission_requests();
-  };
+  bool retire_pd_reservation(const std::string& uid,
+                             const std::string& incarnation,
+                             const std::string& request,
+                             const std::string& reservation) override;
+  bool retire_pd_probe(const std::string& id,
+                       const std::string& terminated_decode = {}) override;
 
   void step(const absl::Duration& timeout) override;
 
@@ -120,7 +194,8 @@ class DisaggPDScheduler : public ContinuousScheduler {
   virtual bool decode_schedule(std::shared_ptr<Request>& request,
                                const std::string& prefill_instance_name,
                                const std::string& prefill_incarnation_id = {},
-                               int64_t prefill_registration_revision = 0);
+                               int64_t prefill_registration_revision = 0,
+                               bool* rejected_for_drain = nullptr);
   // decode-2: for decode receive first token from prefill
   virtual bool decode_recv_first_generation(
       const std::string& req_id,
@@ -157,7 +232,11 @@ class DisaggPDScheduler : public ContinuousScheduler {
   bool release_reservation(const std::string& req_id,
                            const std::string& reservation_id,
                            bool unsafe = false,
-                           bool* unsafe_leased = nullptr);
+                           bool* unsafe_leased = nullptr,
+                           bool* retirement_confirmed = nullptr,
+                           bool retain_proof = false);
+  void acknowledge_lease_proof(const std::string& request,
+                               const std::string& reservation);
 
   bool add_request(std::shared_ptr<Request>& request) override;
 
@@ -179,6 +258,10 @@ class DisaggPDScheduler : public ContinuousScheduler {
   void get_latency_metrics(std::vector<int64_t>& ttft,
                            std::vector<int64_t>& tbt) override;
 
+  // Called before stopping the scheduling loop and cleanup RPCs.
+  void withdraw_and_drain_links();
+  bool draining_requests() const { return link_shutdown_.load(); }
+
   // Concurrent identical RPCs share one physical handshake and result.
   void link_instance_async(const proto::InstanceClusterInfo& request,
                            std::function<void(bool)> complete);
@@ -192,6 +275,10 @@ class DisaggPDScheduler : public ContinuousScheduler {
                      const int32_t src_kv_split_size,
                      const std::string& prefill_incarnation_id = {},
                      int64_t prefill_registration_revision = 0);
+
+  // A graph change must never revoke the Prefill registration or its requests.
+  bool retire_link(const proto::InstanceClusterInfo& request,
+                   std::string* reason = nullptr);
 
   bool unlink_instance(const std::string& instance_name,
                        const std::vector<uint64_t>& cluster_ids,
@@ -225,6 +312,11 @@ class DisaggPDScheduler : public ContinuousScheduler {
   void prefill_send_first_generation_for_requests(
       std::vector<std::shared_ptr<Request>>& candidate_requests,
       bool require_committed_generation = false);
+  void send_prefill_first_generation(
+      const std::shared_ptr<Request>& request,
+      proto::EngineRequestTrace* prefill_trace,
+      RequestTiming::TimePoint queued_at,
+      RequestTiming::TimePoint response_ready_at);
   void wait_prefill_handoffs() override;
   void process_overlap_batch_result(
       std::span<const std::shared_ptr<Request>> dispatched_requests) override;
@@ -354,7 +446,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   // create rpc channel to remote instance,
   // we can get remote instance info from master service.
-  proto::DisaggPDService_Stub* create_rpc_channel(
+  std::shared_ptr<proto::DisaggPDService_Stub> create_rpc_channel(
       const std::string& instance_name,
       std::optional<RequestTiming::TimePoint> deadline = std::nullopt);
 
@@ -379,9 +471,9 @@ class DisaggPDScheduler : public ContinuousScheduler {
 
   // request_id -> brpc channel
   // brpc channel is connected to remote instance rpc server
-  std::unordered_map<std::string, proto::DisaggPDService_Stub*>
+  std::unordered_map<std::string, std::shared_ptr<proto::DisaggPDService_Stub>>
       req_to_channel_map_;
-  std::unordered_map<std::string, proto::DisaggPDService_Stub*>
+  std::unordered_map<std::string, std::shared_ptr<proto::DisaggPDService_Stub>>
       instance_channel_map_;
   std::mutex req_to_channel_map_mutex_;
   std::mutex instance_channel_map_mutex_;
@@ -396,9 +488,26 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::mutex offline_dispatch_waiters_mutex_;
   std::deque<std::shared_ptr<Request>> offline_dispatch_waiters_;
 
-  bool discard_cancelled_dispatch_waiter(
-      const std::shared_ptr<Request>& request);
-  void discard_cancelled_offline_dispatch_waiters();
+  // Retry order follows refusal time, not the original admission deadline.
+  // Sweep only when cancellation or the earliest deadline requires it.
+  void sweep_dispatch_retries(std::deque<std::shared_ptr<Request>>& retries,
+                              RequestTiming::TimePoint& earliest,
+                              bool cancellation);
+
+  // Preserve online priority and alternate equal-priority work once due.
+  static bool should_dispatch_retry(const Request* ready,
+                                    const Request& retry,
+                                    bool last_was_retry,
+                                    RequestTiming::TimePoint now);
+
+  // Only for a cancelled or already expired waiter owned by this thread.
+  void finish_dispatch_waiter(const std::shared_ptr<Request>& request,
+                              std::optional<int64_t> lookup_us = std::nullopt);
+  void sweep_offline_dispatch_waiters(bool cancellation);
+  // Protected by offline_dispatch_waiters_mutex_. A popped head may leave an
+  // earlier bound, which only causes an extra sweep.
+  RequestTiming::TimePoint offline_waiter_deadline_ =
+      RequestTiming::TimePoint::max();
   std::shared_ptr<Request> pop_offline_dispatch_waiter();
 
   // Independently consumed by the dispatch thread, not the batch scheduler.
@@ -426,6 +535,16 @@ class DisaggPDScheduler : public ContinuousScheduler {
   // Release retries must not delay FirstGeneration or local KV reclamation.
   // MUST stay single-threaded for the same FIFO fence reason (see
   // wait_prefill_handoffs).
+  // Declared before the pool so the last release can still decrement it.
+  void schedule_release(PdReleaseLedger::Entry entry);
+  void notify_reservation_released(const Request& request);
+  PdReleaseLedger release_ledger_;
+  void expire_pd_probes();
+  PdProbeTracker<Request> probe_tracker_;
+  // Only step() samples physical owners, including requests held by a lease.
+  PdProbeTracker<Request>::Counts probe_counts_;
+  uint64_t next_probe_check_ms_ = 0;
+  uint64_t next_release_sample_ms_ = 0;
   ThreadPool reservation_release_threadpool_{
       /*num_threads=*/1,
       /*cpu_binding=*/false,
@@ -445,7 +564,11 @@ class DisaggPDScheduler : public ContinuousScheduler {
     std::weak_ptr<Request> request;
     bool ready = false;
     bool cancel_requested = false;
+    std::string prefill;
   };
+  // Protected by received_request_map_mutex_ together with reservation
+  // insertion.
+  std::unordered_set<std::string> draining_prefills_;
   // Covers waiting, restoring and handed-off requests under the same lock as
   // received_request_map_. Taking a waiting request must preserve this entry:
   // ready stays false through restore/enqueue, then becomes true after enqueue.
@@ -469,7 +592,17 @@ class DisaggPDScheduler : public ContinuousScheduler {
   proto::CancelRequestResponse::Result cancel_prefill_attempt(
       const proto::CancelRequestRequest& cancellation);
   // A release can arrive before a timed-out AddNewRequests finishes on Decode.
-  std::unordered_map<std::string, absl::Time> cancelled_reservations_;
+  struct ReleaseReceipt {
+    absl::Time expires;
+    PdLeaseProof proof;
+  };
+  std::unordered_map<std::string, ReleaseReceipt> cancelled_reservations_;
+  // Each waiting reservation may need one retained proof on a failed PUSH.
+  // Backpressure new reservations before exhaustion. Never evict a lost ACK.
+  static constexpr size_t kMaxLeaseProofs = 65536;
+  // A lost proof ACK must remain visible to the metrics reader even after
+  // the reservation has left the waiting map.
+  std::atomic<size_t> unacknowledged_leases_{0};
   absl::Time next_cancellation_prune_ = absl::InfinitePast();
   struct KvUnsafeLease {
     std::shared_ptr<Request> request;
@@ -507,6 +640,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::vector<int64_t> recent_tbt_;
   std::mutex latency_metrics_mutex_;
 
+  using GraphVersion = std::pair<uint64_t, uint64_t>;
   struct LinkIdentity {
     std::vector<uint64_t> cluster_ids;
     std::vector<std::string> addrs;
@@ -515,18 +649,20 @@ class DisaggPDScheduler : public ContinuousScheduler {
     int32_t kv_split_size;
     std::string incarnation;
     int64_t revision;
+    GraphVersion graph{};
     // Updating an etcd revision alone does not change the physical session.
     bool same_session(const LinkIdentity& other) const {
       return cluster_ids == other.cluster_ids && addrs == other.addrs &&
              ports == other.ports && dp_size == other.dp_size &&
-             (kv_split_size > 0 ? kv_split_size : 1) ==
-                 (other.kv_split_size > 0 ? other.kv_split_size : 1) &&
+             kv_split_size == other.kv_split_size &&
              incarnation == other.incarnation;
     }
   };
   struct PeerLink {
     std::mutex mutex;
-    std::shared_ptr<const LinkIdentity> ready;
+    GraphVersion graph{};  // Persists after unlink to fence delayed opens.
+    // Transport topology retained until unlink, including partial opens.
+    std::shared_ptr<const LinkIdentity> session;
     // Protected by decode_availability_mutex_. Only an admitted session can
     // prove an unlink stale before we wait for the peer's transport lock.
     std::shared_ptr<const LinkIdentity> admitted;
@@ -546,6 +682,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
                  LinkIdentity identity,
                  std::optional<uint64_t> expected_epoch);
   // Caller holds peer.mutex across negotiation and the post-I/O identity check.
+  bool close_peer(const std::string& name, PeerLink& peer);
   bool negotiate_peer(const std::string& name,
                       const LinkIdentity& identity,
                       PeerLink& peer,
@@ -565,6 +702,9 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::once_flag link_workers_init_;
   std::unique_ptr<MPMCThreadPool> link_workers_;
   std::mutex decode_availability_mutex_;
+  // Gate both link handshakes and Decode reservations during withdrawal.
+  std::atomic_bool link_shutdown_{false};
+
   std::unordered_map<std::string, uint64_t> decode_link_epochs_;
   std::unordered_set<std::string> unlinked_instances_;
   std::unordered_map<std::string, size_t> pending_unlinks_;
@@ -572,6 +712,7 @@ class DisaggPDScheduler : public ContinuousScheduler {
   std::string server_name_;
 
  private:
+  void drain_admitted_requests();
   void retire_finished_prefill_requests(
       std::vector<std::shared_ptr<Request>>& completed_batch_requests,
       std::span<const std::shared_ptr<Request>> in_flight_requests = {});
