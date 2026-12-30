@@ -27,6 +27,22 @@ from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
 
 @dataclass(frozen=True, slots=True)
+class FusedGdnUpdate:
+    src_read: torch.Tensor
+    src_write: torch.Tensor
+    src_accepted: torch.Tensor
+    query_width: int
+    dst_read: torch.Tensor | None
+    dst_write: torch.Tensor
+    dst_has_init: torch.Tensor
+    dst_ckpt_read: torch.Tensor
+    dst_conv_i64: torch.Tensor
+    dst_conv_acc_i64: torch.Tensor
+    dst_conv_i32: torch.Tensor | None
+    dst_ckpt_write: torch.Tensor | None
+
+
+@dataclass(frozen=True, slots=True)
 class GdnStateCache:
     conv_state: torch.Tensor
     ssm_state: torch.Tensor
@@ -410,6 +426,63 @@ class GdnMetadataBuilder:
             torch.zeros(rows, dtype=torch.bool, device=device),
             torch.arange(rows + 1, dtype=torch.int32, device=device),
             False,
+        )
+
+    def prepare_fused_update(
+        self,
+        persistent_metadata: object,
+        input_batch: InputBatch,
+        metadata: object | None,
+        device: torch.device,
+    ) -> FusedGdnUpdate | None:
+        if (
+            not isinstance(persistent_metadata, GdnSpecVerifyMetadata)
+            or not isinstance(metadata, AttentionMetadataView)
+            or not metadata.is_spec_verify
+            or not self._caches
+        ):
+            return None
+        gdn_read, gdn_write = _state_indices(metadata)
+        gdn_acc = metadata.num_accepted_tokens
+        if gdn_read is None or gdn_write is None or gdn_acc is None:
+            return None
+        requests = input_batch.num_reqs
+        capacity = persistent_metadata.read_state_indices.numel()
+        if requests <= 0 or requests > capacity:
+            return None
+        if (
+            gdn_read.device != device
+            or gdn_write.device != device
+            or gdn_acc.device != device
+            or gdn_read.dtype != torch.int32
+            or gdn_write.dtype != torch.int32
+            or gdn_acc.dtype != torch.int32
+            or not gdn_read.is_contiguous()
+            or not gdn_write.is_contiguous()
+            or not gdn_acc.is_contiguous()
+            or gdn_read.shape != (requests,)
+            or gdn_write.shape != (requests,)
+            or gdn_acc.shape != (requests,)
+        ):
+            return None
+        shared_rw = same_state_indices(persistent_metadata.read_state_indices, persistent_metadata.write_state_indices)
+        if shared_rw and not same_state_indices(gdn_read, gdn_write):
+            return None
+        if (shared_rw or persistent_metadata.allow_inplace_verify) and not verify_slots_are_conflict_free(metadata):
+            return None
+        return FusedGdnUpdate(
+            src_read=gdn_read,
+            src_write=gdn_write,
+            src_accepted=gdn_acc,
+            query_width=persistent_metadata.query_width,
+            dst_read=None if shared_rw else persistent_metadata.read_state_indices,
+            dst_write=persistent_metadata.write_state_indices,
+            dst_has_init=persistent_metadata.has_initial_state,
+            dst_ckpt_read=persistent_metadata.checkpoint_read_indices,
+            dst_conv_i64=persistent_metadata.conv_state_indices,
+            dst_conv_acc_i64=persistent_metadata.conv_num_accepted_tokens,
+            dst_conv_i32=persistent_metadata.conv_state_indices_i32,
+            dst_ckpt_write=persistent_metadata.checkpoint_write_indices,
         )
 
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:

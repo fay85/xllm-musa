@@ -1361,7 +1361,13 @@ class Qwen3_5ForCausalLM(PyModelBase):
             hidden, auxiliary = result
         if hidden is not None and self.lm_head is not None and (self.cfg.tp_size == 1 or 0 < hidden.shape[0] <= 256):
             meta = get_execution_context(PagedAttentionMetadata)
-            if meta is not None and meta.is_graph and not meta.is_prefill and meta.max_query_len > 1:
+            if (
+                meta is not None
+                and meta.is_graph
+                and not meta.is_prefill
+                and meta.max_query_len > 1
+                and meta.precompute_verify_greedy
+            ):
                 greedy_tokens = self.tp_greedy_tokens(hidden)
                 return V2ModelOutput(
                     hidden_states=hidden,
@@ -1369,6 +1375,28 @@ class Qwen3_5ForCausalLM(PyModelBase):
                     precomputed_greedy_tokens=greedy_tokens,
                 )
         return result
+
+    def _should_precompute_verify_greedy(self, inputs: ModelInput) -> bool:
+        metadata = inputs.metadata
+        rows = inputs.input_batch.num_tokens_after_padding
+        return (
+            self.lm_head is not None
+            and (self.cfg.tp_size == 1 or 0 < rows <= 256)
+            and isinstance(metadata, AttentionMetadataView)
+            and metadata.is_spec_verify
+            and bool(metadata.precompute_verify_greedy)
+        )
+
+    def graph_variant(self, inputs: ModelInput) -> int:
+        return int(self._should_precompute_verify_greedy(inputs))
+
+    def prepare_graph_inputs(
+        self, tokens: torch.Tensor, contexts: dict[type[object], object], variant: int | None
+    ) -> None:
+        del tokens
+        pa_ctx = contexts.get(PagedAttentionMetadata)
+        if isinstance(pa_ctx, PagedAttentionMetadata):
+            pa_ctx.precompute_verify_greedy = bool(variant)
 
     def select_hidden_rows(self, hidden: torch.Tensor, selected_idxes: torch.Tensor) -> torch.Tensor:
         pop_selection = getattr(self.model, "pop_last_pcp_selection", None)

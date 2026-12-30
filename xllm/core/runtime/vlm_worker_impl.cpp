@@ -588,6 +588,52 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     input.input_params.multimodal.encoder_embedding_dim =
         embedding_dim(context_.get_model_args()).value_or(0);
   }
+  const auto can_use_precomputed_verify_greedy =
+      [&](const torch::Tensor& selected_idxes, int64_t num_rows) -> bool {
+#if defined(USE_MUSA)
+    const auto& sp = input.sampling_params;
+    if (!Platform::is_musa() || is_spec_draft_ ||
+        !input.input_params.has_verification_queries() ||
+        sp.sampling_mode != SamplingMode::GREEDY || sp.logprobs ||
+        sp.use_beam_search || sp.is_embeddings ||
+        sp.frequency_penalties.defined() || sp.presence_penalties.defined() ||
+        sp.repetition_penalties.defined() || sp.filter_mask.defined() ||
+        sp.filter_bitmask.defined() || !selected_idxes.defined() ||
+        selected_idxes.numel() <= 0 || selected_idxes.numel() != num_rows) {
+      return false;
+    }
+    const bool sample_idxes_ok =
+        !sp.sample_idxes.defined() ||
+        sp.sample_idxes.numel() == selected_idxes.numel();
+    if (!input.skip_sampling_for_logits_only) {
+      return sample_idxes_ok;
+    }
+    return options_.enable_speculative_decode() &&
+           !sp.logprob_token_ids.defined() && sp.sample_idxes.defined() &&
+           sp.sample_idxes.numel() == selected_idxes.numel() &&
+           input.json_object_states.empty() &&
+           options_.synthetic_acceptance_rates().empty();
+#else
+    (void)selected_idxes;
+    (void)num_rows;
+    return false;
+#endif
+  };
+#if defined(USE_MUSA)
+  input.input_params.meta.precompute_verify_greedy = false;
+  if (input.sampling_params.selected_token_idxes.defined() &&
+      input.token_ids.defined() && input.token_ids.dim() >= 1) {
+    const int64_t num_rows = input.token_ids.size(0);
+    const torch::Tensor pre_idxes = choose_lm_head_selected_token_idxes(
+        input.sampling_params.selected_token_idxes,
+        input.input_params,
+        context_.get_parallel_args(),
+        num_rows,
+        input.token_ids.device());
+    input.input_params.meta.precompute_verify_greedy =
+        can_use_precomputed_verify_greedy(pre_idxes, num_rows);
+  }
+#endif
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, input.input_params);
   const auto image_encode_stats =
@@ -693,11 +739,15 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         !sampling_params.frequency_penalties.defined() &&
         !sampling_params.presence_penalties.defined() &&
         !sampling_params.repetition_penalties.defined();
+    const bool precomputed_greedy_ready =
+        model_output.precomputed_greedy_tokens.defined() &&
+        is_verify_or_decode_step && has_aux_hidden_states &&
+        lm_head_selected_token_idxes.numel() ==
+            model_output.precomputed_greedy_tokens.size(0) &&
+        can_use_precomputed_verify_greedy(lm_head_selected_token_idxes,
+                                          model_output.hidden_states.size(0));
     if (can_zero_ag_greedy) {
-      if (model_output.precomputed_greedy_tokens.defined() &&
-          is_verify_or_decode_step && has_aux_hidden_states &&
-          lm_head_selected_token_idxes.numel() ==
-              model_output.precomputed_greedy_tokens.size(0)) {
+      if (precomputed_greedy_ready) {
         fast_greedy_next_tokens = model_output.precomputed_greedy_tokens;
       } else {
         fast_greedy_next_tokens =
@@ -709,27 +759,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       if ((Platform::is_npu() || Platform::is_musa()) &&
           options_.enable_speculative_decode()) {
 #if defined(USE_MUSA)
-        if (model_output.precomputed_greedy_tokens.defined() &&
-            is_verify_or_decode_step && has_aux_hidden_states &&
-            input.skip_sampling_for_logits_only &&
-            input.input_params.has_verification_queries() &&
-            sampling_params.sampling_mode == SamplingMode::GREEDY &&
-            !sampling_params.logprobs && !sampling_params.use_beam_search &&
-            !sampling_params.is_embeddings &&
-            !sampling_params.logprob_token_ids.defined() &&
-            !sampling_params.frequency_penalties.defined() &&
-            !sampling_params.presence_penalties.defined() &&
-            !sampling_params.repetition_penalties.defined() &&
-            !sampling_params.filter_mask.defined() &&
-            !sampling_params.filter_bitmask.defined() &&
-            sampling_params.sample_idxes.defined() &&
-            lm_head_selected_token_idxes.numel() > 0 &&
-            lm_head_selected_token_idxes.numel() ==
-                sampling_params.sample_idxes.numel() &&
-            lm_head_selected_token_idxes.numel() ==
-                model_output.precomputed_greedy_tokens.size(0) &&
-            input.json_object_states.empty() &&
-            options_.synthetic_acceptance_rates().empty()) {
+        if (precomputed_greedy_ready) {
           fast_greedy_next_tokens = model_output.precomputed_greedy_tokens;
         }
 #endif

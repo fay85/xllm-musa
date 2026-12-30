@@ -21,34 +21,91 @@ limitations under the License.
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <vector>
+
+#if defined(USE_MUSA)
+#include <c10/core/Event.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
+#endif
 
 #include "util/tensor_helper.h"
 
 // Generic MUSA hardware optimization for small H2D transfers (applies to all
 // MUSA models, including Qwen and DeepSeek-V4.1).
 //
-// Each helper uses a thread-local 8-slot pinned host ring to coalesce small
-// payloads and avoid per-step pinned allocation overhead. Callers must ensure
-// the thread does not have more than 8 unconsumed async H2D copies in flight
-// on the current stream from the same thread.
+// Each helper uses a thread-local 8-slot pinned host ring guarded by per-slot
+// completion events. A slot is reused only after its recorded DMA completion
+// event reports complete (safe across streams on the same thread). If all 8
+// slots are still in flight, staging falls back to a standalone pinned buffer
+// so active H2D transfers are never overwritten.
 namespace xllm::musa_pinned_staging {
 
 #if defined(USE_MUSA)
-struct Int32PairPinRing final {
-  torch::Tensor slots[8];
-  uint32_t seq = 0;
+template <size_t kSlots>
+struct PinSlot final {
+  torch::Tensor buf;
+  std::optional<c10::Event> dma_done;
+  bool in_flight = false;
 };
 
-struct Int32VecPinRing final {
-  torch::Tensor slots[8];
-  uint32_t seq = 0;
+template <size_t kSlots>
+struct PinRing final {
+  std::array<PinSlot<kSlots>, kSlots> slots;
+  size_t next = 0;
 };
 
-struct AttentionHostPinRing final {
-  torch::Tensor slots[8];
-  uint32_t seq = 0;
-};
+template <size_t kSlots>
+inline void acquire_pin_slot(PinRing<kSlots>& ring,
+                             int64_t slot_capacity_bytes,
+                             int64_t needed_bytes,
+                             torch::Tensor& pin_out,
+                             int& slot_idx_out) {
+  for (size_t attempt = 0; attempt < kSlots; ++attempt) {
+    const size_t idx = (ring.next + attempt) % kSlots;
+    auto& slot = ring.slots[idx];
+    if (!slot.in_flight || !slot.dma_done.has_value() ||
+        slot.dma_done->query()) {
+      slot.in_flight = false;
+      ring.next = (idx + 1) % kSlots;
+      if (!slot.buf.defined() || slot.buf.numel() < slot_capacity_bytes) {
+        slot.buf = torch::empty({slot_capacity_bytes},
+                                torch::TensorOptions()
+                                    .dtype(torch::kUInt8)
+                                    .device(torch::kCPU)
+                                    .pinned_memory(true));
+      }
+      pin_out = slot.buf;
+      slot_idx_out = static_cast<int>(idx);
+      return;
+    }
+  }
+  // All ring slots still have in-flight DMA; allocate a standalone pinned
+  // buffer whose lifetime is managed by CachingHostAllocator.
+  pin_out = torch::empty({needed_bytes},
+                         torch::TensorOptions()
+                             .dtype(torch::kUInt8)
+                             .device(torch::kCPU)
+                             .pinned_memory(true));
+  slot_idx_out = -1;
+}
+
+template <size_t kSlots>
+inline void mark_pin_slot_in_flight(PinRing<kSlots>& ring,
+                                    int slot_idx,
+                                    const c10::Device& device) {
+  if (slot_idx < 0) {
+    return;
+  }
+  auto& slot = ring.slots[static_cast<size_t>(slot_idx)];
+  if (!slot.dma_done.has_value()) {
+    slot.dma_done.emplace(c10::DeviceType::PrivateUse1);
+  }
+  const auto* impl =
+      c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1);
+  slot.dma_done->record(impl->getStream(device));
+  slot.in_flight = true;
+}
 #endif
 
 inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
@@ -77,15 +134,14 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
   if (total_bytes > kMaxPackedBytes) {
     return false;
   }
-  static thread_local Int32PairPinRing ring;
-  torch::Tensor& pin = ring.slots[(ring.seq++) & 7u];
-  if (!pin.defined()) {
-    pin = torch::empty({static_cast<int64_t>(kMaxPackedBytes)},
-                       torch::TensorOptions()
-                           .dtype(torch::kUInt8)
-                           .device(torch::kCPU)
-                           .pinned_memory(true));
-  }
+  static thread_local PinRing<8> ring;
+  torch::Tensor pin;
+  int slot_idx = -1;
+  acquire_pin_slot(ring,
+                   static_cast<int64_t>(kMaxPackedBytes),
+                   static_cast<int64_t>(total_bytes),
+                   pin,
+                   slot_idx);
   uint8_t* host_base = pin.data_ptr<uint8_t>();
   std::memcpy(host_base, first.data(), first_bytes);
   if (second_offset > first_bytes) {
@@ -101,6 +157,7 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
   }
   first_host_out = make_cpu_tensor(first);
   second_host_out = make_cpu_tensor(second);
+  const torch::Device target_device = first_device_inout.device();
   const torch::TensorOptions byte_opts =
       first_device_inout.options().dtype(torch::kUInt8);
   torch::Tensor packed =
@@ -108,6 +165,7 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
                  /*start=*/0,
                  /*length=*/static_cast<int64_t>(total_bytes))
           .to(byte_opts, /*non_blocking=*/true);
+  mark_pin_slot_in_flight(ring, slot_idx, target_device);
   const uint8_t* dev_base = packed.data_ptr<uint8_t>();
   first_device_inout = get_tensor_from_blob(
       {static_cast<int64_t>(first.size())}, torch::kInt, dev_base, packed);
@@ -141,24 +199,20 @@ inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
   if (dtype != torch::kLong) {
     return false;
   }
-  static thread_local Int32VecPinRing ring;
-  torch::Tensor& pin = ring.slots[(ring.seq++) & 7u];
   const int64_t max_bytes =
       static_cast<int64_t>(kMaxElements * sizeof(int64_t));
-  if (!pin.defined()) {
-    pin = torch::empty({max_bytes},
-                       torch::TensorOptions()
-                           .dtype(torch::kUInt8)
-                           .device(torch::kCPU)
-                           .pinned_memory(true));
-  }
   const int64_t count = static_cast<int64_t>(values.size());
   const int64_t bytes = count * static_cast<int64_t>(sizeof(int64_t));
+  static thread_local PinRing<8> ring;
+  torch::Tensor pin;
+  int slot_idx = -1;
+  acquire_pin_slot(ring, max_bytes, bytes, pin, slot_idx);
   std::memcpy(
       pin.data_ptr<uint8_t>(), values.data(), static_cast<size_t>(bytes));
   torch::Tensor dev_bytes =
       pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
           .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
+  mark_pin_slot_in_flight(ring, slot_idx, options.device());
   device_out = get_tensor_from_blob(
       {count}, torch::kLong, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
   return true;
@@ -184,36 +238,33 @@ inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
   if (!is_i64 && dtype != torch::kInt) {
     return false;
   }
-  static thread_local Int32VecPinRing ring;
-  torch::Tensor& pin = ring.slots[(ring.seq++) & 7u];
   const int64_t max_bytes =
       static_cast<int64_t>(kMaxElements * sizeof(int64_t));
-  if (!pin.defined()) {
-    pin = torch::empty({max_bytes},
-                       torch::TensorOptions()
-                           .dtype(torch::kUInt8)
-                           .device(torch::kCPU)
-                           .pinned_memory(true));
-  }
   const int64_t count = static_cast<int64_t>(values.size());
+  const int64_t bytes =
+      count * static_cast<int64_t>(is_i64 ? sizeof(int64_t) : sizeof(int32_t));
+  static thread_local PinRing<8> ring;
+  torch::Tensor pin;
+  int slot_idx = -1;
+  acquire_pin_slot(ring, max_bytes, bytes, pin, slot_idx);
   uint8_t* host_base = pin.data_ptr<uint8_t>();
   if (is_i64) {
     int64_t* dst = reinterpret_cast<int64_t*>(host_base);
     for (size_t i = 0; i < values.size(); ++i) {
       dst[i] = static_cast<int64_t>(values[i]);
     }
-    const int64_t bytes = count * static_cast<int64_t>(sizeof(int64_t));
     torch::Tensor dev_bytes =
         pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
             .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
+    mark_pin_slot_in_flight(ring, slot_idx, options.device());
     device_out = get_tensor_from_blob(
         {count}, torch::kLong, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
   } else {
-    const int64_t bytes = count * static_cast<int64_t>(sizeof(int32_t));
     std::memcpy(host_base, values.data(), static_cast<size_t>(bytes));
     torch::Tensor dev_bytes =
         pin.narrow(/*dim=*/0, /*start=*/0, /*length=*/bytes)
             .to(options.dtype(torch::kUInt8), /*non_blocking=*/true);
+    mark_pin_slot_in_flight(ring, slot_idx, options.device());
     device_out = get_tensor_from_blob(
         {count}, torch::kInt, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
   }
@@ -246,15 +297,11 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
     }
   }
   detach_if_shared();
-  static thread_local AttentionHostPinRing pin_ring;
-  torch::Tensor& pin = pin_ring.slots[(pin_ring.seq++) & 7u];
-  if (!pin.defined()) {
-    pin = torch::empty({65536},
-                       torch::TensorOptions()
-                           .dtype(torch::kUInt8)
-                           .device(torch::kCPU)
-                           .pinned_memory(true));
-  }
+  static thread_local PinRing<8> pin_ring;
+  torch::Tensor pin;
+  int slot_idx = -1;
+  acquire_pin_slot(
+      pin_ring, 65536, static_cast<int64_t>(total_bytes), pin, slot_idx);
   if (!attention_device_buffer.defined() ||
       attention_device_buffer.device() != target_device ||
       attention_buffer_capacity < total_bytes) {
@@ -288,6 +335,7 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
                         /*start=*/0,
                         /*length=*/static_cast<int64_t>(total_bytes)),
              /*non_blocking=*/true);
+  mark_pin_slot_in_flight(pin_ring, slot_idx, target_device);
   const char* device_base =
       static_cast<const char*>(attention_device_buffer.data_ptr());
   for (const auto& entry : entries) {

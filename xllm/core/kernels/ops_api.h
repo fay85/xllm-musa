@@ -319,4 +319,8 @@ void causal_conv1d_out(const torch::Tensor& output,
                        int64_t pad_slot_id,
                        int64_t run_mode);
 
+bool gather_rows_by_ptr(const torch::Tensor& row_ptrs,
+                        torch::Tensor& out,
+                        int64_t row_bytes);
+
 }  // namespace xllm::kernel

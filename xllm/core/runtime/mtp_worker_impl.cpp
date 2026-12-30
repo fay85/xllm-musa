@@ -44,12 +44,11 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #if defined(USE_MUSA)
-#include <ATen/core/dispatch/Dispatcher.h>
-
 #include <map>
 #include <tuple>
 
 #include "core/framework/model/musa_pinned_staging.h"
+#include "core/kernels/ops_api.h"
 #endif
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
@@ -2604,15 +2603,13 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
       const auto ptr_opts = torch::dtype(torch::kInt64).device(device_);
       if (musa_pinned_staging::try_stage_int64_vector(
               gather_row_ptrs, ptr_opts, row_ptrs_dev)) {
-        static auto gather_op =
-            c10::Dispatcher::singleton()
-                .findSchemaOrThrow("xllm_ops::musa_gather_rows_by_ptr", "")
-                .typed<void(const torch::Tensor&, torch::Tensor&, int64_t)>();
         torch::Tensor out = torch::empty({num_query_tokens, gather_hidden},
                                          placeholder.options());
-        gather_op.call(row_ptrs_dev, out, gather_row_bytes);
-        input_params.embedding.input_embedding = std::move(out);
-        gathered_fused = true;
+        if (xllm::kernel::gather_rows_by_ptr(
+                row_ptrs_dev, out, gather_row_bytes)) {
+          input_params.embedding.input_embedding = std::move(out);
+          gathered_fused = true;
+        }
       }
     }
 #endif

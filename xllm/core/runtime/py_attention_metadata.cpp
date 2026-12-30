@@ -203,6 +203,8 @@ void register_attention_metadata_views(py::module_& module) {
                              &PyAttentionMetadataView::uses_windowed_kv_cache)
       .def_property_readonly("is_graph_warmup",
                              &PyAttentionMetadataView::is_graph_warmup)
+      .def_property_readonly("precompute_verify_greedy",
+                             &PyAttentionMetadataView::precompute_verify_greedy)
       .def_property_readonly(/*name=*/"num_speculative_tokens",
                              &PyAttentionMetadataView::num_speculative_tokens)
       .def_property_readonly("is_dummy", &PyAttentionMetadataView::is_dummy);
@@ -270,6 +272,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   dsv41_cache_only_prefill_ = params.dsv41_cache_only_prefill;
   dsv41_fused_linear_draft_ = params.dsv41_fused_linear_draft;
   is_graph_warmup_ = params.meta.is_graph_warmup;
+  precompute_verify_greedy_ = params.meta.precompute_verify_greedy;
   if (params.has_verification_queries()) {
     spec_verify_request_ids_ = params.embedding.request_ids;
   }
@@ -749,6 +752,10 @@ bool PyAttentionMetadataView::uses_windowed_kv_cache() const {
 
 bool PyAttentionMetadataView::is_graph_warmup() const {
   return is_graph_warmup_;
+}
+
+bool PyAttentionMetadataView::precompute_verify_greedy() const {
+  return precompute_verify_greedy_;
 }
 
 bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }

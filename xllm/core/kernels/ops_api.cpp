@@ -2417,4 +2417,18 @@ void causal_conv1d_out(const torch::Tensor& output,
   NOT_IMPLEMENTED();
 #endif
 }
+bool gather_rows_by_ptr(const torch::Tensor& row_ptrs,
+                        torch::Tensor& out,
+                        int64_t row_bytes) {
+#if defined(USE_MUSA)
+  musa::musa_gather_rows_by_ptr(row_ptrs, out, row_bytes);
+  return true;
+#else
+  (void)row_ptrs;
+  (void)out;
+  (void)row_bytes;
+  return false;
+#endif
+}
+
 }  // namespace xllm::kernel

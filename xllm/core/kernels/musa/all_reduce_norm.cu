@@ -27,18 +27,12 @@ limitations under the License.
 
 #include "core/kernels/musa/all_reduce_common.cuh"
 #include "core/kernels/musa/all_reduce_norm.h"
+#include "core/kernels/musa/musa_device_error.cuh"
 #include "core/kernels/musa/norm_utils.cuh"
 
 namespace xllm::kernel::musa {
 using namespace tp_detail;
 namespace {
-
-// On MP31 mcc, __trap() inflates localSizeBytes to 16 KiB/thread, causing
-// musaGraphInstantiate to allocate ~1 MiB * blockDim per graph executable.
-// A volatile null store triggers musaErrorIllegalAddress (700) with 0B stack.
-__device__ __forceinline__ void musa_device_trap() {
-  *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(0)) = 0;
-}
 
 struct alignas(8) Fp8Packet final {
   __mt_fp8_e4m3 values[kPack];
@@ -1103,7 +1097,8 @@ __global__ void __launch_bounds__(256)
   for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
     const int64_t tok = static_cast<int64_t>(ids[r]);
     if (tok < 0 || tok >= vocab_size) {
-      musa_device_trap();
+      musa_report_device_error();
+      continue;
     }
     const uint4* w_row = weight + tok * local_vecs;
     for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {
@@ -1154,7 +1149,8 @@ __global__ void __launch_bounds__(1024, 1)
   for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
     const int64_t tok = static_cast<int64_t>(ids[r]);
     if (tok < 0 || tok >= vocab_size) {
-      musa_device_trap();
+      musa_report_device_error();
+      continue;
     }
     const uint4* w_row = weight + tok * local_vecs;
     for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {
@@ -1232,7 +1228,8 @@ __global__ void __launch_bounds__(1024, 1)
   for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
     const int64_t tok = static_cast<int64_t>(ids[r]);
     if (tok < 0 || tok >= vocab_size) {
-      musa_device_trap();
+      musa_report_device_error();
+      continue;
     }
     const uint4* w_row = weight + tok * local_vecs;
     for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {

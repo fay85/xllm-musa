@@ -34,5 +34,7 @@ void register_collectives_musa(torch::Library& m);
 void register_collectives_composite(torch::Library& m);
 void register_gemm_schemas(torch::Library& m);
 void register_gemm_musa(torch::Library& m);
+void register_runtime_schemas(torch::Library& m);
+void register_runtime_musa(torch::Library& m);
 
 }  // namespace xllm

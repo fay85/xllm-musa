@@ -536,6 +536,7 @@ struct BatchInputMeta {
   // dispatch even when a Worker persists across a Master restart.
   uint64_t batch_log_producer_id = 0;
   bool is_graph_warmup = false;
+  mutable bool precompute_verify_greedy = false;
   int32_t num_speculative_tokens = 0;
   // Local MTP scheduling metadata; Python owns the cross-step top-k state.
   int32_t mtp_draft_step = 0;

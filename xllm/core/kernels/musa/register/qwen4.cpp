@@ -237,26 +237,6 @@ void register_qwen4_def(torch::Library& registry) {
       "qwen4_update_mtp_draft_step_lengths(Tensor kv_seq_lens, "
       "Tensor selected_rows, Tensor(a!) dst_step_lengths) -> ()");
   registry.def(
-      "musa_update_decode_graph_metadata("
-      "Tensor src_input_ids, Tensor src_positions, Tensor src_block_table, "
-      "Tensor src_slot_mapping, Tensor src_kv_seq_lens, "
-      "Tensor(a!) dst_input_ids, Tensor(b!) dst_positions, "
-      "Tensor(c!) dst_block_table, Tensor(d!) dst_slot_mapping, "
-      "Tensor(e!) dst_kv_seq_lens, int query_width, "
-      "bool clear_block_table_tail, "
-      "Tensor? src_selected_rows=None, Tensor(f!)? dst_selected_rows=None, "
-      "Tensor? src_gdn_read=None, Tensor? src_gdn_write=None, "
-      "Tensor? src_gdn_accepted=None, int gdn_width=0, "
-      "Tensor(g!)? dst_gdn_read=None, Tensor(h!)? dst_gdn_write=None, "
-      "Tensor(i!)? dst_gdn_has_init=None, Tensor(j!)? dst_gdn_ckpt_read=None, "
-      "Tensor(k!)? dst_gdn_conv_i64=None, "
-      "Tensor(l!)? dst_gdn_conv_acc_i64=None, "
-      "Tensor(m!)? dst_gdn_conv_i32=None, "
-      "Tensor(n!)? dst_gdn_ckpt_write=None) -> ()");
-  registry.def(
-      "musa_gather_rows_by_ptr(Tensor row_ptrs, Tensor(a!) out, "
-      "int row_bytes) -> ()");
-  registry.def(
       "gdn_publish_verify_checkpoints(Tensor intermediate, "
       "Tensor(a!) state, Tensor write_indices) -> ()");
   registry.def(
@@ -339,9 +319,6 @@ void register_qwen4_impl(torch::Library& registry) {
                 TORCH_FN(qwen4_update_paged_decode_metadata));
   registry.impl("qwen4_update_mtp_draft_step_lengths",
                 TORCH_FN(qwen4_update_mtp_draft_step_lengths));
-  registry.impl("musa_update_decode_graph_metadata",
-                TORCH_FN(musa_update_decode_graph_metadata));
-  registry.impl("musa_gather_rows_by_ptr", TORCH_FN(musa_gather_rows_by_ptr));
   registry.impl("gdn_publish_verify_checkpoints",
                 TORCH_FN(gdn_publish_verify_checkpoints));
   registry.impl("gdn_update_verify_metadata",

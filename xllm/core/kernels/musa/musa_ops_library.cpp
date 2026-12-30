@@ -49,6 +49,7 @@ TORCH_LIBRARY(xllm_ops, m) {
   xllm::register_normalization_schemas(m);
   xllm::register_collectives_schemas(m);
   xllm::register_gemm_schemas(m);
+  xllm::register_runtime_schemas(m);
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
@@ -63,6 +64,7 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   xllm::register_normalization_musa(m);
   xllm::register_collectives_musa(m);
   xllm::register_gemm_musa(m);
+  xllm::register_runtime_musa(m);
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, CPU, m) {
