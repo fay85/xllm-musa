@@ -99,6 +99,168 @@ __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
   }
 }
 
+// Posted-write 1-stage Push-CCL AllReduce (8 ranks, 1 barrier, 4-slot upper
+// half of registered_base). Eliminates remote P2P reads and cudaMemcpyAsync;
+// canonical r=0..7 FP32 accumulation guarantees cross-rank bitwise equality
+// and MUSA Graph safety.
+template <typename T, int32_t BlockThreads>
+__global__ void __launch_bounds__(BlockThreads)
+    dsv41_push1s_ar8_kernel(const RankData* __restrict__ _dp,
+                            RankSignals sg,
+                            Signal* self_sg,
+                            const T* __restrict__ raw_input,
+                            T* __restrict__ result,
+                            int32_t rank,
+                            int32_t num_vecs,
+                            size_t base_slot_bytes,
+                            size_t slot_stride_bytes,
+                            uint32_t slot_id) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  const RankData dp = *_dp;
+  const size_t byte_off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  const int32_t tid =
+      static_cast<int32_t>(blockIdx.x) * BlockThreads +
+      static_cast<int32_t>(threadIdx.x);
+  const int32_t stride = static_cast<int32_t>(gridDim.x) * BlockThreads;
+  const int32_t p_rot = static_cast<int32_t>(blockIdx.x) % 7;
+  const P* raw_p = reinterpret_cast<const P*>(raw_input);
+  P* out_p = reinterpret_cast<P*>(result);
+
+  for (int32_t i = tid; i < num_vecs; i += stride) {
+    const P sv = raw_p[i];
+#pragma unroll
+    for (int32_t p = 0; p < 7; ++p) {
+      const int32_t peer = (rank + 1 + ((p + p_rot) % 7)) & 7;
+      P* dst = reinterpret_cast<P*>(
+                   reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[peer])) +
+                   byte_off) +
+               static_cast<size_t>(rank) * static_cast<size_t>(num_vecs);
+      st_vec128_wt(dst + i, sv);
+    }
+  }
+  w9g_barrier_f1(sg, self_sg, rank);
+
+  const P* self_base = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[rank]) + byte_off);
+  for (int32_t i = tid; i < num_vecs; i += stride) {
+    const P sv = raw_p[i];
+    A acc;
+#pragma unroll
+    for (int32_t k = 0; k < P::size; ++k) {
+      acc.data[k] = 0.0f;
+    }
+#pragma unroll
+    for (int32_t r = 0; r < 8; ++r) {
+      const P v =
+          (r == rank)
+              ? sv
+              : ld_vec128_cv(self_base +
+                             static_cast<size_t>(r) *
+                                 static_cast<size_t>(num_vecs) +
+                             i);
+      packed_assign_add(acc, upcast(v));
+    }
+    out_p[i] = downcast<P>(acc);
+  }
+}
+
+// Posted-write 2-stage Push-CCL AllReduce (8 ranks, 2 barriers, 4-slot upper
+// half of registered_base). Covers B=1..64 decode payloads (up to 4 MiB/pass)
+// with zero remote P2P reads, canonical r=0..7 FP32 sum, and MUSA Graph safety.
+template <typename T, int32_t BlockThreads>
+__global__ void __launch_bounds__(BlockThreads)
+    dsv41_push2s_ar8_kernel(const RankData* __restrict__ _dp,
+                            RankSignals sg,
+                            Signal* self_sg,
+                            const T* __restrict__ raw_input,
+                            T* __restrict__ result,
+                            int32_t rank,
+                            int32_t num_vecs,
+                            size_t base_slot_bytes,
+                            size_t slot_stride_bytes,
+                            uint32_t slot_id) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  const RankData dp = *_dp;
+  const size_t off =
+      base_slot_bytes + static_cast<size_t>(slot_id & 3u) * slot_stride_bytes;
+  const size_t rs_off = off + (slot_stride_bytes >> 1);
+  const int32_t tid =
+      static_cast<int32_t>(blockIdx.x) * BlockThreads +
+      static_cast<int32_t>(threadIdx.x);
+  const int32_t stride = static_cast<int32_t>(gridDim.x) * BlockThreads;
+  const int32_t chunk = (((num_vecs + 7) / 8) + 31) & ~31;
+  const int32_t p_rot = static_cast<int32_t>(blockIdx.x) % 7;
+  const P* raw_p = reinterpret_cast<const P*>(raw_input);
+  P* out_p = reinterpret_cast<P*>(result);
+
+  for (int32_t p = 0; p < 7; ++p) {
+    const int32_t owner = (rank + 1 + ((p + p_rot) % 7)) & 7;
+    const int32_t s0 = owner * chunk;
+    const int32_t e0 = (s0 + chunk < num_vecs) ? (s0 + chunk) : num_vecs;
+    const int32_t cnt = (e0 > s0) ? (e0 - s0) : 0;
+    P* dst = reinterpret_cast<P*>(
+                 reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[owner])) +
+                 off) +
+             static_cast<size_t>(rank) * static_cast<size_t>(chunk);
+    for (int32_t i = tid; i < cnt; i += stride) {
+      st_vec128_wt(dst + i, raw_p[s0 + i]);
+    }
+  }
+  w9g_barrier_f1(sg, self_sg, rank);
+
+  const int32_t my_s = rank * chunk;
+  const int32_t my_e = (my_s + chunk < num_vecs) ? (my_s + chunk) : num_vecs;
+  const int32_t my_cnt = (my_e > my_s) ? (my_e - my_s) : 0;
+  const P* self_s1 = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[rank]) + off);
+  for (int32_t i = tid; i < my_cnt; i += stride) {
+    const P sv = raw_p[my_s + i];
+    A acc;
+#pragma unroll
+    for (int32_t k = 0; k < P::size; ++k) {
+      acc.data[k] = 0.0f;
+    }
+#pragma unroll
+    for (int32_t r = 0; r < 8; ++r) {
+      const P v =
+          (r == rank)
+              ? sv
+              : ld_vec128_cv(self_s1 +
+                             static_cast<size_t>(r) *
+                                 static_cast<size_t>(chunk) +
+                             i);
+      packed_assign_add(acc, upcast(v));
+    }
+    const P red = downcast<P>(acc);
+    out_p[my_s + i] = red;
+#pragma unroll
+    for (int32_t p = 0; p < 7; ++p) {
+      const int32_t peer = (rank + 1 + ((p + p_rot) % 7)) & 7;
+      P* dst = reinterpret_cast<P*>(
+                   reinterpret_cast<char*>(const_cast<void*>(dp.ptrs[peer])) +
+                   rs_off) +
+               my_s;
+      st_vec128_wt(dst + i, red);
+    }
+  }
+  w9g_barrier_f1(sg, self_sg, rank);
+
+  const P* self_s2 = reinterpret_cast<const P*>(
+      reinterpret_cast<const char*>(dp.ptrs[rank]) + rs_off);
+  for (int32_t p = 0; p < 7; ++p) {
+    const int32_t owner = (rank + 1 + p) & 7;
+    const int32_t s0 = owner * chunk;
+    const int32_t e0 = (s0 + chunk < num_vecs) ? (s0 + chunk) : num_vecs;
+    const int32_t cnt = (e0 > s0) ? (e0 - s0) : 0;
+    for (int32_t i = tid; i < cnt; i += stride) {
+      out_p[s0 + i] = ld_vec128_cv(self_s2 + s0 + i);
+    }
+  }
+}
+
 template <int ngpus>
 __global__ void __launch_bounds__(kMaxThreadsPerBlock, 1)
     cross_device_allgather_1stage(RankData* _dp,
@@ -502,8 +664,109 @@ class CustomAllreduce final {
   static constexpr int32_t kSmallArThreads = 64;
   static constexpr int32_t kPush1sMaxRows = 24;
   static constexpr int32_t kOnePassMinRows = 24;
-  static constexpr int32_t kMhcFusedMaxRows = 256;
+  static constexpr int32_t kMhcFusedMaxRows = 408;
   static constexpr int32_t kMhcFusedHidden = 5120;
+
+  template <typename T>
+  void allreduce_push_ar8(cudaStream_t stream,
+                          const T* raw_input,
+                          T* output,
+                          void* registered_base,
+                          size_t registered_bytes,
+                          int32_t numel) {
+    CHECK_EQ(world_size_, 8) << "allreduce_push_ar8 requires world_size == 8";
+    constexpr int32_t d = packed_t<T>::P::size;
+    CHECK_EQ(numel % d, 0) << "push AR requires 16B alignment";
+    auto reg_it = buffers_.find(registered_base);
+    CHECK(reg_it != buffers_.end())
+        << "registered_base not found for push AR";
+    RankData* ptrs = reg_it->second;
+    const int32_t total_vecs = numel / d;
+    const size_t base_slot_bytes = registered_bytes / 2;
+    const size_t slot_stride_bytes = registered_bytes / 8;
+    const size_t half_slot_bytes = slot_stride_bytes >> 1;
+    const size_t total_bytes = static_cast<size_t>(total_vecs) * 16;
+
+    // 1-stage Push-CCL wins for <= 512 KiB (M <= 51 BF16) when 8x fits in slot.
+    if (total_bytes <= 512 * 1024 && 8 * total_bytes <= slot_stride_bytes) {
+      const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+      if (total_bytes <= 128 * 1024) {
+        const int32_t blocks = std::min<int32_t>(
+            mp_count_, std::max<int32_t>(1, (total_vecs + 63) / 64));
+        dsv41_push1s_ar8_kernel<T, 64><<<blocks, 64, 0, stream>>>(
+            ptrs,
+            sg_,
+            self_sg_,
+            raw_input,
+            output,
+            rank_,
+            total_vecs,
+            base_slot_bytes,
+            slot_stride_bytes,
+            slot_id);
+      } else {
+        const int32_t blocks = std::min<int32_t>(
+            mp_count_, std::max<int32_t>(1, (total_vecs + 255) / 256));
+        dsv41_push1s_ar8_kernel<T, 256><<<blocks, 256, 0, stream>>>(
+            ptrs,
+            sg_,
+            self_sg_,
+            raw_input,
+            output,
+            rank_,
+            total_vecs,
+            base_slot_bytes,
+            slot_stride_bytes,
+            slot_id);
+      }
+      return;
+    }
+
+    // 2-stage Push-CCL covers up to half_slot_bytes per pass (4 MiB at 64 MiB
+    // registered_bytes), automatically slicing larger payloads (e.g. 7.86 MiB
+    // FP32 B=64) across 2 rotating slots.
+    const int32_t max_chunk =
+        static_cast<int32_t>(half_slot_bytes / (8 * 16)) & ~31;
+    CHECK_GT(max_chunk, 0);
+    const int32_t max_pass_vecs = max_chunk * 8;
+    for (int32_t vec_off = 0; vec_off < total_vecs; vec_off += max_pass_vecs) {
+      const int32_t pass_vecs =
+          std::min<int32_t>(max_pass_vecs, total_vecs - vec_off);
+      const int32_t chunk = (((pass_vecs + 7) / 8) + 31) & ~31;
+      const uint32_t slot_id = (++fused_slot_seq_) & 3u;
+      const size_t elem_off =
+          static_cast<size_t>(vec_off) * static_cast<size_t>(d);
+      if (chunk <= mp_count_ * 128) {
+        const int32_t blocks = std::min<int32_t>(
+            mp_count_, std::max<int32_t>(1, (chunk + 127) / 128));
+        dsv41_push2s_ar8_kernel<T, 128><<<blocks, 128, 0, stream>>>(
+            ptrs,
+            sg_,
+            self_sg_,
+            raw_input + elem_off,
+            output + elem_off,
+            rank_,
+            pass_vecs,
+            base_slot_bytes,
+            slot_stride_bytes,
+            slot_id);
+      } else {
+        const int32_t blocks = std::min<int32_t>(
+            mp_count_, std::max<int32_t>(1, (chunk + 255) / 256));
+        dsv41_push2s_ar8_kernel<T, 256><<<blocks, 256, 0, stream>>>(
+            ptrs,
+            sg_,
+            self_sg_,
+            raw_input + elem_off,
+            output + elem_off,
+            rank_,
+            pass_vecs,
+            base_slot_bytes,
+            slot_stride_bytes,
+            slot_id);
+      }
+    }
+  }
 
   template <typename T>
   void allreduce_fused_1barrier(cudaStream_t stream,
@@ -1056,7 +1319,7 @@ class CustomAllreduce final {
         }
         return;
       }
-      if (M > mp_count_ && M <= std::min(5 * mp_count_, 256) &&
+      if (M > mp_count_ && M <= kMhcFusedMaxRows &&
           row_1pass_need <= (slot_stride_bytes >> 1)) {
         const int32_t g2r = std::min(mp_count_, M);
         w9w_fused_push2s_1pass_256_2row_mhc_kernel<<<static_cast<uint32_t>(g2r),
@@ -1584,7 +1847,7 @@ class CustomAllreduce final {
         }
         return;
       }
-      if (M > mp_count_ && M <= std::min(5 * mp_count_, 256) &&
+      if (M > mp_count_ && M <= kMhcFusedMaxRows &&
           row_w4_1pass_need <= (slot_stride_bytes >> 1)) {
         const int32_t g2r = std::min(mp_count_, M);
         w9w_fused_push2s_1pass_256_2row_w4a8_combine_mhc_kernel<<<

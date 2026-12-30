@@ -25,7 +25,7 @@ import torch
 from scripts.logger import logger
 
 BLOCK_SCALE = 32
-MAX_FUSED_MHC_ROWS = 256
+MAX_FUSED_MHC_ROWS = 408
 
 # Fields a released DSV4.1 checkpoint always carries. They are listed so a
 # config that omits one fails loudly instead of inheriting a plausible default.

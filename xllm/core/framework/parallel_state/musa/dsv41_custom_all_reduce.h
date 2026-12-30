@@ -116,7 +116,7 @@ class Dsv41MusaCustomAllReduce final {
   bool enable_tp_allreduce_ = false;
   bool enable_graph_two_shot_ = false;
   bool fully_connected_ = true;
-  int64_t max_size_bytes_ = 32 * 1024 * 1024;
+  int64_t max_size_bytes_ = 64 * 1024 * 1024;
   int32_t agreed_mp_count_ = 56;
   int64_t custom_ar_handle_ = 0;
   std::vector<int64_t> meta_ptrs_;

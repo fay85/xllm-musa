@@ -40,6 +40,9 @@ from xllm.python_v2.model_executor.forward_context import (
     record_layer_event,
     try_get_execution_context,
 )
+from xllm.python_v2.platforms.musa.deepseek_v41_comm import (
+    prefill_fast_collectives_context,
+)
 from xllm.python_v2.platforms.musa.deepseek_v41_verify_replay import (
     Dsv41Q6Graphs,
     PreparedEngram,
@@ -440,7 +443,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and cfg.hc_mult == 4
             and cfg.hidden_size * cfg.hc_mult % 32 == 0
         ):
-            self._wmma_max_rows = 256
+            self._wmma_max_rows = MAX_FUSED_MHC_ROWS
             self._wmma_splits = 16
         prefill_meta = (
             dtype == torch.bfloat16
@@ -1125,6 +1128,19 @@ class DeepseekV41Model(nn.Module):
                 and src_layer.attention.source_layer == self._replay_layer - 1
             )
         builtin_forward_layer = DeepseekV41DecoderLayer._forward_layer
+        use_fast_prefill_ccl = (
+            state.shard is not None
+            and not state.is_spec_verify
+            and self.cfg.tp_size == 8
+            and embedding.device.type == "musa"
+        )
+        fast_ccl_ctx = (
+            prefill_fast_collectives_context(embedding.device, self.cfg.tp_size, enabled=True)
+            if use_fast_prefill_ccl
+            else None
+        )
+        if fast_ccl_ctx is not None:
+            fast_ccl_ctx.__enter__()
         try:
             for index, layer in enumerate(self.layers):
                 prepublished_source_kv: tuple[torch.Tensor, int, int] | None = None
@@ -1420,6 +1436,8 @@ class DeepseekV41Model(nn.Module):
                 if not uses_builtin_layer_event:
                     record_layer_event(index)
         finally:
+            if fast_ccl_ctx is not None:
+                fast_ccl_ctx.__exit__(None, None, None)
             async_state = getattr(engram_step, "async_state", None)
             if async_state is not None:
                 async_state.cancel()

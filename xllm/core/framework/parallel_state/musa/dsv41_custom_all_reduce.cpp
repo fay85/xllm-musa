@@ -45,20 +45,21 @@ limitations under the License.
 namespace xllm {
 
 void register_dsv41_custom_all_reduce_kernel();
+void register_dsv41_fast_ccl_kernel();
 
 namespace {
 
 constexpr int64_t kSharedBufferAlignBytes = 8 * 1024 * 1024;
 constexpr int64_t kMinSharedBufferBytes = 8 * 1024 * 1024;
-constexpr int64_t kDefaultSharedBufferBytes = 32 * 1024 * 1024;
+constexpr int64_t kDefaultSharedBufferBytes = 64 * 1024 * 1024;
 constexpr int64_t kMaxSharedBufferBytes = 128 * 1024 * 1024;
 constexpr int64_t kPingPongBufferStages = 2;
 constexpr int64_t kRankDataBufferBytes = 8 * 1024 * 1024;
-constexpr int64_t kMaxFusedSlotBytes = 2 * 1024 * 1024;
+constexpr int64_t kMaxFusedSlotBytes = 4 * 1024 * 1024;
 // Fused AR+mHC kernels divide registered_bytes into two halves and four slots
 // per half (slot_stride = max_bytes / 8), and 1-pass / push2s require half a
-// slot (max_bytes / 16). Keep default 32 MiB aligned to 2 MiB (204 rows at
-// hidden=5120, bf16).
+// slot (max_bytes / 16). Keep default 64 MiB aligned to 4 MiB (409 rows at
+// hidden=5120, bf16, covering B=1..68 Q6).
 static_assert(kMaxFusedSlotBytes == kDefaultSharedBufferBytes / 16);
 
 int64_t fused_mhc_slot_limit_bytes(int64_t max_size_bytes) {
@@ -761,6 +762,7 @@ Dsv41MusaCustomAllReduce::~Dsv41MusaCustomAllReduce() {
 
 void Dsv41MusaCustomAllReduce::init() {
   register_dsv41_custom_all_reduce_kernel();
+  register_dsv41_fast_ccl_kernel();
   const c10::DeviceGuard device_guard(device_);
   CHECK(store_ != nullptr) << "Custom all-reduce requires a c10d store.";
 
@@ -782,7 +784,12 @@ void Dsv41MusaCustomAllReduce::init() {
     rank_data_ = torch::Tensor();
   };
   try {
-    meta_ptrs_ = create_shared_buffer(meta_bytes + max_size_bytes_, "meta");
+    // cross_device_reduce_2stage writes at most (max_size_bytes_/2)/world_size
+    // (<= max_size_bytes_/4) into meta_ptrs_ tmp_buf; capping tmp_buf at
+    // max(8 MiB, max_size_bytes_/2) saves 32 MiB/rank of IPC VRAM at 64 MiB.
+    const int64_t meta_tmp_bytes =
+        std::max<int64_t>(kMinSharedBufferBytes, max_size_bytes_ / 2);
+    meta_ptrs_ = create_shared_buffer(meta_bytes + meta_tmp_bytes, "meta");
     buffer_ptrs_ = create_shared_buffer(max_size_bytes_, "buffer");
     rank_data_ = torch::empty(
         {kRankDataBufferBytes},

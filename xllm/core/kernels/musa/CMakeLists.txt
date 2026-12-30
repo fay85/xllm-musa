@@ -124,6 +124,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   deepseek_v41/attention_quant.h
   deepseek_v41/engram_gate.h
   deepseek_v41/engram_gather.h
+  deepseek_v41/fast_ccl.h
   deepseek_v41/fp4_mate.h
   deepseek_v41/indexer_score.h
   deepseek_v41/indexer_topk.h
@@ -214,6 +215,8 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/attention_quant.cu
   deepseek_v41/engram_gate.cu
   deepseek_v41/engram_gather.cpp
+  deepseek_v41/fast_ccl.cu
+  deepseek_v41/fast_ccl_ops.cpp
   deepseek_v41/fp4.cu
   deepseek_v41/fp4_mate.cu
   deepseek_v41/fp4_mate_gemm.cpp

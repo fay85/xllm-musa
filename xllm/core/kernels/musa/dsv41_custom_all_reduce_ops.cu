@@ -193,6 +193,41 @@ void all_reduce(int64_t handle,
   const bool stage_to_registered = should_stage_to_registered(
       stream, buffer, input_bytes, registered_buffer_size);
   const int32_t numel = static_cast<int32_t>(output.numel());
+  static const bool kUsePushAr = []() {
+    const char* env_val = std::getenv("XLLM_DSV41_PUSH_AR");
+    return env_val == nullptr || std::strcmp(env_val, "0") != 0;
+  }();
+  static const int64_t kPushArMaxBytes = []() {
+    const char* env_val = std::getenv("XLLM_DSV41_PUSH_AR_MAX_BYTES");
+    return (env_val != nullptr && env_val[0] != '\0')
+               ? std::stoll(env_val)
+               : static_cast<int64_t>(8 * 1024 * 1024);
+  }();
+  if (kUsePushAr && stage_to_registered &&
+      registered_buffer_size >= kMinFusedBufferBytes && input_bytes > 0 &&
+      input_bytes <= std::min(kPushArMaxBytes, registered_buffer_size / 8) &&
+      collective->world_size_ == 8 && collective->fully_connected_) {
+    if (output.scalar_type() == torch::kBFloat16) {
+      collective->allreduce_push_ar8<nv_bfloat16>(
+          stream,
+          reinterpret_cast<const nv_bfloat16*>(input.data_ptr()),
+          reinterpret_cast<nv_bfloat16*>(output.data_ptr()),
+          buffer,
+          static_cast<size_t>(registered_buffer_size),
+          numel);
+      return;
+    }
+    if (output.scalar_type() == torch::kFloat) {
+      collective->allreduce_push_ar8<float>(
+          stream,
+          input.data_ptr<float>(),
+          output.data_ptr<float>(),
+          buffer,
+          static_cast<size_t>(registered_buffer_size),
+          numel);
+      return;
+    }
+  }
   static const bool kFused1Barrier = []() {
     const char* env_val = std::getenv("XLLM_MUSA_CUSTOM_AR_FUSED_1BARRIER");
     return env_val == nullptr || std::strcmp(env_val, "0") != 0;
