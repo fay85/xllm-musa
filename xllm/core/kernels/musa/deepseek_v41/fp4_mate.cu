@@ -839,7 +839,7 @@ __global__ void __launch_bounds__(256)
         int32_t first_expert,
         int32_t local_experts,
         int32_t capacity) {
-  __shared__ int8_t s_re[1024];
+  __shared__ int8_t s_re[2560];
   __shared__ int32_t s_my_row[32];
   __shared__ int64_t s_dst[32];
   __shared__ int32_t s_n;
@@ -1815,7 +1815,7 @@ DeepseekV41Fp4Dispatch deepseek_v41_fp4_dispatch(
       util::get_bool_env("XLLM_DSV41_FP4_FUSED_DISPATCH", /*defaultValue=*/true);
 
   if (use_fused_dispatch && !is_packed && local_experts <= 64 &&
-      num_routes <= 1024 && topk <= 32) {
+      num_routes <= 2560 && topk <= 32) {
     torch::Tensor out_scales = fp4_ws_tensor(
         input.device(), stream, 3, {local_experts, cap, 1},
         torch::kFloat32, false);

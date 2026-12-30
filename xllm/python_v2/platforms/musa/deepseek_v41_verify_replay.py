@@ -76,7 +76,24 @@ _LONG_UNIFIED_CAPACITIES: tuple[int, ...] = (
     114688,
     163840,
 )
+_ALL_UNIFIED_CAPACITIES: tuple[int, ...] = _CLEAN_UNIFIED_CAPACITIES + _LONG_UNIFIED_CAPACITIES
 _UNIFIED_CAPACITY = _LONG_UNIFIED_CAPACITIES[-1]
+_ENGRAM_DECODE_PARALLEL = os.getenv("XLLM_DSV41_ENGRAM_DECODE_PARALLEL", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+_CACHED_DSV41_OPS: object | None = None
+
+
+def _dsv41_ops() -> object:
+    global _CACHED_DSV41_OPS
+    if _CACHED_DSV41_OPS is None:
+        from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
+
+        _CACHED_DSV41_OPS = ops
+    return _CACHED_DSV41_OPS
 
 
 def _parse_csv_ints(raw: str | None) -> tuple[int, ...]:
@@ -97,7 +114,7 @@ def _parse_csv_ints(raw: str | None) -> tuple[int, ...]:
 
 
 def _active_unified_capacities() -> tuple[int, ...]:
-    return _CLEAN_UNIFIED_CAPACITIES + _LONG_UNIFIED_CAPACITIES
+    return _ALL_UNIFIED_CAPACITIES
 
 
 def _parse_bucket_ints(raw: str | None, batch_limit: int) -> tuple[int, ...]:
@@ -127,6 +144,14 @@ def _parse_bucket_ints(raw: str | None, batch_limit: int) -> tuple[int, ...]:
 
 
 def _default_q6_max_entries() -> int:
+    raw_override = os.getenv("XLLM_DSV41_DECODE_GRAPH_MAX_ENTRIES", "").strip()
+    if raw_override:
+        try:
+            parsed = int(raw_override, 10)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
     valid_buckets = _parse_bucket_ints(os.getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS"), _MAX_BATCH)
     if valid_buckets and max(valid_buckets) > 16:
         base_caps = _parse_csv_ints(os.getenv("XLLM_DSV41_PRECAPTURE_DP1_CAPS"))
@@ -419,8 +444,8 @@ class PreparedEngram:
             or self.slots_buf is None
             or self.hashes_buf.size(0) != tokens.numel()
             or not hasattr(torch.ops.xllm_ops, "deepseek_v41_w6r_q6_replay_prepare")
-            or not set(source.compressed_tables.keys()).issubset({1, 2})
-            or set(source.compressed_tables.keys()) != set(destination.compressed_tables.keys())
+            or source.compressed_tables.keys() != destination.compressed_tables.keys()
+            or any(k not in (1, 2) for k in source.compressed_tables)
         ):
             return None
         if not engram._tables:
@@ -546,8 +571,8 @@ class PreparedEngram:
             or self.hashes_buf.size(0) != tokens.numel()
             or not hasattr(torch.ops.xllm_ops, "deepseek_v41_engram_decode_prepare_async_start")
             or not hasattr(torch.ops.xllm_ops, "deepseek_v41_engram_decode_prepare_async_finish")
-            or not set(source.compressed_tables.keys()).issubset({1, 2})
-            or set(source.compressed_tables.keys()) != set(destination.compressed_tables.keys())
+            or source.compressed_tables.keys() != destination.compressed_tables.keys()
+            or any(k not in (1, 2) for k in source.compressed_tables)
         ):
             return None
         if not engram._tables:
@@ -582,7 +607,7 @@ class PreparedEngram:
         ):
             raise ValueError("Engram needs one scheduler lookback row and start position per request")
 
-        from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
+        ops = _dsv41_ops()
 
         history = engram._ensure_history(source)
         page_size = source.caches[0].swa.shape[1]
@@ -640,7 +665,7 @@ class PreparedEngram:
         engram = model.model.engram
         if engram is None or self.ready_flags is None:
             raise RuntimeError("Async Q6 Engram finish requires active Engram state and ready flags")
-        from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
+        ops = _dsv41_ops()
 
         l0, l1 = engram._layer_ids
         t0, t1 = engram._tables[0], engram._tables[1]
@@ -654,7 +679,7 @@ class PreparedEngram:
             self.rows[l0],
             self.rows[l1],
             self.ready_flags,
-            enable_decode_parallel=bool(getattr(engram, "_is_pd_decode", False)),
+            enable_decode_parallel=_ENGRAM_DECODE_PARALLEL or bool(getattr(engram, "_is_pd_decode", False)),
         )
 
     def replay_prepare_async_abort(self, model: DeepseekV41ForCausalLM) -> None:
@@ -814,6 +839,7 @@ class Dsv41Q6Graphs:
         self.max_entries = _default_q6_max_entries()
         self.entries: OrderedDict[GraphKey, LiveVerifyGraph] = OrderedDict()
         self._shared_local_logits: dict[int, torch.Tensor] = {}
+        self._shared_local_logits_backing: torch.Tensor | None = None
         self._graph_pool: object | None = None
         self._graph_stream: object | None = None
 
@@ -831,6 +857,7 @@ class Dsv41Q6Graphs:
                 entry.graph.reset()
             self.entries.clear()
         self._shared_local_logits.clear()
+        self._shared_local_logits_backing = None
         self._graph_pool = None
         self._graph_stream = None
 
@@ -959,11 +986,22 @@ def _capture_bucket(
         shared_logits = graphs._shared_local_logits.get(batch)
         if shared_logits is None:
             vocab_local = int(model.lm_head.weight.size(0))
-            shared_logits = torch.empty(
-                (persistent_token.numel(), vocab_local),
-                dtype=model.lm_head.weight.dtype,
-                device=persistent_token.device,
-            )
+            max_rows = max(_MAX_BATCH * _QUERY_WIDTH, persistent_token.numel())
+            backing = graphs._shared_local_logits_backing
+            if (
+                backing is None
+                or backing.size(0) < max_rows
+                or backing.size(1) != vocab_local
+                or backing.dtype != model.lm_head.weight.dtype
+                or backing.device != persistent_token.device
+            ):
+                backing = torch.zeros(
+                    (max_rows, vocab_local),
+                    dtype=model.lm_head.weight.dtype,
+                    device=persistent_token.device,
+                )
+                graphs._shared_local_logits_backing = backing
+            shared_logits = backing.narrow(0, 0, persistent_token.numel())
             graphs._shared_local_logits[batch] = shared_logits
     graph, stream, output, staged_swa, staged_compressed, swa_branch_a_fused, compressed_branch_a_fused = (
         _capture_verify_graph(
@@ -1077,19 +1115,25 @@ def try_live_graph(
     outer = get_forward_context()
     if outer.layer_synchronizer is not None or outer.layer_load_context is not None:
         return None
-    tables = {0: state.swa_table, **state.compressed_tables}
     page_tokens = state.caches[0].swa.size(1)
-    if max_context > page_tokens * state.swa_table.size(1):
+    swa_cols = state.swa_table.size(1)
+    if max_context > page_tokens * swa_cols:
         return None
-    caller = torch.musa.current_stream()
+    min_columns = swa_cols
+    for comp_table in state.compressed_tables.values():
+        c_cols = comp_table.size(1)
+        if c_cols > min_columns:
+            min_columns = c_cols
     captured_engrams: dict[int, StagedEngramHistory | None] = {}
     if startup:
+        caller = torch.musa.current_stream()
+        tables = {0: state.swa_table, **state.compressed_tables}
         # Capture largest capacity first so the shared graph pool allocates its high-water mark once.
         for cap in reversed(_startup_precapture_capacities(batch)):
             if max_context > cap or (batch, cap) in graphs.entries:
                 continue
             cols = (cap + page_tokens - 1) // page_tokens
-            if any(table.size(1) > cols for table in tables.values()):
+            if min_columns > cols:
                 continue
             _, staged_engram = _capture_bucket(
                 model,
@@ -1105,11 +1149,12 @@ def try_live_graph(
                 caller=caller,
             )
             captured_engrams[cap] = staged_engram
-    min_columns = max(table.size(1) for table in tables.values())
     capacity = _select_captured_capacity(graphs.entries, batch, max_context, min_columns, page_tokens)
     if capacity is None and not startup:
         lazy_cap = _select_target_capacity(max_context, min_columns, page_tokens)
         if lazy_cap is not None:
+            caller = torch.musa.current_stream()
+            tables = {0: state.swa_table, **state.compressed_tables}
             lazy_cols = (lazy_cap + page_tokens - 1) // page_tokens
             _, staged_engram = _capture_bucket(
                 model,

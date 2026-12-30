@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import gc
+import os
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -51,11 +52,35 @@ MAX_PROPOSAL_WIDTH = 5
 _SWA_SLOT = 5
 _NATIVE_CACHE_SLOTS = 12
 _BLOCK_SCALE = 32
-_DRAFT_GRAPH_TABLE_COLS = 322
+# Unify draft tree graph table width to 1280 (= max_position_embeddings / 128 = 163840 / 128)
+# so >41K contexts never trigger ~1s live recaptures; swa_draft_read uses O(1) modular indexing.
+_DRAFT_GRAPH_TABLE_COLS = 1280
 _DRAFT_GRAPH_LONG_TABLE_COLS = 1280
-_DRAFT_GRAPH_MAX_BATCH = 32
+_DRAFT_GRAPH_MAX_BATCH = 64
 _WCTX_LOCAL_CAP_LIMIT = 256
 _LOGGED_DRAFT_MARKERS: set[str] = set()
+
+
+def _parse_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _wctx_startup_precapture_buckets(max_rows: int) -> tuple[int, ...]:
+    base = (12, 24, 48, 64, 96)
+    raw = os.getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", "")
+    if raw:
+        for part in raw.split(","):
+            part = part.strip()
+            if part.isdigit() and int(part) > 16:
+                base = (12, 24, 48, 64, 96, 128, 160, 192)
+                break
+    return tuple(b for b in base if b <= max_rows)
 
 
 @dataclass(frozen=True)
@@ -302,7 +327,7 @@ class _DsparkAttention(nn.Module):
             and self._qkv_weight is not None
             and hidden.device.type == "musa"
             and hidden.dtype == torch.bfloat16
-            and 0 < hidden.size(0) <= 256
+            and 0 < hidden.size(0) <= 320
             and rope.dtype == torch.float32
             and rope.size(1) <= 64
             and hasattr(torch.ops.xllm_ops, "deepseek_v41_rope_tail64_inplace")
@@ -374,7 +399,7 @@ class _DraftHyperConnection(nn.Module):
             and cfg.hc_mult == 4
             and (cfg.hidden_size * cfg.hc_mult) % 32 == 0
         ):
-            self._wmma_max_rows = 256
+            self._wmma_max_rows = 320
             self._wmma_splits = 16
         self.register_buffer("fn_wmma", None, persistent=False)
         self.fn = nn.Parameter(
@@ -849,8 +874,6 @@ class DeepseekV41DsparkModel(nn.Module):
         cap_stream = self._wctx_stream
         caller.synchronize()
         cap_stream.synchronize()
-        if hasattr(torch.musa, "empty_cache"):
-            torch.musa.empty_cache()
         if self._wctx_pool is None:
             self._wctx_pool = torch.musa.graph_pool_handle()
         dev_idx = self.device.index if self.device.index is not None else torch.musa.current_device()
@@ -932,21 +955,20 @@ class DeepseekV41DsparkModel(nn.Module):
                     bucket_rows, target_hidden, positions, slots, swa_caches, copy_live_inputs=True
                 )
                 if bucket_rows == 6:
-                    for pre_bucket in (12, 24):
-                        if pre_bucket <= self._wctx_graph_max_rows:
-                            pre_key = (
-                                pre_bucket,
-                                target_hidden.size(1),
-                                target_hidden.dtype,
-                                positions.dtype,
-                                slots.dtype,
+                    for pre_bucket in _wctx_startup_precapture_buckets(self._wctx_graph_max_rows):
+                        pre_key = (
+                            pre_bucket,
+                            target_hidden.size(1),
+                            target_hidden.dtype,
+                            positions.dtype,
+                            slots.dtype,
+                        )
+                        pre_entry = self._wctx_graphs.get(pre_key)
+                        pre_match = pre_entry is not None and _caches_match(pre_entry.caches, swa_caches)
+                        if not pre_match:
+                            self._capture_wctx_bucket(
+                                pre_bucket, target_hidden, positions, slots, swa_caches, copy_live_inputs=False
                             )
-                            pre_entry = self._wctx_graphs.get(pre_key)
-                            pre_match = pre_entry is not None and _caches_match(pre_entry.caches, swa_caches)
-                            if not pre_match:
-                                self._capture_wctx_bucket(
-                                    pre_bucket, target_hidden, positions, slots, swa_caches, copy_live_inputs=False
-                                )
                 entry.graph.replay()
                 return entry.output[:rows]
             if (
@@ -1112,6 +1134,8 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
         self._tree_graph_stream: object | None = None
         self._tree_graph_pool: object | None = None
         self._ring_cols_cache: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+        self._tree_conf_margin = _parse_float_env("XLLM_DSV41_TREE_CONF_MARGIN", 0.65)
+        self._tree_d1_bias = _parse_float_env("XLLM_DSV41_TREE_D1_BIAS", 2.0)
 
     def reset_graphs(self) -> None:
         for entry in self._tree_graphs.values():
@@ -1220,8 +1244,8 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
         markov_embed = self.markov_embed.weight
         markov_head_shard = self._markov_head_shard
         fp32_logits = False
-        conf_margin = 0.65
-        d1_bias = 2.0
+        conf_margin = getattr(self, "_tree_conf_margin", 0.65)
+        d1_bias = getattr(self, "_tree_d1_bias", 2.0)
 
         prev_buf = anchor_tokens.to(torch.int64).clone()
         prev_alt = torch.empty((batch,), dtype=torch.int64, device=hidden.device)
@@ -1296,8 +1320,12 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
         assert self.lm_head is not None
         assert self._markov_head_shard is not None
         batch = anchor_tokens.size(0)
-        local_logits = self._project_draft_local_logits(hidden, batch)
-        vocab_offset = self.cfg.tp_rank * local_logits.size(2)
+        if batch > 1:
+            hidden_k = hidden.view(batch, 5, -1).transpose(0, 1).contiguous().view(batch * 5, -1)
+            local_logits_k = self._project_draft_local_logits(hidden_k, batch).view(5, batch, -1)
+        else:
+            local_logits_k = self._project_draft_local_logits(hidden, batch).view(5, batch, -1)
+        vocab_offset = self.cfg.tp_rank * local_logits_k.size(2)
         world = self.cfg.tp_size
         markov_embed = self.markov_embed.weight
         markov_head_shard = self._markov_head_shard
@@ -1319,7 +1347,7 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
 
         for step_k in range(5):
             ops.deepseek_v41_dspark_markov_local_pack_argmax(
-                local_logits.select(1, step_k),
+                local_logits_k[step_k],
                 prev_buf,
                 markov_embed,
                 markov_head_shard,
@@ -1405,8 +1433,6 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
                 evicted_entry.graph.reset()
                 if self.cfg.tp_rank == 0:
                     logger.info(f"V41_PY_DRAFT_GRAPH_LRU_EVICT key={evicted_key} cap={max_entries}")
-            if hasattr(torch.musa, "empty_cache"):
-                torch.musa.empty_cache()
             if self._tree_graph_pool is None:
                 self._tree_graph_pool = torch.musa.graph_pool_handle()
             dev_idx = self.device.index if self.device.index is not None else torch.musa.current_device()
@@ -1499,20 +1525,6 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
             )
             loader.copy(head.weight, f"{final}.head.weight", "head.weight", shard_dim=0)
             self.lm_head = head
-            if (
-                parse_bool_env("XLLM_DSV41_MK_DRAFT_FP8_HEAD", True)
-                and self.device.type == "musa"
-                and head.weight.dtype == torch.bfloat16
-                and head.weight.size(0) % 16 == 0
-                and head.weight.size(1) % 16 == 0
-            ):
-                wf = head.weight.to(torch.float32)
-                sc = (wf.abs().max(dim=1, keepdim=True).values / 448.0).clamp_min(1.0e-12)
-                q = (wf / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-                self._head_fp8_t = q.t()
-                self._head_col_scale = sc.t().contiguous()
-                if self.cfg.tp_rank == 0:
-                    logger.info(f"V41_PY_MK_DRAFT_FP8_HEAD_READY N={head.weight.size(0)} K={head.weight.size(1)}")
         loader.copy_dense(self.model.main_projection.weight, "mtp.0.main_proj")
         loader.copy(self.model.main_norm.weight, "mtp.0.main_norm.weight")
         loader.copy(self.model.norm.weight, f"{final}.norm.weight")
@@ -1527,9 +1539,26 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
             loader.copy(self.confidence_head.weight, f"{final}.confidence_head.proj.weight")
         for layer_id, layer in enumerate(self.model.layers):
             layer.load_weights(loader, f"mtp.{layer_id}.")
+        is_native_fp4 = any(getattr(layer.moe, "_is_native_fp4", False) for layer in self.model.layers)
+        if (
+            self.lm_head is not None
+            and parse_bool_env("XLLM_DSV41_MK_DRAFT_FP8_HEAD", not is_native_fp4)
+            and self.device.type == "musa"
+            and self.lm_head.weight.dtype == torch.bfloat16
+            and self.lm_head.weight.size(0) % 16 == 0
+            and self.lm_head.weight.size(1) % 16 == 0
+        ):
+            wf = self.lm_head.weight.to(torch.float32)
+            sc = (wf.abs().max(dim=1, keepdim=True).values / 448.0).clamp_min(1.0e-12)
+            q = (wf / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            self._head_fp8_t = q.t()
+            self._head_col_scale = sc.t().contiguous()
+            if self.cfg.tp_rank == 0:
+                logger.info(
+                    f"V41_PY_MK_DRAFT_FP8_HEAD_READY N={self.lm_head.weight.size(0)} K={self.lm_head.weight.size(1)}"
+                )
         self.model._prepare_fast_wctx()
         if self.device.type == "musa":
-            is_native_fp4 = any(getattr(layer.moe, "_is_native_fp4", False) for layer in self.model.layers)
             if is_native_fp4:
                 from xllm.python_v2.platforms.musa.ops.mate.deepseek_v41 import warmup_fp4_kernels
 

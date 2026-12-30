@@ -1731,12 +1731,39 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   if (use_per_request_spec_verify && !target_is_hybrid_recurrent_) {
     const bool skip_sampling_h2d =
         dsv41_tree_verify && is_musa_dsv41_dspark_python_v2_target();
+    const int32_t width = options_.num_speculative_tokens() + 1;
+    std::optional<DecodeBuildBuffers> prebuilt_rows;
     SamplingParameters saved_sampling_params;
+    bool stripped_width1_h2d = false;
     if (skip_sampling_h2d) {
       // Python tree verify consumes CPU input.sampling_params directly via a
       // single pinned parameter blob; skip redundant per-tensor H2D uploads.
       saved_sampling_params = std::move(prepared_input.sampling_params);
       prepared_input.sampling_params = SamplingParameters();
+      if (!prepared_input.runtime_.input_host_buffer_has_layout) {
+        prebuilt_rows.emplace(
+            expand_decode_inputs(make_decode_batch_context(prepared_input),
+                                 width,
+                                 block_size(),
+                                 /*retain_query_blocks=*/true));
+        // Token, position, and scalar attention tensors are rebuilt at verify
+        // width below; clear width-1 copies so ForwardInput::to skips dead H2D
+        // and build_decode_input hits the packed int32 pinned ring.
+        prepared_input.token_ids = torch::Tensor();
+        prepared_input.token_ids_host = torch::Tensor();
+        prepared_input.positions = torch::Tensor();
+        prepared_input.positions_host = torch::Tensor();
+        auto& attn = prepared_input.input_params.attention;
+        attn.device.q_seq_lens = torch::Tensor();
+        attn.device.kv_seq_lens = torch::Tensor();
+        attn.device.q_cu_seq_lens = torch::Tensor();
+        attn.device.new_cache_slots = torch::Tensor();
+        attn.host.q_seq_lens.clear();
+        attn.host.q_cu_seq_lens.clear();
+        attn.host.kv_seq_lens.clear();
+        attn.host.new_cache_slots.clear();
+        stripped_width1_h2d = true;
+      }
     }
     validate_input = prepared_input.to(device_, dtype_);
     if (skip_sampling_h2d) {
@@ -1744,17 +1771,36 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     }
     validate_input.skip_sampling_for_logits_only = true;
     validate_input.runtime_.device_tensors_ready = false;
-    const int32_t width = options_.num_speculative_tokens() + 1;
-    auto rows = expand_decode_inputs(make_decode_batch_context(prepared_input),
-                                     width,
-                                     block_size(),
-                                     /*retain_query_blocks=*/true);
-    build_decode_input(validate_input, rows);
+    if (stripped_width1_h2d) {
+      const auto int32_dev =
+          torch::TensorOptions().dtype(torch::kInt32).device(device_);
+      validate_input.token_ids = torch::empty({0}, int32_dev);
+      validate_input.positions = torch::empty({0}, int32_dev);
+    }
+    if (!prebuilt_rows.has_value()) {
+      prebuilt_rows.emplace(
+          expand_decode_inputs(make_decode_batch_context(prepared_input),
+                               width,
+                               block_size(),
+                               /*retain_query_blocks=*/true));
+    }
+    build_decode_input(validate_input, *prebuilt_rows);
     auto& params = validate_input.input_params;
     params.meta.num_speculative_tokens = options_.num_speculative_tokens();
     validate_input.runtime_.metadata_ready_event.reset();
     params.attention.rebuild_device_buffer(device_);
-    prepare_verify_sampling(validate_input);
+    const bool skip_verify_sampling_arange =
+        skip_sampling_h2d && !enable_schedule_overlap() &&
+        !async_output_enabled_ &&
+        (!options_.enable_disagg_pd() ||
+         options_.instance_role() == InstanceRole::DECODE) &&
+        input.json_object_states.empty() &&
+        options_.synthetic_acceptance_rates().empty() &&
+        !validate_input.sampling_params.filter_mask.defined() &&
+        !validate_input.sampling_params.filter_bitmask.defined();
+    if (!skip_verify_sampling_arange) {
+      prepare_verify_sampling(validate_input);
+    }
     if (!skip_sampling_h2d &&
         should_expand_dsv41_verify_sampling(validate_input)) {
       repeat_sampling_params(validate_input.sampling_params, width);
@@ -1786,8 +1832,10 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     }
 #endif
   }
-  validate_input.runtime_.metadata_ready_event =
-      prep_stream.record_event_or_sync();
+  if (!use_single_stream_spec_prepare()) {
+    validate_input.runtime_.metadata_ready_event =
+        prep_stream.record_event_or_sync();
+  }
 }
 
 void DFlashWorkerImpl::expand_draft_block_tables(
@@ -2303,7 +2351,7 @@ void DFlashWorkerImpl::maybe_remap_prefill_bootstrap_idxes(
 bool DFlashWorkerImpl::can_preslice_tp8_verify_hidden(
     const torch::Tensor& hidden,
     int64_t rows) const {
-  constexpr int64_t kMaxSliceRows = 96;
+  constexpr int64_t kMaxSliceRows = 384;
   return Platform::is_musa() &&
          SpeculativeConfig::is_dspark_algorithm(
              options_.speculative_algorithm()) &&
@@ -2330,7 +2378,7 @@ bool DFlashWorkerImpl::try_stage_accepted_context_fast(
     torch::Tensor& context_hidden,
     torch::Tensor& positions_device,
     torch::Tensor& new_cache_slots_device) {
-  constexpr size_t kMaxFastAcceptedRows = 256;
+  constexpr size_t kMaxFastAcceptedRows = 512;
   constexpr uint32_t kSlotRingMask = 7u;
   if (!Platform::is_musa() || device_.unwrap().is_cpu() ||
       accepted_idxes.empty() || accepted_idxes.size() > kMaxFastAcceptedRows) {
@@ -2350,7 +2398,7 @@ bool DFlashWorkerImpl::try_stage_accepted_context_fast(
   const uint32_t slot = (accepted_ctx_pin_ring_.seq++) & kSlotRingMask;
   torch::Tensor& pos_slot_pin = accepted_ctx_pin_ring_.ps_slots[slot];
   if (!pos_slot_pin.defined()) {
-    pos_slot_pin = torch::empty({512},
+    pos_slot_pin = torch::empty({1024},
                                 torch::TensorOptions()
                                     .dtype(torch::kInt32)
                                     .device(torch::kCPU)
@@ -2377,7 +2425,7 @@ bool DFlashWorkerImpl::try_stage_accepted_context_fast(
   }
   torch::Tensor& idx_pin = accepted_ctx_pin_ring_.idx_slots[slot];
   if (!idx_pin.defined()) {
-    idx_pin = torch::empty({256},
+    idx_pin = torch::empty({512},
                            torch::TensorOptions()
                                .dtype(torch::kInt64)
                                .device(torch::kCPU)

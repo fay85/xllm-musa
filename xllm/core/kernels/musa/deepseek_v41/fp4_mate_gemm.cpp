@@ -623,7 +623,7 @@ deepseek_v41_fp4_forward_raw_decode(const torch::Tensor& input,
   const int64_t rows = input.size(0);
   const int64_t e = gate_up.size(0);
   static const int64_t v2_max_rows =
-      util::get_int_env("XLLM_DSV41_FP4_V2_DECODE_MAX_ROWS", 256);
+      util::get_int_env("XLLM_DSV41_FP4_V2_DECODE_MAX_ROWS", 512);
   const bool v2_shape_ok = fp4_v2_can_run_shape(
       gate_up, down, blk8_interleaved, gu_so_path, dn_so_path);
   const bool use_v2 = v2_shape_ok && rows <= v2_max_rows &&

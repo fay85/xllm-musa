@@ -39,6 +39,7 @@ from xllm.python_v2.platforms.musa.ops.distributed import communication as distr
 _SAMPLING_MODE_GREEDY = 0
 _MAX_SVG_ENTRIES = 64
 _MAX_SVG_BATCH = 32
+_SVG_BATCH_BUCKETS: tuple[int, ...] = (1, 4, 8, 16, 32)
 _SVG_QUERY_WIDTH = 6
 _MAX_SMALL_TOP_K = 256
 _MAX_GATHERED_TOP_K = 2048
@@ -261,7 +262,9 @@ def _pack_params_into_buffer(
     pen_max_slots: int,
     seed: int,
     step: int,
+    bucket_batch: int | None = None,
 ) -> None:
+    eff_batch = batch_size if bucket_batch is None else bucket_batch
     tk_vals = _read_cpu_int(top_k)
     tp_vals = _read_cpu_f32(top_p)
     tm_vals = _read_cpu_f32(temps)
@@ -278,26 +281,48 @@ def _pack_params_into_buffer(
     pr_len = len(pr_vals)
     rp_len = len(rp_vals)
     sl_len = len(sl_vals)
+    pad_b = eff_batch - batch_size
+    ds_b_out: list[bool] = [False] * eff_batch
+    fr_b_out: list[float] = [0.0] * eff_batch
+    pr_b_out: list[float] = [0.0] * eff_batch
+    rp_b_out: list[float] = [1.0] * eff_batch
+    sl_b_out: list[int] = [-1] * eff_batch
+    tk_m_out: list[int] = []
+    tp_m_out: list[float] = []
+    tm_m_out: list[float] = []
+    ds_m_out: list[bool] = []
     for b in range(batch_size):
         dsv = ds_vals[b if b < ds_len else 0] if ds_len > 0 else True
-        struct.pack_into("<?", buf, offsets.ds_b + b, dsv)
-        struct.pack_into("<f", buf, offsets.freq_b + b * 4, fr_vals[b if b < fr_len else 0] if fr_len > 0 else 0.0)
-        struct.pack_into("<f", buf, offsets.pres_b + b * 4, pr_vals[b if b < pr_len else 0] if pr_len > 0 else 0.0)
-        struct.pack_into("<f", buf, offsets.rep_b + b * 4, rp_vals[b if b < rp_len else 0] if rp_len > 0 else 1.0)
+        ds_b_out[b] = dsv
+        fr_b_out[b] = fr_vals[b if b < fr_len else 0] if fr_len > 0 else 0.0
+        pr_b_out[b] = pr_vals[b if b < pr_len else 0] if pr_len > 0 else 0.0
+        rp_b_out[b] = rp_vals[b if b < rp_len else 0] if rp_len > 0 else 1.0
         sl = sl_vals[b] if sl_len >= batch_size else -1
-        if sl < 0 or sl >= pen_max_slots:
-            sl = -1
-        struct.pack_into("<i", buf, offsets.slot_b + b * 4, sl)
+        if 0 <= sl < pen_max_slots:
+            sl_b_out[b] = sl
         row_tk = tk_vals[b if b < tk_len else 0] if tk_len > 0 else k_pad
         row_tp = tp_vals[b if b < tp_len else 0] if tp_len > 0 else 1.0
         row_tm = tm_vals[b if b < tm_len else 0] if tm_len > 0 else 1.0
-        row_base = b * query_width
-        for q in range(query_width):
-            m = row_base + q
-            struct.pack_into("<q", buf, offsets.top_k + m * 8, row_tk)
-            struct.pack_into("<f", buf, offsets.top_p + m * 4, row_tp)
-            struct.pack_into("<f", buf, offsets.temps + m * 4, row_tm)
-            struct.pack_into("<?", buf, offsets.ds_m + m, dsv)
+        tk_m_out.extend((row_tk,) * query_width)
+        tp_m_out.extend((row_tp,) * query_width)
+        tm_m_out.extend((row_tm,) * query_width)
+        ds_m_out.extend((dsv,) * query_width)
+    if pad_b > 0:
+        pad_m = pad_b * query_width
+        tk_m_out.extend((1,) * pad_m)
+        tp_m_out.extend((1.0,) * pad_m)
+        tm_m_out.extend((1.0,) * pad_m)
+        ds_m_out.extend((False,) * pad_m)
+    num_rows = eff_batch * query_width
+    struct.pack_into(f"<{eff_batch}?", buf, offsets.ds_b, *ds_b_out)
+    struct.pack_into(f"<{eff_batch}f", buf, offsets.freq_b, *fr_b_out)
+    struct.pack_into(f"<{eff_batch}f", buf, offsets.pres_b, *pr_b_out)
+    struct.pack_into(f"<{eff_batch}f", buf, offsets.rep_b, *rp_b_out)
+    struct.pack_into(f"<{eff_batch}i", buf, offsets.slot_b, *sl_b_out)
+    struct.pack_into(f"<{num_rows}q", buf, offsets.top_k, *tk_m_out)
+    struct.pack_into(f"<{num_rows}f", buf, offsets.top_p, *tp_m_out)
+    struct.pack_into(f"<{num_rows}f", buf, offsets.temps, *tm_m_out)
+    struct.pack_into(f"<{num_rows}?", buf, offsets.ds_m, *ds_m_out)
     struct.pack_into(
         "<IIIIIIII",
         buf,
@@ -338,6 +363,7 @@ class _SampleVerifyGraphCache:
         self._param_event_devices: list[torch.device | None] = [None] * _RING_SLOTS
         self._param_seq = 0
         self._param_scratch = bytearray(2048)
+        self._padded_slot_buf: torch.Tensor | None = None
 
     def reset(self) -> None:
         if self._entries and hasattr(torch, "musa"):
@@ -349,6 +375,7 @@ class _SampleVerifyGraphCache:
                 ev.synchronize()
         self._param_events = [None] * _RING_SLOTS
         self._param_event_devices = [None] * _RING_SLOTS
+        self._padded_slot_buf = None
         for entry in self._entries.values():
             if entry.graph is not None and hasattr(entry.graph, "reset"):
                 entry.graph.reset()
@@ -432,8 +459,8 @@ class _SampleVerifyGraphCache:
             pres_b=views[7],
             rep_b=views[8],
             slot_b=views[9],
-            draft_ids=torch.empty((batch_size, num_spec), dtype=torch.int64, device=device),
-            positions=torch.empty((num_rows,), dtype=pos_dtype, device=device),
+            draft_ids=torch.zeros((batch_size, num_spec), dtype=torch.int64, device=device),
+            positions=torch.arange(query_width, dtype=pos_dtype, device=device).repeat(batch_size),
             packed_local=torch.empty((num_rows, k_pad * 2), dtype=torch.int32, device=device),
             gathered_ws=torch.empty((world_size, num_rows, k_pad * 2), dtype=torch.int32, device=device),
             out_sample_tokens=torch.empty((num_rows,), dtype=torch.int64, device=device),
@@ -471,15 +498,38 @@ class _SampleVerifyGraphCache:
                 query_width,
                 entry.packed_local,
             )
+            packed_2d = entry.packed_local
+        elif (
+            4 <= num_rows <= 256
+            and k_pad <= 64
+            and local_logits.size(1) <= 16384
+            and local_logits.size(1) > k_pad
+            and hasattr(ops, "deepseek_v41_local_penalty_topk_bf16")
+        ):
+            # Dispatches to read-only local_penalty_topk_bf16_radix256_kernel (4-5x faster than legacy topk).
+            packed_rad = ops.deepseek_v41_local_penalty_topk_bf16(
+                local_logits,
+                vocab_offset,
+                k_pad,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                entry.temps,
+            )
+            packed_2d = packed_rad.view(num_rows, k_pad * 2)
         else:
             ops.deepseek_v41_local_topk_temp_bf16_out(
                 local_logits, vocab_offset, k_pad, entry.temps, entry.packed_local
             )
+            packed_2d = entry.packed_local
         if tp_size == 1:
-            gathered_4d = entry.packed_local.view(1, num_rows, k_pad, 2)
+            gathered_4d = packed_2d.view(1, num_rows, k_pad, 2)
         else:
             gathered_raw = distributed.try_ipc_allgather(
-                entry.packed_local, output=entry.gathered_ws, world_size=tp_size
+                packed_2d, output=entry.gathered_ws, world_size=tp_size
             )
             if gathered_raw is None:
                 return False
@@ -567,21 +617,40 @@ class _SampleVerifyGraphCache:
         seed = self.ensure_seed(device, tp_rank, tp_size)
         pos_i32 = 1 if positions.dtype == torch.int32 else 0
         pen_ptr = penalty_table.data_ptr() if penalty_table is not None else 0
-        key: _SvgKey = (batch_size, query_width, k_pad, local_logits.data_ptr(), pos_i32, pen_ptr)
+        all_cpu = all(
+            t is None or t.device.type == "cpu" for t in (top_k, top_p, temps, do_sample, freq, pres, rep, slot_ids)
+        )
+        svg_bucket = batch_size
+        bucket_logits = local_logits
+        for cand in _SVG_BATCH_BUCKETS:
+            if batch_size <= cand:
+                svg_bucket = cand
+                break
+        if svg_bucket > batch_size:
+            need_bytes = (
+                local_logits.storage_offset() + svg_bucket * query_width * local_logits.size(1)
+            ) * local_logits.element_size()
+            if local_logits.untyped_storage().nbytes() >= need_bytes:
+                bucket_logits = torch.as_strided(
+                    local_logits,
+                    (svg_bucket * query_width, local_logits.size(1)),
+                    (local_logits.size(1), 1),
+                    local_logits.storage_offset(),
+                )
+            else:
+                svg_bucket = batch_size
+        key: _SvgKey = (svg_bucket, query_width, k_pad, bucket_logits.data_ptr(), pos_i32, pen_ptr)
         entry = self._entries.get(key)
         if entry is None:
             if len(self._entries) >= _MAX_SVG_ENTRIES:
                 return None
-            entry = self._allocate_entry(local_logits, batch_size, query_width, k_pad, tp_size, pos_i32)
+            entry = self._allocate_entry(bucket_logits, svg_bucket, query_width, k_pad, tp_size, pos_i32)
             self._entries[key] = entry
         else:
             self._entries.move_to_end(key)
 
         step = self.next_step()
         pen_max_slots = penalty_table.size(0) if penalty_table is not None else 0
-        all_cpu = all(
-            t is None or t.device.type == "cpu" for t in (top_k, top_p, temps, do_sample, freq, pres, rep, slot_ids)
-        )
         if all_cpu:
             if len(self._param_scratch) < entry.param_bytes:
                 self._param_scratch = bytearray(entry.param_bytes)
@@ -602,6 +671,7 @@ class _SampleVerifyGraphCache:
                 pen_max_slots,
                 seed,
                 step,
+                bucket_batch=svg_bucket,
             )
             slot = self._param_seq & (_RING_SLOTS - 1)
             self._param_seq += 1
@@ -628,6 +698,20 @@ class _SampleVerifyGraphCache:
                     self._param_events[slot] = ev
                     self._param_event_devices[slot] = device
         else:
+            slot_ids_arg = _to_device_nonblocking(slot_ids, device)
+            if slot_ids_arg is not None and svg_bucket > batch_size:
+                if (
+                    self._padded_slot_buf is None
+                    or self._padded_slot_buf.device != device
+                    or self._padded_slot_buf.numel() < svg_bucket
+                ):
+                    self._padded_slot_buf = torch.full(
+                        (max(_MAX_SVG_BATCH, svg_bucket),), -1, dtype=torch.int32, device=device
+                    )
+                slot_pad = self._padded_slot_buf.narrow(0, 0, svg_bucket)
+                slot_pad.narrow(0, 0, batch_size).copy_(slot_ids_arg.narrow(0, 0, batch_size), non_blocking=True)
+                slot_pad.narrow(0, batch_size, svg_bucket - batch_size).fill_(-1)
+                slot_ids_arg = slot_pad
             ops.deepseek_v41_sample_verify_pack_params(
                 _to_device_nonblocking(top_k, device),
                 _to_device_nonblocking(top_p, device),
@@ -636,8 +720,8 @@ class _SampleVerifyGraphCache:
                 _to_device_nonblocking(freq, device),
                 _to_device_nonblocking(pres, device),
                 _to_device_nonblocking(rep, device),
-                _to_device_nonblocking(slot_ids, device),
-                batch_size,
+                slot_ids_arg,
+                svg_bucket,
                 query_width,
                 k_pad,
                 pen_max_slots,
@@ -658,14 +742,14 @@ class _SampleVerifyGraphCache:
                 entry.slot_b,
             )
         draft_c = draft_ids if draft_ids.is_contiguous() else draft_ids.contiguous()
-        entry.draft_ids.copy_(draft_c, non_blocking=draft_c.device != device)
+        entry.draft_ids[:batch_size].copy_(draft_c, non_blocking=draft_c.device != device)
         pos_c = positions if positions.is_contiguous() else positions.contiguous()
-        entry.positions.copy_(pos_c, non_blocking=pos_c.device != device)
+        entry.positions[: batch_size * query_width].copy_(pos_c, non_blocking=pos_c.device != device)
 
         if entry.graph is None:
             try:
                 captured = self._capture(
-                    entry, local_logits, penalty_table, batch_size, query_width, k_pad, tp_rank, tp_size
+                    entry, bucket_logits, penalty_table, svg_bucket, query_width, k_pad, tp_rank, tp_size
                 )
             except BaseException:
                 self._entries.pop(key, None)
@@ -675,7 +759,13 @@ class _SampleVerifyGraphCache:
                 return None
 
         entry.graph.replay()
-        return _SvgResult(entry.out_verify_tokens, entry.out_bwin, entry.slot_b)
+        if svg_bucket == batch_size:
+            return _SvgResult(entry.out_verify_tokens, entry.out_bwin, entry.slot_b)
+        return _SvgResult(
+            entry.out_verify_tokens[:batch_size],
+            entry.out_bwin[:batch_size],
+            entry.slot_b[:batch_size],
+        )
 
     def _capture(
         self,
@@ -703,14 +793,12 @@ class _SampleVerifyGraphCache:
         ok = True
         with torch.musa.device(device), torch.musa.stream(cap_stream), xllm_runtime.DeviceCaptureGuard(dev_idx):
             try:
-                for _ in range(2):
-                    local_logits.copy_(saved_logits)
-                    if not self._run_body(
-                        entry, local_logits, penalty_table, batch_size, query_width, k_pad, tp_rank, tp_size
-                    ):
-                        ok = False
-                        break
-                    cap_stream.synchronize()
+                local_logits.copy_(saved_logits)
+                if not self._run_body(
+                    entry, local_logits, penalty_table, batch_size, query_width, k_pad, tp_rank, tp_size
+                ):
+                    ok = False
+                cap_stream.synchronize()
                 if ok:
                     local_logits.copy_(saved_logits)
                     cap_stream.synchronize()
@@ -749,6 +837,7 @@ class DeepseekV41SampleVerifyRunner:
         self._d2h_seq = 0
         self._logged_markers: dict[str, int] = {}
         self._eager_rng_step = 0
+        self._greedy_out_cache: dict[tuple[int, int, torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def _next_eager_step(self) -> int:
         self._eager_rng_step += 1
@@ -765,6 +854,7 @@ class DeepseekV41SampleVerifyRunner:
                 ev.synchronize()
         self._d2h_events = [None] * _RING_SLOTS
         self._d2h_event_devices = [None] * _RING_SLOTS
+        self._greedy_out_cache.clear()
         self._svg.reset()
 
     def _log_limited(self, key: str, msg: str, tp_rank: int, limit: int = 4) -> None:
@@ -1374,12 +1464,70 @@ class DeepseekV41SampleVerifyRunner:
                 else:
                     logits_full = model.compute_logits(hidden, None, allow_fp8=False)
                     greedy_tokens = logits_full.argmax(dim=-1).to(torch.int64).reshape(batch_size, query_width)
-                next_tokens_dev = torch.empty_like(greedy_tokens)
-                branch_wins_dev = torch.empty((batch_size,), dtype=greedy_tokens.dtype, device=greedy_tokens.device)
-                target_rows = torch.empty_like(greedy_tokens)
-                draft_ids_c = draft_ids.contiguous()
-                greedy_tokens_c = greedy_tokens.contiguous()
-                positions_c = positions.contiguous()
+                draft_ids_c = draft_ids if draft_ids.is_contiguous() else draft_ids.contiguous()
+                greedy_tokens_c = greedy_tokens if greedy_tokens.is_contiguous() else greedy_tokens.contiguous()
+                positions_c = positions if positions.is_contiguous() else positions.contiguous()
+                if not logprobs:
+                    cache_key = (batch_size, query_width, greedy_tokens_c.dtype, greedy_tokens_c.device)
+                    cached_pair = self._greedy_out_cache.get(cache_key)
+                    if cached_pair is None:
+                        cached_pair = (
+                            torch.empty((batch_size, query_width), dtype=greedy_tokens_c.dtype, device=greedy_tokens_c.device),
+                            torch.empty((batch_size,), dtype=greedy_tokens_c.dtype, device=greedy_tokens_c.device),
+                        )
+                        self._greedy_out_cache[cache_key] = cached_pair
+                    next_tokens_dev, branch_wins_dev = cached_pair
+                    ops.deepseek_v41_tree_2b_greedy_verify(
+                        draft_ids_c,
+                        greedy_tokens_c,
+                        positions_c,
+                        next_tokens_dev,
+                        branch_wins_dev,
+                        None,
+                        None,
+                    )
+                    # Overlap async D2H of verified tokens/branch winners with TP8 embedding preslice.
+                    next_tokens_cpu, branch_wins_cpu, d2h_event = self._enqueue_outputs_d2h(
+                        next_tokens_dev, branch_wins_dev
+                    )
+                    d2h_synced = False
+                    try:
+                        embeddings = _preslice_tp8_verify_embeddings(
+                            aux_hidden,
+                            batch_size,
+                            query_width,
+                            tp_rank,
+                            tp_size,
+                            clone_fallback=False,
+                            allow_preslice=True,
+                        )
+                        if not embeddings.is_contiguous():
+                            embeddings = embeddings.contiguous()
+                        if d2h_event is not None:
+                            d2h_synced = True
+                            d2h_event.synchronize()
+                    finally:
+                        if not d2h_synced and d2h_event is not None:
+                            d2h_event.synchronize()
+                    return self._finalize_and_pack_output(
+                        model,
+                        state,
+                        hidden,
+                        aux_hidden,
+                        next_tokens_cpu,
+                        branch_wins_cpu,
+                        branch_wins_dev,
+                        embeddings,
+                        out_logprobs,
+                        out_top_logprobs,
+                        out_top_tokens,
+                        is_tree_mode=True,
+                        deferred_emb_copy=True,
+                        query_width=query_width,
+                    )
+                next_tokens_dev = torch.empty_like(greedy_tokens_c)
+                branch_wins_dev = torch.empty((batch_size,), dtype=greedy_tokens_c.dtype, device=greedy_tokens_c.device)
+                target_rows = torch.empty_like(greedy_tokens_c)
                 ops.deepseek_v41_tree_2b_greedy_verify(
                     draft_ids_c,
                     greedy_tokens_c,
@@ -1393,7 +1541,7 @@ class DeepseekV41SampleVerifyRunner:
                 embeddings = _preslice_tp8_verify_embeddings(
                     aux_hidden, batch_size, query_width, tp_rank, tp_size, flat_rows=flat_rows
                 )
-                if logprobs and logits_full is not None:
+                if logits_full is not None:
                     log_probs_full = torch.log_softmax(logits_full, dim=-1, dtype=torch.float32)
                     chosen_lp = log_probs_full.gather(1, greedy_tokens.reshape(-1, 1))
                     out_logprobs = (
